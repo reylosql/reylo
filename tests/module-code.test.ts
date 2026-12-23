@@ -6,6 +6,7 @@ import type { ModuleInput } from "../src/loader.ts";
 import { withBases, type EngineType } from "../src/engine-type.ts";
 import { jsonNumbers } from "../src/render.ts";
 import { array, checked, field, pg, record } from "./descriptors.ts";
+import { codeOf, columnsOf, inputOf, piecesOf, type Param } from "./emitted.ts";
 
 // Statements' analyses as the engine gave them, each with the project's settings, and the module a
 // build step wrote for it, held character for character: Postgres with a decimal codec and its
@@ -23,66 +24,42 @@ test("a module is its imports, its exports and its query's definition, each fiel
   }
 });
 
-test("a Postgres module imports its rarer types where a column or a parameter holds one, a structured parameter's money included, and nowhere else", async () => {
-  const eng = await engine("postgres");
-  const template = FIXTURES.find((f) => f.name.startsWith("postgres"))!.input;
-  const typed = async (columns: EngineType[], params: { type: EngineType; members?: { written: string }[] }[] = []) =>
-    (await eng.emit({ ...template, codecs: {}, analysis: { ...template.analysis, columns: columns.map((type, i) => ({ name: `c${i}`, type })), params: params.map((p, i) => ({ name: `p${i}`, ...p })) } as ModuleInput["analysis"] })).typed;
-  for (const name of ["point", "box", "int4range", "int4multirange", "money", "hstore"]) {
-    assert.equal(await typed([pg(name)]), true, name);
-    assert.equal(await typed([array(pg(name))]), true, `${name}[]`);
-    assert.equal(await typed([], [{ type: pg(name) }]), true, `a ${name} parameter`);
+/** The pieces a Postgres statement of these columns and parameters imports. */
+const pieces = (columns: EngineType[], params: (EngineType | Omit<Param, "name">)[] = [], allowNestedArrays = false) =>
+  piecesOf({ dialect: "postgres", allowNestedArrays, columns: columnsOf(columns), params: params.map((p, i) => ({ name: `p${i}`, ...("type" in p ? p : { type: p }) })) });
+
+test("a Postgres module imports the piece each of its columns and parameters needs, and no other", async () => {
+  // Text of the server's own, and a value a driver binds as it is, need none.
+  assert.deepEqual(await pieces([pg("text"), pg("uuid"), pg("numeric")], [pg("int4"), pg("text"), pg("bool"), pg("uuid")]), []);
+  const both: [type: string, read: string, write: string | undefined][] = [
+    ["int4", "readNumber", undefined], ["int8", "readInt8", undefined], ["bool", "readBool", undefined], ["float8", "readNumber", "writeFloat"], ["bytea", "readBytes", "writeBytes"], ["jsonb", "readJson", "writeJsonText"],
+    ["date", "readDate", "writeDate"], ["timestamptz", "readTimestamptz", "writeTimestamptz"], ["interval", "readInterval", "writeInterval"], ["hstore", "kindReader", "writeHstore"], ["point", "kindReader", "literalWriter"], ["int4range", "kindReader", "literalWriter"], ["money", "kindReader", "writeMoney"],
+  ];
+  for (const [type, read, write] of both) {
+    // A money's parameter is read by the session's locale, which is checked first.
+    const written = [...(write ? [write] : []), ...(type === "money" ? ["moneyCheck"] : [])].sort();
+    assert.deepEqual(await pieces([pg(type)]), [read], type);
+    assert.deepEqual(await pieces([], [pg(type)]), written, `a ${type} parameter`);
+    const element = read === "kindReader" ? [] : [read];
+    assert.deepEqual((await pieces([array(pg(type))])).filter((p) => p !== "kindReader"), ["arrayReader", ...element].filter((p) => read !== "kindReader" || p !== "arrayReader").sort(), `${type}[]`);
+    assert.deepEqual(await pieces([], [array(pg(type))]), ["arrayWriter", ...written].sort(), `a ${type}[] parameter`);
   }
-  assert.equal(await typed([record([field("a", pg("int4"))])]), true, "a row value");
-  for (const name of ["int4", "text", "timestamptz", "interval", "jsonb", "bytea", "uuid", "numeric"]) assert.equal(await typed([pg(name)], [{ type: pg(name) }]), false, name);
-  // An array of a domain over an array type is read without them, and written as each element's literal with them.
+  // A row value's fields are in the live database's order.
+  assert.deepEqual(await pieces([record([field("a", pg("int4"))], "public.pair")]), ["kindReader", "liveRows"]);
+  // An array of a domain over an array type is written as each element's own literal.
   const ints = withBases(array(array(pg("int4"), true, "public.ints"), true, "public._ints"), { "public.ints": "_int4" });
-  assert.equal(await typed([ints]), false);
-  assert.equal(await typed([], [{ type: ints }]), true);
-  // One over box[], whose elements a semicolon separates, is read as text, and still written as each element's literal.
-  const boxes = withBases(array(array(pg("box"), true, "public.boxes"), true, "public._boxes"), { "public.boxes": "_box" });
-  assert.equal(await typed([boxes]), false);
-  assert.equal(await typed([], [{ type: boxes }]), true);
-  // A structured parameter is written by checks, but its money is checked against the session's locale first.
-  const rows = (type: EngineType) => [{ type: array(record([field("amount", type)])), members: [{ written: "amount" }] }];
-  assert.equal(await typed([], rows(pg("money"))), true);
-  assert.equal(await typed([], rows(pg("text"))), false);
-});
-
-test("a module imports each piece its parameters and columns need, and no other: the value checks by its parameters' kinds, and the hold of an array column to its dimensions", async () => {
-  const eng = await engine("postgres");
-  const template = FIXTURES.find((f) => f.name.startsWith("postgres"))!.input;
-  const of = async (columns: EngineType[], params: EngineType[] = [], dialect: ModuleInput["dialect"] = "postgres", allowNestedArrays = false) =>
-    (await eng.emit({ ...template, dialect, allowNestedArrays, codecs: {}, analysis: { ...template.analysis, columns: columns.map((type, i) => ({ name: `c${i}`, type })), params: params.map((type, i) => ({ name: `p${i}`, type })) } as ModuleInput["analysis"] })).pieces.filter((p) => /Check$|^arrayDimensions$/.test(p));
-  assert.deepEqual(await of([pg("int4")], [pg("int4"), pg("text")]), []);
-  assert.deepEqual(await of([array(pg("int4"))]), ["arrayDimensions"]);
-  assert.deepEqual(await of([array(pg("int4"))], [], "postgres", true), [], "under allow_nested_arrays an array of no JSON nests freely");
-  assert.deepEqual(await of([array(pg("jsonb"))], [], "postgres", true), ["arrayDimensions"]);
-  // A column a later one of its name replaces is never returned, so its array is held to nothing; the last one's is.
-  const shadow = async (columns: [string, EngineType][]) =>
-    (await eng.emit({ ...template, dialect: "postgres", allowNestedArrays: false, codecs: {}, analysis: { ...template.analysis, columns: columns.map(([name, type]) => ({ name, type })), params: [] } as ModuleInput["analysis"] })).pieces.includes("arrayDimensions");
-  assert.equal(await shadow([["v", array(pg("int4"))], ["v", pg("int4")]]), false, "an array a later column of its name hides");
-  assert.equal(await shadow([["v", pg("int4")], ["v", array(pg("int4"))]]), true, "the last column of its name, an array");
-  assert.deepEqual(await of([], [pg("timestamptz")]), ["timeCheck"]);
-  assert.deepEqual(await of([], [array(pg("date"))]), ["timeCheck"]);
-  assert.deepEqual(await of([], [pg("bytea")]), ["binaryCheck"]);
-  assert.deepEqual(await of([], [pg("float8")]), ["nonFiniteCheck"]);
-  assert.deepEqual(await of([], [pg("numeric")]), ["nonFiniteCheck"]);
-});
-
-test("a Postgres module with an array column and no hold of its dimensions is refused when it's defined, before its statement can run", async () => {
-  const { definePostgresQuery } = await import("../src/index.ts");
-  const { pgDriver } = await import("../src/decode.ts");
-  const def = { sql: "insert into t (tags) values ('{a}') returning tags", params: [], cardinality: "one" as const, columns: [["tags", "text[]"]] as const, readers: {}, drivers: [pgDriver], source: "t.sql" };
-  assert.throws(() => definePostgresQuery(def as never), { name: "TypeError", message: /^t\.sql: This query needs arrayDimensions, which holds each array column to its dimensions, which its module doesn't pass/ });
-  // Under allow_nested_arrays, an array of no JSON nests freely and needs none.
-  definePostgresQuery({ ...def, nestedArrays: true } as never);
-  // Nor does an array a later column of its name hides.
-  definePostgresQuery({ ...def, columns: [["tags", "text[]"], ["tags", "text"]] } as never);
+  assert.deepEqual(await pieces([], [{ type: ints }]), ["wholeArrayWriter"]);
+  // A structured parameter is written by its members' checks, and its money after the session's locale is checked.
+  const rows = (type: EngineType) => ({ type: array(record([field("amount", type)])), members: [{ written: "amount" }] });
+  assert.deepEqual(await pieces([], [rows(pg("text"))]), ["checkText", "rowsWriter", "writeJsonText"]);
+  assert.deepEqual(await pieces([], [rows(pg("money"))]), ["checkPlain", "moneyCheck", "rowsWriter", "writeJsonText"]);
+  assert.deepEqual(await pieces([], [rows(array(pg("int8")))]), ["checkArray", "checkInteger", "rowsWriter", "writeJsonText"]);
+  assert.deepEqual(await pieces([], [rows(pg("point"))]), ["checkAny", "rowsWriter", "writeJsonText"]);
+  // A column a later one of its name hides from the row keeps its reader, which a Standard Query's columns hand over by place.
+  assert.deepEqual(await piecesOf({ dialect: "postgres", columns: [{ name: "v", type: array(pg("int4")) }, { name: "v", type: pg("text") }] }), ["arrayReader", "readNumber"]);
 });
 
 test("the renderer and the emitted module agree on integer and dimension checks across JSON alternatives", async () => {
-  const template = FIXTURES.find((f) => f.name.startsWith("postgres"))!.input;
   const int = { type: "integer", format: "int64" };
   const small = { type: "integer", format: "int32" };
   const float = { type: "number", format: "double" };
@@ -114,27 +91,47 @@ test("the renderer and the emitted module agree on integer and dimension checks 
   ];
   assert.deepEqual(columns.map(({ type }) => jsonNumbers(type) ?? null), expected);
   assert.deepEqual(jsonNumbers(columns[0]!.type, "sqlite"), { keys: [["v", "integer"], ["id", "integer"]] });
-  const { code } = await (await engine("postgres")).emit({ ...template, codecs: {}, analysis: { ...template.analysis, columns, params: [] } as ModuleInput["analysis"] });
-  assert.ok(code.includes(`nonFinite: ${JSON.stringify(expected)}, jsonNumbers`), code);
+  const code = await codeOf({ dialect: "postgres", columns });
+  assert.ok(code.includes(`read: [${expected.map((plan) => `/* @__PURE__ */ numbersReader(readJson, ${JSON.stringify(plan)}${JSON.stringify(plan).includes(`"nested"`) ? ", describes" : ""})`).join(", ")}]`), code);
 });
 
 test("a module's plan names each decimal inside a document, read as a decimal column is, and under js.codecs.decimal imports the codec's run time and library for it", async () => {
-  const template = FIXTURES.find((f) => f.name.startsWith("postgres"))!.input;
   const doc = { kind: "json", label: "json", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", properties: { n: { anyOf: [{ type: "number", format: "decimal" }, { enum: ["NaN", "Infinity", "-Infinity"] }] } }, required: ["n"], additionalProperties: false } } as EngineType;
-  const emit = async (dialect: ModuleInput["dialect"], codecs: object) => (await engine(dialect)).emit({ ...template, dialect, codecs, analysis: { ...template.analysis, columns: [{ name: "doc", type: doc }], params: [] } as ModuleInput["analysis"] });
-  const plain = await emit("postgres", {});
-  assert.match(plain.code, /nonFinite: \[\{"keys":\[\["n","decimal"\]\]\}\], jsonNumbers/);
-  assert.deepEqual([plain.coded, plain.libraries], [false, []]);
-  const coded = await emit("postgres", { decimal: "decimal.js" });
-  assert.match(coded.code, /nonFinite: \[\{"keys":\[\["n","decimal:decimal\.js"\]\]\}\]/);
-  assert.deepEqual([coded.coded, coded.libraries], [true, ["decimal.js"]]);
-  assert.match(coded.code, /libraries: \{ decimal: ReyloDecimal \}, codecRuntime/);
+  const emit = async (dialect: "postgres" | "sqlite", type: EngineType, decimal?: "decimal.js") =>
+    (await engine("postgres")).emit(inputOf({ dialect, columns: [{ name: "doc", type }], codecs: decimal ? { decimal } : {} }));
+  const plain = await emit("postgres", doc);
+  assert.match(plain.code, /numbersReader\(readExactJson, \{"keys":\[\["n","decimal"\]\]\}\)/);
+  assert.deepEqual(plain.libraries, []);
+  assert.doesNotMatch(plain.code, /coded|codecRuntime|decimal\.js/);
+  const coded = await emit("postgres", doc, "decimal.js");
+  assert.match(coded.code, /^import ReyloDecimal from "decimal\.js";$/m);
+  assert.match(coded.code, /codedNumbersReader\(readExactJson, \{"keys":\[\["n","decimal:decimal\.js"\]\]\}, \{ decimal: ReyloDecimal \}\)/);
+  assert.deepEqual(coded.libraries, ["decimal.js"]);
   // A document that is a lone number, alone or as a jsonb[]'s element, is that JSON number: nothing to read.
   const lone = { kind: "json", label: "jsonb", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", anyOf: [{ type: "number", format: "decimal" }, { enum: ["NaN", "Infinity", "-Infinity"] }] } } as EngineType;
-  for (const type of [lone, array(lone)]) {
-    const emitted = await (await engine("postgres")).emit({ ...template, codecs: {}, analysis: { ...template.analysis, columns: [{ name: "doc", type }], params: [] } as ModuleInput["analysis"] });
-    assert.doesNotMatch(emitted.code, /nonFinite: \[/);
-  }
+  for (const type of [lone, array(lone)]) assert.doesNotMatch((await emit("postgres", type)).code, /numbersReader/i);
   // A SQLite decimal is a number, inside a document too.
-  assert.doesNotMatch((await emit("sqlite", { decimal: "decimal.js" })).code, /nonFinite: \[/);
+  assert.doesNotMatch((await emit("sqlite", doc, "decimal.js")).code, /numbersReader/i);
+});
+
+test("a module of an earlier reylo, and a file its generator wrote, say what to do rather than run", async () => {
+  const pieces = (await import("../src/module.ts")) as unknown as Record<string, (def: object) => unknown>;
+  for (const make of ["definePostgresQuery", "defineMysqlQuery", "defineSqliteQuery", "defineClickhouseQuery", "defineSqlserverQuery"]) {
+    assert.throws(() => pieces[make]!({ source: "old.sql", sql: "select 1" }), /^TypeError: old\.sql: This query was written by another version of reylo: run reylo generate:typescript again/);
+  }
+});
+
+test("a file written in another form is refused before it reads a value, and a form's pieces stay while it does", async () => {
+  const pieces = await import("../src/module.ts");
+  const { query, FORMAT } = pieces, recorded: { format: number; pieces: string[] } = JSON.parse(readFileSync(new URL("./module-format.json", import.meta.url), "utf8"));
+  const statement = { dialect: "sqlite", sql: "select 1 as n", source: "old.sql", params: [], row: (v: readonly unknown[]) => ({ n: v[0] }) } as const;
+  assert.equal(query(FORMAT, statement).source, "old.sql");
+  for (const args of [[FORMAT + 1, statement], [FORMAT - 1, statement], [undefined, statement]]) {
+    assert.throws(() => (query as (...args: unknown[]) => unknown)(...args), /^TypeError: old\.sql: This query was written by another version of reylo: run reylo generate:typescript again/);
+  }
+  assert.throws(() => (query as (...args: unknown[]) => unknown)(statement, "select 1 as n"), /This query was written by another version of reylo/);
+  // The emitter writes the form this version reads.
+  assert.match(await codeOf({ dialect: "postgres", columns: columnsOf([pg("int4")]) }), new RegExp(`query\\(${FORMAT}, \\{`));
+  assert.equal(FORMAT, recorded.format);
+  assert.deepEqual(Object.keys(pieces).filter((name) => name !== "FORMAT").sort(), recorded.pieces, "record a new piece in tests/module-format.json; for one renamed, removed or given another meaning, raise FORMAT in src/module.ts and engine/cli/src/ts_pieces.rs too");
 });

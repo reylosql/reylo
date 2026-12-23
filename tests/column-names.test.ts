@@ -4,10 +4,10 @@ import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
 import { defineQuery } from "../src/index.ts";
-import { closeSessions, driver, DRIVERS, handWritten, INDEX, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, sqliteWasm } from "./helpers.ts";
+import { closeSessions, driver, DRIVERS, handWritten, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, sqliteWasm } from "./helpers.ts";
+import { imported, on } from "./run.ts";
 
 // A row's keys are the columns its type declares, whatever a driver or the database makes of a column with no alias. Such a column takes its name from the text it runs as on SQLite and MySQL, so the name depends on what Reylo sends and on who writes it.
 
@@ -32,8 +32,8 @@ async function built(root: string, raw: string) {
   const { code } = await sqlModule(file, raw);
   const out = join(root, `${name}.mjs`);
   writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-  const query = (await import(pathToFileURL(out).href)).default;
-  return { query, columns: query["~standard"].query.columns.map((c: { name: string }) => c.name) as string[] };
+  const query = await imported(out);
+  return { query, columns: query["~standard"].query.columns!.map((c: { name: string }) => c.name) as string[] };
 }
 
 /** One row under the columns declared. A statement whose one column has no alias gives the value alone, which stands under that column here. */
@@ -96,21 +96,21 @@ test("SQLite: a row holds the columns its type declares, on every client, with t
       const { query, columns } = await built(root, raw);
       assert.deepEqual(columns, names, raw);
       for (const [name, client, sync] of clients) {
-        assert.deepEqual(row(await query.run(client, params), names), expected, `${name}: ${raw}`);
-        if (sync) assert.deepEqual(row(query.runSync(client, params), names), expected, `${name}, runSync: ${raw}`);
+        assert.deepEqual(row(await on(client).run(query, params), names), expected, `${name}: ${raw}`);
+        if (sync) assert.deepEqual(row(on(client).run(query, params), names), expected, `${name}, at once: ${raw}`);
       }
     }
     // A column named `length`, which a libSQL row also holds its width under.
     const { query } = await built(root, "select 7 as length, 8 as b");
-    assert.deepEqual(row(await query.run(libsql)), { length: 7, b: 8 });
+    assert.deepEqual(row(await on(libsql).run(query)), { length: 7, b: 8 });
     // A column named `__proto__` is an own property of the row, read by position where the driver would assign it. sqlite3 and the sqlite wrapper have no such reading, and refuse it by name.
     const proto = (await built(root, `select 1 as "__proto__", 2 as b`)).query;
     for (const [name, client, sync] of clients) {
       if (name === "sqlite3" || name === "sqlite") {
-        await assert.rejects(proto.run(client), /cannot return a column named __proto__/, name);
+        await assert.rejects(async () => on(client).run(proto), /cannot return a column named __proto__/, name);
         continue;
       }
-      for (const got of [await proto.run(client), ...(sync ? [proto.runSync(client)] : [])]) {
+      for (const got of [await on(client).run(proto), ...(sync ? [on(client).run(proto)] : [])]) {
         const first = got as Record<string, unknown>;
         assert.ok(first, name);
         assert.equal(Object.hasOwn(first, "__proto__"), true, name);
@@ -156,7 +156,7 @@ test("MySQL: a row holds the columns its type declares, where the driver writes 
       const { query, columns } = await built(root, raw);
       assert.deepEqual(columns, names, raw);
       for (const [name, client] of [["mysql2", own.db], ["mariadb", maria]] as const) {
-        const got = row(await query.run(client, params), names);
+        const got = row(await on(client).run(query, params), names);
         assert.deepEqual(sorted(Object.keys(got)), sorted(names), `${name}: ${raw}`);
         // A value of the session's own, known only by its being there.
         assert.deepEqual(names.map((n, i) => (values[i] === undefined ? undefined : got[n])), values, `${name}: ${raw}`);
@@ -167,10 +167,10 @@ test("MySQL: a row holds the columns its type declares, where the driver writes 
     const { query: proto } = await built(root, "select '__proto__', 2 as b");
     const { query: after } = await built(root, "select 1 as a");
     for (const [name, client] of [["mysql2", own.db], ["mariadb", maria]] as const) {
-      const first = await proto.run(client);
+      const first = await on(client).run(proto);
       assert.equal(Object.getOwnPropertyDescriptor(first, "__proto__")?.value, "__proto__", name);
       assert.equal(first.b, 2n, name);
-      assert.deepEqual(Object.keys(row(await after.run(client))), ["a"], name);
+      assert.deepEqual(Object.keys(row(await on(client).run(after))), ["a"], name);
     }
   } finally {
     await maria.end();
@@ -188,7 +188,7 @@ test("MySQL: a project's codecs reach a column whose name mysql2 reports with a 
   try {
     const { query, columns } = await built(root, "select case when true then 1.5 end, 1 as y");
     for (const [name, client] of [["mysql2", own.db], ["mariadb", maria]] as const) {
-      const got = row(await query.run(client));
+      const got = row(await on(client).run(query));
       assert.equal(got[columns[0]!], 1.5, name);
     }
   } finally {
@@ -198,7 +198,7 @@ test("MySQL: a project's codecs reach a column whose name mysql2 reports with a 
   }
 });
 
-test("PlanetScale: rows are read by position under the names declared, and a query defined by hand keeps the driver's", async () => {
+test("PlanetScale: rows are read by place under the names declared, and a query defined by hand keeps the driver's", async () => {
   let as: unknown;
   // As the driver answers: an array or an object per row, named as the values were written into the text.
   const conn = {
@@ -208,17 +208,15 @@ test("PlanetScale: rows are read by position under the names declared, and a que
     },
   };
   const declared = defineQuery({ dialect: "mysql", ...handWritten("select CAST(:x AS SIGNED) + 1", "mysql"), cardinality: "many", columns: [["CAST(? AS SIGNED) + 1", "int8"]] } as never) as any;
-  assert.deepEqual(await declared.run(conn, { x: 5 }), [{ "CAST(? AS SIGNED) + 1": 6n }]);
+  assert.deepEqual(await on(conn).run(declared, { x: 5 }), [{ "CAST(? AS SIGNED) + 1": 6n }]);
   assert.equal(as, "array");
   const byHand = defineQuery({ dialect: "mysql", ...handWritten("select CAST(:x AS SIGNED) + 1", "mysql"), cardinality: "many" } as never) as any;
-  assert.deepEqual(await byHand.run(conn, { x: 5 }), [{ "CAST(5 AS SIGNED) + 1": 6n }]);
-  assert.equal(as, "object");
-  // A row wider than the module knows, as after a migration that adds a column under `select *`: objects under the driver's names.
-  const wider = { execute: async () => ({ rows: [[1, "x"]], fields: [{ name: "a" }, { name: "added" }], statement: "" }) };
+  assert.deepEqual(await on(conn).run(byHand, { x: 5 }), [{ "CAST(5 AS SIGNED) + 1": 6n }]);
+  assert.equal(as, "array");
+  // A row wider than the module knows, as after a migration that adds a column under `select *`: the columns its type declares.
+  const wider = { execute: async () => ({ rows: [["x", 1]], fields: [{ name: "added" }, { name: "a" }], statement: "" }) };
   const narrow = defineQuery({ dialect: "mysql", sql: "select * from t", params: [], cardinality: "many", columns: [["a", "int"]] } as never) as any;
-  assert.deepEqual(await narrow.run(wider), [{ a: 1, added: "x" }]);
-  const mariadb = { batch: async () => ({}), query: async () => Object.assign([[1, "x"]], { meta: [{ name: () => "a" }, { name: () => "added" }] }) };
-  assert.deepEqual(await narrow.run(mariadb), [{ a: 1, added: "x" }]);
+  assert.deepEqual(await on(wider).run(narrow), [{ a: 1 }]);
 });
 
 test("Postgres: a column with no alias is named by the expression's form, with no text of the statement in it", { skip: pgLive }, async () => {
@@ -232,7 +230,7 @@ test("Postgres: a column with no alias is named by the expression's form, with n
     ] as const) {
       const { query, columns } = await built(root, raw);
       assert.deepEqual(columns, names, raw);
-      assert.deepEqual(row(await query.run(own.sql, params), names), expected, raw);
+      assert.deepEqual(row(await on(own.sql).run(query, params), names), expected, raw);
     }
   } finally {
     await closeSessions();

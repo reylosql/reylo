@@ -6,12 +6,10 @@
 // written again without the keys a call leaves out, so every row of a call gives the same keys.
 // Nothing here changes a value: a value the database would round, truncate or read in a zone
 // nobody chose is refused.
-import { asList, holdsWholeArrays, isMysqlBits, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
-import type { Marks } from "./execute.ts";
-import { validate, withDefaults } from "./json-schema.ts";
-import { bitsInteger, columnKind, delimiterOf, describe, given, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, writeJson, zoned } from "./values.ts";
-
-export { describe, zoned } from "./values.ts";
+import type { Check } from "./checks.ts";
+import { namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
+import type { Marks } from "./definition.ts";
+import { describe, given, ParameterError, RawJson as Raw, writeJson } from "./values.ts";
 
 type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse" | "sqlserver";
 /** A structured parameter's column list as written, by member, beside its type's fields. */
@@ -33,25 +31,14 @@ export type StructuredList = { readonly start: number; readonly end: number; rea
 /** A structured parameter in insert position and the lists the run time writes again for the keys a call carries. */
 export type Structured = { readonly name: string; readonly lists: readonly StructuredList[] };
 
-// BigInt calls, not literals: a project that type-checks these sources for a target below ES2020
-// refuses a literal (TS2737), as lab/nextjs's ES2017 does.
-const TWO_63 = BigInt(2) ** BigInt(63);
-const INTEGERS: Record<string, readonly [bigint, bigint]> = {
-  int2: [BigInt(-32768), BigInt(32767)],
-  int4: [BigInt(-2147483648), BigInt(2147483647)],
-  int8: [-TWO_63, TWO_63 - BigInt(1)],
-  // SQLite's INTEGER is a 64-bit integer.
-  integer: [-TWO_63, TWO_63 - BigInt(1)],
-};
-
 /**
  * Checks a structured parameter's value against its column list, and gives the value to bind:
  * on Postgres the JSON value, which the run time binds as it binds every JSON parameter, and on
  * MySQL and SQLite its JSON text. `inserted` is a parameter whose rows a MySQL insert writes, whose
  * lists the run time writes again, so its keys are the same in every row; `present` is the keys
- * they carry.
+ * they carry. `checks` are the members', in their order.
  */
-export function prepareRows(name: string, type: RowsType, value: unknown, dialect: Dialect, inserted: boolean): { value: unknown; present: ReadonlySet<string> } {
+export function prepareRows(name: string, type: RowsType, value: unknown, dialect: Dialect, inserted: boolean, checks: readonly Check[]): { value: unknown; present: ReadonlySet<string> } {
   const fail = (message: string): never => {
     throw new ParameterError(`Parameter "${name}": ${message}`);
   };
@@ -76,7 +63,7 @@ export function prepareRows(name: string, type: RowsType, value: unknown, dialec
       if (name in written) Object.defineProperty(written, name, { value, writable: true, enumerable: true, configurable: true });
       else written[name] = value;
     };
-    for (const f of type.fields) {
+    for (const [k, f] of type.fields.entries()) {
       const v = given(r, f.name);
       if (v === undefined) {
         if (!f.optional) fail(`${where}"${f.name}" is ${f.written} not null, and the row leaves it out.`);
@@ -87,14 +74,8 @@ export function prepareRows(name: string, type: RowsType, value: unknown, dialec
         put(f.name, null);
         continue;
       }
-      const checked = check(f.type, f.written, v, dialect, (message) => fail(`${where}"${f.name}" ${message}`));
-      // A JSON member's schema fills its defaults and checks the value (wiki/typed-json-params.md).
-      if (f.schema !== undefined) {
-        const filled = withDefaults(f.schema, checked);
-        const failure = validate(f.schema, filled);
-        if (failure) fail(`${where}"${f.name}"${failure.path ? ` at ${failure.path}` : ""} ${failure.message}.`);
-        put(f.name, jsonMember(f, filled, dialect, (message) => fail(`${where}"${f.name}" ${message}`)));
-      } else put(f.name, jsonMember(f, checked, dialect, (message) => fail(`${where}"${f.name}" ${message}`)));
+      const at = (message: string) => fail(`${where}"${f.name}" ${message}`);
+      put(f.name, jsonMember(f, checks[k]!(f.type, f.written, v, dialect, at, f.schema), dialect, at));
     }
     // One statement inserts every row of a call, so on MySQL, which copies no default, its column
     // list is the same for each: a key one row leaves out and another gives cannot have its
@@ -127,385 +108,6 @@ export function prepareRows(name: string, type: RowsType, value: unknown, dialec
  */
 function jsonMember(f: RowField, v: unknown, dialect: Dialect, fail: (message: string) => never): unknown {
   return dialect !== "postgres" && f.type.kind === "json" ? new Raw(writeJson(v, dialect, fail)!) : v;
-}
-
-/** What a thrown value says: an error's message, anything else as its text, or its type where it has none. */
-function thrown(e: unknown): string {
-  if (e instanceof Error) return e.message;
-  try {
-    return String(e);
-  } catch {
-    return `a thrown ${typeof e}`;
-  }
-}
-
-/**
- * An element of a jsonb[] member as the JSON text the database receives, written once by Reylo's
- * writer at its index, as JSON.stringify writes it there (its toJSON() read once, with that key),
- * so that what is checked is what is bound: an element whose text is an array is refused, since
- * Postgres reads a JSON array inside a member as one more dimension of the array.
- */
-function jsonElement(v: unknown, index: number, written: string, fail: (message: string) => never): Raw | null {
-  const key = String(index);
-  const of = written.replace(/\s*\[\s*\]\s*$/, "");
-  let text: string | undefined;
-  try {
-    text = writeJson({ [key]: v }, "postgres", (message) => fail(`is ${message}`));
-  } catch (e) {
-    if (e instanceof ParameterError) throw e;
-    return fail(`is ${of}, which holds a JSON value: ${thrown(e)}.`);
-  }
-  // `{}` where it writes no value at all, as for a toJSON() that returns undefined: a member holds JSON, never nothing.
-  if (text === undefined || text === "{}") return fail(`is ${of}, which holds a JSON value; got ${describe(v)}.`);
-  const element = text.slice(`{${JSON.stringify(key)}:`.length, -1);
-  if (element.startsWith("[")) fail(`is a JSON array, which an element of ${written} can't be: Postgres reads it as one more dimension of the array. Pass the array as one value of a jsonb column, or wrap it in an object.`);
-  return element === "null" ? null : new Raw(element);
-}
-
-/**
- * A whole array's text, from the value `check` gave it: each element in its checked form, a row
- * value, a range, a geometric type and a vector already its text, so that an array there is a level.
- */
-function wholeText(t: EngineType & { kind: "array" }, v: readonly unknown[]): string {
-  const element = t.element.type;
-  const json = columnKind(element, "postgres") === "json";
-  const quote = (text: string) => `"${text.replace(/["\\]/g, "\\$&")}"`;
-  return `{${v.map((e) => (e === null || e === undefined ? "NULL" : json ? quote(writeJson(e, "postgres", (message) => { throw new ParameterError(message); }) as string) : Array.isArray(e) ? wholeText(t, e) : quote(Object.is(e, -0) ? "-0" : String(e)))).join(delimiterOf(element) ?? ",")}}`;
-}
-
-/** One value checked against its type, as the JSON the database reads; `fail` says why not. */
-function check(type: EngineType, written: string, v: unknown, dialect: Dialect, fail: (message: string) => never): unknown {
-  switch (type.kind) {
-    case "json":
-      // A JSON member holds JSON: JSON.stringify skips a function. A BigInt goes in as its digits
-      // (src/values.ts, `writeJson`), which also refuses the numbers its database holds none for.
-      try {
-        if (typeof v !== "bigint" && JSON.stringify(v, (_key, x: unknown) => (typeof x === "bigint" ? 0 : x)) === undefined) fail(`is ${written}, which holds a JSON value; got ${describe(v)}.`);
-      } catch (e) {
-        fail(`is ${written}, which holds a JSON value: ${thrown(e)}.`);
-      }
-      return v;
-    case "literal":
-      return check(asList(type), written, v, dialect, fail);
-    case "enum":
-      if (type.type.kind === "string") {
-        // Exactly a label: MySQL's JSON_TABLE reads other text as a label's position where it spells
-        // a number, and stores one it can't match as the empty error value with a warning alone.
-        const labels = type.values.map((l) => l.value);
-        if (typeof v === "string" && labels.includes(v)) return v;
-        return fail(`is the enum ${type.label ?? written}, one of ${labels.map((l) => JSON.stringify(l)).join(", ")}; got ${describe(v)}.`);
-      }
-      return check(type.type, written, v, dialect, fail);
-    case "array":
-      // A segment and a polygon, as a Postgres row value and a geometric type below.
-      if (dialect === "postgres" && ["lseg", "polygon"].includes(columnKind(type, dialect))) return postgresLiteral(type, v, (message) => fail(`is ${message}`));
-      if (columnKind(type, dialect).endsWith("[]")) {
-        if (!Array.isArray(v)) return fail(`is ${written}, an array; got ${describe(v)}.`);
-        const element = written.replace(/\s*\[\s*\]\s*$/, "");
-        // A level of a Postgres array is told from one element as a parameter tells it (src/values.ts).
-        const kind = columnKind(type.element.type, dialect);
-        // Each element of an array of whole arrays (a domain's over an array type) is one, whatever
-        // it holds, and goes as its text, as a parameter of its own does: Postgres reads a JSON
-        // array inside a member as one more dimension.
-        const whole = dialect === "postgres" && holdsWholeArrays(type);
-        const never = type.element.type.kind === "never";
-        return v.map((e, i) => {
-          if (e === null && !never) return null;
-          const at = (message: string) => fail(`element ${i + 1} ${message}`);
-          if (never) return check(type.element.type, element, e, dialect, at);
-          if (whole) {
-            const checked = check(type.element.type, element, e, dialect, at);
-            const inner = type.element.type;
-            return Array.isArray(checked) && inner.kind === "array" ? wholeText(inner, checked) : checked;
-          }
-          // Postgres reads a JSON array inside a member as one more dimension of the array, so a JSON element may be anything but one (`jsonElement`).
-          if (dialect === "postgres" && kind === "json") return jsonElement(e, i, written, at);
-          const level = dialect === "postgres" && Array.isArray(e) && isLevel(kind, e);
-          return check(level ? type : type.element.type, level ? written : element, e, dialect, at);
-        });
-      }
-      break;
-    case "struct":
-      // A Postgres row value, and a geometric type, as the text its input reads, from its object.
-      if (dialect === "postgres") return postgresLiteral(type, v, (message) => fail(`is ${message}`));
-      return v;
-    case "range":
-    case "multirange":
-      if (dialect === "postgres") return postgresLiteral(type, v, (message) => fail(`is ${message}`));
-      break;
-    case "never":
-      return fail(`is ${written}, which holds no value; got ${describe(v)}.`);
-    case "map":
-    case "unknown":
-      if (columnKind(type, dialect) !== "hstore") return v;
-  }
-  return scalar(type, written, v, dialect, fail);
-}
-
-/** A whole number's range: two's complement in its bits, or from 0 where it is unsigned; SQLite's INTEGER 64 bits whatever it is declared. */
-function integerRange(type: EngineType, dialect: Dialect): readonly [bigint, bigint] | undefined {
-  if (type.kind !== "integer" || (dialect !== "sqlite" && type.bits === undefined)) return undefined;
-  const width = dialect === "sqlite" ? 64 : type.bits!;
-  // The signed ranges nearly every member has, made once.
-  const known = type.unsigned ? undefined : width === 16 ? INTEGERS.int2 : width === 32 ? INTEGERS.int4 : width === 64 ? INTEGERS.int8 : undefined;
-  if (known) return known;
-  const bits = BigInt(width);
-  return type.unsigned ? [BigInt(0), BigInt(2) ** bits - BigInt(1)] : [-(BigInt(2) ** (bits - BigInt(1))), BigInt(2) ** (bits - BigInt(1)) - BigInt(1)];
-}
-
-function scalar(type: EngineType, written: string, v: unknown, dialect: Dialect, fail: (message: string) => never): unknown {
-  // A SQLite BOOLEAN takes the truth value it returns or a number, as its parameter does
-  // (src/render.ts): the cast its reader writes would read text as the number its digits begin.
-  if (type.kind === "union" && columnKind(type, dialect) === "bool") {
-    if (typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))) return v;
-    return fail(`is ${written}, true or false, or a number; got ${describe(v)}.`);
-  }
-  // A union is either, where the database decides by the value.
-  if (type.kind === "union") {
-    // -0 tries a float member first, which keeps its sign, where an integer member would write 0.
-    const members = Object.is(v, -0) ? [...type.members].sort((a, b) => Number(b.kind === "float") - Number(a.kind === "float")) : type.members;
-    for (const member of members) {
-      try {
-        return scalar(member, written, v, dialect, (message) => {
-          throw new TypeError(message);
-        });
-      } catch {}
-    }
-    return fail(`is ${written}; got ${describe(v)}.`);
-  }
-  const kind = columnKind(type, dialect);
-  const range = integerRange(type, dialect);
-  if (range) {
-    // A 64-bit integer takes its digits too, as its parameter type says; it, and every SQLite
-    // integer, is written as its digits, which JSON reads exactly: on Postgres as text, and
-    // elsewhere as a number where it is one exactly, else as its digits written as they are,
-    // whatever toJSON an app gives BigInt.
-    const wide = kind === "int8";
-    const n = integer(range, wide, written, v, fail, dialect !== "postgres");
-    if (!wide && dialect !== "sqlite") return Number(n);
-    if (dialect === "postgres") return n.toString();
-    const exact = Number(n);
-    return Number.isSafeInteger(exact) ? exact : new Raw(n.toString());
-  }
-  // A MySQL BIT goes as the integer its bits make, as a parameter does (src/values.ts,
-  // `bitsInteger`): JSON_TABLE reads a BIT column's value as an integer, and a string's as the
-  // number its text spells. A BIT(1) takes the truth value `.run()` returns, or 1 or 0.
-  if (dialect === "mysql" && type.kind === "array" && type.label === "bit") {
-    if (!isMysqlBits(type)) {
-      if (typeof v === "boolean" || v === 0 || v === 1) return v;
-      return fail(`is ${written}, true or false, or 1 or 0; got ${describe(v)}.`);
-    }
-    if (!(v instanceof Uint8Array)) return fail(`is ${written}, its bits' bytes, a Uint8Array; got ${describe(v)}.`);
-    const width = type.size?.exact ?? 64;
-    const bits = bitsInteger(v, width);
-    if (bits === undefined) return fail(`is ${written}, at most ${width} bits; got bytes holding more, which the database would refuse.`);
-    return typeof bits === "bigint" ? new Raw(bits.toString()) : bits;
-  }
-  if (type.kind === "uuid") {
-    if (typeof v === "string" && /^\{?[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}\}?$/i.test(v)) return v;
-    return fail(`is ${written}, a UUID in hexadecimal; got ${describe(v)}.`);
-  }
-  switch (kind) {
-    case "float": {
-      const { nan, infinity }: { nan?: true; infinity?: true } = type.kind === "float" ? type : {};
-      if (typeof v !== "number" || (Number.isNaN(v) && !nan) || (Math.abs(v) === Infinity && !infinity)) {
-        return fail(`is ${written}, ${infinity ? (nan ? "a number" : "a number other than NaN") : nan ? "a finite number or NaN" : "a finite number"}; got ${describe(v)}.`);
-      }
-      if (Number.isFinite(v) && !Object.is(v, -0)) return v;
-      // JSON has no number for NaN, an infinity or -0 (JSON.stringify writes null, null and 0).
-      // Postgres's float input reads each from its text; MySQL's and SQLite's JSON readers read -0
-      // from `-0e0`, and SQLite's reads an infinity from a number past a double's range, as SQLite
-      // writes one.
-      if (dialect === "postgres") return postgresLiteral(type, v, fail);
-      return new Raw(Object.is(v, -0) ? "-0e0" : v > 0 ? "9e999" : "-9e999");
-    }
-    case "decimal":
-      return decimal(type, written, v, fail);
-    case "bool":
-      if (typeof v === "boolean") return v;
-      return fail(`is ${written}, true or false; got ${describe(v)}.`);
-    case "text": {
-      if (type.kind !== "string") break;
-      if (typeof v !== "string") return fail(`is ${written}, a string; got ${describe(v)}.`);
-      const n = /\(\s*(\d+)\s*\)/.exec(written)?.[1];
-      // A length counts characters (code points), as Postgres and MySQL count them.
-      if (n !== undefined && [...v].length > Number(n)) fail(`is ${written}, at most ${n} characters; got ${[...v].length}, which the database would refuse or cut.`);
-      return v;
-    }
-    case "vector":
-      // pgvector's vector, as `.run()` returns it, written as the text its input reads.
-      if (Array.isArray(v) && v.length > 0 && v.every((e) => typeof e === "number" && Number.isFinite(e))) return vectorText(v);
-      if (typeof v === "string") return v;
-      return fail(`is ${written}, an array of finite numbers with one at least; got ${describe(v)}.`);
-    case "hstore":
-      // An hstore, as `.run()` returns it, written as the text its input reads.
-      if (v !== null && typeof v === "object") return hstoreText(v, (message) => fail(message.replace(/^is an hstore/, `is ${written}`)));
-      if (typeof v === "string") return v;
-      return fail(`is ${written}, an object of its keys whose values are strings or null; got ${describe(v)}.`);
-    case "timestamptz":
-      // A string that names its zone, as `.run()` returns one; no Date.
-      if (v instanceof Date) return fail(`is ${written}, which takes the instant as a string that names its zone, not a Date: pass date.toISOString() ("2026-10-12T19:06:48.282Z").`);
-      if (typeof v === "string" && zoned.test(v.trim())) return dialect === "postgres" ? postgresYear(v) : v;
-      return fail(`is ${written}, an instant: a string that names its zone ("2026-10-12T19:06:48.282Z", "2026-10-12 19:06:48+09"); got ${describe(v)}, which the server would read in the session's time zone.`);
-    case "timestamp":
-    case "date":
-      if (typeof v === "string") return dialect === "postgres" ? postgresYear(v) : v;
-      return fail(`is ${written}, a wall-clock reading with no zone, which takes its text ("2026-10-12 19:06:48.282", "2026-10-12"), not a Date: drivers write a Date's time in different zones.${v instanceof Date ? "" : ` Got ${describe(v)}.`}`);
-    case "bytes": {
-      // Binary data travels as hexadecimal text: Postgres's own `\x` form, and bare digits that
-      // MySQL's and SQLite's readers decode with unhex().
-      if (!(v instanceof Uint8Array)) return fail(`is ${written}, binary data, a Uint8Array; got ${describe(v)}.`);
-      const n = /\(\s*(\d+)\s*\)/.exec(written)?.[1];
-      if (n !== undefined && v.length > Number(n)) fail(`is ${written}, at most ${n} bytes; got ${v.length}, which the database would refuse or cut.`);
-      let hex = dialect === "postgres" ? "\\x" : "";
-      for (const byte of v) hex += (byte < 16 ? "0" : "") + byte.toString(16);
-      return hex;
-    }
-    case "interval":
-      // `-P1D`, as `.run()` returns a negative interval, in the form Postgres reads.
-      if (typeof v === "string") return postgresInterval(v);
-      if (typeof v === "number") return v;
-      return fail(`is ${written}; got ${describe(v)}.`);
-  }
-  // A type the run time has no rule for (time, inet, …) takes the text the database reads, and
-  // a number or a truth value as JSON writes them.
-  if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") return v;
-  return fail(`is ${written}; got ${describe(v)}.`);
-}
-
-/** An integer in `range`, as a number, a BigInt or, where `digits`, a string of its digits. */
-/**
- * `truth`: MySQL and SQLite, where a truth value is an integer, and a TINYINT(1), BIT(1) or BOOLEAN
- * column returns a boolean, which goes back in as 1 or 0 (the round-trip rule, src/render.ts).
- */
-function integer(range: readonly [bigint, bigint], digits: boolean, written: string, v: unknown, fail: (message: string) => never, truth = false): bigint {
-  let n: bigint;
-  if (typeof v === "bigint") n = v;
-  else if (typeof v === "boolean" && truth) n = BigInt(v ? 1 : 0);
-  else if (typeof v === "number" && Number.isInteger(v)) {
-    if (!Number.isSafeInteger(v)) fail(`is ${written}; ${v} is past 2^53 - 1, where a number stops being exact, so pass it as a BigInt${digits ? " or a string of digits" : ""}.`);
-    n = BigInt(v);
-  } else if (typeof v === "string" && /^[+-]?\d+$/.test(v.trim()) && digits) n = BigInt(v.trim());
-  else return fail(`is ${written}, an integer; got ${describe(v)}.`);
-  if (n < range[0] || n > range[1]) fail(`is ${written}, from ${range[0]} to ${range[1]}; got ${n}.`);
-  return n;
-}
-
-/** MySQL's integer types as a `::` cast names them, each with its range; `unsigned` doubles it from 0. */
-const MYSQL_INTEGERS: Record<string, readonly [bigint, bigint]> = {
-  tinyint: [BigInt(-128), BigInt(127)],
-  smallint: INTEGERS.int2!,
-  int2: INTEGERS.int2!,
-  mediumint: [BigInt(-8388608), BigInt(8388607)],
-  int: INTEGERS.int4!,
-  integer: INTEGERS.int4!,
-  int4: INTEGERS.int4!,
-  bigint: INTEGERS.int8!,
-  int8: INTEGERS.int8!,
-  signed: INTEGERS.int8!,
-};
-
-/**
- * Checks the value of a parameter written `:p::type` on MySQL or SQLite, whose cast turns a value
- * it cannot read into 0 or NULL instead of failing (`CAST('abc' AS SIGNED)` is 0, and SQLite's
- * `CAST('1.9' AS INTEGER)` is 1), against the type as written, before the statement runs; the
- * value is bound as it is. `type` is the engine's type for the parameter. On SQLite every integer
- * is 64 bits, whatever the cast calls it.
- */
-export function checkCast(name: string, written: string, type: EngineType, v: unknown, dialect: Dialect): void {
-  if (v === null || v === undefined) return;
-  const fail = (message: string): never => {
-    throw new ParameterError(`Parameter "${name}" ${message}`);
-  };
-  // SQL Server's CAST fails on a value it cannot read, and the parameter is bound as the cast's own
-  // type: the value is checked against that type, as any parameter's is.
-  if (dialect === "sqlserver") return void check(type, written, v, dialect, fail);
-  const base = written.replace(/\s*\(.*$/, "");
-  const signed = dialect === "sqlite" ? (/int/i.test(base) ? INTEGERS.integer : undefined) : MYSQL_INTEGERS[base.replace(/\s*unsigned$/, "") || "bigint"];
-  if (signed) {
-    const range: readonly [bigint, bigint] = dialect === "mysql" && base.endsWith("unsigned") ? [BigInt(0), signed[1] * BigInt(2) + BigInt(1)] : signed;
-    integer(range, dialect === "mysql" && range[1] >= INTEGERS.int8![1], written, v, fail, true);
-    return;
-  }
-  if (base === "uuid") {
-    scalar({ kind: "uuid" }, written, v, dialect, fail);
-    return;
-  }
-  if (dialect === "mysql" && (base === "date" || base === "time" || base === "datetime" || base === "timestamp")) {
-    wallClock(base, written, v, fail);
-    return;
-  }
-  check(type, written, v, dialect, fail);
-}
-
-/**
- * A date, a time of day or both, as text MySQL's CAST reads without changing it; it turns other
- * text into NULL, an impossible date included, and rounds a fraction finer than the type keeps
- * (`::time` keeps none, and `::datetime` is written as DATETIME(6)).
- */
-function wallClock(base: string, written: string, v: unknown, fail: (message: string) => never): void {
-  const example = base === "date" ? `"2026-10-12"` : base === "time" ? `"19:06:48"` : `"2026-10-12 19:06:48.282"`;
-  if (typeof v !== "string") return void fail(`is ${written}, which takes its text (${example}), not ${describe(v)}${v instanceof Date ? ": drivers write a Date's time in different zones" : ""}.`);
-  const s = v.trim();
-  const keeps = Number(/\(\s*(\d+)\s*\)/.exec(written)?.[1] ?? (base === "time" ? 0 : 6));
-  const m =
-    base === "time"
-      ? /^(-?)(\d{1,3}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?$/.exec(s)
-      : /^(\d{4})-(\d{2})-(\d{2})(?:(?:[T ])(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?$/.exec(s);
-  const ok = (() => {
-    if (!m) return false;
-    if (base === "time") return Number(m[2]) <= 838 && Number(m[3]) < 60 && Number(m[4] ?? 0) < 60 && (m[5] ?? "").length <= keeps;
-    const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
-    const days = new Date(Date.UTC(year, month, 0)).getUTCDate();
-    if (month < 1 || month > 12 || day < 1 || day > days) return false;
-    if (base === "date") return m[4] === undefined;
-    return Number(m[4] ?? 0) < 24 && Number(m[5] ?? 0) < 60 && Number(m[6] ?? 0) < 60 && (m[7] ?? "").length <= keeps;
-  })();
-  if (!ok) fail(`is ${written}, as text like ${example}${keeps > 0 && base !== "date" ? ` with at most ${keeps} digits after the second's point` : base === "time" ? " with no fraction of a second" : ""}; got ${describe(v)}, which MySQL's CAST would make NULL or change.`);
-}
-
-/**
- * A decimal, as a number or as its digits. `numeric(p,s)` keeps `s` digits after the point and
- * `p` in all: a value with more decimals would be rounded, so it is refused, and so is one with
- * more digits before the point than the column holds. NaN and the infinities go where the type
- * holds them (Postgres's numeric; a sized one holds NaN alone) as the text `.run()` returns for
- * them, which numeric's input reads, since JSON has no number for one.
- */
-function decimal(type: EngineType, written: string, v: unknown, fail: (message: string) => never): unknown {
-  const special = typeof v === "number" ? (Number.isFinite(v) ? undefined : String(v)) : typeof v === "string" && ["NaN", "Infinity", "-Infinity"].includes(v) ? v : undefined;
-  if (special !== undefined) {
-    const { nan, infinity }: { nan?: true; infinity?: true } = type.kind === "decimal" ? type : {};
-    if (!(special === "NaN" ? nan : infinity)) return fail(`is ${written}, which holds no ${special === "NaN" ? "NaN" : "infinity"}; got ${special}.`);
-    return special;
-  }
-  let text: string;
-  if (typeof v === "number") text = String(v);
-  else if (typeof v === "string") text = v.trim();
-  else if (typeof v === "bigint") text = v.toString();
-  else return fail(`is ${written}, a decimal: a number or a string of its digits; got ${describe(v)}.`);
-  const m = /^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(text);
-  if (!m || (m[2] === "" && (m[3] ?? "") === "")) return fail(`is ${written}, a decimal: a number or a string of its digits; got ${describe(v)}.`);
-  const mod = /\(\s*(\d+)\s*(?:,\s*(-?\d+)\s*)?\)/.exec(written);
-  if (mod) {
-    const precision = Number(mod[1]);
-    const scale = Number(mod[2] ?? 0);
-    const exponent = Number(m[4] ?? 0);
-    let whole = (m[2] ?? "").replace(/^0+/, "");
-    let fraction = (m[3] ?? "").replace(/0+$/, "");
-    // Shift the point by the exponent.
-    if (exponent > 0) {
-      const moved = fraction.slice(0, exponent).padEnd(exponent, "0");
-      whole = (whole + moved).replace(/^0+/, "");
-      fraction = fraction.slice(exponent);
-    } else if (exponent < 0) {
-      const digits = whole.padStart(-exponent, "0");
-      fraction = (digits.slice(digits.length + exponent) + fraction).replace(/0+$/, "");
-      whole = digits.slice(0, digits.length + exponent).replace(/^0+/, "");
-    }
-    if (fraction.length > scale) fail(`is ${written}, which keeps ${scale} digit${scale === 1 ? "" : "s"} after the point, so ${text} would be rounded.`);
-    if (whole.length > precision - scale) fail(`is ${written}, which holds at most ${precision - scale} digit${precision - scale === 1 ? "" : "s"} before the point; got ${text}.`);
-  }
-  return typeof v === "bigint" ? v.toString() : v;
 }
 
 /**

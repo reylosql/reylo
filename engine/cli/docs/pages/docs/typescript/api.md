@@ -8,10 +8,11 @@ Write a query in a `.sql` file, import it, and run it with your database driver.
 
 ```ts
 import postgres from "postgres";
+import { reylo } from "reylo/postgres";
 import getUser from "./get_user.sql";
 
-const db = postgres(process.env.DATABASE_URL!);
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(postgres(process.env.DATABASE_URL!));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 `get_user.sql`:
@@ -20,39 +21,11 @@ const user = await getUser.run(db, { id: 1 });
 select id, name, email from users where id = :id::int
 ```
 
-Pass your database client as the first argument of `.run()`. It takes a pool, a client, a connection or a [transaction](https://reylo.dev/docs/typescript/api#run) from any [supported driver](https://reylo.dev/docs/typescript/api#run).
+Each driver has its own `reylo()`. Your bundle includes only the driver you import.
 
-## `.sql`
+## Drivers
 
-To get the compiled query, with your database's own placeholders:
-
-```ts
-import getUser from "./get_user.sql";
-
-getUser.sql; // "select id, name, email from users where id = $1::int"
-```
-
-To get the file's contents as written, before Reylo compiles its [parameters](https://reylo.dev/docs/typescript/inference#named-parameters), use `.raw`. Its path in your project is `.source`, for your [logs and traces](https://reylo.dev/docs/typescript/observability).
-
-## `.run()`
-
-To run a query, pass your database client and the query's parameters to `.run()`:
-
-```ts
-import postgres from "postgres";
-import getUser from "./get_user.sql";
-
-const db = postgres(process.env.DATABASE_URL!);
-
-const user = await getUser.run(db, { id: 1 });
-//    ^? const user: {
-//           id: Id<number, "public.users.id">;
-//           name: string;
-//           email: string | null;
-//       } | null
-```
-
-The example above is showing usage with the postgres.js driver, but the `.run()` method accepts connections from all major drivers across the supported dialects. When the database refuses a query, `.run()` throws the driver's error unchanged; [`.try()`](https://reylo.dev/docs/typescript/api#try) returns `{ error }` with uniform fields.
+Wrap your database client once with its driver's `reylo()`.
 
 ### Postgres
 
@@ -60,78 +33,86 @@ The example above is showing usage with the postgres.js driver, but the `.run()`
 
 ```ts
 import pg from "pg";
+import { reylo } from "reylo/pg";
 import getUser from "./get_user.sql";
 
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
+const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL! }));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 `postgres.js`:
 
 ```ts
 import postgres from "postgres";
+import { reylo } from "reylo/postgres";
 import getUser from "./get_user.sql";
 
-const db = postgres(process.env.DATABASE_URL!);
+const db = reylo(postgres(process.env.DATABASE_URL!));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 `Bun.sql`:
 
 ```ts
 import { SQL } from "bun";
+import { reylo } from "reylo/bun-sql";
 import getUser from "./get_user.sql";
 
-const db = new SQL(process.env.DATABASE_URL!);
+const db = reylo(new SQL(process.env.DATABASE_URL!));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **PGlite**:
 
 ```ts
 import { PGlite } from "@electric-sql/pglite";
+import { reylo } from "reylo/pglite";
 import getUser from "./get_user.sql";
 
-const db = new PGlite("./pgdata");
+const db = reylo(new PGlite("./pgdata"));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **Neon**:
 
 ```ts
 import { neon } from "@neondatabase/serverless";
+import { reylo } from "reylo/neon";
 import getUser from "./get_user.sql";
 
-// a query over HTTP
-const db = neon(process.env.DATABASE_URL!);
-const user = await getUser.run(db, { id: 1 });
+// each query over HTTP; its Pool, over a WebSocket, goes to reylo/pg
+const db = reylo(neon(process.env.DATABASE_URL!));
+
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **pg-promise**:
 
 ```ts
 import pgPromise from "pg-promise";
+import { reylo } from "reylo/pg-promise";
 import getUser from "./get_user.sql";
 
 const pgp = pgPromise();
-const db = pgp(process.env.DATABASE_URL!);
+const db = reylo(pgp(process.env.DATABASE_URL!));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **Slonik**:
 
 ```ts
 import { createPool } from "slonik";
+import { reylo } from "reylo/slonik";
 import getUser from "./get_user.sql";
 
-const db = await createPool(process.env.DATABASE_URL!);
+const db = reylo(await createPool(process.env.DATABASE_URL!));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **@vercel/postgres**:
@@ -139,42 +120,49 @@ const user = await getUser.run(db, { id: 1 });
 ```ts
 // deprecated on npm; type-checked against Reylo, not run in its tests
 import { sql } from "@vercel/postgres";
+import { reylo } from "reylo/pg";
 import getUser from "./get_user.sql";
 
-const user = await getUser.run(sql, { id: 1 });
+const db = reylo(sql);
+
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **Drizzle Postgres**:
 
 ```ts
 import { Pool } from "drizzle-orm/postgres/client";
+import { reylo } from "reylo/drizzle";
 import getUser from "./get_user.sql";
 
-const db = new Pool({ url: process.env.DATABASE_URL! });
+const db = reylo(new Pool({ url: process.env.DATABASE_URL! }));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **Drizzle**:
 
 ```ts
 import { drizzle } from "drizzle-orm/node-postgres";
+import { reylo } from "reylo/pg";
 import getUser from "./get_user.sql";
 
-const db = drizzle(process.env.DATABASE_URL!);
+// the entry point of the driver under Drizzle: here, pg
+const db = reylo(drizzle(process.env.DATABASE_URL!));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **Knex**:
 
 ```ts
 import knex from "knex";
+import { reylo } from "reylo/knex";
 import getUser from "./get_user.sql";
 
-const db = knex({ client: "pg", connection: process.env.DATABASE_URL! });
+const db = reylo(knex({ client: "pg", connection: process.env.DATABASE_URL! }));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **Effect**:
@@ -200,11 +188,12 @@ await Effect.runPromise(program.pipe(Effect.provide(db)));
 
 ```ts
 import mysql from "mysql2/promise";
+import { reylo } from "reylo/mysql2";
 import getUser from "./get_user.sql";
 
-const db = mysql.createPool(process.env.DATABASE_URL!);
+const db = reylo(mysql.createPool(process.env.DATABASE_URL!));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **mariadb**:
@@ -212,55 +201,61 @@ const user = await getUser.run(db, { id: 1 });
 ```ts
 // mariadb takes only a mariadb:// URL, which Reylo reads as MySQL
 import mariadb from "mariadb";
+import { reylo } from "reylo/mariadb";
 import getUser from "./get_user.sql";
 
-const db = mariadb.createPool(process.env.DATABASE_URL!);
+const db = reylo(mariadb.createPool(process.env.DATABASE_URL!));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **PlanetScale**:
 
 ```ts
 import { connect } from "@planetscale/database";
+import { reylo } from "reylo/planetscale";
 import getUser from "./get_user.sql";
 
-const db = connect({ url: process.env.DATABASE_URL! });
+const db = reylo(connect({ url: process.env.DATABASE_URL! }));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 `Bun.sql`:
 
 ```ts
 import { SQL } from "bun";
+import { reylo } from "reylo/bun-sql";
 import getUser from "./get_user.sql";
 
-const db = new SQL(process.env.DATABASE_URL!);
+const db = reylo(new SQL(process.env.DATABASE_URL!));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **Drizzle**:
 
 ```ts
 import { drizzle } from "drizzle-orm/mysql2";
+import { reylo } from "reylo/mysql2";
 import getUser from "./get_user.sql";
 
-const db = drizzle(process.env.DATABASE_URL!);
+// the entry point of the driver under Drizzle: here, mysql2
+const db = reylo(drizzle(process.env.DATABASE_URL!));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **Knex**:
 
 ```ts
 import knex from "knex";
+import { reylo } from "reylo/knex";
 import getUser from "./get_user.sql";
 
-const db = knex({ client: "mysql2", connection: process.env.DATABASE_URL! });
+const db = reylo(knex({ client: "mysql2", connection: process.env.DATABASE_URL! }));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **Effect**:
@@ -286,90 +281,98 @@ await Effect.runPromise(program.pipe(Effect.provide(db)));
 
 ```ts
 import Database from "better-sqlite3";
+import { reylo } from "reylo/better-sqlite3";
 import getUser from "./get_user.sql";
 
-const db = new Database("app.db");
+const db = reylo(new Database("app.db"));
 
-const user = await getUser.run(db, { id: 1 });
+const user = db.run(getUser, { id: 1 });
 ```
 
 **node:sqlite**:
 
 ```ts
 import { DatabaseSync } from "node:sqlite";
+import { reylo } from "reylo/node-sqlite";
 import getUser from "./get_user.sql";
 
-const db = new DatabaseSync("app.db");
+const db = reylo(new DatabaseSync("app.db"));
 
-const user = await getUser.run(db, { id: 1 });
+const user = db.run(getUser, { id: 1 });
 ```
 
 **bun:sqlite**:
 
 ```ts
 import { Database } from "bun:sqlite";
+import { reylo } from "reylo/bun-sqlite";
 import getUser from "./get_user.sql";
 
-const db = new Database("app.db");
+const db = reylo(new Database("app.db"));
 
-const user = await getUser.run(db, { id: 1 });
+const user = db.run(getUser, { id: 1 });
 ```
 
 `Bun.sql`:
 
 ```ts
 import { SQL } from "bun";
+import { reylo } from "reylo/bun-sql";
 import getUser from "./get_user.sql";
 
-const db = new SQL({ adapter: "sqlite", filename: "app.db" });
+const db = reylo(new SQL({ adapter: "sqlite", filename: "app.db" }));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **libSQL**:
 
 ```ts
 import { createClient } from "@libsql/client";
+import { reylo } from "reylo/libsql";
 import getUser from "./get_user.sql";
 
-const db = createClient({ url: "file:app.db" });
+const db = reylo(createClient({ url: "file:app.db" }));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **Turso engine**:
 
 ```ts
 import { connect } from "@tursodatabase/database";
+import { reylo } from "reylo/turso";
 import getUser from "./get_user.sql";
 
-const db = await connect("app.db");
+const db = reylo(await connect("app.db"));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **SQLite Wasm**:
 
 ```ts
 import sqlite3InitModule from "@sqlite.org/sqlite-wasm";
+import { reylo } from "reylo/sqlite-wasm";
 import getUser from "./get_user.sql";
 
 const sqlite3 = await sqlite3InitModule();
-const db = new sqlite3.oo1.OpfsDb("/app.db");
+const db = reylo(new sqlite3.oo1.OpfsDb("/app.db"));
 
-const user = await getUser.run(db, { id: 1 });
+const user = db.run(getUser, { id: 1 });
 ```
 
 **Cloudflare D1**:
 
 ```ts
 import type { D1Database } from "@cloudflare/workers-types";
+import { reylo } from "reylo/d1";
 import getUser from "./get_user.sql";
 
 export default {
   async fetch(request: Request, env: { DB: D1Database }) {
-    const user = await getUser.run(env.DB, { id: 1 });
-    return Response.json(user);
+    const db = reylo(env.DB);
+    return Response.json(await db.run(getUser, { id: 1 }));
   },
 };
 ```
@@ -378,11 +381,14 @@ export default {
 
 ```ts
 import { DurableObject } from "cloudflare:workers";
+import { reylo } from "reylo/durable-objects";
 import getUser from "./get_user.sql";
 
 export class Board extends DurableObject {
+  db = reylo(this.ctx.storage);
+
   user(id: number) {
-    return getUser.runSync(this.ctx.storage.sql, { id });
+    return this.db.run(getUser, { id });
   }
 }
 ```
@@ -390,13 +396,13 @@ export class Board extends DurableObject {
 **sqlite3**:
 
 ```ts
-import { promisify } from "node:util";
 import sqlite3 from "sqlite3";
+import { reylo } from "reylo/sqlite3";
 import getUser from "./get_user.sql";
 
-const db = new sqlite3.Database("app.db");
+const db = reylo(new sqlite3.Database("app.db"));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **sqlite**:
@@ -404,33 +410,37 @@ const user = await getUser.run(db, { id: 1 });
 ```ts
 import { open } from "sqlite";
 import sqlite3 from "sqlite3";
+import { reylo } from "reylo/sqlite";
 import getUser from "./get_user.sql";
 
-const db = await open({ filename: "app.db", driver: sqlite3.Database });
+const db = reylo(await open({ filename: "app.db", driver: sqlite3.Database }));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **Drizzle**:
 
 ```ts
 import { drizzle } from "drizzle-orm/better-sqlite3";
+import { reylo } from "reylo/better-sqlite3";
 import getUser from "./get_user.sql";
 
-const db = drizzle("app.db");
+// the entry point of the driver under Drizzle: here, better-sqlite3
+const db = reylo(drizzle("app.db"));
 
-const user = await getUser.run(db, { id: 1 });
+const user = db.run(getUser, { id: 1 });
 ```
 
 **Knex**:
 
 ```ts
 import knex from "knex";
+import { reylo } from "reylo/knex";
 import getUser from "./get_user.sql";
 
-const db = knex({ client: "better-sqlite3", connection: { filename: "app.db" } });
+const db = reylo(knex({ client: "better-sqlite3", connection: { filename: "app.db" } }));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 **Effect**:
@@ -454,18 +464,15 @@ await Effect.runPromise(program.pipe(Effect.provide(db)));
 
 ```ts
 import { createClient } from "@clickhouse/client";
-import createUser from "./create_user.sql";
+import { reylo } from "reylo/clickhouse";
 import getUser from "./get_user.sql";
 
-const db = createClient({ url: process.env.CLICKHOUSE_URL });
+const db = reylo(createClient({ url: process.env.CLICKHOUSE_URL }));
 
-const user = await getUser.run(db, { id: 1 });
-
-// ClickHouse has no transactions: each query is its own
-await createUser.run(db, { id: 2, name: "Ada" });
+const user = await db.run(getUser, { id: 1 });
 ```
 
-The web client, `@clickhouse/client-web`, takes the same queries ([ClickHouse](https://reylo.dev/docs/clickhouse#client)).
+The `@clickhouse/client-web` client takes the same queries ([ClickHouse](https://reylo.dev/docs/clickhouse#client)).
 
 ### SQL Server
 
@@ -473,9 +480,10 @@ The web client, `@clickhouse/client-web`, takes the same queries ([ClickHouse](h
 
 ```ts
 import sql from "mssql";
+import { reylo } from "reylo/mssql";
 import getUser from "./get_user.sql";
 
-const db = await new sql.ConnectionPool({
+const pool = await new sql.ConnectionPool({
   server: "localhost",
   database: "app",
   user: "reylo",
@@ -483,718 +491,39 @@ const db = await new sql.ConnectionPool({
   // decimals as their exact text (SQL Server page)
   options: { decimalAsString: true },
 }).connect();
+const db = reylo(pool);
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 SQL Server support is in preview ([SQL Server](https://reylo.dev/docs/sqlserver#driver)).
 
-### Transactions
+## `.run()`
 
-Pass a transaction's client to `.run()`, as you pass the client:
-
-**Postgres**
-
-**pg**:
-
-```ts
-import pg from "pg";
-import createUser from "./create_user.sql";
-
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
-
-// two inserts in one transaction: both land, or neither
-const client = await db.connect();
-try {
-  await client.query("begin");
-  await createUser.run(client, { name: "Ada" });
-  await createUser.run(client, { name: "Grace" });
-  await client.query("commit");
-} catch (error) {
-  await client.query("rollback");
-  throw error;
-} finally {
-  client.release();
-}
-```
-
-`postgres.js`:
-
-```ts
-import postgres from "postgres";
-import createUser from "./create_user.sql";
-
-const db = postgres(process.env.DATABASE_URL!);
-
-// two inserts in one transaction: both land, or neither
-await db.begin(async (tx) => {
-  await createUser.run(tx, { name: "Ada" });
-  await createUser.run(tx, { name: "Grace" });
-});
-```
-
-`Bun.sql`:
-
-```ts
-import { SQL } from "bun";
-import createUser from "./create_user.sql";
-
-const db = new SQL(process.env.DATABASE_URL!);
-
-// two inserts in one transaction: both land, or neither
-await db.begin(async (tx) => {
-  await createUser.run(tx, { name: "Ada" });
-  await createUser.run(tx, { name: "Grace" });
-});
-```
-
-**PGlite**:
-
-```ts
-import { PGlite } from "@electric-sql/pglite";
-import createUser from "./create_user.sql";
-
-const db = new PGlite("./pgdata");
-
-// two inserts in one transaction: both land, or neither
-await db.transaction(async (tx) => {
-  await createUser.run(tx, { name: "Ada" });
-  await createUser.run(tx, { name: "Grace" });
-});
-```
-
-**Neon**:
-
-```ts
-import { Pool } from "@neondatabase/serverless";
-import createUser from "./create_user.sql";
-
-// a transaction takes a Pool, over a WebSocket: both inserts land, or neither
-const pool = new Pool({ connectionString: process.env.DATABASE_URL! });
-const client = await pool.connect();
-try {
-  await client.query("begin");
-  await createUser.run(client, { name: "Ada" });
-  await createUser.run(client, { name: "Grace" });
-  await client.query("commit");
-} catch (error) {
-  await client.query("rollback");
-  throw error;
-} finally {
-  client.release();
-}
-```
-
-**pg-promise**:
-
-```ts
-import pgPromise from "pg-promise";
-import createUser from "./create_user.sql";
-
-const pgp = pgPromise();
-const db = pgp(process.env.DATABASE_URL!);
-
-// two inserts in one transaction: both land, or neither
-await db.tx(async (tx) => {
-  await createUser.run(tx, { name: "Ada" });
-  await createUser.run(tx, { name: "Grace" });
-});
-```
-
-**Slonik**:
-
-```ts
-import { createPool } from "slonik";
-import createUser from "./create_user.sql";
-
-const db = await createPool(process.env.DATABASE_URL!);
-
-// two inserts in one transaction: both land, or neither
-await db.transaction(async (tx) => {
-  await createUser.run(tx, { name: "Ada" });
-  await createUser.run(tx, { name: "Grace" });
-});
-```
-
-**@vercel/postgres**:
-
-```ts
-// deprecated on npm; type-checked against Reylo, not run in its tests
-import { sql } from "@vercel/postgres";
-import createUser from "./create_user.sql";
-
-// two inserts in one transaction: both land, or neither
-const client = await sql.connect();
-try {
-  await client.query("begin");
-  await createUser.run(client, { name: "Ada" });
-  await createUser.run(client, { name: "Grace" });
-  await client.query("commit");
-} catch (error) {
-  await client.query("rollback");
-  throw error;
-} finally {
-  client.release();
-}
-```
-
-**Drizzle Postgres**:
-
-```ts
-import { Pool } from "drizzle-orm/postgres/client";
-import createUser from "./create_user.sql";
-
-const db = new Pool({ url: process.env.DATABASE_URL! });
-
-// two inserts in one transaction: both land, or neither
-await db.transaction(async (tx) => {
-  await createUser.run(tx, { name: "Ada" });
-  await createUser.run(tx, { name: "Grace" });
-});
-```
-
-**Drizzle**:
-
-```ts
-import { drizzle } from "drizzle-orm/node-postgres";
-import createUser from "./create_user.sql";
-
-const db = drizzle(process.env.DATABASE_URL!);
-
-// two inserts in one transaction: both land, or neither
-await db.transaction(async (tx) => {
-  await createUser.run(tx, { name: "Ada" });
-  await createUser.run(tx, { name: "Grace" });
-});
-```
-
-**Knex**:
-
-```ts
-import knex from "knex";
-import createUser from "./create_user.sql";
-
-const db = knex({ client: "pg", connection: process.env.DATABASE_URL! });
-
-// two inserts in one transaction: both land, or neither
-await db.transaction(async (trx) => {
-  await createUser.run(trx, { name: "Ada" });
-  await createUser.run(trx, { name: "Grace" });
-});
-```
-
-**Effect**:
-
-```ts
-import { Effect, Redacted } from "effect";
-import { PgClient } from "@effect/sql-pg";
-import { SqlClient } from "effect/sql";
-import { effect } from "reylo/effect";
-import createUser from "./create_user.sql";
-
-const db = PgClient.layer({ url: Redacted.make(process.env.DATABASE_URL!) });
-
-// two inserts in one transaction: both land, or neither
-const program = Effect.gen(function* () {
-  const sql = yield* SqlClient.SqlClient;
-  yield* sql.withTransaction(
-    Effect.gen(function* () {
-      yield* effect(createUser, { name: "Ada" });
-      yield* effect(createUser, { name: "Grace" });
-    }),
-  );
-});
-
-await Effect.runPromise(program.pipe(Effect.provide(db)));
-```
-
-**MySQL**
-
-**mysql2**:
-
-```ts
-import mysql from "mysql2/promise";
-import createUser from "./create_user.sql";
-
-const db = mysql.createPool(process.env.DATABASE_URL!);
-
-// two inserts in one transaction: both land, or neither
-const conn = await db.getConnection();
-try {
-  await conn.beginTransaction();
-  await createUser.run(conn, { name: "Ada" });
-  await createUser.run(conn, { name: "Grace" });
-  await conn.commit();
-} catch (error) {
-  await conn.rollback();
-  throw error;
-} finally {
-  conn.release();
-}
-```
-
-**mariadb**:
-
-```ts
-// mariadb takes only a mariadb:// URL, which Reylo reads as MySQL
-import mariadb from "mariadb";
-import createUser from "./create_user.sql";
-
-const db = mariadb.createPool(process.env.DATABASE_URL!);
-
-// two inserts in one transaction: both land, or neither
-const conn = await db.getConnection();
-try {
-  await conn.beginTransaction();
-  await createUser.run(conn, { name: "Ada" });
-  await createUser.run(conn, { name: "Grace" });
-  await conn.commit();
-} catch (error) {
-  await conn.rollback();
-  throw error;
-} finally {
-  conn.release();
-}
-```
-
-**PlanetScale**:
-
-```ts
-import { connect } from "@planetscale/database";
-import createUser from "./create_user.sql";
-
-const db = connect({ url: process.env.DATABASE_URL! });
-
-// two inserts in one transaction: both land, or neither
-await db.transaction(async (tx) => {
-  await createUser.run(tx, { name: "Ada" });
-  await createUser.run(tx, { name: "Grace" });
-});
-```
-
-`Bun.sql`:
-
-```ts
-import { SQL } from "bun";
-import createUser from "./create_user.sql";
-
-const db = new SQL(process.env.DATABASE_URL!);
-
-// two inserts in one transaction: both land, or neither
-await db.begin(async (tx) => {
-  await createUser.run(tx, { name: "Ada" });
-  await createUser.run(tx, { name: "Grace" });
-});
-```
-
-**Drizzle**:
-
-```ts
-import { drizzle } from "drizzle-orm/mysql2";
-import createUser from "./create_user.sql";
-
-const db = drizzle(process.env.DATABASE_URL!);
-
-// two inserts in one transaction: both land, or neither
-await db.transaction(async (tx) => {
-  await createUser.run(tx, { name: "Ada" });
-  await createUser.run(tx, { name: "Grace" });
-});
-```
-
-**Knex**:
-
-```ts
-import knex from "knex";
-import createUser from "./create_user.sql";
-
-const db = knex({ client: "mysql2", connection: process.env.DATABASE_URL! });
-
-// two inserts in one transaction: both land, or neither
-await db.transaction(async (trx) => {
-  await createUser.run(trx, { name: "Ada" });
-  await createUser.run(trx, { name: "Grace" });
-});
-```
-
-**Effect**:
-
-```ts
-import { Effect, Redacted } from "effect";
-import { MysqlClient } from "@effect/sql-mysql2";
-import { SqlClient } from "effect/sql";
-import { effect } from "reylo/effect";
-import createUser from "./create_user.sql";
-
-const db = MysqlClient.layer({ url: Redacted.make(process.env.DATABASE_URL!) });
-
-// two inserts in one transaction: both land, or neither
-const program = Effect.gen(function* () {
-  const sql = yield* SqlClient.SqlClient;
-  yield* sql.withTransaction(
-    Effect.gen(function* () {
-      yield* effect(createUser, { name: "Ada" });
-      yield* effect(createUser, { name: "Grace" });
-    }),
-  );
-});
-
-await Effect.runPromise(program.pipe(Effect.provide(db)));
-```
-
-**SQLite**
-
-**better-sqlite3**:
-
-```ts
-import Database from "better-sqlite3";
-import createUser from "./create_user.sql";
-
-const db = new Database("app.db");
-
-// two inserts in one transaction: both land, or neither
-// the function must not await, so it runs .runSync()
-db.transaction(() => {
-  createUser.runSync(db, { name: "Ada" });
-  createUser.runSync(db, { name: "Grace" });
-})();
-```
-
-**node:sqlite**:
-
-```ts
-import { DatabaseSync } from "node:sqlite";
-import createUser from "./create_user.sql";
-
-const db = new DatabaseSync("app.db");
-
-// two inserts in one transaction: both land, or neither
-db.exec("begin");
-try {
-  createUser.runSync(db, { name: "Ada" });
-  createUser.runSync(db, { name: "Grace" });
-  db.exec("commit");
-} catch (error) {
-  db.exec("rollback");
-  throw error;
-}
-```
-
-**bun:sqlite**:
-
-```ts
-import { Database } from "bun:sqlite";
-import createUser from "./create_user.sql";
-
-const db = new Database("app.db");
-
-// two inserts in one transaction: both land, or neither
-// the function must not await, so it runs .runSync()
-db.transaction(() => {
-  createUser.runSync(db, { name: "Ada" });
-  createUser.runSync(db, { name: "Grace" });
-})();
-```
-
-`Bun.sql`:
-
-```ts
-import { SQL } from "bun";
-import createUser from "./create_user.sql";
-
-const db = new SQL({ adapter: "sqlite", filename: "app.db" });
-
-// two inserts in one transaction: both land, or neither
-await db.begin(async (tx) => {
-  await createUser.run(tx, { name: "Ada" });
-  await createUser.run(tx, { name: "Grace" });
-});
-```
-
-**libSQL**:
-
-```ts
-import { createClient } from "@libsql/client";
-import createUser from "./create_user.sql";
-
-const db = createClient({ url: "file:app.db" });
-
-// two inserts in one transaction: both land, or neither
-const tx = await db.transaction("write");
-try {
-  await createUser.run(tx, { name: "Ada" });
-  await createUser.run(tx, { name: "Grace" });
-  await tx.commit();
-} finally {
-  tx.close();
-}
-```
-
-**Turso engine**:
-
-```ts
-import { connect } from "@tursodatabase/database";
-import createUser from "./create_user.sql";
-
-const db = await connect("app.db");
-
-// two inserts in one transaction: both land, or neither
-await db.transactionAsync(async (tx) => {
-  await createUser.run(tx, { name: "Ada" });
-  await createUser.run(tx, { name: "Grace" });
-})();
-```
-
-**SQLite Wasm**:
-
-```ts
-import sqlite3InitModule from "@sqlite.org/sqlite-wasm";
-import createUser from "./create_user.sql";
-
-const sqlite3 = await sqlite3InitModule();
-const db = new sqlite3.oo1.OpfsDb("/app.db");
-
-// two inserts in one transaction: both land, or neither
-// the function must not await, so it runs .runSync()
-db.transaction(() => {
-  createUser.runSync(db, { name: "Ada" });
-  createUser.runSync(db, { name: "Grace" });
-});
-```
-
-**Durable Objects**:
-
-```ts
-import { DurableObject } from "cloudflare:workers";
-import createUser from "./create_user.sql";
-
-export class Board extends DurableObject {
-  // two inserts in one transaction: both land, or neither
-  addPair() {
-    const sql = this.ctx.storage.sql;
-    this.ctx.storage.transactionSync(() => {
-      createUser.runSync(sql, { name: "Ada" });
-      createUser.runSync(sql, { name: "Grace" });
-    });
-  }
-}
-```
-
-**sqlite3**:
-
-```ts
-import { promisify } from "node:util";
-import sqlite3 from "sqlite3";
-import createUser from "./create_user.sql";
-
-const db = new sqlite3.Database("app.db");
-
-// two inserts in one transaction: both land, or neither
-const exec = promisify(db.exec.bind(db));
-await exec("begin");
-try {
-  await createUser.run(db, { name: "Ada" });
-  await createUser.run(db, { name: "Grace" });
-  await exec("commit");
-} catch (error) {
-  await exec("rollback");
-  throw error;
-}
-```
-
-**sqlite**:
-
-```ts
-import { open } from "sqlite";
-import sqlite3 from "sqlite3";
-import createUser from "./create_user.sql";
-
-const db = await open({ filename: "app.db", driver: sqlite3.Database });
-
-// two inserts in one transaction: both land, or neither
-await db.exec("begin");
-try {
-  await createUser.run(db, { name: "Ada" });
-  await createUser.run(db, { name: "Grace" });
-  await db.exec("commit");
-} catch (error) {
-  await db.exec("rollback");
-  throw error;
-}
-```
-
-**Drizzle**:
-
-```ts
-import { drizzle } from "drizzle-orm/better-sqlite3";
-import createUser from "./create_user.sql";
-
-const db = drizzle("app.db");
-
-// two inserts in one transaction: both land, or neither
-db.transaction((tx) => {
-  createUser.runSync(tx, { name: "Ada" });
-  createUser.runSync(tx, { name: "Grace" });
-});
-```
-
-**Knex**:
-
-```ts
-import knex from "knex";
-import createUser from "./create_user.sql";
-
-const db = knex({ client: "better-sqlite3", connection: { filename: "app.db" } });
-
-// two inserts in one transaction: both land, or neither
-await db.transaction(async (trx) => {
-  await createUser.run(trx, { name: "Ada" });
-  await createUser.run(trx, { name: "Grace" });
-});
-```
-
-**Effect**:
-
-```ts
-import { Effect } from "effect";
-import { SqliteClient } from "@effect/sql-sqlite-node";
-import { SqlClient } from "effect/sql";
-import { effect } from "reylo/effect";
-import createUser from "./create_user.sql";
-
-const db = SqliteClient.layer({ filename: "app.db" });
-
-// two inserts in one transaction: both land, or neither
-const program = Effect.gen(function* () {
-  const sql = yield* SqlClient.SqlClient;
-  yield* sql.withTransaction(
-    Effect.gen(function* () {
-      yield* effect(createUser, { name: "Ada" });
-      yield* effect(createUser, { name: "Grace" });
-    }),
-  );
-});
-
-await Effect.runPromise(program.pipe(Effect.provide(db)));
-```
-
-**SQL Server**
-
-**mssql**:
-
-```ts
-import sql from "mssql";
-import createUser from "./create_user.sql";
-
-const db = await new sql.ConnectionPool({
-  server: "localhost",
-  database: "app",
-  user: "reylo",
-  password: process.env.DB_PASSWORD,
-  // decimals as their exact text (SQL Server page)
-  options: { decimalAsString: true },
-}).connect();
-
-// two inserts in one transaction: both land, or neither
-const tx = new sql.Transaction(db);
-await tx.begin();
-try {
-  await createUser.run(tx, { name: "Ada", email: "ada@example.com" });
-  await createUser.run(tx, { name: "Grace", email: "grace@example.com" });
-} catch (error) {
-  // SQL Server may have rolled it back already
-  await tx.rollback().catch(() => {});
-  throw error;
-}
-await tx.commit();
-```
-
-On Postgres, an error aborts its transaction. Pass `{ savepoint: true }` to run a query in a savepoint instead. When the query fails, Reylo rolls back to the savepoint and the transaction carries on:
-
-```ts
-import postgres from "postgres";
-import createUser from "./create_user.sql";
-
-const db = postgres(process.env.DATABASE_URL!);
-
-await db.begin(async (tx) => {
-  const ada = await createUser.try(tx, { name: "Ada" }, { savepoint: true });
-  await createUser.run(tx, { name: "Grace" }); // runs even when Ada's insert failed
-});
-```
-
-It takes a transaction's client: a pool is refused.
-
-### Cancellation (preview)
-
-Pass `{ signal }` as the third argument to `.run()` or `.try()` to cancel a query or set a timeout:
+To run a query, pass it to `.run()` with its parameters:
 
 ```ts
 import getUser from "./get_user.sql";
-import listPosts from "./list_posts.sql";
 
-const controller = new AbortController();
-const user = await getUser.run(db, { id: 1 }, { signal: controller.signal });
-
-// a query with no parameters takes {} (or undefined) before the options
-const posts = await listPosts.run(db, {}, { signal: AbortSignal.timeout(5000) });
+const user = await db.run(getUser, { id: 1 });
+//    ^? const user: {
+//           id: Id<number, "public.users.id">;
+//           name: string;
+//           email: string | null;
+//       } | null
 ```
 
-How cancellation behaves:
+When the database refuses a query, `.run()` throws the driver's error unchanged.
 
-- If the signal is already aborted, `.run()` rejects with `signal.reason` without contacting the database.
-- Mid-statement cancellation depends on your driver. See the driver notes for [Postgres](https://reylo.dev/docs/postgres#drivers), [MySQL](https://reylo.dev/docs/mysql#drivers), [SQLite](https://reylo.dev/docs/sqlite#drivers), [ClickHouse](https://reylo.dev/docs/clickhouse#client) and [SQL Server](https://reylo.dev/docs/sqlserver#driver).
-- A cancelled call rejects with `signal.reason` and removes its listener, so one signal can serve many calls. Inside a transaction, a cancelled query fails the transaction like any error.
-- You can't pass a signal to `.runSync()`, `.trySync()` or `.bindClient()`. Passing a bare `AbortSignal`, an unknown option or `signal` inside the parameters object rejects with a `TypeError`.
-
-## `stream()`
-
-To stream rows from a Postgres cursor, install `pg-cursor` alongside `pg`:
-
-```ts
-import pg from "pg";
-import { stream } from "reylo";
-import userPosts from "./user_posts.sql";
-
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
-for await (const post of stream(pool, userPosts, { user_id: 1 })) {
-  console.log(post);
-}
-```
-
-Reylo fetches 128 rows first, then aims for 4 MiB per page. To set a fixed page size or a timeout, pass options after the parameters:
-
-```ts
-import pg from "pg";
-import { stream } from "reylo";
-import userPosts from "./user_posts.sql";
-
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
-const params = { user_id: 1 };
-const options = { pageSize: 512, signal: AbortSignal.timeout(5000) };
-for await (const post of stream(pool, userPosts, params, options)) {
-  console.log(post);
-}
-```
-
-Each cursor holds a pool connection until it closes. Don't wait for another query on an exhausted pool inside the loop.
-
-- Use a read-only query with `many` cardinality and built-in Postgres column types. Reylo rejects unsupported queries rather than buffering the result.
-- For a query without parameters, use `stream(pool, query)` or `stream(pool, query, options)`.
-- Leave `pg-cursor` external when bundling. Use a pool without pipelining or `query_timeout`.
-- A page holds 1 to 8192 rows. Reylo requests the next page only after you consume the current one.
-- A `break` or `throw` closes the cursor. Aborting rejects with `signal.reason` and discards the connection if the cursor is still open. A signal requires a server that supports `client_connection_check_interval`.
-
-## `.runSync()`
-
-For databases that support synchronous operations, you can use `.runSync()`.
+Synchronous SQLite drivers return the result directly, with no promise to await:
 
 ```ts
 import Database from "better-sqlite3";
+import { reylo } from "reylo/better-sqlite3";
 import getUser from "./get_user.sql";
 
-const db = new Database("app.db");
-const user = getUser.runSync(db, { id: 1 });
+const db = reylo(new Database("app.db"));
+const user = db.run(getUser, { id: 1 });
 //    ^? const user: {
 //           id: number;
 //           name: string;
@@ -1202,15 +531,33 @@ const user = getUser.runSync(db, { id: 1 });
 //       } | null
 ```
 
-It works on these drivers:
+Synchronous drivers:
 
-> **Supported drivers.** - `better-sqlite3`
-> - `node:sqlite`
-> - `bun:sqlite`
-> - the `Database` of `@tursodatabase/database/compat`
-> - an `oo1` database of `@sqlite.org/sqlite-wasm`
-> - the `Database` of `sql.js`
-> - a Durable Object's `ctx.storage.sql`
+- `better-sqlite3`, `node:sqlite`, and `bun:sqlite`
+- SQLite Wasm and `sql.js`
+- Cloudflare Durable Objects storage
+
+## Cancellation (preview)
+
+Pass `{ signal }` after the parameters to cancel a query or set a timeout:
+
+```ts
+import getUser from "./get_user.sql";
+import listPosts from "./list_posts.sql";
+
+const controller = new AbortController();
+const user = await db.run(getUser, { id: 1 }, { signal: controller.signal });
+
+// a query with no parameters takes {} (or undefined) before the options
+const posts = await db.run(listPosts, {}, { signal: AbortSignal.timeout(5000) });
+```
+
+How cancellation behaves:
+
+- If the signal is already aborted, `.run()` rejects with `signal.reason` without contacting the database.
+- Mid-statement cancellation depends on your driver. See the driver notes for [Postgres](https://reylo.dev/docs/postgres#drivers), [MySQL](https://reylo.dev/docs/mysql#drivers), [SQLite](https://reylo.dev/docs/sqlite#drivers), [ClickHouse](https://reylo.dev/docs/clickhouse#client) and [SQL Server](https://reylo.dev/docs/sqlserver#driver).
+- A cancelled call rejects with `signal.reason` and removes its listener, so one signal can serve many calls. Inside a transaction, a cancelled query fails the transaction like any error.
+- Synchronous drivers do not take a signal.
 
 ## `.try()`
 
@@ -1221,7 +568,7 @@ To get your database's errors as values, use `.try()`. It returns `{ value }`, o
 ```ts
 import createUser from "./create_user.sql";
 
-const result = await createUser.try(db, {
+const result = await db.try(createUser, {
   name: "Ada",
   email: "ada@example.com",
 });
@@ -1236,7 +583,7 @@ if (result.error?.code === "23505") {
 ```ts
 import createUser from "./create_user.sql";
 
-const result = await createUser.try(db, {
+const result = await db.try(createUser, {
   name: "Ada",
   email: "ada@example.com",
 });
@@ -1251,7 +598,7 @@ if (result.error?.errno === 1062) {
 ```ts
 import createUser from "./create_user.sql";
 
-const result = await createUser.try(db, {
+const result = await db.try(createUser, {
   name: "Ada",
   email: "ada@example.com",
 });
@@ -1266,7 +613,7 @@ if (result.error?.code === "SQLITE_CONSTRAINT_UNIQUE") {
 ```ts
 import createUser from "./create_user.sql";
 
-const result = await createUser.try(db, {
+const result = await db.try(createUser, {
   id: 1,
   name: "Ada",
 });
@@ -1282,7 +629,7 @@ if (result.error?.number === 252) {
 ```ts
 import createUser from "./create_user.sql";
 
-const result = await createUser.try(db, {
+const result = await db.try(createUser, {
   name: "Ada",
   email: "ada@example.com",
 });
@@ -1339,80 +686,162 @@ To name an error, as in a log, import its database's list of names:
 import { postgresErrors } from "reylo";
 import createUser from "./create_user.sql";
 
-const result = await createUser.try(db, { name: "Ada", email: "ada@example.com" });
+const result = await db.try(createUser, { name: "Ada", email: "ada@example.com" });
 if (result.error) console.error(postgresErrors[result.error.code]); // "unique_violation"
 ```
 
-The lists are `postgresErrors`, `mysqlErrors`, and `clickhouseErrors`. A bundle holds a list only where the app imports it.
+The error maps are `postgresErrors`, `mysqlErrors`, and `clickhouseErrors`. Your bundle includes a map only if you import it.
 
 Reylo also narrows each error to the names it can carry. A unique violation names one of the unique keys of the tables the query writes. A trigger or function of your own turns this off. Your database's page lists what it narrows.
 
 - Each driver's error is read into the same fields, and the driver's own error is the `cause`. Any other error, such as a refused connection, still throws.
 - A cancelled query rejects with `signal.reason` instead of returning `{ error }`, even when the database reports a cancel error. Any other database error from the query still comes back as `{ error }`.
-- The file exports the error's type as `QueryError`. On a synchronous SQLite driver, `.trySync()` returns the result itself.
-- On Postgres, any error aborts its transaction, even one `.try()` returned. Every later statement in it fails, and the transaction rolls back. MySQL, SQLite, and SQL Server keep it open after most errors. On Postgres, [`{ savepoint: true }`](https://reylo.dev/docs/typescript/api#transactions) lets a transaction carry on after one.
+- The file exports the error's type as `QueryError`.
+- In a [transaction](https://reylo.dev/docs/typescript/api#transactions), `tx.try()` lets the transaction continue after a database error, including on Postgres. A MySQL `ER_LOCK_DEADLOCK` (errno 1213) rolls back the whole transaction and makes later calls on `tx` throw.
 
-## `.readOnly`
+## `.transaction()`
 
-To tell whether a query only reads, read `.readOnly`:
-
-```ts
-import getUser from "./get_user.sql";
-
-getUser.readOnly;
-//      ^? Postgres: Query<{ id: number; }, { id: Id<number, "public.users.id">; name: string; email: string | null; }, "maybeOne", "postgres", QueryError>.readOnly: boolean
-//         MySQL: Query<{ id: number; }, { id: number; name: string; email: string | null; }, "maybeOne", "mysql", QueryError>.readOnly: boolean
-//         SQLite: Query<{ id: number; }, { id: number; name: string; email: string | null; }, "maybeOne", "sqlite", QueryError>.readOnly: boolean
-//         SQL Server: Query<{ id: number; }, { id: number; name: string; email: string | null; }, "maybeOne", "sqlserver", Readonly<SqlserverErrorFields>>.readOnly: boolean
-```
-
-It is `true` only when the query can't write or have side effects, so it's safe to retry after a lost connection. It is `false` whenever Reylo can't tell, or for:
-
-- Writes (including after `with`, in `into`, or through a view, policy, or function), row locks, and session changes (`set`, user variables, `set_config`, or named and advisory locks).
-- Queries that reach outside the database (linked servers, files, or remote hosts) or run code Reylo can't read.
-
-On Postgres, a function from you or an extension counts by its declared volatility (`volatile` by default). On MySQL, a query that calls a stored function is always `false`. On SQL Server, a query that reads tables is `false` for a login without `VIEW DEFINITION`.
-
-When `.extend()` adds a filter or sort to the SQL, `.readOnly` is `false`. Reylo hasn't analyzed that SQL. Paging and counting keep the statement's own flag. A count drops sorts, so only a filter makes its `.readOnly` `false`.
-
-## `.bindClient()`
-
-To bind the query to a client, call `.bindClient()`:
+To run queries in one transaction, pass a function to `.transaction()`. Both inserts land, or neither:
 
 ```ts
-import getUser from "./get_user.sql";
+import createUser from "./create_user.sql";
 
-const get = getUser.bindClient(db);
-const user = await get({ id: 1 });
+await db.transaction(async (tx) => {
+  await tx.run(createUser, { name: "Ada" });
+  await tx.run(createUser, { name: "Grace" });
+});
 ```
 
-## `.bindParams()`
+It commits when your function returns, and resolves to what it returned. When your function throws, it rolls back and throws the same error.
 
-To bind parameters without running the query, call `.bindParams()`:
+Open a transaction inside another to undo only part of the work:
 
 ```ts
-import getUser from "./get_user.sql";
+import createUser from "./create_user.sql";
 
-const bound = getUser.bindParams({ id: 1 });
+await db.transaction(async (tx) => {
+  await tx.run(createUser, { name: "Ada" });
+  try {
+    await tx.transaction(async (inner) => {
+      await inner.run(createUser, { name: "Grace" });
+      await sendInvite("Grace"); // when this throws, only Grace is undone
+    });
+  } catch (error) {
+    console.error(error);
+  }
+});
 ```
 
-Parameters are type-checked in `.bindParams()`. Pass bound queries to [`batch()`](https://reylo.dev/docs/typescript/api#batch) to run them atomically in one request.
+An inner transaction runs on a savepoint. So does `tx.try()` on Postgres, where a failed query would otherwise end the transaction.
 
-## `batch()` (preview)
+To write a helper that accepts either `db` or a transaction, type its parameter as `Transaction`:
 
-To run bound queries atomically on a driver with native batching, pass them to `batch()`:
+```ts
+import type { Transaction } from "reylo/postgres";
+import createUser from "./create_user.sql";
+
+const addPair = async (tx: Transaction) => {
+  await tx.run(createUser, { name: "Ada" });
+  await tx.run(createUser, { name: "Grace" });
+};
+await db.transaction(addPair);
+```
+
+How transactions behave:
+
+- Run each query on the `tx` your function is given, and await it. A call after the transaction has ended throws.
+- Calls started together on one transaction run in start order on every driver. With `Promise.all()` or a nested transaction beside a query, a rollback never undoes the sibling query.
+- Calling `db.run()` inside `db.transaction()` throws on single-connection clients such as `pg.Client` or SQLite, saying to use `tx`. On a pool, it runs on another connection outside the transaction.
+- On synchronous SQLite drivers, pass a synchronous function rather than `async`.
+- On SQLite, a transaction Reylo opens takes the write lock when it starts (`begin immediate`), so another connection can't write between your reads and your writes. While another connection holds the lock, `db.transaction()` waits for your driver's busy timeout, then throws `SQLITE_BUSY` without running your function.
+- ClickHouse has no transactions. D1 and Neon's `neon()` run several queries as one [batch](https://reylo.dev/docs/typescript/api#batch).
+
+To run queries in a transaction your driver opened, wrap the client it gives you:
+
+```ts
+import postgres from "postgres";
+import { reylo } from "reylo/postgres";
+import createUser from "./create_user.sql";
+
+const sql = postgres(process.env.DATABASE_URL!);
+
+await sql.begin(async (client) => {
+  const tx = reylo(client);
+  await tx.run(createUser, { name: "Ada" });
+});
+```
+
+Inside `db.transaction()`, Reylo waits for every call before ending and stops after a MySQL deadlock. When your own code manages the transaction:
+
+- Await every Reylo call before beginning, committing, or rolling back on that connection. For concurrent calls, use `Promise.allSettled()` instead of `Promise.all()`. If one rejects early, unfinished calls or nested transactions can run after rollback and commit.
+- On MySQL, await each call in turn and throw if `.try()` returns a deadlock. The server has already rolled back the transaction, so concurrent or later calls commit on their own.
+
+## `.stream()`
+
+On `pg` and postgres.js, `.stream()` reads a query's rows a page at a time:
+
+**pg**:
+
+```ts
+import pg from "pg";
+import { reylo } from "reylo/pg";
+import userPosts from "./user_posts.sql";
+
+const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL! }));
+for await (const post of db.stream(userPosts, { user_id: 1 })) {
+  console.log(post);
+}
+```
+
+`postgres.js`:
+
+```ts
+import postgres from "postgres";
+import { reylo } from "reylo/postgres";
+import userPosts from "./user_posts.sql";
+
+const db = reylo(postgres(process.env.DATABASE_URL!));
+for await (const post of db.stream(userPosts, { user_id: 1 })) {
+  console.log(post);
+}
+```
+
+The first page returns 128 rows, and later pages target about 4 MB. Pass a fixed page size or timeout after the parameters:
+
+```ts
+import pg from "pg";
+import { reylo } from "reylo/pg";
+import userPosts from "./user_posts.sql";
+
+const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL! }));
+const options = { pageSize: 512, signal: AbortSignal.timeout(5000) };
+for await (const post of db.stream(userPosts, { user_id: 1 }, options)) {
+  console.log(post);
+}
+```
+
+A stream holds a pool connection until it finishes. Avoid awaiting another query on an exhausted pool inside the loop:
+
+- Only read-only queries that return a list are accepted.
+- The next page is fetched once you've read the current one.
+- Breaking, throwing, or aborting releases the connection.
+- Its cursor runs in a read-only transaction, so it works through a pooler such as PgBouncer.
+
+## `.batch()` (preview)
+
+On a driver with a batch of its own, `.batch()` runs several queries in one request. Either all of them land, or none:
 
 **Neon**:
 
 ```ts
 import { neon } from "@neondatabase/serverless";
-import { batch } from "reylo";
+import { reylo } from "reylo/neon";
 import createUser from "./create_user.sql";
 import getUser from "./get_user.sql";
 
-const sql = neon(process.env.DATABASE_URL!);
+const db = reylo(neon(process.env.DATABASE_URL!));
 
-const [, user] = await batch(sql, [
+const [, user] = await db.batch([
   createUser.bindParams({ name: "Ada" }),
   getUser.bindParams({ id: 1 }),
 ]);
@@ -1422,63 +851,60 @@ const [, user] = await batch(sql, [
 
 ```ts
 import { createClient } from "@libsql/client";
-import { batch } from "reylo";
+import { reylo } from "reylo/libsql";
 import createUser from "./create_user.sql";
 import getUser from "./get_user.sql";
 
-const db = createClient({
+const client = createClient({
   url: process.env.DATABASE_URL!,
   authToken: process.env.DATABASE_AUTH_TOKEN,
   intMode: "bigint",
 });
+const db = reylo(client);
 
-const [, user] = await batch(db, [
+const [, user] = await db.batch([
   createUser.bindParams({ name: "Ada" }),
   getUser.bindParams({ id: 1 }),
 ]);
 ```
 
-The return value is a tuple of each query's `.run()` result, or an array when built with `.map()`. Parameters are checked and encoded before sending. If any statement fails, `batch()` rejects with the driver's error and writes nothing. An error starting with "The batch committed" happened while reading a result after every write landed. On libSQL, set `intMode: "bigint"`: with the default, an integer past 2^53 throws a `RangeError`, which over `libsql://` can come after the commit.
+The return value is a tuple of each query's `.run()` result, or an array when built with `.map()`. Parameters are validated before sending. If any statement fails, nothing is written and `.batch()` rejects with the driver's error.
 
-Supported clients:
+Supported drivers:
 
-- **Neon (`@neondatabase/serverless` 0.9.5+):** The `neon()` HTTP function, sent as one `sql.transaction([...])` HTTP request.
-- **libSQL (`@libsql/client`):** A client (`libsql://` or `file:`) or a transaction from `client.transaction()`.
-- **Turso's engine (`@tursodatabase/database` 0.7+):** The `connect()` database, a `.transactionAsync()` transaction, or the synchronous `Database` from `@tursodatabase/database/compat`.
-- **Cloudflare D1:** A D1 binding or a session from `.withSession()` ([D1 batches](https://reylo.dev/docs/d1#batches)).
+- **Neon (`@neondatabase/serverless` 0.9.5+):** The `neon()` HTTP function, sent as one `sql.transaction([...])` request.
+- **libSQL (`@libsql/client`):** A client (`libsql://` or `file:`) or transaction. Set `intMode: "bigint"` so integers past 2^53 don't throw a `RangeError` after commit.
+- **Turso's engine (`@tursodatabase/database` 0.7+):** A `connect()` database or `.transactionAsync()` transaction. In a batch, a `BIGINT` past 2^53 throws after commit (where `.run()` returns it exact), and so does a whole `REAL` past 2^53 in a column that may hold an `INTEGER`.
+- **Cloudflare D1:** A D1 binding or `.withSession()` session ([D1 batches](https://reylo.dev/docs/d1#batches)).
 - **Drizzle:** A Drizzle connection over any client above, or a Drizzle transaction over libSQL or Turso.
 
-Inside an open transaction, the batch runs in it. A statement that fails leaves the ones before it to the transaction. There, "The batch committed" means the batch ran in it. On libSQL and Turso, a batch whose queries only read runs as a read transaction, so read-only tokens work. Any other batch runs as a write transaction. On Turso's engine, a `BIGINT` past 2^53 in a batch's result throws after the commit, where `.run()` returns it exactly. So does a whole `REAL` past 2^53 in a column that may hold an `INTEGER`. Every other client is refused. Use `.run()` inside the driver's own transaction instead. Passing a MySQL, ClickHouse or SQL Server query is a type error. So is mixing two databases' queries.
+Batch behavior:
+
+- Errors starting with `"The batch committed"` occurred while decoding results after every write landed.
+- Inside an open transaction, the batch joins it. Failing statements leave earlier ones to that transaction, and `"The batch committed"` means it ran there.
+- On libSQL and Turso, read-only batches run as read transactions so read-only tokens work. Other batches run as write transactions.
+- On any other driver, use [`.transaction()`](https://reylo.dev/docs/typescript/api#transactions).
 
 ## `.watch()` (preview)
 
-To watch a query on a live-query client, call `.watch()`. Pass a client implementing `~standard.watch`, the query's parameters, and optional client options:
+Some clients keep a query's result live. With [kybersql](https://kybersql.com), `.watch()` is beside `.run()`; any other client that implements Standard Watch goes to `reylo/watch`:
 
 ```ts
+import { reylo } from "reylo/watch";
 import getUser from "./get_user.sql";
 
-const stream = getUser.watch(live, { id: 1 }, { every: 5000 });
+const live = reylo(client);
+const users = live.watch(getUser, { id: 1 }, { every: 5000 });
 ```
 
-Reylo has no live-query engine of its own. Parameters match `.run()` and are omitted when a query takes none. The client decides the options type, return type, and which queries pass the type check. For example, a diffing client can require `ordered: true` from [Standard Query](https://reylo.dev/docs/postgres#standard-query), while a polling client can accept any order. Passing a client without `~standard.watch` or for another dialect fails the type check and throws a `TypeError`. A query that may write throws one too.
+Reylo has no live-query engine of its own. The client decides the options, return type, and which queries pass type checking:
 
-### Binding and dynamic queries
+- Diffing clients can require `ordered: true` from [Standard Query](https://reylo.dev/docs/postgres#standard-query), while polling clients can accept any order.
+- Write queries and queries for another database are refused.
+- Paged queries and `count()` queries are supported.
+- Polling clients refuse filters or sorts from `.extend()`, since Reylo hasn't analyzed that SQL.
 
-Calling `.bindClient()` on a live-query client exposes `.watch()` on the returned function. Calling `.bindParams()` exposes `.watch()` on the bound query:
-
-```ts
-import getUser from "./get_user.sql";
-
-const get = getUser.bindClient(live);
-const stream = get.watch({ id: 1 }, { every: 5000 });
-
-const bound = getUser.bindParams({ id: 1 });
-const sameStream = bound.watch(live, { every: 5000 });
-```
-
-You can watch a read-only query with paging or a count. A count narrows a list query to one row. On polling clients, `.watch()` throws a `TypeError` if the SQL includes a filter or sort from `.extend()`, even on a bound query.
-
-### Implementing a client
+## Standard Watch (preview)
 
 Implement `StandardWatchV1` from `reylo` on a client's `"~standard"` object. Like Standard Schema, `StandardWatchV1` is type-only, so a library can copy it with no runtime dependency:
 
@@ -1518,3 +944,52 @@ Inside `StandardWatchV1.Types`, a client reads query metadata through `this` and
 | `requires` (optional) | `unknown` when accepted, or a one-key object naming why the type check refuses the query |
 
 Each call to `subscribe(query, input, options)` receives the query object, the caller's input, and options as passed. When the caller leaves the parameters out, `input` is `undefined`.
+
+## `.sql`
+
+To get the compiled query, with your database's own placeholders:
+
+```ts
+import getUser from "./get_user.sql";
+
+getUser.sql; // "select id, name, email from users where id = $1::int"
+```
+
+To get the file's contents as written, before Reylo compiles its [parameters](https://reylo.dev/docs/typescript/inference#named-parameters), use `.raw`. Its path in your project is `.source`, for your [logs and traces](https://reylo.dev/docs/typescript/observability).
+
+## `.readOnly`
+
+To tell whether a query only reads, read `.readOnly`:
+
+```ts
+import getUser from "./get_user.sql";
+
+getUser.readOnly;
+//      ^? readOnly: boolean
+```
+
+It is `true` only when a query has no writes or side effects, making retries safe after a lost connection. It is `false` whenever Reylo can't tell, or for:
+
+- Writes, including in `with` queries, `into` clauses, views, policies, or functions.
+- Row locks and session changes (`set`, user variables, `set_config`, or named and advisory locks).
+- Queries that reach external hosts, files, or code Reylo can't inspect.
+
+Dialect details:
+
+- **Postgres:** User and extension functions use their declared volatility, which defaults to `volatile`.
+- **MySQL:** Any query calling a stored function is `false`.
+- **SQL Server:** Table reads are `false` for logins without `VIEW DEFINITION`.
+
+Adding a filter or sort with `.extend()` sets `.readOnly` to `false` because Reylo hasn't analyzed that SQL. Paging keeps the statement's flag, and `count()` drops sorts so only a filter clears it.
+
+## `.bindParams()`
+
+To bind parameters without running the query, call `.bindParams()`:
+
+```ts
+import getUser from "./get_user.sql";
+
+const bound = getUser.bindParams({ id: 1 });
+```
+
+The parameters are type-checked there. A [batch](https://reylo.dev/docs/typescript/api#batch) takes bound queries.

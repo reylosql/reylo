@@ -4,8 +4,9 @@ import { readFileSync } from "node:fs";
 import type { Codecs } from "../src/codecs.ts";
 import type { EngineType } from "../src/engine.ts";
 import { analysisWithNestedArrays } from "../src/engine-type.ts";
+import { describes } from "../src/json-schema.ts";
 import { jsonNumbers, orNull, renderParamType, renderType } from "../src/render.ts";
-import { columnKind, exactJson, numbersInJson, readsExactJson, type Dialect, type JsonNumbers } from "../src/values.ts";
+import { columnKind, exactJson, holdsDecimal, numbersInJson, type Dialect, type JsonNumbers } from "../src/values.ts";
 import { array, checked, enumOf, field, lite, my, oneOf, pg, record } from "./descriptors.ts";
 
 // A table's row type as the engine renders it once the catalog gave its columns.
@@ -245,9 +246,9 @@ test("the run time leaves a document as its database wrote it, NaN's text includ
   assert.throws(() => numbersInJson({ xs: [[1, 2]] }, { keys: [["xs", { items: false, flat: true }]] }, "doc"), /Column "doc" holds, inside its JSON, a Postgres array of more than one dimension/);
   // One another alternative lets nest is read as that alternative's, its integers refused as any.
   const nests = { items: false, elements: [{ items: "integer", flat: true }], flat: true, nested: [{ type: "array", prefixItems: [{ type: "array", items: { type: "integer" } }], items: false }] } as const;
-  assert.deepEqual(numbersInJson([[7]], nests, "doc"), [[7]]);
-  assert.throws(() => numbersInJson([[2 ** 53]], nests, "doc"), /at \/0\/0, the integer 9007199254740992/);
-  assert.throws(() => numbersInJson([[7], [7]], nests, "doc"), /a Postgres array of more than one dimension/);
+  assert.deepEqual(numbersInJson([[7]], nests, "doc", undefined, describes), [[7]]);
+  assert.throws(() => numbersInJson([[2 ** 53]], nests, "doc", undefined, describes), /at \/0\/0, the integer 9007199254740992/);
+  assert.throws(() => numbersInJson([[7], [7]], nests, "doc", undefined, describes), /a Postgres array of more than one dimension/);
   // In a union it is held to one level where none of the types may hold an array in an array there, and every integer is read whichever type the value is.
   const list = (items: object) => ({ type: "array", items }), tuple = (...prefixItems: object[]) => ({ type: "array", prefixItems, items: false });
   const big = { type: "integer", format: "int64" }, small = { type: "integer", format: "int32" }, text = { type: "string" }, past = 2 ** 53;
@@ -270,8 +271,8 @@ test("the run time leaves a document as its database wrote it, NaN's text includ
   for (const [types, returned, refused] of unions) {
     for (const anyOf of [types, [...types].reverse()]) {
       const plan = jsonNumbers(checked({ anyOf }))!;
-      for (const doc of returned) assert.deepEqual(numbersInJson(structuredClone(doc), plan, "doc"), doc, JSON.stringify([anyOf, doc]));
-      for (const [doc, error] of refused) assert.throws(() => numbersInJson(structuredClone(doc), plan, "doc"), error, JSON.stringify([anyOf, doc]));
+      for (const doc of returned) assert.deepEqual(numbersInJson(structuredClone(doc), plan, "doc", undefined, describes), doc, JSON.stringify([anyOf, doc]));
+      for (const [doc, error] of refused) assert.throws(() => numbersInJson(structuredClone(doc), plan, "doc", undefined, describes), error, JSON.stringify([anyOf, doc]));
     }
   }
   // Outside JSON a float is a number already, and a row value is its text.
@@ -397,9 +398,8 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
   assert.ok(Array.isArray(exactJson(deep)));
   assert.throws(() => numbersInJson(exactJson(`{"n" : 1.50, "deep" : ${deep}}`), { keys: [["n", "decimal"]] }, "doc"), /the decimal 1\.5, whose digits were read as a JavaScript number/);
   // Only a query whose documents hold a decimal reads them with their numbers' texts.
-  assert.equal(readsExactJson([null, at]), true);
-  assert.equal(readsExactJson([null, { keys: [["big", "integer"]] }]), false);
-  assert.equal(readsExactJson(undefined), false);
+  assert.equal(holdsDecimal(at), true);
+  assert.equal(holdsDecimal({ keys: [["big", "integer"]] }), false);
 });
 
 // JSON alternatives' plans and types, which the Rust emitter (engine/cli/src/ts_module.rs) holds to the same file.

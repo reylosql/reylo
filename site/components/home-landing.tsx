@@ -750,10 +750,10 @@ const BEATS: Beat[] = [
   },
   {
     id: 'drivers',
-    heading: 'Pass the database client you already use.',
+    heading: 'Wrap the database client you already use.',
     note: (
       <>
-        Pass your existing pool, client, or transaction straight to <code>.run()</code>. Reylo works with native TypeScript drivers, Drizzle, Knex, and Rust&apos;s sqlx.
+        Wrap your existing pool, client, or transaction once with your driver&apos;s <code>reylo()</code>. Reylo works with native TypeScript drivers, Drizzle, Knex, and Rust&apos;s sqlx.
       </>
     ),
     width: 'code',

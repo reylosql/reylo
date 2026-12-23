@@ -293,7 +293,7 @@ export async function buildHomeData(site = process.cwd(), modules: Modules = rea
     ts: lines(
       [
         `import getUser from "./${lookup.file}";`,
-        'const user = await getUser.run(db, { email });',
+        'const user = await db.run(getUser, { email });',
         `// ^? ${text(lookup.returns)}`,
       ].join('\n'),
       'ts',

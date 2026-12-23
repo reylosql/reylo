@@ -19,13 +19,14 @@ Connect with the binding's connection string and close the client with `ctx.wait
 
 ```ts
 import { Client } from "pg";
+import { reylo } from "reylo/pg";
 import getUser from "./get_user.sql";
 
 export default {
   async fetch(request: Request, env: { HYPERDRIVE: Hyperdrive }, ctx: ExecutionContext) {
     const client = new Client({ connectionString: env.HYPERDRIVE.connectionString });
     await client.connect();
-    const user = await getUser.run(client, { id: 1 });
+    const user = await reylo(client).run(getUser, { id: 1 });
     ctx.waitUntil(client.end());
     return Response.json(user);
   },
@@ -36,12 +37,13 @@ export default {
 
 ```ts
 import { connect } from "drizzle-orm/postgres/client";
+import { reylo } from "reylo/drizzle";
 import getUser from "./get_user.sql";
 
 export default {
   async fetch(request: Request, env: { HYPERDRIVE: Hyperdrive }, ctx: ExecutionContext) {
     const client = await connect({ url: env.HYPERDRIVE.connectionString });
-    const user = await getUser.run(client, { id: 1 });
+    const user = await reylo(client).run(getUser, { id: 1 });
     ctx.waitUntil(client.end());
     return Response.json(user);
   },
@@ -50,12 +52,13 @@ export default {
 
 ## MySQL
 
-Hyperdrive refuses prepared statements. So Reylo runs [`mysql2`](https://reylo.dev/docs/mysql#mysql2) and [`mariadb`](https://reylo.dev/docs/mysql#mariadb) there through `query()`, with values written into the statement:
+Hyperdrive refuses prepared statements. Use the dedicated Hyperdrive entry points for [`mysql2`](https://reylo.dev/docs/mysql#mysql2) and [`mariadb`](https://reylo.dev/docs/mysql#mariadb), which write values directly into the statement:
 
 **mysql2**:
 
 ```ts
 import mysql from "mysql2/promise";
+import { reylo } from "reylo/mysql2-hyperdrive";
 import getUser from "./get_user.sql";
 
 export default {
@@ -69,7 +72,7 @@ export default {
       database,
       disableEval: true, // required in Workers
     });
-    const row = await getUser.run(conn, { id: 1 });
+    const row = await reylo(conn).run(getUser, { id: 1 });
     ctx.waitUntil(conn.end());
     return Response.json(row);
   },
@@ -80,13 +83,14 @@ export default {
 
 ```ts
 import mariadb from "mariadb";
+import { reylo } from "reylo/mariadb-hyperdrive";
 import getUser from "./get_user.sql";
 
 export default {
   async fetch(request: Request, env: { HYPERDRIVE: Hyperdrive }, ctx: ExecutionContext) {
     const { host, port, user, password, database } = env.HYPERDRIVE;
     const conn = await mariadb.createConnection({ host, port, user, password, database });
-    const row = await getUser.run(conn, { id: 1 });
+    const row = await reylo(conn).run(getUser, { id: 1 });
     ctx.waitUntil(conn.end());
     return Response.json(row);
   },

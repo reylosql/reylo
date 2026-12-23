@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
-import { closeSessions, driver, DRIVERS, INDEX, MODULE } from "./helpers.ts";
+import { closeSessions, driver, DRIVERS, MODULE } from "./helpers.ts";
+import { imported, on } from "./run.ts";
 
 // libSQL's own SQL, on a database file libSQL made: a vector column, its vector index (which adds
 // libSQL's own tables to the schema) and the functions and table-valued vector_top_k over them. The
@@ -88,22 +88,22 @@ test("on @libsql/client, .run() returns a vector as a Uint8Array, its distance a
     const { code } = await sqlModule(file, raw);
     const out = join(root, `q${files++}.mjs`);
     writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-    return (await import(pathToFileURL(out).href)).default;
+    return await imported(out);
   };
   const db = driver("@libsql/client").createClient({ url: `file:${join(root, "app.db")}` });
   try {
     const top = await built(TOP_K);
-    assert.deepEqual(await top.run(db, { q: "[1,2,3]", k: 2 }), [{ id: 1 }, { id: 2 }]);
+    assert.deepEqual(await on(db).run(top, { q: "[1,2,3]", k: 2 }), [{ id: 1 }, { id: 2 }]);
     const nearest = await built(NEAREST);
-    const rows = await nearest.run(db, { q: "[1,2,3]" });
+    const rows = await on(db).run(nearest, { q: "[1,2,3]" });
     assert.deepEqual(rows.map((r: { id: number; title: string }) => [r.id, r.title]), [[1, "a"], [2, "b"]]);
     assert.equal(rows[0].distance, 0);
     assert.ok(typeof rows[1].distance === "number" && rows[1].distance > 0);
     const f32 = (...values: number[]) => new Uint8Array(new Float32Array(values).buffer);
     const insert = await built(INSERT);
-    assert.deepEqual(await insert.run(db, { title: "d", v: "[0.5,1,2]" }), { id: 4, emb: f32(0.5, 1, 2) });
+    assert.deepEqual(await on(db).run(insert, { title: "d", v: "[0.5,1,2]" }), { id: 4, emb: f32(0.5, 1, 2) });
     const read = await built(READ);
-    const row = await read.run(db, { id: 1 });
+    const row = await on(db).run(read, { id: 1 });
     assert.ok(row.emb instanceof Uint8Array, "a vector is a Uint8Array, where @libsql/client hands over an ArrayBuffer");
     assert.deepEqual(row, { id: 1, emb: f32(1, 2, 3), text: "[1,2,3]" });
   } finally {

@@ -111,7 +111,7 @@ Reylo follows [SQLite's affinity rules](https://sqlite.org/datatype3.html#determ
 ```ts twoslash tab="main.ts"
 import loose from "./lite_loose.sql";
 
-const rows = await loose.run(db);
+const rows = await db.run(loose);
 //    ^?
 ```
 
@@ -179,7 +179,7 @@ A column declared `BIGINT`, `INT8` or `UNSIGNED BIG INT` comes back as a JavaScr
 ```ts twoslash tab="main.ts"
 import userOrders from "./lite_user_orders.sql";
 
-const rows = await userOrders.run(db);
+const rows = await db.run(userOrders);
 //    ^?
 ```
 
@@ -249,7 +249,7 @@ SQLite has no date or time type: a date is whatever you store, typed by its colu
 ```ts twoslash tab="main.ts"
 import orderDates from "./lite_order_dates.sql";
 
-const order = await orderDates.run(db, { id: 1 });
+const order = await db.run(orderDates, { id: 1 });
 //    ^?
 ```
 
@@ -283,7 +283,7 @@ SQLite has no boolean type, and a comparison returns 1 or 0. Reylo types every c
 ```ts twoslash tab="main.ts"
 import userFlags from "./lite_user_flags.sql";
 
-const rows = await userFlags.run(db);
+const rows = await db.run(userFlags);
 //    ^?
 ```
 
@@ -334,7 +334,7 @@ SQLite has no JSON type, so a stored document is `TEXT`, typed `string`. JSON yo
 ```ts twoslash tab="main.ts"
 import orderSummaries from "./lite_order_summaries.sql";
 
-const rows = await orderSummaries.run(db);
+const rows = await db.run(orderSummaries);
 //    ^?
 ```
 
@@ -514,7 +514,7 @@ select unhex('ff') as raw,
 
 </Rules>
 
-Your driver's SQLite may be older than Reylo's or lack extensions Reylo loads for libSQL and Turso Cloud. For example, libSQL ships SQLite 3.45.1 with no `json_pretty`, and `node:sqlite` lacks `regexp` and `generate_series`. The type check prepares each query on every SQLite driver your app depends on, reporting errors in that driver's words. Set [`js.drivers`](/docs/configuration#jsdrivers) to name those drivers instead.
+Your driver's SQLite may be older than Reylo's or lack extensions Reylo loads for libSQL and Turso Cloud. For example, libSQL ships SQLite 3.45.1 with no `json_pretty`, and `node:sqlite` lacks `regexp` and `generate_series`. The type check prepares each query on every SQLite driver in your `package.json`, reporting errors in that driver's words.
 
 That includes `sql.js` and SQLite Wasm, plus packages like Prisma's adapters, Astro DB and Payload that bring a driver. When no SQLite driver is listed and your app doesn't run on Bun, Reylo checks against the `node:sqlite` of the Node running the type check. With `wrangler` and a D1 database or Durable Object, it also runs each query on Cloudflare's SQLite. D1 and Durable Objects block some functions, such as `power`. It can't check `bun:sqlite`, `Bun.sql` or `@tursodatabase/serverless`.
 
@@ -669,7 +669,13 @@ When the query fires no trigger, its error type is narrowed. A unique, not-null 
 
 Reylo decodes its query results itself, so your connection's settings don't affect Reylo's queries, or the reverse. Type checking needs no driver. It reads your schema from the database file.
 
-Bundled queries and generated files keep only drivers from `package.json` and Bun, or every driver when none are listed. They also keep `node:sqlite`, D1, and Durable Objects unless `js.drivers` leaves them out. Name the drivers yourself with [`js.drivers`](/docs/configuration#jsdrivers). SQLite drivers check an [`AbortSignal`](/docs/typescript/api#cancellation) before sending on `.run()` and `.try()`; `.runSync()` and `.trySync()` take no signal.
+Synchronous drivers return results directly with no promise:
+
+- `better-sqlite3`, `node:sqlite`, and `bun:sqlite`
+- SQLite Wasm and `sql.js`
+- Cloudflare Durable Objects
+
+All other SQLite drivers return promises and check an [`AbortSignal`](/docs/typescript/api#cancellation) before sending.
 
 Each example below runs this query:
 
@@ -679,56 +685,45 @@ select id, name, email from users where id = :id
 
 ### `better-sqlite3`
 
-Pass the connection `new Database()` opens. It's synchronous, so `.runSync()` works too:
+Pass the connection `new Database()` opens:
 
 ```ts twoslash tab="main.ts"
 import Database from "better-sqlite3";
+import { reylo } from "reylo/better-sqlite3";
 import getUser from "./lite_get_user.sql";
 
-const db = new Database("app.db");
-const user = await getUser.run(db, { id: 1 });
-
-const userById = db.transaction((id: number) =>
-  getUser.runSync(db, { id }),
-);
-const sameUser = userById(1);
+const db = reylo(new Database("app.db"));
+const user = db.run(getUser, { id: 1 });
 ```
 
-An integer past 2^53 comes back exact.
+An integer past 2^53 comes back exact. Packages with the same API work too, such as `libsql` and the `Database` of `@tursodatabase/database/compat`.
 
 ### `node:sqlite`
 
-Pass a `DatabaseSync`. It's synchronous, so `.runSync()` works too:
+Pass a `DatabaseSync`:
 
 ```ts twoslash tab="main.ts"
 import { DatabaseSync } from "node:sqlite";
+import { reylo } from "reylo/node-sqlite";
 import getUser from "./lite_get_user.sql";
 
-const db = new DatabaseSync("app.db");
-const user = await getUser.run(db, { id: 1 });
-
-db.exec("begin");
-const sameUser = getUser.runSync(db, { id: 1 });
-db.exec("commit");
+const db = reylo(new DatabaseSync("app.db"));
+const user = db.run(getUser, { id: 1 });
 ```
 
 An integer past 2^53 comes back exact.
 
 ### `bun:sqlite`
 
-Pass the connection `new Database()` opens. It's synchronous, so `.runSync()` works too:
+Pass the connection `new Database()` opens:
 
 ```ts twoslash tab="main.ts"
 import { Database } from "bun:sqlite";
+import { reylo } from "reylo/bun-sqlite";
 import getUser from "./lite_get_user.sql";
 
-const db = new Database("app.db");
-const user = await getUser.run(db, { id: 1 });
-
-const userById = db.transaction((id: number) =>
-  getUser.runSync(db, { id }),
-);
-const sameUser = userById(1);
+const db = reylo(new Database("app.db"));
+const user = db.run(getUser, { id: 1 });
 ```
 
 An integer past 2^53 comes back exact. Bun can wrap a `bigint` outside SQLite's 64-bit range. So Reylo rejects such a parameter on every driver.
@@ -739,75 +734,71 @@ Pass the client, or a transaction taken from it:
 
 ```ts twoslash tab="main.ts"
 import { createClient } from "@libsql/client";
+import { reylo } from "reylo/libsql";
 import getUser from "./lite_get_user.sql";
 
-const db = createClient({ url: "file:app.db", intMode: "bigint" });
-const user = await getUser.run(db, { id: 1 });
-
-const tx = await db.transaction("write");
-await getUser.run(tx, { id: 1 });
-await tx.commit();
+const db = reylo(createClient({ url: "file:app.db", intMode: "bigint" }));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 An integer past 2^53 comes back exact with `intMode: "bigint"` or `"string"`. With the default `intMode`, libSQL throws a `RangeError`. With `"string"`, an integer in an `unknown` column comes back as a string of digits.
 
 ### Turso engine [#turso]
 
-Pass the connection `connect()` resolves to, or the transaction `.transactionAsync()` hands its callback. The `Database` of `@tursodatabase/database/compat` is synchronous, so `.runSync()` works on it, inside its `db.transaction(fn)` as well:
+Pass the connection `connect()` resolves to, or the transaction `.transactionAsync()` hands its callback:
 
 ```ts twoslash tab="main.ts"
 import { connect } from "@tursodatabase/database";
-import { Database } from "@tursodatabase/database/compat";
+import { reylo } from "reylo/turso";
 import getUser from "./lite_get_user.sql";
 
-const db = await connect("app.db");
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(await connect("app.db"));
+const user = await db.run(getUser, { id: 1 });
+```
 
-await db.transactionAsync((tx) => getUser.run(tx, { id: 1 }))();
+The synchronous `Database` from `@tursodatabase/database/compat` uses `reylo/better-sqlite3`:
 
-const compat = new Database("app.db");
-const userById = compat.transaction((id: number) =>
-  getUser.runSync(compat, { id }),
-);
-const sameUser = userById(1);
+```ts twoslash tab="main.ts"
+import { Database } from "@tursodatabase/database/compat";
+import { reylo } from "reylo/better-sqlite3";
+import getUser from "./lite_get_user.sql";
+
+const db = reylo(new Database("app.db"));
+const user = db.run(getUser, { id: 1 });
 ```
 
 An integer past 2^53 comes back exact. Turso binds the number `2 ** 63` as 2^63 − 1, so Reylo rejects it.
 
-Reylo needs `@tursodatabase/database` 0.6.1 or later. For Turso Cloud over HTTP, pass `@libsql/client` instead of `@tursodatabase/serverless`, which `.run()` refuses with a `TypeError`.
+Reylo needs `@tursodatabase/database` 0.6.1 or later. For Turso Cloud over HTTP, pass a client of `@libsql/client` to `reylo/libsql`. `@tursodatabase/serverless` isn't supported.
 
 ### SQLite Wasm
 
-Pass an `oo1` database of `@sqlite.org/sqlite-wasm`, such as an `OpfsDb` in a worker. It's synchronous, so `.runSync()` works too:
+Pass an `oo1` database of `@sqlite.org/sqlite-wasm`, such as an `OpfsDb` in a worker:
 
 ```ts twoslash tab="main.ts"
 import sqlite3InitModule from "@sqlite.org/sqlite-wasm";
+import { reylo } from "reylo/sqlite-wasm";
 import getUser from "./lite_get_user.sql";
 
 const sqlite3 = await sqlite3InitModule();
-const db = new sqlite3.oo1.OpfsDb("/app.db");
-const user = await getUser.run(db, { id: 1 });
-
-const sameUser = db.transaction(() =>
-  getUser.runSync(db, { id: 1 }),
-);
+const db = reylo(new sqlite3.oo1.OpfsDb("/app.db"));
+const user = db.run(getUser, { id: 1 });
 ```
 
 An integer past 2^53 comes back exact. Before SQLite Wasm 3.55.0, whole numbers bound as 64-bit integers and wrapped past ±2^63. So Reylo rejects parameters such as `1e20` on older versions.
 
 ### sql.js
 
-Pass a `Database` of `sql.js` 1.17.0 or later. It's synchronous, so `.runSync()` works too:
+Pass a `Database` of `sql.js` 1.17.0 or later:
 
 ```ts twoslash tab="main.ts"
 import initSqlJs from "sql.js";
+import { reylo } from "reylo/sql.js";
 import getUser from "./lite_get_user.sql";
 
 const SQL = await initSqlJs();
-const db = new SQL.Database();
-const user = await getUser.run(db, { id: 1 });
-
-const sameUser = getUser.runSync(db, { id: 1 });
+const db = reylo(new SQL.Database());
+const user = db.run(getUser, { id: 1 });
 ```
 
 An integer past 2^53 comes back exact. Earlier releases bind a BigInt as text and throw SQLite's errors without a code, so Reylo refuses them.
@@ -818,39 +809,37 @@ Pass the binding, or a session from `.withSession()`:
 
 ```ts twoslash tab="main.ts"
 import type { D1Database } from "@cloudflare/workers-types";
+import { reylo } from "reylo/d1";
 import getUser from "./lite_get_user.sql";
 
 export default {
   async fetch(request: Request, env: { DB: D1Database }) {
-    const user = await getUser.run(env.DB, { id: 1 });
-    const sameUser = await getUser.run(env.DB.withSession(), { id: 1 });
-    return Response.json(user);
+    const db = reylo(env.DB);
+    return Response.json(await db.run(getUser, { id: 1 }));
   },
 };
 ```
 
-D1 rounds an integer past 2^53, so Reylo throws an error rather than return it, even for a `BIGINT` column. A whole number from 2^53 to 2^63 in a column with no type throws too, since it may be such an integer. D1 sends each row as JSON, so a `REAL`'s infinity comes back as `null`, and -0 as 0. It sends an infinity parameter as `null` too, so Reylo refuses `Infinity` and `-Infinity` on D1.
+D1 supports [`.batch()`](/docs/d1#batches) instead of `.transaction()`.
+
+It rounds an integer past 2^53, so Reylo throws an error rather than return it, even for a `BIGINT` column. A whole number from 2^53 to 2^63 in a column with no type throws too, since it may be such an integer. D1 sends each row as JSON, so a `REAL`'s infinity comes back as `null`, and -0 as 0. It sends an infinity parameter as `null` too, so Reylo refuses `Infinity` and `-Infinity` on D1.
 
 ### Durable Objects
 
-Pass the object's `ctx.storage.sql`. It's synchronous, so `.runSync()` works on it:
+Pass the object's `ctx.storage`:
 
 ```ts twoslash tab="main.ts"
 /// <reference types="@cloudflare/workers-types" />
 // ---cut---
 import { DurableObject } from "cloudflare:workers";
+import { reylo } from "reylo/durable-objects";
 import getUser from "./lite_get_user.sql";
 
 export class Board extends DurableObject {
-  user(id: number) {
-    return getUser.runSync(this.ctx.storage.sql, { id });
-  }
+  db = reylo(this.ctx.storage);
 
-  userInTransaction(id: number) {
-    const { storage } = this.ctx;
-    return storage.transactionSync(() =>
-      getUser.runSync(storage.sql, { id }),
-    );
+  user(id: number) {
+    return this.db.run(getUser, { id });
   }
 }
 ```
@@ -863,29 +852,27 @@ Pass the connection `new sqlite3.Database()` opens:
 
 ```ts twoslash tab="main.ts"
 import sqlite3 from "sqlite3";
+import { reylo } from "reylo/sqlite3";
 import getUser from "./lite_get_user.sql";
 
-const db = new sqlite3.Database("app.db");
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(new sqlite3.Database("app.db"));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 The driver rounds an integer past 2^53, so Reylo throws rather than return one, even from a `BIGINT` column. A whole number from 2^53 to 2^63 in a column with no type throws too, since it may be such an integer. It can't bind a `bigint` parameter past 2^53 either. Reylo rejects one unless it's written to a `BIGINT` column.
 
 ### `sqlite`
 
-Pass the connection `open()` resolves to, which can run a transaction:
+Pass the connection `open()` resolves to:
 
 ```ts twoslash tab="main.ts"
 import { open } from "sqlite";
 import sqlite3 from "sqlite3";
+import { reylo } from "reylo/sqlite";
 import getUser from "./lite_get_user.sql";
 
-const db = await open({ filename: "app.db", driver: sqlite3.Database });
-const user = await getUser.run(db, { id: 1 });
-
-await db.exec("begin");
-await getUser.run(db, { id: 1 });
-await db.exec("commit");
+const db = reylo(await open({ filename: "app.db", driver: sqlite3.Database }));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 The driver rounds an integer past 2^53, so Reylo throws rather than return one, even from a `BIGINT` column. A whole number from 2^53 to 2^63 in a column with no type throws too, since it may be such an integer. It can't bind a `bigint` parameter past 2^53 either. Reylo rejects one unless it's written to a `BIGINT` column.
@@ -896,52 +883,48 @@ Pass the client, or a transaction or savepoint taken from it:
 
 ```ts twoslash tab="main.ts"
 import { SQL } from "bun";
+import { reylo } from "reylo/bun-sql";
 import getUser from "./lite_get_user.sql";
 
-const db = new SQL({
+const sql = new SQL({
   adapter: "sqlite",
   filename: "app.db",
   safeIntegers: true,
 });
-const user = await getUser.run(db, { id: 1 });
-
-await db.begin(async (tx) => {
-  await getUser.run(tx, { id: 1 });
-  await tx.savepoint((sp) => getUser.run(sp, { id: 1 }));
-});
+const db = reylo(sql);
+const user = await db.run(getUser, { id: 1 });
 ```
 
 Without `safeIntegers`, Bun rounds an integer past 2^53, so Reylo throws rather than return one. A whole number from 2^53 to 2^63 in a column with no type throws either way, since it may be such an integer. Before Bun 1.4.4, `Bun.sql` returns no rows for a query with a `"` inside a single-quoted string. Pass such text as a parameter instead.
 
 ### Drizzle
 
-Pass a Drizzle connection over one of these drivers, or a transaction or savepoint taken from it. With a synchronous driver, `.runSync()` works too:
+Pass a Drizzle connection to the `reylo()` of the driver under it. To join a transaction Drizzle opened, wrap its `tx`:
 
 ```ts twoslash tab="main.ts"
 import { drizzle } from "drizzle-orm/better-sqlite3";
+import { reylo } from "reylo/better-sqlite3";
 import getUser from "./lite_get_user.sql";
 
 const db = drizzle("app.db");
-const user = await getUser.run(db, { id: 1 });
+const user = reylo(db).run(getUser, { id: 1 });
 
-db.transaction((tx) => getUser.runSync(tx, { id: 1 }));
+db.transaction((tx) => reylo(tx).run(getUser, { id: 1 }));
 ```
+
+Each driver's entry point is the one its section above names. A Drizzle connection over D1, for example, goes to `reylo/d1`.
 
 ### Knex
 
-Pass a Knex instance over `better-sqlite3` or `sqlite3`, or a transaction or savepoint taken from it. Knex hands out its connection through a promise, so use `.run()`, not `.runSync()`:
+Pass a Knex instance over `better-sqlite3` or `sqlite3`, or a transaction or savepoint taken from it. Knex hands out its connection through a promise, so await each call on either driver:
 
 ```ts twoslash tab="main.ts"
 import knex from "knex";
+import { reylo } from "reylo/knex";
 import getUser from "./lite_get_user.sql";
 
-const db = knex({ client: "better-sqlite3", connection: { filename: "app.db" } });
-const user = await getUser.run(db, { id: 1 });
-
-await db.transaction(async (trx) => {
-  await getUser.run(trx, { id: 1 });
-  await trx.transaction((sp) => getUser.run(sp, { id: 1 }));
-});
+const db = reylo(knex({ client: "better-sqlite3", connection: { filename: "app.db" } }));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 An abort with `{ signal }` also stops waiting for a connection from Knex's pool.
@@ -968,7 +951,7 @@ const program = Effect.gen(function* () {
 await Effect.runPromise(program.pipe(Effect.provide(db)));
 ```
 
-Requires Effect 4.1.6 or later, and passing an Effect `SqlClient` to `.run()` throws. Database errors fail the Effect with `SqlError`, while refused values and row-count mismatches are defects.
+Requires Effect 4.1.6 or later. Database errors fail the Effect with `SqlError`, while refused values and row-count mismatches are defects.
 
 Supported SQLite clients:
 

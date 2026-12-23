@@ -149,7 +149,7 @@ Schema ownership flows through every lockfile and deploy command:
 
 ## Driver narrowing with js.drivers
 
-Generated files from `reylo generate typescript` now keep only the drivers declared in `package.json`, matching bundler plugins, and projects can override driver detection with [`js.drivers`](https://reylo.dev/docs/configuration#jsdrivers) in `.reylo.yaml` ([#749](https://github.com/reylosql/reylo/pull/749), closes [#744](https://github.com/reylosql/reylo/issues/744)):
+Generated files from `reylo generate typescript` now keep only the drivers declared in `package.json`, matching bundler plugins, and projects can override driver detection with `js.drivers` in `.reylo.yaml` ([#749](https://github.com/reylosql/reylo/pull/749), closes [#744](https://github.com/reylosql/reylo/issues/744)):
 
 ```yaml title=".reylo.yaml"
 js:

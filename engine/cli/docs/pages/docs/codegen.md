@@ -27,13 +27,14 @@ Import the generated queries directly from that file:
 
 ```ts
 import postgres from "postgres";
+import { reylo } from "reylo/postgres";
 import { getUser } from "./queries.ts";
 
-const db = postgres(process.env.DATABASE_URL!);
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(postgres(process.env.DATABASE_URL!));
+const user = await db.run(getUser, { id: 1 });
 ```
 
-The generated file needs no TypeScript 7.1, content mapper, bundler plugin, or preload. It includes only the drivers declared in your package or workspace, or listed in [`js.drivers`](https://reylo.dev/docs/configuration#jsdrivers). Generate it again when your drivers change.
+The generated file needs no TypeScript 7.1, content mapper, bundler plugin, or preload. Generate it again when you upgrade Reylo.
 
 For Rust, run `reylo generate:rust-sqlx` to generate a single `sqlx` module ([Codegen](https://reylo.dev/docs/rust#codegen)):
 
@@ -49,7 +50,7 @@ Each export's parameter and row types live on its namespace:
 import { getUser } from "./queries.ts";
 
 const params: getUser.Params = { id: 1 };
-const user: getUser.Row | null = await getUser.run(db, params);
+const user: getUser.Row | null = await db.run(getUser, params);
 ```
 
 ### Names

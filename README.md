@@ -42,11 +42,12 @@ You can import it directly from a TypeScript file like this:
 ```ts
 // main.ts
 import postgres from "postgres";
+import { reylo } from "reylo/postgres";
 import getAuthor from "./get_author.sql";
 
-const db = postgres(process.env.DATABASE_URL!);
+const db = reylo(postgres(process.env.DATABASE_URL!));
 
-const author = await getAuthor.run(db, { id: 1 });
+const author = await db.run(getAuthor, { id: 1 });
 // { id: number; name: string; post_count: number } | null
 ```
 
@@ -131,13 +132,22 @@ select id, name, email from users where id = :id::int
 ```ts
 import getUser from "./get_user.sql";
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 // { id: number; name: string; email: string | null } | null
 ```
 
-Name each parameter with a colon, and give it a type with a cast where the query doesn't pin one down. Pass `.run()` your driver's client: a pool, a client, or a connection or transaction taken from one.
+Name each parameter with a colon, and give it a type with a cast where the query doesn't pin one down.
 
-It resolves to the rows, shaped by how many the query can return:
+Make `db` once, with the `reylo()` of your driver:
+
+```ts
+import pg from "pg";
+import { reylo } from "reylo/pg";
+
+export const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL }));
+```
+
+Calling `.run()` resolves to the rows, shaped by how many the query can return:
 
 | The query | Resolves to |
 | --- | --- |
@@ -146,7 +156,7 @@ It resolves to the rows, shaped by how many the query can return:
 | An `insert`, `update` or `delete` without `returning` | `void` |
 | Anything else | `Row[]` |
 
-An imported query also has `.runSync()`, `.try()`, `.readOnly`, `.bindClient()`, `.sql`, `.raw` and `.source` ([API](https://reylo.dev/docs/typescript/api)). Reylo publishes queries except streams on Node's tracing channel `reylo:query` ([Observability](https://reylo.dev/docs/typescript/observability)).
+There are also `.try()`, which returns database errors as values, `.transaction()`, `.stream()` and `.batch()` ([API](https://reylo.dev/docs/typescript/api)). Reylo publishes queries except streams on Node's tracing channel `reylo:query` ([Observability](https://reylo.dev/docs/typescript/observability)).
 
 ## What Reylo infers
 
@@ -161,7 +171,7 @@ Each has examples in [Inference](https://reylo.dev/docs/typescript/inference).
 
 ## Supported drivers
 
-Reylo is bring-your-own-driver. Pass `.run()` a client from any of these, or a Drizzle connection or Knex instance over one:
+Reylo is bring-your-own-driver. Each of these has a `reylo()` of its own, which also takes a Drizzle connection over that driver, and Knex has `reylo/knex`:
 
 - **Postgres** — `pg`, postgres.js, `Bun.sql`, [PGlite](https://pglite.dev/), Neon, `pg-promise`, `slonik`, `@vercel/postgres`, Drizzle Postgres
 - **MySQL** — `mysql2`, `mariadb`, PlanetScale, `Bun.sql`

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { defineQuery } from "../src/index.ts";
 import { engine as load, type Dialect } from "../src/engine.ts";
 import { handWritten } from "./helpers.ts";
+import { on } from "./run.ts";
 import { pgPool } from "./stand-ins.ts";
 
 test("the engine's lexer answers alike through its long-lived child and its one-shot form", async () => {
@@ -87,24 +88,22 @@ test("a query defined by hand is taken as written: its statement in the database
   const { calls, client } = capture();
   const q = defineQuery<{ 1: number; 2: string }, {}, "one", "postgres">({ dialect: "postgres", sql: "select $2::text, $1::int", params: ["1", "2"], cardinality: "one" });
   assert.equal(q.sql, "select $2::text, $1::int");
-  await q.run(client, { 1: 7, 2: "z" });
+  await on(client).run(q, { 1: 7, 2: "z" });
   // Reylo's own placeholders are no placeholders to the run time, which reads none off the text.
   const named = defineQuery<{ id: number }, {}, "one", "postgres">({ dialect: "postgres", sql: "select :id::int", params: ["id"], cardinality: "one" });
   assert.equal(named.sql, "select :id::int");
-  await named.run(client, { id: 1 });
+  await on(client).run(named, { id: 1 });
   assert.deepEqual(calls, [{ text: "select $2::text, $1::int", values: [7, "z"] }, { text: "select :id::int", values: [1] }]);
 });
 
-test("with binds a client; the parameters may be left out when the statement takes none", async () => {
+test("the parameters may be left out when the statement takes none", async () => {
   const { calls, client } = capture();
   const q = defineQuery<{ id: number }, {}, "one", "postgres">({ dialect: "postgres", ...handWritten("select :id::int", "postgres"), cardinality: "one" });
-  const get = q.bindClient(client);
-  assert.equal(calls.length, 0);
-  await get({ id: 1 });
+  await on(client).run(q, { id: 1 });
   const none = defineQuery<Record<never, never>, {}, "one", "postgres">({ dialect: "postgres", sql: "select 1", params: [], cardinality: "one" });
-  await none.run(client);
-  await none.bindClient(client)();
+  await on(client).run(none);
+  await on(client).run(none, {});
   // @ts-expect-error a statement that takes parameters needs them
-  await q.run(client).catch(() => {});
+  await on(client).run(q).catch(() => {});
   assert.deepEqual(calls.slice(0, 3), [{ text: "select $1::int", values: [1] }, { text: "select 1", values: [] }, { text: "select 1", values: [] }]);
 });

@@ -33,9 +33,10 @@ mod lsp;
 mod matched;
 mod run_output;
 mod scans;
-mod ts_drivers;
 mod ts_generate;
 mod ts_module;
+mod ts_packages;
+mod ts_pieces;
 mod typescript;
 mod yaml;
 

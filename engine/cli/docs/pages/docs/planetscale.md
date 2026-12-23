@@ -22,7 +22,7 @@ create table users (
 
 ## Drivers
 
-Pass a client from `@planetscale/database`, `mysql2` or Drizzle to `.run()`.
+PlanetScale takes queries over HTTP with its own driver, or over a connection with `mysql2`. Drizzle over either works too.
 
 ### `@planetscale/database`
 
@@ -32,17 +32,16 @@ Pass a connection from `connect()`, a `Client`, or the transaction that `.transa
 
 ```ts
 import { connect } from "@planetscale/database";
+import { reylo } from "reylo/planetscale";
 import getUser from "./get_user.sql";
 
-const db = connect({ url: process.env.DATABASE_URL! });
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(connect({ url: process.env.DATABASE_URL! }));
+const user = await db.run(getUser, { id: 1 });
 //    ^? const user: {
 //           id: number;
 //           name: string;
 //           email: string | null;
 //       } | null
-
-await db.transaction((tx) => getUser.run(tx, { id: 1 }));
 ```
 
 `get_user.sql`:
@@ -62,22 +61,17 @@ About the driver:
 
 ### `mysql2`
 
-Pass a pool, or a connection taken from one, which can run a transaction:
+Pass a pool, or a connection taken from one:
 
 `main.ts`:
 
 ```ts
 import mysql from "mysql2/promise";
+import { reylo } from "reylo/mysql2";
 import getUser from "./get_user.sql";
 
-const db = mysql.createPool(process.env.DATABASE_URL!);
-const user = await getUser.run(db, { id: 1 });
-
-const conn = await db.getConnection();
-await conn.beginTransaction();
-await getUser.run(conn, { id: 1 });
-await conn.commit();
-conn.release();
+const db = reylo(mysql.createPool(process.env.DATABASE_URL!));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 `get_user.sql`:
@@ -139,10 +133,11 @@ Pass a Drizzle connection made over a `Client` from `@planetscale/database`:
 ```ts
 import { Client } from "@planetscale/database";
 import { drizzle } from "drizzle-orm/planetscale-serverless";
+import { reylo } from "reylo/planetscale";
 import getUser from "./get_user.sql";
 
-const db = drizzle(new Client({ url: process.env.DATABASE_URL! }));
-const user = await getUser.run(db, { id: 1 });
+const db = reylo(drizzle(new Client({ url: process.env.DATABASE_URL! })));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 `get_user.sql`:
@@ -176,7 +171,7 @@ direct_url: mysql://root@127.0.0.1:3306/app
 Why a local server:
 
 - Set it in `.reylo.yaml`, so that `DATABASE_URL` stays your app's PlanetScale connection string. Without it, the type check reads `DATABASE_URL`.
-- Your queries still run on PlanetScale, through the client you pass to `.run()`.
+- Your queries still run on PlanetScale, through the client you pass to `reylo()`.
 
 ## Schema
 

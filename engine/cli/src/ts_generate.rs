@@ -3,14 +3,9 @@
 //! bundler and the same TypeScript type renderer (`crate::typescript`) as `reylo analyze`.
 
 use crate::analyze::{Lease, Session, SessionKey, Sessions};
-use crate::ts_drivers::{
-    drivers_problem, geojson_types_problem, installed_drivers, library_problem, normalize_path, package_dir_or_self,
-    relative_posix,
-};
-use crate::ts_module::{
-    compiled_text, define_fn, marks_of, module_definition, module_imports, module_libraries, place, DefinitionNames,
-    ModuleInput,
-};
+use crate::ts_module::{compiled_text, marks_of, module_imports, module_libraries, place, ModuleInput};
+use crate::ts_packages::{geojson_types_problem, library_problem, normalize_path, package_dir_or_self, relative_posix};
+use crate::ts_pieces::{module_statement, FORMAT};
 use crate::typescript::{
     analysis_with_bases, cardinality_type, export_name, full_doc_comment, full_module_types, items, js_string,
     leading_comment, reylo_import, standard_query, statement_after, strip_comments, without_mark, TypeOptions, RESERVED, UNTYPED,
@@ -43,8 +38,7 @@ git ignores, unless the directory named is one of them. A glob in quotes is
 expanded by Reylo.
 
 The module imports reylo's run time and needs no build step or content mapper.
-It takes the drivers the package it is written into, or any other package of its
-workspace, declares, or those js.drivers names in the project file. Exits with 1
+Run its queries on the adapter for your driver, such as reylo/pg. Exits with 1
 when any statement fails, writing nothing.";
 
 /// The first line of the file the generator writes, checked before overwriting an existing file.
@@ -179,7 +173,7 @@ async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>)
     let mut runner = Runner::new(base.to_path_buf(), url.map(str::to_string));
     let mut queries: Vec<GeneratedQuery> = Vec::new();
     for (name, file) in &named {
-        match query_of(&mut runner, name, file, base, out).await {
+        match query_of(&mut runner, name, file, base).await {
             Ok(q) => queries.push(q),
             Err(errs) => errors.extend(errs),
         }
@@ -258,7 +252,7 @@ async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>)
     write_output(out, &text, &relative_posix(base, out))
 }
 
-async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out: &Path) -> Result<GeneratedQuery, Vec<String>> {
+async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> Result<GeneratedQuery, Vec<String>> {
     // The connection the last query analyzed through passes to this one only where this one reads
     // the same database, and back to the runner only from a query that analyzed its statement
     // through it and is written: one that finds its statement cached or reads no database lets it
@@ -276,12 +270,9 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     // Extract project settings we need before mutably borrowing `runner.sessions`.
     let project_root = project.root.clone();
     let package = project.package.clone();
-    let project_file_path = project.file.clone();
     let project_file_shown = project.file.as_deref().map(|f| relative_posix(base, f)).unwrap_or_else(|| ".reylo.yaml".into());
     let cache_dir = project.home().map_err(|msg| vec![format!("{where_file}: {msg}")])?.join(".cache");
     let options = TypeOptions::new(&project.config);
-    project.need("js.drivers").map_err(|msg| vec![format!("{where_file}: {msg}")])?;
-    let configured_drivers = project.config.js.drivers.clone();
     let strict_params = project.strict_params();
     let sqlcommenter = project.config.sqlcommenter.unwrap_or(true);
     let has_geometry_codec = project.config.js.codecs.geometry.is_some();
@@ -311,12 +302,6 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
             let Some((d, entry)) = offline_any_dialect(&cache_dir, &sql) else {
                 return Err(vec![format!("{where_file}: {missing_url}")]);
             };
-            if let Some(drivers) = &configured_drivers {
-                let raw_yaml = project_file_path.as_deref().and_then(|p| std::fs::read_to_string(p).ok());
-                if let Some(problem) = drivers_problem(drivers, d, &project_file_shown, raw_yaml.as_deref()) {
-                    return Err(vec![format!("{where_file}: {problem}")]);
-                }
-            }
             warn_unverified(&mut runner.warned_unverified, "no database URL is set", &project_root, &cache_dir, &entry);
             (d, entry["analysis"].clone())
         }
@@ -328,13 +313,6 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
             if dialect == Dialect::Sqlite {
                 if let Err(why) = project::sqlite_path(&url, &url_base) {
                     return Err(vec![format!("{where_file}: Cannot read the SQLite URL {url} ({url_source}): {why}.")]);
-                }
-            }
-            // Validate `js.drivers` if declared.
-            if let Some(drivers) = &configured_drivers {
-                let raw_yaml = project_file_path.as_deref().and_then(|p| std::fs::read_to_string(p).ok());
-                if let Some(problem) = drivers_problem(drivers, dialect, &project_file_shown, raw_yaml.as_deref()) {
-                    return Err(vec![format!("{where_file}: {problem}")]);
                 }
             }
             let session_key = SessionKey::new(url.clone(), dialect, &url_base, project, given);
@@ -526,7 +504,6 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     let compiled = compiled_text(&analysis);
     let marks = marks_of(&analysis, &compiled, dialect);
     let source = relative_posix(&project_root, file);
-    let drivers = installed_drivers(dialect, Some(out), Some(dir), configured_drivers.as_deref(), true);
     let input = ModuleInput {
         analysis: &analysis,
         raw: &sql,
@@ -537,7 +514,6 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
         codecs: &options.codecs,
         sqlcommenter,
         allow_nested_arrays: options.allow_nested_arrays,
-        drivers: drivers.as_deref(),
     };
     let libs = module_libraries(&input);
     for lib in &libs {
@@ -560,14 +536,10 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
         return Err(types.diagnostics.iter().map(|d| format!("{where_file}:{}: {}", place(&sql, d.start), d.message)).collect());
     }
 
-    let mi = module_imports(&input);
-    let def_names = DefinitionNames {
-        raw: js_string(&sql),
-        sql: js_string(&compiled),
-        params: json!(params).to_string(),
-        piece_prefix: "reylo.",
-    };
-    let definition = module_definition(&input, &def_names, true);
+    let (mut statement, _) = module_statement(&input, &js_string(&compiled), "reylo.", true);
+    if sql != compiled {
+        statement = format!("{statement}, {}", js_string(&sql));
+    }
     let standard = standard_query(types.columns.as_deref(), analysis["ordered"].as_bool() == Some(true));
     let count = cardinality_type(types.cardinality.as_deref());
     let mut query_type_lines = vec![
@@ -601,7 +573,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     );
 
     let mut export_lines = vec![
-        format!("{doc}export const {name} = /* @__PURE__ */ reylo.{}({definition}) as {query_type};", define_fn(dialect)),
+        format!("{doc}export const {name} = /* @__PURE__ */ reylo.query({FORMAT}, {statement}) as {query_type};"),
         format!("export declare namespace {name} {{"),
         format!("  type Params = {};", indent(&types.params)),
         format!("  type Row = {};", indent(&types.row)),
@@ -622,7 +594,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path, out
     Ok(GeneratedQuery {
         text: export_lines.join("\n"),
         types: type_list,
-        imports: mi.imports,
+        imports: module_imports(&libs),
         libraries: libs,
         geojson,
     })
@@ -974,17 +946,16 @@ mod tests {
                 let statements = ["select * from t where id > 0", "select * from x", "select * from t where id > 1"];
                 let file = |dir: &Path, n: usize| dir.join("q").join(format!("s{n}.sql"));
                 let dir = test_project(&root, &format!("{}-between", dialect.name()), &statements);
-                let out = dir.join("query.ts");
                 let mut runner = Runner::new(dir.clone(), Some(url.clone()));
                 let fingerprint = async |runner: &mut Runner| runner.sessions.values_mut().next().unwrap().opened.as_mut().unwrap().schema(&mut Lease::default()).await.unwrap().fingerprint;
-                assert!(query_of(&mut runner, "s0", &file(&dir, 0), &dir, &out).await.is_ok(), "{dialect:?}");
+                assert!(query_of(&mut runner, "s0", &file(&dir, 0), &dir).await.is_ok(), "{dialect:?}");
                 let before = fingerprint(&mut runner).await;
                 db.exec("create table x (b integer)").await.unwrap();
                 let with_x = fingerprint(&mut runner).await;
-                let read = query_of(&mut runner, "s1", &file(&dir, 1), &dir, &out).await;
+                let read = query_of(&mut runner, "s1", &file(&dir, 1), &dir).await;
                 assert!(read.is_ok(), "{dialect:?}: {:?}", read.err());
                 db.exec("drop table x").await.unwrap();
-                assert!(query_of(&mut runner, "s2", &file(&dir, 2), &dir, &out).await.is_ok(), "{dialect:?}");
+                assert!(query_of(&mut runner, "s2", &file(&dir, 2), &dir).await.is_ok(), "{dialect:?}");
                 assert_eq!(fingerprint(&mut runner).await, before, "{dialect:?}: the schema is the one before");
                 // Each statement's entry is under the schema it read: the second's under the one with x.
                 let entry = |sql: &str| {
@@ -1001,7 +972,7 @@ mod tests {
                 let mut results = Vec::new();
                 for project in [&dir, &clean] {
                     let mut later = Runner::new(project.clone(), Some(url.clone()));
-                    results.push(query_of(&mut later, "s1", &file(project, 1), project, &project.join("query.ts")).await.map(|q| q.text).map_err(|e| e.join("\n")));
+                    results.push(query_of(&mut later, "s1", &file(project, 1), project).await.map(|q| q.text).map_err(|e| e.join("\n")));
                 }
                 assert!(results[0].is_err(), "{dialect:?}: {:?}", results[0]);
                 assert_eq!(results[0], results[1], "{dialect:?}");
@@ -1009,9 +980,9 @@ mod tests {
                 // first package's cached answer when it enters that package after t is gone.
                 let peer = test_project(&root, &format!("{}-peer", dialect.name()), &statements);
                 let mut shared = Runner::new(root.clone(), Some(url.clone()));
-                query_of(&mut shared, "s0", &file(&peer, 0), &root, &out).await.unwrap();
+                query_of(&mut shared, "s0", &file(&peer, 0), &root).await.unwrap();
                 db.exec("drop table t").await.unwrap();
-                assert!(query_of(&mut shared, "s0", &file(&dir, 0), &root, &out).await.is_err(), "{dialect:?}: reused a stale answer across packages");
+                assert!(query_of(&mut shared, "s0", &file(&dir, 0), &root).await.is_err(), "{dialect:?}: reused a stale answer across packages");
                 drop((runner, shared, db));
                 if let Some((server, name)) = server {
                     let force = if dialect == Dialect::Postgres { " with (force)" } else { "" };
@@ -1051,9 +1022,9 @@ mod tests {
             for two in [0..2, 2..4] {
                 for (url, [run, alone]) in &projects {
                     for n in two.clone() {
-                        let written = query_of(&mut runner, &format!("s{n}"), &file(run, n), &root, &root.join("query.ts")).await.map(|q| q.text);
+                        let written = query_of(&mut runner, &format!("s{n}"), &file(run, n), &root).await.map(|q| q.text);
                         assert_eq!(runner.lease.is_none(), written.is_err(), "{url}: {}", statements[n]);
-                        let wanted = query_of(&mut Runner::new(root.clone(), None), &format!("s{n}"), &file(alone, n), &root, &root.join("query.ts")).await.map(|q| q.text);
+                        let wanted = query_of(&mut Runner::new(root.clone(), None), &format!("s{n}"), &file(alone, n), &root).await.map(|q| q.text);
                         // An error names its file, in the project of its own.
                         let wanted = wanted.map_err(|errors| errors.into_iter().map(|e| e.replace("-alone/", "-run/")).collect::<Vec<_>>());
                         assert_eq!(written, wanted, "{url}: {}", statements[n]);
@@ -1086,7 +1057,6 @@ mod tests {
         let statements: Vec<&str> = statements.iter().map(String::as_str).collect();
         let dir = test_project(&root, "carried", &statements);
         let file = |n: usize| dir.join("q").join(format!("s{n}.sql"));
-        let out = dir.join("query.ts");
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             let Db::Sqlite(app) = Db::connect(&url, &root).await.unwrap() else { unreachable!() };
@@ -1096,7 +1066,7 @@ mod tests {
             // done: only the one carried from the first counts to the last.
             let mut runner = Runner::new(dir.clone(), Some(url.clone()));
             for n in 0..statements.len() {
-                assert!(query_of(&mut runner, &format!("s{n}"), &file(n), &dir, &out).await.is_ok());
+                assert!(query_of(&mut runner, &format!("s{n}"), &file(n), &dir).await.is_ok());
                 assert_eq!(free(&url, &root).await, (n + 1) % reylo_engine::WINDOW == 0, "{n}");
             }
             drop(runner);
@@ -1109,18 +1079,18 @@ mod tests {
             let unread = dir.join("q").join("unread.sql");
             std::fs::write(&unread, [0xff, 0xfe]).unwrap();
             let mut runner = Runner::new(dir.clone(), Some(url.clone()));
-            assert!(query_of(&mut runner, "s0", &file(0), &dir, &out).await.is_ok());
+            assert!(query_of(&mut runner, "s0", &file(0), &dir).await.is_ok());
             assert!(!free(&url, &root).await, "the edited query's connection is kept for the next");
-            assert!(query_of(&mut runner, "unread", &unread, &dir, &out).await.is_err());
+            assert!(query_of(&mut runner, "unread", &unread, &dir).await.is_err());
             assert!(runner.lease.is_none() && free(&url, &root).await, "a file that can't be read lets the connection go");
-            assert!(query_of(&mut runner, "s1", &file(1), &dir, &out).await.is_ok());
+            assert!(query_of(&mut runner, "s1", &file(1), &dir).await.is_ok());
             assert!(!free(&url, &root).await);
-            assert!(query_of(&mut runner, "s2", &file(2), &dir, &out).await.is_err());
+            assert!(query_of(&mut runner, "s2", &file(2), &dir).await.is_err());
             assert!(runner.lease.is_none() && free(&url, &root).await, "a statement SQLite refuses lets the connection go");
-            assert!(query_of(&mut runner, "s3", &file(3), &dir, &out).await.is_ok());
+            assert!(query_of(&mut runner, "s3", &file(3), &dir).await.is_ok());
             assert!(!free(&url, &root).await);
             for n in 4..statements.len() {
-                assert!(query_of(&mut runner, &format!("s{n}"), &file(n), &dir, &out).await.is_ok());
+                assert!(query_of(&mut runner, &format!("s{n}"), &file(n), &dir).await.is_ok());
                 assert!(runner.lease.is_none() && free(&url, &root).await, "{n}: a cached query lets the connection go");
             }
         });

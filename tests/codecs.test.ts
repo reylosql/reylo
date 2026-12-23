@@ -8,17 +8,16 @@ import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
 import { analysisWithBases } from "../src/engine-type.ts";
 import { spawnSync } from "node:child_process";
-import { pathToFileURL } from "node:url";
 import { Decimal } from "decimal.js";
 import { BigNumber } from "bignumber.js";
 import { Big } from "big.js";
-import { clickhouseDatabase, clickhouseLive, DRIVERS, INDEX, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive, transform } from "./helpers.ts";
+import { clickhouseDatabase, clickhouseLive, DRIVERS, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive, transform } from "./helpers.ts";
 import { array, field, lite, my, pg, record } from "./descriptors.ts";
-import { CLASS_TYPES, CODEC_TYPE, decodeCodec, decodeCodecs, decodePlan, encodeCodec, encodePlan, leafCodec, planLibraries, planOf, type Codec, type Codecs, type DecimalClass } from "../src/codecs.ts";
-import { execute, executeSync, type QueryModule } from "./run.ts";
+import { CLASS_TYPES, CODEC_TYPE, decodeCodec, decodePlan, encodeCodec, encodePlan, leafCodec, planLibraries, planOf, type Codec, type Codecs, type DecimalClass } from "../src/codecs.ts";
+import { execute, executeSync, imported, on, type QueryModule } from "./run.ts";
 import { postgresJsSql } from "./stand-ins.ts";
-import { codecRuntime, definePostgresQuery, defineQuery } from "../src/index.ts";
-import { readTimestamptz } from "../src/values.ts";
+import { defineQuery } from "../src/index.ts";
+import { codecRuntime } from "../src/module.ts";
 import { moduleTypes, standardColumnsType } from "../src/module-types.ts";
 import { renderParamType, renderType } from "../src/render.ts";
 import { DecodeError, ParameterError } from "../src/values.ts";
@@ -356,7 +355,7 @@ test("run gives a codec's columns their type and binds its parameters, on a real
 });
 
 test("a Standard Query gives a codec's columns the same type as run, by decode and by each column's decoder", () => {
-  const q = defineQuery<{}, { at: unknown; n: unknown }, "many", "postgres">({ dialect: "postgres", sql: "select at, n from t", params: [], cardinality: "many", columns: [["at", "timestamptz"], ["n", "decimal"]], codecs: { at: "instant", n: "decimal:number" }, codecRuntime })["~standard"].query;
+  const q = defineQuery<{}, { at: unknown; n: unknown }, "many", "postgres">({ dialect: "postgres", sql: "select at, n from t", params: [], cardinality: "many", columns: [["at", "timestamptz"], ["n", "decimal"]], codecs: { at: "instant", n: "decimal:number" } })["~standard"].query;
   const [row] = q.decode([["2026-10-20 10:00:00+02", "19.50"]]) as { at: unknown; n: unknown }[];
   assert.ok(row!.at instanceof Temporal.Instant);
   assert.equal(String(row!.at), "2026-10-20T08:00:00Z");
@@ -364,21 +363,6 @@ test("a Standard Query gives a codec's columns the same type as run, by decode a
   assert.ok(q.columns![0]!.decode("2026-10-20 10:00:00+02") instanceof Temporal.Instant);
   assert.equal(q.columns![1]!.decode("19.50"), 19.5);
   assert.equal(standardColumnsType([{ name: "at", type: pg("timestamptz"), nullable: false }] as any, "postgres", every), `readonly [{ readonly name: "at"; decode(value: string): Temporal.Instant }]`);
-});
-
-test("a query defined by its dialect's define function whose columns name a codec is refused without the codecs' run time, which defineQuery passes itself", async () => {
-  const q = definePostgresQuery<{}, { at: unknown }, "many">({ sql: "select at from t", params: [], cardinality: "many", columns: [["at", "timestamptz"]], codecs: { at: "instant" }, readers: { timestamptz: readTimestamptz }, source: "at.sql" });
-  assert.throws(() => q["~standard"].query.decode([["2026-10-20 10:00:00+02"]]), { name: "TypeError", message: /^at\.sql: This query needs codecRuntime, which converts the values js\.codecs gives another type, which its module doesn't pass: build it again with this version of reylo \(reylo generate:typescript writes the files it wrote\), or define it by hand with defineQuery\.$/ });
-  // `.run()` refuses it before the statement runs, so a write that returns such a column never commits.
-  const calls: unknown[] = [];
-  await assert.rejects(q.run({ query: async (...args: unknown[]) => (calls.push(args), { rows: [] }) } as never), { name: "TypeError", message: /^at\.sql: This query needs codecRuntime, which converts the values js\.codecs gives another type/ });
-  assert.deepEqual(calls, []);
-});
-
-test("decodeCodecs leaves the columns it names no plan for as they are", () => {
-  const rows = [{ n: "1.5", name: "a" }, { n: null, name: "b" }];
-  decodeCodecs(rows, { n: "decimal:number" });
-  assert.deepEqual(rows, [{ n: 1.5, name: "a" }, { n: null, name: "b" }]);
 });
 
 test("a project's js.codecs reach the module a build writes and the types it declares", async () => {
@@ -403,13 +387,13 @@ test("a project's js.codecs reach the module a build writes and the types it dec
     assert.match(types.row, /id: bigint;[\s\S]*at: number \| string;[\s\S]*note: string \| null;[\s\S]*data: string \| null/);
     assert.match(types.params, /id: number \| bigint/);
     const { code } = await sqlModule(file, sql);
-    assert.match(code, /, codecs: \{"data":"bytes:string"\}/);
+    assert.match(code, /codedReader\([^()]*(?:\([^()]*\))?, "bytes:string"\)/);
     // The module passes the codecs' run time, which it alone imports.
-    assert.match(code, /^import \{ defineSqliteQuery, codecRuntime, [\w, ]+ \} from "reylo\/module";$/m);
-    assert.match(code, /, codecRuntime,/);
+    assert.match(code, /^import \{ query, codecRuntime, codedReader, [\w, ]+ \} from "reylo\/module";$/m);
+    assert.match(code, /, codecRuntime \}, raw\);$/m);
     // The same process, as a watch build runs on, after the project file stops asking for the codec: the module decodes as the types the type check now declares.
     writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./app.db\n");
-    assert.doesNotMatch((await sqlModule(file, sql)).code, /codecs:/);
+    assert.doesNotMatch((await sqlModule(file, sql)).code, /codedReader|codecRuntime/);
   } finally {
     for (const session of Session.opened()) await session.close();
   }
@@ -563,28 +547,28 @@ test("a project whose js.codecs.decimal names a library types each decimal as it
     // The module imports the class where the statement holds a decimal, and nowhere else.
     const { code } = await sqlModule(join(dir, "get.sql"), get);
     assert.match(code, /^import ReyloDecimal from "decimal\.js";$/m);
-    assert.match(code, /, libraries: \{ decimal: ReyloDecimal \}/);
+    assert.match(code, /, \{ decimal: ReyloDecimal \}\)/);
     assert.doesNotMatch((await sqlModule(join(dir, "names.sql"), "select name from items")).code, /ReyloDecimal/);
     // Run, the module gives the class's values and binds one back.
     const out = join(dir, "get.mjs");
     writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-    const query = (await import(pathToFileURL(out).href)).default as { run(client: unknown, params: unknown): Promise<{ price: InstanceType<typeof Decimal>; prices: unknown[] }[]> };
-    const [row] = await query.run(own.sql, { min: new Decimal("1") });
+    const query = await imported(out);
+    const [row] = await on(own.sql).run(query, { min: new Decimal("1") });
     assert.ok(row!.price instanceof Decimal);
     assert.equal(row!.price.toFixed(), "12345678901234567890.0123456789");
     assert.ok(row!.prices[0] instanceof Decimal);
-    assert.equal((await query.run(own.sql, { min: row!.price })).length, 0);
-    await assert.rejects(query.run(own.sql, { min: "1" }), (e: Error) => e instanceof ParameterError && /takes a Decimal from decimal\.js/.test(e.message));
+    assert.equal((await on(own.sql).run(query, { min: row!.price })).length, 0);
+    await assert.rejects(async () => on(own.sql).run(query, { min: "1" }), (e: Error) => e instanceof ParameterError && /takes a Decimal from decimal\.js/.test(e.message));
     // A money is a decimal too, read from the C locale's text, and its parameter holds cents.
     const fees = join(dir, "fees.sql");
     const feesSql = "select fee from items where fee = :fee";
     writeFileSync(fees, feesSql);
     writeFileSync(join(dir, "fees.mjs"), (await sqlModule(fees, feesSql)).code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-    const byFee = (await import(pathToFileURL(join(dir, "fees.mjs")).href)).default as { run(client: unknown, params: unknown): Promise<{ fee: InstanceType<typeof Decimal> }[]> };
-    const [fee] = await byFee.run(own.sql, { fee: new Decimal("1234.50") });
+    const byFee = await imported(join(dir, "fees.mjs"));
+    const [fee] = await on(own.sql).run(byFee, { fee: new Decimal("1234.50") });
     assert.ok(fee!.fee instanceof Decimal);
     assert.equal(fee!.fee.toFixed(), "1234.5");
-    await assert.rejects(byFee.run(own.sql, { fee: new Decimal("1234.505") }), (e: Error) => e instanceof ParameterError && e.message === `fees.sql: Parameter "fee" is a Postgres money, which holds cents: pass its decimal text, with two digits after the point at most (1234.56); got "1234.505".`);
+    await assert.rejects(async () => on(own.sql).run(byFee, { fee: new Decimal("1234.505") }), (e: Error) => e instanceof ParameterError && e.message === `fees.sql: Parameter "fee" is a Postgres money, which holds cents: pass its decimal text, with two digits after the point at most (1234.56); got "1234.505".`);
     // A library the app does not install, or big.js without its types, is named on the file and refused by the build.
     for (const [library, install, message] of [
       ["decimal.js", [], "js.codecs.decimal is decimal.js in the project file, and no decimal.js is installed where this file can import it: install it (npm install decimal.js), or set js.codecs.decimal to string."],
@@ -794,7 +778,7 @@ async function codecModule(dir: string, name: string, sql: string) {
   writeFileSync(file, sql);
   const out = join(dir, `${name}.mjs`);
   writeFileSync(out, (await sqlModule(file, sql)).code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-  return { code: (await import("node:fs")).readFileSync(out, "utf8"), query: (await import(pathToFileURL(out).href)).default as { run(client: unknown, params?: unknown): Promise<any[]> } };
+  return { code: (await import("node:fs")).readFileSync(out, "utf8"), query: await imported(out) };
 }
 
 test("Postgres: a vector is its typed array and a network address ip-address's class, declared, built and run", { skip: pgLive }, async (t) => {
@@ -815,16 +799,16 @@ test("Postgres: a vector is its typed array and a network address ip-address's c
     assert.match(text, /export type Params = \{ embedding: Float32Array; ip: import\("ip-address"\)\.Address4 \| import\("ip-address"\)\.Address6 \}/);
     const { code, query } = await codecModule(dir, "get", get);
     assert.match(code, /^import \* as ReyloIpAddress from "ip-address";$/m);
-    assert.match(code, /, libraries: \{ inet: ReyloIpAddress \}/);
+    assert.match(code, /, \{ inet: ReyloIpAddress \}\)/);
     const { Address4 } = await import("ip-address");
-    const [row] = await query.run(own.sql, { embedding: new Float32Array([0.1, 1.5, -2]), ip: new Address4("192.168.1.5/24") });
+    const [row] = await on(own.sql).run(query, { embedding: new Float32Array([0.1, 1.5, -2]), ip: new Address4("192.168.1.5/24") });
     assert.ok(row.embedding instanceof Float32Array && row.half instanceof Float16Array);
     assert.deepEqual([...row.embedding, ...row.half], [Math.fround(0.1), 1.5, -2, Math.f16round(0.1), 2]);
     assert.ok(row.ip instanceof Address4 && row.net instanceof Address4);
     assert.deepEqual([row.ip.address, row.ip.subnetMask, row.net.address], ["192.168.1.5/24", 24, "10.0.0.0/8"]);
     // What .run() returned binds back as it is.
-    assert.equal((await query.run(own.sql, { embedding: row.embedding, ip: row.ip })).length, 1);
-    await assert.rejects(query.run(own.sql, { embedding: [0.1, 1.5, -2], ip: row.ip }), (e: Error) => e instanceof ParameterError && /takes a Float32Array/.test(e.message));
+    assert.equal((await on(own.sql).run(query, { embedding: row.embedding, ip: row.ip })).length, 1);
+    await assert.rejects(async () => on(own.sql).run(query, { embedding: [0.1, 1.5, -2], ip: row.ip }), (e: Error) => e instanceof ParameterError && /takes a Float32Array/.test(e.message));
     // ip-address missing is named on the file and refused by the build.
     const bare = codecProject(own.url, "    inet: ip-address\n", "postgres", []);
     const message = "js.codecs.inet is ip-address in the project file, and no ip-address is installed where this file can import it: install it (npm install ip-address), or leave js.codecs.inet out.";
@@ -847,23 +831,23 @@ test("MySQL: a geometry is GeoJSON with its SRID, typed by the shape and SRID it
     assert.match(text, /g: import\("geojson"\)\.Geometry & \{ srid: number \}; l: import\("geojson"\)\.Geometry & \{ srid: number \} \| null; p: import\("geojson"\)\.Point & \{ srid: number \} \| null/);
     const { query } = await codecModule(dir, "get", get);
     // A primary key's row, at most one.
-    const row = (await query.run(own.db, { id: 1 })) as unknown as { g: unknown; l: unknown; p: unknown };
+    const row = (await on(own.db).run(query, { id: 1 })) as unknown as { g: unknown; l: unknown; p: unknown };
     // MySQL keeps a geographic SRS's latitude first in its text and longitude first in its bytes, which GeoJSON's order is.
     assert.deepEqual(row.g, { type: "Point", coordinates: [-73.98, 40.75], srid: 4326 });
     assert.deepEqual(row.l, { type: "LineString", coordinates: [[0, 0], [1, 1]], srid: 0 });
     assert.deepEqual(row.p, { type: "Point", coordinates: [-122.4, 37.8], srid: 4326 });
     const insert = (await codecModule(dir, "insert", "insert into shapes (id, g, l) values (:id, :g, :l)")).query;
-    await insert.run(own.db, { id: 2, g: row.g, l: { type: "Polygon", coordinates: [[[0, 0], [1, 0], [1, 1], [0, 0]]] } });
+    await on(own.db).run(insert, { id: 2, g: row.g, l: { type: "Polygon", coordinates: [[[0, 0], [1, 0], [1, 1], [0, 0]]] } });
     assert.deepEqual(await own.rows("select ST_AsText(g) as g, ST_SRID(g) as s, ST_AsText(l) as l from shapes where id = 2"), [{ g: "POINT(40.75 -73.98)", s: 4326, l: "POLYGON((0 0,1 0,1 1,0 0))" }]);
     // A parameter with no srid takes the SRID its column declares, which MySQL refuses any other for.
     const add = "insert into shapes (id, g, p) values (:id, :g, :p)";
     assert.match((await transform(dir, { "add.sql": add }))["add.sql"]!.text, /p\?: import\("geojson"\)\.Point & \{ srid\?: number \} \| null/);
-    await (await codecModule(dir, "add", add)).query.run(own.db, { id: 3, g: row.g, p: { type: "Point", coordinates: [-122.4058, 37.8024] } });
+    await on(own.db).run((await codecModule(dir, "add", add)).query, { id: 3, g: row.g, p: { type: "Point", coordinates: [-122.4058, 37.8024] } });
     assert.deepEqual(await own.rows("select ST_SRID(p) as s, ST_X(p) as lat, ST_Y(p) as lng from shapes where id = 3"), [{ s: 4326, lat: 37.8024, lng: -122.4058 }]);
     // So does one the SELECT that feeds an INSERT writes to it.
     const copied = "insert into shapes (id, g, p) select :id, :g, :p";
     assert.match((await transform(dir, { "copied.sql": copied }))["copied.sql"]!.text, /p\??: import\("geojson"\)\.Point & \{ srid\?: number \}/);
-    await (await codecModule(dir, "copied", copied)).query.run(own.db, { id: 4, g: row.g, p: { type: "Point", coordinates: [-122.4058, 37.8024] } });
+    await on(own.db).run((await codecModule(dir, "copied", copied)).query, { id: 4, g: row.g, p: { type: "Point", coordinates: [-122.4058, 37.8024] } });
     assert.deepEqual(await own.rows("select ST_SRID(p) as s from shapes where id = 4"), [{ s: 4326 }]);
     // Without @types/geojson the file says what to install.
     const bare = codecProject(own.url, "    geometry: GeoJSON\n", "mysql2", []);
@@ -883,12 +867,12 @@ test("ClickHouse: a decimal, a date and an instant take their codecs, declared, 
     assert.deepEqual(diagnostics, []);
     assert.match(text, /price: number; day: Temporal\.PlainDate; at: Temporal\.Instant/);
     const { query } = await codecModule(dir, "get", get);
-    const row = (await query.run(own.client, { id: 1 })) as unknown as { price: number; day: unknown; at: unknown };
+    const row = (await on(own.client).run(query, { id: 1 })) as unknown as { price: number; day: unknown; at: unknown };
     assert.equal(row.price, 12.34);
     assert.ok(row.day instanceof Temporal.PlainDate && row.at instanceof Temporal.Instant);
     assert.deepEqual([String(row.day), String(row.at)], ["2026-10-20", "2026-10-20T08:00:00.123Z"]);
     const insert = (await codecModule(dir, "insert", "INSERT INTO events (id, price, day, at) VALUES ({id:UInt32}, {price:Decimal(10, 2)}, {day:Date}, {at:DateTime64(3, 'UTC')})")).query;
-    await insert.run(own.client, { id: 2, price: 0.5, day: Temporal.PlainDate.from("2026-12-08"), at: Temporal.Instant.from("2026-12-08T10:00:00.5Z") });
+    await on(own.client).run(insert, { id: 2, price: 0.5, day: Temporal.PlainDate.from("2026-12-08"), at: Temporal.Instant.from("2026-12-08T10:00:00.5Z") });
     const stored = await (await own.client.query({ query: "SELECT toString(price) AS price, toString(day) AS day, toString(at) AS at FROM events WHERE id = 2", format: "JSONEachRow" })).json();
     assert.deepEqual(stored, [{ price: "0.5", day: "2026-12-08", at: "2026-12-08 10:00:00.500" }]);
   } finally {
@@ -911,11 +895,11 @@ test("SQL Server: bytes, a date, a time and a datetime take their codecs, declar
     assert.match(text, /raw: string; day: Temporal\.PlainDate; starts: Temporal\.PlainTime; at: Temporal\.PlainDateTime/);
     const { query } = await codecModule(dir, "get", get);
     // A primary key's row, at most one.
-    const row = (await query.run(own.pool, { id: 1 })) as unknown as { raw: unknown; day: unknown; starts: unknown; at: unknown };
+    const row = (await on(own.pool).run(query, { id: 1 })) as unknown as { raw: unknown; day: unknown; starts: unknown; at: unknown };
     assert.ok(row.day instanceof Temporal.PlainDate && row.starts instanceof Temporal.PlainTime && row.at instanceof Temporal.PlainDateTime);
     assert.deepEqual([row.raw, String(row.day), String(row.starts), String(row.at)], ["AP8=", "2026-10-20", "10:00:00.123", "2026-10-20T10:00:00.123"]);
     const insert = (await codecModule(dir, "insert", "insert into events (id, raw, day, starts, at, amount) values (:id, :raw, :day, :starts, :at, 1)")).query;
-    await insert.run(own.pool, { id: 2, raw: "AP8=", day: Temporal.PlainDate.from("2026-12-08"), starts: Temporal.PlainTime.from("23:59:59.5"), at: Temporal.PlainDateTime.from("2026-12-08T23:59:59.5") });
+    await on(own.pool).run(insert, { id: 2, raw: "AP8=", day: Temporal.PlainDate.from("2026-12-08"), starts: Temporal.PlainTime.from("23:59:59.5"), at: Temporal.PlainDateTime.from("2026-12-08T23:59:59.5") });
     const stored = await own.pool.request().query("select count(*) as n from events where id = 2 and raw = 0x00ff and day = '2026-12-08' and starts = '23:59:59.5' and at = '2026-12-08T23:59:59.5'");
     assert.equal(stored.recordset[0].n, 1);
   } finally {

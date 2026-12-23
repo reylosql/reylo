@@ -18,7 +18,7 @@ import type { BuildTime } from "./build-time.ts";
 
 /** What the build-time half offers reylo's entry points. */
 export type Tooling = BuildTime & {
-  /** The module a build step writes for a `.sql` file, for the app at `app` (src/loader.ts), and what the build watches: the `reylo/.cache/` entry it was built from, and the project's files its text reads. */
+  /** The module a build step writes for a `.sql` file (src/loader.ts), and what the build watches: the `reylo/.cache/` entry it was built from, and the project's files its text reads. */
   bundledModule: typeof import("./loader.ts").bundledModule;
   finishBuild: typeof import("./build-inputs.ts").finishBuild;
   sqlModule: typeof import("./loader.ts").sqlModule;

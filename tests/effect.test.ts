@@ -9,12 +9,13 @@ import { PgClient } from "@effect/sql-pg";
 import { defineQuery } from "../src/index.ts";
 import { effect } from "../src/effect.ts";
 import type { Columns } from "../src/values.ts";
-import type { Inputs } from "../src/execute.ts";
+import type { Inputs } from "../src/definition.ts";
 import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handWritten, mysqlDatabase, mysqlLive, pgLive, postgresDatabase } from "./helpers.ts";
+import { on, reyloFor } from "./run.ts";
 import { array, pg } from "./descriptors.ts";
 
 // Reylo's queries inside Effect SQL: on the SqlClient the Effect's context provides, on the open
@@ -128,10 +129,10 @@ test("a SQLite query reads Effect's rows by the driver's names, as .run() does, 
   const db = new DatabaseSync(file);
   db.exec("create table t (b integer, a integer, c text); insert into t values (2, 1, 'x')");
   try {
-    const direct = [await declared.run(db), await bare.run(db)];
+    const direct = [await on(db).run(declared), await on(db).run(bare)];
     const viaEffect = await Effect.runPromise(Effect.all([effect(declared), effect(bare)]).pipe(Effect.provide(SqliteClient.layer({ filename: file }))));
     assert.deepStrictEqual(viaEffect, direct);
-    assert.deepEqual(viaEffect.map((rows) => rows.map((r) => ({ ...(r as object) }))), [[{ b: 2, a: 1, c: "x" }], [{ a: 1, next: 2 }]]);
+    assert.deepEqual(viaEffect.map((rows) => rows.map((r) => ({ ...(r as object) }))), [[{ a: 1, b: 2 }], [{ a: 1, next: 2 }]]);
   } finally {
     db.close();
   }
@@ -143,15 +144,9 @@ test("a query for another database is a defect, naming the clients its database 
   assert.match(String((defect(exit) as Error).message), /cannot run a mysql statement on Effect's sqlite-node client: it runs mysql statements on Effect's mysql2/);
 });
 
-test(".run() refuses an Effect SQL client, whose unsafe() hands back an Effect rather than rows", async () => {
-  const q = sqlite<{}, unknown>("select 1 as one", [["one", "int"]]);
-  const rejected = await Effect.runPromise(
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      return yield* Effect.promise(() => q.run(sql as never).then(() => undefined, (error: unknown) => error));
-    }).pipe(Effect.provide(sqliteLayer())),
-  );
-  assert.match(String((rejected as Error).message), /an Effect SQL client: \.run\(\) takes a driver's own client\. Inside an Effect, run the query with effect\(query, params\) from reylo\/effect\./);
+test("an adapter refuses an Effect SQL client, whose unsafe() hands back an Effect rather than rows", async () => {
+  const sql = await Effect.runPromise(SqlClient.SqlClient.pipe(Effect.provide(sqliteLayer())));
+  for (const database of ["postgres", "mysql", "sqlite"] as const) assert.throws(() => reyloFor(sql, database), /pass the driver's own client\./);
 });
 
 
@@ -169,7 +164,7 @@ test("Effect's node:sqlite client gives the driver matrix's typed row as .run() 
   const get = sqlite<{ id: number }, Record<string, unknown>, "one">("select id, n, r, s, b, doc, flag, x, big from typed where id = :id", [["id", "int"], ["n", "int"], ["r", "float"], ["s", "text"], ["b", "bytes"], ["doc", "json"], ["flag", "bool"], ["x", "unknown"], ["big", "int8"]], "one");
   const back = sqlite<Record<string, unknown>, unknown, "one">("select n = :n and r = :r and s = :s and b = :b and flag = :flag and x = :x and big = :big as same from typed where id = 1", [["same", "bool"]], "one");
   try {
-    const direct = await get.run(db, { id: 1 });
+    const direct = await on(db).run(get, { id: 1 });
     const program = Effect.gen(function* () {
       const row = yield* effect(get, { id: 1 });
       const { id: _, doc: __, ...rest } = row;
@@ -197,7 +192,7 @@ test("Effect's mysql2 client gives the driver matrix's typed row as .run() gives
     const back = mysql<Record<string, unknown>, unknown, "one">("select big = :big and ubig = :ubig and amount = :amount and day = :day and at = :at and raw = :raw and kind = :kind and yr = :yr and f8 = :f8 and tm = :tm and s = :s as same from typed where id = 1", [["same", "bool"]], "one");
     const insert = mysql<{ k: number }, never, "none">("insert into uniq (k) values (:k)", undefined, "none");
     const count = mysql<{}, bigint, "one">("select count(*) from uniq", [["count(*)", "int8"]], "one", true);
-    const direct = await get.run(database.db);
+    const direct = await on(database.db).run(get);
     const program = Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const row = yield* effect(get);
@@ -243,7 +238,7 @@ test("Effect's pg client gives the driver matrix's typed row as .run() gives it 
     const back = postgres<Record<string, unknown>, unknown, "one">("select big = :big and amount = :amount and day = :day and at = :at and stamp = :stamp and docb = :docb and raw = :raw and flag = :flag and f8 = :f8 and ints = :ints and span = :span and uid = :uid as same from typed where id = 1", [["same", "bool"]], "one", inputs);
     const insert = postgres<{ k: number }, never, "none">("insert into uniq (k) values (:k)", undefined, "none");
     const count = postgres<{}, unknown, "one">("select count(*)::int as n from uniq", [["n", "int"]], "one");
-    const direct = [await get.run(database.sql, { id: 1 }), await get.run(database.sql, { id: 2 })];
+    const direct = [await on(database.sql).run(get, { id: 1 }), await on(database.sql).run(get, { id: 2 })];
     const program = Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const rows = [yield* effect(get, { id: 1 }), yield* effect(get, { id: 2 })];

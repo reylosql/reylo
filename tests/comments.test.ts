@@ -184,7 +184,7 @@ test("the hover over a field of a query's row shows its column's comment", { ski
     writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ compilerOptions, contentMappers: [{ package: "reylo" }], include: ["main.ts"] }));
     writeFileSync(join(root, "user.sql"), "select id, age, email from users where id = :id\n");
     const main = join(root, "main.ts");
-    writeFileSync(main, `import getUser from "./user.sql";\n\nexport async function age(db: Parameters<typeof getUser.run>[0]) {\n  const user = await getUser.run(db, { id: 1 });\n  return user?.age;\n}\n`);
+    writeFileSync(main, `import type { Reylo } from "reylo/pg";\nimport getUser from "./user.sql";\n\nexport async function age(db: Reylo) {\n  const user = await db.run(getUser, { id: 1 });\n  return user?.age;\n}\n`);
     const text = readFileSync(main, "utf8");
     const before = text.slice(0, text.indexOf("user?.age") + "user?.".length).split("\n");
     const position = { line: before.length - 1, character: before.at(-1)!.length + 1 };

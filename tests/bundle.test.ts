@@ -1,119 +1,195 @@
-// What an app's bundle holds of the run time: the half of the dialect its queries are written for,
-// and no other dialect's drivers or error codes (src/execute.ts, `Runtime`); on Postgres, the
-// drivers and the readers its modules pass and no other (src/installed-drivers.ts, src/values.ts,
-// `allReaders`); and what only some statements need, `js.codecs` (src/codecs.ts) and Postgres's
-// rarer types (src/postgres-types.ts), only where a module passes it.
+// What an app's bundle holds of Reylo: its adapter with that driver alone, and the reader of each
+// column and the writer of each parameter its queries have, and nothing else. Each adapter's bundle
+// of one query has a budget, which a change that adds to every app must raise here to pass.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { build } from "esbuild";
-import type { Dialect } from "../src/execute.ts";
+import { gzipSync } from "node:zlib";
+import { build, type BuildOptions } from "esbuild";
+import type { Dialect } from "../src/definition.ts";
+import type { EngineType, JsonSchema } from "../src/engine-type.ts";
+import { array, checked, enumOf, field, lite, my, pg, record } from "./descriptors.ts";
+import { codeOf, columnsOf, type Case } from "./emitted.ts";
 import { DRIVERS, MYSQL, mysqlLive, PG, pgLive, ROOT } from "./helpers.ts";
 
-/** Each dialect's drivers, and SQLite's result codes, which reading its drivers' errors takes: the other databases' error names are an app's own import (src/errors.ts). */
-const OWN: Record<Dialect, string[]> = {
-  postgres: ["src/decode.ts"],
-  mysql: ["src/decode-mysql.ts"],
-  sqlite: ["src/decode-sqlite.ts", "src/error-codes-sqlite.ts"],
-  sqlserver: ["src/decode-sqlserver.ts"],
-  clickhouse: ["src/decode-clickhouse.ts"],
-};
+const ADAPTERS = readdirSync(join(ROOT, "src", "adapters")).map((file) => file.replace(/\.ts$/, ""));
+/** The package's own subpaths, from the sources: the root last, since an alias takes the paths under it too. */
+const ALIAS: Record<string, string> = Object.fromEntries([
+  ...["module", "clauses"].map((name) => [`reylo/${name}`, join(ROOT, "src", `${name}.ts`)]),
+  ...ADAPTERS.map((name) => [`reylo/${name}`, join(ROOT, "src", "adapters", `${name}.ts`)]),
+  ["reylo", join(ROOT, "src", "index.ts")],
+]);
 
-/** Text only another dialect's half of the run time, or a part a module passes, holds: a bundle without them holds none of it. */
-const ELSEWHERE: Record<string, RegExp> = {
-  "Postgres's money check": /lc_monetary/,
-  "Postgres's hstore": /is an hstore/,
-  "Postgres's row values": /whose field/,
-  "Postgres's ranges": /is a bound, never null/,
-  "Postgres's money": /not the C locale's form/,
-  "pgvector": /pgvector/,
-  "SQLite's synchronous clients": /This sql\.js binds|SQLite Wasm binds/,
-  // Each driver by the label its refusal of another client names it with.
-  "Knex": /a Knex instance over/,
-  "Slonik": /a Slonik pool/,
-  "PGlite": /PGlite or its transaction/,
-  "postgres.js": /as on postgres\.js/,
-  "Bun.sql": /as on Bun\.sql/,
-  "pg-promise": /a pg-promise database/,
-  "Postgres cursor": /client_connection_check_interval/,
-  "mariadb": /as on mariadb's pool/,
-  "libSQL": /as on @libsql\/client/,
-  "Postgres's catalog reading": /pg_catalog\.pg_attribute/,
-  "Postgres's date and time readers": /DateStyle/,
-};
-
-/** What each dialect's bundle of `.run()` on a query of plain columns, on its usual driver alone, may hold of `ELSEWHERE`: nothing but pgvector's parameters on Postgres. */
-const HELD: Record<Dialect, string[]> = {
-  postgres: ["pgvector"],
-  mysql: [],
-  sqlite: [],
-  clickhouse: [],
-  sqlserver: [],
-};
-
-/** "reylo/module", "reylo/clauses" and "reylo", from the sources. */
-const ALIAS = { "reylo/module": join(ROOT, "src", "module.ts"), "reylo/clauses": join(ROOT, "src", "clauses.ts"), reylo: join(ROOT, "src", "index.ts") };
-
-/** The module a build step writes for a statement of one int column, on each dialect's usual driver alone: pg, mysql2, better-sqlite3. */
-const MODULE: Record<Dialect, string> = {
-  postgres: `import { definePostgresQuery, readNumber, pgDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select 1 as n", params: [], cardinality: "one", columns: [["n", "int"]], readers: { int: readNumber }, drivers: [pgDriver] });`,
-  mysql: `import { defineMysqlQuery, mysql2Driver } from "reylo/module";\nconst q = defineMysqlQuery({ sql: "select 1 as n", params: [], cardinality: "one", columns: [["n", "int"]], drivers: [mysql2Driver] });`,
-  sqlite: `import { defineSqliteQuery, syncSqliteDriver } from "reylo/module";\nconst q = defineSqliteQuery({ sql: "select 1 as n", params: [], cardinality: "one", columns: [["n", "int"]], drivers: [syncSqliteDriver] });`,
-  clickhouse: `import { defineClickhouseQuery } from "reylo/module";\nconst q = defineClickhouseQuery({ sql: "select 1 as n", params: [], cardinality: "one", columns: [["n", "int"]] });`,  sqlserver: `import { defineSqlserverQuery } from "reylo/module";\nconst q = defineSqlserverQuery({ sql: "select 1 as n", params: [], cardinality: "one", columns: [["n", "int"]] });`,
-};
-
-/** A bundle of `module`, the text a build step writes, which runs its query with `.run()`: the files it holds and its text. */
-async function bundle(module: string): Promise<{ files: string[]; text: string }> {
-  const contents = `${module}\nexport const go = (client) => q.run(client, {});\n`;
-  const { metafile, outputFiles } = await build({ stdin: { contents, resolveDir: ROOT }, bundle: true, minify: true, platform: "node", format: "esm", write: false, metafile: true, alias: ALIAS, logLevel: "silent" });
-  const files = Object.entries(Object.values(metafile.outputs)[0]!.inputs).flatMap(([path, input]) => (input.bytesInOutput > 0 ? [path] : []));
-  return { files, text: outputFiles[0]!.text };
+/** A bundle of an app's file, minified: its text, and the source files that have bytes in it. */
+async function bundle(contents: string, options: BuildOptions = {}): Promise<{ text: string; files: string[] }> {
+  const { metafile, outputFiles } = await build({
+    stdin: { contents, resolveDir: ROOT }, bundle: true, minify: true, platform: "node", format: "esm", target: "es2022", write: false, metafile: true, alias: ALIAS, external: ["mssql"], logLevel: "silent", ...options,
+  });
+  const files = Object.entries(Object.values(metafile!.outputs)[0]!.inputs).flatMap(([path, { bytesInOutput }]) => (bytesInOutput > 0 && path.startsWith("src/") ? [path] : []));
+  return { text: outputFiles![0]!.text, files: files.sort() };
 }
+/** An app's imports of `.sql` files, each as the module a build step writes for it. */
+const queries = (modules: Record<string, string>): BuildOptions => ({
+  plugins: [{
+    name: "sql",
+    setup(b) {
+      b.onResolve({ filter: /\.sql$/ }, ({ path }) => ({ path, namespace: "sql" }));
+      b.onLoad({ filter: /.*/, namespace: "sql" }, ({ path }) => ({ contents: modules[path]!, resolveDir: ROOT }));
+    },
+  }],
+});
 
-test("a bundle of a query holds its dialect's drivers, and no other dialect's nor any error names its app doesn't import", async () => {
-  for (const dialect of Object.keys(OWN) as Dialect[]) {
-    // The module a build step writes, as src/loader.ts writes it.
-    const { files, text } = await bundle(MODULE[dialect]);
-    assert.deepEqual(files.filter((path) => /^src\/(decode|error-codes)/.test(path)).sort(), OWN[dialect].sort(), dialect);
-    // Neither js.codecs nor Postgres's rarer types, which no module passed.
-    for (const path of ["src/codecs.ts", "src/geojson.ts", "src/postgres-types.ts"]) assert.ok(!files.includes(path), `${dialect} holds ${path}`);
-    for (const [part, marker] of Object.entries(ELSEWHERE)) assert.equal(marker.test(text), HELD[dialect].includes(part), `${dialect}: ${part}`);
+const MYSQL_ADAPTERS = ["mysql2", "mysql2-hyperdrive", "mariadb", "mariadb-hyperdrive", "planetscale"];
+const SQLITE_ADAPTERS = ["better-sqlite3", "node-sqlite", "bun-sqlite", "libsql", "turso", "d1", "durable-objects", "sqlite-wasm", "sql.js", "sqlite3", "sqlite"];
+const dialectOf = (adapter: string): Dialect => (MYSQL_ADAPTERS.includes(adapter) ? "mysql" : SQLITE_ADAPTERS.includes(adapter) ? "sqlite" : adapter === "mssql" ? "sqlserver" : adapter === "clickhouse" ? "clickhouse" : "postgres");
+
+/** An id's type and a name's on each database. */
+const TYPES = {
+  postgres: [pg("int4"), pg("text")],
+  mysql: [my("int"), my("varchar")],
+  sqlite: [lite("integer"), lite("text")],
+  sqlserver: [{ kind: "integer", bits: 32, label: "int" }, { kind: "string", label: "nvarchar" }],
+  clickhouse: [{ kind: "integer", bits: 32, label: "Int32" }, { kind: "string", label: "String" }],
+} as Record<Dialect, readonly [id: EngineType, name: EngineType]>;
+/** The module of a query of one row's id and name by its id. */
+async function getUser(dialect: Dialect): Promise<string> {
+  const [type, name] = TYPES[dialect];
+  return codeOf({ dialect, source: "src/get_user.sql", params: [{ name: "id", type }], columns: [{ name: "id", type }, { name: "name", type: name }], analysis: { cardinality: "at_most_one" } });
+}
+/** An app that runs that one query on `adapter`. */
+const app = async (adapter: string) =>
+  bundle(`import { reylo } from "reylo/${adapter}";\nimport getUser from "get_user.sql";\nexport const go = (client) => reylo(client).${adapter === "watch" ? "watch" : "run"}(getUser, { id: 1 });`, queries({ "get_user.sql": await getUser(dialectOf(adapter)) }));
+
+/** The most bytes each adapter's bundle of one query has, minified, and then gzipped, where a hundred or so are the difference between one zlib and another. */
+const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
+  "better-sqlite3": [18600, 8100],
+  "bun-sql": [33600, 14100],
+  "bun-sqlite": [18600, 8100],
+  "clickhouse": [40200, 15800],
+  "d1": [21800, 9400],
+  "drizzle": [16700, 7500],
+  "durable-objects": [19100, 8400],
+  "knex": [34400, 14100],
+  "kybersql": [20600, 8900],
+  "libsql": [22500, 9700],
+  "mariadb": [20100, 8800],
+  "mariadb-hyperdrive": [22200, 9800],
+  "mssql": [21900, 9500],
+  "mysql2": [20000, 8800],
+  "mysql2-hyperdrive": [22300, 9800],
+  "neon": [16300, 7300],
+  "node-sqlite": [18600, 8100],
+  "pg": [20600, 8900],
+  "pg-promise": [16800, 7500],
+  "pglite": [16700, 7500],
+  "planetscale": [19600, 8700],
+  "postgres": [19900, 8700],
+  "slonik": [18400, 8200],
+  "sql.js": [17900, 7900],
+  "sqlite": [21700, 9300],
+  "sqlite-wasm": [18100, 7900],
+  "sqlite3": [21800, 9400],
+  "turso": [23800, 10100],
+  "watch": [6600, 3300],
+};
+
+test("each adapter's bundle of one query is within its budget", async () => {
+  const sizes = await Promise.all(ADAPTERS.map(async (adapter) => {
+    const { text } = await app(adapter);
+    return { adapter, size: [Buffer.byteLength(text), gzipSync(text, { level: 9 }).length] as const };
+  }));
+  const shown = (of: typeof sizes) => of.map(({ adapter, size }) => `  ${JSON.stringify(adapter)}: [${size.join(", ")}],`).join("\n");
+  const over = sizes.filter(({ adapter, size }) => size.some((bytes, i) => bytes > (BUDGET[adapter]?.[i] ?? 0)));
+  assert.equal(over.length, 0, `Over budget. Every app sends what this change adds, so raise a budget only where it is worth that:\n${shown(over)}`);
+  // A budget far above its bundle holds nothing.
+  const under = sizes.filter(({ adapter, size }) => BUDGET[adapter]![0] - size[0] > 600);
+  assert.equal(under.length, 0, `Well under budget, so lower it:\n${shown(under)}`);
+});
+
+test("another query adds to a bundle no more than its own module", async () => {
+  const columns = columnsOf(["int4", "text", "timestamptz", "jsonb"].map((name) => pg(name)));
+  const names = Array.from({ length: 11 }, (_, i) => `q${i}`);
+  const modules = Object.fromEntries(await Promise.all(names.map(async (name) => [`${name}.sql`, await codeOf({ dialect: "postgres", source: `src/${name}.sql`, columns, params: [{ name: "id", type: pg("int4") }] })] as const)));
+  const size = async (used: string[]) => (await bundle(`import { reylo } from "reylo/pg";\n${used.map((name) => `import ${name} from "${name}.sql";`).join("\n")}\nexport const all = [reylo, ${used.join(", ")}];`, queries(modules))).text.length;
+  const [one, eleven] = [await size(names.slice(0, 1)), await size(names)];
+  assert.ok((eleven - one) / 10 < modules["q0.sql"]!.length, `each further query adds ${(eleven - one) / 10} bytes, and its module has ${modules["q0.sql"]!.length}`);
+});
+
+/** Text only one driver's adapter holds. */
+const DRIVER: Record<string, RegExp> = {
+  "Knex": /a Knex instance over/, "Slonik": /a Slonik pool/, "PGlite": /PGlite or its transaction/, "postgres.js": /a postgres\.js client/, "Bun.sql": /a Bun\.sql client/, "pg-promise": /a pg-promise database/, "pg": /a pg Pool or Client/, "Neon": /Neon's neon\(\)/,
+};
+/** Text only a statement of some types, or a feature an app imports, brings. */
+const PIECE: Record<string, RegExp> = {
+  "money": /not the C locale's form/, "a row value": /whose field/, "a range": /is a bound, never null/, "pgvector": /pgvector/, "a date": /DateStyle/, "the live database's catalog": /pg_catalog\.pg_attribute/,
+  "js.codecs": /Temporal/, "JSON Schema": /multipleOf/, "clauses": /reylo_query/,
+};
+const held = (text: string, parts: Record<string, RegExp>) => Object.entries(parts).flatMap(([part, marker]) => (marker.test(text) ? [part] : []));
+
+test("a bundle holds its adapter's driver and no other's, and no piece its query doesn't use", async () => {
+  const drivers: Record<string, string> = { pg: "pg", postgres: "postgres.js", kybersql: "postgres.js", neon: "Neon", pglite: "PGlite", "pg-promise": "pg-promise", slonik: "Slonik" };
+  for (const adapter of ADAPTERS) {
+    const { text, files } = await app(adapter), dialect = dialectOf(adapter);
+    if (adapter in drivers) assert.deepEqual(held(text, DRIVER), [drivers[adapter]], adapter);
+    assert.deepEqual(held(text, PIECE), [], adapter);
+    // Bun.sql and Knex each run on several databases.
+    if (!["bun-sql", "knex"].includes(adapter)) {
+      const of = files.flatMap((path) => /^src\/(?:drivers|error-codes)-(\w+)\.ts$/.exec(path)?.[1] ?? []);
+      assert.deepEqual([...new Set(of)], adapter === "watch" ? [] : [dialect], adapter);
+    }
+    assert.equal(files.includes("src/stream.ts"), ["pg", "postgres", "kybersql"].includes(adapter), `${adapter}: stream()`);
+    assert.equal(files.includes("src/watch.ts"), ["watch", "kybersql"].includes(adapter), `${adapter}: watch()`);
   }
 });
 
-test("only a bundle that imports stream holds the Postgres cursor", async () => {
-  const read = MODULE.postgres.replace('cardinality: "one"', 'cardinality: "many", readOnly: true');
-  const ordinary = await bundle(`import { batch } from "reylo"; export { batch };\n${read}`);
-  assert.ok(!ordinary.files.includes("src/stream.ts"));
-  assert.doesNotMatch(ordinary.text, /pg-cursor|client_connection_check_interval/);
-  const cursor = await bundle(`import { stream } from "reylo";\n${read}\nexport const rows = pool => stream(pool, q);`);
-  assert.ok(cursor.files.includes("src/stream.ts"));
-  assert.match(cursor.text, /client_connection_check_interval/);
+test("a bundle holds the reader and the writer of a type where a query has it, and of no other", async () => {
+  const holds = async (of: Omit<Case, "dialect">) => held((await bundle(`import q from "q.sql";\nexport { q };`, queries({ "q.sql": await codeOf({ dialect: "postgres", ...of }) }))).text, PIECE);
+  const columns = async (...types: EngineType[]) => holds({ columns: columnsOf(types) });
+  assert.deepEqual(await columns(pg("int4"), pg("text"), pg("jsonb"), array(pg("int8")), enumOf("mood", ["ok"])), []);
+  assert.deepEqual(await columns(pg("timestamptz")), ["a date"]);
+  assert.ok((await columns(pg("money"))).includes("money"));
+  assert.ok((await columns(record([field("a", pg("int4"))], "public.pair"))).includes("the live database's catalog"));
+  assert.ok((await holds({ params: [{ name: "r", type: pg("int4range") }] })).includes("a range"));
+  assert.deepEqual(await holds({ params: [{ name: "doc", type: { kind: "json" }, schema: { type: "object" } }] }), ["JSON Schema"]);
+  // A structured parameter brings the checks of its members' types alone, and a document's numbers no validator.
+  const rows = (type: EngineType, schema?: JsonSchema) => holds({ params: [{ name: "r", type: array(record([field("v", type)])), members: [{ written: "v", ...(schema && { schema }) }] }] });
+  for (const type of ["int8", "text", "timestamptz", "numeric", "jsonb"]) assert.deepEqual(await rows(pg(type)), [], type);
+  assert.deepEqual(await rows({ kind: "json" }, { type: "object" }), ["JSON Schema"]);
+  assert.deepEqual(await columns(checked({ type: "object", properties: { n: { type: "integer", format: "int64" } } })), []);
 });
 
-test("a bundle holds js.codecs and Postgres's rarer types where a module passes them", async () => {
-  const coded = await bundle(`import { definePostgresQuery, codecRuntime, readTimestamptz, pgDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select now() as at", params: [], columns: [["at", "timestamptz"]], codecs: { at: "instant" }, codecRuntime, readers: { timestamptz: readTimestamptz }, drivers: [pgDriver] });`);
-  assert.ok(coded.files.includes("src/codecs.ts"));
-  const typed = await bundle(`import { definePostgresQuery, postgresTypes, pgDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select point(1, 2) as p", params: [], columns: [["p", "point"]], postgresTypes, drivers: [pgDriver] });`);
-  assert.ok(typed.files.includes("src/postgres-types.ts"));
-  assert.match(typed.text, /lc_monetary/);
+test("a file of the run time leaves nothing in a bundle that uses nothing of it", async () => {
+  const { metafile } = await build({ entryPoints: [...Object.values(ALIAS), join(ROOT, "src", "effect.ts")], bundle: true, platform: "node", format: "esm", write: false, outdir: "out", metafile: true, external: ["mssql", "effect", "effect/*"], logLevel: "silent" });
+  // An app imports an adapter's own file for its one export, and each reads its database's errors.
+  const files = Object.keys(metafile.inputs).filter((path) => path.startsWith("src/") && !path.startsWith("src/adapters/") && path !== "src/query-error.ts");
+  assert.ok(files.length > 30);
+  await Promise.all(files.map(async (file) => {
+    // The file alone, imported for its effects, with every import of its own left outside.
+    const alone: BuildOptions = { alias: {}, plugins: [{ name: "alone", setup: (b) => void b.onResolve({ filter: /./ }, ({ importer, path }) => (importer === "<stdin>" ? { path: join(ROOT, file), sideEffects: true } : { path, external: true, sideEffects: false })) }] };
+    const { text } = await bundle(`import "./${file}";`, alone);
+    assert.equal(text.replace(/import(?:[^;"]*from)?"[^"]*";/g, "").trim(), "", `${file}: a constant a bundler can't tell has no effect needs /* @__PURE__ */`);
+  }));
 });
 
-test("a query of Postgres's rarer types reads them with the postgresTypes its module passes, in a process of its own, and refuses them without", async () => {
-  const decode = `export const go = () => JSON.stringify(q["~standard"].query.decode([["(1.5,-2)"]]));`;
-  const run = async (module: string) => {
-    const { outputFiles } = await build({ stdin: { contents: `${module}\n${decode}\n`, resolveDir: ROOT }, bundle: true, platform: "node", format: "esm", write: false, alias: ALIAS, logLevel: "silent" });
-    return fresh(`${outputFiles[0]!.text}\ntry { console.log(go()); } catch (e) { console.log(e.message); }`);
-  };
-  assert.equal(await run(`import { definePostgresQuery, postgresTypes } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select p from t", params: [], cardinality: "one", columns: [["p", "point"]], postgresTypes });`), '{"p":{"x":1.5,"y":-2}}');
-  assert.match(await run(`import { definePostgresQuery } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select p from t", params: [], cardinality: "one", columns: [["p", "point"]] });`), /^This query needs postgresTypes, which reads and writes a Postgres point, which its module doesn't pass/);
+test("an app that imports a query's text, a database's error names or a clause from reylo bundles that alone", async () => {
+  const only = async (contents: string, modules: Record<string, string> = {}) => (await bundle(contents, queries(modules))).files;
+  for (const dialect of ["postgres", "sqlserver"] as const) assert.deepEqual(await only(`import { sql } from "get_user.sql";\nexport { sql };`, { "get_user.sql": await getUser(dialect) }), [], dialect);
+  for (const [name, list] of [["postgresErrors", "src/error-codes-postgres.ts"], ["mysqlErrors", "src/error-codes-mysql.ts"], ["clickhouseErrors", "src/error-codes-clickhouse.ts"]] as const) {
+    assert.deepEqual(await only(`import { ${name} } from "reylo";\nexport const names = ${name};`), [list, "src/errors.ts"], name);
+  }
+  for (const specifier of ["reylo", "reylo/clauses"]) {
+    const files = await only(`export { count, limit, offset, orderBy, sql, where } from "${specifier}";`);
+    assert.ok(files.includes("src/clauses-core.ts"), specifier);
+    assert.deepEqual(files.filter((path) => /^src\/(?:migrate|drivers|adapter|error-codes|errors|build-time|stream|watch|resolve)/.test(path)), [], specifier);
+  }
 });
 
-/** What `script` prints, run in a process of its own, where nothing has installed Postgres's rarer types. */
+/** What `script` prints, run in a process of its own. */
 function fresh(script: string): string {
   // On standard input, since a bundle is past the length a command line takes on Windows.
   const out = spawnSync(process.execPath, ["--input-type=module"], { input: script, encoding: "utf8" });
@@ -123,149 +199,44 @@ function fresh(script: string): string {
   return out.stdout.trim();
 }
 
-test("a kind needs Postgres's rarer types exactly where the module a build step writes imports them for it", () => {
-  // Each kind with a value of it as Postgres writes it: a module imports postgresTypes for a kind
-  // holdsRareKind names, and the run time reads a value of every other kind without them.
-  const values: [kind: string, text: string][] = [
-    ["int", "1"], ["int8", "1"], ["text", "x"], ["bool", "t"], ["decimal", "1.5"], ["float", "NaN"], ["json", "{}"], ["bytes", "\\x00"], ["vector", "[1]"],
-    ["date", "2026-01-02"], ["timestamp", "2026-01-02 03:04:05"], ["timestamptz", "2026-01-02 03:04:05+00"], ["interval", "1 day"], ["int[]", "{1,2}"], ["text[][]", "{{a}}"],
-    ["point", "(1,2)"], ["line", "{1,-1,0}"], ["lseg", "[(0,0),(1,1)]"], ["box", "(3,4),(1,2)"], ["path", "((0,0),(1,1))"], ["polygon", "((0,0),(1,1))"], ["circle", "<(1,2),3>"],
-    ["box[]", "{(3,4),(1,2)}"], ["hstore", '"a"=>"1"'], ["money", "$1.00"], ["money[]", '{"$1.00"}'], ["range:int", "[1,5)"], ["multirange:int8", "{[1,3)}"], ["range:timestamptz[]", '{"[2026-01-01 00:00:00+00,)"}'],
-    ["{int[]}[]", '{"{1,2}",NULL}'],
-    ['(["a","int"])', "(1)"], ['(["a","int"])[]', '{"(1)"}'], ['(["p","text"],["q","int[]"])', '(x,"{1}")'],
-  ];
-  const values_ts = JSON.stringify(pathToFileURL(join(ROOT, "src", "values.ts")).href);
-  const out = fresh(`const { holdsRareKind, textDecoder } = await import(${values_ts});
-for (const [kind, text] of ${JSON.stringify(values)}) {
-  let needs = false;
-  const decode = textDecoder(kind);
-  try { decode(text); } catch (e) { needs = /postgresTypes/.test(e.message); }
-  console.log(kind, holdsRareKind(kind) === needs ? "ok" : "holds " + holdsRareKind(kind) + ", needs " + needs);
-}`);
-  assert.deepEqual(out.split("\n").filter((line) => !line.endsWith(" ok")), [], out);
-});
-
-test("PGlite reads a statement of plain columns in a process where nothing installed Postgres's rarer types, and refuses one of them before it runs", async () => {
-  const run = async (module: string) => {
-    const { outputFiles } = await build({ stdin: { contents: `${module}\nexport { q };\n`, resolveDir: ROOT }, bundle: true, platform: "node", format: "esm", write: false, alias: ALIAS, logLevel: "silent" });
-    const pglite = JSON.stringify(pathToFileURL(join(DRIVERS, "@electric-sql", "pglite", "dist", "index.js")).href);
-    return fresh(`${outputFiles[0]!.text}\nconst { PGlite } = await import(${pglite});\nconst db = new PGlite();\ntry { console.log(JSON.stringify(await q.run(db))); } catch (e) { console.log(e.message); }`);
-  };
-  assert.equal(await run(`import { definePostgresQuery, readNumber, pgliteDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select 1::int as n, 'x' as t", params: [], cardinality: "one", columns: [["n", "int"], ["t", "text"]], readers: { int: readNumber }, drivers: [pgliteDriver] });`), '{"n":1,"t":"x"}');
-  // A JSON mask that holds no work asks for no rarer type.
-  assert.equal(await run(`import { definePostgresQuery, readNumber, pgliteDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select 1::int as n", params: [], cardinality: "one", columns: [["n", "int"]], nonFinite: [null], readers: { int: readNumber }, drivers: [pgliteDriver] });`), '{"n":1}');
-  assert.match(await run(`import { definePostgresQuery, pgliteDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "insert into nowhere default values returning point(1, 2) as p", params: [], cardinality: "one", columns: [["p", "point"]], source: "p.sql", drivers: [pgliteDriver] });`), /^p\.sql: This query needs postgresTypes, which reads and writes a Postgres point, which its module doesn't pass/);
-});
-
-test("a reader a later module installs reads the values of a decoder built before it, as a driver's table keeps one by type", () => {
-  const values_ts = JSON.stringify(pathToFileURL(join(ROOT, "src", "values.ts")).href);
-  const out = fresh(`const { installReaders, readJson, textDecoder } = await import(${values_ts});
-const json = textDecoder("json");
-const before = json('{"a":1}');
-installReaders({ json: readJson });
-console.log(JSON.stringify([before, json('{"a":1}'), textDecoder("text")("x")]));`);
-  assert.equal(out, '["{\\"a\\":1}",{"a":1},"x"]');
-});
-
-test("an app that imports a database's error names from reylo bundles that list alone, and the rest of reylo's root none", async () => {
-  for (const [name, list] of [["postgresErrors", "src/error-codes-postgres.ts"], ["mysqlErrors", "src/error-codes-mysql.ts"], ["clickhouseErrors", "src/error-codes-clickhouse.ts"]] as const) {
-    const { metafile } = await build({ stdin: { contents: `import { ${name} } from "reylo";\nexport const names = ${name};\n`, resolveDir: ROOT }, bundle: true, minify: true, platform: "node", format: "esm", write: false, metafile: true, alias: ALIAS, logLevel: "silent" });
-    const files = Object.entries(Object.values(metafile.outputs)[0]!.inputs).flatMap(([path, input]) => (input.bytesInOutput > 0 && path.startsWith("src/") ? [path] : []));
-    assert.deepEqual(files.sort(), [list, "src/errors.ts"].sort(), name);
-  }
-});
-
-/** What `count(q)` returns, as `[typeof, value]`, for `module`'s query `q` on the client `connect` makes as `db`, in a process of its own, where its readers are only the ones its modules install: first over a filter whose assembler, as an older copy of reylo's would, writes the query and passes no reader, then over every row, then over none. */
-async function counted(module: string, connect: string, run = "run", end = "db.end?.()"): Promise<string> {
-  const { outputFiles } = await build({ stdin: { contents: `${module}\nexport { q };\nexport { count, where } from "reylo";\n`, resolveDir: ROOT }, bundle: true, platform: "node", format: "esm", write: false, alias: ALIAS, logLevel: "silent" });
-  return fresh(`${outputFiles[0]!.text}\n{\n${connect}\ntry {\n  const CLAUSE = Symbol.for("reylo.clause");\n  const older = (c) => ({ [CLAUSE]: { ...c[CLAUSE], assemble: (m, cs) => ({ ...c[CLAUSE].assemble(m, cs), readers: undefined }) } });\n  const totals = [await count(q.extend(older(where(["true"])))).${run}(db), await count(q).${run}(db), await count(q.extend(where(["false"]))).${run}(db)];\n  console.log(JSON.stringify(totals.map((n) => [typeof n, n])));\n} finally { await ${end}; }\n}`);
-}
-
-const COUNTS = '[["number",1],["number",1],["number",0]]';
-
-test("count() reads its number on Postgres in a process none of whose modules reads a float column", async () => {
-  const pglite = JSON.stringify(pathToFileURL(join(DRIVERS, "@electric-sql", "pglite", "dist", "index.js")).href);
-  const connect = `const { PGlite } = await import(${pglite});\nconst db = new PGlite();`;
-  // A module of a text column alone, which passes no reader, and one of an int and a text, which passes the int's.
-  for (const module of [
-    `import { definePostgresQuery, pgliteDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select 'x' as t", params: [], columns: [["t", "text"]], outer: {}, drivers: [pgliteDriver] });`,
-    `import { definePostgresQuery, readNumber, pgliteDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select 1::int as n, 'x' as t", params: [], columns: [["n", "int"], ["t", "text"]], readers: { int: readNumber }, outer: {}, drivers: [pgliteDriver] });`,
-  ]) {
-    assert.equal(await counted(module, connect, "run", "db.close()"), COUNTS, module);
-  }
-});
-
-test("an app's bundle holds the SQL writer of clauses and counts only where it imports one", async () => {
-  const text = async (contents: string) => (await build({ stdin: { contents, resolveDir: ROOT }, bundle: true, platform: "node", format: "esm", write: false, alias: ALIAS, logLevel: "silent" })).outputFiles[0]!.text;
-  // The writer names the query it writes around a statement reylo_query.
-  assert.ok(!(await text(`${MODULE.postgres}\nexport { q };`)).includes("reylo_query"));
-  assert.ok((await text(`${MODULE.postgres}\nexport { q };\nexport { count } from "reylo";`)).includes("reylo_query"));
-  assert.ok((await text(`${MODULE.postgres}\nexport { q };\nexport { limit } from "reylo";`)).includes("reylo_query"));
-});
-
-test("count() reads its number on Postgres over a query another copy of reylo built, with that copy's own readers", async () => {
-  // Two bundles are two copies of reylo, each with its own readers: the query's reads no float column of its own.
+test("a query, its adapter and a count of it run from bundles of their own, each with its own copy of Reylo", { skip: pgLive || mysqlLive }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "reylo-copies-"));
+  const file = (...parts: string[]) => JSON.stringify(pathToFileURL(join(DRIVERS, ...parts)).href);
+  const connect: Record<string, string> = {
+    pg: `const { default: { Pool } } = await import(${file("pg", "lib", "index.js")}); const client = new Pool({ connectionString: ${JSON.stringify(PG)} });`,
+    postgres: `const { default: postgres } = await import(${file("postgres", "src", "index.js")}); const client = postgres(${JSON.stringify(PG)}, { onnotice() {} });`,
+    pglite: `const { PGlite } = await import(${file("@electric-sql", "pglite", "dist", "index.js")}); const client = new PGlite();`,
+    mysql2: `const { default: mysql } = await import(${file("mysql2", "promise.js")}); const client = mysql.createPool(${JSON.stringify(MYSQL)});`,
+    "node-sqlite": `const { DatabaseSync } = await import("node:sqlite"); const client = new DatabaseSync(":memory:");`,
+  };
+  const written = async (name: string, contents: string, modules: Record<string, string> = {}) => {
+    const path = join(dir, name);
+    writeFileSync(path, (await bundle(contents, queries(modules))).text);
+    return JSON.stringify(pathToFileURL(path).href);
+  };
   try {
-    const bundle = async (contents: string, file: string) => {
-      const { outputFiles } = await build({ stdin: { contents, resolveDir: ROOT }, bundle: true, platform: "node", format: "esm", write: false, alias: ALIAS, logLevel: "silent" });
-      writeFileSync(join(dir, file), outputFiles[0]!.text);
-      return JSON.stringify(pathToFileURL(join(dir, file)).href);
-    };
-    const query = await bundle(`import { definePostgresQuery, pgliteDriver } from "reylo/module";\nexport const q = definePostgresQuery({ sql: "select 'x' as t", params: [], columns: [["t", "text"]], outer: {}, drivers: [pgliteDriver] });`, "query.mjs");
-    const counter = await bundle(`export { count } from "reylo";`, "count.mjs");
-    const pglite = JSON.stringify(pathToFileURL(join(DRIVERS, "@electric-sql", "pglite", "dist", "index.js")).href);
-    const out = fresh(`const { q } = await import(${query});\nconst { count } = await import(${counter});\nconst { PGlite } = await import(${pglite});\nconst db = new PGlite();\ntry {\n  const n = await count(q).run(db);\n  console.log(JSON.stringify([typeof n, n]));\n} finally { await db.close(); }`);
-    assert.equal(out, '["number",1]');
+    const clauses = await written("clauses.mjs", `export { count, where } from "reylo";`);
+    for (const [adapter, client] of Object.entries(connect)) {
+      const dialect = dialectOf(adapter);
+      // A statement of one text column, whose module reads no number: the count reads its own.
+      const module = (await codeOf({ dialect, columns: [{ name: "t", type: TYPES[dialect][1] }], analysis: { outer: {} } })).replace(/^export const (sql|raw) = .*$/gm, `export const $1 = "select 'x' as t";`);
+      const query = await written(`${adapter}-query.mjs`, `import q from "q.sql";\nexport { q };`, { "q.sql": module });
+      const own = await written(`${adapter}.mjs`, `export { reylo } from "reylo/${adapter}";`);
+      const out = fresh(`const { q } = await import(${query}), { reylo } = await import(${own}), { count, where } = await import(${clauses});
+${client}
+const db = reylo(client);
+console.log(JSON.stringify([await db.run(q), await db.run(count(q)), await db.run(count(q.extend(where(["1 = 0"]))))]));
+await (client.end ?? client.close).call(client);`);
+      assert.equal(out, '[[{"t":"x"}],1,0]', adapter);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("count() reads its number on pg and postgres.js in a process none of whose modules reads a float column", { skip: pgLive }, async () => {
-  const module = `import { definePostgresQuery, pgDriver, postgresJsDriver } from "reylo/module";\nconst q = definePostgresQuery({ sql: "select 'x' as t", params: [], columns: [["t", "text"]], outer: {}, drivers: [pgDriver, postgresJsDriver] });`;
-  const url = JSON.stringify(PG);
-  const pg = JSON.stringify(pathToFileURL(join(DRIVERS, "pg", "lib", "index.js")).href);
-  const postgres = JSON.stringify(pathToFileURL(join(DRIVERS, "postgres", "src", "index.js")).href);
-  assert.equal(await counted(module, `const { default: pg } = await import(${pg});\nconst db = new pg.Pool({ connectionString: ${url} });`), COUNTS);
-  assert.equal(await counted(module, `const { default: postgresJs } = await import(${postgres});\nconst db = postgresJs(${url}, { onnotice: () => {} });`), COUNTS);
-});
-
-test("count() reads its number on MySQL in a process of its own", { skip: mysqlLive }, async () => {
-  const mysql2 = JSON.stringify(pathToFileURL(join(DRIVERS, "mysql2", "promise.js")).href);
-  const mysql = `import { defineMysqlQuery, mysql2Driver } from "reylo/module";\nconst q = defineMysqlQuery({ sql: "select 'x' as t", params: [], columns: [["t", "text"]], outer: {}, drivers: [mysql2Driver] });`;
-  assert.equal(await counted(mysql, `const { default: mysqlPromise } = await import(${mysql2});\nconst db = mysqlPromise.createPool(${JSON.stringify(MYSQL)});`), COUNTS);
-});
-
-test("count() reads its number on SQLite in a process of its own", async () => {
-  const sqlite = `import { defineSqliteQuery, syncSqliteDriver } from "reylo/module";\nconst q = defineSqliteQuery({ sql: "select 'x' as t", params: [], columns: [["t", "text"]], outer: {}, drivers: [syncSqliteDriver] });`;
-  assert.equal(await counted(sqlite, `const { DatabaseSync } = await import("node:sqlite");\nconst db = new DatabaseSync(":memory:");`, "runSync", "db.close()"), COUNTS);
-});
-
-test("importing clauses and count from reylo or reylo/clauses bundles only the clause writer, never migrate or dialect drivers", async () => {
-  for (const specifier of ["reylo", "reylo/clauses"]) {
-    const { metafile } = await build({
-      stdin: { contents: `import { count, limit, offset, orderBy, sql, where } from ${JSON.stringify(specifier)};\nexport { count, limit, offset, orderBy, sql, where };\n`, resolveDir: ROOT },
-      bundle: true,
-      minify: true,
-      platform: "node",
-      format: "esm",
-      write: false,
-      metafile: true,
-      alias: ALIAS,
-      logLevel: "silent",
-    });
-    const files = Object.entries(Object.values(metafile.outputs)[0]!.inputs).flatMap(([path, input]) => (input.bytesInOutput > 0 && path.startsWith("src/") ? [path] : []));
-    for (const forbidden of [/^src\/migrate/, /^src\/decode/, /^src\/error-codes/, /^src\/errors\.ts$/, /^src\/build-time\.ts$/, /^src\/codecs\.ts$/, /^src\/postgres-types\.ts$/]) {
-      assert.deepEqual(files.filter((f) => forbidden.test(f)), [], `${specifier} pulled ${forbidden}`);
-    }
-    assert.ok(files.includes("src/clauses-core.ts"), specifier);
-  }
-});
-
-test("unbundled ESM imports of reylo/clauses and reylo/module never load the migrate WebAssembly module or error tables", () => {
-  const loaded = (entry: string): string[] => {
-    const out = fresh(`import { registerHooks } from "node:module";
+test("Node loads no migration engine, error names or build step with reylo/module, reylo/clauses or an adapter", () => {
+  const loaded = (entry: string): string[] =>
+    JSON.parse(fresh(`import { registerHooks } from "node:module";
 const files = new Set();
 registerHooks({
   resolve(specifier, context, next) {
@@ -275,45 +246,18 @@ registerHooks({
     return r;
   },
 });
-await import(${JSON.stringify(pathToFileURL(join(ROOT, "src", entry)).href)});
-console.log(JSON.stringify([...files].sort()));`);
-    return JSON.parse(out) as string[];
-  };
-  const clauses = loaded("clauses.ts");
-  assert.ok(!clauses.some((f) => f.startsWith("migrate") || f.startsWith("decode") || f.startsWith("error-codes") || f === "errors.ts" || f === "build-time.ts" || f === "codecs.ts" || f === "postgres-types.ts" || f === "stream.ts"), clauses.join(", "));
-  const mod = loaded("module.ts");
-  assert.ok(!mod.some((f) => f.startsWith("migrate") || f === "errors.ts" || f === "error-codes-mysql.ts" || f === "error-codes-postgres.ts" || f === "error-codes-clickhouse.ts" || f === "build-time.ts" || f === "stream.ts"), mod.join(", "));
+await import(${JSON.stringify(pathToFileURL(join(ROOT, "src")).href)} + "/${entry}");
+console.log(JSON.stringify([...files].sort()));`)) as string[];
+  for (const entry of ["clauses.ts", "module.ts", "adapters/pg.ts", "adapters/node-sqlite.ts"]) {
+    assert.deepEqual(loaded(entry).filter((file) => /^(?:migrate|errors\.ts|error-codes-(?!sqlite)|build-time|tooling|engine\.ts|native)/.test(file)), [], entry);
+  }
 });
 
-test("importing only sql from a bundler .sql module drops definePostgresQuery and the run time", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "reylo-pure-module-"));
-  try {
-    writeFileSync(
-      join(dir, "q.mjs"),
-      `import { definePostgresQuery, readNumber, pgDriver } from "reylo/module";\nexport const sql = "select 1 as n";\nexport const raw = "select 1 as n\\n";\nexport const params = [];\nexport default /* @__PURE__ */ definePostgresQuery({ sql: raw, params, cardinality: "one", text: sql, columns: [["n", "int"]], readers: { int: readNumber }, drivers: [pgDriver] });\n`,
-    );
-    writeFileSync(
-      join(dir, "mssql_q.mjs"),
-      `import { defineSqlserverQuery } from "reylo/module";\nimport ReyloMssql from "mssql";\nexport const sql = "select @p1 as n";\nexport const raw = "select :id as n\\n";\nexport const params = ["id"];\nexport default /* @__PURE__ */ defineSqlserverQuery({ sql: raw, params, cardinality: "one", text: sql, order: ["id"], columns: [["n", "int"]], libraries: { get mssql() { return ReyloMssql.TYPES; } } });\n`,
-    );
-    for (const [file, pattern] of [["./q.mjs", /select 1 as n/], ["./mssql_q.mjs", /select @p1 as n/]] as const) {
-      const { metafile, outputFiles } = await build({
-        stdin: { contents: `import { sql } from ${JSON.stringify(file)};\nexport { sql };\n`, resolveDir: dir },
-        bundle: true,
-        minify: true,
-        platform: "node",
-        format: "esm",
-        external: ["mssql"],
-        write: false,
-        metafile: true,
-        alias: ALIAS,
-        logLevel: "silent",
-      });
-      const files = Object.entries(Object.values(metafile.outputs)[0]!.inputs).flatMap(([path, input]) => (input.bytesInOutput > 0 && path.startsWith("src/") ? [path] : []));
-      assert.deepEqual(files, [], file);
-      assert.match(outputFiles[0]!.text, pattern, file);
-    }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+test("each package an entry point imports is one package.json declares, so that a strict install finds it", async () => {
+  const { exports, dependencies = {}, peerDependencies = {} } = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as Record<string, Record<string, string>>;
+  const entryPoints = Object.values(exports!).filter((file) => typeof file === "string" && file.endsWith(".ts")).map((file) => join(ROOT, file));
+  const { metafile } = await build({ entryPoints, bundle: true, platform: "node", format: "esm", write: false, outdir: "out", metafile: true, packages: "external", logLevel: "silent" });
+  const imported = new Set(Object.values(metafile!.outputs).flatMap((o) => o.imports).filter((i) => i.external && !isBuiltin(i.path)).map((i) => i.path.split("/").slice(0, i.path.startsWith("@") ? 2 : 1).join("/")));
+  assert.deepEqual([...imported].filter((name) => !(name in dependencies || name in peerDependencies)), []);
+  assert.ok(imported.has("mssql"));
 });

@@ -594,7 +594,7 @@ export class Session {
    */
   async identity(): Promise<string> {
     const value = this.project.url ? (await this.schema()).value : null;
-    const drivers = this.project.dialect === "sqlite" ? projectDriverVersions(this.project.package, this.project.drivers) : [];
+    const drivers = this.project.dialect === "sqlite" ? projectDriverVersions(this.project.package) : [];
     return JSON.stringify([REYLO_VERSION, this.#engineFingerprint, value ?? `offline ${process.pid} ${Date.now()}`, drivers]);
   }
 
@@ -800,9 +800,9 @@ export class Session {
     let drivers: SqliteDriver[] | undefined;
     // The drivers are opened again once the package.json that names them changes, so a build step's
     // session that outlives an edit of it asks the drivers the app has now.
-    let named = dialect === "sqlite" ? JSON.stringify(projectDriverVersions(this.project.package, this.project.drivers)) : "";
+    let named = dialect === "sqlite" ? JSON.stringify(projectDriverVersions(this.project.package)) : "";
     try {
-      drivers = dialect === "sqlite" ? await openProjectDrivers(this.project.package, file, this.project.drivers) : undefined;
+      drivers = dialect === "sqlite" ? await openProjectDrivers(this.project.package, file) : undefined;
     } catch (e) {
       await c.close();
       throw e;
@@ -812,10 +812,10 @@ export class Session {
     const current = async (): Promise<SqliteDriver[]> => {
       // A refresh that failed (a package moved as it was read) leaves the next to try again.
       refreshed = refreshed.catch(() => {}).then(async () => {
-        const now = JSON.stringify(projectDriverVersions(this.project.package, this.project.drivers));
+        const now = JSON.stringify(projectDriverVersions(this.project.package));
         if (now === named) return;
         const old = drivers ?? [];
-        drivers = await openProjectDrivers(this.project.package, file, this.project.drivers);
+        drivers = await openProjectDrivers(this.project.package, file);
         named = now;
         await Promise.all(old.map((d) => d.close().catch(() => {})));
       });

@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
-import { pgLive, mysqlLive, clickhouseLive, sqlserverLive, INDEX, MODULE, postgresDatabase, mysqlDatabase, clickhouseDatabase, sqlserverDatabase, closeSessions } from "./helpers.ts";
+import { pgLive, mysqlLive, clickhouseLive, sqlserverLive, MODULE, postgresDatabase, mysqlDatabase, clickhouseDatabase, sqlserverDatabase, closeSessions } from "./helpers.ts";
+import { imported } from "./run.ts";
 
 // A query's `.readOnly`: true only where the engine is certain the statement writes nothing. Each
 // statement is built into a module, as a build step builds it.
@@ -21,7 +21,7 @@ async function readOnly(url: string, sql: string): Promise<boolean> {
   const { code } = await sqlModule(file, sql);
   const out = join(root, "q.mjs");
   writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-  return (await import(pathToFileURL(out).href)).default.readOnly;
+  return (await imported(out)).readOnly;
 }
 
 test("on Postgres, only a SELECT that sets off nothing volatile is read-only", { skip: pgLive }, async () => {

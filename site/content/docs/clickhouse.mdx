@@ -73,11 +73,12 @@ Reylo executes queries on your app's own client. Use `@clickhouse/client` in Nod
 
 ```ts twoslash tab="main.ts"
 import { createClient } from "@clickhouse/client";
+import { reylo } from "reylo/clickhouse";
 import getUser from "./ch_get_user.sql";
 
-const db = createClient({ url: process.env.CLICKHOUSE_URL });
+const db = reylo(createClient({ url: process.env.CLICKHOUSE_URL }));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 How Reylo uses your client:
@@ -148,7 +149,7 @@ See how these types come back from a query:
 ```ts twoslash tab="main.ts"
 import getOrder from "./ch_get_order.sql";
 
-const order = await getOrder.run(db, { id: 1 });
+const order = await db.run(getOrder, { id: 1 });
 //    ^?
 ```
 
@@ -170,7 +171,7 @@ Decimal columns come back as exact strings without trailing zeros:
 ```ts twoslash tab="main.ts"
 import totals from "./ch_totals.sql";
 
-const sums = await totals.run(db);
+const sums = await db.run(totals);
 //    ^?
 ```
 
@@ -187,7 +188,7 @@ A `DateTime` or `DateTime64` comes back as a UTC ISO 8601 string, regardless of 
 ```ts twoslash tab="main.ts"
 import recentOrders from "./ch_recent_orders.sql";
 
-const recent = await recentOrders.run(db, { since: "2026-10-01T00:00:00Z" });
+const recent = await db.run(recentOrders, { since: "2026-10-01T00:00:00Z" });
 //    ^?
 ```
 
@@ -224,7 +225,7 @@ A default left join returns non-null columns from the joined table:
 ```ts twoslash tab="main.ts"
 import usersWithOrders from "./ch_users_with_orders.sql";
 
-const rows = await usersWithOrders.run(db);
+const rows = await db.run(usersWithOrders);
 //    ^?
 ```
 
@@ -239,7 +240,7 @@ Put type-changing settings like `join_use_nulls` or `group_by_use_nulls` in the 
 ```ts twoslash tab="main.ts"
 import usersWithOrders from "./ch_users_with_orders_nulls.sql";
 
-const rows = await usersWithOrders.run(db);
+const rows = await db.run(usersWithOrders);
 //    ^?
 ```
 
@@ -266,10 +267,10 @@ Compare a key lookup with an aggregate:
 import getUser from "./ch_get_user.sql";
 import orderStats from "./ch_stats.sql";
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 //    ^?
 
-const stats = await orderStats.run(db, { user: 1 });
+const stats = await db.run(orderStats, { user: 1 });
 //    ^?
 ```
 
@@ -337,7 +338,7 @@ Passing arrays as parameters:
 ```ts twoslash tab="main.ts"
 import usersIn from "./ch_users_in.sql";
 
-const users = await usersIn.run(db, { ids: [1, 2, 3n], roles: ["admin"] });
+const users = await db.run(usersIn, { ids: [1, 2, 3n], roles: ["admin"] });
 //    ^?
 ```
 
@@ -390,7 +391,7 @@ Reylo verifies this by describing the query with multiple probe values:
 ```ts twoslash tab="main.ts"
 import spentBy from "./ch_spent_by.sql";
 
-const spent = await spentBy.run(db, { format: "%Y-%m", level: 0.9 });
+const spent = await db.run(spentBy, { format: "%Y-%m", level: 0.9 });
 //    ^?
 ```
 
@@ -422,7 +423,7 @@ Run writes through `.run()` just like reads:
 ```ts twoslash tab="main.ts"
 import addOrder from "./ch_add_order.sql";
 
-await addOrder.run(db, { id: 7, user: 1, total: "12.50" });
+await db.run(addOrder, { id: 7, user: 1, total: "12.50" });
 ```
 
 ```sql tab="ch_add_order.sql" dialect="clickhouse"
@@ -509,7 +510,7 @@ Catching a constraint violation on insert:
 ```ts twoslash tab="main.ts"
 import addOrder from "./ch_add_order.sql";
 
-const result = await addOrder.try(db, { id: 8, user: 1, total: "-1" });
+const result = await db.try(addOrder, { id: 8, user: 1, total: "-1" });
 // VIOLATED_CONSTRAINT
 if (result.error?.number === 469) {
   result.error.message;

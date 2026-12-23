@@ -8,10 +8,8 @@ import { DatabaseSync } from "node:sqlite";
 import { connect, createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { engine, type Connection } from "../src/engine.ts";
-import { installedDrivers } from "../src/installed-drivers.ts";
 import { compiledText, moduleInputOf, sqlModule } from "../src/loader.ts";
 import { mapperHandlers } from "../src/mapper-server.ts";
 import { reportedDiagnostics, type Reported } from "../src/mapper-diagnostics.ts";
@@ -21,6 +19,7 @@ import { defineQuery } from "../src/index.ts";
 import { nativeBinary } from "../src/native.ts";
 import { moduleTypes } from "../src/module-types.ts";
 import { DRIVERS, PG, clickhouseAccount, clickhouseDatabase, clickhouseLive, mysqlAccount, mysqlDatabase, mysqlLive, pgLive, postgresDatabase } from "./helpers.ts";
+import { on } from "./run.ts";
 
 // A throwaway Postgres server for the tests that need one, never a database anyone uses: each such
 // test makes a database of its own there and drops it after. The driver is the labs', never the
@@ -1259,8 +1258,6 @@ test("the module a build step emits carries the analysis and reads nothing at ru
   writeFileSync(file, SELECT);
   // The build steps share one session per project; this one finds the database through .env.
   writeFileSync(join(root, ".env"), `DATABASE_URL=${env.DATABASE_URL}\n`);
-  // Built for no app, as Node's preload builds it, the module passes every driver (src/installed-drivers.ts).
-  const { drivers } = installedDrivers("sqlite", null)!;
   try {
     const { code, entry, watched } = await sqlModule(file, SELECT);
     assert.ok(existsSync(entry));
@@ -1268,20 +1265,13 @@ test("the module a build step emits carries the analysis and reads nothing at ru
     // file, and the package.json that says which SQLite drivers the statement is prepared on too.
     assert.deepEqual(watched, [join(root, ".env"), join(root, "package.json")]);
     assert.equal(code, [
-      `import { ${["defineSqliteQuery", "nonFiniteCheck", ...drivers].join(", ")} } from "reylo/module";`,
+      `import { query, sqliteReadInteger, sqliteReadText, sqliteWriteInteger } from "reylo/module";`,
       `export const sql = "select id, name from users where id = ?";`,
       `export const raw = ${JSON.stringify(SELECT)};`,
       `export const params = ["id"];`,
-      `export default /* @__PURE__ */ defineSqliteQuery({ sql: raw, params, cardinality: "maybeOne", readOnly: true, text: sql, order: ["id"], marks: [[38,39]], inputs: {"id":{"type":{"kind":"integer","bits":64},"kind":"int","nullable":false}}, columns: [["id","int"],["name","text"]], row: (v) => ({ "id": v[0], "name": v[1] }), valueChecks: { nonFinite: nonFiniteCheck }, outer: {}, source: "user.sql", sqlcommenter: true, drivers: [${drivers.join(", ")}] });`,
+      `export default /* @__PURE__ */ query(1, { dialect: "sqlite", sql, source: "user.sql", params: [["id", 0, sqliteWriteInteger]], row: (v) => ({ "id": v[0], "name": v[1] }), read: [sqliteReadInteger, sqliteReadText], count: 2, readOnly: 1 }, raw);`,
       ``,
     ].join("\n"));
-    // Built for an app, as a bundler builds it from its root, the module passes the drivers the
-    // app depends on, and the bundler watches the package.json that says which.
-    writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "@libsql/client": "*" } }));
-    const forApp = await sqlModule(file, SELECT, root);
-    assert.match(forApp.code, /^import \{ defineSqliteQuery, nonFiniteCheck, durableObjectDriver, syncSqliteDriver, libsqlDriver, d1Driver \} from "reylo\/module";$/m);
-    assert.ok(forApp.code.includes(", drivers: [durableObjectDriver, syncSqliteDriver, libsqlDriver, d1Driver] });"));
-    assert.deepEqual(forApp.watched, [join(root, ".env"), join(root, "package.json")]);
     // A statement in a directory carries its file written with `/`.
     mkdirSync(join(root, "queries"));
     const one = join(root, "queries", "one.sql");
@@ -1306,13 +1296,13 @@ test("one statement of another kind is a command: DDL resolves to nothing and ru
   assert.deepEqual({ kind, cardinality, columns, params, diagnostics }, { kind: "other", cardinality: "none", columns: [], params: [], diagnostics: [] });
   const db = new DatabaseSync(join(root, "app.db"));
   try {
-    assert.equal(await defineQuery({ dialect: "sqlite", sql: ddl, params: [], cardinality: cardinality === "at_most_one" ? "maybeOne" : cardinality }).run(db), undefined);
+    assert.equal(await on(db).run(defineQuery({ dialect: "sqlite", sql: ddl, params: [], cardinality: cardinality === "at_most_one" ? "maybeOne" : cardinality })), undefined);
     // A command that returns rows has the columns SQLite names, of no known type and nullable.
     const listed = await analyze(root, env, "pragma index_list(users)");
     assert.ok(listed.ok);
     assert.equal(listed.analysis.cardinality, "many");
     assert.deepEqual(listed.analysis.columns.map((c) => [c.name, c.type.kind, c.nullable]), ["seq", "name", "unique", "origin", "partial"].map((name) => [name, "unknown", true]));
-    const rows = await defineQuery({ dialect: "sqlite", sql: "pragma index_list(users)", params: [], cardinality: "many" }).run(db);
+    const rows = await on(db).run(defineQuery({ dialect: "sqlite", sql: "pragma index_list(users)", params: [], cardinality: "many" }));
     assert.deepEqual(rows.map((r) => (r as { name: string }).name), ["users_name"]);
   } finally {
     db.close();
@@ -1430,10 +1420,10 @@ test("a parameter written more than once is one parameter, bound at each use; a 
     const { rewritten } = outcome.analysis;
     assert.deepEqual(rewritten.order, ["q", "q"]);
     const query = defineQuery({ dialect: "sqlite", sql: twice, params: ["q"], text: rewritten.sql, order: rewritten.order, cardinality: "many" });
-    assert.deepEqual((await query.run(db, { q: "bob" })).map((r) => (r as { id: number }).id), [2]);
+    assert.deepEqual((await on(db).run(query, { q: "bob" })).map((r) => (r as { id: number }).id), [2]);
     const file = join(root, "search.sql");
     writeFileSync(file, twice);
-    assert.match((await sqlModule(file, twice)).code, /order: \["q","q"\]/);
+    assert.match((await sqlModule(file, twice)).code, /params: \[\["q", 0, sqliteWriteValue\], 0\]/);
     // Byte offsets, as the content mapper hands them to the type check: the use that differs.
     const differs = "select id, name from users\nwhere id = :q or name = :q";
     const refused = await session.analyze(differs);
@@ -1510,7 +1500,7 @@ test("on MySQL, a parameter written more than once is a ? at each use, each boun
     const { params, rewritten } = outcome.analysis;
     assert.deepEqual([params.map((p) => p.name), rewritten.order], [["q"], ["q", "q"]]);
     const query = defineQuery({ dialect: "mysql", sql, params: ["q"], text: rewritten.sql, order: rewritten.order, cardinality: "many" });
-    assert.deepEqual((await query.run(own.db, { q: "countess" })).map((r) => (r as { id: number }).id), [1]);
+    assert.deepEqual((await on(own.db).run(query, { q: "countess" })).map((r) => (r as { id: number }).id), [1]);
     const differs = await analyze(root, env, "select id from users where id = :q or name = :q");
     assert.ok(differs.ok);
     assert.deepEqual(differs.analysis.diagnostics.map((d) => d.code), [3]);

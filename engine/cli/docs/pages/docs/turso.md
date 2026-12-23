@@ -8,10 +8,10 @@ Turso Cloud runs libSQL, a fork of SQLite, so everything on the [SQLite](https:/
 | --- | --- |
 | Dialect | SQLite |
 | The type check reads | A local SQLite file with your schema, never a `libsql://` URL |
-| Turso Cloud | `@libsql/client`, with `.run()` |
-| Turso's own engine | `@tursodatabase/database` 0.6.1 or later, with `.run()`, and `.runSync()` on its compat `Database` |
+| Turso Cloud | `@libsql/client`, with `reylo/libsql` |
+| Turso's own engine | `@tursodatabase/database` 0.6.1 or later, with `reylo/turso` |
 | Migrations | [`reylo migrate`](https://reylo.dev/docs/migrate) on Turso Cloud through its `libsql://` URL, and `migrate(db)` on Turso's own engine |
-| SQLite versions | Reylo's 3.53, plus each driver your `package.json` lists: 3.45.1 for `@libsql/client` and your installed `@tursodatabase/database` |
+| SQLite versions | Reylo's 3.54, plus each driver your `package.json` lists: 3.45.1 for `@libsql/client` and your installed `@tursodatabase/database` |
 | libSQL's own SQL | Vector columns and indexes, the vector functions, `vector_top_k` and `alter table … alter column` ([Vectors](https://reylo.dev/docs/turso#vectors)) |
 | Extensions | The functions of the sqlean extensions Turso Cloud loads ([Extensions](https://reylo.dev/docs/turso#extensions)) |
 | Turso's own engine's SQL | Full-text search, string UUIDs and time functions ([Turso's own engine](https://reylo.dev/docs/turso#turso-engine)) |
@@ -35,27 +35,29 @@ create index docs_emb on docs (libsql_vector_idx(emb));
 
 ## Turso Cloud
 
-Pass an `@libsql/client` client, made with your database's URL and an auth token, or a transaction taken from it:
+Pass an `@libsql/client` client, made with your database's URL and an auth token:
 
 `main.ts`:
 
 ```ts
 import { createClient } from "@libsql/client";
+import { reylo } from "reylo/libsql";
 import addUser from "./add_user.sql";
 import findUser from "./find_user.sql";
 
-const db = createClient({
+const client = createClient({
   url: process.env.TURSO_DATABASE_URL!, // libsql://…
   authToken: process.env.TURSO_AUTH_TOKEN,
 });
+const db = reylo(client);
 
-const user = await findUser.run(db, { id: 1 });
+const user = await db.run(findUser, { id: 1 });
 
 // both inserts land, or neither
-const tx = await db.transaction("write");
-await addUser.run(tx, { name: "Ada" });
-await addUser.run(tx, { name: "Grace" });
-await tx.commit();
+await db.transaction(async (tx) => {
+  await tx.run(addUser, { name: "Ada" });
+  await tx.run(addUser, { name: "Grace" });
+});
 ```
 
 `find_user.sql`:
@@ -72,11 +74,10 @@ insert into users (name) values (:name)
 
 About the client:
 
-- The client answers through a promise, so use `.run()`, not `.runSync()`.
-- With the default `intMode`, libSQL throws a `RangeError` on an integer past 2^53. Set `intMode: "bigint"` to get it exact. Over `libsql://`, that error from a [`batch()`](https://reylo.dev/docs/typescript/api#batch) can come after the commit.
+- With the default `intMode`, libSQL throws a `RangeError` on an integer past 2^53. Set `intMode: "bigint"` to get it exact. Over `libsql://`, that error from a [`.batch()`](https://reylo.dev/docs/typescript/api#batch) can come after the commit.
 - A Drizzle connection over `@libsql/client` works too ([Drizzle](https://reylo.dev/docs/sqlite#drizzle)).
-- Run bound queries atomically with [`batch()`](https://reylo.dev/docs/typescript/api#batch) on an `@libsql/client` client, its transaction, or Drizzle over either.
-- Calling `.run()` with `@tursodatabase/serverless` throws a `TypeError`. Pass `@libsql/client` (or Drizzle over it) with your `libsql://` URL instead.
+- Run several queries in one request with [`.batch()`](https://reylo.dev/docs/typescript/api#batch).
+- A `@tursodatabase/serverless` client isn't supported. Pass `@libsql/client` (or Drizzle over it) with your `libsql://` URL instead.
 
 ## Local database
 
@@ -142,7 +143,7 @@ Migrations on Turso:
 
 ## SQLite version
 
-The SQLite in `@libsql/client` is 3.45.1, older than Reylo's 3.53. With `@libsql/client` in your `package.json`, the type check also runs each query on it:
+The SQLite in `@libsql/client` is 3.45.1, older than Reylo's 3.54. With `@libsql/client` in your `package.json`, the type check also runs each query on it:
 
 `package.json`:
 
@@ -170,13 +171,14 @@ Reylo types libSQL's vector SQL. Declare a vector column, index it with `libsql_
 
 ```ts
 import { createClient } from "@libsql/client";
+import { reylo } from "reylo/libsql";
 import addDoc from "./add_doc.sql";
 import nearestDocs from "./nearest_docs.sql";
 
-const db = createClient({ url: "file:dev.db" });
+const db = reylo(createClient({ url: "file:dev.db" }));
 
-await addDoc.run(db, { title: "Ada", embedding: "[0.1,0.2,0.3]" });
-const docs = await nearestDocs.run(db, { q: "[0.1,0.2,0.3]" });
+await db.run(addDoc, { title: "Ada", embedding: "[0.1,0.2,0.3]" });
+const docs = await db.run(nearestDocs, { q: "[0.1,0.2,0.3]" });
 ```
 
 `nearest_docs.sql`:
@@ -211,14 +213,15 @@ Reylo types the functions of the sqlean extensions Turso Cloud loads: uuid, cryp
 
 ```ts
 import { createClient } from "@libsql/client";
+import { reylo } from "reylo/libsql";
 import similarUsers from "./similar_users.sql";
 
-const db = createClient({
+const db = reylo(createClient({
   url: process.env.TURSO_DATABASE_URL!, // libsql://…
   authToken: process.env.TURSO_AUTH_TOKEN,
-});
+}));
 
-const users = await similarUsers.run(db, { name: "Ada" });
+const users = await db.run(similarUsers, { name: "Ada" });
 ```
 
 `similar_users.sql`:
@@ -239,34 +242,30 @@ Where these functions run:
 
 ## Turso's own engine (preview)
 
-Turso's own engine, `@tursodatabase/database`, runs in your process on a database file. Pass the connection `connect()` resolves to, or the transaction `.transactionAsync()` hands its callback:
+Turso's own engine, `@tursodatabase/database`, runs in your process on a database file. Pass the connection `connect()` resolves to:
 
 `main.ts`:
 
 ```ts
 import { connect } from "@tursodatabase/database";
-import { Database } from "@tursodatabase/database/compat";
+import { reylo } from "reylo/turso";
 import addUser from "./add_user.sql";
 import findUser from "./find_user.sql";
 
-const db = await connect("dev.db");
-const user = await findUser.run(db, { id: 1 });
+const db = reylo(await connect("dev.db"));
+const user = await db.run(findUser, { id: 1 });
 
 // both inserts land, or neither
-await db.transactionAsync(async (tx) => {
-  await addUser.run(tx, { name: "Ada" });
-  await addUser.run(tx, { name: "Grace" });
-})();
-
-// synchronous
-const compat = new Database("dev.db");
-const sameUser = findUser.runSync(compat, { id: 1 });
+await db.transaction(async (tx) => {
+  await tx.run(addUser, { name: "Ada" });
+  await tx.run(addUser, { name: "Grace" });
+});
 ```
 
-About the compat driver:
+About the engine:
 
-- The `Database` of `@tursodatabase/database/compat` is synchronous, so `.runSync()` works on it, inside its `db.transaction(fn)` as well.
-- Run bound queries with [`batch()`](https://reylo.dev/docs/typescript/api#batch) on a `connect()` database, `.transactionAsync()` transaction, or compat `Database` from 0.7 on. Drizzle over Turso works too.
+- The synchronous `Database` from `@tursodatabase/database/compat` uses [`reylo/better-sqlite3`](https://reylo.dev/docs/sqlite#better-sqlite3), whose methods return results directly without a promise.
+- Run several queries in one request with [`.batch()`](https://reylo.dev/docs/typescript/api#batch), from 0.7 on. Drizzle over Turso works too.
 - The type check reads the same file, through `direct_url` as above.
 - With `@tursodatabase/database` in your `package.json`, the type check also runs each query on Turso's engine. It skips a schema with an FTS5 table or a vector index, which the engine can't open.
 - From 0.8 on, its errors carry no code. With [`.try()`](https://reylo.dev/docs/typescript/api#try), `code` is `undefined` and only `message` names the failure.

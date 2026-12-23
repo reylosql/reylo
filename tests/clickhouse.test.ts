@@ -3,13 +3,15 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
+import { rowOf } from "../src/row.ts";
 import { sqlModule } from "../src/loader.ts";
 import { clickhouseErrors, defineQuery } from "../src/index.ts";
 import { canonical, kept, parseType, typeName } from "../src/clickhouse-types.ts";
-import { internals } from "../src/decode-clickhouse.ts";
-import { CLICKHOUSE, DRIVERS, INDEX, MODULE, ROOT, clickhouseDatabase, clickhouseLive, declarations, driver, handWritten, transform } from "./helpers.ts";
+import { internals, readRows } from "../src/drivers-clickhouse.ts";
+import type { Statement } from "../src/statement.ts";
+import { CLICKHOUSE, MODULE, ROOT, clickhouseDatabase, clickhouseLive, declarations, driver, handWritten, transform } from "./helpers.ts";
+import { imported, on } from "./run.ts";
 
 // ClickHouse end to end, on the throwaway server REYLO_TEST_CLICKHOUSE names, each test in a
 // database of its own: the types the content mapper writes for a statement, read from the server's
@@ -34,7 +36,7 @@ async function built(root: string, name: string, sql: string) {
     const { code } = await sqlModule(file, sql);
     const out = join(root, `${name}.mjs`);
     writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-    return (await import(pathToFileURL(out).href)).default;
+    return await imported(out);
   } finally {
     for (const session of Session.opened()) await session.close();
   }
@@ -258,8 +260,8 @@ test("a ClickHouse result that comes back as a type the type check's keeps gives
   out.push(1), text("x");
   le(5n, 4), text("y");
   varint(1), text("k"), out.push(3);
-  const query = { columns: columns.map(([name, , described]) => [name, "", described] as const), source: "query.sql" } as unknown as Parameters<typeof internals.rowsOf>[1];
-  assert.deepEqual(internals.rowsOf(Uint8Array.from(out), query), [
+  const query = statement(columns.map(([name, , described]) => [name, described]), "query.sql");
+  assert.deepEqual(readRows(Uint8Array.from(out), query), [
     {
       narrower: 7n,
       elements: [1, 2],
@@ -275,11 +277,14 @@ test("a ClickHouse result that comes back as a type the type check's keeps gives
     },
   ]);
   // A type the type check's does not keep is refused, as it was before: a NULL where it read none.
-  const refused = { columns: [["x", "", "String"]], source: "query.sql" } as unknown as Parameters<typeof internals.rowsOf>[1];
+  const refused = statement([["x", "String"]], "query.sql");
   out.length = 0;
   varint(1), text("x"), text("Nullable(String)"), out.push(1);
-  assert.throws(() => internals.rowsOf(Uint8Array.from(out), refused), /query\.sql returned the column "x" as Nullable\(String\) where the type check read String/);
+  assert.throws(() => readRows(Uint8Array.from(out), refused), /query\.sql returned the column "x" as Nullable\(String\) where the type check read String/);
 });
+
+/** A statement whose columns the type check read, each by its name and its type. */
+const statement = (columns: readonly (readonly [name: string, type: string])[], source: string): Statement<"clickhouse"> => ({ dialect: "clickhouse", sql: "", source, params: [], row: rowOf(columns.map(([name]) => name)), columns: columns.map(([, type]) => type) });
 
 /** A length in a result: seven bits a byte, the low ones first. */
 const varint = (n: number): number[] => {
@@ -298,7 +303,7 @@ const str = (value: string | number[]): number[] => {
 const binary = (columns: [name: string, type: string][], rows: number[][]): Uint8Array => Uint8Array.from([...varint(columns.length), ...columns.flatMap(([name]) => str(name)), ...columns.flatMap(([, type]) => str(type)), ...rows.flat()]);
 
 test("a ClickHouse result's dates, instants, UUIDs and strings read as the server writes them, wherever they fall in its bytes", async () => {
-  const rows = (columns: [string, string][], values: number[][]) => internals.rowsOf(binary(columns, values), {} as Parameters<typeof internals.rowsOf>[1]) as Record<string, unknown>[];
+  const rows = (columns: [string, string][], values: number[][]) => readRows(binary(columns, values), { dialect: "clickhouse", sql: "", params: [] }) as Record<string, unknown>[];
   const read = (type: string, values: number[][]) => rows([["v", type]], values).map((r) => r.v);
   const isoDay = (day: number) => new Date(day * 86_400_000).toISOString().slice(0, 10);
   const dayOf = (year: number, month: number, date: number) => new Date(0).setUTCFullYear(year, month, date) / 86_400_000;
@@ -359,7 +364,7 @@ test("a ClickHouse result's dates, instants, UUIDs and strings read as the serve
   };
   const query = defineQuery<Record<string, never>, Record<string, unknown>, "many", "clickhouse">({ dialect: "clickhouse", sql: "SELECT v", params: [] });
   for (const [type, value] of [["UUID", uuids[2]!.slice(0, 15)], ["String", [...varint(5), 0x61, 0x62]], ["FixedString(4)", [0x61]], ["Date32", [1, 2, 3]], ["DateTime64(3)", le(1, 7)]] as const) {
-    await assert.rejects(query.run(answer(binary([["v", type]], [[...value]])) as never, {}), /^TypeError: The statement's result ended inside a row/, type);
+    await assert.rejects(async () => on(answer(binary([["v", type]], [[...value]])) as never).run(query, {}), /^TypeError: The statement's result ended inside a row/, type);
   }
 });
 
@@ -384,8 +389,8 @@ test("ClickHouse: each value of a type a column keeps comes back as the column's
       for (const [from, columns] of group.pairs) {
         // A type the run time reads no value of is no column's type.
         for (const to of columns.filter((to) => !/Dynamic|JSON/.test(to))) {
-          const query = { columns: [["v", "", to], ["w", "", to]], source: "kept.sql" } as unknown as Parameters<typeof internals.rowsOf>[1];
-          const read = async (values: string) => internals.rowsOf(await bytes(`SELECT v, CAST(v, ${quoted(to)}) AS w FROM ${values}`), query) as { v: unknown; w: unknown }[];
+          const query = statement([["v", to], ["w", to]], "kept.sql");
+          const read = async (values: string) => readRows(await bytes(`SELECT v, CAST(v, ${quoted(to)}) AS w FROM ${values}`), query) as { v: unknown; w: unknown }[];
           const rows = await read(`generateRandom(${quoted(`v ${from}`)}, 1, 0, 2) LIMIT 8`).catch(() => read(`(SELECT defaultValueOfTypeName(${quoted(from)}) AS v)`)).catch(() => undefined);
           if (rows === undefined) {
             unwritten.push(`${from} into ${to}`);
@@ -409,7 +414,7 @@ test("ClickHouse: every type comes back as its one representation, on the Node c
   for (const pkg of ["@clickhouse/client", "@clickhouse/client-web"]) {
     const client = driver(pkg).createClient({ url: CLICKHOUSE! });
     try {
-      assert.deepEqual(await byHand(sql).run(client, {}), [wanted], pkg);
+      assert.deepEqual(await on(client).run(byHand(sql), {}), [wanted], pkg);
     } finally {
       await client.close();
     }
@@ -421,13 +426,13 @@ test("ClickHouse: a value's text is the server's own", { skip: clickhouseLive, t
   try {
     // An address in every form ClickHouse writes one, each beside the server's text of it.
     const addresses = ["::", "::1", "::2", "2001:db8::1", "::ffff:1.2.3.4", "::1.2.3.4", "::1:0", "::0.0.1.0", "::ffff", "64:ff9b::1.2.3.4", "::fffe:1.2.3.4", "2001:db8:0:1:1:1:1:1", "1::", "1:0:0:2:0:0:0:3", "1::2:0:0", "0:0:1::", "1:2:3:4:5:6:7:8", "ff02::1:2"];
-    const [ips] = await byHand(`SELECT ${addresses.map((a, i) => `toIPv6('${a}') AS a${i}, toString(toIPv6('${a}')) AS s${i}`).join(", ")}`).run(client, {});
+    const [ips] = await on(client).run(byHand(`SELECT ${addresses.map((a, i) => `toIPv6('${a}') AS a${i}, toString(toIPv6('${a}')) AS s${i}`).join(", ")}`), {});
     addresses.forEach((a, i) => assert.equal(ips![`a${i}`], ips![`s${i}`], a));
     // A decimal at each width, and a date and an instant at their ends.
     const numbers = ["toDecimal32('99999.9999', 4)", "toDecimal32('-0.0001', 4)", "toDecimal64('-999999999999.999999', 6)", "toDecimal128('0.10', 2)", "toDecimal256('1' , 0)", "toDecimal64('100', 2)"];
-    const [decimals] = await byHand(`SELECT ${numbers.map((n, i) => `${n} AS d${i}, toString(${n}) AS s${i}`).join(", ")}`).run(client, {});
+    const [decimals] = await on(client).run(byHand(`SELECT ${numbers.map((n, i) => `${n} AS d${i}, toString(${n}) AS s${i}`).join(", ")}`), {});
     numbers.forEach((n, i) => assert.equal(decimals![`d${i}`], decimals![`s${i}`], n));
-    const [ends] = await byHand("SELECT toDate('1970-01-01') AS d0, toDate32('2299-12-31') AS d1, toDateTime('2106-02-07 06:28:15', 'UTC') AS t0, toDateTime64('1900-01-01 00:00:00', 6, 'UTC') AS t1, toDateTime64('2262-04-11 23:47:16.854775807', 9, 'UTC') AS t2").run(client, {});
+    const [ends] = await on(client).run(byHand("SELECT toDate('1970-01-01') AS d0, toDate32('2299-12-31') AS d1, toDateTime('2106-02-07 06:28:15', 'UTC') AS t0, toDateTime64('1900-01-01 00:00:00', 6, 'UTC') AS t1, toDateTime64('2262-04-11 23:47:16.854775807', 9, 'UTC') AS t2"), {});
     assert.deepEqual(ends, { d0: "1970-01-01", d1: "2299-12-31", t0: "2106-02-07T06:28:15Z", t1: "1900-01-01T00:00:00.000000Z", t2: "2262-04-11T23:47:16.854775807Z" });
   } finally {
     await client.close();
@@ -437,12 +442,12 @@ test("ClickHouse: a value's text is the server's own", { skip: clickhouseLive, t
 test("ClickHouse: bytes that are no UTF-8 text are refused by their column, never returned changed", { skip: clickhouseLive, timeout: 120_000 }, async () => {
   const client = driver("@clickhouse/client").createClient({ url: CLICKHOUSE! });
   try {
-    await assert.rejects(byHand("SELECT unhex('ff00') AS raw").run(client, {}), /^TypeError: Column "raw" holds bytes that are not UTF-8 text, which a string cannot return as they are: select them as text, as hex\(raw\) or base64Encode\(raw\) does\.$/);
+    await assert.rejects(async () => on(client).run(byHand("SELECT unhex('ff00') AS raw"), {}), /^TypeError: Column "raw" holds bytes that are not UTF-8 text, which a string cannot return as they are: select them as text, as hex\(raw\) or base64Encode\(raw\) does\.$/);
     // A digest in a FixedString, and a value inside an array.
-    await assert.rejects(byHand("SELECT MD5('a') AS digest").run(client, {}), /Column "digest" holds bytes that are not UTF-8 text/);
-    await assert.rejects(byHand("SELECT ['ok', unhex('c328')] AS list").run(client, {}), /Column "list" holds bytes that are not UTF-8 text/);
+    await assert.rejects(async () => on(client).run(byHand("SELECT MD5('a') AS digest"), {}), /Column "digest" holds bytes that are not UTF-8 text/);
+    await assert.rejects(async () => on(client).run(byHand("SELECT ['ok', unhex('c328')] AS list"), {}), /Column "list" holds bytes that are not UTF-8 text/);
     // The same bytes as text, and text of every width, come back as they are.
-    assert.deepEqual(await byHand("SELECT hex(MD5('a')) AS digest, 'h\u00e9llo \u2713 \ud83d\ude00' AS text, toFixedString('ab', 4) AS padded").run(client, {}), [{ digest: "0CC175B9C0F1B6A831C399E269772661", text: "h\u00e9llo \u2713 \ud83d\ude00", padded: "ab\0\0" }]);
+    assert.deepEqual(await on(client).run(byHand("SELECT hex(MD5('a')) AS digest, 'h\u00e9llo \u2713 \ud83d\ude00' AS text, toFixedString('ab', 4) AS padded"), {}), [{ digest: "0CC175B9C0F1B6A831C399E269772661", text: "h\u00e9llo \u2713 \ud83d\ude00", padded: "ab\0\0" }]);
   } finally {
     await client.close();
   }
@@ -471,13 +476,12 @@ test("ClickHouse: each parameter is written as its type's text, and comes back a
     const sql = `SELECT ${PARAMS.map(([type, name]) => `{${name}:${type}} AS ${name}`).join(", ")}`;
     const given = row(PARAMS.map(([, name, value]) => [name, value]));
     const wanted = row(PARAMS.map(([, name, value, back]) => [name, back === undefined ? value : back]));
-    assert.deepEqual(await byHand(sql, PARAMS.map(([, name]) => name)).run(client, given), [wanted]);
+    assert.deepEqual(await on(client).run(byHand(sql, PARAMS.map(([, name]) => name)), given), [wanted]);
     // A parameter used twice is one value.
-    assert.deepEqual(await byHand("SELECT {n:UInt8} + {n:UInt8} AS sum", ["n"]).run(client, { n: 2 }), [{ sum: 4 }]);
+    assert.deepEqual(await on(client).run(byHand("SELECT {n:UInt8} + {n:UInt8} AS sum", ["n"]), { n: 2 }), [{ sum: 4 }]);
     // A query defined by hand with no marks cannot say what type each value goes as.
-    const unmarked = defineQuery<Record<string, unknown>, Record<string, unknown>, "many", "clickhouse">({ dialect: "clickhouse", sql: "SELECT {n:UInt8} AS n", params: ["n"] });
-    await assert.rejects(unmarked.run(client, { n: 2 }), /^TypeError: Reylo cannot bind this ClickHouse statement's parameters: each goes as its declared type's text, which Reylo reads at its placeholder, and a query defined by hand needs `marks` there/);
-    assert.deepEqual(await defineQuery<Record<string, never>, Record<string, unknown>, "many", "clickhouse">({ dialect: "clickhouse", sql: "SELECT 1 AS n", params: [] }).run(client, {}), [{ n: 1 }]);
+    assert.throws(() => defineQuery({ dialect: "clickhouse", sql: "SELECT {n:UInt8} AS n", params: ["n"] }), /^TypeError: Reylo cannot bind this ClickHouse statement's parameters: each goes as its declared type's text, which Reylo reads at its placeholder, and a query defined by hand needs `marks` there/);
+    assert.deepEqual(await on(client).run(defineQuery<Record<string, never>, Record<string, unknown>, "many", "clickhouse">({ dialect: "clickhouse", sql: "SELECT 1 AS n", params: [] }), {}), [{ n: 1 }]);
   } finally {
     await client.close();
   }
@@ -486,7 +490,7 @@ test("ClickHouse: each parameter is written as its type's text, and comes back a
 test("ClickHouse: a value its parameter's type cannot hold is refused before the statement runs", { skip: clickhouseLive, timeout: 120_000 }, async () => {
   const client = driver("@clickhouse/client").createClient({ url: CLICKHOUSE! });
   const refused = async (type: string, value: unknown) => {
-    await assert.rejects(byHand(`SELECT {p:${type}} AS p`, ["p"]).run(client, { p: value }), (e: Error) => e.name === "TypeError" && /^Parameter "p"(?: at \S+)? has the ClickHouse type /.test(e.message), `${type} takes ${String(value)}`);
+    await assert.rejects(async () => on(client).run(byHand(`SELECT {p:${type}} AS p`, ["p"]), { p: value }), (e: Error) => e.name === "TypeError" && /^Parameter "p"(?: at \S+)? has the ClickHouse type /.test(e.message), `${type} takes ${String(value)}`);
   };
   try {
     // ClickHouse wraps 300 into a UInt8 as 44, drops a decimal's digits past its scale, and reads a date outside its range as another.
@@ -498,22 +502,22 @@ test("ClickHouse: a value its parameter's type cannot hold is refused before the
     // Every release since 25.11 reads a DateTime64 or a Date32 from 1900 through 2299 as written: before 26.7 and 26.8 an instant or a day past them is read as another, without an error.
     for (const [type, value] of [["DateTime64(3)", "2300-01-01T00:00:00Z"], ["DateTime64(3, 'UTC')", "+099999-01-01T00:00:00Z"], ["DateTime64(0)", "1899-12-31T23:59:59Z"], ["DateTime64(3)", "0001-01-01T00:00:00Z"]] as const) await refused(type, value);
     // ClickHouse reads -0.5 as half a second after 1970, and the second's date and time in the type's own zone.
-    await assert.rejects(byHand("SELECT {p:DateTime64(3)} AS p", ["p"]).run(client, { p: "1969-12-31T23:59:59.500Z" }), /^TypeError: Parameter "p" has the ClickHouse type DateTime64\(3\), which ClickHouse reads an instant within the second before 1970 for only where the type names UTC, as DateTime64\(3, 'UTC'\) does; got "1969-12-31T23:59:59.500Z"\.$/);
+    await assert.rejects(async () => on(client).run(byHand("SELECT {p:DateTime64(3)} AS p", ["p"]), { p: "1969-12-31T23:59:59.500Z" }), /^TypeError: Parameter "p" has the ClickHouse type DateTime64\(3\), which ClickHouse reads an instant within the second before 1970 for only where the type names UTC, as DateTime64\(3, 'UTC'\) does; got "1969-12-31T23:59:59.500Z"\.$/);
     await refused("Array(DateTime64(6, 'Asia/Tokyo'))", ["1969-12-31T23:59:59.999999Z"]);
     // A number past 2^53 - 1 is not the digits written, a float past 32 bits is an infinity there, and half a surrogate pair goes as U+FFFD.
     for (const [type, value] of [["UInt64", 2 ** 60], ["Int128", -(2 ** 53)], ["Float32", 1e40], ["Float32", -3.5e38], ["BFloat16", 1e39], ["String", "\ud800"], ["FixedString(8)", "x\udfffy"], ["Array(String)", ["a\ud83d"]]] as const) await refused(type, value);
     // A member under another name would go as NULL, and one too many as nothing.
     for (const [type, value] of [["Tuple(a UInt8, note Nullable(String))", { a: 1, Note: "x" }], ["Tuple(a UInt8, note Nullable(String))", { a: 1 }], ["Tuple(a UInt8)", { a: 1, b: 2 }], ["Map(String, UInt8)", [{ key: "k", value: 1, extra: 2 }]]] as const) await refused(type, value);
     for (const [type, value] of [["FixedString(2)", "abc"], ["Enum8('a' = 1)", "b"], ["String", 1], ["String", null], ["Array(UInt8)", [1, null]], ["Tuple(UInt8, UInt8)", [1]], ["UUID", "nope"], ["Bool", 1], ["Map(String, UInt8)", { k: 1 }]] as const) await refused(type, value);
-    await assert.rejects(byHand("SELECT {p:JSON} AS p", ["p"]).run(client, { p: {} }), /Parameter "p" has the ClickHouse type JSON, which Reylo does not write/);
+    await assert.rejects(async () => on(client).run(byHand("SELECT {p:JSON} AS p", ["p"]), { p: {} }), /Parameter "p" has the ClickHouse type JSON, which Reylo does not write/);
     // The place inside the parameter is named.
-    await assert.rejects(byHand("SELECT {p:Array(Tuple(n UInt8, s String))} AS p", ["p"]).run(client, { p: [{ n: 1, s: "a" }, { n: 300, s: "b" }] }), /^TypeError: Parameter "p" at \[1\]\.n has the ClickHouse type UInt8, which holds 0 to 255; got 300\.$/);
+    await assert.rejects(async () => on(client).run(byHand("SELECT {p:Array(Tuple(n UInt8, s String))} AS p", ["p"]), { p: [{ n: 1, s: "a" }, { n: 300, s: "b" }] }), /^TypeError: Parameter "p" at \[1\]\.n has the ClickHouse type UInt8, which holds 0 to 255; got 300\.$/);
     // A hole in an array would go as nothing between two commas, which the server reads as a zero
     // or drops: it is the null it reads as everywhere else, refused where the type takes none.
     for (const [type, value] of [["Array(UInt8)", [1, , 3]], ["Array(Decimal(9, 2))", new Array(2)], ["Map(String, UInt8)", [{ key: "k", value: 1 }, ,]]] as const) await refused(type, value);
-    assert.deepEqual(await byHand("SELECT {p:Array(Nullable(UInt8))} AS p", ["p"]).run(client, { p: [1, , 3] }), [{ p: [1, null, 3] }]);
+    assert.deepEqual(await on(client).run(byHand("SELECT {p:Array(Nullable(UInt8))} AS p", ["p"]), { p: [1, , 3] }), [{ p: [1, null, 3] }]);
     // The zero a number too small for a 32-bit float rounds to keeps its sign.
-    assert.deepEqual((await byHand("SELECT {p:Float32} AS p", ["p"]).run(client, { p: -1e-82 })).map((row) => Object.is(row.p, -0)), [true]);
+    assert.deepEqual((await on(client).run(byHand("SELECT {p:Float32} AS p", ["p"]), { p: -1e-82 })).map((row) => Object.is(row.p, -0)), [true]);
   } finally {
     await client.close();
   }
@@ -522,32 +526,32 @@ test("ClickHouse: a value its parameter's type cannot hold is refused before the
 test("ClickHouse: an error is the server's, whether the statement fails at once or after its first rows", { skip: clickhouseLive, timeout: 120_000 }, async () => {
   const client = driver("@clickhouse/client").createClient({ url: CLICKHOUSE!, log: { level: 127 } });
   try {
-    const atOnce = await byHand("SELECT nope FROM system.one").try(client, {});
+    const atOnce = await on(client).try(byHand("SELECT nope FROM system.one"), {});
     assert.equal(atOnce.error?.name, "QueryError");
     assert.deepEqual([atOnce.error?.number, clickhouseErrors[atOnce.error!.number]], [47, "UNKNOWN_IDENTIFIER"]);
     assert.match(atOnce.error!.message, /^Unknown expression identifier `nope`/);
     // The server has sent rows by the time the hundred-thousandth fails, and the error ends the result.
     // Its message is the server's text, byte for byte, whatever characters it holds.
-    const late = await byHand("SELECT throwIf(number = 100000, 'boom – déjà vu €') AS x FROM numbers(200000) SETTINGS max_block_size = 1000").try(client, {});
+    const late = await on(client).try(byHand("SELECT throwIf(number = 100000, 'boom – déjà vu €') AS x FROM numbers(200000) SETTINGS max_block_size = 1000"), {});
     assert.deepEqual([late.error?.number, clickhouseErrors[late.error!.number]], [395, "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO"]);
     assert.match(late.error!.message, /^boom – déjà vu €/);
     // What `.run()` throws for it has the message, the number and the name the client's own error has for one that fails at once.
-    await assert.rejects(byHand("SELECT throwIf(number = 100000, 'late') AS x FROM numbers(200000) SETTINGS max_block_size = 1000").run(client, {}), (e: Error & { code?: string; type?: string }) => /^late/.test(e.message) && !/Code: |\(version /.test(e.message) && e.code === "395" && e.type === "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO");
+    await assert.rejects(async () => on(client).run(byHand("SELECT throwIf(number = 100000, 'late') AS x FROM numbers(200000) SETTINGS max_block_size = 1000"), {}), (e: Error & { code?: string; type?: string }) => /^late/.test(e.message) && !/Code: |\(version /.test(e.message) && e.code === "395" && e.type === "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO");
     // A parameter goes as a field of the request, and the server takes 128 KiB of one: its error names neither the parameter nor the limit.
-    const long = await byHand("SELECT length({p:String}) AS n", ["p"]).try(client, { p: "x".repeat(140_000) });
+    const long = await on(client).try(byHand("SELECT length({p:String}) AS n", ["p"]), { p: "x".repeat(140_000) });
     assert.deepEqual([long.error?.number, clickhouseErrors[long.error!.number]], [1000, "POCO_EXCEPTION"]);
     assert.match(long.error!.message, /Field value too long: the parameter "p" is 140000 bytes as ClickHouse's text, and the server takes 131072 of one unless its http_max_field_value_size is raised\./);
     // A format the statement names itself outranks the one Reylo asks for, on a server that takes one there: 26.8 and later.
-    await assert.rejects(byHand("SELECT 1 AS x SETTINGS default_format = 'JSONEachRow'").run(client, {}), /^TypeError: The statement returned its result in the format JSONEachRow, and Reylo reads RowBinaryWithNamesAndTypes: take the format out|^Error: Setting default_format is neither a builtin setting|^Error: Unknown setting 'default_format'/);
+    await assert.rejects(async () => on(client).run(byHand("SELECT 1 AS x SETTINGS default_format = 'JSONEachRow'"), {}), /^TypeError: The statement returned its result in the format JSONEachRow, and Reylo reads RowBinaryWithNamesAndTypes: take the format out|^Error: Setting default_format is neither a builtin setting|^Error: Unknown setting 'default_format'/);
     // A session that writes each type as bytes gives no name to read.
     const bytes = driver("@clickhouse/client").createClient({ url: CLICKHOUSE!, clickhouse_settings: { output_format_binary_encode_types_in_binary_format: 1 } });
     try {
-      await assert.rejects(byHand("SELECT 1 AS x").run(bytes, {}), /whose name Reylo cannot read\. Where the session's setting output_format_binary_encode_types_in_binary_format is 1/);
+      await assert.rejects(async () => on(bytes).run(byHand("SELECT 1 AS x"), {}), /whose name Reylo cannot read\. Where the session's setting output_format_binary_encode_types_in_binary_format is 1/);
     } finally {
       await bytes.close();
     }
     // Anything that is no client of ClickHouse's is refused by what one is.
-    await assert.rejects(byHand("SELECT 1 AS n").run({ query() {} } as never, {}), /a client of @clickhouse\/client or @clickhouse\/client-web/);
+    await assert.rejects(async () => on({ query() {} } as never).run(byHand("SELECT 1 AS n"), {}), /takes a @clickhouse\/client or @clickhouse\/client-web client/);
   } finally {
     await client.close();
   }
@@ -612,46 +616,46 @@ test("ClickHouse: a select is typed from the server's own description, nullabili
     assert.match(out["total.sql"]!, /^declare const total: Query<Record<string, never>, string, "one", "clickhouse", QueryError>/m);
 
     const user = await built(root, "user", files["user.sql"]);
-    assert.deepEqual(await user.run(db.client, { id: 1 }), { id: 1n, name: "ada", email: null, age: 36, balance: "1.5", created: "2026-01-02T03:04:05.678Z", role: "admin", tags: ["a", "b"], meta: [{ key: "logins", value: 3 }], spot: { x: 1.5, y: 2.5 }, plan: "pro" });
-    assert.equal(await user.run(db.client, { id: 3n }), null);
+    assert.deepEqual(await on(db.client).run(user, { id: 1 }), { id: 1n, name: "ada", email: null, age: 36, balance: "1.5", created: "2026-01-02T03:04:05.678Z", role: "admin", tags: ["a", "b"], meta: [{ key: "logins", value: 3 }], spot: { x: 1.5, y: 2.5 }, plan: "pro" });
+    assert.equal(await on(db.client).run(user, { id: 3n }), null);
     const joined = await built(root, "joined", files["joined.sql"]);
-    assert.deepEqual(await joined.run(db.client, {}), [
+    assert.deepEqual(await on(db.client).run(joined, {}), [
       { id: 1n, total: "9.99", note: "first", all: [[10n, "9.99"], [0n, "0"]] },
       { id: 2n, total: "0", note: null, all: [[10n, "9.99"], [0n, "0"]] },
     ]);
     const counted = await built(root, "counted", files["counted.sql"]);
-    assert.deepEqual(await counted.run(db.client, { after: 0 }), { users: 2n, oldest: 41, last_email: "bob@example.com" });
-    assert.deepEqual(await counted.run(db.client, { after: 9 }), { users: 0n, oldest: 0, last_email: null });
+    assert.deepEqual(await on(db.client).run(counted, { after: 0 }), { users: 2n, oldest: 41, last_email: "bob@example.com" });
+    assert.deepEqual(await on(db.client).run(counted, { after: 9 }), { users: 0n, oldest: 0, last_email: null });
     const names = await built(root, "names", files["names.sql"]);
-    assert.deepEqual(await names.run(db.client, { pattern: "%", since: "2026-01-02T03:04:05.678Z", ids: [1, 2n], count: 5 }), [{ name: "ada" }, { name: "bob" }]);
-    assert.equal(await (await built(root, "total", files["total.sql"])).run(db.client, {}), "3.75");
+    assert.deepEqual(await on(db.client).run(names, { pattern: "%", since: "2026-01-02T03:04:05.678Z", ids: [1, 2n], count: 5 }), [{ name: "ada" }, { name: "bob" }]);
+    assert.equal(await on(db.client).run((await built(root, "total", files["total.sql"])), {}), "3.75");
     // Each runs with the types read for it, which the result's own are held against.
-    assert.deepEqual(await (await built(root, "labelled", files["labelled.sql"])).run(db.client, { suffix: "!", plan: "pro", since: "2026-01-01 00:00:00" }), [{ label: "pro!", on_plan: 1 }, { label: "free!", on_plan: 0 }]);
-    assert.deepEqual(await (await built(root, "since", files["since.sql"])).run(db.client, { since: "2026-01-03 00:00:00" }), [{ id: 2n }]);
-    assert.deepEqual(await (await built(root, "by_day", files["by_day.sql"])).run(db.client, { zone: "Asia/Tokyo" }), [{ day: "2026-01-02", n: 1n }, { day: "2026-01-03", n: 1n }]);
-    assert.equal(await (await built(root, "more", files["more.sql"])).run(db.client, { more: 5 }), 7n);
-    assert.deepEqual(await (await built(root, "either", files["either.sql"])).run(db.client, {}), [{ v: "ada" }, { v: "bob" }]);
-    assert.deepEqual(await (await built(root, "variant", files["variant.sql"])).run(db.client, {}), [{ list: [1, 2], named: { n: 1, s: null }, pair: [1, "a"], pairs: [{ key: "k", value: 1 }], listed: ["x"], small: 1 }]);
+    assert.deepEqual(await on(db.client).run((await built(root, "labelled", files["labelled.sql"])), { suffix: "!", plan: "pro", since: "2026-01-01 00:00:00" }), [{ label: "pro!", on_plan: 1 }, { label: "free!", on_plan: 0 }]);
+    assert.deepEqual(await on(db.client).run((await built(root, "since", files["since.sql"])), { since: "2026-01-03 00:00:00" }), [{ id: 2n }]);
+    assert.deepEqual(await on(db.client).run((await built(root, "by_day", files["by_day.sql"])), { zone: "Asia/Tokyo" }), [{ day: "2026-01-02", n: 1n }, { day: "2026-01-03", n: 1n }]);
+    assert.equal(await on(db.client).run((await built(root, "more", files["more.sql"])), { more: 5 }), 7n);
+    assert.deepEqual(await on(db.client).run((await built(root, "either", files["either.sql"])), {}), [{ v: "ada" }, { v: "bob" }]);
+    assert.deepEqual(await on(db.client).run((await built(root, "variant", files["variant.sql"])), {}), [{ list: [1, 2], named: { n: 1, s: null }, pair: [1, "a"], pairs: [{ key: "k", value: 1 }], listed: ["x"], small: 1 }]);
     const found = await built(root, "found", files["found.sql"]);
-    assert.deepEqual(await found.run(db.client, { ids: [2n, 5n], other: 1 }), [{ id: 1n, found: 0, either: 1 }, { id: 2n, found: 1, either: 0 }]);
+    assert.deepEqual(await on(db.client).run(found, { ids: [2n, 5n], other: 1 }), [{ id: 1n, found: 0, either: 1 }, { id: 2n, found: 1, either: 0 }]);
     const shown = await built(root, "shown", files["shown.sql"]);
-    assert.deepEqual(await shown.run(db.client, { format: "%Y/%m", id: 1 }), [{ name: "ada", shown: "2026/01" }]);
-    assert.deepEqual(await (await built(root, "middle", files["middle.sql"])).run(db.client, { level: 0.5 }), { middle: 38.5, n: 2n });
+    assert.deepEqual(await on(db.client).run(shown, { format: "%Y/%m", id: 1 }), [{ name: "ada", shown: "2026/01" }]);
+    assert.deepEqual(await on(db.client).run((await built(root, "middle", files["middle.sql"])), { level: 0.5 }), { middle: 38.5, n: 2n });
     // A Standard Query says what the statement is and maps no values on ClickHouse: a parameter
     // goes by its name, and a result comes as one body, which `.run()` reads.
     const standard = user["~standard"].query;
     assert.deepEqual([standard.dialect, standard.cardinality, standard.columns], ["clickhouse", "maybeOne", undefined]);
-    assert.throws(() => standard.encode({ id: 1 }), /A Standard Query maps no values on ClickHouse, whose parameters are named in the statement/);
+    assert.throws(() => standard.encode({ id: 1 }), /A Standard Query maps no values on ClickHouse: run the query with reylo\/clickhouse/);
     assert.throws(() => standard.decode([[1n]]), /A Standard Query maps no values on ClickHouse/);
     assert.throws(() => standard.output([{ id: "1" }]), /A Standard Query maps no values on ClickHouse/);
     assert.doesNotMatch(out["user.sql"]!, /~standard/);
     // A wide whole number goes in as a number or a BigInt, and an array's element as null where its type says so.
     const wide = await built(root, "wide", "SELECT {ids:Array(Nullable(UInt8))} AS ids, {wide:UInt128} AS wide, {count:UInt64} AS count");
-    assert.deepEqual(await wide.run(db.client, { ids: [1, null], wide: 2n ** 100n, count: 3 }), [{ ids: [1, null], wide: 2n ** 100n, count: 3n }]);
+    assert.deepEqual(await on(db.client).run(wide, { ids: [1, null], wide: 2n ** 100n, count: 3 }), [{ ids: [1, null], wide: 2n ** 100n, count: 3n }]);
     // The web client reads the same bytes.
     const web = driver("@clickhouse/client-web").createClient({ url: db.address });
     try {
-      assert.deepEqual(await counted.run(web, { after: 1 }), { users: 1n, oldest: 41, last_email: "bob@example.com" });
+      assert.deepEqual(await on(web).run(counted, { after: 1 }), { users: 1n, oldest: 41, last_email: "bob@example.com" });
     } finally {
       await web.close();
     }
@@ -674,8 +678,8 @@ test("ClickHouse: the project's codecs reach the values inside a tuple, an array
     });
     // Each value is the type its declaration says, and a parameter's goes back as its type's text.
     const nested = await built(root, "nested", sql);
-    assert.deepEqual([await nested.run(db.client, { p: [1.25, [2.5]], q: 0.5 })].flat(), [{ named: { price: 12.34, label: "a" }, unnamed: [1.5, 7], list: [2.25], priced: [{ key: "k", value: 3.5 }], pairs: [[4.5, "x"]], held: "5.5", given: [1.25, [2.5]], q: 0.5 }]);
-    await assert.rejects(nested.run(db.client, { p: ["1.25", []], q: 0.5 }), /takes a number, as js.codecs.decimal in the project file says/);
+    assert.deepEqual([await on(db.client).run(nested, { p: [1.25, [2.5]], q: 0.5 })].flat(), [{ named: { price: 12.34, label: "a" }, unnamed: [1.5, 7], list: [2.25], priced: [{ key: "k", value: 3.5 }], pairs: [[4.5, "x"]], held: "5.5", given: [1.25, [2.5]], q: 0.5 }]);
+    await assert.rejects(async () => on(db.client).run(nested, { p: ["1.25", []], q: 0.5 }), /takes a number, as js.codecs.decimal in the project file says/);
   } finally {
     await db.drop();
   }
@@ -686,11 +690,11 @@ test("ClickHouse: a result whose types are not the ones the type check read is r
   try {
     const root = project(db.url);
     const joined = await built(root, "joined", "SELECT u.id, o.total FROM users u LEFT JOIN orders o ON o.user_id = u.id ORDER BY u.id");
-    assert.deepEqual(await joined.run(db.client, {}), [{ id: 1n, total: "9.99" }, { id: 2n, total: "0" }]);
+    assert.deepEqual(await on(db.client).run(joined, {}), [{ id: 1n, total: "9.99" }, { id: 2n, total: "0" }]);
     // A client whose session nulls an unmatched row gets a Nullable column, which the type check did not read.
     const nulling = db.connect({ clickhouse_settings: { join_use_nulls: 1 } });
     try {
-      await assert.rejects(joined.run(nulling, {}), /joined\.sql returned the column "total" as Nullable\(Decimal\(18, 2\)\) where the type check read Decimal\(18, 2\)\. The table changed after the type check, or the session that runs the statement has a setting the type check's session lacks, as join_use_nulls/);
+      await assert.rejects(async () => on(nulling).run(joined, {}), /joined\.sql returned the column "total" as Nullable\(Decimal\(18, 2\)\) where the type check read Decimal\(18, 2\)\. The table changed after the type check, or the session that runs the statement has a setting the type check's session lacks, as join_use_nulls/);
     } finally {
       await nulling.close();
     }
@@ -699,7 +703,7 @@ test("ClickHouse: a result whose types are not the ones the type check read is r
     assert.equal(types(out["nulled.sql"]!).row, "{ id: bigint; total: string | null }");
     // A column whose type changed after the build is refused the same way.
     await db.client.command({ query: "ALTER TABLE orders MODIFY COLUMN total Decimal(18, 4)" });
-    await assert.rejects(joined.run(db.client, {}), /returned the column "total" as Decimal\(18, 4\) where the type check read Decimal\(18, 2\)/);
+    await assert.rejects(async () => on(db.client).run(joined, {}), /returned the column "total" as Decimal\(18, 4\) where the type check read Decimal\(18, 2\)/);
   } finally {
     await db.drop();
   }
@@ -714,9 +718,9 @@ test("ClickHouse: a column a scalar subquery gives is typed nullable, and comes 
     const out = await declarations(root, { "first.sql": sql });
     assert.equal(types(out["first.sql"]!).row, "{ first: string | null; next: bigint | null }");
     const first = await built(root, "first", sql);
-    assert.deepEqual(await first.run(db.client, {}), [{ first: "ada", next: 11n }]);
+    assert.deepEqual(await on(db.client).run(first, {}), [{ first: "ada", next: 11n }]);
     await db.client.command({ query: "TRUNCATE TABLE users" });
-    assert.deepEqual(await first.run(db.client, {}), [{ first: null, next: 11n }]);
+    assert.deepEqual(await on(db.client).run(first, {}), [{ first: null, next: 11n }]);
   } finally {
     await db.drop();
   }
@@ -1035,44 +1039,44 @@ test("ClickHouse: a write returns no rows, and is checked against its table", { 
     // A parameter written with a cast after its name is sent as ClickHouse's own, `{name:Type}`.
     const cast = await built(root, "cast", "SELECT :n::UInt8 + 1 AS next, :s::Nullable(String) AS s");
     assert.equal(cast.sql, "SELECT {n:UInt8}::UInt8 + 1 AS next, {s:Nullable(String)}::Nullable(String) AS s");
-    assert.deepEqual(await cast.run(db.client, { n: 1, s: null }), [{ next: 2, s: null }]);
+    assert.deepEqual(await on(db.client).run(cast, { n: 1, s: null }), [{ next: 2, s: null }]);
     const add = await built(root, "add", files["add.sql"]);
     // The module sends its statement with the comment naming its file, which an INSERT's rows must not run into.
     // A parameter that takes NULL may be left out, and is NULL then.
-    assert.equal(await add.run(db.client, { id: 11, user: 2, total: "5.25" }), undefined);
-    await assert.rejects(add.run(db.client, { id: 12, total: "1" } as never), /Parameter "user" is missing, and the statement takes no null for it/);
+    assert.equal(await on(db.client).run(add, { id: 11, user: 2, total: "5.25" }), undefined);
+    await assert.rejects(async () => on(db.client).run(add, { id: 12, total: "1" } as never), /Parameter "user" is missing, and the statement takes no null for it/);
     const read = byHand("SELECT id, total, note FROM orders ORDER BY id");
-    assert.deepEqual(await read.run(db.client, {}), [{ id: 10n, total: "9.99", note: "first" }, { id: 11n, total: "5.25", note: null }]);
+    assert.deepEqual(await on(db.client).run(read, {}), [{ id: 10n, total: "9.99", note: "first" }, { id: 11n, total: "5.25", note: null }]);
     // What a SELECT's list writes is what was given: the row comes back as it went in.
     const copy = await built(root, "copy_one", files["copy_one.sql"]);
-    await copy.run(db.client, { id: 12, user: 2, total: "0.01", note: "copied" });
-    assert.deepEqual((await read.run(db.client, {})).at(-1), { id: 12n, total: "0.01", note: "copied" });
-    await (await built(root, "remove_in", files["remove_in.sql"])).run(db.client, { id: 12 });
-    assert.deepEqual(await read.run(db.client, {}), [{ id: 10n, total: "9.99", note: "first" }, { id: 11n, total: "5.25", note: null }]);
+    await on(db.client).run(copy, { id: 12, user: 2, total: "0.01", note: "copied" });
+    assert.deepEqual((await on(db.client).run(read, {})).at(-1), { id: 12n, total: "0.01", note: "copied" });
+    await on(db.client).run((await built(root, "remove_in", files["remove_in.sql"])), { id: 12 });
+    assert.deepEqual(await on(db.client).run(read, {}), [{ id: 10n, total: "9.99", note: "first" }, { id: 11n, total: "5.25", note: null }]);
     const remove = await built(root, "remove", files["remove.sql"]);
-    await remove.run(db.client, { id: 10 });
-    assert.deepEqual(await read.run(db.client, {}), [{ id: 11n, total: "5.25", note: null }]);
+    await on(db.client).run(remove, { id: 10 });
+    assert.deepEqual(await on(db.client).run(read, {}), [{ id: 11n, total: "5.25", note: null }]);
     // What the statement converts, and what the column's own type takes, is what the table holds.
-    await (await built(root, "converted", files["converted.sql"])).run(db.client, { id: 20, format: "csv", d: 300, v: 300, skus: ["a"], quantities: [2] });
-    assert.deepEqual(await byHand("SELECT format, toString(d) AS held, dynamicType(d) AS kind, v.UInt64 AS v, items.sku AS skus, items.quantity AS quantities FROM things").run(db.client, {}), [{ format: "csv", held: "300", kind: "UInt64", v: 300n, skus: ["a"], quantities: [2] }]);
-    await (await built(root, "variant_literal", files["variant_literal.sql"])).run(db.client, { id: 21 });
-    assert.deepEqual(await byHand("SELECT v.UInt64 AS v FROM things WHERE id = 21").run(db.client, {}), [{ v: 5n }]);
-    await (await built(root, "cast_dynamic", files["cast_dynamic.sql"])).run(db.client, { id: 22, d: 7 });
-    assert.deepEqual(await byHand("SELECT toString(d) AS held, dynamicType(d) AS kind FROM things WHERE id = 22").run(db.client, {}), [{ held: "7", kind: "UInt64" }]);
-    await (await built(root, "mapped", files["mapped.sql"])).run(db.client, { id: 30 });
-    assert.deepEqual(await byHand("SELECT meta FROM users WHERE id = 30").run(db.client, {}), [{ meta: [{ key: "logins", value: 2 }] }]);
-    await (await built(root, "placed", files["placed.sql"])).run(db.client, { id: 40, created: "2026-01-02 03:04:05.678" });
-    assert.deepEqual(await byHand("SELECT created FROM users WHERE id = 40").run(db.client, {}), [{ created: "2026-01-02T03:04:05.678Z" }]);
+    await on(db.client).run((await built(root, "converted", files["converted.sql"])), { id: 20, format: "csv", d: 300, v: 300, skus: ["a"], quantities: [2] });
+    assert.deepEqual(await on(db.client).run(byHand("SELECT format, toString(d) AS held, dynamicType(d) AS kind, v.UInt64 AS v, items.sku AS skus, items.quantity AS quantities FROM things"), {}), [{ format: "csv", held: "300", kind: "UInt64", v: 300n, skus: ["a"], quantities: [2] }]);
+    await on(db.client).run((await built(root, "variant_literal", files["variant_literal.sql"])), { id: 21 });
+    assert.deepEqual(await on(db.client).run(byHand("SELECT v.UInt64 AS v FROM things WHERE id = 21"), {}), [{ v: 5n }]);
+    await on(db.client).run((await built(root, "cast_dynamic", files["cast_dynamic.sql"])), { id: 22, d: 7 });
+    assert.deepEqual(await on(db.client).run(byHand("SELECT toString(d) AS held, dynamicType(d) AS kind FROM things WHERE id = 22"), {}), [{ held: "7", kind: "UInt64" }]);
+    await on(db.client).run((await built(root, "mapped", files["mapped.sql"])), { id: 30 });
+    assert.deepEqual(await on(db.client).run(byHand("SELECT meta FROM users WHERE id = 30"), {}), [{ meta: [{ key: "logins", value: 2 }] }]);
+    await on(db.client).run((await built(root, "placed", files["placed.sql"])), { id: 40, created: "2026-01-02 03:04:05.678" });
+    assert.deepEqual(await on(db.client).run(byHand("SELECT created FROM users WHERE id = 40"), {}), [{ created: "2026-01-02T03:04:05.678Z" }]);
     // A label the statement chooses is the label the table holds, and a sum of what the column keeps is the sum.
     const label = await built(root, "label", files["label.sql"]);
-    await label.run(db.client, { id: 50, admin: true });
-    await label.run(db.client, { id: 51, admin: false });
-    await (await built(root, "sum_values", files["sum_values.sql"])).run(db.client, { id: 52, a: 3, b: 4 });
-    assert.deepEqual(await byHand("SELECT id, role, age FROM users WHERE id >= 50 ORDER BY id").run(db.client, {}), [{ id: 50n, role: "admin", age: 0 }, { id: 51n, role: "member", age: 0 }, { id: 52n, role: "admin", age: 7 }]);
+    await on(db.client).run(label, { id: 50, admin: true });
+    await on(db.client).run(label, { id: 51, admin: false });
+    await on(db.client).run((await built(root, "sum_values", files["sum_values.sql"])), { id: 52, a: 3, b: 4 });
+    assert.deepEqual(await on(db.client).run(byHand("SELECT id, role, age FROM users WHERE id >= 50 ORDER BY id"), {}), [{ id: 50n, role: "admin", age: 0 }, { id: 51n, role: "member", age: 0 }, { id: 52n, role: "admin", age: 7 }]);
     // An UPDATE runs where its table keeps the two block columns a lightweight update needs, as this one does.
     const set = await built(root, "set", files["set.sql"]);
-    assert.equal(await set.run(db.client, { id: 11, note: "paid", more: "1.5" }), undefined);
-    assert.deepEqual(await read.run(db.client, {}), [{ id: 11n, total: "6.75", note: "paid" }]);
+    assert.equal(await on(db.client).run(set, { id: 11, note: "paid", more: "1.5" }), undefined);
+    assert.deepEqual(await on(db.client).run(read, {}), [{ id: 11n, total: "6.75", note: "paid" }]);
   } finally {
     await db.drop();
   }
@@ -1097,12 +1101,11 @@ test("ClickHouse: an error that ends a result is read whatever its length, and a
     return { exec: call, query: call, insert: call, command: call };
   };
   const query = defineQuery<Record<string, never>, Record<string, unknown>, "many", "clickhouse">({ dialect: "clickhouse", sql: "SELECT throwIf(number = 2) AS p FROM numbers(3)", params: [] });
-  await assert.rejects(query.run(answer({}) as never, {}), /^TypeError: The statement's result came without the X-ClickHouse-Exception-Tag header, which ClickHouse sends from 25\.11 on/);
-  await assert.rejects(query.run(answer({ "x-clickhouse-exception-tag": "" }) as never, {}), /came without the X-ClickHouse-Exception-Tag header/);
+  await assert.rejects(async () => on(answer({}) as never).run(query, {}), /^TypeError: The statement's result came without the X-ClickHouse-Exception-Tag header, which ClickHouse sends from 25\.11 on/);
+  await assert.rejects(async () => on(answer({ "x-clickhouse-exception-tag": "" }) as never).run(query, {}), /came without the X-ClickHouse-Exception-Tag header/);
   // A query defined by hand that declares one name with two types has no one text to send for it.
-  const twice = defineQuery<Record<string, unknown>, Record<string, unknown>, "many", "clickhouse">({ dialect: "clickhouse", sql: "SELECT {x:UInt8} AS a, {x:String} AS b", params: ["x"], marks: [[7, 16], [23, 33]] });
-  await assert.rejects(twice.run(answer({ "x-clickhouse-exception-tag": "tag" }) as never, { x: 300 }), /^TypeError: Parameter "x" is declared as UInt8 and as String in the statement: a ClickHouse parameter has one type\.$/);
+  assert.throws(() => defineQuery({ dialect: "clickhouse", sql: "SELECT {x:UInt8} AS a, {x:String} AS b", params: ["x"], marks: [[7, 16], [23, 33]] }), /^TypeError: Parameter "x" is declared as UInt8 and as String in the statement: a ClickHouse parameter has one type\.$/);
   // A name in the result's header that is no UTF-8 would read as another's.
   const named = { exec: async () => ({ stream: (async function* () { yield bytes("\x01\x01p\x17Enum8('\xff' = 1, '\xfe' = 2)\x01"); })(), response_headers: { "x-clickhouse-exception-tag": "tag" } }) };
-  await assert.rejects(query.run({ ...answer({}), ...named } as never, {}), /^TypeError: The result's type for the column "p" holds bytes that are not UTF-8 text/);
+  await assert.rejects(async () => on({ ...answer({}), ...named } as never).run(query, {}), /^TypeError: The result's type for the column "p" holds bytes that are not UTF-8 text/);
 });

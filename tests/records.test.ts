@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
-import { DRIVERS, INDEX, MODULE, MYSQL, driver, mysqlDatabase, mysqlLive, pgLive, postgresDatabase } from "./helpers.ts";
+import { DRIVERS, MODULE, MYSQL, driver, mysqlDatabase, mysqlLive, pgLive, postgresDatabase } from "./helpers.ts";
+import { imported, on } from "./run.ts";
 
 // A Postgres row value of known fields, and each built-in geometric type, is an object of its
 // fields, and a range an object of its bounds (src/values.ts): the run time decodes each from the
@@ -60,7 +60,7 @@ async function built(root: string, name: string, sql: string) {
   const { code } = await sqlModule(file, sql);
   const out = join(root, `${name}.mjs`);
   writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-  return (await import(pathToFileURL(out).href)).default;
+  return await imported(out);
 }
 
 test("a row value, a geometric type and a range go back in as they came out, on pg and postgres.js, in a structured parameter too", { skip: pgLive, timeout: 60_000 }, async () => {
@@ -75,38 +75,38 @@ test("a row value, a geometric type and a range go back in as they came out, on 
     const insert = await built(root, "insert_place", "insert into places values (:id, :home, :homes, :spot, :boxes, :route, :shape, :ring, :edge, :l)");
     const select = await built(root, "get_place", "select * from places where id = :id");
     const rows = await built(root, "insert_rows", "insert into places (id, home, spot, boxes) select id, home, spot, boxes from :places::rows(id int not null, home address, spot point, boxes box[])");
-    await insert.run(client, PLACE);
-    assert.deepEqual(await select.run(client, { id: 1 }), PLACE);
-    assert.deepEqual(await select.run(sql, { id: 1 }), PLACE);
+    await on(client).run(insert, PLACE);
+    assert.deepEqual(await on(client).run(select, { id: 1 }), PLACE);
+    assert.deepEqual(await on(sql).run(select, { id: 1 }), PLACE);
     // What the server holds is what the text says, not a JSON object's text.
     const held = (await client.query("select (home).street, (home).zip, (homes[1]).street as first, spot[1]::text as y, ring::text as ring from places")).rows;
     assert.deepEqual(held, [{ street: PLACE.home.street, zip: 12345, first: "x", y: "1e+300", ring: "<(1,2),3>" }]);
-    await insert.run(sql, { ...PLACE, id: 2 });
-    assert.deepEqual(await select.run(client, { id: 2 }), { ...PLACE, id: 2 });
-    await rows.run(client, { places: [{ id: 3, home: PLACE.home, spot: PLACE.spot, boxes: PLACE.boxes }] });
-    assert.deepEqual(await select.run(sql, { id: 3 }), { id: 3, home: PLACE.home, homes: null, spot: PLACE.spot, boxes: PLACE.boxes, route: null, shape: null, ring: null, edge: null, l: null });
+    await on(sql).run(insert, { ...PLACE, id: 2 });
+    assert.deepEqual(await on(client).run(select, { id: 2 }), { ...PLACE, id: 2 });
+    await on(client).run(rows, { places: [{ id: 3, home: PLACE.home, spot: PLACE.spot, boxes: PLACE.boxes }] });
+    assert.deepEqual(await on(sql).run(select, { id: 3 }), { id: 3, home: PLACE.home, homes: null, spot: PLACE.spot, boxes: PLACE.boxes, route: null, shape: null, ring: null, edge: null, l: null });
     // A value of another shape is refused before the statement runs, naming the parameter and the field.
-    await assert.rejects(insert.run(client, { ...PLACE, id: 4, spot: "(1,2)" }), /insert_place\.sql: Parameter "spot" is a point, \{ x: number; y: number \}; got "\(1,2\)"\.$/);
-    await assert.rejects(insert.run(client, { ...PLACE, id: 4, home: { ...PLACE.home, zipp: 1 } }), /Parameter "home" is public\.address, which has no field "zipp"/);
-    await assert.rejects(rows.run(client, { places: [{ id: 4, home: null, spot: { x: 1 }, boxes: null }] }), /a point, \{ x: number; y: number \}; got an object/);
+    await assert.rejects(async () => on(client).run(insert, { ...PLACE, id: 4, spot: "(1,2)" }), /insert_place\.sql: Parameter "spot" is a point, \{ x: number; y: number \}; got "\(1,2\)"\.$/);
+    await assert.rejects(async () => on(client).run(insert, { ...PLACE, id: 4, home: { ...PLACE.home, zipp: 1 } }), /Parameter "home" is public\.address, which has no field "zipp"/);
+    await assert.rejects(async () => on(client).run(rows, { places: [{ id: 4, home: null, spot: { x: 1 }, boxes: null }] }), /a point, \{ x: number; y: number \}; got an object/);
     // A required address can have a missing zip, or even all its fields null.
     const required = await built(root, "required", "select id, home from :places::rows(id int not null, home address not null) order by id");
     const places = [{ id: 1, home: PLACE.homes[0] }, { id: 2, home: { street: null, zip: null, tags: null, at: null, spot: null } }];
-    assert.deepEqual(await required.run(client, { places }), places);
+    assert.deepEqual(await on(client).run(required, { places }), places);
     const single = await built(root, "single", "insert into places (id, home) select 4, home from :place::row(home address not null)");
-    await single.run(sql, { place: { home: PLACE.homes[0] } });
-    assert.deepEqual((await select.run(client, { id: 4 })).home, PLACE.homes[0]);
+    await on(sql).run(single, { place: { home: PLACE.homes[0] } });
+    assert.deepEqual((await on(client).run(select, { id: 4 })).home, PLACE.homes[0]);
     // A range, by its bounds; a discrete range comes back in Postgres's canonical form, [) on both.
     const period = await built(root, "insert_period", "insert into periods values (:id, :seats, :at, :price, :days, :many, :spans)");
     const getPeriod = await built(root, "get_period", "select * from periods where id = :id");
-    await period.run(client, PERIOD);
-    assert.deepEqual(await getPeriod.run(client, { id: 1 }), PERIOD);
-    assert.deepEqual(await getPeriod.run(sql, { id: 1 }), PERIOD);
-    await period.run(sql, { ...PERIOD, id: 2, seats: { lower: 1, upper: 5, bounds: "(]" } });
-    assert.deepEqual((await getPeriod.run(client, { id: 2 })).seats, { lower: 2, upper: 6, bounds: "[)" });
-    await period.run(client, { ...PERIOD, id: 3, seats: { lower: 1, upper: 5 } });
-    assert.deepEqual((await getPeriod.run(client, { id: 3 })).seats, { lower: 1, upper: 5, bounds: "[)" });
-    await assert.rejects(period.run(client, { ...PERIOD, id: 4, seats: "[1,5)" }), /Parameter "seats" is int4range, \{ empty: true \} or \{ lower, upper, bounds \}/);
+    await on(client).run(period, PERIOD);
+    assert.deepEqual(await on(client).run(getPeriod, { id: 1 }), PERIOD);
+    assert.deepEqual(await on(sql).run(getPeriod, { id: 1 }), PERIOD);
+    await on(sql).run(period, { ...PERIOD, id: 2, seats: { lower: 1, upper: 5, bounds: "(]" } });
+    assert.deepEqual((await on(client).run(getPeriod, { id: 2 })).seats, { lower: 2, upper: 6, bounds: "[)" });
+    await on(client).run(period, { ...PERIOD, id: 3, seats: { lower: 1, upper: 5 } });
+    assert.deepEqual((await on(client).run(getPeriod, { id: 3 })).seats, { lower: 1, upper: 5, bounds: "[)" });
+    await assert.rejects(async () => on(client).run(period, { ...PERIOD, id: 4, seats: "[1,5)" }), /Parameter "seats" is int4range, \{ empty: true \} or \{ lower, upper, bounds \}/);
   } finally {
     await client.end();
     await sql.end();
@@ -125,18 +125,18 @@ test("js.codecs reach a row value's fields and a range's bounds, read and bound"
     const insert = await built(root, "insert_place", "insert into places (id, home, homes) values (:id, :home, :homes)");
     const select = await built(root, "get_place", "select home, homes from places where id = :id");
     const at = Temporal.Instant.from("2026-10-20T08:00:00.5Z");
-    await insert.run(client, { id: 1, home: { ...PLACE.home, at }, homes: [{ ...PLACE.homes[0], at }] });
-    const row = await select.run(client, { id: 1 });
+    await on(client).run(insert, { id: 1, home: { ...PLACE.home, at }, homes: [{ ...PLACE.homes[0], at }] });
+    const row = await on(client).run(select, { id: 1 });
     assert.ok(row.home.at instanceof Temporal.Instant);
     assert.ok(at.equals(row.home.at));
     assert.ok(at.equals(row.homes[0].at));
     // A range's bounds too.
     const period = await built(root, "insert_period", "insert into periods (id, at) values (:id, :at)");
     const getPeriod = await built(root, "get_period", "select at from periods where id = :id");
-    await period.run(client, { id: 1, at: { lower: at, bounds: "[)" } });
-    assert.ok(at.equals((await getPeriod.run(client, { id: 1 })).at.lower));
+    await on(client).run(period, { id: 1, at: { lower: at, bounds: "[)" } });
+    assert.ok(at.equals((await on(client).run(getPeriod, { id: 1 })).at.lower));
     // The codec's type alone: the default's text is refused.
-    await assert.rejects(insert.run(client, { id: 2, home: { ...PLACE.home }, homes: null }), /Parameter "home" takes a Temporal.Instant/);
+    await assert.rejects(async () => on(client).run(insert, { id: 2, home: { ...PLACE.home }, homes: null }), /Parameter "home" takes a Temporal.Instant/);
   } finally {
     await client.end();
     for (const session of Session.opened()) await session.close();
@@ -154,19 +154,20 @@ test("a MySQL SET is a Set of its members on mysql2 and mariadb, and a parameter
     const insert = await built(root, "insert_tagged", "insert into tagged (id, tags) values (:id, :tags)");
     const select = await built(root, "get_tagged", "select id, tags from tagged where tags = :tags");
     // MySQL keeps each member once, in the order the column declares them.
-    await insert.run(mysql2, { id: 1, tags: new Set(["c", "a"]) });
-    await insert.run(mariadb, { id: 2, tags: new Set() });
+    await on(mysql2).run(insert, { id: 1, tags: new Set(["c", "a"]) });
+    await on(mariadb).run(insert, { id: 2, tags: new Set() });
     for (const client of [mysql2, mariadb]) {
-      assert.deepEqual(await select.run(client, { tags: new Set(["a", "c"]) }), [{ id: 1, tags: new Set(["a", "c"]) }]);
+      assert.deepEqual(await on(client).run(select, { tags: new Set(["a", "c"]) }), [{ id: 1, tags: new Set(["a", "c"]) }]);
       // MySQL compares a SET with the text as it is written, so a parameter is written in the column's order.
-      assert.deepEqual(await select.run(client, { tags: new Set(["c", "a"]) }), [{ id: 1, tags: new Set(["a", "c"]) }]);
-      assert.deepEqual(await select.run(client, { tags: new Set() }), [{ id: 2, tags: new Set() }]);
+      assert.deepEqual(await on(client).run(select, { tags: new Set(["c", "a"]) }), [{ id: 1, tags: new Set(["a", "c"]) }]);
+      assert.deepEqual(await on(client).run(select, { tags: new Set() }), [{ id: 2, tags: new Set() }]);
       // An array is refused before the statement runs: a comparison would match no row, and an insert store none.
       const array = /Parameter "tags" is a SET, which takes a Set of its members, as `\.run\(\)` returns one; got an array/;
-      await assert.rejects(select.run(client, { tags: ["a", "c"] }), array);
-      await assert.rejects(insert.run(client, { id: 3, tags: ["a"] }), array);
+      await assert.rejects(async () => on(client).run(insert, { id: 3, tags: NaN }), /Parameter "tags" is NaN, which MySQL holds no value for/);
+      await assert.rejects(async () => on(client).run(select, { tags: ["a", "c"] }), array);
+      await assert.rejects(async () => on(client).run(insert, { id: 3, tags: ["a"] }), array);
     }
-    assert.deepEqual(await select.run(mysql2, { tags: new Set(["a"]) }), []);
+    assert.deepEqual(await on(mysql2).run(select, { tags: new Set(["a"]) }), []);
   } finally {
     await mysql2.end();
     await mariadb.end();
@@ -182,8 +183,8 @@ test("under js.codecs.set: Array, a SET parameter takes an array of its members"
   try {
     const insert = await built(root, "insert_tagged", "insert into tagged (id, tags) values (:id, :tags)");
     const select = await built(root, "get_tagged", "select id, tags from tagged where tags = :tags");
-    await insert.run(mysql2, { id: 1, tags: ["c", "a"] });
-    assert.deepEqual(await select.run(mysql2, { tags: ["c", "a"] }), [{ id: 1, tags: ["a", "c"] }]);
+    await on(mysql2).run(insert, { id: 1, tags: ["c", "a"] });
+    assert.deepEqual(await on(mysql2).run(select, { tags: ["c", "a"] }), [{ id: 1, tags: ["a", "c"] }]);
   } finally {
     await mysql2.end();
     for (const session of Session.opened()) await session.close();
@@ -213,9 +214,9 @@ test("a row value of no type the catalog has, and a built-in catalog table's row
     for (const db of [client, pool, postgres, promised, lite]) {
       // Twice: PGlite names a statement's oids from its earlier runs.
       for (let run = 0; run < 2; run++) {
-        assert.deepEqual(await each.run(db), rows.map((s) => ({ s, note: "plain" })));
-        assert.deepEqual(await all.run(db), { many: rows });
-        assert.equal(((await catalog.run(db)) as any)[0].t.typname, "int4");
+        assert.deepEqual(await on(db).run(each), rows.map((s) => ({ s, note: "plain" })));
+        assert.deepEqual(await on(db).run(all), { many: rows });
+        assert.equal(((await on(db).run(catalog)) as any)[0].t.typname, "int4");
       }
     }
   } finally {
@@ -239,9 +240,9 @@ test("a MySQL ENUM column is the union of its labels, and the '' MySQL stores fo
     const select = await built(root, "get_mood", "select mood from moods where id = :id");
     const cleared = await built(root, "get_cleared", "select nullif(mood, '') as mood from moods where id = :id");
     for (const client of [mysql2, mariadb]) {
-      assert.deepEqual(await select.run(client, { id: 1 }), { mood: "sad" });
-      await assert.rejects(select.run(client, { id: 2 }), /Column "mood" holds "", which is none of its ENUM's labels/);
-      assert.deepEqual(await cleared.run(client, { id: 2 }), { mood: null });
+      assert.deepEqual(await on(client).run(select, { id: 1 }), { mood: "sad" });
+      await assert.rejects(async () => on(client).run(select, { id: 2 }), /Column "mood" holds "", which is none of its ENUM's labels/);
+      assert.deepEqual(await on(client).run(cleared, { id: 2 }), { mood: null });
     }
   } finally {
     await mysql2.end();
@@ -278,14 +279,14 @@ test("an array of a subquery's whole rows is an array of objects, each field as 
     const nulled = await built(root, "rows_nulled", "select array(select c from (select 1 as one) x left join (select 1 as n where false) c on true) as elements");
     for (const db of [client, postgres, promised, lite]) {
       for (let run = 0; run < 2; run++) {
-        const columns = await flat.run(db);
-        assert.deepEqual(await rows.run(db), [{ id: 1, comments: columns }, { id: 2, comments: [] }]);
-        assert.deepEqual(await table.run(db), { replies: [{ id: 1, comment_id: 1, body: 'r "1", \\ x' }, { id: 2, comment_id: 1, body: "NULL" }] });
-        assert.deepEqual(await deep.run(db), [
+        const columns = await on(db).run(flat);
+        assert.deepEqual(await on(db).run(rows), [{ id: 1, comments: columns }, { id: 2, comments: [] }]);
+        assert.deepEqual(await on(db).run(table), { replies: [{ id: 1, comment_id: 1, body: 'r "1", \\ x' }, { id: 2, comment_id: 1, body: "NULL" }] });
+        assert.deepEqual(await on(db).run(deep), [
           { id: 1, comments: [{ id: 1, more: 9007199254740994n, replies: [{ id: 1, body: 'r "1", \\ x' }, { id: 2, body: "NULL" }] }, { id: 2, more: 1n, replies: [] }] },
           { id: 2, comments: [] },
         ]);
-        assert.deepEqual(await nulled.run(db), { elements: [null] });
+        assert.deepEqual(await on(db).run(nulled), { elements: [null] });
       }
     }
   } finally {

@@ -228,6 +228,19 @@ $ reylo migrate new drop_2026 --drop measurements.p2026
   ! Drops the partition measurements.p2026 and its rows
 ```
 
+### Failed migrations
+
+A migration that fails says whether MySQL undid it:
+
+```terminal
+$ reylo migrate deploy
+✗ The migration 20260101000000_change.sql failed and was rolled back
+  Duplicate entry '11' for key 't.n'
+  Nothing was recorded, so the next deploy runs it again.
+```
+
+MySQL can't undo everything, such as a row written to a MyISAM table. The message then says what to check before you deploy again.
+
 ### Interrupted deploys and executable comments
 
 MySQL commits DDL before the history row is written to `__reylo_migrations`. If a deploy drops mid-migration, the next deploy refuses instead of re-running it.
