@@ -91,12 +91,8 @@ export async function anyEngine(): Promise<Engine | MissingEngine> {
 /** The TypeScript module emitted by the native `reylo` binary (`engine/cli/src/ts_module.rs`). */
 export type EmittedModule = {
   code: string;
-  imports: string[];
+  /** The packages whose classes the module's codecs build values with, which it imports from the app's install. */
   libraries: string[];
-  pieces: string[];
-  checked: boolean;
-  coded: boolean;
-  typed: boolean;
 };
 
 /**
@@ -151,7 +147,7 @@ const COMPLETE: { readonly [O in Op]: (reply: Record<string, unknown>) => boolea
   config: (r) => (r.status === "config" && isObject(r.config)) || (r.status === "configError" && isObject(r.error)),
   envFiles: (r) => (r.status === "envFiles" && (r.env === null || Array.isArray(r.env))) || (r.status === "configError" && isObject(r.error)),
   connection: (r) => r.status === "connection" && typeof r.name === "string" && typeof r.shown === "string",
-  emit: (r) => r.status === "emitted" && typeof r.code === "string" && Array.isArray(r.imports) && Array.isArray(r.libraries) && Array.isArray(r.pieces),
+  emit: (r) => r.status === "emitted" && typeof r.code === "string" && Array.isArray(r.libraries),
   open: (r) => r.status === "opened" && typeof r.conn === "number" && typeof r.version === "string",
   run: (r) => r.status === "analysis" && isObject(r.analysis),
   query: (r) => r.status === "rows" && Array.isArray(r.rows),
@@ -301,8 +297,8 @@ export class Engine extends EngineCore {
   async emit(input: object, computeMarks = false): Promise<EmittedModule> {
     if (this.#core.ended) this.#core = new Channel(this.binary, this.dialect);
     const reply = await this.#core.ask({ op: "emit", input, ...(computeMarks ? { computeMarks: true } : {}) });
-    const emitted = answerTo("emit", reply);
-    return { code: emitted.code, imports: emitted.imports, libraries: emitted.libraries, pieces: emitted.pieces, checked: emitted.checked, coded: emitted.coded, typed: emitted.typed };
+    const { code, libraries } = answerTo("emit", reply);
+    return { code, libraries };
   }
 
   /** A request that needs no database, through this database's long-lived child: the rounds of an analysis whose needs this process answers, and the lexer for a caller that can wait. */

@@ -6,12 +6,13 @@ import { join } from "node:path";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
-import { defineQuery, mysqlErrors, postgresErrors, type MysqlClient, type MysqlCode, type MysqlNarrowing, type MysqlQueryError, type PostgresClient, type PostgresCondition, type PostgresNarrowing, type PostgresQueryError, type Query, type SqliteCode, type SqliteNarrowing, type SqliteQueryError } from "../src/index.ts";
+import { defineQuery, mysqlErrors, postgresErrors, type MysqlCode, type MysqlNarrowing, type MysqlQueryError, type PostgresCondition, type PostgresNarrowing, type PostgresQueryError, type Query, type SqliteCode, type SqliteNarrowing, type SqliteQueryError } from "../src/index.ts";
 import { readMysqlError, readPostgresError, readSqliteError } from "../src/query-error.ts";
 import { queryErrorType } from "../src/module-types.ts";
 import { MYSQL_CODES } from "../src/error-codes-mysql.ts";
 import type { Analysis, Dialect } from "../src/engine.ts";
 import { DRIVERS, MYSQL, ROOT, pgLive, mysqlLive, postgresDatabase, driver, handWritten, languageServer } from "./helpers.ts";
+import { on, onSync } from "./run.ts";
 import { pgPool } from "./stand-ins.ts";
 
 // `.try()` and the database's error it reads from each driver's own (src/query-error.ts). The
@@ -220,10 +221,10 @@ test("try resolves to the value or to the database's error, and rejects with eve
   const many = defineQuery<{ id: number }, { id: number }, "many", "postgres">({ dialect: "postgres", ...handWritten("select id from users where id = :id", "postgres"), cardinality: "many" });
   const one = defineQuery<{ id: number }, { id: number }, "one", "postgres">({ dialect: "postgres", ...handWritten("select id from users where id = :id", "postgres"), cardinality: "one", source: "get_user.sql" });
 
-  const ok = await many.try(answering([{ id: 1 }]), { id: 1 });
+  const ok = await on(answering([{ id: 1 }])).try(many, { id: 1 });
   assert.deepEqual(ok, { value: [{ id: 1 }] });
   assert.ok(!("error" in ok));
-  const failed = await many.try(failing(unique), { id: 1 });
+  const failed = await on(failing(unique)).try(many, { id: 1 });
   assert.ok(failed.error);
   assert.equal(failed.error.code, "23505");
   assert.ok(!("condition" in failed.error), "the condition name is postgresErrors[code], never on the error");
@@ -232,29 +233,29 @@ test("try resolves to the value or to the database's error, and rejects with eve
   assert.equal(failed.error.cause, unique);
   assert.ok(!("value" in failed));
   // A refused connection, and a row count the analysis got wrong, are not the database's.
-  await assert.rejects(many.try(failing(refused), { id: 1 }), (e) => e === refused);
-  await assert.rejects(one.try(answering([]), { id: 1 }), /^Error: get_user\.sql: Expected exactly one row, got 0$/);
+  await assert.rejects(async () => on(failing(refused)).try(many, { id: 1 }), (e) => e === refused);
+  await assert.rejects(async () => on(answering([])).try(one, { id: 1 }), /^Error: get_user\.sql: Expected exactly one row, got 0$/);
   // A value Reylo refuses rejects with Reylo's own error, and never reaches the client.
-  await assert.rejects(many.try(answering([]), 1 as never), /The parameters must be an object/);
+  await assert.rejects(async () => on(answering([])).try(many, 1 as never), /The parameters are one object, keyed by name/);
 });
 
-test("trySync returns the value or the database's error on a synchronous SQLite client, and throws every other error", () => {
+test("on a synchronous SQLite client try returns the value or the database's error on a synchronous SQLite client, and throws every other error", () => {
   const db = new DatabaseSync(":memory:");
   db.exec("create table users (id integer primary key, email text unique not null)");
   const insert = defineQuery<{ email: string | null }, never, "none", "sqlite">({ dialect: "sqlite", ...handWritten("insert into users (email) values (:email)", "sqlite"), cardinality: "none" });
   const get = defineQuery<{ id: number }, { id: number }, "one", "sqlite">({ dialect: "sqlite", ...handWritten("select id from users where id = :id", "sqlite"), cardinality: "one" });
   try {
-    assert.deepEqual(insert.trySync(db, { email: "a" }), { value: undefined });
-    const unique = insert.trySync(db, { email: "a" });
+    assert.deepEqual(onSync(db).try(insert, { email: "a" }), { value: undefined });
+    const unique = onSync(db).try(insert, { email: "a" });
     assert.ok(unique.error);
     assert.deepEqual(fields(unique.error), { message: "UNIQUE constraint failed: users.email", code: "SQLITE_CONSTRAINT_UNIQUE", errcode: 2067, table: "users", columns: ["email"], constraint: undefined });
-    assert.equal(insert.trySync(db, { email: null }).error?.code, "SQLITE_CONSTRAINT_NOTNULL");
-    assert.deepEqual(get.trySync(db, { id: 1 }), { value: { id: 1 } });
-    assert.throws(() => get.trySync(db, { id: 2 }), /^Error: Expected exactly one row, got 0$/);
+    assert.equal(onSync(db).try(insert, { email: null }).error?.code, "SQLITE_CONSTRAINT_NOTNULL");
+    assert.deepEqual(on(db).try(get, { id: 1 }), { value: { id: 1 } });
+    assert.throws(() => on(db).try(get, { id: 2 }), /^Error: Expected exactly one row, got 0$/);
     // A closed database is the driver's own error.
     db.close();
     const fresh = defineQuery<{}, { n: number }, "one", "sqlite">({ dialect: "sqlite", sql: "select 1 as n", params: [], cardinality: "one" });
-    assert.throws(() => fresh.trySync(db), /database is not open/);
+    assert.throws(() => on(db).try(fresh), /database is not open/);
   } finally {
     if (db.isOpen) db.close();
   }
@@ -288,7 +289,7 @@ test("Postgres: try reads each constraint, the syntax error's position and a fun
     ];
     for (const [statement, expected] of cases) {
       for (const [driver, db] of [["postgres.js", sql], ["pg", client]] as const) {
-        const result = await write(statement).try(db);
+        const result = await on(db).try(write(statement));
         assert.ok(result.error, `${driver}: ${statement}`);
         assert.equal(result.error.severity, "ERROR");
         assert.deepEqual(Object.fromEntries(Object.keys(expected).map((k) => [k, (result.error as unknown as Record<string, unknown>)[k]])), expected, `${driver}: ${statement}`);
@@ -300,7 +301,7 @@ test("Postgres: try reads each constraint, the syntax error's position and a fun
   }
 });
 
-test("Postgres: { savepoint: true } leaves the transaction usable after the error try returns or run throws, on every client that holds one, and refuses a pool", { skip: pgLive }, async () => {
+test("Postgres: a transaction inside the driver's own leaves that one usable after the error try returns or run throws, on every client that holds one", { skip: pgLive }, async () => {
   const own = await postgresDatabase("reylo_savepoint");
   const sql = own.sql;
   const pg = driver("pg");
@@ -319,13 +320,14 @@ test("Postgres: { savepoint: true } leaves the transaction usable after the erro
     const record = defineQuery<{ team: number; member: number }, never, "none", "postgres">({ dialect: "postgres", ...handWritten("insert into activity (team, member) values (:team, :member)", "postgres"), cardinality: "none" });
     const count = defineQuery<{}, number, "one", "postgres">({ dialect: "postgres", sql: "select count(*)::int as n from activity", params: [], cardinality: "one", value: true });
     // One invite: a duplicate member is an outcome the transaction carries on after.
-    const invite = async (tx: PostgresClient, team: number) => {
-      assert.deepEqual(await add.try(tx, { team, member: 1 }, { savepoint: true }), { value: undefined });
-      const again = await add.try(tx, { team, member: 1 }, { savepoint: true });
+    const invite = async (tx: any, team: number) => {
+      const db = on(tx);
+      assert.deepEqual(await db.transaction((inner) => inner.try(add, { team, member: 1 })), { value: undefined });
+      const again = await db.transaction((inner) => inner.try(add, { team, member: 1 }));
       assert.equal(again.error?.code, "23505");
       assert.equal(again.error?.constraint, "members_pkey");
-      await assert.rejects(add.run(tx, { team, member: 1 }, { savepoint: true }), (e: any) => (e.code ?? e.errno) === "23505" || e.cause?.code === "23505");
-      await record.run(tx, { team, member: 1 });
+      await assert.rejects(db.transaction((inner) => inner.run(add, { team, member: 1 })), (e) => readPostgresError(e)?.constraint === "members_pkey");
+      await db.run(record, { team, member: 1 });
     };
     const transactions: [string, () => Promise<unknown>][] = [
       ["pg", async () => {
@@ -334,56 +336,49 @@ test("Postgres: { savepoint: true } leaves the transaction usable after the erro
         await client.query("commit");
       }],
       // postgres.js rejects begin() with any statement that failed in the transaction, unless it failed in a savepoint().
-      ["postgres.js 4", () => sql.begin((tx: PostgresClient) => invite(tx, 2))],
-      ["postgres.js 3", () => postgres3.begin((tx: PostgresClient) => invite(tx, 3))],
-      ["postgres.js, in a savepoint of its own", () => sql.begin((tx: any) => tx.savepoint((sp: PostgresClient) => invite(sp, 4)))],
-      ["Drizzle over postgres.js", () => driver("drizzle-orm/postgres-js").drizzle({ client: sql }).transaction((tx: PostgresClient) => invite(tx, 5))],
-      ["Drizzle over pg", () => driver("drizzle-orm/node-postgres").drizzle({ client: pool }).transaction((tx: PostgresClient) => invite(tx, 6))],
-      ["Knex over pg", () => knex.transaction((trx: PostgresClient) => invite(trx, 7))],
+      ["postgres.js 4", () => sql.begin((tx: any) => invite(tx, 2))],
+      ["postgres.js 3", () => postgres3.begin((tx: any) => invite(tx, 3))],
+      ["postgres.js, in a savepoint of its own", () => sql.begin((tx: any) => tx.savepoint((sp: any) => invite(sp, 4)))],
+      ["Drizzle over postgres.js", () => driver("drizzle-orm/postgres-js").drizzle({ client: sql }).transaction((tx: any) => invite(tx, 5))],
+      ["Drizzle over pg", () => driver("drizzle-orm/node-postgres").drizzle({ client: pool }).transaction((tx: any) => invite(tx, 6))],
+      ["Knex over pg", () => knex.transaction((trx: any) => invite(trx, 7))],
     ];
     for (const [label, run] of transactions) {
       await run().catch((error) => assert.fail(`${label}: ${error.stack}`));
     }
-    assert.equal(await count.run(sql), transactions.length);
-    await lite.transaction((tx: PostgresClient) => invite(tx, 8));
-    assert.equal(await count.run(lite), 1);
-    // Calls started at once on one transaction take their savepoints in turn: a rollback undoes
-    // every statement since its savepoint, so one inside another's would undo that one's write.
+    assert.equal(await on(sql).run(count), transactions.length);
+    await lite.transaction((tx: any) => invite(tx, 8));
+    assert.equal(await on(lite).run(count), 1);
+    // Nested transactions started at once take turns: a rollback undoes every statement since its
+    // savepoint, so one inside another's would undo that one's write.
     const members = defineQuery<{ team: number }, number, "one", "postgres">({ dialect: "postgres", ...handWritten("select count(*)::int as n from members where team = :team", "postgres"), cardinality: "one", value: true });
-    const many = async (tx: PostgresClient, team: number) => {
-      await add.run(tx, { team, member: 1 });
-      const results = await Promise.all([1, 2, 3, 1, 4, 5].map((member) => add.try(tx, { team, member }, { savepoint: true })));
-      assert.deepEqual(results.map((r) => r.error?.code ?? "added"), ["23505", "added", "added", "23505", "added", "added"]);
+    const many = async (tx: any, team: number) => {
+      const db = on(tx);
+      await db.run(add, { team, member: 1 });
+      const results = await Promise.allSettled([1, 2, 3, 1, 4, 5].map((member) => db.transaction((inner) => inner.run(add, { team, member }))));
+      assert.deepEqual(results.map((r) => (r.status === "rejected" ? readPostgresError(r.reason)?.code : "added")), ["23505", "added", "added", "23505", "added", "added"]);
     };
     await client.query("begin");
     await many(client, 20);
     await client.query("commit");
-    await sql.begin((tx: PostgresClient) => many(tx, 21));
-    for (const team of [20, 21]) assert.equal(await members.run(sql, { team }), 5);
+    await sql.begin((tx: any) => many(tx, 21));
+    for (const team of [20, 21]) assert.equal(await on(sql).run(members, { team }), 5);
     // A call waiting for its turn stops waiting once its signal aborts, and sends nothing.
     const slow = defineQuery<{}, never, "none", "postgres">({ dialect: "postgres", sql: "select pg_sleep(0.6)", params: [], cardinality: "none" });
-    await client.query("begin");
+    const db = on(client);
     const started = Date.now();
-    const running = slow.try(client, {}, { savepoint: true });
-    await assert.rejects(add.try(client, { team: 30, member: 1 }, { savepoint: true, signal: AbortSignal.timeout(50) }), (e) => e instanceof Error && e.name === "TimeoutError");
-    assert.ok(Date.now() - started < 400, "rejected while the call ahead still ran");
-    assert.deepEqual(await running, { value: undefined });
-    await client.query("commit");
-    assert.equal(await members.run(sql, { team: 30 }), 0);
-    // A savepoint the transaction can't take, as one an earlier error aborted, is never the statement's error.
-    for (const [label, begin] of [["pg", (f: (tx: PostgresClient) => Promise<void>) => client.query("begin").then(() => f(client)).finally(() => client.query("rollback"))], ["postgres.js", (f: (tx: PostgresClient) => Promise<void>) => sql.begin(f).catch(() => {})]] as const) {
-      await begin(async (tx) => {
-        assert.ok((await add.try(tx, { team: 1, member: 1 })).error);
-        await assert.rejects(add.try(tx, { team: 1, member: 2 }, { savepoint: true }), { name: "SavepointError", message: /^The savepoint before the statement failed: current transaction is aborted/ }, label);
-      });
-    }
-    // Outside a transaction there is no savepoint to take: a pool runs each statement on its own.
-    for (const [label, db] of [["pg's Pool", pool], ["postgres.js's sql", sql], ["a Knex instance", knex], ["a pg Client outside a transaction", client]] as const) {
-      for (const method of ["try", "run"] as const) {
-        await assert.rejects((add[method] as Function)(db, { team: 9, member: 1 }, { savepoint: true }), { name: "SavepointError", message: /needs a transaction/ }, `${label}: ${method}`);
-      }
-    }
-    assert.equal(await count.run(sql), transactions.length);
+    const running = db.transaction((tx) => tx.run(slow));
+    await assert.rejects(db.run(add, { team: 30, member: 1 }, { signal: AbortSignal.timeout(50) }), (e) => e instanceof Error && e.name === "TimeoutError");
+    assert.ok(Date.now() - started < 400, "rejected while the transaction ahead still ran");
+    await running;
+    assert.equal(await on(sql).run(members, { team: 30 }), 0);
+    // A transaction an earlier error aborted takes none inside it, and the call says why.
+    await client.query("begin");
+    await assert.rejects(db.run(add, { team: 1, member: 1 }), (e) => readPostgresError(e)?.code === "23505");
+    await assert.rejects(db.transaction((tx) => tx.try(add, { team: 1, member: 2 })), /current transaction is aborted/);
+    await assert.rejects(db.try(add, { team: 1, member: 2 }).then(({ error }) => { if (error) throw error; }), /current transaction is aborted/);
+    await client.query("rollback");
+    assert.equal(await on(sql).run(count), transactions.length);
   } finally {
     await client.end();
     await pool.end();
@@ -394,37 +389,22 @@ test("Postgres: { savepoint: true } leaves the transaction usable after the erro
   }
 });
 
-test("the option savepoint is Postgres's alone, takes a boolean, is refused among the parameters, and a failed rollback to it is the call's error", async () => {
-  const pg = defineQuery<{}, never, "none", "postgres">({ dialect: "postgres", sql: "select 1", params: [], cardinality: "none" });
-  const my = defineQuery<{}, never, "none", "mysql">({ dialect: "mysql", sql: "select 1", params: [], cardinality: "none" });
-  const lite = defineQuery<{}, never, "none", "sqlite">({ dialect: "sqlite", sql: "select 1", params: [], cardinality: "none" });
-  const never = pgPool(async () => assert.fail("nothing is sent"));
-  // @ts-expect-error Postgres's alone.
-  await assert.rejects(my.try({} as MysqlClient, {}, { savepoint: true }), /The option savepoint is Postgres's alone, and this is a mysql statement\./);
-  // @ts-expect-error SQLite too.
-  await assert.rejects(lite.run(new DatabaseSync(":memory:"), {}, { savepoint: true }), /The option savepoint is Postgres's alone/);
-  // Options kept in a variable carry no savepoint to another database's query either.
-  const options = { signal: new AbortController().signal, savepoint: true } as const;
-  // @ts-expect-error Postgres's alone.
-  await assert.rejects(my.run({} as MysqlClient, {}, options), /Postgres's alone/);
-  // @ts-expect-error A boolean.
-  await assert.rejects(pg.try(never, {}, { savepoint: "yes" }), /The option savepoint takes a boolean; got string\./);
-  await assert.rejects(pg.run(never, {}, { other: true } as never), /The options after the parameters take signal and savepoint; got "other"\./);
-  // An option among the parameters of a statement that takes none of its name is refused, never run without its savepoint.
-  await assert.rejects(pg.try(never, { savepoint: true } as never), /The statement takes no parameter named savepoint: pass it in the options after the parameters, as \.run\(db, \{\}, \{ savepoint: true \}\)\./);
-  // Postgres never ends a transaction on an error, so a rollback to the savepoint that fails is the call's error, with the statement's as its cause.
+test("a nested transaction whose rollback fails is a TransactionError, with the statement's error as its cause", async () => {
+  const add = defineQuery<{}, never, "none", "postgres">({ dialect: "postgres", sql: "select 1", params: [], cardinality: "none" });
   const sent: string[] = [];
   const check = Object.assign(new Error('new row for relation "m" violates check constraint "m_a_check"'), { severity: "ERROR", code: "23514", constraint: "m_a_check" });
-  const failing = pgPool(async (text: string) => {
-    sent.push(text.split(" ")[0]!);
-    if (text.startsWith("savepoint")) return { rows: [] };
-    if (text.startsWith("rollback")) throw new Error("Connection terminated");
-    throw check;
-  });
-  await assert.rejects(pg.try(failing, {}, { savepoint: true }), (e: any) => e.name === "SavepointError" && /The statement failed, and cleaning up its savepoint failed too: Connection terminated/.test(e.message) && e.cause === check);
+  const failing = {
+    getTypeParser: () => String,
+    query: async (q: string | { text: string }) => {
+      const text = typeof q === "string" ? q : q.text;
+      sent.push(text.split(" ")[0]!);
+      if (text.startsWith("savepoint")) return { rows: [] };
+      if (text.startsWith("rollback")) throw new Error("Connection terminated");
+      throw check;
+    },
+  };
+  await assert.rejects(async () => on(failing).transaction((tx) => tx.run(add)), (e: any) => e.name === "TransactionError" && /This nested transaction failed, and undoing it failed too, so the one around it is over: Connection terminated/.test(e.message) && e.cause === check);
   assert.deepEqual(sent, ["savepoint", "select", "rollback"]);
-  // The function .bindClient() returns takes none.
-  await assert.rejects((pg.bindClient(never) as (...a: unknown[]) => Promise<unknown>)({}, { savepoint: true }), /takes the parameters alone/);
 });
 
 test("MySQL: try reads each constraint and a signal's own number, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
@@ -459,7 +439,7 @@ test("MySQL: try reads each constraint and a signal's own number, on mysql2 and 
     ];
     for (const [statement, expected] of cases) {
       for (const [driver, client] of [["mysql2", db], ["mariadb", maria]] as const) {
-        const result = await write(statement).try(client);
+        const result = await on(client).try(write(statement));
         assert.ok(result.error, `${driver}: ${statement}`);
         const { code, ...fields } = expected;
         assert.deepEqual(Object.fromEntries(Object.keys(fields).map((k) => [k, (result.error as unknown as Record<string, unknown>)[k]])), fields, `${driver}: ${statement}`);
@@ -500,7 +480,8 @@ test("a hover names each dialect's error type, as the module's QueryError or the
   }
   const main = [
     ...modules.map(([name]) => `import ${name} from "./${name}.sql";`),
-    ...modules.map(([name]) => `export const ${name}_error = (await ${name}.try(null!, { id: 1 })).error;`),
+    ...["pg", "mysql2", "node-sqlite"].map((name, i) => `import { reylo as reylo${i} } from "reylo/${name}";\nconst db${i} = reylo${i}(null!);`),
+    ...modules.map(([name, dialect]) => `export const ${name}_error = (await db${["postgres", "mysql", "sqlite"].indexOf(dialect)}.try(${name}, { id: 1 })).error;`),
     // Every code but the one the narrowing lists.
     `export const pg_other = pg_insert_error?.code === "23505" ? undefined : pg_insert_error;`,
     `export const lite_other = lite_insert_error?.code === "SQLITE_CONSTRAINT_UNIQUE" ? undefined : lite_insert_error;`,
@@ -544,8 +525,8 @@ test("a hover names each dialect's error type, as the module's QueryError or the
 });
 
 // The types alone: never run, checked by the type check.
-export async function types(pg: Query<{}, { id: number }, "one", "postgres">, my: Query<{}, never, "none", "mysql">, lite: Query<{}, never, "none", "sqlite">, pgDb: PostgresClient, myDb: MysqlClient, liteDb: DatabaseSync) {
-  const a = await pg.try(pgDb);
+export async function types(pg: Query<{}, { id: number }, "one", "postgres">, my: Query<{}, never, "none", "mysql">, lite: Query<{}, never, "none", "sqlite">, pgDb: any, myDb: any, liteDb: DatabaseSync) {
+  const a = await on(pgDb).try(pg);
   if (a.error) {
     a.value satisfies undefined;
     postgresErrors[a.error.code] satisfies PostgresCondition | undefined;
@@ -558,7 +539,7 @@ export async function types(pg: Query<{}, { id: number }, "one", "postgres">, my
   // Either field can be read first.
   const id: number | undefined = a.value?.id;
   void id;
-  const b = await my.try(myDb);
+  const b = await on(myDb).try(my);
   if (b.error) {
     mysqlErrors[b.error.errno] satisfies MysqlCode | undefined;
     b.error.errno satisfies number;
@@ -606,7 +587,7 @@ export async function types(pg: Query<{}, { id: number }, "one", "postgres">, my
   narrowed satisfies PostgresQueryError;
   myNarrowed satisfies MysqlQueryError;
   liteNarrowed satisfies SqliteQueryError;
-  const c = lite.trySync(liteDb);
+  const c = onSync(liteDb).try(lite);
   if (c.error) {
     c.error.code satisfies SqliteCode | undefined;
     // @ts-expect-error: no such result code

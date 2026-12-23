@@ -1,7 +1,9 @@
-// Control for the type check's "wrongly accepted" cases: at run time, a client of one database
-// passed to another dialect's query sends that dialect's placeholders to the wrong server.
-// Run with ./setup.sh done: node probes/cross-dialect.ts
+// A query of one database on another's client: the adapter refuses it before the driver is called,
+// and an adapter refuses another driver's client. Run with ./setup.sh done: node probes/cross-dialect.ts
 import { createRequire } from "node:module";
+import { reylo as onMariadb } from "../../../src/adapters/mariadb.ts";
+import { reylo as onPg } from "../../../src/adapters/pg.ts";
+import { reylo as onPostgres } from "../../../src/adapters/postgres.ts";
 import { defineQuery } from "../../../src/index.ts";
 import { handWritten } from "../lib/hand-written.ts";
 
@@ -15,10 +17,12 @@ const sqQ = defineQuery<any, any, "one", "sqlite">({ dialect: "sqlite", ...handW
 const pool = mariadb.createPool({ host: "127.0.0.1", port: 33406, user: "root", password: "porg", database: "driver_matrix", allowPublicKeyRetrieval: true });
 const sql = postgres(process.env.DM_PG_URL ?? "postgres://localhost:5432/postgres", { max: 1 });
 for (const [label, p] of [
-  ["mariadb Pool on a postgres query", () => pgQ.run(pool, { id: 1 })],
-  ["mariadb Pool on a sqlite query", () => sqQ.run(pool, { id: 1 })],
-  ["postgres.js sql on a mysql query", () => myQ.run(sql, { id: 1 })],
-  ["postgres.js sql on a sqlite query", () => sqQ.run(sql, { id: 1 })],
+  ["mariadb Pool on a postgres query", () => onMariadb(pool).run(pgQ as never, { id: 1 } as never)],
+  ["mariadb Pool on a sqlite query", () => onMariadb(pool).run(sqQ as never, { id: 1 } as never)],
+  ["postgres.js sql on a mysql query", () => onPostgres(sql).run(myQ as never, { id: 1 } as never)],
+  ["postgres.js sql on a sqlite query", () => onPostgres(sql).run(sqQ as never, { id: 1 } as never)],
+  ["postgres.js sql passed to reylo/pg", async () => onPg(sql as never).run(pgQ, { id: 1 })],
+  ["mariadb Pool on a mysql query, which runs", () => onMariadb(pool).run(myQ, { id: 1 })],
 ] as const) {
   try {
     console.log(label, "->", JSON.stringify(await p()));

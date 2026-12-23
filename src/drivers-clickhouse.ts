@@ -32,13 +32,14 @@
 // error (300 as a `UInt8` is 44), so each is held to its range first, and so is every other value
 // the server would change and say nothing: a decimal's digits, a float past a `Float32`, a date
 // that is none of the calendar's, a string that is no text.
-import { civilFromDays, DecodeError, describe, isoYear, ParameterError, type Columns, type Kind } from "./values.ts";
 import { canonical, decimalOf, integerOf, kept, parseType, plain, typeName, type Named } from "./clickhouse-types.ts";
+import type { AbortSignal, AnyClient } from "./definition.ts";
 import { rowOf } from "./row.ts";
-import { readClickhouseError } from "./query-error.ts";
-import { takeSignal, whileRunning, type AbortSignal, type AnyClient as Client, type Bound, type Marks, type QueryModule, type Runtime } from "./execute.ts";
+import { columnNames, oneValue, rowBy, rowsOf, sent, take, type Bound, type Driver, type Statement } from "./statement.ts";
+import { whileRunning } from "./cancel.ts";
+import { civilFromDays, DecodeError, describe, isoYear, ParameterError } from "./values.ts";
 
-type AnyClient = Record<string, any>;
+type Q = Statement<"clickhouse">;
 
 /** The format a statement's result is asked for in. */
 const FORMAT = "RowBinaryWithNamesAndTypes";
@@ -488,57 +489,39 @@ async function bytesOf(stream: unknown): Promise<{ bytes: Uint8Array; error?: un
 }
 
 /** Why a result's columns are not the ones the type check read, as an error that says what to do. */
-function changed(query: QueryModule<"clickhouse">, what: string): Error {
-  return new Error(
-    `${query.source ?? "The statement"} returned ${what}. The table changed after the type check, or the session that runs the statement has a setting the type check's session lacks, as join_use_nulls, or a parameter's value picks a type the values the type check tried do not, as a tuple element's number can: build it again against this database, put such a setting in the statement's SETTINGS clause, and write such a value in the statement.`,
+const changed = (q: Q, what: string) =>
+  new Error(
+    `${q.source ?? "The statement"} returned ${what}. The table changed after the type check, or the session that runs the statement has a setting the type check's session lacks, as join_use_nulls, or a parameter's value picks a type the values the type check tried do not, as a tuple element's number can: build it again against this database, put such a setting in the statement's SETTINGS clause, and write such a value in the statement.`,
   );
-}
 
-/** The rows of a result in `RowBinaryWithNamesAndTypes`, each an object of its columns. */
-function rowsOf(bytes: Uint8Array, query: QueryModule<"clickhouse">): unknown[] {
+/** The rows of a result in `RowBinaryWithNamesAndTypes`. */
+export function readRows(bytes: Uint8Array, q: Q): unknown[] {
   if (bytes.length === 0) return [];
   const r = new Reader(bytes);
   const width = r.varint();
   const names: string[] = [];
   for (let i = 0; i < width; i++) names.push(r.text(r.varint(), `name for column ${i + 1}`));
-  const types: string[] = [];
-  for (let i = 0; i < width; i++) types.push(r.text(r.varint(), `type for the column "${names[i]}"`));
-  const parsed = types.map((type, i) => {
-    const read = parseType(type);
+  const mine = columnNames(q), count = q.columns?.length;
+  if (count !== undefined && count !== width) throw changed(q, `${width} column${width === 1 ? "" : "s"} where the type check read ${count}`);
+  const reads: Read[] = [];
+  for (let i = 0; i < width; i++) {
+    const name = names[i]!, type = r.text(r.varint(), `type for the column "${name}"`), came = parseType(type);
     // A session with output_format_binary_encode_types_in_binary_format writes each type as bytes, and no name.
-    if (read === undefined) throw new DecodeError(`Column "${names[i]}" has the type ${JSON.stringify(type)}, whose name Reylo cannot read. Where the session's setting output_format_binary_encode_types_in_binary_format is 1, a type comes as bytes and no name: leave it at 0.`);
-    return read;
-  });
-  const columns: Columns | undefined = query.columns;
-  // What gives each column's values the representation of the type the check read, where it differs.
-  const as: (((v: unknown) => unknown) | undefined)[] = [];
-  if (columns !== undefined) {
-    if (columns.length !== width) throw changed(query, `${width} column${width === 1 ? "" : "s"} where the type check read ${columns.length}`);
-    columns.forEach(([name, , described], i) => {
-      // The one column of a statement that returns a value has no name the value goes by, and
-      // ClickHouse's name for an expression holds each constant in it, a parameter's value too.
-      if (name !== names[i] && !query.value) throw changed(query, `the column "${names[i]}" where the type check read "${name}"`);
-      if (described === undefined) return;
-      // A type the check's keeps, as ClickHouse gives where it folds in a value it knows as the
-      // statement runs: a CASE one value settles comes back as its branch's type.
-      const read = parseType(described);
-      if (read === undefined ? canonical(described) !== canonical(types[i]!) : !kept(parsed[i]!, read)) throw changed(query, `the column "${name}" as ${types[i]} where the type check read ${described}`);
-      if (read !== undefined) as[i] = into(parsed[i]!, read);
-    });
+    if (came === undefined) throw new DecodeError(`Column "${name}" has the type ${JSON.stringify(type)}, whose name Reylo cannot read. Where the session's setting output_format_binary_encode_types_in_binary_format is 1, a type comes as bytes and no name: leave it at 0.`);
+    const read = readerOf(came, name), described = q.columns?.[i];
+    // The one column of a statement that returns a value has no name the value goes by, and
+    // ClickHouse's name for an expression holds each constant in it, a parameter's value too.
+    if (count !== undefined && !oneValue(q) && mine[i] !== undefined && mine[i] !== name) throw changed(q, `the column "${name}" where the type check read "${mine[i]}"`);
+    // A type the check's keeps, as ClickHouse gives where it folds in a value it knows as the
+    // statement runs: a CASE one value settles comes back as its branch's type.
+    const wanted = described === undefined ? undefined : parseType(described);
+    if (described !== undefined && (wanted === undefined ? canonical(described) !== canonical(type) : !kept(came, wanted))) throw changed(q, `the column "${name}" as ${type} where the type check read ${described}`);
+    const to = wanted && into(came, wanted);
+    reads.push(to ? (from) => to(read(from)) : read);
   }
-  const reads = parsed.map((type, i) => {
-    const read = readerOf(type, names[i]!);
-    const to = as[i];
-    return to === undefined ? read : (r: Reader) => to(read(r));
-  });
-  const build = query.row ?? rowOf(names);
-  const rows: unknown[] = [];
-  while (r.at < bytes.length) {
-    const values = new Array<unknown>(width);
-    for (let i = 0; i < width; i++) values[i] = reads[i]!(r);
-    rows.push(build(values));
-  }
-  return rows;
+  const rows: unknown[][] = [];
+  while (r.at < bytes.length) rows.push(reads.map((read) => read(r)));
+  return rowsOf(q, rows, undefined, false, undefined, q.row ? undefined : { row: rowBy(q, names) });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -746,54 +729,22 @@ function valueText(type: Named, v: unknown, name: string, path = ""): string {
   }
 }
 
-/**
- * The type each parameter of a statement declares, by name, read at its placeholders' places in the
- * text Reylo sends: the marks a build step writes, each the placeholder whole, `{name:Type}`
- * (src/loader.ts, `marksOf`). The run time reads no SQL of its own, and a query's types are read once.
- */
-const declared = new WeakMap<QueryModule, ReadonlyMap<string, Named>>();
-
-function typesOf(query: QueryModule, text: string, marks: Marks): ReadonlyMap<string, Named> {
-  let types = declared.get(query);
-  if (types === undefined) {
-    const found = new Map<string, Named>();
-    for (const [start, end] of marks) {
-      const written = text.slice(start, end);
-      const colon = written.indexOf(":");
-      const type = written.startsWith("{") && written.endsWith("}") && colon !== -1 ? parseType(written.slice(colon + 1, -1)) : undefined;
-      if (type === undefined) continue;
-      const name = written.slice(1, colon).trim();
-      const other = found.get(name);
-      // One value goes for a name, as the text of one type: under two, the server would change it for the other and say nothing.
-      if (other !== undefined && typeName(other) !== typeName(type)) throw new ParameterError(`Parameter "${name}" is declared as ${typeName(other)} and as ${typeName(type)} in the statement: a ClickHouse parameter has one type.`);
-      found.set(name, type);
-    }
-    declared.set(query, (types = found));
-  }
-  return types;
-}
-
 // ---------------------------------------------------------------------------------------------
 // Running a statement
 // ---------------------------------------------------------------------------------------------
-
-/** `@clickhouse/client`'s and `@clickhouse/client-web`'s client: exec() hands back the response's bytes. */
-function isClient(c: AnyClient): boolean {
-  return typeof c.exec === "function" && typeof c.query === "function" && typeof c.insert === "function" && typeof c.command === "function";
-}
 
 /**
  * The error of a request the server refused for its size, with the parameter that made it so: a
  * parameter goes as a field of the request, and the server takes 128 KiB of one unless its
  * `http_max_field_value_size` says otherwise. The server's own text names neither.
  */
-function tooLong(error: unknown, names: readonly string[], settings: Readonly<Record<string, string>>): Error | undefined {
+function tooLong(error: unknown, settings: Readonly<Record<string, string>>): Error | undefined {
   const message = error instanceof Error ? error.message : "";
   if (!/Field value too long|URI (?:invalid or )?too long/i.test(message)) return undefined;
   let longest: { name: string; bytes: number } | undefined;
-  for (const name of names) {
-    const bytes = utf8Bytes(settings[`param_${name}`] ?? "").length;
-    if (longest === undefined || bytes > longest.bytes) longest = { name, bytes };
+  for (const [setting, text] of Object.entries(settings)) {
+    const bytes = utf8Bytes(text).length;
+    if (setting.startsWith("param_") && (longest === undefined || bytes > longest.bytes)) longest = { name: setting.slice(6), bytes };
   }
   if (longest === undefined) return undefined;
   const code = /Code: (\d+)/.exec(message)?.[1];
@@ -803,110 +754,89 @@ function tooLong(error: unknown, names: readonly string[], settings: Readonly<Re
   return Object.assign(new Error(`${own}: ${why}. Send fewer values at a time.`, { cause: error }), code === undefined ? {} : { code });
 }
 
-/**
- * Each parameter of a bound statement as the text of its type, in binding order, which is how
- * `.run()` sends one: refused where the type cannot hold the value, since the server would change
- * it and say nothing.
- */
-function texts(query: QueryModule<"clickhouse">, { text, values, names, marks }: Bound): string[] {
-  if (marks === undefined && names.length > 0) throw new TypeError("Reylo cannot bind this ClickHouse statement's parameters: each goes as its declared type's text, which Reylo reads at its placeholder, and a query defined by hand needs `marks` there, the place of each placeholder in its text, which a build step writes.");
-  const types = typesOf(query, text, marks ?? []);
-  return names.map((name, i) => {
-    const type = types.get(name);
-    if (type === undefined) throw new ParameterError(`Parameter "${name}" has no type in the statement: a ClickHouse parameter is written with one, as {${name}:UInt64}.`);
-    return valueText(type, values[i], name);
-  });
-}
-
-/** A ClickHouse statement's rows on an `@clickhouse/client` client, or undefined on any other client. */
-/** What a ClickHouse statement's cancel holds: Reylo's own controller of the request, whose abort the client takes until the response's headers arrive, and the response's stream once they have. */
-type Cancel = { readonly controller: { readonly signal: unknown; abort(): void }; stream?: unknown };
+/** The types a statement's parameters and columns were read as, parsed once. */
+const parsed = /* @__PURE__ */ new Map<string, Named | undefined>();
+const typed = (text: string): Named | undefined => (parsed.has(text) || parsed.set(text, parseType(text)), parsed.get(text));
 
 /**
- * A statement's rows on a ClickHouse client, which a signal cancels where the statement writes
- * nothing: ClickHouse keeps what a killed write wrote, so one that may write has none
- * (`takeSignal`). It aborts the request, through a controller of the call's own, so that the app's
- * signal is never handed to the client, and the response's stream, which the client no longer
- * watches the controller for once its headers have come, either of which frees the request's
- * socket, and kills the statement by its id on the server, which has nothing to kill once the
- * statement finished. Every failure of a request Reylo aborted is the cancellation's own, so the
- * call rejects with the signal's reason.
+ * Each parameter as the text of its type, as a setting of the request: refused where the type
+ * cannot hold the value, since the server would change it and say nothing.
  */
-async function runClickhouse(c: Client, query: QueryModule<"clickhouse">, bound: Bound): Promise<unknown[] | undefined> {
-  if (!isClient(c)) return undefined;
-  const scope = globalThis as { crypto?: { randomUUID?(): string }; AbortController?: new () => Cancel["controller"] };
-  const id = bound.signal !== undefined && query.readOnly === true && scope.AbortController !== undefined ? scope.crypto?.randomUUID?.() : undefined;
-  const signal = id !== undefined ? takeSignal(query, bound, true) : undefined;
-  const cancel: Cancel | undefined = signal !== undefined ? { controller: new scope.AbortController!() } : undefined;
-  try {
-    return await clickhouseRows(c, query, bound, id, signal, cancel);
-  } catch (error) {
-    if (cancel !== undefined && signal?.aborted) throw signal.reason;
-    throw error;
-  }
-}
-
-async function clickhouseRows(c: Client, query: QueryModule<"clickhouse">, bound: Bound, id: string | undefined, signal: AbortSignal | undefined, cancel: Cancel | undefined): Promise<unknown[]> {
-  const { text, names } = bound;
+function settingsOf(q: Q, { values }: Bound): Record<string, string> {
   const settings: Record<string, string> = { default_format: FORMAT };
-  texts(query, bound).forEach((value, i) => (settings[`param_${names[i]}`] = value));
-  let response: { response_headers?: unknown; read: { bytes: Uint8Array; error?: unknown } };
-  try {
-    const running = c.exec({ query: text, clickhouse_settings: settings, ...(cancel !== undefined ? { query_id: id, abort_signal: cancel.controller.signal } : {}) });
-    const read = Promise.resolve(running).then(async (r: { stream?: unknown; response_headers?: unknown }) => {
-      if (cancel !== undefined) cancel.stream = r?.stream;
-      return { ...r, read: await bytesOf(r?.stream) };
-    });
-    response = await whileRunning(read, signal, () => {
-      cancel!.controller.abort();
-      const stream = cancel!.stream as { destroy?(): unknown; cancel?(): Promise<unknown> } | undefined;
-      if (typeof stream?.destroy === "function") stream.destroy();
-      else stream?.cancel?.().catch(() => {});
-      return c.command({ query: "KILL QUERY WHERE query_id = {id:String} ASYNC", query_params: { id } });
-    });
-  } catch (error) {
-    throw tooLong(error, names, settings) ?? error;
-  }
-  const headers = response.response_headers as Record<string, unknown> | undefined;
-  const tag = headers?.["x-clickhouse-exception-tag"];
-  // A statement's own SETTINGS clause outranks the request's, and a format it names is the result's.
-  const format = headers?.["x-clickhouse-format"];
-  if (typeof format === "string" && format !== "" && format !== FORMAT) {
-    throw new DecodeError(`${query.source ?? "The statement"} returned its result in the format ${format}, and Reylo reads ${FORMAT}: take the format out of the statement's SETTINGS (default_format).`);
-  }
-  const { bytes, error } = response.read;
-  const tagged = typeof tag === "string" && tag !== "";
-  const failed = tagged ? midStreamError(bytes, tag) : undefined;
-  if (failed) throw failed;
-  if (error !== undefined) throw error;
-  // A server before 25.11 ends a result it failed in with its error's text and no mark, which
-  // would read as rows; one from 25.11 names the mark of each response in this header.
-  if (bytes.length > 0 && !tagged) throw new DecodeError(`${query.source ?? "The statement"}'s result came without the X-ClickHouse-Exception-Tag header, which ClickHouse sends from 25.11 on to mark an error that ends a result: without it Reylo cannot tell such an error from the result's rows. The server is older, or something between it and the client drops the header.`);
-  try {
-    return rowsOf(bytes, query);
-  } catch (error) {
-    if (error instanceof Truncated) throw new DecodeError(`${query.source ?? "The statement"}'s result ended inside a row: the connection closed, or the statement failed, after its first rows.`);
-    throw error;
-  }
+  q.params.forEach((p, i) => {
+    if (typeof p === "number") return;
+    const written = q.declare?.[i], type = typeof written === "string" ? typed(written) : undefined;
+    if (type === undefined) throw new ParameterError(`Parameter "${p[0]}" has no type in the statement: a ClickHouse parameter is written with one, as {${p[0]}:UInt64}.`);
+    settings[`param_${p[0]}`] = valueText(type, values[i], p[0]);
+  });
+  return settings;
 }
 
-/** A ClickHouse result has no raw value a decoder takes: Reylo reads each from the result's bytes, and a Standard Query on ClickHouse decodes none (src/standard-query.ts). */
-function clickhouseDecoder(name: string, _kind: Kind): (v: unknown) => unknown {
-  return () => {
-    throw new DecodeError(`Column "${name}" has no raw value on ClickHouse, whose results .run() reads from the server's binary format.`);
-  };
-}
-
-/** ClickHouse's half of the run time (src/execute.ts, `Runtime`), which `defineClickhouseQuery` passes. */
-export const clickhouse: Runtime<"clickhouse"> = {
+/** `@clickhouse/client`'s and `@clickhouse/client-web`'s client, whose exec() hands back the response's bytes. */
+export const clickhouse: Driver<"clickhouse"> = {
   dialect: "clickhouse",
-  run: runClickhouse,
-  readError: readClickhouseError,
-  decoder: clickhouseDecoder,
-  // A value is written as its type's text where the statement runs (`runClickhouse`).
-  encode: (_type, _kind, v) => v,
-  clients: "a client of @clickhouse/client or @clickhouse/client-web, whose exec() runs the statement",
+  label: "a @clickhouse/client or @clickhouse/client-web client",
+  is: (c) => typeof c.exec === "function" && typeof c.insert === "function" && typeof c.command === "function",
+  run: onClickhouse,
 };
 
-/** The parts of this module its tests hold to the server's own text and bytes. */
-export const internals = { rowsOf, valueText, typesOf, midStreamError, ipv6Text, decimalText };
+type Controller = { readonly signal: unknown; abort(): void };
+
+/**
+ * A statement's rows, which a signal cancels where the statement writes nothing: ClickHouse keeps
+ * what a killed write wrote. It aborts the request, through a controller of the call's own, so that
+ * the app's signal is never handed to the client, and the response's stream, which the client no
+ * longer watches the controller for once its headers have come, either of which frees the request's
+ * socket, and kills the statement by its id on the server, which has nothing to kill once the
+ * statement finished. Every failure of a request Reylo aborted is the cancellation's own.
+ */
+async function onClickhouse(c: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
+  const scope = globalThis as unknown as { crypto?: { randomUUID?(): string }; AbortController?: new () => Controller };
+  const id = bound.signal && scope.AbortController ? scope.crypto?.randomUUID?.() : undefined;
+  const signal = id ? take(q, bound, true) : undefined;
+  const controller = signal && new scope.AbortController!();
+  try {
+    return await rowsFrom(c, q, bound, signal && controller && { id: id!, signal, controller });
+  } catch (error) {
+    throw signal?.aborted ? signal.reason : error;
+  }
+}
+
+async function rowsFrom(c: AnyClient, q: Q, bound: Bound, cancel: { id: string; signal: AbortSignal; controller: Controller } | undefined): Promise<unknown[]> {
+  const settings = settingsOf(q, bound), of = q.source ?? "The statement";
+  let stream: { destroy?(): unknown; cancel?(): Promise<unknown> } | undefined;
+  const reading = async () => {
+    const response = await c.exec({ query: sent(q, bound.text), clickhouse_settings: settings, ...(cancel && { query_id: cancel.id, abort_signal: cancel.controller.signal }) });
+    stream = response?.stream;
+    return { headers: response?.response_headers as Record<string, unknown> | undefined, ...(await bytesOf(stream)) };
+  };
+  let response;
+  try {
+    response = await whileRunning(reading(), cancel?.signal, () => {
+      cancel!.controller.abort();
+      stream?.destroy ? stream.destroy() : stream?.cancel?.().catch(() => {});
+      return c.command({ query: "KILL QUERY WHERE query_id = {id:String} ASYNC", query_params: { id: cancel!.id } });
+    });
+  } catch (error) {
+    throw tooLong(error, settings) ?? error;
+  }
+  const { headers, bytes, error } = response;
+  // A statement's own SETTINGS clause outranks the request's, and a format it names is the result's.
+  const format = headers?.["x-clickhouse-format"] || FORMAT;
+  if (typeof format === "string" && format !== FORMAT) throw new DecodeError(`${of} returned its result in the format ${format}, and Reylo reads ${FORMAT}: take the format out of the statement's SETTINGS (default_format).`);
+  const tag = headers?.["x-clickhouse-exception-tag"];
+  const failed = typeof tag === "string" && tag !== "" ? midStreamError(bytes, tag) : undefined;
+  if (failed || error !== undefined) throw failed ?? error;
+  // A server before 25.11 ends a result it failed in with its error's text and no mark, which
+  // would read as rows; one from 25.11 names the mark of each response in this header.
+  if (bytes.length > 0 && !tag) throw new DecodeError(`${of}'s result came without the X-ClickHouse-Exception-Tag header, which ClickHouse sends from 25.11 on to mark an error that ends a result: without it Reylo cannot tell such an error from the result's rows. The server is older, or something between it and the client drops the header.`);
+  try {
+    return readRows(bytes, q);
+  } catch (error) {
+    throw error instanceof Truncated ? new DecodeError(`${of}'s result ended inside a row: the connection closed, or the statement failed, after its first rows.`) : error;
+  }
+}
+
+/** The parts its tests hold to the server's own text and bytes. */
+export const internals = { valueText, midStreamError, ipv6Text, decimalText };

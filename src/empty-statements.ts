@@ -1,7 +1,7 @@
 // What a SQLite-backed Durable Object's storage runs. Its `sql.exec` refuses an empty statement ("SQL
 // code did not contain a statement"): a `;` with only spacing and comments before it, or comments
 // after the last statement, which SQLite itself, and every other SQLite client, runs as nothing. A
-// migration (src/migrate.ts) or a query (src/decode-sqlite.ts) whose text ends in a comment would
+// migration (src/migrate.ts) or a query (src/drivers-sqlite.ts) whose text ends in a comment would
 // stop the object where it runs everywhere else, so both send their text through here. It runs
 // inside a Durable Object, so it imports nothing.
 

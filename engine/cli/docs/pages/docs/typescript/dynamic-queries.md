@@ -15,14 +15,13 @@ if (search !== undefined) {
   posts = posts.extend(where`${userPosts.$title} ilike ${`%${search}%`}`);
 }
 
-const page = await posts
-  .extend(
-    where`${userPosts.$published_at} is not null`,
-    orderBy`${userPosts.$published_at} desc nulls last`,
-    limit(20),
-    offset(40),
-  )
-  .run(db, { user_id: 3 });
+const page = posts.extend(
+  where`${userPosts.$published_at} is not null`,
+  orderBy`${userPosts.$published_at} desc nulls last`,
+  limit(20),
+  offset(40),
+);
+const rows = await db.run(page, { user_id: 3 });
 ```
 
 `user_posts.sql`:
@@ -68,7 +67,7 @@ if (since !== undefined) {
   posts = posts.extend(where`${userPosts.$published_at} >= ${since}`);
 }
 
-const rows = await posts.run(db, { user_id: 3 });
+const rows = await db.run(posts, { user_id: 3 });
 ```
 
 Multiple `where` filters join with `and`, each wrapped in parentheses so an `or` keeps its precedence. Values you interpolate must be bindable data:
@@ -89,9 +88,10 @@ import userPosts from "./user_posts.sql";
 
 const published = sql`${userPosts.$published_at} is not null`;
 
-const rows = await userPosts
-  .extend(where`${published} and ${userPosts.$title} ilike ${"%postgres%"}`)
-  .run(db, { user_id: 3 });
+const posts = userPosts.extend(
+  where`${published} and ${userPosts.$title} ilike ${"%postgres%"}`,
+);
+const rows = await db.run(posts, { user_id: 3 });
 ```
 
 ## Sorting
@@ -102,12 +102,11 @@ Write sorts in your database's `ORDER BY` syntax with the `orderBy` tag. Multipl
 import { orderBy } from "reylo";
 import userPosts from "./user_posts.sql";
 
-const rows = await userPosts
-  .extend(
-    orderBy`${userPosts.$published_at} desc nulls last`,
-    orderBy`${userPosts.$id} asc`,
-  )
-  .run(db, { user_id: 3 });
+const posts = userPosts.extend(
+  orderBy`${userPosts.$published_at} desc nulls last`,
+  orderBy`${userPosts.$id} asc`,
+);
+const rows = await db.run(posts, { user_id: 3 });
 ```
 
 For user-chosen sorts, pick from a fixed map of `sql` fragments instead of interpolating raw strings. Columns come only from the query itself, so a request cannot pick an arbitrary column:
@@ -121,9 +120,8 @@ const sorts = {
   title: sql`${userPosts.$title} asc`,
 };
 
-const rows = await userPosts
-  .extend(orderBy`${sorts[input.sort ?? "newest"]}`)
-  .run(db, { user_id: 3 });
+const posts = userPosts.extend(orderBy`${sorts[input.sort ?? "newest"]}`);
+const rows = await db.run(posts, { user_id: 3 });
 ```
 
 Passing a bound value as a whole sort key, like `` orderBy`${input.sort} desc` ``, throws because every row would sort identically. Values inside a sort expression, like `` orderBy`abs(${userPosts.$id} - ${target})` ``, are allowed.
@@ -136,13 +134,12 @@ Page results with `limit()` and `offset()`:
 import { limit, offset, orderBy } from "reylo";
 import userPosts from "./user_posts.sql";
 
-const rows = await userPosts
-  .extend(
-    orderBy`${userPosts.$id} desc`,
-    limit(20),
-    offset(((input.page ?? 1) - 1) * 20),
-  )
-  .run(db, { user_id: 3 });
+const page = userPosts.extend(
+  orderBy`${userPosts.$id} desc`,
+  limit(20),
+  offset(((input.page ?? 1) - 1) * 20),
+);
+const rows = await db.run(page, { user_id: 3 });
 ```
 
 Both `limit()` and `offset()` take whole numbers of 0 or more. Pass each at most once, after filters and sorts. Calling `offset()` without `limit()` returns every remaining row.
@@ -153,18 +150,17 @@ For cursor pagination, filter past the last returned key and sort on that column
 import { limit, orderBy, where } from "reylo";
 import userPosts from "./user_posts.sql";
 
-const next = await userPosts
-  .extend(
-    where`${userPosts.$id} < ${lastId}`,
-    orderBy`${userPosts.$id} desc`,
-    limit(20),
-  )
-  .run(db, { user_id: 3 });
+const next = userPosts.extend(
+  where`${userPosts.$id} < ${lastId}`,
+  orderBy`${userPosts.$id} desc`,
+  limit(20),
+);
+const rows = await db.run(next, { user_id: 3 });
 ```
 
 ## Row counts
 
-Wrap a query in `count()` to count the rows your filters keep. Calling `.run()` resolves to a `number`:
+Wrap a query in `count()` to count the rows your filters keep. Running it gives a `number`:
 
 ```ts
 import { count, where } from "reylo";
@@ -175,7 +171,7 @@ if (search !== undefined) {
   posts = posts.extend(where`${userPosts.$title} ilike ${`%${search}%`}`);
 }
 
-const total = await count(posts).run(db, { user_id: 3 });
+const total = await db.run(count(posts), { user_id: 3 });
 //    ^? const total: number
 ```
 

@@ -21,6 +21,35 @@
   "exports": {
     ".": "./src/index.ts",
     "./clauses": "./src/clauses.ts",
+    "./better-sqlite3": "./src/adapters/better-sqlite3.ts",
+    "./bun-sql": "./src/adapters/bun-sql.ts",
+    "./bun-sqlite": "./src/adapters/bun-sqlite.ts",
+    "./clickhouse": "./src/adapters/clickhouse.ts",
+    "./d1": "./src/adapters/d1.ts",
+    "./drizzle": "./src/adapters/drizzle.ts",
+    "./durable-objects": "./src/adapters/durable-objects.ts",
+    "./knex": "./src/adapters/knex.ts",
+    "./kybersql": "./src/adapters/kybersql.ts",
+    "./libsql": "./src/adapters/libsql.ts",
+    "./mariadb": "./src/adapters/mariadb.ts",
+    "./mariadb-hyperdrive": "./src/adapters/mariadb-hyperdrive.ts",
+    "./mssql": "./src/adapters/mssql.ts",
+    "./mysql2": "./src/adapters/mysql2.ts",
+    "./mysql2-hyperdrive": "./src/adapters/mysql2-hyperdrive.ts",
+    "./neon": "./src/adapters/neon.ts",
+    "./node-sqlite": "./src/adapters/node-sqlite.ts",
+    "./pg": "./src/adapters/pg.ts",
+    "./pg-promise": "./src/adapters/pg-promise.ts",
+    "./pglite": "./src/adapters/pglite.ts",
+    "./planetscale": "./src/adapters/planetscale.ts",
+    "./postgres": "./src/adapters/postgres.ts",
+    "./slonik": "./src/adapters/slonik.ts",
+    "./sql.js": "./src/adapters/sql.js.ts",
+    "./sqlite": "./src/adapters/sqlite.ts",
+    "./sqlite-wasm": "./src/adapters/sqlite-wasm.ts",
+    "./sqlite3": "./src/adapters/sqlite3.ts",
+    "./turso": "./src/adapters/turso.ts",
+    "./watch": "./src/adapters/watch.ts",
     "./register": "./src/register.ts",
     "./vite": "./src/vite.ts",
     "./rollup": "./src/rollup.ts",
@@ -90,10 +119,12 @@
   },
   "peerDependencies": {
     "effect": "^4.1.6",
+    "mssql": "*",
     "slonik": ">=49.12.0"
   },
   "peerDependenciesMeta": {
     "effect": { "optional": true },
+    "mssql": { "optional": true },
     "slonik": { "optional": true }
   }
 }

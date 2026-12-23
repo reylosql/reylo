@@ -5,7 +5,7 @@ import getUser from "../.server/queries/get_user.sql";
 
 export async function loader({ params }: Route.LoaderArgs) {
   // `get_user.sql` matches the primary key, so `run` resolves to the row or null.
-  const user = await getUser.run(db, { id: Number(params.id) });
+  const user = await db.run(getUser, { id: Number(params.id) });
   if (!user) throw data("No such user", { status: 404 });
   return { user };
 }

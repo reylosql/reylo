@@ -27,11 +27,11 @@ function run(bin: string, args: string[], nodeOptions = "", cwd = lab) {
 const cache = mkdtempSync(join(tmpdir(), "reylo-jest-"));
 const jest = (args: string[], nodeOptions?: string) => run("jest/bin/jest.js", ["--ci", `--cacheDirectory=${cache}`, ...args], nodeOptions);
 
-test("reylo/jest makes CommonJS of every import a module writes: its define function, with checks, codecRuntime, postgresTypes, its readers, its drivers, and library default or namespace imports", () => {
-  const code = `import { definePostgresQuery, checks, codecRuntime, postgresTypes, readInt8, pgDriver } from "reylo/module";\nimport ReyloDecimal from "decimal.js";\nimport * as ReyloIpAddress from "ip-address";\nimport ReyloMssql from "mssql";\nexport const sql = "select 1";\nexport default definePostgresQuery({ sql, checks, codecRuntime, postgresTypes, readers: { int8: readInt8 }, drivers: [pgDriver], libraries: { decimal: ReyloDecimal, inet: ReyloIpAddress, mssql: ReyloMssql.TYPES } });\n`;
+test("reylo/jest makes CommonJS of every import a module writes: its query maker and pieces, and library default or namespace imports", () => {
+  const code = `import { query, codecRuntime, codedReader, readInt8 } from "reylo/module";\nimport ReyloDecimal from "decimal.js";\nimport * as ReyloIpAddress from "ip-address";\nexport const sql = "select 1";\nexport const raw = sql;\nexport default /* @__PURE__ */ query(1, { dialect: "postgres", sql, read: [readInt8, codedReader(codecRuntime, ReyloDecimal, ReyloIpAddress)] }, raw);\n`;
   assert.equal(
     commonJs("q.sql", code),
-    `Object.defineProperty(exports, "__esModule", { value: true });\nconst { definePostgresQuery, checks, codecRuntime, postgresTypes, readInt8, pgDriver } = require("reylo/module");\nconst ReyloDecimal = ((m) => (m && m.__esModule ? m.default : m))(require("decimal.js"));\nconst ReyloIpAddress = require("ip-address");\nconst ReyloMssql = ((m) => (m && m.__esModule ? m.default : m))(require("mssql"));\nconst sql = exports.sql = "select 1";\nexports.default = definePostgresQuery({ sql, checks, codecRuntime, postgresTypes, readers: { int8: readInt8 }, drivers: [pgDriver], libraries: { decimal: ReyloDecimal, inet: ReyloIpAddress, mssql: ReyloMssql.TYPES } });\n`,
+    `Object.defineProperty(exports, "__esModule", { value: true });\nconst { query, codecRuntime, codedReader, readInt8 } = require("reylo/module");\nconst ReyloDecimal = ((m) => (m && m.__esModule ? m.default : m))(require("decimal.js"));\nconst ReyloIpAddress = require("ip-address");\nconst sql = exports.sql = "select 1";\nconst raw = exports.raw = sql;\nexports.default = /* @__PURE__ */ query(1, { dialect: "postgres", sql, read: [readInt8, codedReader(codecRuntime, ReyloDecimal, ReyloIpAddress)] }, raw);\n`,
   );
 });
 

@@ -5,18 +5,52 @@
 //                  Bun.sql's shape over PGlite whose unsafe() binds an array as its elements joined
 //                  by commas, as Bun.sql does, running statements without their inputs, so reylo
 //                  converts no array; one whose unsafe() binds every array as its array literal, a
-//                  JSON parameter's too, as reylo did on Bun.sql at 0d82fea; and a transaction
-//                  whose "rollback" commits and whose failure is swallowed. Reylo refuses an object
+//                  JSON parameter's too, as reylo did on Bun.sql at 0d82fea; a transaction whose
+//                  "rollback" commits and whose failure is swallowed; and a PGlite whose own
+//                  transaction() commits what its callback threw on, for db.transaction(). Reylo refuses an object
 //                  of no driver's shape before it runs anything, so each broken client keeps the
 //                  shape of the driver it fakes: a proxy over PGlite, or Bun.sql's commitDistributed()
-//   --case sqlite  a node:sqlite database declared asynchronous, so runSync must refuse it and does not;
-//                  and a transaction(fn) whose statements answer through a promise, so runSync must throw
-import { arrayLiteral } from "../../../src/execute.ts";
-import { args, callbackTx, requireFrom, runJob, seedSql, type TxOps } from "../lib/harness.ts";
+//   --case sqlite  a node:sqlite database declared asynchronous, so every method answers at once where
+//                  a promise is expected; and a transaction(fn) whose statements answer through a
+//                  promise, which the adapter must refuse
+//   --case stream  a pg Pool of one connection that never takes it back, so that nothing runs on it
+//                  after a stream (against the shared local Postgres)
+import { textOf } from "../../../src/postgres-values.ts";
+import { args, callbackTx, oneConnection, requireFrom, runJob, seedSql, type TxOps } from "../lib/harness.ts";
 
 const a = args();
 
-if (a.case === "sqlite") {
+if (a.case === "stream") {
+  const pg = requireFrom("pg-8");
+  const connectionString = process.env.DM_PG_URL ?? "postgres://localhost:5432/postgres";
+  const meta = { pkg: "control", version: "stream", target: "a pg Pool that never takes its connection back" };
+  await runJob(meta, async () => {
+    const pool = new pg.Pool({ connectionString, max: 2 });
+    return {
+      ...meta,
+      dialect: "postgres",
+      adapter: "pg",
+      count: async (tag) => (await pool.query("select count(*)::int as n from driver_matrix.scratch where tag = $1", [tag])).rows[0].n,
+      shapes: [
+        oneConnection(() => {
+          const one = new pg.Pool({ connectionString, max: 1, connectionTimeoutMillis: 2000 });
+          const lent: { end(): unknown }[] = [];
+          const connect = one.connect.bind(one);
+          one.connect = async (...rest: unknown[]) => {
+            // pool.query() asks through a callback, and takes its client back itself.
+            if (rest.length) return connect(...rest);
+            const own = await connect();
+            lent.push(own);
+            own.release = () => {};
+            return own;
+          };
+          return { client: one, close: () => lent.forEach((c) => c.end()) };
+        }),
+      ],
+      close: () => pool.end(),
+    };
+  });
+} else if (a.case === "sqlite") {
   const { DatabaseSync } = await import("node:sqlite");
   const meta = { pkg: "control", version: "sqlite", target: "node:sqlite, declared asynchronous" };
   await runJob(meta, async () => {
@@ -48,10 +82,11 @@ if (a.case === "sqlite") {
     return {
       ...meta,
       dialect: "sqlite",
+      adapter: "node-sqlite",
       count: async (tag) => (db.prepare("select count(*) as n from scratch where tag = ?").get(tag) as any).n,
       shapes: [
         { name: "sync client declared async", kind: "async", scope: (fn) => fn(db) },
-        { name: "db.transaction(fn) whose statements answer through a promise", kind: "sync", syncTx: promised },
+        { name: "db.transaction(fn) whose statements answer through a promise", adapter: "better-sqlite3", kind: "sync", syncTx: promised },
       ],
     };
   });
@@ -105,7 +140,7 @@ if (a.case === "sqlite") {
     // Reylo hands unsafe() a JSON parameter as an object whose toJSON() returns the value.
     const literal = unsafe((v) => {
       const x = v !== null && typeof v === "object" && !(v instanceof Date) && typeof (v as { toJSON?: unknown }).toJSON === "function" ? (v as { toJSON(): unknown }).toJSON() : v;
-      return Array.isArray(x) ? arrayLiteral(x) : v;
+      return Array.isArray(x) ? textOf(x) : v;
     });
     const good = callbackTx((fn) => db.transaction(fn));
     const broken: TxOps = {
@@ -121,15 +156,31 @@ if (a.case === "sqlite") {
       // Swallows the error, so the transaction commits the first write and nothing rejects.
       failing: (body) => db.transaction((tx: any) => body(tx).catch(() => {})),
     };
+    // db.transaction() on a PGlite whose own transaction() commits whatever its callback did, and then passes its error on.
+    const keeps = new Proxy(db, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target);
+        if (key === "transaction")
+          return async (f: (tx: unknown) => Promise<unknown>) => {
+            let failed: { error: unknown } | undefined;
+            const result = await db.transaction((tx: unknown) => f(tx).catch((error) => void (failed = { error })));
+            if (failed) throw failed.error;
+            return result;
+          };
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
     return {
       ...meta,
       dialect: "postgres",
+      adapter: "pglite",
       count: async (tag) => (await db.query("select count(*)::int as n from driver_matrix.scratch where tag = $1", [tag])).rows[0].n,
       shapes: [
         { name: "parameters corrupted: an integer plus one, a Uint8Array as JSON", kind: "async", scope: (fn) => fn(corrupt) },
-        { name: "unsafe() binding an array as a,b, statements without inputs", kind: "async", untyped: true, scope: (fn) => fn(joined) },
-        { name: "unsafe() binding every array as its array literal, a JSON parameter's too", kind: "async", scope: (fn) => fn(literal) },
+        { name: "unsafe() binding an array as a,b, statements without inputs", adapter: "bun-sql", kind: "async", untyped: true, scope: (fn) => fn(joined) },
+        { name: "unsafe() binding every array as its array literal, a JSON parameter's too", adapter: "bun-sql", kind: "async", scope: (fn) => fn(literal) },
         { name: "rollback that commits", kind: "async", tx: broken },
+        { name: "transaction() that commits what its callback threw on", kind: "async", scope: (fn) => fn(keeps) },
       ],
       close: () => db.close(),
     };

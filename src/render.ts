@@ -104,7 +104,7 @@ export function renderType(t: EngineType, dialect: Dialect = "postgres", codecs:
       // A tagged union is one alternative, `{ tag, value }`.
       return t.alternatives.length ? t.alternatives.map((a) => `{ tag: ${JSON.stringify(a.tag)}; value: ${a.nullable ? orNull(renderType(a.type, dialect, codecs)) : renderType(a.type, dialect, codecs)} }`).join(" | ") : "never";
     // A ClickHouse Variant's value is its member's own, read as a column of that type is
-    // (src/decode-clickhouse.ts), so its type is the union of its members'; a member of no known
+    // (src/drivers-clickhouse.ts), so its type is the union of its members'; a member of no known
     // type leaves any value. A codec of the Variant whole, whose members are all of its family,
     // took it above; past that no codec reaches a member, since the value no longer says which
     // member it is (src/codecs.ts, `planOf`).
@@ -759,9 +759,9 @@ export function lastOfEachName<T extends { name: string }>(items: readonly T[]):
  * column it is written to or compared with (engine/mysql `column_types`), since the prepare
  * describes every integer context as a BIGINT and every BIT one alike: a BIGINT column's is
  * `int8`, a TINYINT(1)'s or a BIT(1)'s `bool|int4`, which takes the truth value the row returns;
- * a SQLite BOOLEAN column's is NUMERIC, which takes it too, and `src/execute.ts` binds it as 1 or 0. A `timestamptz` is
+ * a SQLite BOOLEAN column's is NUMERIC, which takes it too, and `src/sqlite-values.ts` binds it as 1 or 0. A `timestamptz` is
  * an instant, which `run` returns as its ISO 8601 text in UTC, and takes that text, or any that
- * names its zone (`src/execute.ts`), and no `Date`, which `date.toISOString()` writes as such a
+ * names its zone (`src/writers.ts`), and no `Date`, which `date.toISOString()` writes as such a
  * string. A `timestamp` or a `date` (MySQL's DATETIME and TIMESTAMP are the engine's
  * `timestamp`) is a wall-clock reading with no zone, and the drivers write a `Date`'s in different
  * zones, the app's (pg, mysql2), the server's (postgres.js) or UTC (PGlite, Bun.sql), so it takes
@@ -790,7 +790,7 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
   }
   // A JSON parameter takes the JSON a result of its type holds, which `.run()` writes with
   // `JSON.stringify`, so one with no schema takes whatever that writes, a value with a `toJSON()`
-  // among them; its null is JSON's null where the statement takes no SQL NULL (src/execute.ts),
+  // among them; its null is JSON's null where the statement takes no SQL NULL (src/statement.ts),
   // so `JsonInput` admits it either way.
   if (t.kind === "json") return t.schema === undefined ? JSON_INPUT_TYPE : schemaType(schemaOf(t), false, true);
   // A structured parameter: one row, or an array of rows, each key as a parameter of its type

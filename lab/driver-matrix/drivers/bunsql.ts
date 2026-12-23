@@ -2,7 +2,7 @@
 //   --adapter postgres   the shared local Postgres
 //   --adapter mysql      --url mysql://... (MySQL 8.4 or 8.0 container)
 //   --adapter sqlite     --file <path> (a fresh database file the runner seeded)
-import { args, notRun, runJob, type Dialect } from "../lib/harness.ts";
+import { args, manualTx, notRun, runJob, type Dialect, type Shape } from "../lib/harness.ts";
 import { taggedShapes } from "../lib/tagged.ts";
 
 const a = args();
@@ -28,12 +28,25 @@ await runJob(meta, async () => {
           new SQL(a.url!, { max: 10, allowPublicKeyRetrieval: true })
         : new SQL({ adapter: "sqlite", filename: a.file! });
   const table = adapter === "sqlite" ? "scratch" : "driver_matrix.scratch";
+  // A SQLite file is one connection, on which an app may open a transaction by hand.
+  const byHand: Shape = {
+    name: "sql in BEGIN/COMMIT (unsafe)",
+    kind: "async",
+    tx: manualTx({
+      open: async () => ({ client: sql }),
+      begin: (c) => c.unsafe("BEGIN").execute(),
+      commit: (c) => c.unsafe("COMMIT").execute(),
+      rollback: (c) => c.unsafe("ROLLBACK").execute(),
+      exec: (c, text) => c.unsafe(text),
+    }),
+  };
   const ph = adapter === "postgres" ? "$1" : "?";
   return {
     ...meta,
     dialect: adapter,
+    adapter: "bun-sql",
     count: async (tag) => Number((await sql.unsafe(`select count(*) as n from ${table} where tag = ${ph}`, [tag]))[0].n),
-    shapes: taggedShapes(sql, { reserve: adapter !== "sqlite" }),
+    shapes: [...taggedShapes(sql, { reserve: adapter !== "sqlite" }), ...(adapter === "sqlite" ? [byHand] : [])],
     close: () => sql.close(),
   };
 });

@@ -11,6 +11,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { formats } from "../../src/json-formats.ts";
 import { validate } from "../../src/json-schema.ts";
 
 const COMMIT = "5571928";

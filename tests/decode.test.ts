@@ -2,8 +2,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { execute, type QueryModule } from "./run.ts";
-import { BUN_MYSQL, BUN_POSTGRES, bunRows, parseArray } from "../src/decode.ts";
-import type { Columns } from "../src/values.ts";
+import { bunSql, pgPool as textPool } from "./stand-ins.ts";
+import { arrayReader } from "../src/postgres-values.ts";
+import type { EngineType } from "../src/engine-type.ts";
+import { jsonNumbers } from "../src/render.ts";
+import { holdsDecimal, type Columns } from "../src/values.ts";
+import { checked } from "./descriptors.ts";
 
 // Fakes of the Postgres drivers that decode as the real ones do (checked against
 // lab/drivers/node_modules and wiki/driver-decoding/spike/postgres.md): a result asks a types
@@ -14,6 +18,7 @@ type Parser = (text: string) => unknown;
 function noParse(x: string) {
   return String(x);
 }
+const parseArray = (text: string, element: Parser): unknown => arrayReader(element, ",", Infinity)(text, "", undefined);
 const appTable: Record<number, Parser> = {
   20: (x) => x,
   23: (x) => parseInt(x, 10),
@@ -84,11 +89,11 @@ const declared = {
 };
 /** The module's columns for the same statement, as a build step writes them (src/loader.ts). */
 const columns: Columns = [
-  ["roles", "text[]"], ["role", "text"], ["names", "text[]"], ["posints", "int[]"], ["pairs", "text"], ["span", "text"], ["spans", "text[]"], ["amounts", "decimal[]"], ["ints", "int[]"], ["ids", "text[]"], ["databases", "text[]"],
+  ["roles", "text[]"], ["role", "text"], ["names", "text[]"], ["posints", "int[]"], ["pairs", "text"], ["span", "interval"], ["spans", "interval[]"], ["amounts", "decimal[]"], ["ints", "int[]"], ["ids", "text[]"], ["databases", "text[]"],
   ["big", "int8"], ["at", "timestamptz"], ["wall", "timestamp"], ["day", "date"], ["doc", "json"], ["bytes", "bytes"], ["flag", "bool"], ["boxes", "box[]", ";"], ["shapes", "text[]", ":"], ["embedding", "vector"], ["embeddings", "vector[]"], ["prefs", "hstore"], ["history", "hstore[]"], ["nothing", "text[]"],
 ];
 
-// The catalog, as decode.ts reads it: [array oid, element's base oid, a row type's array (kept as
+// The catalog, as src/postgres-live.ts reads it: [array oid, element's base oid, a row type's array (kept as
 // text), delimiter, element oid, base type's name], for a type or an array type it asks about.
 function database() {
   const db = {
@@ -159,27 +164,32 @@ function pgClient(db: Db, options: { binary?: boolean } = {}) {
 
 const probe: QueryModule<"postgres"> = { dialect: "postgres", sql: "select * from probe where id = :id", params: ["id"] };
 const built: QueryModule<"postgres"> = { ...probe, columns };
+const bare: QueryModule<"postgres"> = { dialect: "postgres", sql: "select t.* from probe t", params: [] };
 const lateProbe: QueryModule<"postgres"> = { dialect: "postgres", sql: "select *, late from probe where id = :id", params: ["id"] };
 
-test("Bun.sql: a row value, a geometric type, a range and a MySQL SET are their text, which Reylo reads by the module's kinds", () => {
+test("Bun.sql: a row value, a geometric type, a range and a MySQL SET are their text, which Reylo reads by the module's kinds", async () => {
   const row = { pair: "(1,x)", pt: "(1.5,-2)", boxes: "{(3,4),(1,2)}", seats: "[1,5)", many: "{[1,3)}", tags: "a,c", name: "(not,a,row)" };
   const kinds: Columns = [["pair", '(["a","int"],["b","text"])'], ["pt", "point"], ["boxes", "box[]", ";"], ["seats", "range:int"], ["many", "multirange:int8"], ["tags", "set"], ["name", "text"]];
-  assert.deepEqual(bunRows([row], kinds, BUN_POSTGRES), [{
+  const { tags: _, ...pg } = row;
+  assert.deepEqual(await execute(bunSql("mysql", () => [{ tags: row.tags }]), { dialect: "mysql", sql: "select tags from t", params: [], columns: [["tags", "set"]] }), [{ tags: new Set(["a", "c"]) }]);
+  assert.deepEqual(await execute(bunSql("postgres", () => [pg]), { ...bare, columns: kinds.filter(([name]) => name !== "tags") }), [{
     pair: { a: 1, b: "x" },
     pt: { x: 1.5, y: -2 },
     boxes: [{ high: { x: 3, y: 4 }, low: { x: 1, y: 2 } }],
     seats: { lower: 1, upper: 5, bounds: "[)" },
     many: [{ lower: 1n, upper: 3n, bounds: "[)" }],
-    tags: new Set(["a", "c"]),
     name: "(not,a,row)",
   }]);
 });
 
-/** Rows as Bun.sql resolves them, with the `columns` Bun 1.4.4 and later describe, which no row lists. */
-const bunResult = (rows: Record<string, unknown>[], columns?: object[]) => (columns ? Object.defineProperty(rows, "columns", { value: columns }) : rows);
+/** Bun.sql over MySQL, whose rows come with the `columns` Bun 1.4.4 and later describe, which no row lists. */
+function bunMysql(row: Record<string, unknown>, columns?: object[]) {
+  const described = (rows: unknown[]) => Promise.resolve(columns ? Object.defineProperty(rows, "columns", { value: columns }) : rows);
+  return { ...bunSql("mysql", () => []), unsafe: () => Object.assign(described([{ ...row }]), { values: () => described([Object.values(row)]) }) };
+}
 
-test("Bun.sql on MySQL: the result's column type tells a BIGINT's digits from a DECIMAL's, and its length a DATETIME's fraction digits", () => {
-  const kinds: Columns = [["n", "int8|decimal"], ["d", "int8|decimal"], ["at", "timestamp"], ["at3", "timestamp"], ["at0", "timestamp"], ["zero", "timestamp"]];
+test("Bun.sql on MySQL: the result's column type tells a BIGINT's digits from a DECIMAL's, and its length a DATETIME's fraction digits", async () => {
+  const q: QueryModule<"mysql"> = { dialect: "mysql", sql: "select * from t", params: [], columns: [["n", "int8|decimal"], ["d", "int8|decimal"], ["at", "timestamp"], ["at3", "timestamp"], ["at0", "timestamp"], ["zero", "timestamp"]] };
   const row = () => ({ n: "12", d: "12", at: new Date("2026-01-02T03:04:05.5Z"), at3: new Date("2026-01-02T03:04:05Z"), at0: new Date("2026-01-02T03:04:05Z"), zero: new Date("2026-01-02T03:04:05Z") });
   const columns = [
     { name: "n", type: 8, table: "", length: 21, flags: 128 },
@@ -189,49 +199,32 @@ test("Bun.sql on MySQL: the result's column type tells a BIGINT's digits from a 
     { name: "at0", type: 12, table: "", length: 19, flags: 128 },
     { name: "zero", type: 12, table: "", length: 26, flags: 128 },
   ];
-  assert.deepEqual(bunRows(bunResult([row()], columns), kinds, BUN_MYSQL), [{ n: 12n, d: "12", at: "2026-01-02T03:04:05.500000", at3: "2026-01-02T03:04:05.000", at0: "2026-01-02T03:04:05", zero: "2026-01-02T03:04:05.000000" }]);
+  assert.deepEqual(await execute(bunMysql(row(), columns), q), [{ n: 12n, d: "12", at: "2026-01-02T03:04:05.500000", at3: "2026-01-02T03:04:05.000", at0: "2026-01-02T03:04:05", zero: "2026-01-02T03:04:05.000000" }]);
   // Before Bun 1.4.4, which describes no columns: digits without a point are a BIGINT's, and the fraction is what the Date kept.
-  assert.deepEqual(bunRows(bunResult([row()]), kinds, BUN_MYSQL), [{ n: 12n, d: 12n, at: "2026-01-02T03:04:05.5", at3: "2026-01-02T03:04:05", at0: "2026-01-02T03:04:05", zero: "2026-01-02T03:04:05" }]);
+  assert.deepEqual(await execute(bunMysql(row()), q), [{ n: 12n, d: 12n, at: "2026-01-02T03:04:05.5", at3: "2026-01-02T03:04:05", at0: "2026-01-02T03:04:05", zero: "2026-01-02T03:04:05" }]);
   // A table whose columns are in another order than the one the query was built against: each column's type is the one of its name.
-  assert.deepEqual(bunRows(bunResult([row()], [...columns].reverse()), kinds, BUN_MYSQL), [{ n: 12n, d: "12", at: "2026-01-02T03:04:05.500000", at3: "2026-01-02T03:04:05.000", at0: "2026-01-02T03:04:05", zero: "2026-01-02T03:04:05.000000" }]);
+  assert.deepEqual(await execute(bunMysql(Object.fromEntries(Object.entries(row()).reverse()), [...columns].reverse()), q), [{ n: 12n, d: "12", at: "2026-01-02T03:04:05.500000", at3: "2026-01-02T03:04:05.000", at0: "2026-01-02T03:04:05", zero: "2026-01-02T03:04:05.000000" }]);
 });
 
-test("Bun.sql: a query defined by hand reads each column by the type the result describes, as on the other drivers", () => {
-  const pg = bunResult(
-    [{ big: "9007199254740993", day: new Date("2026-01-02T00:00:00Z"), wall: new Date("2026-01-02T03:04:05.5Z"), at: new Date("2026-01-02T03:04:05.5Z"), ids: Int32Array.of(1, 2), price: "1.5", mood: new Date("2026-01-02T00:00:00Z") }],
-    [
-      { name: "big", type: 20, table: 0, number: 0 },
-      { name: "day", type: 1082, table: 0, number: 0 },
-      { name: "wall", type: 1114, table: 0, number: 0 },
-      { name: "at", type: 1184, table: 0, number: 0 },
-      { name: "ids", type: 1007, table: 0, number: 0 },
-      { name: "price", type: 1700, table: 0, number: 0 },
-      { name: "mood", type: 16500, table: 0, number: 0 },
-    ],
-  );
-  assert.deepEqual(bunRows(pg, undefined, BUN_POSTGRES), [{ big: 9007199254740993n, day: "2026-01-02", wall: "2026-01-02T03:04:05.500000", at: "2026-01-02T03:04:05.500000Z", ids: [1, 2], price: "1.5", mood: "2026-01-02T00:00:00.000000Z" }]);
-  const mysql = bunResult(
-    [{ big: "9007199254740993", day: new Date("2026-01-02T00:00:00Z"), at: new Date("2026-01-02T03:04:05Z"), price: "12", n: 3 }],
-    [
-      { name: "big", type: 8, table: "t", length: 20, flags: 0 },
-      { name: "day", type: 10, table: "t", length: 10, flags: 0 },
-      { name: "at", type: 7, table: "t", length: 26, flags: 0 },
-      { name: "price", type: 246, table: "t", length: 11, flags: 0 },
-      { name: "n", type: 3, table: "t", length: 11, flags: 0 },
-    ],
-  );
-  assert.deepEqual(bunRows(mysql, undefined, BUN_MYSQL), [{ big: 9007199254740993n, day: "2026-01-02", at: "2026-01-02T03:04:05.000000", price: "12", n: 3 }]);
-  // Before Bun 1.4.4: a Date is taken for an instant, and every other value is kept.
-  assert.deepEqual(bunRows(bunResult([{ big: "1", day: new Date("2026-01-02T00:00:00Z") }]), undefined, BUN_POSTGRES), [{ big: "1", day: "2026-01-02T00:00:00.000000Z" }]);
+test("Bun.sql on MySQL: a query defined by hand reads each column by the type the result describes, as on the other drivers", async () => {
+  const row = { big: "9007199254740993", day: new Date("2026-01-02T00:00:00Z"), at: new Date("2026-01-02T03:04:05Z"), price: "12", n: 3 };
+  const columns = [
+    { name: "big", type: 8, table: "t", length: 20, flags: 0 },
+    { name: "day", type: 10, table: "t", length: 10, flags: 0 },
+    { name: "at", type: 7, table: "t", length: 26, flags: 0 },
+    { name: "price", type: 246, table: "t", length: 11, flags: 0 },
+    { name: "n", type: 3, table: "t", length: 11, flags: 0 },
+  ];
+  assert.deepEqual(await execute(bunMysql(row, columns), { dialect: "mysql", sql: "select * from t", params: [] }), [{ big: 9007199254740993n, day: "2026-01-02", at: "2026-01-02T03:04:05.000000", price: "12", n: 3 }]);
 });
 
-test("parseArray: quoting, escapes, NULL, nesting, bounds and box's delimiter", () => {
+test("an array's text: quoting, escapes, NULL, nesting, bounds and box's delimiter", () => {
   assert.deepEqual(parseArray("{}", String), []);
   assert.deepEqual(parseArray('{a,"b,c","NULL",NULL,"",\"q\\"x\\\\y\"}', String), ["a", "b,c", "NULL", null, "", 'q"x\\y']);
   assert.deepEqual(parseArray("{{1,2},{3,NULL}}", Number), [[1, 2], [3, null]]);
   assert.deepEqual(parseArray("[0:1]={7,8}", Number), [7, 8]);
   assert.deepEqual(parseArray('{"(1,x)","(2,\\"y,z\\")"}', String), ["(1,x)", '(2,"y,z")']);
-  assert.deepEqual(parseArray("{(1,1),(0,0);(2,2),(1,1)}", String, ";"), ["(1,1),(0,0)", "(2,2),(1,1)"]);
+  assert.deepEqual(arrayReader(undefined, ";", 1)("{(1,1),(0,0);(2,2),(1,1)}", "", undefined), ["(1,1),(0,0)", "(2,2),(1,1)"]);
 });
 
 test("pg Client: Reylo's table answers every oid, so no parser of the app's applies to its query, and the app's next query is unchanged", async () => {
@@ -287,14 +280,14 @@ test("pg Client: a type created after Reylo read the catalog comes back decoded,
 
 test("pg: a client set up with binary: true is refused, before the query and if pg asks for a binary parser", async () => {
   const db = database();
-  await assert.rejects(execute(pgClient(db, { binary: true }), built, { id: 1 }) as Promise<unknown>, /binary: true .*pg 8 reads wrong/);
+  await assert.rejects(execute(pgClient(db, { binary: true }), built, { id: 1 }) as Promise<unknown>, /has binary: true/);
   // Whatever pg takes for true, on a client and a pool alike, and before pg is called: a write would
   // otherwise commit and then report an error.
   for (const binary of [true, 1, "true"] as boolean[]) {
     const client = pgClient(db, { binary });
     const pool = pgPool(db);
     pool.options.binary = binary;
-    for (const c of [client, pool]) await assert.rejects(Promise.resolve().then(() => execute(c, built, { id: 1 })), /binary: true .*pg 8 reads wrong/);
+    for (const c of [client, pool]) await assert.rejects(Promise.resolve().then(() => execute(c, built, { id: 1 })), /has binary: true/);
     assert.deepEqual([client.calls, pool.clients], [[], []], `binary: ${JSON.stringify(binary)} is refused before the query`);
   }
   // pg.defaults.binary, which the client does not show: pg asks the table for the binary format.
@@ -362,7 +355,7 @@ test("pg-promise: result({ text, values, types }) on the database, a task and a 
   const pgp = Object.assign(make(), { $config: { options: {} } });
   const [row] = (await execute(pgp as never, built, { id: 1 }) as Record<string, unknown>[]);
   same(row, declared);
-  assert.deepEqual(Object.keys(calls.at(-1) as object), ["text", "values", "types"]);
+  assert.deepEqual(Object.keys(calls.at(-1) as object), ["text", "values", "rowMode", "types"]);
   // On the database the receive event can be read: refused before anything runs.
   const camel = (e: { data: Record<string, unknown>[] }) => e.data.forEach((r) => Object.keys(r).forEach((k) => ((r[k.toUpperCase()] = r[k]), delete r[k])));
   const withReceive = Object.assign(make(camel), { $config: { options: { receive: camel } } });
@@ -394,7 +387,7 @@ function pglite(db: Db, instance: Record<number, Parser> | undefined) {
   return lite;
 }
 
-test("PGlite: per-query parsers that name the statement's oids and json arrays, every oid the instance parses on a first run; a transaction too", async () => {
+test("PGlite: per-query parsers that name every oid the instance parses; a transaction too", async () => {
   const db = database();
   // The instance's table: the app's parsers, and PGlite's array parsers built at start.
   const instance: Record<number, Parser> = { ...appTable, 1082: (x) => new Date(x), 1184: (x) => new Date(x), [POSINT_ARR]: (x) => parseArray(x, String), [ROLE]: (x) => x.toUpperCase() };
@@ -405,8 +398,7 @@ test("PGlite: per-query parsers that name the statement's oids and json arrays, 
   const first = Object.keys(lite.seen[0]!).map(Number);
   assert.ok(first.includes(20) && first.includes(1082) && first.includes(POSINT_ARR) && first.includes(ROLE), "a first run names every oid the instance parses");
   await execute(lite as never, q, { id: 1 });
-  // A later one names the statement's oids, and json[] and jsonb[], whose elements the instance's parser would decode itself, even where another search_path changes a result.
-  assert.deepEqual(Object.keys(lite.seen[1]!).map(Number).sort(), [...new Set([...COLUMNS.map(([, oid]) => oid), 199, 3807])].sort(), "a later run names the statement's oids, and json[] and jsonb[]");
+  assert.deepEqual(Object.keys(lite.seen[1]!), Object.keys(lite.seen[0]!), "a later run names them too, even where another search_path changes a result");
   // A transaction exposes no table; what it does not name went through the instance's parser, and is decoded from what it gave.
   const [inTx] = (await execute(pglite(db, undefined) as never, { ...built, sql: "select * from probe where id = :id -- tx" }, { id: 1 })) as Record<string, unknown>[];
   same(inTx, declared);
@@ -427,7 +419,7 @@ test("Neon's neon(): query(text, params, { fullResults, types }), which replaces
   });
   const [row] = (await execute(neon as never, probe, { id: 1 })) as Record<string, unknown>[];
   same(row, declared);
-  assert.deepEqual(Object.keys(calls[0]![2] as object), ["fullResults", "arrayMode", "types"]);
+  assert.deepEqual(Object.keys(calls[0]![2] as object), ["arrayMode", "fullResults", "types"]);
 });
 
 /** postgres.js: `.raw()` gives each value's bytes and the result's columns; a row transform runs on raw rows too. */
@@ -487,7 +479,7 @@ test("postgres.js: from 4.2 each value is the server's text, past the app's type
   calls.length = 0;
   const [bare] = (await execute(postgresJsQuery(database(), "4.2", calls) as never, probe, { id: 1 })) as Record<string, unknown>[];
   assert.deepEqual(bare!.roles, declared.roles);
-  assert.deepEqual([...new Set(calls)], ["raw"], "a query with no columns names its rows from the result, so it keeps .raw(), and the app's names");
+  assert.deepEqual([...new Set(calls)], ["values", "parsers", "transform(false)"], "a query with no columns names its rows from the result, as the server does");
   calls.length = 0;
   const [old] = (await execute(postgresJsQuery(database(), "4.1", calls) as never, built, { id: 1 })) as Record<string, unknown>[];
   same(old, declared);
@@ -509,16 +501,34 @@ test("Bun.sql: its values are given their kinds after the fact", async () => {
     at: new Date("2024-01-15T08:30:00Z"),
     forever: Infinity,
   };
-  const bun = { unsafe: async () => [{ ...bunRow }], commitDistributed: async () => {} };
+  const bun = bunSql("postgres", () => [{ ...bunRow }]);
   const q: QueryModule<"postgres"> = { ...probe, columns: [["big", "int8"], ["day", "date"], ["wall", "timestamp"], ["old", "timestamp"], ["far", "timestamp"], ["ints", "int[]"], ["roles", "text[]"], ["shapes", "text[]", ":"], ["embedding", "vector"], ["prefs", "hstore"], ["at", "timestamptz"], ["forever", "date"]] };
   // The failing control: Bun.sql's timestamptz is a Date; Reylo's the instant's text, to Bun's millisecond.
   assert.ok(bunRow.at instanceof Date);
   assert.deepEqual(await execute(bun, q, { id: 1 }), [{ big: 9007199254740993n, day: "2024-01-15", wall: "2024-01-15T10:30:00.120000", old: "-000043-03-15T12:00:00.000000", far: "+012345-06-01T12:00:00.000000", ints: [1, 2], roles: ["admin", "member"], shapes: ["0101", "0102"], embedding: [1, 2.5], prefs: { a: "1" }, at: "2024-01-15T08:30:00.000000Z", forever: "infinity" }]);
   // Without bigint: true, Bun's int8 is its text.
-  const plain = { unsafe: async () => [{ big: "9007199254740993", at: new Date("2024-01-15T08:30:00.5Z") }], commitDistributed: async () => {} };
+  const plain = bunSql("postgres", () => [{ big: "9007199254740993", at: new Date("2024-01-15T08:30:00.5Z") }]);
   assert.deepEqual(await execute(plain, { ...probe, columns: [["big", "int8"], ["at", "timestamptz"]] }, { id: 1 }), [{ big: 9007199254740993n, at: "2024-01-15T08:30:00.500000Z" }]);
-  // A query defined by hand: a typed array an array, and a Date, which no value is, the instant's text.
-  assert.deepEqual(await execute(bun, probe, { id: 1 }), [{ ...bunRow, day: "2024-01-15T00:00:00.000000Z", wall: "2024-01-15T10:30:00.120000Z", old: "-000043-03-15T12:00:00.000000Z", far: "+012345-06-01T12:00:00.000000Z", at: "2024-01-15T08:30:00.000000Z", ints: [1, 2] }]);
+  // A query defined by hand without its columns gets each value as Bun gave it, since nothing names its type.
+  assert.deepEqual(await execute(bun, probe, { id: 1 }), [bunRow]);
+});
+
+test("Bun.sql: a whole float past 2^53 is a number, and a decimal in a document Bun parsed itself, whose digits it rounded, is refused, in an array of documents too", async () => {
+  const floats = { a: 1e16, b: -1.5e20, c: Float64Array.of(1e16, 0.5), d: 1e300 };
+  const q: QueryModule<"postgres"> = { ...probe, columns: [["a", "float"], ["b", "float"], ["c", "float[]"], ["d", "float"]] };
+  assert.deepEqual(await execute(bunSql("postgres", () => [{ ...floats }]), q, { id: 1 }), [{ a: 1e16, b: -1.5e20, c: [1e16, 0.5], d: 1e300 }]);
+  const doc = checked({ type: "object", properties: { total: { type: "number", format: "decimal" }, note: { type: "string" } } });
+  for (const [type, value] of [[doc, { total: 12345678901234567890.1, note: "5" }], [{ kind: "array", element: { type: doc }, label: "_json" } as EngineType, [{ total: 19.9 }]]] as const) {
+    const of: QueryModule<"postgres"> = { ...probe, columns: [["doc", type === doc ? "json" : "json[]"]], nonFinite: [jsonNumbers(type)!] };
+    assert.ok(holdsDecimal(jsonNumbers(type)!), "the plan reads a decimal");
+    await assert.rejects(async () => execute(bunSql("postgres", () => [{ doc: value }]), of, { id: 1 }), /holds, inside its JSON at \/(0\/)?total, the decimal [\d.]+, whose digits were read as a JavaScript number before Reylo could read their text/);
+  }
+  // Beside it, a document with no decimal is as Bun gave it, a string that reads as another value too.
+  assert.deepEqual(await execute(bunSql("postgres", () => [{ a: "5", b: { n: 1 }, c: null }]), { ...probe, columns: [["a", "json"], ["b", "json"], ["c", "json"]] }, { id: 1 }), [{ a: "5", b: { n: 1 }, c: null }]);
+});
+
+test("Bun.sql on MySQL: a BIT(1) of an expression typed as bytes, which Bun gives as a truth value, is its byte", async () => {
+  assert.deepEqual(await execute(bunSql("mysql", () => [{ m: true, n: false }]), { dialect: "mysql", sql: "select max(b) as m, min(b) as n from t", params: [], columns: [["m", "bytes"], ["n", "bytes"]] }), [{ m: Uint8Array.of(1), n: Uint8Array.of(0) }]);
 });
 
 test("Bun.sql 1.4.4 on Postgres: .raw()'s binary and text forms give the same rows, with every microsecond and year", async () => {
@@ -527,7 +537,9 @@ test("Bun.sql 1.4.4 on Postgres: .raw()'s binary and text forms give the same ro
     ["n", 23, "000004d2", "1234"],
     ["ok", 16, "01", "t"],
     ["f8", 701, "3ff8000000000000", "1.5"],
+    ["wide", 701, "4341c37937e08000", "1e+16"],
     ["f4", 700, "3f8ccccd", "1.1"],
+    ["minus", 700, "80000000", "-0"],
     ["bytes", 17, "01ff", "\\x01ff"],
     ["bounded", 1007, "00000001000000010000001700000002000000000000000400000001ffffffff", "[0:1]={1,NULL}"],
     ["grid", 1021, "0000000200000000000002bc00000002000000010000000200000001000000043fc00000000000044000000000000004404000000000000440800000", "{{1.5,2},{3,4}}"],
@@ -572,15 +584,13 @@ test("Bun.sql 1.4.4 on Postgres: .raw()'s binary and text forms give the same ro
     assert.deepEqual(fromBinary, fromText);
     // A statement without parameters is text on every run, as a simple query.
     const unprepared = client(true);
-    const bare: QueryModule<"postgres"> = { dialect: "postgres", sql: "select * from probe", params: [] };
-    assert.deepEqual(await execute(unprepared, bare), fromText);
-    assert.deepEqual(await execute(unprepared, bare), fromText);
+    for (let i = 0; i < 2; i++) assert.deepEqual(await execute(unprepared, bare), fromText);
     // A float4 that takes nine digits to read back reads as its text does.
     const nine = { ...client(true), unsafe: () => query(async () => Object.assign([[Buffer.from("7660266d", "hex")]], { columns: [{ name: "r", type: 700, table: 0, number: 0 }] })) };
     const nineText = { ...client(false), unsafe: () => query(async () => Object.assign([[Buffer.from("1.13657604e+33")]], { columns: [{ name: "r", type: 700, table: 0, number: 0 }] })) };
     assert.deepEqual(await execute(nine, probe, { id: 1 }), await execute(nineText, probe, { id: 1 }));
     assert.deepEqual(fromBinary, [{
-      n: 1234, ok: true, f8: 1.5, f4: 1.1, bytes: Buffer.of(1, 255), bounded: [1, null], grid: [[1.5, 2], [3, 4]], midnight: "24:00:00", noon: "12:00:00.05",
+      n: 1234, ok: true, f8: 1.5, wide: 1e16, f4: 1.1, minus: -0, bytes: Buffer.of(1, 255), bounded: [1, null], grid: [[1.5, 2], [3, 4]], midnight: "24:00:00", noon: "12:00:00.05",
       price: "-12.5", nan: "NaN", small: "0.000012", far: "+010000-01-01T00:00:00.000000", bc: "-000001-06-01T12:00:00.000000", at: "2026-01-02T03:04:05.123456Z", forever: "infinity",
     }]);
     // A value whose length is not its type's binary form is refused, not misread.
@@ -596,50 +606,51 @@ test("Bun.sql 1.4.4 on Postgres: .raw()'s binary and text forms give the same ro
 });
 
 test("a Postgres array column holds one dimension, and an array the statement builds of arrays the levels it declares", async () => {
-  // Bun.sql parses an array's text itself, nested arrays included, which the run time is given.
-  const client = (rows: Record<string, unknown>[]) => ({ unsafe: async () => rows.map((r) => ({ ...r })), commitDistributed: async () => {} });
+  // Each value as the server writes it.
+  const client = (rows: Record<string, string | null>[]) => textPool(async () => ({ rows }));
   const flat: QueryModule<"postgres"> = { ...probe, columns: [["tags", "int[]"]] };
-  assert.deepEqual(await execute(client([{ tags: [1, null] }, { tags: [] }, { tags: null }]), flat, { id: 1 }), [{ tags: [1, null] }, { tags: [] }, { tags: null }]);
+  assert.deepEqual(await execute(client([{ tags: "{1,NULL}" }, { tags: "{}" }, { tags: null }]), flat, { id: 1 }), [{ tags: [1, null] }, { tags: [] }, { tags: null }]);
   await assert.rejects(
-    async () => execute(client([{ tags: [1] }, { tags: [[1, 2], [3, 4]] }]), flat, { id: 1 }),
-    /^TypeError: Column "tags" holds an array of 2 dimensions, and its type has one: Reylo types a Postgres array column with one dimension, which Postgres doesn't enforce\. Select to_jsonb\(tags\) to read it as JSON, or set allow_nested_arrays: true in \.reylo\.yaml to type it at any depth\.$/,
+    async () => execute(client([{ tags: "{1}" }, { tags: "{{1,2},{3,4}}" }]), flat, { id: 1 }),
+    /^TypeError: Column "tags" holds an array of more than one dimension, and its type has one: Postgres doesn't enforce the dimensions a type declares\. Select to_jsonb\("tags"\) to read it as JSON, or, unless it holds JSON, set allow_nested_arrays: true in \.reylo\.yaml to type it at any depth\.$/,
   );
   // array_agg(tags) over an int4[] column: two levels, the elements' own arrays.
   const built: QueryModule<"postgres"> = { ...probe, columns: [["all_tags", "int[][]"]] };
-  assert.deepEqual(await execute(client([{ all_tags: [[1, 2], [3, 4]] }]), built, { id: 1 }), [{ all_tags: [[1, 2], [3, 4]] }]);
-  await assert.rejects(async () => execute(client([{ all_tags: [[[1]]] }]), built, { id: 1 }), /^TypeError: Column "all_tags" holds an array of 3 dimensions, and its type has 2: an array column it collects holds more than one dimension, which Postgres doesn't enforce\. Collect to_jsonb\(<that column>\) instead to read it as JSON\.$/);
+  assert.deepEqual(await execute(client([{ all_tags: "{{1,2},{3,4}}" }]), built, { id: 1 }), [{ all_tags: [[1, 2], [3, 4]] }]);
+  await assert.rejects(async () => execute(client([{ all_tags: "{{{1}}}" }]), built, { id: 1 }), /^TypeError: Column "all_tags" holds an array of more than 2 dimensions/);
   // Under `allow_nested_arrays: true` the module says so, and nothing is refused.
   const nesting: QueryModule<"postgres"> = { ...flat, nestedArrays: true };
-  assert.deepEqual(await execute(client([{ tags: [[1, 2], [3, 4]] }]), nesting, { id: 1 }), [{ tags: [[1, 2], [3, 4]] }]);
+  assert.deepEqual(await execute(client([{ tags: "{{1,2},{3,4}}" }]), nesting, { id: 1 }), [{ tags: [[1, 2], [3, 4]] }]);
   // An array of NULLs at the top is one dimension: a NULL is never a nested array.
-  assert.deepEqual(await execute(client([{ tags: [null, null] }]), flat, { id: 1 }), [{ tags: [null, null] }]);
+  assert.deepEqual(await execute(client([{ tags: "{NULL,NULL}" }]), flat, { id: 1 }), [{ tags: [null, null] }]);
   // A vector is an array itself, and a JSON value may be one at any depth.
+  const deep = /Column "\w+" holds an array of (2 dimensions|more than one dimension), and its type has one:/;
   const vectors: QueryModule<"postgres"> = { ...probe, columns: [["v", "vector[]"]] };
-  assert.deepEqual(await execute(client([{ v: [null, [1, 2]] }]), vectors, { id: 1 }), [{ v: [null, [1, 2]] }]);
-  await assert.rejects(async () => execute(client([{ v: [[[1, 2]]] }]), vectors, { id: 1 }), /Column "v" holds an array of 2 dimensions, and its type has one:/);
-  // A level of NULL vectors is a level, as a parameter tells it: `{{NULL,NULL}}` has two dimensions.
-  await assert.rejects(async () => execute(client([{ v: [[null, null]] }]), vectors, { id: 1 }), /Column "v" holds an array of 2 dimensions, and its type has one:/);
+  assert.deepEqual(await execute(client([{ v: '{NULL,"[1,2]"}' }]), vectors, { id: 1 }), [{ v: [null, [1, 2]] }]);
+  await assert.rejects(async () => execute(client([{ v: '{{"[1,2]"}}' }]), vectors, { id: 1 }), deep);
+  // A level of NULL vectors is a level: `{{NULL,NULL}}` has two dimensions.
+  await assert.rejects(async () => execute(client([{ v: "{{NULL,NULL}}" }]), vectors, { id: 1 }), deep);
   const segments: QueryModule<"postgres"> = { ...probe, columns: [["s", "lseg[]"], ["m", "multirange:int[]"]] };
-  assert.deepEqual(await execute(client([{ s: [[{ x: 0, y: 0 }, { x: 1, y: 1 }], null], m: [[], [{ lower: 1, upper: 3, bounds: "[)" }]] }]), segments, { id: 1 }), [{ s: [[{ x: 0, y: 0 }, { x: 1, y: 1 }], null], m: [[], [{ lower: 1, upper: 3, bounds: "[)" }]] }]);
-  await assert.rejects(async () => execute(client([{ s: [[null]], m: null }]), segments, { id: 1 }), /Column "s" holds an array of 2 dimensions/);
+  assert.deepEqual(await execute(client([{ s: '{"[(0,0),(1,1)]",NULL}', m: '{"{}","{[1,3)}"}' }]), segments, { id: 1 }), [{ s: [[{ x: 0, y: 0 }, { x: 1, y: 1 }], null], m: [[], [{ lower: 1, upper: 3, bounds: "[)" }]] }]);
+  await assert.rejects(async () => execute(client([{ s: "{{NULL}}", m: null }]), segments, { id: 1 }), deep);
   const docs: QueryModule<"postgres"> = { ...probe, columns: [["docs", "json[]"]] };
-  assert.deepEqual(await execute(client([{ docs: [[[1], { a: [2] }]] }]), docs, { id: 1 }), [{ docs: [[[1], { a: [2] }]] }]);
+  assert.deepEqual(await execute(client([{ docs: String.raw`{"[[1], {\"a\": [2]}]"}` }]), docs, { id: 1 }), [{ docs: [[[1], { a: [2] }]] }]);
   // An array a row value's field holds is held to the field's kind, in a column of rows, an array of them and a row inside a row.
   const pair = `(${JSON.stringify(["a", "int"])},${JSON.stringify(["b", "int[]"])})`;
   const rows: QueryModule<"postgres"> = { ...probe, columns: [["p", pair], ["ps", `${pair}[]`], ["outer", `(${JSON.stringify(["inner", pair])})`]] };
-  const plain = { p: { a: 1, b: [1, 2] }, ps: [{ a: 1, b: [3] }, null], outer: { inner: { a: 1, b: null } } };
-  assert.deepEqual(await execute(client([plain]), rows, { id: 1 }), [plain]);
-  await assert.rejects(async () => execute(client([{ ...plain, p: { a: 1, b: [[1, 2]] } }]), rows, { id: 1 }), /^TypeError: Column "p" holds, in its row value's field "b", an array of 2 dimensions, and its type has one:/);
+  const plain = { p: '(1,"{1,2}")', ps: '{"(1,{3})",NULL}', outer: '("(1,)")' };
+  assert.deepEqual(await execute(client([plain]), rows, { id: 1 }), [{ p: { a: 1, b: [1, 2] }, ps: [{ a: 1, b: [3] }, null], outer: { inner: { a: 1, b: null } } }]);
+  await assert.rejects(async () => execute(client([{ ...plain, p: '(1,"{{1,2}}")' }]), rows, { id: 1 }), /^TypeError: Column "p" holds, in its row value's field "b", an array of 2 dimensions, and its type has one:/);
   // A field of a row inside an array is read off the column only once the row is, so the error offers no field to select.
-  await assert.rejects(async () => execute(client([{ ...plain, ps: [null, { a: 1, b: [[3]] }] }]), rows, { id: 1 }), /Column "ps" holds, in its row value's field "b", an array of 2 dimensions, and its type has one: [^]* doesn't enforce\. Set allow_nested_arrays: true/);
-  await assert.rejects(async () => execute(client([{ ...plain, outer: { inner: { a: 1, b: [[[1]]] } } }]), rows, { id: 1 }), /Column "outer" holds, in its row value's field "inner\.b", an array of 3 dimensions/);
+  await assert.rejects(async () => execute(client([{ ...plain, ps: '{NULL,"(1,{{3}})"}' }]), rows, { id: 1 }), /Column "ps" holds, in its row value's field "b", an array of 2 dimensions, and its type has one: [^]* doesn't enforce\. Set allow_nested_arrays: true/);
+  await assert.rejects(async () => execute(client([{ ...plain, outer: '("(1,{{{1}}})")' }]), rows, { id: 1 }), /Column "outer" holds, in its row value's field "inner\.b", an array of 3 dimensions/);
   // The field to select is written with each name quoted, a keyword or mixed case included.
   const quoted: QueryModule<"postgres"> = { ...probe, columns: [["row", `(${JSON.stringify(["B", "int[]"])})`]] };
-  await assert.rejects(async () => execute(client([{ row: { B: [[1]] } }]), quoted, { id: 1 }), /Select to_jsonb\(\("row"\)\."B"\) to read that field as JSON/);
-  // Of two fields or columns of one name the row holds the last one's value, which only its own kind holds to its dimensions.
-  const twice: QueryModule<"postgres"> = { ...probe, columns: [["x", "int[]"], ["x", "int[][]"], ["r", `(${JSON.stringify(["y", "int[]"])},${JSON.stringify(["y", "int[][]"])})`]] };
-  assert.deepEqual(await execute(client([{ x: [[1]], r: { y: [[2]] } }]), twice, { id: 1 }), [{ x: [[1]], r: { y: [[2]] } }]);
-  await assert.rejects(async () => execute(client([{ x: [[1]], r: { y: [[[2]]] } }]), twice, { id: 1 }), /Column "r" holds, in its row value's field "y", an array of 3 dimensions, and its type has 2: .* Select to_jsonb\(\("r"\)\."y"\) to read that field as JSON/);
+  await assert.rejects(async () => execute(client([{ row: "({{1}})" }]), quoted, { id: 1 }), /Select to_jsonb\(\("row"\)\."B"\) to read that field as JSON/);
+  // Of two fields of one name the row holds the last one's value, which only its own kind holds to its dimensions.
+  const twice: QueryModule<"postgres"> = { ...probe, columns: [["r", `(${JSON.stringify(["y", "int[]"])},${JSON.stringify(["y", "int[][]"])})`]] };
+  assert.deepEqual(await execute(client([{ r: "({{1}},{{2}})" }]), twice, { id: 1 }), [{ r: { y: [[2]] } }]);
+  await assert.rejects(async () => execute(client([{ r: "({1},{{{2}}})" }]), twice, { id: 1 }), /Column "r" holds, in its row value's field "y", an array of 3 dimensions, and its type has 2: .* Select to_jsonb\(\("r"\)\."y"\) to read that field as JSON/);
   // Under `allow_nested_arrays: true` each field is typed at any depth, and nothing is refused.
-  assert.deepEqual(await execute(client([{ ...plain, p: { a: 1, b: [[1, 2]] } }]), { ...rows, nestedArrays: true }, { id: 1 }), [{ ...plain, p: { a: 1, b: [[1, 2]] } }]);
+  assert.deepEqual((await execute(client([{ ...plain, p: '(1,"{{1,2}}")' }]), { ...rows, nestedArrays: true }, { id: 1 }))[0].p, { a: 1, b: [[1, 2]] });
 });

@@ -1,8 +1,9 @@
 // Runs every driver job in its own process (Node 26.7 by default, Node 24.19 for the second
 // node:sqlite row, Bun for Bun.sql and bun:sqlite), a few at a time, and writes results.json and
-// RESULTS.md. Usage: node runner.ts [--only <substring>] [--jobs <n>]
+// RESULTS.md. Usage: node runner.ts [--only <substring>[,<substring>…] [--merge]] [--jobs <n>]
+// With --merge, the jobs --only picks run, and the results are written over every job, the others
+// from the rows their last run left in .out/.
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -13,7 +14,8 @@ import type { Result } from "./lib/harness.ts";
 const root = new URL(".", import.meta.url).pathname;
 const repo = join(root, "../..");
 const argv = process.argv.slice(2);
-const only = argv.includes("--only") ? argv[argv.indexOf("--only") + 1] : undefined;
+const only = argv.includes("--only") ? argv[argv.indexOf("--only") + 1]!.split(",") : undefined;
+const merge = argv.includes("--merge");
 const parallel = argv.includes("--jobs") ? Number(argv[argv.indexOf("--jobs") + 1]) : Number(process.env.DM_JOBS ?? 4);
 const JOB_TIMEOUT = Number(process.env.DM_JOB_TIMEOUT ?? 300000);
 
@@ -57,8 +59,11 @@ for (const [alias, v] of [["mysql2-3", "3.24.5"], ["mysql2-315", "3.15.3"], ["my
   for (const [port, target] of mysqlServers) add({ id: `mysql2@${v}/${target}`, bin: NODE26, file: "drivers/mysql2.ts", args: ["--pkg", alias, "--version", v, "--port", port!, "--target", target!], meta: { pkg: "mysql2", version: v, target: target!, runtime: n26 } });
 }
 for (const [alias, v] of [["mariadb-3", "3.5.4"], ["mariadb-34", "3.4.5"], ["mariadb-2", "2.5.6"]]) {
-  for (const [port, target] of [["33406", "MySQL 8.4"]]) add({ id: `mariadb@${v}/${target}`, bin: NODE26, file: "drivers/mariadb.ts", args: ["--pkg", alias, "--version", v, "--port", port!, "--target", target!], meta: { pkg: "mariadb", version: v, target: target!, runtime: n26 } });
+  // mariadb 2 has no execute(), so it goes to the adapter that writes each value into the text.
+  for (const [port, target] of [["33406", "MySQL 8.4"]]) add({ id: `mariadb@${v}/${target}`, bin: NODE26, file: "drivers/mariadb.ts", args: ["--pkg", alias, "--version", v, "--port", port!, "--target", target!, "--adapter", v!.startsWith("2.") ? "mariadb-hyperdrive" : "mariadb"], meta: { pkg: "mariadb", version: v, target: target!, runtime: n26 } });
 }
+// The current mysql2 and mariadb through the adapters for a server that takes no prepared statement.
+for (const [driver, alias, v] of [["mysql2", "mysql2-3", "3.24.5"], ["mariadb", "mariadb-3", "3.5.4"]] as const) add({ id: `${driver}-hyperdrive@${v}/MySQL 8.4`, bin: NODE26, file: `drivers/${driver}.ts`, args: ["--pkg", alias, "--version", v, "--port", "33406", "--target", "MySQL 8.4", "--adapter", `${driver}-hyperdrive`], meta: { pkg: `${driver} (reylo/${driver}-hyperdrive)`, version: v, target: "MySQL 8.4", runtime: n26 } });
 for (const [port, target] of mysqlServers) add({ id: `bun-sql-mysql/${target}`, bin: BUN, file: "drivers/bunsql.ts", args: ["--adapter", "mysql", "--url", `mysql://root:porg@127.0.0.1:${port}/driver_matrix`, "--target", target!], meta: { pkg: "Bun.sql (mysql)", version: "1.4.4", target: target!, runtime: "bun" } });
 for (const [alias, v] of [["planetscale-2", "2.0.0"], ["planetscale-1", "1.20.2"]]) add({ id: `planetscale@${v}`, bin: NODE26, file: "drivers/planetscale.ts", args: ["--pkg", alias, "--version", v], meta: { pkg: "@planetscale/database", version: v, target: "MySQL 8.4 via ps-http-sim", runtime: n26 } });
 
@@ -106,7 +111,7 @@ add({ id: "sql.js@1.15.2", bin: NODE26, file: "drivers/wasm-sqlite.ts", args: ["
 add({ id: "d1/miniflare@4.20260730.0", bin: NODE26, file: "drivers/d1.ts", args: ["--pkg", "miniflare-4", "--version", "4.20260730.0"], meta: { pkg: "miniflare D1", version: "4.20260730.0", target: "D1 (Miniflare, local workerd)", runtime: n26 } });
 
 // Failing controls
-for (const c of ["pg", "sqlite"]) add({ id: `control/${c}`, bin: NODE26, file: "drivers/control.ts", args: ["--case", c], control: true, meta: { pkg: "control", version: c, target: "", runtime: n26 } });
+for (const c of ["pg", "sqlite", "stream"]) add({ id: `control/${c}`, bin: NODE26, file: "drivers/control.ts", args: ["--case", c], control: true, meta: { pkg: "control", version: c, target: "", runtime: n26 } });
 
 // ---------------------------------------------------------------------------------------------
 
@@ -171,28 +176,48 @@ function runOne(spec: Spec): Promise<JobRun> {
   });
 }
 
-async function pool<T, R>(items: T[], n: number, fn: (t: T) => Promise<R>): Promise<R[]> {
-  const results: R[] = new Array(items.length);
-  let next = 0;
-  await Promise.all(
-    Array.from({ length: Math.min(n, items.length) }, async () => {
-      while (next < items.length) {
-        const i = next++;
-        results[i] = await fn(items[i]!);
+/** The MySQL server a job writes to. Two transactions that each undo an insert at the end of one table hold the lock past its last row, and deadlock on their next one (S14c), so jobs on one server take turns. */
+const server = (s: Spec): string | undefined => (s.control ? undefined : /^MySQL \d+\.\d+/.exec(s.meta.target)?.[0]);
+
+/** Runs every job, `n` at a time, the next one being the first whose server is free. */
+async function pool(jobs: Spec[], n: number): Promise<JobRun[]> {
+  const results: JobRun[] = new Array(jobs.length);
+  const waiting = jobs.map((_, i) => i);
+  const busy = new Set<string>();
+  let running = 0;
+  await new Promise<void>((resolve, reject) => {
+    const fill = () => {
+      if (!waiting.length && !running) return resolve();
+      while (running < n) {
+        const at = waiting.findIndex((i) => !busy.has(server(jobs[i]!) ?? ""));
+        if (at === -1) return;
+        const [i] = waiting.splice(at, 1) as [number];
+        const on = server(jobs[i]!);
+        if (on) busy.add(on);
+        running++;
+        runOne(jobs[i]!).then((run) => {
+          results[i] = run;
+          if (on) busy.delete(on);
+          running--;
+          fill();
+        }, reject);
       }
-    }),
-  );
+    };
+    fill();
+  });
   return results;
 }
 
-const selected = only ? specs.filter((s) => s.id.includes(only)) : specs;
+const selected = only ? specs.filter((s) => only.some((o) => s.id.includes(o))) : specs;
+const reported = merge ? specs : selected;
+if (merge) for (const s of specs) if (!existsSync(join(outDir, `${slug(s.id)}.jsonl`))) throw new Error(`--merge: ${s.id} left no rows in .out/; run it too`);
 console.log(`running ${selected.length} jobs, ${parallel} at a time`);
-const runs = await pool(selected, parallel, runOne);
+const runs = await pool(selected, parallel);
 
 // Collect every record, and a row for each job that ended without finishing.
 const results: (Result & { control?: boolean; job: string })[] = [];
-for (const [i, spec] of selected.entries()) {
-  const run = runs[i]!;
+for (const spec of reported) {
+  const run = runs.find((r) => r.id === spec.id);
   const file = join(outDir, `${slug(spec.id)}.jsonl`);
   const lines = existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").filter(Boolean) : [];
   let done = false;
@@ -201,8 +226,9 @@ for (const [i, spec] of selected.entries()) {
     if (r.done) done = true;
     else results.push({ ...r, job: spec.id, ...(spec.control ? { control: true } : {}) });
   }
-  const reported = lines.some((l) => l.includes('"scenario":"setup"'));
-  if (!done && !reported) {
+  const setUp = lines.some((l) => l.includes('"scenario":"setup"'));
+  if (!done && !setUp) {
+    if (!run) throw new Error(`--merge: ${spec.id} did not finish the last time it ran; run it too`);
     const why = run.timedOut ? `the process was killed after ${JOB_TIMEOUT / 1000} s` : `the process exited with ${run.signal ?? `code ${run.exit}`} before finishing`;
     const tail = run.stderr.trim().split("\n").slice(-3).join(" / ");
     results.push({ ...spec.meta, job: spec.id, shape: "(job)", scenario: "process", status: "fail", live: true, error: `${why}${tail ? `: ${tail}` : ""}` });
@@ -212,21 +238,22 @@ for (const [i, spec] of selected.entries()) {
 // ---------------------------------------------------------------------------------------------
 // results.json
 
-const hash = (p: string) => createHash("sha256").update(readFileSync(join(repo, p))).digest("hex").slice(0, 12);
 let head = "?";
 let dirty = "?";
+let tree = "?";
 try {
   head = execFileSync("git", ["-C", repo, "rev-parse", "--short", "HEAD"], { encoding: "utf8" }).trim();
+  tree = execFileSync("git", ["-C", repo, "rev-parse", "--short", "HEAD:src"], { encoding: "utf8" }).trim();
   dirty = execFileSync("git", ["-C", repo, "status", "--porcelain", "--", "src"], { encoding: "utf8" }).trim() ? "yes" : "no";
 } catch {}
 const typecheckFile = join(root, "typecheck/results.json");
 const typecheck = existsSync(typecheckFile) ? JSON.parse(readFileSync(typecheckFile, "utf8")) : null;
 const meta = {
   generated: new Date().toISOString(),
-  src: { head, uncommittedChangesInSrc: dirty, "execute.ts": hash("src/execute.ts"), "index.ts": hash("src/index.ts") },
+  src: { head, uncommittedChangesInSrc: dirty, tree },
   runtimes: { node26: NODE26, node24: NODE24, bun: BUN },
 };
-if (!only) writeFileSync(join(root, "results.json"), JSON.stringify({ ...meta, jobs: runs, results, typecheck }, null, 2) + "\n");
+if (!only || merge) writeFileSync(join(root, "results.json"), JSON.stringify({ ...meta, jobs: runs, results, typecheck }, null, 2) + "\n");
 
 // ---------------------------------------------------------------------------------------------
 // RESULTS.md
@@ -237,16 +264,17 @@ const controls = results.filter((r) => r.control);
 const count = (rs: typeof results, s: string) => rs.filter((r) => r.status === s).length;
 const md: string[] = [];
 md.push("# Driver matrix results", "");
-md.push(`Generated ${meta.generated} by \`./run.sh\` against the working tree at ${head} (uncommitted changes in src/: ${dirty}; src/execute.ts ${meta.src["execute.ts"]}, src/index.ts ${meta.src["index.ts"]}). The report and the diagnoses are in [README.md](README.md).`, "");
-md.push(`${real.length} rows: ${count(real, "pass")} pass, ${count(real, "fail")} fail, ${count(real, "unsupported")} unsupported (reylo refuses them with its own TypeError, as its contract says), ${count(real, "skip")} skip, ${count(real, "not run")} not run. Failing controls: ${count(controls, "fail")} of ${controls.length} control rows fail, as designed.`, "");
+md.push(`Generated ${meta.generated} by \`./run.sh\` against the working tree at ${head} (uncommitted changes in src/: ${dirty}; src/ is git tree ${tree}). The report and the diagnoses are in [README.md](README.md).`, "");
+if (merge) md.push(`Merged: ${runs.length} of the ${specs.length} jobs ran at this commit (\`--only ${only?.join(",")} --merge\`), and the others' rows are from their last run before it.`, "");
+md.push(`${real.length} rows: ${count(real, "pass")} pass, ${count(real, "fail")} fail, ${count(real, "unsupported")} unsupported (reylo refuses them with its own TypeError, as its contract says), ${count(real, "documented")} documented (a call nobody awaited outlived the app's rollback, as the docs say it may), ${count(real, "skip")} skip, ${count(real, "not run")} not run. Failing controls: ${count(controls, "fail")} of ${controls.length} control rows fail, as designed.`, "");
 
 md.push("## Per job", "");
-md.push("| Package@version | Runtime | Target | Pass | Fail | Unsupported | Skip | Not run |", "| --- | --- | --- | --- | --- | --- | --- | --- |");
+md.push("| Package@version | Runtime | Target | Pass | Fail | Unsupported | Documented | Skip | Not run |", "| --- | --- | --- | --- | --- | --- | --- | --- | --- |");
 const jobs = [...new Set(real.map((r) => r.job))];
 for (const j of jobs) {
   const rs = real.filter((r) => r.job === j);
   const r0 = rs[0]!;
-  md.push(`| ${cell(`${r0.pkg}@${r0.version}`)} | ${cell(r0.runtime)} | ${cell(r0.target)} | ${count(rs, "pass")} | ${count(rs, "fail")} | ${count(rs, "unsupported")} | ${count(rs, "skip")} | ${count(rs, "not run")} |`);
+  md.push(`| ${cell(`${r0.pkg}@${r0.version}`)} | ${cell(r0.runtime)} | ${cell(r0.target)} | ${count(rs, "pass")} | ${count(rs, "fail")} | ${count(rs, "unsupported")} | ${count(rs, "documented")} | ${count(rs, "skip")} | ${count(rs, "not run")} |`);
 }
 md.push("");
 
@@ -272,7 +300,7 @@ const list = (s: Set<string>) => [...s].join(", ");
 for (const g of merged.values()) md.push(`| ${cell(g.r.pkg)} | ${cell(list(g.versions))} | ${cell(list(g.runtimes))} | ${cell(list(g.targets))} | ${cell(g.r.shape)} | ${cell(g.scenarios)} | ${cell(g.r.status === "not run" ? `not run: ${g.r.error}` : g.r.error)} |`);
 md.push("");
 
-md.push("## Unsupported by design", "", "Rows where reylo refuses the client or the statement with its own TypeError, which is its contract for that shape: the row checks the refusal (its message, and for PlanetScale 2.0 that its cause is the driver's error).", "");
+md.push("## Unsupported by design", "", "Rows where reylo refuses the client, or each statement on it, with its own TypeError, which is its contract for that shape: the row checks the refusal's message, on reads and on writes, with parameters and without, and that nothing was written.", "");
 md.push("| Package | Versions | Runtimes | Shape | Scenarios | reylo's refusal |", "| --- | --- | --- | --- | --- | --- |");
 const unsup = new Map<string, { r: Result; scenarios: Set<string>; versions: Set<string>; runtimes: Set<string> }>();
 for (const r of real.filter((r) => r.status === "unsupported")) {
@@ -286,21 +314,26 @@ for (const r of real.filter((r) => r.status === "unsupported")) {
 for (const g of unsup.values()) md.push(`| ${cell(g.r.pkg)} | ${cell([...g.versions].join(", "))} | ${cell([...g.runtimes].join(", "))} | ${cell(g.r.shape)} | ${cell([...g.scenarios].join(", "))} | ${cell(g.r.detail)} |`);
 md.push("");
 
+md.push("## Documented", "", "Calls nobody awaited whose writes outlived the app's own rollback. The docs say to await every call, and the driver alone leaves the same rows.", "");
+md.push("| Package | Version | Target | Shape | Scenario | What was left |", "| --- | --- | --- | --- | --- | --- |");
+for (const r of real.filter((r) => r.status === "documented")) md.push(`| ${cell(r.pkg)} | ${cell(r.version)} | ${cell(r.target)} | ${cell(r.shape)} | ${cell(r.scenario.split(" ")[0])} | ${cell(r.detail)} |`);
+md.push("");
+
 md.push("## Failing controls", "", "Deliberately broken clients (drivers/control.ts). Every row marked FAIL here is a scenario that caught the breakage; a pass is a scenario the breakage does not touch.", "");
 md.push("| Control | Shape | Scenario | Result | Error |", "| --- | --- | --- | --- | --- |");
 for (const r of controls) md.push(`| ${cell(`${r.pkg}/${r.version}`)} | ${cell(r.shape)} | ${cell(r.scenario)} | ${r.status.toUpperCase()} | ${cell(r.error)} |`);
 md.push("");
 
 if (typecheck) {
-  md.push("## Type check", "", `\`tsc\` ${cell(typecheck.tsc)} over typecheck/cases.ts: every client and transaction object passed to a query's run (ClientFor<D>), and the type run returns. Details in [typecheck/RESULTS.md](typecheck/RESULTS.md).`, "");
+  md.push("## Type check", "", `\`tsc\` ${cell(typecheck.tsc)} over typecheck/cases.ts: every client and transaction object passed to its own adapter and to others, and the types the adapter's methods take and return. Details in [typecheck/RESULTS.md](typecheck/RESULTS.md).`, "");
   md.push(`${typecheck.summary}`, "");
 }
 
 md.push("## Every row", "");
-md.push("| Package@version | Runtime | Target | Shape | Scenario | Result | Error or detail |", "| --- | --- | --- | --- | --- | --- | --- |");
-for (const r of real) md.push(`| ${cell(`${r.pkg}@${r.version}`)} | ${cell(r.runtime)} | ${cell(r.target)} | ${cell(r.shape)} | ${cell(r.scenario)} | ${r.status === "pass" ? "pass" : r.status.toUpperCase()} | ${cell(r.error ?? r.detail ?? "")} |`);
+md.push("| Package@version | Runtime | Target | Shape | Adapter | Scenario | Result | Error or detail |", "| --- | --- | --- | --- | --- | --- | --- | --- |");
+for (const r of real) md.push(`| ${cell(`${r.pkg}@${r.version}`)} | ${cell(r.runtime)} | ${cell(r.target)} | ${cell(r.shape)} | ${r.adapter ? `reylo/${r.adapter}` : ""} | ${cell(r.scenario)} | ${r.status === "pass" ? "pass" : r.status.toUpperCase()} | ${cell(r.error ?? r.detail ?? "")} |`);
 md.push("");
-if (!only) writeFileSync(join(root, "RESULTS.md"), md.join("\n"));
+if (!only || merge) writeFileSync(join(root, "RESULTS.md"), md.join("\n"));
 
-console.log(`\n${real.length} rows: ${count(real, "pass")} pass, ${count(real, "fail")} fail, ${count(real, "unsupported")} unsupported, ${count(real, "skip")} skip, ${count(real, "not run")} not run; controls ${count(controls, "fail")}/${controls.length} failing as designed`);
-if (only) console.log("(--only: results.json and RESULTS.md were not rewritten)");
+console.log(`\n${real.length} rows: ${count(real, "pass")} pass, ${count(real, "fail")} fail, ${count(real, "unsupported")} unsupported, ${count(real, "documented")} documented, ${count(real, "skip")} skip, ${count(real, "not run")} not run; controls ${count(controls, "fail")}/${controls.length} failing as designed`);
+if (only && !merge) console.log("(--only: results.json and RESULTS.md were not rewritten)");

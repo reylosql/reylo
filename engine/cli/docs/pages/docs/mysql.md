@@ -122,7 +122,7 @@ A `BIGINT`, signed or unsigned, comes back as a JavaScript `bigint`. So do `COUN
 ```ts
 import countOrders from "./my_count_orders.sql";
 
-const counts = await countOrders.run(db);
+const counts = await db.run(countOrders);
 //    ^? const counts: {
 //           total: bigint;
 //           total_number: number;
@@ -160,7 +160,7 @@ No value comes back as a `Date`. Each is the text MySQL writes, with a `T` betwe
 ```ts
 import orderDates from "./my_order_dates.sql";
 
-const order = await orderDates.run(db, { id: 1 });
+const order = await db.run(orderDates, { id: 1 });
 //    ^? const order: {
 //           placed_at: string;
 //           ships_on: string | null;
@@ -195,7 +195,7 @@ MySQL has no boolean type: a `BOOLEAN` column is a `TINYINT(1)`, and a compariso
 ```ts
 import userFlags from "./my_user_flags.sql";
 
-const rows = await userFlags.run(db);
+const rows = await db.run(userFlags);
 //    ^? const rows: {
 //           id: number;
 //           active: boolean;
@@ -251,7 +251,7 @@ A constrained column gets its schema's type:
 ```ts
 import events from "./my_events.sql";
 
-const rows = await events.run(db);
+const rows = await db.run(events);
 //    ^? const rows: {
 //           kind: string;
 //           payload: {
@@ -274,7 +274,7 @@ JSON your query builds with `json_object`, `json_array`, `json_arrayagg`, and `j
 ```ts
 import orderSummaries from "./my_order_summaries.sql";
 
-const rows = await orderSummaries.run(db);
+const rows = await db.run(orderSummaries);
 //    ^? const rows: {
 //           name: string;
 //           summary: {
@@ -302,7 +302,7 @@ A schema's type carries through `json_arrayagg`:
 ```ts
 import eventsByKind from "./my_events_by_kind.sql";
 
-const groups = await eventsByKind.run(db);
+const groups = await db.run(eventsByKind);
 //    ^? const groups: {
 //           kind: string;
 //           payloads: {
@@ -469,20 +469,18 @@ Reylo infers [how many rows](https://reylo.dev/docs?example=unique-keys#inferenc
   - under `WITH ROLLUP`
 - **An unnamed expression** among several columns is a type error where its text isn't an identifier, as with `count(*)`: MySQL names the column by that text, which a driver that writes values into the statement fills in. Name it with `as`.
 
-To read a new row's id, select `last_insert_id()` on the connection that ran the insert:
+To read a new row's id, select `last_insert_id()` in the transaction that ran the insert:
 
 `main.ts`:
 
 ```ts
-import mysql from "mysql2/promise";
 import lastInsertId from "./my_last_insert_id.sql";
 
-const db = mysql.createPool(process.env.DATABASE_URL!);
-const conn = await db.getConnection();
-// … run an insert on conn, then:
-const { id } = await lastInsertId.run(conn);
-//      ^? const id: bigint
-conn.release();
+await db.transaction(async (tx) => {
+  // … run an insert on tx, then:
+  const { id } = await tx.run(lastInsertId);
+  //      ^? const id: bigint
+});
 ```
 
 `my_last_insert_id.sql`:
@@ -549,7 +547,7 @@ A date or time parameter takes the text, never a `Date`, since drivers convert a
 ```ts
 import ordersSince from "./my_orders_since.sql";
 
-await ordersSince.run(db, { since: "2026-10-12 19:06:48" });
+await db.run(ordersSince, { since: "2026-10-12 19:06:48" });
 ```
 
 `my_orders_since.sql`:
@@ -662,7 +660,7 @@ When the query fires no trigger and calls only MySQL's own functions, its error 
 
 Reylo decodes its query results itself, so your client's options don't affect Reylo's queries, or the reverse. Type checking reads your schema over its own connection, whatever driver your app uses.
 
-Bundled queries and generated files keep only drivers from `package.json` and Bun, or every driver when none are listed. Name the drivers yourself with [`js.drivers`](https://reylo.dev/docs/configuration#jsdrivers). MySQL drivers check an [`AbortSignal`](https://reylo.dev/docs/typescript/api#cancellation) before sending only; running queries finish normally.
+MySQL drivers check an [`AbortSignal`](https://reylo.dev/docs/typescript/api#cancellation) before sending only; running queries finish normally.
 
 Each example below runs this query:
 
@@ -672,83 +670,63 @@ select id, name, email from users where id = :id
 
 ### `mysql2`
 
-Pass a pool or a connection, from either API. A connection taken from a pool can run a transaction:
+Pass a pool or a connection, from `mysql2/promise` or `mysql2`:
 
 `main.ts`:
 
 ```ts
 import mysql from "mysql2/promise";
-import mysqlCallbacks from "mysql2";
+import { reylo } from "reylo/mysql2";
 import getUser from "./my_get_user.sql";
 
-const db = mysql.createPool(process.env.DATABASE_URL!);
-const user = await getUser.run(db, { id: 1 });
-
-const conn = await db.getConnection();
-await conn.beginTransaction();
-await getUser.run(conn, { id: 1 });
-await conn.commit();
-conn.release();
-
-const callbackPool = mysqlCallbacks.createPool(process.env.DATABASE_URL!);
-await getUser.run(callbackPool, { id: 1 });
+const db = reylo(mysql.createPool(process.env.DATABASE_URL!));
+const user = await db.run(getUser, { id: 1 });
 ```
 
-Reylo runs each query through `mysql2`'s `execute()`, which prepares it first. Where the server refuses prepared statements, as Hyperdrive does, Reylo writes the values into the statement and uses `query()`:
+Reylo runs each query through `mysql2`'s `execute()`, which prepares it first.
+
+- Before `mysql2` 3.23.4, a `TIME` fraction loses its leading zeros, so `12:00:00.05` comes back as `12:00:00.500000`. Use 3.23.4 or later.
+- `.run()` refuses a `BIT` parameter holding 2^53 or more before sending it. Because `mysql2` sends such a value as text, MySQL can't read it into a `BIT` accurately. For larger values, pass a structured parameter such as `:rows::rows(id int not null, mask bit(64))`, or use `mariadb`, `Bun.sql`, or PlanetScale.
+
+For a server that refuses prepared statements, such as [Cloudflare Hyperdrive](https://reylo.dev/docs/hyperdrive), use `reylo/mysql2-hyperdrive`. It writes the values into the statement and calls `query()`:
+
+`main.ts`:
+
+```ts
+import { reylo } from "reylo/mysql2-hyperdrive";
+```
+
+What differs there:
 
 - A `FLOAT` column comes back with the 6 significant digits MySQL sends as text, so `1.100000023841858` reads as `1.1`.
-- A custom `queryFormat` is refused there, since it would rewrite each statement. So is a non-ASCII value where the connection or the session reads text in a charset other than UTF-8, as after `SET NAMES`.
-
-Before `mysql2` 3.23.4, a `TIME` fraction loses its leading zeros, so `12:00:00.05` comes back as `12:00:00.500000`. Use 3.23.4 or later.
-
-Over `execute()`, `.run()` refuses a `BIT` parameter holding 2^53 or more before sending it. Because `mysql2` sends such a value as text, MySQL can't read it into a `BIT` accurately. For larger values, pass a structured parameter such as `:rows::rows(id int not null, mask bit(64))`, or use `mariadb`, `Bun.sql`, or PlanetScale.
+- A custom `queryFormat` is refused, since it would rewrite each statement. So is a non-ASCII value where the connection or the session reads text in a charset other than UTF-8, as after `SET NAMES`.
 
 ### `mariadb`
 
-The `mariadb` driver works with a MySQL server. The type check refuses a MariaDB server. It takes only a `mariadb://` URL, which Reylo reads as MySQL. Pass a pool or a connection, from either API. A connection taken from a pool can run a transaction:
+The `mariadb` driver works with a MySQL server. The type check refuses a MariaDB server. It takes only a `mariadb://` URL, which Reylo reads as MySQL. Pass a pool or a connection, from `mariadb` or `mariadb/callback`:
 
 `main.ts`:
 
 ```ts
 import mariadb from "mariadb";
-import mariadbCallbacks from "mariadb/callback";
+import { reylo } from "reylo/mariadb";
 import getUser from "./my_get_user.sql";
 
-const db = mariadb.createPool(process.env.DATABASE_URL!);
-const user = await getUser.run(db, { id: 1 });
-
-const conn = await db.getConnection();
-await conn.beginTransaction();
-await getUser.run(conn, { id: 1 });
-await conn.commit();
-await conn.release();
-
-const callbackPool = mariadbCallbacks.createPool(process.env.DATABASE_URL!);
-await getUser.run(callbackPool, { id: 1 });
+const db = reylo(mariadb.createPool(process.env.DATABASE_URL!));
+const user = await db.run(getUser, { id: 1 });
 ```
 
-Reylo runs each query through the driver's `execute()`, which binds each value. Connect with utf8mb4: the driver writes text in the connection's charset, and stores a character that charset lacks as another. The driver may send the statement a round trip after `.run()` is called, so await `.run()` before the connection's own `commit()` or `rollback()`.
+Reylo runs each query through the driver's `execute()`, which binds each value. Connect with utf8mb4: the driver writes text in the connection's charset, and stores a character that charset lacks as another. In a transaction your app opened, await every call before ending it or use [`db.transaction()`](https://reylo.dev/docs/typescript/api#transactions).
 
-It also works through Cloudflare Hyperdrive, in a Worker with Node's APIs. Hyperdrive refuses prepared statements, so Reylo uses `query()` there. Connect it with the fields of the binding:
+For a server that refuses prepared statements, such as [Cloudflare Hyperdrive](https://reylo.dev/docs/hyperdrive), use `reylo/mariadb-hyperdrive`. Use it for `mariadb` 2 as well, which has no `execute()`:
 
-`worker.ts`:
+`main.ts`:
 
 ```ts
-import mariadb from "mariadb";
-import getUser from "./my_get_user.sql";
-
-export default {
-  async fetch(request: Request, env: { HYPERDRIVE: Hyperdrive }) {
-    const { host, port, user, password, database } = env.HYPERDRIVE;
-    const conn = await mariadb.createConnection({ host, port, user, password, database });
-    const row = await getUser.run(conn, { id: 1 });
-    await conn.end();
-    return Response.json(row);
-  },
-};
+import { reylo } from "reylo/mariadb-hyperdrive";
 ```
 
-Through `query()`, as there and on `mariadb` 2, Reylo writes each value into the statement itself and hands the finished SQL to the driver. A statement whose strings `sql_mode` reads differently (`NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES`) runs only on a session whose `sql_mode` reads them as the server Reylo typed it against did. It also refuses:
+There, Reylo writes each value into the statement itself and hands the finished SQL to the driver's `query()`. A statement whose strings `sql_mode` reads differently (`NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES`) runs only on a session whose `sql_mode` reads them as the server Reylo typed it against did. It also refuses:
 
 - A non-ASCII value where the driver or the session uses a charset other than UTF-8.
 - An array, or a hand-written query without `marks`.
@@ -761,12 +739,11 @@ Pass a connection, or the transaction it hands its callback:
 
 ```ts
 import { connect } from "@planetscale/database";
+import { reylo } from "reylo/planetscale";
 import getUser from "./my_get_user.sql";
 
-const db = connect({ url: process.env.DATABASE_URL! });
-const user = await getUser.run(db, { id: 1 });
-
-await db.transaction((tx) => getUser.run(tx, { id: 1 }));
+const db = reylo(connect({ url: process.env.DATABASE_URL! }));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 Use `@planetscale/database` 1.14 or later. Earlier 1.x releases quote `bigint` parameters, so MySQL compares them as floats. Version 2.0 isn't supported, since it can't bind parameters.
@@ -781,39 +758,31 @@ Pass the client, or a transaction, savepoint or reserved connection taken from i
 
 ```ts
 import { SQL } from "bun";
+import { reylo } from "reylo/bun-sql";
 import getUser from "./my_get_user.sql";
 
-const db = new SQL(process.env.DATABASE_URL!);
-const user = await getUser.run(db, { id: 1 });
-
-await db.begin(async (tx) => {
-  await getUser.run(tx, { id: 1 });
-  await tx.savepoint((sp) => getUser.run(sp, { id: 1 }));
-});
-
-const reserved = await db.reserve();
-await getUser.run(reserved, { id: 1 });
-reserved.release();
+const db = reylo(new SQL(process.env.DATABASE_URL!));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 Bun loses the microseconds of a `DATETIME` before Reylo sees them. Before Bun 1.4.4, it also drops all-zero and `TIME` fractions, and can return a `DECIMAL` as a `bigint`. Bun 1.4 can't read a `VECTOR` at all, so select `vector_to_string(v)` instead. Bun also parses JSON before Reylo sees it, so a `DECIMAL` inside JSON throws unless cast to text.
 
 ### Drizzle
 
-Pass a Drizzle connection made over `mysql2` or PlanetScale, or a transaction or savepoint taken from it:
+Pass a Drizzle connection to the `reylo()` of the driver under it: `reylo/mysql2` or `reylo/planetscale`. To join a transaction Drizzle opened, wrap its `tx`:
 
 `main.ts`:
 
 ```ts
 import { drizzle } from "drizzle-orm/mysql2";
+import { reylo } from "reylo/mysql2";
 import getUser from "./my_get_user.sql";
 
 const db = drizzle(process.env.DATABASE_URL!);
-const user = await getUser.run(db, { id: 1 });
+const user = await reylo(db).run(getUser, { id: 1 });
 
 await db.transaction(async (tx) => {
-  await getUser.run(tx, { id: 1 });
-  await tx.transaction((sp) => getUser.run(sp, { id: 1 }));
+  await reylo(tx).run(getUser, { id: 1 });
 });
 ```
 
@@ -825,18 +794,14 @@ Pass a Knex instance over `mysql2` or `mariadb`, or a transaction or savepoint t
 
 ```ts
 import knex from "knex";
+import { reylo } from "reylo/knex";
 import getUser from "./my_get_user.sql";
 
-const db = knex({ client: "mysql2", connection: process.env.DATABASE_URL! });
-const user = await getUser.run(db, { id: 1 });
-
-await db.transaction(async (trx) => {
-  await getUser.run(trx, { id: 1 });
-  await trx.transaction((sp) => getUser.run(sp, { id: 1 }));
-});
+const db = reylo(knex({ client: "mysql2", connection: process.env.DATABASE_URL! }));
+const user = await db.run(getUser, { id: 1 });
 ```
 
-An abort with `{ signal }` also stops waiting for a connection from Knex's pool.
+An abort with `{ signal }` also stops waiting for a connection from Knex's pool. Knex isn't supported through Hyperdrive. Pass its driver's pool to `reylo/mysql2-hyperdrive` or `reylo/mariadb-hyperdrive` instead.
 
 ### Effect (preview)
 
@@ -862,7 +827,7 @@ const program = Effect.gen(function* () {
 await Effect.runPromise(program.pipe(Effect.provide(db)));
 ```
 
-Requires Effect 4.1.6 or later. Passing an Effect `SqlClient` to `.run()` throws. Database errors fail the Effect with `SqlError`, while refused values and row-count mismatches are defects.
+Requires Effect 4.1.6 or later. Database errors fail the Effect with `SqlError`, while refused values and row-count mismatches are defects.
 
 ## Migrations
 

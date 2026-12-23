@@ -648,7 +648,7 @@ declare const request: Request;
 import searchPosts from "./search_posts.sql";
 
 // POST /posts/search with { "q": "sql", "status": "draft" }
-const posts = await searchPosts.run(db, { filters: await request.json() });
+const posts = await db.run(searchPosts, { filters: await request.json() });
 ```
 
 Each filter read with `->>` is a value the database can plan with. On Postgres and MySQL, a filter left out drops out of the plan, and one given can use an index.
@@ -1389,7 +1389,7 @@ Reylo also checks the value against the schema when you call `.run()`:
 import recordClick from "./record_click.sql";
 
 // type-checks, but .run() rejects it: x must be an integer
-await recordClick.run(db, { payload: { x: 1.5, y: 20 } });
+await db.run(recordClick, { payload: { x: 1.5, y: 20 } });
 ```
 
 An integer also takes a `bigint`, which stays exact past 2^53:
@@ -1397,10 +1397,10 @@ An integer also takes a `bigint`, which stays exact past 2^53:
 ```ts twoslash
 import recordClick from "./record_click.sql";
 
-await recordClick.run(db, { payload: { x: 9007199254740993n, y: 20 } });
+await db.run(recordClick, { payload: { x: 9007199254740993n, y: 20 } });
 
 // .run() rejects a number past 2^53, which JavaScript has already rounded
-await recordClick.run(db, { payload: { x: 9007199254740993, y: 20 } });
+await db.run(recordClick, { payload: { x: 9007199254740993, y: 20 } });
 ```
 
 A schema can nest objects and arrays, and check every value in them:
@@ -1697,12 +1697,10 @@ cross join jsonb_to_recordset(u.posts) as p(title text)
 On MySQL, a `with` only reads. So the users and the posts are two statements in one transaction:
 
 ```ts twoslash tab="main.ts"
-import mysql from "mysql2/promise";
 import insertUsers, { type Params } from "./insert_users.sql";
 //                         ^?
 import insertPosts from "./insert_posts.sql";
 
-const db = mysql.createPool(process.env.DATABASE_URL!);
 const users = [
   {
     name: "Ada",
@@ -1711,18 +1709,10 @@ const users = [
   },
 ];
 
-const conn = await db.getConnection();
-try {
-  await conn.beginTransaction();
-  await insertUsers.run(conn, { users });
-  await insertPosts.run(conn, { users });
-  await conn.commit();
-} catch (error) {
-  await conn.rollback();
-  throw error;
-} finally {
-  conn.release();
-}
+await db.transaction(async (tx) => {
+  await tx.run(insertUsers, { users });
+  await tx.run(insertPosts, { users });
+});
 ```
 
 ```sql tab="insert_users.sql"
@@ -1785,11 +1775,12 @@ On SQLite, a `with` only reads. So the users and the posts are two statements in
 
 ```ts twoslash tab="main.ts"
 import Database from "better-sqlite3";
+import { reylo } from "reylo/better-sqlite3";
 import insertUsers, { type Params } from "./insert_users.sql";
 //                         ^?
 import insertPosts from "./insert_posts.sql";
 
-const db = new Database("app.db");
+const db = reylo(new Database("app.db"));
 const users = [
   {
     name: "Ada",
@@ -1798,10 +1789,10 @@ const users = [
   },
 ];
 
-db.transaction(() => {
-  insertUsers.runSync(db, { users });
-  insertPosts.runSync(db, { users });
-})();
+db.transaction((tx) => {
+  tx.run(insertUsers, { users });
+  tx.run(insertPosts, { users });
+});
 ```
 
 ```sql tab="insert_users.sql"
@@ -1858,7 +1849,6 @@ join json_each(u.value -> 'posts') as p
 On SQL Server, a `with` only reads, so the users and the posts are two statements, run in one transaction:
 
 ```ts twoslash tab="main.ts"
-import sql from "mssql";
 import insertUsers, { type Params } from "./insert_users.sql";
 //                         ^?
 import insertPosts from "./insert_posts.sql";
@@ -1871,16 +1861,10 @@ const users = [
   },
 ];
 
-const tx = new sql.Transaction(db);
-await tx.begin();
-try {
-  await insertUsers.run(tx, { users });
-  await insertPosts.run(tx, { users });
-  await tx.commit();
-} catch (error) {
-  await tx.rollback();
-  throw error;
-}
+await db.transaction(async (tx) => {
+  await tx.run(insertUsers, { users });
+  await tx.run(insertPosts, { users });
+});
 ```
 
 ```sql tab="insert_users.sql"

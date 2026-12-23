@@ -1,3 +1,4 @@
+import { reylo, type Client } from "reylo/pg";
 import query from "./query.sql";
 import type { Row, Params } from "./query.sql";
 
@@ -18,5 +19,6 @@ const a: ExpectedRow = null! as Row;
 const b: Row = null! as ExpectedRow;
 const c: { id: number } = null! as Params;
 const d: Params = null! as { id: number };
-declare const pool: { query(text: string, values?: unknown[]): Promise<{ rows: unknown[] }> };
-const e: ExpectedRow | null = await query.run(pool, { id: 1 });
+declare const client: Client;
+const db = reylo(client);
+const e: ExpectedRow | null = await db.run(query, { id: 1 });

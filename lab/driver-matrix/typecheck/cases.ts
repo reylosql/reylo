@@ -64,1045 +64,4348 @@ import type { PostgresAuroraTransaction } from "drizzle-orm-1/postgres/aurora";
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import type { Database as SqliteWasmDb, OpfsDatabase, OpfsSAHPoolDatabase } from "@sqlite.org/sqlite-wasm";
 import type * as SqlJs from "sql.js";
-import { batch, defineQuery } from "../../../src/index.ts";
+import { defineQuery } from "../../../src/index.ts";
+import { reylo as on_pg } from "../../../src/adapters/pg.ts";
+import { reylo as on_postgres } from "../../../src/adapters/postgres.ts";
+import { reylo as on_neon } from "../../../src/adapters/neon.ts";
+import { reylo as on_pglite } from "../../../src/adapters/pglite.ts";
+import { reylo as on_pg_promise } from "../../../src/adapters/pg-promise.ts";
+import { reylo as on_slonik } from "../../../src/adapters/slonik.ts";
+import { reylo as on_drizzle } from "../../../src/adapters/drizzle.ts";
+import { reylo as on_knex } from "../../../src/adapters/knex.ts";
+import { reylo as on_bun_sql } from "../../../src/adapters/bun-sql.ts";
+import { reylo as on_mysql2 } from "../../../src/adapters/mysql2.ts";
+import { reylo as on_mysql2_hyperdrive } from "../../../src/adapters/mysql2-hyperdrive.ts";
+import { reylo as on_mariadb } from "../../../src/adapters/mariadb.ts";
+import { reylo as on_mariadb_hyperdrive } from "../../../src/adapters/mariadb-hyperdrive.ts";
+import { reylo as on_planetscale } from "../../../src/adapters/planetscale.ts";
+import { reylo as on_better_sqlite3 } from "../../../src/adapters/better-sqlite3.ts";
+import { reylo as on_node_sqlite } from "../../../src/adapters/node-sqlite.ts";
+import { reylo as on_bun_sqlite } from "../../../src/adapters/bun-sqlite.ts";
+import { reylo as on_sqlite_wasm } from "../../../src/adapters/sqlite-wasm.ts";
+import { reylo as on_sql_js } from "../../../src/adapters/sql.js.ts";
+import { reylo as on_durable_objects } from "../../../src/adapters/durable-objects.ts";
+import { reylo as on_libsql } from "../../../src/adapters/libsql.ts";
+import { reylo as on_turso } from "../../../src/adapters/turso.ts";
+import { reylo as on_d1 } from "../../../src/adapters/d1.ts";
+import { reylo as on_sqlite } from "../../../src/adapters/sqlite.ts";
+import { reylo as on_sqlite3 } from "../../../src/adapters/sqlite3.ts";
 
 type Params = { id: number };
 type Row = { id: number; name: string };
 const pgQ = defineQuery<Params, Row, "one", "postgres">({ dialect: "postgres", sql: "select id, name from t where id = :id", params: ["id"] });
 const myQ = defineQuery<Params, Row, "one", "mysql">({ dialect: "mysql", sql: "select id, name from t where id = :id", params: ["id"] });
 const sqQ = defineQuery<Params, Row, "one", "sqlite">({ dialect: "sqlite", sql: "select id, name from t where id = :id", params: ["id"] });
-/** The kind of what run() or runSync() is typed to return: a promise, or the row itself. */
-declare function kind<T>(v: T): [T] extends [PromiseLike<unknown>] ? "promise" : [T] extends [Row] ? "value" : "other";
+const pgMany = defineQuery<Params, Row, "many", "postgres">({ dialect: "postgres", sql: "select id, name from t where id > $1", params: ["id"], cardinality: "many", readOnly: true });
+/** The kind of what a method is typed to return: a promise, the row itself, or try()'s result. */
+declare function kind<T>(v: T): [T] extends [PromiseLike<unknown>] ? "promise" : [T] extends [Row] ? "value" : [T] extends [{ value: Row; error?: undefined } | { error: Error; value?: undefined }] ? "result" : "other";
 
 declare const c0: pg8.Pool; // pg@8 (@types/pg 8.23.1) Pool
-/*@0*/ pgQ.run(c0, { id: 1 });
-/*@1*/ myQ.run(c0, { id: 1 });
-/*@2*/ sqQ.run(c0, { id: 1 });
-/*@3*/ { const k: "promise" = kind(pgQ.run(c0, { id: 1 })); void k; }
-/*@4*/ { const k: "promise" = kind(pgQ.bindClient(c0)({ id: 1 })); void k; }
-/*@5*/ void batch(c0, [pgQ.bindParams({ id: 1 })]);
-/*@6*/ pgQ.runSync(c0, { id: 1 });
+/*@0*/ on_pg(c0).run(pgQ, { id: 1 });
+/*@1*/ on_pg(c0).run(myQ, { id: 1 });
+/*@2*/ on_pg(c0).run(sqQ, { id: 1 });
+/*@3*/ { const k: "promise" = kind(on_pg(c0).run(pgQ, { id: 1 })); void k; }
+/*@4*/ { const k: "promise" = kind(on_pg(c0).try(pgQ, { id: 1 })); void k; }
+/*@5*/ void on_pg(c0).batch([pgQ.bindParams({ id: 1 })]);
+/*@6*/ { const k: "promise" = kind(on_pg(c0).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@7*/ for await (const row of on_pg(c0).stream(pgMany, { id: 1 })) row.name;
+/*@8*/ on_postgres(c0);
+/*@9*/ on_neon(c0);
+/*@10*/ on_pglite(c0);
+/*@11*/ on_pg_promise(c0);
+/*@12*/ on_slonik(c0);
+/*@13*/ on_drizzle(c0);
+/*@14*/ on_knex(c0);
+/*@15*/ on_bun_sql(c0);
+/*@16*/ on_mysql2(c0);
+/*@17*/ on_mysql2_hyperdrive(c0);
+/*@18*/ on_mariadb(c0);
+/*@19*/ on_mariadb_hyperdrive(c0);
+/*@20*/ on_planetscale(c0);
+/*@21*/ on_better_sqlite3(c0);
+/*@22*/ on_node_sqlite(c0);
+/*@23*/ on_bun_sqlite(c0);
+/*@24*/ on_sqlite_wasm(c0);
+/*@25*/ on_sql_js(c0);
+/*@26*/ on_durable_objects(c0);
+/*@27*/ on_libsql(c0);
+/*@28*/ on_turso(c0);
+/*@29*/ on_d1(c0);
+/*@30*/ on_sqlite(c0);
+/*@31*/ on_sqlite3(c0);
 declare const c1: pg8.Client; // pg@8 (@types/pg 8.23.1) Client
-/*@7*/ pgQ.run(c1, { id: 1 });
-/*@8*/ myQ.run(c1, { id: 1 });
-/*@9*/ sqQ.run(c1, { id: 1 });
-/*@10*/ { const k: "promise" = kind(pgQ.run(c1, { id: 1 })); void k; }
-/*@11*/ { const k: "promise" = kind(pgQ.bindClient(c1)({ id: 1 })); void k; }
-/*@12*/ void batch(c1, [pgQ.bindParams({ id: 1 })]);
-/*@13*/ pgQ.runSync(c1, { id: 1 });
+/*@32*/ on_pg(c1).run(pgQ, { id: 1 });
+/*@33*/ on_pg(c1).run(myQ, { id: 1 });
+/*@34*/ on_pg(c1).run(sqQ, { id: 1 });
+/*@35*/ { const k: "promise" = kind(on_pg(c1).run(pgQ, { id: 1 })); void k; }
+/*@36*/ { const k: "promise" = kind(on_pg(c1).try(pgQ, { id: 1 })); void k; }
+/*@37*/ void on_pg(c1).batch([pgQ.bindParams({ id: 1 })]);
+/*@38*/ { const k: "promise" = kind(on_pg(c1).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@39*/ for await (const row of on_pg(c1).stream(pgMany, { id: 1 })) row.name;
+/*@40*/ on_postgres(c1);
+/*@41*/ on_neon(c1);
+/*@42*/ on_pglite(c1);
+/*@43*/ on_pg_promise(c1);
+/*@44*/ on_slonik(c1);
+/*@45*/ on_drizzle(c1);
+/*@46*/ on_knex(c1);
+/*@47*/ on_bun_sql(c1);
+/*@48*/ on_mysql2(c1);
+/*@49*/ on_mysql2_hyperdrive(c1);
+/*@50*/ on_mariadb(c1);
+/*@51*/ on_mariadb_hyperdrive(c1);
+/*@52*/ on_planetscale(c1);
+/*@53*/ on_better_sqlite3(c1);
+/*@54*/ on_node_sqlite(c1);
+/*@55*/ on_bun_sqlite(c1);
+/*@56*/ on_sqlite_wasm(c1);
+/*@57*/ on_sql_js(c1);
+/*@58*/ on_durable_objects(c1);
+/*@59*/ on_libsql(c1);
+/*@60*/ on_turso(c1);
+/*@61*/ on_d1(c1);
+/*@62*/ on_sqlite(c1);
+/*@63*/ on_sqlite3(c1);
 declare const c2: pg8.PoolClient; // pg@8 (@types/pg 8.23.1) PoolClient
-/*@14*/ pgQ.run(c2, { id: 1 });
-/*@15*/ myQ.run(c2, { id: 1 });
-/*@16*/ sqQ.run(c2, { id: 1 });
-/*@17*/ { const k: "promise" = kind(pgQ.run(c2, { id: 1 })); void k; }
-/*@18*/ { const k: "promise" = kind(pgQ.bindClient(c2)({ id: 1 })); void k; }
-/*@19*/ void batch(c2, [pgQ.bindParams({ id: 1 })]);
-/*@20*/ pgQ.runSync(c2, { id: 1 });
+/*@64*/ on_pg(c2).run(pgQ, { id: 1 });
+/*@65*/ on_pg(c2).run(myQ, { id: 1 });
+/*@66*/ on_pg(c2).run(sqQ, { id: 1 });
+/*@67*/ { const k: "promise" = kind(on_pg(c2).run(pgQ, { id: 1 })); void k; }
+/*@68*/ { const k: "promise" = kind(on_pg(c2).try(pgQ, { id: 1 })); void k; }
+/*@69*/ void on_pg(c2).batch([pgQ.bindParams({ id: 1 })]);
+/*@70*/ { const k: "promise" = kind(on_pg(c2).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@71*/ for await (const row of on_pg(c2).stream(pgMany, { id: 1 })) row.name;
+/*@72*/ on_postgres(c2);
+/*@73*/ on_neon(c2);
+/*@74*/ on_pglite(c2);
+/*@75*/ on_pg_promise(c2);
+/*@76*/ on_slonik(c2);
+/*@77*/ on_drizzle(c2);
+/*@78*/ on_knex(c2);
+/*@79*/ on_bun_sql(c2);
+/*@80*/ on_mysql2(c2);
+/*@81*/ on_mysql2_hyperdrive(c2);
+/*@82*/ on_mariadb(c2);
+/*@83*/ on_mariadb_hyperdrive(c2);
+/*@84*/ on_planetscale(c2);
+/*@85*/ on_better_sqlite3(c2);
+/*@86*/ on_node_sqlite(c2);
+/*@87*/ on_bun_sqlite(c2);
+/*@88*/ on_sqlite_wasm(c2);
+/*@89*/ on_sql_js(c2);
+/*@90*/ on_durable_objects(c2);
+/*@91*/ on_libsql(c2);
+/*@92*/ on_turso(c2);
+/*@93*/ on_d1(c2);
+/*@94*/ on_sqlite(c2);
+/*@95*/ on_sqlite3(c2);
 declare const c3: pg7.Pool; // pg@7 (@types/pg 7.14.11) Pool
-/*@21*/ pgQ.run(c3, { id: 1 });
-/*@22*/ myQ.run(c3, { id: 1 });
-/*@23*/ sqQ.run(c3, { id: 1 });
-/*@24*/ { const k: "promise" = kind(pgQ.run(c3, { id: 1 })); void k; }
-/*@25*/ { const k: "promise" = kind(pgQ.bindClient(c3)({ id: 1 })); void k; }
-/*@26*/ void batch(c3, [pgQ.bindParams({ id: 1 })]);
-/*@27*/ pgQ.runSync(c3, { id: 1 });
+/*@96*/ on_pg(c3).run(pgQ, { id: 1 });
+/*@97*/ on_pg(c3).run(myQ, { id: 1 });
+/*@98*/ on_pg(c3).run(sqQ, { id: 1 });
+/*@99*/ { const k: "promise" = kind(on_pg(c3).run(pgQ, { id: 1 })); void k; }
+/*@100*/ { const k: "promise" = kind(on_pg(c3).try(pgQ, { id: 1 })); void k; }
+/*@101*/ void on_pg(c3).batch([pgQ.bindParams({ id: 1 })]);
+/*@102*/ { const k: "promise" = kind(on_pg(c3).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@103*/ for await (const row of on_pg(c3).stream(pgMany, { id: 1 })) row.name;
+/*@104*/ on_postgres(c3);
+/*@105*/ on_neon(c3);
+/*@106*/ on_pglite(c3);
+/*@107*/ on_pg_promise(c3);
+/*@108*/ on_slonik(c3);
+/*@109*/ on_drizzle(c3);
+/*@110*/ on_knex(c3);
+/*@111*/ on_bun_sql(c3);
+/*@112*/ on_mysql2(c3);
+/*@113*/ on_mysql2_hyperdrive(c3);
+/*@114*/ on_mariadb(c3);
+/*@115*/ on_mariadb_hyperdrive(c3);
+/*@116*/ on_planetscale(c3);
+/*@117*/ on_better_sqlite3(c3);
+/*@118*/ on_node_sqlite(c3);
+/*@119*/ on_bun_sqlite(c3);
+/*@120*/ on_sqlite_wasm(c3);
+/*@121*/ on_sql_js(c3);
+/*@122*/ on_durable_objects(c3);
+/*@123*/ on_libsql(c3);
+/*@124*/ on_turso(c3);
+/*@125*/ on_d1(c3);
+/*@126*/ on_sqlite(c3);
+/*@127*/ on_sqlite3(c3);
 declare const c4: pg7.Client; // pg@7 (@types/pg 7.14.11) Client
-/*@28*/ pgQ.run(c4, { id: 1 });
-/*@29*/ myQ.run(c4, { id: 1 });
-/*@30*/ sqQ.run(c4, { id: 1 });
-/*@31*/ { const k: "promise" = kind(pgQ.run(c4, { id: 1 })); void k; }
-/*@32*/ { const k: "promise" = kind(pgQ.bindClient(c4)({ id: 1 })); void k; }
-/*@33*/ void batch(c4, [pgQ.bindParams({ id: 1 })]);
-/*@34*/ pgQ.runSync(c4, { id: 1 });
+/*@128*/ on_pg(c4).run(pgQ, { id: 1 });
+/*@129*/ on_pg(c4).run(myQ, { id: 1 });
+/*@130*/ on_pg(c4).run(sqQ, { id: 1 });
+/*@131*/ { const k: "promise" = kind(on_pg(c4).run(pgQ, { id: 1 })); void k; }
+/*@132*/ { const k: "promise" = kind(on_pg(c4).try(pgQ, { id: 1 })); void k; }
+/*@133*/ void on_pg(c4).batch([pgQ.bindParams({ id: 1 })]);
+/*@134*/ { const k: "promise" = kind(on_pg(c4).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@135*/ for await (const row of on_pg(c4).stream(pgMany, { id: 1 })) row.name;
+/*@136*/ on_postgres(c4);
+/*@137*/ on_neon(c4);
+/*@138*/ on_pglite(c4);
+/*@139*/ on_pg_promise(c4);
+/*@140*/ on_slonik(c4);
+/*@141*/ on_drizzle(c4);
+/*@142*/ on_knex(c4);
+/*@143*/ on_bun_sql(c4);
+/*@144*/ on_mysql2(c4);
+/*@145*/ on_mysql2_hyperdrive(c4);
+/*@146*/ on_mariadb(c4);
+/*@147*/ on_mariadb_hyperdrive(c4);
+/*@148*/ on_planetscale(c4);
+/*@149*/ on_better_sqlite3(c4);
+/*@150*/ on_node_sqlite(c4);
+/*@151*/ on_bun_sqlite(c4);
+/*@152*/ on_sqlite_wasm(c4);
+/*@153*/ on_sql_js(c4);
+/*@154*/ on_durable_objects(c4);
+/*@155*/ on_libsql(c4);
+/*@156*/ on_turso(c4);
+/*@157*/ on_d1(c4);
+/*@158*/ on_sqlite(c4);
+/*@159*/ on_sqlite3(c4);
 declare const c5: pg7.PoolClient; // pg@7 (@types/pg 7.14.11) PoolClient
-/*@35*/ pgQ.run(c5, { id: 1 });
-/*@36*/ myQ.run(c5, { id: 1 });
-/*@37*/ sqQ.run(c5, { id: 1 });
-/*@38*/ { const k: "promise" = kind(pgQ.run(c5, { id: 1 })); void k; }
-/*@39*/ { const k: "promise" = kind(pgQ.bindClient(c5)({ id: 1 })); void k; }
-/*@40*/ void batch(c5, [pgQ.bindParams({ id: 1 })]);
-/*@41*/ pgQ.runSync(c5, { id: 1 });
+/*@160*/ on_pg(c5).run(pgQ, { id: 1 });
+/*@161*/ on_pg(c5).run(myQ, { id: 1 });
+/*@162*/ on_pg(c5).run(sqQ, { id: 1 });
+/*@163*/ { const k: "promise" = kind(on_pg(c5).run(pgQ, { id: 1 })); void k; }
+/*@164*/ { const k: "promise" = kind(on_pg(c5).try(pgQ, { id: 1 })); void k; }
+/*@165*/ void on_pg(c5).batch([pgQ.bindParams({ id: 1 })]);
+/*@166*/ { const k: "promise" = kind(on_pg(c5).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@167*/ for await (const row of on_pg(c5).stream(pgMany, { id: 1 })) row.name;
+/*@168*/ on_postgres(c5);
+/*@169*/ on_neon(c5);
+/*@170*/ on_pglite(c5);
+/*@171*/ on_pg_promise(c5);
+/*@172*/ on_slonik(c5);
+/*@173*/ on_drizzle(c5);
+/*@174*/ on_knex(c5);
+/*@175*/ on_bun_sql(c5);
+/*@176*/ on_mysql2(c5);
+/*@177*/ on_mysql2_hyperdrive(c5);
+/*@178*/ on_mariadb(c5);
+/*@179*/ on_mariadb_hyperdrive(c5);
+/*@180*/ on_planetscale(c5);
+/*@181*/ on_better_sqlite3(c5);
+/*@182*/ on_node_sqlite(c5);
+/*@183*/ on_bun_sqlite(c5);
+/*@184*/ on_sqlite_wasm(c5);
+/*@185*/ on_sql_js(c5);
+/*@186*/ on_durable_objects(c5);
+/*@187*/ on_libsql(c5);
+/*@188*/ on_turso(c5);
+/*@189*/ on_d1(c5);
+/*@190*/ on_sqlite(c5);
+/*@191*/ on_sqlite3(c5);
 declare const c6: postgres.Sql<{}>; // postgres@3.4.9 Sql
-/*@42*/ pgQ.run(c6, { id: 1 });
-/*@43*/ myQ.run(c6, { id: 1 });
-/*@44*/ sqQ.run(c6, { id: 1 });
-/*@45*/ { const k: "promise" = kind(pgQ.run(c6, { id: 1 })); void k; }
-/*@46*/ { const k: "promise" = kind(pgQ.bindClient(c6)({ id: 1 })); void k; }
-/*@47*/ void batch(c6, [pgQ.bindParams({ id: 1 })]);
-/*@48*/ pgQ.runSync(c6, { id: 1 });
+/*@192*/ on_postgres(c6).run(pgQ, { id: 1 });
+/*@193*/ on_postgres(c6).run(myQ, { id: 1 });
+/*@194*/ on_postgres(c6).run(sqQ, { id: 1 });
+/*@195*/ { const k: "promise" = kind(on_postgres(c6).run(pgQ, { id: 1 })); void k; }
+/*@196*/ { const k: "promise" = kind(on_postgres(c6).try(pgQ, { id: 1 })); void k; }
+/*@197*/ void on_postgres(c6).batch([pgQ.bindParams({ id: 1 })]);
+/*@198*/ { const k: "promise" = kind(on_postgres(c6).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@199*/ for await (const row of on_postgres(c6).stream(pgMany, { id: 1 })) row.name;
+/*@200*/ on_pg(c6);
+/*@201*/ on_neon(c6);
+/*@202*/ on_pglite(c6);
+/*@203*/ on_pg_promise(c6);
+/*@204*/ on_slonik(c6);
+/*@205*/ on_drizzle(c6);
+/*@206*/ on_knex(c6);
+/*@207*/ on_bun_sql(c6);
+/*@208*/ on_mysql2(c6);
+/*@209*/ on_mysql2_hyperdrive(c6);
+/*@210*/ on_mariadb(c6);
+/*@211*/ on_mariadb_hyperdrive(c6);
+/*@212*/ on_planetscale(c6);
+/*@213*/ on_better_sqlite3(c6);
+/*@214*/ on_node_sqlite(c6);
+/*@215*/ on_bun_sqlite(c6);
+/*@216*/ on_sqlite_wasm(c6);
+/*@217*/ on_sql_js(c6);
+/*@218*/ on_durable_objects(c6);
+/*@219*/ on_libsql(c6);
+/*@220*/ on_turso(c6);
+/*@221*/ on_d1(c6);
+/*@222*/ on_sqlite(c6);
+/*@223*/ on_sqlite3(c6);
 declare const c7: postgres.TransactionSql<{}>; // postgres@3.4.9 TransactionSql (begin, savepoint)
-/*@49*/ pgQ.run(c7, { id: 1 });
-/*@50*/ myQ.run(c7, { id: 1 });
-/*@51*/ sqQ.run(c7, { id: 1 });
-/*@52*/ { const k: "promise" = kind(pgQ.run(c7, { id: 1 })); void k; }
-/*@53*/ { const k: "promise" = kind(pgQ.bindClient(c7)({ id: 1 })); void k; }
-/*@54*/ void batch(c7, [pgQ.bindParams({ id: 1 })]);
-/*@55*/ pgQ.runSync(c7, { id: 1 });
+/*@224*/ on_postgres(c7).run(pgQ, { id: 1 });
+/*@225*/ on_postgres(c7).run(myQ, { id: 1 });
+/*@226*/ on_postgres(c7).run(sqQ, { id: 1 });
+/*@227*/ { const k: "promise" = kind(on_postgres(c7).run(pgQ, { id: 1 })); void k; }
+/*@228*/ { const k: "promise" = kind(on_postgres(c7).try(pgQ, { id: 1 })); void k; }
+/*@229*/ void on_postgres(c7).batch([pgQ.bindParams({ id: 1 })]);
+/*@230*/ { const k: "promise" = kind(on_postgres(c7).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@231*/ for await (const row of on_postgres(c7).stream(pgMany, { id: 1 })) row.name;
+/*@232*/ on_pg(c7);
+/*@233*/ on_neon(c7);
+/*@234*/ on_pglite(c7);
+/*@235*/ on_pg_promise(c7);
+/*@236*/ on_slonik(c7);
+/*@237*/ on_drizzle(c7);
+/*@238*/ on_knex(c7);
+/*@239*/ on_bun_sql(c7);
+/*@240*/ on_mysql2(c7);
+/*@241*/ on_mysql2_hyperdrive(c7);
+/*@242*/ on_mariadb(c7);
+/*@243*/ on_mariadb_hyperdrive(c7);
+/*@244*/ on_planetscale(c7);
+/*@245*/ on_better_sqlite3(c7);
+/*@246*/ on_node_sqlite(c7);
+/*@247*/ on_bun_sqlite(c7);
+/*@248*/ on_sqlite_wasm(c7);
+/*@249*/ on_sql_js(c7);
+/*@250*/ on_durable_objects(c7);
+/*@251*/ on_libsql(c7);
+/*@252*/ on_turso(c7);
+/*@253*/ on_d1(c7);
+/*@254*/ on_sqlite(c7);
+/*@255*/ on_sqlite3(c7);
 declare const c8: postgres.ReservedSql<{}>; // postgres@3.4.9 ReservedSql (reserve)
-/*@56*/ pgQ.run(c8, { id: 1 });
-/*@57*/ myQ.run(c8, { id: 1 });
-/*@58*/ sqQ.run(c8, { id: 1 });
-/*@59*/ { const k: "promise" = kind(pgQ.run(c8, { id: 1 })); void k; }
-/*@60*/ { const k: "promise" = kind(pgQ.bindClient(c8)({ id: 1 })); void k; }
-/*@61*/ void batch(c8, [pgQ.bindParams({ id: 1 })]);
-/*@62*/ pgQ.runSync(c8, { id: 1 });
+/*@256*/ on_postgres(c8).run(pgQ, { id: 1 });
+/*@257*/ on_postgres(c8).run(myQ, { id: 1 });
+/*@258*/ on_postgres(c8).run(sqQ, { id: 1 });
+/*@259*/ { const k: "promise" = kind(on_postgres(c8).run(pgQ, { id: 1 })); void k; }
+/*@260*/ { const k: "promise" = kind(on_postgres(c8).try(pgQ, { id: 1 })); void k; }
+/*@261*/ void on_postgres(c8).batch([pgQ.bindParams({ id: 1 })]);
+/*@262*/ { const k: "promise" = kind(on_postgres(c8).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@263*/ for await (const row of on_postgres(c8).stream(pgMany, { id: 1 })) row.name;
+/*@264*/ on_pg(c8);
+/*@265*/ on_neon(c8);
+/*@266*/ on_pglite(c8);
+/*@267*/ on_pg_promise(c8);
+/*@268*/ on_slonik(c8);
+/*@269*/ on_drizzle(c8);
+/*@270*/ on_knex(c8);
+/*@271*/ on_bun_sql(c8);
+/*@272*/ on_mysql2(c8);
+/*@273*/ on_mysql2_hyperdrive(c8);
+/*@274*/ on_mariadb(c8);
+/*@275*/ on_mariadb_hyperdrive(c8);
+/*@276*/ on_planetscale(c8);
+/*@277*/ on_better_sqlite3(c8);
+/*@278*/ on_node_sqlite(c8);
+/*@279*/ on_bun_sqlite(c8);
+/*@280*/ on_sqlite_wasm(c8);
+/*@281*/ on_sql_js(c8);
+/*@282*/ on_durable_objects(c8);
+/*@283*/ on_libsql(c8);
+/*@284*/ on_turso(c8);
+/*@285*/ on_d1(c8);
+/*@286*/ on_sqlite(c8);
+/*@287*/ on_sqlite3(c8);
 declare const c9: PGlite05; // @electric-sql/pglite@0.5.8 PGlite
-/*@63*/ pgQ.run(c9, { id: 1 });
-/*@64*/ myQ.run(c9, { id: 1 });
-/*@65*/ sqQ.run(c9, { id: 1 });
-/*@66*/ { const k: "promise" = kind(pgQ.run(c9, { id: 1 })); void k; }
-/*@67*/ { const k: "promise" = kind(pgQ.bindClient(c9)({ id: 1 })); void k; }
-/*@68*/ void batch(c9, [pgQ.bindParams({ id: 1 })]);
-/*@69*/ pgQ.runSync(c9, { id: 1 });
+/*@288*/ on_pglite(c9).run(pgQ, { id: 1 });
+/*@289*/ on_pglite(c9).run(myQ, { id: 1 });
+/*@290*/ on_pglite(c9).run(sqQ, { id: 1 });
+/*@291*/ { const k: "promise" = kind(on_pglite(c9).run(pgQ, { id: 1 })); void k; }
+/*@292*/ { const k: "promise" = kind(on_pglite(c9).try(pgQ, { id: 1 })); void k; }
+/*@293*/ void on_pglite(c9).batch([pgQ.bindParams({ id: 1 })]);
+/*@294*/ { const k: "promise" = kind(on_pglite(c9).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@295*/ for await (const row of on_pglite(c9).stream(pgMany, { id: 1 })) row.name;
+/*@296*/ on_pg(c9);
+/*@297*/ on_postgres(c9);
+/*@298*/ on_neon(c9);
+/*@299*/ on_pg_promise(c9);
+/*@300*/ on_slonik(c9);
+/*@301*/ on_drizzle(c9);
+/*@302*/ on_knex(c9);
+/*@303*/ on_bun_sql(c9);
+/*@304*/ on_mysql2(c9);
+/*@305*/ on_mysql2_hyperdrive(c9);
+/*@306*/ on_mariadb(c9);
+/*@307*/ on_mariadb_hyperdrive(c9);
+/*@308*/ on_planetscale(c9);
+/*@309*/ on_better_sqlite3(c9);
+/*@310*/ on_node_sqlite(c9);
+/*@311*/ on_bun_sqlite(c9);
+/*@312*/ on_sqlite_wasm(c9);
+/*@313*/ on_sql_js(c9);
+/*@314*/ on_durable_objects(c9);
+/*@315*/ on_libsql(c9);
+/*@316*/ on_turso(c9);
+/*@317*/ on_d1(c9);
+/*@318*/ on_sqlite(c9);
+/*@319*/ on_sqlite3(c9);
 declare const c10: PGliteTx05; // @electric-sql/pglite@0.5.8 Transaction
-/*@70*/ pgQ.run(c10, { id: 1 });
-/*@71*/ myQ.run(c10, { id: 1 });
-/*@72*/ sqQ.run(c10, { id: 1 });
-/*@73*/ { const k: "promise" = kind(pgQ.run(c10, { id: 1 })); void k; }
-/*@74*/ { const k: "promise" = kind(pgQ.bindClient(c10)({ id: 1 })); void k; }
-/*@75*/ void batch(c10, [pgQ.bindParams({ id: 1 })]);
-/*@76*/ pgQ.runSync(c10, { id: 1 });
+/*@320*/ on_pglite(c10).run(pgQ, { id: 1 });
+/*@321*/ on_pglite(c10).run(myQ, { id: 1 });
+/*@322*/ on_pglite(c10).run(sqQ, { id: 1 });
+/*@323*/ { const k: "promise" = kind(on_pglite(c10).run(pgQ, { id: 1 })); void k; }
+/*@324*/ { const k: "promise" = kind(on_pglite(c10).try(pgQ, { id: 1 })); void k; }
+/*@325*/ void on_pglite(c10).batch([pgQ.bindParams({ id: 1 })]);
+/*@326*/ { const k: "promise" = kind(on_pglite(c10).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@327*/ for await (const row of on_pglite(c10).stream(pgMany, { id: 1 })) row.name;
+/*@328*/ on_pg(c10);
+/*@329*/ on_postgres(c10);
+/*@330*/ on_neon(c10);
+/*@331*/ on_pg_promise(c10);
+/*@332*/ on_slonik(c10);
+/*@333*/ on_drizzle(c10);
+/*@334*/ on_knex(c10);
+/*@335*/ on_bun_sql(c10);
+/*@336*/ on_mysql2(c10);
+/*@337*/ on_mysql2_hyperdrive(c10);
+/*@338*/ on_mariadb(c10);
+/*@339*/ on_mariadb_hyperdrive(c10);
+/*@340*/ on_planetscale(c10);
+/*@341*/ on_better_sqlite3(c10);
+/*@342*/ on_node_sqlite(c10);
+/*@343*/ on_bun_sqlite(c10);
+/*@344*/ on_sqlite_wasm(c10);
+/*@345*/ on_sql_js(c10);
+/*@346*/ on_durable_objects(c10);
+/*@347*/ on_libsql(c10);
+/*@348*/ on_turso(c10);
+/*@349*/ on_d1(c10);
+/*@350*/ on_sqlite(c10);
+/*@351*/ on_sqlite3(c10);
 declare const c11: PGlite04; // @electric-sql/pglite@0.4.6 PGlite
-/*@77*/ pgQ.run(c11, { id: 1 });
-/*@78*/ myQ.run(c11, { id: 1 });
-/*@79*/ sqQ.run(c11, { id: 1 });
-/*@80*/ { const k: "promise" = kind(pgQ.run(c11, { id: 1 })); void k; }
-/*@81*/ { const k: "promise" = kind(pgQ.bindClient(c11)({ id: 1 })); void k; }
-/*@82*/ void batch(c11, [pgQ.bindParams({ id: 1 })]);
-/*@83*/ pgQ.runSync(c11, { id: 1 });
+/*@352*/ on_pglite(c11).run(pgQ, { id: 1 });
+/*@353*/ on_pglite(c11).run(myQ, { id: 1 });
+/*@354*/ on_pglite(c11).run(sqQ, { id: 1 });
+/*@355*/ { const k: "promise" = kind(on_pglite(c11).run(pgQ, { id: 1 })); void k; }
+/*@356*/ { const k: "promise" = kind(on_pglite(c11).try(pgQ, { id: 1 })); void k; }
+/*@357*/ void on_pglite(c11).batch([pgQ.bindParams({ id: 1 })]);
+/*@358*/ { const k: "promise" = kind(on_pglite(c11).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@359*/ for await (const row of on_pglite(c11).stream(pgMany, { id: 1 })) row.name;
+/*@360*/ on_pg(c11);
+/*@361*/ on_postgres(c11);
+/*@362*/ on_neon(c11);
+/*@363*/ on_pg_promise(c11);
+/*@364*/ on_slonik(c11);
+/*@365*/ on_drizzle(c11);
+/*@366*/ on_knex(c11);
+/*@367*/ on_bun_sql(c11);
+/*@368*/ on_mysql2(c11);
+/*@369*/ on_mysql2_hyperdrive(c11);
+/*@370*/ on_mariadb(c11);
+/*@371*/ on_mariadb_hyperdrive(c11);
+/*@372*/ on_planetscale(c11);
+/*@373*/ on_better_sqlite3(c11);
+/*@374*/ on_node_sqlite(c11);
+/*@375*/ on_bun_sqlite(c11);
+/*@376*/ on_sqlite_wasm(c11);
+/*@377*/ on_sql_js(c11);
+/*@378*/ on_durable_objects(c11);
+/*@379*/ on_libsql(c11);
+/*@380*/ on_turso(c11);
+/*@381*/ on_d1(c11);
+/*@382*/ on_sqlite(c11);
+/*@383*/ on_sqlite3(c11);
 declare const c12: PGliteTx04; // @electric-sql/pglite@0.4.6 Transaction
-/*@84*/ pgQ.run(c12, { id: 1 });
-/*@85*/ myQ.run(c12, { id: 1 });
-/*@86*/ sqQ.run(c12, { id: 1 });
-/*@87*/ { const k: "promise" = kind(pgQ.run(c12, { id: 1 })); void k; }
-/*@88*/ { const k: "promise" = kind(pgQ.bindClient(c12)({ id: 1 })); void k; }
-/*@89*/ void batch(c12, [pgQ.bindParams({ id: 1 })]);
-/*@90*/ pgQ.runSync(c12, { id: 1 });
+/*@384*/ on_pglite(c12).run(pgQ, { id: 1 });
+/*@385*/ on_pglite(c12).run(myQ, { id: 1 });
+/*@386*/ on_pglite(c12).run(sqQ, { id: 1 });
+/*@387*/ { const k: "promise" = kind(on_pglite(c12).run(pgQ, { id: 1 })); void k; }
+/*@388*/ { const k: "promise" = kind(on_pglite(c12).try(pgQ, { id: 1 })); void k; }
+/*@389*/ void on_pglite(c12).batch([pgQ.bindParams({ id: 1 })]);
+/*@390*/ { const k: "promise" = kind(on_pglite(c12).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@391*/ for await (const row of on_pglite(c12).stream(pgMany, { id: 1 })) row.name;
+/*@392*/ on_pg(c12);
+/*@393*/ on_postgres(c12);
+/*@394*/ on_neon(c12);
+/*@395*/ on_pg_promise(c12);
+/*@396*/ on_slonik(c12);
+/*@397*/ on_drizzle(c12);
+/*@398*/ on_knex(c12);
+/*@399*/ on_bun_sql(c12);
+/*@400*/ on_mysql2(c12);
+/*@401*/ on_mysql2_hyperdrive(c12);
+/*@402*/ on_mariadb(c12);
+/*@403*/ on_mariadb_hyperdrive(c12);
+/*@404*/ on_planetscale(c12);
+/*@405*/ on_better_sqlite3(c12);
+/*@406*/ on_node_sqlite(c12);
+/*@407*/ on_bun_sqlite(c12);
+/*@408*/ on_sqlite_wasm(c12);
+/*@409*/ on_sql_js(c12);
+/*@410*/ on_durable_objects(c12);
+/*@411*/ on_libsql(c12);
+/*@412*/ on_turso(c12);
+/*@413*/ on_d1(c12);
+/*@414*/ on_sqlite(c12);
+/*@415*/ on_sqlite3(c12);
 declare const c13: PGlite03; // @electric-sql/pglite@0.3.16 PGlite
-/*@91*/ pgQ.run(c13, { id: 1 });
-/*@92*/ myQ.run(c13, { id: 1 });
-/*@93*/ sqQ.run(c13, { id: 1 });
-/*@94*/ { const k: "promise" = kind(pgQ.run(c13, { id: 1 })); void k; }
-/*@95*/ { const k: "promise" = kind(pgQ.bindClient(c13)({ id: 1 })); void k; }
-/*@96*/ void batch(c13, [pgQ.bindParams({ id: 1 })]);
-/*@97*/ pgQ.runSync(c13, { id: 1 });
+/*@416*/ on_pglite(c13).run(pgQ, { id: 1 });
+/*@417*/ on_pglite(c13).run(myQ, { id: 1 });
+/*@418*/ on_pglite(c13).run(sqQ, { id: 1 });
+/*@419*/ { const k: "promise" = kind(on_pglite(c13).run(pgQ, { id: 1 })); void k; }
+/*@420*/ { const k: "promise" = kind(on_pglite(c13).try(pgQ, { id: 1 })); void k; }
+/*@421*/ void on_pglite(c13).batch([pgQ.bindParams({ id: 1 })]);
+/*@422*/ { const k: "promise" = kind(on_pglite(c13).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@423*/ for await (const row of on_pglite(c13).stream(pgMany, { id: 1 })) row.name;
+/*@424*/ on_pg(c13);
+/*@425*/ on_postgres(c13);
+/*@426*/ on_neon(c13);
+/*@427*/ on_pg_promise(c13);
+/*@428*/ on_slonik(c13);
+/*@429*/ on_drizzle(c13);
+/*@430*/ on_knex(c13);
+/*@431*/ on_bun_sql(c13);
+/*@432*/ on_mysql2(c13);
+/*@433*/ on_mysql2_hyperdrive(c13);
+/*@434*/ on_mariadb(c13);
+/*@435*/ on_mariadb_hyperdrive(c13);
+/*@436*/ on_planetscale(c13);
+/*@437*/ on_better_sqlite3(c13);
+/*@438*/ on_node_sqlite(c13);
+/*@439*/ on_bun_sqlite(c13);
+/*@440*/ on_sqlite_wasm(c13);
+/*@441*/ on_sql_js(c13);
+/*@442*/ on_durable_objects(c13);
+/*@443*/ on_libsql(c13);
+/*@444*/ on_turso(c13);
+/*@445*/ on_d1(c13);
+/*@446*/ on_sqlite(c13);
+/*@447*/ on_sqlite3(c13);
 declare const c14: PGliteTx03; // @electric-sql/pglite@0.3.16 Transaction
-/*@98*/ pgQ.run(c14, { id: 1 });
-/*@99*/ myQ.run(c14, { id: 1 });
-/*@100*/ sqQ.run(c14, { id: 1 });
-/*@101*/ { const k: "promise" = kind(pgQ.run(c14, { id: 1 })); void k; }
-/*@102*/ { const k: "promise" = kind(pgQ.bindClient(c14)({ id: 1 })); void k; }
-/*@103*/ void batch(c14, [pgQ.bindParams({ id: 1 })]);
-/*@104*/ pgQ.runSync(c14, { id: 1 });
+/*@448*/ on_pglite(c14).run(pgQ, { id: 1 });
+/*@449*/ on_pglite(c14).run(myQ, { id: 1 });
+/*@450*/ on_pglite(c14).run(sqQ, { id: 1 });
+/*@451*/ { const k: "promise" = kind(on_pglite(c14).run(pgQ, { id: 1 })); void k; }
+/*@452*/ { const k: "promise" = kind(on_pglite(c14).try(pgQ, { id: 1 })); void k; }
+/*@453*/ void on_pglite(c14).batch([pgQ.bindParams({ id: 1 })]);
+/*@454*/ { const k: "promise" = kind(on_pglite(c14).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@455*/ for await (const row of on_pglite(c14).stream(pgMany, { id: 1 })) row.name;
+/*@456*/ on_pg(c14);
+/*@457*/ on_postgres(c14);
+/*@458*/ on_neon(c14);
+/*@459*/ on_pg_promise(c14);
+/*@460*/ on_slonik(c14);
+/*@461*/ on_drizzle(c14);
+/*@462*/ on_knex(c14);
+/*@463*/ on_bun_sql(c14);
+/*@464*/ on_mysql2(c14);
+/*@465*/ on_mysql2_hyperdrive(c14);
+/*@466*/ on_mariadb(c14);
+/*@467*/ on_mariadb_hyperdrive(c14);
+/*@468*/ on_planetscale(c14);
+/*@469*/ on_better_sqlite3(c14);
+/*@470*/ on_node_sqlite(c14);
+/*@471*/ on_bun_sqlite(c14);
+/*@472*/ on_sqlite_wasm(c14);
+/*@473*/ on_sql_js(c14);
+/*@474*/ on_durable_objects(c14);
+/*@475*/ on_libsql(c14);
+/*@476*/ on_turso(c14);
+/*@477*/ on_d1(c14);
+/*@478*/ on_sqlite(c14);
+/*@479*/ on_sqlite3(c14);
 declare const c15: PGlite02; // @electric-sql/pglite@0.2.17 PGlite
-/*@105*/ pgQ.run(c15, { id: 1 });
-/*@106*/ myQ.run(c15, { id: 1 });
-/*@107*/ sqQ.run(c15, { id: 1 });
-/*@108*/ { const k: "promise" = kind(pgQ.run(c15, { id: 1 })); void k; }
-/*@109*/ { const k: "promise" = kind(pgQ.bindClient(c15)({ id: 1 })); void k; }
-/*@110*/ void batch(c15, [pgQ.bindParams({ id: 1 })]);
-/*@111*/ pgQ.runSync(c15, { id: 1 });
+/*@480*/ on_pglite(c15).run(pgQ, { id: 1 });
+/*@481*/ on_pglite(c15).run(myQ, { id: 1 });
+/*@482*/ on_pglite(c15).run(sqQ, { id: 1 });
+/*@483*/ { const k: "promise" = kind(on_pglite(c15).run(pgQ, { id: 1 })); void k; }
+/*@484*/ { const k: "promise" = kind(on_pglite(c15).try(pgQ, { id: 1 })); void k; }
+/*@485*/ void on_pglite(c15).batch([pgQ.bindParams({ id: 1 })]);
+/*@486*/ { const k: "promise" = kind(on_pglite(c15).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@487*/ for await (const row of on_pglite(c15).stream(pgMany, { id: 1 })) row.name;
+/*@488*/ on_pg(c15);
+/*@489*/ on_postgres(c15);
+/*@490*/ on_neon(c15);
+/*@491*/ on_pg_promise(c15);
+/*@492*/ on_slonik(c15);
+/*@493*/ on_drizzle(c15);
+/*@494*/ on_knex(c15);
+/*@495*/ on_bun_sql(c15);
+/*@496*/ on_mysql2(c15);
+/*@497*/ on_mysql2_hyperdrive(c15);
+/*@498*/ on_mariadb(c15);
+/*@499*/ on_mariadb_hyperdrive(c15);
+/*@500*/ on_planetscale(c15);
+/*@501*/ on_better_sqlite3(c15);
+/*@502*/ on_node_sqlite(c15);
+/*@503*/ on_bun_sqlite(c15);
+/*@504*/ on_sqlite_wasm(c15);
+/*@505*/ on_sql_js(c15);
+/*@506*/ on_durable_objects(c15);
+/*@507*/ on_libsql(c15);
+/*@508*/ on_turso(c15);
+/*@509*/ on_d1(c15);
+/*@510*/ on_sqlite(c15);
+/*@511*/ on_sqlite3(c15);
 declare const c16: PGliteTx02; // @electric-sql/pglite@0.2.17 Transaction
-/*@112*/ pgQ.run(c16, { id: 1 });
-/*@113*/ myQ.run(c16, { id: 1 });
-/*@114*/ sqQ.run(c16, { id: 1 });
-/*@115*/ { const k: "promise" = kind(pgQ.run(c16, { id: 1 })); void k; }
-/*@116*/ { const k: "promise" = kind(pgQ.bindClient(c16)({ id: 1 })); void k; }
-/*@117*/ void batch(c16, [pgQ.bindParams({ id: 1 })]);
-/*@118*/ pgQ.runSync(c16, { id: 1 });
+/*@512*/ on_pglite(c16).run(pgQ, { id: 1 });
+/*@513*/ on_pglite(c16).run(myQ, { id: 1 });
+/*@514*/ on_pglite(c16).run(sqQ, { id: 1 });
+/*@515*/ { const k: "promise" = kind(on_pglite(c16).run(pgQ, { id: 1 })); void k; }
+/*@516*/ { const k: "promise" = kind(on_pglite(c16).try(pgQ, { id: 1 })); void k; }
+/*@517*/ void on_pglite(c16).batch([pgQ.bindParams({ id: 1 })]);
+/*@518*/ { const k: "promise" = kind(on_pglite(c16).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@519*/ for await (const row of on_pglite(c16).stream(pgMany, { id: 1 })) row.name;
+/*@520*/ on_pg(c16);
+/*@521*/ on_postgres(c16);
+/*@522*/ on_neon(c16);
+/*@523*/ on_pg_promise(c16);
+/*@524*/ on_slonik(c16);
+/*@525*/ on_drizzle(c16);
+/*@526*/ on_knex(c16);
+/*@527*/ on_bun_sql(c16);
+/*@528*/ on_mysql2(c16);
+/*@529*/ on_mysql2_hyperdrive(c16);
+/*@530*/ on_mariadb(c16);
+/*@531*/ on_mariadb_hyperdrive(c16);
+/*@532*/ on_planetscale(c16);
+/*@533*/ on_better_sqlite3(c16);
+/*@534*/ on_node_sqlite(c16);
+/*@535*/ on_bun_sqlite(c16);
+/*@536*/ on_sqlite_wasm(c16);
+/*@537*/ on_sql_js(c16);
+/*@538*/ on_durable_objects(c16);
+/*@539*/ on_libsql(c16);
+/*@540*/ on_turso(c16);
+/*@541*/ on_d1(c16);
+/*@542*/ on_sqlite(c16);
+/*@543*/ on_sqlite3(c16);
 declare const c17: neon1.Pool; // @neondatabase/serverless@1.1.0 Pool
-/*@119*/ pgQ.run(c17, { id: 1 });
-/*@120*/ myQ.run(c17, { id: 1 });
-/*@121*/ sqQ.run(c17, { id: 1 });
-/*@122*/ { const k: "promise" = kind(pgQ.run(c17, { id: 1 })); void k; }
-/*@123*/ { const k: "promise" = kind(pgQ.bindClient(c17)({ id: 1 })); void k; }
-/*@124*/ void batch(c17, [pgQ.bindParams({ id: 1 })]);
-/*@125*/ pgQ.runSync(c17, { id: 1 });
+/*@544*/ on_pg(c17).run(pgQ, { id: 1 });
+/*@545*/ on_pg(c17).run(myQ, { id: 1 });
+/*@546*/ on_pg(c17).run(sqQ, { id: 1 });
+/*@547*/ { const k: "promise" = kind(on_pg(c17).run(pgQ, { id: 1 })); void k; }
+/*@548*/ { const k: "promise" = kind(on_pg(c17).try(pgQ, { id: 1 })); void k; }
+/*@549*/ void on_pg(c17).batch([pgQ.bindParams({ id: 1 })]);
+/*@550*/ { const k: "promise" = kind(on_pg(c17).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@551*/ for await (const row of on_pg(c17).stream(pgMany, { id: 1 })) row.name;
+/*@552*/ on_postgres(c17);
+/*@553*/ on_neon(c17);
+/*@554*/ on_pglite(c17);
+/*@555*/ on_pg_promise(c17);
+/*@556*/ on_slonik(c17);
+/*@557*/ on_drizzle(c17);
+/*@558*/ on_knex(c17);
+/*@559*/ on_bun_sql(c17);
+/*@560*/ on_mysql2(c17);
+/*@561*/ on_mysql2_hyperdrive(c17);
+/*@562*/ on_mariadb(c17);
+/*@563*/ on_mariadb_hyperdrive(c17);
+/*@564*/ on_planetscale(c17);
+/*@565*/ on_better_sqlite3(c17);
+/*@566*/ on_node_sqlite(c17);
+/*@567*/ on_bun_sqlite(c17);
+/*@568*/ on_sqlite_wasm(c17);
+/*@569*/ on_sql_js(c17);
+/*@570*/ on_durable_objects(c17);
+/*@571*/ on_libsql(c17);
+/*@572*/ on_turso(c17);
+/*@573*/ on_d1(c17);
+/*@574*/ on_sqlite(c17);
+/*@575*/ on_sqlite3(c17);
 declare const c18: neon1.Client; // @neondatabase/serverless@1.1.0 Client
-/*@126*/ pgQ.run(c18, { id: 1 });
-/*@127*/ myQ.run(c18, { id: 1 });
-/*@128*/ sqQ.run(c18, { id: 1 });
-/*@129*/ { const k: "promise" = kind(pgQ.run(c18, { id: 1 })); void k; }
-/*@130*/ { const k: "promise" = kind(pgQ.bindClient(c18)({ id: 1 })); void k; }
-/*@131*/ void batch(c18, [pgQ.bindParams({ id: 1 })]);
-/*@132*/ pgQ.runSync(c18, { id: 1 });
+/*@576*/ on_pg(c18).run(pgQ, { id: 1 });
+/*@577*/ on_pg(c18).run(myQ, { id: 1 });
+/*@578*/ on_pg(c18).run(sqQ, { id: 1 });
+/*@579*/ { const k: "promise" = kind(on_pg(c18).run(pgQ, { id: 1 })); void k; }
+/*@580*/ { const k: "promise" = kind(on_pg(c18).try(pgQ, { id: 1 })); void k; }
+/*@581*/ void on_pg(c18).batch([pgQ.bindParams({ id: 1 })]);
+/*@582*/ { const k: "promise" = kind(on_pg(c18).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@583*/ for await (const row of on_pg(c18).stream(pgMany, { id: 1 })) row.name;
+/*@584*/ on_postgres(c18);
+/*@585*/ on_neon(c18);
+/*@586*/ on_pglite(c18);
+/*@587*/ on_pg_promise(c18);
+/*@588*/ on_slonik(c18);
+/*@589*/ on_drizzle(c18);
+/*@590*/ on_knex(c18);
+/*@591*/ on_bun_sql(c18);
+/*@592*/ on_mysql2(c18);
+/*@593*/ on_mysql2_hyperdrive(c18);
+/*@594*/ on_mariadb(c18);
+/*@595*/ on_mariadb_hyperdrive(c18);
+/*@596*/ on_planetscale(c18);
+/*@597*/ on_better_sqlite3(c18);
+/*@598*/ on_node_sqlite(c18);
+/*@599*/ on_bun_sqlite(c18);
+/*@600*/ on_sqlite_wasm(c18);
+/*@601*/ on_sql_js(c18);
+/*@602*/ on_durable_objects(c18);
+/*@603*/ on_libsql(c18);
+/*@604*/ on_turso(c18);
+/*@605*/ on_d1(c18);
+/*@606*/ on_sqlite(c18);
+/*@607*/ on_sqlite3(c18);
 declare const c19: neon1.PoolClient; // @neondatabase/serverless@1.1.0 PoolClient
-/*@133*/ pgQ.run(c19, { id: 1 });
-/*@134*/ myQ.run(c19, { id: 1 });
-/*@135*/ sqQ.run(c19, { id: 1 });
-/*@136*/ { const k: "promise" = kind(pgQ.run(c19, { id: 1 })); void k; }
-/*@137*/ { const k: "promise" = kind(pgQ.bindClient(c19)({ id: 1 })); void k; }
-/*@138*/ void batch(c19, [pgQ.bindParams({ id: 1 })]);
-/*@139*/ pgQ.runSync(c19, { id: 1 });
+/*@608*/ on_pg(c19).run(pgQ, { id: 1 });
+/*@609*/ on_pg(c19).run(myQ, { id: 1 });
+/*@610*/ on_pg(c19).run(sqQ, { id: 1 });
+/*@611*/ { const k: "promise" = kind(on_pg(c19).run(pgQ, { id: 1 })); void k; }
+/*@612*/ { const k: "promise" = kind(on_pg(c19).try(pgQ, { id: 1 })); void k; }
+/*@613*/ void on_pg(c19).batch([pgQ.bindParams({ id: 1 })]);
+/*@614*/ { const k: "promise" = kind(on_pg(c19).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@615*/ for await (const row of on_pg(c19).stream(pgMany, { id: 1 })) row.name;
+/*@616*/ on_postgres(c19);
+/*@617*/ on_neon(c19);
+/*@618*/ on_pglite(c19);
+/*@619*/ on_pg_promise(c19);
+/*@620*/ on_slonik(c19);
+/*@621*/ on_drizzle(c19);
+/*@622*/ on_knex(c19);
+/*@623*/ on_bun_sql(c19);
+/*@624*/ on_mysql2(c19);
+/*@625*/ on_mysql2_hyperdrive(c19);
+/*@626*/ on_mariadb(c19);
+/*@627*/ on_mariadb_hyperdrive(c19);
+/*@628*/ on_planetscale(c19);
+/*@629*/ on_better_sqlite3(c19);
+/*@630*/ on_node_sqlite(c19);
+/*@631*/ on_bun_sqlite(c19);
+/*@632*/ on_sqlite_wasm(c19);
+/*@633*/ on_sql_js(c19);
+/*@634*/ on_durable_objects(c19);
+/*@635*/ on_libsql(c19);
+/*@636*/ on_turso(c19);
+/*@637*/ on_d1(c19);
+/*@638*/ on_sqlite(c19);
+/*@639*/ on_sqlite3(c19);
 declare const c20: neon1.NeonQueryFunction<false, false>; // @neondatabase/serverless@1.1.0 neon()
-/*@140*/ pgQ.run(c20, { id: 1 });
-/*@141*/ myQ.run(c20, { id: 1 });
-/*@142*/ sqQ.run(c20, { id: 1 });
-/*@143*/ { const k: "promise" = kind(pgQ.run(c20, { id: 1 })); void k; }
-/*@144*/ { const k: "promise" = kind(pgQ.bindClient(c20)({ id: 1 })); void k; }
-/*@145*/ void batch(c20, [pgQ.bindParams({ id: 1 })]);
-/*@146*/ pgQ.runSync(c20, { id: 1 });
+/*@640*/ on_neon(c20).run(pgQ, { id: 1 });
+/*@641*/ on_neon(c20).run(myQ, { id: 1 });
+/*@642*/ on_neon(c20).run(sqQ, { id: 1 });
+/*@643*/ { const k: "promise" = kind(on_neon(c20).run(pgQ, { id: 1 })); void k; }
+/*@644*/ { const k: "promise" = kind(on_neon(c20).try(pgQ, { id: 1 })); void k; }
+/*@645*/ void on_neon(c20).batch([pgQ.bindParams({ id: 1 })]);
+/*@646*/ { const k: "promise" = kind(on_neon(c20).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@647*/ for await (const row of on_neon(c20).stream(pgMany, { id: 1 })) row.name;
+/*@648*/ on_pg(c20);
+/*@649*/ on_postgres(c20);
+/*@650*/ on_pglite(c20);
+/*@651*/ on_pg_promise(c20);
+/*@652*/ on_slonik(c20);
+/*@653*/ on_drizzle(c20);
+/*@654*/ on_knex(c20);
+/*@655*/ on_bun_sql(c20);
+/*@656*/ on_mysql2(c20);
+/*@657*/ on_mysql2_hyperdrive(c20);
+/*@658*/ on_mariadb(c20);
+/*@659*/ on_mariadb_hyperdrive(c20);
+/*@660*/ on_planetscale(c20);
+/*@661*/ on_better_sqlite3(c20);
+/*@662*/ on_node_sqlite(c20);
+/*@663*/ on_bun_sqlite(c20);
+/*@664*/ on_sqlite_wasm(c20);
+/*@665*/ on_sql_js(c20);
+/*@666*/ on_durable_objects(c20);
+/*@667*/ on_libsql(c20);
+/*@668*/ on_turso(c20);
+/*@669*/ on_d1(c20);
+/*@670*/ on_sqlite(c20);
+/*@671*/ on_sqlite3(c20);
 declare const c21: neon1.NeonQueryFunction<false, true>; // @neondatabase/serverless@1.1.0 neon(url, { fullResults: true })
-/*@147*/ pgQ.run(c21, { id: 1 });
-/*@148*/ myQ.run(c21, { id: 1 });
-/*@149*/ sqQ.run(c21, { id: 1 });
-/*@150*/ { const k: "promise" = kind(pgQ.run(c21, { id: 1 })); void k; }
-/*@151*/ { const k: "promise" = kind(pgQ.bindClient(c21)({ id: 1 })); void k; }
-/*@152*/ void batch(c21, [pgQ.bindParams({ id: 1 })]);
-/*@153*/ pgQ.runSync(c21, { id: 1 });
+/*@672*/ on_neon(c21).run(pgQ, { id: 1 });
+/*@673*/ on_neon(c21).run(myQ, { id: 1 });
+/*@674*/ on_neon(c21).run(sqQ, { id: 1 });
+/*@675*/ { const k: "promise" = kind(on_neon(c21).run(pgQ, { id: 1 })); void k; }
+/*@676*/ { const k: "promise" = kind(on_neon(c21).try(pgQ, { id: 1 })); void k; }
+/*@677*/ void on_neon(c21).batch([pgQ.bindParams({ id: 1 })]);
+/*@678*/ { const k: "promise" = kind(on_neon(c21).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@679*/ for await (const row of on_neon(c21).stream(pgMany, { id: 1 })) row.name;
+/*@680*/ on_pg(c21);
+/*@681*/ on_postgres(c21);
+/*@682*/ on_pglite(c21);
+/*@683*/ on_pg_promise(c21);
+/*@684*/ on_slonik(c21);
+/*@685*/ on_drizzle(c21);
+/*@686*/ on_knex(c21);
+/*@687*/ on_bun_sql(c21);
+/*@688*/ on_mysql2(c21);
+/*@689*/ on_mysql2_hyperdrive(c21);
+/*@690*/ on_mariadb(c21);
+/*@691*/ on_mariadb_hyperdrive(c21);
+/*@692*/ on_planetscale(c21);
+/*@693*/ on_better_sqlite3(c21);
+/*@694*/ on_node_sqlite(c21);
+/*@695*/ on_bun_sqlite(c21);
+/*@696*/ on_sqlite_wasm(c21);
+/*@697*/ on_sql_js(c21);
+/*@698*/ on_durable_objects(c21);
+/*@699*/ on_libsql(c21);
+/*@700*/ on_turso(c21);
+/*@701*/ on_d1(c21);
+/*@702*/ on_sqlite(c21);
+/*@703*/ on_sqlite3(c21);
 declare const c22: neon010.Pool; // @neondatabase/serverless@0.10.4 Pool
-/*@154*/ pgQ.run(c22, { id: 1 });
-/*@155*/ myQ.run(c22, { id: 1 });
-/*@156*/ sqQ.run(c22, { id: 1 });
-/*@157*/ { const k: "promise" = kind(pgQ.run(c22, { id: 1 })); void k; }
-/*@158*/ { const k: "promise" = kind(pgQ.bindClient(c22)({ id: 1 })); void k; }
-/*@159*/ void batch(c22, [pgQ.bindParams({ id: 1 })]);
-/*@160*/ pgQ.runSync(c22, { id: 1 });
+/*@704*/ on_pg(c22).run(pgQ, { id: 1 });
+/*@705*/ on_pg(c22).run(myQ, { id: 1 });
+/*@706*/ on_pg(c22).run(sqQ, { id: 1 });
+/*@707*/ { const k: "promise" = kind(on_pg(c22).run(pgQ, { id: 1 })); void k; }
+/*@708*/ { const k: "promise" = kind(on_pg(c22).try(pgQ, { id: 1 })); void k; }
+/*@709*/ void on_pg(c22).batch([pgQ.bindParams({ id: 1 })]);
+/*@710*/ { const k: "promise" = kind(on_pg(c22).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@711*/ for await (const row of on_pg(c22).stream(pgMany, { id: 1 })) row.name;
+/*@712*/ on_postgres(c22);
+/*@713*/ on_neon(c22);
+/*@714*/ on_pglite(c22);
+/*@715*/ on_pg_promise(c22);
+/*@716*/ on_slonik(c22);
+/*@717*/ on_drizzle(c22);
+/*@718*/ on_knex(c22);
+/*@719*/ on_bun_sql(c22);
+/*@720*/ on_mysql2(c22);
+/*@721*/ on_mysql2_hyperdrive(c22);
+/*@722*/ on_mariadb(c22);
+/*@723*/ on_mariadb_hyperdrive(c22);
+/*@724*/ on_planetscale(c22);
+/*@725*/ on_better_sqlite3(c22);
+/*@726*/ on_node_sqlite(c22);
+/*@727*/ on_bun_sqlite(c22);
+/*@728*/ on_sqlite_wasm(c22);
+/*@729*/ on_sql_js(c22);
+/*@730*/ on_durable_objects(c22);
+/*@731*/ on_libsql(c22);
+/*@732*/ on_turso(c22);
+/*@733*/ on_d1(c22);
+/*@734*/ on_sqlite(c22);
+/*@735*/ on_sqlite3(c22);
 declare const c23: neon010.Client; // @neondatabase/serverless@0.10.4 Client
-/*@161*/ pgQ.run(c23, { id: 1 });
-/*@162*/ myQ.run(c23, { id: 1 });
-/*@163*/ sqQ.run(c23, { id: 1 });
-/*@164*/ { const k: "promise" = kind(pgQ.run(c23, { id: 1 })); void k; }
-/*@165*/ { const k: "promise" = kind(pgQ.bindClient(c23)({ id: 1 })); void k; }
-/*@166*/ void batch(c23, [pgQ.bindParams({ id: 1 })]);
-/*@167*/ pgQ.runSync(c23, { id: 1 });
+/*@736*/ on_pg(c23).run(pgQ, { id: 1 });
+/*@737*/ on_pg(c23).run(myQ, { id: 1 });
+/*@738*/ on_pg(c23).run(sqQ, { id: 1 });
+/*@739*/ { const k: "promise" = kind(on_pg(c23).run(pgQ, { id: 1 })); void k; }
+/*@740*/ { const k: "promise" = kind(on_pg(c23).try(pgQ, { id: 1 })); void k; }
+/*@741*/ void on_pg(c23).batch([pgQ.bindParams({ id: 1 })]);
+/*@742*/ { const k: "promise" = kind(on_pg(c23).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@743*/ for await (const row of on_pg(c23).stream(pgMany, { id: 1 })) row.name;
+/*@744*/ on_postgres(c23);
+/*@745*/ on_neon(c23);
+/*@746*/ on_pglite(c23);
+/*@747*/ on_pg_promise(c23);
+/*@748*/ on_slonik(c23);
+/*@749*/ on_drizzle(c23);
+/*@750*/ on_knex(c23);
+/*@751*/ on_bun_sql(c23);
+/*@752*/ on_mysql2(c23);
+/*@753*/ on_mysql2_hyperdrive(c23);
+/*@754*/ on_mariadb(c23);
+/*@755*/ on_mariadb_hyperdrive(c23);
+/*@756*/ on_planetscale(c23);
+/*@757*/ on_better_sqlite3(c23);
+/*@758*/ on_node_sqlite(c23);
+/*@759*/ on_bun_sqlite(c23);
+/*@760*/ on_sqlite_wasm(c23);
+/*@761*/ on_sql_js(c23);
+/*@762*/ on_durable_objects(c23);
+/*@763*/ on_libsql(c23);
+/*@764*/ on_turso(c23);
+/*@765*/ on_d1(c23);
+/*@766*/ on_sqlite(c23);
+/*@767*/ on_sqlite3(c23);
 declare const c24: neon010.PoolClient; // @neondatabase/serverless@0.10.4 PoolClient
-/*@168*/ pgQ.run(c24, { id: 1 });
-/*@169*/ myQ.run(c24, { id: 1 });
-/*@170*/ sqQ.run(c24, { id: 1 });
-/*@171*/ { const k: "promise" = kind(pgQ.run(c24, { id: 1 })); void k; }
-/*@172*/ { const k: "promise" = kind(pgQ.bindClient(c24)({ id: 1 })); void k; }
-/*@173*/ void batch(c24, [pgQ.bindParams({ id: 1 })]);
-/*@174*/ pgQ.runSync(c24, { id: 1 });
+/*@768*/ on_pg(c24).run(pgQ, { id: 1 });
+/*@769*/ on_pg(c24).run(myQ, { id: 1 });
+/*@770*/ on_pg(c24).run(sqQ, { id: 1 });
+/*@771*/ { const k: "promise" = kind(on_pg(c24).run(pgQ, { id: 1 })); void k; }
+/*@772*/ { const k: "promise" = kind(on_pg(c24).try(pgQ, { id: 1 })); void k; }
+/*@773*/ void on_pg(c24).batch([pgQ.bindParams({ id: 1 })]);
+/*@774*/ { const k: "promise" = kind(on_pg(c24).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@775*/ for await (const row of on_pg(c24).stream(pgMany, { id: 1 })) row.name;
+/*@776*/ on_postgres(c24);
+/*@777*/ on_neon(c24);
+/*@778*/ on_pglite(c24);
+/*@779*/ on_pg_promise(c24);
+/*@780*/ on_slonik(c24);
+/*@781*/ on_drizzle(c24);
+/*@782*/ on_knex(c24);
+/*@783*/ on_bun_sql(c24);
+/*@784*/ on_mysql2(c24);
+/*@785*/ on_mysql2_hyperdrive(c24);
+/*@786*/ on_mariadb(c24);
+/*@787*/ on_mariadb_hyperdrive(c24);
+/*@788*/ on_planetscale(c24);
+/*@789*/ on_better_sqlite3(c24);
+/*@790*/ on_node_sqlite(c24);
+/*@791*/ on_bun_sqlite(c24);
+/*@792*/ on_sqlite_wasm(c24);
+/*@793*/ on_sql_js(c24);
+/*@794*/ on_durable_objects(c24);
+/*@795*/ on_libsql(c24);
+/*@796*/ on_turso(c24);
+/*@797*/ on_d1(c24);
+/*@798*/ on_sqlite(c24);
+/*@799*/ on_sqlite3(c24);
 declare const c25: neon010.NeonQueryFunction<false, false>; // @neondatabase/serverless@0.10.4 neon()
-/*@175*/ pgQ.run(c25, { id: 1 });
-/*@176*/ myQ.run(c25, { id: 1 });
-/*@177*/ sqQ.run(c25, { id: 1 });
-/*@178*/ { const k: "promise" = kind(pgQ.run(c25, { id: 1 })); void k; }
-/*@179*/ { const k: "promise" = kind(pgQ.bindClient(c25)({ id: 1 })); void k; }
-/*@180*/ void batch(c25, [pgQ.bindParams({ id: 1 })]);
-/*@181*/ pgQ.runSync(c25, { id: 1 });
+/*@800*/ on_neon(c25).run(pgQ, { id: 1 });
+/*@801*/ on_neon(c25).run(myQ, { id: 1 });
+/*@802*/ on_neon(c25).run(sqQ, { id: 1 });
+/*@803*/ { const k: "promise" = kind(on_neon(c25).run(pgQ, { id: 1 })); void k; }
+/*@804*/ { const k: "promise" = kind(on_neon(c25).try(pgQ, { id: 1 })); void k; }
+/*@805*/ void on_neon(c25).batch([pgQ.bindParams({ id: 1 })]);
+/*@806*/ { const k: "promise" = kind(on_neon(c25).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@807*/ for await (const row of on_neon(c25).stream(pgMany, { id: 1 })) row.name;
+/*@808*/ on_pg(c25);
+/*@809*/ on_postgres(c25);
+/*@810*/ on_pglite(c25);
+/*@811*/ on_pg_promise(c25);
+/*@812*/ on_slonik(c25);
+/*@813*/ on_drizzle(c25);
+/*@814*/ on_knex(c25);
+/*@815*/ on_bun_sql(c25);
+/*@816*/ on_mysql2(c25);
+/*@817*/ on_mysql2_hyperdrive(c25);
+/*@818*/ on_mariadb(c25);
+/*@819*/ on_mariadb_hyperdrive(c25);
+/*@820*/ on_planetscale(c25);
+/*@821*/ on_better_sqlite3(c25);
+/*@822*/ on_node_sqlite(c25);
+/*@823*/ on_bun_sqlite(c25);
+/*@824*/ on_sqlite_wasm(c25);
+/*@825*/ on_sql_js(c25);
+/*@826*/ on_durable_objects(c25);
+/*@827*/ on_libsql(c25);
+/*@828*/ on_turso(c25);
+/*@829*/ on_d1(c25);
+/*@830*/ on_sqlite(c25);
+/*@831*/ on_sqlite3(c25);
 declare const c26: neon010.NeonQueryFunction<false, true>; // @neondatabase/serverless@0.10.4 neon(url, { fullResults: true })
-/*@182*/ pgQ.run(c26, { id: 1 });
-/*@183*/ myQ.run(c26, { id: 1 });
-/*@184*/ sqQ.run(c26, { id: 1 });
-/*@185*/ { const k: "promise" = kind(pgQ.run(c26, { id: 1 })); void k; }
-/*@186*/ { const k: "promise" = kind(pgQ.bindClient(c26)({ id: 1 })); void k; }
-/*@187*/ void batch(c26, [pgQ.bindParams({ id: 1 })]);
-/*@188*/ pgQ.runSync(c26, { id: 1 });
+/*@832*/ on_neon(c26).run(pgQ, { id: 1 });
+/*@833*/ on_neon(c26).run(myQ, { id: 1 });
+/*@834*/ on_neon(c26).run(sqQ, { id: 1 });
+/*@835*/ { const k: "promise" = kind(on_neon(c26).run(pgQ, { id: 1 })); void k; }
+/*@836*/ { const k: "promise" = kind(on_neon(c26).try(pgQ, { id: 1 })); void k; }
+/*@837*/ void on_neon(c26).batch([pgQ.bindParams({ id: 1 })]);
+/*@838*/ { const k: "promise" = kind(on_neon(c26).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@839*/ for await (const row of on_neon(c26).stream(pgMany, { id: 1 })) row.name;
+/*@840*/ on_pg(c26);
+/*@841*/ on_postgres(c26);
+/*@842*/ on_pglite(c26);
+/*@843*/ on_pg_promise(c26);
+/*@844*/ on_slonik(c26);
+/*@845*/ on_drizzle(c26);
+/*@846*/ on_knex(c26);
+/*@847*/ on_bun_sql(c26);
+/*@848*/ on_mysql2(c26);
+/*@849*/ on_mysql2_hyperdrive(c26);
+/*@850*/ on_mariadb(c26);
+/*@851*/ on_mariadb_hyperdrive(c26);
+/*@852*/ on_planetscale(c26);
+/*@853*/ on_better_sqlite3(c26);
+/*@854*/ on_node_sqlite(c26);
+/*@855*/ on_bun_sqlite(c26);
+/*@856*/ on_sqlite_wasm(c26);
+/*@857*/ on_sql_js(c26);
+/*@858*/ on_durable_objects(c26);
+/*@859*/ on_libsql(c26);
+/*@860*/ on_turso(c26);
+/*@861*/ on_d1(c26);
+/*@862*/ on_sqlite(c26);
+/*@863*/ on_sqlite3(c26);
 declare const c27: neon09.Pool; // @neondatabase/serverless@0.9.5 Pool
-/*@189*/ pgQ.run(c27, { id: 1 });
-/*@190*/ myQ.run(c27, { id: 1 });
-/*@191*/ sqQ.run(c27, { id: 1 });
-/*@192*/ { const k: "promise" = kind(pgQ.run(c27, { id: 1 })); void k; }
-/*@193*/ { const k: "promise" = kind(pgQ.bindClient(c27)({ id: 1 })); void k; }
-/*@194*/ void batch(c27, [pgQ.bindParams({ id: 1 })]);
-/*@195*/ pgQ.runSync(c27, { id: 1 });
+/*@864*/ on_pg(c27).run(pgQ, { id: 1 });
+/*@865*/ on_pg(c27).run(myQ, { id: 1 });
+/*@866*/ on_pg(c27).run(sqQ, { id: 1 });
+/*@867*/ { const k: "promise" = kind(on_pg(c27).run(pgQ, { id: 1 })); void k; }
+/*@868*/ { const k: "promise" = kind(on_pg(c27).try(pgQ, { id: 1 })); void k; }
+/*@869*/ void on_pg(c27).batch([pgQ.bindParams({ id: 1 })]);
+/*@870*/ { const k: "promise" = kind(on_pg(c27).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@871*/ for await (const row of on_pg(c27).stream(pgMany, { id: 1 })) row.name;
+/*@872*/ on_postgres(c27);
+/*@873*/ on_neon(c27);
+/*@874*/ on_pglite(c27);
+/*@875*/ on_pg_promise(c27);
+/*@876*/ on_slonik(c27);
+/*@877*/ on_drizzle(c27);
+/*@878*/ on_knex(c27);
+/*@879*/ on_bun_sql(c27);
+/*@880*/ on_mysql2(c27);
+/*@881*/ on_mysql2_hyperdrive(c27);
+/*@882*/ on_mariadb(c27);
+/*@883*/ on_mariadb_hyperdrive(c27);
+/*@884*/ on_planetscale(c27);
+/*@885*/ on_better_sqlite3(c27);
+/*@886*/ on_node_sqlite(c27);
+/*@887*/ on_bun_sqlite(c27);
+/*@888*/ on_sqlite_wasm(c27);
+/*@889*/ on_sql_js(c27);
+/*@890*/ on_durable_objects(c27);
+/*@891*/ on_libsql(c27);
+/*@892*/ on_turso(c27);
+/*@893*/ on_d1(c27);
+/*@894*/ on_sqlite(c27);
+/*@895*/ on_sqlite3(c27);
 declare const c28: neon09.Client; // @neondatabase/serverless@0.9.5 Client
-/*@196*/ pgQ.run(c28, { id: 1 });
-/*@197*/ myQ.run(c28, { id: 1 });
-/*@198*/ sqQ.run(c28, { id: 1 });
-/*@199*/ { const k: "promise" = kind(pgQ.run(c28, { id: 1 })); void k; }
-/*@200*/ { const k: "promise" = kind(pgQ.bindClient(c28)({ id: 1 })); void k; }
-/*@201*/ void batch(c28, [pgQ.bindParams({ id: 1 })]);
-/*@202*/ pgQ.runSync(c28, { id: 1 });
+/*@896*/ on_pg(c28).run(pgQ, { id: 1 });
+/*@897*/ on_pg(c28).run(myQ, { id: 1 });
+/*@898*/ on_pg(c28).run(sqQ, { id: 1 });
+/*@899*/ { const k: "promise" = kind(on_pg(c28).run(pgQ, { id: 1 })); void k; }
+/*@900*/ { const k: "promise" = kind(on_pg(c28).try(pgQ, { id: 1 })); void k; }
+/*@901*/ void on_pg(c28).batch([pgQ.bindParams({ id: 1 })]);
+/*@902*/ { const k: "promise" = kind(on_pg(c28).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@903*/ for await (const row of on_pg(c28).stream(pgMany, { id: 1 })) row.name;
+/*@904*/ on_postgres(c28);
+/*@905*/ on_neon(c28);
+/*@906*/ on_pglite(c28);
+/*@907*/ on_pg_promise(c28);
+/*@908*/ on_slonik(c28);
+/*@909*/ on_drizzle(c28);
+/*@910*/ on_knex(c28);
+/*@911*/ on_bun_sql(c28);
+/*@912*/ on_mysql2(c28);
+/*@913*/ on_mysql2_hyperdrive(c28);
+/*@914*/ on_mariadb(c28);
+/*@915*/ on_mariadb_hyperdrive(c28);
+/*@916*/ on_planetscale(c28);
+/*@917*/ on_better_sqlite3(c28);
+/*@918*/ on_node_sqlite(c28);
+/*@919*/ on_bun_sqlite(c28);
+/*@920*/ on_sqlite_wasm(c28);
+/*@921*/ on_sql_js(c28);
+/*@922*/ on_durable_objects(c28);
+/*@923*/ on_libsql(c28);
+/*@924*/ on_turso(c28);
+/*@925*/ on_d1(c28);
+/*@926*/ on_sqlite(c28);
+/*@927*/ on_sqlite3(c28);
 declare const c29: neon09.PoolClient; // @neondatabase/serverless@0.9.5 PoolClient
-/*@203*/ pgQ.run(c29, { id: 1 });
-/*@204*/ myQ.run(c29, { id: 1 });
-/*@205*/ sqQ.run(c29, { id: 1 });
-/*@206*/ { const k: "promise" = kind(pgQ.run(c29, { id: 1 })); void k; }
-/*@207*/ { const k: "promise" = kind(pgQ.bindClient(c29)({ id: 1 })); void k; }
-/*@208*/ void batch(c29, [pgQ.bindParams({ id: 1 })]);
-/*@209*/ pgQ.runSync(c29, { id: 1 });
+/*@928*/ on_pg(c29).run(pgQ, { id: 1 });
+/*@929*/ on_pg(c29).run(myQ, { id: 1 });
+/*@930*/ on_pg(c29).run(sqQ, { id: 1 });
+/*@931*/ { const k: "promise" = kind(on_pg(c29).run(pgQ, { id: 1 })); void k; }
+/*@932*/ { const k: "promise" = kind(on_pg(c29).try(pgQ, { id: 1 })); void k; }
+/*@933*/ void on_pg(c29).batch([pgQ.bindParams({ id: 1 })]);
+/*@934*/ { const k: "promise" = kind(on_pg(c29).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@935*/ for await (const row of on_pg(c29).stream(pgMany, { id: 1 })) row.name;
+/*@936*/ on_postgres(c29);
+/*@937*/ on_neon(c29);
+/*@938*/ on_pglite(c29);
+/*@939*/ on_pg_promise(c29);
+/*@940*/ on_slonik(c29);
+/*@941*/ on_drizzle(c29);
+/*@942*/ on_knex(c29);
+/*@943*/ on_bun_sql(c29);
+/*@944*/ on_mysql2(c29);
+/*@945*/ on_mysql2_hyperdrive(c29);
+/*@946*/ on_mariadb(c29);
+/*@947*/ on_mariadb_hyperdrive(c29);
+/*@948*/ on_planetscale(c29);
+/*@949*/ on_better_sqlite3(c29);
+/*@950*/ on_node_sqlite(c29);
+/*@951*/ on_bun_sqlite(c29);
+/*@952*/ on_sqlite_wasm(c29);
+/*@953*/ on_sql_js(c29);
+/*@954*/ on_durable_objects(c29);
+/*@955*/ on_libsql(c29);
+/*@956*/ on_turso(c29);
+/*@957*/ on_d1(c29);
+/*@958*/ on_sqlite(c29);
+/*@959*/ on_sqlite3(c29);
 declare const c30: neon09.NeonQueryFunction<false, false>; // @neondatabase/serverless@0.9.5 neon()
-/*@210*/ pgQ.run(c30, { id: 1 });
-/*@211*/ myQ.run(c30, { id: 1 });
-/*@212*/ sqQ.run(c30, { id: 1 });
-/*@213*/ { const k: "promise" = kind(pgQ.run(c30, { id: 1 })); void k; }
-/*@214*/ { const k: "promise" = kind(pgQ.bindClient(c30)({ id: 1 })); void k; }
-/*@215*/ void batch(c30, [pgQ.bindParams({ id: 1 })]);
-/*@216*/ pgQ.runSync(c30, { id: 1 });
+/*@960*/ on_neon(c30).run(pgQ, { id: 1 });
+/*@961*/ on_neon(c30).run(myQ, { id: 1 });
+/*@962*/ on_neon(c30).run(sqQ, { id: 1 });
+/*@963*/ { const k: "promise" = kind(on_neon(c30).run(pgQ, { id: 1 })); void k; }
+/*@964*/ { const k: "promise" = kind(on_neon(c30).try(pgQ, { id: 1 })); void k; }
+/*@965*/ void on_neon(c30).batch([pgQ.bindParams({ id: 1 })]);
+/*@966*/ { const k: "promise" = kind(on_neon(c30).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@967*/ for await (const row of on_neon(c30).stream(pgMany, { id: 1 })) row.name;
+/*@968*/ on_pg(c30);
+/*@969*/ on_postgres(c30);
+/*@970*/ on_pglite(c30);
+/*@971*/ on_pg_promise(c30);
+/*@972*/ on_slonik(c30);
+/*@973*/ on_drizzle(c30);
+/*@974*/ on_knex(c30);
+/*@975*/ on_bun_sql(c30);
+/*@976*/ on_mysql2(c30);
+/*@977*/ on_mysql2_hyperdrive(c30);
+/*@978*/ on_mariadb(c30);
+/*@979*/ on_mariadb_hyperdrive(c30);
+/*@980*/ on_planetscale(c30);
+/*@981*/ on_better_sqlite3(c30);
+/*@982*/ on_node_sqlite(c30);
+/*@983*/ on_bun_sqlite(c30);
+/*@984*/ on_sqlite_wasm(c30);
+/*@985*/ on_sql_js(c30);
+/*@986*/ on_durable_objects(c30);
+/*@987*/ on_libsql(c30);
+/*@988*/ on_turso(c30);
+/*@989*/ on_d1(c30);
+/*@990*/ on_sqlite(c30);
+/*@991*/ on_sqlite3(c30);
 declare const c31: neon09.NeonQueryFunction<false, true>; // @neondatabase/serverless@0.9.5 neon(url, { fullResults: true })
-/*@217*/ pgQ.run(c31, { id: 1 });
-/*@218*/ myQ.run(c31, { id: 1 });
-/*@219*/ sqQ.run(c31, { id: 1 });
-/*@220*/ { const k: "promise" = kind(pgQ.run(c31, { id: 1 })); void k; }
-/*@221*/ { const k: "promise" = kind(pgQ.bindClient(c31)({ id: 1 })); void k; }
-/*@222*/ void batch(c31, [pgQ.bindParams({ id: 1 })]);
-/*@223*/ pgQ.runSync(c31, { id: 1 });
+/*@992*/ on_neon(c31).run(pgQ, { id: 1 });
+/*@993*/ on_neon(c31).run(myQ, { id: 1 });
+/*@994*/ on_neon(c31).run(sqQ, { id: 1 });
+/*@995*/ { const k: "promise" = kind(on_neon(c31).run(pgQ, { id: 1 })); void k; }
+/*@996*/ { const k: "promise" = kind(on_neon(c31).try(pgQ, { id: 1 })); void k; }
+/*@997*/ void on_neon(c31).batch([pgQ.bindParams({ id: 1 })]);
+/*@998*/ { const k: "promise" = kind(on_neon(c31).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@999*/ for await (const row of on_neon(c31).stream(pgMany, { id: 1 })) row.name;
+/*@1000*/ on_pg(c31);
+/*@1001*/ on_postgres(c31);
+/*@1002*/ on_pglite(c31);
+/*@1003*/ on_pg_promise(c31);
+/*@1004*/ on_slonik(c31);
+/*@1005*/ on_drizzle(c31);
+/*@1006*/ on_knex(c31);
+/*@1007*/ on_bun_sql(c31);
+/*@1008*/ on_mysql2(c31);
+/*@1009*/ on_mysql2_hyperdrive(c31);
+/*@1010*/ on_mariadb(c31);
+/*@1011*/ on_mariadb_hyperdrive(c31);
+/*@1012*/ on_planetscale(c31);
+/*@1013*/ on_better_sqlite3(c31);
+/*@1014*/ on_node_sqlite(c31);
+/*@1015*/ on_bun_sqlite(c31);
+/*@1016*/ on_sqlite_wasm(c31);
+/*@1017*/ on_sql_js(c31);
+/*@1018*/ on_durable_objects(c31);
+/*@1019*/ on_libsql(c31);
+/*@1020*/ on_turso(c31);
+/*@1021*/ on_d1(c31);
+/*@1022*/ on_sqlite(c31);
+/*@1023*/ on_sqlite3(c31);
 declare const c32: IDatabase<{}>; // pg-promise@12.7.1 IDatabase (db)
-/*@224*/ pgQ.run(c32, { id: 1 });
-/*@225*/ myQ.run(c32, { id: 1 });
-/*@226*/ sqQ.run(c32, { id: 1 });
-/*@227*/ { const k: "promise" = kind(pgQ.run(c32, { id: 1 })); void k; }
-/*@228*/ { const k: "promise" = kind(pgQ.bindClient(c32)({ id: 1 })); void k; }
-/*@229*/ void batch(c32, [pgQ.bindParams({ id: 1 })]);
-/*@230*/ pgQ.runSync(c32, { id: 1 });
+/*@1024*/ on_pg_promise(c32).run(pgQ, { id: 1 });
+/*@1025*/ on_pg_promise(c32).run(myQ, { id: 1 });
+/*@1026*/ on_pg_promise(c32).run(sqQ, { id: 1 });
+/*@1027*/ { const k: "promise" = kind(on_pg_promise(c32).run(pgQ, { id: 1 })); void k; }
+/*@1028*/ { const k: "promise" = kind(on_pg_promise(c32).try(pgQ, { id: 1 })); void k; }
+/*@1029*/ void on_pg_promise(c32).batch([pgQ.bindParams({ id: 1 })]);
+/*@1030*/ { const k: "promise" = kind(on_pg_promise(c32).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@1031*/ for await (const row of on_pg_promise(c32).stream(pgMany, { id: 1 })) row.name;
+/*@1032*/ on_pg(c32);
+/*@1033*/ on_postgres(c32);
+/*@1034*/ on_neon(c32);
+/*@1035*/ on_pglite(c32);
+/*@1036*/ on_slonik(c32);
+/*@1037*/ on_drizzle(c32);
+/*@1038*/ on_knex(c32);
+/*@1039*/ on_bun_sql(c32);
+/*@1040*/ on_mysql2(c32);
+/*@1041*/ on_mysql2_hyperdrive(c32);
+/*@1042*/ on_mariadb(c32);
+/*@1043*/ on_mariadb_hyperdrive(c32);
+/*@1044*/ on_planetscale(c32);
+/*@1045*/ on_better_sqlite3(c32);
+/*@1046*/ on_node_sqlite(c32);
+/*@1047*/ on_bun_sqlite(c32);
+/*@1048*/ on_sqlite_wasm(c32);
+/*@1049*/ on_sql_js(c32);
+/*@1050*/ on_durable_objects(c32);
+/*@1051*/ on_libsql(c32);
+/*@1052*/ on_turso(c32);
+/*@1053*/ on_d1(c32);
+/*@1054*/ on_sqlite(c32);
+/*@1055*/ on_sqlite3(c32);
 declare const c33: ITask<{}>; // pg-promise@12.7.1 ITask (task, tx)
-/*@231*/ pgQ.run(c33, { id: 1 });
-/*@232*/ myQ.run(c33, { id: 1 });
-/*@233*/ sqQ.run(c33, { id: 1 });
-/*@234*/ { const k: "promise" = kind(pgQ.run(c33, { id: 1 })); void k; }
-/*@235*/ { const k: "promise" = kind(pgQ.bindClient(c33)({ id: 1 })); void k; }
-/*@236*/ void batch(c33, [pgQ.bindParams({ id: 1 })]);
-/*@237*/ pgQ.runSync(c33, { id: 1 });
+/*@1056*/ on_pg_promise(c33).run(pgQ, { id: 1 });
+/*@1057*/ on_pg_promise(c33).run(myQ, { id: 1 });
+/*@1058*/ on_pg_promise(c33).run(sqQ, { id: 1 });
+/*@1059*/ { const k: "promise" = kind(on_pg_promise(c33).run(pgQ, { id: 1 })); void k; }
+/*@1060*/ { const k: "promise" = kind(on_pg_promise(c33).try(pgQ, { id: 1 })); void k; }
+/*@1061*/ void on_pg_promise(c33).batch([pgQ.bindParams({ id: 1 })]);
+/*@1062*/ { const k: "promise" = kind(on_pg_promise(c33).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@1063*/ for await (const row of on_pg_promise(c33).stream(pgMany, { id: 1 })) row.name;
+/*@1064*/ on_pg(c33);
+/*@1065*/ on_postgres(c33);
+/*@1066*/ on_neon(c33);
+/*@1067*/ on_pglite(c33);
+/*@1068*/ on_slonik(c33);
+/*@1069*/ on_drizzle(c33);
+/*@1070*/ on_knex(c33);
+/*@1071*/ on_bun_sql(c33);
+/*@1072*/ on_mysql2(c33);
+/*@1073*/ on_mysql2_hyperdrive(c33);
+/*@1074*/ on_mariadb(c33);
+/*@1075*/ on_mariadb_hyperdrive(c33);
+/*@1076*/ on_planetscale(c33);
+/*@1077*/ on_better_sqlite3(c33);
+/*@1078*/ on_node_sqlite(c33);
+/*@1079*/ on_bun_sqlite(c33);
+/*@1080*/ on_sqlite_wasm(c33);
+/*@1081*/ on_sql_js(c33);
+/*@1082*/ on_durable_objects(c33);
+/*@1083*/ on_libsql(c33);
+/*@1084*/ on_turso(c33);
+/*@1085*/ on_d1(c33);
+/*@1086*/ on_sqlite(c33);
+/*@1087*/ on_sqlite3(c33);
 declare const c34: DatabasePool; // slonik@49.12.0 DatabasePool
-/*@238*/ pgQ.run(c34, { id: 1 });
-/*@239*/ myQ.run(c34, { id: 1 });
-/*@240*/ sqQ.run(c34, { id: 1 });
-/*@241*/ { const k: "promise" = kind(pgQ.run(c34, { id: 1 })); void k; }
-/*@242*/ { const k: "promise" = kind(pgQ.bindClient(c34)({ id: 1 })); void k; }
-/*@243*/ void batch(c34, [pgQ.bindParams({ id: 1 })]);
-/*@244*/ pgQ.runSync(c34, { id: 1 });
+/*@1088*/ on_slonik(c34).run(pgQ, { id: 1 });
+/*@1089*/ on_slonik(c34).run(myQ, { id: 1 });
+/*@1090*/ on_slonik(c34).run(sqQ, { id: 1 });
+/*@1091*/ { const k: "promise" = kind(on_slonik(c34).run(pgQ, { id: 1 })); void k; }
+/*@1092*/ { const k: "promise" = kind(on_slonik(c34).try(pgQ, { id: 1 })); void k; }
+/*@1093*/ void on_slonik(c34).batch([pgQ.bindParams({ id: 1 })]);
+/*@1094*/ { const k: "promise" = kind(on_slonik(c34).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@1095*/ for await (const row of on_slonik(c34).stream(pgMany, { id: 1 })) row.name;
+/*@1096*/ on_pg(c34);
+/*@1097*/ on_postgres(c34);
+/*@1098*/ on_neon(c34);
+/*@1099*/ on_pglite(c34);
+/*@1100*/ on_pg_promise(c34);
+/*@1101*/ on_drizzle(c34);
+/*@1102*/ on_knex(c34);
+/*@1103*/ on_bun_sql(c34);
+/*@1104*/ on_mysql2(c34);
+/*@1105*/ on_mysql2_hyperdrive(c34);
+/*@1106*/ on_mariadb(c34);
+/*@1107*/ on_mariadb_hyperdrive(c34);
+/*@1108*/ on_planetscale(c34);
+/*@1109*/ on_better_sqlite3(c34);
+/*@1110*/ on_node_sqlite(c34);
+/*@1111*/ on_bun_sqlite(c34);
+/*@1112*/ on_sqlite_wasm(c34);
+/*@1113*/ on_sql_js(c34);
+/*@1114*/ on_durable_objects(c34);
+/*@1115*/ on_libsql(c34);
+/*@1116*/ on_turso(c34);
+/*@1117*/ on_d1(c34);
+/*@1118*/ on_sqlite(c34);
+/*@1119*/ on_sqlite3(c34);
 declare const c35: DatabasePoolConnection; // slonik@49.12.0 DatabasePoolConnection (connect)
-/*@245*/ pgQ.run(c35, { id: 1 });
-/*@246*/ myQ.run(c35, { id: 1 });
-/*@247*/ sqQ.run(c35, { id: 1 });
-/*@248*/ { const k: "promise" = kind(pgQ.run(c35, { id: 1 })); void k; }
-/*@249*/ { const k: "promise" = kind(pgQ.bindClient(c35)({ id: 1 })); void k; }
-/*@250*/ void batch(c35, [pgQ.bindParams({ id: 1 })]);
-/*@251*/ pgQ.runSync(c35, { id: 1 });
+/*@1120*/ on_slonik(c35).run(pgQ, { id: 1 });
+/*@1121*/ on_slonik(c35).run(myQ, { id: 1 });
+/*@1122*/ on_slonik(c35).run(sqQ, { id: 1 });
+/*@1123*/ { const k: "promise" = kind(on_slonik(c35).run(pgQ, { id: 1 })); void k; }
+/*@1124*/ { const k: "promise" = kind(on_slonik(c35).try(pgQ, { id: 1 })); void k; }
+/*@1125*/ void on_slonik(c35).batch([pgQ.bindParams({ id: 1 })]);
+/*@1126*/ { const k: "promise" = kind(on_slonik(c35).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@1127*/ for await (const row of on_slonik(c35).stream(pgMany, { id: 1 })) row.name;
+/*@1128*/ on_pg(c35);
+/*@1129*/ on_postgres(c35);
+/*@1130*/ on_neon(c35);
+/*@1131*/ on_pglite(c35);
+/*@1132*/ on_pg_promise(c35);
+/*@1133*/ on_drizzle(c35);
+/*@1134*/ on_knex(c35);
+/*@1135*/ on_bun_sql(c35);
+/*@1136*/ on_mysql2(c35);
+/*@1137*/ on_mysql2_hyperdrive(c35);
+/*@1138*/ on_mariadb(c35);
+/*@1139*/ on_mariadb_hyperdrive(c35);
+/*@1140*/ on_planetscale(c35);
+/*@1141*/ on_better_sqlite3(c35);
+/*@1142*/ on_node_sqlite(c35);
+/*@1143*/ on_bun_sqlite(c35);
+/*@1144*/ on_sqlite_wasm(c35);
+/*@1145*/ on_sql_js(c35);
+/*@1146*/ on_durable_objects(c35);
+/*@1147*/ on_libsql(c35);
+/*@1148*/ on_turso(c35);
+/*@1149*/ on_d1(c35);
+/*@1150*/ on_sqlite(c35);
+/*@1151*/ on_sqlite3(c35);
 declare const c36: DatabaseTransactionConnection; // slonik@49.12.0 DatabaseTransactionConnection (transaction, savepoint)
-/*@252*/ pgQ.run(c36, { id: 1 });
-/*@253*/ myQ.run(c36, { id: 1 });
-/*@254*/ sqQ.run(c36, { id: 1 });
-/*@255*/ { const k: "promise" = kind(pgQ.run(c36, { id: 1 })); void k; }
-/*@256*/ { const k: "promise" = kind(pgQ.bindClient(c36)({ id: 1 })); void k; }
-/*@257*/ void batch(c36, [pgQ.bindParams({ id: 1 })]);
-/*@258*/ pgQ.runSync(c36, { id: 1 });
+/*@1152*/ on_slonik(c36).run(pgQ, { id: 1 });
+/*@1153*/ on_slonik(c36).run(myQ, { id: 1 });
+/*@1154*/ on_slonik(c36).run(sqQ, { id: 1 });
+/*@1155*/ { const k: "promise" = kind(on_slonik(c36).run(pgQ, { id: 1 })); void k; }
+/*@1156*/ { const k: "promise" = kind(on_slonik(c36).try(pgQ, { id: 1 })); void k; }
+/*@1157*/ void on_slonik(c36).batch([pgQ.bindParams({ id: 1 })]);
+/*@1158*/ { const k: "promise" = kind(on_slonik(c36).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@1159*/ for await (const row of on_slonik(c36).stream(pgMany, { id: 1 })) row.name;
+/*@1160*/ on_pg(c36);
+/*@1161*/ on_postgres(c36);
+/*@1162*/ on_neon(c36);
+/*@1163*/ on_pglite(c36);
+/*@1164*/ on_pg_promise(c36);
+/*@1165*/ on_drizzle(c36);
+/*@1166*/ on_knex(c36);
+/*@1167*/ on_bun_sql(c36);
+/*@1168*/ on_mysql2(c36);
+/*@1169*/ on_mysql2_hyperdrive(c36);
+/*@1170*/ on_mariadb(c36);
+/*@1171*/ on_mariadb_hyperdrive(c36);
+/*@1172*/ on_planetscale(c36);
+/*@1173*/ on_better_sqlite3(c36);
+/*@1174*/ on_node_sqlite(c36);
+/*@1175*/ on_bun_sqlite(c36);
+/*@1176*/ on_sqlite_wasm(c36);
+/*@1177*/ on_sql_js(c36);
+/*@1178*/ on_durable_objects(c36);
+/*@1179*/ on_libsql(c36);
+/*@1180*/ on_turso(c36);
+/*@1181*/ on_d1(c36);
+/*@1182*/ on_sqlite(c36);
+/*@1183*/ on_sqlite3(c36);
 declare const c37: SQL; // Bun.sql@1.3.14 (bun-types) SQL
-/*@259*/ pgQ.run(c37, { id: 1 });
-/*@260*/ myQ.run(c37, { id: 1 });
-/*@261*/ sqQ.run(c37, { id: 1 });
-/*@262*/ { const k: "promise" = kind(pgQ.run(c37, { id: 1 })); void k; }
-/*@263*/ { const k: "promise" = kind(pgQ.bindClient(c37)({ id: 1 })); void k; }
-/*@264*/ void batch(c37, [pgQ.bindParams({ id: 1 })]);
-/*@265*/ pgQ.runSync(c37, { id: 1 });
+/*@1184*/ on_bun_sql(c37).run(pgQ, { id: 1 });
+/*@1185*/ on_bun_sql(c37).run(myQ, { id: 1 });
+/*@1186*/ on_bun_sql(c37).run(sqQ, { id: 1 });
+/*@1187*/ { const k: "promise" = kind(on_bun_sql(c37).run(pgQ, { id: 1 })); void k; }
+/*@1188*/ { const k: "promise" = kind(on_bun_sql(c37).try(pgQ, { id: 1 })); void k; }
+/*@1189*/ void on_bun_sql(c37).batch([pgQ.bindParams({ id: 1 })]);
+/*@1190*/ { const k: "promise" = kind(on_bun_sql(c37).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@1191*/ for await (const row of on_bun_sql(c37).stream(pgMany, { id: 1 })) row.name;
+/*@1192*/ on_pg(c37);
+/*@1193*/ on_postgres(c37);
+/*@1194*/ on_neon(c37);
+/*@1195*/ on_pglite(c37);
+/*@1196*/ on_pg_promise(c37);
+/*@1197*/ on_slonik(c37);
+/*@1198*/ on_drizzle(c37);
+/*@1199*/ on_knex(c37);
+/*@1200*/ on_mysql2(c37);
+/*@1201*/ on_mysql2_hyperdrive(c37);
+/*@1202*/ on_mariadb(c37);
+/*@1203*/ on_mariadb_hyperdrive(c37);
+/*@1204*/ on_planetscale(c37);
+/*@1205*/ on_better_sqlite3(c37);
+/*@1206*/ on_node_sqlite(c37);
+/*@1207*/ on_bun_sqlite(c37);
+/*@1208*/ on_sqlite_wasm(c37);
+/*@1209*/ on_sql_js(c37);
+/*@1210*/ on_durable_objects(c37);
+/*@1211*/ on_libsql(c37);
+/*@1212*/ on_turso(c37);
+/*@1213*/ on_d1(c37);
+/*@1214*/ on_sqlite(c37);
+/*@1215*/ on_sqlite3(c37);
 declare const c38: TransactionSQL; // Bun.sql@1.3.14 (bun-types) TransactionSQL (begin)
-/*@266*/ pgQ.run(c38, { id: 1 });
-/*@267*/ myQ.run(c38, { id: 1 });
-/*@268*/ sqQ.run(c38, { id: 1 });
-/*@269*/ { const k: "promise" = kind(pgQ.run(c38, { id: 1 })); void k; }
-/*@270*/ { const k: "promise" = kind(pgQ.bindClient(c38)({ id: 1 })); void k; }
-/*@271*/ void batch(c38, [pgQ.bindParams({ id: 1 })]);
-/*@272*/ pgQ.runSync(c38, { id: 1 });
+/*@1216*/ on_bun_sql(c38).run(pgQ, { id: 1 });
+/*@1217*/ on_bun_sql(c38).run(myQ, { id: 1 });
+/*@1218*/ on_bun_sql(c38).run(sqQ, { id: 1 });
+/*@1219*/ { const k: "promise" = kind(on_bun_sql(c38).run(pgQ, { id: 1 })); void k; }
+/*@1220*/ { const k: "promise" = kind(on_bun_sql(c38).try(pgQ, { id: 1 })); void k; }
+/*@1221*/ void on_bun_sql(c38).batch([pgQ.bindParams({ id: 1 })]);
+/*@1222*/ { const k: "promise" = kind(on_bun_sql(c38).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@1223*/ for await (const row of on_bun_sql(c38).stream(pgMany, { id: 1 })) row.name;
+/*@1224*/ on_pg(c38);
+/*@1225*/ on_postgres(c38);
+/*@1226*/ on_neon(c38);
+/*@1227*/ on_pglite(c38);
+/*@1228*/ on_pg_promise(c38);
+/*@1229*/ on_slonik(c38);
+/*@1230*/ on_drizzle(c38);
+/*@1231*/ on_knex(c38);
+/*@1232*/ on_mysql2(c38);
+/*@1233*/ on_mysql2_hyperdrive(c38);
+/*@1234*/ on_mariadb(c38);
+/*@1235*/ on_mariadb_hyperdrive(c38);
+/*@1236*/ on_planetscale(c38);
+/*@1237*/ on_better_sqlite3(c38);
+/*@1238*/ on_node_sqlite(c38);
+/*@1239*/ on_bun_sqlite(c38);
+/*@1240*/ on_sqlite_wasm(c38);
+/*@1241*/ on_sql_js(c38);
+/*@1242*/ on_durable_objects(c38);
+/*@1243*/ on_libsql(c38);
+/*@1244*/ on_turso(c38);
+/*@1245*/ on_d1(c38);
+/*@1246*/ on_sqlite(c38);
+/*@1247*/ on_sqlite3(c38);
 declare const c39: SavepointSQL; // Bun.sql@1.3.14 (bun-types) SavepointSQL (savepoint)
-/*@273*/ pgQ.run(c39, { id: 1 });
-/*@274*/ myQ.run(c39, { id: 1 });
-/*@275*/ sqQ.run(c39, { id: 1 });
-/*@276*/ { const k: "promise" = kind(pgQ.run(c39, { id: 1 })); void k; }
-/*@277*/ { const k: "promise" = kind(pgQ.bindClient(c39)({ id: 1 })); void k; }
-/*@278*/ void batch(c39, [pgQ.bindParams({ id: 1 })]);
-/*@279*/ pgQ.runSync(c39, { id: 1 });
+/*@1248*/ on_bun_sql(c39).run(pgQ, { id: 1 });
+/*@1249*/ on_bun_sql(c39).run(myQ, { id: 1 });
+/*@1250*/ on_bun_sql(c39).run(sqQ, { id: 1 });
+/*@1251*/ { const k: "promise" = kind(on_bun_sql(c39).run(pgQ, { id: 1 })); void k; }
+/*@1252*/ { const k: "promise" = kind(on_bun_sql(c39).try(pgQ, { id: 1 })); void k; }
+/*@1253*/ void on_bun_sql(c39).batch([pgQ.bindParams({ id: 1 })]);
+/*@1254*/ { const k: "promise" = kind(on_bun_sql(c39).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@1255*/ for await (const row of on_bun_sql(c39).stream(pgMany, { id: 1 })) row.name;
+/*@1256*/ on_pg(c39);
+/*@1257*/ on_postgres(c39);
+/*@1258*/ on_neon(c39);
+/*@1259*/ on_pglite(c39);
+/*@1260*/ on_pg_promise(c39);
+/*@1261*/ on_slonik(c39);
+/*@1262*/ on_drizzle(c39);
+/*@1263*/ on_knex(c39);
+/*@1264*/ on_mysql2(c39);
+/*@1265*/ on_mysql2_hyperdrive(c39);
+/*@1266*/ on_mariadb(c39);
+/*@1267*/ on_mariadb_hyperdrive(c39);
+/*@1268*/ on_planetscale(c39);
+/*@1269*/ on_better_sqlite3(c39);
+/*@1270*/ on_node_sqlite(c39);
+/*@1271*/ on_bun_sqlite(c39);
+/*@1272*/ on_sqlite_wasm(c39);
+/*@1273*/ on_sql_js(c39);
+/*@1274*/ on_durable_objects(c39);
+/*@1275*/ on_libsql(c39);
+/*@1276*/ on_turso(c39);
+/*@1277*/ on_d1(c39);
+/*@1278*/ on_sqlite(c39);
+/*@1279*/ on_sqlite3(c39);
 declare const c40: ReservedSQL; // Bun.sql@1.3.14 (bun-types) ReservedSQL (reserve)
-/*@280*/ pgQ.run(c40, { id: 1 });
-/*@281*/ myQ.run(c40, { id: 1 });
-/*@282*/ sqQ.run(c40, { id: 1 });
-/*@283*/ { const k: "promise" = kind(pgQ.run(c40, { id: 1 })); void k; }
-/*@284*/ { const k: "promise" = kind(pgQ.bindClient(c40)({ id: 1 })); void k; }
-/*@285*/ void batch(c40, [pgQ.bindParams({ id: 1 })]);
-/*@286*/ pgQ.runSync(c40, { id: 1 });
+/*@1280*/ on_bun_sql(c40).run(pgQ, { id: 1 });
+/*@1281*/ on_bun_sql(c40).run(myQ, { id: 1 });
+/*@1282*/ on_bun_sql(c40).run(sqQ, { id: 1 });
+/*@1283*/ { const k: "promise" = kind(on_bun_sql(c40).run(pgQ, { id: 1 })); void k; }
+/*@1284*/ { const k: "promise" = kind(on_bun_sql(c40).try(pgQ, { id: 1 })); void k; }
+/*@1285*/ void on_bun_sql(c40).batch([pgQ.bindParams({ id: 1 })]);
+/*@1286*/ { const k: "promise" = kind(on_bun_sql(c40).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@1287*/ for await (const row of on_bun_sql(c40).stream(pgMany, { id: 1 })) row.name;
+/*@1288*/ on_pg(c40);
+/*@1289*/ on_postgres(c40);
+/*@1290*/ on_neon(c40);
+/*@1291*/ on_pglite(c40);
+/*@1292*/ on_pg_promise(c40);
+/*@1293*/ on_slonik(c40);
+/*@1294*/ on_drizzle(c40);
+/*@1295*/ on_knex(c40);
+/*@1296*/ on_mysql2(c40);
+/*@1297*/ on_mysql2_hyperdrive(c40);
+/*@1298*/ on_mariadb(c40);
+/*@1299*/ on_mariadb_hyperdrive(c40);
+/*@1300*/ on_planetscale(c40);
+/*@1301*/ on_better_sqlite3(c40);
+/*@1302*/ on_node_sqlite(c40);
+/*@1303*/ on_bun_sqlite(c40);
+/*@1304*/ on_sqlite_wasm(c40);
+/*@1305*/ on_sql_js(c40);
+/*@1306*/ on_durable_objects(c40);
+/*@1307*/ on_libsql(c40);
+/*@1308*/ on_turso(c40);
+/*@1309*/ on_d1(c40);
+/*@1310*/ on_sqlite(c40);
+/*@1311*/ on_sqlite3(c40);
 declare const c41: my3p.Pool; // mysql2@3.24.5 promise Pool
-/*@287*/ pgQ.run(c41, { id: 1 });
-/*@288*/ myQ.run(c41, { id: 1 });
-/*@289*/ sqQ.run(c41, { id: 1 });
-/*@290*/ { const k: "promise" = kind(myQ.run(c41, { id: 1 })); void k; }
-/*@291*/ { const k: "promise" = kind(myQ.bindClient(c41)({ id: 1 })); void k; }
-/*@292*/ void batch(c41, [myQ.bindParams({ id: 1 })]);
-/*@293*/ myQ.runSync(c41, { id: 1 });
+/*@1312*/ on_mysql2(c41).run(pgQ, { id: 1 });
+/*@1313*/ on_mysql2(c41).run(myQ, { id: 1 });
+/*@1314*/ on_mysql2(c41).run(sqQ, { id: 1 });
+/*@1315*/ { const k: "promise" = kind(on_mysql2(c41).run(myQ, { id: 1 })); void k; }
+/*@1316*/ { const k: "promise" = kind(on_mysql2(c41).try(myQ, { id: 1 })); void k; }
+/*@1317*/ void on_mysql2(c41).batch([myQ.bindParams({ id: 1 })]);
+/*@1318*/ { const k: "promise" = kind(on_mysql2(c41).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1319*/ for await (const row of on_mysql2(c41).stream(pgMany, { id: 1 })) row.name;
+/*@1320*/ on_pg(c41);
+/*@1321*/ on_postgres(c41);
+/*@1322*/ on_neon(c41);
+/*@1323*/ on_pglite(c41);
+/*@1324*/ on_pg_promise(c41);
+/*@1325*/ on_slonik(c41);
+/*@1326*/ on_drizzle(c41);
+/*@1327*/ on_knex(c41);
+/*@1328*/ on_bun_sql(c41);
+/*@1329*/ on_mysql2_hyperdrive(c41);
+/*@1330*/ on_mariadb(c41);
+/*@1331*/ on_mariadb_hyperdrive(c41);
+/*@1332*/ on_planetscale(c41);
+/*@1333*/ on_better_sqlite3(c41);
+/*@1334*/ on_node_sqlite(c41);
+/*@1335*/ on_bun_sqlite(c41);
+/*@1336*/ on_sqlite_wasm(c41);
+/*@1337*/ on_sql_js(c41);
+/*@1338*/ on_durable_objects(c41);
+/*@1339*/ on_libsql(c41);
+/*@1340*/ on_turso(c41);
+/*@1341*/ on_d1(c41);
+/*@1342*/ on_sqlite(c41);
+/*@1343*/ on_sqlite3(c41);
 declare const c42: my3p.Connection; // mysql2@3.24.5 promise Connection
-/*@294*/ pgQ.run(c42, { id: 1 });
-/*@295*/ myQ.run(c42, { id: 1 });
-/*@296*/ sqQ.run(c42, { id: 1 });
-/*@297*/ { const k: "promise" = kind(myQ.run(c42, { id: 1 })); void k; }
-/*@298*/ { const k: "promise" = kind(myQ.bindClient(c42)({ id: 1 })); void k; }
-/*@299*/ void batch(c42, [myQ.bindParams({ id: 1 })]);
-/*@300*/ myQ.runSync(c42, { id: 1 });
+/*@1344*/ on_mysql2(c42).run(pgQ, { id: 1 });
+/*@1345*/ on_mysql2(c42).run(myQ, { id: 1 });
+/*@1346*/ on_mysql2(c42).run(sqQ, { id: 1 });
+/*@1347*/ { const k: "promise" = kind(on_mysql2(c42).run(myQ, { id: 1 })); void k; }
+/*@1348*/ { const k: "promise" = kind(on_mysql2(c42).try(myQ, { id: 1 })); void k; }
+/*@1349*/ void on_mysql2(c42).batch([myQ.bindParams({ id: 1 })]);
+/*@1350*/ { const k: "promise" = kind(on_mysql2(c42).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1351*/ for await (const row of on_mysql2(c42).stream(pgMany, { id: 1 })) row.name;
+/*@1352*/ on_pg(c42);
+/*@1353*/ on_postgres(c42);
+/*@1354*/ on_neon(c42);
+/*@1355*/ on_pglite(c42);
+/*@1356*/ on_pg_promise(c42);
+/*@1357*/ on_slonik(c42);
+/*@1358*/ on_drizzle(c42);
+/*@1359*/ on_knex(c42);
+/*@1360*/ on_bun_sql(c42);
+/*@1361*/ on_mysql2_hyperdrive(c42);
+/*@1362*/ on_mariadb(c42);
+/*@1363*/ on_mariadb_hyperdrive(c42);
+/*@1364*/ on_planetscale(c42);
+/*@1365*/ on_better_sqlite3(c42);
+/*@1366*/ on_node_sqlite(c42);
+/*@1367*/ on_bun_sqlite(c42);
+/*@1368*/ on_sqlite_wasm(c42);
+/*@1369*/ on_sql_js(c42);
+/*@1370*/ on_durable_objects(c42);
+/*@1371*/ on_libsql(c42);
+/*@1372*/ on_turso(c42);
+/*@1373*/ on_d1(c42);
+/*@1374*/ on_sqlite(c42);
+/*@1375*/ on_sqlite3(c42);
 declare const c43: my3p.PoolConnection; // mysql2@3.24.5 promise PoolConnection
-/*@301*/ pgQ.run(c43, { id: 1 });
-/*@302*/ myQ.run(c43, { id: 1 });
-/*@303*/ sqQ.run(c43, { id: 1 });
-/*@304*/ { const k: "promise" = kind(myQ.run(c43, { id: 1 })); void k; }
-/*@305*/ { const k: "promise" = kind(myQ.bindClient(c43)({ id: 1 })); void k; }
-/*@306*/ void batch(c43, [myQ.bindParams({ id: 1 })]);
-/*@307*/ myQ.runSync(c43, { id: 1 });
+/*@1376*/ on_mysql2(c43).run(pgQ, { id: 1 });
+/*@1377*/ on_mysql2(c43).run(myQ, { id: 1 });
+/*@1378*/ on_mysql2(c43).run(sqQ, { id: 1 });
+/*@1379*/ { const k: "promise" = kind(on_mysql2(c43).run(myQ, { id: 1 })); void k; }
+/*@1380*/ { const k: "promise" = kind(on_mysql2(c43).try(myQ, { id: 1 })); void k; }
+/*@1381*/ void on_mysql2(c43).batch([myQ.bindParams({ id: 1 })]);
+/*@1382*/ { const k: "promise" = kind(on_mysql2(c43).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1383*/ for await (const row of on_mysql2(c43).stream(pgMany, { id: 1 })) row.name;
+/*@1384*/ on_pg(c43);
+/*@1385*/ on_postgres(c43);
+/*@1386*/ on_neon(c43);
+/*@1387*/ on_pglite(c43);
+/*@1388*/ on_pg_promise(c43);
+/*@1389*/ on_slonik(c43);
+/*@1390*/ on_drizzle(c43);
+/*@1391*/ on_knex(c43);
+/*@1392*/ on_bun_sql(c43);
+/*@1393*/ on_mysql2_hyperdrive(c43);
+/*@1394*/ on_mariadb(c43);
+/*@1395*/ on_mariadb_hyperdrive(c43);
+/*@1396*/ on_planetscale(c43);
+/*@1397*/ on_better_sqlite3(c43);
+/*@1398*/ on_node_sqlite(c43);
+/*@1399*/ on_bun_sqlite(c43);
+/*@1400*/ on_sqlite_wasm(c43);
+/*@1401*/ on_sql_js(c43);
+/*@1402*/ on_durable_objects(c43);
+/*@1403*/ on_libsql(c43);
+/*@1404*/ on_turso(c43);
+/*@1405*/ on_d1(c43);
+/*@1406*/ on_sqlite(c43);
+/*@1407*/ on_sqlite3(c43);
 declare const c44: my3c.Pool; // mysql2@3.24.5 callback Pool
-/*@308*/ pgQ.run(c44, { id: 1 });
-/*@309*/ myQ.run(c44, { id: 1 });
-/*@310*/ sqQ.run(c44, { id: 1 });
-/*@311*/ { const k: "promise" = kind(myQ.run(c44, { id: 1 })); void k; }
-/*@312*/ { const k: "promise" = kind(myQ.bindClient(c44)({ id: 1 })); void k; }
-/*@313*/ void batch(c44, [myQ.bindParams({ id: 1 })]);
-/*@314*/ myQ.runSync(c44, { id: 1 });
+/*@1408*/ on_mysql2(c44).run(pgQ, { id: 1 });
+/*@1409*/ on_mysql2(c44).run(myQ, { id: 1 });
+/*@1410*/ on_mysql2(c44).run(sqQ, { id: 1 });
+/*@1411*/ { const k: "promise" = kind(on_mysql2(c44).run(myQ, { id: 1 })); void k; }
+/*@1412*/ { const k: "promise" = kind(on_mysql2(c44).try(myQ, { id: 1 })); void k; }
+/*@1413*/ void on_mysql2(c44).batch([myQ.bindParams({ id: 1 })]);
+/*@1414*/ { const k: "promise" = kind(on_mysql2(c44).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1415*/ for await (const row of on_mysql2(c44).stream(pgMany, { id: 1 })) row.name;
+/*@1416*/ on_pg(c44);
+/*@1417*/ on_postgres(c44);
+/*@1418*/ on_neon(c44);
+/*@1419*/ on_pglite(c44);
+/*@1420*/ on_pg_promise(c44);
+/*@1421*/ on_slonik(c44);
+/*@1422*/ on_drizzle(c44);
+/*@1423*/ on_knex(c44);
+/*@1424*/ on_bun_sql(c44);
+/*@1425*/ on_mysql2_hyperdrive(c44);
+/*@1426*/ on_mariadb(c44);
+/*@1427*/ on_mariadb_hyperdrive(c44);
+/*@1428*/ on_planetscale(c44);
+/*@1429*/ on_better_sqlite3(c44);
+/*@1430*/ on_node_sqlite(c44);
+/*@1431*/ on_bun_sqlite(c44);
+/*@1432*/ on_sqlite_wasm(c44);
+/*@1433*/ on_sql_js(c44);
+/*@1434*/ on_durable_objects(c44);
+/*@1435*/ on_libsql(c44);
+/*@1436*/ on_turso(c44);
+/*@1437*/ on_d1(c44);
+/*@1438*/ on_sqlite(c44);
+/*@1439*/ on_sqlite3(c44);
 declare const c45: my3c.Connection; // mysql2@3.24.5 callback Connection
-/*@315*/ pgQ.run(c45, { id: 1 });
-/*@316*/ myQ.run(c45, { id: 1 });
-/*@317*/ sqQ.run(c45, { id: 1 });
-/*@318*/ { const k: "promise" = kind(myQ.run(c45, { id: 1 })); void k; }
-/*@319*/ { const k: "promise" = kind(myQ.bindClient(c45)({ id: 1 })); void k; }
-/*@320*/ void batch(c45, [myQ.bindParams({ id: 1 })]);
-/*@321*/ myQ.runSync(c45, { id: 1 });
+/*@1440*/ on_mysql2(c45).run(pgQ, { id: 1 });
+/*@1441*/ on_mysql2(c45).run(myQ, { id: 1 });
+/*@1442*/ on_mysql2(c45).run(sqQ, { id: 1 });
+/*@1443*/ { const k: "promise" = kind(on_mysql2(c45).run(myQ, { id: 1 })); void k; }
+/*@1444*/ { const k: "promise" = kind(on_mysql2(c45).try(myQ, { id: 1 })); void k; }
+/*@1445*/ void on_mysql2(c45).batch([myQ.bindParams({ id: 1 })]);
+/*@1446*/ { const k: "promise" = kind(on_mysql2(c45).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1447*/ for await (const row of on_mysql2(c45).stream(pgMany, { id: 1 })) row.name;
+/*@1448*/ on_pg(c45);
+/*@1449*/ on_postgres(c45);
+/*@1450*/ on_neon(c45);
+/*@1451*/ on_pglite(c45);
+/*@1452*/ on_pg_promise(c45);
+/*@1453*/ on_slonik(c45);
+/*@1454*/ on_drizzle(c45);
+/*@1455*/ on_knex(c45);
+/*@1456*/ on_bun_sql(c45);
+/*@1457*/ on_mysql2_hyperdrive(c45);
+/*@1458*/ on_mariadb(c45);
+/*@1459*/ on_mariadb_hyperdrive(c45);
+/*@1460*/ on_planetscale(c45);
+/*@1461*/ on_better_sqlite3(c45);
+/*@1462*/ on_node_sqlite(c45);
+/*@1463*/ on_bun_sqlite(c45);
+/*@1464*/ on_sqlite_wasm(c45);
+/*@1465*/ on_sql_js(c45);
+/*@1466*/ on_durable_objects(c45);
+/*@1467*/ on_libsql(c45);
+/*@1468*/ on_turso(c45);
+/*@1469*/ on_d1(c45);
+/*@1470*/ on_sqlite(c45);
+/*@1471*/ on_sqlite3(c45);
 declare const c46: my3c.PoolConnection; // mysql2@3.24.5 callback PoolConnection
-/*@322*/ pgQ.run(c46, { id: 1 });
-/*@323*/ myQ.run(c46, { id: 1 });
-/*@324*/ sqQ.run(c46, { id: 1 });
-/*@325*/ { const k: "promise" = kind(myQ.run(c46, { id: 1 })); void k; }
-/*@326*/ { const k: "promise" = kind(myQ.bindClient(c46)({ id: 1 })); void k; }
-/*@327*/ void batch(c46, [myQ.bindParams({ id: 1 })]);
-/*@328*/ myQ.runSync(c46, { id: 1 });
+/*@1472*/ on_mysql2(c46).run(pgQ, { id: 1 });
+/*@1473*/ on_mysql2(c46).run(myQ, { id: 1 });
+/*@1474*/ on_mysql2(c46).run(sqQ, { id: 1 });
+/*@1475*/ { const k: "promise" = kind(on_mysql2(c46).run(myQ, { id: 1 })); void k; }
+/*@1476*/ { const k: "promise" = kind(on_mysql2(c46).try(myQ, { id: 1 })); void k; }
+/*@1477*/ void on_mysql2(c46).batch([myQ.bindParams({ id: 1 })]);
+/*@1478*/ { const k: "promise" = kind(on_mysql2(c46).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1479*/ for await (const row of on_mysql2(c46).stream(pgMany, { id: 1 })) row.name;
+/*@1480*/ on_pg(c46);
+/*@1481*/ on_postgres(c46);
+/*@1482*/ on_neon(c46);
+/*@1483*/ on_pglite(c46);
+/*@1484*/ on_pg_promise(c46);
+/*@1485*/ on_slonik(c46);
+/*@1486*/ on_drizzle(c46);
+/*@1487*/ on_knex(c46);
+/*@1488*/ on_bun_sql(c46);
+/*@1489*/ on_mysql2_hyperdrive(c46);
+/*@1490*/ on_mariadb(c46);
+/*@1491*/ on_mariadb_hyperdrive(c46);
+/*@1492*/ on_planetscale(c46);
+/*@1493*/ on_better_sqlite3(c46);
+/*@1494*/ on_node_sqlite(c46);
+/*@1495*/ on_bun_sqlite(c46);
+/*@1496*/ on_sqlite_wasm(c46);
+/*@1497*/ on_sql_js(c46);
+/*@1498*/ on_durable_objects(c46);
+/*@1499*/ on_libsql(c46);
+/*@1500*/ on_turso(c46);
+/*@1501*/ on_d1(c46);
+/*@1502*/ on_sqlite(c46);
+/*@1503*/ on_sqlite3(c46);
 declare const c47: my315p.Pool; // mysql2@3.15.3 promise Pool
-/*@329*/ pgQ.run(c47, { id: 1 });
-/*@330*/ myQ.run(c47, { id: 1 });
-/*@331*/ sqQ.run(c47, { id: 1 });
-/*@332*/ { const k: "promise" = kind(myQ.run(c47, { id: 1 })); void k; }
-/*@333*/ { const k: "promise" = kind(myQ.bindClient(c47)({ id: 1 })); void k; }
-/*@334*/ void batch(c47, [myQ.bindParams({ id: 1 })]);
-/*@335*/ myQ.runSync(c47, { id: 1 });
+/*@1504*/ on_mysql2(c47).run(pgQ, { id: 1 });
+/*@1505*/ on_mysql2(c47).run(myQ, { id: 1 });
+/*@1506*/ on_mysql2(c47).run(sqQ, { id: 1 });
+/*@1507*/ { const k: "promise" = kind(on_mysql2(c47).run(myQ, { id: 1 })); void k; }
+/*@1508*/ { const k: "promise" = kind(on_mysql2(c47).try(myQ, { id: 1 })); void k; }
+/*@1509*/ void on_mysql2(c47).batch([myQ.bindParams({ id: 1 })]);
+/*@1510*/ { const k: "promise" = kind(on_mysql2(c47).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1511*/ for await (const row of on_mysql2(c47).stream(pgMany, { id: 1 })) row.name;
+/*@1512*/ on_pg(c47);
+/*@1513*/ on_postgres(c47);
+/*@1514*/ on_neon(c47);
+/*@1515*/ on_pglite(c47);
+/*@1516*/ on_pg_promise(c47);
+/*@1517*/ on_slonik(c47);
+/*@1518*/ on_drizzle(c47);
+/*@1519*/ on_knex(c47);
+/*@1520*/ on_bun_sql(c47);
+/*@1521*/ on_mysql2_hyperdrive(c47);
+/*@1522*/ on_mariadb(c47);
+/*@1523*/ on_mariadb_hyperdrive(c47);
+/*@1524*/ on_planetscale(c47);
+/*@1525*/ on_better_sqlite3(c47);
+/*@1526*/ on_node_sqlite(c47);
+/*@1527*/ on_bun_sqlite(c47);
+/*@1528*/ on_sqlite_wasm(c47);
+/*@1529*/ on_sql_js(c47);
+/*@1530*/ on_durable_objects(c47);
+/*@1531*/ on_libsql(c47);
+/*@1532*/ on_turso(c47);
+/*@1533*/ on_d1(c47);
+/*@1534*/ on_sqlite(c47);
+/*@1535*/ on_sqlite3(c47);
 declare const c48: my315p.Connection; // mysql2@3.15.3 promise Connection
-/*@336*/ pgQ.run(c48, { id: 1 });
-/*@337*/ myQ.run(c48, { id: 1 });
-/*@338*/ sqQ.run(c48, { id: 1 });
-/*@339*/ { const k: "promise" = kind(myQ.run(c48, { id: 1 })); void k; }
-/*@340*/ { const k: "promise" = kind(myQ.bindClient(c48)({ id: 1 })); void k; }
-/*@341*/ void batch(c48, [myQ.bindParams({ id: 1 })]);
-/*@342*/ myQ.runSync(c48, { id: 1 });
+/*@1536*/ on_mysql2(c48).run(pgQ, { id: 1 });
+/*@1537*/ on_mysql2(c48).run(myQ, { id: 1 });
+/*@1538*/ on_mysql2(c48).run(sqQ, { id: 1 });
+/*@1539*/ { const k: "promise" = kind(on_mysql2(c48).run(myQ, { id: 1 })); void k; }
+/*@1540*/ { const k: "promise" = kind(on_mysql2(c48).try(myQ, { id: 1 })); void k; }
+/*@1541*/ void on_mysql2(c48).batch([myQ.bindParams({ id: 1 })]);
+/*@1542*/ { const k: "promise" = kind(on_mysql2(c48).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1543*/ for await (const row of on_mysql2(c48).stream(pgMany, { id: 1 })) row.name;
+/*@1544*/ on_pg(c48);
+/*@1545*/ on_postgres(c48);
+/*@1546*/ on_neon(c48);
+/*@1547*/ on_pglite(c48);
+/*@1548*/ on_pg_promise(c48);
+/*@1549*/ on_slonik(c48);
+/*@1550*/ on_drizzle(c48);
+/*@1551*/ on_knex(c48);
+/*@1552*/ on_bun_sql(c48);
+/*@1553*/ on_mysql2_hyperdrive(c48);
+/*@1554*/ on_mariadb(c48);
+/*@1555*/ on_mariadb_hyperdrive(c48);
+/*@1556*/ on_planetscale(c48);
+/*@1557*/ on_better_sqlite3(c48);
+/*@1558*/ on_node_sqlite(c48);
+/*@1559*/ on_bun_sqlite(c48);
+/*@1560*/ on_sqlite_wasm(c48);
+/*@1561*/ on_sql_js(c48);
+/*@1562*/ on_durable_objects(c48);
+/*@1563*/ on_libsql(c48);
+/*@1564*/ on_turso(c48);
+/*@1565*/ on_d1(c48);
+/*@1566*/ on_sqlite(c48);
+/*@1567*/ on_sqlite3(c48);
 declare const c49: my315p.PoolConnection; // mysql2@3.15.3 promise PoolConnection
-/*@343*/ pgQ.run(c49, { id: 1 });
-/*@344*/ myQ.run(c49, { id: 1 });
-/*@345*/ sqQ.run(c49, { id: 1 });
-/*@346*/ { const k: "promise" = kind(myQ.run(c49, { id: 1 })); void k; }
-/*@347*/ { const k: "promise" = kind(myQ.bindClient(c49)({ id: 1 })); void k; }
-/*@348*/ void batch(c49, [myQ.bindParams({ id: 1 })]);
-/*@349*/ myQ.runSync(c49, { id: 1 });
+/*@1568*/ on_mysql2(c49).run(pgQ, { id: 1 });
+/*@1569*/ on_mysql2(c49).run(myQ, { id: 1 });
+/*@1570*/ on_mysql2(c49).run(sqQ, { id: 1 });
+/*@1571*/ { const k: "promise" = kind(on_mysql2(c49).run(myQ, { id: 1 })); void k; }
+/*@1572*/ { const k: "promise" = kind(on_mysql2(c49).try(myQ, { id: 1 })); void k; }
+/*@1573*/ void on_mysql2(c49).batch([myQ.bindParams({ id: 1 })]);
+/*@1574*/ { const k: "promise" = kind(on_mysql2(c49).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1575*/ for await (const row of on_mysql2(c49).stream(pgMany, { id: 1 })) row.name;
+/*@1576*/ on_pg(c49);
+/*@1577*/ on_postgres(c49);
+/*@1578*/ on_neon(c49);
+/*@1579*/ on_pglite(c49);
+/*@1580*/ on_pg_promise(c49);
+/*@1581*/ on_slonik(c49);
+/*@1582*/ on_drizzle(c49);
+/*@1583*/ on_knex(c49);
+/*@1584*/ on_bun_sql(c49);
+/*@1585*/ on_mysql2_hyperdrive(c49);
+/*@1586*/ on_mariadb(c49);
+/*@1587*/ on_mariadb_hyperdrive(c49);
+/*@1588*/ on_planetscale(c49);
+/*@1589*/ on_better_sqlite3(c49);
+/*@1590*/ on_node_sqlite(c49);
+/*@1591*/ on_bun_sqlite(c49);
+/*@1592*/ on_sqlite_wasm(c49);
+/*@1593*/ on_sql_js(c49);
+/*@1594*/ on_durable_objects(c49);
+/*@1595*/ on_libsql(c49);
+/*@1596*/ on_turso(c49);
+/*@1597*/ on_d1(c49);
+/*@1598*/ on_sqlite(c49);
+/*@1599*/ on_sqlite3(c49);
 declare const c50: my315c.Pool; // mysql2@3.15.3 callback Pool
-/*@350*/ pgQ.run(c50, { id: 1 });
-/*@351*/ myQ.run(c50, { id: 1 });
-/*@352*/ sqQ.run(c50, { id: 1 });
-/*@353*/ { const k: "promise" = kind(myQ.run(c50, { id: 1 })); void k; }
-/*@354*/ { const k: "promise" = kind(myQ.bindClient(c50)({ id: 1 })); void k; }
-/*@355*/ void batch(c50, [myQ.bindParams({ id: 1 })]);
-/*@356*/ myQ.runSync(c50, { id: 1 });
+/*@1600*/ on_mysql2(c50).run(pgQ, { id: 1 });
+/*@1601*/ on_mysql2(c50).run(myQ, { id: 1 });
+/*@1602*/ on_mysql2(c50).run(sqQ, { id: 1 });
+/*@1603*/ { const k: "promise" = kind(on_mysql2(c50).run(myQ, { id: 1 })); void k; }
+/*@1604*/ { const k: "promise" = kind(on_mysql2(c50).try(myQ, { id: 1 })); void k; }
+/*@1605*/ void on_mysql2(c50).batch([myQ.bindParams({ id: 1 })]);
+/*@1606*/ { const k: "promise" = kind(on_mysql2(c50).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1607*/ for await (const row of on_mysql2(c50).stream(pgMany, { id: 1 })) row.name;
+/*@1608*/ on_pg(c50);
+/*@1609*/ on_postgres(c50);
+/*@1610*/ on_neon(c50);
+/*@1611*/ on_pglite(c50);
+/*@1612*/ on_pg_promise(c50);
+/*@1613*/ on_slonik(c50);
+/*@1614*/ on_drizzle(c50);
+/*@1615*/ on_knex(c50);
+/*@1616*/ on_bun_sql(c50);
+/*@1617*/ on_mysql2_hyperdrive(c50);
+/*@1618*/ on_mariadb(c50);
+/*@1619*/ on_mariadb_hyperdrive(c50);
+/*@1620*/ on_planetscale(c50);
+/*@1621*/ on_better_sqlite3(c50);
+/*@1622*/ on_node_sqlite(c50);
+/*@1623*/ on_bun_sqlite(c50);
+/*@1624*/ on_sqlite_wasm(c50);
+/*@1625*/ on_sql_js(c50);
+/*@1626*/ on_durable_objects(c50);
+/*@1627*/ on_libsql(c50);
+/*@1628*/ on_turso(c50);
+/*@1629*/ on_d1(c50);
+/*@1630*/ on_sqlite(c50);
+/*@1631*/ on_sqlite3(c50);
 declare const c51: my315c.Connection; // mysql2@3.15.3 callback Connection
-/*@357*/ pgQ.run(c51, { id: 1 });
-/*@358*/ myQ.run(c51, { id: 1 });
-/*@359*/ sqQ.run(c51, { id: 1 });
-/*@360*/ { const k: "promise" = kind(myQ.run(c51, { id: 1 })); void k; }
-/*@361*/ { const k: "promise" = kind(myQ.bindClient(c51)({ id: 1 })); void k; }
-/*@362*/ void batch(c51, [myQ.bindParams({ id: 1 })]);
-/*@363*/ myQ.runSync(c51, { id: 1 });
+/*@1632*/ on_mysql2(c51).run(pgQ, { id: 1 });
+/*@1633*/ on_mysql2(c51).run(myQ, { id: 1 });
+/*@1634*/ on_mysql2(c51).run(sqQ, { id: 1 });
+/*@1635*/ { const k: "promise" = kind(on_mysql2(c51).run(myQ, { id: 1 })); void k; }
+/*@1636*/ { const k: "promise" = kind(on_mysql2(c51).try(myQ, { id: 1 })); void k; }
+/*@1637*/ void on_mysql2(c51).batch([myQ.bindParams({ id: 1 })]);
+/*@1638*/ { const k: "promise" = kind(on_mysql2(c51).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1639*/ for await (const row of on_mysql2(c51).stream(pgMany, { id: 1 })) row.name;
+/*@1640*/ on_pg(c51);
+/*@1641*/ on_postgres(c51);
+/*@1642*/ on_neon(c51);
+/*@1643*/ on_pglite(c51);
+/*@1644*/ on_pg_promise(c51);
+/*@1645*/ on_slonik(c51);
+/*@1646*/ on_drizzle(c51);
+/*@1647*/ on_knex(c51);
+/*@1648*/ on_bun_sql(c51);
+/*@1649*/ on_mysql2_hyperdrive(c51);
+/*@1650*/ on_mariadb(c51);
+/*@1651*/ on_mariadb_hyperdrive(c51);
+/*@1652*/ on_planetscale(c51);
+/*@1653*/ on_better_sqlite3(c51);
+/*@1654*/ on_node_sqlite(c51);
+/*@1655*/ on_bun_sqlite(c51);
+/*@1656*/ on_sqlite_wasm(c51);
+/*@1657*/ on_sql_js(c51);
+/*@1658*/ on_durable_objects(c51);
+/*@1659*/ on_libsql(c51);
+/*@1660*/ on_turso(c51);
+/*@1661*/ on_d1(c51);
+/*@1662*/ on_sqlite(c51);
+/*@1663*/ on_sqlite3(c51);
 declare const c52: my315c.PoolConnection; // mysql2@3.15.3 callback PoolConnection
-/*@364*/ pgQ.run(c52, { id: 1 });
-/*@365*/ myQ.run(c52, { id: 1 });
-/*@366*/ sqQ.run(c52, { id: 1 });
-/*@367*/ { const k: "promise" = kind(myQ.run(c52, { id: 1 })); void k; }
-/*@368*/ { const k: "promise" = kind(myQ.bindClient(c52)({ id: 1 })); void k; }
-/*@369*/ void batch(c52, [myQ.bindParams({ id: 1 })]);
-/*@370*/ myQ.runSync(c52, { id: 1 });
+/*@1664*/ on_mysql2(c52).run(pgQ, { id: 1 });
+/*@1665*/ on_mysql2(c52).run(myQ, { id: 1 });
+/*@1666*/ on_mysql2(c52).run(sqQ, { id: 1 });
+/*@1667*/ { const k: "promise" = kind(on_mysql2(c52).run(myQ, { id: 1 })); void k; }
+/*@1668*/ { const k: "promise" = kind(on_mysql2(c52).try(myQ, { id: 1 })); void k; }
+/*@1669*/ void on_mysql2(c52).batch([myQ.bindParams({ id: 1 })]);
+/*@1670*/ { const k: "promise" = kind(on_mysql2(c52).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1671*/ for await (const row of on_mysql2(c52).stream(pgMany, { id: 1 })) row.name;
+/*@1672*/ on_pg(c52);
+/*@1673*/ on_postgres(c52);
+/*@1674*/ on_neon(c52);
+/*@1675*/ on_pglite(c52);
+/*@1676*/ on_pg_promise(c52);
+/*@1677*/ on_slonik(c52);
+/*@1678*/ on_drizzle(c52);
+/*@1679*/ on_knex(c52);
+/*@1680*/ on_bun_sql(c52);
+/*@1681*/ on_mysql2_hyperdrive(c52);
+/*@1682*/ on_mariadb(c52);
+/*@1683*/ on_mariadb_hyperdrive(c52);
+/*@1684*/ on_planetscale(c52);
+/*@1685*/ on_better_sqlite3(c52);
+/*@1686*/ on_node_sqlite(c52);
+/*@1687*/ on_bun_sqlite(c52);
+/*@1688*/ on_sqlite_wasm(c52);
+/*@1689*/ on_sql_js(c52);
+/*@1690*/ on_durable_objects(c52);
+/*@1691*/ on_libsql(c52);
+/*@1692*/ on_turso(c52);
+/*@1693*/ on_d1(c52);
+/*@1694*/ on_sqlite(c52);
+/*@1695*/ on_sqlite3(c52);
 declare const c53: my2p.Pool; // mysql2@2.3.3 promise Pool
-/*@371*/ pgQ.run(c53, { id: 1 });
-/*@372*/ myQ.run(c53, { id: 1 });
-/*@373*/ sqQ.run(c53, { id: 1 });
-/*@374*/ { const k: "promise" = kind(myQ.run(c53, { id: 1 })); void k; }
-/*@375*/ { const k: "promise" = kind(myQ.bindClient(c53)({ id: 1 })); void k; }
-/*@376*/ void batch(c53, [myQ.bindParams({ id: 1 })]);
-/*@377*/ myQ.runSync(c53, { id: 1 });
+/*@1696*/ on_mysql2(c53).run(pgQ, { id: 1 });
+/*@1697*/ on_mysql2(c53).run(myQ, { id: 1 });
+/*@1698*/ on_mysql2(c53).run(sqQ, { id: 1 });
+/*@1699*/ { const k: "promise" = kind(on_mysql2(c53).run(myQ, { id: 1 })); void k; }
+/*@1700*/ { const k: "promise" = kind(on_mysql2(c53).try(myQ, { id: 1 })); void k; }
+/*@1701*/ void on_mysql2(c53).batch([myQ.bindParams({ id: 1 })]);
+/*@1702*/ { const k: "promise" = kind(on_mysql2(c53).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1703*/ for await (const row of on_mysql2(c53).stream(pgMany, { id: 1 })) row.name;
+/*@1704*/ on_pg(c53);
+/*@1705*/ on_postgres(c53);
+/*@1706*/ on_neon(c53);
+/*@1707*/ on_pglite(c53);
+/*@1708*/ on_pg_promise(c53);
+/*@1709*/ on_slonik(c53);
+/*@1710*/ on_drizzle(c53);
+/*@1711*/ on_knex(c53);
+/*@1712*/ on_bun_sql(c53);
+/*@1713*/ on_mysql2_hyperdrive(c53);
+/*@1714*/ on_mariadb(c53);
+/*@1715*/ on_mariadb_hyperdrive(c53);
+/*@1716*/ on_planetscale(c53);
+/*@1717*/ on_better_sqlite3(c53);
+/*@1718*/ on_node_sqlite(c53);
+/*@1719*/ on_bun_sqlite(c53);
+/*@1720*/ on_sqlite_wasm(c53);
+/*@1721*/ on_sql_js(c53);
+/*@1722*/ on_durable_objects(c53);
+/*@1723*/ on_libsql(c53);
+/*@1724*/ on_turso(c53);
+/*@1725*/ on_d1(c53);
+/*@1726*/ on_sqlite(c53);
+/*@1727*/ on_sqlite3(c53);
 declare const c54: my2p.Connection; // mysql2@2.3.3 promise Connection
-/*@378*/ pgQ.run(c54, { id: 1 });
-/*@379*/ myQ.run(c54, { id: 1 });
-/*@380*/ sqQ.run(c54, { id: 1 });
-/*@381*/ { const k: "promise" = kind(myQ.run(c54, { id: 1 })); void k; }
-/*@382*/ { const k: "promise" = kind(myQ.bindClient(c54)({ id: 1 })); void k; }
-/*@383*/ void batch(c54, [myQ.bindParams({ id: 1 })]);
-/*@384*/ myQ.runSync(c54, { id: 1 });
+/*@1728*/ on_mysql2(c54).run(pgQ, { id: 1 });
+/*@1729*/ on_mysql2(c54).run(myQ, { id: 1 });
+/*@1730*/ on_mysql2(c54).run(sqQ, { id: 1 });
+/*@1731*/ { const k: "promise" = kind(on_mysql2(c54).run(myQ, { id: 1 })); void k; }
+/*@1732*/ { const k: "promise" = kind(on_mysql2(c54).try(myQ, { id: 1 })); void k; }
+/*@1733*/ void on_mysql2(c54).batch([myQ.bindParams({ id: 1 })]);
+/*@1734*/ { const k: "promise" = kind(on_mysql2(c54).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1735*/ for await (const row of on_mysql2(c54).stream(pgMany, { id: 1 })) row.name;
+/*@1736*/ on_pg(c54);
+/*@1737*/ on_postgres(c54);
+/*@1738*/ on_neon(c54);
+/*@1739*/ on_pglite(c54);
+/*@1740*/ on_pg_promise(c54);
+/*@1741*/ on_slonik(c54);
+/*@1742*/ on_drizzle(c54);
+/*@1743*/ on_knex(c54);
+/*@1744*/ on_bun_sql(c54);
+/*@1745*/ on_mysql2_hyperdrive(c54);
+/*@1746*/ on_mariadb(c54);
+/*@1747*/ on_mariadb_hyperdrive(c54);
+/*@1748*/ on_planetscale(c54);
+/*@1749*/ on_better_sqlite3(c54);
+/*@1750*/ on_node_sqlite(c54);
+/*@1751*/ on_bun_sqlite(c54);
+/*@1752*/ on_sqlite_wasm(c54);
+/*@1753*/ on_sql_js(c54);
+/*@1754*/ on_durable_objects(c54);
+/*@1755*/ on_libsql(c54);
+/*@1756*/ on_turso(c54);
+/*@1757*/ on_d1(c54);
+/*@1758*/ on_sqlite(c54);
+/*@1759*/ on_sqlite3(c54);
 declare const c55: my2p.PoolConnection; // mysql2@2.3.3 promise PoolConnection
-/*@385*/ pgQ.run(c55, { id: 1 });
-/*@386*/ myQ.run(c55, { id: 1 });
-/*@387*/ sqQ.run(c55, { id: 1 });
-/*@388*/ { const k: "promise" = kind(myQ.run(c55, { id: 1 })); void k; }
-/*@389*/ { const k: "promise" = kind(myQ.bindClient(c55)({ id: 1 })); void k; }
-/*@390*/ void batch(c55, [myQ.bindParams({ id: 1 })]);
-/*@391*/ myQ.runSync(c55, { id: 1 });
+/*@1760*/ on_mysql2(c55).run(pgQ, { id: 1 });
+/*@1761*/ on_mysql2(c55).run(myQ, { id: 1 });
+/*@1762*/ on_mysql2(c55).run(sqQ, { id: 1 });
+/*@1763*/ { const k: "promise" = kind(on_mysql2(c55).run(myQ, { id: 1 })); void k; }
+/*@1764*/ { const k: "promise" = kind(on_mysql2(c55).try(myQ, { id: 1 })); void k; }
+/*@1765*/ void on_mysql2(c55).batch([myQ.bindParams({ id: 1 })]);
+/*@1766*/ { const k: "promise" = kind(on_mysql2(c55).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1767*/ for await (const row of on_mysql2(c55).stream(pgMany, { id: 1 })) row.name;
+/*@1768*/ on_pg(c55);
+/*@1769*/ on_postgres(c55);
+/*@1770*/ on_neon(c55);
+/*@1771*/ on_pglite(c55);
+/*@1772*/ on_pg_promise(c55);
+/*@1773*/ on_slonik(c55);
+/*@1774*/ on_drizzle(c55);
+/*@1775*/ on_knex(c55);
+/*@1776*/ on_bun_sql(c55);
+/*@1777*/ on_mysql2_hyperdrive(c55);
+/*@1778*/ on_mariadb(c55);
+/*@1779*/ on_mariadb_hyperdrive(c55);
+/*@1780*/ on_planetscale(c55);
+/*@1781*/ on_better_sqlite3(c55);
+/*@1782*/ on_node_sqlite(c55);
+/*@1783*/ on_bun_sqlite(c55);
+/*@1784*/ on_sqlite_wasm(c55);
+/*@1785*/ on_sql_js(c55);
+/*@1786*/ on_durable_objects(c55);
+/*@1787*/ on_libsql(c55);
+/*@1788*/ on_turso(c55);
+/*@1789*/ on_d1(c55);
+/*@1790*/ on_sqlite(c55);
+/*@1791*/ on_sqlite3(c55);
 declare const c56: my2c.Pool; // mysql2@2.3.3 callback Pool
-/*@392*/ pgQ.run(c56, { id: 1 });
-/*@393*/ myQ.run(c56, { id: 1 });
-/*@394*/ sqQ.run(c56, { id: 1 });
-/*@395*/ { const k: "promise" = kind(myQ.run(c56, { id: 1 })); void k; }
-/*@396*/ { const k: "promise" = kind(myQ.bindClient(c56)({ id: 1 })); void k; }
-/*@397*/ void batch(c56, [myQ.bindParams({ id: 1 })]);
-/*@398*/ myQ.runSync(c56, { id: 1 });
+/*@1792*/ on_mysql2(c56).run(pgQ, { id: 1 });
+/*@1793*/ on_mysql2(c56).run(myQ, { id: 1 });
+/*@1794*/ on_mysql2(c56).run(sqQ, { id: 1 });
+/*@1795*/ { const k: "promise" = kind(on_mysql2(c56).run(myQ, { id: 1 })); void k; }
+/*@1796*/ { const k: "promise" = kind(on_mysql2(c56).try(myQ, { id: 1 })); void k; }
+/*@1797*/ void on_mysql2(c56).batch([myQ.bindParams({ id: 1 })]);
+/*@1798*/ { const k: "promise" = kind(on_mysql2(c56).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1799*/ for await (const row of on_mysql2(c56).stream(pgMany, { id: 1 })) row.name;
+/*@1800*/ on_pg(c56);
+/*@1801*/ on_postgres(c56);
+/*@1802*/ on_neon(c56);
+/*@1803*/ on_pglite(c56);
+/*@1804*/ on_pg_promise(c56);
+/*@1805*/ on_slonik(c56);
+/*@1806*/ on_drizzle(c56);
+/*@1807*/ on_knex(c56);
+/*@1808*/ on_bun_sql(c56);
+/*@1809*/ on_mysql2_hyperdrive(c56);
+/*@1810*/ on_mariadb(c56);
+/*@1811*/ on_mariadb_hyperdrive(c56);
+/*@1812*/ on_planetscale(c56);
+/*@1813*/ on_better_sqlite3(c56);
+/*@1814*/ on_node_sqlite(c56);
+/*@1815*/ on_bun_sqlite(c56);
+/*@1816*/ on_sqlite_wasm(c56);
+/*@1817*/ on_sql_js(c56);
+/*@1818*/ on_durable_objects(c56);
+/*@1819*/ on_libsql(c56);
+/*@1820*/ on_turso(c56);
+/*@1821*/ on_d1(c56);
+/*@1822*/ on_sqlite(c56);
+/*@1823*/ on_sqlite3(c56);
 declare const c57: my2c.Connection; // mysql2@2.3.3 callback Connection
-/*@399*/ pgQ.run(c57, { id: 1 });
-/*@400*/ myQ.run(c57, { id: 1 });
-/*@401*/ sqQ.run(c57, { id: 1 });
-/*@402*/ { const k: "promise" = kind(myQ.run(c57, { id: 1 })); void k; }
-/*@403*/ { const k: "promise" = kind(myQ.bindClient(c57)({ id: 1 })); void k; }
-/*@404*/ void batch(c57, [myQ.bindParams({ id: 1 })]);
-/*@405*/ myQ.runSync(c57, { id: 1 });
+/*@1824*/ on_mysql2(c57).run(pgQ, { id: 1 });
+/*@1825*/ on_mysql2(c57).run(myQ, { id: 1 });
+/*@1826*/ on_mysql2(c57).run(sqQ, { id: 1 });
+/*@1827*/ { const k: "promise" = kind(on_mysql2(c57).run(myQ, { id: 1 })); void k; }
+/*@1828*/ { const k: "promise" = kind(on_mysql2(c57).try(myQ, { id: 1 })); void k; }
+/*@1829*/ void on_mysql2(c57).batch([myQ.bindParams({ id: 1 })]);
+/*@1830*/ { const k: "promise" = kind(on_mysql2(c57).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1831*/ for await (const row of on_mysql2(c57).stream(pgMany, { id: 1 })) row.name;
+/*@1832*/ on_pg(c57);
+/*@1833*/ on_postgres(c57);
+/*@1834*/ on_neon(c57);
+/*@1835*/ on_pglite(c57);
+/*@1836*/ on_pg_promise(c57);
+/*@1837*/ on_slonik(c57);
+/*@1838*/ on_drizzle(c57);
+/*@1839*/ on_knex(c57);
+/*@1840*/ on_bun_sql(c57);
+/*@1841*/ on_mysql2_hyperdrive(c57);
+/*@1842*/ on_mariadb(c57);
+/*@1843*/ on_mariadb_hyperdrive(c57);
+/*@1844*/ on_planetscale(c57);
+/*@1845*/ on_better_sqlite3(c57);
+/*@1846*/ on_node_sqlite(c57);
+/*@1847*/ on_bun_sqlite(c57);
+/*@1848*/ on_sqlite_wasm(c57);
+/*@1849*/ on_sql_js(c57);
+/*@1850*/ on_durable_objects(c57);
+/*@1851*/ on_libsql(c57);
+/*@1852*/ on_turso(c57);
+/*@1853*/ on_d1(c57);
+/*@1854*/ on_sqlite(c57);
+/*@1855*/ on_sqlite3(c57);
 declare const c58: my2c.PoolConnection; // mysql2@2.3.3 callback PoolConnection
-/*@406*/ pgQ.run(c58, { id: 1 });
-/*@407*/ myQ.run(c58, { id: 1 });
-/*@408*/ sqQ.run(c58, { id: 1 });
-/*@409*/ { const k: "promise" = kind(myQ.run(c58, { id: 1 })); void k; }
-/*@410*/ { const k: "promise" = kind(myQ.bindClient(c58)({ id: 1 })); void k; }
-/*@411*/ void batch(c58, [myQ.bindParams({ id: 1 })]);
-/*@412*/ myQ.runSync(c58, { id: 1 });
+/*@1856*/ on_mysql2(c58).run(pgQ, { id: 1 });
+/*@1857*/ on_mysql2(c58).run(myQ, { id: 1 });
+/*@1858*/ on_mysql2(c58).run(sqQ, { id: 1 });
+/*@1859*/ { const k: "promise" = kind(on_mysql2(c58).run(myQ, { id: 1 })); void k; }
+/*@1860*/ { const k: "promise" = kind(on_mysql2(c58).try(myQ, { id: 1 })); void k; }
+/*@1861*/ void on_mysql2(c58).batch([myQ.bindParams({ id: 1 })]);
+/*@1862*/ { const k: "promise" = kind(on_mysql2(c58).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1863*/ for await (const row of on_mysql2(c58).stream(pgMany, { id: 1 })) row.name;
+/*@1864*/ on_pg(c58);
+/*@1865*/ on_postgres(c58);
+/*@1866*/ on_neon(c58);
+/*@1867*/ on_pglite(c58);
+/*@1868*/ on_pg_promise(c58);
+/*@1869*/ on_slonik(c58);
+/*@1870*/ on_drizzle(c58);
+/*@1871*/ on_knex(c58);
+/*@1872*/ on_bun_sql(c58);
+/*@1873*/ on_mysql2_hyperdrive(c58);
+/*@1874*/ on_mariadb(c58);
+/*@1875*/ on_mariadb_hyperdrive(c58);
+/*@1876*/ on_planetscale(c58);
+/*@1877*/ on_better_sqlite3(c58);
+/*@1878*/ on_node_sqlite(c58);
+/*@1879*/ on_bun_sqlite(c58);
+/*@1880*/ on_sqlite_wasm(c58);
+/*@1881*/ on_sql_js(c58);
+/*@1882*/ on_durable_objects(c58);
+/*@1883*/ on_libsql(c58);
+/*@1884*/ on_turso(c58);
+/*@1885*/ on_d1(c58);
+/*@1886*/ on_sqlite(c58);
+/*@1887*/ on_sqlite3(c58);
 declare const c59: ma3.Pool; // mariadb@3.5.4 Pool
-/*@413*/ pgQ.run(c59, { id: 1 });
-/*@414*/ myQ.run(c59, { id: 1 });
-/*@415*/ sqQ.run(c59, { id: 1 });
-/*@416*/ { const k: "promise" = kind(myQ.run(c59, { id: 1 })); void k; }
-/*@417*/ { const k: "promise" = kind(myQ.bindClient(c59)({ id: 1 })); void k; }
-/*@418*/ void batch(c59, [myQ.bindParams({ id: 1 })]);
-/*@419*/ myQ.runSync(c59, { id: 1 });
+/*@1888*/ on_mariadb(c59).run(pgQ, { id: 1 });
+/*@1889*/ on_mariadb(c59).run(myQ, { id: 1 });
+/*@1890*/ on_mariadb(c59).run(sqQ, { id: 1 });
+/*@1891*/ { const k: "promise" = kind(on_mariadb(c59).run(myQ, { id: 1 })); void k; }
+/*@1892*/ { const k: "promise" = kind(on_mariadb(c59).try(myQ, { id: 1 })); void k; }
+/*@1893*/ void on_mariadb(c59).batch([myQ.bindParams({ id: 1 })]);
+/*@1894*/ { const k: "promise" = kind(on_mariadb(c59).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1895*/ for await (const row of on_mariadb(c59).stream(pgMany, { id: 1 })) row.name;
+/*@1896*/ on_pg(c59);
+/*@1897*/ on_postgres(c59);
+/*@1898*/ on_neon(c59);
+/*@1899*/ on_pglite(c59);
+/*@1900*/ on_pg_promise(c59);
+/*@1901*/ on_slonik(c59);
+/*@1902*/ on_drizzle(c59);
+/*@1903*/ on_knex(c59);
+/*@1904*/ on_bun_sql(c59);
+/*@1905*/ on_mysql2(c59);
+/*@1906*/ on_mysql2_hyperdrive(c59);
+/*@1907*/ on_mariadb_hyperdrive(c59);
+/*@1908*/ on_planetscale(c59);
+/*@1909*/ on_better_sqlite3(c59);
+/*@1910*/ on_node_sqlite(c59);
+/*@1911*/ on_bun_sqlite(c59);
+/*@1912*/ on_sqlite_wasm(c59);
+/*@1913*/ on_sql_js(c59);
+/*@1914*/ on_durable_objects(c59);
+/*@1915*/ on_libsql(c59);
+/*@1916*/ on_turso(c59);
+/*@1917*/ on_d1(c59);
+/*@1918*/ on_sqlite(c59);
+/*@1919*/ on_sqlite3(c59);
 declare const c60: ma3.Connection; // mariadb@3.5.4 Connection
-/*@420*/ pgQ.run(c60, { id: 1 });
-/*@421*/ myQ.run(c60, { id: 1 });
-/*@422*/ sqQ.run(c60, { id: 1 });
-/*@423*/ { const k: "promise" = kind(myQ.run(c60, { id: 1 })); void k; }
-/*@424*/ { const k: "promise" = kind(myQ.bindClient(c60)({ id: 1 })); void k; }
-/*@425*/ void batch(c60, [myQ.bindParams({ id: 1 })]);
-/*@426*/ myQ.runSync(c60, { id: 1 });
+/*@1920*/ on_mariadb(c60).run(pgQ, { id: 1 });
+/*@1921*/ on_mariadb(c60).run(myQ, { id: 1 });
+/*@1922*/ on_mariadb(c60).run(sqQ, { id: 1 });
+/*@1923*/ { const k: "promise" = kind(on_mariadb(c60).run(myQ, { id: 1 })); void k; }
+/*@1924*/ { const k: "promise" = kind(on_mariadb(c60).try(myQ, { id: 1 })); void k; }
+/*@1925*/ void on_mariadb(c60).batch([myQ.bindParams({ id: 1 })]);
+/*@1926*/ { const k: "promise" = kind(on_mariadb(c60).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1927*/ for await (const row of on_mariadb(c60).stream(pgMany, { id: 1 })) row.name;
+/*@1928*/ on_pg(c60);
+/*@1929*/ on_postgres(c60);
+/*@1930*/ on_neon(c60);
+/*@1931*/ on_pglite(c60);
+/*@1932*/ on_pg_promise(c60);
+/*@1933*/ on_slonik(c60);
+/*@1934*/ on_drizzle(c60);
+/*@1935*/ on_knex(c60);
+/*@1936*/ on_bun_sql(c60);
+/*@1937*/ on_mysql2(c60);
+/*@1938*/ on_mysql2_hyperdrive(c60);
+/*@1939*/ on_mariadb_hyperdrive(c60);
+/*@1940*/ on_planetscale(c60);
+/*@1941*/ on_better_sqlite3(c60);
+/*@1942*/ on_node_sqlite(c60);
+/*@1943*/ on_bun_sqlite(c60);
+/*@1944*/ on_sqlite_wasm(c60);
+/*@1945*/ on_sql_js(c60);
+/*@1946*/ on_durable_objects(c60);
+/*@1947*/ on_libsql(c60);
+/*@1948*/ on_turso(c60);
+/*@1949*/ on_d1(c60);
+/*@1950*/ on_sqlite(c60);
+/*@1951*/ on_sqlite3(c60);
 declare const c61: ma3.PoolConnection; // mariadb@3.5.4 PoolConnection
-/*@427*/ pgQ.run(c61, { id: 1 });
-/*@428*/ myQ.run(c61, { id: 1 });
-/*@429*/ sqQ.run(c61, { id: 1 });
-/*@430*/ { const k: "promise" = kind(myQ.run(c61, { id: 1 })); void k; }
-/*@431*/ { const k: "promise" = kind(myQ.bindClient(c61)({ id: 1 })); void k; }
-/*@432*/ void batch(c61, [myQ.bindParams({ id: 1 })]);
-/*@433*/ myQ.runSync(c61, { id: 1 });
+/*@1952*/ on_mariadb(c61).run(pgQ, { id: 1 });
+/*@1953*/ on_mariadb(c61).run(myQ, { id: 1 });
+/*@1954*/ on_mariadb(c61).run(sqQ, { id: 1 });
+/*@1955*/ { const k: "promise" = kind(on_mariadb(c61).run(myQ, { id: 1 })); void k; }
+/*@1956*/ { const k: "promise" = kind(on_mariadb(c61).try(myQ, { id: 1 })); void k; }
+/*@1957*/ void on_mariadb(c61).batch([myQ.bindParams({ id: 1 })]);
+/*@1958*/ { const k: "promise" = kind(on_mariadb(c61).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1959*/ for await (const row of on_mariadb(c61).stream(pgMany, { id: 1 })) row.name;
+/*@1960*/ on_pg(c61);
+/*@1961*/ on_postgres(c61);
+/*@1962*/ on_neon(c61);
+/*@1963*/ on_pglite(c61);
+/*@1964*/ on_pg_promise(c61);
+/*@1965*/ on_slonik(c61);
+/*@1966*/ on_drizzle(c61);
+/*@1967*/ on_knex(c61);
+/*@1968*/ on_bun_sql(c61);
+/*@1969*/ on_mysql2(c61);
+/*@1970*/ on_mysql2_hyperdrive(c61);
+/*@1971*/ on_mariadb_hyperdrive(c61);
+/*@1972*/ on_planetscale(c61);
+/*@1973*/ on_better_sqlite3(c61);
+/*@1974*/ on_node_sqlite(c61);
+/*@1975*/ on_bun_sqlite(c61);
+/*@1976*/ on_sqlite_wasm(c61);
+/*@1977*/ on_sql_js(c61);
+/*@1978*/ on_durable_objects(c61);
+/*@1979*/ on_libsql(c61);
+/*@1980*/ on_turso(c61);
+/*@1981*/ on_d1(c61);
+/*@1982*/ on_sqlite(c61);
+/*@1983*/ on_sqlite3(c61);
 declare const c62: ma3cb.Pool; // mariadb@3.5.4 callback Pool (mariadb/callback)
-/*@434*/ pgQ.run(c62, { id: 1 });
-/*@435*/ myQ.run(c62, { id: 1 });
-/*@436*/ sqQ.run(c62, { id: 1 });
-/*@437*/ { const k: "promise" = kind(myQ.run(c62, { id: 1 })); void k; }
-/*@438*/ { const k: "promise" = kind(myQ.bindClient(c62)({ id: 1 })); void k; }
-/*@439*/ void batch(c62, [myQ.bindParams({ id: 1 })]);
-/*@440*/ myQ.runSync(c62, { id: 1 });
+/*@1984*/ on_mariadb(c62).run(pgQ, { id: 1 });
+/*@1985*/ on_mariadb(c62).run(myQ, { id: 1 });
+/*@1986*/ on_mariadb(c62).run(sqQ, { id: 1 });
+/*@1987*/ { const k: "promise" = kind(on_mariadb(c62).run(myQ, { id: 1 })); void k; }
+/*@1988*/ { const k: "promise" = kind(on_mariadb(c62).try(myQ, { id: 1 })); void k; }
+/*@1989*/ void on_mariadb(c62).batch([myQ.bindParams({ id: 1 })]);
+/*@1990*/ { const k: "promise" = kind(on_mariadb(c62).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@1991*/ for await (const row of on_mariadb(c62).stream(pgMany, { id: 1 })) row.name;
+/*@1992*/ on_pg(c62);
+/*@1993*/ on_postgres(c62);
+/*@1994*/ on_neon(c62);
+/*@1995*/ on_pglite(c62);
+/*@1996*/ on_pg_promise(c62);
+/*@1997*/ on_slonik(c62);
+/*@1998*/ on_drizzle(c62);
+/*@1999*/ on_knex(c62);
+/*@2000*/ on_bun_sql(c62);
+/*@2001*/ on_mysql2(c62);
+/*@2002*/ on_mysql2_hyperdrive(c62);
+/*@2003*/ on_mariadb_hyperdrive(c62);
+/*@2004*/ on_planetscale(c62);
+/*@2005*/ on_better_sqlite3(c62);
+/*@2006*/ on_node_sqlite(c62);
+/*@2007*/ on_bun_sqlite(c62);
+/*@2008*/ on_sqlite_wasm(c62);
+/*@2009*/ on_sql_js(c62);
+/*@2010*/ on_durable_objects(c62);
+/*@2011*/ on_libsql(c62);
+/*@2012*/ on_turso(c62);
+/*@2013*/ on_d1(c62);
+/*@2014*/ on_sqlite(c62);
+/*@2015*/ on_sqlite3(c62);
 declare const c63: ma3cb.Connection; // mariadb@3.5.4 callback Connection (mariadb/callback)
-/*@441*/ pgQ.run(c63, { id: 1 });
-/*@442*/ myQ.run(c63, { id: 1 });
-/*@443*/ sqQ.run(c63, { id: 1 });
-/*@444*/ { const k: "promise" = kind(myQ.run(c63, { id: 1 })); void k; }
-/*@445*/ { const k: "promise" = kind(myQ.bindClient(c63)({ id: 1 })); void k; }
-/*@446*/ void batch(c63, [myQ.bindParams({ id: 1 })]);
-/*@447*/ myQ.runSync(c63, { id: 1 });
+/*@2016*/ on_mariadb(c63).run(pgQ, { id: 1 });
+/*@2017*/ on_mariadb(c63).run(myQ, { id: 1 });
+/*@2018*/ on_mariadb(c63).run(sqQ, { id: 1 });
+/*@2019*/ { const k: "promise" = kind(on_mariadb(c63).run(myQ, { id: 1 })); void k; }
+/*@2020*/ { const k: "promise" = kind(on_mariadb(c63).try(myQ, { id: 1 })); void k; }
+/*@2021*/ void on_mariadb(c63).batch([myQ.bindParams({ id: 1 })]);
+/*@2022*/ { const k: "promise" = kind(on_mariadb(c63).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@2023*/ for await (const row of on_mariadb(c63).stream(pgMany, { id: 1 })) row.name;
+/*@2024*/ on_pg(c63);
+/*@2025*/ on_postgres(c63);
+/*@2026*/ on_neon(c63);
+/*@2027*/ on_pglite(c63);
+/*@2028*/ on_pg_promise(c63);
+/*@2029*/ on_slonik(c63);
+/*@2030*/ on_drizzle(c63);
+/*@2031*/ on_knex(c63);
+/*@2032*/ on_bun_sql(c63);
+/*@2033*/ on_mysql2(c63);
+/*@2034*/ on_mysql2_hyperdrive(c63);
+/*@2035*/ on_mariadb_hyperdrive(c63);
+/*@2036*/ on_planetscale(c63);
+/*@2037*/ on_better_sqlite3(c63);
+/*@2038*/ on_node_sqlite(c63);
+/*@2039*/ on_bun_sqlite(c63);
+/*@2040*/ on_sqlite_wasm(c63);
+/*@2041*/ on_sql_js(c63);
+/*@2042*/ on_durable_objects(c63);
+/*@2043*/ on_libsql(c63);
+/*@2044*/ on_turso(c63);
+/*@2045*/ on_d1(c63);
+/*@2046*/ on_sqlite(c63);
+/*@2047*/ on_sqlite3(c63);
 declare const c64: ma3cb.PoolConnection; // mariadb@3.5.4 callback PoolConnection (mariadb/callback)
-/*@448*/ pgQ.run(c64, { id: 1 });
-/*@449*/ myQ.run(c64, { id: 1 });
-/*@450*/ sqQ.run(c64, { id: 1 });
-/*@451*/ { const k: "promise" = kind(myQ.run(c64, { id: 1 })); void k; }
-/*@452*/ { const k: "promise" = kind(myQ.bindClient(c64)({ id: 1 })); void k; }
-/*@453*/ void batch(c64, [myQ.bindParams({ id: 1 })]);
-/*@454*/ myQ.runSync(c64, { id: 1 });
+/*@2048*/ on_mariadb(c64).run(pgQ, { id: 1 });
+/*@2049*/ on_mariadb(c64).run(myQ, { id: 1 });
+/*@2050*/ on_mariadb(c64).run(sqQ, { id: 1 });
+/*@2051*/ { const k: "promise" = kind(on_mariadb(c64).run(myQ, { id: 1 })); void k; }
+/*@2052*/ { const k: "promise" = kind(on_mariadb(c64).try(myQ, { id: 1 })); void k; }
+/*@2053*/ void on_mariadb(c64).batch([myQ.bindParams({ id: 1 })]);
+/*@2054*/ { const k: "promise" = kind(on_mariadb(c64).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@2055*/ for await (const row of on_mariadb(c64).stream(pgMany, { id: 1 })) row.name;
+/*@2056*/ on_pg(c64);
+/*@2057*/ on_postgres(c64);
+/*@2058*/ on_neon(c64);
+/*@2059*/ on_pglite(c64);
+/*@2060*/ on_pg_promise(c64);
+/*@2061*/ on_slonik(c64);
+/*@2062*/ on_drizzle(c64);
+/*@2063*/ on_knex(c64);
+/*@2064*/ on_bun_sql(c64);
+/*@2065*/ on_mysql2(c64);
+/*@2066*/ on_mysql2_hyperdrive(c64);
+/*@2067*/ on_mariadb_hyperdrive(c64);
+/*@2068*/ on_planetscale(c64);
+/*@2069*/ on_better_sqlite3(c64);
+/*@2070*/ on_node_sqlite(c64);
+/*@2071*/ on_bun_sqlite(c64);
+/*@2072*/ on_sqlite_wasm(c64);
+/*@2073*/ on_sql_js(c64);
+/*@2074*/ on_durable_objects(c64);
+/*@2075*/ on_libsql(c64);
+/*@2076*/ on_turso(c64);
+/*@2077*/ on_d1(c64);
+/*@2078*/ on_sqlite(c64);
+/*@2079*/ on_sqlite3(c64);
 declare const c65: ma34.Pool; // mariadb@3.4.5 Pool
-/*@455*/ pgQ.run(c65, { id: 1 });
-/*@456*/ myQ.run(c65, { id: 1 });
-/*@457*/ sqQ.run(c65, { id: 1 });
-/*@458*/ { const k: "promise" = kind(myQ.run(c65, { id: 1 })); void k; }
-/*@459*/ { const k: "promise" = kind(myQ.bindClient(c65)({ id: 1 })); void k; }
-/*@460*/ void batch(c65, [myQ.bindParams({ id: 1 })]);
-/*@461*/ myQ.runSync(c65, { id: 1 });
+/*@2080*/ on_mariadb(c65).run(pgQ, { id: 1 });
+/*@2081*/ on_mariadb(c65).run(myQ, { id: 1 });
+/*@2082*/ on_mariadb(c65).run(sqQ, { id: 1 });
+/*@2083*/ { const k: "promise" = kind(on_mariadb(c65).run(myQ, { id: 1 })); void k; }
+/*@2084*/ { const k: "promise" = kind(on_mariadb(c65).try(myQ, { id: 1 })); void k; }
+/*@2085*/ void on_mariadb(c65).batch([myQ.bindParams({ id: 1 })]);
+/*@2086*/ { const k: "promise" = kind(on_mariadb(c65).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@2087*/ for await (const row of on_mariadb(c65).stream(pgMany, { id: 1 })) row.name;
+/*@2088*/ on_pg(c65);
+/*@2089*/ on_postgres(c65);
+/*@2090*/ on_neon(c65);
+/*@2091*/ on_pglite(c65);
+/*@2092*/ on_pg_promise(c65);
+/*@2093*/ on_slonik(c65);
+/*@2094*/ on_drizzle(c65);
+/*@2095*/ on_knex(c65);
+/*@2096*/ on_bun_sql(c65);
+/*@2097*/ on_mysql2(c65);
+/*@2098*/ on_mysql2_hyperdrive(c65);
+/*@2099*/ on_mariadb_hyperdrive(c65);
+/*@2100*/ on_planetscale(c65);
+/*@2101*/ on_better_sqlite3(c65);
+/*@2102*/ on_node_sqlite(c65);
+/*@2103*/ on_bun_sqlite(c65);
+/*@2104*/ on_sqlite_wasm(c65);
+/*@2105*/ on_sql_js(c65);
+/*@2106*/ on_durable_objects(c65);
+/*@2107*/ on_libsql(c65);
+/*@2108*/ on_turso(c65);
+/*@2109*/ on_d1(c65);
+/*@2110*/ on_sqlite(c65);
+/*@2111*/ on_sqlite3(c65);
 declare const c66: ma34.Connection; // mariadb@3.4.5 Connection
-/*@462*/ pgQ.run(c66, { id: 1 });
-/*@463*/ myQ.run(c66, { id: 1 });
-/*@464*/ sqQ.run(c66, { id: 1 });
-/*@465*/ { const k: "promise" = kind(myQ.run(c66, { id: 1 })); void k; }
-/*@466*/ { const k: "promise" = kind(myQ.bindClient(c66)({ id: 1 })); void k; }
-/*@467*/ void batch(c66, [myQ.bindParams({ id: 1 })]);
-/*@468*/ myQ.runSync(c66, { id: 1 });
+/*@2112*/ on_mariadb(c66).run(pgQ, { id: 1 });
+/*@2113*/ on_mariadb(c66).run(myQ, { id: 1 });
+/*@2114*/ on_mariadb(c66).run(sqQ, { id: 1 });
+/*@2115*/ { const k: "promise" = kind(on_mariadb(c66).run(myQ, { id: 1 })); void k; }
+/*@2116*/ { const k: "promise" = kind(on_mariadb(c66).try(myQ, { id: 1 })); void k; }
+/*@2117*/ void on_mariadb(c66).batch([myQ.bindParams({ id: 1 })]);
+/*@2118*/ { const k: "promise" = kind(on_mariadb(c66).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@2119*/ for await (const row of on_mariadb(c66).stream(pgMany, { id: 1 })) row.name;
+/*@2120*/ on_pg(c66);
+/*@2121*/ on_postgres(c66);
+/*@2122*/ on_neon(c66);
+/*@2123*/ on_pglite(c66);
+/*@2124*/ on_pg_promise(c66);
+/*@2125*/ on_slonik(c66);
+/*@2126*/ on_drizzle(c66);
+/*@2127*/ on_knex(c66);
+/*@2128*/ on_bun_sql(c66);
+/*@2129*/ on_mysql2(c66);
+/*@2130*/ on_mysql2_hyperdrive(c66);
+/*@2131*/ on_mariadb_hyperdrive(c66);
+/*@2132*/ on_planetscale(c66);
+/*@2133*/ on_better_sqlite3(c66);
+/*@2134*/ on_node_sqlite(c66);
+/*@2135*/ on_bun_sqlite(c66);
+/*@2136*/ on_sqlite_wasm(c66);
+/*@2137*/ on_sql_js(c66);
+/*@2138*/ on_durable_objects(c66);
+/*@2139*/ on_libsql(c66);
+/*@2140*/ on_turso(c66);
+/*@2141*/ on_d1(c66);
+/*@2142*/ on_sqlite(c66);
+/*@2143*/ on_sqlite3(c66);
 declare const c67: ma34.PoolConnection; // mariadb@3.4.5 PoolConnection
-/*@469*/ pgQ.run(c67, { id: 1 });
-/*@470*/ myQ.run(c67, { id: 1 });
-/*@471*/ sqQ.run(c67, { id: 1 });
-/*@472*/ { const k: "promise" = kind(myQ.run(c67, { id: 1 })); void k; }
-/*@473*/ { const k: "promise" = kind(myQ.bindClient(c67)({ id: 1 })); void k; }
-/*@474*/ void batch(c67, [myQ.bindParams({ id: 1 })]);
-/*@475*/ myQ.runSync(c67, { id: 1 });
+/*@2144*/ on_mariadb(c67).run(pgQ, { id: 1 });
+/*@2145*/ on_mariadb(c67).run(myQ, { id: 1 });
+/*@2146*/ on_mariadb(c67).run(sqQ, { id: 1 });
+/*@2147*/ { const k: "promise" = kind(on_mariadb(c67).run(myQ, { id: 1 })); void k; }
+/*@2148*/ { const k: "promise" = kind(on_mariadb(c67).try(myQ, { id: 1 })); void k; }
+/*@2149*/ void on_mariadb(c67).batch([myQ.bindParams({ id: 1 })]);
+/*@2150*/ { const k: "promise" = kind(on_mariadb(c67).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@2151*/ for await (const row of on_mariadb(c67).stream(pgMany, { id: 1 })) row.name;
+/*@2152*/ on_pg(c67);
+/*@2153*/ on_postgres(c67);
+/*@2154*/ on_neon(c67);
+/*@2155*/ on_pglite(c67);
+/*@2156*/ on_pg_promise(c67);
+/*@2157*/ on_slonik(c67);
+/*@2158*/ on_drizzle(c67);
+/*@2159*/ on_knex(c67);
+/*@2160*/ on_bun_sql(c67);
+/*@2161*/ on_mysql2(c67);
+/*@2162*/ on_mysql2_hyperdrive(c67);
+/*@2163*/ on_mariadb_hyperdrive(c67);
+/*@2164*/ on_planetscale(c67);
+/*@2165*/ on_better_sqlite3(c67);
+/*@2166*/ on_node_sqlite(c67);
+/*@2167*/ on_bun_sqlite(c67);
+/*@2168*/ on_sqlite_wasm(c67);
+/*@2169*/ on_sql_js(c67);
+/*@2170*/ on_durable_objects(c67);
+/*@2171*/ on_libsql(c67);
+/*@2172*/ on_turso(c67);
+/*@2173*/ on_d1(c67);
+/*@2174*/ on_sqlite(c67);
+/*@2175*/ on_sqlite3(c67);
 declare const c68: ma34cb.Pool; // mariadb@3.4.5 callback Pool (mariadb/callback)
-/*@476*/ pgQ.run(c68, { id: 1 });
-/*@477*/ myQ.run(c68, { id: 1 });
-/*@478*/ sqQ.run(c68, { id: 1 });
-/*@479*/ { const k: "promise" = kind(myQ.run(c68, { id: 1 })); void k; }
-/*@480*/ { const k: "promise" = kind(myQ.bindClient(c68)({ id: 1 })); void k; }
-/*@481*/ void batch(c68, [myQ.bindParams({ id: 1 })]);
-/*@482*/ myQ.runSync(c68, { id: 1 });
+/*@2176*/ on_mariadb(c68).run(pgQ, { id: 1 });
+/*@2177*/ on_mariadb(c68).run(myQ, { id: 1 });
+/*@2178*/ on_mariadb(c68).run(sqQ, { id: 1 });
+/*@2179*/ { const k: "promise" = kind(on_mariadb(c68).run(myQ, { id: 1 })); void k; }
+/*@2180*/ { const k: "promise" = kind(on_mariadb(c68).try(myQ, { id: 1 })); void k; }
+/*@2181*/ void on_mariadb(c68).batch([myQ.bindParams({ id: 1 })]);
+/*@2182*/ { const k: "promise" = kind(on_mariadb(c68).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@2183*/ for await (const row of on_mariadb(c68).stream(pgMany, { id: 1 })) row.name;
+/*@2184*/ on_pg(c68);
+/*@2185*/ on_postgres(c68);
+/*@2186*/ on_neon(c68);
+/*@2187*/ on_pglite(c68);
+/*@2188*/ on_pg_promise(c68);
+/*@2189*/ on_slonik(c68);
+/*@2190*/ on_drizzle(c68);
+/*@2191*/ on_knex(c68);
+/*@2192*/ on_bun_sql(c68);
+/*@2193*/ on_mysql2(c68);
+/*@2194*/ on_mysql2_hyperdrive(c68);
+/*@2195*/ on_mariadb_hyperdrive(c68);
+/*@2196*/ on_planetscale(c68);
+/*@2197*/ on_better_sqlite3(c68);
+/*@2198*/ on_node_sqlite(c68);
+/*@2199*/ on_bun_sqlite(c68);
+/*@2200*/ on_sqlite_wasm(c68);
+/*@2201*/ on_sql_js(c68);
+/*@2202*/ on_durable_objects(c68);
+/*@2203*/ on_libsql(c68);
+/*@2204*/ on_turso(c68);
+/*@2205*/ on_d1(c68);
+/*@2206*/ on_sqlite(c68);
+/*@2207*/ on_sqlite3(c68);
 declare const c69: ma34cb.Connection; // mariadb@3.4.5 callback Connection (mariadb/callback)
-/*@483*/ pgQ.run(c69, { id: 1 });
-/*@484*/ myQ.run(c69, { id: 1 });
-/*@485*/ sqQ.run(c69, { id: 1 });
-/*@486*/ { const k: "promise" = kind(myQ.run(c69, { id: 1 })); void k; }
-/*@487*/ { const k: "promise" = kind(myQ.bindClient(c69)({ id: 1 })); void k; }
-/*@488*/ void batch(c69, [myQ.bindParams({ id: 1 })]);
-/*@489*/ myQ.runSync(c69, { id: 1 });
+/*@2208*/ on_mariadb(c69).run(pgQ, { id: 1 });
+/*@2209*/ on_mariadb(c69).run(myQ, { id: 1 });
+/*@2210*/ on_mariadb(c69).run(sqQ, { id: 1 });
+/*@2211*/ { const k: "promise" = kind(on_mariadb(c69).run(myQ, { id: 1 })); void k; }
+/*@2212*/ { const k: "promise" = kind(on_mariadb(c69).try(myQ, { id: 1 })); void k; }
+/*@2213*/ void on_mariadb(c69).batch([myQ.bindParams({ id: 1 })]);
+/*@2214*/ { const k: "promise" = kind(on_mariadb(c69).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@2215*/ for await (const row of on_mariadb(c69).stream(pgMany, { id: 1 })) row.name;
+/*@2216*/ on_pg(c69);
+/*@2217*/ on_postgres(c69);
+/*@2218*/ on_neon(c69);
+/*@2219*/ on_pglite(c69);
+/*@2220*/ on_pg_promise(c69);
+/*@2221*/ on_slonik(c69);
+/*@2222*/ on_drizzle(c69);
+/*@2223*/ on_knex(c69);
+/*@2224*/ on_bun_sql(c69);
+/*@2225*/ on_mysql2(c69);
+/*@2226*/ on_mysql2_hyperdrive(c69);
+/*@2227*/ on_mariadb_hyperdrive(c69);
+/*@2228*/ on_planetscale(c69);
+/*@2229*/ on_better_sqlite3(c69);
+/*@2230*/ on_node_sqlite(c69);
+/*@2231*/ on_bun_sqlite(c69);
+/*@2232*/ on_sqlite_wasm(c69);
+/*@2233*/ on_sql_js(c69);
+/*@2234*/ on_durable_objects(c69);
+/*@2235*/ on_libsql(c69);
+/*@2236*/ on_turso(c69);
+/*@2237*/ on_d1(c69);
+/*@2238*/ on_sqlite(c69);
+/*@2239*/ on_sqlite3(c69);
 declare const c70: ma34cb.PoolConnection; // mariadb@3.4.5 callback PoolConnection (mariadb/callback)
-/*@490*/ pgQ.run(c70, { id: 1 });
-/*@491*/ myQ.run(c70, { id: 1 });
-/*@492*/ sqQ.run(c70, { id: 1 });
-/*@493*/ { const k: "promise" = kind(myQ.run(c70, { id: 1 })); void k; }
-/*@494*/ { const k: "promise" = kind(myQ.bindClient(c70)({ id: 1 })); void k; }
-/*@495*/ void batch(c70, [myQ.bindParams({ id: 1 })]);
-/*@496*/ myQ.runSync(c70, { id: 1 });
+/*@2240*/ on_mariadb(c70).run(pgQ, { id: 1 });
+/*@2241*/ on_mariadb(c70).run(myQ, { id: 1 });
+/*@2242*/ on_mariadb(c70).run(sqQ, { id: 1 });
+/*@2243*/ { const k: "promise" = kind(on_mariadb(c70).run(myQ, { id: 1 })); void k; }
+/*@2244*/ { const k: "promise" = kind(on_mariadb(c70).try(myQ, { id: 1 })); void k; }
+/*@2245*/ void on_mariadb(c70).batch([myQ.bindParams({ id: 1 })]);
+/*@2246*/ { const k: "promise" = kind(on_mariadb(c70).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@2247*/ for await (const row of on_mariadb(c70).stream(pgMany, { id: 1 })) row.name;
+/*@2248*/ on_pg(c70);
+/*@2249*/ on_postgres(c70);
+/*@2250*/ on_neon(c70);
+/*@2251*/ on_pglite(c70);
+/*@2252*/ on_pg_promise(c70);
+/*@2253*/ on_slonik(c70);
+/*@2254*/ on_drizzle(c70);
+/*@2255*/ on_knex(c70);
+/*@2256*/ on_bun_sql(c70);
+/*@2257*/ on_mysql2(c70);
+/*@2258*/ on_mysql2_hyperdrive(c70);
+/*@2259*/ on_mariadb_hyperdrive(c70);
+/*@2260*/ on_planetscale(c70);
+/*@2261*/ on_better_sqlite3(c70);
+/*@2262*/ on_node_sqlite(c70);
+/*@2263*/ on_bun_sqlite(c70);
+/*@2264*/ on_sqlite_wasm(c70);
+/*@2265*/ on_sql_js(c70);
+/*@2266*/ on_durable_objects(c70);
+/*@2267*/ on_libsql(c70);
+/*@2268*/ on_turso(c70);
+/*@2269*/ on_d1(c70);
+/*@2270*/ on_sqlite(c70);
+/*@2271*/ on_sqlite3(c70);
 declare const c71: ma2.Pool; // mariadb@2.5.6 Pool
-/*@497*/ pgQ.run(c71, { id: 1 });
-/*@498*/ myQ.run(c71, { id: 1 });
-/*@499*/ sqQ.run(c71, { id: 1 });
-/*@500*/ { const k: "promise" = kind(myQ.run(c71, { id: 1 })); void k; }
-/*@501*/ { const k: "promise" = kind(myQ.bindClient(c71)({ id: 1 })); void k; }
-/*@502*/ void batch(c71, [myQ.bindParams({ id: 1 })]);
-/*@503*/ myQ.runSync(c71, { id: 1 });
+/*@2272*/ on_mariadb(c71).run(pgQ, { id: 1 });
+/*@2273*/ on_mariadb(c71).run(myQ, { id: 1 });
+/*@2274*/ on_mariadb(c71).run(sqQ, { id: 1 });
+/*@2275*/ { const k: "promise" = kind(on_mariadb(c71).run(myQ, { id: 1 })); void k; }
+/*@2276*/ { const k: "promise" = kind(on_mariadb(c71).try(myQ, { id: 1 })); void k; }
+/*@2277*/ void on_mariadb(c71).batch([myQ.bindParams({ id: 1 })]);
+/*@2278*/ { const k: "promise" = kind(on_mariadb(c71).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@2279*/ for await (const row of on_mariadb(c71).stream(pgMany, { id: 1 })) row.name;
+/*@2280*/ on_pg(c71);
+/*@2281*/ on_postgres(c71);
+/*@2282*/ on_neon(c71);
+/*@2283*/ on_pglite(c71);
+/*@2284*/ on_pg_promise(c71);
+/*@2285*/ on_slonik(c71);
+/*@2286*/ on_drizzle(c71);
+/*@2287*/ on_knex(c71);
+/*@2288*/ on_bun_sql(c71);
+/*@2289*/ on_mysql2(c71);
+/*@2290*/ on_mysql2_hyperdrive(c71);
+/*@2291*/ on_mariadb_hyperdrive(c71);
+/*@2292*/ on_planetscale(c71);
+/*@2293*/ on_better_sqlite3(c71);
+/*@2294*/ on_node_sqlite(c71);
+/*@2295*/ on_bun_sqlite(c71);
+/*@2296*/ on_sqlite_wasm(c71);
+/*@2297*/ on_sql_js(c71);
+/*@2298*/ on_durable_objects(c71);
+/*@2299*/ on_libsql(c71);
+/*@2300*/ on_turso(c71);
+/*@2301*/ on_d1(c71);
+/*@2302*/ on_sqlite(c71);
+/*@2303*/ on_sqlite3(c71);
 declare const c72: ma2.Connection; // mariadb@2.5.6 Connection
-/*@504*/ pgQ.run(c72, { id: 1 });
-/*@505*/ myQ.run(c72, { id: 1 });
-/*@506*/ sqQ.run(c72, { id: 1 });
-/*@507*/ { const k: "promise" = kind(myQ.run(c72, { id: 1 })); void k; }
-/*@508*/ { const k: "promise" = kind(myQ.bindClient(c72)({ id: 1 })); void k; }
-/*@509*/ void batch(c72, [myQ.bindParams({ id: 1 })]);
-/*@510*/ myQ.runSync(c72, { id: 1 });
+/*@2304*/ on_mariadb(c72).run(pgQ, { id: 1 });
+/*@2305*/ on_mariadb(c72).run(myQ, { id: 1 });
+/*@2306*/ on_mariadb(c72).run(sqQ, { id: 1 });
+/*@2307*/ { const k: "promise" = kind(on_mariadb(c72).run(myQ, { id: 1 })); void k; }
+/*@2308*/ { const k: "promise" = kind(on_mariadb(c72).try(myQ, { id: 1 })); void k; }
+/*@2309*/ void on_mariadb(c72).batch([myQ.bindParams({ id: 1 })]);
+/*@2310*/ { const k: "promise" = kind(on_mariadb(c72).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@2311*/ for await (const row of on_mariadb(c72).stream(pgMany, { id: 1 })) row.name;
+/*@2312*/ on_pg(c72);
+/*@2313*/ on_postgres(c72);
+/*@2314*/ on_neon(c72);
+/*@2315*/ on_pglite(c72);
+/*@2316*/ on_pg_promise(c72);
+/*@2317*/ on_slonik(c72);
+/*@2318*/ on_drizzle(c72);
+/*@2319*/ on_knex(c72);
+/*@2320*/ on_bun_sql(c72);
+/*@2321*/ on_mysql2(c72);
+/*@2322*/ on_mysql2_hyperdrive(c72);
+/*@2323*/ on_mariadb_hyperdrive(c72);
+/*@2324*/ on_planetscale(c72);
+/*@2325*/ on_better_sqlite3(c72);
+/*@2326*/ on_node_sqlite(c72);
+/*@2327*/ on_bun_sqlite(c72);
+/*@2328*/ on_sqlite_wasm(c72);
+/*@2329*/ on_sql_js(c72);
+/*@2330*/ on_durable_objects(c72);
+/*@2331*/ on_libsql(c72);
+/*@2332*/ on_turso(c72);
+/*@2333*/ on_d1(c72);
+/*@2334*/ on_sqlite(c72);
+/*@2335*/ on_sqlite3(c72);
 declare const c73: ma2.PoolConnection; // mariadb@2.5.6 PoolConnection
-/*@511*/ pgQ.run(c73, { id: 1 });
-/*@512*/ myQ.run(c73, { id: 1 });
-/*@513*/ sqQ.run(c73, { id: 1 });
-/*@514*/ { const k: "promise" = kind(myQ.run(c73, { id: 1 })); void k; }
-/*@515*/ { const k: "promise" = kind(myQ.bindClient(c73)({ id: 1 })); void k; }
-/*@516*/ void batch(c73, [myQ.bindParams({ id: 1 })]);
-/*@517*/ myQ.runSync(c73, { id: 1 });
+/*@2336*/ on_mariadb(c73).run(pgQ, { id: 1 });
+/*@2337*/ on_mariadb(c73).run(myQ, { id: 1 });
+/*@2338*/ on_mariadb(c73).run(sqQ, { id: 1 });
+/*@2339*/ { const k: "promise" = kind(on_mariadb(c73).run(myQ, { id: 1 })); void k; }
+/*@2340*/ { const k: "promise" = kind(on_mariadb(c73).try(myQ, { id: 1 })); void k; }
+/*@2341*/ void on_mariadb(c73).batch([myQ.bindParams({ id: 1 })]);
+/*@2342*/ { const k: "promise" = kind(on_mariadb(c73).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@2343*/ for await (const row of on_mariadb(c73).stream(pgMany, { id: 1 })) row.name;
+/*@2344*/ on_pg(c73);
+/*@2345*/ on_postgres(c73);
+/*@2346*/ on_neon(c73);
+/*@2347*/ on_pglite(c73);
+/*@2348*/ on_pg_promise(c73);
+/*@2349*/ on_slonik(c73);
+/*@2350*/ on_drizzle(c73);
+/*@2351*/ on_knex(c73);
+/*@2352*/ on_bun_sql(c73);
+/*@2353*/ on_mysql2(c73);
+/*@2354*/ on_mysql2_hyperdrive(c73);
+/*@2355*/ on_mariadb_hyperdrive(c73);
+/*@2356*/ on_planetscale(c73);
+/*@2357*/ on_better_sqlite3(c73);
+/*@2358*/ on_node_sqlite(c73);
+/*@2359*/ on_bun_sqlite(c73);
+/*@2360*/ on_sqlite_wasm(c73);
+/*@2361*/ on_sql_js(c73);
+/*@2362*/ on_durable_objects(c73);
+/*@2363*/ on_libsql(c73);
+/*@2364*/ on_turso(c73);
+/*@2365*/ on_d1(c73);
+/*@2366*/ on_sqlite(c73);
+/*@2367*/ on_sqlite3(c73);
 declare const c74: ps2.Connection; // @planetscale/database@2.0.0 Connection (connect())
-/*@518*/ pgQ.run(c74, { id: 1 });
-/*@519*/ myQ.run(c74, { id: 1 });
-/*@520*/ sqQ.run(c74, { id: 1 });
+/*@2368*/ on_pg(c74);
+/*@2369*/ on_postgres(c74);
+/*@2370*/ on_neon(c74);
+/*@2371*/ on_pglite(c74);
+/*@2372*/ on_pg_promise(c74);
+/*@2373*/ on_slonik(c74);
+/*@2374*/ on_drizzle(c74);
+/*@2375*/ on_knex(c74);
+/*@2376*/ on_bun_sql(c74);
+/*@2377*/ on_mysql2(c74);
+/*@2378*/ on_mysql2_hyperdrive(c74);
+/*@2379*/ on_mariadb(c74);
+/*@2380*/ on_mariadb_hyperdrive(c74);
+/*@2381*/ on_planetscale(c74);
+/*@2382*/ on_better_sqlite3(c74);
+/*@2383*/ on_node_sqlite(c74);
+/*@2384*/ on_bun_sqlite(c74);
+/*@2385*/ on_sqlite_wasm(c74);
+/*@2386*/ on_sql_js(c74);
+/*@2387*/ on_durable_objects(c74);
+/*@2388*/ on_libsql(c74);
+/*@2389*/ on_turso(c74);
+/*@2390*/ on_d1(c74);
+/*@2391*/ on_sqlite(c74);
+/*@2392*/ on_sqlite3(c74);
 declare const c75: ps2.Client; // @planetscale/database@2.0.0 Client
-/*@521*/ pgQ.run(c75, { id: 1 });
-/*@522*/ myQ.run(c75, { id: 1 });
-/*@523*/ sqQ.run(c75, { id: 1 });
+/*@2393*/ on_pg(c75);
+/*@2394*/ on_postgres(c75);
+/*@2395*/ on_neon(c75);
+/*@2396*/ on_pglite(c75);
+/*@2397*/ on_pg_promise(c75);
+/*@2398*/ on_slonik(c75);
+/*@2399*/ on_drizzle(c75);
+/*@2400*/ on_knex(c75);
+/*@2401*/ on_bun_sql(c75);
+/*@2402*/ on_mysql2(c75);
+/*@2403*/ on_mysql2_hyperdrive(c75);
+/*@2404*/ on_mariadb(c75);
+/*@2405*/ on_mariadb_hyperdrive(c75);
+/*@2406*/ on_planetscale(c75);
+/*@2407*/ on_better_sqlite3(c75);
+/*@2408*/ on_node_sqlite(c75);
+/*@2409*/ on_bun_sqlite(c75);
+/*@2410*/ on_sqlite_wasm(c75);
+/*@2411*/ on_sql_js(c75);
+/*@2412*/ on_durable_objects(c75);
+/*@2413*/ on_libsql(c75);
+/*@2414*/ on_turso(c75);
+/*@2415*/ on_d1(c75);
+/*@2416*/ on_sqlite(c75);
+/*@2417*/ on_sqlite3(c75);
 declare const c76: ps2.Transaction; // @planetscale/database@2.0.0 Transaction
-/*@524*/ pgQ.run(c76, { id: 1 });
-/*@525*/ myQ.run(c76, { id: 1 });
-/*@526*/ sqQ.run(c76, { id: 1 });
+/*@2418*/ on_pg(c76);
+/*@2419*/ on_postgres(c76);
+/*@2420*/ on_neon(c76);
+/*@2421*/ on_pglite(c76);
+/*@2422*/ on_pg_promise(c76);
+/*@2423*/ on_slonik(c76);
+/*@2424*/ on_drizzle(c76);
+/*@2425*/ on_knex(c76);
+/*@2426*/ on_bun_sql(c76);
+/*@2427*/ on_mysql2(c76);
+/*@2428*/ on_mysql2_hyperdrive(c76);
+/*@2429*/ on_mariadb(c76);
+/*@2430*/ on_mariadb_hyperdrive(c76);
+/*@2431*/ on_planetscale(c76);
+/*@2432*/ on_better_sqlite3(c76);
+/*@2433*/ on_node_sqlite(c76);
+/*@2434*/ on_bun_sqlite(c76);
+/*@2435*/ on_sqlite_wasm(c76);
+/*@2436*/ on_sql_js(c76);
+/*@2437*/ on_durable_objects(c76);
+/*@2438*/ on_libsql(c76);
+/*@2439*/ on_turso(c76);
+/*@2440*/ on_d1(c76);
+/*@2441*/ on_sqlite(c76);
+/*@2442*/ on_sqlite3(c76);
 declare const c77: ps1.Connection; // @planetscale/database@1.20.2 Connection (connect())
-/*@527*/ pgQ.run(c77, { id: 1 });
-/*@528*/ myQ.run(c77, { id: 1 });
-/*@529*/ sqQ.run(c77, { id: 1 });
-/*@530*/ { const k: "promise" = kind(myQ.run(c77, { id: 1 })); void k; }
-/*@531*/ { const k: "promise" = kind(myQ.bindClient(c77)({ id: 1 })); void k; }
-/*@532*/ void batch(c77, [myQ.bindParams({ id: 1 })]);
-/*@533*/ myQ.runSync(c77, { id: 1 });
+/*@2443*/ on_planetscale(c77).run(pgQ, { id: 1 });
+/*@2444*/ on_planetscale(c77).run(myQ, { id: 1 });
+/*@2445*/ on_planetscale(c77).run(sqQ, { id: 1 });
+/*@2446*/ { const k: "promise" = kind(on_planetscale(c77).run(myQ, { id: 1 })); void k; }
+/*@2447*/ { const k: "promise" = kind(on_planetscale(c77).try(myQ, { id: 1 })); void k; }
+/*@2448*/ void on_planetscale(c77).batch([myQ.bindParams({ id: 1 })]);
+/*@2449*/ { const k: "promise" = kind(on_planetscale(c77).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@2450*/ for await (const row of on_planetscale(c77).stream(pgMany, { id: 1 })) row.name;
+/*@2451*/ on_pg(c77);
+/*@2452*/ on_postgres(c77);
+/*@2453*/ on_neon(c77);
+/*@2454*/ on_pglite(c77);
+/*@2455*/ on_pg_promise(c77);
+/*@2456*/ on_slonik(c77);
+/*@2457*/ on_drizzle(c77);
+/*@2458*/ on_knex(c77);
+/*@2459*/ on_bun_sql(c77);
+/*@2460*/ on_mysql2(c77);
+/*@2461*/ on_mysql2_hyperdrive(c77);
+/*@2462*/ on_mariadb(c77);
+/*@2463*/ on_mariadb_hyperdrive(c77);
+/*@2464*/ on_better_sqlite3(c77);
+/*@2465*/ on_node_sqlite(c77);
+/*@2466*/ on_bun_sqlite(c77);
+/*@2467*/ on_sqlite_wasm(c77);
+/*@2468*/ on_sql_js(c77);
+/*@2469*/ on_durable_objects(c77);
+/*@2470*/ on_libsql(c77);
+/*@2471*/ on_turso(c77);
+/*@2472*/ on_d1(c77);
+/*@2473*/ on_sqlite(c77);
+/*@2474*/ on_sqlite3(c77);
 declare const c78: ps1.Client; // @planetscale/database@1.20.2 Client
-/*@534*/ pgQ.run(c78, { id: 1 });
-/*@535*/ myQ.run(c78, { id: 1 });
-/*@536*/ sqQ.run(c78, { id: 1 });
-/*@537*/ { const k: "promise" = kind(myQ.run(c78, { id: 1 })); void k; }
-/*@538*/ { const k: "promise" = kind(myQ.bindClient(c78)({ id: 1 })); void k; }
-/*@539*/ void batch(c78, [myQ.bindParams({ id: 1 })]);
-/*@540*/ myQ.runSync(c78, { id: 1 });
+/*@2475*/ on_planetscale(c78).run(pgQ, { id: 1 });
+/*@2476*/ on_planetscale(c78).run(myQ, { id: 1 });
+/*@2477*/ on_planetscale(c78).run(sqQ, { id: 1 });
+/*@2478*/ { const k: "promise" = kind(on_planetscale(c78).run(myQ, { id: 1 })); void k; }
+/*@2479*/ { const k: "promise" = kind(on_planetscale(c78).try(myQ, { id: 1 })); void k; }
+/*@2480*/ void on_planetscale(c78).batch([myQ.bindParams({ id: 1 })]);
+/*@2481*/ { const k: "promise" = kind(on_planetscale(c78).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@2482*/ for await (const row of on_planetscale(c78).stream(pgMany, { id: 1 })) row.name;
+/*@2483*/ on_pg(c78);
+/*@2484*/ on_postgres(c78);
+/*@2485*/ on_neon(c78);
+/*@2486*/ on_pglite(c78);
+/*@2487*/ on_pg_promise(c78);
+/*@2488*/ on_slonik(c78);
+/*@2489*/ on_drizzle(c78);
+/*@2490*/ on_knex(c78);
+/*@2491*/ on_bun_sql(c78);
+/*@2492*/ on_mysql2(c78);
+/*@2493*/ on_mysql2_hyperdrive(c78);
+/*@2494*/ on_mariadb(c78);
+/*@2495*/ on_mariadb_hyperdrive(c78);
+/*@2496*/ on_better_sqlite3(c78);
+/*@2497*/ on_node_sqlite(c78);
+/*@2498*/ on_bun_sqlite(c78);
+/*@2499*/ on_sqlite_wasm(c78);
+/*@2500*/ on_sql_js(c78);
+/*@2501*/ on_durable_objects(c78);
+/*@2502*/ on_libsql(c78);
+/*@2503*/ on_turso(c78);
+/*@2504*/ on_d1(c78);
+/*@2505*/ on_sqlite(c78);
+/*@2506*/ on_sqlite3(c78);
 declare const c79: ps1.Transaction; // @planetscale/database@1.20.2 Transaction
-/*@541*/ pgQ.run(c79, { id: 1 });
-/*@542*/ myQ.run(c79, { id: 1 });
-/*@543*/ sqQ.run(c79, { id: 1 });
-/*@544*/ { const k: "promise" = kind(myQ.run(c79, { id: 1 })); void k; }
-/*@545*/ { const k: "promise" = kind(myQ.bindClient(c79)({ id: 1 })); void k; }
-/*@546*/ void batch(c79, [myQ.bindParams({ id: 1 })]);
-/*@547*/ myQ.runSync(c79, { id: 1 });
+/*@2507*/ on_planetscale(c79).run(pgQ, { id: 1 });
+/*@2508*/ on_planetscale(c79).run(myQ, { id: 1 });
+/*@2509*/ on_planetscale(c79).run(sqQ, { id: 1 });
+/*@2510*/ { const k: "promise" = kind(on_planetscale(c79).run(myQ, { id: 1 })); void k; }
+/*@2511*/ { const k: "promise" = kind(on_planetscale(c79).try(myQ, { id: 1 })); void k; }
+/*@2512*/ void on_planetscale(c79).batch([myQ.bindParams({ id: 1 })]);
+/*@2513*/ { const k: "promise" = kind(on_planetscale(c79).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@2514*/ for await (const row of on_planetscale(c79).stream(pgMany, { id: 1 })) row.name;
+/*@2515*/ on_pg(c79);
+/*@2516*/ on_postgres(c79);
+/*@2517*/ on_neon(c79);
+/*@2518*/ on_pglite(c79);
+/*@2519*/ on_pg_promise(c79);
+/*@2520*/ on_slonik(c79);
+/*@2521*/ on_drizzle(c79);
+/*@2522*/ on_knex(c79);
+/*@2523*/ on_bun_sql(c79);
+/*@2524*/ on_mysql2(c79);
+/*@2525*/ on_mysql2_hyperdrive(c79);
+/*@2526*/ on_mariadb(c79);
+/*@2527*/ on_mariadb_hyperdrive(c79);
+/*@2528*/ on_better_sqlite3(c79);
+/*@2529*/ on_node_sqlite(c79);
+/*@2530*/ on_bun_sqlite(c79);
+/*@2531*/ on_sqlite_wasm(c79);
+/*@2532*/ on_sql_js(c79);
+/*@2533*/ on_durable_objects(c79);
+/*@2534*/ on_libsql(c79);
+/*@2535*/ on_turso(c79);
+/*@2536*/ on_d1(c79);
+/*@2537*/ on_sqlite(c79);
+/*@2538*/ on_sqlite3(c79);
 declare const c80: BetterSqlite3.Database; // better-sqlite3 (@types/better-sqlite3 9.6.0) Database
-/*@548*/ pgQ.run(c80, { id: 1 });
-/*@549*/ myQ.run(c80, { id: 1 });
-/*@550*/ sqQ.run(c80, { id: 1 });
-/*@551*/ { const k: "promise" = kind(sqQ.run(c80, { id: 1 })); void k; }
-/*@552*/ { const k: "promise" = kind(sqQ.bindClient(c80)({ id: 1 })); void k; }
-/*@553*/ void batch(c80, [sqQ.bindParams({ id: 1 })]);
-/*@554*/ { const k: "value" = kind(sqQ.runSync(c80, { id: 1 })); void k; }
+/*@2539*/ on_better_sqlite3(c80).run(pgQ, { id: 1 });
+/*@2540*/ on_better_sqlite3(c80).run(myQ, { id: 1 });
+/*@2541*/ on_better_sqlite3(c80).run(sqQ, { id: 1 });
+/*@2542*/ { const k: "value" = kind(on_better_sqlite3(c80).run(sqQ, { id: 1 })); void k; }
+/*@2543*/ { const k: "result" = kind(on_better_sqlite3(c80).try(sqQ, { id: 1 })); void k; }
+/*@2544*/ void on_better_sqlite3(c80).batch([sqQ.bindParams({ id: 1 })]);
+/*@2545*/ { const k: "value" = kind(on_better_sqlite3(c80).transaction((tx) => tx.run(sqQ, { id: 1 }))); void k; }
+/*@2546*/ on_better_sqlite3(c80).transaction(async (tx) => tx.run(sqQ, { id: 1 }));
+/*@2547*/ for await (const row of on_better_sqlite3(c80).stream(pgMany, { id: 1 })) row.name;
+/*@2548*/ on_pg(c80);
+/*@2549*/ on_postgres(c80);
+/*@2550*/ on_neon(c80);
+/*@2551*/ on_pglite(c80);
+/*@2552*/ on_pg_promise(c80);
+/*@2553*/ on_slonik(c80);
+/*@2554*/ on_drizzle(c80);
+/*@2555*/ on_knex(c80);
+/*@2556*/ on_bun_sql(c80);
+/*@2557*/ on_mysql2(c80);
+/*@2558*/ on_mysql2_hyperdrive(c80);
+/*@2559*/ on_mariadb(c80);
+/*@2560*/ on_mariadb_hyperdrive(c80);
+/*@2561*/ on_planetscale(c80);
+/*@2562*/ on_node_sqlite(c80);
+/*@2563*/ on_bun_sqlite(c80);
+/*@2564*/ on_sqlite_wasm(c80);
+/*@2565*/ on_sql_js(c80);
+/*@2566*/ on_durable_objects(c80);
+/*@2567*/ on_libsql(c80);
+/*@2568*/ on_turso(c80);
+/*@2569*/ on_d1(c80);
+/*@2570*/ on_sqlite(c80);
+/*@2571*/ on_sqlite3(c80);
 declare const c81: DatabaseSync; // node:sqlite (@types/node 26.6.1) DatabaseSync
-/*@555*/ pgQ.run(c81, { id: 1 });
-/*@556*/ myQ.run(c81, { id: 1 });
-/*@557*/ sqQ.run(c81, { id: 1 });
-/*@558*/ { const k: "promise" = kind(sqQ.run(c81, { id: 1 })); void k; }
-/*@559*/ { const k: "promise" = kind(sqQ.bindClient(c81)({ id: 1 })); void k; }
-/*@560*/ void batch(c81, [sqQ.bindParams({ id: 1 })]);
-/*@561*/ { const k: "value" = kind(sqQ.runSync(c81, { id: 1 })); void k; }
+/*@2572*/ on_node_sqlite(c81).run(pgQ, { id: 1 });
+/*@2573*/ on_node_sqlite(c81).run(myQ, { id: 1 });
+/*@2574*/ on_node_sqlite(c81).run(sqQ, { id: 1 });
+/*@2575*/ { const k: "value" = kind(on_node_sqlite(c81).run(sqQ, { id: 1 })); void k; }
+/*@2576*/ { const k: "result" = kind(on_node_sqlite(c81).try(sqQ, { id: 1 })); void k; }
+/*@2577*/ void on_node_sqlite(c81).batch([sqQ.bindParams({ id: 1 })]);
+/*@2578*/ { const k: "value" = kind(on_node_sqlite(c81).transaction((tx) => tx.run(sqQ, { id: 1 }))); void k; }
+/*@2579*/ on_node_sqlite(c81).transaction(async (tx) => tx.run(sqQ, { id: 1 }));
+/*@2580*/ for await (const row of on_node_sqlite(c81).stream(pgMany, { id: 1 })) row.name;
+/*@2581*/ on_pg(c81);
+/*@2582*/ on_postgres(c81);
+/*@2583*/ on_neon(c81);
+/*@2584*/ on_pglite(c81);
+/*@2585*/ on_pg_promise(c81);
+/*@2586*/ on_slonik(c81);
+/*@2587*/ on_drizzle(c81);
+/*@2588*/ on_knex(c81);
+/*@2589*/ on_bun_sql(c81);
+/*@2590*/ on_mysql2(c81);
+/*@2591*/ on_mysql2_hyperdrive(c81);
+/*@2592*/ on_mariadb(c81);
+/*@2593*/ on_mariadb_hyperdrive(c81);
+/*@2594*/ on_planetscale(c81);
+/*@2595*/ on_better_sqlite3(c81);
+/*@2596*/ on_bun_sqlite(c81);
+/*@2597*/ on_sqlite_wasm(c81);
+/*@2598*/ on_sql_js(c81);
+/*@2599*/ on_durable_objects(c81);
+/*@2600*/ on_libsql(c81);
+/*@2601*/ on_turso(c81);
+/*@2602*/ on_d1(c81);
+/*@2603*/ on_sqlite(c81);
+/*@2604*/ on_sqlite3(c81);
 declare const c82: SQLTagStore; // node:sqlite (@types/node 26.6.1) SQLTagStore (createTagStore())
-/*@562*/ pgQ.run(c82, { id: 1 });
-/*@563*/ myQ.run(c82, { id: 1 });
-/*@564*/ sqQ.run(c82, { id: 1 });
+/*@2605*/ on_pg(c82);
+/*@2606*/ on_postgres(c82);
+/*@2607*/ on_neon(c82);
+/*@2608*/ on_pglite(c82);
+/*@2609*/ on_pg_promise(c82);
+/*@2610*/ on_slonik(c82);
+/*@2611*/ on_drizzle(c82);
+/*@2612*/ on_knex(c82);
+/*@2613*/ on_bun_sql(c82);
+/*@2614*/ on_mysql2(c82);
+/*@2615*/ on_mysql2_hyperdrive(c82);
+/*@2616*/ on_mariadb(c82);
+/*@2617*/ on_mariadb_hyperdrive(c82);
+/*@2618*/ on_planetscale(c82);
+/*@2619*/ on_better_sqlite3(c82);
+/*@2620*/ on_node_sqlite(c82);
+/*@2621*/ on_bun_sqlite(c82);
+/*@2622*/ on_sqlite_wasm(c82);
+/*@2623*/ on_sql_js(c82);
+/*@2624*/ on_durable_objects(c82);
+/*@2625*/ on_libsql(c82);
+/*@2626*/ on_turso(c82);
+/*@2627*/ on_d1(c82);
+/*@2628*/ on_sqlite(c82);
+/*@2629*/ on_sqlite3(c82);
 declare const c83: BunDatabase; // bun:sqlite (bun-types 1.3.14) Database
-/*@565*/ pgQ.run(c83, { id: 1 });
-/*@566*/ myQ.run(c83, { id: 1 });
-/*@567*/ sqQ.run(c83, { id: 1 });
-/*@568*/ { const k: "promise" = kind(sqQ.run(c83, { id: 1 })); void k; }
-/*@569*/ { const k: "promise" = kind(sqQ.bindClient(c83)({ id: 1 })); void k; }
-/*@570*/ void batch(c83, [sqQ.bindParams({ id: 1 })]);
-/*@571*/ { const k: "value" = kind(sqQ.runSync(c83, { id: 1 })); void k; }
+/*@2630*/ on_bun_sqlite(c83).run(pgQ, { id: 1 });
+/*@2631*/ on_bun_sqlite(c83).run(myQ, { id: 1 });
+/*@2632*/ on_bun_sqlite(c83).run(sqQ, { id: 1 });
+/*@2633*/ { const k: "value" = kind(on_bun_sqlite(c83).run(sqQ, { id: 1 })); void k; }
+/*@2634*/ { const k: "result" = kind(on_bun_sqlite(c83).try(sqQ, { id: 1 })); void k; }
+/*@2635*/ void on_bun_sqlite(c83).batch([sqQ.bindParams({ id: 1 })]);
+/*@2636*/ { const k: "value" = kind(on_bun_sqlite(c83).transaction((tx) => tx.run(sqQ, { id: 1 }))); void k; }
+/*@2637*/ on_bun_sqlite(c83).transaction(async (tx) => tx.run(sqQ, { id: 1 }));
+/*@2638*/ for await (const row of on_bun_sqlite(c83).stream(pgMany, { id: 1 })) row.name;
+/*@2639*/ on_pg(c83);
+/*@2640*/ on_postgres(c83);
+/*@2641*/ on_neon(c83);
+/*@2642*/ on_pglite(c83);
+/*@2643*/ on_pg_promise(c83);
+/*@2644*/ on_slonik(c83);
+/*@2645*/ on_drizzle(c83);
+/*@2646*/ on_knex(c83);
+/*@2647*/ on_bun_sql(c83);
+/*@2648*/ on_mysql2(c83);
+/*@2649*/ on_mysql2_hyperdrive(c83);
+/*@2650*/ on_mariadb(c83);
+/*@2651*/ on_mariadb_hyperdrive(c83);
+/*@2652*/ on_planetscale(c83);
+/*@2653*/ on_better_sqlite3(c83);
+/*@2654*/ on_node_sqlite(c83);
+/*@2655*/ on_sqlite_wasm(c83);
+/*@2656*/ on_sql_js(c83);
+/*@2657*/ on_durable_objects(c83);
+/*@2658*/ on_libsql(c83);
+/*@2659*/ on_turso(c83);
+/*@2660*/ on_d1(c83);
+/*@2661*/ on_sqlite(c83);
+/*@2662*/ on_sqlite3(c83);
 declare const c84: NodePgDatabase & { $client: pg8.Pool }; // drizzle-orm@0.45.4 (node-postgres) drizzle(pool)
-/*@572*/ pgQ.run(c84, { id: 1 });
-/*@573*/ myQ.run(c84, { id: 1 });
-/*@574*/ sqQ.run(c84, { id: 1 });
-/*@575*/ { const k: "promise" = kind(pgQ.run(c84, { id: 1 })); void k; }
-/*@576*/ { const k: "promise" = kind(pgQ.bindClient(c84)({ id: 1 })); void k; }
-/*@577*/ void batch(c84, [pgQ.bindParams({ id: 1 })]);
-/*@578*/ pgQ.runSync(c84, { id: 1 });
+/*@2663*/ on_pg(c84).run(pgQ, { id: 1 });
+/*@2664*/ on_pg(c84).run(myQ, { id: 1 });
+/*@2665*/ on_pg(c84).run(sqQ, { id: 1 });
+/*@2666*/ { const k: "promise" = kind(on_pg(c84).run(pgQ, { id: 1 })); void k; }
+/*@2667*/ { const k: "promise" = kind(on_pg(c84).try(pgQ, { id: 1 })); void k; }
+/*@2668*/ void on_pg(c84).batch([pgQ.bindParams({ id: 1 })]);
+/*@2669*/ { const k: "promise" = kind(on_pg(c84).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@2670*/ for await (const row of on_pg(c84).stream(pgMany, { id: 1 })) row.name;
+/*@2671*/ on_postgres(c84);
+/*@2672*/ on_neon(c84);
+/*@2673*/ on_pglite(c84);
+/*@2674*/ on_pg_promise(c84);
+/*@2675*/ on_slonik(c84);
+/*@2676*/ on_drizzle(c84);
+/*@2677*/ on_knex(c84);
+/*@2678*/ on_bun_sql(c84);
+/*@2679*/ on_mysql2(c84);
+/*@2680*/ on_mysql2_hyperdrive(c84);
+/*@2681*/ on_mariadb(c84);
+/*@2682*/ on_mariadb_hyperdrive(c84);
+/*@2683*/ on_planetscale(c84);
+/*@2684*/ on_better_sqlite3(c84);
+/*@2685*/ on_node_sqlite(c84);
+/*@2686*/ on_bun_sqlite(c84);
+/*@2687*/ on_sqlite_wasm(c84);
+/*@2688*/ on_sql_js(c84);
+/*@2689*/ on_durable_objects(c84);
+/*@2690*/ on_libsql(c84);
+/*@2691*/ on_turso(c84);
+/*@2692*/ on_d1(c84);
+/*@2693*/ on_sqlite(c84);
+/*@2694*/ on_sqlite3(c84);
 declare const c85: PostgresJsDatabase & { $client: postgres.Sql }; // drizzle-orm@0.45.4 (postgres-js) drizzle(sql)
-/*@579*/ pgQ.run(c85, { id: 1 });
-/*@580*/ myQ.run(c85, { id: 1 });
-/*@581*/ sqQ.run(c85, { id: 1 });
-/*@582*/ { const k: "promise" = kind(pgQ.run(c85, { id: 1 })); void k; }
-/*@583*/ { const k: "promise" = kind(pgQ.bindClient(c85)({ id: 1 })); void k; }
-/*@584*/ void batch(c85, [pgQ.bindParams({ id: 1 })]);
-/*@585*/ pgQ.runSync(c85, { id: 1 });
+/*@2695*/ on_postgres(c85).run(pgQ, { id: 1 });
+/*@2696*/ on_postgres(c85).run(myQ, { id: 1 });
+/*@2697*/ on_postgres(c85).run(sqQ, { id: 1 });
+/*@2698*/ { const k: "promise" = kind(on_postgres(c85).run(pgQ, { id: 1 })); void k; }
+/*@2699*/ { const k: "promise" = kind(on_postgres(c85).try(pgQ, { id: 1 })); void k; }
+/*@2700*/ void on_postgres(c85).batch([pgQ.bindParams({ id: 1 })]);
+/*@2701*/ { const k: "promise" = kind(on_postgres(c85).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@2702*/ for await (const row of on_postgres(c85).stream(pgMany, { id: 1 })) row.name;
+/*@2703*/ on_pg(c85);
+/*@2704*/ on_neon(c85);
+/*@2705*/ on_pglite(c85);
+/*@2706*/ on_pg_promise(c85);
+/*@2707*/ on_slonik(c85);
+/*@2708*/ on_drizzle(c85);
+/*@2709*/ on_knex(c85);
+/*@2710*/ on_bun_sql(c85);
+/*@2711*/ on_mysql2(c85);
+/*@2712*/ on_mysql2_hyperdrive(c85);
+/*@2713*/ on_mariadb(c85);
+/*@2714*/ on_mariadb_hyperdrive(c85);
+/*@2715*/ on_planetscale(c85);
+/*@2716*/ on_better_sqlite3(c85);
+/*@2717*/ on_node_sqlite(c85);
+/*@2718*/ on_bun_sqlite(c85);
+/*@2719*/ on_sqlite_wasm(c85);
+/*@2720*/ on_sql_js(c85);
+/*@2721*/ on_durable_objects(c85);
+/*@2722*/ on_libsql(c85);
+/*@2723*/ on_turso(c85);
+/*@2724*/ on_d1(c85);
+/*@2725*/ on_sqlite(c85);
+/*@2726*/ on_sqlite3(c85);
 declare const c86: PgTransaction<NodePgQueryResultHKT, Record<string, never>, Record<string, never>>; // drizzle-orm@0.45.4 PgTransaction (db.transaction, tx.transaction)
-/*@586*/ pgQ.run(c86, { id: 1 });
-/*@587*/ myQ.run(c86, { id: 1 });
-/*@588*/ sqQ.run(c86, { id: 1 });
-/*@589*/ { const k: "promise" = kind(pgQ.run(c86, { id: 1 })); void k; }
-/*@590*/ { const k: "promise" = kind(pgQ.bindClient(c86)({ id: 1 })); void k; }
-/*@591*/ void batch(c86, [pgQ.bindParams({ id: 1 })]);
-/*@592*/ pgQ.runSync(c86, { id: 1 });
+/*@2727*/ on_pg(c86).run(pgQ, { id: 1 });
+/*@2728*/ on_pg(c86).run(myQ, { id: 1 });
+/*@2729*/ on_pg(c86).run(sqQ, { id: 1 });
+/*@2730*/ { const k: "promise" = kind(on_pg(c86).run(pgQ, { id: 1 })); void k; }
+/*@2731*/ { const k: "promise" = kind(on_pg(c86).try(pgQ, { id: 1 })); void k; }
+/*@2732*/ void on_pg(c86).batch([pgQ.bindParams({ id: 1 })]);
+/*@2733*/ { const k: "promise" = kind(on_pg(c86).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@2734*/ for await (const row of on_pg(c86).stream(pgMany, { id: 1 })) row.name;
+/*@2735*/ on_postgres(c86);
+/*@2736*/ on_neon(c86);
+/*@2737*/ on_pglite(c86);
+/*@2738*/ on_pg_promise(c86);
+/*@2739*/ on_slonik(c86);
+/*@2740*/ on_drizzle(c86);
+/*@2741*/ on_knex(c86);
+/*@2742*/ on_bun_sql(c86);
+/*@2743*/ on_mysql2(c86);
+/*@2744*/ on_mysql2_hyperdrive(c86);
+/*@2745*/ on_mariadb(c86);
+/*@2746*/ on_mariadb_hyperdrive(c86);
+/*@2747*/ on_planetscale(c86);
+/*@2748*/ on_better_sqlite3(c86);
+/*@2749*/ on_node_sqlite(c86);
+/*@2750*/ on_bun_sqlite(c86);
+/*@2751*/ on_sqlite_wasm(c86);
+/*@2752*/ on_sql_js(c86);
+/*@2753*/ on_durable_objects(c86);
+/*@2754*/ on_libsql(c86);
+/*@2755*/ on_turso(c86);
+/*@2756*/ on_d1(c86);
+/*@2757*/ on_sqlite(c86);
+/*@2758*/ on_sqlite3(c86);
 declare const c87: MySql2Database & { $client: my3p.Pool }; // drizzle-orm@0.45.4 (mysql2) drizzle(pool)
-/*@593*/ pgQ.run(c87, { id: 1 });
-/*@594*/ myQ.run(c87, { id: 1 });
-/*@595*/ sqQ.run(c87, { id: 1 });
-/*@596*/ { const k: "promise" = kind(myQ.run(c87, { id: 1 })); void k; }
-/*@597*/ { const k: "promise" = kind(myQ.bindClient(c87)({ id: 1 })); void k; }
-/*@598*/ void batch(c87, [myQ.bindParams({ id: 1 })]);
-/*@599*/ myQ.runSync(c87, { id: 1 });
+/*@2759*/ on_mysql2(c87).run(pgQ, { id: 1 });
+/*@2760*/ on_mysql2(c87).run(myQ, { id: 1 });
+/*@2761*/ on_mysql2(c87).run(sqQ, { id: 1 });
+/*@2762*/ { const k: "promise" = kind(on_mysql2(c87).run(myQ, { id: 1 })); void k; }
+/*@2763*/ { const k: "promise" = kind(on_mysql2(c87).try(myQ, { id: 1 })); void k; }
+/*@2764*/ void on_mysql2(c87).batch([myQ.bindParams({ id: 1 })]);
+/*@2765*/ { const k: "promise" = kind(on_mysql2(c87).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@2766*/ for await (const row of on_mysql2(c87).stream(pgMany, { id: 1 })) row.name;
+/*@2767*/ on_pg(c87);
+/*@2768*/ on_postgres(c87);
+/*@2769*/ on_neon(c87);
+/*@2770*/ on_pglite(c87);
+/*@2771*/ on_pg_promise(c87);
+/*@2772*/ on_slonik(c87);
+/*@2773*/ on_drizzle(c87);
+/*@2774*/ on_knex(c87);
+/*@2775*/ on_bun_sql(c87);
+/*@2776*/ on_mysql2_hyperdrive(c87);
+/*@2777*/ on_mariadb(c87);
+/*@2778*/ on_mariadb_hyperdrive(c87);
+/*@2779*/ on_planetscale(c87);
+/*@2780*/ on_better_sqlite3(c87);
+/*@2781*/ on_node_sqlite(c87);
+/*@2782*/ on_bun_sqlite(c87);
+/*@2783*/ on_sqlite_wasm(c87);
+/*@2784*/ on_sql_js(c87);
+/*@2785*/ on_durable_objects(c87);
+/*@2786*/ on_libsql(c87);
+/*@2787*/ on_turso(c87);
+/*@2788*/ on_d1(c87);
+/*@2789*/ on_sqlite(c87);
+/*@2790*/ on_sqlite3(c87);
 declare const c88: MySqlTransaction<any, any, any, any>; // drizzle-orm@0.45.4 MySqlTransaction (db.transaction, tx.transaction)
-/*@600*/ pgQ.run(c88, { id: 1 });
-/*@601*/ myQ.run(c88, { id: 1 });
-/*@602*/ sqQ.run(c88, { id: 1 });
-/*@603*/ { const k: "promise" = kind(myQ.run(c88, { id: 1 })); void k; }
-/*@604*/ { const k: "promise" = kind(myQ.bindClient(c88)({ id: 1 })); void k; }
-/*@605*/ void batch(c88, [myQ.bindParams({ id: 1 })]);
-/*@606*/ myQ.runSync(c88, { id: 1 });
+/*@2791*/ on_mysql2(c88).run(pgQ, { id: 1 });
+/*@2792*/ on_mysql2(c88).run(myQ, { id: 1 });
+/*@2793*/ on_mysql2(c88).run(sqQ, { id: 1 });
+/*@2794*/ { const k: "promise" = kind(on_mysql2(c88).run(myQ, { id: 1 })); void k; }
+/*@2795*/ { const k: "promise" = kind(on_mysql2(c88).try(myQ, { id: 1 })); void k; }
+/*@2796*/ void on_mysql2(c88).batch([myQ.bindParams({ id: 1 })]);
+/*@2797*/ { const k: "promise" = kind(on_mysql2(c88).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@2798*/ for await (const row of on_mysql2(c88).stream(pgMany, { id: 1 })) row.name;
+/*@2799*/ on_pg(c88);
+/*@2800*/ on_postgres(c88);
+/*@2801*/ on_neon(c88);
+/*@2802*/ on_pglite(c88);
+/*@2803*/ on_pg_promise(c88);
+/*@2804*/ on_slonik(c88);
+/*@2805*/ on_drizzle(c88);
+/*@2806*/ on_knex(c88);
+/*@2807*/ on_bun_sql(c88);
+/*@2808*/ on_mysql2_hyperdrive(c88);
+/*@2809*/ on_mariadb(c88);
+/*@2810*/ on_mariadb_hyperdrive(c88);
+/*@2811*/ on_planetscale(c88);
+/*@2812*/ on_better_sqlite3(c88);
+/*@2813*/ on_node_sqlite(c88);
+/*@2814*/ on_bun_sqlite(c88);
+/*@2815*/ on_sqlite_wasm(c88);
+/*@2816*/ on_sql_js(c88);
+/*@2817*/ on_durable_objects(c88);
+/*@2818*/ on_libsql(c88);
+/*@2819*/ on_turso(c88);
+/*@2820*/ on_d1(c88);
+/*@2821*/ on_sqlite(c88);
+/*@2822*/ on_sqlite3(c88);
 declare const c89: BetterSQLite3Database & { $client: BetterSqlite3.Database }; // drizzle-orm@0.45.4 (better-sqlite3) drizzle(database)
-/*@607*/ pgQ.run(c89, { id: 1 });
-/*@608*/ myQ.run(c89, { id: 1 });
-/*@609*/ sqQ.run(c89, { id: 1 });
-/*@610*/ { const k: "promise" = kind(sqQ.run(c89, { id: 1 })); void k; }
-/*@611*/ { const k: "promise" = kind(sqQ.bindClient(c89)({ id: 1 })); void k; }
-/*@612*/ void batch(c89, [sqQ.bindParams({ id: 1 })]);
-/*@613*/ { const k: "value" = kind(sqQ.runSync(c89, { id: 1 })); void k; }
+/*@2823*/ on_better_sqlite3(c89).run(pgQ, { id: 1 });
+/*@2824*/ on_better_sqlite3(c89).run(myQ, { id: 1 });
+/*@2825*/ on_better_sqlite3(c89).run(sqQ, { id: 1 });
+/*@2826*/ { const k: "value" = kind(on_better_sqlite3(c89).run(sqQ, { id: 1 })); void k; }
+/*@2827*/ { const k: "result" = kind(on_better_sqlite3(c89).try(sqQ, { id: 1 })); void k; }
+/*@2828*/ void on_better_sqlite3(c89).batch([sqQ.bindParams({ id: 1 })]);
+/*@2829*/ { const k: "value" = kind(on_better_sqlite3(c89).transaction((tx) => tx.run(sqQ, { id: 1 }))); void k; }
+/*@2830*/ on_better_sqlite3(c89).transaction(async (tx) => tx.run(sqQ, { id: 1 }));
+/*@2831*/ for await (const row of on_better_sqlite3(c89).stream(pgMany, { id: 1 })) row.name;
+/*@2832*/ on_pg(c89);
+/*@2833*/ on_postgres(c89);
+/*@2834*/ on_neon(c89);
+/*@2835*/ on_pglite(c89);
+/*@2836*/ on_pg_promise(c89);
+/*@2837*/ on_slonik(c89);
+/*@2838*/ on_drizzle(c89);
+/*@2839*/ on_knex(c89);
+/*@2840*/ on_bun_sql(c89);
+/*@2841*/ on_mysql2(c89);
+/*@2842*/ on_mysql2_hyperdrive(c89);
+/*@2843*/ on_mariadb(c89);
+/*@2844*/ on_mariadb_hyperdrive(c89);
+/*@2845*/ on_planetscale(c89);
+/*@2846*/ on_node_sqlite(c89);
+/*@2847*/ on_bun_sqlite(c89);
+/*@2848*/ on_sqlite_wasm(c89);
+/*@2849*/ on_sql_js(c89);
+/*@2850*/ on_durable_objects(c89);
+/*@2851*/ on_libsql(c89);
+/*@2852*/ on_turso(c89);
+/*@2853*/ on_d1(c89);
+/*@2854*/ on_sqlite(c89);
+/*@2855*/ on_sqlite3(c89);
 declare const c90: SQLiteTransaction<'sync', any, any, any>; // drizzle-orm@0.45.4 SQLiteTransaction (db.transaction, over better-sqlite3)
-/*@614*/ pgQ.run(c90, { id: 1 });
-/*@615*/ myQ.run(c90, { id: 1 });
-/*@616*/ sqQ.run(c90, { id: 1 });
-/*@617*/ { const k: "promise" = kind(sqQ.run(c90, { id: 1 })); void k; }
-/*@618*/ { const k: "promise" = kind(sqQ.bindClient(c90)({ id: 1 })); void k; }
-/*@619*/ void batch(c90, [sqQ.bindParams({ id: 1 })]);
-/*@620*/ { const k: "value" = kind(sqQ.runSync(c90, { id: 1 })); void k; }
+/*@2856*/ on_better_sqlite3(c90).run(pgQ, { id: 1 });
+/*@2857*/ on_better_sqlite3(c90).run(myQ, { id: 1 });
+/*@2858*/ on_better_sqlite3(c90).run(sqQ, { id: 1 });
+/*@2859*/ { const k: "value" = kind(on_better_sqlite3(c90).run(sqQ, { id: 1 })); void k; }
+/*@2860*/ { const k: "result" = kind(on_better_sqlite3(c90).try(sqQ, { id: 1 })); void k; }
+/*@2861*/ void on_better_sqlite3(c90).batch([sqQ.bindParams({ id: 1 })]);
+/*@2862*/ { const k: "value" = kind(on_better_sqlite3(c90).transaction((tx) => tx.run(sqQ, { id: 1 }))); void k; }
+/*@2863*/ on_better_sqlite3(c90).transaction(async (tx) => tx.run(sqQ, { id: 1 }));
+/*@2864*/ for await (const row of on_better_sqlite3(c90).stream(pgMany, { id: 1 })) row.name;
+/*@2865*/ on_pg(c90);
+/*@2866*/ on_postgres(c90);
+/*@2867*/ on_neon(c90);
+/*@2868*/ on_pglite(c90);
+/*@2869*/ on_pg_promise(c90);
+/*@2870*/ on_slonik(c90);
+/*@2871*/ on_drizzle(c90);
+/*@2872*/ on_knex(c90);
+/*@2873*/ on_bun_sql(c90);
+/*@2874*/ on_mysql2(c90);
+/*@2875*/ on_mysql2_hyperdrive(c90);
+/*@2876*/ on_mariadb(c90);
+/*@2877*/ on_mariadb_hyperdrive(c90);
+/*@2878*/ on_planetscale(c90);
+/*@2879*/ on_node_sqlite(c90);
+/*@2880*/ on_bun_sqlite(c90);
+/*@2881*/ on_sqlite_wasm(c90);
+/*@2882*/ on_sql_js(c90);
+/*@2883*/ on_durable_objects(c90);
+/*@2884*/ on_libsql(c90);
+/*@2885*/ on_turso(c90);
+/*@2886*/ on_d1(c90);
+/*@2887*/ on_sqlite(c90);
+/*@2888*/ on_sqlite3(c90);
 declare const c91: LibSQLDatabase & { $client: ls018.Client }; // drizzle-orm@0.45.4 (libsql) drizzle(client)
-/*@621*/ pgQ.run(c91, { id: 1 });
-/*@622*/ myQ.run(c91, { id: 1 });
-/*@623*/ sqQ.run(c91, { id: 1 });
-/*@624*/ { const k: "promise" = kind(sqQ.run(c91, { id: 1 })); void k; }
-/*@625*/ { const k: "promise" = kind(sqQ.bindClient(c91)({ id: 1 })); void k; }
-/*@626*/ void batch(c91, [sqQ.bindParams({ id: 1 })]);
-/*@627*/ sqQ.runSync(c91, { id: 1 });
+/*@2889*/ on_libsql(c91).run(pgQ, { id: 1 });
+/*@2890*/ on_libsql(c91).run(myQ, { id: 1 });
+/*@2891*/ on_libsql(c91).run(sqQ, { id: 1 });
+/*@2892*/ { const k: "promise" = kind(on_libsql(c91).run(sqQ, { id: 1 })); void k; }
+/*@2893*/ { const k: "promise" = kind(on_libsql(c91).try(sqQ, { id: 1 })); void k; }
+/*@2894*/ void on_libsql(c91).batch([sqQ.bindParams({ id: 1 })]);
+/*@2895*/ { const k: "promise" = kind(on_libsql(c91).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@2896*/ for await (const row of on_libsql(c91).stream(pgMany, { id: 1 })) row.name;
+/*@2897*/ on_pg(c91);
+/*@2898*/ on_postgres(c91);
+/*@2899*/ on_neon(c91);
+/*@2900*/ on_pglite(c91);
+/*@2901*/ on_pg_promise(c91);
+/*@2902*/ on_slonik(c91);
+/*@2903*/ on_drizzle(c91);
+/*@2904*/ on_knex(c91);
+/*@2905*/ on_bun_sql(c91);
+/*@2906*/ on_mysql2(c91);
+/*@2907*/ on_mysql2_hyperdrive(c91);
+/*@2908*/ on_mariadb(c91);
+/*@2909*/ on_mariadb_hyperdrive(c91);
+/*@2910*/ on_planetscale(c91);
+/*@2911*/ on_better_sqlite3(c91);
+/*@2912*/ on_node_sqlite(c91);
+/*@2913*/ on_bun_sqlite(c91);
+/*@2914*/ on_sqlite_wasm(c91);
+/*@2915*/ on_sql_js(c91);
+/*@2916*/ on_durable_objects(c91);
+/*@2917*/ on_turso(c91);
+/*@2918*/ on_d1(c91);
+/*@2919*/ on_sqlite(c91);
+/*@2920*/ on_sqlite3(c91);
 declare const c92: SQLiteTransaction<'async', any, any, any>; // drizzle-orm@0.45.4 SQLiteTransaction (db.transaction, over libSQL)
-/*@628*/ pgQ.run(c92, { id: 1 });
-/*@629*/ myQ.run(c92, { id: 1 });
-/*@630*/ sqQ.run(c92, { id: 1 });
-/*@631*/ { const k: "promise" = kind(sqQ.run(c92, { id: 1 })); void k; }
-/*@632*/ { const k: "promise" = kind(sqQ.bindClient(c92)({ id: 1 })); void k; }
-/*@633*/ void batch(c92, [sqQ.bindParams({ id: 1 })]);
-/*@634*/ sqQ.runSync(c92, { id: 1 });
+/*@2921*/ on_libsql(c92).run(pgQ, { id: 1 });
+/*@2922*/ on_libsql(c92).run(myQ, { id: 1 });
+/*@2923*/ on_libsql(c92).run(sqQ, { id: 1 });
+/*@2924*/ { const k: "promise" = kind(on_libsql(c92).run(sqQ, { id: 1 })); void k; }
+/*@2925*/ { const k: "promise" = kind(on_libsql(c92).try(sqQ, { id: 1 })); void k; }
+/*@2926*/ void on_libsql(c92).batch([sqQ.bindParams({ id: 1 })]);
+/*@2927*/ { const k: "promise" = kind(on_libsql(c92).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@2928*/ for await (const row of on_libsql(c92).stream(pgMany, { id: 1 })) row.name;
+/*@2929*/ on_pg(c92);
+/*@2930*/ on_postgres(c92);
+/*@2931*/ on_neon(c92);
+/*@2932*/ on_pglite(c92);
+/*@2933*/ on_pg_promise(c92);
+/*@2934*/ on_slonik(c92);
+/*@2935*/ on_drizzle(c92);
+/*@2936*/ on_knex(c92);
+/*@2937*/ on_bun_sql(c92);
+/*@2938*/ on_mysql2(c92);
+/*@2939*/ on_mysql2_hyperdrive(c92);
+/*@2940*/ on_mariadb(c92);
+/*@2941*/ on_mariadb_hyperdrive(c92);
+/*@2942*/ on_planetscale(c92);
+/*@2943*/ on_better_sqlite3(c92);
+/*@2944*/ on_node_sqlite(c92);
+/*@2945*/ on_bun_sqlite(c92);
+/*@2946*/ on_sqlite_wasm(c92);
+/*@2947*/ on_sql_js(c92);
+/*@2948*/ on_durable_objects(c92);
+/*@2949*/ on_turso(c92);
+/*@2950*/ on_d1(c92);
+/*@2951*/ on_sqlite(c92);
+/*@2952*/ on_sqlite3(c92);
 declare const c93: NeonDatabase & { $client: neon1.Pool }; // drizzle-orm@0.45.4 (neon-serverless) drizzle(pool)
-/*@635*/ pgQ.run(c93, { id: 1 });
-/*@636*/ myQ.run(c93, { id: 1 });
-/*@637*/ sqQ.run(c93, { id: 1 });
-/*@638*/ { const k: "promise" = kind(pgQ.run(c93, { id: 1 })); void k; }
-/*@639*/ { const k: "promise" = kind(pgQ.bindClient(c93)({ id: 1 })); void k; }
-/*@640*/ void batch(c93, [pgQ.bindParams({ id: 1 })]);
-/*@641*/ pgQ.runSync(c93, { id: 1 });
+/*@2953*/ on_pg(c93).run(pgQ, { id: 1 });
+/*@2954*/ on_pg(c93).run(myQ, { id: 1 });
+/*@2955*/ on_pg(c93).run(sqQ, { id: 1 });
+/*@2956*/ { const k: "promise" = kind(on_pg(c93).run(pgQ, { id: 1 })); void k; }
+/*@2957*/ { const k: "promise" = kind(on_pg(c93).try(pgQ, { id: 1 })); void k; }
+/*@2958*/ void on_pg(c93).batch([pgQ.bindParams({ id: 1 })]);
+/*@2959*/ { const k: "promise" = kind(on_pg(c93).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@2960*/ for await (const row of on_pg(c93).stream(pgMany, { id: 1 })) row.name;
+/*@2961*/ on_postgres(c93);
+/*@2962*/ on_neon(c93);
+/*@2963*/ on_pglite(c93);
+/*@2964*/ on_pg_promise(c93);
+/*@2965*/ on_slonik(c93);
+/*@2966*/ on_drizzle(c93);
+/*@2967*/ on_knex(c93);
+/*@2968*/ on_bun_sql(c93);
+/*@2969*/ on_mysql2(c93);
+/*@2970*/ on_mysql2_hyperdrive(c93);
+/*@2971*/ on_mariadb(c93);
+/*@2972*/ on_mariadb_hyperdrive(c93);
+/*@2973*/ on_planetscale(c93);
+/*@2974*/ on_better_sqlite3(c93);
+/*@2975*/ on_node_sqlite(c93);
+/*@2976*/ on_bun_sqlite(c93);
+/*@2977*/ on_sqlite_wasm(c93);
+/*@2978*/ on_sql_js(c93);
+/*@2979*/ on_durable_objects(c93);
+/*@2980*/ on_libsql(c93);
+/*@2981*/ on_turso(c93);
+/*@2982*/ on_d1(c93);
+/*@2983*/ on_sqlite(c93);
+/*@2984*/ on_sqlite3(c93);
 declare const c94: NeonHttpDatabase & { $client: neon1.NeonQueryFunction<false, false> }; // drizzle-orm@0.45.4 (neon-http) drizzle(neon())
-/*@642*/ pgQ.run(c94, { id: 1 });
-/*@643*/ myQ.run(c94, { id: 1 });
-/*@644*/ sqQ.run(c94, { id: 1 });
-/*@645*/ { const k: "promise" = kind(pgQ.run(c94, { id: 1 })); void k; }
-/*@646*/ { const k: "promise" = kind(pgQ.bindClient(c94)({ id: 1 })); void k; }
-/*@647*/ void batch(c94, [pgQ.bindParams({ id: 1 })]);
-/*@648*/ pgQ.runSync(c94, { id: 1 });
+/*@2985*/ on_neon(c94).run(pgQ, { id: 1 });
+/*@2986*/ on_neon(c94).run(myQ, { id: 1 });
+/*@2987*/ on_neon(c94).run(sqQ, { id: 1 });
+/*@2988*/ { const k: "promise" = kind(on_neon(c94).run(pgQ, { id: 1 })); void k; }
+/*@2989*/ { const k: "promise" = kind(on_neon(c94).try(pgQ, { id: 1 })); void k; }
+/*@2990*/ void on_neon(c94).batch([pgQ.bindParams({ id: 1 })]);
+/*@2991*/ { const k: "promise" = kind(on_neon(c94).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@2992*/ for await (const row of on_neon(c94).stream(pgMany, { id: 1 })) row.name;
+/*@2993*/ on_pg(c94);
+/*@2994*/ on_postgres(c94);
+/*@2995*/ on_pglite(c94);
+/*@2996*/ on_pg_promise(c94);
+/*@2997*/ on_slonik(c94);
+/*@2998*/ on_drizzle(c94);
+/*@2999*/ on_knex(c94);
+/*@3000*/ on_bun_sql(c94);
+/*@3001*/ on_mysql2(c94);
+/*@3002*/ on_mysql2_hyperdrive(c94);
+/*@3003*/ on_mariadb(c94);
+/*@3004*/ on_mariadb_hyperdrive(c94);
+/*@3005*/ on_planetscale(c94);
+/*@3006*/ on_better_sqlite3(c94);
+/*@3007*/ on_node_sqlite(c94);
+/*@3008*/ on_bun_sqlite(c94);
+/*@3009*/ on_sqlite_wasm(c94);
+/*@3010*/ on_sql_js(c94);
+/*@3011*/ on_durable_objects(c94);
+/*@3012*/ on_libsql(c94);
+/*@3013*/ on_turso(c94);
+/*@3014*/ on_d1(c94);
+/*@3015*/ on_sqlite(c94);
+/*@3016*/ on_sqlite3(c94);
 declare const c95: PgliteDatabase & { $client: PGlite05 }; // drizzle-orm@0.45.4 (pglite) drizzle(pglite)
-/*@649*/ pgQ.run(c95, { id: 1 });
-/*@650*/ myQ.run(c95, { id: 1 });
-/*@651*/ sqQ.run(c95, { id: 1 });
-/*@652*/ { const k: "promise" = kind(pgQ.run(c95, { id: 1 })); void k; }
-/*@653*/ { const k: "promise" = kind(pgQ.bindClient(c95)({ id: 1 })); void k; }
-/*@654*/ void batch(c95, [pgQ.bindParams({ id: 1 })]);
-/*@655*/ pgQ.runSync(c95, { id: 1 });
+/*@3017*/ on_pglite(c95).run(pgQ, { id: 1 });
+/*@3018*/ on_pglite(c95).run(myQ, { id: 1 });
+/*@3019*/ on_pglite(c95).run(sqQ, { id: 1 });
+/*@3020*/ { const k: "promise" = kind(on_pglite(c95).run(pgQ, { id: 1 })); void k; }
+/*@3021*/ { const k: "promise" = kind(on_pglite(c95).try(pgQ, { id: 1 })); void k; }
+/*@3022*/ void on_pglite(c95).batch([pgQ.bindParams({ id: 1 })]);
+/*@3023*/ { const k: "promise" = kind(on_pglite(c95).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@3024*/ for await (const row of on_pglite(c95).stream(pgMany, { id: 1 })) row.name;
+/*@3025*/ on_pg(c95);
+/*@3026*/ on_postgres(c95);
+/*@3027*/ on_neon(c95);
+/*@3028*/ on_pg_promise(c95);
+/*@3029*/ on_slonik(c95);
+/*@3030*/ on_drizzle(c95);
+/*@3031*/ on_knex(c95);
+/*@3032*/ on_bun_sql(c95);
+/*@3033*/ on_mysql2(c95);
+/*@3034*/ on_mysql2_hyperdrive(c95);
+/*@3035*/ on_mariadb(c95);
+/*@3036*/ on_mariadb_hyperdrive(c95);
+/*@3037*/ on_planetscale(c95);
+/*@3038*/ on_better_sqlite3(c95);
+/*@3039*/ on_node_sqlite(c95);
+/*@3040*/ on_bun_sqlite(c95);
+/*@3041*/ on_sqlite_wasm(c95);
+/*@3042*/ on_sql_js(c95);
+/*@3043*/ on_durable_objects(c95);
+/*@3044*/ on_libsql(c95);
+/*@3045*/ on_turso(c95);
+/*@3046*/ on_d1(c95);
+/*@3047*/ on_sqlite(c95);
+/*@3048*/ on_sqlite3(c95);
 declare const c96: BunSQLDatabase & { $client: SQL }; // drizzle-orm@0.45.4 (bun-sql) drizzle(sql)
-/*@656*/ pgQ.run(c96, { id: 1 });
-/*@657*/ myQ.run(c96, { id: 1 });
-/*@658*/ sqQ.run(c96, { id: 1 });
-/*@659*/ { const k: "promise" = kind(pgQ.run(c96, { id: 1 })); void k; }
-/*@660*/ { const k: "promise" = kind(pgQ.bindClient(c96)({ id: 1 })); void k; }
-/*@661*/ void batch(c96, [pgQ.bindParams({ id: 1 })]);
-/*@662*/ pgQ.runSync(c96, { id: 1 });
+/*@3049*/ on_bun_sql(c96).run(pgQ, { id: 1 });
+/*@3050*/ on_bun_sql(c96).run(myQ, { id: 1 });
+/*@3051*/ on_bun_sql(c96).run(sqQ, { id: 1 });
+/*@3052*/ { const k: "promise" = kind(on_bun_sql(c96).run(pgQ, { id: 1 })); void k; }
+/*@3053*/ { const k: "promise" = kind(on_bun_sql(c96).try(pgQ, { id: 1 })); void k; }
+/*@3054*/ void on_bun_sql(c96).batch([pgQ.bindParams({ id: 1 })]);
+/*@3055*/ { const k: "promise" = kind(on_bun_sql(c96).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@3056*/ for await (const row of on_bun_sql(c96).stream(pgMany, { id: 1 })) row.name;
+/*@3057*/ on_pg(c96);
+/*@3058*/ on_postgres(c96);
+/*@3059*/ on_neon(c96);
+/*@3060*/ on_pglite(c96);
+/*@3061*/ on_pg_promise(c96);
+/*@3062*/ on_slonik(c96);
+/*@3063*/ on_drizzle(c96);
+/*@3064*/ on_knex(c96);
+/*@3065*/ on_mysql2(c96);
+/*@3066*/ on_mysql2_hyperdrive(c96);
+/*@3067*/ on_mariadb(c96);
+/*@3068*/ on_mariadb_hyperdrive(c96);
+/*@3069*/ on_planetscale(c96);
+/*@3070*/ on_better_sqlite3(c96);
+/*@3071*/ on_node_sqlite(c96);
+/*@3072*/ on_bun_sqlite(c96);
+/*@3073*/ on_sqlite_wasm(c96);
+/*@3074*/ on_sql_js(c96);
+/*@3075*/ on_durable_objects(c96);
+/*@3076*/ on_libsql(c96);
+/*@3077*/ on_turso(c96);
+/*@3078*/ on_d1(c96);
+/*@3079*/ on_sqlite(c96);
+/*@3080*/ on_sqlite3(c96);
 declare const c97: PlanetScaleDatabase & { $client: ps1.Client }; // drizzle-orm@0.45.4 (planetscale-serverless) drizzle(client)
-/*@663*/ pgQ.run(c97, { id: 1 });
-/*@664*/ myQ.run(c97, { id: 1 });
-/*@665*/ sqQ.run(c97, { id: 1 });
-/*@666*/ { const k: "promise" = kind(myQ.run(c97, { id: 1 })); void k; }
-/*@667*/ { const k: "promise" = kind(myQ.bindClient(c97)({ id: 1 })); void k; }
-/*@668*/ void batch(c97, [myQ.bindParams({ id: 1 })]);
-/*@669*/ myQ.runSync(c97, { id: 1 });
+/*@3081*/ on_planetscale(c97).run(pgQ, { id: 1 });
+/*@3082*/ on_planetscale(c97).run(myQ, { id: 1 });
+/*@3083*/ on_planetscale(c97).run(sqQ, { id: 1 });
+/*@3084*/ { const k: "promise" = kind(on_planetscale(c97).run(myQ, { id: 1 })); void k; }
+/*@3085*/ { const k: "promise" = kind(on_planetscale(c97).try(myQ, { id: 1 })); void k; }
+/*@3086*/ void on_planetscale(c97).batch([myQ.bindParams({ id: 1 })]);
+/*@3087*/ { const k: "promise" = kind(on_planetscale(c97).transaction(async (tx) => (await tx.run(myQ, { id: 1 })).name)); void k; }
+/*@3088*/ for await (const row of on_planetscale(c97).stream(pgMany, { id: 1 })) row.name;
+/*@3089*/ on_pg(c97);
+/*@3090*/ on_postgres(c97);
+/*@3091*/ on_neon(c97);
+/*@3092*/ on_pglite(c97);
+/*@3093*/ on_pg_promise(c97);
+/*@3094*/ on_slonik(c97);
+/*@3095*/ on_drizzle(c97);
+/*@3096*/ on_knex(c97);
+/*@3097*/ on_bun_sql(c97);
+/*@3098*/ on_mysql2(c97);
+/*@3099*/ on_mysql2_hyperdrive(c97);
+/*@3100*/ on_mariadb(c97);
+/*@3101*/ on_mariadb_hyperdrive(c97);
+/*@3102*/ on_better_sqlite3(c97);
+/*@3103*/ on_node_sqlite(c97);
+/*@3104*/ on_bun_sqlite(c97);
+/*@3105*/ on_sqlite_wasm(c97);
+/*@3106*/ on_sql_js(c97);
+/*@3107*/ on_durable_objects(c97);
+/*@3108*/ on_libsql(c97);
+/*@3109*/ on_turso(c97);
+/*@3110*/ on_d1(c97);
+/*@3111*/ on_sqlite(c97);
+/*@3112*/ on_sqlite3(c97);
 declare const c98: DrizzleD1Database & { $client: D1Database }; // drizzle-orm@0.45.4 (d1) drizzle(d1)
-/*@670*/ pgQ.run(c98, { id: 1 });
-/*@671*/ myQ.run(c98, { id: 1 });
-/*@672*/ sqQ.run(c98, { id: 1 });
-/*@673*/ { const k: "promise" = kind(sqQ.run(c98, { id: 1 })); void k; }
-/*@674*/ { const k: "promise" = kind(sqQ.bindClient(c98)({ id: 1 })); void k; }
-/*@675*/ void batch(c98, [sqQ.bindParams({ id: 1 })]);
-/*@676*/ sqQ.runSync(c98, { id: 1 });
+/*@3113*/ on_d1(c98).run(pgQ, { id: 1 });
+/*@3114*/ on_d1(c98).run(myQ, { id: 1 });
+/*@3115*/ on_d1(c98).run(sqQ, { id: 1 });
+/*@3116*/ { const k: "promise" = kind(on_d1(c98).run(sqQ, { id: 1 })); void k; }
+/*@3117*/ { const k: "promise" = kind(on_d1(c98).try(sqQ, { id: 1 })); void k; }
+/*@3118*/ void on_d1(c98).batch([sqQ.bindParams({ id: 1 })]);
+/*@3119*/ { const k: "promise" = kind(on_d1(c98).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@3120*/ for await (const row of on_d1(c98).stream(pgMany, { id: 1 })) row.name;
+/*@3121*/ on_pg(c98);
+/*@3122*/ on_postgres(c98);
+/*@3123*/ on_neon(c98);
+/*@3124*/ on_pglite(c98);
+/*@3125*/ on_pg_promise(c98);
+/*@3126*/ on_slonik(c98);
+/*@3127*/ on_drizzle(c98);
+/*@3128*/ on_knex(c98);
+/*@3129*/ on_bun_sql(c98);
+/*@3130*/ on_mysql2(c98);
+/*@3131*/ on_mysql2_hyperdrive(c98);
+/*@3132*/ on_mariadb(c98);
+/*@3133*/ on_mariadb_hyperdrive(c98);
+/*@3134*/ on_planetscale(c98);
+/*@3135*/ on_better_sqlite3(c98);
+/*@3136*/ on_node_sqlite(c98);
+/*@3137*/ on_bun_sqlite(c98);
+/*@3138*/ on_sqlite_wasm(c98);
+/*@3139*/ on_sql_js(c98);
+/*@3140*/ on_durable_objects(c98);
+/*@3141*/ on_libsql(c98);
+/*@3142*/ on_turso(c98);
+/*@3143*/ on_sqlite(c98);
+/*@3144*/ on_sqlite3(c98);
 declare const c99: BunSQLiteDatabase & { $client: BunDatabase }; // drizzle-orm@0.45.4 (bun-sqlite) drizzle(database)
-/*@677*/ pgQ.run(c99, { id: 1 });
-/*@678*/ myQ.run(c99, { id: 1 });
-/*@679*/ sqQ.run(c99, { id: 1 });
-/*@680*/ { const k: "promise" = kind(sqQ.run(c99, { id: 1 })); void k; }
-/*@681*/ { const k: "promise" = kind(sqQ.bindClient(c99)({ id: 1 })); void k; }
-/*@682*/ void batch(c99, [sqQ.bindParams({ id: 1 })]);
-/*@683*/ { const k: "value" = kind(sqQ.runSync(c99, { id: 1 })); void k; }
+/*@3145*/ on_bun_sqlite(c99).run(pgQ, { id: 1 });
+/*@3146*/ on_bun_sqlite(c99).run(myQ, { id: 1 });
+/*@3147*/ on_bun_sqlite(c99).run(sqQ, { id: 1 });
+/*@3148*/ { const k: "value" = kind(on_bun_sqlite(c99).run(sqQ, { id: 1 })); void k; }
+/*@3149*/ { const k: "result" = kind(on_bun_sqlite(c99).try(sqQ, { id: 1 })); void k; }
+/*@3150*/ void on_bun_sqlite(c99).batch([sqQ.bindParams({ id: 1 })]);
+/*@3151*/ { const k: "value" = kind(on_bun_sqlite(c99).transaction((tx) => tx.run(sqQ, { id: 1 }))); void k; }
+/*@3152*/ on_bun_sqlite(c99).transaction(async (tx) => tx.run(sqQ, { id: 1 }));
+/*@3153*/ for await (const row of on_bun_sqlite(c99).stream(pgMany, { id: 1 })) row.name;
+/*@3154*/ on_pg(c99);
+/*@3155*/ on_postgres(c99);
+/*@3156*/ on_neon(c99);
+/*@3157*/ on_pglite(c99);
+/*@3158*/ on_pg_promise(c99);
+/*@3159*/ on_slonik(c99);
+/*@3160*/ on_drizzle(c99);
+/*@3161*/ on_knex(c99);
+/*@3162*/ on_bun_sql(c99);
+/*@3163*/ on_mysql2(c99);
+/*@3164*/ on_mysql2_hyperdrive(c99);
+/*@3165*/ on_mariadb(c99);
+/*@3166*/ on_mariadb_hyperdrive(c99);
+/*@3167*/ on_planetscale(c99);
+/*@3168*/ on_better_sqlite3(c99);
+/*@3169*/ on_node_sqlite(c99);
+/*@3170*/ on_sqlite_wasm(c99);
+/*@3171*/ on_sql_js(c99);
+/*@3172*/ on_durable_objects(c99);
+/*@3173*/ on_libsql(c99);
+/*@3174*/ on_turso(c99);
+/*@3175*/ on_d1(c99);
+/*@3176*/ on_sqlite(c99);
+/*@3177*/ on_sqlite3(c99);
 declare const c100: DrizzleSqliteDODatabase & { $client: DurableObjectStorage }; // drizzle-orm@0.45.4 (durable-sqlite) drizzle(ctx.storage)
-/*@684*/ pgQ.run(c100, { id: 1 });
-/*@685*/ myQ.run(c100, { id: 1 });
-/*@686*/ sqQ.run(c100, { id: 1 });
-/*@687*/ { const k: "promise" = kind(sqQ.run(c100, { id: 1 })); void k; }
-/*@688*/ { const k: "promise" = kind(sqQ.bindClient(c100)({ id: 1 })); void k; }
-/*@689*/ void batch(c100, [sqQ.bindParams({ id: 1 })]);
-/*@690*/ { const k: "value" = kind(sqQ.runSync(c100, { id: 1 })); void k; }
+/*@3178*/ on_durable_objects(c100).run(pgQ, { id: 1 });
+/*@3179*/ on_durable_objects(c100).run(myQ, { id: 1 });
+/*@3180*/ on_durable_objects(c100).run(sqQ, { id: 1 });
+/*@3181*/ { const k: "value" = kind(on_durable_objects(c100).run(sqQ, { id: 1 })); void k; }
+/*@3182*/ { const k: "result" = kind(on_durable_objects(c100).try(sqQ, { id: 1 })); void k; }
+/*@3183*/ void on_durable_objects(c100).batch([sqQ.bindParams({ id: 1 })]);
+/*@3184*/ { const k: "value" = kind(on_durable_objects(c100).transaction((tx) => tx.run(sqQ, { id: 1 }))); void k; }
+/*@3185*/ on_durable_objects(c100).transaction(async (tx) => tx.run(sqQ, { id: 1 }));
+/*@3186*/ for await (const row of on_durable_objects(c100).stream(pgMany, { id: 1 })) row.name;
+/*@3187*/ on_pg(c100);
+/*@3188*/ on_postgres(c100);
+/*@3189*/ on_neon(c100);
+/*@3190*/ on_pglite(c100);
+/*@3191*/ on_pg_promise(c100);
+/*@3192*/ on_slonik(c100);
+/*@3193*/ on_drizzle(c100);
+/*@3194*/ on_knex(c100);
+/*@3195*/ on_bun_sql(c100);
+/*@3196*/ on_mysql2(c100);
+/*@3197*/ on_mysql2_hyperdrive(c100);
+/*@3198*/ on_mariadb(c100);
+/*@3199*/ on_mariadb_hyperdrive(c100);
+/*@3200*/ on_planetscale(c100);
+/*@3201*/ on_better_sqlite3(c100);
+/*@3202*/ on_node_sqlite(c100);
+/*@3203*/ on_bun_sqlite(c100);
+/*@3204*/ on_sqlite_wasm(c100);
+/*@3205*/ on_sql_js(c100);
+/*@3206*/ on_libsql(c100);
+/*@3207*/ on_turso(c100);
+/*@3208*/ on_d1(c100);
+/*@3209*/ on_sqlite(c100);
+/*@3210*/ on_sqlite3(c100);
 declare const c101: DrizzlePool; // drizzle-orm@1.0.0-rc.6 (postgres/client) Pool
-/*@691*/ pgQ.run(c101, { id: 1 });
-/*@692*/ myQ.run(c101, { id: 1 });
-/*@693*/ sqQ.run(c101, { id: 1 });
-/*@694*/ { const k: "promise" = kind(pgQ.run(c101, { id: 1 })); void k; }
-/*@695*/ { const k: "promise" = kind(pgQ.bindClient(c101)({ id: 1 })); void k; }
-/*@696*/ void batch(c101, [pgQ.bindParams({ id: 1 })]);
-/*@697*/ pgQ.runSync(c101, { id: 1 });
+/*@3211*/ on_drizzle(c101).run(pgQ, { id: 1 });
+/*@3212*/ on_drizzle(c101).run(myQ, { id: 1 });
+/*@3213*/ on_drizzle(c101).run(sqQ, { id: 1 });
+/*@3214*/ { const k: "promise" = kind(on_drizzle(c101).run(pgQ, { id: 1 })); void k; }
+/*@3215*/ { const k: "promise" = kind(on_drizzle(c101).try(pgQ, { id: 1 })); void k; }
+/*@3216*/ void on_drizzle(c101).batch([pgQ.bindParams({ id: 1 })]);
+/*@3217*/ { const k: "promise" = kind(on_drizzle(c101).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@3218*/ for await (const row of on_drizzle(c101).stream(pgMany, { id: 1 })) row.name;
+/*@3219*/ on_pg(c101);
+/*@3220*/ on_postgres(c101);
+/*@3221*/ on_neon(c101);
+/*@3222*/ on_pglite(c101);
+/*@3223*/ on_pg_promise(c101);
+/*@3224*/ on_slonik(c101);
+/*@3225*/ on_knex(c101);
+/*@3226*/ on_bun_sql(c101);
+/*@3227*/ on_mysql2(c101);
+/*@3228*/ on_mysql2_hyperdrive(c101);
+/*@3229*/ on_mariadb(c101);
+/*@3230*/ on_mariadb_hyperdrive(c101);
+/*@3231*/ on_planetscale(c101);
+/*@3232*/ on_better_sqlite3(c101);
+/*@3233*/ on_node_sqlite(c101);
+/*@3234*/ on_bun_sqlite(c101);
+/*@3235*/ on_sqlite_wasm(c101);
+/*@3236*/ on_sql_js(c101);
+/*@3237*/ on_durable_objects(c101);
+/*@3238*/ on_libsql(c101);
+/*@3239*/ on_turso(c101);
+/*@3240*/ on_d1(c101);
+/*@3241*/ on_sqlite(c101);
+/*@3242*/ on_sqlite3(c101);
 declare const c102: DrizzleConnection; // drizzle-orm@1.0.0-rc.6 (postgres/client) Connection (connect(), pool.acquire(), a transaction)
-/*@698*/ pgQ.run(c102, { id: 1 });
-/*@699*/ myQ.run(c102, { id: 1 });
-/*@700*/ sqQ.run(c102, { id: 1 });
-/*@701*/ { const k: "promise" = kind(pgQ.run(c102, { id: 1 })); void k; }
-/*@702*/ { const k: "promise" = kind(pgQ.bindClient(c102)({ id: 1 })); void k; }
-/*@703*/ void batch(c102, [pgQ.bindParams({ id: 1 })]);
-/*@704*/ pgQ.runSync(c102, { id: 1 });
+/*@3243*/ on_drizzle(c102).run(pgQ, { id: 1 });
+/*@3244*/ on_drizzle(c102).run(myQ, { id: 1 });
+/*@3245*/ on_drizzle(c102).run(sqQ, { id: 1 });
+/*@3246*/ { const k: "promise" = kind(on_drizzle(c102).run(pgQ, { id: 1 })); void k; }
+/*@3247*/ { const k: "promise" = kind(on_drizzle(c102).try(pgQ, { id: 1 })); void k; }
+/*@3248*/ void on_drizzle(c102).batch([pgQ.bindParams({ id: 1 })]);
+/*@3249*/ { const k: "promise" = kind(on_drizzle(c102).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@3250*/ for await (const row of on_drizzle(c102).stream(pgMany, { id: 1 })) row.name;
+/*@3251*/ on_pg(c102);
+/*@3252*/ on_postgres(c102);
+/*@3253*/ on_neon(c102);
+/*@3254*/ on_pglite(c102);
+/*@3255*/ on_pg_promise(c102);
+/*@3256*/ on_slonik(c102);
+/*@3257*/ on_knex(c102);
+/*@3258*/ on_bun_sql(c102);
+/*@3259*/ on_mysql2(c102);
+/*@3260*/ on_mysql2_hyperdrive(c102);
+/*@3261*/ on_mariadb(c102);
+/*@3262*/ on_mariadb_hyperdrive(c102);
+/*@3263*/ on_planetscale(c102);
+/*@3264*/ on_better_sqlite3(c102);
+/*@3265*/ on_node_sqlite(c102);
+/*@3266*/ on_bun_sqlite(c102);
+/*@3267*/ on_sqlite_wasm(c102);
+/*@3268*/ on_sql_js(c102);
+/*@3269*/ on_durable_objects(c102);
+/*@3270*/ on_libsql(c102);
+/*@3271*/ on_turso(c102);
+/*@3272*/ on_d1(c102);
+/*@3273*/ on_sqlite(c102);
+/*@3274*/ on_sqlite3(c102);
 declare const c103: DrizzlePostgresDatabase<any> & { $client: DrizzlePool }; // drizzle-orm@1.0.0-rc.6 (postgres) drizzle({ client: pool })
-/*@705*/ pgQ.run(c103, { id: 1 });
-/*@706*/ myQ.run(c103, { id: 1 });
-/*@707*/ sqQ.run(c103, { id: 1 });
-/*@708*/ { const k: "promise" = kind(pgQ.run(c103, { id: 1 })); void k; }
-/*@709*/ { const k: "promise" = kind(pgQ.bindClient(c103)({ id: 1 })); void k; }
-/*@710*/ void batch(c103, [pgQ.bindParams({ id: 1 })]);
-/*@711*/ pgQ.runSync(c103, { id: 1 });
+/*@3275*/ on_drizzle(c103).run(pgQ, { id: 1 });
+/*@3276*/ on_drizzle(c103).run(myQ, { id: 1 });
+/*@3277*/ on_drizzle(c103).run(sqQ, { id: 1 });
+/*@3278*/ { const k: "promise" = kind(on_drizzle(c103).run(pgQ, { id: 1 })); void k; }
+/*@3279*/ { const k: "promise" = kind(on_drizzle(c103).try(pgQ, { id: 1 })); void k; }
+/*@3280*/ void on_drizzle(c103).batch([pgQ.bindParams({ id: 1 })]);
+/*@3281*/ { const k: "promise" = kind(on_drizzle(c103).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@3282*/ for await (const row of on_drizzle(c103).stream(pgMany, { id: 1 })) row.name;
+/*@3283*/ on_pg(c103);
+/*@3284*/ on_postgres(c103);
+/*@3285*/ on_neon(c103);
+/*@3286*/ on_pglite(c103);
+/*@3287*/ on_pg_promise(c103);
+/*@3288*/ on_slonik(c103);
+/*@3289*/ on_knex(c103);
+/*@3290*/ on_bun_sql(c103);
+/*@3291*/ on_mysql2(c103);
+/*@3292*/ on_mysql2_hyperdrive(c103);
+/*@3293*/ on_mariadb(c103);
+/*@3294*/ on_mariadb_hyperdrive(c103);
+/*@3295*/ on_planetscale(c103);
+/*@3296*/ on_better_sqlite3(c103);
+/*@3297*/ on_node_sqlite(c103);
+/*@3298*/ on_bun_sqlite(c103);
+/*@3299*/ on_sqlite_wasm(c103);
+/*@3300*/ on_sql_js(c103);
+/*@3301*/ on_durable_objects(c103);
+/*@3302*/ on_libsql(c103);
+/*@3303*/ on_turso(c103);
+/*@3304*/ on_d1(c103);
+/*@3305*/ on_sqlite(c103);
+/*@3306*/ on_sqlite3(c103);
 declare const c104: DrizzlePostgresTransaction<any>; // drizzle-orm@1.0.0-rc.6 (postgres) PostgresTransaction (db.transaction, tx.transaction)
-/*@712*/ pgQ.run(c104, { id: 1 });
-/*@713*/ myQ.run(c104, { id: 1 });
-/*@714*/ sqQ.run(c104, { id: 1 });
-/*@715*/ { const k: "promise" = kind(pgQ.run(c104, { id: 1 })); void k; }
-/*@716*/ { const k: "promise" = kind(pgQ.bindClient(c104)({ id: 1 })); void k; }
-/*@717*/ void batch(c104, [pgQ.bindParams({ id: 1 })]);
-/*@718*/ pgQ.runSync(c104, { id: 1 });
+/*@3307*/ on_drizzle(c104).run(pgQ, { id: 1 });
+/*@3308*/ on_drizzle(c104).run(myQ, { id: 1 });
+/*@3309*/ on_drizzle(c104).run(sqQ, { id: 1 });
+/*@3310*/ { const k: "promise" = kind(on_drizzle(c104).run(pgQ, { id: 1 })); void k; }
+/*@3311*/ { const k: "promise" = kind(on_drizzle(c104).try(pgQ, { id: 1 })); void k; }
+/*@3312*/ void on_drizzle(c104).batch([pgQ.bindParams({ id: 1 })]);
+/*@3313*/ { const k: "promise" = kind(on_drizzle(c104).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@3314*/ for await (const row of on_drizzle(c104).stream(pgMany, { id: 1 })) row.name;
+/*@3315*/ on_pg(c104);
+/*@3316*/ on_postgres(c104);
+/*@3317*/ on_neon(c104);
+/*@3318*/ on_pglite(c104);
+/*@3319*/ on_pg_promise(c104);
+/*@3320*/ on_slonik(c104);
+/*@3321*/ on_knex(c104);
+/*@3322*/ on_bun_sql(c104);
+/*@3323*/ on_mysql2(c104);
+/*@3324*/ on_mysql2_hyperdrive(c104);
+/*@3325*/ on_mariadb(c104);
+/*@3326*/ on_mariadb_hyperdrive(c104);
+/*@3327*/ on_planetscale(c104);
+/*@3328*/ on_better_sqlite3(c104);
+/*@3329*/ on_node_sqlite(c104);
+/*@3330*/ on_bun_sqlite(c104);
+/*@3331*/ on_sqlite_wasm(c104);
+/*@3332*/ on_sql_js(c104);
+/*@3333*/ on_durable_objects(c104);
+/*@3334*/ on_libsql(c104);
+/*@3335*/ on_turso(c104);
+/*@3336*/ on_d1(c104);
+/*@3337*/ on_sqlite(c104);
+/*@3338*/ on_sqlite3(c104);
 declare const c105: PostgresAuroraTransaction<any>; // drizzle-orm@1.0.0-rc.6 (postgres/aurora) PostgresAuroraTransaction (db.transaction)
-/*@719*/ pgQ.run(c105, { id: 1 });
-/*@720*/ myQ.run(c105, { id: 1 });
-/*@721*/ sqQ.run(c105, { id: 1 });
-/*@722*/ { const k: "promise" = kind(pgQ.run(c105, { id: 1 })); void k; }
-/*@723*/ { const k: "promise" = kind(pgQ.bindClient(c105)({ id: 1 })); void k; }
-/*@724*/ void batch(c105, [pgQ.bindParams({ id: 1 })]);
-/*@725*/ pgQ.runSync(c105, { id: 1 });
+/*@3339*/ on_drizzle(c105).run(pgQ, { id: 1 });
+/*@3340*/ on_drizzle(c105).run(myQ, { id: 1 });
+/*@3341*/ on_drizzle(c105).run(sqQ, { id: 1 });
+/*@3342*/ { const k: "promise" = kind(on_drizzle(c105).run(pgQ, { id: 1 })); void k; }
+/*@3343*/ { const k: "promise" = kind(on_drizzle(c105).try(pgQ, { id: 1 })); void k; }
+/*@3344*/ void on_drizzle(c105).batch([pgQ.bindParams({ id: 1 })]);
+/*@3345*/ { const k: "promise" = kind(on_drizzle(c105).transaction(async (tx) => (await tx.run(pgQ, { id: 1 })).name)); void k; }
+/*@3346*/ for await (const row of on_drizzle(c105).stream(pgMany, { id: 1 })) row.name;
+/*@3347*/ on_pg(c105);
+/*@3348*/ on_postgres(c105);
+/*@3349*/ on_neon(c105);
+/*@3350*/ on_pglite(c105);
+/*@3351*/ on_pg_promise(c105);
+/*@3352*/ on_slonik(c105);
+/*@3353*/ on_knex(c105);
+/*@3354*/ on_bun_sql(c105);
+/*@3355*/ on_mysql2(c105);
+/*@3356*/ on_mysql2_hyperdrive(c105);
+/*@3357*/ on_mariadb(c105);
+/*@3358*/ on_mariadb_hyperdrive(c105);
+/*@3359*/ on_planetscale(c105);
+/*@3360*/ on_better_sqlite3(c105);
+/*@3361*/ on_node_sqlite(c105);
+/*@3362*/ on_bun_sqlite(c105);
+/*@3363*/ on_sqlite_wasm(c105);
+/*@3364*/ on_sql_js(c105);
+/*@3365*/ on_durable_objects(c105);
+/*@3366*/ on_libsql(c105);
+/*@3367*/ on_turso(c105);
+/*@3368*/ on_d1(c105);
+/*@3369*/ on_sqlite(c105);
+/*@3370*/ on_sqlite3(c105);
 declare const c106: ls017.Client; // @libsql/client@0.17.4 Client
-/*@726*/ pgQ.run(c106, { id: 1 });
-/*@727*/ myQ.run(c106, { id: 1 });
-/*@728*/ sqQ.run(c106, { id: 1 });
-/*@729*/ { const k: "promise" = kind(sqQ.run(c106, { id: 1 })); void k; }
-/*@730*/ { const k: "promise" = kind(sqQ.bindClient(c106)({ id: 1 })); void k; }
-/*@731*/ void batch(c106, [sqQ.bindParams({ id: 1 })]);
-/*@732*/ sqQ.runSync(c106, { id: 1 });
+/*@3371*/ on_libsql(c106).run(pgQ, { id: 1 });
+/*@3372*/ on_libsql(c106).run(myQ, { id: 1 });
+/*@3373*/ on_libsql(c106).run(sqQ, { id: 1 });
+/*@3374*/ { const k: "promise" = kind(on_libsql(c106).run(sqQ, { id: 1 })); void k; }
+/*@3375*/ { const k: "promise" = kind(on_libsql(c106).try(sqQ, { id: 1 })); void k; }
+/*@3376*/ void on_libsql(c106).batch([sqQ.bindParams({ id: 1 })]);
+/*@3377*/ { const k: "promise" = kind(on_libsql(c106).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@3378*/ for await (const row of on_libsql(c106).stream(pgMany, { id: 1 })) row.name;
+/*@3379*/ on_pg(c106);
+/*@3380*/ on_postgres(c106);
+/*@3381*/ on_neon(c106);
+/*@3382*/ on_pglite(c106);
+/*@3383*/ on_pg_promise(c106);
+/*@3384*/ on_slonik(c106);
+/*@3385*/ on_drizzle(c106);
+/*@3386*/ on_knex(c106);
+/*@3387*/ on_bun_sql(c106);
+/*@3388*/ on_mysql2(c106);
+/*@3389*/ on_mysql2_hyperdrive(c106);
+/*@3390*/ on_mariadb(c106);
+/*@3391*/ on_mariadb_hyperdrive(c106);
+/*@3392*/ on_planetscale(c106);
+/*@3393*/ on_better_sqlite3(c106);
+/*@3394*/ on_node_sqlite(c106);
+/*@3395*/ on_bun_sqlite(c106);
+/*@3396*/ on_sqlite_wasm(c106);
+/*@3397*/ on_sql_js(c106);
+/*@3398*/ on_durable_objects(c106);
+/*@3399*/ on_turso(c106);
+/*@3400*/ on_d1(c106);
+/*@3401*/ on_sqlite(c106);
+/*@3402*/ on_sqlite3(c106);
 declare const c107: ls017.Transaction; // @libsql/client@0.17.4 Transaction
-/*@733*/ pgQ.run(c107, { id: 1 });
-/*@734*/ myQ.run(c107, { id: 1 });
-/*@735*/ sqQ.run(c107, { id: 1 });
-/*@736*/ { const k: "promise" = kind(sqQ.run(c107, { id: 1 })); void k; }
-/*@737*/ { const k: "promise" = kind(sqQ.bindClient(c107)({ id: 1 })); void k; }
-/*@738*/ void batch(c107, [sqQ.bindParams({ id: 1 })]);
-/*@739*/ sqQ.runSync(c107, { id: 1 });
+/*@3403*/ on_libsql(c107).run(pgQ, { id: 1 });
+/*@3404*/ on_libsql(c107).run(myQ, { id: 1 });
+/*@3405*/ on_libsql(c107).run(sqQ, { id: 1 });
+/*@3406*/ { const k: "promise" = kind(on_libsql(c107).run(sqQ, { id: 1 })); void k; }
+/*@3407*/ { const k: "promise" = kind(on_libsql(c107).try(sqQ, { id: 1 })); void k; }
+/*@3408*/ void on_libsql(c107).batch([sqQ.bindParams({ id: 1 })]);
+/*@3409*/ { const k: "promise" = kind(on_libsql(c107).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@3410*/ for await (const row of on_libsql(c107).stream(pgMany, { id: 1 })) row.name;
+/*@3411*/ on_pg(c107);
+/*@3412*/ on_postgres(c107);
+/*@3413*/ on_neon(c107);
+/*@3414*/ on_pglite(c107);
+/*@3415*/ on_pg_promise(c107);
+/*@3416*/ on_slonik(c107);
+/*@3417*/ on_drizzle(c107);
+/*@3418*/ on_knex(c107);
+/*@3419*/ on_bun_sql(c107);
+/*@3420*/ on_mysql2(c107);
+/*@3421*/ on_mysql2_hyperdrive(c107);
+/*@3422*/ on_mariadb(c107);
+/*@3423*/ on_mariadb_hyperdrive(c107);
+/*@3424*/ on_planetscale(c107);
+/*@3425*/ on_better_sqlite3(c107);
+/*@3426*/ on_node_sqlite(c107);
+/*@3427*/ on_bun_sqlite(c107);
+/*@3428*/ on_sqlite_wasm(c107);
+/*@3429*/ on_sql_js(c107);
+/*@3430*/ on_durable_objects(c107);
+/*@3431*/ on_turso(c107);
+/*@3432*/ on_d1(c107);
+/*@3433*/ on_sqlite(c107);
+/*@3434*/ on_sqlite3(c107);
 declare const c108: ls018.Client; // @libsql/client@0.18.0 Client
-/*@740*/ pgQ.run(c108, { id: 1 });
-/*@741*/ myQ.run(c108, { id: 1 });
-/*@742*/ sqQ.run(c108, { id: 1 });
-/*@743*/ { const k: "promise" = kind(sqQ.run(c108, { id: 1 })); void k; }
-/*@744*/ { const k: "promise" = kind(sqQ.bindClient(c108)({ id: 1 })); void k; }
-/*@745*/ void batch(c108, [sqQ.bindParams({ id: 1 })]);
-/*@746*/ sqQ.runSync(c108, { id: 1 });
+/*@3435*/ on_libsql(c108).run(pgQ, { id: 1 });
+/*@3436*/ on_libsql(c108).run(myQ, { id: 1 });
+/*@3437*/ on_libsql(c108).run(sqQ, { id: 1 });
+/*@3438*/ { const k: "promise" = kind(on_libsql(c108).run(sqQ, { id: 1 })); void k; }
+/*@3439*/ { const k: "promise" = kind(on_libsql(c108).try(sqQ, { id: 1 })); void k; }
+/*@3440*/ void on_libsql(c108).batch([sqQ.bindParams({ id: 1 })]);
+/*@3441*/ { const k: "promise" = kind(on_libsql(c108).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@3442*/ for await (const row of on_libsql(c108).stream(pgMany, { id: 1 })) row.name;
+/*@3443*/ on_pg(c108);
+/*@3444*/ on_postgres(c108);
+/*@3445*/ on_neon(c108);
+/*@3446*/ on_pglite(c108);
+/*@3447*/ on_pg_promise(c108);
+/*@3448*/ on_slonik(c108);
+/*@3449*/ on_drizzle(c108);
+/*@3450*/ on_knex(c108);
+/*@3451*/ on_bun_sql(c108);
+/*@3452*/ on_mysql2(c108);
+/*@3453*/ on_mysql2_hyperdrive(c108);
+/*@3454*/ on_mariadb(c108);
+/*@3455*/ on_mariadb_hyperdrive(c108);
+/*@3456*/ on_planetscale(c108);
+/*@3457*/ on_better_sqlite3(c108);
+/*@3458*/ on_node_sqlite(c108);
+/*@3459*/ on_bun_sqlite(c108);
+/*@3460*/ on_sqlite_wasm(c108);
+/*@3461*/ on_sql_js(c108);
+/*@3462*/ on_durable_objects(c108);
+/*@3463*/ on_turso(c108);
+/*@3464*/ on_d1(c108);
+/*@3465*/ on_sqlite(c108);
+/*@3466*/ on_sqlite3(c108);
 declare const c109: ls018.Transaction; // @libsql/client@0.18.0 Transaction
-/*@747*/ pgQ.run(c109, { id: 1 });
-/*@748*/ myQ.run(c109, { id: 1 });
-/*@749*/ sqQ.run(c109, { id: 1 });
-/*@750*/ { const k: "promise" = kind(sqQ.run(c109, { id: 1 })); void k; }
-/*@751*/ { const k: "promise" = kind(sqQ.bindClient(c109)({ id: 1 })); void k; }
-/*@752*/ void batch(c109, [sqQ.bindParams({ id: 1 })]);
-/*@753*/ sqQ.runSync(c109, { id: 1 });
+/*@3467*/ on_libsql(c109).run(pgQ, { id: 1 });
+/*@3468*/ on_libsql(c109).run(myQ, { id: 1 });
+/*@3469*/ on_libsql(c109).run(sqQ, { id: 1 });
+/*@3470*/ { const k: "promise" = kind(on_libsql(c109).run(sqQ, { id: 1 })); void k; }
+/*@3471*/ { const k: "promise" = kind(on_libsql(c109).try(sqQ, { id: 1 })); void k; }
+/*@3472*/ void on_libsql(c109).batch([sqQ.bindParams({ id: 1 })]);
+/*@3473*/ { const k: "promise" = kind(on_libsql(c109).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@3474*/ for await (const row of on_libsql(c109).stream(pgMany, { id: 1 })) row.name;
+/*@3475*/ on_pg(c109);
+/*@3476*/ on_postgres(c109);
+/*@3477*/ on_neon(c109);
+/*@3478*/ on_pglite(c109);
+/*@3479*/ on_pg_promise(c109);
+/*@3480*/ on_slonik(c109);
+/*@3481*/ on_drizzle(c109);
+/*@3482*/ on_knex(c109);
+/*@3483*/ on_bun_sql(c109);
+/*@3484*/ on_mysql2(c109);
+/*@3485*/ on_mysql2_hyperdrive(c109);
+/*@3486*/ on_mariadb(c109);
+/*@3487*/ on_mariadb_hyperdrive(c109);
+/*@3488*/ on_planetscale(c109);
+/*@3489*/ on_better_sqlite3(c109);
+/*@3490*/ on_node_sqlite(c109);
+/*@3491*/ on_bun_sqlite(c109);
+/*@3492*/ on_sqlite_wasm(c109);
+/*@3493*/ on_sql_js(c109);
+/*@3494*/ on_durable_objects(c109);
+/*@3495*/ on_turso(c109);
+/*@3496*/ on_d1(c109);
+/*@3497*/ on_sqlite(c109);
+/*@3498*/ on_sqlite3(c109);
 declare const c110: ls015.Client; // @libsql/client@0.15.15 Client
-/*@754*/ pgQ.run(c110, { id: 1 });
-/*@755*/ myQ.run(c110, { id: 1 });
-/*@756*/ sqQ.run(c110, { id: 1 });
-/*@757*/ { const k: "promise" = kind(sqQ.run(c110, { id: 1 })); void k; }
-/*@758*/ { const k: "promise" = kind(sqQ.bindClient(c110)({ id: 1 })); void k; }
-/*@759*/ void batch(c110, [sqQ.bindParams({ id: 1 })]);
-/*@760*/ sqQ.runSync(c110, { id: 1 });
+/*@3499*/ on_libsql(c110).run(pgQ, { id: 1 });
+/*@3500*/ on_libsql(c110).run(myQ, { id: 1 });
+/*@3501*/ on_libsql(c110).run(sqQ, { id: 1 });
+/*@3502*/ { const k: "promise" = kind(on_libsql(c110).run(sqQ, { id: 1 })); void k; }
+/*@3503*/ { const k: "promise" = kind(on_libsql(c110).try(sqQ, { id: 1 })); void k; }
+/*@3504*/ void on_libsql(c110).batch([sqQ.bindParams({ id: 1 })]);
+/*@3505*/ { const k: "promise" = kind(on_libsql(c110).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@3506*/ for await (const row of on_libsql(c110).stream(pgMany, { id: 1 })) row.name;
+/*@3507*/ on_pg(c110);
+/*@3508*/ on_postgres(c110);
+/*@3509*/ on_neon(c110);
+/*@3510*/ on_pglite(c110);
+/*@3511*/ on_pg_promise(c110);
+/*@3512*/ on_slonik(c110);
+/*@3513*/ on_drizzle(c110);
+/*@3514*/ on_knex(c110);
+/*@3515*/ on_bun_sql(c110);
+/*@3516*/ on_mysql2(c110);
+/*@3517*/ on_mysql2_hyperdrive(c110);
+/*@3518*/ on_mariadb(c110);
+/*@3519*/ on_mariadb_hyperdrive(c110);
+/*@3520*/ on_planetscale(c110);
+/*@3521*/ on_better_sqlite3(c110);
+/*@3522*/ on_node_sqlite(c110);
+/*@3523*/ on_bun_sqlite(c110);
+/*@3524*/ on_sqlite_wasm(c110);
+/*@3525*/ on_sql_js(c110);
+/*@3526*/ on_durable_objects(c110);
+/*@3527*/ on_turso(c110);
+/*@3528*/ on_d1(c110);
+/*@3529*/ on_sqlite(c110);
+/*@3530*/ on_sqlite3(c110);
 declare const c111: ls015.Transaction; // @libsql/client@0.15.15 Transaction
-/*@761*/ pgQ.run(c111, { id: 1 });
-/*@762*/ myQ.run(c111, { id: 1 });
-/*@763*/ sqQ.run(c111, { id: 1 });
-/*@764*/ { const k: "promise" = kind(sqQ.run(c111, { id: 1 })); void k; }
-/*@765*/ { const k: "promise" = kind(sqQ.bindClient(c111)({ id: 1 })); void k; }
-/*@766*/ void batch(c111, [sqQ.bindParams({ id: 1 })]);
-/*@767*/ sqQ.runSync(c111, { id: 1 });
+/*@3531*/ on_libsql(c111).run(pgQ, { id: 1 });
+/*@3532*/ on_libsql(c111).run(myQ, { id: 1 });
+/*@3533*/ on_libsql(c111).run(sqQ, { id: 1 });
+/*@3534*/ { const k: "promise" = kind(on_libsql(c111).run(sqQ, { id: 1 })); void k; }
+/*@3535*/ { const k: "promise" = kind(on_libsql(c111).try(sqQ, { id: 1 })); void k; }
+/*@3536*/ void on_libsql(c111).batch([sqQ.bindParams({ id: 1 })]);
+/*@3537*/ { const k: "promise" = kind(on_libsql(c111).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@3538*/ for await (const row of on_libsql(c111).stream(pgMany, { id: 1 })) row.name;
+/*@3539*/ on_pg(c111);
+/*@3540*/ on_postgres(c111);
+/*@3541*/ on_neon(c111);
+/*@3542*/ on_pglite(c111);
+/*@3543*/ on_pg_promise(c111);
+/*@3544*/ on_slonik(c111);
+/*@3545*/ on_drizzle(c111);
+/*@3546*/ on_knex(c111);
+/*@3547*/ on_bun_sql(c111);
+/*@3548*/ on_mysql2(c111);
+/*@3549*/ on_mysql2_hyperdrive(c111);
+/*@3550*/ on_mariadb(c111);
+/*@3551*/ on_mariadb_hyperdrive(c111);
+/*@3552*/ on_planetscale(c111);
+/*@3553*/ on_better_sqlite3(c111);
+/*@3554*/ on_node_sqlite(c111);
+/*@3555*/ on_bun_sqlite(c111);
+/*@3556*/ on_sqlite_wasm(c111);
+/*@3557*/ on_sql_js(c111);
+/*@3558*/ on_durable_objects(c111);
+/*@3559*/ on_turso(c111);
+/*@3560*/ on_d1(c111);
+/*@3561*/ on_sqlite(c111);
+/*@3562*/ on_sqlite3(c111);
 declare const c112: ls014.Client; // @libsql/client@0.14.0 Client
-/*@768*/ pgQ.run(c112, { id: 1 });
-/*@769*/ myQ.run(c112, { id: 1 });
-/*@770*/ sqQ.run(c112, { id: 1 });
-/*@771*/ { const k: "promise" = kind(sqQ.run(c112, { id: 1 })); void k; }
-/*@772*/ { const k: "promise" = kind(sqQ.bindClient(c112)({ id: 1 })); void k; }
-/*@773*/ void batch(c112, [sqQ.bindParams({ id: 1 })]);
-/*@774*/ sqQ.runSync(c112, { id: 1 });
+/*@3563*/ on_libsql(c112).run(pgQ, { id: 1 });
+/*@3564*/ on_libsql(c112).run(myQ, { id: 1 });
+/*@3565*/ on_libsql(c112).run(sqQ, { id: 1 });
+/*@3566*/ { const k: "promise" = kind(on_libsql(c112).run(sqQ, { id: 1 })); void k; }
+/*@3567*/ { const k: "promise" = kind(on_libsql(c112).try(sqQ, { id: 1 })); void k; }
+/*@3568*/ void on_libsql(c112).batch([sqQ.bindParams({ id: 1 })]);
+/*@3569*/ { const k: "promise" = kind(on_libsql(c112).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@3570*/ for await (const row of on_libsql(c112).stream(pgMany, { id: 1 })) row.name;
+/*@3571*/ on_pg(c112);
+/*@3572*/ on_postgres(c112);
+/*@3573*/ on_neon(c112);
+/*@3574*/ on_pglite(c112);
+/*@3575*/ on_pg_promise(c112);
+/*@3576*/ on_slonik(c112);
+/*@3577*/ on_drizzle(c112);
+/*@3578*/ on_knex(c112);
+/*@3579*/ on_bun_sql(c112);
+/*@3580*/ on_mysql2(c112);
+/*@3581*/ on_mysql2_hyperdrive(c112);
+/*@3582*/ on_mariadb(c112);
+/*@3583*/ on_mariadb_hyperdrive(c112);
+/*@3584*/ on_planetscale(c112);
+/*@3585*/ on_better_sqlite3(c112);
+/*@3586*/ on_node_sqlite(c112);
+/*@3587*/ on_bun_sqlite(c112);
+/*@3588*/ on_sqlite_wasm(c112);
+/*@3589*/ on_sql_js(c112);
+/*@3590*/ on_durable_objects(c112);
+/*@3591*/ on_turso(c112);
+/*@3592*/ on_d1(c112);
+/*@3593*/ on_sqlite(c112);
+/*@3594*/ on_sqlite3(c112);
 declare const c113: ls014.Transaction; // @libsql/client@0.14.0 Transaction
-/*@775*/ pgQ.run(c113, { id: 1 });
-/*@776*/ myQ.run(c113, { id: 1 });
-/*@777*/ sqQ.run(c113, { id: 1 });
-/*@778*/ { const k: "promise" = kind(sqQ.run(c113, { id: 1 })); void k; }
-/*@779*/ { const k: "promise" = kind(sqQ.bindClient(c113)({ id: 1 })); void k; }
-/*@780*/ void batch(c113, [sqQ.bindParams({ id: 1 })]);
-/*@781*/ sqQ.runSync(c113, { id: 1 });
+/*@3595*/ on_libsql(c113).run(pgQ, { id: 1 });
+/*@3596*/ on_libsql(c113).run(myQ, { id: 1 });
+/*@3597*/ on_libsql(c113).run(sqQ, { id: 1 });
+/*@3598*/ { const k: "promise" = kind(on_libsql(c113).run(sqQ, { id: 1 })); void k; }
+/*@3599*/ { const k: "promise" = kind(on_libsql(c113).try(sqQ, { id: 1 })); void k; }
+/*@3600*/ void on_libsql(c113).batch([sqQ.bindParams({ id: 1 })]);
+/*@3601*/ { const k: "promise" = kind(on_libsql(c113).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@3602*/ for await (const row of on_libsql(c113).stream(pgMany, { id: 1 })) row.name;
+/*@3603*/ on_pg(c113);
+/*@3604*/ on_postgres(c113);
+/*@3605*/ on_neon(c113);
+/*@3606*/ on_pglite(c113);
+/*@3607*/ on_pg_promise(c113);
+/*@3608*/ on_slonik(c113);
+/*@3609*/ on_drizzle(c113);
+/*@3610*/ on_knex(c113);
+/*@3611*/ on_bun_sql(c113);
+/*@3612*/ on_mysql2(c113);
+/*@3613*/ on_mysql2_hyperdrive(c113);
+/*@3614*/ on_mariadb(c113);
+/*@3615*/ on_mariadb_hyperdrive(c113);
+/*@3616*/ on_planetscale(c113);
+/*@3617*/ on_better_sqlite3(c113);
+/*@3618*/ on_node_sqlite(c113);
+/*@3619*/ on_bun_sqlite(c113);
+/*@3620*/ on_sqlite_wasm(c113);
+/*@3621*/ on_sql_js(c113);
+/*@3622*/ on_durable_objects(c113);
+/*@3623*/ on_turso(c113);
+/*@3624*/ on_d1(c113);
+/*@3625*/ on_sqlite(c113);
+/*@3626*/ on_sqlite3(c113);
 declare const c114: tu08.Database; // @tursodatabase/database@0.8.3 Database (connect())
-/*@782*/ pgQ.run(c114, { id: 1 });
-/*@783*/ myQ.run(c114, { id: 1 });
-/*@784*/ sqQ.run(c114, { id: 1 });
-/*@785*/ { const k: "promise" = kind(sqQ.run(c114, { id: 1 })); void k; }
-/*@786*/ { const k: "promise" = kind(sqQ.bindClient(c114)({ id: 1 })); void k; }
-/*@787*/ void batch(c114, [sqQ.bindParams({ id: 1 })]);
-/*@788*/ sqQ.runSync(c114, { id: 1 });
+/*@3627*/ on_turso(c114).run(pgQ, { id: 1 });
+/*@3628*/ on_turso(c114).run(myQ, { id: 1 });
+/*@3629*/ on_turso(c114).run(sqQ, { id: 1 });
+/*@3630*/ { const k: "promise" = kind(on_turso(c114).run(sqQ, { id: 1 })); void k; }
+/*@3631*/ { const k: "promise" = kind(on_turso(c114).try(sqQ, { id: 1 })); void k; }
+/*@3632*/ void on_turso(c114).batch([sqQ.bindParams({ id: 1 })]);
+/*@3633*/ { const k: "promise" = kind(on_turso(c114).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@3634*/ for await (const row of on_turso(c114).stream(pgMany, { id: 1 })) row.name;
+/*@3635*/ on_pg(c114);
+/*@3636*/ on_postgres(c114);
+/*@3637*/ on_neon(c114);
+/*@3638*/ on_pglite(c114);
+/*@3639*/ on_pg_promise(c114);
+/*@3640*/ on_slonik(c114);
+/*@3641*/ on_drizzle(c114);
+/*@3642*/ on_knex(c114);
+/*@3643*/ on_bun_sql(c114);
+/*@3644*/ on_mysql2(c114);
+/*@3645*/ on_mysql2_hyperdrive(c114);
+/*@3646*/ on_mariadb(c114);
+/*@3647*/ on_mariadb_hyperdrive(c114);
+/*@3648*/ on_planetscale(c114);
+/*@3649*/ on_better_sqlite3(c114);
+/*@3650*/ on_node_sqlite(c114);
+/*@3651*/ on_bun_sqlite(c114);
+/*@3652*/ on_sqlite_wasm(c114);
+/*@3653*/ on_sql_js(c114);
+/*@3654*/ on_durable_objects(c114);
+/*@3655*/ on_libsql(c114);
+/*@3656*/ on_d1(c114);
+/*@3657*/ on_sqlite(c114);
+/*@3658*/ on_sqlite3(c114);
 declare const c115: tu08.Transaction; // @tursodatabase/database@0.8.3 Transaction (transactionAsync())
-/*@789*/ pgQ.run(c115, { id: 1 });
-/*@790*/ myQ.run(c115, { id: 1 });
-/*@791*/ sqQ.run(c115, { id: 1 });
-/*@792*/ { const k: "promise" = kind(sqQ.run(c115, { id: 1 })); void k; }
-/*@793*/ { const k: "promise" = kind(sqQ.bindClient(c115)({ id: 1 })); void k; }
-/*@794*/ void batch(c115, [sqQ.bindParams({ id: 1 })]);
-/*@795*/ sqQ.runSync(c115, { id: 1 });
+/*@3659*/ on_turso(c115).run(pgQ, { id: 1 });
+/*@3660*/ on_turso(c115).run(myQ, { id: 1 });
+/*@3661*/ on_turso(c115).run(sqQ, { id: 1 });
+/*@3662*/ { const k: "promise" = kind(on_turso(c115).run(sqQ, { id: 1 })); void k; }
+/*@3663*/ { const k: "promise" = kind(on_turso(c115).try(sqQ, { id: 1 })); void k; }
+/*@3664*/ void on_turso(c115).batch([sqQ.bindParams({ id: 1 })]);
+/*@3665*/ { const k: "promise" = kind(on_turso(c115).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@3666*/ for await (const row of on_turso(c115).stream(pgMany, { id: 1 })) row.name;
+/*@3667*/ on_pg(c115);
+/*@3668*/ on_postgres(c115);
+/*@3669*/ on_neon(c115);
+/*@3670*/ on_pglite(c115);
+/*@3671*/ on_pg_promise(c115);
+/*@3672*/ on_slonik(c115);
+/*@3673*/ on_drizzle(c115);
+/*@3674*/ on_knex(c115);
+/*@3675*/ on_bun_sql(c115);
+/*@3676*/ on_mysql2(c115);
+/*@3677*/ on_mysql2_hyperdrive(c115);
+/*@3678*/ on_mariadb(c115);
+/*@3679*/ on_mariadb_hyperdrive(c115);
+/*@3680*/ on_planetscale(c115);
+/*@3681*/ on_better_sqlite3(c115);
+/*@3682*/ on_node_sqlite(c115);
+/*@3683*/ on_bun_sqlite(c115);
+/*@3684*/ on_sqlite_wasm(c115);
+/*@3685*/ on_sql_js(c115);
+/*@3686*/ on_durable_objects(c115);
+/*@3687*/ on_libsql(c115);
+/*@3688*/ on_d1(c115);
+/*@3689*/ on_sqlite(c115);
+/*@3690*/ on_sqlite3(c115);
 declare const c116: tu08c.Database; // @tursodatabase/database@0.8.3 compat Database
-/*@796*/ pgQ.run(c116, { id: 1 });
-/*@797*/ myQ.run(c116, { id: 1 });
-/*@798*/ sqQ.run(c116, { id: 1 });
-/*@799*/ { const k: "promise" = kind(sqQ.run(c116, { id: 1 })); void k; }
-/*@800*/ { const k: "promise" = kind(sqQ.bindClient(c116)({ id: 1 })); void k; }
-/*@801*/ void batch(c116, [sqQ.bindParams({ id: 1 })]);
-/*@802*/ { const k: "value" = kind(sqQ.runSync(c116, { id: 1 })); void k; }
+/*@3691*/ on_better_sqlite3(c116).run(pgQ, { id: 1 });
+/*@3692*/ on_better_sqlite3(c116).run(myQ, { id: 1 });
+/*@3693*/ on_better_sqlite3(c116).run(sqQ, { id: 1 });
+/*@3694*/ { const k: "value" = kind(on_better_sqlite3(c116).run(sqQ, { id: 1 })); void k; }
+/*@3695*/ { const k: "result" = kind(on_better_sqlite3(c116).try(sqQ, { id: 1 })); void k; }
+/*@3696*/ void on_better_sqlite3(c116).batch([sqQ.bindParams({ id: 1 })]);
+/*@3697*/ { const k: "value" = kind(on_better_sqlite3(c116).transaction((tx) => tx.run(sqQ, { id: 1 }))); void k; }
+/*@3698*/ on_better_sqlite3(c116).transaction(async (tx) => tx.run(sqQ, { id: 1 }));
+/*@3699*/ for await (const row of on_better_sqlite3(c116).stream(pgMany, { id: 1 })) row.name;
+/*@3700*/ on_pg(c116);
+/*@3701*/ on_postgres(c116);
+/*@3702*/ on_neon(c116);
+/*@3703*/ on_pglite(c116);
+/*@3704*/ on_pg_promise(c116);
+/*@3705*/ on_slonik(c116);
+/*@3706*/ on_drizzle(c116);
+/*@3707*/ on_knex(c116);
+/*@3708*/ on_bun_sql(c116);
+/*@3709*/ on_mysql2(c116);
+/*@3710*/ on_mysql2_hyperdrive(c116);
+/*@3711*/ on_mariadb(c116);
+/*@3712*/ on_mariadb_hyperdrive(c116);
+/*@3713*/ on_planetscale(c116);
+/*@3714*/ on_node_sqlite(c116);
+/*@3715*/ on_bun_sqlite(c116);
+/*@3716*/ on_sqlite_wasm(c116);
+/*@3717*/ on_sql_js(c116);
+/*@3718*/ on_durable_objects(c116);
+/*@3719*/ on_libsql(c116);
+/*@3720*/ on_turso(c116);
+/*@3721*/ on_d1(c116);
+/*@3722*/ on_sqlite(c116);
+/*@3723*/ on_sqlite3(c116);
 declare const c117: tu07.Database; // @tursodatabase/database@0.7.2 Database (connect())
-/*@803*/ pgQ.run(c117, { id: 1 });
-/*@804*/ myQ.run(c117, { id: 1 });
-/*@805*/ sqQ.run(c117, { id: 1 });
-/*@806*/ { const k: "promise" = kind(sqQ.run(c117, { id: 1 })); void k; }
-/*@807*/ { const k: "promise" = kind(sqQ.bindClient(c117)({ id: 1 })); void k; }
-/*@808*/ void batch(c117, [sqQ.bindParams({ id: 1 })]);
-/*@809*/ sqQ.runSync(c117, { id: 1 });
+/*@3724*/ on_turso(c117).run(pgQ, { id: 1 });
+/*@3725*/ on_turso(c117).run(myQ, { id: 1 });
+/*@3726*/ on_turso(c117).run(sqQ, { id: 1 });
+/*@3727*/ { const k: "promise" = kind(on_turso(c117).run(sqQ, { id: 1 })); void k; }
+/*@3728*/ { const k: "promise" = kind(on_turso(c117).try(sqQ, { id: 1 })); void k; }
+/*@3729*/ void on_turso(c117).batch([sqQ.bindParams({ id: 1 })]);
+/*@3730*/ { const k: "promise" = kind(on_turso(c117).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@3731*/ for await (const row of on_turso(c117).stream(pgMany, { id: 1 })) row.name;
+/*@3732*/ on_pg(c117);
+/*@3733*/ on_postgres(c117);
+/*@3734*/ on_neon(c117);
+/*@3735*/ on_pglite(c117);
+/*@3736*/ on_pg_promise(c117);
+/*@3737*/ on_slonik(c117);
+/*@3738*/ on_drizzle(c117);
+/*@3739*/ on_knex(c117);
+/*@3740*/ on_bun_sql(c117);
+/*@3741*/ on_mysql2(c117);
+/*@3742*/ on_mysql2_hyperdrive(c117);
+/*@3743*/ on_mariadb(c117);
+/*@3744*/ on_mariadb_hyperdrive(c117);
+/*@3745*/ on_planetscale(c117);
+/*@3746*/ on_better_sqlite3(c117);
+/*@3747*/ on_node_sqlite(c117);
+/*@3748*/ on_bun_sqlite(c117);
+/*@3749*/ on_sqlite_wasm(c117);
+/*@3750*/ on_sql_js(c117);
+/*@3751*/ on_durable_objects(c117);
+/*@3752*/ on_libsql(c117);
+/*@3753*/ on_d1(c117);
+/*@3754*/ on_sqlite(c117);
+/*@3755*/ on_sqlite3(c117);
 declare const c118: tu07.Transaction; // @tursodatabase/database@0.7.2 Transaction (transactionAsync())
-/*@810*/ pgQ.run(c118, { id: 1 });
-/*@811*/ myQ.run(c118, { id: 1 });
-/*@812*/ sqQ.run(c118, { id: 1 });
-/*@813*/ { const k: "promise" = kind(sqQ.run(c118, { id: 1 })); void k; }
-/*@814*/ { const k: "promise" = kind(sqQ.bindClient(c118)({ id: 1 })); void k; }
-/*@815*/ void batch(c118, [sqQ.bindParams({ id: 1 })]);
-/*@816*/ sqQ.runSync(c118, { id: 1 });
+/*@3756*/ on_turso(c118).run(pgQ, { id: 1 });
+/*@3757*/ on_turso(c118).run(myQ, { id: 1 });
+/*@3758*/ on_turso(c118).run(sqQ, { id: 1 });
+/*@3759*/ { const k: "promise" = kind(on_turso(c118).run(sqQ, { id: 1 })); void k; }
+/*@3760*/ { const k: "promise" = kind(on_turso(c118).try(sqQ, { id: 1 })); void k; }
+/*@3761*/ void on_turso(c118).batch([sqQ.bindParams({ id: 1 })]);
+/*@3762*/ { const k: "promise" = kind(on_turso(c118).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@3763*/ for await (const row of on_turso(c118).stream(pgMany, { id: 1 })) row.name;
+/*@3764*/ on_pg(c118);
+/*@3765*/ on_postgres(c118);
+/*@3766*/ on_neon(c118);
+/*@3767*/ on_pglite(c118);
+/*@3768*/ on_pg_promise(c118);
+/*@3769*/ on_slonik(c118);
+/*@3770*/ on_drizzle(c118);
+/*@3771*/ on_knex(c118);
+/*@3772*/ on_bun_sql(c118);
+/*@3773*/ on_mysql2(c118);
+/*@3774*/ on_mysql2_hyperdrive(c118);
+/*@3775*/ on_mariadb(c118);
+/*@3776*/ on_mariadb_hyperdrive(c118);
+/*@3777*/ on_planetscale(c118);
+/*@3778*/ on_better_sqlite3(c118);
+/*@3779*/ on_node_sqlite(c118);
+/*@3780*/ on_bun_sqlite(c118);
+/*@3781*/ on_sqlite_wasm(c118);
+/*@3782*/ on_sql_js(c118);
+/*@3783*/ on_durable_objects(c118);
+/*@3784*/ on_libsql(c118);
+/*@3785*/ on_d1(c118);
+/*@3786*/ on_sqlite(c118);
+/*@3787*/ on_sqlite3(c118);
 declare const c119: tu07c.Database; // @tursodatabase/database@0.7.2 compat Database
-/*@817*/ pgQ.run(c119, { id: 1 });
-/*@818*/ myQ.run(c119, { id: 1 });
-/*@819*/ sqQ.run(c119, { id: 1 });
-/*@820*/ { const k: "promise" = kind(sqQ.run(c119, { id: 1 })); void k; }
-/*@821*/ { const k: "promise" = kind(sqQ.bindClient(c119)({ id: 1 })); void k; }
-/*@822*/ void batch(c119, [sqQ.bindParams({ id: 1 })]);
-/*@823*/ { const k: "value" = kind(sqQ.runSync(c119, { id: 1 })); void k; }
+/*@3788*/ on_better_sqlite3(c119).run(pgQ, { id: 1 });
+/*@3789*/ on_better_sqlite3(c119).run(myQ, { id: 1 });
+/*@3790*/ on_better_sqlite3(c119).run(sqQ, { id: 1 });
+/*@3791*/ { const k: "value" = kind(on_better_sqlite3(c119).run(sqQ, { id: 1 })); void k; }
+/*@3792*/ { const k: "result" = kind(on_better_sqlite3(c119).try(sqQ, { id: 1 })); void k; }
+/*@3793*/ void on_better_sqlite3(c119).batch([sqQ.bindParams({ id: 1 })]);
+/*@3794*/ { const k: "value" = kind(on_better_sqlite3(c119).transaction((tx) => tx.run(sqQ, { id: 1 }))); void k; }
+/*@3795*/ on_better_sqlite3(c119).transaction(async (tx) => tx.run(sqQ, { id: 1 }));
+/*@3796*/ for await (const row of on_better_sqlite3(c119).stream(pgMany, { id: 1 })) row.name;
+/*@3797*/ on_pg(c119);
+/*@3798*/ on_postgres(c119);
+/*@3799*/ on_neon(c119);
+/*@3800*/ on_pglite(c119);
+/*@3801*/ on_pg_promise(c119);
+/*@3802*/ on_slonik(c119);
+/*@3803*/ on_drizzle(c119);
+/*@3804*/ on_knex(c119);
+/*@3805*/ on_bun_sql(c119);
+/*@3806*/ on_mysql2(c119);
+/*@3807*/ on_mysql2_hyperdrive(c119);
+/*@3808*/ on_mariadb(c119);
+/*@3809*/ on_mariadb_hyperdrive(c119);
+/*@3810*/ on_planetscale(c119);
+/*@3811*/ on_node_sqlite(c119);
+/*@3812*/ on_bun_sqlite(c119);
+/*@3813*/ on_sqlite_wasm(c119);
+/*@3814*/ on_sql_js(c119);
+/*@3815*/ on_durable_objects(c119);
+/*@3816*/ on_libsql(c119);
+/*@3817*/ on_turso(c119);
+/*@3818*/ on_d1(c119);
+/*@3819*/ on_sqlite(c119);
+/*@3820*/ on_sqlite3(c119);
 declare const c120: tu06.Database; // @tursodatabase/database@0.6.1 Database (connect())
-/*@824*/ pgQ.run(c120, { id: 1 });
-/*@825*/ myQ.run(c120, { id: 1 });
-/*@826*/ sqQ.run(c120, { id: 1 });
-/*@827*/ { const k: "promise" = kind(sqQ.run(c120, { id: 1 })); void k; }
-/*@828*/ { const k: "promise" = kind(sqQ.bindClient(c120)({ id: 1 })); void k; }
-/*@829*/ void batch(c120, [sqQ.bindParams({ id: 1 })]);
-/*@830*/ sqQ.runSync(c120, { id: 1 });
+/*@3821*/ on_turso(c120).run(pgQ, { id: 1 });
+/*@3822*/ on_turso(c120).run(myQ, { id: 1 });
+/*@3823*/ on_turso(c120).run(sqQ, { id: 1 });
+/*@3824*/ { const k: "promise" = kind(on_turso(c120).run(sqQ, { id: 1 })); void k; }
+/*@3825*/ { const k: "promise" = kind(on_turso(c120).try(sqQ, { id: 1 })); void k; }
+/*@3826*/ void on_turso(c120).batch([sqQ.bindParams({ id: 1 })]);
+/*@3827*/ { const k: "promise" = kind(on_turso(c120).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@3828*/ for await (const row of on_turso(c120).stream(pgMany, { id: 1 })) row.name;
+/*@3829*/ on_pg(c120);
+/*@3830*/ on_postgres(c120);
+/*@3831*/ on_neon(c120);
+/*@3832*/ on_pglite(c120);
+/*@3833*/ on_pg_promise(c120);
+/*@3834*/ on_slonik(c120);
+/*@3835*/ on_drizzle(c120);
+/*@3836*/ on_knex(c120);
+/*@3837*/ on_bun_sql(c120);
+/*@3838*/ on_mysql2(c120);
+/*@3839*/ on_mysql2_hyperdrive(c120);
+/*@3840*/ on_mariadb(c120);
+/*@3841*/ on_mariadb_hyperdrive(c120);
+/*@3842*/ on_planetscale(c120);
+/*@3843*/ on_better_sqlite3(c120);
+/*@3844*/ on_node_sqlite(c120);
+/*@3845*/ on_bun_sqlite(c120);
+/*@3846*/ on_sqlite_wasm(c120);
+/*@3847*/ on_sql_js(c120);
+/*@3848*/ on_durable_objects(c120);
+/*@3849*/ on_libsql(c120);
+/*@3850*/ on_d1(c120);
+/*@3851*/ on_sqlite(c120);
+/*@3852*/ on_sqlite3(c120);
 declare const c121: tu06c.Database; // @tursodatabase/database@0.6.1 compat Database
-/*@831*/ pgQ.run(c121, { id: 1 });
-/*@832*/ myQ.run(c121, { id: 1 });
-/*@833*/ sqQ.run(c121, { id: 1 });
-/*@834*/ { const k: "promise" = kind(sqQ.run(c121, { id: 1 })); void k; }
-/*@835*/ { const k: "promise" = kind(sqQ.bindClient(c121)({ id: 1 })); void k; }
-/*@836*/ void batch(c121, [sqQ.bindParams({ id: 1 })]);
-/*@837*/ { const k: "value" = kind(sqQ.runSync(c121, { id: 1 })); void k; }
+/*@3853*/ on_better_sqlite3(c121).run(pgQ, { id: 1 });
+/*@3854*/ on_better_sqlite3(c121).run(myQ, { id: 1 });
+/*@3855*/ on_better_sqlite3(c121).run(sqQ, { id: 1 });
+/*@3856*/ { const k: "value" = kind(on_better_sqlite3(c121).run(sqQ, { id: 1 })); void k; }
+/*@3857*/ { const k: "result" = kind(on_better_sqlite3(c121).try(sqQ, { id: 1 })); void k; }
+/*@3858*/ void on_better_sqlite3(c121).batch([sqQ.bindParams({ id: 1 })]);
+/*@3859*/ { const k: "value" = kind(on_better_sqlite3(c121).transaction((tx) => tx.run(sqQ, { id: 1 }))); void k; }
+/*@3860*/ on_better_sqlite3(c121).transaction(async (tx) => tx.run(sqQ, { id: 1 }));
+/*@3861*/ for await (const row of on_better_sqlite3(c121).stream(pgMany, { id: 1 })) row.name;
+/*@3862*/ on_pg(c121);
+/*@3863*/ on_postgres(c121);
+/*@3864*/ on_neon(c121);
+/*@3865*/ on_pglite(c121);
+/*@3866*/ on_pg_promise(c121);
+/*@3867*/ on_slonik(c121);
+/*@3868*/ on_drizzle(c121);
+/*@3869*/ on_knex(c121);
+/*@3870*/ on_bun_sql(c121);
+/*@3871*/ on_mysql2(c121);
+/*@3872*/ on_mysql2_hyperdrive(c121);
+/*@3873*/ on_mariadb(c121);
+/*@3874*/ on_mariadb_hyperdrive(c121);
+/*@3875*/ on_planetscale(c121);
+/*@3876*/ on_node_sqlite(c121);
+/*@3877*/ on_bun_sqlite(c121);
+/*@3878*/ on_sqlite_wasm(c121);
+/*@3879*/ on_sql_js(c121);
+/*@3880*/ on_durable_objects(c121);
+/*@3881*/ on_libsql(c121);
+/*@3882*/ on_turso(c121);
+/*@3883*/ on_d1(c121);
+/*@3884*/ on_sqlite(c121);
+/*@3885*/ on_sqlite3(c121);
 declare const c122: s3v5.Database; // sqlite3@5.1.7 Database
-/*@838*/ pgQ.run(c122, { id: 1 });
-/*@839*/ myQ.run(c122, { id: 1 });
-/*@840*/ sqQ.run(c122, { id: 1 });
-/*@841*/ { const k: "promise" = kind(sqQ.run(c122, { id: 1 })); void k; }
-/*@842*/ { const k: "promise" = kind(sqQ.bindClient(c122)({ id: 1 })); void k; }
-/*@843*/ void batch(c122, [sqQ.bindParams({ id: 1 })]);
-/*@844*/ sqQ.runSync(c122, { id: 1 });
+/*@3886*/ on_sqlite3(c122).run(pgQ, { id: 1 });
+/*@3887*/ on_sqlite3(c122).run(myQ, { id: 1 });
+/*@3888*/ on_sqlite3(c122).run(sqQ, { id: 1 });
+/*@3889*/ { const k: "promise" = kind(on_sqlite3(c122).run(sqQ, { id: 1 })); void k; }
+/*@3890*/ { const k: "promise" = kind(on_sqlite3(c122).try(sqQ, { id: 1 })); void k; }
+/*@3891*/ void on_sqlite3(c122).batch([sqQ.bindParams({ id: 1 })]);
+/*@3892*/ { const k: "promise" = kind(on_sqlite3(c122).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@3893*/ for await (const row of on_sqlite3(c122).stream(pgMany, { id: 1 })) row.name;
+/*@3894*/ on_pg(c122);
+/*@3895*/ on_postgres(c122);
+/*@3896*/ on_neon(c122);
+/*@3897*/ on_pglite(c122);
+/*@3898*/ on_pg_promise(c122);
+/*@3899*/ on_slonik(c122);
+/*@3900*/ on_drizzle(c122);
+/*@3901*/ on_knex(c122);
+/*@3902*/ on_bun_sql(c122);
+/*@3903*/ on_mysql2(c122);
+/*@3904*/ on_mysql2_hyperdrive(c122);
+/*@3905*/ on_mariadb(c122);
+/*@3906*/ on_mariadb_hyperdrive(c122);
+/*@3907*/ on_planetscale(c122);
+/*@3908*/ on_better_sqlite3(c122);
+/*@3909*/ on_node_sqlite(c122);
+/*@3910*/ on_bun_sqlite(c122);
+/*@3911*/ on_sqlite_wasm(c122);
+/*@3912*/ on_sql_js(c122);
+/*@3913*/ on_durable_objects(c122);
+/*@3914*/ on_libsql(c122);
+/*@3915*/ on_turso(c122);
+/*@3916*/ on_d1(c122);
+/*@3917*/ on_sqlite(c122);
 declare const c123: s3v6.Database; // sqlite3@6.0.1 Database
-/*@845*/ pgQ.run(c123, { id: 1 });
-/*@846*/ myQ.run(c123, { id: 1 });
-/*@847*/ sqQ.run(c123, { id: 1 });
-/*@848*/ { const k: "promise" = kind(sqQ.run(c123, { id: 1 })); void k; }
-/*@849*/ { const k: "promise" = kind(sqQ.bindClient(c123)({ id: 1 })); void k; }
-/*@850*/ void batch(c123, [sqQ.bindParams({ id: 1 })]);
-/*@851*/ sqQ.runSync(c123, { id: 1 });
+/*@3918*/ on_sqlite3(c123).run(pgQ, { id: 1 });
+/*@3919*/ on_sqlite3(c123).run(myQ, { id: 1 });
+/*@3920*/ on_sqlite3(c123).run(sqQ, { id: 1 });
+/*@3921*/ { const k: "promise" = kind(on_sqlite3(c123).run(sqQ, { id: 1 })); void k; }
+/*@3922*/ { const k: "promise" = kind(on_sqlite3(c123).try(sqQ, { id: 1 })); void k; }
+/*@3923*/ void on_sqlite3(c123).batch([sqQ.bindParams({ id: 1 })]);
+/*@3924*/ { const k: "promise" = kind(on_sqlite3(c123).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@3925*/ for await (const row of on_sqlite3(c123).stream(pgMany, { id: 1 })) row.name;
+/*@3926*/ on_pg(c123);
+/*@3927*/ on_postgres(c123);
+/*@3928*/ on_neon(c123);
+/*@3929*/ on_pglite(c123);
+/*@3930*/ on_pg_promise(c123);
+/*@3931*/ on_slonik(c123);
+/*@3932*/ on_drizzle(c123);
+/*@3933*/ on_knex(c123);
+/*@3934*/ on_bun_sql(c123);
+/*@3935*/ on_mysql2(c123);
+/*@3936*/ on_mysql2_hyperdrive(c123);
+/*@3937*/ on_mariadb(c123);
+/*@3938*/ on_mariadb_hyperdrive(c123);
+/*@3939*/ on_planetscale(c123);
+/*@3940*/ on_better_sqlite3(c123);
+/*@3941*/ on_node_sqlite(c123);
+/*@3942*/ on_bun_sqlite(c123);
+/*@3943*/ on_sqlite_wasm(c123);
+/*@3944*/ on_sql_js(c123);
+/*@3945*/ on_durable_objects(c123);
+/*@3946*/ on_libsql(c123);
+/*@3947*/ on_turso(c123);
+/*@3948*/ on_d1(c123);
+/*@3949*/ on_sqlite(c123);
 declare const c124: SqliteDatabase; // sqlite@5.1.1 Database (open())
-/*@852*/ pgQ.run(c124, { id: 1 });
-/*@853*/ myQ.run(c124, { id: 1 });
-/*@854*/ sqQ.run(c124, { id: 1 });
-/*@855*/ { const k: "promise" = kind(sqQ.run(c124, { id: 1 })); void k; }
-/*@856*/ { const k: "promise" = kind(sqQ.bindClient(c124)({ id: 1 })); void k; }
-/*@857*/ void batch(c124, [sqQ.bindParams({ id: 1 })]);
-/*@858*/ sqQ.runSync(c124, { id: 1 });
+/*@3950*/ on_sqlite(c124).run(pgQ, { id: 1 });
+/*@3951*/ on_sqlite(c124).run(myQ, { id: 1 });
+/*@3952*/ on_sqlite(c124).run(sqQ, { id: 1 });
+/*@3953*/ { const k: "promise" = kind(on_sqlite(c124).run(sqQ, { id: 1 })); void k; }
+/*@3954*/ { const k: "promise" = kind(on_sqlite(c124).try(sqQ, { id: 1 })); void k; }
+/*@3955*/ void on_sqlite(c124).batch([sqQ.bindParams({ id: 1 })]);
+/*@3956*/ { const k: "promise" = kind(on_sqlite(c124).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@3957*/ for await (const row of on_sqlite(c124).stream(pgMany, { id: 1 })) row.name;
+/*@3958*/ on_pg(c124);
+/*@3959*/ on_postgres(c124);
+/*@3960*/ on_neon(c124);
+/*@3961*/ on_pglite(c124);
+/*@3962*/ on_pg_promise(c124);
+/*@3963*/ on_slonik(c124);
+/*@3964*/ on_drizzle(c124);
+/*@3965*/ on_knex(c124);
+/*@3966*/ on_bun_sql(c124);
+/*@3967*/ on_mysql2(c124);
+/*@3968*/ on_mysql2_hyperdrive(c124);
+/*@3969*/ on_mariadb(c124);
+/*@3970*/ on_mariadb_hyperdrive(c124);
+/*@3971*/ on_planetscale(c124);
+/*@3972*/ on_better_sqlite3(c124);
+/*@3973*/ on_node_sqlite(c124);
+/*@3974*/ on_bun_sqlite(c124);
+/*@3975*/ on_sqlite_wasm(c124);
+/*@3976*/ on_sql_js(c124);
+/*@3977*/ on_durable_objects(c124);
+/*@3978*/ on_libsql(c124);
+/*@3979*/ on_turso(c124);
+/*@3980*/ on_d1(c124);
+/*@3981*/ on_sqlite3(c124);
 declare const c125: D1Database; // D1 (@cloudflare/workers-types 5.20260929.1) D1Database
-/*@859*/ pgQ.run(c125, { id: 1 });
-/*@860*/ myQ.run(c125, { id: 1 });
-/*@861*/ sqQ.run(c125, { id: 1 });
-/*@862*/ { const k: "promise" = kind(sqQ.run(c125, { id: 1 })); void k; }
-/*@863*/ { const k: "promise" = kind(sqQ.bindClient(c125)({ id: 1 })); void k; }
-/*@864*/ void batch(c125, [sqQ.bindParams({ id: 1 })]);
-/*@865*/ sqQ.runSync(c125, { id: 1 });
+/*@3982*/ on_d1(c125).run(pgQ, { id: 1 });
+/*@3983*/ on_d1(c125).run(myQ, { id: 1 });
+/*@3984*/ on_d1(c125).run(sqQ, { id: 1 });
+/*@3985*/ { const k: "promise" = kind(on_d1(c125).run(sqQ, { id: 1 })); void k; }
+/*@3986*/ { const k: "promise" = kind(on_d1(c125).try(sqQ, { id: 1 })); void k; }
+/*@3987*/ void on_d1(c125).batch([sqQ.bindParams({ id: 1 })]);
+/*@3988*/ { const k: "promise" = kind(on_d1(c125).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@3989*/ for await (const row of on_d1(c125).stream(pgMany, { id: 1 })) row.name;
+/*@3990*/ on_pg(c125);
+/*@3991*/ on_postgres(c125);
+/*@3992*/ on_neon(c125);
+/*@3993*/ on_pglite(c125);
+/*@3994*/ on_pg_promise(c125);
+/*@3995*/ on_slonik(c125);
+/*@3996*/ on_drizzle(c125);
+/*@3997*/ on_knex(c125);
+/*@3998*/ on_bun_sql(c125);
+/*@3999*/ on_mysql2(c125);
+/*@4000*/ on_mysql2_hyperdrive(c125);
+/*@4001*/ on_mariadb(c125);
+/*@4002*/ on_mariadb_hyperdrive(c125);
+/*@4003*/ on_planetscale(c125);
+/*@4004*/ on_better_sqlite3(c125);
+/*@4005*/ on_node_sqlite(c125);
+/*@4006*/ on_bun_sqlite(c125);
+/*@4007*/ on_sqlite_wasm(c125);
+/*@4008*/ on_sql_js(c125);
+/*@4009*/ on_durable_objects(c125);
+/*@4010*/ on_libsql(c125);
+/*@4011*/ on_turso(c125);
+/*@4012*/ on_sqlite(c125);
+/*@4013*/ on_sqlite3(c125);
 declare const c126: D1DatabaseSession; // D1 (@cloudflare/workers-types 5.20260929.1) D1DatabaseSession (withSession())
-/*@866*/ pgQ.run(c126, { id: 1 });
-/*@867*/ myQ.run(c126, { id: 1 });
-/*@868*/ sqQ.run(c126, { id: 1 });
-/*@869*/ { const k: "promise" = kind(sqQ.run(c126, { id: 1 })); void k; }
-/*@870*/ { const k: "promise" = kind(sqQ.bindClient(c126)({ id: 1 })); void k; }
-/*@871*/ void batch(c126, [sqQ.bindParams({ id: 1 })]);
-/*@872*/ sqQ.runSync(c126, { id: 1 });
+/*@4014*/ on_d1(c126).run(pgQ, { id: 1 });
+/*@4015*/ on_d1(c126).run(myQ, { id: 1 });
+/*@4016*/ on_d1(c126).run(sqQ, { id: 1 });
+/*@4017*/ { const k: "promise" = kind(on_d1(c126).run(sqQ, { id: 1 })); void k; }
+/*@4018*/ { const k: "promise" = kind(on_d1(c126).try(sqQ, { id: 1 })); void k; }
+/*@4019*/ void on_d1(c126).batch([sqQ.bindParams({ id: 1 })]);
+/*@4020*/ { const k: "promise" = kind(on_d1(c126).transaction(async (tx) => (await tx.run(sqQ, { id: 1 })).name)); void k; }
+/*@4021*/ for await (const row of on_d1(c126).stream(pgMany, { id: 1 })) row.name;
+/*@4022*/ on_pg(c126);
+/*@4023*/ on_postgres(c126);
+/*@4024*/ on_neon(c126);
+/*@4025*/ on_pglite(c126);
+/*@4026*/ on_pg_promise(c126);
+/*@4027*/ on_slonik(c126);
+/*@4028*/ on_drizzle(c126);
+/*@4029*/ on_knex(c126);
+/*@4030*/ on_bun_sql(c126);
+/*@4031*/ on_mysql2(c126);
+/*@4032*/ on_mysql2_hyperdrive(c126);
+/*@4033*/ on_mariadb(c126);
+/*@4034*/ on_mariadb_hyperdrive(c126);
+/*@4035*/ on_planetscale(c126);
+/*@4036*/ on_better_sqlite3(c126);
+/*@4037*/ on_node_sqlite(c126);
+/*@4038*/ on_bun_sqlite(c126);
+/*@4039*/ on_sqlite_wasm(c126);
+/*@4040*/ on_sql_js(c126);
+/*@4041*/ on_durable_objects(c126);
+/*@4042*/ on_libsql(c126);
+/*@4043*/ on_turso(c126);
+/*@4044*/ on_sqlite(c126);
+/*@4045*/ on_sqlite3(c126);
 declare const c127: SqliteWasmDb; // @sqlite.org/sqlite-wasm@3.54.1-build1 oo1.DB
-/*@873*/ pgQ.run(c127, { id: 1 });
-/*@874*/ myQ.run(c127, { id: 1 });
-/*@875*/ sqQ.run(c127, { id: 1 });
-/*@876*/ { const k: "promise" = kind(sqQ.run(c127, { id: 1 })); void k; }
-/*@877*/ { const k: "promise" = kind(sqQ.bindClient(c127)({ id: 1 })); void k; }
-/*@878*/ void batch(c127, [sqQ.bindParams({ id: 1 })]);
-/*@879*/ { const k: "value" = kind(sqQ.runSync(c127, { id: 1 })); void k; }
+/*@4046*/ on_sqlite_wasm(c127).run(pgQ, { id: 1 });
+/*@4047*/ on_sqlite_wasm(c127).run(myQ, { id: 1 });
+/*@4048*/ on_sqlite_wasm(c127).run(sqQ, { id: 1 });
+/*@4049*/ { const k: "value" = kind(on_sqlite_wasm(c127).run(sqQ, { id: 1 })); void k; }
+/*@4050*/ { const k: "result" = kind(on_sqlite_wasm(c127).try(sqQ, { id: 1 })); void k; }
+/*@4051*/ void on_sqlite_wasm(c127).batch([sqQ.bindParams({ id: 1 })]);
+/*@4052*/ { const k: "value" = kind(on_sqlite_wasm(c127).transaction((tx) => tx.run(sqQ, { id: 1 }))); void k; }
+/*@4053*/ on_sqlite_wasm(c127).transaction(async (tx) => tx.run(sqQ, { id: 1 }));
+/*@4054*/ for await (const row of on_sqlite_wasm(c127).stream(pgMany, { id: 1 })) row.name;
+/*@4055*/ on_pg(c127);
+/*@4056*/ on_postgres(c127);
+/*@4057*/ on_neon(c127);
+/*@4058*/ on_pglite(c127);
+/*@4059*/ on_pg_promise(c127);
+/*@4060*/ on_slonik(c127);
+/*@4061*/ on_drizzle(c127);
+/*@4062*/ on_knex(c127);
+/*@4063*/ on_bun_sql(c127);
+/*@4064*/ on_mysql2(c127);
+/*@4065*/ on_mysql2_hyperdrive(c127);
+/*@4066*/ on_mariadb(c127);
+/*@4067*/ on_mariadb_hyperdrive(c127);
+/*@4068*/ on_planetscale(c127);
+/*@4069*/ on_better_sqlite3(c127);
+/*@4070*/ on_node_sqlite(c127);
+/*@4071*/ on_bun_sqlite(c127);
+/*@4072*/ on_sql_js(c127);
+/*@4073*/ on_durable_objects(c127);
+/*@4074*/ on_libsql(c127);
+/*@4075*/ on_turso(c127);
+/*@4076*/ on_d1(c127);
+/*@4077*/ on_sqlite(c127);
+/*@4078*/ on_sqlite3(c127);
 declare const c128: OpfsDatabase; // @sqlite.org/sqlite-wasm@3.54.1-build1 oo1.OpfsDb
-/*@880*/ pgQ.run(c128, { id: 1 });
-/*@881*/ myQ.run(c128, { id: 1 });
-/*@882*/ sqQ.run(c128, { id: 1 });
-/*@883*/ { const k: "promise" = kind(sqQ.run(c128, { id: 1 })); void k; }
-/*@884*/ { const k: "promise" = kind(sqQ.bindClient(c128)({ id: 1 })); void k; }
-/*@885*/ void batch(c128, [sqQ.bindParams({ id: 1 })]);
-/*@886*/ { const k: "value" = kind(sqQ.runSync(c128, { id: 1 })); void k; }
+/*@4079*/ on_sqlite_wasm(c128).run(pgQ, { id: 1 });
+/*@4080*/ on_sqlite_wasm(c128).run(myQ, { id: 1 });
+/*@4081*/ on_sqlite_wasm(c128).run(sqQ, { id: 1 });
+/*@4082*/ { const k: "value" = kind(on_sqlite_wasm(c128).run(sqQ, { id: 1 })); void k; }
+/*@4083*/ { const k: "result" = kind(on_sqlite_wasm(c128).try(sqQ, { id: 1 })); void k; }
+/*@4084*/ void on_sqlite_wasm(c128).batch([sqQ.bindParams({ id: 1 })]);
+/*@4085*/ { const k: "value" = kind(on_sqlite_wasm(c128).transaction((tx) => tx.run(sqQ, { id: 1 }))); void k; }
+/*@4086*/ on_sqlite_wasm(c128).transaction(async (tx) => tx.run(sqQ, { id: 1 }));
+/*@4087*/ for await (const row of on_sqlite_wasm(c128).stream(pgMany, { id: 1 })) row.name;
+/*@4088*/ on_pg(c128);
+/*@4089*/ on_postgres(c128);
+/*@4090*/ on_neon(c128);
+/*@4091*/ on_pglite(c128);
+/*@4092*/ on_pg_promise(c128);
+/*@4093*/ on_slonik(c128);
+/*@4094*/ on_drizzle(c128);
+/*@4095*/ on_knex(c128);
+/*@4096*/ on_bun_sql(c128);
+/*@4097*/ on_mysql2(c128);
+/*@4098*/ on_mysql2_hyperdrive(c128);
+/*@4099*/ on_mariadb(c128);
+/*@4100*/ on_mariadb_hyperdrive(c128);
+/*@4101*/ on_planetscale(c128);
+/*@4102*/ on_better_sqlite3(c128);
+/*@4103*/ on_node_sqlite(c128);
+/*@4104*/ on_bun_sqlite(c128);
+/*@4105*/ on_sql_js(c128);
+/*@4106*/ on_durable_objects(c128);
+/*@4107*/ on_libsql(c128);
+/*@4108*/ on_turso(c128);
+/*@4109*/ on_d1(c128);
+/*@4110*/ on_sqlite(c128);
+/*@4111*/ on_sqlite3(c128);
 declare const c129: OpfsSAHPoolDatabase; // @sqlite.org/sqlite-wasm@3.54.1-build1 OpfsSAHPoolDb (installOpfsSAHPoolVfs())
-/*@887*/ pgQ.run(c129, { id: 1 });
-/*@888*/ myQ.run(c129, { id: 1 });
-/*@889*/ sqQ.run(c129, { id: 1 });
-/*@890*/ { const k: "promise" = kind(sqQ.run(c129, { id: 1 })); void k; }
-/*@891*/ { const k: "promise" = kind(sqQ.bindClient(c129)({ id: 1 })); void k; }
-/*@892*/ void batch(c129, [sqQ.bindParams({ id: 1 })]);
-/*@893*/ { const k: "value" = kind(sqQ.runSync(c129, { id: 1 })); void k; }
+/*@4112*/ on_sqlite_wasm(c129).run(pgQ, { id: 1 });
+/*@4113*/ on_sqlite_wasm(c129).run(myQ, { id: 1 });
+/*@4114*/ on_sqlite_wasm(c129).run(sqQ, { id: 1 });
+/*@4115*/ { const k: "value" = kind(on_sqlite_wasm(c129).run(sqQ, { id: 1 })); void k; }
+/*@4116*/ { const k: "result" = kind(on_sqlite_wasm(c129).try(sqQ, { id: 1 })); void k; }
+/*@4117*/ void on_sqlite_wasm(c129).batch([sqQ.bindParams({ id: 1 })]);
+/*@4118*/ { const k: "value" = kind(on_sqlite_wasm(c129).transaction((tx) => tx.run(sqQ, { id: 1 }))); void k; }
+/*@4119*/ on_sqlite_wasm(c129).transaction(async (tx) => tx.run(sqQ, { id: 1 }));
+/*@4120*/ for await (const row of on_sqlite_wasm(c129).stream(pgMany, { id: 1 })) row.name;
+/*@4121*/ on_pg(c129);
+/*@4122*/ on_postgres(c129);
+/*@4123*/ on_neon(c129);
+/*@4124*/ on_pglite(c129);
+/*@4125*/ on_pg_promise(c129);
+/*@4126*/ on_slonik(c129);
+/*@4127*/ on_drizzle(c129);
+/*@4128*/ on_knex(c129);
+/*@4129*/ on_bun_sql(c129);
+/*@4130*/ on_mysql2(c129);
+/*@4131*/ on_mysql2_hyperdrive(c129);
+/*@4132*/ on_mariadb(c129);
+/*@4133*/ on_mariadb_hyperdrive(c129);
+/*@4134*/ on_planetscale(c129);
+/*@4135*/ on_better_sqlite3(c129);
+/*@4136*/ on_node_sqlite(c129);
+/*@4137*/ on_bun_sqlite(c129);
+/*@4138*/ on_sql_js(c129);
+/*@4139*/ on_durable_objects(c129);
+/*@4140*/ on_libsql(c129);
+/*@4141*/ on_turso(c129);
+/*@4142*/ on_d1(c129);
+/*@4143*/ on_sqlite(c129);
+/*@4144*/ on_sqlite3(c129);
 declare const c130: SqlJs.Database; // sql.js (@types/sql.js 1.4.11) Database
-/*@894*/ pgQ.run(c130, { id: 1 });
-/*@895*/ myQ.run(c130, { id: 1 });
-/*@896*/ sqQ.run(c130, { id: 1 });
-/*@897*/ { const k: "promise" = kind(sqQ.run(c130, { id: 1 })); void k; }
-/*@898*/ { const k: "promise" = kind(sqQ.bindClient(c130)({ id: 1 })); void k; }
-/*@899*/ void batch(c130, [sqQ.bindParams({ id: 1 })]);
-/*@900*/ { const k: "value" = kind(sqQ.runSync(c130, { id: 1 })); void k; }
+/*@4145*/ on_sql_js(c130).run(pgQ, { id: 1 });
+/*@4146*/ on_sql_js(c130).run(myQ, { id: 1 });
+/*@4147*/ on_sql_js(c130).run(sqQ, { id: 1 });
+/*@4148*/ { const k: "value" = kind(on_sql_js(c130).run(sqQ, { id: 1 })); void k; }
+/*@4149*/ { const k: "result" = kind(on_sql_js(c130).try(sqQ, { id: 1 })); void k; }
+/*@4150*/ void on_sql_js(c130).batch([sqQ.bindParams({ id: 1 })]);
+/*@4151*/ { const k: "value" = kind(on_sql_js(c130).transaction((tx) => tx.run(sqQ, { id: 1 }))); void k; }
+/*@4152*/ on_sql_js(c130).transaction(async (tx) => tx.run(sqQ, { id: 1 }));
+/*@4153*/ for await (const row of on_sql_js(c130).stream(pgMany, { id: 1 })) row.name;
+/*@4154*/ on_pg(c130);
+/*@4155*/ on_postgres(c130);
+/*@4156*/ on_neon(c130);
+/*@4157*/ on_pglite(c130);
+/*@4158*/ on_pg_promise(c130);
+/*@4159*/ on_slonik(c130);
+/*@4160*/ on_drizzle(c130);
+/*@4161*/ on_knex(c130);
+/*@4162*/ on_bun_sql(c130);
+/*@4163*/ on_mysql2(c130);
+/*@4164*/ on_mysql2_hyperdrive(c130);
+/*@4165*/ on_mariadb(c130);
+/*@4166*/ on_mariadb_hyperdrive(c130);
+/*@4167*/ on_planetscale(c130);
+/*@4168*/ on_better_sqlite3(c130);
+/*@4169*/ on_node_sqlite(c130);
+/*@4170*/ on_bun_sqlite(c130);
+/*@4171*/ on_sqlite_wasm(c130);
+/*@4172*/ on_durable_objects(c130);
+/*@4173*/ on_libsql(c130);
+/*@4174*/ on_turso(c130);
+/*@4175*/ on_d1(c130);
+/*@4176*/ on_sqlite(c130);
+/*@4177*/ on_sqlite3(c130);

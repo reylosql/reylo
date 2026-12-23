@@ -30,11 +30,11 @@ function transform(_source: string, path: string, options: Options): { code: str
 }
 
 // The loader's module has a named import from "reylo/module", optional library default/namespace
-// imports (decimal libraries, ip-address, mssql), named exports and a default (`engine/cli/src/ts_module.rs`);
+// imports (a decimal library, ip-address), named exports and a default (`engine/cli/src/ts_module.rs`);
 // each is one line, since the values are JSON.
 export function commonJs(path: string, code: string): string {
   const out = code
-    .replace(/^import \{ (define\w*Query(?:, \w+)*) \} from "reylo\/module";$/m, (_, names: string) => `const { ${names} } = require("reylo/module");`)
+    .replace(/^import \{ (query(?:, \w+)*) \} from "reylo\/module";$/m, (_, names: string) => `const { ${names} } = require("reylo/module");`)
     .replace(/^import \* as (\w+) from ("[^"]+");$/gm, "const $1 = require($2);")
     .replace(/^import (\w+) from ("[^"]+");$/gm, "const $1 = ((m) => (m && m.__esModule ? m.default : m))(require($2));")
     .replace(/^export const (\w+) = /gm, "const $1 = exports.$1 = ")

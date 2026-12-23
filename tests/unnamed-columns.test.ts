@@ -4,10 +4,10 @@ import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
 import { defineQuery } from "../src/index.ts";
-import { DRIVERS, INDEX, MODULE, closeSessions, driver, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, transform } from "./helpers.ts";
+import { DRIVERS, MODULE, closeSessions, driver, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, transform } from "./helpers.ts";
+import { imported, on } from "./run.ts";
 
 // A statement whose one column is an expression with no alias gives that column's values, since the
 // only name it has is one the database makes up. Among several columns such a name is an error where
@@ -32,7 +32,7 @@ async function built(root: string, name: string, sql: string) {
   const { code } = await sqlModule(file, sql);
   const out = join(root, `${name}.mjs`);
   writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-  return (await import(pathToFileURL(out).href)).default;
+  return await imported(out);
 }
 
 /** The `Row` each statement declares, and the codes of its diagnostics. */
@@ -89,29 +89,28 @@ test("among several columns, a made-up name that is no identifier is an error at
 test("SQLite: every call gives the values, whatever name the driver reads", async () => {
   const { root, db } = sqlite();
   const count = await built(root, "count", "select count(*) from users");
-  assert.equal(await count.run(db), 2);
-  assert.equal(count.runSync(db), 2);
-  assert.deepEqual(await count.try(db), { value: 2 });
-  assert.deepEqual(count.trySync(db), { value: 2 });
-  assert.equal(await count.bindClient(db)(), 2);
+  assert.equal(await on(db).run(count), 2);
+  assert.equal(on(db).run(count), 2);
+  assert.deepEqual(await on(db).try(count), { value: 2 });
+  assert.deepEqual(on(db).try(count), { value: 2 });
 
   const names = await built(root, "names", "select lower(name) from users order by id");
-  assert.deepEqual(await names.run(db), ["a", "b"]);
+  assert.deepEqual(await on(db).run(names), ["a", "b"]);
 
   // NULL and no row are one value here, and an alias tells them apart.
   const email = await built(root, "email", "select lower(email) from users where id = :id");
-  assert.equal(await email.run(db, { id: 1 }), "a@x");
-  assert.equal(await email.run(db, { id: 2 }), null);
-  assert.equal(await email.run(db, { id: 9 }), null);
+  assert.equal(await on(db).run(email, { id: 1 }), "a@x");
+  assert.equal(await on(db).run(email, { id: 2 }), null);
+  assert.equal(await on(db).run(email, { id: 9 }), null);
   const named = await built(root, "named", "select lower(email) as email from users where id = :id");
-  assert.deepEqual({ ...(await named.run(db, { id: 2 })) }, { email: null });
-  assert.equal(await named.run(db, { id: 9 }), null);
+  assert.deepEqual({ ...(await on(db).run(named, { id: 2 })) }, { email: null });
+  assert.equal(await on(db).run(named, { id: 9 }), null);
 
   // A write's RETURNING takes the rule too, and a bare column keeps its row.
   const added = await built(root, "added", "insert into users (name) values (:name::text) returning id + 1");
-  assert.equal(await added.run(db, { name: "C" }), 4);
+  assert.equal(await on(db).run(added, { name: "C" }), 4);
   const bare = await built(root, "bare", "insert into users (name) values (:name::text) returning id");
-  assert.deepEqual({ ...(await bare.run(db, { name: "D" })) }, { id: 4 });
+  assert.deepEqual({ ...(await on(db).run(bare, { name: "D" })) }, { id: 4 });
 
   // A row count still holds.
   const several = await built(root, "several", "select lower(name) from users limit 1");
@@ -124,7 +123,7 @@ test("Standard Query: `decode` and `output` give the values, each column keeps i
   const count = await built(root, "count", "select count(*) from users");
   const query = count["~standard"].query;
   assert.equal(query.cardinality, "one");
-  assert.deepEqual(query.columns.map((c: { name: string }) => c.name), ["count(*)"]);
+  assert.deepEqual(query.columns!.map((c: { name: string }) => c.name), ["count(*)"]);
   assert.equal(query.decode([[2n]]), 2);
   assert.equal(query.output([{ "count(*)": 2 }]), 2);
   assert.throws(() => query.decode([[1n], [2n]]), /Expected exactly one row, got 2/);
@@ -132,7 +131,7 @@ test("Standard Query: `decode` and `output` give the values, each column keeps i
   // A list of rows is not told from an array by its output alone.
   const list = await built(root, "list", "select json_group_array(id) from users");
   assert.equal(list["~standard"].query.cardinality, "one");
-  assert.deepEqual((await list.run(db)).sort(), [1, 2]);
+  assert.deepEqual((await on(db).run(list)).sort(), [1, 2]);
   const names = await built(root, "names", "select lower(name) from users order by id");
   assert.equal(names["~standard"].query.cardinality, "many");
   assert.deepEqual(names["~standard"].query.decode([["a"], ["b"]]), ["a", "b"]);
@@ -158,10 +157,10 @@ test("Postgres: the values on each driver, and the names only identifiers pass",
     const postgres = driver("postgres")(database.url);
     try {
       for (const client of [pool, postgres]) {
-        assert.equal(await count.run(client), 2);
-        assert.equal(await expression.run(client, { n: 5 }), 6);
-        assert.deepEqual(await list.run(client), [1, 2]);
-        assert.deepEqual(await json.run(client), { id: 1 });
+        assert.equal(await on(client).run(count), 2);
+        assert.equal(await on(client).run(expression, { n: 5 }), 6);
+        assert.deepEqual(await on(client).run(list), [1, 2]);
+        assert.deepEqual(await on(client).run(json), { id: 1 });
       }
     } finally {
       await pool.end();
@@ -197,9 +196,9 @@ test("MySQL: the values on each driver, whatever the driver names the column", {
     const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username), database: u.pathname.slice(1) });
     try {
       for (const client of [mysql2, mariadb]) {
-        assert.equal(await expression.run(client, { n: 5 }), 6n);
-        assert.equal(await expression.run(client, { n: 6 }), 7n);
-        assert.equal(await count.run(client), 2);
+        assert.equal(await on(client).run(expression, { n: 5 }), 6n);
+        assert.equal(await on(client).run(expression, { n: 6 }), 7n);
+        assert.equal(await on(client).run(count), 2);
       }
     } finally {
       await mysql2.end();

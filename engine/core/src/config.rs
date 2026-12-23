@@ -110,13 +110,6 @@ pub struct Variables<'a> {
 pub struct Js {
     #[serde(default, skip_serializing_if = "Codecs::is_empty")]
     pub codecs: Codecs,
-    /// The drivers the app runs on, by the package's name, or `node:sqlite`, `bun:sqlite`, `bun`,
-    /// `d1` and `durable-object` for those no package brings: what a bundle and the module
-    /// `reylo generate:typescript` writes take, and what the type check prepares a SQLite
-    /// statement on, in place of the ones the app declares. The names are checked by the type
-    /// check, which knows each dialect's (src/installed-drivers.ts).
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub drivers: Option<Vec<String>>,
     /// Whether TypeScript distinguishes Postgres IDs by their primary key. On when absent.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub brand_ids: Option<bool>,
@@ -124,7 +117,7 @@ pub struct Js {
 
 impl Js {
     fn is_empty(&self) -> bool {
-        self.codecs.is_empty() && self.drivers.is_none() && self.brand_ids.is_none()
+        self.codecs.is_empty() && self.brand_ids.is_none()
     }
 }
 
@@ -535,6 +528,7 @@ fn error(text: &str, start: usize, message: &str) -> ConfigError {
     // reading the other way round, in 0.8.0: an old key is unknown like any other, and its error
     // says what to write instead.
     // The `cli` section said which files `reylo generate` analyzed, and went with it in 0.8.0.
+    // `js.drivers` named the drivers a query's module held, which holds none now.
     let renamed = |key: &str| format!("unknown field `{key}`: the key is `allow_untyped_params` since 0.8.0, and reads the other way round: write `allow_untyped_params: true` for `{key}: false`, and delete `{key}: true`, the default");
     let message = if message.starts_with("unknown field `strict`,") {
         renamed("strict")
@@ -542,6 +536,8 @@ fn error(text: &str, start: usize, message: &str) -> ConfigError {
         renamed("strict_params")
     } else if message.starts_with("unknown field `cli`,") {
         "unknown field `cli`: the section said which files reylo generate analyzed, and went with it in 0.8.0; delete it".to_string()
+    } else if message.contains("unknown field `drivers`,") {
+        "unknown field `drivers`: a query runs on the adapter its app imports, such as reylo/pg, so a bundle holds that driver's code alone; delete it".to_string()
     } else {
         message.to_string()
     };
@@ -1113,8 +1109,8 @@ mod tests {
         // A default spelled out is a setting like any other; an empty section reads back as none.
         assert_eq!(serde_json::to_value(parse("js:\n  codecs:\n    set: Set\n    bytes: Uint8Array\n").unwrap()).unwrap(), serde_json::json!({ "js": { "codecs": { "set": "Set", "bytes": "Uint8Array" } } }));
         assert_eq!(serde_json::to_value(parse("js:\n  codecs: {}\n").unwrap()).unwrap(), serde_json::json!({}));
-        assert_eq!(serde_json::to_value(parse("js:\n  drivers: [d1, node:sqlite]\n").unwrap()).unwrap(), serde_json::json!({ "js": { "drivers": ["d1", "node:sqlite"] } }));
-        assert!(parse("js:\n  drivers: d1\n").is_err());
+        // The drivers a query's module held were named there once.
+        assert_eq!(parse("js:\n  drivers: [d1, node:sqlite]\n").unwrap_err().message, "unknown field `drivers`: a query runs on the adapter its app imports, such as reylo/pg, so a bundle holds that driver's code alone; delete it");
         // A family or a type the section does not know is an error that names what it takes.
         // A decimal library is named by its package.
         for (library, codec) in [("decimal.js", DecimalCodec::DecimalJs), ("bignumber.js", DecimalCodec::BigNumberJs), ("big.js", DecimalCodec::BigJs)] {
@@ -1140,7 +1136,7 @@ mod tests {
         let e = parse("js:\n  codecs:\n    local_datetime: Temporal.PlainDateTime\n").unwrap_err();
         assert!(e.message.contains("unknown field `local_datetime`"), "{}", e.message);
         let e = parse("js:\n  decode: {}\n").unwrap_err();
-        assert!(e.message.contains("unknown field `decode`, expected one of `codecs`, `drivers`, `brand_ids`"), "{}", e.message);
+        assert!(e.message.contains("unknown field `decode`, expected `codecs` or `brand_ids`"), "{}", e.message);
     }
 
     #[test]
@@ -1335,7 +1331,7 @@ mod tests {
         assert_eq!((p.url.as_deref(), p.migrate.schema.as_deref()), (Some("${U:-a\nb}\n"), Some("${S:-\ncreate table t (id int);\n}\n")));
         assert_eq!(at("url: \"${U:-a\\nb}\"\n", &[]).unwrap().url.as_deref(), Some("a\nb"));
         // A variable nothing sets is named, quoted, after other text, or after an anchor.
-        for text in ["js:\n  codecs:\n    decimal: \"${DECIMAL}\"\n", "js:\n  drivers: '${DRIVERS}'\n", "migrate:\n  strict_checks: ${A:-tr}${B}\n", "migrate:\n  strict_checks: &a ${S}\n"] {
+        for text in ["js:\n  codecs:\n    decimal: \"${DECIMAL}\"\n", "js:\n  brand_ids: ${BRAND}x\n", "migrate:\n  strict_checks: ${A:-tr}${B}\n", "migrate:\n  strict_checks: &a ${S}\n"] {
             assert!(parse(text).unwrap_err().unset.is_some(), "{text}");
         }
         // A tag on a key leaves it the key it is, so a command key keeps its variables for its host.
@@ -1356,7 +1352,7 @@ mod tests {
         assert_eq!((p.migrate.exclude.tables.as_slice(), p.dir.as_deref()), (["a_${X}".to_string()].as_slice(), Some("${HOME}")));
         assert!(p.unset.is_empty());
         // A variable beside other text in a key that isn't text is that text, never YAML of its own.
-        for text in ["migrate:\n  strict_checks: '${S:-true} # off'\n", "js:\n  drivers: '[pg, ${D:-mysql2}]'\n", "js:\n  codecs:\n    decimal: { number: }\n"] {
+        for text in ["migrate:\n  strict_checks: '${S:-true} # off'\n", "js:\n  brand_ids: '[${D:-true}]'\n", "js:\n  codecs:\n    decimal: { number: }\n"] {
             assert!(at(text, &[]).is_err(), "{text}");
         }
         // A whole command a variable holds is a list, and nothing set names its key.

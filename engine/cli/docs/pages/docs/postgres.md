@@ -167,7 +167,7 @@ A `bigint` comes back as a JavaScript `bigint`. So does `count(*)`, since Postgr
 ```ts
 import countOrders from "./pg_count_orders.sql";
 
-const counts = await countOrders.run(db);
+const counts = await db.run(countOrders);
 //    ^? const counts: {
 //           total: bigint;
 //           total_number: number;
@@ -196,7 +196,7 @@ In TypeScript, an unambiguous foreign key takes the ID type of its primary key:
 ```ts
 import orders from "./pg_orders_by_user.sql";
 
-const rows = await orders.run(db, { user: 42 });
+const rows = await db.run(orders, { user: 42 });
 //    ^? const rows: {
 //           id: Id<bigint, "public.orders.id">;
 //           user_id: Id<number, "public.users.id">;
@@ -232,7 +232,7 @@ No value comes back as a `Date`. A `timestamptz` is the instant in UTC, in ISO 8
 ```ts
 import orderDates from "./pg_order_dates.sql";
 
-const order = await orderDates.run(db, { id: 1 });
+const order = await db.run(orderDates, { id: 1 });
 //    ^? const order: {
 //           placed_at: string;
 //           ships_on: string | null;
@@ -302,7 +302,7 @@ A `CHECK` of the value's kind is all it takes for an object or an array: `jsonb_
 ```ts
 import events from "./pg_events.sql";
 
-const rows = await events.run(db);
+const rows = await db.run(events);
 //    ^? const rows: {
 //           kind: "click" | "key";
 //           payload: {
@@ -326,7 +326,7 @@ JSON your query builds is typed from what you put in it. That covers the `build_
 ```ts
 import orderSummaries from "./pg_order_summaries.sql";
 
-const rows = await orderSummaries.run(db);
+const rows = await db.run(orderSummaries);
 //    ^? const rows: {
 //           name: string;
 //           summary: {
@@ -359,7 +359,7 @@ A schema's type carries through an aggregate, and `to_jsonb` of a row is typed c
 ```ts
 import eventsByKind from "./pg_events_by_kind.sql";
 
-const groups = await eventsByKind.run(db);
+const groups = await db.run(eventsByKind);
 //    ^? const groups: {
 //           kind: "click" | "key";
 //           payloads: {
@@ -385,7 +385,7 @@ A whole row through `to_jsonb`:
 ```ts
 import userRow from "./pg_user_row.sql";
 
-const row = await userRow.run(db, { id: 1 });
+const row = await db.run(userRow, { id: 1 });
 //    ^? const row: {
 //           user: {
 //               id: number;
@@ -411,7 +411,7 @@ A `case` that builds JSON in each branch is a union of the shapes, which TypeScr
 ```ts
 import orderStatus from "./pg_order_status.sql";
 
-const orders = await orderStatus.run(db);
+const orders = await db.run(orderStatus);
 //    ^? const orders: {
 //           id: Id<bigint, "public.orders.id">;
 //           status: {
@@ -627,7 +627,7 @@ An array comes back as a JavaScript array of its element type, including arrays 
 ```ts
 import orderIds from "./pg_order_ids.sql";
 
-const rows = await orderIds.run(db);
+const rows = await db.run(orderIds);
 //    ^? const rows: {
 //           name: string;
 //           tags: string[];
@@ -683,7 +683,7 @@ A row value of a table or a composite type comes back as an object of its fields
 ```ts
 import buyers from "./pg_buyers.sql";
 
-const rows = await buyers.run(db);
+const rows = await db.run(buyers);
 //    ^? const rows: {
 //           id: Id<bigint, "public.orders.id">;
 //           buyer: {
@@ -718,7 +718,7 @@ An array of whole rows comes back as an array of objects, with each field read a
 ```ts
 import authors from "./pg_authors.sql";
 
-const rows = await authors.run(db);
+const rows = await db.run(authors);
 //    ^? const rows: {
 //           id: Id<number, "public.users.id">;
 //           orders: {
@@ -770,7 +770,7 @@ A range comes back as an object of `lower`, `upper` and `bounds`, the brackets a
 ```ts
 import deliveries from "./pg_deliveries.sql";
 
-const rows = await deliveries.run(db);
+const rows = await db.run(deliveries);
 //    ^? const rows: {
 //           id: Id<bigint, "public.orders.id">;
 //           delivery: {
@@ -875,10 +875,10 @@ A date or time parameter takes text, never a `Date`, since drivers convert a `Da
 ```ts
 import ordersSince from "./pg_orders_since.sql";
 
-await ordersSince.run(db, { since: "2026-10-12T19:06:48Z" });
-await ordersSince.run(db, { since: new Date().toISOString() });
+await db.run(ordersSince, { since: "2026-10-12T19:06:48Z" });
+await db.run(ordersSince, { since: new Date().toISOString() });
 // rejected before the query runs: the text names no zone
-await ordersSince.run(db, { since: "2026-10-12 19:06:48" });
+await db.run(ordersSince, { since: "2026-10-12 19:06:48" });
 ```
 
 `pg_orders_since.sql`:
@@ -897,7 +897,7 @@ A JSON parameter is sent as JSON, so a string is stored as a JSON string. To pas
 import addEvent from "./pg_add_event_text.sql";
 
 // stored as the object {"x": 1}
-await addEvent.run(db, { payload: '{"x": 1}' });
+await db.run(addEvent, { payload: '{"x": 1}' });
 ```
 
 `pg_add_event_text.sql`:
@@ -917,7 +917,7 @@ Where the query takes no null for a JSON parameter, `null` is JSON's `null`. Whe
 import jsonKind from "./pg_json_kind.sql";
 
 // "null": the parameter is JSON's null
-const { kind } = await jsonKind.run(db, { doc: null });
+const { kind } = await db.run(jsonKind, { doc: null });
 ```
 
 `pg_json_kind.sql`:
@@ -969,23 +969,23 @@ With [`.try()`](https://reylo.dev/docs/typescript/api#try), a Postgres error com
 Since a function may raise any code, TypeScript takes any string for `code`. A code's condition name is `postgresErrors[code]`, imported from `reylo`.
 
 - When the query sets off no code a user or an extension wrote, its error type is narrowed. Its `code` is one Postgres defines. A constraint violation names only the constraints, tables and columns the query writes. A trigger, rule, policy or user function anywhere in its path turns this off.
-- An error inside a transaction aborts it, even when `.try()` returns the error. Every later statement fails, and a commit rolls back without an error. With postgres.js, `sql.begin()` rejects with that error too. To carry on after an error, pass `{ savepoint: true }`. The query then runs in a savepoint, which is rolled back when it fails:
+- A failed query ends a Postgres transaction. Inside [`.transaction()`](https://reylo.dev/docs/typescript/api#transactions), `tx.try()` runs its query on a savepoint, so the transaction carries on after the error:
 
   ```ts
-  await sql.begin(async (tx) => {
-    const added = await addMember.try(tx, { teamId, userId }, { savepoint: true });
-    await recordActivity.run(tx, { teamId, userId });
+  await db.transaction(async (tx) => {
+    const added = await tx.try(addMember, { teamId, userId });
+    await tx.run(recordActivity, { teamId, userId });
     return added.error?.constraint === "team_members_pkey";
   });
   ```
 
-  It works with `.run()` too, on every driver's transactions. A pool, or a connection outside a transaction, is refused. Calls with the option on one transaction take turns, but a rollback undoes anything else sent on that transaction since the savepoint, so await the call before sending more. On postgres.js, the query runs in the transaction's own `savepoint()`, which postgres.js keeps until the transaction ends.
+  When a query fails through `tx.run()`, the transaction rolls back and `.transaction()` throws, even if your function catches the error. To try several queries as one, open a nested transaction with `tx.transaction()`.
 
 ## Drivers
 
 Reylo decodes its query results itself, so your client's type parsers don't affect Reylo's queries, or the reverse. Type checking reads your schema over its own connection, whatever driver your app uses.
 
-Bundled queries and generated files keep only drivers from `package.json` and Bun, or every driver when none are listed. Name the drivers yourself with [`js.drivers`](https://reylo.dev/docs/configuration#jsdrivers). Every driver checks an [`AbortSignal`](https://reylo.dev/docs/typescript/api#cancellation) before sending; drivers that also cancel a running query say so below.
+Every driver checks an [`AbortSignal`](https://reylo.dev/docs/typescript/api#cancellation) before sending. Drivers that also cancel a running query say so below.
 
 Each example below runs this query:
 
@@ -995,61 +995,51 @@ select id, name, email from users where id = :id
 
 ### `pg`
 
-Pass a `Pool`, a connected `Client`, or a client taken from the pool. The last can run a transaction:
+Pass a `Pool`, a connected `Client`, or a client taken from the pool:
 
 `main.ts`:
 
 ```ts
 import pg from "pg";
+import { reylo } from "reylo/pg";
 import getUser from "./pg_get_user.sql";
 
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
-const user = await getUser.run(db, { id: 1 });
-
-const client = await db.connect();
-await client.query("begin");
-await getUser.run(client, { id: 1 });
-await client.query("commit");
-client.release();
+const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL! }));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 How `pg` runs queries:
 
-- **Options and wrappers.** A client created with `binary: true` isn't supported, and neither is `pg.native`. A retry wrapper around a `Pool` must stay a `Pool`, as a subclass or a proxy; on any other object, `.run()` throws before it runs the query.
+- **Options and wrappers.** A client created with `binary: true` isn't supported, and neither is `pg.native`. A retry wrapper around a `Pool` must stay a `Pool`, as a subclass or a proxy. On any other object, `reylo()` throws.
 - **Unnamed queries.** Queries on `pg` run unnamed, so Postgres plans each call. Wrappers that add a `name` aren't supported. Use [postgres.js](https://reylo.dev/docs/postgres#postgresjs) or [`Bun.sql`](https://reylo.dev/docs/postgres#bunsql) if you want statements prepared once per connection.
+- **Streams.** [`.stream()`](https://reylo.dev/docs/typescript/api#stream) takes a `Pool`, since each stream holds a connection of its own.
 - **Cancellation.** On a `Pool`, [`{ signal }`](https://reylo.dev/docs/typescript/api#cancellation) cancels a running query, writes included, and stops waiting for a free connection. A statement that finishes before the cancel lands resolves. Reylo checks out a connection for the query and closes it after a cancel, so a late cancel can't stop another caller's query. A `Client` or a client taken from the pool checks the signal before sending only. So does a `Pool` with `pipeline: true` or a custom `query()` or `connect()`, without ending the wait for a connection.
 
 ### postgres.js
 
-Pass the `sql` function, or a transaction, savepoint or reserved connection taken from it:
+Pass the client `postgres()` returns, or a transaction, savepoint or reserved connection taken from it:
 
 `main.ts`:
 
 ```ts
 import postgres from "postgres";
+import { reylo } from "reylo/postgres";
 import getUser from "./pg_get_user.sql";
 
-const db = postgres(process.env.DATABASE_URL!, {
+const sql = postgres(process.env.DATABASE_URL!, {
   // plan each run with its values, so optional filters keep their indexes
   connection: { plan_cache_mode: "force_custom_plan" },
 });
-const user = await getUser.run(db, { id: 1 });
-
-await db.begin(async (tx) => {
-  await getUser.run(tx, { id: 1 });
-  await tx.savepoint((sp) => getUser.run(sp, { id: 1 }));
-});
-
-const reserved = await db.reserve();
-await getUser.run(reserved, { id: 1 });
-reserved.release();
+const db = reylo(sql);
+const user = await db.run(getUser, { id: 1 });
 ```
 
 How postgres.js runs queries:
 
 - **Prepared statements.** Reylo prepares queries on each connection, as postgres.js prepares its own. Behind a transaction pooler like PgBouncer, pass `prepare: false` and Reylo runs unprepared too.
 - **Custom plans.** Setting `plan_cache_mode` plans each run with its values. Without it, Postgres can switch to a generic plan after five runs, slowing [optional filters](https://reylo.dev/docs/typescript/dynamic-queries).
-- **Row transforms.** Using `transform.row` needs postgres.js 4.2, and isn't supported on a hand-written query without `columns`.
+- **Row transforms.** Using `transform.row` needs postgres.js 4.2.
+- **Streams.** [`.stream()`](https://reylo.dev/docs/typescript/api#stream) needs postgres.js 3.4 or later, and the client `postgres()` returns. Each stream reserves a connection of its own.
 - **Cancellation.** On postgres.js 4.2 and later, `{ signal }` cancels queued and running queries on Postgres, writes included. A statement that finishes before the cancel lands resolves; older versions check the signal before sending only. On a pool, Reylo reserves a connection for the query so no other caller's query queues behind it. Waiting for that connection is bounded by the signal and `queue_timeout`, not `query_timeout` (which starts only when the query is sent). Use postgres.js 4.3.0 or later; on 4.2, a late cancel can still stop the connection's next query with `57014`. Inside a transaction or reserved connection, a late cancel can still stop another concurrent query on that connection.
 
 ### `pg-promise`
@@ -1060,17 +1050,12 @@ Pass the `db` that `pgp()` returns, or the context a task or transaction hands i
 
 ```ts
 import pgPromise from "pg-promise";
+import { reylo } from "reylo/pg-promise";
 import getUser from "./pg_get_user.sql";
 
 const pgp = pgPromise();
-const db = pgp(process.env.DATABASE_URL!);
-const user = await getUser.run(db, { id: 1 });
-
-await db.task((t) => getUser.run(t, { id: 1 }));
-await db.tx(async (t) => {
-  await getUser.run(t, { id: 1 });
-  await t.tx((sp) => getUser.run(sp, { id: 1 }));
-});
+const db = reylo(pgp(process.env.DATABASE_URL!));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 A `receive` event that rewrites results isn't supported. Neither is a database initialized with `pgNative: true`.
@@ -1083,19 +1068,16 @@ Pass the pool, or the connection or transaction a callback is handed:
 
 ```ts
 import { createPool } from "slonik";
+import { reylo } from "reylo/slonik";
 import getUser from "./pg_get_user.sql";
 
-const db = await createPool(process.env.DATABASE_URL!);
-const user = await getUser.run(db, { id: 1 });
-
-await db.connect((connection) => getUser.run(connection, { id: 1 }));
-await db.transaction(async (tx) => {
-  await getUser.run(tx, { id: 1 });
-  await tx.transaction((sp) => getUser.run(sp, { id: 1 }));
-});
+const db = reylo(await createPool(process.env.DATABASE_URL!));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 Reylo's queries get their own values, whatever type parsers the pool has. This needs Slonik 49.12.0 or later. Reylo loads the app's own `slonik` at run time, so a bundled server keeps `slonik` external. An interceptor that rewrites rows, with `transformRow`, isn't supported.
+
+Slonik's `transactionRetryLimit` retries a transaction callback up to five times on serialization failures by default. Calling `db.transaction()` ignores that setting, runs the callback once, and rejects with the error like every other driver.
 
 ### `Bun.sql`
 
@@ -1105,22 +1087,15 @@ Pass the client, or a transaction, savepoint or reserved connection taken from i
 
 ```ts
 import { SQL } from "bun";
+import { reylo } from "reylo/bun-sql";
 import getUser from "./pg_get_user.sql";
 
-const db = new SQL(process.env.DATABASE_URL!, {
+const sql = new SQL(process.env.DATABASE_URL!, {
   // plan each run with its values, so optional filters keep their indexes
   connection: { plan_cache_mode: "force_custom_plan" },
 });
-const user = await getUser.run(db, { id: 1 });
-
-await db.begin(async (tx) => {
-  await getUser.run(tx, { id: 1 });
-  await tx.savepoint((sp) => getUser.run(sp, { id: 1 }));
-});
-
-const reserved = await db.reserve();
-await getUser.run(reserved, { id: 1 });
-reserved.release();
+const db = reylo(sql);
+const user = await db.run(getUser, { id: 1 });
 ```
 
 Bun.sql prepares each statement once per connection. Setting `plan_cache_mode` keeps a query with [optional filters](https://reylo.dev/docs/typescript/dynamic-queries) using its indexes.
@@ -1135,48 +1110,56 @@ Pass the [`PGlite`](https://www.npmjs.com/package/@electric-sql/pglite) instance
 
 ```ts
 import { PGlite } from "@electric-sql/pglite";
+import { reylo } from "reylo/pglite";
 import getUser from "./pg_get_user.sql";
 
-const db = new PGlite("./pgdata");
-const user = await getUser.run(db, { id: 1 });
-
-await db.transaction((tx) => getUser.run(tx, { id: 1 }));
+const db = reylo(new PGlite("./pgdata"));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 ### Neon
 
-Pass the `neon()` function, which sends each query over HTTP. Or pass a `Pool` or `Client`, which hold a WebSocket and run transactions:
+Pass the `neon()` function to `reylo/neon`, which sends each query over HTTP. A `Pool` or `Client` holds a WebSocket, and goes to `reylo/pg`:
 
-`main.ts`:
+**HTTP**:
 
 ```ts
-import { neon, Pool } from "@neondatabase/serverless";
+import { neon } from "@neondatabase/serverless";
+import { reylo } from "reylo/neon";
 import getUser from "./pg_get_user.sql";
 
-const sql = neon(process.env.DATABASE_URL!);
-const user = await getUser.run(sql, { id: 1 });
-
-const pool = new Pool({ connectionString: process.env.DATABASE_URL! });
-const client = await pool.connect();
-await client.query("begin");
-await getUser.run(client, { id: 1 });
-await client.query("commit");
-client.release();
+const db = reylo(neon(process.env.DATABASE_URL!));
+const user = await db.run(getUser, { id: 1 });
 ```
 
-Over HTTP, `neon()` aborts the request and rejects with `signal.reason` immediately, before Postgres answers. To avoid aborting a write that still commits, Reylo passes `{ signal }` only for `.readOnly` queries; writes run to completion. A `Pool` or `Client` checks the signal before sending only.
+**WebSocket**:
+
+```ts
+import { Pool } from "@neondatabase/serverless";
+import { reylo } from "reylo/pg";
+import getUser from "./pg_get_user.sql";
+
+const db = reylo(new Pool({ connectionString: process.env.DATABASE_URL! }));
+const user = await db.run(getUser, { id: 1 });
+```
+
+Over HTTP, Neon supports [`.batch()`](https://reylo.dev/docs/typescript/api#batch) instead of `.transaction()`. A `Pool` supports transactions and streams.
+
+An abort with `{ signal }` ends the HTTP request and rejects with `signal.reason` immediately, before Postgres answers. To avoid aborting a write that still commits, Reylo passes the signal only for `.readOnly` queries; writes run to completion. A `Pool` or `Client` checks the signal before sending only.
 
 ### `@vercel/postgres`
 
-Pass its `sql` client:
+Pass its `sql` client to `reylo/pg`:
 
 `main.ts`:
 
 ```ts
 import { sql } from "@vercel/postgres";
+import { reylo } from "reylo/pg";
 import getUser from "./pg_get_user.sql";
 
-const user = await getUser.run(sql, { id: 1 });
+const db = reylo(sql);
+const user = await db.run(getUser, { id: 1 });
 ```
 
 The package is deprecated on npm, but Reylo still runs on it, with `createPool()` and `createClient()` too.
@@ -1189,19 +1172,11 @@ Pass its `Pool`, a `Connection`, or a transaction or savepoint taken from one:
 
 ```ts
 import { Pool } from "drizzle-orm/postgres/client";
+import { reylo } from "reylo/drizzle";
 import getUser from "./pg_get_user.sql";
 
-const db = new Pool({ url: process.env.DATABASE_URL! });
-const user = await getUser.run(db, { id: 1 });
-
-await db.transaction(async (tx) => {
-  await getUser.run(tx, { id: 1 });
-  await tx.transaction((sp) => getUser.run(sp, { id: 1 }));
-});
-
-const connection = await db.acquire();
-await getUser.run(connection, { id: 1 });
-db.release(connection);
+const db = reylo(new Pool({ url: process.env.DATABASE_URL! }));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 Drizzle Postgres ships in `drizzle-orm` from 1.0.0-rc.6. On Neon, import from `drizzle-orm/postgres/client/neon-ws`, which connects over a WebSocket. Its HTTP clients, such as `neon-http`, aren't supported.
@@ -1210,22 +1185,33 @@ On a pool and its pooled connections, `{ signal }` sends a Postgres cancel reque
 
 ### Drizzle
 
-Pass a Drizzle connection made over `pg`, postgres.js, Neon, PGlite, `Bun.sql` or [Drizzle Postgres](https://reylo.dev/docs/postgres#drizzle-postgres). A transaction or savepoint taken from it works too. Over Neon's HTTP driver, Drizzle has no transactions:
+Pass a Drizzle connection to the `reylo()` of the driver under it. To join a transaction Drizzle opened, wrap its `tx`:
 
 `main.ts`:
 
 ```ts
 import { drizzle } from "drizzle-orm/node-postgres";
+import { reylo } from "reylo/pg";
 import getUser from "./pg_get_user.sql";
 
 const db = drizzle(process.env.DATABASE_URL!);
-const user = await getUser.run(db, { id: 1 });
+const user = await reylo(db).run(getUser, { id: 1 });
 
 await db.transaction(async (tx) => {
-  await getUser.run(tx, { id: 1 });
-  await tx.transaction((sp) => getUser.run(sp, { id: 1 }));
+  await reylo(tx).run(getUser, { id: 1 });
 });
 ```
+
+The entry point for each of Drizzle's drivers:
+
+| Drizzle over | Import `reylo` from |
+| --- | --- |
+| `node-postgres`, `neon-serverless`, `vercel-postgres` | `reylo/pg` |
+| `postgres-js` | `reylo/postgres` |
+| `neon-http` | `reylo/neon` |
+| `pglite` | `reylo/pglite` |
+| `bun-sql` | `reylo/bun-sql` |
+| [Drizzle Postgres](https://reylo.dev/docs/postgres#drizzle-postgres) | `reylo/drizzle` |
 
 Cancellation with `{ signal }` follows the underlying driver.
 
@@ -1237,15 +1223,11 @@ Pass a Knex instance over `pg`, or a transaction or savepoint taken from it. Eac
 
 ```ts
 import knex from "knex";
+import { reylo } from "reylo/knex";
 import getUser from "./pg_get_user.sql";
 
-const db = knex({ client: "pg", connection: process.env.DATABASE_URL! });
-const user = await getUser.run(db, { id: 1 });
-
-await db.transaction(async (trx) => {
-  await getUser.run(trx, { id: 1 });
-  await trx.transaction((sp) => getUser.run(sp, { id: 1 }));
-});
+const db = reylo(knex({ client: "pg", connection: process.env.DATABASE_URL! }));
+const user = await db.run(getUser, { id: 1 });
 ```
 
 Cancellation with `{ signal }` follows the underlying driver. An abort also stops waiting for a connection from Knex's pool.
@@ -1274,7 +1256,7 @@ const program = Effect.gen(function* () {
 await Effect.runPromise(program.pipe(Effect.provide(db)));
 ```
 
-Requires Effect 4.1.6 or later. Passing an Effect `SqlClient` to `.run()` throws. Database errors fail the Effect with `SqlError`, while refused values and row-count mismatches are defects.
+Requires Effect 4.1.6 or later. Database errors fail the Effect with `SqlError`, while refused values and row-count mismatches are defects.
 
 ### Standard Query
 

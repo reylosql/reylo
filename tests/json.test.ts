@@ -5,10 +5,10 @@ import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
 import { reyloImport } from "../src/query-module.ts";
-import { closeSessions, declarations, driver, DRIVERS, INDEX, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, transform } from "./helpers.ts";
+import { closeSessions, declarations, driver, DRIVERS, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, transform } from "./helpers.ts";
+import { imported, on, type AnyQuery } from "./run.ts";
 
 // A `json` or `jsonb` value that nothing in the schema or the statement gives a shape is any JSON
 // value, `Json`, which `reylo` exports and a module imports where one of its types names it; so is
@@ -87,7 +87,7 @@ test("SQLite: a value nothing types inside JSON the statement builds is Json, wh
   try {
     // A coalesce of a parameter takes no SQL NULL for it, so its null is the JSON text null, which
     // the coalesce keeps; one cast to nullable(json) takes SQL NULL, which the coalesce replaces.
-    assert.deepEqual({ ...((await (await built(root, "keep", keep)).run(lite, { doc: null, keep: null })) as object) }, { doc: "null", keep: '"kept"' });
+    assert.deepEqual({ ...((await on(lite).run((await built(root, "keep", keep)), { doc: null, keep: null })) as object) }, { doc: "null", keep: '"kept"' });
   } finally {
     lite.close();
   }
@@ -102,12 +102,12 @@ test("SQLite: a document `.run()` returns from JSON a statement builds goes back
   try {
     const read = await built(root, "build", "select json_object('inf', 1e999, 'neg', -1e999) as doc\n");
     const write = await built(root, "insert", "insert into docs (id, doc) values (:id, :doc::json)\n");
-    const { doc } = (await read.run(lite)) as { doc: Record<string, number> };
+    const { doc } = (await on(lite).run(read)) as { doc: Record<string, number> };
     assert.deepEqual(doc, { inf: Infinity, neg: -Infinity });
-    await write.run(lite, { id: 1, doc: { ...doc, z: -0 } });
+    await on(lite).run(write, { id: 1, doc: { ...doc, z: -0 } });
     assert.deepEqual({ ...lite.prepare("select doc, doc ->> '$.inf' as inf, doc ->> '$.neg' as neg from docs").get() }, { doc: `{"inf":9e999,"neg":-9e999,"z":-0e0}`, inf: Infinity, neg: -Infinity });
     assert.ok(Object.is(JSON.parse(String(lite.prepare("select doc from docs").get()!.doc)).z, -0));
-    await assert.rejects(async () => write.run(lite, { id: 2, doc: { n: NaN } }), /: Parameter "doc" at \/n is NaN, which SQLite holds no value for: write null or a string in its place\.$/);
+    await assert.rejects(async () => on(lite).run(write, { id: 2, doc: { n: NaN } }), /: Parameter "doc" at \/n is NaN, which SQLite holds no value for: write null or a string in its place\.$/);
   } finally {
     lite.close();
     await closeSessions();
@@ -124,7 +124,7 @@ test("SQLite: a value that is one of the documents a statement builds is typed a
   try {
     const raw = "select id, case when id = 1 then json_object('a', id) when id = 2 then json_array(name) end as top, json_object('d', iif(id > 2, json_object('n', name), json_array(id))) as inside, case when id = 1 then json_object('a', id) else 'none' end as mixed from users order by id\n";
     assert.deepEqual(types((await declarations(root, { "choice.sql": raw }))["choice.sql"]!).at(-1), "export type Row = { id: number; top: [string] | { a: number } | null; inside: { d: [number] | { n: string } }; mixed: string };");
-    const rows = (await (await built(root, "choice", raw)).run(lite)) as object[];
+    const rows = (await on(lite).run(await built(root, "choice", raw))) as object[];
     assert.deepEqual(rows.map((r) => ({ ...r })), [
       { id: 1, top: { a: 1 }, inside: { d: [1] }, mixed: '{"a":1}' },
       { id: 2, top: ["b"], inside: { d: [2] }, mixed: "none" },
@@ -146,16 +146,14 @@ function project(url: string, driver: string): string {
   return root;
 }
 
-type Built = { run(client: unknown, params?: unknown): Promise<unknown> };
-
 /** The module a build step writes for `raw`, imported: its default export. */
-async function built(root: string, name: string, raw: string): Promise<Built> {
+async function built(root: string, name: string, raw: string): Promise<AnyQuery> {
   const file = join(root, `${name}.sql`);
   writeFileSync(file, raw);
   const { code } = await sqlModule(file, raw);
   const out = join(root, `${name}.mjs`);
   writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-  return ((await import(pathToFileURL(out).href)) as { default: Built }).default;
+  return await imported(out);
 }
 
 /** A module's Params and Row lines. */
@@ -176,20 +174,20 @@ test("Postgres: a jsonb value nothing constrains is Json, and its parameter's nu
     await closeSessions();
     const write = await built(root, "insert", insert);
     // payload, a NOT NULL column, takes JSON's null; meta, which takes SQL NULL, takes it for null.
-    const { id } = (await write.run(sql, { payload: null, meta: null })) as { id: number };
-    const { id: other } = (await write.run(sql, { payload: { a: [1, "x"] } })) as { id: number };
-    await assert.rejects(async () => write.run(sql, { meta: {} }), { name: "TypeError", message: /Parameter "payload" is missing, and the statement takes no null for it: pass a value\.$/ });
+    const { id } = (await on(sql).run(write, { payload: null, meta: null })) as { id: number };
+    const { id: other } = (await on(sql).run(write, { payload: { a: [1, "x"] } })) as { id: number };
+    await assert.rejects(async () => on(sql).run(write, { meta: {} }), { name: "TypeError", message: /Parameter "payload" is missing, and the statement takes no null for it\.$/ });
     const stored = await sql.unsafe(`select id, payload is null as payload_null, payload = 'null'::jsonb as json_null, payload::text as payload, meta is null as meta_null from events order by id`);
     assert.deepEqual(stored.map((row: Record<string, unknown>) => ({ ...row })), [
       { id, payload_null: false, json_null: true, payload: "null", meta_null: true },
       { id: other, payload_null: false, json_null: false, payload: `{"a": [1, "x"]}`, meta_null: true },
     ]);
     const read = await built(root, "stage", stage);
-    assert.deepEqual({ ...((await read.run(sql, { stage: { a: "draft" } })) as object) }, { stage: { a: "draft" }, a: "draft" });
-    assert.deepEqual({ ...((await read.run(sql, { stage: null })) as object) }, { stage: null, a: null });
+    assert.deepEqual({ ...((await on(sql).run(read, { stage: { a: "draft" } })) as object) }, { stage: { a: "draft" }, a: "draft" });
+    assert.deepEqual({ ...((await on(sql).run(read, { stage: null })) as object) }, { stage: null, a: null });
     // A coalesce of a parameter takes no SQL NULL for it, so its null is JSON's null, which the
     // coalesce keeps; one cast to nullable(jsonb) takes SQL NULL, which the coalesce replaces.
-    assert.deepEqual({ ...((await (await built(root, "keep", keep)).run(sql, { doc: null, keep: null })) as object) }, { doc: null, keep: "kept" });
+    assert.deepEqual({ ...((await on(sql).run((await built(root, "keep", keep)), { doc: null, keep: null })) as object) }, { doc: null, keep: "kept" });
   } finally {
     await closeSessions();
     await own.drop();
@@ -217,17 +215,17 @@ test("Postgres: a float inside JSON is the number Postgres writes there, a numer
     await closeSessions();
     // The module reads each numeric's digits, and holds the Postgres array inside the document to one level.
     const { code } = await sqlModule(join(root, "built.sql"), built_);
-    assert.match(code, /nonFinite: \[null,\{"keys":\[\["amount","decimal"\],\["total","decimal"\],\["pair",\{"items":false,"flat":true\}\]\]\}\]/);
+    assert.match(code, / numbersReader\(readExactJson, \{"keys":\[\["amount","decimal"\],\["total","decimal"\],\["pair",\{"items":false,"flat":true\}\]\]\}\)/);
     const read = await built(root, "built", built_);
     const expected = [
       { id: 1, doc: { rate: "NaN", amount: "Infinity", total: "NaN", ratio: 0.5, score: 1, pair: ["NaN", "NaN"] } },
       { id: 2, doc: { rate: "-Infinity", amount: "NaN", total: "12.50", ratio: 0, score: 0, pair: ["-Infinity", "-Infinity"] } },
       { id: 3, doc: { rate: 1.5, amount: "2", total: "3.25", ratio: null, score: null, pair: [1.5, 1.5] } },
     ];
-    for (const db of [own.sql, client]) assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
+    for (const db of [own.sql, client]) assert.deepEqual(((await on(db).run(read)) as object[]).map((row) => ({ ...row })), expected);
     const rows = await built(root, "whole", whole);
     for (const db of [own.sql, client]) {
-      assert.deepEqual({ ...((await rows.run(db)) as object) }, { rows: expected.map(({ id, doc: { pair: _, ...doc } }) => ({ id, ...doc })) });
+      assert.deepEqual({ ...((await on(db).run(rows)) as object) }, { rows: expected.map(({ id, doc: { pair: _, ...doc } }) => ({ id, ...doc })) });
     }
     // A row keeps the last column of each name; a column named `__proto__` or `constructor` is one
     // like any other, and each document is as Postgres wrote it.
@@ -235,7 +233,7 @@ test("Postgres: a float inside JSON is the number Postgres writes there, a numer
     assert.doesNotMatch((await sqlModule(join(root, "shadowed.sql"), shadowed)).code, /nonFinite: \[/);
     const same = await built(root, "shadowed", shadowed);
     for (const db of [own.sql, client]) {
-      const row = { ...((await same.run(db)) as object) };
+      const row = { ...((await on(db).run(same)) as object) };
       assert.deepEqual(row, { x: { n: "NaN" }, y: { n: "NaN" }, ["__proto__"]: { n: "NaN" }, constructor: { n: "NaN" } });
       assert.ok(Object.hasOwn(row, "__proto__"));
     }
@@ -264,7 +262,7 @@ test("Postgres: a numeric inside JSON is its exact digits, a string, as a numeri
       { id: 1, amount: "1.23456789012345678901", doc: { amount: "1.23456789012345678901", total: "12.50000000000000000000" }, b: { amounts: ["1.23456789012345678901"] } },
       { id: 2, amount: "NaN", doc: { amount: "NaN", total: null }, b: { amounts: ["NaN"] } },
     ];
-    for (const db of [own.sql, client]) assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
+    for (const db of [own.sql, client]) assert.deepEqual(((await on(db).run(read)) as object[]).map((row) => ({ ...row })), expected);
   } finally {
     await client.end();
     await closeSessions();
@@ -295,9 +293,9 @@ test("Postgres: jsonb's || and - on objects its constructors build are the objec
       JSON.parse(`{ "doc": { "id": 2, "cost": "0.100000000000", "ok": null, "tag": 2, "__proto__": "beta" } }`),
     ];
     for (const db of [own.sql, client]) {
-      assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
-      assert.deepEqual(((await within.run(db, { upto: 1 })) as object[]).map((row) => ({ ...row })), [{ doc: { id: 1, tag: "alpha", qty: 2, ok: true } }]);
-      await assert.rejects(within.run(db, { upto: 2 }), /Column "doc" holds, inside its JSON at \/qty, the integer 9007199254740992, which is past 2\^53 - 1/);
+      assert.deepEqual(((await on(db).run(read)) as object[]).map((row) => ({ ...row })), expected);
+      assert.deepEqual(((await on(db).run(within, { upto: 1 })) as object[]).map((row) => ({ ...row })), [{ doc: { id: 1, tag: "alpha", qty: 2, ok: true } }]);
+      await assert.rejects(async () => on(db).run(within, { upto: 2 }), /Column "doc" holds, inside its JSON at \/qty, the integer 9007199254740992, which is past 2\^53 - 1/);
     }
   } finally {
     await client.end();
@@ -324,7 +322,7 @@ test("Postgres: JSON a statement builds keeps its types and its numbers' digits 
     await closeSessions();
     const read = await built(root, "beside", beside);
     for (const db of [own.sql, client]) {
-      const [found] = (await read.run(db)) as { a11: unknown; ranked: unknown; plain: unknown }[];
+      const [found] = (await on(db).run(read)) as { a11: unknown; ranked: unknown; plain: unknown }[];
       assert.deepEqual([found!.a11, found!.ranked, found!.plain], [{ id: 1 }, { rank: 1 }, { "a\\b": 1, price: "1234567890123456.123456789012" }]);
     }
   } finally {
@@ -358,10 +356,10 @@ test("Postgres: JSON beside or around a window function reads by its types, a nu
         { doc: { rank: 1, total: "1234567890123456.123456789012" }, beside: { price: "1234567890123456.123456789012" } },
         { doc: { rank: 2, total: "1234567890123456.223456789012" }, beside: { price: "0.100000000000" } },
       ];
-      for (const db of [own.sql, client]) assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected, name);
+      for (const db of [own.sql, client]) assert.deepEqual(((await on(db).run(read)) as object[]).map((row) => ({ ...row })), expected, name);
     }
     const past = await built(root, "refused", refused);
-    for (const db of [own.sql, client]) await assert.rejects(past.run(db), /Column "doc" holds, inside its JSON at \/qty, the integer 9007199254740992, which is past 2\^53 - 1/);
+    for (const db of [own.sql, client]) await assert.rejects(async () => on(db).run(past), /Column "doc" holds, inside its JSON at \/qty, the integer 9007199254740992, which is past 2\^53 - 1/);
   } finally {
     await client.end();
     await closeSessions();
@@ -402,22 +400,22 @@ test("Postgres: JSON alternatives that hold their numbers under different keys e
     await closeSessions();
     const read = Object.fromEntries(await Promise.all(Object.entries(statements).map(async ([file, sql]) => [file, await built(root, file.replace(".sql", ""), sql)] as const)));
     for (const db of [own.sql, client]) {
-      await assert.rejects(read["wide.sql"]!.run(db), /Column "doc" holds, inside its JSON at \/0\/val, the integer 9007199254740992, which is past 2\^53 - 1/);
-      assert.deepEqual(((await read["money.sql"]!.run(db)) as { doc: unknown }[]).map((row) => row.doc), [
+      await assert.rejects(async () => on(db).run(read["wide.sql"]!), /Column "doc" holds, inside its JSON at \/0\/val, the integer 9007199254740992, which is past 2\^53 - 1/);
+      assert.deepEqual(((await on(db).run(read["money.sql"]!)) as { doc: unknown }[]).map((row) => row.doc), [
         [{ money: "1234567890123456.123456789012" }, { other: "2469135780246912.246913578024" }],
         [{ other: "30.000000000002" }],
         [{ money: "0.100000000000" }, { other: "0.200000000000" }],
       ]);
-      assert.deepEqual(((await read["deep.sql"]!.run(db)) as { doc: unknown }[]).map((row) => row.doc), [
+      assert.deepEqual(((await on(db).run(read["deep.sql"]!)) as { doc: unknown }[]).map((row) => row.doc), [
         [{ extra: { due: "1234567890123456.123456789012" } }, { extra: { recommended: "2469135780246912.246913578024" } }],
         [{ extra: { recommended: "30.000000000002" } }],
         [{ extra: { due: "0.100000000000" } }, { extra: { recommended: "0.200000000000" } }],
       ]);
-      assert.deepEqual(((await read["shared.sql"]!.run(db)) as { doc: unknown }[]).map((row) => row.doc), [[{ price: 1234567890123456 }, { price: 1 }], [{ price: 2 }], [{ price: 0.1 }, { price: 3 }]]);
-      await assert.rejects(read["kinds.sql"]!.run(db), /Column "doc" holds, inside its JSON at \/0\/val, the integer 9007199254740992, which is past 2\^53 - 1/);
-      await assert.rejects(read["dimensions.sql"]!.run(db), /a Postgres array of more than one dimension/);
-      await assert.rejects(read["nests.sql"]!.run(db), /Column "doc" holds, inside its JSON at \/0\/0\/0, the integer 9007199254740992, which is past 2\^53 - 1/);
-      assert.deepEqual(((await read["kindsDecimal.sql"]!.run(db)) as { doc: unknown }[]).map((row) => row.doc), [
+      assert.deepEqual(((await on(db).run(read["shared.sql"]!)) as { doc: unknown }[]).map((row) => row.doc), [[{ price: 1234567890123456 }, { price: 1 }], [{ price: 2 }], [{ price: 0.1 }, { price: 3 }]]);
+      await assert.rejects(on(db).run(read["kinds.sql"]!), /Column "doc" holds, inside its JSON at \/0\/val, the integer 9007199254740992, which is past 2\^53 - 1/);
+      await assert.rejects(on(db).run(read["dimensions.sql"]!), /a Postgres array of more than one dimension/);
+      await assert.rejects(on(db).run(read["nests.sql"]!), /Column "doc" holds, inside its JSON at \/0\/0\/0, the integer 9007199254740992, which is past 2\^53 - 1/);
+      assert.deepEqual(((await on(db).run(read["kindsDecimal.sql"]!)) as { doc: unknown }[]).map((row) => row.doc), [
         [{ cost: "1234567890123456.123456789012" }, ["2469135780246912.246913578024"]],
         [["30.000000000002"]],
         [{ cost: "0.100000000000" }, ["0.200000000000"]],
@@ -452,15 +450,15 @@ test("Postgres: a CASE or a coalesce of JSON the statement builds is typed as on
     await closeSessions();
     const read = Object.fromEntries(await Promise.all(Object.entries(statements).map(async ([file, sql]) => [file, await built(root, file.replace(".sql", ""), sql)] as const)));
     for (const db of [own.sql, client]) {
-      assert.deepEqual(((await read["shapes.sql"]!.run(db)) as object[]).map((row) => ({ ...row })), [
+      assert.deepEqual(((await on(db).run(read["shapes.sql"]!)) as object[]).map((row) => ({ ...row })), [
         { doc: { id: 1, note: "a" }, some: { a: 1 }, next: { next: 2 } },
         { doc: [2, "15.000000000001"], some: [1, 2, 3], next: { next: 3 } },
         { doc: { id: 3, note: "c" }, some: null, next: { last: true } },
       ]);
-      assert.deepEqual({ ...((await read["inside.sql"]!.run(db)) as object) }, { docs: [{ cost: "1234567890123456.123456789012" }, { cost: "15.000000000001" }, { kept: { id: 3, cost: "0.100000000000", note: "c" } }] });
-      await assert.rejects(read["count.sql"]!.run(db, { id: 1 }), /Column "doc" holds, inside its JSON at \/n, the integer 9007199254740992, which is past 2\^53 - 1/);
-      assert.deepEqual({ ...((await read["count.sql"]!.run(db, { id: 3 })) as object) }, { doc: { note: "c" } });
-      assert.deepEqual(((await read["stored.sql"]!.run(db)) as { doc: unknown }[]).map((row) => row.doc), [{ n: 1 }, null, null]);
+      assert.deepEqual({ ...((await on(db).run(read["inside.sql"]!)) as object) }, { docs: [{ cost: "1234567890123456.123456789012" }, { cost: "15.000000000001" }, { kept: { id: 3, cost: "0.100000000000", note: "c" } }] });
+      await assert.rejects(async () => on(db).run(read["count.sql"]!, { id: 1 }), /Column "doc" holds, inside its JSON at \/n, the integer 9007199254740992, which is past 2\^53 - 1/);
+      assert.deepEqual({ ...((await on(db).run(read["count.sql"]!, { id: 3 })) as object) }, { doc: { note: "c" } });
+      assert.deepEqual(((await on(db).run(read["stored.sql"]!)) as { doc: unknown }[]).map((row) => row.doc), [{ n: 1 }, null, null]);
     }
   } finally {
     await client.end();
@@ -481,12 +479,12 @@ test("Postgres: a JSON parameter keeps the -0 `.run()` returns from JSON a state
     const [read, write] = [await built(root, "build", build), await built(root, "insert", insert)];
     let id = 0;
     for (const db of [own.sql, client]) {
-      const { zero, other } = (await read.run(db)) as { zero: { z: number }; other: object };
+      const { zero, other } = (await on(db).run(read)) as { zero: { z: number }; other: object };
       assert.ok(Object.is(zero.z, -0));
       assert.deepEqual(other, { nan: "NaN", inf: "Infinity" });
-      await write.run(db, { id: ++id, j: zero, b: zero });
-      await write.run(db, { id: 100 + id, j: other, b: other });
-      await assert.rejects(async () => write.run(db, { id: 9, j: { nan: NaN }, b: other }), /: Parameter "j" at \/nan is NaN, which JSON holds no number for: write null or a string in its place\.$/);
+      await on(db).run(write, { id: ++id, j: zero, b: zero });
+      await on(db).run(write, { id: 100 + id, j: other, b: other });
+      await assert.rejects(async () => on(db).run(write, { id: 9, j: { nan: NaN }, b: other }), /: Parameter "j" at \/nan is NaN, which JSON holds no number for: write null or a string in its place\.$/);
     }
     // json keeps the document as written; jsonb holds no -0.
     const stored = await own.sql.unsafe(`select j::text as j, b::text as b from docs where id < 100 order by id`);
@@ -508,10 +506,10 @@ test("MySQL: a JSON parameter keeps -0, which MySQL's JSON reads from -0e0, and 
     const read = await built(root, "read", "select j from docs where id = :id\n");
     let id = 0;
     for (const db of [own.db, mariadb]) {
-      await write.run(db, { id: ++id, j: { z: -0, n: [-0, 1.5] } });
-      const { j } = (await read.run(db, { id })) as { j: { z: number; n: number[] } };
+      await on(db).run(write, { id: ++id, j: { z: -0, n: [-0, 1.5] } });
+      const { j } = (await on(db).run(read, { id })) as { j: { z: number; n: number[] } };
       assert.ok(Object.is(j.z, -0) && Object.is(j.n[0], -0), JSON.stringify(j));
-      await assert.rejects(async () => write.run(db, { id: 9, j: { n: NaN } }), /: Parameter "j" at \/n is NaN, which MySQL holds no value for: write null or a string in its place\.$/);
+      await assert.rejects(async () => on(db).run(write, { id: 9, j: { n: NaN } }), /: Parameter "j" at \/n is NaN, which MySQL holds no value for: write null or a string in its place\.$/);
     }
   } finally {
     await mariadb.end();
@@ -542,12 +540,12 @@ returning id, amount\n`;
     const read = await built(root, "nested", nested);
     for (const [i, db] of [own.sql, client].entries()) {
       const id = i * 10;
-      assert.deepEqual(((await write.run(db, { rounds: [{ id: id + 1, amount: 5 }, { id: id + 2, amount: 9007199254740993n }] })) as object[]).map((r) => ({ ...r })), [{ id: id + 1, amount: 5n }, { id: id + 2, amount: 9007199254740993n }]);
-      await assert.rejects(write.run(db, { rounds: [{ id: id + 3, amount: 9007199254740995 }] }), /Parameter "rounds" at \/0\/amount must be integer, and 9007199254740996 is past 2\^53 - 1/);
+      assert.deepEqual(((await on(db).run(write, { rounds: [{ id: id + 1, amount: 5 }, { id: id + 2, amount: 9007199254740993n }] })) as object[]).map((r) => ({ ...r })), [{ id: id + 1, amount: 5n }, { id: id + 2, amount: 9007199254740993n }]);
+      await assert.rejects(async () => on(db).run(write, { rounds: [{ id: id + 3, amount: 9007199254740995 }] }), /Parameter "rounds" at \/0\/amount must be integer, and 9007199254740996 is past 2\^53 - 1/);
     }
     for (const db of [own.sql, client]) {
-      assert.deepEqual({ ...((await read.run(db, { upto: 1 })) as object) }, { rounds: [{ id: 1, amount: 5 }], summary: { total: 5, n: 1 } });
-      await assert.rejects(read.run(db, { upto: 2 }), /Column "rounds" holds, inside its JSON at \/1\/amount, the integer 9007199254740992, which is past 2\^53 - 1/);
+      assert.deepEqual({ ...((await on(db).run(read, { upto: 1 })) as object) }, { rounds: [{ id: 1, amount: 5 }], summary: { total: 5, n: 1 } });
+      await assert.rejects(async () => on(db).run(read, { upto: 2 }), /Column "rounds" holds, inside its JSON at \/1\/amount, the integer 9007199254740992, which is past 2\^53 - 1/);
     }
   } finally {
     await client.end();
@@ -572,14 +570,14 @@ select r.id, r.amount from json_table(:rounds::json('{
     const read = await built(root, "nested", nested);
     for (const [i, db] of [own.db, mariadb].entries()) {
       const id = i * 10;
-      await write.run(db, { rounds: [{ id: id + 1, amount: 5 }, { id: id + 2, amount: 9007199254740993n }] });
-      await assert.rejects(write.run(db, { rounds: [{ id: id + 3, amount: 9007199254740995 }] }), /Parameter "rounds" at \/0\/amount must be integer, and 9007199254740996 is past 2\^53 - 1/);
-      await assert.rejects(write.run(db, { rounds: [{ id: id + 3, amount: 2n ** 64n }] }), /the BigInt 18446744073709551616, which MySQL reads from JSON as a float/);
+      await on(db).run(write, { rounds: [{ id: id + 1, amount: 5 }, { id: id + 2, amount: 9007199254740993n }] });
+      await assert.rejects(async () => on(db).run(write, { rounds: [{ id: id + 3, amount: 9007199254740995 }] }), /Parameter "rounds" at \/0\/amount must be integer, and 9007199254740996 is past 2\^53 - 1/);
+      await assert.rejects(async () => on(db).run(write, { rounds: [{ id: id + 3, amount: 2n ** 64n }] }), /the BigInt 18446744073709551616, which MySQL reads from JSON as a float/);
     }
     assert.deepEqual(await own.rows("select id, cast(amount as char) as amount from rounds order by id"), [{ id: 1, amount: "5" }, { id: 2, amount: "9007199254740993" }, { id: 11, amount: "5" }, { id: 12, amount: "9007199254740993" }]);
     for (const db of [own.db, mariadb]) {
-      assert.deepEqual({ ...((await read.run(db, { upto: 1 })) as object) }, { rounds: [{ id: 1, amount: 5 }] });
-      await assert.rejects(read.run(db, { upto: 2 }), /Column "rounds" holds, inside its JSON at \/1\/amount, the integer 9007199254740992, which is past 2\^53 - 1/);
+      assert.deepEqual({ ...((await on(db).run(read, { upto: 1 })) as object) }, { rounds: [{ id: 1, amount: 5 }] });
+      await assert.rejects(async () => on(db).run(read, { upto: 2 }), /Column "rounds" holds, inside its JSON at \/1\/amount, the integer 9007199254740992, which is past 2\^53 - 1/);
     }
   } finally {
     await mariadb.end();
@@ -612,10 +610,10 @@ test("MySQL: a DECIMAL inside JSON is its exact digits, a string, as a DECIMAL c
     const windowed = await built(root, "window", window);
     const mixed = await built(root, "grouped", grouped);
     for (const db of [own.db, mariadb]) {
-      assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), expected);
-      assert.deepEqual(((await alone.run(db)) as { doc: unknown }).doc, { amount: "1.23456789012345678901" });
-      assert.deepEqual(((await mixed.run(db)) as { doc: unknown }).doc, { amount: "1.23456789012345678901", top: "12.50", n: 1 });
-      assert.deepEqual(((await windowed.run(db)) as { doc: unknown }).doc, { amount: "1.23456789012345678901", total: "1.23456789012345678901" });
+      assert.deepEqual(((await on(db).run(read)) as object[]).map((row) => ({ ...row })), expected);
+      assert.deepEqual(((await on(db).run(alone)) as { doc: unknown }).doc, { amount: "1.23456789012345678901" });
+      assert.deepEqual(((await on(db).run(mixed)) as { doc: unknown }).doc, { amount: "1.23456789012345678901", top: "12.50", n: 1 });
+      assert.deepEqual(((await on(db).run(windowed)) as { doc: unknown }).doc, { amount: "1.23456789012345678901", total: "1.23456789012345678901" });
     }
   } finally {
     await mariadb.end();
@@ -695,35 +693,35 @@ test("Postgres: an object aggregate's values are typed as its value is, under an
       const cost = "1234567890123456.123456789012";
       const alpha = { id: 1, bucket: "busy", tag: "alpha", cost, note: "warm", ok: true };
       const beta = { id: 2, bucket: "busy", tag: "beta", cost: "15.000000000001", note: null, ok: false };
-      assert.deepEqual({ ...((await standardMaps.run(db)) as object) }, { costs: { alpha: cost, beta: beta.cost }, notes: { alpha: "warm" }, present: { alpha: "warm" } });
-      await assert.rejects(standardInts.run(db, { above: 0 }), /at \/alpha, the integer 9007199254740992/);
-      const { doc } = await edited.run(db) as { doc: { by_tag: object; short: object; present: object; total: object } };
+      assert.deepEqual({ ...((await on(db).run(standardMaps)) as object) }, { costs: { alpha: cost, beta: beta.cost }, notes: { alpha: "warm" }, present: { alpha: "warm" } });
+      await assert.rejects(async () => on(db).run(standardInts, { above: 0 }), /at \/alpha, the integer 9007199254740992/);
+      const { doc } = await on(db).run(edited) as { doc: { by_tag: object; short: object; present: object; total: object } };
       assert.deepEqual(doc.by_tag, { alpha: [alpha], beta: [beta] });
       assert.deepEqual(doc.short, { alpha: [alpha, "warm"], beta: [beta] });
       assert.deepEqual(doc.present, { alpha: [alpha], beta: [beta] });
       assert.deepEqual(doc.total, { cost: "1234567890123471.123456789013" });
-      assert.deepEqual({ ...((await withRepeat.run(db)) as object) }, { doc: { cost, by_tag: { alpha: { n: 2 } } } });
-      await assert.rejects(withFloat.run(db), /at \/alpha\/1\/v, the integer 10000000000000000/);
-      await assert.rejects(withMap.run(db), /at \/0\/alpha, the integer 9007199254740992/);
-      await assert.rejects(withList.run(db), /at \/0\/1, the integer 9007199254740992/);
-      await assert.rejects(withNested.run(db), /at \/0\/0\/alpha, the integer 9007199254740992/);
-      assert.deepEqual({ ...((await withContainers.run(db)) as object) }, { doc: [{ v: { alpha: 1 } }, { v: [1e16] }] });
-      assert.deepEqual({ ...((await withDimensions.run(db)) as object) }, { doc: [{ v: [1] }, { v: [["alpha"]] }] });
-      await assert.rejects(invalidArray.run(db), /a Postgres array of more than one dimension/);
-      await assert.rejects(deepArray.run(db), /at \/0\/0\/0, the integer 9007199254740992/);
-      const rows = ((await byBucket.run(db)) as object[]).map((row) => ({ ...row }));
+      assert.deepEqual({ ...((await on(db).run(withRepeat)) as object) }, { doc: { cost, by_tag: { alpha: { n: 2 } } } });
+      await assert.rejects(async () => on(db).run(withFloat), /at \/alpha\/1\/v, the integer 10000000000000000/);
+      await assert.rejects(async () => on(db).run(withMap), /at \/0\/alpha, the integer 9007199254740992/);
+      await assert.rejects(async () => on(db).run(withList), /at \/0\/1, the integer 9007199254740992/);
+      await assert.rejects(async () => on(db).run(withNested), /at \/0\/0\/alpha, the integer 9007199254740992/);
+      assert.deepEqual({ ...((await on(db).run(withContainers)) as object) }, { doc: [{ v: { alpha: 1 } }, { v: [1e16] }] });
+      assert.deepEqual({ ...((await on(db).run(withDimensions)) as object) }, { doc: [{ v: [1] }, { v: [["alpha"]] }] });
+      await assert.rejects(async () => on(db).run(invalidArray), /a Postgres array of more than one dimension/);
+      await assert.rejects(async () => on(db).run(deepArray), /at \/0\/0\/0, the integer 9007199254740992/);
+      const rows = ((await on(db).run(byBucket)) as object[]).map((row) => ({ ...row }));
       assert.deepEqual(rows, [
         { bucket: "busy", totals: { alpha: "1234567890123456.123456789012", beta: "15.000000000001" }, notes: { alpha: { note: "warm", paid: true }, beta: { note: null, paid: false } } },
         { bucket: "small", totals: { ["__proto__"]: "3.150000000000", "36/a~7": "1.225000000000" }, notes: { ["__proto__"]: { note: "fine", paid: null }, "36/a~7": { note: "steady", paid: true } } },
       ]);
       // A key named `__proto__` is a key like any other, never the object's prototype.
       assert.ok(Object.hasOwn((rows[1] as { totals: object }).totals, "__proto__"));
-      assert.deepEqual({ ...((await guarded.run(db, { above: 10 })) as object) }, { totals: {} });
-      assert.deepEqual({ ...((await guarded.run(db, { above: 3 })) as object) }, { totals: { "36/a~7": "1.225000000000" } });
-      assert.deepEqual({ ...((await counted.run(db, { above: 2 })) as object) }, { quantities: { ["__proto__"]: 3, "36/a~7": 9 } });
-      assert.deepEqual({ ...((await counted.run(db, { above: 10 })) as object) }, { quantities: null });
-      assert.deepEqual(([await widest.run(db)].flat()[0] as { doc: object }).doc, { cost: "1234567890123456.123456789012" });
-      await assert.rejects(counted.run(db, { above: 0 }), /Column "quantities" holds, inside its JSON at \/alpha, the integer 9007199254740992, which is past 2\^53 - 1/);
+      assert.deepEqual({ ...((await on(db).run(guarded, { above: 10 })) as object) }, { totals: {} });
+      assert.deepEqual({ ...((await on(db).run(guarded, { above: 3 })) as object) }, { totals: { "36/a~7": "1.225000000000" } });
+      assert.deepEqual({ ...((await on(db).run(counted, { above: 2 })) as object) }, { quantities: { ["__proto__"]: 3, "36/a~7": 9 } });
+      assert.deepEqual({ ...((await on(db).run(counted, { above: 10 })) as object) }, { quantities: null });
+      assert.deepEqual(([await on(db).run(widest)].flat()[0] as { doc: object }).doc, { cost: "1234567890123456.123456789012" });
+      await assert.rejects(async () => on(db).run(counted, { above: 0 }), /Column "quantities" holds, inside its JSON at \/alpha, the integer 9007199254740992, which is past 2\^53 - 1/);
     }
   } finally {
     await client.end();
@@ -759,25 +757,25 @@ test("Postgres: JSON_ARRAYAGG, JSON_ARRAY(SELECT …) and the strict JSON aggreg
     const padded = await built(root, "padded", "select json_array(select json_build_object('n', unnest(array[4, 5]), 'cost', 2.50::numeric) order by unnest(array[3, 2, 1])) as docs\n");
     const keyed = await built(root, "keyed", "select json_array(select unnest(array[tag, bucket])) as items from amounts where id = :id::int\n");
     for (const db of [own.sql, client]) {
-      assert.deepEqual(((await byBucket.run(db)) as object[]).map((row) => ({ ...row })), [
+      assert.deepEqual(((await on(db).run(byBucket)) as object[]).map((row) => ({ ...row })), [
         { bucket: "busy", costs: ["1234567890123456.123456789012", "15.000000000001"], notes: ["warm"], rows: [{ tag: "alpha", paid: true }, { tag: "beta", paid: false }] },
         // A group of NULLs alone is an empty array, never NULL.
         { bucket: "quiet", costs: ["7.000000000000"], notes: [], rows: [{ tag: "gamma", paid: null }] },
         { bucket: "small", costs: ["3.150000000000", "1.225000000000"], notes: ["fine", "steady"], rows: [{ tag: "__proto__", paid: null }, { tag: "36/a~7", paid: true }] },
       ]);
-      assert.deepEqual({ ...((await list.run(db, { above: 2 })) as object) }, { costs: ["3.150000000000", "1.225000000000", "7.000000000000"] });
+      assert.deepEqual({ ...((await on(db).run(list, { above: 2 })) as object) }, { costs: ["3.150000000000", "1.225000000000", "7.000000000000"] });
       // Postgres 19 coalesces JSON_ARRAY over an empty query to [].
-      assert.deepEqual({ ...((await list.run(db, { above: 10 })) as object) }, { costs: emptyArray ? [] : null });
-      assert.deepEqual({ ...((await counted.run(db, { above: 1 })) as object) }, { quantities: [3, 9] });
-      assert.deepEqual({ ...((await counted.run(db, { above: 10 })) as object) }, { quantities: null });
-      assert.deepEqual({ ...((await strict.run(db, { above: 1 })) as object) }, { notes: ["fine", "steady"] });
-      assert.deepEqual({ ...((await strict.run(db, { above: 10 })) as object) }, { notes: null });
-      assert.deepEqual({ ...((await wrapped.run(db, { last: 1 })) as object) }, { doc: { costs: ["1234567890123456.123456789012"] } });
-      assert.deepEqual({ ...((await wrapped.run(db, { last: 0 })) as object) }, { doc: { costs: null } });
-      assert.deepEqual({ ...((await padded.run(db)) as object) }, { docs: [{ n: null, cost: "2.50" }, { n: 5, cost: "2.50" }, { n: 4, cost: "2.50" }] });
-      assert.deepEqual({ ...((await keyed.run(db, { id: 1 })) as object) }, { items: ["alpha", "busy"] });
-      assert.equal(await keyed.run(db, { id: 10 }), null);
-      await assert.rejects(counted.run(db, { above: 0 }), /Column "quantities" holds, inside its JSON at \/0, the integer 9007199254740992, which is past 2\^53 - 1/);
+      assert.deepEqual({ ...((await on(db).run(list, { above: 10 })) as object) }, { costs: emptyArray ? [] : null });
+      assert.deepEqual({ ...((await on(db).run(counted, { above: 1 })) as object) }, { quantities: [3, 9] });
+      assert.deepEqual({ ...((await on(db).run(counted, { above: 10 })) as object) }, { quantities: null });
+      assert.deepEqual({ ...((await on(db).run(strict, { above: 1 })) as object) }, { notes: ["fine", "steady"] });
+      assert.deepEqual({ ...((await on(db).run(strict, { above: 10 })) as object) }, { notes: null });
+      assert.deepEqual({ ...((await on(db).run(wrapped, { last: 1 })) as object) }, { doc: { costs: ["1234567890123456.123456789012"] } });
+      assert.deepEqual({ ...((await on(db).run(wrapped, { last: 0 })) as object) }, { doc: { costs: null } });
+      assert.deepEqual({ ...((await on(db).run(padded)) as object) }, { docs: [{ n: null, cost: "2.50" }, { n: 5, cost: "2.50" }, { n: 4, cost: "2.50" }] });
+      assert.deepEqual({ ...((await on(db).run(keyed, { id: 1 })) as object) }, { items: ["alpha", "busy"] });
+      assert.equal(await on(db).run(keyed, { id: 10 }), null);
+      await assert.rejects(async () => on(db).run(counted, { above: 0 }), /Column "quantities" holds, inside its JSON at \/0, the integer 9007199254740992, which is past 2\^53 - 1/);
     }
   } finally {
     await client.end();
@@ -809,18 +807,18 @@ test("MySQL: an object aggregate's values are typed as its value is, under any k
     const counted = await built(root, "quantities", quantities);
     const widest = await built(root, "wide", wide);
     for (const db of [own.db, mariadb]) {
-      const rows = ((await byBucket.run(db)) as object[]).map((row) => ({ ...row }));
+      const rows = ((await on(db).run(byBucket)) as object[]).map((row) => ({ ...row }));
       assert.deepEqual(rows, [
         { bucket: "busy", totals: { alpha: "1234567890123456.123456789012", beta: "15.000000000001" }, notes: { alpha: { note: "warm", paid: 1 }, beta: { note: null, paid: 0 } } },
         { bucket: "small", totals: { ["__proto__"]: "3.150000000000", "36/a~7": "1.225000000000" }, notes: { ["__proto__"]: { note: "fine", paid: null }, "36/a~7": { note: "steady", paid: 1 } } },
       ]);
       assert.ok(Object.hasOwn((rows[1] as { totals: object }).totals, "__proto__"));
-      assert.deepEqual({ ...((await guarded.run(db, { above: 10 })) as object) }, { totals: {} });
-      assert.deepEqual({ ...((await guarded.run(db, { above: 3 })) as object) }, { totals: { "36/a~7": "1.225000000000" } });
-      assert.deepEqual({ ...((await counted.run(db, { above: 2 })) as object) }, { quantities: { ["__proto__"]: 3, "36/a~7": 9 } });
-      assert.deepEqual({ ...((await counted.run(db, { above: 10 })) as object) }, { quantities: null });
-      assert.deepEqual(([await widest.run(db)].flat()[0] as { doc: object }).doc, { cost: "1234567890123456.123456789012" });
-      await assert.rejects(counted.run(db, { above: 0 }), /Column "quantities" holds, inside its JSON at \/alpha, the integer 9007199254740992, which is past 2\^53 - 1/);
+      assert.deepEqual({ ...((await on(db).run(guarded, { above: 10 })) as object) }, { totals: {} });
+      assert.deepEqual({ ...((await on(db).run(guarded, { above: 3 })) as object) }, { totals: { "36/a~7": "1.225000000000" } });
+      assert.deepEqual({ ...((await on(db).run(counted, { above: 2 })) as object) }, { quantities: { ["__proto__"]: 3, "36/a~7": 9 } });
+      assert.deepEqual({ ...((await on(db).run(counted, { above: 10 })) as object) }, { quantities: null });
+      assert.deepEqual(([await on(db).run(widest)].flat()[0] as { doc: object }).doc, { cost: "1234567890123456.123456789012" });
+      await assert.rejects(async () => on(db).run(counted, { above: 0 }), /Column "quantities" holds, inside its JSON at \/alpha, the integer 9007199254740992, which is past 2\^53 - 1/);
     }
   } finally {
     await mariadb.end();
@@ -851,18 +849,18 @@ test("MySQL: json_array is a tuple of its values, each as inside json_object: a 
     const count = await built(root, "counts", counts);
     const siblings = [await built(root, "beside", beside), await built(root, "many", many)];
     for (const db of [own.db, mariadb]) {
-      assert.deepEqual(((await read.run(db)) as object[]).map((row) => ({ ...row })), [
+      assert.deepEqual(((await on(db).run(read)) as object[]).map((row) => ({ ...row })), [
         { doc: [1, "bravo", "1234567890123456.123456789012"], nested: { pair: [true, "1234567890123456.123456789012"] }, none: [] },
         { doc: [2, "delta", "-100.000000000001"], nested: { pair: [false, "-100.000000000001"] }, none: [] },
         { doc: [3, "echo", "12.340000000000"], nested: { pair: [false, "12.340000000000"] }, none: [] },
       ]);
       // json_arrayagg's order is the server's.
-      const { list: items } = (await list.run(db)) as { list: [string, string][] };
+      const { list: items } = (await on(db).run(list)) as { list: [string, string][] };
       assert.deepEqual(items.toSorted(([a], [b]) => a.localeCompare(b)), [["delta", "-100.000000000001"], ["echo", "12.340000000000"]]);
-      await assert.rejects(count.run(db, { id: 1 }), /Column "doc" holds, inside its JSON at \/0, the integer 9007199254740992, which is past 2\^53 - 1/);
-      assert.deepEqual({ ...((await count.run(db, { id: 2 })) as object) }, { doc: [null] });
-      assert.deepEqual({ ...((await count.run(db, { id: 3 })) as object) }, { doc: [7] });
-      for (const sibling of siblings) assert.deepEqual(((await sibling.run(db)) as { doc: unknown }).doc, { price: "1234567890123456.123456789012" });
+      await assert.rejects(async () => on(db).run(count, { id: 1 }), /Column "doc" holds, inside its JSON at \/0, the integer 9007199254740992, which is past 2\^53 - 1/);
+      assert.deepEqual({ ...((await on(db).run(count, { id: 2 })) as object) }, { doc: [null] });
+      assert.deepEqual({ ...((await on(db).run(count, { id: 3 })) as object) }, { doc: [7] });
+      for (const sibling of siblings) assert.deepEqual(((await on(db).run(sibling)) as { doc: unknown }).doc, { price: "1234567890123456.123456789012" });
     }
   } finally {
     await mariadb.end();
@@ -894,18 +892,18 @@ test("MySQL: a CASE, an IF or a coalesce of JSON the statement builds is one of 
     const count = await built(root, "counts", counts);
     const string = await built(root, "strings", strings);
     for (const db of [own.db, mariadb]) {
-      assert.deepEqual(((await shaped.run(db)) as object[]).map((row) => ({ ...row })), [
+      assert.deepEqual(((await on(db).run(shaped)) as object[]).map((row) => ({ ...row })), [
         { doc: { tag: "bravo", code: "new" }, next: { v: 2 } },
         { doc: { id: 2, ok: false }, next: { v: 3 } },
         { doc: { tag: "echo", code: "paid" }, next: { missing: 3 } },
       ]);
-      const rows = ((await cost.run(db)) as { doc: unknown; mixed: { cost: unknown } }[]).map((row) => ({ ...row }));
+      const rows = ((await on(db).run(cost)) as { doc: unknown; mixed: { cost: unknown } }[]).map((row) => ({ ...row }));
       assert.deepEqual(rows.map((row) => row.doc), [{ id: 1, cost: "1234567890123456.123456789012" }, { tag: "delta", cost: "-100.000000000001" }, { tag: "echo", cost: "12.340000000000" }]);
       assert.deepEqual(rows.map((row) => typeof row.mixed.cost), ["number", "number", "number"]);
-      await assert.rejects(count.run(db, { id: 1 }), /Column "doc" holds, inside its JSON at \/n, the integer 9007199254740992, which is past 2\^53 - 1/);
-      assert.deepEqual({ ...((await count.run(db, { id: 2 })) as object) }, { doc: { n: null } });
-      assert.deepEqual({ ...((await count.run(db, { id: 3 })) as object) }, { doc: { tag: "echo" } });
-      assert.deepEqual(((await string.run(db)) as { doc: unknown }[]).map((row) => row.doc), [{ child: '{"x": 1}' }, { child: "{}" }, { child: "{}" }]);
+      await assert.rejects(async () => on(db).run(count, { id: 1 }), /Column "doc" holds, inside its JSON at \/n, the integer 9007199254740992, which is past 2\^53 - 1/);
+      assert.deepEqual({ ...((await on(db).run(count, { id: 2 })) as object) }, { doc: { n: null } });
+      assert.deepEqual({ ...((await on(db).run(count, { id: 3 })) as object) }, { doc: { tag: "echo" } });
+      assert.deepEqual(((await on(db).run(string)) as { doc: unknown }[]).map((row) => row.doc), [{ child: '{"x": 1}' }, { child: "{}" }, { child: "{}" }]);
     }
   } finally {
     await mariadb.end();
@@ -925,10 +923,10 @@ test("MySQL: a BIT inside JSON is the text MySQL writes of its bytes at any widt
       const all = await built(root, `all_${column}`, `select json_arrayagg(${column}) as bits from flags\n`);
       for (const client of [own.db, mariadb]) {
         const docs = [];
-        for (const id of [1, 2, 3]) docs.push(JSON.parse(JSON.stringify(await one.run(client, { id }))));
+        for (const id of [1, 2, 3]) docs.push(JSON.parse(JSON.stringify(await on(client).run(one, { id }))));
         assert.deepEqual(docs, [...texts.map((t) => ({ doc: { v: `base64:type16:${t}` } })), { doc: { v: null } }]);
         // json_arrayagg's order is the server's, so the values are compared as a set.
-        const { bits } = (await all.run(client)) as { bits: unknown[] };
+        const { bits } = (await on(client).run(all)) as { bits: unknown[] };
         assert.deepEqual(new Set(bits), new Set([...texts.map((t) => `base64:type16:${t}`), null]));
       }
     }
@@ -952,18 +950,18 @@ test("MySQL: a JSON value nothing constrains is Json, and its parameter's null i
     assert.deepEqual(types(declared["keep.sql"]!), [WITH_BOTH, "export type Params = { doc: JsonInput; keep?: JsonInput };", "export type Row = { doc: Json; keep: Json };"]);
     await closeSessions();
     const write = await built(root, "insert", insert);
-    await write.run(own.db, { payload: null, meta: null });
-    await write.run(own.db, { payload: { a: [1, "x"] } });
+    await on(own.db).run(write, { payload: null, meta: null });
+    await on(own.db).run(write, { payload: { a: [1, "x"] } });
     assert.deepEqual(await own.rows("select payload is null as payload_null, json_type(payload) as kind, meta is null as meta_null from events order by id"), [
       { payload_null: 0, kind: "NULL", meta_null: 1 },
       { payload_null: 0, kind: "OBJECT", meta_null: 1 },
     ]);
-    assert.deepEqual(((await (await built(root, "read", read)).run(own.db)) as object[]).map((row) => ({ ...row })), [
+    assert.deepEqual(((await on(own.db).run((await built(root, "read", read)))) as object[]).map((row) => ({ ...row })), [
       { payload: null, meta: null, a: null },
       { payload: { a: [1, "x"] }, meta: null, a: [1, "x"] },
     ]);
     // As on Postgres: a coalesce keeps JSON's null, and replaces the SQL NULL of nullable(json).
-    assert.deepEqual({ ...((await (await built(root, "keep", keep)).run(own.db, { doc: null, keep: null })) as object) }, { doc: null, keep: "kept" });
+    assert.deepEqual({ ...((await on(own.db).run((await built(root, "keep", keep)), { doc: null, keep: null })) as object) }, { doc: null, keep: "kept" });
   } finally {
     await closeSessions();
     await own.drop();
@@ -974,14 +972,14 @@ test("MySQL: a JSON_TABLE column that names no collation passes its value throug
   const own = await mysqlDatabase("reylo_json_table_collation", "create table people (id int primary key, name varchar(40) not null, legacy varchar(40) collate utf8mb4_unicode_ci not null); insert into people values (1, 'Ada', 'Ada'), (2, 'Alan', 'Alan'); create table notes (id int primary key, body text not null)");
   const root = project(own.url, "mysql2");
   const table = (column: string) => `json_table(:names::json('{"type": "array", "items": {"type": "string"}}'), '$[*]' columns (${column} path '$')) as j`;
-  const rows = async (query: { run(db: unknown, params: unknown): Promise<unknown> }, params: unknown) => ((await query.run(own.db, params)) as object[]).map((r) => ({ ...r }));
+  const rows = async (query: AnyQuery, params: unknown) => ((await on(own.db).run(query, params)) as object[]).map((r) => ({ ...r }));
   try {
     const collation = ((await own.rows("select @@collation_database as collation")) as { collation: string }[])[0]!.collation;
     // A value passed through: a column of the statement's rows, a value inserted, a value inside JSON, a null test.
     const out = await built(root, "out", `select j.n, json_object('n', j.n) as o from ${table("n varchar(40)")} where j.n is not null\n`);
     assert.deepEqual(await rows(out, { names: ["😀", "a"] }), [{ n: "😀", o: { n: "😀" } }, { n: "a", o: { n: "a" } }]);
     const insert = await built(root, "insert", `insert into notes (id, body) select 9, j.n from ${table("n varchar(40)")}\n`);
-    await insert.run(own.db, { names: ["Ada"] });
+    await on(own.db).run(insert, { names: ["Ada"] });
     assert.deepEqual(await own.rows("select body from notes where id = 9"), [{ body: "Ada" }]);
     // Where the connection's collation would decide the result, the column is named with the collation to write.
     const refusal = (column: string) => new RegExp(`The json_table column \`${column}\` names no collation, so the connection's collation would decide the result here: write the collation of what it meets after its type, as \`collate ${collation}\` for the database's`);
@@ -1011,7 +1009,7 @@ test("MySQL: a JSON_TABLE column that names no collation passes its value throug
     assert.deepEqual(await rows(expanded, { names: [{ name: "Ada" }, { name: "Alan" }] }), [{ id: 1 }, { id: 2 }]);
     const one = await built(root, "one", "insert into notes :n::row(id int not null, body text not null) on duplicate key update body = if(notes.body = n.body, concat(n.body, '!'), n.body)\n");
     for (const [body, stored] of [["a", "a"], ["A", "A!"], ["b", "b"]] as const) {
-      await one.run(own.db, { n: { id: 1, body } });
+      await on(own.db).run(one, { n: { id: 1, body } });
       assert.deepEqual(await own.rows("select body from notes where id = 1"), [{ body: stored }]);
     }
   } finally {
@@ -1033,7 +1031,7 @@ test("MySQL: an insert's text member compares in the database's collation, from 
       const one = await built(root, `one-${named}`, `insert into n :p::row(id int not null, b text)${update}`);
       const many = await built(root, `many-${named}`, `insert into n :p::rows(id int not null, b text)${update}`);
       for (const [b, stored] of cases) {
-        for (const run of [() => one.run(own.db, { p: { id: 1, b } }), () => many.run(own.db, { p: [{ id: 1, b }] })]) {
+        for (const run of [() => on(own.db).run(one, { p: { id: 1, b } }), () => on(own.db).run(many, { p: [{ id: 1, b }] })]) {
           await own.db.query("delete from n");
           await own.db.query("insert into n values (1, 'seed')");
           await run();
@@ -1054,10 +1052,10 @@ test("MySQL: an insert's enum member takes exactly its labels, in a database of 
     await own.db.query(`alter database ${new URL(own.url).pathname.slice(1)} collate utf8mb4_bin`);
     const one = await built(root, "one", "insert into e :n::row(id int not null, s enum('ready','done') not null)\n");
     const many = await built(root, "many", "insert into e :n::rows(id int not null, s enum('ready','done') not null)\n");
-    await one.run(own.db, { n: { id: 1, s: "ready" } });
-    await many.run(own.db, { n: [{ id: 2, s: "done" }] });
+    await on(own.db).run(one, { n: { id: 1, s: "ready" } });
+    await on(own.db).run(many, { n: [{ id: 2, s: "done" }] });
     // MySQL would store "2" as the second label and "READY" as the first: the run time refuses each.
-    for (const s of ["READY", "2"]) await assert.rejects(one.run(own.db, { n: { id: 3, s } }), new RegExp(`one of "ready", "done"; got "${s}"`));
+    for (const s of ["READY", "2"]) await assert.rejects(async () => on(own.db).run(one, { n: { id: 3, s } }), new RegExp(`one of "ready", "done"; got "${s}"`));
     assert.deepEqual(await own.rows("select id, s from e order by id"), [{ id: 1, s: "ready" }, { id: 2, s: "done" }]);
   } finally {
     await closeSessions();

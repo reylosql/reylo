@@ -197,7 +197,7 @@ Decimals and money come back as their exact text, with their scale:
 ```ts
 import totals from "./ss_totals.sql";
 
-const sums = await totals.run(db);
+const sums = await db.run(totals);
 //    ^? const sums: {
 //           user_id: number;
 //           spent: string;
@@ -224,7 +224,7 @@ A date or a time comes back as its ISO 8601 text, with as many digits as its typ
 ```ts
 import recentOrders from "./ss_recent_orders.sql";
 
-const recent = await recentOrders.run(db, { since: "2026-10-01T00:00:00Z" });
+const recent = await db.run(recentOrders, { since: "2026-10-01T00:00:00Z" });
 //    ^? const recent: {
 //           id: bigint;
 //           placed_at: string;
@@ -260,7 +260,7 @@ Compare non-null expressions with columns from a `left join`:
 ```ts
 import usersWithOrders from "./ss_users_with_orders.sql";
 
-const rows = await usersWithOrders.run(db);
+const rows = await db.run(usersWithOrders);
 //    ^? const rows: {
 //           name: string;
 //           shout: string;
@@ -295,7 +295,7 @@ Inserting one row with `output` returns that single row:
 ```ts
 import addUser from "./ss_add_user.sql";
 
-const user = await addUser.run(db, { name: "Ada", email: "ada@example.com" });
+const user = await db.run(addUser, { name: "Ada", email: "ada@example.com" });
 //    ^? const user: {
 //           id: number;
 //           created_at: string;
@@ -376,7 +376,7 @@ A file can hold a whole T-SQL batch:
 ```ts
 import recentByDays from "./ss_recent_by_days.sql";
 
-const recent = await recentByDays.run(db, { days: 7 });
+const recent = await db.run(recentByDays, { days: 7 });
 //    ^? const recent: {
 //           id: bigint;
 //           total: string;
@@ -412,7 +412,7 @@ A subquery that ends in `for json path` is typed as the array it builds, and `.r
 ```ts
 import ordersByUser from "./ss_orders_by_user.sql";
 
-const users = await ordersByUser.run(db);
+const users = await db.run(ordersByUser);
 //    ^? const users: {
 //           id: number;
 //           name: string;
@@ -470,12 +470,13 @@ With [`.try()`](https://reylo.dev/docs/typescript/api#try), an error SQL Server 
 
 ## Driver
 
-Reylo runs SQL Server queries on `mssql`. Pass `.run()` a `ConnectionPool`, a `Transaction`, or a `Request`:
+Reylo runs SQL Server queries on `mssql`. Pass a `ConnectionPool`, or a `Transaction` your app opened:
 
 `main.ts`:
 
 ```ts
 import sql from "mssql";
+import { reylo } from "reylo/mssql";
 import getUser from "./ss_get_user.sql";
 
 const pool = await new sql.ConnectionPool({
@@ -486,12 +487,8 @@ const pool = await new sql.ConnectionPool({
   options: { decimalAsString: true },
 }).connect();
 
-const user = await getUser.run(pool, { id: 1 });
-
-const tx = new sql.Transaction(pool);
-await tx.begin();
-await getUser.run(tx, { id: 1 });
-await tx.commit();
+const db = reylo(pool);
+const user = await db.run(getUser, { id: 1 });
 ```
 
 `ss_get_user.sql`:
@@ -501,6 +498,8 @@ select id, name, email from users where id = @id
 ```
 
 Set `options.decimalAsString` so the pool reads exact decimals once tedious ships it ([tediousjs/tedious#1839](https://github.com/tediousjs/tedious/pull/1839)). Leave `options.useUTC` on, its default. Calling `.run()` on a pool with `useUTC: false` throws. Reylo decodes results itself, so other pool options don't affect Reylo queries. An [`AbortSignal`](https://reylo.dev/docs/typescript/api#cancellation) is checked before a query is sent; a running query finishes normally.
+
+Use `mssql` 11 or later. Versions 8–10 reject `bigint` parameters past 2^53. Versions 7 and older can store non-ASCII `varchar` characters as different ones, so Reylo refuses them there.
 
 ## Migrations
 

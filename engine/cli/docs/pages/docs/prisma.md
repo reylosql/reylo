@@ -29,10 +29,11 @@ Write a query in a `.sql` file, import it, and run it against the same `DATABASE
 
 ```ts
 import pg from "pg";
+import { reylo } from "reylo/pg";
 import getUser from "./get_user.sql";
 
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
-const user = await getUser.run(db, { id: "u_1" });
+const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL! }));
+const user = await db.run(getUser, { id: "u_1" });
 //    ^? const user: {
 //           id: Id<string, "public.users.id">;
 //           email: string;
@@ -76,17 +77,20 @@ If you convert queries with a coding agent, install Reylo's skills:
 npx skills add reylosql/reylo --skill reylo --skill reylo-migrate
 ```
 
-With `pg`, attach an `error` listener to the pool and to each transaction client. Prisma's adapter attached both for you, and without them Node exits when an idle connection drops:
+With `pg`, attach an `error` listener to the pool. Prisma's adapter attached one for you, and without it Node exits when an idle connection drops:
 
 `db.ts`:
 
 ```ts
 import pg from "pg";
+import { reylo } from "reylo/pg";
 
-export const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
-db.on("error", (err) => {
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
+pool.on("error", (err) => {
   console.warn(`database connection lost: ${err.message}`);
 });
+
+export const db = reylo(pool);
 ```
 
 Give any folder skipped by `tsconfig.json` its own `tsconfig` so its `.sql` imports are type-checked.
@@ -309,7 +313,7 @@ Other Prisma Client patterns and their SQL equivalents:
 | `deleteMany` with a relation filter | `delete … using` the related table |
 | Shared filter object (`{ not: "draft" }`) | Repeat the condition in each query, or create a view |
 | Catching `P2002` or `P2034` | [`.try()`](https://reylo.dev/docs/typescript/api#try) and the error's `code` |
-| `$transaction` | A transaction of your driver ([`.run()`](https://reylo.dev/docs/typescript/api#run)); no `timeout`/`maxWait` equivalent |
+| `$transaction` | [`.transaction()`](https://reylo.dev/docs/typescript/api#transactions); no `timeout`/`maxWait` equivalent |
 | `$Enums.X` and model types | `import type { Row, Params } from "./query.sql"` ([enum labels recipe](https://reylo.dev/docs/postgres#recipes)) |
 | `omit` on the client | Name columns explicitly instead of `select *` |
 | `${json}::jsonb` serialized text | `:json::text::jsonb` ([What a parameter takes](https://reylo.dev/docs/postgres#what-a-parameter-takes)) |
@@ -520,5 +524,4 @@ TypeScript can't catch these runtime differences, so audit converted code for ea
 | Timestamps inside JSON | A `timestamptz` inside `jsonb_build_object()` uses the session offset, while columns end in `"Z"`. Compare `Date.parse()` or sort in SQL |
 | Sorting an enum column | An enum sorts by declaration order, while `::text` sorts alphabetically. Keep or add `::text` intentionally |
 | Truthy check on array results | Writing `if (!rows)` on `Row[]` compiles and is always false. Check `rows.length === 0` or enable `no-unnecessary-condition` |
-| `Promise.all()` in a transaction | Where Prisma queued parallel calls, `pg` warns on concurrent queries on one client (`pg` 9 refuses them). Combine into one statement or `await` in turn |
 | Catching database errors | Prisma throws `PrismaClientKnownRequestError` with codes like `"P2002"`, while `.run()` throws the driver's own error (such as `"23505"` on `pg`). Checks for `PrismaClientKnownRequestError` or `"P2002"` stop matching; inspect the driver error directly or use [`.try()`](https://reylo.dev/docs/typescript/api#try) for uniform error fields |

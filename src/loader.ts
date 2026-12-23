@@ -7,20 +7,16 @@
 // emitter.
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
-import { setImmediate } from "node:timers/promises";
 import { Session } from "./analyze.ts";
 import { libraryProblem, ownershipCandidates, sourceName } from "./project.ts";
 import { analysisWithBases } from "./engine-type.ts";
 import type { Codecs, Library } from "./codecs.ts";
-import type { Dialect } from "./execute.ts";
+import type { Dialect } from "./definition.ts";
 import { DIAGNOSTIC, untypedBy, type Analysis, type Lexed } from "./engine-core.ts";
-import { installedDrivers, workspaceWatch, type WatchInputs } from "./installed-drivers.ts";
 import { accept, buildEnvironment, currentBatch, invalidateBuild, observeBatch, type BuildInputs } from "./build-inputs.ts";
 
-type ModuleWatches = WatchInputs & {
-  /** Recheck membership while Vite waits for writes, before another SQL load. */
-  workspace?: ReturnType<typeof workspaceWatch>;
-};
+/** The project files that choose a module's project and settings, which a bundler watches: those there now, and those that would change it once created. */
+type ModuleWatches = { watched: string[]; missing: string[] };
 
 export type SqlModule = ModuleWatches & {
   code: string;
@@ -39,22 +35,16 @@ function warnUnverified(line: string): void {
   console.warn(`reylo: ${line}`);
 }
 
-/**
- * The module of the statement `sql`, read from the file at `path`, built for the app at `app`, the
- * root of the bundle a bundler builds, which says which drivers the module passes
- * (src/installed-drivers.ts); with no app named, as for a module no bundler builds (Node's preload,
- * Jest), it passes every driver.
- */
-export async function sqlModule(path: string, sql: string, app?: string | null, env?: NodeJS.ProcessEnv): Promise<SqlModule> {
-  const result = await bundledModule(path, sql, app, undefined, env);
+/** The module of the statement `sql`, read from the file at `path`. */
+export async function sqlModule(path: string, sql: string, env?: NodeJS.ProcessEnv): Promise<SqlModule> {
+  const result = await bundledModule(path, sql, undefined, env);
   if ("error" in result) throw result.error;
   return result;
 }
 
 /** Even a failed build watches the files that chose the project, so correcting a bad URL or
  * removing a conflicting project file rebuilds the module without an edit to the SQL. */
-export async function bundledModule(path: string, sql: string, app: string | null = null, build?: object, env = buildEnvironment(build)): Promise<SqlModule | (ModuleWatches & { error: Error })> {
-  const compilation = build;
+export async function bundledModule(path: string, sql: string, build?: object, env = buildEnvironment(build)): Promise<SqlModule | (ModuleWatches & { error: Error })> {
   for (let attempt = 0; ; attempt++) {
     const observed: BuildInputs = new Map();
     const candidates = [...new Set(ownershipCandidates(dirname(path), env, true))];
@@ -64,33 +54,28 @@ export async function bundledModule(path: string, sql: string, app: string | nul
     const after = [...new Set(ownershipCandidates(dirname(path), env, true))];
     const moved = candidates.length !== after.length || candidates.some((candidate, i) => candidate !== after[i]);
     const session = await Session.for(dirname(path), env, undefined, observed);
-    let installed: WatchInputs | undefined;
     let result: { code: string; entry: string } | { error: Error };
     try {
-      const module = await moduleInputOf(path, sql, app, session, build, attempt > 0, observed, true, env);
-      installed = module.installed;
-      result = { code: await emit(path, session, module.input), entry: module.entry };
+      const { input, entry } = await moduleInputOf(path, sql, session, env);
+      result = { code: await emit(path, session, input), entry };
     } catch (error) {
       result = { error: error as Error };
     }
-    const { changed, ...inputs } = watchInputs(session, dirname(path), installed, env);
-    if (!moved && !changed && await currentBatch(observed)) {
-      if (!accept(compilation, observed)) return { error: new Error(`${path}: project or package inputs changed during the build; try again.`), ...inputs };
+    const inputs = watchInputs(session, dirname(path), env);
+    if (!moved && await currentBatch(observed)) {
+      if (!accept(build, observed)) return { error: new Error(`${path}: project or package inputs changed during the build; try again.`), ...inputs };
       return { ...result, ...inputs };
     }
-    inputs.workspace?.invalidate();
     if (attempt) {
-      invalidateBuild(compilation);
+      invalidateBuild(build);
       // The last attempt may have left a different project in charge. Watch that project's inputs
       // too, so fixing its configuration can recover the failed build.
-      const current = watchInputs(await Session.for(dirname(path), env), dirname(path), undefined, env);
+      const current = watchInputs(await Session.for(dirname(path), env), dirname(path), env);
       const missing = new Set([...inputs.missing, ...current.missing]);
       const watched = new Set([...inputs.watched, ...current.watched]);
       for (const file of missing) watched.delete(file);
-      return { error: new Error(`${path}: project config or package files changed repeatedly during the build; try again.`), ...inputs, watched: [...watched], missing: [...missing] };
+      return { error: new Error(`${path}: project config or package files changed repeatedly during the build; try again.`), watched: [...watched], missing: [...missing] };
     }
-    // Do not reuse this build's driver-discovery snapshot after a selector changes.
-    build = {};
   }
 }
 
@@ -105,47 +90,19 @@ async function emit(path: string, session: Session, input: ModuleInput): Promise
   return emitted.code;
 }
 
-function watchInputs(session: Session, from: string, installed?: WatchInputs, env: NodeJS.ProcessEnv = process.env): ModuleWatches & { changed: boolean } {
-  const watched = new Set<string>();
-  const missing = new Set<string>();
-  const priorWatched = new Set(installed?.watched ?? []);
-  const priorMissing = new Set(installed?.missing ?? []);
-  let changed = false;
-  for (const file of [...session.project.watched, ...ownershipCandidates(from, env)]) {
-    const exists = existsSync(file);
-    if ((exists && priorMissing.has(file)) || (!exists && priorWatched.has(file))) changed = true;
-    (exists ? watched : missing).add(file);
-  }
-  // Driver discovery already checked each path, shared across queries in this build.
-  for (const file of installed?.watched ?? []) if (!missing.has(file)) watched.add(file);
-  for (const file of installed?.missing ?? []) {
-    watched.delete(file);
-    missing.add(file);
-  }
-  return {
-    watched: [...watched], missing: [...missing], directories: installed?.directories ?? [], changed,
-    listings: installed?.listings ?? new Map(), manifestDirs: installed?.manifestDirs ?? [],
-    ...(installed?.root ? { workspace: workspaceWatch(installed.root, installed.listings) } : {}),
-  };
-}
-
-// Vite dev and Turbopack have no build boundary. Share one validation among loads already
-// waiting for drivers, retiring the token before any of them resumes.
-let pending: Promise<object> | undefined;
-function driverBatch(): Promise<object> {
-  return pending ??= setImmediate().then(() => {
-    pending = undefined;
-    return {};
-  });
+function watchInputs(session: Session, from: string, env: NodeJS.ProcessEnv): ModuleWatches {
+  const watched: string[] = [];
+  const missing: string[] = [];
+  for (const file of new Set([...session.project.watched, ...ownershipCandidates(from, env)])) (existsSync(file) ? watched : missing).push(file);
+  return { watched, missing };
 }
 
 /**
- * What the module of the statement `sql`, read from the file at `path`, is written from, for the app
- * at `app`, typed by the project's database, with the session that analyzed it and the
- * `reylo/.cache/` entry the analysis came from; or the error that fails the build, which starts
- * with `path`.
+ * What the module of the statement `sql`, read from the file at `path`, is written from,
+ * typed by the project's database, with the session that analyzed it and the `reylo/.cache/` entry
+ * the analysis came from; or the error that fails the build, which starts with `path`.
  */
-export async function moduleInputOf(path: string, sql: string, app: string | null = null, session?: Session, build?: object, fresh = false, inputs?: BuildInputs, membership = false, env: NodeJS.ProcessEnv = process.env) {
+export async function moduleInputOf(path: string, sql: string, session?: Session, env: NodeJS.ProcessEnv = process.env) {
   session ??= await Session.for(dirname(path));
   let outcome = await session.analyze(sql);
   // A statement nothing typed may have been analyzed against a schema read a few seconds
@@ -179,13 +136,7 @@ export async function moduleInputOf(path: string, sql: string, app: string | nul
   }
   const dialect = session.project.dialect;
   const input: ModuleInput = { analysis, raw: sql, params, marks: undefined, source: sourceName(path, env), dialect, codecs: session.project.codecs, sqlcommenter: session.project.sqlcommenter, allowNestedArrays: session.project.allowNestedArrays };
-  // The drivers the app declares, or the project file names, which the module passes, so that the
-  // app bundles theirs alone.
-  if (!build && app !== null) build = await driverBatch();
-  const options = { dir: dirname(path), declared: session.project.drivers, build, fresh, inputs, membership };
-  const installed = installedDrivers(dialect, app, options);
-  if (installed) input.drivers = installed.drivers;
-  return { input, session, entry: outcome.entry, installed };
+  return { input, session, entry: outcome.entry };
 }
 
 /**
@@ -204,11 +155,9 @@ export type ModuleInput = {
   codecs: Codecs;
   sqlcommenter: boolean;
   allowNestedArrays: boolean;
-  /** The drivers the module passes, as "reylo/module" exports them, in the order they are tried (src/installed-drivers.ts); undefined for a dialect whose module names none yet. */
-  drivers?: readonly string[];
 };
 
-/** The compiled statement without the file's trailing blank lines: the module's `sql`. The comment naming the file is added where the statement is sent (src/execute.ts, `sentText`). */
+/** The compiled statement without the file's trailing blank lines: the module's `sql`. The comment naming the file is added where the statement is sent (src/statement.ts, `sent`). */
 export function compiledText(m: ModuleInput): string {
   return trimmedStatement(m.analysis.rewritten.sql);
 }

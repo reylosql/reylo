@@ -2,7 +2,7 @@
   "name": "reylo-driver-matrix",
   "private": true,
   "type": "module",
-  "description": "Live test matrix for the database-client dispatch of reylo's run(): every driver version and client shape",
+  "description": "Live test matrix of reylo's adapters: every driver version and client shape",
   "scripts": {
     "matrix": "./run.sh",
     "setup": "./setup.sh"
