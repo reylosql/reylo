@@ -22,7 +22,7 @@
 # And a mark on a column reference written as the bare name a USING (or NATURAL) join merges, or that a
 # bare `*` expands to: SQLite resolves it to one side's column, as if that side's table had named it.
 # It is a byte of the Expr itself, where the struct has one to spare before its flags, so every copy of
-# the reference keeps it.
+# the reference keeps it, and the parser, which sets a token's fields one by one, clears it.
 # Every anchor must occur exactly once, so a SQLite upgrade that moves one fails loudly here.
 import sys
 src_path, out_path = sys.argv[1], sys.argv[2]
@@ -62,6 +62,7 @@ hooks = [
     ("                         ** TK_FUNCTION: NC_SelfRef flag if needs OP_PureFunc */\n",
      "                         ** TK_FUNCTION: NC_SelfRef flag if needs OP_PureFunc */\n"
      "  u8 bMerged;            /* A bare name a USING or NATURAL join merges */\n"),
+    ("      p->op2 = 0;\n", "      p->op2 = 0;\n      p->bMerged = 0;\n"),
     ("        pExpr->iTable = pMatch->iCursor;\n",
      "        pExpr->iTable = pMatch->iCursor;\n"
      "        for(j=0; zTab==0 && j<pSrcList->nSrc; j++){\n"

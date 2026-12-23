@@ -168,6 +168,10 @@ test("SQL Server: a key, its references and the parameters that read and write t
       "write.sql": "insert posts (id, author) output inserted.id, inserted.author values (:id, :author)",
       "edit.sql": "update posts set author = :person output deleted.author as prior, inserted.author as current_author where id = :id",
       "remove.sql": "delete from posts output deleted.id where id = :id",
+      "edit_joined.sql": "update b set author = :person output inserted.id, p.id as reader from posts b join people p on p.id = b.author where b.id = :id and p.id <> :other",
+      "remove_joined.sql": "delete b output deleted.author from posts b join people p on p.id = b.author where p.id = :person and b.id = :id",
+      "cased.sql": "select P.ID as person from People p where ID = :id",
+      "with.sql": "with t as (select id from people) select id from t where id = :id",
     };
     const out = await declarations(root, queries);
     assert.deepEqual(types(out["joined.sql"]!), {
@@ -195,6 +199,10 @@ test("SQL Server: a key, its references and the parameters that read and write t
       row: `{ prior: ${person} | null; current_author: ${person} | null }`,
     });
     assert.deepEqual(types(out["remove.sql"]!), { params: `{ id: ${post} }`, row: `{ id: ${post} }` });
+    assert.deepEqual(types(out["edit_joined.sql"]!), { params: `{ person?: ${person} | null; id: ${post}; other: ${person} }`, row: `{ id: ${post}; reader: ${person} }` });
+    assert.deepEqual(types(out["remove_joined.sql"]!), { params: `{ person: ${person}; id: ${post} }`, row: `{ author: ${person} | null }` });
+    assert.deepEqual(types(out["cased.sql"]!), { params: `{ id: ${person} }`, row: `{ person: ${person} }` });
+    assert.doesNotMatch(out["with.sql"]!, /Id</);
     const joined = await built(root, "joined", queries["joined.sql"]);
     assert.deepEqual(plain(await joined.run(db.pool, { a: 1, b: 2 })), [{ person: 1, post: 10, author: 1 }, { person: 2, post: null, author: null }]);
     const write = await built(root, "write", queries["write.sql"]);
@@ -229,6 +237,11 @@ test("SQL Server: ID evidence follows the visible, trusted constraint and its ac
     const restricted = new URL(db.url);
     restricted.username = user;
     restricted.password = password;
+    await reference(project(restricted.href));
+    // An account denied a catalog view the keys are read from keeps every other type.
+    await db.pool.request().batch(`grant view definition to [${user}]`);
+    await reference(project(restricted.href), "a");
+    await db.pool.request().batch(`deny select on sys.foreign_keys to [${user}]`);
     await reference(project(restricted.href));
     await db.pool.request().batch("alter table children nocheck constraint parent");
     await reference(root);

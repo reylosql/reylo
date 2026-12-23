@@ -736,6 +736,7 @@ mod tests {
             (local, Some("remote"), Some("app"), "people", None),
             (local, None, None, "people", None),
             (local, None, Some("app"), "People", None),
+            ("select X.ID as person from dbo.people x where x.Id = :p", None, Some("app"), "people", Some("dbo.people.id")),
             ("select cast(id as int) as person from people", None, Some("app"), "people", None),
             ("select id from other.dbo.people", None, Some("other"), "people", None),
             ("select id from remote.app.dbo.people", Some("remote"), Some("app"), "people", None),
@@ -751,7 +752,7 @@ mod tests {
                     assert!(!sql.contains("other.") && !sql.contains("remote."));
                     assert_eq!(args[2..], [json!("[dbo].[people]")]);
                     let mut key = vec![Value::Null; 17];
-                    key.extend([json!(0), json!("app"), json!("dbo"), json!("people"), json!("id"), json!("int"), json!("dbo"), json!("people"), json!("id")]);
+                    key.extend([json!(0), json!("app"), json!("dbo"), json!("people"), json!("id"), json!("int"), json!("dbo"), json!("people"), json!("id"), json!(1)]);
                     return Ok(vec![c, key]);
                 }
                 if q == UNDECLARED {
@@ -765,6 +766,22 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_key_lookup_costs_the_keys_alone() {
+        let asked = std::cell::Cell::new(0);
+        let a = analyzed("select id from people", &|q, args| {
+            assert!(q.contains(FIRST_RESULT_SET), "{q}");
+            asked.set(asked.get() + 1);
+            if args.len() > 2 {
+                return Err(crate::api::DbError { message: "The SELECT permission was denied on the object 'foreign_keys', database 'mssqlsystemresource', schema 'sys'.".into(), code: Some("229".into()), position: None });
+            }
+            Ok(vec![column("id", false, "int", 4, 10, 0)])
+        });
+        assert_eq!(asked.get(), 2);
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
+        assert_eq!((a.columns[0].name.as_str(), a.columns[0].identity.as_deref()), ("id", None));
+    }
+
+    #[test]
     fn all_id_sources_come_with_the_one_describe() {
         for (sql, names) in [
             ("select 1 from a cross join b", vec![]),
@@ -772,6 +789,11 @@ mod tests {
             ("select a.id from a join dbo.b b on b.id = a.owner", vec!["[a]", "[dbo].[b]"]),
             ("select id from people for system_time as of '2025-01-01'", vec![]),
             ("delete from people output deleted.id", vec!["[people]"]),
+            ("update a set owner = null output inserted.id from dbo.a a join b on b.id = a.owner", vec!["[dbo].[a]", "[b]"]),
+            ("delete x output deleted.id from a x join b on b.id = x.owner", vec!["[a]", "[b]"]),
+            // A table its FROM does not list, or lists twice under other names, is no one's.
+            ("update c set owner = null output inserted.id from a join b on b.id = a.owner", vec![]),
+            ("update a set owner = null output inserted.id from a x join a y on y.id = x.owner", vec![]),
         ] {
             let asked = std::cell::Cell::new(0);
             analyzed(sql, &|q, args| {

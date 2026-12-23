@@ -230,7 +230,7 @@ select id, user_id from orders where user_id = any(:users)
 
 Reylo distinguishes single-column integer, text, `varchar` and UUID primary keys. Each key is named `schema.table.column`.
 
-You can pass a plain value or an ID of the right type. Explicit casts, expressions, and views keep plain types. Widening an ID to a plain primitive loses the distinction. To turn off the check for a project, set [`js.brand_ids`](https://reylo.dev/docs/configuration#jsbrand_ids) to `false`.
+You can pass a plain value or an ID of the right type. Explicit casts, expressions, and views keep plain types. So does a parameter inside a subquery. Widening an ID to a plain primitive loses the distinction. To turn off the check for a project, set [`js.brand_ids`](https://reylo.dev/docs/configuration#jsbrand_ids) to `false`.
 
 ### Decimals
 
