@@ -103,7 +103,7 @@ test("reylo generate:typescript writes one module that type-checks with no conte
   const text = readFileSync(join(root, "src", "queries.ts"), "utf8");
   assert.match(text, /^\/\/ Written by `reylo generate:typescript` from src\/\*\*\/\*\.sql: edit the queries and run it again, never this file\.\n/);
   // The statement's leading comment documents its export, as it does an import's.
-  assert.match(text, /\/\*\*\n \* One user, by id\.\n[\s\S]*\*\/\nexport const getUser = \/\* @__PURE__ \*\/ reylo\.query\(\{\n  dialect: "sqlite",\n  sql: /);
+  assert.match(text, /\/\*\*\n \* One user, by id\.\n[\s\S]*\*\/\nexport const getUser = \/\* @__PURE__ \*\/ reylo\.query\(1, \{\n  dialect: "sqlite",\n  sql: /);
   // The cast references the namespace members declared right below rather than repeating the same types inline.
   assert.match(text, /\n\}, "-- One user, by id\.\\n[^\n]*"\) as Query<getUser\.Params, getUser\.Row, "maybeOne", "sqlite", getUser\.QueryError> & QueryColumns<getUser\.Row> & \{\n/);
   assert.match(text, /\nexport declare namespace getUser \{\n  type Params = \{ id: number \};\n  type Row = \{ id: number; name: string; bio: string \| null \};\n/);
