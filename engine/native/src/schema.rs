@@ -591,28 +591,70 @@ fn sqlite_cast<'a>(sql: &str, tokens: &'a [SqliteTok]) -> Option<(&'a str, Sqlit
     Some((name, SqliteCast { ty: ty_name.to_string(), input_collation }, &ty[close + 1..]))
 }
 
-/// Only a predicate can supply a comparison's cast, never a result column.
-/// Parentheses inherit the clause until a subquery starts its own. Among the
-/// casts on one column, P2 distinguishes affinities but not type spellings.
+/// Parentheses and a collation on the result don't change the stored cast.
+#[cfg(feature = "sqlite")]
+fn sqlite_after_cast(mut rest: &[SqliteTok]) -> &[SqliteTok] {
+    use SqliteTok::*;
+    loop {
+        rest = match rest {
+            [Punct { ch: b')', .. }, tail @ ..] => tail,
+            [Word { upper, .. }, Word { .. } | QuotedIdent { .. }, tail @ ..] if upper == "COLLATE" => tail,
+            _ => return rest,
+        };
+    }
+}
+
+/// SQLite can substitute a result column's expression into a predicate.
+/// Keep casts written in predicates and those named there by an alias.
+/// P2 distinguishes affinities on the same column but not type spellings.
 #[cfg(feature = "sqlite")]
 pub(crate) fn sqlite_filter_casts(sql: &str) -> HashMap<(String, i64), Option<SqliteCast>> {
     use SqliteTok::*;
     let tokens = sqlite_tokens(sql, true);
-    let mut casts = HashMap::new();
+    let mut candidates = Vec::new();
+    let mut names = std::collections::HashSet::new();
     let mut outer = Vec::new();
     let mut filter = false;
+    let mut after_cast = 0;
     for (i, token) in tokens.iter().enumerate() {
+        if i < after_cast {
+            continue;
+        }
         match token {
             Punct { ch: b'(', .. } => outer.push(filter),
             Punct { ch: b')', .. } => filter = outer.pop().unwrap_or(false),
             Word { upper, .. } if matches!(upper.as_str(), "ON" | "WHERE" | "HAVING") => filter = true,
             Word { upper, .. } if matches!(upper.as_str(), "SELECT" | "RETURNING" | "ORDER" | "LIMIT" | "GROUP" | "SET") => filter = false,
+            // A parameter, collation, qualifier or function isn't a column reference.
+            Word { raw, .. } | QuotedIdent { name: raw, .. } if filter
+                && !matches!(tokens[..i].last(), Some(Punct { ch: b':' | b'@' | b'$', .. }))
+                && !matches!(tokens[..i].last(), Some(Word { upper, .. }) if upper == "COLLATE")
+                && !matches!(tokens.get(i + 1), Some(Punct { ch: b'.' | b'(', .. })) => {
+                names.insert(raw.to_ascii_lowercase());
+            }
             _ => {}
         }
-        if !filter {
+        let Some((name, cast, rest)) = sqlite_cast(sql, &tokens[i..]) else { continue };
+        after_cast = tokens.len() - rest.len();
+        let alias = if filter {
+            None
+        } else {
+            let alias = match sqlite_after_cast(rest) {
+                [Word { upper, .. }, alias, ..] if upper == "AS" => alias,
+                [alias, Word { upper, .. }, ..] if upper == "FROM" => alias,
+                [alias, Punct { ch: b',', .. }, ..] => alias,
+                _ => continue,
+            };
+            let (Word { raw, .. } | QuotedIdent { name: raw, .. }) = alias else { continue };
+            Some(raw.to_ascii_lowercase())
+        };
+        candidates.push((name, cast, alias));
+    }
+    let mut casts = HashMap::new();
+    for (name, cast, alias) in candidates {
+        if alias.is_some_and(|a| !names.contains(&a)) {
             continue;
         }
-        let Some((name, cast, _)) = sqlite_cast(sql, &tokens[i..]) else { continue };
         // SQLITE_AFF_BLOB through SQLITE_AFF_REAL.
         let p2 = match crate::engines::sqlite::sqlite::affinity(&cast.ty) {
             "blob" => 65,
@@ -645,15 +687,11 @@ pub(crate) fn sqlite_index_casts(sql: &str) -> Vec<Option<(String, SqliteCast)>>
             while let [Punct { ch: b'(', .. }, inner @ ..] = key {
                 key = inner;
             }
-            let (name, cast, mut rest) = sqlite_cast(sql, key)?;
-            loop {
-                rest = match rest {
-                    [Punct { ch: b')', .. }, tail @ ..] => tail,
-                    [Word { upper, .. }, Word { .. } | QuotedIdent { .. }, tail @ ..] if upper == "COLLATE" => tail,
-                    [] => break,
-                    [Word { upper, .. }] if upper == "ASC" || upper == "DESC" => break,
-                    _ => return None,
-                };
+            let (name, cast, rest) = sqlite_cast(sql, key)?;
+            match sqlite_after_cast(rest) {
+                [] => {}
+                [Word { upper, .. }] if upper == "ASC" || upper == "DESC" => {}
+                _ => return None,
             }
             Some((name.to_string(), cast))
         })

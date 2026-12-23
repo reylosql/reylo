@@ -111,9 +111,15 @@ test("SQLite: lint and analyze check the collation a filter or join compares by"
   check(joined);
   const converted = "select name from events where cast(pid as text) = :p";
   check(converted, "filter");
+  const alias = "select name from (select name, cast(pid as text) as k from events) where k = 'a'";
+  const covering = new DatabaseSync(join(root, "app.db"));
+  covering.exec("create index second on events (name, cast(pid as text))");
+  covering.close();
+  check(alias, "filter");
   const indexed = new DatabaseSync(join(root, "app.db"));
-  indexed.exec("create index converted on events (cast(pid as text)); insert into events (pid) values ('a'), ('a'), ('a'); analyze");
+  indexed.exec("drop index second; create index converted on events (cast(pid as text)); insert into events (pid) values ('a'), ('a'), ('a'); analyze");
   indexed.close();
+  check(alias);
   check(converted);
   check("select name from events where cast(pid as TEXT) = :p", "filter");
   check("select name, cast(pid as integer) as display from events where cast(pid as text) = 'a'");

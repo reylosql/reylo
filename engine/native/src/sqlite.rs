@@ -405,17 +405,17 @@ fn comparison_collation(p4: &str) -> Option<&str> {
 /// read.
 fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_keys: bool, sql: &str, checks: &mut SqliteChecks) -> rusqlite::Result<()> {
     let catalog = &mut checks.catalog;
-    // When SQLite reads an expression straight from a covering index it
-    // doesn't emit a Cast opcode. Check the statement even in that case.
     if sql.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"cast")) {
         checks.casts = crate::schema::sqlite_filter_casts(sql);
     }
     let databases: Vec<(i64, String)> = db.prepare("select seq, name from pragma_database_list")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     for (seq, schema) in databases {
         let quoted = format!("\"{}\"", schema.replace('"', "\"\""));
+        // A covering index can supply a stored expression even when the SQL
+        // only names a view column and the program has no Cast instruction.
         let objects: Vec<(String, String, String, i64, Option<String>)> = db
-            .prepare(&format!("select type, name, tbl_name, rootpage, case when ?1 and type = 'index' then sql end from {quoted}.sqlite_schema where rootpage > 0"))?
-            .query_map([!checks.casts.is_empty()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .prepare(&format!("select type, name, tbl_name, rootpage, case when type = 'index' then sql end from {quoted}.sqlite_schema where rootpage > 0"))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let tables: std::collections::HashSet<&String> = objects.iter().filter(|(_, _, _, root, _)| opened.contains(&(seq, *root))).map(|(_, _, table, _, _)| table).collect();
         for (kind, object, table, root, ddl) in objects.iter().filter(|(_, _, table, _, _)| tables.contains(table)).cloned() {
@@ -1217,6 +1217,51 @@ mod tests {
         check("select name from events not indexed where cast(id as text) = '1' and pid = 'a'", &[]);
         check("select cast(id as integer) from events not indexed where cast(id as text) = '1' and pid = 'a'", &[]);
         check("select cast(id as text) from events not indexed where cast(id as integer) = 1 and pid = 'a'", &["events"]);
+    }
+
+    #[test]
+    fn a_sqlite_filter_can_read_a_cast_by_its_alias() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table events (pid text, name text) strict;
+             insert into events values ('a', 'open'), ('a', 'open'), ('a', 'open');
+             create index converted on events (cast(pid as text));
+             analyze",
+        )
+        .unwrap();
+        let check = |sql: &str, expected: &[&str]| check_scans(&db, sql, expected);
+        check("select name from (select name, cast(pid as text) as k from events) where k = 'a'", &[]);
+        check("select name, cast(pid as text) k from events not indexed where k = ?1", &[]);
+        check("with v as (select name, cast(pid as text) as [Key] from events not indexed) select name from v where v.key = ?1", &[]);
+        // Two casts with the same affinity. Only the one the filter reads counts.
+        let source = "(select name, cast(pid as text) as k, cast(pid as TEXT) as printed from events not indexed)";
+        check(&format!("select name from {source} where k = :printed"), &[]);
+        check(&format!("select name from {source} where printed = 'a'"), &["events"]);
+        check(&format!("select name from {source} where k collate nocase = 'a'"), &["events"]);
+    }
+
+    #[test]
+    fn a_stored_sqlite_cast_names_its_column_even_behind_a_view() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table events (pid text, name text) strict;
+             create index second on events (name, cast(pid as text));
+             create view labels as select name, cast(pid as text) as k from events indexed by second;",
+        )
+        .unwrap();
+        for sql in [
+            "select name from (select name, cast(pid as text) as k from events indexed by second) where k = 'a'",
+            "select name from labels where k = 'a'",
+        ] {
+            for scope in [Scope::Statement, Scope::WithKeys] {
+                let scans = sqlite_scans(&db, sql, scope).unwrap();
+                assert_eq!(scans.len(), 1, "{sql}");
+                assert_eq!(scans[0].scan.columns, ["pid"], "{sql}");
+            }
+            db.execute_batch("create index converted on events (cast(pid as text))").unwrap();
+            check_scans(&db, sql, &[]);
+            db.execute_batch("drop index converted").unwrap();
+        }
     }
 
     #[test]
