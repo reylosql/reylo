@@ -405,9 +405,6 @@ fn comparison_collation(p4: &str) -> Option<&str> {
 /// read.
 fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_keys: bool, sql: &str, checks: &mut SqliteChecks) -> rusqlite::Result<()> {
     let catalog = &mut checks.catalog;
-    if sql.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"cast")) {
-        checks.casts = crate::schema::sqlite_filter_casts(sql);
-    }
     let databases: Vec<(i64, String)> = db.prepare("select seq, name from pragma_database_list")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     for (seq, schema) in databases {
         let quoted = format!("\"{}\"", schema.replace('"', "\"\""));
@@ -488,6 +485,9 @@ fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_
             });
             checks.foreign_keys.insert(table.clone(), keys.collect());
         }
+    }
+    if sql.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"cast")) {
+        checks.casts = crate::schema::sqlite_filter_casts(sql, catalog);
     }
     Ok(())
 }
@@ -1238,6 +1238,28 @@ mod tests {
         check(&format!("select name from {source} where k = :printed"), &[]);
         check(&format!("select name from {source} where printed = 'a'"), &["events"]);
         check(&format!("select name from {source} where k collate nocase = 'a'"), &["events"]);
+    }
+
+    #[test]
+    fn a_sqlite_input_column_takes_precedence_over_a_cast_alias() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table events (pid text, name text) strict;
+             insert into events values ('a', 'open'), ('a', 'open'), ('a', 'open');
+             create index converted on events (cast(pid as text));
+             analyze",
+        )
+        .unwrap();
+        for (column, alias) in [("events.pid", "pid"), ("pid", "PID"), ("name", "name")] {
+            let sql = format!("select cast(pid as varchar) as {alias} from events where {column} is not null and cast(pid as text) = 'a'");
+            check_scans(&db, &sql, &[]);
+        }
+        check_scans(&db, "select cast(pid as varchar) as pid from events where cast(pid as text) = 'a' and exists (select 1 from events e where e.pid is not null)", &[]);
+        // A subquery's result, by contrast, is an input to the outer query.
+        check_scans(&db, "select name from (select name, cast(pid as text) as pid from events not indexed) as q where q.pid = 'a'", &[]);
+        check_scans(&db, "with q as (select name, cast(pid as text) as pid from events not indexed) select name from q where pid = 'a'", &[]);
+        check_scans(&db, "with q as (select name, cast(pid as text) as pid from events not indexed), r as (select name from q where q.pid = 'a') select name from r", &[]);
+        check_scans(&db, "select cast(pid as varchar) as k from events where k = 'a' or cast(pid as text) = 'b'", &["events"]);
     }
 
     #[test]

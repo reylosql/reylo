@@ -121,6 +121,8 @@ test("SQLite: lint and analyze check the collation a filter or join compares by"
   indexed.close();
   check(alias);
   check(converted);
+  check("select cast(pid as varchar) as pid from events not indexed where events.pid is not null and cast(pid as text) = 'a'");
+  check("select cast(pid as text) as pid from events not indexed where events.pid is not null and cast(pid as varchar) = 'a'", "filter");
   check("select name from events where cast(pid as TEXT) = :p", "filter");
   check("select name, cast(pid as integer) as display from events where cast(pid as text) = 'a'");
   check("select name, cast(pid as text) as display from events where cast(pid as integer) = :p", "filter");

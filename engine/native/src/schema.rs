@@ -608,12 +608,17 @@ fn sqlite_after_cast(mut rest: &[SqliteTok]) -> &[SqliteTok] {
 /// Keep casts written in predicates and those named there by an alias.
 /// P2 distinguishes affinities on the same column but not type spellings.
 #[cfg(feature = "sqlite")]
-pub(crate) fn sqlite_filter_casts(sql: &str) -> HashMap<(String, i64), Option<SqliteCast>> {
+pub(crate) fn sqlite_filter_casts(sql: &str, catalog: &crate::scans::SqliteCatalog) -> HashMap<(String, i64), Option<SqliteCast>> {
+    use std::collections::HashSet;
     use SqliteTok::*;
     let tokens = sqlite_tokens(sql, true);
     let mut candidates = Vec::new();
-    let mut names = std::collections::HashSet::new();
+    let columns: HashSet<_> = catalog.roots.values().filter(|b| !b.index).flat_map(|b| &b.columns).map(|c| c.to_ascii_lowercase()).collect();
+    let mut local = HashSet::new();
+    let mut last_read = HashMap::new();
+    let mut ends = HashMap::new();
     let mut outer = Vec::new();
+    let mut select = None;
     let mut filter = false;
     let mut after_cast = 0;
     for (i, token) in tokens.iter().enumerate() {
@@ -621,16 +626,34 @@ pub(crate) fn sqlite_filter_casts(sql: &str) -> HashMap<(String, i64), Option<Sq
             continue;
         }
         match token {
-            Punct { ch: b'(', .. } => outer.push(filter),
-            Punct { ch: b')', .. } => filter = outer.pop().unwrap_or(false),
+            Punct { ch: b'(', .. } => outer.push((select, filter, i)),
+            Punct { ch: b')', .. } => {
+                if let Some((scope, clause, open)) = outer.pop() {
+                    if select == Some(open) {
+                        ends.insert(open, i);
+                    }
+                    (select, filter) = (scope, clause);
+                }
+            }
+            Word { upper, .. } if upper == "SELECT" => {
+                select = outer.last().map(|&(_, _, open)| open);
+                filter = false;
+            }
             Word { upper, .. } if matches!(upper.as_str(), "ON" | "WHERE" | "HAVING") => filter = true,
-            Word { upper, .. } if matches!(upper.as_str(), "SELECT" | "RETURNING" | "ORDER" | "LIMIT" | "GROUP" | "SET") => filter = false,
+            Word { upper, .. } if matches!(upper.as_str(), "RETURNING" | "ORDER" | "LIMIT" | "GROUP" | "SET") => filter = false,
             // A parameter, collation, qualifier or function isn't a column reference.
             Word { raw, .. } | QuotedIdent { name: raw, .. } if filter
                 && !matches!(tokens[..i].last(), Some(Punct { ch: b':' | b'@' | b'$', .. }))
                 && !matches!(tokens[..i].last(), Some(Word { upper, .. }) if upper == "COLLATE")
                 && !matches!(tokens.get(i + 1), Some(Punct { ch: b'.' | b'(', .. })) => {
-                names.insert(raw.to_ascii_lowercase());
+                // SQLite's lookupName considers a SELECT's own aliases only
+                // for unqualified names no input supplied.
+                let name = raw.to_ascii_lowercase();
+                let qualified = matches!(tokens[..i].last(), Some(Punct { ch: b'.', .. }));
+                if !qualified && !columns.contains(&name) {
+                    local.insert((select, name.clone()));
+                }
+                last_read.insert(name, i);
             }
             _ => {}
         }
@@ -648,12 +671,17 @@ pub(crate) fn sqlite_filter_casts(sql: &str) -> HashMap<(String, i64), Option<Sq
             let (Word { raw, .. } | QuotedIdent { name: raw, .. }) = alias else { continue };
             Some(raw.to_ascii_lowercase())
         };
-        candidates.push((name, cast, alias));
+        candidates.push((name, cast, alias, select));
     }
     let mut casts = HashMap::new();
-    for (name, cast, alias) in candidates {
-        if alias.is_some_and(|a| !names.contains(&a)) {
-            continue;
+    for (name, cast, alias, select) in candidates {
+        if let Some(alias) = alias {
+            // Once a subquery or CTE closes, its result can be read as an
+            // input, even by a qualified name or one shared with its source.
+            let input = select.and_then(|open| ends.get(&open)).zip(last_read.get(&alias)).is_some_and(|(end, at)| at > end);
+            if !input && !local.contains(&(select, alias)) {
+                continue;
+            }
         }
         // SQLITE_AFF_BLOB through SQLITE_AFF_REAL.
         let p2 = match crate::engines::sqlite::sqlite::affinity(&cast.ty) {
