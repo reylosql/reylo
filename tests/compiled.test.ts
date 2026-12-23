@@ -699,6 +699,10 @@ test("MySQL: a bare read, write or equality of a key's column shares the key's i
       "delete_using.sql": "delete from posts using authors as posts where posts.id = :author",
       "star_alias.sql": "select d.id from (select p.*, p.writer as id from hidden_posts p) d where d.id = :author",
       "star_expression.sql": "select d.id from (select p.*, p.writer + 1 as id from hidden_posts p) d where d.id = :v",
+      "star_window.sql": "select id from (select b.*, row_number() over (order by b.id) as rn from big b) d where id = :id",
+      "bare_join.sql": "select p.id from posts p join authors a on a.id = p.writer where writer = :author",
+      "using_star.sql": "select p.*, a.id as author_id from posts p join authors a using (id)",
+      "using_bare.sql": "select id, writer from posts p join authors a using (id) where writer = :author",
       "text_cast.sql": "select id from tags where id = :tag::text",
       "mixed_cast.sql": "select id from tags where id = :tag or id = :tag::varchar(20)",
       "in.sql": "select id from posts where id in (:a, ((:b)))",
@@ -746,6 +750,11 @@ test("MySQL: a bare read, write or equality of a key's column shares the key's i
     has("delete.sql", `export type Params = { author: ${author} };`);
     for (const file of ["delete_using.sql", "star_alias.sql"]) has(file, `export type Params = { author: ${author} };`);
     assert.doesNotMatch(files["star_expression.sql"]!, /Id</);
+    has("star_window.sql", 'export type Params = { id: Id<number | bigint | string, "big.id"> };');
+    has("bare_join.sql", `export type Params = { author: ${author} };`);
+    has("using_star.sql", `export type Row = { id: ${post}; writer: ${author} | null; author_id: ${author} };`);
+    has("using_bare.sql", `export type Params = { author: ${author} };`);
+    has("using_bare.sql", `export type Row = { id: number; writer: ${author} };`);
     for (const file of ["text_cast.sql", "mixed_cast.sql"]) {
       has(file, `export type Row = { id: ${tag} };`);
       has(file, "export type Params = { tag: string };");

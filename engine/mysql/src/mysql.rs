@@ -592,7 +592,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     };
     // A result column that reads a key's column bare holds that key's values, by the same origin
     // ([`crate::mysql_ids`]), where its type holds them too.
-    let bare = parsed.as_ref().map(|statement| crate::mysql_ids::bare_columns(statement, raw.columns.len())).unwrap_or_default();
+    let bare = parsed.as_ref().map(|statement| crate::mysql_ids::bare_columns(statement, &raw.columns.iter().map(|c| c.org_name.as_deref().unwrap_or_default()).collect::<Vec<_>>())).unwrap_or_default();
     let identity_of = |c: &crate::api::MysqlColumn, position: usize, ty: &Type| -> Option<String> {
         let (table, column) = (c.org_table.as_deref()?, c.org_name.as_deref()?);
         if column.is_empty() || !bare.get(position).copied().unwrap_or(false) || !traced.as_ref()?.iter().any(|t| t.eq_ignore_ascii_case(table)) {

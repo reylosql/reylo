@@ -7712,7 +7712,7 @@ mod tests {
         for (sql, params, columns, cardinality) in [
             ("select id, account from members where email = :email and deleted is null", vec![None], vec![member, account], Cardinality::AtMostOne),
             ("select id, account from members where account = :account and deleted is null", vec![account], vec![member, account], Cardinality::AtMostOne),
-            ("select m.id, a.id from accounts a join members m on m.account = a.id and m.deleted is null and a.id = :account", vec![account], vec![member, account], Cardinality::AtMostOne),
+            ("select m.id, a.id as owner from accounts a join members m on m.account = a.id and m.deleted is null and a.id = :account", vec![account], vec![member, account], Cardinality::AtMostOne),
             // Without the index's WHERE, its columns are no key.
             ("select id, account from members where account = :account", vec![account], vec![member, account], Cardinality::Many),
         ] {

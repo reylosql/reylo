@@ -17,7 +17,7 @@
 use crate::host::as_str;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use syntax::mysql::ast::{self, Expr, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins};
+use syntax::mysql::ast::{Expr, SelectItem, SetExpr, Statement};
 
 /// Which values a key column holds, which a parameter's or a result column's type must hold too
 /// for it to take the key's ID type.
@@ -130,47 +130,37 @@ impl Keys {
     }
 }
 
-/// Which of a statement's result columns read a column of a FROM item bare, so that the column the
-/// prepare names as its origin is the one whose values it holds: a select list's column reference,
-/// renamed or not, and a wildcard's columns, of a SELECT with no WITH and no set operation, whose
-/// origins the prepare names ([`crate::mysql_params::traced_from`]). Not a cast of one, which the
-/// prepare names the same origin for, nor, where a USING or NATURAL join merges two columns under
-/// one name, any but a qualified column reference: the merged column is either side's.
-pub(crate) fn bare_columns(statement: &Statement, count: usize) -> Vec<bool> {
-    fn merges(joined: &TableWithJoins) -> bool {
-        let nested = |factor: &TableFactor| matches!(factor, TableFactor::NestedJoin { table_with_joins, .. } if merges(table_with_joins));
-        nested(&joined.relation)
-            || joined.joins.iter().any(|join| {
-                use ast::JoinOperator::*;
-                let constraint = match &join.join_operator {
-                    Join(c) | Inner(c) | Left(c) | LeftOuter(c) | Right(c) | RightOuter(c) | CrossJoin(c) | StraightJoin(c) => Some(c),
-                    _ => None,
-                };
-                nested(&join.relation) || !matches!(constraint, Some(ast::JoinConstraint::On(_) | ast::JoinConstraint::None))
-            })
-    }
-    let mut out = vec![false; count];
+/// Which of a statement's result columns, by the names of the columns they read, read a column of a
+/// FROM item bare, so that the column the prepare names as its origin is the one whose values it
+/// holds: a select list's column reference, renamed or not, and a wildcard's columns, of a SELECT
+/// with no WITH and no set operation, whose origins the prepare names
+/// ([`crate::mysql_params::traced_from`]). Not a cast of one, which the prepare names the same origin
+/// for, nor a column a USING join merges, or any under a NATURAL one, which is either side's, but
+/// where the statement names its table (`p.id`, `p.*`).
+pub(crate) fn bare_columns(statement: &Statement, columns: &[&str]) -> Vec<bool> {
+    let mut out = vec![false; columns.len()];
     let Statement::Query(q) = statement else { return out };
     let SetExpr::Select(select) = q.body.as_ref() else { return out };
     if q.with.is_some() {
         return out;
     }
-    let merged = select.from.iter().any(merges);
+    let (mut using, mut natural) = (Vec::new(), false);
+    select.from.iter().for_each(|item| crate::mysql_nulls::merged(item, &mut using, &mut natural));
+    let own = |name: &str| !natural && !using.iter().any(|merged| merged.eq_ignore_ascii_case(name));
     let widths: Vec<Option<usize>> = select.projection.iter().map(|item| (!matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))).then_some(1)).collect();
-    for (item, place) in select.projection.iter().zip(reylo_engine_core::analysis::places(&widths, count)) {
-        let bare = match item {
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => !merged,
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => match e {
-                Expr::Identifier(_) => !merged && !crate::mysql::is_variable(e),
-                Expr::CompoundIdentifier(parts) => parts.len() > 1,
+    for (item, place) in select.projection.iter().zip(reylo_engine_core::analysis::places(&widths, columns.len())) {
+        let Some(place) = place else { continue };
+        for i in place {
+            out[i] = match item {
+                SelectItem::Wildcard(_) => own(columns[i]),
+                SelectItem::QualifiedWildcard(..) => true,
+                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => match e {
+                    Expr::Identifier(name) => own(&name.value) && !crate::mysql::is_variable(e),
+                    Expr::CompoundIdentifier(parts) => parts.len() > 1,
+                    _ => false,
+                },
                 _ => false,
-            },
-            _ => false,
-        };
-        if let (true, Some(place)) = (bare, place) {
-            for i in place {
-                out[i] = true;
-            }
+            };
         }
     }
     out
@@ -271,7 +261,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_result_column_is_bare_where_the_select_list_reads_a_column_whole() {
-        let bare = |sql: &str, count: usize| bare_columns(&crate::mysql::parse_default(sql).unwrap().remove(0), count);
+        let named = |sql: &str, columns: &[&str]| bare_columns(&crate::mysql::parse_default(sql).unwrap().remove(0), columns);
+        let bare = |sql: &str, count: usize| named(sql, &vec!["id"; count]);
         assert_eq!(bare("select id, p.writer as w, cast(id as signed), id + 0, (id), @v, 1 from posts p", 7), [true, true, false, false, false, false, false]);
         assert_eq!(bare("select *, id from posts", 3), [true, true, true]);
         assert_eq!(bare("select p.*, a.id from posts p join authors a on a.id = p.writer", 3), [true, true, true]);
@@ -279,6 +270,10 @@ pub(crate) mod tests {
         assert_eq!(bare("select id, p.id, * from posts p join authors a using (id)", 3), [false, true, false]);
         assert_eq!(bare("select id, p.id from posts p natural join authors a", 2), [false, true]);
         assert_eq!(bare("select id, p.id from authors a join (posts p join drafts d using (id)) on a.id = p.writer", 2), [false, true]);
+        // Only the merged column is: the rest of the star's, and a star that names its table, are not.
+        assert_eq!(named("select * from posts p join authors a using (id)", &["id", "writer", "name"]), [false, true, true]);
+        assert_eq!(named("select p.* from posts p join authors a using (id)", &["id", "writer"]), [true, true]);
+        assert_eq!(named("select writer, p.* from posts p natural join authors a", &["writer", "id"]), [false, true]);
         // Two wildcards' places are unknown, and so is a set operation's or a WITH's origin.
         assert_eq!(bare("select *, * from posts", 4), [false; 4]);
         assert_eq!(bare("select id from posts union select id from authors", 1), [false]);

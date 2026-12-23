@@ -100,7 +100,8 @@ pub(crate) struct Keys<'a> {
     tables: Vec<Table<'a>>,
     /// The name a write with a FROM gives the table it sets, bare or bracketed whole.
     written: Option<(Option<&'a str>, String)>,
-    predicates: Vec<&'a Expr>,
+    /// Each filter, and whether it sees every table: a WHERE, and the ON of a FROM's last join.
+    predicates: Vec<(&'a Expr, bool)>,
     /// Whether the database reads a name in either case ([`KEYS`]).
     folds: bool,
 }
@@ -129,15 +130,15 @@ pub(crate) fn keys<'a>(statements: Option<&'a [Statement]>, binds: bool) -> Opti
     let mut predicates = Vec::new();
     // The name a write gives its table, where a FROM of its own lists the tables it reads.
     let mut written = None;
-    let mut joined = |from: &'a [TableWithJoins]| {
-        for from in from {
+    let mut joined = |list: &'a [TableWithJoins]| {
+        for from in list {
             sources.push(table(&from.relation));
-            for join in &from.joins {
+            for (at, join) in from.joins.iter().enumerate() {
                 sources.push(table(&join.relation));
                 use JoinOperator::*;
                 if let Join(k) | Inner(k) | Left(k) | LeftOuter(k) | Right(k) | RightOuter(k) | FullOuter(k) = &join.join_operator {
                     if let JoinConstraint::On(condition) = k {
-                        predicates.push(condition);
+                        predicates.push((condition, list.len() == 1 && at + 1 == from.joins.len()));
                     }
                 }
             }
@@ -179,7 +180,7 @@ pub(crate) fn keys<'a>(statements: Option<&'a [Statement]>, binds: bool) -> Opti
         }
         _ => return None,
     };
-    predicates.extend(selection);
+    predicates.extend(selection.map(|condition| (condition, true)));
     let named = |name: &'a ObjectName| {
         let parts = name.0.iter().map(|p| p.as_ident().map(|i| i.value.as_str())).collect::<Option<Vec<_>>>()?;
         let &last = parts.last()?;
@@ -254,10 +255,12 @@ impl Keys<'_> {
         a == b || (self.folds && a.eq_ignore_ascii_case(b))
     }
 
-    /// The one table a use names by its qualifier, or the only one; none for an unqualified use
-    /// among several.
-    fn source(&self, qualifier: Option<&str>) -> Option<&Table<'_>> {
-        let mut tables = self.tables.iter().filter(|t| qualifier.is_none_or(|q| self.same(t.qualifier, q)));
+    /// The one table a filter's column is of: the one its qualifier names, or the only one. Where the
+    /// filter sees `every` table, a bare name is the one's that has a key of that name: the server
+    /// refuses a name two of them have, and it took the statement.
+    fn source(&self, qualifier: Option<&str>, name: &str, every: bool) -> Option<&Table<'_>> {
+        let bare = qualifier.is_none() && every;
+        let mut tables = self.tables.iter().filter(|t| qualifier.is_none_or(|q| self.same(t.qualifier, q)) && (!bare || self.key(Some(*t), name).is_some()));
         tables.next().filter(|_| tables.next().is_none())
     }
 
@@ -278,23 +281,22 @@ impl Keys<'_> {
 
     pub(crate) fn apply(&self, analysis: &mut Analysis, rows: &[Vec<Value>]) {
         let target = self.target();
-        // The core compares repeated parameters use by use, with a separate name for each.
-        if analysis.rewritten.order.len() == analysis.rewritten.spans.len() {
-            let mut bind = |table: Option<&Table>, name: &str, expr: &Expr| {
-                let Some(key) = self.key(table, name) else { return };
-                let Some(name) = param(expr, &analysis.rewritten.order) else { return };
-                if let Some(p) = analysis.params.iter_mut().find(|p| p.name == *name) {
-                    p.identity = key.identity(&p.ty);
-                }
-            };
-            writes(self.statement, |column, value| {
-                if let Some(name) = column.and_then(|c| c.as_ident()) {
-                    bind(target, &name.value, value);
-                }
-            });
-            for condition in &self.predicates {
-                comparisons(condition, &mut |qualifier, name, value| bind(self.source(qualifier), name, value));
+        // The core compares a repeated parameter use by use, with a separate name for each.
+        let once = |name: &str| analysis.rewritten.tokens.iter().filter(|t| t.name == name).count() == 1;
+        let mut bind = |table: Option<&Table>, name: &str, expr: &Expr| {
+            let Some(key) = self.key(table, name) else { return };
+            let Some(name) = param(expr, &analysis.rewritten.order).filter(|name| once(name)) else { return };
+            if let Some(p) = analysis.params.iter_mut().find(|p| p.name == *name) {
+                p.identity = key.identity(&p.ty);
             }
+        };
+        writes(self.statement, |column, value| {
+            if let Some(name) = column.and_then(|c| c.as_ident()) {
+                bind(target, &name.value, value);
+            }
+        });
+        for (condition, every) in &self.predicates {
+            comparisons(condition, &mut |qualifier, name, value| bind(self.source(qualifier, name, *every), name, value));
         }
         let Some(items) = crate::sqlserver::result_items(self.statement) else { return };
         let widths: Vec<_> = items.iter().map(|item| (!matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _))).then_some(1)).collect();

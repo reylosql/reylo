@@ -1089,28 +1089,30 @@ fn output_held(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys, name: &str
 /// WITH queries it sees ([`ctes_of`]), so that none of their names is read as a table. Empty where
 /// any side gives none.
 /// `enclosed` where the query sees the FROM items of an enclosing query ([`From::enclosed`]).
-pub(crate) fn output_origins(q: &Query, outer: &[Cte], enclosed: bool, columns: &[String], name: &str) -> Vec<(String, String)> {
+/// `sole` for the one item that can supply the name alone: of two stars, the first may leave out an
+/// INVISIBLE column of the name that the second reads.
+pub(crate) fn output_origins(q: &Query, outer: &[Cte], enclosed: bool, columns: &[String], name: &str, sole: bool) -> Vec<(String, String)> {
     let keys = Keys::default();
     let Some(inner) = inner_name(name, columns, || output_names(q, outer, enclosed, &keys)) else { return Vec::new() };
-    body_origins(&q.body, &ctes_of(q, outer), enclosed, &keys, &inner).unwrap_or_default()
+    body_origins(&q.body, &ctes_of(q, outer), enclosed, &keys, &inner, sole).unwrap_or_default()
 }
 
-fn body_origins<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys, name: &str) -> Option<Vec<(String, String)>> {
+fn body_origins<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys, name: &str, sole: bool) -> Option<Vec<(String, String)>> {
     match body {
-        SetExpr::Select(s) => select_origins(s, ctes, enclosed, keys, name),
-        SetExpr::Query(q) => body_origins(&q.body, &ctes_of(q, ctes), enclosed, keys, name),
+        SetExpr::Select(s) => select_origins(s, ctes, enclosed, keys, name, sole),
+        SetExpr::Query(q) => body_origins(&q.body, &ctes_of(q, ctes), enclosed, keys, name, sole),
         SetExpr::SetOperation { left, right, .. } => {
             let at = body_columns(left, ctes, enclosed, keys, Reading::Names)?.iter().position(|(n, _)| n == name)?;
             let other = body_columns(right, ctes, enclosed, keys, Reading::Names)?.get(at)?.0.clone();
-            let mut out = body_origins(left, ctes, enclosed, keys, name)?;
-            out.extend(body_origins(right, ctes, enclosed, keys, &other)?);
+            let mut out = body_origins(left, ctes, enclosed, keys, name, sole)?;
+            out.extend(body_origins(right, ctes, enclosed, keys, &other, sole)?);
             Some(out)
         }
         _ => None,
     }
 }
 
-fn select_origins<'a>(s: &'a Select, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys, name: &str) -> Option<Vec<(String, String)>> {
+fn select_origins<'a>(s: &'a Select, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys, name: &str, sole: bool) -> Option<Vec<(String, String)>> {
     let from = From::read(s, ctes, enclosed, true, keys);
     if from.refused.is_some() {
         return None;
@@ -1121,11 +1123,27 @@ fn select_origins<'a>(s: &'a Select, ctes: &[Cte<'a>], enclosed: bool, keys: &'a
         }
         match &from.items[i].source {
             Source::Table(t) => Some(vec![(t.clone(), column.to_string())]),
-            Source::Query(q, ctes, enclosed) => body_origins(&q.body, &ctes_of(q, ctes), *enclosed, keys, &inner_name(column, &from.items[i].columns, || output_names(q, ctes, *enclosed, keys))?),
+            Source::Query(q, ctes, enclosed) => body_origins(&q.body, &ctes_of(q, ctes), *enclosed, keys, &inner_name(column, &from.items[i].columns, || output_names(q, ctes, *enclosed, keys))?, sole),
             _ => None,
         }
     };
-    s.projection.iter().find_map(|item| match item {
+    // An item written with the name supplies it, whatever stands beside it: a star that had the
+    // column too would make the name a duplicate, so the star's is INVISIBLE and left out.
+    let written = |item: &SelectItem| match item {
+        SelectItem::UnnamedExpr(e) => match crate::mysql_nulls::strip(e) {
+            Expr::Identifier(i) => i.value.eq_ignore_ascii_case(name),
+            Expr::CompoundIdentifier(parts) => parts.last().is_some_and(|i| i.value.eq_ignore_ascii_case(name)),
+            _ => false,
+        },
+        SelectItem::ExprWithAlias { alias, .. } => alias.value.eq_ignore_ascii_case(name),
+        _ => false,
+    };
+    let stars = || s.projection.iter().filter(|item| matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)));
+    if !s.projection.iter().any(written) && sole && stars().count() > 1 {
+        return None;
+    }
+    let supplies = |item: &&SelectItem| written(item) || !s.projection.iter().any(written);
+    s.projection.iter().filter(supplies).find_map(|item| match item {
         SelectItem::UnnamedExpr(e) => match from.place_expr(e)? {
             Placed::Item(i, c) if c == name => through(i, &c),
             _ => None,
@@ -1134,10 +1152,8 @@ fn select_origins<'a>(s: &'a Select, ctes: &[Cte<'a>], enclosed: bool, keys: &'a
             Placed::Item(i, c) => through(i, &c),
             _ => None,
         },
-        // A star alone must have supplied the name. Beside other items it might omit a
-        // same-named INVISIBLE column and leave the name to a different expression.
-        SelectItem::Wildcard(_) if s.projection.len() == 1 && !from.merged && from.items.len() == 1 => through(0, name),
-        SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) if s.projection.len() == 1 => match n.0.as_slice() {
+        SelectItem::Wildcard(_) if !from.merged && from.items.len() == 1 => through(0, name),
+        SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) => match n.0.as_slice() {
             [ObjectNamePart::Identifier(q)] => from.named(&q.value).and_then(|i| through(i, name)),
             _ => None,
         },

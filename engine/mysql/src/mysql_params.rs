@@ -276,11 +276,23 @@ pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<T
     // The server's name for a table the statement names in another case ([`crate::mysql_names::Answers`]).
     let server_name = |table: &str| answers.name(table).map(String::from);
     // The column a target names, by its table as the server names it.
+    let known = |table: &str| columns.get_key_value(table).or_else(|| columns.get_key_value(&server_name(table)?));
     let locate = |table: &str, target: &Target| {
-        let (name, known) = columns.get_key_value(table).or_else(|| columns.get_key_value(&server_name(table)?))?;
+        if let Target::Among(tables, column) = target {
+            // Every table's columns, since one not known may be the column's.
+            let mut found = Vec::new();
+            for table in tables {
+                let (name, known) = known(table)?;
+                found.extend(known.iter().find(|(c, _, _, _)| c == column).map(|column| (name, column)));
+            }
+            let [found] = found.as_slice() else { return None };
+            return Some(*found);
+        }
+        let (name, known) = known(table)?;
         let column = match target {
             Target::Name(column) => known.iter().find(|(c, _, _, _)| c == column),
             Target::Position(i) => known.iter().filter(|(_, _, invisible, _)| !invisible).nth(*i),
+            Target::Among(..) => None,
         };
         column.map(|column| (name, column))
     };
@@ -502,10 +514,16 @@ fn compared_select<'a>(from: &[&'a TableWithJoins], filters: Vec<&'a Expr>, havi
             }
         }
     }
-    let column = |e: &Expr| -> Vec<(String, String)> {
+    // A bare name over several tables is the column of the one that has it, unless a USING or a
+    // NATURAL join merges it, or an ON that sees fewer of them leaves it to an enclosing query. It
+    // takes that column's key alone, from what the catalog has told of those tables already.
+    let (mut using, mut natural) = (Vec::new(), false);
+    from.iter().for_each(|item| crate::mysql_nulls::merged(item, &mut using, &mut natural));
+    let among = mode == Compare::Equal && plain && tables.len() > 1 && !enclosed && !natural;
+    let origins = |e: &Expr| -> Vec<(String, String)> {
         match e {
             Expr::Identifier(i) if plain && tables.len() == 1 => vec![(tables[0].1.clone(), i.value.to_ascii_lowercase())],
-            Expr::Identifier(i) if items == 1 && derived.len() == 1 => crate::mysql_keys::output_origins(derived[0].1, derived[0].2, enclosed, &derived[0].3, &i.value.to_ascii_lowercase()),
+            Expr::Identifier(i) if items == 1 && derived.len() == 1 => crate::mysql_keys::output_origins(derived[0].1, derived[0].2, enclosed, &derived[0].3, &i.value.to_ascii_lowercase(), mode == Compare::Equal),
             Expr::CompoundIdentifier(parts) if parts.len() == 2 && items == tables.len() + derived.len() + others.len() => {
                 let name = parts[1].value.to_ascii_lowercase();
                 let items: Vec<&str> = tables.iter().map(|(b, _)| b.as_str()).chain(derived.iter().map(|(b, _, _, _)| b.as_str())).chain(others.iter().map(String::as_str)).collect();
@@ -513,20 +531,26 @@ fn compared_select<'a>(from: &[&'a TableWithJoins], filters: Vec<&'a Expr>, havi
                     // Spelled otherwise than the item, it may be an enclosing item spelled so.
                     Some(i) if enclosed && items[i] != parts[0].value => Vec::new(),
                     Some(i) if i < tables.len() => vec![(tables[i].1.clone(), name)],
-                    Some(i) => derived.get(i - tables.len()).map(|(_, q, sees, columns)| crate::mysql_keys::output_origins(q, sees, enclosed, columns, &name)).unwrap_or_default(),
+                    Some(i) => derived.get(i - tables.len()).map(|(_, q, sees, columns)| crate::mysql_keys::output_origins(q, sees, enclosed, columns, &name, mode == Compare::Equal)).unwrap_or_default(),
                     None => Vec::new(),
                 }
             }
             _ => Vec::new(),
         }
     };
-    fn walk(e: &Expr, names: &Names, column: &dyn Fn(&Expr) -> Vec<(String, String)>, mode: Compare, out: &mut Vec<(String, String, Target)>) {
+    let column = |e: &Expr| -> Vec<(String, Target)> {
+        match e {
+            Expr::Identifier(i) if among && !using.iter().any(|name| name.eq_ignore_ascii_case(&i.value)) => vec![(String::new(), Target::Among(tables.iter().map(|(_, table)| table.clone()).collect(), i.value.to_ascii_lowercase()))],
+            _ => origins(e).into_iter().map(|(table, name)| (table, Target::Name(name))).collect(),
+        }
+    };
+    fn walk(e: &Expr, names: &Names, column: &dyn Fn(&Expr) -> Vec<(String, Target)>, mode: Compare, out: &mut Vec<(String, String, Target)>) {
         use ast::BinaryOperator::*;
         let typed = mode == Compare::Typed;
         let pair = |col: &Expr, p: &Expr, out: &mut Vec<(String, String, Target)>| {
             if let Some(param) = if typed { direct(p, names) } else { bare(p, names) } {
-                for (table, name) in column(col) {
-                    out.push((param.clone(), table, Target::Name(name)));
+                for (table, target) in column(col) {
+                    out.push((param.clone(), table, target));
                 }
             }
         };
@@ -640,6 +664,7 @@ pub(crate) fn nullable(statement: &Statement, names: &Names, host: &Host, marked
         let (column, nullable, _) = match target {
             Target::Name(name) => known.iter().find(|(c, _, _)| c == name),
             Target::Position(i) => known.iter().filter(|(_, _, invisible)| !invisible).nth(*i),
+            Target::Among(..) => None,
         }?;
         Some((column.clone(), *nullable))
     };
@@ -791,6 +816,8 @@ fn every_table<'a>(from: impl Iterator<Item = &'a ast::TableWithJoins>) -> Optio
 enum Target {
     Name(String),
     Position(usize),
+    /// A bare name in a filter over several tables: the column of the one of them that has it.
+    Among(Vec<String>, String),
 }
 
 /// The parameters `statement` writes whole and bare to a column: a VALUES item, a SET's value, a
@@ -1528,6 +1555,14 @@ mod tests {
         assert_eq!(param_ids("update posts p join other.authors P on P.id = p.writer set P.id = :a"), [p("a", &None)]);
         assert_eq!(param_ids("select p.id from posts p join (authors P join drafts d on d.writer = P.id) on p.writer = P.id where P.id = :x"), [p("x", &None)]);
         assert_eq!(param_ids("update posts p join other.authors a on a.id = p.writer set p.id = :p"), [p("p", &post)]);
+        // A bare name over a join is the one table's that has it, not one a USING merges nor two have.
+        assert_eq!(param_ids("select p.id from posts p join authors a on a.id = p.writer where writer = :a"), [p("a", &author)]);
+        assert_eq!(param_ids("select p.writer from posts p join authors a using (id) where writer = :a and id = :x"), [p("a", &author), p("x", &None)]);
+        assert_eq!(param_ids("select p.writer from posts p natural join authors a where writer = :x"), [p("x", &None)]);
+        // A derived table's name is the item's that is written with it, else its one star's.
+        assert_eq!(param_ids("select d.id from (select p.*, row_number() over (order by p.id) as rn from posts p) d where d.id = :p"), [p("p", &post)]);
+        assert_eq!(param_ids("select d.id from (select p.*, p.writer as id from posts p) d where d.id = :a"), [p("a", &author)]);
+        assert_eq!(param_ids("select d.id from (select p.*, a.* from posts p join authors a on a.id = p.writer) d where d.id = :x"), [p("x", &None)]);
         // One name used twice for one key takes it; for two keys, or once elsewhere, it is plain.
         assert_eq!(param_ids("select id from posts where id = :p or id = :p"), [p("p", &post)]);
         assert_eq!(param_ids("select id from posts where id = :x or writer = :x"), [p("x", &None)]);
