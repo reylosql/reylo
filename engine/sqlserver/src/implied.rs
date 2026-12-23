@@ -11,7 +11,7 @@ use crate::cardinality::Keys;
 use crate::nulls::{filtered, item_expr, lone_select, parse_ref, strip};
 use reylo_engine_core::implied::{held, Condition};
 use reylo_engine_core::literal::{canonical_number, Literal};
-use sqlparser::ast::{BinaryOperator, Expr, JoinConstraint, JoinOperator, Query, Select, Statement, TableFactor, UnaryOperator, Value};
+use sqlparser::ast::{BinaryOperator, Expr, Ident, JoinConstraint, JoinOperator, Query, Select, Statement, TableFactor, UnaryOperator, Value};
 use std::collections::HashSet;
 
 /// What a column's type compares with as written.
@@ -35,12 +35,13 @@ fn tells_apart(collation: &str) -> bool {
 }
 
 /// The name that qualifies the columns of a table a lone SELECT reads. It is a table of the session's
-/// database as it is now, not `FOR SYSTEM_TIME`, whose history no CHECK tested, and not under a hint
+/// database as it is now, not a variable of the batch's (`@t`, where a table may be named `[@t]`), not `FOR SYSTEM_TIME`, whose history no CHECK tested, and not under a hint
 /// that reads rows a CHECK is yet to refuse ([`crate::reads::uncommitted`]). Under a WITH query a
 /// one-part name may be the query's, whose name a collation compares.
 fn item<'a>(q: &Query, table: &'a TableFactor) -> Option<&'a str> {
     let TableFactor::Table { name, alias, args: None, with_hints, version: None, .. } = table else { return None };
-    let named = alias.as_ref().map(|a| &a.name).or(name.0.last()?.as_ident())?;
+    let table = name.0.last()?.as_ident().filter(|name| !crate::reads::variable(name))?;
+    let named = alias.as_ref().map_or(table, |a| &a.name);
     let read = !crate::reads::uncommitted(with_hints) && name.0.len() <= 2 && (name.0.len() == 2 || q.with.is_none()) && alias.as_ref().is_none_or(|a| a.columns.is_empty());
     read.then_some(&named.value)
 }
@@ -90,11 +91,13 @@ pub(crate) fn columns(statement: &Statement, refs: &[String], keys: &Keys) -> Ha
             };
             Some((name.to_string(), compares))
         };
-        // A bare name is the one table's that has a column of it, since the server refuses it of two,
-        // and a bare `user` is the function.
+        // Written without brackets, `user` is the function, `identitycol` whichever column is the
+        // identity and `@n` a variable, though a column may have any of the three names.
+        let column = |name: &Ident| typed(&name.value).filter(|_| !crate::batch::is_reserved(&name.value, name.quote_style) && !crate::reads::variable(name));
+        // A name with no table is of the one that has a column of it: the server refuses it of two.
         let own = |e: &Expr| match strip(e) {
-            Expr::Identifier(name) => typed(&name.value).filter(|_| !crate::batch::is_reserved(&name.value, name.quote_style)),
-            Expr::CompoundIdentifier(parts) if parts.len() == 2 && parts[0].value == item => typed(&parts[1].value),
+            Expr::Identifier(name) => column(name),
+            Expr::CompoundIdentifier(parts) if parts.len() == 2 && parts[0].value == item => column(&parts[1]),
             _ => None,
         };
         let mut facts = Vec::new();
@@ -199,10 +202,17 @@ mod tests {
         for sql in ["select name from tokens where kind = @p_1", "select name from tokens where kind = 'service' or id = 1", "select name from tokens where kind = N'service'", "select Name from tokens where kind = 'service'"] {
             assert!(held(sql, &tokens).is_empty(), "{sql}");
         }
-        // A bare `user` is the function, and `[user]` a column.
-        let audits = answered(&["([user]<>'dbo' OR [note] IS NOT NULL)"], &[("user", "varchar"), ("note", "nvarchar")]);
-        assert!(held("select note from audits where user = 'dbo'", &audits).is_empty());
-        assert_eq!(held("select note from audits where [user] = 'dbo'", &audits), ["note"]);
+        // A word of the server's, a variable and a column of the same name.
+        for (word, column) in [("user", "[user]"), ("t.identitycol", "t.[identitycol]"), ("@n", "[@n]")] {
+            let name = column.trim_start_matches("t.").trim_matches(['[', ']']);
+            let audits = answered(&[&format!("([{name}]<>'x' OR [note] IS NOT NULL)")], &[(name, "varchar"), ("note", "nvarchar")]);
+            assert!(held(&format!("select note from audits t where {word} = 'x'"), &audits).is_empty(), "{word}");
+            assert_eq!(held(&format!("select note from audits t where {column} = 'x'"), &audits), ["note"], "{column}");
+        }
+        // `[a]]b]` is a column of its own, and no test of `a`.
+        let bracketed = answered(&["([a] IS NULL OR [note] IS NOT NULL)"], &[("a", "int"), ("a]b", "int"), ("note", "nvarchar")]);
+        assert!(held("select note from brk where [a]]b] = 1", &bracketed).is_empty());
+        assert_eq!(held("select note from brk where [a] = 1", &bracketed), ["note"]);
         // An integer beside a `real` is one, and 16777217 is 16777216.
         assert!(held("select x from rl where r = 16777216", &answered(&["([r]=(16777217) OR [x] IS NOT NULL)"], &[("r", "real"), ("x", "nvarchar")])).is_empty());
         // A collation that takes `w` for `v`, and one of a language that takes no letter for another.
@@ -265,6 +275,7 @@ mod tests {
             "select name from tokens for system_time as of '2015-01-01' where kind = 'service'",
             "select t.name from tokens as t (id, kind, name) where t.kind = 'service'",
             "select name from other.dbo.tokens where kind = 'service'",
+            "select name from @tokens where kind = 'service'",
             // Rows no transaction has committed, which a CHECK may be about to refuse.
             "select name from tokens with (nolock) where kind = 'service'",
             "select name from tokens with (index(1), ReadUncommitted) where kind = 'service'",

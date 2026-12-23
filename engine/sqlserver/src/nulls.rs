@@ -121,11 +121,15 @@ pub fn plan(statement: &Statement, levels: &Levels) -> Plan {
     Plan { probe: Some(probe.to_string()), refs, decides, checked: HashSet::new() }
 }
 
-/// A column reference as the statement wrote it, back from its text.
+/// A column reference as the statement wrote it, back from its text. Text that is no one expression
+/// is a name no column has: `[a]]b]` prints as `[a]b]`, whose start is another column's.
 pub(crate) fn parse_ref(text: &str) -> Expr {
     sqlparser::parser::Parser::new(&sqlparser::dialect::MsSqlDialect {})
         .try_with_sql(text)
-        .and_then(|mut p| p.parse_expr())
+        .and_then(|mut p| {
+            let e = p.parse_expr()?;
+            p.expect_token(&sqlparser::tokenizer::Token::EOF).map(|_| e)
+        })
         .unwrap_or_else(|_| Expr::Identifier(sqlparser::ast::Ident::new(text)))
 }
 
