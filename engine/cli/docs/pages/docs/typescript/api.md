@@ -753,6 +753,7 @@ How transactions behave:
 - Calls started together on one transaction run in start order on every driver. With `Promise.all()` or a nested transaction beside a query, a rollback never undoes the sibling query.
 - Calling `db.run()` inside `db.transaction()` throws on single-connection clients such as `pg.Client` or SQLite, saying to use `tx`. On a pool, it runs on another connection outside the transaction.
 - On synchronous SQLite drivers, pass a synchronous function rather than `async`.
+- On SQLite, a transaction takes the write lock when it starts (`begin immediate`), so another connection can't write between your reads and your writes. While another connection holds the lock, it waits for your driver's busy timeout, then throws `SQLITE_BUSY`.
 - ClickHouse has no transactions. D1 and Neon's `neon()` run several queries as one [batch](https://reylo.dev/docs/typescript/api#batch).
 
 To run queries in a transaction your driver opened, wrap the client it gives you:
