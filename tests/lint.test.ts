@@ -82,6 +82,19 @@ test("lint marks no line for a statement of no file, which the last line covers"
   assert.equal(run.stdout, "✓ No errors or missing indexes in 1 statement\n");
 });
 
+test("SQLite: lint and analyze report the same filter columns once across a union", () => {
+  const root = project(undefined, "create table events (kind text, source text) strict");
+  writeFileSync(join(root, "events.sql"), "select * from events where kind = :k and source = :s union all select * from events where source = :other_s and kind = :other_k\n");
+  const found = lint(root, ["events.sql"]);
+  assert.equal(found.status, 1, found.err);
+  const analyzed = spawnSync(nativeBinary(), ["analyze", "events.sql"], { cwd: root, env: inherited(), encoding: "utf8" });
+  assert.equal(analyzed.status, 0, analyzed.stderr);
+  for (const output of [found.out, analyzed.stderr]) {
+    assert.equal(output.match(/SQLite reads every row of events/g)?.length, 1, output);
+    assert.match(output, /no index serves its filter on kind, source/);
+  }
+});
+
 test("lint passes no SQLite statement it couldn't plan, as one that calls a function only the app's driver has", () => {
   const root = project(undefined, "create table calls (id integer primary key) strict");
   writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "@tursodatabase/database": "*" } }));

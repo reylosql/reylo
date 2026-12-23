@@ -91,6 +91,29 @@ export function validate(schema: Schema, value: unknown): Failure | undefined {
   return failures[0];
 }
 
+/**
+ * Whether `value`, read from a document its database wrote, is one `schema` describes: whatever its
+ * text's formats say, since a database writes some they refuse (`infinity`, a year BC), and with a
+ * number past 2^53 - 1 an integer.
+ */
+export function describes(schema: Schema, value: unknown): boolean {
+  if (typeof schema === "boolean") return schema;
+  const shape = shapes.get(schema) ?? (unformatted(schema) as Schema);
+  shapes.set(schema, shape);
+  return check(shape, value, "", [], false) !== undefined;
+}
+
+/** Each schema `describes` was asked of without its formats, once. */
+const shapes = new WeakMap<object, Schema>();
+
+/** A schema without its text's formats, a literal as it is. */
+function unformatted(schema: unknown): unknown {
+  if (Array.isArray(schema)) return schema.map(unformatted);
+  if (schema === null || typeof schema !== "object") return schema;
+  const kept = Object.entries(schema).filter(([key, v]) => key !== "format" || typeof v !== "string");
+  return Object.fromEntries(kept.map(([key, v]) => [key, key === "const" || (key === "enum" && Array.isArray(v)) ? v : unformatted(v)]));
+}
+
 /** What a passing check evaluated of an object's keys, for `unevaluatedProperties: false`. */
 type Evaluated = ReadonlySet<string>;
 /** What a pass that gathered no keys returns: the value is no object, or nothing reads its keys. Never written. */

@@ -413,6 +413,8 @@ Inside JSON, a `numeric` keeps its exact digits as a string, or uses your [`deci
 | Value | Inside JSON |
 | --- | --- |
 | A 64-bit integer past 2^53 | an error naming its column, since `JSON.parse` rounds it |
+| A 64-bit integer beside a float, or a `numeric` read as a number | an error naming its column for magnitudes from 2^53 through 2^63, either sign, since it may be that integer rounded; cast to text to read it exactly |
+| Every `numeric` in an object union where any key pairs a `numeric` with an integer, a float, or (under a `decimal` codec) plain text | a JavaScript `number` for finite values (may round), or `"NaN"`, `"Infinity"`, or `"-Infinity"` for non-finite values, including `numeric`s under unshared keys; cast them to text to keep exact digits (formatted text like `uuid`, dates, or email does not trigger this) |
 | A number in untyped JSON past 2^53 | rounded by `JSON.parse` |
 | `timestamptz` | the session's time zone, not UTC |
 | `bytea` | its text in `bytea_output`, hex by default (octal escapes under `escape`) |
@@ -427,6 +429,9 @@ Inside JSON, a `numeric` keeps its exact digits as a string, or uses your [`deci
 - `jsonb_build_object('n', 9007199254740993::bigint::text)` → `{ n: "9007199254740993" }`
 - `jsonb_build_object('n', 9007199254740993::numeric)` → `{ n: "9007199254740993" }`
 - `jsonb_build_object('n', 12.50::numeric)` → `{ n: "12.50" }`
+- `json_array(jsonb_build_object('n', 12.50::numeric), null::numeric, 2.5::numeric absent on null)` → `[{ n: "12.50" }, "2.5"]`
+- `json_array(jsonb_build_object('n', 12.50::float8), null::float8, 2.5::float8 absent on null)` → `[{ n: 12.5 }, 2.5]`
+- `json_array(jsonb_build_object('n', 9007199254740993::bigint), null::bigint, 1::bigint absent on null)` → `throws TypeError`
 - `jsonb_build_object('at', '2026-10-20 08:00:00+00'::timestamptz)` → `{ at: "2026-10-20T01:00:00-07:00" }`
 - `jsonb_build_object('b', '\x0102ff'::bytea)` → `{ b: "\\x0102ff" }`
 - `jsonb_build_object('d', '1 day 02:03:04'::interval)` → `{ d: "1 day 02:03:04" }`
@@ -1081,7 +1086,7 @@ From Bun 1.4.4, Reylo decodes the bytes Bun receives itself, so each type comes 
 
 ### PGlite
 
-Pass the `PGlite` instance, or the transaction it hands its callback:
+Pass the [`PGlite`](https://www.npmjs.com/package/@electric-sql/pglite) instance, or the transaction it hands its callback:
 
 `main.ts`:
 

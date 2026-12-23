@@ -499,6 +499,48 @@ test("Postgres: Slonik runs a built statement split at the engine's places of it
   }
 });
 
+test("SQLite: the hover keeps the first order of the same filter columns across a union", async () => {
+  const root = project("file:./app.db");
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create table events (kind text, source text) strict");
+  db.close();
+  try {
+    const declared = await declarations(root, {
+      "events.sql": "select * from events where kind = :k and source = :s union all select * from events where source = :other_s and kind = :other_k\n",
+    });
+    assert.match(declared["events.sql"]!, /SQLite reads every row of events: no index serves its filter on kind, source/);
+    assert.doesNotMatch(declared["events.sql"]!, /filter on source, kind/);
+  } finally {
+    await closeSessions();
+  }
+});
+
+for (const database of ["Postgres", "SQLite"] as const) {
+  test(`${database}: the hover names a foreign key check only when a write needs it`, { skip: database === "Postgres" && pgLive }, async () => {
+    const schema = "create table users (id integer primary key, name text); create table children (id integer primary key, user_id integer references users(id));";
+    const own = database === "Postgres" ? await postgresDatabase("reylo_key_note", schema) : undefined;
+    const root = own ? project(own.url, "postgres") : project("file:./app.db");
+    try {
+      if (!own) {
+        const db = new DatabaseSync(join(root, "app.db"));
+        db.exec(schema);
+        db.close();
+      }
+      const declared = await declarations(root, {
+        "remove.sql": "delete from users where id = :id\n",
+        "move.sql": "update users set id = :next_id where id = :id\n",
+        "rename.sql": "update users set name = :name where id = :id\n",
+      });
+      const note = `${database} reads every row of children: no index serves its foreign key to users on user_id.`;
+      for (const file of ["remove.sql", "move.sql"]) assert.ok(declared[file]!.includes(note), declared[file]!);
+      assert.ok(!declared["rename.sql"]!.includes("reads every row"), declared["rename.sql"]!);
+    } finally {
+      await closeSessions();
+      await own?.drop();
+    }
+  });
+}
+
 test("Postgres: the hover says where a statement reads every row of a table that an index could narrow, and fails nothing", { skip: pgLive }, async () => {
   const own = await postgresDatabase("reylo_scan_note", "create table calls (id int8 primary key, workspace_id int8 not null, status text not null); create index on calls (workspace_id)");
   const root = project(new URL(own.url).href, "postgres");
