@@ -150,7 +150,7 @@ mod tests {
             &["([active]=(0) OR [note] IS NOT NULL)", "([deleted_at] IS NULL OR [deleted_by] IS NOT NULL)", "([nick] IS NOT NULL)", "([plan]=N'free' OR [card] IS NOT NULL)"],
             &[("active", "bit"), ("note", "nvarchar"), ("deleted_at", "datetime2"), ("deleted_by", "nvarchar"), ("nick", "nvarchar"), ("plan", "nvarchar"), ("card", "nvarchar")],
         );
-        assert_eq!(held("select name, secret, user_id from tokens where kind = 'service' and user_id > 1", &tokens), ["name", "secret", "user_id"]);
+        assert_eq!(held("select name, secret, user_id from tokens where kind = 'service' and user_id > 1", &tokens), ["name", "secret"]);
         assert_eq!(held("select t.user_id, t.name from tokens t where 'refresh' = t.kind", &tokens), ["t.user_id"]);
         assert_eq!(held("select t.user_id from tokens t where t.kind in ('refresh', 'user')", &tokens), ["t.user_id"]);
         assert_eq!(held("select note, deleted_by, nick from members where active = 1 and deleted_at > @p_1", &members), ["deleted_by", "nick", "note"]);

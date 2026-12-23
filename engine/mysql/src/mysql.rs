@@ -6397,6 +6397,51 @@ mod tests {
         }
     }
 
+    /// A server whose `tokens` has a CHECK the analysis reads (or none, without `checked`), which
+    /// writes down each catalog query it is asked with its parameters.
+    #[derive(Default)]
+    struct Checked {
+        checked: bool,
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl reylo_engine_core::replay::ConcurrentAnswerer<MysqlDescribe> for Checked {
+        type Error = String;
+        fn describe(&self, _sql: &str) -> impl std::future::Future<Output = Result<Result<MysqlDescribe, reylo_engine_core::api::DbError>, String>> + Send {
+            let column = json!({ "name": "name", "type": 253, "flags": 0, "schema": "app", "org_table": "tokens", "org_name": "name" });
+            let described = serde_json::from_value(json!({ "columns": [column], "params": [] })).unwrap();
+            async move { Ok(Ok(described)) }
+        }
+        fn query(&self, sql: &str, params: &[Value]) -> impl std::future::Future<Output = Result<Result<Vec<Vec<Value>>, reylo_engine_core::api::DbError>, String>> + Send {
+            self.asked.lock().unwrap().push(format!("{sql} {params:?}"));
+            let checks = if self.checked { json!(r#"["((`kind` <> _utf8mb4\\'service\\') or (`name` is not null))"]"#) } else { Value::Null };
+            let typed = |name: &str| vec![json!("tokens"), json!(name), json!("varchar"), json!("varchar(10)"), json!(""), json!(""), json!("utf8mb4"), Value::Null, json!(0)];
+            let rows = match sql {
+                DEFINITIONS_QUERY => vec![vec![json!("tokens"), Value::Null, json!("app"), checks]],
+                crate::mysql_params::TYPES_QUERY => vec![typed("kind"), typed("name")],
+                _ => Vec::new(),
+            };
+            async move { Ok(Ok(rows)) }
+        }
+    }
+
+    #[test]
+    fn a_tables_checks_cost_no_question_the_analysis_did_not_ask() {
+        use reylo_engine_core::replay::{run_concurrent, AnswerCache};
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let run = |checked: bool| {
+            let host = Checked { checked, ..Checked::default() };
+            let analysis = runtime.block_on(run_concurrent::<crate::api::Mysql, _>("select name from tokens where kind = 'service'", &host, &mut AnswerCache::until_cleared())).unwrap();
+            let mut asked = host.asked.into_inner().unwrap();
+            asked.sort();
+            (asked, analysis.columns[0].nullable)
+        };
+        let ((with, narrowed), (without, nullable)) = (run(true), run(false));
+        assert_eq!(with, without);
+        assert!(!narrowed && nullable, "{with:?}");
+        assert!(with.windows(2).all(|pair| pair[0] != pair[1]), "{with:?}");
+    }
+
     /// A request for the columns alone reads the views, whose calls may make a column the server
     /// flags NOT NULL hold NULL, and neither the keys nor the errors, which no column turns on.
     #[test]
