@@ -1,3 +1,6 @@
+by_key.sql: at_most_one () -> { name: nvarchar(≤20 units, UTF-16, ill-formed) }
+by_key_joined.sql: at_most_one () -> { name: nvarchar(≤20 units, UTF-16, ill-formed)?, org: nvarchar(≤20 units, UTF-16, ill-formed)? }
+by_key_left_joined.sql: at_most_one (id: int) -> { id: int, name: nvarchar(≤20 units, UTF-16, ill-formed)? }
 drafts_nocheck.sql: many () -> { title: nvarchar(≤20 units, UTF-16, ill-formed)? }
 left_join_on.sql: many () -> { name: nvarchar(≤20 units, UTF-16, ill-formed)? }
 left_join_where.sql: many () -> { name: nvarchar(≤20 units, UTF-16, ill-formed)? }

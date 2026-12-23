@@ -4,6 +4,7 @@ agree_other.sql: many () -> { archived_by: varchar(≤20 bytes, windows-1252)? }
 any_contact.sql: many () -> { phone: varchar(≤20 bytes, windows-1252)?, email: varchar(≤20 bytes, windows-1252)? }
 by_param.sql: many (status: varchar(≤20 bytes, windows-1252)) -> { published_at: varchar(≤20 bytes, windows-1252)? }
 computed.sql: many () -> { note: varchar(≤20 bytes, windows-1252)? }
+computed_key.sql: at_most_one () -> { note: varchar(≤20 bytes, windows-1252)? }
 derived.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252)? }
 draft.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252)? }
 draft_capital.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252)? }

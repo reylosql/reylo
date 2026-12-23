@@ -61,9 +61,14 @@ const RESERVED: &[&str] = &[
     "UNIQUE", "UNPIVOT", "UPDATE", "UPDATETEXT", "USE", "USER", "VALUES", "VARYING", "VIEW", "WAITFOR", "WHEN", "WHERE", "WHILE", "WITH", "WRITETEXT",
 ];
 
+/// Whether a word is a reserved keyword, which names a table or a column only in brackets or quotes.
+pub(crate) fn is_reserved(word: &str, quote: Option<char>) -> bool {
+    quote.is_none() && RESERVED.binary_search(&word.to_ascii_uppercase().as_str()).is_ok()
+}
+
 /// Whether the word the parser just read is a reserved keyword, written bare.
 fn reserved(parser: &Parser) -> bool {
-    matches!(&parser.get_current_token().token, Token::Word(w) if w.quote_style.is_none() && RESERVED.binary_search(&w.value.to_ascii_uppercase().as_str()).is_ok())
+    matches!(&parser.get_current_token().token, Token::Word(w) if is_reserved(&w.value, w.quote_style))
 }
 
 /// sqlparser's SQL Server dialect, with T-SQL's reserved keywords never an alias written without

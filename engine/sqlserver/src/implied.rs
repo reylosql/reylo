@@ -7,12 +7,12 @@
 //! with an integer or a `bit`. SQL Server reads a date by the session's DATEFORMAT, and converts an
 //! integer beside a `real` to one, which holds fewer digits.
 
+use crate::cardinality::Keys;
 use crate::nulls::{filtered, item_expr, lone_select, parse_ref, strip};
 use reylo_engine_core::implied::{held, Condition};
 use reylo_engine_core::literal::{canonical_number, Literal};
-use serde_json::Value as Json;
 use sqlparser::ast::{BinaryOperator, Expr, Query, Select, Statement, TableFactor, TableWithJoins, UnaryOperator, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// What a column's type compares with as written.
 #[derive(Clone, Copy, PartialEq)]
@@ -34,40 +34,30 @@ fn tells_apart(collation: &str) -> bool {
     !names(&["Hungarian", "Welsh", "Maori", "Mohawk", "SQL_Scandinavian"]) && !(collation.contains("_AI") && names(&["Swedish", "Estonian", "Frisian"]))
 }
 
-/// The one table a lone SELECT reads, joined to none: the name its columns are qualified with, and
-/// its own, as written. It is a table of the session's database as it is now, not `FOR SYSTEM_TIME`,
-/// whose history no CHECK tested, and not under a hint that reads rows a CHECK is yet to refuse
+/// The name that qualifies the columns of the one table a lone SELECT reads, joined to none. It is a
+/// table of the session's database as it is now, not `FOR SYSTEM_TIME`, whose history no CHECK
+/// tested, and not under a hint that reads rows a CHECK is yet to refuse
 /// ([`crate::reads::uncommitted`]). Under a WITH query a one-part name may be the query's, whose
 /// name a collation compares.
-fn item(q: &Query, s: &Select) -> Option<(String, String)> {
+fn item<'a>(q: &Query, s: &'a Select) -> Option<&'a str> {
     let [TableWithJoins { relation: TableFactor::Table { name, alias, args: None, with_hints, version: None, .. }, joins }] = s.from.as_slice() else { return None };
     let named = alias.as_ref().map(|a| &a.name).or(name.0.last()?.as_ident())?;
     let read = joins.is_empty() && !crate::reads::uncommitted(with_hints) && name.0.len() <= 2 && (name.0.len() == 2 || q.with.is_none()) && alias.as_ref().is_none_or(|a| a.columns.is_empty());
-    read.then(|| (named.value.clone(), name.to_string()))
-}
-
-/// The table, as written, whose CHECKs [`columns`] reads: the one a lone SELECT reads, where the row
-/// count asks for its keys, whose answer carries them ([`crate::cardinality::looked_up`]).
-pub(crate) fn table(statement: &Statement) -> Option<String> {
-    let (q, s) = lone_select(statement)?;
-    let (_, table) = item(q, s)?;
-    (crate::cardinality::looked_up(statement).as_ref() == Some(&table)).then_some(table)
+    read.then_some(&named.value)
 }
 
 /// The columns of a lone SELECT's list and those its expressions read (`refs`), each as the
 /// statement writes it, that the CHECKs of the table it reads hold to a value in every row its WHERE
-/// keeps. `rows` are what [`crate::cardinality::UNIQUE_KEYS`] answered of [`table`].
-pub(crate) fn columns(statement: &Statement, refs: &[String], rows: &[Vec<Json>]) -> HashSet<String> {
+/// keeps. The CHECKs come with the `keys` its row count asks for: none where it asks for none.
+pub(crate) fn columns(statement: &Statement, refs: &[String], keys: &Keys) -> HashSet<String> {
     let Some((q, s)) = lone_select(statement) else { return HashSet::new() };
-    let Some((item, _)) = item(q, s) else { return HashSet::new() };
-    let checks: Vec<&Vec<Json>> = rows.iter().filter(|row| row.first().is_some_and(Json::is_null)).collect();
-    let columns: Vec<HashMap<String, String>> = checks.first().and_then(|row| serde_json::from_str(row.get(2)?.as_str()?).ok()).unwrap_or_default();
+    let Some(item) = item(q, s) else { return HashSet::new() };
     // A database whose collation tells case apart holds `Name` and `name` apart, so names compare as
     // written.
     let typed = |name: &str| {
-        let column = columns.iter().find(|c| c.get("n").is_some_and(|n| n == name))?;
-        let compares = match column.get("t")?.to_ascii_lowercase().as_str() {
-            "char" | "varchar" | "nchar" | "nvarchar" if !column.get("c").is_some_and(|c| tells_apart(c)) => Compares::Neither,
+        let column = keys.columns.iter().find(|c| c.name == name && !c.computed)?;
+        let compares = match column.ty.as_str() {
+            "char" | "varchar" | "nchar" | "nvarchar" if !column.collation.as_deref().is_some_and(tells_apart) => Compares::Neither,
             "char" | "varchar" => Compares::Strings { unicode: false },
             "nchar" | "nvarchar" => Compares::Strings { unicode: true },
             "bit" | "tinyint" | "smallint" | "int" | "bigint" => Compares::Integers,
@@ -87,7 +77,7 @@ pub(crate) fn columns(statement: &Statement, refs: &[String], rows: &[Vec<Json>]
         filtered(filter, &mut strict);
         facts.extend(strict.iter().filter_map(|text| own(&parse_ref(text))).map(|(name, _)| Condition::holds(name)));
     }
-    let checks: Vec<Condition> = checks.iter().filter_map(|row| Some(condition(&parse_ref(row.get(1)?.as_str()?), &own))).collect();
+    let checks: Vec<Condition> = keys.checks.iter().map(|(_, definition)| condition(&parse_ref(definition), &own)).collect();
     let held = held(&checks, &facts, false);
     let read = s.projection.iter().filter_map(item_expr).map(|e| strip(e).clone()).chain(refs.iter().map(|r| parse_ref(r)));
     read.filter(|e| own(e).is_some_and(|(name, _)| held.contains(&name))).map(|e| e.to_string()).collect()
@@ -129,6 +119,7 @@ fn literal(e: &Expr, compares: Compares) -> Option<Literal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use sqlparser::dialect::MsSqlDialect;
     use sqlparser::parser::Parser;
 
@@ -136,20 +127,19 @@ mod tests {
         Parser::parse_sql(&MsSqlDialect {}, sql).unwrap().pop().unwrap()
     }
 
-    /// The rows [`crate::cardinality::UNIQUE_KEYS`] answers with for a table whose CHECKs SQL
-    /// Server 2022 prints as `definitions`: its primary key's, and one for each CHECK.
-    fn answered(definitions: &[&str], types: &[(&str, &str)]) -> Vec<Vec<Json>> {
-        let types = serde_json::to_string(&types.iter().map(|(n, t)| match t.split_once(' ') {
-            Some((t, c)) => serde_json::json!({ "n": n, "t": t, "c": c }),
-            None if t.contains("char") => serde_json::json!({ "n": n, "t": t, "c": "SQL_Latin1_General_CP1_CI_AS" }),
-            None => serde_json::json!({ "n": n, "t": t }),
-        }).collect::<Vec<_>>()).unwrap();
-        let key = serde_json::json!([1, "id", "int", null]);
-        std::iter::once(key).chain(definitions.iter().map(|d| serde_json::json!([null, d, types, null]))).map(|row| row.as_array().unwrap().clone()).collect()
+    /// What the catalog says of a table whose columns are `types`, each with its collation where it
+    /// is not the default one, and whose CHECKs SQL Server 2022 prints as `definitions`.
+    fn answered(definitions: &[&str], types: &[(&str, &str)]) -> Keys {
+        let columns = types.iter().map(|(name, ty)| {
+            let (ty, collation) = ty.split_once(' ').unwrap_or((ty, "SQL_Latin1_General_CP1_CI_AS"));
+            json!([0, null, name, ty, if ty.contains("char") { json!(collation) } else { json!(null) }, 0, null])
+        });
+        let rows = columns.chain(definitions.iter().map(|d| json!([0, null, null, null, null, null, d])));
+        Keys::read(&rows.map(|row| row.as_array().unwrap().clone()).collect::<Vec<_>>())
     }
 
-    fn held(sql: &str, rows: &[Vec<Json>]) -> Vec<String> {
-        let mut held: Vec<String> = columns(&parse(sql), &[], rows).into_iter().collect();
+    fn held(sql: &str, keys: &Keys) -> Vec<String> {
+        let mut held: Vec<String> = columns(&parse(sql), &[], keys).into_iter().collect();
         held.sort();
         held
     }
@@ -181,30 +171,27 @@ mod tests {
             let kind = format!("varchar {collation}");
             assert_eq!(held("select name from wines where kind = 'vine'", &answered(&["([kind]='wine' OR [name] IS NOT NULL)"], &[("kind", &kind), ("name", "nvarchar")])), held_by, "{collation}");
         }
-        // A column an expression reads, where the rules read it; a table with no CHECK; one with no key.
+        // A column an expression reads, where the rules read it; a table with no CHECK.
         assert!(columns(&parse("select upper(name) as shout from tokens where kind = 'service'"), &["name".to_string()], &tokens).contains("name"));
         assert!(held("select name from tokens where kind = 'service'", &answered(&[], &[])).is_empty());
-        assert_eq!(held("select nick from members where id = 1", &answered(&["([nick] IS NOT NULL)"], &[("nick", "nvarchar")])[1..]), ["nick"]);
     }
 
     #[test]
-    fn a_table_s_checks_are_read_where_its_keys_are_asked() {
-        let table = |sql: &str| super::table(&parse(sql));
-        assert_eq!(table("select name from tokens where kind = 'service'").as_deref(), Some("tokens"));
-        assert_eq!(table("select t.name from dbo.tokens t where t.kind = 'service'").as_deref(), Some("dbo.tokens"));
-        assert_eq!(table("select name from tokens with (updlock, readpast) where kind = 'service'").as_deref(), Some("tokens"));
+    fn a_check_holds_a_column_of_one_table_as_it_is_now() {
+        let tokens = answered(&["([kind]<>'service' OR [name] IS NOT NULL)"], &[("id", "int"), ("kind", "varchar"), ("name", "nvarchar")]);
+        assert_eq!(held("select t.name from dbo.tokens t where t.kind = 'service'", &tokens), ["t.name"]);
+        assert_eq!(held("select name from tokens with (updlock, readpast) where kind = 'service'", &tokens), ["name"]);
         for sql in [
-            // No row count asks for a key: no WHERE, a join, an aggregate of its own, no table.
-            "select name from tokens",
+            // A join, an aggregate of its own, and no table.
             "select t.name from tokens t join orgs o on o.id = t.org where t.kind = 'service'",
             "select t.name from tokens t, orgs o where t.kind = 'service'",
             "select max(name) as name from tokens where kind = 'service'",
-            "select name from openjson('[]') with (name nvarchar(10)) where name = 'a'",
+            "select name from openjson('[]') with (kind varchar(10), name nvarchar(10)) where kind = 'service'",
             // What may be a WITH query of the table's name; history rows; columns the statement
             // renames; and another database's table.
             "with Tokens2 as (select 1 as id) select name from tokens where kind = 'service'",
             "select name from tokens for system_time as of '2015-01-01' where kind = 'service'",
-            "select t.name from tokens as t (id, name) where t.name = 'service'",
+            "select t.name from tokens as t (id, kind, name) where t.kind = 'service'",
             "select name from other.dbo.tokens where kind = 'service'",
             // Rows no transaction has committed, which a CHECK may be about to refuse.
             "select name from tokens with (nolock) where kind = 'service'",
@@ -212,7 +199,7 @@ mod tests {
             "select name from tokens (nolock) where kind = 'service'",
             "select t.name from tokens t (nolock) where t.kind = 'service'",
         ] {
-            assert_eq!(table(sql), None, "{sql}");
+            assert!(held(sql, &tokens).is_empty(), "{sql}");
         }
     }
 }

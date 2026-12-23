@@ -442,6 +442,104 @@ test("SQL Server: a batch is typed by its result statement, with its own variabl
   }
 });
 
+test("SQL Server: a join whose every table a unique key holds returns its one row or null, and any other join its rows", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const schema = `create table account (id int not null primary key, parent int null, name nvarchar(20) not null);
+insert into account values (1, null, N'root'), (2, 1, N'child'), (3, 1, N'sibling'), (16777216, 1, N'a'), (16777217, 1, N'b');
+create table ord (id int not null primary key, acct int null, wide bigint null, ratio real null);
+insert into ord values (1, 2, 2, 16777216), (2, null, null, null);`;
+  const db = await sqlserverDatabase("reylo_sqlserver_joined_keys", schema);
+  try {
+    const root = project(db.url);
+    const files = {
+      "account.sql": "select o.id, a.name from ord o join account a on a.id = o.acct where o.id = :id",
+      "parent.sql": "select o.id, a.name, p.name as parent from ord o left join account a on a.id = o.acct left join account p on p.id = a.parent where o.id = :id",
+      "wide.sql": "select a.name from account a join ord o on o.wide = a.id where o.id = :id",
+      "siblings.sql": "select s.name from ord o join account a on a.id = o.acct join account s on s.parent = a.parent where o.id = :id",
+      "ratio.sql": "select a.name from ord o join account a on a.id = o.ratio where o.id = :id order by a.id",
+    };
+    const out = await declarations(root, files);
+    for (const name of ["account.sql", "parent.sql", "wide.sql"]) assert.match(out[name]!, /"maybeOne"/, name);
+    // Another account with the same parent, and an int key compared as a real, can be many rows.
+    for (const name of ["siblings.sql", "ratio.sql"]) assert.match(out[name]!, /"many"/, name);
+    const account = await built(root, "account", files["account.sql"]);
+    assert.deepEqual(plain(await on(db.pool).run(account, { id: 1 })), { id: 1, name: "child" });
+    assert.equal(await on(db.pool).run(account, { id: 2 }), null);
+    const parent = await built(root, "parent", files["parent.sql"]);
+    assert.deepEqual(plain(await on(db.pool).run(parent, { id: 1 })), { id: 1, name: "child", parent: "root" });
+    assert.deepEqual(plain(await on(db.pool).run(parent, { id: 2 })), { id: 2, name: null, parent: null });
+    assert.deepEqual(plain(await on(db.pool).run(await built(root, "wide", files["wide.sql"]), { id: 1 })), { name: "child" });
+    assert.deepEqual(plain(await on(db.pool).run(await built(root, "ratio", files["ratio.sql"]), { id: 1 })), [{ name: "a" }, { name: "b" }]);
+  } finally {
+    await db.drop();
+  }
+});
+
+test("SQL Server: a key's name is matched in any case where the database ignores case, and as written where it doesn't", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  // A Turkish collation pairs i with İ and I with ı, so `id` names İD there, and not the key.
+  const schema = `create table People (Id int not null primary key, Boss int null);
+insert into People values (1, null), (2, 1);
+create table Tr (ID int not null primary key, İD int not null);
+insert into Tr values (1, 7), (2, 7);`;
+  for (const [collation, files] of [
+    ["SQL_Latin1_General_CP1_CI_AS", { lookup: ["select id from people where ID = :id", "maybeOne"], join: ["select p.id, B.Id as boss from people P left join People b on B.id = p.BOSS where P.id = :id", "maybeOne"] }],
+    ["Turkish_100_CI_AS", { lookup: ["select ID from Tr where id = :id", "many"], exact: ["select ID from Tr where ID = :id", "maybeOne"] }],
+    ["Latin1_General_100_CS_AS", { exact: ["select Id from People where Id = :id", "maybeOne"] }],
+  ] as [string, Record<string, [string, string]>][]) {
+    const db = await sqlserverDatabase("reylo_sqlserver_names", schema, {}, collation);
+    try {
+      const out = await declarations(project(db.url), Object.fromEntries(Object.entries(files).map(([name, [sql]]) => [`${name}.sql`, sql])));
+      for (const [name, [, returns]] of Object.entries(files)) assert.match(out[`${name}.sql`]!, new RegExp(`"${returns}"`), `${collation}: ${name}`);
+      if (collation.startsWith("Turkish")) assert.equal((await db.pool.request().query("select ID from Tr where id = 7")).recordset.length, 2);
+    } finally {
+      await db.drop();
+    }
+  }
+});
+
+test("SQL Server: a key bounds no read of a table's past, where two transactions can leave it two rows at one instant", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const db = await sqlserverDatabase(
+    "reylo_sqlserver_past",
+    `create table member (id int not null primary key, role varchar(20) not null, s datetime2 generated always as row start not null, e datetime2 generated always as row end not null, period for system_time (s, e)) with (system_versioning = on (history_table = dbo.member_history));
+insert into member (id, role) values (1, 'user');
+create table badge (id int not null primary key, member_id int not null);
+insert into badge values (7, 1);`,
+  );
+  try {
+    // One transaction begins, another deletes the row, and the first writes it anew: its new row
+    // counts from when the first began, before the old one ended.
+    const pause = () => db.pool.request().query("waitfor delay '00:00:00.050'");
+    await pause();
+    const first = new db.mssql.Transaction(db.pool);
+    await first.begin();
+    await first.request().query("select count(*) as n from badge");
+    await pause();
+    const at = (await db.pool.request().query("select convert(varchar(40), sysutcdatetime(), 126) as at")).recordset[0].at;
+    await pause();
+    await db.pool.request().query("delete from member where id = 1");
+    await first.request().query("insert into member (id, role) values (1, 'admin')");
+    await first.commit();
+
+    const root = project(db.url);
+    const past = `member for system_time as of '${at}'`;
+    const files = {
+      "past.sql": `select id, role from ${past} where id = :id order by role`,
+      "past_join.sql": `select b.id, m.role from badge b join ${past} m on m.id = b.member_id where b.id = :id order by m.role`,
+      "past_first.sql": `select top 1 id, role from ${past} where id = :id order by role`,
+      "present.sql": "select b.id, m.role from badge b join member m on m.id = b.member_id where b.id = :id",
+    };
+    const out = await declarations(root, files);
+    for (const name of ["past.sql", "past_join.sql"]) assert.match(out[name]!, /"many"/, name);
+    for (const name of ["past_first.sql", "present.sql"]) assert.match(out[name]!, /"maybeOne"/, name);
+    const run = async (name: keyof typeof files, id: number) => plain(await on(db.pool).run(await built(root, name.slice(0, -4), files[name]), { id }));
+    assert.deepEqual(await run("past.sql", 1), [{ id: 1, role: "admin" }, { id: 1, role: "user" }]);
+    assert.deepEqual(await run("past_join.sql", 7), [{ id: 7, role: "admin" }, { id: 7, role: "user" }]);
+    assert.deepEqual(await run("past_first.sql", 1), { id: 1, role: "admin" });
+    assert.deepEqual(await run("present.sql", 7), { id: 7, role: "admin" });
+  } finally {
+    await db.drop();
+  }
+});
+
 test("SQL Server: a parameter cast to nullable(…) and read into a variable takes null, which an optional filter reads as no filter", { skip: sqlserverLive, timeout: 120_000 }, async () => {
   const db = await sqlserverDatabase("reylo_sqlserver_optional", "create table users (id int not null primary key, email nvarchar(255) null);\ninsert into users values (1, N'ada@example.com'), (2, N'grace@example.com'), (3, null);");
   try {

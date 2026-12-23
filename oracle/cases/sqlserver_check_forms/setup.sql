@@ -43,3 +43,7 @@ create table quoted (id integer not null primary key, kind varchar(20) not null,
 insert into quoted values (1, 'open', null), (2, 'shut', 'n');
 create table joined_up (id integer not null primary key, a varchar(10) null, b varchar(10) null, ab as (a + b) persisted, note varchar(20) null, check (ab <> 'x' or note is not null));
 insert into joined_up (id, a, b, note) values (1, 'x', null, null), (2, 'x', '', 'n');
+-- The same column as a key of its own.
+create table joined_key (id integer not null primary key, a varchar(10) null, b varchar(10) null, ab as (a + b) persisted, note varchar(20) null, check (ab <> 'x' or note is not null));
+create unique index joined_key_ab on joined_key (ab);
+insert into joined_key (id, a, b, note) values (1, 'x', null, null), (2, 'x', '', 'n');

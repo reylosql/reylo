@@ -1,0 +1,60 @@
+account_holds_order.sql: at_most_one (id: int) -> { id: int, owner_id: int }
+any_case.sql: at_most_one (id: int) -> { ID: int, Owner_Id: int }
+any_case_alone.sql: at_most_one (id: int) -> { ID: int, Acct: int? }
+bin_collated.sql: many (id: int) -> { id: int, owner_id: int }
+chain.sql: at_most_one (id: int) -> { id: int, owner_id: int }
+chain_left.sql: at_most_one (id: int) -> { id: int, owner_id: int? }
+chain_mixed.sql: at_most_one (id: int) -> { id: int, owner_id: int? }
+code_by_int.sql: many (id: int) -> { id: int, owner_id: int }
+composite.sql: at_most_one (id: int) -> { id: int, title: nvarchar(≤20 units, UTF-16, ill-formed)? }
+composite_value.sql: at_most_one (sku: int, id: int) -> { id: int, title: nvarchar(≤20 units, UTF-16, ill-formed)? }
+computed_half.sql: many () -> { id: int }
+computed_half_joined.sql: many (id: int) -> { id: int, label: int }
+computed_key.sql: at_most_one () -> { id: int }
+computed_key_joined.sql: at_most_one (id: int) -> { id: int, label: int }
+computed_source.sql: many (id: int) -> { id: int, owner_id: int }
+cross_apply.sql: many (id: int) -> { id: int, account: int }
+decimal_declared.sql: at_most_one () -> { id: int }
+decimal_numeric.sql: many (id: int) -> { id: int, price: int }
+decimal_scale.sql: at_most_one (id: int) -> { id: int, price: int }
+declared.sql: at_most_one () -> { id: int, owner_id: int }
+disabled.sql: many (id: int) -> { id: int, dis: int }
+either.sql: many (id: int, other: int) -> { id: int, owner_id: int }
+filtered.sql: many (id: int) -> { id: int, soft: int }
+grouped.sql: at_most_one (id: int) -> { id: int, n: int }
+half_key.sql: many (id: int) -> { id: int, title: nvarchar(≤20 units, UTF-16, ill-formed)? }
+hint.sql: at_most_one (id: int) -> { id: int, owner_id: int }
+hint_both.sql: at_most_one (id: int) -> { id: int, owner_id: int }
+history.sql: many (id: int) -> { id: int, v: int? }
+included.sql: many (id: int) -> { id: int, incl: int }
+inner.sql: at_most_one (id: int) -> { id: int, owner_id: int }
+inner_after_left.sql: at_most_one (id: int) -> { id: int, owner_id: int }
+inner_reversed.sql: at_most_one (id: int) -> { id: int, owner_id: int }
+left.sql: at_most_one (id: int) -> { id: int, owner_id: int? }
+left_outer_extra.sql: at_most_one (id: int) -> { id: int, owner_id: int? }
+left_then_inner.sql: at_most_one (id: int) -> { id: int, owner_id: int? }
+left_where.sql: many (id: int, owner: int) -> { id: int, account: int? }
+narrower_source.sql: at_most_one (id: int) -> { id: int, owner_id: int }
+on_holds_first.sql: at_most_one (id: int) -> { id: int, owner_id: int }
+parent.sql: many (id: int) -> { id: int, account: int }
+past_code.sql: many () -> { id: int }
+past_code_joined.sql: many () -> { sku: int, id: int }
+past_id.sql: many () -> { id: int, code: int }
+past_id_joined.sql: many (id: int) -> { id: int, code: int }
+present_code.sql: at_most_one () -> { id: int }
+random_source.sql: many (id: int) -> { id: int, owner_id: int }
+ratio.sql: many (id: int) -> { id: int, owner_id: int }
+right.sql: many (id: int) -> { id: int, owner_id: int }
+rollup.sql: many (id: int) -> { id: int?, n: int }
+same_collation.sql: at_most_one (id: int) -> { id: int, owner_id: int }
+self.sql: at_most_one (id: int) -> { id: int, owner_id: int }
+siblings.sql: many (id: int) -> { id: int, sibling: int }
+through_later.sql: at_most_one (id: int) -> { owner_id: int, id: int }
+unaliased.sql: at_most_one (id: int) -> { id: int, owner_id: int }
+unicode_source.sql: many (id: int) -> { id: int, owner_id: int }
+unqualified.sql: at_most_one (id: int) -> { owner_id: int, tag: varchar(≤10 bytes, windows-1252)? }
+unqualified_code.sql: at_most_one (id: int) -> { id: int, sku: int? }
+view.sql: many (id: int) -> { id: int, account: int }
+wider_source.sql: at_most_one (id: int) -> { id: int, owner_id: int }
+with_query.sql: at_most_one (id: int) -> { id: int, owner_id: int }
+with_shadow.sql: many (id: int) -> { id: int, owner_id: int }
