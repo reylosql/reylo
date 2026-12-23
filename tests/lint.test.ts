@@ -128,9 +128,14 @@ test("SQLite: lint and analyze check the collation a filter or join compares by"
   check("select name, cast(pid as integer) as display from events where cast(pid as text) = 'a'");
   check("select name, cast(pid as text) as display from events where cast(pid as integer) = :p", "filter");
   const folded = new DatabaseSync(join(root, "app.db"));
-  folded.exec("create index folded_cast on events (cast(pid as text) collate nocase); analyze");
+  folded.exec("create index folded_cast on events (cast(pid as text) collate nocase); create table archive (pid text, name text) strict; create index archive_cast on archive (cast(pid as text) collate nocase); analyze");
   folded.close();
   check("select cast(pid as text) from events where cast(pid collate nocase as text) = 'a'", "filter");
+  const events = "select name, cast(pid collate nocase as text) as k from events";
+  const archive = "select name, cast(pid as text) as k from archive";
+  for (const body of [`${events} union all ${archive}`, `${archive} union all ${events}`]) {
+    check(`select name from (${body}) where k collate nocase = 'a'`, "filter");
+  }
 });
 
 test("SQLite: lint and analyze report the same filter columns once across a union", () => {

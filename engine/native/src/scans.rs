@@ -864,11 +864,14 @@ pub struct SqliteCatalog {
 
 /// COLLATE inside a CAST is part of the expression, distinct from the
 /// collation of the comparison or index key.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SqliteCast {
     pub ty: String,
     pub input_collation: Option<String>,
 }
+
+/// Distinct filter expressions by table, column and affinity.
+pub(crate) type SqliteFilterCasts = HashMap<(String, String, i64), std::collections::HashSet<SqliteCast>>;
 
 #[derive(Clone, Default)]
 pub(crate) struct SqliteChecks {
@@ -876,8 +879,7 @@ pub(crate) struct SqliteChecks {
     /// Indexes whose leading column has a known collation. A rowid or a host's
     /// column-only index stays in `catalog.leading`.
     pub collated: HashMap<String, Vec<(String, String)>>,
-    /// The filter's expression, if unambiguous for this column and affinity.
-    pub casts: HashMap<(String, i64), Option<SqliteCast>>,
+    pub casts: SqliteFilterCasts,
     /// Leading casts by table (column, expression and collation), and stored casts
     /// anywhere in an index, by database, root page and column number.
     pub cast_indexes: HashMap<String, Vec<(String, SqliteCast, String)>>,
@@ -1069,14 +1071,19 @@ fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<
             name.eq_ignore_ascii_case(column) && comparison.is_none_or(|p| p.eq_ignore_ascii_case(coll))
         };
         let cast_key = |column: &str, operand: Operand<'_>, test: &Op| {
-            let cast = match operand {
-                Operand::Cast(p2) => checks.casts.get(&(column.to_ascii_lowercase(), p2)).and_then(Option::as_ref),
-                // A stored expression identifies the cast exactly.
-                Operand::Stored(cast) => Some(cast),
-                _ => None,
-            };
+            if program != 0 {
+                return false;
+            }
             let keys = checks.cast_indexes.get(&read.table).map(Vec::as_slice).unwrap_or_default();
-            program == 0 && keys.iter().any(|(name, key, coll)| cast == Some(key) && matches_key(name, coll, column, test))
+            let serves = |cast: &SqliteCast| keys.iter().any(|(name, key, coll)| cast == key && matches_key(name, coll, column, test));
+            match operand {
+                // The same table can appear in more than one arm. Where the
+                // instruction can't tell the casts apart, all must be covered.
+                Operand::Cast(p2) => checks.casts.get(&(read.table.to_ascii_lowercase(), column.to_ascii_lowercase(), p2)).is_some_and(|casts| casts.iter().all(serves)),
+                // A stored expression identifies the cast exactly.
+                Operand::Stored(cast) => serves(cast),
+                _ => false,
+            }
         };
         // The column a test can narrow, and whether it reads another table's.
         // A rowid needs no index or column name in the finding.

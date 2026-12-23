@@ -1288,6 +1288,43 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_compound_arms_use_their_own_casts_and_the_first_arms_output_names() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table events (pid text, name text) strict;
+             create table archive (pid text, name text) strict;
+             create index event_cast on events (cast(pid as text) collate nocase);
+             create index archive_cast on archive (cast(pid as text) collate nocase);",
+        )
+        .unwrap();
+        for expected in [&["events"][..], &[][..]] {
+            for hint in ["", " not indexed"] {
+                for alias in [" as k", " as other", ""] {
+                    for (left, right) in [("events", "archive"), ("archive", "events")] {
+                        let arm = |table: &str, label: &str| {
+                            let pid = if table == "events" { "pid collate nocase" } else { "pid" };
+                            format!("select name, cast({pid} as text){label} from {table}{hint}")
+                        };
+                        let body = format!("{} union all {}", arm(left, " as k"), arm(right, alias));
+                        check_scans(&db, &format!("select name from ({body}) where k collate nocase = 'a'"), expected);
+                        check_scans(&db, &format!("with q as ({body}) select name from q where q.k collate nocase = 'a'"), expected);
+                        check_scans(&db, &format!("with q(label, code) as ({body}) select label from q where code collate nocase = 'a'"), expected);
+                    }
+                }
+            }
+            if !expected.is_empty() {
+                db.execute_batch("create index inner_cast on events (cast(pid collate nocase as text) collate nocase)").unwrap();
+            }
+        }
+        check_scans(
+            &db,
+            "select name from (select name, cast(pid collate nocase as text) as k from events not indexed
+             union all select name, cast(pid as text) from events not indexed) where k collate nocase = 'a'",
+            &[],
+        );
+    }
+
+    #[test]
     fn a_stored_sqlite_cast_names_its_column_even_behind_a_view() {
         let db = Db::open_in_memory().unwrap();
         db.execute_batch(
