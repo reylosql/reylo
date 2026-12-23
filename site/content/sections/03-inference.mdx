@@ -1167,7 +1167,8 @@ A `case` that builds JSON in each branch infers a union of the shapes. Text you 
 ```sql file="post_states.sql" dialect="postgres"
 select
   case
-    when published_at is null then jsonb_build_object('kind', 'draft', 'title', title)
+    when published_at is null
+      then jsonb_build_object('kind', 'draft', 'title', title)
     else jsonb_build_object('kind', 'published', 'id', id, 'title', title)
   end as post
 from posts
@@ -1177,7 +1178,8 @@ order by id
 ```sql file="post_states.sql" dialect="mysql"
 select
   case
-    when published_at is null then json_object('kind', 'draft', 'title', title)
+    when published_at is null
+      then json_object('kind', 'draft', 'title', title)
     else json_object('kind', 'published', 'id', id, 'title', title)
   end as post
 from posts
@@ -1187,7 +1189,8 @@ order by id
 ```sql file="post_states.sql" dialect="sqlite"
 select
   case
-    when published_at is null then json_object('kind', 'draft', 'title', title)
+    when published_at is null
+      then json_object('kind', 'draft', 'title', title)
     else json_object('kind', 'published', 'id', id, 'title', title)
   end as post
 from posts
