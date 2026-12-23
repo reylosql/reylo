@@ -469,6 +469,56 @@ test("Postgres: a CASE or a coalesce of JSON the statement builds is typed as on
   }
 });
 
+test("Postgres: a key a statement leaves out where its value is null is typed as optional and is no key of the row, and one that is there reads as in any JSON a statement builds, a numeric its exact digits and a bigint past 2^53 - 1 refused, on every driver", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_json_optional", "create table amounts (id int primary key, cost numeric(30,12), qty bigint, ratio float8, note text); insert into amounts values (1, 1234567890123456.123456789012, 9007199254740993, 0.5, 'a'), (2, null, null, null, null), (3, 0.100000000000, 2, 1.25, null)");
+  const root = project(own.url, "pg");
+  const statements = {
+    // Only the object's own keys, and those of every object at any depth.
+    "absent.sql": "select json_object('id': id, 'cost': cost, 'note': note, 'in': json_build_object('note', note) absent on null) as doc from amounts order by id\n",
+    "strip.sql": "select jsonb_strip_nulls(jsonb_build_object('id', id, 'cost', cost, 'in', jsonb_build_object('note', note), 'list', jsonb_build_array(note, jsonb_build_object('n', qty)))) as doc from amounts where id > 1 order by id\n",
+    "count.sql": "select jsonb_strip_nulls(jsonb_build_object('qty', qty)) as doc from amounts where id = :id\n",
+    "fill.sql": "select a.id, coalesce((select jsonb_strip_nulls(jsonb_agg(jsonb_build_object('id', b.id, 'note', b.note) order by b.id)) from amounts b where b.id < a.id), '[]') as before from amounts a order by a.id\n",
+    // A decimal keeps its digits beside objects that hold it as one or not at all, and is a number
+    // beside one that holds a float under its key.
+    "apart.sql": "select case when id < 3 then json_object('cost': cost, 'note': note absent on null returning jsonb) else jsonb_build_object('kept', cost) end as doc from amounts order by id\n",
+    "mixed.sql": "select case when id < 3 then json_object('n': cost absent on null) else json_object('n': ratio, 'cost': cost absent on null) end as doc from amounts order by id\n",
+  };
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  try {
+    const declared = await declarations(root, statements);
+    const row = (file: keyof typeof statements) => types(declared[file]!).at(-1);
+    assert.equal(row("absent.sql"), "export type Row = { doc: { id: number; cost?: string; note?: string; in: { note: string | null } } };");
+    assert.equal(row("strip.sql"), "export type Row = { doc: { id: number; cost?: string; in: { note?: string }; list: [string | null, { n?: number }] } };");
+    assert.equal(row("count.sql"), "export type Row = { doc: { qty?: number } };");
+    assert.equal(row("fill.sql"), 'export type Row = { id: Id<number, "public.amounts.id">; before: { id: number; note?: string }[] };');
+    assert.equal(row("apart.sql"), "export type Row = { doc: { cost?: string; note?: string } | { kept: string | null } };");
+    assert.equal(row("mixed.sql"), "export type Row = { doc: { n?: number } | { n?: number; cost?: number } };");
+    await closeSessions();
+    const read = Object.fromEntries(await Promise.all(Object.entries(statements).map(async ([file, sql]) => [file, await built(root, file.replace(".sql", ""), sql)] as const)));
+    for (const db of [own.sql, client]) {
+      const docs = async (file: keyof typeof statements) => ((await read[file]!.run(db)) as { doc: unknown }[]).map((r) => r.doc);
+      assert.deepEqual(await docs("absent.sql"), [
+        { id: 1, cost: "1234567890123456.123456789012", note: "a", in: { note: "a" } },
+        { id: 2, in: { note: null } },
+        { id: 3, cost: "0.100000000000", in: { note: null } },
+      ]);
+      assert.deepEqual(await docs("strip.sql"), [{ id: 2, in: {}, list: [null, {}] }, { id: 3, cost: "0.100000000000", in: {}, list: [null, { n: 2 }] }]);
+      await assert.rejects(read["count.sql"]!.run(db, { id: 1 }), /Column "doc" holds, inside its JSON at \/qty, the integer 9007199254740992, which is past 2\^53 - 1/);
+      assert.deepEqual({ ...((await read["count.sql"]!.run(db, { id: 2 })) as object) }, { doc: {} });
+      assert.deepEqual({ ...((await read["count.sql"]!.run(db, { id: 3 })) as object) }, { doc: { qty: 2 } });
+      assert.deepEqual(((await read["fill.sql"]!.run(db)) as object[]).map((r) => ({ ...r })), [{ id: 1, before: [] }, { id: 2, before: [{ id: 1, note: "a" }] }, { id: 3, before: [{ id: 1, note: "a" }, { id: 2 }] }]);
+      assert.deepEqual(await docs("apart.sql"), [{ cost: "1234567890123456.123456789012", note: "a" }, {}, { kept: "0.100000000000" }]);
+      assert.deepEqual(await docs("mixed.sql"), [{ n: Number("1234567890123456.123456789012") }, {}, { n: 1.25, cost: 0.1 }]);
+    }
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("Postgres: a JSON parameter keeps the -0 `.run()` returns from JSON a statement builds, which `json` keeps as written, and the text it holds for NaN and the infinities, and refuses a NaN, which JSON holds no number for, on every driver", { skip: pgLive }, async () => {
   const own = await postgresDatabase("reylo_json_back", "create table docs (id int primary key, j json not null, b jsonb not null)");
   const root = project(own.url, "pg");
