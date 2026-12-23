@@ -2286,8 +2286,8 @@ static char *missingSchema(const char *zSql, const char *zMsg, int *piOfst, int 
 
 /* The version of the tree's format, reylo_sqlite_analyze's first member: TREE_VERSION in
 ** src/sqlite_tree.rs, which refuses a tree of another. A change to what either side reads or writes
-** moves both. */
-#define REYLO_TREE_VERSION 12
+** moves both. Each line names what its version changed, so that two branches that move it conflict. */
+#define REYLO_TREE_VERSION 12 /* partialKeys, and join on an inner join's terms */
 
 /*
 ** Analyzes one statement against the schema DDL, with the host's scalar functions (azFn[i] taking
