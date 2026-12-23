@@ -14,16 +14,13 @@ do $$ begin
 exception when others then raise notice 'no ICU: %', sqlerrm;
 end $$;
 
--- 2. A CHECK altered to NOT ENFORCED (PostgreSQL 18), a row written, then ENFORCED again.
-create table ne (id int primary key, kind text not null, body text, constraint ne_body check (kind <> 'x' or body is not null));
+-- 2. A NOT ENFORCED CHECK (PostgreSQL 18) made ENFORCED after a row that breaks it, which 18 refuses
+-- of any CHECK and 19 of one a row breaks.
+create table ne (id int primary key, kind text not null, body text, constraint ne_body check (kind <> 'x' or body is not null) not enforced);
+insert into ne values (1, 'x', null);
 do $$ begin
-  execute 'alter table ne alter constraint ne_body not enforced';
-  insert into ne values (1, 'x', null);
-  begin
-    execute 'alter table ne alter constraint ne_body enforced';
-  exception when others then raise notice 'enforced again refused: %', sqlerrm;
-  end;
-exception when others then raise notice 'not enforced refused: %', sqlerrm;
+  execute 'alter table ne alter constraint ne_body enforced';
+exception when others then raise notice 'enforced refused: %', sqlerrm;
 end $$;
 
 -- 3. A NO INHERIT CHECK altered to INHERIT after a child that breaks it exists.
