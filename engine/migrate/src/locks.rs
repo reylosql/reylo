@@ -3077,6 +3077,12 @@ impl Tries<'_> {
     /// the table before MySQL reads the algorithm or the lock it names, and what maintains a partition,
     /// which names either to no effect. None for every other.
     async fn takes(&mut self, sql: &str) -> Result<Option<Result<(), Refusal>>, Ended> {
+        // An executable comment is code or nothing by the server's version.
+        let run = match crate::sql::gates(sql, Dialect::Mysql).is_empty() {
+            true => None,
+            false => Some(crate::sql::as_run(sql, mysql_reading(self).await?.version.into())),
+        };
+        let sql = run.as_deref().unwrap_or(sql);
         let tokens = crate::sql::tokenize(sql, Dialect::Mysql);
         let words = words_of(&tokens);
         let begins = |k: usize| k == 3 || tokens.get(k - 1).is_some_and(|t| t.text == ",");
@@ -3225,7 +3231,8 @@ fn named_option(statement: &str, option: &str) -> Option<(String, usize, usize)>
         if depth == 0 && k > 2 && t.upper() == option && (k == 3 || tokens[k - 1].text == ",") {
             let at = if tokens.get(k + 1).is_some_and(|n| n.text == "=") { k + 2 } else { k + 1 };
             if let Some(value) = tokens.get(at) {
-                found = Some((value.upper(), value.start, value.end));
+                // MySQL takes the value as a name, quoted or not.
+                found = Some((unquoted(value).to_ascii_uppercase(), value.start, value.end));
             }
         }
     }
@@ -4877,7 +4884,7 @@ mod tests {
         db.exec(&format!("create database {name}")).await.unwrap();
         db.exec(&format!("use {name}")).await.unwrap();
         let reads = "blocks writes to r while it reads every row";
-        for (old, change, says) in [("off", "drop partition p0", ""), ("on", "drop partition p0", reads), ("off", "algorithm=copy, drop partition p0", reads), ("on", "algorithm=inplace, drop partition p0", ""), ("off", "optimize partition p0", "")] {
+        for (old, change, says) in [("off", "drop partition p0", ""), ("on", "drop partition p0", reads), ("off", "algorithm=copy, drop partition p0", reads), ("off", "algorithm=`copy`, drop partition p0", reads), ("off", "/*!99999 algorithm=copy, */ drop partition p0", ""), ("off", "algorithm=copy, /*!99999 algorithm=inplace, */ drop partition p0", reads), ("on", "algorithm=inplace, drop partition p0", ""), ("off", "optimize partition p0", "")] {
             db.exec("drop table if exists r").await.unwrap();
             db.exec("create table r (id int not null primary key, v int) partition by range (id) (partition p0 values less than (10), partition p1 values less than (20))").await.unwrap();
             db.exec(&format!("set session old_alter_table = {old}")).await.unwrap();

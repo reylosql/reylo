@@ -5637,6 +5637,10 @@ async fn a_change_that_cant_hold_a_value_fails_on_it_whatever_the_sql_mode() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_shadow_logs_no_clause_its_files_lack() {
     let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    // A server that keeps no log has nothing to hold to this.
+    if p.rows("select @@log_bin as b").await[0].text("b") != "1" {
+        return;
+    }
     // Tables no other scenario has, by which their changes are found among every one the server logs.
     let (t, u) = (format!("logged_{}", std::process::id()), format!("logged_too_{}", std::process::id()));
     let base = format!("create table {t} (id int primary key, n int, s varchar(20), key k (n));\ncreate table {u} (id int primary key, n int);");

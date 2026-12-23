@@ -381,6 +381,8 @@ $ reylo migrate deploy --dry-run --url $PROD_URL
 
 Shadow databases are made on the same server by default, so they reach its replicas too. Set [`shadow_url`](/docs/configuration#shadow_url) to keep them off production.
 
+Use it if a replica runs another MySQL version or storage engine. A migration that replica can't run stops it, and so can an `ALTER TABLE` that changes nothing, such as dropping an index and adding it back.
+
 A dry run runs these preflight checks:
 
 - Confirms your target database matches its recorded migration history and `reylo/schema.sql`

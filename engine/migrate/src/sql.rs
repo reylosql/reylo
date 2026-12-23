@@ -217,6 +217,21 @@ pub fn gates(sql: &str, dialect: Dialect) -> Vec<String> {
     lex(sql, dialect).1.into_iter().map(|(start, end)| sql[start..end].to_string()).collect()
 }
 
+/// `sql` as a MySQL server of version `server` runs it, with no comment left in it: the text of an
+/// executable comment it runs stands as code, and one it skips is gone.
+#[cfg(feature = "cli")]
+pub(crate) fn as_run(sql: &str, server: u64) -> String {
+    let (mut out, mut end) = (String::new(), 0);
+    for t in tokenize_on(sql, Dialect::Mysql, server) {
+        if t.start > end && !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&sql[t.start..t.end]);
+        end = t.end;
+    }
+    out
+}
+
 /// The tokens of `sql` as a server that runs every executable comment reads it, and the byte range
 /// of each such comment's opening. MySQL runs the text of `/*! … */`, and of `/*!50001 … */` on a
 /// server of that version or later (mysqldump writes views, triggers and routines that way, one
