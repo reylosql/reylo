@@ -4,9 +4,9 @@
 //! Every row a scan of a table reads passed the CHECKs [`crate::cardinality::COLUMNS_QUERY`] lists.
 //! One reader takes a CHECK, as the server prints it, and the top-level tests of the WHERE and of
 //! each inner join's ON to the same [`Condition`]: `=`, `<>`, IN and NOT IN over a column and
-//! literals, IS [NOT] NULL, a `boolean` column, IS [NOT] TRUE and FALSE, and AND, OR and NOT. A literal reads only
-//! where every session reads it alike: a string beside a string or an enum, an integer, a boolean.
-//! A date turns on `DateStyle`, and `uuid` spells one value two ways.
+//! literals, IS [NOT] NULL, a `boolean` column, IS TRUE and IS FALSE, and AND, OR and NOT.
+//! A literal reads only where every session reads it alike: a string beside a string or an enum, an
+//! integer, a boolean. A date turns on `DateStyle`, and `uuid` spells one value two ways.
 
 use crate::infer::{builtin_name, Trust};
 use crate::levels::{Columns, Level};
@@ -54,8 +54,6 @@ impl Conditions<'_> {
                 match BoolTestType::try_from(t.booltesttype).ok()? {
                     BoolTestType::IsTrue => Condition::All(vec![of]),
                     BoolTestType::IsFalse => Condition::All(vec![Condition::not(of)]),
-                    BoolTestType::IsNotTrue => Condition::not(Condition::All(vec![of])),
-                    BoolTestType::IsNotFalse => Condition::not(Condition::All(vec![Condition::not(of)])),
                     _ => return None,
                 }
             }
@@ -68,9 +66,8 @@ impl Conditions<'_> {
                 let (left, right) = (e.lexpr.as_deref()?, e.rexpr.as_deref()?);
                 let equal = match (AExprKind::try_from(e.kind).ok()?, right.node.as_ref()?) {
                     (AExprKind::AexprOp, _) => self.one_of(&operator, left, std::slice::from_ref(right)).or_else(|| self.one_of(&operator, right, std::slice::from_ref(left))).or_else(|| {
-                        let (l, r) = (self.known(left)?, self.known(right)?);
                         self.trust.resolves(Kind::Infix, &operator, &[Operand::Is(oid::BOOL); 2])?;
-                        Some(Condition::Same(Box::new(l), Box::new(r)))
+                        Some(Condition::same((self.known(left)?, None), (self.known(right)?, None)))
                     })?,
                     (AExprKind::AexprIn, NodeEnum::List(list)) => self.one_of(&operator, left, &list.items)?,
                     // `IN` and `NOT IN` as the server prints them, a `varchar` column's list under a cast.
@@ -99,17 +96,24 @@ impl Conditions<'_> {
             self.trust.resolves(Kind::Infix, operator, &[Operand::Is(left), right])?;
             Some(value)
         });
-        Some(Condition::OneOf(name, values.collect::<Option<_>>()?))
+        Some(Condition::one_of(name, values.collect::<Option<_>>()?))
     }
 }
 
-/// The elements of an array the server prints a list as.
+/// The elements of an array the server prints a list as, under no cast but one to `text[]`, which
+/// keeps each as written.
 fn elements(node: &Node) -> Option<&[Node]> {
     match node.node.as_ref()? {
         NodeEnum::AArrayExpr(array) => Some(&array.elements),
-        NodeEnum::TypeCast(cast) => elements(cast.arg.as_deref()?),
+        NodeEnum::TypeCast(cast) if to_text(cast) == Some(1) => elements(cast.arg.as_deref()?),
         _ => None,
     }
+}
+
+/// How many dimensions the `text` a cast names has, where it names one with no modifier.
+fn to_text(cast: &protobuf::TypeCast) -> Option<usize> {
+    let name = cast.type_name.as_ref().filter(|name| name.typmods.is_empty())?;
+    (builtin_name(&name.names).as_deref() == Some("text")).then_some(name.array_bounds.len())
 }
 
 /// A literal a column of type `ty` compares with as written, and its type as an operand.
@@ -140,7 +144,7 @@ fn literal(node: &Node, ty: u32) -> Option<(Literal, Operand)> {
 /// The column a comparison reads, past the cast to `text` a string column is compared under.
 fn compared(node: &Node) -> &Node {
     match node.node.as_ref() {
-        Some(NodeEnum::TypeCast(t)) if t.type_name.as_ref().is_some_and(|n| n.typmods.is_empty() && n.array_bounds.is_empty() && builtin_name(&n.names).as_deref() == Some("text")) => t.arg.as_deref().unwrap_or(node),
+        Some(NodeEnum::TypeCast(cast)) if to_text(cast) == Some(0) => cast.arg.as_deref().unwrap_or(node),
         _ => node,
     }
 }
@@ -306,6 +310,9 @@ mod tests {
         assert_eq!(held("SELECT note FROM shapes WHERE tier = 'gold'"), [true]);
         assert_eq!(held("SELECT note FROM shapes WHERE tier IN ('gold', 'silver')"), [true]);
         assert_eq!(held("SELECT note FROM shapes WHERE tier IN ('gold', 'tin')"), [false]);
+        // A cast that cuts each element, and a list of none, which a row of NULLs passes.
+        assert_eq!(held("SELECT note FROM shapes WHERE tier = ANY (ARRAY['gold', 'silver']::varchar(4)[])"), [false]);
+        assert_eq!(held("SELECT m.nick FROM orgs o LEFT JOIN members m ON m.id = o.id WHERE m.note <> ALL (ARRAY[]::text[])"), [false]);
         // `where kind <> 'service'` leaves every other kind, among them one with no name.
         assert_eq!(held("SELECT name FROM tokens WHERE kind <> 'service'"), [false]);
     }

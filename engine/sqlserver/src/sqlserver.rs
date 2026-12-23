@@ -181,7 +181,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     // The CHECKs of the table a lookup reads (`implied`), in the answer its keys come in: read only
     // where the engine follows every statement, as a written table's columns are, and none has the
     // batch read what is not committed.
-    let looked_up = parsed.filter(|_| followed && !all.iter().any(|s| crate::reads::sets_uncommitted(s))).and_then(|s| Some((s, crate::implied::table(s, &plan.refs)?)));
+    let looked_up = parsed.filter(|_| followed && !all.iter().any(|s| crate::reads::sets_uncommitted(s))).and_then(|s| Some((s, crate::implied::table(s)?)));
     let checks = looked_up.map(|(s, table)| (s, host.query(crate::cardinality::UNIQUE_KEYS, vec![json!(table)], Scope::Statement)));
     let described = described?;
     let probe = match probe {

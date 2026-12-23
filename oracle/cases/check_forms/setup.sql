@@ -42,3 +42,6 @@ create table seats (
 insert into seats values (1, 'gold', 'paid', 'c', 'i'), (2, 'basic', 'free', null, null);
 create table shifts (id integer primary key, on_call boolean not null, phone text, check (on_call = (phone is not null)));
 insert into shifts values (1, true, '5'), (2, false, null);
+-- A list each of whose elements a cast cuts, and a list of none, which a row of NULLs passes.
+create table members2 (id integer primary key, kind text, nick text, name text, check (nick is not null), check (kind <> 'service' or name is not null));
+insert into members2 values (1, 'ser', 'n', null), (2, 'service', 'n', 'x');

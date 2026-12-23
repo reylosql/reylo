@@ -46,3 +46,13 @@ create table shifts (id integer primary key, on_call boolean not null, phone tex
 insert into shifts values (1, true, '5'), (2, false, null);
 create table levels (id integer primary key, level integer not null, note text, check (level <> (note is null)));
 insert into levels values (1, 5, null), (2, 0, null), (3, 1, 'n');
+-- Two number columns compared with each other, which is no comparison of a flag with a condition.
+create table order_lines (id integer not null primary key, ordered integer not null, shipped integer not null, reason text, check (ordered = shipped or reason is not null));
+insert into order_lines values (1, 5, 5, null), (2, 5, 6, 'short');
+create table versions (id integer not null primary key, seen integer not null, latest integer not null, note text, check (seen <> latest or note is not null));
+insert into versions values (1, 1, 2, null), (2, 1, 1, 'n');
+create table stock (id integer not null primary key, counted integer, booked integer, reason text, check ((counted = booked) = (reason is null)));
+insert into stock values (1, 5, 5, null), (2, 5, 6, 'r');
+-- `not in ()` is true of a row of NULLs an outer join adds.
+create table shifts2 (id integer primary key, note text, phone text, check (phone is not null));
+insert into shifts2 values (1, 'n', '5');

@@ -36,14 +36,12 @@ fn item(q: &Query, s: &Select) -> Option<(String, String)> {
     read.then(|| (named.value.clone(), name.to_string()))
 }
 
-/// The table, as written, whose CHECKs [`columns`] reads: the one a lone SELECT reads, where its
-/// list reads a column (`refs` are [`crate::nulls::Plan::refs`]) and the row count asks for its keys,
-/// whose answer carries them ([`crate::cardinality::looked_up`]).
-pub(crate) fn table(statement: &Statement, refs: &[String]) -> Option<String> {
+/// The table, as written, whose CHECKs [`columns`] reads: the one a lone SELECT reads, where the row
+/// count asks for its keys, whose answer carries them ([`crate::cardinality::looked_up`]).
+pub(crate) fn table(statement: &Statement) -> Option<String> {
     let (q, s) = lone_select(statement)?;
     let (_, table) = item(q, s)?;
-    let reads = !refs.is_empty() || s.projection.iter().filter_map(item_expr).any(|e| matches!(strip(e), Expr::Identifier(_) | Expr::CompoundIdentifier(_)));
-    (reads && crate::cardinality::looked_up(statement).as_ref() == Some(&table)).then_some(table)
+    (crate::cardinality::looked_up(statement).as_ref() == Some(&table)).then_some(table)
 }
 
 /// The columns of a lone SELECT's list and those its expressions read (`refs`), each as the
@@ -88,7 +86,7 @@ fn condition(e: &Expr, own: &dyn Fn(&Expr) -> Option<(String, Compares)>) -> Con
     let read = |e: &Expr| condition(e, own);
     let one_of = |of: &Expr, values: &[Expr]| {
         let (name, compares) = own(of)?;
-        Some(Condition::OneOf(name, values.iter().map(|v| literal(v, compares)).collect::<Option<_>>()?))
+        Some(Condition::one_of(name, values.iter().map(|v| literal(v, compares)).collect::<Option<_>>()?))
     };
     let equal = |l: &Expr, r: &Expr| one_of(l, std::slice::from_ref(r)).or_else(|| one_of(r, std::slice::from_ref(l)));
     let known = match strip(e) {
@@ -170,7 +168,7 @@ mod tests {
 
     #[test]
     fn a_table_s_checks_are_read_where_its_keys_are_asked() {
-        let table = |sql: &str| super::table(&parse(sql), &[]);
+        let table = |sql: &str| super::table(&parse(sql));
         assert_eq!(table("select name from tokens where kind = 'service'").as_deref(), Some("tokens"));
         assert_eq!(table("select t.name from dbo.tokens t where t.kind = 'service'").as_deref(), Some("dbo.tokens"));
         assert_eq!(table("select name from tokens with (updlock, readpast) where kind = 'service'").as_deref(), Some("tokens"));
@@ -181,8 +179,6 @@ mod tests {
             "select t.name from tokens t, orgs o where t.kind = 'service'",
             "select max(name) as name from tokens where kind = 'service'",
             "select name from openjson('[]') with (name nvarchar(10)) where name = 'a'",
-            // A list that reads no column.
-            "select 1 as one from tokens where kind = 'service'",
             // What may be a WITH query of the table's name; history rows; columns the statement
             // renames; and another database's table.
             "with Tokens2 as (select 1 as id) select name from tokens where kind = 'service'",

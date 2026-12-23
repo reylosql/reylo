@@ -1610,7 +1610,7 @@ fn condition(n: &Node, own: &dyn Fn(&Node) -> Option<String>) -> Condition {
             "truefalse" => literals_of(v)?.pop().map(|v| Literal::Number(if v == Literal::Boolean(true) { "1" } else { "0" }.into())),
             _ => None,
         });
-        Some(Condition::OneOf(column(of)?, literals.collect::<Option<_>>()?))
+        Some(Condition::one_of(column(of)?, literals.collect::<Option<_>>()?))
     };
     let read = |n: &Node| condition(n, own);
     let known = match (n.op.as_str(), n.left.as_deref(), n.right.as_deref()) {
@@ -1620,12 +1620,10 @@ fn condition(n: &Node, own: &dyn Fn(&Node) -> Option<String>) -> Condition {
         ("isnull", Some(l), _) => column(l).map(Condition::Null),
         ("notnull", Some(l), _) => column(l).map(Condition::holds),
         ("in", Some(l), _) if n.select.is_none() => one_of(l, &n.list.iter().collect::<Vec<_>>()),
-        (op @ ("=" | "!="), Some(l), Some(r)) => one_of(l, &[r]).or_else(|| one_of(r, &[l])).or_else(|| match (read(l), read(r)) {
-            (Condition::Other, _) | (_, Condition::Other) => None,
-            (_, of) if l.op == "column" => Some(Condition::equals(column(l)?, of)),
-            (of, _) if r.op == "column" => Some(Condition::equals(column(r)?, of)),
-            (l, r) => Some(Condition::Same(Box::new(l), Box::new(r))),
-        }).map(|equal| if op == "=" { equal } else { Condition::not(equal) }),
+        (op @ ("=" | "!="), Some(l), Some(r)) => {
+            let equal = one_of(l, &[r]).or_else(|| one_of(r, &[l])).unwrap_or_else(|| Condition::same((read(l), column(l)), (read(r), column(r))));
+            Some(if op == "=" { equal } else { Condition::not(equal) })
+        }
         // A number is true where it is not 0.
         ("column", ..) if numeric(n) => column(n).map(|c| Condition::not(Condition::OneOf(c, vec![Literal::Number("0".into())]))),
         _ => None,

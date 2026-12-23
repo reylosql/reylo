@@ -14,7 +14,7 @@ use crate::mysql_nulls::{column, declared, flatten, from_names, merged, names_on
 use reylo_engine_core::implied::{held, Condition};
 use reylo_engine_core::literal::{canonical_number, Literal};
 use std::collections::HashMap;
-use syntax::mysql::ast::{self, BinaryOperator, Expr, Query, SelectItem, SetExpr, TableFactor, UnaryOperator, Value};
+use syntax::mysql::ast::{self, BinaryOperator, Expr, Query, SetExpr, TableFactor, UnaryOperator, Value};
 
 /// What a column's type compares with as written.
 #[derive(Clone, Copy, PartialEq)]
@@ -25,13 +25,9 @@ enum Compares {
 }
 
 /// Each table a SELECT's FROM names in the session's schema, by the name its columns are qualified
-/// with, in lower case, and its own as written; never a WITH query. None for a SELECT whose list
-/// holds no column to narrow.
+/// with, in lower case, and its own as written; never a WITH query.
 fn items(q: &Query) -> Vec<(String, String)> {
     let SetExpr::Select(select) = q.body.as_ref() else { return Vec::new() };
-    if !select.projection.iter().any(|item| matches!(item, SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } if column(e).is_some())) {
-        return Vec::new();
-    }
     let ctes: Vec<&str> = declared(q).map(|(cte, _)| cte.alias.name.value.as_str()).collect();
     let mut factors = Vec::new();
     for item in &select.from {
@@ -132,24 +128,18 @@ fn condition(e: &Expr, own: &dyn Fn(&Expr) -> Option<(String, Compares)>) -> Con
     let read = |e: &Expr| condition(e, own);
     let one_of = |of: &Expr, values: &[Expr]| {
         let (name, compares) = own(of)?;
-        Some(Condition::OneOf(name, values.iter().map(|v| literal(v, compares)).collect::<Option<_>>()?))
+        Some(Condition::one_of(name, values.iter().map(|v| literal(v, compares)).collect::<Option<_>>()?))
     };
-    let equal = |l: &Expr, r: &Expr| {
-        one_of(l, std::slice::from_ref(r)).or_else(|| one_of(r, std::slice::from_ref(l))).or_else(|| match (read(l), read(r)) {
-            (Condition::Other, _) | (_, Condition::Other) => None,
-            (_, of) if own(l).is_some() => Some(Condition::equals(own(l)?.0, of)),
-            (of, _) if own(r).is_some() => Some(Condition::equals(own(r)?.0, of)),
-            (l, r) => Some(Condition::Same(Box::new(l), Box::new(r))),
-        })
-    };
+    let side = |e: &Expr| (read(e), own(e).map(|(name, _)| name));
+    let equal = |l: &Expr, r: &Expr| one_of(l, std::slice::from_ref(r)).or_else(|| one_of(r, std::slice::from_ref(l))).unwrap_or_else(|| Condition::same(side(l), side(r)));
     let known = match strip(e) {
         Expr::BinaryOp { left, op: BinaryOperator::And, right } => Some(Condition::All(vec![read(left), read(right)])),
         Expr::BinaryOp { left, op: BinaryOperator::Or, right } => Some(Condition::any(vec![read(left), read(right)])),
         Expr::UnaryOp { op: UnaryOperator::Not, expr } => Some(Condition::not(read(expr))),
         Expr::IsNull(of) => own(of).map(|(name, _)| Condition::Null(name)),
         Expr::IsNotNull(of) => own(of).map(|(name, _)| Condition::holds(name)),
-        Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => equal(left, right),
-        Expr::BinaryOp { left, op: BinaryOperator::NotEq, right } => equal(left, right).map(Condition::not),
+        Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => Some(equal(left, right)),
+        Expr::BinaryOp { left, op: BinaryOperator::NotEq, right } => Some(Condition::not(equal(left, right))),
         Expr::InList { expr, list, negated } => one_of(expr, list).map(|of| if *negated { Condition::not(of) } else { of }),
         // A test that is FALSE of NULL is an AND of one, whose NOT, true of NULL, is no test of the
         // column.
@@ -237,14 +227,12 @@ mod tests {
         assert_eq!(held("select m.nick from tokens t left join members m on m.id = t.id where m.active = 1"), ["m.nick", "m.note"]);
         // A bare name is the one table's that has the column, but where a join merges two of it.
         assert_eq!(held("select nick from tokens t join members m on m.id = t.id where kind = 'service'"), ["t.name", "t.secret", "m.nick"]);
-        // A WITH query, a table of another case, a derived table beside one of its name, and a list
-        // that reads no column.
+        // A WITH query, a table of another case, and a derived table beside one of its name.
         for sql in [
             "with tokens as (select 'service' as kind, null as name) select name from tokens where kind = 'service'",
             "with \u{c4}pfel as (select 'service' as kind, null as name) select name from \u{e4}pfel where kind = 'service'",
             "select name from Tokens where kind = 'service'",
             "select T.name from tokens t join (select id, kind, name from perks) T on T.id = t.id where T.kind = 'service'",
-            "select count(*) from tokens where kind = 'service'",
         ] {
             assert!(held(sql).is_empty(), "{sql}");
         }

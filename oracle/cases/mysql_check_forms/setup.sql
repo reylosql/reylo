@@ -39,3 +39,13 @@ create table shifts (id integer primary key, on_call boolean not null, phone var
 insert into shifts values (1, true, '5'), (2, false, null);
 create table levels (id integer primary key, level integer not null, note varchar(20), check (level <> (note is null)));
 insert into levels values (1, 5, null), (2, 0, null), (3, 1, 'n');
+-- Two number columns compared with each other, which is no comparison of a flag with a condition.
+create table order_lines (id integer not null primary key, ordered integer not null, shipped integer not null, reason varchar(20), check (ordered = shipped or reason is not null));
+insert into order_lines values (1, 5, 5, null), (2, 5, 6, 'short');
+create table versions (id integer not null primary key, seen integer not null, latest integer not null, note varchar(20), check (seen <> latest or note is not null));
+insert into versions values (1, 1, 2, null), (2, 1, 1, 'n');
+create table stock (id integer not null primary key, counted integer, booked integer, reason varchar(20), check ((counted = booked) = (reason is null)));
+insert into stock values (1, 5, 5, null), (2, 5, 6, 'r');
+-- A collation that takes `i` for `j`.
+create table roman (id integer primary key, kind varchar(20) collate utf8mb4_roman_ci not null, name varchar(20), check (kind = 'jay' or name is not null));
+insert into roman values (1, 'jay', null), (2, 'iay', null);
