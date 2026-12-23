@@ -5,6 +5,7 @@
 create table members (id integer primary key, tenant integer not null, email text not null, code text, status text, active integer, deleted_at integer, notes text);
 create unique index members_live on members (tenant, email) where deleted_at is null;
 create unique index members_code on members (code) where code is not null;
+create index members_tenant on members (tenant) where deleted_at is null;
 create unique index members_owner on members (tenant) where status = 'owner' or status = 'admin';
 create unique index members_active on members (email) where status = 'active' and active = 1;
 create unique index members_lowered on members (tenant, notes) where lower(status) = 'x';

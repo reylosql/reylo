@@ -11,7 +11,8 @@
 
 use crate::literal::Literal;
 
-/// A CHECK, or a test a statement makes of a row, as far as it tests one column at a time.
+/// A CHECK, a partial index's WHERE, or a test a statement makes of a row, as far as it tests one
+/// column at a time.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Condition {
     All(Vec<Condition>),
@@ -189,7 +190,7 @@ fn differ(a: &Literal, b: &Literal) -> bool {
 }
 
 /// The columns a table's CHECKs hold to a value in each of its rows of which every one of `facts`,
-/// the tests a statement makes of that row, is TRUE (each side of an AND a test of its own). Where the row may be one of NULLs that an outer
+/// the tests a statement makes of that row, is TRUE. Where the row may be one of NULLs that an outer
 /// join adds (`outer`), which no CHECK tested, some fact must be none of such a row's.
 pub fn held(checks: &[Condition], facts: &[Condition], outer: bool) -> Vec<String> {
     let facts = &tests(facts)[..];
@@ -305,13 +306,12 @@ mod tests {
     fn a_condition_is_implied_where_the_facts_make_each_part_of_it_true() {
         let live = null("deleted_at");
         let open = is("status", &["open", "paid"]);
-        let is_implied = |condition: &Condition, facts: &[Condition]| implied(condition, facts);
-        assert!(is_implied(&live, &[Other, live.clone()]) && is_implied(&live, &[All(vec![is("status", &["x"]), live.clone()])]));
-        assert!(is_implied(&open, &[is("status", &["paid"])]) && is_implied(&All(vec![open.clone(), live.clone()]), &[live.clone(), is("status", &["open"])]));
-        assert!(is_implied(&Condition::not(is("status", &["gone"])), &[is("status", &["open"])]) && is_implied(&Condition::holds("code"), &[Condition::holds("code")]));
+        assert!(implied(&live, &[Other, live.clone()]) && implied(&live, &[All(vec![is("status", &["x"]), live.clone()])]));
+        assert!(implied(&open, &[is("status", &["paid"])]) && implied(&All(vec![open.clone(), live.clone()]), &[live.clone(), is("status", &["open"])]));
+        assert!(implied(&Condition::not(is("status", &["gone"])), &[is("status", &["open"])]) && implied(&Condition::holds("code"), &[Condition::holds("code")]));
         // Nothing, half of it, a wider list, one side of an OR, and a column of an empty name.
         for (condition, facts) in [(&live, vec![]), (&live, vec![Condition::holds("deleted_at")]), (&All(vec![open.clone(), live.clone()]), vec![live.clone()]), (&open, vec![is("status", &["paid", "gone"])]), (&live, vec![Any(vec![live.clone(), open.clone()])]), (&Other, vec![Other]), (&null(""), vec![])] {
-            assert!(!is_implied(condition, &facts), "{condition:?} {facts:?}");
+            assert!(!implied(condition, &facts), "{condition:?} {facts:?}");
         }
     }
 

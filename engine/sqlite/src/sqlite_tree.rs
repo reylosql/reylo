@@ -547,7 +547,7 @@ pub struct Node {
     pub outer_on: bool,
     #[serde(default)]
     pub join: i64,
-    /// A WHERE term that came from an inner join's ON clause.
+    /// A WHERE term that came from an inner join's ON clause, whose right side `join` is too.
     pub inner_on: bool,
     /// SQLite may read the expression's value from an index on it, an expression the index keeps
     /// or an indexed VIRTUAL column's, rather than compute it (`sqlite3IndexedExprLookup`): the
@@ -726,7 +726,7 @@ impl Members for Node {
     }
     fn required(&self) -> Vec<&'static str> {
         let mut members = Vec::new();
-        if self.outer_on {
+        if self.outer_on || self.inner_on {
             members.push("join");
         }
         match self.op.as_str() {

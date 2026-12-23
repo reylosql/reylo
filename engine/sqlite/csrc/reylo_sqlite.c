@@ -431,9 +431,9 @@ static void expr(sqlite3_str *s, Expr *p, Select *pSel){
   /* SQLite moves every ON term into the WHERE; one from an outer join's ON says so, and names the
   ** cursor of the join's right side, which the term restricts without removing a row. */
   kv_bool(s, "outerOn", ExprHasProperty(p, EP_OuterON));
-  if( ExprHasProperty(p, EP_OuterON) ) kv_int(s, "join", p->w.iJoin);
-  /* One from an inner join's ON, which a RIGHT or FULL JOIN after it does not apply to the rows it
-  ** null-extends. */
+  if( ExprHasProperty(p, EP_OuterON|EP_InnerON) ) kv_int(s, "join", p->w.iJoin);
+  /* One from an inner join's ON, which names its join's right side too: a RIGHT or FULL JOIN after it
+  ** does not apply it to the rows it null-extends. */
   kv_bool(s, "innerOn", ExprHasProperty(p, EP_InnerON));
   if( indexed(p) ) kv_bool(s, "indexed", 1);
   switch( op ){
@@ -1156,8 +1156,8 @@ static int hasDefault(Table *pTab, Column *pCol){
   return pDflt==0 || pDflt->op!=TK_NULL;
 }
 
-/* The columns of each unique index of the table, partial or not, that has plain columns alone. A
-** partial one tells apart only the rows its WHERE keeps, which is written beside them. */
+/* The columns of each unique index of the table that has plain columns alone: of the partial ones,
+** each beside its WHERE, whose rows alone it tells apart, or of the others. */
 static void indexKeys(sqlite3_str *s, Table *pTab, int bPartial){
   Index *pIdx;
   int k;
