@@ -402,7 +402,9 @@ pub const RELATION_COLUMNS_QUERY: RelationQuery = RelationQuery::new(concat!(
 /// - `column`: a function name (the second column) that some row type, a table's, a view's or a
 ///   composite type's, has an attribute of, or that names an OUT, INOUT or TABLE parameter of some
 ///   function, a column of the rows it returns: such a call over such a row is that column.
-/// - `type`: a function name a user's type also has.
+/// - `type`: a function name a user's type also has, a row type (a table's, a view's or a composite
+///   type) aside: a call of one argument may be a cast to such a type, and never to a row's
+///   (`FuncNameAsType`).
 /// - `cast`: a type a cast may target and keep its argument's nullability, with its oid: a
 ///   built-in one, or a type of a user's, an array type included, that no other type has the name
 ///   of; no user's type has a built-in one's name, and no user's cast function targets it. A
@@ -564,7 +566,7 @@ pub const TRUST_QUERY: &str = "WITH RECURSIVE \
     HAVING NOT pg_catalog.bool_or(EXISTS (SELECT 1 FROM pg_catalog.generate_series(0, p.pronargs OPERATOR(pg_catalog.-) 1) AS i \
     WHERE NOT (p.proargtypes[i] OPERATOR(pg_catalog.=) ANY ('{2283,2277,2776,3500,3831,4537,2276,2249,2287}'::pg_catalog.oid[])))) \
     UNION ALL SELECT 'type', t.typname::pg_catalog.text, NULL, NULL, NULL FROM pg_catalog.pg_type t \
-    WHERE t.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND t.typname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[]) \
+    WHERE t.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND t.typname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[]) AND t.typrelid OPERATOR(pg_catalog.=) '0'::pg_catalog.oid \
     UNION ALL SELECT 'cast', t.typname::pg_catalog.text, \
     CASE WHEN a.t IS NOT NULL THEN ARRAY[a.t::pg_catalog.int8] END, \
     t.oid::pg_catalog.int8, \

@@ -25,7 +25,8 @@
 //!   expression it is a scalar subquery, which is NULL for no row.
 //! - **Strict.** A NULL argument returns NULL, or no rows, without running the body.
 //! - **Names.** A column in scope beats an argument of the same name, and the server settles each
-//!   name ([`resolve`]). A WITH query of the caller's must not take a table the body reads.
+//!   name ([`resolve`]). A WITH query of the caller's must not take a table the body reads, nor a column
+//!   of the caller's a name the body reads as a whole row ([`keeps_rows`]).
 //! - **Position and coercion.** Result columns go by position, under the names the function declares,
 //!   each coerced to the declared type.
 //! - **One statement.** Only the last statement of a body returns rows; a body of several is not read.
@@ -62,7 +63,7 @@ pub const BODIES_QUERY: &str = "SELECT p.proname::pg_catalog.text, n.nspname::pg
     ARRAY(SELECT pg_catalog.format_type(a.atttypid, -1) FROM pg_catalog.pg_attribute a WHERE a.attrelid OPERATOR(pg_catalog.=) r.typrelid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped ORDER BY a.attnum), \
     pg_catalog.format_type(p.prorettype, -1), \
     pg_catalog.textin(pg_catalog.regprocedureout(p.oid::pg_catalog.regprocedure)), \
-    EXISTS (SELECT 1 FROM pg_catalog.pg_type t WHERE t.typname OPERATOR(pg_catalog.=) p.proname), \
+    EXISTS (SELECT 1 FROM pg_catalog.pg_type t WHERE t.typname OPERATOR(pg_catalog.=) p.proname AND t.typrelid OPERATOR(pg_catalog.=) 0::pg_catalog.oid), \
     p.provolatile::pg_catalog.text, \
     ARRAY(SELECT (t.typcollation OPERATOR(pg_catalog.<>) 0::pg_catalog.oid)::pg_catalog.text FROM pg_catalog.generate_series(0, p.pronargs::pg_catalog.int4 OPERATOR(pg_catalog.-) 1) AS i \
       JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) p.proargtypes[i] ORDER BY i), \
@@ -93,7 +94,9 @@ struct Function {
     name: String,
     /// The function as `to_regprocedure` reads it back.
     signature: String,
-    /// Whether a type goes by its name, where a call of one argument may be a cast to that type.
+    /// Whether a type goes by its name, where a call of one argument may be a cast to that type. A
+    /// table's, a view's or a composite type's never is: Postgres casts to no row type by a call
+    /// (`FuncNameAsType`).
     names_a_type: bool,
     schema: String,
     visible: bool,
@@ -120,6 +123,11 @@ struct Function {
     input_typenames: Vec<String>,
     pseudo_input: bool,
     input_names: Vec<Option<String>>,
+    /// Whether an output stands before an input. A server without the fix of Postgres bug 19848 gives
+    /// the inputs of a body stored parsed the first of all the names, outputs among them, so in
+    /// `(out v int, a int, b int)` such a body's `a` is the second input, where a string body's is the
+    /// first.
+    output_first: bool,
     /// The columns the function declares, in order. None where it declares none of its own (a
     /// pseudo-type such as `record`, `void` or a polymorphic type).
     outputs: Vec<Output>,
@@ -144,6 +152,7 @@ impl Function {
             (None, Some(names)) => (0..input_types.len()).map(|i| names.get(i).filter(|n| !n.is_empty()).cloned()).collect(),
             _ => vec![None; input_types.len()],
         };
+        let output_first = modes.iter().any(|modes| modes.iter().take(input_types.len()).any(|m| !is_input(m)));
         let returned = row.get(19).and_then(as_u32)?;
         let kind = text(20)?;
         let (outputs, scalar): (Vec<Output>, bool) = match (&modes, &names, &all_types) {
@@ -188,6 +197,7 @@ impl Function {
             input_typenames: strings(30)?,
             pseudo_input: kinds.iter().any(|k| k == "p"),
             input_names,
+            output_first,
             outputs,
             scalar,
             name,
@@ -196,7 +206,7 @@ impl Function {
 
     /// Whether this function's body may be read at all, whatever calls it.
     fn readable(&self) -> bool {
-        self.sql && self.kind == "f" && !self.supported && !self.names_a_type && !self.pseudo_input && !self.outputs.is_empty() && !matches!(self.schema.as_str(), "pg_catalog" | "information_schema")
+        self.sql && self.kind == "f" && !self.supported && !self.names_a_type && !self.pseudo_input && !(self.atomic.is_some() && self.output_first) && !self.outputs.is_empty() && !matches!(self.schema.as_str(), "pg_catalog" | "information_schema")
     }
 
     fn input(&self, name: &str) -> Option<usize> {
@@ -341,25 +351,78 @@ struct Candidate {
     start: usize,
     end: usize,
     text: String,
+    /// Whether it is `function.argument`, as the server prints an argument of a body stored parsed.
+    printed: bool,
 }
 
-/// Every reference in `text` whose first name is one of `f`'s arguments, or `f`'s own name.
+/// The entries of a body's own select list, each arm's of a set operation, whose names nothing in it
+/// reads: no query inside it can, and its own GROUP BY or `DISTINCT ON` may, by a name alone. The type
+/// an entry is cast to is its name too, once an argument is written into it.
+fn unread_entries<'a>(select: &'a Value, out: &mut Vec<&'a Map<String, Value>>) {
+    let list = |key: &str| select.get(key).unwrap_or(&Value::Null);
+    let mut read = HashSet::new();
+    for clause in ["group_clause", "distinct_clause"] {
+        each_object("", list(clause), &mut |key, map| {
+            if key == "ColumnRef" {
+                if let [name] = names_of(map.get("fields")).as_slice() {
+                    read.insert(name.clone());
+                }
+            }
+        });
+    }
+    let entries = list("target_list").as_array().into_iter().flatten().filter_map(|entry| entry.pointer("/node/ResTarget")?.as_object());
+    out.extend(entries.filter(|entry| {
+        let mut goes_by: Vec<String> = entry.get("val").and_then(naming_column).and_then(|c| names_of(c.get("fields")).pop()).into_iter().collect();
+        each_object("", entry.get("val").unwrap_or(&Value::Null), &mut |key, map| {
+            if key == "TypeCast" {
+                goes_by.extend(names_of(map.get("type_name").and_then(|t| t.get("names"))).pop());
+            }
+        });
+        !goes_by.iter().any(|name| read.contains(name))
+    }));
+    ["larg", "rarg"].into_iter().filter(|arm| list(arm).is_object()).for_each(|arm| unread_entries(list(arm), out));
+}
+
+/// The column that names a select list's entry with no alias, through what keeps its name
+/// (`FigureColname`): a cast, a COLLATE, a subscript and a CASE's ELSE.
+fn naming_column(entry: &Value) -> Option<&Map<String, Value>> {
+    match node_of(entry)? {
+        ("ColumnRef", c) => Some(c),
+        ("TypeCast" | "CollateClause", inner) => naming_column(inner.get("arg")?),
+        ("AIndirection", inner) if names_of(inner.get("indirection")).is_empty() => naming_column(inner.get("arg")?),
+        ("CaseExpr", inner) => naming_column(inner.get("defresult")?),
+        _ => None,
+    }
+}
+
+/// Every reference in `text` whose first name is one of `f`'s arguments, or `f`'s own name. `None`
+/// where an entry of a select list whose names are read goes by the name of one, as `a::text` goes by
+/// `a`: an argument written there would take the name from what reads it.
 fn candidates(text: &str, f: &Function) -> Option<Vec<Candidate>> {
     let parsed = crate::stack::view(text).ok()?;
     let value = parsed.json().ok()?;
+    let mut unread = Vec::new();
+    unread_entries(value.pointer("/stmts/0/stmt/node/SelectStmt").unwrap_or(&Value::Null), &mut unread);
     let mut bare_targets: Vec<(u64, String)> = Vec::new();
-    each_object("", &value, &mut |key, map| {
+    let mut renames = false;
+    each_object("", value, &mut |key, map| {
         if key == "ResTarget" && map.get("name").and_then(Value::as_str).unwrap_or("").is_empty() {
-            if let Some(("ColumnRef", c)) = map.get("val").and_then(node_of) {
-                let names = names_of(c.get("fields"));
+            let Some(c) = map.get("val").and_then(naming_column) else { return };
+            let names = names_of(c.get("fields"));
+            if let Some(("ColumnRef", _)) = map.get("val").and_then(node_of) {
                 if let (Some(at), Some(last)) = (c.get("location").and_then(Value::as_u64), names.last()) {
                     bare_targets.push((at, last.clone()));
                 }
+            } else {
+                renames |= !unread.iter().any(|entry| std::ptr::eq(*entry, map)) && argument_reference(f, &names).is_some();
             }
         }
     });
+    if renames {
+        return None;
+    }
     let mut found = Vec::new();
-    each_object("", &value, &mut |key, map| {
+    each_object("", value, &mut |key, map| {
         if key != "ColumnRef" {
             return;
         }
@@ -376,7 +439,8 @@ fn candidates(text: &str, f: &Function) -> Option<Vec<Candidate>> {
             Some((_, name)) => format!("{reference} AS {}", identifier(name)),
             None => reference,
         };
-        found.push(Candidate { start, end: reference_end(text, start), text: text_of });
+        let printed = *first == f.name && names.get(1).is_some_and(|argument| f.input(argument).is_some());
+        found.push(Candidate { start, end: reference_end(text, start), text: text_of, printed });
     });
     found.sort_by_key(|c| c.start);
     Some(found)
@@ -405,9 +469,12 @@ fn replaced(text: &str, candidates: &[Candidate], keep: impl Fn(usize) -> bool, 
 /// `f`'s body as a statement of its own, every reference to an argument a typed `$n`. A column in
 /// scope beats an argument of the same name, as it does when Postgres parses the body, and the server
 /// says which is which: each candidate is described with the others written as arguments, all in one
-/// round, and it is an argument where the server reports it, at its own place, as no column. The
-/// result is described once more, which settles its columns: `Some(None)` where it does not describe
-/// to as many as the function declares.
+/// round, and it is an argument where the server reports it, at its own place, as no column. In a
+/// body stored parsed that rule settles no column: the server prints an argument `a` of a function `f`
+/// as `f.a`, which is how it prints a column `a` too where a FROM item in scope goes by the name `f`,
+/// so an `f.a` read back as a column may be either, and the body is not read. The result is described
+/// once more, which settles its columns: `Some(None)` where it does not describe to as many as the
+/// function declares.
 fn resolve(f: &Function, host: &Host) -> Lazy<Option<Body>> {
     let Some(text) = body_statement(f).and_then(|b| typed_numbers(&b, f)) else { return Some(None) };
     let Some(found) = candidates(&text, f) else { return Some(None) };
@@ -429,9 +496,14 @@ fn resolve(f: &Function, host: &Host) -> Lazy<Option<Body>> {
     if pending {
         return None;
     }
+    if f.atomic.is_some() && found.iter().zip(&arguments).any(|(c, argument)| c.printed && !argument) {
+        return Some(None);
+    }
     let (text, _) = replaced(&text, &found, |i| arguments[i], None);
     match host.describe(&text)? {
-        Ok(raw) if raw.columns.len() == f.outputs.len() => {
+        // Postgres takes a body's one column for the whole row before it takes it for the one column of a
+        // row type (`check_sql_fn_retval`), so it is that column for certain only where it is of its type.
+        Ok(raw) if raw.columns.len() == f.outputs.len() && (raw.columns.len() > 1 || f.one_value || raw.columns[0].oid == f.outputs[0].oid) => {
             let casts = raw.columns.iter().zip(&f.outputs).map(|(c, o)| (c.oid != o.oid).then(|| o.ty.clone())).collect();
             let named = !f.scalar && raw.columns.iter().zip(&f.outputs).all(|(c, o)| c.name == o.name);
             Some(Some(Body { text, casts, named }))
@@ -588,25 +660,52 @@ fn relation_of_type(statement: &Value, name: &str, typename: Option<&str>) -> bo
     !other && !items.is_empty() && items.iter().all(|(relname, renamed, bare)| !renamed && relname == typename && !(*bare && with.contains(relname)))
 }
 
-/// The names a body binds, at any level: each FROM item's alias, a table's name, a WITH query's.
-fn bound_names(body: &Value) -> HashSet<String> {
-    let mut names = HashSet::new();
+/// The names a body reads alone that a FROM item of its own goes by, each of which may be that item's
+/// whole row (`jsonb_agg(c) from comments c`).
+fn whole_rows(body: &Value) -> Vec<String> {
+    let (mut items, mut alone) = (HashSet::new(), HashSet::new());
     each_object("", body, &mut |key, map| match key {
-        "RangeVar" => {
-            names.extend(map.get("relname").and_then(Value::as_str).map(String::from));
-        }
-        "Alias" | "alias" => {
-            names.extend(map.get("aliasname").and_then(Value::as_str).map(String::from));
-        }
-        "CommonTableExpr" => {
-            names.extend(map.get("ctename").and_then(Value::as_str).map(String::from));
-        }
-        "FuncCall" => {
-            names.extend(names_of(map.get("funcname")).last().cloned());
-        }
+        "RangeVar" => items.extend(map.get("relname").and_then(Value::as_str).map(String::from)),
+        "Alias" | "alias" | "join_using_alias" => items.extend(map.get("aliasname").and_then(Value::as_str).map(String::from)),
+        "FuncCall" => items.extend(names_of(map.get("funcname")).pop()),
+        "RangeTableFunc" => items.extend([String::from("xmltable")]),
+        "JsonTable" => items.extend([String::from("json_table")]),
+        "ColumnRef" if map.get("fields").and_then(Value::as_array).is_some_and(|fields| fields.len() == 1) => alone.extend(names_of(map.get("fields"))),
         _ => {}
     });
+    let mut names: Vec<String> = alone.into_iter().filter(|name| items.contains(name)).collect();
+    names.sort_unstable();
     names
+}
+
+/// Whether the server prepares `sql`, a statement a body may have been written into, which leaves a gap
+/// in its parameters' numbers where the body reads fewer than the call passed.
+fn prepares(sql: &str, host: &Host) -> Lazy<bool> {
+    let Some((sql, _)) = renumbered(sql) else { return Some(false) };
+    Some(host.describe(&sql)?.is_ok())
+}
+
+/// Whether each name the body reads as a whole row stays its own where the call stands, from byte
+/// `start` to `end` of `sql`. Postgres looks for a column of a name alone at every level, the
+/// caller's included, before it takes the name for a FROM item, so under a caller's column `c` the
+/// body's `jsonb_agg(c)` would read that column. The server says: beside the call, in a query with an
+/// item `c` of one column, `(c).reylo_row` is that column only where `c` is the item.
+fn keeps_rows(sql: &str, (start, end): (usize, usize), call: &Call, f: &Function, body: &Value, lateral: &str, host: &Host) -> Lazy<bool> {
+    let names: Vec<String> = whole_rows(body).iter().map(|name| identifier(name)).collect();
+    if names.is_empty() {
+        return Some(true);
+    }
+    let list = |write: &dyn Fn(&String) -> String| names.iter().map(write).collect::<Vec<_>>().join(", ");
+    let rows = format!("SELECT {} FROM {}", list(&|name: &String| format!("({name}).reylo_row")), list(&|name: &String| format!("(SELECT 1 AS reylo_row) AS {name}")));
+    let written = &sql[start..end];
+    let beside = match &call.item {
+        None => format!("(CASE WHEN EXISTS ({rows}) THEN {written} END){}", if call.target { format!(" AS {}", identifier(&f.name)) } else { String::new() }),
+        Some((alias, ..)) => {
+            let item = identifier(alias.as_ref().unwrap_or(&f.name));
+            format!("{lateral}(SELECT {item}.* FROM {written} AS {item}, ({rows}) AS reylo_rows){}", if alias.is_none() { format!(" AS {item}") } else { String::new() })
+        }
+    };
+    prepares(&format!("{}{beside}{}", &sql[..start], &sql[end..]), host)
 }
 
 /// Whether no WITH query around the call takes the name of a table the body reads.
@@ -659,6 +758,22 @@ fn called_names(body: &Value) -> Vec<String> {
     names.sort_unstable();
     names.dedup();
     names
+}
+
+/// Whether a body may call `f`, its own function: by its name alone, or with its schema. A function of
+/// the name in another schema is another function.
+fn calls_itself(body: &Value, f: &Function) -> bool {
+    let mut calls = false;
+    each_object("", body, &mut |key, map| {
+        if key == "FuncCall" {
+            calls |= match names_of(map.get("funcname")).as_slice() {
+                [name] => *name == f.name && f.visible,
+                [schema, name] => *name == f.name && *schema == f.schema,
+                _ => false,
+            };
+        }
+    });
+    calls
 }
 
 /// Whether a body's one expression may stand in the caller's query in place of a scalar subquery: no
@@ -1147,11 +1262,6 @@ fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, 
     if !clear_of_with(&value, callers_with) {
         return Some(None);
     }
-    // The server prints a parameter of a body stored parsed under the function's name, which an item
-    // of that name would read back as its own.
-    if f.atomic.is_some() && bound_names(&value).contains(&f.name) {
-        return Some(None);
-    }
     let functions = functions_named(&called_names(&value), host)?;
     if !settings_allow(f, &value, &functions) {
         return Some(None);
@@ -1163,18 +1273,27 @@ fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, 
     if args.iter().any(|a| a.aggregates) || argument_calls.iter().any(|name| !called_there.iter().any(|f| f.name == *name) || called_there.iter().any(|f| f.name == *name && (f.kind != "f" || f.set))) {
         return Some(None);
     }
-    // A call of one argument that names something may be no call: `price(t)` is `t.price` where no
-    // function of the name takes the row. A name qualified with its schema is only ever a function,
-    // so the server says which by preparing the statement with one.
+    // A call of one argument may be no call: `price(t)` is `t.price` where no function of the name
+    // takes the row, and so is `price(null::t)`. A name qualified with its schema is only ever a
+    // function, so the server says which by preparing the statement with one. An argument that names
+    // nothing is a row only by a cast, to neither a built-in type nor the one the function takes.
     if let ([arg], None) = (args.as_slice(), &call.schema) {
-        if !arg.names_nothing() {
+        if !arg.names_nothing() || arg.casts.iter().any(|cast| f.input_typenames.first() != Some(cast) && !crate::infer::POSTGRES_CASTS.iter().any(|(name, _)| name == cast)) {
             let qualified = format!("{}{}.{}", &sql[..call.location], identifier(&f.schema), &sql[call.location..]);
-            if host.describe(&qualified)?.is_err() {
+            if !prepares(&qualified, host)? {
                 return Some(None);
             }
         }
     }
     let Some((start, _, close)) = call_span(sql, opaque, call.location) else { return Some(None) };
+    if call.item.is_none() && (f.set || !f.one_value) {
+        return Some(None);
+    }
+    // An argument that names something reads the FROM items beside the call, which LATERAL shows.
+    let keyword = if args.iter().any(|a| !a.names_nothing()) && !matches!(call.item, Some((_, true, _))) { "LATERAL " } else { "" };
+    if !keeps_rows(sql, (start, close + 1), call, f, &value, keyword, host)? {
+        return Some(None);
+    }
     // A user's cast can return NULL for a value, written or implicit: an argument is certain only
     // where each cast it writes, and the one to the type the function takes, keep its nullability.
     let uncertain: Vec<usize> = if f.strict {
@@ -1199,9 +1318,6 @@ fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, 
     };
     match &call.item {
         None => {
-            if f.set || !f.one_value {
-                return Some(None);
-            }
             let inlined = inline(sql, f, body, &value, &mut args, &functions, host)?;
             // Outside such a select list a proof may read the value as one value. A subquery of the
             // body reads as one however the caller's row changes, and a volatile function runs again
@@ -1232,7 +1348,7 @@ fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, 
             let text = if call.target { format!("{expression} AS {}", identifier(&f.name)) } else { expression };
             Some(Some(Piece { start, end: close + 1, text, fresh }))
         }
-        Some((alias, lateral, listed)) => {
+        Some((alias, _, listed)) => {
             // A one-value function's item read as a value is that value, and a derived table's is a
             // row. Only a plain function's column goes by the item's own name, so there `c` is the
             // value both ways, and `c.*` as a select list's entry its columns both ways; `c.*` as a
@@ -1291,8 +1407,6 @@ fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, 
                 }
             }
             let names: Vec<String> = f.outputs.iter().enumerate().map(|(i, o)| if i == 0 && f.scalar { identifier(alias.as_deref().unwrap_or(&o.name)) } else { identifier(&o.name) }).collect();
-            let reads_columns = args.iter().any(|a| !a.names_nothing());
-            let keyword = if reads_columns && !lateral { "LATERAL " } else { "" };
             let name = if alias.is_none() { format!(" AS {}", identifier(&f.name)) } else { String::new() };
             let renames = if body.named { String::new() } else { format!(" ({})", names.join(", ")) };
             let mut inner = body_columns(&renames, &names, &reads, &text);
@@ -1555,7 +1669,7 @@ pub(crate) fn expand(sql: &str, nullable: &HashSet<String>, host: &Host, session
             // A body that calls itself is read no further than itself.
             let Ok(parsed) = crate::stack::view(&body.text) else { continue };
             let Ok(body_value) = parsed.json() else { continue };
-            if called_names(&body_value).contains(&f.name) {
+            if calls_itself(&body_value, f) {
                 continue;
             }
             match replacement(&current, &lexed.opaque, call, f, &body, &with_names, &nullable, &mut next, host, session) {

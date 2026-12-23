@@ -557,6 +557,32 @@ test("Postgres: the hover says where a statement reads every row of a table that
   }
 });
 
+test("Postgres: a lookup by key through a function named like its table returns a row or null, and a filter on another column an array", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_named_like_its_table");
+  const url = new URL(own.url);
+  const sql = own.sql;
+  const root = project(url.href, "postgres");
+  try {
+    await sql.unsafe(`
+      create table orgs (id int primary key, name text not null, note text);
+      insert into orgs values (1, 'Acme', null), (2, 'Acme', 'n');
+      create schema api;
+      create function api.orgs(p_id int) returns setof public.orgs language sql stable begin atomic select * from public.orgs where id = p_id; end;
+      create schema named;
+      create function named.orgs(p_name text) returns setof public.orgs language sql stable begin atomic select * from public.orgs where name = p_name order by id; end;
+    `).simple();
+    const byKey = (await built(root, "by_key", "select id, name, note from api.orgs(:id)\n")).default;
+    assert.deepEqual({ ...((await byKey.run(sql, { id: 1 })) as object) }, { id: 1, name: "Acme", note: null });
+    assert.equal(await byKey.run(sql, { id: 7 }), null);
+    const byName = (await built(root, "by_name", "select id, name from named.orgs(:name)\n")).default;
+    assert.deepEqual([...((await byName.run(sql, { name: "Acme" })) as object[])].map((row) => ({ ...row })), [{ id: 1, name: "Acme" }, { id: 2, name: "Acme" }]);
+    assert.equal(((await byName.run(sql, { name: "none" })) as object[]).length, 0);
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("Postgres: the hover says where a function's volatile label keeps Postgres from planning it into the query, and only there", { skip: pgLive }, async () => {
   const own = await postgresDatabase("reylo_volatile_note");
   const url = new URL(own.url);

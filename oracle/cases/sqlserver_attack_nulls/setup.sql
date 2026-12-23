@@ -46,6 +46,10 @@ create view vb as select id, x from base;
 GO
 create function dbo.tvb() returns table as return select id, x from base;
 GO
+create schema api;
+GO
+create function api.f(@n int) returns table as return select id, n, s, m from dbo.f where n = @n;
+GO
 alter table base alter column x int null;
 GO
 create table js (

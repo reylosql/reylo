@@ -118,7 +118,8 @@ pub struct Overloads {
     /// The server version that supplies the built-ins, from the same session query.
     pub(crate) server_version: Option<u32>,
     /// Function names a user's type also has: a call of one argument with no exact match may be a
-    /// cast to it.
+    /// cast to it. No row type's name is here, a table's among them, since Postgres casts to none by a
+    /// call (`FuncNameAsType`).
     typed: HashSet<String>,
     /// Per name and kind, the bits of every user's overload of it, or-ed.
     flags: HashMap<(Kind, String), u32>,
