@@ -1355,15 +1355,9 @@ impl Type {
     }
 
     /// Whether `value` is one of this type's values as rule 7 reads an enum's: a value it does not
-    /// read, as a date written in another form of ISO 8601, is taken as one, and none is of a type
-    /// held to a pattern, a format or a divisor, which it does not read either.
+    /// read, as a date written in another form of ISO 8601, is taken as one.
     pub(crate) fn holds(&self, value: &str) -> bool {
-        let unread = match &self.kind {
-            Kind::String(t) => t.pattern.is_some() || t.media_type.is_some(),
-            Kind::Integer(IntegerType { multiple_of, .. }) | Kind::Float(FloatType { multiple_of, .. }) | Kind::Decimal(DecimalType { multiple_of, .. }) => multiple_of.is_some(),
-            _ => false,
-        };
-        !unread && enum_value(&self.kind, value).is_ok()
+        enum_value(&self.kind, value).is_ok()
     }
 
     /// Text that is one of `values`.
@@ -1402,14 +1396,28 @@ impl Type {
     /// format carries, beside the engine's own reading of it, which the format does not. `bases`
     /// names the base type of each domain, which a database writes inside a document as its base.
     pub fn with_documents_written(mut self, dialect: crate::dialect::Dialect, bases: &impl Fn(&str) -> Option<String>) -> Type {
-        if let Kind::Json(JsonType { content: Some(content), .. }) = self.kind {
-            let based = Slot { ty: content.ty.clone().renamed(bases), ..(*content).clone() };
-            let schema = crate::schema::written(&based, dialect);
-            let Kind::Json(JsonType { schema, .. }) = Type::json_schema_of(schema).kind else { unreachable!() };
-            self.kind = Kind::Json(JsonType { content: Some(content), schema });
-            return self;
-        }
-        self.map_inner(&mut |ty| ty.with_documents_written(dialect, bases))
+        let slot = |s: Slot| Slot { ty: s.ty.with_documents_written(dialect, bases), ..s };
+        let field = |f: Field| Field { ty: f.ty.with_documents_written(dialect, bases), ..f };
+        self.kind = match self.kind {
+            Kind::Json(JsonType { content: Some(content), .. }) => {
+                let based = Slot { ty: content.ty.clone().renamed(bases), ..(*content).clone() };
+                let schema = crate::schema::written(&based, dialect);
+                let Kind::Json(JsonType { schema, .. }) = Type::json_schema_of(schema).kind else { unreachable!() };
+                Kind::Json(JsonType { content: Some(content), schema })
+            }
+            Kind::Enum(e) => Kind::Enum(EnumType { ty: Box::new(e.ty.with_documents_written(dialect, bases)), ..e }),
+            Kind::Literal(e) => Kind::Literal(EnumType { ty: Box::new(e.ty.with_documents_written(dialect, bases)), ..e }),
+            Kind::Array(a) => Kind::Array(ArrayType { element: Box::new(slot(*a.element)), ..a }),
+            Kind::Tuple(t) => Kind::Tuple(TupleType { elements: t.elements.into_iter().map(slot).collect(), optional_elements: t.optional_elements.into_iter().map(slot).collect(), rest: t.rest.map(|r| Box::new(slot(*r))) }),
+            Kind::Struct(s) => Kind::Struct(StructType { fields: s.fields.into_iter().map(field).collect(), patterns: s.patterns.into_iter().map(|p| PatternField { ty: slot(Slot::new(p.ty, p.nullable)).ty, ..p }).collect(), extra: s.extra.map(|e| Box::new(slot(*e))) }),
+            Kind::Map(m) => Kind::Map(MapType { key: Box::new(slot(*m.key)), value: Box::new(slot(*m.value)), size: m.size }),
+            Kind::Table(t) => Kind::Table(TableType { columns: t.columns.into_iter().map(field).collect(), ..t }),
+            Kind::Union(u) => Kind::Union(UnionType { members: u.members.into_iter().map(|m| m.with_documents_written(dialect, bases)).collect() }),
+            Kind::Intersection(u) => Kind::Intersection(UnionType { members: u.members.into_iter().map(|m| m.with_documents_written(dialect, bases)).collect() }),
+            Kind::TaggedUnion(t) => Kind::TaggedUnion(TaggedUnionType { alternatives: t.alternatives.into_iter().map(|a| Alternative { ty: a.ty.with_documents_written(dialect, bases), ..a }).collect() }),
+            other => other,
+        };
+        self
     }
 
     /// JSON every value of which the engine's canonical JSON Schema `source` admits, carrying
@@ -1571,30 +1579,22 @@ impl Type {
         if let Some(name) = self.label.as_deref().and_then(rename) {
             self.label = Some(name);
         }
-        self.map_inner(&mut |ty| ty.renamed(rename))
-    }
-
-    /// The type with each type directly inside it ([`Type::inner`]) replaced by what `map` makes of
-    /// it, in that order.
-    pub fn map_inner(mut self, map: &mut dyn FnMut(Type) -> Type) -> Type {
-        type Map<'m> = &'m mut dyn FnMut(Type) -> Type;
-        let slot = |s: Slot, map: Map| Slot { ty: map(s.ty), ..s };
-        let boxed = |s: Box<Slot>, map: Map| Box::new(slot(*s, map));
-        let list = |e: EnumType, map: Map| EnumType { ty: Box::new(map(*e.ty)), ..e };
+        let slot = |s: Slot| Slot { ty: s.ty.renamed(rename), ..s };
+        let field = |f: Field| Field { ty: f.ty.renamed(rename), ..f };
         self.kind = match self.kind {
-            Kind::Enum(e) => Kind::Enum(list(e, map)),
-            Kind::Literal(e) => Kind::Literal(list(e, map)),
-            Kind::Array(a) => Kind::Array(ArrayType { element: boxed(a.element, map), ..a }),
-            Kind::Tuple(t) => Kind::Tuple(TupleType { elements: t.elements.into_iter().map(|s| slot(s, map)).collect(), optional_elements: t.optional_elements.into_iter().map(|s| slot(s, map)).collect(), rest: t.rest.map(|r| boxed(r, map)) }),
-            Kind::Struct(s) => Kind::Struct(StructType { fields: s.fields.into_iter().map(|f| Field { ty: map(f.ty), ..f }).collect(), patterns: s.patterns.into_iter().map(|p| PatternField { ty: map(p.ty), ..p }).collect(), extra: s.extra.map(|e| boxed(e, map)) }),
-            Kind::Map(m) => Kind::Map(MapType { key: boxed(m.key, map), value: boxed(m.value, map), size: m.size }),
-            Kind::Table(t) => Kind::Table(TableType { columns: t.columns.into_iter().map(|c| Field { ty: map(c.ty), ..c }).collect(), ..t }),
-            Kind::Json(JsonType { content: Some(c), schema }) => Kind::Json(JsonType { content: Some(boxed(c, map)), schema }),
-            Kind::Union(u) => Kind::Union(UnionType { members: u.members.into_iter().map(map).collect() }),
-            Kind::Intersection(u) => Kind::Intersection(UnionType { members: u.members.into_iter().map(map).collect() }),
-            Kind::TaggedUnion(t) => Kind::TaggedUnion(TaggedUnionType { alternatives: t.alternatives.into_iter().map(|a| Alternative { ty: map(a.ty), ..a }).collect() }),
-            Kind::Range(r) => Kind::Range(RangeType { subtype: Box::new(map(*r.subtype)) }),
-            Kind::Multirange(r) => Kind::Multirange(RangeType { subtype: Box::new(map(*r.subtype)) }),
+            Kind::Enum(e) => Kind::Enum(EnumType { ty: Box::new(e.ty.renamed(rename)), ..e }),
+            Kind::Literal(e) => Kind::Literal(EnumType { ty: Box::new(e.ty.renamed(rename)), ..e }),
+            Kind::Array(a) => Kind::Array(ArrayType { element: Box::new(slot(*a.element)), ..a }),
+            Kind::Tuple(t) => Kind::Tuple(TupleType { elements: t.elements.into_iter().map(slot).collect(), optional_elements: t.optional_elements.into_iter().map(slot).collect(), rest: t.rest.map(|r| Box::new(slot(*r))) }),
+            Kind::Struct(s) => Kind::Struct(StructType { fields: s.fields.into_iter().map(field).collect(), patterns: s.patterns.into_iter().map(|p| PatternField { ty: slot(Slot::new(p.ty, p.nullable)).ty, ..p }).collect(), extra: s.extra.map(|e| Box::new(slot(*e))) }),
+            Kind::Map(m) => Kind::Map(MapType { key: Box::new(slot(*m.key)), value: Box::new(slot(*m.value)), size: m.size }),
+            Kind::Table(t) => Kind::Table(TableType { columns: t.columns.into_iter().map(field).collect(), ..t }),
+            Kind::Json(JsonType { content: Some(c), schema }) => Kind::Json(JsonType { content: Some(Box::new(slot(*c))), schema }),
+            Kind::Union(u) => Kind::Union(UnionType { members: u.members.into_iter().map(|m| m.renamed(rename)).collect() }),
+            Kind::Intersection(u) => Kind::Intersection(UnionType { members: u.members.into_iter().map(|m| m.renamed(rename)).collect() }),
+            Kind::TaggedUnion(t) => Kind::TaggedUnion(TaggedUnionType { alternatives: t.alternatives.into_iter().map(|a| Alternative { ty: a.ty.renamed(rename), ..a }).collect() }),
+            Kind::Range(r) => Kind::Range(RangeType { subtype: Box::new(r.subtype.renamed(rename)) }),
+            Kind::Multirange(r) => Kind::Multirange(RangeType { subtype: Box::new(r.subtype.renamed(rename)) }),
             other => other,
         };
         self

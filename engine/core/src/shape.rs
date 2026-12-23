@@ -3,7 +3,7 @@
 //! resolves them over its own tree (`reylo-engine-postgres`'s `jsonshape`, `reylo-engine-mysql`'s
 //! `mysql_shape`).
 
-use crate::types::{EnumType, Kind, Slot, StringType, StructType, Type, UnionType};
+use crate::types::{EnumType, FloatType, IntegerType, JsonType, Kind, Slot, StructType, Type, UnionType};
 
 /// A value the build recovered from a JSON constructor.
 #[derive(Debug, Clone, PartialEq)]
@@ -95,27 +95,53 @@ fn joined(a: &Type, b: &Type) -> Option<Type> {
         return listed(a, b);
     }
     // All of a type but the types inside it.
-    let around = |ty: &Type| ty.clone().map_inner(&mut |_| Type::never());
+    let around = |ty: &Type| with_inside(ty, &mut |_| Type::never());
     if around(a) != around(b) {
         return None;
     }
     let mut inside = a.inner().into_iter().zip(b.inner()).map(|(a, b)| joined(a, b)).collect::<Option<Vec<_>>>()?.into_iter();
-    let both = a.clone().map_inner(&mut |_| inside.next().expect("as many types inside as before"));
+    let both = with_inside(a, &mut |_| inside.next().expect("as many types inside as before"));
     Some(match both.kind {
         Kind::Union(UnionType { members }) if both.label.is_none() => Type::union(members),
         _ => both,
     })
 }
 
+/// A type with each type directly inside a document it is of, in the order of [`Type::inner`],
+/// replaced by what `map` makes of it: an object's fields, an array's items, a union's members.
+fn with_inside(ty: &Type, map: &mut dyn FnMut(&Type) -> Type) -> Type {
+    let mut ty = ty.clone();
+    let mut each = |inside: &mut Type| *inside = map(inside);
+    match &mut ty.kind {
+        Kind::Struct(s) => {
+            s.fields.iter_mut().for_each(|f| each(&mut f.ty));
+            s.patterns.iter_mut().for_each(|p| each(&mut p.ty));
+            s.extra.iter_mut().for_each(|e| each(&mut e.ty));
+        }
+        Kind::Array(a) => each(&mut a.element.ty),
+        Kind::Tuple(t) => t.elements.iter_mut().chain(&mut t.optional_elements).chain(t.rest.as_deref_mut()).for_each(|s| each(&mut s.ty)),
+        Kind::Union(u) => u.members.iter_mut().for_each(each),
+        Kind::Json(JsonType { content: Some(c), .. }) => each(&mut c.ty),
+        _ => {}
+    }
+    ty
+}
+
 /// Two types, one of which at least lists its values, as one: the type of the two that holds the
 /// values of both, listing them where both do. A database may give a constant a type of its own
 /// beside a column's (MySQL's `0` is a `bigint`, and its `'card'` a `varchar(4)`), and a float's
-/// type holds a whole number, which JSON writes as it writes a float's.
+/// type holds a whole number, which JSON writes as it writes a float's. A type held to a pattern, a
+/// format or a divisor is sure of no value, since [`Type::holds`] reads none of them.
 fn listed(a: &Type, b: &Type) -> Option<Type> {
+    let sure = |ty: &Type| match &ty.kind {
+        Kind::String(t) => t.pattern.is_none() && t.media_type.is_none(),
+        Kind::Integer(IntegerType { multiple_of, .. }) | Kind::Float(FloatType { multiple_of, .. }) => multiple_of.is_none(),
+        _ => true,
+    };
     let holds = |(ty, other): &(&Type, &Type)| {
         let (of, beside) = (ty.base(), other.base());
         let one_kind = std::mem::discriminant(&of.kind) == std::mem::discriminant(&beside.kind) || matches!((&of.kind, &beside.kind), (Kind::Float(_), Kind::Integer(_)));
-        one_kind && other.list().is_some() && [ty, other].into_iter().filter_map(|t| t.list()).all(|list| list.texts().all(|value| of.holds(value)))
+        one_kind && sure(of) && other.list().is_some() && [ty, other].into_iter().filter_map(|t| t.list()).all(|list| list.texts().all(|value| of.holds(value)))
     };
     let (ty, _) = [(a, b), (b, a)].into_iter().find(holds)?;
     let over = |of: &Type| Some(Type { kind: EnumType { ty: Box::new(ty.base().clone()), values: of.list()?.values.clone() }.into_kind(), ..of.clone() });
@@ -145,7 +171,7 @@ pub struct Probe {
 mod tests {
     use super::*;
     use crate::literal::{narrow, Literal};
-    use crate::types::{Field, FloatType, IntegerType, Size, TupleType};
+    use crate::types::{Field, Size, StringType, TupleType};
 
     fn text(constant: &str) -> Type {
         narrow(&Type::string(), &[Literal::Text(constant.into())]).unwrap()
