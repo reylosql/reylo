@@ -153,7 +153,7 @@ fn wrapped(p: &mut Pieces<'_>, k: &str, read: Option<String>, plan: &Value, code
         let mut codecs = Vec::new();
         json_plan_codecs(plan, &mut codecs);
         // A tuple a schema describes, beside a SQL array, is told from it by that schema.
-        let matches = if holds(plan, &|key, _| key == "nested") { p.name("matchesSchema") } else { NONE.into() };
+        let matches = if holds(plan, &|key, _| key == "nested") { p.name("describes") } else { NONE.into() };
         read = Some(if codecs.is_empty() { p.call("numbersReader", &[inner, literal(plan), matches]) } else { p.call("codedNumbersReader", &[inner, literal(plan), libraries.into(), matches]) });
     }
     match codec {

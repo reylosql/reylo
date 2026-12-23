@@ -5,8 +5,7 @@
 import { decodePlan, encodePlan, type Libraries, type Plan } from "./codecs.ts";
 import type { Dialect } from "./definition.ts";
 import type { EngineType, JsonSchema } from "./engine-type.ts";
-import { cloneJson, validate, withDefaults, type Format } from "./json-schema.ts";
-import { formats } from "./json-formats.ts";
+import { cloneJson, validate, withDefaults, type describes, type Format } from "./json-schema.ts";
 import type { Check } from "./checks.ts";
 import { prepareRows, rowsOf, variant, type Members, type Structured } from "./rows.ts";
 import { required, type Read, type Write } from "./statement.ts";
@@ -15,9 +14,8 @@ import { exactJson, numbersInJson, ParameterError, type JsonNumbers } from "./va
 /** A document from its text with its numbers' texts, where it holds a decimal. `parsed` says the driver read it itself. */
 export const readExactJson: Read = (v, _, parsed) => (typeof v === "string" && !parsed ? exactJson(v) : v);
 
-/** Whether a JSON array is one of the tuples `plan` places beside a SQL array (`JsonNumbers`, `nested`): only a document that holds one asks. */
-export const matchesSchema = (schema: JsonSchema, v: unknown): boolean => validate(schema, v, formats) === undefined;
-type Matches = typeof matchesSchema;
+/** Whether an array is of the JSON a schema describes (src/json-schema.ts, `describes`), which only a plan that lets one nest asks (`JsonNumbers`, `nested`). */
+type Matches = typeof describes;
 
 /** A document read by `read`, with the 64-bit integers and the decimals `plan` places in it, whose every digit JSON.parse would not keep. */
 export const numbersReader = (read: Read, plan: JsonNumbers, matches?: Matches): Read => (v, column, exact) => numbersInJson(read(v, column, exact), plan, column, undefined, matches);

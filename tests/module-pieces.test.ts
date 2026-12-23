@@ -220,7 +220,7 @@ test("each union of JSON alternatives is read alike in both, key by key and posi
   const numbers = ["9007199254740993", "1234567890123456.123456789012", "2", `"NaN"`, "null"];
   const documents = unions.flatMap(({ type }) => {
     const keys = [...new Set([...JSON.stringify(type).matchAll(/"(\w+)":\{(?="|\})/g)].map((m) => m[1]!))].filter((k) => !["schema", "items", "properties", "additionalProperties"].includes(k));
-    return numbers.flatMap((n) => [`[${n}, [${n}]]`, `{"k": ${n}}`, ...keys.flatMap((k) => [`{"${k}": ${n}}`, `[{"${k}": ${n}}, {"${k}": [${n}]}]`, `[{"${k}": {"${k}": ${n}}}]`])]);
+    return numbers.flatMap((n) => [`[${n}, [${n}]]`, `[[[${n}]], ["a"]]`, `{"k": ${n}}`, ...keys.flatMap((k) => [`{"${k}": ${n}}`, `[{"${k}": ${n}}, {"${k}": [${n}]}]`, `[{"${k}": {"${k}": ${n}}}]`, `[{"${k}": 2}, [2, ${n}], ${n}]`, `{"${k}": [[${n}], {"${k}": ${n}}]}`])]);
   });
   for (const of of alike.values()) await agree({ dialect: of[0]!.dialect, codecs: of[0]!.codecs, columns: columnsOf(of.map((u) => u.type)), params: [] }, [...new Set(documents)]);
 });

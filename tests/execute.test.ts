@@ -71,15 +71,23 @@ function plans(q: QueryDefinition<"postgres">) {
   of([null]);
   of(["integer"]);
   of([{ keys: [["amount", "decimal"], ["lines", { items: { keys: [["id", "integer"]], others: "decimal" }, elements: [null], flat: true }]] }]);
+  of([{ either: ["integer", { keys: [["cost", "decimal"]] }, { items: "integer", flat: true }], nested: [{ type: "array", items: { type: "array" } }, true] }]);
   // @ts-expect-error no plan at all
   of([{}]);
   // @ts-expect-error a number
   of([1]);
   // @ts-expect-error a key with no name
   of([{ keys: [["decimal"]] }]);
-  // A reader of a definition narrows a plan to its keys.
+  // @ts-expect-error a reading that is no plan
+  of([{ either: ["integer", {}] }]);
+  // @ts-expect-error one reading, in no list
+  of([{ either: "integer" }]);
+  // @ts-expect-error a schema that is none
+  of([{ either: ["integer"], nested: ["array"] }]);
+  // A reader of a definition narrows a plan to its keys, or to the readings of a place that holds several kinds.
   const p = q.nonFinite?.[0];
   if (p == null || typeof p === "string" || "items" in p) return;
+  if ("either" in p) return p.either.map((reading) => typeof reading);
   return p.keys.map(([key]): string => key);
 }
 void plans;

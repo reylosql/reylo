@@ -512,6 +512,87 @@ test("Postgres: statements a host sends at once are analyzed together, their pla
 
 /** The schema of the command line's plan tests: a table an index serves and one it doesn't, a partial index, a join, and a partitioned table, whose plan opens each partition where its describe opens the partitioned table alone. */
 const PLANNED = "create table held (id int primary key); create table free (id int primary key, n int not null, at date); create index free_n on free (n); create index free_recent on free (at) where at > '2020-01-01'; create table part (id int not null, g int) partition by range (id); create table part_a partition of part for values from (0) to (100); create table part_b partition of part default; create index part_id on part (id)";
+test("Postgres: a session reads the schema's fingerprint again only where something was committed since, or where the server can't say", { skip: pgLive, timeout: 120_000 }, async (t) => {
+  const { url, sql, drop } = await postgresDatabase("reylo_schema_reads", "create table held (id int)");
+  // The server's snapshot as it is, or held at a value of the test's own, whatever another test commits, or named as a
+  // function the server lacks, which gives none.
+  const snapshot = "pg_catalog.txid_current_snapshot()";
+  const role = `reylo_schema_reads_${process.pid}`;
+  let given = "";
+  const held = (value: string) => `'${value.padEnd(snapshot.length - 2, "-")}'`;
+  const proxy = await recording(`${url}?sslmode=disable`, (type, message) => (type === 0x50 && given && message.includes(snapshot) ? Buffer.from(message.toString("latin1").replace(snapshot, given), "latin1") : message));
+  const fresh = async () => {
+    const p = engineProcess(t.signal);
+    const [opened] = await p.ask([{ op: "open", url, id: 0 }]);
+    const [answer] = await p.ask([{ op: "schema", conn: opened.conn, id: 1 }]);
+    p.end();
+    return answer.fingerprint as string;
+  };
+  const p = engineProcess(t.signal);
+  let conn: number;
+  /** The fingerprint a session answers, and what it sent for it: reads of the schema, witnesses, round trips. */
+  const read = async () => {
+    const before = [proxy.count("pg_get_viewdef"), proxy.count("pg_conf_load_time"), proxy.trips()];
+    const [answer] = await p.ask([{ op: "schema", conn, id: 1 }]);
+    assert.equal(answer.status, "schema", JSON.stringify(answer));
+    const [reads, witnesses, trips] = [proxy.count("pg_get_viewdef"), proxy.count("pg_conf_load_time"), proxy.trips()].map((n, at) => n - before[at]!);
+    return { fingerprint: answer.fingerprint as string, sent: [reads! > 0 ? 1 : 0, witnesses, trips] };
+  };
+  const open = async () => ([{ conn }] = await p.ask([{ op: "open", url: proxy.url, id: 0 }]));
+  try {
+    await open();
+    given = held("one");
+    const first = await read();
+    assert.equal(first.fingerprint, await fresh());
+    assert.deepEqual(first.sent, [1, 1, 1], "the witness goes out with the first read");
+    for (let again = 0; again < 3; again++) assert.deepEqual(await read(), { fingerprint: first.fingerprint, sent: [0, 1, 1] });
+    // One that moved: the schema is read again, with a witness of its own ahead of it.
+    given = held("two");
+    assert.deepEqual((await read()).sent, [1, 2, 2]);
+    assert.deepEqual((await read()).sent, [0, 1, 1]);
+    // One that moves at every read is asked alone three times running, then only beside a read, until two find it unmoved.
+    for (const value of ["three", "four", "five"]) {
+      given = held(value);
+      assert.deepEqual((await read()).sent, [1, 2, 2], value);
+    }
+    given = held("six");
+    assert.deepEqual((await read()).sent, [1, 1, 1]);
+    assert.deepEqual((await read()).sent, [1, 1, 1]);
+    assert.deepEqual((await read()).sent, [0, 1, 1]);
+    // The server's own snapshot: a change committed is read at once, and so is one undone.
+    given = "";
+    await read();
+    await sql.unsafe("alter table held add column note text not null");
+    const changed = await read();
+    assert.notEqual(changed.fingerprint, first.fingerprint);
+    assert.equal(changed.fingerprint, await fresh());
+    await sql.unsafe("alter table held drop column note");
+    assert.equal((await read()).fingerprint, await fresh());
+    // A query of the host's own can change what the session reads, its role here, with no witness of it.
+    await sql.unsafe(`create schema private; create role ${role}`);
+    given = held("seven");
+    await open();
+    const own = await read();
+    assert.deepEqual((await read()).sent, [0, 1, 1]);
+    const [set] = await p.ask([{ op: "query", conn: conn!, sql: `select pg_catalog.set_config('role', '${role}', false)`, params: [], id: 1 }]);
+    assert.equal(set.status, "rows", JSON.stringify(set));
+    const limited = await read();
+    assert.deepEqual(limited.sent, [1, 1, 1]);
+    assert.notEqual(limited.fingerprint, own.fingerprint);
+    // A server that gives none is asked once, and its schema read each time.
+    given = "pg_catalog.txid_current_snapshox()";
+    assert.equal(given.length, snapshot.length);
+    await open();
+    assert.deepEqual((await read()).sent, [1, 1, 1]);
+    assert.deepEqual((await read()).sent, [1, 0, 1]);
+  } finally {
+    p.end();
+    proxy.close();
+    await sql.unsafe(`drop role if exists ${role}`);
+    await drop();
+  }
+});
+
 /** What the engine sends for a statement's plan, and for the catalog of the relations plans read. */
 const PLAN = "explain (verbose, format json, costs off)";
 const CATALOG = "x.indkey[0]";
@@ -650,8 +731,8 @@ test("Postgres: reylo lint and reylo analyze plan each statement in file order, 
         for (const command of ["lint", "analyze"] as const) {
           const asked = proxy.count(given);
           const together = await planned(proxy, command, files(numbers));
-          // A server that gives no witness is asked for none after the first plan of each window.
-          if (catalogs === 6) assert.equal(proxy.count(given) - asked, numbers.length > 8 ? 2 : 1, command);
+          // A server that gives no witness is asked for none after the session's first plan.
+          if (catalogs === 6) assert.equal(proxy.count(given) - asked, 1, command);
           const alone = await eachAlone(proxy, command, files(numbers));
           printedAsAlone(command, together, alone);
           assert.deepEqual(together.order, order);

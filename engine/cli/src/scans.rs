@@ -2,20 +2,20 @@
 //! reads whole, found among the statement's table references by the name the plan gives it.
 
 use crate::lsp::reading::{for_grammar, scopes, tokens};
-use reylo_engine::scans::Scan;
+use reylo_engine::scans::Finding;
 use reylo_engine_core::dialect::Dialect as Engine;
 use syntax::Dialect;
 
 /// The lines that report each scan of the statement `sql`, as a compiler reports a place in a file:
 /// `file:line:column:`, then the message (after `warning:` where `warning`), then the statement's
 /// line with the table's name marked.
-pub fn reported(dialect: Engine, file: Option<&str>, sql: &str, scans: &[Scan], warning: bool) -> Vec<String> {
+pub fn reported(dialect: Engine, file: Option<&str>, sql: &str, scans: &[Finding], warning: bool) -> Vec<String> {
     use reylo_migrate::commands::paint;
     let grammar = grammar(dialect);
     let mut out = Vec::new();
-    for scan in scans {
-        let (start, end) = located(grammar, sql, scan);
-        let message = scan.message(dialect.title());
+    for finding in scans {
+        let (start, end) = located(grammar, sql, finding);
+        let message = finding.message(dialect.title());
         let mut lines = crate::analyze::placed(file, sql, start, end, &message, |marks| paint("yellow", &marks));
         // The place in bold, and the label, as a compiler paints them.
         let (place, rest) = lines[0].split_at(lines[0].len() - message.len() - 1);
@@ -42,7 +42,8 @@ pub fn grammar(dialect: Engine) -> Dialect {
 /// foreign key's check reads a table the statement doesn't name, for the rows it writes of the
 /// table the key references, so it is placed on that table. A scan no reference answers to, as in
 /// a view's body or a cascade's, is placed at the statement's first word.
-pub fn located(dialect: Dialect, sql: &str, scan: &Scan) -> (usize, usize) {
+pub fn located(dialect: Dialect, sql: &str, finding: &Finding) -> (usize, usize) {
+    let scan = &finding.scan;
     let text = for_grammar(dialect, sql);
     let tree = syntax::parse(dialect, &text);
     let toks = tokens(dialect, &tree, sql);
@@ -52,7 +53,7 @@ pub fn located(dialect: Dialect, sql: &str, scan: &Scan) -> (usize, usize) {
     let by_alias = scan.alias.as_deref().and_then(|alias| sources.clone().find(|s| s.alias.as_deref().is_some_and(|a| same(a, alias))));
     let by_name = || sources.clone().find(|s| same(&s.name, &scan.table) && s.alias.as_deref().is_none_or(|a| scan.alias.is_none() || same(a, scan.named())));
     let by_table = || sources.clone().find(|s| same(&s.name, &scan.table));
-    let found = match &scan.foreign_key {
+    let found = match &finding.foreign_key {
         Some(references) => sources.clone().find(|s| same(&s.name, references)),
         None => by_alias.or_else(by_name).or_else(by_table),
     };
@@ -65,12 +66,13 @@ pub fn located(dialect: Dialect, sql: &str, scan: &Scan) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reylo_engine::scans::Scan;
 
-    fn scan(table: &str, alias: Option<&str>) -> Scan {
-        Scan { table: table.into(), alias: alias.map(String::from), join: false, condition: None, columns: vec![], foreign_key: None }
+    fn scan(table: &str, alias: Option<&str>) -> Finding {
+        Scan { table: table.into(), alias: alias.map(String::from), join: false, condition: None, columns: vec![] }.into()
     }
 
-    fn at<'s>(dialect: Dialect, sql: &'s str, s: &Scan) -> &'s str {
+    fn at<'s>(dialect: Dialect, sql: &'s str, s: &Finding) -> &'s str {
         let (start, end) = located(dialect, sql, s);
         &sql[start..end]
     }
@@ -93,7 +95,11 @@ mod tests {
 
     #[test]
     fn a_foreign_keys_check_is_placed_on_the_table_the_key_references() {
-        let key = |references: &str| Scan { foreign_key: Some(references.into()), columns: vec!["user_id".into()], ..scan("children", None) };
+        let key = |references: &str| {
+            let mut finding = scan("children", None);
+            finding.foreign_key = Some(references.into());
+            finding
+        };
         for (dialect, sql) in [(Dialect::Postgres, "delete from users where id = :id"), (Dialect::Sqlite, "update users u set id = :new where id = :id"), (Dialect::Postgres, "merge into users u using (select :id::int8 as id) s on u.id = s.id when matched then delete")] {
             assert_eq!(at(dialect, sql, &key("users")), "users", "{sql}");
         }

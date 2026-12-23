@@ -98,6 +98,10 @@ fn eq(a: &str, b: &str) -> String {
     format!("{a} operator(pg_catalog.=) {b}")
 }
 
+/// The settings of the session's own that the fingerprint holds, its `v` row.
+#[doc(hidden)]
+pub const SETTINGS: [&str; 5] = ["server_version_num", "search_path", "standard_conforming_strings", "backslash_quote", "DateStyle"];
+
 fn setting(name: &str) -> String {
     format!("pg_catalog.current_setting('{name}'::pg_catalog.text)")
 }
@@ -117,7 +121,7 @@ fn query() -> String {
         // setting (engine/native).
         format!(
             "select {} as x",
-            line("v", &[setting("server_version_num"), setting("search_path"), setting("standard_conforming_strings"), setting("backslash_quote"), setting("DateStyle")])
+            line("v", &SETTINGS.map(setting))
         ),
         // Relations, their columns with their type modifiers (a `varchar(n)`'s size, a
         // `numeric(p,s)`'s precision) and whether each is an identity or a generated one,
