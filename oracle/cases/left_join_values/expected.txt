@@ -16,6 +16,7 @@ by_partial_key.sql: many () -> { id: int4, member: int4? }
 by_right_join.sql: many () -> { id: int4, member: int4? } key (id)
 by_subquery.sql: many () -> { id: int4, member: int4? } key (id)
 cast.sql: at_most_one () -> { id: int4, member: int4 }
+coalesce_of_group.sql: at_most_one () -> { id: int4, note: int4? }
 coalesce_of_member.sql: at_most_one () -> { id: int4, member: int4? }
 current_plan.sql: at_most_one (1: int4) -> { id: int4, name: text(¬NUL) }
 current_plan_listed.sql: at_most_one () -> { id: int4, name: text(¬NUL) }
