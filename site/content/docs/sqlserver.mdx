@@ -493,6 +493,7 @@ What Reylo can't type or run on SQL Server yet, and what to do instead:
 | A connection your app sets to `ansi_nulls off`, where `kind not in ('draft', 'sent')` also keeps the rows whose `kind` is `NULL`. A column read as non-null through that `where` can then be `NULL` | Leave `ansi_nulls` on, its default |
 | A connection your app sets to `concat_null_yields_null off`, which computes a computed column again. A unique key on one can then find two rows, and `.run()` throws | Leave `concat_null_yields_null` on, its default |
 | A key lookup that reads its row twice while another transaction moves it, most often `with (nolock)` or under `read uncommitted`: `.run()` then throws | Leave out `nolock`, and turn on `read_committed_snapshot` |
+| A lookup by a filtered unique index on a small table that overlaps a transaction replacing the row, such as a soft delete and an insert. SQL Server can return the old row and the new one, and `.run()` then throws | Turn on `read_committed_snapshot`, which Azure SQL Database does by default |
 | A batch that returns several result sets | A file for each result set |
 | A temporary table, which SQL Server describes in no batch | A table variable: `declare @t table (id int)` |
 | A cursor | A `select`, into a table variable where the batch reads the rows in steps |

@@ -28,7 +28,10 @@
 //!   a left join's ON holds only the table it joins, which it finds a row of or none
 //!   ([`held_to_one_row`]).
 //! - A key bounds the rows of one consistent read. A scan can read a row twice that a write moves
-//!   ahead of it, under `nolock` or `read uncommitted` above all, which nothing here rules out.
+//!   ahead of it, under `nolock` or `read uncommitted` above all, and, without row versioning, both
+//!   a row a transaction takes out of a filtered index and the one it puts in its place: SQL Server
+//!   scans a small table for a filtered key, where it seeks an ordinary one. Nothing here rules
+//!   either out.
 //! - A write returns its `OUTPUT` rows, one per row it writes: an INSERT of one VALUES row or of
 //!   DEFAULT VALUES returns one, or at most one where a unique index ignores duplicates. A write
 //!   with no `OUTPUT` (or with an `OUTPUT … INTO`) returns none, or the rows its table's triggers
