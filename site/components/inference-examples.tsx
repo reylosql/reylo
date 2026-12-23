@@ -49,7 +49,7 @@ const SHOWN = [
   'typed-json:2',
 ];
 
-/** The examples the docs' card alone shows a tab for, beside those the homepage's and /typescript's share with it. */
+/** The examples the docs' card alone shows, beside those the homepage's and /typescript's share with it. */
 const DOCS_ONLY = new Set(['json-unions']);
 
 /** A tab's own name and caption where the card is a later one in its section, whose heading and lede lean on the card before it. */
@@ -400,25 +400,29 @@ const EXAMPLE_ALIASES: Record<string, string> = {
   values: 'aggregates',
 };
 
-function findExampleIndex(query: string | null): number {
+function findExampleIndex(examples: HomeExample[], query: string | null): number {
   if (!query) return -1;
   const target = EXAMPLE_ALIASES[query] ?? query;
-  return EXAMPLES.findIndex((e) => e.id === target);
+  return examples.findIndex((e) => e.id === target);
 }
+
+const SHARED = EXAMPLES.filter((e) => !DOCS_ONLY.has(e.id));
 
 function ExamplesBody({ docs, language }: { docs: boolean; language?: LanguageName }) {
   const { search } = useLocation();
+  // The one list the query string, the tabs and the panel all read.
+  const examples = docs ? EXAMPLES : SHARED;
   const [at, setAt] = useState(0);
   const [dialect, setDialect] = useState<Dialect>('postgres');
   useEffect(() => {
-    const idx = findExampleIndex(new URLSearchParams(search).get('example'));
+    const idx = findExampleIndex(examples, new URLSearchParams(search).get('example'));
     if (idx >= 0) setAt(idx);
-  }, [search]);
-  const example = EXAMPLES[at]!;
+  }, [examples, search]);
+  const example = examples[at]!;
   const shown: Dialect = example.variants[dialect] ? dialect : (Object.keys(example.variants)[0] as Dialect);
   const tabs = (
     <div className="rh-tabs" role="tablist" aria-label="Examples">
-      {EXAMPLES.map((e, i) => (docs || !DOCS_ONLY.has(e.id)) && (
+      {examples.map((e, i) => (
         <button key={e.id} type="button" role="tab" aria-selected={i === at} className={i === at ? 'on' : undefined} onClick={() => setAt(i)}>
           {e.title}
         </button>
