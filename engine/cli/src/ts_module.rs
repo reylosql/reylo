@@ -9,7 +9,7 @@
 //! parameter's writer named outright (`ts_pieces.rs`), so that a bundle holds the ones its
 //! statements use and no other.
 
-use crate::ts_pieces::module_statement;
+use crate::ts_pieces::{module_statement, FORMAT};
 use crate::typescript::{
     admits_array, analysis_with_nested_arrays, column_kind, is_decimal_schema, is_false_schema, is_true, items, js_entries, js_string, json_decimal, kind, kinds_of,
     leaf_codec, nests_any_deep, schema_nests, schema_of, NON_FINITE_TEXT,
@@ -1034,7 +1034,7 @@ pub(crate) fn module_code(m: &ModuleInput<'_>) -> String {
     lines.push(format!("export const sql = {};", js_string(&sql)));
     lines.push(if m.raw == sql { "export const raw = sql;".into() } else { format!("export const raw = {};", js_string(m.raw)) });
     lines.push(format!("export const params = {};", json!(m.params)));
-    lines.push(format!("export default /* @__PURE__ */ query({statement}{});", if m.raw == sql { "" } else { ", raw" }));
+    lines.push(format!("export default /* @__PURE__ */ query({FORMAT}, {statement}{});", if m.raw == sql { "" } else { ", raw" }));
     lines.push(String::new());
     lines.join("\n")
 }

@@ -524,7 +524,7 @@ test("a clause refuses a value of a codec's type where its database has no colum
   const pg = events("postgres");
   assert.throws(() => pg.extend(where`${pg.$day} = any(${[day, "2026-06-01"]}::date[])`), /A filter binds an array holding values of more than one type at its value 2: /);
   // A module whose statement holds no value of a codec's type passes no codecs' run time, so its clauses bind none.
-  const bare = query({ dialect: "postgres", sql: "select 1 as n", params: [], row: (v) => ({ n: v[0] }), read: [readNumber], outer: {} }) as unknown as Queried<{}, { n: number }, "many", "postgres">;
+  const bare = query(1, { dialect: "postgres", sql: "select 1 as n", params: [], row: (v) => ({ n: v[0] }), read: [readNumber], outer: {} }) as unknown as Queried<{}, { n: number }, "many", "postgres">;
   assert.throws(() => bare.extend(where`${bare.$n} > ${day}`), (e: Error) => e.message.startsWith("A filter binds a Temporal.PlainDate at its value 2: ") && rule.test(e.message));
 });
 

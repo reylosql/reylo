@@ -14,6 +14,10 @@ use reylo_engine_core::dialect::Dialect;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
+/// The form of the statement a module or a generated file passes to `query(...)`, which refuses any
+/// other: src/module.ts, `FORMAT`, says when to raise the two.
+pub(crate) const FORMAT: u32 = 1;
+
 /// The exports of `"reylo/module"` a statement uses, each written as the module names it.
 struct Pieces<'a> {
     prefix: &'a str,

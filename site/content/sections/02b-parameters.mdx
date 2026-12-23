@@ -292,5 +292,5 @@ Support and per-row defaults vary by database:
 | Database | Support |
 | --- | --- |
 | Postgres, SQLite | Supported; one static statement handles rows omitting different keys, applying database defaults checked for freshness |
-| MySQL | Supported; every row in one insert batch must pass the same keys, or `.run()` throws `ParameterError` |
+| MySQL | Supported; every row in one insert batch must pass the same keys, or `.run()` throws a `TypeError` |
 | SQL Server, ClickHouse | Refused at type check; use [JSON Schema bulk inserts](/docs/typescript/inference?example=bulk-inserts) on SQL Server instead |

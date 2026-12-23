@@ -1,5 +1,5 @@
 // What the SQLite adapters share: a transaction's statements, and what a failed one ends.
-import { between, OPEN, savepoint, type Kind, type Lost } from "./adapter.ts";
+import { between, IMMEDIATE, OPEN, readsOnly, savepoint, type Kind, type Lost } from "./adapter.ts";
 import type { AnyClient } from "./definition.ts";
 import { readSqliteError } from "./query-error.ts";
 
@@ -14,6 +14,18 @@ export const sqlite = (say: (c: AnyClient, sql: string) => PromiseLike<unknown>)
       return false;
     }
   };
+  /** Opens the outermost transaction (src/adapter.ts, `IMMEDIATE`), or says the connection is in one already. */
+  const opened = async (c: AnyClient) => {
+    try {
+      await say(c, IMMEDIATE);
+      return true;
+    } catch (error) {
+      if (!(await begun(c))) return false;
+      if (readsOnly(error)) return true;
+      await say(c, "rollback");
+      throw error;
+    }
+  };
   return {
     readError: readSqliteError,
     // A full disk or a trigger's `raise(rollback)` undoes the whole transaction, and each statement
@@ -26,7 +38,7 @@ export const sqlite = (say: (c: AnyClient, sql: string) => PromiseLike<unknown>)
     // The outermost is no savepoint, though SQLite would take one: where its commit fails, as while
     // another process reads the file, only a rollback ends it.
     async begin(c, f, gone) {
-      const outermost = await begun(c);
+      const outermost = await opened(c);
       return between((sql) => say(c, sql), outermost ? OPEN : savepoint(), () => f(c), gone, outermost ? () => {} : undefined);
     },
     nest: (c, f, gone) => between((sql) => say(c, sql), savepoint(), () => f(c), gone),

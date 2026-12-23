@@ -33,9 +33,16 @@ export type Marks = readonly (readonly [number, number])[];
  * SQLite the type as written (src/checks.ts, `castCheckFor`). `nullable` is false where the statement
  * takes no null for the parameter, which is then refused, given or left out, except that a JSON
  * parameter's null there is JSON's null.
+ *
+ * @internal What the engine passes the run time, which any release may change.
  */
 export type Inputs = Readonly<Record<string, { readonly type: EngineType; readonly kind?: Kind; readonly schema?: JsonSchema; readonly cast?: string; readonly bindLength?: number; readonly members?: Members; readonly delimiter?: string; readonly nullable?: boolean; readonly codec?: Plan }>>;
 
+/**
+ * What `defineQuery` takes.
+ *
+ * @internal Its fields past `dialect`, `sql`, `params` and `cardinality` are what the engine passes the run time, which any release may change: write a query in a `.sql` file.
+ */
 export type QueryDefinition<D extends Dialect = Dialect> = {
   dialect: D;
   /** The statement as written: the query's `raw`, and with no `text` its `sql` too, in the database's own placeholders (`$1` on Postgres, `?` on MySQL and SQLite). */

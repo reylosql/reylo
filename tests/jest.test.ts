@@ -28,10 +28,10 @@ const cache = mkdtempSync(join(tmpdir(), "reylo-jest-"));
 const jest = (args: string[], nodeOptions?: string) => run("jest/bin/jest.js", ["--ci", `--cacheDirectory=${cache}`, ...args], nodeOptions);
 
 test("reylo/jest makes CommonJS of every import a module writes: its query maker and pieces, and library default or namespace imports", () => {
-  const code = `import { query, codecRuntime, codedReader, readInt8 } from "reylo/module";\nimport ReyloDecimal from "decimal.js";\nimport * as ReyloIpAddress from "ip-address";\nexport const sql = "select 1";\nexport const raw = sql;\nexport default /* @__PURE__ */ query({ dialect: "postgres", sql, read: [readInt8, codedReader(codecRuntime, ReyloDecimal, ReyloIpAddress)] }, raw);\n`;
+  const code = `import { query, codecRuntime, codedReader, readInt8 } from "reylo/module";\nimport ReyloDecimal from "decimal.js";\nimport * as ReyloIpAddress from "ip-address";\nexport const sql = "select 1";\nexport const raw = sql;\nexport default /* @__PURE__ */ query(1, { dialect: "postgres", sql, read: [readInt8, codedReader(codecRuntime, ReyloDecimal, ReyloIpAddress)] }, raw);\n`;
   assert.equal(
     commonJs("q.sql", code),
-    `Object.defineProperty(exports, "__esModule", { value: true });\nconst { query, codecRuntime, codedReader, readInt8 } = require("reylo/module");\nconst ReyloDecimal = ((m) => (m && m.__esModule ? m.default : m))(require("decimal.js"));\nconst ReyloIpAddress = require("ip-address");\nconst sql = exports.sql = "select 1";\nconst raw = exports.raw = sql;\nexports.default = /* @__PURE__ */ query({ dialect: "postgres", sql, read: [readInt8, codedReader(codecRuntime, ReyloDecimal, ReyloIpAddress)] }, raw);\n`,
+    `Object.defineProperty(exports, "__esModule", { value: true });\nconst { query, codecRuntime, codedReader, readInt8 } = require("reylo/module");\nconst ReyloDecimal = ((m) => (m && m.__esModule ? m.default : m))(require("decimal.js"));\nconst ReyloIpAddress = require("ip-address");\nconst sql = exports.sql = "select 1";\nconst raw = exports.raw = sql;\nexports.default = /* @__PURE__ */ query(1, { dialect: "postgres", sql, read: [readInt8, codedReader(codecRuntime, ReyloDecimal, ReyloIpAddress)] }, raw);\n`,
   );
 });
 

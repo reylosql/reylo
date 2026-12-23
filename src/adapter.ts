@@ -514,7 +514,7 @@ function syncMethods(kind: SyncKind, client: Client, level: SyncLevel): any {
         }
       };
       if (around) return around(client, body);
-      const outermost = !level.parent && begun(() => say!(client, "begin"));
+      const outermost = !level.parent && opened((sql) => say!(client, sql));
       const [start, keep, ...undo] = outermost ? OPEN : savepoint();
       if (start) say!(client, start);
       try {
@@ -536,6 +536,28 @@ function syncMethods(kind: SyncKind, client: Client, level: SyncLevel): any {
     },
   };
 }
+
+/**
+ * What opens a transaction on SQLite: one that takes the write lock at once, waiting for it as long as
+ * the connection waits for any. A plain `begin` takes it at the first write, and once the
+ * transaction has read, SQLite refuses that write at once where another connection has written since.
+ */
+export const IMMEDIATE = "begin immediate";
+/** Whether `begin immediate` failed only since the file can't be written, on Turso's engine: SQLite opens a transaction that reads. */
+export const readsOnly = (error: unknown): boolean => /readonly/i.test(String((error as Error | undefined)?.message));
+
+/** Opens a transaction on SQLite, or says the connection is in one already, which refuses another whatever its kind. */
+const opened = (say: (sql: string) => unknown): boolean => {
+  try {
+    say(IMMEDIATE);
+    return true;
+  } catch (error) {
+    if (!begun(() => say("begin"))) return false;
+    if (readsOnly(error)) return true;
+    say("rollback");
+    throw error;
+  }
+};
 
 /** Whether SQLite took a `begin`, which it refuses inside a transaction. */
 const begun = (begin: () => unknown): boolean => {

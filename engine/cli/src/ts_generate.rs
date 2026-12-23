@@ -5,7 +5,7 @@
 use crate::analyze::{Lease, Session, SessionKey, Sessions};
 use crate::ts_module::{compiled_text, marks_of, module_imports, module_libraries, place, ModuleInput};
 use crate::ts_packages::{geojson_types_problem, library_problem, normalize_path, package_dir_or_self, relative_posix};
-use crate::ts_pieces::module_statement;
+use crate::ts_pieces::{module_statement, FORMAT};
 use crate::typescript::{
     analysis_with_bases, cardinality_type, export_name, full_doc_comment, full_module_types, items, js_string,
     leading_comment, reylo_import, standard_query, statement_after, strip_comments, without_mark, TypeOptions, RESERVED, UNTYPED,
@@ -573,7 +573,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> 
     );
 
     let mut export_lines = vec![
-        format!("{doc}export const {name} = /* @__PURE__ */ reylo.query({statement}) as {query_type};"),
+        format!("{doc}export const {name} = /* @__PURE__ */ reylo.query({FORMAT}, {statement}) as {query_type};"),
         format!("export declare namespace {name} {{"),
         format!("  type Params = {};", indent(&types.params)),
         format!("  type Row = {};", indent(&types.row)),

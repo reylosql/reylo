@@ -117,6 +117,21 @@ test("a module's plan names each decimal inside a document, read as a decimal co
 test("a module of an earlier reylo, and a file its generator wrote, say what to do rather than run", async () => {
   const pieces = (await import("../src/module.ts")) as unknown as Record<string, (def: object) => unknown>;
   for (const make of ["definePostgresQuery", "defineMysqlQuery", "defineSqliteQuery", "defineClickhouseQuery", "defineSqlserverQuery"]) {
-    assert.throws(() => pieces[make]!({ source: "old.sql", sql: "select 1" }), /^TypeError: old\.sql: This query was written by an earlier version of reylo: run reylo generate:typescript again/);
+    assert.throws(() => pieces[make]!({ source: "old.sql", sql: "select 1" }), /^TypeError: old\.sql: This query was written by another version of reylo: run reylo generate:typescript again/);
   }
+});
+
+test("a file written in another form is refused before it reads a value, and a form's pieces stay while it does", async () => {
+  const pieces = await import("../src/module.ts");
+  const { query, FORMAT } = pieces, recorded: { format: number; pieces: string[] } = JSON.parse(readFileSync(new URL("./module-format.json", import.meta.url), "utf8"));
+  const statement = { dialect: "sqlite", sql: "select 1 as n", source: "old.sql", params: [], row: (v: readonly unknown[]) => ({ n: v[0] }) } as const;
+  assert.equal(query(FORMAT, statement).source, "old.sql");
+  for (const args of [[FORMAT + 1, statement], [FORMAT - 1, statement], [undefined, statement]]) {
+    assert.throws(() => (query as (...args: unknown[]) => unknown)(...args), /^TypeError: old\.sql: This query was written by another version of reylo: run reylo generate:typescript again/);
+  }
+  assert.throws(() => (query as (...args: unknown[]) => unknown)(statement, "select 1 as n"), /This query was written by another version of reylo/);
+  // The emitter writes the form this version reads.
+  assert.match(await codeOf({ dialect: "postgres", columns: columnsOf([pg("int4")]) }), new RegExp(`query\\(${FORMAT}, \\{`));
+  assert.equal(FORMAT, recorded.format);
+  assert.deepEqual(Object.keys(pieces).filter((name) => name !== "FORMAT").sort(), recorded.pieces, "record a new piece in tests/module-format.json; for one renamed, removed or given another meaning, raise FORMAT in src/module.ts and engine/cli/src/ts_pieces.rs too");
 });

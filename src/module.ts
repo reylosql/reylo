@@ -2,7 +2,22 @@
 // and the reader of each column and the writer of each parameter its statement has, each its own
 // export, so that an app's bundle holds the ones its statements use and no other. Nothing here is
 // for an app to call: a query defined by hand uses `defineQuery` from "reylo".
-export { query } from "./query.ts";
+import type { Dialect } from "./definition.ts";
+import { query as make, type Cardinality } from "./query.ts";
+import type { Statement } from "./statement.ts";
+
+/**
+ * The form of what a module or a generated file holds, which each passes with its statement. Raise
+ * it, with the emitter's (engine/cli/src/ts_pieces.rs, `FORMAT`), when a release would run a file an
+ * earlier one wrote differently: a piece it names and this version lacks reads as none, which gives
+ * the driver's own value. tests/module-format.json holds the pieces a form has.
+ */
+export const FORMAT = 1;
+
+/** The query of a module's statement. */
+export function query<Params, Row, C extends Cardinality, D extends Dialect>(format: typeof FORMAT, q: Statement<D>, raw?: string) {
+  return format === FORMAT ? make<Params, Row, C, D>(q, raw) : outdated(q);
+}
 
 // On every database.
 export { castWriter, codedNumbersReader, codedReader, codedWriter, numbersReader, readExactJson, rowsWriter, schemaWriter } from "./pieces.ts";
@@ -61,10 +76,8 @@ export {
   writeWhole as mssqlWriteWhole,
 } from "./sqlserver-values.ts";
 
-import type { Dialect } from "./definition.ts";
-
-/** What a module or a file an earlier reylo wrote calls to make its query: this version runs neither. */
-const outdated = (_: Dialect) => (def: { readonly source?: string }): never => {
-  throw new TypeError(`${def?.source ? `${def.source}: ` : ""}This query was written by an earlier version of reylo: run reylo generate:typescript again, or clear your bundler's cache.`);
-};
-export const definePostgresQuery = /* @__PURE__ */ outdated("postgres"), defineMysqlQuery = /* @__PURE__ */ outdated("mysql"), defineSqliteQuery = /* @__PURE__ */ outdated("sqlite"), defineClickhouseQuery = /* @__PURE__ */ outdated("clickhouse"), defineSqlserverQuery = /* @__PURE__ */ outdated("sqlserver");
+/** A module or a file another version of reylo wrote, which this one would run wrong. */
+function outdated(def: { readonly source?: string | undefined } | undefined): never {
+  throw new TypeError(`${def?.source ? `${def.source}: ` : ""}This query was written by another version of reylo: run reylo generate:typescript again, or clear your bundler's cache.`);
+}
+export const definePostgresQuery = outdated, defineMysqlQuery = outdated, defineSqliteQuery = outdated, defineClickhouseQuery = outdated, defineSqlserverQuery = outdated;

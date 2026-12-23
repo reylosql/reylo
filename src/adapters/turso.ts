@@ -21,7 +21,7 @@ const kind: Kind = {
   async begin(c, f, gone) {
     let started = false;
     try {
-      if (typeof c.transactionAsync === "function") return await c.transactionAsync((tx: AnyClient) => ((started = true), f(tx)))();
+      if (typeof c.transactionAsync === "function") return await c.transactionAsync((tx: AnyClient) => ((started = true), f(tx)))[c.readonly ? "deferred" : "immediate"]();
     } catch (error) {
       if (started || !/within a transaction/.test((error as Error)?.message)) throw error;
     }

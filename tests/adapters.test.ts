@@ -1016,37 +1016,96 @@ test("planetscale: statements started together in a transaction are sent one at 
   assert.deepEqual(kept, ["4", "5", "6"]);
 });
 
-for (const [name, subpath] of [["better-sqlite3", "better-sqlite3"], ["node:sqlite", "node-sqlite"], ["sqlite3", "sqlite3"], ["sqlite", "sqlite"], ["Knex on better-sqlite3", "knex"], ["Knex on sqlite3", "knex"]] as const) {
+const FILES = [["better-sqlite3", "better-sqlite3"], ["node:sqlite", "node-sqlite"], ["sqlite3", "sqlite3"], ["sqlite", "sqlite"], ["Knex on better-sqlite3", "knex"], ["Knex on sqlite3", "knex"]] as const;
+/** A file of `name`'s driver with the schema in it, and connections to it that wait 20 ms for a lock. They are all the same driver's: a process's locks on a file don't hold back its own other copies of SQLite. */
+function sharedFile(name: string) {
+  const file = join(mkdtempSync(join(tmpdir(), "reylo-adapters-")), "app.db"), setup = new DatabaseSync(file), { Database, OPEN_READONLY, OPEN_READWRITE } = driver("sqlite3"), opened: any[] = [];
+  setup.exec(`${SCHEMA}; insert into t values (0, 'z')`);
+  setup.close();
+  const open: Record<string, (readonly: boolean) => any> = {
+    "better-sqlite3": (readonly) => new (driver("better-sqlite3"))(file, { readonly }),
+    "node:sqlite": (readOnly) => new DatabaseSync(file, { readOnly }),
+    sqlite3: (readonly) => new Database(file, readonly ? OPEN_READONLY : OPEN_READWRITE),
+    sqlite: (readonly) => driver("sqlite").open({ filename: file, driver: Database, mode: readonly ? OPEN_READONLY : OPEN_READWRITE }),
+    "Knex on better-sqlite3": (readonly) => driver("knex")({ client: "better-sqlite3", connection: { filename: file, options: { readonly } }, useNullAsDefault: true }),
+    "Knex on sqlite3": () => driver("knex")({ client: "sqlite3", connection: { filename: file }, useNullAsDefault: true }),
+    Turso: (readonly) => driver("@tursodatabase/database").connect(file, { readonly }),
+  };
+  const say = (c: any, sql: string) => c.raw ? c.raw(sql) : (name === "sqlite3" ? new Promise<void>((resolve, reject) => c.exec(sql, (e: unknown) => (e ? reject(e) : resolve()))) : c.exec(sql));
+  return {
+    say,
+    async connect(readonly = false) {
+      const c = await open[name]!(readonly);
+      opened.push(c);
+      await say(c, "pragma busy_timeout = 20");
+      return c;
+    },
+    names() {
+      const reader = new DatabaseSync(file);
+      try {
+        return reader.prepare("select name from t order by id").all().map((r: any) => r.name);
+      } finally {
+        reader.close();
+      }
+    },
+    async close() {
+      for (const c of opened) await (c.destroy ? c.destroy() : name === "sqlite3" ? new Promise((resolve) => c.close(resolve)) : c.close());
+    },
+  };
+}
+
+for (const [name, subpath] of FILES) {
   test(`${name}: a commit another reader of the file refuses undoes the transaction, and the next one commits`, async () => {
     const { reylo } = await import(`../src/adapters/${subpath}.ts`);
-    const file = join(mkdtempSync(join(tmpdir(), "reylo-adapters-")), "app.db"), outside = new DatabaseSync(file), q = queries("sqlite");
-    outside.exec(`${SCHEMA}; insert into t values (0, 'z')`);
-    const { Database } = driver("sqlite3");
-    const open: Record<string, () => any> = {
-      "better-sqlite3": () => new (driver("better-sqlite3"))(file, { timeout: 20 }),
-      "node:sqlite": () => new DatabaseSync(file),
-      sqlite3: () => new Database(file),
-      sqlite: () => driver("sqlite").open({ filename: file, driver: Database }),
-      "Knex on better-sqlite3": () => driver("knex")({ client: "better-sqlite3", connection: { filename: file, options: { timeout: 20 } }, useNullAsDefault: true }),
-      "Knex on sqlite3": () => driver("knex")({ client: "sqlite3", connection: { filename: file }, useNullAsDefault: true, pool: { min: 1, max: 1, afterCreate: (c: any, done: any) => (c.configure("busyTimeout", 20), done(null, c)) } }),
-    };
-    // The reader is the same driver's: a process's locks on a file don't hold back its own other copies of SQLite.
-    const [client, reader] = [await open[name]!(), await open[name]!()], db = reylo(client);
-    (client.db ?? client).configure?.("busyTimeout", 20);
-    const say = (c: any, sql: string) => c.raw ? c.raw(sql) : (name === "sqlite3" ? new Promise<void>((resolve, reject) => c.exec(sql, (e: unknown) => (e ? reject(e) : resolve()))) : c.exec(sql));
+    const file = sharedFile(name), q = queries("sqlite"), [client, reader] = [await file.connect(), await file.connect()], db = reylo(client);
     const add = (id: number) => db.transaction((tx: any) => tx.run(q.add, { id, name: `n${id}` }));
     try {
-      await say(reader, "begin");
+      await file.say(reader, "begin");
       await reylo(reader).run(q.get, { id: 0 });
       const error = await failed(() => add(1));
       assert.match(`${error.code} ${error.message}`, /SQLITE_BUSY|database is locked/);
-      await say(reader, "commit");
+      await file.say(reader, "commit");
       await add(2);
       await db.run(q.add, { id: 3, name: "n3" });
-      assert.deepEqual(outside.prepare("select name from t order by id").all().map((r: any) => r.name), ["z", "n2", "n3"], "each is in the file, not in a transaction left open");
+      assert.deepEqual(file.names(), ["z", "n2", "n3"], "each is in the file, not in a transaction left open");
     } finally {
-      for (const c of [client, reader, outside]) await (c.destroy ? c.destroy() : name === "sqlite3" && c !== outside ? new Promise((resolve) => c.close(resolve)) : c.close());
+      await file.close();
     }
+  });
+}
+
+for (const [name, subpath] of [...FILES, ["Turso", "turso"]] as const) {
+  test(`${name}: a transaction holds the file's write lock from its start, so a write after a read goes in, and one that can't have the lock runs nothing`, async () => {
+    const { reylo } = await import(`../src/adapters/${subpath}.ts`);
+    const file = sharedFile(name), q = queries("sqlite"), locked = /SQLITE_BUSY|database is locked/;
+    const client = await file.connect();
+    // Readers and a writer run side by side in this mode, where a plain `begin` would let the other write in.
+    if (name !== "Turso") await file.say(client, "pragma journal_mode = wal");
+    const other = await file.connect(), db = reylo(client);
+    // One body for each driver, whose steps answer at once or through a promise.
+    const steps = (list: (() => unknown)[]): unknown => list.reduce<unknown>((before, step) => (before instanceof Promise ? before.then(step) : step()), undefined);
+    try {
+      let refused: unknown;
+      await db.transaction((tx: any) => steps([
+        () => tx.run(q.get, { id: 0 }),
+        () => { try { const r = reylo(other).run(q.add, { id: 1, name: "other" }); return r instanceof Promise ? r.catch((e) => (refused = e)) : r; } catch (e) { refused = e; } },
+        () => tx.run(q.add, { id: 2, name: "read, then written" }),
+      ]));
+      assert.match(String((refused as Error).message), locked);
+      await file.say(other, "begin immediate");
+      let ran = false;
+      assert.match((await failed(() => db.transaction(() => void (ran = true)))).message, locked);
+      assert.equal(ran, false);
+      // A connection in a transaction of the app's own is joined, whichever kind it is, but for Knex's, which lends any of its pool.
+      await (other.raw ? reylo(other).run(q.add, { id: 3, name: "joined" }) : reylo(other).transaction((tx: any) => tx.run(q.add, { id: 3, name: "joined" })));
+      await file.say(other, "commit");
+      await db.transaction((tx: any) => tx.run(q.add, { id: 4, name: "next" }));
+      const reads = reylo(await file.connect(true));
+      assert.deepEqual(await reads.transaction((tx: any) => tx.run(q.get, { id: 4 })), await db.run(q.get, { id: 4 }), "a file opened to be read alone, which Knex can't ask of sqlite3");
+    } finally {
+      await file.close();
+    }
+    if (name !== "Turso") assert.deepEqual(file.names(), ["z", "read, then written", "joined", "next"]);
   });
 }
 
