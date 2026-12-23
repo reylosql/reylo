@@ -1,0 +1,1 @@
+select jsonb_extract_path_text(doc, 'data', '0', 'kind') as kind, jsonb_extract_path(doc, variadic array['pair', '-1']) as last, json_extract_path_text(raw, 'data', '0', 'kind') as raw_kind, json_extract_path(raw, 'tuple', '0') as raw_first, pg_catalog.jsonb_extract_path(doc, 'grid', '0') as row from docs

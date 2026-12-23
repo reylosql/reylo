@@ -1,0 +1,1 @@
+select doc['pair'][2] as third, doc['pair']['+1'] as plus_one, doc['pair'][-3] as back_three, doc #> '{pair,2147483647}' as far, doc #> '{pair,-2147483648}' as int_min, doc #> '{pair,4294967297}' as wraps, doc #> '{pair,-4294967295}' as wraps_back, doc -> 'pair' -> 2147483647 as arrow_far, doc -> 'pair' -> -2 as arrow_back from docs

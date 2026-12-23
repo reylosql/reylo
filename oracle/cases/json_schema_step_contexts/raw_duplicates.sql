@@ -1,0 +1,1 @@
+select raw #> '{a,b,c}' as c, raw #> '{a,b,d}' as d, raw #> '{a,x}' as x, raw -> 'a' -> 'x' as arrow_x, raw -> 'a' #> '{b,d}' as then_d, raw -> 'a' -> 'b' ->> 'c' as arrow_c, json_extract_path_text(raw, 'a', 'b', 'c') as fn_c from docs
