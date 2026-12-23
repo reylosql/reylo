@@ -93,7 +93,7 @@ const BASICS: Basic[] = [
       postgres: "select id from members where email = :email and deleted_at is null",
       mysql: { sql: "select id from members where email = :email and deleted_at is null", returns: "many", value: [{ id: 2 }], because: "MySQL has no unique index with a WHERE" },
       sqlite: "select id from members where email = :email and deleted_at is null",
-      sqlserver: { sql: "select id from members where email = :email and deleted_at is null", returns: "many", value: [{ id: 2 }], because: "Reylo reads no filtered unique index on SQL Server yet" },
+      sqlserver: "select id from members where email = :email and deleted_at is null",
       clickhouse: { sql: "select id from members where email = {email: String} and deleted_at is null", returns: "many", value: [{ id: 2 }], because: NO_KEY },
     },
   },
