@@ -40,7 +40,7 @@ const CHECKS_QUERY: &str = "select tc.table_name, cc.check_clause from informati
 /// none, whether its table is a view, and its collation, NULL as its character set is. Each table is
 /// named as a column's origin in the prepare names it, which with `lower_case_table_names` 2 (macOS) is in lower case, while the catalog keeps the case
 /// the table was made with.
-pub(crate) const TYPES_QUERY: &str = "select if(@@lower_case_table_names = 2, lower(c.table_name), c.table_name), c.column_name, c.data_type, c.column_type, c.extra, c.column_comment, c.character_set_name, c.srs_id, t.table_type = 'VIEW', c.collation_name from information_schema.columns c \
+pub(crate) const TYPES_QUERY: &str = "select if(@@lower_case_table_names = 2, lower(c.table_name), c.table_name), c.column_name, c.data_type, c.column_type, c.extra, c.column_comment, c.character_set_name, c.srs_id, t.table_type = 'VIEW', c.collation_name, c.is_nullable from information_schema.columns c \
     join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name \
     where c.table_schema = database() and c.table_name = ? order by c.table_name, c.ordinal_position";
 

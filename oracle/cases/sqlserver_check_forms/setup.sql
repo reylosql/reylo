@@ -37,3 +37,9 @@ insert into swedish_accents values (1, 'wine', null), (2, 'vine', 'n');
 -- Two number columns compared with each other.
 create table order_lines (id integer not null primary key, ordered integer not null, shipped integer not null, reason varchar(20) null, check (ordered = shipped or reason is not null));
 insert into order_lines values (1, 5, 5, null), (2, 5, 6, 'short');
+-- `"kind"` is a string where the batch turns quoted identifiers off, and a session that joins a NULL
+-- as '' computes a persisted column again.
+create table quoted (id integer not null primary key, kind varchar(20) not null, name varchar(20) null, check (kind = 'open' or name is not null));
+insert into quoted values (1, 'open', null), (2, 'shut', 'n');
+create table joined_up (id integer not null primary key, a varchar(10) null, b varchar(10) null, ab as (a + b) persisted, note varchar(20) null, check (ab <> 'x' or note is not null));
+insert into joined_up (id, a, b, note) values (1, 'x', null, null), (2, 'x', '', 'n');

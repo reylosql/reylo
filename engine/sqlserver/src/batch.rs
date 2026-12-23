@@ -27,9 +27,10 @@ use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError, ParserOptions};
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
-/// The options whose `set … off` makes an expression NULL where the rules say it is not:
-/// `ansi_defaults off` turns `ansi_warnings` and `ansi_nulls` off.
-const NARROWING_OPTIONS: &[&str] = &["ansi_warnings", "arithabort", "concat_null_yields_null", "ansi_nulls", "ansi_defaults"];
+/// The options whose `set … off` makes an expression NULL where the rules say it is not, or a name
+/// in double quotes a string: `ansi_defaults off` turns `ansi_warnings`, `ansi_nulls` and
+/// `quoted_identifier` off.
+const NARROWING_OPTIONS: &[&str] = &["ansi_warnings", "arithabort", "concat_null_yields_null", "ansi_nulls", "ansi_defaults", "quoted_identifier"];
 
 /// The words a T-SQL statement starts with, where one follows a `return`.
 const STATEMENT_WORDS: &[Keyword] = &[

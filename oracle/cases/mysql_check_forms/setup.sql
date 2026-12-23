@@ -61,3 +61,8 @@ insert into swedish values (1, 'vip', null), (2, 'wip', 'n');
 -- A number compared with a condition that is NULL is NULL, and the CHECK passes, whatever the number.
 create table opted (id integer primary key, active integer not null, kind varchar(20), note varchar(20), check (active = (kind = 'a') or note is not null));
 insert into opted values (1, 5, null, null), (2, 5, 'a', 'kept'), (3, 1, 'a', null), (4, 0, 'b', null);
+-- In a WHERE, a NOT NULL date's `is null` is a test for the zero date, and in a CHECK it is none.
+set session sql_mode = '';
+create table zeros (id int primary key, closed_at datetime not null, note varchar(20), check (closed_at is not null or note is not null));
+insert into zeros values (1, '0000-00-00 00:00:00', null), (2, '2026-01-01', null);
+set session sql_mode = default;

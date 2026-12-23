@@ -25,7 +25,8 @@ pub enum Condition {
     Null(String),
     /// The column equals one of these literals, under its own collation. An engine reads one only
     /// where the column's type compares with each literal as it is written: a string with a string,
-    /// a whole number with an integer.
+    /// a whole number with an integer. `true` or `false` of a number is each value the database takes
+    /// for it.
     OneOf(String, Vec<Literal>),
     Other,
 }
@@ -110,9 +111,9 @@ impl Condition {
                 fact => (*fact == self).then_some(true),
             }),
             OneOf(column, values) => facts.iter().find_map(|fact| match fact {
-                OneOf(of, kept) if of == column && kept.iter().all(|k| values.contains(k)) => Some(true),
+                OneOf(of, kept) if of == column && kept.iter().all(|k| values.iter().any(|v| within(k, v))) => Some(true),
                 OneOf(of, kept) if of == column && kept.iter().all(|k| values.iter().all(|v| differ(k, v))) => Some(false),
-                Not(out) => matches!(&**out, OneOf(of, out) if of == column && values.iter().all(|v| out.contains(v))).then_some(false),
+                Not(out) => matches!(&**out, OneOf(of, out) if of == column && values.iter().all(|v| out.iter().any(|o| within(v, o)))).then_some(false),
                 _ => None,
             }),
             Other => None,
@@ -131,6 +132,12 @@ impl Condition {
     }
 }
 
+/// Whether every value a literal stands for is one another does: the same literal, or a number of a
+/// truth value's.
+fn within(a: &Literal, b: &Literal) -> bool {
+    a == b || matches!((a, b), (Literal::Number(n), Literal::Boolean(truth)) if (n != "0") == *truth)
+}
+
 /// Whether two literals are two values of a column that compares with both: numbers that differ, or
 /// printable ASCII strings that differ past their case and the spaces they end in, which a `char` and
 /// a padding collation ignore. An engine reads a string only beside a column whose collation takes
@@ -143,6 +150,7 @@ fn differ(a: &Literal, b: &Literal) -> bool {
         (Literal::Text(a), Literal::Text(b)) => folded(a).zip(folded(b)).is_some_and(|(a, b)| a != b),
         (Literal::Number(a), Literal::Number(b)) => a != b,
         (Literal::Boolean(a), Literal::Boolean(b)) => a != b,
+        (Literal::Number(n), Literal::Boolean(truth)) | (Literal::Boolean(truth), Literal::Number(n)) => (n != "0") != *truth,
         _ => false,
     }
 }
@@ -246,6 +254,23 @@ mod tests {
         // A condition no engine reads says nothing, but beside an arm that is FALSE.
         assert!(held(&[Any(vec![Other, Condition::holds("name")])], &service, false).is_empty());
         assert_eq!(held(&[Any(vec![All(vec![Other, is("kind", &["user"])]), Condition::holds("name")])], &service, false), ["name"]);
+    }
+
+    #[test]
+    fn a_number_taken_as_a_truth_value_is_not_known_past_its_truth() {
+        let number = |n: &str| OneOf("active".into(), vec![Literal::Number(n.into())]);
+        let active = OneOf("active".into(), vec![Literal::Boolean(true)]);
+        let note = |test: Condition, fact: Condition| !held(&[Any(vec![test, Condition::holds("note")])], &[fact], false).is_empty();
+        // `active or note is not null`, where `active` is false or 0, and `not active or …`, where it is
+        // true or a number but 0.
+        assert!(note(active.clone(), Condition::not(active.clone())) && note(active.clone(), number("0")));
+        assert!(note(Condition::not(active.clone()), active.clone()) && note(Condition::not(active.clone()), number("5")));
+        // `active = 1 or …` where it is false, and `active = 0 or …` where it is true.
+        assert!(note(number("1"), Condition::not(active.clone())) && note(number("0"), active.clone()));
+        // SQLite's `'x'` is false and is not 0, and what is true may be any number but 0.
+        assert!(!note(Condition::not(number("0")), Condition::not(active.clone())));
+        assert!(!note(Condition::not(active.clone()), Condition::not(number("0"))));
+        assert!(!note(Condition::not(number("1")), active.clone()) && !note(active, Condition::not(number("1"))));
     }
 
     #[test]
