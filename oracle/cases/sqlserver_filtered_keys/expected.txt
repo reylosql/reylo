@@ -1,0 +1,31 @@
+active.sql: at_most_one () -> { id: int }
+active_or_gone.sql: many () -> { id: int }
+active_upper.sql: many () -> { id: int }
+code.sql: at_most_one (code: nvarchar(≤20 units, UTF-16, ill-formed)) -> { id: int }
+default_alone.sql: many () -> { id: int }
+default_both.sql: at_most_one () -> { id: int }
+default_param.sql: many (flag: bit) -> { id: int }
+delete_live.sql: at_most_one () -> { id: int }
+disabled.sql: many () -> { id: int }
+inner_checked.sql: at_most_one () -> { id: int, note: nvarchar(≤20 units, UTF-16, ill-formed) }
+inner_checked_all.sql: many () -> { id: int, note: nvarchar(≤20 units, UTF-16, ill-formed) }
+join_on.sql: at_most_one () -> { id: int, member: int }
+join_other.sql: many () -> { id: int, member: int }
+kept.sql: at_most_one () -> { id: int }
+kept_gone.sql: many () -> { id: int }
+left_before.sql: many () -> { id: int, team: int? }
+left_checked.sql: at_most_one () -> { id: int, note: nvarchar(≤20 units, UTF-16, ill-formed)? }
+left_on.sql: at_most_one () -> { id: int, member: int? }
+left_where.sql: at_most_one () -> { id: int, member: int? }
+live.sql: at_most_one () -> { id: int }
+live_any_case.sql: at_most_one () -> { ID: int }
+live_deleted.sql: many () -> { id: int }
+live_dropped.sql: many () -> { id: int }
+live_either.sql: many () -> { id: int }
+live_half.sql: many () -> { id: int }
+live_params.sql: at_most_one (tenant: int, email: nvarchar(≤40 units, UTF-16, ill-formed)) -> { id: int }
+tier_any_case.sql: many () -> { id: int }
+tier_one.sql: at_most_one () -> { id: int }
+tier_upper.sql: many () -> { id: int }
+update_dropped.sql: many () -> { id: int }
+update_live.sql: at_most_one () -> { id: int }

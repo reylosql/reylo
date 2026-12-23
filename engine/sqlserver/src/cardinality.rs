@@ -11,8 +11,9 @@
 //!   ([`crate::grouping`]).
 //! - A SELECT, UPDATE or DELETE of one table whose WHERE holds a column of each column of one of its
 //!   unique keys equal to a value returns at most one row, as does such a SELECT under a plain
-//!   GROUP BY, which returns no more rows than it reads: a key of an index that is unique, not
-//!   filtered and not disabled ([`unique_keys`]), compared with a value SQL Server converts to the
+//!   GROUP BY, which returns no more rows than it reads: a key of an index that is unique and not
+//!   disabled ([`unique_keys`]), and filtered only to rows the statement's own tests keep
+//!   ([`crate::implied::filter_met`]), compared with a value SQL Server converts to the
 //!   column's type rather than the other way round. A column converted to the value's type
 //!   compares as its conversion does, which can make two keys equal: `'01'` and `'1'` both equal
 //!   `1`, two `int`s one `real`, two `bigint`s one `float`, and `'ß'` the `N'ss'` a SQL collation
@@ -51,14 +52,15 @@ pub(crate) const IGNORES_CASE: &str = "case when N'id' = N'ID' collate catalog_d
 /// with a database part has an object id of that database's. A row is one of two:
 ///
 /// - A column: its name, its system type's name, its collation and whether it is computed, once for
-///   each unique index that has it in its key, with the index's id, and else once with none. An index
-///   counts that is not filtered (a filtered one holds only its filter's rows to it), not disabled
-///   and not hypothetical, and a column it only includes is not of its key.
+///   each unique index that has it in its key, with the index's id and its filter, and else once with
+///   none. An index counts that is not disabled and not hypothetical, and whose filter, if it has
+///   one, the login may read, and a column it only includes is not of its key.
 /// - The definition of a CHECK that holds of every row the table holds ([`crate::implied`]): enabled,
 ///   trusted (not added or enabled again `WITH NOCHECK`, which leaves the rows there unchecked) and
 ///   enforced on a replication agent's writes too.
 ///
-/// Each row ends in whether the database ignores a name's case ([`IGNORES_CASE`]). Each view is
+/// A CHECK's definition and an index's filter are one column of the answer, and the last is whether
+/// the database ignores a name's case ([`IGNORES_CASE`]). Each view is
 /// filtered by the tables' ids as well as joined to them: by the join alone, SQL Server reads every
 /// column of a database of a few hundred tables.
 pub fn unique_keys(n: usize) -> String {
@@ -67,9 +69,9 @@ pub fn unique_keys(n: usize) -> String {
     format!(
         "with t (n, id) as (select n, object_id(name) from (values {names}) v (n, name) \
             where parsename(name, 3) is null and parsename(name, 4) is null and objectproperty(object_id(name), 'IsUserTable') = 1) \
-        select t.n, k.index_id, c.name, type_name(c.system_type_id), c.collation_name, cast(c.is_computed as int), null, {IGNORES_CASE} from t join sys.columns c on c.object_id = t.id and c.object_id in ({ids}) \
-        left join (select ic.object_id, ic.column_id, ic.index_id from sys.indexes i join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id \
-            where i.object_id in ({ids}) and i.is_unique = 1 and i.has_filter = 0 and i.is_disabled = 0 and i.is_hypothetical = 0 and ic.is_included_column = 0) k on k.object_id = c.object_id and k.column_id = c.column_id \
+        select t.n, k.index_id, c.name, type_name(c.system_type_id), c.collation_name, cast(c.is_computed as int), k.filter_definition, {IGNORES_CASE} from t join sys.columns c on c.object_id = t.id and c.object_id in ({ids}) \
+        left join (select ic.object_id, ic.column_id, ic.index_id, i.filter_definition from sys.indexes i join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id \
+            where i.object_id in ({ids}) and i.is_unique = 1 and (i.has_filter = 0 or i.filter_definition is not null) and i.is_disabled = 0 and i.is_hypothetical = 0 and ic.is_included_column = 0) k on k.object_id = c.object_id and k.column_id = c.column_id \
         union all select t.n, null, null, null, null, null, k.definition, {IGNORES_CASE} from t join sys.check_constraints k on k.parent_object_id = t.id and k.parent_object_id in ({ids}) \
             where k.is_disabled = 0 and k.is_not_trusted = 0 and k.is_not_for_replication = 0"
     )
@@ -91,6 +93,8 @@ pub const IGNORES_DUPLICATES: &str = "select case when parsename(@P1, 3) is null
 pub struct Column {
     pub table: usize,
     pub index: Option<i64>,
+    /// What the index holds only the rows of, where it is filtered: `([deleted_at] IS NULL)`.
+    pub filter: Option<String>,
     pub name: String,
     pub ty: String,
     pub collation: Option<String>,
@@ -117,9 +121,10 @@ impl Keys {
             let text = |i: usize| row.get(i).and_then(as_str).map(String::from);
             let Some(table) = row.first().and_then(Value::as_u64).map(|n| n as usize) else { continue };
             if let Some(name) = text(2) {
-                keys.columns.push(Column { table, index: row.get(1).and_then(Value::as_i64), name, ty: text(3).unwrap_or_default().to_ascii_lowercase(), collation: text(4), computed: row.get(5).and_then(Value::as_i64) != Some(0) });
+                keys.columns.push(Column { table, index: row.get(1).and_then(Value::as_i64), filter: text(6), name, ty: text(3).unwrap_or_default().to_ascii_lowercase(), collation: text(4), computed: row.get(5).and_then(Value::as_i64) != Some(0) });
+            } else {
+                keys.checks.extend(text(6).map(|definition| (table, definition)));
             }
-            keys.checks.extend(text(6).map(|definition| (table, definition)));
             keys.ignores_case = row.get(7).and_then(Value::as_i64) == Some(1);
         }
         keys
@@ -142,25 +147,33 @@ fn is_cte(statement: &Statement, name: &sqlparser::ast::ObjectName) -> bool {
 
 /// Whether two names are one to the database, or may be before the catalog says whether it ignores
 /// their case.
-fn same_name(a: &str, b: &str, keys: Option<&Keys>) -> bool {
+pub(crate) fn same_name(a: &str, b: &str, keys: Option<&Keys>) -> bool {
     a == b || keys.is_none_or(|k| k.ignores_case) && a.eq_ignore_ascii_case(b)
 }
 
-/// The tables whose keys may bound a statement's rows, and the equalities those rows meet.
-struct Lookup<'a> {
-    tables: Vec<Table<'a>>,
+/// The tables whose keys may bound a statement's rows, and the tests those rows meet.
+pub(crate) struct Lookup<'a> {
+    pub tables: Vec<Table<'a>>,
+    pub tests: Vec<Test<'a>>,
     /// A column, by its table's place, and what it equals in every row that has a row of the table.
-    equal: Vec<(usize, &'a str, Other<'a>)>,
+    pub equal: Vec<(usize, &'a str, Other<'a>)>,
+}
+
+/// A WHERE or an ON: the one table a left join's tells of, and how many tables its names may be of.
+pub(crate) struct Test<'a> {
+    pub only: Option<usize>,
+    pub scope: usize,
+    pub condition: &'a Expr,
 }
 
 /// What a column equals: another column, by its table's place, or an expression that is none.
-enum Other<'a> {
+pub(crate) enum Other<'a> {
     Column(usize, &'a str),
     Value(&'a Expr),
 }
 
 /// A table a lookup reads or writes: its name, and the name its columns are qualified by.
-struct Table<'a> {
+pub(crate) struct Table<'a> {
     name: &'a ObjectName,
     qualifier: &'a str,
 }
@@ -189,38 +202,36 @@ fn lookup_of<'a>(statement: &'a Statement, keys: Option<&Keys>) -> Option<Lookup
         _ => return None,
     };
     let mut tables = vec![table_of(&from.relation)?];
-    // Each ON, with the one table a left join's may hold.
-    let mut tests: Vec<(Option<usize>, &Expr)> = Vec::new();
+    let mut tests: Vec<Test> = selection.iter().map(|w| Test { only: None, scope: from.joins.len() + 1, condition: w }).collect();
     for join in &from.joins {
-        tests.push(match &join.join_operator {
+        let (only, condition) = match &join.join_operator {
             JoinOperator::Join(JoinConstraint::On(on)) | JoinOperator::Inner(JoinConstraint::On(on)) => (None, on),
             JoinOperator::Left(JoinConstraint::On(on)) | JoinOperator::LeftOuter(JoinConstraint::On(on)) => (Some(tables.len()), on),
             _ => return None,
-        });
+        };
         tables.push(table_of(&join.relation)?);
+        // An ON names the tables up to its own.
+        tests.push(Test { only, scope: tables.len(), condition });
     }
     let unclear = |(i, t): (usize, &Table)| is_cte(statement, t.name) || tables[..i].iter().any(|u| same_name(u.qualifier, t.qualifier, keys));
-    if tests.is_empty() && selection.is_none() || tables.iter().enumerate().any(unclear) {
+    if tests.is_empty() || tables.iter().enumerate().any(unclear) {
         return None;
     }
     let mut equal = Vec::new();
-    if let Some(filter) = selection {
-        equalities(filter, None, &|e| column_of(e, &tables, keys), &mut equal);
+    for test in &tests {
+        equalities(test.condition, test.only, &|e| column_of(e, &tables[..test.scope], keys), &mut equal);
     }
-    // An ON names the tables up to its own.
-    for (i, (only, on)) in tests.into_iter().enumerate() {
-        equalities(on, only, &|e| column_of(e, &tables[..i + 2], keys), &mut equal);
-    }
-    Some(Lookup { tables, equal })
+    Some(Lookup { tables, tests, equal })
 }
 
-/// The table a FROM's item is: no function's rows, no derived table, and no table as it stood in the
-/// past (`FOR SYSTEM_TIME`). A key holds a table's rows apart as they are now: an index may be newer
-/// than the instant read, and two transactions that overlap can leave one primary key two rows of it.
+/// The table a FROM's item is: no function's rows, no derived table, no variable of the batch's
+/// (`@t`, where a table may be named `[@t]`), and no table as it stood in the past (`FOR
+/// SYSTEM_TIME`). A key holds a table's rows apart as they are now: an index may be newer than the
+/// instant read, and two transactions that overlap can leave one primary key two rows of it.
 fn table_of(factor: &TableFactor) -> Option<Table<'_>> {
     let TableFactor::Table { name, alias, args: None, version: None, .. } = factor else { return None };
-    let qualifier = alias.as_ref().map(|a| &a.name).or_else(|| name.0.last()?.as_ident())?;
-    Some(Table { name, qualifier: &qualifier.value })
+    let table = name.0.last()?.as_ident().filter(|name| !crate::reads::variable(name))?;
+    Some(Table { name, qualifier: alias.as_ref().map_or(&table.value, |a| &a.name.value) })
 }
 
 fn lone_select(q: &Query) -> Option<&Select> {
@@ -243,7 +254,7 @@ pub fn keys(statement: &Statement, host: &Host) -> Lazy<Keys> {
         };
         return Some(Keys { ignores_duplicates: ignores, ..Keys::default() });
     }
-    let Some(Lookup { tables, equal }) = lookup_of(statement, None) else { return Some(Keys::default()) };
+    let Some(Lookup { tables, equal, .. }) = lookup_of(statement, None) else { return Some(Keys::default()) };
     if tables.len() > 1 && !equal.iter().any(|(_, _, other)| matches!(other, Other::Value(_))) {
         return Some(Keys::default());
     }
@@ -376,9 +387,9 @@ fn lookup(statement: &Statement, keys: Option<&Keys>, names: Names) -> (Cardinal
 }
 
 /// Whether every row a lookup returns has the same row of each of its tables, or none of one a left
-/// join joins: the tables reached, from none, by holding one with a unique key whose every column
-/// equals a value, which keeps the column's type ([`keeps_column`]), or a column of a table already
-/// held, of the same domain ([`same_domain`]).
+/// join joins: the tables reached, from none, by holding one with a unique key, whose filter, if it
+/// has one, its rows meet, and whose every column equals a value, which keeps the column's type
+/// ([`keeps_column`]), or a column of a table already held, of the same domain ([`same_domain`]).
 fn held_to_one_row(lookup: &Lookup, keys: &Keys, names: Names) -> bool {
     let mut held = vec![false; lookup.tables.len()];
     let columns = &keys.columns;
@@ -389,7 +400,8 @@ fn held_to_one_row(lookup: &Lookup, keys: &Keys, names: Names) -> bool {
     };
     let equals = |key: &Column, held: &[bool]| lookup.equal.iter().any(|(t, name, other)| is(key, *t, name) && fixed(key, other, held));
     let whole = |of: &Column, held: &[bool]| columns.iter().filter(|c| (c.table, c.index) == (of.table, of.index)).all(|c| equals(c, held));
-    while let Some(key) = columns.iter().find(|c| c.index.is_some() && held.get(c.table) == Some(&false) && whole(c, &held)) {
+    let of_its_rows = |of: &Column| of.filter.as_ref().is_none_or(|filter| crate::implied::filter_met(filter, of.table, lookup, keys));
+    while let Some(key) = columns.iter().find(|c| c.index.is_some() && held.get(c.table) == Some(&false) && whole(c, &held) && of_its_rows(c)) {
         held[key.table] = true;
     }
     held.iter().all(|h| *h)
@@ -417,16 +429,16 @@ fn equalities<'a>(e: &'a Expr, only: Option<usize>, column: &dyn Fn(&'a Expr) ->
 
 /// The column an expression is, by its table's place among those it may name: the table that
 /// qualifies it, or else the one the catalog says has it, since the server refuses a name two have.
-/// A variable is none, nor a reserved word: a bare `user` is the function.
-fn column_of<'e>(e: &'e Expr, tables: &[Table], keys: Option<&Keys>) -> Option<(usize, &'e str)> {
+/// A variable or a word of the server's is none ([`crate::reads::names_column`]).
+pub(crate) fn column_of<'e>(e: &'e Expr, tables: &[Table], keys: Option<&Keys>) -> Option<(usize, &'e str)> {
     match e {
         Expr::Nested(inner) => column_of(inner, tables, keys),
-        Expr::Identifier(i) if crate::reads::variable(i) || crate::batch::is_reserved(&i.value, i.quote_style) => None,
+        Expr::Identifier(i) if !crate::reads::names_column(i) => None,
         Expr::Identifier(i) => match keys {
             Some(k) if tables.len() > 1 => k.columns.iter().find(|c| c.table < tables.len() && same_name(&c.name, &i.value, keys)).map(|c| (c.table, i.value.as_str())),
             _ => Some((0, &i.value)),
         },
-        Expr::CompoundIdentifier(parts) if parts.len() == 2 => Some((tables.iter().position(|t| same_name(t.qualifier, &parts[0].value, keys))?, &parts[1].value)),
+        Expr::CompoundIdentifier(parts) if parts.len() == 2 && crate::reads::names_column(&parts[1]) => Some((tables.iter().position(|t| same_name(t.qualifier, &parts[0].value, keys))?, &parts[1].value)),
         _ => None,
     }
 }
@@ -588,7 +600,7 @@ mod tests {
 
     fn declared_as(sql: &str, keys: &[&[(&str, &str)]], collation: Option<&str>, variables: &[(&str, &str)]) -> Cardinality {
         let s = Parser::parse_sql(&MsSqlDialect {}, sql).unwrap().pop().unwrap();
-        let column = |(index, (name, ty)): (usize, &(&str, &str))| Column { table: 0, index: Some(index as i64), name: name.to_string(), ty: ty.to_string(), collation: collation.map(String::from), computed: false };
+        let column = |(index, (name, ty)): (usize, &(&str, &str))| Column { table: 0, index: Some(index as i64), filter: None, name: name.to_string(), ty: ty.to_string(), collation: collation.map(String::from), computed: false };
         let keys = Keys { columns: keys.iter().enumerate().flat_map(|(i, key)| key.iter().map(move |c| (i, c))).map(column).collect(), ..Keys::default() };
         let variables: Vec<(String, String)> = variables.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
         // Three parameters, `@p_1` to `@p_3`.
@@ -621,6 +633,11 @@ mod tests {
         // A bare `user` is the function, and `[user]` a column.
         assert_eq!(card("select a from t where user = @p_1", &[&["user"]]), Cardinality::Many);
         assert_eq!(card("select a from t where [user] = @p_1", &[&["user"]]), Cardinality::AtMostOne);
+        // `t.identitycol` and `t.$identity` are the identity column, and `@t` a variable of the batch's.
+        assert_eq!(card("select a from t where t.identitycol = @p_1", &[&["identitycol"]]), Cardinality::Many);
+        assert_eq!(card("select a from t where t.$identity = @p_1", &[&["$identity"]]), Cardinality::Many);
+        assert_eq!(card("select a from t where t.[$identity] = @p_1", &[&["$identity"]]), Cardinality::AtMostOne);
+        assert_eq!(card("select a from @t where id = @p_1", &[&["id"]]), Cardinality::Many);
         // A common table expression named like the table is not the table, however its name is quoted.
         for name in ["t", "[t]", "\"T\""] {
             let sql = format!("with t as (select id from dbo.t cross join (values (1), (2)) x (n)) select id from {name} where id = @p_1");
@@ -723,6 +740,69 @@ mod tests {
         ] {
             assert_eq!(joined(sql), Cardinality::Many, "{sql}");
         }
+    }
+
+    /// The cardinality of a statement over `members (id int primary key, email nvarchar, code varchar,
+    /// status varchar, active bit, deleted_at datetime2)`, whose unique indexes on `email` and `code`
+    /// SQL Server prints as filtered by `email` and `code`, and `teams (id int primary key, email
+    /// nvarchar, deleted_at datetime2)`.
+    fn filtered_by(sql: &str, email: &str, code: &str, collation: &str) -> Cardinality {
+        let s = Parser::parse_sql(&MsSqlDialect {}, sql).unwrap().pop().unwrap();
+        let columns = |table: &str| match table {
+            "members" => vec![(Some(1), "id", "int", None), (Some(2), "email", "nvarchar", Some(email)), (Some(3), "code", "varchar", Some(code)), (None, "status", "varchar", None), (None, "active", "bit", None), (None, "deleted_at", "datetime2", None)],
+            _ => vec![(Some(1), "id", "int", None), (None, "email", "nvarchar", None), (None, "deleted_at", "datetime2", None)],
+        };
+        let tables: Vec<String> = lookup_of(&s, None).map(|l| l.tables.iter().map(|t| t.name.to_string().to_lowercase()).collect()).unwrap_or_default();
+        let row = |table: usize, (index, name, ty, filter): (Option<i64>, &str, &str, Option<&str>)| vec![json!(table), json!(index), json!(name), json!(ty), if ty.contains("char") { json!(collation) } else { Value::Null }, json!(0), json!(filter), json!(1)];
+        let rows: Vec<Vec<Value>> = tables.iter().enumerate().flat_map(|(i, t)| columns(t).into_iter().map(move |c| row(i, c))).collect();
+        of(&s, Some(&Keys::read(&rows)), 1, Names { params: &["a".to_string()], variables: &[] }).0
+    }
+
+    #[test]
+    fn a_filtered_index_is_a_key_of_the_rows_its_filter_keeps() {
+        let live = |sql: &str| filtered_by(sql, "([deleted_at] IS NULL AND [status]='active')", "([code] IS NOT NULL)", "Latin1_General_CI_AS");
+        for sql in [
+            "select id from members where email = @p_1 and deleted_at is null and status = 'active'",
+            "select m.id from members m where (m.Status = 'active' and m.Deleted_At is null) and m.email = N'x'",
+            "update members set active = 1 output inserted.id where email = @p_1 and deleted_at is null and status = 'active'",
+            "delete from members output deleted.id where email = @p_1 and deleted_at is null and status = 'active'",
+            // No NULL equals a value.
+            "select id from members where code = @p_1",
+            // Joins: a WHERE and an inner join's ON tell of any table, a left join's ON of its own.
+            "select m.id from teams t join members m on m.email = t.email and m.deleted_at is null where t.id = @p_1 and m.status = 'active'",
+            "select m.id from teams t left join members m on m.email = t.email and m.deleted_at is null and m.status = 'active' where t.id = @p_1",
+            "select m.id from teams t left join members m on m.email = t.email and m.status = 'active' where t.id = @p_1 and m.deleted_at is null",
+        ] {
+            assert_eq!(live(sql), Cardinality::AtMostOne, "{sql}");
+        }
+        for sql in [
+            // Without the filter, with half of it, and with one some other row meets.
+            "select id from members where email = @p_1",
+            "select id from members where email = @p_1 and deleted_at is null",
+            "select id from members where email = @p_1 and deleted_at is null and status in ('active', 'paused')",
+            "select id from members where email = @p_1 and (deleted_at is null or active = 1) and status = 'active'",
+            "select id from members where email = @p_1 and deleted_at is not null and status = 'active'",
+            // A parameter may be any value, and a comparison under another collation or as Unicode
+            // keeps other rows.
+            "select id from members where email = @p_1 and deleted_at is null and status = @p_1",
+            "select id from members where email = @p_1 and deleted_at is null and status = 'active' collate Latin1_General_CI_AI",
+            "select id from members where email = @p_1 and deleted_at is null and status = N'active'",
+            // Another table's column of the name, and a left join's ON, which keeps the rows before it.
+            "select m.id from teams t join members m on m.email = t.email and t.deleted_at is null where t.id = @p_1 and m.status = 'active'",
+            "select m.id from members m left join teams t on t.id = m.id and m.deleted_at is null and m.status = 'active' where m.email = @p_1",
+        ] {
+            assert_eq!(live(sql), Cardinality::Many, "{sql}");
+        }
+        let by = |filter: &str, test: &str| filtered_by(&format!("select id from members where email = @p_1 and {test}"), filter, "([code] IS NOT NULL)", "Latin1_General_CI_AS");
+        for (filter, test) in [("([active]=(1))", "active = 1"), ("([status]<>'gone')", "status = 'active'"), ("([status]<>'gone')", "status <> 'gone'"), ("([status] IN ('active', 'paused'))", "status = 'paused'"), ("([active]=(1) AND [deleted_at] IS NULL)", "deleted_at is null and active = 1")] {
+            assert_eq!(by(filter, test), Cardinality::AtMostOne, "{filter} {test}");
+        }
+        for (filter, test) in [("([active]=(1))", "active = 0"), ("([active]=(1))", "active <> 0"), ("([status]<>'gone')", "status is not null"), ("([status]<>'gone')", "status = 'GONE '"), ("([deleted_at]>'2020-01-01')", "deleted_at > '2020-01-01'"), ("", "deleted_at is null")] {
+            assert_eq!(by(filter, test), Cardinality::Many, "{filter} {test}");
+        }
+        // A collation that takes `w` for `v`.
+        let wine = |collation| filtered_by("select id from members where email = @p_1 and status = 'vine'", "([status]<>'wine')", "", collation);
+        assert_eq!((wine("Finnish_Swedish_CI_AI"), wine("Finnish_Swedish_CI_AS")), (Cardinality::Many, Cardinality::AtMostOne));
     }
 
     #[test]
