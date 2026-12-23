@@ -33,6 +33,7 @@ left_join.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes
 left_join_where.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes) }
 level_any.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
 listed.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes) }
+negated_case.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
 negated_decimal.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
 negated_integer.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes) }
 no_email.sql: many () -> { phone: TEXT(string(UTF-8, ill-formed) | bytes) }
