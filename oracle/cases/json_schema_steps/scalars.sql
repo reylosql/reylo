@@ -1,0 +1,1 @@
+select doc -> 'name' -> 0 as name, doc -> 'note' ->> -1 as note, doc -> 'note' -> 0 as note_json, doc -> 'name' -> 1 as none, raw -> 'name' -> 0 as raw_name, doc #> '{name,0}' as path_name, doc['name'][0] as sub_name from docs

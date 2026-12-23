@@ -1366,35 +1366,152 @@ fn emit_object(o: &Obj) -> Value {
     Value::Object(out)
 }
 
-/// What a value a canonical schema ([`type_schema`]) admits holds at `path`, read key by key as
-/// Postgres's `->` and `#>` read an object: the canonical schema of the values found there, and
-/// whether one is found for certain, every step landing on an object that holds its key. A step
-/// on anything else finds no value, which the database answers with SQL NULL, so it narrows
-/// nothing but that certainty. With `indexes`, a key the database reads as an integer reads an
-/// array's element instead (`#>`, whose key Postgres reads with `strtoint`: leading whitespace, a
-/// sign, then digits, a negative one counting from the end), which this reading does not follow:
-/// `None` where a step may land on an array then, and where the schema holds anything but the
-/// canonical vocabulary.
-pub fn at_path(schema: &Value, path: &[&str], indexes: bool) -> Option<(Value, bool)> {
+/// One step of a read of a JSON value, as Postgres takes it (`jsonfuncs.c`): an operator's, a
+/// function's or a subscript's, each one call that reads the value the step before it gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsonStep {
+    /// `-> 'k'`, `->> 'k'`: an object's member at the key, and on anything else no value.
+    Key(String),
+    /// `-> 0`, `->> -1`: an array's element at the index, counted from the end where it is
+    /// negative, and on anything else no value, but for a scalar of `jsonb`, which keeps it as the
+    /// one element of an array (`JB_ROOT_IS_ARRAY`), so `0` and `-1` read it.
+    Element(i32),
+    /// `#> '{a,0}'`, `#>>`: one call that reads each text in turn, an object's member at it, or an
+    /// array's element where it reads as an integer ([`Index`]), and a scalar gives no value.
+    Path(Vec<String>),
+    /// `json[b]_extract_path[_text]` and a subscript of `jsonb`, which read as `#>` does.
+    Extract(Vec<String>),
+}
+
+/// What a value a canonical schema ([`type_schema`]) admits holds after `steps`: the canonical
+/// schema of the values found there, and whether one is found for certain, every step finding a
+/// value. A step that finds none is answered with SQL NULL, so it narrows nothing but that
+/// certainty. `jsonb` says the value is `jsonb`, whose objects hold a key once, as MySQL's do, and
+/// not the text of `json`, which reads otherwise ([`JsonStep`], [`at_call`]). `as_written` says every
+/// server reads the steps' keys as they are written; without it only objects are read, by an
+/// operator's keys ([`JsonStep::Key`], [`JsonStep::Path`]). `None` where a reading is in doubt, and
+/// where the schema holds anything but the canonical vocabulary.
+pub fn at_steps(schema: &Value, steps: &[JsonStep], jsonb: bool, as_written: bool) -> Option<(Value, bool)> {
     let mut at = schema.clone();
     let mut found = true;
-    for key in path {
-        let (next, certain) = at_key(&at, key, indexes)?;
+    for step in steps {
+        let (next, certain) = match step {
+            JsonStep::Key(key) => at_read(&at, &Read { key: Some(key), index: Index::No, itself: false })?,
+            JsonStep::Path(keys) => at_call(&at, keys, jsonb, as_written)?,
+            _ if !as_written => return None,
+            JsonStep::Element(n) => at_read(&at, &Read { key: None, index: Index::At(*n), itself: jsonb && matches!(n, 0 | -1) })?,
+            JsonStep::Extract(keys) => at_call(&at, keys, jsonb, true)?,
+        };
         at = next;
         found &= certain;
     }
     Some((at, found))
 }
 
-/// One step of [`at_path`].
-fn at_key(schema: &Value, key: &str, indexes: bool) -> Option<(Value, bool)> {
-    let digits = key.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
-    let digits = digits.strip_prefix(['+', '-']).unwrap_or(digits);
-    let index = indexes && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+/// The strings a canonical schema keeps a value to, in an `enum` or a union of them, each once, and
+/// whether it admits JSON's null beside them; `None` where it admits another value, or no string.
+pub fn listed_strings(schema: &Value) -> Option<(Vec<String>, bool)> {
+    fn collect(schema: &Value, strings: &mut Vec<String>, null: &mut bool) -> Option<()> {
+        if let Some(members) = schema.get("anyOf").and_then(Value::as_array) {
+            return members.iter().try_for_each(|m| collect(m, strings, null));
+        }
+        for value in schema.get("enum")?.as_array()? {
+            match value {
+                Value::String(s) if strings.contains(s) => {}
+                Value::String(s) => strings.push(s.clone()),
+                Value::Null => *null = true,
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+    let (mut strings, mut null) = (Vec::new(), false);
+    collect(schema, &mut strings, &mut null)?;
+    (!strings.is_empty()).then_some((strings, null))
+}
+
+/// One call of a [`JsonStep::Path`] or a [`JsonStep::Extract`]. `json` is read as text, the whole
+/// path in one pass (`get_worker`), and in two ways that `jsonb`'s reading is not. Of a key an object
+/// holds twice it takes the value of the last place the whole path matches, where the validator read
+/// the last key's value alone: a later key must then find a value for certain for the one read to be
+/// the one the validator read, unless the first finds none, since no key the validator did not read
+/// is in the text either. And below the first key, the first array met at a depth counts a negative
+/// index there from its own end, whichever array it is (`get_array_start`), so such an index is in
+/// doubt, as every one is of a key not read as it is written.
+fn at_call(schema: &Value, keys: &[String], jsonb: bool, as_written: bool) -> Option<(Value, bool)> {
+    let mut at = schema.clone();
+    let mut found = true;
+    let mut later = true;
+    let mut none = false;
+    for (i, key) in keys.iter().enumerate() {
+        let index = match Index::of(key) {
+            Index::At(n) if n < 0 && i > 0 && !jsonb => Index::Doubt,
+            _ if !as_written && Index::digits(key).is_some() => Index::Doubt,
+            index => index,
+        };
+        let (next, certain) = at_read(&at, &Read { key: Some(key), index, itself: false })?;
+        at = next;
+        found &= certain;
+        if i == 0 {
+            none = at == Value::Bool(false);
+        } else {
+            later &= certain;
+        }
+    }
+    if !jsonb && !later && !none {
+        return Some((Value::Bool(true), false));
+    }
+    Some((at, found))
+}
+
+/// How Postgres reads a text of a path on an array (`strtoint`): leading space, a sign, then digits
+/// and nothing after them, in `int4`'s range but for its least value, which reads no element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Index {
+    At(i32),
+    /// No index: it reads no element.
+    No,
+    /// The text may read as an index or not: a locale may count a byte past ASCII as a space
+    /// before the digits.
+    Doubt,
+}
+
+impl Index {
+    fn of(text: &str) -> Index {
+        match Index::digits(text).map(str::parse::<i32>) {
+            Some(Ok(i32::MIN) | Err(_)) => Index::No,
+            Some(Ok(n)) => Index::At(n),
+            None if Index::digits(text.trim_start_matches(|c: char| !c.is_ascii() || Index::space(c))).is_some() => Index::Doubt,
+            None => Index::No,
+        }
+    }
+
+    /// The sign and digits of a text that is nothing else after its leading space, in range or not.
+    fn digits(text: &str) -> Option<&str> {
+        let rest = text.trim_start_matches(Index::space);
+        let digits = rest.strip_prefix(['+', '-']).unwrap_or(rest);
+        (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(rest)
+    }
+
+    fn space(c: char) -> bool {
+        matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r')
+    }
+}
+
+/// What one step reads ([`at_steps`]): an object's member at `key`, an array's element at
+/// `index`, and with `itself` a scalar, read as its own element.
+struct Read<'a> {
+    key: Option<&'a str>,
+    index: Index,
+    itself: bool,
+}
+
+/// One read of [`at_steps`] on a canonical schema.
+fn at_read(schema: &Value, read: &Read) -> Option<(Value, bool)> {
     let map = match schema {
-        Value::Bool(true) => return (!index).then_some((Value::Bool(true), false)),
+        Value::Bool(true) => return Some((Value::Bool(true), false)),
         Value::Bool(false) => return Some((Value::Bool(false), false)),
-        Value::Object(map) if map.is_empty() => return (!index).then_some((Value::Bool(true), false)),
+        Value::Object(map) if map.is_empty() => return Some((Value::Bool(true), false)),
         Value::Object(map) => map,
         _ => return None,
     };
@@ -1402,7 +1519,7 @@ fn at_key(schema: &Value, key: &str, indexes: bool) -> Option<(Value, bool)> {
         let mut found = !members.is_empty();
         let mut values = Vec::new();
         for member in members {
-            let (value, certain) = at_key(member, key, indexes)?;
+            let (value, certain) = at_read(member, read)?;
             found &= certain;
             values.push(value);
         }
@@ -1415,14 +1532,19 @@ fn at_key(schema: &Value, key: &str, indexes: bool) -> Option<(Value, bool)> {
         let mut found = !values.is_empty();
         let mut held: Vec<Value> = Vec::new();
         for value in values {
-            match value {
-                Value::Object(fields) => match fields.get(key) {
-                    Some(v) if !held.iter().any(|h| json_eq(h, v)) => held.push(v.clone()),
-                    Some(_) => {}
-                    None => found = false,
+            let at = match value {
+                Value::Object(fields) => read.key.and_then(|key| fields.get(key)),
+                Value::Array(items) => match read.index {
+                    Index::At(n) => element(items, n),
+                    Index::No => None,
+                    Index::Doubt => return None,
                 },
-                Value::Array(_) if index => return None,
-                _ => found = false,
+                scalar => read.itself.then_some(scalar),
+            };
+            match at {
+                Some(v) if !held.iter().any(|h| json_eq(h, v)) => held.push(v.clone()),
+                Some(_) => {}
+                None => found = false,
             }
         }
         return Some((if held.is_empty() { Value::Bool(false) } else { json!({ "enum": held }) }, found));
@@ -1430,18 +1552,68 @@ fn at_key(schema: &Value, key: &str, indexes: bool) -> Option<(Value, bool)> {
     let kinds: Vec<&str> = match map.get("type") {
         Some(Value::String(t)) => vec![t.as_str()],
         Some(Value::Array(ts)) => ts.iter().filter_map(Value::as_str).collect(),
-        _ => return (!index).then_some((Value::Bool(true), false)),
+        _ => return Some((Value::Bool(true), false)),
     };
-    if index && kinds.contains(&"array") {
-        return None;
+    let mut found = !kinds.is_empty();
+    let mut values = Vec::new();
+    let mut scalars = Vec::new();
+    for kind in kinds {
+        match kind {
+            "object" => match read.key {
+                Some(key) => {
+                    let declared = map.get("properties").and_then(Value::as_object).and_then(|p| p.get(key));
+                    values.push(declared.or_else(|| map.get("additionalProperties")).cloned().unwrap_or(Value::Bool(true)));
+                    found &= map.get("required").and_then(Value::as_array).is_some_and(|r| r.iter().any(|k| k.as_str() == Some(key)));
+                }
+                None => found = false,
+            },
+            "array" => match read.index {
+                Index::At(n) => {
+                    let (value, certain) = at_index(map, n);
+                    values.push(value);
+                    found &= certain;
+                }
+                Index::No => found = false,
+                Index::Doubt => return None,
+            },
+            scalar if read.itself => scalars.push(scalar),
+            _ => found = false,
+        }
     }
-    if !kinds.contains(&"object") {
-        return Some((Value::Bool(false), false));
+    match scalars.as_slice() {
+        [] => {}
+        [one] => values.push(json!({ "type": one })),
+        _ => values.push(json!({ "type": scalars })),
     }
-    let declared = map.get("properties").and_then(Value::as_object).and_then(|p| p.get(key));
-    let value = declared.or_else(|| map.get("additionalProperties")).cloned().unwrap_or(Value::Bool(true));
-    let required = map.get("required").and_then(Value::as_array).is_some_and(|r| r.iter().any(|k| k.as_str() == Some(key)));
-    Some((value, kinds.len() == 1 && required))
+    Some((any_of(values), found))
+}
+
+/// An array's element at `index` ([`at_read`]): the type its `prefixItems` or `items` gives that
+/// place, counted from the end where `index` is negative, over every length that `minItems` and
+/// a closed `items` allow; there for certain where every array is that long.
+fn at_index(map: &Map<String, Value>, index: i32) -> (Value, bool) {
+    let prefix = map.get("prefixItems").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+    let rest = map.get("items").unwrap_or(&Value::Bool(true));
+    let min = map.get("minItems").and_then(Value::as_u64).unwrap_or(0);
+    let Ok(at) = usize::try_from(index) else {
+        // `-back` reads the place `length - back`, of a length at least `minItems`, and at most
+        // the prefix's where `items` is closed.
+        let back = index.unsigned_abs() as usize;
+        let closed = *rest == Value::Bool(false);
+        let mut values: Vec<Value> = prefix.iter().enumerate().filter(|(i, _)| i + back >= min as usize && (!closed || i + back <= prefix.len())).map(|(_, ty)| ty.clone()).collect();
+        values.push(rest.clone());
+        return (any_of(values), min >= back as u64);
+    };
+    (prefix.get(at).unwrap_or(rest).clone(), (at as u64) < min)
+}
+
+/// The element of a literal array at `index`, counted from the end where it is negative.
+fn element(items: &[Value], index: i32) -> Option<&Value> {
+    let at = match usize::try_from(index) {
+        Ok(at) => at,
+        Err(_) => items.len().checked_sub(index.unsigned_abs() as usize)?,
+    };
+    items.get(at)
 }
 
 /// The canonical union of `members`: `true` when one admits anything, none of the `false` ones.
@@ -1753,34 +1925,147 @@ mod tests {
             }),
             &SPEC,
         );
-        let at = |path: &[&str], indexes: bool| at_path(&doc, path, indexes);
+        let keys = |path: &[&str]| path.iter().map(|k| JsonStep::Key(k.to_string())).collect::<Vec<_>>();
+        let at = |path: &[&str]| at_steps(&doc, &keys(path), true, true);
         // A required key of an object, and one below it: there for certain.
-        assert_eq!(at(&["name"], false), Some((json!({"type": "string"}), true)));
-        assert_eq!(at(&["owner", "id"], false), Some((json!({"type": "integer"}), true)));
+        assert_eq!(at(&["name"]), Some((json!({"type": "string"}), true)));
+        assert_eq!(at(&["owner", "id"]), Some((json!({"type": "integer"}), true)));
         // A JSON null is a value the key holds.
-        assert_eq!(at(&["size"], false), Some((json!({"type": ["integer", "null"]}), true)));
+        assert_eq!(at(&["size"]), Some((json!({"type": ["integer", "null"]}), true)));
         // A key left optional, one under a value that may be null, and one no property names.
-        assert_eq!(at(&["tags"], false), Some((json!({"type": "array", "items": {"type": "string"}}), false)));
-        assert_eq!(at(&["meta", "note"], false), Some((json!({"type": "string"}), false)));
-        assert_eq!(at(&["other"], false), Some((json!({"type": "boolean"}), false)));
-        // A key on a string or an array finds nothing; with indexes, a whole number on an array
-        // reads an element, which is not followed.
-        assert_eq!(at(&["name", "x"], false), Some((json!(false), false)));
-        assert_eq!(at(&["tags", "0"], false), Some((json!(false), false)));
-        assert_eq!(at(&["tags", "0"], true), None);
-        // As Postgres reads an index: a sign, or whitespace before it, and a negative one too.
-        for key in ["-1", "+0", " 1", "\t-2"] {
-            assert_eq!(at(&["tags", key], true), None, "{key:?}");
-        }
-        assert_eq!(at(&["tags", "1 "], true), Some((json!(false), false)));
-        assert_eq!(at(&[], false), Some((doc.clone(), true)));
+        assert_eq!(at(&["tags"]), Some((json!({"type": "array", "items": {"type": "string"}}), false)));
+        assert_eq!(at(&["meta", "note"]), Some((json!({"type": "string"}), false)));
+        assert_eq!(at(&["other"]), Some((json!({"type": "boolean"}), false)));
+        // A key on a string or an array finds nothing, a digit's included: `->` reads no element.
+        assert_eq!(at(&["name", "x"]), Some((json!(false), false)));
+        assert_eq!(at(&["tags", "0"]), Some((json!(false), false)));
+        assert_eq!(at(&[]), Some((doc.clone(), true)));
         // A union reads each member; an enum of objects, the values each holds.
         let union = json!({"anyOf": [{"type": "object", "properties": {"t": {"enum": ["a"]}}, "required": ["t"], "additionalProperties": false}, {"type": "object", "properties": {"t": {"enum": ["b"]}}, "required": ["t"], "additionalProperties": false}]});
-        assert_eq!(at_path(&union, &["t"], false), Some((json!({"anyOf": [{"enum": ["a"]}, {"enum": ["b"]}]}), true)));
-        assert_eq!(at_path(&union, &["u"], false), Some((json!(false), false)));
-        assert_eq!(at_path(&json!({"enum": [{"k": 1}, {"k": 1}, {"j": 2}]}), &["k"], false), Some((json!({"enum": [1]}), false)));
-        assert_eq!(at_path(&json!(true), &["k"], false), Some((json!(true), false)));
-        assert_eq!(at_path(&json!({"not": {"type": "string"}}), &["k"], false), None);
+        assert_eq!(at_steps(&union, &keys(&["t"]), true, true), Some((json!({"anyOf": [{"enum": ["a"]}, {"enum": ["b"]}]}), true)));
+        assert_eq!(at_steps(&union, &keys(&["u"]), true, true), Some((json!(false), false)));
+        assert_eq!(at_steps(&json!({"enum": [{"k": 1}, {"k": 1}, {"j": 2}]}), &keys(&["k"]), true, true), Some((json!({"enum": [1]}), false)));
+        assert_eq!(at_steps(&json!(true), &keys(&["k"]), true, true), Some((json!(true), false)));
+        assert_eq!(at_steps(&json!({"not": {"type": "string"}}), &keys(&["k"]), true, true), None);
+        // Keys that may not be read as they are written read an object's members all the same, one
+        // by one or as a path; one whose digits may read an array's element, in range or not, and a
+        // step of any other kind read nothing.
+        let path = |path: &[&str]| JsonStep::Path(path.iter().map(|k| k.to_string()).collect());
+        for read in [&["name"][..], &["owner", "id"], &["size"], &["meta", "note"], &["name", "0"], &["tags", "1 "], &["tags", "é"]] {
+            assert_eq!(at_steps(&doc, &keys(read), true, false), at(read), "{read:?}");
+            assert_eq!(at_steps(&doc, &[path(read)], true, false), at(read), "{read:?}");
+        }
+        assert_eq!(at_steps(&doc, &keys(&["tags", "0"]), true, false), Some((json!(false), false)));
+        for key in ["0", "-1", "+0", " 1", "\t-2", "99999999999"] {
+            assert_eq!(at_steps(&doc, &[path(&["tags", key])], true, false), None, "{key:?}");
+        }
+        assert_eq!(at_steps(&doc, &[JsonStep::Key("tags".into()), JsonStep::Element(0)], true, false), None);
+        assert_eq!(at_steps(&doc, &[JsonStep::Extract(vec!["name".into()])], true, false), None);
+    }
+
+    #[test]
+    fn an_index_reads_an_array_at_every_length_it_may_have() {
+        let doc = type_schema(
+            &json!({
+                "type": "object",
+                "properties": {
+                    "data": {"type": "array", "items": {"type": "object", "properties": {"kind": {"enum": ["open", "closed"]}}, "required": ["kind"]}, "minItems": 1},
+                    "pair": {"type": "array", "prefixItems": [{"type": "string"}, {"type": "integer"}, {"type": "boolean"}], "items": false, "minItems": 2},
+                    "tuple": {"type": "array", "prefixItems": [{"type": "integer"}, {"enum": ["a"]}], "items": {"type": "string"}, "minItems": 1},
+                    "states": {"enum": [["open", 1], ["closed"]]},
+                    "dict": {"type": "object", "properties": {"0": {"type": "integer"}, "-1": {"type": "boolean"}}, "required": ["0"], "additionalProperties": false},
+                    "name": {"type": "string"},
+                    "note": {"type": ["string", "null"]}
+                },
+                "required": ["data", "pair", "tuple", "states", "dict", "name", "note"],
+                "additionalProperties": false
+            }),
+            &SPEC,
+        );
+        let kind = json!({"enum": ["open", "closed"]});
+        let element = |key: &str, n: i32| at_steps(&doc, &[JsonStep::Key(key.into()), JsonStep::Element(n)], true, true);
+        let path = |keys: &[&str], jsonb: bool| at_steps(&doc, &[JsonStep::Path(keys.iter().map(|k| k.to_string()).collect())], jsonb, true);
+        // `minItems` holds the first element, and the last, for certain; a later one may be missing.
+        assert_eq!(path(&["data", "0", "kind"], true), Some((kind.clone(), true)));
+        assert_eq!(path(&["data", "-1", "kind"], true), Some((kind.clone(), true)));
+        assert_eq!(path(&["data", "1", "kind"], true), Some((kind.clone(), false)));
+        // A tuple's places, closed or not, from either end: `-1` of `pair` is the integer or the
+        // boolean, as it holds two or three, and of `tuple` any place but its first.
+        assert_eq!(element("pair", 1), Some((json!({"type": "integer"}), true)));
+        assert_eq!(element("pair", 3), Some((json!(false), false)));
+        assert_eq!(element("pair", -1), Some((json!({"anyOf": [{"type": "integer"}, {"type": "boolean"}]}), true)));
+        assert_eq!(element("pair", -2), Some((json!({"anyOf": [{"type": "string"}, {"type": "integer"}]}), true)));
+        assert_eq!(element("pair", -3), Some((json!({"type": "string"}), false)));
+        assert_eq!(element("pair", -4), Some((json!(false), false)));
+        assert_eq!(element("tuple", 0), Some((json!({"type": "integer"}), true)));
+        assert_eq!(element("tuple", 5), Some((json!({"type": "string"}), false)));
+        assert_eq!(element("tuple", -1), Some((json!({"anyOf": [{"type": "integer"}, {"enum": ["a"]}, {"type": "string"}]}), true)));
+        assert_eq!(element("tuple", -2), Some((json!({"anyOf": [{"type": "integer"}, {"enum": ["a"]}, {"type": "string"}]}), false)));
+        // An enum of arrays, which the canonical schema writes as tuples, element by element.
+        assert_eq!(element("states", 0), Some((json!({"anyOf": [{"enum": ["open"]}, {"enum": ["closed"]}]}), true)));
+        assert_eq!(element("states", 1), Some((json!({"enum": [1]}), false)));
+        assert_eq!(element("states", -1), Some((json!({"anyOf": [{"enum": [1]}, {"enum": ["closed"]}]}), true)));
+        let literal = json!({"enum": [["open", 1], ["closed"]]});
+        assert_eq!(at_steps(&literal, &[JsonStep::Element(-1)], true, true), Some((json!({"enum": [1, "closed"]}), true)));
+        assert_eq!(at_steps(&literal, &[JsonStep::Element(1)], true, true), Some((json!({"enum": [1]}), false)));
+        assert_eq!(at_steps(&literal, &[JsonStep::Path(vec!["\u{a0}0".into()])], true, true), None);
+        // A text reads an object's key as it is, and an array's element as `strtoint` reads it;
+        // an integer `->` reads no object's key.
+        assert_eq!(path(&["dict", "0"], true), Some((json!({"type": "integer"}), true)));
+        assert_eq!(path(&["dict", "-1"], true), Some((json!({"type": "boolean"}), false)));
+        assert_eq!(element("dict", 0), Some((json!(false), false)));
+        for key in [" 1", "+1", "01", "\t+001"] {
+            assert_eq!(path(&["pair", key], true), Some((json!({"type": "integer"}), true)), "{key:?}");
+        }
+        for key in ["1 ", "0x1", "1.0", "", "-", "2147483648", "-2147483648", "a"] {
+            assert_eq!(path(&["pair", key], true), Some((json!(false), false)), "{key:?}");
+        }
+        // Past the scanner's spaces, a character outside ASCII may be a locale's space.
+        assert_eq!(path(&["pair", "\u{a0}1"], true), None);
+        assert_eq!(path(&["dict", "\u{a0}1"], true), Some((json!(false), false)));
+        // A scalar finds nothing at a path or a key, but `jsonb` keeps one as the one element of
+        // an array, which `-> 0` and `-> -1` read; `json` does not.
+        assert_eq!(path(&["name", "0"], true), Some((json!(false), false)));
+        assert_eq!(element("name", 0), Some((json!({"type": "string"}), true)));
+        assert_eq!(element("note", -1), Some((json!({"type": ["string", "null"]}), true)));
+        assert_eq!(element("name", 1), Some((json!(false), false)));
+        assert_eq!(at_steps(&doc, &[JsonStep::Key("name".into()), JsonStep::Element(0)], false, true), Some((json!(false), false)));
+        assert_eq!(at_steps(&json!({"enum": ["a", 1]}), &[JsonStep::Element(-1)], true, true), Some((json!({"enum": ["a", 1]}), true)));
+    }
+
+    #[test]
+    fn a_path_of_json_holds_only_to_what_the_validator_read() {
+        let doc = type_schema(
+            &json!({
+                "type": "object",
+                "properties": {
+                    "a": {"type": "object", "properties": {"b": {"type": "integer"}, "c": {"type": "integer"}}, "required": ["c"], "additionalProperties": false},
+                    "rows": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}, "minItems": 1}, "minItems": 1},
+                    "name": {"type": "string"}
+                },
+                "required": ["a", "rows", "name"],
+                "additionalProperties": false
+            }),
+            &SPEC,
+        );
+        let path = |keys: &[&str], jsonb: bool| at_steps(&doc, &[JsonStep::Path(keys.iter().map(|k| k.to_string()).collect())], jsonb, true);
+        // `{"a": {"b": "x"}, "a": {"c": 1}}` holds `a.b` in the text, which the validator never
+        // read: a later key it may not hold reads anything, a key it holds for certain its own.
+        assert_eq!(path(&["a", "b"], true), Some((json!({"type": "integer"}), false)));
+        assert_eq!(path(&["a", "b"], false), Some((json!(true), false)));
+        assert_eq!(path(&["a", "c"], false), Some((json!({"type": "integer"}), true)));
+        assert_eq!(path(&["name", "x"], false), Some((json!(true), false)));
+        // A first key the validator holds no value at is not in the text either.
+        assert_eq!(path(&["z", "x"], false), Some((json!(false), false)));
+        // One step after another reads the value the one before gave, which the validator read.
+        assert_eq!(at_steps(&doc, &[JsonStep::Key("a".into()), JsonStep::Path(vec!["b".into()])], false, true), Some((json!({"type": "integer"}), false)));
+        // Below the first key, `json` counts a negative index from another array's end.
+        assert_eq!(path(&["rows", "0", "-1"], true), Some((json!({"type": "integer"}), true)));
+        assert_eq!(path(&["rows", "0", "-1"], false), None);
+        assert_eq!(path(&["rows", "-1"], true), Some((json!({"type": "array", "items": {"type": "integer"}, "minItems": 1}), true)));
+        assert_eq!(path(&["rows", "-1"], false), None);
+        assert_eq!(path(&["-1"], false), Some((json!(false), false)));
+        assert_eq!(at_steps(&doc, &[JsonStep::Path(vec!["rows".into(), "0".into()]), JsonStep::Path(vec!["-1".into()])], false, true), Some((json!({"type": "integer"}), true)));
     }
 
     #[test]

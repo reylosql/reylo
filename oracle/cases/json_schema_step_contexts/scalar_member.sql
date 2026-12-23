@@ -1,0 +1,1 @@
+select doc -> 'name' -> 0 ->> 0 as twice, (doc['name'])[0] as sub_of_sub, doc['name'] -> -1 as arrow_of_sub, doc -> 'note' ->> 0 as note, doc -> 'n' -> 0 as n, doc -> 'n' -> -1 -> 0 -> -1 as n_again, doc -> -1 as root_minus from docs

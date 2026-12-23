@@ -1,0 +1,1 @@
+select doc->>'$.kind' as k, json_object('k', doc->'$.kind', 'c', count(*) over ()) as o, json_object('f', first_value(doc->'$.kind') over (order by id), 'l', lag(doc->>'$.kind') over (order by id)) as w from t

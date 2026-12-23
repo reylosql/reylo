@@ -968,6 +968,48 @@ test("MySQL: a JSON value nothing constrains is Json, and its parameter's null i
   }
 });
 
+test("MySQL: a member of a JSON column a CHECK holds to a JSON Schema is what the schema holds there, at the top and inside JSON, and .run() returns what it did on mysql2 and mariadb", { skip: mysqlLive }, async () => {
+  const schema = `{"type":"object","properties":{"kind":{"enum":["open","closed","pending"]},"customer":{"type":"object","properties":{"plan":{"enum":["pro","free"]},"id":{"type":"integer"}},"required":["id","plan"],"additionalProperties":false},"label":{"type":["string","null"]},"empty":{"type":"null"}},"required":["kind","customer","empty"],"additionalProperties":false}`;
+  const own = await mysqlDatabase(
+    "reylo_json_members",
+    `create table tickets (id int primary key, doc json not null, check (json_schema_valid('${schema}', doc)));
+    insert into tickets values (1, '{"kind": "open", "customer": {"plan": "free", "id": 1}, "label": null, "empty": null}'), (2, '{"kind": "closed", "customer": {"plan": "pro", "id": -7}, "label": "é", "empty": null}');
+    create table plain (id int primary key, doc json not null);
+    insert into plain values (1, '{"kind": 4}')`,
+  );
+  const root = project(own.url, "mysql2");
+  const u = new URL(own.url);
+  const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  const top = `select doc->'$.kind' as kind, doc->>'$.kind' as text, json_unquote(json_extract(doc, '$.customer.plan')) as plan, doc->'$.customer' as customer, doc->'$.label' as label, doc->'$.empty' as blank, doc->>'$.empty' as blank_text from tickets order by id\n`;
+  const inside = `select json_object('kind', doc->'$.kind', 'customer', doc->'$.customer', 'label', doc->'$.label') as o, json_arrayagg(doc->>'$.kind') as kinds from tickets group by id order by id\n`;
+  // A column no CHECK holds to a schema reads as before, at the cost of no probe.
+  const unchecked = `select doc->'$.kind' as kind, doc->>'$.kind' as text from plain\n`;
+  try {
+    const declared = await declarations(root, { "top.sql": top, "inside.sql": inside, "unchecked.sql": unchecked });
+    assert.deepEqual(types(declared["top.sql"]!).slice(-1), [`export type Row = { kind: "open" | "closed" | "pending"; text: "open" | "closed" | "pending"; plan: "pro" | "free"; customer: { plan: "pro" | "free"; id: number }; label: string | null; blank: null; blank_text: string };`]);
+    assert.deepEqual(types(declared["inside.sql"]!).slice(-1), [`export type Row = { o: { kind: "open" | "closed" | "pending"; customer: { plan: "pro" | "free"; id: number }; label: string | null }; kinds: ("open" | "closed" | "pending")[] };`]);
+    assert.deepEqual(types(declared["unchecked.sql"]!).slice(-1), ["export type Row = { kind: Json; text: string | null };"]);
+    await closeSessions();
+    const [read, built_, plainRead] = [await built(root, "top", top), await built(root, "inside", inside), await built(root, "unchecked", unchecked)];
+    for (const db of [own.db, mariadb]) {
+      // MySQL unquotes JSON's null to the text `null`.
+      assert.deepEqual(((await on(db).run(read)) as object[]).map((row) => ({ ...row })), [
+        { kind: "open", text: "open", plan: "free", customer: { plan: "free", id: 1 }, label: null, blank: null, blank_text: "null" },
+        { kind: "closed", text: "closed", plan: "pro", customer: { plan: "pro", id: -7 }, label: "é", blank: null, blank_text: "null" },
+      ]);
+      assert.deepEqual(((await on(db).run(built_)) as object[]).map((row) => ({ ...row })), [
+        { o: { kind: "open", customer: { plan: "free", id: 1 }, label: null }, kinds: ["open"] },
+        { o: { kind: "closed", customer: { plan: "pro", id: -7 }, label: "é" }, kinds: ["closed"] },
+      ]);
+      assert.deepEqual(((await on(db).run(plainRead)) as object[]).map((row) => ({ ...row })), [{ kind: 4, text: "4" }]);
+    }
+  } finally {
+    await mariadb.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("MySQL: a JSON_TABLE column that names no collation passes its value through, and where the connection's collation would decide the result the type check refuses it", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_json_table_collation", "create table people (id int primary key, name varchar(40) not null, legacy varchar(40) collate utf8mb4_unicode_ci not null); insert into people values (1, 'Ada', 'Ada'), (2, 'Alan', 'Alan'); create table notes (id int primary key, body text not null)");
   const root = project(own.url, "mysql2");

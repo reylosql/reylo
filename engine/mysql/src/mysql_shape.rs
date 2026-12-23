@@ -60,6 +60,26 @@ pub struct Plan {
     /// read a subquery's aggregate over a bare column as the subquery's own. The probes do not
     /// depend on the answer.
     pub wanted: Vec<String>,
+    /// The leaves that read a member of a JSON column ([`member`]), each with the read: what the
+    /// column's CHECK holds at the member types the leaf.
+    pub members: Vec<((usize, usize), Member)>,
+    /// The select items that are such a read themselves, by place, each with whether the statement
+    /// may hand back NULL for it whatever the read finds: in a ROLLUP's super-aggregate row, or over
+    /// no rows beside an aggregate.
+    pub member_items: Vec<(usize, Member, bool)>,
+    /// The tables each probe of the columns those reads read ([`Builder::read`]) may read them from
+    /// ([`tables_read`]): the last probes, one list each, in order.
+    pub sources: Vec<Vec<String>>,
+}
+
+/// A read of a JSON column's member at a path of keys ([`member`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Member {
+    /// The column, as a probe of the plan's and its place there ([`Plan::sources`]).
+    pub column: (usize, usize),
+    pub keys: Vec<String>,
+    /// Whether the read unquotes what it finds (`->>`, `json_unquote`), which gives text.
+    pub text: bool,
 }
 
 impl Plan {
@@ -80,6 +100,14 @@ impl Plan {
         let own = select.projection.len();
         select.projection.extend(self.aggregates.iter().map(|(_, e)| SelectItem::UnnamedExpr(e.clone())));
         (Cow::Owned(asking), own)
+    }
+
+    /// The plan without its member reads and the probes of their columns, which come last.
+    pub fn without_members(&mut self) {
+        self.probes.truncate(self.probes.len() - self.sources.len());
+        self.members.clear();
+        self.member_items.clear();
+        self.sources.clear();
     }
 }
 
@@ -105,7 +133,7 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), aggregated: HashSet::new(), position: Position::Column, apart, in_tuple: false, in_choice: false, place: 0 };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), aggregated: HashSet::new(), nulled_rows: Vec::new(), position: Position::Column, apart, in_tuple: false, in_choice: false, place: 0 };
     b.over_no_rows(0, q);
     let mut columns = Vec::new();
     for (place, item) in select.projection.iter().enumerate() {
@@ -113,12 +141,21 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
         // reliably, and the result refuses a name that is no identifier: only an aliased
         // constructor has a shape.
         let SelectItem::ExprWithAlias { expr, .. } = item else { continue };
+        b.place = place;
+        // An item that reads a member of a JSON column is a column of the statement's own, which
+        // its prepare types: only the JSON column it reads is asked for.
+        if let Some(read) = member(expr) {
+            let nulled = b.rolled_up() || (b.nulled_over_no_rows(0) && crate::mysql::reads_row(expr, b.columns));
+            if let Some(read) = b.read(read) {
+                b.member_items.push((place, read, nulled));
+            }
+            continue;
+        }
         let kind = core(expr);
         let subquery = matches!(expr, Expr::Subquery(_));
         if kind.is_none() && !subquery {
             continue;
         }
-        b.place = place;
         // An item read as a constructor only for the choices in it, whose values do not all build,
         // is one value, which nothing plans.
         let Some(shape) = b.attempt(|b| Some(b.walk(expr)).filter(|shape| kind != Some(Core::Choice) || subquery || builds(shape))) else { continue };
@@ -126,6 +163,7 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
             columns.push((place, shape));
         }
     }
+    let sources = b.sources_kept(&columns);
     let after = |d: &Draft| {
         let group = b.groups.get(&d.ctx).filter(|_| d.grouped).map_or(&[][..], Vec::as_slice);
         format!("{}{}", group_text(group), window_text(&d.windows, &d.items))
@@ -134,11 +172,13 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
         Some(w) => wrapped_text(w, &hint, &d.items, from, &after(d)),
         None => text(&d.with, &hint, &d.items, from, &after(d)),
     };
-    let probes = b.drafts.iter().map(|d| Probe { sql: text(&d.with, &hint, &d.items, &d.from, &after(d)), wider: d.wider.as_ref().map(|f| wider(d, f)) }).collect();
+    let mut probes: Vec<Probe> = b.drafts.iter().map(|d| Probe { sql: text(&d.with, &hint, &d.items, &d.from, &after(d)), wider: d.wider.as_ref().map(|f| wider(d, f)) }).collect();
+    probes.extend(sources.iter().map(|(d, _)| Probe { sql: text("", &hint, &d.items, &d.from, ""), wider: d.wider.as_ref().map(|f| text("", &hint, &d.items, f, "")) }));
     let shared = b.drafts.iter().enumerate().filter(|(_, d)| d.shared).map(|(i, _)| i).collect();
     b.wanted.sort_unstable();
     b.wanted.dedup();
-    Some(Plan { columns, probes, shared, booleans: b.booleans, either: b.either, digits: b.digits, aggregates: b.aggregates, never_null: HashSet::new(), wanted: b.wanted })
+    let sources = sources.into_iter().map(|(_, tables)| tables).collect();
+    Some(Plan { columns, probes, shared, booleans: b.booleans, either: b.either, digits: b.digits, aggregates: b.aggregates, never_null: HashSet::new(), wanted: b.wanted, members: b.members, member_items: b.member_items, sources })
 }
 
 /// The GROUP BY the probe of a query's own expressions outside an aggregate's arguments carries:
@@ -215,6 +255,24 @@ enum Source {
     /// A derived table's or a WITH query's, in lower case.
     Columns(HashSet<String>),
     Unknown,
+}
+
+/// A table of a FROM ([`Builder::tables`]).
+struct FromTable {
+    /// The name that qualifies its columns.
+    qualifier: String,
+    source: Source,
+    /// Whether its rows may hold a value read of a query around the FROM's, as a derived table's or a
+    /// subquery's WITH query's may.
+    computed: bool,
+}
+
+/// Whether a FROM has a column ([`Builder::holds`]).
+enum Holds {
+    /// One of its tables does, whose rows may be computed ([`FromTable::computed`]) or not.
+    Yes { computed: bool },
+    Maybe,
+    No,
 }
 
 /// The statement without its subquery items, and the projection indexes it keeps: prepared, it
@@ -511,6 +569,15 @@ struct Builder<'a> {
     either: Vec<(usize, usize)>,
     digits: Vec<(usize, usize)>,
     aggregates: Vec<((usize, usize), Expr)>,
+    /// The leaves that read a member of a JSON column, and the select items that are such a read
+    /// ([`Plan::members`], [`Plan::member_items`]), each column a place in `sources`.
+    members: Vec<((usize, usize), Member)>,
+    member_items: Vec<(usize, Member, bool)>,
+    /// Per query, the probe of the columns its member reads read: bare columns over tables alone,
+    /// whose prepare names each column's own table and name, which the column's CHECK is found by
+    /// ([`crate::mysql`]'s `documents`). These are planned apart from the probes of values, whose
+    /// items they change nothing of, and asked after them ([`Builder::sources_kept`]).
+    sources: Vec<Draft>,
     /// How the function that writes the value now walked reads a truth value.
     reads: Reads,
     /// Whether every group the statement's own aggregates read holds a row
@@ -546,6 +613,11 @@ struct Builder<'a> {
     /// Of those, the ones that surely aggregate: a call outside every window's, which a window
     /// call's arguments read the one row of too ([`Builder::nulled_over_no_rows`]).
     aggregated: HashSet<usize>,
+    /// The context ids of the queries inside the statement whose row a subquery the walk stands in
+    /// reads where it is NULL over no rows ([`Builder::nulled_over_no_rows`]): a value that may read a
+    /// column of one ([`Builder::reads_rows_there`]) may be NULL there, whatever its probe says, even
+    /// where the subquery itself returns a row.
+    nulled_rows: Vec<usize>,
     /// What reads the value now walked.
     position: Position,
     /// Whether each select item has probes of its own ([`plan_apart`]), and the place of the one now
@@ -639,7 +711,7 @@ struct Wrap {
 /// entries name a draft's values.
 struct Mark {
     items: Vec<(usize, bool)>,
-    leaves: [usize; 4],
+    leaves: [usize; 5],
 }
 
 impl Builder<'_> {
@@ -672,9 +744,84 @@ impl Builder<'_> {
             }
             FunctionArguments::Subquery(_) => whole = false,
         }
-        // The FROM's tables: the name that qualifies each one's columns, and where its columns
-        // are known.
-        let mut items: Vec<(String, Source)> = Vec::new();
+        let tables = self.tables(from);
+        reads.iter().fold(false, |own, read| matches!(self.holds(read, &tables), Holds::Yes { .. }) || own) || (whole && reads.is_empty())
+    }
+
+    /// Whether each column an expression reads where the walk stands is certainly one of a row that is
+    /// there: of the innermost query around it that has the column, no row of which is one over no
+    /// rows ([`Builder::nulled_rows`]), nor computed of what such a query reads ([`FromTable::computed`]).
+    fn reads_rows_there(&mut self, e: &Expr) -> bool {
+        let levels: Vec<(bool, Vec<FromTable>)> = self.stack.iter().rev().map(|level| (self.nulled_rows.contains(&level.ctx), self.tables(&level.from))).collect();
+        let there = crate::mysql::reads_only(e, &mut |column| {
+            let column: Vec<String> = column.iter().map(|part| part.value.clone()).collect();
+            for (nulled, tables) in &levels {
+                match self.holds(&column, tables) {
+                    Holds::Yes { computed } => return !computed && !nulled,
+                    Holds::Maybe if *nulled || tables.iter().any(|t| t.computed) => return false,
+                    Holds::Maybe | Holds::No => {}
+                }
+            }
+            false
+        });
+        if !there {
+            // What a derived table reads is certain once the catalog gives its tables' columns.
+            let factors = self.stack.iter().flat_map(|level| &level.from).flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)));
+            let derived = factors.filter_map(|factor| match factor {
+                TableFactor::Derived { subquery, .. } => crate::mysql::table_names(&subquery.body.as_select()?.from),
+                _ => None,
+            });
+            let unknown: Vec<String> = derived.flatten().filter(|t| !self.columns.contains_key(t)).collect();
+            self.wanted.extend(unknown);
+        }
+        there
+    }
+
+    /// Whether one of the tables of a FROM has a column, given as its parts. A bare name a join may
+    /// take from either side (`USING`), so any of the tables may compute it.
+    fn holds(&mut self, column: &[String], tables: &[FromTable]) -> Holds {
+        match column {
+            [name] => {
+                let name = name.to_ascii_lowercase();
+                let (mut own, mut known) = (false, true);
+                for table in tables {
+                    match &table.source {
+                        Source::Catalog(table) => match self.columns.get(table) {
+                            Some(columns) => {
+                                own |= columns.contains(&name);
+                                known &= !columns.is_empty();
+                            }
+                            None => {
+                                self.wanted.push(table.clone());
+                                known = false;
+                            }
+                        },
+                        Source::Columns(columns) => {
+                            own |= columns.contains(&name);
+                            known = false;
+                        }
+                        Source::Unknown => known = false,
+                    }
+                }
+                match (own, known) {
+                    (true, _) => Holds::Yes { computed: tables.iter().any(|t| t.computed) },
+                    (false, true) => Holds::No,
+                    (false, false) => Holds::Maybe,
+                }
+            }
+            [qualifier, _] => match tables.iter().find(|t| t.qualifier == *qualifier) {
+                Some(table) => Holds::Yes { computed: table.computed },
+                // A server that folds names reads one spelled in another case.
+                None if tables.iter().any(|t| t.qualifier.eq_ignore_ascii_case(qualifier)) => Holds::Maybe,
+                None => Holds::No,
+            },
+            _ => Holds::Maybe,
+        }
+    }
+
+    /// The tables of a FROM where the walk stands, those of its joins too.
+    fn tables(&self, from: &[TableWithJoins]) -> Vec<FromTable> {
+        let mut items: Vec<FromTable> = Vec::new();
         let mut factors: Vec<&TableFactor> = from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).collect();
         while let Some(factor) = factors.pop() {
             match factor {
@@ -685,6 +832,9 @@ impl Builder<'_> {
                         _ => (None, None),
                     };
                     let listed = alias.as_ref().is_some_and(|a| !a.columns.is_empty());
+                    // The statement's own WITH queries have no query around them.
+                    let outermost = self.stack[0].with.as_ref().map_or(0, |w| w.cte_tables.len());
+                    let mut computed = listed;
                     let source = match (&table, &database) {
                         (Some(_), _) if listed => Source::Unknown,
                         // A table of a database the statement names, which no WITH query hides.
@@ -693,19 +843,29 @@ impl Builder<'_> {
                         // the reference names it is surely the one read: a name in another case
                         // may be a table where table names are compared as written.
                         (Some(t), None) => match crate::mysql_names::with_query(self.ctes.iter().map(|c| c.name.as_str()), t) {
-                            crate::mysql_names::Reads::With(at) if !self.rebound.has(t) => Source::Columns(self.ctes[at].columns.clone()),
-                            crate::mysql_names::Reads::With(_) | crate::mysql_names::Reads::Unknown => Source::Unknown,
+                            crate::mysql_names::Reads::With(at) if !self.rebound.has(t) => {
+                                computed = at >= outermost;
+                                Source::Columns(self.ctes[at].columns.clone())
+                            }
+                            crate::mysql_names::Reads::With(_) | crate::mysql_names::Reads::Unknown => {
+                                computed = true;
+                                Source::Unknown
+                            }
                             crate::mysql_names::Reads::Table => Source::Catalog(t.clone()),
                         },
                         (None, _) => Source::Unknown,
                     };
                     if let Some(qualifier) = alias.as_ref().map(|a| a.name.value.clone()).or(table) {
-                        items.push((qualifier, source));
+                        items.push(FromTable { qualifier, source, computed });
                     }
                 }
                 // A derived table's columns are the ones its select list names.
-                TableFactor::Derived { subquery, alias: Some(alias), .. } => items.push((alias.name.value.clone(), Source::Columns(output_columns(subquery, &alias.columns)))),
-                TableFactor::JsonTable { alias: Some(alias), .. } => items.push((alias.name.value.clone(), Source::Unknown)),
+                TableFactor::Derived { subquery, alias: Some(alias), .. } => {
+                    let source = Source::Columns(output_columns(subquery, &alias.columns));
+                    items.push(FromTable { qualifier: alias.name.value.clone(), source, computed: !crate::mysql::uncorrelated(subquery, self.columns) });
+                }
+                // Over a NULL document `json_table` has no rows, so each it has is of one that is there.
+                TableFactor::JsonTable { alias: Some(alias), .. } => items.push(FromTable { qualifier: alias.name.value.clone(), source: Source::Unknown, computed: false }),
                 TableFactor::NestedJoin { table_with_joins, alias: None } => {
                     factors.push(&table_with_joins.relation);
                     factors.extend(table_with_joins.joins.iter().map(|j| &j.relation));
@@ -713,27 +873,7 @@ impl Builder<'_> {
                 _ => {}
             }
         }
-        let mut own = false;
-        for read in &reads {
-            match read.as_slice() {
-                [column] => {
-                    let column = column.to_ascii_lowercase();
-                    for (_, source) in &items {
-                        match source {
-                            Source::Catalog(table) => match self.columns.get(table) {
-                                Some(columns) => own |= columns.contains(&column),
-                                None => self.wanted.push(table.clone()),
-                            },
-                            Source::Columns(columns) => own |= columns.contains(&column),
-                            Source::Unknown => {}
-                        }
-                    }
-                }
-                [qualifier, _] => own |= items.iter().any(|(name, _)| name == qualifier),
-                _ => {}
-            }
-        }
-        own || (whole && reads.is_empty())
+        items
     }
 
     /// Whether a value where the walk stands may be NULL in a super-aggregate row: a query in scope
@@ -924,6 +1064,9 @@ impl Builder<'_> {
                 let SetExpr::Select(select) = q.body.as_ref() else { return Shape::Unknown };
                 let Some(inner) = single_projection(q) else { return Shape::Unknown };
                 let around = self.stack[self.stack.len() - 1].ctx;
+                // The statement's own row is read whole, with the catalog's columns (`rowless` in
+                // `crate::mysql`).
+                let nulled = around != 0 && self.nulled_over_no_rows(around) && crate::mysql::reads_row(e, self.columns);
                 let group = self.subquery_group(q, select);
                 let outer_ctes = self.ctes.len();
                 self.ctes.extend(with_names(q));
@@ -944,7 +1087,11 @@ impl Builder<'_> {
                 // The subquery's select list is outside its own aggregates, wherever it stands.
                 let in_aggregate = std::mem::take(&mut self.in_aggregate);
                 let in_window = std::mem::take(&mut self.in_window);
+                self.nulled_rows.extend(nulled.then_some(around));
                 let shape = self.walk_as(inner, Reads::Result);
+                if nulled {
+                    self.nulled_rows.pop();
+                }
                 self.in_aggregate = in_aggregate;
                 self.in_window = in_window;
                 self.rolled -= rolls_up;
@@ -965,11 +1112,10 @@ impl Builder<'_> {
                         other => force_nullable(other),
                     }
                 };
-                // Over no rows, a query that aggregates with no GROUP BY hands back NULL for a
-                // subquery of its one row that reads that row, whatever the subquery returns. The
-                // statement's own such columns are read whole, with the catalog's columns
-                // (`rowless` in `crate::mysql`); a query inside it is read here.
-                if around != 0 && self.nulled_over_no_rows(around) && crate::mysql::reads_row(e, self.columns) {
+                // Over no rows, a query that aggregates with no GROUP BY hands back a row of NULLs, which
+                // a subquery that reads that row may answer with NULL, and in which a value it reads of
+                // that row is NULL ([`Builder::nulled_rows`]).
+                if nulled {
                     match shape {
                         Shape::Column { .. } => Shape::Nullable(Box::new(shape)),
                         other => force_nullable(other),
@@ -1116,7 +1262,7 @@ impl Builder<'_> {
     fn mark(&self) -> Mark {
         Mark {
             items: self.drafts.iter().map(|d| (d.items.len(), d.shared)).collect(),
-            leaves: [self.booleans.len(), self.either.len(), self.digits.len(), self.aggregates.len()],
+            leaves: [self.booleans.len(), self.either.len(), self.digits.len(), self.aggregates.len(), self.members.len()],
         }
     }
 
@@ -1128,11 +1274,12 @@ impl Builder<'_> {
             draft.items.truncate(items);
             draft.shared = shared;
         }
-        let [booleans, either, digits, aggregates] = mark.leaves;
+        let [booleans, either, digits, aggregates, members] = mark.leaves;
         self.booleans.truncate(booleans);
         self.either.truncate(either);
         self.digits.truncate(digits);
         self.aggregates.truncate(aggregates);
+        self.members.truncate(members);
     }
 
     /// What `walk` finds, or `None` with nothing it drafted left in the plan.
@@ -1226,6 +1373,9 @@ impl Builder<'_> {
             None => self.reads_grouped_rows() && crate::mysql::calls_aggregate(e),
         };
         let Some((probe, index)) = self.item(e.clone(), grouped) else { return Shape::Unknown };
+        if let Some(read) = member(e).and_then(|read| self.read(read)) {
+            self.members.push(((probe, index), read));
+        }
         // A query that groups WITH ROLLUP reads each of its keys, where its grouped rows are read
         // (a subquery it folds in among them), through a function of its own, which a document
         // writes as 1 or 0 whatever the key is. One that calls an aggregate or a window function
@@ -1251,7 +1401,7 @@ impl Builder<'_> {
         // super-aggregate rows null nothing of and which exist wherever it is read. A query around
         // it that rolls up nulls its columns all the same.
         let rolled = self.rolled > usize::from(own) || (own && self.reads_grouped_rows());
-        let nulled = rolled || (self.nulled_over_no_rows(ctx) && crate::mysql::reads_row(e, self.columns)) || self.copied_over_no_rows(e);
+        let nulled = rolled || (crate::mysql::reads_row(e, self.columns) && (self.nulled_over_no_rows(ctx) || (!self.nulled_rows.is_empty() && !self.reads_rows_there(e)))) || self.copied_over_no_rows(e);
         if nulled {
             return Shape::Nullable(Box::new(Shape::Column { probe, index }));
         }
@@ -1293,6 +1443,81 @@ impl Builder<'_> {
     }
 
     fn draft(&mut self) -> Option<usize> {
+        let draft = self.drafted()?;
+        self.drafts.push(draft);
+        Some(self.drafts.len() - 1)
+    }
+
+    /// A member read ([`member`]) where the walk stands, its column an item of the probe of its
+    /// query's member reads' columns ([`Builder::sources`]). `None` where no such probe reads the
+    /// column's origin: a WITH it starts with may stand in for a table, and so may a derived table.
+    fn read(&mut self, (column, keys, text): (&Expr, Vec<String>, bool)) -> Option<Member> {
+        let ctx = self.stack[self.stack.len() - 1].ctx;
+        let at = match self.sources.iter().position(|d| d.ctx == ctx) {
+            Some(at) => at,
+            None => {
+                let draft = self.drafted().filter(|d| d.with.is_empty() && crate::mysql::table_names(&d.from).is_some())?;
+                // The wider form names the tables of every query around it, read as they are.
+                let wider = draft.wider.filter(|w| draft.wrap.is_none() && crate::mysql::table_names(w).is_some());
+                self.sources.push(Draft { wider, wrap: None, items: Vec::new(), ..draft });
+                self.sources.len() - 1
+            }
+        };
+        let items = &mut self.sources[at].items;
+        let index = match items.iter().position(|i| i == column) {
+            Some(index) => index,
+            None => {
+                items.push(column.clone());
+                items.len() - 1
+            }
+        };
+        Some(Member { column: (at, index), keys, text })
+    }
+
+    /// The probes of member reads' columns ([`Builder::sources`]) that a read the statement keeps
+    /// names, after the probes of values, with only the columns such a read names: a read whose leaf
+    /// no shape of `columns` reaches is dropped (a subquery that may find no row drops what it holds).
+    /// The probes of values are as they would be with no member read at all.
+    fn sources_kept(&mut self, columns: &[(usize, Shape)]) -> Vec<(Draft, Vec<String>)> {
+        let mut reached = HashSet::new();
+        columns.iter().for_each(|(_, shape)| leaves(shape, &mut reached));
+        self.members.retain(|(leaf, _)| reached.contains(leaf));
+        // Each probe a kept read names, with the columns it names there, in order.
+        let mut named: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (probe, index) in self.members.iter().map(|(_, m)| m.column).chain(self.member_items.iter().map(|(_, m, _)| m.column)) {
+            match named.iter_mut().find(|(p, _)| *p == probe) {
+                Some((_, indexes)) if !indexes.contains(&index) => indexes.push(index),
+                Some(_) => {}
+                None => named.push((probe, vec![index])),
+            }
+        }
+        named.sort_unstable();
+        named.iter_mut().for_each(|(_, indexes)| indexes.sort_unstable());
+        let first = self.drafts.len();
+        let renumbered = |(probe, index): (usize, usize)| {
+            let at = named.iter().position(|(p, _)| *p == probe)?;
+            Some((first + at, named[at].1.iter().position(|i| *i == index)?))
+        };
+        self.members.retain_mut(|(_, m)| renumbered(m.column).map(|column| m.column = column).is_some());
+        self.member_items.retain_mut(|(_, m, _)| renumbered(m.column).map(|column| m.column = column).is_some());
+        let mut sources: Vec<Option<Draft>> = std::mem::take(&mut self.sources).into_iter().map(Some).collect();
+        named
+            .iter()
+            .filter_map(|(probe, indexes)| {
+                let draft = sources[*probe].take()?;
+                let items: Vec<Expr> = indexes.iter().map(|&i| draft.items[i].clone()).collect();
+                let from: Vec<TableWithJoins> = draft.from.iter().chain(draft.wider.iter().flatten()).cloned().collect();
+                let mut tables: Vec<String> = items.iter().flat_map(|column| tables_read(column, &from)).collect();
+                tables.sort();
+                tables.dedup();
+                Some((Draft { items, ..draft }, tables))
+            })
+            .collect()
+    }
+
+    /// A probe for where the walk stands, with no items yet; `None` where none reads it as the
+    /// statement does.
+    fn drafted(&self) -> Option<Draft> {
         let depth = self.stack.len() - 1;
         let Level { ctx, from, windows, .. } = self.stack[depth].clone();
         // Without a WITH a query reads, the probe would fail to prepare, or read a table where
@@ -1338,8 +1563,53 @@ impl Builder<'_> {
         };
         let wider = wider.filter(|w| w.len() != from.len());
         let wrap = wrap.filter(|_| wider.is_some());
-        self.drafts.push(Draft { ctx, with, from, windows, wider, wrap, grouped: false, windowed: false, in_tuple: self.in_tuple, in_choice: self.in_choice, place: self.place, shared: false, items: Vec::new() });
-        Some(self.drafts.len() - 1)
+        Some(Draft { ctx, with, from, windows, wider, wrap, grouped: false, windowed: false, in_tuple: self.in_tuple, in_choice: self.in_choice, place: self.place, shared: false, items: Vec::new() })
+    }
+}
+
+/// The tables of a FROM of tables alone a column may be read from, whose CHECKs say whether to ask
+/// for it ([`Plan::sources`]): the one its qualifier names, by its alias or else its name, or every
+/// one where the qualifier names none of them or there is none. Which it is, the column's prepare
+/// says.
+fn tables_read(column: &Expr, from: &[TableWithJoins]) -> Vec<String> {
+    let tables: Vec<(String, String)> = from
+        .iter()
+        .flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)))
+        .filter_map(|factor| match factor {
+            TableFactor::Table { name, alias, .. } => {
+                let table = name.0.last()?.as_ident()?.value.clone();
+                Some((alias.as_ref().map_or_else(|| table.clone(), |a| a.name.value.clone()), table))
+            }
+            _ => None,
+        })
+        .collect();
+    let qualifier = match column {
+        Expr::CompoundIdentifier(parts) if parts.len() >= 2 => Some(&parts[parts.len() - 2].value),
+        _ => None,
+    };
+    let named: Vec<String> = tables.iter().filter(|(by, _)| qualifier.is_some_and(|q| q.eq_ignore_ascii_case(by))).map(|(_, table)| table.clone()).collect();
+    if named.is_empty() { tables.into_iter().map(|(_, table)| table).collect() } else { named }
+}
+
+/// The leaves a shape reads its values from, into `out`.
+fn leaves(shape: &Shape, out: &mut HashSet<(usize, usize)>) {
+    match shape {
+        Shape::Object { fields, .. } => fields.iter().for_each(|(_, s)| leaves(s, out)),
+        Shape::Array { items, .. } => leaves(items, out),
+        Shape::Tuple { items, .. } | Shape::Choice { arms: items, .. } => items.iter().for_each(|s| leaves(s, out)),
+        Shape::Column { probe, index } => {
+            out.insert((*probe, *index));
+        }
+        Shape::Record { values, .. } => leaves(values, out),
+        Shape::RowOrValue { value, .. } => leaves(value, out),
+        Shape::Merge { left, right } => {
+            leaves(left, out);
+            leaves(right, out);
+        }
+        Shape::Without { object, .. } => leaves(object, out),
+        Shape::Nullable(inner) => leaves(inner, out),
+        Shape::Guarded { shape, .. } => leaves(shape, out),
+        Shape::Row { .. } | Shape::Param(_) | Shape::Unknown => {}
     }
 }
 
@@ -1488,6 +1758,47 @@ fn single_projection(q: &Query) -> Option<&Expr> {
         [SelectItem::UnnamedExpr(e)] | [SelectItem::ExprWithAlias { expr: e, .. }] => Some(e),
         _ => None,
     }
+}
+
+/// A read of a member of a JSON column at a path of keys: `doc->'$.a.b'` and `json_extract(doc,
+/// '$.a.b')`, which find the value there, and `doc->>'$.a'`, `json_unquote(json_extract(doc, '$.a'))`
+/// and `json_unquote(doc->'$.a')`, which unquote it. The column, as written; the keys; and whether
+/// the read unquotes. Only a path of names written as identifiers is read: an index or a range may
+/// read a value MySQL first wraps in an array, a wildcard or a second path gathers values into one,
+/// and a quoted name may hold an escape.
+pub(crate) fn member(e: &Expr) -> Option<(&Expr, Vec<String>, bool)> {
+    fn bare(mut e: &Expr) -> &Expr {
+        while let Expr::Nested(inner) = e {
+            e = inner;
+        }
+        e
+    }
+    fn found(e: &Expr) -> Option<(&Expr, &Expr)> {
+        match bare(e) {
+            Expr::BinaryOp { left, op: ast::BinaryOperator::Arrow, right } => Some((left, right)),
+            Expr::Function(f) if f.over.is_none() && name(f) == "json_extract" => match args(f)?.as_slice() {
+                [column, path] => Some((*column, *path)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    let (column, path, text) = match bare(e) {
+        Expr::BinaryOp { left, op: ast::BinaryOperator::LongArrow, right } => (left.as_ref(), right.as_ref(), true),
+        Expr::Function(f) if f.over.is_none() && name(f) == "json_unquote" => match args(f)?.as_slice() {
+            [inner] => found(*inner).map(|(column, path)| (column, path, true))?,
+            _ => return None,
+        },
+        e => found(e).map(|(column, path)| (column, path, false))?,
+    };
+    let column = bare(column);
+    if !matches!(column, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+        return None;
+    }
+    let path = string_const(path)?;
+    let keys: Vec<String> = path.strip_prefix("$.")?.split('.').map(str::to_string).collect();
+    let plain = |key: &String| key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$') && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    keys.iter().all(plain).then_some((column, keys, text))
 }
 
 fn string_const(e: &Expr) -> Option<String> {
@@ -2252,6 +2563,17 @@ mod tests {
         let sql = "select coalesce((select json_object('t', p.id = 1) from posts p limit 1), json_object('a', 1), (select json_object('n', count(title)) from posts)) as o from users u";
         let p = plan(&query(sql), &Columns::new());
         assert_eq!((p.booleans.len(), p.probes.len()), (1, 2));
+        // Nor does a member read ([`member`]), whose column no probe asks for then: the value that takes
+        // the undone one's place in the probe is not that member.
+        let undone = "select json_object('o', case when u.n > 0 then json_object('t', u.doc->>'$.kind') else if(u.n < 0, json_object('x', 1), '{}') end, 'p', u.name) as o from users u";
+        let tail = "select json_object('o', coalesce(json_object('a', 1), json_object('t', u.doc->>'$.kind')), 'p', u.name) as o from users u";
+        for sql in [undone, tail] {
+            let p = plan(&query(sql), &Columns::new());
+            assert_eq!((p.members.len(), p.sources.len(), p.probes.len()), (0, 0, 1), "{sql}: {p:?}");
+        }
+        // One a kept choice reads is a member like any other.
+        let kept = plan(&query("select case when u.n > 0 then json_object('t', u.doc->>'$.kind') else json_object('x', u.doc->'$.plan') end as o from users u"), &Columns::new());
+        assert_eq!(kept.members.iter().map(|(leaf, m)| (*leaf, m.keys.join("/"), m.text)).collect::<Vec<_>>(), [((0, 0), "kind".into(), true), ((0, 1), "plan".into(), false)]);
     }
 
     #[test]
@@ -2464,6 +2786,172 @@ mod tests {
             probes("select (select json_arrayagg(json_object('id', c.id, 'name', u.name)) from comments c join users u on u.id = c.user_id where c.post_id = p.id) as j from posts p")[0].1.as_deref(),
             Some("SELECT c.id, u.name FROM posts p, comments c JOIN users u ON u.id = c.user_id")
         );
+    }
+
+    #[test]
+    fn a_member_read_is_a_column_a_path_of_names_and_whether_it_unquotes() {
+        let read = |sql: &str, options: syntax::mysql::Options| {
+            let e = syntax::mysql::parse_expr(sql, options, syntax::mysql::Bounds { depth: 200, chain: 2_000 }).unwrap();
+            member(&e).map(|(column, keys, text)| (column.to_string(), keys.join("/"), text))
+        };
+        let plain = syntax::mysql::Options::default();
+        let read_as = |sql: &str| read(sql, plain);
+        assert_eq!(read_as("doc->'$.kind'"), Some(("doc".into(), "kind".into(), false)));
+        assert_eq!(read_as("a.doc->>'$.customer.plan'"), Some(("a.doc".into(), "customer/plan".into(), true)));
+        assert_eq!(read_as("JSON_EXTRACT((a.doc), '$._x$1')"), Some(("a.doc".into(), "_x$1".into(), false)));
+        assert_eq!(read_as("json_unquote(json_extract(doc, \"$.kind\"))"), Some(("doc".into(), "kind".into(), true)));
+        assert_eq!(read_as("json_unquote((doc->'$.kind'))"), Some(("doc".into(), "kind".into(), true)));
+        for other in [
+            // An index or a range may read a value MySQL wraps in an array first.
+            "doc->'$.tags[0]'",
+            "doc->'$[0]'",
+            "doc->'$.tags[last]'",
+            // A wildcard, or a second path, gathers values into an array.
+            "doc->'$.*'",
+            "doc->'$**.kind'",
+            "json_extract(doc, '$.kind', '$.id')",
+            // A quoted name may hold an escape; a name is no number; the document itself is no member.
+            "doc->'$.\"kind\"'",
+            "doc->'$.1st'",
+            "doc->'$'",
+            "doc->'$.kind '",
+            "doc->'$..kind'",
+            // A read unquoted twice, of anything but a column, or at a path the statement computes.
+            "json_unquote(doc->>'$.kind')",
+            "json_unquote(json_unquote(json_extract(doc, '$.kind')))",
+            "json_extract(json_object('kind', 1), '$.kind')",
+            "json_extract(cast(doc as json), '$.kind')",
+            "json_extract(doc, concat('$.', 'kind'))",
+            "json_extract(doc, ?)",
+            "json_value(doc, '$.kind')",
+        ] {
+            assert_eq!(read_as(other), None, "{other}");
+        }
+        // Under ANSI_QUOTES a double-quoted path is a column's name.
+        let ansi = syntax::mysql::Options { ansi_quotes: true, ..plain };
+        assert_eq!(read("json_extract(doc, \"$.kind\")", ansi), None);
+        assert_eq!(read("json_extract(doc, '$.kind')", ansi), Some(("doc".into(), "kind".into(), false)));
+    }
+
+    #[test]
+    fn a_member_reads_column_is_asked_for_after_the_probes_of_values() {
+        let q = query("select json_object('k', a.doc->'$.kind', 'n', a.id + 1, 'p', json_unquote(json_extract(a.doc, '$.customer.plan'))) as v, a.doc->>'$.kind' as kind, a.doc->'$.kind' as again from aa a");
+        let plan = plan(&q, &Columns::new());
+        let texts: Vec<&str> = plan.probes.iter().map(|p| p.sql.as_str()).collect();
+        assert_eq!(texts, [&*format!("SELECT {}, a.id + 1, {} FROM aa a", q_item(&q, 0, 1), q_item(&q, 0, 5)), "SELECT a.doc FROM aa a"]);
+        let read = |keys: &[&str], text| Member { column: (1, 0), keys: keys.iter().map(|k| k.to_string()).collect(), text };
+        assert_eq!(plan.members, vec![((0, 0), read(&["kind"], false)), ((0, 2), read(&["customer", "plan"], true))]);
+        assert_eq!(plan.member_items, vec![(1, read(&["kind"], true), false), (2, read(&["kind"], false), false)]);
+        assert_eq!(plan.sources, vec![vec!["aa".to_string()]]);
+        assert!(plan.shared.is_empty());
+    }
+
+    /// The `at`th argument of the constructor of select item `item`.
+    fn q_item(q: &Query, item: usize, at: usize) -> Expr {
+        let SetExpr::Select(select) = q.body.as_ref() else { panic!() };
+        let SelectItem::ExprWithAlias { expr: Expr::Function(f), .. } = &select.projection[item] else { panic!() };
+        args(f).unwrap()[at].clone()
+    }
+
+    #[test]
+    fn member_reads_change_nothing_that_is_asked_of_values() {
+        // The same statements with each member's path made one no read is: every probe of values,
+        // shape and mark is as it was, and the reads' columns come after.
+        for sql in [
+            "select json_object('k', a.doc->'$.kind', 'b', a.id = 1, 'n', count(*)) as v, json_arrayagg(a.doc->'$.customer') as c from aa a group by a.id",
+            "select json_object('k', a.doc->>'$.kind', 'm', b.doc->'$.kind') as v, json_array(a.doc->'$.kind', b.id) as t from aa a left join bb b on b.id = a.id",
+            "select (select json_object('k', b.doc->'$.kind', 'o', a.doc->'$.kind') from bb b where b.id = a.id limit 1) as v from aa a group by a.id with rollup",
+            "select coalesce(json_arrayagg(json_object('k', a.doc->'$.kind')), json_array()) as v, json_object('w', json_arrayagg(a.doc->'$.kind') over ()) as w from aa a",
+        ] {
+            let with = plan(&query(sql), &Columns::new());
+            let without = plan(&query(&sql.replace("'$.kind'", "'$.kind[0]'").replace("'$.customer'", "'$.customer[0]'")), &Columns::new());
+            let values = with.probes.len() - with.sources.len();
+            let texts = |p: &[Probe]| p.iter().map(|p| (p.sql.replace("[0]", ""), p.wider.as_ref().map(|w| w.replace("[0]", "")))).collect::<Vec<_>>();
+            assert_eq!(texts(&with.probes[..values]), texts(&without.probes), "{sql}");
+            assert!(!with.sources.is_empty() && without.sources.is_empty(), "{sql}");
+            assert_eq!((&with.columns, &with.shared, &with.booleans, &with.either, &with.aggregates), (&without.columns, &without.shared, &without.booleans, &without.either, &without.aggregates), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_member_read_whose_value_no_shape_reaches_asks_for_nothing() {
+        // A plain value of a subquery that may find no row is no shape, nor is a read under a WITH
+        // or over a derived table, whose prepare names no column's own table.
+        for sql in [
+            "select json_object('k', (select b.doc->'$.kind' from bb b where b.id = a.id)) as v from aa a",
+            "with x as (select 1 as k) select json_object('k', a.doc->'$.kind') as v, a.doc->'$.kind' as k from aa a, x",
+            "select json_object('k', a.doc->'$.kind') as v from (select * from aa) a",
+        ] {
+            let plan = plan(&query(sql), &Columns::new());
+            assert!(plan.members.is_empty() && plan.member_items.is_empty() && plan.sources.is_empty(), "{sql}: {plan:?}");
+        }
+    }
+
+    #[test]
+    fn a_member_item_under_a_rollup_or_beside_an_aggregate_over_no_rows_may_be_null() {
+        let nulled = |sql: &str| plan(&query(sql), &Columns::new()).member_items.iter().map(|(_, _, nulled)| *nulled).collect::<Vec<_>>();
+        assert_eq!(nulled("select a.doc->'$.kind' as k from aa a group by a.id"), [false]);
+        assert_eq!(nulled("select a.doc->'$.kind' as k from aa a group by a.id with rollup"), [true]);
+        assert_eq!(nulled("select a.doc->'$.kind' as k, count(*) as n from aa a"), [true]);
+    }
+
+    #[test]
+    fn a_member_read_of_a_query_around_its_own_is_asked_for_over_that_querys_tables() {
+        let q = query("select json_object('k', (select json_object('o', a.doc->'$.kind', 'i', b.id) from bb b where b.id = a.id limit 1)) as v from aa a");
+        let plan = plan(&q, &Columns::new());
+        let source = &plan.probes[plan.probes.len() - 1];
+        assert_eq!((source.sql.as_str(), source.wider.as_deref()), ("SELECT a.doc FROM bb b", Some("SELECT a.doc FROM aa a, bb b")));
+        assert_eq!(plan.sources, vec![vec!["aa".to_string()]]);
+    }
+
+    #[test]
+    fn a_member_reads_column_is_asked_for_by_the_checks_of_the_table_its_qualifier_names() {
+        let sources = |sql: &str| plan(&query(sql), &Columns::new()).sources;
+        let names = |names: &[&str]| vec![names.iter().map(|n| n.to_string()).collect::<Vec<_>>()];
+        assert_eq!(sources("select json_object('k', a.doc->>'$.kind') as v from bb b join aa a on a.id = b.aa_id"), names(&["aa"]));
+        assert_eq!(sources("select json_object('k', bb.doc->>'$.kind') as v from bb join aa on aa.id = bb.aa_id"), names(&["bb"]));
+        assert_eq!(sources("select json_object('k', doc->>'$.kind') as v from bb b join aa a on a.id = b.aa_id"), names(&["aa", "bb"]));
+        assert_eq!(sources("select json_object('k', x.doc->>'$.kind', 'j', b.doc->'$.kind') as v from bb b join aa a on a.id = b.aa_id"), names(&["aa", "bb"]));
+    }
+
+    #[test]
+    fn a_value_a_subquery_reads_of_a_row_that_is_null_over_no_rows_may_be_null() {
+        // The middle query returns its one row over no rows, of NULLs, and the innermost, which has
+        // no FROM, a row that reads them: its values may be NULL, a member read's and a column's.
+        let fields = |sql: &str| {
+            let plan = plan(&query(sql), &Columns::new());
+            let Some((_, Shape::Object { fields, .. })) = plan.columns.first() else { panic!("{sql}: {plan:?}") };
+            let Some((_, Shape::Object { fields, .. })) = fields.first() else { panic!("{sql}: {fields:?}") };
+            let Some((_, Shape::Object { fields, .. })) = fields.first() else { panic!("{sql}: {fields:?}") };
+            fields.iter().map(|(_, shape)| matches!(shape, Shape::Nullable(_))).collect::<Vec<_>>()
+        };
+        let inner = "(select json_object('y', (select json_object('k', t1.doc->'$.kind', 'i', t1.id, 'c', 1)), 'n', count(*)) from t t1{})";
+        assert_eq!(fields(&format!("select json_object('o', {}) as v from nodoc", inner.replace("{}", ""))), [true, true, false]);
+        // A value of the innermost query's own FROM is read from rows that are there.
+        assert_eq!(fields("select json_object('o', (select json_object('y', (select json_object('k', t1.doc->'$.kind', 'p', p.id) from posts p limit 1), 'n', count(*)) from t t1)) as v from nodoc"), [true, false]);
+        // So is one of a table its FROM joins, of a derived table that reads no query around it, and of a
+        // WITH query of the statement's; what a derived table or a WITH query computes of the row may
+        // be NULL, and a name a WITH query hides a table by is not the table's.
+        let columns = Columns::from([("posts".to_string(), ["id", "title"].map(String::from).into()), ("labels".to_string(), ["id", "label"].map(String::from).into())]);
+        let latest = |with: &str, values: &str, from: &str| {
+            let sql = format!("{with} select json_object('o', (select json_object('y', (select json_object({values}) from {from} limit 1), 'n', count(*)) from t t1)) as v from nodoc");
+            let plan = plan(&query(&sql), &columns);
+            let Some((_, Shape::Object { fields, .. })) = plan.columns.first() else { panic!("{sql}: {plan:?}") };
+            let Some((_, Shape::Object { fields, .. })) = fields.first() else { panic!("{sql}: {fields:?}") };
+            let Some((_, Shape::Object { fields, .. })) = fields.first() else { panic!("{sql}: {fields:?}") };
+            fields.iter().map(|(_, shape)| matches!(shape, Shape::Nullable(_))).collect::<Vec<_>>()
+        };
+        assert_eq!(latest("", "'a', p.id, 'b', label, 'c', p.title like 't%', 'd', t1.id, 'e', other", "posts p join labels l on l.id = p.id"), [false, false, false, true, true]);
+        assert_eq!(latest("", "'a', d.id, 'b', title", "(select id, title from posts) d"), [false, false]);
+        assert_eq!(latest("", "'a', d.id, 'b', p.id, 'c', title", "posts p, lateral (select t1.id as id) d"), [true, false, true]);
+        // A row further out that is there is no such row, though a name either may hold may be of it.
+        assert_eq!(latest("", "'a', nodoc.id, 'b', t1.id, 'c', label", "posts p"), [false, true, true]);
+        assert_eq!(latest("with posts as (select 1 as one)", "'a', title, 'b', one, 'c', posts.one", "posts"), [true, false, false]);
+        // A subquery of the statement's own such row is read with the statement's columns (`rowless` in `crate::mysql`).
+        let top = plan(&query("select (select json_object('k', x.doc->'$.kind') from t t1 limit 1) as o, count(*) as n from nodoc x"), &Columns::new());
+        assert!(matches!(&top.columns[0].1, Shape::Object { fields, .. } if !matches!(fields[0].1, Shape::Nullable(_))), "{top:?}");
+        // Grouped, it returns no row over no rows.
+        assert_eq!(fields(&format!("select json_object('o', {}) as v from nodoc", inner.replace("{}", " group by t1.id"))), [false, false, false]);
     }
 
     #[test]

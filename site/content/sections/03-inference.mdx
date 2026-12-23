@@ -1362,6 +1362,76 @@ where id = :id::int
 
 </InferenceCard>
 
+A value read out of the column has its schema's type too:
+
+<InferenceCard>
+
+```sql schema dialect="postgres"
+create extension if not exists pg_jsonschema;
+
+create table orders (
+  id serial primary key,
+  details jsonb not null check (jsonb_matches_schema('{
+    "type": "object",
+    "properties": {
+      "status": { "enum": ["open", "shipped"] },
+      "customer": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "plan": { "enum": ["free", "pro"] }
+        },
+        "required": ["name", "plan"],
+        "additionalProperties": false
+      },
+      "note": { "type": "string" }
+    },
+    "required": ["status", "customer"]
+  }', details))
+);
+```
+
+```sql schema dialect="mysql"
+create table orders (
+  id int auto_increment primary key,
+  details json not null check (json_schema_valid('{
+    "type": "object",
+    "properties": {
+      "status": { "enum": ["open", "shipped"] },
+      "customer": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "plan": { "enum": ["free", "pro"] }
+        },
+        "required": ["name", "plan"],
+        "additionalProperties": false
+      },
+      "note": { "type": "string" }
+    },
+    "required": ["status", "customer"]
+  }', details))
+);
+```
+
+```sql file="inferred_order_details.sql" dialect="postgres"
+select id,
+  details ->> 'status' as status,
+  details -> 'customer' as customer,
+  details ->> 'note' as note
+from orders
+```
+
+```sql file="inferred_order_details.sql" dialect="mysql"
+select id,
+  details ->> '$.status' as status,
+  details -> '$.customer' as customer,
+  details ->> '$.note' as note
+from orders
+```
+
+</InferenceCard>
+
 ## JSON parameters [#typed-json]
 
 A JSON parameter declares its schema in its cast. Reylo infers the parameter's type from it:

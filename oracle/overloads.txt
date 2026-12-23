@@ -418,6 +418,8 @@ function json_build_object("any") returns json, not strict  # no value returned
 function json_build_object() returns json, not strict
 function json_each(json) returns setof record
 function json_each_text(json) returns setof record  # a row's value is NULL for a JSON null: its value column is read as nullable
+function json_extract_path(json, text[]) returns json  # NULL for a key or path the value does not hold: read as strict, and typed by the JSON Schema a CHECK holds its column to
+function json_extract_path_text(json, text[]) returns text  # NULL for a key or path the value does not hold, or a JSON null there: read as strict, and typed by the JSON Schema a CHECK holds its column to
 function json_object(text[]) returns json
 function json_object(text[], text[]) returns json
 function json_object_agg("any", "any") returns json, aggregate, not strict
@@ -436,6 +438,8 @@ function jsonb_build_object("any") returns jsonb, not strict  # no value returne
 function jsonb_build_object() returns jsonb, not strict
 function jsonb_each(jsonb) returns setof record
 function jsonb_each_text(jsonb) returns setof record  # a row's value is NULL for a JSON null: its value column is read as nullable
+function jsonb_extract_path(jsonb, text[]) returns jsonb  # NULL for a key or path the value does not hold: read as strict, and typed by the JSON Schema a CHECK holds its column to
+function jsonb_extract_path_text(jsonb, text[]) returns text  # NULL for a key or path the value does not hold, or a JSON null there: read as strict, and typed by the JSON Schema a CHECK holds its column to
 function jsonb_object_agg("any", "any") returns jsonb, aggregate, not strict
 function jsonb_object_agg_strict("any", "any") returns jsonb, aggregate, not strict
 function jsonb_object_agg_unique("any", "any") returns jsonb, aggregate, not strict

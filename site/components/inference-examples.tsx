@@ -42,6 +42,7 @@ const SHOWN = [
   'json',
   'json-unions',
   'json-schema',
+  'json-schema:2',
   // The longest queries last, so that clicking through in order meets the short ones first.
   'oneof',
   'bulk-inserts',
@@ -50,7 +51,7 @@ const SHOWN = [
 ];
 
 /** The examples the docs' card alone shows, beside those the homepage's and /typescript's share with it. */
-const DOCS_ONLY = new Set(['json-unions']);
+const DOCS_ONLY = new Set(['json-unions', 'json-schema:2']);
 
 /** A tab's own name and caption where the card is a later one in its section, whose heading and lede lean on the card before it. */
 const OWN: Record<string, { title?: string; lede?: string }> = {
@@ -58,6 +59,7 @@ const OWN: Record<string, { title?: string; lede?: string }> = {
   'aggregates:2': { title: 'Rollups' },
   'returning-inserts:2': { title: 'Upserts', lede: 'An upsert returns one row, whether it inserts the row or updates it.' },
   'returning-inserts:4': { title: 'Old and new' },
+  'json-schema:2': { title: 'JSON paths', lede: "A value read out of a JSON column is typed by the column's JSON Schema." },
 };
 
 export const EXAMPLES = SHOWN.map((id) => data.examples.find((e) => e.id === id))
@@ -398,6 +400,7 @@ const EXAMPLE_ALIASES: Record<string, string> = {
   'typed-json': 'typed-json:2',
   'column-types': 'left-joins',
   values: 'aggregates',
+  'json-paths': 'json-schema:2',
 };
 
 function findExampleIndex(examples: HomeExample[], query: string | null): number {

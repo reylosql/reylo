@@ -1,0 +1,1 @@
+select raw #> '{a,b}' as dup, raw #> '{a,c}' as kept, raw -> 'a' -> 'b' as chained, raw #>> '{tuple,-1}' as sibling, raw -> 'tuple' ->> -1 as own, raw #>> '{tuple,1}' as second, raw #>> '{data,0,kind}' as kind from docs

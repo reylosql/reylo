@@ -1,0 +1,1 @@
+with posts as (select 1 as one) select (select json_object('n', count(*), 's', (select json_object('k', title, 'o', p.one) from posts p limit 1)) from (select id, name as title from users) x where false) as o

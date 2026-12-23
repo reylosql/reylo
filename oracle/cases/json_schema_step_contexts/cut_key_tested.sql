@@ -1,0 +1,1 @@
+select doc -> 'dict' -> '007'::varchar(1) as a, doc -> 'dict' ->> '007'::varchar(1) as b, doc -> 'dict' -> '007' as c from docs where doc -> 'dict' is not null and doc -> 'dict' ->> '007'::varchar(1) is not null

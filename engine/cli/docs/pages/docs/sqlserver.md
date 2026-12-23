@@ -451,7 +451,7 @@ How Reylo infers nested JSON shapes:
 - **Spatial and hierarchy columns** are refused inside `json_object()` and `json_array()`, naming the column that holds the document. SQL Server 2025 rejects `hierarchyid`, `geometry`, and `geography` at run time. SQL Server 2022 writes empty XML strings instead. Convert them with `h.ToString()` or `g.STAsText()`.
 - **SQL Server 2025's `json` type** (`json_object(… RETURNING json)` or a `json` column) writes numbers with exponents as scale-10 decimals. Values like `1e-7` become `0.0000001000`, and anything below `5e-11` becomes `0`. Unpaired surrogates are written as `U+FFFD`.
 - **SQL Server 2025's `JSON_OBJECTAGG(tag : cost)`** returns a parsed map with typed values rather than raw `nvarchar`. Over no rows it returns `null`, and `ABSENT ON NULL` omits SQL nulls. Decimals keep exact digits as strings, and integers past `2^53 - 1` throw.
-- **A `json_query` path** like `json_query(doc, '$.child')` picks a nested value that may be missing. Reylo types it as nullable JSON.
+- **A `json_query` path** like `json_query(doc, '$.child')` picks a nested value that may be missing. Reylo types it as nullable JSON, since SQL Server has no JSON Schema check to type it by.
 - **Joined tables under `for json auto`** nest by rules of their own, so such a document is any JSON. Over one table it's typed as `path` is.
 
 ## Database errors

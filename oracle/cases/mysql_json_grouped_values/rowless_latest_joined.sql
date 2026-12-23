@@ -1,0 +1,1 @@
+select u.id, (select json_object('total', count(*), 'latest', (select json_object('id', p.id, 'title', p.title, 'by', a.name, 'reply', r.title, 'author', u.name) from posts p join users a on a.id = p.user_id left join posts r on r.id = p.id + 1 where p.user_id = u.id order by p.id desc limit 1)) from posts q where q.user_id = u.id) as o from users u

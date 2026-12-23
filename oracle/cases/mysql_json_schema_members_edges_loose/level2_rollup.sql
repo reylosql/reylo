@@ -1,0 +1,1 @@
+select (select json_object('y', (select json_object('k', t1.doc->>'$.kind')), 'n', count(*)) from t t1 group by t1.doc->>'$.kind' with rollup order by grouping(t1.doc->>'$.kind') desc limit 1) as o from nodoc

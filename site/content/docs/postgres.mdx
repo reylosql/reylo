@@ -531,38 +531,84 @@ returning id
 
 </InferenceCard>
 
-**Keys read from the column**
+**Values read from the column**
 
-A key read with `->` or `->>` and a literal key is typed by the schema. It's non-null where the schema requires the key:
+A value read by literal keys and array indexes is typed by the schema there. It's non-null where `required` and `minItems` guarantee it:
 
 <InferenceCard>
 
 ```sql schema
 create extension if not exists pg_jsonschema;
 
-create table events (
+create table orders (
   id bigserial primary key,
-  payload jsonb not null check (jsonb_matches_schema('{
+  details jsonb not null check (jsonb_matches_schema('{
     "type": "object",
     "properties": {
-      "kind": { "enum": ["click", "key"] },
-      "x": { "type": "integer" }
+      "items": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "object",
+          "properties": {
+            "sku": { "type": "string" },
+            "qty": { "type": "integer" },
+            "size": { "enum": ["S", "M", "L"] }
+          },
+          "required": ["sku", "qty", "size"],
+          "additionalProperties": false
+        }
+      }
     },
-    "required": ["kind"]
-  }', payload))
+    "required": ["items"]
+  }', details))
 );
 ```
 
-```sql file="pg_json_keys.sql"
-select payload ->> 'kind' as kind, payload -> 'x' as x
-from events
+```sql file="pg_json_values.sql"
+select
+  details['items'][0] as first_item,
+  details #>> '{items,-1,size}' as last_size,
+  details -> 'items' -> 1 ->> 'size' as second_size
+from orders
+```
+
+</InferenceCard>
+
+The `extract_path` functions, such as `jsonb_extract_path_text(details, 'items', '0', 'sku')`, are typed the same way.
+
+A `json` column keeps both copies of a repeated key, and a path can read the one the check didn't validate. So a path to an optional key is `Json` there. Chain `->`, or use `jsonb`, to keep its type:
+
+<InferenceCard>
+
+```sql schema
+create extension if not exists pg_jsonschema;
+
+create table imports (
+  id bigserial primary key,
+  raw json not null check (json_matches_schema('{
+    "type": "object",
+    "properties": {
+      "shop": {
+        "type": "object",
+        "properties": { "region": { "enum": ["eu", "us"] } }
+      }
+    }
+  }', raw))
+);
+```
+
+```sql file="pg_json_repeated_key.sql"
+select raw #> '{shop,region}' as by_path,
+  raw -> 'shop' -> 'region' as by_arrows
+from imports
 ```
 
 </InferenceCard>
 
 **Where it doesn't**
 
-Most other uses are typed `Json`, such as another expression on the column or a column under a `union`.
+Most other uses are typed `Json`, such as a key given as a parameter, another expression on the column, or a column under a `union`.
 
 <InferenceCard>
 

@@ -1239,6 +1239,101 @@
         }
       }
     },
+    "inferred_order_details.sql": {
+      "b8fbed468ab12d24": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              },
+              {
+                "name": "status",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "string",
+                    "code_points": [
+                      [
+                        1,
+                        1114111
+                      ]
+                    ],
+                    "label": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "open"
+                    },
+                    {
+                      "value": "shipped"
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "customer",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "plan": {
+                        "enum": [
+                          "free",
+                          "pro"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "plan"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "jsonb"
+                }
+              },
+              {
+                "name": "note",
+                "type": {
+                  "kind": "string",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                },
+                "nullable": true
+              }
+            ],
+            "unique": [
+              [
+                "id"
+              ]
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{\n    id: i32,\n    status: Status,\n    customer: Json<Customer>,\n    note: Option<String>,\n}>\n\npub enum Status {\n    Open,\n    Shipped,\n}\n\npub struct Customer {\n    pub name: String,\n    pub plan: String,\n}"
+        }
+      }
+    },
     "inferred_post_count.sql": {
       "39d367c1986ef7ec": {
         "descriptor": {
@@ -2011,8 +2106,8 @@
         }
       }
     },
-    "pg_json_keys.sql": {
-      "be79555a90771488": {
+    "pg_json_repeated_key.sql": {
+      "98a83ae094c8864f": {
         "descriptor": {
           "params": [],
           "result": {
@@ -2020,38 +2115,25 @@
             "cardinality": "many",
             "columns": [
               {
-                "name": "kind",
+                "name": "by_path",
                 "type": {
-                  "kind": "enum",
-                  "type": {
-                    "kind": "string",
-                    "code_points": [
-                      [
-                        1,
-                        1114111
-                      ]
-                    ],
-                    "label": "text"
-                  },
-                  "values": [
-                    {
-                      "value": "click"
-                    },
-                    {
-                      "value": "key"
-                    }
-                  ]
-                }
+                  "kind": "json",
+                  "label": "json"
+                },
+                "nullable": true
               },
               {
-                "name": "x",
+                "name": "by_arrows",
                 "type": {
                   "kind": "json",
                   "schema": {
-                    "type": "integer",
+                    "enum": [
+                      "eu",
+                      "us"
+                    ],
                     "$schema": "https://json-schema.org/draft/2020-12/schema"
                   },
-                  "label": "jsonb"
+                  "label": "json"
                 },
                 "nullable": true
               }
@@ -2060,7 +2142,7 @@
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{ kind: Kind, x: Option<Json<i64>> }>\n\npub enum Kind {\n    Click,\n    Key,\n}"
+          "returns": "Vec<{\n    by_path: Option<serde_json::Value>,\n    by_arrows: Option<Json<String>>,\n}>"
         }
       }
     },
@@ -2134,6 +2216,110 @@
         "rust": {
           "params": "Query { kind: Kind, payload: Json<Payload> }\n\npub enum Kind {\n    Click,\n    Key,\n}\n\npub struct Payload {\n    pub x: Option<i64>,\n    pub y: Option<i64>,\n    pub code: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "{ id: i64 }"
+        }
+      }
+    },
+    "pg_json_values.sql": {
+      "3294ee3ee498be70": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "first_item",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "sku": {
+                        "type": "string"
+                      },
+                      "qty": {
+                        "type": "integer"
+                      },
+                      "size": {
+                        "enum": [
+                          "S",
+                          "M",
+                          "L"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "sku",
+                      "qty",
+                      "size"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "jsonb"
+                }
+              },
+              {
+                "name": "last_size",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "string",
+                    "code_points": [
+                      [
+                        1,
+                        1114111
+                      ]
+                    ],
+                    "label": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "S"
+                    },
+                    {
+                      "value": "M"
+                    },
+                    {
+                      "value": "L"
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "second_size",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "string",
+                    "code_points": [
+                      [
+                        1,
+                        1114111
+                      ]
+                    ],
+                    "label": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "S"
+                    },
+                    {
+                      "value": "M"
+                    },
+                    {
+                      "value": "L"
+                    }
+                  ]
+                },
+                "nullable": true
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{\n    first_item: Json<FirstItem>,\n    last_size: LastSize,\n    second_size: Option<LastSize>,\n}>\n\npub struct FirstItem {\n    pub sku: String,\n    pub qty: i64,\n    pub size: String,\n}\n\npub enum LastSize {\n    S,\n    M,\n    L,\n}"
         }
       }
     },
@@ -3964,6 +4150,84 @@
         }
       }
     },
+    "inferred_order_details.sql": {
+      "10febadd3449a13b": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              },
+              {
+                "name": "status",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "string",
+                    "label": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "open"
+                    },
+                    {
+                      "value": "shipped"
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "customer",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "plan": {
+                        "enum": [
+                          "free",
+                          "pro"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "plan"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "json"
+                }
+              },
+              {
+                "name": "note",
+                "type": {
+                  "kind": "string",
+                  "label": "text"
+                },
+                "nullable": true
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{\n    id: i32,\n    status: Status,\n    customer: Json<Customer>,\n    note: Option<String>,\n}>\n\npub enum Status {\n    Open,\n    Shipped,\n}\n\npub struct Customer {\n    pub name: String,\n    pub plan: String,\n}"
+        }
+      }
+    },
     "inferred_post_count.sql": {
       "9942a3bf1f3195dd": {
         "descriptor": {
@@ -4467,7 +4731,7 @@
       }
     },
     "my_json_reach.sql": {
-      "6a001a216b1d7d66": {
+      "4e66473129355b96": {
         "descriptor": {
           "params": [],
           "result": {
@@ -4507,7 +4771,7 @@
                 }
               },
               {
-                "name": "x",
+                "name": "marked",
                 "type": {
                   "kind": "json",
                   "label": "json"
@@ -4519,7 +4783,90 @@
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{\n    wrapped: Json<Wrapped>,\n    x: Option<serde_json::Value>,\n}>\n\npub struct Wrapped {\n    pub p: WrappedP,\n}\n\npub struct WrappedP {\n    pub x: i64,\n    pub code: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}"
+          "returns": "Vec<{\n    wrapped: Json<Wrapped>,\n    marked: Option<serde_json::Value>,\n}>\n\npub struct Wrapped {\n    pub p: WrappedP,\n}\n\npub struct WrappedP {\n    pub x: i64,\n    pub code: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}"
+        }
+      }
+    },
+    "my_json_values.sql": {
+      "8eb241be9ce631a3": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "status",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "string",
+                    "label": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "open"
+                    },
+                    {
+                      "value": "shipped"
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "customers",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "name": {
+                          "type": "string"
+                        },
+                        "plan": {
+                          "enum": [
+                            "free",
+                            "pro"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "name",
+                        "plan"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "json"
+                }
+              },
+              {
+                "name": "plans",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "free",
+                        "pro"
+                      ]
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "json"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{\n    status: Status,\n    customers: Json<Vec<CustomersItem>>,\n    plans: Json<Vec<String>>,\n}>\n\npub enum Status {\n    Open,\n    Shipped,\n}\n\npub struct CustomersItem {\n    pub name: String,\n    pub plan: String,\n}"
         }
       }
     },
