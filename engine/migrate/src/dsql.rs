@@ -269,7 +269,7 @@ pub fn refusals(sql: &str) -> Vec<Refusal> {
     out
 }
 
-use syntax::postgres::protobuf::{node::Node as N, AlterDomainType, AlterTableType as At, ConstrType, ObjectType, SortByDir, SortByNulls, TransactionStmtKind};
+use syntax::postgres::protobuf::{node::Node as N, AlterDomainType, AlterTableType as At, ConstrType, ObjectType, SortByDir, SortByNulls, TransactionStmtKind, VariableSetKind};
 
 /// `TRIGGER_TYPE_TRUNCATE` of Postgres's `pg_trigger.h`, the bit of `CreateTrigStmt::events` for `ON TRUNCATE`.
 const TRIGGER_TYPE_TRUNCATE: i32 = 1 << 5;
@@ -418,6 +418,7 @@ fn refused(node: &N, is_async: bool, domains: &[String]) -> Vec<(String, Option<
                 out.push((format!("DSQL runs functions in SQL and PL/pgSQL alone, not {language}"), None));
             }
         }
+        N::VariableSetStmt(v) if v.name == "check_function_bodies" && !is(v.kind, VariableSetKind::VarReset) => no("DSQL refuses SET check_function_bodies: make each function after what its body names", None),
         N::CreateTrigStmt(t) if t.events & TRIGGER_TYPE_TRUNCATE != 0 => no("DSQL has no TRUNCATE triggers: use a DELETE trigger", None),
         N::CreateEventTrigStmt(_) => no("DSQL has no event triggers", None),
         N::ViewStmt(v) if v.view.as_ref().is_some_and(|r| r.relpersistence == "t") => no("DSQL has no temporary views", None),
@@ -453,9 +454,7 @@ fn refused(node: &N, is_async: bool, domains: &[String]) -> Vec<(String, Option<
         }
         N::DropStmt(d) if d.concurrent => no("DSQL refuses DROP INDEX CONCURRENTLY", Some("drop index <name>")),
         N::DropStmt(d) if is(d.remove_type, ObjectType::ObjectDomain) && d.behavior == 2 => no("DSQL refuses DROP DOMAIN … CASCADE", None),
-        N::GrantStmt(g) if is(g.objtype, ObjectType::ObjectDatabase) || is(g.objtype, ObjectType::ObjectType) || is(g.objtype, ObjectType::ObjectDomain) => {
-            no("DSQL takes no grant on a database, a type or a domain", None)
-        }
+        N::GrantStmt(g) if is(g.objtype, ObjectType::ObjectDatabase) => no("DSQL takes no grant on a database", None),
         N::GrantStmt(g) if is(g.objtype, ObjectType::ObjectSchema) && g.objects.iter().any(|o| string(o) == Some("public")) => {
             no("DSQL refuses grants on its public schema, which is the system's: make a schema of your own and grant on it", None)
         }
