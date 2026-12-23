@@ -1,0 +1,1 @@
+select t.id, u.id as other from teams t left join (members m cross join lateral (select 1 as one from links k where k.team = t.id limit 1) l) on m.tenant = t.id and m.id = 10 join teams u on u.id = coalesce(m.tenant, 1) where t.id = 2

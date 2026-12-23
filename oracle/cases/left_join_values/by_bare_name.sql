@@ -1,0 +1,1 @@
+select a.team, m.id as member from (select id as team, id as tag from teams) a left join members m on m.id = 10 and m.tenant = tag cross join settings c where c.id = 1 and a.team = coalesce(m.tenant, 1)
