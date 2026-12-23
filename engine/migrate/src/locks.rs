@@ -2285,7 +2285,17 @@ async fn probe(db: &mut Tries<'_>, copy: &str, t: &Try, refused: bool, stricter:
                 let made = match db.ask(copy, in_place).await? {
                     // Its ids are read from the change made, which MySQL makes in place unasked, as it
                     // can't make it instantly.
-                    Ok(Told::Waited) if t.beside == Some(false) => db.script(&unforced(in_place)).await?,
+                    Ok(Told::Waited) if t.beside == Some(false) => {
+                        // With `old_alter_table` on it would copy the table unasked.
+                        let old = db.rows("select cast(@@session.old_alter_table as char) as o").await??.first().map_or(String::new(), |r| r.text("o").to_string());
+                        db.exec("set session old_alter_table = off").await??;
+                        let made = db.script(&unforced(in_place)).await;
+                        // A session left without its own setting runs nothing more.
+                        match db.exec(&format!("set session old_alter_table = {old}")).await {
+                            Ok(Ok(())) => made?,
+                            Ok(Err(Refusal(e))) | Err(Ended::Unchecked(e) | Ended::Unknown(e)) => return Err(Ended::Unknown(e)),
+                        }
+                    }
                     told => told.map(drop),
                 };
                 match made {
@@ -3036,26 +3046,56 @@ impl Tries<'_> {
     /// Asks MySQL for a change to `table` that names an algorithm or a lock its file doesn't, without
     /// making it. Another connection reads the table meanwhile, whose metadata lock the change needs to
     /// start: MySQL refuses one it can't make so before it gets there, and one it can waits, where that
-    /// connection cancels it. MySQL logs nothing of either, so no replica is sent a clause it may refuse
-    /// where this server takes it (one of another version, or with `old_alter_table` on), which would
-    /// stop it. Without the other connection the locks go unchecked.
+    /// connection cancels it. MySQL logs neither, so a replica isn't sent a clause it may refuse where
+    /// this server takes it (one of another version, or with `old_alter_table` on), which would stop it.
+    /// Two are still made, and logged: one that changes nothing, which MySQL makes without the lock, and
+    /// one whose other connection is lost as it waits. Without that connection it isn't asked for, and
+    /// the locks go unchecked.
     async fn ask(&mut self, table: &str, sql: &str) -> Asked<Told> {
-        let unchecked = |told: Told| match told {
-            Told::Lost(e) => Err(Ended::Unchecked(e)),
-            told => Ok(told),
+        // A connection the server has no room for at the moment is asked for again too.
+        let Some(mut reader) = self.asked(async |db: &mut Db| db.beside().await.map_err(crate::db::Ran::Failed)).await?? else {
+            return Ok(self.script(sql).await?.map(|()| Told::Ran));
         };
-        let Some(mut reader) = self.0.beside().await.map_err(Ended::Unchecked)? else { return Ok(self.script(sql).await?.map(|()| Told::Ran)) };
+        if let Some(takes) = self.takes(sql).await? {
+            reader.close().await;
+            return Ok(takes.map(|()| Told::Waited));
+        }
         reader.exec("start transaction").await.map_err(Ended::Unchecked)?;
         reader.rows(&format!("select 1 from `{}` limit 1", table.replace('`', "``"))).await.map_err(Ended::Unchecked)?;
         // Were it never cancelled, it would give up here.
         self.exec("set session lock_wait_timeout = 2").await??;
         let told = self.asked(async |db: &mut Db| ask(db, &mut reader, sql).await).await;
         reader.close().await;
-        self.exec("set session lock_wait_timeout = default").await??;
-        Ok(match told? {
-            Ok(told) => Ok(unchecked(told)?),
-            Err(refusal) => Err(refusal),
-        })
+        let reset = self.exec("set session lock_wait_timeout = default").await;
+        settled(told, reset)
+    }
+
+    /// Whether MySQL takes a change it can't be asked for: a partition dropped, which from 8.4 waits for
+    /// the table before MySQL reads the algorithm or the lock it names, and what maintains a partition,
+    /// which names either to no effect. None for every other.
+    async fn takes(&mut self, sql: &str) -> Result<Option<Result<(), Refusal>>, Ended> {
+        let tokens = crate::sql::tokenize(sql, Dialect::Mysql);
+        let words = words_of(&tokens);
+        let begins = |k: usize| k == 3 || tokens.get(k - 1).is_some_and(|t| t.text == ",");
+        let on = |verbs: &[&str]| (3..words.len().saturating_sub(1)).any(|k| begins(k) && verbs.contains(&words[k].as_str()) && words[k + 1] == "PARTITION");
+        if on(&["ANALYZE", "CHECK", "OPTIMIZE", "REPAIR"]) {
+            return Ok(Some(Ok(())));
+        }
+        if !on(&["DROP"]) {
+            return Ok(None);
+        }
+        let named = |option: &str| named_option(sql, option).map(|(value, ..)| value).filter(|value| value != "DEFAULT");
+        let copies = match named("ALGORITHM").as_deref() {
+            Some("COPY") => true,
+            None => self.rows("select cast(@@session.old_alter_table as char) as o").await??.first().is_some_and(|r| matches!(r.text("o"), "1" | "ON")),
+            // It is never made by changing the definition alone.
+            Some("INSTANT") => return Ok(Some(Err(Refusal(Error { code: Some("1845".into()), ..Error::new("ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY/INPLACE.".into()) })))),
+            Some(_) => false,
+        };
+        Ok(Some(match copies && named("LOCK").as_deref() == Some("NONE") {
+            true => Err(Refusal(Error { code: Some("1846".into()), ..Error::new("LOCK=NONE is not supported. Reason: COPY algorithm requires a lock. Try LOCK=SHARED.".into()) })),
+            false => Ok(()),
+        }))
     }
 
     async fn asked<T>(&mut self, mut step: impl AsyncFnMut(&mut Db) -> Result<T, crate::db::Ran>) -> Asked<T> {
@@ -3122,8 +3162,21 @@ async fn ask(db: &mut Db, reader: &mut Db, sql: &str) -> Result<Told, crate::db:
     let (ran, (cancelled, held)) = tokio::join!(asks, cancels);
     match ran {
         Ok(()) => Ok(Told::Ran),
-        Err(Ran::Failed(e)) if held && (cancelled && e.code.as_deref() == Some("1317") || e.code.as_deref() == Some("1205")) => Ok(Told::Waited),
+        // Only a wait for the table that this cancelled: another lock's, as a backup's, says nothing.
+        Err(Ran::Failed(e)) if held && cancelled && e.code.as_deref() == Some("1317") => Ok(Told::Waited),
         Err(e) => Err(e),
+    }
+}
+
+/// What a change asked for came to, once the session was set back: a session that wasn't runs nothing
+/// more, whatever the change came to, whose own failure is the one said.
+fn settled(told: Asked<Told>, reset: Asked<()>) -> Asked<Told> {
+    match (told, reset) {
+        (Err(Ended::Unknown(e)), _) => Err(Ended::Unknown(e)),
+        (Err(Ended::Unchecked(e)), Err(_) | Ok(Err(_))) => Err(Ended::Unknown(e)),
+        (Ok(_), Err(Ended::Unchecked(e) | Ended::Unknown(e)) | Ok(Err(Refusal(e)))) => Err(Ended::Unknown(e)),
+        (Ok(Ok(Told::Lost(e))), Ok(Ok(()))) => Err(Ended::Unchecked(e)),
+        (told, Ok(Ok(()))) => told,
     }
 }
 
@@ -3150,6 +3203,12 @@ fn of_the_moment(e: &Error) -> bool {
 
 /// The last `lock` clause an `alter table` names itself, uppercase, and where its value is written.
 fn named_lock(statement: &str) -> Option<(String, usize, usize)> {
+    named_option(statement, "LOCK")
+}
+
+/// The last clause of `option` (`LOCK`, `ALGORITHM`) an `alter table` names itself, as [`named_lock`]
+/// gives it.
+fn named_option(statement: &str, option: &str) -> Option<(String, usize, usize)> {
     let tokens = crate::sql::tokenize(statement, Dialect::Mysql);
     let mut depth = 0;
     let mut found = None;
@@ -3159,7 +3218,7 @@ fn named_lock(statement: &str) -> Option<(String, usize, usize)> {
             ")" => depth -= 1,
             _ => {}
         }
-        if depth == 0 && k > 2 && t.upper() == "LOCK" && (k == 3 || tokens[k - 1].text == ",") {
+        if depth == 0 && k > 2 && t.upper() == option && (k == 3 || tokens[k - 1].text == ",") {
             let at = if tokens.get(k + 1).is_some_and(|n| n.text == "=") { k + 2 } else { k + 1 };
             if let Some(value) = tokens.get(at) {
                 found = Some((value.upper(), value.start, value.end));
@@ -4780,6 +4839,58 @@ mod tests {
         assert_eq!(sent.lock().unwrap().iter().filter(|s| *s == "alter table users add column n int").count(), 10);
         let said: u64 = e.message.split(" tries over ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{}", e.message));
         assert!((1..=took).contains(&said), "{}", e.message);
+    }
+
+    /// A session that couldn't be set back runs nothing more, whatever the change asked for came to, and
+    /// says the change's own failure first.
+    #[test]
+    fn a_session_not_set_back_ends_the_tries() {
+        let e = |m: &str| Error::new(m.into());
+        let failed: [fn() -> Asked<()>; 3] = [|| Ok(Err(Refusal(Error::new("reset".into())))), || Err(Ended::Unchecked(Error::new("reset".into()))), || Err(Ended::Unknown(Error::new("reset".into())))];
+        for reset in failed {
+            assert!(matches!(settled(Ok(Ok(Told::Waited)), reset()), Err(Ended::Unknown(e)) if e.message == "reset"));
+            assert!(matches!(settled(Ok(Ok(Told::Ran)), reset()), Err(Ended::Unknown(e)) if e.message == "reset"));
+            assert!(matches!(settled(Err(Ended::Unchecked(e("change"))), reset()), Err(Ended::Unknown(e)) if e.message == "change"));
+            assert!(matches!(settled(Err(Ended::Unknown(e("change"))), reset()), Err(Ended::Unknown(e)) if e.message == "change"));
+        }
+        let reset = || Ok(Ok(()));
+        assert!(matches!(settled(Ok(Ok(Told::Waited)), reset()), Ok(Ok(Told::Waited))));
+        assert!(matches!(settled(Ok(Err(Refusal(e("no")))), reset()), Ok(Err(Refusal(_)))));
+        assert!(matches!(settled(Ok(Ok(Told::Lost(e("gone")))), reset()), Err(Ended::Unchecked(e)) if e.message == "gone"));
+        assert!(matches!(settled(Err(Ended::Unknown(e("change"))), reset()), Err(Ended::Unknown(_))));
+    }
+
+    /// A partition dropped, which MySQL waits for before it reads the lock asked for, is said to block
+    /// writes where MySQL copies the table for it: with `algorithm=copy`, or with `old_alter_table` on; and
+    /// another session's lock, as a backup's, is no answer. On the server `REYLO_TEST_MYSQL` names.
+    #[cfg(feature = "cli")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_wait_is_an_answer_only_where_mysql_gave_it() {
+        let Ok(url) = std::env::var("REYLO_TEST_MYSQL") else { return };
+        let name = format!("reylo_waits_{}", std::process::id());
+        let mut db = Db::Mysql(crate::db::open_mysql(&format!("{}/mysql", url.trim_end_matches('/'))).await.unwrap());
+        db.exec(&format!("create database {name}")).await.unwrap();
+        db.exec(&format!("use {name}")).await.unwrap();
+        let reads = "blocks writes to r while it reads every row";
+        for (old, change, says) in [("off", "drop partition p0", ""), ("on", "drop partition p0", reads), ("off", "algorithm=copy, drop partition p0", reads), ("on", "algorithm=inplace, drop partition p0", ""), ("off", "optimize partition p0", "")] {
+            db.exec("drop table if exists r").await.unwrap();
+            db.exec("create table r (id int not null primary key, v int) partition by range (id) (partition p0 values less than (10), partition p1 values less than (20))").await.unwrap();
+            db.exec(&format!("set session old_alter_table = {old}")).await.unwrap();
+            let file = Migration { name: "r".into(), time: String::new(), path: Default::default(), sql: format!("alter table r {change}") };
+            let found = run_watched(&mut db, &file).await.unwrap();
+            assert_eq!(said(&found).join(" / "), says, "{old}: {change}");
+        }
+        db.exec("set session old_alter_table = off").await.unwrap();
+        let mut backup = db.beside().await.unwrap().unwrap();
+        backup.exec("lock instance for backup").await.unwrap();
+        let file = Migration { name: "r".into(), time: String::new(), path: Default::default(), sql: "alter table r modify column v bigint".into() };
+        let held = async {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            backup.exec("unlock instance").await.unwrap();
+        };
+        let (found, ()) = tokio::join!(run_watched(&mut db, &file), held);
+        assert_eq!(said(&found.unwrap()), ["rewrites r, copying every row while it blocks writes to it"]);
+        db.exec(&format!("drop database {name}")).await.unwrap();
     }
 
     /// A table named in double quotes, as `ANSI_QUOTES` reads them, on the server `REYLO_TEST_MYSQL`
