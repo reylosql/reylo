@@ -204,12 +204,10 @@ pub(crate) fn keys<'a>(statements: Option<&'a [Statement]>, binds: bool) -> Opti
     Some(Keys { statement, tables, written, predicates, folds: false })
 }
 
-/// The name of a column. Written without brackets or quotes, a reserved word, a variable or a name
-/// that opens with `$` is none: `identitycol` and `$identity` are the table's IDENTITY column,
-/// whatever it is called, even beside a column named `[identitycol]`, and `user` is the function.
+/// The name of a column, where the name is one ([`crate::reads::names_column`]): `identitycol` is
+/// the table's IDENTITY column, whatever it is called, even beside a column named `[identitycol]`.
 fn named(ident: &Ident) -> Option<&str> {
-    let word = crate::batch::is_reserved(&ident.value, ident.quote_style) || crate::reads::variable(ident) || (ident.quote_style.is_none() && ident.value.starts_with('$'));
-    (!word).then_some(ident.value.as_str())
+    crate::reads::names_column(ident).then_some(ident.value.as_str())
 }
 
 fn column(expr: &Expr) -> Option<(Option<&str>, &str)> {
