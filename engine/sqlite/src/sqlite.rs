@@ -2004,7 +2004,7 @@ impl Analyzer<'_> {
     /// The values a CHECK keeps a column to, read through subqueries, views and WITH queries that
     /// read it as it is.
     fn column_values(&self, n: &Node, scope: &ScopeStack) -> Option<Vec<Literal>> {
-        if n.op != "column" || n.view || n.rowid || !n.merged_from.is_empty() {
+        if n.op != "column" || n.rowid || !n.merged_from.is_empty() {
             return None;
         }
         if let Some((at, f)) = scope.iter().enumerate().rev().find_map(|(at, froms)| Some((at, froms.iter().find(|f| f.cursor == n.cursor)?))) {
@@ -3319,8 +3319,9 @@ impl Analyzer<'_> {
         // type, never the column's.
         let mut fills: HashMap<String, bool> = HashMap::new();
         let mut refused: Vec<(String, String, String)> = Vec::new();
-        // The values a CHECK keeps every column a bare parameter fills to, where each has a list.
-        let mut kept: HashMap<String, Option<Vec<Literal>>> = HashMap::new();
+        // The values the CHECKs keep a bare parameter to, by each column it fills: a column with no
+        // list limits none.
+        let mut kept: HashMap<String, Vec<Literal>> = HashMap::new();
         let mut fill = |v: &Node, target: &Option<Fact>, column: Option<&str>| {
             let Some(target) = target else { return };
             let refuses = target.non_null || checked(column);
@@ -3328,8 +3329,9 @@ impl Analyzer<'_> {
             let Some(name) = (if bare { v.name.as_ref() } else { cast_variable(v, self.extras) }) else { return };
             if bare {
                 *fills.entry(name.clone()).or_insert(true) &= !refuses;
-                let list = t.dml.as_ref().zip(column).and_then(|(dml, column)| self.listed(&dml.table, column));
-                kept.entry(name.clone()).and_modify(|known| *known = known.take().zip(list.clone()).map(|(known, list)| known.into_iter().filter(|v| list.contains(v)).collect())).or_insert(list);
+                if let Some(list) = t.dml.as_ref().zip(column).and_then(|(dml, column)| self.listed(&dml.table, column)) {
+                    kept.entry(name.clone()).and_modify(|known| known.retain(|v| list.contains(v))).or_insert(list);
+                }
             }
             if let (true, true, Some(column), Some(dml)) = (refuses, self.nullable_params.contains(name), column, t.dml.as_ref()) {
                 refused.push((name.clone(), dml.table.clone(), column.to_string()));
@@ -3414,7 +3416,7 @@ impl Analyzer<'_> {
                 let fact = Fact { ty, ..fact };
                 let nullable = fills.get(&numbered).copied().unwrap_or(false) || self.nullable_params.contains(&numbered);
                 let ty = if scalar_name(&fact.ty) == Some("int8") { int64().named("BIGINT") } else { descriptor(&fact.ty, None, false, false) };
-                let ty = kept.get(&numbered).and_then(Option::as_ref).and_then(|values| narrow(&ty, values)).unwrap_or(ty);
+                let ty = kept.get(&numbered).and_then(|values| narrow(&ty, values)).unwrap_or(ty);
                 Param { nullable, ..Param::new(name.clone(), ty) }
             })
             .collect();
@@ -6227,7 +6229,9 @@ mod tests {
         let params = |sql: &str| short(sql).0.matches('\'').count() / 2;
         assert_eq!(params("insert into orders (id, status, tier) values (:id, :status, :tier)"), 4);
         assert_eq!(params("update orders set status = :status where id = :id"), 2);
-        assert_eq!(params("insert into orders (id, status, note) values (:id, :status, :status)"), 0);
+        assert_eq!(params("insert into orders (id, status, note) values (:id, :status, :status)"), 2);
+        assert_eq!(params("insert into orders (id, note, status) values (:id, :status, :status)"), 2);
+        assert_eq!(params("update orders set status = :status where id = :id and status <> :status"), 2);
         assert_eq!(params("insert into orders (id, status) values (:id, :status::text)"), 0);
         assert_eq!(params("select id from orders where status = :status"), 0);
         assert_eq!(params("insert into loose (id, a) values (:id, :a)"), 0);
