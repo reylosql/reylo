@@ -3,7 +3,7 @@
 //! bundler and the same TypeScript type renderer (`crate::typescript`) as `reylo analyze`.
 
 use crate::analyze::{Lease, Session, SessionKey, Sessions};
-use crate::ts_module::{compiled_text, marks_of, module_imports, module_libraries, place, ModuleInput};
+use crate::ts_module::{compiled_text, marks_of, module_imports, module_libraries, place, raw_argument, ModuleInput};
 use crate::ts_packages::{geojson_types_problem, library_problem, normalize_path, package_dir_or_self, relative_posix};
 use crate::ts_pieces::{module_statement, FORMAT};
 use crate::typescript::{
@@ -536,10 +536,8 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> 
         return Err(types.diagnostics.iter().map(|d| format!("{where_file}:{}: {}", place(&sql, d.start), d.message)).collect());
     }
 
-    let (mut statement, _) = module_statement(&input, &js_string(&compiled), "reylo.", true);
-    if sql != compiled {
-        statement = format!("{statement}, {}", js_string(&sql));
-    }
+    let (statement, _) = module_statement(&input, &js_string(&compiled), "reylo.", true);
+    let raw = raw_argument(&input, &js_string(&sql));
     let standard = standard_query(types.columns.as_deref(), analysis["ordered"].as_bool() == Some(true));
     let count = cardinality_type(types.cardinality.as_deref());
     let mut query_type_lines = vec![
@@ -573,7 +571,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> 
     );
 
     let mut export_lines = vec![
-        format!("{doc}export const {name} = /* @__PURE__ */ reylo.query({FORMAT}, {statement}) as {query_type};"),
+        format!("{doc}export const {name} = /* @__PURE__ */ reylo.query({FORMAT}, {statement}{raw}) as {query_type};"),
         format!("export declare namespace {name} {{"),
         format!("  type Params = {};", indent(&types.params)),
         format!("  type Row = {};", indent(&types.row)),

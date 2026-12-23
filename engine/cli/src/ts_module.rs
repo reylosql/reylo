@@ -1024,6 +1024,51 @@ pub(crate) fn literal(value: &Value) -> String {
     }
 }
 
+/// A statement's text as its file has it, as the run time writes it (src/query.ts, `written`): a
+/// colon and the parameter's name for each placeholder, which is found by its form alone. `None`
+/// where a form found is no parameter's.
+fn written(sql: &str, order: &[&str]) -> Option<String> {
+    let mut text = String::with_capacity(sql.len());
+    let (mut rest, mut places) = (sql, 0);
+    while let Some(at) = rest.find(['$', '@', '?']) {
+        let digits = |from: usize| rest[from..].bytes().take_while(u8::is_ascii_digit).count();
+        let (end, number) = match rest.as_bytes()[at] {
+            b'?' => (at + 1, None),
+            b'$' if digits(at + 1) > 0 => {
+                let end = at + 1 + digits(at + 1);
+                (end, Some(rest[at + 1..end].parse::<usize>().ok()?))
+            }
+            b'@' if rest[at..].starts_with("@p_") && digits(at + 3) > 0 => (at + 3 + digits(at + 3), None),
+            _ => {
+                text.push_str(&rest[..=at]);
+                rest = &rest[at + 1..];
+                continue;
+            }
+        };
+        let place = number.unwrap_or_else(|| {
+            places += 1;
+            places
+        });
+        text.push_str(&rest[..at]);
+        text.push(':');
+        text.push_str(order.get(place.checked_sub(1)?)?);
+        rest = &rest[end..];
+    }
+    Some(text + rest)
+}
+
+/// What a module or a generated file passes `query(...)` after its statement for the file's own
+/// text: nothing where the run time writes it from the statement, with the line break most files end
+/// in, an empty string where it writes it without one, and else `raw`, an expression that holds it.
+pub(crate) fn raw_argument(m: &ModuleInput<'_>, raw: &str) -> String {
+    let order: Vec<&str> = items(&m.analysis["rewritten"]["order"]).iter().filter_map(Value::as_str).collect();
+    match written(&compiled_text(m.analysis), &order).as_deref().and_then(|text| m.raw.strip_prefix(text)) {
+        Some("\n") => String::new(),
+        Some("") => r#", """#.into(),
+        _ => format!(", {raw}"),
+    }
+}
+
 /// The full text of a bundler `.sql` module.
 pub(crate) fn module_code(m: &ModuleInput<'_>) -> String {
     let (statement, pieces) = module_statement(m, "sql", "", false);
@@ -1034,7 +1079,7 @@ pub(crate) fn module_code(m: &ModuleInput<'_>) -> String {
     lines.push(format!("export const sql = {};", js_string(&sql)));
     lines.push(if m.raw == sql { "export const raw = sql;".into() } else { format!("export const raw = {};", js_string(m.raw)) });
     lines.push(format!("export const params = {};", json!(m.params)));
-    lines.push(format!("export default /* @__PURE__ */ query({FORMAT}, {statement}{});", if m.raw == sql { "" } else { ", raw" }));
+    lines.push(format!("export default /* @__PURE__ */ query({FORMAT}, {statement}{});", raw_argument(m, "raw")));
     lines.push(String::new());
     lines.join("\n")
 }

@@ -79,10 +79,13 @@ test("reylo generate:typescript writes one module that type-checks with no conte
     {
       "src/queries/users/get_user.sql": "-- One user, by id.\nselect id, name, bio from users where id = :id\n",
       "src/queries/users/list-users.sql": "select id, name from users order by id\n",
+      // Parameters named as an array's own members are, in a file with no final line break and in one the statement sent doesn't give back.
+      "src/queries/users/by_length.sql": "select id from users where name = :length or bio = :map or name = :length",
+      "src/queries/users/asked.sql": "select '?' as mark, id from users where name = :length\n",
       "src/main.ts": [
         `import { DatabaseSync } from "node:sqlite";`,
         `import { reylo } from "reylo/node-sqlite";`,
-        `import { getUser, listUsers } from "./queries.ts";`,
+        `import { asked, byLength, getUser, listUsers } from "./queries.ts";`,
         `const db = reylo(new DatabaseSync("app.db"));`,
         `const user: getUser.Row | null = db.run(getUser, { id: 2 });`,
         `const users: listUsers.Row[] = db.run(listUsers);`,
@@ -91,7 +94,7 @@ test("reylo generate:typescript writes one module that type-checks with no conte
         `db.run(getUser, { id: "1" });`,
         `// @ts-expect-error a column the statement does not return`,
         `users[0]?.bio;`,
-        `console.log(JSON.stringify({ user, users, params, source: getUser.source }));`,
+        `console.log(JSON.stringify({ user, users, params, source: getUser.source, raws: [getUser, listUsers, byLength, asked].map((q) => q.raw) }));`,
         ``,
       ].join("\n"),
     },
@@ -105,7 +108,7 @@ test("reylo generate:typescript writes one module that type-checks with no conte
   // The statement's leading comment documents its export, as it does an import's.
   assert.match(text, /\/\*\*\n \* One user, by id\.\n[\s\S]*\*\/\nexport const getUser = \/\* @__PURE__ \*\/ reylo\.query\(1, \{\n  dialect: "sqlite",\n  sql: /);
   // The cast references the namespace members declared right below rather than repeating the same types inline.
-  assert.match(text, /\n\}, "-- One user, by id\.\\n[^\n]*"\) as Query<getUser\.Params, getUser\.Row, "maybeOne", "sqlite", getUser\.QueryError> & QueryColumns<getUser\.Row> & \{\n/);
+  assert.match(text, /\n\}\) as Query<getUser\.Params, getUser\.Row, "maybeOne", "sqlite", getUser\.QueryError> & QueryColumns<getUser\.Row> & \{\n/);
   assert.match(text, /\nexport declare namespace getUser \{\n  type Params = \{ id: number \};\n  type Row = \{ id: number; name: string; bio: string \| null \};\n/);
   // The Standard Query member's type is the namespace's StandardQuery, which a hover names in a line.
   assert.match(text, /\n  readonly "~standard": getUser\.StandardQuery;\n/);
@@ -113,7 +116,7 @@ test("reylo generate:typescript writes one module that type-checks with no conte
   assert.equal(typecheck(root), "");
   const run = spawnSync(process.execPath, [join(root, "src", "main.ts")], { cwd: root, encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
-  assert.deepEqual(JSON.parse(run.stdout), { user: { id: 2, name: "grace", bio: "admiral" }, users: [{ id: 1, name: "ada" }, { id: 2, name: "grace" }], params: { id: 1 }, source: "src/queries/users/get_user.sql" });
+  assert.deepEqual(JSON.parse(run.stdout), { user: { id: 2, name: "grace", bio: "admiral" }, users: [{ id: 1, name: "ada" }, { id: 2, name: "grace" }], params: { id: 1 }, source: "src/queries/users/get_user.sql", raws: ["get_user", "list-users", "by_length", "asked"].map((name) => readFileSync(join(root, "src/queries/users", `${name}.sql`), "utf8")) });
   // A second run writes nothing.
   assert.deepEqual(reylo(root, ["generate:typescript", "src/**/*.sql", "--out", "src/queries.ts"]), { status: 0, out: "» No change to src/queries.ts\n", err: "" });
 });

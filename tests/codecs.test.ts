@@ -390,7 +390,7 @@ test("a project's js.codecs reach the module a build writes and the types it dec
     assert.match(code, /codedReader\([^()]*(?:\([^()]*\))?, "bytes:string"\)/);
     // The module passes the codecs' run time, which it alone imports.
     assert.match(code, /^import \{ query, codecRuntime, codedReader, [\w, ]+ \} from "reylo\/module";$/m);
-    assert.match(code, /, codecRuntime \}, raw\);$/m);
+    assert.match(code, /, codecRuntime \}, ""\);$/m);
     // The same process, as a watch build runs on, after the project file stops asking for the codec: the module decodes as the types the type check now declares.
     writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./app.db\n");
     assert.doesNotMatch((await sqlModule(file, sql)).code, /codedReader|codecRuntime/);
