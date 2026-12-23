@@ -1293,6 +1293,9 @@ fn output(s: &SelectStmt, n: i32) -> Option<&protobuf::Node> {
 struct From<'a> {
     items: Vec<Item<'a>>,
     conjuncts: Vec<Conjunct<'a>>,
+    /// Each outer join: the items it may leave as NULLs, those of its other side, and its ON, where
+    /// it is no USING or NATURAL join, which compares columns of any of them.
+    outer: Vec<(std::ops::Range<usize>, std::ops::Range<usize>, Option<&'a protobuf::Node>)>,
     /// The unflattened FROM, for field names shared with functions. Its visible columns
     /// include renamed and derived outputs, not just the base tables' catalog columns.
     clause: &'a [protobuf::Node],
@@ -1370,6 +1373,18 @@ struct Conjunct<'a> {
     inner: bool,
 }
 
+/// What a determined item of a FROM is to a value that reads it.
+#[derive(Clone, Copy, PartialEq)]
+enum Fixed {
+    /// Not determined, or not one value each time it is read.
+    No,
+    /// One row, and a row of NULLs beside those rows of an outer join's other side its ON finds none
+    /// for.
+    OrNull,
+    /// The same row, or the same row of NULLs, in every row.
+    Yes,
+}
+
 /// The conjuncts of a condition's top-level `AND`.
 pub(crate) fn conjuncts_of(node: &protobuf::Node) -> Vec<&protobuf::Node> {
     match node.node.as_ref() {
@@ -1381,7 +1396,7 @@ pub(crate) fn conjuncts_of(node: &protobuf::Node) -> Vec<&protobuf::Node> {
 impl<'a> From<'a> {
     fn read(s: &'a SelectStmt, catalog: &Catalog) -> From<'a> {
         let ctes = with_names(s.with_clause.as_ref()).chain(catalog.enclosing_ctes.iter()).cloned().collect();
-        let mut from = From { items: Vec::new(), conjuncts: Vec::new(), clause: &s.from_clause, level: OnceCell::new(), ctes, using: Vec::new(), natural: false, refused: None, with: s.with_clause.as_ref(), one_row_ins: OnceCell::new() };
+        let mut from = From { items: Vec::new(), conjuncts: Vec::new(), outer: Vec::new(), clause: &s.from_clause, level: OnceCell::new(), ctes, using: Vec::new(), natural: false, refused: None, with: s.with_clause.as_ref(), one_row_ins: OnceCell::new() };
         from.joins(&s.from_clause, catalog);
         if let Some(w) = s.where_clause.as_deref() {
             for node in conjuncts_of(w) {
@@ -1399,7 +1414,7 @@ impl<'a> From<'a> {
         let (alias, renamed) = rv.alias.as_ref().map_or_else(|| (rv.relname.clone(), false), |a| (a.aliasname.clone(), !a.colnames.is_empty()));
         let item = Item { alias, source: Source::Relation(rv), nullable: false, proven_one: false, renamed, columns: Vec::new() };
         let conjuncts = where_clause.into_iter().flat_map(conjuncts_of).map(|node| Conjunct { node, may_pin: None, inner: true }).collect();
-        let mut from = From { items: vec![item], conjuncts, clause: joined, level: OnceCell::new(), ctes, using: Vec::new(), natural: false, refused: None, with, one_row_ins: OnceCell::new() };
+        let mut from = From { items: vec![item], conjuncts, outer: Vec::new(), clause: joined, level: OnceCell::new(), ctes, using: Vec::new(), natural: false, refused: None, with, one_row_ins: OnceCell::new() };
         from.joins(joined, catalog);
         from
     }
@@ -1479,6 +1494,11 @@ impl<'a> From<'a> {
                     self.flatten(r, right, tests);
                 }
                 let end = self.items.len();
+                if kind != JoinType::JoinInner as i32 {
+                    let (left, right) = (start..middle, middle..end);
+                    let (nulled, kept) = if kind == JoinType::JoinLeft as i32 { (right, left) } else { (left, right) };
+                    self.outer.push((nulled, kept, j.quals.as_deref()));
+                }
                 // USING and NATURAL equate columns the parse tree does not spell out, so they
                 // pin nothing here; the WHERE still may.
                 if let (Some(quals), true, false) = (j.quals.as_deref(), j.using_clause.is_empty(), j.is_natural) {
@@ -1579,9 +1599,14 @@ impl<'a> From<'a> {
         let scopes: Vec<OnceCell<Catalog>> = (0..n).map(|_| OnceCell::new()).collect();
         let inside = |i: usize| scopes[i].get_or_init(|| self.inside(i, catalog));
         let varies = self.varying_items(catalog);
+        // Which items stand in every row whatever their joins: the rows a seed is of, none an outer
+        // join may leave as NULLs, and those whose NULLs a WHERE conjunct rejects.
+        let stands: Vec<bool> = (0..n)
+            .map(|i| constant || done[i] || !self.items[i].nullable || self.conjuncts.iter().any(|c| c.may_pin.is_none() && self.null_in(infer::strict_in(c.node), i, catalog)))
+            .collect();
         loop {
             let mut changed = false;
-            let steady: Vec<bool> = done.iter().zip(&varies).map(|(d, v)| *d && !v).collect();
+            let steady = self.fixed(&done, &varies, &stands, catalog);
             for i in 0..n {
                 if done[i] {
                     continue;
@@ -1610,9 +1635,35 @@ impl<'a> From<'a> {
         }
     }
 
+    /// What each item is to a value that reads it, once `done` ones are determined. An outer join whose
+    /// ON reads fixed items alone, but those it may leave as NULLs together, leaves them so in every
+    /// row or in none.
+    fn fixed(&self, done: &[bool], varies: &[bool], stands: &[bool], catalog: &Catalog) -> Vec<Fixed> {
+        let mut fixed: Vec<Fixed> = (0..done.len()).map(|i| if !done[i] || varies[i] { Fixed::No } else if stands[i] { Fixed::Yes } else { Fixed::OrNull }).collect();
+        let alike = |fixed: &[Fixed], (nulled, kept, on): &(std::ops::Range<usize>, std::ops::Range<usize>, Option<&protobuf::Node>)| match on {
+            Some(on) => !calls_volatile(on, catalog) && self.reads(on, catalog).is_some_and(|read| read.iter().all(|(j, _)| nulled.contains(j) || fixed[*j] == Fixed::Yes)),
+            None => kept.clone().all(|j| fixed[j] == Fixed::Yes),
+        };
+        while let Some(i) = (0..fixed.len()).find(|i| fixed[*i] == Fixed::OrNull && self.outer.iter().filter(|join| join.0.contains(i)).all(|join| alike(&fixed, join))) {
+            fixed[i] = Fixed::Yes;
+        }
+        fixed
+    }
+
+    /// Whether one of `strict` is a column of item `i`, by calls of the built-ins alone: what is NULL
+    /// with it is NULL where an outer join leaves the item as NULLs.
+    fn null_in(&self, strict: Vec<infer::Strict>, i: usize, catalog: &Catalog) -> bool {
+        let built_in = |call: &infer::StrictCall| match call.kind {
+            Kind::Cast => catalog.cast_targets.as_ref().is_none_or(|targets| targets.contains(&call.name)),
+            Kind::Function => !catalog.user_functions.contains(&call.name),
+            _ => !catalog.user_operators.contains(&call.name),
+        };
+        strict.iter().any(|s| s.expr.is_none() && s.calls.iter().all(built_in) && self.placed(&s.column.iter().map(String::as_str).collect::<Vec<_>>(), catalog).is_some_and(|(j, _)| j == i))
+    }
+
     /// Whether the equalities pin every column of one of `keys`, the keys of subquery or WITH
     /// query `i` ([`output_keys`]), as [`From::key_pinned`] pins a table's.
-    fn derived_pinned(&self, i: usize, keys: &[Key], done: &[bool], constant: bool, catalog: &Catalog) -> bool {
+    fn derived_pinned(&self, i: usize, keys: &[Key], done: &[Fixed], constant: bool, catalog: &Catalog) -> bool {
         let item = &self.items[i];
         let usable = |c: &Conjunct| match &c.may_pin {
             None => true,
@@ -1786,7 +1837,7 @@ impl<'a> From<'a> {
     }
 
     /// Whether the equalities pin every column of a unique key of item `i`.
-    fn key_pinned(&self, i: usize, rv: &protobuf::RangeVar, done: &[bool], constant: bool, catalog: &Catalog) -> bool {
+    fn key_pinned(&self, i: usize, rv: &protobuf::RangeVar, done: &[Fixed], constant: bool, catalog: &Catalog) -> bool {
         let item = &self.items[i];
         if item.renamed {
             return false;
@@ -1844,21 +1895,24 @@ impl<'a> From<'a> {
     /// ([`From::pinned_by_value`]: `u.id = p.author_id` beside `p.author_id = $1`), or columns of
     /// enclosing queries, and compares under the column's own equality. A bare name for the column is `i`'s: `i` has it, so had
     /// another item it too, the server would have refused the name as ambiguous.
-    fn equates(&self, node: &protobuf::Node, i: usize, relation: &str, column: &str, done: &[bool], catalog: &Catalog) -> bool {
+    fn equates(&self, node: &protobuf::Node, i: usize, relation: &str, column: &str, done: &[Fixed], catalog: &Catalog) -> bool {
         self.equates_as(node, i, column, relation, column, done, catalog)
     }
 
     /// [`From::equates`] for the column item `i` names `name`, which is `column` of `relation`.
     #[allow(clippy::too_many_arguments)]
-    fn equates_as(&self, node: &protobuf::Node, i: usize, name: &str, relation: &str, column: &str, done: &[bool], catalog: &Catalog) -> bool {
+    fn equates_as(&self, node: &protobuf::Node, i: usize, name: &str, relation: &str, column: &str, done: &[Fixed], catalog: &Catalog) -> bool {
         let alias = &self.items[i].alias;
         let is_part = |side: &protobuf::Node| match expression(name) {
             Some(_) => !self.mentions_merged(side) && matches_expression(side, name, alias),
             None => self.own(side, alias).as_deref() == Some(name),
         };
+        // A value of an item that is a row of NULLs in some rows must be NULL there, which equals
+        // nothing: `m.tenant` is, and `coalesce(m.tenant, 1)` is a second value.
+        let one = |value: &protobuf::Node, j: usize| done[j] == Fixed::Yes || done[j] == Fixed::OrNull && self.null_in(infer::answering(value), j, catalog);
         let bounds = |value: &protobuf::Node| {
             self.reads(value, catalog).is_some_and(|read| {
-                read.iter().all(|(j, read)| *j != i && (done[*j] || read.as_deref().is_some_and(|c| self.pinned_by_value(*j, c, catalog))))
+                read.iter().all(|(j, read)| *j != i && (one(value, *j) || read.as_deref().is_some_and(|c| self.pinned_by_value(*j, c, catalog))))
             }) && equality_bounds(catalog, relation, column, value, &|n| self.node_type(n, catalog))
                 && self.keeps_collation(relation, column, value, catalog)
         };
@@ -2005,8 +2059,8 @@ impl<'a> From<'a> {
         if let Some(NodeEnum::ColumnRef(c)) = expr.node.as_ref() {
             let Some((i, column)) = self.column(c, catalog) else { return false };
             let varies = self.varying_items(catalog);
-            let constant: Vec<bool> = constant.iter().zip(&varies).map(|(c, v)| *c && !v).collect();
-            if constant[i] {
+            let constant: Vec<Fixed> = constant.iter().zip(&varies).map(|(c, v)| if *c && !v { Fixed::Yes } else { Fixed::No }).collect();
+            if constant[i] == Fixed::Yes {
                 return true;
             }
             let Source::Relation(rv) = &self.items[i].source else { return false };
@@ -2057,7 +2111,12 @@ impl<'a> From<'a> {
         if parts.len() != c.fields.len() {
             return None;
         }
-        match parts.as_slice() {
+        self.placed(&parts, catalog)
+    }
+
+    /// [`From::column`] of a column by the parts of its name.
+    fn placed(&self, parts: &[&str], catalog: &Catalog) -> Option<(usize, String)> {
+        match parts {
             // A renamed table's columns are not the catalog's; a renamed subquery's go by their new names.
             [q, column] => {
                 let i = self.items.iter().position(|it| it.alias == *q && !(it.renamed && matches!(it.source, Source::Relation(_))))?;
@@ -4957,6 +5016,47 @@ mod tests {
         ] {
             assert_eq!(at(sql), Ok(()), "{sql}");
         }
+    }
+
+    #[test]
+    fn a_value_an_outer_join_may_leave_null_pins_only_where_null_equals_nothing() {
+        let mut c = joined();
+        let at = |c: &Catalog, sql: &str| at_most_one(sql, Dialect::Postgres, &Trust::default(), c);
+        let post = "select u.id, p.id from users u left join posts p on p.author_id = u.id and p.id = 1";
+        for sql in [
+            // One user the post is by, and another by the value that stands in for no post.
+            format!("{post} where u.id = coalesce(p.author_id, 1)"),
+            format!("{post} where u.id = case when p.id is null then 1 else p.author_id end"),
+            format!("{post} join users v on v.id = coalesce(p.author_id, 1) where v.id = u.id"),
+            format!("{post} left join users v on v.id = coalesce(p.author_id, 1) where u.id = v.pinned_post"),
+            "select u.id from posts p right join users u on p.author_id = u.id and p.id = 1 where u.id = coalesce(p.author_id, 1)".into(),
+            "select u.id from users u left join (select author_id from posts limit 1) p on p.author_id = u.id where u.id = coalesce(p.author_id, 1)".into(),
+            "select u.id from users u left join (posts p join comments c on c.post_id = p.id) on p.author_id = u.id and p.id = 1 and c.id = 2 where u.id = coalesce(p.author_id, 1)".into(),
+            "select u.id from users u left join posts p on p.id = 1 and random() > 0.5 where u.id = coalesce(p.author_id, 1)".into(),
+        ] {
+            assert!(at(&c, &sql).is_err(), "{sql}");
+        }
+        for sql in [
+            // NULL equals no id, bare or through built-ins that are NULL with it.
+            format!("{post} where u.id = p.author_id"),
+            format!("{post} where u.id = p.author_id + 0"),
+            format!("{post} where u.id = p.author_id::int8"),
+            format!("{post} left join users v on v.id = p.author_id where u.id = 1"),
+            // The post is there or not beside every row, by an ON of fixed values alone.
+            format!("{post} join users v on v.id = coalesce(p.author_id, 1) where u.id = 1"),
+            "select u.id from users u left join posts p on p.id = 1 where u.id = coalesce(p.author_id, 1)".into(),
+            "select v.id from users u left join (posts p join comments c on c.post_id = p.id) on p.author_id = u.id and p.id = 1 and c.id = 2 join users v on v.id = coalesce(p.author_id, 1) where u.id = 1".into(),
+            // Or there in every row, by the WHERE.
+            "select u.id from users u left join posts p on p.author_id = u.id where p.id = 1 and u.id = coalesce(p.author_id, 1)".into(),
+            format!("{post} where u.id = coalesce(p.author_id, 1) and p.title is not null"),
+        ] {
+            assert_eq!(at(&c, &sql), Ok(()), "{sql}");
+        }
+        // A `+` or a cast of a user's may give NULL a value.
+        c.user_operators.insert("+".into());
+        assert!(at(&c, &format!("{post} where u.id = p.author_id + 0")).is_err());
+        c.cast_targets = Some(HashSet::new());
+        assert!(at(&c, &format!("{post} where u.id = p.author_id::int8")).is_err());
     }
 
     #[test]

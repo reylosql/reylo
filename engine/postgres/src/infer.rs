@@ -5729,7 +5729,7 @@ pub(crate) fn nulls_with(node: &Node, trust: &Trust) -> Vec<Strict> {
 
 /// The columns an expression answers NULL for, as [`nulls_with`] reads them, and the expressions
 /// on the way to them, itself among them: each is NULL wherever the expression is not.
-fn answering(node: &Node) -> Vec<Strict> {
+pub(crate) fn answering(node: &Node) -> Vec<Strict> {
     // In a query, even a typed NULL can become a value on conversion to the CASE's common type.
     answering_with(node, &is_null_constant)
 }

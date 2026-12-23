@@ -1,0 +1,10 @@
+-- A LEFT JOIN's right side is one row beside the rows its ON matches and a row of NULLs beside the
+-- rest. A value of it that is not NULL there is a second value: member 10 is team 2's, so
+-- `coalesce(m.tenant, 1)` is 2 beside team 2 and 1 beside team 1, and finds both.
+create table teams (id int primary key, parent int);
+create table members (id int primary key, tenant int, email text not null, deleted_at timestamptz);
+create unique index members_email on members (email) where deleted_at is null;
+create table notes (id int primary key, member int not null references members (id));
+insert into teams values (1, 2), (2, 1), (3, null);
+insert into members values (10, 2, 'x', null), (11, 2, 'x', now()), (12, 3, 'y', null);
+insert into notes values (100, 10), (101, 12);
