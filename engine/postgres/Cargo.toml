@@ -18,7 +18,7 @@ reylo-engine-build.workspace = true
 reylo-engine-core = { workspace = true, features = ["postgres"] }
 syntax.workspace = true
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "unbounded_depth"] }
 
 [dev-dependencies]
 # The server the lists of strict built-ins are held to (`tests/strict.rs`).

@@ -152,6 +152,9 @@ test("SQLite: text, numbers and truth values a statement writes into JSON are ty
     // Documents that differ only in what they write are one, more than the 64 a value may be among them.
     "states.sql": `select case id ${Array.from({ length: 70 }, (_, i) => `when ${i} then json_object('state', 's${i % 3}', 'n', ${i})`).join(" ")} else json_object('state', 'other', 'n', id) end as doc, json_object('ok', true, 'half', 1.5, 'big', 9007199254740993, 'size', case when id = 1 then 'small' else 'large' end) as fixed from payments order by id\n`,
   };
+  // Doubles whose nearest neighbor a careless reader of their digits gives instead.
+  const doubles = [1.602176634e-19, 6.02214076e23, 7e-25, 1.054571817e-34, 1.5e300];
+  const constants = `select json_object(${doubles.map((n, i) => `'n${i}', ${n}`).join(", ")}) as doc\n`;
   for (const [name, text] of Object.entries(files)) writeFileSync(join(root, name), text);
   writeFileSync(
     join(root, "main.ts"),
@@ -177,6 +180,12 @@ test("SQLite: text, numbers and truth values a statement writes into JSON are ty
     const r = spawnSync(process.execPath, [TSC, "-p", "tsconfig.json", "--runExternalCode", "--pretty", "false"], { cwd: root, encoding: "utf8" });
     assert.equal(r.stdout + r.stderr, "");
     assert.equal(r.status, 0);
+    const typed = types((await declarations(root, { "doubles.sql": constants }))["doubles.sql"]!).at(-1)!;
+    const { doc } = (await on(lite).run(await built(root, "doubles", constants))) as { doc: Record<string, number> };
+    for (const [i, n] of doubles.entries()) {
+      assert.equal(Number(new RegExp(`n${i}: ([^;}]+?) ?[;}]`).exec(typed)?.[1]), n, typed);
+      assert.equal(doc[`n${i}`], n);
+    }
     await closeSessions();
     const rows = (await on(lite).run(await built(root, "methods", files["methods.sql"]))) as { method: unknown }[];
     assert.deepEqual(rows.map((row) => row.method), [{ kind: "card", last4: "4242" }, { kind: "bank", iban: "DE89" }, { kind: "cash", fee: 0 }]);
@@ -985,7 +994,7 @@ test("MySQL: json_array is a tuple of its values, each as inside json_object: a 
 });
 
 test("MySQL: a CASE, an IF or a coalesce of JSON the statement builds is one of its values, each as alone: a DECIMAL its exact digits where every value agrees, a BIGINT past 2^53 - 1 refused, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
-  const own = await mysqlDatabase("reylo_json_choices", "create table entries (id int primary key, tag varchar(20) not null, price decimal(30,12) not null, quantity bigint, code enum('paid','new')); insert into entries values (1, 'bravo', 1234567890123456.123456789012, 9007199254740993, 'new'), (2, 'delta', -100.000000000001, null, null), (3, 'echo', 12.34, 7, 'paid')");
+  const own = await mysqlDatabase("reylo_json_choices", "create table charges (doc json not null, check (json_schema_valid('{\"type\":\"object\",\"properties\":{\"q\":{\"enum\":[1.602176634e-19]}},\"required\":[\"q\"],\"additionalProperties\":false}', doc))); create table entries (id int primary key, tag varchar(20) not null, price decimal(30,12) not null, quantity bigint, code enum('paid','new')); insert into entries values (1, 'bravo', 1234567890123456.123456789012, 9007199254740993, 'new'), (2, 'delta', -100.000000000001, null, null), (3, 'echo', 12.34, 7, 'paid')");
   const root = project(own.url, "mysql2");
   const u = new URL(own.url);
   const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
@@ -998,7 +1007,9 @@ test("MySQL: a CASE, an IF or a coalesce of JSON the statement builds is one of 
   // A branch of text makes the whole text, which a document holds as a string.
   const strings = `select json_object('child', if(id < 2, json_object('x', id), '{}')) as doc from entries order by id\n`;
   try {
-    const declared = await declarations(root, { "shapes.sql": shapes, "costs.sql": costs, "counts.sql": counts, "strings.sql": strings, "tagged.sql": tagged });
+    const declared = await declarations(root, { "shapes.sql": shapes, "costs.sql": costs, "counts.sql": counts, "strings.sql": strings, "tagged.sql": tagged, "charges.sql": "select doc from charges\n" });
+    // A number a CHECK lists is the double nearest it.
+    assert.deepEqual(types(declared["charges.sql"]!).slice(-1), ["export type Row = { doc: { q: 1.602176634e-19 } };"]);
     assert.deepEqual(types(declared["shapes.sql"]!).slice(-1), ['export type Row = { doc: { id: number; ok: boolean } | { tag: string; code: string | null }; next: { v: number } | { missing: number } };']);
     assert.deepEqual(types(declared["costs.sql"]!).slice(-1), ["export type Row = { doc: { tag: string; cost: string } | { id: number; cost: string }; mixed: { cost: number } };"]);
     assert.deepEqual(types(declared["counts.sql"]!).slice(-1), ["export type Row = { doc: { n: number | null } | { tag: string } };"]);
