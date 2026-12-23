@@ -90,6 +90,8 @@ impl Key {
 
 struct Table<'a> {
     qualifier: &'a str,
+    /// The qualifier is an alias, not the table's own name.
+    aliased: bool,
     relation: String,
     keys: Vec<Key>,
 }
@@ -97,8 +99,8 @@ struct Table<'a> {
 pub(crate) struct Keys<'a> {
     statement: &'a Statement,
     tables: Vec<Table<'a>>,
-    /// The table a write sets the columns of, among those its FROM joins; the only one otherwise.
-    target: usize,
+    /// The name a write with a FROM gives the table it sets, bare or bracketed whole.
+    written: Option<(Option<&'a str>, String)>,
     predicates: Vec<&'a Expr>,
     /// Whether the database reads a name in either case ([`KEYS`]).
     folds: bool,
@@ -189,26 +191,17 @@ pub(crate) fn keys<'a>(statements: Option<&'a [Statement]>, binds: bool) -> Opti
     for source in sources {
         let (name, alias) = source?;
         let (last, relation) = named(name)?;
-        tables.push(Table { qualifier: alias.unwrap_or(last), relation, keys: Vec::new() });
+        tables.push(Table { qualifier: alias.unwrap_or(last), aliased: alias.is_some(), relation, keys: Vec::new() });
     }
-    // A write with a FROM names its table by the alias there, or by the name of one it lists once.
-    let target = match written {
-        None => 0,
-        Some(name) => {
-            let (last, relation) = named(name)?;
-            let once = |is: &dyn Fn(&Table) -> bool| {
-                let mut found = tables.iter().enumerate().filter(|(_, t)| is(t)).map(|(i, _)| i);
-                found.next().filter(|_| found.next().is_none())
-            };
-            let alias = if name.0.len() == 1 { once(&|t| t.qualifier == last) } else { None };
-            alias.or_else(|| once(&|t| t.relation == relation))?
-        }
+    let written = match written {
+        None => None,
+        Some(name) => named(name).map(|(last, relation)| Some(((name.0.len() == 1).then_some(last), relation)))?,
     };
     // sp_executesql takes the SQL and declarations, and the describe itself two parameters.
     if tables.is_empty() || tables.len() + 4 > 2100 {
         return None;
     }
-    Some(Keys { statement, tables, target, predicates, folds: false })
+    Some(Keys { statement, tables, written, predicates, folds: false })
 }
 
 fn column(expr: &Expr) -> Option<(Option<&str>, &str)> {
@@ -269,11 +262,23 @@ impl Keys<'_> {
         tables.next().filter(|_| tables.next().is_none())
     }
 
+    /// The table a write sets the columns of: the one it names, or the one its FROM lists by that
+    /// alias or by that whole name. None where the name may be another's too, in any case, as an
+    /// alias that is also a listed table's name.
+    fn target(&self) -> Option<&Table<'_>> {
+        let Some((alias, relation)) = &self.written else { return self.tables.first() };
+        let names = |t: &Table, same: &dyn Fn(&str, &str) -> bool| alias.is_some_and(|a| t.aliased && same(t.qualifier, a)) || same(&t.relation, relation);
+        let mut listed = self.tables.iter().filter(|t| names(t, &|a, b| a.eq_ignore_ascii_case(b)));
+        let table = listed.next().filter(|_| listed.next().is_none())?;
+        names(table, &|a, b| self.same(a, b)).then_some(table)
+    }
+
     fn key<'t>(&self, table: Option<&'t Table>, name: &str) -> Option<&'t Key> {
         table?.keys.iter().find(|k| self.same(&k.column, name))
     }
 
     pub(crate) fn apply(&self, analysis: &mut Analysis, rows: &[Vec<Value>]) {
+        let target = self.target();
         // The core compares repeated parameters use by use, with a separate name for each.
         if analysis.rewritten.order.len() == analysis.rewritten.spans.len() {
             let mut bind = |table: Option<&Table>, name: &str, expr: &Expr| {
@@ -285,7 +290,7 @@ impl Keys<'_> {
             };
             writes(self.statement, |column, value| {
                 if let Some(name) = column.and_then(|c| c.as_ident()) {
-                    bind(self.tables.get(self.target), &name.value, value);
+                    bind(target, &name.value, value);
                 }
             });
             for condition in &self.predicates {
@@ -315,14 +320,14 @@ impl Keys<'_> {
             let written = !matches!(self.statement, Statement::Query(_)) && qualifier.is_some_and(|q| q.eq_ignore_ascii_case("inserted") || q.eq_ignore_ascii_case("deleted"));
             for i in place {
                 let Some(row) = visible.get(i) else { continue };
-                let from = self.tables.iter().enumerate().filter(|(n, t)| if written { *n == self.target } else { qualifier.is_none_or(|q| self.same(t.qualifier, q)) });
+                let from = self.tables.iter().filter(|t| if written { target.is_some_and(|w| std::ptr::eq(*t, w)) } else { qualifier.is_none_or(|q| self.same(t.qualifier, q)) });
                 // Without a qualifier, a renamed column from a view could have a
                 // different name at its point of use than at the reported origin.
                 let unqualified_join = qualifier.is_none() && self.tables.len() > 1;
                 let field = name.or_else(|| row.get(2)?.as_str());
-                let mut key = from.flat_map(|(_, t)| &t.keys).find(|k| k.origin(row) && (!unqualified_join || field.is_some_and(|f| self.same(f, &k.column))));
+                let mut key = from.flat_map(|t| &t.keys).find(|k| k.origin(row) && (!unqualified_join || field.is_some_and(|f| self.same(f, &k.column))));
                 if written && [9, 10, 11, 15, 16].into_iter().all(|n| row.get(n).is_some_and(Value::is_null)) {
-                    key = name.and_then(|name| self.key(self.tables.get(self.target), name));
+                    key = name.and_then(|name| self.key(target, name));
                 }
                 let c = &mut analysis.columns[i];
                 c.identity = key.and_then(|k| k.identity(&c.ty));
@@ -354,5 +359,36 @@ fn comparisons(e: &Expr, bind: &mut impl FnMut(Option<&str>, &str, &Expr)) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_write_with_a_from_sets_the_one_table_its_name_can_mean() {
+        for (sql, exact, folded) in [
+            ("update b set author = @a from posts b join people p on p.id = b.author", Some("[posts]"), Some("[posts]")),
+            ("update posts set author = @a from posts join people p on p.id = posts.author", Some("[posts]"), Some("[posts]")),
+            ("update posts set author = @a from posts b join people p on p.id = b.author", Some("[posts]"), Some("[posts]")),
+            ("update archive.posts set author = @a from archive.posts b join posts p on p.id = b.id", Some("[archive].[posts]"), Some("[archive].[posts]")),
+            ("delete b from posts b join people p on p.id = b.author", Some("[posts]"), Some("[posts]")),
+            ("update B set author = @a from posts b join people p on p.id = b.author", None, Some("[posts]")),
+            // An alias that is another listed table's name, in either case; a table of another
+            // schema; one listed twice, or not at all.
+            ("update b set author = @a from posts b join b x on x.id = b.id", None, None),
+            ("update B set author = @a from posts b join B x on x.id = b.id", None, None),
+            ("update posts set author = @a from archive.posts join people p on p.id = archive.posts.author", None, None),
+            ("update posts set author = @a from posts x join posts y on y.id = x.id", None, None),
+            ("update posts set author = @a from people p", None, None),
+        ] {
+            let statements = crate::batch::parse(sql).unwrap();
+            let mut keys = keys(Some(&statements), true).unwrap_or_else(|| panic!("{sql}"));
+            for (folds, relation) in [(false, exact), (true, folded)] {
+                keys.folds = folds;
+                assert_eq!(keys.target().map(|t| t.relation.as_str()), relation, "{sql}, {folds}");
+            }
+        }
     }
 }

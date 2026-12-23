@@ -192,7 +192,7 @@ select id, user_id from orders where user_id = @user
 
 Reylo distinguishes single-column integer, character, and `uniqueidentifier` primary keys. Each key is named `schema.table.column`. A parameter takes the key's ID type when you write it to the column or compare the two with `=`, `<>`, `in`, or `not in`. The foreign key must be enabled and trusted.
 
-A statement keeps plain types throughout when it has a `with`, a `union`, or a subquery in its `from`, and so does a batch of several statements. A parameter inside any other subquery is plain too.
+A statement keeps plain types throughout when it's a `merge`, has a `with` or a `union`, or reads anything in its `from` but the database's own tables and views. So does a batch of several statements. A parameter in a subquery or an `insert … select` is plain too.
 
 You can pass a plain value or an ID of the right type. Composite and alternate unique keys keep plain types. So do casts, expressions, and views. Widening an ID to a plain primitive loses the distinction. To turn off the check for a project, set [`js.brand_ids`](/docs/configuration#jsbrand_ids) to `false`.
 
