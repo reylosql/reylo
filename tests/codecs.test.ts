@@ -831,7 +831,7 @@ test("Postgres: a numeric beside text the statement writes under the same key of
   const project = { "{}": "12.50", "decimal: string": "12.50", "decimal: number": 12.5, "decimal: decimal.js": new Decimal("12.5"), "decimal: bignumber.js": new BigNumber("12.5"), "decimal: big.js": new Big("12.5") };
   try {
     for (const [codecs, fee] of Object.entries(project)) {
-      const library = typeof fee === "object" ? [codecs.slice("decimal: ".length)] : [];
+      const library = typeof fee === "object" ? [codecs.slice("decimal: ".length), ...(fee instanceof Big ? ["@types/big.js"] : [])] : [];
       const dir = codecProject(own.url, `    ${codecs}\n`, "pg", library);
       const [read, nan, infinity] = [await codecModule(dir, "fees", fees), await codecModule(dir, "nan", apart("NaN")), await codecModule(dir, "infinity", apart("-Infinity"))];
       for (const db of [own.sql, client]) {
