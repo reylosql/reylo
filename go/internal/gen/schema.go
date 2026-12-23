@@ -69,9 +69,10 @@ func schemaMembers(raw json.RawMessage) (members []schemaMember, null bool) {
 		if len(kept) == 0 {
 			return members, null
 		}
-		// Numbers listed over a type of a stated width, as a statement's constants are (1 over an
-		// int4), are read as any number of it.
-		if kind := n.str("type"); n.str("format") != "" && (kind == "integer" || kind == "number") {
+		// Numbers listed over their type, as a statement's constants are (1 over an int4), are read as
+		// any number of it: an integer's of its width, and a float's as a float, which a document may
+		// write 1.0.
+		if kind := n.str("type"); kind == "number" || kind == "integer" && n.str("format") != "" {
 			return append(members, schemaMember{kind: kind, keywords: n}), null
 		}
 		return append(members, schemaMember{values: kept}), null

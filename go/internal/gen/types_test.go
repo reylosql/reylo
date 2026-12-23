@@ -185,6 +185,7 @@ func TestSchemaType(t *testing.T) {
 		// A constant a statement writes into a document is read as its type.
 		{pgx, `{"type": "integer", "format": "int32", "enum": [1]}`, "int32"},
 		{pgx, `{"type": "number", "format": "double", "enum": [1]}`, "float64"},
+		{sqlLib, `{"type": "number", "enum": [1]}`, "JSONFloat"},
 		{pgx, `{"type": "array", "items": {"type": ["string", "null"]}}`, "[]*string"},
 		{pgx, `{"type": "object", "additionalProperties": {"type": ["string", "null"]}}`, "map[string]*string"},
 		{pgx, `{"type": "object", "properties": {"id": {"type": "integer", "format": "int32"}}, "required": ["id"], "additionalProperties": false}`, "QC"},

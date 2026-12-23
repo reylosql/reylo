@@ -130,12 +130,20 @@ fn with_inside(ty: &Type, map: &mut dyn FnMut(&Type) -> Type) -> Type {
 /// Two types, one of which at least lists its values, as one: the type of the two that holds the
 /// values of both, listing them where both do. A database may give a constant a type of its own
 /// beside a column's (MySQL's `0` is a `bigint`, and its `'card'` a `varchar(4)`), and a float's
-/// type holds a whole number, which JSON writes as it writes a float's. A type held to a pattern, a
-/// format or a divisor is sure of no value, since [`Type::holds`] reads none of them.
+/// type holds a whole number, which JSON writes as it writes a float's.
+///
+/// A type is sure to hold a value only where [`Type::holds`] reads all it is held to: not a pattern,
+/// a format or a divisor, nor a float's precision below a double's, which rounds a longer number.
+/// And two types are one only where a document writes both alike: it writes an `oid` as text, and a
+/// type of the user's own, named with its schema, as a cast of its own to JSON may say.
 fn listed(a: &Type, b: &Type) -> Option<Type> {
+    if [a, b].iter().any(|ty| ty.names().iter().any(|name| name == "oid" || name.contains('.'))) {
+        return None;
+    }
     let sure = |ty: &Type| match &ty.kind {
         Kind::String(t) => t.pattern.is_none() && t.media_type.is_none(),
-        Kind::Integer(IntegerType { multiple_of, .. }) | Kind::Float(FloatType { multiple_of, .. }) => multiple_of.is_none(),
+        Kind::Integer(IntegerType { multiple_of, .. }) => multiple_of.is_none(),
+        Kind::Float(FloatType { exponent_bits, mantissa_bits, multiple_of, .. }) => (*exponent_bits, *mantissa_bits) == (11, 52) && multiple_of.is_none(),
         _ => true,
     };
     let holds = |(ty, other): &(&Type, &Type)| {
@@ -220,7 +228,13 @@ mod tests {
         let lower = Type::new(Kind::String(StringType { pattern: Some("^[a-z]+$".into()), ..StringType::default() }));
         assert_eq!(one_of(vec![object(&[("k", text("N/A"))]), object(&[("k", lower)])]).members().len(), 2);
         let fives = Type::new(Kind::Integer(IntegerType { bits: Some(64), multiple_of: Some("5".into()), ..IntegerType::default() }));
-        assert_eq!(one_of(vec![wide("3"), object(&[("n", fives)])]).members().len(), 2);
+        // Nor is it one of a single-precision float's, which may hold no double of its digits, of an
+        // oid's, which a document writes as text, or of a type of the user's own.
+        let single = Type::new(Kind::Float(FloatType { exponent_bits: 8, mantissa_bits: 23, ..FloatType::default() }));
+        let mood = Type::string_of(vec!["happy".into(), "sad".into()]).named("public.mood");
+        for (constant, column) in [(wide("3"), object(&[("n", fives)])), (wide("16777217"), object(&[("n", single)])), (wide("0"), object(&[("n", Type::unsigned(32).named("oid"))])), (wide("0"), object(&[("n", Type::unsigned(32).named("public.ref"))])), (object(&[("m", text("none"))]), object(&[("m", mood)]))] {
+            assert_eq!(one_of(vec![constant.clone(), column.clone()]).members().len(), 2, "{} beside {}", constant.short(), column.short());
+        }
         // Both booleans are the boolean, and what each joins to is a valid type.
         let flag = |b: bool| object(&[("ok", narrow(&Type::boolean(), &[Literal::Boolean(b)]).unwrap())]);
         assert_eq!(shown(&[flag(true), flag(false)]), "{ ok: boolean }");
