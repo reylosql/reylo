@@ -124,7 +124,7 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 			if c.Comment != "" {
 				line = comment(c.Comment, "\t")
 			}
-			tag, err := jsonTag(c.Name, false)
+			tag, err := jsonTag(c.Name, "")
 			if err != nil {
 				return nil, fmt.Errorf("%w: alias the column", err)
 			}

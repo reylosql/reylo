@@ -62,7 +62,7 @@ export default function reylo(options?: PluginOptions) {
             retryWarning = [{ text: "reylo: cannot create a watch retry signal; a rejected watch build may need another edit to restart." }];
           }
         }
-        const result = await (await tooling(dirname(args.path))).bundledModule(args.path, readSqlFile(args.path), build.initialOptions?.absWorkingDir ?? process.cwd(), compilation);
+        const result = await (await tooling(dirname(args.path))).bundledModule(args.path, readSqlFile(args.path), compilation);
         // In watch mode a new analysis of the statement (the type check's, after a migration)
         // rebuilds the module, and so does a change to the project file or a `.env` file.
         const watchFiles = [...result.watched, ...result.missing, ...(signal ? [signal] : [])];
@@ -70,7 +70,7 @@ export default function reylo(options?: PluginOptions) {
           if (!build.initialOptions) throw result.error;
           return { errors: [{ text: result.error.message }], watchFiles, ...(retryWarning && { warnings: retryWarning }) };
         }
-        return { contents: result.code, loader: "js", watchFiles: [result.entry, ...watchFiles], watchDirs: result.directories, ...(retryWarning && { warnings: retryWarning }) };
+        return { contents: result.code, loader: "js", watchFiles: [result.entry, ...watchFiles], ...(retryWarning && { warnings: retryWarning }) };
       });
       // reylo's placeholder takes the project's migrations, for `migrate`.
       build.onLoad({ filter: /embedded-migrations\.[jt]s$/ }, async (args) => {

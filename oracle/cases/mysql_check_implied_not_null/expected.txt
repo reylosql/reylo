@@ -1,0 +1,25 @@
+collated_list.sql: many () -> { name: varchar(≤10)? }
+drafts_not_enforced.sql: many () -> { title: varchar(≤20)? }
+labels_binary.sql: many () -> { tag: varchar(≤10)? }
+labels_case.sql: many () -> { tag: varchar(≤10) }
+left_join_on.sql: many () -> { name: varchar(≤20)? }
+left_join_where.sql: many () -> { name: varchar(≤20) }
+members_active.sql: many () -> { note: varchar(≤20), reason: varchar(≤20)? }
+members_active_true.sql: many () -> { note: varchar(≤20) }
+members_deleted.sql: many () -> { deleted_by: varchar(≤20) }
+members_deleted_since.sql: many (since: datetime) -> { deleted_by: varchar(≤20) }
+members_inactive.sql: many () -> { note: varchar(≤20)?, reason: varchar(≤20) }
+members_nick.sql: many () -> { nick: varchar(≤20) }
+members_nick_left.sql: many () -> { nick: varchar(≤20)? }
+pairs_unknown_branch.sql: many () -> { val: varchar(≤10)? }
+perks_base.sql: many () -> { perk: varchar(≤10)? }
+perks_tier.sql: many () -> { perk: varchar(≤10) }
+select_join.sql: many () -> { name: varchar(≤20), org: varchar(≤20)? }
+select_or.sql: many (id: int32) -> { name: varchar(≤20)? }
+select_param.sql: many (kind: varchar) -> { name: varchar(≤20)?, secret: varchar(≤20)?, user_id: int? }
+select_refresh.sql: many () -> { user_id: int, name: varchar(≤20)? }
+select_service.sql: many (org_id: int32) -> { id: int, name: varchar(≤20), secret: varchar(≤20) }
+select_user.sql: many () -> { name: varchar(≤20)?, user_id: int }
+self_join.sql: many () -> { name: varchar(≤20)? }
+view.sql: many () -> { name: varchar? }
+with_named_like.sql: at_most_one () -> { name: varchar? }

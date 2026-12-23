@@ -1,0 +1,1 @@
+select doc -> 'data' -> 0 ->> 'kind' as first_kind, doc -> 'data' -> -1 -> 'id' as last_id, doc -> 'data' -> 1 ->> 'kind' as second_kind, doc -> 'pair' -> 1 as count, doc -> 'pair' ->> -1 as last, doc -> 'tuple' -> -2 as before_last, doc -> 'dict' -> 0 as not_index, doc -> 'dict' -> '0' as zero_key from docs

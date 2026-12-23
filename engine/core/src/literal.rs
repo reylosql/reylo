@@ -115,6 +115,24 @@ pub fn narrow(ty: &Type, literals: &[Literal]) -> Option<Type> {
     Some(Type { kind: EnumType { ty: Box::new(base.clone()), values }.into_kind(), label, comment: ty.comment.clone().filter(|_| known.is_some()), title: ty.title.clone().filter(|_| known.is_some()), ext: ty.ext.clone().filter(|_| known.is_some()) })
 }
 
+/// The largest whole number a double holds beside every one below it, 2^53 - 1: a client that reads
+/// JSON's numbers as doubles refuses one past it.
+const EXACT: i128 = (1 << 53) - 1;
+
+/// `ty` narrowed to `literals` ([`narrow`]) for a value inside a JSON document the statement
+/// builds. A document's decimal is read by its digits as written (`1.50`), where a list names the
+/// number they are (`1.5`), so it keeps every value; and so does an integer past [`EXACT`], which is
+/// refused rather than read.
+pub fn narrow_inside(ty: &Type, literals: &[Literal]) -> Option<Type> {
+    let narrowed = narrow(ty, literals)?;
+    let kept = match &ty.base().kind {
+        Kind::Decimal(_) => false,
+        Kind::Integer(_) => narrowed.list()?.texts().all(|n| n.parse::<i128>().is_ok_and(|n| n.abs() <= EXACT)),
+        _ => true,
+    };
+    kept.then_some(narrowed)
+}
+
 /// Whether a text type holds a string as written: every character one its code points and its
 /// encoding hold, no longer than its size, in the unit the size counts, and never in a type that
 /// pads every value to one length.
@@ -271,6 +289,13 @@ mod tests {
         assert_eq!(narrow(&int4, &[Literal::Boolean(true), Literal::Boolean(false)]).unwrap().short(), "int4(1 | 0)");
         assert_eq!(narrow(&boolean, &[Literal::Boolean(true), Literal::Boolean(false)]), None);
         assert_eq!(narrow(&Type::uuid(), &[Literal::Text("x".into())]), None);
+        // Inside a document a decimal keeps its digits, and a number no double holds is refused.
+        assert_eq!(narrow_inside(&text, &[Literal::Text("user".into())]), narrow(&text, &[Literal::Text("user".into())]));
+        assert_eq!(narrow_inside(&int4, &[number("1")]).unwrap().short(), "int4(1)");
+        assert_eq!(narrow_inside(&numeric, &[number("1.50")]), None);
+        assert!(narrow_inside(&float8, &[number("1e17")]).is_some());
+        let int8 = Type::integer(64);
+        assert_eq!((narrow_inside(&int8, &[number("9007199254740991")]).is_some(), narrow_inside(&int8, &[number("-9007199254740992")])), (true, None));
         assert_eq!(narrow(&text, &[]), None);
         // A number outside the type's bounds is none of its values.
         let year = Type::new(Kind::Integer(IntegerType { bits: Some(16), bounds: crate::types::Bounds::between("1901", "2155"), ..IntegerType::default() }));

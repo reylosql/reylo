@@ -100,6 +100,8 @@ pub struct Overloads {
     opaque: HashMap<(Kind, String), HashSet<usize>>,
     /// The built-in overloads of those names over the common types.
     builtin: HashMap<(Kind, String), Vec<Builtin>>,
+    /// The type a function returns whichever built-in overload of its name a call resolves to.
+    returns: HashMap<String, u32>,
     /// Per argument type of a user's overload, the built-in types the server converts to it
     /// implicitly, itself included.
     reach: HashMap<u32, HashSet<u32>>,
@@ -116,7 +118,8 @@ pub struct Overloads {
     /// The server version that supplies the built-ins, from the same session query.
     pub(crate) server_version: Option<u32>,
     /// Function names a user's type also has: a call of one argument with no exact match may be a
-    /// cast to it.
+    /// cast to it. No row type's name is here, a table's among them, since Postgres casts to none by a
+    /// call (`FuncNameAsType`).
     typed: HashSet<String>,
     /// Per name and kind, the bits of every user's overload of it, or-ed.
     flags: HashMap<(Kind, String), u32>,
@@ -197,6 +200,7 @@ impl Overloads {
                         }
                     }
                     "any" => out.any.extend(a),
+                    "returns" => out.returns.extend(name.map(str::to_string).zip(a)),
                     "key" => {
                         if let (Some(ty), Some(ok)) = (a, b) {
                             out.keys.insert(ty, ok == 1);
@@ -329,7 +333,7 @@ impl Overloads {
         if operands.iter().any(|o| matches!(o, Operand::Is(t) if self.implicit.contains(t))) {
             return None;
         }
-        Some(None)
+        Some(self.returns.get(name).copied().filter(|_| kind == Kind::Function))
     }
 
     /// Whether the `=` an untyped value beside a column of `ty`, a type of a user's, resolves to is

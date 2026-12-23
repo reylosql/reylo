@@ -5228,7 +5228,7 @@ mod on_turso {
     on!(Turso, sqlite_foreign_key_indexes);
     on!(Turso, a_virtual_tables_own_tables_are_not_in_the_dump, an_external_content_index_is_rebuilt_from_its_rows, a_rebuild_keeps_every_row_where_foreign_keys_are_on, a_rebuild_keeps_tables_that_reference_each_other, a_vector_indexs_own_tables_are_libsqls, libsqls_own_sql_migrates, a_libsql_history_replays_on_a_branch_without_it);
 }
-on!(Mysql, a_failure_that_leaves_part_of_itself_is_seen_by_the_next_deploy);
+on!(Mysql, a_failure_that_leaves_part_of_itself_is_seen_by_the_next_deploy, a_failure_mysql_undid_is_said_to_have_rolled_back);
 on!(Mysql, a_table_comment_is_no_clause_of_its_table);
 on!(Mysql, a_reserved_word_stays_quoted);
 on!(Mysql, a_partition_added_at_run_time_is_data, the_dry_run_tries_pending_migrations_on_a_tables_own_partitions, a_partitions_options_come_and_go_with_it, a_subpartitions_options_come_and_go_with_its_partition);
@@ -5631,6 +5631,54 @@ async fn a_change_that_cant_hold_a_value_fails_on_it_whatever_the_sql_mode() {
     }
 }
 
+/// A shadow database's changes are logged as their files have them, on the server they are made on: a
+/// lock or an algorithm Reylo names to ask what a change blocks, which a replica may refuse where the
+/// server takes it, is in none.
+#[tokio::test(flavor = "current_thread")]
+async fn a_shadow_logs_no_clause_its_files_lack() {
+    let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+    // A server that keeps no log has nothing to hold to this.
+    if p.rows("select @@log_bin as b").await[0].text("b") != "1" {
+        return;
+    }
+    // Tables no other scenario has, by which their changes are found among every one the server logs.
+    let (t, u) = (format!("logged_{}", std::process::id()), format!("logged_too_{}", std::process::id()));
+    let base = format!("create table {t} (id int primary key, n int, s varchar(20), key k (n));\ncreate table {u} (id int primary key, n int);");
+    p.schema(&base);
+    p.file("20261027100000_a.sql", &format!("create table {t} (id int primary key, n int, s varchar(20), key k (n));"));
+    p.file("20261027100001_b.sql", &format!("create table {u} (id int primary key, n int);"));
+    p.relock();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    let at = match p.try_rows("show binary log status").await {
+        Ok(rows) => rows,
+        Err(_) => p.rows("show master status").await,
+    };
+    let (file, position) = (at[0].text("File").to_string(), at[0].text("Position").to_string());
+    // One let through, one that copies its table, one that only renames, and changes under `lock tables`.
+    p.file("20261027110000_c.sql", &format!("alter table {t} add key j (s);"));
+    p.file("20261027110001_d.sql", &format!("-- blocks writes: {u}\nalter table {u} modify column n bigint;"));
+    p.file("20261027110002_e.sql", &format!("-- blocks writes: {t}\nlock tables {t} write;\nalter table {t} add column d int;\nalter table {t} drop key k, add column e int;\nalter table {t} modify column n bigint;\nunlock tables;"));
+    p.file("20261027110003_f.sql", &format!("alter table {u} rename to {u}_2;"));
+    p.schema(&format!("create table {t} (id int primary key, n bigint, s varchar(20), d int, e int, key j (s));\ncreate table {u}_2 (id int primary key, n bigint);"));
+    p.relock();
+    p.output();
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    // Each logged statement opens with the database it ran in; a shadow of this scenario is one that made its table.
+    let logged: Vec<(String, String)> = p.rows(&format!("show binlog events in '{file}' from {position}")).await.iter().filter_map(|r| r.text("Info").strip_prefix("use `")?.split_once("`; ").map(|(d, s)| (d.to_string(), s.to_string()))).collect();
+    let shadows: std::collections::BTreeSet<&String> = logged.iter().filter(|(_, s)| s.starts_with(&format!("create table {t} "))).map(|(d, _)| d).collect();
+    let changes: Vec<&String> = logged.iter().filter(|(d, s)| shadows.contains(d) && s.trim_start().to_lowercase().starts_with("alter table")).map(|(_, s)| s).collect();
+    for made in [format!("alter table {t} add key j (s)"), format!("alter table {u} modify column n bigint"), format!("alter table {t} drop key k, add column e int")] {
+        assert!(changes.iter().any(|s| s.contains(&made)), "{made} is logged: {changes:?}");
+    }
+    // A clause that names either, outside quotes.
+    let names = |s: &str| reylo_migrate::sql::tokenize(s, Dialect::Mysql).windows(2).any(|w| matches!(w[0].upper().as_str(), "LOCK" | "ALGORITHM") && w[1].text == "=");
+    for (statement, named) in [(format!("alter table {t} LOCK = NONE, add key j (s)"), true), (format!("alter table {u} lock=shared, modify column n bigint"), true), ("alter table __reylo_lock_probe_0 algorithm=instant, add column d int".into(), true), (format!("alter table {t} comment 'lock=none'"), false)] {
+        assert_eq!(names(&statement), named, "{statement}");
+    }
+    let named: Vec<&&String> = changes.iter().filter(|s| names(s)).collect();
+    assert!(named.is_empty(), "{named:?}");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn mysql_introspects_and_replays_a_trigger_with_an_unquoted_unicode_name() {
     let Some(mut p) = P::new(Dialect::Mysql).await else { return };
@@ -5703,7 +5751,7 @@ async fn a_changed_trigger_is_made_again_under_a_lock_on_its_table() {
     let out = ran.lines.join("\n");
     assert_eq!(ran.code, 1, "{out}");
     assert_has!(&out, r"Unknown column 'missing' in 'NEW'");
-    assert_has!(&out, r"MySQL commits each statement, so some may already be applied");
+    assert_has!(&out, r"MySQL commits DDL as it runs, so part of it may already be applied\.");
     let recorded = db.rows("select count(*) as n from __reylo_migrations where name = '20991231000000_bad_trigger.sql'").await.unwrap_or_else(|e| panic!("the session's tables are still locked: {e}"));
     assert_eq!(recorded[0].text("n"), "0");
     db.close().await;
@@ -13320,6 +13368,46 @@ mod adversarial {
         // What it left isn't what the last migration that ran left.
         assert_eq!(p.migrate().await, 1);
         assert_has!(p.output(), "was changed outside its migrations");
+    }
+
+    pub async fn a_failure_mysql_undid_is_said_to_have_rolled_back(mut p: P) {
+        p.file("20261027100000_t.sql", "create table t (id int primary key, n int unique);");
+        p.file("20261027100001_m.sql", "create table m (id int primary key) engine = myisam;");
+        p.file("20261027100002_keeps.sql", "create procedure keeps() begin insert into m values (2); commit; set session transaction read only; end");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("insert into t values (1, 10), (2, 20), (3, null)").await;
+        let updates = "update t set n = 11 where id = 1;\nupdate t set n = 11 where id = 2;\n";
+        // Data changes, which run in a transaction; and one DDL statement, which is atomic.
+        for (sql, error) in [(updates, "Duplicate entry"), ("alter table t add column x int, modify n int not null;", "Invalid use of NULL value")] {
+            p.file("20261027110000_change.sql", sql);
+            p.output();
+            assert_eq!(p.migrate().await, 1);
+            let out = p.output();
+            assert!(out.contains(error), "{out}");
+            assert_has!(&out, r"✗ The migration 20261027110000_change\.sql failed and was rolled back\n  [^\n]+\n  Nothing was recorded, so the next deploy runs it again\.");
+            assert_eq!(p.rows("select group_concat(n order by id) as n from t").await[0].text("n"), "10,20");
+            assert!(p.try_rows("select x from t").await.is_err(), "the column was undone with the rest");
+            assert_eq!(p.history().await.len(), 3);
+        }
+        // A table without transactions keeps its row, which the rollback warns of, even in a session
+        // that keeps no warning's text.
+        p.file("20261027110000_change.sql", &format!("set session max_error_count = 0;\ninsert into m values (1);\n{updates}"));
+        assert_eq!(p.migrate().await, 1);
+        assert_has!(p.output(), r"✗ The migration 20261027110000_change\.sql failed\n  [^\n]+\n  MySQL didn't confirm that its changes were rolled back, so check the rows it writes before running it again\.$");
+        assert_eq!(p.rows("select count(*) as n from m").await[0].text("n"), "1");
+        // Reylo reads what follows a procedure with a `case` as part of it; MySQL runs the two apart.
+        p.file("20261027110000_change.sql", "create procedure p(x int)\nbegin\n  case x\n    when 1 then select 1;\n    else select 2;\n  end case;\nend;\nalter table t add column x nope;");
+        assert_eq!(p.migrate().await, 1);
+        assert_has!(p.output(), r"✗ The migration 20261027110000_change\.sql failed\n  [^\n]+\n  MySQL commits DDL as it runs, so part of it may already be applied\.");
+        p.exec("drop procedure p").await;
+        // A procedure that committed before its migration's row is refused leaves its own row.
+        p.file("20261027110000_change.sql", "call keeps();");
+        assert_eq!(p.migrate().await, 1);
+        assert_has!(p.output(), r"✗ The migration 20261027110000_change\.sql failed\n  [^\n]+\n  MySQL didn't confirm that its changes were rolled back, so check the rows it writes before running it again\.$");
+        // A trigger's swap whose first change is refused leaves nothing.
+        p.file("20261027110000_change.sql", "lock tables t write;\nalter table t add column id int;\ndrop trigger t_touch;\nunlock tables;");
+        assert_eq!(p.migrate().await, 1);
+        assert_has!(p.output(), r"✗ The migration 20261027110000_change\.sql failed and was rolled back\n");
     }
 
     pub async fn a_table_comment_is_no_clause_of_its_table(mut p: P) {

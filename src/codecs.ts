@@ -29,7 +29,9 @@
 // Temporal through `globalThis`, where a runtime that has none (Cloudflare Workers) is told so.
 import { bareName, namedFields, type EngineType } from "./engine-type.ts";
 import { fromHex, fromWkb, toHex, toWkb, type Geometry } from "./geojson.ts";
-import { columnKind, DecodeError, describe, isoYear, ParameterError, type Dialect } from "./values.ts";
+import { arrayWriter, writeDate, writeInterval } from "./postgres-values.ts";
+import type { Write } from "./statement.ts";
+import { columnKind, DecodeError, describe, elementKind, isoYear, ParameterError, vectorText, type Dialect } from "./values.ts";
 
 /** The `js.codecs` section as the engine parses it (engine/core/src/config.rs). */
 export type Codecs = {
@@ -274,7 +276,7 @@ export type IpAddress = { Address4: new (text: string) => AddressValue; Address6
 /** An ip-address value: its text as given, the prefix after a slash included, and its prefix's length. */
 type AddressValue = { address: string; subnetMask: number; correctForm(): string };
 /** The classes a module's codecs build values with, which it imports from the app's install: `decimal`, the class of `js.codecs.decimal`'s library, and `inet`, ip-address's module. */
-export type Libraries = { readonly decimal?: DecimalClass; readonly inet?: IpAddress; /** The `TYPES` of the app's `mssql`, which a SQL Server module imports to bind each parameter as its type (src/decode-sqlserver.ts). */ readonly mssql?: unknown };
+export type Libraries = { readonly decimal?: DecimalClass; readonly inet?: IpAddress; /** The `TYPES` of the app's `mssql`, which a SQL Server module imports to bind each parameter as its type (src/drivers-sqlserver.ts). */ readonly mssql?: unknown };
 
 /** A decimal library's codec's package. */
 const libraryOf = (codec: Codec) => codec.slice("decimal:".length) as DecimalLibrary;
@@ -386,14 +388,16 @@ function sameDecimal(text: string, n: number): boolean {
 // without an error (measured on Node 26.11: `23:59:60` is read as `23:59:59`, `08:00:00+02:00` as
 // `08:00:00`, `2016-12-31T10:00` as the date `2016-12-31`, `20161231` as a date), so a value the
 // driver gives in another form is refused rather than changed; the text src/values.ts writes always fits.
-const DAY = String.raw`(?:\d{4}|[+-]\d{6})-\d\d-\d\d`;
-const CLOCK = String.raw`\d\d:\d\d(?::[0-5]\d(?:\.\d{1,9})?)?`;
-const SHAPE: Partial<Record<Codec, RegExp>> = {
-  date: new RegExp(`^${DAY}$`),
-  time: new RegExp(`^${CLOCK}$`),
-  datetime: new RegExp(`^${DAY}[T ]${CLOCK}$`),
-  instant: new RegExp(`^${DAY}[T ]${CLOCK}(?:Z|[+-]\\d\\d(?::?\\d\\d)?)$`, "i"),
-};
+const SHAPE: Partial<Record<Codec, RegExp>> = /* @__PURE__ */ (() => {
+  const day = String.raw`(?:\d{4}|[+-]\d{6})-\d\d-\d\d`;
+  const clock = String.raw`\d\d:\d\d(?::[0-5]\d(?:\.\d{1,9})?)?`;
+  return {
+    date: new RegExp(`^${day}$`),
+    time: new RegExp(`^${clock}$`),
+    datetime: new RegExp(`^${day}[T ]${clock}$`),
+    instant: new RegExp(`^${day}[T ]${clock}(?:Z|[+-]\\d\\d(?::?\\d\\d)?)$`, "i"),
+  };
+})();
 
 /** The value a position of `codec` holds, from the one src/values.ts decoded; null stays null, and an array is decoded element by element. `libraries`: the classes the module imports. */
 export function decodeCodec(codec: Codec, v: unknown, column: string, libraries?: Libraries): unknown {
@@ -491,17 +495,6 @@ export function decodePlan(plan: Plan, v: unknown, column: string, libraries?: L
   const u = v as { tag?: unknown; value: unknown };
   const p = typeof u.tag === "string" ? plan.tags[u.tag] : undefined;
   return p === undefined ? u : { ...u, value: decodePlan(p, u.value, column, libraries) };
-}
-
-/** Each column of every row a plan names given its codecs, in place. */
-export function decodeCodecs(rows: unknown[], plans: Readonly<Record<string, Plan>>, libraries?: Libraries): unknown[] {
-  const entries = Object.entries(plans);
-  for (const row of rows) {
-    if (row === null || typeof row !== "object") continue;
-    const r = row as Record<string, unknown>;
-    for (const [column, plan] of entries) if (Object.hasOwn(r, column)) r[column] = decodePlan(plan, r[column], column, libraries);
-  }
-  return rows;
 }
 
 const tag = (v: unknown) => Object.prototype.toString.call(v);
@@ -644,12 +637,23 @@ function pastMicroseconds(codec: Codec, v: unknown): boolean {
   return codec === "duration" && t.nanoseconds! % 1000 !== 0;
 }
 
+/** The writer of a value bound where no statement gives it a type: its codecs', then the one a parameter of its type has (src/resolve-postgres.ts, src/resolve-mysql.ts). */
+function writerOf({ plan, kind }: Binding, dialect: Dialect): Write {
+  const element = elementKind(kind);
+  const own: Write | undefined = typeof plan === "string" && plan.startsWith("vector:") ? (v) => (Array.isArray(v) ? vectorText(v) : v) : dialect !== "postgres" ? undefined : element === "interval" ? writeInterval : /^(?:date|timestamp|timestamptz)$/.test(element) ? writeDate : undefined;
+  const write = kind !== element && dialect === "postgres" && element !== "float" ? arrayWriter(own, ",", element) : own;
+  return (v, name, bound) => {
+    const coded = encodePlan(plan, v, name, dialect);
+    return write ? write(coded, name, bound) : coded;
+  };
+}
+
 /**
- * `js.codecs` at run time, `codecRuntime` from "reylo": a build step's module passes it to its
- * define function where its statement holds a value a codec gives another type, so that an app none
- * of whose statements has one bundles none of this module.
+ * `js.codecs` for a clause's values (src/clauses-core.ts), which no statement gives a type: a
+ * build step's module passes it to its query where its statement holds a value a codec gives
+ * another type, so that an app none of whose statements has one bundles none of this module.
  */
-export const codecRuntime = { decodePlan, decodeCodecs, encodePlan, bindingOf };
+export const codecRuntime = { bindingOf, writerOf };
 
 /**
  * The codecs whose type is a class of its own, so that a value names its codec by its class alone,
@@ -659,7 +663,7 @@ export const codecRuntime = { decodePlan, decodeCodecs, encodePlan, bindingOf };
  * MySQL keeps no instant (its TIMESTAMP is the session's wall-clock time), no time of day (its
  * TIME is a duration) and no network address.
  */
-export const CLASS_TYPES: Readonly<Partial<Record<Codec, Readonly<Partial<Record<Dialect, EngineType>>>>>> = {
+export const CLASS_TYPES: Readonly<Partial<Record<Codec, Readonly<Partial<Record<Dialect, EngineType>>>>>> = /* @__PURE__ */ (() => ({
   date: { postgres: { kind: "date", label: "date" }, mysql: { kind: "date", label: "date" } },
   time: { postgres: { kind: "time", label: "time" } },
   datetime: { postgres: { kind: "datetime", label: "timestamp" }, mysql: { kind: "datetime", label: "datetime" } },
@@ -672,7 +676,7 @@ export const CLASS_TYPES: Readonly<Partial<Record<Codec, Readonly<Partial<Record
   },
   "vector:float16": { postgres: { kind: "array", label: "halfvec", element: { type: { kind: "float", exponent_bits: 5, mantissa_bits: 10 } } } },
   "inet:ip-address": { postgres: { kind: "union", label: "inet", members: [{ kind: "string", format: "ipv4" }, { kind: "string", format: "ipv6" }] } as EngineType },
-};
+}))();
 
 /** The codec whose class `v` is a value of, told as a parameter of the codec tells it: a Temporal value, a decimal library's, a vector's typed array, an ip-address; undefined for any other value. */
 function classCodec(v: unknown): Codec | undefined {
@@ -764,7 +768,7 @@ export function encodePlan(plan: Plan, v: unknown, name: string, dialect: Dialec
 type B64 = { prototype: { toBase64?: (this: Uint8Array) => string }; fromBase64?: (s: string) => Uint8Array };
 type BufferClass = { from(data: Uint8Array | string, encoding?: string): Uint8Array & { toString(encoding: string): string } };
 const U8 = Uint8Array as unknown as B64;
-const NodeBuffer = (globalThis as { Buffer?: BufferClass }).Buffer;
+const NodeBuffer = /* @__PURE__ */ (() => (globalThis as { Buffer?: BufferClass }).Buffer)();
 const g = globalThis as unknown as { btoa(s: string): string; atob(s: string): string };
 
 function base64(bytes: Uint8Array): string {

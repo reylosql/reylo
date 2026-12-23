@@ -1,0 +1,1 @@
+select app.json_strip_nulls(json_build_object('bio', m.bio)) as o, json_build_object('k', app.json_strip_nulls(json_build_object('bio', m.bio))) as nested, pg_catalog.json_strip_nulls(json_build_object('bio', m.bio)) as builtin from member m

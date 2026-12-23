@@ -3,7 +3,7 @@
 // of the oracle's cases and the spec's examples, each analyzed on a database of its own, and with
 // the project file's every codec on. The content mapper's own tests check the rest: each statement
 // they type is also printed by the binary and compared (`transform` in tests/helpers.ts).
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -15,8 +15,11 @@ import { Session } from "../src/analyze.ts";
 import type { Codecs } from "../src/codecs.ts";
 import type { Analysis, Dialect } from "../src/engine-core.ts";
 import { nativeBinary } from "../src/native.ts";
-import { clickhouseDatabase, clickhouseLive, closeSessions, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
+import { clickhouseDatabase, clickhouseLive, closeSessions, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, removeFixture, ROOT } from "./helpers.ts";
 import { typescriptOf } from "./typescript-format.ts";
+
+const fixtures = mkdtempSync(join(tmpdir(), "reylo-ts-"));
+after(() => removeFixture(fixtures));
 
 /** Every codec of `js.codecs` set to a type other than its default. */
 const CODECS: Codecs = { decimal: "number", bytes: "string", date: "Temporal.PlainDate", time: "Temporal.PlainTime", datetime: "Temporal.PlainDateTime", instant: "Temporal.Instant", duration: "Temporal.Duration", set: "Array", vector: "TypedArray", geometry: "GeoJSON", inet: "ip-address" };
@@ -27,10 +30,10 @@ function projects(): { plain: string; codecs: string } {
   // engine's analysis alone, as the binary prints it: an app on node:sqlite would have it refuse
   // the oracle's calls of libSQL's and sqlean's functions (src/sqlite-drivers.ts).
   const manifest = JSON.stringify({ devDependencies: { "@types/bun": "*" } });
-  const plain = mkdtempSync(join(tmpdir(), "reylo-ts-plain-"));
+  const plain = mkdtempSync(join(fixtures, "plain-"));
   writeFileSync(join(plain, "package.json"), manifest);
   writeFileSync(join(plain, ".reylo.yaml"), "");
-  const codecs = mkdtempSync(join(tmpdir(), "reylo-ts-codecs-"));
+  const codecs = mkdtempSync(join(fixtures, "codecs-"));
   writeFileSync(join(codecs, "package.json"), manifest);
   writeFileSync(join(codecs, ".reylo.yaml"), `allow_nested_arrays: true\njs:\n  brand_ids: false\n  codecs:\n${Object.entries(CODECS).map(([k, v]) => `    ${k}: ${v}\n`).join("")}`);
   return { plain, codecs };
@@ -82,7 +85,7 @@ function oracleCases(): Case[] {
 /** The spec's examples of the databases Reylo runs, each its schema and one statement, written into files of their own. */
 function specExamples(): Case[] {
   const examples = JSON.parse(readFileSync(join(ROOT, "spec", "examples.json"), "utf8")) as Record<string, { database: string; setup?: string; statement: string }>;
-  const dir = mkdtempSync(join(tmpdir(), "reylo-ts-spec-"));
+  const dir = mkdtempSync(join(fixtures, "spec-"));
   return Object.entries(examples).flatMap(([name, e]): Case[] => {
     const dialect = e.database as Dialect;
     if (!["postgres", "mysql", "sqlite", "clickhouse"].includes(dialect)) return [];
@@ -98,7 +101,7 @@ async function databaseOf(c: Case, n: number): Promise<{ url: string; drop(): Pr
     if (c.dialect === "postgres") return await postgresDatabase(`reylo_ts_${n}`, c.setup);
     if (c.dialect === "mysql") return await mysqlDatabase(`reylo_ts_${n}`, c.setup);
     if (c.dialect === "clickhouse") return await clickhouseDatabase(`reylo_ts_${n}`, c.setup);
-    const file = join(mkdtempSync(join(tmpdir(), "reylo-ts-sqlite-")), "app.db");
+    const file = join(mkdtempSync(join(fixtures, "sqlite-")), "app.db");
     const db = new DatabaseSync(file);
     try {
       db.exec(c.setup);
@@ -113,7 +116,6 @@ async function databaseOf(c: Case, n: number): Promise<{ url: string; drop(): Pr
 
 /** Each case's statements printed by the binary under both projects, against the renderer's text of the content mapper's own analysis of each. */
 async function check(cases: Case[]): Promise<{ statements: number; skipped: string[]; differences: string[] }> {
-  const { plain, codecs } = projects();
   const skipped: string[] = [];
   const differences: string[] = [];
   let statements = 0;
@@ -121,6 +123,9 @@ async function check(cases: Case[]): Promise<{ statements: number; skipped: stri
   const work = async () => {
     for (let n = next++; n < cases.length; n = next++) {
       const c = cases[n]!;
+      // Six sessions writing to one cache invalidate each other's directory listings.
+      // Give each database its own projects so a lookup never scans another case's files.
+      const { plain, codecs } = projects();
       const db = await databaseOf(c, n);
       if (typeof db === "string") {
         skipped.push(`${c.name}: ${db.split("\n")[0]}`);

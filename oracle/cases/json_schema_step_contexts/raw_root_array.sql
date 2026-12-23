@@ -1,0 +1,1 @@
+select g #>> '{1,0}' as one_zero, g -> 1 ->> -1 as one_last, g #> '{-1,0}' as last_zero, g #> '{0,-1}' as zero_last, g #> '{-2,-1}' as back, g -> 0 -> -1 as zero_last_arrows, g #>> '{0,2}' as zero_two from grid

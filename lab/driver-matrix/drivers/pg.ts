@@ -1,6 +1,6 @@
 // node-postgres (pg) against the shared local Postgres: Pool, a connected Client, a checked-out
-// PoolClient, and a PoolClient inside BEGIN/COMMIT.
-import { args, lazy, manualTx, notRun, requireFrom, runJob } from "../lib/harness.ts";
+// PoolClient, and a PoolClient inside BEGIN/COMMIT, through reylo/pg; and db.stream() on a Pool of one.
+import { args, lazy, manualTx, notRun, oneConnection, requireFrom, runJob } from "../lib/harness.ts";
 
 const a = args();
 const meta = { pkg: "pg", version: a.version!, target: "Postgres 14 (local)" };
@@ -35,6 +35,7 @@ await runJob(meta, async () => {
   return {
     ...meta,
     dialect: "postgres",
+    adapter: "pg",
     count: async (tag) => (await pool.query("select count(*)::int as n from driver_matrix.scratch where tag = $1", [tag])).rows[0].n,
     shapes: [
       { name: "Pool", kind: "async", scope: (fn) => fn(pool) },
@@ -70,6 +71,10 @@ await runJob(meta, async () => {
         },
         tx: manualTx(manual),
       },
+      oneConnection(() => {
+        const one = new pg.Pool({ connectionString: url, max: 1, connectionTimeoutMillis: 10000 });
+        return { client: one, close: () => one.end() };
+      }),
     ],
     close: async () => {
       await pool.end();

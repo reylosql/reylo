@@ -5,18 +5,16 @@
 // A driver that supports it runs the statement with `encode`'s values, reads every row as an
 // array of raw values with its own conversions off, and returns what `decode` returns.
 //
-// Every Reylo query is one, with the same input and output as `.run()`: `encode` binds as
-// `.run()` binds, its checks included, and `decode` gives each value its kind and the result its
-// cardinality as `.run()` does. One thing `.run()` does needs its client, and a Standard Query,
-// which has none, does not do it: on MySQL it keeps a DATETIME's, TIMESTAMP's or TIME's fraction
-// digits as the driver read them, which are the column's own over the text protocol, while
-// mysql2's binary protocol drops, before 3.25, trailing zeros (`.000`) that `.run()` writes back
-// from the column's metadata. A ClickHouse query alone maps no values: it binds none in a list and reads
-// none raw, so its `encode`, `decode` and `output` throw and it has no `columns` (`standardQuery`).
-import { codecsOf, compile, jsonReaderOf, rawStatement, sentText, type Dialect, type QueryModule } from "./execute.ts";
+// Every Reylo query is one, with the same input and output as an adapter gives it. What an adapter
+// takes from its driver's result, a Standard Query has none of: on MySQL a DATETIME's, a
+// TIMESTAMP's and a TIME's fraction digits are as the driver read them. A ClickHouse query alone
+// maps no values: it names and types each parameter in the statement and takes its value as a
+// setting of the request, and its result is one body in its binary format.
+import type { Dialect } from "./definition.ts";
+import { textOf } from "./postgres-values.ts";
 import type { StandardTypedV1 } from "./standard.ts";
-import { lastOfEach, rowOf, type RowBuilder } from "./row.ts";
-import { DecodeError, holdsDecimal } from "./values.ts";
+import { columnNames, encode, materialize, oneValue, rowsOf, sent, type Statement } from "./statement.ts";
+import { DecodeError } from "./values.ts";
 
 /** The Standard Query interface: a statement a driver can execute, as a typed function from an input to an output. */
 export interface StandardQueryV1<Input = unknown, Output = Input, D extends StandardQueryV1.Dialect = StandardQueryV1.Dialect>
@@ -128,102 +126,46 @@ export declare namespace StandardQueryV1 {
     : [input: StandardTypedV1.InferInput<Q>];
 }
 
-const notText = (name: string): never => {
-  throw new DecodeError(`Column "${name}" is not in Postgres's text form: a driver hands a Standard Query each value's text.`);
-};
-
-const columnCount = (columns: number, got: number) => new DecodeError(`The statement selects ${columns} columns, and a row has ${got}.`);
-
-/**
- * The query members of a module: `encode` through `.run()`'s own binding, `decode` through its
- * decoders, then `materialize`, which applies the cardinality as `.run()` does.
- */
-export function standardQuery<D extends Dialect, Output>(module: QueryModule<D>, materialize: (rows: Record<string, unknown>[]) => Output): StandardQueryV1.Query<Output, D> & { output(rows: readonly Record<string, unknown>[]): Output } {
-  let text: string | undefined;
-  let build: RowBuilder | undefined;
-  const dialect: Dialect = module.dialect;
-  // ClickHouse names and types each parameter in the statement and takes its value as a setting of
-  // the request, and returns a result as one body in its binary format, which `.run()` reads. A
-  // list of values to bind and rows of raw values are neither, so its query says what it is, its
-  // text and its cardinality, and maps no values: a driver's own reading of a value, a UInt64 as
-  // a number, say, would pass for the value the type names.
+/** The query members of a statement: the encode and the decode its adapters run, with no driver between them. */
+export function standardQuery<D extends Dialect>(q: Statement<D>): StandardQueryV1.Query<any, D> {
+  const of = q.source ? `${q.source}: ` : "", postgres = q.dialect === "postgres", names = columnNames(q);
   const unmapped = (): never => {
-    throw new TypeError(`${module.source ? `${module.source}: ` : ""}A Standard Query maps no values on ClickHouse, whose parameters are named in the statement and whose result comes in its binary format: run the query with .run().`);
+    throw new TypeError(`${of}A Standard Query maps no values on ClickHouse: run the query with reylo/clickhouse.`);
   };
-  const mapped = dialect !== "clickhouse";
-  // Each column's decoder, which `decode` runs on every value and `columns` hands a driver, from
-  // the dialect's half of the run time: Postgres's reads the value's text, MySQL's whatever form
-  // the driver read. SQLite's is `.run()`'s own reading, its refusals of a storage class the
-  // column's type does not allow included. Its default suits a driver whose integer mode is
-  // unknown: a BigInt is read exact, and a number past 2^53 in an INTEGER column is refused as a
-  // rounded one. They are built on first use, not when the query is defined, so that defining one
-  // costs nothing and refuses nothing. A column a later one of its name replaces in the row is never
-  // returned, so, as in `.run()`, it is held to no dimensions.
-  let decoders: ((v: never) => unknown)[] | undefined;
-  const decodersOf = () => {
-    if (decoders) return decoders;
-    const kept = new Set(lastOfEach(module.columns!.map(([name], i) => [name, i] as const)).map(([, i]) => i));
-    return (decoders = module.columns!.map(([name, kind, delim], i): ((v: never) => unknown) => {
-      const at = module.nonFinite?.[i] ?? undefined;
-      const inJson = at === undefined ? undefined : (v: unknown) => jsonReaderOf(module)(v, at, name);
-      // Postgres's decoder reads a document's plan itself, before an array's dimensions; on MySQL and SQLite it is read here, as `.run()` reads it.
-      // A document that holds a decimal is read with its numbers' texts (src/values.ts, `exactJson`).
-      const read = module.runtime.decoder(name, kind, delim, dialect === "postgres" ? inJson : undefined, module.nestedArrays, !kept.has(i), module.dimensions, at !== undefined && holdsDecimal(at));
-      const decode = inJson === undefined || dialect === "postgres" ? read : (v: never) => inJson(read(v));
-      // A family the project file's `js.codecs` gives another type takes it here too, as in `.run()` (src/codecs.ts).
-      const plan = module.codecs?.[name];
-      return plan === undefined ? decode : (v) => codecsOf(module).decodePlan(plan, decode(v), name, module.libraries);
-    }));
-  };
-  const columns = mapped ? module.columns?.map(([name], i) => Object.freeze({ name, decode: (v: never) => decodersOf()[i]!(v) }) as StandardQueryV1.Column<D>) : undefined;
-  // A closure, not `this`: a driver may take `encode` off the object.
-  // The statement as Reylo sends it, the comment naming its file included, as `.run()` sends it.
-  const statementText = () => (text ??= sentText(module, compile(module).text));
+  const mapped = q.dialect !== "clickhouse";
+  const text = (v: unknown, name: string) => (!postgres || typeof v === "string" ? v : (() => {
+    throw new DecodeError(`Column "${name}" is not in Postgres's text form: a driver hands a Standard Query each value's text.`);
+  })());
   return {
-    dialect: module.dialect,
-    ...(module.cardinality === undefined ? {} : { cardinality: module.cardinality }),
-    ...(module.key === undefined ? {} : { key: module.key }),
-    ...(columns === undefined ? {} : { columns: Object.freeze(columns) }),
-    output: (rows) => (mapped ? materialize(rows as Record<string, unknown>[]) : unmapped()),
-    ...(module.ordered ? { ordered: true as const } : {}),
+    dialect: q.dialect,
     get text() {
-      return statementText();
+      return sent(q);
     },
-    encode(input) {
+    encode(input = {}) {
       if (!mapped) unmapped();
-      const bound = rawStatement(module, input === undefined ? {} : input);
-      // A structured parameter in a MySQL insert writes its column lists again for the keys a call
-      // carries, so its text depends on the input: such a statement runs through `.run()`.
-      if (bound.text !== statementText()) throw new TypeError(`${module.source ? `${module.source}: ` : ""}This statement's text depends on its input (a structured parameter in an insert names the keys it carries), so it runs through .run(), not as a Standard Query.`);
-      return bound.values as StandardQueryV1.RawValue<D>[];
+      const { text, values } = encode(q, input);
+      // A structured insert's text names the keys its input carries, and SQL Server's driver declares each parameter, whose length a result's type may follow.
+      if (text !== q.sql || q.declare?.some((d) => typeof d === "object" && d[3])) throw new TypeError(`${of}This statement's text, or how a parameter of it is declared, depends on its input, so an adapter runs it, not a Standard Query.`);
+      // A number the input holds goes as one: a driver a Standard Query runs on may bind no BigInt.
+      const given = (v: unknown, i: number): unknown => {
+        const at = q.params[i]!, [name] = (typeof at === "number" ? q.params[at] : at) as readonly [string];
+        return typeof v === "bigint" && typeof (input as Record<string, unknown>)[name] !== "bigint" && Number.isSafeInteger(Number(v)) ? Number(v) : v;
+      };
+      return (postgres ? values.map(textOf) : values.map(given)) as never;
     },
     decode(rows) {
       if (!mapped) unmapped();
-      const names = module.columns;
-      if (names === undefined) throw new TypeError("A query defined by hand without its columns cannot map rows to its output: a module a build step writes carries them.");
-      const n = names.length;
-      const fns = decodersOf() as ((v: unknown) => unknown)[];
-      // Each row's values, decoded into one array the builder copies from.
-      const values = new Array<unknown>(n);
-      build ??= module.row ?? rowOf(names.map(([name]) => name));
-      const out = new Array<Record<string, unknown>>(rows.length);
-      for (let r = 0; r < rows.length; r++) {
-        const raw = rows[r]!;
-        if (raw.length !== n) throw columnCount(n, raw.length);
-        // Postgres's values are text, each checked where its decoder takes it.
-        if (dialect === "postgres")
-          for (let i = 0; i < n; i++) {
-            const v = raw[i];
-            values[i] = v === null || v === undefined ? null : typeof v === "string" ? fns[i]!(v) : notText(names[i]![0]);
-          }
-        else
-          for (let i = 0; i < n; i++) {
-            const v = raw[i];
-            values[i] = v === null || v === undefined ? null : fns[i]!(v);
-          }
-        out[r] = build(values);
-      }
-      return materialize(out);
+      if (q.count === 0) return undefined;
+      if (!q.row) throw new TypeError(`${of}A query defined by hand without its columns maps no rows to its output.`);
+      return materialize(q, rowsOf(q, rows.map((row) => {
+        if (row.length !== names.length) throw new DecodeError(`The statement selects ${names.length} columns, and a row has ${row.length}.`);
+        return row.map((v, i) => (v === null || v === undefined ? null : text(v, names[i]!)));
+      })));
     },
+    output: (rows) => (mapped ? materialize(q, oneValue(q) ? rows.map((row) => row[names[0]!]) : (rows as unknown[])) : unmapped()),
+    cardinality: q.count === undefined ? "many" : (["none", "one", "maybeOne"] as const)[q.count],
+    ...(q.key && { key: q.key }),
+    ...(q.ordered && { ordered: true as const }),
+    ...(mapped && (q.row || q.count === 0) && { columns: Object.freeze(names.map((name, i) => Object.freeze({ name, decode: (v: unknown) => (v === null ? v : (text(v, name), q.read?.[i] ? q.read[i](v, name) : v)) }))) as never }),
   };
 }

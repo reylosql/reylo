@@ -1,0 +1,1 @@
+select v -> 0 as v0, v -> -1 as vlast, v ->> 0 as vtext, v #> '{0}' as vpath, v[0] as vsub, v #> '{}' as vwhole, v #>> '{}' as vwhole_text, jsonb_extract_path_text(v, variadic '{}') as vfn, jsonb_extract_path(v, '0') as vfn0, v -> 1 as v1, (v -> -1)::text as vcast from vals

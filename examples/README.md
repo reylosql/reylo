@@ -23,7 +23,9 @@ Every example has the same two tables, `users` and `posts`, and the same three q
 
 ## Using one in your own project
 
-Open the example for your setup and read its README's "How Reylo is wired in": every line Reylo needs, file by file, with the reason for each. Copy those lines, and install the packages from npm instead of copying the example's dependencies, which link this repository's builds:
+For the latest npm version, use the [released examples](https://github.com/reylosql/reylo/tree/release/examples) or the [NestJS quickstart](./nestjs#run-it). The examples on `main` can use unreleased APIs.
+
+Each README explains the setup under "How Reylo is wired in". Install the packages from npm instead of copying the local links:
 
 ```sh
 npm install reylo

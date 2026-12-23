@@ -16,8 +16,7 @@ use sqlparser::ast::{BinaryOperator, Expr, FromTable, JoinConstraint, JoinOperat
 /// pointing at such a primary key. Count *all* references before filtering: a disabled constraint
 /// or an invisible target cannot make another reference unambiguous. A column in both a primary
 /// and a foreign key is neither's. Only names in the current database are looked up by object id.
-/// `folds` is whether the database reads a name in either case, as its default collation compares
-/// the two literals (`i` and `I`, which a Turkish one keeps apart).
+/// `folds` is whether the database reads a name in either case ([`crate::cardinality::IGNORES_CASE`]).
 const KEYS: &str = "pk as (
     select i.object_id, i.index_id, k.column_id
     from sys.indexes i join sys.index_columns k on k.object_id = i.object_id and k.index_id = i.index_id
@@ -25,7 +24,7 @@ const KEYS: &str = "pk as (
       and not exists (select 1 from sys.index_columns z where z.object_id = i.object_id and z.index_id = i.index_id and z.key_ordinal > 1)
 ), ids (slot, db, owner_schema, owner_table, col, ty, key_schema, key_table, key_name, folds) as (
 select t.slot, db_name(), object_schema_name(c.object_id), object_name(c.object_id), c.name, type_name(c.system_type_id),
-       object_schema_name(p.object_id), object_name(p.object_id), p.name, case when N'i' = N'I' then 1 else 0 end
+       object_schema_name(p.object_id), object_name(p.object_id), p.name, case when N'id' = N'ID' collate catalog_default then 1 else 0 end
 from requested t join sys.columns c on c.object_id = object_id(t.relation, N'U')
 left join sys.foreign_key_columns r on r.parent_object_id = c.object_id and r.parent_column_id = c.column_id
 left join sys.foreign_keys f on f.object_id = r.constraint_object_id

@@ -1,0 +1,1 @@
+select if(count(*) >= 0, json_object('t', any_value(tag)), json_array()) as doc, coalesce(json_arrayagg(id), json_object('t', any_value(tag))) as fallback, if(count(*) >= 0, json_object('t', now() is not null), json_array()) as constant, if(count(*) >= 0, json_object('id', uuid()), json_array()) as uuids from entries

@@ -39,12 +39,15 @@ pub(crate) struct Views<'a> {
     /// Each view's columns in order, in lower case, which name its query's select list by place:
     /// the server stores a view's column list apart from its query.
     pub(crate) columns: HashMap<String, Vec<String>>,
+    /// The columns of the query's own tables that a CHECK holds to a value in every row its WHERE
+    /// keeps ([`crate::implied`]), each by its table's name in the FROM and its own.
+    pub(crate) checked: Vec<Vec<String>>,
 }
 
 impl<'a> Views<'a> {
     /// The views `viewed` names, with no query of any held.
     pub(crate) fn over(viewed: &'a crate::mysql::Views) -> Views<'a> {
-        Views { viewed, schema: None, definitions: HashMap::new(), columns: HashMap::new() }
+        Views { viewed, schema: None, definitions: HashMap::new(), columns: HashMap::new(), checked: Vec::new() }
     }
 
     /// The query and columns held of the view a name reads: the one view of [`Views::schema`] the
@@ -70,7 +73,7 @@ impl<'a> Views<'a> {
 type With<'a> = (&'a Cte, bool);
 
 /// The WITH queries a query declares.
-fn declared(q: &Query) -> impl Iterator<Item = With<'_>> {
+pub(crate) fn declared(q: &Query) -> impl Iterator<Item = With<'_>> {
     q.with.iter().flat_map(|w| w.cte_tables.iter().map(move |c| (c, w.recursive)))
 }
 
@@ -479,7 +482,7 @@ fn reads_itself(cte: &Cte) -> bool {
 
 /// The names of the FROM items an outer join of `from` may null-extend: a LEFT JOIN's right side
 /// and a RIGHT JOIN's left side, through nested joins.
-fn nulled(from: &[TableWithJoins]) -> Vec<String> {
+pub(crate) fn nulled(from: &[TableWithJoins]) -> Vec<String> {
     fn of(item: &TableWithJoins, out: &mut Vec<String>) {
         for (i, join) in item.joins.iter().enumerate() {
             match &join.join_operator {
@@ -516,7 +519,7 @@ fn renamed(alias: Option<&ast::TableAlias>) -> Vec<String> {
 }
 
 /// The FROM items of a factor, through its nested joins.
-fn flatten<'a>(factor: &'a TableFactor, out: &mut Vec<&'a TableFactor>) {
+pub(crate) fn flatten<'a>(factor: &'a TableFactor, out: &mut Vec<&'a TableFactor>) {
     match factor {
         TableFactor::NestedJoin { table_with_joins, .. } => {
             flatten(&table_with_joins.relation, out);
@@ -763,7 +766,7 @@ fn nested(factor: &mut TableFactor, qualifiers: &[String], scope: &Scope) -> boo
 }
 
 /// The names a SELECT's FROM items' columns are qualified with, in lower case.
-fn from_names(from: &[TableWithJoins]) -> Vec<String> {
+pub(crate) fn from_names(from: &[TableWithJoins]) -> Vec<String> {
     let mut out = Vec::new();
     for item in from {
         out.extend(names(&item.relation));
@@ -775,7 +778,7 @@ fn from_names(from: &[TableWithJoins]) -> Vec<String> {
 }
 
 /// Whether `name`, in lower case, reaches one of the FROM items `scope` names ([`crate::mysql_names::item`]).
-fn names_one(scope: &[String], name: &str) -> bool {
+pub(crate) fn names_one(scope: &[String], name: &str) -> bool {
     crate::mysql_names::item(scope.iter().map(String::as_str), name).is_some()
 }
 
@@ -806,16 +809,17 @@ fn names(factor: &TableFactor) -> Vec<String> {
 /// that is one value wherever the row computes it ([`one_value`]): `doc->>'$.name'` after `WHERE
 /// doc->>'$.name' IS NOT NULL`. Nothing where a wildcard makes the positions
 /// unreadable, or where a ROLLUP adds rows with NULL in the grouped columns. A test proves only
-/// what reads columns that [`tracks`] their rows, as `views` says of a view's.
+/// what reads columns that [`tracks`] their rows, as `views` says of a view's. A column
+/// [`Views::checked`] names is one a CHECK holds to a value in those rows, as a test of it would.
 pub(crate) fn tested(q: &Query, views: &Views) -> Vec<usize> {
     let SetExpr::Select(select) = q.body.as_ref() else { return Vec::new() };
-    let Some(selection) = select.selection.as_ref() else { return Vec::new() };
     if select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) || rolls_up(&select.group_by) {
         return Vec::new();
     }
     let scope = Scope::of(q, &select.from, views);
-    let tested_exprs: Vec<&Expr> = strict_all(selection).into_iter().filter(|t| column(t).is_none() && scope.reads_tracked(t)).collect();
-    let strict: Vec<Vec<String>> = strict_in(selection).into_iter().filter(|c| scope.tracks(c)).collect();
+    let selection = select.selection.as_ref();
+    let tested_exprs: Vec<&Expr> = selection.map(strict_all).unwrap_or_default().into_iter().filter(|t| column(t).is_none() && scope.reads_tracked(t)).collect();
+    let strict: Vec<Vec<String>> = selection.map(strict_in).unwrap_or_default().into_iter().filter(|c| scope.tracks(c)).chain(views.checked.iter().cloned()).collect();
     if strict.is_empty() && tested_exprs.is_empty() {
         return Vec::new();
     }
@@ -897,7 +901,7 @@ fn reads_column(e: &Expr) -> bool {
 }
 
 /// The column names USING joins merge, in lower case, and whether a NATURAL join merges any.
-fn merged(item: &TableWithJoins, using: &mut Vec<String>, natural: &mut bool) {
+pub(crate) fn merged(item: &TableWithJoins, using: &mut Vec<String>, natural: &mut bool) {
     let factor = |f: &TableFactor, using: &mut Vec<String>, natural: &mut bool| {
         if let TableFactor::NestedJoin { table_with_joins, .. } = f {
             merged(table_with_joins, using, natural);
@@ -933,7 +937,7 @@ pub(crate) fn rolls_up(group_by: &GroupByExpr) -> bool {
 
 /// A bare column reference, as its parts in lower case; not a variable, which the statement may
 /// assign between a test and the read.
-fn column(e: &Expr) -> Option<Vec<String>> {
+pub(crate) fn column(e: &Expr) -> Option<Vec<String>> {
     match e {
         _ if crate::mysql::is_variable(e) => None,
         Expr::Nested(inner) => column(inner),
@@ -1000,7 +1004,7 @@ fn same(a: &Expr, b: &Expr) -> bool {
     }
 }
 
-fn strip(e: &Expr) -> &Expr {
+pub(crate) fn strip(e: &Expr) -> &Expr {
     match e {
         Expr::Nested(inner) => strip(inner),
         other => other,
@@ -1768,6 +1772,7 @@ mod tests {
             schema: Some("app".to_string()),
             definitions: HashMap::from([("v".to_string(), query(text))]),
             columns: HashMap::from([("v".to_string(), columns.map(str::to_string).to_vec())]),
+            checked: Vec::new(),
         };
         let rebound = view(["user_id", "m"], "with `z` as (select `posts`.`user_id` AS `user_id`,`posts`.`id` AS `x` from `posts`) select `p`.`user_id` AS `user_id`,`p`.`x` AS `m` from (with `posts` as (select `app`.`users`.`id` AS `user_id`,(1 + 1) AS `id` from `app`.`users`) select `z`.`user_id` AS `user_id`,`z`.`x` AS `x` from `z`) `p`");
         assert_eq!(tested(&query(&format!("select p.m {join} v p on p.user_id = u.id where p.m is not null")), &rebound), Vec::<usize>::new());

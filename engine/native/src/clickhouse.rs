@@ -380,7 +380,7 @@ const LOCK_WAIT: u64 = 10;
 
 /// The first release Reylo types statements on: since 25.11 the HTTP interface answers an error
 /// with the error alone, whatever format was asked for, and marks one that ends a result after
-/// its first rows, which the run time reads a result by (src/decode-clickhouse.ts).
+/// its first rows, which the run time reads a result by (src/drivers-clickhouse.ts).
 const OLDEST: (u32, u32) = (25, 11);
 
 /// Why a server of this `version()` is not typed, if it is older than [`OLDEST`]: a version that

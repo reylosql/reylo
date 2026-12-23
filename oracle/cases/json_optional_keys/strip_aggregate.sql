@@ -1,0 +1,1 @@
+select m.id, jsonb_strip_nulls(jsonb_agg(jsonb_build_object('title', p.title, 'body', p.body) order by p.id)) as posts, jsonb_strip_nulls(jsonb_agg(distinct jsonb_build_object('body', p.body))) as bodies, jsonb_strip_nulls(jsonb_agg(distinct p.body)) as plain from member m left join post p on p.member_id = m.id group by m.id

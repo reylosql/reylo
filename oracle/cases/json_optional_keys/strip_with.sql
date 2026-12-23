@@ -1,0 +1,1 @@
+with c as (select m.id, jsonb_strip_nulls(jsonb_build_object('bio', m.bio, 'doc', m.doc)) as doc, jsonb_build_object('bio', m.bio) as raw from member m) select c.doc, jsonb_build_object('nested', c.doc, 'again', jsonb_strip_nulls(c.raw)) as o, d.doc as derived from c cross join lateral (select jsonb_strip_nulls(jsonb_build_object('score', null::int, 'id', c.id)) as doc) d

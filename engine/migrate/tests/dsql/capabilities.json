@@ -1,5 +1,5 @@
 {
- "$comment": "Each statement as an Aurora DSQL cluster (PostgreSQL 16.16, eu-central-1, November 2026) answered it in autocommit, run in this order, each after the statements in its `before`, which make ready what it needs: accepted, refused (what DSQL does not support), invalid (refused by Postgres's own grammar too), or setup (failed for want of an object an earlier statement did not make, which says nothing of DSQL). An entry with `runtime` is refused for what a statement alone cannot show. The trigger and savepoint entries (`trigger_*`, `savepoint_*`, `prepare_transaction`) were measured again in December 2026, after DSQL added triggers and savepoints.",
+ "$comment": "Each statement as an Aurora DSQL cluster (PostgreSQL 16.16, eu-central-1, November 2026) answered it in autocommit, run in this order, each after the statements in its `before`, which make ready what it needs: accepted, refused (what DSQL does not support), invalid (refused by Postgres's own grammar too), or setup (failed for want of an object an earlier statement did not make, which says nothing of DSQL). An entry with `runtime` is refused for what a statement alone cannot show. The entries of what AWS added since (`trigger_*`, `savepoint_*`, `prepare_transaction`, `grant_type`, `grant_domain`), `alter_validate_fk_async` and `set_check_function_bodies` were measured in December 2026.",
  "statements": [
   {
    "name": "table_basic",
@@ -1306,9 +1306,12 @@
     "create domain t_e2 as text"
    ],
    "sql": "grant usage on type t_e2 to t_role2",
-   "verdict": "refused",
-   "code": "0A000",
-   "message": "unsupported object type in GRANT"
+   "verdict": "accepted"
+  },
+  {
+   "name": "grant_domain",
+   "sql": "grant usage on domain t_e2 to t_role2",
+   "verdict": "accepted"
   },
   {
    "name": "revoke_table",
@@ -1679,7 +1682,7 @@
    "name": "alter_validate_fk_async",
    "sql": "alter table async t_fk validate constraint fk_y",
    "verdict": "accepted",
-   "source": "Documented, not measured: https://docs.aws.amazon.com/aurora-dsql/latest/userguide/alter-table-syntax-support.html"
+   "source": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/alter-table-syntax-support.html"
   },
   {
    "name": "alter_drop_fk",
@@ -2799,6 +2802,13 @@
    "name": "savepoint_in_transaction",
    "sql": "begin; savepoint t_sp; rollback to savepoint t_sp; release savepoint t_sp; commit",
    "verdict": "accepted"
+  },
+  {
+   "name": "set_check_function_bodies",
+   "sql": "set check_function_bodies = off",
+   "verdict": "refused",
+   "code": "0A000",
+   "message": "setting configuration parameter \"check_function_bodies\" not supported"
   }
  ]
 }

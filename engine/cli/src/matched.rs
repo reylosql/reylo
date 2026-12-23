@@ -109,7 +109,7 @@ fn js_anchor_dir(args: &[String], cwd: &Path) -> PathBuf {
         i += 1;
     }
     let Some(out_file) = out else { return cwd.to_path_buf() };
-    let target = crate::ts_drivers::normalize_path(&cwd.join(out_file));
+    let target = crate::ts_packages::normalize_path(&cwd.join(out_file));
     let mut dir = target.parent().unwrap_or(cwd);
     while !dir.exists() {
         match dir.parent() {

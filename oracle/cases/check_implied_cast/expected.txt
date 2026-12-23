@@ -1,0 +1,3 @@
+sel_and.sql: many () -> { id: int4, note: text(¬NUL)? } key (id)
+sel_bare.sql: many () -> { note: text(¬NUL)? }
+sel_is_true.sql: many () -> { note: text(¬NUL)? }

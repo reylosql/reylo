@@ -1,0 +1,3 @@
+inherit.sql: many () -> { name: text(¬NUL) }
+inherit_delete.sql: many () -> { name: text(¬NUL) }
+partition.sql: many () -> { name: text(¬NUL) }

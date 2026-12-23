@@ -11,6 +11,7 @@ import {
   Post,
 } from "@nestjs/common";
 import { Pool } from "pg";
+import { reylo, type Reylo } from "reylo/pg";
 import createPost from "./queries/create_post.sql";
 import getUser from "./queries/get_user.sql";
 import listPosts from "./queries/list_posts.sql";
@@ -27,18 +28,22 @@ class UserIdPipe extends ParseIntPipe {
 
 @Injectable()
 export class BlogService {
-  constructor(private readonly pool: Pool) {}
+  private readonly db: Reylo;
+
+  constructor(pool: Pool) {
+    this.db = reylo(pool);
+  }
 
   user(id: number) {
-    return getUser.run(this.pool, { id });
+    return this.db.run(getUser, { id });
   }
 
   posts() {
-    return listPosts.run(this.pool);
+    return this.db.run(listPosts);
   }
 
   create(userId: number, title: string, body: string | null) {
-    return createPost.try(this.pool, { user_id: userId, title, body });
+    return this.db.try(createPost, { user_id: userId, title, body });
   }
 }
 

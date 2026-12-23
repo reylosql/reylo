@@ -7,10 +7,11 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { defineQuery } from "../src/index.ts";
 import { DRIVERS, ROOT, driver, handWritten } from "./helpers.ts";
+import { on, through } from "./run.ts";
 
 // A Drizzle database over each of Drizzle's SQLite drivers, as lab/drivers installs drizzle-orm 1.0:
 // a query runs on the database, on its $client and inside its transactions, which commit, roll back
-// and keep a savepoint's rollback to the savepoint; .runSync() runs where the driver answers at once;
+// and keep a savepoint's rollback to the savepoint, at once where the driver answers at once;
 // and TypeScript takes each database and transaction where run time does.
 const DRIZZLE = join(DRIVERS, "drizzle-orm");
 const skip = existsSync(DRIZZLE) ? false : "lab/drivers is not installed";
@@ -116,26 +117,26 @@ for (const name of RUN) {
   test(`SQLite: a Drizzle database over ${name} runs a query, inside its transactions too`, { skip }, async () => {
     const { db, sync } = await open(name, realpathSync(mkdtempSync(join(tmpdir(), "reylo-drizzle-"))));
     const ada = { id: 1, name: "ada" };
-    assert.deepEqual({ ...(await get.run(db, { id: 1 })) }, ada);
-    assert.deepEqual({ ...(await get.run(db.$client, { id: 1 })) }, ada);
+    assert.deepEqual({ ...(await on(db).run(get, { id: 1 })) }, ada);
+    assert.deepEqual({ ...(await on(db.$client).run(get, { id: 1 })) }, ada);
     if (sync) {
-      assert.deepEqual({ ...get.runSync(db, { id: 1 })! }, ada);
-      db.transaction((tx: any) => void add.runSync(tx, { id: 2, name: "committed" }));
-      assert.throws(() => db.transaction((tx: any) => (add.runSync(tx, { id: 3, name: "rolled back" }), tx.rollback())));
+      assert.deepEqual({ ...on(db).run(get, { id: 1 })! }, ada);
+      db.transaction((tx: any) => void on(tx).run(add, { id: 2, name: "committed" }));
+      assert.throws(() => db.transaction((tx: any) => (on(tx).run(add, { id: 3, name: "rolled back" }), tx.rollback())));
       db.transaction((tx: any) => {
-        add.runSync(tx, { id: 4, name: "outer" });
-        assert.throws(() => tx.transaction((sp: any) => (add.runSync(sp, { id: 5, name: "savepoint" }), sp.rollback())));
+        on(tx).run(add, { id: 4, name: "outer" });
+        assert.throws(() => tx.transaction((sp: any) => (on(sp).run(add, { id: 5, name: "savepoint" }), sp.rollback())));
       });
     } else {
-      assert.throws(() => get.runSync(db, { id: 1 }), /\.runSync\(\) takes a synchronous SQLite client/);
-      await db.transaction(async (tx: any) => void (await add.run(tx, { id: 2, name: "committed" })));
-      await assert.rejects(db.transaction(async (tx: any) => (await add.run(tx, { id: 3, name: "rolled back" }), tx.rollback())));
+      assert.ok((on(db).run(get, { id: 1 }) as unknown) instanceof Promise);
+      await db.transaction(async (tx: any) => void (await on(tx).run(add, { id: 2, name: "committed" })));
+      await assert.rejects(db.transaction(async (tx: any) => (await on(tx).run(add, { id: 3, name: "rolled back" }), tx.rollback())));
       await db.transaction(async (tx: any) => {
-        await add.run(tx, { id: 4, name: "outer" });
-        await assert.rejects(tx.transaction(async (sp: any) => (await add.run(sp, { id: 5, name: "savepoint" }), sp.rollback())));
+        await on(tx).run(add, { id: 4, name: "outer" });
+        await assert.rejects(tx.transaction(async (sp: any) => (await on(sp).run(add, { id: 5, name: "savepoint" }), sp.rollback())));
       });
     }
-    const names = await Promise.all([2, 3, 4, 5].map(async (id) => (await get.run(db, { id }))?.name ?? null));
+    const names = await Promise.all([2, 3, 4, 5].map(async (id) => (await on(db).run(get, { id }))?.name ?? null));
     assert.deepEqual(names, ["committed", null, "outer", null]);
   });
 }
@@ -143,11 +144,11 @@ for (const name of RUN) {
 test("SQLite: Turso Cloud's HTTP client, and a Drizzle database over it, are refused rather than run with one value bound", { skip }, async () => {
   const client = driver("@tursodatabase/serverless").connect({ url: "https://reylo.invalid", authToken: "t" });
   const refused = /Reylo does not run on @tursodatabase\/serverless/;
-  await assert.rejects(add.run(client, { id: 2, name: "b" }), refused);
-  await assert.rejects(add.run(driver("drizzle-orm/tursodatabase-serverless").drizzle({ client }), { id: 2, name: "b" }), refused);
+  await assert.rejects(async () => on(through(client, "turso")).run(add, { id: 2, name: "b" }), refused);
+  await assert.rejects(async () => on(through(driver("drizzle-orm/tursodatabase-serverless").drizzle({ client }), "turso")).run(add, { id: 2, name: "b" }), refused);
   // Its Transaction, which transactionAsync() hands its callback after a round trip, by its shape.
   const transaction = { prepare() {}, all() {}, batch() {}, execute() {}, finish() {}, exec() {} };
-  await assert.rejects(add.run(transaction as never, { id: 2, name: "b" }), refused);
+  await assert.rejects(async () => on(through(transaction, "turso")).run(add, { id: 2, name: "b" }), refused);
 });
 
 test("SQLite: TypeScript takes a Drizzle database over each driver, and its transactions, where run time does", { skip, timeout: 120_000 }, () => {
@@ -168,6 +169,11 @@ test("SQLite: TypeScript takes a Drizzle database over each driver, and its tran
       `import { createClient } from "@libsql/client";`,
       `import { connect } from "@tursodatabase/database";`,
       `import { defineQuery } from "reylo";`,
+      `import { reylo as reyloSqlite } from "reylo/better-sqlite3";`,
+      `import { reylo as reyloNode } from "reylo/node-sqlite";`,
+      `import { reylo as reyloSqlJs } from "reylo/sql.js";`,
+      `import { reylo as reyloLibsql } from "reylo/libsql";`,
+      `import { reylo as reyloTurso } from "reylo/turso";`,
       `import { drizzle as nodeSqlite } from "drizzle-orm/node-sqlite";`,
       `import { drizzle as betterSqlite3 } from "drizzle-orm/better-sqlite3";`,
       `import { drizzle as sqlJs } from "drizzle-orm/sql-js";`,
@@ -181,36 +187,38 @@ test("SQLite: TypeScript takes a Drizzle database over each driver, and its tran
       // Turso Cloud's HTTP client, which run time refuses, bare and under Drizzle.
       `const cloudClient = cloud({ url: "https://example.turso.io" });`,
       `// @ts-expect-error Turso Cloud's HTTP client`,
-      `get.run(cloudClient, { id: 1 });`,
+      `reyloTurso(cloudClient);`,
       `// @ts-expect-error a Drizzle database over it`,
-      `get.run(tursoCloud({ client: cloudClient }), { id: 1 });`,
+      `reyloTurso(tursoCloud({ client: cloudClient }));`,
       // One block per database: a refusal checked against a union of them would pass on any one member's.
-      ...[`nodeSqlite({ client: new DatabaseSync("app.db") })`, `betterSqlite3({ client: new Database("app.db") })`, `sqlJs(sqlJsClient)`].flatMap((make) => [
+      ...([["reyloNode", `nodeSqlite({ client: new DatabaseSync("app.db") })`], ["reyloSqlite", `betterSqlite3({ client: new Database("app.db") })`], ["reyloSqlJs", `sqlJs(sqlJsClient)`]] as const).flatMap(([reylo, make]) => [
         `{`,
-        `  const db = ${make};`,
-        `  const row: { id: number; name: string } | null = get.runSync(db, { id: 1 });`,
-        `  await get.run(db, { id: 1 });`,
-        `  get.runSync(db.$client, { id: 1 });`,
-        `  db.transaction((tx) => get.runSync(tx, { id: 1 }));`,
+        `  const drizzled = ${make};`,
+        `  const db = ${reylo}(drizzled);`,
+        `  const row: { id: number; name: string } | null = db.run(get, { id: 1 });`,
+        `  ${reylo}(drizzled.$client).run(get, { id: 1 });`,
+        `  drizzled.transaction((tx) => ${reylo}(tx).run(get, { id: 1 }));`,
         `  // @ts-expect-error a parameter of the wrong type`,
-        `  get.runSync(db, { id: "1" });`,
+        `  db.run(get, { id: "1" });`,
         `  // @ts-expect-error a Postgres query`,
-        `  pg.run(db, { id: 1 });`,
+        `  db.run(pg, { id: 1 });`,
+        `  // @ts-expect-error an async callback`,
+        `  db.transaction(async (tx) => tx.run(get, { id: 1 }));`,
         `  void row;`,
         `}`,
       ]),
-      ...[`libsql({ client: createClient({ url: "file:app.db" }) })`, `turso({ client: await connect("app.db") })`].flatMap((make) => [
+      ...([["reyloLibsql", `libsql({ client: createClient({ url: "file:app.db" }) })`], ["reyloTurso", `turso({ client: await connect("app.db") })`]] as const).flatMap(([reylo, make]) => [
         `{`,
-        `  const db = ${make};`,
-        `  await get.run(db, { id: 1 });`,
-        `  await get.run(db.$client, { id: 1 });`,
-        `  await db.transaction(async (tx) => get.run(tx, { id: 1 }));`,
-        `  // @ts-expect-error a client that answers through a promise`,
-        `  get.runSync(db, { id: 1 });`,
-        `  // @ts-expect-error a transaction of one`,
-        `  await db.transaction(async (tx) => get.runSync(tx, { id: 1 }));`,
+        `  const drizzled = ${make};`,
+        `  const db = ${reylo}(drizzled);`,
+        `  const row: { id: number; name: string } | null = await db.run(get, { id: 1 });`,
+        `  await ${reylo}(drizzled.$client).run(get, { id: 1 });`,
+        `  await drizzled.transaction(async (tx) => ${reylo}(tx).run(get, { id: 1 }));`,
+        `  // @ts-expect-error a result that comes through a promise`,
+        `  const now: { id: number; name: string } | null = db.run(get, { id: 1 });`,
         `  // @ts-expect-error a Postgres query`,
-        `  pg.run(db, { id: 1 });`,
+        `  db.run(pg, { id: 1 });`,
+        `  void [row, now];`,
         `}`,
       ]),
       ``,

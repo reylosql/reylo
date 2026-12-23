@@ -124,5 +124,5 @@ Set up Reylo Migrate in this project. Reylo Migrate keeps the schema in a schema
    Drops and ambiguous renames are refused until you pass a flag. Ask before dropping anything: https://reylo.dev/docs/migrate/usage#drops
 5. Check migrations in CI with reylo migrate deploy --dry-run, run reylo migrate deploy during deployment, and check reylo migrate status afterward: https://reylo.dev/docs/migrate/usage#deploying
    On Cloudflare Durable Objects, run migrations from code instead: https://reylo.dev/docs/durable-objects#migrations
-6. Install Reylo Migrate's agent skill, which gives later sessions its rules for schema changes and migrations: npx skills add reylosql/reylo --skill reylo-migrate
+6. Install Reylo Migrate's agent skill, which gives later sessions its rules for schema changes and migrations: npx skills add https://github.com/reylosql/reylo/tree/release --skill reylo-migrate
 ```

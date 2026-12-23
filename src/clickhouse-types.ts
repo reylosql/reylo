@@ -2,7 +2,7 @@
 // of the engine's reader (engine/clickhouse/src/types.rs), which the two change together. A
 // result carries each column's type by name beside its rows, and a parameter's placeholder its
 // own, `{name:Type}`, so the run time reads both: a row's values by the types the result names
-// (src/decode-clickhouse.ts), and a parameter's value as the text its type takes.
+// (src/drivers-clickhouse.ts), and a parameter's value as the text its type takes.
 
 /** A type as ClickHouse names it: its name, and the arguments in its parentheses. */
 export type Named = { readonly name: string; readonly args: readonly Arg[] };

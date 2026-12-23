@@ -1,0 +1,2 @@
+date.sql: many () -> { note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+datetime.sql: many () -> { note: nvarchar(≤10 units, UTF-16, ill-formed)? }

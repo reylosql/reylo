@@ -1,0 +1,55 @@
+active.sql: many () -> { note: text(¬NUL), reason: text(¬NUL)? }
+active_true.sql: many () -> { note: text(¬NUL), reason: text(¬NUL)? }
+agree.sql: many () -> { archived_by: text(¬NUL), published_at: text(¬NUL) }
+agree_other.sql: many () -> { archived_by: text(¬NUL)? }
+any_contact.sql: many () -> { phone: text(¬NUL)?, email: text(¬NUL)? }
+by_param.sql: many (status: text(¬NUL)) -> { published_at: text(¬NUL)? }
+char_array.sql: many () -> { note: text(¬NUL)? }
+char_bpchar_array.sql: many () -> { note: text(¬NUL) }
+char_cast_twice.sql: many () -> { note: text(¬NUL)? }
+char_ne.sql: many () -> { note: text(¬NUL) }
+char_not_any.sql: many () -> { note: text(¬NUL)? }
+char_not_in.sql: many () -> { note: text(¬NUL) }
+char_text.sql: many () -> { note: text(¬NUL)? }
+char_text_array.sql: many () -> { note: text(¬NUL)? }
+cut_list.sql: many () -> { name: text(¬NUL)? }
+deleted.sql: many () -> { archived_by: text(¬NUL) }
+derived.sql: many () -> { published_at: text(¬NUL) }
+draft.sql: many () -> { published_at: text(¬NUL)? }
+draft_capital.sql: many () -> { published_at: text(¬NUL)? }
+draft_padded.sql: many () -> { published_at: text(¬NUL)? }
+either.sql: many () -> { status: text(¬NUL), published_at: text(¬NUL)? }
+either_branch.sql: many () -> { radius: int4?, side: int4? }
+empty_list.sql: many () -> { nick: text(¬NUL)? }
+enum_free.sql: many () -> { invoice: text(¬NUL)? }
+enum_ne.sql: many () -> { invoice: text(¬NUL) }
+enum_paid.sql: many () -> { invoice: text(¬NUL) }
+free_branch.sql: many () -> { radius: int4?, side: int4? }
+in_expression.sql: many () -> { at: text(¬NUL) }
+inactive.sql: many () -> { note: text(¬NUL)?, reason: text(¬NUL) }
+joined.sql: many () -> { published_at: text(¬NUL), name: text(¬NUL)? }
+json_agg.sql: many () -> { id: int4, posts: json ({ at: string? })[]? } key (id)
+json_agg_tested.sql: many () -> { id: int4, posts: json ({ at: string? })[]? } key (id)
+json_all.sql: many () -> { doc: json { at: string?, status: string } }
+json_object.sql: many () -> { doc: json { at: string, status: string } }
+json_tagged.sql: many () -> { doc: json { type: 'post', at: string } }
+json_tagged_any.sql: many () -> { doc: json { type: 'post', at: string? } }
+left_join.sql: many () -> { published_at: text(¬NUL)? }
+left_join_where.sql: many () -> { published_at: text(¬NUL) }
+listed.sql: many () -> { published_at: text(¬NUL) }
+no_email.sql: many () -> { phone: text(¬NUL) }
+not_a_branch.sql: many () -> { radius: int4?, side: int4? }
+not_active_true.sql: many () -> { note: text(¬NUL)?, reason: text(¬NUL)? }
+not_draft.sql: many () -> { published_at: text(¬NUL) }
+one_branch.sql: many () -> { radius: int4, side: int4? }
+other_branch.sql: many () -> { radius: int4?, side: int4 }
+published.sql: many () -> { published_at: text(¬NUL) }
+range_empty.sql: many () -> { note: text(¬NUL)? }
+returning.sql: many () -> { published_at: text(¬NUL) }
+shift_off.sql: many () -> { phone: text(¬NUL)? }
+shift_on.sql: many () -> { phone: text(¬NUL) }
+side_known.sql: many () -> { radius: int4?, side: int4 }
+star.sql: many () -> { id: int4, org_id: int4?, status: text(¬NUL), published_at: text(¬NUL), archived_by: text(¬NUL) } key (id)
+varchar_gold.sql: many () -> { card: text(¬NUL) }
+varchar_list.sql: many () -> { card: text(¬NUL) }
+varchar_other.sql: many () -> { card: text(¬NUL)? }

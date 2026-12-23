@@ -7,8 +7,8 @@ json_column.sql: many () -> { title: json string, title_text: text(¬NUL), other
 not_literal.sql: many (key: text(¬NUL)) -> { v: jsonb?, w: text(¬NUL)? }
 outer_joined.sql: many () -> { id: int4, kind: text(¬NUL, 'a' | 'b')? } key (id)
 path.sql: many () -> { owner_id: jsonb integer, owner_id_text: text(¬NUL), email: jsonb string?, whole: jsonb { name: string, kind: 'a' | 'b', size: integer?, tags?: string[], owner: { id: integer, email?: string, *: any }, meta?: { note: string, *: any }?, 0?: boolean, *: any }, kind: text(¬NUL, 'a' | 'b') }
-path_index.sql: many () -> { first_tag: jsonb?, zero: jsonb boolean?, zero_key: jsonb boolean?, first_a: jsonb?, a: jsonb? }
-signed_index.sql: many () -> { last: jsonb?, first: jsonb?, second: jsonb?, a: jsonb string? }
+path_index.sql: many () -> { first_tag: jsonb string?, zero: jsonb boolean?, zero_key: jsonb boolean?, first_a: jsonb integer?, a: jsonb? }
+signed_index.sql: many () -> { last: jsonb integer | string?, first: jsonb integer | string?, second: jsonb integer | string?, a: jsonb string? }
 tagged_union.sql: many () -> { type: jsonb 'click' | 'key', type_text: text(¬NUL, 'click' | 'key'), x: jsonb number?, key: text(¬NUL)? }
 text_arrow.sql: many () -> { name: text(¬NUL), kind: text(¬NUL, 'a' | 'b'), size: text(¬NUL)?, tags: text(¬NUL)? }
 undeclared.sql: many () -> { extra: jsonb?, loose_x: jsonb?, maybe_x: jsonb integer?, maybe_x_text: text(¬NUL)? }

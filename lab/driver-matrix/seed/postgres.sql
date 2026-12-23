@@ -1,7 +1,7 @@
 -- The fixture every Postgres row reads: the local server's driver_matrix schema, the Neon
 -- proxy's container, and each PGlite instance. Re-running it resets the three tables.
 create schema if not exists driver_matrix;
-drop table if exists driver_matrix.people, driver_matrix.scratch, driver_matrix.uniq, driver_matrix.typed;
+drop table if exists driver_matrix.people, driver_matrix.scratch, driver_matrix.uniq, driver_matrix.late, driver_matrix.typed;
 drop type if exists driver_matrix.mood, driver_matrix.pair;
 drop domain if exists driver_matrix.blob;
 create table driver_matrix.people (id int primary key, name text not null, active boolean not null, score int);
@@ -9,6 +9,9 @@ insert into driver_matrix.people values (1, 'ada', true, 10), (2, 'bob', false, 
 create table driver_matrix.scratch (id serial primary key, tag text not null, n int);
 create table driver_matrix.uniq (k text primary key);
 insert into driver_matrix.uniq values ('taken');
+-- A constraint Postgres checks as the transaction commits, so that the commit is what fails (S16d).
+create table driver_matrix.late (k text unique deferrable initially deferred);
+insert into driver_matrix.late values ('taken');
 -- One value of each type whose JavaScript representation drivers disagree on (S10), at values every
 -- driver reads exactly (Bun.sql keeps a timestamp's milliseconds and throws on a NULL in an int4[]),
 -- and the values a driver may write as others: a float's -0, NaN and -Infinity, a time with a

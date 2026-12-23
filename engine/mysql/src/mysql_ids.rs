@@ -69,11 +69,11 @@ impl Keys {
         for row in rows {
             let text = |i: usize| row.get(i).and_then(as_str);
             let number = |i: usize| row.get(i).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
-            let (Some(table), Some(catalog), Some(column), Some(position)) = (text(10), text(11), text(1), number(9)) else { continue };
+            let (Some(table), Some(catalog), Some(column), Some(position)) = (text(12), text(13), text(1), number(11)) else { continue };
             let family = text(2).zip(text(3)).and_then(|(data_type, column_type)| Family::of(data_type, column_type));
-            if let Some(name) = text(12) {
-                let local = number(16) == Some(1) || row.get(16).and_then(Value::as_bool) == Some(true);
-                let references = match (text(13), text(14), text(15)) {
+            if let Some(name) = text(14) {
+                let local = number(18) == Some(1) || row.get(18).and_then(Value::as_bool) == Some(true);
+                let references = match (text(15), text(16), text(17)) {
                     (Some(parent), Some(key), Some("PRIMARY")) if local => Some((parent, key.to_ascii_lowercase())),
                     _ => None,
                 };
@@ -194,12 +194,12 @@ pub(crate) mod tests {
 
     pub(crate) fn primary(table: &str, column: &str, position: i64, ty: &str) -> Vec<Value> {
         let data_type = ty.split('(').next().unwrap().split(' ').next().unwrap();
-        json!([null, column, data_type, ty, null, null, null, null, null, position, table.to_lowercase(), table, null, null, null, null, null]).as_array().unwrap().clone()
+        json!([null, column, data_type, ty, null, null, null, null, null, null, null, position, table.to_lowercase(), table, null, null, null, null, null]).as_array().unwrap().clone()
     }
 
     pub(crate) fn foreign(table: &str, column: &str, position: i64, ty: &str, name: &str, parent: &str, key: &str, unique: &str, local: bool) -> Vec<Value> {
         let data_type = ty.split('(').next().unwrap().split(' ').next().unwrap();
-        json!([null, column, data_type, ty, null, null, null, null, null, position, table.to_lowercase(), table, name, parent.to_lowercase(), key, unique, if local { 1 } else { 0 }]).as_array().unwrap().clone()
+        json!([null, column, data_type, ty, null, null, null, null, null, null, null, position, table.to_lowercase(), table, name, parent.to_lowercase(), key, unique, if local { 1 } else { 0 }]).as_array().unwrap().clone()
     }
 
     fn named(keys: &Keys, table: &str, column: &str) -> Option<String> {
@@ -236,7 +236,7 @@ pub(crate) mod tests {
             primary("pairs", "y", 2, "int"),
             foreign("child", "pair_x", 1, "int", "c_pair", "pairs", "x", "PRIMARY", true),
             // A key column the account may not read has no type here.
-            json!([null, "id", null, null, null, null, null, null, null, 1, "hidden", "hidden", null, null, null, null, null]).as_array().unwrap().clone(),
+            json!([null, "id", null, null, null, null, null, null, null, null, null, 1, "hidden", "hidden", null, null, null, null, null]).as_array().unwrap().clone(),
             foreign("child", "hidden_id", 1, "int", "c_hidden", "hidden", "id", "PRIMARY", true),
             // A table's own key that is a foreign key too is neither, nor is a key to it.
             primary("users", "id", 1, "int"),

@@ -269,7 +269,7 @@ pub fn refusals(sql: &str) -> Vec<Refusal> {
     out
 }
 
-use syntax::postgres::protobuf::{node::Node as N, AlterDomainType, AlterTableType as At, ConstrType, ObjectType, SortByDir, SortByNulls, TransactionStmtKind};
+use syntax::postgres::protobuf::{node::Node as N, AlterDomainType, AlterTableType as At, ConstrType, ObjectType, SortByDir, SortByNulls, TransactionStmtKind, VariableSetKind};
 
 /// `TRIGGER_TYPE_TRUNCATE` of Postgres's `pg_trigger.h`, the bit of `CreateTrigStmt::events` for `ON TRUNCATE`.
 const TRIGGER_TYPE_TRUNCATE: i32 = 1 << 5;
@@ -289,6 +289,19 @@ fn without_async(statement: &Statement) -> (String, bool) {
         text.replace_range(start..end, &" ".repeat(end - start));
     }
     (text, true)
+}
+
+/// `sql` with each statement's DSQL keyword `async` blanked, for Postgres's own grammar, which reads
+/// none of a file that holds one: every other byte stays where it is.
+pub(crate) fn as_postgres(sql: &str) -> String {
+    let mut out = sql.to_string();
+    for statement in split_statements(sql, Dialect::Postgres).iter().filter(|s| async_job(s).is_some()) {
+        let token = statement.tokens.iter().find(|t| t.text.eq_ignore_ascii_case("async")).expect("an async token");
+        if out.get(token.start..token.end).is_some_and(|word| word.eq_ignore_ascii_case("async")) {
+            out.replace_range(token.start..token.end, &" ".repeat(token.end - token.start));
+        }
+    }
+    out
 }
 
 fn string(node: &syntax::postgres::protobuf::Node) -> Option<&str> {
@@ -418,6 +431,7 @@ fn refused(node: &N, is_async: bool, domains: &[String]) -> Vec<(String, Option<
                 out.push((format!("DSQL runs functions in SQL and PL/pgSQL alone, not {language}"), None));
             }
         }
+        N::VariableSetStmt(v) if v.name == "check_function_bodies" && !is(v.kind, VariableSetKind::VarReset) => no("DSQL refuses SET check_function_bodies: make each function after what its body names", None),
         N::CreateTrigStmt(t) if t.events & TRIGGER_TYPE_TRUNCATE != 0 => no("DSQL has no TRUNCATE triggers: use a DELETE trigger", None),
         N::CreateEventTrigStmt(_) => no("DSQL has no event triggers", None),
         N::ViewStmt(v) if v.view.as_ref().is_some_and(|r| r.relpersistence == "t") => no("DSQL has no temporary views", None),
@@ -453,9 +467,7 @@ fn refused(node: &N, is_async: bool, domains: &[String]) -> Vec<(String, Option<
         }
         N::DropStmt(d) if d.concurrent => no("DSQL refuses DROP INDEX CONCURRENTLY", Some("drop index <name>")),
         N::DropStmt(d) if is(d.remove_type, ObjectType::ObjectDomain) && d.behavior == 2 => no("DSQL refuses DROP DOMAIN … CASCADE", None),
-        N::GrantStmt(g) if is(g.objtype, ObjectType::ObjectDatabase) || is(g.objtype, ObjectType::ObjectType) || is(g.objtype, ObjectType::ObjectDomain) => {
-            no("DSQL takes no grant on a database, a type or a domain", None)
-        }
+        N::GrantStmt(g) if is(g.objtype, ObjectType::ObjectDatabase) => no("DSQL takes no grant on a database", None),
         N::GrantStmt(g) if is(g.objtype, ObjectType::ObjectSchema) && g.objects.iter().any(|o| string(o) == Some("public")) => {
             no("DSQL refuses grants on its public schema, which is the system's: make a schema of your own and grant on it", None)
         }
@@ -1047,6 +1059,14 @@ mod tests {
         ] {
             assert!(refusals(statement).is_empty(), "{statement}: {:?}", refusals(statement));
         }
+    }
+
+    #[test]
+    fn a_file_is_read_past_each_async_with_every_other_byte_in_place() {
+        let sql = "create table async (é text default 'create index async');\nCREATE UNIQUE INDEX ASYNC i ON async (é); -- async\nalter table async async validate constraint c;\ncreate index async_i on async (é);";
+        let read = as_postgres(sql);
+        assert_eq!(read, sql.replace("INDEX ASYNC", "INDEX      ").replace("table async async", "table       async"));
+        assert_eq!(syntax::postgres::parse(&read, 0).unwrap().protobuf.stmts.len(), 4);
     }
 
     #[test]

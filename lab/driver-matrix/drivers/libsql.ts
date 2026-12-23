@@ -1,6 +1,6 @@
 // @libsql/client on a local database file (file: URL, no server): the Client and an interactive
 // client.transaction("write") (a savepoint by hand inside it).
-import { args, notRun, requireFrom, runJob, type TxOps } from "../lib/harness.ts";
+import { args, LIBSQL_FILE, notRun, requireFrom, runJob, type TxOps } from "../lib/harness.ts";
 
 const a = args();
 const meta = { pkg: "@libsql/client", version: a.version!, target: "SQLite file (file: URL)" };
@@ -42,9 +42,10 @@ await runJob(meta, async () => {
   return {
     ...meta,
     dialect: "sqlite",
+    adapter: "libsql",
     count: async (tag) => Number((await client.execute({ sql: "select count(*) as n from scratch where tag = ?", args: [tag] })).rows[0].n),
     shapes: [
-      { name: "Client", kind: "async", batch: true, scope: (fn) => fn(client) },
+      { name: "Client", kind: "async", batch: true, skip: LIBSQL_FILE, scope: (fn) => fn(client) },
       { name: 'client.transaction("write")', kind: "async", batch: true, inTransaction: true, scope: (fn) => inTx(fn, "commit"), tx },
     ],
     close: async () => client.close(),

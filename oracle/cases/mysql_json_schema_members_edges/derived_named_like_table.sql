@@ -1,0 +1,1 @@
+select json_object('x', (select json_object('k', t.doc->'$.kind') from (select id, opt as doc from t) t order by t.id desc limit 1)) as v, json_object('k', t.doc->'$.kind') as w from (select id, opt as doc from t) t

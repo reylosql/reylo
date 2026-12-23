@@ -1,0 +1,1 @@
+select jsonb_strip_nulls(jsonb_build_object('items', jsonb_build_array(m.bio, jsonb_build_object('bio', m.bio), null), 'tags', to_jsonb(m.tags), 'docs', jsonb_build_array(m.doc))) as o, json_strip_nulls(json_build_array(m.bio, json_build_object('bio', m.bio))) as a from member m

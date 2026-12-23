@@ -1,0 +1,1 @@
+select case when id = 1 then jsonb_build_object('kind', 'card', 'meta', json_object('note': note absent on null returning jsonb)) else jsonb_build_object('kind', 'bank', 'meta', json_object('iban': iban absent on null returning jsonb)) end as doc from payment

@@ -1,0 +1,85 @@
+alias_is_the_function.sql: many () -> { id: int4, title: text(¬NUL), note: text(¬NUL)? } key (id)
+alias_is_the_function_clash.sql: many () -> { v: text(¬NUL)? }
+another_schema.sql: many () -> { id: int4, title: text(¬NUL), org: int4, note: text(¬NUL)? }
+beside_the_table.sql: many () -> { id: int4, title: text(¬NUL), note: text(¬NUL)? }
+built_in.sql: many () -> { rounded: numeric, floored: numeric? }
+calls_its_namesake.sql: many () -> { id: int4, title: text(¬NUL), note: text(¬NUL)? }
+calls_itself.sql: many () -> { id: int4?, note: text(¬NUL)? }
+case_keeps_a_name.sql: many () -> { v: text(¬NUL)? }
+cast_keeps_a_name.sql: many () -> { v: text(¬NUL)? }
+clash_beside.sql: many () -> { v: text(¬NUL)? }
+clash_composite.sql: many () -> { v: text(¬NUL)? }
+clash_field.sql: many () -> { v: text(¬NUL)? }
+clash_join.sql: many () -> { v: text(¬NUL)? }
+clash_lateral.sql: many () -> { v: text(¬NUL)? }
+clash_subquery.sql: many () -> { v: text(¬NUL)? }
+clash_system.sql: many () -> { v: oid? }
+clash_value.sql: many () -> { v: text(¬NUL)? }
+clash_where.sql: many () -> { id: int4?, title: text(¬NUL)?, org: int4? }
+clash_with.sql: many () -> { v: text(¬NUL)? }
+collate_keeps_a_name.sql: many () -> { v: text(¬NUL)? }
+distinct_keeps_a_name.sql: many () -> { v: text(¬NUL)? }
+distinct_reads_a_type.sql: many () -> { d: date?, id: int4? }
+domain_cast.sql: many () -> { v: int4? }
+field_by_no_row.sql: one () -> { v: text(¬NUL), w: text(¬NUL) }
+field_of_a_built_row.sql: one () -> { v: text(¬NUL)? }
+field_of_a_named_type.sql: one () -> { v: text(¬NUL)? }
+field_of_a_null_row.sql: one () -> { v: text(¬NUL)? }
+field_past_a_default.sql: many () -> { v: text(¬NUL)? }
+field_past_a_default_in_json.sql: one () -> { doc: jsonb { v: string? } }
+grouped_keeps_a_name.sql: many () -> { v: text(¬NUL)?, n: int8? }
+inout_column.sql: many () -> { id: int4, title: text(¬NUL) }
+key.sql: at_most_one (id: int4) -> { id: int4, name: text(¬NUL), note: text(¬NUL)? }
+key_cast.sql: at_most_one () -> { id: int4, name: text(¬NUL) }
+key_hit.sql: at_most_one () -> { id: int4, name: text(¬NUL) }
+key_miss.sql: at_most_one () -> { id: int4, name: text(¬NUL) }
+key_null.sql: at_most_one () -> { id: int4, name: text(¬NUL) }
+key_nullable.sql: at_most_one (id: int4) -> { id: int4, name: text(¬NUL) }
+key_of_a_table.sql: at_most_one (id: int4) -> { id: int4, name: text(¬NUL) }
+key_or_all.sql: many () -> { id: int4, name: text(¬NUL) } key (id)
+key_per_row.sql: many () -> { title: text(¬NUL), name: text(¬NUL) }
+key_rounded.sql: many () -> { id: int8, name: text(¬NUL) } key (id)
+key_through_a_namesake.sql: at_most_one (id: int4) -> { id: int4, name: text(¬NUL) }
+key_twice.sql: at_most_one (a: int4, b: int4) -> { id: int4, name: text(¬NUL) }
+key_wider.sql: at_most_one (id: int8) -> { id: int4, name: text(¬NUL) }
+lateral.sql: many () -> { name: text(¬NUL), title: text(¬NUL), note: text(¬NUL)? }
+left_joined.sql: many () -> { name: text(¬NUL), id: int4?, title: text(¬NUL)? }
+named_argument.sql: many (org: int4) -> { id: int4, title: text(¬NUL), note: text(¬NUL)? }
+no_key.sql: many (name: text(¬NUL)) -> { id: int4, name: text(¬NUL) } key (id)
+one_column.sql: many () -> { name: text(¬NUL)? }
+one_column_atomic.sql: many () -> { name: text(¬NUL)? }
+one_column_record.sql: many () -> { name: text(¬NUL)? }
+one_column_value.sql: many () -> { name: text(¬NUL) }
+out_columns.sql: many () -> { id: int4, title: text(¬NUL), note: text(¬NUL)? }
+output_first.sql: one () -> { v: int4? }
+output_first_expression.sql: one () -> { v: int4?, s: int4 }
+own_schema.sql: many () -> { id: int4, title: text(¬NUL), org: int4, note: text(¬NUL)? }
+row_aliased.sql: many () -> { t: jsonb { id: int32, title: string, org: int32, note: string? }, title: text(¬NUL) }
+row_alone.sql: many () -> { todos: jsonb ({ id: int32, title: string, org: int32, note: string? })[] } value
+row_argument.sql: many () -> { name: text(¬NUL) }
+row_beside_a_column.sql: many () -> { v: jsonb? }
+row_beside_a_cycle_mark.sql: many () -> { v: jsonb? }
+row_beside_a_derived_column.sql: many () -> { v: jsonb? }
+row_beside_a_spread_column.sql: many () -> { v: jsonb? }
+row_beside_no_column.sql: many () -> { v: jsonb ({ id: int32, title: string, org: int32, note: string? })[] }
+row_column.sql: many () -> { status: text(¬NUL) }
+row_entry.sql: many () -> { doc: jsonb }
+row_in_a_subquery.sql: many () -> { id: int4, v: text(¬NUL)? } key (id)
+row_lateral.sql: many () -> { v: text(¬NUL)? }
+row_output.sql: many () -> { todos: jsonb ({ id: int32, title: string, org: int32, note: string? })[] }
+row_twice.sql: many () -> { todos: jsonb? }
+row_two.sql: many () -> { todo: jsonb { id: int32, title: string, org: int32, note: string? }, org: jsonb { id: int32, name: string, note: string? } }
+row_under_with.sql: many () -> { v: text(¬NUL)? }
+scalar.sql: many () -> { atomic: int8, returned: int8 }
+single_row.sql: many (id: int4) -> { id: int4?, name: text(¬NUL)? }
+string_body.sql: many () -> { id: int4, title: text(¬NUL), org: int4, note: text(¬NUL)? }
+string_column_wins.sql: many () -> { v: text(¬NUL) }
+table_aliased.sql: many () -> { id: int4, title: text(¬NUL), note: text(¬NUL)? }
+table_aliased_value.sql: many () -> { v: text(¬NUL)? }
+table_columns.sql: many () -> { id: int4, title: text(¬NUL), note: text(¬NUL)? }
+table_named.sql: many () -> { v: int4, r: int4 }
+under_with.sql: many () -> { title: text(¬NUL)? }
+unnamed_argument.sql: many (org: int4) -> { id: int4, title: text(¬NUL), note: text(¬NUL)? }
+whole_row_json.sql: many () -> { doc: jsonb { id: int32, title: string, org: int32, note: string? }? }
+whole_row_of_the_call.sql: many () -> { doc: jsonb { id: int32, title: string, org: int32, note: string? } }
+whole_row_star.sql: many () -> { id: int4, title: text(¬NUL), note: text(¬NUL)? }

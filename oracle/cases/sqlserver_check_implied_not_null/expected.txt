@@ -1,0 +1,24 @@
+by_key.sql: at_most_one () -> { name: nvarchar(≤20 units, UTF-16, ill-formed) }
+by_key_joined.sql: at_most_one () -> { name: nvarchar(≤20 units, UTF-16, ill-formed)?, org: nvarchar(≤20 units, UTF-16, ill-formed)? }
+by_key_left_joined.sql: at_most_one (id: int) -> { id: int, name: nvarchar(≤20 units, UTF-16, ill-formed)? }
+drafts_nocheck.sql: many () -> { title: nvarchar(≤20 units, UTF-16, ill-formed)? }
+left_join_on.sql: many () -> { name: nvarchar(≤20 units, UTF-16, ill-formed)? }
+left_join_where.sql: many () -> { name: nvarchar(≤20 units, UTF-16, ill-formed)? }
+members_active.sql: many () -> { note: nvarchar(≤20 units, UTF-16, ill-formed), reason: nvarchar(≤20 units, UTF-16, ill-formed)? }
+members_deleted.sql: many () -> { deleted_by: nvarchar(≤20 units, UTF-16, ill-formed) }
+members_inactive.sql: many () -> { note: nvarchar(≤20 units, UTF-16, ill-formed)?, reason: nvarchar(≤20 units, UTF-16, ill-formed) }
+members_nick.sql: many () -> { nick: nvarchar(≤20 units, UTF-16, ill-formed)? }
+members_nick_left.sql: many () -> { nick: nvarchar(≤20 units, UTF-16, ill-formed)? }
+members_nick_lookup.sql: at_most_one () -> { nick: nvarchar(≤20 units, UTF-16, ill-formed) }
+no_key.sql: many () -> { name: nvarchar(≤20 units, UTF-16, ill-formed) }
+nolock.sql: many () -> { name: nvarchar(≤20 units, UTF-16, ill-formed)? }
+notes_disabled.sql: many () -> { body: nvarchar(≤20 units, UTF-16, ill-formed)? }
+pairs_unknown_branch.sql: many () -> { val: varchar(≤10 bytes, windows-1252)? }
+read_uncommitted.sql: many () -> { name: nvarchar(≤20 units, UTF-16, ill-formed)? }
+select_join.sql: many () -> { name: nvarchar(≤20 units, UTF-16, ill-formed)?, org: nvarchar(≤20 units, UTF-16, ill-formed)? }
+select_or.sql: many (id: int) -> { name: nvarchar(≤20 units, UTF-16, ill-formed)? }
+select_param.sql: many (kind: varchar(≤10 bytes, windows-1252)) -> { name: nvarchar(≤20 units, UTF-16, ill-formed)?, secret: nvarchar(≤20 units, UTF-16, ill-formed)?, user_id: int? }
+select_refresh.sql: many () -> { user_id: int, name: nvarchar(≤20 units, UTF-16, ill-formed)? }
+select_service.sql: many (org_id: int) -> { id: int, name: nvarchar(≤20 units, UTF-16, ill-formed), secret: nvarchar(≤20 units, UTF-16, ill-formed) }
+select_user.sql: many () -> { name: nvarchar(≤20 units, UTF-16, ill-formed)?, user_id: int }
+self_join.sql: many () -> { name: nvarchar(≤20 units, UTF-16, ill-formed)? }

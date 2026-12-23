@@ -10,7 +10,7 @@
 | Connection | `clickhouse+http://` or `clickhouse+https://` in `DATABASE_URL` or [`direct_url`](https://reylo.dev/docs/configuration#direct_url) |
 | Client | `@clickhouse/client` or `@clickhouse/client-web` ([Client](https://reylo.dev/docs/clickhouse#client)) |
 | Type checking | Reylo queries ClickHouse directly over HTTP, requiring no client package at build time |
-| Example | [clickhouse](https://github.com/reylosql/reylo/tree/main/examples/clickhouse), a Node app on `@clickhouse/client` with a lookup, join, insert and delete |
+| Example | [clickhouse](https://github.com/reylosql/reylo/tree/release/examples/clickhouse), a Node app on `@clickhouse/client` with a lookup, join, insert and delete |
 
 The examples on this page use this schema:
 
@@ -74,11 +74,12 @@ Reylo executes queries on your app's own client. Use `@clickhouse/client` in Nod
 
 ```ts
 import { createClient } from "@clickhouse/client";
+import { reylo } from "reylo/clickhouse";
 import getUser from "./ch_get_user.sql";
 
-const db = createClient({ url: process.env.CLICKHOUSE_URL });
+const db = reylo(createClient({ url: process.env.CLICKHOUSE_URL }));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 How Reylo uses your client:
@@ -93,6 +94,8 @@ How Reylo uses your client:
 ## Where types come from
 
 Reylo asks your live ClickHouse server to [`DESCRIBE`](https://clickhouse.com/docs/sql-reference/statements/describe-table) each query and reads every column's exact type without executing it. ClickHouse evaluates scalar subqueries during `DESCRIBE`, so Reylo also describes queries with every table treated as empty. Each column takes whichever type holds both results, or `unknown` if neither does.
+
+Each type-check request times out after 60 seconds, with no setting to change it. If a slow scalar subquery hits that limit, only that file fails while the rest still type-check. Make the subquery read fewer rows, or type-check against a database with the same schema and less data.
 
 ClickHouse folds constant calls during type checking. Reylo types executable, WebAssembly and AI functions only when an argument cannot fold to a constant. In a statement, use ClickHouse's built-in `materialize(…)`:
 
@@ -149,7 +152,7 @@ See how these types come back from a query:
 ```ts
 import getOrder from "./ch_get_order.sql";
 
-const order = await getOrder.run(db, { id: 1 });
+const order = await db.run(getOrder, { id: 1 });
 //    ^? const order: {
 //           id: bigint;
 //           total: string;
@@ -188,7 +191,7 @@ Decimal columns come back as exact strings without trailing zeros:
 ```ts
 import totals from "./ch_totals.sql";
 
-const sums = await totals.run(db);
+const sums = await db.run(totals);
 //    ^? const sums: {
 //           user_id: bigint;
 //           spent: string;
@@ -213,7 +216,7 @@ A `DateTime` or `DateTime64` comes back as a UTC ISO 8601 string, regardless of 
 ```ts
 import recentOrders from "./ch_recent_orders.sql";
 
-const recent = await recentOrders.run(db, { since: "2026-10-01T00:00:00Z" });
+const recent = await db.run(recentOrders, { since: "2026-10-01T00:00:00Z" });
 //    ^? const recent: {
 //           id: bigint;
 //           placed_at: string;
@@ -241,6 +244,8 @@ Selecting one of these types raises a type-check error suggesting an alternative
 | `AggregateFunction` | `finalizeAggregation(x)` or an aggregate with `-Merge` |
 | Intervals, `Time`, `Time64` | `toString(x)` or `toInt64(x)` |
 
+ClickHouse has no JSON Schema check, so give each value you read out of a `JSON` column a type, as in `x.price::Float64`.
+
 ClickHouse has no JSON array or object aggregates. Its `groupArray()` returns a native array, and `Map(K, V)` holds key-value data. Reylo represents maps as `{ key, value }` pairs because keys can repeat, while `toJSONString()` returns plain text.
 
 ## Nullability
@@ -251,6 +256,8 @@ A column can be null only when ClickHouse types it as `Nullable` or `Variant`. C
 - **An aggregate over no rows** like `max(total)` returns the type's default value. Use its `-OrNull` combinator (`maxOrNull(total)`) to return `NULL`.
 - **A scalar subquery** is also described with empty tables. Any `NULL` from an empty table stays nullable even when your dev database has rows.
 
+A `check` changes no column's type or nullability, since ClickHouse tests it on inserts alone. An `alter table … update` can break it.
+
 A default left join returns non-null columns from the joined table:
 
 `main.ts`:
@@ -258,7 +265,7 @@ A default left join returns non-null columns from the joined table:
 ```ts
 import usersWithOrders from "./ch_users_with_orders.sql";
 
-const rows = await usersWithOrders.run(db);
+const rows = await db.run(usersWithOrders);
 //    ^? const rows: {
 //           name: string;
 //           email: string | null;
@@ -282,7 +289,7 @@ Put type-changing settings like `join_use_nulls` or `group_by_use_nulls` in the 
 ```ts
 import usersWithOrders from "./ch_users_with_orders_nulls.sql";
 
-const rows = await usersWithOrders.run(db);
+const rows = await db.run(usersWithOrders);
 //    ^? const rows: {
 //           name: string;
 //           total: string | null;
@@ -316,14 +323,14 @@ Compare a key lookup with an aggregate:
 import getUser from "./ch_get_user.sql";
 import orderStats from "./ch_stats.sql";
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 //    ^? const user: {
 //           id: bigint;
 //           name: string;
 //           email: string | null;
 //       } | null
 
-const stats = await orderStats.run(db, { user: 1 });
+const stats = await db.run(orderStats, { user: 1 });
 //    ^? const stats: {
 //           orders: bigint;
 //           largest: string;
@@ -404,7 +411,7 @@ Passing arrays as parameters:
 ```ts
 import usersIn from "./ch_users_in.sql";
 
-const users = await usersIn.run(db, { ids: [1, 2, 3n], roles: ["admin"] });
+const users = await db.run(usersIn, { ids: [1, 2, 3n], roles: ["admin"] });
 //    ^? const users: {
 //           id: bigint;
 //           name: string;
@@ -471,7 +478,7 @@ Reylo verifies this by describing the query with multiple probe values:
 ```ts
 import spentBy from "./ch_spent_by.sql";
 
-const spent = await spentBy.run(db, { format: "%Y-%m", level: 0.9 });
+const spent = await db.run(spentBy, { format: "%Y-%m", level: 0.9 });
 //    ^? const spent: {
 //           period: string;
 //           typical: number;
@@ -512,7 +519,7 @@ Run writes through `.run()` just like reads:
 ```ts
 import addOrder from "./ch_add_order.sql";
 
-await addOrder.run(db, { id: 7, user: 1, total: "12.50" });
+await db.run(addOrder, { id: 7, user: 1, total: "12.50" });
 ```
 
 `ch_add_order.sql`:
@@ -623,7 +630,7 @@ Catching a constraint violation on insert:
 ```ts
 import addOrder from "./ch_add_order.sql";
 
-const result = await addOrder.try(db, { id: 8, user: 1, total: "-1" });
+const result = await db.try(addOrder, { id: 8, user: 1, total: "-1" });
 // VIOLATED_CONSTRAINT
 if (result.error?.number === 469) {
   result.error.message;

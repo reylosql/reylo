@@ -8,7 +8,8 @@
 //!   statement's own FROM and WHERE: the engine describes that probe ([`Plan::probe`]) where its
 //!   answer can narrow a column, so an outer join's null-extended columns stay nullable;
 //! - and where the WHERE's top-level conjuncts filter out its NULLs (`x = …`, `x is not null`,
-//!   `x like …`, `x in (…)`, `x between …`);
+//!   `x like …`, `x in (…)`, `x between …`), or a CHECK holds it in the rows they keep
+//!   ([`crate::implied`]);
 //! - `count` and `count_big`, the ranking functions, `concat`, `isnumeric`, the clock and `newid`
 //!   are never NULL, and so is a scalar subquery of one count that returns one row, which one whose
 //!   count is a query's around it does not ([`crate::levels`]); `isnull(a, b)` is not where either is not, `coalesce(…)` where one argument is
@@ -45,11 +46,14 @@ pub struct Plan {
     pub refs: Vec<String>,
     /// Whether the probe's answer can change a column's nullability, so that it is worth asking.
     pub decides: bool,
+    /// The columns a CHECK holds to a value in the rows the WHERE keeps ([`crate::implied`]), each
+    /// as the statement writes it, once the CHECKs are read.
+    pub checked: HashSet<String>,
 }
 
 /// The lone SELECT the rules read: a query that is one SELECT with no wildcard, no `INTO` and no
 /// `FOR JSON` or `FOR XML`, which make one column of every other.
-fn lone_select(statement: &Statement) -> Option<(&Query, &Select)> {
+pub(crate) fn lone_select(statement: &Statement) -> Option<(&Query, &Select)> {
     let Statement::Query(q) = statement else { return None };
     if q.for_clause.is_some() {
         return None;
@@ -61,7 +65,7 @@ fn lone_select(statement: &Statement) -> Option<(&Query, &Select)> {
     Some((q, s))
 }
 
-fn item_expr(item: &SelectItem) -> Option<&Expr> {
+pub(crate) fn item_expr(item: &SelectItem) -> Option<&Expr> {
     match item {
         SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
         _ => None,
@@ -114,11 +118,11 @@ pub fn plan(statement: &Statement, levels: &Levels) -> Plan {
     probe.order_by = None;
     probe.limit_clause = None;
     probe.fetch = None;
-    Plan { probe: Some(probe.to_string()), refs, decides }
+    Plan { probe: Some(probe.to_string()), refs, decides, checked: HashSet::new() }
 }
 
 /// A column reference as the statement wrote it, back from its text.
-fn parse_ref(text: &str) -> Expr {
+pub(crate) fn parse_ref(text: &str) -> Expr {
     sqlparser::parser::Parser::new(&sqlparser::dialect::MsSqlDialect {})
         .try_with_sql(text)
         .and_then(|mut p| p.parse_expr())
@@ -134,8 +138,10 @@ pub fn never_null(statement: Option<&Statement>, plan: &Plan, probed: Option<&[b
         return none;
     }
     let (g, nonempty) = groups(s);
-    // Each column the WHERE keeps no NULL of, and each the probe described as not NULL.
+    // Each column the WHERE keeps no NULL of, each a CHECK holds, and each the probe described as
+    // not NULL.
     let mut known = filtered_by(s, g);
+    known.extend(plan.checked.iter().cloned());
     if let Some(probed) = probed.filter(|p| p.len() == plan.refs.len()) {
         known.extend(plan.refs.iter().zip(probed).filter(|(_, nullable)| !**nullable).map(|(r, _)| r.clone()));
     }
@@ -161,7 +167,7 @@ fn filtered_by(s: &Select, g: Grouping) -> HashSet<String> {
 
 /// The columns the WHERE's top-level conjuncts keep no NULL of: a row where one is NULL makes the
 /// conjunct unknown, and the WHERE drops it.
-fn filtered(e: &Expr, out: &mut HashSet<String>) {
+pub(crate) fn filtered(e: &Expr, out: &mut HashSet<String>) {
     let column = |e: &Expr, out: &mut HashSet<String>| {
         if let Expr::Identifier(_) | Expr::CompoundIdentifier(_) = strip(e) {
             out.insert(strip(e).to_string());
@@ -188,7 +194,7 @@ fn filtered(e: &Expr, out: &mut HashSet<String>) {
     }
 }
 
-fn strip(e: &Expr) -> &Expr {
+pub(crate) fn strip(e: &Expr) -> &Expr {
     match e {
         Expr::Nested(inner) => strip(inner),
         _ => e,

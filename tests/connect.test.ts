@@ -12,7 +12,7 @@ import { engine, reason, Unreachable } from "../src/engine.ts";
 import { hostUrl } from "../src/host-url.ts";
 import { nativeBinary } from "../src/native.ts";
 import { mysqlStandIn } from "./mysql-stand-in.ts";
-import { PG, PG_TLS, MYSQL, driver, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, recording } from "./helpers.ts";
+import { PG, PG_TLS, MYSQL, driver, measureTrips, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, recording } from "./helpers.ts";
 
 const noPg = !PG && "REYLO_TEST_PG names no server";
 const noPgTls = !PG_TLS && "REYLO_TEST_PG_TLS names no server";
@@ -173,6 +173,34 @@ test("a json or jsonb column of a Postgres query reads as its value", { skip: no
   } finally {
     await c.close();
   }
+});
+
+test("Postgres: dropping a test database lets the last client disconnect without terminating it", { skip: pgLive }, async () => {
+  const { url, drop } = await postgresDatabase("reylo_closing");
+  const last = driver("postgres")(url, { max: 1 });
+  // Hold a session past the start of DROP, as a pool can after end() resolves. Only let it go
+  // once the server holds the database lock, without guessing how long either connection takes.
+  let pid: number;
+  try {
+    pid = (await last`select pg_backend_pid() as pid`)[0].pid;
+  } catch (error) {
+    await last.end();
+    await drop();
+    throw error;
+  }
+  const disconnect = async () => {
+    try {
+      const deadline = Date.now() + 10_000;
+      while (!(await last`select 1 from pg_locks where locktype = 'object' and classid = 'pg_database'::regclass
+        and objid = (select oid from pg_database where datname = current_database()) and mode = 'AccessExclusiveLock' and granted`).length) {
+        assert.ok(Date.now() < deadline, "the drop never locked the database");
+      }
+      assert.equal((await last`select pg_backend_pid() as pid`)[0].pid, pid);
+    } finally {
+      await last.end();
+    }
+  };
+  await Promise.all([drop(), disconnect()]);
 });
 
 test("Postgres: where the role or the database sets another DateStyle than ISO, a statement that returns a date is an error before it runs", { skip: pgLive }, async () => {
@@ -442,6 +470,20 @@ function engineProcess(signal: AbortSignal) {
   };
 }
 
+test("Postgres: a late ReadyForQuery from setup neither hides nor splits the first round trip", () => {
+  // Windows refuses client_connection_check_interval. The engine can open on that error, before ReadyForQuery.
+  const session: (string[] | null)[] = [[]];
+  const events = [session];
+  const trips = measureTrips(events);
+  assert.equal(trips(), 0);
+  session.push(["witness"], null, ["schema"]);
+  assert.equal(trips(), 1);
+  session.push(null, null, ["witness"]);
+  assert.equal(trips(), 2);
+  events.push([["witness"], ["schema"], null, null]);
+  assert.equal(trips(), 3);
+});
+
 test("Postgres: statements a host sends at once are analyzed together, their plans' catalog read once, and each answered as it is alone, in order", { skip: pgLive, timeout: 120_000 }, async (t) => {
   const { url, sql, drop } = await postgresDatabase("reylo_runs_together", "create table held (id int primary key); create table free (id int primary key, n int not null, at date); create index free_n on free (n)");
   // A DateStyle other than ISO's, so that the statement that returns a date carries its error, and a lock waited for a second.
@@ -470,10 +512,10 @@ test("Postgres: statements a host sends at once are analyzed together, their pla
     try {
       const [opened] = await p.ask([{ op: "open", url: proxy.url, id: 0 }]);
       assert.equal(opened.status, "opened", JSON.stringify(opened));
-      const [catalogs, explains, trips] = [proxy.count(catalog), proxy.count(plans), proxy.trips()];
+      const [catalogs, explains, trips] = [proxy.count(catalog), proxy.count(plans), proxy.measureTrips()];
       const answers = await asked(p, texts.map((text, at) => ({ op: "run", conn: opened.conn, sql: text, id: at + 1, ...options })));
       assert.deepEqual(answers.map((answer) => answer.id), texts.map((_, at) => at + 1));
-      return { answers, catalogs: proxy.count(catalog) - catalogs, explains: proxy.count(plans) - explains, trips: proxy.trips() - trips };
+      return { answers, catalogs: proxy.count(catalog) - catalogs, explains: proxy.count(plans) - explains, trips: trips() };
     } finally {
       p.end();
     }
@@ -532,11 +574,10 @@ test("Postgres: a session reads the schema's fingerprint again only where someth
   let conn: number;
   /** The fingerprint a session answers, and what it sent for it: reads of the schema, witnesses, round trips. */
   const read = async () => {
-    const before = [proxy.count("pg_get_viewdef"), proxy.count("pg_conf_load_time"), proxy.trips()];
+    const [reads, witnesses, trips] = [proxy.count("pg_get_viewdef"), proxy.count("pg_conf_load_time"), proxy.measureTrips()];
     const [answer] = await p.ask([{ op: "schema", conn, id: 1 }]);
     assert.equal(answer.status, "schema", JSON.stringify(answer));
-    const [reads, witnesses, trips] = [proxy.count("pg_get_viewdef"), proxy.count("pg_conf_load_time"), proxy.trips()].map((n, at) => n - before[at]!);
-    return { fingerprint: answer.fingerprint as string, sent: [reads! > 0 ? 1 : 0, witnesses, trips] };
+    return { fingerprint: answer.fingerprint as string, sent: [proxy.count("pg_get_viewdef") > reads ? 1 : 0, proxy.count("pg_conf_load_time") - witnesses, trips()] };
   };
   const open = async () => ([{ conn }] = await p.ask([{ op: "open", url: proxy.url, id: 0 }]));
   try {

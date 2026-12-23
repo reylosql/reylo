@@ -3,11 +3,16 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { execute, type QueryModule } from "./run.ts";
 import { renderParamType, renderType } from "../src/render.ts";
-import { coerce, coercePostgres, columnKind, DecodeError, duration, hstore, hstoreText, instant, kindType, money, numbersInJson, parseRow, postgresInterval, postgresLiteral, postgresYear, RawJson, rowMasks, scalarKind, textDecoder, withinDimensions, utf8, writeJson } from "../src/values.ts";
+import * as pieces from "../src/module.ts";
+import { textOf } from "../src/postgres-values.ts";
+import { columnKind, DecodeError, duration, hstore, hstoreText, instant, kindType, money, numbersInJson, parseRow, postgresInterval, postgresLiteral, postgresYear, RawJson, scalarKind, textDecoder, withinDimensions, utf8, writeJson } from "../src/values.ts";
 import { withBases, type EngineType } from "../src/engine-type.ts";
 import { array, field, lite, my, oneOf, pg, record } from "./descriptors.ts";
 import type { Columns } from "../src/values.ts";
-import { pgPool } from "./stand-ins.ts";
+import { bunSql, mariadbPool, mysql2Pool, pgPool } from "./stand-ins.ts";
+
+/** A definition without its columns, as one written by hand may leave them. */
+const bare = ({ columns: _, ...q }: QueryModule<"mysql">): QueryModule<"mysql"> => q;
 
 // The one table (src/values.ts): the kind of each SQL type, the TypeScript type the module declares
 // for it, and the value the run time gives it, which must agree.
@@ -65,7 +70,6 @@ test("a geometric type is an object of its fields, declared and decoded alike, a
     const kind = columnKind(t, "postgres");
     assert.equal(kind, name);
     assert.deepEqual(textDecoder(kind)(text), value, name);
-    assert.deepEqual(coercePostgres(kind, text, "c"), value, `${name}: from the text a driver gave`);
     assert.equal(postgresLiteral(t, value, (m) => assert.fail(m)), text.replace("1e+300", "1e+300"), `${name}: back as its text`);
     // The type the module declares and the parameter's say the same object.
     const declared = renderType(t, "postgres");
@@ -130,7 +134,6 @@ test("a range is an object of its bounds and their brackets, each bound in its s
     const t = pg(name);
     const kind = columnKind(t, "postgres");
     assert.deepEqual(textDecoder(kind)(text), value, `${name} ${text}`);
-    assert.deepEqual(coercePostgres(kind, text, "c"), value, `${name} ${text}: from the text a driver gave`);
     assert.equal(postgresLiteral(t, value, (m) => assert.fail(m)), literal, `${name} ${text}: back as text`);
   }
   // A parameter that leaves its brackets out takes Postgres's constructors' `[)`.
@@ -150,8 +153,8 @@ test("a MySQL ENUM of known labels is refused the '' MySQL stores for any other 
   const labelled = (...labels: string[]) => ({ kind: "enum", type: { kind: "string" }, values: labels.map((value) => ({ value })), label: "enum" }) as EngineType;
   assert.equal(columnKind(labelled("a", "b"), "mysql"), "enum");
   assert.equal(renderType(labelled("a", "b"), "mysql"), '"a" | "b"');
-  assert.equal(coerce("enum", "a", "kind"), "a");
-  assert.throws(() => coerce("enum", "", "kind"), (e: Error) => e instanceof DecodeError && /^Column "kind" holds "", which is none of its ENUM's labels.*nullif\(kind, ''\)/.test(e.message));
+  assert.equal(pieces.mysqlReadLabel("a", "kind"), "a");
+  assert.throws(() => pieces.mysqlReadLabel("", "kind"), (e: Error) => e instanceof DecodeError && /^Column "kind" holds "", which is none of its ENUM's labels.*nullif\(kind, ''\)/.test(e.message));
   // One that lists '' holds it as any other label, and one whose labels are not known is its text.
   assert.equal(columnKind(labelled("", "a"), "mysql"), "text");
   assert.equal(columnKind({ kind: "string", label: "enum" }, "mysql"), "text");
@@ -162,10 +165,10 @@ test("a MySQL ENUM of known labels is refused the '' MySQL stores for any other 
 test("a MySQL SET is a Set of its members, declared and decoded alike, and is its text inside JSON", () => {
   const t = my("set");
   assert.equal(columnKind(t, "mysql"), "set");
-  assert.deepEqual(coerce("set", "a,c", "tags"), new Set(["a", "c"]));
-  assert.deepEqual(coerce("set", "", "tags"), new Set());
+  assert.deepEqual(pieces.mysqlReadSet("a,c", "tags"), new Set(["a", "c"]));
+  assert.deepEqual(pieces.mysqlReadSet("", "tags"), new Set());
   // mariadb gives an array of its members.
-  assert.deepEqual(coerce("set", ["a", "c"], "tags"), new Set(["a", "c"]));
+  assert.deepEqual(pieces.mysqlReadSet(["a", "c"], "tags"), new Set(["a", "c"]));
   assert.equal(renderType(t, "mysql"), "Set<string>");
   assert.equal(renderParamType(t, "mysql"), "Set<string>");
 });
@@ -223,7 +226,6 @@ test("interval: an ISO 8601 duration with its sign in front, which Temporal read
   assert.equal(postgresInterval("-1 days"), "-1 days");
   assert.equal(postgresInterval("+P1D"), "P1D");
   assert.deepEqual(textDecoder("interval[]")('{"1 day",NULL,-00:00:03}'), ["P1D", null, "-PT3S"]);
-  assert.equal(coercePostgres("interval", "-1 days", "span"), "-P1D", "a driver's text, as Bun.sql gives it");
 });
 
 test("date and timestamp: a year outside 0000 to 9999 in ISO 8601's extended form, as timestamptz's, which Temporal reads and a parameter takes back", () => {
@@ -275,10 +277,6 @@ test("date and timestamp: a year outside 0000 to 9999 in ISO 8601's extended for
   // Arrays: each element as a scalar's, a BC element quoted in Postgres's text.
   assert.deepEqual(textDecoder("date[]")('{"0002-06-01 BC",12345-01-01,2026-10-20,NULL,infinity}'), ["-000001-06-01", "+012345-01-01", "2026-10-20", null, "infinity"]);
   assert.deepEqual(textDecoder("timestamp[]")('{"0002-06-01 12:00:00 BC","10000-01-01 00:00:00",-infinity}'), ["-000001-06-01T12:00:00.000000", "+010000-01-01T00:00:00.000000", "-infinity"]);
-  // A driver's Date (Bun.sql's, read as UTC) gives the same text as the server's.
-  assert.equal(coerce("date", new Date("+012345-01-01T00:00:00Z"), "d"), "+012345-01-01");
-  assert.equal(coerce("timestamp", new Date("+010000-01-01T00:00:00.250Z"), "t"), "+010000-01-01T00:00:00.25");
-  assert.equal(coerce("timestamp", new Date("-000001-06-01T12:00:00Z"), "t"), "-000001-06-01T12:00:00");
 });
 
 test("timestamptz: the instant's ISO 8601 text in UTC, the fraction in six digits, which new Date(text) gets wrong for BC, year 1 and offsets with seconds", () => {
@@ -484,61 +482,38 @@ test("SQLite: a BIGINT column on node:sqlite exact past 2^53 beside an INTEGER r
   for (const big of [7, 7n, "7"]) assert.deepEqual(await execute(libsql([{ n: 5, big }]), q), [{ n: 5, big: 7n }], typeof big);
   assert.deepEqual(await execute(libsql([{ n: 5, big: "9007199254740993" }]), q), [{ n: 5, big: 9007199254740993n }]);
   // Bun.sql's SQLite, with safeIntegers or without.
-  const bun = (rows: unknown[]) => ({ unsafe: async () => rows, commitDistributed: async () => {} });
+  const bun = (rows: unknown[]) => bunSql("sqlite", () => rows);
   assert.deepEqual(await execute(bun([{ n: 5, big: 9007199254740993n }]), q), [{ n: 5, big: 9007199254740993n }]);
   await assert.rejects(execute(bun([{ n: 5, big: 9007199254740992 }]), q) as Promise<unknown>, /Column "big" is a 64-bit integer, and the driver already rounded/);
 });
 
-test("coerce: a value a driver decoded, given its kind; an integer a number cannot hold is refused, naming the column", () => {
-  assert.equal(coerce("int8", 9007199254740993n, "c"), 9007199254740993n);
-  assert.equal(coerce("int8", "9007199254740993", "c"), 9007199254740993n, "a driver's exact text");
-  assert.equal(coerce("int8", 42, "c"), 42n);
-  assert.throws(() => coerce("int8", 9007199254740992, "big_id"), (e: Error) => e instanceof DecodeError && /^Column "big_id" is a 64-bit integer, and the driver already rounded its value to 9007199254740992/.test(e.message));
-  assert.deepEqual(coerce("int8[]", ["1", 2n], "c"), [1n, 2n]);
-  assert.equal(coerce("decimal", 1.5, "c"), "1.5");
-  assert.equal(coerce("date", new Date("2026-10-20T00:00:00Z"), "c"), "2026-10-20");
-  // Bun.sql decodes a date or timestamp it cannot read into a Date (a MySQL date with a zero month or
-  // day, one after 13 September 275760, and before 1.4.4 one before 1 AD) as an Invalid Date (its
-  // infinities are ±Infinity): refused, never read as infinity.
-  for (const kind of ["date", "timestamp", "timestamptz", "timestamp|timestamptz"]) {
-    assert.throws(() => coercePostgres(kind, new Date(Number.NaN), "born"), (e: Error) => e instanceof DecodeError && /^Column "born": the driver returned an Invalid Date/.test(e.message), kind);
+test("a value in each form a driver gives it is read by its column's type; an integer a number cannot hold is refused, naming the column", () => {
+  const { mysqlReadBigInteger, sqliteReadBigInteger, sqliteReadInteger, sqliteClassReader } = pieces;
+  for (const read of [mysqlReadBigInteger, sqliteReadBigInteger]) {
+    assert.equal(read(9007199254740993n, "c"), 9007199254740993n);
+    assert.equal(read("9007199254740993", "c"), 9007199254740993n, "a driver's exact text");
+    assert.equal(read(42, "c"), 42n);
+    assert.throws(() => read(9007199254740992, "big_id"), (e: Error) => e instanceof DecodeError && /^Column "big_id" is a 64-bit integer, and the driver already rounded its value to 9007199254740992/.test(e.message));
   }
-  assert.equal(coercePostgres("timestamptz", Infinity, "c"), "infinity");
-  assert.equal(coercePostgres("timestamptz", -Infinity, "c"), "-infinity");
-  assert.equal(coerce("timestamp", new Date("2026-10-20T10:00:00.500Z"), "c"), "2026-10-20T10:00:00.5");
-  assert.equal(coercePostgres("timestamptz", new Date("2026-10-20T10:00:00.500Z"), "c"), "2026-10-20T10:00:00.500000Z", "Bun.sql's Date, to its millisecond");
-  assert.equal(coercePostgres("timestamptz", new Date("2026-10-20T10:00:00Z"), "c"), "2026-10-20T10:00:00.000000Z");
-  // A Postgres timestamp from a Date takes six digits too; a MySQL DATETIME keeps the driver's.
-  assert.equal(coerce("timestamp", new Date("2026-10-20T10:00:00.500Z"), "c", true), "2026-10-20T10:00:00.500000");
-  assert.equal(coercePostgres("timestamptz", "2026-10-20 10:00:00.123456+02", "c"), "2026-10-20T08:00:00.123456Z");
-  assert.equal(coercePostgres("timestamptz", -Infinity, "c"), "-infinity");
-  assert.deepEqual(coerce("int[]", Int32Array.of(1, 2), "c"), [1, 2]);
-  assert.deepEqual(coercePostgres("text[]", "{a,NULL}", "c"), ["a", null]);
-  assert.equal(coerce("text", ["x", "z"], "c"), "x,z", "mariadb's SET");
-  assert.deepEqual(coerce("bytes", true, "c"), Uint8Array.of(1), "Bun.sql's and mariadb's BIT(1) where it is no boolean (a view's)");
-  assert.deepEqual(coerce("bytes", [1, 2], "c"), Uint8Array.of(1, 2), "D1's BLOB");
-  assert.deepEqual(coerce("bytes", Uint8Array.of(3).buffer, "c"), Uint8Array.of(3), "libSQL's BLOB");
-  assert.deepEqual(coerce("json", '{"a":1}', "c"), { a: 1 });
-  assert.equal(coerce("int", 9007199254740991n, "c"), 9007199254740991);
   // The bounds, exactly: ±(2^53 - 1) is a number, ±2^53 refused.
-  assert.deepEqual([9007199254740991n, -9007199254740991n, 0n].map((v) => coerce("int", v, "n")), [9007199254740991, -9007199254740991, 0]);
-  for (const v of [9007199254740992n, -9007199254740992n, 2n ** 63n - 1n, -(2n ** 63n)]) assert.throws(() => coerce("int", v, "n"), DecodeError, String(v));
-  assert.throws(() => coerce("int", 9007199254740993n, "big_id"), (e: Error) => e instanceof DecodeError && /^Column "big_id" holds 9007199254740993, an integer past ±\(2\^53 - 1\)/.test(e.message));
-  assert.throws(() => coerce("int", 9007199254740992, "big_id"), /Column "big_id" holds an integer past ±\(2\^53 - 1\), which the driver already rounded to 9007199254740992/);
-  // A NUMERIC may hold a REAL past 2^53, which is no rounded integer.
-  assert.equal(coerce("int|float|text", 1e20, "c"), 1e20);
-  // A MySQL either: a BIGINT a BigInt, a DOUBLE a number, a DECIMAL its text.
-  assert.equal(coerce("int8|float|decimal", 1n, "c"), 1n);
-  assert.equal(coerce("int8|float|decimal", 2.5, "c"), 2.5);
-  assert.equal(coerce("int8|float|decimal", "1.10", "c"), "1.10");
+  assert.deepEqual([9007199254740991n, -9007199254740991n, 0n, "7"].map((v) => sqliteReadInteger(v, "n")), [9007199254740991, -9007199254740991, 0, 7]);
+  for (const v of [9007199254740992n, -9007199254740992n, 2n ** 63n - 1n, -(2n ** 63n)]) assert.throws(() => sqliteReadInteger(v, "n"), DecodeError, String(v));
+  assert.throws(() => sqliteReadInteger(9007199254740993n, "big_id"), (e: Error) => e instanceof DecodeError && /^Column "big_id" holds 9007199254740993, an integer past ±\(2\^53 - 1\)/.test(e.message));
+  assert.throws(() => sqliteReadInteger(9007199254740992, "big_id"), /Column "big_id" holds an integer past ±\(2\^53 - 1\), which the driver already rounded to 9007199254740992/);
+  // A NUMERIC may hold a REAL past 2^64, which is no rounded integer.
+  assert.equal(sqliteClassReader("int|float|text")(1e20, "c"), 1e20);
+  // D1's BLOB is an array of its bytes, and libSQL's an ArrayBuffer.
+  for (const v of [[1, 2], Uint8Array.of(1, 2).buffer, Uint8Array.of(1, 2)]) assert.deepEqual(sqliteClassReader("bytes")(v, "c"), Uint8Array.of(1, 2));
+  assert.deepEqual(pieces.sqliteReadDocument('{"a":1}', "c"), { a: 1 });
+  assert.deepEqual(pieces.mysqlReadDocument('{"a":1}', "c"), { a: 1 });
 });
 
 test("a truth value: 0 or 1 in every form a driver gives it, and any other value refused, naming the column", () => {
-  for (const v of [true, 1, 1n, "1", "t", "true", Uint8Array.of(1)]) assert.equal(coerce("bool", v, "c"), true, String(v));
-  for (const v of [false, 0, 0n, "0", "f", "false", Uint8Array.of(0)]) assert.equal(coerce("bool", v, "c"), false, String(v));
+  for (const v of [true, 1, 1n, "1", "t", "true", Uint8Array.of(1)]) for (const read of [pieces.mysqlReadTruth, ...(v instanceof Uint8Array ? [] : [pieces.sqliteReadTruth])]) assert.equal(read(v, "c"), true, String(v));
+  for (const v of [false, 0, 0n, "0", "f", "false", Uint8Array.of(0)]) for (const read of [pieces.mysqlReadTruth, ...(v instanceof Uint8Array ? [] : [pieces.sqliteReadTruth])]) assert.equal(read(v, "c"), false, String(v));
   // The failing control: a MySQL TINYINT(1) or a SQLite BOOLEAN holds any integer the database lets in.
   for (const [v, shown] of [[2, "2"], [-1, "-1"], [255n, "255"], ["yes", '"yes"'], [0.5, "0.5"], [Uint8Array.of(2), "the bytes 0x02"]] as const) {
-    assert.throws(() => coerce("bool", v, "active"), (e: Error) => e instanceof DecodeError && e.message.startsWith(`Column "active" is a boolean, stored as 0 or 1, and holds ${shown}, which is neither`), String(v));
+    assert.throws(() => pieces.mysqlReadTruth(v, "active"), (e: Error) => e instanceof DecodeError && e.message.startsWith(`Column "active" is a boolean, stored as 0 or 1, and holds ${shown}, which is neither`), String(v));
   }
 });
 
@@ -630,7 +605,7 @@ test("mysql2 before 3.25: per-query options and Reylo's typeCast, never decimalN
         big: cast(field("LONGLONG", null), () => "9007199254740993"),
       };
       const fields = [["amount", 246, 18], ["doc", 245, 0], ["at", 12, 3], ["at6", 12, 6], ["latest", 12, 0], ["t", 11, 2], ["geo", 255, 0], ["big", 8, 0]].map(([name, columnType, decimals]) => ({ name, columnType, decimals }));
-      return [[row], fields];
+      return [[Object.values(row)], fields];
     },
   };
   const [row] = (await execute(pool as never, { dialect: "mysql", sql: "select 1", params: [] })) as Record<string, unknown>[];
@@ -642,52 +617,51 @@ test("mysql2 before 3.25: per-query options and Reylo's typeCast, never decimalN
 
 test("mariadb: every option per query, metaAsArray off, a SET joined and a DATETIME's T; a GEOMETRY read as bytes only where a column may hold one", async () => {
   let sent: Record<string, any> = {};
-  const meta = [{ name: () => "tags", type: "SET", isSet: () => true }, { name: () => "at", type: "DATETIME", isSet: () => false }, { name: () => "id", type: "INT", isSet: () => false }];
-  const conn = { batch: async () => ({}), query: async (options: Record<string, any>) => ((sent = options), Object.assign([{ tags: ["x", "z"], at: "2026-03-08 09:31:00.000", id: 1 }], { meta })) };
+  const meta = [{ name: () => "tags", columnType: 254 }, { name: () => "at", columnType: 12, scale: 3 }, { name: () => "id", columnType: 3 }];
+  const conn = { batch: async () => ({}), query: async () => [], execute: async (options: Record<string, any>) => ((sent = options), Object.assign([[["x", "z"], "2026-03-08 09:31:00.000", 1]], { meta })) };
   assert.deepEqual([...((await execute(conn as never, { dialect: "mysql", sql: "select 1", params: [] })) as unknown[])], [{ tags: "x,z", at: "2026-03-08T09:31:00.000", id: 1 }]);
   assert.equal(sent.metaAsArray, false);
   // A BIGINT mariadb's own BigInt, a DECIMAL its text, on mariadb 3 and mariadb 2 (supportBigInt, bigNumberStrings).
   assert.deepEqual([sent.bigIntAsNumber, sent.supportBigNumbers, sent.decimalAsNumber, sent.supportBigInt, sent.bigNumberStrings], [false, false, false, true, true]);
+  await execute(conn as never, { dialect: "mysql", sql: "select 1", params: [], columns: [["tags", "text"], ["at", "timestamp"], ["id", "int"]] });
   assert.equal(sent.typeCast, undefined, "an app's typeCast is switched off");
-  await execute(conn as never, { dialect: "mysql", sql: "select 1", params: [], columns: [["shape", "unknown"]] });
+  await execute(conn as never, { dialect: "mysql", sql: "select 1", params: [], columns: [["tags", "text"], ["at", "unknown"], ["id", "int"]] });
   assert.equal(typeof sent.typeCast, "function");
 });
 
-test("PlanetScale: Reylo's cast per query, the driver's own default with a DATETIME's T, over the app's", async () => {
-  let cast: (field: { type: string; charset?: number }, value: string | null) => unknown = () => null;
-  const conn = { execute: async (_: string, __?: unknown, options?: { cast: typeof cast }) => ((cast = options!.cast), { rows: [], statement: "" }) };
-  await execute(conn, { dialect: "mysql", sql: "select 1", params: [] });
-  const bytes = (s: string) => String.fromCharCode(...Buffer.from(s, "utf8"));
-  assert.deepEqual(
-    [cast({ type: "INT64" }, "9007199254740993"), cast({ type: "DATETIME" }, "2026-03-08 09:31:00.000"), cast({ type: "DECIMAL" }, "1.10"), cast({ type: "JSON" }, bytes('{"é":1}')), cast({ type: "INT32" }, "7"), cast({ type: "FLOAT64" }, "2.2"), cast({ type: "VARBINARY", charset: 63 }, "\u0001ÿ"), cast({ type: "VARCHAR", charset: 255 }, bytes("é")), cast({ type: "INT64" }, null)],
-    [9007199254740993n, "2026-03-08T09:31:00.000", "1.10", { é: 1 }, 7, 2.2, Uint8Array.of(1, 255), "é", null],
-  );
+/** @planetscale/database: each cell its type, its charset and its text, through the query's cast, a character for every byte. */
+const planetscaleConn = (cells: [name: string, field: { type: string; charset?: number }, text: string | null][]) => ({
+  execute: async (_: string, __: unknown, options: { cast: (f: { type: string; charset?: number }, v: string | null) => unknown }) => ({ statement: "", rows: [cells.map(([, field, text]) => options.cast(field, text))], fields: cells.map(([name, field]) => ({ name, ...field })) }),
 });
 
-test("mariadb's callback API, whose rows carry no meta, and mariadb 2, whose columns have no isSet(): the module's kinds join a SET and give a DATETIME its T", async () => {
+test("PlanetScale: Reylo's cast per query, the driver's own default with a DATETIME's T, over the app's", async () => {
+  const bytes = (s: string) => String.fromCharCode(...Buffer.from(s, "utf8"));
+  const conn = planetscaleConn([["big", { type: "INT64" }, "9007199254740993"], ["at", { type: "DATETIME" }, "2026-03-08 09:31:00.000"], ["amount", { type: "DECIMAL" }, "1.10"], ["doc", { type: "JSON" }, bytes('{"é":1}')], ["n", { type: "INT32" }, "7"], ["f", { type: "FLOAT64" }, "2.2"], ["b", { type: "VARBINARY", charset: 63 }, "\u0001ÿ"], ["s", { type: "VARCHAR", charset: 255 }, bytes("é")], ["none", { type: "INT64" }, null]]);
+  assert.deepEqual(await execute(conn, { dialect: "mysql", sql: "select 1", params: [] }), [{ big: 9007199254740993n, at: "2026-03-08T09:31:00.000", amount: "1.10", doc: { é: 1 }, n: 7, f: 2.2, b: Uint8Array.of(1, 255), s: "é", none: null }]);
+});
+
+test("mariadb's callback API, which hands the columns over beside the rows: the module's kinds join a SET and give a DATETIME its T", async () => {
   const conn = {
     batch: () => ({}),
-    query: (_: unknown, __: unknown, done: (e: Error | null, rows?: unknown, meta?: unknown) => void) => (setImmediate(() => done(null, [{ tags: ["x", "z"], at: "2026-03-08 09:31:00.000", id: 1 }], [{ name: () => "tags", type: "SET" }])), { on() {} }),
+    query: () => ({ on() {} }),
+    execute: (_: unknown, __: unknown, done: (e: Error | null, rows?: unknown, meta?: unknown) => void) => (setImmediate(() => done(null, [[["x", "z"], "2026-03-08 09:31:00.000", 1]], [{ name: () => "tags", columnType: 254 }, { name: () => "at", columnType: 12, scale: 3 }, { name: () => "id", columnType: 3 }])), { on() {} }),
   };
   const q: QueryModule<"mysql"> = { dialect: "mysql", sql: "select 1", params: [], columns: [["tags", "text"], ["at", "timestamp"], ["id", "int"]] };
   assert.deepEqual(await execute(conn as never, q), [{ tags: "x,z", at: "2026-03-08T09:31:00.000", id: 1 }]);
   // A query defined by hand: the callback's own meta.
-  assert.deepEqual(await execute(conn as never, { ...q, columns: undefined }), [{ tags: "x,z", at: "2026-03-08 09:31:00.000", id: 1 }]);
+  assert.deepEqual(await execute(conn as never, bare(q)), [{ tags: "x,z", at: "2026-03-08T09:31:00.000", id: 1 }]);
 });
 
-test("runSync refuses a client whose prepared statement answers through a promise, which run awaits", async () => {
+test("an adapter whose driver answers at once refuses a statement that answers through a promise", () => {
   const db = { prepare: () => ({ all: async () => [{ n: 1 }] }) };
-  const q: QueryModule<"sqlite"> = { dialect: "sqlite", sql: "select 1 as n", params: [], columns: [["n", "int"]] };
-  assert.deepEqual(await execute(db as never, q), [{ n: 1 }]);
-  const { executeSync } = await import("./run.ts");
-  assert.throws(() => executeSync(db as never, { ...q, sql: "select 2 as n" }), /answered with a promise/);
+  assert.throws(() => execute(db, { dialect: "sqlite", sql: "select 2 as n", params: [], columns: [["n", "int"]] }), /This database answers through a promise, and this reylo\(\) takes one that answers at once/);
 });
 
-test("mysql2: Reylo's typeCast only where it is needed, since mysql2 calls it for every value: a JSON or unknown column, unknown columns, or the app's typeCast, decimalNumbers or jsonStrings", async () => {
+test("mysql2: Reylo's typeCast on every query of a mysql2 before 3.25, whose cached parser would otherwise be one the app's settings built", async () => {
   const sent: unknown[] = [];
+  // One before 3.25, whose config names no noBackslashEscapes, and its own parser rounds.
   const pool = (connectionConfig: Record<string, unknown> | undefined) => ({ pool: connectionConfig && { config: { connectionConfig } }, query: async () => [[], []], execute: async (options: { typeCast: unknown }) => (sent.push(typeof options.typeCast === "function" ? "cast" : options.typeCast), [[], []]) });
   const q = (columns?: [string, string][]): QueryModule<"mysql"> => ({ dialect: "mysql", sql: "select 1", params: [], ...(columns ? { columns } : {}) });
-  await execute(pool({}) as never, q([["n", "int8"], ["amount", "decimal"], ["at", "timestamp"]]));
   await execute(pool({}) as never, q([["doc", "json"]]));
   await execute(pool({}) as never, q([["shape", "unknown"]]));
   await execute(pool({}) as never, q());
@@ -698,10 +672,10 @@ test("mysql2: Reylo's typeCast only where it is needed, since mysql2 calls it fo
   // mysql2 goes by whether an option is truthy, as the 1 of `?decimalNumbers=1` is.
   await execute(pool({ decimalNumbers: 1 }) as never, q([["amount", "decimal"]]));
   await execute(pool({ jsonStrings: "yes" }) as never, q([["n", "int"]]));
-  assert.deepEqual(sent, [true, "cast", "cast", "cast", "cast", "cast", "cast", "cast", "cast", "cast"]);
+  assert.deepEqual(sent, ["cast", "cast", "cast", "cast", "cast", "cast", "cast", "cast", "cast"]);
 });
 
-test("mysql2 3.25, whose config holds noBackslashEscapes: decimalNumbers and jsonStrings turned off per query, the app's no reason for the typeCast, and the fractions as the driver gives them", async () => {
+test("mysql2 3.25, whose config holds noBackslashEscapes: decimalNumbers turned off and jsonStrings on per query, the app's no reason for the typeCast, and the fractions as the driver gives them", async () => {
   const sent: Record<string, unknown>[] = [];
   const fields = [["at", 12, 3], ["latest", 7, 0], ["t", 11, 3]].map(([name, columnType, decimals]) => ({ name, columnType, decimals }));
   // Fractions one digit short of the column's, which no mysql2 3.25 gives: Reylo adds none to them.
@@ -710,16 +684,18 @@ test("mysql2 3.25, whose config holds noBackslashEscapes: decimalNumbers and jso
   const times: Columns = [["at", "timestamp"], ["latest", "timestamp"], ["t", "time"]];
   const now = { noBackslashEscapes: false, decimalNumbers: true, jsonStrings: true };
   const cast = async (config: Record<string, unknown>, columns = times, attributes = {}) => {
-    await execute(pool(config, attributes) as never, q(columns));
+    // What it sends is what is held here, whatever its rows would read as.
+    await execute(pool(config, attributes) as never, q(columns)).catch(() => {});
     const { typeCast, decimalNumbers, jsonStrings } = sent.at(-1)!;
     return [typeof typeCast === "function", decimalNumbers, jsonStrings];
   };
-  assert.deepEqual(await cast(now), [false, false, false]);
-  assert.deepEqual(await cast({ noBackslashEscapes: true }), [false, false, false]);
-  assert.deepEqual(await cast(now, [["at", "timestamp"], ["latest", "timestamp"], ["t", "json"]]), [true, false, false], "a JSON column: mysql2 gives an integer past 2^53 inside a document as a string");
-  assert.deepEqual(await cast({ ...now, typeCast: () => null }), [true, false, false], "the app's own typeCast");
+  assert.deepEqual(await cast(now), [false, false, true]);
+  assert.deepEqual(await cast({ noBackslashEscapes: true }), [false, false, true]);
+  assert.deepEqual(await cast(now, [["at", "timestamp"], ["latest", "timestamp"], ["t", "json"]]), [false, false, true], "a JSON column, whose text jsonStrings: true gives");
+  assert.deepEqual(await cast(now, [["at", "timestamp"], ["latest", "timestamp"], ["t", "geometry"]]), [true, false, true], "a GEOMETRY, whose bytes the typeCast reads");
+  assert.deepEqual(await cast({ ...now, typeCast: () => null }), [true, false, true], "the app's own typeCast");
   // mysql2 keeps an option as the app gave it, the 1 of `?noBackslashEscapes=1` too.
-  assert.deepEqual(await cast({ ...now, noBackslashEscapes: 1 }), [false, false, false]);
+  assert.deepEqual(await cast({ ...now, noBackslashEscapes: 1 }), [false, false, true]);
   // An earlier mysql2, whatever version the app has it send the server.
   const { noBackslashEscapes: _, ...before } = now;
   assert.deepEqual(await cast(before, times, { _client_version: "3.25.0" }), [true, undefined, undefined]);
@@ -734,33 +710,28 @@ test("MySQL: a truth value is a boolean on every driver, whatever form it gives 
   // mysql2: a TINYINT(1) a number, a comparison a BIGINT's text (bigNumberStrings), a BIT(1) a Buffer, an INT a temporary table may widen a number.
   const mysql2Row = (done: unknown) => ({ done, same: "0", one_bit: Buffer.of(1), n: "9007199254740993", widened: 7, either: 2.5 });
   const fields = [["done", 1], ["same", 8], ["one_bit", 16], ["n", 8], ["widened", 3], ["either", 5]].map(([name, columnType]) => ({ name, columnType, decimals: 0 }));
-  const mysql2 = (done: unknown) => ({ query: async () => [[], []], execute: async () => [[mysql2Row(done)], fields] });
+  const mysql2 = (done: unknown) => ({ query: async () => [[], []], execute: async () => [[Object.values(mysql2Row(done))], fields] });
   assert.deepEqual(await execute(mysql2(1) as never, q), expected);
   await assert.rejects(execute(mysql2(2) as never, q) as Promise<unknown>, /^TypeError: Column "done" is a boolean, stored as 0 or 1, and holds 2, which is neither/);
   // A query defined by hand: a BIGINT by the result's own type, a TINYINT(1) as it is.
-  assert.deepEqual(await execute(mysql2(2) as never, { ...q, columns: undefined }), [{ ...mysql2Row(2), same: 0n, n: 9007199254740993n }]);
+  assert.deepEqual(await execute(mysql2(2) as never, bare(q)), [{ ...mysql2Row(2), same: 0n, n: 9007199254740993n }]);
   // mariadb: a BIGINT its own BigInt, a BIT(1) a Buffer (bitOneIsBoolean off).
-  const mariadb = (done: unknown) => ({ batch: async () => ({}), query: async () => [{ done, same: 0n, one_bit: Buffer.of(1), n: 9007199254740993n, widened: 7, either: 2.5 }] });
+  const mariadb = (done: unknown) => mariadbPool(() => [{ done, same: 0n, one_bit: Buffer.of(1), n: 9007199254740993n, widened: 7, either: 2.5 }]);
   assert.deepEqual([...((await execute(mariadb(1) as never, q)) as unknown[])], expected);
   await assert.rejects(execute(mariadb(-1) as never, q) as Promise<unknown>, /Column "done" is a boolean, stored as 0 or 1, and holds -1/);
   // PlanetScale: Reylo's cast, then the kinds.
-  const planetscale = (done: string) => ({
-    execute: async (_: string, __: unknown, options: { cast: (f: { type: string; charset?: number }, v: string | null) => unknown }) => ({
-      statement: "",
-      rows: [{ done: options.cast({ type: "INT8" }, done), same: options.cast({ type: "INT64" }, "0"), one_bit: options.cast({ type: "BIT", charset: 63 }, "\u0001"), n: options.cast({ type: "INT64" }, "9007199254740993"), widened: options.cast({ type: "INT32" }, "7"), either: options.cast({ type: "FLOAT64" }, "2.5") }],
-    }),
-  });
+  const planetscale = (done: string) => planetscaleConn([["done", { type: "INT8" }, done], ["same", { type: "INT64" }, "0"], ["one_bit", { type: "BIT", charset: 63 }, "\u0001"], ["n", { type: "INT64" }, "9007199254740993"], ["widened", { type: "INT32" }, "7"], ["either", { type: "FLOAT64" }, "2.5"]]);
   assert.deepEqual(await execute(planetscale("1") as never, q), expected);
   await assert.rejects(execute(planetscale("2") as never, q) as Promise<unknown>, /Column "done" is a boolean/);
   // Bun.sql: a BIT(1) a boolean, a BIGINT its digits.
-  const bun = (done: unknown) => ({ unsafe: async () => [{ done, same: "0", one_bit: true, n: "9007199254740993", widened: 7, either: 2.5 }], commitDistributed: async () => {} });
+  const bun = (done: unknown) => bunSql("mysql", () => [{ done, same: "0", one_bit: true, n: "9007199254740993", widened: 7, either: 2.5 }]);
   assert.deepEqual(await execute(bun(1) as never, q), expected);
   await assert.rejects(execute(bun(5) as never, q) as Promise<unknown>, /Column "done" is a boolean, stored as 0 or 1, and holds 5/);
 });
 
 // mysql2 and mariadb read rows by position, as the real drivers answer `rowsAsArray`.
 const mysql2Arrays = (names: [string, number, number?][], row: unknown[]) => ({ query: async () => [[], []], execute: async () => [[row], names.map(([name, columnType, decimals = 0]) => ({ name, columnType, decimals }))] });
-const mariadbArrays = (names: string[], row: unknown[]) => ({ batch: async () => ({}), query: async () => Object.assign([row], { meta: names.map((name) => ({ name: () => name })) }) });
+const mariadbArrays = (names: string[], row: unknown[]) => ({ batch: async () => ({}), query: async () => [], execute: async () => Object.assign([row], { meta: names.map((name) => ({ name: () => name })) }) });
 
 test("MySQL and SQLite: of two columns with one name a row keeps the last one's value, converted as that column's kind says and no other's", async () => {
   // select u.*, o.* over a join: users' id is a BIGINT, its active a TINYINT(1) and its created_at a DATETIME(3); orders' are an INT, an INT and a VARCHAR.
@@ -784,7 +755,7 @@ test("MySQL and SQLite: of two columns with one name a row keeps the last one's 
 test("MySQL: a select * built before a migration moved, added or dropped a column reads each value under its own column's name, with that column's kind", async () => {
   // Built on (id, active, name, legacy).
   const columns: Columns = [["id", "int"], ["active", "bool"], ["name", "text"], ["legacy", "text"]];
-  const q: QueryModule<"mysql"> = { dialect: "mysql", sql: "select 1", params: [], columns };
+  const q: QueryModule<"mysql"> = { dialect: "mysql", sql: "select * from t", params: [], columns };
   const run = async (names: string[], row: unknown[]) => {
     const types: Record<string, number> = { id: 3, active: 1, extra: 3 };
     const mysql2 = await execute(mysql2Arrays(names.map((name) => [name, types[name] ?? 253]), row) as never, q);
@@ -794,19 +765,19 @@ test("MySQL: a select * built before a migration moved, added or dropped a colum
   assert.deepEqual(await run(["id", "active", "name", "legacy"], [1, 1, "Ada", "old"]), [{ id: 1, active: true, name: "Ada", legacy: "old" }]);
   // `modify name … after id`.
   assert.deepEqual(await run(["id", "name", "active", "legacy"], [1, "Ada", 1, "old"]), [{ id: 1, name: "Ada", active: true, legacy: "old" }]);
-  // `add column extra … after id`.
-  assert.deepEqual(await run(["id", "extra", "active", "name", "legacy"], [1, 42, 1, "Ada", "old"]), [{ id: 1, extra: 42, active: true, name: "Ada", legacy: "old" }]);
+  // `add column extra … after id`: a row holds the columns its type declares.
+  assert.deepEqual(await run(["id", "extra", "active", "name", "legacy"], [1, 42, 1, "Ada", "old"]), [{ id: 1, active: true, name: "Ada", legacy: "old" }]);
   // `drop column legacy, add column phone … after id`.
-  assert.deepEqual(await run(["id", "phone", "active", "name"], [1, "555", 1, "Ada"]), [{ id: 1, phone: "555", active: true, name: "Ada" }]);
+  assert.deepEqual(await run(["id", "phone", "active", "name"], [1, "555", 1, "Ada"]), [{ id: 1, active: true, name: "Ada", legacy: undefined }]);
   // A column a driver names otherwise than the module, as one with no alias may be, is the module's by its position.
   const unnamed: QueryModule<"mysql"> = { ...q, columns: [["id", "int"], ["done", "bool"]] };
   assert.deepEqual(await execute(mysql2Arrays([["id", 3], ["done ", 8]], [1, "1"]) as never, unnamed), [{ id: 1, done: true }]);
   // A driver that writes a value into the statement names its column after the value, here the first column's name: still the module's, by position.
-  const written: QueryModule<"mysql"> = { ...q, columns: [["hey", "text"], ["?", "text"]] };
+  const written: QueryModule<"mysql"> = { ...q, sql: "select 'hey', ?", columns: [["hey", "text"], ["?", "text"]] };
   assert.deepEqual([...((await execute(mariadbArrays(["hey", "hey"], ["a", "b"]) as never, written)) as unknown[])], [{ hey: "a", "?": "b" }]);
   // mariadb's callback API hands rows over with no metadata: the module's names, by position.
-  const bare = { batch: async () => ({}), query: async () => [[1, 1, "Ada", "old"]] };
-  assert.deepEqual([...((await execute(bare as never, q)) as unknown[])], [{ id: 1, active: true, name: "Ada", legacy: "old" }]);
+  const unnamedRows = { batch: async () => ({}), query: async () => [], execute: async () => [[1, 1, "Ada", "old"]] };
+  assert.deepEqual([...((await execute(unnamedRows as never, q)) as unknown[])], [{ id: 1, active: true, name: "Ada", legacy: "old" }]);
 });
 
 test("MySQL: a VECTOR is an array of its floats on every driver that reads one, and its parameter binds their text", async () => {
@@ -823,38 +794,33 @@ test("MySQL: a VECTOR is an array of its floats on every driver that reads one, 
   const expected = [{ v: floats, vn: null }];
   // mysql2 3.x decodes the floats itself; mariadb and PlanetScale give the bytes.
   const fields = [{ name: "v", columnType: 242, decimals: 0 }, { name: "vn", columnType: 242, decimals: 0 }];
-  assert.deepEqual(await execute({ query: async () => [[], []], execute: async () => [[{ v: floats, vn: null }], fields] } as never, q), expected);
-  assert.deepEqual(await execute({ query: async () => [[], []], execute: async () => [[{ v: Buffer.from(bytes), vn: null }], fields] } as never, q), expected);
-  assert.deepEqual([...((await execute({ batch: async () => ({}), query: async () => [{ v: Buffer.from(bytes), vn: null }] } as never, q)) as unknown[])], expected);
-  const planetscale = {
-    execute: async (_: string, __: unknown, options: { cast: (f: { type: string; charset?: number }, v: string | null) => unknown }) => ({
-      rows: [{ v: options.cast({ type: "VECTOR", charset: 63 }, String.fromCharCode(...bytes)), vn: options.cast({ type: "VECTOR", charset: 63 }, null) }],
-    }),
-  };
+  for (const v of [floats, Buffer.from(bytes)]) assert.deepEqual(await execute({ query: async () => [[], []], execute: async () => [[[v, null]], fields] } as never, q), expected);
+  assert.deepEqual([...((await execute(mariadbPool(() => [{ v: Buffer.from(bytes), vn: null }]), q)) as unknown[])], expected);
+  const planetscale = planetscaleConn([["v", { type: "VECTOR", charset: 63 }, String.fromCharCode(...bytes)], ["vn", { type: "VECTOR", charset: 63 }, null]]);
   assert.deepEqual(await execute(planetscale as never, q), expected);
   // A slice of a larger buffer, as a driver's row may be, reads from its own offset.
-  assert.deepEqual(coerce("float[]", Buffer.concat([Buffer.of(9, 9, 9), bytes]).subarray(3), "v"), floats);
-  assert.throws(() => coerce("float[]", bytes.subarray(0, 5), "v"), (e: Error) => e instanceof DecodeError && /Column "v" is a VECTOR, whose value is 4 bytes per 32-bit float, and holds 5 bytes/.test(e.message));
-  // A Postgres float4[] from Bun.sql is a Float32Array, which is not read as bytes.
-  assert.deepEqual(coerce("float[]", new Float32Array([1, 2.5]), "v"), [1, 2.5]);
+  assert.deepEqual(pieces.mysqlReadFloats(Buffer.concat([Buffer.of(9, 9, 9), bytes]).subarray(3), "v"), floats);
+  assert.throws(() => pieces.mysqlReadFloats(bytes.subarray(0, 5), "v"), (e: Error) => e instanceof DecodeError && /Column "v" is a VECTOR, whose value is 4 bytes per 32-bit float, and holds 5 bytes/.test(e.message));
+  // A driver's own Float32Array holds the floats, not their bytes.
+  assert.deepEqual(pieces.mysqlReadFloats(new Float32Array([1, 2.5]), "v"), [1, 2.5]);
 
   // A parameter binds the text of its floats, which the engine's `to_vector(?)` reads, on every driver.
   const w: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into items (v) values (to_vector(:v))", params: ["v"], inputs: { v: { type: vector } } };
   const seen: unknown[][] = [];
-  await execute({ query: async () => [[], []] as [unknown, unknown], execute: async (_: unknown, v?: unknown[]) => (seen.push(v!), [[], []] as [unknown, unknown]) } as never, w, { v: floats });
-  await execute({ query: async () => [], execute: async (_: string, v: unknown) => (seen.push(v as unknown[]), []), batch: async () => [] } as never, w, { v: floats });
-  await execute({ unsafe: async (_: string, v?: unknown[]) => (seen.push(v!), []), commitDistributed: async () => {} } as never, w, { v: floats });
-  await execute({ execute: async (_: string, v: unknown[]) => (seen.push(v), { rows: [] }) } as never, w, { v: floats });
-  await execute({ batch: async () => ({}), query: async () => [], execute: async (_: string, v: unknown) => (seen.push(v as unknown[]), []) } as never, w, { v: null });
+  await execute(mysql2Pool((_, v) => (seen.push(v), [])), w, { v: floats });
+  await execute(mariadbPool((_, v) => (seen.push(v), [])), w, { v: floats });
+  await execute(bunSql("mysql", (_, v) => (seen.push(v!), [])), w, { v: floats });
+  await execute({ execute: async (_: string, v: unknown[]) => (seen.push(v), { rows: [], fields: [] }) } as never, w, { v: floats });
+  await execute(mariadbPool((_, v) => (seen.push(v), [])), w, { v: null });
   assert.deepEqual(seen, [...Array(4).fill(["[1,2.5,-3,0.10000000149011612]"]), [null]]);
   // A VECTOR keeps -0, which JSON.stringify writes as 0.
-  await execute({ query: async () => [[], []] as [unknown, unknown], execute: async (_: unknown, v?: unknown[]) => (seen.push(v!), [[], []] as [unknown, unknown]) } as never, w, { v: [-0, 1] });
+  await execute(mysql2Pool((_, v) => (seen.push(v), [])), w, { v: [-0, 1] });
   assert.deepEqual(seen.at(-1), ["[-0,1]"]);
   const fake = { query: async () => [[], []], execute: async () => [[], []] } as never;
   await assert.rejects(execute(fake, w, { v: [1, "2"] }) as Promise<unknown>, /^TypeError: Parameter "v" is a VECTOR, an array of finite numbers, and the element at \[1\] is "2"\.$/);
   await assert.rejects(execute(fake, w, { v: [1, NaN] }) as Promise<unknown>, /the element at \[1\] is NaN/);
   await assert.rejects(execute(fake, w, { v: [Infinity] }) as Promise<unknown>, /the element at \[0\] is Infinity/);
-  await assert.rejects(execute(fake, w, { v: [1, null] }) as Promise<unknown>, /^TypeError: Parameter "v" is an array whose elements may not be null, and the element at \[1\] is/);
+  await assert.rejects(execute(fake, w, { v: [1, null] }) as Promise<unknown>, /^TypeError: Parameter "v" is a VECTOR, an array of finite numbers, and the element at \[1\] is object\.$/);
 });
 
 test("an hstore's text is an object of its keys, and an object goes back in as that text", () => {
@@ -868,9 +834,6 @@ test("an hstore's text is an object of its keys, and an object goes back in as t
   assert.deepEqual(Object.keys(hstore(String.raw`"__proto__"=>"x"`)), ["__proto__"]);
   // An array of hstores, as Postgres quotes each element.
   assert.deepEqual(textDecoder("hstore[]")(String.raw`{"\"a\"=>\"1\"","\"k\"=>NULL",NULL}`), [{ a: "1" }, { k: null }, null]);
-  // Bun.sql hands the text over; an object a driver parsed stays as it is.
-  assert.deepEqual(coercePostgres("hstore", String.raw`"a"=>"1"`, "h"), { a: "1" });
-  assert.deepEqual(coercePostgres("hstore", { a: "1" }, "h"), { a: "1" });
   const fail = (message: string): never => {
     throw new TypeError(message);
   };
@@ -924,7 +887,7 @@ test("a value goes into a document as JSON.stringify writes it, but for NaN, the
   assert.throws(() => writeJson(NaN, "mysql", fail), /^TypeError: is NaN, which MySQL holds no value for/);
   assert.throws(() => writeJson([NaN], "mysql", fail, "[1]"), /^TypeError: at \[1\]\/0 is NaN/);
   // A float's text NaN, as an array's element reads, is the number.
-  assert.ok(Number.isNaN(coerce("float", "NaN", "f")));
+  assert.ok(Number.isNaN(pieces.readNumber("NaN")));
   // Each value's toJSON() is read once: one that gives NaN, then 0, is refused for its NaN.
   let calls = 0;
   const once = { toJSON: () => (calls++ ? { value: 0 } : { value: NaN }) };
@@ -953,14 +916,6 @@ test("a value refused inside a document is named by its JSON Pointer, however de
   assert.throws(() => writeJson({ doc: { toJSON: () => ({ inner: [1, { "x~y": -Infinity }] }) } }, "mysql", fail), /^TypeError: at \/doc\/inner\/1\/x~0y is -Infinity, which MySQL holds no value for/);
 });
 
-test("a row converts each name's last column by that column's own mask, by position beside the columns", () => {
-  const n = { keys: [["n", "integer"]] } as const;
-  const columns: Columns = [["x", "json"], ["x", "json"], ["y", "json"], ["y", "json"], ["constructor", "json"], ["__proto__", "json"], ["id", "int4"]];
-  // The first `x` has a mask and the last none; the first `y` none and the last one.
-  assert.deepEqual(rowMasks(columns, [n, null, null, n, null, n, null]), [["y", n], ["__proto__", n]]);
-  assert.deepEqual(rowMasks(columns, []), []);
-});
-
 test("Postgres: an array of a domain over an array type holds each element as a whole array, decoded from its quoted text, each level held to one dimension, and goes back as that text", async () => {
   // `create domain ints as int4[]; create table d (x ints[])`, with the domain written as its base,
   // beside `array_agg` over an int4[] column, whose level bears its element's own name.
@@ -979,21 +934,19 @@ test("Postgres: an array of a domain over an array type holds each element as a 
     ['[0:0]={"[2:3]={1,2}"}', [[1, 2]]],
   ] as const) {
     assert.deepEqual(decode(text), value, text);
-    assert.deepEqual(coercePostgres(kind, text, "x"), value, text);
   }
   assert.deepEqual(withinDimensions(decode('{"{1,2}",NULL,"{}"}'), kind, "x"), [[1, 2], null, []]);
   // Two dimensions of the array, or of one of its elements, are refused, though both read [[[1, 2]]],
   // and so are two of NULL elements, which read as one element holding NULL.
   for (const text of ['{{"{1,2}"}}', '{"{{1,2}}"}', "{{NULL},{NULL}}"]) {
-    for (const value of [decode(text), coercePostgres(kind, text, "x")]) assert.throws(() => withinDimensions(value, kind, "x"), /Column "x" holds an array of 2 dimensions, and its type has one/, text);
+    assert.throws(() => withinDimensions(decode(text), kind, "x"), /Column "x" holds an array of 2 dimensions, and its type has one/, text);
   }
-  // An array a driver parsed, as PGlite's own parser does, holds each element's text: its arrays are its levels.
-  assert.deepEqual(withinDimensions(coercePostgres(kind, ["{1,2}", null], "x"), kind, "x"), [[1, 2], null]);
+  // An array a driver parsed, as PGlite's own parser does, holds each element's text, and is written back as the server had it.
+  assert.deepEqual(withinDimensions(decode(textOf(["{1,2}", null])!), kind, "x"), [[1, 2], null]);
   // Each element's text reads as the server's, as it does unparsed.
   const floats = withBases(array(array(pg("float8"), true, "public.floats"), true, "public._floats"), { "public.floats": "_float8" });
-  assert.deepEqual(coercePostgres(columnKind(floats, "postgres"), ["{NaN,1}"], "x"), textDecoder(columnKind(floats, "postgres"))('{"{NaN,1}"}'));
-  assert.deepEqual(coercePostgres(columnKind(floats, "postgres"), ["{NaN,1}"], "x"), [[NaN, 1]]);
-  for (const parsed of [[["{1,2}"]], [[null]]]) assert.throws(() => withinDimensions(coercePostgres(kind, parsed, "x"), kind, "x"), /holds an array of 2 dimensions/, JSON.stringify(parsed));
+  assert.deepEqual(textDecoder(columnKind(floats, "postgres"))(textOf(["{NaN,1}"])!), [[NaN, 1]]);
+  for (const parsed of [[["{1,2}"]], [[null]]]) assert.throws(() => withinDimensions(decode(textOf(parsed)!), kind, "x"), /holds an array of 2 dimensions/, JSON.stringify(parsed));
   // Each element is held to its own dimensions by its text, whatever its elements are: segments, or JSON.
   for (const [base, ok, deep] of [["lseg", '{"{\\"[(1,2),(3,4)]\\"}"}', '{"{{NULL}}"}'], ["jsonb", '{"{\\"[1,2]\\"}"}', '{"{{\\"[1]\\"}}"}']] as const) {
     const t = withBases(array(array(pg(base), true, `public.${base}s`), true, `public._${base}s`), { [`public.${base}s`]: `_${base}` });
@@ -1012,14 +965,13 @@ test("Postgres: an array of a domain over an array type holds each element as a 
   const q: QueryModule<"postgres"> = { dialect: "postgres", sql: "select :x", params: ["x"], inputs: { x: { type: ints, nullable: false } } };
   await execute(client, q, { x: [[1, 2], [], [3]] });
   assert.deepEqual(calls, [['{"{\\"1\\",\\"2\\"}","{}","{\\"3\\"}"}']]);
-  await assert.rejects(async () => execute(client, q, { x: [[1], 2] }), /Parameter "x" is an array of arrays, each element an array; got 2\./);
+  await assert.rejects(async () => execute(client, q, { x: [[1], 2] }), /Parameter "x\[1\]" is an array of arrays, each element an array; got 2\./);
 });
 
 test("an array of arrays decodes its innermost elements by their kind, from text or a driver's arrays", () => {
   // The kind of array_agg over an int8[] column: two levels, whose text nests them itself.
   assert.deepEqual(textDecoder("int8[][]")("{{1,2},{3,NULL}}"), [[1n, 2n], [3n, null]]);
-  assert.deepEqual(coercePostgres("int8[][]", "{{1,2}}", "c"), [[1n, 2n]]);
-  assert.deepEqual(coerce("int8[][]", [["1", "2"], ["3", null]], "c"), [[1n, 2n], [3n, null]]);
+  assert.deepEqual(textDecoder("int8[][]")(textOf([["1", "2"], ["3", null]])!), [[1n, 2n], [3n, null]]);
 });
 
 test("an array of rows reads as parseArray and parseRow read it, in every quoting record_out and array_out write", () => {
@@ -1050,7 +1002,6 @@ test("a Postgres money is its exact decimal text, read from the C locale's, and 
   for (const [text, decimal] of [["$1.50", "1.50"], ["-$1,234.56", "-1234.56"], ["$92,233,720,368,547,758.07", "92233720368547758.07"], ["$0.00", "0.00"], ["$12", "12"]] as const) {
     assert.equal(money(text), decimal, text);
     assert.equal(textDecoder("money")(text), decimal, text);
-    assert.equal(coercePostgres("money", text, "fee"), decimal, text);
   }
   assert.deepEqual(textDecoder("money[]")('{"$1.50",NULL,"-$1,000.00"}'), ["1.50", null, "-1000.00"]);
   for (const text of ["1.234,56 €", "€1,234.56", "1234.56", "$1,23.45", "($1.50)"]) assert.throws(() => money(text), (e: Error) => e instanceof DecodeError && e.message.startsWith(`The database wrote a money value as ${JSON.stringify(text)}, which is not the C locale's form ($1,234.56)`), text);
@@ -1111,13 +1062,12 @@ test("a JSON parameter's BigInt is written as its digits, whatever toJSON an app
   assert.equal(reads, 1);
 });
 
-test("a driver's own array of JSON keeps its levels where each JSON value is still its text, so a deeper one is refused as from text", () => {
+test("a driver's own array of JSON keeps its levels, each JSON value still its text, so a deeper one is refused as from text", () => {
   // As Slonik's tag hands an array of JSON over: pg's array parser, each element its text.
-  assert.deepEqual(withinDimensions(coercePostgres("json[]", ["[1, 2]", "[3, 4]"], "docs", ",", "text"), "json[]", "docs"), [[1, 2], [3, 4]]);
-  assert.throws(() => withinDimensions(coercePostgres("json[]", [["1", "2"], ["3", "4"]], "docs", ",", "text"), "json[]", "docs"), /Column "docs" holds an array of 2 dimensions, and its type has one/);
-  assert.throws(() => withinDimensions(coercePostgres("json[]", [["1"]], "docs", ",", "text"), "json[]", "docs", undefined, true), /Column "docs" holds an array of 2 dimensions/);
-  // Bun.sql's own decoder gives each JSON value decoded, so a JSON string that looks like a number stays a string.
-  assert.deepEqual(coercePostgres("json[]", [["1"], { k: "2" }], "docs", ",", "decoded"), [["1"], { k: "2" }]);
+  const read = (v: unknown[], nested = false) => withinDimensions(textDecoder("json[]")(textOf(v)!), "json[]", "docs", undefined, nested);
+  assert.deepEqual(read(["[1, 2]", "[3, 4]", '"1"']), [[1, 2], [3, 4], "1"]);
+  assert.throws(() => read([["1", "2"], ["3", "4"]]), /Column "docs" holds an array of 2 dimensions, and its type has one/);
+  assert.throws(() => read([["1"]], true), /Column "docs" holds an array of 2 dimensions/);
 });
 
 test("bytes as text keep a leading U+FEFF, as the server's text has it, with a Buffer or without", () => {

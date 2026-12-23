@@ -1,0 +1,3 @@
+loose_group.sql: many () -> { kind: text('open' | 'closed'), o: json { c: { id: integer, *: any }, n: int64 } }
+loose_rollup.sql: many () -> { kind: json 'open' | 'closed'?, customers: json ({ id: integer, *: any })[]? }
+over_no_rows.sql: one (min: int32) -> { kind: text('open' | 'closed')?, o: json?, n: bigint }

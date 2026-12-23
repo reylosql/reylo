@@ -321,13 +321,13 @@ struct Keys {
   Table **apKey;     /* per column, the table of the key its values are (columnKey), or 0; made when a column is asked */
   int *aiKey;        /* and that key's column; -2 for a column a FOREIGN KEY names that takes no key */
 };
-static Keys *gKeys;
-static int gnKeys, gnKeysAlloc;
+static Keys *gIdKeys;
+static int gnIdKeys, gnIdKeysAlloc;
 
 static void keysReset(void){
   int i;
-  for(i=0; i<gnKeys; i++){ sqlite3_free(gKeys[i].apKey); sqlite3_free(gKeys[i].aiKey); }
-  gnKeys = 0;
+  for(i=0; i<gnIdKeys; i++){ sqlite3_free(gIdKeys[i].apKey); sqlite3_free(gIdKeys[i].aiKey); }
+  gnIdKeys = 0;
 }
 
 /* Whether a table can have a key: an ordinary table of the main schema, the one the replay holds,
@@ -346,27 +346,27 @@ static int primaryKey(Table *pTab){
   return pIdx==0 || pIdx->nKeyCol!=1 ? -1 : pIdx->aiColumn[0];
 }
 
-/* The entry of gKeys for pTab, made on its first ask; -1 when memory runs out. Its iKey is its
+/* The entry of gIdKeys for pTab, made on its first ask; -1 when memory runs out. Its iKey is its
 ** primaryKey where no FOREIGN KEY of the table names that column, whose values would be another
 ** key's too. */
 static int keysAt(Table *pTab){
   int i, j;
   FKey *pFKey;
-  for(i=0; i<gnKeys; i++) if( gKeys[i].pTab==pTab ) return i;
-  if( gnKeys==gnKeysAlloc ){
-    int nAlloc = gnKeysAlloc ? 2*gnKeysAlloc : 16;
-    Keys *a = (Keys*)sqlite3_realloc64(gKeys, sizeof(Keys)*(sqlite3_uint64)nAlloc);
+  for(i=0; i<gnIdKeys; i++) if( gIdKeys[i].pTab==pTab ) return i;
+  if( gnIdKeys==gnIdKeysAlloc ){
+    int nAlloc = gnIdKeysAlloc ? 2*gnIdKeysAlloc : 16;
+    Keys *a = (Keys*)sqlite3_realloc64(gIdKeys, sizeof(Keys)*(sqlite3_uint64)nAlloc);
     if( a==0 ) return -1;
-    gKeys = a; gnKeysAlloc = nAlloc;
+    gIdKeys = a; gnIdKeysAlloc = nAlloc;
   }
-  i = gnKeys++;
-  gKeys[i].pTab = pTab;
-  gKeys[i].iPk = keyedTable(pTab) ? primaryKey(pTab) : -1;
-  gKeys[i].iKey = gKeys[i].iPk;
-  gKeys[i].apKey = 0;
-  gKeys[i].aiKey = 0;
-  for(pFKey=gKeys[i].iPk<0 ? 0 : pTab->u.tab.pFKey; pFKey; pFKey=pFKey->pNextFrom){
-    for(j=0; j<pFKey->nCol; j++) if( pFKey->aCol[j].iFrom==gKeys[i].iPk ) gKeys[i].iKey = -1;
+  i = gnIdKeys++;
+  gIdKeys[i].pTab = pTab;
+  gIdKeys[i].iPk = keyedTable(pTab) ? primaryKey(pTab) : -1;
+  gIdKeys[i].iKey = gIdKeys[i].iPk;
+  gIdKeys[i].apKey = 0;
+  gIdKeys[i].aiKey = 0;
+  for(pFKey=gIdKeys[i].iPk<0 ? 0 : pTab->u.tab.pFKey; pFKey; pFKey=pFKey->pNextFrom){
+    for(j=0; j<pFKey->nCol; j++) if( pFKey->aCol[j].iFrom==gIdKeys[i].iPk ) gIdKeys[i].iKey = -1;
   }
   return i;
 }
@@ -379,8 +379,8 @@ static int keysAt(Table *pTab){
 static int columnKey(Table *pTab, int iCol, Table **ppKey){
   int k = keysAt(pTab), i, j;
   if( k<0 || !keyedTable(pTab) || (pTab->aCol[iCol].colFlags & COLFLAG_GENERATED)!=0 ) return -1;
-  if( gKeys[k].apKey==0 ){
-    int iKey = gKeys[k].iKey, iPk = gKeys[k].iPk;
+  if( gIdKeys[k].apKey==0 ){
+    int iKey = gIdKeys[k].iKey, iPk = gIdKeys[k].iPk;
     Table **apKey = (Table**)sqlite3_malloc64(sizeof(Table*)*(sqlite3_uint64)pTab->nCol);
     int *aiKey = (int*)sqlite3_malloc64(sizeof(int)*(sqlite3_uint64)pTab->nCol);
     FKey *pFKey;
@@ -394,16 +394,16 @@ static int columnKey(Table *pTab, int iCol, Table **ppKey){
         if( pFKey->nCol!=1 || aiKey[c]!=-1 || c==iPk ){ apKey[c] = 0; aiKey[c] = -2; continue; }
         pParent = (Table*)sqlite3HashFind(&pTab->pSchema->tblHash, pFKey->zTo);
         p = pParent ? keysAt(pParent) : -1;
-        p = p<0 ? -1 : gKeys[p].iKey;
+        p = p<0 ? -1 : gIdKeys[p].iKey;
         if( p<0 || (pFKey->aCol[0].zCol && sqlite3StrICmp(pFKey->aCol[0].zCol, pParent->aCol[p].zCnName)!=0) ){ apKey[c] = 0; aiKey[c] = -2; continue; }
         apKey[c] = pParent; aiKey[c] = p;
       }
     }
-    gKeys[k].apKey = apKey; gKeys[k].aiKey = aiKey;
+    gIdKeys[k].apKey = apKey; gIdKeys[k].aiKey = aiKey;
   }
-  if( gKeys[k].apKey[iCol]==0 ) return -1;
-  *ppKey = gKeys[k].apKey[iCol];
-  return gKeys[k].aiKey[iCol];
+  if( gIdKeys[k].apKey[iCol]==0 ) return -1;
+  *ppKey = gIdKeys[k].apKey[iCol];
+  return gIdKeys[k].aiKey[iCol];
 }
 
 /* The member "key": the key whose values column iCol of pTab holds (columnKey), as its table and
@@ -468,6 +468,74 @@ static int missingField(Expr *p){
   return p->op==TK_SELECT_COLUMN && p->pLeft && ExprUseXSelect(p->pLeft) && p->pLeft->x.pSelect
       && (p->pLeft->x.pSelect->pEList==0 || p->iColumn>=p->pLeft->x.pSelect->pEList->nExpr);
 }
+/* Whether one of the keys of the schema's indexes that are expressions, an index's own or an
+** indexed VIRTUAL column's, and none constant (whereAddIndexedExpr), may be p (mayBe): SQLite may
+** read a value equal to one from its index rather than compute it (sqlite3IndexedExprLookup). With
+** no p, whether there is any. The schema is read where it stands each time: the replay may load it
+** again while a statement prepares. */
+static int mayBe(Expr *p, Expr *pIdxExpr, Table *pTab);
+static int keyMayBe(Expr *p){
+  int iDb, i;
+  for(iDb=0; iDb<gDb->nDb; iDb++){
+    Schema *pSchema = gDb->aDb[iDb].pSchema;
+    HashElem *e;
+    for(e=pSchema ? sqliteHashFirst(&pSchema->idxHash) : 0; e; e=sqliteHashNext(e)){
+      Index *pIdx = (Index*)sqliteHashData(e);
+      Table *pTab = pIdx->pTable;
+      for(i=0; i<pIdx->nKeyCol; i++){
+        int j = pIdx->aiColumn[i];
+        Expr *pIdxExpr = j==XN_EXPR && pIdx->aColExpr ? pIdx->aColExpr->a[i].pExpr
+                   : j>=0 && (pTab->aCol[j].colFlags & COLFLAG_VIRTUAL) ? sqlite3ColumnExpr(pTab, &pTab->aCol[j]) : 0;
+        if( pIdxExpr==0 || sqlite3ExprIsConstant(0, pIdxExpr) ) continue;
+        if( p==0 || mayBe(p, pIdxExpr, pTab) ) return 1;
+      }
+    }
+  }
+  return 0;
+}
+static int gKeys;               /* whether the schema has any key keyMayBe reads: -1 not yet known */
+
+/* Whether p may be pIdxExpr, a key of an index of pTab, where SQLite codes it, as sqlite3ExprCompare
+** finds them the same, or looser: a column of pTab is the key's same column, of whichever of pTab's
+** cursors; a column of a subquery, a view or a WITH query matches any expression, since SQLite may
+** flatten it into the statement after this tree is read and put in the column's place the
+** expression it stands for; a COLLATE is looked through; and a literal or a name compares without
+** regard to case. */
+static int mayBe(Expr *p, Expr *pIdxExpr, Table *pTab){
+  int i;
+  if( p==0 || pIdxExpr==0 ) return p==pIdxExpr;
+  while( p->op==TK_COLLATE && p->pLeft ) p = p->pLeft;
+  while( pIdxExpr->op==TK_COLLATE && pIdxExpr->pLeft ) pIdxExpr = pIdxExpr->pLeft;
+  if( p->op==TK_COLUMN || p->op==TK_AGG_COLUMN ){
+    Table *pOf = ExprUseYTab(p) ? p->y.pTab : 0;
+    if( pOf==0 || !IsOrdinaryTable(pOf) || (pOf->tabFlags & TF_Ephemeral)!=0 ) return 1;
+    return pOf==pTab && pIdxExpr->op==TK_COLUMN && p->iColumn==pIdxExpr->iColumn;
+  }
+  if( p->op!=pIdxExpr->op || ExprUseXSelect(p) || ExprUseXSelect(pIdxExpr) || ExprHasProperty(p, EP_WinFunc) ) return 0;
+  if( !ExprHasProperty(p, EP_IntValue) && !ExprHasProperty(pIdxExpr, EP_IntValue)
+   && p->u.zToken && pIdxExpr->u.zToken && sqlite3StrICmp(p->u.zToken, pIdxExpr->u.zToken)!=0 ) return 0;
+  if( ExprHasProperty(p, EP_TokenOnly) || ExprHasProperty(pIdxExpr, EP_TokenOnly) ) return 1;
+  if( !mayBe(p->pLeft, pIdxExpr->pLeft, pTab) || !mayBe(p->pRight, pIdxExpr->pRight, pTab) ) return 0;
+  if( ExprUseXList(p)!=ExprUseXList(pIdxExpr) ) return 0;
+  if( ExprUseXList(p) ){
+    ExprList *a = p->x.pList, *b = pIdxExpr->x.pList;
+    if( (a ? a->nExpr : 0)!=(b ? b->nExpr : 0) ) return 0;
+    for(i=0; a && i<a->nExpr; i++) if( !mayBe(a->a[i].pExpr, b->a[i].pExpr, pTab) ) return 0;
+  }
+  return 1;
+}
+
+/* Whether SQLite may read p's value from an index on it rather than compute it: one an index's key
+** may be (mayBe). The index holds the value as it stored it, with no JSON subtype (a column of the
+** index carries none), so a JSON function that reads the value may read a document as the text it
+** is. A column itself is a subquery's, read as its own value, or a table's, which no index on an
+** expression stands in for. */
+static int indexed(Expr *p){
+  if( p->op==TK_COLUMN || p->op==TK_AGG_COLUMN ) return 0;
+  if( gKeys<0 ) gKeys = keyMayBe(0);
+  return gKeys && keyMayBe(p);
+}
+
 static void expr(sqlite3_str *s, Expr *p, Select *pSel){
   int op;
   if( p==0 ){ sqlite3_str_appendall(s, "null"); return; }
@@ -483,6 +551,7 @@ static void expr(sqlite3_str *s, Expr *p, Select *pSel){
   /* One from an inner join's ON, which a RIGHT or FULL JOIN after it does not apply to the rows it
   ** null-extends. */
   kv_bool(s, "innerOn", ExprHasProperty(p, EP_InnerON));
+  if( indexed(p) ) kv_bool(s, "indexed", 1);
   switch( op ){
     case TK_COLUMN: case TK_AGG_COLUMN: case TK_TRIGGER:
       columnRef(s, p, pSel);
@@ -1263,6 +1332,8 @@ static void tables(sqlite3_str *s){
       closeArr(s); sqlite3_str_appendchar(s, 1, ',');
     }
     closeArr(s); sqlite3_str_appendchar(s, 1, ',');
+    /* The CHECKs every row of the table passed. */
+    key(s, "checks"); exprList(s, pTab->pCheck, 0); sqlite3_str_appendchar(s, 1, ',');
     closeObj(s); sqlite3_str_appendchar(s, 1, ',');
   }
   closeObj(s);
@@ -2326,7 +2397,7 @@ static char *missingSchema(const char *zSql, const char *zMsg, int *piOfst, int 
 /* The version of the tree's format, reylo_sqlite_analyze's first member: TREE_VERSION in
 ** src/sqlite_tree.rs, which refuses a tree of another. A change to what either side reads or writes
 ** moves both. */
-#define REYLO_TREE_VERSION 11
+#define REYLO_TREE_VERSION 12
 
 /*
 ** Analyzes one statement against the schema DDL, with the host's scalar functions (azFn[i] taking
@@ -2361,6 +2432,7 @@ char *reylo_sqlite_analyze(
   }
   gStmt = sqlite3_str_new(0); gDml = sqlite3_str_new(0); gReturning = sqlite3_str_new(0); gUpdateFrom = sqlite3_str_new(0); gDdlSelect = sqlite3_str_new(0);
   gCaptured = 0; gWritten = 0; gInsertSelect = 0; gUpdateFromNext = 0; gTables.n = 0; gVirtual.n = 0; gViews.n = 0; keysReset(); gHostCall = 0; gnUnsafe = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0; gArm = 0; gnArms = 0;
+  gKeys = -1;
   gHost = azHost; gnHost = nHost; gExtra = azFn; gnExtra = nFn; gnDenied = 0; gDeniedView = 0; gDeniedFn = 0; gPragma = 0;
   sqlite3_set_authorizer(gDb, statementAuth, 0);
   installHooks(1);

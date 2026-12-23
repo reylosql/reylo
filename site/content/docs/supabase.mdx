@@ -60,22 +60,24 @@ Run queries with postgres.js or `pg`. Through the transaction pooler, create a p
 declare const noteId: string;
 // ---cut---
 import postgres from "postgres";
+import { reylo } from "reylo/postgres";
 import getNote from "./get_note.sql";
 
 // the transaction pooler, on port 6543
-const db = postgres(process.env.DATABASE_URL!, { prepare: false });
-const note = await getNote.run(db, { id: noteId });
+const db = reylo(postgres(process.env.DATABASE_URL!, { prepare: false }));
+const note = await db.run(getNote, { id: noteId });
 ```
 
 ```ts twoslash tab="pg" dialect="postgres"
 declare const noteId: string;
 // ---cut---
 import pg from "pg";
+import { reylo } from "reylo/pg";
 import getNote from "./get_note.sql";
 
 // any of supabase's connections, with no setting
-const db = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
-const note = await getNote.run(db, { id: noteId });
+const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL! }));
+const note = await db.run(getNote, { id: noteId });
 ```
 
 ```sql tab="get_note.sql" dialect="postgres"
@@ -181,16 +183,17 @@ To run a query as a signed-in user, switch to the `authenticated` role in a tran
 declare const userId: string;
 // ---cut---
 import postgres from "postgres";
+import { reylo } from "reylo/postgres";
 import listNotes from "./list_notes.sql";
 
-const db = postgres(process.env.DATABASE_URL!, { prepare: false });
+const sql = postgres(process.env.DATABASE_URL!, { prepare: false });
 
-const notes = await db.begin(async (tx) => {
+const notes = await sql.begin(async (tx) => {
   await tx`set local role authenticated`;
   // auth.uid() reads the claims' sub
   const claims = JSON.stringify({ sub: userId, role: "authenticated" });
   await tx`select set_config('request.jwt.claims', ${claims}, true)`;
-  return listNotes.run(tx);
+  return reylo(tx).run(listNotes);
 });
 ```
 

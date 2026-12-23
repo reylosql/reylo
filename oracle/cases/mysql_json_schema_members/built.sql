@@ -1,0 +1,1 @@
+select json_object('kind', doc->'$.kind', 'text', doc->>'$.kind', 'customer', doc->'$.customer', 'empty', doc->'$.empty', 'label', doc->'$.label', 'n', id + 1) as o, json_array(doc->'$.visible', doc->>'$.customer.plan') as t from tickets

@@ -102,7 +102,7 @@ Point Reylo at your dev database with `DATABASE_URL`, in your environment or in 
 
 ```sh
 # .env
-DATABASE_URL=postgres://localhost:5432/app  # or mysql://…, sqlite:./path/to/your.db, clickhouse+http://…, sqlserver://…, or Server=…;Database=…
+DATABASE_URL=postgres://localhost:5432/app  # or mysql://…, sqlite:./path/to/your.db, clickhouse+http://…, or sqlserver://…
 ```
 
 To make `.sql` imports work at run time too, load Reylo where your code runs. On Node, set `"type": "module"` in `package.json` and load Reylo's preload with `--import`:
@@ -111,12 +111,12 @@ To make `.sql` imports work at run time too, load Reylo where your code runs. On
 node --env-file=.env --import reylo/register main.ts
 ```
 
-For Bun, Nub, Vite, Next.js, esbuild, Rolldown, Rollup, webpack, Rspack, Cloudflare Workers and Jest, add [the plugin for your setup](https://reylo.dev/docs/typescript#plugins), or copy its complete [example project](https://github.com/reylosql/reylo/tree/main/examples). To see the types as you type, set up [your editor](https://reylo.dev/docs/typescript#editors).
+For Bun, Nub, Vite, Next.js, esbuild, Rolldown, Rollup, webpack, Rspack, Cloudflare Workers and Jest, add [the plugin for your setup](https://reylo.dev/docs/typescript#plugins), or copy its complete [example project](https://github.com/reylosql/reylo/tree/release/examples). To see the types as you type, set up [your editor](https://reylo.dev/docs/typescript#editors).
 
 To give your coding agent Reylo's rules for writing and running queries, install its skill:
 
 ```sh
-npx skills add reylosql/reylo --skill reylo
+npx skills add https://github.com/reylosql/reylo/tree/release --skill reylo
 ```
 
 ## Usage

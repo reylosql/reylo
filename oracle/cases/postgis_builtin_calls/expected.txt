@@ -1,0 +1,6 @@
+array_elements.sql: many (pair: text(¬NUL)?[]) -> { wrapped: text(¬NUL)?[], wrapped_twice: text(¬NUL)?[], null_element: text(¬NUL)?[], nested_null: text(¬NUL)?[][], nested_literal: text(¬NUL)?[][], numbers: text(¬NUL)[], counted: text(¬NUL)[], maybe: text(¬NUL)?[], pair: text(¬NUL)?[], drawn: text(¬NUL)?[], all_drawn: text(¬NUL)?[], cast_whole: text(¬NUL)?[]?, same: text(¬NUL)?[]? }
+arrays.sql: many (tag: text(¬NUL)) -> { empty_text: text(¬NUL)[], tags_or_empty: text(¬NUL)?[], empty_jsonb: jsonb[], empty_int: int4[], empty_varchar: varchar(≤3, ¬NUL)[], literal_text: text(¬NUL)[], literal_with_null: text(¬NUL)?[], listed: text(¬NUL)[], listed_with_null: text(¬NUL)?[], nested: text(¬NUL)[][], tagged: text(¬NUL)[], built: text(¬NUL)[] }
+geometry_text.sql: many () -> { shapes_as_text: text(¬NUL)?[], shape_text: text(¬NUL)? }
+hash.sql: many () -> { h: int4, h8: int8, maybe: int4?, locked: bool, locked_int4: bool }
+json.sql: many () -> { doc: jsonb { hash: int32, size: int32, none: string[], tags: string?[], listed: string[], maybe: string?[], wrapped: string?[], literal: string?[] } }
+nested.sql: many () -> { by_length: bool, size: int4, twice: text(¬NUL), folded: text(¬NUL), cleaned: text(¬NUL), half: numeric?, maybe: int4?, drawn: int4? }

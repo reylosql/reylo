@@ -55,8 +55,32 @@ function decimalReading(dialect: Dialect, codecs: Codecs): DecimalReading | unde
   return at === undefined ? undefined : { type: at === "decimal" ? "string" : CODEC_TYPE[at as Codec], at, dialect };
 }
 
-/** A type that may also be null. `Json` already admits null, which a NOT NULL `jsonb` column can hold, so it reads the same either way, as does `JsonInput`. */
-export const orNull = (type: string) => (type === JSON_TYPE || type === JSON_INPUT_TYPE ? type : `${type} | null`);
+/** A type that may also be null. `Json` already admits null, which a NOT NULL `jsonb` column can hold, so it reads the same either way, as does `JsonInput`, and so does a union one of whose members is `null`, as the type a JSON Schema gives JSON that may be JSON's null is. */
+export const orNull = (type: string) => (type === JSON_TYPE || type === JSON_INPUT_TYPE || unionMembers(type).includes("null") ? type : `${type} | null`);
+
+/** The members of a rendered type's outermost union, each as written: the type itself where it is none. A member's own parts, and a string, hold no member. */
+export function unionMembers(type: string): string[] {
+  const members: string[] = [];
+  let depth = 0;
+  let quote: string | undefined;
+  let start = 0;
+  for (let i = 0; i < type.length; i++) {
+    const c = type[i]!;
+    if (quote !== undefined) {
+      if (c === "\\") i++;
+      else if (c === quote) quote = undefined;
+    } else if (c === '"' || c === "'" || c === "`") quote = c;
+    else if ("([{<".includes(c)) depth++;
+    else if (")]}>".includes(c)) depth--;
+    else if (depth === 0 && type.startsWith(" | ", i)) {
+      members.push(type.slice(start, i));
+      start = i + 3;
+      i += 2;
+    }
+  }
+  members.push(type.slice(start));
+  return members;
+}
 
 export const ident = (name: string) => (/^[A-Za-z_$][\w$]*$/.test(name) ? name : JSON.stringify(name));
 
@@ -104,7 +128,7 @@ export function renderType(t: EngineType, dialect: Dialect = "postgres", codecs:
       // A tagged union is one alternative, `{ tag, value }`.
       return t.alternatives.length ? t.alternatives.map((a) => `{ tag: ${JSON.stringify(a.tag)}; value: ${a.nullable ? orNull(renderType(a.type, dialect, codecs)) : renderType(a.type, dialect, codecs)} }`).join(" | ") : "never";
     // A ClickHouse Variant's value is its member's own, read as a column of that type is
-    // (src/decode-clickhouse.ts), so its type is the union of its members'; a member of no known
+    // (src/drivers-clickhouse.ts), so its type is the union of its members'; a member of no known
     // type leaves any value. A codec of the Variant whole, whose members are all of its family,
     // took it above; past that no codec reaches a member, since the value no longer says which
     // member it is (src/codecs.ts, `planOf`).
@@ -686,7 +710,13 @@ function stringLiteral(part: string): boolean {
  * `"infinity"` Postgres writes beside a date's text), and `never` adds nothing.
  */
 function union(parts: string[]): string {
-  const kept = [...new Set(parts)];
+  // Each member once, where a part is a union itself: a member an earlier part has is left out.
+  const seen = new Set<string>();
+  const kept = parts.flatMap((part) => {
+    const fresh = unionMembers(part).filter((member) => !seen.has(member));
+    fresh.forEach((member) => seen.add(member));
+    return fresh.length ? [fresh.join(" | ")] : [];
+  });
   if (kept.includes(JSON_TYPE)) return JSON_TYPE;
   const real = kept.filter((p) => p !== "never" && !["string", "number", "boolean"].some((primitive) => kept.includes(primitive) && literalOf(p, primitive)));
   return real.length ? real.join(" | ") : "never";
@@ -759,9 +789,9 @@ export function lastOfEachName<T extends { name: string }>(items: readonly T[]):
  * column it is written to or compared with (engine/mysql `column_types`), since the prepare
  * describes every integer context as a BIGINT and every BIT one alike: a BIGINT column's is
  * `int8`, a TINYINT(1)'s or a BIT(1)'s `bool|int4`, which takes the truth value the row returns;
- * a SQLite BOOLEAN column's is NUMERIC, which takes it too, and `src/execute.ts` binds it as 1 or 0. A `timestamptz` is
+ * a SQLite BOOLEAN column's is NUMERIC, which takes it too, and `src/sqlite-values.ts` binds it as 1 or 0. A `timestamptz` is
  * an instant, which `run` returns as its ISO 8601 text in UTC, and takes that text, or any that
- * names its zone (`src/execute.ts`), and no `Date`, which `date.toISOString()` writes as such a
+ * names its zone (`src/writers.ts`), and no `Date`, which `date.toISOString()` writes as such a
  * string. A `timestamp` or a `date` (MySQL's DATETIME and TIMESTAMP are the engine's
  * `timestamp`) is a wall-clock reading with no zone, and the drivers write a `Date`'s in different
  * zones, the app's (pg, mysql2), the server's (postgres.js) or UTC (PGlite, Bun.sql), so it takes
@@ -790,7 +820,7 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
   }
   // A JSON parameter takes the JSON a result of its type holds, which `.run()` writes with
   // `JSON.stringify`, so one with no schema takes whatever that writes, a value with a `toJSON()`
-  // among them; its null is JSON's null where the statement takes no SQL NULL (src/execute.ts),
+  // among them; its null is JSON's null where the statement takes no SQL NULL (src/statement.ts),
   // so `JsonInput` admits it either way.
   if (t.kind === "json") return t.schema === undefined ? JSON_INPUT_TYPE : schemaType(schemaOf(t), false, true);
   // A structured parameter: one row, or an array of rows, each key as a parameter of its type

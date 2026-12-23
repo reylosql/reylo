@@ -7,6 +7,8 @@
 //! unions match `reylo analyze` exactly without duplicating type-inference logic. ClickHouse's
 //! come from its catalog, the declared types its describe of such a SELECT answers with.
 
+#[cfg(feature = "sqlite")]
+use crate::scans::SqliteCast;
 use reylo_engine_core::types::{DialectVersion, Type};
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver", feature = "clickhouse", test))]
 use reylo_engine_core::types::Kind;
@@ -424,12 +426,17 @@ enum SqliteTok {
     Word { upper: String, raw: String, end: usize, depth: usize },
     /// Quoted identifier (`"..."`, `` `...` ``, `[...]`) with its unescaped name.
     QuotedIdent { name: String, depth: usize },
-    /// Delimiter (`(`, `)`, `,`).
+    /// Delimiter, or another significant byte when reading an expression.
     Punct { ch: u8, start: usize, depth: usize },
 }
 
 #[cfg(any(feature = "sqlite", test))]
 fn sqlite_scan_tokens(sql: &str) -> Vec<SqliteTok> {
+    sqlite_tokens(sql, false)
+}
+
+#[cfg(any(feature = "sqlite", test))]
+fn sqlite_tokens(sql: &str, expressions: bool) -> Vec<SqliteTok> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -451,6 +458,9 @@ fn sqlite_scan_tokens(sql: &str) -> Vec<SqliteTok> {
                 i = (i + 2).min(len);
             }
             b'\'' => {
+                if expressions {
+                    tokens.push(SqliteTok::Punct { ch: b'\'', start: i, depth });
+                }
                 i += 1;
                 while i < len {
                     if bytes[i] == b'\'' {
@@ -511,15 +521,18 @@ fn sqlite_scan_tokens(sql: &str) -> Vec<SqliteTok> {
                 tokens.push(SqliteTok::Punct { ch: b',', start: i, depth });
                 i += 1;
             }
-            b if b.is_ascii_alphabetic() || b == b'_' => {
+            b if b.is_ascii_alphabetic() || b == b'_' || (expressions && !b.is_ascii()) => {
                 let start = i;
-                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$' || (expressions && !bytes[i].is_ascii())) {
                     i += 1;
                 }
                 let raw = sql[start..i].to_string();
                 tokens.push(SqliteTok::Word { upper: raw.to_ascii_uppercase(), raw, end: i, depth });
             }
             _ => {
+                if expressions && !bytes[i].is_ascii_whitespace() {
+                    tokens.push(SqliteTok::Punct { ch: bytes[i], start: i, depth });
+                }
                 i += 1;
             }
         }
@@ -530,6 +543,290 @@ fn sqlite_scan_tokens(sql: &str) -> Vec<SqliteTok> {
 #[cfg(any(feature = "sqlite", test))]
 fn is_sqlite_word(tok: &SqliteTok, depth: usize, word: &str) -> bool {
     matches!(tok, SqliteTok::Word { upper, depth: d, .. } if *d == depth && upper == word)
+}
+
+#[cfg(feature = "sqlite")]
+fn sqlite_ident(token: &SqliteTok) -> Option<&str> {
+    match token {
+        SqliteTok::Word { raw, .. } | SqliteTok::QuotedIdent { name: raw, .. } => Some(raw),
+        _ => None,
+    }
+}
+
+/// A direct CAST of a named column. SQLite compares the resolved column but the
+/// exact type name: even `text` and `TEXT` have the same opcode and different keys.
+#[cfg(feature = "sqlite")]
+fn sqlite_cast<'a>(sql: &str, tokens: &'a [SqliteTok]) -> Option<(Option<&'a str>, &'a str, SqliteCast, &'a [SqliteTok])> {
+    use SqliteTok::*;
+    let [Word { upper, .. }, Punct { ch: b'(', depth, .. }, rest @ ..] = tokens else { return None };
+    if upper != "CAST" {
+        return None;
+    }
+    let mut rest = rest;
+    while let [Punct { ch: b'(', .. }, inner @ ..] = rest {
+        rest = inner;
+    }
+    let mut qualifier = None;
+    while let [table, Punct { ch: b'.', .. }, tail @ ..] = rest {
+        qualifier = Some(sqlite_ident(table)?);
+        rest = tail;
+    }
+    let [column, rest @ ..] = rest else { return None };
+    let name = sqlite_ident(column)?;
+    let mut rest = rest;
+    let mut input_collation = None;
+    loop {
+        rest = match rest {
+            [Punct { ch: b')', depth: d, .. }, tail @ ..] if d != depth => tail,
+            [Word { upper, .. }, Word { raw, .. } | QuotedIdent { name: raw, .. }, tail @ ..] if upper == "COLLATE" && input_collation.is_none() => {
+                input_collation = Some(raw.to_ascii_lowercase());
+                tail
+            }
+            _ => break,
+        };
+    }
+    let [Word { upper, end, .. }, ty @ ..] = rest else { return None };
+    if upper != "AS" {
+        return None;
+    }
+    let close = ty.iter().position(|t| matches!(t, Punct { ch: b')', depth: d, .. } if d == depth))?;
+    let Punct { start, .. } = ty[close] else { return None };
+    let ty_name = match &ty[..close] {
+        [Word { raw, .. } | QuotedIdent { name: raw, .. }] => raw.as_str(),
+        _ => sql[*end..start].trim(),
+    };
+    Some((qualifier, name, SqliteCast { ty: ty_name.to_string(), input_collation }, &ty[close + 1..]))
+}
+
+/// Parentheses and a collation on the result don't change the stored cast.
+#[cfg(feature = "sqlite")]
+fn sqlite_after_cast(mut rest: &[SqliteTok]) -> &[SqliteTok] {
+    use SqliteTok::*;
+    loop {
+        rest = match rest {
+            [Punct { ch: b')', .. }, tail @ ..] => tail,
+            [Word { upper, .. }, Word { .. } | QuotedIdent { .. }, tail @ ..] if upper == "COLLATE" => tail,
+            _ => return rest,
+        };
+    }
+}
+
+/// An explicit column list on a CTE takes precedence over its SELECT's aliases.
+#[cfg(feature = "sqlite")]
+fn sqlite_cte_names(before: &[SqliteTok]) -> Option<Vec<Option<String>>> {
+    use SqliteTok::*;
+    let before = match before {
+        [prefix @ .., Word { upper: not, .. }, Word { upper, .. }] if not == "NOT" && upper == "MATERIALIZED" => prefix,
+        [prefix @ .., Word { upper, .. }] if upper == "MATERIALIZED" => prefix,
+        _ => before,
+    };
+    let [prefix @ .., Punct { ch: b')', depth, .. }, Word { upper, .. }] = before else { return None };
+    if upper != "AS" {
+        return None;
+    }
+    let open = prefix.iter().rposition(|t| matches!(t, Punct { ch: b'(', depth: d, .. } if d == depth))?;
+    Some(prefix[open + 1..].iter().step_by(2).map(|t| sqlite_ident(t).map(str::to_ascii_lowercase)).collect())
+}
+
+/// SQLite can substitute a result column's expression into a predicate.
+/// Keep casts written in predicates and those named there by an alias.
+/// P2 distinguishes affinities on the same column but not type spellings.
+#[cfg(feature = "sqlite")]
+pub(crate) fn sqlite_filter_casts<'a>(sql: &str, tables: impl Iterator<Item = &'a crate::scans::Btree>, target: Option<&str>) -> crate::scans::SqliteFilterCasts {
+    use std::collections::HashSet;
+    use SqliteTok::*;
+    #[derive(Default)]
+    struct Select<'a> {
+        sources: Vec<(String, Option<&'a str>)>,
+        unqualified: HashSet<String>,
+        depth: usize,
+        outputs: Vec<Option<String>>,
+        first: usize,
+        exported: Option<(usize, Vec<Option<String>>)>,
+    }
+    let tokens = sqlite_tokens(sql, true);
+    let mut candidates = Vec::new();
+    let mut columns = HashMap::<String, HashSet<String>>::new();
+    for table in tables {
+        columns.entry(table.table.to_ascii_lowercase()).or_default().extend(table.columns.iter().map(|c| c.to_ascii_lowercase()));
+    }
+    let mut queries = vec![Select::default()];
+    let mut last_read = HashMap::new();
+    let mut outer = Vec::new();
+    let mut select = 0;
+    let mut first = None;
+    let mut from = false;
+    let mut filter = false;
+    let mut after_cast = 0;
+    for (i, token) in tokens.iter().enumerate() {
+        if i < after_cast {
+            continue;
+        }
+        // Compound queries name each output in the first arm. Later arms
+        // supply the same position, even if they use a different alias or none.
+        let delimiter = match token {
+            Punct { ch: b',', depth, .. } => *depth == queries[select].depth,
+            Word { upper, depth, .. } => *depth == queries[select].depth && matches!(upper.as_str(), "FROM" | "UNION" | "INTERSECT" | "EXCEPT"),
+            _ => false,
+        };
+        if !from && !filter && delimiter {
+            queries[select].outputs.push(tokens[..i].last().and_then(sqlite_ident).map(str::to_ascii_lowercase));
+        }
+        // Only the tables in this arm's FROM list can supply a column
+        // ahead of its own result alias, not those in another SELECT.
+        let source = match token {
+            Word { upper, .. } if upper == "FROM" => !matches!(tokens[..i].last(), Some(Word { upper, .. }) if upper == "DISTINCT"),
+            Word { upper, .. } if upper == "JOIN" => true,
+            Punct { ch: b',', .. } => from,
+            _ => false,
+        };
+        if source {
+            from = true;
+            filter = false;
+            let mut rest = &tokens[i + 1..];
+            while let [Punct { ch: b'(', .. }, inner @ ..] = rest {
+                rest = inner;
+            }
+            if let [_, Punct { ch: b'.', .. }, tail @ ..] = rest {
+                rest = tail;
+            }
+            match rest.first() {
+                Some(Word { upper, .. }) if matches!(upper.as_str(), "SELECT" | "WITH" | "VALUES") => {}
+                Some(Word { raw, .. } | QuotedIdent { name: raw, .. }) => {
+                    let mut tail = &rest[1..];
+                    if matches!(tail.first(), Some(Word { upper, .. }) if upper == "AS") {
+                        tail = &tail[1..];
+                    }
+                    queries[select].sources.push((raw.to_ascii_lowercase(), tail.first().and_then(sqlite_ident)));
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match token {
+            Punct { ch: b'(', .. } => {
+                // A FROM item or WITH body can expose result names to a
+                // later predicate. A scalar subquery can't.
+                let exports = (from && !filter) || matches!(tokens[..i].last(), Some(Word { upper, .. }) if matches!(upper.as_str(), "AS" | "MATERIALIZED"));
+                outer.push((select, filter, from, first.take(), exports.then_some(i)));
+                from = false;
+            }
+            Punct { ch: b')', .. } => {
+                if let Some((scope, clause, inputs, parent, exports)) = outer.pop() {
+                    if let Some(open) = exports.filter(|_| select != scope) {
+                        let left = queries[select].first;
+                        let names = sqlite_cte_names(&tokens[..open]).unwrap_or_else(|| queries[left].outputs.clone());
+                        queries[left].exported = Some((i, names));
+                    }
+                    (select, filter, from, first) = (scope, clause, inputs, parent);
+                }
+            }
+            Word { upper, depth, .. } if upper == "SELECT" => {
+                select = queries.len();
+                queries.push(Select { first: *first.get_or_insert(select), depth: *depth, ..Select::default() });
+                from = false;
+                filter = false;
+            }
+            Word { upper, .. } if upper == "ON" => filter = true,
+            Word { upper, .. } if matches!(upper.as_str(), "WHERE" | "HAVING") => (from, filter) = (false, true),
+            Word { upper, .. } if matches!(upper.as_str(), "RETURNING" | "ORDER" | "LIMIT" | "GROUP" | "SET") => (from, filter) = (false, false),
+            // A parameter, collation, qualifier or function isn't a column reference.
+            Word { raw, .. } | QuotedIdent { name: raw, .. } if filter
+                && !matches!(tokens[..i].last(), Some(Punct { ch: b':' | b'@' | b'$', .. }))
+                && !matches!(tokens[..i].last(), Some(Word { upper, .. }) if upper == "COLLATE")
+                && !matches!(tokens.get(i + 1), Some(Punct { ch: b'.' | b'(', .. })) => {
+                let name = raw.to_ascii_lowercase();
+                if !matches!(tokens[..i].last(), Some(Punct { ch: b'.', .. })) {
+                    queries[select].unqualified.insert(name.clone());
+                }
+                last_read.insert(name, i);
+            }
+            _ => {}
+        }
+        let Some((qualifier, name, cast, rest)) = sqlite_cast(sql, &tokens[i..]) else { continue };
+        after_cast = tokens.len() - rest.len();
+        if !filter {
+            match sqlite_after_cast(rest) {
+                [Word { upper, .. }, ..] if upper == "AS" || upper == "FROM" => {}
+                [Punct { ch: b',', .. }, ..] => {}
+                [alias, Word { upper, .. }, ..] if upper == "FROM" && sqlite_ident(alias).is_some() => {}
+                [alias, Punct { ch: b',', .. }, ..] if sqlite_ident(alias).is_some() => {}
+                _ => continue,
+            }
+        }
+        let output = (!filter).then_some(queries[select].outputs.len());
+        candidates.push((qualifier, name.to_ascii_lowercase(), cast, output, select));
+    }
+    let mut casts = HashMap::new();
+    let target = target.map(str::to_ascii_lowercase);
+    for (qualifier, name, cast, output, select) in candidates {
+        let query = &queries[select];
+        if let Some(slot) = output {
+            // Once a subquery or CTE closes, its result can be read as an
+            // input, even by a qualified name or one shared with its source.
+            let left = &queries[query.first];
+            let input = left.exported.as_ref().is_some_and(|(end, outputs)| {
+                outputs.get(slot).and_then(Option::as_ref).and_then(|alias| last_read.get(alias)).is_some_and(|at| at > end)
+            });
+            let local = query.outputs.get(slot).and_then(Option::as_ref).is_some_and(|alias| {
+                query.unqualified.contains(alias) && !query.sources.iter().any(|(s, _)| columns.get(s).is_some_and(|cols| cols.contains(alias)))
+            });
+            if !input && !local {
+                continue;
+            }
+        }
+        // A scan identifies the underlying table. Don't let a different
+        // table's cast of a like-named column stand in for this one.
+        let mut sources = query.sources.iter().filter(|(table, alias)| {
+            qualifier.is_none_or(|q| q.eq_ignore_ascii_case(table) || alias.is_some_and(|a| q.eq_ignore_ascii_case(a)))
+                && columns.get(table).is_some_and(|cols| cols.contains(&name))
+        });
+        let table = match (sources.next(), select, target.as_ref()) {
+            (Some((table, _)), _, _) if sources.next().is_none() => table,
+            // The outer predicate can read the write target without a FROM.
+            (None, 0, Some(table)) if columns.contains_key(table) => table,
+            // A read or write through a view may not name its one base table.
+            (None, _, _) if columns.len() == 1 => columns.keys().next().unwrap(),
+            _ => continue,
+        };
+        // SQLITE_AFF_BLOB through SQLITE_AFF_REAL.
+        let p2 = match crate::engines::sqlite::sqlite::affinity(&cast.ty) {
+            "blob" => 65,
+            "text" => 66,
+            "numeric" => 67,
+            "integer" => 68,
+            "real" => 69,
+            _ => continue,
+        };
+        casts.entry((table.clone(), name, p2)).or_insert_with(HashSet::new).insert(cast);
+    }
+    casts
+}
+
+/// A cast must be the entire index term, not part of a larger expression.
+/// The index pragma supplies its collation and position.
+#[cfg(feature = "sqlite")]
+pub(crate) fn sqlite_index_casts(sql: &str) -> Vec<Option<(String, SqliteCast)>> {
+    use SqliteTok::*;
+    let tokens = sqlite_tokens(sql, true);
+    let Some(open) = tokens.iter().position(|t| matches!(t, Punct { ch: b'(', depth: 0, .. })) else { return Vec::new() };
+    let keys = &tokens[open + 1..];
+    let end = keys.iter().position(|t| matches!(t, Punct { ch: b')', depth: 0, .. })).unwrap_or(keys.len());
+    keys[..end]
+        .split(|t| matches!(t, Punct { ch: b',', depth: 1, .. }))
+        .map(|mut key| {
+            while let [Punct { ch: b'(', .. }, inner @ ..] = key {
+                key = inner;
+            }
+            let (_, name, cast, rest) = sqlite_cast(sql, key)?;
+            match sqlite_after_cast(rest) {
+                [] => {}
+                [Word { upper, .. }] if upper == "ASC" || upper == "DESC" => {}
+                _ => return None,
+            }
+            Some((name.to_string(), cast))
+        })
+        .collect()
 }
 
 /// True when `CREATE TABLE` DDL declares `PRIMARY KEY ... AUTOINCREMENT` as SQL keywords

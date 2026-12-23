@@ -1,0 +1,47 @@
+// A SQLite query defined by its columns' kinds and its parameters' types, resolved to the readers
+// and writers a build step's module names outright (src/sqlite-values.ts): what `defineQuery`
+// runs, and a module or a file an earlier reylo wrote.
+import type { Inputs, QueryDefinition } from "./definition.ts";
+import { membersOf, type EngineType } from "./engine-type.ts";
+import { readExactJson } from "./pieces.ts";
+import { resolved, wrapped } from "./resolve.ts";
+import { classReader, readBigInteger, readDocument, readInteger, readText, readTruth, writeBigInteger, writeDocument, writeInteger, writeValue } from "./sqlite-values.ts";
+import type { Read, Statement, Write } from "./statement.ts";
+import type { Kind } from "./values.ts";
+import { writeBytes, writeWallClock } from "./writers.ts";
+
+type Module = QueryDefinition<"sqlite">;
+
+const READERS: Readonly<Record<Kind, Read>> = { int: readInteger, int8: readBigInteger, text: readText, bool: readTruth, json: readDocument };
+
+/** Whether every value a type holds that JavaScript gives as a number is a whole one. */
+function integersOnly(type: EngineType): boolean {
+  let integer = false;
+  for (const member of membersOf(type)) {
+    const t = member.kind === "literal" || member.kind === "enum" ? member.type : member;
+    if (t.kind === "integer" || t.kind === "boolean") integer = true;
+    else if (t.kind !== "string" && t.kind !== "bytes" && t.kind !== "null") return false;
+  }
+  return integer;
+}
+
+/** The writer of a value of a parameter's type, held to what its kind takes. */
+function writerOf(input: Inputs[string]): Write {
+  if (input.type.kind === "json") return writeDocument;
+  const kind = input.kind!;
+  if (kind === "bytes") return writeBytes;
+  if (kind === "date" || kind === "timestamp") return writeWallClock;
+  return kind === "int8" ? writeBigInteger : integersOnly(input.type) ? writeInteger : writeValue;
+}
+
+/** The statement `q` defines. */
+export function resolveSqlite(q: Module): Statement<"sqlite"> {
+  const { columns } = q;
+  return {
+    // A query defined by hand without its parameters' types binds each value as it is given.
+    ...resolved(q, { writerOf, json: writeDocument, untyped: (v, n, b) => (typeof v === "boolean" ? v : writeValue(v, n, b)) }),
+    read: columns?.map(([, kind], i) => wrapped(q, i, READERS[kind] ?? classReader(kind), readExactJson)),
+    untyped: columns ? undefined : classReader("unknown"),
+    ...(!columns?.length || columns.some(([, kind]) => kind === "unknown" || kind === "int|float" || kind.split("|").includes("int8")) ? { bigints: 1 as const } : {}),
+  };
+}

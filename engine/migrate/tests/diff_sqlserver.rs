@@ -164,10 +164,16 @@ async fn sqlserver_oracle_schemas() {
         for db in [&a, &b, &e] {
             recreate(&mut admin, db).await;
         }
-        let mut empty = Db::connect(&with_database(&base, &a), &here).await.unwrap();
         let mut full = Db::connect(&with_database(&base, &b), &here).await.unwrap();
-        let mut blank = Db::connect(&with_database(&base, &e), &here).await.unwrap();
         full.script(&read(&case.join("setup.sql"))).await.unwrap_or_else(|err| panic!("{name}: setup.sql: {err}"));
+        // A plan builds objects inside a database, never its collation, which says whether two
+        // names differing in case are two objects: the empty databases take the one setup.sql left.
+        let collation = full.rows("select convert(nvarchar(128), databasepropertyex(db_name(), 'Collation')) as c").await.unwrap();
+        for db in [&a, &e] {
+            admin.exec(&format!("alter database [{db}] collate {}", collation[0].text("c"))).await.unwrap();
+        }
+        let mut empty = Db::connect(&with_database(&base, &a), &here).await.unwrap();
+        let mut blank = Db::connect(&with_database(&base, &e), &here).await.unwrap();
         let mut problems = Vec::new();
         for direction in ["from empty", "to empty"] {
             let (from, to) = if direction == "from empty" { (&mut empty, &mut full) } else { (&mut full, &mut blank) };

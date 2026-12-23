@@ -1,0 +1,1 @@
+select jsonb_build_object('kind', 'a', 'n', 1) || jsonb_build_object('kind', case when id = 1 then 'b' end) as doc, (jsonb_build_object('kind', 'a', 'n', 1) || jsonb_build_object('n', id)) - 'kind' as less from payment

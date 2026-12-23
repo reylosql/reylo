@@ -1,0 +1,7 @@
+control.sql: many () -> { from_text: int4[], back_to_text: text(¬NUL)[], through_text: int4[], same: varchar(¬NUL)[], docs_text: text(¬NUL)[], item: int4?, numbers: numeric[], doc: jsonb { n: int32[] } }
+domains.sql: many () -> { wholes: int4[], ids: int8[], oids: int8[], docs: int4?[], nested_docs: int4?[] }
+grouped.sql: many () -> { docs: int4?[], ids: int8[] }
+read_from.sql: many () -> { id: int4, item: int4?, found: bool?, missing: bool?, first: int4?, doc: jsonb { raws: int32?[], raw: int32?[] } }
+removed.sql: many () -> { docs: int4?[], raws: int4?[], doubled: numeric?[], selected: int4?[], numbers: numeric?[], ids: int8[], doc: jsonb { docs: int32?[], ids: int64[] } }
+removed_literal.sql: many () -> { typed: int4?[], domain: int4?[], cast_first: int4?[], numbers: int8[], doc: jsonb { typed: int32?[] } }
+stored.sql: many () -> { raws: int4?[], raw: int4?[], numbers: numeric?[], domains: int4?[], nested: int4?[][], docs: int4?[], either: int4?[], chosen: int4?[] }

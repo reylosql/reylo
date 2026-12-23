@@ -1,0 +1,1 @@
+select case id when 1 then jsonb_build_object('type', 'created', 'by', kind) when 2 then jsonb_build_object('type', 'paid', 'amount', id, 'last4', last4) when 3 then jsonb_build_object('type', 'refunded', 'amount', id, 'reason', note) when 4 then jsonb_build_object('type', 'shipped', 'tracking', iban) else jsonb_build_object('type', 'closed') end as event from payment

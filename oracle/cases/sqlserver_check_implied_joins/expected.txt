@@ -1,0 +1,8 @@
+cross_left.sql: many () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed)? }
+full.sql: many () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed)? }
+left_on.sql: many () -> { note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+left_where.sql: many () -> { note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+nested.sql: many () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed)? }
+nested_where.sql: many () -> { note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+outer_apply.sql: many () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed)? }
+right_chain.sql: many () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed)? }

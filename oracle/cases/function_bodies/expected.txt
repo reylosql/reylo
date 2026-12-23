@@ -17,10 +17,12 @@ by_number.sql: at_most_one (id: int8) -> { id: int8 }
 capture_bare.sql: many () -> { title: text(¬NUL), body: text(¬NUL) }
 capture_by_alias.sql: many () -> { title: text(¬NUL), id: int8 }
 capture_with.sql: many (p: int8) -> { note: text(¬NUL)? }
+cast_names_in_arms.sql: many () -> { v: text(¬NUL) }
 chain_past_the_bound.sql: many (p: int8) -> { id: int8? }
 chain_three.sql: many (p: int8) -> { id: int8 } key (id)
 coerced.sql: many () -> { a: int8, b: text(¬NUL)? }
 coerced_varchar.sql: many () -> { b: text(¬NUL) }
+column_by_item.sql: at_most_one () -> { status: text(¬NUL) }
 column_definitions.sql: one () -> { a: int4? }
 column_named_as_alias.sql: many () -> { open: bool? }
 comma_call.sql: many () -> { title: text(¬NUL), body: text(¬NUL) }
@@ -40,7 +42,7 @@ echo_null_column.sql: many () -> { x2: int8? }
 echo_nullable.sql: one (x: int8?) -> { x2: int8? }
 echo_param.sql: one (x: int8) -> { x2: int8 }
 from_view.sql: many (p: int8) -> { id: int8, body: text(¬NUL) } key (id)
-function_named_as_type.sql: many () -> { a: int4? }
+function_named_as_type.sql: one () -> { a: int4 }
 group_by_scalar.sql: many () -> { n: int8?, c: int8 }
 group_key_in_body.sql: at_most_one (p: int8) -> { post_id: int8, n: int8 }
 group_key_outside.sql: at_most_one (p: int8, q: int8) -> { n: int8 }
@@ -52,6 +54,7 @@ is_open.sql: many () -> { id: int8, open: bool } key (id)
 is_open_left_join.sql: many () -> { open: bool? }
 is_open_numbered.sql: many () -> { id: int8, open: bool } key (id)
 is_open_where.sql: many (a: int8) -> { id: int8 } key (id)
+item_in_a_list.sql: many () -> { id: int8, body: text(¬NUL) } key (id)
 json_array.sql: many () -> { id: int8, comments: jsonb ({ id: int64, body: string })[] } key (id)
 json_in_a_table.sql: many (p: int8) -> { id: int8, doc: jsonb { body: string } } key (id)
 json_object.sql: one (x: int8) -> { comment: jsonb { id: int64, body: string }? }
@@ -99,10 +102,16 @@ recursive_with_body.sql: many (root: int8) -> { id: int8 }
 returned.sql: one (a: int4, b: int4) -> { sum: int4 }
 returns_table.sql: many (p: int8) -> { id: int8, body: text(¬NUL) } key (id)
 returns_table_star.sql: many (p: int8) -> { id: int8, body: text(¬NUL) } key (id)
+row_by_output.sql: one () -> { comments: jsonb ({ id: int64, post_id: int64, body: string, note: string? })[] }
+row_by_output_twice.sql: one () -> { comments: jsonb ({ id: int64, post_id: int64, body: string, note: string? })[] }
 row_distinct_body.sql: many () -> { g: int8? } key (g)
+row_document.sql: many () -> { doc: jsonb { id: int64, post_id: int64, body: string, note: string? } }
+row_document_twice.sql: many (post: int8, unused: int8, min: int8) -> { id: int8, doc: jsonb { id: int64, post_id: int64, body: string, note: string? } } key (id)
+row_document_under_its_alias.sql: many () -> { id: int8, doc: jsonb? }
 row_group_body.sql: many () -> { g: int8?, n: int8 }
 row_pin_body.sql: many () -> { id: int8 } key (id)
 row_pin_inline.sql: many () -> { id: int8 } key (id)
+rows_filtered.sql: at_most_one () -> { id: int8, docs: jsonb ({ id: int64, post_id: int64, body: string, note: string? })[] }
 rows_from.sql: many (p: int8) -> { id: int8?, body: text(¬NUL)? }
 scalar_count.sql: one (p: int8) -> { n: int8 }
 scalar_count_per_row.sql: many () -> { id: int8, n: int8 } key (id)

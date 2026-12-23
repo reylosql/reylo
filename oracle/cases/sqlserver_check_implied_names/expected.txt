@@ -1,0 +1,8 @@
+alias_is_other_table.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed)? }
+apply.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed)? }
+case_qualifier.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed)? }
+cte.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed)? }
+derived.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed)? }
+expression.sql: many () -> { shout: nvarchar(≤10 units, UTF-16, ill-formed)? }
+swapped.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed)? }
+swapped_right.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed)? }

@@ -2,8 +2,9 @@
 //   --lib bs3-13 (any better-sqlite3 alias; --from native-old for the source-built lines)
 //   --lib node:sqlite   DatabaseSync, BEGIN/COMMIT by hand, and db.createTagStore()
 //   --lib bun:sqlite    under Bun
-// On these clients reylo's run() returns the value itself and throws synchronously, so it works
-// inside better-sqlite3's and bun:sqlite's db.transaction(fn), whose function must not await.
+// On these clients every method of the adapter (reylo/better-sqlite3, reylo/node-sqlite,
+// reylo/bun-sqlite) returns the value itself and throws synchronously, so it works inside
+// better-sqlite3's and bun:sqlite's own db.transaction(fn), whose function must not await.
 import { createRequire } from "node:module";
 import { args, here, manualTx, notRun, requireFrom, runJob, type Shape } from "../lib/harness.ts";
 
@@ -61,7 +62,7 @@ await runJob(meta, async () => {
     if (typeof db.createTagStore === "function") {
       // The tagged-template store Node's docs show; not a prepare() client.
       const store = db.createTagStore();
-      shapes.push({ name: "db.createTagStore()", kind: "async", scope: (fn) => fn(store), refused: /A tag store is not a client: pass its database, store\.db\./ });
+      shapes.push({ name: "db.createTagStore()", kind: "async", scope: (fn) => fn(store), refused: /^This reylo\(\) takes a better-sqlite3, node:sqlite or bun:sqlite database, and was given a SQLTagStore\./ });
       shapes.push({ name: "db.createTagStore().db", kind: "sync", scope: (fn) => fn(store.db) });
     }
   } else {
@@ -70,6 +71,7 @@ await runJob(meta, async () => {
   return {
     ...meta,
     dialect: "sqlite",
+    adapter: lib === "node:sqlite" ? "node-sqlite" : lib === "bun:sqlite" ? "bun-sqlite" : "better-sqlite3",
     count: async (tag) => counter.get(tag).n,
     shapes,
     close: async () => db.close(),

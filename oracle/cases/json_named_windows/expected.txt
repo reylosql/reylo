@@ -24,7 +24,7 @@ parameter_partition.sql: many (1: text(¬NUL)) -> { doc: jsonb { rank: any, pric
 quoted_names.sql: many () -> { doc: jsonb { a: int64, b: int64, price: number(decimal) | 'NaN' } }
 returning_row.sql: one () -> { doc: jsonb { price: number(decimal) | 'NaN' } }
 rollup.sql: many () -> { doc: jsonb { region: string?, rank: int64? }? }
-rollup_beside.sql: many () -> { region: text(¬NUL)?, ranked: jsonb { rank: any }?, doc: jsonb { total: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, units: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }? }
+rollup_beside.sql: many () -> { region: text(¬NUL)?, ranked: jsonb { rank: any }, doc: jsonb { total: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, units: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? } }
 running_total.sql: many () -> { doc: jsonb { total: number(decimal) | 'NaN' | 'Infinity' | '-Infinity', share: number(decimal) | 'NaN' | 'Infinity' | '-Infinity', price: number(decimal) | 'NaN' } }
 same_name_inside.sql: many () -> { doc: jsonb { outer: int64, inner: int64?, price: number(decimal) | 'NaN' } }
 scalar_subquery.sql: many () -> { doc: jsonb { rank: int64, price: number(decimal) | 'NaN' }?, beside: jsonb { manager: string? } }

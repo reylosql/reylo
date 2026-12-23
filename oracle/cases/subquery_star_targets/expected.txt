@@ -16,6 +16,6 @@ coalesced_function.sql: one () -> { doc: jsonb { t: string, v: number(decimal) |
 field_function.sql: one () -> { doc: jsonb { t: any, n: int32? } }
 field_no_from.sql: many () -> { v: numeric(12,4)?, doc: jsonb { v: any } }
 field_table.sql: many () -> { id: int4, doc: jsonb { v: any, title: string } } key (id)
-grouping_set.sql: many () -> { doc: jsonb { v: any, w: any }? }
+grouping_set.sql: many () -> { doc: jsonb { v: any, w: any } }
 returning_rows.sql: many () -> { doc: jsonb { before: any, after: any } }
 row_value.sql: one () -> { doc: jsonb { p: { id: int32, title: string }? }, ps: json ({ id: int32, title: string })[] }

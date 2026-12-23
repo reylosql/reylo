@@ -1,0 +1,6 @@
+alias_is_other_table.sql: many () -> { name: varchar(≤10)? }
+case_alias.sql: many () -> { name: varchar(≤10)? }
+case_unaliased.sql: many () -> { name: varchar(≤10)? }
+other_item_fact.sql: many () -> { name: varchar(≤10)? }
+swapped.sql: many () -> { name: varchar(≤10)? }
+swapped_right.sql: many () -> { name: varchar(≤10) }

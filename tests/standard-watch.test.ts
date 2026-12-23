@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { batch, count, defineQuery, limit, orderBy, where, type Cardinality, type Query, type StandardQueryV1, type StandardWatchV1 } from "../src/index.ts";
+import { reylo } from "../src/adapters/watch.ts";
+import { count, defineQuery, limit, orderBy, where, type Cardinality, type Query, type StandardQueryV1, type StandardWatchV1 } from "../src/index.ts";
 
 // A query is watched on any client that implements Standard Watch (`~standard.watch`): the client
 // owns its options, its live handle and which queries it refuses, and declares them as types read
@@ -16,7 +17,7 @@ interface PollTypes extends StandardWatchV1.Types {
   readonly result: AsyncIterable<this["output"]>;
 }
 
-/** node:sqlite's database, runnable as Reylo runs it, and watched by polling. */
+/** node:sqlite's database, watched by polling. */
 function pollClient(db: DatabaseSync) {
   const watch: StandardWatchV1.Watch<"sqlite", PollTypes> = {
     dialect: "sqlite",
@@ -33,7 +34,7 @@ function pollClient(db: DatabaseSync) {
       })();
     },
   };
-  return { prepare: (sql: string) => db.prepare(sql), "~standard": { version: 1, vendor: "poll", watch } } as const;
+  return { "~standard": { version: 1, vendor: "poll", watch } } as const;
 }
 
 // --- A client that keeps a list's rows by their key and reports each change.
@@ -57,7 +58,7 @@ interface Live<T> {
   push(rows: readonly (readonly string[])[]): void;
 }
 
-/** A pg-shaped client, runnable as Reylo runs it, that watches a Postgres query and reports each row a new result adds or removes. */
+/** A client that watches a Postgres query and reports each row a new result adds or removes. */
 function diffClient() {
   const watch: StandardWatchV1.Watch<"postgres", DiffTypes> = {
     dialect: "postgres",
@@ -84,7 +85,7 @@ function diffClient() {
       return live as never;
     },
   };
-  return { query: async (_text: string, _values?: unknown[]) => ({ rows: [] as unknown[] }), "~standard": { version: 1, vendor: "diff", watch } } as const;
+  return { "~standard": { version: 1, vendor: "diff", watch } } as const;
 }
 
 // --- The queries, typed as a `.sql` file's module declares them: a total order as `ordered: true`.
@@ -157,18 +158,19 @@ const collect = async <T>(results: AsyncIterable<T>): Promise<T[]> => {
 };
 
 test("a polling client watches a query: the client's options in, its own result out", async () => {
-  const db = new DatabaseSync(":memory:");
-  assert.deepEqual(await collect(squares.watch(pollClient(db), { below: 2 }, { times: 2 })), [[{ n: 1 }, { n: 4 }], [{ n: 1 }, { n: 4 }]]);
+  const poll = reylo(pollClient(new DatabaseSync(":memory:")));
+  assert.deepEqual(await collect(poll.watch(squares, { below: 2 }, { times: 2 })), [[{ n: 1 }, { n: 4 }], [{ n: 1 }, { n: 4 }]]);
   // The parameters may be left out where the statement takes none, and the options where the client's can be.
-  const forever = squares.watch(pollClient(db))[Symbol.asyncIterator]();
+  const forever = poll.watch(squares)[Symbol.asyncIterator]();
   assert.deepEqual((await forever.next()).value, [{ n: 1 }, { n: 4 }, { n: 9 }]);
   await forever.return?.();
 });
 
 test("a keyed client watches an ordered list, and reports each row a change adds or removes", async () => {
+  const diff = reylo(diffClient());
   const added: [string, number][] = [];
   const removed: [string, number][] = [];
-  const live = await todos.watch(diffClient(), { owner: "ada" }, { onAdded: (row, i) => added.push([row.title, i]), onRemoved: (row, i) => removed.push([row.title, i]) });
+  const live = await diff.watch(todos, { owner: "ada" }, { onAdded: (row, i) => added.push([row.title, i]), onRemoved: (row, i) => removed.push([row.title, i]) });
   live.push([
     ["1", "a"],
     ["2", "b"],
@@ -189,7 +191,7 @@ test("a keyed client watches an ordered list, and reports each row a change adds
   ]);
   // One row is live as a value, with the client's handler for a value.
   let open: number | undefined;
-  const count = await openCount.watch(diffClient(), undefined, { onChanged: (v) => (open = v.open) });
+  const count = await diff.watch(openCount, undefined, { onChanged: (v) => (open = v.open) });
   count.push([["4"]]);
   assert.equal(open, 4);
   assert.deepEqual(count.data, { open: 4 });
@@ -197,54 +199,36 @@ test("a keyed client watches an ordered list, and reports each row a change adds
 
 test("the client gets the query itself, its input as given, and its options as given", () => {
   const calls: unknown[][] = [];
-  const spy = { query: async () => ({ rows: [] }), "~standard": { version: 1, vendor: "spy", watch: { dialect: "postgres", subscribe: (...args: unknown[]) => (calls.push(args), "handle") } } } as const;
-  assert.equal(openCount.watch(spy), "handle");
-  assert.equal(todos.watch(spy, { owner: "ada" }, { x: 1 }), "handle");
-  assert.equal(openCount.bindParams().watch(spy), "handle");
+  const spy = reylo({ "~standard": { version: 1, vendor: "spy", watch: { dialect: "postgres", subscribe: (...args: unknown[]) => (calls.push(args), "handle") } } } as const);
+  assert.equal(spy.watch(openCount), "handle");
+  assert.equal(spy.watch(todos, { owner: "ada" }, { x: 1 }), "handle");
   assert.equal(calls[0]![0], openCount);
   assert.deepEqual(calls.map(([, input, options]) => [input, options]), [
     [undefined, undefined],
     [{ owner: "ada" }, { x: 1 }],
-    [undefined, undefined],
   ]);
 });
 
-test(".bindClient() and .bindParams() watch as .watch() does", async () => {
-  const db = new DatabaseSync(":memory:");
-  const poll = pollClient(db);
-  const get = squares.bindClient(poll);
-  assert.deepEqual(await get({ below: 2 }), [{ n: 1 }, { n: 4 }]);
-  assert.deepEqual(await collect(get.watch({ below: 1 }, { times: 1 })), [[{ n: 1 }]]);
-  assert.deepEqual(await collect(squares.bindParams({ below: 2 }).watch(poll, { times: 1 })), [[{ n: 1 }, { n: 4 }]]);
-  assert.deepEqual(await collect(squares.bindParams().watch(poll, { times: 1 })), [[{ n: 1 }, { n: 4 }, { n: 9 }]]);
-  const live = await todos.bindParams({ owner: "ada" }).watch(diffClient());
-  live.push([["1", "a"]]);
-  assert.deepEqual(live.data, [{ id: 1, title: "a" }]);
-  const bound = todos.bindClient(diffClient());
-  assert.deepEqual((await bound.watch({ owner: "ada" })).data, []);
-});
-
 test(".extend() watches the statement with its clauses: their parameters, cardinality and order", async () => {
-  const db = new DatabaseSync(":memory:");
-  const page = squares.extend(limit(2));
-  assert.deepEqual(await collect(page.watch(pollClient(db), { below: 4 }, { times: 1 })), [[{ n: 1 }, { n: 4 }]]);
+  const poll = reylo(pollClient(new DatabaseSync(":memory:")));
+  assert.deepEqual(await collect(poll.watch(squares.extend(limit(2)), { below: 4 }, { times: 1 })), [[{ n: 1 }, { n: 4 }]]);
   const counted = count(squares.extend(orderBy`n`));
-  assert.deepEqual(await collect(counted.watch(pollClient(db), { below: 5 }, { times: 1 })), [5]);
+  assert.deepEqual(await collect(poll.watch(counted, { below: 5 }, { times: 1 })), [5]);
   const q = counted["~standard"].query;
   assert.equal(q.cardinality, "one");
   assert.equal(q.key, undefined);
   // A list with clauses is no longer in a total order the client can rely on, as its query says.
   const some = unordered.extend(limit(1));
   assert.equal(some["~standard"].query.ordered, undefined);
-  await assert.rejects(Promise.resolve().then(() => some.watch(diffClient() as never, { owner: "ada" })), /needs a total order/);
+  await assert.rejects(async () => (reylo(diffClient()) as any).watch(some, { owner: "ada" }), /needs a total order/);
 });
 
-test("a poller cannot replay a filter or sort, including through bound watches", () => {
-  const poll = pollClient(new DatabaseSync(":memory:"));
+test("a poller cannot replay a filter or sort", () => {
+  const poll = reylo(pollClient(new DatabaseSync(":memory:")));
   const evens = squares.extend(where`${squares.$n} % 2 = ${0}`);
-  assert.throws(() => evens.watch(poll), /only reads/);
-  assert.throws(() => count(evens).bindClient(poll).watch(), /only reads/);
-  assert.throws(() => squares.extend(orderBy`random()`).bindParams().watch(poll), /only reads/);
+  assert.throws(() => poll.watch(evens), /only reads/);
+  assert.throws(() => poll.watch(count(evens)), /only reads/);
+  assert.throws(() => poll.watch(squares.extend(orderBy`random()`)), /only reads/);
 });
 
 test("Kyber's own watch can enforce read-only execution of a filter on a read-only base", () => {
@@ -252,71 +236,60 @@ test("Kyber's own watch can enforce read-only execution of a filter on a read-on
   const client = { watch: subscribe, "~standard": { version: 1, vendor: "kybersql", watch: { dialect: "postgres", subscribe } } } as const;
   const filtered = count(unordered.extend(where`${unordered.$id} > ${1}`));
   assert.equal(filtered.readOnly, false);
-  assert.equal(filtered.watch(client), filtered);
-  assert.throws(() => filtered.watch({ ...client, watch: () => {} }), /only reads/);
-  assert.throws(() => filtered.watch({ ...client, "~standard": { ...client["~standard"], vendor: "poll" } }), /only reads/);
+  assert.equal(reylo(client).watch(filtered), filtered);
+  assert.throws(() => reylo({ ...client, watch: () => {} }).watch(filtered), /only reads/);
+  assert.throws(() => reylo({ ...client, "~standard": { ...client["~standard"], vendor: "poll" } }).watch(filtered), /only reads/);
   const unsafe = defineQuery<{}, { id: number }, "many", "postgres">({ dialect: "postgres", sql: "select nextval('seq') as id", params: [], columns: [["id", "int"]], cardinality: "many", outer: {} });
-  assert.throws(() => unsafe.extend(where`id > 0`).watch(client), /only reads/);
+  assert.throws(() => reylo(client).watch(unsafe.extend(where`id > 0`)), /only reads/);
 });
 
-test("a client without ~standard.watch, or for another database, is refused when .watch() is called", () => {
+test("a client without ~standard.watch is refused when it is wrapped, and a query for another database, or one that may write, when it is watched", () => {
   const db = new DatabaseSync(":memory:");
-  assert.throws(() => squares.watch(db as never), (e) => e instanceof TypeError && /takes a client that watches queries, one with ~standard\.watch/.test(e.message));
-  assert.throws(() => todos.watch(pollClient(db) as never, { owner: "ada" }), (e) => e instanceof TypeError && /written for postgres, and the client watches sqlite queries/.test(e.message));
+  for (const client of [db, undefined, null, {}, { "~standard": {} }]) assert.throws(() => reylo(client as never), (e) => e instanceof TypeError && /takes a client that watches queries, one with ~standard\.watch/.test(e.message));
+  const poll = reylo(pollClient(db)) as any;
+  assert.throws(() => poll.watch(todos, { owner: "ada" }), (e) => e instanceof TypeError && /written for postgres, and this client watches sqlite queries/.test(e.message));
+  assert.throws(() => poll.watch("select 1"), (e) => e instanceof TypeError && /takes a query, imported from its \.sql file/.test(e.message));
   // A client runs the statement again as the data changes, so a statement that may write is refused.
   const insert = defineQuery<{}, never, "none", "sqlite">({ dialect: "sqlite", sql: "insert into t default values", params: [], text: "insert into t default values", order: [], cardinality: "none" });
-  assert.throws(() => insert.watch(pollClient(db)), (e) => e instanceof TypeError && /takes a query that only reads/.test(e.message));
-  assert.throws(() => (squares.bindClient(db) as unknown as { watch(): unknown }).watch(), /takes a client that watches queries/);
+  assert.throws(() => poll.watch(insert), (e) => e instanceof TypeError && /takes a query that only reads/.test(e.message));
 });
 
 // The types: each client's own options and result, for each query, and its refusals.
 async function types(db: DatabaseSync) {
-  const poll = pollClient(db);
-  const diff = diffClient();
+  const poll = reylo(pollClient(db));
+  const diff = reylo(diffClient());
   // The polling client watches a list whose order is not total, since it compares nothing by position.
-  const rows: AsyncIterable<{ n: number }[]> = squares.watch(poll, { below: 2 }, { every: 10 });
-  const live: Live<{ id: number; title: string }[]> = await todos.watch(diff, { owner: "ada" }, { onAdded: (row) => row.title.length });
-  const one: Live<{ open: number }> = await openCount.watch(diff, {}, { onChanged: (v) => v.open });
-  await openCount.watch(diff);
+  const rows: AsyncIterable<{ n: number }[]> = poll.watch(squares, { below: 2 }, { every: 10 });
+  const live: Live<{ id: number; title: string }[]> = await diff.watch(todos, { owner: "ada" }, { onAdded: (row) => row.title.length });
+  const one: Live<{ open: number }> = await diff.watch(openCount, {}, { onChanged: (v) => v.open });
+  await diff.watch(openCount);
   // @ts-expect-error a list's handlers are not a value's
-  await openCount.watch(diff, {}, { onAdded: () => {} });
+  await diff.watch(openCount, {}, { onAdded: () => {} });
   // @ts-expect-error a parameter left out
-  await todos.watch(diff, {});
+  await diff.watch(todos, {});
   // @ts-expect-error the client's options, not another's
-  squares.watch(poll, {}, { onAdded: () => {} });
+  poll.watch(squares, {}, { onAdded: () => {} });
   // @ts-expect-error a list whose order is not total: the keyed client refuses it
-  await unordered.watch(diff, { owner: "ada" });
+  await diff.watch(unordered, { owner: "ada" });
   // @ts-expect-error a client for another database
-  squares.watch(diff);
+  diff.watch(squares);
   // @ts-expect-error a client that watches nothing
-  squares.watch(db);
-  // The bound forms carry the same types and refusals.
-  const bound: AsyncIterable<{ n: number }[]> = squares.bindClient(poll).watch(undefined, { every: 5 });
-  const boundLive: Live<{ id: number; title: string }[]> = await todos.bindParams({ owner: "ada" }).watch(diff, { onRemoved: (row) => row.id });
-  // @ts-expect-error a list whose order is not total, with its parameters bound
-  await unordered.bindParams({ owner: "ada" }).watch(diff);
-  // @ts-expect-error a list whose order is not total, with its client bound
-  await unordered.bindClient(diff).watch({ owner: "ada" });
-  // A client that runs queries and watches none binds as before, with no .watch().
-  // @ts-expect-error no .watch() on a client that watches nothing
-  squares.bindClient(db).watch();
+  reylo(db);
   // A count is one row, which the keyed client watches as a value.
-  const counted: Live<number> = await count(unordered).watch(diff, { owner: "ada" }, { onChanged: (n) => n.toFixed() });
+  const counted: Live<number> = await diff.watch(count(unordered), { owner: "ada" }, { onChanged: (n) => n.toFixed() });
   // A query that may return a list or one row is a list to a client that refuses an unordered one.
   const either = null! as Query<{}, { id: number }, Cardinality, "postgres">;
   // @ts-expect-error its cardinality is not known, so it may be an unordered list
-  await either.watch(diff);
-  // batch() takes a query and its parameters, as bindParams() returns them or written out.
-  await batch(null!, [{ query: squares, params: {} }]);
+  await diff.watch(either);
   // A Standard Query with no cardinality whose output may be a list is a list to it too.
-  const maybeList = null! as StandardQueryV1<{}, { id: number } | { id: number }[], "postgres">;
-  const isList: StandardWatchV1.Infer<typeof diff, typeof maybeList>["isList"] = Math.random() > 0.5;
-  const unknownIsList: StandardWatchV1.Infer<typeof diff, StandardQueryV1<{}, unknown, "postgres">>["isList"] = Math.random() > 0.5;
+  type Diff = ReturnType<typeof diffClient>;
+  const isList: StandardWatchV1.Infer<Diff, StandardQueryV1<{}, { id: number } | { id: number }[], "postgres">>["isList"] = Math.random() > 0.5;
+  const unknownIsList: StandardWatchV1.Infer<Diff, StandardQueryV1<{}, unknown, "postgres">>["isList"] = Math.random() > 0.5;
   // A client may write its types as undefined, which is no types.
   const untyped = null! as { readonly "~standard": { readonly version: 1; readonly vendor: "u"; readonly watch: { readonly dialect: "postgres"; subscribe(): number; readonly types: undefined } } };
-  const unknownResult: unknown = openCount.watch(untyped);
+  const unknownResult: unknown = reylo(untyped).watch(openCount);
   // A client is typed against any Standard Query, a library's or a driver's own.
-  const generic: StandardWatchV1.InferResult<typeof diff, StandardQueryV1<{ a: number }, { b: string }[], "postgres"> & Ordered> = Promise.resolve({} as Live<{ b: string }[]>);
-  return [rows, live, one, bound, boundLive, counted, generic, isList, unknownIsList, unknownResult];
+  const generic: StandardWatchV1.InferResult<Diff, StandardQueryV1<{ a: number }, { b: string }[], "postgres"> & Ordered> = Promise.resolve({} as Live<{ b: string }[]>);
+  return [rows, live, one, counted, generic, isList, unknownIsList, unknownResult];
 }
 void types;

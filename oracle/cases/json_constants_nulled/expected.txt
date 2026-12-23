@@ -1,0 +1,8 @@
+cube.sql: many () -> { doc: jsonb { k: ('c' | 'b')?, n: int64?, fixed: 'x'? }? }
+filtered.sql: one () -> { none: jsonb 'x'[]?, some: jsonb 'x'?[]?, held: jsonb { *: 1? }? }
+inserted.sql: one () -> { doc: jsonb { state: ('new' | 'kept')?, old: string? } }
+joined.sql: many () -> { id: int4, doc: jsonb { kind: 'late' }?, nested: jsonb { of: { kind: 'late' }? }, sub: jsonb { s: 'found' }? } key (id)
+returning.sql: at_most_one () -> { doc: jsonb { kind: 'updated', old: string?, c: 'a' | 'b' }, other: jsonb { n: 1? } }
+rollup_constant.sql: many () -> { doc: jsonb { k: 'x'?, n: int64? }?, k: text(¬NUL, 'x')? }
+sets_aggregate.sql: many () -> { docs: jsonb ({ k: 'x'? })[]? }
+windowed.sql: many () -> { id: int4, a: jsonb 'x'[]?, b: jsonb { w: string?, k: 'z' } } key (id)

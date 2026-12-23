@@ -1,0 +1,3 @@
+bigint.sql: many () -> { x: nvarchar(≤10 units, UTF-16, ill-formed) }
+float.sql: many () -> { x: nvarchar(≤10 units, UTF-16, ill-formed)? }
+real.sql: many () -> { x: nvarchar(≤10 units, UTF-16, ill-formed)? }

@@ -1,0 +1,8 @@
+attach.sql: many () -> { body: text(¬NUL) }
+collation.sql: many () -> { name: text(¬NUL) }
+inherit_not_valid.sql: many () -> { body: text(¬NUL) }
+no_inherit_altered.sql: many () -> { body: text(¬NUL)? }
+not_enforced.sql: many () -> { body: text(¬NUL)? }
+only_add.sql: many () -> { body: text(¬NUL)? }
+only_validate.sql: many () -> { body: text(¬NUL)? }
+reinherit.sql: many () -> { body: text(¬NUL) }

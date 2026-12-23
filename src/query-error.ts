@@ -25,7 +25,7 @@
 //   number is its code.
 // - ClickHouse: @clickhouse/client's ClickHouseError keeps the error's number as text in `code` and
 //   its name in `type`, both read from the server's message (`Code: 60. DB::Exception: … (UNKNOWN_TABLE)`).
-import type { Dialect } from "./execute.ts";
+import type { Dialect } from "./definition.ts";
 import type { POSTGRES_CODES } from "./error-codes-postgres.ts";
 import type { MYSQL_ERRORS, MysqlErrno } from "./error-codes-mysql.ts";
 import type { CLICKHOUSE_CODES } from "./error-codes-clickhouse.ts";
@@ -264,17 +264,15 @@ const SQLSTATE = /^[0-9A-Z]{5}$/;
 const text = (v: unknown) => (typeof v === "string" && v !== "" ? v : undefined);
 const record = (e: unknown): Record<string, unknown> | undefined => (typeof e === "object" && e !== null ? (e as Record<string, unknown>) : undefined);
 
-// One reader per database, each named by its database's half of the run time alone (src/execute.ts,
-// `Runtime`), so a bundle holds the readers and the lists of the databases its queries are written
-// for.
+// One reader per database, each named by its database's adapters alone (src/adapters/), so a bundle
+// holds the reader of the database its app runs on.
 
 /** The error Postgres raised that `error` is, or undefined where it is another. */
 export function readPostgresError(error: unknown): PostgresQueryError | undefined {
   // Slonik wraps pg's error in its own (InputSyntaxError, UniqueIntegrityConstraintViolationError),
   // keeping pg's as its cause.
-  // An error about the savepoint `{ savepoint: true }` runs a statement in is never the statement's
-  // own, whatever its cause (src/savepoint.ts).
-  if (record(error)?.name === "SavepointError") return undefined;
+  // An error about the transaction a statement ran in is never the statement's own, whatever its cause (src/adapter.ts).
+  if (record(error)?.name === "TransactionError") return undefined;
   const read = postgresError(error) ?? postgresError(record(error)?.cause);
   if (!read) return undefined;
   return new DatabaseError(read.message, error, { code: read.code, ...read.fields }) as PostgresQueryError;
@@ -287,7 +285,7 @@ export function readMysqlError(error: unknown): MysqlQueryError | undefined {
   return new DatabaseError(read.message, error, { errno: read.errno, sqlState: read.sqlState, ...mysqlNames(read.errno, read.message) }) as MysqlQueryError;
 }
 
-/** The error SQLite raised that `error` is, or undefined where it is another: at once, for the synchronous clients' `.trySync()`. */
+/** The error SQLite raised that `error` is, or undefined where it is another: at once, for a client that answers at once. */
 export function readSqliteError(error: unknown): SqliteQueryError | undefined {
   const read = sqliteError(error);
   if (!read) return undefined;
@@ -332,7 +330,7 @@ function sqlserverNames(number: number, message: string): { constraint?: string 
 
 /**
  * The error ClickHouse raised that `error` is, or undefined where it is another: the client's
- * ClickHouseError, or the error Reylo reads off the end of a result (src/decode-clickhouse.ts),
+ * ClickHouseError, or the error Reylo reads off the end of a result (src/drivers-clickhouse.ts),
  * each with the server's number. The message is
  * the server's without the code it opens with and the name and version it ends with.
  */

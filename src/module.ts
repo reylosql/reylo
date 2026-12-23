@@ -1,14 +1,83 @@
-// What a module a build step writes imports (src/loader.ts): its dialect's define function and the
-// pieces of the run time its statement uses, each its own export, so that an app's bundle holds the
-// ones its statements use and no other. Nothing here is for an app to call: a query defined by
-// hand uses `defineQuery` from "reylo", which passes every piece.
-export { definePostgresQuery, defineMysqlQuery, defineSqliteQuery, defineClickhouseQuery, defineSqlserverQuery } from "./query.ts";
-export { checks } from "./checks.ts";
+// What a module a build step writes imports (engine/cli/src/ts_pieces.rs): the maker of its query,
+// and the reader of each column and the writer of each parameter its statement has, each its own
+// export, so that an app's bundle holds the ones its statements use and no other. Nothing here is
+// for an app to call: a query defined by hand uses `defineQuery` from "reylo".
+import type { Dialect } from "./definition.ts";
+import { query as make, type Cardinality } from "./query.ts";
+import type { Statement } from "./statement.ts";
+
+/**
+ * The form of what a module or a generated file holds, which each passes with its statement. Raise
+ * it, with the emitter's (engine/cli/src/ts_pieces.rs, `FORMAT`), when a release would run a file an
+ * earlier one wrote differently: a piece it names and this version lacks reads as none, which gives
+ * the driver's own value. tests/module-format.json holds the pieces a form has.
+ */
+export const FORMAT = 1;
+
+/** The query of a module's statement. */
+export function query<Params, Row, C extends Cardinality, D extends Dialect>(format: typeof FORMAT, q: Statement<D>, raw?: string) {
+  return format === FORMAT ? make<Params, Row, C, D>(q, raw) : outdated(q);
+}
+
+// On every database.
+export { castWriter, codedNumbersReader, codedReader, codedWriter, numbersReader, readExactJson, rowsWriter, schemaWriter } from "./pieces.ts";
+export { checkAny, checkArray, checkBoolean, checkBytes, checkClockCast, checkDate, checkDecimal, checkFloat, checkFormats, checkInstant, checkInteger, checkIntegerCast, checkInterval, checkJson, checkLabel, checkPlain, checkSchema, checkText, checkUuid } from "./checks.ts";
+export { formats as schemaFormats } from "./json-formats.ts";
+export { describes } from "./json-schema.ts";
+export { writeBytes, writeInstant, writeNever, writeWallClock } from "./writers.ts";
 export { codecRuntime } from "./codecs.ts";
-export { postgresTypes } from "./postgres-types.ts";
-export { numbersInJson as jsonNumbers, writeJson as jsonWriter, withinDimensions as arrayDimensions, readBool, readNumber, readInt8, readDate, readTimestamp, readTimestamptz, readInterval, readJson, readBytes, readVector, readSet } from "./values.ts";
-export { knexDriver } from "./execute.ts";
-export { checkTime as timeCheck, checkBinary as binaryCheck, checkNonFinite as nonFiniteCheck } from "./value-checks.ts";
-export { effectDriver, slonikDriver, drizzlePostgresDriver, pgPromiseDriver, pgliteDriver, pgDriver, neonDriver, postgresJsDriver, bunPostgresDriver } from "./decode.ts";
-export { bunMysqlDriver, mariadbDriver, mysql2Driver, planetscaleDriver } from "./decode-mysql.ts";
-export { effectSqliteDriver, durableObjectDriver, sqliteWasmDriver, sqlJsDriver, syncSqliteDriver, bunSqliteDriver, libsqlDriver, tursoDriver, sqlitePackageDriver, sqlite3Driver, d1Driver } from "./decode-sqlite.ts";
+
+// Postgres.
+export { readBool, readBytes, readDate, readInt8, readInterval, readJson, readNumber, readTimestamp, readTimestamptz, readVector } from "./values.ts";
+export { arrayReader, arrayWriter, numericWriter, writeDate, writeFloat, writeInterval, writeJsonText, writeTimestamptz } from "./postgres-values.ts";
+export { kindReader, literalWriter, liveRows, moneyCheck, vectorWriter, wholeArrayWriter, writeHstore, writeMoney } from "./postgres-rare.ts";
+
+// MySQL.
+export {
+  bitWriter as mysqlBitWriter,
+  readBigInteger as mysqlReadBigInteger,
+  readBytes as mysqlReadBytes,
+  readDocument as mysqlReadDocument,
+  readFloats as mysqlReadFloats,
+  readGeometry as mysqlReadGeometry,
+  readLabel as mysqlReadLabel,
+  readSet as mysqlReadSet,
+  readTimestamp as mysqlReadTimestamp,
+  readTruth as mysqlReadTruth,
+  setWriter as mysqlSetWriter,
+  writeAny as mysqlWriteAny,
+  writeDocument as mysqlWriteDocument,
+  writeInteger as mysqlWriteInteger,
+  writeValue as mysqlWriteValue,
+  writeVector as mysqlWriteVector,
+} from "./mysql-values.ts";
+
+// SQLite.
+export {
+  classReader as sqliteClassReader,
+  readBigInteger as sqliteReadBigInteger,
+  readDocument as sqliteReadDocument,
+  readInteger as sqliteReadInteger,
+  readText as sqliteReadText,
+  readTruth as sqliteReadTruth,
+  writeBigInteger as sqliteWriteBigInteger,
+  writeDocument as sqliteWriteDocument,
+  writeInteger as sqliteWriteInteger,
+  writeValue as sqliteWriteValue,
+} from "./sqlite-values.ts";
+
+// SQL Server.
+export {
+  readBigInteger as mssqlReadBigInteger,
+  readDecimal as mssqlReadDecimal,
+  readDocument as mssqlReadDocument,
+  writeDocument as mssqlWriteDocument,
+  writeNumber as mssqlWriteNumber,
+  writeWhole as mssqlWriteWhole,
+} from "./sqlserver-values.ts";
+
+/** A module or a file another version of reylo wrote, which this one would run wrong. */
+function outdated(def: { readonly source?: string | undefined } | undefined): never {
+  throw new TypeError(`${def?.source ? `${def.source}: ` : ""}This query was written by another version of reylo: run reylo generate:typescript again, or clear your bundler's cache.`);
+}
+export const definePostgresQuery = outdated, defineMysqlQuery = outdated, defineSqliteQuery = outdated, defineClickhouseQuery = outdated, defineSqlserverQuery = outdated;

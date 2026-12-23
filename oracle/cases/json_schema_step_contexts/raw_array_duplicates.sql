@@ -1,0 +1,1 @@
+select raw #> '{list,0,k}' as k0, raw #>> '{list,1,k}' as k1, raw #> '{list,0,m}' as m0, raw #> '{rows,0,0}' as r00, raw #> '{rows,1,0}' as r10, raw #>> '{rows,-1,0}' as rlast, raw -> 'rows' -> -1 ->> 0 as rlast_arrows, raw -> 'list' -> -1 ->> 'k' as klast, raw -> 's' -> 0 as s0 from docs

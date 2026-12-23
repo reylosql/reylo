@@ -56,18 +56,18 @@ pub(crate) const TYPES_QUERY: &str = "with requested as (
 ), column_rows as (
     select if(@@lower_case_table_names = 2, lower(c.table_name), c.table_name) as origin,
            c.column_name, c.data_type, c.column_type, c.extra, c.column_comment, c.character_set_name,
-           c.srs_id, t.table_type = 'VIEW' as is_view, row_number() over (order by c.table_name, c.ordinal_position) as place
+           c.srs_id, t.table_type = 'VIEW' as is_view, c.collation_name, c.is_nullable, row_number() over (order by c.table_name, c.ordinal_position) as place
     from information_schema.columns c join requested t on t.table_schema = c.table_schema and t.table_name = c.table_name
 )
 select column_rows.*, null, null, null, null, null, null, null from column_rows where place <= @@sql_select_limit
 union all
-select null, s.column_name, c.data_type, c.column_type, null, null, null, null, null, s.seq_in_index,
+select null, s.column_name, c.data_type, c.column_type, null, null, null, null, null, null, null, s.seq_in_index,
        if(@@lower_case_table_names = 2, lower(s.table_name), s.table_name), s.table_name, null, null, null, null, null
 from origins o straight_join information_schema.statistics s on s.table_schema = database() and s.table_name = o.table_name
 left join information_schema.columns c on c.table_schema = s.table_schema and c.table_name = s.table_name and c.column_name = s.column_name
 where s.index_name = 'PRIMARY'
 union all
-select null, k.column_name, c.data_type, c.column_type, null, null, null, null, null, k.ordinal_position,
+select null, k.column_name, c.data_type, c.column_type, null, null, null, null, null, null, null, k.ordinal_position,
        if(@@lower_case_table_names = 2, lower(k.table_name), k.table_name), k.table_name, k.constraint_name,
        if(@@lower_case_table_names = 2, lower(k.referenced_table_name), k.referenced_table_name),
        k.referenced_column_name, f.unique_constraint_name, k.referenced_table_schema = database()

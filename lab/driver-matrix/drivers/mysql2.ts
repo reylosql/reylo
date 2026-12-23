@@ -1,10 +1,12 @@
 // mysql2 against a MySQL container (--port, --target): the promise Pool, Connection and
 // PoolConnection, a PoolConnection inside beginTransaction(), and the callback Pool, Connection
-// and PoolConnection passed without .promise().
+// and PoolConnection passed without .promise(), through reylo/mysql2, or with --adapter
+// mysql2-hyperdrive through the adapter that writes each value into the text.
 import { args, lazy, manualTx, notRun, requireFrom, runJob } from "../lib/harness.ts";
 
 const a = args();
-const meta = { pkg: "mysql2", version: a.version!, target: a.target! };
+const adapter = a.adapter ?? "mysql2";
+const meta = { pkg: adapter === "mysql2" ? "mysql2" : `mysql2 (reylo/${adapter})`, version: a.version!, target: a.target! };
 const config = { host: "127.0.0.1", port: Number(a.port), user: "root", password: "porg", database: "driver_matrix" };
 
 let mysql: any;
@@ -29,6 +31,7 @@ await runJob(meta, async () => {
   return {
     ...meta,
     dialect: "mysql",
+    adapter,
     count: async (tag) => (await pool.query("select count(*) as n from scratch where tag = ?", [tag]))[0][0].n,
     shapes: [
       { name: "promise Pool", kind: "async", scope: (fn) => fn(pool) },

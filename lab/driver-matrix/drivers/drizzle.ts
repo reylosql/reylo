@@ -1,7 +1,7 @@
 // Drizzle over each of its drivers (--driver): the database `drizzle(client)` gives, a
 // transaction it hands out, and a savepoint inside that transaction, wherever the driver has them.
-// reylo runs on the driver client each one keeps on `session.client`, so the scenarios are the
-// driver's own:
+// reylo runs on the driver client each one keeps on `session.client`, through that driver's own
+// adapter, so the scenarios are the driver's own:
 //   --driver node-postgres           over pg, against the shared local Postgres
 //   --driver postgres-js             over postgres.js, the same server
 //   --driver neon-serverless         over Neon's Pool, through the local Neon proxy (WebSocket)
@@ -17,7 +17,7 @@
 // Drizzle imports Neon's, PlanetScale's and PGlite's packages by their own names, so these jobs
 // load the same copies under those names.
 import ws from "ws";
-import { args, callbackTx, notRun, requireFrom, runJob, seedSql, statements, type Shape } from "../lib/harness.ts";
+import { args, callbackTx, LIBSQL_FILE, notRun, oneConnection, requireFrom, runJob, seedSql, statements, type Shape } from "../lib/harness.ts";
 
 const a = args();
 const driver = a.driver!;
@@ -53,6 +53,22 @@ const libName: Record<string, string> = {
   d1: "miniflare-4",
 };
 
+// The adapter of the driver under Drizzle, which takes Drizzle's database and transactions too.
+const adapter = {
+  "node-postgres": "pg",
+  "postgres-js": "postgres",
+  "neon-serverless": "pg",
+  "neon-http": "neon",
+  pglite: "pglite",
+  "bun-sql": "bun-sql",
+  mysql2: "mysql2",
+  "planetscale-serverless": "planetscale",
+  "better-sqlite3": "better-sqlite3",
+  "bun-sqlite": "bun-sqlite",
+  libsql: "libsql",
+  d1: "d1",
+}[driver]!;
+
 let drizzle: (client: unknown) => any;
 let lib: any;
 try {
@@ -83,11 +99,16 @@ await runJob(meta, async () => {
     return {
       ...meta,
       dialect: "postgres",
+      adapter,
       count: async (tag) => (await pool.query("select count(*)::int as n from driver_matrix.scratch where tag = $1", [tag])).rows[0].n,
       shapes: [
         { name: "drizzle(pool)", kind: "async", scope: (fn) => fn(db) },
         { name: "db.transaction(tx)", kind: "async", inTransaction: true, scope: (fn) => db.transaction((tx: any) => fn(tx)), tx: transactions(db) },
         { name: "tx.transaction(sp) (savepoint)", kind: "async", inTransaction: true, scope: (fn) => db.transaction((tx: any) => tx.transaction((sp: any) => fn(sp))) },
+        oneConnection(() => {
+          const one = new lib.Pool({ connectionString: pgUrl, max: 1 });
+          return { client: drizzle(one), close: () => one.end() };
+        }),
       ] satisfies Shape[],
       close: () => pool.end(),
     };
@@ -98,11 +119,16 @@ await runJob(meta, async () => {
     return {
       ...meta,
       dialect: "postgres",
+      adapter,
       count: async (tag) => Number((await sql.unsafe("select count(*)::int as n from driver_matrix.scratch where tag = $1", [tag]))[0].n),
       shapes: [
         { name: "drizzle(sql)", kind: "async", scope: (fn) => fn(db) },
         { name: "db.transaction(tx)", kind: "async", inTransaction: true, scope: (fn) => db.transaction((tx: any) => fn(tx)), tx: transactions(db) },
         { name: "tx.transaction(sp) (savepoint)", kind: "async", inTransaction: true, scope: (fn) => db.transaction((tx: any) => tx.transaction((sp: any) => fn(sp))) },
+        oneConnection(() => {
+          const one = lib(pgUrl, { max: 1, onnotice: () => {} });
+          return { client: drizzle(one), close: () => one.end({ timeout: 2 }) };
+        }),
       ] satisfies Shape[],
       close: () => sql.end({ timeout: 2 }),
     };
@@ -114,6 +140,7 @@ await runJob(meta, async () => {
     return {
       ...meta,
       dialect: "mysql",
+      adapter,
       count: async (tag) => (await pool.query("select count(*) as n from scratch where tag = ?", [tag]))[0][0].n,
       shapes: [
         { name: "drizzle(pool)", kind: "async", scope: (fn) => fn(db) },
@@ -134,10 +161,10 @@ await runJob(meta, async () => {
     lib.neonConfig.webSocketConstructor = ws;
     const pool = new lib.Pool({ connectionString: url, max: 10 });
     const count = async (tag: string) => (await pool.query("select count(*)::int as n from driver_matrix.scratch where tag = $1", [tag])).rows[0].n;
-    if (driver === "neon-serverless") return { ...meta, dialect: "postgres", count, shapes: all("drizzle(pool)", drizzle(pool)), close: () => pool.end() };
+    if (driver === "neon-serverless") return { ...meta, dialect: "postgres", adapter, count, shapes: all("drizzle(pool)", drizzle(pool)), close: () => pool.end() };
     const db = drizzle(lib.neon(url));
     const noTx = "drizzle-orm/neon-http has no transaction: neon()'s transaction() takes an array of queries";
-    return { ...meta, dialect: "postgres", count, shapes: [{ name: "drizzle(neon())", kind: "async", batch: true, scope: (fn) => fn(db), skip: { S7: noTx } }] satisfies Shape[], close: () => pool.end() };
+    return { ...meta, dialect: "postgres", adapter, count, shapes: [{ name: "drizzle(neon())", kind: "async", batch: true, noTransaction: noTx, scope: (fn) => fn(db) }] satisfies Shape[], close: () => pool.end() };
   }
   if (driver === "pglite") {
     const client = new lib.PGlite();
@@ -145,6 +172,7 @@ await runJob(meta, async () => {
     return {
       ...meta,
       dialect: "postgres",
+      adapter,
       count: async (tag) => (await client.query("select count(*)::int as n from driver_matrix.scratch where tag = $1", [tag])).rows[0].n,
       shapes: all("drizzle(pglite)", drizzle(client)),
       close: () => client.close(),
@@ -155,6 +183,7 @@ await runJob(meta, async () => {
     return {
       ...meta,
       dialect: "postgres",
+      adapter,
       count: async (tag) => Number((await sql.unsafe("select count(*)::int as n from driver_matrix.scratch where tag = $1", [tag]))[0].n),
       shapes: all("drizzle(sql)", drizzle(sql)),
       close: () => sql.close(),
@@ -166,6 +195,7 @@ await runJob(meta, async () => {
     return {
       ...meta,
       dialect: "mysql",
+      adapter,
       count: async (tag) => Number((await client.execute(`select count(*) as n from scratch where tag = ${literal(tag)}`)).rows[0].n),
       shapes: all("drizzle(client)", drizzle(client)),
     };
@@ -174,12 +204,14 @@ await runJob(meta, async () => {
     const mf = new lib.Miniflare({ modules: true, script: "export default {}", d1Databases: ["DB"] });
     const d1 = await mf.getD1Database("DB");
     await d1.batch(statements(seedSql("sqlite")).map((s: string) => d1.prepare(s)));
+    const db = drizzle(d1);
     const noTx = "D1 has no interactive transaction: batch() takes prepared statements, not a client";
     return {
       ...meta,
       dialect: "sqlite",
+      adapter,
       count: async (tag) => (await d1.prepare("select count(*) as n from scratch where tag = ?").bind(tag).first()).n,
-      shapes: [{ name: "drizzle(d1)", kind: "async", batch: true, scope: (fn) => fn(drizzle(d1)), skip: { S7: noTx } }] satisfies Shape[],
+      shapes: [{ name: "drizzle(d1)", kind: "async", batch: true, noTransaction: noTx, scope: (fn) => fn(db) }] satisfies Shape[],
       close: () => mf.dispose(),
     };
   }
@@ -191,6 +223,7 @@ await runJob(meta, async () => {
     return {
       ...meta,
       dialect: "sqlite",
+      adapter,
       count: async (tag) => counter.get(tag).n,
       shapes: [{ name: "drizzle(database)", kind: "sync", scope: (fn) => fn(drizzle(file)) }] satisfies Shape[],
       close: async () => file.close(),
@@ -204,9 +237,10 @@ await runJob(meta, async () => {
     return {
       ...meta,
       dialect: "sqlite",
+      adapter,
       count: async (tag) => Number((await client.execute({ sql: "select count(*) as n from scratch where tag = ?", args: [tag] })).rows[0].n),
       shapes: [
-        { name: "drizzle(client)", kind: "async", batch: true, scope: (fn) => fn(db) },
+        { name: "drizzle(client)", kind: "async", batch: true, skip: LIBSQL_FILE, scope: (fn) => fn(db) },
         { name: "db.transaction(tx)", kind: "async", batch: true, inTransaction: true, scope: (fn) => db.transaction((tx: any) => fn(tx)), tx: transactions(db) },
         { name: "tx.transaction(sp) (savepoint)", kind: "async", batch: true, inTransaction: true, scope: (fn) => db.transaction((tx: any) => tx.transaction((sp: any) => fn(sp))) },
       ] satisfies Shape[],
@@ -221,6 +255,7 @@ await runJob(meta, async () => {
   return {
     ...meta,
     dialect: "sqlite",
+    adapter,
     count: async (tag) => counter.get(tag).n,
     shapes: [{ name: "drizzle(database)", kind: "sync", scope: (fn) => fn(db) }] satisfies Shape[],
     close: async () => file.close(),

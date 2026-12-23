@@ -9,7 +9,7 @@
 //! to them, or keeps every value where one is no value it holds unchanged
 //! ([`reylo_engine_core::literal::narrow`]).
 
-use syntax::postgres::protobuf::{a_const::Val, node::Node as N, Node, SelectStmt, SetOperation};
+use syntax::postgres::protobuf::{a_const::Val, node::Node as N, AConst, Node, SelectStmt, SetOperation};
 use reylo_engine_core::literal::Literal;
 
 /// Each result column's literals, in order, where the statement's columns are its targets one
@@ -80,17 +80,22 @@ pub(crate) fn as_written(text: &str) -> bool {
     !text.contains('\\')
 }
 
+/// The value a constant the parser reads in full is.
+pub(crate) fn constant(c: &AConst) -> Option<Literal> {
+    Some(match c.val.as_ref()? {
+        Val::Ival(i) => Literal::Number(i.ival.to_string()),
+        Val::Fval(f) => Literal::Number(f.fval.clone()),
+        Val::Boolval(b) => Literal::Boolean(b.boolval),
+        Val::Sval(s) if as_written(&s.sval) => Literal::Text(s.sval.clone()),
+        _ => return None,
+    })
+}
+
 /// The values an expression is one of, where it writes them all; NULL is none.
 fn expr(node: &Node) -> Option<Vec<Literal>> {
     match node.node.as_ref()? {
         N::AConst(c) if c.isnull => Some(Vec::new()),
-        N::AConst(c) => Some(vec![match c.val.as_ref()? {
-            Val::Ival(i) => Literal::Number(i.ival.to_string()),
-            Val::Fval(f) => Literal::Number(f.fval.clone()),
-            Val::Boolval(b) => Literal::Boolean(b.boolval),
-            Val::Sval(s) if as_written(&s.sval) => Literal::Text(s.sval.clone()),
-            _ => return None,
-        }]),
+        N::AConst(c) => Some(vec![constant(c)?]),
         N::TypeCast(cast) => {
             let name = cast.type_name.as_ref()?;
             if !name.typmods.is_empty() || !name.array_bounds.is_empty() || name.setof || name.pct_type {

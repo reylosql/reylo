@@ -1,0 +1,1 @@
+select json_arrayagg(case when kind = 'card' then json_object('kind', 'card', 'last4', last4) else json_object('kind', 'bank', 'iban', iban) end) as methods, json_arrayagg(json_object('kind', 'card')) as cards, json_arrayagg('x') as texts from payment

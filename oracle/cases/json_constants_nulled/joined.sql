@@ -1,0 +1,1 @@
+select p.id, q.doc, jsonb_build_object('of', q.doc) as nested, (select jsonb_build_object('s', 'found') from payment r where r.id = p.id + 1) as sub from payment p left join lateral (select jsonb_build_object('kind', 'late') as doc where p.note is not null) q on true

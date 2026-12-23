@@ -1,0 +1,4 @@
+insert.sql: one (id: int4) -> { name: text(¬NUL)? }
+insert_param.sql: one (id: int4, name: text(¬NUL)?) -> { id: int4 }
+select_control.sql: many () -> { name: text(¬NUL) }
+update.sql: at_most_one () -> { name: text(¬NUL)? }

@@ -7,12 +7,12 @@ import createPost from "../.server/queries/create_post.sql";
 // `loader` and `action` run on the server only: React Router removes them, and the imports only
 // they use, from the browser bundle.
 export async function loader() {
-  return { posts: await listPosts.run(db) };
+  return { posts: await db.run(listPosts) };
 }
 
 export async function action({ request }: Route.ActionArgs) {
   const form = await request.formData();
-  return createPost.run(db, {
+  return db.run(createPost, {
     user_id: Number(form.get("user_id")),
     title: String(form.get("title")),
     body: String(form.get("body")) || null,

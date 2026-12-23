@@ -216,6 +216,11 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let described: Vec<Described1> = rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(described_column).collect();
     // A probe the server refused narrows nothing.
     let probed: Option<Vec<bool>> = probe.and_then(|p| p.ok()).filter(|rows| rows.iter().all(|r| r.get(13).is_none_or(Value::is_null))).map(|rows| rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(|r| r.get(3).and_then(as_bool).unwrap_or(true)).collect());
+    // The CHECKs that come with a table's keys are read where the engine follows every statement, as a
+    // written table's columns are, and none has the batch read what is not committed.
+    if let (Some(s), Some(keys)) = (parsed.filter(|_| followed && !all.iter().any(|s| crate::reads::sets_uncommitted(s))), &keys) {
+        plan.checked = crate::implied::columns(s, &plan.refs, keys);
+    }
     let never_null = crate::nulls::never_null(parsed, &plan, probed.as_deref(), described.len(), &levels);
     // Every aggregate a rule asked the server to place, placed: until then each read as the outer
     // query's, and a rule bounded nothing by it.
@@ -835,8 +840,8 @@ mod tests {
     fn a_rollup_over_a_key_returns_its_row_and_the_total() {
         let customers = |sql: &str| {
             analyzed(sql, &|query, _| {
-                if query == crate::cardinality::UNIQUE_KEYS {
-                    return Ok(vec![vec![json!(1), json!("id"), json!("int"), Value::Null]]);
+                if query == crate::cardinality::unique_keys(1) {
+                    return Ok(vec![vec![json!(0), json!(1), json!("id"), json!("int"), Value::Null, json!(0), Value::Null]]);
                 }
                 if query.contains(FIRST_RESULT_SET) {
                     return Ok(vec![column("id", true, "int", 4, 10, 0), column("n", true, "int", 4, 10, 0)]);
@@ -1004,6 +1009,60 @@ mod tests {
     }
 
     #[test]
+    fn a_lookup_s_keys_are_asked_once_with_the_checks_that_hold_a_column() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let answer = |sql: &str, params: &[Value]| {
+            asked.borrow_mut().push((sql.to_string(), params.to_vec()));
+            if sql == FIRST_RESULT_SET {
+                return Ok(vec![column("name", true, "nvarchar(20)", 40, 0, 0)]);
+            }
+            // `tokens (id int primary key, kind varchar, name nvarchar)` and its CHECK, for each table.
+            if [1, 2].iter().any(|n| sql == crate::cardinality::unique_keys(*n)) {
+                let table = |i: usize| {
+                    let column = |index: Value, name: &str, ty: &str, collation: Value| vec![json!(i), index, json!(name), json!(ty), collation, json!(0), Value::Null];
+                    let string = json!("Latin1_General_CI_AS");
+                    let check = vec![json!(i), Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, json!("([kind]<>'service' OR [name] IS NOT NULL)")];
+                    [column(json!(1), "id", "int", Value::Null), column(Value::Null, "kind", "varchar", string.clone()), column(Value::Null, "name", "nvarchar", string), check]
+                };
+                return Ok((0..params.len()).flat_map(table).collect());
+            }
+            Ok(vec![])
+        };
+        let a = analyzed("select name from tokens where kind = 'service' and id = 1", &answer);
+        assert!(!a.columns[0].nullable, "{:?}", a.columns);
+        // The keys bound the row count as they do with no CHECK beside them.
+        assert_eq!(a.cardinality, Cardinality::AtMostOne);
+        // Every request for keys, as the tables each names.
+        let keys = || asked.borrow_mut().drain(..).filter(|(sql, _)| sql.contains("sys.index_columns")).map(|(_, names)| names).collect::<Vec<_>>();
+        assert_eq!(keys(), [[json!("tokens")]]);
+        // A join's tables are asked of together, where their keys may bound it, and their CHECKs hold
+        // no column of its rows.
+        for (sql, names, cardinality) in [
+            ("select t.name from tokens t join dbo.tokens u on u.id = t.id where t.kind = 'service' and t.id = 1", vec![vec![json!("tokens"), json!("dbo.tokens")]], Cardinality::AtMostOne),
+            ("select t.name from tokens u left join tokens t on t.id = u.id and t.kind = 'service' where u.id = 1", vec![vec![json!("tokens"), json!("tokens")]], Cardinality::AtMostOne),
+            ("select t.name from tokens t join tokens u on u.id = t.id where t.kind = 'service'", vec![vec![json!("tokens"), json!("tokens")]], Cardinality::Many),
+            // Nothing equals a value, and a TOP 1 bounds the rest.
+            ("select t.name from tokens t join tokens u on u.id = t.id where t.id > 1", vec![], Cardinality::Many),
+            ("select top 1 t.name from tokens t join tokens u on u.id = t.id where t.id = 1", vec![], Cardinality::AtMostOne),
+            ("select name from tokens", vec![], Cardinality::Many),
+            ("update tokens set name = null output inserted.name where id = 1", vec![vec![json!("tokens")]], Cardinality::AtMostOne),
+            ("update tokens set name = null where id = 1", vec![], Cardinality::Many),
+        ] {
+            let a = analyzed(sql, &answer);
+            assert!(a.columns[0].nullable, "{sql}");
+            assert_eq!((a.cardinality, keys()), (cardinality, names), "{sql}");
+        }
+        // Keys the server refuses to tell bound nothing.
+        let refused = analyzed("select t.name from tokens t join tokens u on u.id = t.id where t.id = 1", &|sql, params| if sql == FIRST_RESULT_SET { answer(sql, params) } else { Err(crate::api::DbError { message: "permission denied".into(), code: Some("229".into()), position: None }) });
+        assert_eq!(refused.cardinality, Cardinality::Many);
+        // After a `use`, the table is another database's, and an isolation level may read rows a
+        // CHECK is yet to refuse.
+        assert!(analyzed("use otherdb; select name from tokens where kind = 'service'", &answer).columns[0].nullable);
+        assert!(analyzed("set transaction isolation level read uncommitted; select name from tokens where kind = 'service'", &answer).columns[0].nullable);
+        assert!(!analyzed("set transaction isolation level snapshot; select name from tokens where kind = 'service'", &answer).columns[0].nullable);
+    }
+
+    #[test]
     fn a_result_after_a_use_keeps_the_server_s_types() {
         // After a `use`, the batch reads another database's tables, so nothing is asked of the
         // connection's own: no probe of the columns, no key and no written table's columns.
@@ -1023,7 +1082,7 @@ mod tests {
         assert_eq!(a.cardinality, Cardinality::Many);
         let asked = asked.borrow();
         assert_eq!(asked.iter().filter(|q| *q == FIRST_RESULT_SET).count(), 1, "{asked:?}");
-        assert!(!asked.iter().any(|q| q == crate::cardinality::UNIQUE_KEYS || q == crate::params::TABLE_COLUMNS), "{asked:?}");
+        assert!(!asked.iter().any(|q| *q == crate::cardinality::unique_keys(1) || q == crate::params::TABLE_COLUMNS), "{asked:?}");
     }
 
     #[test]

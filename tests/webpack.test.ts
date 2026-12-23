@@ -137,13 +137,13 @@ test("reylo/webpack lets no host keep its module, so a build after a migration h
   try {
     const before = await run(root);
     assert.deepEqual(before.cacheable, [false]);
-    assert.match(before.code, /\[\["id","text"\],\["email","int"\]\]/);
+    assert.match(before.code, /read: \[sqliteReadText, sqliteReadInteger\]/);
     // A session trusts the schema it read for a few seconds: the next build is another process.
     await closeSessions();
     migrate("id integer primary key, email text not null");
-    assert.match((await run(root)).code, /\[\["id","int"\],\["email","text"\]\]/);
+    assert.match((await run(root)).code, /read: \[sqliteReadInteger, sqliteReadText\]/);
     // A host with no cache to turn off, as a loader runner may be, still gets its module.
-    assert.match((await run(root, {})).code, /\[\["id","int"\],\["email","text"\]\]/);
+    assert.match((await run(root, {})).code, /read: \[sqliteReadInteger, sqliteReadText\]/);
   } finally {
     await closeSessions();
   }

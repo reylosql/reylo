@@ -1,0 +1,6 @@
+alone.sql: many () -> { name: text(¬NUL)? }
+insert.sql: one (id: int4) -> { name: text(¬NUL)? }
+insert_param.sql: one (id: int4, name: text(¬NUL)?) -> { id: int4 }
+join.sql: many () -> { name: text(¬NUL)? }
+schema.sql: many () -> { name: text(¬NUL)? }
+update.sql: at_most_one () -> { name: text(¬NUL)? }

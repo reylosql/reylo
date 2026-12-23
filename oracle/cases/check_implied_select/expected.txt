@@ -1,0 +1,30 @@
+alias_as_kind.sql: many () -> { name: text(¬NUL) }
+cte_shadow.sql: many () -> { name: text(¬NUL)? }
+cube.sql: many () -> { name: text(¬NUL)?, org_id: int4?, n: int8 }
+distinct_on.sql: many () -> { name: text(¬NUL) } ordered
+empty_frame.sql: many () -> { f: text(¬NUL)? }
+empty_frame_control.sql: many () -> { f: text(¬NUL)? }
+exists_correlated.sql: many () -> { name: text(¬NUL)? }
+from_subquery_alias.sql: many () -> { name: text(¬NUL)? }
+full_join.sql: many () -> { name: text(¬NUL) }
+full_join_nick.sql: many () -> { nick: text(¬NUL)? }
+having.sql: many () -> { name: text(¬NUL) } key (name)
+inherit.sql: many () -> { body: text(¬NUL) }
+inherit_only.sql: many () -> { body: text(¬NUL) }
+json_agg.sql: many () -> { names: jsonb string?[]? }
+json_left.sql: many () -> { doc: json { n: string? } }
+lag.sql: many () -> { l: text(¬NUL)? }
+lateral.sql: many () -> { name: text(¬NUL)? }
+max_empty.sql: one () -> { m: text(¬NUL)? }
+natural_full.sql: many () -> { name: text(¬NUL)? }
+nested_outer.sql: many () -> { name: text(¬NUL)? }
+nested_outer_where.sql: many () -> { name: text(¬NUL)? }
+order_nulls.sql: many () -> { name: text(¬NUL) } sorted (name nulls first)
+right_join.sql: many () -> { name: text(¬NUL)? }
+rollup.sql: many () -> { name: text(¬NUL)?, n: int8 }
+scalar.sql: many () -> { n: text(¬NUL)? }
+to_jsonb.sql: many () -> { doc: jsonb { id: int32, org_id: int32, kind: string, name: string }? }
+union_all.sql: many () -> { name: text(¬NUL)? }
+using_full.sql: many () -> { name: text(¬NUL)? }
+using_left.sql: many () -> { name: text(¬NUL)? }
+values_join.sql: many () -> { name: text(¬NUL)? }

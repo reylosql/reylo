@@ -31,9 +31,10 @@ use std::collections::HashMap;
 /// The columns of the relations a statement names, in order, by the name the statement writes
 /// (`posts`, `app.posts`): the first two columns of [`crate::cardinality::COLUMNS_QUERY`]'s rows,
 /// and the third, each column's type (a domain's by its base type), where the host gave it. A
-/// relation that is missing is one whose columns are not known.
+/// relation that is missing is one whose columns are not known. Then the CHECKs of the seventh,
+/// which every row a scan of the relation reads passed ([`crate::implied`]).
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Columns(HashMap<String, Vec<String>>, HashMap<String, Vec<Option<u32>>>);
+pub struct Columns(HashMap<String, Vec<String>>, HashMap<String, Vec<Option<u32>>>, HashMap<String, Vec<String>>);
 
 impl Columns {
     pub fn from_rows(rows: &[Vec<Value>]) -> Columns {
@@ -42,7 +43,18 @@ impl Columns {
             let types: Vec<Option<u32>> = row.get(2)?.as_array()?.iter().map(crate::host::as_u32).collect();
             Some((crate::host::as_str(row.first()?)?.to_string(), types))
         };
-        Columns(rows.iter().filter_map(named).collect(), rows.iter().filter_map(typed).collect())
+        let checked = |row: &Vec<Value>| Some((crate::host::as_str(row.first()?)?.to_string(), crate::host::as_strings(row.get(6)?)?));
+        Columns(rows.iter().filter_map(named).collect(), rows.iter().filter_map(typed).collect(), rows.iter().filter_map(checked).collect())
+    }
+
+    /// Whether a CHECK of a relation may hold a column to a value.
+    pub(crate) fn checked(&self) -> bool {
+        self.2.values().any(|checks| !checks.is_empty())
+    }
+
+    /// The CHECKs of `relation` every row a scan of it reads passed, as the server prints them.
+    pub(crate) fn checks(&self, relation: &str) -> &[String] {
+        self.2.get(relation).map_or(&[], Vec::as_slice)
     }
 
     pub fn insert(&mut self, relation: impl Into<String>, columns: Vec<String>) {
@@ -66,7 +78,7 @@ impl Columns {
 
 impl<R: Into<String>, C: Into<String>> FromIterator<(R, Vec<C>)> for Columns {
     fn from_iter<I: IntoIterator<Item = (R, Vec<C>)>>(iter: I) -> Self {
-        Columns(iter.into_iter().map(|(r, c)| (r.into(), c.into_iter().map(Into::into).collect())).collect(), HashMap::new())
+        Columns(iter.into_iter().map(|(r, c)| (r.into(), c.into_iter().map(Into::into).collect())).collect(), HashMap::new(), HashMap::new())
     }
 }
 
@@ -366,6 +378,16 @@ impl Level {
             }
             _ => None,
         }
+    }
+
+    /// Each table of this FROM, a view or another relation among them but never a WITH query: the
+    /// name no other item goes by, and its [`Columns`] key. None whose columns an alias renames.
+    pub(crate) fn tables<'l>(&'l self, columns: &'l Columns) -> impl Iterator<Item = (&'l str, &'l str)> {
+        self.items.iter().filter_map(|item| {
+            let (name, relation) = (item.name.as_deref()?, item.relation.as_deref()?);
+            let own = item.shown.names.iter().map(Option::as_deref).eq(columns.of(relation)?.iter().map(|c| Some(c.as_str())));
+            (own && self.qualified(&[name]).is_some()).then_some((name, relation))
+        })
     }
 
     /// Whether `qualifier.column` reads a column of the one item of this FROM that goes by

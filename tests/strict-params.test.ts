@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { transform, DRIVERS, PG, MYSQL, pgLive, mysqlLive, driver } from "./helpers.ts";
+import { transform, DRIVERS, MYSQL, pgLive, mysqlLive, postgresDatabase } from "./helpers.ts";
 
 // A parameter nothing in the statement types is error reylo12 in the type check unless the project
 // file says `allow_untyped_params: true`. The content
@@ -94,18 +94,11 @@ test("SQLite: a parameter as a whole sort or group key is error reylo17 at the p
 });
 
 test("Postgres: a JSON cast without a schema is no untyped parameter", { skip: pgLive }, async () => {
-  const postgres = driver("postgres");
-  const admin = postgres(PG!, { max: 1, onnotice: () => {} });
-  const name = `reylo_strict_${process.pid}`;
-  await admin.unsafe(`drop database if exists ${name}`);
-  await admin.unsafe(`create database ${name}`);
-  const url = new URL(PG!);
-  url.pathname = `/${name}`;
+  const { url, drop } = await postgresDatabase("reylo_strict");
   try {
-    await jsonCast(url.href, "select :doc::jsonb ->> 'a' as a, :plain::json as plain\n", "postgres");
+    await jsonCast(url, "select :doc::jsonb ->> 'a' as a, :plain::json as plain\n", "postgres");
   } finally {
-    await admin.unsafe(`drop database if exists ${name} with (force)`);
-    await admin.end();
+    await drop();
   }
 });
 

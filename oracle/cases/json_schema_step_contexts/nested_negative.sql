@@ -1,0 +1,1 @@
+select doc['deep'][-1][-1]['k'] as k, doc #>> '{deep,0,-1,k}' as k_text, jsonb_extract_path_text(doc, 'deep', '-1', '0', 'k') as k_fn, doc -> 'deep' -> -1 -> -1 ->> 'k' as k_arrows, doc -> 'opt' -> 0 as opt, doc['opt'][-1] as opt_last from docs

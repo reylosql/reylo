@@ -42,6 +42,7 @@ stale_tvf.sql: many () -> { x: int? }
 stale_view.sql: many () -> { x: int? }
 subq.sql: many () -> { a: int?, b: int? }
 sum_where.sql: many () -> { s: int }
+tvf_named_as_table.sql: many () -> { id: int, n: int, s: nvarchar(≤200 units, UTF-16, ill-formed), m: int? }
 udf_concat.sql: many () -> { c: int? }
 udf_count.sql: many () -> { c: int? }
 udf_isnull.sql: many () -> { i: int? }

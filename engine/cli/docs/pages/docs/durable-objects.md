@@ -9,7 +9,7 @@ A Durable Object's database is SQLite, so everything on the [SQLite](https://rey
 | Database | Each Durable Object's own, through `ctx.storage.sql` |
 | Bundler | Vite, with Cloudflare's Vite plugin |
 | Tests | Vitest inside workerd, with Cloudflare's Vitest plugin |
-| Example | [cloudflare-workers](https://github.com/reylosql/reylo/tree/main/examples/cloudflare-workers), a Worker with D1 and a Durable Object that runs locally with no Cloudflare account |
+| Example | [cloudflare-workers](https://github.com/reylosql/reylo/tree/release/examples/cloudflare-workers), a Worker with D1 and a Durable Object that runs locally with no Cloudflare account |
 
 ```sql
 create table users (
@@ -64,26 +64,28 @@ About that file:
 
 ## Queries
 
-Pass the object's `ctx.storage.sql`. It's synchronous, so `.runSync()` works on it:
+Pass the object's `ctx.storage`. Calls are synchronous, so there is no promise to await:
 
 `worker.ts`:
 
 ```ts
 import { DurableObject } from "cloudflare:workers";
+import { reylo } from "reylo/durable-objects";
 import createUser from "./create_user.sql";
 import getUser from "./get_user.sql";
 
 export class Board extends DurableObject {
+  db = reylo(this.ctx.storage);
+
   user(id: number) {
-    return getUser.runSync(this.ctx.storage.sql, { id });
+    return this.db.run(getUser, { id });
   }
 
   // both inserts land, or neither
   addPair() {
-    const sql = this.ctx.storage.sql;
-    this.ctx.storage.transactionSync(() => {
-      createUser.runSync(sql, { name: "Ada" });
-      createUser.runSync(sql, { name: "Grace" });
+    this.db.transaction((tx) => {
+      tx.run(createUser, { name: "Ada" });
+      tx.run(createUser, { name: "Grace" });
     });
   }
 }

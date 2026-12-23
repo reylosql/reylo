@@ -1,0 +1,29 @@
+aggregate_no_group.sql: one (m: int32) -> { k: text('open' | 'closed')?, o: json { k: ('open' | 'closed')?, n: int64 } }
+group_by_read.sql: many () -> { k: text('open' | 'closed'), o: json { k: 'open' | 'closed', n: int64 } }
+group_by_read_json.sql: many () -> { k: json 'open' | 'closed', o: json { k: 'open' | 'closed', n: int64 } }
+having_no_group.sql: many (m: int32) -> { k: text('open' | 'closed')?, o: json? }
+hidden_in_where.sql: many (m: int32) -> { k: text('open' | 'closed')?, o: json?, z: bigint | int? }
+hidden_level1.sql: many (m: int32) -> { o: json { k: ('open' | 'closed')?, n: any }? }
+hidden_outer_aggregate.sql: many (m: int32) -> { o: json?, k: text('open' | 'closed')? }
+level0_read_in_level2.sql: many (m: int32) -> { o: json { y: ({ k: 'open' | 'closed' })?, n: int64 } }
+level1_aggregate.sql: many (m: int32) -> { o: json { k: ('open' | 'closed')?, n: int64 } }
+level1_having.sql: many (m: int32) -> { o: json { k: ('open' | 'closed')? }? }
+level1_having_level2.sql: many (m: int32) -> { o: json { y: ({ k: ('open' | 'closed')? })? }? }
+level1_window_aggregate.sql: many (m: int32) -> { o: json { y: ({ k: ('open' | 'closed')? })?, r: uint64 }? }
+level2_control_plain.sql: many (m: int32) -> { o: json { y: ({ i: int32?, d: ({ kind: 'open' | 'closed', n: integer, sub: { plan: 'pro' | 'free', *: any }, nul: string?, arr?: any[], *: any })?, t: int32? })?, n: int64 } }
+level2_member_only.sql: many (m: int32) -> { o: json { y: ({ k: ('open' | 'closed')?, u: ('open' | 'closed')? })?, n: int64 } }
+level2_outer_aggregate.sql: many (m: int32) -> { o: json { y: ({ k: ('open' | 'closed')? })?, n: int64 } }
+level2_rollup.sql: many () -> { o: json { y: ({ k: ('open' | 'closed')? })?, n: int64? }? }
+level2_value.sql: many (m: int32) -> { o: json { y: any, z: any, n: int64 } }
+level3_hidden.sql: many (m: int32) -> { o: json { y: ({ k: ('open' | 'closed')?, c: any })? }? }
+loose_group_member.sql: many () -> { k: text('open' | 'closed'), o: json { k: 'open' | 'closed', p: 'pro' | 'free' }, a: json ['open' | 'closed', int64] }
+outer_row_over_no_rows.sql: one (m: int32) -> { o: json?, k: text?, n: bigint }
+rollup_by_read.sql: many () -> { k: text('open' | 'closed')?, o: json { k: ('open' | 'closed')?, n: int64? } }
+rollup_by_read_json.sql: many () -> { k: json 'open' | 'closed'?, o: json { k: ('open' | 'closed')?, n: int64? } }
+rollup_id_subquery.sql: many () -> { o: json { k: ('open' | 'closed')? }? }
+rollup_member_keys.sql: many () -> { o: json { s: ({ plan: 'pro' | 'free', *: any })?, n: integer?, k: ('open' | 'closed')?, u: ('open' | 'closed')? }?, a: json [({ plan: 'pro' | 'free', *: any })?, integer?, string?]?, n: json integer?, u: text('open' | 'closed')? }
+rollup_subquery.sql: many () -> { o: json { k: ('open' | 'closed')?, n: int64? }? }
+rollup_team.sql: many () -> { o: json { k: any }?, k: text('open' | 'closed')?, p: json { p: ('pro' | 'free')? }? }
+top_level2_aggregate.sql: one (m: int32) -> { o: json? }
+top_rollup_subquery.sql: many () -> { o: json { y: ({ k: ('open' | 'closed')? })?, n: int64? } }
+window_over_aggregate.sql: one (m: int32) -> { k: text('open' | 'closed')?, o: json?, s: decimal }

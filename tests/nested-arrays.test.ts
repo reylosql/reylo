@@ -1,10 +1,16 @@
 // `allow_nested_arrays: true` in the project file: a Postgres array column typed at any depth.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { sqlModule } from "../src/loader.ts";
 import { moduleTypes } from "../src/module-types.ts";
 import { reyloImport } from "../src/query-module.ts";
 import { playResult } from "../src/play-result.ts";
 import type { Analysis } from "../src/engine.ts";
+import { closeSessions, DRIVERS, MODULE, pgLive, plain, postgresDatabase } from "./helpers.ts";
+import { imported, on } from "./run.ts";
 
 const analysis = {
   params: [],
@@ -125,4 +131,30 @@ test("a list of IDs marks each element with its key, at any depth, optional or n
   assert.equal(moduleTypes("", ids, "postgres", undefined).params, `{ ids: ${author}[]; wide?: ${wide}[] | null; id: ${wide} }`);
   assert.equal(moduleTypes("", ids, "postgres", undefined, { allowNestedArrays: true }).params, `{ ids: NestedArray<${author}>; wide?: NestedArray<${wide}> | null; id: ${wide} }`);
   assert.equal(moduleTypes("", ids, "postgres", undefined, { brandIds: false }).params, "{ ids: number[]; wide?: (number | bigint | string)[] | null; id: number | bigint | string }");
+});
+
+test("Postgres: `.run()` returns the levels a statement writes under a cast to an array type, and a domain over an array as one element", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_cast_depth", "create domain int_list as int[]; create table lists (y int_list not null); insert into lists values ('{2}')");
+  const root = mkdtempSync(join(tmpdir(), "reylo-cast-depth-"));
+  try {
+    writeFileSync(join(root, "package.json"), "{}");
+    writeFileSync(join(root, ".env"), `DATABASE_URL=${own.url}\n`);
+    mkdirSync(join(root, "node_modules"));
+    symlinkSync(join(DRIVERS, "postgres"), join(root, "node_modules", "postgres"));
+    const run = async (name: string, sql: string, params?: object) => {
+      const file = join(root, `${name}.sql`);
+      writeFileSync(file, sql);
+      const out = join(root, `${name}.mjs`);
+      writeFileSync(out, (await sqlModule(file, sql)).code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
+      return plain(await on(own.sql).run(await imported(out), params));
+    };
+    assert.deepEqual(await run("rows", "select array[array['a'], array['b']]::text[] as x from lists"), [{ x: [["a"], ["b"]] }]);
+    assert.deepEqual(await run("written", "select array[(:pair)::text[]]::text[] as x from lists", { pair: ["a", "b"] }), [{ x: [["a", "b"]] }]);
+    assert.deepEqual(await run("domain", "select array[y]::text[] as x from lists"), [{ x: ["{2}"] }]);
+    assert.deepEqual(await run("domain_rows", "select array[array[y], array[y]]::text[] as x from lists"), [{ x: [["{2}"], ["{2}"]] }]);
+    assert.deepEqual(await run("document", "select jsonb_build_object('rows', array[array[y], array[y]]::text[], 'item', array[y]::text[]) as x from lists"), [{ x: { rows: [["{2}"], ["{2}"]], item: ["{2}"] } }]);
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
 });

@@ -1,0 +1,1 @@
+select json_object('id': m.id, 'raw': '{"a": null}' format json, 'n': 'null' format json absent on null) as kept, json_object('id': m.id, 'n': 'null' format json absent on null returning jsonb) as dropped from member m
