@@ -31,4 +31,4 @@ insert into handles values (1, 'x', 'y', null), (2, 'X', 'z', null), (3, 'x', 'Y
 insert into grants values (1, 1, 'read', null), (1, 1, 'write', 1), (1, 1, 'admin', 2);
 insert into badges values (1, 1, 'a'), (2, 1, null), (3, 1, null);
 insert into plans values (1, 'top', 1, 5), (2, 'TOP', 0, 6), (3, 'low', 0, 5), (4, 'Top', null, 7), (5, 'low', 2, 6);
-insert into levels values (1, 1, 'k', 3, 0), (2, 1, 'k', 1, 1), (3, 1, 'n', 0, 1), (4, 2, 'j', 5, 1), (5, 3, 'gone', 3, 1), (6, 3, 'gone', 3, 1);
+insert into levels values (1, 1, 'k', 3, 0), (2, 1, 'k', 1, 1), (3, 1, 'n', 0, 1), (4, 2, 'j', 5, 1), (5, 3, 'gone', 3, null), (6, 4, 'gone', 3, null);
