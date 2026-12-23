@@ -9,7 +9,8 @@ import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
 import { defineQuery } from "../src/index.ts";
 import { nativeBinary } from "../src/native.ts";
-import { declarations, DRIVERS, handWritten, pgLive, mysqlLive, INDEX, MODULE, plain, postgresDatabase, closeSessions, mysqlDatabase, ROOT } from "./helpers.ts";
+import { declarations, DRIVERS, handWritten, pgLive, mysqlLive, MODULE, plain, postgresDatabase, closeSessions, mysqlDatabase, ROOT } from "./helpers.ts";
+import { on, type AnyQuery } from "./run.ts";
 
 // A query's `sql` is the statement as Reylo sends it to the database, the engine's compiled text,
 // and `raw` the file as written. Both are the module's exports too,
@@ -34,7 +35,7 @@ async function built(root: string, name: string, raw: string) {
   const { code } = await sqlModule(file, raw);
   const out = join(root, `${name}.mjs`);
   writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-  return (await import(pathToFileURL(out).href)) as { default: { sql: string; raw: string; "~standard": { query: { text: string; ordered?: true } }; run(client: unknown, params?: unknown): Promise<unknown> }; sql: string; raw: string };
+  return (await import(pathToFileURL(out).href)) as { default: AnyQuery; sql: string; raw: string };
 }
 
 /** The declaration's lines that carry the two texts, their doc comments left out. */
@@ -75,23 +76,23 @@ test("SQLite: `sql` is the compiled statement and `raw` the file, at run time an
     assert.equal(getUser.default.raw, GET_USER);
     assert.equal(getUser.sql, getUser.default.sql);
     assert.equal(getUser.raw, GET_USER);
-    assert.deepEqual({ ...((await getUser.default.run(db, { id: 1 })) as object) }, { id: 1, name: "Ada", email: "ada@example.com" });
+    assert.deepEqual({ ...((await on(db).run(getUser.default, { id: 1 })) as object) }, { id: 1, name: "Ada", email: "ada@example.com" });
     const json = await built(root, "doc", doc);
     assert.equal(json.default.sql, "select json_extract(json(?), '$.a') as a, ? as tags");
     assert.equal(json.default.raw, doc);
-    assert.deepEqual({ ...((await json.default.run(db, { doc: { a: 5 }, tags: ["x"] })) as object) }, { a: 5, tags: '["x"]' });
+    assert.deepEqual({ ...((await on(db).run(json.default, { doc: { a: 5 }, tags: ["x"] })) as object) }, { a: 5, tags: '["x"]' });
     // A block comment left open runs to the end of the text, which SQLite reads so only when
     // something follows its `/*`: `sql` keeps one character of what the file has after it.
     const open = "select 1 as n /*\n\n";
     const opened = await built(root, "open", open);
     assert.equal(opened.default.sql, "select 1 as n /*\n");
-    assert.deepEqual({ ...((await opened.default.run(db, {})) as object) }, { n: 1 });
+    assert.deepEqual({ ...((await on(db).run(opened.default, {})) as object) }, { n: 1 });
     // A no-break space a statement ends with is part of its last name, so `sql` keeps it, and the
     // row's key is the one the type declares.
     const spaced = "select 1 as x\u00a0\n";
     const named = await built(root, "spaced", spaced);
     assert.equal(named.default.sql, "select 1 as x\u00a0");
-    assert.deepEqual({ ...((await named.default.run(db, {})) as object) }, { "x\u00a0": 1 });
+    assert.deepEqual({ ...((await on(db).run(named.default, {})) as object) }, { "x\u00a0": 1 });
     await closeSessions();
     const declared = await declarations(root, { "get_user.sql": GET_USER, "doc.sql": doc, "open.sql": open, "spaced.sql": spaced });
     assert.equal(texts(declared["open.sql"]!)[0], `export declare const sql: "select 1 as n /*\\n";`);
@@ -348,9 +349,11 @@ const wrong: Params = { id: post.id };`,
       "main.ts": `import author from "./author.sql";
 import post from "./post.sql";
 import add from "./add.sql";
-declare const db: Parameters<typeof post.run>[0];
-const a = await author.run(db, { id: 1 });
-const p = await post.run(db, { id: Number("1") });
+import { reylo } from "reylo/pg";
+declare const client: Parameters<typeof reylo>[0];
+const db = reylo(client);
+const a = await db.run(author, { id: 1 });
+const p = await db.run(post, { id: Number("1") });
 if (a && p) {
   add.bindParams({ post: p.id, author: a.id });
   // @ts-expect-error the two rows' ID types disagree even outside a query call
@@ -358,7 +361,7 @@ if (a && p) {
   const widened: number = p.id;
   const accepted: typeof a.id = widened;
   // @ts-expect-error an author is not a post
-  await post.run(db, { id: a.id });
+  await db.run(post, { id: a.id });
   // @ts-expect-error the two inputs are swapped
   add.bindParams({ post: a.id, author: p.id });
   author.bindParams({ id: accepted });
@@ -441,11 +444,11 @@ test("Postgres: `sql` numbers the parameters and keeps a typed JSON parameter's 
     assert.equal(getUser.sql, getUser.default.sql);
     assert.equal(getUser.default.raw, GET_USER);
     assert.equal(getUser.raw, GET_USER);
-    assert.deepEqual({ ...((await getUser.default.run(sql, { id: 1 })) as object) }, { id: 1, name: "Ada", email: "ada@example.com" });
+    assert.deepEqual({ ...((await on(sql).run(getUser.default, { id: 1 })) as object) }, { id: 1, name: "Ada", email: "ada@example.com" });
     const json = await built(root, "names", names);
     assert.equal(json.default.sql, "select $1::jsonb as names");
     assert.equal(json.default.raw, names);
-    assert.deepEqual({ ...((await json.default.run(sql, { names: ["a", "b"] })) as object) }, { names: ["a", "b"] });
+    assert.deepEqual({ ...((await on(sql).run(json.default, { names: ["a", "b"] })) as object) }, { names: ["a", "b"] });
     await closeSessions();
     const declared = await declarations(root, { "get_user.sql": GET_USER, "names.sql": names });
     assert.deepEqual(texts(declared["get_user.sql"]!), [
@@ -483,14 +486,14 @@ test("Postgres: Slonik runs a built statement split at the engine's places of it
     // An escaped quote inside an `E''` string, and `$1` and `:name` inside a dollar quote, are text: the real parameter after each binds.
     const escaped = await built(root, "escaped", "select E'it\\'s :not $1' as s, :id::int as id\n");
     assert.equal(escaped.default.sql, "select E'it\\'s :not $1' as s, $1::int as id");
-    assert.deepEqual({ ...((await escaped.default.run(slonik, { id: 7 })) as object) }, { s: "it's :not $1", id: 7 });
+    assert.deepEqual({ ...((await on(slonik).run(escaped.default, { id: 7 })) as object) }, { s: "it's :not $1", id: 7 });
     const quoted = await built(root, "quoted", "select $$costs $1 or :name$$ as note, :name::text as name\n");
     assert.equal(quoted.default.sql, "select $$costs $1 or :name$$ as note, $1::text as name");
-    assert.deepEqual({ ...((await quoted.default.run(slonik, { name: "ada" })) as object) }, { note: "costs $1 or :name", name: "ada" });
+    assert.deepEqual({ ...((await on(slonik).run(quoted.default, { name: "ada" })) as object) }, { note: "costs $1 or :name", name: "ada" });
     // A structured parameter's placeholder is inside its expansion, past the default copied for a key a row leaves out.
     const insert = await built(root, "insert", "insert into accounts :a::rows(name text not null, role? text not null)\n");
-    await insert.default.run(slonik, { a: [{ name: "it's" }, { name: "$1" }] });
-    await insert.default.run(slonik, { a: [{ name: "x", role: "admin" }] });
+    await on(slonik).run(insert.default, { a: [{ name: "it's" }, { name: "$1" }] });
+    await on(slonik).run(insert.default, { a: [{ name: "x", role: "admin" }] });
     assert.deepEqual(plain(await own.sql`select name, role from accounts order by id`), [{ name: "it's", role: "user" }, { name: "$1", role: "user" }, { name: "x", role: "admin" }]);
   } finally {
     await slonik.end();
@@ -634,11 +637,11 @@ test("MySQL: `sql` has `?` placeholders and writes a typed JSON parameter's cast
     assert.equal(getUser.sql, getUser.default.sql);
     assert.equal(getUser.default.raw, GET_USER);
     assert.equal(getUser.raw, GET_USER);
-    assert.deepEqual({ ...((await getUser.default.run(db, { id: 1 })) as object) }, { id: 1, name: "Ada", email: "ada@example.com" });
+    assert.deepEqual({ ...((await on(db).run(getUser.default, { id: 1 })) as object) }, { id: 1, name: "Ada", email: "ada@example.com" });
     const json = await built(root, "names", names);
     assert.equal(json.default.sql, "select cast(? as json) as names");
     assert.equal(json.default.raw, names);
-    assert.deepEqual({ ...((await json.default.run(db, { names: ["a", "b"] })) as object) }, { names: ["a", "b"] });
+    assert.deepEqual({ ...((await on(db).run(json.default, { names: ["a", "b"] })) as object) }, { names: ["a", "b"] });
     await closeSessions();
     const declared = await declarations(root, { "get_user.sql": GET_USER, "names.sql": names });
     assert.deepEqual(texts(declared["get_user.sql"]!), [
@@ -666,7 +669,7 @@ test("the comment naming the file is sent and left out of sql, sqlcommenter: fal
     const plain = await built(root, "get_user", GET_USER);
     assert.equal(plain.sql, "select id, name, email from users where id = ?");
     assert.equal(plain.default["~standard"].query.text, "select id, name, email from users where id = ?");
-    assert.deepEqual({ ...((await plain.default.run(db, { id: 1 })) as object) }, { id: 1, name: "Ada", email: "ada@example.com" });
+    assert.deepEqual({ ...((await on(db).run(plain.default, { id: 1 })) as object) }, { id: 1, name: "Ada", email: "ada@example.com" });
     const declared = await declarations(root, { "get_user.sql": GET_USER });
     assert.ok(texts(declared["get_user.sql"]!).includes(`export declare const sql: "select id, name, email from users where id = ?";`), declared["get_user.sql"]!);
     // The same process, after the project file turns it back on: the session it builds with is a
@@ -675,7 +678,7 @@ test("the comment naming the file is sent and left out of sql, sqlcommenter: fal
     const tagged = await built(root, "get_user_again", GET_USER);
     assert.equal(tagged.sql, "select id, name, email from users where id = ?");
     assert.equal(tagged.default["~standard"].query.text, "/*file='get_user_again.sql'*/ select id, name, email from users where id = ?");
-    assert.deepEqual({ ...((await tagged.default.run(db, { id: 1 })) as object) }, { id: 1, name: "Ada", email: "ada@example.com" });
+    assert.deepEqual({ ...((await on(db).run(tagged.default, { id: 1 })) as object) }, { id: 1, name: "Ada", email: "ada@example.com" });
   } finally {
     db.close();
     await closeSessions();
@@ -725,53 +728,51 @@ test("SQLite: a query nothing typed reports its own error alone, not one at each
     "main.ts": [
       `import getUser, { type Row } from "./get_user.sql";`,
       `import listUsers from "./list_users.sql";`,
-      `declare const db: never;`,
-      `export const one: string = getUser.runSync(db, { id: 1 }).name;`,
-      `export const tried = (await getUser.try(db, { id: 1 })).value?.name;`,
+      `declare const db: import("reylo/node-sqlite").Reylo;`,
+      `export const one: string = db.run(getUser, { id: 1 }).name;`,
+      `export const tried = db.try(getUser, { id: 1 }).value?.name;`,
       `declare const row: Row;`,
       `export const read = row.email;`,
       `export const count: "many" | "one" | "maybeOne" | "none" = getUser.cardinality;`,
-      `export const bad: number = listUsers.runSync(db)[0]!.name;`,
-      `export const absent = listUsers.runSync(db)[0]!.nope;`,
+      `export const bad: number = db.run(listUsers)[0]!.name;`,
+      `export const absent = db.run(listUsers)[0]!.nope;`,
       ``,
     ].join("\n"),
   };
   const { tsc } = tscProject("create table users (id integer primary key, name text not null)", files);
   assert.deepEqual(tsc(), [
     "get_user.sql(1,12): error reylo6: no such column: nmae",
-    "main.ts(10,49): error TS2339: Property 'nope' does not exist on type '{ id: number; name: string; }'.",
+    "main.ts(10,45): error TS2339: Property 'nope' does not exist on type '{ id: number; name: string; }'.",
     "main.ts(9,14): error TS2322: Type 'string' is not assignable to type 'number'.",
   ]);
 });
 
 test("SQLite: a query that takes no parameters takes them left out, {} or undefined, and refuses a key or a value that is no object", () => {
   const taken = [
-    `await listUsers.run(db);`,
-    `await listUsers.run(db, {});`,
-    `await listUsers.run(db, undefined, {});`,
-    `listUsers.runSync(db, {});`,
-    `await listUsers.try(db);`,
-    `listUsers.trySync(db, undefined);`,
-    `await listUsers.bindClient(db)();`,
+    `await db.run(listUsers);`,
+    `await db.run(listUsers, {});`,
+    `await db.run(listUsers, undefined, {});`,
+    `sync.run(listUsers, {});`,
+    `await db.try(listUsers);`,
+    `sync.try(listUsers, undefined);`,
     `listUsers.bindParams({});`,
-    `await getUser.run(db, { id: 1 });`,
-    `export const exec = <P, R, C extends import("reylo").Cardinality>(q: import("reylo").Query<P, R, C, "sqlite">, p: P) => q.run(db, p);`,
+    `await db.run(getUser, { id: 1 });`,
+    `export const exec = <P, R, C extends import("reylo").Cardinality>(q: import("reylo").Query<P, R, C, "sqlite">, p: P) => db.run(q, ...([p] as import("reylo").ParamsArg<P>));`,
     `await exec(listUsers, {});`,
   ];
   const refused = [
-    `await listUsers.run(db, { id: 1 });`,
-    `await listUsers.run(db, 1);`,
-    `listUsers.runSync(db, "x");`,
-    `await listUsers.try(db, { id: 1 }, {});`,
-    `listUsers.trySync(db, { id: 1 });`,
-    `await listUsers.bindClient(db)({ id: 1 });`,
+    `await db.run(listUsers, { id: 1 });`,
+    `await db.run(listUsers, 1);`,
+    `sync.run(listUsers, "x");`,
+    `await db.try(listUsers, { id: 1 }, {});`,
+    `sync.try(listUsers, { id: 1 });`,
     `listUsers.bindParams({ id: 1 });`,
     `await exec(listUsers, { id: 1 });`,
   ];
   const files = {
     "list_users.sql": "select id, name from users order by id\n",
     "get_user.sql": "select id, name from users where id = :id\n",
-    "main.ts": [`import listUsers from "./list_users.sql";`, `import getUser from "./get_user.sql";`, `declare const db: never;`, ...taken, ...refused, ``].join("\n"),
+    "main.ts": [`import listUsers from "./list_users.sql";`, `import getUser from "./get_user.sql";`, `declare const db: import("reylo/libsql").Reylo, sync: import("reylo/node-sqlite").Reylo;`, ...taken, ...refused, ``].join("\n"),
   };
   const { tsc } = tscProject("create table users (id integer primary key, name text not null)", files);
   const lines = tsc().map((line) => Number(/^main\.ts\((\d+),/.exec(line)?.[1]));

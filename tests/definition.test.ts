@@ -140,7 +140,7 @@ for (const [dialect, setup] of Object.entries(tables)) {
     const object = dialect === "postgres" ? "json_build_object" : "json_object";
     const statement = `select :n::int as num, p.title as heading, count(*) as total, p.body, ${object}('id', min(p.id)) as first\nfrom posts p\ngroup by p.title, p.body\norder by total desc\n`;
     writeFileSync(join(root, "queries", "headings.sql"), statement);
-    const reads = `import headings from "@/queries/headings.sql";\nexport const lines = async (db: any) => (await headings.run(db, { n: 1 })).map((r) => \`\${r.heading}: \${r.total} \${r.body} \${r.first?.id}\`);\nimport type { Row as Heading } from "@/queries/headings.sql";\nexport const format = (r: Heading) => r.heading;\n`;
+    const reads = `import headings from "@/queries/headings.sql";\nimport type { Reylo } from "reylo/${{ postgres: "pg", mysql: "mysql2", sqlite: "libsql" }[dialect]}";\nexport const lines = async (db: Reylo) => (await db.run(headings, { n: 1 })).map((r) => \`\${r.heading}: \${r.total} \${r.body} \${r.first?.id}\`);\nimport type { Row as Heading } from "@/queries/headings.sql";\nexport const format = (r: Heading) => r.heading;\n`;
     writeFileSync(join(root, "reads.ts"), reads);
     const tsconfig = JSON.parse(readFileSync(join(root, "tsconfig.json"), "utf8"));
     writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ ...tsconfig, include: ["reads.ts"] }));

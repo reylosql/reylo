@@ -1,5 +1,6 @@
-// porsager/postgres against the shared local Postgres: sql, sql.begin, tx.savepoint, sql.reserve.
-import { args, notRun, requireFrom, runJob } from "../lib/harness.ts";
+// porsager/postgres against the shared local Postgres: sql, sql.begin, tx.savepoint, sql.reserve, through
+// reylo/postgres; and db.stream() on a client of one connection.
+import { args, notRun, oneConnection, requireFrom, runJob } from "../lib/harness.ts";
 import { taggedShapes } from "../lib/tagged.ts";
 
 const a = args();
@@ -21,8 +22,15 @@ await runJob(meta, async () => {
   return {
     ...meta,
     dialect: "postgres",
+    adapter: "postgres",
     count: async (tag) => Number((await sql.unsafe("select count(*)::int as n from driver_matrix.scratch where tag = $1", [tag]))[0].n),
-    shapes: taggedShapes(sql, { reserve: true }),
+    shapes: [
+      ...taggedShapes(sql, { reserve: true }),
+      oneConnection(() => {
+        const one = postgres(url, { max: 1, onnotice: () => {} });
+        return { client: one, close: () => one.end({ timeout: 2 }) };
+      }),
+    ],
     close: () => sql.end({ timeout: 2 }),
   };
 });

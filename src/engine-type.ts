@@ -1,7 +1,7 @@
 // The engine's types: the type descriptor format (spec/index.ts), which the engine answers
 // every parameter and column with. Apart from the engine's host so that the run time and the
-// modules a build writes can name it without Node's types: `src/execute.ts` reads a parameter's
-// type from a module's `inputs`.
+// modules a build writes can name it without Node's types: a structured or a cast parameter is
+// checked against its type (`src/rows.ts`).
 import type { EnumType, Field, LiteralType, StructType, Type } from "../spec/index.ts";
 
 export type { Alternative, ArrayType, EnumType, Field, IntersectionType, JsonType, LiteralType, Slot, StructType, TableType, TaggedUnionType, TupleType, Type, UnionType } from "../spec/index.ts";
@@ -171,7 +171,7 @@ export function holdsWholeArrays(t: Type): boolean {
  * The type with each Postgres array marked to nest. An array of JSON never nests, and a
  * parameter's array of whole arrays keeps one level outside them: the value alone can't tell
  * that level's dimensions from its elements', so `.run()` holds an array of JSON to one
- * (src/values.ts) and a parameter writes each element whole (src/execute.ts).
+ * (src/values.ts) and a parameter writes each element whole (src/postgres-rare.ts).
  */
 function markNesting(t: Type, parameter = false): Type {
   switch (t.kind) {

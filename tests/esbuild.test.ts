@@ -1,4 +1,4 @@
-import { after, before, test } from "node:test";
+import { after, before, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -29,13 +29,13 @@ test("a build rejects SQL modules resolved from different input versions", async
   const build = {};
   try {
     writeFileSync(env, "DATABASE_URL=file:./email.db\n");
-    const first = await bundledModule(join(root, "a.sql"), "select * from users", root, build);
+    const first = await bundledModule(join(root, "a.sql"), "select * from users", build);
     if ("error" in first) throw first.error;
     writeFileSync(env, "DATABASE_URL=file:./phone.db\n");
-    const second = await bundledModule(join(root, "b.sql"), "select * from users", root, build);
+    const second = await bundledModule(join(root, "b.sql"), "select * from users", build);
     assert.ok("error" in second);
     assert.match(second.error.message, /inputs changed during the build/);
-    const next = await bundledModule(join(root, "b.sql"), "select * from users", root, {});
+    const next = await bundledModule(join(root, "b.sql"), "select * from users", {});
     if ("error" in next) throw next.error;
     assert.match(next.code, /phone/);
   } finally {
@@ -57,10 +57,10 @@ test("SQL modules in a build share its process environment", async () => {
   try {
     process.env.DATABASE_URL = "file:./email.db";
     const compilation = {};
-    const first = await bundledModule(join(root, "a.sql"), "select * from users", root, compilation);
+    const first = await bundledModule(join(root, "a.sql"), "select * from users", compilation);
     process.env.DATABASE_URL = "file:./phone.db";
-    const second = await bundledModule(join(root, "b.sql"), "select * from users", root, compilation);
-    const next = await bundledModule(join(root, "b.sql"), "select * from users", root, {});
+    const second = await bundledModule(join(root, "b.sql"), "select * from users", compilation);
+    const next = await bundledModule(join(root, "b.sql"), "select * from users", {});
     for (const result of [first, second, next]) if ("error" in result) throw result.error;
     if ("code" in first && "code" in second && "code" in next) {
       assert.match(first.code, /email/);
@@ -240,123 +240,111 @@ test("esbuild retries signal creation on a later build", async (t) => {
   }
 });
 
-test("esbuild can create its output directory in a recursive workspace", async () => {
-  const root = mkdtempSync(join(tmpdir(), "reylo-esbuild-workspace-"));
-  const app = join(root, "packages", "app");
-  mkdirSync(app, { recursive: true });
-  writeFileSync(join(root, "package.json"), JSON.stringify({ workspaces: ["packages/**"] }));
-  writeFileSync(join(app, "package.json"), "{}\n");
-  writeFileSync(join(app, ".reylo.yaml"), "direct_url: file:./app.db\n");
-  writeFileSync(join(app, "q.sql"), "select * from users");
-  const db = new DatabaseSync(join(app, "app.db"));
-  db.exec("create table users (id integer primary key)");
-  db.close();
-  try {
-    await build({ absWorkingDir: app, entryPoints: ["q.sql"], bundle: true, packages: "external", platform: "node", outfile: "dist/out.js", logLevel: "silent", plugins: [reylo()] });
-    assert.match(readFileSync(join(app, "dist", "out.js"), "utf8"), /users/);
-  } finally {
-    await releaseConnections();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("esbuild can create a custom output directory without changing workspace membership", async (t) => {
-  for (const recursive of [false, true]) await t.test(recursive ? "recursive" : "pattern", async () => {
-    const root = mkdtempSync(join(tmpdir(), "reylo-esbuild-output-"));
-    const app = join(root, "packages", "app-web");
-    mkdirSync(app, { recursive: true });
-    writeFileSync(join(root, "package.json"), JSON.stringify({ workspaces: [recursive ? "packages/**" : "packages/app-*"] }));
-    writeFileSync(join(app, "package.json"), "{}\n");
-    writeFileSync(join(app, ".reylo.yaml"), "direct_url: file:./app.db\n");
-    writeFileSync(join(app, "q.sql"), "select * from users");
-    const db = new DatabaseSync(join(app, "app.db"));
-    db.exec("create table users (id integer primary key)");
-    db.close();
-    const out = recursive ? join(app, "artifacts") : join(root, "packages", "artifacts");
-    try {
-      await build({ absWorkingDir: app, entryPoints: ["q.sql"], bundle: true, packages: "external", platform: "node", outdir: out, logLevel: "silent", plugins: [reylo()] });
-      assert.match(readFileSync(join(out, "q.js"), "utf8"), /users/);
-    } finally {
-      await releaseConnections();
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-});
-
-test("esbuild rejects an environment change during the final workspace scan", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "reylo-esbuild-recheck-"));
-  const app = join(root, "packages", "app"), out = join(app, "artifacts");
-  mkdirSync(app, { recursive: true });
-  writeFileSync(join(root, "package.json"), JSON.stringify({ workspaces: ["packages/**"] }));
-  writeFileSync(join(app, "package.json"), "{}\n");
-  writeFileSync(join(app, ".reylo.yaml"), "{}\n");
-  writeFileSync(join(app, ".env"), "DATABASE_URL=file:./email.db\n");
-  writeFileSync(join(app, "q.sql"), "select * from users");
-  for (const column of ["email", "phone"]) {
-    const db = new DatabaseSync(join(app, column + ".db"));
-    db.exec(`create table users (${column} text not null)`);
-    db.close();
-  }
-  const read = fs.readdirSync;
-  let changed = false;
-  const mock = t.mock.method(fs, "readdirSync", ((...args: Parameters<typeof fs.readdirSync>) => {
-    if (!changed && String(args[0]) === app && existsSync(out)) {
-      changed = true;
-      writeFileSync(join(app, ".env"), "DATABASE_URL=file:./phone.db\n\n");
-    }
-    return read(...args);
-  }) as typeof fs.readdirSync).mock;
-  syncBuiltinESMExports();
-  try {
-    await assert.rejects(build({ absWorkingDir: app, entryPoints: ["q.sql"], bundle: true, packages: "external", platform: "node", outdir: out, logLevel: "silent", plugins: [reylo()] }), /inputs changed during the build/);
-    assert.ok(changed);
-  } finally {
-    mock.restore();
-    syncBuiltinESMExports();
-    await releaseConnections();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("an unbounded SQL load retries an environment change during workspace validation", async (t) => {
+test("an unbounded SQL load retries an environment change after its emission", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "reylo-load-recheck-"));
-  const app = join(root, "packages", "app");
-  mkdirSync(app, { recursive: true });
-  writeFileSync(join(root, "package.json"), JSON.stringify({ workspaces: ["packages/**"] }));
-  writeFileSync(join(app, "package.json"), "{}\n");
-  writeFileSync(join(app, ".reylo.yaml"), "{}\n");
-  writeFileSync(join(app, ".env"), "DATABASE_URL=file:./email.db\n");
+  writeFileSync(join(root, "package.json"), "{}\n");
+  writeFileSync(join(root, ".reylo.yaml"), "{}\n");
+  writeFileSync(join(root, ".env"), "DATABASE_URL=file:./email.db\n");
   for (const column of ["email", "phone"]) {
-    const db = new DatabaseSync(join(app, column + ".db"));
+    const db = new DatabaseSync(join(root, column + ".db"));
     db.exec(`create table users (${column} text not null)`);
     db.close();
   }
-  const read = fs.readdirSync, emit = Session.prototype.emit;
-  let emitted = false, changed = false;
+  const emit = Session.prototype.emit;
+  let changed = false;
   const emitMock = t.mock.method(Session.prototype, "emit", async function (this: Session, input: object, computeMarks = false) {
     const result = await emit.call(this, input, computeMarks);
-    emitted = true;
+    if (!changed) {
+      changed = true;
+      writeFileSync(join(root, ".env"), "DATABASE_URL=file:./phone.db\n\n");
+    }
     return result;
   }).mock;
-  const readMock = t.mock.method(fs, "readdirSync", ((...args: Parameters<typeof fs.readdirSync>) => {
-    if (emitted && !changed && String(args[0]) === app) {
-      changed = true;
-      writeFileSync(join(app, ".env"), "DATABASE_URL=file:./phone.db\n\n");
-    }
-    return read(...args);
-  }) as typeof fs.readdirSync).mock;
-  syncBuiltinESMExports();
   try {
-    const result = await bundledModule(join(app, "q.sql"), "select * from users", app);
+    const result = await bundledModule(join(root, "q.sql"), "select * from users");
     if ("error" in result) throw result.error;
     assert.ok(changed);
     assert.match(result.code, /phone/);
     assert.doesNotMatch(result.code, /email/);
   } finally {
     emitMock.restore();
-    readMock.restore();
-    syncBuiltinESMExports();
     await releaseConnections();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** A project at `root` whose `shared` directory no package claims, and sessions that analyze nothing and run `during` once. */
+function unclaimed(t: TestContext, stage: "analysis" | "emission", during: (shared: string) => void) {
+  const root = mkdtempSync(join(tmpdir(), "reylo-selector-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".reylo.yaml"), "{}\n");
+  const shared = join(root, "shared");
+  mkdirSync(shared);
+  let ran = false;
+  const at = (now: typeof stage) => {
+    if (now !== stage || ran) return;
+    ran = true;
+    during(shared);
+  };
+  const sessions = t.mock.method(Session, "for", async () => ({
+    project: { watched: [], dialect: "postgres" },
+    analyze: async () => { at("analysis"); return { ok: true, entry: "entry", analysis: { diagnostics: [], params: [], columns: [] } }; },
+    lex: () => ({ params: [] }),
+    emit: async () => { at("emission"); return { libraries: [], code: "code" }; },
+  })).mock;
+  return { shared, sessions };
+}
+
+test("a project manifest created during analysis or emission refreshes the session", async (t) => {
+  for (const name of ["package.json", "go.mod", "Cargo.toml"]) for (const stage of ["analysis", "emission"] as const) await t.test(`${name} during ${stage}`, async (t) => {
+    const { shared, sessions } = unclaimed(t, stage, (dir) => writeFileSync(join(dir, name), name === "package.json" ? "{}" : ""));
+    mkdirSync(join(shared, "reylo/migrations"), { recursive: true });
+    writeFileSync(join(shared, ".env"), "DATABASE_URL=postgres://h/other\n");
+    const result = await bundledModule(join(shared, "query.sql"), "select 1");
+    if ("error" in result) throw result.error;
+    assert.equal(sessions.callCount(), 2);
+    assert.ok(result.watched.includes(join(shared, name)));
+  });
+});
+
+test("an ownership marker created during analysis or emission refreshes the session", async (t) => {
+  for (const name of [".reylo.yaml", "reylo/migrations"]) for (const stage of ["analysis", "emission"] as const) await t.test(`${name} during ${stage}`, async (t) => {
+    const { shared, sessions } = unclaimed(t, stage, (dir) => name.endsWith("migrations") ? mkdirSync(join(dir, name), { recursive: true }) : writeFileSync(join(dir, name), "{}\n"));
+    writeFileSync(join(shared, "go.mod"), "module example.com/shared\n");
+    const result = await bundledModule(join(shared, "query.sql"), "select 1");
+    if ("error" in result) throw result.error;
+    assert.equal(sessions.callCount(), 2);
+  });
+});
+
+test("a selector changing on both attempts is refused instead of emitting stale code", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "reylo-selector-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".reylo.yaml"), "{}\n");
+  const shared = join(root, "shared");
+  mkdirSync(shared);
+  const manifest = join(shared, "go.mod");
+  const rootEnv = join(root, ".env");
+  writeFileSync(rootEnv, "DATABASE_URL=postgres://h/root\n");
+  let attempt = 0;
+  t.mock.method(Session, "for", async () => ({
+    project: { watched: [existsSync(manifest) ? join(shared, ".env") : rootEnv], dialect: "postgres" },
+    analyze: () => {
+      if (attempt++ === 0) writeFileSync(manifest, "module example.com/shared\n");
+      else rmSync(manifest);
+      return { ok: true, entry: "entry", analysis: { diagnostics: [], params: [], columns: [] } };
+    },
+    lex: () => ({ params: [] }),
+    emit: async () => ({ libraries: [], code: "stale" }),
+  }));
+  try {
+    const result = await bundledModule(join(shared, "query.sql"), "select 1");
+    assert.ok("error" in result);
+    assert.match(result.error.message, /changed repeatedly during the build/);
+    assert.ok(result.watched.includes(rootEnv));
+    assert.equal(attempt, 2);
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

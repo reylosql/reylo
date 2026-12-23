@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { validate, withDefaults } from "../src/json-schema.ts";
+import { formats } from "../src/json-formats.ts";
+import { validate as validateWith, withDefaults } from "../src/json-schema.ts";
+
+const validate = (schema: Parameters<typeof validateWith>[0], value: unknown) => validateWith(schema, value, formats);
 
 // The run time's JSON Schema 2020-12 validator (src/json-schema.ts). The official JSON Schema Test
 // Suite runs over it in lab/json-schema-suite; these are the rules Reylo adds or decides.

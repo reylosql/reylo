@@ -1,0 +1,75 @@
+// MySQL's readers of a column's value and writers of a parameter's, each its own export, so that a
+// module imports the ones its statement uses (src/module.ts). A driver reads by the result's own
+// types what they alone tell (a BIGINT of an expression the bound value decides, a time's fraction
+// digits, src/drivers-mysql.ts); a reader takes each driver's form of the value, and the raw one a
+// Standard Query's driver hands over.
+import type { Read, Write } from "./statement.ts";
+import { bigInteger, bitsInteger, DecodeError, float32s, truth, vectorText, writeJson } from "./values.ts";
+import { refuse, writeBytes } from "./writers.ts";
+
+/** A BIGINT as a BigInt, from its digits or the driver's own. */
+export const readBigInteger: Read = bigInteger;
+
+/** A `tinyint(1)` or a `bit(1)`, stored as 0 or 1. */
+export const readTruth: Read = truth;
+
+/** A DATETIME or a TIMESTAMP, whose date and time a `T` parts. */
+export const readTimestamp: Read = (v) => (typeof v === "string" ? v.replace(" ", "T") : v);
+
+/** A JSON document from its text. `parsed` says the driver read it itself (Bun.sql). */
+export const readDocument: Read = (v, _, parsed) => (typeof v === "string" && !parsed ? JSON.parse(v) : v);
+
+/** Binary data. Bun.sql reads a BIT(1) as a truth value, whatever type the statement gives it. */
+export const readBytes: Read = (v) => (typeof v === "boolean" ? Uint8Array.of(+v) : v);
+
+/** A SET as a Set of its members. */
+export const readSet: Read = (v) => (typeof v === "string" ? new Set(v === "" ? [] : v.split(",")) : Array.isArray(v) ? new Set(v) : v);
+
+/** An ENUM's label. MySQL stores `''` for a value the ENUM does not list, under INSERT IGNORE or outside strict mode, which the column's union does not admit. */
+export const readLabel: Read = (v, name) => {
+  if (v === "") throw new DecodeError(`Column "${name}" holds "", which is none of its ENUM's labels: MySQL stores it for a value the column does not list, under INSERT IGNORE or outside strict mode. Select nullif(${name}, '') to read such a row.`);
+  return v;
+};
+
+/** A VECTOR's floats, from its bytes or the driver's own numbers. */
+export const readFloats: Read = (v, name) => (v instanceof Uint8Array ? float32s(v, name) : Array.isArray(v) ? v : Array.from(v));
+
+/** A GEOMETRY's bytes. A driver that parses one into an object keeps no way back to them. */
+export const readGeometry: Read = (v, name) => {
+  if (v instanceof Uint8Array) return v;
+  throw new DecodeError(`Column "${name}" holds a GEOMETRY its driver parsed: its raw value is its bytes, which a driver gives with its conversions off (mysql2's typeCast returning field.buffer()).`);
+};
+
+/** A number, a decimal's or a double's, and any other value as it is: MySQL holds no NaN and no infinity. */
+export const writeValue: Write = (v, name) => (typeof v === "number" && !Number.isFinite(v) ? refuse(name, `is ${v}, which MySQL holds no value for.`) : v);
+
+/**
+ * A whole number of an integer parameter, as a BigInt: mysql2 binds a number as a DOUBLE, which
+ * MySQL refuses for a LIMIT, and once a statement has run with one in an integer's place reads
+ * later digits through it, rounding a BIGINT past 2^53. A fraction stays the DOUBLE it is.
+ */
+export const writeInteger: Write = (v, name, bound) => (Number.isInteger(v) ? BigInt(v) : writeValue(v, name, bound));
+
+/** A JSON value as its text. One the statement takes no NULL for is given null here, which is JSON's null. */
+export const writeDocument: Write = (v, name) => (v === undefined ? refuse(name, "is missing, and the statement takes no null for it.") : (writeJson(v, "mysql", (why) => refuse(name, why)) ?? null));
+
+/** A SET as its members joined by commas, in the order its column declares them: MySQL compares one with a parameter's text as it is written. */
+export const setWriter = (labels: readonly string[] = []): Write => (v, name, bound) =>
+  Array.isArray(v) ? refuse(name, "is a SET, which takes a Set of its members, as `.run()` returns one; got an array. Pass new Set(array).") : v instanceof Set ? [...v].sort((a, b) => labels.indexOf(a) - labels.indexOf(b)).join(",") : writeValue(v, name, bound);
+
+/** A VECTOR as the text of its floats, `[1,2.5]`, which `to_vector(?)` reads. */
+export const writeVector: Write = (v, name) =>
+  Array.isArray(v)
+    ? (v.forEach((e, i) => typeof e === "number" && Number.isFinite(e) || refuse(name, `is a VECTOR, an array of finite numbers, and the element at [${i}] is ${typeof e === "string" ? JSON.stringify(e) : typeof e === "number" ? e : typeof e}.`)), vectorText(v))
+    : v;
+
+/** A BIT's bytes as the integer their bits make, which MySQL reads alike in a comparison and a write. One of 2^53 or more is a BigInt, whose place a driver that binds one as its digits asks for (mysql2). `mixed` says the parameter takes values of another type too, as one compared with a BIT(1) does. */
+export const bitWriter = (width = 64, mixed = false): Write => (v, name, bound) => {
+  if (mixed && !(v instanceof Uint8Array)) return writeValue(v, name, bound);
+  const n = bitsInteger(writeBytes(v, name, bound) as Uint8Array, width) ?? refuse(name, `is a BIT(${width}), and its bytes hold more than ${width} bits.`);
+  if (typeof n === "bigint") (bound.wide ??= []).push(bound.values.length);
+  return n;
+};
+
+/** A value of a parameter with no type: a document as its JSON text, which each driver writes its own way (as a list of values, or as `key` = value pairs). A stream is the driver's to send. */
+export const writeAny: Write = (v, name, bound) => (typeof v === "object" && !(v instanceof Uint8Array || v instanceof Date || typeof (v as { pipe?: unknown }).pipe === "function") ? JSON.stringify(v) : writeValue(v, name, bound));

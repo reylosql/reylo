@@ -1,12 +1,12 @@
 import { Suspense } from "react";
 import { revalidatePath } from "next/cache";
-import { sql } from "@/lib/db";
+import { db } from "@/lib/db";
 import createPost from "@/queries/create_post.sql";
 import listPosts from "@/queries/list_posts.sql";
 
 async function addPost(form: FormData) {
   "use server";
-  await createPost.run(sql, {
+  await db.run(createPost, {
     user_id: Number(form.get("user_id")),
     title: String(form.get("title")),
     body: String(form.get("body") ?? "") || null,
@@ -15,7 +15,7 @@ async function addPost(form: FormData) {
 }
 
 async function Posts() {
-  const posts = await listPosts.run(sql);
+  const posts = await db.run(listPosts);
   //    ^? { id: number; title: string; body: string | null; author: string }[]
   return (
     <ul>

@@ -74,11 +74,12 @@ Reylo executes queries on your app's own client. Use `@clickhouse/client` in Nod
 
 ```ts
 import { createClient } from "@clickhouse/client";
+import { reylo } from "reylo/clickhouse";
 import getUser from "./ch_get_user.sql";
 
-const db = createClient({ url: process.env.CLICKHOUSE_URL });
+const db = reylo(createClient({ url: process.env.CLICKHOUSE_URL }));
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 ```
 
 How Reylo uses your client:
@@ -151,7 +152,7 @@ See how these types come back from a query:
 ```ts
 import getOrder from "./ch_get_order.sql";
 
-const order = await getOrder.run(db, { id: 1 });
+const order = await db.run(getOrder, { id: 1 });
 //    ^? const order: {
 //           id: bigint;
 //           total: string;
@@ -190,7 +191,7 @@ Decimal columns come back as exact strings without trailing zeros:
 ```ts
 import totals from "./ch_totals.sql";
 
-const sums = await totals.run(db);
+const sums = await db.run(totals);
 //    ^? const sums: {
 //           user_id: bigint;
 //           spent: string;
@@ -215,7 +216,7 @@ A `DateTime` or `DateTime64` comes back as a UTC ISO 8601 string, regardless of 
 ```ts
 import recentOrders from "./ch_recent_orders.sql";
 
-const recent = await recentOrders.run(db, { since: "2026-10-01T00:00:00Z" });
+const recent = await db.run(recentOrders, { since: "2026-10-01T00:00:00Z" });
 //    ^? const recent: {
 //           id: bigint;
 //           placed_at: string;
@@ -262,7 +263,7 @@ A default left join returns non-null columns from the joined table:
 ```ts
 import usersWithOrders from "./ch_users_with_orders.sql";
 
-const rows = await usersWithOrders.run(db);
+const rows = await db.run(usersWithOrders);
 //    ^? const rows: {
 //           name: string;
 //           email: string | null;
@@ -286,7 +287,7 @@ Put type-changing settings like `join_use_nulls` or `group_by_use_nulls` in the 
 ```ts
 import usersWithOrders from "./ch_users_with_orders_nulls.sql";
 
-const rows = await usersWithOrders.run(db);
+const rows = await db.run(usersWithOrders);
 //    ^? const rows: {
 //           name: string;
 //           total: string | null;
@@ -320,14 +321,14 @@ Compare a key lookup with an aggregate:
 import getUser from "./ch_get_user.sql";
 import orderStats from "./ch_stats.sql";
 
-const user = await getUser.run(db, { id: 1 });
+const user = await db.run(getUser, { id: 1 });
 //    ^? const user: {
 //           id: bigint;
 //           name: string;
 //           email: string | null;
 //       } | null
 
-const stats = await orderStats.run(db, { user: 1 });
+const stats = await db.run(orderStats, { user: 1 });
 //    ^? const stats: {
 //           orders: bigint;
 //           largest: string;
@@ -408,7 +409,7 @@ Passing arrays as parameters:
 ```ts
 import usersIn from "./ch_users_in.sql";
 
-const users = await usersIn.run(db, { ids: [1, 2, 3n], roles: ["admin"] });
+const users = await db.run(usersIn, { ids: [1, 2, 3n], roles: ["admin"] });
 //    ^? const users: {
 //           id: bigint;
 //           name: string;
@@ -475,7 +476,7 @@ Reylo verifies this by describing the query with multiple probe values:
 ```ts
 import spentBy from "./ch_spent_by.sql";
 
-const spent = await spentBy.run(db, { format: "%Y-%m", level: 0.9 });
+const spent = await db.run(spentBy, { format: "%Y-%m", level: 0.9 });
 //    ^? const spent: {
 //           period: string;
 //           typical: number;
@@ -516,7 +517,7 @@ Run writes through `.run()` just like reads:
 ```ts
 import addOrder from "./ch_add_order.sql";
 
-await addOrder.run(db, { id: 7, user: 1, total: "12.50" });
+await db.run(addOrder, { id: 7, user: 1, total: "12.50" });
 ```
 
 `ch_add_order.sql`:
@@ -627,7 +628,7 @@ Catching a constraint violation on insert:
 ```ts
 import addOrder from "./ch_add_order.sql";
 
-const result = await addOrder.try(db, { id: 8, user: 1, total: "-1" });
+const result = await db.try(addOrder, { id: 8, user: 1, total: "-1" });
 // VIOLATED_CONSTRAINT
 if (result.error?.number === 469) {
   result.error.message;

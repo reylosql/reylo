@@ -74,8 +74,8 @@ Await a query in a server component. Route handlers and server actions run queri
 // @jsx: react-jsx
 // @filename: next.d.ts
 declare module "@/lib/db" {
-  import type { Sql } from "postgres";
-  export const db: Sql;
+  import type { Reylo } from "reylo/postgres";
+  export const db: Reylo;
 }
 // @filename: page.tsx
 // ---cut---
@@ -83,7 +83,7 @@ import { db } from "@/lib/db";
 import listPosts from "./list_posts.sql";
 
 export default async function Page() {
-  const posts = await listPosts.run(db);
+  const posts = await db.run(listPosts);
   //    ^?
   return (
     <ul>
@@ -112,12 +112,12 @@ A client component can't import a query. Run it in a server component, and pass 
 // @jsx: react-jsx
 // @filename: next.d.ts
 declare module "@/lib/db" {
-  import type { Sql } from "postgres";
-  export const db: Sql;
+  import type { Reylo } from "reylo/postgres";
+  export const db: Reylo;
 }
 // @filename: post-list.tsx
-import type listPosts from "./list_posts.sql";
-export function PostList({ posts }: { posts: Awaited<ReturnType<typeof listPosts.run>> }) {
+import type { Row } from "./list_posts.sql";
+export function PostList({ posts }: { posts: Row[] }) {
   return null;
 }
 // @filename: page.tsx
@@ -127,7 +127,7 @@ import listPosts from "./list_posts.sql";
 import { PostList } from "./post-list";
 
 export default async function Page() {
-  return <PostList posts={await listPosts.run(db)} />;
+  return <PostList posts={await db.run(listPosts)} />;
 }
 ```
 
@@ -136,11 +136,9 @@ export default async function Page() {
 // @filename: post-list.tsx
 // ---cut---
 "use client";
-import type listPosts from "./list_posts.sql";
+import type { Row } from "./list_posts.sql";
 
-type Posts = Awaited<ReturnType<typeof listPosts.run>>;
-
-export function PostList({ posts }: { posts: Posts }) {
+export function PostList({ posts }: { posts: Row[] }) {
   return (
     <ul>
       {posts.map((post) => (

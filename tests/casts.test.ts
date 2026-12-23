@@ -4,9 +4,9 @@ import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
-import { DRIVERS, mysqlLive, INDEX, MODULE, closeSessions, plain, mysqlDatabase } from "./helpers.ts";
+import { DRIVERS, mysqlLive, MODULE, closeSessions, plain, mysqlDatabase } from "./helpers.ts";
+import { on, imported } from "./run.ts";
 
 // A parameter's `::type` on MySQL and SQLite, which have no `::`: the build writes the dialect's
 // own cast, and the run time checks the value against the type, since both databases' casts turn
@@ -32,11 +32,10 @@ async function built(root: string, url: string, name: string, sql: string) {
   const { code } = await sqlModule(file, sql);
   const out = join(root, `${name}.mjs`);
   writeFileSync(out, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
-  const module = await import(pathToFileURL(out).href);
-  const text = module.default.sql as string;
+  const query = await imported(out), text = query.sql;
   const comment = `/*file='${name}.sql'*/`;
-  assert.equal(module.default["~standard"].query.text, module.default["~standard"].query.dialect === "sqlite" ? `${comment} ${text}` : `${text} ${comment}`);
-  return { query: module.default, text, code };
+  assert.equal(query["~standard"].query.text, query.dialect === "sqlite" ? `${comment} ${text}` : `${text} ${comment}`);
+  return { query, text, code };
 }
 
 test("SQLite: a cast is SQLite's own, a date's to TEXT, JSON's through json(), and a value the cast would change is refused", async () => {
@@ -48,31 +47,31 @@ test("SQLite: a cast is SQLite's own, a date's to TEXT, JSON's through json(), a
   try {
     const page = await built(root, url, "page", "select id from users order by id limit :n::int");
     assert.equal(page.text, "select id from users order by id limit CAST(? AS INTEGER)");
-    assert.deepEqual(plain(await page.query.run(db, { n: 2 })), [{ id: 1 }, { id: 2 }]);
+    assert.deepEqual(plain(await on(db).run(page.query, { n: 2 })), [{ id: 1 }, { id: 2 }]);
     // SQLite's CAST reads 'abc' as 0 and '1.9' as 1.
     assert.deepEqual({ ...(db.prepare("select cast('abc' as integer) as a, cast('1.9' as integer) as b").get() as object) }, { a: 0, b: 1 });
-    await assert.rejects(page.query.run(db, { n: "abc" }), /Parameter "n" is int, an integer; got "abc"/);
-    await assert.rejects(page.query.run(db, { n: 1.9 }), /Parameter "n" is int, an integer; got 1\.9/);
+    await assert.rejects(async () => on(db).run(page.query, { n: "abc" }), /Parameter "n" is int, an integer; got "abc"/);
+    await assert.rejects(async () => on(db).run(page.query, { n: 1.9 }), /Parameter "n" is int, an integer; got 1\.9/);
     // Its CAST to `date` reads a date as the number before its first dash, so a date is cast to TEXT.
     assert.deepEqual({ ...(db.prepare("select cast('1900-01-01' as date) as d").get() as object) }, { d: 1900 });
     const born = await built(root, url, "born", "select name from users where born > :since::date order by born");
     assert.equal(born.text, "select name from users where born > CAST(? AS TEXT) order by born");
-    assert.deepEqual(plain(await born.query.run(db, { since: "1900-01-01" })), [{ name: "Grace" }, { name: "Alan" }]);
+    assert.deepEqual(plain(await on(db).run(born.query, { since: "1900-01-01" })), [{ name: "Grace" }, { name: "Alan" }]);
     // json() makes the text a JSON value inside SQLite's JSON functions, where text alone is a
     // string; the object json_object builds comes back parsed.
     const doc = await built(root, url, "doc", "select json_extract(:doc::json, '$.a') as a, json_object('d', :inner::json, 's', :text) as d");
     assert.equal(doc.text, "select json_extract(json(?), '$.a') as a, json_object('d', json(?), 's', ?) as d");
-    assert.match(doc.code, /"doc":\{"type":\{"kind":"json"/);
-    assert.deepEqual({ ...(await doc.query.run(db, { doc: { a: 5 }, inner: [1], text: "[1]" })) }, { a: 5, d: { d: [1], s: "[1]" } });
+    assert.match(doc.code, /\["doc", 2, \/\* @__PURE__ \*\/ castWriter\("sqlite", checkJson, "json", \{"kind":"json"\}, sqliteWriteDocument\)\]/);
+    assert.deepEqual({ ...(await on(db).run(doc.query, { doc: { a: 5 }, inner: [1], text: "[1]" })) }, { a: 5, d: { d: [1], s: "[1]" } });
     // A JSON truth value stays JSON's, alone as inside a document.
-    assert.deepEqual({ ...(await doc.query.run(db, { doc: { a: true }, inner: false, text: "t" })) }, { a: 1, d: { d: false, s: "t" } });
+    assert.deepEqual({ ...(await on(db).run(doc.query, { doc: { a: true }, inner: false, text: "t" })) }, { a: 1, d: { d: false, s: "t" } });
     const short = await built(root, url, "short", "select :s::varchar(3) as s, :x::real * 2 as x");
-    await assert.rejects(short.query.run(db, { s: "abcd", x: 1 }), /Parameter "s" is varchar\(3\), at most 3 characters; got 4/);
-    await assert.rejects(short.query.run(db, { s: "abc", x: "2" }), /Parameter "x" is real, a number other than NaN; got "2"/);
+    await assert.rejects(async () => on(db).run(short.query, { s: "abcd", x: 1 }), /Parameter "s" is varchar\(3\), at most 3 characters; got 4/);
+    await assert.rejects(async () => on(db).run(short.query, { s: "abc", x: "2" }), /Parameter "x" is real, a number other than NaN; got "2"/);
     // A REAL holds the infinities, and SQLite stores NaN as NULL.
-    assert.deepEqual({ ...(await short.query.run(db, { s: "abc", x: -Infinity })) }, { s: "abc", x: -Infinity });
-    await assert.rejects(short.query.run(db, { s: "abc", x: NaN }), /Parameter "x" is real, a number other than NaN; got NaN/);
-    assert.deepEqual({ ...(await short.query.run(db, { s: "abc", x: 1.25 })) }, { s: "abc", x: 2.5 });
+    assert.deepEqual({ ...(await on(db).run(short.query, { s: "abc", x: -Infinity })) }, { s: "abc", x: -Infinity });
+    await assert.rejects(async () => on(db).run(short.query, { s: "abc", x: NaN }), /Parameter "x" is real, a number other than NaN; got NaN/);
+    assert.deepEqual({ ...(await on(db).run(short.query, { s: "abc", x: 1.25 })) }, { s: "abc", x: 2.5 });
     await assert.rejects(built(root, url, "flag", "select :b::boolean as b"), /SQLite has no boolean type/);
   } finally {
     db.close();
@@ -87,10 +86,10 @@ test("SQLite: an integer parameter and a BOOLEAN column's truth value bind as th
   db.exec("insert into posts (likes, ready) values (7, true), (8, false)");
   try {
     const half = await built(root, "file:./app.db", "half", "select likes / :d as share, typeof(:d) as d from posts where id = :id");
-    assert.deepEqual({ ...(await half.query.run(db, { d: 2, id: 1 })) }, { share: 3, d: "integer" });
+    assert.deepEqual({ ...(await on(db).run(half.query, { d: 2, id: 1 })) }, { share: 3, d: "integer" });
     const ready = await built(root, "file:./app.db", "ready", "select id, typeof(:ready) as t from posts where ready = :ready");
-    assert.deepEqual(plain(await ready.query.run(db, { ready: true })), [{ id: 1, t: "integer" }]);
-    assert.deepEqual(plain(await ready.query.run(db, { ready: false })), [{ id: 2, t: "integer" }]);
+    assert.deepEqual(plain(await on(db).run(ready.query, { ready: true })), [{ id: 1, t: "integer" }]);
+    assert.deepEqual(plain(await on(db).run(ready.query, { ready: false })), [{ id: 2, t: "integer" }]);
   } finally {
     db.close();
     await closeSessions();
@@ -108,24 +107,24 @@ test("MySQL: a cast is MySQL's own, LIMIT and a text cast take the bare placehol
     const big = await built(root, url.href, "big", "select id from events where amount > :min::numeric(10,2) order by id limit :n::int offset :skip::int");
     assert.equal(big.text, "select id from events where amount > CAST(? AS DECIMAL(10,2)) order by id limit ? offset ?");
     // A BIGINT is a BigInt (src/values.ts).
-    assert.deepEqual(plain(await big.query.run(db, { min: "2.00", n: 5, skip: 0 })), [{ id: 2n }, { id: 3n }]);
-    assert.deepEqual(plain(await big.query.run(db, { min: 1, n: 1, skip: 1 })), [{ id: 2n }]);
+    assert.deepEqual(plain(await on(db).run(big.query, { min: "2.00", n: 5, skip: 0 })), [{ id: 2n }, { id: 3n }]);
+    assert.deepEqual(plain(await on(db).run(big.query, { min: 1, n: 1, skip: 1 })), [{ id: 2n }]);
     // MySQL's CAST reads 'abc' as 0 and rounds 1.239 to 1.24.
     const [[raw]] = await db.query("select cast('abc' as signed) as a, cast(1.239 as decimal(10,2)) as b");
     assert.deepEqual({ ...raw }, { a: 0, b: "1.24" });
-    await assert.rejects(big.query.run(db, { min: "abc", n: 1, skip: 0 }), /Parameter "min" is numeric\(10,2\), a decimal/);
-    await assert.rejects(big.query.run(db, { min: 1.239, n: 1, skip: 0 }), /keeps 2 digits after the point, so 1\.239 would be rounded/);
-    await assert.rejects(big.query.run(db, { min: 1, n: "5", skip: 0 }), /Parameter "n" is int, an integer; got "5"/);
-    await assert.rejects(big.query.run(db, { min: 1, n: 2 ** 31, skip: 0 }), /Parameter "n" is int, from -2147483648 to 2147483647/);
+    await assert.rejects(async () => on(db).run(big.query, { min: "abc", n: 1, skip: 0 }), /Parameter "min" is numeric\(10,2\), a decimal/);
+    await assert.rejects(async () => on(db).run(big.query, { min: 1.239, n: 1, skip: 0 }), /keeps 2 digits after the point, so 1\.239 would be rounded/);
+    await assert.rejects(async () => on(db).run(big.query, { min: 1, n: "5", skip: 0 }), /Parameter "n" is int, an integer; got "5"/);
+    await assert.rejects(async () => on(db).run(big.query, { min: 1, n: 2 ** 31, skip: 0 }), /Parameter "n" is int, from -2147483648 to 2147483647/);
     const before = await built(root, url.href, "before", "select id from events where at < :t::datetime order by id");
     assert.equal(before.text, "select id from events where at < CAST(? AS DATETIME(6)) order by id");
-    assert.deepEqual(plain(await before.query.run(db, { t: "2026-10-02 00:00:00" })), [{ id: 1n }]);
-    await assert.rejects(before.query.run(db, { t: "2026-02-30 00:00:00" }), /Parameter "t" is datetime, as text like "2026-10-12 19:06:48\.282"/);
-    await assert.rejects(before.query.run(db, { t: new Date() }), /takes its text .*not a Date/);
+    assert.deepEqual(plain(await on(db).run(before.query, { t: "2026-10-02 00:00:00" })), [{ id: 1n }]);
+    await assert.rejects(async () => on(db).run(before.query, { t: "2026-02-30 00:00:00" }), /Parameter "t" is datetime, as text like "2026-10-12 19:06:48\.282"/);
+    await assert.rejects(async () => on(db).run(before.query, { t: new Date() }), /takes its text .*not a Date/);
     const doc = await built(root, url.href, "doc", "select json_extract(:doc::json, '$.a') as a, :id::bigint unsigned as id");
     assert.equal(doc.text, "select json_extract(CAST(? AS JSON), '$.a') as a, CAST(? AS UNSIGNED) as id");
-    assert.deepEqual({ ...(await doc.query.run(db, { doc: { a: [1, 2] }, id: 7 })) }, { a: [1, 2], id: 7n });
-    await assert.rejects(doc.query.run(db, { doc: {}, id: -1 }), /Parameter "id" is bigint unsigned, from 0 to 18446744073709551615; got -1/);
+    assert.deepEqual({ ...(await on(db).run(doc.query, { doc: { a: [1, 2] }, id: 7 })) }, { a: [1, 2], id: 7n });
+    await assert.rejects(async () => on(db).run(doc.query, { doc: {}, id: -1 }), /Parameter "id" is bigint unsigned, from 0 to 18446744073709551615; got -1/);
     // A text cast is the bare placeholder: a CAST to CHAR would take the connection's collation
     // (utf8mb4_unicode_ci under mysql2), which a utf8mb4_0900_ai_ci column refuses to compare with
     // ("Illegal mix of collations"), while a bare placeholder takes the column's.
@@ -135,30 +134,30 @@ test("MySQL: a cast is MySQL's own, LIMIT and a text cast take the bare placehol
     const prefix = await built(root, url.href, "prefix", "select name from people where name like concat(:prefix::text, '%') and code <> :code::char(3) and uid <> :uid::uuid order by id");
     assert.equal(prefix.text, "select name from people where name like concat(?, '%') and code <> ? and uid <> ? order by id");
     // MySQL types the bare placeholder as a string, and the parameter keeps its cast.
-    assert.match(prefix.code, /"prefix":\{"type":\{"kind":"string","label":"varchar"\},"kind":"text","cast":"text","nullable":false\}/);
+    assert.match(prefix.code, /\["prefix", 0, \/\* @__PURE__ \*\/ castWriter\("mysql", checkText, "text", \{"kind":"string","label":"varchar"\}, mysqlWriteValue\)\]/);
     const alone = await built(root, url.href, "alone", "select :p::varchar(5) as p");
     assert.equal(alone.text, "select ? as p");
-    assert.match(alone.code, /"p":\{"type":\{"kind":"string","label":"varchar"\},"kind":"text","cast":"varchar\(5\)","nullable":false\}/);
-    assert.deepEqual({ ...(await alone.query.run(db, { p: "abc" })) }, { p: "abc" });
-    assert.deepEqual(plain(await prefix.query.run(db, { prefix: "A", code: "ALN", uid: "c3d4e5f6-a7b8-4c9d-8e0f-1a2b3c4d5e03" })), [{ name: "Ada" }]);
+    assert.match(alone.code, /\["p", 0, \/\* @__PURE__ \*\/ castWriter\("mysql", checkText, "varchar\(5\)", \{"kind":"string","label":"varchar"\}, mysqlWriteValue\)\]/);
+    assert.deepEqual({ ...(await on(db).run(alone.query, { p: "abc" })) }, { p: "abc" });
+    assert.deepEqual(plain(await on(db).run(prefix.query, { prefix: "A", code: "ALN", uid: "c3d4e5f6-a7b8-4c9d-8e0f-1a2b3c4d5e03" })), [{ name: "Ada" }]);
     // The run time still checks the value against the cast.
-    await assert.rejects(prefix.query.run(db, { prefix: 1, code: "ALN", uid: "c3d4e5f6-a7b8-4c9d-8e0f-1a2b3c4d5e03" }), /Parameter "prefix" is text, a string; got 1/);
-    await assert.rejects(prefix.query.run(db, { prefix: "A", code: "ALAN", uid: "c3d4e5f6-a7b8-4c9d-8e0f-1a2b3c4d5e03" }), /Parameter "code" is char\(3\), at most 3 characters; got 4/);
-    await assert.rejects(prefix.query.run(db, { prefix: "A", code: "ALN", uid: "not-a-uuid" }), /Parameter "uid" is uuid, a UUID in hexadecimal/);
+    await assert.rejects(async () => on(db).run(prefix.query, { prefix: 1, code: "ALN", uid: "c3d4e5f6-a7b8-4c9d-8e0f-1a2b3c4d5e03" }), /Parameter "prefix" is text, a string; got 1/);
+    await assert.rejects(async () => on(db).run(prefix.query, { prefix: "A", code: "ALAN", uid: "c3d4e5f6-a7b8-4c9d-8e0f-1a2b3c4d5e03" }), /Parameter "code" is char\(3\), at most 3 characters; got 4/);
+    await assert.rejects(async () => on(db).run(prefix.query, { prefix: "A", code: "ALN", uid: "not-a-uuid" }), /Parameter "uid" is uuid, a UUID in hexadecimal/);
     // `float(n)` keeps its precision: MySQL's FLOAT holds 24 bits, where 16777217 is 16777216, so a
     // FLOAT key lookup can find the neighbouring id.
     await db.query("create table bill (id int primary key, counter int not null default 0)");
     await db.query("insert into bill (id) values (16777216), (16777217)");
     const wide = await built(root, url.href, "wide", "select id from bill where id = :v::float(53)");
     assert.equal(wide.text, "select id from bill where id = CAST(? AS DOUBLE)");
-    assert.deepEqual(plain(await wide.query.run(db, { v: 16777217 })), [{ id: 16777217 }]);
+    assert.deepEqual(plain(await on(db).run(wide.query, { v: 16777217 })), [{ id: 16777217 }]);
     const narrow = await built(root, url.href, "narrow", "select id from bill where id = :v::float(24)");
     assert.equal(narrow.text, "select id from bill where id = CAST(? AS FLOAT)");
-    assert.deepEqual(plain(await narrow.query.run(db, { v: 16777217 })), [{ id: 16777216 }]);
+    assert.deepEqual(plain(await on(db).run(narrow.query, { v: 16777217 })), [{ id: 16777216 }]);
     // A bare `float` is Postgres's double precision.
     const bare = await built(root, url.href, "bare", "select id from bill where id = :v::float");
     assert.equal(bare.text, "select id from bill where id = CAST(? AS DOUBLE)");
-    assert.deepEqual(plain(await bare.query.run(db, { v: 16777217 })), [{ id: 16777217 }]);
+    assert.deepEqual(plain(await on(db).run(bare.query, { v: 16777217 })), [{ id: 16777217 }]);
     await assert.rejects(built(root, url.href, "flag", "select :b::bool as b"), /MySQL has no boolean type/);
     await assert.rejects(built(root, url.href, "zone", "select :t::timestamptz as t"), /drops the zone/);
   } finally {
@@ -178,12 +177,12 @@ test("MySQL: a window frame's bound, NTILE's argument and the offset of LAG and 
     // MySQL takes only a literal or `?` in each, and refused `CAST(? AS SIGNED)` with a syntax error.
     const w = await built(root, url.href, "window", "select id, sum(n) over (order by id rows between :back::int preceding and current row) as s, ntile(:tiles::int) over (order by id) as b, lag(n, :lag::int) over (order by id) as p, lead(n, :lead::int) over (order by id) as q from t order by id");
     assert.equal(w.text, "select id, sum(n) over (order by id rows between ? preceding and current row) as s, ntile(?) over (order by id) as b, lag(n, ?) over (order by id) as p, lead(n, ?) over (order by id) as q from t order by id");
-    assert.deepEqual(plain(await w.query.run(db, { back: 1, tiles: 2, lag: 1, lead: 1 })).map((r) => Object.values(r).map(String)), [["1", "10", "1", "null", "20"], ["2", "30", "1", "10", "30"], ["3", "50", "2", "20", "null"]]);
-    await assert.rejects(w.query.run(db, { back: "1", tiles: 2, lag: 1, lead: 1 }), /Parameter "back" is int, an integer; got "1"/);
+    assert.deepEqual(plain(await on(db).run(w.query, { back: 1, tiles: 2, lag: 1, lead: 1 })).map((r) => Object.values(r).map(String)), [["1", "10", "1", "null", "20"], ["2", "30", "1", "10", "30"], ["3", "50", "2", "20", "null"]]);
+    await assert.rejects(async () => on(db).run(w.query, { back: "1", tiles: 2, lag: 1, lead: 1 }), /Parameter "back" is int, an integer; got "1"/);
     // A frame over a RANGE takes a number of any kind.
     const range = await built(root, url.href, "range", "select id, count(*) over (order by n range between :k::numeric preceding and current row) as c from t order by id");
     assert.equal(range.text, "select id, count(*) over (order by n range between ? preceding and current row) as c from t order by id");
-    assert.deepEqual(plain(await range.query.run(db, { k: 10 })).map((r) => Object.values(r).map(String)), [["1", "1"], ["2", "2"], ["3", "2"]]);
+    assert.deepEqual(plain(await on(db).run(range.query, { k: 10 })).map((r) => Object.values(r).map(String)), [["1", "1"], ["2", "2"], ["3", "2"]]);
     await assert.rejects(built(root, url.href, "tiles", "select ntile(:k::text) over (order by id) from t"), /NTILE's argument and the offset of LAG and LEAD take an integer/);
   } finally {
     await closeSessions();

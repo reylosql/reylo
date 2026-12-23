@@ -617,8 +617,8 @@ fn other_project(project: &Project, dir: &Path, cwd: &Path, env: &HashMap<String
     if file.is_none() && project::project_package(dir, env).is_none() {
         return None;
     }
-    let root = crate::ts_drivers::normalize_path(&cwd.join(project::project_root(dir, cwd, env)));
-    (project.file != file || crate::ts_drivers::normalize_path(&project.root) != root).then(|| file.unwrap_or(root))
+    let root = crate::ts_packages::normalize_path(&cwd.join(project::project_root(dir, cwd, env)));
+    (project.file != file || crate::ts_packages::normalize_path(&project.root) != root).then(|| file.unwrap_or(root))
 }
 
 fn discover_queries(project: &Project, cwd: &Path, paths: &[String]) -> Result<Vec<PathBuf>, Vec<String>> {

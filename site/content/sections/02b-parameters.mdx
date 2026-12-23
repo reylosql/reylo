@@ -13,7 +13,7 @@ Write parameters as `:name` (or `@name` on SQL Server) and pass an object with t
 ```ts twoslash tab="main.ts" dialect="postgres"
 import searchUsers from "./inferred_search_users.sql";
 
-const users = await searchUsers.run(db, { q: "ada" });
+const users = await db.run(searchUsers, { q: "ada" });
 ```
 
 ```sql tab="inferred_search_users.sql" dialect="postgres,mysql,sqlite"
@@ -30,9 +30,9 @@ Parameters are required and non-null by default. To accept `null` or make a para
 import postsByUser from "./inferred_posts_by_user.sql";
 
 // user_id is inferred as optional: { user_id?: number | null }
-await postsByUser.run(db, { user_id: 1 });
-await postsByUser.run(db, { user_id: null });
-await postsByUser.run(db, {}); // omitting a nullable parameter passes NULL
+await db.run(postsByUser, { user_id: 1 });
+await db.run(postsByUser, { user_id: null });
+await db.run(postsByUser, {}); // omitting a nullable parameter passes NULL
 ```
 
 ```sql tab="inferred_posts_by_user.sql" dialect="postgres,mysql,sqlite"
@@ -47,8 +47,8 @@ A parameter written directly into a nullable column without a cast is also nulla
 import createUser from "./create_user.sql";
 
 // email is nullable in the schema, so it can be omitted or set to null
-await createUser.run(db, { name: "Ada" });
-await createUser.run(db, { name: "Grace", email: null });
+await db.run(createUser, { name: "Ada" });
+await db.run(createUser, { name: "Grace", email: null });
 ```
 
 ```sql tab="create_user.sql" dialect="postgres,mysql,sqlite"
@@ -143,10 +143,10 @@ Pass a JSON Schema string inside a `::json('{…}')` or `::jsonb('{…}')` cast.
 ```ts twoslash tab="main.ts" dialect="postgres"
 import recordClick from "./record_click.sql";
 
-await recordClick.run(db, { payload: { x: 10, y: 20, button: "left" } });
+await db.run(recordClick, { payload: { x: 10, y: 20, button: "left" } });
 
 // type-checks, but .run() rejects it: x must be an integer
-await recordClick.run(db, { payload: { x: 1.5, y: 20 } });
+await db.run(recordClick, { payload: { x: 1.5, y: 20 } });
 ```
 
 ```sql tab="record_click.sql" file="record_click.sql" dialect="postgres,mysql,sqlite,sqlserver"
@@ -167,10 +167,10 @@ A schema `"integer"` also accepts a `bigint`, keeping 64-bit integers exact past
 ```ts twoslash dialect="postgres"
 import recordClick from "./record_click.sql";
 
-await recordClick.run(db, { payload: { x: 9007199254740993n, y: 20 } });
+await db.run(recordClick, { payload: { x: 9007199254740993n, y: 20 } });
 
 // .run() rejects a number past 2^53, which JavaScript has already rounded
-await recordClick.run(db, { payload: { x: 9007199254740993, y: 20 } });
+await db.run(recordClick, { payload: { x: 9007199254740993, y: 20 } });
 ```
 
 A few rules apply across queries:
@@ -196,7 +196,7 @@ Cast a parameter to `::rows(…)` for an array of objects, or `::row(…)` for o
 ```ts twoslash tab="main.ts (Postgres)" dialect="postgres"
 import addUsers from "./add_users.sql";
 
-const created = await addUsers.run(db, {
+const created = await db.run(addUsers, {
   users: [
     { name: "Ada", email: "ada@example.com", role: "admin" },
     { name: "Grace" }, // role takes its database default; email stores NULL
@@ -209,7 +209,7 @@ const created = await addUsers.run(db, {
 import addUsers from "./add_users.sql";
 
 // every row passes the same keys; omitting role uses its database default
-await addUsers.run(db, {
+await db.run(addUsers, {
   users: [
     { name: "Ada", email: "ada@example.com" },
     { name: "Linus", email: null }, // explicit null stores NULL
@@ -220,7 +220,7 @@ await addUsers.run(db, {
 ```ts twoslash tab="main.ts (SQLite)" dialect="sqlite"
 import addUsers from "./add_users.sql";
 
-const created = await addUsers.run(db, {
+const created = await db.run(addUsers, {
   users: [
     { name: "Ada", email: "ada@example.com", role: "admin" },
     { name: "Grace" }, // role takes its database default; email stores NULL
@@ -256,7 +256,7 @@ In an insert, Reylo checks every member against the target table. Type mismatche
 ```ts twoslash tab="main.ts" dialect="postgres"
 import registerUser from "./register_user.sql";
 
-const created = await registerUser.run(db, {
+const created = await db.run(registerUser, {
   user: { name: "Ada", email: "ada@example.com" },
 });
 ```
@@ -271,7 +271,7 @@ Structured parameters also work anywhere a table goes, such as `from` or `join`.
 ```ts twoslash tab="main.ts" dialect="postgres"
 import updateUserEmails from "./update_user_emails.sql";
 
-const updated = await updateUserEmails.run(db, {
+const updated = await db.run(updateUserEmails, {
   updates: [
     { id: 1, email: "ada@example.com" },
     { id: 2, email: null },
@@ -292,5 +292,5 @@ Support and per-row defaults vary by database:
 | Database | Support |
 | --- | --- |
 | Postgres, SQLite | Supported; one static statement handles rows omitting different keys, applying database defaults checked for freshness |
-| MySQL | Supported; every row in one insert batch must pass the same keys, or `.run()` throws `ParameterError` |
+| MySQL | Supported; every row in one insert batch must pass the same keys, or `.run()` throws a `TypeError` |
 | SQL Server, ClickHouse | Refused at type check; use [JSON Schema bulk inserts](/docs/typescript/inference?example=bulk-inserts) on SQL Server instead |

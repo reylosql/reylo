@@ -25,6 +25,7 @@ await runJob(meta, async () => {
     return {
       ...meta,
       dialect: "sqlite",
+      adapter: "sqlite",
       count: async (tag) => (await db.get("select count(*) as n from scratch where tag = ?", [tag])).n,
       shapes: [
         { name: "Database (open())", kind: "async", scope: (fn) => fn(db) },
@@ -75,8 +76,10 @@ await runJob(meta, async () => {
     commit: (body) => serialized(["BEGIN", body, "COMMIT"]),
     rollback: (body) => serialized(["BEGIN", body, "ROLLBACK"]),
     savepoint: (outer, inner) => serialized(["BEGIN", outer, "SAVEPOINT dm_sp", inner, "ROLLBACK TO SAVEPOINT dm_sp", "COMMIT"]),
-    // The asynchronous form: await each step and roll back on the error.
+    // The asynchronous form: await each step and roll back on the error. sqlite3 runs statements side by
+    // side unless its database is serialized, so without it a ROLLBACK may overtake a statement sent before.
     failing: async (body) => {
+      db.serialize();
       await run("BEGIN");
       try {
         await body(db);
@@ -90,6 +93,7 @@ await runJob(meta, async () => {
   return {
     ...meta,
     dialect: "sqlite",
+    adapter: "sqlite3",
     count: (tag) => new Promise((resolve, reject) => db.get("select count(*) as n from scratch where tag = ?", [tag], (e: unknown, row: any) => (e ? reject(e) : resolve(row.n)))),
     shapes: [
       { name: "Database", kind: "async", scope: (fn) => fn(db) },

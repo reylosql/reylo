@@ -81,13 +81,14 @@ test("reylo generate:typescript writes one module that type-checks with no conte
       "src/queries/users/list-users.sql": "select id, name from users order by id\n",
       "src/main.ts": [
         `import { DatabaseSync } from "node:sqlite";`,
+        `import { reylo } from "reylo/node-sqlite";`,
         `import { getUser, listUsers } from "./queries.ts";`,
-        `const db = new DatabaseSync("app.db");`,
-        `const user: getUser.Row | null = getUser.runSync(db, { id: 2 });`,
-        `const users: listUsers.Row[] = await listUsers.run(db);`,
+        `const db = reylo(new DatabaseSync("app.db"));`,
+        `const user: getUser.Row | null = db.run(getUser, { id: 2 });`,
+        `const users: listUsers.Row[] = db.run(listUsers);`,
         `const params: getUser.Params = { id: 1 };`,
         `// @ts-expect-error id is a number`,
-        `getUser.runSync(db, { id: "1" });`,
+        `db.run(getUser, { id: "1" });`,
         `// @ts-expect-error a column the statement does not return`,
         `users[0]?.bio;`,
         `console.log(JSON.stringify({ user, users, params, source: getUser.source }));`,
@@ -102,9 +103,9 @@ test("reylo generate:typescript writes one module that type-checks with no conte
   const text = readFileSync(join(root, "src", "queries.ts"), "utf8");
   assert.match(text, /^\/\/ Written by `reylo generate:typescript` from src\/\*\*\/\*\.sql: edit the queries and run it again, never this file\.\n/);
   // The statement's leading comment documents its export, as it does an import's.
-  assert.match(text, /\/\*\*\n \* One user, by id\.\n[\s\S]*\*\/\nexport const getUser = \/\* @__PURE__ \*\/ reylo\.defineSqliteQuery\(\{\n  sql: /);
+  assert.match(text, /\/\*\*\n \* One user, by id\.\n[\s\S]*\*\/\nexport const getUser = \/\* @__PURE__ \*\/ reylo\.query\(1, \{\n  dialect: "sqlite",\n  sql: /);
   // The cast references the namespace members declared right below rather than repeating the same types inline.
-  assert.match(text, /\}\) as Query<getUser\.Params, getUser\.Row, "maybeOne", "sqlite", getUser\.QueryError> & QueryColumns<getUser\.Row> & \{\n/);
+  assert.match(text, /\n\}, "-- One user, by id\.\\n[^\n]*"\) as Query<getUser\.Params, getUser\.Row, "maybeOne", "sqlite", getUser\.QueryError> & QueryColumns<getUser\.Row> & \{\n/);
   assert.match(text, /\nexport declare namespace getUser \{\n  type Params = \{ id: number \};\n  type Row = \{ id: number; name: string; bio: string \| null \};\n/);
   // The Standard Query member's type is the namespace's StandardQuery, which a hover names in a line.
   assert.match(text, /\n  readonly "~standard": getUser\.StandardQuery;\n/);
@@ -117,27 +118,16 @@ test("reylo generate:typescript writes one module that type-checks with no conte
   assert.deepEqual(reylo(root, ["generate:typescript", "src/**/*.sql", "--out", "src/queries.ts"]), { status: 0, out: "» No change to src/queries.ts\n", err: "" });
 });
 
-test("reylo generate:typescript writes the drivers the package it is written into declares, or js.drivers names", () => {
-  const sql = { "src/delete_session.sql": "delete from sessions where id = :id\n" };
-  const schema = "create table sessions (id text primary key not null, expires_at integer not null)";
-  const drivers = (root: string) => {
-    const r = reylo(root, ["generate:typescript", "src", "--out", "src/queries.ts"]);
-    assert.equal(r.status, 0, r.err);
-    return /\n  drivers: \[([^\]]*)\],\n/.exec(readFileSync(join(root, "src", "queries.ts"), "utf8"))?.[1];
-  };
-  // A Worker that declares no SQLite driver but Cloudflare's: those with no package stay, and no other.
-  const worker = project(sql, { sqlite: schema });
-  writeFileSync(join(worker, "package.json"), JSON.stringify({ type: "module", devDependencies: { wrangler: "*" } }));
-  assert.equal(drivers(worker), "reylo.durableObjectDriver, reylo.syncSqliteDriver, reylo.d1Driver");
-  // js.drivers names them outright.
-  writeFileSync(join(worker, ".reylo.yaml"), "js:\n  drivers: [d1]\n");
-  assert.equal(drivers(worker), "reylo.d1Driver");
-  // A package that declares nothing passes every driver, as a bundle of it would.
-  const bare = project(sql, { sqlite: schema });
-  assert.equal(drivers(bare)?.split(", ").length, 12);
-  // A package.json that names a driver narrows it as a bundle's does.
-  writeFileSync(join(bare, "package.json"), JSON.stringify({ type: "module", dependencies: { "@libsql/client": "*" } }));
-  assert.equal(drivers(bare), "reylo.durableObjectDriver, reylo.syncSqliteDriver, reylo.libsqlDriver, reylo.d1Driver");
+test("reylo generate:typescript writes the same file whatever drivers the package declares, and refuses js.drivers, saying what replaced it", () => {
+  const root = project({ "src/delete_session.sql": "delete from sessions where id = :id\n" }, { sqlite: "create table sessions (id text primary key not null, expires_at integer not null)" });
+  const generate = () => reylo(root, ["generate:typescript", "src", "--out", "src/queries.ts"]);
+  assert.equal(generate().status, 0);
+  writeFileSync(join(root, "package.json"), JSON.stringify({ type: "module", dependencies: { "@libsql/client": "*" } }));
+  assert.deepEqual(generate(), { status: 0, out: "» No change to src/queries.ts\n", err: "" });
+  writeFileSync(join(root, ".reylo.yaml"), "js:\n  drivers: [d1]\n");
+  const refused = generate();
+  assert.equal(refused.status, 1, refused.out);
+  assert.match(refused.err, /unknown field `drivers`: a query runs on the adapter its app imports, such as reylo\/pg, so a bundle holds that driver's code alone/);
 });
 
 test("the first line names the paths from the package's directory, so the command runs again from there, wherever it ran", () => {
@@ -307,9 +297,10 @@ test("Postgres: the module carries JSON shapes and enum types, and runs on a dri
         "sql/get_person.sql": "select id, name, mood, tags, json_build_object('id', id, 'name', name) as card from people where id = :id\n",
         "main.ts": [
           `import postgres from "postgres";`,
+          `import { reylo } from "reylo/postgres";`,
           `import { getPerson, getTeam } from "./queries.ts";`,
           `const sql = postgres(process.env.DATABASE_URL!);`,
-          `const person = await getPerson.run(sql, { id: 1 });`,
+          `const person = await reylo(sql).run(getPerson, { id: 1 });`,
           `if (person) {`,
           `  getPerson.bindParams({ id: person.id });`,
           `  // @ts-expect-error a person is not a team`,
@@ -385,11 +376,12 @@ test("reylo generate:typescript marks definitions pure so bundlers drop unused q
       "src/queries/get_user.sql": "select id, name from users where id = :id\n",
       "src/queries/list_users.sql": "select id, name, bio from users where bio is not null order by id\n",
       "src/app.ts": [
+        `import { reylo } from "reylo/node-sqlite";`,
         `import { getUser } from "./queries.ts";`,
         `export type UserParams = getUser.Params;`,
         `export type UserRow = getUser.Row;`,
         `export type UserError = getUser.QueryError;`,
-        `export const run = (db: import("node:sqlite").DatabaseSync, id: number) => getUser.runSync(db, { id });`,
+        `export const run = (db: import("node:sqlite").DatabaseSync, id: number) => reylo(db).run(getUser, { id });`,
         ``,
       ].join("\n"),
     },
@@ -409,7 +401,7 @@ test("reylo generate:typescript marks definitions pure so bundlers drop unused q
     platform: "node",
     format: "esm",
     write: false,
-    alias: { "reylo/module": join(ROOT, "src", "module.ts"), reylo: join(ROOT, "src", "index.ts") },
+    alias: { "reylo/module": join(ROOT, "src", "module.ts"), "reylo/node-sqlite": join(ROOT, "src", "adapters", "node-sqlite.ts"), reylo: join(ROOT, "src", "index.ts") },
     logLevel: "silent",
   });
   const code = bundled.outputFiles[0]!.text;

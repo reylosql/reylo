@@ -3,51 +3,24 @@
 //! `reylo/turbopack`, `reylo/next`, `reylo/jest`, `reylo/register`) through `reylo engine <db>`'s
 //! `emit` op.
 //!
-//! Emits the module source (`module_code`), its query definition (`module_definition`), its
-//! imports (`module_imports`), and its placeholder marks (`marks_of`), held character for
-//! character against `tests/module-code.json`.
+//! Emits the module source (`module_code`), its statement (`module_statement`), its imports
+//! (`module_imports`), and its placeholder marks (`marks_of`), held character for character
+//! against `tests/module-code.json`. A statement is data, with each column's reader and each
+//! parameter's writer named outright (`ts_pieces.rs`), so that a bundle holds the ones its
+//! statements use and no other.
 
+use crate::ts_pieces::{module_statement, FORMAT};
 use crate::typescript::{
-    admits_array, column_kind, holds_whole_arrays, is_decimal_schema, is_false_schema, is_row_kind, is_true, items, js_entries, js_string, json_decimal, kind, kinds_of,
-    last_of_each_name, leaf_codec, nests_any_deep, schema_nests, schema_of, analysis_with_nested_arrays, NON_FINITE_TEXT,
+    admits_array, analysis_with_nested_arrays, column_kind, is_decimal_schema, is_false_schema, is_true, items, js_entries, js_string, json_decimal, kind, kinds_of,
+    leaf_codec, nests_any_deep, schema_nests, schema_of, NON_FINITE_TEXT,
 };
-use regex::Regex;
 use reylo_engine_core::api::utf16_offset;
 use reylo_engine_core::dialect::Dialect;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::LazyLock;
-
-/// The define function from `"reylo/module"` a module of each dialect calls.
-pub(crate) fn define_fn(dialect: Dialect) -> &'static str {
-    match dialect {
-        Dialect::Postgres => "definePostgresQuery",
-        Dialect::Mysql => "defineMysqlQuery",
-        Dialect::Sqlite => "defineSqliteQuery",
-        Dialect::Clickhouse => "defineClickhouseQuery",
-        Dialect::Sqlserver => "defineSqlserverQuery",
-    }
-}
-
-/// The export of each reader from `"reylo/module"`, by its kind (src/values.ts, `READER_EXPORTS`).
-fn reader_export(kind: &str) -> Option<&'static str> {
-    Some(match kind {
-        "bool" => "readBool",
-        "int" | "float" => "readNumber",
-        "int8" => "readInt8",
-        "date" => "readDate",
-        "timestamp" => "readTimestamp",
-        "timestamptz" => "readTimestamptz",
-        "interval" => "readInterval",
-        "json" => "readJson",
-        "bytes" => "readBytes",
-        "vector" => "readVector",
-        "set" => "readSet",
-        _ => return None,
-    })
-}
 
 /// What a statement's module is written from (src/loader.ts, `ModuleInput`).
 pub(crate) struct ModuleInput<'a> {
@@ -60,20 +33,6 @@ pub(crate) struct ModuleInput<'a> {
     pub(crate) codecs: &'a Value,
     pub(crate) sqlcommenter: bool,
     pub(crate) allow_nested_arrays: bool,
-    pub(crate) drivers: Option<&'a [String]>,
-}
-
-/// What a statement's module imports besides its dialect's define function.
-pub(crate) struct ModuleImports {
-    pub(crate) checked: bool,
-    pub(crate) coded: bool,
-    pub(crate) typed: bool,
-    pub(crate) readers: Vec<(String, &'static str)>,
-    pub(crate) value_checks: Vec<(&'static str, &'static str)>,
-    pub(crate) dimensions: bool,
-    pub(crate) pieces: Vec<String>,
-    pub(crate) imports: Vec<String>,
-    pub(crate) libraries: Vec<String>,
 }
 
 /// Builds a `serde_json::Map` ordered as JavaScript orders object keys: canonical array indices
@@ -912,7 +871,7 @@ fn json_numbers(t: &Value, dialect: Dialect, decimal: Option<&str>) -> Option<Va
 }
 
 /// The codecs a JSON column's plan gives the decimals inside its document (`decimal:<library>`).
-fn json_plan_codecs<'v>(at: &'v Value, into: &mut Vec<&'v str>) {
+pub(crate) fn json_plan_codecs<'v>(at: &'v Value, into: &mut Vec<&'v str>) {
     match at {
         Value::String(s) if s.starts_with("decimal:") => into.push(s),
         Value::Object(m) => {
@@ -933,11 +892,11 @@ fn json_plan_codecs<'v>(at: &'v Value, into: &mut Vec<&'v str>) {
 // ---------------------------------------------------------------------------------------------
 // Kind inspection helpers (src/values.ts).
 
-fn whole_array_kind(kind: &str) -> Option<&str> {
+pub(crate) fn whole_array_kind(kind: &str) -> Option<&str> {
     kind.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
 }
 
-fn element_kind(kind: &str) -> &str {
+pub(crate) fn element_kind(kind: &str) -> &str {
     let mut s = kind;
     while let Some(stripped) = s.strip_suffix("[]") {
         s = stripped;
@@ -945,86 +904,10 @@ fn element_kind(kind: &str) -> &str {
     s
 }
 
-fn row_fields(kind: &str) -> Vec<(String, String)> {
-    let inner = kind.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or("");
-    let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(&format!("[{inner}]")) else {
-        return Vec::new();
-    };
-    let start = usize::from(entries.first().is_some_and(Value::is_string));
-    entries[start..]
-        .iter()
-        .filter_map(|e| {
-            let arr = e.as_array()?;
-            Some((arr.first()?.as_str()?.to_string(), arr.get(1)?.as_str()?.to_string()))
-        })
-        .collect()
-}
-
-fn scalar_kinds(kind: &str, into: &mut BTreeSet<String>) {
-    if let Some(whole) = whole_array_kind(kind) {
-        scalar_kinds(whole, into);
-        return;
-    }
-    if kind.ends_with("[]") {
-        scalar_kinds(element_kind(kind), into);
-        return;
-    }
-    if is_row_kind(kind) {
-        for (_, k) in row_fields(kind) {
-            scalar_kinds(&k, into);
-        }
-        return;
-    }
-    if let Some(sub) = kind.strip_prefix("range:").or_else(|| kind.strip_prefix("multirange:")) {
-        scalar_kinds(sub, into);
-        return;
-    }
-    if kind.contains('|') {
-        for k in kind.split('|') {
-            scalar_kinds(k, into);
-        }
-        return;
-    }
-    into.insert(kind.to_string());
-}
-
-fn holds_array(kind: &str) -> bool {
-    if kind.ends_with("[]") {
-        return true;
-    }
-    if !is_row_kind(kind) {
-        return false;
-    }
-    row_fields(kind).iter().any(|(_, inner)| holds_array(inner))
-}
-
-fn holds_json_array(kind: &str) -> bool {
-    if let Some(whole) = whole_array_kind(kind) {
-        return holds_json_array(whole);
-    }
-    if kind.ends_with("[]") {
-        let el = element_kind(kind);
-        return el == "json" || holds_json_array(el);
-    }
-    if !is_row_kind(kind) {
-        return false;
-    }
-    row_fields(kind).iter().any(|(_, inner)| holds_json_array(inner))
-}
-
-static RARE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(|range:|\b(?:point|line|lseg|box|path|polygon|circle|hstore|money)\b").unwrap());
-static MONEY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bmoney\b").unwrap());
-static TIME_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:timestamptz|timestamp|date)\b").unwrap());
-static BYTES_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bbytes\b").unwrap());
-
-fn holds_rare_kind(kind: &str) -> bool {
-    RARE_RE.is_match(kind)
-}
-
 // ---------------------------------------------------------------------------------------------
 // Module parts (src/loader.ts, src/row.ts).
 
-fn module_inputs(m: &ModuleInput<'_>) -> Map<String, Value> {
+pub(crate) fn module_inputs(m: &ModuleInput<'_>) -> Map<String, Value> {
     let entries: Vec<(String, Value)> = items(&m.analysis["params"])
         .iter()
         .map(|p| {
@@ -1057,7 +940,7 @@ fn module_inputs(m: &ModuleInput<'_>) -> Map<String, Value> {
     js_ordered_map(entries)
 }
 
-fn module_codecs(m: &ModuleInput<'_>) -> Map<String, Value> {
+pub(crate) fn module_codecs(m: &ModuleInput<'_>) -> Map<String, Value> {
     let entries: Vec<(String, Value)> = items(&m.analysis["columns"])
         .iter()
         .filter_map(|c| {
@@ -1094,7 +977,7 @@ fn json_codecs(m: &ModuleInput<'_>) -> Vec<String> {
     codecs.into_iter().map(String::from).collect()
 }
 
-fn module_non_finite(m: &ModuleInput<'_>) -> Vec<Value> {
+pub(crate) fn module_non_finite(m: &ModuleInput<'_>) -> Vec<Value> {
     if m.dialect == Dialect::Clickhouse {
         return Vec::new();
     }
@@ -1109,133 +992,20 @@ fn module_non_finite(m: &ModuleInput<'_>) -> Vec<Value> {
     items(&analysis["columns"]).iter().map(|c| json_numbers(&c["type"], m.dialect, decimal.as_deref()).unwrap_or(Value::Null)).collect()
 }
 
-fn writes_json(m: &ModuleInput<'_>) -> bool {
-    items(&m.analysis["params"]).iter().any(|p| {
-        p.get("members").is_some_and(|v| !v.is_null())
-            || kind(&p["type"]) == "json"
-            || (kind(&p["type"]) == "array" && kind(&p["type"]["element"]["type"]) == "json")
-    })
-}
-
-fn holds_arrays(m: &ModuleInput<'_>) -> bool {
-    if m.dialect != Dialect::Postgres {
-        return false;
-    }
-    last_of_each_name(items(&m.analysis["columns"])).into_iter().any(|c| {
-        let k = column_kind(&c["type"], Dialect::Postgres);
-        if m.allow_nested_arrays { holds_json_array(&k) } else { holds_array(&k) }
-    })
-}
-
-fn module_value_checks(m: &ModuleInput<'_>, inputs: &Map<String, Value>) -> Vec<(&'static str, &'static str)> {
-    let kinds: Vec<&str> = inputs
-        .values()
-        .filter(|i| i.get("members").is_none_or(Value::is_null))
-        .map(|i| i["kind"].as_str().unwrap_or_default())
-        .collect();
-    let non_finite = match m.dialect {
-        Dialect::Mysql | Dialect::Sqlite => !kinds.is_empty(),
-        Dialect::Postgres => items(&m.analysis["params"]).iter().any(|p| {
-            p.get("members").is_none_or(Value::is_null) && matches!(kind(&p["type"]), "float" | "decimal")
-        }),
-        Dialect::Clickhouse | Dialect::Sqlserver => false,
-    };
-    let mut out = Vec::new();
-    if kinds.iter().any(|k| TIME_RE.is_match(k)) {
-        out.push(("time", "timeCheck"));
-    }
-    if kinds.iter().any(|k| BYTES_RE.is_match(k)) {
-        out.push(("binary", "binaryCheck"));
-    }
-    if non_finite {
-        out.push(("nonFinite", "nonFiniteCheck"));
-    }
-    out
-}
-
-/// Computes `moduleImports` (src/loader.ts, `moduleImports`).
-pub(crate) fn module_imports(m: &ModuleInput<'_>) -> ModuleImports {
-    let inputs = module_inputs(m);
-    let codecs = module_codecs(m);
-    let libraries = module_libraries(m);
-    let decimal_lib = libraries.iter().find(|l| l.as_str() != "ip-address");
+/// The imports a module makes of the app's own packages: the libraries a codec builds values with.
+pub(crate) fn module_imports(libraries: &[String]) -> Vec<String> {
     let mut imports = Vec::new();
-    if let Some(lib) = decimal_lib {
+    if let Some(lib) = libraries.iter().find(|l| l.as_str() != "ip-address") {
         imports.push(format!("import ReyloDecimal from {};", js_string(lib)));
     }
     if libraries.iter().any(|l| l == "ip-address") {
         imports.push(r#"import * as ReyloIpAddress from "ip-address";"#.into());
     }
-    if m.dialect == Dialect::Sqlserver && !items(&m.analysis["params"]).is_empty() {
-        imports.push(r#"import ReyloMssql from "mssql";"#.into());
-    }
-    let checked = items(&m.analysis["params"]).iter().any(|p| {
-        p.get("schema").is_some_and(|v| !v.is_null())
-            || p.get("cast").is_some_and(|v| !v.is_null())
-            || p.get("members").is_some_and(|v| !v.is_null())
-            || (kind(&p["type"]) == "json" && p["type"].get("schema").is_some_and(|v| !v.is_null()) && !is_true(&p["nullable"]))
-    });
-    let coded = !codecs.is_empty() || inputs.values().any(|i| i.get("codec").is_some_and(|v| !v.is_null())) || !json_codecs(m).is_empty();
-    let typed = m.dialect == Dialect::Postgres
-        && (items(&m.analysis["columns"]).iter().any(|c| holds_rare_kind(&column_kind(&c["type"], Dialect::Postgres)))
-            || items(&m.analysis["params"]).iter().any(|p| {
-                let k = column_kind(&p["type"], Dialect::Postgres);
-                if p.get("members").is_none_or(Value::is_null) {
-                    holds_rare_kind(&k) || holds_whole_arrays(&p["type"])
-                } else {
-                    MONEY_RE.is_match(&k)
-                }
-            }));
-    let mut kinds = BTreeSet::new();
-    if m.dialect == Dialect::Postgres {
-        for c in items(&m.analysis["columns"]) {
-            scalar_kinds(&column_kind(&c["type"], Dialect::Postgres), &mut kinds);
-        }
-    }
-    let readers: Vec<(String, &'static str)> = kinds.into_iter().filter_map(|k| Some((k.clone(), reader_export(&k)?))).collect();
-    let value_checks = module_value_checks(m, &inputs);
-    let dimensions = holds_arrays(m);
-    let non_finite = module_non_finite(m);
-
-    let mut pieces: Vec<String> = Vec::new();
-    if dimensions {
-        pieces.push("arrayDimensions".into());
-    }
-    if checked {
-        pieces.push("checks".into());
-    }
-    if coded {
-        pieces.push("codecRuntime".into());
-    }
-    if typed {
-        pieces.push("postgresTypes".into());
-    }
-    let mut seen_readers: Vec<&'static str> = Vec::new();
-    for (_, piece) in &readers {
-        if !seen_readers.contains(piece) {
-            seen_readers.push(*piece);
-            pieces.push((*piece).to_string());
-        }
-    }
-    if non_finite.iter().any(|at| !at.is_null()) {
-        pieces.push("jsonNumbers".into());
-    }
-    if writes_json(m) {
-        pieces.push("jsonWriter".into());
-    }
-    for (_, piece) in &value_checks {
-        pieces.push((*piece).to_string());
-    }
-    if let Some(drivers) = m.drivers {
-        for d in drivers {
-            pieces.push(d.clone());
-        }
-    }
-    ModuleImports { checked, coded, typed, readers, value_checks, dimensions, pieces, imports, libraries }
+    imports
 }
 
 /// The row builder expression (src/row.ts, `rowSource`).
-fn row_source(names: &[String]) -> String {
+pub(crate) fn row_source(names: &[String]) -> String {
     let props: Vec<String> = names
         .iter()
         .enumerate()
@@ -1244,8 +1014,8 @@ fn row_source(names: &[String]) -> String {
     format!("(v) => ({{ {} }})", props.join(", "))
 }
 
-/// A JSON value as module source, wrapping `__proto__` payloads in `JSON.parse(...)` (src/loader.ts, `literal`).
-fn literal(value: &Value) -> String {
+/// A JSON value as module source, wrapping `__proto__` payloads in `JSON.parse(...)`.
+pub(crate) fn literal(value: &Value) -> String {
     let text = value.to_string();
     if text.contains(r#""__proto__""#) {
         format!("JSON.parse({})", js_string(&text))
@@ -1254,157 +1024,17 @@ fn literal(value: &Value) -> String {
     }
 }
 
-/// Names for the values a module holds outside the definition (src/loader.ts, `moduleDefinition`).
-pub(crate) struct DefinitionNames<'a> {
-    pub(crate) raw: String,
-    pub(crate) sql: String,
-    pub(crate) params: String,
-    pub(crate) piece_prefix: &'a str,
-}
-
-impl<'a> DefinitionNames<'a> {
-    fn piece(&self, name: &str) -> String {
-        if self.piece_prefix.is_empty() {
-            name.to_string()
-        } else {
-            format!("{}{name}", self.piece_prefix)
-        }
-    }
-}
-
-/// The object passed to `define*Query(...)` (src/loader.ts, `moduleDefinition`).
-pub(crate) fn module_definition(m: &ModuleInput<'_>, names: &DefinitionNames<'_>, multiline: bool) -> String {
-    let inputs = module_inputs(m);
-    let columns: Vec<Value> = items(&m.analysis["columns"])
-        .iter()
-        .map(|c| {
-            let k = column_kind(&c["type"], m.dialect);
-            let beside = c.get("delimiter").filter(|v| !v.is_null()).or_else(|| c.get("described").filter(|v| !v.is_null()));
-            match beside {
-                None => json!([c["name"], k]),
-                Some(b) => json!([c["name"], k, b]),
-            }
-        })
-        .collect();
-    let col_names: Vec<String> = items(&m.analysis["columns"]).iter().map(|c| c["name"].as_str().unwrap_or_default().to_string()).collect();
-    let non_finite = module_non_finite(m);
-    let has_non_finite = non_finite.iter().any(|at| !at.is_null());
-    let codecs = module_codecs(m);
-    let mi = module_imports(m);
-    let decimal_lib = mi.libraries.iter().find(|l| l.as_str() != "ip-address");
-    let mut handed: Vec<&str> = Vec::new();
-    if decimal_lib.is_some() {
-        handed.push("decimal: ReyloDecimal");
-    }
-    if mi.libraries.iter().any(|l| l == "ip-address") {
-        handed.push("inet: ReyloIpAddress");
-    }
-    if m.dialect == Dialect::Sqlserver && !items(&m.analysis["params"]).is_empty() {
-        // Defer reading `ReyloMssql.TYPES` until execution so bundlers treat the call as pure and
-        // can tree-shake unused SQL Server queries when `mssql` is external.
-        handed.push("get mssql() { return ReyloMssql.TYPES; }");
-    }
-    let text = compiled_text(m.analysis);
-    let structured: Vec<Value> = items(&m.analysis["structured"])
-        .iter()
-        .map(|s| {
-            let lists: Vec<Value> = items(&s["lists"])
-                .iter()
-                .map(|l| {
-                    let start = utf16_offset(&text, l["start"].as_u64().unwrap_or(0) as usize);
-                    let end = utf16_offset(&text, l["end"].as_u64().unwrap_or(0) as usize);
-                    json!({ "start": start, "end": end, "entries": l["entries"] })
-                })
-                .collect();
-            json!({ "name": s["name"], "lists": lists })
-        })
-        .collect();
-    let cardinality = match m.analysis["cardinality"].as_str().unwrap_or("many") {
-        "at_most_one" => "maybeOne",
-        other => other,
-    };
-    let outer = m.analysis.get("outer").filter(|v| !v.is_null()).map(|o| {
-        let mut obj = o.clone();
-        if let Some(end) = o.get("end").and_then(Value::as_u64) {
-            obj["end"] = json!(utf16_offset(&text, end as usize));
-        }
-        obj.to_string()
-    });
-    let fields: [(&str, Option<String>); 31] = [
-        ("sql", Some(names.raw.clone())),
-        ("params", Some(names.params.clone())),
-        ("cardinality", Some(js_string(cardinality))),
-        ("readOnly", is_true(&m.analysis["readOnly"]).then(|| "true".into())),
-        ("value", is_true(&m.analysis["value"]).then(|| "true".into())),
-        ("text", Some(names.sql.clone())),
-        ("order", Some(m.analysis["rewritten"]["order"].to_string())),
-        ("marks", m.marks.as_ref().map(|ms| json!(ms).to_string())),
-        ("sqlMode", m.analysis.get("sqlMode").filter(|v| !v.is_null()).map(Value::to_string)),
-        ("inputs", Some(literal(&Value::Object(inputs)))),
-        ("columns", Some(literal(&Value::Array(columns)))),
-        ("codecs", (!codecs.is_empty()).then(|| literal(&Value::Object(codecs)))),
-        ("libraries", (!handed.is_empty()).then(|| format!("{{ {} }}", handed.join(", ")))),
-        ("codecRuntime", mi.coded.then(|| names.piece("codecRuntime"))),
-        ("postgresTypes", mi.typed.then(|| names.piece("postgresTypes"))),
-        (
-            "readers",
-            (!mi.readers.is_empty()).then(|| {
-                let pairs: Vec<String> = mi.readers.iter().map(|(k, p)| format!("{k}: {}", names.piece(p))).collect();
-                format!("{{ {} }}", pairs.join(", "))
-            }),
-        ),
-        ("row", (!col_names.is_empty()).then(|| row_source(&col_names))),
-        ("nonFinite", has_non_finite.then(|| literal(&Value::Array(non_finite)))),
-        ("jsonNumbers", has_non_finite.then(|| names.piece("jsonNumbers"))),
-        ("jsonWriter", writes_json(m).then(|| names.piece("jsonWriter"))),
-        ("dimensions", mi.dimensions.then(|| names.piece("arrayDimensions"))),
-        (
-            "valueChecks",
-            (!mi.value_checks.is_empty()).then(|| {
-                let pairs: Vec<String> = mi.value_checks.iter().map(|(c, p)| format!("{c}: {}", names.piece(p))).collect();
-                format!("{{ {} }}", pairs.join(", "))
-            }),
-        ),
-        ("key", m.analysis.get("key").filter(|v| !v.is_null()).map(Value::to_string)),
-        ("ordered", is_true(&m.analysis["ordered"]).then(|| "true".into())),
-        ("outer", outer),
-        ("structured", (!structured.is_empty()).then(|| literal(&Value::Array(structured)))),
-        ("source", Some(js_string(m.source))),
-        ("sqlcommenter", m.sqlcommenter.then(|| "true".into())),
-        ("nestedArrays", (m.allow_nested_arrays && m.dialect == Dialect::Postgres).then(|| "true".into())),
-        ("checks", mi.checked.then(|| names.piece("checks"))),
-        (
-            "drivers",
-            m.drivers.map(|ds| {
-                let mapped: Vec<String> = ds.iter().map(|d| names.piece(d)).collect();
-                format!("[{}]", mapped.join(", "))
-            }),
-        ),
-    ];
-    let written: Vec<String> = fields
-        .into_iter()
-        .filter_map(|(name, value)| value.map(|v| if v == name { name.to_string() } else { format!("{name}: {v}") }))
-        .collect();
-    if multiline {
-        format!("{{\n{}}}", written.into_iter().map(|f| format!("  {f},\n")).collect::<String>())
-    } else {
-        format!("{{ {} }}", written.join(", "))
-    }
-}
-
-/// The full text of a bundler `.sql` module (src/loader.ts, `moduleCode`).
+/// The full text of a bundler `.sql` module.
 pub(crate) fn module_code(m: &ModuleInput<'_>) -> String {
-    let mi = module_imports(m);
-    let define = define_fn(m.dialect);
-    let mut all_pieces = vec![define.to_string()];
-    all_pieces.extend(mi.pieces);
-    let mut lines = vec![format!(r#"import {{ {} }} from "reylo/module";"#, all_pieces.join(", "))];
-    lines.extend(mi.imports);
-    lines.push(format!("export const sql = {};", js_string(&compiled_text(m.analysis))));
-    lines.push(format!("export const raw = {};", js_string(m.raw)));
+    let (statement, pieces) = module_statement(m, "sql", "", false);
+    let sql = compiled_text(m.analysis);
+    let named: Vec<&str> = std::iter::once("query").chain(pieces).collect();
+    let mut lines = vec![format!(r#"import {{ {} }} from "reylo/module";"#, named.join(", "))];
+    lines.extend(module_imports(&module_libraries(m)));
+    lines.push(format!("export const sql = {};", js_string(&sql)));
+    lines.push(if m.raw == sql { "export const raw = sql;".into() } else { format!("export const raw = {};", js_string(m.raw)) });
     lines.push(format!("export const params = {};", json!(m.params)));
-    let names = DefinitionNames { raw: "raw".into(), sql: "sql".into(), params: "params".into(), piece_prefix: "" };
-    lines.push(format!("export default /* @__PURE__ */ {define}({});", module_definition(m, &names, false)));
+    lines.push(format!("export default /* @__PURE__ */ query({FORMAT}, {statement}{});", if m.raw == sql { "" } else { ", raw" }));
     lines.push(String::new());
     lines.join("\n")
 }
@@ -1504,11 +1134,6 @@ pub(crate) fn handle_emit(request: &Value) -> Value {
     let codecs = input_val.get("codecs").unwrap_or(&Value::Null);
     let sqlcommenter = is_true(&input_val["sqlcommenter"]);
     let allow_nested_arrays = is_true(&input_val["allowNestedArrays"]);
-    let drivers: Option<Vec<String>> = input_val
-        .get("drivers")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect());
-
     let m = ModuleInput {
         analysis,
         raw,
@@ -1519,20 +1144,8 @@ pub(crate) fn handle_emit(request: &Value) -> Value {
         codecs,
         sqlcommenter,
         allow_nested_arrays,
-        drivers: drivers.as_deref(),
     };
-    let mi = module_imports(&m);
-    let code = module_code(&m);
-    json!({
-        "status": "emitted",
-        "code": code,
-        "imports": mi.imports,
-        "libraries": mi.libraries,
-        "pieces": mi.pieces,
-        "checked": mi.checked,
-        "coded": mi.coded,
-        "typed": mi.typed,
-    })
+    json!({ "status": "emitted", "code": module_code(&m), "libraries": module_libraries(&m) })
 }
 
 #[cfg(test)]

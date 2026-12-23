@@ -88,10 +88,10 @@ for (const name of ["rollup", "rollup filtered", "rollup recovery", "rollup star
     // failed build will recover to before measuring selector changes alone.
     const recovery = name === "rollup recovery" || name === "rollup recovery startup";
     if (recovery) unlinkSync(join(repo, ".env"));
-    else await sqlModule(query, sql, app);
+    else await sqlModule(query, sql);
     for (const [path, text] of recovery ? [] : selectors) {
       writeFileSync(path, text);
-      await sqlModule(query, sql, app);
+      await sqlModule(query, sql);
       unlinkSync(path);
     }
     await releaseConnections();

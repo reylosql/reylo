@@ -162,7 +162,7 @@ function projectOf(tsconfig: Opened, from: string): Promise<Project> {
       let shared = tsconfig.projects.get(key);
       if (!shared) {
         const sessionKey = resolved.file && resolved.dialect !== "sqlite" && !resolved.error
-          ? JSON.stringify([real(resolved.file), real(resolved.root), resolved.cache, resolved.dialect, resolved.url, resolved.requireLive, resolved.strictParams, resolved.allowNestedArrays, resolved.brandIds, resolved.sqlcommenter, resolved.codecs, resolved.drivers])
+          ? JSON.stringify([real(resolved.file), real(resolved.root), resolved.cache, resolved.dialect, resolved.url, resolved.requireLive, resolved.strictParams, resolved.allowNestedArrays, resolved.brandIds, resolved.sqlcommenter, resolved.codecs])
           : key;
         let session = tsconfig.sessions.get(sessionKey);
         const reused = session !== undefined;

@@ -1,6 +1,7 @@
 // pg-promise against the shared local Postgres: the db object, a task, a tx, and a nested tx
-// (pg-promise runs a tx inside a tx as a savepoint).
-import { args, callbackTx, notRun, requireFrom, runJob } from "../lib/harness.ts";
+// (pg-promise runs a tx inside a tx as a savepoint), and a task inside BEGIN/COMMIT by hand, through
+// reylo/pg-promise.
+import { args, callbackTx, manualTx, notRun, requireFrom, runJob } from "../lib/harness.ts";
 
 const a = args();
 const meta = { pkg: "pg-promise", version: a.version!, target: "Postgres 14 (local)" };
@@ -21,6 +22,7 @@ await runJob(meta, async () => {
   return {
     ...meta,
     dialect: "postgres",
+    adapter: "pg-promise",
     count: async (tag) => (await db.one("select count(*)::int as n from driver_matrix.scratch where tag = $1", [tag])).n,
     shapes: [
       { name: "db", kind: "async", scope: (fn) => fn(db) },
@@ -41,6 +43,22 @@ await runJob(meta, async () => {
           (fn) => begin((t) => t.tx(fn)),
           (t2, fn) => t2.tx(fn),
         ),
+      },
+      {
+        name: "db.task(t) in BEGIN/COMMIT",
+        kind: "async",
+        tx: manualTx({
+          // A task, held open until its release.
+          open: () =>
+            new Promise((resolve, reject) => {
+              const task = db.task((t: any) => new Promise<void>((done) => resolve({ client: t, release: () => (done(), task) })));
+              task.catch(reject);
+            }),
+          begin: (t) => t.none("BEGIN"),
+          commit: (t) => t.none("COMMIT"),
+          rollback: (t) => t.none("ROLLBACK"),
+          exec: (t, sql) => t.none(sql),
+        }),
       },
     ],
     close: () => pgp.end(),

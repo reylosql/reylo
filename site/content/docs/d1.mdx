@@ -72,13 +72,13 @@ Pass the binding, or a session from `.withSession()`:
 
 ```ts twoslash tab="worker.ts"
 import type { D1Database } from "@cloudflare/workers-types";
+import { reylo } from "reylo/d1";
 import getUser from "./get_user.sql";
 
 export default {
   async fetch(request: Request, env: { DB: D1Database }) {
-    const user = await getUser.run(env.DB, { id: 1 });
-    const sameUser = await getUser.run(env.DB.withSession(), { id: 1 });
-    return Response.json(user);
+    const db = reylo(env.DB);
+    return Response.json(await db.run(getUser, { id: 1 }));
   },
 };
 ```
@@ -89,23 +89,24 @@ select id, name, email from users where id = :id
 
 D1 differs from SQLite in three ways:
 
-- D1 has no transaction a query can join. Run multiple queries atomically with [`batch()`](#batches).
+- D1 has no `.transaction()`. Run several queries atomically with [`.batch()`](#batches).
 - D1 rounds an integer past 2^53, so Reylo throws an error rather than return it, even for a `BIGINT` column. A whole number from 2^53 to 2^63 in a column with no type throws too, since it may be such an integer.
 - D1 sends rows as JSON, so a `REAL` infinity returns as `null` and `-0` as `0`. It also sends an infinity parameter as `null`, so Reylo refuses `Infinity` and `-Infinity` parameters on D1.
 
 ## Batches [preview]
 
-Pass bound queries to `batch()` to run them atomically on D1:
+To run several queries atomically on D1, bind each one's parameters and pass them to `.batch()`:
 
 ```ts twoslash tab="worker.ts"
 import type { D1Database } from "@cloudflare/workers-types";
-import { batch } from "reylo";
+import { reylo } from "reylo/d1";
 import getUser from "./get_user.sql";
 import setEmail from "./set_email.sql";
 
 export default {
   async fetch(request: Request, env: { DB: D1Database }) {
-    const [, , user] = await batch(env.DB, [
+    const db = reylo(env.DB);
+    const [, , user] = await db.batch([
       setEmail.bindParams({ id: 1, email: null }),
       setEmail.bindParams({ id: 2, email: "ada@example.com" }),
       getUser.bindParams({ id: 2 }),
@@ -119,7 +120,7 @@ export default {
 update users set email = :email where id = :id
 ```
 
-Pass a D1 binding, a session from `.withSession()`, or a Drizzle connection over D1. See [`batch()`](/docs/typescript/api#batch) for return types, error handling, and other supported drivers.
+Sessions from `.withSession()` and Drizzle connections over D1 also support `.batch()`. See [`.batch()`](/docs/typescript/api#batch) for return types, error handling, and other supported drivers.
 
 <Callout title="Blocked functions">
 

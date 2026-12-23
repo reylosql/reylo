@@ -12,7 +12,7 @@ import { migrationsRoot, pluginOptions, type PluginOptions } from "./plugin-opti
 
 type LoaderContext = {
   resourcePath: string;
-  /** The directory the build takes as its root, webpack's `context` (Turbopack's project root): the app whose drivers a module passes. */
+  /** The directory the build takes as its root, webpack's `context` (Turbopack's project root), whose project's migrations the bundle carries. */
   rootContext?: string;
   _compilation?: Compilation;
   _compiler?: Compiler;
@@ -128,14 +128,13 @@ export default function reyloSqlLoader(this: LoaderContext, source: string, map?
         check(compilation, t.finishBuild);
       });
     }
-    return t.bundledModule(this.resourcePath, sql, root, compilation);
+    return t.bundledModule(this.resourcePath, sql, compilation);
   }).then(
     (result) => {
       // A new analysis of the statement (the type check's, after a migration) rebuilds the module,
       // and so does a change to the project file or a `.env` file, which the module's text reads.
       for (const file of result.watched) this.addDependency(file);
       for (const file of result.missing) (this.addMissingDependency ?? this.addDependency).call(this, file);
-      for (const dir of result.directories) this.addDependency(dir);
       if ("error" in result) return done(result.error);
       this.addDependency(result.entry);
       done(null, result.code);
