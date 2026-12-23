@@ -168,9 +168,22 @@ Applying to mysql://app@db.example.com:3306/app
     reylo migrate deploy
 ```
 
-Adding the comment leaves the lock checksum unchanged. Reylo checks migrations with a single statement. It skips empty tables, tables the same deploy creates or renames, and statements that set `LOCK` themselves or rename the table.
+Adding the comment leaves the lock checksum unchanged. Reylo checks migrations with a single statement. It skips:
 
-If Reylo can't ask, the migration runs as written with a warning. That happens on Vitess and PlanetScale, if your user can't `SELECT` from the table, or if the migration has a `/*!80000 … */` version comment.
+- Empty tables, and tables the same deploy creates or renames
+- Statements that set `LOCK` themselves or rename the table
+
+If Reylo can't ask, the migration runs as written with a warning. That happens:
+
+- On Vitess and PlanetScale
+- If your user can't `SELECT` from the table
+- If the migration has a `/*!80000 … */` version comment
+
+MySQL cancels the check before it changes anything, with a few exceptions:
+
+- **Another session is altering the table**, or one linked to it by a foreign key. A change that blocks writes can pass the check.
+- **The check loses its connection.** MySQL may make the change, so the deploy stops. Run `reylo migrate deploy --dry-run` to see what was applied, then `reylo migrate history push` to record it.
+- **An `ALTER TABLE` changes nothing**, such as dropping an index and adding it back. It runs with `LOCK=NONE`, which stops a replica that can't accept it. Setting `shadow_url` doesn't prevent this, but the `-- blocks writes` comment does.
 
 ### Combined table changes
 
