@@ -1307,6 +1307,8 @@ struct From<'a> {
     /// name reads the merged column, which is of a type common to both sides and neither one's.
     using: Vec<String>,
     natural: bool,
+    /// The aliases of USING joins' merged columns (`using (id) as k`), which are of either side.
+    using_aliases: Vec<String>,
     /// Why no closure holds over this FROM at all.
     refused: Option<&'static str>,
     /// The statement's own WITH queries, whose statements a subquery or a WITH query reads.
@@ -1396,7 +1398,7 @@ pub(crate) fn conjuncts_of(node: &protobuf::Node) -> Vec<&protobuf::Node> {
 impl<'a> From<'a> {
     fn read(s: &'a SelectStmt, catalog: &Catalog) -> From<'a> {
         let ctes = with_names(s.with_clause.as_ref()).chain(catalog.enclosing_ctes.iter()).cloned().collect();
-        let mut from = From { items: Vec::new(), conjuncts: Vec::new(), outer: Vec::new(), clause: &s.from_clause, level: OnceCell::new(), ctes, using: Vec::new(), natural: false, refused: None, with: s.with_clause.as_ref(), one_row_ins: OnceCell::new() };
+        let mut from = From { items: Vec::new(), conjuncts: Vec::new(), outer: Vec::new(), clause: &s.from_clause, level: OnceCell::new(), ctes, using: Vec::new(), natural: false, using_aliases: Vec::new(), refused: None, with: s.with_clause.as_ref(), one_row_ins: OnceCell::new() };
         from.joins(&s.from_clause, catalog);
         if let Some(w) = s.where_clause.as_deref() {
             for node in conjuncts_of(w) {
@@ -1414,7 +1416,7 @@ impl<'a> From<'a> {
         let (alias, renamed) = rv.alias.as_ref().map_or_else(|| (rv.relname.clone(), false), |a| (a.aliasname.clone(), !a.colnames.is_empty()));
         let item = Item { alias, source: Source::Relation(rv), nullable: false, proven_one: false, renamed, columns: Vec::new() };
         let conjuncts = where_clause.into_iter().flat_map(conjuncts_of).map(|node| Conjunct { node, may_pin: None, inner: true }).collect();
-        let mut from = From { items: vec![item], conjuncts, outer: Vec::new(), clause: joined, level: OnceCell::new(), ctes, using: Vec::new(), natural: false, refused: None, with, one_row_ins: OnceCell::new() };
+        let mut from = From { items: vec![item], conjuncts, outer: Vec::new(), clause: joined, level: OnceCell::new(), ctes, using: Vec::new(), natural: false, using_aliases: Vec::new(), refused: None, with, one_row_ins: OnceCell::new() };
         from.joins(joined, catalog);
         from
     }
@@ -1475,6 +1477,7 @@ impl<'a> From<'a> {
                 let kind = j.jointype;
                 self.natural |= j.is_natural;
                 self.using.extend(j.using_clause.iter().filter_map(|n| field_name(n).map(String::from)));
+                self.using_aliases.extend(j.join_using_alias.iter().map(|a| a.aliasname.clone()));
                 let (left, right) = if kind == JoinType::JoinLeft as i32 {
                     (nullable, true)
                 } else if kind == JoinType::JoinRight as i32 {
@@ -1604,7 +1607,8 @@ impl<'a> From<'a> {
         // join's ON is no such condition inside an outer join's side.
         let every_row = |c: &&Conjunct| c.inner && c.may_pin.as_ref().is_none_or(|sides| !self.outer.iter().any(|join| sides.iter().all(|k| join.0.contains(k))));
         let strict: Vec<Vec<infer::Strict>> = if self.outer.is_empty() { Vec::new() } else { self.conjuncts.iter().filter(every_row).map(|c| infer::strict_in(c.node)).collect() };
-        let stands: Vec<bool> = (0..n).map(|i| constant || done[i] || !self.items[i].nullable || strict.iter().any(|s| self.null_in(s, i, catalog))).collect();
+        let present: Vec<bool> = (0..n).map(|i| !self.items[i].nullable || strict.iter().any(|s| self.null_in(s, i, catalog))).collect();
+        let stands: Vec<bool> = (0..n).map(|i| constant || done[i] || present[i]).collect();
         let turns = if constant { Vec::new() } else { self.turns(&varies, catalog) };
         loop {
             let mut changed = false;
@@ -1618,6 +1622,8 @@ impl<'a> From<'a> {
                 let pinned = match &item.source {
                     _ if item.proven_one => !per_row[i] || rest(),
                     Source::Relation(_) if per_row[i] => !constant && rest(),
+                    // A row of NULLs passes a key's CHECK, an IS NULL and `coalesce(code, 0) = 0`.
+                    Source::Relation(_) if constant && !present[i] => false,
                     Source::Relation(rv) => self.key_pinned(i, rv, &steady, constant, catalog) || self.derived_pinned(i, &keys[i], &steady, constant, catalog),
                     _ if constant && item.nullable => false,
                     Source::With(cte, recursive) => !*recursive && (with_query_at_most_one(cte, dialect, trust, inside(i)) || self.derived_pinned(i, &keys[i], &steady, constant, catalog)),
@@ -1678,6 +1684,7 @@ impl<'a> From<'a> {
     /// with it, by calls of the built-ins alone: what is NULL with that column is NULL where `i` is.
     fn null_in(&self, strict: &[infer::Strict], i: usize, catalog: &Catalog) -> bool {
         let built_in = |call: &infer::StrictCall| match call.kind {
+            _ if catalog.null_equals && call.null_equality() => false,
             Kind::Cast => catalog.cast_targets.as_ref().is_none_or(|targets| targets.contains(&call.name)),
             Kind::Function => !catalog.user_functions.contains(&call.name),
             _ => !catalog.user_operators.contains(&call.name),
@@ -1893,8 +1900,6 @@ impl<'a> From<'a> {
             let is_null = nulls_equal(key, predicate);
             !key.is_empty()
                 && key.iter().all(|part| checked_constant(catalog, &relation, part) || equated(part) || (is_null && self.conjuncts.iter().any(|c| usable(c) && self.tests_null(c.node, i, part))))
-                // A row of NULLs an outer join adds passes a CHECK and an IS NULL, but no equality.
-                && (!constant || !item.nullable || key.iter().any(equated))
                 && predicate.is_none_or(|p| self.restricts(i, p))
         })
     }
@@ -2395,6 +2400,9 @@ impl<'a> From<'a> {
             ([q, rest @ ..], 2) => {
                 if inner.iter().rev().any(|scope| scope.iter().any(|(alias, s)| alias == q && !matches!(s, Scoped::OwnWith))) {
                     return Some(());
+                }
+                if self.using_aliases.iter().any(|alias| alias == q) {
+                    return None;
                 }
                 if let Some(i) = self.items.iter().position(|it| it.alias == *q) {
                     out.push((i, rest.first().map(|c| c.to_string())));
@@ -5113,6 +5121,13 @@ mod tests {
         ] {
             assert_eq!(at(&c, &sql), Ok(()), "{sql}");
         }
+        // A column a USING join merges, by the join's alias, is of either side.
+        assert!(at(&c, "select u.id from users u left join profiles r using (id) as k left join posts p on p.author_id = k.id and p.id = 1 where u.id = coalesce(p.author_id, 1)").is_err());
+        // `= null` is `is null` where the session says so, which a row of NULLs passes.
+        let null_post = format!("{post} where u.id = coalesce(p.author_id, 1) and p.title = null");
+        assert_eq!(at(&c, &null_post), Ok(()));
+        c.null_equals = true;
+        assert!(at(&c, &null_post).is_err());
         // A `+` or a cast of a user's may give NULL a value.
         c.user_operators.insert("+".into());
         assert!(at(&c, &format!("{post} where u.id = p.author_id + 0")).is_err());

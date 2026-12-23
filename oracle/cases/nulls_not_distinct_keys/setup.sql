@@ -9,3 +9,6 @@ create table pp (id int primary key, email text not null, deleted_at timestamptz
 create unique index pp_full on pp (email, deleted_at);
 create unique index pp_part on pp (email, deleted_at) nulls not distinct where flag;
 insert into pp values (1, 'a', null, false), (2, 'a', null, false);
+-- A row of NULLs a left join adds passes IS NULL too, beside the one row whose code is NULL.
+create table codes (id int primary key, owner int, code int, unique nulls not distinct (code));
+insert into codes values (1, 1, null), (2, 9, 5);

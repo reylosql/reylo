@@ -16,5 +16,6 @@ create table links (team int primary key, member int not null);
 insert into links values (2, 10), (3, 12);
 create table settings (id int primary key default 1 check (id = 1), tenant int, tag int);
 insert into settings values (1, 2, 7);
-create table codes (id int primary key, tenant int, code int, unique nulls not distinct (code));
-insert into codes values (1, 2, null), (2, 3, 5);
+create table norms (id int primary key, tenant int, code int);
+create unique index norms_code on norms ((coalesce(code, 0)));
+insert into norms values (1, 2, null), (2, 3, 5);
