@@ -575,11 +575,11 @@ test("Postgres: a lookup by key through a function named like its table returns 
       create function named.orgs(p_name text) returns setof public.orgs language sql stable begin atomic select * from public.orgs where name = p_name order by id; end;
     `).simple();
     const byKey = (await built(root, "by_key", "select id, name, note from api.orgs(:id)\n")).default;
-    assert.deepEqual({ ...((await byKey.run(sql, { id: 1 })) as object) }, { id: 1, name: "Acme", note: null });
-    assert.equal(await byKey.run(sql, { id: 7 }), null);
+    assert.deepEqual({ ...((await on(sql).run(byKey, { id: 1 })) as object) }, { id: 1, name: "Acme", note: null });
+    assert.equal(await on(sql).run(byKey, { id: 7 }), null);
     const byName = (await built(root, "by_name", "select id, name from named.orgs(:name)\n")).default;
-    assert.deepEqual([...((await byName.run(sql, { name: "Acme" })) as object[])].map((row) => ({ ...row })), [{ id: 1, name: "Acme" }, { id: 2, name: "Acme" }]);
-    assert.equal(((await byName.run(sql, { name: "none" })) as object[]).length, 0);
+    assert.deepEqual([...((await on(sql).run(byName, { name: "Acme" })) as object[])].map((row) => ({ ...row })), [{ id: 1, name: "Acme" }, { id: 2, name: "Acme" }]);
+    assert.equal(((await on(sql).run(byName, { name: "none" })) as object[]).length, 0);
   } finally {
     await closeSessions();
     await own.drop();
