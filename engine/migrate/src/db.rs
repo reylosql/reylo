@@ -305,8 +305,11 @@ impl Ran {
 struct Progress {
     /// Whether a statement of the script has run.
     ran: bool,
-    /// Whether one that commits by itself has, which nothing after it undoes. A `lock tables` commits
-    /// too, but changes nothing.
+    /// Whether one that may have changed something has: any but a `set` and a `lock tables`.
+    changed: bool,
+    /// Whether some of what it changed may be committed, which nothing after it undoes: by a statement
+    /// that commits what ran before it as it starts and itself as it ends, or by one that may have
+    /// done so before it failed, as a procedure's call or a text that holds more than one statement.
     committed: bool,
     /// The session's own mode, while a change's is set in its place.
     mode: Option<String>,
@@ -320,13 +323,12 @@ impl Progress {
         }
     }
 
-    /// A migration's failure, by its error's code ([`failed`]), but where the script has already left
-    /// something: a change it committed before a lock it gave up waiting for, or the session's mode.
+    /// A migration's failure, by its error's code ([`failed`]), but where the script may already have
+    /// left something: a change it committed, or the session's mode.
     fn told(&self, e: Error) -> Ran {
-        match failed(e, Dialect::Mysql) {
-            Ran::Waited(e) if self.committed => Ran::Partly(e),
-            ran if self.mode.is_some() => Ran::Partly(ran.into_error()),
-            ran => ran,
+        match self.committed || self.mode.is_some() {
+            true => Ran::Partly(e),
+            false => failed(e, Dialect::Mysql),
         }
     }
 }
@@ -442,6 +444,14 @@ pub(crate) fn failed(e: Error, d: Dialect) -> Ran {
         Some(b) => Ran::Broke(e, b),
         None => Ran::Failed(e),
     }
+}
+
+/// Whether MySQL answered that it refused the statement, after which nothing of it runs on: not where
+/// the connection was lost, which has no code of the server's, nor where the statement was stopped or
+/// lost behind a proxy that still answers, as Vitess does (`ER_SERVER_SHUTDOWN`, `ER_UNKNOWN_ERROR`,
+/// `ER_QUERY_INTERRUPTED`, `CR_SERVER_GONE_ERROR`, `CR_SERVER_LOST`, `ER_QUERY_TIMEOUT`).
+pub(crate) fn mysql_refused(e: &Error) -> bool {
+    e.code.as_deref().and_then(|c| c.parse::<u16>().ok()).is_some_and(|c| !matches!(c, 1053 | 1105 | 1317 | 2006 | 2013 | 3024))
 }
 
 impl From<Error> for Ran {
@@ -1081,6 +1091,10 @@ impl Db {
     async fn mysql_run(&mut self, sql: &str) -> Result<(), (Error, Progress)> {
         let (mut locked, mut at) = (false, Progress::default());
         for statement in crate::sql::split_statements(sql, Dialect::Mysql) {
+            let locks = crate::sql::locks_tables(&statement);
+            let commits = !locks && crate::sql::kind_of(&statement, Dialect::Mysql) == crate::sql::Kind::Commits;
+            let head = crate::sql::head(&statement, 1);
+            at.committed |= (commits && at.changed) || head == "CALL" || !crate::sql::one_to_mysql(&statement);
             let ran = async {
                 if crate::sql::alters_table(&statement) {
                     at.mode = self.make_strict().await?;
@@ -1103,8 +1117,9 @@ impl Db {
                 self.unlock(locked).await;
                 return Err((e, at));
             }
-            at.committed |= crate::sql::kind_of(&statement, Dialect::Mysql) == crate::sql::Kind::Commits && !crate::sql::locks_tables(&statement);
-            locked = (locked || crate::sql::locks_tables(&statement)) && !crate::sql::unlocks_tables(&statement);
+            at.committed |= commits;
+            at.changed |= !locks && head != "SET";
+            locked = (locked || locks) && !crate::sql::unlocks_tables(&statement);
         }
         Ok(())
     }

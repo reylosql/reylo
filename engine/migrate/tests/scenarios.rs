@@ -13346,6 +13346,15 @@ mod adversarial {
         assert_eq!(p.migrate().await, 1);
         assert_has!(p.output(), r"✗ The migration 20261027110000_change\.sql failed\n  [^\n]+\n  MySQL didn't confirm that its changes were rolled back, so check the rows it writes before running it again\.$");
         assert_eq!(p.rows("select count(*) as n from m").await[0].text("n"), "1");
+        // Reylo reads what follows a procedure with a `case` as part of it; MySQL runs the two apart.
+        p.file("20261027110000_change.sql", "create procedure p(x int)\nbegin\n  case x\n    when 1 then select 1;\n    else select 2;\n  end case;\nend;\nalter table t add column x nope;");
+        assert_eq!(p.migrate().await, 1);
+        assert_has!(p.output(), r"✗ The migration 20261027110000_change\.sql failed\n  [^\n]+\n  MySQL commits DDL as it runs, so part of it may already be applied\.");
+        p.exec("drop procedure p").await;
+        // A trigger's swap whose first change is refused leaves nothing.
+        p.file("20261027110000_change.sql", "lock tables t write;\nalter table t add column id int;\ndrop trigger t_touch;\nunlock tables;");
+        assert_eq!(p.migrate().await, 1);
+        assert_has!(p.output(), r"✗ The migration 20261027110000_change\.sql failed and was rolled back\n");
     }
 
     pub async fn a_table_comment_is_no_clause_of_its_table(mut p: P) {

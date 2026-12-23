@@ -741,7 +741,7 @@ re!(PG_BUILDS_INDEX, r"^CREATE (UNIQUE )?INDEX CONCURRENTLY\b");
 re!(MYSQL_DATA, r"^(INSERT|UPDATE|DELETE|REPLACE|SELECT|WITH|DO|TABLE|VALUES|CALL|SET)\b");
 re!(MYSQL_LOCK, r"^LOCK TABLES?$");
 re!(MYSQL_UNLOCK, r"^UNLOCK TABLES?$");
-re!(MYSQL_SET_COMMITS, r"^SET (PASSWORD|DEFAULT ROLE)\b|^SET\b.*\bAUTOCOMMIT\b");
+re!(MYSQL_SET_COMMITS, r"^SET (PASSWORD|DEFAULT ROLE)\b");
 re!(TSQL_TRANSACTION_CONTROL, r"^(BEGIN (TRAN|TRANSACTION|DISTRIBUTED)|COMMIT|ROLLBACK|SAVE (TRAN|TRANSACTION))\b");
 re!(TSQL_ALONE, r"^((CREATE|ALTER|DROP) DATABASE|BACKUP|RESTORE|RECONFIGURE|(CREATE|ALTER|DROP) FULLTEXT (INDEX|CATALOG)|ALTER DATABASE)\b");
 
@@ -753,30 +753,46 @@ const MYSQL_SERVER_SCOPES: &[&str] = &["GLOBAL", "PERSIST", "PERSIST_ONLY"];
 /// keyword (`set global x`) or a prefix (`set @@global.x`), first or after a comma. A value that
 /// reads `@@global.x` assigns nothing.
 fn sets_server(statement: &Statement) -> bool {
+    let scoped = |w: String| MYSQL_SERVER_SCOPES.contains(&w.as_str());
+    set_targets(statement).iter().any(|t| scoped(word(t, 0)) || (word(t, 0) == "@" && word(t, 1) == "@" && scoped(word(t, 2)) && word(t, 3) == "."))
+}
+
+/// Whether a MySQL `SET` assigns the session's `autocommit`, which commits when it is turned on.
+fn sets_autocommit(statement: &Statement) -> bool {
+    set_targets(statement).iter().any(|t| {
+        let name = match (word(t, 0).as_str(), word(t, 1).as_str()) {
+            ("@", "@") if word(t, 3) == "." => 4,
+            ("@", "@") => 2,
+            ("SESSION" | "LOCAL", _) => 1,
+            _ => 0,
+        };
+        word(t, name).trim_matches('`') == "AUTOCOMMIT"
+    })
+}
+
+/// The word or symbol at `k`, empty past the end.
+fn word(tokens: &[Token], k: usize) -> String {
+    tokens.get(k).map(|t| t.text.to_ascii_uppercase()).unwrap_or_default()
+}
+
+/// What a MySQL `SET` assigns: its tokens from each target on, first or after a comma; none for
+/// another statement.
+fn set_targets(statement: &Statement) -> Vec<&[Token]> {
     let t = &statement.tokens;
-    if t.first().map(Token::upper).as_deref() != Some("SET") {
-        return false;
+    if word(t, 0) != "SET" {
+        return vec![];
     }
-    let scoped = |k: usize| t.get(k).is_some_and(|w| MYSQL_SERVER_SCOPES.contains(&w.upper().as_str()));
-    let symbol = |k: usize, text: &str| t.get(k).is_some_and(|s| s.kind == TokenKind::Symbol && s.text == text);
-    let (mut depth, mut target) = (0usize, true);
-    for k in 1..t.len() {
-        if symbol(k, "(") {
-            depth += 1;
-        } else if symbol(k, ")") {
-            depth = depth.saturating_sub(1);
-        } else if symbol(k, ",") && depth == 0 {
-            target = true;
-            continue;
-        }
-        if target {
-            if scoped(k) || (symbol(k, "@") && symbol(k + 1, "@") && scoped(k + 2) && symbol(k + 3, ".")) {
-                return true;
-            }
-            target = false;
+    let mut depth = 0usize;
+    let mut targets = vec![&t[1..]];
+    for (k, x) in t.iter().enumerate().skip(1).filter(|(_, x)| x.kind == TokenKind::Symbol) {
+        match x.text.as_str() {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            "," if depth == 0 => targets.push(&t[k + 1..]),
+            _ => {}
         }
     }
-    false
+    targets
 }
 
 /// Whether a Postgres CLUSTER or REPACK refuses a transaction block: one of every table, with no
@@ -859,7 +875,7 @@ pub fn kind_of(statement: &Statement, dialect: Dialect) -> Kind {
         // transaction; every other one (DDL, account and table maintenance statements, and the SET
         // of a password, a server setting or autocommit) commits the transaction around it.
         Dialect::Mysql => {
-            if MYSQL_DATA.is_match(&h) && !MYSQL_SET_COMMITS.is_match(&h) && !sets_server(statement) {
+            if MYSQL_DATA.is_match(&h) && !MYSQL_SET_COMMITS.is_match(&h) && !sets_server(statement) && !sets_autocommit(statement) {
                 Kind::Transactional
             } else {
                 Kind::Commits
@@ -997,11 +1013,20 @@ fn opens_late(sql: &str) -> Option<String> {
     None
 }
 
-/// Whether a MySQL file run in a transaction may commit part of itself before it ends, however a server
-/// reads it: by a statement that commits, as `init.sql`'s DDL does, or by a procedure it calls, whose
-/// body may.
-pub(crate) fn commits_inside(sql: &str) -> bool {
-    read_every_way(sql, Dialect::Mysql).iter().flatten().any(|s| kind_of(s, Dialect::Mysql) == Kind::Commits || head(s, 1) == "CALL")
+/// Whether a MySQL file has a statement that commits, however a server reads it.
+pub(crate) fn commits(sql: &str) -> bool {
+    read_every_way(sql, Dialect::Mysql).iter().flatten().any(|s| kind_of(s, Dialect::Mysql) == Kind::Commits)
+}
+
+/// Whether MySQL reads a statement as one too. [`split_statements`] can take what follows a procedure
+/// with a `case` into it, and the server then runs each of them, so one that holds a `;` is one only
+/// where MySQL's grammar reads it so.
+pub(crate) fn one_to_mysql(statement: &Statement) -> bool {
+    if !statement.text.contains(';') {
+        return true;
+    }
+    let tree = syntax::mysql::parse_tree_with(&statement.text, Default::default());
+    tree.errors.is_empty() && syntax::statements(syntax::Dialect::Mysql, &tree).len() == 1
 }
 
 /// Whether the file runs outside a transaction: one statement that cannot run in one, or MySQL's
@@ -1852,6 +1877,10 @@ mod tests {
         assert_eq!(atomicity_problem("set session sql_mode = ''; update a set x = 1", Dialect::Mysql), None);
         assert_eq!(atomicity_problem("call refresh_totals(); insert into a values (1)", Dialect::Mysql), None);
         assert!(atomicity_problem("set autocommit = 1; insert into a values (1)", Dialect::Mysql).unwrap().contains("a file of its own"));
+        for set in ["set foreign_key_checks = 0, unique_checks = 0, autocommit = 1", "set @a = f(1, 2), session autocommit = 1", "set @@autocommit = 1", "set @a = 1, @@session.autocommit = 1"] {
+            assert!(atomicity_problem(&format!("{set}; insert into a values (1)"), Dialect::Mysql).is_some(), "{set}");
+        }
+        assert_eq!(atomicity_problem("set @old = @@autocommit, @autocommit = 1, unique_checks = 0; insert into a values (1)", Dialect::Mysql), None);
         assert!(atomicity_problem("set password = 'x'; insert into a values (1)", Dialect::Mysql).unwrap().contains("a file of its own"));
         // DDL under `lock tables` is one change, run outside a transaction; anything else beside the
         // lock is not.

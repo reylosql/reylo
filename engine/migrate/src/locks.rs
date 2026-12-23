@@ -4587,11 +4587,18 @@ mod tests {
             let sent = sent.lock().unwrap();
             sent.iter().filter(|s| s.starts_with(first)).count()
         }
-        fn counted(sql: &str, count: &str) -> Result<Vec<crate::db::Row>, Error> {
+        // The warnings counted after the statement that waited, whose own error is one, and after the rollback.
+        fn counted(sql: &str, waited: &str, back: &str) -> Result<Vec<crate::db::Row>, Error> {
+            std::thread_local!(static BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
             match sql {
-                "select @@warning_count" if count.is_empty() => Err(Error::new("Connection lost".into())),
-                "select @@warning_count" => Ok(vec![crate::db::Row::new(vec!["n".into()], vec![Some(count.into())])]),
-                _ => waits(sql, "update"),
+                "select @@warning_count" => match if BACK.get() { back } else { waited } {
+                    "" => Err(Error::new("Connection lost".into())),
+                    count => Ok(vec![crate::db::Row::new(vec!["n".into()], vec![Some(count.into())])]),
+                },
+                _ => {
+                    BACK.set(sql == "rollback" || (BACK.get() && sql == "show warnings"));
+                    waits(sql, "update")
+                }
             }
         }
         let swap = "lock tables users write;\nalter table users add column n int;\ndrop trigger users_touch;\ncreate trigger users_touch before update on users for each row set new.n = 1;\nunlock tables;\n";
@@ -4599,9 +4606,19 @@ mod tests {
         assert_eq!(runs(|sql| waits(sql, "alter table"), swap, "alter table").await, 10);
         assert_eq!(runs(|sql| waits(sql, "alter table"), "alter table users add column n int", "alter table").await, 10);
         let data = "insert into log values (1);\nupdate users set n = 1;\n";
-        assert_eq!(runs(|sql| counted(sql, "0"), data, "insert").await, 10);
-        assert_eq!(runs(|sql| counted(sql, "1"), data, "insert").await, 1);
-        assert_eq!(runs(|sql| counted(sql, ""), data, "insert").await, 1);
+        assert_eq!(runs(|sql| counted(sql, "1", "0"), data, "insert").await, 10);
+        assert_eq!(runs(|sql| counted(sql, "1", "1"), data, "insert").await, 1);
+        assert_eq!(runs(|sql| counted(sql, "1", ""), data, "insert").await, 1);
+        // With `innodb_rollback_on_timeout`, the wait rolls back and warns itself, and the rollback after doesn't.
+        assert_eq!(runs(|sql| counted(sql, "2", "0"), data, "insert").await, 1);
+        // What follows a procedure with a `case` is sent with it, so the procedure may be in place.
+        let hidden = "create procedure p(x int) begin case x when 1 then select 1; else select 2; end case; end; alter table users add column n int;";
+        assert_eq!(runs(|sql| waits(sql, "create procedure"), hidden, "create procedure").await, 1);
+        assert_eq!(runs(|sql| waits(sql, "create procedure"), "create procedure p() begin select 1; select 2; end;", "create procedure").await, 10);
+        // A procedure called may have committed before it waited, but not a statement before the call.
+        let called = "update users set n = 1;\ncall refresh();\n";
+        assert_eq!(runs(|sql| counted(sql, "1", "0"), called, "update").await, 10);
+        assert_eq!(runs(|sql| waits(sql, "call"), called, "update").await, 1);
     }
 
     /// An index built beside the rest is the answer itself: InnoDB's ids, which MySQL leaves unanswered
