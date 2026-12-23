@@ -398,12 +398,12 @@ fn within(a: &Type, b: &Type) -> bool {
             }
             _ => false,
         },
-        // An enum's labels: among another enum's, or text that only a size or the code points
-        // limit, which each label is held to.
+        // An enum's labels: among another enum's, or text that holds the type they are of, or that
+        // only a size or the code points limit, which each label is held to.
         (Kind::Enum(e) | Kind::Literal(e), Kind::Enum(f) | Kind::Literal(f)) => within(&e.ty, &f.ty) && e.values.iter().all(|v| f.values.iter().any(|w| w.value == v.value)),
         (Kind::Enum(e) | Kind::Literal(e), Kind::String(t)) => {
             let plain = t.pattern.is_none() && t.media_type.is_none() && t.encoding.is_none() && t.size.as_ref().is_none_or(|s| s.unit.is_none() && s.exact.is_none());
-            matches!(e.ty.kind, Kind::String(_)) && plain && e.values.iter().all(|v| b.holds(&v.value))
+            matches!(e.ty.kind, Kind::String(_)) && (within(&e.ty, b) || plain && e.values.iter().all(|v| b.holds(&v.value)))
         }
         _ => false,
     }
@@ -562,6 +562,10 @@ mod tests {
         assert!(within(&action, &mood) && !within(&mood, &action));
         let slug = Type::from(Kind::String(StringType { pattern: Some("^[a-z]+$".into()), ..StringType::default() }));
         assert!(!within(&mood, &slug) && !within(&mood, &Type::json()));
+        // SQLite's text names its encoding, as the strings a CHECK lists of it do.
+        let utf8 = Type::from(Kind::String(StringType { encoding: Some("UTF-8".into()), ill_formed: true, ..StringType::default() }));
+        let status = Type::one_of(utf8.clone(), vec!["open".into(), "paid".into()]);
+        assert!(within(&status, &utf8) && !within(&utf8, &status));
         // Bound as the statement binds it, with the narrowest's values.
         let labeled = |t: Type, l: &str| Type { label: Some(l.into()), ..t };
         assert_eq!(bound_as(&labeled(text(Some(20)), "varchar"), &labeled(text(None), "text"), Dialect::Postgres), Some(labeled(text(Some(20)), "text")));

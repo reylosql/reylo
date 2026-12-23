@@ -612,7 +612,12 @@ async fn bind(client: &Client, sql: &str, analysis: &Value, known: &mut HashMap<
             pools.push(vec!["NULL".to_string()]);
             continue;
         };
-        let mut values: Vec<String> = accepted_pool(client, column, Scenario::Edges).await?.into_iter().filter(|v| v != "NULL" || p["nullable"].as_bool().unwrap_or(false)).collect();
+        let nullable = p["nullable"].as_bool().unwrap_or(false);
+        if let Some(listed) = listed_strings(&p["type"]) {
+            pools.push(nullable.then(|| "NULL".to_string()).into_iter().chain(listed.iter().map(|v| quote(v))).collect());
+            continue;
+        }
+        let mut values: Vec<String> = accepted_pool(client, column, Scenario::Edges).await?.into_iter().filter(|v| v != "NULL" || nullable).collect();
         if let Some(fresh) = fresh_value(column, 900_000) {
             if try_execute(client, &format!("SELECT {fresh}")).await? {
                 values.push(fresh);
@@ -624,6 +629,14 @@ async fn bind(client: &Client, sql: &str, analysis: &Value, known: &mut HashMap<
         pools.push(values);
     }
     Ok(Ok(Bound { casts: types.into_iter().map(|t| t.ty).collect(), pools, described: Some(statement.columns().len()) }))
+}
+
+/// The strings a parameter's type lists, the only ones a caller may pass, so that a write a CHECK
+/// limits to them runs at all.
+fn listed_strings(ty: &Value) -> Option<Vec<String>> {
+    let ty: Type = serde_json::from_value(ty.clone()).ok()?;
+    let list = ty.list().filter(|list| matches!(list.ty.kind, Kind::String(_)))?;
+    Some(list.texts().map(String::from).collect())
 }
 
 /// A statement's parameters, several assignments: each takes the next value of every pool; then
@@ -2061,13 +2074,17 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                     .iter()
                     .enumerate()
                     .map(|(i, p)| {
+                        let nullable = p["nullable"].as_bool().unwrap_or(false);
+                        if let Some(listed) = listed_strings(&p["type"]) {
+                            return nullable.then_some(rusqlite::types::Value::Null).into_iter().chain(listed.into_iter().map(rusqlite::types::Value::Text)).collect();
+                        }
                         let declared = sqlite_declared(&p["type"]);
                         let declared = declared.as_str();
                         let mut values = sqlite_pool(declared, Scenario::Edges, false);
                         if declared == "text" {
                             values.extend(vector_texts.iter().cloned());
                         }
-                        if !p["nullable"].as_bool().unwrap_or(false) {
+                        if !nullable {
                             values.retain(|v| *v != rusqlite::types::Value::Null);
                         }
                         values.push(sqlite_fresh(declared, 900_000 + i));

@@ -186,6 +186,8 @@ Each SQL Server type has one TypeScript type:
 | `datetimeoffset` | `string` | `"2026-10-20T10:00:00.123+05:30"` |
 | `for json` subquery | inferred object or array | `[{ id: 1, total: 12.5 }]` |
 
+A column limited by `check (status in ('open', 'paid'))` is still a `string`. SQL Server ignores trailing spaces when it compares strings, so `'open '` passes that check.
+
 A `uniqueidentifier` comes back in capitals, as SQL Server writes it. A `char`, `varchar`, or `text` column in a `_UTF8` collation can hold ill-formed UTF-8 bytes. SQL Server refuses `0xFF` yet stores `0xEDA080`, `0x618062`, and `0xF4908080`. Calling `.run()` returns them as `U+FFFD`, so use `cast(v as varbinary(100))` to read the raw bytes.
 
 ### Decimals

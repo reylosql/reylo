@@ -159,7 +159,7 @@ void
 
 **`CHECK` constraints**
 
-A `CHECK` constraint can make a column non-null ([Nullability](https://reylo.dev/docs/sqlite#nullability)), but doesn't narrow its type:
+A `text` column whose `CHECK` limits it to a list is the union of that list. A column under `collate nocase` or `collate rtrim` stays a `string`, since its check lets `'ADMIN'` or `'admin '` in:
 
 ```sql
 -- Schema
@@ -180,7 +180,7 @@ from members
 // Params
 void
 // Returns
-{ role: string }[]
+{ role: "admin" | "member" }[]
 ```
 
 ### Integers
@@ -566,6 +566,7 @@ A parameter accepts the same values `.run()` returns for its type. You can pass 
 | A `BIGINT`, `INT8` or `UNSIGNED BIG INT` column | `number` or `bigint` |
 | `REAL` | `number` |
 | `TEXT` | `string` |
+| A `TEXT` column a `CHECK` limits to a list | the union of the list, written into the column with no cast |
 | `BLOB` | `Uint8Array` |
 | `NUMERIC`, a `BOOLEAN` or `DATE` column's included | `number`, `string` or `boolean` |
 | A typed JSON parameter | what its schema admits |
@@ -1033,7 +1034,7 @@ What Reylo can't type on SQLite, and what to do instead:
 | Declared types outside a `STRICT` table, which SQLite doesn't enforce, so Reylo's types there are optimistic. A value of another kind makes `.run()` throw where a query returns it as it is, but it's returned as it is inside JSON a query builds, and a function of it, such as `ceil()` or `substr()`, can return `NULL` where Reylo types a value | Make tables `strict` where you can |
 | A `rows(…)` or `row(…)` member whose name holds a backslash or a double quote: it's an error, since SQLite before 3.47, as in libSQL, reads a double quote's member from another key, and MySQL can misread either character | Rename the member, and for an insert its column |
 | A `rows(…)` or `row(…)` member whose name starts with `reylo.` (in any case), reserved for Reylo's own columns and tables: it's an error | Rename the member, and for an insert its column |
-| Rows a `check` never tested: ones written under `pragma ignore_check_constraints`, and on libSQL ones already there when `alter table … alter column` adds the check. A column the check makes non-null can still be `NULL` in one | Look for them with `pragma integrity_check` |
+| Rows a `check` never tested: ones written under `pragma ignore_check_constraints`, and on libSQL ones already there when `alter table … alter column` adds the check. A column the check makes non-null can still be `NULL` in one, and a column it limits to a list can hold another string | Look for them with `pragma integrity_check` |
 | Functions your app registers, or an extension's, which Reylo's SQLite doesn't have: the type check fails with "no such function" | Call the function in TypeScript on what `.run()` returns |
 | A function your app registers under a built-in's name, such as `lower`, which your connection then calls: Reylo types it as SQLite's built-in | Register it under a name of its own |
 | Attached databases and `TEMP` tables, since the type check reads one database file | None: a query on one is an error in the type check |
