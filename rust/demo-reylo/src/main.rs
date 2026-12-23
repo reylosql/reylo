@@ -543,7 +543,7 @@ async fn main() -> Result<(), sqlx::Error> {
 
     // System & catalog types + round-trip.
     let sys = get_sys_types::Query.run(&pool).await?.expect("sys");
-    let snap = sys.snap.clone().expect("snap");
+    let snap = sys.snap.clone();
     assert!(sys.tid.starts_with('(') && sys.cur == "cur1" && sys.rel.0 > 0 && sys.typ.0 == 23 && sys.ns.0 > 0);
     let echoed_sys = echo_sys_types::Query {
         tid: sys.tid.clone(),

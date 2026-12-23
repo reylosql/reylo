@@ -117,10 +117,48 @@ pub const POSTGRES_TOTAL: &[&str] = &[
     // What `x SIMILAR TO p` and `x LIKE p ESCAPE e` call on their pattern.
     "similar_to_escape", "like_escape",
 ];
-/// Postgres built-ins of no argument that never answer NULL: the server's version, the session's
-/// process and database, and the transaction's id, which a call assigns where there is none yet.
-/// `current_schema()` is not one: it is NULL where no schema of the search path exists.
-pub const POSTGRES_NO_ARGUMENT_NEVER_NULL: &[&str] = &["version", "pg_backend_pid", "current_database", "txid_current", "pg_current_xact_id", "pg_advisory_unlock_all"];
+/// Defines [`POSTGRES_NO_ARGUMENT_NEVER_NULL`], the names, and the type each returns from one
+/// list, so that neither is kept apart from the other.
+macro_rules! no_argument_never_null {
+    ($(($name:literal, $ty:expr)),* $(,)?) => {
+        /// Postgres built-ins of no argument that never answer NULL, each with the type it returns: the
+        /// server's version, start and settings, the session's process, database, encoding and trigger
+        /// depth, the transaction's id and snapshot, which a call takes where there is none yet, and the
+        /// write-ahead log's position, which raises rather than answering NULL on a standby. Every other
+        /// built-in of no argument is in `oracle/overloads.txt` with why it is not here: some answer NULL
+        /// (`current_schema()` where no schema of the search path exists, `pg_current_xact_id_if_assigned()`
+        /// before a write, `inet_client_addr()` over a Unix socket), and the rest return a row or a set,
+        /// or read a statistics view's counters.
+        pub const POSTGRES_NO_ARGUMENT_NEVER_NULL: &[&str] = &[$($name),*];
+        /// The type each of [`POSTGRES_NO_ARGUMENT_NEVER_NULL`] returns.
+        const NO_ARGUMENT_TYPES: &[(&str, u32)] = &[$(($name, $ty)),*];
+    };
+}
+no_argument_never_null! {
+    ("version", oid::TEXT), ("pg_backend_pid", oid::INT4), ("current_database", oid::NAME), ("pg_advisory_unlock_all", VOID),
+    ("txid_current", oid::INT8), ("pg_current_xact_id", XID8), ("txid_current_snapshot", TXID_SNAPSHOT), ("pg_current_snapshot", PG_SNAPSHOT),
+    ("pg_export_snapshot", oid::TEXT), ("lastval", oid::INT8), ("pg_trigger_depth", oid::INT4), ("pg_my_temp_schema", OID),
+    ("pi", oid::FLOAT8), ("timeofday", oid::TEXT), ("getpgusername", oid::NAME), ("getdatabaseencoding", oid::NAME), ("pg_client_encoding", oid::NAME),
+    ("get_current_ts_config", REGCONFIG), ("unicode_version", oid::TEXT), ("pg_postmaster_start_time", oid::TIMESTAMPTZ),
+    ("pg_conf_load_time", oid::TIMESTAMPTZ), ("pg_is_in_recovery", oid::BOOL), ("pg_is_wal_replay_paused", oid::BOOL),
+    ("pg_get_wal_replay_pause_state", oid::TEXT), ("pg_current_wal_lsn", PG_LSN), ("pg_current_wal_insert_lsn", PG_LSN),
+    ("pg_current_wal_flush_lsn", PG_LSN), ("pg_switch_wal", PG_LSN), ("pg_log_standby_snapshot", PG_LSN), ("pg_jit_available", oid::BOOL),
+    ("pg_numa_available", oid::BOOL), ("pg_notification_queue_usage", oid::FLOAT8), ("pg_reload_conf", oid::BOOL), ("pg_rotate_logfile", oid::BOOL),
+    ("pg_replication_origin_session_is_setup", oid::BOOL), ("pg_event_trigger_table_rewrite_oid", OID),
+    ("pg_event_trigger_table_rewrite_reason", oid::INT4)
+}
+/// The types of [`POSTGRES_NO_ARGUMENT_NEVER_NULL`] the build names nowhere else.
+const OID: u32 = 26;
+const VOID: u32 = 2278;
+const TXID_SNAPSHOT: u32 = 2970;
+const PG_LSN: u32 = 3220;
+const REGCONFIG: u32 = 3734;
+const PG_SNAPSHOT: u32 = 5038;
+const XID8: u32 = 5069;
+/// The type a built-in of [`POSTGRES_NO_ARGUMENT_NEVER_NULL`] returns, where `name` is one.
+fn no_argument_never_null(name: &str) -> Option<u32> {
+    NO_ARGUMENT_TYPES.iter().find(|(n, _)| *n == name).map(|(_, ty)| *ty)
+}
 /// Postgres built-ins that are [`POSTGRES_TOTAL`] in their form of one argument only:
 /// `current_setting(name)` raises for a setting that does not exist, where `current_setting(name,
 /// missing_ok)` answers NULL for it.
@@ -219,21 +257,18 @@ pub const POSTGRES_NEVER_NULL: &[&str] = &[
     "concat", "quote_nullable", "num_nulls", "num_nonnulls",
     "json_build_object", "json_build_array", "jsonb_build_object", "jsonb_build_array", "enum_first", "enum_last",
 ];
-/// The type a never-null built-in returns ([`POSTGRES_NEVER_NULL`], and of no argument
-/// [`POSTGRES_NO_ARGUMENT_NEVER_NULL`]), where it is the one type whatever the arguments: none is
-/// an array, so an array built of its values holds no NULL element (`array_agg(now())`). `random`
-/// of no argument is a `float8`.
+/// The type a never-null built-in of [`POSTGRES_NEVER_NULL`] returns, where it is the one type
+/// whatever the arguments: none is an array, so an array built of its values holds no NULL
+/// element (`array_agg(now())`). `random` of no argument is a `float8`.
 fn never_null_type(name: &str) -> Option<u32> {
     Some(match name {
         "now" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp" => oid::TIMESTAMPTZ,
         "gen_random_uuid" | "uuidv4" => oid::UUID,
         "random" => oid::FLOAT8,
-        "concat" | "quote_nullable" | "version" => oid::TEXT,
-        "num_nulls" | "num_nonnulls" | "pg_backend_pid" => oid::INT4,
+        "concat" | "quote_nullable" => oid::TEXT,
+        "num_nulls" | "num_nonnulls" => oid::INT4,
         "json_build_object" | "json_build_array" => oid::JSON,
         "jsonb_build_object" | "jsonb_build_array" => oid::JSONB,
-        "current_database" => oid::NAME,
-        "txid_current" => oid::INT8,
         _ => return None,
     })
 }
@@ -3687,7 +3722,7 @@ impl Reader<'_> {
                 Some((oid, false)) => Expr::Every(self.args(f, projection), Ty::Is(oid)),
                 None => Expr::Unknown,
             },
-            (Dialect::Postgres, n, 0) if POSTGRES_NO_ARGUMENT_NEVER_NULL.contains(&n) && self.trust.builtin(n) => Expr::NonNull(never_null_type(n)),
+            (Dialect::Postgres, n, 0) if no_argument_never_null(n).is_some() && self.trust.builtin(n) => Expr::NonNull(no_argument_never_null(n)),
             (Dialect::Postgres, n, 1) if POSTGRES_TOTAL_ONE_ARGUMENT.contains(&n) && self.trust.builtin(n) => Expr::Every(self.args(f, projection), Ty::Is(oid::TEXT)),
             (Dialect::Postgres, n, arity) if never_null_series(n, arity) && self.trust.builtin(n) => Expr::NonNull(None),
             (Dialect::Postgres, n, 2) if POSTGRES_DATE_PARTS.contains(&n) && self.trust.builtin(n) => {
@@ -3832,7 +3867,7 @@ impl Reader<'_> {
             ("random", 2) => (Claim::Every(None, Ty::Unknown), None),
             (n, args) if POSTGRES_NEVER_NULL.contains(&n) && (args == 0 || !POSTGRES_NO_ARGUMENT.contains(&n)) => (Claim::NonNull(never_null_type(n)), None),
             ("uuidv7", 0) => (Claim::NonNull(Some(oid::UUID)), None),
-            (n, 0) if POSTGRES_NO_ARGUMENT_NEVER_NULL.contains(&n) => (Claim::NonNull(never_null_type(n)), None),
+            (n, 0) if no_argument_never_null(n).is_some() => (Claim::NonNull(no_argument_never_null(n)), None),
             (n, 1) if POSTGRES_TOTAL_ONE_ARGUMENT.contains(&n) => (Claim::Every(None, Ty::Is(oid::TEXT)), None),
             (n, arity) if never_null_series(n, arity) => (Claim::NonNull(None), None),
             (n, 2) if POSTGRES_DATE_PARTS.contains(&n) => (Claim::Every(None, Ty::Unknown), (!monotonic_field(&f.args[0])).then_some((1, TIMES_OF_DAY))),
@@ -6548,6 +6583,37 @@ pub fn dollar_placeholders(sql: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each built-in of [`POSTGRES_NO_ARGUMENT_NEVER_NULL`] that the server `REYLO_TEST_PG` names
+    /// has returns the type the engine gives it, held to `pg_proc` (skipped where it is not set): a
+    /// release's own function, such as `pg_numa_available()`, is absent from an older server.
+    #[test]
+    fn each_no_argument_built_in_returns_its_type_in_the_catalog() {
+        let names: &[&str] = POSTGRES_NO_ARGUMENT_NEVER_NULL;
+        assert_eq!(names.len(), NO_ARGUMENT_TYPES.len());
+        let Ok(url) = std::env::var("REYLO_TEST_PG") else {
+            eprintln!("skipped: REYLO_TEST_PG is not set");
+            return;
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
+        runtime.block_on(async {
+            let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.expect("the test server");
+            let _connection = tokio::spawn(connection);
+            let listed: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            let rows = client
+                .query(
+                    "select p.proname::pg_catalog.text, p.prorettype::pg_catalog.int8 from pg_catalog.pg_proc p where p.pronamespace = 'pg_catalog'::pg_catalog.regnamespace and p.pronargs = 0 and p.prokind = 'f' and not p.proretset and p.proname = any($1)",
+                    &[&listed],
+                )
+                .await
+                .expect("pg_proc");
+            assert!(rows.iter().any(|row| row.get::<_, String>(0) == "pg_current_snapshot"), "the server has no pg_current_snapshot()");
+            for row in rows {
+                let (name, returns) = (row.get::<_, String>(0), row.get::<_, i64>(1));
+                assert_eq!(no_argument_never_null(&name).map(i64::from), Some(returns), "the type {name}() returns");
+            }
+        });
+    }
 
     #[test]
     fn a_target_that_makes_a_uuid_has_its_version() {
