@@ -19,6 +19,10 @@
 # the column the USING merges, and which the engine types as what holds on both. It is a bit of the
 # result column itself, beside SQLite's own, so it is copied and freed with the expansion it is of:
 # SQLite expands a copy of a view's SELECT to name its columns, frees it, and expands another to read.
+# And a mark on a column reference written as the bare name a USING (or NATURAL) join merges, or that a
+# bare `*` expands to: SQLite resolves it to one side's column, as if that side's table had named it.
+# It is a byte of the Expr itself, where the struct has one to spare before its flags, so every copy of
+# the reference keeps it.
 # Every anchor must occur exactly once, so a SQLite upgrade that moves one fails loudly here.
 import sys
 src_path, out_path = sys.argv[1], sys.argv[2]
@@ -53,7 +57,17 @@ hooks = [
      "            pX = &pNew->a[pNew->nExpr-1];\n            assert( pX->zEName==0 );\n"
      "            pX->fg.bOwnStar = zTName!=0 && (pFrom->fg.jointype & JT_LTORJ)!=0 && (selFlags & SF_NestedFrom)==0\n"
      "               && inAnyUsingClause(zName, pFrom, pTabList->nSrc-i-1);\n"
+     "            if( zTName==0 && pX->pExpr && inAnyUsingClause(zName, pFrom, pTabList->nSrc-i-1) ) pX->pExpr->bMerged = 1;\n"
      "            if( (selFlags & SF_NestedFrom)!=0 && !IN_RENAME_OBJECT ){\n"),
+    ("                         ** TK_FUNCTION: NC_SelfRef flag if needs OP_PureFunc */\n",
+     "                         ** TK_FUNCTION: NC_SelfRef flag if needs OP_PureFunc */\n"
+     "  u8 bMerged;            /* A bare name a USING or NATURAL join merges */\n"),
+    ("        pExpr->iTable = pMatch->iCursor;\n",
+     "        pExpr->iTable = pMatch->iCursor;\n"
+     "        for(j=0; zTab==0 && j<pSrcList->nSrc; j++){\n"
+     "          SrcItem *pJoin = &pSrcList->a[j];\n"
+     "          if( pJoin->fg.isUsing && sqlite3IdListIndex(pJoin->u3.pUsing, zCol)>=0 ) pExpr->bMerged = 1;\n"
+     "        }\n"),
 ]
 for old, new in hooks:
     n = src.count(old)

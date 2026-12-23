@@ -341,8 +341,8 @@ pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<T
 enum Compare {
     /// Each one of a parameter, bare or under the casts: those that take the column's type.
     Typed,
-    /// An equality of a bare parameter alone, `=`, `<=>` or an IN list, under no NOT: those that
-    /// take the key the column holds ([`crate::mysql_ids`]).
+    /// Whether a bare parameter alone is equal or not, by `=`, `<=>`, `<>` or an IN list, under
+    /// NOT or none: those that take the key the column holds ([`crate::mysql_ids`]).
     Equal,
 }
 
@@ -531,11 +531,11 @@ fn compared_select<'a>(from: &[&'a TableWithJoins], filters: Vec<&'a Expr>, havi
             }
         };
         match e {
-            Expr::BinaryOp { left, op: Eq | Spaceship, right } => {
+            Expr::BinaryOp { left, op: Eq | Spaceship | NotEq, right } => {
                 pair(left, right, out);
                 pair(right, left, out);
             }
-            Expr::BinaryOp { left, op: NotEq | Lt | LtEq | Gt | GtEq, right } if typed => {
+            Expr::BinaryOp { left, op: Lt | LtEq | Gt | GtEq, right } if typed => {
                 pair(left, right, out);
                 pair(right, left, out);
             }
@@ -543,7 +543,7 @@ fn compared_select<'a>(from: &[&'a TableWithJoins], filters: Vec<&'a Expr>, havi
                 walk(left, names, column, mode, out);
                 walk(right, names, column, mode, out);
             }
-            Expr::InList { expr, list, negated } if typed || !negated => {
+            Expr::InList { expr, list, .. } => {
                 for item in list {
                     pair(expr, item, out);
                 }
@@ -553,7 +553,7 @@ fn compared_select<'a>(from: &[&'a TableWithJoins], filters: Vec<&'a Expr>, havi
                 pair(expr, high, out);
             }
             Expr::Nested(inner) => walk(inner, names, column, mode, out),
-            Expr::UnaryOp { expr: inner, .. } if typed => walk(inner, names, column, mode, out),
+            Expr::UnaryOp { op, expr: inner } if typed || *op == ast::UnaryOperator::Not => walk(inner, names, column, mode, out),
             _ => {}
         }
     }
@@ -1515,8 +1515,10 @@ mod tests {
         let author = Some("authors.id".to_string());
         let post = Some("posts.id".to_string());
         let p = |name: &str, key: &Option<String>| (name.to_string(), key.clone());
-        // Equality either way round, a null-safe one, an IN list, under parentheses, OR and AND.
+        // Equality either way round, a null-safe one, an IN list, under parentheses, OR and AND,
+        // and each negated.
         assert_eq!(param_ids("select id from posts where :a = writer and (id = ((:p)) or id <=> :q) and id in (:r, :s)"), [p("a", &author), p("p", &post), p("q", &post), p("r", &post), p("s", &post)]);
+        assert_eq!(param_ids("select id from posts where writer <> :a and id not in (:p, :q) and not (id = :r)"), [p("a", &author), p("p", &post), p("q", &post), p("r", &post)]);
         // Written whole: VALUES by name and by place, past an INVISIBLE column, SET, and ON DUPLICATE KEY UPDATE.
         assert_eq!(param_ids("insert into posts (writer, id) values (:a, :p)"), [p("a", &author), p("p", &post)]);
         assert_eq!(param_ids("insert into drafts values (:d, :a)"), [p("d", &Some("drafts.id".into())), p("a", &author)]);
@@ -1531,10 +1533,10 @@ mod tests {
         assert_eq!(param_ids("select id from posts where id = :x or writer = :x"), [p("x", &None)]);
         assert_eq!(param_ids("select id from posts where id = :x and note = :x"), [p("x", &None)]);
         assert_eq!(param_ids("select id from posts where id = :x limit :x"), [p("x", &None)]);
-        // No other comparison, no NOT, and no cast or expression of the parameter or the column.
+        // No other comparison, and no cast or expression of the parameter or the column.
         for sql in [
-            "select id from posts where id <> :x", "select id from posts where id < :x", "select id from posts where id between :x and 1",
-            "select id from posts where id not in (:x)", "select id from posts where not (id = :x)", "select id from posts where id = cast(:x as signed)",
+            "select id from posts where id < :x", "select id from posts where not (id > :x)", "select id from posts where id between :x and 1",
+            "select id from posts where id = cast(:x as signed)",
             "select id from posts where id = :x + 0", "select id from posts where id + 0 = :x", "select id from posts where :x in (id, writer)",
             "insert into posts (id) values (coalesce(:x, 1))", "select id from posts where note = :x",
         ] {

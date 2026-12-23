@@ -153,6 +153,7 @@ test("SQL Server: a key, its references and the parameters that read and write t
       "joined.sql": "select p.id as person, b.id as post, b.author from people p left join posts b on p.id = b.author where p.id in (:a, :b) order by p.id",
       "repeat.sql": "select id, author, tag from dbo.posts where author = :p or :p = author",
       "mixed.sql": "select id from posts where author = :p or id = :p",
+      "negated.sql": "select id from posts where author <> :a and id not in (:b, :c) and not (id = :d)",
       "ordinary.sql": "select p.code, b.tag from people p join posts b on b.author = p.id where p.code = :code",
       "casts.sql": "select cast(id as bigint) as k from people where id = cast(:p as int)",
       "composite.sql": "select * from pairs where a = :a and b = :b",
@@ -175,6 +176,7 @@ test("SQL Server: a key, its references and the parameters that read and write t
     });
     assert.deepEqual(types(out["repeat.sql"]!), { params: `{ p: ${person} }`, row: `{ id: ${post}; author: ${person} | null; tag: number | null }` });
     assert.equal(types(out["mixed.sql"]!).params, "{ p: number }");
+    assert.equal(types(out["negated.sql"]!).params, `{ a: ${person}; b: ${post}; c: ${post}; d: ${post} }`);
     for (const file of ["ordinary", "casts", "composite", "ambiguous"]) assert.doesNotMatch(out[file + ".sql"]!, /Id</, file);
     const quoted = 'Id<string, "dbo.[odd.name].key">';
     assert.deepEqual(types(out["quoted.sql"]!), { params: `{ key: ${quoted} }`, row: `{ key: ${quoted} }` });

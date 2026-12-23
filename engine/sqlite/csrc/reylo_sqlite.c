@@ -452,7 +452,8 @@ static void columnRef(sqlite3_str *s, Expr *p, Select *pSel){
     kv_bool(s, "rowid", p->iColumn<0 || iCol==pTab->iPKey);
     kv_bool(s, "generated", (pCol->colFlags & COLFLAG_GENERATED)!=0);
     kv_bool(s, "subtype", (pCol->colFlags & COLFLAG_VIRTUAL) && callsOrReadsGenerated(pTab, sqlite3ColumnExpr(pTab, pCol)));
-    keyMember(s, pTab, iCol);
+    /* The value a USING or NATURAL join merges is either side's, and so no one key's. */
+    if( p->bMerged ){ key(s, "key"); sqlite3_str_appendall(s, "null,"); }else keyMember(s, pTab, iCol);
   }
   kv_bool(s, "outer", ExprHasProperty(p, EP_CanBeNull) || (p->op==TK_COLUMN && outerCursor(pSel, p->iTable)));
   kv_bool(s, "strict", (pTab->tabFlags & TF_Strict)!=0);

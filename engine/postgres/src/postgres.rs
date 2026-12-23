@@ -1849,17 +1849,17 @@ impl<'a> Engine<'a> {
 
         let mut uses = vec![Vec::new(); raw.params.len()];
         // A parameter's value, or with `elements` each element of the built-in array it is (a
-        // list of IDs), compared with the key by the built-in `=`.
-        let mut record = |number: i32, key, param_side: Option<usize>, elements: bool| {
+        // list of IDs), compared with the key by the built-in `=` or `<>`, on the side given.
+        let mut record = |number: i32, key, compared: Option<(&str, usize)>, elements: bool| {
             let i = usize::try_from(number).ok()?.checked_sub(1)?;
             let described = *raw.params.get(i)?;
             let ty = if elements { crate::pgtypes::builtin_element_of(described)? } else { described };
             let column = types.get(&key)?.0;
             if !compatible_id(column, ty) { return None }
-            if let Some(side) = param_side {
+            if let Some((operator, side)) = compared {
                 let mut operands = [Operand::Is(column); 2];
                 operands[side] = Operand::Param(Some(ty));
-                trust.resolves(Kind::Infix, "=", &operands)?;
+                trust.resolves(Kind::Infix, operator, &operands)?;
             }
             uses[i].push(ids.get(&key)?);
             Some(())
@@ -1880,32 +1880,34 @@ impl<'a> Engine<'a> {
                         pending.extend(&b.args);
                         continue;
                     }
-                    Some(NodeEnum::AExpr(e)) if e.name.len() == 1 && name(&e.name[0]) == Some("=") => e,
+                    Some(NodeEnum::AExpr(e)) => e,
                     _ => continue,
                 };
+                let [operator] = e.name.as_slice() else { continue };
+                let Some(operator @ ("=" | "<>")) = name(operator) else { continue };
                 let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) else { continue };
                 match AExprKind::try_from(e.kind) {
                     Ok(AExprKind::AexprOp) => {
                         for (p, c, side) in [(l, r, 0), (r, l, 1)] {
                             if let (Some(key), Some(number)) = (key(c), param(p)) {
-                                record(number, key, Some(side), false);
+                                record(number, key, Some((operator, side)), false);
                             }
                         }
                     }
                     // `key = ANY (:ids)` and `key = ALL (:ids)` compare each element with the key.
                     Ok(AExprKind::AexprOpAny | AExprKind::AexprOpAll) => {
                         if let (Some(key), Some(number)) = (key(l), param(r)) {
-                            record(number, key, Some(1), true);
+                            record(number, key, Some((operator, 1)), true);
                         }
                     }
-                    // `key IN (:a, :b)` compares each item with the key, at the key's type where
+                    // `key IN (:a, :b)`, or NOT IN, compares each item with the key, at the key's type where
                     // every item is a parameter. Another value among them would take part in
                     // choosing the type the items are converted to.
                     Ok(AExprKind::AexprIn) => {
                         let Some(NodeEnum::List(list)) = &r.node else { continue };
                         if let (Some(key), Some(numbers)) = (key(l), list.items.iter().map(param).collect::<Option<Vec<_>>>()) {
                             for number in numbers {
-                                record(number, key, Some(1), false);
+                                record(number, key, Some((operator, 1)), false);
                             }
                         }
                     }

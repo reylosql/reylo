@@ -1377,7 +1377,7 @@ struct Analyzer<'a> {
     /// What each arm's grouping proves of the rows its aggregates read, by its [`Sel::id`]: an
     /// aggregate reads the rows of the arm SQLite resolved it to ([`Node::owner`]).
     groups: HashMap<u32, Group>,
-    /// The identity ([`identity`]) of each place a parameter stands that compares it for equality
+    /// The identity ([`identity`]) of each place a parameter stands that compares it, as equal or not,
     /// with, or writes it whole to, a column that has one, by the parameter's node
     /// ([`Analyzer::note_compared`]); the parameters' walk takes each as it finds the place.
     keyed: std::cell::RefCell<HashMap<usize, String>>,
@@ -3271,9 +3271,9 @@ impl Analyzer<'_> {
         (params, refused, bound)
     }
 
-    /// Notes a parameter compared for equality with a column that has an identity ([`identity`]):
-    /// `id = :p` or `:p = id`, the parameter bare or under the unary plus SQLite writes `id IN (:p)`
-    /// as, and each parameter of `id IN (:p, :q)`.
+    /// Notes a parameter compared, as equal or not, with a column that has an identity ([`identity`]):
+    /// `id = :p`, `:p = id` or `id != :p`, the parameter bare or under the unary plus SQLite writes `id IN (:p)`
+    /// as, and each parameter of `id IN (:p, :q)`; NOT IN is one of these under a NOT.
     fn note_compared(&self, n: &Node) {
         let param = |v: &Node| -> Option<*const Node> {
             let v = if v.op == "pos" { v.left.as_deref()? } else { v };
@@ -3285,7 +3285,7 @@ impl Analyzer<'_> {
             }
         };
         match (n.op.as_str(), n.left.as_deref()) {
-            ("=", Some(left)) => {
+            ("=" | "!=", Some(left)) => {
                 if let Some(right) = n.right.as_deref() {
                     note(left, right);
                     note(right, left);
@@ -7201,11 +7201,28 @@ mod tests {
             ("select id from v where id = :x", None),
             ("select id from (select a.* from a right join b using (id)) where id = :x", None),
             ("select a.* from a right join b using (id) where a.id = :x", Some("main.a.id")),
-            ("select a.* from a right join b using (id) where id = :x", Some("main.b.id")),
+            ("select a.* from a right join b using (id) where id = :x", None),
         ] {
             let a = analyze_ddl(sql, &ddl.map(String::from), &Extras::default()).analysis;
             assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
             assert_eq!(a.columns[0].identity, None, "{sql}");
+            assert_eq!(a.params[0].identity.as_deref(), key, "{sql}");
+        }
+        // A bare name, or a bare star's column, that a USING or NATURAL join merges is either side's;
+        // one a table names is that table's.
+        for (sql, key) in [
+            ("select id from a join b using (id) where id = :x", None),
+            ("select id from a left join b using (id) where id = :x", None),
+            ("select id from a right join b using (id) where id = :x", None),
+            ("select id from a natural join b where id = :x", None),
+            ("select * from a join b using (id) where id = :x", None),
+            ("select * from a right join b using (id) where id = :x", None),
+            ("select a.id from a natural join b where a.id = :x", Some("main.a.id")),
+            ("select b.id from a left join b using (id) where b.id = :x", Some("main.b.id")),
+        ] {
+            let a = analyze_ddl(sql, &ddl.map(String::from), &Extras::default()).analysis;
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            assert_eq!(a.columns[0].identity.as_deref(), key, "{sql}");
             assert_eq!(a.params[0].identity.as_deref(), key, "{sql}");
         }
     }
@@ -7256,6 +7273,7 @@ mod tests {
         // A parameter compared for equality with a key, or in an IN list, or written whole to one.
         assert_eq!(params("select id from events where owner = :a and :e = id and other = :o"), [("a".into(), acct.clone()), ("e".into(), event.clone()), ("o".into(), None)]);
         assert_eq!(params("select id from events where owner in (:x, :y, 3) and id in (:z)"), [("x".into(), acct.clone()), ("y".into(), acct.clone()), ("z".into(), event.clone())]);
+        assert_eq!(params("select id from events where owner != :a and id not in (:e, :f) and owner not in (:b) and not (id = :g)"), [("a".into(), acct.clone()), ("e".into(), event.clone()), ("f".into(), event.clone()), ("b".into(), acct.clone()), ("g".into(), event.clone())]);
         assert_eq!(params("update events set owner = :a, other = :o where id = :e"), [("a".into(), acct.clone()), ("o".into(), None), ("e".into(), event.clone())]);
         assert_eq!(params("insert into events (id, owner) values (:e, :a)"), [("e".into(), event.clone()), ("a".into(), acct.clone())]);
         assert_eq!(params("insert into events (id, owner) select :e, :a"), [("e".into(), event.clone()), ("a".into(), acct.clone())]);
@@ -7268,7 +7286,6 @@ mod tests {
             "select id from events where owner = :p + 0",
             "select id from events where owner = cast(:p as integer)",
             "select id from events where owner > :p",
-            "select id from events where owner != :p",
             "select id from events where code = :p",
             "select id from events where :p in (select owner from events)",
             "select id from visible where owner = :p",

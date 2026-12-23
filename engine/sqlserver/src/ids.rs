@@ -10,7 +10,7 @@ use crate::params::{param, writes};
 use reylo_engine_core::host::as_bool;
 use reylo_engine_core::types::Type;
 use serde_json::{json, Value};
-use sqlparser::ast::{BinaryOperator, Expr, FromTable, JoinConstraint, JoinOperator, ObjectName, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, TableObject, TableWithJoins};
+use sqlparser::ast::{BinaryOperator, Expr, FromTable, JoinConstraint, JoinOperator, ObjectName, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, TableObject, TableWithJoins, UnaryOperator};
 
 /// An ordinary key of one column, or the only foreign key of a column, enforced and trusted and
 /// pointing at such a primary key. Count *all* references before filtering: a disabled constraint
@@ -296,14 +296,15 @@ fn comparisons(e: &Expr, bind: &mut impl FnMut(Option<&str>, &str, &Expr)) {
             comparisons(left, bind);
             comparisons(right, bind);
         }
-        Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => {
+        Expr::UnaryOp { op: UnaryOperator::Not, expr } => comparisons(expr, bind),
+        Expr::BinaryOp { left, op: BinaryOperator::Eq | BinaryOperator::NotEq, right } => {
             for (field, value) in [(left, right), (right, left)] {
                 if let Some((q, name)) = column(field) {
                     bind(q, name, value);
                 }
             }
         }
-        Expr::InList { expr, list, negated: false } => {
+        Expr::InList { expr, list, .. } => {
             if let Some((q, name)) = column(expr) {
                 for value in list {
                     bind(q, name, value);

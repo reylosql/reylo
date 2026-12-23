@@ -454,7 +454,8 @@ test("Postgres: a list of parameters compared with a key, an IN list or an array
       "mixed.sql": "select id from posts where id in (:a, 1, :b)",
       "column_item.sql": "select id from posts where id in (:a, writer)",
       "not_in.sql": "select id from posts where id not in (:a, :b)",
-      "other_operator.sql": "select id from posts where id <> all(:ids)",
+      "other_operator.sql": "select id from posts where id > all(:ids)",
+      "none_of.sql": "select id from posts where id <> all(:ids) and writer <> :who",
       "qualified_operator.sql": "select id from posts where id operator(pg_catalog.=) any(:ids)",
       "other_use.sql": "select id from posts where id = any(:ids) and cardinality(:ids) > 0",
       "two_keys.sql": "select id from posts where id = any(:ids) or writer = any(:ids)",
@@ -478,6 +479,8 @@ test("Postgres: a list of parameters compared with a key, an IN list or an array
       any: `{ ids: ${author}[] }`,
       all: `{ ids: ${post}[] }`,
       in: `{ a: ${post}; b: ${post} }`,
+      not_in: `{ a: ${post}; b: ${post} }`,
+      none_of: `{ ids: ${post}[]; who: ${author} }`,
       single: `{ a: ${author} }`,
       repeated: `{ a: ${post}; ids: ${author}[] }`,
       join: `{ ids: ${author}[] }`,
@@ -495,7 +498,7 @@ test("Postgres: a list of parameters compared with a key, an IN list or an array
     })) {
       assert.equal(params(file), `export type Params = ${expected};`, file);
     }
-    for (const file of ["cast", "built", "mixed", "column_item", "not_in", "other_operator", "qualified_operator", "other_use", "two_keys", "reversed", "subquery", "expression", "row_hidden", "view", "unvalidated", "two_targets", "composite", "numeric", "derived", "shadow"]) {
+    for (const file of ["cast", "built", "mixed", "column_item", "other_operator", "qualified_operator", "other_use", "two_keys", "reversed", "subquery", "expression", "row_hidden", "view", "unvalidated", "two_targets", "composite", "numeric", "derived", "shadow"]) {
       assert.doesNotMatch(params(file)!, /Id</, file);
     }
   } finally {
@@ -697,7 +700,8 @@ test("MySQL: a bare read, write or equality of a key's column shares the key's i
       "mixed_cast.sql": "select id from tags where id = :tag or id = :tag::varchar(20)",
       "in.sql": "select id from posts where id in (:a, ((:b)))",
       "not_in.sql": "select id from posts where id not in (:a)",
-      "unequal.sql": "select id from posts where id <> :a or id > :b or id between :c and :d",
+      "unequal.sql": "select id from posts where id <> :a",
+      "ordered.sql": "select id from posts where id > :b or id between :c and :d",
       "negated.sql": "select id from posts where not (id = :a)",
       "cast.sql": "select id from posts where id = cast(:x as signed)",
       "mixed.sql": "select cast(id as signed) as cast_id, writer + 0 as expr from posts where id = :x or writer = :x",
@@ -757,11 +761,12 @@ test("MySQL: a bare read, write or equality of a key's column shares the key's i
     for (const type of ["Params", "Row"]) has("quoted.sql", `export type ${type} = { key: Id<number, "\`odd.name\`.key"> };`);
     has("big.sql", 'export type Params = { id: Id<number | bigint | string, "big.id"> };');
     has("big.sql", 'export type Row = { id: Id<bigint, "big.id"> };');
-    // A use that is no bare equality, of a column of no single key, or of two keys at once.
-    for (const file of ["not_in", "unequal", "negated", "cast", "other_use", "mixed", "merged", "view", "two_roles", "to_two_roles", "composite", "composite_ref", "inline", "unique_ref", "flags", "twice"]) {
+    for (const file of ["not_in", "unequal", "negated"]) has(file + ".sql", `export type Params = { a: ${post} };`);
+    // A use that is no bare equality or its negation, of a column of no single key, or of two keys at once.
+    for (const file of ["ordered", "cast", "other_use", "mixed", "merged", "view", "two_roles", "to_two_roles", "composite", "composite_ref", "inline", "unique_ref", "flags", "twice"]) {
       const text = files[file + ".sql"]!;
       assert.doesNotMatch(/export type Params = .*/.exec(text)?.[0] ?? "", /Id</, file);
-      if (["not_in", "unequal", "negated", "cast"].includes(file)) has(file + ".sql", `export type Row = { id: ${post} };`);
+      if (["ordered", "cast"].includes(file)) has(file + ".sql", `export type Row = { id: ${post} };`);
       else if (file === "other_use") has("other_use.sql", `export type Row = { id: ${author} };`);
       else assert.doesNotMatch(text, /Id</, file);
     }
