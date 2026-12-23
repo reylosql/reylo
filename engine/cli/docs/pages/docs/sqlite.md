@@ -673,6 +673,8 @@ SQLite has no `::` casts, so Reylo turns `:p::type` into SQLite's `CAST`. It als
 
 The check rejects a non-integer for `::int`, and any value outside SQLite's 64-bit range.
 
+A `::rows(…)` or `::row(…)` member read in a `from` or `join` is cast the same way, so a `date` or `uuid` member takes a `string`. A `boolean` member works there too, as 1 or 0.
+
 ## Database errors
 
 With [`.try()`](https://reylo.dev/docs/typescript/api#try), an error SQLite raised comes back as `{ error }`, with the same fields on every driver:

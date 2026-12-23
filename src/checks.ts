@@ -121,7 +121,8 @@ const lengthOf = (written: string): number | undefined => {
 /** Text, whose length counts characters (code points), as Postgres and MySQL count them. */
 export const checkText: Check = (_, written, v, __, fail) => {
   if (typeof v !== "string") return fail(`is ${written}, a string; got ${describe(v)}.`);
-  const n = lengthOf(written);
+  // SQLite's dates and times are text, and the `(3)` of one is its fraction's digits.
+  const n = /^(?:date|time)/i.test(written) ? undefined : lengthOf(written);
   if (n !== undefined && [...v].length > n) fail(`is ${written}, at most ${n} characters; got ${[...v].length}, which the database would refuse or cut.`);
   return v;
 };

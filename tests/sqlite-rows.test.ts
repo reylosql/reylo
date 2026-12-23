@@ -160,3 +160,28 @@ test("sqlite: a node:sqlite row as wide as its statement's columns were before a
     await closeSessions();
   }
 });
+
+test("sqlite: a structured parameter's date, time and UUID reach the statement as the text they are, read or inserted", async () => {
+  const { db, built, clients } = sqliteProject("reylo-rows-dates-", "create table events (id integer primary key, at timestamptz not null, day date not null, uid uuid not null)");
+  try {
+    const add = await built("add", "insert into events (at, day, uid) select r.at, r.day, r.uid from :rows::rows(at timestamptz not null, day date not null, uid uuid not null) as r");
+    const find = await built("find", "select e.id from events e join :days::rows(day date not null) as d on d.day = e.day");
+    const precise = await built("precise", "select r.at from :rows::rows(at timestamp(3) not null) as r where r.at = :at::timestamp(3)");
+    // Right after the table, a member takes what its column stores, Unix time among it.
+    const insert = await built("insert", "insert into events :rows::rows(at timestamptz not null, day date not null, uid uuid not null)");
+    const row = { at: "2026-10-12T10:00:00Z", day: "2026-10-12", uid: "019a0b1c-2d3e-7f40-8a9b-acbdcedfe0f1" };
+    for (const client of Object.values(clients)) {
+      db.exec("delete from events");
+      await on(client).run(add, { rows: [row] });
+      assert.deepEqual({ ...db.prepare("select at, day, uid from events").get() }, row);
+      assert.equal((await on(client).run(find, { days: [{ day: "2026-10-12" }] })).length, 1);
+      assert.equal((await on(client).run(precise, { rows: [{ at: "2026-10-12T10:00:00.123Z" }], at: "2026-10-12T10:00:00.123Z" })).length, 1);
+      db.exec("delete from events");
+      await on(client).run(insert, { rows: [{ ...row, at: 1760263200 }] });
+      assert.deepEqual({ ...db.prepare("select at, day, uid from events").get() }, { ...row, at: 1760263200 });
+    }
+  } finally {
+    db.close();
+    await closeSessions();
+  }
+});
