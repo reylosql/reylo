@@ -17,3 +17,5 @@ numbers.sql 160000
 composite.sql 160000
 lateral.sql 160000
 params.sql 160000
+beside_shadowed_alias.sql 160000
+beside_merge.sql 170000

@@ -1,0 +1,1 @@
+select jsonb_build_object('s', m.score, 'b', m.bio) as good, jsonb_strip_nulls(jsonb_build_object('g', grouping(m.score), 's', m.score)) as s from member m group by grouping sets ((m.score, m.bio), (m.score))

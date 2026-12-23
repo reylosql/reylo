@@ -139,13 +139,13 @@ pub struct Resolved {
 
 /// Read one rewritten statement's JSON constructors. Nothing runs against the database here;
 /// the probes come back as text for the build to describe. With `edited`, an object a jsonb `||` or
-/// `-` edits ([`edits`]) is read as the object it makes, and without, as the one value it is
-/// ([`holds_edit`]).
+/// `-` edits ([`edits`]), or whose null keys are left out ([`stripped_arg`], `ABSENT ON NULL`), is
+/// read as the object it makes, and without, as the one value it is ([`holds_edit`]).
 pub fn plan(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edited: bool) -> Plan {
     crate::stack::run(|| plan_with(sql, dialect, trust, columns, edited, false))
 }
 
-/// Whether `sql` may hold an edit of an object ([`edits`]), which reads its shapes twice: without the
+/// Whether `sql` may hold an edit of an object ([`plan`]), which reads its shapes twice: without the
 /// edits and then with them. An edit's operands take probes the statement's other JSON may need, and a
 /// value of theirs may fail the probe it shares, so the second reading only adds to the first, where
 /// [`refine`] says it does.
@@ -157,9 +157,14 @@ pub fn holds_edit(sql: &str) -> bool {
         *tree.edits.get_or_init(|| {
             let mut holds = false;
             if let Ok(json) = tree.json() {
-                // An edit's innermost operator stands after a call that builds jsonb.
                 visit(json, &mut |key, node| {
-                    holds |= key == "AExpr" && named(node, "name", POSTGRES_OPERATORS) && node.pointer("/lexpr/node/FuncCall").is_some_and(|f| named(f, "funcname", JSONB_OBJECT_FNS));
+                    holds |= match key {
+                        // An edit's innermost operator stands after a call that builds jsonb.
+                        "AExpr" => named(node, "name", POSTGRES_OPERATORS) && node.pointer("/lexpr/node/FuncCall").is_some_and(|f| named(f, "funcname", JSONB_OBJECT_FNS)),
+                        "FuncCall" => named(node, "funcname", STRIP_FNS),
+                        "JsonObjectConstructor" => node["absent_on_null"] == true,
+                        _ => false,
+                    };
                 });
             }
             holds
@@ -251,16 +256,12 @@ pub(crate) fn refine(was: &mut Type, now: &Type) -> bool {
             gained
         }
         (Kind::Struct(was), Kind::Struct(now)) if was.fields.len() == now.fields.len() && was.patterns == now.patterns && was.extra.is_some() == now.extra.is_some() => {
-            if !was.fields.iter().zip(&now.fields).all(|(a, b)| a.name == b.name && (a.optional || !b.optional)) {
+            if !was.fields.iter().zip(&now.fields).all(|(a, b)| a.name == b.name && a.optional == b.optional) {
                 return false;
             }
             let mut gained = false;
             for (a, b) in was.fields.iter_mut().zip(&now.fields) {
-                let filled = part(&mut a.ty, &mut a.nullable, &b.ty, b.nullable);
-                // An edit read as any JSON may be a null, whose key is left out, where the object it
-                // makes never is.
-                a.optional &= b.optional || !filled;
-                gained |= filled;
+                gained |= part(&mut a.ty, &mut a.nullable, &b.ty, b.nullable);
             }
             if let (Some(a), Some(b)) = (&mut was.extra, &now.extra) {
                 gained |= slot(a, b);
@@ -844,7 +845,7 @@ impl Builder<'_> {
                     Shape::Tuple { items: f.args.iter().map(|a| self.walk(a)).collect(), non_null: true, skips_nulls: false }
                 } else if self.dialect == Dialect::Postgres && name == ARRAY_TO_JSON {
                     self.array_to_json(f)
-                } else if self.dialect == Dialect::Postgres && STRIP_FNS.contains(&name.as_str()) {
+                } else if self.edited && STRIP_FNS.contains(&name.as_str()) {
                     self.strip(f, expr)
                 } else if ROW_FNS.contains(&name.as_str()) {
                     // A bare name is a column before it is a FROM item, of the innermost query
@@ -868,6 +869,9 @@ impl Builder<'_> {
             Some(NodeEnum::JsonObjectConstructor(c)) if self.dialect == Dialect::Postgres => {
                 if !returns_json(c.output.as_ref()) {
                     return self.leaf(expr);
+                }
+                if c.absent_on_null && !self.edited {
+                    return Shape::Unknown;
                 }
                 let mut fields = Vec::with_capacity(c.exprs.len());
                 for pair in &c.exprs {
@@ -1341,7 +1345,7 @@ impl Builder<'_> {
             _ => return None,
         };
         let alias = r.alias.as_ref()?.aliasname.clone();
-        is_constructor(&target, false).then_some(Lateral { body, target, nulled, alias })
+        is_constructor(&target, self.edited).then_some(Lateral { body, target, nulled, alias })
     }
 
     /// Whether `expr` is a column of a LATERAL subquery that builds JSON ([`Builder::lateral_target`]),
@@ -1351,7 +1355,7 @@ impl Builder<'_> {
         match expr.node.as_ref() {
             Some(NodeEnum::CoalesceExpr(c)) => c.args.first().is_some_and(|first| self.reads_lateral(first)),
             Some(NodeEnum::TypeCast(t)) => casts_to_json(t) && t.arg.as_deref().is_some_and(|arg| self.reads_lateral(arg)),
-            Some(NodeEnum::FuncCall(f)) => stripped_arg(f).is_some_and(|arg| self.reads_lateral(arg)),
+            Some(NodeEnum::FuncCall(f)) => self.edited && stripped_arg(f).is_some_and(|arg| self.reads_lateral(arg)),
             _ => self.lateral_target(expr).is_some(),
         }
     }
@@ -1897,7 +1901,7 @@ fn is_constructor(expr: &Node, edited: bool) -> bool {
     match expr.node.as_ref() {
         Some(NodeEnum::FuncCall(f)) => {
             let name = func_name(f).unwrap_or_default();
-            OBJECT_FNS.contains(&name.as_str()) || json_aggregate(&name) || ROW_FNS.contains(&name.as_str()) || TUPLE_FNS.contains(&name.as_str()) || name == ARRAY_TO_JSON || stripped_arg(f).is_some_and(|a| is_constructor(a, edited))
+            OBJECT_FNS.contains(&name.as_str()) || json_aggregate(&name) || ROW_FNS.contains(&name.as_str()) || TUPLE_FNS.contains(&name.as_str()) || name == ARRAY_TO_JSON || (edited && stripped_arg(f).is_some_and(|a| is_constructor(a, edited)))
         }
         Some(NodeEnum::JsonObjectConstructor(_) | NodeEnum::JsonArrayConstructor(_) | NodeEnum::JsonObjectAgg(_) | NodeEnum::JsonArrayAgg(_) | NodeEnum::JsonArrayQueryConstructor(_)) => true,
         Some(NodeEnum::CoalesceExpr(c)) => c.args.iter().find(|a| !is_null_const(a)).is_some_and(|a| is_constructor(a, edited)),
@@ -2789,29 +2793,16 @@ impl ResolveCtx<'_> {
 /// value of its type may be whatever leaves a null out (`ABSENT ON NULL` returning `json` keeps a
 /// JSON `null`).
 fn leave_out(ty: &mut Type) {
-    match &mut ty.kind {
-        Kind::Struct(record) => {
-            for field in &mut record.fields {
-                let null = may_hold_null(&field.ty);
-                field.optional |= field.nullable || null;
-                field.nullable = null;
-            }
-            if let Some(extra) = &mut record.extra {
-                extra.nullable &= may_hold_null(&extra.ty);
-            }
-        }
-        Kind::Map(map) => map.value.nullable &= may_hold_null(&map.value.ty),
-        _ => {}
+    // JSON the statement did not build, or a value of no known type, as one a user's cast writes.
+    let may_hold_null = |ty: &Type| ty.is_unknown() || may_be_json_null(ty);
+    let Kind::Struct(record) = &mut ty.kind else { return };
+    for field in &mut record.fields {
+        let null = may_hold_null(&field.ty);
+        field.optional |= field.nullable || null;
+        field.nullable = null;
     }
-}
-
-/// Whether a value of `ty` may itself be a JSON `null` inside a document: JSON the statement did not
-/// build ([`may_be_json_null`]), or a value of no known type, as one a user's cast writes as JSON.
-fn may_hold_null(ty: &Type) -> bool {
-    match &ty.kind {
-        Kind::Unknown | Kind::Null => true,
-        Kind::Union(union) => union.members.iter().any(may_hold_null),
-        _ => may_be_json_null(ty),
+    if let Some(extra) = &mut record.extra {
+        extra.nullable &= may_hold_null(&extra.ty);
     }
 }
 
@@ -2821,7 +2812,7 @@ fn may_hold_null(ty: &Type) -> bool {
 fn strip(ty: &mut Type) {
     leave_out(ty);
     match &mut ty.kind {
-        Kind::Array(array) => array.distinct &= !holds_object(&array.element.ty),
+        Kind::Array(array) => array.distinct = false,
         Kind::Json(json) => json.schema = None,
         // One with a name is a type's own (`inet`), and holds no object.
         Kind::Union(union) if ty.label.is_none() => {
@@ -2833,11 +2824,6 @@ fn strip(ty: &mut Type) {
         _ => {}
     }
     each_slot(ty, &|_, inner| strip(inner));
-}
-
-/// Whether a value of `ty` may be or hold a JSON object.
-fn holds_object(ty: &Type) -> bool {
-    matches!(&ty.kind, Kind::Struct(_) | Kind::Map(_) | Kind::Unknown | Kind::Opaque | Kind::Json(JsonType { content: None, .. })) || ty.inner().into_iter().any(holds_object)
 }
 
 /// The fields of an object of exactly these keys: a struct with no pattern, no keys beyond them
@@ -3757,9 +3743,10 @@ mod tests {
         assert_eq!(tuple("SELECT JSON_ARRAY(1, u.name) AS a FROM users u"), Some((2, true, true)));
         assert_eq!(tuple("SELECT JSON_ARRAY(1, u.name NULL ON NULL) AS a FROM users u"), Some((2, true, false)));
         assert_eq!(tuple("SELECT JSON_ARRAY(1 RETURNING text) AS a"), None);
-        // JSON_OBJECT of literal keys is an object, which ABSENT ON NULL leaves a NULL value's key out of.
+        // JSON_OBJECT of literal keys is an object, unless a NULL value's key may be left out, which
+        // the reading of edits reads.
         assert!(matches!(&shapes("SELECT JSON_OBJECT('n': u.name, 'id': u.id) AS o FROM users u").columns[0].1, Shape::Object { fields, non_null: true, skips_nulls: false } if fields.len() == 2));
-        assert!(matches!(&shapes("SELECT JSON_OBJECT('n': u.name ABSENT ON NULL) AS o FROM users u").columns[0].1, Shape::Object { skips_nulls: true, .. }));
+        assert!(shapes("SELECT JSON_OBJECT('n': u.name ABSENT ON NULL) AS o FROM users u").columns.is_empty());
         assert!(matches!(&shapes("SELECT JSON_OBJECT('n': u.name FORMAT JSON) AS o FROM users u").columns[0].1, Shape::Object { fields, .. } if fields[0].1 == Shape::Unknown));
         // array_to_json of ARRAY(SELECT …) is an array of the subquery's values, never NULL; of
         // array_agg, as json_agg is.
@@ -4595,14 +4582,6 @@ mod tests {
         let lost = structure(&[("other", Type::json(), false)]);
         assert_eq!(refined(&either(&any, &other), &either(&first, &lost)), either(&any, &other));
         assert_eq!(refined(&tuple(known.clone(), was_values), &tuple(Type::json(), now_values.clone())), tuple(known, now_values));
-        // A key left out where an edit read as any JSON may be a null is there where the edit makes an
-        // object, and one the second reading alone may leave out stays there.
-        let key = |ty: &Type, optional: bool| Type::structure(vec![Field { optional, ..Field::new("k", ty.clone(), optional && *ty == Type::json()) }]);
-        let object = structure(&[("n", int.clone(), false)]);
-        assert_eq!(refined(&key(&Type::json(), true), &key(&object, false)), key(&object, false));
-        assert_eq!(refined(&key(&Type::json(), true), &key(&object, true)), key(&object, true));
-        assert_eq!(refined(&key(&Type::json(), false), &key(&object, true)), key(&Type::json(), false));
-        assert_eq!(refined(&key(&int, true), &key(&Type::json(), true)), key(&int, true));
     }
 
     #[test]
@@ -4646,6 +4625,15 @@ mod tests {
         let column = |index| Shape::Column { probe: 0, index };
         let object = |skips_nulls| Shape::Object { fields: vec![("id".into(), column(0)), ("name".into(), column(1))], non_null: true, skips_nulls };
         let stripped = |shape: Shape| Shape::Stripped(Box::new(shape));
+        // Each is an edit, which the first reading leaves the one value it is, so that it takes no
+        // probe the statement's other JSON is read through.
+        for value in ["jsonb_strip_nulls(jsonb_build_object('id', u.id))", "JSON_OBJECT('id': u.id ABSENT ON NULL)"] {
+            let sql = format!("SELECT {value} AS o, jsonb_build_object('k', {value}, 'n', u.name) AS n FROM users u");
+            assert!(holds_edit(&sql), "{sql}");
+            let p = shapes(&sql);
+            assert!(matches!(&p.columns[..], [(1, Shape::Object { fields, .. })] if matches!(fields[0].1, Shape::Column { .. } | Shape::Unknown)), "{sql}: {:?}", p.columns);
+        }
+        assert!(!holds_edit("SELECT JSON_OBJECT('id': u.id) AS o, jsonb_build_object('n', u.name) AS n FROM users u"));
         for returning in ["", " RETURNING json", " RETURNING jsonb"] {
             let sql = format!("SELECT JSON_OBJECT('id': u.id, 'name': u.name ABSENT ON NULL{returning}) AS o FROM users u");
             assert_eq!(first(&sql), Some(object(true)), "{sql}");
@@ -4727,7 +4715,7 @@ mod tests {
         // Two values that differed by such a key alone are alike without it: the items of a DISTINCT
         // array, and the alternatives of a CASE.
         assert_eq!(read("SELECT jsonb_strip_nulls(jsonb_agg(DISTINCT jsonb_build_object('name', u.name))) AS o FROM users u", names(1)).0, "json ({ name?: text(¬NUL) })[]");
-        assert_eq!(read("SELECT jsonb_strip_nulls(jsonb_agg(DISTINCT u.name)) AS o FROM users u", names(1)).0, "json {text(¬NUL)?}");
+        assert_eq!(read("SELECT jsonb_strip_nulls(jsonb_agg(DISTINCT u.name)) AS o FROM users u", names(1)).0, "json text(¬NUL)?[]");
         let branches = "CASE WHEN u.id > 1 THEN jsonb_build_object('n', u.name) ELSE JSON_OBJECT('n': u.email ABSENT ON NULL RETURNING jsonb) END";
         assert_eq!(read(&format!("SELECT {branches} AS o FROM users u"), names(2)).0, "json { n: text(¬NUL)? } | { n?: text(¬NUL) }");
         assert_eq!(read(&format!("SELECT jsonb_strip_nulls({branches}) AS o FROM users u"), names(2)).0, "json { n?: text(¬NUL) }");

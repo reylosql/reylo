@@ -1,0 +1,1 @@
+merge into post p using member m on p.member_id = m.id when matched then update set body = m.bio when not matched then insert (id, member_id, title) values (1000 + m.id, m.id, m.name) returning jsonb_build_object('id', p.id, 'b', p.body, 'm', m.name) as good, jsonb_strip_nulls(jsonb_build_object('act', merge_action(), 'b', p.body)) as s
