@@ -6,7 +6,7 @@ derived_fallback.sql: one () -> { totals: jsonb { *: number(decimal) | 'NaN' }, 
 distinct_keys.sql: one () -> { buckets: jsonb { *: string }? }
 duplicates.sql: one () -> { every_key: json { *: string }?, last_key: jsonb { *: string }? }
 edited_tuples.sql: one () -> { doc: jsonb { by_tag: ({ *: [{ id: int64, tag: string, bucket: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any }, number(decimal) | 'NaN'] })?, total: { cost: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? } } }
-edited_values.sql: one () -> { m: jsonb { *: { id: int64, tag: string, bucket: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean? } }?, merged: json { *: { id: int64, tag: string, bucket: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any, n: int32 } }? }
+edited_values.sql: one () -> { m: jsonb { *: { id: int64, tag: string, bucket: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean? } }?, merged: json { *: { id: int64, tag: string, bucket: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any, n: 1 } }? }
 fallback_cast.sql: one () -> { totals: jsonb { *: number(decimal) | 'NaN' }, notes: json { *: string? } }
 fallback_literal.sql: one () -> { totals: jsonb { *: number(decimal) | 'NaN' }, notes: json { *: string? } }
 fallback_other.sql: one () -> { list: jsonb, filled: jsonb, built: jsonb { *: number(decimal) | 'NaN' } | {} }
@@ -35,7 +35,7 @@ shifting_array.sql: one () -> { doc: json { *: ({ id: int64, tag: string, bucket
 standard.sql: many () -> { bucket: text(¬NUL), totals: json { *: number(decimal) | 'NaN' }, quantities: jsonb { *: int64? }, present: json { *: int64 } } key (bucket)
 standard_empty.sql: one () -> { totals: json { *: number(decimal) | 'NaN' }?, costs: jsonb { *: number(decimal) | 'NaN' } }
 standard_nested.sql: one () -> { totals: jsonb { *: { cost: number(decimal) | 'NaN' } }?, docs: json { *: any }?, written: text(¬NUL)? }
-standard_owner.sql: many () -> { bucket: text(¬NUL), tags: json { *: int32 }, costs: json { *: number(decimal) | 'NaN' }, holdings: json { *: (number(decimal) | 'NaN')? }? } key (bucket)
+standard_owner.sql: many () -> { bucket: text(¬NUL), tags: json { *: 1 }, costs: json { *: number(decimal) | 'NaN' }, holdings: json { *: (number(decimal) | 'NaN')? }? } key (bucket)
 standard_window.sql: many () -> { id: int8, totals: json { *: number(decimal) | 'NaN' }, notes: json { *: string }?, next: json { *: number(decimal) | 'NaN' }? } key (id)
 standard_window_group.sql: one () -> { counts: json { *: int64 } }
 strict.sql: many () -> { bucket: text(¬NUL), present: json { *: int64 }, notes: jsonb { *: string? }, named: json { *: string }, docs: jsonb { *: any }, costs: json { *: number(decimal) | 'NaN' }, paid: jsonb { *: number(decimal) | 'NaN' }? } key (bucket)

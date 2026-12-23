@@ -14,7 +14,7 @@ reylo-engine-core.workspace = true
 reylo-engine = { workspace = true, features = ["postgres", "mysql", "sqlite", "clickhouse", "sqlserver"] }
 # The values a SQL Server statement's runs return, over the connection the engine opens.
 tiberius = { workspace = true, features = ["tds73", "rustls"] }
-serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "unbounded_depth"] }
 # `IgnoredAny`, which reads a document's syntax without holding its numbers (`seed::document`).
 serde = "1"
 # The same features as Reylo Framework's, so the two share one build of each in the workspace's target.

@@ -1,0 +1,5 @@
+bounded.sql: many () -> { doc: jsonb { n: int16 } | { n: 0 }, codes: jsonb { c: string } | { c: 'longer' }, fixed: jsonb { c: string } | { c: 'ab' }, names: jsonb { c: string } }
+domain_pattern.sql: many () -> { doc: jsonb { s: string(/^[a-z]+$/) } | { s: 'N/A' } }
+listed.sql: many () -> { doc: jsonb { s: 'on' | 'off' | 'n/a' }, moods: jsonb { m: 'happy' | 'sad' } | { m: 'none' } }
+pattern.sql: many () -> { doc: jsonb { s: string(/^[a-z]+$/) } | { s: 'N/A' } }
+pattern_first.sql: many () -> { doc: jsonb { s: '', l: ['-'] } | { s: string(/^[a-z]+$/), l: [string(/^[a-z]+$/)] } }

@@ -3488,6 +3488,11 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
     };
     // The server's flag, or what the statement's groups say of an aggregate.
     let flagged = |c: &crate::api::MysqlColumn| c.flags & 1 != 0 || matches!(shape, Shape::Column { probe, index } if plan.never_null.contains(&(*probe, *index)));
+    // A value inside the document, narrowed to the constants the statement writes there.
+    let constant = |ty: Type, probe: usize, index: usize| match plan.constants.get(probe).and_then(|items| items.get(index)?.as_deref()) {
+        Some(written) if inside => reylo_engine_core::literal::narrow_inside(&ty, written).unwrap_or(ty),
+        _ => ty,
+    };
     match shape {
         Shape::Object { fields, non_null, skips_nulls: false } => {
             let fields = fields
@@ -3504,7 +3509,7 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
         // An object of any keys: a struct of no fields beside them, each value in one slot.
         Shape::Record { values, non_null, .. } => (crate::shape::record(child(values)), *non_null),
         Shape::Column { probe, index } => match outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index)) {
-            Some(c) if plan.booleans.contains(&(*probe, *index)) => (Type::boolean(), flagged(c)),
+            Some(c) if plan.booleans.contains(&(*probe, *index)) => (constant(Type::boolean(), *probe, *index), flagged(c)),
             // A BIT's digits, written as a BIT's bytes ([`BIT_DIGITS`]).
             Some(c) if c.r#type == 16 && plan.digits.contains(&(*probe, *index)) => (Type::unknown(), flagged(c)),
             // A truth value is an integer to the server, so no other type is in doubt.
@@ -3542,7 +3547,8 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
                 if plan.either.contains(&(*probe, *index)) && crate::mysql_types::has_integer(&ty) {
                     (Type::union(vec![Type::boolean(), ty]), non_null)
                 } else {
-                    (ty, non_null)
+                    // Last, over all the value may be: a `true` that may be written as 1 is no constant.
+                    (constant(ty, *probe, *index), non_null)
                 }
             }
             None => (Type::unknown(), false),
@@ -3581,7 +3587,7 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
                     non_null &= arm_non_null;
                 }
             }
-            (Type::union(members), non_null)
+            (crate::shape::one_of(members), non_null)
         }
         _ => (Type::unknown(), false),
     }

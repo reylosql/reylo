@@ -1,0 +1,3 @@
+after_null.sql: many () -> { a: json { k: 'a' | 'b' | 'c' | 'z' }?, b: json { k: 'b' | 'c' | 'a' | 'z' }?, c: json { k: 'c' | 'a' | 'b' | 'z' }? }
+ring.sql: many () -> { a: json { k: 'a' | 'c' | 'b' }, b: json { k: 'b' | 'a' | 'c' }, c: json { k: 'c' | 'b' | 'a' } }
+shifted.sql: many () -> { a: json { k: 'a' | 'b' | 'c' }, b: json { k: 'b' | 'c' } }

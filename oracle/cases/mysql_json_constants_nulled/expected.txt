@@ -1,0 +1,5 @@
+joined.sql: many () -> { id: int, nested: json { of: any }, sub: json { s: 'found' }? }
+recursive.sql: many () -> { n: bigint | int, a: json?, doc: json { in: any, k: 'z' } }
+rollup_fixed.sql: many () -> { doc: json { size: any, fixed: any, ok: any, n: int64? } }
+rollup_text.sql: many () -> { doc: json { k: 'x'?, n: int64? } }
+rollup_truth.sql: many () -> { doc: json { k: (boolean | int64)?, n: int64? } }

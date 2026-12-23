@@ -19,7 +19,7 @@ use crate::lex::{self, Lexed, Target};
 use crate::sqlite_tree::{self as tree, From, Node, Sel, Tree};
 use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StringType, TupleType, Type};
 use reylo_engine_core::implied::{held, Condition};
-use reylo_engine_core::literal::{canonical_number, Literal};
+use reylo_engine_core::literal::{canonical_number, narrow, narrow_inside, Literal};
 
 /// What the analysis reasons in: a value's storage class by the affinity name SQLite gives it
 /// (`integer`, `real`, `text`, `blob`, `numeric`; `int8` for a value a column declared 64 bits wide
@@ -38,6 +38,9 @@ enum Ty {
     /// One of these documents, each JSON a constructor built ([`choice`]): what a `CASE`, `iif`,
     /// `coalesce`, `min`, `max`, `lag` or a compound hands back where each of its values builds one.
     Choice { options: Vec<Ty> },
+    /// A scalar inside a document that is one of these constants the statement writes
+    /// ([`literals_of`]).
+    Constant { of: Box<Ty>, values: Vec<Literal> },
     Json { schema: Option<serde_json::Value> },
     Unknown,
 }
@@ -426,7 +429,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
             let ty = if flag { Ty::Scalar { name: "bool".into() } } else { fact.ty };
             let ty = descriptor(&ty, public.declared.as_deref(), *computed, exact);
             let ty = match literals.get(i) {
-                Some(Some(written)) => reylo_engine_core::literal::narrow(&ty, written).unwrap_or(ty),
+                Some(Some(written)) => narrow(&ty, written).unwrap_or(ty),
                 _ => ty,
             };
             Column::new(name, ty, !fact.non_null)
@@ -920,6 +923,7 @@ fn descriptor(ty: &Ty, declared: Option<&str>, computed: bool, exact: bool) -> T
         Ty::Object { .. } | Ty::List { .. } | Ty::Tuple { .. } | Ty::Record { .. } | Ty::Choice { .. } => Type::json_of(crate::types::Slot::non_null(content(ty))),
         Ty::Json { schema: Some(schema) } => Type::json_schema_of(schema.clone()),
         Ty::Json { schema: None } => Type::json(),
+        Ty::Constant { .. } => content(ty),
         Ty::Unknown => Type::unknown(),
     }
 }
@@ -965,11 +969,15 @@ fn content(ty: &Ty) -> Type {
         Ty::Tuple { items } => Type::new(Kind::Tuple(TupleType { elements: items.iter().map(|(t, nullable)| crate::types::Slot::new(content(t), *nullable)).collect(), ..TupleType::default() })),
         // An object of any keys: a struct of no fields beside them.
         Ty::Record { values } => {
-            let ty = Type::union(values.iter().map(|(t, _)| content(t)).collect());
+            let ty = reylo_engine_core::shape::one_of(values.iter().map(|(t, _)| content(t)).collect());
             let rest = crate::types::Slot::new(ty, values.iter().any(|(_, nullable)| *nullable));
             reylo_engine_core::shape::record(rest)
         }
-        Ty::Choice { options } => Type::union(options.iter().map(content).collect()),
+        Ty::Choice { options } => reylo_engine_core::shape::one_of(options.iter().map(content).collect()),
+        Ty::Constant { of, values } => {
+            let ty = content(of);
+            narrow_inside(&ty, values).unwrap_or(ty)
+        }
         Ty::Scalar { name } if name == LAX => Type::union(vec![int64(), real()]).named("INTEGER"),
         other => {
             let ty = descriptor(other, None, false, false);
@@ -1210,7 +1218,8 @@ fn values_within(t: &Ty) -> usize {
 
 /// The documents several values are, where each builds one whose shape the statement says (an
 /// object, an array or a choice of them, never any JSON): one of them, each listed once and a
-/// choice's own options in its place, up to [`MAX_DOCUMENTS`], an empty array (`json_array()`)
+/// choice's own options in its place, those that differ only in their constants as one
+/// ([`widen`]), up to [`MAX_DOCUMENTS`], an empty array (`json_array()`)
 /// beside a list one of the list's (`coalesce(json_group_array(x), json_array())` is the list).
 /// `None` where a value is anything else, as text beside a document is, or where they are more.
 fn choice(types: &[&Ty]) -> Option<Ty> {
@@ -1224,11 +1233,10 @@ fn choice(types: &[&Ty]) -> Option<Ty> {
             if !matches!(o, Ty::Object { .. } | Ty::List { .. } | Ty::Tuple { .. } | Ty::Record { .. }) {
                 return None;
             }
-            if !options.contains(o) {
-                if options.len() == MAX_DOCUMENTS {
-                    return None;
-                }
-                options.push(o.clone());
+            match options.iter().enumerate().find_map(|(at, known)| Some((at, widen(known, o, false)?))) {
+                Some((at, ty)) => options[at] = ty,
+                None if options.len() == MAX_DOCUMENTS => return None,
+                None => options.push(o.clone()),
             }
         }
     }
@@ -1248,29 +1256,40 @@ fn textual(t: &Ty) -> Ty {
     if is_built(t) { Ty::Scalar { name: "text".into() } } else { t.clone() }
 }
 
-/// The one type several are where they differ only in that one holds an INTEGER where another
-/// holds a [`LAX`], or a value that may be null where another's may not, at any depth of a
-/// document: the [`LAX`], which may be null.
+/// The one type several are where they differ only in their constants, in that one holds an INTEGER
+/// where another holds a [`LAX`], or a value that may be null where another's may not, at any depth
+/// of a document: each one's constants, and the [`LAX`], which may be null.
 fn widened(types: &[&Ty]) -> Option<Ty> {
-    fn widen(a: &Ty, b: &Ty) -> Option<Ty> {
-        match (a, b) {
-            _ if a == b => Some(a.clone()),
-            (Ty::Scalar { name: x }, Ty::Scalar { name: y }) if matches!((x.as_str(), y.as_str()), ("integer", LAX) | (LAX, "integer")) => Some(Ty::Scalar { name: LAX.into() }),
-            (Ty::Object { fields: f }, Ty::Object { fields: g }) if f.len() == g.len() => {
-                let fields = f.iter().zip(g).map(|(f, g)| (f.name == g.name).then(|| widen(&f.ty, &g.ty).map(|ty| TyField { ty, nullable: f.nullable || g.nullable, ..f.clone() })).flatten()).collect::<Option<Vec<_>>>()?;
-                Some(Ty::Object { fields })
-            }
-            (Ty::List { of: x, nullable_items: n }, Ty::List { of: y, nullable_items: m }) => Some(Ty::List { of: Box::new(widen(x, y)?), nullable_items: *n || *m }),
-            (Ty::Tuple { items: x }, Ty::Tuple { items: y }) if x.len() == y.len() => Some(Ty::Tuple { items: widen_each(x, y)? }),
-            (Ty::Record { values: x }, Ty::Record { values: y }) if x.len() == y.len() => Some(Ty::Record { values: widen_each(x, y)? }),
-            _ => None,
-        }
-    }
-    fn widen_each(x: &[(Ty, bool)], y: &[(Ty, bool)]) -> Option<Vec<(Ty, bool)>> {
-        x.iter().zip(y).map(|((a, n), (b, m))| Some((widen(a, b)?, *n || *m))).collect()
-    }
     let (first, rest) = types.split_first()?;
-    rest.iter().try_fold((*first).clone(), |acc, t| widen(&acc, t))
+    rest.iter().try_fold((*first).clone(), |acc, t| widen(&acc, t, true))
+}
+
+/// Two types as one ([`widened`]), or, without `loosely`, where they differ in their constants
+/// alone: the constants of both, or any value where one of them is any.
+fn widen(a: &Ty, b: &Ty, loosely: bool) -> Option<Ty> {
+    let nullable = |n: bool, m: bool| (n == m || loosely).then_some(n || m);
+    let each = |x: &[(Ty, bool)], y: &[(Ty, bool)]| {
+        let one = |((a, n), (b, m)): (&(Ty, bool), &(Ty, bool))| Some((widen(a, b, loosely)?, nullable(*n, *m)?));
+        (x.len() == y.len()).then(|| x.iter().zip(y).map(one).collect::<Option<Vec<_>>>()).flatten()
+    };
+    match (a, b) {
+        _ if a == b => Some(a.clone()),
+        (Ty::Constant { of: x, values: v }, Ty::Constant { of: y, values: w }) if x == y => {
+            let more = w.iter().filter(|l| !v.contains(l));
+            Some(Ty::Constant { of: x.clone(), values: v.iter().chain(more).cloned().collect() })
+        }
+        (Ty::Constant { of, .. }, other) | (other, Ty::Constant { of, .. }) => widen(of, other, loosely),
+        (Ty::Scalar { name: x }, Ty::Scalar { name: y }) if loosely && matches!((x.as_str(), y.as_str()), ("integer", LAX) | (LAX, "integer")) => Some(Ty::Scalar { name: LAX.into() }),
+        (Ty::Object { fields: f }, Ty::Object { fields: g }) if f.len() == g.len() => {
+            let one = |(f, g): (&TyField, &TyField)| Some(TyField { ty: widen(&f.ty, (f.name == g.name).then_some(&g.ty)?, loosely)?, nullable: nullable(f.nullable, g.nullable)?, ..f.clone() });
+            Some(Ty::Object { fields: f.iter().zip(g).map(one).collect::<Option<_>>()? })
+        }
+        (Ty::List { of: x, nullable_items: n }, Ty::List { of: y, nullable_items: m }) => Some(Ty::List { of: Box::new(widen(x, y, loosely)?), nullable_items: nullable(*n, *m)? }),
+        (Ty::Tuple { items: x }, Ty::Tuple { items: y }) => Some(Ty::Tuple { items: each(x, y)? }),
+        (Ty::Record { values: x }, Ty::Record { values: y }) => Some(Ty::Record { values: each(x, y)? }),
+        (Ty::Choice { options: x }, Ty::Choice { options: y }) if x.len() == y.len() => Some(Ty::Choice { options: x.iter().zip(y).map(|(a, b)| widen(a, b, false)).collect::<Option<_>>()? }),
+        _ => None,
+    }
 }
 
 /// Whether a value carries SQLite's JSON subtype, which makes a JSON function that reads it nest
@@ -2189,7 +2208,9 @@ impl Analyzer<'_> {
         let parsed = self.parsed.borrow().clone();
         let nested = self.settled.borrow().clone();
         let mut settled = None;
-        for _ in 0..=width + 1 {
+        // A round for each column that comes out nullable, and one for each the constants of a
+        // later row's document add to.
+        for _ in 0..=2 * (width + 1) {
             *self.shapes.borrow_mut() = shapes.clone();
             *self.parsed.borrow_mut() = parsed.clone();
             *self.settled.borrow_mut() = nested.clone();
@@ -2811,7 +2832,10 @@ impl Analyzer<'_> {
         let value = |x: &Node| {
             let f = self.json_fact(x, scope);
             let nullable = nullable_in_json(&f);
-            (f.ty, nullable)
+            match literals_of(x) {
+                Some(values) if !values.is_empty() => (Ty::Constant { of: Box::new(f.ty), values }, nullable),
+                _ => (f.ty, nullable),
+            }
         };
         match name {
             "json_object" | "jsonb_object" if !aggregate => {

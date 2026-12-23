@@ -3,7 +3,7 @@
 //! resolves them over its own tree (`reylo-engine-postgres`'s `jsonshape`, `reylo-engine-mysql`'s
 //! `mysql_shape`).
 
-use crate::types::{Kind, Slot, StructType, Type};
+use crate::types::{EnumType, FloatType, IntegerType, JsonType, Kind, Slot, StructType, Type, UnionType};
 
 /// A value the build recovered from a JSON constructor.
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +70,95 @@ pub fn record(values: Slot) -> Type {
     Type::new(Kind::Struct(StructType { fields: Vec::new(), patterns: Vec::new(), extra: Some(Box::new(values)) }))
 }
 
+/// The type of a value that is one of `members`, each JSON the statement builds: a union of them,
+/// where those that are the same but for the values a place in them lists are one, which lists the
+/// values of each there. `{ kind: 'card', id: int4 }` and `{ kind: 'bank', id: int4 }` are
+/// `{ kind: 'card' | 'bank', id: int4 }`, and `{ n: 0 }` beside `{ n: int4 }` is the second.
+pub fn one_of(members: Vec<Type>) -> Type {
+    let mut kept: Vec<Type> = Vec::with_capacity(members.len());
+    for member in members.iter().flat_map(|m| if m.label.is_none() { m.members() } else { std::slice::from_ref(m) }) {
+        match kept.iter().enumerate().find_map(|(at, known)| Some((at, joined(known, member)?))) {
+            Some((at, ty)) => kept[at] = ty,
+            None => kept.push(member.clone()),
+        }
+    }
+    Type::union(kept)
+}
+
+/// Two types that are the same but for the values they list, at any depth of a document, as one
+/// that lists both's, or every value of the type where one of them lists none.
+fn joined(a: &Type, b: &Type) -> Option<Type> {
+    if a == b {
+        return Some(a.clone());
+    }
+    if a.list().is_some() || b.list().is_some() {
+        return listed(a, b);
+    }
+    // All of a type but the types inside it.
+    let around = |ty: &Type| with_inside(ty, &mut |_| Type::never());
+    if around(a) != around(b) {
+        return None;
+    }
+    let mut inside = a.inner().into_iter().zip(b.inner()).map(|(a, b)| joined(a, b)).collect::<Option<Vec<_>>>()?.into_iter();
+    let both = with_inside(a, &mut |_| inside.next().expect("as many types inside as before"));
+    Some(match both.kind {
+        Kind::Union(UnionType { members }) if both.label.is_none() => Type::union(members),
+        _ => both,
+    })
+}
+
+/// A type with each type directly inside a document it is of, in the order of [`Type::inner`],
+/// replaced by what `map` makes of it: an object's fields, an array's items, a union's members.
+fn with_inside(ty: &Type, map: &mut dyn FnMut(&Type) -> Type) -> Type {
+    let mut ty = ty.clone();
+    let mut each = |inside: &mut Type| *inside = map(inside);
+    match &mut ty.kind {
+        Kind::Struct(s) => {
+            s.fields.iter_mut().for_each(|f| each(&mut f.ty));
+            s.patterns.iter_mut().for_each(|p| each(&mut p.ty));
+            s.extra.iter_mut().for_each(|e| each(&mut e.ty));
+        }
+        Kind::Array(a) => each(&mut a.element.ty),
+        Kind::Tuple(t) => t.elements.iter_mut().chain(&mut t.optional_elements).chain(t.rest.as_deref_mut()).for_each(|s| each(&mut s.ty)),
+        Kind::Union(u) => u.members.iter_mut().for_each(each),
+        Kind::Json(JsonType { content: Some(c), .. }) => each(&mut c.ty),
+        _ => {}
+    }
+    ty
+}
+
+/// Two types, one of which at least lists its values, as one: the type of the two that holds the
+/// values of both, listing them where both do. A database may give a constant a type of its own
+/// beside a column's (MySQL's `0` is a `bigint`, and its `'card'` a `varchar(4)`), and a float's
+/// type holds a whole number, which JSON writes as it writes a float's.
+///
+/// A type is sure to hold a value only where [`Type::holds`] reads all it is held to: not a pattern,
+/// a format or a divisor, nor a float's precision below a double's, which rounds a longer number.
+/// And two types are one only where a document writes both alike: it writes an `oid` as text, and a
+/// type of the user's own, named with its schema, as a cast of its own to JSON may say.
+fn listed(a: &Type, b: &Type) -> Option<Type> {
+    if [a, b].iter().any(|ty| ty.names().iter().any(|name| name == "oid" || name.contains('.'))) {
+        return None;
+    }
+    let sure = |ty: &Type| match &ty.kind {
+        Kind::String(t) => t.pattern.is_none() && t.media_type.is_none(),
+        Kind::Integer(IntegerType { multiple_of, .. }) => multiple_of.is_none(),
+        Kind::Float(FloatType { exponent_bits, mantissa_bits, multiple_of, .. }) => (*exponent_bits, *mantissa_bits) == (11, 52) && multiple_of.is_none(),
+        _ => true,
+    };
+    let holds = |(ty, other): &(&Type, &Type)| {
+        let (of, beside) = (ty.base(), other.base());
+        let one_kind = std::mem::discriminant(&of.kind) == std::mem::discriminant(&beside.kind) || matches!((&of.kind, &beside.kind), (Kind::Float(_), Kind::Integer(_)));
+        one_kind && sure(of) && other.list().is_some() && [ty, other].into_iter().filter_map(|t| t.list()).all(|list| list.texts().all(|value| of.holds(value)))
+    };
+    let (ty, _) = [(a, b), (b, a)].into_iter().find(holds)?;
+    let over = |of: &Type| Some(Type { kind: EnumType { ty: Box::new(ty.base().clone()), values: of.list()?.values.clone() }.into_kind(), ..of.clone() });
+    Some(match (over(a), over(b)) {
+        (Some(a), Some(b)) => Type::union(vec![a, b]),
+        _ => ty.clone(),
+    })
+}
+
 /// Whether a type is one [`record`] makes.
 pub fn is_record(ty: &Type) -> bool {
     matches!(&ty.kind, Kind::Struct(s) if s.fields.is_empty() && s.patterns.is_empty() && s.extra.is_some())
@@ -84,4 +173,73 @@ pub struct Probe {
     /// reads a correlated column the inner `FROM` alone cannot resolve. It is tried only when
     /// the narrow form fails, so a plain nested fetch costs exactly one extra describe.
     pub wider: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::literal::{narrow, Literal};
+    use crate::types::{Field, Size, StringType, TupleType};
+
+    fn text(constant: &str) -> Type {
+        narrow(&Type::string(), &[Literal::Text(constant.into())]).unwrap()
+    }
+
+    fn object(fields: &[(&str, Type)]) -> Type {
+        Type::structure(fields.iter().map(|(name, ty)| Field::new(*name, ty.clone(), false)).collect())
+    }
+
+    #[test]
+    fn documents_the_same_but_for_the_values_they_list_are_one() {
+        let int = Type::integer(32);
+        let zero = narrow(&int, &[Literal::Number("0".into())]).unwrap();
+        let shown = |members: &[Type]| one_of(members.to_vec()).short();
+        let kind = |k: &str| object(&[("kind", text(k)), ("id", int.clone())]);
+        assert_eq!(shown(&[kind("card"), kind("bank"), kind("card")]), "{ kind: string('card' | 'bank'), id: int32 }");
+        // A place where one lists no value holds every value of the type.
+        assert_eq!(shown(&[object(&[("n", zero.clone())]), object(&[("n", int.clone())])]), "{ n: int32 }");
+        // Documents that differ in more stay apart, two that list the same value among them.
+        let other = |k: &str| object(&[("kind", text(k)), ("iban", Type::string())]);
+        assert_eq!(shown(&[kind("card"), other("card"), kind("bank")]), "{ kind: string('card' | 'bank'), id: int32 } | { kind: string('card'), iban: string }");
+        let nullable = Type::structure(vec![Field::new("n", int.clone(), true)]);
+        assert_eq!(shown(&[object(&[("n", zero)]), nullable]), "{ n: int32(0) } | { n: int32? }");
+        // At any depth, an array's items, a tuple's and a union's members among them.
+        let nested = |k: &str| object(&[("all", Type::array(Slot::non_null(kind(k)))), ("pair", Kind::Tuple(TupleType { elements: vec![Slot::non_null(text(k)), Slot::non_null(int.clone())], ..TupleType::default() }).into()), ("one", one_of(vec![kind(k), other(k)]))]);
+        assert_eq!(
+            shown(&[nested("card"), nested("bank")]),
+            "{ all: ({ kind: string('card' | 'bank'), id: int32 })[], pair: (string('card' | 'bank'), int32), one: { kind: string('card' | 'bank'), id: int32 } | { kind: string('card' | 'bank'), iban: string } }"
+        );
+        // A constant of a type of its own is one of a column's values where the column's type holds it.
+        let sized = |max: u64| Type::new(Kind::String(StringType { size: Some(Size { max: Some(max), ..Size::default() }), ..StringType::default() }));
+        let constant = |k: &str| object(&[("k", narrow(&sized(k.len() as u64), &[Literal::Text(k.into())]).unwrap())]);
+        assert_eq!(shown(&[constant("card"), constant("check")]), "{ k: string(≤5, 'card' | 'check') }");
+        assert_eq!(shown(&[constant("card"), object(&[("k", sized(20))])]), "{ k: string(≤20) }");
+        assert_eq!(shown(&[constant("card"), object(&[("k", sized(2))])]), "{ k: string(≤4, 'card') } | { k: string(≤2) }");
+        let wide = |n: &str| object(&[("n", narrow(&Type::integer(64), &[Literal::Number(n.into())]).unwrap())]);
+        assert_eq!(shown(&[wide("0"), object(&[("n", int.clone())])]), "{ n: int32 }");
+        assert_eq!(shown(&[wide("4294967296"), object(&[("n", int.clone())])]), "{ n: int64(4294967296) } | { n: int32 }");
+        // A whole number is one of a float's values, and no float is an integer's, which JSON may write otherwise.
+        let float = Type::new(Kind::Float(FloatType { exponent_bits: 11, mantissa_bits: 52, ..FloatType::default() }));
+        let real = |n: &str| object(&[("n", narrow(&float, &[Literal::Number(n.into())]).unwrap())]);
+        assert_eq!(shown(&[wide("0"), object(&[("n", float.clone())])]), "{ n: float(11,52) }");
+        assert_eq!(shown(&[wide("0"), real("1")]), "{ n: float(11,52, 0 | 1) }");
+        assert_eq!(shown(&[real("1"), object(&[("n", int.clone())])]), "{ n: float(11,52, 1) } | { n: int32 }");
+        // Nor is a constant sure to keep to a pattern or a divisor, which the check of a value reads neither of.
+        let lower = Type::new(Kind::String(StringType { pattern: Some("^[a-z]+$".into()), ..StringType::default() }));
+        assert_eq!(one_of(vec![object(&[("k", text("N/A"))]), object(&[("k", lower)])]).members().len(), 2);
+        let fives = Type::new(Kind::Integer(IntegerType { bits: Some(64), multiple_of: Some("5".into()), ..IntegerType::default() }));
+        // Nor is it one of a single-precision float's, which may hold no double of its digits, of an
+        // oid's, which a document writes as text, or of a type of the user's own.
+        let single = Type::new(Kind::Float(FloatType { exponent_bits: 8, mantissa_bits: 23, ..FloatType::default() }));
+        let mood = Type::string_of(vec!["happy".into(), "sad".into()]).named("public.mood");
+        for (constant, column) in [(wide("3"), object(&[("n", fives)])), (wide("16777217"), object(&[("n", single)])), (wide("0"), object(&[("n", Type::unsigned(32).named("oid"))])), (wide("0"), object(&[("n", Type::unsigned(32).named("public.ref"))])), (object(&[("m", text("none"))]), object(&[("m", mood)]))] {
+            assert_eq!(one_of(vec![constant.clone(), column.clone()]).members().len(), 2, "{} beside {}", constant.short(), column.short());
+        }
+        // Both booleans are the boolean, and what each joins to is a valid type.
+        let flag = |b: bool| object(&[("ok", narrow(&Type::boolean(), &[Literal::Boolean(b)]).unwrap())]);
+        assert_eq!(shown(&[flag(true), flag(false)]), "{ ok: boolean }");
+        for ty in [one_of(vec![kind("card"), other("card"), kind("bank")]), one_of(vec![nested("card"), nested("bank")]), one_of(vec![constant("card"), constant("check")])] {
+            ty.check().unwrap();
+        }
+    }
 }

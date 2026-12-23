@@ -1,6 +1,6 @@
 alias_list.sql: many () -> { a: jsonb }
 cast_name.sql: many () -> { jsonb: jsonb }
-cast_name_top.sql: many () -> { jsonb_build_object: jsonb { k: int32 }, jsonb: jsonb }
+cast_name_top.sql: many () -> { jsonb_build_object: jsonb { k: 1 }, jsonb: jsonb }
 cte_alias_list.sql: many () -> { a: jsonb }
 cte_earlier_sibling.sql: at_most_one () -> { o: jsonb { n: string } }
 cte_later_sibling.sql: many () -> { o: jsonb { n: int32 } }

@@ -404,7 +404,7 @@ const row = await db.run(userRow, { id: 1 });
 select to_jsonb(u) as "user" from users u where u.id = :id::int
 ```
 
-A `case` that builds JSON in each branch is a union of the shapes, which TypeScript narrows by key:
+A `case` that builds JSON in each branch is a union of the shapes. Give each one a `kind`, and a `switch` narrows it:
 
 `main.ts`:
 
@@ -415,16 +415,22 @@ const orders = await db.run(orderStatus);
 //    ^? const orders: {
 //           id: Id<bigint, "public.orders.id">;
 //           status: {
-//               placed_at: string;
+//               kind: "paid";
 //               ships_on: string | null;
 //           } | {
-//               unpaid_since: string;
+//               kind: "unpaid";
+//               since: string;
 //           };
 //       }[]
 
 for (const { id, status } of orders) {
-  if ("unpaid_since" in status) console.log(`Remind order ${id}`);
-  else console.log(`Order ${id} ships on ${status.ships_on}`);
+  switch (status.kind) {
+    case "paid":
+      console.log(`Order ${id} ships on ${status.ships_on}`);
+      break;
+    case "unpaid":
+      console.log(`Order ${id} is unpaid since ${status.since}`);
+  }
 }
 ```
 
@@ -433,8 +439,8 @@ for (const { id, status } of orders) {
 ```sql
 select id,
   case
-    when paid then jsonb_build_object('placed_at', placed_at, 'ships_on', ships_on)
-    else jsonb_build_object('unpaid_since', placed_at)
+    when paid then jsonb_build_object('kind', 'paid', 'ships_on', ships_on)
+    else jsonb_build_object('kind', 'unpaid', 'since', placed_at)
   end as status
 from orders
 ```
@@ -674,6 +680,20 @@ from events
 **Changing a JSON Schema check**
 
 Postgres enforces a `CHECK` constraint on every `UPDATE` to a row, even on unrelated columns and while `NOT VALID`. To change a schema on live traffic, widen it with `anyOf` first and deploy readers accepting both shapes. Switch all writers to the new shape, backfill old rows and tighten the check later. Reylo ignores a `NOT VALID` `CHECK` when inferring types until it validates.
+
+**Values your query writes**
+
+Text, numbers, and booleans you write into JSON are typed as themselves. A `numeric` like `1.50` is still a `string`.
+
+```sql
+select jsonb_build_object(
+  'kind', 'daily',
+  'version', 2,
+  'final', true,
+  'orders', count(*)
+) as report
+from orders
+```
 
 **Through a `with` query or a subquery**
 

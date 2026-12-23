@@ -1,0 +1,1 @@
+select jsonb_agg(case when kind = 'card' then jsonb_build_object('kind', 'card', 'last4', last4) else jsonb_build_object('kind', 'bank', 'iban', iban) end) as methods, jsonb_agg(jsonb_build_object('kind', 'card')) as cards, jsonb_agg('x'::text) as texts from payment

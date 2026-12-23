@@ -449,8 +449,8 @@ MySQL:
 ```sql
 select name,
   case
-    when active then json_object('email', email, 'since', created_at)
-    else json_object('inactive', true)
+    when active then json_object('kind', 'active', 'email', email)
+    else json_object('kind', 'inactive', 'since', created_at)
   end as status
 from users
 ```
@@ -462,9 +462,34 @@ void
 {
   name: string;
   status:
-    | { email: string | null; since: string }
-    | { inactive: boolean };
+    | { kind: "active"; email: string | null }
+    | { kind: "inactive"; since: string };
 }[]
+```
+
+**Values your query writes**
+
+Text, numbers, and booleans you write into JSON are typed as themselves. A `DECIMAL` like `1.50` is still a `string`.
+
+MySQL:
+
+```sql
+select json_object('kind', 'daily', 'version', 2, 'final', true, 'orders', count(*)) as report
+from orders
+```
+
+```ts
+// Params
+void
+// Returns
+{
+  report: {
+    kind: "daily";
+    version: 2;
+    final: true;
+    orders: number;
+  };
+}
 ```
 
 MySQL validates every schema as draft 4, whatever its `$schema` says. So `const`, `if`, `prefixItems` and `contains` don't narrow the type.

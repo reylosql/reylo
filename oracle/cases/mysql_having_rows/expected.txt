@@ -15,8 +15,8 @@ left_joined_rows_only.sql: many () -> { id: int, best: int | bigint? }
 materialized_volatile.sql: many () -> { best: bigint }
 merged_constant.sql: many () -> { id: int, m: bigint | int? }
 mirrored.sql: many () -> { best: decimal, ids: json int32[] }
-no_from.sql: one () -> { n: decimal, m: bigint | int, x: double?, j: json int64[] }
-no_from_where.sql: one () -> { n: decimal?, j: json int64[]? }
+no_from.sql: one () -> { n: decimal, m: bigint | int, x: double?, j: json 1[] }
+no_from_where.sql: one () -> { n: decimal?, j: json 1[]? }
 null_input.sql: many () -> { best: decimal?, ids: json int32[] }
 null_test.sql: many () -> { store: int, best: decimal? }
 other_column.sql: many () -> { store: int, total: decimal? }

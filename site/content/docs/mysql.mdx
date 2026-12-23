@@ -431,10 +431,23 @@ A `case`, `if`, `coalesce`, or `ifnull` whose values all build JSON infers [a un
 ```sql file="my_json_choice.sql" dialect="mysql"
 select name,
   case
-    when active then json_object('email', email, 'since', created_at)
-    else json_object('inactive', true)
+    when active then json_object('kind', 'active', 'email', email)
+    else json_object('kind', 'inactive', 'since', created_at)
   end as status
 from users
+```
+
+</InferenceCard>
+
+**Values your query writes**
+
+Text, numbers, and booleans you write into JSON are typed as themselves. A `DECIMAL` like `1.50` is still a `string`.
+
+<InferenceCard>
+
+```sql file="my_json_written.sql" dialect="mysql"
+select json_object('kind', 'daily', 'version', 2, 'final', true, 'orders', count(*)) as report
+from orders
 ```
 
 </InferenceCard>

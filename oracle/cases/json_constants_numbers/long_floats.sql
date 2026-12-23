@@ -1,0 +1,1 @@
+select jsonb_build_object('charge', 1.602176634e-19::float8, 'tiny', 7e-25::float8, 'huge', 1e50::float8, 'mid', 123456789012345e30::float8) as doc, json_build_object('charge', 1.602176634e-19::float8, 'tiny', 7e-25::float8, 'huge', 1e50::float8) as text

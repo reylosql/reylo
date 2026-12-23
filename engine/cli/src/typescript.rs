@@ -727,18 +727,20 @@ pub(crate) fn js_string(s: &str) -> String {
     Value::String(s.into()).to_string()
 }
 
-/// A JSON number as JavaScript's `String()` writes it.
+/// A JSON number as JavaScript's `String()` writes it: the shortest digits that read back as it,
+/// the even ones where two are as near, which serde_json writes and Rust's own `Display` may not,
+/// with an exponent past 21 places before the point or 6 after it.
 fn js_number(n: &serde_json::Number) -> String {
-    if n.is_i64() || n.is_u64() {
-        return n.to_string();
-    }
-    let f = n.as_f64().unwrap_or(0.0);
-    if f.fract() == 0.0 && f.abs() < 1e21 {
-        return format!("{}", f as i128);
-    }
     let text = n.to_string();
+    let size = n.as_f64().unwrap_or(0.0).abs();
+    if n.is_i64() || n.is_u64() {
+        return text;
+    }
+    if size == 0.0 || (1e-6..1e21).contains(&size) {
+        return reylo_engine_core::literal::canonical_number(&text).unwrap_or(text);
+    }
     match text.split_once('e') {
-        Some((m, e)) if !e.starts_with('-') => format!("{m}e+{e}"),
+        Some((digits, exponent)) if !exponent.starts_with(['-', '+']) => format!("{digits}e+{exponent}"),
         _ => text,
     }
 }
@@ -2422,6 +2424,14 @@ mod tests {
         assert_eq!(or_null("Map<string, number | null>"), "Map<string, number | null> | null");
         assert_eq!(or_null("Json"), "Json");
         assert_eq!(schema_type(&json!({ "anyOf": [{ "type": ["string", "null"] }, { "type": "null" }] }), false, false, None), "string | null");
+    }
+
+    #[test]
+    fn a_number_is_written_as_javascript_writes_it() {
+        for (n, text) in [(0.5, "0.5"), (-0.0, "0"), (-2.5, "-2.5"), (1.00000762939453125, "1.0000076293945312"), (1e-6, "0.000001"), (1e-7, "1e-7"), (1.602176634e-19, "1.602176634e-19"), (1e20, "100000000000000000000"), (123456789012345680000.0, "123456789012345680000"), (1e21, "1e+21"), (-1.5e300, "-1.5e+300")] {
+            assert_eq!(js_number(&serde_json::Number::from_f64(n).unwrap()), text);
+        }
+        assert_eq!(js_number(&9007199254740991u64.into()), "9007199254740991");
     }
 
     #[test]

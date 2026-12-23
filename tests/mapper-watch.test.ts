@@ -37,7 +37,7 @@ const B = "Type 'number' is not assignable to type 'string'.";
 const DEADLINE = 15_000;
 
 /** A tree in a directory of its own, beside `outside`, a directory no project holds. */
-function tree(): { root: string; outside: string; remove: () => void } {
+function tree(include = ["main.ts"]): { root: string; outside: string; remove: () => void } {
   // The real path in full, which the compiler is started in: the content mapper names the record and
   // the project files by the name TypeScript gives the tsconfig, and build mode drops a watched file's
   // events under any name but its real one, which a Windows runner's temporary directory is not
@@ -64,7 +64,7 @@ function tree(): { root: string; outside: string; remove: () => void } {
   mkdirSync(join(root, "node_modules"));
   symlinkSync(ROOT, join(root, "node_modules", "reylo"));
   const compilerOptions = { target: "esnext", module: "nodenext", lib: ["esnext"], types: [], strict: true, noEmit: true, skipLibCheck: true, allowImportingTsExtensions: true };
-  writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ compilerOptions, contentMappers: [{ package: "reylo" }], include: ["main.ts"] }));
+  writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ compilerOptions, contentMappers: [{ package: "reylo" }], include }));
   for (const [db, type] of [["app.db", "integer"], ["svc/svc.db", "text"], ["svc/other.db", "integer"]]) {
     const handle = new DatabaseSync(join(root, db!));
     handle.exec(`create table users (id ${type} primary key)`);
@@ -243,7 +243,9 @@ const hosts: Record<string, (root: string, outside: string) => Promise<Host>> = 
 
 for (const [name, open] of Object.entries(hosts)) {
   test(`${name} checks again after each edit to a project's files and env files, in its own project and another, and to env files the project file names`, async () => {
-    const { root, outside, remove } = tree();
+    // Closing a directory watch can hang tsc on Windows (microsoft/TypeScript#65872).
+    // Keep shared watched when svc switches to outside. The glob adds no source files.
+    const { root, outside, remove } = process.platform === "win32" ? tree(["main.ts", "shared/*.ts"]) : tree();
     const host = await open(root, outside);
     const write = (file: string, text: string) => writeFileSync(join(root, file), text);
     try {

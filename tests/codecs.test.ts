@@ -11,7 +11,7 @@ import { spawnSync } from "node:child_process";
 import { Decimal } from "decimal.js";
 import { BigNumber } from "bignumber.js";
 import { Big } from "big.js";
-import { clickhouseDatabase, clickhouseLive, DRIVERS, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive, transform } from "./helpers.ts";
+import { clickhouseDatabase, clickhouseLive, driver, DRIVERS, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive, transform } from "./helpers.ts";
 import { array, field, lite, my, pg, record } from "./descriptors.ts";
 import { CLASS_TYPES, CODEC_TYPE, decodeCodec, decodePlan, encodeCodec, encodePlan, leafCodec, planLibraries, planOf, type Codec, type Codecs, type DecimalClass } from "../src/codecs.ts";
 import { execute, executeSync, imported, on, type QueryModule } from "./run.ts";
@@ -816,6 +816,43 @@ test("Postgres: a vector is its typed array and a network address ip-address's c
     await assert.rejects(sqlModule(join(bare, "nets.sql"), "select net from docs"), (e: Error) => e.message.endsWith(message));
   } finally {
     for (const session of Session.opened()) await session.close();
+    await own.drop();
+  }
+});
+
+test("Postgres: a numeric beside text the statement writes under the same key of its JSON takes the codec, and the text stays the text it is, digits included, but for a NaN's or an infinity's, which the codec would read as a number", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_codecs_beside_text", "create table bills (id int primary key, fee numeric(8,2) not null); insert into bills values (1, 12.50), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0)");
+  const pg = driver("pg");
+  const client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  const texts = ["free", "n/a", "", "0", "12.50"];
+  const fees = `select case id when 1 then jsonb_build_object('fee', fee) ${texts.map((text, i) => `when ${i + 2} then jsonb_build_object('fee', '${text}')`).join(" ")} end as doc from bills order by id\n`;
+  const apart = (text: string) => `select case when id = 1 then jsonb_build_object('fee', fee) else jsonb_build_object('fee', '${text}') end as doc from bills where id < 3 order by id\n`;
+  const project = { "{}": "12.50", "decimal: string": "12.50", "decimal: number": 12.5, "decimal: decimal.js": new Decimal("12.5"), "decimal: bignumber.js": new BigNumber("12.5"), "decimal: big.js": new Big("12.5") };
+  try {
+    for (const [codecs, fee] of Object.entries(project)) {
+      const library = typeof fee === "object" ? [codecs.slice("decimal: ".length), ...(fee instanceof Big ? ["@types/big.js"] : [])] : [];
+      const dir = codecProject(own.url, `    ${codecs}\n`, "pg", library);
+      const [read, nan, infinity] = [await codecModule(dir, "fees", fees), await codecModule(dir, "nan", apart("NaN")), await codecModule(dir, "infinity", apart("-Infinity"))];
+      for (const db of [own.sql, client]) {
+        const docs = async (query: Parameters<ReturnType<typeof on>["run"]>[0]) => ((await on(db).run(query)) as unknown as { doc: { fee: unknown } }[]).map((row) => row.doc.fee);
+        const [first, ...rest] = await docs(read.query);
+        assert.equal(typeof first, typeof fee, codecs);
+        assert.equal(String(first), String(fee), codecs);
+        if (library.length) assert.equal((first as object).constructor.name, (fee as object).constructor.name, codecs);
+        assert.deepEqual(rest, texts, codecs);
+        // Beside text a codec takes for a number, each decimal is the number JSON gives.
+        const exact = codecs === "{}" || codecs === "decimal: string";
+        assert.deepEqual(await docs(nan.query), [exact ? "12.50" : 12.5, "NaN"], codecs);
+        assert.deepEqual(await docs(infinity.query), [exact ? "12.50" : 12.5, "-Infinity"], codecs);
+      }
+      const declared = (await transform(dir, { "fees.sql": fees }))["fees.sql"]!;
+      assert.deepEqual(declared.diagnostics, []);
+      assert.ok(declared.text.includes('{ fee: "free" | "n/a" | "" | "0" | "12.50" }'), declared.text);
+    }
+  } finally {
+    await client.end();
+    for (const s of Session.opened()) await s.close();
     await own.drop();
   }
 });

@@ -1160,35 +1160,38 @@ where exists (select 1 from posts p where p.user_id = u.id and p.published_at > 
 
 ## JSON unions [#json-unions]
 
-A `case` that builds JSON in each branch infers a union of the shapes:
+A `case` that builds JSON in each branch infers a union of the shapes. Text you write, like a `kind`, stays exact, so TypeScript narrows on it:
 
 <InferenceCard>
 
-```sql file="post_links.sql" dialect="postgres"
+```sql file="post_states.sql" dialect="postgres"
 select
   case
-    when published_at is null then jsonb_build_object('draft', title)
-    else jsonb_build_object('id', id, 'title', title)
+    when published_at is null
+      then jsonb_build_object('kind', 'draft', 'title', title)
+    else jsonb_build_object('kind', 'published', 'id', id, 'title', title)
   end as post
 from posts
 order by id
 ```
 
-```sql file="post_links.sql" dialect="mysql"
+```sql file="post_states.sql" dialect="mysql"
 select
   case
-    when published_at is null then json_object('draft', title)
-    else json_object('id', id, 'title', title)
+    when published_at is null
+      then json_object('kind', 'draft', 'title', title)
+    else json_object('kind', 'published', 'id', id, 'title', title)
   end as post
 from posts
 order by id
 ```
 
-```sql file="post_links.sql" dialect="sqlite"
+```sql file="post_states.sql" dialect="sqlite"
 select
   case
-    when published_at is null then json_object('draft', title)
-    else json_object('id', id, 'title', title)
+    when published_at is null
+      then json_object('kind', 'draft', 'title', title)
+    else json_object('kind', 'published', 'id', id, 'title', title)
   end as post
 from posts
 order by id

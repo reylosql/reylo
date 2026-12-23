@@ -1,0 +1,1 @@
+insert into payment values (100, 'x', '', null) on conflict (id) do update set note = 'again' returning jsonb_build_object('state', case when old.id is null then 'new' else 'kept' end, 'old', old.kind) as doc

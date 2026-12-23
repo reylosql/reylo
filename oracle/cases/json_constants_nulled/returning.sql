@@ -1,0 +1,1 @@
+update payment set note = 'n' where id = 1 returning jsonb_build_object('kind', 'updated', 'old', old.note, 'c', case when old.id = 1 then 'a' else 'b' end) as doc, jsonb_build_object('n', case when new.id = 2 then 1 end) as other

@@ -1,0 +1,27 @@
+beside_any.sql: many () -> { doc: json { note: string, n: int32 } }
+big_number.sql: one () -> { doc: json { held: 9007199254740991, past: int64 } }
+cast_json.sql: one () -> { doc: json { kind: 'card' }, nested: json { of: { kind: 'card' } } }
+discriminated.sql: many () -> { method: json { kind: 'card', last4: string } | { kind: 'bank', iban: string } }
+fallback.sql: many () -> { next: json { n: int32 } }
+five_kinds.sql: many () -> { event: json { type: 'created', by: string } | { type: 'paid', amount: int32, last4: string } | { type: 'refunded', amount: int32, reason: string? } | { type: 'shipped', tracking: string } | { type: 'closed' } }
+grouped.sql: many () -> { kind: varchar(≤20), doc: json { kind: 'total', n: int64 } }
+if_choice.sql: many () -> { method: json { kind: 'card', last4: string } | { kind: 'bank', iban: string }, doc: json { size: string } }
+in_aggregate.sql: one () -> { methods: json ({ kind: 'card', last4: string } | { kind: 'bank', iban: string })[]?, cards: json ({ kind: 'card' })[]?, texts: json 'x'[]? }
+keyed.sql: many () -> { doc: json?, held: json { *: 'z' } }
+materialized.sql: one () -> { docs: json ({ kind: string, ok: int32, as: 'copy' })[]? }
+numbers.sql: one () -> { doc: json { double: 1, half: -2.5, long: number(double), decimal: number(decimal), negative: -5, false: false, compared: boolean } }
+object.sql: many () -> { doc: json { kind: 'card', n: 1, price: number(decimal), ok: true, none: any, id: int32 } }
+of_union.sql: many () -> { doc: json { kind: string }, kind: varchar }
+rollup.sql: many () -> { doc: json { kind: string?, row: 'total'?, n: int64? } }
+same_keys.sql: many () -> { doc: json { state: 'on' | 'off', id: int32 } }
+same_kind.sql: many () -> { method: json { kind: 'card' | 'bank', id: int32 } | { kind: 'card', last4: string } | { kind: 'bank', iban: string } }
+scalar_case.sql: many () -> { doc: json { size: ('small' | 'large')?, state: string? } }
+texts.sql: one () -> { doc: json { quote: 'it''s', line: 'a
+b', accent: 'é', emoji: '🙂', collated: 'x'?, latin: string, national: string, binary: string? } }
+through_view.sql: many () -> { method: json? }
+through_with.sql: many () -> { method: json?, nested: json { of: any } }
+truths.sql: many () -> { doc: json { case: 1 | 0, mixed: 1 | 2, text: 'yes' | 'no' } }
+tuple.sql: many () -> { pair: json ['a', 1, int32], nested: json { at: ['b', { k: 'c' }] } }
+two_places.sql: many () -> { doc: json { kind: 'card' | 'bank', label: 'Card' | 'Bank', at: 1 | 2 } }
+union_all.sql: many () -> { doc: json? }
+with_union.sql: many () -> { doc: json? }

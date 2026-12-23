@@ -1902,8 +1902,14 @@ fn schema_members<'a>(schema: &'a serde_json::Value, members: &mut Vec<SchemaMem
     if let Some(serde_json::Value::Array(values)) = m.get("enum") {
         *null |= values.iter().any(|v| v.is_null());
         let values: Vec<_> = values.iter().filter(|v| !v.is_null()).collect();
-        if !values.is_empty() {
-            members.push(SchemaMember::Literals(values));
+        // Numbers listed over their type, as a statement's constants are (`1` over an `int4`), are
+        // read as any number of it: an integer's of its width, and a float's as a float, which a
+        // document may write `1.0`.
+        match m.get("type").and_then(|kind| kind.as_str()) {
+            _ if values.is_empty() => {}
+            Some("number") => members.push(SchemaMember::Kind("number", m)),
+            Some("integer") if m.contains_key("format") => members.push(SchemaMember::Kind("integer", m)),
+            _ => members.push(SchemaMember::Literals(values)),
         }
         return;
     }
@@ -2327,6 +2333,12 @@ mod tests {
         let narrowed = |schema: serde_json::Value| Type { kind: Kind::Json(JsonType { content: None, schema: Some(schema) }), label: None, comment: None, title: None, ext: None };
         assert!(column(Dialect::Postgres, narrowed(json!({ "type": "number", "format": "decimal", "enum": [1.5, 2] }))).unwrap_err().contains("holds a decimal inside JSON"));
         assert_eq!(column(Dialect::Mysql, narrowed(json!({ "type": "integer", "format": "uint64", "enum": [18446744073709551615u64, 0] }))).unwrap().0, "::reylo::sqlx::types::Json<u64>");
+        // A constant in built JSON is read as its type, whatever the number alone would fit.
+        assert_eq!(column(Dialect::Postgres, narrowed(json!({ "type": "integer", "format": "int32", "enum": [1] }))).unwrap().0, "::reylo::sqlx::types::Json<i32>");
+        assert_eq!(column(Dialect::Postgres, narrowed(json!({ "type": "number", "format": "double", "enum": [1] }))).unwrap().0, "::reylo::sqlx::types::Json<f64>");
+        // SQLite's float has no format, and a document writes the constant `1.0` as it is.
+        assert_eq!(column(Dialect::Sqlite, narrowed(json!({ "type": "number", "enum": [1] }))).unwrap().0, "::reylo::sqlx::types::Json<f64>");
+        assert_eq!(column(Dialect::Postgres, narrowed(json!({ "type": "string", "enum": ["card", "bank"] }))).unwrap().0, "::reylo::sqlx::types::Json<::std::string::String>");
         // A timestamp is its text, `infinity` among it, and a float beside the text of its NaN any JSON.
         let stamp = Type::new(reylo_engine_core::types::Kind::DateTime(reylo_engine_core::types::DateTimeType { infinity: true, ..Default::default() }));
         assert_eq!(column(Dialect::Postgres, in_json(Dialect::Postgres, stamp)), string);

@@ -31,7 +31,7 @@ outer_join_to_jsonb.sql: many () -> { id: int8, rows: jsonb ({ id: int64, owner_
 owner_local_alias.sql: many () -> { id: int8, doc: jsonb { n: int64, costs: (((number(decimal) | 'NaN')[])[])? } } key (id)
 owner_local_alias_json_agg.sql: many () -> { id: int8, doc: jsonb { n: int64, costs: ((((number(decimal) | 'NaN')[])?)[])? } } key (id)
 owner_local_alias_no_from.sql: one () -> { doc: jsonb { n: int64, costs: (((number(decimal) | 'NaN')[])[])? } }
-owner_local_alias_order.sql: many () -> { id: int8, doc: jsonb { n: int64, ones: int32[]? } } key (id)
+owner_local_alias_order.sql: many () -> { id: int8, doc: jsonb { n: int64, ones: 1[]? } } key (id)
 owner_local_alias_strict.sql: many () -> { id: int8, doc: jsonb { n: int64, tags: string[][]? } } key (id)
 owner_shadowed_alias.sql: many () -> { id: int8, doc: jsonb { n: int64, names: string[][]? } } key (id)
 pg_catalog_qualified.sql: many () -> { bucket: text(¬NUL), qs: jsonb int64[], notes: json string[] } key (bucket)

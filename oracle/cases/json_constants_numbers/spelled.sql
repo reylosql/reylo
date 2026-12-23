@@ -1,0 +1,1 @@
+select jsonb_build_object('hex', 0x10, 'oct', 0o17, 'under', 1_000, 'long', 1_000_000_000_000, 'neg', -5, 'text', '-5'::int8, 'cast', (case when id = 1 then '1' else '2' end)::int, 'to_float', (case when id = 1 then 0.1 else 2 end)::float8) as doc from fee

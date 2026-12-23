@@ -388,8 +388,8 @@ SQLite:
 ```sql
 select id,
   case
-    when active then json_object('name', name, 'email', email)
-    else json_object('inactive_id', id)
+    when active then json_object('kind', 'active', 'email', email)
+    else json_object('kind', 'inactive', 'since', created_at)
   end as profile
 from users
 ```
@@ -401,9 +401,34 @@ void
 {
   id: number;
   profile:
-    | { name: string; email: string | null }
-    | { inactive_id: number };
+    | { kind: "active"; email: string | null }
+    | { kind: "inactive"; since: string };
 }[]
+```
+
+**Values your query writes**
+
+Text, numbers, and booleans you write into JSON are typed as themselves. SQLite writes `true` there as `1`.
+
+SQLite:
+
+```sql
+select json_object('kind', 'daily', 'version', 2, 'final', true, 'orders', count(*)) as report
+from orders
+```
+
+```ts
+// Params
+void
+// Returns
+{
+  report: {
+    kind: "daily";
+    version: 2;
+    final: 1;
+    orders: number;
+  };
+}
 ```
 
 **Built JSON inside built JSON**

@@ -1,0 +1,1 @@
+select json_array(cost, nullif(cost, 3.1), 'NaN') as a, json_array(cost, nullif(cost, 3.1), 0) as b, json_array('a', 'b', note) as c, json_array(1, id, note) as d, json_array(ratio, nullif(ratio, 0.5), 0) as e from fee

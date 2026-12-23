@@ -62,7 +62,7 @@ json_outer_agg_count_having.sql: one () -> { j: json { n: int64, top: int32? } }
 json_outer_agg_from_where.sql: at_most_one () -> { j: json { s: int64? } }
 json_outer_agg_where.sql: at_most_one () -> { j: json { s: int64? } }
 json_returning.sql: one (id: int4) -> { j: json { s: int64? } }
-json_scalar_aggregate.sql: one () -> { total: int8, stats: json { total: int64, ids: int32[] } }
+json_scalar_aggregate.sql: one () -> { total: int8, stats: json { total: int64, ids: 1[] } }
 json_scalar_having.sql: at_most_one () -> { j: json { s: int64, hi: int32, every: boolean } }
 json_scalar_outer_grouped.sql: many () -> { tier: int4, j: json { s: int64, m: int32 } } key (tier)
 json_scalar_values.sql: one () -> { j: jsonb { s: int64, m: int32 } }
@@ -85,12 +85,12 @@ lateral_limited.sql: one (n: int4) -> { s: int8? }
 lateral_source.sql: one () -> { s: int8?, j: json int32?[] }
 lateral_where_source.sql: one () -> { s: int8?, j: json int32[]? }
 left_join_source.sql: one () -> { ids: int4?[], j: json int32[] }
-left_join_table.sql: one () -> { s: int8?, j: json int32[]? }
+left_join_table.sql: one () -> { s: int8?, j: json 1[]? }
 limit_fetch_zero.sql: one () -> { s: int8? }
 limit_kept_source.sql: one () -> { s: int8, j: json int32[] }
 natural_join_source.sql: one () -> { s: int8?, j: json int32[]? }
-no_from.sql: one () -> { j: json int32[], s: int8, a: int4[], jb: jsonb int32[], m: int4 }
-no_from_where.sql: one (keep: bool) -> { j: json int32[]?, s: int8?, a: int4[]? }
+no_from.sql: one () -> { j: json 1[], s: int8, a: int4[], jb: jsonb 1[], m: int4 }
+no_from_where.sql: one (keep: bool) -> { j: json 1[]?, s: int8?, a: int4[]? }
 offset_source.sql: one () -> { s: int8?, j: json int32[]? }
 ordered_set_having.sql: at_most_one () -> { p: int4, m: int4 }
 outer_agg_empty_from.sql: many () -> { tier: int4, s: int8?, j: json { j: int32[]? } } key (tier)
@@ -105,7 +105,7 @@ probe_outer_aggregate_lateral.sql: many () -> { j: jsonb { m: any }? }
 right_join_source.sql: one () -> { j: json int32[], s: int8 }
 rollup.sql: many () -> { tier: int4?, s: int8?, a: int4[]? }
 scalar_correlated.sql: many () -> { id: int4, s: int8?, m: int4? } key (id)
-scalar_no_from.sql: many () -> { id: int4, one: int8, j: json int32[] } key (id)
+scalar_no_from.sql: many () -> { id: int4, one: int8, j: json 1[] } key (id)
 scalar_outer_agg_where.sql: at_most_one () -> { s: int8?, a: int4?[] }
 scalar_sub_where.sql: one () -> { s: int8?, a: int8?[] }
 scalar_values.sql: one () -> { j: json int32[], s: int8 }
@@ -115,8 +115,8 @@ set_returning_source.sql: one () -> { s: int8?, j: json int32[]? }
 srf_group_alias.sql: many () -> { s: int8?, g: int4? }
 srf_group_figured_cast.sql: many () -> { s: int8?, regexp_matches: int4?, nullif: int8? }
 srf_group_figured_name.sql: many () -> { s: int8?, regexp_matches: text(¬NUL)? }
-srf_group_key.sql: many () -> { s: int8?, j: json int32[]? }
-srf_group_key_source.sql: one () -> { s: int8?, j: json int32[]? }
+srf_group_key.sql: many () -> { s: int8?, j: json 1[]? }
+srf_group_key_source.sql: one () -> { s: int8?, j: json 1[]? }
 srf_group_position.sql: many () -> { s: int8?, g: int4? }
 srf_output_beside_bare_key.sql: many () -> { s: int8, stddev_samp: numeric?, g: int4?, x: int4? }
 srf_output_beside_key.sql: many () -> { s: int8, g: int4, k: int4? }
