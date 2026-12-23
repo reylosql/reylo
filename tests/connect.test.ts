@@ -180,7 +180,14 @@ test("Postgres: dropping a test database lets the last client disconnect without
   const last = driver("postgres")(url, { max: 1 });
   // Hold a session past the start of DROP, as a pool can after end() resolves. Only let it go
   // once the server holds the database lock, without guessing how long either connection takes.
-  const [{ pid }] = await last`select pg_backend_pid() as pid`;
+  let pid: number;
+  try {
+    pid = (await last`select pg_backend_pid() as pid`)[0].pid;
+  } catch (error) {
+    await last.end();
+    await drop();
+    throw error;
+  }
   const disconnect = async () => {
     try {
       const deadline = Date.now() + 10_000;
