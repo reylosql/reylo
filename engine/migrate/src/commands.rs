@@ -1746,9 +1746,12 @@ async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, ap
 /// keeps as many warnings as the session's `max_error_count` allows. None where that can't be read.
 async fn rollback_left_rows(db: &mut Db) -> Option<bool> {
     let told = db.rows("show warnings").await.ok()?;
+    if told.iter().any(|w| w.text("Code") == "1196") {
+        return Some(true);
+    }
     let most = db.rows("select @@max_error_count").await.ok()?;
     let most = most.first()?.first()?.parse::<usize>().ok()?;
-    Some(told.iter().any(|w| w.text("Code") == "1196") || told.len() >= most)
+    Some(told.len() >= most)
 }
 
 /// Takes out the row of a migration marked started, so that the file can run again; whether it is gone.
@@ -1944,6 +1947,7 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
         }
         return Err(e.into());
     }
+    let mut committed = false;
     let result = async {
         if matches!(d, Dialect::Postgres | Dialect::Sqlserver) {
             limit_lock_wait(db).await?;
@@ -1963,7 +1967,7 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
                 return Err(Ran::Failed(Error { message: format!("another reylo migrate run applied migrations while this one ran {}", m.name), code: Some(RACED.into()), fields: None }));
             }
         }
-        db.script_or_wait(&m.sql).await?;
+        committed = db.script_or_wait(&m.sql).await?;
         // On SQL Server a migration's own `commit` or `rollback`, as a `begin catch` block writes
         // one, ends the run's transaction, after which its row would commit alone, or in another
         // the migration began; and an error it caught itself can leave the transaction unable to
@@ -2014,7 +2018,7 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
             // On MySQL a rollback leaves the rows in a table without transactions, and so does the one a
             // deadlock makes itself, which Vitess answers nothing after. One that failed, as where the
             // connection was lost, says nothing.
-            let mut left = d == Dialect::Mysql && rollback_left_rows(db).await == Some(true);
+            let mut left = committed || (d == Dialect::Mysql && rollback_left_rows(db).await == Some(true));
             let rolled_back = db.exec("rollback").await.is_ok();
             left |= d == Dialect::Mysql && !(rolled_back && rollback_left_rows(db).await == Some(false));
             Err(if left { Ran::Partly(e.into_error()) } else { e })

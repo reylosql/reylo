@@ -309,7 +309,8 @@ struct Progress {
     changed: bool,
     /// Whether some of what it changed may be committed, which nothing after it undoes: by a statement
     /// that commits what ran before it as it starts and itself as it ends, or by one that may have
-    /// done so before it failed, as a procedure's call or a text that holds more than one statement.
+    /// done so before it failed, as a procedure's call, an `execute` that may run one, or a text that
+    /// holds more than one statement.
     committed: bool,
     /// The session's own mode, while a change's is set in its place.
     mode: Option<String>,
@@ -1089,17 +1090,17 @@ impl Db {
     }
 
     async fn mysql_script(&mut self, sql: &str) -> Result<(), Ran> {
-        self.mysql_run(sql).await.map_err(|(e, at)| at.failed(e))
+        self.mysql_run(sql).await.map(drop).map_err(|(e, at)| at.failed(e))
     }
 
-    /// Runs a MySQL script, a statement at a time; a failure comes with how far it went.
-    async fn mysql_run(&mut self, sql: &str) -> Result<(), (Error, Progress)> {
+    /// Runs a MySQL script, a statement at a time; how far it went comes with a failure too.
+    async fn mysql_run(&mut self, sql: &str) -> Result<Progress, (Error, Progress)> {
         let (mut locked, mut at) = (false, Progress::default());
         for statement in crate::sql::split_statements(sql, Dialect::Mysql) {
             let locks = crate::sql::locks_tables(&statement);
             let commits = crate::sql::may_commit(&statement);
             let head = crate::sql::head(&statement, 1);
-            at.committed |= (commits && at.changed) || head == "CALL" || !crate::sql::one_to_mysql(&statement);
+            at.committed |= (commits && at.changed) || matches!(head.as_str(), "CALL" | "EXECUTE") || !crate::sql::one_to_mysql(&statement);
             let ran = async {
                 if crate::sql::alters_table(&statement) {
                     at.mode = self.make_strict().await?;
@@ -1126,7 +1127,7 @@ impl Db {
             at.changed |= !locks && head != "SET";
             locked = (locked || locks) && !crate::sql::unlocks_tables(&statement);
         }
-        Ok(())
+        Ok(at)
     }
 
     /// Runs a text of a MySQL script, whole, or where it is the project's and this is a shadow, one
@@ -1304,12 +1305,18 @@ impl Db {
 
     /// Runs a script as [`Db::script`] does, telling a statement that gave up waiting for a lock
     /// (Postgres's `lock_timeout`, MySQL's `lock_wait_timeout`, SQL Server's `lock_timeout`) from any
-    /// other failure: it changed nothing, so the file can run again ([`failed`]).
-    pub(crate) async fn script_or_wait(&mut self, sql: &str) -> Result<(), Ran> {
+    /// other failure: it changed nothing, so the file can run again ([`failed`]). One that ran says
+    /// whether MySQL may have committed any of it, which a rollback after it leaves.
+    pub(crate) async fn script_or_wait(&mut self, sql: &str) -> Result<bool, Ran> {
         let sql = unmarked(sql);
         if self.dialect() == Dialect::Mysql {
-            return self.mysql_run(sql).await.map_err(|(e, at)| at.told(e));
+            return self.mysql_run(sql).await.map(|at| at.committed).map_err(|(e, at)| at.told(e));
         }
+        self.whole_or_wait(sql).await.map(|()| false)
+    }
+
+    /// [`Db::script_or_wait`] on any database but MySQL.
+    async fn whole_or_wait(&mut self, sql: &str) -> Result<(), Ran> {
         match self {
             #[cfg(feature = "cli")]
             Db::Postgres(client, _) => client.batch_execute(sql).await.map_err(|e| failed(pg_error(e), Dialect::Postgres)),

@@ -4614,6 +4614,7 @@ mod tests {
         assert_eq!(runs(|sql| warned(sql, &["1205"], &[], "1"), data, "insert").await, 1);
         // With `innodb_rollback_on_timeout`, the wait rolls back and warns itself, and the rollback after doesn't.
         assert_eq!(runs(|sql| warned(sql, &["1205", "1196"], &[], "1024"), data, "insert").await, 1);
+        assert_eq!(runs(|sql| warned(sql, &["1205", "1196"], &[], ""), data, "insert").await, 1);
         // What follows a procedure with a `case` is sent with it, so the procedure may be in place.
         let hidden = "create procedure p(x int) begin case x when 1 then select 1; else select 2; end case; end; alter table users add column n int;";
         assert_eq!(runs(|sql| waits(sql, "create procedure"), hidden, "create procedure").await, 1);
@@ -4622,6 +4623,7 @@ mod tests {
         let called = "update users set n = 1;\ncall refresh();\n";
         assert_eq!(runs(|sql| warned(sql, &["1205"], &[], "1024"), called, "update").await, 10);
         assert_eq!(runs(|sql| waits(sql, "call"), called, "update").await, 1);
+        assert_eq!(runs(|sql| waits(sql, "execute"), "execute refresh", "execute").await, 1);
     }
 
     /// An index built beside the rest is the answer itself: InnoDB's ids, which MySQL leaves unanswered

@@ -13325,6 +13325,7 @@ mod adversarial {
     pub async fn a_failure_mysql_undid_is_said_to_have_rolled_back(mut p: P) {
         p.file("20261027100000_t.sql", "create table t (id int primary key, n int unique);");
         p.file("20261027100001_m.sql", "create table m (id int primary key) engine = myisam;");
+        p.file("20261027100002_keeps.sql", "create procedure keeps() begin insert into m values (2); commit; set session transaction read only; end");
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         p.exec("insert into t values (1, 10), (2, 20), (3, null)").await;
         let updates = "update t set n = 11 where id = 1;\nupdate t set n = 11 where id = 2;\n";
@@ -13338,7 +13339,7 @@ mod adversarial {
             assert_has!(&out, r"✗ The migration 20261027110000_change\.sql failed and was rolled back\n  [^\n]+\n  Nothing was recorded, so the next deploy runs it again\.");
             assert_eq!(p.rows("select group_concat(n order by id) as n from t").await[0].text("n"), "10,20");
             assert!(p.try_rows("select x from t").await.is_err(), "the column was undone with the rest");
-            assert_eq!(p.history().await.len(), 2);
+            assert_eq!(p.history().await.len(), 3);
         }
         // A table without transactions keeps its row, which the rollback warns of, even in a session
         // that keeps no warning's text.
@@ -13351,6 +13352,10 @@ mod adversarial {
         assert_eq!(p.migrate().await, 1);
         assert_has!(p.output(), r"✗ The migration 20261027110000_change\.sql failed\n  [^\n]+\n  MySQL commits DDL as it runs, so part of it may already be applied\.");
         p.exec("drop procedure p").await;
+        // A procedure that committed before its migration's row is refused leaves its own row.
+        p.file("20261027110000_change.sql", "call keeps();");
+        assert_eq!(p.migrate().await, 1);
+        assert_has!(p.output(), r"✗ The migration 20261027110000_change\.sql failed\n  [^\n]+\n  MySQL didn't confirm that its changes were rolled back, so check the rows it writes before running it again\.$");
         // A trigger's swap whose first change is refused leaves nothing.
         p.file("20261027110000_change.sql", "lock tables t write;\nalter table t add column id int;\ndrop trigger t_touch;\nunlock tables;");
         assert_eq!(p.migrate().await, 1);

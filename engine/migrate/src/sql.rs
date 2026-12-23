@@ -767,7 +767,8 @@ fn sets_autocommit(statement: &Statement) -> bool {
             _ => 0,
         };
         let value = if word(t, name + 1) == ":" { name + 3 } else { name + 2 };
-        word(t, name).trim_matches('`') == "AUTOCOMMIT" && !matches!(word(t, value).as_str(), "0" | "OFF" | "FALSE")
+        let off = matches!(word(t, value).as_str(), "0" | "OFF" | "FALSE") && matches!(word(t, value + 1).as_str(), "" | ",");
+        word(t, name).trim_matches('`') == "AUTOCOMMIT" && !off
     })
 }
 
@@ -1896,7 +1897,7 @@ mod tests {
         assert_eq!(atomicity_problem("call refresh_totals(); insert into a values (1)", Dialect::Mysql), None);
         assert!(atomicity_problem("set autocommit = 1; insert into a values (1)", Dialect::Mysql).unwrap().contains("a file of its own"));
         let may = |sql: &str| may_commit(&split_statements(sql, Dialect::Mysql)[0]);
-        for set in ["set foreign_key_checks = 1, unique_checks = 1, autocommit = 1", "set @a = f(1, 2), session autocommit := on", "set @a = 1, @b = 2, @@session.autocommit = @old"] {
+        for set in ["set foreign_key_checks = 1, unique_checks = 1, autocommit = 1", "set @a = f(1, 2), session autocommit := on", "set @a = 1, @b = 2, @@session.autocommit = @old", "set @a = 1, @b = 2, autocommit = 0 + 1"] {
             assert!(may(set), "{set}");
         }
         for set in ["set foreign_key_checks = 0, unique_checks = 0, autocommit = 0", "set @a = 1, @b = 2, @@autocommit := off", "set @a = 1, @old = @@autocommit, @autocommit = 1"] {
