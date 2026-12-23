@@ -665,6 +665,8 @@ SQLite has no `::` casts, so Reylo turns `:p::type` into SQLite's `CAST`. It als
 
 The check rejects a non-integer for `::int`, and any value outside SQLite's 64-bit range.
 
+A date, time, or UUID member of `::rows(…)` is cast to `TEXT` too where a `from` or `join` reads it, so it takes a `string`. For Unix time, write the member as `integer`. Right after `insert into`, it takes whatever its column stores.
+
 ## Database errors
 
 With [`.try()`](/docs/typescript/api#try), an error SQLite raised comes back as `{ error }`, with the same fields on every driver:
