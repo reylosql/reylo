@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { type Entry, replay } from "../lab/aurora-dsql/src/replay.ts";
+import { driver, pgLive, postgresDatabase } from "./helpers.ts";
+
+const record = JSON.parse(readFileSync(new URL("../engine/migrate/tests/dsql/capabilities.json", import.meta.url), "utf8")) as { statements: Entry[] };
 
 const accepted: Entry = { name: "a", sql: "a", verdict: "accepted" };
 const refused: Entry = { name: "r", sql: "r", verdict: "refused", code: "0A000", message: "not supported" };
@@ -56,9 +59,52 @@ test("another error can't be judged, and a lost connection ends the run", async 
   }
 });
 
+test("an entry runs after what it needs, and can't be judged where that fails", async () => {
+  const needy: Entry = { ...refused, before: ["b1", "b2"] };
+  const ready = await answered([needy, accepted], { b1: ["40001", null], r: ["0A000"] });
+  assert.deepEqual([ready.checked, ready.changed, ready.unsettled, ready.ran], [2, [], [], ["b1", "b1", "b2", "r", "a"]]);
+  // The code recorded for the statement itself says nothing where another one ended in it.
+  const unready = await answered([needy, accepted], { b1: ["0A000"] });
+  assert.deepEqual([unready.completed, unready.checked, unready.changed, unready.unsettled, unready.ran], [1, 1, [], ["r"], ["b1", "a"]]);
+  const gone = await answered([needy, accepted], { b2: ["57P01"] });
+  assert.deepEqual([gone.completed, gone.unsettled, gone.ran], [0, ["r"], ["b1", "b2"]]);
+});
+
 test("the record replays as itself", async () => {
-  const { statements } = JSON.parse(readFileSync(new URL("../engine/migrate/tests/dsql/capabilities.json", import.meta.url), "utf8")) as { statements: Entry[] };
+  const { statements } = record;
   const verdicts = statements.filter((s) => s.verdict === "accepted" || s.verdict === "refused");
-  const { checked, changed, unsettled } = await answered(statements, Object.fromEntries(statements.map((s) => [s.sql, [s.code ?? null]])));
+  const answers: Record<string, (string | null)[]> = {};
+  for (const { before = [], sql, code } of statements) {
+    for (const first of before) (answers[first] ??= []).push(null);
+    (answers[sql] ??= []).push(code ?? null);
+  }
+  const { checked, changed, unsettled } = await answered(statements, answers);
   assert.deepEqual([checked, changed, unsettled], [verdicts.length, [], []]);
+});
+
+// DSQL takes no more than Postgres does but for its own spellings, so what a cluster accepted fails here
+// only where the record leaves out what it stood on, which would leave its verdict unsettled on a new one.
+test("each accepted statement finds what it needs, on Postgres", { skip: pgLive }, async () => {
+  const db = await postgresDatabase("reylo_dsql_record");
+  const client = new (driver("pg").Client)({ connectionString: db.url });
+  // Roles are the server's, so these are named for this run; `admin` is the user of a cluster.
+  const roles = ["t_role", "t_role2", "t_login"].map((role) => `${role}_${process.pid}`);
+  const spelled = (sql: string) =>
+    sql.replace(/^(create (?:unique )?index|alter table) async/, "$1").replace(/\b(t_role2?|t_login)\b/g, `$1_${process.pid}`).replace(/\badmin\b/g, "current_user");
+  const entries = record.statements
+    .filter(({ sql }) => !sql.startsWith("aws "))
+    .map(({ name, before = [], sql, verdict }): Entry => {
+      const made = verdict === "accepted" || verdict === "setup";
+      // What DSQL refused made nothing there, so it makes nothing here.
+      return { name, before: before.map(spelled), sql: made ? spelled(sql) : "select 1", verdict: made ? verdict : "setup" };
+    });
+  try {
+    await client.connect();
+    const { ran, changed, unsettled } = await replay(entries, (sql) => client.query(sql), async () => {});
+    assert.deepEqual([ran, changed, unsettled], [entries.length, [], []]);
+  } finally {
+    await client.end();
+    for (const role of roles) await db.sql.unsafe(`drop owned by ${role}; drop role ${role}`).simple().catch(() => {});
+    await db.drop();
+  }
 });

@@ -1,8 +1,8 @@
 // Judges what a cluster answers now against engine/migrate/tests/dsql/capabilities.json, apart from
 // the connection (capabilities.ts), so that tests/dsql-capabilities.test.ts holds it with no cluster.
-export type Entry = { name: string; sql: string; verdict: "accepted" | "refused" | "invalid" | "setup"; code?: string; message?: string };
+export type Entry = { name: string; before?: string[]; sql: string; verdict: "accepted" | "refused" | "invalid" | "setup"; code?: string; message?: string };
 export type Report = {
-  /** How many entries ran: all of them, unless the cluster went away. */
+  /** How many entries ran: all of them, unless the cluster went away or what one needs first failed. */
   ran: number;
   /** How many entries said what DSQL supports, and were answered so that it could be judged. */
   checked: number;
@@ -31,18 +31,31 @@ async function answer(sql: string, run: (sql: string) => Promise<unknown>, wait:
 }
 
 /**
- * Runs every statement in the record's order, which later ones rest on, and compares those that say
- * what DSQL supports: one recorded as `setup` failed for want of an object, and one as `invalid` is
- * no Postgres either.
+ * Runs every statement in the record's order, which later ones rest on, each after what its `before`
+ * makes ready, and compares those that say what DSQL supports: one recorded as `setup` failed for
+ * want of an object, and one as `invalid` is no Postgres either.
  */
 export async function replay(statements: Entry[], run: (sql: string) => Promise<unknown>, wait: (ms: number) => Promise<unknown>): Promise<Report> {
   const report: Report = { ran: 0, checked: 0, changed: [], unsettled: [] };
-  for (const [at, { name, sql, verdict, code, message }] of statements.entries()) {
-    const now = await answer(sql, run, wait);
+  for (const [at, { name, before = [], sql, verdict, code, message }] of statements.entries()) {
+    let now: { code: string; message: string } | undefined;
+    let needed: string | undefined;
+    for (const first of before) {
+      now = await answer(first, run, wait);
+      if (now) {
+        needed = first;
+        break;
+      }
+    }
+    now ??= await answer(sql, run, wait);
     // An error with no SQLSTATE, or of class 08 or 57, is the connection's or the server's going away.
     if (now && !/^(?!08|57)[0-9A-Z]{5}$/.test(now.code)) {
       report.unsettled.push(`${name}: the cluster went away (${now.message}), so it and the ${statements.length - at - 1} statements after it weren't checked`);
       break;
+    }
+    if (now && needed) {
+      report.unsettled.push(`${name}: not run, since what it needs first failed: ${needed}\n  now:      ${now.code}: ${now.message}`);
+      continue;
     }
     report.ran++;
     if (verdict !== "accepted" && verdict !== "refused") continue;
