@@ -228,7 +228,7 @@ const BASICS: Basic[] = [
     on: {
       postgres: "select status from orders where id = :id",
       mysql: "select status from orders where id = :id",
-      sqlite: { sql: "select status from orders where id = :id", row: "{ status: string }", because: "Reylo doesn't read a list from a SQLite check yet" },
+      sqlite: "select status from orders where id = :id",
       sqlserver: { sql: "select status from orders where id = :id", row: "{ status: string }", because: "SQL Server compares text without the spaces it ends in, under every collation, so the check lets 'open ' in" },
       clickhouse: { sql: "select status from orders where id = {id: Int32}", returns: "many", value: [{ status: "paid" }], because: NO_KEY },
     },
