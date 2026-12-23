@@ -1,0 +1,1 @@
+select jsonb_strip_nulls(jsonb_build_object('home', a.home, 'all', a.places)) as o, json_object('home': a.home, 'none': null::place absent on null) as p, jsonb_strip_nulls(to_jsonb(a)) as r from address a

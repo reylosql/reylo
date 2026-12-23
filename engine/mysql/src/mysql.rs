@@ -3424,7 +3424,7 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
     // The server's flag, or what the statement's groups say of an aggregate.
     let flagged = |c: &crate::api::MysqlColumn| c.flags & 1 != 0 || matches!(shape, Shape::Column { probe, index } if plan.never_null.contains(&(*probe, *index)));
     match shape {
-        Shape::Object { fields, non_null } => {
+        Shape::Object { fields, non_null, skips_nulls: false } => {
             let fields = fields
                 .iter()
                 .map(|(k, s)| {

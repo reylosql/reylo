@@ -1,0 +1,1 @@
+select jsonb_strip_nulls(jsonb_build_object('profile', m.profile)) as o, jsonb_build_object('profile', m.profile) as kept, jsonb_build_object('stripped', jsonb_strip_nulls(m.profile)) as inner from member m

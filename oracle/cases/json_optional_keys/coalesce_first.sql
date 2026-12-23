@@ -1,0 +1,1 @@
+select coalesce(jsonb_strip_nulls(case when m.score > 0 then jsonb_build_object('bio', m.bio) end), jsonb_build_object('bio', m.bio, 'none', true)) as o, coalesce(jsonb_strip_nulls(jsonb_build_object('bio', m.bio)), m.doc) as never, jsonb_build_object('k', coalesce(jsonb_strip_nulls(case when m.score > 0 then jsonb_build_object('bio', m.bio) end), m.doc)) as stored from member m

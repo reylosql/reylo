@@ -1,0 +1,1 @@
+select jsonb_build_object('id', m.id, 'extra', jsonb_strip_nulls('{"a": null, "b": [1, null]}'), 'n', jsonb_strip_nulls('null')) as o, jsonb_strip_nulls(jsonb_build_object('id', m.id, 'n', jsonb_strip_nulls('null'), 'm', json_strip_nulls('{"c": null}'))) as gone from member m
