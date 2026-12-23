@@ -23,7 +23,7 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// The version of the tree's format, which the walker writes as the tree's first member
 /// (`REYLO_TREE_VERSION` in `csrc/reylo_sqlite.c`): a tree of another is refused, by both numbers,
 /// before anything in it is read. A change to what either side reads or writes moves both.
-pub const TREE_VERSION: u32 = 12; // key: whose primary key a column holds
+pub const TREE_VERSION: u32 = 13; // key: whose primary key a column holds
 
 #[derive(Debug, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
@@ -208,8 +208,19 @@ pub struct TableInfo {
     pub autoincrement: bool,
     pub columns: Vec<ColumnInfo>,
     pub unique_keys: Vec<Vec<String>>,
+    pub partial_keys: Vec<PartialKey>,
     /// The table's CHECKs, each over its own columns.
     pub checks: Vec<Node>,
+}
+
+/// A partial unique index: a key of the rows its WHERE keeps, alone.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartialKey {
+    pub columns: Vec<String>,
+    /// Over the table's own columns, as a CHECK.
+    #[serde(rename = "where")]
+    pub where_: Node,
 }
 
 #[derive(Debug, Deserialize)]
@@ -553,7 +564,7 @@ pub struct Node {
     pub outer_on: bool,
     #[serde(default)]
     pub join: i64,
-    /// A WHERE term that came from an inner join's ON clause.
+    /// A WHERE term that came from an inner join's ON clause, whose right side `join` is too.
     pub inner_on: bool,
     /// SQLite may read the expression's value from an index on it, an expression the index keeps
     /// or an indexed VIRTUAL column's, rather than compute it (`sqlite3IndexedExprLookup`): the
@@ -736,7 +747,7 @@ impl Members for Node {
     }
     fn required(&self) -> Vec<&'static str> {
         let mut members = Vec::new();
-        if self.outer_on {
+        if self.outer_on || self.inner_on {
             members.push("join");
         }
         match self.op.as_str() {
@@ -1125,9 +1136,11 @@ mod tests {
     #[test]
     fn a_tree_of_another_version_is_refused_by_both_numbers() {
         let mut t = tree();
-        t["version"] = json!(TREE_VERSION + 1);
-        let refused = read(&t).unwrap_err();
-        assert!(refused.contains(&format!("the tree is of version {}, and this engine reads version {TREE_VERSION}", TREE_VERSION + 1)), "{refused}");
+        for version in [TREE_VERSION - 1, TREE_VERSION + 1] {
+            t["version"] = json!(version);
+            let refused = read(&t).unwrap_err();
+            assert!(refused.contains(&format!("the tree is of version {version}, and this engine reads version {TREE_VERSION}")), "{refused}");
+        }
         t.as_object_mut().unwrap().remove("version");
         assert!(read(&t).unwrap_err().contains("missing field `version`"));
     }

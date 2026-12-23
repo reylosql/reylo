@@ -739,10 +739,11 @@ Also a key match:
 
 - a join on the joined table's key
 - a key equal to a subquery's value, or `in` a subquery of one row
+- a unique index with a `where`, when the query includes its condition
 - a `distinct` or `group by` over values the `where` pins
 - a subquery, a `with` query or a view that keeps a key
 
-A unique index on an expression or with a `where` gives `many`.
+A unique index on an expression gives `many`.
 
 </Dialect>
 <Dialect value="ClickHouse">
