@@ -8,3 +8,7 @@ create table notes (id int primary key, member int not null references members (
 insert into teams values (1, 2), (2, 1), (3, null);
 insert into members values (10, 2, 'x', null), (11, 2, 'x', now()), (12, 3, 'y', null);
 insert into notes values (100, 10), (101, 12);
+create table plans (id int primary key, name text not null);
+create table subs (id int primary key, team int not null unique, plan int not null, ends_at timestamptz not null);
+insert into plans values (1, 'free'), (2, 'pro'), (3, 'old');
+insert into subs values (1, 1, 2, '2999-01-01'), (2, 2, 3, '2020-01-01');

@@ -1635,14 +1635,14 @@ impl<'a> From<'a> {
         }
     }
 
-    /// What each item is to a value that reads it, once `done` ones are determined. An outer join whose
-    /// ON reads fixed items alone, but those it may leave as NULLs together, leaves them so in every
-    /// row or in none.
+    /// What each item is to a value that reads it, once `done` ones are determined. Beside one row of
+    /// its other side, an outer join leaves its items as NULLs or not at all; and one whose ON reads
+    /// fixed items alone, but those it may leave so together, does so in every row or in none.
     fn fixed(&self, done: &[bool], varies: &[bool], stands: &[bool], catalog: &Catalog) -> Vec<Fixed> {
         let mut fixed: Vec<Fixed> = (0..done.len()).map(|i| if !done[i] || varies[i] { Fixed::No } else if stands[i] { Fixed::Yes } else { Fixed::OrNull }).collect();
-        let alike = |fixed: &[Fixed], (nulled, kept, on): &(std::ops::Range<usize>, std::ops::Range<usize>, Option<&protobuf::Node>)| match on {
-            Some(on) => !calls_volatile(on, catalog) && self.reads(on, catalog).is_some_and(|read| read.iter().all(|(j, _)| nulled.contains(j) || fixed[*j] == Fixed::Yes)),
-            None => kept.clone().all(|j| fixed[j] == Fixed::Yes),
+        let alike = |fixed: &[Fixed], (nulled, kept, on): &(std::ops::Range<usize>, std::ops::Range<usize>, Option<&protobuf::Node>)| {
+            let reads_fixed = |on: &protobuf::Node| !calls_volatile(on, catalog) && self.reads(on, catalog).is_some_and(|read| read.iter().all(|(j, _)| nulled.contains(j) || fixed[*j] == Fixed::Yes));
+            kept.clone().all(|j| fixed[j] == Fixed::Yes) || on.is_some_and(reads_fixed)
         };
         while let Some(i) = (0..fixed.len()).find(|i| fixed[*i] == Fixed::OrNull && self.outer.iter().filter(|join| join.0.contains(i)).all(|join| alike(&fixed, join))) {
             fixed[i] = Fixed::Yes;
@@ -1659,6 +1659,12 @@ impl<'a> From<'a> {
             _ => !catalog.user_operators.contains(&call.name),
         };
         strict.iter().any(|s| s.expr.is_none() && s.calls.iter().all(built_in) && self.placed(&s.column.iter().map(String::as_str).collect::<Vec<_>>(), catalog).is_some_and(|(j, _)| j == i))
+    }
+
+    /// Whether a value is NULL wherever an outer join leaves item `i` as NULLs ([`From::null_in`]), as a
+    /// COALESCE of nothing but such values is.
+    fn null_with(&self, value: &protobuf::Node, i: usize, catalog: &Catalog) -> bool {
+        self.null_in(infer::answering(value), i, catalog) || matches!(value.node.as_ref(), Some(NodeEnum::CoalesceExpr(c)) if c.args.iter().all(|arg| self.null_with(arg, i, catalog)))
     }
 
     /// Whether the equalities pin every column of one of `keys`, the keys of subquery or WITH
@@ -1909,7 +1915,7 @@ impl<'a> From<'a> {
         };
         // A value of an item that is a row of NULLs in some rows must be NULL there, which equals
         // nothing: `m.tenant` is, and `coalesce(m.tenant, 1)` is a second value.
-        let one = |value: &protobuf::Node, j: usize| done[j] == Fixed::Yes || done[j] == Fixed::OrNull && self.null_in(infer::answering(value), j, catalog);
+        let one = |value: &protobuf::Node, j: usize| done[j] == Fixed::Yes || done[j] == Fixed::OrNull && self.null_with(value, j, catalog);
         let bounds = |value: &protobuf::Node| {
             self.reads(value, catalog).is_some_and(|read| {
                 read.iter().all(|(j, read)| *j != i && (one(value, *j) || read.as_deref().is_some_and(|c| self.pinned_by_value(*j, c, catalog))))
@@ -5021,6 +5027,10 @@ mod tests {
     #[test]
     fn a_value_an_outer_join_may_leave_null_pins_only_where_null_equals_nothing() {
         let mut c = joined();
+        // An `int` key counts beside an expression whose type the build cannot name; a `bigint` one doesn't.
+        for (relation, column) in [("users", "id"), ("users", "pinned_post"), ("posts", "id"), ("posts", "author_id"), ("comments", "id"), ("comments", "post_id")] {
+            c.column_types.get_mut(relation).unwrap().insert(column.into(), oid::INT4);
+        }
         let at = |c: &Catalog, sql: &str| at_most_one(sql, Dialect::Postgres, &Trust::default(), c);
         let post = "select u.id, p.id from users u left join posts p on p.author_id = u.id and p.id = 1";
         for sql in [
@@ -5040,10 +5050,14 @@ mod tests {
             // NULL equals no id, bare or through built-ins that are NULL with it.
             format!("{post} where u.id = p.author_id"),
             format!("{post} where u.id = p.author_id + 0"),
+            format!("{post} where u.id = coalesce(p.author_id, p.id)"),
             format!("{post} where u.id = p.author_id::int8"),
             format!("{post} left join users v on v.id = p.author_id where u.id = 1"),
             // The post is there or not beside every row, by an ON of fixed values alone.
             format!("{post} join users v on v.id = coalesce(p.author_id, 1) where u.id = 1"),
+            format!("{post} and p.score > random() join users v on v.id = coalesce(p.author_id, 1) where u.id = 1"),
+            format!("{post} and p.id in (select post_id from comments) join users v on v.id = coalesce(p.author_id, 1) where u.id = 1"),
+            "select v.id from users u left join posts p using (id) join users v on v.id = coalesce(p.author_id, 1) where u.id = 1 and p.id = 1".into(),
             "select u.id from users u left join posts p on p.id = 1 where u.id = coalesce(p.author_id, 1)".into(),
             "select v.id from users u left join (posts p join comments c on c.post_id = p.id) on p.author_id = u.id and p.id = 1 and c.id = 2 join users v on v.id = coalesce(p.author_id, 1) where u.id = 1".into(),
             // Or there in every row, by the WHERE.
