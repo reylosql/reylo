@@ -126,9 +126,9 @@ test("each statement finds what it needs, on Postgres", { skip: pgLive }, async 
       if (verdict === "refused") await run("rollback");
       if (verdict === "accepted" && now) failed.push(`${name}: ${now}`);
       if (verdict !== "refused" || !now || now === code || !UNREADY.includes(now)) continue;
-      // Which collations there are is the operating system's to say: Windows has no `en_US`.
+      // Which collations there are is the operating system's to say: Windows has `en_US` for another encoding alone.
       const [, collation] = (now === "42704" && /\bcollate "([^"]+)"/.exec(sql)) || [];
-      if (collation && !(await client.query("select 1 from pg_collation where collname = $1", [collation])).rowCount) continue;
+      if (collation && !(await client.query("select 1 from pg_collation c join pg_database d on c.collencoding in (-1, d.encoding) where d.datname = current_database() and c.collname = $1", [collation])).rowCount) continue;
       unready.push(name);
     }
     assert.deepEqual([failed, unready], [[], REFUSED_FIRST]);
