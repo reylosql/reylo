@@ -44,6 +44,7 @@ not_draft.sql: many () -> { published_at: text(¬NUL) }
 one_branch.sql: many () -> { radius: int4, side: int4? }
 other_branch.sql: many () -> { radius: int4?, side: int4 }
 published.sql: many () -> { published_at: text(¬NUL) }
+range_empty.sql: many () -> { note: text(¬NUL)? }
 returning.sql: many () -> { published_at: text(¬NUL) }
 shift_off.sql: many () -> { phone: text(¬NUL)? }
 shift_on.sql: many () -> { phone: text(¬NUL) }

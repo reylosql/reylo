@@ -1,1 +1,1 @@
-select reason from flags where active <> 0
+select reason from loose_flags where active <> 0

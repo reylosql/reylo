@@ -1,1 +1,1 @@
-select note from flags where not active
+select note from loose_flags where not active

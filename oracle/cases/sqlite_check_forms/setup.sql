@@ -61,8 +61,8 @@ create table opted (id integer primary key, active integer not null, kind text, 
 insert into opted values (1, 5, null, null), (2, 5, 'a', 'kept'), (3, 1, 'a', null), (4, 0, 'b', null);
 -- Text an integer column keeps is false where it is no number, and is not 0: a flag as a truth value
 -- and one compared with 0 are two tests.
-create table flags (id integer primary key, active integer, note text, reason text, check (active <> 0 or note is not null), check (not active or reason is not null));
-insert into flags values (1, '', null, null), (2, 'true', null, null), (3, 0, 'n', null), (4, 1, null, 'r');
+create table loose_flags (id integer primary key, active integer, note text, reason text, check (active <> 0 or note is not null), check (not active or reason is not null));
+insert into loose_flags values (1, '', null, null), (2, 'true', null, null), (3, 0, 'n', null), (4, 1, null, 'r');
 create table agreed (id integer primary key, active integer not null, note text, check ((active <> 0) = (note is null)));
 insert into agreed values (1, '', null), (2, 0, 'n'), (3, 1, null);
 -- '-1.0' is another text than '-1', and two integers past 64 bits are one REAL.
