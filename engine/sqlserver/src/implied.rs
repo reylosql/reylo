@@ -25,12 +25,13 @@ enum Compares {
 }
 
 /// Whether a collation takes two printable ASCII strings for one only by their case or the spaces
-/// they end in, as every one does but seven languages' where they ignore accents (`_AI`; measured
-/// over 26,712 strings on SQL Server 2022): Finnish_Swedish and Estonian then take `v` for `w`,
-/// Frisian `i` for `y`, Welsh `f` for `g` and Hungarian `ccs` for `cscs`, and Maori and Mohawk drop
-/// a `-` or a `:`.
+/// they end in, as every one but these does (measured over 26,712 strings and each family's
+/// collations on SQL Server 2022): Hungarian takes `ccs` for `cscs`, Welsh `f` for `g`,
+/// SQL_Scandinavian `v` for `w`, and Maori and Mohawk drop a `-` or a `:`; and where they ignore
+/// accents (`_AI`), Finnish_Swedish and Estonian take `v` for `w` and Frisian `i` for `y`.
 fn tells_apart(collation: &str) -> bool {
-    !(collation.contains("_AI") && ["Swedish", "Estonian", "Frisian", "Welsh", "Hungarian", "Maori", "Mohawk"].iter().any(|language| collation.contains(language)))
+    let names = |languages: &[&str]| languages.iter().any(|language| collation.contains(language));
+    !names(&["Hungarian", "Welsh", "Maori", "Mohawk", "SQL_Scandinavian"]) && !(collation.contains("_AI") && names(&["Swedish", "Estonian", "Frisian"]))
 }
 
 /// The one table a lone SELECT reads, joined to none: the name its columns are qualified with, and
@@ -176,7 +177,7 @@ mod tests {
         // An integer beside a `real` is one, and 16777217 is 16777216.
         assert!(held("select x from rl where r = 16777216", &answered(&["([r]=(16777217) OR [x] IS NOT NULL)"], &[("r", "real"), ("x", "nvarchar")])).is_empty());
         // A collation that takes `w` for `v`, and one of a language that takes no letter for another.
-        for (collation, held_by) in [("Finnish_Swedish_CI_AI", &[][..]), ("Finnish_Swedish_CI_AS", &["name"][..]), ("French_CI_AI", &["name"][..])] {
+        for (collation, held_by) in [("Finnish_Swedish_CI_AI", &[][..]), ("Finnish_Swedish_CI_AS", &["name"][..]), ("Hungarian_CI_AS", &[][..]), ("French_CI_AI", &["name"][..])] {
             let kind = format!("varchar {collation}");
             assert_eq!(held("select name from wines where kind = 'vine'", &answered(&["([kind]='wine' OR [name] IS NOT NULL)"], &[("kind", &kind), ("name", "nvarchar")])), held_by, "{collation}");
         }

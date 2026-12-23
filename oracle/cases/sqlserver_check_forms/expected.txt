@@ -19,7 +19,10 @@ listed.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252) }
 no_email.sql: many () -> { phone: varchar(≤20 bytes, windows-1252) }
 not_a_branch.sql: many () -> { radius: int?, side: int? }
 not_draft.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252) }
+numbers_equal.sql: many () -> { reason: varchar(≤20 bytes, windows-1252)? }
 one_branch.sql: many () -> { radius: int, side: int? }
 other_branch.sql: many () -> { radius: int?, side: int }
 published.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252) }
 side_known.sql: many () -> { radius: int?, side: int }
+swedish_accents_vine.sql: many () -> { name: varchar(≤20 bytes, windows-1252) }
+swedish_vine.sql: many () -> { name: varchar(≤20 bytes, windows-1252)? }
