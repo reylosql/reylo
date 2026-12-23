@@ -10,6 +10,7 @@ compound_parameter.sql: many (p: int64) -> { v: INTEGER(int64 | float(11,52) | s
 compound_text.sql: many () -> { v: unknown }
 compound_text_first.sql: many () -> { v: unknown }
 compound_untyped.sql: many () -> { v: unknown? }
+declared_parameters.sql: many (since: date(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), before: datetime(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), ok: boolean(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { d: date(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), latest: datetime(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
 iif_json.sql: many () -> { v: unknown? }
 iif_untyped.sql: many () -> { v: unknown? }
 lag_blob_default.sql: many () -> { v: unknown? }
@@ -22,7 +23,7 @@ lead_text_default.sql: many () -> { v: unknown? }
 min_untyped.sql: many () -> { v: unknown? }
 numeric_beside_number.sql: many () -> { v: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), w: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), x: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), z: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
 numeric_in_json.sql: many () -> { v: json { due: int64 | number | string, on: int64 | number | string } }
-numeric_union.sql: many () -> { d: date(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
+numeric_union.sql: many () -> { d: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
 subquery_compound.sql: many () -> { v: unknown }
 view_compound.sql: many () -> { v: unknown }
 with_compound.sql: many () -> { v: unknown }

@@ -789,7 +789,7 @@ export function lastOfEachName<T extends { name: string }>(items: readonly T[]):
  * column it is written to or compared with (engine/mysql `column_types`), since the prepare
  * describes every integer context as a BIGINT and every BIT one alike: a BIGINT column's is
  * `int8`, a TINYINT(1)'s or a BIT(1)'s `bool|int4`, which takes the truth value the row returns;
- * a SQLite BOOLEAN column's is NUMERIC, which takes it too, and `src/sqlite-values.ts` binds it as 1 or 0. A `timestamptz` is
+ * a SQLite BOOLEAN column's takes it too, beside whatever else a NUMERIC column stores, and `src/sqlite-values.ts` binds it as 1 or 0. A `timestamptz` is
  * an instant, which `run` returns as its ISO 8601 text in UTC, and takes that text, or any that
  * names its zone (`src/writers.ts`), and no `Date`, which `date.toISOString()` writes as such a
  * string. A `timestamp` or a `date` (MySQL's DATETIME and TIMESTAMP are the engine's
@@ -853,13 +853,14 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
     if (kind.split("|").every((part) => part === "timestamp" || part === "timestamptz" || part === "date")) return "string";
   }
   // A SQLite driver binds a number for an INTEGER. A BOOLEAN column has NUMERIC affinity, so a
-  // parameter written to or compared with one is NUMERIC, and takes the truth value the column
-  // returns, which the run time binds as 1 or 0.
+  // parameter written to or compared with one takes what any NUMERIC column's does, the truth value
+  // the column returns among them, which the run time binds as 1 or 0. A structured parameter's
+  // member takes no text, which its cast would read as the number it begins with (src/rows.ts).
   // A BIGINT, INT8 or UNSIGNED BIG INT column comes back as a bigint, which its parameter takes.
   if (dialect === "sqlite") {
     if (kind === "int") return "number";
     if (kind === "int8") return "number | bigint";
-    if (kind === "int|float|text") return "number | string | boolean";
+    if (kind === "int|float|text" || (kind === "bool" && !inRow)) return "number | string | boolean";
     if (kind === "bool") return "boolean | number";
   }
   // A MySQL TINYINT(1) or BIT(1) column returns a truth value, which its parameter takes beside the integer it stores.
