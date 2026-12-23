@@ -152,12 +152,28 @@ export type WatchArgs<Params, Options> = {} extends Params
 
 const CARDINALITY = ["none", "one", "maybeOne"] as const;
 
-/** A query of a statement, as a module a build step writes makes it. `raw` is the file's own text, where it is not the statement's. */
-export function query<Params, Row, C extends Cardinality, D extends Dialect>(q: Statement<D>, raw = q.sql): Query<Params, Row, C, D> & QueryColumns<Row> {
+/**
+ * A statement's text as its file has it: a colon and the parameter's name for each placeholder,
+ * which is found by its form alone. The emitter keeps the same rule (engine/cli/src/ts_module.rs,
+ * `written`), and has a module carry a text this doesn't give back.
+ */
+const written = ({ sql, params }: Statement): string => {
+  let places = 0;
+  return sql.replace(/(?:\$|@p_)(\d+)|\?/g, (_, number?: number) => {
+    const p = params[number ? number - 1 : places++]!;
+    return `:${((typeof p === "number" ? params[p] : p) as readonly [string])[0]}`;
+  });
+};
+
+/** A query of a statement, as a module a build step writes makes it. `raw` is the file's own text where it isn't `written`'s and a line break, and empty where only the line break is missing. */
+export function query<Params, Row, C extends Cardinality, D extends Dialect>(q: Statement<D>, raw?: string): Query<Params, Row, C, D> & QueryColumns<Row> {
   const self: Record<PropertyKey, unknown> = {
     dialect: q.dialect,
     sql: q.sql,
-    raw,
+    // Read by few apps, so it is made when it is.
+    get raw() {
+      return raw || written(q) + (raw ?? "\n");
+    },
     params: paramNames(q),
     source: q.source,
     cardinality: q.count === undefined ? "many" : CARDINALITY[q.count],
@@ -166,7 +182,7 @@ export function query<Params, Row, C extends Cardinality, D extends Dialect>(q: 
     extend(...clauses: unknown[]) {
       if (!clauses.length || !clauses.every(isClause)) throw new TypeError(`${q.source ? `${q.source}: ` : ""}.extend() takes clauses: where, orderBy, limit and offset from "reylo".`);
       // The clauses assemble the query themselves (src/clauses-core.ts), so a query holds nothing of them.
-      return query(clauses[0]![CLAUSE].assemble(q, clauses), raw);
+      return query(clauses[0]![CLAUSE].assemble(q, clauses), self.raw as string);
     },
     bindParams: (params = {}) => ({ query: self, params }),
   };

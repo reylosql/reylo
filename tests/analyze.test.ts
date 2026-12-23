@@ -1269,7 +1269,7 @@ test("the module a build step emits carries the analysis and reads nothing at ru
       `export const sql = "select id, name from users where id = ?";`,
       `export const raw = ${JSON.stringify(SELECT)};`,
       `export const params = ["id"];`,
-      `export default /* @__PURE__ */ query(1, { dialect: "sqlite", sql, source: "user.sql", params: [["id", 0, sqliteWriteInteger]], row: (v) => ({ "id": v[0], "name": v[1] }), read: [sqliteReadInteger, sqliteReadText], count: 2, readOnly: 1 }, raw);`,
+      `export default /* @__PURE__ */ query(1, { dialect: "sqlite", sql, source: "user.sql", params: [["id", 0, sqliteWriteInteger]], row: (v) => ({ "id": v[0], "name": v[1] }), read: [sqliteReadInteger, sqliteReadText], count: 2, readOnly: 1 }, "");`,
       ``,
     ].join("\n"));
     // A statement in a directory carries its file written with `/`.

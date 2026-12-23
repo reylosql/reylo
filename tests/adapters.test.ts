@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { setTimeout as sleep } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { reylo as reyloSqlite, type Transaction as SqliteTransaction } from "../src/adapters/node-sqlite.ts";
@@ -85,6 +86,8 @@ const lite = (name: string, subpath: string, make: (file: string) => Promise<Omi
 });
 
 const PGLITE = createRequire(join(DRIVERS, "x.js"));
+/** The module a package keeps at `file`, imported by its URL, the one form in which Node takes a path on Windows. */
+const moduleAt = (file: string): Promise<any> => import(pathToFileURL(file).href);
 const CASES: Case[] = [
   pg("pg", "pg", async (url) => {
     const pool = new (driver("pg").Pool)({ connectionString: url, max: 2 });
@@ -119,7 +122,7 @@ const CASES: Case[] = [
   {
     name: "PGlite", subpath: "pglite", dialect: "postgres", skip: false,
     async open() {
-      const { PGlite } = await import(PGLITE.resolve("@electric-sql/pglite").replace(/\.cjs$/, ".js"));
+      const { PGlite } = await moduleAt(PGLITE.resolve("@electric-sql/pglite").replace(/\.cjs$/, ".js"));
       const db = new PGlite();
       await db.exec(SCHEMA);
       return { client: db, held: itself(db, (sql) => db.exec(sql)), rows: async () => (await db.query("select name from t order by id")).rows.map((r: any) => r.name), empty: () => db.exec("delete from t"), close: () => db.close() };
@@ -186,7 +189,7 @@ const CASES: Case[] = [
     return { client: knex, held: LENDS, close: () => knex.destroy() };
   }),
   lite("@libsql/client", "libsql", async (file) => {
-    const { createClient } = await import(PGLITE.resolve("@libsql/client").replace("lib-cjs", "lib-esm"));
+    const { createClient } = await moduleAt(PGLITE.resolve("@libsql/client").replace("lib-cjs", "lib-esm"));
     const client = createClient({ url: `file:${file}` });
     return { client, held: LENDS, close: async () => client.close() };
   }),
@@ -194,7 +197,7 @@ const CASES: Case[] = [
     // Turso's engine keeps a file to one process and reads no other's writes, so its own database is the reader.
     name: "Turso", subpath: "turso", dialect: "sqlite", skip: false,
     async open() {
-      const { connect } = await import(PGLITE.resolve("@tursodatabase/database"));
+      const { connect } = await moduleAt(PGLITE.resolve("@tursodatabase/database"));
       const db = await connect(":memory:");
       await db.exec(SCHEMA);
       return { client: db, held: itself(db, (sql) => db.exec(sql)), rows: async () => (await db.all("select name from t order by id")).map((r: any) => r.name), empty: () => db.exec("delete from t"), close: () => db.close() };
@@ -488,7 +491,7 @@ test("pg: once the app has rolled back, a call that waited and the rest of a nes
 
 test("Turso: a nested transaction nobody awaited, which the app's rollback went ahead of, leaves none open on the database", async () => {
   const { reylo } = await import("../src/adapters/turso.ts");
-  const { connect } = await import(createRequire(join(DRIVERS, "x.js")).resolve("@tursodatabase/database"));
+  const { connect } = await moduleAt(createRequire(join(DRIVERS, "x.js")).resolve("@tursodatabase/database"));
   const db = await connect(":memory:");
   await db.exec(SCHEMA);
   const { add } = queries("sqlite");
@@ -1006,7 +1009,7 @@ test("planetscale: statements started together in a transaction are sent one at 
     if (word === "commit") kept.push(...open.shards);
     return { ok: true, status: 200, text: async () => JSON.stringify({ session: { signature: "s", vitessSession: next }, result: {} }) };
   };
-  const { Client } = await import(PGLITE.resolve("@planetscale/database").replace("index.cjs", "index.js"));
+  const { Client } = await moduleAt(PGLITE.resolve("@planetscale/database").replace("index.cjs", "index.js"));
   const { reylo } = await import("../src/adapters/planetscale.ts"), q = queries("mysql") as any;
   const client = new Client({ host: "example.com", username: "u", password: "p", fetch });
   await (reylo(client) as any).transaction((tx: any) => Promise.all([1, 2, 3].map((id) => tx.run(q.add, { id, name: "n" }))));

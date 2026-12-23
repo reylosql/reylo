@@ -110,7 +110,7 @@ const handWrittenKept = new Map<string, HandWritten>();
  * on Postgres, numbered once per name by `params` (by default the names in the order they first
  * appear), one `?` per placeholder on MySQL and SQLite, and on ClickHouse as it is written,
  * `{name:Type}`, the one form a statement defined by hand takes there, and on SQL Server, whose
- * driver binds by name, `@p_n`, its place in the binding order. `text` is the statement the database
+ * driver binds by name, `@p_n`, numbered as on Postgres. `text` is the statement the database
  * receives, `order` the name each value binds, `marks` each placeholder's place in `text`, and
  * `params` the names, which spread into `defineQuery` beside `sql`.
  */
@@ -134,18 +134,18 @@ export function handWritten(sql: string, dialect: Dialect, params?: readonly str
   const order: string[] = [];
   const marks: [number, number][] = [];
   for (const p of lexed.placeholders) {
-    if (dialect === "postgres" && !names.includes(p.name)) throw new Error(`${JSON.stringify(sql)}: its placeholder for ${p.name} is not one of ${JSON.stringify(names)}`);
+    if ((dialect === "postgres" || dialect === "sqlserver") && !names.includes(p.name)) throw new Error(`${JSON.stringify(sql)}: its placeholder for ${p.name} is not one of ${JSON.stringify(names)}`);
     text += sql.slice(last, at(p.start));
     const own = sql.slice(at(p.start), at(p.end));
     if (dialect === "clickhouse" && !own.startsWith("{")) throw new Error(`${JSON.stringify(sql)}: a ClickHouse statement defined by hand is sent as written, so its placeholder for ${p.name} is written {${p.name}:Type}`);
-    const written = dialect === "clickhouse" ? own : dialect === "postgres" ? `$${names.indexOf(p.name) + 1}` : dialect === "sqlserver" ? `@p_${order.length + 1}` : "?";
+    const written = dialect === "clickhouse" ? own : dialect === "postgres" ? `$${names.indexOf(p.name) + 1}` : dialect === "sqlserver" ? `@p_${names.indexOf(p.name) + 1}` : "?";
     marks.push([text.length, text.length + written.length]);
     text += written;
     order.push(p.name);
     last = at(p.end);
   }
   text += sql.slice(last);
-  const compiled = { sql, params: [...names], text, order: dialect === "postgres" || dialect === "clickhouse" ? [...names] : order, marks };
+  const compiled = { sql, params: [...names], text, order: dialect === "mysql" || dialect === "sqlite" ? order : [...names], marks };
   handWrittenKept.set(key, compiled);
   return compiled;
 }

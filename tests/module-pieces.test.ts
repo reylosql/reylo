@@ -6,7 +6,7 @@ import { planOf, type Codecs } from "../src/codecs.ts";
 import type { Dialect, QueryDefinition } from "../src/definition.ts";
 import { engine } from "../src/engine.ts";
 import { analysisWithNestedArrays, type EngineType, type JsonSchema } from "../src/engine-type.ts";
-import { defineQuery } from "../src/index.ts";
+import { defineQuery, limit, offset, type Query } from "../src/index.ts";
 import { compiledText, type ModuleInput } from "../src/loader.ts";
 import { MODULE } from "../src/query-internals.ts";
 import { jsonNumbers } from "../src/render.ts";
@@ -14,19 +14,22 @@ import type { Bound, Read, Statement, Write } from "../src/statement.ts";
 import { columnKind } from "../src/values.ts";
 import { array, checked, enumOf, field, lite, my, oneOf, pg, record } from "./descriptors.ts";
 import { columnsOf, inputOf, type Case, type Column, type Param } from "./emitted.ts";
-import { ROOT } from "./helpers.ts";
+import { handWritten, ROOT } from "./helpers.ts";
 
 // A module a build step writes names each column's reader and each parameter's writer
 // (engine/cli/src/ts_pieces.rs), and a query defined by hand resolves its own at run time
 // (src/resolve*.ts). Here every type of every database goes through both, and each pair gives
 // every value the same result or the same refusal, so neither choice can move without the other.
 
-/** The statement of the module the engine writes for `m`, imported. */
-async function written(m: ModuleInput): Promise<Statement> {
+/** The query of the module the engine writes for `m`, imported, and the module's text. */
+async function imported(m: ModuleInput) {
   const { code } = await (await engine("postgres")).emit(m);
   const source = code.replace(`"reylo/module"`, JSON.stringify(new URL("src/module.ts", `file://${ROOT}/`).href)).replace(`"decimal.js"`, JSON.stringify(import.meta.resolve("decimal.js")));
-  return (await import(`data:text/javascript,${encodeURIComponent(source)}`)).default[MODULE];
+  const module: { readonly raw: string; readonly default: Query<any, any, "many", "sqlite"> & { readonly [MODULE]: Statement } } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
+  return { code, module, query: module.default };
 }
+/** The statement of the module the engine writes for `m`, imported. */
+const written = async (m: ModuleInput): Promise<Statement> => (await imported(m)).query[MODULE];
 
 /** The statement the same analysis resolves to where it is written by hand. */
 function byHand(m: ModuleInput): Statement {
@@ -232,4 +235,41 @@ test("a statement's row, cardinality, key, order, clauses and names are the same
   await agree({ dialect: "postgres", columns: [{ name: "?column?", type: pg("int8") }], params: [], analysis: { value: true, cardinality: "one" } });
   // Of two columns of one name, the row holds the last one's value.
   await agree({ dialect: "postgres", columns: [{ name: "v", type: array(pg("int4")) }, { name: "__proto__", type: pg("int4") }, { name: "v", type: pg("jsonb") }], params: [] });
+});
+
+test("a query's raw is its file's text, which its module carries only where the statement sent doesn't give it back", async () => {
+  // Each file's text, and whether its module carries it.
+  const files: [dialect: Dialect, raw: string, carried?: true][] = [
+    ["postgres", "select 1 as n\n"],
+    ["postgres", "select 1 as n"],
+    ["postgres", "-- By id, or by the same id again.\nselect id from users\nwhere id = :id::int or parent_id = :id and name ilike :name;\n"],
+    ["postgres", `select ${Array.from({ length: 11 }, (_, i) => `:p${i}::int`).join(", ")}\n`],
+    ["postgres", "select doc ? :key::text as held, '$9 off' as label from posts\n", true],
+    ["postgres", "select '$' || :id::text as price, '@p' as mark from posts\n"],
+    ["postgres", "select '$1' as label, :id::int as id\n", true],
+    ["postgres", "select :id::int as id\n\n", true],
+    ["postgres", "select :id::int as id\r\n", true],
+    ["mysql", "select id from users where id = :id or parent_id = :id and name = :name\n"],
+    ["mysql", "select 'really?' as label, id from users where id = :id\n", true],
+    ["sqlite", "select id from users where id = :id or parent_id = :id and name = :name"],
+    ["sqlserver", "select id from users where id = :id or parent_id = :id and name = :name\n"],
+    ["sqlserver", "select id from users where id = @id\n", true],
+    ["clickhouse", "SELECT id FROM users WHERE id = {id:Int32}\n"],
+    ["clickhouse", "SELECT id > {id:Int32} ? 1 : 0 AS n FROM users\n", true],
+  ];
+  // A name an array has too, and one every object has, as a parameter a statement takes with nothing to write it by.
+  const plain: Record<Dialect, EngineType> = { postgres: pg("int4"), mysql: my("varchar"), sqlite: lite("text"), clickhouse: { kind: "unknown" }, sqlserver: { kind: "unknown" } };
+  let short = 0;
+  for (const [dialect, file, carried] of files) for (const name of ["id", "length", "map", "constructor"]) for (const type of [{ kind: "unknown" } as EngineType, plain[dialect]]) {
+    const raw = file.replace(/([:@{])id\b/g, `$1${name}`);
+    const { text, order, params, marks } = handWritten(raw, dialect);
+    const m = { ...inputOf({ dialect, params: params.map((name) => ({ name, type })), analysis: { outer: {}, rewritten: { sql: text, order, spans: [] } } }), raw, params, marks };
+    const { code, query, module } = await imported(m);
+    assert.equal(query.raw, raw);
+    assert.equal(module.raw, raw);
+    assert.equal(/, raw\);$/m.test(code), carried === true, code);
+    if (dialect !== "clickhouse" && dialect !== "sqlserver") assert.equal(query.extend(limit(1)).extend(offset(1)).raw, raw);
+    short += query[MODULE].params.filter((p) => typeof p !== "number" && p.length === 1).length;
+  }
+  assert.ok(short > 0, "some parameter is its name alone");
 });
