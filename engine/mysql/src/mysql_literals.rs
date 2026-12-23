@@ -66,7 +66,7 @@ fn body(set: &SetExpr) -> Option<Vec<Option<Vec<Literal>>>> {
 }
 
 /// The values an expression is one of, where it writes them all; NULL is none.
-fn expr(e: &Expr) -> Option<Vec<Literal>> {
+pub(crate) fn expr(e: &Expr) -> Option<Vec<Literal>> {
     match e {
         Expr::Value(v) => Some(match &v.value {
             Value::Null => Vec::new(),

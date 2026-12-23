@@ -66,10 +66,15 @@ func schemaMembers(raw json.RawMessage) (members []schemaMember, null bool) {
 				kept = append(kept, v)
 			}
 		}
-		if len(kept) > 0 {
-			members = append(members, schemaMember{values: kept})
+		if len(kept) == 0 {
+			return members, null
 		}
-		return members, null
+		// Numbers listed over a type of a stated width, as a statement's constants are (1 over an
+		// int4), are read as any number of it.
+		if kind := n.str("type"); n.str("format") != "" && (kind == "integer" || kind == "number") {
+			return append(members, schemaMember{kind: kind, keywords: n}), null
+		}
+		return append(members, schemaMember{values: kept}), null
 	}
 	var kinds []string
 	if json.Unmarshal(n["type"], &kinds) != nil {

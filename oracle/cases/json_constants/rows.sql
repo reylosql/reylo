@@ -1,0 +1,1 @@
+select jsonb_agg(s order by s.id) as docs, jsonb_agg(to_jsonb(s) || jsonb_build_object('kind', 'row')) as edited from (select id, 'card' as kind from payment union all select id, 'bank' from payment) s

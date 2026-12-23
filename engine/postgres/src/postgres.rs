@@ -21,6 +21,7 @@ use crate::lex::{self, Lexed, Rewritten, Target};
 use crate::pgtypes::{not_null_rows, TypeRegistry, RELATION_TYPES_QUERY, TYPE_QUERY};
 use crate::returning::{self, Rows};
 use crate::types::{Cardinality, CheckFacts, DescribedColumn, DescribedStatement, Kind as TyKind, NonFinite, StatementKind, Type};
+use reylo_engine_core::literal::{narrow, Literal};
 use syntax::postgres::protobuf::node::Node as NodeEnum;
 use serde_json::{json, Value};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -1469,17 +1470,7 @@ impl<'a> Engine<'a> {
                     (shaped.ty, shaped.nullable)
                 }
                 None => {
-                    let ty = if col.whole_row { registry.render_row(col.type_oid) } else { nest(col, &registry) };
-                    // A built array of arrays carries its elements' nullability at its innermost level ([`nest`]).
-                    let items = if col.nested.is_some() { None } else { col.nullable_items };
-                    let ty = col.facts.apply(col.non_finite.apply(with_document(with_values(with_distinct(with_items(ty, items), col.distinct_items), col.values.as_deref(), registry.holds_strings(col.type_oid)), col.document.as_ref())));
-                    // A built-in type holds a constant as the statement writes it; a user's type
-                    // reads it with an input function of its own.
-                    let ty = match literals.get(position).and_then(Option::as_ref) {
-                        Some(written) if col.type_oid < FIRST_NORMAL_OID && !col.whole_row => reylo_engine_core::literal::narrow(&ty, written).unwrap_or(ty),
-                        _ => ty,
-                    };
-                    (ty, col.nullable)
+                    (column_type(col, &registry, literals.get(position).and_then(Option::as_deref), narrow), col.nullable)
                 }
             };
             let comment = comments.columns.get(position).cloned().flatten();
@@ -2326,7 +2317,8 @@ impl<'a> Engine<'a> {
                     Vec::new()
                 }
             };
-            outcomes.push(Some(jsonshape::Outcome { columns: d.columns, outer_join, present, built }));
+            let constants = crate::literals::columns(text).filter(|c| c.len() == d.columns.len()).unwrap_or_default();
+            outcomes.push(Some(jsonshape::Outcome { columns: d.columns, outer_join, present, built, constants }));
         }
         if pending {
             return None;
@@ -4490,6 +4482,22 @@ struct ItemColumn {
     nullable: bool,
     document: Option<(Value, bool)>,
     values: Option<Vec<String>>,
+}
+
+/// A described column as a type, a result column's or a probe's: what the catalog says of it, with
+/// what its statement's analysis says of an array it builds (`array[x, null]` holds a NULL element)
+/// and of the values, the document and the non-finite values a CHECK keeps it to or out of, and
+/// `narrow`ed to the `constants` the statement writes there ([`crate::literals`]). A built-in type
+/// holds a constant as written; a user's type reads it with an input function of its own.
+pub(crate) fn column_type(col: &DescribedColumn, registry: &TypeRegistry, constants: Option<&[Literal]>, narrow: fn(&Type, &[Literal]) -> Option<Type>) -> Type {
+    let ty = if col.whole_row { registry.render_row(col.type_oid) } else { nest(col, registry) };
+    // A built array of arrays carries its elements' nullability at its innermost level ([`nest`]).
+    let items = if col.nested.is_some() { None } else { col.nullable_items };
+    let ty = col.facts.apply(col.non_finite.apply(with_document(with_values(with_distinct(with_items(ty, items), col.distinct_items), col.values.as_deref(), registry.holds_strings(col.type_oid)), col.document.as_ref())));
+    match constants {
+        Some(constants) if col.type_oid < FIRST_NORMAL_OID && !col.whole_row => narrow(&ty, constants).unwrap_or(ty),
+        _ => ty,
+    }
 }
 
 /// `ty` as the values `document` admits, when it is a JSON value a CHECK holds to a JSON Schema

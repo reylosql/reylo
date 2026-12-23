@@ -1,0 +1,1 @@
+select case id when 1 then json_object('type', 'created', 'by', kind) when 2 then json_object('type', 'paid', 'amount', id, 'last4', last4) when 3 then json_object('type', 'refunded', 'amount', id, 'reason', note) when 4 then json_object('type', 'shipped', 'tracking', iban) else json_object('type', 'closed') end as event from payment

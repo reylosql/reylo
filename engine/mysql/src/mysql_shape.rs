@@ -23,6 +23,7 @@
 //! without its subquery items; a column is NOT NULL when either prepare says so.
 
 use crate::shape::{Probe, Shape};
+use reylo_engine_core::literal::Literal;
 use syntax::mysql::ast::{self, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Query, SelectItem, SetExpr, TableFactor, TableWithJoins, Value};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -50,6 +51,9 @@ pub struct Plan {
     /// The leaves whose expression calls one of [`crate::mysql::BIT_DIGITS`], which over BITs alone
     /// writes the digits of the BIT's number as a BIT's bytes.
     pub digits: Vec<(usize, usize)>,
+    /// Per probe of a value, the constants each of its items is one of, where the statement writes
+    /// nothing else there ([`crate::mysql_literals`]).
+    pub constants: Vec<Vec<Option<Vec<Literal>>>>,
     /// The leaves that are an aggregate of the statement's own, as NULL as its argument where every
     /// group holds a row ([`crate::mysql_nulls::grouped_aggregate`]), each with the aggregate: the
     /// server flags it nullable all the same ([`Plan::asking`]).
@@ -178,7 +182,8 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     b.wanted.sort_unstable();
     b.wanted.dedup();
     let sources = sources.into_iter().map(|(_, tables)| tables).collect();
-    Some(Plan { columns, probes, shared, booleans: b.booleans, either: b.either, digits: b.digits, aggregates: b.aggregates, never_null: HashSet::new(), wanted: b.wanted, members: b.members, member_items: b.member_items, sources })
+    let constants = b.drafts.iter().map(|d| d.items.iter().map(crate::mysql_literals::expr).collect()).collect();
+    Some(Plan { columns, probes, shared, booleans: b.booleans, either: b.either, digits: b.digits, constants, aggregates: b.aggregates, never_null: HashSet::new(), wanted: b.wanted, members: b.members, member_items: b.member_items, sources })
 }
 
 /// The GROUP BY the probe of a query's own expressions outside an aggregate's arguments carries:

@@ -3,7 +3,7 @@
 //! resolves them over its own tree (`reylo-engine-postgres`'s `jsonshape`, `reylo-engine-mysql`'s
 //! `mysql_shape`).
 
-use crate::types::{Kind, Slot, StructType, Type};
+use crate::types::{EnumType, Kind, Slot, StringType, StructType, Type, UnionType};
 
 /// A value the build recovered from a JSON constructor.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +65,63 @@ pub fn record(values: Slot) -> Type {
     Type::new(Kind::Struct(StructType { fields: Vec::new(), patterns: Vec::new(), extra: Some(Box::new(values)) }))
 }
 
+/// The type of a value that is one of `members`, each JSON the statement builds: a union of them,
+/// where those that are the same but for the values a place in them lists are one, which lists the
+/// values of each there. `{ kind: 'card', id: int4 }` and `{ kind: 'bank', id: int4 }` are
+/// `{ kind: 'card' | 'bank', id: int4 }`, and `{ n: 0 }` beside `{ n: int4 }` is the second.
+pub fn one_of(members: Vec<Type>) -> Type {
+    let mut kept: Vec<Type> = Vec::with_capacity(members.len());
+    for member in members.iter().flat_map(|m| if m.label.is_none() { m.members() } else { std::slice::from_ref(m) }) {
+        match kept.iter().enumerate().find_map(|(at, known)| Some((at, joined(known, member)?))) {
+            Some((at, ty)) => kept[at] = ty,
+            None => kept.push(member.clone()),
+        }
+    }
+    Type::union(kept)
+}
+
+/// Two types that are the same but for the values they list, at any depth of a document, as one
+/// that lists both's, or every value of the type where one of them lists none.
+fn joined(a: &Type, b: &Type) -> Option<Type> {
+    if a == b {
+        return Some(a.clone());
+    }
+    if a.list().is_some() || b.list().is_some() {
+        return listed(a, b);
+    }
+    // All of a type but the types inside it.
+    let around = |ty: &Type| ty.clone().map_inner(&mut |_| Type::never());
+    if around(a) != around(b) {
+        return None;
+    }
+    let mut inside = a.inner().into_iter().zip(b.inner()).map(|(a, b)| joined(a, b)).collect::<Option<Vec<_>>>()?.into_iter();
+    let both = a.clone().map_inner(&mut |_| inside.next().expect("as many types inside as before"));
+    Some(match both.kind {
+        Kind::Union(UnionType { members }) if both.label.is_none() => Type::union(members),
+        _ => both,
+    })
+}
+
+/// Two types of one kind, one of which at least lists its values, as one: the type of the two that
+/// holds the values of both, listing them where both do. A database may give a constant a type of
+/// its own beside a column's (MySQL's `0` is a `bigint`, and its `'card'` a `varchar(4)`).
+fn listed(a: &Type, b: &Type) -> Option<Type> {
+    let (x, y) = (a.base(), b.base());
+    if std::mem::discriminant(&x.kind) != std::mem::discriminant(&y.kind) {
+        return None;
+    }
+    let holds = |ty: &&Type| [a, b].into_iter().filter_map(Type::list).all(|list| list.texts().all(|value| ty.holds(value)));
+    match (a.list(), b.list()) {
+        (None, _) => Some(a).filter(holds).cloned(),
+        (_, None) => Some(b).filter(holds).cloned(),
+        (Some(first), Some(second)) => {
+            let ty = [x, y].into_iter().find(holds)?;
+            let over = |list: &EnumType, of: &Type| Type { kind: EnumType { ty: Box::new(ty.clone()), values: list.values.clone() }.into_kind(), ..of.clone() };
+            Some(Type::union(vec![over(first, a), over(second, b)]))
+        }
+    }
+}
+
 /// Whether a type is one [`record`] makes.
 pub fn is_record(ty: &Type) -> bool {
     matches!(&ty.kind, Kind::Struct(s) if s.fields.is_empty() && s.patterns.is_empty() && s.extra.is_some())
@@ -79,4 +136,56 @@ pub struct Probe {
     /// reads a correlated column the inner `FROM` alone cannot resolve. It is tried only when
     /// the narrow form fails, so a plain nested fetch costs exactly one extra describe.
     pub wider: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::literal::{narrow, Literal};
+    use crate::types::{Field, Size, TupleType};
+
+    fn text(constant: &str) -> Type {
+        narrow(&Type::string(), &[Literal::Text(constant.into())]).unwrap()
+    }
+
+    fn object(fields: &[(&str, Type)]) -> Type {
+        Type::structure(fields.iter().map(|(name, ty)| Field::new(*name, ty.clone(), false)).collect())
+    }
+
+    #[test]
+    fn documents_the_same_but_for_the_values_they_list_are_one() {
+        let int = Type::integer(32);
+        let zero = narrow(&int, &[Literal::Number("0".into())]).unwrap();
+        let shown = |members: &[Type]| one_of(members.to_vec()).short();
+        let kind = |k: &str| object(&[("kind", text(k)), ("id", int.clone())]);
+        assert_eq!(shown(&[kind("card"), kind("bank"), kind("card")]), "{ kind: string('card' | 'bank'), id: int32 }");
+        // A place where one lists no value holds every value of the type.
+        assert_eq!(shown(&[object(&[("n", zero.clone())]), object(&[("n", int.clone())])]), "{ n: int32 }");
+        // Documents that differ in more stay apart, two that list the same value among them.
+        let other = |k: &str| object(&[("kind", text(k)), ("iban", Type::string())]);
+        assert_eq!(shown(&[kind("card"), other("card"), kind("bank")]), "{ kind: string('card' | 'bank'), id: int32 } | { kind: string('card'), iban: string }");
+        let nullable = Type::structure(vec![Field::new("n", int.clone(), true)]);
+        assert_eq!(shown(&[object(&[("n", zero)]), nullable]), "{ n: int32(0) } | { n: int32? }");
+        // At any depth, an array's items, a tuple's and a union's members among them.
+        let nested = |k: &str| object(&[("all", Type::array(Slot::non_null(kind(k)))), ("pair", Kind::Tuple(TupleType { elements: vec![Slot::non_null(text(k)), Slot::non_null(int.clone())], ..TupleType::default() }).into()), ("one", one_of(vec![kind(k), other(k)]))]);
+        assert_eq!(
+            shown(&[nested("card"), nested("bank")]),
+            "{ all: ({ kind: string('card' | 'bank'), id: int32 })[], pair: (string('card' | 'bank'), int32), one: { kind: string('card' | 'bank'), id: int32 } | { kind: string('card' | 'bank'), iban: string } }"
+        );
+        // A constant of a type of its own is one of a column's values where the column's type holds it.
+        let sized = |max: u64| Type::new(Kind::String(StringType { size: Some(Size { max: Some(max), ..Size::default() }), ..StringType::default() }));
+        let constant = |k: &str| object(&[("k", narrow(&sized(k.len() as u64), &[Literal::Text(k.into())]).unwrap())]);
+        assert_eq!(shown(&[constant("card"), constant("check")]), "{ k: string(≤5, 'card' | 'check') }");
+        assert_eq!(shown(&[constant("card"), object(&[("k", sized(20))])]), "{ k: string(≤20) }");
+        assert_eq!(shown(&[constant("card"), object(&[("k", sized(2))])]), "{ k: string(≤4, 'card') } | { k: string(≤2) }");
+        let wide = |n: &str| object(&[("n", narrow(&Type::integer(64), &[Literal::Number(n.into())]).unwrap())]);
+        assert_eq!(shown(&[wide("0"), object(&[("n", int.clone())])]), "{ n: int32 }");
+        assert_eq!(shown(&[wide("4294967296"), object(&[("n", int.clone())])]), "{ n: int64(4294967296) } | { n: int32 }");
+        // Both booleans are the boolean, and what each joins to is a valid type.
+        let flag = |b: bool| object(&[("ok", narrow(&Type::boolean(), &[Literal::Boolean(b)]).unwrap())]);
+        assert_eq!(shown(&[flag(true), flag(false)]), "{ ok: boolean }");
+        for ty in [one_of(vec![kind("card"), other("card"), kind("bank")]), one_of(vec![nested("card"), nested("bank")]), one_of(vec![constant("card"), constant("check")])] {
+            ty.check().unwrap();
+        }
+    }
 }
