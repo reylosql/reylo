@@ -4077,13 +4077,12 @@ impl Analyzer<'_> {
                     continue;
                 }
                 let f = &sel.from[i];
+                // A WHERE term's `=` rejects the null extension, so it pins even an outer join's
+                // right side for every row.
+                let usable: Vec<&Node> = terms.iter().copied().filter(|t| filters(t, f) || (!constant && own_outer(t, f))).collect();
                 let pinned = if let Some(sub) = &f.subquery {
-                    let usable: Vec<&Node> = terms.iter().copied().filter(|t| !t.outer_on || (!constant && t.join == f.cursor)).collect();
                     !(constant && f.outer) && (self.at_most_one(sub).is_ok() || self.derived_pinned(&derived[i], f.cursor, &usable, &steady, &index))
                 } else {
-                    // A WHERE term's `=` rejects the null extension, so it pins even an outer
-                    // join's right side for every row.
-                    let usable: Vec<&Node> = terms.iter().copied().filter(|t| !t.outer_on || (!constant && t.join == f.cursor)).collect();
                     self.key_pinned(&keys[i], f.cursor, &usable, &steady, &index)
                 };
                 if pinned {
@@ -4098,11 +4097,11 @@ impl Analyzer<'_> {
     }
 
     /// The unique keys of the rows a FROM item keeps under `terms`, its WHERE's: none for anything
-    /// but a table. Each row of a table meets the WHERE, its inner joins' ON terms and, on the right
-    /// of a LEFT JOIN, that join's; a RIGHT or FULL JOIN keeps the rows its ON is not TRUE of.
+    /// but a table. On the right of a LEFT JOIN, each row met that join's ON too; a RIGHT or FULL
+    /// JOIN keeps the rows its ON is not TRUE of.
     fn item_keys(&self, f: &From, terms: &[&Node]) -> Vec<&Vec<String>> {
         let Some(table) = f.table.as_deref().filter(|_| f.subquery.is_none() && !f.tab_func && !f.virtual_) else { return Vec::new() };
-        let met: Vec<&Node> = terms.iter().copied().filter(|t| !t.outer_on || (t.join == f.cursor && !f.right)).collect();
+        let met: Vec<&Node> = terms.iter().copied().filter(|t| filters(t, f) || (own_outer(t, f) && !f.right)).collect();
         self.table_keys(table, &met, &|n| n.cursor == f.cursor)
     }
 
@@ -4314,7 +4313,8 @@ impl Analyzer<'_> {
                 return true;
             }
             let terms = conjuncts(sel.where_.as_ref());
-            return terms.iter().filter(|t| !t.outer_on).flat_map(|t| self.pins(t, e.cursor, constant, &index)).any(|c| e.column.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(c)));
+            let kept = |t: &Node| index.get(&e.cursor).map_or(!t.outer_on, |i| filters(t, &sel.from[*i]));
+            return terms.iter().filter(|t| kept(t)).flat_map(|t| self.pins(t, e.cursor, constant, &index)).any(|c| e.column.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(c)));
         }
         e.select.is_none() && !self.calls_volatile(e) && cursors(e).is_some_and(|read| read.iter().all(|c| !index.contains_key(c)))
     }
@@ -4794,6 +4794,18 @@ fn conjuncts(n: Option<&Node>) -> Vec<&Node> {
         }
     }
     out
+}
+
+/// Whether a WHERE's term is TRUE of every row the SELECT returns, as item `f` stands in it: a term
+/// of an outer join's ON is not, nor an inner join's where a RIGHT or FULL JOIN after it null-extends
+/// `f`.
+fn filters(t: &Node, f: &From) -> bool {
+    !t.outer_on && !(t.inner_on && f.left_of_right)
+}
+
+/// Whether a WHERE's term is of the ON of the outer join that joins item `f`.
+fn own_outer(t: &Node, f: &From) -> bool {
+    t.outer_on && t.join == f.cursor
 }
 
 /// The cursors an expression reads, or `None` when it holds a subquery, whose reads the walk
@@ -6815,6 +6827,11 @@ mod tests {
             ("select m.id, t.id as team from members m left join teams t on t.id = m.tenant and m.deleted_at is null where m.tenant = :t and m.email = :e", "many"),
             ("select m.id from teams t right join members m on m.tenant = t.tenant and m.deleted_at is null where m.tenant = :t and m.email = :e group by m.id", "many"),
             ("select m.id from teams t full join members m on m.tenant = t.tenant and m.deleted_at is null where m.tenant = :t and m.email = :e group by m.id", "many"),
+            // It null-extends the rows an inner join before it filtered, by any key: a group of their own.
+            ("select m.id from teams t join members m on m.tenant = :t and m.email = :e and m.deleted_at is null right join teams u on u.id = t.id group by m.id", "many"),
+            ("select m.id from teams t join members m on m.id = :id right join teams u on u.id = t.id group by m.id", "many"),
+            ("select t.tenant from teams t join members m on t.tenant = 1 full join teams u on u.id = t.id group by t.tenant", "many"),
+            ("select m.id from teams t join members m on m.tenant = t.tenant right join teams u on u.id = t.id where m.id = :id group by m.id", "at_most_one"),
             // Writes.
             ("update members set notes = :n where tenant = :t and email = :e and deleted_at is null returning id", "at_most_one"),
             ("update members set notes = :n where tenant = :t and email = :e returning id", "many"),
