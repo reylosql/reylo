@@ -5076,6 +5076,8 @@ mod tests {
             "select u.id from users u left join (select author_id from posts limit 1) p on p.author_id = u.id where u.id = coalesce(p.author_id, 1)".into(),
             "select u.id from users u left join (posts p join comments c on c.post_id = p.id) on p.author_id = u.id and p.id = 1 and c.id = 2 where u.id = coalesce(p.author_id, 1)".into(),
             "select u.id from users u left join posts p on p.id = 1 and random() > 0.5 where u.id = coalesce(p.author_id, 1)".into(),
+            // Nor is the comment a key of what the join returns, which pairs it with both users.
+            "select v.uid from (select c.id as cid, u.id as uid from comments c cross join users u left join posts p on p.id = c.post_id and p.author_id = u.id where u.id = coalesce(p.author_id, 1)) v where v.cid = 1".into(),
             // Whether the post is there turns on the user, through a LATERAL subquery or a function
             // beside it, a volatile call inside the join, or a name of the subquery before it.
             "select u.id from users u left join (posts p cross join lateral (select 1 from comments c where c.post_id = u.id) l) on p.id = 1 where u.id = coalesce(p.author_id, 1)".into(),
