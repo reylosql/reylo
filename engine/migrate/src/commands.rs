@@ -3653,7 +3653,8 @@ fn fills(statement: &crate::sql::Statement, d: Dialect) -> bool {
 /// change is already in needs no more: `insert into t (…) select … from s`, nothing after, where the
 /// file makes `t` before it and drops `s` after it (SQLite's copy into the table that takes the old
 /// one's name), SQLite's AUTOINCREMENT counter of a table the file makes, and `delete from s` where
-/// the file defers foreign keys before it and drops `s` after it, as a plan empties a table it drops.
+/// the file defers foreign keys and copies a rebuild's rows before it, and drops `s` after it, as a
+/// plan empties the tables it drops.
 fn copies_a_rebuild(statements: &[crate::sql::Statement], k: usize) -> bool {
     use crate::sql::{Token, TokenKind};
     let part = |t: &Token| match t.kind {
@@ -3693,7 +3694,8 @@ fn copies_a_rebuild(statements: &[crate::sql::Statement], k: usize) -> bool {
     }
     if words[0] == "DELETE" {
         let defers = |s: &crate::sql::Statement| s.tokens.iter().take(2).map(Token::upper).eq(["PRAGMA", "DEFER_FOREIGN_KEYS"]);
-        return at == t.len() && statements[..k].iter().any(defers) && dropped_after(&target);
+        let copies = |j: usize| statements[j].tokens[0].upper() == "INSERT" && copies_a_rebuild(statements, j);
+        return at == t.len() && dropped_after(&target) && statements[..k].iter().position(defers).is_some_and(|from| (from..k).any(copies));
     }
     if !made_before(&target) {
         return false;
@@ -17598,7 +17600,7 @@ mod tests {
         assert!(data_statements(emptied, Dialect::Sqlite).is_empty());
         assert_eq!(data_statements(&emptied.replace("drop table teams;", ""), Dialect::Sqlite).len(), 1);
         assert_eq!(data_statements(&emptied.replace("delete from teams;", "delete from teams where id > 1;"), Dialect::Sqlite).len(), 1);
-        assert_eq!(data_statements("delete from t; drop table t;", Dialect::Sqlite).len(), 1);
+        assert_eq!(data_statements("pragma defer_foreign_keys = on; delete from t; drop table t;", Dialect::Sqlite).len(), 1);
         // SQLite reads `true` as the name of a column of that name, which its rebuild writes bare.
         let sqlite_true = "create table \"new_t\" (id integer primary key, true integer);\ninsert into \"new_t\" (id, true) select id, true from t;\ndrop table t;\nalter table \"new_t\" rename to t;";
         assert!(data_statements(sqlite_true, Dialect::Sqlite).is_empty());

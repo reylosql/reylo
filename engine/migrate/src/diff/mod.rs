@@ -91,7 +91,8 @@ pub const HOLDS_ROW: &str = "holds a value of the row of ";
 /// The ops a plan has written so far, in the order it chose, by their objects' ids.
 #[derive(Default)]
 pub struct Written {
-    pub dropped: BTreeSet<String>,
+    /// Each with its place among the drops.
+    pub dropped: BTreeMap<String, usize>,
     pub altered: BTreeSet<String>,
     pub created: BTreeSet<String>,
 }
@@ -390,7 +391,8 @@ pub trait Alterer: Send {
     /// The schemas to plan again from, once a plan is written, where its order came to what no plan
     /// may do (a SQLite drop that deletes the rows of a table the plan keeps): the same objects,
     /// with the dependencies that keep it from that order.
-    fn again(&self) -> Option<(Schema, Schema)> {
+    fn again(&self, written: &Written) -> Option<(Schema, Schema)> {
+        let _ = written;
         None
     }
     /// The plan's statements once ordered, for the settings that let them run in that order: a
@@ -2533,13 +2535,13 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
             Op::Rehook(id) => plan.statements.extend(hooks[id].1.iter().cloned()),
         }
         match &ops[k] {
-            Op::Drop(id) => written.dropped.insert(id.clone()),
+            Op::Drop(id) => written.dropped.insert(id.clone(), written.dropped.len()).is_none(),
             Op::Alter(id) => written.altered.insert(id.clone()),
             Op::Create(id) => written.created.insert(id.clone()),
             Op::Unhook(_) | Op::Rehook(_) => false,
         };
     }
-    if let Some((from, to)) = alterer.again() {
+    if let Some((from, to)) = alterer.again(&written) {
         return plan_with(&from, &to, alterer, renames_stated, dropped);
     }
     alterer.finish(&mut plan.statements);
