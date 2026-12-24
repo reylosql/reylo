@@ -321,6 +321,8 @@ A parameter accepts the same values `.run()` returns for its type. It's bound as
 
 A `varchar` parameter takes the characters in the database's code page. Calling `.run()` with any other, such as `李` in a Latin1 database, throws. Keep such text in an `nvarchar` column. For a `_UTF8` column, cast the parameter, as in `cast(@name as nvarchar(max))`.
 
+A decimal is compared as it is, so `9.994` doesn't match the `9.99` in a `decimal(12, 2)` column. A column you write it to rounds it.
+
 ### Casts
 
 Cast a parameter whose type SQL Server can't deduce, as in a `select` list:
