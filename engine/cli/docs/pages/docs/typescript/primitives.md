@@ -138,8 +138,11 @@ Reylo decodes values itself so every driver agrees: 64-bit integers are `bigint`
 | `BLOB` | `Vec<u8>` |
 | `BOOLEAN`, `BOOL` | `bool` |
 | A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `EXISTS`, `NOT`, `AND`, `OR` | `bool` |
+| `DATE` | `jiff::civil::Date`, `chrono::NaiveDate`, or `time::Date` |
+| `DATETIME`, `TIMESTAMP` | `jiff::civil::DateTime`, `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
+| `TIMESTAMPTZ` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
+| `TIME` | `jiff::civil::Time`, `chrono::NaiveTime`, or `time::Time` |
 | `NUMERIC` | not yet: cast it, as `cast(x as real)` |
-| `DATE`, `DATETIME` | not yet: cast it, as `cast(x as text)` |
 | No type, or `ANY` in a `STRICT` table | not yet: cast it |
 | `json_object(…)`, `json_group_array(…)` | sqlx's `Json` of what it builds |
 

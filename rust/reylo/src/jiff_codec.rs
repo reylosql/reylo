@@ -211,6 +211,40 @@ mod mysql {
     }
 }
 
+#[cfg(feature = "sqlite")]
+mod sqlite {
+    use super::{Jiff, ViaTime};
+    use crate::sqlx::error::BoxDynError;
+    use crate::sqlx::sqlite::{Sqlite, SqliteTypeInfo, SqliteValueRef};
+    use crate::sqlx::{Decode, Type};
+    use crate::Exact;
+
+    impl<T: ViaTime> Type<Sqlite> for Jiff<T>
+    where
+        Exact<T::Time>: Type<Sqlite>,
+    {
+        fn type_info() -> SqliteTypeInfo {
+            <Exact<T::Time> as Type<Sqlite>>::type_info()
+        }
+
+        fn compatible(ty: &SqliteTypeInfo) -> bool {
+            <Exact<T::Time> as Type<Sqlite>>::compatible(ty)
+        }
+    }
+
+    /// Read as `time` reads it through `reylo::Exact`, which refuses a number, then converted.
+    impl<'r, T: ViaTime> Decode<'r, Sqlite> for Jiff<T>
+    where
+        Exact<T::Time>: Decode<'r, Sqlite>,
+    {
+        fn decode(value: SqliteValueRef<'r>) -> Result<Self, BoxDynError> {
+            let time = <Exact<T::Time> as Decode<'r, Sqlite>>::decode(value)?.0;
+            // jiff's last instant is a day short of year 10000, a year `time` reads to its end.
+            Ok(Jiff(T::from_time(time).map_err(|_| "the value is out of jiff's range: read the column as text (`cast(x as text)`) to keep it")?))
+        }
+    }
+}
+
 /// A jiff value inside a `::row(…)` or `::rows(…)` parameter, and a bound of a range, written as
 /// the `time` value it converts to is.
 mod wire {

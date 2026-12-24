@@ -7,7 +7,8 @@
 //! decoders meet them by adding to an epoch: chrono's addition panics past its range and wraps a
 //! time of day at midnight, so `24:00:00` arrives as `00:00:00`. The macros decode such a column
 //! through `Exact`, which reads the value itself and refuses what the Rust type cannot hold, so a
-//! read is exact or an error naming the column.
+//! read is exact or an error naming the column. A SQLite column declared a date or a time is read
+//! through it too, since SQLite stores any value there.
 
 /// A value of `T`, decoded exactly: what `T` cannot hold is an error when the row is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -381,5 +382,153 @@ mod mysql {
             let bytes = <&[u8] as Decode<'r, MySql>>::decode(value)?;
             Ok(Exact(std::str::from_utf8(bytes)?.to_owned()))
         }
+    }
+}
+
+/// A SQLite column declared a date or a time. SQLite stores a value of any kind there, so what is read
+/// is text in a form SQLite's own date functions read: `2026-10-20`, a space or a `T`, `12:00`, `:00`,
+/// a fraction, and `Z` or an offset. Anything else is an error, where sqlx's decoders read a number as
+/// seconds, and each crate's parser takes forms the others refuse (chrono, `24-10-20` as the year 24).
+#[cfg(all(feature = "sqlite", any(feature = "chrono", feature = "time")))]
+mod sqlite {
+    use super::Exact;
+    use crate::sqlx::error::BoxDynError;
+    use crate::sqlx::sqlite::{Sqlite, SqliteTypeInfo, SqliteValueRef};
+    use crate::sqlx::{Decode, Type, TypeInfo, ValueRef};
+
+    fn is_number(ty: &SqliteTypeInfo) -> bool {
+        matches!(ty.name(), "INTEGER" | "REAL")
+    }
+
+    impl<T: Type<Sqlite>> Type<Sqlite> for Exact<T> {
+        fn type_info() -> SqliteTypeInfo {
+            T::type_info()
+        }
+
+        /// A number too, for the decoder's error to say how to read it.
+        fn compatible(ty: &SqliteTypeInfo) -> bool {
+            is_number(ty) || T::compatible(ty)
+        }
+    }
+
+    /// The value `parse` reads from the text, or the error that says how to read what is no `what`.
+    fn read<T>(value: SqliteValueRef<'_>, what: &str, parse: impl Fn(&str) -> Option<T>) -> Result<T, BoxDynError> {
+        // A cast to a number would read the text of another row as the number it begins with.
+        if is_number(&value.type_info()) {
+            return Err("the column holds a number here, which may count seconds, milliseconds or days: where every row holds one, read it as `cast(x as integer)`, or `cast(x as real)` where it has a fraction, and else as `cast(x as text)`".into());
+        }
+        let text = <&str as Decode<Sqlite>>::decode(value)?;
+        parse(text).ok_or_else(|| format!("the column holds {text:?}, which is no {what}: read it as text (`cast(x as text)`) to keep it").into())
+    }
+
+    /// The number `text` writes in `width` digits.
+    fn number(text: &str, width: usize) -> Option<u32> {
+        let digits = text.len() == width && text.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| text.parse().ok())?
+    }
+
+    /// The year, month and day of `2026-10-20`.
+    fn date(text: &str) -> Option<(i32, u8, u8)> {
+        let mut parts = text.splitn(3, '-');
+        let (year, month, day) = (number(parts.next()?, 4)?, number(parts.next()?, 2)?, number(parts.next()?, 2)?);
+        Some((year as i32, month as u8, day as u8))
+    }
+
+    /// The hour, minute, second and nanosecond of `12:00`, `12:00:00` or `12:00:00.123`.
+    fn clock(text: &str) -> Option<(u8, u8, u8, u32)> {
+        let (whole, nanos) = match text.split_once('.') {
+            Some((whole, fraction)) if whole.len() == 8 && fraction.len() <= 9 => (whole, number(fraction, fraction.len())? * 10_u32.pow(9 - fraction.len() as u32)),
+            Some(_) => return None,
+            None => (text, 0),
+        };
+        let mut parts = whole.splitn(3, ':');
+        let (hour, minute, second) = (number(parts.next()?, 2)?, number(parts.next()?, 2)?, parts.next().map_or(Some(0), |s| number(s, 2))?);
+        Some((hour as u8, minute as u8, second as u8, nanos))
+    }
+
+    /// The date and the time of a text that holds both, unread, and the minutes its zone is east of
+    /// UTC: none where it names no zone, as SQLite reads it.
+    fn parts(text: &str) -> Option<(&str, &str, i64)> {
+        let (date, rest) = text.split_once([' ', 'T'])?;
+        if let Some(clock) = rest.strip_suffix('Z') {
+            return Some((date, clock, 0));
+        }
+        let Some(at) = rest.find(['+', '-']) else { return Some((date, rest, 0)) };
+        let (hours, minutes) = rest[at + 1..].split_once(':')?;
+        let (hours, minutes) = (number(hours, 2).filter(|h| *h < 15)?, number(minutes, 2).filter(|m| *m < 60)?);
+        let east = i64::from(hours * 60 + minutes);
+        Some((date, &rest[..at], if rest[at..].starts_with('-') { -east } else { east }))
+    }
+
+    /// Each crate's types, from its own date and time of day.
+    macro_rules! exact {
+        ($day:ty, $time:ty, $local:ty, $instant:ty) => {
+            exact!($day, "date, as `2026-10-20`", day);
+            exact!($time, "time of day, as `12:00:00`", time);
+            // One with no zone holds the UTC a text with none is in, and no other.
+            exact!($local, "date and time in UTC, as `2026-10-20 12:00:00`", |text| local(text).and_then(|(at, east)| (east == 0).then_some(at)));
+            exact!($instant, "date and time, as `2026-10-20T12:00:00Z`", |text| local(text).and_then(|(at, east)| instant(at, east)));
+        };
+        ($ty:ty, $what:literal, $parse:expr) => {
+            impl<'r> Decode<'r, Sqlite> for Exact<$ty> {
+                fn decode(value: SqliteValueRef<'r>) -> Result<Self, BoxDynError> {
+                    read(value, $what, $parse).map(Exact)
+                }
+            }
+        };
+    }
+
+    #[cfg(feature = "chrono")]
+    mod chrono {
+        use super::*;
+        use ::chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Utc};
+
+        fn day(text: &str) -> Option<NaiveDate> {
+            let (year, month, day) = date(text)?;
+            NaiveDate::from_ymd_opt(year, month.into(), day.into())
+        }
+
+        fn time(text: &str) -> Option<NaiveTime> {
+            let (hour, minute, second, nanos) = clock(text)?;
+            NaiveTime::from_hms_nano_opt(hour.into(), minute.into(), second.into(), nanos)
+        }
+
+        fn local(text: &str) -> Option<(NaiveDateTime, i64)> {
+            let (date, clock, east) = parts(text)?;
+            Some((day(date)?.and_time(time(clock)?), east))
+        }
+
+        fn instant(at: NaiveDateTime, east: i64) -> Option<DateTime<Utc>> {
+            Some(at.checked_sub_signed(TimeDelta::minutes(east))?.and_utc())
+        }
+
+        exact!(NaiveDate, NaiveTime, NaiveDateTime, DateTime<Utc>);
+    }
+
+    #[cfg(feature = "time")]
+    mod time {
+        use super::*;
+        use ::time::{Date, Duration, Month, OffsetDateTime, PrimitiveDateTime, Time};
+
+        fn day(text: &str) -> Option<Date> {
+            let (year, month, day) = date(text)?;
+            Date::from_calendar_date(year, Month::try_from(month).ok()?, day).ok()
+        }
+
+        fn time(text: &str) -> Option<Time> {
+            let (hour, minute, second, nanos) = clock(text)?;
+            Time::from_hms_nano(hour, minute, second, nanos).ok()
+        }
+
+        fn local(text: &str) -> Option<(PrimitiveDateTime, i64)> {
+            let (date, clock, east) = parts(text)?;
+            Some((PrimitiveDateTime::new(day(date)?, time(clock)?), east))
+        }
+
+        fn instant(at: PrimitiveDateTime, east: i64) -> Option<OffsetDateTime> {
+            Some(at.checked_sub(Duration::minutes(east))?.assume_utc())
+        }
+
+        exact!(Date, Time, PrimitiveDateTime, OffsetDateTime);
     }
 }

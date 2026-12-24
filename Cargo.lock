@@ -611,6 +611,7 @@ dependencies = [
 name = "demo-sqlite"
 version = "0.0.0"
 dependencies = [
+ "jiff",
  "reylo",
  "sqlx 0.9.1",
  "tokio",
