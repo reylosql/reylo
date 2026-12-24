@@ -4,12 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
-	_ "github.com/microsoft/go-mssqldb"
+	mssql "github.com/microsoft/go-mssqldb"
 
 	"github.com/reylosql/reylo/go/e2e/dsn"
 	"github.com/reylosql/reylo/go/e2e/mssqldb"
@@ -102,5 +103,99 @@ func TestSQLServer(t *testing.T) {
 	pb, err := mssqldb.UserWithPostsQuery{ID: b.ID}.Run(ctx, db)
 	if err != nil || pb.Posts != nil {
 		t.Fatalf("posts b %+v %v", pb, err)
+	}
+}
+
+// TestDeclaredTypes binds each value as the type its statement gives it, where go-mssqldb's own choice for
+// a Go value finds other rows, cuts text short, or is refused.
+func TestDeclaredTypes(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open("sqlserver", dsn.SQLServer(os.Getenv("SQLSERVER_URL")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, "delete from codes"); err != nil {
+		t.Fatal(err)
+	}
+	day := func(clock time.Duration) *time.Time {
+		at := time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC).Add(clock)
+		return &at
+	}
+	text := func(s string) *string { return &s }
+	insert := func(q mssqldb.InsertCodeQuery) int32 {
+		t.Helper()
+		r, err := q.Run(ctx, db)
+		if err != nil {
+			t.Fatalf("insert %q: %v", q.Code, err)
+		}
+		return r.ID
+	}
+	noon := 12 * time.Hour
+	ss := insert(mssqldb.InsertCodeQuery{Code: "ss", Tag: text("ab"), Body: text(strings.Repeat("q", 6000)), Born: day(0), At: day(noon + 3*time.Millisecond), Minute: day(noon), Hash: []byte{0, 1, 2, 3}, Blob: []byte{4}})
+	sz := insert(mssqldb.InsertCodeQuery{Code: "ß", Place: text("Привет, 日本"), At: day(noon + 7*time.Millisecond)})
+	cafe := insert(mssqldb.InsertCodeQuery{Code: "café"})
+
+	// The column's own rules keep ss apart from ß, where an nvarchar equals both.
+	for code, id := range map[string]int32{"ss": ss, "café": cafe} {
+		r, err := mssqldb.CodeByCodeQuery{Code: code}.Run(ctx, db)
+		if err != nil || r == nil || r.ID != id || r.Code != code {
+			t.Errorf("code %q: %+v %v, want id %d", code, r, err, id)
+		}
+	}
+	// Text the database's code page can't write reaches a column that holds it.
+	var place string
+	if err := db.QueryRowContext(ctx, "select place from codes where id = @p1", sz).Scan(&place); err != nil || place != "Привет, 日本" {
+		t.Errorf("place %q %v", place, err)
+	}
+	// Text the database's code page doesn't have is sent as it is, to a column of that page and to a UTF-8 one.
+	insert(mssqldb.InsertCodeQuery{Code: "?"})
+	insert(mssqldb.InsertCodeQuery{Code: "place", Place: text("?")})
+	for held, want := range map[string]int{"?": 2, "日": 0} {
+		if rows, err := (mssqldb.CodesHoldingQuery{Code: held, Place: held}).Run(ctx, db); err != nil || len(rows) != want {
+			t.Errorf("codes holding %q: %+v %v, want %d", held, rows, err, want)
+		}
+		if rows, err := (mssqldb.ClearCodesQuery{Code: held, Place: held}).Run(ctx, db); err != nil || len(rows) != want {
+			t.Errorf("codes cleared by %q: %+v %v, want %d", held, rows, err, want)
+		}
+	}
+	// Text longer than its column matches none of its values and is refused by a write, not cut to fit.
+	insert(mssqldb.InsertCodeQuery{Code: "abcdefghij"})
+	if r, err := (mssqldb.CodeByCodeQuery{Code: "abcdefghijk"}).Run(ctx, db); err != nil || r != nil {
+		t.Errorf("a longer code found %+v %v", r, err)
+	}
+	_, err = mssqldb.InsertCodeQuery{Code: "abcdefghijkl"}.Run(ctx, db)
+	var refused mssql.Error
+	if !errors.As(err, &refused) || refused.Number != 2628 {
+		t.Errorf("a longer code was written: %v", err)
+	}
+
+	// A page after a datetime just read starts past its row; one from a time a datetime can't hold, at the first.
+	first, err := mssqldb.CodesAfterQuery{}.Run(ctx, db)
+	if err != nil || len(first) != 2 || first[0].ID != ss {
+		t.Fatalf("codes from the zero time: %+v %v", first, err)
+	}
+	if next, err := (mssqldb.CodesAfterQuery{At: first[0].At}).Run(ctx, db); err != nil || len(next) != 1 || next[0].ID != sz {
+		t.Errorf("codes after the first: %+v %v", next, err)
+	}
+	if between, err := (mssqldb.CodesAfterQuery{At: first[0].At.Add(time.Millisecond)}).Run(ctx, db); err != nil || len(between) != 1 || between[0].ID != sz {
+		t.Errorf("codes after a time between two ticks: %+v %v", between, err)
+	}
+	// A char's padding is no part of a pattern.
+	for minute, want := range map[time.Duration]int{noon: 1, noon + 20*time.Second: 0} {
+		if tagged, err := (mssqldb.CodesTaggedQuery{Tag: "%b", Born: *day(0), Minute: *day(minute)}).Run(ctx, db); err != nil || len(tagged) != want {
+			t.Errorf("tagged from %v: %+v %v, want %d", minute, tagged, err, want)
+		}
+	}
+	// A varchar(8000) keeps what is past an nvarchar's 4000 characters, and refuses more than its own.
+	if n, err := (mssqldb.AppendBodyQuery{More: "END", ID: ss}).Run(ctx, db); err != nil || n != 1 {
+		t.Fatalf("append: %d %v", n, err)
+	}
+	if _, err := (mssqldb.AppendBodyQuery{More: strings.Repeat("z", 5000), ID: ss}).Run(ctx, db); !errors.As(err, &refused) || refused.Number != 2628 {
+		t.Errorf("an append past the column was written: %v", err)
+	}
+	var length int
+	if err := db.QueryRowContext(ctx, "select len(body) from codes where id = @p1 and body like '%END'", ss).Scan(&length); err != nil || length != 6003 {
+		t.Errorf("the appended body holds %d characters: %v", length, err)
 	}
 }

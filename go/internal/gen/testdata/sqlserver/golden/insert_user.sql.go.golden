@@ -31,7 +31,7 @@ type InsertUserRow struct {
 
 // Run runs the statement and returns its one row.
 func (q InsertUserQuery) Run(ctx context.Context, db DBTX) (InsertUserRow, error) {
-	rows, err := db.QueryContext(ctx, insertUserSQL, sql.Named("p_1", q.Email), sql.Named("p_2", q.Name), sql.Named("p_3", q.Bio), sql.Named("p_4", q.Balance), sql.Named("p_5", q.SeenAt))
+	rows, err := db.QueryContext(ctx, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2, @p_3 = @p_3, @p_4 = @p_4, @p_5 = @p_5 /* insert_user.sql */", reyloDeclared(insertUserSQL, reyloNVarChar(255, &q.Email), reyloNVarChar(100, &q.Name), reyloNVarChar(0, q.Bio), reyloNVarChar(4000, &q.Balance), reyloParam{"datetimeoffset", q.SeenAt})...)
 	if err != nil {
 		return InsertUserRow{}, err
 	}
