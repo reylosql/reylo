@@ -61,7 +61,7 @@ test("a Postgres module imports the piece each of its columns and parameters nee
 
 test("the renderer and the emitted module agree on integer and dimension checks across JSON alternatives", async () => {
   const int = { type: "integer", format: "int64" };
-  const small = { type: "integer", format: "int32" };
+  const small = { type: "integer", format: "int32", minimum: -2147483648, maximum: 2147483647 };
   const float = { type: "number", format: "double" };
   const object = (properties: object) => ({ type: "object", properties, additionalProperties: false });
   const pair = (v: object) => ({ type: "array", prefixItems: [v, int], items: false });

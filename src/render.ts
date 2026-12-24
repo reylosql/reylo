@@ -157,12 +157,13 @@ export function renderType(t: EngineType, dialect: Dialect = "postgres", codecs:
 /**
  * What the run time reads inside a JSON value (src/values.ts, `numbersInJson`), by its schema: on
  * every dialect but ClickHouse, an integer that may pass 2^53 - 1, whose number JSON.parse may
- * already have rounded and the run time refuses, `"integer"`, or `"unsigned"` for one never below
- * zero; a decimal, which the run time reads from its text (`jsonDecimal`); on Postgres, each array whose items hold no array, which the run time holds to that one
- * level, `flat`, as Postgres holds no array to the dimensions its type has, or reads at any depth
- * where the project lets arrays nest, `deep`; `items`, `elements`, `keys` and `others` for where
- * those stand; undefined where it holds none. Outside a JSON value it walks a Postgres array of
- * them.
+ * already have rounded and the run time refuses, `"integer"` for a 64-bit one, `"unsigned"` for one
+ * never below zero, and `"unbounded"` for one of any size; a decimal, which the run time reads from
+ * its text (`jsonDecimal`); on Postgres, each array whose items hold no array, which the run time
+ * holds to that one level, `flat`, as Postgres holds no array to the dimensions its type has, or
+ * reads at any depth where the project lets arrays nest, `deep`; `items`, `elements`, `keys` and
+ * `others` for where those stand; undefined where it holds none. Outside a JSON value it walks a
+ * Postgres array of them, and a row value's fields.
  */
 export function jsonNumbers(t: EngineType, dialect: Dialect = "postgres", codecs: Codecs = {}): JsonNumbers | undefined {
   switch (t.kind) {
@@ -171,6 +172,8 @@ export function jsonNumbers(t: EngineType, dialect: Dialect = "postgres", codecs
       const items = jsonNumbers(t.element.type, dialect, codecs);
       return items === undefined ? undefined : { items, ...(nestsAnyDeep(t) ? { deep: true as const } : {}) };
     }
+    case "struct":
+      return dialect === "postgres" ? objectPlan(lastOfEachName(namedFields(t)).map((f) => [f.name, jsonNumbers(f.type, dialect, codecs)])) : undefined;
     case "json":
       return dialect === "clickhouse" || t.schema === undefined ? undefined : schemaNumbers(schemaOf(t), dialect, jsonDecimal(dialect, codecs), true);
     default:
@@ -202,12 +205,12 @@ const WORDLESS_FORMATS: readonly unknown[] = ["uuid", "date", "time", "date-time
 /** Whether a schema admits at its top the text Postgres writes for a decimal's NaN or infinities, which a decimal codec takes. */
 const admitsNonFiniteText = (schema: unknown) => admits(schema, (type, m) => type === "string" && !WORDLESS_FORMATS.includes(m.format), (v) => typeof v === "string" && NON_FINITE_TEXT.includes(v));
 
-/** Past 2^53 - 1 a double holds no integer exactly. */
-const unsafe = (n: unknown) => typeof n === "number" && Math.abs(n) > Number.MAX_SAFE_INTEGER;
+/** Whether a bound is written, and is one up to which a double holds every integer. */
+const safe = (n: unknown) => typeof n === "number" && Math.abs(n) <= Number.MAX_SAFE_INTEGER;
 
 /**
  * Where JSON a schema describes holds what the run time reads ([`jsonNumbers`]): an integer that may
- * pass 2^53 - 1, which a 64-bit integer's `format` says or its bounds, a decimal, which its `format`
+ * pass 2^53 - 1, as every one may but those its bounds hold within it, a decimal, which its `format`
  * says, read as `decimal` says where it stands inside an array or an object (not at the `root`,
  * where a document is a lone number, whose text no reader keeps), and on Postgres an array whose
  * items hold no array.
@@ -231,11 +234,14 @@ function numbersOf(m: Record<string, unknown>, dialect: Dialect, decimal: JsonDe
   if (Array.isArray(m.anyOf)) return unionPlan(m.anyOf, dialect, decimal, root).at;
   const kinds = kindsOf(m);
   if (decimal !== undefined && !root && isDecimalSchema(m)) return decimal;
-  if (only(kinds, "integer")) {
+  // An integer beside a number is read as that number, which a double is.
+  if (kinds.includes("integer") && !kinds.includes("number")) {
     if (m.format === "int64" || m.format === "uint64") return m.format === "uint64" ? "unsigned" : "integer";
-    const bounded = typeof m.minimum === "number" && typeof m.maximum === "number";
-    return bounded && (unsafe(m.minimum) || unsafe(m.maximum)) ? ((m.minimum as number) >= 0 ? "unsigned" : "integer") : undefined;
+    // One of no width is a CHECK's, which jsonb keeps at any size, and MySQL to 64 bits.
+    return safe(m.minimum) && safe(m.maximum) ? undefined : dialect === "mysql" ? "unsigned" : "unbounded";
   }
+  // A CHECK's list has no type beside it, and a number in one past 64 bits is taken for a float.
+  if (!kinds.length && Array.isArray(m.enum)) return m.enum.some((v) => typeof v === "number" && !safe(v) && Math.abs(v) <= 2 ** 64) ? "unsigned" : undefined;
   if (kinds.includes("array")) {
     const elements = Array.isArray(m.prefixItems) ? m.prefixItems.map((s) => schemaNumbers(s, dialect, decimal)) : [];
     return arrayPlan(elements, typeof m.items === "object" ? schemaNumbers(m.items, dialect, decimal) : undefined, arrayForm(m, dialect));
@@ -364,26 +370,38 @@ function ofKind(values: unknown[], kind: ValueKind, dialect: Dialect, decimal: J
 }
 
 /**
- * The plan values of one kind agree on by their own plans, null where their decimals agree on none.
- * Where each that reads anything reads the same (`sameReader`), it is that plan, which keeps, beside
- * a value with no plan, every guard the value doesn't contradict (`sharedGuards`); one that reads a
- * decimal agrees only where no such value may hold a number anywhere, nor text the decimal's codec
- * takes for NaN's or an infinity's: such text is the decimal's only where the type holds the two at
- * one place, as members of a union the schema names (`named`). Where their plans differ and none
- * reads a decimal, it is all of them (`either`).
+ * The plan values of one kind agree on by their own plans, null where their decimals agree on none:
+ * the one they share (`sharedPlan`), or, where their plans differ, all of them (`either`). A guard,
+ * which only refuses, never decides whether decimals agree: where the values differ in their guards
+ * alone, they are read by those and then by the decimals they share.
  */
 function agreement(values: unknown[], kind: ValueKind, dialect: Dialect, decimal: JsonDecimal | undefined, root: boolean, named: boolean): JsonNumbers | undefined | null {
   const plans = values.map((s) => readingOf(schemaNumbers(s, dialect, decimal, root), kind));
   const read = plans.filter((at) => at !== undefined);
+  const shared = sharedPlan(values, plans, kind, named);
+  if (shared !== "differ") return shared;
+  if (read.some(holdsDecimal)) {
+    const decimals = sharedPlan(values, plans.map(decimalsOf), kind, named);
+    return decimals === "differ" || decimals === null ? null : either([agreement(values, kind, dialect, undefined, root, named), decimals]);
+  }
+  // Integers read differently are read as the widest, which refuses all the others do.
+  if (kind === "value") return read.includes("unbounded") ? "unbounded" : "unsigned";
+  // An array too deep for one of them may be another's own, which that one's schema tells.
+  return either(read, read.some(holdsFlat) ? (values.filter(nestsArrays) as Nested) : []);
+}
+
+/**
+ * The plan every value that reads anything has (`sameReader`), `"differ"` where they have several. It
+ * keeps, beside a value with no plan, every guard the value doesn't contradict (`sharedGuards`); one
+ * that reads a decimal is null where such a value may hold a number anywhere, or text the decimal's
+ * codec takes for NaN's or an infinity's: such text is the decimal's only where the type holds the
+ * two at one place, as members of a union the schema names (`named`).
+ */
+function sharedPlan(values: unknown[], plans: (JsonNumbers | undefined)[], kind: ValueKind, named: boolean): JsonNumbers | undefined | null | "differ" {
+  const read = plans.filter((at) => at !== undefined);
   if (!read.length) return undefined;
   let shared = read.length > 1 ? copied(read[0]!) : read[0]!;
-  if (!read.slice(1).every((at) => sameReader(shared, at))) {
-    if (read.some(holdsDecimal)) return null;
-    // Numbers read differently are a signed integer and an unsigned one, which refuses all the signed one does.
-    if (kind === "value") return "unsigned";
-    // An array too deep for one of them may be another's own, which that one's schema tells.
-    return either(read, read.some(holdsFlat) ? (values.filter(nestsArrays) as Nested) : []);
-  }
+  if (!read.slice(1).every((at) => sameReader(shared, at))) return "differ";
   const strays: Strays = { found: false };
   for (const [i, schema] of values.entries()) {
     if (plans[i] !== undefined) continue;
@@ -394,6 +412,14 @@ function agreement(values: unknown[], kind: ValueKind, dialect: Dialect, decimal
     shared = kept;
   }
   return strays.found ? null : shared;
+}
+
+/** A plan's decimals alone, without the integers and the levels it guards. */
+function decimalsOf(at: JsonNumbers | undefined): JsonNumbers | undefined {
+  if (at === undefined || typeof at === "string") return isDecimal(at) ? at : undefined;
+  if ("either" in at) return either(at.either.map(decimalsOf));
+  const inner = (at: JsonNumbers | false | null | undefined) => decimalsOf(at || undefined);
+  return "items" in at ? arrayPlan((at.elements ?? []).map(inner), inner(at.items), at.deep ? { deep: true } : {}) : objectPlan(at.keys.map(([key, at]) => [key, inner(at)]), inner(at.others));
 }
 
 /** Whether a plan holds an array to one dimension anywhere. */

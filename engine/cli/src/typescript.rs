@@ -2608,6 +2608,7 @@ mod tests {
         // A parameter's integer takes a BigInt, and holds the numbers beside it.
         assert_eq!(schema_type(&json!({ "type": "array", "items": { "type": ["integer", "number", "null"] } }), false, true, None), "(number | bigint | null)[]");
         assert_eq!(schema_type(&json!({ "type": "integer" }), false, false, None), "number");
+        let int32 = json!({ "type": "integer", "format": "int32", "minimum": i32::MIN, "maximum": i32::MAX });
         // A decimal is the type a decimal column is, its NaN and infinities' text included, where the run time reads its digits.
         let decimal = json!({ "type": "object", "properties": { "n": { "anyOf": [{ "type": "number", "format": "decimal" }, { "enum": ["NaN", "Infinity", "-Infinity"] }] }, "d": { "type": ["number", "null"], "format": "decimal" } }, "required": ["n", "d"], "additionalProperties": false });
         let digits = Some(DecimalReading { type_: "string", at: "decimal", dialect: Dialect::Postgres });
@@ -2616,15 +2617,15 @@ mod tests {
         // A union reads a decimal only where nothing beside it may be another number, and types it so.
         let mixed = json!({ "type": "array", "items": { "anyOf": [{ "type": "object", "properties": { "p": { "type": "number", "format": "decimal" } }, "required": ["p"], "additionalProperties": false }, { "type": "number", "format": "decimal" }] } });
         assert_eq!(schema_type(&mixed, false, false, digits), "({ p: string } | string)[]");
-        let beside = json!({ "type": "array", "items": { "anyOf": [{ "type": "number", "format": "decimal" }, { "type": "integer", "format": "int32" }] } });
+        let beside = json!({ "type": "array", "items": { "anyOf": [{ "type": "number", "format": "decimal" }, int32] } });
         assert_eq!(schema_type(&beside, false, false, digits), "number[]");
-        let objects = json!({ "type": "array", "items": { "anyOf": [{ "type": "object", "properties": { "p": { "type": "number", "format": "decimal" } }, "required": ["p"], "additionalProperties": false }, { "type": "object", "properties": { "p": { "type": "integer", "format": "int32" } }, "required": ["p"], "additionalProperties": false }, { "type": "string" }] } });
+        let objects = json!({ "type": "array", "items": { "anyOf": [{ "type": "object", "properties": { "p": { "type": "number", "format": "decimal" } }, "required": ["p"], "additionalProperties": false }, { "type": "object", "properties": { "p": int32 }, "required": ["p"], "additionalProperties": false }, { "type": "string" }] } });
         assert_eq!(schema_type(&objects, false, false, digits), "({ p: number } | string)[]");
-        let guarded = json!({ "type": "array", "items": { "anyOf": [{ "type": "object", "properties": { "p": { "type": "number", "format": "decimal" }, "id": { "type": "integer", "format": "int64" } }, "required": ["p", "id"], "additionalProperties": false }, { "type": "object", "properties": { "p": { "type": "integer", "format": "int32" } }, "required": ["p"], "additionalProperties": false }, { "type": "string" }] } });
+        let guarded = json!({ "type": "array", "items": { "anyOf": [{ "type": "object", "properties": { "p": { "type": "number", "format": "decimal" }, "id": { "type": "integer", "format": "int64" } }, "required": ["p", "id"], "additionalProperties": false }, { "type": "object", "properties": { "p": int32 }, "required": ["p"], "additionalProperties": false }, { "type": "string" }] } });
         assert_eq!(schema_type(&guarded, false, false, digits), "({ p: number; id: number } | { p: number } | string)[]");
         assert_eq!(crate::ts_module::union_plan(items(&guarded["items"]["anyOf"]), Dialect::Postgres, Some("decimal"), false), (Some(json!({ "keys": [["id", "integer"]] })), false));
         // An object that never holds the decimal's key leaves it read.
-        let apart = json!({ "type": "array", "items": { "anyOf": [{ "type": "object", "properties": { "p": { "type": "number", "format": "decimal" }, "id": { "type": "integer", "format": "int64" } }, "required": ["p", "id"], "additionalProperties": false }, { "type": "object", "properties": { "n": { "type": "integer", "format": "int32" } }, "required": ["n"], "additionalProperties": false }, { "type": "string" }] } });
+        let apart = json!({ "type": "array", "items": { "anyOf": [{ "type": "object", "properties": { "p": { "type": "number", "format": "decimal" }, "id": { "type": "integer", "format": "int64" } }, "required": ["p", "id"], "additionalProperties": false }, { "type": "object", "properties": { "n": int32 }, "required": ["n"], "additionalProperties": false }, { "type": "string" }] } });
         assert_eq!(schema_type(&apart, false, false, digits), "({ p: string; id: number } | { n: number } | string)[]");
         assert_eq!(crate::ts_module::union_plan(items(&apart["items"]["anyOf"]), Dialect::Postgres, Some("decimal"), false), (Some(json!({ "keys": [["p", "decimal"], ["id", "integer"]] })), true));
         let alone = json!({ "type": "array", "items": { "anyOf": [{ "type": "number", "format": "decimal" }, { "type": "null" }, { "type": "string" }] } });

@@ -1146,6 +1146,47 @@ test("MySQL: a member of a JSON column a CHECK holds to a JSON Schema is what th
   }
 });
 
+test("MySQL: an integer past 2^53 - 1 in a JSON column a CHECK holds to a JSON Schema is refused, naming its place, wherever the document is read, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
+  const schema = `{"type":"object","properties":{"big":{"type":"integer","format":"int64"},"small":{"type":"integer","minimum":0,"maximum":100},"items":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}}},"required":["big","small","items"],"additionalProperties":false}`;
+  const own = await mysqlDatabase(
+    "reylo_json_integers",
+    `create table events (id int primary key, payload json not null, check (json_schema_valid('${schema}', payload)));
+    insert into events values (1, '{"big": 9007199254740991, "small": 3, "items": [{"id": -9007199254740991}]}'), (2, '{"big": 9007199254740993, "small": 3, "items": []}'), (3, '{"big": 1, "small": 3, "items": [{"id": 1}, {"id": -9007199254740993}]}')`,
+  );
+  const root = project(own.url, "mysql2");
+  const u = new URL(own.url);
+  const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  const statements = {
+    whole: "select payload from events where id = :id\n",
+    members: "select payload->'$.big' as big, payload->'$.items' as items from events where id = :id\n",
+    built: "select json_object('p', payload) as doc from events where id = :id\n",
+    grouped: "select json_arrayagg(payload) as docs from events where id = :id\n",
+  };
+  const payload = "{ big: number; small: number; items: { id: number }[] }";
+  try {
+    const declared = await declarations(root, Object.fromEntries(Object.entries(statements).map(([name, sql]) => [`${name}.sql`, sql])));
+    assert.deepEqual(types(declared["whole.sql"]!).slice(-1), [`export type Row = { payload: ${payload} };`]);
+    assert.deepEqual(types(declared["members.sql"]!).slice(-1), ["export type Row = { big: number; items: { id: number }[] };"]);
+    await closeSessions();
+    const stored = { big: 9007199254740991, small: 3, items: [{ id: -9007199254740991 }] };
+    const read = { whole: { payload: stored }, members: { big: stored.big, items: stored.items }, built: { doc: { p: stored } }, grouped: { docs: [stored] } };
+    // The integer of row 2, and of row 3, where each statement puts it.
+    const at = { whole: ['"payload".* at /big', '"payload".* at /items/1/id'], members: ['"big"[^/]*', '"items".* at /1/id'], built: ['"doc".* at /p/big', '"doc".* at /p/items/1/id'], grouped: ['"docs".* at /0/big', '"docs".* at /0/items/1/id'] };
+    for (const name of ["whole", "members", "built", "grouped"] as const) {
+      const query = await built(root, name, statements[name]);
+      for (const db of [own.db, mariadb]) {
+        assert.deepEqual({ ...((await on(db).run(query, { id: 1 })) as object) }, read[name], name);
+        await assert.rejects(async () => on(db).run(query, { id: 2 }), { name: "TypeError", message: new RegExp(`^${name}\\.sql: Column ${at[name][0]}, the integer 9007199254740992, which is past 2\\^53 - 1`) }, name);
+        await assert.rejects(async () => on(db).run(query, { id: 3 }), { name: "TypeError", message: new RegExp(`^${name}\\.sql: Column ${at[name][1]}, the integer -9007199254740992, which is below -\\(2\\^53 - 1\\)`) }, name);
+      }
+    }
+  } finally {
+    await mariadb.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("MySQL: a JSON_TABLE column that names no collation passes its value through, and where the connection's collation would decide the result the type check refuses it", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_json_table_collation", "create table people (id int primary key, name varchar(40) not null, legacy varchar(40) collate utf8mb4_unicode_ci not null); insert into people values (1, 'Ada', 'Ada'), (2, 'Alan', 'Alan'); create table notes (id int primary key, body text not null)");
   const root = project(own.url, "mysql2");
