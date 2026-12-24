@@ -640,8 +640,9 @@ fn sqlite(turso: bool) -> Vec<(Rule, String)> {
         ),
         (
             Rule::DuplicateIndex,
+            // Joined to itself, a WITH that isn't materialized reads every index again for each one.
             format!(
-                "with ix as ({indexes})
+                "with ix as materialized ({indexes})
                  select i.t as tbl, i.i as idx, i.names as cols_json, i.attrs, i.i || ', as ' || j.i as shown,
                    case when i.exprs > 0 or i.p = 1 then (select json_group_object(lower(name), cast(cid as text)) from pragma_table_xinfo(i.t)) end as refs,
                    (select sql from main.sqlite_schema where type = 'index' and name = i.i) as expr,
