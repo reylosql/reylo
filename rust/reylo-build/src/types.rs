@@ -1830,7 +1830,7 @@ impl Types {
     fn undecided(&self, label: &str, declared: &str, at: Use) -> syn::Error {
         let name = declared.to_ascii_uppercase();
         let holds: &[(&str, &str)] = if name == "NUMERIC" || name == "NUM" {
-            &[("real", ""), ("text", " for a date or other text")]
+            &[("real", ""), ("integer", " for whole numbers"), ("text", " for a date or other text")]
         } else if name.starts_with("NUM") || name.starts_with("DEC") || name.contains("MONEY") {
             &[("real", ""), ("integer", " for whole numbers")]
         } else if name.contains("DATE") || name.contains("TIME") {
@@ -1850,12 +1850,12 @@ impl Types {
         let casts: Vec<String> = holds.iter().map(|(to, when)| if at == Use::StructField { format!("`{written} {to}`{when}") } else { format!("`cast({written} as {to})`{when}") }).collect();
         let how = if at == Use::StructField { "write its type in the row as the one it holds" } else { "cast it in the statement to the one it holds" };
         // An insert takes a member of its column's affinity alone, which a select's need not have.
-        let insert = if at == Use::StructField { format!("; an insert selects such rows, as `insert into t ({written}) select {written} from :rows::rows({written} {})`", holds[0].0) } else { String::new() };
+        let insert = if at == Use::StructField { format!("; an insert selects such rows, as `insert into t ({written}) select {written} from :rows::rows({written} …)`") } else { String::new() };
         syn::Error::new(self.span, format!("{written} is declared {declared}, which can hold an integer, a real, text or bytes: {how}, as {}{insert}", casts.join(", or ")))
     }
 
     fn any_value(&self, label: &str) -> syn::Error {
-        syn::Error::new(self.span, format!("{label} may hold a value of any type: cast it in the statement, as `cast({label} as integer)`"))
+        syn::Error::new(self.span, format!("{label} may hold a value of any type: cast it in the statement to the one it holds, as `cast({label} as integer)`, or `cast({label} as text)` for a date or other text"))
     }
 
     fn unsupported(&self, label: &str, t: &Type, hint: &str) -> syn::Error {
@@ -2603,7 +2603,7 @@ mod tests {
             (&["json", "STRING", "enum('a', 'b')", "currency"], "as `cast(c as text)`, or `cast(c as real)` for a number"),
             (&["VARBINARY(16)", "bytea"], "as `cast(c as blob)`"),
             (&["DECIMAL(10, 2)", "number", "smallmoney"], "as `cast(c as real)`, or `cast(c as integer)` for whole numbers"),
-            (&["NUMERIC", "NUM"], "as `cast(c as real)`, or `cast(c as text)` for a date or other text"),
+            (&["NUMERIC", "NUM"], "as `cast(c as real)`, or `cast(c as integer)` for whole numbers, or `cast(c as text)` for a date or other text"),
         ] {
             for name in names {
                 let error = column(Dialect::Sqlite, declared(name)).unwrap_err();
@@ -2617,7 +2617,7 @@ mod tests {
         assert!(param(&declared("DATE"), "1").unwrap_err().contains("as `cast(?1 as text)`"));
         assert_eq!(param(&declared("BOOLEAN"), "open"), Ok("bool".into()));
         let rows = Type::array(Slot::non_null(Type::structure(vec![Field::new("at", declared("NUMERIC"), false)])));
-        assert!(param(&rows, "rows").unwrap_err().ends_with("write its type in the row as the one it holds, as `at real`, or `at text` for a date or other text; an insert selects such rows, as `insert into t (at) select at from :rows::rows(at real)`"));
+        assert!(param(&rows, "rows").unwrap_err().ends_with("write its type in the row as the one it holds, as `at real`, or `at integer` for whole numbers, or `at text` for a date or other text; an insert selects such rows, as `insert into t (at) select at from :rows::rows(at …)`"));
     }
 
     #[test]
