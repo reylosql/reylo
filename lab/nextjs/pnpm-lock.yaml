@@ -10,7 +10,7 @@ importers:
     dependencies:
       next:
         specifier: 16.4.6
-        version: 16.4.6(@types/node@26.6.3)(react@19.3.0)(react-dom@19.3.0(react@19.3.0))
+        version: 16.4.6(@types/node@26.6.3)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       postgres:
         specifier: ^4.2.0
         version: 4.2.0
@@ -427,15 +427,9 @@ packages:
       '@opentelemetry/api': ^1.1.0
       '@playwright/test': ^1.51.1
       babel-plugin-react-compiler: '*'
-      critters: '*'
-      next-rspack: '*'
-      private-next-instrumentation-client: '*'
       react: ^18.2.0 || 19.0.0-rc-de68d2f4-20241204 || ^19.0.0
       react-dom: ^18.2.0 || 19.0.0-rc-de68d2f4-20241204 || ^19.0.0
-      react-server-dom-turbopack: '*'
-      react-server-dom-webpack: '*'
       sass: ^1.3.0
-      server-only: '*'
     peerDependenciesMeta:
       '@opentelemetry/api':
         optional: true
@@ -443,19 +437,7 @@ packages:
         optional: true
       babel-plugin-react-compiler:
         optional: true
-      critters:
-        optional: true
-      next-rspack:
-        optional: true
-      private-next-instrumentation-client:
-        optional: true
-      react-server-dom-turbopack:
-        optional: true
-      react-server-dom-webpack:
-        optional: true
       sass:
-        optional: true
-      server-only:
         optional: true
 
   picocolors@1.1.1:
@@ -481,8 +463,8 @@ packages:
   scheduler@0.28.0:
     resolution: {integrity: sha512-juorfCmIkIw8tT+p5BXSm6PJjQF/ycEYmKyzURCIt/RaZIhL+PulbQ9Yu2z1HdOJDdqDTlxA1+xKBmHXJsczAw==}
 
-  semver@7.8.5:
-    resolution: {integrity: sha512-Y7/KDsb8LjooZpwaqGyulO6DQlksgCncchHGk+sZIY4SBvUocMBEFH5Ur1fI4dV+Jvl0w6cjvucaIi40puRioA==}
+  semver@7.8.6:
+    resolution: {integrity: sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==}
     engines: {node: '>=10'}
     hasBin: true
 
@@ -490,14 +472,8 @@ packages:
     resolution: {integrity: sha512-Ywn4OnzGukp7CDMrp08RQ50YKmuwG47brZgIVPTvBaaAfQlRlygrRqSrxdCiL9M+LlzLBiJ68IR1QqvzHyjC7g==}
     engines: {node: '>=20.9.0'}
     peerDependencies:
-      '@img/sharp-libvips-dev': '*'
-      '@img/sharp-wasm32': '*'
       '@types/node': '*'
     peerDependenciesMeta:
-      '@img/sharp-libvips-dev':
-        optional: true
-      '@img/sharp-wasm32':
-        optional: true
       '@types/node':
         optional: true
 
@@ -761,7 +737,7 @@ snapshots:
 
   nanoid@3.3.19: {}
 
-  next@16.4.6(@types/node@26.6.3)(react@19.3.0)(react-dom@19.3.0(react@19.3.0)):
+  next@16.4.6(@types/node@26.6.3)(react-dom@19.3.0(react@19.3.0))(react@19.3.0):
     dependencies:
       '@next/env': 16.4.6
       '@swc/helpers': 0.5.23
@@ -783,8 +759,7 @@ snapshots:
       sharp: 0.35.5(@types/node@26.6.3)
     transitivePeerDependencies:
       - '@babel/core'
-      - '@img/sharp-libvips-dev'
-      - '@img/sharp-wasm32'
+      - '@types/node'
       - babel-plugin-macros
 
   picocolors@1.1.1: {}
@@ -806,15 +781,14 @@ snapshots:
 
   scheduler@0.28.0: {}
 
-  semver@7.8.5:
+  semver@7.8.6:
     optional: true
 
   sharp@0.35.5(@types/node@26.6.3):
     dependencies:
       '@img/colour': 1.1.0
-      '@types/node': 26.6.3
       detect-libc: 2.1.2
-      semver: 7.8.5
+      semver: 7.8.6
     optionalDependencies:
       '@img/sharp-darwin-arm64': 0.35.5
       '@img/sharp-darwin-x64': 0.35.5
@@ -841,6 +815,7 @@ snapshots:
       '@img/sharp-win32-arm64': 0.35.5
       '@img/sharp-win32-ia32': 0.35.5
       '@img/sharp-win32-x64': 0.35.5
+      '@types/node': 26.6.3
     optional: true
 
   source-map-js@1.2.2: {}
