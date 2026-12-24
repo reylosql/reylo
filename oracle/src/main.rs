@@ -818,10 +818,11 @@ pub(crate) fn generated_sqlite(case: &Path, statements: &[(String, String)], tim
         checked.add(name, sql, analysis);
     }
     if !uncoded.is_empty() {
+        let on_libsql = case.join("libsql").exists();
         let sql_of = |name: &String| statements.iter().find(|(n, _)| n == name).map(|(_, s)| s.as_str()).unwrap_or("");
         // libSQL prepares the calls of its own functions, which rusqlite's SQLite does not know.
         // Each connection is closed before the next is opened, as [`sqlite_case`] says.
-        let prepared: Vec<bool> = if case.join("libsql").exists() {
+        let prepared: Vec<bool> = if on_libsql {
             drop(db);
             let lib = libsql::Connection::open(&file).map_err(|e| e.to_string())?;
             let prepared = uncoded.iter().map(|(name, _)| seed::SqliteDb::column_names(&lib, sql_of(name)).is_some()).collect();
@@ -831,9 +832,11 @@ pub(crate) fn generated_sqlite(case: &Path, statements: &[(String, String)], tim
         } else {
             uncoded.iter().map(|(name, _)| db.prepare(sql_of(name)).is_ok()).collect()
         };
-        let engine = if case.join("libsql").exists() { "libSQL" } else { "SQLite" };
+        let engine = if on_libsql { "libSQL" } else { "SQLite" };
         for ((name, why), prepared) in uncoded.into_iter().zip(prepared) {
-            if prepared {
+            if prepared && on_libsql && sqlites_refusal(&db, sql_of(name), &why) {
+                checked.refused.push((name.clone(), format!("{why} (as SQLite {} says, and libSQL {} does not)", rusqlite::version(), libsql::version())));
+            } else if prepared {
                 checked.problems.push(format!("{name}: the engine refuses a statement {engine} prepares: {why}"));
             } else {
                 checked.refused.push((name.clone(), why));
@@ -847,6 +850,16 @@ pub(crate) fn generated_sqlite(case: &Path, statements: &[(String, String)], tim
         Err(e) => checked.problems.push(format!("seeding: {e}")),
     }
     Ok(checked)
+}
+
+/// Whether `why`, the engine's refusal of a statement libSQL prepares, is that of the SQLite the
+/// engine reads statements with, which is newer than libSQL's and refuses some statements the older
+/// one prepares: a table function in a FULL JOIN whose argument reads a table to its right, in the
+/// select list of an EXISTS, which nothing reads. A name SQLite does not know, or a call with
+/// arguments it does not take, may be libSQL's own, which the engine is to read, so refusing one is
+/// the engine's failure.
+fn sqlites_refusal(sqlite: &rusqlite::Connection, sql: &str, why: &str) -> bool {
+    !["no such ", "wrong number of arguments to function "].iter().any(|unknown| why.starts_with(unknown)) && sqlite.prepare(sql).is_err_and(|e| e.to_string().starts_with(why))
 }
 
 /// The first row of each query on a database built by the case's `setup.sql` alone, each value
@@ -1467,6 +1480,29 @@ mod tests {
         let out = libsql_own(libsql, &sqlite, "3.51.3");
         assert_eq!(out.problems, ["count.sql: proven one, returned 2 rows with ()", "slow.sql: column a holds 1.5, typed int64 with ()"]);
         assert_eq!(out.notes, ["one.sql: proven one, returned 0 rows with (): libSQL's own answer, which SQLite 3.51.3 does not give on the same rows"]);
+    }
+
+    #[test]
+    fn a_statement_libsql_prepares_is_refused_only_where_sqlite_itself_refuses_it() {
+        let case = std::env::temp_dir().join(format!("reylo-oracle-libsql-refusal-{}", std::process::id()));
+        fs::create_dir_all(&case).unwrap();
+        fs::write(case.join("setup.sql"), "CREATE TABLE t0 (c0 INTEGER, c1 TEXT NOT NULL PRIMARY KEY);").unwrap();
+        fs::write(case.join("libsql"), "").unwrap();
+        // The function's argument reads the table to its right, in a select list nothing reads.
+        let statements = [("right.sql".to_string(), "SELECT EXISTS (SELECT (SELECT 'a' FROM json_tree(json_object('a', a3.c0)) AS a2 FULL JOIN t0 AS a3 ON a2.fullkey = a3.c1) FROM t0) AS x".to_string())];
+        let checked = generated_sqlite(&case, &statements, 2000).unwrap();
+        let _ = fs::remove_dir_all(&case);
+        assert_eq!(checked.problems, Vec::<String>::new());
+        assert_eq!(checked.refused.iter().map(|(file, _)| file.as_str()).collect::<Vec<_>>(), ["right.sql"]);
+        assert!(checked.refused[0].1.starts_with("table-function argument references tables to its right (as SQLite "), "{}", checked.refused[0].1);
+
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
+        // What libSQL adds stays the engine's to read, and so does a statement SQLite prepares.
+        for (sql, why) in [("SELECT vector32('[1]')", "no such function: vector32"), ("SELECT hex(1, 2)", "wrong number of arguments to function hex()"), ("SELECT 1", "")] {
+            assert!(!sqlites_refusal(&sqlite, sql, why), "{sql}");
+        }
+        // An error of the engine's own, on a statement SQLite refuses for another reason.
+        assert!(!sqlites_refusal(&sqlite, "SELECT 1 LIMIT x", "the engine's own"));
     }
 
     #[test]
