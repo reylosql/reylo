@@ -4299,7 +4299,7 @@ impl Analyzer<'_> {
                 // Beside one row before it, a LEFT JOIN's right side is its row or its NULLs; and an ON
                 // that reads fixed values alone finds the row beside every row before it, or none.
                 let alone = steady.iter().all(|before| *before == Fixed::Yes);
-                let alike = |t: &Node| !node_calls(t, &|n| self.varies(n)) && cursors(t).is_some_and(|read| read.iter().all(|c| *c == f.cursor || index.get(c).is_none_or(|i| steady.get(*i) == Some(&Fixed::Yes))));
+                let alike = |t: &Node| !node_calls(t, &may_differ) && cursors(t).is_some_and(|read| read.iter().all(|c| *c == f.cursor || index.get(c).is_none_or(|i| steady.get(*i) == Some(&Fixed::Yes))));
                 let fixed = if !done[i] || varies[i] {
                     Fixed::No
                 } else if constant || seeded[i] || present[i] || alone || terms.iter().filter(|t| own_outer(t, f)).all(|t| alike(t)) {
@@ -4560,25 +4560,12 @@ impl Analyzer<'_> {
     }
 
     /// Which FROM items are subqueries, WITH queries or views whose statement calls a function that
-    /// may give each call another value: `random()`, `randomblob()`, the counts of rows written so
-    /// far, or one the engine does not know. SQLite may flatten such an item into the query that
-    /// reads it and call the function again for each row it meets, so a determined one is still no
-    /// one value: `t.id = x.id`, with `x.id` a `random()`, may match a row of `t` for each.
+    /// may give each call another value ([`may_differ`]). SQLite may flatten such an item into the
+    /// query that reads it and call the function again for each row it meets, so a determined one
+    /// is still no one value: `t.id = x.id`, with `x.id` a `random()`, may match a row of `t` for
+    /// each, and a `strftime('%f', 'now')` may be another for each row a DISTINCT keeps.
     fn varying_items(&self, sel: &Sel) -> Vec<bool> {
-        sel.from.iter().map(|f| f.subquery.as_deref().is_some_and(|sub| select_calls(sub, &|n| self.varies(n)))).collect()
-    }
-
-    /// Whether a call may give each call another value ([`Self::varying_items`]). A date or time
-    /// function reads `'now'` once per statement, and an aggregate's or a window's value is its
-    /// rows', which SQLite computes before any query reads them.
-    fn varies(&self, n: &Node) -> bool {
-        const VARYING: &[&str] = &["random", "randomblob", "changes", "total_changes", "last_insert_rowid"];
-        const DATES: &[&str] = &["date", "time", "datetime", "julianday", "unixepoch", "strftime", "timediff"];
-        if n.op != "function" || n.agg || n.window {
-            return false;
-        }
-        let name = n.name.as_deref().unwrap_or("").to_ascii_lowercase();
-        VARYING.contains(&name.as_str()) || self.extras.function(&name, n.args.len()).is_some() || !(KNOWN_FUNCTIONS.contains(&name.as_str()) || DATES.contains(&name.as_str()))
+        sel.from.iter().map(|f| f.subquery.as_deref().is_some_and(|sub| select_calls(sub, &may_differ))).collect()
     }
 
     /// The DML form: the target table's columns have no stable cursor, so they match by name.
@@ -4612,27 +4599,14 @@ impl Analyzer<'_> {
     }
 
     /// Whether `n` calls a function that may give each row another value: one that may give
-    /// each call another ([`Self::may_differ`]), or a window call or aggregate, whose value is its
+    /// each call another ([`may_differ`]), or a window call or aggregate, whose value is its
     /// frame's or its group's (`min(1) over (… rows 1 preceding …)` is NULL on the first row and 1
     /// on the next).
     fn calls_volatile(&self, n: &Node) -> bool {
-        if n.op == "function" && (n.agg || n.window || n.over) || self.may_differ(n) {
+        if n.op == "function" && (n.agg || n.window || n.over) || may_differ(n) {
             return true;
         }
         n.left.as_deref().is_some_and(|x| self.calls_volatile(x)) || n.right.as_deref().is_some_and(|x| self.calls_volatile(x)) || n.list.iter().any(|x| self.calls_volatile(x)) || n.args.iter().any(|x| self.calls_volatile(x))
-    }
-
-    /// Whether `n` is a call of a function that may give each call another value, in one row:
-    /// `random()`, `changes()`, a date or time function (`'now'` moves), or one the host registers
-    /// or the engine does not know, whose determinism it cannot tell. An aggregate's value is its
-    /// group's and a window call's its row's, each computed once.
-    fn may_differ(&self, n: &Node) -> bool {
-        const VOLATILE: &[&str] = &["random", "randomblob", "changes", "total_changes", "last_insert_rowid", "date", "time", "datetime", "julianday", "unixepoch", "strftime", "timediff"];
-        if n.op != "function" || n.agg || n.window || n.over {
-            return false;
-        }
-        let name = n.name.as_deref().unwrap_or("").to_ascii_lowercase();
-        VOLATILE.contains(&name.as_str()) || self.extras.function(&name, n.args.len()).is_some() || !KNOWN_FUNCTIONS.contains(&name.as_str())
     }
 
     /// Whether every evaluation of `n` in one row gives the same value, so that what a test proves
@@ -4641,11 +4615,11 @@ impl Analyzer<'_> {
     /// query or pushed a WHERE term down into it, so `b.v IS NOT NULL` proves nothing of `b.v`
     /// where `v` is `CASE WHEN random() < 0.5 THEN id END`. An expression is stable where it holds
     /// no subquery, which may read another row each time it runs, calls nothing that may give
-    /// another value each time ([`Self::may_differ`]), and reads stable columns alone, `scope`
+    /// another value each time ([`may_differ`]), and reads stable columns alone, `scope`
     /// holding their items ([`Self::stable_column`]).
     fn stable(&self, n: &Node, scope: &ScopeStack) -> bool {
         n.select.is_none()
-            && !self.may_differ(n)
+            && !may_differ(n)
             && (n.op != "column" || self.stable_column(n, scope))
             && n.left.iter().chain(&n.right).chain(&n.filter_where).map(|x| &**x).chain(&n.list).chain(&n.args).chain(&n.order_by).chain(&n.partition_by).all(|x| self.stable(x, scope))
     }
@@ -4984,15 +4958,15 @@ fn sqlean_alias(name: &str) -> &str {
     }
 }
 
-/// SQLite's built-in scalar functions the engine's table reads, by name.
-const KNOWN_FUNCTIONS: &[&str] = &[
-    "coalesce", "ifnull", "nullif", "iif", "if", "min", "max", "abs", "round", "length", "instr", "unicode", "json_array_length", "json_valid", "octet_length", "sign",
-    "like", "glob", "regexp", "match", "likely", "unlikely", "likelihood", "upper", "lower", "trim", "ltrim", "rtrim", "substr", "substring", "replace", "char",
-    "printf", "format", "concat", "concat_ws", "json", "jsonb", "json_array", "json_object", "json_insert", "json_replace", "json_set", "json_remove", "json_patch",
-    "json_quote", "json_pretty", "json_type", "hex", "quote", "typeof", "soundex", "zeroblob", "json_extract", "jsonb_extract", "->", "->>", "acos", "acosh", "asin", "asinh",
-    "atan", "atan2", "atanh", "ceil", "ceiling", "cos", "cosh", "degrees", "exp", "floor", "ln", "log", "log10", "log2", "mod", "pow", "power", "radians", "sin",
-    "sinh", "sqrt", "tan", "tanh", "trunc", "pi",
-];
+/// Whether `n` is a call of a function that may give each call another value, in one row: any
+/// scalar call but one whose value turns on its arguments alone ([`Node::pure`], as SQLite's own
+/// flags say of the function it resolved to). So `random()`, `changes()`, a date or time function
+/// (SQLite reads `'now'` again at each step), and a function the host registers, under its own name
+/// or a built-in's. An aggregate's value is its group's and a window call's its row's, each
+/// computed once.
+fn may_differ(n: &Node) -> bool {
+    n.op == "function" && !n.agg && !n.window && !n.over && !n.pure
+}
 
 /// An integer literal's value.
 /// Whether a WHERE or ON term holds whatever the rows: TRUE, a nonzero integer, or two equal
@@ -7026,12 +7000,71 @@ mod tests {
             ("update users set name = 'x' from (select (random() & 1) + 1 as id from posts where posts.id = 1) x where users.id = x.id returning users.id", "many"),
             ("insert into posts (user_id, title) select u.id, 'x' from users u cross join (select (random() & 1) + 1 as id from posts where posts.id = 1) x where u.id = x.id returning id", "many"),
             ("select u.id from users u, (select abs(random()) % 3 as id) x where u.id = x.id", "many"),
-            // An aggregate's value, and `'now'`, are one value for the statement.
+            // An aggregate's value is one value for the statement.
             ("select u.id from users u, (select max(user_id) as id from posts) x where u.id = x.id", "at_most_one"),
-            ("with input as (select :id as id, datetime('now') as at) update users set name = input.at from input where users.id = input.id returning users.id", "at_most_one"),
+            // `'now'` is not: SQLite reads the clock again at each step.
+            ("with input as (select :id as id, datetime('now') as at) update users set name = input.at from input where users.id = input.id returning users.id", "many"),
         ] {
             assert_eq!(analysis(sql).cardinality, cardinality, "{sql}");
         }
+    }
+
+    #[test]
+    fn a_call_is_one_value_where_its_functions_flags_say_it_turns_on_its_arguments_alone() {
+        let ddl = [
+            "create table settings (id integer primary key, shift text, stamp text, banner text)",
+            "create table events (id integer primary key, note text)",
+            "create table bytes (id blob primary key not null) without rowid",
+            "create table words (id text primary key not null) without rowid",
+            "create virtual table docs using fts5(body)",
+        ]
+        .map(String::from);
+        let on = |sql: &str, extras: &Extras| {
+            let a = analyze_ddl(sql, &ddl, extras).analysis;
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            a
+        };
+        let count = |sql: &str| on(sql, &Extras::default()).cardinality;
+        // A one-row lookup joined to every event: DISTINCT keeps one row where its value is one.
+        let distinct = |fact: &str| format!("select distinct s.fact from events e cross join (select {fact} as fact from settings where id = 1) s");
+        for fact in ["lower(stamp)", "unhex(banner)", "unistr(banner)", "if(stamp is null, 1, 2)", "json_error_position(stamp)", "jsonb_object('x', stamp)", "stamp -> '$.x'", "likely(stamp)", "printf('%s', stamp)"] {
+            assert_eq!(count(&distinct(fact)), "at_most_one", "{fact}");
+        }
+        // SQLite reads the clock again at each step, so a date or time function may give each row
+        // another value, constant arguments or not; and `random()`, the counts of rows written,
+        // and what SQLite marks as changing between statements are no one value either.
+        for fact in ["strftime('%f', 'now', shift)", "strftime('%f', 'now')", "julianday('now')", "unixepoch(stamp, 'subsec')", "timediff('now', stamp)", "current_timestamp", "random()", "randomblob(8)", "changes()", "last_insert_rowid()", "sqlite_version()", "upper(strftime('%f', 'now'))"] {
+            assert_eq!(count(&distinct(fact)), "many", "{fact}");
+        }
+        assert_eq!(count("select distinct s.t from events e left join (select strftime('%f', 'now') as t from settings where id = 1) s on 1"), "many");
+        assert_eq!(count("with s as (select date('now', shift) as t from settings where id = 1) select distinct s.t from events e cross join s"), "many");
+        // A key equated to a call of one is one value: a BLOB key read from text, a UUID's included.
+        for sql in ["select id from bytes where id = unhex(:value)", "select id from bytes where id = unhex(replace(:value, '-', ''))", "select id from bytes where id = unhex(cast(:value as text))", "select id from words where id = unistr(:value)"] {
+            assert_eq!(count(sql), "at_most_one", "{sql}");
+        }
+        assert_eq!(count("select id from words where id = date('now')"), "many");
+        // An extension's flags say it of the extension's: libSQL's REGEXP and sqlean's UUIDs. A MATCH
+        // is its index's scan, which finds the same rows each time.
+        assert_eq!(count("select id from settings where id = regexp('^4', :value)"), "at_most_one");
+        assert_eq!(count(&distinct("regexp('^4', stamp)")), "at_most_one");
+        assert_eq!(count("select id from bytes where id = uuid_blob(:value)"), "at_most_one");
+        assert_eq!(count("select id from bytes where id = uuid_blob(uuid4())"), "many");
+        assert_eq!(count("select e.id from events e join (select rowid as id from docs where docs match :q order by rank limit 1) d on d.id = e.id"), "at_most_one");
+        // A function the host registers in a built-in's place is the host's code, whatever its name.
+        let total = |name: &str, arity: i32| Extras { total: vec![TotalFunction { name: name.into(), arity, returns: Affinity::Blob }], host: None };
+        assert_eq!(on("select id from bytes where id = unhex(:value)", &total("unhex", 1)).cardinality, "many");
+        assert_eq!(on("select id from bytes where id = unhex(:value)", &total("unhex", -1)).cardinality, "many");
+        assert_eq!(on("select id from settings where id = regexp('^4', :value)", &total("regexp", 2)).cardinality, "many");
+        // One of another argument count leaves the built-in to the call.
+        assert_eq!(on("select id from bytes where id = unhex(:value)", &total("unhex", 2)).cardinality, "at_most_one");
+        let lower = |builtin: bool| Extras { total: vec![], host: Some(vec![HostFunction { name: "lower".into(), arity: 1, kind: 's', builtin }]) };
+        assert_eq!(on(&distinct("lower(stamp)"), &lower(false)).cardinality, "many");
+        assert_eq!(on(&distinct("lower(stamp)"), &lower(true)).cardinality, "at_most_one");
+        // A test of a derived column narrows it only where the call is one value each time.
+        let typed = |sql: &str| shown(&on(sql, &Extras::default()));
+        assert_eq!(typed("select fact from (select unhex(banner) as fact from settings) where fact is not null"), "fact: unknown");
+        assert_eq!(typed("select fact from (select strftime('%f', 'now', shift) as fact from settings) where fact is not null"), "fact: string | null");
+        assert_eq!(typed("select fact from (select date(stamp) as fact from settings) where fact is not null"), "fact: string | null");
     }
 
     #[test]
