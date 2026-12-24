@@ -563,16 +563,36 @@ pub async fn read(db: &mut Db) -> Result<Schema, Error> {
         format!("{}\n{}", o.def, seen.into_iter().collect::<Vec<_>>().join("\n"))
     };
     let ordered: Vec<String> = rows.iter().map(|r| format!("{} {}", r.text("type"), fold(r.text("name")))).filter(|id| s.objects.get(id).is_some_and(|o| matches!(o.kind, Some(Kind::Index | Kind::View | Kind::Trigger)))).collect();
+    // Where each stands in that order, by what can take it down: what it is on, and what a view or
+    // a trigger names.
+    let mut on: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (rank, id) in ordered.iter().enumerate() {
+        let o = &s.objects[id];
+        let named = o.deps.iter().filter(|_| o.kind != Some(Kind::Index));
+        for d in o.owner.iter().chain(named) {
+            on.entry(d).or_default().push(rank);
+        }
+    }
     for (table, info) in infos.iter_mut() {
         if info.virtual_table {
             continue;
+        }
+        // All that is on it or on a view that is, at any depth: what the passes below can meet.
+        let mut near: BTreeSet<usize> = BTreeSet::new();
+        let mut queue = vec![table.as_str()];
+        while let Some(id) = queue.pop() {
+            for &rank in on.get(id).into_iter().flatten() {
+                if near.insert(rank) && s.objects[&ordered[rank]].kind == Some(Kind::View) {
+                    queue.push(&ordered[rank]);
+                }
+            }
         }
         // The views it reaches, and what goes with it, each with whether it needs a drop of its own.
         let mut down: BTreeSet<String> = BTreeSet::from([table.clone()]);
         let mut goes: BTreeMap<String, bool> = BTreeMap::new();
         loop {
             let before = goes.len();
-            for id in &ordered {
+            for id in near.iter().map(|&rank| &ordered[rank]) {
                 let o = &s.objects[id];
                 let with_owner = o.owner.as_ref().is_some_and(|owner| down.contains(owner));
                 if with_owner || (matches!(o.kind, Some(Kind::View | Kind::Trigger)) && o.deps.iter().any(|d| down.contains(d))) {
@@ -586,7 +606,7 @@ pub async fn read(db: &mut Db) -> Result<Schema, Error> {
                 break;
             }
         }
-        for (rank, id) in ordered.iter().enumerate().filter(|(_, id)| goes.contains_key(*id)) {
+        for (rank, id) in near.iter().map(|&rank| (rank, &ordered[rank])) {
             let o = &s.objects[id];
             let drop = if goes[id] { o.drop[0].clone() } else { String::new() };
             info.goes.push((id.clone(), reach(id), drop, o.create[0].clone(), rank));
@@ -653,11 +673,8 @@ impl SqliteAlterer {
             return made.contains(id);
         }
         let schemas = self.schemas.borrow();
-        let Some(both) = schemas.as_ref() else { return false };
-        let (Some(from), Some(to)) = (both.0.objects.get(by), both.1.objects.get(by)) else { return false };
-        let out: BTreeSet<String> = alter_table(from, to, &|name| self.decided.of(name), Some(both), None).unwrap_or_default().into_iter().collect();
-        let dropped = |o: &&Object| out.contains(&format!("drop table {}", quote(&Info::of(o).name)));
-        let made: BTreeSet<String> = both.0.objects.values().filter(|o| o.kind == Some(Kind::Table)).filter(dropped).map(|o| o.id.clone()).collect();
+        let Some((from, to)) = schemas.as_ref() else { return false };
+        let made = remade(from, to, by, &|name| self.decided.of(name));
         let answer = made.contains(id);
         self.remade.borrow_mut().insert(by.to_string(), made);
         answer
@@ -786,7 +803,7 @@ impl Alterer for SqliteAlterer {
         }
         let schemas = self.schemas.borrow();
         let Some((f, t)) = schemas.as_ref() else { return Vec::new() };
-        // Every table whose change makes it again, read off what that change writes.
+        // Every table whose change makes it again.
         let tables = f.objects.values().filter(|o| o.kind == Some(Kind::Table) && o.id != from.id && t.objects.contains_key(&o.id));
         let decided = |name: &str| self.decided.of(name);
         let tables: Vec<&Object> = tables.collect();
@@ -794,7 +811,7 @@ impl Alterer for SqliteAlterer {
         let mut out: Vec<String> = tables.iter().filter(|p| self.makes_again(&p.id, &from.id) && !follows(f, t, &p.id, &from.id, &decided)).map(|p| p.id.clone()).collect();
         out.extend(tables.iter().filter(|x| self.makes_again(&from.id, &x.id) && follows(f, t, &from.id, &x.id, &decided)).map(|x| x.id.clone()));
         if !defers(f, t, &from.id, &decided) {
-            for (m, target) in t.objects.iter().filter(|(m, _)| **m != from.id && self.makes_again(&from.id, m)) {
+            for (m, target) in t.objects.iter().filter(|(m, o)| o.kind == Some(Kind::Table) && **m != from.id && self.makes_again(&from.id, m)) {
                 let carried = defers(f, t, m, &decided);
                 let text = target.create.first().map_or("", String::as_str);
                 let wanted = |d: &str| d != from.id.as_str() && !self.makes_again(&from.id, d) && t.objects.get(d).is_some_and(|o| o.kind == Some(Kind::Table) && new_key(text, f, o));
@@ -1046,19 +1063,7 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
         return Some(Vec::new());
     }
 
-    // The tables made again with it: those that reference it back as the target has them, and those
-    // that reference any of these, at any depth, as they are on both sides.
-    let circling = schemas.map(|(f, t)| circle(f, t, &from.id)).unwrap_or_default();
-    let mut children: Vec<(&Object, &Object)> = Vec::new();
-    if let Some((f, t)) = schemas {
-        let members = circling.iter().filter(|m| **m != from.id).filter_map(|m| f.objects.get(m).zip(t.objects.get(m)));
-        let roots = std::iter::once(&from.id).chain(circling.iter().filter(|m| **m != from.id));
-        for (x, y) in roots.flat_map(|m| children_of(f, t, m)).chain(members) {
-            if x.id != from.id && !children.iter().any(|(c, _)| c.id == x.id) {
-                children.push((x, y));
-            }
-        }
-    }
+    let children = schemas.map(|(f, t)| family_of(f, t, &from.id)).unwrap_or_default();
     // What each has when this rebuild runs, where the plan's order is known: its own text, or,
     // where its change or an earlier rebuild took it to the target, the target's, under its new
     // names once the plan has renamed them.
@@ -1169,9 +1174,10 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
     // none holds.
     let ordered = |first: &str, texts: &[&str]| -> (Vec<usize>, bool) {
         let mut cycle = references(first).iter().any(|r| names.contains(r));
+        let referenced: Vec<BTreeSet<String>> = texts.iter().map(|text| references(text)).collect();
         let (mut order, mut left): (Vec<usize>, Vec<usize>) = (Vec::new(), (0..texts.len()).collect());
         while !left.is_empty() {
-            let ready = |k: usize| references(texts[k]).iter().all(|r| *r == names[k] || !names.contains(r) || order.iter().any(|&o| names[o] == *r));
+            let ready = |k: usize| referenced[k].iter().all(|r| *r == names[k] || !names.contains(r) || order.iter().any(|&o| names[o] == *r));
             let at = left.iter().position(|&k| ready(k)).unwrap_or_else(|| {
                 cycle = true;
                 0
@@ -1585,14 +1591,15 @@ fn reindexed(a: &Info, b: &Info, renamed: &BTreeMap<String, String>, old_parts: 
         false
     };
     let unchanged = |id: &str| from.objects.get(id).zip(to.objects.get(id)).is_some_and(|(f, t)| f.def == t.def);
+    // An index that can be filled has a statement that fills it beside the one that makes it.
     to.objects
         .values()
-        .filter(|o| unchanged(&o.id))
+        .filter(|o| o.create.len() > 1 && unchanged(&o.id))
         .filter_map(|o| {
             let info = Info::of(o);
             let (content, key, read) = info.content.as_ref()?;
             let stale = if *content == table { !kept(key) || !read.iter().all(|c| same(c)) } else { over_table(&format!("view {content}")) };
-            (stale && o.create.len() > 1).then(|| rebuild(&info.name))
+            stale.then(|| rebuild(&info.name))
         })
         .collect()
 }
@@ -1895,20 +1902,24 @@ fn qualifier(t: &Token) -> Option<String> {
     matches!(t.kind, TokenKind::Word | TokenKind::Quoted | TokenKind::Str).then(|| fold(&unquote(t)))
 }
 
+/// The tables of `from` that reference the table `id` itself, before the plan or after it.
+fn referencing<'a: 'b, 'b>(from: &'a Schema, to: &'b Schema, id: &'b str) -> impl Iterator<Item = &'a Object> + 'b {
+    from.objects.values().filter(|o| o.kind == Some(Kind::Table)).filter(move |o| o.deps.contains(id) || to.objects.get(&o.id).is_some_and(|t| t.deps.contains(id)))
+}
+
 /// The tables of `from` that reference the table `id`, at any depth, before the plan or after it,
 /// each with itself in `to`: one the plan drops is no part of a rebuild, since the plan drops it
 /// first. One that comes to reference it, or stops, is made again with it as it was, so that no
 /// row of a table the rebuild leaves references one it drops, and its own change follows.
 fn children_of<'a>(from: &'a Schema, to: &'a Schema, id: &str) -> Vec<(&'a Object, &'a Object)> {
-    let table = |o: &&Object| o.kind == Some(Kind::Table) && !Info::of(o).virtual_table && to.objects.contains_key(&o.id);
+    let table = |o: &&Object| !Info::of(o).virtual_table && to.objects.contains_key(&o.id);
     let mut family: Vec<(&Object, &Object)> = Vec::new();
     let mut seen: Vec<String> = vec![id.to_string()];
     let mut k = 0;
     while k < seen.len() {
         let parent = seen[k].clone();
         k += 1;
-        let references = |o: &&Object| o.deps.contains(&parent) || to.objects.get(&o.id).is_some_and(|t| t.deps.contains(&parent));
-        for o in from.objects.values().filter(table).filter(references) {
+        for o in referencing(from, to, &parent).filter(table) {
             if !seen.contains(&o.id) {
                 seen.push(o.id.clone());
                 family.push((o, &to.objects[&o.id]));
@@ -1918,17 +1929,41 @@ fn children_of<'a>(from: &'a Schema, to: &'a Schema, id: &str) -> Vec<(&'a Objec
     family
 }
 
+/// The tables made again with table `id` where its change is a rebuild: those that reference it back
+/// (`circle`), and those that reference any of these, at any depth, each as it is on both sides.
+fn family_of<'a>(from: &'a Schema, to: &'a Schema, id: &str) -> Vec<(&'a Object, &'a Object)> {
+    let circling = circle(from, to, id);
+    let others = || circling.iter().map(String::as_str).filter(|m| *m != id);
+    let members = others().filter_map(|m| from.objects.get(m).zip(to.objects.get(m)));
+    let mut family: Vec<(&Object, &Object)> = Vec::new();
+    for (x, y) in std::iter::once(id).chain(others()).flat_map(|m| children_of(from, to, m)).chain(members) {
+        if x.id != id && !family.iter().any(|(c, _)| c.id == x.id) {
+            family.push((x, y));
+        }
+    }
+    family
+}
+
+/// The tables the change of table `id` drops and makes again, itself among them, by their ids: none
+/// where it stays as it is, changes in place, or leaves its change to another's rebuild (`defers`).
+fn remade(from: &Schema, to: &Schema, id: &str, decided: Renamed) -> BTreeSet<String> {
+    let shape = from.objects.get(id).zip(to.objects.get(id)).zip(id.strip_prefix("table ")).and_then(|((a, b), name)| shape(a, b, decided(name)));
+    if !shape.is_some_and(|s| s.rebuild) || defers(from, to, id, decided) {
+        return BTreeSet::new();
+    }
+    std::iter::once(id.to_string()).chain(family_of(from, to, id).into_iter().map(|(x, _)| x.id.clone())).collect()
+}
+
 /// The tables that table `id` references and that reference it back, at any depth, before the plan
 /// or after it (as `children_of` reads a rebuild's family), `id` among them, in the order of their
 /// ids: tables on both sides, whose rebuilds would each make the others again, so one rebuild takes
 /// them to the target together.
 fn circle(from: &Schema, to: &Schema, id: &str) -> Vec<String> {
     let table = |x: &str| from.objects.get(x).zip(to.objects.get(x)).is_some_and(|(a, b)| b.kind == Some(Kind::Table) && !Info::of(a).virtual_table && !Info::of(b).virtual_table);
-    let references = |o: &str, d: &str| [from, to].iter().any(|s| s.objects.get(o).is_some_and(|o| o.deps.contains(d)));
     let reach = |up: bool| -> BTreeSet<String> {
         let (mut seen, mut queue) = (BTreeSet::from([id.to_string()]), vec![id.to_string()]);
         while let Some(x) = queue.pop() {
-            let next: Vec<String> = if up { [from, to].iter().flat_map(|s| s.objects.get(&x).into_iter().flat_map(|o| o.deps.iter().cloned())).collect() } else { from.objects.keys().filter(|o| references(o, &x)).cloned().collect() };
+            let next: Vec<String> = if up { [from, to].iter().flat_map(|s| s.objects.get(&x).into_iter().flat_map(|o| o.deps.iter().cloned())).collect() } else { referencing(from, to, &x).map(|o| o.id.clone()).collect() };
             for n in next.into_iter().filter(|n| table(n)) {
                 if seen.insert(n.clone()) {
                     queue.push(n);
