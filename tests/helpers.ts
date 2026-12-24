@@ -190,7 +190,7 @@ export async function postgresDatabase(prefix: string, setup?: string) {
  * Each message of a stream of Postgres's protocol, by its type, with its bytes, as its bytes arrive in pieces of
  * any size. A client's stream opens with its startup message, which has no type: `each` gets 0 for it.
  */
-function postgresMessages(client: boolean, each: (type: number, message: Buffer) => void): (bytes: Buffer) => void {
+export function postgresMessages(client: boolean, each: (type: number, message: Buffer) => void): (bytes: Buffer) => void {
   let buffered = Buffer.alloc(0);
   let startup = client;
   return (bytes) => {
