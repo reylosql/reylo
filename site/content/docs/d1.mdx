@@ -156,23 +156,6 @@ Then apply them:
 wrangler d1 migrations apply DB --remote
 ```
 
-D1 keeps foreign keys enabled during migrations.
-
-<Callout type="warning" title="Migrations can delete rows in other tables">
-
-In Reylo 0.13 and earlier, a migration that removes a table can also delete rows from tables that reference it with `on delete cascade`. Nothing warns about it.
-
-Make the change in two migrations:
-
-1. Remove the columns that reference the table.
-2. Remove the table, and make any other changes.
-
-On 0.8 or 0.9, upgrade first. Two migrations aren't enough there.
-
-A migration that only changes a table can delete rows too. If the table references itself with `on delete cascade`, rebuilding it runs its delete triggers. Add `drop trigger <name>;` for each one at the top of the migration, which already creates them again at the end.
-
-</Callout>
-
 On a D1 database that already has tables, the `init.sql` that `reylo migrate init` writes describes what D1 has. Record it as applied, so that Wrangler doesn't run it:
 
 ```sh

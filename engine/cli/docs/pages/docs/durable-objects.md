@@ -151,17 +151,6 @@ How the migrations reach the object:
 
 Durable Objects keep foreign keys enabled during migrations. When `reylo migrate new` rebuilds a table, it rebuilds the tables that reference it too. A hand-written table rebuild that drops a referenced table fails and rolls back, or cascades deletes and nulls under `on delete cascade` / `on delete set null`.
 
-> **Migrations can delete rows in other tables.** In Reylo 0.13 and earlier, a migration that removes a table can also delete rows from tables that reference it with `on delete cascade`. Nothing warns about it.
-> 
-> Make the change in two migrations:
-> 
-> 1. Remove the columns that reference the table.
-> 2. Remove the table, and make any other changes.
-> 
-> On 0.8 or 0.9, upgrade first. Two migrations aren't enough there.
-> 
-> A migration that only changes a table can delete rows too. If the table references itself with `on delete cascade`, rebuilding it runs its delete triggers. Add `drop trigger <name>;` for each one at the top of the migration, which already creates them again at the end.
-
 ## Tests
 
 Run the tests inside workerd with Cloudflare's Vitest plugin, and Reylo's beside it:
