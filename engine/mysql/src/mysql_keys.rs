@@ -747,38 +747,41 @@ impl<'a> From<'a> {
         }
     }
 
-    /// The item and the column that the select list passes through at place `at`, where it does and
-    /// the columns of each star before it are known.
-    fn output_at(&self, s: &Select, mut at: usize) -> Option<(usize, String)> {
+    /// The item and the column that the select list passes through at place `at` of its `width`
+    /// columns, where it does. Each star's columns are counted, so none where they are unknown, or
+    /// come to another width than what reads the list says it has.
+    fn output_at(&self, s: &Select, at: usize, width: usize) -> Option<(usize, String)> {
+        enum Entry<'e> {
+            Written(&'e Expr),
+            Starred(usize, String),
+        }
+        let mut list = Vec::new();
+        let star = |i: usize| Some(self.star(i)?.into_iter().map(move |column| Entry::Starred(i, column)));
         for item in &s.projection {
-            let stars = match item {
-                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } if at == 0 => {
-                    return match self.place_expr(e)? {
-                        Placed::Item(i, column) => Some((i, column)),
-                        _ => None,
+            match item {
+                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => list.push(Entry::Written(e)),
+                SelectItem::Wildcard(_) if !self.merged => {
+                    for i in 0..self.items.len() {
+                        list.extend(star(i)?);
                     }
                 }
-                SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. } => {
-                    at -= 1;
-                    continue;
-                }
-                SelectItem::Wildcard(_) if !self.merged => 0..self.items.len(),
                 SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => {
                     let [ObjectNamePart::Identifier(q)] = name.0.as_slice() else { return None };
-                    let i = self.named(&q.value)?;
-                    i..i + 1
+                    list.extend(star(self.named(&q.value)?)?);
                 }
                 _ => return None,
-            };
-            for i in stars {
-                let mut columns = self.star(i)?;
-                if at < columns.len() {
-                    return Some((i, columns.swap_remove(at)));
-                }
-                at -= columns.len();
             }
         }
-        None
+        if list.len() != width {
+            return None;
+        }
+        match list.into_iter().nth(at)? {
+            Entry::Starred(i, column) => Some((i, column)),
+            Entry::Written(e) => match self.place_expr(e)? {
+                Placed::Item(i, column) => Some((i, column)),
+                _ => None,
+            },
+        }
     }
 
     /// The output name of column `column` of item `i`, where the select list keeps it unchanged. A
@@ -1082,12 +1085,12 @@ fn output_names(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys) -> Option
 }
 
 /// An output column of a query, as what reads it points at it: by its name, which a derived table's
-/// own columns never share, or by its place, as a column list and a set operation's sides pair
-/// theirs, whose names may repeat.
+/// own columns never share, or by its place among how many there are, as a column list and a set
+/// operation's sides pair theirs, whose names may repeat.
 #[derive(Clone, Copy)]
 enum Output<'n> {
     Named(&'n str),
-    At(usize),
+    At(usize, usize),
 }
 
 impl<'n> Output<'n> {
@@ -1095,7 +1098,7 @@ impl<'n> Output<'n> {
     fn read(name: &'n str, columns: &[String]) -> Option<Output<'n>> {
         match columns {
             [] => Some(Output::Named(name)),
-            _ => columns.iter().position(|c| c == name).map(Output::At),
+            _ => columns.iter().position(|c| c == name).map(|at| Output::At(at, columns.len())),
         }
     }
 }
@@ -1105,10 +1108,11 @@ impl<'n> Output<'n> {
 fn output_held(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys, output: Output) -> Held {
     let ctes = ctes_of(q, outer);
     let Some(s) = plain(q) else {
-        let mut columns = body_columns(&q.body, &ctes, enclosed, keys, Reading::All).unwrap_or_default().into_iter();
+        let columns = body_columns(&q.body, &ctes, enclosed, keys, Reading::All).unwrap_or_default();
         let column = match output {
-            Output::Named(name) => columns.find(|(n, _)| n == name),
-            Output::At(at) => columns.nth(at),
+            Output::Named(name) => columns.into_iter().find(|(n, _)| n == name),
+            Output::At(at, width) if columns.len() == width => columns.into_iter().nth(at),
+            Output::At(..) => None,
         };
         return column.map(|(_, held)| held).unwrap_or_default();
     };
@@ -1118,7 +1122,7 @@ fn output_held(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys, output: Ou
     }
     let name = match output {
         Output::Named(name) => name,
-        Output::At(at) => return from.output_at(s, at).map(|(i, column)| from.held(i, &column)).unwrap_or_default(),
+        Output::At(at, width) => return from.output_at(s, at, width).map(|(i, column)| from.held(i, &column)).unwrap_or_default(),
     };
     s.projection
         .iter()
@@ -1159,12 +1163,15 @@ fn body_origins<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &
         SetExpr::Select(s) => select_origins(s, ctes, enclosed, keys, output, sole),
         SetExpr::Query(q) => body_origins(&q.body, &ctes_of(q, ctes), enclosed, keys, output, sole),
         SetExpr::SetOperation { left, right, .. } => {
-            let at = match output {
-                Output::Named(name) => body_columns(left, ctes, enclosed, keys, Reading::Names)?.iter().position(|(n, _)| n == name)?,
-                Output::At(at) => at,
+            let place = match output {
+                Output::Named(name) => {
+                    let names = body_columns(left, ctes, enclosed, keys, Reading::Names)?;
+                    Output::At(names.iter().position(|(n, _)| n == name)?, names.len())
+                }
+                place => place,
             };
-            let mut out = body_origins(left, ctes, enclosed, keys, Output::At(at), sole)?;
-            out.extend(body_origins(right, ctes, enclosed, keys, Output::At(at), sole)?);
+            let mut out = body_origins(left, ctes, enclosed, keys, place, sole)?;
+            out.extend(body_origins(right, ctes, enclosed, keys, place, sole)?);
             Some(out)
         }
         _ => None,
@@ -1188,8 +1195,8 @@ fn select_origins<'a>(s: &'a Select, ctes: &[Cte<'a>], enclosed: bool, keys: &'a
     };
     let name = match output {
         Output::Named(name) => name,
-        Output::At(at) => {
-            let (i, column) = from.output_at(s, at)?;
+        Output::At(at, width) => {
+            let (i, column) = from.output_at(s, at, width)?;
             return through(i, &column);
         }
     };

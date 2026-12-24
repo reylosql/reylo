@@ -4945,6 +4945,28 @@ mod tests {
     }
 
     #[test]
+    fn a_column_list_names_columns_by_place_where_every_one_is_known() {
+        // `known` of each table's columns, as from a catalog answer that is cut short.
+        let rows = |sql: &str, known: usize| {
+            let mut k = keys_of([("src", "PRIMARY", "id", "int"), ("large", "v", "v", "bigint")].into_iter().map(|(t, i, c, ty)| vec![json!(t), json!(i), json!(c), json!(ty)]).collect());
+            for (table, columns) in [("src", &[("id", "int"), ("x", "int"), ("approx", "double")][..]), ("large", &[("id", "int"), ("v", "bigint")][..])] {
+                k.columns.insert(table.into(), columns.iter().take(known).map(|(c, ty)| (c.to_string(), class_of(ty))).collect());
+            }
+            let mut v = parse(&SessionDialect::default(), sql).unwrap();
+            let Statement::Query(q) = v.pop().unwrap() else { panic!("not a query") };
+            cardinality(&q, &k).0.as_str()
+        };
+        for (list, known, last) in [("i.*, i.id as again", 3, "at_most_one"), ("i.*, i.id as again", 2, "many"), ("i.id, i.x, i.approx, i.id", 3, "at_most_one"), ("i.id, i.x, i.approx, i.id", 2, "at_most_one")] {
+            for (column, expected) in [("rough", "many"), ("last", last)] {
+                let (source, join) = (format!("select {list} from src i where i.id = 1"), format!("join large l on l.v = d.{column}"));
+                for sql in [format!("select l.id from ({source}) as d(a, b, rough, last) {join}"), format!("with d(a, b, rough, last) as ({source}) select l.id from d {join}")] {
+                    assert_eq!(rows(&sql, known), expected, "{sql}, {known} columns known");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_query_nested_in_another_is_proved_once_at_each_level() {
         // Each level reads the one below it as a FROM item, and asks about it from several places:
         // its keys and then its rows, again for each item a closure starts from, and again for

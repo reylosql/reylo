@@ -1602,8 +1602,8 @@ mod tests {
             assert_eq!(param_ids(&format!("select d.y from (select id as x, writer as y from posts union all select {arm} {both}) d where d.x = :x and d.y = :y")), two, "{arm}");
             assert_eq!(param_ids(&format!("select d.y from (select writer as x, id as y from posts union all select {arm} {both}) d where d.x = :x and d.y = :y")), [p("x", &None), p("y", &None)], "{arm}");
         }
-        // A star over a table hides how many columns come before a place, and a recursive query's own is unread.
-        assert_eq!(param_ids(&format!("select d.y from (select p.id, a.id, p.* {both}) as d(x, y, i, w, n) where d.y = :y and d.w = :w")), [p("y", &author), p("w", &None)]);
+        // A table's star is not counted here, so no place beside it is told, and a recursive query's own is unread.
+        assert_eq!(param_ids(&format!("select d.y from (select p.*, a.id {both}) as d(i, w, n, y) where d.y = :y and d.w = :w")), [p("y", &None), p("w", &None)]);
         assert_eq!(param_ids("with recursive d(x) as (select id from posts union all select d.x from d) select x from d where d.x = :x"), [p("x", &None)]);
         // One name used twice for one key takes it; for two keys, or once elsewhere, it is plain.
         assert_eq!(param_ids("select id from posts where id = :p or id = :p"), [p("p", &post)]);
