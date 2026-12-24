@@ -4610,14 +4610,18 @@ impl Analyzer<'_> {
     }
 
     /// Whether the WHERE of a SELECT holds an expression to one value, whichever rows it keeps: the
-    /// expression reads pinned columns alone ([`Self::pinned`]). An aggregate's or a window's value is
-    /// its rows', and an aggregate with no GROUP BY is a row of NULLs where none match.
+    /// expression reads pinned columns alone ([`Self::pinned`]), each of a row a key finds, or one
+    /// whose equal values are the same value, as `'a'` and `'A'` under NOCASE and `1` and `1.0` in a
+    /// column of no type are not. An aggregate's or a window's value is its rows', and an aggregate
+    /// with no GROUP BY is a row of NULLs where none match.
     fn held(&self, sel: &Sel, e: &Node) -> bool {
         if sel.prior.is_some() || sel.aggregate && sel.group_by.is_empty() {
             return false;
         }
         let constant = self.determined(sel, true);
-        !node_calls(e, &|x| x.op == "function" && (x.agg || x.window || x.over) || x.op == "column" && sel.from.iter().any(|f| f.cursor == x.cursor) && !self.pinned(sel, x, &constant))
+        let exact = |x: &Node| x.coll.as_deref().is_none_or(|c| c.eq_ignore_ascii_case("BINARY")) && matches!(x.affinity.as_deref(), Some("integer" | "real" | "numeric" | "text"));
+        let one = |x: &Node, i: usize| (constant[i] || exact(x)) && self.pinned(sel, x, &constant);
+        !node_calls(e, &|x| x.op == "function" && (x.agg || x.window || x.over) || x.op == "column" && sel.from.iter().position(|f| f.cursor == x.cursor).is_some_and(|i| !one(x, i)))
     }
 
     /// The DML form: the target table's columns have no stable cursor, so they match by name.
@@ -7100,6 +7104,7 @@ mod tests {
             "create table bytes (id blob primary key not null) without rowid",
             "create table words (id text primary key not null) without rowid",
             "create virtual table docs using fts5(body)",
+            "create table codes (id integer primary key, exact text, folded text collate nocase, loose, sent text)",
         ]
         .map(String::from);
         let on = |sql: &str, extras: &Extras| {
@@ -7126,6 +7131,13 @@ mod tests {
             assert_eq!(count(sql), "at_most_one", "{sql}");
         }
         assert_eq!(count("select id from words where id = date('now')"), "many");
+        // A WHERE holds a grouped column to one value as the clock moves the rows it groups, but not
+        // where two values are equal: 'a' and 'A' under NOCASE, or 1 and 1.0 in a column of no type.
+        for (column, cardinality) in [("exact", "at_most_one"), ("folded", "many"), ("loose", "many")] {
+            assert_eq!(count(&format!("select w.id from words w join (select {column} as c, count(*) as n from codes where {column} = 'a' and sent > datetime('now') group by {column}) x on w.id = x.c")), cardinality, "{column}");
+        }
+        // One of the row a key finds is the row's, whatever its collation.
+        assert_eq!(count("select w.id from words w join (select folded from codes where id = :id and sent > datetime('now') limit 1) x on w.id = x.folded"), "at_most_one");
         // An extension's flags say it of the extension's: libSQL's REGEXP and sqlean's UUIDs. A MATCH
         // is its index's scan, which finds the same rows each time.
         assert_eq!(count("select id from settings where id = regexp('^4', :value)"), "at_most_one");
