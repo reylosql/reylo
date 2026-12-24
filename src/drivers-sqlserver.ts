@@ -6,6 +6,8 @@
 // - a text or binary value longer than the deduced length is declared at its own, so that the
 //   server meets it as SQL Server would (a comparison matches nothing, a write fails with error
 //   2628) rather than the protocol, unless that could change a result's type;
+// - text with a character the database's code page lacks is refused for a `varchar`, since tedious would
+//   write a `?` in its place;
 // - a decimal is written exactly or refused: a tedious before `options.decimalAsString` writes one
 //   through a JavaScript number;
 // - a date or a time goes as a Date of its fields in UTC, the digits past the millisecond in
@@ -45,6 +47,10 @@ async function ask(request: AnyClient, text: string): Promise<any> {
   }
 }
 
+const ASCII = /^[\x00-\x7f]*$/;
+/** The types whose text is written in the database's code page. */
+const PAGED = /^(?:(?:var)?char|text)$/;
+
 /** A string's length in UTF-8, which no code page's encoding of it exceeds. */
 function utf8Length(s: string): number {
   let bytes = 0;
@@ -54,7 +60,7 @@ function utf8Length(s: string): number {
 
 /** Whether each character of `text` is the one its own low byte is on the code page, as ASCII's are on every one. A page the engine or the decoder can't name, or that takes more bytes, is held to keep no other: on Shift JIS that also refuses the control character U+0080, which it would. */
 function lowBytesKeep(text: string, page: string | 2 | undefined): boolean {
-  if (/^[\x00-\x7f]*$/.test(text)) return true;
+  if (ASCII.test(text)) return true;
   try {
     const decoder = new (globalThis as any).TextDecoder(page);
     return [...text].every((c) => decoder.decode(Uint8Array.of(c.charCodeAt(0))) === c);
@@ -81,6 +87,17 @@ async function onMssql(types: Types, lowBytes: boolean, c: AnyClient, request: A
     if (signal?.aborted) throw signal.reason;
     return v;
   };
+  for (const [i, v] of values.entries()) {
+    // `mssql` binds an object as what its valueOf() gives.
+    const type = declare[i]?.[0], text = (v as object | null | undefined)?.valueOf();
+    if (!type || !PAGED.test(type) || typeof text !== "string" || ASCII.test(text)) continue;
+    const held = going(await charactersOf(c));
+    for (const ch of text) {
+      // A database in UTF-8 holds every character, which half of a surrogate pair is not.
+      if (ch < "\x80" || (held ? held.has(ch) : !/^[\ud800-\udfff]$/.test(ch))) continue;
+      refuseAt(q, i, `text for a SQL Server ${type} with the character ${ch} (U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}), which the database's code page doesn't have, so mssql would send a ? in its place: keep such text in an nvarchar column.`);
+    }
+  }
   // On a code page the engine can't name (CP932), a text may fit though its UTF-8 would not: the server measures those together.
   const measured: number[] = [];
   const unsure = values.flatMap((v, i) => {
@@ -98,7 +115,7 @@ async function onMssql(types: Types, lowBytes: boolean, c: AnyClient, request: A
   for (const [i, v] of values.entries()) {
     const d = declare[i];
     if (d && DECIMAL.test(d[0]) && typeof v === "string" && !floatKeeps(v, d) && !going(await writesDecimals(c))) refuseAt(q, i, `a SQL Server ${d[0]}, which tedious would write as ${parseFloat(v)}: Reylo binds its exact text, which tedious writes with the pool's options.decimalAsString set to true.`);
-    if (lowBytes && d && /^(?:(?:var)?char|text)$/.test(d[0]) && typeof v === "string" && !lowBytesKeep(v, d[4])) refuseAt(q, i, `text for a SQL Server ${d[0]} with a character that mssql before version 8 writes as another: upgrade it, to 11 or later.`);
+    if (lowBytes && d && PAGED.test(d[0]) && typeof v === "string" && !lowBytesKeep(v, d[4])) refuseAt(q, i, `text for a SQL Server ${d[0]} with a character that mssql before version 8 writes as another: upgrade it, to 11 or later.`);
     inputs.push(d ? [typed(types, d, v, (why) => refuseAt(q, i, why), measured[i]), bindable(d[0], v, (why) => refuseAt(q, i, why))] : [bindable("", v)]);
   }
   inputs.forEach((input, i) => request.input(`p_${i + 1}`, ...input));
@@ -197,22 +214,31 @@ function floatKeeps(text: string, [type, , declared = 0]: Declared): boolean {
   return Number.isInteger(written) && BigInt(written) === (sign === "-" ? -kept : kept);
 }
 
-const exact = /* @__PURE__ */ new WeakMap<object, Promise<boolean>>();
-/** Whether the tedious of the pool `c` runs on reads a decimal as its text, which the version that writes one exactly also adds: asked once a pool. */
-function writesDecimals(c: AnyClient): Promise<boolean> {
+/** What `of` answers for the pool `c` runs on, asked once a pool, and again after it fails. */
+function oncePerPool<T>(known: WeakMap<object, Promise<T>>, c: AnyClient, of: () => Promise<T>): Promise<T> {
   let pool = c;
   while (pool.parent) pool = pool.parent;
-  let known = exact.get(pool);
-  if (!known) {
-    known = (async () => {
-      try {
-        return typeof (await ask(c.request(), "select cast(1.5 as decimal(2, 1)) as d"))?.recordset?.[0]?.[0] === "string";
-      } catch {
-        exact.delete(pool);
-        return false;
-      }
-    })();
-    exact.set(pool, known);
+  let answer = known.get(pool);
+  if (!answer) {
+    answer = of();
+    known.set(pool, answer);
+    answer.catch(() => known.delete(pool));
   }
-  return known;
+  return answer;
 }
+
+const exact = /* @__PURE__ */ new WeakMap<object, Promise<boolean>>();
+/** Whether the tedious of the pool `c` runs on reads a decimal as its text, which the version that writes one exactly also adds. */
+const writesDecimals = (c: AnyClient): Promise<boolean> =>
+  oncePerPool(exact, c, async () => typeof (await ask(c.request(), "select cast(1.5 as decimal(2, 1)) as d"))?.recordset?.[0]?.[0] === "string").catch(() => false);
+
+// Each character the database's own conversion gives back, but for the control and private ones tedious has no byte for.
+const HELD = `with d as (select v from (values (0), (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12), (13), (14), (15)) d (v)), n as (select a.v * 4096 + b.v * 256 + c.v * 16 + d.v as n from d a, d b, d c, d d)
+select case when collationproperty(convert(nvarchar(128), databasepropertyex(db_name(), 'Collation')), 'CodePage') <> 65001 then (select string_agg(convert(nvarchar(max), nchar(n)), N'') from n where n >= 160 and n not between 55296 and 63743 and convert(varbinary(4), convert(nvarchar(4), convert(varchar(4), nchar(n) collate database_default))) = convert(varbinary(2), nchar(n))) end as held`;
+const characters = /* @__PURE__ */ new WeakMap<object, Promise<ReadonlySet<string> | undefined>>();
+/** The characters past ASCII that the code page of the database `c` runs on holds, or undefined for UTF-8, which holds them all. */
+const charactersOf = (c: AnyClient): Promise<ReadonlySet<string> | undefined> =>
+  oncePerPool(characters, c, async () => {
+    const held = (await ask(c.request(), HELD)).recordset?.[0]?.[0];
+    return typeof held === "string" ? new Set(held) : undefined;
+  });

@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createSocket } from "node:dgram";
 import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -847,6 +848,60 @@ test("SQL Server: a driver that writes a varchar as each character's low byte is
     assert.deepEqual(await run(false, text("varchar", encoding), value), [value]);
   }
   for (const [type, value] of [[text("varchar", "windows-1252"), "\u00e9\u00e0"], [text("varchar", "windows-1250"), "caf\u00e9"], [text("varchar", "windows-1257"), "caf\u00e9"], [text("text", "windows-1254"), "caf\u00e9"], [text("varchar", "IBM850"), "cafe"], [text("varchar", "utf-8"), "cafe"], [text("nvarchar"), "\u3042"]] as const) assert.deepEqual(await run(true, type, value), [value]);
+});
+
+test("SQL Server: text a varchar can't hold is refused before the statement is sent, by what the database says it holds, asked once a pool", async () => {
+  const { mssql } = await import("../src/drivers-sqlserver.ts");
+  const { MODULE } = await import("../src/query-internals.ts");
+  const types = { VarChar: (n: number) => ["varchar", n], NVarChar: (n: number) => ["nvarchar", n], Text: () => ["text"] } as never;
+  const run = async (label: string, held: string | null, ...values: unknown[]) => {
+    const asked: string[] = [], sent: unknown[] = [];
+    const pool = { connect() {}, request: () => ({ input: (_: string, ...rest: unknown[]) => void sent.push(rest.at(-1)), query: async (text: string) => (asked.push(text.includes("CodePage") ? "page" : "statement"), { recordset: text.includes("CodePage") ? [[held]] : [], recordsets: [], columns: [] }) }) };
+    const q = defineQuery({ dialect: "sqlserver", sql: "insert into t values (@x)", params: ["x"], inputs: { x: { type: { kind: "string", label, size: { max: 20 }, encoding: "windows-1252" }, nullable: false } }, columns: [] } as never);
+    const outcomes: string[] = [];
+    for (const value of values) outcomes.push(await mssql(types, false).run!(pool as never, (q as any)[MODULE], { text: "insert into t values (@p_1)", values: [value], marks: undefined }).then(() => "sent", (e: Error) => e.message));
+    return { asked, sent, outcomes };
+  };
+  const refusal = (label: string, character: string) => `Parameter "x" is text for a SQL Server ${label} with the character ${character}, which the database's code page doesn't have, so mssql would send a ? in its place: keep such text in an nvarchar column.`;
+  // ASCII is on every page, so nothing is asked.
+  assert.deepEqual(await run("varchar", "é", "ada", "Why?"), { asked: ["statement", "statement"], sent: ["ada", "Why?"], outcomes: ["sent", "sent"] });
+  for (const label of ["char", "varchar", "text"]) {
+    assert.deepEqual(await run(label, "é", "é", "日", "e\u0301", "é😀", "é"), { asked: ["page", "statement", "statement"], sent: ["é", "é"], outcomes: ["sent", refusal(label, "日 (U+65E5)"), refusal(label, "\u0301 (U+0301)"), refusal(label, "😀 (U+1F600)"), "sent"] });
+  }
+  // An object goes as its text, and a database in UTF-8 lacks only half of a pair.
+  assert.deepEqual((await run("varchar", "é", new String("日"))).outcomes, [refusal("varchar", "日 (U+65E5)")]);
+  assert.deepEqual((await run("varchar", null, "日😀", "a\ud83d")).outcomes, ["sent", refusal("varchar", "\ud83d (U+D83D)")]);
+  assert.deepEqual((await run("nvarchar", "é", "日")).asked, ["statement"]);
+});
+
+test("SQL Server: a varchar parameter takes every character mssql writes in the database's code page, and refuses others", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  // tedious's own encoder: a character its page holds reads back as itself.
+  const iconv = createRequire(createRequire(realpathSync(join(DRIVERS, "mssql", "package.json"))).resolve("tedious"))("iconv-lite") as { encode(text: string, page: string): Uint8Array; decode(bytes: Uint8Array, page: string): string };
+  const schema = "create table cities (id int not null primary key, name varchar(40) null, anywhere varchar(40) collate Latin1_General_100_CI_AS_SC_UTF8 null);";
+  for (const [collation, page, lacks] of [["SQL_Latin1_General_CP1_CI_AS", "CP1252", "日本"], ["SQL_Latin1_General_CP850_CI_AS", "CP850", "日本"], ["Japanese_CI_AS", "CP932", "😀"], ["Chinese_Taiwan_Stroke_CI_AS", "CP950", "é"]] as const) {
+    const db = await sqlserverDatabase("reylo_sqlserver_page", schema, {}, collation);
+    try {
+      const root = project(db.url);
+      const echo = await built(root, "echo", "select cast(@text as varchar(max)) as text");
+      let held = "";
+      for (let c = 0xa0; c < 0x10000; c++) {
+        const text = String.fromCharCode(c);
+        if ((c < 0xd800 || c >= 0xf900) && c !== 0xfffd && iconv.decode(iconv.encode(text, page), page) === text) held += text;
+      }
+      assert.ok(held.length > 90, `${collation} holds ${held.length} characters`);
+      assert.deepEqual(await on(db.pool).run(echo, { text: held }), { text: held });
+      const refused = new RegExp(`with the character ${lacks === "日本" ? "日" : lacks} `);
+      await assert.rejects(async () => on(db.pool).run(echo, { text: lacks }), refused);
+      const add = await built(root, "add", "insert into cities (id, name) values (@id, @name)");
+      await assert.rejects(async () => on(db.pool).run(add, { id: 1, name: lacks }), refused);
+      assert.equal((await db.pool.request().query("select count(*) as n from cities")).recordset[0].n, 0);
+      // Cast to an nvarchar, a write sends the text whole to a column that holds it.
+      await on(db.pool).run(await built(root, "whole", "insert into cities (id, anywhere) values (@id, cast(@name as nvarchar(40)))"), { id: 1, name: lacks });
+      assert.equal((await db.pool.request().query("select anywhere from cities")).recordset[0].anywhere, lacks);
+    } finally {
+      await db.drop();
+    }
+  }
 });
 
 test("SQL Server: a column added in the place of one a migration removed, under select *, is not read as that one, whatever either is named", { skip: sqlserverLive, timeout: 120_000 }, async () => {
