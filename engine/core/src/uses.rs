@@ -419,10 +419,12 @@ fn within(a: &Type, b: &Type) -> bool {
 }
 
 /// Whether two types are what SQLite stores in columns of one affinity, whatever each is declared: a
-/// DATE and a DATETIME both hold any value a NUMERIC column does. Elsewhere a name decides what a
+/// DATE and a DATETIME both hold any value a NUMERIC column does, and one declared as the other is
+/// holds one of its kinds of value where a CHECK keeps it to that. Elsewhere a name decides what a
 /// value becomes, as Postgres's `cidr` drops the host bits an `inet` keeps.
 fn one_storage(a: &Type, b: &Type, dialect: Dialect) -> bool {
-    dialect == Dialect::Sqlite && matches!(a.kind, Kind::Union(_)) && a.kind == b.kind
+    let named = || a.label.as_deref().zip(b.label.as_deref()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    dialect == Dialect::Sqlite && matches!(&b.kind, Kind::Union(any) if a.kind == b.kind || named() && any.members.iter().any(|m| m.kind == a.kind))
 }
 
 /// Whether every value of the text `a` is one of the text `b`'s.

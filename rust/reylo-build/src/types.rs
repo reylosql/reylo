@@ -830,12 +830,16 @@ impl Types {
     /// affinity stores, a union the engine names by the declared type; the Rust type is the one
     /// that declaration means, and a value of another storage class is refused when read.
     fn sqlite(&mut self, t: &Type, label: &str, at: Use) -> syn::Result<(TokenStream2, Leaf)> {
+        if let Some(uuid) = self.sqlite_uuid(t, at) {
+            return Ok(uuid);
+        }
         Ok(match &t.kind {
             Kind::Boolean(_) => (quote!(bool), Leaf::Plain),
             // Every SQLite integer is 64 bits wide.
             Kind::Integer(_) => (quote!(i64), Leaf::Plain),
             Kind::Float(_) => (quote!(f64), Leaf::Plain),
-            Kind::String(_) => (quote!(::std::string::String), Leaf::Plain),
+            // One declared a date, which a CHECK keeps to text, is a date still.
+            Kind::String(_) => t.label.as_deref().filter(|_| at == Use::Column).and_then(|declared| self.sqlite_date(label, declared)).unwrap_or((quote!(::std::string::String), Leaf::Plain)),
             Kind::Enum(e) | Kind::Literal(e) => self.sqlite(&e.ty, label, at)?,
             Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
             Kind::Json(j) => self.json_column(j, label)?,
@@ -859,6 +863,19 @@ impl Types {
             Kind::Unknown => return Err(self.any_value(label)),
             _ => return Err(self.unsupported(label, t, "")),
         })
+    }
+
+    /// The type of a SQLite column declared `UUID`, where reylo's uuid feature is on, which stores its 16
+    /// bytes or its text: a result is read through `reylo::Exact`, which takes either. A value in the
+    /// other form equals none, so a parameter is a UUID only where a CHECK keeps the column to its bytes.
+    fn sqlite_uuid(&self, t: &Type, at: Use) -> Option<(TokenStream2, Leaf)> {
+        let declared = t.label.as_deref().is_some_and(|n| reylo_engine_core::structured::sqlite_name(n) == "uuid");
+        let leaf = match (&t.kind, at) {
+            (Kind::Union(_) | Kind::Bytes(_) | Kind::String(_), Use::Column) => Leaf::Exact,
+            (Kind::Bytes(_), Use::Param) => Leaf::Plain,
+            _ => return None,
+        };
+        (declared && self.options.uuid).then(|| (quote!(::reylo::sqlx::types::Uuid), leaf))
     }
 
     /// The type of a SQLite column declared a date or a time, as Postgres's of that name is, where a
@@ -1867,6 +1884,8 @@ impl Types {
             Use::StructField => format!("; an insert selects such rows, as `insert into t ({written}) select {written} from :rows::rows({written} …)`"),
             // Reached for a date column only where no feature reads it ([`Types::sqlite_date`]).
             Use::Column if sqlite_date_types(declared).is_some() => "; reylo's jiff, chrono or time feature reads its text with no cast".to_string(),
+            Use::Column if name == "UUID" => "; reylo's uuid feature reads either with no cast".to_string(),
+            Use::Param if name == "UUID" => "; a `check (typeof(…) = 'blob')` on the column types it with no cast".to_string(),
             _ => String::new(),
         };
         syn::Error::new(self.span, format!("{written} is declared {declared}, which can hold an integer, a real, text or bytes: {how}, as {}{also}", casts.join(", or ")))
@@ -2631,7 +2650,7 @@ mod tests {
         for (names, casts) in [
             (&["DATE", "datetime", "timestamptz", "TIME"][..], "as `cast(c as text)`, or `cast(c as integer)` for Unix time; reylo's jiff, chrono or time feature reads its text with no cast"),
             (&["timetz", "DATETIMEOFFSET"], "as `cast(c as text)`, or `cast(c as integer)` for Unix time"),
-            (&["uuid", "UUID"], "as `cast(c as text)`, or `cast(c as blob)` for its 16 bytes"),
+            (&["uuid", "UUID"], "as `cast(c as text)`, or `cast(c as blob)` for its 16 bytes; reylo's uuid feature reads either with no cast"),
             (&["json", "STRING", "enum('a', 'b')", "currency"], "as `cast(c as text)`, or `cast(c as real)` for a number"),
             (&["VARBINARY(16)", "bytea"], "as `cast(c as blob)`"),
             (&["DECIMAL(10, 2)", "number", "smallmoney"], "as `cast(c as real)`, or `cast(c as integer)` for whole numbers"),
@@ -2689,6 +2708,25 @@ mod tests {
             assert!(on.column(&declared(name), false, "c").is_err(), "{name}");
         }
         assert_eq!(on.column(&declared("DATE TEXT"), false, "c").unwrap().ty().to_string().replace(' ', ""), "::std::string::String");
+    }
+
+    #[test]
+    fn a_sqlite_column_declared_a_uuid_is_one_and_a_parameter_is_where_a_check_keeps_its_bytes() {
+        let any = |name: &str| Type::union(vec![Type::integer(64), Type::double(), Type::string(), Type::bytes()]).named(name);
+        let types = |uuid: bool| Types::new(Dialect::Sqlite, Options { uuid, ..Default::default() }, BTreeMap::new(), Span::call_site(), false);
+        let plain = |t: TokenStream2| t.to_string().replace(' ', "");
+        let read = |t: &Type| types(true).column(t, false, "id").map(|s| (plain(s.ty()), plain(s.decode_ty()))).map_err(|e| e.to_string());
+        let uuid = "::reylo::sqlx::types::Uuid".to_string();
+        for t in [any("uuid"), any("UUID"), Type::bytes().named("uuid"), Type::string().named("uuid")] {
+            assert_eq!(read(&t), Ok((uuid.clone(), format!("::reylo::Exact<{uuid}>"))));
+        }
+        let bound = |t: &Type| types(true).param(t, false, "id").map(|(s, _)| plain(s.ty())).map_err(|e| e.to_string());
+        assert_eq!(bound(&Type::bytes().named("uuid")), Ok(uuid));
+        assert_eq!(bound(&Type::string().named("uuid")), Ok("&'astr".into()));
+        assert!(bound(&any("uuid")).unwrap_err().contains("`cast(:id as text)`, or `cast(:id as blob)` for its 16 bytes"));
+        // Another name keeps its own type, and with no feature a UUID's asks for the cast.
+        assert!(read(&any("GUID")).is_err() && types(false).column(&any("uuid"), false, "id").is_err());
+        assert_eq!(read(&Type::bytes().named("BLOB")).unwrap().0, "::std::vec::Vec<u8>");
     }
 
     #[test]

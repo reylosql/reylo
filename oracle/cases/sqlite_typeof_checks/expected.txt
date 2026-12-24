@@ -1,0 +1,19 @@
+aggregates.sql: one () -> { n: int64?, a: decimal(10, 2)?, b: money?, c: float(11,52)?, d: float(11,52), e: float(11,52)?, f: int64, g: string(UTF-8, ill-formed)? }
+arithmetic.sql: many () -> { a: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), b: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), c: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), d: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), e: int64, f: float(11,52), g: float(11,52), h: float(11,52), i: string(UTF-8, ill-formed), j: string(UTF-8, ill-formed) }
+columns.sql: many () -> { id: uuid, parent: uuid?, run_at: timestamptz(UTF-8, ill-formed), price: numeric?, done: boolean(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), loose: uuid(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, either: uuid(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
+constants_union.sql: many () -> { whole: int64 | float(11,52) }
+documents.sql: many () -> { doc: json { whole: int64, part: number, note: string }, wholes: json int64[] }
+functions.sql: many () -> { a: float(11,52), b: float(11,52), c: decimal(10, 2), d: int64, e: int64 | float(11,52), f: currency(UTF-8, ill-formed), g: int64 | float(11,52), h: string(UTF-8, ill-formed), i: string(UTF-8, ill-formed), j: string(UTF-8, ill-formed) }
+insert_params.sql: one (id: uuid, parent: uuid?, at: timestamptz(UTF-8, ill-formed), price: numeric?, done: boolean(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), either: uuid(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { id: uuid, parent: uuid?, run_at: timestamptz(UTF-8, ill-formed) }
+left_join.sql: many () -> { id: uuid, child: uuid?, run_at: timestamptz(UTF-8, ill-formed)? }
+length.sql: many () -> { n: int64, h: string(UTF-8, ill-formed), t: string(UTF-8, ill-formed) }
+mixed_union.sql: many () -> { whole: int64 | float(11,52) }
+number_params.sql: many (whole: decimal(10, 2), part: money, note: currency(UTF-8, ill-formed), step: int64) -> { id: INTEGER }
+one_param_two_columns.sql: many (id: uuid(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { id: INTEGER }
+passed_on.sql: one () -> { last: uuid?, root: uuid?, first: timestamptz(UTF-8, ill-formed)? }
+union_checked.sql: many () -> { id: uuid? }
+union_unchecked.sql: many () -> { id: uuid(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
+update_param.sql: at_most_one (parent: uuid?, id: uuid) -> { parent: uuid? }
+upsert.sql: one (id: int64, whole: decimal(10, 2), part: money, note: currency(UTF-8, ill-formed), more: float(11,52)) -> { whole: decimal(10, 2)?, part: money?, note: currency(UTF-8, ill-formed)? }
+view.sql: many () -> { id: uuid, at: timestamptz(UTF-8, ill-formed) }
+where_params.sql: many (id: uuid, parent: uuid, now: timestamptz(UTF-8, ill-formed), price: numeric) -> { id: uuid }

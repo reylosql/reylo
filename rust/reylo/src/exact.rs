@@ -389,7 +389,8 @@ mod mysql {
 /// is text in a form SQLite's own date functions read: `2026-10-20`, a space or a `T`, `12:00`, `:00`,
 /// a fraction, and `Z` or an offset. Anything else is an error, where sqlx's decoders read a number as
 /// seconds, and each crate's parser takes forms the others refuse (chrono, `24-10-20` as the year 24).
-#[cfg(all(feature = "sqlite", any(feature = "chrono", feature = "time")))]
+#[cfg(all(feature = "sqlite", any(feature = "chrono", feature = "time", feature = "uuid")))]
+#[cfg_attr(not(any(feature = "chrono", feature = "time")), allow(dead_code, unused_macros))]
 mod sqlite {
     use super::Exact;
     use crate::sqlx::error::BoxDynError;
@@ -419,6 +420,21 @@ mod sqlite {
         }
         let text = <&str as Decode<Sqlite>>::decode(value)?;
         parse(text).ok_or_else(|| format!("the column holds {text:?}, which is no {what}: read it as text (`cast(x as text)`) to keep it").into())
+    }
+
+    /// A SQLite column declared `UUID`: its 16 bytes, as sqlx writes a `Uuid`, or its text.
+    #[cfg(feature = "uuid")]
+    impl<'r> Decode<'r, Sqlite> for Exact<::uuid::Uuid> {
+        fn decode(value: SqliteValueRef<'r>) -> Result<Self, BoxDynError> {
+            match value.type_info().name() {
+                "BLOB" => {
+                    let bytes = <&[u8] as Decode<Sqlite>>::decode(value)?;
+                    ::uuid::Uuid::from_slice(bytes).map(Exact).map_err(|_| format!("the column holds {} bytes, and a UUID is 16: read it as `cast(x as blob)` to keep them", bytes.len()).into())
+                }
+                "TEXT" => read(value, "UUID", |text| ::uuid::Uuid::try_parse(text).ok()).map(Exact),
+                _ => Err("the column holds a number here, which is no UUID: read it as `cast(x as text)` to keep it".into()),
+            }
+        }
     }
 
     /// The number `text` writes in `width` digits.
