@@ -642,6 +642,8 @@ pub struct SqliteAlterer {
     /// whether a trigger fires on one meanwhile (`takes`).
     losing: std::cell::RefCell<BTreeSet<String>>,
     firing: std::cell::Cell<bool>,
+    /// The tables the plan drops that a rebuild so far dropped with its own (`holders`).
+    along: std::cell::RefCell<BTreeSet<String>>,
     /// Whether this plan is the one made again for that (`again`), and what it runs before all else,
     /// the drops of the triggers on tables that go only after its rebuilds (`bound`).
     again: std::cell::Cell<bool>,
@@ -657,8 +659,16 @@ struct Live<'a> {
     /// What its drops take where foreign keys are on, to which this one adds its own (`takes`).
     losing: &'a std::cell::RefCell<BTreeSet<String>>,
     firing: &'a std::cell::Cell<bool>,
+    /// The tables an earlier rebuild dropped with its own, to which this one adds.
+    along: &'a std::cell::RefCell<BTreeSet<String>>,
     /// Whether the plan is made again for that.
     again: bool,
+}
+
+impl Live<'_> {
+    fn dropped(&self, id: &str) -> bool {
+        self.written.dropped.contains_key(id) || self.along.borrow().contains(id)
+    }
 }
 
 /// The affinity of a SQLite column's declared type, by SQLite's rules (datatype3.html, 3.1), as far as
@@ -736,6 +746,7 @@ impl Alterer for SqliteAlterer {
         *self.schemas.borrow_mut() = Some((from.clone(), to.clone()));
         self.remade.borrow_mut().clear();
         self.at_target.borrow_mut().clear();
+        self.along.borrow_mut().clear();
     }
 
     /// Every full-text index's rebuild runs once, after every other statement: where the plan's
@@ -752,6 +763,16 @@ impl Alterer for SqliteAlterer {
             warnings.push(format!("-- {} still references {}, which this drops: where foreign keys stay on, as on Cloudflare D1, that {what}", quote(&table), quote(&parent)));
         }
         warnings.extend(self.first.take());
+        if let Some((from, to)) = self.schemas.borrow().as_ref() {
+            // A table a rebuild dropped with its own is gone by its own drop, with what is on it.
+            for id in self.along.borrow().iter() {
+                let Some(at) = statements.iter().position(|s| *s == from.objects[id].drop[0]) else { continue };
+                let gone: Vec<&String> = from.objects.values().filter(|o| o.id == *id || o.owner.as_ref() == Some(id)).filter_map(|o| o.drop.first()).collect();
+                let rest: Vec<String> = statements.split_off(at + 1).into_iter().filter(|s| !gone.contains(&s)).collect();
+                statements.extend(rest);
+            }
+            order_drops(from, to, statements);
+        }
         for statement in warnings.into_iter().rev() {
             statements.insert(0, statement);
         }
@@ -931,7 +952,7 @@ impl Alterer for SqliteAlterer {
         if to.kind != Some(Kind::Table) {
             return None;
         }
-        let live = Live { written, at_target: &self.at_target, losing: &self.losing, firing: &self.firing, again: self.again.get() };
+        let live = Live { written, at_target: &self.at_target, losing: &self.losing, firing: &self.firing, along: &self.along, again: self.again.get() };
         alter_table(from, to, &|name| self.decided.of(name), self.schemas.borrow().as_ref(), Some(&live))
     }
 
@@ -1251,6 +1272,27 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
     // Dropped children first, by the references the old tables have: each place in `family` below.
     let drops: Vec<usize> = std::iter::once(0).chain(was_order.iter().filter_map(|k| order.iter().position(|o| o == k).map(|at| at + 1))).rev().collect();
     let children: Vec<(&Object, &Object)> = order.iter().map(|&k| children[k]).collect();
+    // Each by its place in `family`, with its text now: those the plan drops that go with them have none.
+    let mut drops: Vec<(Option<usize>, &Object, &str)> = drops.into_iter().map(|k| if k == 0 { (Some(0), from, text_of(from)) } else { (Some(k), children[k - 1].0, was[order[k - 1]].as_str()) }).collect();
+    let (mut waits, mut along) = (false, Vec::new());
+    if let (Some(l), Some((f, t))) = (live, schemas.filter(|_| from.extra.last().is_none_or(|l| l != BOUND))) {
+        let family: BTreeSet<&str> = drops.iter().map(|(_, o, _)| o.id.as_str()).collect();
+        let near = standing(f, t, &family, l);
+        // Those that go along after these or, where that is no order to drop them in, before them,
+        // else, where no order is, without them.
+        let with = holders(f, t, &family, &copies, l);
+        for (before, with) in [(false, with.as_slice()), (true, with.as_slice()), (false, &[])] {
+            let beside: Vec<(&str, &str)> = near.iter().filter(|o| !with.iter().any(|a| a.id == o.id)).map(|o| (name_in(&o.id), text_of(o))).collect();
+            let mut all = drops.clone();
+            all.splice(if before { 0..0 } else { all.len()..all.len() }, with.iter().map(|o| (None, *o, text_of(o))));
+            let going: Vec<(&str, &str)> = all.iter().map(|(_, o, text)| (name_in(&o.id), *text)).collect();
+            if let Some((places, holds)) = drop_order(&going, &beside, false, before || with.is_empty(), &|name, names| resolves(f, name, names, &|id| !l.dropped(id))) {
+                drops = places.into_iter().map(|k| all[k]).collect();
+                (waits, along) = (holds, with.to_vec());
+                break;
+            }
+        }
+    }
     // Where foreign keys are on, a drop deletes its table's rows, which acts on every table still there
     // that references it, and fires their triggers. A plan that takes rows from a table it keeps that
     // way is made again (`again`), with no trigger left to fire; and, where rows are lost, with every
@@ -1261,14 +1303,15 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
     let mut quiet = binding;
     let mut theirs: Vec<&Object> = Vec::new();
     if let (Some(l), Some((f, t))) = (live, schemas) {
-        let going: Vec<&str> = drops.iter().map(|&k| if k == 0 { from.id.as_str() } else { children[k - 1].0.id.as_str() }).collect();
+        let going: Vec<&str> = drops.iter().map(|(_, o, _)| o.id.as_str()).collect();
         let (losing, firing) = takes(f, t, &going, &copies, l, decided);
         l.losing.borrow_mut().extend(losing);
         l.firing.set(l.firing.get() || firing);
         quiet = l.again && (firing || binding);
         // The triggers of the tables the plan drops after this go with those of these.
-        let undropped = |id: &String| id.starts_with("table ") && !t.objects.contains_key(id) && !l.written.dropped.contains_key(id);
+        let undropped = |id: &String| id.starts_with("table ") && !t.objects.contains_key(id) && !l.dropped(id);
         theirs.extend(f.objects.values().filter(|o| quiet && o.kind == Some(Kind::Trigger) && o.owner.as_ref().is_some_and(undropped) && !l.written.dropped.contains_key(&o.id) && !l.at_target.borrow().contains(&o.id)));
+        l.along.borrow_mut().extend(along.iter().map(|o| o.id.clone()));
     }
     pending.extend(theirs.iter().map(|o| o.id.clone()));
     let now: Vec<Now> = order.iter().map(|&k| now[k]).collect();
@@ -1324,8 +1367,8 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
     going.sort();
     let mut out: Vec<String> = theirs.iter().map(|o| o.drop[0].clone()).collect();
     out.extend(going.into_iter().rev().map(|(_, drop)| drop));
-    let why = if binding { "a table this migration drops references these" } else { "these tables reference each other, so no order fills them" };
-    let deferral = [format!("-- {why}: their keys wait for the commit"), "pragma defer_foreign_keys = on".to_string()].into_iter().filter(|_| circular || was_circular || binding);
+    let why = if binding || !(circular || was_circular) { "a table this migration drops references these" } else { "these tables reference each other, so no order fills them" };
+    let deferral = [format!("-- {why}: their keys wait for the commit"), DEFER.to_string()].into_iter().filter(|_| circular || was_circular || waits || binding);
     let mut empties: Vec<String> = Vec::new();
     if let (Some(l), Some((f, t))) = (live, schemas.filter(|_| binding)) {
         empties.push("-- every row is copied by now, so the old tables are emptied before any is dropped".to_string());
@@ -1340,7 +1383,7 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
             parents.iter().all(|name| f.objects.get(&format!("table {name}")).is_some_and(|p| there(&p.id) && resolves(o, p))) && tables.iter().filter(|c| c.deps.contains(&o.id)).all(|c| resolves(c, o))
         };
         let gone = from.deps.iter().filter(|d| d.starts_with("table ") && !t.objects.contains_key(*d) && !l.written.dropped.contains_key(*d)).filter_map(|d| f.objects.get(d));
-        let old = drops.iter().map(|&k| if k == 0 { from } else { children[k - 1].0 });
+        let old = drops.iter().map(|(_, o, _)| *o);
         empties.extend(gone.chain(old).filter(|o| whole(o)).map(|o| format!("delete from {}", quote(&Info::of(o).name))));
     }
     out.extend(std::iter::once(&s).chain(changed()).flat_map(Shape::warnings));
@@ -1466,9 +1509,9 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
             }
         }
         out.extend(empties);
-        for &k in &drops {
-            out.push(format!("drop table {}", quote(&members[k].0)));
-            out.extend(binding.then(|| members[k].2.clone()));
+        for (k, o, _) in &drops {
+            out.push(o.drop[0].clone());
+            out.extend(k.filter(|_| binding).map(|k| members[k].2.clone()));
         }
         out.extend(members.iter().filter(|_| !binding).map(|(_, _, text, _)| text.clone()));
         // The old tables took their indexes with them: the keys come back before the rows, and
@@ -1553,9 +1596,9 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
     out.extend(empties);
     // Children first, so that no drop has a row left to fire an action on.
     let renamed = |x: &Info| format!("alter table {} rename to {}", scratch_of(&x.name), quote(&x.name));
-    for &k in &drops {
-        out.push(format!("drop table {}", quote(&family[k].0.name)));
-        out.extend(binding.then(|| renamed(&family[k].0)));
+    for (k, o, _) in &drops {
+        out.push(o.drop[0].clone());
+        out.extend(k.filter(|_| binding).map(|k| renamed(&family[k].0)));
     }
     out.extend(family.iter().filter(|_| !binding).map(|(x, _)| renamed(x)));
     // The keys under their own names again, as they were written, with the rest of what was taken down.
@@ -1695,7 +1738,7 @@ fn spread<'a>(from: &'a Schema, roots: &BTreeSet<&str>, there: &dyn Fn(&str, &st
 /// cascade`, at any depth, itself among them (`spread`): a table the plan drops later too, and so
 /// those of any table that references that one, until that table's own change.
 fn takes(from: &Schema, to: &Schema, going: &[&str], copies: &BTreeMap<&str, &str>, live: &Live, decided: Renamed) -> (BTreeSet<String>, bool) {
-    let dropped = |id: &str| live.written.dropped.contains_key(id);
+    let dropped = |id: &str| live.dropped(id);
     let doomed = |id: &str| !to.objects.contains_key(id);
     let fires = |event: &str, on: &dyn Fn(&String) -> bool| from.objects.values().any(|t| !dropped(&t.id) && t.owner.as_ref().is_some_and(on) && fires_on(t, event));
     let mut firing = false;
@@ -1725,6 +1768,213 @@ fn takes(from: &Schema, to: &Schema, going: &[&str], copies: &BTreeMap<&str, &st
         losing.extend(set.into_iter().filter(|(id, columns)| !doomed(id) && (columns.iter().any(|c| kept(id, c)) || fires("UPDATE", &|on| on == id))).map(|(id, _)| id));
     }
     (losing, firing)
+}
+
+/// Those `among` some tables that reference one of `these`, at any depth.
+fn reaching<'a>(among: &[&'a Object], these: &BTreeSet<&str>) -> Vec<&'a Object> {
+    let mut found: Vec<&Object> = Vec::new();
+    let mut ids: BTreeSet<&str> = BTreeSet::new();
+    loop {
+        let more: Vec<&Object> = among.iter().filter(|o| !ids.contains(o.id.as_str()) && o.deps.iter().any(|d| these.contains(d.as_str()) || ids.contains(d.as_str()))).copied().collect();
+        if more.is_empty() {
+            return found;
+        }
+        ids.extend(more.iter().map(|o| o.id.as_str()));
+        found.extend(more);
+    }
+}
+
+/// The tables the plan drops that are still there and reference one of `family`, at any depth.
+fn standing<'a>(from: &'a Schema, to: &Schema, family: &BTreeSet<&str>, live: &Live) -> Vec<&'a Object> {
+    let waiting: Vec<&Object> = from.objects.values().filter(|o| o.kind == Some(Kind::Table) && !to.objects.contains_key(&o.id) && !live.dropped(&o.id) && !Info::of(o).virtual_table).collect();
+    reaching(&waiting, family)
+}
+
+/// Those of them a rebuild of `family` drops with its own: where foreign keys stay on, one that
+/// still references a table by a key that does nothing refuses its drop, or once the new table has
+/// the name, the commit. Each goes with those that reference it, and none does where a table the plan
+/// keeps still references one, by its text in `copies` where the rebuild makes it again, or a view or
+/// a trigger still names one, or does in the target.
+fn holders<'a>(from: &'a Schema, to: &Schema, family: &BTreeSet<&str>, copies: &BTreeMap<&str, &str>, live: &Live) -> Vec<&'a Object> {
+    let holds = |o: &Object| o.deps.iter().filter(|d| family.contains(d.as_str())).any(|d| {
+        let there = |id: &str| !live.dropped(id);
+        keys_to(text_of(o), name_in(d)).iter().any(|key| key.does == OnDelete::Holds && offers(from, &from.objects[d], &key.names, &there))
+    });
+    let (holding, others): (Vec<&Object>, Vec<&Object>) = standing(from, to, family, live).into_iter().partition(|o| holds(o));
+    let above = reaching(&others, &holding.iter().map(|o| o.id.as_str()).collect());
+    let along: Vec<&Object> = holding.into_iter().chain(above).collect();
+    let names = |o: &Object| o.deps.iter().any(|d| along.iter().any(|a| a.id == *d));
+    let still = |o: &Object| !live.dropped(&o.id) && !live.written.altered.contains(&o.id) && !live.at_target.borrow().contains(&o.id);
+    let needed = |o: &&Object| match o.kind {
+        Some(Kind::Table) => to.objects.contains_key(&o.id) && !family.contains(o.id.as_str()) && still(o) && names(o),
+        Some(Kind::View | Kind::Trigger) => !live.dropped(&o.id) && names(o) && o.owner.as_ref().is_none_or(|on| !along.iter().any(|a| a.id == *on)),
+        _ => false,
+    };
+    let named = |name: String| along.iter().any(|a| name_in(&a.id) == name);
+    let left = |o: &Object| names(o) || (matches!(o.kind, Some(Kind::View | Kind::Trigger)) && tokenize(text_of(o), Dialect::Sqlite).iter().filter(|t| t.kind != TokenKind::Str).filter_map(qualifier).any(named));
+    let copied = |text: &&str| keys_named_by(text).iter().any(|name| along.iter().any(|a| name_in(&a.id) == name));
+    if along.is_empty() || from.objects.values().any(|o| needed(&o)) || to.objects.values().any(left) || copies.values().any(copied) {
+        return Vec::new();
+    }
+    along
+}
+
+/// An order to drop the tables `going` in where foreign keys stay on, each a name, folded, and its
+/// text, and whether a key of one must wait for the commit in it. A drop deletes the rows of each
+/// table still there that references its own `on delete cascade`, at any depth, those `beside` these
+/// among them, or sets a column of theirs. SQLite passes over a key that names none there (`resolves`,
+/// of a table's name and the columns it names) on the dropped table itself, and fails on one on a
+/// table it acts on, or that references that, as it does where what a table it deletes from references
+/// is gone, or another key of one it sets a column of is on that column. The first order found from the
+/// one given that meets none of those, or none where a `search` finds none in time, or that one doesn't.
+/// A key waits only where it is of one that goes by then, as those `beside` do too where they are `gone_later`.
+fn drop_order(going: &[(&str, &str)], beside: &[(&str, &str)], gone_later: bool, search: bool, resolves: &dyn Fn(&str, &BTreeSet<String>) -> bool) -> Option<(Vec<usize>, bool)> {
+    let all: Vec<&(&str, &str)> = going.iter().chain(beside).collect();
+    if all.len() < 2 {
+        return Some(((0..going.len()).collect(), false));
+    }
+    let at: BTreeMap<&str, usize> = all.iter().enumerate().map(|(k, (name, _))| (*name, k)).collect();
+    // The tables each references; those that reference it, by what a delete there does; and those
+    // that do by a key that names none, as each table itself does or not.
+    let mut parents: Vec<Vec<usize>> = vec![Vec::new(); all.len()];
+    let mut children: Vec<Vec<(usize, OnDelete)>> = vec![Vec::new(); all.len()];
+    let mut strays: Vec<Vec<usize>> = vec![Vec::new(); all.len()];
+    let mut sound = vec![true; all.len()];
+    // The keys of each: the columns each is on, the table it references of these, and whether it
+    // names a key there.
+    let mut keys: Vec<Vec<(Vec<String>, Option<usize>, bool)>> = vec![Vec::new(); all.len()];
+    for (k, (_, text)) in all.iter().enumerate() {
+        for name in keys_named_by(text) {
+            let parent = at.get(name.as_str()).copied();
+            parents[k].extend(parent);
+            for key in keys_to(text, &name) {
+                let resolved = resolves(&name, &key.names);
+                sound[k] &= resolved;
+                keys[k].push((key.columns, parent, resolved));
+                match parent {
+                    Some(parent) if resolved => children[parent].push((k, key.does)),
+                    Some(parent) => strays[parent].push(k),
+                    None => {}
+                }
+            }
+        }
+    }
+    let deleted = |k: usize, gone: &[bool]| -> BTreeSet<usize> {
+        let (mut seen, mut queue) = (BTreeSet::new(), vec![k]);
+        while let Some(k) = queue.pop() {
+            queue.extend(children[k].iter().filter(|(child, does)| *does == OnDelete::Deletes && !gone[*child]).map(|(child, _)| *child).filter(|child| seen.insert(*child)).collect::<Vec<_>>());
+        }
+        seen
+    };
+    let safe = |k: usize, with: &BTreeSet<usize>, gone: &[bool]| {
+        let met = |x: usize| strays[x].iter().any(|child| !gone[*child]);
+        let stands = |parent: &Option<usize>, resolved: bool| resolved && parent.is_none_or(|p| !gone[p]);
+        let sets = |by: &usize| children[*by].iter().filter(|(child, does)| *does == OnDelete::Sets && !gone[*child] && !with.contains(child)).all(|(child, _)| {
+            let set: Vec<&String> = keys[*child].iter().filter(|(_, parent, _)| *parent == Some(*by)).flat_map(|(columns, ..)| columns).collect();
+            !met(*child) && keys[*child].iter().filter(|(columns, ..)| columns.iter().any(|c| set.contains(&c))).all(|(_, parent, resolved)| stands(parent, *resolved))
+        });
+        with.iter().all(|x| sound[*x] && !met(*x) && parents[*x].iter().all(|p| !gone[*p])) && with.iter().chain([&k]).all(sets)
+    };
+    // One whose own rows go by a key to itself is dropped before any it references: known at once, it
+    // spares the search every order of the rest.
+    let itself = |x: usize| children[x].iter().any(|(child, does)| *child == x && *does == OnDelete::Deletes);
+    let first: Vec<Vec<usize>> = (0..going.len()).map(|k| (0..going.len()).filter(|x| *x != k && parents[*x].contains(&k) && itself(*x)).collect()).collect();
+    let mut gone = vec![false; all.len()];
+    let (mut order, mut stuck, mut tries): (Vec<usize>, BTreeSet<Vec<bool>>, usize) = (Vec::new(), BTreeSet::new(), 0);
+    while order.len() < going.len() && tries < 20_000 {
+        let next = (0..going.len()).filter(|k| !gone[*k] && (search || *k == order.len())).find(|&k| {
+            let with = deleted(k, &gone);
+            tries += 1 + with.len();
+            let mut then = gone.clone();
+            then[k] = true;
+            first[k].iter().all(|x| gone[*x]) && safe(k, &with, &gone) && !stuck.contains(&then)
+        });
+        match next {
+            Some(k) => {
+                gone[k] = true;
+                order.push(k);
+            }
+            None if !search => return None,
+            None => {
+                stuck.insert(gone.clone());
+                let Some(k) = order.pop() else { break };
+                gone[k] = false;
+            }
+        }
+    }
+    if order.len() < going.len() {
+        return None;
+    }
+    let mut gone = vec![false; all.len()];
+    let mut waits = false;
+    for &k in &order {
+        let with = deleted(k, &gone);
+        gone[k] = true;
+        waits = waits || with.iter().chain([&k]).any(|p| children[*p].iter().any(|(child, does)| *does == OnDelete::Holds && (gone_later || *child < going.len()) && !gone[*child]));
+    }
+    Some((order, waits))
+}
+
+/// Whether table `name` of `schema` has a key on `names` for a foreign key to name, by what `there`
+/// says of a table and an index.
+fn resolves(schema: &Schema, name: &str, names: &BTreeSet<String>, there: &dyn Fn(&str) -> bool) -> bool {
+    schema.objects.get(&format!("table {name}")).is_some_and(|parent| there(&parent.id) && offers(schema, parent, names, there))
+}
+
+/// Has the foreign keys of the rest of a transaction checked when it commits.
+const DEFER: &str = "pragma defer_foreign_keys = on";
+
+/// Has the tables a plan drops, where one goes before another that references it, dropped where
+/// foreign keys stay on: in an order that allows it (`drop_order`), moved only among drops, which
+/// nothing between them turns on; with their triggers gone first where any moved, since one may then
+/// delete rows of another still there; and with their keys waiting for the commit where one still
+/// has rows that reference what is gone, by when they are gone too.
+fn order_drops(from: &Schema, to: &Schema, statements: &mut Vec<String>) {
+    let doomed: BTreeMap<&str, &Object> = from.objects.values().filter(|o| o.kind == Some(Kind::Table) && !to.objects.contains_key(&o.id) && !Info::of(o).virtual_table).map(|o| (o.drop[0].as_str(), o)).collect();
+    let placed: Vec<(usize, &Object)> = statements.iter().enumerate().filter_map(|(k, s)| Some((k, *doomed.get(s.as_str())?))).collect();
+    let (mut moved, mut waits): (Option<usize>, Option<usize>) = (None, None);
+    let mut at = 0;
+    while at < placed.len() {
+        let beside_another = |w: &&[(usize, &Object)]| statements[w[0].0..w[1].0].iter().all(|s| s.starts_with("drop "));
+        let end = at + 1 + placed[at..].windows(2).take_while(beside_another).count();
+        let run = &placed[at..end];
+        if (at..end).any(|k| placed[k + 1..].iter().any(|(_, o)| o.deps.contains(&placed[k].1.id))) {
+            let later: Vec<&Object> = placed[end..].iter().map(|(_, o)| *o).collect();
+            let ids: BTreeSet<&str> = run.iter().map(|(_, o)| o.id.as_str()).collect();
+            let going: Vec<(&str, &str)> = run.iter().map(|(_, o)| (name_in(&o.id), text_of(o))).collect();
+            let beside: Vec<(&str, &str)> = reaching(&later, &ids).into_iter().map(|o| (name_in(&o.id), text_of(o))).collect();
+            let there = |id: &str| !placed[..at].iter().any(|(_, o)| o.id == id);
+            if let Some((order, holds)) = drop_order(&going, &beside, true, true, &|name, names| resolves(from, name, names, &there)) {
+                if !order.is_sorted() {
+                    for ((place, _), k) in run.iter().zip(&order) {
+                        statements[*place] = run[*k].1.drop[0].clone();
+                    }
+                    moved = moved.or(Some(run[0].0));
+                }
+                waits = waits.or(holds.then_some(run[0].0));
+            }
+        }
+        at = end;
+    }
+    let quiet = |statements: &mut Vec<String>| {
+        let Some(at) = moved else { return };
+        let left = |on: &String| from.objects.get(on).is_some_and(|o| doomed.contains_key(o.drop[0].as_str()) && !statements[..at].contains(&o.drop[0]));
+        let triggers: Vec<String> = from.objects.values().filter(|t| t.kind == Some(Kind::Trigger) && t.owner.as_ref().is_some_and(left)).map(|t| t.drop[0].clone()).filter(|drop| !statements[..at].contains(drop)).collect();
+        let rest: Vec<String> = statements.split_off(at).into_iter().filter(|s| !triggers.contains(s)).collect();
+        statements.extend(triggers.into_iter().chain(rest));
+    };
+    let defer = |statements: &mut Vec<String>| {
+        let Some(at) = waits.filter(|at| !statements[..*at].iter().any(|s| s == DEFER)) else { return };
+        statements.splice(at..at, ["-- a table dropped after these still references one: their keys wait for the commit".to_string(), DEFER.to_string()]);
+    };
+    // The later place first, so that neither moves the other's.
+    if waits >= moved {
+        defer(statements);
+        quiet(statements);
+    } else {
+        quiet(statements);
+        defer(statements);
+    }
 }
 
 /// The triggers the plan's own drops fire where foreign keys are on, in the order it chose: each on a
@@ -1830,7 +2080,9 @@ fn bound(from: &Schema, to: &Schema, decided: Renamed) -> (Schema, Vec<String>) 
             o.extra.push(BOUND.to_string());
         }
     }
-    let stays = |o: &Object| to.objects.get(&o.id).is_some_and(|t| t.def == o.def);
+    // One whose name a table or a view takes goes before that is made, as it did.
+    let taken = |o: &Object| o.id.strip_prefix("index ").is_some_and(|name| ["table", "view"].iter().any(|kind| to.objects.contains_key(&format!("{kind} {name}"))));
+    let stays = |o: &Object| taken(o) || to.objects.get(&o.id).is_some_and(|t| t.def == o.def);
     let first = from.objects.values().filter(|o| o.kind == Some(Kind::Trigger) && o.owner.as_ref().is_some_and(|on| gone.contains(on))).map(|o| o.drop[0].clone()).collect();
     from.objects.retain(|_, o| match (o.kind, &o.owner) {
         (Some(Kind::Index), Some(on)) => !members.contains(on) || stays(o),
