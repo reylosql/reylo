@@ -23,6 +23,7 @@ pub mod mysql_names;
 pub mod mysql_nulls;
 pub mod mysql_params;
 pub mod mysql_shape;
+mod mysql_tables;
 pub mod mysql_types;
 pub mod schema_fingerprint;
 

@@ -256,8 +256,7 @@ impl<'a> From<'a> {
                         // The stored definition leaves out a view's column list, which renames its
                         // columns by position: the view's own columns, in order, are their names.
                         Some(view) => {
-                            let named: Option<Vec<String>> = self.keys.columns(&table).map(|c| c.iter().map(|(name, _)| name.clone()).collect());
-                            match (named, output_names(view, &[], false, self.keys)) {
+                            match (self.keys.columns(&table), output_names(view, &[], false, self.keys)) {
                                 (Some(named), Some(defined)) if named.len() == defined.len() => (Source::Query(view, Vec::new(), false), overlay(if named == defined { &[] } else { &named }, &own)),
                                 _ => (Source::Other, Vec::new()),
                             }
@@ -296,7 +295,7 @@ impl<'a> From<'a> {
             return None;
         }
         match &item.source {
-            Source::Table(t) => self.keys.columns(t).map(|c| c.iter().map(|(name, _)| name.clone()).collect()),
+            Source::Table(t) => self.keys.columns(t),
             Source::Query(q, ctes, enclosed) => renamed_names(output_names(q, ctes, *enclosed, self.keys)?, &item.columns),
             Source::Lateral(q, ctes) => output_names(q, ctes, true, self.keys),
             Source::Other => None,
@@ -350,7 +349,7 @@ impl<'a> From<'a> {
                     [] if self.items.len() == 1 => Placed::Item(0, c.clone()),
                     [] => {
                         let owners: Vec<usize> = (0..self.items.len())
-                            .filter(|i| matches!(&self.items[*i].source, Source::Table(t) if self.keys.keys(t).is_some_and(|k| k.iter().flatten().any(|k| k == c))))
+                            .filter(|i| matches!(&self.items[*i].source, Source::Table(t) if self.keys.keys(t).iter().flatten().any(|k| k == c)))
                             .collect();
                         match owners.as_slice() {
                             [i] => Placed::Item(*i, c.clone()),
@@ -423,7 +422,7 @@ impl<'a> From<'a> {
     /// What column `column` of item `i` holds.
     fn held(&self, i: usize, column: &str) -> Held {
         match &self.items[i].source {
-            Source::Table(t) => Held { class: self.keys.class_of(t, column), ty: self.keys.type_of(t, column).map(str::to_string) },
+            Source::Table(t) => Held { class: self.keys.class_of(t, column), ty: self.keys.type_of(t, column) },
             Source::Query(q, ctes, enclosed) => Output::read(column, &self.items[i].columns).map_or_else(Held::default, |output| output_held(q, ctes, *enclosed, self.keys, output)),
             Source::Lateral(q, ctes) => output_held(q, ctes, true, self.keys, Output::Named(column)),
             Source::Other => Held::default(),
@@ -643,8 +642,7 @@ impl<'a> From<'a> {
                 .keys
                 .keys(t)
                 .into_iter()
-                .flatten()
-                .map(|key| key.iter().map(|c| Part { name: c.clone(), class: self.keys.class_of(t, c) }).collect())
+                .map(|key| key.into_iter().map(|c| Part { class: self.keys.class_of(t, &c), name: c }).collect())
                 .collect(),
             Source::Query(q, ctes, enclosed) => renamed_keys(output_keys(q, ctes, *enclosed, self.child_folds(i, q), self.keys), &self.items[i].columns, || output_names(q, ctes, *enclosed, self.keys)),
             Source::Lateral(q, ctes) => output_keys(q, ctes, true, self.child_folds(i, q), self.keys),
@@ -732,8 +730,8 @@ impl<'a> From<'a> {
         let item = &self.items[i];
         match &item.source {
             Source::Table(t) => match self.keys.keys(t) {
-                None => format!("`{t}` has no unique index the engine can read, so nothing bounds the rows a WHERE matches"),
-                Some(keys) => {
+                keys if keys.is_empty() => format!("`{t}` has no unique index the engine can read, so nothing bounds the rows a WHERE matches"),
+                keys => {
                     let shown: Vec<String> = keys.iter().map(|k| format!("({})", k.join(", "))).collect();
                     if self.items.len() == 1 {
                         format!("the WHERE does not equate every column of a unique key of `{t}` — it has {}", shown.join(", "))

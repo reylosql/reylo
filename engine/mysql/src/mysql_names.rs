@@ -76,29 +76,6 @@ pub(crate) fn item<'a>(names: impl IntoIterator<Item = &'a str>, name: &str) -> 
     }
 }
 
-/// Per name the catalog was asked for, as written, the names the rows it answered came back
-/// under. The catalog compares names as the server does, so a row under another case came back for
-/// the name asked on a server that folds names, and on one that keeps case only the name itself
-/// comes back.
-#[derive(Debug, Default)]
-pub(crate) struct Answers(pub(crate) std::collections::HashMap<String, Vec<String>>);
-
-impl Answers {
-    /// The server's name for the table a statement names `asked`: the one name its rows came back
-    /// under. `None` where the catalog was not asked for it, or answered with no row, as for a
-    /// TEMPORARY table, which `information_schema` does not list.
-    pub(crate) fn name(&self, asked: &str) -> Option<&str> {
-        match self.0.get(asked)?.as_slice() {
-            [one] => Some(one),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn extend(&mut self, other: Answers) {
-        self.0.extend(other.0);
-    }
-}
-
 /// What a bare name in FROM reads, given the names of the WITH queries in scope, outermost first.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Reads {
@@ -364,11 +341,5 @@ mod tests {
         assert!(!may_match("ä", "äb"));
         assert!(may_match("\u{212A}ey", "key"));
         assert!(!may_match("ä", "a"));
-        // A name takes the one name its own rows came back under, and none where it has none.
-        let answers = Answers([("Users".to_string(), vec!["users".to_string()]), ("users".to_string(), vec!["users".to_string()]), ("t".to_string(), Vec::new())].into_iter().collect());
-        assert_eq!(answers.name("Users"), Some("users"));
-        assert_eq!(answers.name("users"), Some("users"));
-        assert_eq!(answers.name("t"), None);
-        assert_eq!(answers.name("USERS"), None);
     }
 }

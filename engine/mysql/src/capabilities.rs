@@ -5,25 +5,12 @@
 //! does not read, may touch any table, and a statement that sets one off has its tables unknown.
 
 use crate::host::Host;
-use reylo_engine_core::api::{Analysis, Scope};
+use reylo_engine_core::api::Analysis;
 use reylo_engine_core::dialect::Dialect;
 use reylo_engine_core::host::Lazy;
 use reylo_engine_core::lex;
 use reylo_engine_core::types::{Access, Capabilities, StatementKind};
 use serde_json::Value;
-
-/// One row `(name, access)` for each table the catalog's walk ([`crate::errors::WALK_QUERY`],
-/// written at `{walk}`) reaches, qualified by its own schema, with the most the statement may do to
-/// its rows (2 writes, 1 locks, 0 reads). A write writes what `w` reaches; it locks the rows a
-/// foreign key checks, in the table the key refers to and, where `{cascades}`, in the tables that
-/// refer to it. A read reads what `r` reaches.
-pub(crate) const TABLES_QUERY: &str = "{walk}, \
-    reached(s, t, access) as ( \
-      select s, t, 2 from w \
-      union all select c.unique_constraint_schema, c.referenced_table_name, 1 from fk c join w on c.constraint_schema = w.s and c.table_name = w.t \
-      union all select c.constraint_schema, c.table_name, 1 from fk c join w on c.unique_constraint_schema = w.s and c.referenced_table_name = w.t where {cascades} \
-      union all select s, t, 0 from r) \
-    select cast(concat(s, '.', t) as char), max(access) from reached group by s, t";
 
 /// What the statement may do, or `None` where the engine says nothing: a statement it could not
 /// analyze. A command's the analysis read off its tree ([`command`]).
@@ -54,22 +41,16 @@ fn reached(analysis: &Analysis, host: &Host, capabilities: &mut Capabilities) ->
         unread(capabilities);
         return Some(());
     };
-    if tables.read.iter().chain(&tables.write).any(|t| t.contains('.') || crate::errors::unwritable(t)) {
-        unread(capabilities);
-        return Some(());
-    }
-    let cascades = !tables.write.is_empty() && does.cascades;
-    let query = crate::errors::walked(TABLES_QUERY, &tables.write, &tables.read, cascades);
-    let Ok(rows) = host.query(&query, Vec::new(), Scope::Statement)? else {
+    let Some(rows) = crate::errors::reach(tables, &[], does.cascades, host)? else {
         unread(capabilities);
         return Some(());
     };
     // A locking read (`FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`) locks the rows it reads, and
     // so does a write under REPEATABLE READ, InnoDB's default, of the rows its SELECT or subquery reads.
     let locks = analysis.kind != Some(StatementKind::Select) || does.locks;
-    for row in &rows {
-        let Some(name) = row.first().and_then(Value::as_str) else { continue };
-        let access = match row.get(1).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())) {
+    for row in crate::errors::rows_of(&rows, "table") {
+        let Some(name) = row.get(1).and_then(Value::as_str) else { continue };
+        let access = match row.get(2).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())) {
             Some(2) => Access::Write,
             Some(1) => Access::Readlock,
             _ if locks => Access::Readlock,
@@ -205,13 +186,6 @@ mod tests {
     fn flags(sql: &str) -> (bool, bool, bool, bool, bool) {
         let c = command(sql, syntax::mysql::Options::default());
         (c.tables_unknown(), c.ddl, c.transaction, c.session, c.external)
-    }
-
-    #[test]
-    fn the_tables_a_statement_reaches_are_joined_by_their_schema_and_their_name() {
-        let query = crate::errors::walked(TABLES_QUERY, &["users".to_string()], &[], true);
-        assert_eq!(crate::errors::joined_by_name_alone(&query), Vec::<String>::new());
-        assert!(!query.contains("concat(database()") && !query.contains("{"));
     }
 
     #[test]
