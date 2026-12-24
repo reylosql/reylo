@@ -26,10 +26,10 @@ filter_union.sql: many () -> { n: int64 }
 filter_where.sql: one () -> { n: int64? }
 filter_with.sql: one () -> { s: int64? }
 full_join.sql: many () -> { n: int64?, m: int64? }
-having_count.sql: at_most_one () -> { n: int64, first: string(UTF-8, ill-formed)? }
+having_count.sql: at_most_one () -> { n: int64, first: string(UTF-8, ill-formed) }
 having_filter.sql: at_most_one () -> { n: int64 }
 having_limit.sql: at_most_one () -> { n: int64 }
-having_no_from.sql: at_most_one () -> { n: int64? }
+having_no_from.sql: at_most_one () -> { n: int64 }
 inner_filter.sql: many () -> { n: int64 }
 inner_join_never.sql: at_most_one () -> { n: int64, m: int64 }
 inner_owned_middle.sql: many () -> { n: int64? }
