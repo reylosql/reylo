@@ -3042,6 +3042,8 @@ pub(crate) async fn ask_server(db: &mut Db, sql: &str, there: &BTreeSet<String>)
         Ok(_) => Says::Nothing,
         Err(crate::db::Ran::Partly(e)) => Says::MayHaveRun(e),
         Err(ran) => match ran.into_error() {
+            // The algorithm the file itself names, refused whatever its lock.
+            e if online_refused(&e) && e.message.starts_with("ALGORITHM=") => Says::Nothing,
             e if online_refused(&e) => Says::Blocks(left.into_iter().collect(), e),
             // Refused for what the file itself gets wrong, which its own run says; but `create index` needs
             // less of a grant than the `alter table` asked for.
@@ -3075,7 +3077,11 @@ async fn ask_beside(db: &mut Db, table: &str, online: &str) -> Result<Told, crat
         Ok(None) => return Ok(Told::Waited),
         Err(e) => return Ok(Told::Lost(e)),
     };
-    let told = ask(db, &mut reader, online).await;
+    let told = match db.rows(OLD_ALTER).await.map(|rows| takes(online, is_on(&rows))) {
+        Ok(Some(takes)) => takes.map(|()| Told::Waited).map_err(|Refusal(e)| crate::db::Ran::Failed(e)),
+        Ok(None) => ask(db, &mut reader, online).await,
+        Err(e) => Ok(Told::Lost(e)),
+    };
     let held = reader.rows("select 1").await.is_ok();
     reader.close().await;
     // Where it can't be set back, the connection is gone, which the file's own run says.
@@ -3173,9 +3179,7 @@ impl Tries<'_> {
         settled(told, reset)
     }
 
-    /// Whether MySQL takes a change it can't be asked for: a partition dropped, which from 8.4 waits for
-    /// the table before MySQL reads the algorithm or the lock it names, and what maintains a partition,
-    /// which names either to no effect. None for every other.
+    /// [`takes`], as this server reads the statement and as this session has `old_alter_table`.
     async fn takes(&mut self, sql: &str) -> Result<Option<Result<(), Refusal>>, Ended> {
         // An executable comment is code or nothing by the server's version.
         let run = match crate::sql::gates(sql, Dialect::Mysql).is_empty() {
@@ -3183,28 +3187,11 @@ impl Tries<'_> {
             false => Some(crate::sql::as_run(sql, mysql_reading(self).await?.version.into())),
         };
         let sql = run.as_deref().unwrap_or(sql);
-        let tokens = crate::sql::tokenize(sql, Dialect::Mysql);
-        let words = words_of(&tokens);
-        let begins = |k: usize| k == 3 || tokens.get(k - 1).is_some_and(|t| t.text == ",");
-        let on = |verbs: &[&str]| (3..words.len().saturating_sub(1)).any(|k| begins(k) && verbs.contains(&words[k].as_str()) && words[k + 1] == "PARTITION");
-        if on(&["ANALYZE", "CHECK", "OPTIMIZE", "REPAIR"]) {
-            return Ok(Some(Ok(())));
-        }
-        if !on(&["DROP"]) {
+        if takes(sql, false).is_none() {
             return Ok(None);
         }
-        let named = |option: &str| named_option(sql, option).map(|(value, ..)| value).filter(|value| value != "DEFAULT");
-        let copies = match named("ALGORITHM").as_deref() {
-            Some("COPY") => true,
-            None => self.rows("select cast(@@session.old_alter_table as char) as o").await??.first().is_some_and(|r| matches!(r.text("o"), "1" | "ON")),
-            // It is never made by changing the definition alone.
-            Some("INSTANT") => return Ok(Some(Err(Refusal(Error { code: Some("1845".into()), ..Error::new("ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY/INPLACE.".into()) })))),
-            Some(_) => false,
-        };
-        Ok(Some(match copies && named("LOCK").as_deref() == Some("NONE") {
-            true => Err(Refusal(Error { code: Some("1846".into()), ..Error::new("LOCK=NONE is not supported. Reason: COPY algorithm requires a lock. Try LOCK=SHARED.".into()) })),
-            false => Ok(()),
-        }))
+        let old = is_on(&self.rows(OLD_ALTER).await??);
+        Ok(takes(sql, old))
     }
 
     async fn asked<T>(&mut self, mut step: impl AsyncFnMut(&mut Db) -> Result<T, crate::db::Ran>) -> Asked<T> {
@@ -3277,6 +3264,41 @@ async fn ask(db: &mut Db, reader: &mut Db, sql: &str) -> Result<Told, crate::db:
         Err(Ran::Failed(e)) if held && cancelled && matches!(e.code.as_deref(), Some("1317" | "1205")) => Ok(Told::Waited),
         Err(e) => Err(e),
     }
+}
+
+/// Whether a session copies the table for a change that names no algorithm ([`is_on`]).
+const OLD_ALTER: &str = "select cast(@@session.old_alter_table as char) as o";
+
+fn is_on(rows: &[crate::db::Row]) -> bool {
+    rows.first().is_some_and(|r| matches!(r.text("o"), "1" | "ON"))
+}
+
+/// Whether MySQL takes a change it can't be asked for: a partition dropped, which from 8.4 waits for the
+/// table before MySQL reads the algorithm or the lock it names, and what maintains a partition, which
+/// names either to no effect. None for every other. `old`: whether `old_alter_table` is on.
+fn takes(sql: &str, old: bool) -> Option<Result<(), Refusal>> {
+    let tokens = crate::sql::tokenize(sql, Dialect::Mysql);
+    let words = words_of(&tokens);
+    let begins = |k: usize| k == 3 || tokens.get(k - 1).is_some_and(|t| t.text == ",");
+    let on = |verbs: &[&str]| (3..words.len().saturating_sub(1)).any(|k| begins(k) && verbs.contains(&words[k].as_str()) && words[k + 1] == "PARTITION");
+    if on(&["ANALYZE", "CHECK", "OPTIMIZE", "REPAIR"]) {
+        return Some(Ok(()));
+    }
+    if !on(&["DROP"]) {
+        return None;
+    }
+    let named = |option: &str| named_option(sql, option).map(|(value, ..)| value).filter(|value| value != "DEFAULT");
+    let copies = match named("ALGORITHM").as_deref() {
+        Some("COPY") => true,
+        None => old,
+        // It is never made by changing the definition alone.
+        Some("INSTANT") => return Some(Err(Refusal(Error { code: Some("1845".into()), ..Error::new("ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY/INPLACE.".into()) }))),
+        Some(_) => false,
+    };
+    Some(match copies && named("LOCK").as_deref() == Some("NONE") {
+        true => Err(Refusal(Error { code: Some("1846".into()), ..Error::new("LOCK=NONE is not supported. Reason: COPY algorithm requires a lock. Try LOCK=SHARED.".into()) })),
+        false => Ok(()),
+    })
 }
 
 /// What a change asked for came to, once the session was set back: a session that wasn't runs nothing

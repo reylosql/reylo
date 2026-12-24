@@ -5679,6 +5679,29 @@ async fn a_deploy_runs_no_change_mysql_would_block_writes_for_unsaid() {
     }
 }
 
+/// A partition dropped as a copy is refused like any other copy, though MySQL waits for the table before
+/// it says so; and an algorithm the file names that MySQL can't use is the file's own failure, which no
+/// line at its top would mend.
+#[tokio::test(flavor = "current_thread")]
+async fn a_deploy_tells_a_copied_partition_and_an_unusable_algorithm() {
+    for (change, code, says) in [
+        ("alter table t algorithm=copy, drop partition p0", 1, r"would block writes to t on this server"),
+        ("alter table t drop partition p0", 0, r"Applied 1 migration"),
+        ("alter table t algorithm=inplace, modify column n bigint", 1, r"ALGORITHM=INPLACE is not supported"),
+    ] {
+        let Some(mut p) = P::new(Dialect::Mysql).await else { return };
+        p.file("20261027100000_t.sql", "create table t (id int not null primary key, n int) partition by range (id) (partition p0 values less than (10), partition p1 values less than (20));");
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.exec("insert into t values (1, 1), (11, 1)").await;
+        p.file("20261027110000_change.sql", &format!("{change};\n"));
+        p.output();
+        assert_eq!(p.migrate().await, code, "{change}: {}", p.peek());
+        let out = p.output();
+        assert_has!(&out, says);
+        assert_eq!(out.contains("-- blocks writes: t"), says.contains("would block"), "{change}: {out}");
+    }
+}
+
 /// A table a deploy makes takes no writes yet, whatever rows its files give it, so a new database runs
 /// every file. One that was there before is asked of, and a foreign key's parent beside its child.
 #[tokio::test(flavor = "current_thread")]

@@ -190,6 +190,7 @@ If Reylo can't ask, the migration runs as written with a warning. That happens:
 
 - On Vitess and PlanetScale
 - If your user can't `SELECT` from the table
+- If a router sends Reylo's second connection to a different server
 - If the migration has a `/*!80000 … */` version comment
 
 The check has a few limits:

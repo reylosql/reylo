@@ -6078,7 +6078,11 @@ async fn deploy_once(db: &mut Db, opts: &Options, log: Log<'_>, applied: &mut Ve
                     None
                 }
                 crate::locks::Says::Blocks(tables, e) => Some(("not applied", would_block_problem(m, &e, &tables), e)),
-                crate::locks::Says::MayHaveRun(e) => Some(("failed", deploy_failure(m, &e, d, false, false), e)),
+                crate::locks::Says::MayHaveRun(e) => {
+                    // Marked started, as a run cut off leaves it, so that every later deploy stops at it.
+                    let _ = insert_row(db, m, false, None).await;
+                    Some(("failed", deploy_failure(m, &e, d, false, false), e))
+                }
             };
             if let Some((what, problem, e)) = stopped {
                 rows.row(log, &paint("bold red", "✗"), &m.name, what);
