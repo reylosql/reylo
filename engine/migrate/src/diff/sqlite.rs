@@ -1665,6 +1665,16 @@ fn spread<'a>(from: &'a Schema, roots: &BTreeSet<&str>, there: &dyn Fn(&str, &st
                     let set = set.entry(o.id.clone()).or_default();
                     let before = set.len();
                     set.extend(key.columns);
+                    // A generated column changes with those it reads.
+                    let generated: Vec<Part> = parts(sql(o)).into_iter().filter(|p| p.words().iter().any(|w| w == "AS")).collect();
+                    loop {
+                        let reads = |p: &&Part| p.tokens.iter().filter_map(qualifier).any(|c| set.contains(&c));
+                        let more: Vec<String> = generated.iter().filter(reads).filter_map(|p| p.column.clone()).filter(|c| !set.contains(c)).collect();
+                        if more.is_empty() {
+                            break;
+                        }
+                        set.extend(more);
+                    }
                     set.len() > before
                 } else {
                     false
