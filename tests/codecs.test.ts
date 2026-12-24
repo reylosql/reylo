@@ -384,8 +384,8 @@ test("a project's js.codecs reach the module a build writes and the types it dec
     // takes no date's codec and keeps the type of what it may hold.
     assert.deepEqual(outcome.analysis.columns.map((c) => planOf(c.type, "sqlite", session.project.codecs) ?? null), [null, null, null, "bytes:string"]);
     const types = moduleTypes(sql, outcome.analysis, "sqlite", await session.lex(sql), session.project);
-    assert.match(types.row, /id: bigint;[\s\S]*at: number \| string;[\s\S]*note: string \| null;[\s\S]*data: string \| null/);
-    assert.match(types.params, /id: number \| bigint/);
+    assert.match(types.row, /id: Id<bigint, "main\.events\.id">;[\s\S]*at: number \| string;[\s\S]*note: string \| null;[\s\S]*data: string \| null/);
+    assert.match(types.params, /id: Id<number \| bigint, "main\.events\.id">/);
     const { code } = await sqlModule(file, sql);
     assert.match(code, /codedReader\([^()]*(?:\([^()]*\))?, "bytes:string"\)/);
     // The module passes the codecs' run time, which it alone imports.

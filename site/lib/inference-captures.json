@@ -6950,10 +6950,21 @@
               {
                 "name": "role",
                 "type": {
-                  "kind": "string",
-                  "encoding": "UTF-8",
-                  "ill_formed": true,
-                  "label": "TEXT"
+                  "kind": "enum",
+                  "type": {
+                    "kind": "string",
+                    "encoding": "UTF-8",
+                    "ill_formed": true,
+                    "label": "TEXT"
+                  },
+                  "values": [
+                    {
+                      "value": "admin"
+                    },
+                    {
+                      "value": "member"
+                    }
+                  ]
                 }
               }
             ]
@@ -6961,7 +6972,7 @@
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{ role: String }>"
+          "returns": "Vec<{ role: Role }>\n\npub enum Role {\n    Admin,\n    Member,\n}"
         }
       }
     },

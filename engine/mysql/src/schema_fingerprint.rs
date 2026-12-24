@@ -6,11 +6,11 @@
 //!
 //! It holds the server's settings that change how a statement reads; the columns with their full
 //! types and defaults, indexes, views and what each reads, routines with their arguments,
-//! triggers, foreign keys and constraints, each CHECK with its expression and whether it is
-//! enforced, which a JSON column is typed by; and the session's account's privileges, which the
-//! server checks a statement against and the errors a write may raise read
-//! (`errors::ERRORS_QUERY`). A statement may read a table, a view or a function of any
-//! database on the server (`other.t`, `other.f()`), so each database's are in it but the server's
+//! triggers, foreign keys with their columns and the key each references, and constraints, each
+//! CHECK with its expression and whether it is enforced, which a JSON column is typed by; and the
+//! session's account's privileges, which the server checks a statement against and the errors a
+//! write may raise read (`errors::ERRORS_QUERY`). A statement may read a table, a view or a
+//! function of any database on the server (`other.t`, `other.f()`), so each database's are in it but the server's
 //! own and Reylo Migrate's shadows (`reylo_shadow_…`, made and dropped by each check, which no
 //! statement names), unless the shadow is the session's own, as a dry run's is for its type check:
 //! the session's database's with no database's name, so that a database built the same way under
@@ -79,7 +79,14 @@ fn query() -> String {
         // constraints with each CHECK's expression and whether it is enforced, which a JSON column
         // is typed by too.
         format!("select {} from information_schema.triggers where {}", line("g", &[&within("event_object_schema"), "event_object_table", "trigger_name", "event_manipulation", "action_timing"]), own("event_object_schema")),
-        format!("select {} from information_schema.referential_constraints where {}", line("f", &[&within("constraint_schema"), "table_name", "constraint_name", &within("unique_constraint_schema"), "referenced_table_name", "update_rule", "delete_rule"]), own("constraint_schema")),
+        format!("select {} from information_schema.referential_constraints where {}", line("f", &[&within("constraint_schema"), "table_name", "constraint_name", &within("unique_constraint_schema"), "coalesce(unique_constraint_name, '')", "referenced_table_name", "update_rule", "delete_rule"]), own("constraint_schema")),
+        // Which column of its table each foreign key's part is, and which column it references,
+        // which a key's ID type is read from (`mysql_params::TYPES_QUERY`).
+        format!(
+            "select {} from information_schema.key_column_usage where referenced_table_name is not null and {}",
+            line("j", &[&within("table_schema"), "table_name", "constraint_name", "column_name", "ordinal_position", &within("referenced_table_schema"), "referenced_table_name", "referenced_column_name"]),
+            own("table_schema")
+        ),
         format!("select {} from information_schema.table_constraints where {}", line("k", &[&within("table_schema"), "table_name", "constraint_name", "constraint_type", "enforced"]), own("table_schema")),
         format!("select {} from information_schema.check_constraints where {}", line("h", &[&within("constraint_schema"), "constraint_name", "sha2(check_clause, 256)"]), own("constraint_schema")),
         // The session's account's privileges, its own and its roles', which the server checks a
@@ -177,6 +184,8 @@ mod tests {
         ("data_type", "a column's type without its modifiers, which column_type writes"),
         ("table_type", "whether a table is a view, which the views rows say"),
         ("auto_increment", "a word of extra, which the columns rows hold"),
+        ("constraint_catalog", "the catalog's name, always `def`, which lets the server seek a foreign key's row"),
+        ("unique_constraint_catalog", "the catalog's name, always `def`, which lets the server seek a foreign key's row"),
     ];
 
     /// Every column of `information_schema` a query of the engine's names, the fingerprint names

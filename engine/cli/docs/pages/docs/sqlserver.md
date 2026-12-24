@@ -190,6 +190,34 @@ A column limited by `check (status in ('open', 'paid'))` is still a `string`. SQ
 
 A `uniqueidentifier` comes back in capitals, as SQL Server writes it. A `char`, `varchar`, or `text` column in a `_UTF8` collation can hold ill-formed UTF-8 bytes. SQL Server refuses `0xFF` yet stores `0xEDA080`, `0x618062`, and `0xF4908080`. Calling `.run()` returns them as `U+FFFD`, so use `cast(v as varbinary(100))` to read the raw bytes.
 
+### IDs
+
+In TypeScript, an unambiguous foreign key takes the ID type of its primary key:
+
+`main.ts`:
+
+```ts
+import orders from "./ss_user_orders.sql";
+
+const rows = await db.run(orders, { user: 42 });
+//    ^? const rows: {
+//           id: Id<bigint, "dbo.orders.id">;
+//           user_id: Id<number, "dbo.users.id">;
+//       }[]
+```
+
+`ss_user_orders.sql`:
+
+```sql
+select id, user_id from orders where user_id = @user
+```
+
+Reylo distinguishes single-column integer, character, and `uniqueidentifier` primary keys. Each key is named `schema.table.column`. A parameter takes the key's ID type when you write it to the column or compare the two with `=`, `<>`, `in`, or `not in`. The foreign key must be enabled and trusted.
+
+A statement keeps plain types throughout when it's a `merge`, has a `with` or a `union`, or reads anything in its `from` but the database's own tables and views. So does a batch of several statements. A parameter is plain too in a subquery, in an `insert … select`, or in an `insert` that doesn't list its columns.
+
+You can pass a plain value or an ID of the right type. Composite and alternate unique keys keep plain types. So do casts, expressions, and views. Widening an ID to a plain primitive loses the distinction. To turn off the check for a project, set [`js.brand_ids`](https://reylo.dev/docs/configuration#jsbrand_ids) to `false`.
+
 ### Decimals
 
 Decimals and money come back as their exact text, with their scale:
@@ -201,7 +229,7 @@ import totals from "./ss_totals.sql";
 
 const sums = await db.run(totals);
 //    ^? const sums: {
-//           user_id: number;
+//           user_id: Id<number, "dbo.users.id">;
 //           spent: string;
 //           orders: bigint;
 //       }[]
@@ -228,7 +256,7 @@ import recentOrders from "./ss_recent_orders.sql";
 
 const recent = await db.run(recentOrders, { since: "2026-10-01T00:00:00Z" });
 //    ^? const recent: {
-//           id: bigint;
+//           id: Id<bigint, "dbo.orders.id">;
 //           placed_at: string;
 //           ships_on: string | null;
 //       }[]
@@ -303,7 +331,7 @@ import addUser from "./ss_add_user.sql";
 
 const user = await db.run(addUser, { name: "Ada", email: "ada@example.com" });
 //    ^? const user: {
-//           id: number;
+//           id: Id<number, "dbo.users.id">;
 //           created_at: string;
 //       }
 ```
@@ -420,7 +448,7 @@ import ordersByUser from "./ss_orders_by_user.sql";
 
 const users = await db.run(ordersByUser);
 //    ^? const users: {
-//           id: number;
+//           id: Id<number, "dbo.users.id">;
 //           name: string;
 //           orders: {
 //               id: number;

@@ -65,7 +65,7 @@ test("the type of one unnamed column is its value's, and any other column keeps 
   });
   assert.deepEqual(types.count, { row: "number", codes: [] });
   assert.deepEqual(types.named, { row: "{ total: number }", codes: [] });
-  assert.deepEqual(types.bare, { row: "{ id: number }", codes: [] });
+  assert.deepEqual(types.bare, { row: '{ id: Id<number, "main.users.id"> }', codes: [] });
   assert.deepEqual(types.call, { row: "string", codes: [] });
   assert.deepEqual(types.nullable, { row: "string | null", codes: [] });
   await closeSessions();
@@ -80,9 +80,9 @@ test("among several columns, a made-up name that is no identifier is an error at
   assert.equal(d!.code, 23);
   assert.equal(sql.slice(d!.start, d!.start + d!.length), "count(*)");
   assert.match(d!.messageText, /^Column 2 has no name: the database calls it "count\(\*\)"/);
-  assert.match(refused!.text, /export type Row = \{ id: number; "count\(\*\)": number \};/);
+  assert.match(refused!.text, /export type Row = \{ id: Id<number, "main\.users\.id">; "count\(\*\)": number \};/);
   const types = await declared(root, { fixed: "select id, count(*) as total from users group by id" });
-  assert.deepEqual(types.fixed, { row: "{ id: number; total: number }", codes: [] });
+  assert.deepEqual(types.fixed, { row: '{ id: Id<number, "main.users.id">; total: number }', codes: [] });
   await closeSessions();
 });
 
@@ -211,7 +211,7 @@ test("MySQL: the values on each driver, whatever the driver names the column", {
     });
     assert.deepEqual(types.expression!.codes, [23]);
     assert.deepEqual(types.aggregate!.codes, [23]);
-    assert.deepEqual(types.named, { row: "{ id: number; total: bigint }", codes: [] });
+    assert.deepEqual(types.named, { row: '{ id: Id<number, "users.id">; total: bigint }', codes: [] });
   } finally {
     await closeSessions();
     await database.drop();

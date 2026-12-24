@@ -590,6 +590,17 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         }
         typed.spatial.get(&(table.to_string(), column.to_ascii_lowercase())).cloned()
     };
+    // A result column that reads a key's column bare holds that key's values, by the same origin
+    // ([`crate::mysql_ids`]), where its type holds them too.
+    let bare = parsed.as_ref().map(|statement| crate::mysql_ids::bare_columns(statement, &raw.columns.iter().map(|c| c.org_name.as_deref().unwrap_or_default()).collect::<Vec<_>>())).unwrap_or_default();
+    let identity_of = |c: &crate::api::MysqlColumn, position: usize, ty: &Type| -> Option<String> {
+        let (table, column) = (c.org_table.as_deref()?, c.org_name.as_deref()?);
+        if column.is_empty() || !bare.get(position).copied().unwrap_or(false) || !traced.as_ref()?.iter().any(|t| t.eq_ignore_ascii_case(table)) {
+            return None;
+        }
+        let (name, family) = typed.keys.of(table, column)?;
+        family.holds(ty).then(|| name.clone())
+    };
     // The character set a result column's table column stores its values in, by the same origin.
     let charset_of = |c: &crate::api::MysqlColumn| -> Option<String> {
         let (table, column) = (c.org_table.as_deref()?, c.org_name.as_deref()?);
@@ -708,7 +719,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 Some(Some(written)) => reylo_engine_core::literal::narrow(&ty, written).unwrap_or(ty),
                 _ => ty,
             };
-            Column { comment: comment_of(c), ..Column::new(c.name.clone(), ty, !not_null) }
+            Column { identity: identity_of(c, position, &ty), comment: comment_of(c), ..Column::new(c.name.clone(), ty, !not_null) }
         })
         .collect();
     // A parameter MySQL types from a NULL beside it has NULL's type, a binary string, which says
@@ -755,7 +766,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 _ => ty,
             };
             let ty = if index.is_some_and(|i| by_null.contains(&i)) { Type::unknown() } else { ty };
-            Param { nullable: nullable.contains(name), comment: typed.comments.get(name).cloned(), ..Param::new(name.clone(), ty) }
+            let identity = typed.identities.get(name).filter(|(_, family)| family.holds(&ty)).map(|(key, _)| key.clone());
+            Param { identity, nullable: nullable.contains(name), comment: typed.comments.get(name).cloned(), ..Param::new(name.clone(), ty) }
         })
         .collect();
     let kind = kind(read.as_ref());
@@ -939,13 +951,10 @@ fn result_targets(statement: &Statement) -> Option<Vec<ResultTarget>> {
             SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => ResultTarget::Star,
         }
     }
-    // Whether the words read as a column. The parser reads a variable (`@n`, `@@version`,
-    // `@@session.sql_mode`) and a word MySQL reserves for a function it calls without parentheses as
-    // identifiers; quoted, each is a column's name.
+    // Whether the words read as a column.
     fn read_as_it_is(e: &Expr) -> bool {
-        const CALLED_BARE: [&str; 4] = ["current_user", "utc_date", "utc_time", "utc_timestamp"];
         match e {
-            Expr::Identifier(i) => i.quote_style.is_some() || !(i.value.starts_with('@') || CALLED_BARE.iter().any(|f| i.value.eq_ignore_ascii_case(f))),
+            Expr::Identifier(i) => names_column(i),
             Expr::CompoundIdentifier(parts) => parts.first().is_none_or(|p| p.quote_style.is_some() || !p.value.starts_with('@')),
             Expr::Nested(e) => read_as_it_is(e),
             _ => false,
@@ -2695,6 +2704,12 @@ fn constant_keys(sql: &str, statement: &Statement, rewritten: &lex::Rewritten) -
     out.sort_by_key(|d| d.start);
     out.dedup_by_key(|d| d.start);
     out
+}
+
+/// Whether a name with no table names a column. The parser reads a variable (`@n`, `@@version`,
+/// `@@session.sql_mode`) as an identifier; quoted, it is a column's name.
+pub(crate) fn names_column(name: &ast::Ident) -> bool {
+    name.quote_style.is_some() || !name.value.starts_with('@')
 }
 
 /// Whether an expression is a user variable, which the parser reads as a name, `@x` and `` @`x` ``
@@ -4926,6 +4941,28 @@ mod tests {
             "select p.id from posts p full outer join users u on u.id = p.user_id where p.id = ?",
         ] {
             assert_eq!(rows(sql), "many", "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_column_list_names_columns_by_place_where_every_one_is_known() {
+        // `known` of each table's columns, as from a catalog answer that is cut short.
+        let rows = |sql: &str, known: usize| {
+            let mut k = keys_of([("src", "PRIMARY", "id", "int"), ("large", "v", "v", "bigint")].into_iter().map(|(t, i, c, ty)| vec![json!(t), json!(i), json!(c), json!(ty)]).collect());
+            for (table, columns) in [("src", &[("id", "int"), ("x", "int"), ("approx", "double")][..]), ("large", &[("id", "int"), ("v", "bigint")][..])] {
+                k.columns.insert(table.into(), columns.iter().take(known).map(|(c, ty)| (c.to_string(), class_of(ty))).collect());
+            }
+            let mut v = parse(&SessionDialect::default(), sql).unwrap();
+            let Statement::Query(q) = v.pop().unwrap() else { panic!("not a query") };
+            cardinality(&q, &k).0.as_str()
+        };
+        for (list, known, last) in [("i.*, i.id as again", 3, "at_most_one"), ("i.*, i.id as again", 2, "many"), ("i.id, i.x, i.approx, i.id", 3, "at_most_one"), ("i.id, i.x, i.approx, i.id", 2, "at_most_one")] {
+            for (column, expected) in [("rough", "many"), ("last", last)] {
+                let (source, join) = (format!("select {list} from src i where i.id = 1"), format!("join large l on l.v = d.{column}"));
+                for sql in [format!("select l.id from ({source}) as d(a, b, rough, last) {join}"), format!("with d(a, b, rough, last) as ({source}) select l.id from d {join}")] {
+                    assert_eq!(rows(&sql, known), expected, "{sql}, {known} columns known");
+                }
+            }
         }
     }
 

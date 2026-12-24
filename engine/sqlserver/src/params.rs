@@ -7,7 +7,7 @@ use crate::api::Scope;
 use crate::host::{as_str, Host, Lazy};
 use reylo_engine_core::host::as_bool;
 use serde_json::{json, Value};
-use sqlparser::ast::{AssignmentTarget, DeclareAssignment, Expr, Select, SelectItem, SetExpr, Statement, TableFactor, TableObject, Visit, Visitor};
+use sqlparser::ast::{AssignmentTarget, DeclareAssignment, Expr, ObjectNamePart, Select, SelectItem, SetExpr, Statement, TableFactor, TableObject, Visit, Visitor};
 use sqlparser::tokenizer::Location;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -98,7 +98,9 @@ pub fn nullable(statement: &Statement, order: &[String], columns: Option<&Column
     let takes_null = |column: &str| columns.nullable.iter().any(|(c, n)| *n && c == column);
     writes(statement, |column, value| {
         if let Some(p) = param(value, order) {
-            if takes_null(column) {
+            // Keep the original spelling rule for allowing a caller to omit a value.
+            let name = column.map(ToString::to_string).unwrap_or_default();
+            if takes_null(name.trim_matches(['[', ']'])) {
                 out.insert(p.clone());
             }
         }
@@ -226,15 +228,14 @@ pub fn widenable(statements: &[Statement], rewritten: &crate::lex::Rewritten) ->
     safe
 }
 
-/// Each assigned expression and its column name, empty for an INSERT without a column list.
-fn writes(statement: &Statement, mut visit: impl FnMut(&str, &Expr)) {
+/// Each assigned expression and its column name, absent for an INSERT without a column list.
+pub(crate) fn writes(statement: &Statement, mut visit: impl FnMut(Option<&ObjectNamePart>, &Expr)) {
     match statement {
         Statement::Insert(i) => {
             if let Some(SetExpr::Values(v)) = i.source.as_deref().map(|s| s.body.as_ref()) {
                 for row in &v.rows {
                     for (index, value) in row.content.iter().enumerate() {
-                        let column = i.columns.get(index).and_then(|column| column.0.last()).map(|p| p.to_string().trim_matches(|c| c == '[' || c == ']').to_string()).unwrap_or_default();
-                        visit(&column, value);
+                        visit(i.columns.get(index).and_then(|column| column.0.last()), value);
                     }
                 }
             }
@@ -242,8 +243,7 @@ fn writes(statement: &Statement, mut visit: impl FnMut(&str, &Expr)) {
         Statement::Update(u) => {
             for a in &u.assignments {
                 let AssignmentTarget::ColumnName(column) = &a.target else { continue };
-                let column = column.0.last().map(|p| p.to_string().trim_matches(|c| c == '[' || c == ']').to_string()).unwrap_or_default();
-                visit(&column, &a.value);
+                visit(column.0.last(), &a.value);
             }
         }
         _ => {}

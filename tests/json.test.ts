@@ -123,7 +123,7 @@ test("SQLite: a value that is one of the documents a statement builds is typed a
   lite.exec("create table users (id integer primary key, name text not null); insert into users values (1, 'a'), (2, 'b'), (3, 'c')");
   try {
     const raw = "select id, case when id = 1 then json_object('a', id) when id = 2 then json_array(name) end as top, json_object('d', iif(id > 2, json_object('n', name), json_array(id))) as inside, case when id = 1 then json_object('a', id) else 'none' end as mixed from users order by id\n";
-    assert.deepEqual(types((await declarations(root, { "choice.sql": raw }))["choice.sql"]!).at(-1), "export type Row = { id: number; top: [string] | { a: number } | null; inside: { d: [number] | { n: string } }; mixed: string };");
+    assert.deepEqual(types((await declarations(root, { "choice.sql": raw }))["choice.sql"]!).at(-1), 'export type Row = { id: Id<number, "main.users.id">; top: [string] | { a: number } | null; inside: { d: [number] | { n: string } }; mixed: string };');
     const rows = (await on(lite).run(await built(root, "choice", raw))) as object[];
     assert.deepEqual(rows.map((r) => ({ ...r })), [
       { id: 1, top: { a: 1 }, inside: { d: [1] }, mixed: '{"a":1}' },
@@ -722,7 +722,7 @@ test("MySQL: a DECIMAL inside JSON is its exact digits, a string, as a DECIMAL c
   const window = `select json_object('amount', amount, 'total', sum(amount) over w) as doc from prices where id = 1 window w as (order by id)\n`;
   try {
     const declared = await declarations(root, { "doc.sql": doc });
-    assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ["export type Row = { id: number; doc: { amount: string; total: string | null }; amounts: string[] | null };"]);
+    assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ['export type Row = { id: Id<number, "prices.id">; doc: { amount: string; total: string | null }; amounts: string[] | null };']);
     await closeSessions();
     const read = await built(root, "doc", doc);
     const amounts = ["1.23456789012345678901", "0.00000000000000000000"];

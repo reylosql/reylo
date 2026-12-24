@@ -2046,6 +2046,8 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
             }
             if let Some(p) = analysis.params.iter_mut().find(|p| p.name == f.name) {
                 p.cast = Some(cast.written.clone());
+                // A cast is never a bare key use, even when it lowers to a bare placeholder.
+                p.identity = None;
                 // A text cast on MySQL is the bare placeholder, which MySQL types as a string
                 // and MariaDB does not type at all: the cast says it is text.
                 let base = cast.written.split('(').next().unwrap_or(&cast.written);

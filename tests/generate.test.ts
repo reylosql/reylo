@@ -109,16 +109,65 @@ test("reylo generate:typescript writes one module that type-checks with no conte
   assert.match(text, /\/\*\*\n \* One user, by id\.\n[\s\S]*\*\/\nexport const getUser = \/\* @__PURE__ \*\/ reylo\.query\(1, \{\n  dialect: "sqlite",\n  sql: /);
   // The cast references the namespace members declared right below rather than repeating the same types inline.
   assert.match(text, /\n\}\) as Query<getUser\.Params, getUser\.Row, "maybeOne", "sqlite", getUser\.QueryError> & QueryColumns<getUser\.Row> & \{\n/);
-  assert.match(text, /\nexport declare namespace getUser \{\n  type Params = \{ id: number \};\n  type Row = \{ id: number; name: string; bio: string \| null \};\n/);
+  assert.match(text, /\nexport declare namespace getUser \{\n  type Params = \{ id: Id<number, "main\.users\.id"> \};\n  type Row = \{ id: Id<number, "main\.users\.id">; name: string; bio: string \| null \};\n/);
   // The Standard Query member's type is the namespace's StandardQuery, which a hover names in a line.
   assert.match(text, /\n  readonly "~standard": getUser\.StandardQuery;\n/);
-  assert.match(text, /\n  interface StandardQuery \{ readonly query: \{ readonly columns: readonly \[\{ readonly name: "id"; decode\(value: [^)]*\): number \}/);
+  assert.match(text, /\n  interface StandardQuery \{ readonly query: \{ readonly columns: readonly \[\{ readonly name: "id"; decode\(value: [^)]*\): Id<number, "main\.users\.id"> \}/);
   assert.equal(typecheck(root), "");
   const run = spawnSync(process.execPath, [join(root, "src", "main.ts")], { cwd: root, encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
   assert.deepEqual(JSON.parse(run.stdout), { user: { id: 2, name: "grace", bio: "admiral" }, users: [{ id: 1, name: "ada" }, { id: 2, name: "grace" }], params: { id: 1 }, source: "src/queries/users/get_user.sql", raws: ["get_user", "list-users", "by_length", "asked"].map((name) => readFileSync(join(root, "src/queries/users", `${name}.sql`), "utf8")) });
   // A second run writes nothing.
   assert.deepEqual(reylo(root, ["generate:typescript", "src/**/*.sql", "--out", "src/queries.ts"]), { status: 0, out: "» No change to src/queries.ts\n", err: "" });
+});
+
+test("SQLite: generated queries share a key's ID type and run as before, and js.brand_ids: false leaves plain types", () => {
+  const setup = "create table accounts (id integer primary key, name text not null); create table events (id integer primary key, owner integer not null references accounts(id)); insert into accounts values (1, 'ada'); insert into events values (7, 1)";
+  const root = project(
+    {
+      "sql/get_account.sql": "select id, name from accounts where id = :id\n",
+      "sql/events_of.sql": "select id, owner from events where owner = :owner\n",
+      "main.ts": [
+        `import { DatabaseSync } from "node:sqlite";`,
+        `import { reylo } from "reylo/node-sqlite";`,
+        `import { getAccount, eventsOf } from "./queries.ts";`,
+        `const db = reylo(new DatabaseSync("app.db"));`,
+        `const account = db.run(getAccount, { id: 1 });`,
+        `const events = account ? db.run(eventsOf, { owner: account.id }) : [];`,
+        `if (events[0]) {`,
+        `  eventsOf.bindParams({ owner: events[0].owner });`,
+        `  // @ts-expect-error an event is not an account`,
+        `  eventsOf.bindParams({ owner: events[0].id });`,
+        `}`,
+        `console.log(JSON.stringify({ account, events }));`,
+        ``,
+      ].join("\n"),
+    },
+    { sqlite: setup },
+  );
+  const generate = () => reylo(root, ["generate:typescript", "sql", "--out", "queries.ts"]);
+  const r = generate();
+  assert.equal(r.status, 0, r.err);
+  const text = readFileSync(join(root, "queries.ts"), "utf8");
+  assert.match(text, /type Params = \{ owner: Id<number, "main\.accounts\.id"> \};\n  type Row = \{ id: Id<number, "main\.events\.id">; owner: Id<number, "main\.accounts\.id"> \};/);
+  assert.equal(typecheck(root), "");
+  const run = spawnSync(process.execPath, [join(root, "main.ts")], { cwd: root, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout), { account: { id: 1, name: "ada" }, events: [{ id: 7, owner: 1 }] });
+  writeFileSync(join(root, ".reylo.yaml"), "js:\n  brand_ids: false\n");
+  const plain = generate();
+  assert.equal(plain.status, 0, plain.err);
+  const generated = readFileSync(join(root, "queries.ts"), "utf8");
+  assert.doesNotMatch(generated, /~reylo:id|Id</);
+  assert.match(generated, /type Params = \{ owner: number \};\n  type Row = \{ id: number; owner: number \};/);
+  // Only the types differ: the statements and the code that runs them are the same.
+  const code = (t: string) => t.split("\n").filter((line) => !/^\s*(type |interface |readonly "~standard")|^type Id</.test(line)).join("\n");
+  assert.equal(code(generated), code(text));
+  writeFileSync(join(root, "main.ts"), `import { eventsOf } from "./queries.ts";
+declare const event: eventsOf.Row;
+eventsOf.bindParams({ owner: event.id });
+`);
+  assert.equal(typecheck(root), "");
 });
 
 test("reylo generate:typescript writes the same file whatever drivers the package declares, and refuses js.drivers, saying what replaced it", () => {
@@ -152,7 +201,7 @@ test("reylo generate:typescript --url types the queries by the database it names
   other.close();
   const params = (out: string) => /\n  type Params = (.*);\n/.exec(readFileSync(join(root, out), "utf8"))?.[1];
   assert.equal(reylo(root, ["generate:typescript", "src", "--out", "own.ts"]).status, 0);
-  assert.equal(params("own.ts"), "{ id: number }");
+  assert.equal(params("own.ts"), '{ id: Id<number, "main.users.id"> }');
   // A file --url names that is not there is that database, unreachable: never the project's analysis.
   const missing = reylo(root, ["generate:typescript", "src", "--out", "missing.ts", "--url", "file:stagng.db"]);
   assert.equal(missing.status, 1, missing.out);
@@ -160,12 +209,12 @@ test("reylo generate:typescript --url types the queries by the database it names
   for (const flag of [["--url", "file:other.db"], ["--url=file:./other.db"]]) {
     const r = reylo(join(root, "other"), ["generate:typescript", "../src", "--out", "../named.ts", ...flag]);
     assert.equal(r.status, 0, r.err);
-    assert.equal(params("named.ts"), "{ id: string }", flag.join(" "));
+    assert.equal(params("named.ts"), '{ id: Id<string, "main.users.id"> }', flag.join(" "));
   }
   // A project file whose direct_url cannot be read is never read with --url.
   writeFileSync(join(root, ".reylo.yaml"), "direct_url: ${NOT_SET}\n");
   assert.equal(reylo(root, ["generate:typescript", "src", "--out", "unset.ts", "--url", "file:other/other.db"]).status, 0);
-  assert.equal(params("unset.ts"), "{ id: string }");
+  assert.equal(params("unset.ts"), '{ id: Id<string, "main.users.id"> }');
   assert.deepEqual(reylo(root, ["generate:typescript", "src", "--out", "x.ts", "--url"]), { status: 2, out: "", err: "reylo generate:typescript: --url takes a database URL (reylo generate:typescript --help)\n" });
   assert.equal(reylo(root, ["generate:typescript", "src", "--out", "x.ts", "--url", "redis://x"]).status, 2);
   assert.equal(reylo(root, ["generate:typescript", "src", "--url", "--out", "x.ts"]).err, "reylo generate:typescript: --url takes a database URL (reylo generate:typescript --help)\n");
@@ -192,7 +241,7 @@ test("reylo generate:typescript writes and maintains reylo/.cache/ for offline r
   const offline = reylo(root, ["generate:typescript", "src", "--out", "offline.ts"]);
   assert.equal(offline.status, 0, offline.err);
   assert.match(offline.err, /building from reylo\/\.cache\//);
-  assert.match(readFileSync(join(root, "offline.ts"), "utf8"), /type Params = \{ id: number \}/);
+  assert.match(readFileSync(join(root, "offline.ts"), "utf8"), /type Params = \{ id: Id<number, "main\.users\.id"> \}/);
   // Changing the schema so the query fails invalidates the cached entry on a live run.
   writeFileSync(join(root, ".env"), "DATABASE_URL=file:./app.db\n");
   const db = new DatabaseSync(join(root, "app.db"));
@@ -217,8 +266,8 @@ test("each .sql file's project is its own directory's, in reylo generate:rust-sq
   const ts = reylo(root, ["generate:typescript", ".", "--out", "queries.ts"]);
   assert.equal(ts.status, 0, ts.err);
   const module = readFileSync(join(root, "queries.ts"), "utf8");
-  assert.match(module, /type Params = \{ id: number \}/);
-  assert.match(module, /type Params = \{ id: string \}/);
+  assert.match(module, /type Params = \{ id: Id<number, "main\.users\.id"> \}/);
+  assert.match(module, /type Params = \{ id: Id<string, "main\.users\.id"> \}/);
   const rust = reylo(root, ["generate:rust-sqlx", ".", "--out", "queries.rs"]);
   assert.equal(rust.status, 0, rust.err);
   const items = readFileSync(join(root, "queries.rs"), "utf8");
@@ -226,7 +275,7 @@ test("each .sql file's project is its own directory's, in reylo generate:rust-sq
   assert.match(items, /\bid: String\b/);
   // A relative REYLO_CONFIG is read from the working directory, wherever the .sql files are: here it names the Go module's database for every file.
   writeFileSync(join(root, "dev.yaml"), "direct_url: file:./svc/svc.db\n");
-  for (const [generator, out, typed] of [["typescript", "named.ts", /type Params = \{ id: number \}/], ["rust-sqlx", "named.rs", /\bid: i64\b/]] as const) {
+  for (const [generator, out, typed] of [["typescript", "named.ts", /type Params = \{ id: Id<number, "main\.users\.id"> \}/], ["rust-sqlx", "named.rs", /\bid: i64\b/]] as const) {
     const r = spawnSync(process.execPath, [CLI, `generate:${generator}`, ".", "--out", out], { cwd: root, encoding: "utf8", env: { ...ENV, REYLO_CONFIG: "dev.yaml" } });
     assert.equal(r.status, 0, r.stderr);
     assert.doesNotMatch(readFileSync(join(root, out), "utf8"), typed, generator);

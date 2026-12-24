@@ -1639,6 +1639,8 @@ where id in (
 
 </InferenceCard>
 
+On Postgres, writing `where id = any(:ids)` without a cast types each element with the key's [ID type](/docs/postgres#ids). An explicit cast like `:ids::int[]` keeps plain types.
+
 ## Bulk inserts
 
 Use [structured parameters](/docs/typescript/inference#structured-parameters) for shorter bulk inserts on Postgres, MySQL, and SQLite. For JSON Schema validation or SQL Server, pass the rows as one [JSON parameter](/docs/typescript/inference#json-parameters):

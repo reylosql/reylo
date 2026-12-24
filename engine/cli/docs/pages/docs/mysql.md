@@ -142,6 +142,32 @@ When an expression's type depends on the value you pass, it's typed as every typ
 - `CAST(1.5 AS DOUBLE) + 1` → `2.5`
 - `CAST(1.5 AS DECIMAL(2,1)) + 1` → `"2.5"`
 
+### IDs
+
+In TypeScript, an unambiguous foreign key takes the ID type of its primary key:
+
+`main.ts`:
+
+```ts
+import orders from "./my_orders_by_user.sql";
+
+const rows = await db.run(orders, { user: 42 });
+//    ^? const rows: {
+//           id: Id<bigint, "orders.id">;
+//           user_id: Id<number, "users.id">;
+//       }[]
+```
+
+`my_orders_by_user.sql`:
+
+```sql
+select id, user_id from orders where user_id = :user
+```
+
+Reylo distinguishes single-column integer, `char`, and `varchar` primary keys. Boolean `tinyint(1)` keys stay plain. Each key is named `table.column` in the current database. A parameter takes the key's ID type when you write it to the column or compare the two with `=`, `<>`, `in`, or `not in`. A parameter stays plain inside a subquery in `where`, and in the filters of an `insert … select`. When a joined `update` or `delete`, or a join inside a `union` or a derived table, filters by a column, name its table too (`p.writer = :user`), or the parameter stays plain.
+
+You can pass a plain value or an ID of the right type. Composite and alternate unique keys keep plain types. So do casts, expressions, and views. Widening an ID to a plain primitive loses the distinction. To turn off the check for a project, set [`js.brand_ids`](https://reylo.dev/docs/configuration#jsbrand_ids) to `false`.
+
 ### Decimals
 
 A `DECIMAL` comes back as its exact text, keeping the column's scale. So do `SUM(…)`, `AVG(…)` and division, since MySQL computes them as `DECIMAL`: `sum(total)` returns `"19.75"`, and `id / 2` returns `"0.5000"`.
@@ -197,7 +223,7 @@ import userFlags from "./my_user_flags.sql";
 
 const rows = await db.run(userFlags);
 //    ^? const rows: {
-//           id: number;
+//           id: Id<number, "users.id">;
 //           active: boolean;
 //           is_admin: boolean;
 //       }[]
@@ -435,7 +461,7 @@ where user_id = :user_id
 
 ```ts
 // Params
-{ user_id: number }
+{ user_id: Id<number, "users.id"> }
 // Returns
 { ids: number[] }
 ```
@@ -659,7 +685,7 @@ where role = coalesce(:role::nullable(text), role)
 // Params
 { role?: string | null }
 // Returns
-{ id: number; name: string }[]
+{ id: Id<number, "users.id">; name: string }[]
 ```
 
 **Written to a nullable column**
@@ -675,7 +701,11 @@ values (:user_id, :total, :ships_on)
 
 ```ts
 // Params
-{ user_id: number; total: string; ships_on?: string | null }
+{
+  user_id: Id<number, "users.id">;
+  total: string;
+  ships_on?: string | null;
+}
 // Returns
 void
 ```

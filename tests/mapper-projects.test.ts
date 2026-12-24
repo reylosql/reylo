@@ -340,7 +340,7 @@ test("incremental tsc follows a new project boundary without changing SQL or Typ
   writeFileSync(join(root, "svc/.reylo.yaml"), "{}\n");
   const changed = incremental();
   assert.equal(changed.length, 1, changed.join("\n"));
-  assert.match(changed[0]!, /Type 'string' is not assignable to type 'number'/);
+  assert.match(changed[0]!, /Type 'Id<string, "main\.users\.id">' is not assignable to type 'number'/);
   assert.deepEqual(clean(), changed);
   rmSync(join(root, "svc/.reylo.yaml"));
   rmSync(join(root, "svc/package.json"));
@@ -374,14 +374,14 @@ test("a cold tsc watch follows a new project boundary and its removal", async ()
     await until(/Found 0 errors/);
     writeFileSync(join(root, "svc/package.json"), "{}\n");
     writeFileSync(join(root, "svc/.reylo.yaml"), "{}\n");
-    await until(/Type 'string' is not assignable to type 'number'/);
+    await until(/Type 'Id<string, "main\.users\.id">' is not assignable to type 'number'/);
     rmSync(join(root, "svc/.reylo.yaml"));
     rmSync(join(root, "svc/package.json"));
     await until(/Found 0 errors/);
     writeFileSync(join(root, "svc/package.json"), "{}\n");
     await until(/Found 0 errors/);
     mkdirSync(join(root, "svc/reylo/migrations"), { recursive: true });
-    await until(/Type 'string' is not assignable to type 'number'/);
+    await until(/Type 'Id<string, "main\.users\.id">' is not assignable to type 'number'/);
     rmSync(join(root, "svc/reylo"), { recursive: true });
     await until(/Found 0 errors/);
   } finally {
@@ -651,7 +651,7 @@ test("a file found to belong to another project is recorded, and the tsconfig op
   await new Promise<void>((resolve) => setTimeout(resolve, 100));
   assert.deepEqual(JSON.parse(readFileSync(record, "utf8")), [join(root, "q")]);
   const typed = (await mapper.transform!({ projectHandle: "first", fileName: join(root, "svc/q/get_user.sql"), content: "select id from users where id = :id\n" })) as { text: string };
-  assert.match(typed.text, /type Row = \{\s*id: string;?\s*\}/);
+  assert.match(typed.text, /type Row = \{\s*id: Id<string, "main\.users\.id">;?\s*\}/);
   await new Promise<void>((resolve) => setTimeout(resolve, 100));
   assert.deepEqual(JSON.parse(readFileSync(record, "utf8")), [join(root, "q"), join(root, "svc", "q")]);
   await mapper.closeProject!({ projectHandle: "first" });
@@ -708,7 +708,7 @@ test("the language server types another package's .sql file with its project, an
     assert.deepEqual(await diagnostics(() => true), []);
     writeFileSync(join(root, "svc/.env"), "DATABASE_URL=file:./other.db\n");
     changed(join(root, "svc/.env"));
-    assert.deepEqual(await diagnostics((m) => m.length > 0), ["Type 'number' is not assignable to type 'string'."]);
+    assert.deepEqual(await diagnostics((m) => m.length > 0), [`Type 'Id<number, "main.users.id">' is not assignable to type 'string'.`]);
   } finally {
     await lsp.close();
   }
@@ -755,7 +755,7 @@ test("the language server watches a new project boundary in a previously shared 
     }
     // An editor reports each signal by the name the server asked it to watch: its real path.
     changed(...signals.map((file) => path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file))));
-    assert.deepEqual(await diagnostics((m) => m.length > 0), ["Type 'string' is not assignable to type 'number'."]);
+    assert.deepEqual(await diagnostics((m) => m.length > 0), [`Type 'Id<string, "main.users.id">' is not assignable to type 'number'.`]);
   } finally {
     await lsp.close();
   }
@@ -804,12 +804,12 @@ test("a workspace package takes its repository's project until it has a project 
   // `reylo generate` from the package reads it too.
   const generated = spawnSync(process.execPath, [join(ROOT, "src", "cli.ts"), "generate:typescript", "q/get_user.sql", "--out", "queries.ts"], { cwd: db, encoding: "utf8", env: { PATH: process.env.PATH, ...(process.env.REYLO_ENGINE_PATH ? { REYLO_ENGINE_PATH: process.env.REYLO_ENGINE_PATH } : {}) } });
   assert.equal(generated.status, 0, generated.stderr);
-  assert.match(readFileSync(join(db, "queries.ts"), "utf8"), /id: number/);
+  assert.match(readFileSync(join(db, "queries.ts"), "utf8"), /id: Id<number, "main\.users\.id">/);
   // An env file alone does not move the project.
   writeFileSync(join(db, ".env"), "DATABASE_URL=file:./own.db\n");
   assert.deepEqual(tsc(db), []);
   writeFileSync(join(db, ".reylo.yaml"), "{}\n");
   const own = tsc(db);
   assert.equal(own.length, 1, own.join("\n"));
-  assert.match(own[0]!, /^main\.ts\(3,14\): error TS2322: Type 'string' is not assignable to type 'number'\.$/);
+  assert.match(own[0]!, /^main\.ts\(3,14\): error TS2322: Type 'Id<string, "main\.users\.id">' is not assignable to type 'number'\.$/);
 });

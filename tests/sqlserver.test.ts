@@ -90,8 +90,8 @@ test("SQL Server: a select of every type is typed from the server, and runs on m
     const sql = "select * from t where id = :id";
     const out = await declarations(root, { "row.sql": sql });
     assert.deepEqual(types(out["row.sql"]!), {
-      params: "{ id: number }",
-      row: "{ id: number; flag: boolean; tiny: number | null; small: number | null; big: bigint | null; amount: string | null; price: string | null; ratio: number | null; single: number | null; code: string | null; label: string | null; title: string | null; body: string | null; raw: Uint8Array | null; uid: string | null; day: string | null; at: string | null; stamp: string | null; zoned: string | null; legacy: string | null; minute: string | null }",
+      params: '{ id: Id<number, "dbo.t.id"> }',
+      row: '{ id: Id<number, "dbo.t.id">; flag: boolean; tiny: number | null; small: number | null; big: bigint | null; amount: string | null; price: string | null; ratio: number | null; single: number | null; code: string | null; label: string | null; title: string | null; body: string | null; raw: Uint8Array | null; uid: string | null; day: string | null; at: string | null; stamp: string | null; zoned: string | null; legacy: string | null; minute: string | null }',
     });
     const q = await built(root, "row", sql);
     // T-SQL's own `@name` is a placeholder too, bound by the same name.
@@ -130,6 +130,180 @@ test("SQL Server: a select of every type is typed from the server, and runs on m
   }
 });
 
+test("SQL Server: a key, its references and the parameters that read and write them share an ID", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_sqlserver_ids", `
+    create table people (id int primary key, code int not null unique);
+    create table posts (id int primary key, author int null references people(id), tag int references people(code));
+    create table pairs (a int, b int, primary key(a,b));
+    create table links (id int primary key references posts(id), other int, foreign key(other) references people(id), foreign key(other) references posts(id));
+    create table [odd.name] ([key] nvarchar(10) primary key);
+    create table changes (
+      id int primary key, person int not null references people(id),
+      vf datetime2 generated always as row start not null,
+      vt datetime2 generated always as row end not null,
+      period for system_time (vf, vt)
+    ) with (system_versioning = on (history_table = dbo.changes_history));
+    create table tickets (n int identity primary key, [identitycol] int not null references people(id));
+    create table owners (id uniqueidentifier primary key);
+    create table files (id uniqueidentifier rowguidcol primary key, [rowguidcol] uniqueidentifier not null references owners(id));
+    insert people values (1, 5), (2, 7);
+    insert posts values (10, 1, 5);
+    insert tickets ([identitycol]) values (2);
+    GO
+    create view people_view as select id from people;`);
+  try {
+    const root = project(db.url);
+    const person = 'Id<number, "dbo.people.id">';
+    const post = 'Id<number, "dbo.posts.id">';
+    const queries = {
+      "joined.sql": "select p.id as person, b.id as post, b.author from people p left join posts b on p.id = b.author where p.id in (:a, :b) order by p.id",
+      "repeat.sql": "select id, author, tag from dbo.posts where author = :p or :p = author",
+      "mixed.sql": "select id from posts where author = :p or id = :p",
+      "negated.sql": "select id from posts where author <> :a and id not in (:b, :c) and not (id = :d)",
+      "ordinary.sql": "select p.code, b.tag from people p join posts b on b.author = p.id where p.code = :code",
+      "casts.sql": "select cast(id as bigint) as k from people where id = cast(:p as int)",
+      "composite.sql": "select * from pairs where a = :a and b = :b",
+      "ambiguous.sql": "select * from links where id = :id or other = :x",
+      "quoted.sql": "select [key] from [odd.name] where [key] = :key",
+      "scalar.sql": "select (id) from people",
+      "now.sql": "select person from changes where person = :id",
+      "past.sql": "select person from changes for system_time as of '2025-01-01' where person = :id",
+      "assign.sql": 'update posts set "author" = :id',
+      "view.sql": "select v.id as via, p.id as direct from people_view v join people p on p.id = v.id where v.id = :v",
+      "view_star.sql": "select v.*, p.id as direct from people_view v join people p on p.id = v.id",
+      "write.sql": "insert posts (id, author) output inserted.id, inserted.author values (:id, :author)",
+      "edit.sql": "update posts set author = :person output deleted.author as prior, inserted.author as current_author where id = :id",
+      "remove.sql": "delete from posts output deleted.id where id = :id",
+      "edit_joined.sql": "update b set author = :person output inserted.id, p.id as reader from posts b join people p on p.id = b.author where b.id = :id and p.id <> :other",
+      "remove_joined.sql": "delete b from posts b join people p on p.id = b.author where p.id = :person and b.id = :id",
+      "cased.sql": "select P.ID as person from People p where ID = :id",
+      "bare_join.sql": "select b.id from posts b join people p on p.id = b.author where author = :who",
+      "beside_repeat.sql": "select id from posts where id = :post and (author = :user or author <> :user)",
+      "pseudo.sql": "select t.n from tickets t where t.identitycol = :p",
+      "pseudo_bare.sql": "select n from tickets where identitycol = :p",
+      "bracketed.sql": "select t.n from tickets t where t.[identitycol] = :p",
+      "bracketed_bare.sql": "select n from tickets where [identitycol] = :p",
+      "own.sql": "select t.n from tickets t where t.n = :p",
+      "guid_pseudo.sql": "select f.id from files f where f.rowguidcol = :p",
+      "guid_bracketed.sql": "select f.id from files f where f.[rowguidcol] = :p",
+      "with.sql": "with t as (select id from people) select id from t where id = :id",
+    };
+    const out = await declarations(root, queries);
+    assert.deepEqual(types(out["joined.sql"]!), {
+      params: `{ a: ${person}; b: ${person} }`,
+      row: `{ person: ${person}; post: ${post} | null; author: ${person} | null }`,
+    });
+    assert.deepEqual(types(out["repeat.sql"]!), { params: `{ p: ${person} }`, row: `{ id: ${post}; author: ${person} | null; tag: number | null }` });
+    assert.equal(types(out["mixed.sql"]!).params, "{ p: number }");
+    assert.equal(types(out["negated.sql"]!).params, `{ a: ${person}; b: ${post}; c: ${post}; d: ${post} }`);
+    for (const file of ["ordinary", "casts", "composite", "ambiguous"]) assert.doesNotMatch(out[file + ".sql"]!, /Id</, file);
+    const quoted = 'Id<string, "dbo.[odd.name].key">';
+    assert.deepEqual(types(out["quoted.sql"]!), { params: `{ key: ${quoted} }`, row: `{ key: ${quoted} }` });
+    assert.equal(types(out["scalar.sql"]!).row, person);
+    assert.deepEqual(types(out["now.sql"]!), { params: `{ id: ${person} }`, row: `{ person: ${person} }` });
+    assert.deepEqual(types(out["past.sql"]!), { params: "{ id: number }", row: "{ person: number }" });
+    assert.equal(types(out["assign.sql"]!).params, `{ id: ${person} }`);
+    assert.deepEqual(types(out["view.sql"]!), { params: "{ v: number }", row: `{ via: number; direct: ${person} }` });
+    assert.equal(types(out["view_star.sql"]!).row, `{ id: number; direct: ${person} }`);
+    assert.deepEqual(types(out["write.sql"]!), {
+      params: `{ id: ${post}; author?: ${person} | null }`,
+      row: `{ id: ${post}; author: ${person} | null }`,
+    });
+    assert.deepEqual(types(out["edit.sql"]!), {
+      params: `{ person?: ${person} | null; id: ${post} }`,
+      row: `{ prior: ${person} | null; current_author: ${person} | null }`,
+    });
+    assert.deepEqual(types(out["remove.sql"]!), { params: `{ id: ${post} }`, row: `{ id: ${post} }` });
+    assert.deepEqual(types(out["edit_joined.sql"]!), { params: `{ person: ${person}; id: ${post}; other: ${person} }`, row: `{ id: ${post}; reader: ${person} }` });
+    assert.equal(types(out["remove_joined.sql"]!).params, `{ person: ${person}; id: ${post} }`);
+    assert.deepEqual(types(out["cased.sql"]!), { params: `{ id: ${person} }`, row: `{ person: ${person} }` });
+    assert.equal(types(out["bare_join.sql"]!).params, `{ who: ${person} }`);
+    assert.equal(types(out["beside_repeat.sql"]!).params, `{ post: ${post}; user: ${person} }`);
+    // Without brackets, `identitycol` is the IDENTITY column whatever it is called, not the column of that name.
+    for (const file of ["pseudo", "pseudo_bare"]) assert.equal(types(out[file + ".sql"]!).params, "{ p: number }", file);
+    for (const file of ["bracketed", "bracketed_bare"]) assert.equal(types(out[file + ".sql"]!).params, `{ p: ${person} }`, file);
+    assert.equal(types(out["own.sql"]!).params, '{ p: Id<number, "dbo.tickets.n"> }');
+    assert.equal(types(out["guid_pseudo.sql"]!).params, "{ p: string }");
+    assert.equal(types(out["guid_bracketed.sql"]!).params, '{ p: Id<string, "dbo.owners.id"> }');
+    for (const [name, p, found] of [["pseudo", 1, true], ["pseudo", 2, false], ["bracketed", 1, false], ["bracketed", 2, true]] as const) {
+      const rows = [(await on(db.pool).run(await built(root, `${name}_${p}`, queries[`${name}.sql`]), { p })) ?? []].flat();
+      assert.deepEqual(plain(rows), found ? [{ n: 1 }] : [], `${name} ${p}`);
+    }
+    assert.doesNotMatch(out["with.sql"]!, /Id</);
+    const joined = await built(root, "joined", queries["joined.sql"]);
+    assert.deepEqual(plain(await on(db.pool).run(joined, { a: 1, b: 2 })), [{ person: 1, post: 10, author: 1 }, { person: 2, post: null, author: null }]);
+    const write = await built(root, "write", queries["write.sql"]);
+    assert.deepEqual(plain(await on(db.pool).run(write, { id: 11, author: 2 })), { id: 11, author: 2 });
+    writeFileSync(join(root, ".reylo.yaml"), "js:\n  brand_ids: false\n");
+    const plainTypes = await declarations(root, { "joined.sql": queries["joined.sql"], "write.sql": queries["write.sql"], "scalar.sql": queries["scalar.sql"], "assign.sql": queries["assign.sql"] });
+    assert.equal(types(plainTypes["scalar.sql"]!).row, "number");
+    assert.equal(types(plainTypes["assign.sql"]!).params, "{ id: number }");
+    for (const text of Object.values(plainTypes)) assert.doesNotMatch(text, /~reylo:id|Id</);
+  } finally {
+    await db.drop();
+  }
+});
+
+test("SQL Server: ID evidence follows the visible, trusted constraint and its actual target", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_sqlserver_id_target", `
+    create table a (id int primary key);
+    create table b (id int primary key);
+    create table children (ref int not null, alt int not null, constraint parent foreign key(ref) references a(id));`, {}, "Latin1_General_100_CS_AS");
+  try {
+    const root = project(db.url);
+    const sql = "select ref from children where ref = :p";
+    const reference = async (at: string, table?: string) => {
+      const id = table ? `Id<number, "dbo.${table}.id">` : "number";
+      const out = await declarations(at, { "ref.sql": sql });
+      assert.deepEqual(types(out["ref.sql"]!), { params: `{ p: ${id} }`, row: `{ ref: ${id} }` });
+    };
+    await reference(root, "a");
+    const password = "T-" + crypto.randomUUID() + "a1";
+    const user = await db.login(password);
+    await db.pool.request().batch(`grant select on dbo.children to [${user}]`);
+    const restricted = new URL(db.url);
+    restricted.username = user;
+    restricted.password = password;
+    await reference(project(restricted.href));
+    // An account denied a catalog view the keys are read from keeps every other type.
+    await db.pool.request().batch(`grant view definition to [${user}]`);
+    await reference(project(restricted.href), "a");
+    await db.pool.request().batch(`deny select on sys.foreign_keys to [${user}]`);
+    await reference(project(restricted.href));
+    await db.pool.request().batch("alter table children nocheck constraint parent");
+    await reference(root);
+    await db.pool.request().batch("alter table children check constraint parent");
+    await reference(root);
+    await db.pool.request().batch("alter table children with check check constraint parent");
+    await reference(root, "a");
+    await db.pool.request().batch("alter table children drop constraint parent; alter table children add constraint parent foreign key(alt) references a(id)");
+    await reference(root);
+    await db.pool.request().batch("alter table children drop constraint parent; alter table children add constraint parent foreign key(ref) references b(id)");
+    await reference(root, "b");
+    // The two names have the same text if the schema and the table are joined with a space.
+    await db.pool.request().batch("create schema [dbo sales]");
+    await db.pool.request().batch("create table dbo.[sales orders] (id int primary key); create table [dbo sales].orders (id int primary key)");
+    for (const parent of ["dbo.[sales orders]", "[dbo sales].orders"]) {
+      await db.pool.request().batch(`alter table children drop constraint parent; alter table children add constraint parent foreign key(ref) references ${parent}(id)`);
+      const id = `Id<number, "${parent}.id">`;
+      const out = await declarations(root, { "ref.sql": sql });
+      assert.deepEqual(types(out["ref.sql"]!), { params: `{ p: ${id} }`, row: `{ ref: ${id} }` });
+    }
+    const other = await sqlserverDatabase("reylo_other_id_target", "create table b (id int primary key); insert b values(7)");
+    try {
+      const catalog = new URL(other.url).pathname.slice(1);
+      const remote = `select id from [${catalog}].dbo.b where id = :id`;
+      const out = await declarations(root, { "other.sql": remote });
+      assert.deepEqual(types(out["other.sql"]!), { params: "{ id: number }", row: "{ id: number }" });
+      assert.deepEqual((await db.pool.request().query(`select id from [${catalog}].dbo.b`)).recordset.map((r: { id: number }) => r.id), [7]);
+    } finally {
+      await other.drop();
+    }
+  } finally {
+    await db.drop();
+  }
+});
+
 test("SQL Server: an int, smallint or tinyint parameter takes a whole number or a bigint, which tedious binds as it is, and refuses what it would truncate", () => {
   const bound = { text: "", values: [], marks: undefined };
   for (const v of [3, -0, 3n]) assert.equal(mssqlWriteWhole(v, "id", bound), v);
@@ -160,7 +334,7 @@ test("SQL Server: each parameter is bound as the server typed it, and comes back
     const out = await declarations(root, { "insert.sql": insert });
     assert.equal(
       types(out["insert.sql"]!).params,
-      "{ id: number; flag: boolean; big?: number | bigint | string | null; amount?: string | null; label?: string | null; title?: string | null; raw?: Uint8Array | null; uid?: string | null; day?: string | null; at?: string | null; stamp?: string | null; zoned?: string | null }",
+      '{ id: Id<number, "dbo.t.id">; flag: boolean; big?: number | bigint | string | null; amount?: string | null; label?: string | null; title?: string | null; raw?: Uint8Array | null; uid?: string | null; day?: string | null; at?: string | null; stamp?: string | null; zoned?: string | null }',
     );
     const q = await built(root, "insert", insert);
     const exact = await exactDriver(db);
@@ -637,7 +811,7 @@ test("SQL Server: an ADO.NET connection string, and a named instance whose port 
     };
     for (const [label, connection] of Object.entries(connections)) {
       const out = await declarations(project(connection), { "row.sql": "select id, name, nick from t where id = :id" });
-      assert.deepEqual(types(out["row.sql"]!), { params: "{ id: number }", row: "{ id: number; name: string; nick: string | null }" }, label);
+      assert.deepEqual(types(out["row.sql"]!), { params: '{ id: Id<number, "dbo.t.id"> }', row: '{ id: Id<number, "dbo.t.id">; name: string; nick: string | null }' }, label);
     }
     // A keyword that changes where the connection goes, which Reylo can't honor, is refused by name.
     const out = await transform(project(`${connections["a connection string"]};Failover Partner=elsewhere`), { "row.sql": "select 1 as a" });

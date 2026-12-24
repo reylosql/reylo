@@ -31,8 +31,8 @@ const MAIN = [
   `export const b: string = svc.id;`,
   ``,
 ].join("\n");
-const A = "Type 'string' is not assignable to type 'number'.";
-const B = "Type 'number' is not assignable to type 'string'.";
+const A = `Type 'Id<string, "main.users.id">' is not assignable to type 'number'.`;
+const B = `Type 'Id<number, "main.users.id">' is not assignable to type 'string'.`;
 // Short of the mapper's 30 s sweep, so that an edit only the sweep notices fails.
 const DEADLINE = 15_000;
 

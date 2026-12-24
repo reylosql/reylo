@@ -1,15 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
 import { defineQuery } from "../src/index.ts";
 import { nativeBinary } from "../src/native.ts";
-import { declarations, DRIVERS, handWritten, pgLive, mysqlLive, MODULE, plain, postgresDatabase, closeSessions, mysqlDatabase, ROOT } from "./helpers.ts";
+import { declarations, driver, DRIVERS, handWritten, pgLive, mysqlLive, MODULE, plain, postgresDatabase, closeSessions, mysqlAccount, mysqlDatabase, ROOT } from "./helpers.ts";
 import { on, type AnyQuery } from "./run.ts";
 
 // A query's `sql` is the statement as Reylo sends it to the database, the engine's compiled text,
@@ -114,9 +114,9 @@ test("SQLite: `sql` is the compiled statement and `raw` the file, at run time an
     assert.equal(declared["get_user.sql"]!.split("/**").length, 3, declared["get_user.sql"]!);
     // The parameters are one object type, with no tuple beside it.
     const lines = declared["get_user.sql"]!.split("\n");
-    assert.ok(lines.includes("export type Params = { id: number };"), declared["get_user.sql"]!);
+    assert.ok(lines.includes('export type Params = { id: Id<number, "main.users.id"> };'), declared["get_user.sql"]!);
     assert.ok(!lines.some((line) => line.startsWith("export type Values")), declared["get_user.sql"]!);
-    assert.match(lines.find((line) => line.startsWith("declare const getUser:"))!, /^declare const getUser: Query<\{ id: number \}, \{ id: number; name: string; email: string \| null \}, "maybeOne", "sqlite", QueryError> & /);
+    assert.match(lines.find((line) => line.startsWith("declare const getUser:"))!, /^declare const getUser: Query<\{ id: Id<number, "main\.users\.id"> \}, \{ id: Id<number, "main\.users\.id">; name: string; email: string \| null \}, "maybeOne", "sqlite", QueryError> & /);
     assert.deepEqual(texts(declared["doc.sql"]!).slice(0, 2), [`export declare const sql: ${JSON.stringify(json.default.sql)};`, `export declare const raw: ${JSON.stringify(doc)};`]);
   } finally {
     db.close();
@@ -412,6 +412,216 @@ user.bindParams({ id: post.id });`,
   }
 });
 
+test("Postgres: a list of parameters compared with a key, an IN list or an array of `= any` and `= all`, takes the key's IDs, and nothing less direct does", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_id_lists", `
+    create table authors(id integer primary key);
+    create table posts(id integer primary key, writer integer references authors, editor integer references authors);
+    create table big(id bigint primary key);
+    create table handles(id varchar(20) primary key);
+    create table users(id uuid primary key);
+    create table pending(x integer);
+    alter table pending add foreign key(x) references authors not valid;
+    create table links(x integer references authors references posts);
+    create table members(author integer references authors, post integer references posts, primary key(author, post));
+    create table votes(author integer, post integer, foreign key(author, post) references members);
+    create table prices(id numeric primary key);
+    create view names as select id from authors;
+    create schema archive;
+    create table archive.posts(id integer primary key);
+  `);
+  try {
+    const root = project(own.url, "postgres");
+    const files = await declarations(root, {
+      "any.sql": "select id from posts where writer = any(:ids)",
+      "all.sql": "select id from posts where id = all(:ids)",
+      "in.sql": "select id from posts where id in (:a, :b)",
+      "single.sql": "select id from posts where writer in (:a)",
+      "repeated.sql": "select id from posts where id in (:a, :a) or editor = any(:ids) or (writer = any(:ids))",
+      "join.sql": "select p.id from authors a join posts p on a.id = p.writer and a.id = any(:ids)",
+      "self.sql": "select p.id from posts p join posts q on q.id = p.id where q.writer in (:x, :y)",
+      "update.sql": "update posts set editor = null where writer = any(:ids) returning id",
+      "delete.sql": "delete from posts where id in (:x, :y) returning id",
+      "aliases.sql": "select c.entry from posts c(entry) where c.entry = any(:ids)",
+      "members.sql": "select post from members where author = any(:ids)",
+      "archive.sql": "select archive.posts.id from posts, archive.posts where archive.posts.id = any(:ids)",
+      "big.sql": "select id from big where id = any(:ids) or id in (:a, :b)",
+      "handles.sql": "select id from handles where id = any(:ids) or id in (:a, :b)",
+      "users.sql": "select id from users where id = any(:ids) or id in (:a, :b)",
+      // A row compared with a list of rows compares each field with its own.
+      "row.sql": "select author from members where (author, post) in ((:a, :b))",
+      // Compared with a key in each row of the list, once in the text.
+      "row_left.sql": "select m.post from members m where (:x, m.post) in ((m.author, 1), (m.author, 2))",
+      // The parameter's elements meet the key only through a cast, an expression, another value or another use.
+      "cast.sql": "select id from posts where id = any(:ids::int[])",
+      "built.sql": "select id from posts where id = any(array[:a::int, :b::int])",
+      "mixed.sql": "select id from posts where id in (:a, 1, :b)",
+      "column_item.sql": "select id from posts where id in (:a, writer)",
+      "not_in.sql": "select id from posts where id not in (:a, :b)",
+      "other_operator.sql": "select id from posts where id > all(:ids)",
+      "none_of.sql": "select id from posts where id <> all(:ids) and writer <> :who",
+      "qualified_operator.sql": "select id from posts where id operator(pg_catalog.=) any(:ids)",
+      "other_use.sql": "select id from posts where id = any(:ids) and cardinality(:ids) > 0",
+      "two_keys.sql": "select id from posts where id = any(:ids) or writer = any(:ids)",
+      "reversed.sql": "select id from posts where :id = any(array[id, writer])",
+      "subquery.sql": "select id from authors where id in (select writer from posts where writer = any(:ids))",
+      "expression.sql": "select id from posts where id + 0 = any(:ids)",
+      "row_hidden.sql": "select m.post from members m where (:x, m.post) in ((m.author, 1), (m.author, 2)) or exists (select from posts p where p.id = :x)",
+      // Columns that are no single key's.
+      "view.sql": "select id from names where id = any(:ids)",
+      "unvalidated.sql": "select x from pending where x = any(:ids)",
+      "two_targets.sql": "select x from links where x in (:a, :b)",
+      "composite.sql": "select author from votes where author = any(:ids)",
+      "numeric.sql": "select id from prices where id = any(:ids)",
+      "derived.sql": "select id from (select id from posts) t where id = any(:ids)",
+      "shadow.sql": "with posts as (select id::int from public.posts) select id from posts where id = any(:ids)",
+    });
+    const author = 'Id<number, "public.authors.id">';
+    const post = 'Id<number, "public.posts.id">';
+    const params = (file: string) => files[file + ".sql"]!.split("\n").find((line) => line.startsWith("export type Params = "));
+    for (const [file, expected] of Object.entries({
+      any: `{ ids: ${author}[] }`,
+      all: `{ ids: ${post}[] }`,
+      in: `{ a: ${post}; b: ${post} }`,
+      not_in: `{ a: ${post}; b: ${post} }`,
+      none_of: `{ ids: ${post}[]; who: ${author} }`,
+      single: `{ a: ${author} }`,
+      repeated: `{ a: ${post}; ids: ${author}[] }`,
+      join: `{ ids: ${author}[] }`,
+      self: `{ x: ${author}; y: ${author} }`,
+      update: `{ ids: ${author}[] }`,
+      delete: `{ x: ${post}; y: ${post} }`,
+      aliases: `{ ids: ${post}[] }`,
+      members: `{ ids: ${author}[] }`,
+      archive: '{ ids: Id<number, "archive.posts.id">[] }',
+      big: '{ ids: Id<number | bigint | string, "public.big.id">[]; a: Id<number | bigint | string, "public.big.id">; b: Id<number | bigint | string, "public.big.id"> }',
+      handles: '{ ids: Id<string, "public.handles.id">[]; a: Id<string, "public.handles.id">; b: Id<string, "public.handles.id"> }',
+      users: '{ ids: Id<string, "public.users.id">[]; a: Id<string, "public.users.id">; b: Id<string, "public.users.id"> }',
+      row: `{ a: ${author}; b: ${post} }`,
+      row_left: `{ x: ${author} }`,
+    })) {
+      assert.equal(params(file), `export type Params = ${expected};`, file);
+    }
+    for (const file of ["cast", "built", "mixed", "column_item", "other_operator", "qualified_operator", "other_use", "two_keys", "reversed", "subquery", "expression", "row_hidden", "view", "unvalidated", "two_targets", "composite", "numeric", "derived", "shadow"]) {
+      assert.doesNotMatch(params(file)!, /Id</, file);
+    }
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("Postgres: an ID list takes its key's IDs on pg and postgres.js, in a fresh and an incremental type check, as the project file sets it", { skip: pgLive || (!existsSync(join(DRIVERS, "pg")) && "lab/drivers is not installed") }, async () => {
+  const own = await postgresDatabase("reylo_id_list_check", `
+    create table authors(id integer primary key);
+    create table posts(id integer primary key, writer integer not null references authors);
+    create table big(id bigint primary key);
+    insert into authors values (1), (2);
+    insert into posts values (1, 2), (2, 1);
+    insert into big values (1);
+  `);
+  const queries = {
+    "author.sql": "select id from authors where id = :id",
+    "post.sql": "select id, writer from posts where id = :id",
+    "by_writers.sql": "select id from posts where writer = any(:ids) order by id",
+    "by_ids.sql": "select id from posts where id in (:a, :b) order by id",
+    "big.sql": "select id from big where id = any(:ids)",
+  };
+  try {
+    const { root, tsc } = tscProject(undefined, {
+      ...queries,
+      ".reylo.yaml": "js: {}\n",
+      "main.ts": `import type { Reylo as Pg } from "reylo/pg";
+import type { Reylo as PostgresJs } from "reylo/postgres";
+import author from "./author.sql";
+import post from "./post.sql";
+import byWriters from "./by_writers.sql";
+import byIds from "./by_ids.sql";
+import big from "./big.sql";
+declare const client: Pg;
+declare const sql: PostgresJs;
+const a = await client.run(author, { id: 1 });
+const p = await sql.run(post, { id: 1 });
+if (a && p) {
+  await client.run(byWriters, { ids: [a.id, p.writer, 3] });
+  await sql.run(byWriters, { ids: [] });
+  await sql.run(byIds, { a: p.id, b: 2 });
+  big.bindParams({ ids: [1, 2n, "3"] });
+  const authors: (typeof a.id)[] = [a.id];
+  byWriters.bindParams({ ids: authors });
+  const plain: number[] = [1];
+  byWriters.bindParams({ ids: plain });
+  await client.run(byWriters, { ids: [p.id] });
+  await sql.run(byWriters, { ids: [a.id, p.id] });
+  await client.run(byIds, { a: a.id, b: p.id });
+  const posts: (typeof p.id)[] = [p.id];
+  byWriters.bindParams({ ids: posts });
+  const wrong: (typeof p.id)[] = authors;
+}
+`,
+    }, own.url);
+    for (const name of ["pg", "postgres", "@types/pg"]) {
+      mkdirSync(join(root, "node_modules", dirname(name)), { recursive: true });
+      symlinkSync(join(DRIVERS, name), join(root, "node_modules", name));
+    }
+    const check = () => tsc("--incremental", "--tsBuildInfoFile", "app.tsbuildinfo");
+    const lines = (out: string[]) => out.flatMap((line) => /^\w+\.ts\((\d+),\d+\): error /.exec(line)?.slice(1).map(Number) ?? []);
+    // An ID of the other key: in an array, beside the right one, in an IN list, and an array typed by either.
+    const wrongLines = [21, 22, 23, 25, 26];
+    const fresh = tsc();
+    assert.deepEqual(lines(fresh), wrongLines, fresh.join("\n"));
+    assert.match(fresh.join("\n"), /main\.ts\(21,\d+\): error TS2322: .*public\.posts\.id.*public\.authors\.id/);
+    const branded = check();
+    assert.deepEqual(branded, fresh);
+    writeFileSync(join(root, ".reylo.yaml"), "js:\n  brand_ids: false\n");
+    assert.deepEqual(check(), []);
+    // Arrays that nest, and a codec, keep the IDs at each element.
+    writeFileSync(join(root, ".reylo.yaml"), "allow_nested_arrays: true\njs:\n  codecs:\n    decimal: number\n");
+    writeFileSync(join(root, "main.ts"), readFileSync(join(root, "main.ts"), "utf8").replace(`big.bindParams({ ids: [1, 2n, "3"] });`, `big.bindParams({ ids: [[1, 2n], ["3"]] });`));
+    assert.deepEqual(lines(check()), wrongLines);
+    const nested = await declarations(root, { "big.sql": queries["big.sql"], "by_writers.sql": queries["by_writers.sql"] });
+    assert.ok(nested["big.sql"]!.includes('export type Params = { ids: NestedArray<Id<number | bigint | string, "public.big.id">> };'), nested["big.sql"]!);
+    assert.ok(nested["by_writers.sql"]!.includes('export type Params = { ids: NestedArray<Id<number, "public.authors.id">> };'), nested["by_writers.sql"]!);
+    // `reylo generate:typescript` writes the lists as the content mapper declares them.
+    writeFileSync(join(root, ".reylo.yaml"), "js: {}\n");
+    mkdirSync(join(root, "sql"));
+    for (const [name, text] of Object.entries(queries)) writeFileSync(join(root, "sql", name), text);
+    const generated = spawnSync(nativeBinary(), ["generate:typescript", "sql", "--out", "queries.ts"], { cwd: root, encoding: "utf8" });
+    assert.equal(generated.status, 0, generated.stderr);
+    assert.match(readFileSync(join(root, "queries.ts"), "utf8"), /type Params = \{ ids: Id<number, "public\.authors\.id">\[\] \}/);
+    writeFileSync(join(root, "generated.ts"), `import { author, post, byWriters, byIds } from "./queries.ts";
+declare const a: author.Row;
+declare const p: post.Row;
+byWriters.bindParams({ ids: [a.id, p.writer, 3] });
+byIds.bindParams({ a: p.id, b: 2 });
+byWriters.bindParams({ ids: [p.id] });
+byIds.bindParams({ a: a.id, b: p.id });
+`);
+    writeFileSync(join(root, "tsconfig.json"), readFileSync(join(root, "tsconfig.json"), "utf8").replace(`"main.ts"`, `"generated.ts"`));
+    const fromGenerated = tsc();
+    assert.deepEqual(lines(fromGenerated), [6, 7], fromGenerated.join("\n"));
+    // The lists bind as they did: the brand is a type alone.
+    const pg = driver("pg");
+    const client = new pg.Client({ connectionString: own.url });
+    await client.connect();
+    try {
+      const byWriters = await built(root, "by_writers", queries["by_writers.sql"]);
+      const byIds = await built(root, "by_ids", queries["by_ids.sql"]);
+      const big = await built(root, "big", queries["big.sql"]);
+      for (const db of [client, own.sql]) {
+        assert.deepEqual([...((await on(db).run(byWriters.default, { ids: [1, 2] })) as object[])].map((r) => ({ ...r })), [{ id: 1 }, { id: 2 }]);
+        assert.deepEqual([...((await on(db).run(byWriters.default, { ids: [] })) as object[])], []);
+        assert.deepEqual([...((await on(db).run(byIds.default, { a: 2, b: 2 })) as object[])].map((r) => ({ ...r })), [{ id: 2 }]);
+        assert.equal(((await on(db).run(big.default, { ids: [1n, "2"] })) as object[]).length, 1);
+      }
+    } finally {
+      await client.end();
+    }
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("Postgres: a custom equality operator does not identify its parameter with a key", { skip: pgLive }, async () => {
   const own = await postgresDatabase("reylo_id_operator", `
     create table tags(id varchar(20) primary key);
@@ -421,10 +631,311 @@ test("Postgres: a custom equality operator does not identify its parameter with 
   try {
     const files = await declarations(project(own.url, "postgres"), {
       "prefix.sql": "select id from tags where :prefix = id",
+      "any.sql": "select id from tags where id = any(:ids)",
+      "in.sql": "select id from tags where id in (:a, :b)",
     });
     const text = files["prefix.sql"]!;
     assert.ok(text.includes("export type Params = { prefix: string };"), text);
     assert.ok(text.includes('export type Row = { id: Id<string, "public.tags.id"> };'), text);
+    assert.ok(files["any.sql"]!.includes("export type Params = { ids: string[] };"), files["any.sql"]!);
+    assert.ok(files["in.sql"]!.includes("export type Params = { a: string; b: string };"), files["in.sql"]!);
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+  // An equality of a user's ahead of the built-in on the search path.
+  const shadowed = await postgresDatabase("reylo_id_shadowed", `
+    create table authors(id integer primary key);
+    create table posts(writer integer references authors);
+    create function same(integer, integer) returns boolean language sql immutable as 'select $1 = $2';
+    create operator public.= (leftarg = integer, rightarg = integer, function = same);
+  `);
+  try {
+    await shadowed.sql.unsafe(`alter database ${new URL(shadowed.url).pathname.slice(1)} set search_path = public, pg_catalog`);
+    const files = await declarations(project(shadowed.url, "postgres"), {
+      "one.sql": "select writer from posts where writer = :id",
+      "any.sql": "select writer from posts where writer = any(:ids)",
+      "in.sql": "select writer from posts where writer in (:a, :b)",
+    });
+    for (const [file, expected] of Object.entries({ one: "{ id: number }", any: "{ ids: number[] }", in: "{ a: number; b: number }" })) {
+      assert.ok(files[file + ".sql"]!.includes(`export type Params = ${expected};`), files[file + ".sql"]!);
+    }
+  } finally {
+    await closeSessions();
+    await shadowed.drop();
+  }
+});
+
+test("MySQL: a bare read, write or equality of a key's column shares the key's identity, and nothing else does", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_ids", `
+    create table authors(id int primary key, handle varchar(20) not null unique);
+    create table posts(id int primary key, writer int, foreign key (writer) references authors(id));
+    create table tags(id varchar(20) primary key);
+    create table post_tags(post int, tag varchar(20), primary key (post, tag), foreign key (post) references posts(id), foreign key (tag) references tags(id));
+    create table profiles(author int primary key, foreign key (author) references authors(id));
+    create table likes(profile int, foreign key (profile) references profiles(author));
+    create table pairs(x int, y int, primary key (x, y));
+    create table pair_refs(x int, y int, foreign key (x, y) references pairs(x, y));
+    create table inline(author int references authors(id));
+    create table handles(handle varchar(20), foreign key (handle) references authors(handle));
+    create table drafts(id int primary key, note int invisible, writer int, foreign key (writer) references authors(id));
+    create table hidden_posts(id int invisible primary key, writer int, foreign key (writer) references authors(id));
+    create table flags(id tinyint(1) primary key);
+    create table twice(author int, constraint first_author foreign key (author) references authors(id), constraint second_author foreign key (author) references authors(id));
+    create table \`odd.name\`(\`key\` int primary key);
+    create table big(id bigint unsigned primary key);
+    create view author_names as select id from authors;
+    create table sessions(id int primary key, \`current_user\` varchar(20) not null, foreign key (\`current_user\`) references tags(id));
+    create table switches(id int primary key, \`@@version\` varchar(20) not null, foreign key (\`@@version\`) references tags(id));
+    create table shares(id int primary key, owner bigint unsigned not null, foreign key (owner) references big(id));
+  `);
+  try {
+    const root = project(own.url, "mysql2");
+    const files = await declarations(root, {
+      "read.sql": "select p.writer as id, p.id as writer from posts p where :author = p.writer and p.id = :post",
+      "write.sql": "insert into posts(writer, id) values (:author, :post)",
+      "positional.sql": "insert into drafts values (:draft, :author)",
+      "set.sql": "insert into posts set id = :post, writer = :author",
+      "upsert.sql": "insert into posts(id) values (:post) on duplicate key update writer = :author",
+      "update.sql": "update posts set writer = :author where id = :post",
+      "delete.sql": "delete from posts where writer <=> :author",
+      "delete_using.sql": "delete from posts using authors as posts where posts.id = :author",
+      "star_alias.sql": "select d.id from (select p.*, p.writer as id from hidden_posts p) d where d.id = :author",
+      "star_expression.sql": "select d.id from (select p.*, p.writer + 1 as id from hidden_posts p) d where d.id = :v",
+      "insert_values.sql": "insert into shares(id, owner) values (:id, :who)",
+      "insert_select.sql": "insert into shares(id, owner) select :id, :who",
+      "union_key.sql": "select d.writer from (select writer from posts union all select writer from hidden_posts) d where d.writer = :author",
+      "union_keys.sql": "select d.writer from (select writer from posts union all select id from posts) d where d.writer = :v",
+      "union_twice.sql": "select d.dst from (select writer as src, id as dst from posts union all select p.id, a.id from posts p join authors a on a.id = p.writer) d where d.dst = :v",
+      "renamed_twice.sql": "select d.y from (select p.id, a.id from posts p join authors a on a.id = p.writer) as d(x, y) where d.y = :author",
+      "renamed_wide.sql": "with d(low, high) as (select a.id, b.id from big a join big b on b.id > a.id) select high from d where high > :v and low = :who",
+      "bare_wide.sql": "select s.id, b.id as owner_id from shares s join big b on b.id = s.owner where owner = :who",
+      "called_bare.sql": "select id from sessions where current_user = :who",
+      "called_aliased.sql": "select id from (select id, current_user as actor from sessions) d where d.actor = :who",
+      "called_cte.sql": "with d as (select id, current_user as actor from sessions) select id from d where actor = :who",
+      "called_quoted_aliased.sql": "select id from (select id, `current_user` as actor from sessions) d where d.actor = :who",
+      "variable_aliased.sql": "select id from (select id, @@version as actor from switches) d where d.actor = :who",
+      "variable_quoted.sql": "select id from (select id, `@@version` as actor from switches) d where d.actor = :who",
+      "called_quoted.sql": "select id from sessions where `current_user` = :who",
+      "star_window.sql": "select id from (select b.*, row_number() over (order by b.id) as rn from big b) d where id = :id",
+      "bare_join.sql": "select p.id from posts p join authors a on a.id = p.writer where writer = :author",
+      "using_star.sql": "select p.*, a.id as author_id from posts p join authors a using (id)",
+      "using_bare.sql": "select id, writer from posts p join authors a using (id) where writer = :author",
+      "text_cast.sql": "select id from tags where id = :tag::text",
+      "mixed_cast.sql": "select id from tags where id = :tag or id = :tag::varchar(20)",
+      "in.sql": "select id from posts where id in (:a, ((:b)))",
+      "not_in.sql": "select id from posts where id not in (:a)",
+      "unequal.sql": "select id from posts where id <> :a",
+      "ordered.sql": "select id from posts where id > :b or id between :c and :d",
+      "negated.sql": "select id from posts where not (id = :a)",
+      "cast.sql": "select id from posts where id = cast(:x as signed)",
+      "mixed.sql": "select cast(id as signed) as cast_id, writer + 0 as expr from posts where id = :x or writer = :x",
+      "other_use.sql": "select id from authors where id = :x or id + 1 = :x",
+      "same.sql": "select id from authors where id = :x or id = :x",
+      "junction.sql": "select post, tag from post_tags where post = :post and tag = :tag",
+      "joined.sql": "select p.*, a.id as author_id from posts p join authors a on a.id = p.writer where a.id = :author",
+      "star.sql": "select * from drafts where id = :draft",
+      "using.sql": "select p.id from posts p join authors a using (id) where p.id = :id",
+      "merged.sql": "select id from posts p join authors a using (id) where id = :id",
+      "derived.sql": "select id from (select id from posts) t where id = :id",
+      "cte.sql": "with t as (select id from posts) select id from t where id = :id",
+      "union.sql": "select id from posts where id = :post union all select id from authors where id = :author",
+      "having.sql": "select id from posts group by id having id = :id",
+      "case.sql": "select ID from posts where ID = :id",
+      "quoted.sql": "select `key` from `odd.name` where `key` = :key",
+      "view.sql": "select id from author_names where id = :id",
+      "two_roles.sql": "select author from profiles where author = :id",
+      "to_two_roles.sql": "select profile from likes where profile = :id",
+      "composite.sql": "select x from pairs where x = :x",
+      "composite_ref.sql": "select x from pair_refs where x = :x",
+      "inline.sql": "select author from inline where author = :id",
+      "unique_ref.sql": "select handle from handles where handle = :handle",
+      "flags.sql": "select id from flags where id = :id",
+      "twice.sql": "select author from twice where author = :id",
+      "big.sql": "select id from big where id = :id",
+    });
+    const author = 'Id<number, "authors.id">';
+    const post = 'Id<number, "posts.id">';
+    const tag = 'Id<string, "tags.id">';
+    const draft = 'Id<number, "drafts.id">';
+    const has = (file: string, text: string) => assert.ok(files[file]!.includes(text), `${file}: ${text}\n${files[file]}`);
+    has("read.sql", `export type Row = { id: ${author}; writer: ${post} };`);
+    has("read.sql", `export type Params = { author: ${author}; post: ${post} };`);
+    has("write.sql", `export type Params = { author?: ${author} | null; post: ${post} };`);
+    has("update.sql", `export type Params = { author?: ${author} | null; post: ${post} };`);
+    for (const file of ["set.sql", "upsert.sql"]) has(file, `export type Params = { post: ${post}; author?: ${author} | null };`);
+    has("positional.sql", `export type Params = { draft: ${draft}; author?: ${author} | null };`);
+    has("delete.sql", `export type Params = { author: ${author} };`);
+    for (const file of ["delete_using.sql", "star_alias.sql"]) has(file, `export type Params = { author: ${author} };`);
+    assert.doesNotMatch(files["star_expression.sql"]!, /Id</);
+    // Without quotes, `current_user` is the function and `@@version` the variable, even beside a column of that name.
+    for (const file of ["called_bare", "called_aliased", "called_cte", "variable_aliased"]) assert.doesNotMatch(/export type Params = .*/.exec(files[file + ".sql"]!)![0], /Id</, file);
+    for (const file of ["called_quoted", "called_quoted_aliased", "variable_quoted"]) has(file + ".sql", `export type Params = { who: ${tag} };`);
+    for (const file of ["insert_values.sql", "insert_select.sql"]) has(file, 'export type Params = { id: Id<number, "shares.id">; who: Id<number | bigint | string, "big.id"> };');
+    // An ID past 2^53 goes back in as the read of it returned it.
+    await own.db.query("insert into big values (9007199254740993)");
+    const wide = await built(root, "wide", "select id from big where id = :id");
+    const give = await built(root, "give", "insert into shares(id, owner) select :id, :who");
+    const given = await built(root, "given", "select owner from shares where id = :id");
+    const found = (await on(own.db).run(wide.default, { id: 9007199254740993n })) as { id: bigint };
+    await on(own.db).run(give.default, { id: 1, who: found.id });
+    assert.equal(((await on(own.db).run(given.default, { id: 1 })) as { owner: bigint }).owner, 9007199254740993n);
+    // Two columns of one name in a later arm, or under a column list, are told apart by their place.
+    for (const file of ["union_key.sql", "renamed_twice.sql"]) has(file, `export type Params = { author: ${author} };`);
+    for (const file of ["union_keys.sql", "union_twice.sql"]) has(file, "export type Params = { v: number };");
+    has("renamed_wide.sql", 'export type Params = { v: number | bigint | string; who: Id<number | bigint | string, "big.id"> };');
+    has("bare_wide.sql", 'export type Params = { who: Id<number | bigint | string, "big.id"> };');
+    has("bare_wide.sql", 'owner_id: Id<bigint, "big.id">');
+    has("star_window.sql", 'export type Params = { id: Id<number | bigint | string, "big.id"> };');
+    has("bare_join.sql", `export type Params = { author: ${author} };`);
+    has("using_star.sql", `export type Row = { id: ${post}; writer: ${author} | null; author_id: ${author} };`);
+    has("using_bare.sql", `export type Params = { author: ${author} };`);
+    has("using_bare.sql", `export type Row = { id: number; writer: ${author} };`);
+    for (const file of ["text_cast.sql", "mixed_cast.sql"]) {
+      has(file, `export type Row = { id: ${tag} };`);
+      has(file, "export type Params = { tag: string };");
+    }
+    has("in.sql", `export type Params = { a: ${post}; b: ${post} };`);
+    has("junction.sql", `export type Params = { post: ${post}; tag: ${tag} };`);
+    has("junction.sql", `export type Row = { post: ${post}; tag: ${tag} };`);
+    has("joined.sql", `export type Row = { id: ${post}; writer: ${author} | null; author_id: ${author} };`);
+    has("joined.sql", `export type Params = { author: ${author} };`);
+    has("star.sql", `export type Row = { id: ${draft}; writer: ${author} | null };`);
+    for (const file of ["using.sql", "having.sql"]) for (const type of ["Params", "Row"]) has(file, `export type ${type} = { id: ${post} };`);
+    has("case.sql", `export type Params = { id: ${post} };`);
+    has("case.sql", `export type Row = { ID: ${post} };`);
+    for (const file of ["derived.sql", "cte.sql"]) has(file, `export type Params = { id: ${post} };`);
+    has("union.sql", `export type Params = { post: ${post}; author: ${author} };`);
+    for (const type of ["Params", "Row"]) has("quoted.sql", `export type ${type} = { key: Id<number, "\`odd.name\`.key"> };`);
+    has("big.sql", 'export type Params = { id: Id<number | bigint | string, "big.id"> };');
+    has("big.sql", 'export type Row = { id: Id<bigint, "big.id"> };');
+    for (const file of ["not_in", "unequal", "negated"]) has(file + ".sql", `export type Params = { a: ${post} };`);
+    // A use that is no bare equality or its negation, of a column of no single key, or of two keys at once.
+    for (const file of ["ordered", "cast", "other_use", "mixed", "merged", "view", "two_roles", "to_two_roles", "composite", "composite_ref", "inline", "unique_ref", "flags", "twice"]) {
+      const text = files[file + ".sql"]!;
+      assert.doesNotMatch(/export type Params = .*/.exec(text)?.[0] ?? "", /Id</, file);
+      if (["ordered", "cast"].includes(file)) has(file + ".sql", `export type Row = { id: ${post} };`);
+      else if (file === "other_use") has("other_use.sql", `export type Row = { id: ${author} };`);
+      else assert.doesNotMatch(text, /Id</, file);
+    }
+    // A derived table's, a WITH query's or a set operation's column is no table's.
+    for (const file of ["derived", "cte", "union"]) assert.doesNotMatch(/export type Row = .*/.exec(files[file + ".sql"]!)?.[0] ?? "", /Id</, file);
+    const lookup = "select id from authors where id = :id";
+    const printed = spawnSync(nativeBinary(), ["analyze", "--format", "typescript", "--url", own.url, "--sql", lookup], { cwd: root, encoding: "utf8" });
+    assert.equal(printed.status, 0, printed.stderr);
+    assert.match(printed.stdout, /authors\.id/);
+    const { tsc } = tscProject(undefined, {
+      "author.sql": lookup,
+      "printed.ts": `${printed.stdout}
+declare const row: NonNullable<Returns>;
+declare const post: import("./post.sql").Row;
+const ok: Params = { id: row.id };
+// @ts-expect-error the CLI's parameter must reject the mapper's post ID
+const wrong: Params = { id: post.id };`,
+      "post.sql": "select id, writer from posts where id = :id",
+      "add.sql": "insert into post_tags(post, tag) values (:post, :tag)",
+      "tag.sql": "select id from tags where id = :id",
+      "main.ts": `import author from "./author.sql";
+import post from "./post.sql";
+import tag from "./tag.sql";
+import add from "./add.sql";
+declare const db: import("reylo/mysql2").Reylo;
+const a = await db.run(author, { id: 1 });
+const p = await db.run(post, { id: 1 });
+const t = await db.run(tag, { id: "x" });
+if (a && p && t) {
+  add.bindParams({ post: p.id, tag: t.id });
+  // @ts-expect-error a post's writer is an author, not a post
+  await db.run(post, { id: p.writer! });
+  // @ts-expect-error an author is not a post
+  await db.run(post, { id: a.id });
+  author.bindParams({ id: p.writer! });
+  const widened: number = a.id;
+  author.bindParams({ id: widened });
+}`,
+    }, own.url);
+    assert.deepEqual(tsc(), []);
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("MySQL: an ID type follows a foreign key moved to another column, past the cached analysis, and a column grant that hides a key's part", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_ids_moved", `
+    create table parent(id int primary key);
+    create table child(a int, b int, key (a), key (b), constraint fk foreign key (a) references parent(id));
+    create table pairs(x int, y int, primary key (x, y));
+    insert into pairs values (1, 1), (1, 2);
+  `);
+  const name = new URL(own.url).pathname.slice(1);
+  // An account granted this database alone, so that the fingerprint holds still while other tests
+  // make and drop theirs: only the change here can move it.
+  const user = `reylo_ids_${process.pid}`;
+  const account = await mysqlAccount(own.db, user, [name]);
+  const narrow = `reylo_ids_narrow_${process.pid}`;
+  await own.db.query(`drop user if exists '${narrow}'@'%'`);
+  await own.db.query(`create user '${narrow}'@'%'`);
+  try {
+    const root = project(account.url(name), "mysql2");
+    const queries = { "child.sql": "select a, b from child where a = :a and b = :b" };
+    const parent = 'Id<number, "parent.id">';
+    const before = (await declarations(root, queries))["child.sql"]!;
+    assert.ok(before.includes(`export type Params = { a: ${parent}; b: number };`), before);
+    await closeSessions();
+    await own.db.query("alter table child drop foreign key fk");
+    await own.db.query("alter table child add constraint fk foreign key (b) references parent(id)");
+    const after = (await declarations(root, queries))["child.sql"]!;
+    assert.ok(after.includes(`export type Params = { a: number; b: ${parent} };`), after);
+    assert.ok(after.includes(`export type Row = { a: number; b: ${parent} };`), after);
+    await closeSessions();
+    // An account that may read x alone of PRIMARY KEY (x, y) sees x alone in key_column_usage,
+    // while two rows share an x: x is no key's.
+    await own.db.query(`grant select (x) on \`${name}\`.pairs to '${narrow}'@'%'`);
+    const url = new URL(account.url(name));
+    url.username = narrow;
+    const pairs = (await declarations(project(url.href, "mysql2"), { "pairs.sql": "select x from pairs where x = :x" }))["pairs.sql"]!;
+    assert.doesNotMatch(pairs, /Id</);
+  } finally {
+    await closeSessions();
+    await own.db.query(`drop user if exists '${narrow}'@'%'`);
+    await account.drop();
+    await own.drop();
+  }
+});
+
+test("MySQL: js.brand_ids false types every ID plainly, in the mapper and the CLI", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_brand_ids", "create table users(id varchar(36) primary key); create table posts(id varchar(36) primary key, author varchar(36) not null, foreign key (author) references users(id))");
+  try {
+    const queries = {
+      "user.sql": "select id from users where id = :id",
+      "post.sql": "select id, author from posts where id = :id",
+    };
+    const { root, tsc } = tscProject(undefined, {
+      ...queries,
+      ".reylo.yaml": "js: {}\n",
+      "main.ts": `import user from "./user.sql";
+import type { Row } from "./post.sql";
+declare const post: Row;
+user.bindParams({ id: post.author });
+user.bindParams({ id: post.id });`,
+    }, own.url);
+    const check = () => tsc("--incremental", "--tsBuildInfoFile", "app.tsbuildinfo");
+    const branded = check();
+    assert.equal(branded.filter((line) => line.includes("error TS")).length, 1);
+    assert.match(branded.join("\n"), /main\.ts\(5,\d+\): error TS2322: .*posts\.id.*users\.id/);
+    writeFileSync(join(root, ".reylo.yaml"), "js:\n  brand_ids: false\n");
+    assert.deepEqual(check(), []);
+    const files = await declarations(root, queries);
+    for (const text of Object.values(files)) {
+      assert.doesNotMatch(text, /~reylo:id|Id</);
+      assert.match(text, /export type Params = \{ id: string \}/);
+    }
+    const printed = spawnSync(nativeBinary(), ["analyze", "--format", "typescript", "--url", own.url, "--sql", queries["post.sql"]], { cwd: root, encoding: "utf8" });
+    assert.equal(printed.status, 0, printed.stderr);
+    assert.doesNotMatch(printed.stdout, /Id</);
+    writeFileSync(join(root, ".reylo.yaml"), "js:\n  brand_ids: true\n");
+    assert.deepEqual(check(), branded);
   } finally {
     await closeSessions();
     await own.drop();
@@ -785,7 +1296,7 @@ test("SQLite: a query nothing typed reports its own error alone, not one at each
   const { tsc } = tscProject("create table users (id integer primary key, name text not null)", files);
   assert.deepEqual(tsc(), [
     "get_user.sql(1,12): error reylo6: no such column: nmae",
-    "main.ts(10,45): error TS2339: Property 'nope' does not exist on type '{ id: number; name: string; }'.",
+    `main.ts(10,45): error TS2339: Property 'nope' does not exist on type '{ id: Id<number, "main.users.id">; name: string; }'.`,
     "main.ts(9,14): error TS2322: Type 'string' is not assignable to type 'number'.",
   ]);
 });
@@ -834,4 +1345,157 @@ test("SQLite: an incremental tsc checks a query and the files that import it aga
   // Neither file's text changes: the schema does, which TypeScript keeps no record of but the identity the mapper gives it.
   db("alter table users drop column name; alter table users add column name integer not null default 0; alter table users add column nope text");
   assert.deepEqual(incremental(), ["main.ts(4,14): error TS2322: Type 'number' is not assignable to type 'string'."]);
+});
+
+const SQLITE_IDS = `
+  create table accounts (id integer primary key, name text not null, handle text unique);
+  create table events (id integer primary key, owner integer not null references accounts(id), reviewer integer references accounts, handle text references accounts(handle));
+  create table tags (id text primary key) without rowid;
+  create table labels (event integer not null references events, tag text not null references tags, primary key (event, tag));
+  create view owners as select id, owner from events;
+`;
+
+test("SQLite: a key and a foreign key to it share an ID type, in the declaration and the type check", async () => {
+  const queries = {
+    "account.sql": "select id, name from accounts where id = :id",
+    "event.sql": "select id, owner, reviewer, handle from events where id = :id",
+    "by_owner.sql": "select id from events where owner = :owner",
+    "some.sql": "select id from accounts where id in (:a, :b)",
+    "move.sql": "update events set owner = :owner where id = :id returning owner",
+    "label.sql": "insert into labels (event, tag) values (:event, :tag) returning *",
+    "either.sql": "select id from events where owner = :who or reviewer = :who",
+    "cast.sql": "select cast(id as integer) as id from events where id = cast(:id as integer)",
+    "view.sql": "select owner from owners where owner = :owner",
+    "union.sql": "select id from events where owner = :id union all select id from accounts where id = :id",
+  };
+  const { root, tsc } = tscProject(SQLITE_IDS, {
+    ...queries,
+    "main.ts": `import account from "./account.sql";
+import event from "./event.sql";
+import byOwner from "./by_owner.sql";
+import some from "./some.sql";
+import move from "./move.sql";
+import label from "./label.sql";
+import either from "./either.sql";
+import cast from "./cast.sql";
+import view from "./view.sql";
+declare const db: import("reylo/node-sqlite").Reylo;
+const a = db.run(account, { id: 1 });
+const e = db.run(event, { id: Number("1") });
+if (a && e) {
+  db.run(byOwner, { owner: a.id });
+  db.run(byOwner, { owner: e.owner });
+  db.run(move, { owner: e.reviewer ?? a.id, id: e.id });
+  db.run(some, { a: a.id, b: 2 });
+  db.run(label, { event: e.id, tag: "x" });
+  db.run(either, { who: e.owner });
+  db.run(cast, { id: a.id });
+  db.run(view, { owner: e.id });
+  // @ts-expect-error an event is not an account
+  db.run(byOwner, { owner: e.id });
+  // @ts-expect-error nor in an IN list
+  db.run(some, { a: e.id, b: a.id });
+  // @ts-expect-error the two are swapped
+  db.run(move, { owner: e.id, id: a.id });
+  // @ts-expect-error a parameter written twice takes the key both uses take
+  db.run(either, { who: e.id });
+  // @ts-expect-error the two rows' ID types disagree outside a query call too
+  const wrong: typeof a.id = e.id;
+  const widened: number = e.id;
+  db.run(account, { id: widened });
+}
+`,
+  });
+  try {
+    assert.deepEqual(tsc(), []);
+    const files = await declarations(root, queries);
+    const account = 'Id<number, "main.accounts.id">';
+    const event = 'Id<number, "main.events.id">';
+    const tag = 'Id<string, "main.tags.id">';
+    // A key read whole, or a foreign key to it; a unique key that is not the primary key is none.
+    assert.ok(files["event.sql"]!.includes(`export type Row = { id: ${event}; owner: ${account}; reviewer: ${account} | null; handle: string | null };`), files["event.sql"]!);
+    assert.ok(files["event.sql"]!.includes(`export type Params = { id: ${event} };`), files["event.sql"]!);
+    assert.ok(files["some.sql"]!.includes(`export type Params = { a: ${account}; b: ${account} };`), files["some.sql"]!);
+    assert.ok(files["move.sql"]!.includes(`export type Params = { owner: ${account}; id: ${event} };`), files["move.sql"]!);
+    assert.ok(files["move.sql"]!.includes(`export type Row = { owner: ${account} };`), files["move.sql"]!);
+    assert.ok(files["label.sql"]!.includes(`export type Params = { event: ${event}; tag: ${tag} };`), files["label.sql"]!);
+    assert.ok(files["label.sql"]!.includes(`export type Row = { event: ${event}; tag: ${tag} };`), files["label.sql"]!);
+    assert.ok(files["either.sql"]!.includes(`export type Params = { who: ${account} };`), files["either.sql"]!);
+    // A cast, a view and a compound keep the plain type, while each use of a parameter there
+    // can still compare it with a key.
+    for (const file of ["cast.sql", "view.sql"]) assert.doesNotMatch(files[file]!, /Id</, file);
+    assert.ok(files["union.sql"]!.includes(`export type Params = { id: ${account} };\nexport type Row = { id: number };`), files["union.sql"]!);
+  } finally {
+    await closeSessions();
+  }
+});
+
+test("SQLite: a qualified star keeps the integer type but not a choice between two different keys", async () => {
+  const { root } = tscProject(`
+    create table a (id integer primary key);
+    create table b (id integer primary key);
+    insert into b values (7);
+    create view v as select a.* from a right join b using(id);
+  `, {});
+  const db = new DatabaseSync(join(root, "app.db"));
+  try {
+    const queries = {
+      right: "select a.* from a right join b using(id)",
+      full: "select a.* from a full join b using(id)",
+      natural: "select a.* from a natural right join b",
+      derived: "select a.* from a full join (select id from b) x using(id)",
+      first: "select * from v",
+      again: "select id from v",
+      explicit: "select a.id from a right join b using(id)",
+    };
+    const declarationsByFile = await declarations(root, Object.fromEntries(Object.entries(queries).map(([name, sql]) => [name + ".sql", sql])));
+    // Before 3.54 an unmatched row can supply b's id even when the statement names a.*.
+    const version = String(db.prepare("select sqlite_version() as v").get()!.v);
+    const merged = /^3\.(\d+)\./.exec(version);
+    assert.ok(merged, version);
+    for (const [name, sql] of Object.entries(queries)) {
+      const type = name === "explicit" ? 'Id<number, "main.a.id">' : "number";
+      const text = declarationsByFile[name + ".sql"]!;
+      assert.ok(text.includes(`export type Row = { id: ${type} | null };`), text);
+      const rows: { id: number | null }[] = [{ id: name !== "explicit" && Number(merged[1]) < 54 ? 7 : null }];
+      assert.deepEqual(plain(db.prepare(sql).all()), rows, name);
+      const q = await built(root, name, sql);
+      assert.deepEqual(plain((await on(db).run(q.default, {})) as object[]), rows, name);
+    }
+  } finally {
+    db.close();
+    await closeSessions();
+  }
+});
+
+test("SQLite: js.brand_ids: false gives plain types, and a changed foreign key a table the query never reads checks again", async () => {
+  const { root, db, tsc } = tscProject(SQLITE_IDS, {
+    "by_owner.sql": "select id, owner from events where owner = :owner",
+    "account.sql": "select id from accounts where id = :id",
+    "main.ts": `import byOwner from "./by_owner.sql";
+import type { Row } from "./account.sql";
+declare const account: Row;
+declare const event: import("./by_owner.sql").Row;
+byOwner.bindParams({ owner: account.id });
+byOwner.bindParams({ owner: event.id });
+`,
+  });
+  try {
+    const check = () => tsc("--incremental", "--tsBuildInfoFile", "app.tsbuildinfo");
+    const branded = check();
+    assert.equal(branded.filter((line) => line.includes("error TS")).length, 1, branded.join("\n"));
+    assert.match(branded.join("\n"), /main\.ts\(6,\d+\): error TS2322: .*main\.events\.id.*main\.accounts\.id/);
+    writeFileSync(join(root, ".reylo.yaml"), "js:\n  brand_ids: false\n");
+    assert.deepEqual(check(), []);
+    const files = await declarations(root, { "by_owner.sql": "select id, owner from events where owner = :owner" });
+    assert.doesNotMatch(files["by_owner.sql"]!, /~reylo:id|Id</);
+    assert.match(files["by_owner.sql"]!, /export type Row = \{ id: number; owner: number \}/);
+    writeFileSync(join(root, ".reylo.yaml"), "js:\n  brand_ids: true\n");
+    assert.deepEqual(check(), branded);
+    // The accounts' key becomes two columns: the query reads events alone, and its owner is a key's no more.
+    db("pragma foreign_keys = off; drop table accounts; create table accounts (id integer, name text not null, handle text unique, primary key (id, name))");
+    assert.deepEqual(check(), []);
+  } finally {
+    await closeSessions();
+  }
 });

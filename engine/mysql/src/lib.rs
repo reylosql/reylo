@@ -14,6 +14,7 @@ pub mod host;
 mod implied;
 pub mod mysql;
 pub mod mysql_derived;
+mod mysql_ids;
 pub mod mysql_json_collation;
 pub mod mysql_keys;
 pub mod mysql_labels;

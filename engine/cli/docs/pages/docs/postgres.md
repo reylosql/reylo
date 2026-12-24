@@ -209,9 +209,28 @@ const rows = await db.run(orders, { user: 42 });
 select id, user_id from orders where user_id = :user
 ```
 
-Reylo distinguishes single-column primary keys of type integer, text, `varchar`, or UUID. The schema, table, and column names identify the key across databases.
+List parameters compared directly against a key carry the key's ID type too. That covers `in (:a, :b)`, `= any(:ids)`, and `= all(:ids)` without an explicit cast:
 
-You can pass a plain value or an ID of the right type. Casts, expressions, and views keep the underlying type. Widening an ID to a plain `string`, `number`, or `bigint` loses the distinction. To turn off the check for a project, set [`js.brand_ids`](https://reylo.dev/docs/configuration#jsbrand_ids) to `false`.
+`main.ts`:
+
+```ts
+import ordersByUsers, { type Params } from "./pg_orders_by_users.sql";
+//                           ^? type Params = {
+//                                  users: Id<number, "public.users.id">[];
+//                              }
+
+const rows = await db.run(ordersByUsers, { users: [1, 2] });
+```
+
+`pg_orders_by_users.sql`:
+
+```sql
+select id, user_id from orders where user_id = any(:users)
+```
+
+Reylo distinguishes single-column integer, text, `varchar` and UUID primary keys. Each key is named `schema.table.column`.
+
+You can pass a plain value or an ID of the right type. Explicit casts, expressions, and views keep plain types. So does a parameter inside a subquery. Widening an ID to a plain primitive loses the distinction. To turn off the check for a project, set [`js.brand_ids`](https://reylo.dev/docs/configuration#jsbrand_ids) to `false`.
 
 ### Decimals
 

@@ -1588,7 +1588,7 @@ impl<'a> Engine<'a> {
             places: Default::default(),
         };
         if !self.identities.borrow().is_empty() {
-            self.identify(&mut analysis, &raw, lexed, &trust, &catalog.columns, &bare_written, &places);
+            self.identify(&mut analysis, &raw, &trust, &catalog.columns, &bare_written, &places);
         }
         // The domains its types name, with the base type each is made from.
         let names: Vec<String> = analysis.params.iter().map(|p| &p.ty).chain(analysis.columns.iter().map(|c| &c.ty)).flat_map(Type::names).collect();
@@ -1813,7 +1813,7 @@ impl<'a> Engine<'a> {
     /// reference as well. For a parameter the server reports only a type: every occurrence
     /// must point directly to the same key in the statement's own scope.
     fn identify(
-        &self, analysis: &mut Analysis, raw: &RawDescribe, lexed: &Lexed, trust: &Trust,
+        &self, analysis: &mut Analysis, raw: &RawDescribe, trust: &Trust,
         columns: &Columns, bare_written: &[WrittenColumn], places: &[Option<std::ops::Range<usize>>],
     ) -> Option<()> {
         use crate::levels::{Level, Withs};
@@ -1858,31 +1858,66 @@ impl<'a> Engine<'a> {
         };
 
         let mut uses = vec![Vec::new(); raw.params.len()];
-        let mut record = |number: i32, key, param_side: Option<usize>| {
+        // A parameter's value, or with `elements` each element of the built-in array it is (a
+        // list of IDs), compared with the key by the built-in `=` or `<>`, on the side given.
+        let mut record = |number: i32, key, compared: Option<(&str, usize)>, elements: bool| {
             let i = usize::try_from(number).ok()?.checked_sub(1)?;
-            let ty = *raw.params.get(i)?;
+            let described = *raw.params.get(i)?;
+            let ty = if elements { crate::pgtypes::builtin_element_of(described)? } else { described };
             let column = types.get(&key)?.0;
             if !compatible_id(column, ty) { return None }
-            if let Some(side) = param_side {
+            if let Some((operator, side)) = compared {
                 let mut operands = [Operand::Is(column); 2];
                 operands[side] = Operand::Param(Some(ty));
-                trust.resolves(Kind::Infix, "=", &operands)?;
+                trust.resolves(Kind::Infix, operator, &operands)?;
             }
             uses[i].push(ids.get(&key)?);
             Some(())
         };
         let mut equalities = |level: &Level, clause: &Node| {
+            let key = |n: &Node| match &n.node {
+                Some(NodeEnum::ColumnRef(c)) => resolve(level, &c.fields),
+                _ => None,
+            };
+            let param = |n: &Node| match &n.node {
+                Some(NodeEnum::ParamRef(p)) => Some(p.number),
+                _ => None,
+            };
             let mut pending = vec![clause];
             while let Some(node) = pending.pop() {
-                match node.node.as_ref() {
-                    Some(NodeEnum::BoolExpr(b)) => pending.extend(&b.args),
-                    Some(NodeEnum::AExpr(e)) if e.kind == AExprKind::AexprOp as i32 && e.name.len() == 1 && name(&e.name[0]) == Some("=") => {
-                        let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) else { continue };
-                        for (param, col, side) in [(l, r, 0), (r, l, 1)] {
-                            if let (Some(NodeEnum::ColumnRef(c)), Some(NodeEnum::ParamRef(p))) = (&col.node, &param.node) {
-                                if let Some(key) = resolve(level, &c.fields) {
-                                    record(p.number, key, Some(side));
-                                }
+                let e = match node.node.as_ref() {
+                    Some(NodeEnum::BoolExpr(b)) => {
+                        pending.extend(&b.args);
+                        continue;
+                    }
+                    Some(NodeEnum::AExpr(e)) => e,
+                    _ => continue,
+                };
+                let [operator] = e.name.as_slice() else { continue };
+                let Some(operator @ ("=" | "<>")) = name(operator) else { continue };
+                let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) else { continue };
+                match AExprKind::try_from(e.kind) {
+                    Ok(AExprKind::AexprOp) => {
+                        for (p, c, side) in [(l, r, 0), (r, l, 1)] {
+                            if let (Some(key), Some(number)) = (key(c), param(p)) {
+                                record(number, key, Some((operator, side)), false);
+                            }
+                        }
+                    }
+                    // `key = ANY (:ids)` and `key = ALL (:ids)` compare each element with the key.
+                    Ok(AExprKind::AexprOpAny | AExprKind::AexprOpAll) => {
+                        if let (Some(key), Some(number)) = (key(l), param(r)) {
+                            record(number, key, Some((operator, 1)), true);
+                        }
+                    }
+                    // `key IN (:a, :b)`, or NOT IN, compares each item with the key, at the key's type where
+                    // every item is a parameter. Another value among them would take part in
+                    // choosing the type the items are converted to.
+                    Ok(AExprKind::AexprIn) => {
+                        let Some(NodeEnum::List(list)) = &r.node else { continue };
+                        if let (Some(key), Some(numbers)) = (key(l), list.items.iter().map(param).collect::<Option<Vec<_>>>()) {
+                            for number in numbers {
+                                record(number, key, Some((operator, 1)), false);
                             }
                         }
                     }
@@ -1905,16 +1940,32 @@ impl<'a> Engine<'a> {
         let written = self.written_rows.borrow();
         for w in bare_written {
             if !written.as_ref().and_then(|rows| rows.targets.get(&w.relation)).is_some_and(|events| events & w.event != 0) {
-                record(w.param, (w.relation, w.attribute), None);
+                record(w.param, (w.relation, w.attribute), None, false);
             }
         }
-        let mut counts = HashMap::new();
-        for p in &lexed.placeholders {
-            *counts.entry(&p.name).or_insert(0usize) += 1;
+        // Each parameter's appearances in the tree the walk reads, which repeats one a row
+        // comparison compares more than once (`row_comparisons`), so that every one is a use.
+        let mut counts = vec![0usize; uses.len()];
+        let mut pending = Vec::new();
+        if uses.iter().any(|keys| !keys.is_empty()) {
+            pending.push(tree.json().ok()?);
         }
-        for (param, keys) in analysis.params.iter_mut().zip(uses) {
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::Object(map) => {
+                    let number = map.get("ParamRef").and_then(|p| p.get("number")).and_then(Value::as_u64);
+                    if let Some(count) = number.and_then(|n| usize::try_from(n).ok()?.checked_sub(1)).and_then(|i| counts.get_mut(i)) {
+                        *count += 1;
+                    }
+                    pending.extend(map.values());
+                }
+                Value::Array(items) => pending.extend(items),
+                _ => {}
+            }
+        }
+        for ((param, keys), count) in analysis.params.iter_mut().zip(uses).zip(counts) {
             if let Some(first) = keys.first() {
-                if keys.iter().all(|key| key == first) && counts.get(&param.name) == Some(&keys.len()) {
+                if keys.iter().all(|key| key == first) && count == keys.len() {
                     param.identity = Some(first.to_string());
                 }
             }
