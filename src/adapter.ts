@@ -215,7 +215,7 @@ export function placed(q: Statement, params: any, options: any, also?: string): 
 export function check(d: Driver, client: any): void {
   if (client && d.is(client)) return;
   const took = client?.constructor?.name;
-  throw new TypeError(`This reylo() takes ${d.label}, and was given ${took ? `a ${took}` : String(client)}. Import the reylo() of its driver, such as reylo/adapters/pg, and pass the driver's own client.`);
+  throw new TypeError(`This reylo() takes ${d.label}, and was given ${took ? `a ${took}` : String(client)}. Import its driver's reylo(), such as reylo/adapters/pg, and pass the driver's client.`);
 }
 
 /** What a statement of Reylo's own returns on `client`, one value. */

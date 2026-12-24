@@ -631,7 +631,7 @@ test("tsc types a .sql file another package holds with that package's project, a
 test("one app reads two databases, each folder's .reylo.yaml naming its own, in tsc, a bundle and the preload", async () => {
   const root = realpathSync(mkdtempSync(join(projectsTemp, "folders-")));
   const main = (id: string) => `import { DatabaseSync } from "node:sqlite";
-import { reylo } from "reylo/node-sqlite";
+import { reylo } from "reylo/adapters/node-sqlite";
 import source, { type Row as Source } from "./src/source/orders.sql";
 import target, { type Row as Target } from "./src/target/orders.sql";
 const db = (name: string) => reylo(new DatabaseSync(new URL(name, ${JSON.stringify(pathToFileURL(root + "/").href)})));

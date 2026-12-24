@@ -87,7 +87,7 @@ env: [../../.env]
 Run each query on its own connection:
 
 ```ts
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import orders from "./source/orders.sql";
 import addOrder from "./target/add_order.sql";
 

@@ -98,12 +98,6 @@ const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "watch": [6800, 3400],
 };
 
-test("every adapter is exported under reylo/adapters/, and nothing else is there", () => {
-  const { exports } = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { exports: Record<string, string> };
-  const found = Object.entries(exports).filter(([key, path]) => key.startsWith("./adapters/") || path.startsWith("./src/adapters/"));
-  assert.deepEqual(Object.fromEntries(found), Object.fromEntries(ADAPTERS.map((name) => [`./adapters/${name}`, `./src/adapters/${name}.ts`])));
-});
-
 test("each adapter's bundle of one query is within its budget", async () => {
   const sizes = await Promise.all(ADAPTERS.map(async (adapter) => {
     const { text } = await app(adapter);

@@ -2561,7 +2561,7 @@ test("a client that is not the adapter's is refused where it is wrapped, before 
   const rows = async () => (ran++, { rows: [{ id: "1" }] });
   const refused = (adapter: string, client: unknown, message: RegExp) => assert.throws(() => reyloFor(through((client ?? {}) as object, adapter)), (e: Error) => e instanceof TypeError && message.test(e.message));
   class Kysely { selectFrom() {} executeQuery() {} transaction() {} }
-  refused("pg", new Kysely(), /^This reylo\(\) takes a pg Pool or Client, and was given a Kysely\. Import the reylo\(\) of its driver, such as reylo\/adapters\/pg, and pass the driver's own client\.$/);
+  refused("pg", new Kysely(), /^This reylo\(\) takes a pg Pool or Client, and was given a Kysely\. Import its driver's reylo\(\), such as reylo\/adapters\/pg, and pass the driver's client\.$/);
   // A wrapper with a pool's query(), which would hand back values its driver already converted, and a pool's connect() without its Client.
   refused("pg", { query: rows }, /takes a pg Pool or Client/);
   refused("pg", { query: rows, connect: async () => ({}) }, /takes a pg Pool or Client/);
