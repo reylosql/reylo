@@ -13,7 +13,7 @@ use crate::host::{Host, Lazy};
 use crate::lex;
 use crate::mysql_keys::Cte;
 use crate::mysql_names::Reads;
-use crate::mysql_tables::{self, Column, Table, Tables as Named};
+use crate::mysql_tables::{self, Column, Table};
 use syntax::mysql::ast::{self, Expr, FunctionArg, FunctionArgExpr, Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins};
 use std::collections::{HashMap, HashSet};
 
@@ -59,12 +59,11 @@ pub(crate) fn line_columns(rewritten: &lex::Rewritten) -> Vec<(u64, u64)> {
 /// statement's own prepare: every one a query reads, and those a write's parameters are written to
 /// or compared with.
 pub(crate) fn prefetch(statement: &Statement, names: &Names, host: &Host) {
-    let mut named = typed_tables(statement, names);
-    named.extend(written(statement, names));
-    if matches!(statement, Statement::Query(_)) && crate::mysql::write(statement).is_none() {
-        named.extend(tables(statement).read);
-    }
-    let _ = mysql_tables::of(host, &named);
+    let read = match crate::mysql::write(statement) {
+        None => tables(statement).read,
+        Some(_) => [typed_tables(statement, names), written(statement, names)].concat(),
+    };
+    let _ = mysql_tables::of(host, &read);
 }
 
 /// The tables whose columns [`typed`] reads: those a parameter is written to or compared with,
@@ -134,7 +133,7 @@ pub(crate) struct Typed {
     /// equality ([`Compare::Equal`]), the one key all those columns hold, with its family.
     pub identities: HashMap<String, (String, crate::mysql_ids::Family)>,
     /// The tables of those columns, and those the result columns read ([`traced_from`]).
-    tables: Named,
+    tables: mysql_tables::Tables,
 }
 
 impl Typed {
@@ -196,7 +195,7 @@ pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<T
         let column = locate(&table, &target);
         // A column nothing narrows, or one the statement names that the table lacks, keeps the prepare's type.
         let ty = column.and_then(|(table, column)| declared(table, column));
-        let comment = column.map(|(_, column)| column.comment.clone()).filter(|comment| !comment.is_empty());
+        let comment = column.and_then(|(_, column)| column.comment());
         found.entry(param.clone()).and_modify(|seen| if *seen != ty { *seen = None }).or_insert(ty);
         noted.entry(param).and_modify(|seen| if *seen != comment { *seen = None }).or_insert(comment);
     }
@@ -570,7 +569,7 @@ pub(crate) fn nullable(statement: &Statement, names: &Names, host: &Host, marked
     Some(out)
 }
 
-/// The nullable columns (in lower case) of a table a CHECK of it refuses NULL in ([`refuses_null`]),
+/// The columns (in lower case) of a table a CHECK of it refuses NULL in ([`refuses_null`]),
 /// and those a NULL in which a generated column refuses, by its NOT NULL (error 1048, naming the
 /// generated column) or by such a CHECK: those its expression is NULL for wherever they are NULL
 /// ([`crate::mysql_nulls::nulls_with`]), through the generated columns it reads in turn. A column an
@@ -914,13 +913,6 @@ pub(crate) fn sources(statement: &Statement) -> Vec<(Option<String>, String)> {
     let mut walk = Walk::default();
     walk.statement(statement, &Env::default());
     walk.tables.into_iter().map(|table| (None, table)).chain(walk.qualified.into_iter().map(|(schema, table)| (Some(schema), table))).collect()
-}
-
-/// The tables a statement's FROM items read ([`sources`]), where each is named with no schema.
-pub(crate) fn own_tables(statement: &Statement) -> Option<Vec<String>> {
-    let mut walk = Walk::default();
-    walk.statement(statement, &Env::default());
-    (!walk.by_schema && !walk.unread).then_some(walk.tables)
 }
 
 /// Each table the statement names by its schema (`db.t`), a FROM item's or the one an INSERT
@@ -1281,7 +1273,7 @@ mod tests {
 
     /// The analysis of `sql` over a scripted catalog, and whether it asked for the columns.
     fn analyzed(sql: &str) -> (crate::api::Analysis, bool) {
-        let refusing = |table: Document, columns: &[&str]| columns.iter().fold(table, |table, column| table.column(column, json!({ "is_nullable": false })));
+        let refusing = |table: Document, columns: &[&str]| columns.iter().fold(table, |table, column| table.column(column, json!({ "nullable": false })));
         let text = "varchar(80)";
         // Generated columns as 8.4.11 prints them, a string's quotes behind one more backslash.
         let generated = [("g", "STORED", "(`nu` + 1)"), ("h", "VIRTUAL", "coalesce(`nv`,0)"), ("j", "VIRTUAL", "concat(_utf8mb4\\'x\\',`ns`)"), ("g2", "VIRTUAL", "(`nw` - 1)"), ("k", "STORED", "(`g2` * 2)")];
@@ -1324,7 +1316,7 @@ mod tests {
     #[test]
     fn a_table_named_in_two_cases_is_one_table_where_the_server_folds_names() {
         // The server folds names: each case asked answers with the one table `users`.
-        let users = table("users", &[("id", "int"), ("name", "varchar(80)"), ("bio", "varchar(80)")]).column("id", json!({ "is_nullable": false })).column("name", json!({ "is_nullable": false }));
+        let users = table("users", &[("id", "int"), ("name", "varchar(80)"), ("bio", "varchar(80)")]).column("id", json!({ "nullable": false })).column("name", json!({ "nullable": false }));
         let sql = "update Users u join users v on u.id = 1 and v.id = 2 set u.name = :name::nullable(text), v.bio = :bio";
         let mut answers: HashMap<String, Answer> = HashMap::new();
         for _ in 0..8 {

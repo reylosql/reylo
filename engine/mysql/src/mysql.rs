@@ -31,9 +31,10 @@ pub(crate) const SQL_MODE_QUERY: &str = "select @@session.sql_mode";
 /// Every view the session sees, in any schema but Reylo Migrate's shadows (`reylo_shadow_…`), each
 /// named at random and dropped by the one check that made it, so no statement names one, and which
 /// the schema's fingerprint leaves out; the session's own counts, as a dry run's is. Asked once for
-/// a session, by a SELECT, which reads each one materialized ([`crate::mysql_derived`]), and by a
-/// statement that returns an integer column of a table or a view ([`settle`]). Each row is a view's
-/// schema and name, then the session's database and how the server compares names ([`Views`]).
+/// a session, by a statement that may read a view ([`Views::asked`]): a SELECT, which reads each one
+/// materialized ([`crate::mysql_derived`]), and one that returns an integer column of a table or a
+/// view ([`settle`]). Each row is a view's schema and name, then the session's database and how the
+/// server compares names ([`Views`]).
 pub(crate) const VIEWS_QUERY: &str = "select table_schema, table_name, database(), @@lower_case_table_names from information_schema.views where table_schema = database() or left(table_schema, 13) <> 'reylo_shadow_'";
 
 /// The views [`VIEWS_QUERY`] answered with, each by its schema and name as `information_schema`
@@ -62,11 +63,11 @@ impl Views {
     }
 
     /// The session's views, asked once for a session, for a statement that reads `read`; `None`
-    /// where the server refused the query. None is any of a statement's that names tables of the
-    /// session's database alone, each of which the catalog says is no view.
+    /// where the server refused the query. A statement that names only tables of the session's
+    /// database, none of them a view, reads no view, and none is asked for.
     fn asked(host: &Host, read: Option<&Statement>) -> Lazy<Option<Views>> {
-        if let Some(own) = read.and_then(crate::mysql_params::own_tables) {
-            if crate::mysql_tables::of(host, &own)?.all_stored() {
+        if let Some(statement) = read.filter(|statement| !crate::mysql_params::reads_by_schema(statement)) {
+            if crate::mysql_tables::of(host, &crate::mysql_params::tables(statement).read)?.all_stored() {
                 return Some(Some(Views::default()));
             }
         }
@@ -286,8 +287,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         };
         return Some(crate::analysis::bare(sql, lexed, Dialect::Mysql, unprepared.into_iter().map(refused).collect()));
     }
-    // Asked in one round: the prepare, the mode where it decides the reading, and the columns of
-    // the tables a parameter is written to.
+    // Asked in one round: the prepare, the mode where it decides the reading, and what the catalog
+    // says of the tables ([`crate::mysql_params::prefetch`]).
     let raw = host.describe(&rewritten.sql);
     // The text the engine reads the statement by: a table it names with the session's own
     // database reads as its bare name ([`crate::mysql_names::within_own_database`]). The session's
@@ -631,20 +632,17 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                     _ => ty,
                 },
             };
-            // The prepare names an ENUM or a SET column without its labels, and a spatial one as any geometry.
-            let ty = match (traced_labels.get(position).cloned().flatten(), declared) {
-                (Some(traced), _) => traced,
-                (None, Some(declared)) if matches!(ty.label.as_deref(), Some("enum" | "set")) || matches!(ty.kind, TyKind::Geometry(_)) => declared,
-                _ => ty,
-            };
+            // The prepare names an ENUM or a SET column without its labels, and a spatial one as any
+            // geometry. A column of another kind than the catalog's is a TEMPORARY table's.
+            let told = declared.filter(|declared| matches!((&ty.kind, &declared.kind), (TyKind::Geometry(_), TyKind::Geometry(_))) || ty.label == declared.label && matches!(ty.label.as_deref(), Some("enum" | "set")));
+            let ty = traced_labels.get(position).cloned().flatten().or(told).unwrap_or(ty);
             let ty = if bits.contains(&position) { Type::unknown() } else { ty };
             let ty = match literals.get(position) {
                 Some(Some(written)) => reylo_engine_core::literal::narrow(&ty, written).unwrap_or(ty),
                 _ => ty,
             };
             let identity = origin.filter(|_| bare.get(position) == Some(&true)).and_then(|(table, column)| crate::mysql_ids::key(table, column)).filter(|(_, family)| family.holds(&ty)).map(|(key, _)| key);
-            let comment = origin.map(|(_, column)| column.comment.clone()).filter(|comment| !comment.is_empty());
-            Column { identity, comment, ..Column::new(c.name.clone(), ty, !not_null) }
+            Column { identity, comment: origin.and_then(|(_, column)| column.comment()), ..Column::new(c.name.clone(), ty, !not_null) }
         })
         .collect();
     // A parameter MySQL types from a NULL beside it has NULL's type, a binary string, which says
@@ -3943,14 +3941,18 @@ fn catalog(host: &Host, q: &Query) -> Lazy<Keys> {
 
 impl Keys {
     /// The columns of each unique key of a table.
-    pub(crate) fn keys(&self, table: &str) -> Vec<Vec<String>> {
-        self.tables.get(table).map(|table| table.unique()).unwrap_or_default()
+    pub(crate) fn keys(&self, table: &str) -> &[Vec<String>] {
+        self.tables.get(table).map(|table| table.unique.as_slice()).unwrap_or_default()
     }
 
-    /// The columns of a table or a view, in lower case.
+    /// The columns of a table or a view: none where the session may read none of them.
+    fn listed(&self, table: &str) -> Option<&[crate::mysql_tables::Column]> {
+        Some(self.tables.get(table)?.columns.as_slice()).filter(|columns| !columns.is_empty())
+    }
+
+    /// The names of the columns of a table or a view, in lower case.
     pub(crate) fn columns(&self, table: &str) -> Option<Vec<String>> {
-        let columns = &self.tables.get(table)?.columns;
-        (!columns.is_empty()).then(|| columns.iter().map(|column| column.name.clone()).collect())
+        Some(self.listed(table)?.iter().map(|column| column.name.clone()).collect())
     }
 
     /// What a column of a table compares as.
@@ -3960,15 +3962,18 @@ impl Keys {
 
     /// The columns of a table or a view a `*` reads: all but its INVISIBLE ones.
     pub(crate) fn star(&self, table: &str) -> Option<Vec<String>> {
-        let columns = &self.tables.get(table)?.columns;
-        (!columns.is_empty()).then(|| columns.iter().filter(|column| !column.invisible()).map(|column| column.name.clone()).collect())
+        Some(self.listed(table)?.iter().filter(|column| !column.invisible()).map(|column| column.name.clone()).collect())
     }
 
     /// A column's full type with its collation where it has one (`bigint unsigned`, `varchar(10)
     /// latin1_bin`): two columns of one hold their values alike.
     pub(crate) fn type_of(&self, table: &str, column: &str) -> Option<String> {
         let column = self.tables.get(table)?.column(column)?;
-        Some([Some(&column.column_type), column.collated.as_ref()].into_iter().flatten().map(|part| part.to_ascii_lowercase()).collect::<Vec<_>>().join(" "))
+        let written = match &column.collation {
+            Some(collation) => format!("{} {collation}", column.column_type),
+            None => column.column_type.clone(),
+        };
+        Some(written.to_ascii_lowercase())
     }
 
     /// A view's defining SELECT.
@@ -4533,7 +4538,7 @@ mod tests {
 
     #[test]
     fn a_set_operation_keeps_a_key_only_where_its_columns_keep_their_type() {
-        let collated = |table: Document, column: &str, collation: &str| table.column(column, json!({ "collated": collation }));
+        let collated = |table: Document, column: &str, collation: &str| table.column(column, json!({ "collation": collation }));
         let hiding = |table: Document, column: &str| table.column(column, json!({ "extra": "INVISIBLE" }));
         let codes = table("codes", &[("code", "varchar(20)"), ("other", "varchar(20)"), ("label", "varchar(20)")]).key("code", "code");
         let codes = [("code", "latin1_bin"), ("other", "latin1_bin"), ("label", "utf8mb4_0900_ai_ci")].iter().fold(codes, |table, (column, collation)| collated(table, column, collation));
@@ -5700,7 +5705,7 @@ mod tests {
     #[test]
     fn a_tables_column_takes_its_definition_and_an_expression_or_a_views_column_does_not() {
         let in_set = |table: Document, column: &str, charset: &str| table.column(column, json!({ "charset": charset }));
-        let users = table("users", &[("name", "varchar(20)"), ("body", "text"), ("legacy", "text"), ("price", "decimal(10,2)")]);
+        let users = table("users", &[("name", "varchar(20)"), ("body", "text"), ("legacy", "text"), ("price", "decimal(10,2)"), ("big", "bigint")]);
         let tables = [in_set(in_set(users, "body", "utf8mb4"), "legacy", "latin1"), table("recent", &[("name", "varchar(20)"), ("price", "decimal(10,2)")]).view("", &[])];
         // Each column as MySQL 8.4.11's prepare reports it, sent as utf8mb4 (collation 255).
         let column = |name: &str, ty: u32, charset: u32, length: u32, decimals: u32, table: &str, org: &str| json!({ "name": name, "type": ty, "flags": 0, "charset": charset, "length": length, "decimals": decimals, "schema": if table.is_empty() { "" } else { "app" }, "org_table": table, "org_name": org });
@@ -5745,6 +5750,8 @@ mod tests {
         let comment = in_schema(column("TABLE_COMMENT", 253, 255, 8192, 31, "TABLES", "TABLE_COMMENT"), "");
         let kind = in_schema(column("COLUMN_TYPE", 252, 255, 67_108_860, 0, "COLUMNS", "COLUMN_TYPE"), "information_schema");
         assert_eq!(types("select TABLE_COMMENT, COLUMN_TYPE from information_schema.columns", vec![comment, kind]), "varchar text");
+        // A TEMPORARY table hides the catalog's of its name, whose column may be of another kind.
+        assert_eq!(types("select big from users", vec![column("big", 255, 63, 4_294_967_295, 0, "users", "big")]), "geometry");
         // A host that sends no schema says nothing of where a column's values come from.
         let mut bare = column("name", 253, 255, 80, 0, "users", "name");
         bare.as_object_mut().unwrap().remove("schema");
@@ -6064,7 +6071,7 @@ mod tests {
             let params = sql.matches('?').map(|_| json!({ "type": 8 })).collect::<Vec<_>>();
             json!({ "columns": columns, "params": params })
         };
-        let said = |table: Document, column: &str, comment: &str| table.column(column, json!({ "column_comment": comment }));
+        let said = |table: Document, column: &str, comment: &str| table.column(column, json!({ "comment": comment }));
         let users = table("users", &[("id", "int"), ("age", "int"), ("email", "varchar(100)")]);
         let tables = [said(said(users, "id", "The id"), "age", "Age (in years)"), said(said(table("o", &[("other", "int"), ("doc", "int")]), "other", "Other"), "doc", "Doc")];
         let analyzed = |sql: &str| {
@@ -6202,7 +6209,7 @@ mod tests {
         }
         fn query(&self, sql: &str, params: &[Value]) -> impl std::future::Future<Output = Result<Result<Vec<Vec<Value>>, reylo_engine_core::api::DbError>, String>> + Send {
             self.asked.lock().unwrap().push(format!("{sql} {params:?}"));
-            let text = |table: Document, column: &str| table.column(column, json!({ "charset": "utf8mb4", "collated": "utf8mb4_0900_ai_ci" }));
+            let text = |table: Document, column: &str| table.column(column, json!({ "charset": "utf8mb4", "collation": "utf8mb4_0900_ai_ci" }));
             let tokens = text(text(table("tokens", &[("kind", "varchar(10)"), ("name", "varchar(10)")]), "kind"), "name");
             let tokens = if self.checked { tokens.check(r"((`kind` <> _utf8mb4\'service\') or (`name` is not null))") } else { tokens };
             let rows = if sql == TABLE_QUERY { fixture::answer(&[tokens], params, false) } else { Vec::new() };

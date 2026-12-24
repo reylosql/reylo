@@ -641,8 +641,8 @@ impl<'a> From<'a> {
             Source::Table(t) => self
                 .keys
                 .keys(t)
-                .into_iter()
-                .map(|key| key.into_iter().map(|c| Part { class: self.keys.class_of(t, &c), name: c }).collect())
+                .iter()
+                .map(|key| key.iter().map(|c| Part { name: c.clone(), class: self.keys.class_of(t, c) }).collect())
                 .collect(),
             Source::Query(q, ctes, enclosed) => renamed_keys(output_keys(q, ctes, *enclosed, self.child_folds(i, q), self.keys), &self.items[i].columns, || output_names(q, ctes, *enclosed, self.keys)),
             Source::Lateral(q, ctes) => output_keys(q, ctes, true, self.child_folds(i, q), self.keys),
@@ -730,7 +730,7 @@ impl<'a> From<'a> {
         let item = &self.items[i];
         match &item.source {
             Source::Table(t) => match self.keys.keys(t) {
-                keys if keys.is_empty() => format!("`{t}` has no unique index the engine can read, so nothing bounds the rows a WHERE matches"),
+                [] => format!("`{t}` has no unique index the engine can read, so nothing bounds the rows a WHERE matches"),
                 keys => {
                     let shown: Vec<String> = keys.iter().map(|k| format!("({})", k.join(", "))).collect();
                     if self.items.len() == 1 {

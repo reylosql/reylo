@@ -17,10 +17,9 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// The table or the view of a name (`?`, compared as the server compares names), one row of one JSON
-/// document, so that no limit of the session's cuts a key short: its columns, the parts of its
-/// unique indexes, its enforced CHECKs and the parts of its foreign keys, in no order, and a view's
-/// defining SELECT with what it reads and calls.
+/// The table or the view of a name (`?`, compared as the server compares names), as one JSON
+/// document: its columns, the parts of its unique indexes, its enforced CHECKs and the parts of its
+/// foreign keys, in no order, and a view's defining SELECT with what it reads and calls.
 ///
 /// Its CHECKs are found before their clauses are read, since `check_constraints` has no index the
 /// server reads here. A foreign key's part carries the primary key of the table it references and
@@ -31,8 +30,8 @@ pub(crate) const TABLE_QUERY: &str = "select json_object(
   'definition', (select v.view_definition from information_schema.views v where v.table_schema = t.table_schema and v.table_name = t.table_name),
   'reads', (select json_arrayagg(json_object('schema', u.table_schema, 'table', u.table_name)) from information_schema.view_table_usage u where u.view_schema = t.table_schema and u.view_name = t.table_name),
   'calls', exists(select 1 from information_schema.view_routine_usage u where u.table_schema = t.table_schema and u.table_name = t.table_name),
-  'columns', (select json_arrayagg(json_object('place', c.ordinal_position, 'name', c.column_name, 'type', c.column_type, 'charset', c.character_set_name, 'collated', c.collation_name,
-      'is_nullable', c.is_nullable = 'YES', 'extra', c.extra, 'generated', c.generation_expression, 'column_comment', c.column_comment, 'srid', c.srs_id))
+  'columns', (select json_arrayagg(json_object('place', c.ordinal_position, 'name', c.column_name, 'type', c.column_type, 'charset', c.character_set_name, 'collation', c.collation_name,
+      'nullable', c.is_nullable = 'YES', 'extra', c.extra, 'generated', c.generation_expression, 'comment', c.column_comment, 'srid', c.srs_id))
     from information_schema.columns c where c.table_schema = t.table_schema and c.table_name = t.table_name),
   'keys', (select json_arrayagg(json_object('index', s.index_name, 'place', s.seq_in_index, 'column', s.column_name))
     from information_schema.statistics s where s.table_schema = t.table_schema and s.table_name = t.table_name and s.non_unique = 0),
@@ -73,12 +72,12 @@ pub(crate) struct Table {
     /// In order.
     #[serde(deserialize_with = "or_default")]
     pub(crate) columns: Vec<Column>,
-    /// The places of `columns` by name.
-    #[serde(skip)]
-    by_name: Vec<usize>,
-    /// By index, in key order.
     #[serde(deserialize_with = "or_default")]
     keys: Vec<KeyPart>,
+    /// The columns of each unique index, in lower case and in key order: none for an index with a
+    /// part over an expression, which is no key of its columns alone.
+    #[serde(skip)]
+    pub(crate) unique: Vec<Vec<String>>,
     /// Each as `information_schema` prints it ([`crate::mysql::check_clause`]).
     #[serde(deserialize_with = "or_default")]
     pub(crate) checks: Vec<String>,
@@ -103,16 +102,15 @@ pub(crate) struct Column {
     pub(crate) column_type: String,
     /// None for a column that is no text, or is binary.
     pub(crate) charset: Option<String>,
-    pub(crate) collated: Option<String>,
-    #[serde(rename = "is_nullable")]
+    pub(crate) collation: Option<String>,
     pub(crate) nullable: bool,
     #[serde(deserialize_with = "or_default")]
     extra: String,
     /// A generated column's expression, as `information_schema` prints it ([`crate::mysql::check_clause`]).
     #[serde(deserialize_with = "or_default")]
     pub(crate) generated: String,
-    #[serde(rename = "column_comment", deserialize_with = "or_default")]
-    pub(crate) comment: String,
+    #[serde(deserialize_with = "or_default")]
+    comment: String,
     /// The SRID a spatial column's attribute fixes.
     pub(crate) srid: Option<i64>,
 }
@@ -163,14 +161,7 @@ impl Table {
 
     /// The column of a name, in lower case.
     pub(crate) fn column(&self, name: &str) -> Option<&Column> {
-        let at = self.by_name.binary_search_by(|&i| self.columns[i].name.as_str().cmp(name)).ok()?;
-        Some(&self.columns[self.by_name[at]])
-    }
-
-    /// The columns of each unique index, in lower case and in key order: none for an index with a
-    /// part over an expression, which is no key of its columns alone.
-    pub(crate) fn unique(&self) -> Vec<Vec<String>> {
-        self.keys.chunk_by(|a, b| a.index.eq_ignore_ascii_case(&b.index)).filter_map(|key| key.iter().map(|part| Some(part.column.as_ref()?.to_ascii_lowercase())).collect()).collect()
+        self.columns.iter().find(|column| column.name == name)
     }
 
     /// The columns of its primary key, as the catalog writes them.
@@ -185,6 +176,11 @@ pub(crate) fn data_type(column_type: &str) -> String {
 }
 
 impl Column {
+    /// Its comment, where it has one.
+    pub(crate) fn comment(&self) -> Option<String> {
+        Some(&self.comment).filter(|comment| !comment.is_empty()).cloned()
+    }
+
     /// Whether `*` and an INSERT with no column list pass over it.
     pub(crate) fn invisible(&self) -> bool {
         self.has("INVISIBLE")
@@ -207,28 +203,37 @@ impl Column {
 
 /// [`TABLE_QUERY`]'s answer.
 #[derive(Debug)]
-struct Found {
-    /// None where the catalog lists no table of the name, as for a TEMPORARY one.
-    table: Option<Table>,
-    /// Whether what the catalog lists was read: not where the server refused the query, or wrote
-    /// NULL for a document past its `max_allowed_packet`.
-    read: bool,
+enum Found {
+    Listed(Table),
+    /// The catalog lists no table of the name, as for a TEMPORARY one.
+    Unlisted,
+    /// The server refused the query, or wrote NULL for a document past its `max_allowed_packet`.
+    Unread,
+}
+
+impl Found {
+    fn table(&self) -> Option<&Table> {
+        match self {
+            Found::Listed(table) => Some(table),
+            Found::Unlisted | Found::Unread => None,
+        }
+    }
 }
 
 impl Reading for Found {
     fn read(rows: Result<&[Vec<Value>], &DbError>) -> Found {
-        let Ok(rows) = rows else { return Found { table: None, read: false } };
-        let table = rows.first().and_then(|row| row.first()?.as_str()).map(serde_json::from_str::<Table>);
-        debug_assert!(!matches!(table, Some(Err(_))), "the server writes a document otherwise than it is read: {table:?}");
-        let table = table.and_then(Result::ok).map(|mut table| {
-            table.columns.iter_mut().for_each(|column| column.name.make_ascii_lowercase());
-            table.columns.sort_by_key(|column| column.place);
-            table.by_name = (0..table.columns.len()).collect();
-            table.by_name.sort_by(|&a, &b| table.columns[a].name.cmp(&table.columns[b].name));
-            table.keys.sort_by_cached_key(|part| (part.index.to_lowercase(), part.place));
-            table
-        });
-        Found { read: rows.is_empty() || table.is_some(), table }
+        let Ok(rows) = rows else { return Found::Unread };
+        let Some(row) = rows.first() else { return Found::Unlisted };
+        let Some(document) = row.first().and_then(Value::as_str) else { return Found::Unread };
+        let table = serde_json::from_str::<Table>(document);
+        debug_assert!(table.is_ok(), "the server writes a document otherwise than it is read: {table:?}");
+        let Ok(mut table) = table else { return Found::Unread };
+        table.columns.iter_mut().for_each(|column| column.name.make_ascii_lowercase());
+        table.columns.sort_by_key(|column| column.place);
+        table.keys.sort_by_cached_key(|part| (part.index.to_lowercase(), part.place));
+        let columns = |key: &[KeyPart]| key.iter().map(|part| Some(part.column.as_ref()?.to_ascii_lowercase())).collect();
+        table.unique = table.keys.chunk_by(|a, b| a.index == b.index).filter_map(columns).collect();
+        Found::Listed(table)
     }
 }
 
@@ -251,7 +256,7 @@ impl Tables {
     /// the server does, else, for a name not asked by, the one the catalog writes so.
     pub(crate) fn get(&self, name: &str) -> Option<&Table> {
         match self.0.get(name) {
-            Some(found) => found.table.as_ref(),
+            Some(found) => found.table(),
             None => self.iter().find(|table| table.name == name),
         }
     }
@@ -262,17 +267,17 @@ impl Tables {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Table> {
-        self.0.values().filter_map(|found| found.table.as_ref())
+        self.0.values().filter_map(|found| found.table())
     }
 
     /// Whether the catalog lists each, and none is a view.
     pub(crate) fn all_stored(&self) -> bool {
-        self.0.values().all(|found| found.table.as_ref().is_some_and(|table| !table.is_view()))
+        self.0.values().all(|found| found.table().is_some_and(|table| !table.is_view()))
     }
 
     /// Whether all the catalog lists of them was read.
     pub(crate) fn all_read(&self) -> bool {
-        self.0.values().all(|found| found.read)
+        !self.0.values().any(|found| matches!(**found, Found::Unread))
     }
 
     pub(crate) fn extend(&mut self, other: Tables) {
@@ -295,7 +300,7 @@ pub(crate) mod fixture {
     /// A table of the schema `app` with these columns, each a name and a full type, nullable and
     /// with nothing else said of it.
     pub(crate) fn table(name: &str, columns: &[(&str, &str)]) -> Document {
-        let columns: Vec<Value> = columns.iter().enumerate().map(|(i, (name, ty))| json!({ "place": i + 1, "name": name, "type": ty, "charset": null, "collated": null, "is_nullable": true, "extra": "", "generated": "", "column_comment": "", "srid": null })).collect();
+        let columns: Vec<Value> = columns.iter().enumerate().map(|(i, (name, ty))| json!({ "place": i + 1, "name": name, "type": ty, "charset": null, "collation": null, "nullable": true, "extra": "", "generated": "", "comment": "", "srid": null })).collect();
         // The server writes a list in no order, and NULL for one of nothing.
         Document(json!({ "name": name, "origin": name, "schema": "app", "kind": "BASE TABLE", "definition": null, "reads": null, "calls": false, "columns": columns.into_iter().rev().collect::<Vec<_>>(), "keys": null, "checks": null, "references": null }))
     }
@@ -305,17 +310,24 @@ pub(crate) mod fixture {
             self.0["name"].as_str().unwrap()
         }
 
+        /// The table under `lower_case_table_names` 2, whose name a prepare gives in lower case.
+        pub(crate) fn folded(mut self) -> Document {
+            self.0["origin"] = json!(self.name().to_lowercase());
+            self
+        }
+
         /// A view that reads tables of its schema.
         pub(crate) fn view(mut self, definition: &str, reads: &[&str]) -> Document {
             (self.0["kind"], self.0["definition"]) = (json!("VIEW"), json!(definition));
             reads.iter().fold(self, |view, table| view.with("reads", json!({ "schema": "app", "table": table })))
         }
 
-        /// A view that reads a table of another schema too, and one that calls a stored function.
+        /// The view reading a table of another schema too.
         pub(crate) fn beyond(self, schema: &str, table: &str) -> Document {
             self.with("reads", json!({ "schema": schema, "table": table }))
         }
 
+        /// The view calling a stored function.
         pub(crate) fn calling(mut self) -> Document {
             self.0["calls"] = json!(true);
             self
@@ -370,7 +382,8 @@ pub(crate) mod fixture {
         }
 
         pub(crate) fn read(self) -> Table {
-            Found::read(Ok(&[vec![Value::String(self.0.to_string())]])).table.expect("a document of a table")
+            let Found::Listed(table) = Found::read(Ok(&[vec![Value::String(self.0.to_string())]])) else { panic!("a document of a table") };
+            table
         }
     }
 
@@ -422,9 +435,10 @@ mod tests {
     }
 
     /// Whichever of its columns, keys, checks and definition a statement's analysis reads, a table is
-    /// asked about once, and a statement that only reads tables asks nothing else of them.
+    /// one question, and a statement that only reads asks no other: not of its errors, nor of what it
+    /// reaches.
     #[test]
-    fn a_statement_asks_the_catalog_once_of_each_table_it_names() {
+    fn a_statement_asks_nothing_of_the_catalog_beside_each_table_it_names() {
         let tables: Vec<Document> = ["a", "b", "c", "d"].iter().map(|name| table(name, &[("id", "int"), ("n", "int"), ("doc", "json")]).key("PRIMARY", "id").check("(`n` > 0)")).chain([table("v", &[("id", "int"), ("n", "int")]).view("select `app`.`a`.`id` AS `id`,`app`.`a`.`n` AS `n` from `app`.`a`", &["a"])]).collect();
         for (sql, expected) in [
             ("select id, n from a where id = :id", "table a"),
@@ -448,12 +462,12 @@ mod tests {
     fn a_tables_lists_are_read_in_order_whatever_order_the_server_writes_them_in() {
         let read = table("t", &[("B", "bigint unsigned"), ("a", "varchar(9)"), ("c", "int")]).key("z", "c").key("Ab", "a").key("Ab", "B").key("late", "a").column("c", json!({ "extra": "STORED GENERATED INVISIBLE" })).read();
         assert_eq!(read.columns.iter().map(|column| column.name.as_str()).collect::<Vec<_>>(), ["b", "a", "c"]);
-        assert_eq!(read.unique(), [vec!["a", "b"], vec!["a"], vec!["c"]]);
+        assert_eq!(read.unique, [vec!["a", "b"], vec!["a"], vec!["c"]]);
         assert_eq!(["a", "b", "c", "d"].map(|name| read.column(name).map(|column| super::data_type(&column.column_type))), [Some("varchar".into()), Some("bigint".into()), Some("int".into()), None]);
         let c = read.column("c").unwrap();
         assert!(c.invisible() && c.is_generated() && !c.is_virtual());
         // An index with a part over an expression is no key of its columns alone.
         let over = table("t", &[("a", "int")]).key("k", "a").expression("k").key("whole", "a").read();
-        assert_eq!(over.unique(), [["a"]]);
+        assert_eq!(over.unique, [["a"]]);
     }
 }

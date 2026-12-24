@@ -127,33 +127,33 @@ mod tests {
         primary.iter().fold(table(name, columns), |table, column| table.key("PRIMARY", column))
     }
 
-    fn named(table: Document, column: &str) -> Option<String> {
+    fn key_of(table: Document, column: &str) -> Option<String> {
         let table = table.read();
         key(&table, table.column(column).unwrap()).map(|(name, _)| name)
     }
 
     #[test]
     fn a_single_column_primary_key_and_a_foreign_key_to_it_name_their_values() {
-        assert_eq!(named(keyed("authors", &[("ID", "int")], &["ID"]), "id").as_deref(), Some("authors.ID"));
+        assert_eq!(key_of(keyed("authors", &[("ID", "int")], &["ID"]), "id").as_deref(), Some("authors.ID"));
         let posts = || keyed("Posts", &[("ID", "bigint unsigned"), ("author_id", "int")], &["ID"]).references("author_id", ("authors", "id", "int"));
-        assert_eq!(named(posts(), "id").as_deref(), Some("Posts.ID"));
-        assert_eq!(named(posts(), "author_id").as_deref(), Some("authors.id"));
+        assert_eq!(key_of(posts(), "id").as_deref(), Some("Posts.ID"));
+        assert_eq!(key_of(posts(), "author_id").as_deref(), Some("authors.id"));
         // A junction table's columns are its foreign keys', its key being two columns.
         let tags = || keyed("post_tags", &[("post", "bigint unsigned"), ("tag", "varchar(20)")], &["post", "tag"]).references("post", ("Posts", "ID", "bigint unsigned")).references("tag", ("tags", "id", "varchar(20)"));
-        assert_eq!(named(tags(), "post").as_deref(), Some("Posts.ID"));
-        assert_eq!(named(tags(), "tag").as_deref(), Some("tags.id"));
+        assert_eq!(key_of(tags(), "post").as_deref(), Some("Posts.ID"));
+        assert_eq!(key_of(tags(), "tag").as_deref(), Some("tags.id"));
     }
 
     #[test]
     fn no_key_is_read_from_what_the_catalog_leaves_out_or_from_a_key_of_two_roles() {
         let child = |ty: &str| table("child", &[("c", ty)]);
         let to = |parent: &str| child("int").references("c", (parent, "id", "int"));
-        assert_eq!(named(to("users"), "c").as_deref(), Some("users.id"));
+        assert_eq!(key_of(to("users"), "c").as_deref(), Some("users.id"));
         // A key of two columns, the second hidden from key_column_usage but not statistics.
         for column in ["x", "y"] {
-            assert_eq!(named(keyed("pairs", &[("x", "int"), ("y", "int")], &["x", "y"]), column), None, "{column}");
+            assert_eq!(key_of(keyed("pairs", &[("x", "int"), ("y", "int")], &["x", "y"]), column), None, "{column}");
         }
-        let referenced = |change: &dyn Fn(&mut Value)| named(to("users").part(change), "c");
+        let referenced = |change: &dyn Fn(&mut Value)| key_of(to("users").part(change), "c");
         let changes: [(&str, &dyn Fn(&mut Value)); 7] = [
             ("a key of two columns", &|part| part["primary"].as_array_mut().unwrap().push(json!({ "table": "users", "column": "x", "type": "int" }))),
             ("a key column the account may not read, whose type is hidden", &|part| part["primary"][0]["type"] = Value::Null),
@@ -167,14 +167,14 @@ mod tests {
             assert_eq!(referenced(change), None, "{why}");
         }
         // A table's own key that is a foreign key too, and a column two foreign keys hold.
-        assert_eq!(named(keyed("profiles", &[("c", "int")], &["c"]).references("c", ("users", "id", "int")), "c"), None);
-        assert_eq!(named(to("users").references("c", ("users", "id", "int")), "c"), None);
+        assert_eq!(key_of(keyed("profiles", &[("c", "int")], &["c"]).references("c", ("users", "id", "int")), "c"), None);
+        assert_eq!(key_of(to("users").references("c", ("users", "id", "int")), "c"), None);
         // A column of a foreign key of two columns.
-        assert_eq!(named(to("users").part(&|part| part["constraint"] = json!("other")).references("d", ("users", "x", "int")).part(&|part| (part["constraint"], part["place"]) = (json!("other"), json!(2))), "c"), None);
+        assert_eq!(key_of(to("users").part(&|part| part["constraint"] = json!("other")).references("d", ("users", "x", "int")).part(&|part| (part["constraint"], part["place"]) = (json!("other"), json!(2))), "c"), None);
         // A column of no key's family, and one of another family than its key's.
-        assert_eq!(named(child("tinyint(1)").references("c", ("flags", "on", "tinyint(1)")), "c"), None);
-        assert_eq!(named(keyed("flags", &[("on", "tinyint(1)")], &["on"]), "on"), None);
-        assert_eq!(named(child("varchar(10)").references("c", ("users", "id", "int")), "c"), None);
+        assert_eq!(key_of(child("tinyint(1)").references("c", ("flags", "on", "tinyint(1)")), "c"), None);
+        assert_eq!(key_of(keyed("flags", &[("on", "tinyint(1)")], &["on"]), "on"), None);
+        assert_eq!(key_of(child("varchar(10)").references("c", ("users", "id", "int")), "c"), None);
     }
 
     #[test]
@@ -206,6 +206,6 @@ mod tests {
         assert_eq!(quoted("1st"), "`1st`");
         assert_eq!(quoted("café"), "`café`");
         assert_eq!(quoted("x`y"), "`x``y`");
-        assert_ne!(named(keyed("a.b", &[("c", "int")], &["c"]), "c"), named(keyed("a", &[("b.c", "int")], &["b.c"]), "b.c"));
+        assert_ne!(key_of(keyed("a.b", &[("c", "int")], &["c"]), "c"), key_of(keyed("a", &[("b.c", "int")], &["b.c"]), "b.c"));
     }
 }

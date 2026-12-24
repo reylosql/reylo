@@ -72,7 +72,7 @@ pub(crate) fn columns(q: &Query, host: &Host) -> Lazy<Vec<Vec<String>>> {
 fn compares(column: &crate::mysql_tables::Column) -> Option<Compares> {
     let data_type = crate::mysql_tables::data_type(&column.column_type);
     let compares = match data_type.as_str() {
-        "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" if column.collated.as_deref().is_some_and(common) => Compares::Strings,
+        "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" if column.collation.as_deref().is_some_and(common) => Compares::Strings,
         "tinyint" | "smallint" | "mediumint" | "int" | "bigint" => Compares::Integers,
         _ => Compares::Neither,
     };
@@ -178,7 +178,7 @@ mod tests {
         // more, under a session whose character set was latin1.
         let checked = |name: &str, checks: &[&str], columns: &[(&str, &str)]| {
             let table = checks.iter().fold(table(name, columns), |table, check| table.check(check));
-            columns.iter().fold(table, |table, (name, _)| table.column(name, json!({ "collated": "utf8mb4_0900_ai_ci" })))
+            columns.iter().fold(table, |table, (name, _)| table.column(name, json!({ "collation": "utf8mb4_0900_ai_ci" })))
         };
         let tables = [
             checked(
@@ -197,7 +197,7 @@ mod tests {
                 &[("id", "int"), ("tier", "int"), ("perk", "varchar(9)"), ("extra", "varchar(9)"), ("year", "year"), ("kind", "varchar(9)"), ("label", "varchar(9)"), ("closed_at", "datetime")],
             )
             .column("label", json!({ "extra": "VIRTUAL GENERATED" }))
-            .column("closed_at", json!({ "is_nullable": false })),
+            .column("closed_at", json!({ "nullable": false })),
         ];
         let read = tables.into_iter().map(|table| table.read()).map(|table| (table.name.clone(), Checked::of(&table))).collect();
         let q = query(sql);

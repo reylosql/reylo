@@ -217,20 +217,21 @@ impl Connection {
         }
     }
 
-    /// The rows of a query the host runs itself, under the session's own `character_set_results`,
-    /// which it may read text in or set another of. Where that can't be put back, the query isn't run.
+    /// The rows of a query the host runs itself, under the session's own settings, such as the
+    /// `character_set_results` it reads text in, which it may change. Where what an analysis held
+    /// ([`Results`]) can't be put back, the query isn't run.
     async fn query(&mut self, text: String) -> Result<Vec<Vec<Value>>, Value> {
         self.kept = None;
         self.rows(text, true).await
     }
 
-    /// The schema's fingerprint ([`crate::engines::mysql::schema_fingerprint`]), read with whatever
-    /// `character_set_results` the connection holds.
+    /// The schema's fingerprint ([`crate::engines::mysql::schema_fingerprint`]), read under whatever
+    /// settings the connection holds.
     async fn schema(&mut self) -> Result<crate::Schema, Value> {
         self.rows(crate::engines::mysql::schema_fingerprint::QUERY.to_string(), false).await.map(|rows| crate::Schema::of(&rows, None))
     }
 
-    /// A query's rows, as mysql2 reads them, under the session's own `character_set_results` where
+    /// A query's rows, as mysql2 reads them, under the session's own settings where
     /// `own`, over the connection opened again once where it was lost; a failure is the answer the
     /// program gives for it.
     async fn rows(&mut self, text: String, own: bool) -> Result<Vec<Vec<Value>>, Value> {
@@ -647,9 +648,12 @@ async fn connect(url: &str, bridge: Option<&str>) -> Result<(Conn, String), Valu
     // server that doesn't say is read as before. And every row is read, whatever `sql_select_limit`
     // the server starts a session with, which cuts a read of the catalog short with no error.
     if let Some((results, limit)) = answers::own(&mut conn).await {
-        let results = (results.as_deref() != Some("utf8mb4")).then(|| ("character_set_results", "utf8mb4".to_string()));
-        let limit = limit.map(|_| ("sql_select_limit", answers::NO_LIMIT.to_string()));
-        let _ = answers::set(&mut conn, results.into_iter().chain(limit)).await;
+        if results.as_deref() != Some("utf8mb4") {
+            let _ = answers::set(&mut conn, [("character_set_results", "utf8mb4")]).await;
+        }
+        if limit.is_some() {
+            let _ = answers::set(&mut conn, [("sql_select_limit", answers::NO_LIMIT)]).await;
+        }
     }
     Ok((conn, version.unwrap_or_default()))
 }

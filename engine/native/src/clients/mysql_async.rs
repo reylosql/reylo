@@ -62,28 +62,24 @@ pub struct Results(Option<Vec<(&'static str, String)>>);
 pub(crate) const NO_LIMIT: u64 = u64::MAX;
 
 impl Results {
-    /// Sets each, unless they are held already. A session that won't say what it has, or that refuses
-    /// what is set, is left as it is, and asked again by the next analysis.
+    /// Sets each, unless they are held already. A session that won't say what it has is left as it
+    /// is, and asked again by the next analysis; a setting it refuses is left alone.
     pub async fn hold(&mut self, conn: &mut Conn) {
         if self.0.is_some() {
             return;
         }
         let Some((results, limit)) = own(conn).await else { return };
+        // NULL already, which TiDB writes as an empty name, is nothing to set. A character set's name
+        // is letters, digits and underscores.
+        let results = results.filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).map(|name| ("character_set_results", "NULL".to_string(), name));
+        let limit = limit.map(|limit| ("sql_select_limit", NO_LIMIT.to_string(), limit.to_string()));
         let mut held = Vec::new();
-        // NULL already, which TiDB writes as an empty name, is nothing to set.
-        if let Some(name) = results.filter(|name| !name.is_empty()) {
-            // A character set's name is letters, digits and underscores.
-            if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                return;
+        for (name, to, own) in results.into_iter().chain(limit) {
+            if set(conn, [(name, to)]).await.is_ok() {
+                held.push((name, own));
             }
-            held.push(("character_set_results", "NULL".to_string(), name));
         }
-        if let Some(limit) = limit {
-            held.push(("sql_select_limit", NO_LIMIT.to_string(), limit.to_string()));
-        }
-        if set(conn, held.iter().map(|(name, to, _)| (*name, to))).await.is_ok() {
-            self.0 = Some(held.into_iter().map(|(name, _, own)| (name, own)).collect());
-        }
+        self.0 = Some(held);
     }
 
     /// Puts back what the session had. Until that succeeds, text still comes in its own set.
@@ -455,13 +451,14 @@ mod tests {
                     assert_eq!(setting(&mut conn).await.as_deref(), own);
                 }
             }
-            // A limit of the session's is lifted for the analysis with it, and put back in the same statements.
+            // A limit of the session's is lifted for the analysis too, in a statement of its own, since a
+            // server may refuse one alone, and both are put back in one.
             for limit in [0, 1] {
                 conn.query_drop(format!("set session sql_select_limit = {limit}")).await.unwrap();
                 let before = sets(&mut conn).await;
                 let analysis = analyze(&mut conn, SQL, &mut AnswerCache::default()).await.unwrap();
                 assert!(analysis.diagnostics.iter().any(|d| d.message.contains("UTF-16")), "{limit}: {:?}", analysis.diagnostics);
-                assert_eq!(sets(&mut conn).await - before, 2);
+                assert_eq!(sets(&mut conn).await - before, 3);
                 assert_eq!(setting(&mut conn).await.as_deref(), Some("utf8mb4"));
                 let own: Option<u64> = conn.query_first("select @@session.sql_select_limit limit 1").await.unwrap();
                 assert_eq!(own, Some(limit));

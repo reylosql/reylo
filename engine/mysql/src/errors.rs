@@ -5,13 +5,13 @@
 //! the run time reads from a MySQL message (src/query-error.ts). A value that does not fit names its
 //! column, which may be one the statement makes itself, so that column is never narrowed.
 
-use reylo_engine_core::types::{Capabilities, StatementKind};
+use reylo_engine_core::types::{Access, Capabilities, StatementKind};
 use crate::host::Host;
 use reylo_engine_core::api::{Analysis, Scope};
 use reylo_engine_core::errors::{Does, Errors};
 use reylo_engine_core::fresh::Tables;
 use reylo_engine_core::host::Lazy;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::HashSet;
 
 /// What a statement reaches through the catalog, each table by its schema and its name, so that an
@@ -96,8 +96,8 @@ fn unwritable(name: &str) -> bool {
     name.contains('\\') || name.contains('?')
 }
 
-fn list<'a>(names: impl Iterator<Item = &'a str>) -> String {
-    let literals: Vec<String> = names.map(literal).collect();
+fn list(names: &[String]) -> String {
+    let literals: Vec<String> = names.iter().map(|name| literal(name)).collect();
     if literals.is_empty() { "null".to_string() } else { literals.join(", ") }
 }
 
@@ -105,58 +105,90 @@ fn list<'a>(names: impl Iterator<Item = &'a str>) -> String {
 /// `others`, tables of another schema as `(schema, table)`, where a row it writes may change a key a
 /// foreign key refers to as `cascades` says.
 fn request(tables: &Tables, others: &[(String, String)], cascades: bool) -> String {
-    let named = |names: &[String]| list(names.iter().map(String::as_str));
     let others = match others {
         [] => "false".to_string(),
         pairs => format!("(table_schema, table_name) in ({})", pairs.iter().map(|(s, t)| format!("({}, {})", literal(s), literal(t))).collect::<Vec<_>>().join(", ")),
     };
-    REACH_QUERY.replace("{written}", &named(&tables.write)).replace("{read}", &named(&tables.read)).replace("{others}", &others).replace("{cascades}", if cascades && !tables.write.is_empty() { "true" } else { "false" })
+    REACH_QUERY.replace("{written}", &list(&tables.write)).replace("{read}", &list(&tables.read)).replace("{others}", &others).replace("{cascades}", if cascades && !tables.write.is_empty() { "true" } else { "false" })
 }
 
-/// [`REACH_QUERY`]'s rows for a statement ([`request`]), read off the tables it names where it only
-/// reads ([`read`]): `Some(None)` where it names a table by a name a catalog query can't hold.
-pub(crate) fn reach(tables: &Tables, others: &[(String, String)], cascades: bool, host: &Host) -> Lazy<Option<Vec<Vec<Value>>>> {
+/// What a statement reaches through the catalog.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Reach {
+    /// Whether code the engine does not read may run: a trigger, or a stored function a view calls.
+    open: bool,
+    /// The names an error may carry.
+    names: Errors,
+    /// Each table, as `schema.table`, with the most the statement may do to its rows.
+    pub(crate) tables: Vec<(String, Access)>,
+    /// Each view's definition, and how many tables and views the session is shown that it reads.
+    views: Vec<(String, usize)>,
+}
+
+impl Reach {
+    /// What [`REACH_QUERY`]'s rows say.
+    fn of(rows: &[Vec<Value>]) -> Reach {
+        let mut reach = Reach::default();
+        for row in rows {
+            let text = |at: usize| row.get(at).and_then(Value::as_str).unwrap_or_default();
+            match text(0) {
+                "name" => reach.names.add(text(1), text(2), text(3)),
+                "table" => reach.tables.push((text(1).to_string(), match text(2) {
+                    "2" => Access::Write,
+                    "1" => Access::Readlock,
+                    _ => Access::Read,
+                })),
+                "view" => reach.views.push((text(1).to_string(), text(2).parse().unwrap_or(0))),
+                _ => reach.open = true,
+            }
+        }
+        reach
+    }
+}
+
+/// What a statement that reads and writes `tables` and `others` reaches ([`request`]), off the tables
+/// it names where it only reads ([`read`]): `Some(None)` where it names a table by a name a catalog
+/// query can't hold.
+pub(crate) fn reach(tables: &Tables, others: &[(String, String)], cascades: bool, host: &Host) -> Lazy<Option<Reach>> {
     if tables.read.iter().chain(&tables.write).any(|t| t.contains('.') || unwritable(t)) || others.iter().any(|(s, t)| unwritable(s) || unwritable(t)) {
         return Some(None);
     }
     if tables.write.is_empty() && others.is_empty() {
-        if let Some(rows) = read(&tables.read, host)? {
-            return Some(Some(rows));
+        if let Some(reach) = read(&tables.read, host)? {
+            return Some(Some(reach));
         }
     }
-    Some(host.query(&request(tables, others, cascades), Vec::new(), Scope::Statement)?.ok())
+    Some(host.rows(&request(tables, others, cascades), Vec::new(), Scope::Statement)?.ok().map(|rows| Reach::of(&rows)))
 }
 
-/// [`REACH_QUERY`]'s rows for a statement that only reads these tables of the session's database, off
-/// what the catalog says of each, and of what the views among them read in turn
-/// ([`crate::mysql_tables`]): none where that wasn't read, or a view reads a table of another schema.
-fn read(tables: &[String], host: &Host) -> Lazy<Option<Vec<Vec<Value>>>> {
-    let row = |schema: &str, table: &str| vec![json!("table"), json!(format!("{schema}.{table}")), json!(0)];
+/// What a statement that only reads these tables of the session's database reaches, off what the
+/// catalog says of each, and of what the views among them read in turn ([`crate::mysql_tables`]):
+/// none where that wasn't read, or a view reads a table of another schema.
+fn read(tables: &[String], host: &Host) -> Lazy<Option<Reach>> {
     let mut found = crate::mysql_tables::of(host, tables)?;
-    let mut rows: Vec<Vec<Value>> = found.iter().map(|table| row(&table.schema, &table.name)).collect();
-    let mut seen: HashSet<String> = tables.iter().cloned().collect();
+    let mut reach = Reach { tables: found.iter().map(|table| (format!("{}.{}", table.schema, table.name), Access::Read)).collect(), ..Reach::default() };
+    // A view names a table as a prepare does, in lower case where the catalog need not be.
+    let mut seen: HashSet<String> = tables.iter().chain(found.iter().map(|table| &table.origin)).cloned().collect();
     loop {
         if !found.all_read() {
             return Some(None);
         }
         let mut names = Vec::new();
         for view in found.iter().filter(|table| table.is_view()) {
-            rows.push(vec![json!("view"), json!(view.definition), json!(view.reads.len())]);
-            if view.calls {
-                rows.push(vec![json!("open"), json!("view"), json!(view.name)]);
-            }
+            reach.open |= view.calls;
+            reach.views.push((view.definition.clone().unwrap_or_default(), view.reads.len()));
             for read in &view.reads {
                 if read.schema != view.schema {
                     return Some(None);
                 }
-                rows.push(row(&read.schema, &read.table));
                 if seen.insert(read.table.clone()) {
+                    reach.tables.push((format!("{}.{}", read.schema, read.table), Access::Read));
                     names.push(read.table.clone());
                 }
             }
         }
         if names.is_empty() {
-            return Some(Some(rows));
+            return Some(Some(reach));
         }
         found = crate::mysql_tables::of(host, &names)?;
     }
@@ -173,34 +205,26 @@ pub fn errors(analysis: &Analysis, host: &Host) -> Lazy<Option<Errors>> {
     if !does.unlisted.is_empty() || by_schema || analysis.kind != Some(StatementKind::Select) && tables.write.is_empty() {
         return Some(None);
     }
-    Some(reach(tables, &[], does.cascades, host)?.and_then(|rows| narrowed(&rows)))
+    Some(reach(tables, &[], does.cascades, host)?.filter(|reach| !reach.open).map(|reach| reach.names))
 }
 
 /// What each view the statement reads or writes through does, through the views it reads in turn
-/// ([`REACH_QUERY`]): a view's WHERE runs for a write through it too, under WITH CHECK OPTION. Read
+/// ([`Reach::views`]): a view's WHERE runs for a write through it too, under WITH CHECK OPTION. Read
 /// off its definition as the server normalizes it, which a session with the default `sql_mode`
 /// reads as the server does, whatever schema the view is of: a stored function's name is written
-/// quoted there, and a built-in's bare. `Some(None)` where this session may not read a definition, or
-/// the grammar refuses one, or the statement names a table by a name a catalog query can't hold, or a
-/// view reads a table or a view `information_schema` hides from this session (a definer's view of
-/// a schema the session's account holds no privilege on), whose tables and calls the walk can't
-/// follow: the definition names each table and view it reads ([`crate::does::tables_named`]),
-/// which `information_schema` lists one row for unless it hides it.
-fn views(rows: &[Vec<Value>]) -> Option<Vec<Does>> {
-    let read = |row: &Vec<Value>| {
-        let definition = row.get(1).and_then(Value::as_str).filter(|d| !d.is_empty())?;
-        let shown = row.get(2).and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))?;
-        if crate::does::tables_named(definition)? as u64 > shown {
+/// quoted there, and a built-in's bare. `None` where this session may not read a definition, or the
+/// grammar refuses one, or a view reads a table or a view `information_schema` hides from this
+/// session (a definer's view of a schema the session's account holds no privilege on), whose tables
+/// and calls the walk can't follow: the definition names each table and view it reads
+/// ([`crate::does::tables_named`]), which `information_schema` lists one row for unless it hides it.
+fn views(reach: &Reach) -> Option<Vec<Does>> {
+    let read = |(definition, shown): &(String, usize)| {
+        if definition.is_empty() || crate::does::tables_named(definition)? > *shown {
             return None;
         }
         Some(crate::does::read(definition, syntax::mysql::Options::default())?.does(Some(StatementKind::Select)))
     };
-    rows_of(rows, "view").map(read).collect()
-}
-
-/// The rows of one kind among [`REACH_QUERY`]'s.
-pub(crate) fn rows_of<'r>(rows: &'r [Vec<Value>], kind: &'static str) -> impl Iterator<Item = &'r Vec<Value>> {
-    rows.iter().filter(move |row| row.first().and_then(Value::as_str) == Some(kind))
+    reach.views.iter().map(read).collect()
 }
 
 /// What a statement that does `does` itself does through the views it reads as well ([`views`]):
@@ -209,7 +233,7 @@ pub(crate) fn rows_of<'r>(rows: &'r [Vec<Value>], kind: &'static str) -> impl It
 /// definition can't be read. Every read after the analysis (its errors, whether it writes nothing,
 /// its capabilities) and the plan of a host take what it does from here.
 pub(crate) fn through_views(does: Does, tables: &Tables, others: &[(String, String)], host: &Host) -> Lazy<Option<Does>> {
-    let Some(views) = reach(tables, others, does.cascades, host)?.as_deref().and_then(views) else { return Some(None) };
+    let Some(views) = reach(tables, others, does.cascades, host)?.as_ref().and_then(views) else { return Some(None) };
     let mut does = views.into_iter().fold(does, |mut does, view| {
         does.unlisted.extend(view.unlisted);
         does.locks |= view.locks;
@@ -232,37 +256,20 @@ pub fn read_only(analysis: &Analysis, _host: &Host) -> Lazy<bool> {
     Some(analysis.kind == Some(StatementKind::Select) && analysis.errors.is_some() && quiet)
 }
 
-/// The names [`REACH_QUERY`]'s rows hold: none where one opens the statement.
-fn narrowed(rows: &[Vec<Value>]) -> Option<Errors> {
-    if rows_of(rows, "open").next().is_some() {
-        return None;
-    }
-    let mut errors = Errors::default();
-    for row in rows_of(rows, "name") {
-        if let [_, Value::String(code), Value::String(field), Value::String(name)] = row.as_slice() {
-            errors.add(code, field, name);
-        }
-    }
-    Some(errors)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mysql_tables::fixture::{answer, table, Document};
+    use serde_json::json;
 
     /// What a statement that reads `names` reaches, off the catalog's word of each.
-    fn reached(names: &[&str], tables: &[Document]) -> Option<Vec<String>> {
+    fn reached(names: &[&str], tables: &[Document]) -> Option<Reach> {
         let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
         let mut answers = crate::api::Answers::new();
         loop {
             let host = Host::new(&answers);
-            if let Some(rows) = read(&names, &host) {
-                let text = |row: Vec<Value>| row.iter().map(|value| value.as_str().map_or(value.to_string(), String::from)).collect::<Vec<_>>().join(" ");
-                let mut rows: Vec<String> = rows?.into_iter().map(text).collect();
-                rows.sort();
-                rows.dedup();
-                return Some(rows);
+            if let Some(reach) = read(&names, &host) {
+                return reach;
             }
             for need in host.needs() {
                 let reylo_engine_core::api::Need::Query { id, params, .. } = need else { panic!("{need:?}") };
@@ -280,15 +287,33 @@ mod tests {
             table("far", &[("id", "int")]).view("select 3", &["users"]).beyond("other", "users"),
             table("over", &[("id", "int")]).view("select 4", &["far"]),
         ];
-        assert_eq!(reached(&["users", "missing"], &tables).unwrap(), ["table app.users 0"]);
+        let reach = |open: bool, tables: &[&str], views: &[(&str, usize)]| {
+            Some(Reach { open, tables: tables.iter().map(|table| (table.to_string(), Access::Read)).collect(), views: views.iter().map(|(view, reads)| (view.to_string(), *reads)).collect(), ..Reach::default() })
+        };
+        assert_eq!(reached(&["users", "missing"], &tables), reach(false, &["app.users"], &[]));
         // A table the session may not read is named by the view alone.
-        assert_eq!(reached(&["named"], &tables).unwrap(), ["open view named", "table app.active 0", "table app.named 0", "table app.orgs 0", "table app.users 0", "view select 1 1", "view select 2 2"]);
+        assert_eq!(reached(&["named"], &tables), reach(true, &["app.named", "app.orgs", "app.active", "app.users"], &[("select 2", 2), ("select 1", 1)]));
+        // Under lower_case_table_names 2 a view reads `Users` as `users`, which is one table.
+        let folded = [table("Users", &[("id", "int")]).folded(), table("active", &[("id", "int")]).view("select 1", &["users"])];
+        assert_eq!(reached(&["Users", "active"], &folded), reach(false, &["app.Users", "app.active"], &[("select 1", 1)]));
         // Through any view, a table of another schema is the walk's to follow, and so is a document
         // the server wrote as NULL.
         assert_eq!((reached(&["far"], &tables), reached(&["users", "over"], &tables)), (None, None));
         let mut unread = crate::api::Answers::new();
         unread.insert(format!("query:{}|[\"users\"]", crate::mysql_tables::TABLE_QUERY), serde_json::from_value(json!({ "rows": [[null]] })).unwrap());
         assert_eq!(read(&["users".to_string()], &Host::new(&unread)), Some(None));
+    }
+
+    /// The walk starts from the session's own database, so what a table named by its schema does is
+    /// not in it.
+    #[test]
+    fn a_statement_that_reads_a_table_named_by_its_schema_is_not_narrowed() {
+        let answers = crate::api::Answers::new();
+        let mut analysis = crate::analysis::bare_of("select 1", crate::dialect::Dialect::Mysql, Vec::new());
+        (analysis.kind, analysis.tables, analysis.does) = (Some(StatementKind::Select), Some(Tables::default()), Some(Does::default()));
+        assert_eq!(errors(&analysis, &Host::new(&answers)), Some(Some(Errors::default())));
+        analysis.capabilities = Some(crate::capabilities::by_schema());
+        assert_eq!(errors(&analysis, &Host::new(&answers)), Some(None));
     }
 
     #[test]
@@ -304,25 +329,24 @@ mod tests {
         let written = Tables { write: vec!["users".to_string()], ..Default::default() };
         assert!(!request(&written, &[("app".to_string(), "posts".to_string())], true).contains('{'));
     }
-}
 
-/// Each join on a table [`walk`] reaches (`w`, `r`, `rel`) in `query` whose condition does not
-/// name the table's schema, which would read a table of another schema as the session's table of
-/// the same name.
-#[cfg(test)]
-pub(crate) fn joined_by_name_alone(query: &str) -> Vec<String> {
-    let mut alone = Vec::new();
-    let mut joins = 0;
-    for walked in ["w", "r", "rel"] {
-        for (at, _) in query.match_indices(&format!(" join {walked} on ")) {
-            let on = &query[at..];
-            let end = [" where ", " union", " cross ", ")"].iter().filter_map(|e| on.find(e)).min().unwrap_or(on.len());
-            joins += 1;
-            if !on[..end].contains(&format!("{walked}.s ")) {
-                alone.push(on[..end].to_string());
+    /// Each join on a table the walk reaches (`w`, `r`, `rel`) in `query` whose condition does not
+    /// name the table's schema, which would read a table of another schema as the session's table of
+    /// the same name.
+    fn joined_by_name_alone(query: &str) -> Vec<String> {
+        let mut alone = Vec::new();
+        let mut joins = 0;
+        for walked in ["w", "r", "rel"] {
+            for (at, _) in query.match_indices(&format!(" join {walked} on ")) {
+                let on = &query[at..];
+                let end = [" where ", " union", " cross ", ")"].iter().filter_map(|e| on.find(e)).min().unwrap_or(on.len());
+                joins += 1;
+                if !on[..end].contains(&format!("{walked}.s ")) {
+                    alone.push(on[..end].to_string());
+                }
             }
         }
+        assert!(joins > 0, "no join on a walked table");
+        alone
     }
-    assert!(joins > 0, "no join on a walked table");
-    alone
 }

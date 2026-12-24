@@ -10,7 +10,6 @@ use reylo_engine_core::dialect::Dialect;
 use reylo_engine_core::host::Lazy;
 use reylo_engine_core::lex;
 use reylo_engine_core::types::{Access, Capabilities, StatementKind};
-use serde_json::Value;
 
 /// What the statement may do, or `None` where the engine says nothing: a statement it could not
 /// analyze. A command's the analysis read off its tree ([`command`]).
@@ -41,22 +40,15 @@ fn reached(analysis: &Analysis, host: &Host, capabilities: &mut Capabilities) ->
         unread(capabilities);
         return Some(());
     };
-    let Some(rows) = crate::errors::reach(tables, &[], does.cascades, host)? else {
+    let Some(reach) = crate::errors::reach(tables, &[], does.cascades, host)? else {
         unread(capabilities);
         return Some(());
     };
     // A locking read (`FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`) locks the rows it reads, and
     // so does a write under REPEATABLE READ, InnoDB's default, of the rows its SELECT or subquery reads.
-    let locks = analysis.kind != Some(StatementKind::Select) || does.locks;
-    for row in crate::errors::rows_of(&rows, "table") {
-        let Some(name) = row.get(1).and_then(Value::as_str) else { continue };
-        let access = match row.get(2).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())) {
-            Some(2) => Access::Write,
-            Some(1) => Access::Readlock,
-            _ if locks => Access::Readlock,
-            _ => Access::Read,
-        };
-        capabilities.touch(name, access);
+    let least = if analysis.kind != Some(StatementKind::Select) || does.locks { Access::Readlock } else { Access::Read };
+    for (table, access) in reach.tables {
+        capabilities.touch(table, access.max(least));
     }
     // A variable it sets, a named lock; a file it writes or reads, a setting of the server's: its
     // own calls' and its views' ([`crate::errors::through_views`]).

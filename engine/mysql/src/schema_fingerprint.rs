@@ -183,7 +183,6 @@ mod tests {
     const UNFINGERPRINTED: &[(&str, &str)] = &[
         ("data_type", "a column's type without its modifiers, which column_type writes"),
         ("table_type", "whether a table is a view, which the views rows say"),
-        ("auto_increment", "a word of extra, which the columns rows hold"),
         ("constraint_catalog", "the catalog's name, always `def`, which lets the server seek a foreign key's row"),
         ("unique_constraint_catalog", "the catalog's name, always `def`, which lets the server seek a foreign key's row"),
     ];
@@ -193,6 +192,8 @@ mod tests {
     /// otherwise leave an entry current after a change to it.
     #[test]
     fn the_schema_fingerprint_reads_every_column_the_engine_reads() {
+        // A name in quotes is no column's: a key of the document a query builds, or a value.
+        let named = |sql: &str| sql.split('\'').step_by(2).collect::<Vec<_>>().join(" ");
         let words = |text: &str| -> std::collections::BTreeSet<String> { text.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| !w.is_empty()).map(String::from).collect() };
         let fingerprint = words(&super::QUERY);
         let columns: Vec<&str> = COLUMNS.iter().flat_map(|(_, columns)| columns.split_whitespace()).collect();
@@ -200,7 +201,7 @@ mod tests {
         let queries = queries();
         assert!(queries.len() > 6, "the engine's queries are found");
         for (name, sql) in &queries {
-            for word in words(sql) {
+            for word in words(&named(sql)) {
                 if columns.contains(&word.as_str()) && !fingerprint.contains(&word) && !UNFINGERPRINTED.iter().any(|(c, _)| *c == word) {
                     missed.push(format!("{name} reads {word}"));
                 }
@@ -208,7 +209,7 @@ mod tests {
         }
         assert!(missed.is_empty(), "the schema's fingerprint reads none of these, and UNFINGERPRINTED says nothing of them: {missed:?}");
         for (column, _) in UNFINGERPRINTED {
-            assert!(queries.iter().any(|(_, sql)| words(sql).contains(*column)) && !fingerprint.contains(*column), "{column} is no longer read by the engine alone: take it off UNFINGERPRINTED");
+            assert!(queries.iter().any(|(_, sql)| words(&named(sql)).contains(*column)) && !fingerprint.contains(*column), "{column} is no longer read by the engine alone: take it off UNFINGERPRINTED");
         }
     }
 
