@@ -101,5 +101,5 @@ reylo.dev serves the `release` branch, which each release moves to its tag, so t
   ```
 
   It prints every sentence over 20 words or with three or more joints (commas, colons, semicolons, a parenthesis), with its line.
-- Read the rendered page, not the source: a component such as `<Analyzed>` or a tab group can put two blocks side by side that the source doesn't show.
+- Read the rendered page, not the source: a component or a tab group can put two blocks side by side that the source doesn't show.
 - Screenshot every section you changed, desktop and phone, dark and light, look at it, and include the decisive screenshots in the handoff.

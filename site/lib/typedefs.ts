@@ -1,31 +1,17 @@
-// The cards of the type format's page (content/docs/typedefs.mdx), of the CLI page
-// (content/docs/cli.mdx), and of the dialect pages' type lists.
+// The cards of the type format's page (content/docs/typedefs.mdx).
 //
 // A `<TypeDef>` card is one kind: its examples, written by hand as one jsonc block of types, each
 // under a comment of its own, which the build holds to the format's JSON Schema; the values the kind
 // holds (`holds`); and each database's types of the kind (`types`). lib/remark-typedefs.ts renders
 // it as rows: Types, Holds and Databases.
-//
-// An `<Analyzed>` card is a `.sql` file and the schema it reads: `nub run capture-typedefs` runs
-// `reylo analyze` on it, as YAML and as JSON, and writes both outputs to lib/typedefs.json, which the
-// build renders the card from, so the page shows the command's real output. A card of
-// `format="types"` shows a card instead, of each result column's name over its type, as a dialect's
-// page lists the type of each of its SQL types.
-import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import path from 'node:path';
 import type { MdNode } from './remark-mapper.ts';
 
 export const TYPEDEF = 'TypeDef';
-export const ANALYZED = 'Analyzed';
 
 /** The databases a card lists types for, in the order the docs name them. */
 export const DATABASES = ['postgres', 'mysql', 'sqlite', 'clickhouse', 'sqlserver'] as const;
 export type Database = (typeof DATABASES)[number];
 export const DATABASE_NAMES: Record<Database, string> = { postgres: 'Postgres', mysql: 'MySQL', sqlite: 'SQLite', clickhouse: 'ClickHouse', sqlserver: 'SQL Server' };
-
-export type CardDialect = 'postgres' | 'mysql' | 'sqlite' | 'clickhouse' | 'sqlserver';
-const DIALECTS: CardDialect[] = ['postgres', 'mysql', 'sqlite', 'clickhouse', 'sqlserver'];
 
 export type TypeCard = {
   node: MdNode;
@@ -36,21 +22,6 @@ export type TypeCard = {
   holds: string[];
   /** Each database's types of this kind: a type's name, or a phrase ("a composite type"). */
   types: Partial<Record<Database, string[]>>;
-};
-
-export type AnalyzedCard = {
-  node: MdNode;
-  line: number;
-  /** The file's path in the project, as the command names it. */
-  file: string;
-  dialect: CardDialect;
-  /** The schema the statement reads, built before it is analyzed. */
-  schema?: string;
-  query: string;
-  /** Which output the card shows: the command's JSON (`yaml` and `json` alike), or a card of the result's columns and their types. */
-  format: 'yaml' | 'json' | 'types';
-  /** A field of the descriptor to show alone, as `jq` selects it: `.result`. The whole descriptor where absent. */
-  jq?: string;
 };
 
 const attr = (node: MdNode, name: string) => node.attributes?.find((a) => a.type === 'mdxJsxAttribute' && a.name === name)?.value;
@@ -91,35 +62,6 @@ export function typeCards(tree: MdNode): TypeCard[] {
     return { node, line, examples: blocks[0]!, holds: json(node, 'holds', [], TYPEDEF), types: types as TypeCard['types'] };
   });
 }
-
-/** Every `<Analyzed>` card of a page's tree. */
-export function analyzedCards(tree: MdNode): AnalyzedCard[] {
-  return each(tree, ANALYZED).map((node) => {
-    const line = node.position?.start.line ?? 0;
-    const where = `line ${line}: an <${ANALYZED}> card`;
-    const code = (node.children ?? []).filter((c) => c.type === 'code' && c.lang === 'sql');
-    const schema = code.find((c) => /(?:^|\s)schema(?:\s|$)/.test(c.meta ?? ''));
-    const queries = code.filter((c) => c !== schema);
-    if (queries.length !== 1) throw new Error(`${where} holds one sql block, the file's statement, and a sql schema block where it reads a table`);
-    const file = attr(node, 'file');
-    if (typeof file !== 'string' || !file.endsWith('.sql')) throw new Error(`${where} names its file="…sql"`);
-    const dialect = (attr(node, 'dialect') ?? 'postgres') as CardDialect;
-    if (!DIALECTS.includes(dialect)) throw new Error(`${where} names dialect="${dialect}"; write postgres, mysql, sqlite, clickhouse or sqlserver`);
-    const format = (attr(node, 'format') ?? 'yaml') as AnalyzedCard['format'];
-    if (format !== 'yaml' && format !== 'json' && format !== 'types') throw new Error(`${where} names format="${format}"; write yaml, json or types`);
-    const jq = attr(node, 'jq');
-    if (jq !== undefined && (typeof jq !== 'string' || !/^(\.[a-z_]+)+$/.test(jq))) throw new Error(`${where} names jq="${String(jq)}"; write a field path, as .result`);
-    return { node, line, file, dialect, ...(schema && { schema: schema.value! }), query: queries[0]!.value!, format, ...(typeof jq === 'string' && { jq }) };
-  });
-}
-
-/** The key of a card's captured outputs in lib/typedefs.json: one per file, schema and statement. */
-export const keyOf = (c: Pick<AnalyzedCard, 'dialect' | 'schema' | 'query' | 'file'>) =>
-  createHash('sha256').update(JSON.stringify([c.dialect, c.schema ?? '', c.query, c.file])).digest('hex').slice(0, 16);
-
-export type Captures = Record<string, { dialect: CardDialect; file: string; query: string; yaml: string; json: string }>;
-export const CAPTURES = 'typedefs.json';
-export const readCaptures = (site = process.cwd()): Captures => JSON.parse(readFileSync(path.join(site, 'lib', CAPTURES), 'utf8'));
 
 /** The JSON values a jsonc block holds, in order: each top-level value, its comments dropped. */
 export function values(text: string): unknown[] {

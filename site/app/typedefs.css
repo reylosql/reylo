@@ -135,22 +135,3 @@
 #nd-page .typedef-spec figure .max-h-\[600px\] {
   max-height: 30rem;
 }
-
-/* The analysis a statement prints is long, so its terminal scrolls past 26rem. */
-#nd-page .typedef-analyzed figure .max-h-\[600px\] {
-  max-height: 26rem;
-}
-
-/* A dialect page's types: each row's label is a type's name, written as code, and its descriptor
-   wraps within the card. */
-#nd-page .typedef-type-list .reylo-inference-card-label {
-  font-family: var(--font-mono);
-  font-size: 0.8125rem;
-  letter-spacing: 0;
-  text-transform: none;
-  color: var(--color-fd-foreground);
-}
-#nd-page .typedef-type-list figure.shiki pre {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}

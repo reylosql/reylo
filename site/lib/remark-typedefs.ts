@@ -1,9 +1,7 @@
-// The type format's page (content/docs/typedefs.mdx), the CLI page (content/docs/cli.mdx) and the dialect pages:
-// each `<TypeDef>` card (lib/typedefs.ts) becomes the docs' card of labelled rows (`TypeDefCard`,
-// components/mdx.tsx), Types, Holds and Databases, its example types first held to the format's
-// JSON Schema, so that the build fails on one the format refuses; each `<Analyzed>` card the command
-// and the output `nub run capture-typedefs` captured for it, or, for `format="types"`, a card of
-// each result column's type; `<TypeDefsVersion />` the badge under the
+// The type format's page (content/docs/typedefs.mdx): each `<TypeDef>` card (lib/typedefs.ts)
+// becomes the docs' card of labelled rows (`TypeDefCard`, components/mdx.tsx), Types, Holds and
+// Databases, its example types first held to the format's JSON Schema, so that the build fails on
+// one the format refuses; `<TypeDefsVersion />` the badge under the
 // title, the format's stage and version from its JSON Schema, and the button to that schema; and
 // `<TypeDefsSpec />` its TypeScript, spec/index.ts, without its prose, so that the page restates
 // none of them by hand.
@@ -11,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import type { MdNode } from './remark-mapper.ts';
-import { analyzedCards, CAPTURES, DATABASE_NAMES, DATABASES, keyOf, readCaptures, typeCards, values, type AnalyzedCard, type TypeCard } from './typedefs.ts';
+import { DATABASE_NAMES, DATABASES, typeCards, values, type TypeCard } from './typedefs.ts';
 
 const SPEC = path.resolve(import.meta.dirname, '..', '..', 'spec');
 
@@ -63,45 +61,6 @@ function renderType(card: TypeCard, valid: (value: unknown) => string | undefine
   card.node.children = rows;
 }
 
-/** A type on one line, as JSON with a space after each colon and comma: `{ "kind": "integer", "bits": 32 }`. */
-function oneLine(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(oneLine).join(', ')}]`;
-  if (value !== null && typeof value === 'object') {
-    const entries = Object.entries(value);
-    return entries.length ? `{ ${entries.map(([k, v]) => `${JSON.stringify(k)}: ${oneLine(v)}`).join(', ')} }` : '{}';
-  }
-  return JSON.stringify(value);
-}
-
-/** A card of a statement's result columns, a row each: its name, the SQL type the card names it for, over its type. */
-function renderTypes(card: AnalyzedCard, json: string) {
-  const columns = (JSON.parse(json) as { result: { columns: { name: string; type: unknown }[] } }).result.columns;
-  card.node.name = 'TypeListCard';
-  card.node.attributes = [];
-  card.node.children = columns.map((c) => row(c.name, [code('json', oneLine(c.type))]));
-}
-
-/**
- * An `<Analyzed>` card as a terminal: the command with `--format json`, piped through `jq`, and the
- * JSON it prints. The CLI writes a line of JSON per statement, which `jq` lays out as shown, or the
- * one field the card's `jq` names.
- */
-function renderAnalyzed(card: AnalyzedCard, json: string) {
-  const command = `npx reylo analyze ${card.file} --format json | jq${card.jq ? ` ${card.jq}` : ''}`;
-  const pick = (value: unknown) => (card.jq ?? '').split('.').slice(1).reduce((v, key) => (v as Record<string, unknown>)[key], value);
-  const shown = json
-    .trim()
-    .split('\n')
-    .map((line) => JSON.stringify(pick(JSON.parse(line)), null, 2))
-    .join('\n');
-  card.node.name = 'div';
-  card.node.attributes = [{ type: 'mdxJsxAttribute', name: 'className', value: 'typedef-analyzed' }];
-  // The file first, so each field of the JSON can be read against the statement it describes, its
-  // leading comment included, and a sentence between the two blocks.
-  const between: MdNode = { type: 'paragraph', children: [{ type: 'text', value: 'Analyze it:' }] } as MdNode;
-  card.node.children = [code('sql', card.query, `title="${card.file}"`), between, code('terminal', `$ ${command}\n${shown}`)];
-}
-
 /** The format's version, from its JSON Schema's `$id` (none for the draft), and the path reylo.dev serves that schema at. */
 function version(): { version: string | undefined; href: string } {
   const id = String(JSON.parse(readFileSync(path.join(SPEC, 'typedefs.schema.json'), 'utf8')).$id);
@@ -140,17 +99,6 @@ export function remarkTypedefs() {
     if (types.length) {
       const valid = typeValidator();
       for (const card of types) renderType(card, valid, `${page}:${card.line}`);
-    }
-    const analyzed = analyzedCards(tree);
-    if (analyzed.length) {
-      compiler?.addDependency(path.join(process.cwd(), 'lib', CAPTURES));
-      const captures = readCaptures();
-      for (const card of analyzed) {
-        const captured = captures[keyOf(card)];
-        if (captured === undefined) throw new Error(`${page}:${card.line}: lib/${CAPTURES} holds no output for this <Analyzed> card; run \`nub run capture-typedefs\` in site/ (with the scratch databases running), then build again.`);
-        if (card.format === 'types') renderTypes(card, captured.json);
-        else renderAnalyzed(card, captured.json);
-      }
     }
     replace('TypeDefsVersion', () => {
       const { version: at, href } = version();
