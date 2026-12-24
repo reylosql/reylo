@@ -579,7 +579,7 @@ const ROUND_TRIP: Record<Dialect, Record<string, unknown>> = {
   },
   sqlite: {
     n: { kind: "integer", bits: 64 }, r: { kind: "float", exponent_bits: 11, mantissa_bits: 52, infinity: true }, s: { kind: "string", encoding: "UTF-8", ill_formed: true }, b: { kind: "bytes" },
-    flag: { kind: "union", label: "NUMERIC", members: [{ kind: "integer", bits: 64 }, { kind: "float", exponent_bits: 11, mantissa_bits: 52, infinity: true }, { kind: "string", encoding: "UTF-8", ill_formed: true }, { kind: "bytes" }] },
+    flag: { kind: "union", label: "BOOLEAN", members: [{ kind: "integer", bits: 64 }, { kind: "float", exponent_bits: 11, mantissa_bits: 52, infinity: true }, { kind: "string", encoding: "UTF-8", ill_formed: true }, { kind: "bytes" }] },
     x: { kind: "unknown" },
     inf: { kind: "float", exponent_bits: 11, mantissa_bits: 52, infinity: true },
   },

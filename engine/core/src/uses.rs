@@ -239,9 +239,10 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         // The parameter takes the narrowest of its uses' types, the one whose values every other
         // use takes, and null only where every use does. Two uses where neither type holds the
         // other's values have no such type, and the later of them is an error.
-        let narrowest = typed.iter().find(|(_, p)| typed.iter().all(|(_, other)| within(&p.ty, &other.ty)));
+        let fits = |a: &Type, b: &Type| within(a, b) || one_storage(a, b, dialect);
+        let narrowest = typed.iter().find(|(_, p)| typed.iter().all(|(_, other)| fits(&p.ty, &other.ty)));
         let Some((nk, narrowest)) = narrowest else {
-            let (i, j) = (0..typed.len()).flat_map(|j| (0..j).map(move |i| (i, j))).find(|&(i, j)| !within(&typed[i].1.ty, &typed[j].1.ty) && !within(&typed[j].1.ty, &typed[i].1.ty)).expect("types that each hold another's values have a narrowest");
+            let (i, j) = (0..typed.len()).flat_map(|j| (0..j).map(move |i| (i, j))).find(|&(i, j)| !fits(&typed[i].1.ty, &typed[j].1.ty) && !fits(&typed[j].1.ty, &typed[i].1.ty)).expect("types that each hold another's values have a narrowest");
             let (there, (k, here)) = (&typed[i].1.ty, &typed[j]);
             let (ty, p) = (&here.ty, &lexed.placeholders[*k]);
             let written = &sql[p.start..p.end];
@@ -344,8 +345,8 @@ fn bound_as(narrowest: &Type, bound: &Type, dialect: Dialect) -> Option<Type> {
         _ if declared => None,
         _ if std::mem::discriminant(&narrowest.kind) == std::mem::discriminant(&bound.kind) && narrowest.label == bound.label => Some(narrowest.clone()),
         (Kind::String(_), Kind::String(_)) => Some(Type { label: bound.label.clone(), ..narrowest.clone() }),
-        // One union under two names: the statement's own reading of the parameter names it.
-        (Kind::Union(a), Kind::Union(b)) if a == b => Some(bound.clone()),
+        // The statement's own reading of the parameter names it.
+        _ if one_storage(narrowest, bound, dialect) => Some(bound.clone()),
         _ => None,
     }
 }
@@ -406,9 +407,6 @@ fn within(a: &Type, b: &Type) -> bool {
             }
             _ => false,
         },
-        // A union is its members, whatever each column of it is declared: a SQLite DATE and a
-        // DATETIME both hold any value a NUMERIC column stores.
-        (Kind::Union(a), Kind::Union(b)) => a == b,
         // An enum's labels: among another enum's, or text that holds the type they are of, or that
         // only a size or the code points limit, which each label is held to.
         (Kind::Enum(e) | Kind::Literal(e), Kind::Enum(f) | Kind::Literal(f)) => within(&e.ty, &f.ty) && e.values.iter().all(|v| f.values.iter().any(|w| w.value == v.value)),
@@ -418,6 +416,13 @@ fn within(a: &Type, b: &Type) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether two types are what SQLite stores in columns of one affinity, whatever each is declared: a
+/// DATE and a DATETIME both hold any value a NUMERIC column does. Elsewhere a name decides what a
+/// value becomes, as Postgres's `cidr` drops the host bits an `inet` keeps.
+fn one_storage(a: &Type, b: &Type, dialect: Dialect) -> bool {
+    dialect == Dialect::Sqlite && matches!(a.kind, Kind::Union(_)) && a.kind == b.kind
 }
 
 /// Whether every value of the text `a` is one of the text `b`'s.

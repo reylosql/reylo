@@ -19,6 +19,7 @@ positional_repeated.sql: many (1: int4) -> { id: int4 } key (id)
 server_refuses.sql: many (q: unknown) -> {  } !! reylo6: operator does not exist: text = integer (42883)
 set_and_compare.sql: none (n: int4, id: int4) -> {  }
 set_and_compare_varchar.sql: none (n: text(≤20, ¬NUL)) -> {  }
+set_cidr_and_compare_inet.sql: many (net: unknown, id: unknown) -> {  } !! reylo3: The parameter :net is inet({ address: bytes(=4), prefix: uint8(..32) } | { address: bytes(=16), prefix: uint8(..128) }) here and cidr({ address: bytes(=4), prefix: uint8(..32) } | { address: bytes(=16), prefix: uint8(..128) }) at its first use: cast each use to one type, as in :net::inet or :net::cidr, or select it once in a with and read it from there.
 set_converts.sql: many (q: unknown, id: unknown) -> {  } !! reylo3: The parameter :q is numeric here and int4 at its first use: cast each use to one type, as in :q::numeric or :q::int4, or select it once in a with and read it from there.
 written_and_cast_nullable.sql: none (email: text(¬NUL)?, id: int4) -> {  }
 written_and_compared.sql: none (email: text(¬NUL), id: int4) -> {  }

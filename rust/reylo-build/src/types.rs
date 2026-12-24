@@ -1823,21 +1823,24 @@ impl Types {
     }
 
     /// A value SQLite stores as any kind, whatever its column is declared, with the casts to what one
-    /// of its name holds: to a number only where the name says one, since SQLite reads other text cast
-    /// to a real as the number it begins with (`'2024-10-20'` as 2024). `NUMERIC` is also what the
-    /// engine names a value of columns declared differently, which may be two dates.
+    /// of its name holds, the likelier first: SQLite reads text cast to a real as the number it begins
+    /// with (`'2024-10-20'` as 2024), and compares a number cast to text as text. `NUMERIC` is also
+    /// what the engine names a value of columns declared differently, which may be two dates, and `NUM`
+    /// what SQLite declares either in a `create table … as select`.
     fn undecided(&self, label: &str, declared: &str, at: Use) -> syn::Error {
         let name = declared.to_ascii_uppercase();
-        let holds: &[(&str, &str)] = if name == "NUMERIC" {
+        let holds: &[(&str, &str)] = if name == "NUMERIC" || name == "NUM" {
             &[("real", ""), ("text", " for a date or other text")]
-        } else if ["NUM", "DEC", "MONEY"].iter().any(|n| name.starts_with(n)) {
-            &[("real", "")]
+        } else if name.starts_with("NUM") || name.starts_with("DEC") || name.contains("MONEY") {
+            &[("real", ""), ("integer", " for whole numbers")]
         } else if name.contains("DATE") || name.contains("TIME") {
             &[("text", ""), ("integer", " for Unix time")]
         } else if name.contains("UUID") || name.contains("GUID") {
             &[("text", ""), ("blob", " for its 16 bytes")]
+        } else if name.contains("BINARY") || name == "BYTEA" {
+            &[("blob", "")]
         } else {
-            &[("text", "")]
+            &[("text", ""), ("real", " for a number")]
         };
         let written = match at {
             Use::Param if label.bytes().all(|b| b.is_ascii_digit()) => format!("?{label}"),
@@ -1846,7 +1849,9 @@ impl Types {
         };
         let casts: Vec<String> = holds.iter().map(|(to, when)| if at == Use::StructField { format!("`{written} {to}`{when}") } else { format!("`cast({written} as {to})`{when}") }).collect();
         let how = if at == Use::StructField { "write its type in the row as the one it holds" } else { "cast it in the statement to the one it holds" };
-        syn::Error::new(self.span, format!("{written} is declared {declared}, which can hold an integer, a real, text or bytes: {how}, as {}", casts.join(", or ")))
+        // An insert takes a member of its column's affinity alone, which a select's need not have.
+        let insert = if at == Use::StructField { format!("; an insert selects such rows, as `insert into t ({written}) select {written} from :rows::rows({written} {})`", holds[0].0) } else { String::new() };
+        syn::Error::new(self.span, format!("{written} is declared {declared}, which can hold an integer, a real, text or bytes: {how}, as {}{insert}", casts.join(", or ")))
     }
 
     fn any_value(&self, label: &str) -> syn::Error {
@@ -2595,9 +2600,10 @@ mod tests {
         for (names, casts) in [
             (&["DATE", "datetime", "timestamptz", "TIME"][..], "as `cast(c as text)`, or `cast(c as integer)` for Unix time"),
             (&["uuid", "UUID"], "as `cast(c as text)`, or `cast(c as blob)` for its 16 bytes"),
-            (&["json", "STRING", "enum('a', 'b')"], "as `cast(c as text)`"),
-            (&["DECIMAL(10, 2)", "number", "money"], "as `cast(c as real)`"),
-            (&["NUMERIC"], "as `cast(c as real)`, or `cast(c as text)` for a date or other text"),
+            (&["json", "STRING", "enum('a', 'b')", "currency"], "as `cast(c as text)`, or `cast(c as real)` for a number"),
+            (&["VARBINARY(16)", "bytea"], "as `cast(c as blob)`"),
+            (&["DECIMAL(10, 2)", "number", "smallmoney"], "as `cast(c as real)`, or `cast(c as integer)` for whole numbers"),
+            (&["NUMERIC", "NUM"], "as `cast(c as real)`, or `cast(c as text)` for a date or other text"),
         ] {
             for name in names {
                 let error = column(Dialect::Sqlite, declared(name)).unwrap_err();
@@ -2610,8 +2616,8 @@ mod tests {
         assert!(param(&declared("DATE"), "since").unwrap_err().contains("as `cast(:since as text)`, or `cast(:since as integer)`"));
         assert!(param(&declared("DATE"), "1").unwrap_err().contains("as `cast(?1 as text)`"));
         assert_eq!(param(&declared("BOOLEAN"), "open"), Ok("bool".into()));
-        let rows = Type::array(Slot::non_null(Type::structure(vec![Field::new("at", declared("DATE"), false)])));
-        assert!(param(&rows, "rows").unwrap_err().ends_with("write its type in the row as the one it holds, as `at text`, or `at integer` for Unix time"));
+        let rows = Type::array(Slot::non_null(Type::structure(vec![Field::new("at", declared("NUMERIC"), false)])));
+        assert!(param(&rows, "rows").unwrap_err().ends_with("write its type in the row as the one it holds, as `at real`, or `at text` for a date or other text; an insert selects such rows, as `insert into t (at) select at from :rows::rows(at real)`"));
     }
 
     #[test]
