@@ -351,7 +351,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     }
     // The parameters cast to `nullable(…)`, by the `?n` the tree names each by.
     let nullable_params: HashSet<String> = lexed.params.iter().enumerate().filter(|(_, name)| marked.contains(name)).map(|(k, _)| format!("?{}", k + 1)).collect();
-    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), parsed: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), own_document: std::cell::Cell::new(false), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()), groups: groups(&t), keyed: std::cell::RefCell::new(HashMap::new()), derived: std::cell::RefCell::new(HashMap::new()) };
+    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), parsed: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), own_document: std::cell::Cell::new(false), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()), varying_columns: std::cell::RefCell::new(HashMap::new()), groups: groups(&t), keyed: std::cell::RefCell::new(HashMap::new()), derived: std::cell::RefCell::new(HashMap::new()) };
     let a = Analyzer { nullable_values: a.bare_nullable().into_iter().chain(a.nullable_params.iter().cloned()).collect(), ..a };
     // A command (DDL, a PRAGMA, a transaction's control) has no tree to read: SQLite's prepare
     // says what it takes and returns, and nothing says where a column comes from, so each is of
@@ -1510,6 +1510,9 @@ struct Analyzer<'a> {
     /// by the SELECT's node and `k`, each worked out once: a chain of views whose columns each read
     /// several of the view below is read in time linear in its size.
     stable_columns: std::cell::RefCell<HashMap<(usize, usize), bool>>,
+    /// Whether column `k` of one may be another value each time it is read
+    /// ([`Analyzer::varying_column`]), kept as `stable_columns` is.
+    varying_columns: std::cell::RefCell<HashMap<(usize, usize), bool>>,
     /// What each arm's grouping proves of the rows its aggregates read, by its [`Sel::id`]: an
     /// aggregate reads the rows of the arm SQLite resolved it to ([`Node::owner`]).
     groups: HashMap<u32, Group>,
@@ -4286,23 +4289,24 @@ impl Analyzer<'_> {
         let index: HashMap<i64, usize> = sel.from.iter().enumerate().map(|(i, f)| (f.cursor, i)).collect();
         let terms = conjuncts(sel.where_.as_ref());
         let keys: Vec<Vec<&Vec<String>>> = sel.from.iter().map(|f| self.item_keys(f, &sel.from, &terms)).collect();
-        let varies = self.varying_items(sel);
+        let calls: Vec<bool> = sel.from.iter().map(|f| f.subquery.as_deref().is_some_and(|sub| select_calls(sub, &may_differ))).collect();
         let seeded = done.clone();
         // Which items stand in every row: no LEFT JOIN's right side, but where a term rejects its NULLs.
         let present: Vec<bool> = sel.from.iter().map(|f| !f.outer || terms.iter().any(|t| filters(t, &sel.from) && strict_all(t, self.extras).iter().any(|x| x.op == "column" && x.cursor == f.cursor))).collect();
         loop {
             let mut changed = false;
             // A determined item's columns are one value each for pinning another item, but for one
-            // whose statement SQLite may run again for each row it meets ([`Self::varying_items`]).
+            // that calls a function that may give each row another ([`Self::reads_varying`]).
             let mut steady: Vec<Fixed> = Vec::with_capacity(n);
             for (i, f) in sel.from.iter().enumerate() {
                 // Beside one row before it, a LEFT JOIN's right side is its row or its NULLs; and an ON
-                // that reads fixed values alone finds the row beside every row before it, or none.
+                // that reads fixed values alone finds the row beside every row before it, or none,
+                // where the item's own statement calls nothing that may keep the row beside some.
                 let alone = steady.iter().all(|before| *before == Fixed::Yes);
-                let alike = |t: &Node| !node_calls(t, &may_differ) && cursors(t).is_some_and(|read| read.iter().all(|c| *c == f.cursor || index.get(c).is_none_or(|i| steady.get(*i) == Some(&Fixed::Yes))));
-                let fixed = if !done[i] || varies[i] {
+                let alike = |t: &Node| !node_calls(t, &may_differ) && !self.reads_varying(&sel.from, t) && cursors(t).is_some_and(|read| read.iter().all(|c| *c == f.cursor || index.get(c).is_none_or(|i| steady.get(*i) == Some(&Fixed::Yes))));
+                let fixed = if !done[i] {
                     Fixed::No
-                } else if constant || seeded[i] || present[i] || alone || terms.iter().filter(|t| own_outer(t, f)).all(|t| alike(t)) {
+                } else if constant || seeded[i] || present[i] || alone || !calls[i] && terms.iter().filter(|t| own_outer(t, f)).all(|t| alike(t)) {
                     Fixed::Yes
                 } else {
                     Fixed::OrNull
@@ -4318,9 +4322,9 @@ impl Analyzer<'_> {
                 // right side for every row.
                 let usable: Vec<&Node> = terms.iter().copied().filter(|t| filters(t, &sel.from) || (!constant && own_outer(t, f))).collect();
                 let pinned = if let Some(sub) = &f.subquery {
-                    !(constant && f.outer) && (self.at_most_one(sub).is_ok() || self.derived_pinned(&derived[i], f.cursor, &usable, &steady, &index))
+                    !(constant && f.outer) && (self.at_most_one(sub).is_ok() || self.derived_pinned(&derived[i], f.cursor, &sel.from, &usable, &steady, &index))
                 } else {
-                    self.key_pinned(&keys[i], f.cursor, &usable, &steady, &index)
+                    self.key_pinned(&keys[i], f.cursor, &sel.from, &usable, &steady, &index)
                 };
                 if pinned {
                     done[i] = true;
@@ -4356,15 +4360,15 @@ impl Analyzer<'_> {
     /// one of `terms` to a value: one that reads of this FROM only `fixed` items' columns
     /// ([`Self::pinned_columns`]; an enclosing query's column is one value), calls nothing that
     /// changes from row to row, and carries no COLLATE.
-    fn key_pinned(&self, keys: &[&Vec<String>], cursor: i64, terms: &[&Node], fixed: &[Fixed], index: &HashMap<i64, usize>) -> bool {
-        let pins: Vec<&str> = terms.iter().flat_map(|t| self.pins(t, cursor, fixed, index)).collect();
+    fn key_pinned(&self, keys: &[&Vec<String>], cursor: i64, from: &[From], terms: &[&Node], fixed: &[Fixed], index: &HashMap<i64, usize>) -> bool {
+        let pins: Vec<&str> = terms.iter().flat_map(|t| self.pins(t, cursor, from, fixed, index)).collect();
         keys.iter().any(|key| !key.is_empty() && key.iter().all(|c| pins.iter().any(|p| p.eq_ignore_ascii_case(c))))
     }
 
     /// Whether `terms` equate every column of one of `keys` (output positions of the subquery read
     /// through `cursor`) to a value, as [`Self::key_pinned`] equates a table's.
-    fn derived_pinned(&self, keys: &[Vec<i64>], cursor: i64, terms: &[&Node], fixed: &[Fixed], index: &HashMap<i64, usize>) -> bool {
-        let pinned: Vec<i64> = terms.iter().flat_map(|t| self.pinned_columns(t, cursor, fixed, index)).map(|c| c.index).collect();
+    fn derived_pinned(&self, keys: &[Vec<i64>], cursor: i64, from: &[From], terms: &[&Node], fixed: &[Fixed], index: &HashMap<i64, usize>) -> bool {
+        let pinned: Vec<i64> = terms.iter().flat_map(|t| self.pinned_columns(t, cursor, from, fixed, index)).map(|c| c.index).collect();
         keys.iter().any(|key| !key.is_empty() && key.iter().all(|p| pinned.contains(p)))
     }
 
@@ -4434,7 +4438,7 @@ impl Analyzer<'_> {
                 // one value.
                 let fixed = |c: &str| {
                     let none = vec![Fixed::No; n];
-                    terms.iter().filter(|t| !t.outer_on).any(|t| self.pins(t, f.cursor, &none, &index).iter().any(|name| name.eq_ignore_ascii_case(c)))
+                    terms.iter().filter(|t| !t.outer_on).any(|t| self.pins(t, f.cursor, &sel.from, &none, &index).iter().any(|name| name.eq_ignore_ascii_case(c)))
                 };
                 for key in self.item_keys(f, &sel.from, &terms).into_iter().filter(|k| !k.is_empty()) {
                     keys.extend(
@@ -4492,17 +4496,18 @@ impl Analyzer<'_> {
     }
 
     /// The columns of `cursor` a term equates to a value ([`Self::pinned_columns`]), by name.
-    fn pins<'n>(&self, t: &'n Node, cursor: i64, fixed: &[Fixed], index: &HashMap<i64, usize>) -> Vec<&'n str> {
-        self.pinned_columns(t, cursor, fixed, index).into_iter().filter_map(|col| col.column.as_deref()).collect()
+    fn pins<'n>(&self, t: &'n Node, cursor: i64, from: &[From], fixed: &[Fixed], index: &HashMap<i64, usize>) -> Vec<&'n str> {
+        self.pinned_columns(t, cursor, from, fixed, index).into_iter().filter_map(|col| col.column.as_deref()).collect()
     }
 
     /// The columns of `cursor` a term equates to a value ([`Self::holds_to_one_value`]), where the
-    /// value reads no column of `cursor` and of this FROM only `fixed` items' (through `index`). Of an
+    /// value reads no column of `cursor` and of this FROM only `fixed` items' (through `index`), none
+    /// that may be another value each time it is read ([`Self::reads_varying`]). Of an
     /// item that is a row of NULLs in some rows, the value must be NULL there, which equals nothing:
     /// `m.tenant` is, and `coalesce(m.tenant, 1)` is a second value.
-    fn pinned_columns<'n>(&self, t: &'n Node, cursor: i64, fixed: &[Fixed], index: &HashMap<i64, usize>) -> Vec<&'n Node> {
+    fn pinned_columns<'n>(&self, t: &'n Node, cursor: i64, from: &[From], fixed: &[Fixed], index: &HashMap<i64, usize>) -> Vec<&'n Node> {
         let one = |other: &Node, c: i64| c != cursor && index.get(&c).is_none_or(|i| fixed[*i] == Fixed::Yes || fixed[*i] == Fixed::OrNull && self.null_with(other, c));
-        let read = |other: &Node| other.select.is_none() && cursors(other).is_some_and(|read| read.iter().all(|c| one(other, *c)));
+        let read = |other: &Node| other.select.is_none() && cursors(other).is_some_and(|read| read.iter().all(|c| one(other, *c))) && !self.reads_varying(from, other);
         compared(t).into_iter().filter(|(col, _, _)| col.op == "column" && col.cursor == cursor).filter(|(col, value, collation)| self.holds_to_one_value(col, value, collation, &read)).map(|(col, _, _)| col).collect()
     }
 
@@ -4542,30 +4547,48 @@ impl Analyzer<'_> {
     /// WHERE (not an outer join's ON) equates to a value, or a value itself.
     fn pinned(&self, sel: &Sel, e: &Node, constant: &[bool]) -> bool {
         let index: HashMap<i64, usize> = sel.from.iter().enumerate().map(|(i, f)| (f.cursor, i)).collect();
-        let varies = self.varying_items(sel);
-        let constant: Vec<Fixed> = constant.iter().zip(&varies).map(|(c, v)| if *c && !v { Fixed::Yes } else { Fixed::No }).collect();
+        let constant: Vec<Fixed> = constant.iter().map(|c| if *c { Fixed::Yes } else { Fixed::No }).collect();
         if e.op == "column" {
-            // A varying item's column is no one value, a WHERE's equality with it included: a
-            // flattened subquery computes it again in the WHERE and in the select list.
-            if index.get(&e.cursor).is_some_and(|i| varies[*i]) {
+            // A varying column is no one value, a WHERE's equality with it included: a flattened
+            // subquery computes it again in the WHERE and in the select list.
+            if self.reads_varying(&sel.from, e) {
                 return false;
             }
             if index.get(&e.cursor).is_some_and(|i| constant[*i] == Fixed::Yes) {
                 return true;
             }
             let terms = conjuncts(sel.where_.as_ref());
-            return terms.iter().filter(|t| filters(t, &sel.from)).flat_map(|t| self.pins(t, e.cursor, &constant, &index)).any(|c| e.column.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(c)));
+            return terms.iter().filter(|t| filters(t, &sel.from)).flat_map(|t| self.pins(t, e.cursor, &sel.from, &constant, &index)).any(|c| e.column.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(c)));
         }
         e.select.is_none() && !self.calls_volatile(e) && cursors(e).is_some_and(|read| read.iter().all(|c| !index.contains_key(c)))
     }
 
-    /// Which FROM items are subqueries, WITH queries or views whose statement calls a function that
-    /// may give each call another value ([`may_differ`]). SQLite may flatten such an item into the
-    /// query that reads it and call the function again for each row it meets, so a determined one
-    /// is still no one value: `t.id = x.id`, with `x.id` a `random()`, may match a row of `t` for
-    /// each, and a `strftime('%f', 'now')` may be another for each row a DISTINCT keeps.
-    fn varying_items(&self, sel: &Sel) -> Vec<bool> {
-        sel.from.iter().map(|f| f.subquery.as_deref().is_some_and(|sub| select_calls(sub, &may_differ))).collect()
+    /// Whether an expression reads a column of `from`'s that may be another value each time it is
+    /// read: one of a subquery, a WITH query or a view that [`Self::varying_column`] says is. SQLite
+    /// may flatten such an item into the query that reads it and compute the column again for each
+    /// row it meets, so a determined item's is still no one value: `t.id = x.id`, with `x.id` a
+    /// `random()`, may match a row of `t` for each, and a `strftime('%f', 'now')` may be another for
+    /// each row a DISTINCT keeps. Which row a determined item is never changes: SQLite flattens no
+    /// aggregate, DISTINCT or compound, and none with a LIMIT into a join, and a key finds the same
+    /// row each time.
+    fn reads_varying(&self, from: &[From], n: &Node) -> bool {
+        node_calls(n, &|x| x.op == "column" && from.iter().find(|f| f.cursor == x.cursor).and_then(|f| f.subquery.as_deref()).is_some_and(|sub| self.varying_column(sub, x.index)))
+    }
+
+    /// Whether a column of a subquery, a WITH query or a view calls a function that may give each
+    /// call another value ([`may_differ`]), in its own expression or in that of a column it reads.
+    fn varying_column(&self, sub: &Sel, index: i64) -> bool {
+        let Ok(k) = usize::try_from(index) else { return true };
+        let key = (sub as *const Sel as usize, k);
+        if let Some(found) = self.varying_columns.borrow().get(&key) {
+            return *found;
+        }
+        let varying = sub.arms().any(|arm| {
+            let expressions = arm.columns.get(k).map(|c| &c.expr).into_iter().chain(arm.rows.iter().filter_map(|row| row.get(k)));
+            expressions.into_iter().any(|e| node_calls(e, &may_differ) || self.reads_varying(&arm.from, e))
+        });
+        self.varying_columns.borrow_mut().insert(key, varying);
+        varying
     }
 
     /// The DML form: the target table's columns have no stable cursor, so they match by name.
@@ -5013,7 +5036,7 @@ fn conjuncts(n: Option<&Node>) -> Vec<&Node> {
 /// What a determined item of a FROM is to a value that reads it.
 #[derive(Clone, Copy, PartialEq)]
 enum Fixed {
-    /// Not determined, or not one value each time it is read.
+    /// Not determined.
     No,
     /// One row, and a row of NULLs beside those rows of a LEFT JOIN's left side its ON finds none for.
     OrNull,
@@ -7002,8 +7025,19 @@ mod tests {
             ("select u.id from users u, (select abs(random()) % 3 as id) x where u.id = x.id", "many"),
             // An aggregate's value is one value for the statement.
             ("select u.id from users u, (select max(user_id) as id from posts) x where u.id = x.id", "at_most_one"),
-            // `'now'` is not: SQLite reads the clock again at each step.
-            ("with input as (select :id as id, datetime('now') as at) update users set name = input.at from input where users.id = input.id returning users.id", "many"),
+            // `'now'` is not, and a column that reads it is no one value: SQLite reads the clock again
+            // at each step. The columns beside it are, and so is the row its WHERE keeps.
+            ("with input as (select :id as id, datetime('now') as at) update users set name = input.at from input where users.id = input.id returning users.id", "at_most_one"),
+            ("with input as (select strftime('%s', 'now') as id) update users set name = 'x' from input where users.id = input.id returning users.id", "many"),
+            ("select u.id from users u, (select user_id from posts where id = :id and title < datetime('now')) p where u.id = p.user_id", "at_most_one"),
+            ("select u.id from users u, (select user_id from posts where title < datetime('now') order by id desc limit 1) p where u.id = p.user_id", "at_most_one"),
+            ("select u.id from users u, (select max(user_id) as id from posts where title < datetime('now')) p where u.id = p.id", "at_most_one"),
+            ("select distinct p.user_id from users u cross join (select user_id, datetime('now') as at from posts where id = 1) p", "at_most_one"),
+            ("select distinct p.at from users u cross join (select user_id, datetime('now') as at from posts where id = 1) p", "many"),
+            ("select u.id from users u, (select q.id as id from (select unixepoch() as id, title from posts where id = 1) q) p where u.id = p.id", "many"),
+            // A LEFT JOIN's row that a call keeps beside some rows and not beside others is two values.
+            ("select u.id from users u left join (select user_id from posts where id = 1 and random() > 0) p on 1 where u.id = coalesce(p.user_id, 1)", "many"),
+            ("select u.id from users u left join (select user_id from posts where id = 1 and title > 'a') p on 1 where u.id = coalesce(p.user_id, 1)", "at_most_one"),
         ] {
             assert_eq!(analysis(sql).cardinality, cardinality, "{sql}");
         }
