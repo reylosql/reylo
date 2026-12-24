@@ -191,8 +191,6 @@ pub(crate) struct Observation {
     shown: String,
     // How SQLite got the target columns, not part of their identity.
     implicit_pk: bool,
-    // Whether the referenced table isn't there, so no index can match: a later file may make it.
-    unmade: bool,
 }
 
 pub(crate) type Findings = BTreeMap<(Rule, Subject), Observation>;
@@ -200,12 +198,12 @@ pub(crate) type Findings = BTreeMap<(Rule, Subject), Observation>;
 /// Follow only findings that survive each step. None means it was already there before
 /// the first file, not that every object ever made under that name is exempt.
 pub(crate) struct Change {
-    current: BTreeMap<(Rule, Subject), (Option<usize>, Observation)>,
+    current: BTreeMap<(Rule, Subject), (Option<usize>, String)>,
 }
 
 impl Change {
     pub(crate) fn new(before: Findings) -> Self {
-        Self { current: before.into_iter().map(|(key, row)| (key, (None, row))).collect() }
+        Self { current: before.into_iter().map(|(key, row)| (key, (None, row.shown))).collect() }
     }
 
     /// A database-confirmed rename (or a drop, for None) where the catalog has no object ids.
@@ -232,9 +230,9 @@ impl Change {
 
     pub(crate) fn step(&mut self, file: usize, after: Findings) {
         self.current = after.into_iter().map(|(key, row)| {
-            // SQLite lets a child precede its parent. Only a reference with no
-            // column list can resolve a previously unknown primary key. Once
-            // resolved, a change of target is a new finding as usual.
+            // On SQLite, a reference with no column list can resolve a primary key
+            // its table didn't have. Once resolved, a change of target is a new
+            // finding as usual.
             let previous = self.current.get(&key).or_else(|| {
                 if !row.implicit_pk || key.1.referenced.is_empty() {
                     return None;
@@ -243,12 +241,12 @@ impl Change {
                 forward.1.referenced.clear();
                 self.current.get(&forward)
             });
-            (key, (previous.map_or(Some(file), |(origin, _)| *origin), row))
+            (key, (previous.map_or(Some(file), |(origin, _)| *origin), row.shown))
         }).collect();
     }
 
     pub(crate) fn added(self) -> impl Iterator<Item = (usize, Found)> {
-        self.current.into_iter().filter(|(_, (_, row))| !row.unmade).filter_map(|((rule, _), (file, row))| Some((file?, Found { rule, shown: row.shown })))
+        self.current.into_iter().filter_map(|((rule, _), (file, shown))| Some((file?, Found { rule, shown })))
     }
 }
 
@@ -352,7 +350,6 @@ pub(crate) async fn read(db: &mut Db, replay: bool) -> Result<Findings, Error> {
             } else {
                 let row = out.entry((rule, key)).or_default();
                 row.implicit_pk |= r.flag("implicit_pk");
-                row.unmade |= r.flag("unmade");
                 &mut row.shown
             };
             if entry.is_empty() || shown < *entry {
@@ -575,7 +572,7 @@ async fn sqlite_lookup(db: &mut Db, key: &crate::db::Row) -> Result<bool, Error>
     let pairs: Vec<(String, Option<String>)> = serde_json::from_str(key.text("pairs")).map_err(|e| Error::new(e.to_string()))?;
     let mut tests = Vec::new();
     for (from, to) in &pairs {
-        // A later file may still create the parent.
+        // A later file may still add the column, or the primary key.
         let Some(to) = to else { return Ok(false) };
         let (parent, child) = (quoted(to), quoted(from));
         // Turso's own planner needs the non-null condition explicit for a partial index.
@@ -631,8 +628,7 @@ fn sqlite(turso: bool) -> Vec<(Rule, String)> {
            (select count(*) from pragma_index_xinfo(l.name) x where x.key = 1 and x.name is null) as exprs
          from ({tables}) t, pragma_index_list(t.name) l"
     );
-    // Explicit targets are known even before the parent exists. Keep
-    // the actual lookup separate: it needs the resolved columns.
+    // Keep the actual lookup separate: it needs the resolved columns.
     let keys = format!(
         "with fk as (select t.name as tbl, f.id, f.\"from\" as col, f.\"table\" as parent, f.\"to\" as declared, p.name as target
            from ({tables}) t cross join pragma_foreign_key_list(t.name{main}) f
@@ -648,7 +644,8 @@ fn sqlite(turso: bool) -> Vec<(Rule, String)> {
         (Rule::MissingPrimaryKey, format!("select name as tbl, name as shown from ({tables}) t where not exists (select 1 from pragma_table_info(t.name) where pk > 0)")),
         // A table that `migrate.exclude` names, or another tool's, is never the project's to have.
         (Rule::MissingReferencedTable, format!("select tbl, cols_json, name as parent_name, shown from (select tbl, cols_json, parent_name as name, shown from ({keys}) where unmade) where {}", catalog::sqlite_project("name"))),
-        (Rule::UnindexedForeignKey, keys),
+        // No index serves a key whose table isn't there: the file that makes the table answers for it.
+        (Rule::UnindexedForeignKey, format!("select * from ({keys}) where not unmade")),
         (
             Rule::DuplicateIndex,
             // Joined to itself, a WITH that isn't materialized reads every index again for each one.

@@ -7955,16 +7955,35 @@ mod adversarial {
         for target in ["(handle)", ""] {
             let child = format!("create table logs (id integer primary key, owner_id int references accounts{target});");
             p.schema(&format!("{child}\n{parent}"));
-            for (first, second, code) in [(allow, "", 0), ("", allow, 1)] {
+            // The file that makes the table answers for the key: until then no index can serve it.
+            for (first, second, code) in [(allow, "", 1), ("", allow, 0)] {
                 p.file("20261027100000_first.sql", &format!("{first}{child}"));
                 p.file("20261027110000_second.sql", &format!("{second}{parent}"));
                 assert_eq!(p.dry_run().await, code, "{}", p.peek());
                 let out = p.output();
-                assert_has!(&out, r"_first\.sql\n      [!✗] adds a foreign key with no matching index: logs \(owner_id\) → accounts");
+                assert_has!(&out, r"_second\.sql\n      [!✗] adds a foreign key with no matching index: logs \(owner_id\) → accounts");
+                assert!(!out.contains("missing table"), "{out}");
                 assert_eq!(out.contains("which it allows"), code == 0, "{out}");
             }
         }
         assert!(p.try_rows("select * from logs").await.is_err());
+        // Written by two commands, each file allows what it was told of, and both deploy together.
+        for file in p.files() {
+            std::fs::remove_file(p.opts().dir.join(file)).unwrap();
+        }
+        let child = "create table logs (id integer primary key, owner_id int references accounts);";
+        for (name, schema, finding) in [("child", child.to_string(), r"foreign key to a missing table"), ("parent", format!("{child} {parent}"), r"foreign key with no matching index")] {
+            p.schema(&schema);
+            for (allow, code) in [(false, 1), (true, 0)] {
+                p.allow = allow;
+                assert_eq!(p.run(async |o, log| reylo_migrate::create(o, name, &Default::default(), log).await).await, code, "{}", p.peek());
+                let out = p.output();
+                assert_has!(&out, &format!(r"adds a {finding}: logs \(owner_id\) → accounts"));
+                assert_eq!(out.matches(" adds a foreign key").count(), 1, "{out}");
+            }
+        }
+        p.allow = false;
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
     }
 
     pub async fn retargeted_foreign_key(mut p: P) {
