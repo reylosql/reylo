@@ -238,7 +238,7 @@ alter table new_users rename to users;
 alter table new_posts rename to posts;
 ```
 
-This order keeps every row even where `PRAGMA foreign_keys = ON` cannot be disabled, such as Cloudflare Durable Objects. When rebuilt tables reference each other in a cycle, Reylo adds `pragma defer_foreign_keys = on;` so checks wait for commit.
+This order keeps every row even where `PRAGMA foreign_keys = ON` cannot be disabled, such as Cloudflare Durable Objects. When rebuilt tables reference each other in a cycle, Reylo adds `pragma defer_foreign_keys = on;` so checks wait for commit. It does the same when a table you remove still references a rebuilt one, and drops both together.
 
 ### Lossy type changes
 
