@@ -21,11 +21,10 @@ use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, Style, Target};
 use crate::types::Described;
 use reylo_engine_core::analysis::ResultTarget;
-use reylo_engine_core::fresh::Tables;
 use reylo_engine_core::host::as_bool;
 use reylo_engine_core::types::{Cardinality, Slot, StatementKind, Type};
 use serde_json::{json, Value};
-use sqlparser::ast::{Expr, FromTable, ObjectName, OutputClause, Query, SelectItem, SetExpr, Statement, TableFactor, TableObject, TableWithJoins};
+use sqlparser::ast::{Expr, OutputClause, Query, SelectItem, SetExpr, Statement};
 
 /// The parameters' types, deduced from where each stands: one row per parameter, its name in
 /// column 1 and its type in columns 3 to 6 (`suggested_system_type_name`, `suggested_max_length`,
@@ -300,7 +299,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         capabilities: None,
         read_only: statements.as_deref().is_some_and(crate::reads::only_reads),
         notes: Vec::new(),
-        tables: statements.as_ref().map(|_| all_tables(&all)),
+        tables: None,
         domains: Default::default(),
         does: None,
         places: Default::default(),
@@ -449,25 +448,6 @@ fn go_line(sql: &str, lexed: &Lexed) -> Option<usize> {
     None
 }
 
-/// The tables every statement of the batch reads and writes.
-fn all_tables(statements: &[&Statement]) -> Tables {
-    let mut out = Tables::default();
-    for statement in statements {
-        let t = tables(statement);
-        for name in t.read {
-            if !out.read.contains(&name) {
-                out.read.push(name);
-            }
-        }
-        for name in t.write {
-            if !out.write.contains(&name) {
-                out.write.push(name);
-            }
-        }
-    }
-    out
-}
-
 /// The kind of statement the tree is: a write's, WITH-led or not ([`write`]).
 fn kind(statement: &Statement) -> Option<StatementKind> {
     Some(match write(statement).unwrap_or(statement) {
@@ -547,91 +527,6 @@ fn result_targets(statement: &Statement) -> Option<Vec<ResultTarget>> {
     )
 }
 
-/// The tables the statement reads and writes, each as it writes it, which the freshness facts
-/// are read for ([`reylo_engine_core::fresh`]); a WITH query's name is none.
-fn tables(statement: &Statement) -> Tables {
-    let mut t = Tables::default();
-    let mut ctes: Vec<String> = Vec::new();
-    // A WITH-led write reads its WITH queries, each with the tables it reads.
-    let mut through: Vec<(String, Vec<String>)> = Vec::new();
-    if let (Statement::Query(q), Some(_)) = (statement, write(statement)) {
-        for cte in q.with.iter().flat_map(|w| &w.cte_tables) {
-            ctes.push(cte.alias.name.value.clone());
-            let mut read = Vec::new();
-            query_tables(&cte.query, &mut read, &mut ctes);
-            t.read.extend(read.iter().cloned());
-            through.push((cte.alias.name.value.clone(), read));
-        }
-    }
-    // A `select … into` fills the table it names, in its first arm, and an `output … into` the one
-    // it names, but a table variable, which is the batch's own.
-    let into = match write(statement).unwrap_or(statement) {
-        Statement::Query(q) => first_select(q).and_then(|s| s.into.as_ref()),
-        w => match output(w) {
-            Some(OutputClause::Output { into_table, .. }) => into_table.as_ref(),
-            _ => None,
-        },
-    };
-    t.write.extend(into.iter().flat_map(|i| &i.targets).filter_map(filled));
-    match write(statement).unwrap_or(statement) {
-        Statement::Query(q) => query_tables(q, &mut t.read, &mut ctes),
-        Statement::Insert(i) => {
-            if let TableObject::TableName(name) = &i.table {
-                t.write.push(name.to_string());
-            }
-            if let Some(source) = &i.source {
-                query_tables(source, &mut t.read, &mut ctes);
-            }
-        }
-        Statement::Update(u) => {
-            factor_tables(&u.table.relation, &mut t.write, &mut t.read, &mut ctes);
-            let mut inner = Vec::new();
-            for j in &u.table.joins {
-                factor_tables(&j.relation, &mut t.read, &mut inner, &mut ctes);
-            }
-            t.read.extend(inner);
-            if let Some(sqlparser::ast::UpdateTableFromKind::AfterSet(from) | sqlparser::ast::UpdateTableFromKind::BeforeSet(from)) = &u.from {
-                twj_tables(from, &mut t.read, &mut ctes);
-            }
-        }
-        Statement::Delete(d) => {
-            let from = match &d.from {
-                FromTable::WithFromKeyword(f) | FromTable::WithoutKeyword(f) => f,
-            };
-            if d.tables.is_empty() {
-                for twj in from.iter().take(1) {
-                    let mut read = Vec::new();
-                    factor_tables(&twj.relation, &mut t.write, &mut read, &mut ctes);
-                    t.read.extend(read);
-                }
-            } else {
-                t.write.extend(d.tables.iter().map(ObjectName::to_string));
-                twj_tables(from, &mut t.read, &mut ctes);
-            }
-        }
-        Statement::Merge(m) => {
-            let mut read = Vec::new();
-            factor_tables(&m.table, &mut t.write, &mut read, &mut ctes);
-            factor_tables(&m.source, &mut t.read, &mut read, &mut ctes);
-            t.read.extend(read);
-        }
-        _ => {}
-    }
-    // A write through a WITH query writes the table under it, one of those the query reads, and
-    // through a WITH query it reads, one of that one's.
-    for _ in 0..through.len() {
-        let under: Vec<String> = t.write.iter().flat_map(|n| through.iter().filter(|(c, _)| names_cte(std::slice::from_ref(c), n)).flat_map(|(_, read)| read.iter().cloned())).collect();
-        t.write.extend(under);
-    }
-    t.read.retain(|n| !names_cte(&ctes, n));
-    t.write.retain(|n| !names_cte(&ctes, n));
-    t.read.sort();
-    t.read.dedup();
-    t.write.sort();
-    t.write.dedup();
-    t
-}
-
 /// The table a `select … into` or an `output … into` fills, as the statement names it; none where
 /// that is a table variable. The parser reads `output … into t (a)` as a call of `t`.
 pub(crate) fn filled(target: &Expr) -> Option<String> {
@@ -642,40 +537,6 @@ pub(crate) fn filled(target: &Expr) -> Option<String> {
     (!name.starts_with('@')).then_some(name)
 }
 
-fn query_tables(q: &Query, out: &mut Vec<String>, ctes: &mut Vec<String>) {
-    if let Some(with) = &q.with {
-        for cte in &with.cte_tables {
-            ctes.push(cte.alias.name.value.clone());
-            query_tables(&cte.query, out, ctes);
-        }
-    }
-    set_tables(&q.body, out, ctes);
-}
-
-fn set_tables(body: &SetExpr, out: &mut Vec<String>, ctes: &mut Vec<String>) {
-    match body {
-        SetExpr::Select(s) => twj_tables(&s.from, out, ctes),
-        SetExpr::Query(q) => query_tables(q, out, ctes),
-        SetExpr::SetOperation { left, right, .. } => {
-            set_tables(left, out, ctes);
-            set_tables(right, out, ctes);
-        }
-        _ => {}
-    }
-}
-
-fn twj_tables(from: &[TableWithJoins], out: &mut Vec<String>, ctes: &mut Vec<String>) {
-    for twj in from {
-        let mut more = Vec::new();
-        factor_tables(&twj.relation, out, &mut more, ctes);
-        for j in &twj.joins {
-            factor_tables(&j.relation, out, &mut more, ctes);
-        }
-        out.extend(more);
-    }
-}
-
-/// A table factor's table into `named`, and what a derived table inside it reads into `inner`.
 /// Whether a table's name, as the statement writes it, is one of the WITH queries `ctes` names: a
 /// name of one part, bare, in brackets or in double quotes, compared without case.
 pub(crate) fn names_cte(ctes: &[String], name: &str) -> bool {
@@ -688,15 +549,6 @@ pub(crate) fn names_cte(ctes: &[String], name: &str) -> bool {
         },
     };
     ctes.iter().any(|c| c.eq_ignore_ascii_case(&one))
-}
-
-fn factor_tables(f: &TableFactor, named: &mut Vec<String>, inner: &mut Vec<String>, ctes: &mut Vec<String>) {
-    match f {
-        TableFactor::Table { name, args: None, .. } => named.push(name.to_string()),
-        TableFactor::Derived { subquery, .. } => query_tables(subquery, inner, ctes),
-        TableFactor::NestedJoin { table_with_joins, .. } => twj_tables(std::slice::from_ref(table_with_joins.as_ref()), inner, ctes),
-        _ => {}
-    }
 }
 
 #[cfg(test)]
@@ -860,23 +712,21 @@ mod tests {
     #[test]
     fn a_write_a_with_clause_leads_is_the_write() {
         // The tree holds a WITH-led write as a query whose body is the write: it writes all the
-        // same, and through a WITH query it writes the table under it.
+        // same. What it writes is [`crate::reads`]'s.
         let nothing = |_: &str, _: &[Value]| -> Result<Vec<Vec<Value>>, crate::api::DbError> { Ok(vec![]) };
-        for (sql, kind, written, read) in [
-            ("with x as (select 1 as id) update users set name = 'a' where id in (select id from x)", StatementKind::Update, vec!["users"], vec![]),
-            ("with x as (select 1 as id) delete from users where id in (select id from x)", StatementKind::Delete, vec!["users"], vec![]),
-            ("with x as (select id from users where id = 1) delete from x", StatementKind::Delete, vec!["users"], vec!["users"]),
-            ("with x as (select id from users), y as (select id from x where id = 1) delete from y", StatementKind::Delete, vec!["users"], vec!["users"]),
-            ("with x as (select id from users where id = 1) delete from [x]", StatementKind::Delete, vec!["users"], vec!["users"]),
-            ("with x as (select 1 as a) insert into users (id) select a from x", StatementKind::Insert, vec!["users"], vec![]),
-            ("with x as (select 1 as id) merge into users using x on users.id = x.id when matched then delete;", StatementKind::Merge, vec!["users"], vec![]),
+        for (sql, kind) in [
+            ("with x as (select 1 as id) update users set name = 'a' where id in (select id from x)", StatementKind::Update),
+            ("with x as (select 1 as id) delete from users where id in (select id from x)", StatementKind::Delete),
+            ("with x as (select id from users where id = 1) delete from x", StatementKind::Delete),
+            ("with x as (select id from users), y as (select id from x where id = 1) delete from y", StatementKind::Delete),
+            ("with x as (select id from users where id = 1) delete from [x]", StatementKind::Delete),
+            ("with x as (select 1 as a) insert into users (id) select a from x", StatementKind::Insert),
+            ("with x as (select 1 as id) merge into users using x on users.id = x.id when matched then delete;", StatementKind::Merge),
         ] {
             let a = analyzed(sql, &nothing);
             assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
             assert_eq!(a.kind, Some(kind), "{sql}");
             assert!(!a.read_only, "{sql}");
-            let tables = a.tables.unwrap();
-            assert_eq!((tables.write, tables.read), (written.iter().map(|t| t.to_string()).collect(), read.iter().map(|t| t.to_string()).collect()), "{sql}");
         }
         // A WITH query's name, bare, in brackets or in quotes, in any case; never a name of two parts.
         let ctes = ["x".to_string()];
@@ -1082,25 +932,5 @@ mod tests {
         let asked = asked.borrow();
         assert_eq!(asked.iter().filter(|q| *q == FIRST_RESULT_SET).count(), 1, "{asked:?}");
         assert!(!asked.iter().any(|q| *q == crate::cardinality::unique_keys(1) || q == crate::params::TABLE_COLUMNS), "{asked:?}");
-    }
-
-    #[test]
-    fn the_tables_a_statement_reads_and_writes() {
-        let parse = |sql: &str| Parser::parse_sql(&MsSqlDialect {}, sql).unwrap().pop().unwrap();
-        let t = tables(&parse("with c as (select id from a) select x from c join dbo.b on b.id = c.id left join (select id from d) e on e.id = b.id"));
-        assert_eq!((t.read, t.write), (vec!["a".to_string(), "d".into(), "dbo.b".into()], vec![]));
-        let t = tables(&parse("insert into t (a) output inserted.id select a from s"));
-        assert_eq!((t.read, t.write), (vec!["s".to_string()], vec!["t".to_string()]));
-        // The table a `select … into` or an `output … into` fills is written; a table variable is no table.
-        let t = tables(&parse("select a into t2 from t union all select a from u union all select a from v"));
-        assert_eq!((t.read, t.write), (vec!["t".to_string(), "u".into(), "v".into()], vec!["t2".to_string()]));
-        let t = tables(&parse("delete from t output deleted.id into dbo.log where id = 1"));
-        assert_eq!(t.write, ["dbo.log", "t"]);
-        let t = tables(&parse("delete from t output deleted.id into @log where id = 1"));
-        assert_eq!(t.write, ["t"]);
-        let t = tables(&parse("delete from dbo.jobs output deleted.id into dbo.audit_log (job_id) where id = 1"));
-        assert_eq!(t.write, ["dbo.audit_log", "dbo.jobs"]);
-        let t = tables(&parse("delete from dbo.jobs output deleted.id into @log (id) where id = 1"));
-        assert_eq!(t.write, ["dbo.jobs"]);
     }
 }

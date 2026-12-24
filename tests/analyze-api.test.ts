@@ -300,6 +300,86 @@ test("analyze says what a SQL Server batch may do: the tables it reaches, and wh
   }
 });
 
+test("analyze names the tables a SQL Server write changes, through the WITH query or the FROM item its target names", { skip: sqlserverLive }, async () => {
+  const names = ["dbo.bans", "dbo.bill", "dbo.customers", "sales.customers"];
+  const db = await sqlserverDatabase("reylo_analyze_api_scope", `create schema sales\ngo\n${names.map((t) => `create table ${t} (id int primary key, marker int not null); insert into ${t} values (1, 1);`).join("\n")}`);
+  const statements: [string, Record<string, string>][] = [
+    // A WITH query sees those before it alone: in `first`, a later one's name is the table's.
+    ["with first as (select id, marker from customers), customers as (select id, marker from dbo.bill) update first set marker = marker + 1 where id = 1", { "dbo.bill": "read", "dbo.customers": "write" }],
+    ["with first as (select id, marker from customers), customers as (select id, marker from first) delete from customers", { "dbo.customers": "write" }],
+    ["with customers as (select id, marker from dbo.bill), last as (select id, marker from customers) update last set marker = 0", { "dbo.bill": "write" }],
+    ["with customers as (select id, marker from dbo.bill) update dbo.customers set marker = 0", { "dbo.bill": "read", "dbo.customers": "write" }],
+    ["with customers as (select id, marker from dbo.customers) update customers set marker = 0", { "dbo.customers": "write" }],
+    // A recursive one's own name is itself, though a table has that name.
+    ["with bans as ((select 1 as id union all select id + 1 from bans where id < 3)) delete from customers where id in (select id from bans)", { "dbo.customers": "write" }],
+    // The FROM's names come before a WITH query's and the default schema's.
+    ["with customers as (select id, marker from dbo.bill) delete customers from dbo.customers", { "dbo.bill": "read", "dbo.customers": "write" }],
+    ["update customers set marker = 0 from sales.customers join dbo.bans b on b.id = sales.customers.id", { "dbo.bans": "read", "sales.customers": "write" }],
+    ["update customers set marker = 0 from sales.customers c", { "dbo.customers": "write", "sales.customers": "read" }],
+    // The statement sees those inside a parenthesized join.
+    ["update customers set marker = 0 from (dbo.bill as customers join dbo.bans b on b.id = customers.id)", { "dbo.bans": "read", "dbo.bill": "write" }],
+    ["delete x from (dbo.bans b join (dbo.bill as x join customers c on c.id = x.id) on b.id = x.id)", { "dbo.bans": "read", "dbo.bill": "write", "dbo.customers": "read" }],
+  ];
+  try {
+    const found = await same(db.url, statements.map(([sql]) => sql));
+    for (const [i, [sql, tables]] of statements.entries()) {
+      assert.deepEqual(found[i]!.capabilities, { tables }, sql);
+      const tx = new db.mssql.Transaction(db.pool);
+      await tx.begin();
+      try {
+        await tx.request().query(sql);
+        const { recordset } = await tx.request().query(names.map((t) => `select '${t}' as name where not exists (select 1 from ${t} where marker = 1)`).join(" union all "));
+        assert.deepEqual(recordset.map((r: { name: string }) => r.name), names.filter((name) => tables[name] === "write"), sql);
+      } finally {
+        await tx.rollback();
+      }
+    }
+  } finally {
+    await db.drop();
+  }
+});
+
+// In `first`, `customers` is the table to some databases and the WITH query after it to others. Each server says which, by the row it returns.
+const FORWARD = "with first as (select id from customers), customers as (select id from bill) select id from first";
+const TWO_TABLES = "create table customers (id int primary key); insert into customers values (1); create table bill (id int primary key); insert into bill values (2);";
+type Scoped = { url: string; rows: () => Promise<readonly object[]>; drop: () => Promise<unknown> };
+const SCOPES: [string, string | false, () => Promise<Scoped>][] = [
+  ["SQLite", false, async () => {
+    const file = sqliteFile(TWO_TABLES);
+    const db = new DatabaseSync(file);
+    return { url: `file:${file}`, rows: async () => db.prepare(FORWARD).all(), drop: async () => db.close() };
+  }],
+  ["Postgres", pgLive, async () => {
+    const db = await postgresDatabase("reylo_analyze_api_forward", TWO_TABLES);
+    return { url: db.url, rows: () => db.sql.unsafe(FORWARD), drop: db.forceDrop };
+  }],
+  ["MySQL", mysqlLive, async () => {
+    const db = await mysqlDatabase("reylo_analyze_api_forward", TWO_TABLES);
+    return { url: db.url, rows: () => db.rows(FORWARD), drop: db.drop };
+  }],
+  ["SQL Server", sqlserverLive, async () => {
+    const db = await sqlserverDatabase("reylo_analyze_api_forward", TWO_TABLES);
+    return { url: db.url, rows: async () => (await db.pool.request().query(FORWARD)).recordset, drop: db.drop };
+  }],
+  ["ClickHouse", clickhouseLive, async () => {
+    const db = await clickhouseDatabase("reylo_analyze_api_forward", TWO_TABLES.replaceAll("primary key)", ") engine = MergeTree order by id").replaceAll("; ", ";\n"));
+    return { url: db.url, rows: async () => (await db.client.query({ query: FORWARD, format: "JSONEachRow" })).json(), drop: db.drop };
+  }],
+];
+for (const [name, skip, made] of SCOPES) {
+  test(`analyze names the tables ${name} reads where a WITH query names a later one`, { skip }, async () => {
+    const db = await made();
+    try {
+      const [found] = await same(db.url, [FORWARD]);
+      const tables = Object.keys(found!.capabilities!.tables).map((table) => table.split(".").at(-1));
+      const [row] = (await db.rows()) as { id: number }[];
+      assert.deepEqual(tables, row!.id === 1 ? ["bill", "customers"] : ["bill"]);
+    } finally {
+      await db.drop();
+    }
+  });
+}
+
 test("analyze says what a SQLite statement reaches past the tables it names: a PRAGMA read as a table, a module that reads every page, a function of the host's", async () => {
   const url = `file:${sqliteFile(`
     create table t (id integer primary key, name text, data text);
