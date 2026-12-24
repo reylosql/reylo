@@ -2320,6 +2320,10 @@ impl Analyzer<'_> {
             *self.parsed.borrow_mut() = parsed;
             *self.settled.borrow_mut() = nested;
         }
+        // Outside every recursive WITH query, its columns are settled and no document is one of its own.
+        if self.recursion.borrow().is_empty() {
+            self.own_document.set(false);
+        }
         let facts = settled.unwrap_or_else(|| vec![Fact::unknown(); width]);
         let fact = facts.get(i).cloned().unwrap_or_else(Fact::unknown);
         self.settled.borrow_mut().insert(key, facts);

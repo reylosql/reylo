@@ -1,0 +1,1 @@
+with recursive r(k, doc) as (select 1, json_object('a', 1) union all select k + 1, (with recursive s(i, v) as (select 1, r.doc union all select i + 1, v from s where i < 2) select json_array(json(v)) from s limit 1) from r where k < 4) select doc from r
