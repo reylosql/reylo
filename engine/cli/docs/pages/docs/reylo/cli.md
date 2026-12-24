@@ -124,7 +124,7 @@ Analyze it:
 $ reylo analyze queries/get_user.sql
 {
   "$schema": "https://reylo.dev/typedefs/preview.json",
-  "dialect": { "name": "postgres", "version": "18.6" },
+  "dialect": { "name": "postgres", "version": "18.7" },
   "sql": "-- One user, by id.\nselect id, email, bio from users where id = $1\n",
   "kind": "select",
   "comment": "One user, by id.",
@@ -160,7 +160,17 @@ $ reylo analyze queries/get_user.sql
       }
     ]
   },
-  "capabilities": { "tables": { "public.users": "read" } },
+  "capabilities": {
+    "tables": { "public.users": "read" },
+    "reads": [
+      {
+        "table": "public.users",
+        "conditions": [
+          { "sql": "id = :id", "column": "id", "op": "=", "param": "id" }
+        ]
+      }
+    ]
+  },
   "diagnostics": []
 }
 ```
@@ -199,16 +209,17 @@ Piped, each statement prints as one line of JSON:
 
 ```terminal
 $ reylo analyze --sql 'select count(*) as n from users' | cat
-{"$schema":"https://reylo.dev/typedefs/preview.json","dialect":{"name":"postgres","version":"18.6"},"sql":"select count(*) as n from users","kind":"select","params":[],"result":{"kind":"table","cardinality":"one","columns":[{"name":"n","type":{"kind":"integer","bits":64,"label":"int8"}}]},"capabilities":{"tables":{"public.users":"read"}},"diagnostics":[]}
+{"$schema":"https://reylo.dev/typedefs/preview.json","dialect":{"name":"postgres","version":"18.7"},"sql":"select count(*) as n from users","kind":"select","params":[],"result":{"kind":"table","cardinality":"one","columns":[{"name":"n","type":{"kind":"integer","bits":64,"label":"int8"}}]},"capabilities":{"tables":{"public.users":"read"},"reads":[{"table":"public.users","conditions":[]}]},"diagnostics":[]}
 ```
 
 With `--format typescript`, it prints the parameters and what `.run()` resolves to:
 
 ```terminal
 $ reylo analyze queries/get_user.sql --format typescript
-type Params = { id: number | bigint | string };
+type Id<T, K extends string> = T & { readonly "~reylo:id"?: K };
+type Params = { id: Id<number | bigint | string, "public.users.id"> };
 type Returns = {
-  id: bigint;
+  id: Id<bigint, "public.users.id">;
   email: string;
   /** Shown on the profile page */
   bio: string | null;
