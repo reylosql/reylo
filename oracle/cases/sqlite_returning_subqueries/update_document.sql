@@ -1,0 +1,1 @@
+update orders set status = 'paid' returning (select count(*) from orders) as n, (select c.name from customers c where c.id = customer_id) as name, (select c.email from customers c where c.id = customer_id) as email, (select json_object('name', t.name, 'note', orders.note) from customers c join customer_totals t on t.id = c.id where c.id = customer_id) as summary

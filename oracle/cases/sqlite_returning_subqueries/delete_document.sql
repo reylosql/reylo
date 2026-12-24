@@ -1,0 +1,1 @@
+delete from orders returning (select c.name from customers c where c.id = customer_id) as name, (select json_object('name', t.name, 'note', orders.note) from customer_totals t where t.id = customer_id) as summary

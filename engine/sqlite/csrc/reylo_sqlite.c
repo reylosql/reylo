@@ -425,7 +425,9 @@ static void keyMember(sqlite3_str *s, Table *pTab, int iCol){
 static void columnRef(sqlite3_str *s, Expr *p, Select *pSel){
   Table *pTab = ExprUseYTab(p) ? p->y.pTab : 0;
   int iCol = p->iColumn;
-  kv_int(s, "cursor", p->iTable);
+  /* RETURNING reads the row the statement wrote from registers, not from a cursor: iTable is then a
+  ** register's number, which a cursor of the statement's may share. */
+  kv_int(s, "cursor", p->op==TK_REGISTER ? -1 : p->iTable);
   kv_int(s, "index", iCol);
   if( pTab==0 ){ kv_str(s, "table", 0); return; }
   tableSeen(pTab);
@@ -555,7 +557,6 @@ static void expr(sqlite3_str *s, Expr *p, Select *pSel){
   switch( op ){
     case TK_COLUMN: case TK_AGG_COLUMN: case TK_TRIGGER:
       columnRef(s, p, pSel);
-      /* RETURNING reads the row the statement wrote from registers, not from a cursor. */
       kv_bool(s, "register", p->op==TK_REGISTER);
       break;
     case TK_VARIABLE:
@@ -2407,7 +2408,7 @@ static char *missingSchema(const char *zSql, const char *zMsg, int *piOfst, int 
 /* The version of the tree's format, reylo_sqlite_analyze's first member: TREE_VERSION in
 ** src/sqlite_tree.rs, which refuses a tree of another. A change to what either side reads or writes
 ** moves both. Each line names what its version changed, so that two branches that move it conflict. */
-#define REYLO_TREE_VERSION 13 /* key: whose primary key a column holds */
+#define REYLO_TREE_VERSION 14 /* cursor: -1 where RETURNING reads a register */
 
 /*
 ** Analyzes one statement against the schema DDL, with the host's scalar functions (azFn[i] taking

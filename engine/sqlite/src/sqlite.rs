@@ -5265,6 +5265,26 @@ mod tests {
     }
 
     #[test]
+    fn a_column_of_the_row_returning_reads_is_no_from_items() {
+        // SQLite numbers the row's columns by the registers that hold them and a subquery's FROM
+        // items by their cursors, which count up apart: some column here has the view's number.
+        let ddl = vec![
+            format!("create table notes (id integer primary key, {}) strict", (0..8).map(|k| format!("t{k} text")).collect::<Vec<_>>().join(", ")),
+            "create table counts (n integer not null) strict".to_string(),
+            format!("create view totals as select {} from counts", (0..12).map(|k| format!("n + {k} as n{k}")).collect::<Vec<_>>().join(", ")),
+        ];
+        for write in ["insert into notes (t0) values ('a')", "update notes set t0 = 'a' where id = 1", "delete from notes where id = 1", "insert into notes (id, t0) values (1, 'a') on conflict (id) do update set t0 = 'b'"] {
+            for k in 0..8 {
+                for before in 0..4 {
+                    let sql = format!("{write} returning {}(select json_array(t{k}) from totals where n0 = id) as doc", "(select max(n) from counts), ".repeat(before));
+                    let found = analyze_ddl(&sql, &ddl, &Extras::default()).analysis;
+                    assert_eq!(ts(&found.columns[before].ty, false), if k == 0 && !write.starts_with("delete") { "[string]" } else { "[string | null]" }, "{sql}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_row_assigned_fewer_values_than_columns_is_the_database_s_error() {
         let ddl = vec!["create table t1 (a integer primary key, b, c, d)".to_string(), "create table t2 (w, x, y)".to_string()];
         for sql in ["update t1 set (b, c, d) = (select x, y from t2 where w = a)", "update t1 set (a, a, a, b) = (select 99, 100)"] {
