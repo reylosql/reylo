@@ -9,8 +9,8 @@
 //! }
 //! ```
 //!
-//! `rust_sqlx()` and the `RustSqlx` it returns are the whole of this crate's public API. Every other
-//! item is hidden from these docs: it belongs to Reylo's own crates and can change in any release.
+//! The public API is `rust_sqlx()` and the `RustSqlx` it returns. Every other item is hidden from
+//! these docs: it belongs to Reylo's own crates and can change in any release.
 //!
 //! Each statement's module holds:
 //!
