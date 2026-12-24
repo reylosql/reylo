@@ -1,7 +1,7 @@
 -- loses data: accounts.team_id
 -- loses data: projects.team_id
 -- loses data: teams
-drop trigger projects_au;
+drop trigger "on update of projects";
 -- a table this migration drops references these: their keys wait for the commit
 pragma defer_foreign_keys = on;
 create table new_accounts (id integer primary key, email text);
@@ -16,5 +16,5 @@ drop table projects;
 alter table new_projects rename to projects;
 drop table accounts;
 alter table new_accounts rename to accounts;
-create trigger projects_au after update on projects begin update projects set seen_at = null where id = new.id; end;
+create trigger "on update of projects" after update on projects begin update projects set seen_at = null where id = new.id; end;
 drop table teams;

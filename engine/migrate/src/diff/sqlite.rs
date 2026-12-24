@@ -1332,7 +1332,7 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
         let there = |id: &str| f.objects.contains_key(id) && !l.written.dropped.contains(id);
         let created = l.written.created.iter().filter_map(|id| t.objects.get(id));
         let tables: Vec<&Object> = f.objects.values().filter(|o| there(&o.id)).chain(created).filter(|o| o.kind == Some(Kind::Table)).collect();
-        let resolves = |child: &Object, parent: &Object| keys_named(text_of(child), name_in(&parent.id)).iter().all(|key| key.is_empty() || offers(f, parent, key, &there));
+        let resolves = |child: &Object, parent: &Object| keys_named(text_of(child), name_in(&parent.id)).iter().all(|key| offers(f, parent, key, &there));
         let whole = |o: &Object| {
             let parents = keys_named_by(text_of(o));
             parents.iter().all(|name| f.objects.get(&format!("table {name}")).is_some_and(|p| there(&p.id) && resolves(o, p))) && tables.iter().filter(|c| c.deps.contains(&o.id)).all(|c| resolves(c, o))
@@ -1586,7 +1586,8 @@ fn keys_to(sql: &str, parent: &str) -> Vec<(Vec<String>, OnDelete)> {
         let tokens = &p.tokens;
         for k in (0..tokens.len()).filter(|&k| tokens[k].upper() == "REFERENCES" && tokens.get(k + 1).and_then(qualifier).as_deref() == Some(parent)) {
             let clause = tokens[k + 1..].split(|t| t.upper() == "REFERENCES").next().unwrap_or_default();
-            let does = match clause.windows(3).find(|w| w[0].upper() == "ON" && w[1].upper() == "DELETE").map(|w| w[2].upper()).as_deref() {
+            // The last, where it says it twice, as SQLite reads it.
+            let does = match clause.windows(3).rfind(|w| w[0].upper() == "ON" && w[1].upper() == "DELETE").map(|w| w[2].upper()).as_deref() {
                 Some("CASCADE") => OnDelete::Deletes,
                 Some("SET") => OnDelete::Sets,
                 _ => OnDelete::Holds,
@@ -1615,21 +1616,20 @@ fn keys_named(sql: &str, parent: &str) -> Vec<BTreeSet<String>> {
 }
 
 /// Whether table `parent` of `schema` has `key` for a foreign key to name: a constraint of its own,
-/// or a unique index `there` says stands.
+/// its primary key where the foreign key names no column, or a unique index `there` says stands.
 fn offers(schema: &Schema, parent: &Object, key: &BTreeSet<String>, there: &dyn Fn(&str) -> bool) -> bool {
-    let index = |o: &Object| {
-        let tokens = tokenize(text_of(o), Dialect::Sqlite);
-        unique_index(&tokens).and_then(|(_, on)| listed(&tokens[on + 1..])).is_some_and(|(cols, _)| cols.into_iter().map(|(c, _)| c).collect::<BTreeSet<_>>() == *key)
-    };
-    keys_of(schema, parent).contains(key) || schema.objects.values().any(|o| o.kind == Some(Kind::Index) && o.owner.as_ref() == Some(&parent.id) && there(&o.id) && index(o))
+    if key.is_empty() {
+        return parts(text_of(parent)).iter().any(|p| p.words().windows(2).any(|w| w[0] == "PRIMARY" && w[1] == "KEY"));
+    }
+    keys_with(parent, schema.objects.values().filter(|o| o.owner.as_ref() == Some(&parent.id) && there(&o.id))).contains(key)
 }
 
 /// A table's name, folded, as its id writes it.
 fn name_in(id: &str) -> &str {
-    id.trim_start_matches("table ")
+    id.strip_prefix("table ").unwrap_or(id)
 }
 
-/// A table's text.
+/// A table's text, or a trigger's.
 fn text_of(o: &Object) -> &str {
     o.create.first().map_or("", String::as_str)
 }
@@ -1645,7 +1645,8 @@ fn takes(from: &Schema, to: &Schema, going: &[&str], copies: &BTreeMap<&str, &st
     let tables: Vec<&Object> = from.objects.values().filter(|o| o.kind == Some(Kind::Table)).collect();
     let (mut losing, mut firing): (BTreeSet<String>, bool) = (BTreeSet::new(), false);
     let fires = |event: &str, on: &dyn Fn(&str) -> bool| {
-        from.objects.values().any(|t| t.kind == Some(Kind::Trigger) && !dropped(&t.id) && t.owner.as_ref().is_some_and(|o| on(o)) && t.def.split(" on ").next().is_some_and(|head| head.contains(event)))
+        let when = |t: &Object| tokenize(text_of(t), Dialect::Sqlite).iter().map(Token::upper).take_while(|w| w != "ON").any(|w| w == event);
+        from.objects.values().any(|t| t.kind == Some(Kind::Trigger) && !dropped(&t.id) && t.owner.as_ref().is_some_and(|o| on(o)) && when(t))
     };
     // The tables whose rows go with those of `root`, of the ones `there` picks, and the ones whose
     // columns are set.
@@ -1678,7 +1679,7 @@ fn takes(from: &Schema, to: &Schema, going: &[&str], copies: &BTreeMap<&str, &st
     let mut after = before.clone();
     for (k, root) in going.iter().enumerate() {
         let (deleted, set) = reached(root, &|id| going[k..].contains(&id) || (doomed(id) && !dropped(id)));
-        firing = firing || (!deleted.is_empty() && fires(" delete", &|id| deleted.contains(id))) || (!set.is_empty() && fires(" update", &|id| set.contains(id)));
+        firing = firing || (!deleted.is_empty() && fires("DELETE", &|id| deleted.contains(id))) || (!set.is_empty() && fires("UPDATE", &|id| set.contains(id)));
         after.extend(deleted.into_iter().filter(|id| doomed(id)));
     }
     // A column a foreign key sets matters only where the table keeps it, under its name or another,
@@ -1688,7 +1689,7 @@ fn takes(from: &Schema, to: &Schema, going: &[&str], copies: &BTreeMap<&str, &st
         let keeps = |c: &String| to.objects.contains_key(&format!("column {name}.{c}")) || decided(name).is_some_and(|renames| renames.iter().any(|(old, _)| old == c));
         // One it still references in the target takes its rows whatever the order (`dangling`).
         let ends = |d: &&String| to.objects.get(&o.id).is_none_or(|t| keys_to(text_of(t), name_in(d)).is_empty());
-        emptied.iter().filter(|d| o.deps.contains(*d)).filter(ends).flat_map(|d| keys_to(sql, name_in(d))).any(|(columns, does)| does == OnDelete::Deletes || (does == OnDelete::Sets && (columns.iter().any(keeps) || fires(" update", &|id| id == o.id))))
+        emptied.iter().filter(|d| o.deps.contains(*d)).filter(ends).flat_map(|d| keys_to(sql, name_in(d))).any(|(columns, does)| does == OnDelete::Deletes || (does == OnDelete::Sets && (columns.iter().any(keeps) || fires("UPDATE", &|id| id == o.id))))
     };
     for o in tables.iter().filter(|o| !doomed(&o.id) && !live.written.altered.contains(&o.id) && !live.at_target.borrow().contains(&o.id)) {
         if loses(o, text_of(o), &before) || loses(o, copies.get(o.id.as_str()).copied().unwrap_or(text_of(o)), &after) {
@@ -1755,8 +1756,27 @@ fn bound(from: &Schema, to: &Schema, decided: Renamed) -> (Schema, Vec<String>) 
         below.extend(more);
     }
     gone.extend(below.iter().filter(|id| !kept(id)).map(|id| id.to_string()));
-    gone.retain(|id| !Info::of(&from.objects[id]).virtual_table);
+    // A dropped table that nothing references, but others that go this way, takes no row with it, so
+    // it goes first instead: one whose own foreign key names a table or a key that isn't there could
+    // be dropped then, but not emptied.
+    let mut leaves: BTreeSet<&str> = BTreeSet::new();
+    loop {
+        let referenced: BTreeSet<&String> = tables().filter(|o| !leaves.contains(o.id.as_str())).flat_map(|o| o.deps.iter().filter(|d| **d != o.id)).collect();
+        let acts = |o: &Object| keys_to(text_of(o), name_in(&o.id)).iter().any(|(_, does)| *does != OnDelete::Holds);
+        let more: Vec<&str> = tables().filter(|o| gone.contains(&o.id) && !leaves.contains(o.id.as_str()) && !referenced.contains(&o.id) && !acts(o)).map(|o| o.id.as_str()).collect();
+        if more.is_empty() {
+            break;
+        }
+        leaves.extend(more);
+    }
+    gone.retain(|id| !leaves.contains(id.as_str()) && !Info::of(&from.objects[id]).virtual_table);
+    let leaves: Vec<String> = leaves.into_iter().map(String::from).collect();
     let mut from = from.clone();
+    for id in &leaves {
+        if let Some(o) = from.objects.get_mut(id) {
+            o.deps.extend(members.iter().cloned());
+        }
+    }
     for id in &members {
         if let Some(o) = from.objects.get_mut(id) {
             o.deps.extend(gone.iter().cloned());
@@ -2080,6 +2100,11 @@ fn primary_key(sql: &str) -> Option<Vec<String>> {
 /// primary key, each UNIQUE, and each unique index on whole columns over every row, where each
 /// column's collation is the one the column declares, as a parent key's must be.
 fn keys_of(schema: &Schema, table: &Object) -> Vec<BTreeSet<String>> {
+    keys_with(table, schema.objects.values().filter(|o| o.deps.contains(&table.id)))
+}
+
+/// Those keys, where `on` holds what is on the table.
+fn keys_with<'a>(table: &Object, on: impl Iterator<Item = &'a Object>) -> Vec<BTreeSet<String>> {
     let parts = table.create.first().map(|sql| parts(sql)).unwrap_or_default();
     let declared: BTreeMap<String, String> = parts
         .iter()
@@ -2110,7 +2135,7 @@ fn keys_of(schema: &Schema, table: &Object) -> Vec<BTreeSet<String>> {
             _ => {}
         }
     }
-    for index in schema.objects.values().filter(|o| o.kind == Some(Kind::Index) && o.deps.contains(&table.id)) {
+    for index in on.filter(|o| o.kind == Some(Kind::Index)) {
         let tokens = tokenize(index.create.first().map_or("", String::as_str), Dialect::Sqlite);
         if let Some((_, on)) = unique_index(&tokens) {
             let list = &tokens[on + 1..];
