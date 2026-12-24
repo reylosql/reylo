@@ -1,0 +1,1 @@
+with recursive r(k, x0, x1, x2) as (select 0, 1, 1, 1 union all select k + 1, case when k = 2 then null else k end, (select d.v from (select r.x0 as v) d), (select e.v from (select r.x1 as v) e) from r where k < 5) select * from (select * from r) a

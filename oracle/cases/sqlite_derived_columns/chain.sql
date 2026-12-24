@@ -1,0 +1,1 @@
+with c0 as (select id, qty as a, grp as b, acct as c from invoices), c1 as (select id, a + b + c as a, a + b as b, b + c as c from c0), c2 as (select id, a + b + c as a, a + b as b, b + c as c from c1), c3 as (select id, a + b + c as a, a + b as b, b + c as c from c2), c4 as (select id, a + b + c as a, a + b as b, b + c as c from c3) select * from c4

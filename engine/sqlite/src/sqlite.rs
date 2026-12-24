@@ -347,7 +347,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     }
     // The parameters cast to `nullable(…)`, by the `?n` the tree names each by.
     let nullable_params: HashSet<String> = lexed.params.iter().enumerate().filter(|(_, name)| marked.contains(name)).map(|(k, _)| format!("?{}", k + 1)).collect();
-    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), parsed: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), own_document: std::cell::Cell::new(false), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()), groups: groups(&t), keyed: std::cell::RefCell::new(HashMap::new()) };
+    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), parsed: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), own_document: std::cell::Cell::new(false), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()), groups: groups(&t), keyed: std::cell::RefCell::new(HashMap::new()), derived: std::cell::RefCell::new(HashMap::new()) };
     let a = Analyzer { nullable_values: a.bare_nullable().into_iter().chain(a.nullable_params.iter().cloned()).collect(), ..a };
     // A command (DDL, a PRAGMA, a transaction's control) has no tree to read: SQLite's prepare
     // says what it takes and returns, and nothing says where a column comes from, so each is of
@@ -402,6 +402,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         settled: std::cell::RefCell::new(HashMap::new()),
         proofs: std::cell::RefCell::new(HashMap::new()),
         keys: std::cell::RefCell::new(HashMap::new()),
+        derived: std::cell::RefCell::new(HashMap::new()),
         ..a
     };
     let (facts, kind) = a.columns();
@@ -1472,6 +1473,11 @@ struct Analyzer<'a> {
     /// with, or writes it whole to, a column that has one, by the parameter's node
     /// ([`Analyzer::note_compared`]); the parameters' walk takes each as it finds the place.
     keyed: std::cell::RefCell<HashMap<usize, String>>,
+    /// Column `k` of a subquery, a view or a WITH query as a reference reads it
+    /// ([`Analyzer::derived_column`]), by the SELECT's node, `k` and the cursors around it that are
+    /// NULL to it ([`Analyzer::around`]). It starts empty once the parameters are typed, and in each
+    /// round of a recursive WITH query, whose assumption holds in that round alone.
+    derived: std::cell::RefCell<HashMap<(usize, usize, Vec<i64>), Fact>>,
 }
 
 /// What one SELECT arm's WHERE and grouping prove of the expressions in its select list.
@@ -2230,6 +2236,8 @@ impl Analyzer<'_> {
     /// Column `i` of a select: for a compound, the type every arm's value shares ([`values_type`]),
     /// and any arm's nullability. Every row of a multi-row VALUES is an arm.
     fn select_column(&self, sel: &Sel, i: usize, scope: &ScopeStack) -> Fact {
+        #[cfg(test)]
+        tests::COLUMNS.set(tests::COLUMNS.get() + 1);
         let mut arms: Vec<&Sel> = Vec::new();
         let mut s = Some(sel);
         while let Some(arm) = s {
@@ -2296,9 +2304,11 @@ impl Analyzer<'_> {
             *self.shapes.borrow_mut() = shapes.clone();
             *self.parsed.borrow_mut() = parsed.clone();
             *self.settled.borrow_mut() = nested.clone();
+            let derived = self.derived.take();
             self.recursion.borrow_mut().push((name.to_string(), assumed.clone()));
             let got: Vec<Fact> = (0..width).map(|k| self.select_column(sub, k, scope)).collect();
             self.recursion.borrow_mut().pop();
+            self.derived.replace(derived);
             if got.iter().zip(&assumed).all(|(g, a)| g.ty == a.ty && g.non_null == a.non_null) {
                 settled = Some(got);
                 break;
@@ -2346,7 +2356,7 @@ impl Analyzer<'_> {
             let level = self.level.borrow();
             (n.column.as_ref().is_some_and(|c| level.narrowed.contains(&(n.cursor, c.clone()))), level.reduced.contains(&n.cursor), (level.aggregating == 0 && level.lone.contains(&n.cursor)) || (level.around.contains(&n.cursor) && !level.owned.contains(&n.cursor)))
         };
-        for froms in scope.iter().rev() {
+        for (at, froms) in scope.iter().enumerate().rev() {
             if let Some(f) = froms.iter().find(|f| f.cursor == n.cursor) {
                 let index = n.index.max(0) as usize;
                 let inner = match (&f.subquery, f.table.as_deref()) {
@@ -2355,7 +2365,7 @@ impl Analyzer<'_> {
                     // past the largest one rather than stopping.
                     (None, Some("generate_series" | "stats_seq")) if f.tab_func && n.column.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("value")) => Some(Fact::new("integer", true)),
                     (Some(sub), Some(name)) if f.cte && reads_itself(sub) => Some(self.recursive_column(name, sub, index, scope)),
-                    (Some(sub), _) => Some(self.select_column(sub, index, scope)),
+                    (Some(sub), _) => Some(self.derived_column(sub, index, &scope[..at])),
                     // A recursive WITH query's read of itself, inside the query: what it is taken to be.
                     (None, Some(name)) if f.recursive => self.recursion.borrow().iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, facts)| facts.get(index).cloned().unwrap_or_else(Fact::unknown)),
                     _ => None,
@@ -2378,6 +2388,27 @@ impl Analyzer<'_> {
             _ => affinity_type(aff),
         };
         Fact { ty, non_null: !lone && (narrowed || ((n.not_null || n.rowid) && (!n.outer || reduced))) }
+    }
+
+    /// Column `i` of a subquery, a view or a WITH query that does not read itself, worked out once
+    /// ([`Analyzer::derived`]), so that a chain of them whose columns each read several of the one
+    /// before is typed in time linear in its size. `scope` holds the arms around the FROM it stands
+    /// in, all it can read outside itself: its type rests on which of their items are NULL there
+    /// ([`Analyzer::around`]), and on nothing else of where it is read from. One that reads a
+    /// document of a recursive WITH query's own tells its reader so ([`Analyzer::own_document`]),
+    /// and is worked out at each read.
+    fn derived_column(&self, sub: &Sel, i: usize, scope: &[&[From]]) -> Fact {
+        let key = (sub as *const Sel as usize, i, self.around(scope));
+        if let Some(found) = self.derived.borrow().get(&key) {
+            return found.clone();
+        }
+        let own = self.own_document.replace(false);
+        let fact = self.select_column(sub, i, &scope.to_vec());
+        if !self.own_document.get() {
+            self.derived.borrow_mut().insert(key, fact.clone());
+        }
+        self.own_document.set(self.own_document.get() || own);
+        fact
     }
 
     /// What libSQL's `vector_top_k` returns as `id`: the key of the row of the table its index
@@ -3233,12 +3264,17 @@ impl Analyzer<'_> {
         let mut level = level_of(sel, &self.tree.tables, self.extras, &|x| self.stable(x, scope));
         level.tested = self.tested(sel, scope);
         level.reduced.extend(self.paired(sel));
-        let outer = self.level.borrow();
-        level.around = outer.around.clone();
-        if outer.aggregating == 0 {
-            level.around.extend(outer.lone.iter().copied());
-        }
+        level.around = self.around(&scope[..scope.len() - 1]).into_iter().collect();
         level
+    }
+
+    /// The cursors of `scope`'s items that are NULL where a subquery entered from where the analysis
+    /// stands reads them: this arm's own, outside its aggregates, and those of the arms around it
+    /// that are so already ([`Level::around`]).
+    fn around(&self, scope: &[&[From]]) -> Vec<i64> {
+        let level = self.level.borrow();
+        let null = |c: &i64| level.around.contains(c) || (level.aggregating == 0 && level.lone.contains(c));
+        scope.iter().flat_map(|froms| froms.iter()).map(|f| f.cursor).filter(null).collect()
     }
 
     /// The expressions other than columns a strict WHERE test of an arm is strict in, as written
@@ -5235,6 +5271,8 @@ mod tests {
     std::thread_local! {
         /// How many times [`Analyzer::exactly_one`] and [`Analyzer::at_most_one`] ran their proof.
         pub(super) static PROOFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// How many times [`Analyzer::select_column`] worked out a column.
+        pub(super) static COLUMNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     #[test]
@@ -5261,6 +5299,34 @@ mod tests {
             assert_eq!(found, cardinality, "{sql}");
             // Each SELECT is proved once to return exactly one row and once to return one at most.
             assert!(proofs > 0 && proofs <= 2 * sql.matches("select").count(), "{proofs} proofs: {sql}");
+        }
+    }
+
+    #[test]
+    fn each_column_of_a_chain_of_with_queries_is_worked_out_once_however_often_it_is_read() {
+        // Each query's columns read two or three of the one before: worked out again at each read,
+        // 13 of them work out the first one's columns over a million times.
+        let ddl = vec!["create table invoices (id integer primary key, qty integer not null, acct integer not null, grp integer)".to_string()];
+        let first = "with recursive c0 as (select id, qty as a, grp as b, acct as c from invoices)".to_string();
+        let chain = (1..=13).fold(first, |q, i| format!("{q}, c{i} as materialized (select id, a + b + c as a, a + b as b, b + c as c from c{})", i - 1));
+        // Each reads its column inside its aggregate and beside it, where it is NULL over no rows.
+        let lone = (1..=13).fold("with c0 as (select qty as a from invoices)".to_string(), |q, i| format!("{q}, c{i} as (select max(a) + a as a from c{})", i - 1));
+        for (sql, typed) in [
+            (format!("{lone} select a from c13"), "a: number | null"),
+            (format!("{chain} select * from c13"), "id: number; a: number | null; b: number | null; c: number | null"),
+            // Read by a query that aggregates with no GROUP BY, which returns a row over none.
+            (format!("{chain} select count(*) as n, (select max(x.a) from c13 x) as top from invoices"), "n: number; top: number | null"),
+            // Read by a recursive WITH query, which is typed again under each assumption.
+            (format!("{chain}, steps(k, v) as (select 1, a from c13 union all select k + 1, v + x.a from steps cross join c13 x where k < 3) select max(v) as top from steps"), "top: number | null"),
+        ] {
+            // The analysis runs on the engine's thread, whose counter is its own: read it there.
+            let (found, columns) = crate::stack::run(|| {
+                COLUMNS.set(0);
+                (shown(&analyze_ddl(&sql, &ddl, &Extras::default()).analysis), COLUMNS.get())
+            });
+            assert_eq!(found, typed, "{sql}");
+            // Each column of each SELECT once in each of the analysis's passes and rounds.
+            assert!(columns <= 20 * sql.matches("select").count(), "{columns} columns worked out: {sql}");
         }
     }
 
