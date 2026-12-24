@@ -20,12 +20,21 @@ add_with.sql: one (sku: text(¬NUL)) -> { id: int8, label: text(¬NUL) }
 add_with_beside_table.sql: many (sku: text(¬NUL)) -> { id: int8?, x: int4? }
 add_with_beside_with.sql: many (sku: text(¬NUL)) -> { id: int8?, x: int4 }
 archive.sql: at_most_one (id: int8) -> { id: int8, sku: text(¬NUL), note: text(¬NUL)? }
+argument_calls.sql: one (sku: text(¬NUL), qty: int4) -> { id: int8, sku: text(¬NUL), note: text(¬NUL)? }
+argument_calls_a_write.sql: one () -> { id: int8, sku: text(¬NUL), note: text(¬NUL)? }
+argument_calls_change.sql: at_most_one (id: int8) -> { id: int8, note: text(¬NUL)? }
+argument_calls_scalar.sql: one (sku: text(¬NUL)) -> { id: int8 }
+argument_calls_strict.sql: at_most_one (sku: text(¬NUL)) -> { id: int8, sku: text(¬NUL) }
+argument_calls_strict_scalar.sql: one (sku: text(¬NUL)) -> { id: int8? }
+argument_default_calls.sql: one (by: text(¬NUL)) -> { id: int8, at: timestamptz, by: text(¬NUL) }
+argument_may_be_null.sql: one (by: text(¬NUL)) -> { id: int8, by: text(¬NUL)? }
 beside_a_followed_write.sql: many (id: int8) -> { id: int8, f: int8? }
 beside_a_read.sql: at_most_one (id: int8, sku: text(¬NUL)) -> { note: text(¬NUL)?, id: int8, a: int8 }
 beside_a_with_of_its_name.sql: many (id: int8) -> { id: int8, x: int4, a: int8? }
 beside_another.sql: one () -> { a: int8, b: int8 }
 beside_two_of_a_name.sql: many (id: int8) -> { id: int8, a: int8?, b: int8? }
 change.sql: at_most_one (id: int8, qty: int4) -> { id: int8, qty: int4, note: text(¬NUL)? }
+change_ahead.sql: at_most_one (sku: text(¬NUL)) -> { id: int8 }
 change_id.sql: one (id: int8) -> { id: int8? }
 change_row.sql: one (id: int8) -> { id: int8?, sku: text(¬NUL)?, qty: int4?, note: text(¬NUL)? }
 change_through.sql: at_most_one (sku: text(¬NUL)) -> { id: int8 }
@@ -40,6 +49,8 @@ get.sql: at_most_one (id: int8) -> { id: int8, note: text(¬NUL)? }
 in_a_derived_table.sql: many (sku: text(¬NUL), qty: int4) -> { id: int8? }
 in_a_subquery.sql: one (sku: text(¬NUL), qty: int4) -> { id: int8? }
 joined.sql: many (sku: text(¬NUL), qty: int4) -> { id: int8, sku: text(¬NUL) } key (sku)
+json.sql: one (sku: text(¬NUL)) -> { add_doc: jsonb { id: int64 } }
+json_scalar.sql: one (sku: text(¬NUL)) -> { doc: jsonb }
 left_joined.sql: many (sku: text(¬NUL), qty: int4) -> { id: int8, sku: text(¬NUL)? }
 merge.sql: many (sku: text(¬NUL), qty: int4) -> { id: int8, sku: text(¬NUL), note: text(¬NUL)? }
 of_a_column.sql: many () -> { i: int8, a: int8? }

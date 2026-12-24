@@ -32,7 +32,7 @@
 //! - **Writes.** Postgres runs a write inside a query only as a WITH query at the statement's top, so a
 //!   body that writes stands there ([`lifted`]) and the call reads it by name. That is one run, where a
 //!   call may run anew for each row around it: only a call of the outermost query that runs once is
-//!   read ([`calls_once`]), and only where its arguments name nothing.
+//!   read ([`calls_once`]), and only where its arguments read no column.
 //! - **One statement.** Only the last statement of a body returns rows; a body of several is not read.
 //! - **Settings.** A string body parses under the function's own settings, which the session describing
 //!   it does not hold: one with any setting but a search path is not read, and one with a search path
@@ -1376,7 +1376,7 @@ fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, 
         return Some(None);
     }
     let writes = writes(&value);
-    if writes && !(lift && call.once && args.iter().all(Argument::names_nothing)) {
+    if writes && !(lift && call.once && args.iter().all(|a| a.columns.is_empty() && !a.subquery)) {
         return Some(None);
     }
     // An argument that names something reads the FROM items beside the call, which LATERAL shows.
@@ -1394,10 +1394,10 @@ fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, 
     } else {
         Vec::new()
     };
-    // What reads the rows of a body, and the body that writes it reads by name.
+    // What reads the rows of a body, and the body that writes it reads by name, one no table goes by.
     let source = |text: &str| {
-        let name = format!("reylo_write{start}");
-        if writes { (name.clone(), Some((name, text.to_string()))) } else { (format!("({text})"), None) }
+        let name = format!("reylo.write{start}");
+        if writes { (identifier(&name), Some((name, text.to_string()))) } else { (format!("({text})"), None) }
     };
     // In FROM a non-set function needs the proof that its body returns exactly one row.
     let body_columns = |renames: &str, names: &[String], reads: &[String], text: &str| -> String {

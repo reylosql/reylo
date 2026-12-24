@@ -4027,9 +4027,11 @@ fn updates_from_a_write(i: &protobuf::InsertStmt, catalog: &Catalog) -> bool {
             writing.push(name.clone());
         }
     }
+    // Under RECURSIVE a query of its own may read one after it.
+    let ahead = i.with_clause.as_ref().is_some_and(|with| with.recursive && crate::jsonshape::reads_named(with, &writing));
     for cte in i.with_clause.iter().flat_map(|with| &with.ctes) {
         if let Some(NodeEnum::CommonTableExpr(cte)) = cte.node.as_ref() {
-            if !cte.ctequery.as_deref().and_then(|query| query.node.as_ref()).is_some_and(|query| only_reads(query, &writing)) {
+            if ahead || !cte.ctequery.as_deref().and_then(|query| query.node.as_ref()).is_some_and(|query| only_reads(query, &writing)) {
                 writing.push(cte.ctename.clone());
             }
         }
@@ -6114,6 +6116,7 @@ mod tests {
             // A write beside an upsert, run once the upsert has found its conflict, may leave it nothing to return.
             ("WITH e AS (INSERT INTO todos (title) VALUES ($1) RETURNING id), up AS (INSERT INTO todos (id) VALUES ($2) ON CONFLICT (id) DO UPDATE SET title = (SELECT 'x' FROM e) RETURNING id) SELECT id FROM up", "the write may change no row"),
             ("WITH e AS (INSERT INTO todos (title) VALUES ($1) RETURNING id), up AS (WITH s AS (SELECT id FROM e) INSERT INTO todos (id) VALUES ($2) ON CONFLICT (id) DO UPDATE SET title = (SELECT 'x' FROM s) RETURNING id) SELECT id FROM up", "the write may change no row"),
+            ("WITH e AS (INSERT INTO todos (title) VALUES ($1) RETURNING id), up AS (WITH RECURSIVE s AS (SELECT id FROM t), t AS (SELECT id FROM e) INSERT INTO todos (id) VALUES ($2) ON CONFLICT (id) DO UPDATE SET title = (SELECT 'x' FROM s) RETURNING id) SELECT id FROM up", "the write may change no row"),
             ("WITH gone AS (DELETE FROM todos WHERE id = $1 RETURNING id) SELECT id FROM gone", "the WITH query `gone`"),
             // A locking clause can skip the row a table under the outer join holds.
             ("SELECT a.n, u.email FROM (SELECT count(*) AS n FROM todos) a LEFT JOIN users u ON u.id = $1 FOR UPDATE OF u SKIP LOCKED", "locking clause"),

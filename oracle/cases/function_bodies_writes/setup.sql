@@ -38,6 +38,13 @@ create table i_log (x int);
 create function before_i() returns table (x int) language sql as $$ with before as (select x from i), i as (insert into i_log values (1) returning x) select before.x from before, i $$;
 create function read_i() returns table (x int) language sql as $$ with w as (insert into i_log values (1) returning x) select i.x from i $$;
 create function change_through(p_sku text) returns table (id bigint) language sql as $$ with e as (update items set qty = 9 where sku = p_sku returning id), up as (with s as (select id from e) insert into items (sku) values (p_sku) on conflict (sku) do update set qty = (select count(*) from s) returning id) select id from up $$;
+create function change_ahead(p_sku text) returns table (id bigint) language sql as $$ with e as (update items set qty = 9 where sku = p_sku returning id), up as (with recursive s as (select id from t), t as (select id from e) insert into items (sku) values (p_sku) on conflict (sku) do update set qty = (select count(*) from s) returning id) select id from up $$;
+
+-- An argument that calls a function, written or a default.
+create table stamped (id bigint generated always as identity primary key, at timestamptz not null, by text);
+create function stamp_at(p_by text, p_at timestamptz default now()) returns table (id bigint, at timestamptz, by text) language sql as $$ insert into stamped (at, by) values (p_at, p_by) returning id, at, by $$;
+create function maybe(p text) returns text language sql immutable as $$ select nullif(p, 'a') $$;
+create function add_doc(p_sku text) returns jsonb language sql as $$ insert into items (sku) values (p_sku) returning jsonb_build_object('id', id) $$;
 
 -- A NULL argument of a strict function runs nothing.
 create function strict_add(p_sku text) returns setof items language sql strict as $$ insert into items (sku) values (p_sku) returning * $$;
