@@ -944,9 +944,9 @@ test("SQL Server: a decimal its type would round or refuse is compared as it is,
       for (const v of values) rows.push(((await on(db.pool).run(q, { v })) as { id: number }[]).map((r) => r.id));
       return rows;
     };
-    const values = ["9.99", "9.990", "9.994", "9.995", "0.001", "-0.004", "10.0000", "99999999999"];
-    assert.deepEqual(await found("price = @v", ...values), [[1], [1], [], [], [], [], [2], []]);
-    assert.deepEqual(await found("price in (@v, 500)", ...values), [[1], [1], [], [], [], [], [2], []]);
+    const values = ["9.99", "9.990", "9.994", "9.995", "0.001", "-0.004", "10.0000", "99999999999", "1e-7", "9.99e0"];
+    assert.deepEqual(await found("price = @v", ...values), [[1], [1], [], [], [], [], [2], [], [], [1]]);
+    assert.deepEqual(await found("price in (@v, 500)", ...values), [[1], [1], [], [], [], [], [2], [], [], [1]]);
     assert.deepEqual(await found("price <> @v", "9.99", "9.994"), [[2, 3], [1, 2, 3]]);
     assert.deepEqual(await found("price >= @v", "9.99", "9.994", "9.995", "10"), [[1, 2], [2], [2], [2]]);
     assert.deepEqual(await found("cash = @v", "9.9999", "9.99995", "10"), [[1], [], [2]]);

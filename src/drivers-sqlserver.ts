@@ -116,7 +116,8 @@ async function onMssql(types: Types, lowBytes: boolean, c: AnyClient, request: A
   }
   // Every declaration is made before anything reaches a caller's own request.
   const inputs = [];
-  for (const [i, v] of values.entries()) {
+  for (const [i, value] of values.entries()) {
+    const v = DECIMAL.test(declare[i]?.[0] ?? "") && typeof value === "string" ? plain(value) : value;
     const wide = widened(declare[i], v);
     const d = wide && (floatKeeps(v as string, wide) || going(await writesDecimals(c))) ? wide : declare[i];
     if (d && DECIMAL.test(d[0]) && typeof v === "string" && !floatKeeps(v, d) && !going(await writesDecimals(c))) refuseAt(q, i, `a SQL Server ${d[0]}, which tedious would write as ${parseFloat(v)}: Reylo binds its exact text, which tedious writes with the pool's options.decimalAsString set to true.`);
@@ -201,6 +202,15 @@ function clockText(v: unknown, name: string, sql: string, scale: number): string
   const clock = `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}${digits && `.${digits}`}`;
   const minutes = Math.abs(offset);
   return sql === "date" ? day : sql === "time" ? clock : `${day}T${clock}${zoned ? `${offset < 0 ? "-" : "+"}${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}` : ""}`;
+}
+
+/** A decimal's text with no exponent, `0.0000001` for `1e-7`, unless it is past any decimal of SQL Server's. */
+function plain(text: string): string {
+  const [, sign, whole = "", part = "", exponent] = /^\s*([+-]?)(\d*)\.?(\d*)e([+-]?\d+)\s*$/i.exec(text) ?? [];
+  const digits = whole + part, point = whole.length + +exponent!, at = Math.max(point, 0);
+  if (!digits || !(Math.abs(point) < 99)) return text;
+  const after = "0".repeat(at - point) + digits.slice(at);
+  return sign + (digits.slice(0, at).padEnd(at, "0") || "0") + (after && `.${after}`);
 }
 
 /** The type `d` of a decimal widened to hold `v`, where it would round or refuse it. */

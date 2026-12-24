@@ -409,7 +409,7 @@ func reyloDecimal(typ string, whole, scale int, v *string) reyloParam {
 	if v == nil {
 		return reyloParam{typ, nil}
 	}
-	before, after, _ := strings.Cut(strings.TrimLeft(*v, "+-"), ".")
+	before, after, _ := strings.Cut(strings.TrimLeft(strings.Trim(*v, " "), "+-"), ".")
 	before, after = strings.TrimLeft(before, "0"), strings.TrimRight(after, "0")
 	if len(before)+len(after) > 38 || strings.Trim(before+after, "0123456789") != "" {
 		return reyloNVarChar(4000, v)
