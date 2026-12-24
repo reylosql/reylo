@@ -1,0 +1,1 @@
+with recursive s (n, a, b, c) as (select 1, json_object('k', 'a'), json_object('k', 'b'), json_object('k', 'c') union all select n + 1, b, c, case when n = 2 then null else coalesce(a, json_object('k', 'z')) end from s where n < 9) select a, b, c from s

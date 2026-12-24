@@ -1,0 +1,1 @@
+select jsonb_build_object('last', (select jsonb_strip_nulls(jsonb_build_object('title', p.title, 'body', p.body)) from post p where p.member_id = m.id order by p.id desc limit 1)) as o, jsonb_strip_nulls((select jsonb_build_object('n', 1) where m.score > 1)) as maybe from member m

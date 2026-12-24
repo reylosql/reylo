@@ -1,0 +1,9 @@
+alias_is_other_table.sql: many () -> { name: text(¬NUL)? }
+backslash.sql: many () -> { name: text(¬NUL)? }
+delete_swapped.sql: many () -> { name: text(¬NUL)? }
+quoted_kind.sql: many () -> { name: text(¬NUL)? }
+quoted_name.sql: many () -> { Name: text(¬NUL)? }
+renamed.sql: many () -> { name: text(¬NUL)? }
+self_named.sql: many () -> { name: text(¬NUL)? }
+swapped.sql: many () -> { name: text(¬NUL)? }
+swapped_right.sql: many () -> { name: text(¬NUL) }

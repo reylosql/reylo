@@ -19,7 +19,7 @@ json_null_branch.sql: many () -> { doc: jsonb }
 lateral.sql: many () -> { doc: jsonb [string] | { n: int32 } }
 many_branches.sql: many () -> { doc: jsonb { a: int32? } | { b: int32? } | { c: int32? } | { d: int32? } | { e: int32? } | { f: int32? } | { g: int32? } | { h: int32? } | { i: int32? }?, other: jsonb { id: int32 } }
 nested_case.sql: many () -> { doc: jsonb [number(decimal) | 'NaN'] | { yes: int32 } | { no: string } }
-nested_rows.sql: many () -> { id: int4, leading_null: jsonb [string] | { yes: int32 }, rows_nested: jsonb [int32] | { id: int32, item_id: int32?, label: string, size: int32? } | { miss: boolean }, outer_row: jsonb { id: int32, item_id: int32, label: string, size: int32? } | { none: int32 } | { id: int32 } }
+nested_rows.sql: many () -> { id: int4, leading_null: jsonb [string] | { yes: int32 }, rows_nested: jsonb [int32] | { id: int32, item_id: int32?, label: string, size: int32? } | { miss: true }, outer_row: jsonb { id: int32, item_id: int32, label: string, size: int32? } | { none: int32 } | { id: int32 } }
 no_else.sql: many () -> { doc: jsonb { n: int32 } | { note: string? }? }
 null_branch.sql: many () -> { doc: jsonb [string, int64?] | { n: int32 }? }
 object_aggregate.sql: one () -> { doc: jsonb { *: number(decimal) | 'NaN' } | { none: int64 }? }

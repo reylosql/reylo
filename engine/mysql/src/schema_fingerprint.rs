@@ -6,11 +6,11 @@
 //!
 //! It holds the server's settings that change how a statement reads; the columns with their full
 //! types and defaults, indexes, views and what each reads, routines with their arguments,
-//! triggers, foreign keys and constraints, each CHECK with its expression and whether it is
-//! enforced, which a JSON column is typed by; and the session's account's privileges, which the
-//! server checks a statement against and the errors a write may raise read
-//! (`errors::ERRORS_QUERY`). A statement may read a table, a view or a function of any
-//! database on the server (`other.t`, `other.f()`), so each database's are in it but the server's
+//! triggers, foreign keys with their columns and the key each references, and constraints, each
+//! CHECK with its expression and whether it is enforced, which a JSON column is typed by; and the
+//! session's account's privileges, which the server checks a statement against and the errors a
+//! write may raise read (`errors::REACH_QUERY`). A statement may read a table, a view or a
+//! function of any database on the server (`other.t`, `other.f()`), so each database's are in it but the server's
 //! own and Reylo Migrate's shadows (`reylo_shadow_…`, made and dropped by each check, which no
 //! statement names), unless the shadow is the session's own, as a dry run's is for its type check:
 //! the session's database's with no database's name, so that a database built the same way under
@@ -79,7 +79,14 @@ fn query() -> String {
         // constraints with each CHECK's expression and whether it is enforced, which a JSON column
         // is typed by too.
         format!("select {} from information_schema.triggers where {}", line("g", &[&within("event_object_schema"), "event_object_table", "trigger_name", "event_manipulation", "action_timing"]), own("event_object_schema")),
-        format!("select {} from information_schema.referential_constraints where {}", line("f", &[&within("constraint_schema"), "table_name", "constraint_name", &within("unique_constraint_schema"), "referenced_table_name", "update_rule", "delete_rule"]), own("constraint_schema")),
+        format!("select {} from information_schema.referential_constraints where {}", line("f", &[&within("constraint_schema"), "table_name", "constraint_name", &within("unique_constraint_schema"), "coalesce(unique_constraint_name, '')", "referenced_table_name", "update_rule", "delete_rule"]), own("constraint_schema")),
+        // Which column of its table each foreign key's part is, and which column it references,
+        // which a key's ID type is read from (`mysql_tables::TABLE_QUERY`).
+        format!(
+            "select {} from information_schema.key_column_usage where referenced_table_name is not null and {}",
+            line("j", &[&within("table_schema"), "table_name", "constraint_name", "column_name", "ordinal_position", &within("referenced_table_schema"), "referenced_table_name", "referenced_column_name"]),
+            own("table_schema")
+        ),
         format!("select {} from information_schema.table_constraints where {}", line("k", &[&within("table_schema"), "table_name", "constraint_name", "constraint_type", "enforced"]), own("table_schema")),
         format!("select {} from information_schema.check_constraints where {}", line("h", &[&within("constraint_schema"), "constraint_name", "sha2(check_clause, 256)"]), own("constraint_schema")),
         // The session's account's privileges, its own and its roles', which the server checks a
@@ -176,7 +183,8 @@ mod tests {
     const UNFINGERPRINTED: &[(&str, &str)] = &[
         ("data_type", "a column's type without its modifiers, which column_type writes"),
         ("table_type", "whether a table is a view, which the views rows say"),
-        ("auto_increment", "a word of extra, which the columns rows hold"),
+        ("constraint_catalog", "the catalog's name, always `def`, which lets the server seek a foreign key's row"),
+        ("unique_constraint_catalog", "the catalog's name, always `def`, which lets the server seek a foreign key's row"),
     ];
 
     /// Every column of `information_schema` a query of the engine's names, the fingerprint names
@@ -184,14 +192,16 @@ mod tests {
     /// otherwise leave an entry current after a change to it.
     #[test]
     fn the_schema_fingerprint_reads_every_column_the_engine_reads() {
+        // A name in quotes is no column's: a key of the document a query builds, or a value.
+        let named = |sql: &str| sql.split('\'').step_by(2).collect::<Vec<_>>().join(" ");
         let words = |text: &str| -> std::collections::BTreeSet<String> { text.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| !w.is_empty()).map(String::from).collect() };
         let fingerprint = words(&super::QUERY);
         let columns: Vec<&str> = COLUMNS.iter().flat_map(|(_, columns)| columns.split_whitespace()).collect();
         let mut missed = Vec::new();
         let queries = queries();
-        assert!(queries.len() > 10, "the engine's queries are found");
+        assert!(queries.len() > 6, "the engine's queries are found");
         for (name, sql) in &queries {
-            for word in words(sql) {
+            for word in words(&named(sql)) {
                 if columns.contains(&word.as_str()) && !fingerprint.contains(&word) && !UNFINGERPRINTED.iter().any(|(c, _)| *c == word) {
                     missed.push(format!("{name} reads {word}"));
                 }
@@ -199,7 +209,7 @@ mod tests {
         }
         assert!(missed.is_empty(), "the schema's fingerprint reads none of these, and UNFINGERPRINTED says nothing of them: {missed:?}");
         for (column, _) in UNFINGERPRINTED {
-            assert!(queries.iter().any(|(_, sql)| words(sql).contains(*column)) && !fingerprint.contains(*column), "{column} is no longer read by the engine alone: take it off UNFINGERPRINTED");
+            assert!(queries.iter().any(|(_, sql)| words(&named(sql)).contains(*column)) && !fingerprint.contains(*column), "{column} is no longer read by the engine alone: take it off UNFINGERPRINTED");
         }
     }
 
@@ -244,7 +254,7 @@ mod tests {
     /// migration check's shadow can't change an analysis without moving the fingerprint.
     #[test]
     fn the_engine_and_the_fingerprint_leave_out_the_same_shadows() {
-        for (name, sql) in [("fingerprint", super::QUERY.as_str()), ("VIEWS_QUERY", crate::mysql::VIEWS_QUERY), ("errors::WALK_QUERY", crate::errors::WALK_QUERY), ("errors::VIEWS_QUERY", crate::errors::VIEWS_QUERY)] {
+        for (name, sql) in [("fingerprint", super::QUERY.as_str()), ("VIEWS_QUERY", crate::mysql::VIEWS_QUERY), ("REACH_QUERY", crate::errors::REACH_QUERY)] {
             assert!(sql.contains(SHADOWS), "{name} reads Reylo Migrate's shadows");
         }
     }

@@ -1927,8 +1927,9 @@ impl<'a> B<'a> {
             ["FunctionNameOptionalBraces", "OptionalBraces"] => {
                 let name = Ident::new(self.tx(c[0]));
                 if self.empty(c[1]) {
-                    // Without parentheses, CURRENT_DATE is a call with no argument list, and the others a name.
-                    if self.tx(c[0]).eq_ignore_ascii_case("CURRENT_DATE") {
+                    // Without parentheses, a word MySQL reserves is a call with no argument list, and
+                    // CURRENT_ROLE, which it does not, a name.
+                    if ["CURRENT_DATE", "CURRENT_USER", "UTC_DATE"].iter().any(|word| self.tx(c[0]).eq_ignore_ascii_case(word)) {
                         return Ok(Expr::Function(Function { args: FunctionArguments::None, ..func_parts(ObjectName::from(vec![name])) }));
                     }
                     return Ok(Expr::Identifier(name));
@@ -1938,8 +1939,6 @@ impl<'a> B<'a> {
             ["FunctionNameDatetimePrecision", "FuncDatetimePrec"] => {
                 let name = ObjectName::from(vec![Ident::new(self.tx(c[0]))]);
                 match self.ch(c[1]) {
-                    // UTC_TIME and UTC_TIMESTAMP without parentheses are names, as the copy reads them.
-                    [] if self.tx(c[0]).to_ascii_uppercase().starts_with("UTC_") => Ok(Expr::Identifier(Ident::new(self.tx(c[0])))),
                     [] => Ok(Expr::Function(Function { args: FunctionArguments::None, ..func_parts(name) })),
                     [_, _] => Ok(func(name, vec![])),
                     [_, n, _] => Ok(func(name, vec![self.number(*n)])),

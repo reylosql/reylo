@@ -78,7 +78,8 @@ pub async fn rows<S: AsyncRead + AsyncWrite + Unpin + Send>(client: &mut Client<
     // `sys.dm_exec_describe_first_result_set` answers a statement it cannot describe with a row
     // whose `error_number` and `error_message` say why, rather than raising the error: one that is
     // not the statement's, as another session's lock, is read as if it had been raised.
-    if sql == FIRST_RESULT_SET {
+    // The main describe can carry the statement's key rows alongside the same first columns.
+    if sql.contains(FIRST_RESULT_SET) {
         let error = rows.iter().find_map(|row| Some((u32::try_from(row.get(ERROR_NUMBER)?.as_u64()?).ok()?, row.get(ERROR_NUMBER + 1).and_then(Value::as_str).unwrap_or_default())));
         if let Some((code, message)) = error.filter(|(code, _)| !server_errors::sqlserver(*code)) {
             return raised(code, message).map(Err);

@@ -1,0 +1,38 @@
+column_user.sql: many () -> { note: nvarchar(≤10 units, UTF-16, ill-formed) }
+cross_left.sql: many () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed)? }
+expression.sql: many () -> { shout: nvarchar(≤10 units, UTF-16, ill-formed), hey: nvarchar(≤11 units, UTF-16, ill-formed) }
+expression_left.sql: at_most_one () -> { shout: nvarchar(≤10 units, UTF-16, ill-formed)?, hey: nvarchar(≤11 units, UTF-16, ill-formed)? }
+full.sql: many () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed)? }
+function_user.sql: many () -> { note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+grouped.sql: many () -> { id: int, note: nvarchar(≤10 units, UTF-16, ill-formed) }
+grouped_left.sql: at_most_one () -> { id: int, note: nvarchar(≤10 units, UTF-16, ill-formed)?, nick: nvarchar(≤10 units, UTF-16, ill-formed)? }
+inner_bare.sql: many () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed), note: nvarchar(≤10 units, UTF-16, ill-formed) }
+inner_id.sql: at_most_one () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed), note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+inner_on.sql: many () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed), note: nvarchar(≤10 units, UTF-16, ill-formed) }
+inner_where.sql: many () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed), note: nvarchar(≤10 units, UTF-16, ill-formed) }
+left_absent.sql: at_most_one () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed)?, note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+left_chain.sql: many () -> { one: nvarchar(≤10 units, UTF-16, ill-formed)?, two: nvarchar(≤10 units, UTF-16, ill-formed), note: nvarchar(≤10 units, UTF-16, ill-formed) }
+left_chain_open.sql: many () -> { one: nvarchar(≤10 units, UTF-16, ill-formed)?, two: nvarchar(≤10 units, UTF-16, ill-formed)? }
+left_first.sql: many () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed), note: nvarchar(≤10 units, UTF-16, ill-formed), name: nvarchar(≤10 units, UTF-16, ill-formed)? }
+left_isnull.sql: at_most_one () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed)?, note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+left_not.sql: at_most_one () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed), note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+left_not_null.sql: at_most_one () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed), note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+left_not_other.sql: at_most_one () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed)?, note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+left_on.sql: many () -> { note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+left_on_first.sql: at_most_one () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed), note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+left_one.sql: at_most_one () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed)?, note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+left_or.sql: many () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed)?, note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+left_present.sql: at_most_one () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed), note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+left_then_inner.sql: at_most_one () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed), note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+left_then_inner_or.sql: many () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed)?, note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+left_then_inner_other.sql: at_most_one () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed)?, note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+left_where.sql: many () -> { note: nvarchar(≤10 units, UTF-16, ill-formed) }
+nested.sql: many () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed)? }
+nested_where.sql: many () -> { note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+nolock_other.sql: many () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed), note: nvarchar(≤10 units, UTF-16, ill-formed) }
+nolock_table.sql: many () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed)?, note: nvarchar(≤10 units, UTF-16, ill-formed)? }
+on_bare.sql: many () -> { one: nvarchar(≤10 units, UTF-16, ill-formed), two: nvarchar(≤10 units, UTF-16, ill-formed)? }
+outer_apply.sql: many () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed)? }
+right_chain.sql: many () -> { nick: nvarchar(≤10 units, UTF-16, ill-formed)? }
+self_join.sql: many () -> { one: nvarchar(≤10 units, UTF-16, ill-formed), two: nvarchar(≤10 units, UTF-16, ill-formed)? }
+self_join_other.sql: many () -> { one: nvarchar(≤10 units, UTF-16, ill-formed)?, two: nvarchar(≤10 units, UTF-16, ill-formed) }

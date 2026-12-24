@@ -17,3 +17,7 @@ insert into cut (id, codes) values (2, '{ab}');
 create domain code as varchar(2) check (value in ('abc', 'ab'));
 create table listed (id int primary key, short varchar(3) check (short in ('abcd', 'ab')), twice text check (twice in ('a', 'a')), shorts varchar(2)[] check (shorts <@ array['abc', 'a']::varchar[]), c code);
 insert into listed values (1, 'ab', 'a', '{a}', 'ab');
+-- A collation that takes 'OPEN' for 'open' lets it by.
+create collation caseless (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+create table loose (id int primary key, status text collate caseless check (status in ('open', 'paid')));
+insert into loose values (1, 'OPEN');

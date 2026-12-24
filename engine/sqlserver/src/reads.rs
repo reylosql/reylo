@@ -14,17 +14,33 @@
 //!   `openrowset`, `opendatasource`, a RAISERROR the server may log);
 //! - and statements it does not follow (a procedure, DDL), which may do anything.
 //!
+//! A name of one part names a WITH query only where one is in scope. A WITH query sees those before
+//! it, so a later one's name in it is a table's. Its own name is itself in the body of a recursive
+//! one, a set operation; in any other body it is a table's, since SQL Server refuses it as itself. A
+//! write's target names a table of its FROM before either.
+//!
 //! What the names are, and what reading or writing each sets off (a view's tables, a synonym's
 //! object, a trigger, a foreign key's action), the catalog says ([`crate::capabilities`]).
 
 use std::ops::ControlFlow;
 
 use reylo_engine_core::types::Access;
-use sqlparser::ast::{DeclareType, Expr, FromTable, FunctionArg, FunctionArgExpr, Ident, ObjectName, Query, RaisErrorOption, Select, Set, Statement, TableFactor, TableObject, TableWithJoins, TransactionIsolationLevel, TransactionMode, Value, Visit, Visitor};
+use sqlparser::ast::{DeclareType, Expr, FromTable, FunctionArg, FunctionArgExpr, Ident, ObjectName, Query, RaisErrorOption, Select, Set, SetExpr, Statement, TableFactor, TableObject, TableWithJoins, TransactionIsolationLevel, TransactionMode, Value, Visit, Visitor};
 
 /// The table hints that hold the locks they take until the transaction ends. The others choose a
 /// lock's grain (`rowlock`), skip locked rows (`readpast`) or take no lock (`nolock`).
 pub(crate) const HELD: &[&str] = &["holdlock", "serializable", "repeatableread", "updlock", "xlock", "tablockx"];
+
+/// Whether a table's hints read rows no transaction has committed: SQL Server writes a row before it
+/// tests a CHECK, so one the CHECK refuses is there to read until the write that made it is undone.
+pub(crate) fn uncommitted(hints: &[Expr]) -> bool {
+    hints.iter().filter_map(named).any(|hint| ["nolock", "readuncommitted"].iter().any(|h| hint.value.eq_ignore_ascii_case(h)))
+}
+
+/// Whether a statement sets the isolation level every read after it reads such rows under.
+pub(crate) fn sets_uncommitted(statement: &Statement) -> bool {
+    matches!(statement, Statement::Set(Set::SetTransaction { modes, .. }) if modes.contains(&TransactionMode::IsolationLevel(TransactionIsolationLevel::ReadUncommitted)))
+}
 
 /// The table functions that read another server's data or a file.
 pub(crate) const OUTSIDE: &[&str] = &["openquery", "openrowset", "opendatasource"];
@@ -40,6 +56,9 @@ pub struct Reading {
     /// elsewhere a function's of a schema (`dbo.f(…)`). One the catalog holds no object of is a
     /// built-in function, or a column's method (`c.doc.value(…)`), which the parser reads as a name.
     pub called: Vec<(String, Access)>,
+    /// The names of what a write may write instead of one in `named`, where its FROM calls the target
+    /// by another case of its name. One the catalog holds no object of is no table.
+    pub maybe: Vec<String>,
     /// The tables it makes (`select … into`), which the catalog holds no object of yet.
     pub made: Vec<String>,
     /// The temporary tables it names (`#t`), the session's own, with the most it does to each.
@@ -62,9 +81,14 @@ pub struct Reading {
 }
 
 impl Reading {
+    /// Whether it writes rows of a table, or may, as the catalog says of `maybe`.
+    pub fn may_write(&self) -> bool {
+        self.writes || !self.maybe.is_empty()
+    }
+
     /// Whether, as far as its tree says, it only reads.
     pub fn only_reads(&self) -> bool {
-        !self.writes && self.named.iter().chain(&self.temporary).chain(&self.called).all(|(_, a)| *a == Access::Read) && !(self.ddl || self.transaction || self.session || self.external || self.unread || self.unknown)
+        !self.may_write() && self.named.iter().chain(&self.temporary).chain(&self.called).all(|(_, a)| *a == Access::Read) && !(self.ddl || self.transaction || self.session || self.external || self.unread || self.unknown)
     }
 }
 
@@ -89,10 +113,10 @@ struct Walk {
     called: Vec<(String, Access)>,
     /// The names it calls in a table's place, where a function's expression calls are not.
     placed: Vec<String>,
+    maybe: Vec<String>,
     made: Vec<String>,
-    /// The WITH queries in scope, a frame for each query that holds some, innermost last: each one's
-    /// name, with what it reads.
-    scopes: Vec<Vec<(String, Vec<Named>)>>,
+    /// The WITH queries of each query being walked, innermost last.
+    scopes: Vec<Vec<Cte>>,
     /// The table factors a write's target stands in, where it names an alias or a WITH query: no
     /// table of their own.
     stand_ins: Vec<*const TableFactor>,
@@ -109,8 +133,18 @@ struct Walk {
     holds_reads: bool,
 }
 
+/// A WITH query of a query being walked. The walk visits each one's body in turn, before the rest of
+/// the query.
+struct Cte {
+    name: String,
+    body: *const Query,
+    /// What it reads, through the WITH queries it names in turn, once it is in scope: after its body,
+    /// and in it where it may name itself ([`recursive`]).
+    reads: Option<Vec<Named>>,
+}
+
 /// A name in a table's place: called with arguments or not.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Named {
     name: String,
     called: bool,
@@ -146,47 +180,69 @@ impl Walk {
         (self.ddl, self.transaction, self.session, self.external) = (true, true, true, true);
     }
 
-    /// The WITH query in scope a name of one part names, innermost first.
+    /// What the WITH query in scope that a name of one part names reads, innermost first.
     fn cte(&self, name: &str) -> Option<&Vec<Named>> {
-        self.scopes.iter().rev().flatten().find(|(n, _)| crate::sqlserver::names_cte(std::slice::from_ref(n), name)).map(|(_, inner)| inner)
+        self.scopes.iter().rev().flatten().filter(|c| crate::sqlserver::names_cte(std::slice::from_ref(&c.name), name)).find_map(|c| c.reads.as_ref())
     }
 
-    /// What writing `name` writes, with `factors` the statement's own: the table it names, or what
-    /// the alias or the WITH query it names stands for, through others in turn.
-    fn written(&self, name: &str, factors: &[&TableFactor], seen: &mut Vec<String>) -> Vec<Named> {
-        let aliased: Vec<&&TableFactor> = factors.iter().filter(|f| alias_of(f).is_some_and(|a| crate::sqlserver::names_cte(std::slice::from_ref(&a.value), name))).collect();
-        if !aliased.is_empty() {
-            return aliased.into_iter().flat_map(|f| self.under(f, seen)).collect();
+    /// Brings the WITH query `q` is the body of, if it is one's, into scope. A recursive one's own name
+    /// in it adds nothing to what it reads.
+    fn bring_in(&mut self, q: &Query) {
+        let Some(ctes) = self.scopes.last_mut() else { return };
+        let Some(i) = ctes.iter().position(|c| std::ptr::eq(c.body, q)) else { return };
+        ctes[i].reads = recursive(q).then(Vec::new);
+        let reads = self.read_by(q);
+        if let Some(ctes) = self.scopes.last_mut() {
+            ctes[i].reads = Some(reads);
         }
-        self.sources(name, seen)
     }
 
-    /// What a name of one part stands for where it names a WITH query in scope: the names inside it,
-    /// through the WITH queries those name in turn; else the name itself. A recursive WITH query's
-    /// own name inside it stands for what it reads already.
-    fn sources(&self, name: &str, seen: &mut Vec<String>) -> Vec<Named> {
-        let Some(inner) = self.cte(name) else { return vec![Named { name: name.to_string(), called: false }] };
-        if seen.iter().any(|s| s.eq_ignore_ascii_case(name)) {
-            return Vec::new();
+    /// What writing `name` writes, with `factors` the statement's own: what the factor it calls by
+    /// that name stands for, else the table or the WITH query so named. Then what it may write
+    /// instead: where the statement calls no factor by the name but in another case, a case-sensitive
+    /// database takes the name for that table or WITH query still.
+    fn written(&self, name: &str, factors: &[&TableFactor]) -> (Vec<Named>, Vec<Named>) {
+        let one = crate::sqlserver::one_part(name).unwrap_or_default();
+        let so_called: Vec<&&TableFactor> = factors.iter().filter(|f| exposed(f).is_some_and(|e| e.value.eq_ignore_ascii_case(&one))).collect();
+        if so_called.is_empty() {
+            return (self.sources(name), Vec::new());
         }
-        seen.push(name.to_string());
-        inner.clone().into_iter().flat_map(|n| if n.called { vec![n] } else { self.sources(&n.name, seen) }).collect()
+        let spelled = so_called.iter().any(|f| exposed(f).is_some_and(|e| e.value == one));
+        (so_called.into_iter().flat_map(|f| self.under(f)).collect(), if spelled { Vec::new() } else { self.sources(name) })
+    }
+
+    /// What a name of one part stands for where it names a WITH query in scope: what that reads;
+    /// else the name itself.
+    fn sources(&self, name: &str) -> Vec<Named> {
+        self.cte(name).cloned().unwrap_or_else(|| vec![Named { name: name.to_string(), called: false }])
+    }
+
+    /// The names in a table's place inside a query, each WITH query in scope as what it reads. Each
+    /// once: two WITH queries that read one before them would else double what it reads.
+    fn read_by(&self, q: &Query) -> Vec<Named> {
+        let mut out = Vec::new();
+        for n in names_in(q).into_iter().flat_map(|n| if n.called { vec![n] } else { self.sources(&n.name) }) {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+        out
     }
 
     /// What a table factor a write writes through stands for.
-    fn under(&self, factor: &TableFactor, seen: &mut Vec<String>) -> Vec<Named> {
+    fn under(&self, factor: &TableFactor) -> Vec<Named> {
         match factor {
             TableFactor::Table { name, args: Some(_), .. } => vec![Named { name: name.to_string(), called: true }],
-            TableFactor::Table { name, .. } => self.sources(&name.to_string(), seen),
-            TableFactor::Derived { subquery, .. } => names_in(subquery).into_iter().flat_map(|n| if n.called { vec![n] } else { self.sources(&n.name, seen) }).collect(),
-            other => names_in_factor(other),
+            TableFactor::Table { name, .. } => self.sources(&name.to_string()),
+            TableFactor::Derived { subquery, .. } => self.read_by(subquery),
+            _ => Vec::new(),
         }
     }
 
     /// The write `target` names, with `factors` the statement's own; a factor that stands in for an
     /// alias or a WITH query is no table read.
     fn write(&mut self, target: &str, factor: Option<&TableFactor>, factors: &[&TableFactor]) {
-        let written = self.written(target, factors, &mut Vec::new());
+        let (written, instead) = self.written(target, factors);
         // A target that stands for nothing named still writes a table.
         self.writes |= written.is_empty() || written.iter().any(|n| n.called || !n.name.starts_with('@'));
         if let Some(f) = factor {
@@ -201,12 +257,13 @@ impl Walk {
                 self.touch(n.name, Access::Write);
             }
         }
+        self.maybe.extend(instead.into_iter().map(|n| n.name).filter(|n| !n.starts_with('@')));
     }
 
     fn into_reading(self) -> Reading {
         let temporary = |name: &str| name.rsplit('.').next().unwrap_or(name).trim_start_matches('[').starts_with('#');
         let hold = |access: Access| if self.holds_reads { access.max(Access::Readlock) } else { access };
-        let mut reading = Reading { made: self.made.clone(), ddl: self.ddl, transaction: self.transaction, session: self.session, external: self.external, unread: self.unread, unknown: self.unknown, cascades: self.cascades, writes: self.writes, ..Reading::default() };
+        let mut reading = Reading { maybe: self.maybe.clone(), made: self.made.clone(), ddl: self.ddl, transaction: self.transaction, session: self.session, external: self.external, unread: self.unread, unknown: self.unknown, cascades: self.cascades, writes: self.writes, ..Reading::default() };
         for (name, access) in self.named.iter().chain(&self.called).filter(|(n, _)| temporary(n)) {
             match reading.temporary.iter_mut().find(|(n, _)| n == name) {
                 Some((_, a)) => *a = (*a).max(hold(*access)),
@@ -219,7 +276,7 @@ impl Walk {
         // reach past the database, and on a write its triggers may do anything.
         if reading.unknown {
             reading.external = true;
-            if reading.writes {
+            if reading.may_write() {
                 (reading.ddl, reading.transaction, reading.session) = (true, true, true);
             }
         }
@@ -227,36 +284,42 @@ impl Walk {
     }
 }
 
-/// An alias a table factor takes.
-fn alias_of(factor: &TableFactor) -> Option<&Ident> {
+/// Whether a WITH query of this body may name itself: it is a set operation, in parentheses or not.
+fn recursive(body: &Query) -> bool {
+    match body.body.as_ref() {
+        SetExpr::SetOperation { .. } => true,
+        SetExpr::Query(inner) => recursive(inner),
+        _ => false,
+    }
+}
+
+/// The name a statement calls a table factor by: its alias, or a table's own without its schema.
+fn exposed(factor: &TableFactor) -> Option<&Ident> {
     match factor {
-        TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. } | TableFactor::NestedJoin { alias, .. } => alias.as_ref().map(|a| &a.name),
+        TableFactor::Table { name, alias, .. } => alias.as_ref().map(|a| &a.name).or_else(|| name.0.last()?.as_ident()),
+        TableFactor::Derived { alias, .. } => alias.as_ref().map(|a| &a.name),
         _ => None,
     }
 }
 
-/// The table factors of a FROM: each relation and what it joins.
+/// The table factors of a FROM: each relation and what it joins, those inside a parenthesized join
+/// included, whose names the statement sees too.
 fn factors_of(from: &[TableWithJoins]) -> Vec<&TableFactor> {
-    from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).collect()
+    from.iter()
+        .flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)))
+        .flat_map(|f| match f {
+            TableFactor::NestedJoin { table_with_joins, .. } => factors_of(std::slice::from_ref(table_with_joins.as_ref())),
+            f => vec![f],
+        })
+        .collect()
 }
 
-/// The names in a table's place inside a query, WITH queries' names included.
+/// The names in a table's place inside a query, WITH queries' names included. A function its
+/// expressions call is in none: a write through the query writes no rows of it, and a hint on the
+/// query locks none.
 fn names_in(q: &Query) -> Vec<Named> {
     let mut walk = Walk::default();
     let _ = q.visit(&mut walk);
-    places(walk)
-}
-
-/// The names in a table's place inside a table factor.
-fn names_in_factor(factor: &TableFactor) -> Vec<Named> {
-    let mut walk = Walk::default();
-    let _ = factor.visit(&mut walk);
-    places(walk)
-}
-
-/// The names a walk found in a table's place. A function its expressions call is in none: a write
-/// through the query writes no rows of it, and a hint on the query locks none.
-fn places(walk: Walk) -> Vec<Named> {
     let Walk { named, called, placed, .. } = walk;
     named.into_iter().map(|(name, _)| Named { name, called: false }).chain(called.into_iter().filter(|(n, _)| placed.contains(n)).map(|(name, _)| Named { name, called: true })).collect()
 }
@@ -268,13 +331,18 @@ impl Visitor for Walk {
     type Break = ();
 
     fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
-        let frame: Vec<(String, Vec<Named>)> = q.with.iter().flat_map(|w| &w.cte_tables).map(|cte| (cte.alias.name.value.clone(), names_in(&cte.query))).collect();
-        self.scopes.push(frame);
+        if recursive(q) {
+            self.bring_in(q);
+        }
+        self.scopes.push(q.with.iter().flat_map(|w| &w.cte_tables).map(|cte| Cte { name: cte.alias.name.value.clone(), body: cte.query.as_ref(), reads: None }).collect());
         ControlFlow::Continue(())
     }
 
-    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+    fn post_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
         self.scopes.pop();
+        if !recursive(q) {
+            self.bring_in(q);
+        }
         ControlFlow::Continue(())
     }
 
@@ -414,7 +482,7 @@ impl Visitor for Walk {
         // A WITH query's name is no table: a hint on it holds the locks of what it reads.
         if name.0.len() == 1 && args.is_none() && self.cte(&name.to_string()).is_some() {
             if access != Access::Read {
-                for n in self.sources(&name.to_string(), &mut Vec::new()) {
+                for n in self.sources(&name.to_string()) {
                     if n.called {
                         self.call_in_place(n.name, access);
                     } else {
@@ -478,6 +546,13 @@ fn held(hint: &Ident) -> bool {
 /// quoted, `[@n]` is a name like any other.
 pub(crate) fn variable(name: &Ident) -> bool {
     name.quote_style.is_none() && name.value.starts_with('@')
+}
+
+/// Whether a name in a column's place is a column of that name. Written without brackets or quotes,
+/// `user` is the function, `@n` a variable, and `identitycol` and `$identity` whichever column is the
+/// identity, though a column may have any of those names.
+pub(crate) fn names_column(name: &Ident) -> bool {
+    !crate::batch::is_reserved(&name.value, name.quote_style) && !(name.quote_style.is_none() && name.value.starts_with(['@', '$']))
 }
 
 /// Whether a `set` assigns only the batch's own variables.
@@ -664,11 +739,61 @@ mod tests {
             ("with q as (select id from dbo.jobs) select id from q with (updlock)", &[("dbo.jobs", Readlock)]),
             ("with q as (select id from dbo.jobs) select id from q", &[("dbo.jobs", Read)]),
             ("with p as (select id from dbo.jobs), q as (select id from p) select id from q with (xlock)", &[("dbo.jobs", Readlock)]),
+            // A WITH query sees those before it alone: a later one's name in it is the table's, in a
+            // write, a read and a hint.
+            ("with a as (select id from users), users as (select id from dbo.bill) update a set id = 1", &[("dbo.bill", Read), ("users", Write)]),
+            ("with a as (select id from users), users as (select id from dbo.bill) select id from a union all select id from users", &[("dbo.bill", Read), ("users", Read)]),
+            ("with a as (select id from users), users as (select id from dbo.bill) select id from a with (updlock)", &[("dbo.bill", Read), ("users", Readlock)]),
+            ("with a as (select id from users), users as (select id from a) delete from users", &[("users", Write)]),
+            ("with users as (select id from dbo.bill), a as (select id from users) delete from a", &[("dbo.bill", Write)]),
+            ("with a as (select id from users), users as (select id from dbo.bill) delete from dbo.users", &[("dbo.bill", Read), ("dbo.users", Write), ("users", Read)]),
+            // A WITH query named like the table it reads stands for that table. By another case of its
+            // name, only a case-sensitive database takes it.
+            ("with users as (select id from dbo.users) update users set id = 1", &[("dbo.users", Write)]),
+            ("with Users as (select id from users) delete from Users", &[("users", Write)]),
+            // A recursive one's own name is itself, in its body and after it.
+            ("with r as (select id, boss from staff union all select s.id, s.boss from staff s join r on s.boss = r.id) select id from r", &[("staff", Read)]),
+            ("with r as (select id, boss from staff union all select s.id, s.boss from staff s join r on s.boss = r.id) delete from pay where id in (select id from r)", &[("pay", Write), ("staff", Read)]),
+            ("with r as ((select id, boss from staff union all select s.id, s.boss from staff s join r on s.boss = r.id)) select id from r", &[("staff", Read)]),
+            // A target is what the FROM calls by its name, a table of another schema before a WITH query
+            // or the default schema's.
+            ("update users set id = 1 from app.users", &[("app.users", Write)]),
+            ("delete users from app.users join bans b on b.id = app.users.id", &[("app.users", Write), ("bans", Read)]),
+            ("update users set id = 1 from app.users u", &[("app.users", Read), ("users", Write)]),
+            ("update [users] set id = 1 from app.users", &[("app.users", Write)]),
+            ("with users as (select id from dbo.bill) delete users from app.users", &[("app.users", Write), ("dbo.bill", Read)]),
+            ("with users as (select id from dbo.bill) update users set id = 1 from users", &[("dbo.bill", Write)]),
+            // An alias inside a parenthesized join is the statement's own too.
+            ("delete users from (dbo.old_users as users join bans b on b.id = users.id) where b.id = 1", &[("bans", Read), ("dbo.old_users", Write)]),
+            ("update x set id = 1 from (a join (dbo.b as x join c on c.id = x.id) on a.id = x.id)", &[("a", Read), ("c", Read), ("dbo.b", Write)]),
+            ("with x as (select 1 as id) merge into users using x on users.id = x.id when matched then delete;", &[("users", Write)]),
+            ("with x as (select 1 as a) insert into users (id) select a from x", &[("users", Write)]),
+            ("with c as (select id from a) select x from c join dbo.b on b.id = c.id left join (select id from d) e on e.id = b.id", &[("a", Read), ("d", Read), ("dbo.b", Read)]),
+            ("insert into t (a) output inserted.id select a from s", &[("s", Read), ("t", Write)]),
+            ("delete from dbo.jobs output deleted.id into dbo.audit_log (job_id) where id = 1", &[("dbo.audit_log", Write), ("dbo.jobs", Write)]),
+            ("delete from dbo.jobs output deleted.id into @log (id) where id = 1", &[("dbo.jobs", Write)]),
+            ("delete from dbo.jobs output deleted.id into @log where id = 1", &[("dbo.jobs", Write)]),
         ];
         for (sql, expected) in cases {
             let r = reading(sql);
             assert_eq!(sorted(r.named.clone()), expected.iter().map(|(n, a)| (n.to_string(), *a)).collect::<Vec<_>>(), "{sql}");
         }
+        // A target its FROM calls by another case of its name may be a table of that name.
+        for (sql, written, maybe) in [
+            ("update users set id = 1 from app.Users", "app.Users", vec!["users"]),
+            ("update U set id = 1 from users u", "users", vec!["U"]),
+            ("delete users from (dbo.bill as Users join bans b on b.id = Users.id)", "dbo.bill", vec!["users"]),
+            ("with c as (select id from dbo.bill) update c set id = 1 from users C", "users", vec!["dbo.bill"]),
+            ("update [u] set id = 1 from users u", "users", vec![]),
+            ("update users set id = 1 from app.users", "app.users", vec![]),
+        ] {
+            let r = reading(sql);
+            assert!(r.named.contains(&(written.to_string(), Write)), "{sql}: {:?}", r.named);
+            assert_eq!(r.maybe, maybe, "{sql}");
+        }
+        // It may write then, though what its FROM calls so is a variable of the batch's.
+        assert!(reads("declare @t table (id int); update u set id = 1 from (@t as u join bans b on b.id = u.id)"));
+        more("declare @t table (id int); update users set id = 1 from (@t as Users join bans b on b.id = Users.id)");
         let r = reading("declare @t table (id int); insert into @t select id from users; select id from @t");
         assert!(r.only_reads());
         // A WITH query that reads a table with its hints as arguments, or a table function, writes them.
@@ -680,10 +805,24 @@ mod tests {
         assert!(reading("update users set name = 'x'").cascades && reading("delete from users").cascades && !reading("insert into users (id) values (1)").cascades);
     }
 
+    /// Each WITH query reads the two before it, one of them by two spellings: a list of what each reads
+    /// that kept an entry a path would hold more than 2^40 of them at the last.
+    #[test]
+    fn a_table_many_with_queries_share_is_named_once() {
+        let mut layers = String::from("with l0 as (select id from dbo.jobs), l1 as (select id from l0)");
+        for i in 2..=40 {
+            layers += &format!(", l{i} as (select a.id from l{} a join [l{0}] b on b.id = a.id join l{} c on c.id = a.id)", i - 1, i - 2);
+        }
+        assert_eq!(reading(&format!("{layers} delete from l40")).named, [("dbo.jobs".to_string(), Access::Write)]);
+        assert_eq!(reading(&format!("{layers} select id from l40 with (updlock)")).named, [("dbo.jobs".to_string(), Access::Readlock)]);
+    }
+
     #[test]
     fn names_the_tables_a_batch_makes_and_its_temporary_tables() {
         let r = reading("select a into t2 from t");
         assert_eq!((r.made.clone(), sorted(r.named.clone()), r.ddl, r.session), (vec!["t2".to_string()], vec![("t".to_string(), Access::Read)], true, false));
+        let r = reading("select a into t2 from t union all select a from u union all select a from v");
+        assert_eq!((r.made.clone(), sorted(r.named.clone())), (vec!["t2".to_string()], ["t", "u", "v"].map(|t| (t.to_string(), Access::Read)).to_vec()));
         let r = reading("select a into #t2 from t; select a from #t2 (nolock)");
         assert_eq!((sorted(r.temporary.clone()), r.made.is_empty(), r.ddl, r.session), (vec![("#t2".to_string(), Access::Write)], true, false, true));
     }

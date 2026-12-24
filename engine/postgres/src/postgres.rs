@@ -21,6 +21,7 @@ use crate::lex::{self, Lexed, Rewritten, Target};
 use crate::pgtypes::{not_null_rows, TypeRegistry, RELATION_TYPES_QUERY, TYPE_QUERY};
 use crate::returning::{self, Rows};
 use crate::types::{Cardinality, CheckFacts, DescribedColumn, DescribedStatement, Kind as TyKind, NonFinite, StatementKind, Type};
+use reylo_engine_core::literal::{narrow, Literal};
 use syntax::postgres::protobuf::node::Node as NodeEnum;
 use serde_json::{json, Value};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -145,9 +146,9 @@ pub const CHECKS_QUERY: &str = concat!(
           WHERE v.attrelid OPERATOR(pg_catalog.=) $1::pg_catalog.oid AND v.attnum OPERATOR(pg_catalog.>) 0 AND NOT v.attisdropped)))) \
       AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" AND k.convalidated \
       AND ((k.conrelid OPERATOR(pg_catalog.=) a.attrelid AND k.conkey[1] OPERATOR(pg_catalog.=) a.attnum AND k.conkey[2] IS NULL \
-          AND (NOT k.connoinherit OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhparent OPERATOR(pg_catalog.=) a.attrelid)) \
-          AND NOT EXISTS (WITH RECURSIVE tree(rel) AS (SELECT a.attrelid UNION SELECT i.inhrelid FROM tree t JOIN pg_catalog.pg_inherits i ON i.inhparent OPERATOR(pg_catalog.=) t.rel) \
-            SELECT 1 FROM tree t JOIN pg_catalog.pg_class f ON f.oid OPERATOR(pg_catalog.=) t.rel WHERE f.relkind OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\")) \
+          AND ",
+    crate::cardinality::held_by_scans!("a.attrelid"),
+    ") \
         OR (t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" AND k.contypid OPERATOR(pg_catalog.=) t.oid)) \
     WHERE pg_catalog.current_setting('standard_conforming_strings'::pg_catalog.text) OPERATOR(pg_catalog.=) 'on'::pg_catalog.text \
       AND (",
@@ -932,12 +933,19 @@ pub(crate) fn catalog_in(host: &Host, functions: &[String], relations: &[String]
 
 /// The columns of the relations `sql` reads, for a statement with a scalar subquery, where an
 /// aggregate is the subquery's own only if a column it reads is one of the subquery's FROM
-/// ([`crate::levels`]), and for one with a subscript, which reads JSON only on a `jsonb` column
-/// ([`infer::subscripts`]); no columns, and no question to the host, for any other statement. `sql`
-/// is in the server's `$n` form. For the main statement this is the question the row-count proof
-/// asks of the same relations, so it costs no query of its own.
+/// ([`crate::levels`]), for one with a subscript, which reads JSON only on a `jsonb` column
+/// ([`infer::subscripts`]), and for one over a relation a CHECK of which [`crate::implied`] reads;
+/// no columns for any other statement. `sql` is in the server's `$n` form. For the main statement
+/// this is the question the row-count proof asks of the same relations, so it costs no query of
+/// its own.
 fn level_columns(sql: &str, host: &Host) -> Lazy<Columns> {
-    columns_where(crate::levels::needed(sql) || infer::narrows_by_name(sql) || infer::subscripts(sql), sql, host)
+    let columns = columns_where(true, sql, host)?;
+    Some(if columns.checked() || reads_by_columns(sql) { columns } else { Columns::default() })
+}
+
+/// Whether the text of a statement alone says that how it is read turns on its relations' columns.
+fn reads_by_columns(sql: &str) -> bool {
+    crate::levels::needed(sql) || infer::narrows_by_name(sql) || infer::subscripts(sql)
 }
 
 /// The columns [`jsonshape::plan`] reads for `sql`, for a host that plans the shapes itself: none,
@@ -1469,17 +1477,7 @@ impl<'a> Engine<'a> {
                     (shaped.ty, shaped.nullable)
                 }
                 None => {
-                    let ty = if col.whole_row { registry.render_row(col.type_oid) } else { nest(col, &registry) };
-                    // A built array of arrays carries its elements' nullability at its innermost level ([`nest`]).
-                    let items = if col.nested.is_some() { None } else { col.nullable_items };
-                    let ty = col.facts.apply(col.non_finite.apply(with_document(with_values(with_distinct(with_items(ty, items), col.distinct_items), col.values.as_deref(), registry.holds_strings(col.type_oid)), col.document.as_ref())));
-                    // A built-in type holds a constant as the statement writes it; a user's type
-                    // reads it with an input function of its own.
-                    let ty = match literals.get(position).and_then(Option::as_ref) {
-                        Some(written) if col.type_oid < FIRST_NORMAL_OID && !col.whole_row => reylo_engine_core::literal::narrow(&ty, written).unwrap_or(ty),
-                        _ => ty,
-                    };
-                    (ty, col.nullable)
+                    (column_type(col, &registry, literals.get(position).and_then(Option::as_deref), narrow), col.nullable)
                 }
             };
             let comment = comments.columns.get(position).cloned().flatten();
@@ -1590,7 +1588,7 @@ impl<'a> Engine<'a> {
             places: Default::default(),
         };
         if !self.identities.borrow().is_empty() {
-            self.identify(&mut analysis, &raw, lexed, &trust, &catalog.columns, &bare_written, &places);
+            self.identify(&mut analysis, &raw, &trust, &catalog.columns, &bare_written, &places);
         }
         // The domains its types name, with the base type each is made from.
         let names: Vec<String> = analysis.params.iter().map(|p| &p.ty).chain(analysis.columns.iter().map(|c| &c.ty)).flat_map(Type::names).collect();
@@ -1815,7 +1813,7 @@ impl<'a> Engine<'a> {
     /// reference as well. For a parameter the server reports only a type: every occurrence
     /// must point directly to the same key in the statement's own scope.
     fn identify(
-        &self, analysis: &mut Analysis, raw: &RawDescribe, lexed: &Lexed, trust: &Trust,
+        &self, analysis: &mut Analysis, raw: &RawDescribe, trust: &Trust,
         columns: &Columns, bare_written: &[WrittenColumn], places: &[Option<std::ops::Range<usize>>],
     ) -> Option<()> {
         use crate::levels::{Level, Withs};
@@ -1860,31 +1858,66 @@ impl<'a> Engine<'a> {
         };
 
         let mut uses = vec![Vec::new(); raw.params.len()];
-        let mut record = |number: i32, key, param_side: Option<usize>| {
+        // A parameter's value, or with `elements` each element of the built-in array it is (a
+        // list of IDs), compared with the key by the built-in `=` or `<>`, on the side given.
+        let mut record = |number: i32, key, compared: Option<(&str, usize)>, elements: bool| {
             let i = usize::try_from(number).ok()?.checked_sub(1)?;
-            let ty = *raw.params.get(i)?;
+            let described = *raw.params.get(i)?;
+            let ty = if elements { crate::pgtypes::builtin_element_of(described)? } else { described };
             let column = types.get(&key)?.0;
             if !compatible_id(column, ty) { return None }
-            if let Some(side) = param_side {
+            if let Some((operator, side)) = compared {
                 let mut operands = [Operand::Is(column); 2];
                 operands[side] = Operand::Param(Some(ty));
-                trust.resolves(Kind::Infix, "=", &operands)?;
+                trust.resolves(Kind::Infix, operator, &operands)?;
             }
             uses[i].push(ids.get(&key)?);
             Some(())
         };
         let mut equalities = |level: &Level, clause: &Node| {
+            let key = |n: &Node| match &n.node {
+                Some(NodeEnum::ColumnRef(c)) => resolve(level, &c.fields),
+                _ => None,
+            };
+            let param = |n: &Node| match &n.node {
+                Some(NodeEnum::ParamRef(p)) => Some(p.number),
+                _ => None,
+            };
             let mut pending = vec![clause];
             while let Some(node) = pending.pop() {
-                match node.node.as_ref() {
-                    Some(NodeEnum::BoolExpr(b)) => pending.extend(&b.args),
-                    Some(NodeEnum::AExpr(e)) if e.kind == AExprKind::AexprOp as i32 && e.name.len() == 1 && name(&e.name[0]) == Some("=") => {
-                        let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) else { continue };
-                        for (param, col, side) in [(l, r, 0), (r, l, 1)] {
-                            if let (Some(NodeEnum::ColumnRef(c)), Some(NodeEnum::ParamRef(p))) = (&col.node, &param.node) {
-                                if let Some(key) = resolve(level, &c.fields) {
-                                    record(p.number, key, Some(side));
-                                }
+                let e = match node.node.as_ref() {
+                    Some(NodeEnum::BoolExpr(b)) => {
+                        pending.extend(&b.args);
+                        continue;
+                    }
+                    Some(NodeEnum::AExpr(e)) => e,
+                    _ => continue,
+                };
+                let [operator] = e.name.as_slice() else { continue };
+                let Some(operator @ ("=" | "<>")) = name(operator) else { continue };
+                let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) else { continue };
+                match AExprKind::try_from(e.kind) {
+                    Ok(AExprKind::AexprOp) => {
+                        for (p, c, side) in [(l, r, 0), (r, l, 1)] {
+                            if let (Some(key), Some(number)) = (key(c), param(p)) {
+                                record(number, key, Some((operator, side)), false);
+                            }
+                        }
+                    }
+                    // `key = ANY (:ids)` and `key = ALL (:ids)` compare each element with the key.
+                    Ok(AExprKind::AexprOpAny | AExprKind::AexprOpAll) => {
+                        if let (Some(key), Some(number)) = (key(l), param(r)) {
+                            record(number, key, Some((operator, 1)), true);
+                        }
+                    }
+                    // `key IN (:a, :b)`, or NOT IN, compares each item with the key, at the key's type where
+                    // every item is a parameter. Another value among them would take part in
+                    // choosing the type the items are converted to.
+                    Ok(AExprKind::AexprIn) => {
+                        let Some(NodeEnum::List(list)) = &r.node else { continue };
+                        if let (Some(key), Some(numbers)) = (key(l), list.items.iter().map(param).collect::<Option<Vec<_>>>()) {
+                            for number in numbers {
+                                record(number, key, Some((operator, 1)), false);
                             }
                         }
                     }
@@ -1907,16 +1940,32 @@ impl<'a> Engine<'a> {
         let written = self.written_rows.borrow();
         for w in bare_written {
             if !written.as_ref().and_then(|rows| rows.targets.get(&w.relation)).is_some_and(|events| events & w.event != 0) {
-                record(w.param, (w.relation, w.attribute), None);
+                record(w.param, (w.relation, w.attribute), None, false);
             }
         }
-        let mut counts = HashMap::new();
-        for p in &lexed.placeholders {
-            *counts.entry(&p.name).or_insert(0usize) += 1;
+        // Each parameter's appearances in the tree the walk reads, which repeats one a row
+        // comparison compares more than once (`row_comparisons`), so that every one is a use.
+        let mut counts = vec![0usize; uses.len()];
+        let mut pending = Vec::new();
+        if uses.iter().any(|keys| !keys.is_empty()) {
+            pending.push(tree.json().ok()?);
         }
-        for (param, keys) in analysis.params.iter_mut().zip(uses) {
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::Object(map) => {
+                    let number = map.get("ParamRef").and_then(|p| p.get("number")).and_then(Value::as_u64);
+                    if let Some(count) = number.and_then(|n| usize::try_from(n).ok()?.checked_sub(1)).and_then(|i| counts.get_mut(i)) {
+                        *count += 1;
+                    }
+                    pending.extend(map.values());
+                }
+                Value::Array(items) => pending.extend(items),
+                _ => {}
+            }
+        }
+        for ((param, keys), count) in analysis.params.iter_mut().zip(uses).zip(counts) {
             if let Some(first) = keys.first() {
-                if keys.iter().all(|key| key == first) && counts.get(&param.name) == Some(&keys.len()) {
+                if keys.iter().all(|key| key == first) && count == keys.len() {
                     param.identity = Some(first.to_string());
                 }
             }
@@ -2326,7 +2375,8 @@ impl<'a> Engine<'a> {
                     Vec::new()
                 }
             };
-            outcomes.push(Some(jsonshape::Outcome { columns: d.columns, outer_join, present, built }));
+            let constants = crate::literals::columns(text).filter(|c| c.len() == d.columns.len()).unwrap_or_default();
+            outcomes.push(Some(jsonshape::Outcome { columns: d.columns, outer_join, present, built, constants }));
         }
         if pending {
             return None;
@@ -2638,8 +2688,9 @@ impl<'a> Engine<'a> {
             }
         }
         // The columns a leaf plan reads are a catalog query, answered in a later round when not
-        // yet asked; the leaves wait for it.
-        let Some(columns) = level_columns(sql, self.host) else { return };
+        // yet asked; the leaves wait for it where the plan needs them, and go on without them where
+        // only a CHECK might, as they would where the relations hold none.
+        let Some(columns) = level_columns(sql, self.host).or_else(|| (!reads_by_columns(sql)).then(Columns::default)) else { return };
         let plan = infer::plan(sql, Dialect::Postgres, trust, &columns);
         if let Some(set) = &plan.set_op {
             self.prewarm_probe(&set.left, trust);
@@ -4490,6 +4541,22 @@ struct ItemColumn {
     nullable: bool,
     document: Option<(Value, bool)>,
     values: Option<Vec<String>>,
+}
+
+/// A described column as a type, a result column's or a probe's: what the catalog says of it, with
+/// what its statement's analysis says of an array it builds (`array[x, null]` holds a NULL element)
+/// and of the values, the document and the non-finite values a CHECK keeps it to or out of, and
+/// `narrow`ed to the `constants` the statement writes there ([`crate::literals`]). A built-in type
+/// holds a constant as written; a user's type reads it with an input function of its own.
+pub(crate) fn column_type(col: &DescribedColumn, registry: &TypeRegistry, constants: Option<&[Literal]>, narrow: fn(&Type, &[Literal]) -> Option<Type>) -> Type {
+    let ty = if col.whole_row { registry.render_row(col.type_oid) } else { nest(col, registry) };
+    // A built array of arrays carries its elements' nullability at its innermost level ([`nest`]).
+    let items = if col.nested.is_some() { None } else { col.nullable_items };
+    let ty = col.facts.apply(col.non_finite.apply(with_document(with_values(with_distinct(with_items(ty, items), col.distinct_items), col.values.as_deref(), registry.holds_strings(col.type_oid)), col.document.as_ref())));
+    match constants {
+        Some(constants) if col.type_oid < FIRST_NORMAL_OID && !col.whole_row => narrow(&ty, constants).unwrap_or(ty),
+        _ => ty,
+    }
 }
 
 /// `ty` as the values `document` admits, when it is a JSON value a CHECK holds to a JSON Schema

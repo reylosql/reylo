@@ -1,0 +1,1 @@
+select m.score, jsonb_strip_nulls(jsonb_build_object('n', count(*), 'bio', max(m.bio), 'score', m.score)) as o, json_object('score': m.score, 'n': count(*) absent on null) as a from member m group by rollup (m.score)

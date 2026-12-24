@@ -10,7 +10,7 @@
 | Connection | `clickhouse+http://` or `clickhouse+https://` in `DATABASE_URL` or [`direct_url`](https://reylo.dev/docs/configuration#direct_url) |
 | Client | `@clickhouse/client` or `@clickhouse/client-web` ([Client](https://reylo.dev/docs/clickhouse#client)) |
 | Type checking | Reylo queries ClickHouse directly over HTTP, requiring no client package at build time |
-| Example | [clickhouse](https://github.com/reylosql/reylo/tree/main/examples/clickhouse), a Node app on `@clickhouse/client` with a lookup, join, insert and delete |
+| Example | [clickhouse](https://github.com/reylosql/reylo/tree/release/examples/clickhouse), a Node app on `@clickhouse/client` with a lookup, join, insert and delete |
 
 The examples on this page use this schema:
 
@@ -255,6 +255,8 @@ A column can be null only when ClickHouse types it as `Nullable` or `Variant`. C
 - **A `LEFT JOIN`'s missing row** fills non-nullable columns with default values like `0` or `''`. Enable `join_use_nulls` to make them `Nullable` instead (arrays and maps stay empty).
 - **An aggregate over no rows** like `max(total)` returns the type's default value. Use its `-OrNull` combinator (`maxOrNull(total)`) to return `NULL`.
 - **A scalar subquery** is also described with empty tables. Any `NULL` from an empty table stays nullable even when your dev database has rows.
+
+A `check` changes no column's type or nullability, since ClickHouse tests it on inserts alone. An `alter table … update` can break it.
 
 A default left join returns non-null columns from the joined table:
 

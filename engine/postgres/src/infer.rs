@@ -114,7 +114,7 @@ pub const POSTGRES_TOTAL: &[&str] = &[
     "pg_advisory_xact_lock", "pg_advisory_xact_lock_shared", "pg_try_advisory_lock", "pg_try_advisory_lock_shared",
     "pg_try_advisory_xact_lock", "pg_try_advisory_xact_lock_shared",
     "cardinality", "array_to_string", "array_append", "array_prepend", "array_cat", "array_remove",
-    "to_json", "to_jsonb", "row_to_json", "array_to_json", "json_typeof", "jsonb_typeof", "jsonb_strip_nulls", "jsonb_pretty",
+    "to_json", "to_jsonb", "row_to_json", "array_to_json", "json_typeof", "jsonb_typeof", "json_strip_nulls", "jsonb_strip_nulls", "jsonb_pretty",
     // What `x SIMILAR TO p` and `x LIKE p ESCAPE e` call on their pattern.
     "similar_to_escape", "like_escape",
 ];
@@ -5094,6 +5094,8 @@ impl Scope {
             tables.clear();
         }
         let mut strict = filter.map(|w| reader.narrowings(w, false)).unwrap_or_default();
+        // The top-level tests every row the result keeps passed, for the CHECKs they settle.
+        let mut tests: Vec<&Node> = filter.map(crate::cardinality::conjuncts_of).unwrap_or_default();
         // A row the result keeps passed the ON of every inner join no outer join can null, so what
         // that ON is strict in holds of it as a WHERE's would.
         let mut quals = Vec::new();
@@ -5107,10 +5109,19 @@ impl Scope {
                 let joined = Level::of(std::slice::from_ref(join), &reader.withs, reader.columns);
                 for test in crate::cardinality::conjuncts_of(qual).into_iter().filter(|test| joined.local_reads(test)) {
                     strict.extend(reader.narrowings(test, false));
+                    tests.push(test);
                 }
             } else {
                 strict.extend(reader.narrowings(qual, false));
+                tests.extend(crate::cardinality::conjuncts_of(qual));
             }
+        }
+        // What a table's CHECKs hold to a value in the rows those tests keep ([`crate::implied`]), where
+        // the WHERE is the one every row passed.
+        if quals_narrow {
+            let holds: Vec<&[String]> = strict.iter().filter(|n| n.expr.is_none() && n.checks.is_empty()).map(|n| n.column.as_slice()).collect();
+            let found = crate::implied::columns(&level, reader.columns, reader.trust, &tests, &holds, outer_join);
+            strict.extend(found.into_iter().map(|column| Narrowing { column: column.to_vec(), expr: None, checks: Vec::new() }));
         }
         let converts = conversion_casts(reader.trust).is_some();
         Scope { tables, level, using, natural, converts, strict }
@@ -5718,7 +5729,7 @@ pub(crate) fn nulls_with(node: &Node, trust: &Trust) -> Vec<Strict> {
 
 /// The columns an expression answers NULL for, as [`nulls_with`] reads them, and the expressions
 /// on the way to them, itself among them: each is NULL wherever the expression is not.
-fn answering(node: &Node) -> Vec<Strict> {
+pub(crate) fn answering(node: &Node) -> Vec<Strict> {
     // In a query, even a typed NULL can become a value on conversion to the CASE's common type.
     answering_with(node, &is_null_constant)
 }

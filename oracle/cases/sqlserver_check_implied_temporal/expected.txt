@@ -1,0 +1,3 @@
+as_of.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed)? }
+as_of_alias.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed)? }
+current_control.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed) }

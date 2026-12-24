@@ -90,7 +90,7 @@ test("reylo play analyzes each statement against the project's database, without
 
     const user = await get(q("select id, name, email from users where id = :id"));
     assert.equal(user.status, 200);
-    assert.deepEqual({ ...user.body, ms: 0 }, { sql: "select id, name, email from users where id = :id", params: "{ id: number }", returns: "{ id: number; name: string; email: string | null } | null", element: "{ id: number; name: string; email: string | null }", cardinality: "maybeOne", diagnostics: [], ms: 0 });
+    assert.deepEqual({ ...user.body, ms: 0 }, { sql: "select id, name, email from users where id = :id", params: '{ id: Id<number, "main.users.id"> }', returns: '{ id: Id<number, "main.users.id">; name: string; email: string | null } | null', element: '{ id: Id<number, "main.users.id">; name: string; email: string | null }', cardinality: "maybeOne", diagnostics: [], ms: 0 });
 
     // An error is placed as an editor counts: by line and column.
     const bad = await get(q("select id,\n  nope\nfrom users"));
@@ -100,7 +100,7 @@ test("reylo play analyzes each statement against the project's database, without
 
     // The same as JSON in a POST, with the types broken over lines past `width`.
     const res = await fetch(`${play.url}api/analyze`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sql: "select id, name, email from users", width: 20 }) });
-    assert.equal(((await res.json()) as any).returns, "{\n  id: number;\n  name: string;\n  email: string | null;\n}[]");
+    assert.equal(((await res.json()) as any).returns, '{\n  id: Id<number, "main.users.id">;\n  name: string;\n  email: string | null;\n}[]');
 
     // The schema card holds the database's own statements.
     const card = await get(`${play.url}api/page`);

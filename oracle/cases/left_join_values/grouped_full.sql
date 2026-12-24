@@ -1,0 +1,1 @@
+select t.id, count(*) as n from teams t full join members m on m.tenant = t.id where t.id = coalesce(m.tenant, 1) group by t.id

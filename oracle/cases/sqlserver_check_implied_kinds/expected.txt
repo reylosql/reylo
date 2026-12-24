@@ -1,0 +1,6 @@
+alias.sql: many () -> { n5: nvarchar(≤10 units, UTF-16, ill-formed) }
+bit.sql: many () -> { n4: nvarchar(≤10 units, UTF-16, ill-formed) }
+char.sql: many () -> { n1: nvarchar(≤10 units, UTF-16, ill-formed) }
+nchar.sql: many () -> { n2: nvarchar(≤10 units, UTF-16, ill-formed) }
+tinyint.sql: many () -> { n3: nvarchar(≤10 units, UTF-16, ill-formed) }
+tinyint_range.sql: many () -> { n3: nvarchar(≤10 units, UTF-16, ill-formed) }

@@ -9,40 +9,13 @@
 //! compares with `<=>` included.
 
 use crate::fresh::Tables;
-use crate::host::{as_str, Host, Lazy};
+use crate::host::{Host, Lazy};
 use crate::lex;
-use crate::mysql::by_table;
 use crate::mysql_keys::Cte;
 use crate::mysql_names::Reads;
+use crate::mysql_tables::{self, Column, Table};
 use syntax::mysql::ast::{self, Expr, FunctionArg, FunctionArgExpr, Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins};
 use std::collections::{HashMap, HashSet};
-
-/// Each column of the named tables of the current schema, whether it may hold NULL, its `extra`,
-/// and a generated column's expression, as `information_schema` prints it ([`refused_by`]), in the
-/// order an INSERT without a column list fills them, which passes over an INVISIBLE column. A
-/// view's column is taken to refuse NULL: what a write through it takes is its table's to say. Last,
-/// whether the table is a view. `?` is one table's name ([`by_table`]).
-const COLUMNS_QUERY: &str = "select c.table_name, c.column_name, if(t.table_type = 'VIEW', 'NO', c.is_nullable), c.extra, c.generation_expression, t.table_type = 'VIEW' from information_schema.columns c \
-    join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name \
-    where c.table_schema = database() and c.table_name = ? order by c.table_name, c.ordinal_position";
-
-/// The enforced CHECKs of the named tables of the current schema, as the server prints each
-/// (MySQL 8.0.16 and later; a server without the views answers an error, and no CHECK refuses
-/// null there).
-const CHECKS_QUERY: &str = "select tc.table_name, cc.check_clause from information_schema.table_constraints tc \
-    join information_schema.check_constraints cc on cc.constraint_schema = tc.constraint_schema and cc.constraint_name = tc.constraint_name \
-    where tc.table_schema = database() and tc.constraint_type = 'CHECK' and tc.enforced = 'YES' and tc.table_name = ?";
-
-/// Each column's type of the named tables of the current schema, for [`typed`]: its
-/// `data_type`, its `column_type` (`tinyint(1)`, `bit(1)`, `bigint unsigned`), its `extra`, its
-/// comment, empty for none (a view's column has its table column's), its character set, NULL
-/// for a column that is no text, the SRID a spatial column's `SRID` attribute fixes, NULL for
-/// none, and whether its table is a view. Each table is named as a column's origin in the prepare names it,
-/// which with `lower_case_table_names` 2 (macOS) is in lower case, while the catalog keeps the case
-/// the table was made with.
-pub(crate) const TYPES_QUERY: &str = "select if(@@lower_case_table_names = 2, lower(c.table_name), c.table_name), c.column_name, c.data_type, c.column_type, c.extra, c.column_comment, c.character_set_name, c.srs_id, t.table_type = 'VIEW' from information_schema.columns c \
-    join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name \
-    where c.table_schema = database() and c.table_name = ? order by c.table_name, c.ordinal_position";
 
 /// The parameter each `?` of the rewritten text is, by where it stands as the parser counts:
 /// lines and characters from 1.
@@ -82,18 +55,15 @@ pub(crate) fn line_columns(rewritten: &lex::Rewritten) -> Vec<(u64, u64)> {
     out
 }
 
-/// Asks for the columns of the tables the statement writes a parameter to or compares one with,
-/// so that the answer comes in the round of the statement's own prepare.
+/// Asks for the tables the analysis reads the catalog of ([`crate::mysql_tables`]) beside the
+/// statement's own prepare: every one a query reads, and those a write's parameters are written to
+/// or compared with.
 pub(crate) fn prefetch(statement: &Statement, names: &Names, host: &Host) {
-    let tables = written(statement, names);
-    if !tables.is_empty() {
-        let _ = by_table(host, COLUMNS_QUERY, &tables);
-        let _ = by_table(host, CHECKS_QUERY, &tables);
-    }
-    let typed = typed_tables(statement, names);
-    if !typed.is_empty() {
-        let _ = by_table(host, TYPES_QUERY, &typed);
-    }
+    let read = match crate::mysql::write(statement) {
+        None => tables(statement).read,
+        Some(_) => [typed_tables(statement, names), written(statement, names)].concat(),
+    };
+    let _ = mysql_tables::of(host, &read);
 }
 
 /// The tables whose columns [`typed`] reads: those a parameter is written to or compared with,
@@ -144,7 +114,7 @@ pub(crate) fn traced_from(statement: &Statement) -> Option<Vec<String>> {
 /// The parameters written whole to a column or compared whole with one, each with that column.
 fn typed_targets(statement: &Statement, names: &Names) -> Vec<(String, String, Target)> {
     let mut targets = filled(statement, names, Fill::Typed);
-    targets.extend(compared(statement, names));
+    targets.extend(compared(statement, names, Compare::Typed));
     targets
 }
 
@@ -156,151 +126,182 @@ pub(crate) struct Typed {
     /// Per parameter, the comment of the columns it is written to or compared with, where they
     /// share one.
     pub comments: HashMap<String, String>,
-    /// Per column of the tables the result columns read ([`traced_from`]), by table as the server
-    /// names it and column in lower case, its comment where it has one.
-    pub columns: HashMap<(String, String), String>,
-    /// Per `ENUM` and `SET` column of those tables, by table as the server names it and column in
-    /// lower case, its type with the labels it declares, which the prepare does not give.
-    pub labelled: HashMap<(String, String), crate::types::Type>,
-    /// Per spatial column of those tables, by table as the server names it and column in lower
-    /// case, its type with the shape and SRID it declares, which the prepare does not give
-    /// ([`crate::mysql_types::spatial`]).
-    pub spatial: HashMap<(String, String), crate::types::Type>,
-    /// The character set each string column of those tables stores its values in, by table as the
-    /// server names it and column in lower case ([`crate::mysql_types::character_set`]).
-    pub charsets: HashMap<(String, String), String>,
-    /// Per parameter written bare and whole to one column, by table as the server names it and
+    /// Per parameter written bare and whole to one column, by table as a prepare names it and
     /// column in lower case, that column: the parameter takes its definition.
     pub written: HashMap<String, (String, String)>,
+    /// Per parameter whose every use is bare, written whole to a column or compared with one for
+    /// equality ([`Compare::Equal`]), the one key all those columns hold, with its family.
+    pub identities: HashMap<String, (String, crate::mysql_ids::Family)>,
+    /// The tables of those columns, and those the result columns read ([`traced_from`]).
+    tables: mysql_tables::Tables,
+}
+
+impl Typed {
+    /// A column of those tables, by its table and its own name as a prepare names a column's origin.
+    pub(crate) fn column(&self, table: &str, column: &str) -> Option<(&Table, &Column)> {
+        let table = self.tables.origin(table)?;
+        Some((table, table.column(&column.to_ascii_lowercase())?))
+    }
+}
+
+/// The type a column's definition gives where a prepare says less of it: a BIGINT's 64 bits, a
+/// TINYINT(1)'s the integer a client reads as a truth value, a BIT's its width in bits, an ENUM's
+/// one of its labels, a SET's its members, each one of its labels, which the prepare types as text,
+/// and a spatial column's shape and SRID, which the prepare describes as any geometry. A view's
+/// column declares no shape: MySQL lists the one an expression declares (`ST_MakeEnvelope` a
+/// polygon), which its values need not have.
+pub(crate) fn declared(table: &Table, column: &Column) -> Option<crate::types::Type> {
+    let written = column.column_type.to_ascii_lowercase();
+    let unsigned = if written.contains("unsigned") { 32 } else { 0 };
+    // An ENUM's and a SET's labels keep their case.
+    let labels = || crate::mysql_types::labels(&column.column_type);
+    match mysql_tables::data_type(&written).as_str() {
+        "bigint" => Some(crate::mysql_types::of(8, unsigned, 0, None)),
+        "tinyint" if written.starts_with("tinyint(1)") => Some(crate::mysql_types::of(1, unsigned, 0, Some(1))),
+        "bit" => Some(crate::mysql_types::bits(written.split_once('(').and_then(|(_, rest)| rest.split(')').next()).and_then(|n| n.trim().parse().ok()))),
+        "enum" => Some(crate::mysql_types::enumeration(labels())),
+        "set" => Some(crate::mysql_types::set_of(labels())),
+        other if !table.is_view() => crate::mysql_types::spatial(other, column.srid),
+        _ => None,
+    }
 }
 
 /// The type of each parameter whose column the statement names directly, where it differs from
 /// what MySQL's prepare says: the server describes every integer context as a BIGINT and a BIT
 /// context as BIT(64), whatever the column, so a parameter written to or compared with a BIGINT
 /// column is `int8`, one with a TINYINT(1) or BIT(1) column, which a row returns as a truth
-/// value, `bool|int4`, and one with a wider BIT column `bytea`. A row's value then goes back in
-/// as a parameter of its type (the round-trip rule). A parameter whose
-/// columns disagree keeps the prepare's type. And the comments of those columns and of the columns
-/// the result columns read, for their doc comments.
+/// value, `bool|int4`, and one with a wider BIT column `bytea` ([`declared`]). A row's value then
+/// goes back in as a parameter of its type (the round-trip rule). A parameter whose
+/// columns disagree keeps the prepare's type. And the comments of those columns, for their doc
+/// comments.
 pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<Typed> {
     let targets = typed_targets(statement, names);
-    let tables = typed_tables(statement, names);
-    if tables.is_empty() {
-        return Some(Typed::default());
-    }
-    let (rows, answers) = match crate::mysql::answered_by_table(host, TYPES_QUERY, &tables)? {
-        Ok((rows, answers)) => (Ok(rows), answers),
-        Err(e) => (Err(e), Default::default()),
+    let tables = mysql_tables::of(host, &typed_tables(statement, names))?;
+    // The column a target names, with its table.
+    let locate = |table: &str, target: &Target| {
+        if let Target::Among(among, column) = target {
+            // Every table's columns, since one not known may be the column's.
+            let among: Vec<&Table> = among.iter().map(|table| tables.get(table)).collect::<Option<_>>()?;
+            let found: Vec<_> = among.into_iter().filter_map(|table| Some((table, table.column(column)?))).collect();
+            let [found] = found.as_slice() else { return None };
+            return Some(*found);
+        }
+        let table = tables.get(table)?;
+        Some((table, named(table, target)?))
     };
-    let mut out = Typed::default();
-    // Per table as the server names it: each column in lower case, its type, whether it is INVISIBLE, and its comment.
-    let mut columns: HashMap<String, Vec<(String, Option<crate::types::Type>, bool, Option<String>)>> = HashMap::new();
-    for row in rows.unwrap_or_default() {
-        let (Some(table), Some(column), Some(data_type), Some(column_type)) = (row.first().and_then(as_str), row.get(1).and_then(as_str), row.get(2).and_then(as_str), row.get(3).and_then(as_str)) else { continue };
-        let invisible = row.get(4).and_then(as_str).is_some_and(|extra| extra.to_ascii_uppercase().contains("INVISIBLE"));
-        // An ENUM's and a SET's labels keep their case.
-        let labels = crate::mysql_types::labels(column_type);
-        let column_type = column_type.to_ascii_lowercase();
-        // The column's own type: a BIGINT's is 64 bits, a TINYINT(1)'s the integer a client reads
-        // as a truth value, a BIT's its width in bits, an ENUM's one of its labels, and a SET's its
-        // members, each one of its labels, which the prepare types as text.
-        let unsigned = if column_type.contains("unsigned") { 32 } else { 0 };
-        let width = column_type.split_once('(').and_then(|(_, rest)| rest.split(')').next()).and_then(|n| n.trim().parse::<u32>().ok());
-        // A spatial column's shape and SRID, which the prepare describes as any geometry. A view's
-        // column is none: MySQL lists the shape an expression declares (`ST_MakeEnvelope` a
-        // polygon), which its values need not have.
-        let srid = row.get(7).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
-        let view = row.get(8).is_some_and(|v| v.as_i64() == Some(1) || v.as_bool() == Some(true) || v.as_str() == Some("1"));
-        let ty = match data_type.to_ascii_lowercase().as_str() {
-            "bigint" => Some(crate::mysql_types::of(8, unsigned, 0, None)),
-            "tinyint" if column_type.starts_with("tinyint(1)") => Some(crate::mysql_types::of(1, unsigned, 0, Some(1))),
-            "bit" => Some(crate::mysql_types::bits(width)),
-            "enum" => Some(crate::mysql_types::enumeration(labels)),
-            "set" => Some(crate::mysql_types::set_of(labels)),
-            other if !view => crate::mysql_types::spatial(other, srid),
-            _ => None,
-        };
-        if matches!(data_type.to_ascii_lowercase().as_str(), "enum" | "set") {
-            if let Some(ty) = &ty {
-                out.labelled.insert((table.to_string(), column.to_ascii_lowercase()), ty.clone());
-            }
-        }
-        if let Some(ty) = ty.as_ref().filter(|ty| matches!(ty.kind, crate::types::Kind::Geometry(_))) {
-            out.spatial.insert((table.to_string(), column.to_ascii_lowercase()), ty.clone());
-        }
-        let comment = row.get(5).and_then(as_str).filter(|c| !c.is_empty()).map(String::from);
-        if let Some(charset) = row.get(6).and_then(as_str).filter(|c| !c.is_empty()) {
-            out.charsets.insert((table.to_string(), column.to_ascii_lowercase()), charset.to_string());
-        }
-        if let Some(comment) = &comment {
-            out.columns.insert((table.to_string(), column.to_ascii_lowercase()), comment.clone());
-        }
-        columns.entry(table.to_string()).or_default().push((column.to_ascii_lowercase(), ty, invisible, comment));
-    }
-    // The server's name for a table the statement names in another case ([`crate::mysql_names::Answers`]).
-    let server_name = |table: &str| answers.name(table).map(String::from);
     let mut found: HashMap<String, Option<crate::types::Type>> = HashMap::new();
     let mut noted: HashMap<String, Option<String>> = HashMap::new();
     for (param, table, target) in targets {
-        let known = columns.get(&table).or_else(|| columns.get(&server_name(&table)?));
-        let column = known.and_then(|known| match &target {
-            Target::Name(name) => known.iter().find(|(c, _, _, _)| c == name),
-            Target::Position(i) => known.iter().filter(|(_, _, invisible, _)| !invisible).nth(*i),
-        });
+        let column = locate(&table, &target);
         // A column nothing narrows, or one the statement names that the table lacks, keeps the prepare's type.
-        let ty = column.and_then(|(_, ty, _, _)| ty.clone());
-        let comment = column.and_then(|(_, _, _, comment)| comment.clone());
+        let ty = column.and_then(|(table, column)| declared(table, column));
+        let comment = column.and_then(|(_, column)| column.comment());
         found.entry(param.clone()).and_modify(|seen| if *seen != ty { *seen = None }).or_insert(ty);
         noted.entry(param).and_modify(|seen| if *seen != comment { *seen = None }).or_insert(comment);
     }
     // The one column each bare parameter is written to, the SELECT that feeds an INSERT included.
     let mut written: HashMap<String, Option<(String, String)>> = HashMap::new();
-    for (param, table, target) in filled(statement, names, Fill::Bare) {
-        let known = columns.get_key_value(&table).or_else(|| columns.get_key_value(&server_name(&table)?));
-        let column = known.and_then(|(name, known)| {
-            let column = match &target {
-                Target::Name(column) => known.iter().find(|(c, _, _, _)| c == column),
-                Target::Position(i) => known.iter().filter(|(_, _, invisible, _)| !invisible).nth(*i),
-            };
-            column.map(|column| (name, column))
-        });
-        // A spatial column's shape and SRID reach a bare parameter the SELECT that feeds an INSERT
-        // writes to it as well, which MySQL types by its column as it does one in VALUES.
-        if let Some((_, (_, Some(ty), _, _))) = column.filter(|(_, (_, ty, _, _))| ty.as_ref().is_some_and(|ty| matches!(ty.kind, crate::types::Kind::Geometry(_)))) {
+    let bare = filled(statement, names, Fill::Bare);
+    for (param, table, target) in &bare {
+        let column = locate(table, target).map(|(table, column)| (table, column, declared(table, column)));
+        // A spatial column's shape and SRID, and an integer's width, reach a bare parameter the SELECT
+        // that feeds an INSERT writes to it as well, which MySQL types by its column as it does one in
+        // VALUES.
+        if let Some((_, _, Some(ty))) = column.as_ref().filter(|(_, _, ty)| ty.as_ref().is_some_and(|ty| matches!(ty.kind, crate::types::Kind::Geometry(_) | crate::types::Kind::Integer(_)))) {
             let ty = Some(ty.clone());
             found.entry(param.clone()).and_modify(|seen| if *seen != ty { *seen = None }).or_insert(ty);
         }
         // A column the rule above narrows keeps that rule, whatever else the parameter is compared with.
-        let place = column.filter(|(_, (_, ty, _, _))| ty.is_none()).map(|(name, (column, _, _, _))| (name.clone(), column.clone()));
-        written.entry(param).and_modify(|seen| if *seen != place { *seen = None }).or_insert(place);
+        let place = column.filter(|(_, _, ty)| ty.is_none()).map(|(table, column, _)| (table.origin.clone(), column.name.clone()));
+        written.entry(param.clone()).and_modify(|seen| if *seen != place { *seen = None }).or_insert(place);
     }
-    out.written = written.into_iter().filter_map(|(param, place)| place.map(|place| (param, place))).collect();
-    out.types = found.into_iter().filter_map(|(param, ty)| ty.map(|ty| (param, ty))).collect();
-    out.comments = noted.into_iter().filter_map(|(param, comment)| comment.map(|comment| (param, comment))).collect();
-    Some(out)
+    // A parameter takes a key where every place it stands is a bare use of a column that holds
+    // it: written whole, or compared for equality. Any other use, one of a column of no key, or
+    // one of another key's, and it is a plain value.
+    let mut uses: HashMap<&str, Vec<Option<(String, crate::mysql_ids::Family)>>> = HashMap::new();
+    let compared = compared(statement, names, Compare::Equal);
+    let held = |table: &str, target: &Target| locate(table, target).and_then(|(table, column)| crate::mysql_ids::key(table, column));
+    for (param, table, target) in bare.iter().chain(&compared) {
+        // One entry for each place the parameter stands, whose key is every arm's of a set operation.
+        let key = match target {
+            Target::Each(arms) => {
+                let mut keys = arms.iter().map(|(table, target)| held(table, target));
+                keys.next().flatten().filter(|first| keys.all(|key| key.as_ref() == Some(first)))
+            }
+            _ => held(table, target),
+        };
+        uses.entry(param).or_default().push(key);
+    }
+    let mut places: HashMap<&str, usize> = HashMap::new();
+    for name in names.values() {
+        *places.entry(name).or_default() += 1;
+    }
+    let identities: HashMap<String, (String, crate::mysql_ids::Family)> = uses
+        .into_iter()
+        .filter_map(|(param, keys)| {
+            let first = keys.first()?.as_ref()?;
+            (places.get(param) == Some(&keys.len()) && keys.iter().all(|key| key.as_ref() == Some(first))).then(|| (param.to_string(), first.clone()))
+        })
+        .collect();
+    fn known<T>(of: HashMap<String, Option<T>>) -> HashMap<String, T> {
+        of.into_iter().filter_map(|(param, said)| Some((param, said?))).collect()
+    }
+    Some(Typed { types: known(found), comments: known(noted), written: known(written), identities, tables })
+}
+
+/// The column of `table` a target names, by its name or by its place in an INSERT with no column
+/// list, which passes over an INVISIBLE column.
+fn named<'t>(table: &'t Table, target: &Target) -> Option<&'t Column> {
+    match target {
+        Target::Name(name) => table.column(name),
+        Target::Position(i) => table.columns.iter().filter(|column| !column.invisible()).nth(*i),
+        Target::Among(..) | Target::Each(_) => None,
+    }
+}
+
+/// Which comparisons [`compared`] lists.
+#[derive(Clone, Copy, PartialEq)]
+enum Compare {
+    /// Each one of a parameter, bare or under the casts: those that take the column's type.
+    Typed,
+    /// Whether a bare parameter alone is equal or not, by `=`, `<=>`, `<>` or an IN list, under
+    /// NOT or none: those that take the key the column holds ([`crate::mysql_ids`]).
+    Equal,
 }
 
 /// Every parameter compared whole with a column of the table the statement reads, in its WHERE
 /// or its HAVING (`col = :p`, `<>`, `<`, `<=`, `>`, `>=`, `<=>`, `col in (:a, :b)`, `col between
-/// :a and :b`): (parameter, table as the statement names it, column). A bare column is the one
-/// table's where the statement reads one; a qualified one is the table its name or alias names.
-fn compared(statement: &Statement, names: &Names) -> Vec<(String, String, Target)> {
+/// :a and :b`), as `mode` picks them: (parameter, table as the statement names it, column). A bare
+/// column is the one table's where the statement reads one; a qualified one is the table its name
+/// or alias names.
+fn compared(statement: &Statement, names: &Names, mode: Compare) -> Vec<(String, String, Target)> {
     let mut out = Vec::new();
     match statement {
-        Statement::Query(q) => compared_query(q, &[], false, names, &mut out),
-        _ => compared_write(statement, &[], names, &mut out),
+        Statement::Query(q) => compared_query(q, &[], false, names, mode, &mut out),
+        _ => compared_write(statement, &[], names, mode, &mut out),
+    }
+    // A bare name over a join takes the columns of every table in it, which only a SELECT whose
+    // columns are traced to its tables reads whatever its parameters ([`typed_tables`]).
+    if traced_from(statement).is_none() {
+        out.retain(|(_, _, target)| !matches!(target, Target::Among(..)));
     }
     out
 }
 
+/// In DELETE FROM aliases USING tables the aliases name the deletion targets, not the sources.
+fn delete_sources(delete: &ast::Delete) -> &[TableWithJoins] {
+    let (ast::FromTable::WithFromKeyword(from) | ast::FromTable::WithoutKeyword(from)) = &delete.from;
+    delete.using.as_deref().unwrap_or(from)
+}
+
 /// The comparisons of an UPDATE's or a DELETE's WHERE, which sees `ctes`, the WITH queries a WITH
 /// clause before it names: those are never tables.
-fn compared_write<'a>(statement: &'a Statement, ctes: &[Cte<'a>], names: &Names, out: &mut Vec<(String, String, Target)>) {
+fn compared_write<'a>(statement: &'a Statement, ctes: &[Cte<'a>], names: &Names, mode: Compare, out: &mut Vec<(String, String, Target)>) {
     match statement {
-        Statement::Update(update) => compared_select(&[&update.table], update.selection.iter().collect(), None, ctes, false, names, out),
+        Statement::Update(update) => compared_select(&[&update.table], update.selection.iter().collect(), None, ctes, false, names, mode, out),
         Statement::Delete(delete) => {
-            let (ast::FromTable::WithFromKeyword(from) | ast::FromTable::WithoutKeyword(from)) = &delete.from;
-            compared_select(&from.iter().collect::<Vec<_>>(), delete.selection.iter().collect(), None, ctes, false, names, out);
+            let from = delete_sources(delete);
+            compared_select(&from.iter().collect::<Vec<_>>(), delete.selection.iter().collect(), None, ctes, false, names, mode, out);
         }
         _ => {}
     }
@@ -309,17 +310,17 @@ fn compared_write<'a>(statement: &'a Statement, ctes: &[Cte<'a>], names: &Names,
 /// The comparisons of a query: its body's, and those inside each of its WITH queries, each read
 /// with the WITH queries it sees ([`crate::mysql_keys::ctes_of`]). `enclosed` where it sees the
 /// FROM items of an enclosing query, as a LATERAL derived table does.
-fn compared_query<'a>(q: &'a Query, outer: &[Cte<'a>], enclosed: bool, names: &Names, out: &mut Vec<(String, String, Target)>) {
+fn compared_query<'a>(q: &'a Query, outer: &[Cte<'a>], enclosed: bool, names: &Names, mode: Compare, out: &mut Vec<(String, String, Target)>) {
     let ctes = crate::mysql_keys::ctes_of(q, outer);
     for (_, body, sees, _) in ctes.iter().skip(outer.len()) {
         if let Some(body) = body {
-            compared_query(body, &ctes[..*sees], enclosed, names, out);
+            compared_query(body, &ctes[..*sees], enclosed, names, mode, out);
         }
     }
-    compared_body(&q.body, &ctes, enclosed, names, out);
+    compared_body(&q.body, &ctes, enclosed, names, mode, out);
 }
 
-fn compared_body<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, names: &Names, out: &mut Vec<(String, String, Target)>) {
+fn compared_body<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, names: &Names, mode: Compare, out: &mut Vec<(String, String, Target)>) {
     match body {
         SetExpr::Select(s) => {
             // In a HAVING the server reads a bare name as the select list's alias before the FROM's
@@ -340,15 +341,15 @@ fn compared_body<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, names:
                 })
                 .collect();
             let having = s.having.as_ref().map(|having| (having, aliases));
-            compared_select(&s.from.iter().collect::<Vec<_>>(), s.selection.iter().collect(), having, ctes, enclosed, names, out)
+            compared_select(&s.from.iter().collect::<Vec<_>>(), s.selection.iter().collect(), having, ctes, enclosed, names, mode, out)
         }
         SetExpr::SetOperation { left, right, .. } => {
-            compared_body(left, ctes, enclosed, names, out);
-            compared_body(right, ctes, enclosed, names, out);
+            compared_body(left, ctes, enclosed, names, mode, out);
+            compared_body(right, ctes, enclosed, names, mode, out);
         }
-        SetExpr::Query(q) => compared_query(q, ctes, enclosed, names, out),
+        SetExpr::Query(q) => compared_query(q, ctes, enclosed, names, mode, out),
         // The UPDATE or DELETE a WITH clause leads ([`crate::mysql::write`]).
-        SetExpr::Update(write) | SetExpr::Delete(write) => compared_write(write, ctes, names, out),
+        SetExpr::Update(write) | SetExpr::Delete(write) => compared_write(write, ctes, names, mode, out),
         _ => {}
     }
 }
@@ -359,7 +360,8 @@ fn compared_body<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, names:
 /// ([`crate::mysql_keys::output_origins`]): one, or one per side of a set operation, whose types
 /// [`typed`] keeps only where they agree. Beside the HAVING, the select list's aliases, which a
 /// bare name there reads first.
-fn compared_select<'a>(from: &[&'a TableWithJoins], filters: Vec<&'a Expr>, having: Option<(&'a Expr, Vec<String>)>, ctes: &[Cte<'a>], enclosed: bool, names: &Names, out: &mut Vec<(String, String, Target)>) {
+#[allow(clippy::too_many_arguments)]
+fn compared_select<'a>(from: &[&'a TableWithJoins], filters: Vec<&'a Expr>, having: Option<(&'a Expr, Vec<String>)>, ctes: &[Cte<'a>], enclosed: bool, names: &Names, mode: Compare, out: &mut Vec<(String, String, Target)>) {
     // The tables by the name the statement reads each by; `plain` where every item is a table.
     let mut tables: Vec<(String, String)> = Vec::new();
     let mut derived: Vec<(String, &Query, &[Cte], Vec<String>)> = Vec::new();
@@ -414,7 +416,7 @@ fn compared_select<'a>(from: &[&'a TableWithJoins], filters: Vec<&'a Expr>, havi
                 }
                 TableFactor::Derived { lateral, subquery, alias, .. } => {
                     plain = false;
-                    compared_query(subquery, ctes, enclosed || *lateral, names, out);
+                    compared_query(subquery, ctes, enclosed || *lateral, names, mode, out);
                     match (lateral, alias) {
                         (false, Some(a)) => derived.push((a.name.value.clone(), subquery.as_ref(), ctes, listed(alias))),
                         (_, a) => others.extend(a.as_ref().map(|a| a.name.value.clone())),
@@ -428,52 +430,73 @@ fn compared_select<'a>(from: &[&'a TableWithJoins], filters: Vec<&'a Expr>, havi
             }
         }
     }
-    let column = |e: &Expr| -> Vec<(String, String)> {
+    // A bare name over several tables is the column of the one that has it, unless a USING or a
+    // NATURAL join merges it, or an ON that sees fewer of them leaves it to an enclosing query.
+    let (mut using, mut natural) = (Vec::new(), false);
+    from.iter().for_each(|item| crate::mysql_nulls::merged(item, &mut using, &mut natural));
+    let among = plain && tables.len() > 1 && !enclosed && !natural;
+    let origins = |e: &Expr| -> Vec<(String, String)> {
         match e {
             Expr::Identifier(i) if plain && tables.len() == 1 => vec![(tables[0].1.clone(), i.value.to_ascii_lowercase())],
-            Expr::Identifier(i) if items == 1 && derived.len() == 1 => crate::mysql_keys::output_origins(derived[0].1, derived[0].2, enclosed, &derived[0].3, &i.value.to_ascii_lowercase()),
-            Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+            Expr::Identifier(i) if items == 1 && derived.len() == 1 => crate::mysql_keys::output_origins(derived[0].1, derived[0].2, enclosed, &derived[0].3, &i.value.to_ascii_lowercase(), mode == Compare::Equal),
+            Expr::CompoundIdentifier(parts) if parts.len() == 2 && items == tables.len() + derived.len() + others.len() => {
                 let name = parts[1].value.to_ascii_lowercase();
                 let items: Vec<&str> = tables.iter().map(|(b, _)| b.as_str()).chain(derived.iter().map(|(b, _, _, _)| b.as_str())).chain(others.iter().map(String::as_str)).collect();
                 match crate::mysql_names::item(items.iter().copied(), &parts[0].value) {
                     // Spelled otherwise than the item, it may be an enclosing item spelled so.
                     Some(i) if enclosed && items[i] != parts[0].value => Vec::new(),
                     Some(i) if i < tables.len() => vec![(tables[i].1.clone(), name)],
-                    Some(i) => derived.get(i - tables.len()).map(|(_, q, sees, columns)| crate::mysql_keys::output_origins(q, sees, enclosed, columns, &name)).unwrap_or_default(),
+                    Some(i) => derived.get(i - tables.len()).map(|(_, q, sees, columns)| crate::mysql_keys::output_origins(q, sees, enclosed, columns, &name, mode == Compare::Equal)).unwrap_or_default(),
                     None => Vec::new(),
                 }
             }
             _ => Vec::new(),
         }
     };
-    fn walk(e: &Expr, names: &Names, column: &dyn Fn(&Expr) -> Vec<(String, String)>, out: &mut Vec<(String, String, Target)>) {
+    let column = |e: &Expr| -> Vec<(String, Target)> {
+        match e {
+            Expr::Identifier(i) if !crate::mysql::names_column(i) => Vec::new(),
+            Expr::Identifier(i) if among && !using.iter().any(|name| name.eq_ignore_ascii_case(&i.value)) => vec![(String::new(), Target::Among(tables.iter().map(|(_, table)| table.clone()).collect(), i.value.to_ascii_lowercase()))],
+            _ => origins(e).into_iter().map(|(table, name)| (table, Target::Name(name))).collect(),
+        }
+    };
+    fn walk(e: &Expr, names: &Names, column: &dyn Fn(&Expr) -> Vec<(String, Target)>, mode: Compare, out: &mut Vec<(String, String, Target)>) {
         use ast::BinaryOperator::*;
+        let typed = mode == Compare::Typed;
         let pair = |col: &Expr, p: &Expr, out: &mut Vec<(String, String, Target)>| {
-            if let Some(param) = direct(p, names) {
-                for (table, name) in column(col) {
-                    out.push((param.clone(), table, Target::Name(name)));
+            if let Some(param) = if typed { direct(p, names) } else { bare(p, names) } {
+                let targets = column(col);
+                if !typed && targets.len() > 1 {
+                    out.push((param, String::new(), Target::Each(targets)));
+                } else {
+                    out.extend(targets.into_iter().map(|(table, target)| (param.clone(), table, target)));
                 }
             }
         };
         match e {
-            Expr::BinaryOp { left, op: Eq | NotEq | Lt | LtEq | Gt | GtEq | Spaceship, right } => {
+            Expr::BinaryOp { left, op: Eq | Spaceship | NotEq, right } => {
+                pair(left, right, out);
+                pair(right, left, out);
+            }
+            Expr::BinaryOp { left, op: Lt | LtEq | Gt | GtEq, right } if typed => {
                 pair(left, right, out);
                 pair(right, left, out);
             }
             Expr::BinaryOp { left, op: And | Or | Xor, right } => {
-                walk(left, names, column, out);
-                walk(right, names, column, out);
+                walk(left, names, column, mode, out);
+                walk(right, names, column, mode, out);
             }
             Expr::InList { expr, list, .. } => {
                 for item in list {
                     pair(expr, item, out);
                 }
             }
-            Expr::Between { expr, low, high, .. } => {
+            Expr::Between { expr, low, high, .. } if typed => {
                 pair(expr, low, out);
                 pair(expr, high, out);
             }
-            Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => walk(inner, names, column, out),
+            Expr::Nested(inner) => walk(inner, names, column, mode, out),
+            Expr::UnaryOp { op, expr: inner } if typed || *op == ast::UnaryOperator::Not => walk(inner, names, column, mode, out),
             _ => {}
         }
     }
@@ -489,14 +512,14 @@ fn compared_select<'a>(from: &[&'a TableWithJoins], filters: Vec<&'a Expr>, havi
         _ => None,
     });
     for filter in filters.into_iter().chain(ons) {
-        walk(filter, names, &column, out);
+        walk(filter, names, &column, mode, out);
     }
     if let Some((having, aliases)) = having {
         let unaliased = |e: &Expr| match e {
             Expr::Identifier(i) if aliases.iter().any(|a| a.eq_ignore_ascii_case(&i.value)) => Vec::new(),
             _ => column(e),
         };
-        walk(having, names, &unaliased, out);
+        walk(having, names, &unaliased, mode, out);
     }
 }
 
@@ -517,51 +540,14 @@ pub(crate) fn nullable(statement: &Statement, names: &Names, host: &Host, marked
     if bare.is_empty() && marked_writes.is_empty() {
         return Some(out);
     }
-    // Every table a parameter is written to whole, as `prefetch` asked.
-    let tables = written(statement, names);
-    let (rows, checks) = (crate::mysql::answered_by_table(host, COLUMNS_QUERY, &tables), by_table(host, CHECKS_QUERY, &tables));
-    let (rows, checks) = (rows?, checks?);
-    let (rows, answers) = match rows {
-        Ok((rows, answers)) => (Ok(rows), answers),
-        Err(e) => (Err(e), Default::default()),
-    };
-    // Per table as the server names it, the CHECKs.
-    let mut checked: HashMap<String, Vec<String>> = HashMap::new();
-    for row in checks.unwrap_or_default() {
-        if let (Some(table), Some(clause)) = (row.first().and_then(as_str), row.get(1).and_then(as_str)) {
-            checked.entry(table.to_string()).or_default().push(clause.to_string());
-        }
-    }
-    let rows = rows.unwrap_or_default();
-    let generated = refused_by(&rows, &checked);
-    // Per table as the server names it: each column in lower case, whether it may hold NULL, and
-    // whether it is INVISIBLE.
-    let mut columns: HashMap<String, Vec<(String, bool, bool)>> = HashMap::new();
-    // A view's column may refuse null, by its table or a trigger behind it, but need not: a
-    // parameter cast to `nullable(…)` is the caller's word that it may be null there.
-    let mut views: HashSet<String> = HashSet::new();
-    for row in rows {
-        let (Some(table), Some(column), Some(nullable)) = (row.first().and_then(as_str), row.get(1).and_then(as_str), row.get(2).and_then(as_str)) else { continue };
-        if row.get(5).is_some_and(|v| v.as_i64() == Some(1) || v.as_bool() == Some(true) || v.as_str() == Some("1")) {
-            views.insert(table.to_string());
-        }
-        let invisible = row.get(3).and_then(as_str).is_some_and(|extra| extra.to_ascii_uppercase().contains("INVISIBLE"));
-        let column = column.to_ascii_lowercase();
-        let refused = checked.get(table).is_some_and(|clauses| clauses.iter().any(|clause| refuses_null(clause, &column))) || generated.get(table).is_some_and(|refused| refused.contains(&column));
-        columns.entry(table.to_string()).or_default().push((column, nullable.eq_ignore_ascii_case("YES") && !refused, invisible));
-    }
-    // The column a target names, and whether it may hold NULL.
+    let tables = mysql_tables::of(host, &written(statement, names))?;
+    let refused: HashMap<&str, HashSet<String>> = tables.iter().map(|table| (table.name.as_str(), refused_by(table))).collect();
+    // The column a target names, and whether it may hold NULL. A view's is taken to refuse it: what a
+    // write through it takes is its table's to say.
     let column_of = |table: &String, target: &Target| {
-        // The server's name for the table ([`crate::mysql_names::Answers`]).
-        let known = match columns.get(table) {
-            Some(known) => known,
-            None => columns.get(answers.name(table)?)?,
-        };
-        let (column, nullable, _) = match target {
-            Target::Name(name) => known.iter().find(|(c, _, _)| c == name),
-            Target::Position(i) => known.iter().filter(|(_, _, invisible)| !invisible).nth(*i),
-        }?;
-        Some((column.clone(), *nullable))
+        let table = tables.get(table)?;
+        let column = named(table, target)?;
+        Some((column.name.clone(), column.nullable && !table.is_view() && !refused[table.name.as_str()].contains(&column.name)))
     };
     let mut fills: HashMap<String, bool> = HashMap::new();
     for (param, table, target) in bare {
@@ -571,7 +557,9 @@ pub(crate) fn nullable(statement: &Statement, names: &Names, host: &Host, marked
     }
     out.params.extend(fills.into_iter().filter(|(_, nullable)| *nullable).map(|(param, _)| param));
     for (param, table, target) in marked_writes {
-        if views.contains(table) || answers.name(table).is_some_and(|name| views.contains(name)) {
+        // A view's column may refuse null, by its table or a trigger behind it, but need not: the cast
+        // is the caller's word that it may be null there.
+        if tables.get(table).is_some_and(Table::is_view) {
             continue;
         }
         if let Some((column, false)) = column_of(table, target) {
@@ -581,62 +569,57 @@ pub(crate) fn nullable(statement: &Statement, names: &Names, host: &Host, marked
     Some(out)
 }
 
-/// Per table, the columns (in lower case) a NULL in which a generated column refuses, by its NOT
-/// NULL (error 1048, naming the generated column) or by a CHECK of the table that tests it IS NOT
-/// NULL (`checked`, per table, [`refuses_null`]), from [`COLUMNS_QUERY`]'s rows: those its
-/// expression is NULL for wherever they are NULL ([`crate::mysql_nulls::nulls_with`]), through the
-/// generated columns it reads in turn. A column an expression reads otherwise, as through
-/// `coalesce`, may be NULL, and so may any column of an expression the parser does not read.
-fn refused_by(rows: &[Vec<serde_json::Value>], checked: &HashMap<String, Vec<String>>) -> HashMap<String, HashSet<String>> {
-    // Per table, each generated column's strict columns, and the generated columns that refuse NULL.
-    let mut strict: HashMap<&str, HashMap<String, Vec<String>>> = HashMap::new();
-    let mut refusing: HashMap<&str, Vec<String>> = HashMap::new();
-    for row in rows {
-        let (Some(table), Some(column), Some(nullable), Some(extra), Some(expression)) = (row.first().and_then(as_str), row.get(1).and_then(as_str), row.get(2).and_then(as_str), row.get(3).and_then(as_str), row.get(4).and_then(as_str)) else { continue };
-        let extra = extra.to_ascii_uppercase();
-        if !extra.contains("GENERATED") || extra.contains("DEFAULT_GENERATED") {
-            continue;
+/// The columns (in lower case) of a table a CHECK of it refuses NULL in ([`refuses_null`]),
+/// and those a NULL in which a generated column refuses, by its NOT NULL (error 1048, naming the
+/// generated column) or by such a CHECK: those its expression is NULL for wherever they are NULL
+/// ([`crate::mysql_nulls::nulls_with`]), through the generated columns it reads in turn. A column an
+/// expression reads otherwise, as through `coalesce`, may be NULL, and so may any column of an
+/// expression the parser does not read.
+fn refused_by(table: &Table) -> HashSet<String> {
+    let mut refused: HashSet<String> = table.checks.iter().flat_map(|clause| refuses_null(clause)).collect();
+    // Each generated column's strict columns.
+    let strict = |column: &Column| -> Vec<String> {
+        let read = crate::mysql::check_clause(&column.generated).and_then(|text| crate::mysql::parse_expr(&text));
+        read.map(|e| crate::mysql_nulls::nulls_with(&e).into_iter().filter_map(|parts| parts.last().cloned()).collect()).unwrap_or_default()
+    };
+    let generated: HashMap<&str, Vec<String>> = table.columns.iter().filter(|column| column.is_generated()).map(|column| (column.name.as_str(), strict(column))).collect();
+    let refusing = table.columns.iter().filter(|column| !column.nullable || refused.contains(&column.name));
+    let mut next: Vec<&String> = refusing.filter_map(|column| generated.get(column.name.as_str())).flatten().collect();
+    while let Some(column) = next.pop() {
+        if refused.insert(column.clone()) {
+            next.extend(generated.get(column.as_str()).into_iter().flatten());
         }
-        let read = crate::mysql::check_clause(expression).and_then(|text| crate::mysql::parse_expr(&text));
-        let reads = read.map(|e| crate::mysql_nulls::nulls_with(&e).into_iter().filter_map(|parts| parts.last().cloned()).collect()).unwrap_or_default();
-        let column = column.to_ascii_lowercase();
-        if nullable.eq_ignore_ascii_case("NO") || checked.get(table).is_some_and(|clauses| clauses.iter().any(|clause| refuses_null(clause, &column))) {
-            refusing.entry(table).or_default().push(column.clone());
-        }
-        strict.entry(table).or_default().insert(column, reads);
     }
-    let mut out: HashMap<String, HashSet<String>> = HashMap::new();
-    for (table, generated) in refusing {
-        let reads = &strict[table];
-        let mut refused: HashSet<String> = HashSet::new();
-        let mut next: Vec<String> = generated.iter().flat_map(|g| reads[g].iter().cloned()).collect();
-        while let Some(column) = next.pop() {
-            if refused.insert(column.clone()) {
-                next.extend(reads.get(&column).into_iter().flatten().cloned());
-            }
-        }
-        out.insert(table.to_string(), refused);
-    }
-    out
+    refused
 }
 
-/// Whether a CHECK, as the server prints it (`(`email` is not null)`), refuses null in `column`
-/// (lower case): one of its conjuncts tests the column IS NOT NULL, which a null makes false where
-/// any other test of it would be unknown, and so pass.
-fn refuses_null(clause: &str, column: &str) -> bool {
-    fn conjunct(e: &Expr, column: &str) -> bool {
+/// The columns (in lower case) a CHECK, as the server prints it (`(`email` is not null)`), refuses
+/// null in: those one of its conjuncts tests IS NOT NULL, which a null makes false where any other
+/// test of it would be unknown, and so pass.
+fn refuses_null(clause: &str) -> Vec<String> {
+    fn column(e: &Expr) -> Option<String> {
         match e {
-            Expr::Nested(inner) => conjunct(inner, column),
-            Expr::BinaryOp { left, op: ast::BinaryOperator::And, right } => conjunct(left, column) || conjunct(right, column),
-            Expr::IsNotNull(inner) => match inner.as_ref() {
-                Expr::Identifier(i) => i.value.eq_ignore_ascii_case(column),
-                Expr::Nested(n) => matches!(n.as_ref(), Expr::Identifier(i) if i.value.eq_ignore_ascii_case(column)),
-                _ => false,
-            },
-            _ => false,
+            Expr::Identifier(i) => Some(i.value.to_ascii_lowercase()),
+            Expr::Nested(inner) => column(inner),
+            _ => None,
         }
     }
-    crate::mysql::parse_expr(clause).is_some_and(|e| conjunct(&e, column))
+    fn conjuncts(e: &Expr, out: &mut Vec<String>) {
+        match e {
+            Expr::Nested(inner) => conjuncts(inner, out),
+            Expr::BinaryOp { left, op: ast::BinaryOperator::And, right } => {
+                conjuncts(left, out);
+                conjuncts(right, out);
+            }
+            Expr::IsNotNull(inner) => out.extend(column(inner)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(e) = crate::mysql::parse_expr(clause) {
+        conjuncts(&e, &mut out);
+    }
+    out
 }
 
 /// The tables of the current schema the statement reads and writes, as it names them, for the
@@ -666,10 +649,10 @@ pub(crate) fn tables(statement: &Statement) -> Tables {
             every_table(std::iter::once(&update.table).chain(from)).unwrap_or_default()
         }
         Some(Statement::Delete(delete)) => {
-            let (ast::FromTable::WithFromKeyword(from) | ast::FromTable::WithoutKeyword(from)) = &delete.from;
-            match from.as_slice() {
+            let from = delete_sources(delete);
+            match from {
                 [only] if delete.tables.is_empty() && only.joins.is_empty() && delete.using.is_none() => target(&only.relation).into_iter().collect(),
-                _ => every_table(from.iter().chain(delete.using.iter().flatten())).unwrap_or_default(),
+                _ => every_table(from.iter()).unwrap_or_default(),
             }
         }
         _ => Vec::new(),
@@ -711,6 +694,10 @@ fn every_table<'a>(from: impl Iterator<Item = &'a ast::TableWithJoins>) -> Optio
 enum Target {
     Name(String),
     Position(usize),
+    /// A bare name in a filter over several tables: the column of the one of them that has it.
+    Among(Vec<String>, String),
+    /// A set operation's column, for one comparison: each arm's, by its table.
+    Each(Vec<(String, Target)>),
 }
 
 /// The parameters `statement` writes whole and bare to a column: a VALUES item, a SET's value, a
@@ -729,7 +716,8 @@ fn written(statement: &Statement, names: &Names) -> Vec<String> {
 }
 
 fn written_tables(filled: &[(String, String, Target)]) -> Vec<String> {
-    let mut tables: Vec<String> = filled.iter().map(|(_, table, _)| table.clone()).collect();
+    // A name among several names no one table, and theirs are read already ([`compared`]).
+    let mut tables: Vec<String> = filled.iter().filter(|(_, _, target)| !matches!(target, Target::Among(..))).map(|(_, table, _)| table.clone()).collect();
     tables.sort();
     tables.dedup();
     tables
@@ -856,29 +844,27 @@ fn filled(statement: &Statement, names: &Names, fill: Fill) -> Vec<(String, Stri
             }
         }
         Statement::Update(update) => {
-            // The tables the statement names, by the name it uses for each.
-            let mut tables: Vec<(String, String)> = Vec::new();
-            let mut plain = update.from.is_none() && update.table.joins.is_empty();
+            // Resolve a qualifier against all sources. An alias of a table outside the
+            // current database can differ from a local alias in case alone.
+            let mut tables: Vec<(&str, Option<String>)> = Vec::new();
+            let plain = update.from.is_none() && update.table.joins.is_empty();
             for factor in std::iter::once(&update.table.relation).chain(update.table.joins.iter().map(|j| &j.relation)) {
-                match factor {
-                    TableFactor::Table { name, alias, .. } => match table_name(name) {
-                        Some(table) => {
-                            let by = alias.as_ref().map(|a| a.name.value.clone()).unwrap_or_else(|| table.clone());
-                            tables.push((by, table));
-                        }
-                        None => plain = false,
-                    },
-                    _ => plain = false,
-                }
+                let (by, table) = match factor {
+                    TableFactor::Table { name, alias, .. } => (alias.as_ref().map(|a| &a.name).or_else(|| name.0.last()?.as_ident()), table_name(name)),
+                    TableFactor::Derived { alias, .. } | TableFactor::JsonTable { alias, .. } => (alias.as_ref().map(|a| &a.name), None),
+                    _ => return out,
+                };
+                let Some(by) = by else { return out };
+                tables.push((&by.value, table));
             }
             for a in &update.assignments {
                 let (Some(param), Some((parts, name))) = (direct(&a.value, names), column(&a.target)) else { continue };
                 let table = match (&a.target, parts) {
                     // A bare column is the one table's, where there is one.
-                    (_, 1) if plain => tables.first().map(|(_, t)| t.clone()),
+                    (_, 1) if plain => tables.first().and_then(|(_, t)| t.clone()),
                     (ast::AssignmentTarget::ColumnName(n), 2) => {
                         let by = n.0.first().and_then(|p| p.as_ident());
-                        by.and_then(|by| crate::mysql_names::item(tables.iter().map(|(b, _)| b.as_str()), &by.value)).map(|i| tables[i].1.clone())
+                        by.and_then(|by| crate::mysql_names::item(tables.iter().map(|(b, _)| *b), &by.value)).and_then(|i| tables[i].1.clone())
                     }
                     _ => None,
                 };
@@ -977,10 +963,7 @@ impl Walk {
                 }
             }
             Statement::Delete(delete) => {
-                let (ast::FromTable::WithFromKeyword(from) | ast::FromTable::WithoutKeyword(from)) = &delete.from;
-                let mut from = from.clone();
-                from.extend(delete.using.iter().flatten().cloned());
-                self.level(&from, env);
+                self.level(delete_sources(delete), env);
                 for e in delete.selection.iter().chain(delete.order_by.iter().map(|o| &o.expr)).chain(delete.limit.iter()) {
                     self.expr(e, env);
                 }
@@ -1261,6 +1244,8 @@ pub(crate) fn arg_expr(a: &FunctionArg) -> Option<&Expr> {
 mod tests {
 
     use crate::api::{Answer, Need};
+    use crate::mysql_tables::fixture::{answer as catalog, table, Document};
+    use crate::mysql_tables::TABLE_QUERY;
 
     #[test]
     fn a_recursive_with_querys_own_name_is_no_table() {
@@ -1288,20 +1273,21 @@ mod tests {
 
     /// The analysis of `sql` over a scripted catalog, and whether it asked for the columns.
     fn analyzed(sql: &str) -> (crate::api::Analysis, bool) {
-        let columns = json!({ "rows": [
-            ["accounts", "id", "NO", ""], ["accounts", "email", "YES", ""], ["accounts", "nick", "YES", ""], ["accounts", "note", "YES", ""],
-            ["posts", "id", "NO", "auto_increment"], ["posts", "user_id", "NO", ""], ["posts", "title", "NO", ""], ["posts", "tag", "YES", ""],
-            ["users", "id", "NO", "auto_increment"], ["users", "name", "NO", ""], ["users", "secret", "NO", "INVISIBLE"], ["users", "email", "YES", ""], ["users", "bio", "YES", ""],
-            // As 8.4.11 prints them, a string's quotes behind one more backslash.
-            ["measures", "id", "NO", "", ""], ["measures", "nu", "YES", "", ""], ["measures", "g", "NO", "STORED GENERATED", "(`nu` + 1)"],
-            ["measures", "nv", "YES", "", ""], ["measures", "h", "NO", "VIRTUAL GENERATED", "coalesce(`nv`,0)"],
-            ["measures", "ns", "YES", "", ""], ["measures", "j", "NO", "VIRTUAL GENERATED", "concat(_utf8mb4\\'x\\',`ns`)"],
-            ["measures", "nw", "YES", "", ""], ["measures", "g2", "YES", "VIRTUAL GENERATED", "(`nw` - 1)"], ["measures", "k", "NO", "STORED GENERATED", "(`g2` * 2)"],
-            ["measures", "at", "NO", "DEFAULT_GENERATED", "now()"],
-        ] });
-        let checks = json!({ "rows": [
-            ["accounts", "((`email` <> _utf8mb4'') and (`email` is not null))"], ["accounts", "(`nick` is not null)"], ["accounts", "(`note` <> _utf8mb4'')"],
-        ] });
+        let refusing = |table: Document, columns: &[&str]| columns.iter().fold(table, |table, column| table.column(column, json!({ "nullable": false })));
+        let text = "varchar(80)";
+        // Generated columns as 8.4.11 prints them, a string's quotes behind one more backslash.
+        let generated = [("g", "STORED", "(`nu` + 1)"), ("h", "VIRTUAL", "coalesce(`nv`,0)"), ("j", "VIRTUAL", "concat(_utf8mb4\\'x\\',`ns`)"), ("g2", "VIRTUAL", "(`nw` - 1)"), ("k", "STORED", "(`g2` * 2)")];
+        let measures = table("measures", &[("id", "int"), ("nu", "int"), ("g", "int"), ("nv", "int"), ("h", "int"), ("ns", text), ("j", text), ("nw", "int"), ("g2", "int"), ("k", "int"), ("at", "datetime")]);
+        let measures = generated.iter().fold(measures, |table, (column, how, expression)| table.column(column, json!({ "extra": format!("{how} GENERATED"), "generated": expression })));
+        let tables = [
+            refusing(table("accounts", &[("id", "int"), ("email", text), ("nick", text), ("note", text)]), &["id"])
+                .check("((`email` <> _utf8mb4'') and (`email` is not null))")
+                .check("(`nick` is not null)")
+                .check("(`note` <> _utf8mb4'')"),
+            refusing(table("posts", &[("id", "int"), ("user_id", "int"), ("title", text), ("tag", text)]), &["id", "user_id", "title"]),
+            refusing(table("users", &[("id", "int"), ("name", text), ("secret", text), ("email", text), ("bio", text)]), &["id", "name", "secret"]).column("secret", json!({ "extra": "INVISIBLE" })),
+            refusing(measures, &["id", "g", "h", "j", "k", "at"]).column("at", json!({ "extra": "DEFAULT_GENERATED", "generated": "now()" })),
+        ];
         let mut answers: HashMap<String, Answer> = HashMap::new();
         let mut asked = false;
         for _ in 0..8 {
@@ -1315,11 +1301,10 @@ mod tests {
                         let params: Vec<_> = text.matches('?').map(|_| json!({ "type": 253, "flags": 0, "charset": 255 })).collect();
                         (id, json!({ "mysql": { "columns": [], "params": params } }))
                     }
-                    Need::Query { id, sql, .. } if sql == super::COLUMNS_QUERY => {
+                    Need::Query { id, sql, params, .. } if sql == TABLE_QUERY => {
                         asked = true;
-                        (id, columns.clone())
+                        (id, json!({ "rows": catalog(&tables, &params, false) }))
                     }
-                    Need::Query { id, sql, .. } if sql == super::CHECKS_QUERY => (id, checks.clone()),
                     Need::Query { id, .. } => (id, json!({ "rows": [] })),
                 };
                 answers.insert(id, serde_json::from_value(answer).unwrap());
@@ -1330,8 +1315,8 @@ mod tests {
 
     #[test]
     fn a_table_named_in_two_cases_is_one_table_where_the_server_folds_names() {
-        // The server folds names: each case asked answers with the rows of the one table `users`.
-        let rows = [["users", "id", "NO", ""], ["users", "name", "NO", ""], ["users", "bio", "YES", ""]];
+        // The server folds names: each case asked answers with the one table `users`.
+        let users = table("users", &[("id", "int"), ("name", "varchar(80)"), ("bio", "varchar(80)")]).column("id", json!({ "nullable": false })).column("name", json!({ "nullable": false }));
         let sql = "update Users u join users v on u.id = 1 and v.id = 2 set u.name = :name::nullable(text), v.bio = :bio";
         let mut answers: HashMap<String, Answer> = HashMap::new();
         for _ in 0..8 {
@@ -1346,10 +1331,7 @@ mod tests {
                         let params: Vec<_> = text.matches('?').map(|_| json!({ "type": 253, "flags": 0, "charset": 255 })).collect();
                         (id, json!({ "mysql": { "columns": [], "params": params } }))
                     }
-                    Need::Query { id, sql, params, .. } if sql == super::COLUMNS_QUERY => {
-                        let asked = params.first().and_then(|p| p.as_str()).unwrap_or_default().to_string();
-                        (id, json!({ "rows": rows.iter().filter(|r| r[0].eq_ignore_ascii_case(&asked)).collect::<Vec<_>>() }))
-                    }
+                    Need::Query { id, sql, params, .. } if sql == TABLE_QUERY => (id, json!({ "rows": catalog(&[users.clone()], &params, true) })),
                     Need::Query { id, .. } => (id, json!({ "rows": [] })),
                 };
                 answers.insert(id, serde_json::from_value(answer).unwrap());
@@ -1360,11 +1342,10 @@ mod tests {
 
     /// Each parameter's type, the prepare describing every `?` with `code` as MySQL 8.4 does for a context (8 an integer one, 16 a BIT one).
     fn param_types(sql: &str, code: u32) -> Vec<(String, String)> {
-        let types = json!({ "rows": [
-            ["t", "id", "int", "int", ""], ["t", "big", "bigint", "bigint unsigned", ""], ["t", "flag", "tinyint", "tinyint(1)", ""], ["t", "small", "tinyint", "tinyint", ""],
-            ["t", "bit1", "bit", "bit(1)", ""], ["t", "bits", "bit", "bit(8)", ""], ["t", "hidden", "bigint", "bigint", "INVISIBLE"],
-            ["u", "id", "bigint", "bigint", ""], ["u", "big", "int", "int", ""],
-        ] });
+        let tables = [
+            table("t", &[("id", "int"), ("big", "bigint unsigned"), ("flag", "tinyint(1)"), ("small", "tinyint"), ("bit1", "bit(1)"), ("bits", "bit(8)"), ("hidden", "bigint")]).column("hidden", json!({ "extra": "INVISIBLE" })),
+            table("u", &[("id", "bigint"), ("big", "int")]),
+        ];
         let mut answers: HashMap<String, Answer> = HashMap::new();
         for _ in 0..8 {
             let host = Host::new(&answers);
@@ -1378,7 +1359,7 @@ mod tests {
                         let params: Vec<_> = text.matches('?').map(|_| json!({ "type": code, "flags": 0, "charset": 63 })).collect();
                         (id, json!({ "mysql": { "columns": [], "params": params } }))
                     }
-                    Need::Query { id, sql, .. } if sql == super::TYPES_QUERY => (id, types.clone()),
+                    Need::Query { id, sql, params, .. } if sql == TABLE_QUERY => (id, json!({ "rows": catalog(&tables, &params, false) })),
                     // The server's default mode, under which the engine reads `NOT` as the server does.
                     Need::Query { id, sql, .. } if sql == "select @@session.sql_mode" => (id, json!({ "rows": [["ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"]] })),
                     Need::Query { id, .. } => (id, json!({ "rows": [] })),
@@ -1387,6 +1368,118 @@ mod tests {
             }
         }
         panic!("the analysis never settled")
+    }
+
+    /// Each parameter of `sql` with the key it takes, over `authors (id)`, `posts (id, writer →
+    /// authors, note)` and `drafts (id, hidden INVISIBLE, writer → authors)`, every column an INT.
+    fn param_ids(sql: &str) -> Vec<(String, Option<String>)> {
+        keyed(sql, false).into_iter().map(|(name, key, _)| (name, key)).collect()
+    }
+
+    /// [`param_ids`] with each parameter's type, the keys absent where `hidden`.
+    fn keyed(sql: &str, hidden: bool) -> Vec<(String, Option<String>, String)> {
+        let keyed = |name: &str, columns: &[(&str, &str)]| if hidden { table(name, columns) } else { table(name, columns).key("PRIMARY", "id") };
+        let written = |table: Document| if hidden { table } else { table.references("writer", ("authors", "id", "int")) };
+        let tables = [
+            keyed("authors", &[("id", "int")]),
+            written(keyed("posts", &[("id", "int"), ("writer", "int"), ("note", "int")])),
+            written(keyed("drafts", &[("id", "int"), ("hidden", "int"), ("writer", "int")])).column("hidden", json!({ "extra": "INVISIBLE" })),
+        ];
+        let mut answers: HashMap<String, Answer> = HashMap::new();
+        for _ in 0..8 {
+            let host = Host::new(&answers);
+            if let Some(analysis) = crate::mysql::analyze_text(sql, &host) {
+                assert!(analysis.diagnostics.is_empty(), "{sql}: {:?}", analysis.diagnostics);
+                return analysis.params.iter().map(|p| (p.name.clone(), p.identity.clone(), p.ty.short())).collect();
+            }
+            for need in host.needs() {
+                let (id, answer) = match need {
+                    Need::Describe { id, sql: text } => {
+                        let params: Vec<_> = text.matches('?').map(|_| json!({ "type": 8, "flags": 0, "charset": 63 })).collect();
+                        (id, json!({ "mysql": { "columns": [], "params": params } }))
+                    }
+                    Need::Query { id, sql, params, .. } if sql == TABLE_QUERY => (id, json!({ "rows": catalog(&tables, &params, false) })),
+                    Need::Query { id, sql, .. } if sql == "select @@session.sql_mode" => (id, json!({ "rows": [["ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"]] })),
+                    Need::Query { id, .. } => (id, json!({ "rows": [] })),
+                };
+                answers.insert(id, serde_json::from_value(answer).unwrap());
+            }
+        }
+        panic!("the analysis never settled")
+    }
+
+    #[test]
+    fn a_parameter_takes_a_key_where_its_every_use_is_a_bare_write_or_equality_of_the_keys_column() {
+        let author = Some("authors.id".to_string());
+        let post = Some("posts.id".to_string());
+        let p = |name: &str, key: &Option<String>| (name.to_string(), key.clone());
+        // Equality either way round, a null-safe one, an IN list, under parentheses, OR and AND,
+        // and each negated.
+        assert_eq!(param_ids("select id from posts where :a = writer and (id = ((:p)) or id <=> :q) and id in (:r, :s)"), [p("a", &author), p("p", &post), p("q", &post), p("r", &post), p("s", &post)]);
+        assert_eq!(param_ids("select id from posts where writer <> :a and id not in (:p, :q) and not (id = :r)"), [p("a", &author), p("p", &post), p("q", &post), p("r", &post)]);
+        // Written whole: VALUES by name and by place, past an INVISIBLE column, SET, and ON DUPLICATE KEY UPDATE.
+        assert_eq!(param_ids("insert into posts (writer, id) values (:a, :p)"), [p("a", &author), p("p", &post)]);
+        assert_eq!(param_ids("insert into drafts values (:d, :a)"), [p("d", &Some("drafts.id".into())), p("a", &author)]);
+        assert_eq!(param_ids("insert into posts set id = :p on duplicate key update writer = :a"), [p("p", &post), p("a", &author)]);
+        assert_eq!(param_ids("update posts set writer = :a where id = :p"), [p("a", &author), p("p", &post)]);
+        assert_eq!(param_ids("delete from posts using authors as posts where posts.id = :a"), [p("a", &author)]);
+        assert_eq!(param_ids("update posts p join other.authors P on P.id = p.writer set P.id = :a"), [p("a", &None)]);
+        assert_eq!(param_ids("select p.id from posts p join (authors P join drafts d on d.writer = P.id) on p.writer = P.id where P.id = :x"), [p("x", &None)]);
+        assert_eq!(param_ids("update posts p join other.authors a on a.id = p.writer set p.id = :p"), [p("p", &post)]);
+        // A bare name over a join is the one table's that has it, not one a USING merges nor two have.
+        assert_eq!(param_ids("select p.id from posts p join authors a on a.id = p.writer where writer = :a"), [p("a", &author)]);
+        assert_eq!(param_ids("select p.writer from posts p join authors a using (id) where writer = :a and id = :x"), [p("a", &author), p("x", &None)]);
+        assert_eq!(param_ids("select p.writer from posts p natural join authors a where writer = :x"), [p("x", &None)]);
+        // In a joined write it stays plain, whatever else the statement compares.
+        for rest in ["", " and a.id <> 1"] {
+            assert_eq!(param_ids(&format!("update posts p join authors a on a.id = p.writer set p.note = 'x' where writer = :x{rest}")), [p("x", &None)]);
+        }
+        assert_eq!(param_ids("update posts p join authors a on a.id = p.writer set p.note = 'x' where writer = :x and a.id <> :a"), [p("x", &None), p("a", &author)]);
+        // A derived table's name is the item's that is written with it, else its one star's.
+        assert_eq!(param_ids("select d.id from (select p.*, row_number() over (order by p.id) as rn from posts p) d where d.id = :p"), [p("p", &post)]);
+        assert_eq!(param_ids("select d.id from (select p.*, p.writer as id from posts p) d where d.id = :a"), [p("a", &author)]);
+        assert_eq!(param_ids("select d.id from (select p.*, a.* from posts p join authors a on a.id = p.writer) d where d.id = :x"), [p("x", &None)]);
+        // A set operation's column is a key where every arm's is that key, and each place counts once.
+        assert_eq!(param_ids("select d.writer from (select writer from posts union all select writer from drafts) d where d.writer = :a"), [p("a", &author)]);
+        assert_eq!(param_ids("select d.writer from (select writer from posts union all select id from posts) d where d.writer = :x"), [p("x", &None)]);
+        assert_eq!(param_ids("select d.writer from (select writer from posts union all select writer from drafts) d where d.writer = :x or d.writer + 1 = :x"), [p("x", &None)]);
+        // A set operation's sides and a column list pair columns by their place, whatever their
+        // names: a later side, and a query under a column list, may name two alike.
+        let both = "from posts p join authors a on a.id = p.writer";
+        let two = [p("x", &post), p("y", &author)];
+        for arm in ["p.id, a.id", "p.id, a.id as writer", "p.*, a.id from (select id from posts) p join authors a on true union all select p.id, a.id"] {
+            assert_eq!(param_ids(&format!("select d.y from (select {arm} {both}) as d(x, y) where d.x = :x and d.y = :y")), two, "{arm}");
+            assert_eq!(param_ids(&format!("with d(x, y) as (select {arm} {both}) select d.y from d where d.x = :x and d.y = :y")), two, "{arm}");
+            assert_eq!(param_ids(&format!("select d.y from (select id as x, writer as y from posts union all select {arm} {both}) d where d.x = :x and d.y = :y")), two, "{arm}");
+            assert_eq!(param_ids(&format!("select d.y from (select writer as x, id as y from posts union all select {arm} {both}) d where d.x = :x and d.y = :y")), [p("x", &None), p("y", &None)], "{arm}");
+        }
+        // A table's star is not counted here, so no place beside it is told, and a recursive query's own is unread.
+        assert_eq!(param_ids(&format!("select d.y from (select p.*, a.id {both}) as d(i, w, n, y) where d.y = :y and d.w = :w")), [p("y", &None), p("w", &None)]);
+        assert_eq!(param_ids("with recursive d(x) as (select id from posts union all select d.x from d) select x from d where d.x = :x"), [p("x", &None)]);
+        // One name used twice for one key takes it; for two keys, or once elsewhere, it is plain.
+        assert_eq!(param_ids("select id from posts where id = :p or id = :p"), [p("p", &post)]);
+        assert_eq!(param_ids("select id from posts where id = :x or writer = :x"), [p("x", &None)]);
+        assert_eq!(param_ids("select id from posts where id = :x and note = :x"), [p("x", &None)]);
+        assert_eq!(param_ids("select id from posts where id = :x limit :x"), [p("x", &None)]);
+        // No other comparison, and no cast or expression of the parameter or the column.
+        for sql in [
+            "select id from posts where id < :x", "select id from posts where not (id > :x)", "select id from posts where id between :x and 1",
+            "select id from posts where id = cast(:x as signed)",
+            "select id from posts where id = :x + 0", "select id from posts where id + 0 = :x", "select id from posts where :x in (id, writer)",
+            "insert into posts (id) values (coalesce(:x, 1))", "select id from posts where note = :x",
+        ] {
+            assert_eq!(param_ids(sql), [p("x", &None)], "{sql}");
+        }
+    }
+
+    #[test]
+    fn without_its_keys_a_parameter_keeps_its_type_but_takes_no_key() {
+        for sql in ["select id from posts where :a = writer and id in (:p, :q)", "insert into drafts values (:d, :a)", "update posts set writer = :a where id = :p"] {
+            let (answered, hidden) = (keyed(sql, false), keyed(sql, true));
+            assert!(answered.iter().all(|(_, key, _)| key.is_some()), "{sql}: {answered:?}");
+            let plain: Vec<_> = answered.into_iter().map(|(name, _, ty)| (name, None, ty)).collect();
+            assert_eq!(hidden, plain, "{sql}");
+        }
     }
 
     #[test]
@@ -1453,6 +1546,7 @@ mod tests {
         assert_eq!(tables("update users u join posts p on p.user_id = u.id set p.title = u.name").1, names(&["posts", "users"]));
         assert_eq!(tables("update users u join (select 1 as id) d on d.id = u.id set u.name = 'x'").1, Vec::<String>::new());
         assert_eq!(tables("delete u from users u join other.bans b on b.user_id = u.id").1, Vec::<String>::new());
+        assert_eq!(tables("delete from users using posts as users where users.id = :p"), (names(&["posts"]), names(&["posts"])));
         assert_eq!(tables("insert into other.audit (user_id) values (1)").1, Vec::<String>::new());
     }
 

@@ -1,0 +1,2 @@
+join.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed)? }
+join_reversed.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed)? }

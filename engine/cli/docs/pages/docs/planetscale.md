@@ -38,7 +38,7 @@ import getUser from "./get_user.sql";
 const db = reylo(connect({ url: process.env.DATABASE_URL! }));
 const user = await db.run(getUser, { id: 1 });
 //    ^? const user: {
-//           id: number;
+//           id: Id<number, "users.id">;
 //           name: string;
 //           email: string | null;
 //       } | null

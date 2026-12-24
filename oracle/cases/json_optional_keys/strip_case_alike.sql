@@ -1,0 +1,1 @@
+select jsonb_strip_nulls(case when m.score > 0 then jsonb_build_object('bio', m.bio) else json_object('bio': m.name absent on null returning jsonb) end) as o, jsonb_strip_nulls(jsonb_agg(case when m.score > 0 then jsonb_build_object('a', m.bio) else jsonb_build_object('b', m.score) end) over ()) as a from member m

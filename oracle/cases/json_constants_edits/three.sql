@@ -1,0 +1,1 @@
+select case when id = 1 then jsonb_build_object('kind', 'a', 'p', to_jsonb(p) - 'id') when id = 2 then jsonb_build_object('kind', 'b', 'p', to_jsonb(p) - 'note') else jsonb_build_object('kind', 'c', 'q', 1) end as doc from payment p

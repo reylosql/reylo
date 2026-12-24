@@ -130,7 +130,7 @@ Install [Reylo](/docs/typescript#setup) alongside Drizzle and keep your existing
 If you convert queries with a coding agent, install Reylo's skills:
 
 ```sh
-npx skills add reylosql/reylo --skill reylo --skill reylo-migrate
+npx skills add https://github.com/reylosql/reylo/tree/release --skill reylo --skill reylo-migrate
 ```
 
 Import the `reylo()` of the driver under Drizzle, such as `reylo/pg` for `drizzle-orm/node-postgres`. Reylo runs on Drizzle connections across Postgres, MySQL and SQLite:

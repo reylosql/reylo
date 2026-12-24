@@ -1,0 +1,7 @@
+absent.sql: many () -> { doc: jsonb { kind: 'card', meta: { note?: string } } | { kind: 'bank', meta: { iban: string } } }
+aggregated.sql: one () -> { docs: jsonb ({ v: 1, p: { kind: string, iban: string, note: string? } } | { v: 2, p: { id: int32, kind: string, iban: string } })[]? }
+over_constant.sql: many () -> { doc: jsonb { n: 1, kind: 'b'? }, less: jsonb { n: int32 } }
+same_edit.sql: many () -> { doc: jsonb { v: 1 | 2, p: { kind: string, iban: string, note: string? } } }
+stripped.sql: many () -> { doc: jsonb { kind: 'card', p: { note?: string } } | { kind: 'bank', p: { iban: string, n?: string } } }
+three.sql: many () -> { doc: jsonb { kind: 'a', p: { kind: string, iban: string, note: string? } } | { kind: 'b', p: { id: int32, kind: string, iban: string } } | { kind: 'c', q: 1 } }
+two_edits.sql: many () -> { doc: jsonb { kind: 'card', d: { id: int32, kind: string, iban: string } } | { kind: 'bank', d: { id: int32, n: 1 } } }

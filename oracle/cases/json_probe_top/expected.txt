@@ -24,7 +24,7 @@ order_by_count.sql: many () -> { j: jsonb { v: string? } }
 order_by_field.sql: many () -> { j: jsonb { v: string? } }
 right_on.sql: many () -> { j: jsonb { v: string? } }
 scalar_own_group.sql: one () -> { j: jsonb { v: string?, n: int64 } }
-sublink_where_agg.sql: many () -> { j: jsonb { v: string?, n: int32? } }
+sublink_where_agg.sql: many () -> { j: jsonb { v: string?, n: 1? } }
 testexpr.sql: many () -> { j: jsonb { v: string?, b: any } }
 window_count.sql: many () -> { j: jsonb { v: string?, r: int64 } }
 window_filter_on.sql: at_most_one () -> { j: jsonb ({ v: string? })[]? }

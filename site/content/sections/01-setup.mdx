@@ -38,19 +38,19 @@ A coding agent can set it up for you:
 ```text
 Set up Reylo in this project. Reylo lets TypeScript import .sql files, with types inferred from the live database. Its docs are https://reylo.dev/docs, with a reference page for each database (https://reylo.dev/docs/postgres, https://reylo.dev/docs/mysql, https://reylo.dev/docs/sqlite, https://reylo.dev/docs/clickhouse, https://reylo.dev/docs/sqlserver) — fetch any page as Markdown with Accept: text/markdown, or read the index at https://reylo.dev/llms.txt. Each step below links its section.
 
-Each setup has a complete, working example project to copy, whose README's "How Reylo is wired in" lists every line Reylo needs. Install from npm, since the examples link local builds: https://github.com/reylosql/reylo/tree/main/examples
+Each setup has a complete, working example project to copy, whose README's "How Reylo is wired in" lists every line Reylo needs. Install from npm, since the examples link local builds: https://github.com/reylosql/reylo/tree/release/examples
 
 1. Check the requirements and install Reylo, which brings its engine for the machine, and TypeScript 7.1 or later (npm install -D typescript): https://reylo.dev/docs/typescript#setup
 2. Add { "package": "reylo" } to the contentMappers of tsconfig.json, and add a typecheck script that runs tsc --noEmit --runExternalCode (after next typegen on Next.js): https://reylo.dev/docs/typescript#typescript
 3. Make .sql imports load wherever the project runs code, with Node's --import or the plugin for its runtime, bundler or framework: https://reylo.dev/docs/typescript#plugins
-   The example for that setup shows it end to end (node, nub, bun, vite, nextjs, esbuild, rolldown, rollup, webpack, rspack, jest or cloudflare-workers): https://github.com/reylosql/reylo/tree/main/examples/<name>
+   The example for that setup shows it end to end (node, nub, bun, vite, nextjs, esbuild, rolldown, rollup, webpack, rspack, jest or cloudflare-workers): https://github.com/reylosql/reylo/tree/release/examples/<name>
    If the project runs on anything else, Reylo has no plugin for it yet: say so, and do not write one.
 4. Point Reylo at the development database with DATABASE_URL, or with direct_url in .reylo.yaml: https://reylo.dev/docs/typescript#database
 5. Set up the editor the project uses, or VS Code's settings when nothing in the project names an editor: https://reylo.dev/docs/typescript#editors
 6. Write a first query and run it with the project's own driver: https://reylo.dev/docs/typescript/api and https://reylo.dev/docs/typescript/api#drivers
    For more queries, from nested JSON to bulk inserts, see https://reylo.dev/docs/typescript/inference
 7. Run the typecheck script. The query's types come from the database; an error in a .sql file shows at its line and column.
-8. Install Reylo's agent skill, which gives later sessions its rules for writing queries: npx skills add reylosql/reylo --skill reylo
+8. Install Reylo's agent skill, which gives later sessions its rules for writing queries: npx skills add https://github.com/reylosql/reylo/tree/release --skill reylo
 ```
 
 </AgentPrompt>
@@ -110,7 +110,7 @@ Then load Reylo's preload with `--import`:
 node --env-file=.env --import reylo/register main.ts
 ```
 
-See the complete working project in [`examples/node`](https://github.com/reylosql/reylo/tree/main/examples/node).
+See the complete working project in [`examples/node`](https://github.com/reylosql/reylo/tree/release/examples/node).
 
 </Tab>
 <Tab value="Bun" id="setup-bun">
@@ -137,7 +137,7 @@ await Bun.build({
 });
 ```
 
-See the complete working project in [`examples/bun`](https://github.com/reylosql/reylo/tree/main/examples/bun).
+See the complete working project in [`examples/bun`](https://github.com/reylosql/reylo/tree/release/examples/bun).
 
 </Tab>
 <Tab value="Nub" id="setup-nub">
@@ -158,7 +158,7 @@ nub add --allow-similar-name reylo
 
 A `nub.jsonc` applies to every package below it, and the preload fails where Reylo isn't installed. Give a workspace package that installs on its own, without Reylo, a `nub.jsonc` of its own holding `{}`.
 
-See the complete working project in [`examples/nub`](https://github.com/reylosql/reylo/tree/main/examples/nub).
+See the complete working project in [`examples/nub`](https://github.com/reylosql/reylo/tree/release/examples/nub).
 
 </Tab>
 <Tab value="Vite / Rollup" id="setup-vite">
@@ -196,7 +196,7 @@ export default defineConfig({
 
 Import `.sql` files from server code only, such as a `.server/` directory: Vite bundles a query wherever it is imported, the browser included. For Vitest, the Vite plugin is all you need. Rollup compiles TypeScript with `@rollup/plugin-sucrase`, since TypeScript 7 has no JavaScript API for `@rollup/plugin-typescript`. Give concurrent Rollup or Rolldown builds separate `reylo()` instances; sequential builds can reuse one. If Reylo cannot create watch signals, changes to missing project files or a rejected build may need another watched edit. A Rollup watch filter that excludes the retry signal can also delay a rejected build.
 
-See the complete working project in [`examples/vite`](https://github.com/reylosql/reylo/tree/main/examples/vite), [`examples/rollup`](https://github.com/reylosql/reylo/tree/main/examples/rollup) and [`examples/rolldown`](https://github.com/reylosql/reylo/tree/main/examples/rolldown).
+See the complete working project in [`examples/vite`](https://github.com/reylosql/reylo/tree/release/examples/vite), [`examples/rollup`](https://github.com/reylosql/reylo/tree/release/examples/rollup) and [`examples/rolldown`](https://github.com/reylosql/reylo/tree/release/examples/rolldown).
 
 </Tab>
 <Tab value="Next.js" id="setup-nextjs">
@@ -234,7 +234,7 @@ Next.js type-checks without `--runExternalCode`. So `withReylo` turns that check
 
 </Details>
 
-See the complete working project in [`examples/nextjs`](https://github.com/reylosql/reylo/tree/main/examples/nextjs).
+See the complete working project in [`examples/nextjs`](https://github.com/reylosql/reylo/tree/release/examples/nextjs).
 
 </Tab>
 <Tab value="esbuild" id="setup-esbuild">
@@ -266,7 +266,7 @@ banner: {
 },
 ```
 
-See the complete working project in [`examples/esbuild`](https://github.com/reylosql/reylo/tree/main/examples/esbuild).
+See the complete working project in [`examples/esbuild`](https://github.com/reylosql/reylo/tree/release/examples/esbuild).
 
 </Tab>
 <Tab value="webpack" id="setup-webpack">
@@ -288,7 +288,7 @@ Replace `{ test: /\.sql$/, use: "reylo/webpack" }` with `rule()`, since keeping 
 
 Compile TypeScript with `swc-loader` or `babel-loader`, since TypeScript 7 has no JavaScript API for `ts-loader`.
 
-See the complete working project in [`examples/webpack`](https://github.com/reylosql/reylo/tree/main/examples/webpack).
+See the complete working project in [`examples/webpack`](https://github.com/reylosql/reylo/tree/release/examples/webpack).
 
 </Tab>
 <Tab value="Rspack" id="setup-rspack">
@@ -308,7 +308,7 @@ export default {
 
 Replace `{ test: /\.sql$/, use: "reylo/webpack" }` with `rule()`, since keeping both runs the loader twice and fails the build. If your config keeps `reylo` external, migrations load from `reylo/` at run time instead, so ship that directory. Write project files and environment values before bundling: changes during an `emit` hook can leave the output using an older SQL schema.
 
-See the complete working project in [`examples/rspack`](https://github.com/reylosql/reylo/tree/main/examples/rspack).
+See the complete working project in [`examples/rspack`](https://github.com/reylosql/reylo/tree/release/examples/rspack).
 
 </Tab>
 <Tab value="Jest" id="setup-jest">
@@ -329,7 +329,7 @@ Run Jest with ES modules enabled and `.env` loaded:
 node --env-file-if-exists=.env --experimental-vm-modules node_modules/jest/bin/jest.js
 ```
 
-See the complete working project in [`examples/jest`](https://github.com/reylosql/reylo/tree/main/examples/jest).
+See the complete working project in [`examples/jest`](https://github.com/reylosql/reylo/tree/release/examples/jest).
 
 </Tab>
 </Tabs>
@@ -532,7 +532,7 @@ Zed doesn't send `.sql` files to the language server, so an error inside one sho
 Install Reylo's agent skill, which gives your coding agent Reylo's rules for writing and running queries in every session:
 
 ```sh
-npx skills add reylosql/reylo --skill reylo
+npx skills add https://github.com/reylosql/reylo/tree/release --skill reylo
 ```
 
 </div>

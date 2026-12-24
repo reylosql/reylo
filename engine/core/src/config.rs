@@ -110,7 +110,7 @@ pub struct Variables<'a> {
 pub struct Js {
     #[serde(default, skip_serializing_if = "Codecs::is_empty")]
     pub codecs: Codecs,
-    /// Whether TypeScript distinguishes Postgres IDs by their primary key. On when absent.
+    /// Whether TypeScript distinguishes IDs by their primary key. On when absent.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub brand_ids: Option<bool>,
 }

@@ -1430,6 +1430,16 @@ pub fn listed_strings(schema: &Value) -> Option<(Vec<String>, bool)> {
     (!strings.is_empty()).then_some((strings, null))
 }
 
+/// Whether a canonical schema admits strings, numbers, booleans and null alone.
+pub fn is_scalar(schema: &Value) -> bool {
+    let scalar = |ty: &Value| ty.as_str().is_some_and(|ty| !matches!(ty, "object" | "array"));
+    match (schema.get("anyOf").and_then(Value::as_array), &schema["type"]) {
+        (Some(members), _) => members.iter().all(is_scalar),
+        (None, Value::Array(types)) => types.iter().all(scalar),
+        (None, ty) => scalar(ty) || schema.get("enum").is_some(),
+    }
+}
+
 /// One call of a [`JsonStep::Path`] or a [`JsonStep::Extract`]. `json` is read as text, the whole
 /// path in one pass (`get_worker`), and in two ways that `jsonb`'s reading is not. Of a key an object
 /// holds twice it takes the value of the last place the whole path matches, where the validator read
@@ -2066,6 +2076,16 @@ mod tests {
         assert_eq!(path(&["rows", "-1"], false), None);
         assert_eq!(path(&["-1"], false), Some((json!(false), false)));
         assert_eq!(at_steps(&doc, &[JsonStep::Path(vec!["rows".into(), "0".into()]), JsonStep::Path(vec!["-1".into()])], false, true), Some((json!({"type": "integer"}), true)));
+    }
+
+    #[test]
+    fn a_scalar_schema_admits_no_object_and_no_array() {
+        for scalar in [json!({"type": "string"}), json!({"type": ["integer", "null"]}), json!({"enum": ["a", 1, null]}), json!({"anyOf": [{"enum": ["a"]}, {"type": ["number", "null"]}]})] {
+            assert!(is_scalar(&scalar), "{scalar}");
+        }
+        for other in [json!({}), json!({"type": ["string", "object"]}), json!({"type": "array", "items": {"type": "string"}}), json!({"anyOf": [{"enum": ["a"]}, {"type": "object", "properties": {}}]})] {
+            assert!(!is_scalar(&other), "{other}");
+        }
     }
 
     #[test]

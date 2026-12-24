@@ -1,0 +1,1 @@
+insert into post (id, member_id, title, body) values (100, null, 't', null), (101, 2, 'u', 'v') returning jsonb_strip_nulls(jsonb_build_object('id', id, 'body', body, 'member', member_id)) as o, json_object('member': member_id, 'title': title, 'body': body absent on null) as a

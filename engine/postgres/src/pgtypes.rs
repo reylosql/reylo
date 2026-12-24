@@ -263,6 +263,11 @@ pub fn builtin_array_of(element: u32) -> Option<u32> {
     BUILTINS.iter().find(|(_, name, _, elem, _, _)| *elem == element && name.starts_with('_')).map(|(oid, ..)| *oid)
 }
 
+/// The element type of a built-in array type, `int4` of `int4[]`.
+pub fn builtin_element_of(array: u32) -> Option<u32> {
+    BUILTINS.iter().find(|(oid, name, ..)| *oid == array && name.starts_with('_')).map(|(_, _, _, elem, _, _)| *elem)
+}
+
 /// The `pg_catalog` types with fixed oids the registry starts with, as `pg_type` reports them on
 /// 14 (`oid, typname, typtype, typelem, typbasetype, format_type`), so a statement over plain
 /// columns and built-in expressions needs no type query at all. An oid below 10000 is assigned

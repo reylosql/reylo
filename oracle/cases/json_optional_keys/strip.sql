@@ -1,0 +1,1 @@
+select jsonb_strip_nulls(jsonb_build_object('id', m.id, 'bio', m.bio, 'in', jsonb_build_object('score', m.score, 'doc', m.doc, 'in', jsonb_build_object('bio', m.bio)))) as o, json_strip_nulls(json_build_object('id', m.id, 'bio', m.bio, 'doc', m.doc)) as j from member m

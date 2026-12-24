@@ -1,0 +1,3 @@
+insert.sql: one (id: int4) -> { note: text(¬NUL)? }
+select_control.sql: many () -> { note: text(¬NUL)? }
+update.sql: at_most_one () -> { note: text(¬NUL)? }

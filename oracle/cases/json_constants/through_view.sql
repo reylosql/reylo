@@ -1,0 +1,1 @@
+select method from methods

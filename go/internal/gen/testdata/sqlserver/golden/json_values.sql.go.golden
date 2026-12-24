@@ -24,15 +24,15 @@ type JSONValuesRow struct {
 // JSONValuesDoc is each element of the column doc.
 type JSONValuesDoc struct {
 	Balance json.Number  `json:"balance"`
-	Wallet  *json.Number `json:"wallet"`
-	Score   *JSONFloat   `json:"score"`
-	Avatar  *string      `json:"avatar"`
-	SeenAt  *time.Time   `json:"seen_at"`
+	Wallet  *json.Number `json:"wallet,omitzero"`
+	Score   *JSONFloat   `json:"score,omitzero"`
+	Avatar  *string      `json:"avatar,omitzero"`
+	SeenAt  *time.Time   `json:"seen_at,omitzero"`
 }
 
 // Run runs the statement and returns its one row.
 func (q JSONValuesQuery) Run(ctx context.Context, db DBTX) (JSONValuesRow, error) {
-	rows, err := db.QueryContext(ctx, jsonValuesSQL, sql.Named("p_1", q.ID))
+	rows, err := db.QueryContext(ctx, "exec sp_executesql @statement, @types, @p_1 = @p_1 /* json_values.sql */", reyloDeclared(jsonValuesSQL, reyloParam{"int", q.ID})...)
 	if err != nil {
 		return JSONValuesRow{}, err
 	}

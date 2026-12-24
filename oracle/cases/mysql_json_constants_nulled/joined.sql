@@ -1,0 +1,1 @@
+select p.id, json_object('of', q.doc) as nested, (select json_object('s', 'found') from payment r where r.id = p.id + 1) as sub from payment p left join (select id, json_object('kind', 'late') as doc from payment where note is not null) q on q.id = p.id

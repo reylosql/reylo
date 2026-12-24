@@ -1,0 +1,9 @@
+cte_insert_old.sql: one (id: int4, n: text(¬NUL)) -> { o: text(¬NUL)?, name: text(¬NUL)? }
+cte_update.sql: many () -> { name: text(¬NUL)?, secret: text(¬NUL)? }
+del_new.sql: many () -> { n: text(¬NUL)?, o: text(¬NUL) }
+ins_default.sql: one (id: int4, n: text(¬NUL)) -> { name: text(¬NUL)?, secret: text(¬NUL)? }
+ins_old.sql: one (id: int4, n: text(¬NUL)) -> { o: text(¬NUL)?, os: text(¬NUL)?, n: text(¬NUL)?, ns: text(¬NUL)? }
+upd_old.sql: at_most_one (n: text(¬NUL), id: int4) -> { o: text(¬NUL)?, n: text(¬NUL)?, os: text(¬NUL)? }
+upd_old_literal.sql: many () -> { o: text(¬NUL)?, os: text(¬NUL)?, ok: text(¬NUL) }
+upd_old_where.sql: many () -> { o: text(¬NUL), n: text(¬NUL) }
+upsert.sql: one (id: int4, n: text(¬NUL)) -> { name: text(¬NUL)?, secret: text(¬NUL)? }

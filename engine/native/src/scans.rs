@@ -6,8 +6,8 @@
 //! A plan's shape alone doesn't say that an index is missing: the planner also reads a table whole
 //! where it judges that cheaper, as it hashes a join over a whole index or keeps a generic plan for
 //! an optional filter. So each table a plan reads whole is a candidate, kept only where the catalog
-//! confirms it: the condition compares a column of the table in a way an index serves, and no index
-//! on the table starts with such a column. A condition no index could serve (`status <> :s`) is no
+//! confirms it: the condition compares a column of the table in a way an index serves, and no usable
+//! index starts with such a column. A condition no index could serve (`status <> :s`) is no
 //! finding either.
 //!
 //! Each database's plan says it its own way, so each is read by its own function here, over the
@@ -862,9 +862,31 @@ pub struct SqliteCatalog {
     pub leading: HashMap<String, Vec<String>>,
 }
 
+/// COLLATE inside a CAST is part of the expression, distinct from the
+/// collation of the comparison or index key.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct SqliteCast {
+    pub ty: String,
+    pub input_collation: Option<String>,
+}
+
+/// Distinct filter expressions by table, column and affinity.
+pub(crate) type SqliteFilterCasts = HashMap<(String, String, i64), std::collections::HashSet<SqliteCast>>;
+
 #[derive(Clone, Default)]
 pub(crate) struct SqliteChecks {
     pub catalog: SqliteCatalog,
+    /// Indexes whose leading column has a known collation. A rowid or a host's
+    /// column-only index stays in `catalog.leading`.
+    pub collated: HashMap<String, Vec<(String, String)>>,
+    pub casts: SqliteFilterCasts,
+    /// Leading casts by table (column, expression and collation), and stored casts
+    /// anywhere in an index, by database, root page and column number.
+    pub cast_indexes: HashMap<String, Vec<(String, SqliteCast, String)>>,
+    pub stored_casts: HashMap<(i64, i64, usize), (String, SqliteCast)>,
+    /// Comparison collations by program and instruction address. A trigger
+    /// starts numbering its instructions at zero again.
+    pub comparisons: HashMap<(usize, i64), String>,
     pub foreign_keys: HashMap<String, Vec<SqliteKey>>,
 }
 
@@ -888,7 +910,7 @@ pub(crate) struct SqliteKey {
 /// as `distinct` makes.
 const TESTS: [&str; 6] = ["Ne", "Lt", "Le", "Gt", "Ge", "NotNull"];
 
-/// The tests an OR's earlier branches make, each jumping forward in the loop's body when it holds.
+/// The comparisons that can jump to another arm of a condition or past it.
 const BRANCHES: [&str; 8] = ["Eq", "Ne", "Lt", "Le", "Gt", "Ge", "IsNull", "NotNull"];
 
 /// The scans of a SQLite statement, from `explain`'s listing of it: the statement's own program,
@@ -919,8 +941,8 @@ pub(crate) fn sqlite_reading<E>(listing: &[Op], scope: Scope, automatic: impl Fn
     let mut out: Vec<Finding> = Vec::new();
     // How many automatic indexes the programs before this one build, whose lists come first.
     let mut built = 0;
-    for ops in listing.chunk_by(|a, b| b.addr > a.addr) {
-        for finding in sqlite_program(ops, built, &automatic, breaks_keys, &catalog)? {
+    for (program, ops) in listing.chunk_by(|a, b| b.addr > a.addr).enumerate() {
+        for finding in sqlite_program(ops, program, built, &automatic, breaks_keys, &catalog)? {
             let scan = &finding.scan;
             if !out.iter().any(|s| {
                 let cols = &s.scan.columns;
@@ -966,16 +988,16 @@ impl<T, E, F: FnOnce() -> Result<T, E>> Lazy<T, F> {
 /// it reads whole whether it filters the rows or not, so the program is read instead: a loop that
 /// starts at a table's (or an index's) first row and goes to its next, and that skips a row on a
 /// test ([`TESTS`]), reads the table whole to filter it. Each test is traced back through its
-/// registers to the column it compares, read bare or through a function. The loop is held to the
-/// catalog, as the module's comment says: it is reported unless an index starts with a column one
-/// of its tests compares bare. A test that compares another table's column is a join; a trigger's
-/// `old` and `new` values, which the program reads from the one that runs it (`Param`), are no
-/// table's. A table SQLite builds an automatic index of, for a join, is a join no index serves, on
-/// the columns `explain query plan` names for it (`automatic`, one list per automatic index, in the
-/// program's order). A loop behind an `FkIfZero 0`, which looks for the rows a parent's new key
-/// repairs, is read only where the statement can break a key (`breaks_keys`). The program's
-/// automatic indexes take the statement's lists from the `built`-th on.
-fn sqlite_program<E>(ops: &[Op], built: usize, automatic: &Lazy<Vec<Vec<String>>, impl FnOnce() -> Result<Vec<Vec<String>>, E>>, breaks_keys: bool, catalog: &Lazy<SqliteChecks, impl FnOnce() -> Result<SqliteChecks, E>>) -> Result<Vec<Finding>, E> {
+/// registers to the column it compares, read bare or through a cast or function. A bare key
+/// can use its index under the same collation. A test that compares another table's column is
+/// a join; a trigger's `old` and `new` values, which the program reads from the one that runs
+/// it (`Param`), are no table's. Where SQLite builds an automatic index for a join, no
+/// saved index serves it. The columns come from `explain query plan` (`automatic`, one list per
+/// automatic index, in the program's order). A loop behind an `FkIfZero 0`, which looks for the
+/// rows a parent's new key repairs, is read only where the statement can break a key
+/// (`breaks_keys`). The program's automatic indexes take the statement's lists from the
+/// `built`-th on.
+fn sqlite_program<E>(ops: &[Op], program: usize, built: usize, automatic: &Lazy<Vec<Vec<String>>, impl FnOnce() -> Result<Vec<Vec<String>>, E>>, breaks_keys: bool, catalog: &Lazy<SqliteChecks, impl FnOnce() -> Result<SqliteChecks, E>>) -> Result<Vec<Finding>, E> {
     // What each cursor reads, once a loop is to be held to the catalog.
     let mut opened: Option<HashMap<i64, &Btree>> = None;
     // Each automatic index the program builds takes the next list, whatever fills it: a table's
@@ -983,8 +1005,20 @@ fn sqlite_program<E>(ops: &[Op], built: usize, automatic: &Lazy<Vec<Vec<String>>
     let autoindexes: Vec<(i64, i64, usize)> = ops.iter().filter(|o| o.opcode == "OpenAutoindex").enumerate().map(|(k, o)| (o.addr, o.p1, built + k)).collect();
     let loop_of = |start: &Op| ops.iter().find(|o| o.addr > start.addr && (o.opcode == "Next" || o.opcode == "Prev") && o.p1 == start.p1).map(|n| (start.addr, n.addr));
     let loops: Vec<(i64, i64, i64)> = ops.iter().filter(|o| o.opcode == "Rewind" || o.opcode == "Last").filter_map(|s| loop_of(s).map(|(a, b)| (s.p1, a, b))).collect();
-    // The last instruction before `at` that writes register `reg`.
-    let writer = |reg: i64, at: i64| ops.iter().filter(|o| o.addr < at && writes(o) == Some(reg)).last();
+    // Cast changes a register in place. Keep its affinity and the original
+    // source, but don't mistake a nested cast for a direct one.
+    #[derive(Clone, Copy)]
+    enum Operand<'a> { Bare, Cast(i64), Stored(&'a SqliteCast), Expression }
+    let source = |reg: i64, at: i64| {
+        let mut operand = Operand::Bare;
+        for op in ops.iter().rev().filter(|o| o.addr < at && writes(o) == Some(reg)) {
+            if op.opcode != "Cast" {
+                return Some((op, operand));
+            }
+            operand = if matches!(operand, Operand::Bare) { Operand::Cast(op.p2) } else { Operand::Expression };
+        }
+        None
+    };
     let mut out = Vec::new();
     for &(cursor, from, to) in &loops {
         if !breaks_keys && ops.iter().any(|o| o.opcode == "FkIfZero" && o.p1 == 0 && o.addr < from && o.p2 > to) {
@@ -1020,86 +1054,115 @@ fn sqlite_program<E>(ops: &[Op], built: usize, automatic: &Lazy<Vec<Vec<String>>
         let same_table = |c: i64| opened.get(&c).is_some_and(|b| b.table == read.table);
         let own_key = |seek: &Op| match seek.opcode.as_str() {
             "NotFound" | "Found" => read.index,
-            _ => writer(seek.p3, seek.addr).is_some_and(|w| w.opcode == "IdxRowid" && w.p1 == cursor),
+            _ => source(seek.p3, seek.addr).is_some_and(|(w, operand)| matches!(operand, Operand::Bare) && w.opcode == "IdxRowid" && w.p1 == cursor),
         };
         let rows: Vec<i64> = std::iter::once(cursor)
             .chain(ops.iter().filter(own).filter(|o| o.opcode == "DeferredSeek" && o.p1 == cursor).map(|o| o.p3))
             .chain(ops.iter().filter(own).filter(|o| matches!(o.opcode.as_str(), "NotFound" | "NotExists" | "SeekRowid" | "Found") && o.p1 != cursor && same_table(o.p1) && own_key(o)).map(|o| o.p1))
             .collect();
-        // Where the condition is an OR, the earlier branches' tests, which jump forward into the
-        // body when they hold.
+        // An OR's earlier tests can skip the rest of an arm or jump past the next one.
         let last = skips.iter().map(|o| o.addr).max().expect("a loop that skips a row");
         let branches: Vec<&Op> = ops.iter().filter(own).filter(|o| BRANCHES.contains(&o.opcode.as_str()) && o.addr < last && o.p2 > o.addr && o.p2 < to).collect();
-        // Each test's columns of this table, read bare or through a function, and whether it reads
-        // another table's.
-        let read_test = |test: &Op| -> (Vec<(String, bool)>, bool, bool) {
-            let mut mine = Vec::new();
+        let leading = catalog.leading.get(&read.table).map(Vec::as_slice).unwrap_or_default();
+        // IS NULL needs no collation. Where SQLite names none, keep the column-only
+        // check: the plan may have passed up a usable index on cost alone.
+        let matches_key = |name: &str, coll: &str, column: &str, test: &Op| {
+            let comparison = checks.comparisons.get(&(program, test.addr));
+            name.eq_ignore_ascii_case(column) && comparison.is_none_or(|p| p.eq_ignore_ascii_case(coll))
+        };
+        let cast_key = |column: &str, operand: Operand<'_>, test: &Op| {
+            if program != 0 {
+                return false;
+            }
+            let keys = checks.cast_indexes.get(&read.table).map(Vec::as_slice).unwrap_or_default();
+            let serves = |cast: &SqliteCast| keys.iter().any(|(name, key, coll)| cast == key && matches_key(name, coll, column, test));
+            match operand {
+                // The same table can appear in more than one arm. Where the
+                // instruction can't tell the casts apart, all must be covered.
+                Operand::Cast(p2) => checks.casts.get(&(read.table.to_ascii_lowercase(), column.to_ascii_lowercase(), p2)).is_some_and(|casts| casts.iter().all(serves)),
+                // A stored expression identifies the cast exactly.
+                Operand::Stored(cast) => serves(cast),
+                _ => false,
+            }
+        };
+        // The column a test can narrow, and whether it reads another table's.
+        // A rowid needs no index or column name in the finding.
+        enum Tested<'a> {
+            Column(&'a String, Operand<'a>),
+            Rowid,
+        }
+        let read_test = |test: &Op| {
+            let mut mine = None;
             let mut other = false;
             let regs: &[i64] = if test.opcode == "NotNull" || test.opcode == "IsNull" { &[test.p1] } else { &[test.p1, test.p3] };
             for &reg in regs {
-                let (column, is_bare) = match writer(reg, test.addr) {
-                    Some(w) if w.opcode == "Column" => (Some(w), true),
-                    Some(w) if w.opcode == "Function" || w.opcode == "PureFunc" => (writer(w.p2, w.addr).filter(|c| c.opcode == "Column"), false),
-                    _ => (None, false),
+                let Some((w, operand)) = source(reg, test.addr) else { continue };
+                let (column, mut operand) = match w.opcode.as_str() {
+                    "Rowid" | "IdxRowid" if rows.contains(&w.p1) && regs.len() == 2 => {
+                        if !matches!(operand, Operand::Bare) && !leading.iter().any(|c| cast_key(c, operand, test)) {
+                            return (None, false);
+                        }
+                        // SQLite loads constants and parameters in the initialization
+                        // code after the loop. Don't count a value computed from this row.
+                        let input = if reg == test.p1 { test.p3 } else { test.p1 };
+                        let value = source(input, test.addr).or_else(|| {
+                            let init = ops.first().filter(|op| op.opcode == "Init")?;
+                            source(input, i64::MAX).filter(|(op, _)| op.addr >= init.p2)
+                        });
+                        return match value {
+                            Some((v, _)) if VALUES.contains(&v.opcode.as_str()) => (Some(Tested::Rowid), false),
+                            Some((v, _)) if matches!(v.opcode.as_str(), "Column" | "Rowid" | "IdxRowid") && !rows.contains(&v.p1) && opened.contains_key(&v.p1) => {
+                                (Some(Tested::Rowid), true)
+                            }
+                            _ => (None, false),
+                        };
+                    }
+                    "Column" => (Some(w), operand),
+                    "Function" | "PureFunc" => (source(w.p2, w.addr).map(|(c, _)| c).filter(|c| c.opcode == "Column"), Operand::Expression),
+                    _ => continue,
                 };
                 let Some(c) = column else { continue };
                 let Some(b) = opened.get(&c.p1) else { continue };
-                let Some(name) = usize::try_from(c.p2).ok().and_then(|k| b.columns.get(k)) else { continue };
+                let Ok(k) = usize::try_from(c.p2) else { continue };
+                let Some(mut name) = b.columns.get(k) else { continue };
+                if program == 0 && name.is_empty() && b.index {
+                    let root = ops.iter().rev().find(|o| o.addr < c.addr && o.p1 == c.p1 && matches!(o.opcode.as_str(), "OpenRead" | "OpenWrite"));
+                    if let Some((column, cast)) = root.and_then(|o| checks.stored_casts.get(&(o.p3, o.p2, k))) {
+                        name = column;
+                        operand = if matches!(operand, Operand::Bare) { Operand::Stored(cast) } else { Operand::Expression };
+                    }
+                }
                 if rows.contains(&c.p1) {
-                    mine.push((name.clone(), is_bare));
+                    // No index narrows a comparison of two columns of this row.
+                    if mine.is_some() {
+                        return (None, false);
+                    }
+                    mine = Some(Tested::Column(name, operand));
                 } else {
                     other = true;
                 }
             }
-            // Two columns of one row, compared with each other, which no index on either narrows.
-            let same_row = mine.len() == 2;
-            if same_row {
-                mine.clear();
-            }
-            (mine, other, same_row)
+            (mine, other)
         };
-        let leading = catalog.leading.get(&read.table).map(Vec::as_slice).unwrap_or_default();
-        let served = |cols: &[(String, bool)]| cols.iter().any(|(c, bare)| *bare && leading.contains(c));
         let (mut columns, mut join) = (Vec::new(), false);
-        for (cols, other, _) in skips.iter().chain(&branches).map(|t| read_test(t)) {
-            columns.extend(cols.into_iter().map(|(c, _)| c));
+        for (column, other) in skips.iter().chain(&branches).map(|t| read_test(t)) {
+            if let Some(Tested::Column(name, _)) = column {
+                columns.push(name.clone());
+            }
             join |= other;
         }
         let columns = unique(columns);
-        // An AND is served by an index on any of its terms. An OR's branches run from its first
-        // test to where they meet, the furthest a branch jumps to, and the OR is served only by an
-        // index on each; a test outside them is a term of the AND around it.
-        let reading = |tests: &[&Op]| -> Vec<Vec<(String, bool)>> { tests.iter().map(|t| read_test(t).0).filter(|cols| !cols.is_empty()).collect() };
-        // An AND is served by an index on any of its terms. An OR's arms are the tests its branches
-        // can jump over, from a branch to where it lands, grouped where their spans overlap; an OR
-        // is served only by an index on each arm. A branch jumps where its comparison holds, so a
-        // `Ne` or `NotNull` there is `<>` or `is not null`, which no index serves: an OR with such
-        // an arm is a term no index could serve, and no finding of its own.
-        let mut spans: Vec<(i64, i64, bool)> = Vec::new();
-        let mut sorted: Vec<&&Op> = branches.iter().collect();
-        sorted.sort_by_key(|b| b.addr);
-        for b in sorted {
-            let unservable = b.opcode == "Ne" || b.opcode == "NotNull";
-            match spans.last_mut() {
-                Some(last) if b.addr < last.1 => {
-                    last.1 = last.1.max(b.p2);
-                    last.2 |= unservable;
-                }
-                _ => spans.push((b.addr, b.p2, unservable)),
-            }
+        if columns.is_empty() {
+            continue;
         }
-        let tests: Vec<&Op> = skips.iter().chain(&branches).copied().collect();
-        let terms: Vec<&Op> = tests.iter().copied().filter(|t| !spans.iter().any(|&(from, to, _)| t.addr >= from && t.addr < to)).collect();
-        let mut parts: Vec<bool> = reading(&terms).iter().map(|cols| served(cols)).collect();
-        for &(from, to, unservable) in &spans {
-            let span: Vec<&Op> = tests.iter().copied().filter(|t| t.addr >= from && t.addr < to).collect();
-            // An arm comparing two columns of one row is one no index serves, as `<>` is.
-            let unservable = unservable || span.iter().any(|t| read_test(t).2);
-            let arms = reading(&span);
-            if !unservable && !arms.is_empty() {
-                parts.push(arms.iter().all(|cols| served(cols)));
+        let served = |test: &Op| match read_test(test).0? {
+            Tested::Rowid => Some(true),
+            Tested::Column(c, Operand::Bare) => {
+                let keys = checks.collated.get(&read.table).map(Vec::as_slice).unwrap_or_default();
+                Some(leading.contains(c) || keys.iter().any(|(name, coll)| matches_key(name, coll, c, test)))
             }
-        }
+            Tested::Column(c, operand) => Some(cast_key(c, operand, test)),
+        };
         // A loop that counts the rows it keeps against the statement's foreign keys is a key's
         // check: SQLite looks up the rows that refer to a row the statement deletes, or whose key
         // it changes, by the key's columns, which name the key among the table's, and the program
@@ -1117,9 +1180,13 @@ fn sqlite_program<E>(ops: &[Op], built: usize, automatic: &Lazy<Vec<Vec<String>>
         // Whether an index serves the key's check is SQLite's word where it was asked.
         let is_served = match key.and_then(|(key, _)| key.lookup) {
             Some(lookup) => lookup,
-            None => parts.is_empty() || parts.iter().any(|served| *served),
+            None if branches.is_empty() => skips.iter().copied().any(|t| served(t) == Some(true)),
+            None => {
+                let tests: Vec<_> = ops.iter().filter(own).filter(|o| o.addr <= last && o.p2 > o.addr && o.p2 <= to && BRANCHES.contains(&o.opcode.as_str())).collect();
+                !sqlite_missing_index(&tests, to, served)
+            }
         };
-        if columns.is_empty() || is_served {
+        if is_served {
             continue;
         }
         match key {
@@ -1135,11 +1202,62 @@ fn sqlite_program<E>(ops: &[Op], built: usize, automatic: &Lazy<Vec<Vec<String>>
     Ok(out)
 }
 
-/// The register an instruction writes.
+/// Follow SQLite's short-circuit tests back from the loop body. An index on any
+/// term serves an AND (take the better coverage), but every arm of an OR needs
+/// one (take the worse). A path no index could narrow, like `<>` alone, isn't
+/// a missing index. Keep one answer per instruction, not one per path.
+fn sqlite_missing_index(tests: &[&Op], next: i64, served: impl Fn(&Op) -> Option<bool>) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Coverage { Unindexable, Missing, Indexed }
+    use Coverage::*;
+
+    let mut paths = vec![Unindexable; tests.len() + 1];
+    let mut jumps_on_match = vec![false; tests.len()];
+    for (i, test) in tests.iter().enumerate().rev() {
+        let fallthrough = paths[i + 1];
+        // A jump to Next rejects the row, so that path needs no index.
+        // Otherwise it skips the right operand and reaches its fallthrough,
+        // the opposite of its last jump. This distinguishes (A AND B) OR C
+        // from A OR B OR C.
+        let (yes, no) = if test.p2 == next {
+            (fallthrough, Indexed)
+        } else {
+            let target = tests.partition_point(|op| op.addr < test.p2);
+            if target == i + 1 {
+                paths[i] = fallthrough;
+                continue;
+            }
+            jumps_on_match[i] = !jumps_on_match[target - 1];
+            if jumps_on_match[i] { (paths[target], fallthrough) } else { (fallthrough, paths[target]) }
+        };
+        let indexable = if jumps_on_match[i] {
+            !matches!(test.opcode.as_str(), "Ne" | "NotNull")
+        } else {
+            TESTS.contains(&test.opcode.as_str())
+        };
+        let term = match indexable.then(|| served(test)).flatten() {
+            None => Unindexable,
+            Some(false) => Missing,
+            Some(true) => Indexed,
+        };
+        // The comparison can narrow the matching path, not the alternative.
+        paths[i] = term.max(yes).min(no);
+    }
+    paths[0] == Missing
+}
+
+/// Literals, bound values and trigger parameters, independent of the row.
+const VALUES: [&str; 8] = ["Integer", "Int64", "Real", "String", "String8", "Blob", "Variable", "Param"];
+
+/// The register an instruction writes. Even an expression we don't trace
+/// can overwrite the register that held a key in an earlier comparison.
 fn writes(op: &Op) -> Option<i64> {
     match op.opcode.as_str() {
+        "Cast" | "AddImm" => Some(op.p1),
         "Column" | "Function" | "PureFunc" => Some(op.p3),
-        "Variable" | "Copy" | "SCopy" | "Integer" | "String8" | "Null" | "IdxRowid" | "Rowid" | "Param" => Some(op.p2),
+        "Add" | "Subtract" | "Multiply" | "Divide" | "Remainder" | "Concat" | "BitAnd" | "BitOr" | "ShiftLeft" | "ShiftRight" | "And" | "Or" => Some(op.p3),
+        "Copy" | "SCopy" | "IntCopy" | "Null" | "IdxRowid" | "Rowid" | "Not" | "BitNot" | "ZeroOrNull" => Some(op.p2),
+        code if VALUES.contains(&code) => Some(op.p2),
         _ => None,
     }
 }
@@ -1855,7 +1973,7 @@ mod tests {
         assert_eq!(host[0].message("SQLite"), "SQLite reads every row of calls: no index serves its filter on workspace_id");
         let key = |references: &str, lookup: Option<bool>| SqliteKey { columns: vec!["workspace_id".into()], references: references.into(), lookup };
         let said = |ops: &[Op], checks: &SqliteChecks| sqlite_reading(ops, Scope::WithKeys, || Ok::<_, ()>(vec![]), || Ok(checks.clone())).unwrap().iter().map(|s| s.message("SQLite")).collect::<Vec<_>>();
-        let checks = |catalog, keys| SqliteChecks { catalog, foreign_keys: [("calls".to_string(), keys)].into_iter().collect() };
+        let checks = |catalog, keys| SqliteChecks { catalog, foreign_keys: [("calls".to_string(), keys)].into_iter().collect(), ..Default::default() };
         let messages = |ops: &[Op], leading: &[(&str, &[&str])]| said(ops, &checks(sample(leading), vec![key("workspaces", None)]));
         // The statement's loop counts the calls against the key (`FkCounter`): the key's check,
         // named by its columns among calls' keys. The cascade's, alone, filters by the key it is passed.

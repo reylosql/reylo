@@ -110,9 +110,9 @@ export async function mysqlStandIn(options: { version: string; accepts?: () => s
           socket.end();
         } else if (command === 0x03) {
           queries.push(text);
-          if (text === "select version()") resultSet("version()", options.version);
+          if (text === "select version() limit 1") resultSet("version()", options.version);
           // The results' character set, as a login in utf8mb4 leaves it.
-          else if (text === "select @@session.character_set_results") resultSet("@@session.character_set_results", "utf8mb4");
+          else if (text.startsWith("select @@session.character_set_results")) resultSet("@@session.character_set_results", "utf8mb4");
           else resultSet("x", "x");
         } else if (command === 0x0e) {
           send(1, OK);

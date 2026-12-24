@@ -336,7 +336,8 @@ fn failure(e: crate::HostError) -> Failure {
 /// `explain` lists without running them. A statement the SQLite here won't compile (one that calls
 /// a function only the app's driver has) is unchecked, with SQLite's error.
 fn plan(db: &Db, analysis: &Analysis, scope: Scope) -> Report {
-    match sqlite_scans(db, &analysis.rewritten.sql, scope) {
+    let target = analysis.tables.as_ref().and_then(|t| t.write.first()).map(String::as_str);
+    match sqlite_scans(db, &analysis.rewritten.sql, scope, target) {
         Ok(scans) => Report { scans, ..Default::default() },
         Err(e) => {
             // The message alone: an input error's own text repeats the whole statement.
@@ -350,13 +351,30 @@ fn plan(db: &Db, analysis: &Analysis, scope: Scope) -> Report {
 }
 
 /// [`plan`]'s scans, or SQLite's error.
-fn sqlite_scans(db: &Db, sql: &str, scope: Scope) -> rusqlite::Result<Vec<Finding>> {
+fn sqlite_scans(db: &Db, sql: &str, scope: Scope, target: Option<&str>) -> rusqlite::Result<Vec<Finding>> {
     // Its parameters, unbound, plan as nulls: the program is the same for any value.
     let nulls = |stmt: &rusqlite::Statement<'_>| rusqlite::params_from_iter(std::iter::repeat_n(rusqlite::types::Null, stmt.parameter_count()));
     let mut explain = db.prepare(&format!("explain {sql}"))?;
-    let ops = explain
-        .query_map(nulls(&explain), |row| Ok(crate::scans::Op { addr: row.get(0)?, opcode: row.get(1)?, p1: row.get(2)?, p2: row.get(3)?, p3: row.get(4)? }))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut rows = explain.query(nulls(&explain))?;
+    let mut ops = Vec::new();
+    let mut checks = SqliteChecks::default();
+    let mut program = 0;
+    let mut opened = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let op = crate::scans::Op { addr: row.get(0)?, opcode: row.get(1)?, p1: row.get(2)?, p2: row.get(3)?, p3: row.get(4)? };
+        if op.addr == 0 && !ops.is_empty() {
+            program += 1;
+        }
+        if matches!(op.opcode.as_str(), "OpenRead" | "OpenWrite") {
+            opened.entry((op.p3, op.p2)).or_insert(program);
+        }
+        if matches!(op.opcode.as_str(), "Eq" | "Ne" | "Lt" | "Le" | "Gt" | "Ge") {
+            if let Some(coll) = row.get_ref(5)?.as_str().ok().and_then(comparison_collation) {
+                checks.comparisons.insert((program, op.addr), coll.to_string());
+            }
+        }
+        ops.push(op);
+    }
     // The plans of the programs its triggers and foreign key actions run follow its own, in
     // `explain`'s order, for the columns of their automatic indexes.
     let automatic = || -> rusqlite::Result<Vec<Vec<String>>> {
@@ -366,10 +384,26 @@ fn sqlite_scans(db: &Db, sql: &str, scope: Scope) -> rusqlite::Result<Vec<Findin
         let details: Vec<Option<String>> = plan.query_map(nulls(&plan), |row| row.get(3))?.collect::<rusqlite::Result<_>>()?;
         Ok(crate::scans::sqlite_automatic(&details.into_iter().flatten().collect::<Vec<_>>()))
     };
-    let opened: std::collections::HashSet<(i64, i64)> = ops.iter().filter(|o| o.opcode == "OpenRead" || o.opcode == "OpenWrite").map(|o| (o.p3, o.p2)).collect();
     // A foreign key's check, in any program, is a loop that counts against the statement's keys.
     let checks_keys = scope == Scope::WithKeys && ops.iter().any(|o| o.opcode == "FkCounter");
-    crate::scans::sqlite_reading(&ops, scope, automatic, || scan_catalog(db, &opened, checks_keys))
+    crate::scans::sqlite_reading(&ops, scope, automatic, || {
+        scan_catalog(db, &opened, checks_keys, &mut checks)?;
+        if !checks.cast_indexes.is_empty() && sql.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"cast")) {
+            // Only the first program came from this SQL. A trigger can
+            // open unrelated tables with the same column and cast.
+            let main: std::collections::HashSet<_> = opened.iter().filter(|(_, p)| **p == 0).filter_map(|(root, _)| checks.catalog.roots.get(root)).map(|b| &b.table).collect();
+            let tables = checks.catalog.roots.values().filter(|b| !b.index && main.contains(&b.table));
+            checks.casts = crate::schema::sqlite_filter_casts(sql, tables, target);
+        }
+        Ok(checks)
+    })
+}
+
+/// EXPLAIN prints a comparison's P4 as the first 18 bytes of the collation name
+/// and the encoding. A possibly truncated name can't rule out an index.
+fn comparison_collation(p4: &str) -> Option<&str> {
+    let (name, encoding) = p4.rsplit_once('-')?;
+    (!name.is_empty() && name.len() < 18 && matches!(encoding, "8" | "16LE" | "16BE")).then_some(name)
 }
 
 /// What each root page of each database holds ([`crate::scans::SqliteCatalog`]), its columns in
@@ -378,37 +412,68 @@ fn sqlite_scans(db: &Db, sql: &str, scope: Scope) -> rusqlite::Result<Vec<Findin
 /// table `WITHOUT ROWID`'s as its primary key's index keeps them, the key first; and where the
 /// programs check a foreign key (`checks_keys`), each table's keys, asked of SQLite whether an index serves
 /// each one's check where the programs open the table it refers to ([`key_lookup`]). Only the
-/// tables the program opens, by database and root page (`opened`), and their indexes and keys, are
-/// read.
-fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_keys: bool) -> rusqlite::Result<SqliteChecks> {
-    let mut checks = SqliteChecks::default();
+/// tables the programs open, their indexes and keys are read. `opened` names the first program
+/// to open each root page, by database and page number.
+fn scan_catalog(db: &Db, opened: &HashMap<(i64, i64), usize>, checks_keys: bool, checks: &mut SqliteChecks) -> rusqlite::Result<()> {
     let catalog = &mut checks.catalog;
     let databases: Vec<(i64, String)> = db.prepare("select seq, name from pragma_database_list")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-    let index_columns = |index: &str, schema: &str| -> rusqlite::Result<Vec<String>> { db.prepare("select coalesce(name, '') from pragma_index_xinfo(?1, ?2) order by seqno")?.query_map([index, schema], |r| r.get(0))?.collect() };
     for (seq, schema) in databases {
         let quoted = format!("\"{}\"", schema.replace('"', "\"\""));
-        let objects: Vec<(String, String, String, i64)> = db.prepare(&format!("select type, name, tbl_name, rootpage from {quoted}.sqlite_schema where rootpage > 0"))?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
-        let tables: std::collections::HashSet<&String> = objects.iter().filter(|(_, _, _, root)| opened.contains(&(seq, *root))).map(|(_, _, table, _)| table).collect();
-        for (kind, object, table, root) in objects.iter().filter(|(_, _, table, _)| tables.contains(table)).cloned() {
+        // A covering index can supply a stored expression even when the SQL
+        // only names a view column and the program has no Cast instruction.
+        let objects: Vec<(String, String, String, i64, Option<String>)> = db
+            .prepare(&format!("select type, name, tbl_name, rootpage, case when type = 'index' then sql end from {quoted}.sqlite_schema where rootpage > 0"))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let tables: std::collections::HashSet<&String> = objects.iter().filter(|(_, _, _, root, _)| opened.contains_key(&(seq, *root))).map(|(_, _, table, _, _)| table).collect();
+        for (kind, object, table, root, ddl) in objects.iter().filter(|(_, _, table, _, _)| tables.contains(table)).cloned() {
+            let mut index_columns = |index: &str, partial: bool| -> rusqlite::Result<Vec<String>> {
+                let mut statement = db.prepare("select coalesce(name, ''), coll, cid from pragma_index_xinfo(?1, ?2) order by seqno")?;
+                let mut rows = statement.query([index, &schema])?;
+                let mut columns = Vec::new();
+                let expressions = std::cell::OnceCell::new();
+                while let Some(row) = rows.next()? {
+                    let name: String = row.get(0)?;
+                    let cid: i64 = row.get(2)?;
+                    let cast = ddl
+                        .as_deref()
+                        .filter(|_| cid == -2)
+                        .and_then(|ddl| expressions.get_or_init(|| crate::schema::sqlite_index_casts(ddl)).get(columns.len()))
+                        .and_then(Option::as_ref);
+                    if let Some((column, expr)) = cast {
+                        checks.stored_casts.insert((seq, root, columns.len()), (column.clone(), expr.clone()));
+                        if columns.is_empty() && !partial {
+                            checks.cast_indexes.entry(table.clone()).or_default().push((column.clone(), expr.clone(), row.get(1)?));
+                        }
+                    }
+                    if columns.is_empty() && !name.is_empty() && !partial {
+                        match row.get_ref(1)?.as_str().ok().filter(|s| !s.is_empty()) {
+                            Some(coll) => checks.collated.entry(table.clone()).or_default().push((name.clone(), coll.to_string())),
+                            None => catalog.leading.entry(table.clone()).or_default().push(name.clone()),
+                        }
+                    }
+                    columns.push(name);
+                }
+                Ok(columns)
+            };
             let columns: Vec<String> = if kind == "index" {
-                let columns = index_columns(&object, &schema)?;
                 // A partial index serves only the rows its WHERE keeps.
                 let partial: bool = db.prepare("select coalesce((select partial from pragma_index_list(?1, ?2) where name = ?3), 0)")?.query_row([&table, &schema, &object], |r| r.get(0))?;
-                if let Some(first) = columns.first().filter(|c| !c.is_empty() && !partial) {
-                    catalog.leading.entry(table.clone()).or_default().push(first.clone());
-                }
-                columns
+                index_columns(&object, partial)?
             } else {
                 let pk: Option<String> = db.prepare("select name from pragma_index_list(?1, ?2) where origin = 'pk'")?.query_map([&table, &schema], |r| r.get(0))?.next().transpose()?;
                 let without_rowid: bool = db.prepare("select coalesce((select wr from pragma_table_list(?1) where schema = ?2), 0)")?.query_row([&table, &schema], |r| r.get(0))?;
                 let table_columns: Vec<(String, i64, i64)> = db.prepare("select name, hidden, pk from pragma_table_xinfo(?1, ?2) order by cid")?.query_map([&table, &schema], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
-                // An INTEGER PRIMARY KEY, or a WITHOUT ROWID table's key, serves a filter on its column.
-                if let Some((first, _, _)) = table_columns.iter().filter(|(_, _, pk)| *pk == 1).next() {
-                    catalog.leading.entry(table.clone()).or_default().push(first.clone());
-                }
-                match pk.filter(|_| without_rowid) {
-                    Some(index) => index_columns(&index, &schema)?,
-                    None => table_columns.iter().filter(|(_, hidden, _)| *hidden != 2).chain(table_columns.iter().filter(|(_, hidden, _)| *hidden == 2)).map(|(name, _, _)| name.clone()).collect(),
+                // A WITHOUT ROWID table is its primary index. Other primary indexes
+                // have their own sqlite_schema row; only a rowid has no index.
+                match pk {
+                    Some(index) if without_rowid => index_columns(&index, false)?,
+                    _ => {
+                        if let Some((first, _, _)) = table_columns.iter().find(|(_, _, pos)| *pos == 1).filter(|_| pk.is_none()) {
+                            catalog.leading.entry(table.clone()).or_default().push(first.clone());
+                        }
+                        table_columns.iter().filter(|(_, hidden, _)| *hidden != 2).chain(table_columns.iter().filter(|(_, hidden, _)| *hidden == 2)).map(|(name, _, _)| name.clone()).collect()
+                    }
                 }
             };
             catalog.roots.insert((seq, root), crate::scans::Btree { table, columns, index: kind == "index" });
@@ -432,7 +497,7 @@ fn scan_catalog(db: &Db, opened: &std::collections::HashSet<(i64, i64)>, checks_
             checks.foreign_keys.insert(table.clone(), keys.collect());
         }
     }
-    Ok(checks)
+    Ok(())
 }
 
 /// Whether SQLite can look the rows of `child` that refer to a row of `parent` up by an index, as
@@ -1024,6 +1089,374 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn check_scans(db: &Db, sql: &str, expected: &[&str]) {
+        for scope in [Scope::Statement, Scope::WithKeys] {
+            let scans = sqlite_scans(db, sql, scope, None).unwrap();
+            assert_eq!(scans.iter().map(|f| f.scan.table.as_str()).collect::<Vec<_>>(), expected, "{sql}");
+        }
+    }
+
+    fn check_analyzed_scans(db: &Db, sql: &str, expected: &[&str]) {
+        let analysis = answers::analyze_with(db, sql, &mut AnswerCache::until_cleared(), &[]).unwrap();
+        assert!(analysis.diagnostics.is_empty(), "{sql}: {:?}", analysis.diagnostics);
+        for scope in [Scope::Statement, Scope::WithKeys] {
+            let report = plan(db, &analysis, scope);
+            assert_eq!(report.unchecked, None, "{sql}");
+            assert_eq!(report.scans.iter().map(|f| f.scan.table.as_str()).collect::<Vec<_>>(), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_sqlite_write_uses_the_targets_cast_even_when_a_trigger_opens_another_table() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table events (pid text, name text) strict;
+             create table audit_log (pid text, name text) strict;
+             create index converted on events (cast(pid as text));
+             insert into events values ('a', 'one'), ('a', 'two'), ('a', 'three');
+             analyze",
+        )
+        .unwrap();
+        let check = |sql: &str, expected: &[&str]| check_analyzed_scans(&db, sql, expected);
+        let update = "update events set name = 'b' where cast(pid as text) = 'a'";
+        check(update, &[]);
+        db.execute_batch(
+            "create trigger audit_update after update on events begin insert into audit_log values (new.pid, new.name); end;
+             create trigger audit_delete after delete on events begin insert into audit_log values (old.pid, old.name); end;",
+        )
+        .unwrap();
+        check(update, &[]);
+        check("update events as e not indexed set name = 'b' where cast(e.pid as text) = 'a'", &[]);
+        check("update events set name = (select max(name) from audit_log) where cast(pid as text) = 'a'", &[]);
+        check("delete from events where cast(pid as text) = 'a'", &[]);
+        check("update events set name = 'b' where cast(pid as TEXT) = 'a'", &["events"]);
+        check("delete from events where cast(pid as text) collate nocase = 'a'", &["events"]);
+        check("update events set name = (select max(name) from audit_log where cast(pid as text) = 'a') where cast(pid as text) = 'a'", &["audit_log"]);
+    }
+
+    #[test]
+    fn a_sqlite_view_write_checks_the_table_the_statement_reads_not_the_trigger_writes() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table events (id integer primary key, pid text, name text) strict;
+             create index converted on events (cast(pid as text));
+             insert into events (pid) values ('a'), ('a'), ('a');
+             create view editable as select id, pid, name from events;
+             create trigger remove instead of delete on editable begin delete from events where id = old.id; end;
+             create trigger change instead of update on editable begin update events set name = new.name where id = old.id; end;
+             analyze",
+        )
+        .unwrap();
+        for audited in [false, true] {
+            if audited {
+                db.execute_batch(
+                    "create table audit_log (pid text) strict;
+                     create index logged on audit_log (cast(pid as TEXT));
+                     create trigger audit_update after update on events begin insert into audit_log values (new.pid); end;
+                     create trigger audit_delete after delete on events begin insert into audit_log values (old.pid); end;",
+                )
+                .unwrap();
+            }
+            for write in ["delete from editable", "update editable set name = 'b'"] {
+                check_analyzed_scans(&db, &format!("{write} where cast(pid as text) = 'a'"), &[]);
+                check_analyzed_scans(&db, &format!("{write} where cast(pid as TEXT) = 'a'"), &["events"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_sqlite_index_serves_the_comparison_only_under_its_collation() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table events (id integer primary key, pid text, name text) strict;
+             create index folded on events (pid collate nocase);
+             create index named on events (name);
+             create table parents (id text primary key) strict;
+             create table tags (tag text collate nocase primary key) without rowid;
+             create trigger added after insert on parents begin
+                 update events set name = 'new' where pid = new.id;
+             end;",
+        )
+        .unwrap();
+        let check = |sql: &str, expected: &[&str]| check_scans(&db, sql, expected);
+        // A table scan, a covering index scan and a trigger's own program.
+        check("select name from events where pid = ?1", &["events"]);
+        check("select id from events where pid >= ?1", &["events"]);
+        check("insert into parents values (?1)", &["events"]);
+        check("select name from events where pid collate nocase = ?1", &[]);
+        check("select id from parents where id collate nocase = ?1", &["parents"]);
+        check("select tag from tags where tag collate binary = ?1", &["tags"]);
+        // A rowid lookup serves its own arm, whether read from the table or
+        // a covering index. A comparison within the row isn't a lookup.
+        check("select * from events where id = 1 or pid = 'a'", &["events"]);
+        check("select id from events indexed by folded where pid = ?1 or id = ?2", &["events"]);
+        check("select * from events where rowid > 4000000000 or pid = ?1", &["events"]);
+        check("select * from events where id <> 1 or pid = ?1", &[]);
+        check("select * from events where id = pid or pid = ?1", &[]);
+        check("select * from events where pid = ?1 or id = pid + 1", &[]);
+        check("select * from events where id = 1 or pid collate nocase = ?1", &[]);
+        // Casting the key prevents a lookup by the plain index. Casting the lookup value doesn't.
+        check("select name from events where cast(id as text) = '1' and pid = 'a'", &["events"]);
+        check("select id from events indexed by folded where pid = ?1 and cast(id as text) = ?2", &["events"]);
+        check("select * from events where id = cast(?1 as integer) or pid = ?2", &["events"]);
+        check("select * from events where cast(id as text) = ?1 or pid = ?2", &[]);
+        check("select * from events where cast(name as text) = ?1 and pid = ?2", &["events"]);
+        // The sum can overwrite the register that held the first arm's rowid.
+        check("select * from events where id = 1 or (id + 1 = 2 and pid = 'a')", &["events"]);
+        // Force the loop even with a usable index, so every term is checked
+        // against the catalog, not just the plan SQLite chose.
+        check("select * from events not indexed where pid is null", &[]);
+        check("select * from events not indexed where pid = ?1 and name = ?2", &[]);
+        check("select * from events not indexed where pid = ?1 or name = ?2", &["events"]);
+        check("select * from events not indexed where pid collate nocase = ?1 or name = ?2", &[]);
+        check("select * from events not indexed where pid collate nocase = ?1 or pid = ?2", &["events"]);
+        // A low-selectivity index can be passed up even without NOT INDEXED.
+        db.execute_batch("insert into events (pid, name) values ('a', 'open'), ('a', 'open'), ('a', 'open'); analyze").unwrap();
+        check("select name from events where pid collate nocase = ?1", &[]);
+        check("select name from events where pid = ?1", &["events"]);
+        // Either arm can use named, even with an unindexed conjunct.
+        check("select * from events where name = 'open' or (name = 'closed' and pid = 'b')", &[]);
+        check("select * from events where (name = 'closed' and pid = 'b') or name = 'open'", &[]);
+        check("select * from events where (pid = 'b' and name = 'closed') or (name = 'open' and pid > 'a')", &[]);
+        // An arm with no matching index still needs one, in either order.
+        check("select * from events where pid = 'a' or (name = 'closed' and pid = 'b')", &["events"]);
+        check("select * from events where (name = 'closed' and pid = 'b') or pid = 'a'", &["events"]);
+        check("select * from events where (name = 'open' and pid = 'b') or pid collate nocase = 'a'", &[]);
+        check("select * from events where (name = 'open' or pid = 'b') and pid collate nocase = 'a'", &[]);
+        db.execute_batch("create index exact on events (pid)").unwrap();
+        check("select name from events not indexed where cast(id as text) = '1' and pid = 'a'", &[]);
+        check("select name from events where cast(pid as text) = 'a'", &["events"]);
+        check("select * from events not indexed where id = 1 or pid = 'a'", &[]);
+        check("select * from events not indexed where pid = ?1", &[]);
+        check("select * from events not indexed where pid collate nocase = ?1", &[]);
+        db.execute_batch("drop index folded").unwrap();
+        check("select * from events where pid collate nocase = ?1", &["events"]);
+    }
+
+    #[test]
+    fn a_sqlite_cast_can_use_a_matching_index_even_after_analyze() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table events (id integer primary key, pid text, name text) strict;
+             create index exact on events (pid);
+             insert into events (pid, name) values ('a', 'open'), ('a', 'open'), ('a', 'open');",
+        )
+        .unwrap();
+        let check = |sql: &str, expected: &[&str]| check_scans(&db, sql, expected);
+        check("select name from events where cast(pid as text) = 'a'", &["events"]);
+        db.execute_batch("create index converted on events (cast(pid as text))").unwrap();
+        check("select name from events where cast(pid as text) = 'a'", &[]);
+        db.execute_batch("analyze").unwrap();
+        check("select name from events where cast(pid as text) = 'a'", &[]);
+        // Neither the projection nor the sort supplies the filter's cast.
+        check("select name, cast(pid as integer) from events where cast(pid as text) = ?1", &[]);
+        check("select name, cast(pid as integer) from events where cast(pid as text) = 'a'", &[]);
+        check("select name, cast(pid as text) from events where cast(pid as integer) = ?1", &["events"]);
+        check("select name, cast(pid as integer) from events not indexed where cast(pid as text) = ?1", &[]);
+        check("select name, cast(pid as text) from events not indexed where cast(pid as integer) = ?1", &["events"]);
+        check("select name, cast(pid as text) from events where cast(pid as TEXT) = ?1", &["events"]);
+        check("select name, cast(pid as TEXT) from events where cast(pid as text) = ?1", &[]);
+        check("select name, cast(pid as text) from events where cast(pid as varchar) = ?1", &["events"]);
+        check("select name from events where (cast(pid as text) = ?1) order by cast(pid as TEXT)", &[]);
+        // In a predicate, the Cast instruction tells text from integer but not text from TEXT.
+        check("select name from events not indexed where cast(pid as text) = 'a' and cast(pid as integer) = 0", &[]);
+        check("select name from events not indexed where cast(pid as text) = 'a' or cast(pid as integer) = 0", &["events"]);
+        check("select name from events not indexed where cast(pid as text) = 'a' or cast(pid as TEXT) = 'b'", &["events"]);
+        check("select name from events not indexed where cast(events.\"PID\" as text) = ?1", &[]);
+        check("select name from events not indexed where cast(pid as text) = cast(?1 as text)", &[]);
+        check("select name from events not indexed where cast(cast(pid as text) as integer) = 1", &["events"]);
+        check("select name from events where cast(pid as text) collate nocase = ?1", &["events"]);
+        // SQLite compares the type name byte for byte, even at the same affinity.
+        check("select name from events where cast(pid as TEXT) = 'a'", &["events"]);
+        check("select name from events where cast(pid as varchar) = 'a'", &["events"]);
+        check("select name from events where cast(name as text) = 'open'", &["events"]);
+        check("select name from events where lower(pid) = 'a'", &["events"]);
+        db.execute_batch(
+            "drop index converted;
+             create index suffix on events (cast(pid as text) || '');
+             create index second on events (name, cast(pid as text));
+             create index some on events (cast(pid as text)) where name = 'open';
+             analyze",
+        )
+        .unwrap();
+        check("select name from events where cast(pid as text) = 'a'", &["events"]);
+        check("select name, cast(pid as integer) from events indexed by second where cast(pid as text) = ?1", &["events"]);
+        db.execute_batch("create index folded on events ((cast(pid as text) collate nocase) desc, name); analyze").unwrap();
+        check("select * from events not indexed where cast(pid as text) collate nocase = ?1", &[]);
+        check("select name from events where cast(pid as text) = 'a'", &["events"]);
+        db.execute_batch("create index sized on events ((cast((pid) as varchar(16))) desc)").unwrap();
+        check("select name from events not indexed where cast(pid as varchar(16)) = 'a'", &[]);
+        check("select name from events not indexed where cast(pid as varchar(17)) = 'a'", &["events"]);
+        db.execute_batch("drop index exact").unwrap();
+        check("select name from events not indexed where cast(id as text) = '1' and pid = 'a'", &["events"]);
+        db.execute_batch("create index by_id on events (cast(id as text))").unwrap();
+        check("select name from events not indexed where cast(id as text) = '1' and pid = 'a'", &[]);
+        check("select cast(id as integer) from events not indexed where cast(id as text) = '1' and pid = 'a'", &[]);
+        check("select cast(id as text) from events not indexed where cast(id as integer) = 1 and pid = 'a'", &["events"]);
+    }
+
+    #[test]
+    fn a_sqlite_filter_can_read_a_cast_by_its_alias() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table events (pid text, name text) strict;
+             insert into events values ('a', 'open'), ('a', 'open'), ('a', 'open');
+             create index converted on events (cast(pid as text));
+             analyze",
+        )
+        .unwrap();
+        let check = |sql: &str, expected: &[&str]| check_scans(&db, sql, expected);
+        check("select name from (select name, cast(pid as text) as k from events) where k = 'a'", &[]);
+        check("select name, cast(pid as text) k from events not indexed where k = ?1", &[]);
+        check("with v as (select name, cast(pid as text) as [Key] from events not indexed) select name from v where v.key = ?1", &[]);
+        // Two casts with the same affinity. Only the one the filter reads counts.
+        let source = "(select name, cast(pid as text) as k, cast(pid as TEXT) as printed from events not indexed)";
+        check(&format!("select name from {source} where k = :printed"), &[]);
+        check(&format!("select name from {source} where printed = 'a'"), &["events"]);
+        check(&format!("select name from {source} where k collate nocase = 'a'"), &["events"]);
+    }
+
+    #[test]
+    fn a_sqlite_input_column_takes_precedence_over_a_cast_alias() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table events (pid text, name text) strict;
+             insert into events values ('a', 'open'), ('a', 'open'), ('a', 'open');
+             create index converted on events (cast(pid as text));
+             analyze",
+        )
+        .unwrap();
+        for (column, alias) in [("events.pid", "pid"), ("pid", "PID"), ("name", "name")] {
+            let sql = format!("select cast(pid as varchar) as {alias} from events where {column} is not null and cast(pid as text) = 'a'");
+            check_scans(&db, &sql, &[]);
+        }
+        check_scans(&db, "select cast(pid as varchar) as pid from events where cast(pid as text) = 'a' and exists (select 1 from events e where e.pid is not null)", &[]);
+        // A subquery's result, by contrast, is an input to the outer query.
+        check_scans(&db, "select name from (select name, cast(pid as text) as pid from events not indexed) as q where q.pid = 'a'", &[]);
+        check_scans(&db, "with q as (select name, cast(pid as text) as pid from events not indexed) select name from q where pid = 'a'", &[]);
+        check_scans(&db, "with q as (select name, cast(pid as text) as pid from events not indexed), r as (select name from q where q.pid = 'a') select name from r", &[]);
+        check_scans(&db, "select cast(pid as varchar) as k from events where k = 'a' or cast(pid as text) = 'b'", &["events"]);
+    }
+
+    #[test]
+    fn only_a_sqlite_selects_own_inputs_shadow_its_cast_alias() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table events (pid text, name text) strict;
+             create table tags (k text, pid text) strict;
+             insert into events values ('a', 'open'), ('a', 'open'), ('a', 'open');
+             create index converted on events (cast(pid as text));
+             analyze",
+        )
+        .unwrap();
+        // The same name in a different SELECT doesn't hide the alias.
+        let sql = "select cast(pid as varchar) as k, (select count(*) from tags) as n from events where k = 'a' or cast(pid as text) = 'b'";
+        check_scans(&db, sql, &["events"]);
+        check_scans(&db, "select cast(pid as text) as k, (select count(*) from tags) as n from events not indexed where k = 'a'", &[]);
+        check_scans(&db, "select cast(pid as varchar) as k from events where exists (select 1 from tags) and (k = 'a' or cast(pid as text) = 'b')", &["events"]);
+        check_scans(&db, "select (select cast(pid as varchar) as name from tags) as n from events where name is not null and cast(pid as text) = 'a'", &[]);
+        // In the same SELECT, k is the joined table's column, not the cast.
+        for from in ["events e cross join tags", "events e, main.[tags] t", "tags join events e on k is not null"] {
+            check_scans(&db, &format!("select cast(e.pid as varchar) as k from {from} where k is not null and cast(e.pid as text) = 'a'"), &[]);
+        }
+        db.execute_batch("alter table tags rename column k to other").unwrap();
+        check_scans(&db, sql, &["events"]);
+    }
+
+    #[test]
+    fn sqlite_compound_arms_use_their_own_casts_and_the_first_arms_output_names() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table events (pid text, name text) strict;
+             create table archive (pid text, name text) strict;
+             create index event_cast on events (cast(pid as text) collate nocase);
+             create index archive_cast on archive (cast(pid as text) collate nocase);",
+        )
+        .unwrap();
+        for expected in [&["events"][..], &[][..]] {
+            for hint in ["", " not indexed"] {
+                for alias in [" as k", " as other", ""] {
+                    for (left, right) in [("events", "archive"), ("archive", "events")] {
+                        let arm = |table: &str, label: &str| {
+                            let pid = if table == "events" { "pid collate nocase" } else { "pid" };
+                            format!("select name, cast({pid} as text){label} from {table}{hint}")
+                        };
+                        let body = format!("{} union all {}", arm(left, " as k"), arm(right, alias));
+                        check_scans(&db, &format!("select name from ({body}) where k collate nocase = 'a'"), expected);
+                        check_scans(&db, &format!("with q as ({body}) select name from q where q.k collate nocase = 'a'"), expected);
+                        check_scans(&db, &format!("with q(label, code) as ({body}) select label from q where code collate nocase = 'a'"), expected);
+                    }
+                }
+            }
+            if !expected.is_empty() {
+                db.execute_batch("create index inner_cast on events (cast(pid collate nocase as text) collate nocase)").unwrap();
+            }
+        }
+        check_scans(
+            &db,
+            "select name from (select name, cast(pid collate nocase as text) as k from events not indexed
+             union all select name, cast(pid as text) from events not indexed) where k collate nocase = 'a'",
+            &[],
+        );
+    }
+
+    #[test]
+    fn a_stored_sqlite_cast_names_its_column_even_behind_a_view() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table events (pid text, name text) strict;
+             create index second on events (name, cast(pid as text));
+             create view labels as select name, cast(pid as text) as k from events indexed by second;",
+        )
+        .unwrap();
+        for sql in [
+            "select name from (select name, cast(pid as text) as k from events indexed by second) where k = 'a'",
+            "select name from labels where k = 'a'",
+        ] {
+            for scope in [Scope::Statement, Scope::WithKeys] {
+                let scans = sqlite_scans(&db, sql, scope, None).unwrap();
+                assert_eq!(scans.len(), 1, "{sql}");
+                assert_eq!(scans[0].scan.columns, ["pid"], "{sql}");
+            }
+            db.execute_batch("create index converted on events (cast(pid as text))").unwrap();
+            check_scans(&db, sql, &[]);
+            db.execute_batch("drop index converted").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_collation_inside_a_sqlite_cast_is_part_of_the_index_expression() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table events (pid text, name text) strict;
+             insert into events values ('a', 'open'), ('a', 'open'), ('a', 'open');
+             create index folded on events (cast(pid as text) collate nocase);",
+        )
+        .unwrap();
+        let projections = |expected: &[&str]| {
+            check_scans(&db, "select name from events where cast(pid collate nocase as text) = 'a'", expected);
+            check_scans(&db, "select cast(pid as text) from events where cast(pid collate nocase as text) = 'a'", expected);
+        };
+        projections(&["events"]);
+        db.execute_batch("analyze").unwrap();
+        projections(&["events"]);
+        db.execute_batch("drop index folded; create index inside on events (cast(pid collate nocase as text) collate nocase); analyze").unwrap();
+        projections(&[]);
+        check_scans(&db, "select name from events not indexed where cast((pid collate NOCASE) as text) = ?1", &[]);
+        check_scans(&db, "select name from events not indexed where cast(pid as text) collate nocase = ?1", &["events"]);
+        check_scans(&db, "select name from events not indexed where cast(pid collate binary as text) collate nocase = ?1", &["events"]);
+    }
+
+    #[test]
+    fn a_comparisons_collation_must_be_named_in_full() {
+        assert_eq!(comparison_collation("BINARY-8"), Some("BINARY"));
+        assert_eq!(comparison_collation("a-b-16LE"), Some("a-b"));
+        assert_eq!(comparison_collation("NOCASE-16BE"), Some("NOCASE"));
+        for p4 in ["", "-8", "NOCASE", "BINARY-?", "123456789012345678-8"] {
+            assert_eq!(comparison_collation(p4), None);
+        }
+    }
+
     #[test]
     fn a_report_counts_each_set_of_filter_columns_once_but_a_host_sees_each_order() {
         let db = Db::open_in_memory().unwrap();
@@ -1031,7 +1464,7 @@ mod tests {
         let sql = "select * from events where kind = ?1 and source = ?2
                    union all select * from events where source = ?3 and kind = ?4
                    union all select * from events where kind = ?5 and label = ?6";
-        let columns = |scope| sqlite_scans(&db, sql, scope).unwrap().into_iter().map(|f| f.scan.columns).collect::<Vec<_>>();
+        let columns = |scope| sqlite_scans(&db, sql, scope, None).unwrap().into_iter().map(|f| f.scan.columns).collect::<Vec<_>>();
         assert_eq!(columns(Scope::Statement), [["kind", "source"], ["source", "kind"], ["kind", "label"]]);
         assert_eq!(columns(Scope::WithKeys), [["kind", "source"], ["kind", "label"]]);
     }
@@ -1055,7 +1488,7 @@ mod tests {
         )
         .unwrap();
         let read_on = |db: &Db, sql: &str| {
-            let mut found: Vec<String> = sqlite_scans(db, sql, Scope::WithKeys).unwrap().iter().map(|s| format!("{}{}: {}", s.scan.table, s.foreign_key.as_ref().map_or(if s.scan.join { " (join)".to_string() } else { String::new() }, |to| format!(" (key to {to})")), s.scan.columns.join(", "))).collect();
+            let mut found: Vec<String> = sqlite_scans(db, sql, Scope::WithKeys, None).unwrap().iter().map(|s| format!("{}{}: {}", s.scan.table, s.foreign_key.as_ref().map_or(if s.scan.join { " (join)".to_string() } else { String::new() }, |to| format!(" (key to {to})")), s.scan.columns.join(", "))).collect();
             found.sort();
             found
         };
@@ -1290,7 +1723,7 @@ mod tests {
             db
         };
         let kept = |db: &Db| db.query_row("pragma cache_size", [], |r| r.get::<_, i64>(0)).unwrap() == 77;
-        let scans = |db: &Db| sqlite_scans(db, "select id from users where email = ?1", Scope::WithKeys).unwrap().len();
+        let scans = |db: &Db| sqlite_scans(db, "select id from users where email = ?1", Scope::WithKeys, None).unwrap().len();
         let db = marked(file.open().unwrap());
         assert_eq!(scans(&db), 1);
         // One unwritten since is given again.
@@ -1591,9 +2024,9 @@ mod tests {
             // What the window steps around: a PRAGMA's flag, set as SQLite prepares it, holds for
             // every later plan on the connection that prepared it.
             let db = File::new(path.to_str().unwrap()).open().unwrap();
-            assert_eq!(sqlite_scans(&db, "delete from orgs where id = ?1", Scope::WithKeys).unwrap().len(), 1);
-            sqlite_scans(&db, "pragma foreign_keys = off", Scope::WithKeys).unwrap();
-            assert_eq!(sqlite_scans(&db, "delete from orgs where id = ?1", Scope::WithKeys).unwrap().len(), 0);
+            assert_eq!(sqlite_scans(&db, "delete from orgs where id = ?1", Scope::WithKeys, Some("orgs")).unwrap().len(), 1);
+            sqlite_scans(&db, "pragma foreign_keys = off", Scope::WithKeys, None).unwrap();
+            assert_eq!(sqlite_scans(&db, "delete from orgs where id = ?1", Scope::WithKeys, Some("orgs")).unwrap().len(), 0);
             drop(db);
             let mut host = Host::open(&path);
             for plans in [true, false] {

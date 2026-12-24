@@ -1,0 +1,32 @@
+active.sql: many () -> { note: varchar(≤20 bytes, windows-1252), reason: varchar(≤20 bytes, windows-1252)? }
+agree.sql: many () -> { archived_by: varchar(≤20 bytes, windows-1252), published_at: varchar(≤20 bytes, windows-1252) }
+agree_other.sql: many () -> { archived_by: varchar(≤20 bytes, windows-1252)? }
+any_contact.sql: many () -> { phone: varchar(≤20 bytes, windows-1252)?, email: varchar(≤20 bytes, windows-1252)? }
+by_param.sql: many (status: varchar(≤20 bytes, windows-1252)) -> { published_at: varchar(≤20 bytes, windows-1252)? }
+computed.sql: many () -> { note: varchar(≤20 bytes, windows-1252)? }
+computed_key.sql: at_most_one () -> { note: varchar(≤20 bytes, windows-1252)? }
+derived.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252)? }
+draft.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252)? }
+draft_capital.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252)? }
+draft_padded.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252)? }
+either.sql: many () -> { status: varchar(≤20 bytes, windows-1252), published_at: varchar(≤20 bytes, windows-1252)? }
+either_branch.sql: many () -> { radius: int?, side: int? }
+free_branch.sql: many () -> { radius: int?, side: int? }
+in_expression.sql: many () -> { at: varchar(≤20 bytes, windows-1252) }
+inactive.sql: many () -> { note: varchar(≤20 bytes, windows-1252)?, reason: varchar(≤20 bytes, windows-1252) }
+joined.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252), name: varchar(≤20 bytes, windows-1252)? }
+left_join.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252)? }
+left_join_where.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252) }
+listed.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252) }
+no_email.sql: many () -> { phone: varchar(≤20 bytes, windows-1252) }
+not_a_branch.sql: many () -> { radius: int?, side: int? }
+not_draft.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252) }
+numbers_equal.sql: many () -> { reason: varchar(≤20 bytes, windows-1252)? }
+one_branch.sql: many () -> { radius: int, side: int? }
+other_branch.sql: many () -> { radius: int?, side: int }
+published.sql: many () -> { published_at: varchar(≤20 bytes, windows-1252) }
+quoted_off.sql: many () -> { name: varchar(≤20 bytes, windows-1252)? }
+quoted_on.sql: many () -> { name: varchar(≤20 bytes, windows-1252) }
+side_known.sql: many () -> { radius: int?, side: int }
+swedish_accents_vine.sql: many () -> { name: varchar(≤20 bytes, windows-1252) }
+swedish_vine.sql: many () -> { name: varchar(≤20 bytes, windows-1252)? }

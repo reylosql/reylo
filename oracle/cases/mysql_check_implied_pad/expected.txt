@@ -1,0 +1,1 @@
+pad.sql: many () -> { name: varchar(≤10)? }

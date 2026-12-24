@@ -1,0 +1,1 @@
+select jsonb_strip_nulls(jsonb_agg(distinct jsonb_build_object('doc', m.doc))) as docs, jsonb_strip_nulls(coalesce(jsonb_agg(distinct m.doc) filter (where m.doc is not null), '[]')) as raw from member m

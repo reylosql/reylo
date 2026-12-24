@@ -1,0 +1,1 @@
+select case when id = 1 then jsonb_build_object('s', state) else jsonb_build_object('s', 'n/a') end as doc, case when id = 1 then jsonb_build_object('m', mood) else jsonb_build_object('m', 'none') end as moods from item

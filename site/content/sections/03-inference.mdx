@@ -739,10 +739,11 @@ Also a key match:
 
 - a join on the joined table's key
 - a key equal to a subquery's value, or `in` a subquery of one row
+- a unique index with a `where`, when the query includes its condition
 - a `distinct` or `group by` over values the `where` pins
 - a subquery, a `with` query or a view that keeps a key
 
-A unique index on an expression or with a `where` gives `many`.
+A unique index on an expression gives `many`.
 
 </Dialect>
 <Dialect value="ClickHouse">
@@ -754,10 +755,11 @@ No match is a key: ClickHouse enforces no unique key, and a table's primary key 
 
 Also a key match:
 
+- a join on the joined table's key
+- a unique index with a filter, when the query includes it
 - a `top 1`, `top (1)`, or `fetch next 1 rows only`
-- a subquery or a `with` query that keeps a key
 
-A key column SQL Server converts to compare it, such as a `varchar` key compared with a number, gives `many`, and so does a filtered unique index or one SQL Server has disabled.
+A key column SQL Server converts to compare it, such as a `varchar` key compared with a number, gives `many`, and so does a unique index SQL Server has disabled.
 
 </Dialect>
 </DialectTabs>
@@ -1160,38 +1162,61 @@ where exists (select 1 from posts p where p.user_id = u.id and p.published_at > 
 
 ## JSON unions [#json-unions]
 
-A `case` that builds JSON in each branch infers a union of the shapes:
+A `case` that builds JSON in each branch infers a union of the shapes. Text you write, like a `kind`, stays exact, so TypeScript narrows on it:
 
 <InferenceCard>
 
-```sql file="post_links.sql" dialect="postgres"
+```sql file="post_states.sql" dialect="postgres"
 select
   case
-    when published_at is null then jsonb_build_object('draft', title)
-    else jsonb_build_object('id', id, 'title', title)
+    when published_at is null
+      then jsonb_build_object('kind', 'draft', 'title', title)
+    else jsonb_build_object('kind', 'published', 'id', id, 'title', title)
   end as post
 from posts
 order by id
 ```
 
-```sql file="post_links.sql" dialect="mysql"
+```sql file="post_states.sql" dialect="mysql"
 select
   case
-    when published_at is null then json_object('draft', title)
-    else json_object('id', id, 'title', title)
+    when published_at is null
+      then json_object('kind', 'draft', 'title', title)
+    else json_object('kind', 'published', 'id', id, 'title', title)
   end as post
 from posts
 order by id
 ```
 
-```sql file="post_links.sql" dialect="sqlite"
+```sql file="post_states.sql" dialect="sqlite"
 select
   case
-    when published_at is null then json_object('draft', title)
-    else json_object('id', id, 'title', title)
+    when published_at is null
+      then json_object('kind', 'draft', 'title', title)
+    else json_object('kind', 'published', 'id', id, 'title', title)
   end as post
 from posts
 order by id
+```
+
+</InferenceCard>
+
+## Optional JSON keys [#optional-json-keys]
+
+When built JSON leaves out null keys, those keys are optional:
+
+<InferenceCard>
+
+```sql file="user_contacts.sql" dialect="postgres"
+select
+  jsonb_strip_nulls(jsonb_build_object('name', name, 'email', email)) as contact
+from users
+```
+
+```sql file="user_contacts.sql" dialect="sqlserver"
+select
+  json_object('name': name, 'email': email absent on null) as contact
+from users
 ```
 
 </InferenceCard>
@@ -1613,6 +1638,8 @@ where id in (
 ```
 
 </InferenceCard>
+
+On Postgres, writing `where id = any(:ids)` without a cast types each element with the key's [ID type](/docs/postgres#ids). An explicit cast like `:ids::int[]` keeps plain types.
 
 ## Bulk inserts
 

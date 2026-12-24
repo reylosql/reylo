@@ -11,8 +11,10 @@ pub mod capabilities;
 pub mod does;
 pub mod errors;
 pub mod host;
+mod implied;
 pub mod mysql;
 pub mod mysql_derived;
+mod mysql_ids;
 pub mod mysql_json_collation;
 pub mod mysql_keys;
 pub mod mysql_labels;
@@ -21,6 +23,7 @@ pub mod mysql_names;
 pub mod mysql_nulls;
 pub mod mysql_params;
 pub mod mysql_shape;
+mod mysql_tables;
 pub mod mysql_types;
 pub mod schema_fingerprint;
 

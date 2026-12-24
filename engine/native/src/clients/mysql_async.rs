@@ -4,7 +4,7 @@
 
 use crate::{server_errors, AnswerCache, Analysis, AsyncAnswerer, DbError, HostError, HostErrorKind as Kind, ReplayError};
 use ::mysql_async::prelude::Queryable;
-use ::mysql_async::{Conn, DriverError, Statement, Value as My};
+use ::mysql_async::{Conn, DriverError, Row, Statement, Value as My};
 use reylo_engine_core::api::Columns;
 use reylo_engine_core::database::Database;
 use reylo_engine_core::errors::Does;
@@ -44,67 +44,86 @@ const MISREAD: &str = "MySQL reads this statement, but the client Reylo prepares
 /// What a MySQL describe is answered with.
 pub type Describe = <Mysql as Database>::Describe;
 
-/// A session's `character_set_results`, which an analysis runs without: a prepare's column then names
-/// the set of the value itself, an expression's and a view's column's too, where it otherwise names
-/// the one results are sent in. The engine reads MySQL's JSON writer by it, which writes text of a set
-/// whose every character takes two bytes or more as its bytes. Text comes in its own set while it is
-/// held, which need not be UTF-8: a read of it takes bytes.
+/// The settings of a session's an analysis runs without, each with the value to put back.
+///
+/// `character_set_results`, held at NULL: a prepare's column then names the set of the value itself, an
+/// expression's and a view's column's too, where it otherwise names the one results are sent in. The
+/// engine reads MySQL's JSON writer by it, which writes text of a set whose every character takes two
+/// bytes or more as its bytes. Text comes in its own set while it is held, which need not be UTF-8: a
+/// read of it takes bytes.
+///
+/// `sql_select_limit`, held at none: a limit cuts any read of the catalog short with no error, `SHOW
+/// COLUMNS` too, which takes none of its own, and a list cut short says what isn't so, as that a
+/// table's CHECKs are the first few.
 #[derive(Default)]
-pub struct Results(Held);
-
-#[derive(Default)]
-enum Held {
-    /// As the session has it.
-    #[default]
-    No,
-    /// NULL, with the name to put back where the session had one.
-    Yes(Option<String>),
+pub struct Results {
+    held: Vec<(&'static str, String)>,
+    /// Whether every setting is as an analysis runs, so that none is asked for or set again.
+    whole: bool,
 }
 
+/// The `sql_select_limit` of a session that sets none.
+pub(crate) const NO_LIMIT: u64 = u64::MAX;
+
 impl Results {
-    /// Sets it to NULL, unless it is held already. A session that won't say what it has, or that
-    /// refuses NULL, is left as it is, and asked again by the next analysis.
+    /// Sets each that isn't held already. A session that won't say what it has, or refuses a setting,
+    /// keeps its own, and is asked again by the next analysis.
     pub async fn hold(&mut self, conn: &mut Conn) {
-        if let Held::Yes(_) = self.0 {
+        if self.whole {
             return;
         }
-        match conn.query_first::<Option<String>, _>("select @@session.character_set_results").await {
-            // NULL already, which TiDB writes as an empty name.
-            Ok(Some(None)) => self.0 = Held::Yes(None),
-            Ok(Some(Some(name))) if name.is_empty() => self.0 = Held::Yes(None),
-            // A character set's name is letters, digits and underscores.
-            Ok(Some(Some(name))) if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
-                if conn.query_drop("set session character_set_results = NULL").await.is_ok() {
-                    self.0 = Held::Yes(Some(name));
-                }
+        let Some((results, limit)) = own(conn).await else { return };
+        // NULL already, which TiDB writes as an empty name, is nothing to set. A character set's name
+        // is letters, digits and underscores.
+        let results = results.filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).map(|name| ("character_set_results", "NULL".to_string(), name));
+        let limit = limit.map(|limit| ("sql_select_limit", NO_LIMIT.to_string(), limit.to_string()));
+        self.whole = true;
+        for (name, to, own) in results.into_iter().chain(limit) {
+            match set(conn, [(name, to)]).await {
+                Ok(()) => self.held.push((name, own)),
+                Err(_) => self.whole = false,
             }
-            _ => {}
         }
     }
 
     /// Puts back what the session had. Until that succeeds, text still comes in its own set.
     pub async fn restore(&mut self, conn: &mut Conn) -> ::mysql_async::Result<()> {
-        if let Held::Yes(Some(name)) = &self.0 {
-            conn.query_drop(format!("set session character_set_results = {name}")).await.map_err(|e| match e {
-                ::mysql_async::Error::Server(mut e) => {
-                    e.message = format!("cannot put back the session's character_set_results: {}", e.message);
-                    ::mysql_async::Error::Server(e)
-                }
-                e => e,
-            })?;
-        }
-        self.0 = Held::No;
+        set(conn, self.held.iter().map(|(name, own)| (*name, own))).await.map_err(|e| match e {
+            ::mysql_async::Error::Server(mut e) => {
+                let names: Vec<&str> = self.held.iter().map(|(name, _)| *name).collect();
+                e.message = format!("cannot put back the session's {}: {}", names.join(" and "), e.message);
+                ::mysql_async::Error::Server(e)
+            }
+            e => e,
+        })?;
+        *self = Results::default();
         Ok(())
     }
 }
 
+/// A session's `character_set_results`, and its `sql_select_limit` where it has one: `None` where the
+/// server won't say. Read under a limit of its own, which a `sql_select_limit` of 0 leaves.
+pub(crate) async fn own(conn: &mut Conn) -> Option<(Option<String>, Option<u64>)> {
+    let row: Row = conn.query_first("select @@session.character_set_results, @@session.sql_select_limit limit 1").await.ok()??;
+    Some((row.get_opt(0).and_then(Result::ok).flatten(), row.get_opt(1).and_then(Result::ok).filter(|&limit| limit != NO_LIMIT)))
+}
+
+/// Each setting set for the session, in one statement, where there is one.
+pub(crate) async fn set<V: std::fmt::Display>(conn: &mut Conn, to: impl IntoIterator<Item = (&'static str, V)>) -> ::mysql_async::Result<()> {
+    let settings: Vec<String> = to.into_iter().map(|(name, value)| format!("{name} = {value}")).collect();
+    if settings.is_empty() {
+        return Ok(());
+    }
+    conn.query_drop(format!("set session {}", settings.join(", "))).await
+}
+
 /// The analysis of `sql`, its needs answered over `conn`, a connection lent for it: the session's
-/// `character_set_results` ([`Results`]) is put back before this returns, unless a prepare went
-/// unanswered, and where it can't be, the analysis fails with why.
+/// settings ([`Results`]) are put back before this returns, unless a prepare went
+/// unanswered, and where they can't be, the analysis fails with why.
 pub async fn analyze(conn: &mut Conn, sql: &str, cache: &mut AnswerCache<Describe>) -> Result<Analysis, ReplayError<HostError>> {
     let mut results = Results::default();
     let (analysis, _) = replay(conn, &mut results, async |answers| crate::replay::run_async::<Mysql, _>(sql, answers, cache).await).await;
-    // A connection a prepare left unanswered serves nothing more, the setting's restore included.
+    // A connection a prepare left unanswered serves nothing more, the settings' restore included.
     if matches!(&analysis, Err(ReplayError::Host(e)) if e.kind == Kind::Unanswered) {
         return analysis;
     }
@@ -435,14 +454,18 @@ mod tests {
                     assert_eq!(setting(&mut conn).await.as_deref(), own);
                 }
             }
-            // The setting's read answers no row: nothing is set.
-            conn.query_drop("set session sql_select_limit = 0").await.unwrap();
-            let read: Option<Option<String>> = conn.query_first("select @@session.character_set_results").await.unwrap();
-            assert_eq!(read, None);
-            let before = sets(&mut conn).await;
-            let _ = analyze(&mut conn, SQL, &mut AnswerCache::default()).await;
-            assert_eq!(sets(&mut conn).await - before, 0);
-            assert_eq!(setting(&mut conn).await.as_deref(), Some("utf8mb4"));
+            // A limit of the session's is lifted for the analysis too, in a statement of its own, since a
+            // server may refuse one alone, and both are put back in one.
+            for limit in [0, 1] {
+                conn.query_drop(format!("set session sql_select_limit = {limit}")).await.unwrap();
+                let before = sets(&mut conn).await;
+                let analysis = analyze(&mut conn, SQL, &mut AnswerCache::default()).await.unwrap();
+                assert!(analysis.diagnostics.iter().any(|d| d.message.contains("UTF-16")), "{limit}: {:?}", analysis.diagnostics);
+                assert_eq!(sets(&mut conn).await - before, 3);
+                assert_eq!(setting(&mut conn).await.as_deref(), Some("utf8mb4"));
+                let own: Option<u64> = conn.query_first("select @@session.sql_select_limit limit 1").await.unwrap();
+                assert_eq!(own, Some(limit));
+            }
             conn.disconnect().await.unwrap();
         });
     }

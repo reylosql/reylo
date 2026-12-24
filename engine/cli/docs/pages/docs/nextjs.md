@@ -10,7 +10,7 @@ Your server code imports `.sql` files, and the build checks their types.
 | Bundlers | Turbopack, and webpack with `--webpack` |
 | Queries run in | Server components, route handlers and server actions |
 | Edge runtime | A driver that connects over HTTP or WebSockets, such as Neon's |
-| Example | [nextjs](https://github.com/reylosql/reylo/tree/main/examples/nextjs), a Next.js 16.4 app on Postgres with a page, a server action and a route handler |
+| Example | [nextjs](https://github.com/reylosql/reylo/tree/release/examples/nextjs), a Next.js 16.4 app on Postgres with a page, a server action and a route handler |
 
 ```sql
 create table users (

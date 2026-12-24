@@ -82,6 +82,7 @@ static sqlite3_str *gReturning; /* the RETURNING list */
 static sqlite3_str *gUpdateFrom; /* the SELECT SQLite builds for an UPDATE ... FROM, its target first */
 static sqlite3_str *gDdlSelect;  /* a CREATE TABLE ... AS's SELECT, which runs as the table is made */
 static int gCaptured;           /* the first top-level hook has fired */
+static Table *gWritten;         /* the table an INSERT or UPDATE writes, whose columns tables() keys */
 static Select *gInsertSelect;   /* the SELECT or VALUES that feeds the INSERT, about to be coded */
 static int gUpdateFromNext;     /* the statement is an UPDATE ... FROM whose SELECT is not coded yet */
 typedef struct Seen { Table **a; int n, nAlloc; } Seen;
@@ -307,6 +308,118 @@ static void starSuppliers(sqlite3_str *s, Expr *pStar, Select *pSel){
   closeArr(s); sqlite3_str_appendchar(s, 1, ',');
 }
 
+/* ---- keys: which primary key a column's values are ----------------------------------------- */
+
+/* A table's keys, worked out once a statement for each table a column of is read or written, so
+** that a statement reading a wide table, or one of many foreign keys, at many places walks its
+** columns and foreign keys once. */
+typedef struct Keys Keys;
+struct Keys {
+  Table *pTab;
+  int iPk;           /* the column that is the whole of its PRIMARY KEY (primaryKey), or -1 */
+  int iKey;          /* iPk where it is a key of its own (tableKey), or -1 */
+  Table **apKey;     /* per column, the table of the key its values are (columnKey), or 0; made when a column is asked */
+  int *aiKey;        /* and that key's column; -2 for a column a FOREIGN KEY names that takes no key */
+};
+static Keys *gIdKeys;
+static int gnIdKeys, gnIdKeysAlloc;
+
+static void keysReset(void){
+  int i;
+  for(i=0; i<gnIdKeys; i++){ sqlite3_free(gIdKeys[i].apKey); sqlite3_free(gIdKeys[i].aiKey); }
+  gnIdKeys = 0;
+}
+
+/* Whether a table can have a key: an ordinary table of the main schema, the one the replay holds,
+** and not one a WITH query or a subquery makes, which the statement owns. */
+static int keyedTable(Table *pTab){
+  return IsOrdinaryTable(pTab) && (pTab->tabFlags & TF_Ephemeral)==0 && sqlite3SchemaToIndex(gDb, pTab->pSchema)==0;
+}
+
+/* The column of a keyedTable that is the whole of its PRIMARY KEY: its INTEGER PRIMARY KEY, which
+** is the rowid, or else the one column of the index SQLite makes for the key. -1 where it has none
+** or a key of several columns. */
+static int primaryKey(Table *pTab){
+  Index *pIdx;
+  if( pTab->iPKey>=0 ) return pTab->iPKey;
+  for(pIdx=pTab->pIndex; pIdx && !IsPrimaryKeyIndex(pIdx); pIdx=pIdx->pNext){}
+  return pIdx==0 || pIdx->nKeyCol!=1 ? -1 : pIdx->aiColumn[0];
+}
+
+/* The entry of gIdKeys for pTab, made on its first ask; -1 when memory runs out. Its iKey is its
+** primaryKey where no FOREIGN KEY of the table names that column, whose values would be another
+** key's too. */
+static int keysAt(Table *pTab){
+  int i, j;
+  FKey *pFKey;
+  for(i=0; i<gnIdKeys; i++) if( gIdKeys[i].pTab==pTab ) return i;
+  if( gnIdKeys==gnIdKeysAlloc ){
+    int nAlloc = gnIdKeysAlloc ? 2*gnIdKeysAlloc : 16;
+    Keys *a = (Keys*)sqlite3_realloc64(gIdKeys, sizeof(Keys)*(sqlite3_uint64)nAlloc);
+    if( a==0 ) return -1;
+    gIdKeys = a; gnIdKeysAlloc = nAlloc;
+  }
+  i = gnIdKeys++;
+  gIdKeys[i].pTab = pTab;
+  gIdKeys[i].iPk = keyedTable(pTab) ? primaryKey(pTab) : -1;
+  gIdKeys[i].iKey = gIdKeys[i].iPk;
+  gIdKeys[i].apKey = 0;
+  gIdKeys[i].aiKey = 0;
+  for(pFKey=gIdKeys[i].iPk<0 ? 0 : pTab->u.tab.pFKey; pFKey; pFKey=pFKey->pNextFrom){
+    for(j=0; j<pFKey->nCol; j++) if( pFKey->aCol[j].iFrom==gIdKeys[i].iPk ) gIdKeys[i].iKey = -1;
+  }
+  return i;
+}
+
+/* The single-column PRIMARY KEY whose values column iCol of pTab holds, as its column, with its
+** table in *ppKey: the table's own (iKey), or the key of the table the column's one FOREIGN KEY
+** references, where that FOREIGN KEY is of the column alone and names the key's column or no
+** column, and the column is not the table's own primaryKey. -1 for any other column; and for a
+** generated one, whose values its expression computes. */
+static int columnKey(Table *pTab, int iCol, Table **ppKey){
+  int k = keysAt(pTab), i, j;
+  if( k<0 || !keyedTable(pTab) || (pTab->aCol[iCol].colFlags & COLFLAG_GENERATED)!=0 ) return -1;
+  if( gIdKeys[k].apKey==0 ){
+    int iKey = gIdKeys[k].iKey, iPk = gIdKeys[k].iPk;
+    Table **apKey = (Table**)sqlite3_malloc64(sizeof(Table*)*(sqlite3_uint64)pTab->nCol);
+    int *aiKey = (int*)sqlite3_malloc64(sizeof(int)*(sqlite3_uint64)pTab->nCol);
+    FKey *pFKey;
+    if( apKey==0 || aiKey==0 ){ sqlite3_free(apKey); sqlite3_free(aiKey); return -1; }
+    for(i=0; i<pTab->nCol; i++){ apKey[i] = 0; aiKey[i] = -1; }
+    if( iKey>=0 ){ apKey[iKey] = pTab; aiKey[iKey] = iKey; }
+    for(pFKey=pTab->u.tab.pFKey; pFKey; pFKey=pFKey->pNextFrom){
+      for(j=0; j<pFKey->nCol; j++){
+        int c = pFKey->aCol[j].iFrom, p;
+        Table *pParent;
+        if( pFKey->nCol!=1 || aiKey[c]!=-1 || c==iPk ){ apKey[c] = 0; aiKey[c] = -2; continue; }
+        pParent = (Table*)sqlite3HashFind(&pTab->pSchema->tblHash, pFKey->zTo);
+        p = pParent ? keysAt(pParent) : -1;
+        p = p<0 ? -1 : gIdKeys[p].iKey;
+        if( p<0 || (pFKey->aCol[0].zCol && sqlite3StrICmp(pFKey->aCol[0].zCol, pParent->aCol[p].zCnName)!=0) ){ apKey[c] = 0; aiKey[c] = -2; continue; }
+        apKey[c] = pParent; aiKey[c] = p;
+      }
+    }
+    gIdKeys[k].apKey = apKey; gIdKeys[k].aiKey = aiKey;
+  }
+  if( gIdKeys[k].apKey[iCol]==0 ) return -1;
+  *ppKey = gIdKeys[k].apKey[iCol];
+  return gIdKeys[k].aiKey[iCol];
+}
+
+/* The member "key": the key whose values column iCol of pTab holds (columnKey), as its table and
+** column, as their DDL spells them, and the key's affinity; null for none. */
+static void keyMember(sqlite3_str *s, Table *pTab, int iCol){
+  Table *pKey = 0;
+  int k = columnKey(pTab, iCol, &pKey);
+  key(s, "key");
+  if( k<0 ){ sqlite3_str_appendall(s, "null,"); return; }
+  sqlite3_str_appendchar(s, 1, '{');
+  kv_str(s, "table", pKey->zName);
+  kv_str(s, "column", pKey->aCol[k].zCnName);
+  kv_str(s, "affinity", affName(pKey->aCol[k].affinity));
+  closeObj(s); sqlite3_str_appendchar(s, 1, ',');
+}
+
 /* The provenance members of a column reference (the object is already open). One SQLite resolved
 ** to no Table has a null "table" and no member after it. */
 static void columnRef(sqlite3_str *s, Expr *p, Select *pSel){
@@ -325,6 +438,7 @@ static void columnRef(sqlite3_str *s, Expr *p, Select *pSel){
     kv_bool(s, "rowid", 1);
     kv_bool(s, "generated", 0);
     kv_bool(s, "subtype", 0);
+    key(s, "key"); sqlite3_str_appendall(s, "null,");
   }else{
     Column *pCol = &pTab->aCol[iCol];
     kv_str(s, "column", pCol->zCnName);
@@ -338,6 +452,8 @@ static void columnRef(sqlite3_str *s, Expr *p, Select *pSel){
     kv_bool(s, "rowid", p->iColumn<0 || iCol==pTab->iPKey);
     kv_bool(s, "generated", (pCol->colFlags & COLFLAG_GENERATED)!=0);
     kv_bool(s, "subtype", (pCol->colFlags & COLFLAG_VIRTUAL) && callsOrReadsGenerated(pTab, sqlite3ColumnExpr(pTab, pCol)));
+    /* The value a USING or NATURAL join merges is either side's, and so no one key's. */
+    if( p->bMerged ){ key(s, "key"); sqlite3_str_appendall(s, "null,"); }else keyMember(s, pTab, iCol);
   }
   kv_bool(s, "outer", ExprHasProperty(p, EP_CanBeNull) || (p->op==TK_COLUMN && outerCursor(pSel, p->iTable)));
   kv_bool(s, "strict", (pTab->tabFlags & TF_Strict)!=0);
@@ -431,9 +547,9 @@ static void expr(sqlite3_str *s, Expr *p, Select *pSel){
   /* SQLite moves every ON term into the WHERE; one from an outer join's ON says so, and names the
   ** cursor of the join's right side, which the term restricts without removing a row. */
   kv_bool(s, "outerOn", ExprHasProperty(p, EP_OuterON));
-  if( ExprHasProperty(p, EP_OuterON) ) kv_int(s, "join", p->w.iJoin);
-  /* One from an inner join's ON, which a RIGHT or FULL JOIN after it does not apply to the rows it
-  ** null-extends. */
+  if( ExprHasProperty(p, EP_OuterON|EP_InnerON) ) kv_int(s, "join", p->w.iJoin);
+  /* One from an inner join's ON, which names its join's right side too: a RIGHT or FULL JOIN after it
+  ** does not apply it to the rows it null-extends. */
   kv_bool(s, "innerOn", ExprHasProperty(p, EP_InnerON));
   if( indexed(p) ) kv_bool(s, "indexed", 1);
   switch( op ){
@@ -882,6 +998,7 @@ static void insertHook(Parse *pParse, Table *pTab, IdList *pColumn, ExprList *pL
   int i, n;
   if( skipHook(pParse) || gCaptured ) return;
   gCaptured = 1;
+  gWritten = pTab;
   tableSeen(pTab);
   sqlite3_str_appendchar(gDml, 1, '{');
   kv_str(gDml, "kind", "insert");
@@ -919,6 +1036,7 @@ static void updateHook(Parse *pParse, Table *pTab, ExprList *pChanges, Expr *pWh
     return;
   }
   gCaptured = 1;
+  gWritten = pTab;
   tableSeen(pTab);
   sqlite3_str_appendchar(gDml, 1, '{');
   kv_str(gDml, "kind", pUpsert ? "upsert" : "update");
@@ -1156,12 +1274,37 @@ static int hasDefault(Table *pTab, Column *pCol){
   return pDflt==0 || pDflt->op!=TK_NULL;
 }
 
+/* The columns of each unique index of the table that has plain columns alone: of the partial ones,
+** each beside its WHERE, whose rows alone it tells apart, or of the others. */
+static void indexKeys(sqlite3_str *s, Table *pTab, int bPartial){
+  Index *pIdx;
+  int k;
+  for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){
+    int ok = pIdx->onError!=OE_None && (pIdx->pPartIdxWhere!=0)==bPartial && !pIdx->bHasExpr;
+    for(k=0; ok && k<pIdx->nKeyCol; k++) if( pIdx->aiColumn[k]<0 ) ok = 0;
+    /* A comparison of the column uses the column's collation: an index under another one bounds
+    ** it only when the column's is BINARY, which tells every value apart (NOCASE does not). */
+    for(k=0; ok && k<pIdx->nKeyCol; k++){
+      const char *zColl = sqlite3ColumnColl(&pTab->aCol[pIdx->aiColumn[k]]);
+      const char *zIdxColl = pIdx->azColl[k];
+      if( zColl==0 ) zColl = sqlite3StrBINARY;
+      if( zIdxColl==0 ) zIdxColl = sqlite3StrBINARY;
+      if( sqlite3StrICmp(zColl, zIdxColl)!=0 && sqlite3StrICmp(zColl, sqlite3StrBINARY)!=0 ) ok = 0;
+    }
+    if( !ok ) continue;
+    if( bPartial ){ sqlite3_str_appendchar(s, 1, '{'); key(s, "columns"); }
+    sqlite3_str_appendchar(s, 1, '[');
+    for(k=0; k<pIdx->nKeyCol; k++){ js(s, pTab->aCol[pIdx->aiColumn[k]].zCnName); sqlite3_str_appendchar(s, 1, ','); }
+    closeArr(s); sqlite3_str_appendchar(s, 1, ',');
+    if( bPartial ){ key(s, "where"); expr(s, pIdx->pPartIdxWhere, 0); closeObj(s); sqlite3_str_appendchar(s, 1, ','); }
+  }
+}
+
 static void tables(sqlite3_str *s){
-  int t, i, k;
+  int t, i;
   sqlite3_str_appendchar(s, 1, '{');
   for(t=0; t<gTables.n; t++){
     Table *pTab = gTables.a[t];
-    Index *pIdx;
     u8 *aRefused;
     key(s, pTab->zName); sqlite3_str_appendchar(s, 1, '{');
     kv_bool(s, "strict", (pTab->tabFlags & TF_Strict)!=0);
@@ -1186,6 +1329,8 @@ static void tables(sqlite3_str *s){
       ** by no INSERT. */
       kv_bool(s, "generated", (pCol->colFlags & COLFLAG_GENERATED)!=0);
       kv_bool(s, "hasDefault", hasDefault(pTab, pCol));
+      /* A parameter is written whole only to a column of the table an INSERT or UPDATE writes. */
+      if( pTab==gWritten ) keyMember(s, pTab, i);
       closeObj(s); sqlite3_str_appendchar(s, 1, ',');
     }
     sqlite3_free(aRefused);
@@ -1194,24 +1339,11 @@ static void tables(sqlite3_str *s){
     key(s, "uniqueKeys"); sqlite3_str_appendchar(s, 1, '[');
     if( pTab->iPKey>=0 ){ sqlite3_str_appendchar(s, 1, '['); js(s, pTab->aCol[pTab->iPKey].zCnName); sqlite3_str_appendall(s, "],"); }
     else if( !(pTab->tabFlags & TF_WithoutRowid) && rowidName(pTab) ){ sqlite3_str_appendchar(s, 1, '['); js(s, rowidName(pTab)); sqlite3_str_appendall(s, "],"); }
-    for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){
-      int ok = pIdx->onError!=OE_None && pIdx->pPartIdxWhere==0 && !pIdx->bHasExpr;
-      for(k=0; ok && k<pIdx->nKeyCol; k++) if( pIdx->aiColumn[k]<0 ) ok = 0;
-      /* A comparison of the column uses the column's collation: an index under another one bounds
-      ** it only when the column's is BINARY, which tells every value apart (NOCASE does not). */
-      for(k=0; ok && k<pIdx->nKeyCol; k++){
-        const char *zColl = sqlite3ColumnColl(&pTab->aCol[pIdx->aiColumn[k]]);
-        const char *zIdxColl = pIdx->azColl[k];
-        if( zColl==0 ) zColl = sqlite3StrBINARY;
-        if( zIdxColl==0 ) zIdxColl = sqlite3StrBINARY;
-        if( sqlite3StrICmp(zColl, zIdxColl)!=0 && sqlite3StrICmp(zColl, sqlite3StrBINARY)!=0 ) ok = 0;
-      }
-      if( !ok ) continue;
-      sqlite3_str_appendchar(s, 1, '[');
-      for(k=0; k<pIdx->nKeyCol; k++){ js(s, pTab->aCol[pIdx->aiColumn[k]].zCnName); sqlite3_str_appendchar(s, 1, ','); }
-      closeArr(s); sqlite3_str_appendchar(s, 1, ',');
-    }
+    indexKeys(s, pTab, 0);
     closeArr(s); sqlite3_str_appendchar(s, 1, ',');
+    key(s, "partialKeys"); sqlite3_str_appendchar(s, 1, '['); indexKeys(s, pTab, 1); closeArr(s); sqlite3_str_appendchar(s, 1, ',');
+    /* The CHECKs every row of the table passed. */
+    key(s, "checks"); exprList(s, pTab->pCheck, 0); sqlite3_str_appendchar(s, 1, ',');
     closeObj(s); sqlite3_str_appendchar(s, 1, ',');
   }
   closeObj(s);
@@ -2274,8 +2406,8 @@ static char *missingSchema(const char *zSql, const char *zMsg, int *piOfst, int 
 
 /* The version of the tree's format, reylo_sqlite_analyze's first member: TREE_VERSION in
 ** src/sqlite_tree.rs, which refuses a tree of another. A change to what either side reads or writes
-** moves both. */
-#define REYLO_TREE_VERSION 11
+** moves both. Each line names what its version changed, so that two branches that move it conflict. */
+#define REYLO_TREE_VERSION 13 /* key: whose primary key a column holds */
 
 /*
 ** Analyzes one statement against the schema DDL, with the host's scalar functions (azFn[i] taking
@@ -2309,7 +2441,7 @@ char *reylo_sqlite_analyze(
     return sqlite3_str_finish(out);
   }
   gStmt = sqlite3_str_new(0); gDml = sqlite3_str_new(0); gReturning = sqlite3_str_new(0); gUpdateFrom = sqlite3_str_new(0); gDdlSelect = sqlite3_str_new(0);
-  gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gTables.n = 0; gVirtual.n = 0; gViews.n = 0; gHostCall = 0; gnUnsafe = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0; gArm = 0; gnArms = 0;
+  gCaptured = 0; gWritten = 0; gInsertSelect = 0; gUpdateFromNext = 0; gTables.n = 0; gVirtual.n = 0; gViews.n = 0; keysReset(); gHostCall = 0; gnUnsafe = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0; gArm = 0; gnArms = 0;
   gKeys = -1;
   gHost = azHost; gnHost = nHost; gExtra = azFn; gnExtra = nFn; gnDenied = 0; gDeniedView = 0; gDeniedFn = 0; gPragma = 0;
   sqlite3_set_authorizer(gDb, statementAuth, 0);
@@ -2399,6 +2531,7 @@ char *reylo_sqlite_analyze(
   for(i=0; i<gnUnsafe; i++) sqlite3_free(gUnsafe[i]);
   gnUnsafe = 0;
   gHost = gExtra = 0; gnHost = gnExtra = 0;
+  keysReset();
   if( gReplay->bChanged ) replayDrop(gReplay);
   gReplay = 0; gDb = 0;
   return sqlite3_str_finish(out);

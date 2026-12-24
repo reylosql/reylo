@@ -1,0 +1,56 @@
+active.sql: many () -> { note: varchar(≤20), reason: varchar(≤20)? }
+active_bare.sql: many () -> { note: varchar(≤20), reason: varchar(≤20)? }
+active_true.sql: many () -> { note: varchar(≤20), reason: varchar(≤20)? }
+agree.sql: many () -> { archived_by: varchar(≤20), published_at: varchar(≤20) }
+agree_other.sql: many () -> { archived_by: varchar(≤20)? }
+any_contact.sql: many () -> { phone: varchar(≤20)?, email: varchar(≤20)? }
+binary_c.sql: many () -> { name: varchar(≤20) }
+binary_ch.sql: many () -> { name: varchar(≤20)? }
+by_param.sql: many (status: varchar) -> { published_at: varchar(≤20)? }
+derived.sql: many () -> { published_at: varchar(≤20) }
+derived_with.sql: at_most_one () -> { published_at: varchar? }
+draft.sql: many () -> { published_at: varchar(≤20)? }
+draft_capital.sql: many () -> { published_at: varchar(≤20)? }
+draft_padded.sql: many () -> { published_at: varchar(≤20)? }
+either.sql: many () -> { status: varchar(≤20), published_at: varchar(≤20)? }
+either_branch.sql: many () -> { radius: int?, side: int? }
+enum_free.sql: many () -> { invoice: varchar(≤20)? }
+enum_paid.sql: many () -> { invoice: varchar(≤20) }
+flag_agrees.sql: many () -> { note: varchar(≤20)? }
+flag_beside_kind.sql: many () -> { note: varchar(≤20) }
+flag_beside_null.sql: many () -> { note: varchar(≤20)? }
+flag_kind_null.sql: many () -> { note: varchar(≤20)? }
+free_branch.sql: many () -> { radius: int?, side: int? }
+hungarian_cscs.sql: many () -> { name: varchar(≤20)? }
+in_expression.sql: many () -> { at: varchar? }
+inactive.sql: many () -> { note: varchar(≤20)?, reason: varchar(≤20) }
+inactive_bare.sql: many () -> { note: varchar(≤20)?, reason: varchar(≤20) }
+joined.sql: many () -> { published_at: varchar(≤20), name: varchar(≤20)? }
+json_object.sql: many () -> { doc: json { at: string?, status: string } }
+json_object_tested.sql: many () -> { doc: json { at: string?, status: string } }
+json_tagged.sql: many () -> { doc: json { type: 'post', at: string? } }
+json_tagged_any.sql: many () -> { doc: json { type: 'post', at: string? } }
+left_join.sql: many () -> { published_at: varchar(≤20)? }
+left_join_where.sql: many () -> { published_at: varchar(≤20) }
+level_any.sql: many () -> { note: varchar(≤20)? }
+listed.sql: many () -> { published_at: varchar(≤20) }
+lithuanian_c.sql: many () -> { name: varchar(≤20)? }
+no_email.sql: many () -> { phone: varchar(≤20) }
+not_a_branch.sql: many () -> { radius: int?, side: int? }
+not_draft.sql: many () -> { published_at: varchar(≤20) }
+not_one.sql: many () -> { note: varchar(≤20)?, reason: varchar(≤20)? }
+numbers_agree.sql: many () -> { reason: varchar(≤20)? }
+numbers_equal.sql: many () -> { reason: varchar(≤20)? }
+numbers_listed.sql: many () -> { reason: varchar(≤20)? }
+numbers_unequal.sql: many () -> { note: varchar(≤20)? }
+one_branch.sql: many () -> { radius: int, side: int? }
+other_branch.sql: many () -> { radius: int?, side: int }
+padded_draft.sql: many () -> { published_at: varchar(≤20)? }
+padded_queued.sql: many () -> { published_at: varchar(≤20) }
+published.sql: many () -> { published_at: varchar(≤20) }
+roman_collation.sql: many () -> { name: varchar(≤20)? }
+shift_off.sql: many () -> { phone: varchar(≤20)? }
+shift_on.sql: many () -> { phone: varchar(≤20) }
+side_known.sql: many () -> { radius: int?, side: int }
+swedish_wip.sql: many () -> { name: varchar(≤20) }
+zero_date.sql: many () -> { note: varchar(≤20)? }

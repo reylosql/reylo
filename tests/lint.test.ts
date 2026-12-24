@@ -82,6 +82,73 @@ test("lint marks no line for a statement of no file, which the last line covers"
   assert.equal(run.stdout, "✓ No errors or missing indexes in 1 statement\n");
 });
 
+test("SQLite: lint and analyze check the collation a filter or join compares by", () => {
+  const root = project(undefined, "create table events (id integer primary key, pid text, name text) strict; create table parents (id text primary key) strict; create index folded on events (pid collate nocase);");
+  const check = (sql: string, missing?: "filter" | "join") => {
+    for (const command of ["lint", "analyze"]) {
+      const run = spawnSync(nativeBinary(), [command, "-"], { cwd: root, env: inherited(), input: sql + "\n", encoding: "utf8" });
+      const out = command === "lint" ? run.stdout : run.stderr;
+      assert.equal(run.status, command === "lint" && missing ? 1 : 0, run.stdout + run.stderr);
+      if (missing) assert.ok(out.includes(`SQLite reads every row of events: no index serves its ${missing} on pid`), out);
+      else assert.doesNotMatch(out, /reads every row|stopped planning/);
+    }
+  };
+  const filter = "select id from events where pid = :p";
+  const either = "select name from events where id = 1 or pid = :p";
+  const cast = "select name from events where cast(id as text) = '1' and pid = :p";
+  const joined = "select name from parents cross join events on parents.id = events.pid where parents.id > :p";
+  check(filter, "filter");
+  check(either, "filter");
+  check(cast, "filter");
+  check(joined, "join");
+  check("select name from events where pid collate nocase = :p");
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("create index exact on events (pid)");
+  db.close();
+  check(filter);
+  check(either);
+  check(cast);
+  check(joined);
+  const converted = "select name from events where cast(pid as text) = :p";
+  check(converted, "filter");
+  const alias = "select name from (select name, cast(pid as text) as k from events) where k = 'a'";
+  const covering = new DatabaseSync(join(root, "app.db"));
+  covering.exec("create index second on events (name, cast(pid as text))");
+  covering.close();
+  check(alias, "filter");
+  const indexed = new DatabaseSync(join(root, "app.db"));
+  indexed.exec("drop index second; create index converted on events (cast(pid as text)); create table tags (k text) strict; insert into events (pid) values ('a'), ('a'), ('a'); analyze");
+  indexed.close();
+  check(alias);
+  check(converted);
+  check("select cast(pid as varchar) as pid from events not indexed where events.pid is not null and cast(pid as text) = 'a'");
+  check("select cast(pid as text) as pid from events not indexed where events.pid is not null and cast(pid as varchar) = 'a'", "filter");
+  check("select cast(pid as varchar) as k, (select count(*) from tags) as n from events where k = 'a' or cast(pid as text) = 'b'", "filter");
+  check("select name from events where cast(pid as TEXT) = :p", "filter");
+  check("select name, cast(pid as integer) as display from events where cast(pid as text) = 'a'");
+  check("select name, cast(pid as text) as display from events where cast(pid as integer) = :p", "filter");
+  const folded = new DatabaseSync(join(root, "app.db"));
+  folded.exec("create index folded_cast on events (cast(pid as text) collate nocase); create table archive (pid text, name text) strict; create index archive_cast on archive (cast(pid as text) collate nocase); analyze");
+  folded.close();
+  check("select cast(pid as text) from events where cast(pid collate nocase as text) = 'a'", "filter");
+  const events = "select name, cast(pid collate nocase as text) as k from events";
+  const archive = "select name, cast(pid as text) as k from archive";
+  for (const body of [`${events} union all ${archive}`, `${archive} union all ${events}`]) {
+    check(`select name from (${body}) where k collate nocase = 'a'`, "filter");
+  }
+  const audited = new DatabaseSync(join(root, "app.db"));
+  audited.exec("create trigger audit_update after update on events begin insert into archive values (new.pid, new.name); end");
+  audited.exec("create view editable as select id, pid, name from events");
+  audited.exec("create trigger change instead of update on editable begin update events set name = new.name where id = old.id; end");
+  audited.exec("create trigger remove instead of delete on editable begin delete from events where id = old.id; end");
+  audited.close();
+  check("update events set name = 'b' where cast(pid as text) = 'a'");
+  check("update events set name = 'b' where cast(pid as TEXT) = 'a'", "filter");
+  check("delete from editable where cast(pid as text) = 'a'");
+  check("update editable set name = 'b' where cast(pid as text) = 'a'");
+  check("update editable set name = 'b' where cast(pid as TEXT) = 'a'", "filter");
+});
+
 test("SQLite: lint and analyze report the same filter columns once across a union", () => {
   const root = project(undefined, "create table events (kind text, source text) strict");
   writeFileSync(join(root, "events.sql"), "select * from events where kind = :k and source = :s union all select * from events where source = :other_s and kind = :other_k\n");

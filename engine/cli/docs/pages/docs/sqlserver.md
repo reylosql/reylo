@@ -186,7 +186,37 @@ Each SQL Server type has one TypeScript type:
 | `datetimeoffset` | `string` | `"2026-10-20T10:00:00.123+05:30"` |
 | `for json` subquery | inferred object or array | `[{ id: 1, total: 12.5 }]` |
 
+A column limited by `check (status in ('open', 'paid'))` is still a `string`. SQL Server ignores trailing spaces when it compares strings, so `'open '` passes that check.
+
 A `uniqueidentifier` comes back in capitals, as SQL Server writes it. A `char`, `varchar`, or `text` column in a `_UTF8` collation can hold ill-formed UTF-8 bytes. SQL Server refuses `0xFF` yet stores `0xEDA080`, `0x618062`, and `0xF4908080`. Calling `.run()` returns them as `U+FFFD`, so use `cast(v as varbinary(100))` to read the raw bytes.
+
+### IDs
+
+In TypeScript, an unambiguous foreign key takes the ID type of its primary key:
+
+`main.ts`:
+
+```ts
+import orders from "./ss_user_orders.sql";
+
+const rows = await db.run(orders, { user: 42 });
+//    ^? const rows: {
+//           id: Id<bigint, "dbo.orders.id">;
+//           user_id: Id<number, "dbo.users.id">;
+//       }[]
+```
+
+`ss_user_orders.sql`:
+
+```sql
+select id, user_id from orders where user_id = @user
+```
+
+Reylo distinguishes single-column integer, character, and `uniqueidentifier` primary keys. Each key is named `schema.table.column`. A parameter takes the key's ID type when you write it to the column or compare the two with `=`, `<>`, `in`, or `not in`. The foreign key must be enabled and trusted.
+
+A statement keeps plain types throughout when it's a `merge`, has a `with` or a `union`, or reads anything in its `from` but the database's own tables and views. So does a batch of several statements. A parameter is plain too in a subquery, in an `insert … select`, or in an `insert` that doesn't list its columns.
+
+You can pass a plain value or an ID of the right type. Composite and alternate unique keys keep plain types. So do casts, expressions, and views. Widening an ID to a plain primitive loses the distinction. To turn off the check for a project, set [`js.brand_ids`](https://reylo.dev/docs/configuration#jsbrand_ids) to `false`.
 
 ### Decimals
 
@@ -199,7 +229,7 @@ import totals from "./ss_totals.sql";
 
 const sums = await db.run(totals);
 //    ^? const sums: {
-//           user_id: number;
+//           user_id: Id<number, "dbo.users.id">;
 //           spent: string;
 //           orders: bigint;
 //       }[]
@@ -226,7 +256,7 @@ import recentOrders from "./ss_recent_orders.sql";
 
 const recent = await db.run(recentOrders, { since: "2026-10-01T00:00:00Z" });
 //    ^? const recent: {
-//           id: bigint;
+//           id: Id<bigint, "dbo.orders.id">;
 //           placed_at: string;
 //           ships_on: string | null;
 //       }[]
@@ -249,6 +279,7 @@ Each column can be null unless Reylo can tell it never is ([Inference](https://r
 - **The server's description.** Reylo starts from whether SQL Server describes each column as nullable. SQL Server marks most computed expressions nullable, such as `upper(name)`.
 - **Expressions over columns that are never null** are never null, such as `upper(u.name)` or `total * 2`. That holds with `ANSI_WARNINGS` on, as `mssql` sets it. An overflow then fails instead of giving `NULL`.
 - **A `where` test** makes its column non-null, even across a `left join`: `where o.total > @min` rules out a missing order.
+- **Check constraints.** A column is non-null wherever a check would fail if it were null. With `check (kind <> 'service' or name is not null)`, `name` is non-null under `where kind = 'service'`. The same goes for `check (kind = 'circle' and radius is not null or kind = 'square' and side is not null)`. Write the kind as a literal, since Reylo doesn't know a parameter's value. This covers a `select` from one table with a `where`, and inner and left joins where some column equals a value, as `kind = 'service'` does. Reylo doesn't read the checks of a join with `top 1`. A check added or enabled `with nocheck` doesn't count.
 - **Counts and rankings** are never null: `count(*)`, `count_big(*)`, `row_number()`, and `rank()`.
 - **Aggregates over non-empty groups.** With a non-null argument, `sum`, `avg`, `min`, `max`, and `string_agg` infer non-null when every group holds a row. That includes `string_agg` with `within group (order by …)`. It holds for a plain `group by`, a positive-count `having`, or a `select` with no `from` and no `where`. Groupings with `rollup`, `cube`, `grouping sets`, or `group by all` leave them nullable. For example, `select max(total) as largest from orders having count(*) > 0` infers a non-null `largest`. Calling `.run()` still returns a row or `null`.
 - **Window functions.** Over a window, `sum`, `avg`, `min`, `max`, `first_value`, and `last_value` infer non-null when their argument is non-null. That requires no frame clause, or a frame spanning the current row such as `rows between 1 preceding and 1 following`. Named windows like `over w` and frames that can be empty, such as `rows between 1 following and 2 following`, leave them nullable.
@@ -282,11 +313,14 @@ left join orders o on o.user_id = u.id
 Reylo infers how many rows a query returns from its keys, aggregates, and `top`:
 
 - **A key**: `where id = @id` on a primary key or a unique key returns at most one row. It doesn't count when SQL Server converts the key to a type where two keys can be equal. Compared with a number, the `varchar` keys `'01'` and `'1'` both equal `1`. Compared with a `real`, the `int` keys `16777216` and `16777217` are equal too.
+- **A filtered unique index** counts when the query includes the index's filter, such as `deleted_at is null`. The filter can test for null, or use `=`, `<>`, or `in` with strings and whole numbers. When it's just `code is not null`, `where code = @code` is enough.
+- **A join on keys** returns at most one row: `where o.id = @id` finds the order, and `on u.id = o.user_id` its user. Inner and left joins count. The columns compared must share a type and a collation, or both be integers.
+- **A read of the past** with `for system_time as of` returns any number of rows, even by a key. Two transactions that overlap can leave two rows with the same key at one instant. Add `top 1` to get a row or `null`.
 - **A `top 1`**, `top (1)`, or `fetch next 1 rows only` returns at most one row.
 - **An aggregate** with no `group by` returns exactly one row. A `having` or `offset` clause, or a `top` that can be 0, lowers it to at most one.
 - **An aggregate in a subquery** reading only outer columns aggregates the outer query, such as `count(c.id)` in `(select count(c.id) from orders)`. The subquery returns a row per row it reads unless limited by `top 1` or `fetch next 1 rows only`. As a scalar column it can be `null`, and without that limit `without_array_wrapper` types it as a string instead of one object.
 - **A rollup or cube**: `group by rollup (…)` or `cube (…)` returns any number of rows even on a key lookup, because SQL Server adds total rows. Queries with `grouping sets`, `with rollup`, or `group by all` also return any number of rows. A plain `group by` on a key lookup still returns at most one row. A `top 1` or `fetch next 1 rows only` still limits `rollup (…)` or `cube (…)` to at most one.
-- **A write with `output`** returns what it outputs. An `insert … values` of one row returns one row, or at most one where a unique index ignores duplicates. An `update` or `delete` matching a unique key as above returns at most one row. Any other `update`, `delete`, or `merge` returns any number. A write with no `output` returns nothing, or the rows a trigger on its table returns.
+- **A write with `output`** returns what it outputs. An `insert … values` of one row returns one row, or at most one where a unique index ignores duplicates. An `update` or `delete` of one table that matches a unique key returns at most one row. Any other `update`, `delete`, or `merge` returns any number. A write with no `output` returns nothing, or the rows a trigger on its table returns.
 
 Inserting one row with `output` returns that single row:
 
@@ -297,7 +331,7 @@ import addUser from "./ss_add_user.sql";
 
 const user = await db.run(addUser, { name: "Ada", email: "ada@example.com" });
 //    ^? const user: {
-//           id: number;
+//           id: Id<number, "dbo.users.id">;
 //           created_at: string;
 //       }
 ```
@@ -414,7 +448,7 @@ import ordersByUser from "./ss_orders_by_user.sql";
 
 const users = await db.run(ordersByUser);
 //    ^? const users: {
-//           id: number;
+//           id: Id<number, "dbo.users.id">;
 //           name: string;
 //           orders: {
 //               id: number;
@@ -440,11 +474,12 @@ from users u
 
 How Reylo infers nested JSON shapes:
 
-- **A NULL value leaves its key out** of the object, so a nullable column's key is optional. With `include_null_values`, it's `null` instead.
+- **A NULL value leaves its key out** of the object, so a nullable column's key is optional. With `include_null_values`, it's `null` instead. In SQL Server 2022's `json_object`, a NULL value is `null` too, and `absent on null` leaves its key out.
 - **Over no rows the subquery is NULL.** Wrap it in `isnull(…, '[]')` for an empty array.
 - **A name with dots**, as `o.total as [amount.value]`, nests its last part in objects named by the others.
 - **One object** instead of an array comes from `without_array_wrapper`, where the subquery returns at most one row, as with `top 1`. A `root('name')` wraps the whole in an object of that key.
 - **Inside a document**, a nested `for json` subquery is written as the JSON it builds. So are `json_query(…)` and `isnull(…, '[]')` of one, and SQL Server 2022's `json_object` and `json_array`. A `without_array_wrapper` subquery there, or `isnull` of one, is a string unless `json_query(…)` wraps it. So is any other text. A decimal keeps its exact digits as a string, as in a column. A `bigint` is a JSON number, and a `bit` is `true` or `false`. Dates, times, and binary data are strings.
+- **Text and numbers you write** keep their column's type, as they do outside JSON: `'kind': 'card'` is `{ kind: string }`.
 - **A `case` or `iif`** is text, even when every branch builds JSON. At the top it's a `string`, and inside a document it's written as one.
 - **JSON array aggregates** on SQL Server 2025 and Azure SQL return parsed arrays with typed items, including built objects. A `json_arrayagg(v order by id)` call skips SQL nulls unless `null on null`, returning `[]` if all are skipped. Over zero rows it returns `null`. A plain `select json_arrayagg(v) as xs from t` without `group by`, `having` or `top` returns one row. Decimals keep exact digits as strings, and unsafe `bigint` values inside it throw.
 - **Floats inside JSON** keep 16 significant digits for `float` and 8 for `real`. So `0.30000000000000004` comes back as `0.3`, and the largest `float` comes back as `Infinity`. Use `convert(varchar(30), d, 3)` to write all 17 digits as text.
@@ -531,6 +566,10 @@ What Reylo can't type or run on SQL Server yet, and what to do instead:
 | Limit | Instead |
 | --- | --- |
 | Reading `decimal`, `numeric`, `money`, `smallmoney`, or `datetimeoffset` columns at runtime | Waits on tedious ([tediousjs/tedious#1839](https://github.com/tediousjs/tedious/pull/1839), [tediousjs/tedious#1840](https://github.com/tediousjs/tedious/pull/1840)); `.run()` throws on them until both ship |
+| A connection your app sets to `read uncommitted`, which can read a row before SQL Server refuses it for breaking a `check`: a column read as non-null through the check can then be `NULL`. Reylo reads the setting, and `with (nolock)`, only where the query file has them | Keep the default isolation level, or declare the column `not null` |
+| A connection your app sets to `ansi_nulls off`, where `kind not in ('draft', 'sent')` also keeps the rows whose `kind` is `NULL`. A column read as non-null through that `where` can then be `NULL` | Leave `ansi_nulls` on, its default |
+| A connection your app sets to `concat_null_yields_null off`, which computes a computed column again. A unique key on one can then find two rows, and `.run()` throws | Leave `concat_null_yields_null` on, its default |
+| A key lookup that returns two rows because another transaction changes them during the read, and `.run()` then throws. It can read one row twice as it moves, most often `with (nolock)` or under `read uncommitted`. By a filtered unique index on a small table, it can also read a soft-deleted row and its replacement | Leave out `nolock` and turn on `read_committed_snapshot`, the default on Azure SQL Database, or add `top 1` to the query |
 | A batch that returns several result sets | A file for each result set |
 | A temporary table, which SQL Server describes in no batch | A table variable: `declare @t table (id int)` |
 | A cursor | A `select`, into a table variable where the batch reads the rows in steps |

@@ -149,10 +149,15 @@ impl<'a, D: Describe> Host<'a, D> {
     /// where it is the one reading they keep, else each time, as for the database's refusal of the
     /// query: for a reading of a session answer that every round would otherwise make again.
     pub fn read<T: Reading>(&self, sql: &str, params: Vec<Value>, scope: Scope) -> Lazy<Arc<T>> {
-        Some(match self.rows(sql, params, scope)? {
-            Ok(rows) => rows.reading(),
-            Err(error) => Arc::new(T::read(Err(&error))),
-        })
+        self.rows(sql, params, scope).map(reading)
+    }
+
+    /// [`Host::read`] of a query asked once per set of parameters, in the order given, counting once
+    /// as [`Host::query_each`] does. `None` until each is answered.
+    pub fn read_each<T: Reading>(&self, sql: &str, each: impl IntoIterator<Item = Vec<Value>>, scope: Scope) -> Lazy<Vec<Arc<T>>> {
+        let asked: Vec<_> = each.into_iter().map(|params| self.ask(sql, params, scope)).collect();
+        self.took(asked.iter().any(|(_, first)| *first));
+        asked.into_iter().map(|(rows, _)| rows.map(reading)).collect()
     }
 
     /// [`Host::rows`], leaving it to the caller to count a held answer taken first.
@@ -192,6 +197,14 @@ impl<'a, D: Describe> Host<'a, D> {
             return None;
         }
         Some(error.map_or(Ok(rows), Err))
+    }
+}
+
+/// The reading of an answer: the one its rows keep, else, of the database's refusal, one made each time.
+fn reading<T: Reading>(answer: Result<Rows, DbError>) -> Arc<T> {
+    match answer {
+        Ok(rows) => rows.reading(),
+        Err(error) => Arc::new(T::read(Err(&error))),
     }
 }
 

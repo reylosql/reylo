@@ -27,8 +27,10 @@ yaml_serde.workspace = true
 
 [features]
 # JSON objects in the order the analysis writes them: a descriptor's, a shape's, a request's. Each
-# engine, the binary and the oracle turn serde_json's own feature on themselves.
-default = ["postgres", "serde_json/preserve_order"]
+# engine, the binary and the oracle turn serde_json's own feature on themselves, and beside it the one
+# that reads a number as the double nearest it, as every client does: without it a constant or a
+# CHECK's listed number may be typed as one a step away.
+default = ["postgres", "serde_json/preserve_order", "serde_json/float_roundtrip"]
 # The lexer reads a Postgres statement's colons with Postgres's grammar. A build with no Postgres
 # engine, which lexes no Postgres statement, goes without it.
 postgres = ["dep:syntax"]

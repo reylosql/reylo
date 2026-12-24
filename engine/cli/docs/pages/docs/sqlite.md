@@ -133,7 +133,7 @@ from orders
 void
 // Returns
 {
-  id: number;
+  id: Id<number, "main.orders.id">;
   total_cents: number;
   receipt: Uint8Array | null;
 }[]
@@ -159,7 +159,7 @@ void
 
 **`CHECK` constraints**
 
-A `CHECK` constraint doesn't narrow a type, since `pragma ignore_check_constraints` lets any connection skip it.
+A `text` column whose `CHECK` limits it to a list is the union of that list. A column under `collate nocase` or `collate rtrim` stays a `string`, since its check lets `'ADMIN'` or `'admin '` in:
 
 ```sql
 -- Schema
@@ -180,7 +180,7 @@ from members
 // Params
 void
 // Returns
-{ role: string }[]
+{ role: "admin" | "member" }[]
 ```
 
 ### Integers
@@ -194,7 +194,7 @@ import userOrders from "./lite_user_orders.sql";
 
 const rows = await db.run(userOrders);
 //    ^? const rows: {
-//           id: number;
+//           id: Id<number, "main.users.id">;
 //           github_id: bigint | null;
 //           orders: number;
 //       }[]
@@ -233,6 +233,32 @@ An integer written in the query past 2^53 comes back as a `bigint`. A value comp
 - `9007199254740993` → `9007199254740993n`
 - `github_id + 0` → `throws TypeError`
 - `cast(9007199254740993 as text)` → `"9007199254740993"`
+
+### IDs
+
+In TypeScript, an unambiguous foreign key takes the ID type of its primary key:
+
+`main.ts`:
+
+```ts
+import orders from "./lite_orders_by_user.sql";
+
+const rows = await db.run(orders, { user: 42 });
+//    ^? const rows: {
+//           id: Id<number, "main.orders.id">;
+//           user_id: Id<number, "main.users.id">;
+//       }[]
+```
+
+`lite_orders_by_user.sql`:
+
+```sql
+select id, user_id from orders where user_id = :user
+```
+
+Reylo distinguishes single-column primary keys with integer or text affinity. Each key is named `main.table.column`. A parameter takes the key's ID type when you write it to the column or compare the two with `=`, `<>`, `in`, or `not in`.
+
+You can pass a plain value or an ID of the right type. Composite and alternate unique keys keep plain types. So do casts, expressions, and views. Widening an ID to a plain primitive loses the distinction. To turn off the check for a project, set [`js.brand_ids`](https://reylo.dev/docs/configuration#jsbrand_ids) to `false`.
 
 ### Decimals
 
@@ -285,7 +311,7 @@ import userFlags from "./lite_user_flags.sql";
 
 const rows = await db.run(userFlags);
 //    ^? const rows: {
-//           id: number;
+//           id: Id<number, "main.users.id">;
 //           active: boolean;
 //           starts_with_a: boolean;
 //       }[]
@@ -349,7 +375,7 @@ from orders o
 join users u on u.id = o.user_id
 ```
 
-Passing a duplicate key to `json_object()` is a type error.
+A `NULL` value is a JSON `null` under its key, since SQLite has no clause to leave the key out. Passing a duplicate key to `json_object()` is a type error.
 
 What changes inside JSON:
 
@@ -388,8 +414,8 @@ SQLite:
 ```sql
 select id,
   case
-    when active then json_object('name', name, 'email', email)
-    else json_object('inactive_id', id)
+    when active then json_object('kind', 'active', 'email', email)
+    else json_object('kind', 'inactive', 'since', created_at)
   end as profile
 from users
 ```
@@ -399,11 +425,36 @@ from users
 void
 // Returns
 {
-  id: number;
+  id: Id<number, "main.users.id">;
   profile:
-    | { name: string; email: string | null }
-    | { inactive_id: number };
+    | { kind: "active"; email: string | null }
+    | { kind: "inactive"; since: string };
 }[]
+```
+
+**Values your query writes**
+
+Text, numbers, and booleans you write into JSON are typed as themselves. SQLite writes `true` there as `1`.
+
+SQLite:
+
+```sql
+select json_object('kind', 'daily', 'version', 2, 'final', true, 'orders', count(*)) as report
+from orders
+```
+
+```ts
+// Params
+void
+// Returns
+{
+  report: {
+    kind: "daily";
+    version: 2;
+    final: 1;
+    orders: number;
+  };
+}
 ```
 
 **Built JSON inside built JSON**
@@ -507,6 +558,7 @@ Each column can be null unless Reylo can tell it [never is](https://reylo.dev/do
 - **Non-null aggregates.** Over a non-empty group, unfiltered `min`, `max` and `group_concat` infer non-null for a non-null argument. A positive `having` count like `having count(note) > 0` also covers an unfiltered call on that stable column. That holds even when the `having` count has a `filter`. Unfiltered `sum` and `avg` additionally need a non-generated integer column of a `STRICT` table or `rowid`. Adding a `filter` to one of those calls leaves it nullable, even beside a matching `having` filter. That `filter` narrows arguments inside the call without guaranteeing a matching row.
 - **Window aggregates.** In a frame guaranteed to include the current row with no `filter`, `min` and `max` follow a non-null argument. Under that same unfiltered frame, `sum` and `avg` follow a non-null, non-generated integer column of a `STRICT` table or `rowid`. Window `group_concat` stays nullable.
 - **What a write returns.** A column a write sets to a non-null value isn't null in `returning`. A `before` trigger on the write turns this off.
+- **Check constraints.** A column is non-null wherever a check would fail if it were null. With `check (kind <> 'service' or name is not null)`, `name` is non-null under `where kind = 'service'`. The same goes for `check ((kind = 'service') = (name is not null))`, and for `check (kind = 'circle' and radius is not null or kind = 'square' and side is not null)`. Write the kind as a literal, since Reylo doesn't know a parameter's value.
 - **An aggregate's `filter (where …)`** narrows its own arguments the same way `where` narrows the select list.
 - **Testing a view, subquery, or non-recursive `with` query column** narrows it only when every read returns the same value. SQLite may evaluate it again, so a test won't narrow columns calling `random()` or date/time functions. Nor does it narrow columns with a scalar subquery or a function outside Reylo's table.
 
@@ -516,9 +568,11 @@ To say a value is never null, write `coalesce(x, …)`. Outside the cases above,
 
 Reylo infers [how many rows](https://reylo.dev/docs?example=unique-keys#inference) a query returns. On SQLite:
 
-- **`integer primary key`** is a key, and so is a unique index. A partial index or one on an expression isn't.
+- **`integer primary key`** is a key, and so is a unique index. A unique index on an expression isn't.
+- **Partial unique indexes** count when the query includes the index's condition, such as `deleted_at is null`. The condition can test for null, or use `=`, `<>`, or `in` with strings and whole numbers.
 - **An insert with `returning`** returns a row per row it inserts. An `insert … select` inserts a row per row of its `select`. It returns `null` where something can skip the row, such as `on conflict do nothing`.
 - **An `update … from`** writes each row once, whatever it joins. So it returns a row or `null` where the join pins the updated table's key.
+- **A fallback for a missing row** can match a second key. After `left join members m on m.team = t.id and m.id = 10`, the condition `t.id = coalesce(m.team, 1)` can find two teams, so the query returns an array. With a plain `t.id = m.team` it returns a row or `null`.
 - **A key matches exactly or not at all.** It doesn't count when a `TEXT` key is compared with a number, since `'1'` and `'01'` both match. Nor does it under another collation.
 - **An unnamed expression** among several columns is a type error where its text isn't an identifier, as with `count(*)`: SQLite names the column by that text, and leaves the name unspecified from one release to the next. Name it with `as`.
 
@@ -540,6 +594,7 @@ A parameter accepts the same values `.run()` returns for its type. You can pass 
 | A `BIGINT`, `INT8` or `UNSIGNED BIG INT` column | `number` or `bigint` |
 | `REAL` | `number` |
 | `TEXT` | `string` |
+| A `TEXT` column a `CHECK` limits to a list | the union of the list, written into the column with no cast |
 | `BLOB` | `Uint8Array` |
 | `NUMERIC`, a `BOOLEAN` or `DATE` column's included | `number`, `string` or `boolean` |
 | A typed JSON parameter | what its schema admits |
@@ -601,7 +656,7 @@ where name = coalesce(:name::nullable(text), name)
 // Params
 { name?: string | null }
 // Returns
-{ id: number; name: string }[]
+{ id: Id<number, "main.users.id">; name: string }[]
 ```
 
 **Written to a nullable column**
@@ -618,7 +673,7 @@ values (:user_id, :total_cents, :ships_on)
 ```ts
 // Params
 {
-  user_id: number;
+  user_id: Id<number, "main.users.id">;
   total_cents: number;
   ships_on?: string | null;
 }
@@ -645,6 +700,8 @@ SQLite has no `::` casts, so Reylo turns `:p::type` into SQLite's `CAST`. It als
 | An array, such as `::text[]` | An error, since SQLite has no arrays |
 
 The check rejects a non-integer for `::int`, and any value outside SQLite's 64-bit range.
+
+A date, time, or UUID member of `::rows(…)` is cast to `TEXT` too where a `from` or `join` reads it, so it takes a `string`. For Unix time, write the member as `integer`. Right after `insert into`, it takes whatever its column stores.
 
 ## Database errors
 
@@ -1007,6 +1064,7 @@ What Reylo can't type on SQLite, and what to do instead:
 | Declared types outside a `STRICT` table, which SQLite doesn't enforce, so Reylo's types there are optimistic. A value of another kind makes `.run()` throw where a query returns it as it is, but it's returned as it is inside JSON a query builds, and a function of it, such as `ceil()` or `substr()`, can return `NULL` where Reylo types a value | Make tables `strict` where you can |
 | A `rows(…)` or `row(…)` member whose name holds a backslash or a double quote: it's an error, since SQLite before 3.47, as in libSQL, reads a double quote's member from another key, and MySQL can misread either character | Rename the member, and for an insert its column |
 | A `rows(…)` or `row(…)` member whose name starts with `reylo.` (in any case), reserved for Reylo's own columns and tables: it's an error | Rename the member, and for an insert its column |
+| Rows a `check` never tested: ones written under `pragma ignore_check_constraints`, and on libSQL ones already there when `alter table … alter column` adds the check. A column the check makes non-null can still be `NULL` in one, and a column it limits to a list can hold another string | Look for them with `pragma integrity_check` |
 | Functions your app registers, or an extension's, which Reylo's SQLite doesn't have: the type check fails with "no such function" | Call the function in TypeScript on what `.run()` returns |
 | A function your app registers under a built-in's name, such as `lower`, which your connection then calls: Reylo types it as SQLite's built-in | Register it under a name of its own |
 | Attached databases and `TEMP` tables, since the type check reads one database file | None: a query on one is an error in the type check |

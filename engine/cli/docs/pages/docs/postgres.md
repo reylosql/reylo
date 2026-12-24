@@ -209,9 +209,28 @@ const rows = await db.run(orders, { user: 42 });
 select id, user_id from orders where user_id = :user
 ```
 
-Reylo distinguishes single-column primary keys of type integer, text, `varchar`, or UUID. The schema, table, and column names identify the key across databases.
+List parameters compared directly against a key carry the key's ID type too. That covers `in (:a, :b)`, `= any(:ids)`, and `= all(:ids)` without an explicit cast:
 
-You can pass a plain value or an ID of the right type. Casts, expressions, and views keep the underlying type. Widening an ID to a plain `string`, `number`, or `bigint` loses the distinction. To turn off the check for a project, set [`js.brand_ids`](https://reylo.dev/docs/configuration#jsbrand_ids) to `false`.
+`main.ts`:
+
+```ts
+import ordersByUsers, { type Params } from "./pg_orders_by_users.sql";
+//                           ^? type Params = {
+//                                  users: Id<number, "public.users.id">[];
+//                              }
+
+const rows = await db.run(ordersByUsers, { users: [1, 2] });
+```
+
+`pg_orders_by_users.sql`:
+
+```sql
+select id, user_id from orders where user_id = any(:users)
+```
+
+Reylo distinguishes single-column integer, text, `varchar` and UUID primary keys. Each key is named `schema.table.column`.
+
+You can pass a plain value or an ID of the right type. Explicit casts, expressions, and views keep plain types. So does a parameter inside a subquery. Widening an ID to a plain primitive loses the distinction. To turn off the check for a project, set [`js.brand_ids`](https://reylo.dev/docs/configuration#jsbrand_ids) to `false`.
 
 ### Decimals
 
@@ -350,7 +369,7 @@ from orders o
 join users u on u.id = o.user_id
 ```
 
-A key given twice in one object is an error, or `Json` under an edit that keeps it. With `||`, a shared key takes the right side's value. A JSON value inside built JSON may be `null`, even from a `not null` column, since it can hold JSON's `null`. A JSON Schema `CHECK` that refuses null rules that out.
+A key given twice in one object is an error. Under an edit that keeps it, or where null keys are left out, that object is `Json`. With `||`, a shared key takes the right side's value. A JSON value inside built JSON may be `null`, even from a `not null` column, since it can hold JSON's `null`. A JSON Schema `CHECK` that refuses null rules that out.
 
 A schema's type carries through an aggregate, and `to_jsonb` of a row is typed column by column, enums included:
 
@@ -404,7 +423,7 @@ const row = await db.run(userRow, { id: 1 });
 select to_jsonb(u) as "user" from users u where u.id = :id::int
 ```
 
-A `case` that builds JSON in each branch is a union of the shapes, which TypeScript narrows by key:
+A `case` that builds JSON in each branch is a union of the shapes. Give each one a `kind`, and a `switch` narrows it:
 
 `main.ts`:
 
@@ -415,16 +434,22 @@ const orders = await db.run(orderStatus);
 //    ^? const orders: {
 //           id: Id<bigint, "public.orders.id">;
 //           status: {
-//               placed_at: string;
+//               kind: "paid";
 //               ships_on: string | null;
 //           } | {
-//               unpaid_since: string;
+//               kind: "unpaid";
+//               since: string;
 //           };
 //       }[]
 
 for (const { id, status } of orders) {
-  if ("unpaid_since" in status) console.log(`Remind order ${id}`);
-  else console.log(`Order ${id} ships on ${status.ships_on}`);
+  switch (status.kind) {
+    case "paid":
+      console.log(`Order ${id} ships on ${status.ships_on}`);
+      break;
+    case "unpaid":
+      console.log(`Order ${id} is unpaid since ${status.since}`);
+  }
 }
 ```
 
@@ -433,10 +458,47 @@ for (const { id, status } of orders) {
 ```sql
 select id,
   case
-    when paid then jsonb_build_object('placed_at', placed_at, 'ships_on', ships_on)
-    else jsonb_build_object('unpaid_since', placed_at)
+    when paid then jsonb_build_object('kind', 'paid', 'ships_on', ships_on)
+    else jsonb_build_object('kind', 'unpaid', 'since', placed_at)
   end as status
 from orders
+```
+
+Wrap built JSON in `jsonb_strip_nulls`, and each key that may be null is optional, at every depth:
+
+`main.ts`:
+
+```ts
+import userProfiles from "./pg_user_profiles.sql";
+
+const users = await db.run(userProfiles);
+//    ^? const users: {
+//           profile: {
+//               name: string;
+//               email?: string;
+//               last_order?: {
+//                   placed_at: string;
+//                   ships_on?: string;
+//               };
+//           };
+//       }[]
+```
+
+`pg_user_profiles.sql`:
+
+```sql
+select jsonb_strip_nulls(jsonb_build_object(
+  'name', u.name,
+  'email', u.email,
+  'last_order', (
+    select jsonb_build_object('placed_at', o.placed_at, 'ships_on', o.ships_on)
+    from orders o
+    where o.user_id = u.id
+    order by o.id desc
+    limit 1
+  )
+)) as profile
+from users u
 ```
 
 What changes inside JSON:
@@ -520,6 +582,26 @@ Reylo infers typed items for `json_arrayagg(x)` and `json_array(select x …)`, 
 
 - `json_arrayagg(null::int)` → `[]`
 - `json_arrayagg(null::int null on null)` → `[null]`
+
+**Leaving null keys out**
+
+Under `absent on null`, `json_object` leaves out its own null keys. A nested object keeps its nulls:
+
+```sql
+select json_object('name': name, 'email': email absent on null) as contact
+from users
+```
+
+A null in an array stays, whichever you use:
+
+- `jsonb_strip_nulls(jsonb_build_object('a', null, 'b', jsonb_build_object('c', null)))` → `{ b: {} }`
+- `jsonb_strip_nulls(jsonb_build_object('a', jsonb_build_array(1, null)))` → `{ a: [1, null] }`
+- `json_object('a': null, 'b': jsonb_build_object('c', null) absent on null)` → `{ b: { c: null } }`
+
+These calls stay `Json`:
+
+- `jsonb_strip_nulls(x, true)` on Postgres 18+, which strips arrays too
+- `jsonb_strip_nulls(doc)` over a stored column, or a column of a `with` query or a subquery in `from`
 
 **Object aggregates**
 
@@ -617,6 +699,20 @@ from events
 **Changing a JSON Schema check**
 
 Postgres enforces a `CHECK` constraint on every `UPDATE` to a row, even on unrelated columns and while `NOT VALID`. To change a schema on live traffic, widen it with `anyOf` first and deploy readers accepting both shapes. Switch all writers to the new shape, backfill old rows and tighten the check later. Reylo ignores a `NOT VALID` `CHECK` when inferring types until it validates.
+
+**Values your query writes**
+
+Text, numbers, and booleans you write into JSON are typed as themselves. A `numeric` like `1.50` is still a `string`.
+
+```sql
+select jsonb_build_object(
+  'kind', 'daily',
+  'version', 2,
+  'final', true,
+  'orders', count(*)
+) as report
+from orders
+```
 
 **Through a `with` query or a subquery**
 
@@ -855,6 +951,7 @@ Each column can be null unless Reylo can tell it [never is](https://reylo.dev/do
 - **Adding two paths** can return null. Postgres returns `null` for `path + path` when either path is closed.
 - **Casting a timestamp to `time` or `timetz`** can return null. An infinite timestamp has no time of day.
 - **Computed fields on a left join.** Testing `p.f` in `where` when `p` has no column `f` calls the function `f(p)`. A function can still return a value for a missing row, so the joined table's columns stay nullable.
+- **Check constraints.** A column is non-null wherever a check would fail if it were null. With `check (kind <> 'service' or name is not null)`, `name` is non-null under `where kind = 'service'`. The same goes for `check ((kind = 'service') = (name is not null))`, and for `check (kind = 'circle' and radius is not null or kind = 'square' and side is not null)`. Write the kind as a literal, since Reylo doesn't know a parameter's value. A check still marked `not valid` doesn't count.
 - **Your own operators, casts and functions** tell Reylo nothing, and neither do an extension's. Their results may be null. To say a value is never null, write `coalesce(x, …)` or `where x is not null`.
 
 ## Cardinality
@@ -863,6 +960,7 @@ Reylo infers [how many rows](https://reylo.dev/docs?example=unique-keys#inferenc
 
 - **Unique indexes on an expression** count when the query compares the same expression, cast included.
 - **Partial unique indexes** count only when the `where` includes the index's condition.
+- **A fallback for a missing row** can match a second key. After `left join members m on m.team = t.id and m.id = 10`, the condition `t.id = coalesce(m.team, 1)` can find two teams, so the query returns an array. With a plain `t.id = m.team` it returns a row or `null`.
 - **A single group** returns one row even on empty input with `group by ()`. With no `group by` or with `group by ()`, `having` filters that group. For example, `select count(*) as n from orders having count(*) > 1` returns a row or `null`. A set-returning expression can still produce several rows.
 - **SQL/JSON constructors.** Ungrouped aggregates inside `json_object` or value-list `json_array` group rows, while window calls do not. Inner set calls in `json_array(select …)` don't multiply outer rows, unlike direct outer calls. Unequal sets across that inner `select` list and `order by` can make nested fields nullable.
 - **Writes that join** still return a row or `null` when their key is matched. That includes `from`, `using` and a one-row `with` query.

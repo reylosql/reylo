@@ -90,8 +90,8 @@ static SQLITE: Mutex<Option<Session<Sqlite, reylo_engine::clients::rusqlite::Des
 /// Windows keep it from being deleted.
 #[cfg(feature = "sqlite")]
 type Sqlite = reylo_engine::sqlite::Stands;
-/// The connection, which runs nothing but analyses and the schema's fingerprint, and the
-/// `character_set_results` those analyses hold from one to the next.
+/// The connection, which runs nothing but analyses and the schema's fingerprint, and the session's
+/// settings those analyses hold from one to the next.
 #[cfg(feature = "mysql")]
 type Mysql = (mysql_async::Conn, reylo_engine::clients::mysql_async::Results);
 #[cfg(any(feature = "postgres", feature = "mysql"))]

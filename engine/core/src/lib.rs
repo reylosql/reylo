@@ -20,6 +20,9 @@ pub mod errors;
 pub mod fingerprint;
 pub mod fresh;
 pub mod history;
+/// The rule the database crates share for what a CHECK holds to a value; not an interface of its own.
+#[doc(hidden)]
+pub mod implied;
 pub mod host;
 pub mod lex;
 pub mod lexical;

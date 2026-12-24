@@ -68,8 +68,8 @@ struct Connection {
     answers: AnswerCache<Describe>,
     /// What a session of this connection runs under, set again on a connection that replaces it.
     setup: Option<String>,
-    /// Its `character_set_results`, held at NULL from the first analysis to the host's next query
-    /// ([`Connection::query`]), which a plan reads under too, and the schema's fingerprint either way.
+    /// Its settings held from the first analysis to the host's next query ([`Connection::query`]),
+    /// which a plan reads under too, and the schema's fingerprint either way.
     results: Results,
     /// Whether the server compares table names and aliases without case, `lower_case_table_names` 1
     /// or 2, which it is started with and keeps ([`crate::scans::mysql_name`]), once a plan has read it.
@@ -217,20 +217,21 @@ impl Connection {
         }
     }
 
-    /// The rows of a query the host runs itself, under the session's own `character_set_results`,
-    /// which it may read text in or set another of. Where that can't be put back, the query isn't run.
+    /// The rows of a query the host runs itself, under the session's own settings, such as the
+    /// `character_set_results` it reads text in, which it may change. Where what an analysis held
+    /// ([`Results`]) can't be put back, the query isn't run.
     async fn query(&mut self, text: String) -> Result<Vec<Vec<Value>>, Value> {
         self.kept = None;
         self.rows(text, true).await
     }
 
-    /// The schema's fingerprint ([`crate::engines::mysql::schema_fingerprint`]), read with whatever
-    /// `character_set_results` the connection holds.
+    /// The schema's fingerprint ([`crate::engines::mysql::schema_fingerprint`]), read under whatever
+    /// settings the connection holds.
     async fn schema(&mut self) -> Result<crate::Schema, Value> {
         self.rows(crate::engines::mysql::schema_fingerprint::QUERY.to_string(), false).await.map(|rows| crate::Schema::of(&rows, None))
     }
 
-    /// A query's rows, as mysql2 reads them, under the session's own `character_set_results` where
+    /// A query's rows, as mysql2 reads them, under the session's own settings where
     /// `own`, over the connection opened again once where it was lost; a failure is the answer the
     /// program gives for it.
     async fn rows(&mut self, text: String, own: bool) -> Result<Vec<Vec<Value>>, Value> {
@@ -346,11 +347,8 @@ fn unplanned(analysis: &Analysis) -> Option<&'static str> {
 
 /// `set session` of each setting `to` names, in one statement, where it names any.
 async fn set(conn: &mut Conn, to: Settings) -> mysql_async::Result<()> {
-    let settings: Vec<String> = [("lock_wait_timeout", to.lock_wait), ("innodb_lock_wait_timeout", to.row_lock_wait), ("explain_json_format_version", to.format)].into_iter().filter_map(|(name, n)| Some(format!("{name} = {}", n?))).collect();
-    if settings.is_empty() {
-        return Ok(());
-    }
-    conn.query_drop(format!("set session {}", settings.join(", "))).await
+    let settings = [("lock_wait_timeout", to.lock_wait), ("innodb_lock_wait_timeout", to.row_lock_wait), ("explain_json_format_version", to.format)];
+    answers::set(conn, settings.into_iter().filter_map(|(name, n)| Some((name, n?)))).await
 }
 
 /// The plan of `analysis`'s statement over `conn` ([`Connection::scans`]); a failure that is not
@@ -638,7 +636,8 @@ async fn connect(url: &str, bridge: Option<&str>) -> Result<(Conn, String), Valu
         Ok(Err(e)) => return Err(failure(&e)),
         Ok(Ok(conn)) => conn,
     };
-    let version: Option<String> = conn.query_first("select version()").await.map_err(|e| failure(&e))?;
+    // Under a limit of its own, which a `sql_select_limit` of 0 leaves.
+    let version: Option<String> = conn.query_first("select version() limit 1").await.map_err(|e| failure(&e))?;
     if let Some(server) = mariadb(version.as_deref().unwrap_or_default()) {
         let _ = conn.disconnect().await;
         return Err(json!({ "status": "notMysql", "server": server }));
@@ -647,10 +646,14 @@ async fn connect(url: &str, bridge: Option<&str>) -> Result<(Conn, String), Valu
     // `init_connect` can set another character set after it, or none, NULL: a plan then carries a
     // literal in its column's own set (in utf8mb3 too, which a plan is written in), and a name that
     // isn't ASCII reads as another, or ends the process where mysql_async reads it as a `String`. A
-    // server that doesn't say is read as before.
-    if let Ok(Some(set)) = conn.query_first::<Option<String>, _>("select @@session.character_set_results").await {
-        if set.as_deref() != Some("utf8mb4") {
-            let _ = conn.query_drop("set session character_set_results = utf8mb4").await;
+    // server that doesn't say is read as before. And every row is read, whatever `sql_select_limit`
+    // the server starts a session with, which cuts a read of the catalog short with no error.
+    if let Some((results, limit)) = answers::own(&mut conn).await {
+        if results.as_deref() != Some("utf8mb4") {
+            let _ = answers::set(&mut conn, [("character_set_results", "utf8mb4")]).await;
+        }
+        if limit.is_some() {
+            let _ = answers::set(&mut conn, [("sql_select_limit", answers::NO_LIMIT)]).await;
         }
     }
     Ok((conn, version.unwrap_or_default()))
@@ -1094,6 +1097,65 @@ mod tests {
         });
     }
 
+    /// A `sql_select_limit` of a lent session's cuts no list the engine reads of the catalog, which
+    /// would take a key's first column for the key and promise one row, or the first CHECK for them
+    /// all: each statement is analyzed as over a session without one, whose limit is its own after.
+    /// Nor does `set names binary`, under which a session reads a string it writes as bytes.
+    #[test]
+    fn a_sessions_own_settings_cut_no_answer_of_the_catalogs() {
+        live(|base| async move {
+            let db = format!("reylo_row_limit_{}", std::process::id());
+            let mut admin = open(&base).await.expect("the test server").0;
+            for sql in [
+                format!("drop database if exists {db}"),
+                format!("create database {db}"),
+                format!("create table {db}.pairs (a int not null, b int not null, c int, size enum('s', 'm') not null, state varchar(9) not null, done int, unique (a, b), unique (c), check (a > 0), check (state <> 'done' or done is not null))"),
+                format!("create table {db}.notes (id int primary key, a int not null, body text not null)"),
+                format!("create view {db}.first as select a, b from {db}.pairs"),
+                format!("create view {db}.second as select a, b from {db}.first"),
+            ] {
+                admin.query_drop(sql).await.unwrap();
+            }
+            let url = format!("{}/{db}?prefer_socket=false", base.trim_end_matches('/'));
+            let mut analyzed = Vec::new();
+            for (setting, limit) in [(None, None), (Some("sql_select_limit = 1"), Some(1)), (Some("sql_select_limit = 0"), Some(0)), (Some("names binary"), None)] {
+                let mut conn = Conn::from_url(&url).await.expect("the test server");
+                if let Some(setting) = setting {
+                    conn.query_drop(format!("set {setting}")).await.unwrap();
+                }
+                let mut cardinalities = Vec::new();
+                for sql in [
+                    "select b from pairs where a = :a",
+                    "select b from pairs where a = :a and b = :b",
+                    "select b from pairs where c = :c",
+                    "select b from second where a = :a",
+                    "select done from pairs where state = 'done'",
+                    "select n.body from notes n join pairs p on p.a = n.a where n.id = :id",
+                    "select d.size from (select size from pairs union all select size from pairs) d",
+                    "insert into pairs values (:a, :b, :c, :size, :state, :done)",
+                    "update pairs set done = :done where c = :c",
+                ] {
+                    let analysis = answers::analyze(&mut conn, sql, &mut Default::default()).await.expect(sql);
+                    assert!(analysis.diagnostics.is_empty(), "{setting:?}: {sql}: {:?}", analysis.diagnostics);
+                    cardinalities.push(analysis.cardinality.as_str());
+                    analyzed.push((setting, sql, serde_json::to_value(&analysis).unwrap()));
+                }
+                assert_eq!(cardinalities, ["many", "at_most_one", "at_most_one", "many", "many", "many", "many", "none", "none"], "{setting:?}");
+                let own: Option<u64> = conn.query_first("select @@session.sql_select_limit limit 1").await.unwrap();
+                assert_eq!(own, Some(limit.unwrap_or(answers::NO_LIMIT)));
+                conn.disconnect().await.unwrap();
+            }
+            // Under `set names binary` the server types text parameters as bytes, so their rows alone are alike.
+            let (whole, others) = analyzed.split_at(analyzed.len() / 4);
+            for ((setting, sql, analysis), (_, _, whole)) in others.iter().zip(whole.iter().cycle()) {
+                if *setting != Some("names binary") {
+                    assert_eq!(analysis, whole, "{setting:?}: {sql}");
+                }
+            }
+            admin.query_drop(format!("drop database {db}")).await.unwrap();
+        });
+    }
+
     /// The same over the program's requests, whose `run` reads a plan too.
     #[test]
     fn a_query_request_after_a_run_meets_the_sessions_own_character_set_results() {
@@ -1136,10 +1198,14 @@ mod tests {
     fn a_refused_character_set_results_is_left_as_it_is() {
         live(|base| async move {
             for refused in ["select @@session.character_set_results", "set session character_set_results = NULL"] {
-                let url = relay(&base, Some(refused), None).await;
+                let sent = Sent::default();
+                let url = relay_into(&base, Some(refused), None, sent.clone()).await;
                 let mut connection = Session::open(&url).await.expect("the test server").connection;
                 for alias in ["a", "b"] {
+                    let asked = || sent.lock().unwrap().iter().filter(|sql| sql.starts_with(refused)).count();
+                    let before = asked();
                     assert!(!held(&mut connection, alias).await, "{refused}");
+                    assert_eq!(asked() - before, 1, "{refused}");
                     let own: Option<String> = connection.conn.as_mut().expect(OPEN).query_first("select @@character_set_results").await.unwrap();
                     assert_eq!(own.as_deref(), Some("utf8mb4"), "{refused}");
                 }
@@ -1511,15 +1577,15 @@ mod tests {
                 let own = session.query("select @@session.explain_json_format_version, @@session.lock_wait_timeout, @@session.innodb_lock_wait_timeout").await.expect("rows");
                 assert_eq!((number(&own[0][0]), number(&own[0][1]), number(&own[0][2])), (version, 8, 8));
             }
-            // A session whose settings the plan can't read, which a `sql_select_limit` of 0 hides, isn't
-            // explained, and so has no explain prepared under another version: once they can be read,
-            // the same statement, explained for the first time, is planned in the first.
+            // A session whose settings the plan can't read isn't explained, and so has no explain
+            // prepared under another version.
+            let prepares = Sent::default();
+            let url = relay_logging(&base, Some("select @@session.lock_wait_timeout"), None, Sent::default(), prepares.clone()).await.replacen('?', &format!("/{name}?"), 1);
+            let mut session = Session::open(&url).await.expect("the test server");
             let analysis = session.analyze("select n from t where n = :n").await.expect("analyzed");
-            session.query("set session sql_select_limit = 0").await.expect("set");
             let planned = session.connection.scans(&analysis).await.expect("planned");
             assert_eq!((planned.scans.len(), planned.unchecked.as_deref()), (0, Some(UNSET)));
-            session.query("set session sql_select_limit = default").await.expect("set");
-            assert_eq!(session.connection.scans(&analysis).await.expect("planned").scans.len(), 1);
+            assert!(!prepares.lock().unwrap().iter().any(|sql| sql.starts_with("explain")), "{prepares:?}");
             admin.query_drop(format!("drop database {name}")).await.unwrap();
         });
     }
@@ -1556,7 +1622,8 @@ mod tests {
             for set in [Some("latin1"), Some("utf8mb3"), None] {
                 // For this user alone: the server runs other tests' sessions meanwhile.
                 let value = set.map_or("NULL".to_string(), |set| format!("'{set}'"));
-                admin.query_drop(format!("set global init_connect = \"set character_set_results = if(user() like '{name}@%', {value}, @@character_set_results)\"")).await.unwrap();
+                // A row limit beside it, which would cut the list of tables below to one.
+                admin.query_drop(format!("set global init_connect = \"set character_set_results = if(user() like '{name}@%', {value}, @@character_set_results), sql_select_limit = cast(if(user() like '{name}@%', 1, @@sql_select_limit) as unsigned)\"")).await.unwrap();
                 let mut lent = Conn::from_url(&url).await.unwrap();
                 let sent: Option<String> = lent.query_first("select @@character_set_results").await.unwrap().expect("a row");
                 assert_eq!(sent.as_deref(), set);

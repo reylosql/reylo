@@ -1793,7 +1793,7 @@ test("on Postgres, a role refused a function of the catalog's fails the analysis
   }
 });
 
-test("the MySQL fingerprint holds while nothing changes, and moves with a column's length, precision and scale, fractional seconds and character set, which its type carries, with a CHECK's expression and whether it is enforced, with a stored function's arguments, and with what another database holds, but for Reylo Migrate's shadows other than the URL's own, and with the account's TRIGGER privileges", { skip: mysqlLive }, async () => {
+test("the MySQL fingerprint holds while nothing changes, and moves with a column's length, precision and scale, fractional seconds and character set, which its type carries, with a CHECK's expression and whether it is enforced, with the column a foreign key holds and the key it references, with a stored function's arguments, and with what another database holds, but for Reylo Migrate's shadows other than the URL's own, and with the account's TRIGGER privileges", { skip: mysqlLive }, async () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-fingerprint-"));
   writeFileSync(join(root, "package.json"), "{}");
   mkdirSync(join(root, "node_modules"));
@@ -1802,6 +1802,8 @@ test("the MySQL fingerprint holds while nothing changes, and moves with a column
     "reylo_fingerprint",
     `create table m (v varchar(20), n decimal(10,2), at datetime(3), body text character set latin1);
     create table docs (j json not null, constraint j_shape check (json_schema_valid('{"type":"object","properties":{"a":{"type":"integer"}}}', j)));
+    create table parent (id int primary key, other int not null unique);
+    create table child (a int, b int, key (a), key (b), constraint fk foreign key (a) references parent (id));
     create function f(x int) returns int deterministic return x`,
   );
   const ownName = new URL(own.url).pathname.slice(1);
@@ -1829,6 +1831,9 @@ test("the MySQL fingerprint holds while nothing changes, and moves with a column
     // A TEXT's character set decides whether its size counts the bytes a client receives.
     // A JSON column is typed by the schema its CHECK holds it to, while the CHECK is enforced.
     const checks = [`alter table docs drop check j_shape, add constraint j_shape check (json_schema_valid('{"type":"object","properties":{"a":{"type":"string"}}}', j))`, "alter table docs alter check j_shape not enforced"];
+    // A key's ID type is read from the column a foreign key holds and the key it references, its name
+    // the same.
+    const references = [["alter table child drop foreign key fk", "alter table child add constraint fk foreign key (b) references parent (id)"], ["alter table child drop foreign key fk", "alter table child add constraint fk foreign key (b) references parent (other)"]];
     // A parameter is typed as the argument it is passed for, and a call checked against their count.
     const signatures = ["f(x varchar(10))", "f(x varchar(10), y int)"].map((signature) => ["drop function f", `create function ${signature} returns int deterministic return x`]);
     // A structured parameter is expanded by the database's character set and collation.
@@ -1842,7 +1847,7 @@ test("the MySQL fingerprint holds while nothing changes, and moves with a column
     // on a database's pattern names the pattern, which the engine does not read as the database.
     // And a statement is prepared against the account's privileges, a column's included.
     const privileges = [`grant trigger on \`${ownName}\`.m to '${user}'@'%'`, `grant select (v) on \`${ownName}\`.m to '${user}'@'%'`];
-    for (const change of ["alter table m modify v varchar(50)", "alter table m modify n decimal(12,4)", "alter table m modify at datetime(6)", "alter table m modify body text character set utf8mb4", ...checks, ...signatures, ...elsewhere, ...privileges, ...database, ...defaults]) {
+    for (const change of ["alter table m modify v varchar(50)", "alter table m modify n decimal(12,4)", "alter table m modify at datetime(6)", "alter table m modify body text character set utf8mb4", ...checks, ...references, ...signatures, ...elsewhere, ...privileges, ...database, ...defaults]) {
       const statements = [change].flat();
       for (const statement of statements) await own.db.query(statement);
       const next = await fingerprint();
@@ -1934,7 +1939,7 @@ test("a MariaDB server is refused by the type check, once per connection, with a
       );
     }
     // One connection asked once, then closed; nothing else ran on it.
-    assert.deepEqual(server.queries, ["select version()"]);
+    assert.deepEqual(server.queries, ["select version() limit 1"]);
     assert.ok(server.ended());
     assert.ok((await session.schema()).fatal);
   } finally {
@@ -1959,9 +1964,9 @@ test("a MySQL server is not refused: the type check goes on to read its schema",
     const schema = await session.schema();
     assert.ok(!schema.fatal);
     assert.match(schema.value ?? "", /^[0-9a-f]{16}$/);
-    // The version, the results' character set, autocommit and the bound on waiting for a table's lock, then the schema's fingerprint.
-    assert.equal(server.queries[0], "select version()");
-    assert.equal(server.queries[1], "select @@session.character_set_results");
+    // The version, the results' character set and the session's row limit, autocommit and the bound on waiting for a table's lock, then the schema's fingerprint.
+    assert.equal(server.queries[0], "select version() limit 1");
+    assert.equal(server.queries[1], "select @@session.character_set_results, @@session.sql_select_limit limit 1");
     assert.equal(server.queries[2], "set session autocommit = 1, lock_wait_timeout = cast(least(@@session.lock_wait_timeout, 10) as unsigned)");
     assert.equal(server.queries.length, 4);
   } finally {

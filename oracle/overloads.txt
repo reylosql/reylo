@@ -427,6 +427,8 @@ function json_object_agg_strict("any", "any") returns json, aggregate, not stric
 function json_object_agg_unique("any", "any") returns json, aggregate, not strict
 function json_object_agg_unique_strict("any", "any") returns json, aggregate, not strict
 function json_object_keys(json) returns setof text
+function json_strip_nulls(json) returns json
+function json_strip_nulls(json, boolean) returns json
 function json_typeof(json) returns text
 function jsonb_agg(anyelement) returns jsonb, aggregate, not strict
 function jsonb_agg_strict(anyelement) returns jsonb, aggregate, not strict

@@ -118,10 +118,10 @@ test("MySQL: a field that reads a column as it is carries the column's comment, 
     // An alias keeps the column's comment, an expression has none, and so has a column without one.
     // A parameter compared with a column carries its comment too.
     assert.deepEqual(types(out["user.sql"]!), {
-      params: "{\n  /** The user's id */\n  id: number;\n}",
+      params: `{\n  /** The user's id */\n  id: Id<number, "users.id">;\n}`,
       row: `{
   /** The user's id */
-  id: number;
+  id: Id<number, "users.id">;
   /** Age (in years) */
   years: number | null;
   /**
@@ -136,7 +136,7 @@ test("MySQL: a field that reads a column as it is carries the column's comment, 
     // Through a derived table MySQL names the base table beside the derived column's own name,
     // here another column of it: no comment.
     assert.equal(types(out["derived.sql"]!).row, "{ age: number }");
-    assert.equal(types(out["update.sql"]!).params, "{\n  /** Age (in years) */\n  age?: number | null;\n  /** The user's id */\n  id: number;\n}");
+    assert.equal(types(out["update.sql"]!).params, `{\n  /** Age (in years) */\n  age?: number | null;\n  /** The user's id */\n  id: Id<number, "users.id">;\n}`);
 
     await db.query("alter table users modify age int comment 'Age, in whole years'");
     const again = await declarations(root, { "user.sql": files["user.sql"] });

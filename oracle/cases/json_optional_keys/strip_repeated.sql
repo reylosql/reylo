@@ -1,0 +1,1 @@
+select jsonb_strip_nulls(jsonb_build_object('k', m.bio, 'k', m.id)) as o, jsonb_strip_nulls(jsonb_build_object('in', jsonb_build_object('k', m.id, 'k', m.bio))) as inner, jsonb_strip_nulls(to_jsonb(x)) as row from member m cross join lateral (select m.bio as k, m.id as k) x

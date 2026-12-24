@@ -1,6 +1,8 @@
 call_commented.sql: one (n: int32) -> { n: int | bigint | double | decimal? }
 call_quoted.sql: one (n: int32) -> { n: int | bigint? }
 call_tax.sql: one (n: int32) -> { n: int | bigint | double | decimal? }
+delete_alias_of_bans.sql: none (id: int32) -> {  }
+delete_alias_of_users.sql: none (id: int32) -> {  }
 delete_banned.sql: none (id: int32) -> {  }
 delete_bans.sql: none (id: int32) -> {  }
 delete_user.sql: none (id: int32) -> {  }

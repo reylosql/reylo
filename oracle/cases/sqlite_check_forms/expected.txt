@@ -1,0 +1,66 @@
+active.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes), reason: TEXT(string(UTF-8, ill-formed) | bytes)? }
+agree.sql: many () -> { archived_by: TEXT(string(UTF-8, ill-formed) | bytes), published_at: TEXT(string(UTF-8, ill-formed) | bytes) }
+agree_other.sql: many () -> { archived_by: TEXT(string(UTF-8, ill-formed) | bytes)? }
+any_contact.sql: many () -> { phone: TEXT(string(UTF-8, ill-formed) | bytes)?, email: TEXT(string(UTF-8, ill-formed) | bytes)? }
+by_collate.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes)? }
+by_param.sql: many (status: string(UTF-8, ill-formed)) -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes)? }
+derived.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes) }
+draft.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes)? }
+draft_capital.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes)? }
+draft_padded.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes)? }
+either.sql: many () -> { status: TEXT(string(UTF-8, ill-formed) | bytes), published_at: TEXT(string(UTF-8, ill-formed) | bytes)? }
+either_branch.sql: many () -> { radius: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, side: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
+empty_list.sql: many () -> { phone: TEXT(string(UTF-8, ill-formed) | bytes)? }
+flag_0.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes) }
+flag_1.sql: many () -> { reason: TEXT(string(UTF-8, ill-formed) | bytes) }
+flag_agreed.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+flag_agrees.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+flag_beside_kind.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes) }
+flag_beside_null.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+flag_kind_null.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+flag_ne_0.sql: many () -> { reason: TEXT(string(UTF-8, ill-formed) | bytes)? }
+flag_not.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+flag_true.sql: many () -> { reason: TEXT(string(UTF-8, ill-formed) | bytes) }
+free_branch.sql: many () -> { radius: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, side: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
+in_expression.sql: many () -> { at: string(UTF-8, ill-formed) }
+inactive.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)?, reason: TEXT(string(UTF-8, ill-formed) | bytes) }
+joined.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes), name: TEXT(string(UTF-8, ill-formed) | bytes)? }
+json_group.sql: one () -> { docs: json ({ at: string })[] }
+json_object.sql: many () -> { doc: json { at: string, status: string } }
+json_tagged.sql: many () -> { doc: json { type: 'post', at: string } }
+json_tagged_any.sql: many () -> { doc: json { type: 'post', at: string? } }
+left_join.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes)? }
+left_join_where.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes) }
+level_any.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+listed.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes) }
+negated_case.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+negated_decimal.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+negated_integer.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes) }
+no_email.sql: many () -> { phone: TEXT(string(UTF-8, ill-formed) | bytes) }
+nocase.sql: many () -> { closed_by: TEXT(string(UTF-8, ill-formed) | bytes)? }
+nocase_capital.sql: many () -> { closed_by: TEXT(string(UTF-8, ill-formed) | bytes)? }
+nocase_done.sql: many () -> { closed_by: TEXT(string(UTF-8, ill-formed) | bytes) }
+not_a_branch.sql: many () -> { radius: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, side: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
+not_draft.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes) }
+numbers_agree.sql: many () -> { reason: TEXT(string(UTF-8, ill-formed) | bytes)? }
+numbers_equal.sql: many () -> { reason: TEXT(string(UTF-8, ill-formed) | bytes)? }
+numbers_listed.sql: many () -> { reason: TEXT(string(UTF-8, ill-formed) | bytes)? }
+numbers_unequal.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+off_call.sql: many () -> { phone: TEXT(string(UTF-8, ill-formed) | bytes)? }
+on_call.sql: many () -> { phone: TEXT(string(UTF-8, ill-formed) | bytes) }
+on_call_true.sql: many () -> { phone: TEXT(string(UTF-8, ill-formed) | bytes) }
+one_branch.sql: many () -> { radius: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), side: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
+other_branch.sql: many () -> { radius: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, side: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
+past_64_bits.sql: many () -> { big: TEXT(string(UTF-8, ill-formed) | bytes)? }
+published.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes) }
+rtrim.sql: many () -> { staged_by: TEXT(string(UTF-8, ill-formed) | bytes)? }
+rtrim_done.sql: many () -> { staged_by: TEXT(string(UTF-8, ill-formed) | bytes) }
+shift_off.sql: many () -> { phone: TEXT(string(UTF-8, ill-formed) | bytes)? }
+shift_on.sql: many () -> { phone: TEXT(string(UTF-8, ill-formed) | bytes) }
+side_known.sql: many () -> { radius: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, side: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
+star.sql: many () -> { id: INTEGER, org_id: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, status: TEXT(string(UTF-8, ill-formed) | bytes), published_at: TEXT(string(UTF-8, ill-formed) | bytes), archived_by: TEXT(string(UTF-8, ill-formed) | bytes) }
+strict_table.sql: many () -> { published_at: TEXT(UTF-8, ill-formed) }
+tier_number.sql: many () -> { perk: TEXT(string(UTF-8, ill-formed) | bytes)? }
+tier_text.sql: many () -> { perk: TEXT(string(UTF-8, ill-formed) | bytes) }
+view.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes) }
+virtual.sql: many () -> { name: TEXT(string(UTF-8, ill-formed) | bytes)? }

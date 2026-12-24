@@ -175,6 +175,35 @@ pub struct Server {
     pub collation: Option<(String, String)>,
 }
 
+/// Whether a type as written names a date, a time or a UUID, with or without a precision, which
+/// SQLite keeps as text: its CAST to `date` reads `'2026-10-12'` as 2026.
+fn sqlite_text(written: &str) -> bool {
+    let written = written.to_ascii_lowercase();
+    let name = match (written.find('('), written.find(')')) {
+        // A quoted name may hold a parenthesis of its own.
+        (Some(open), Some(close)) if open < close && written[open + 1..close].trim().parse::<u32>().is_ok() => format!("{}{}", &written[..open], &written[close + 1..]),
+        _ => written,
+    };
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    matches!(name.as_str(), "date" | "datetime" | "uuid" | "timestamptz" | "timetz" | "time" | "timestamp" | "time with time zone" | "timestamp with time zone" | "time without time zone" | "timestamp without time zone")
+}
+
+/// The type SQLite's CAST reads a value written as `written` with, for a parameter and for a member
+/// of a structured one. `None` for a name SQLite has no type for, whose CAST would read any value
+/// as a number.
+fn sqlite_cast(written: &str) -> Option<&'static str> {
+    if sqlite_text(written) {
+        return Some("TEXT");
+    }
+    let base = written.split('(').next().unwrap_or(written).trim().to_ascii_lowercase();
+    match (affinity(written), base.as_str()) {
+        ("NUMERIC", "numeric" | "decimal" | "dec") => Some("NUMERIC"),
+        ("NUMERIC", _) => None,
+        ("BLOB", base) if base != "blob" => None,
+        (t, _) => Some(t),
+    }
+}
+
 /// The server's version, which names MariaDB, and the database's character set and collation.
 pub const MYSQL_SERVER_QUERY: &str = "select version(), @@character_set_database, @@collation_database";
 
@@ -463,16 +492,9 @@ fn cast_around(written: &str, dialect: Dialect, spot: Spot, server: &Server) -> 
             // passed as text alone reads as a string inside SQLite's JSON functions.
             "json" | "jsonb" => Ok(Some((format!("{base}("), ")".to_string()))),
             "bool" | "boolean" => Err(format!("SQLite has no boolean type, and its CAST to `{base}` reads a value as the number it starts with: pass 1 or 0 and write `::integer`.")),
-            // SQLite keeps dates, times and UUIDs as text; its CAST to `date` reads `'2026-10-12'`
-            // as 2026.
-            "date" | "time" | "timestamp" | "timestamptz" | "datetime" | "uuid" => cast("TEXT"),
-            "numeric" | "decimal" => cast("NUMERIC"),
-            _ => match affinity(written) {
-                "INTEGER" => cast("INTEGER"),
-                "TEXT" => cast("TEXT"),
-                "REAL" => cast("REAL"),
-                "BLOB" if base == "blob" => cast("BLOB"),
-                _ => Err(format!("SQLite has no type `{written}`, and its CAST would read the value as a number: write `::integer`, `::real`, `::numeric`, `::text` or `::blob`.")),
+            _ => match sqlite_cast(written) {
+                Some(t) => cast(t),
+                None => Err(format!("SQLite has no type `{written}`, and its CAST would read the value as a number: write `::integer`, `::real`, `::numeric`, `::text` or `::blob`.")),
             },
         };
     }
@@ -662,6 +684,15 @@ fn find_as(sql: &str, dialect: Dialect, server: &Server, text: lex::MysqlText) -
                     alias = Some(name);
                     region.1 = end;
                 }
+            }
+        }
+        // Read outside an insert, a member is cast to its type; a BOOLEAN is the number JSON's truth
+        // value reads as.
+        if !insert && dialect == Dialect::Sqlite {
+            let unread = |m: &&Member| m.schema.is_none() && !binary(m, dialect) && !matches!(m.ty.to_ascii_lowercase().as_str(), "bool" | "boolean") && sqlite_cast(&m.ty).is_none();
+            if let Some(m) = members.iter().find(unread) {
+                let types = if matches!(m.ty.to_ascii_lowercase().as_str(), "json" | "jsonb") { "`json('{}')` for any JSON, or `text`" } else { "`integer`, `real`, `numeric`, `text` or `blob`" };
+                return error(format!("SQLite has no type `{}`, and its CAST would read the value as a number: write {types}.", m.ty), m.type_span.0, m.type_span.1);
             }
         }
         if !insert {
@@ -1623,7 +1654,10 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                     if k > 0 {
                         w.push(", ");
                     }
-                    let value = if m.schema.is_some() || binary(m, dialect) { read(m) } else { format!("CAST({} AS {})", read(m), m.ty) };
+                    // An insert casts no member: its probe, which keeps its table, types each by
+                    // the column of that type it is written to, which takes a number for a date too.
+                    let ty = if found.table.is_none() && sqlite_text(&m.ty) { "TEXT" } else { &m.ty };
+                    let value = if m.schema.is_some() || binary(m, dialect) { read(m) } else { format!("CAST({} AS {ty})", read(m)) };
                     w.member(k, &format!("{value} AS {}", q(&m.name)));
                 }
                 w.push(" FROM ");
@@ -1829,7 +1863,6 @@ impl Expanded {
 pub fn probe(found: &Found, dialect: Dialect, placeholder: &str, server: &Server) -> (String, Lowered) {
     let mut f = found.clone();
     f.insert = false;
-    f.table = None;
     f.plain = None;
     f.alias = Some(quote("reylo.probe", dialect));
     for m in &mut f.members {
@@ -2013,6 +2046,8 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
             }
             if let Some(p) = analysis.params.iter_mut().find(|p| p.name == f.name) {
                 p.cast = Some(cast.written.clone());
+                // A cast is never a bare key use, even when it lowers to a bare placeholder.
+                p.identity = None;
                 // A text cast on MySQL is the bare placeholder, which MySQL types as a string
                 // and MariaDB does not type at all: the cast says it is text.
                 let base = cast.written.split('(').next().unwrap_or(&cast.written);
@@ -2878,7 +2913,7 @@ mod tests {
         let f = one("select * from :p::rows(a bit, b BIT (8), c bit(64), d bigint, e varbinary(8)) as p", Dialect::Mysql);
         let widths: Vec<Option<u64>> = f.members.iter().map(|m| bit_width(m, Dialect::Mysql)).collect();
         assert_eq!(widths, [Some(1), Some(8), Some(64), None, None]);
-        assert_eq!(bit_width(&one("select * from :p::rows(a bit(8)) as p", Dialect::Sqlite).members[0], Dialect::Sqlite), None);
+        assert_eq!(bit_width(&one("insert into t :p::rows(a bit(8))", Dialect::Sqlite).members[0], Dialect::Sqlite), None);
         // A read takes a BIT member at its own width, which refuses a value past it, and compares
         // it in whole bytes; an insert takes it as written.
         let sql = "select t.id from t join :p::rows(a bit, b bit(8)) as p on p.a = t.a";
@@ -2910,6 +2945,25 @@ mod tests {
         let sql = "select * from :p::rows(n integer) as x";
         let e = expand(sql, find(sql, Dialect::Sqlite, &Server::default()).unwrap(), Dialect::Sqlite, &Server::default());
         assert_eq!(e.sql, "select * from (SELECT CAST(\"reylo.e\".value ->> '$.\"n\"' AS integer) AS \"n\" FROM json_each(:p) AS \"reylo.e\") AS x");
+    }
+
+    #[test]
+    fn a_sqlite_member_that_is_a_date_or_a_uuid_is_read_as_text() {
+        // SQLite's CAST to a date or a UUID keeps the number its text begins with; any other type is
+        // written as the author wrote it, for SQLite to refuse what it does not read.
+        for (ty, cast) in [("date", "TEXT"), ("timestamp(3)", "TEXT"), ("timestamp(3) with time zone", "TEXT"), ("UUID", "TEXT"), ("dec(10, 2)", "dec(10,2)"), ("bigint", "bigint"), ("numeric(10, 2)[]", "numeric(10,2)[]"), ("boolean", "boolean")] {
+            let sql = format!("select * from :p::rows(v {ty}) as x");
+            let e = expand(&sql, find(&sql, Dialect::Sqlite, &Server::default()).unwrap(), Dialect::Sqlite, &Server::default());
+            assert_eq!(e.sql, format!("select * from (SELECT CAST(\"reylo.e\".value ->> '$.\"v\"' AS {cast}) AS \"v\" FROM json_each(:p) AS \"reylo.e\") AS x"), "{ty}");
+        }
+        let refused = |sql: &str| find(sql, Dialect::Sqlite, &Server::default()).map(|_| ()).map_err(|e| e.message);
+        for ty in ["string", "money", "timestamp(3)[]", "timestamp()", "enum('a', 'b')", "\"a)\"(2)"] {
+            assert!(refused(&format!("select * from :p::rows(v {ty}) as x")).unwrap_err().contains("write `integer`, `real`, `numeric`, `text` or `blob`"), "{ty}");
+        }
+        assert!(refused("select * from :p::rows(v json) as x").unwrap_err().contains("write `json('{}')` for any JSON, or `text`"));
+        // An insert casts none, so a member is typed by the column of its type, as its probe reads it.
+        assert_eq!(refused("insert into t :p::rows(v string)"), Ok(()));
+        assert!(probe(&one("insert into t :p::rows(at date)", Dialect::Sqlite), Dialect::Sqlite, "?", &Server::default()).0.contains("AS date)"));
     }
 
     fn mysql_8() -> Server {

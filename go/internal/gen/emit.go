@@ -58,7 +58,7 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 	var args []string
 	argOf := map[string]string{}
 	seen := map[string]string{}
-	for i, prm := range q.desc.Params {
+	for _, prm := range q.desc.Params {
 		field := exported(prm.Name)
 		if other, ok := seen[field]; ok {
 			return nil, fmt.Errorf("the parameters :%s and :%s are both the Go field %s: rename one", other, prm.Name, field)
@@ -78,10 +78,9 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 		params = append(params, line+fmt.Sprintf("\t%s %s\n", field, t))
 		arg := m.bind(prm, t, "q."+field)
 		if p.dialect == "sqlserver" {
-			// The engine writes SQL Server's parameters @p_1, @p_2 and so on, in params' order
-			// (engine/core/src/lex.rs, Target::AtNumbered), which go-mssqldb binds by name.
-			f.imports["database/sql"] = true
-			arg = fmt.Sprintf("sql.Named(%q, %s)", fmt.Sprintf("p_%d", i+1), arg)
+			if arg, err = m.declare(prm, t, "q."+field, arg); err != nil {
+				return nil, err
+			}
 		}
 		args = append(args, arg)
 		argOf[prm.Name] = arg
@@ -124,7 +123,7 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 			if c.Comment != "" {
 				line = comment(c.Comment, "\t")
 			}
-			tag, err := jsonTag(c.Name, false)
+			tag, err := jsonTag(c.Name, "")
 			if err != nil {
 				return nil, fmt.Errorf("%w: alias the column", err)
 			}
@@ -251,9 +250,14 @@ func sqlBody(m *mapper, q query, card, sqlConst string, args []string, cols []co
 	if card != "none" {
 		m.file.imports["database/sql"] = true
 	}
-	argList := ""
+	text, argList, argSlice := sqlConst, "", "[]any{"+strings.Join(args, ", ")+"}"
 	if len(args) > 0 {
 		argList = ", " + strings.Join(args, ", ")
+		if m.pkg.dialect == "sqlserver" {
+			text = strconv.Quote(execSQL(q.source, len(args)))
+			argSlice = fmt.Sprintf("reyloDeclared(%s, %s)", sqlConst, strings.Join(args, ", "))
+			argList = ", " + argSlice + "..."
+		}
 	}
 	scan := "scan" + rowName
 	var b strings.Builder
@@ -261,22 +265,22 @@ func sqlBody(m *mapper, q query, card, sqlConst string, args []string, cols []co
 	case "none":
 		fmt.Fprintf(&b, "// Run runs the statement and returns the number of rows it changed.\n")
 		fmt.Fprintf(&b, "func (q %s) Run(ctx context.Context, db DBTX) (int64, error) {\n", queryName)
-		fmt.Fprintf(&b, "\tres, err := db.ExecContext(ctx, %s%s)\n\tif err != nil {\n\t\treturn 0, err\n\t}\n\treturn res.RowsAffected()\n}\n\n", sqlConst, argList)
+		fmt.Fprintf(&b, "\tres, err := db.ExecContext(ctx, %s%s)\n\tif err != nil {\n\t\treturn 0, err\n\t}\n\treturn res.RowsAffected()\n}\n\n", text, argList)
 	case "one":
 		fmt.Fprintf(&b, "// Run runs the statement and returns its one row.\n")
 		fmt.Fprintf(&b, "func (q %s) Run(ctx context.Context, db DBTX) (%s, error) {\n", queryName, rowName)
-		fmt.Fprintf(&b, "\trows, err := db.QueryContext(ctx, %s%s)\n\tif err != nil {\n\t\treturn %s{}, err\n\t}\n\treturn reyloExactlyOne(rows, %s)\n}\n\n", sqlConst, argList, rowName, scan)
+		fmt.Fprintf(&b, "\trows, err := db.QueryContext(ctx, %s%s)\n\tif err != nil {\n\t\treturn %s{}, err\n\t}\n\treturn reyloExactlyOne(rows, %s)\n}\n\n", text, argList, rowName, scan)
 	case "at_most_one":
 		fmt.Fprintf(&b, "// Run runs the statement and returns its row, or nil when it finds none.\n")
 		fmt.Fprintf(&b, "func (q %s) Run(ctx context.Context, db DBTX) (*%s, error) {\n", queryName, rowName)
-		fmt.Fprintf(&b, "\trows, err := db.QueryContext(ctx, %s%s)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\treturn reyloAtMostOne(rows, %s)\n}\n\n", sqlConst, argList, scan)
+		fmt.Fprintf(&b, "\trows, err := db.QueryContext(ctx, %s%s)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\treturn reyloAtMostOne(rows, %s)\n}\n\n", text, argList, scan)
 	case "many":
 		fmt.Fprintf(&b, "// Run runs the statement and returns every row.\n")
 		fmt.Fprintf(&b, "func (q %s) Run(ctx context.Context, db DBTX) ([]%s, error) {\n", queryName, rowName)
-		fmt.Fprintf(&b, "\trows, err := db.QueryContext(ctx, %s%s)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\treturn reyloCollect(rows, %s)\n}\n\n", sqlConst, argList, scan)
+		fmt.Fprintf(&b, "\trows, err := db.QueryContext(ctx, %s%s)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\treturn reyloCollect(rows, %s)\n}\n\n", text, argList, scan)
 		fmt.Fprintf(&b, "// All runs the statement and yields its rows as they arrive.\n")
 		fmt.Fprintf(&b, "func (q %s) All(ctx context.Context, db DBTX) iter.Seq2[%s, error] {\n", queryName, rowName)
-		fmt.Fprintf(&b, "\treturn reyloEach(ctx, db, %s, []any{%s}, %s)\n}\n\n", sqlConst, strings.Join(args, ", "), scan)
+		fmt.Fprintf(&b, "\treturn reyloEach(ctx, db, %s, %s, %s)\n}\n\n", text, argSlice, scan)
 	default:
 		return "", fmt.Errorf("the statement's cardinality %q is new to this generator", card)
 	}

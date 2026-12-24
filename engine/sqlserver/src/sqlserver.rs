@@ -21,11 +21,10 @@ use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, Style, Target};
 use crate::types::Described;
 use reylo_engine_core::analysis::ResultTarget;
-use reylo_engine_core::fresh::Tables;
 use reylo_engine_core::host::as_bool;
 use reylo_engine_core::types::{Cardinality, Slot, StatementKind, Type};
 use serde_json::{json, Value};
-use sqlparser::ast::{Expr, FromTable, ObjectName, OutputClause, Query, SelectItem, SetExpr, Statement, TableFactor, TableObject, TableWithJoins};
+use sqlparser::ast::{Expr, OutputClause, Query, SelectItem, SetExpr, Statement};
 
 /// The parameters' types, deduced from where each stands: one row per parameter, its name in
 /// column 1 and its type in columns 3 to 6 (`suggested_system_type_name`, `suggested_max_length`,
@@ -37,10 +36,10 @@ pub const DATABASE_CODE_PAGE: &str = "select convert(int, collationproperty(conv
 
 /// The first result set's columns, given the parameters' declarations (`@P2`, NULL for none), in
 /// browse mode, which names each column's source and adds the source's hidden key columns. A
-/// statement the server refuses is one row with its error in the last two columns, not an error.
+/// statement the server refuses is one row with its error in columns 13 and 14, not an error.
 /// A CLR type's `system_type_name` may be NULL, where its own name stands in (`geography`).
-pub const FIRST_RESULT_SET: &str = "select is_hidden, column_ordinal, name, is_nullable, coalesce(system_type_name, user_type_name), max_length, precision, scale, convert(int, collationproperty(collation_name, 'CodePage')), \
-    source_schema, source_table, source_column, is_part_of_unique_key, error_number, error_message \
+pub const FIRST_RESULT_SET: &str = "select is_hidden, column_ordinal, name, is_nullable, coalesce(system_type_name, user_type_name) as type_name, max_length, precision, scale, convert(int, collationproperty(collation_name, 'CodePage')) as code_page, \
+    source_schema, source_table, source_column, is_part_of_unique_key, error_number, error_message, source_server, source_database \
     from sys.dm_exec_describe_first_result_set(@P1, @P2, 1) order by column_ordinal";
 
 /// One column of the first result set, as [`FIRST_RESULT_SET`] reads it.
@@ -145,9 +144,13 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let mut unchanged = !wider.is_empty();
     // Compare every describe the result depends on, including the values inside a JSON
     // document: its outer column stays nvarchar(max) even when a field's type changes.
+    let mut ids = crate::ids::keys(statements.as_deref(), !rewritten.order.is_empty());
     let mut describe = |sql: &str| {
         let ask = |params: Value| host.query(FIRST_RESULT_SET, vec![json!(sql), params], Scope::Statement);
-        let result = ask(declared.clone());
+        let result = match ids.as_mut().filter(|_| sql == rewritten.sql) {
+            Some(keys) => keys.describe(host, sql, declared.clone()),
+            None => ask(declared.clone()),
+        };
         let others: Vec<_> = wider.iter().map(|d| ask(json!(d))).collect();
         let result = result?;
         for other in others {
@@ -212,6 +215,11 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let described: Vec<Described1> = rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(described_column).collect();
     // A probe the server refused narrows nothing.
     let probed: Option<Vec<bool>> = probe.and_then(|p| p.ok()).filter(|rows| rows.iter().all(|r| r.get(13).is_none_or(Value::is_null))).map(|rows| rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(|r| r.get(3).and_then(as_bool).unwrap_or(true)).collect());
+    // The CHECKs that come with a table's keys are read where the engine follows every statement, as a
+    // written table's columns are, and none has the batch read what is not committed.
+    if let (Some(s), Some(keys)) = (parsed.filter(|_| followed && !all.iter().any(|s| crate::reads::sets_uncommitted(s))), &keys) {
+        plan.checked = crate::implied::columns(s, &plan.refs, keys);
+    }
     let never_null = crate::nulls::never_null(parsed, &plan, probed.as_deref(), described.len(), &levels);
     // Every aggregate a rule asked the server to place, placed: until then each read as the outer
     // query's, and a rule bounded nothing by it.
@@ -291,11 +299,14 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         capabilities: None,
         read_only: statements.as_deref().is_some_and(crate::reads::only_reads),
         notes: Vec::new(),
-        tables: statements.as_ref().map(|_| all_tables(&all)),
+        tables: None,
         domains: Default::default(),
         does: None,
         places: Default::default(),
     };
+    if let Some(ids) = ids {
+        ids.apply(&mut analysis, &rows);
+    }
     crate::analysis::names(sql, Dialect::Sqlserver, &mut analysis, targets.as_deref(), &|_| None);
     Some(analysis)
 }
@@ -437,25 +448,6 @@ fn go_line(sql: &str, lexed: &Lexed) -> Option<usize> {
     None
 }
 
-/// The tables every statement of the batch reads and writes.
-fn all_tables(statements: &[&Statement]) -> Tables {
-    let mut out = Tables::default();
-    for statement in statements {
-        let t = tables(statement);
-        for name in t.read {
-            if !out.read.contains(&name) {
-                out.read.push(name);
-            }
-        }
-        for name in t.write {
-            if !out.write.contains(&name) {
-                out.write.push(name);
-            }
-        }
-    }
-    out
-}
-
 /// The kind of statement the tree is: a write's, WITH-led or not ([`write`]).
 fn kind(statement: &Statement) -> Option<StatementKind> {
     Some(match write(statement).unwrap_or(statement) {
@@ -535,91 +527,6 @@ fn result_targets(statement: &Statement) -> Option<Vec<ResultTarget>> {
     )
 }
 
-/// The tables the statement reads and writes, each as it writes it, which the freshness facts
-/// are read for ([`reylo_engine_core::fresh`]); a WITH query's name is none.
-fn tables(statement: &Statement) -> Tables {
-    let mut t = Tables::default();
-    let mut ctes: Vec<String> = Vec::new();
-    // A WITH-led write reads its WITH queries, each with the tables it reads.
-    let mut through: Vec<(String, Vec<String>)> = Vec::new();
-    if let (Statement::Query(q), Some(_)) = (statement, write(statement)) {
-        for cte in q.with.iter().flat_map(|w| &w.cte_tables) {
-            ctes.push(cte.alias.name.value.clone());
-            let mut read = Vec::new();
-            query_tables(&cte.query, &mut read, &mut ctes);
-            t.read.extend(read.iter().cloned());
-            through.push((cte.alias.name.value.clone(), read));
-        }
-    }
-    // A `select … into` fills the table it names, in its first arm, and an `output … into` the one
-    // it names, but a table variable, which is the batch's own.
-    let into = match write(statement).unwrap_or(statement) {
-        Statement::Query(q) => first_select(q).and_then(|s| s.into.as_ref()),
-        w => match output(w) {
-            Some(OutputClause::Output { into_table, .. }) => into_table.as_ref(),
-            _ => None,
-        },
-    };
-    t.write.extend(into.iter().flat_map(|i| &i.targets).filter_map(filled));
-    match write(statement).unwrap_or(statement) {
-        Statement::Query(q) => query_tables(q, &mut t.read, &mut ctes),
-        Statement::Insert(i) => {
-            if let TableObject::TableName(name) = &i.table {
-                t.write.push(name.to_string());
-            }
-            if let Some(source) = &i.source {
-                query_tables(source, &mut t.read, &mut ctes);
-            }
-        }
-        Statement::Update(u) => {
-            factor_tables(&u.table.relation, &mut t.write, &mut t.read, &mut ctes);
-            let mut inner = Vec::new();
-            for j in &u.table.joins {
-                factor_tables(&j.relation, &mut t.read, &mut inner, &mut ctes);
-            }
-            t.read.extend(inner);
-            if let Some(sqlparser::ast::UpdateTableFromKind::AfterSet(from) | sqlparser::ast::UpdateTableFromKind::BeforeSet(from)) = &u.from {
-                twj_tables(from, &mut t.read, &mut ctes);
-            }
-        }
-        Statement::Delete(d) => {
-            let from = match &d.from {
-                FromTable::WithFromKeyword(f) | FromTable::WithoutKeyword(f) => f,
-            };
-            if d.tables.is_empty() {
-                for twj in from.iter().take(1) {
-                    let mut read = Vec::new();
-                    factor_tables(&twj.relation, &mut t.write, &mut read, &mut ctes);
-                    t.read.extend(read);
-                }
-            } else {
-                t.write.extend(d.tables.iter().map(ObjectName::to_string));
-                twj_tables(from, &mut t.read, &mut ctes);
-            }
-        }
-        Statement::Merge(m) => {
-            let mut read = Vec::new();
-            factor_tables(&m.table, &mut t.write, &mut read, &mut ctes);
-            factor_tables(&m.source, &mut t.read, &mut read, &mut ctes);
-            t.read.extend(read);
-        }
-        _ => {}
-    }
-    // A write through a WITH query writes the table under it, one of those the query reads, and
-    // through a WITH query it reads, one of that one's.
-    for _ in 0..through.len() {
-        let under: Vec<String> = t.write.iter().flat_map(|n| through.iter().filter(|(c, _)| names_cte(std::slice::from_ref(c), n)).flat_map(|(_, read)| read.iter().cloned())).collect();
-        t.write.extend(under);
-    }
-    t.read.retain(|n| !names_cte(&ctes, n));
-    t.write.retain(|n| !names_cte(&ctes, n));
-    t.read.sort();
-    t.read.dedup();
-    t.write.sort();
-    t.write.dedup();
-    t
-}
-
 /// The table a `select … into` or an `output … into` fills, as the statement names it; none where
 /// that is a table variable. The parser reads `output … into t (a)` as a call of `t`.
 pub(crate) fn filled(target: &Expr) -> Option<String> {
@@ -630,60 +537,20 @@ pub(crate) fn filled(target: &Expr) -> Option<String> {
     (!name.starts_with('@')).then_some(name)
 }
 
-fn query_tables(q: &Query, out: &mut Vec<String>, ctes: &mut Vec<String>) {
-    if let Some(with) = &q.with {
-        for cte in &with.cte_tables {
-            ctes.push(cte.alias.name.value.clone());
-            query_tables(&cte.query, out, ctes);
-        }
-    }
-    set_tables(&q.body, out, ctes);
-}
-
-fn set_tables(body: &SetExpr, out: &mut Vec<String>, ctes: &mut Vec<String>) {
-    match body {
-        SetExpr::Select(s) => twj_tables(&s.from, out, ctes),
-        SetExpr::Query(q) => query_tables(q, out, ctes),
-        SetExpr::SetOperation { left, right, .. } => {
-            set_tables(left, out, ctes);
-            set_tables(right, out, ctes);
-        }
-        _ => {}
-    }
-}
-
-fn twj_tables(from: &[TableWithJoins], out: &mut Vec<String>, ctes: &mut Vec<String>) {
-    for twj in from {
-        let mut more = Vec::new();
-        factor_tables(&twj.relation, out, &mut more, ctes);
-        for j in &twj.joins {
-            factor_tables(&j.relation, out, &mut more, ctes);
-        }
-        out.extend(more);
-    }
-}
-
-/// A table factor's table into `named`, and what a derived table inside it reads into `inner`.
 /// Whether a table's name, as the statement writes it, is one of the WITH queries `ctes` names: a
-/// name of one part, bare, in brackets or in double quotes, compared without case.
+/// name of one part ([`one_part`]), compared without case.
 pub(crate) fn names_cte(ctes: &[String], name: &str) -> bool {
-    let one = match name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
-        Some(inner) if !inner.contains("].[") => inner.replace("]]", "]"),
-        _ => match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
-            Some(inner) => inner.replace("\"\"", "\""),
-            None if !name.contains('.') => name.to_string(),
-            None => return false,
-        },
-    };
-    ctes.iter().any(|c| c.eq_ignore_ascii_case(&one))
+    one_part(name).is_some_and(|one| ctes.iter().any(|c| c.eq_ignore_ascii_case(&one)))
 }
 
-fn factor_tables(f: &TableFactor, named: &mut Vec<String>, inner: &mut Vec<String>, ctes: &mut Vec<String>) {
-    match f {
-        TableFactor::Table { name, args: None, .. } => named.push(name.to_string()),
-        TableFactor::Derived { subquery, .. } => query_tables(subquery, inner, ctes),
-        TableFactor::NestedJoin { table_with_joins, .. } => twj_tables(std::slice::from_ref(table_with_joins.as_ref()), inner, ctes),
-        _ => {}
+/// A name of one part, which a statement writes bare, in brackets or in double quotes.
+pub(crate) fn one_part(name: &str) -> Option<String> {
+    match name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
+        Some(inner) if !inner.contains("].[") => Some(inner.replace("]]", "]")),
+        _ => match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+            Some(inner) => Some(inner.replace("\"\"", "\"")),
+            None => (!name.contains('.')).then(|| name.to_string()),
+        },
     }
 }
 
@@ -721,6 +588,81 @@ mod tests {
     }
 
     #[test]
+    fn a_browse_origin_needs_the_same_database_table_and_primary_key() {
+        let local = "select x.id as person from dbo.people x where x.id = :p";
+        for (sql, server, database, table, identity) in [
+            (local, None, Some("app"), "people", Some("dbo.people.id")),
+            (local, None, Some("other"), "people", None),
+            (local, Some("remote"), Some("app"), "people", None),
+            (local, None, None, "people", None),
+            (local, None, Some("app"), "People", None),
+            ("select X.ID as person from dbo.people x where x.Id = :p", None, Some("app"), "people", Some("dbo.people.id")),
+            ("select cast(id as int) as person from people", None, Some("app"), "people", None),
+            ("select id from other.dbo.people", None, Some("other"), "people", None),
+            ("select id from remote.app.dbo.people", Some("remote"), Some("app"), "people", None),
+        ] {
+            let a = analyzed(sql, &|q, args| {
+                if q.contains(FIRST_RESULT_SET) {
+                    let mut c = column("person", false, "int", 4, 10, 0);
+                    c[9..13].clone_from_slice(&[json!("dbo"), json!(table), json!("id"), json!(true)]);
+                    c.extend([json!(server), json!(database)]);
+                    if args.len() == 2 {
+                        return Ok(vec![c]);
+                    }
+                    assert!(!sql.contains("other.") && !sql.contains("remote."));
+                    assert_eq!(args[2..], [json!("[dbo].[people]")]);
+                    let mut key = vec![Value::Null; 17];
+                    key.extend([json!(0), json!("app"), json!("dbo"), json!("people"), json!("id"), json!("int"), json!("dbo"), json!("people"), json!("id"), json!(1)]);
+                    return Ok(vec![c, key]);
+                }
+                if q == UNDECLARED {
+                    return Ok(vec![vec![json!(1), json!("@p_1"), json!(56), json!("int"), json!(4), json!(10), json!(0)]]);
+                }
+                Ok(vec![])
+            });
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            assert_eq!(a.columns[0].identity.as_deref(), identity, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_refused_key_lookup_costs_the_keys_alone() {
+        let asked = std::cell::Cell::new(0);
+        let a = analyzed("select id from people", &|q, args| {
+            assert!(q.contains(FIRST_RESULT_SET), "{q}");
+            asked.set(asked.get() + 1);
+            if args.len() > 2 {
+                return Err(crate::api::DbError { message: "The SELECT permission was denied on the object 'foreign_keys', database 'mssqlsystemresource', schema 'sys'.".into(), code: Some("229".into()), position: None });
+            }
+            Ok(vec![column("id", false, "int", 4, 10, 0)])
+        });
+        assert_eq!(asked.get(), 2);
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
+        assert_eq!((a.columns[0].name.as_str(), a.columns[0].identity.as_deref()), ("id", None));
+    }
+
+    #[test]
+    fn all_id_sources_come_with_the_one_describe() {
+        for (sql, names) in [
+            ("select 1 from a cross join b", vec![]),
+            ("select x.id from people x", vec!["[people]"]),
+            ("select a.id from a join dbo.b b on b.id = a.owner", vec!["[a]", "[dbo].[b]"]),
+            ("select id from people for system_time as of '2025-01-01'", vec![]),
+            ("delete from people output deleted.id", vec!["[people]"]),
+            ("update a set owner = null output inserted.id from dbo.a a join b on b.id = a.owner", vec!["[dbo].[a]", "[b]"]),
+        ] {
+            let asked = std::cell::Cell::new(0);
+            analyzed(sql, &|q, args| {
+                assert!(q.contains(FIRST_RESULT_SET), "{q}");
+                assert_eq!(args[2..], names, "{sql}");
+                asked.set(asked.get() + 1);
+                Ok(vec![column("id", false, "int", 4, 10, 0)])
+            });
+            assert_eq!(asked.get(), 1, "{sql}");
+        }
+    }
+
+    #[test]
     fn comparing_all_max_cannot_clear_two_independent_bindings() {
         let text = Some(Described { name: "varchar(30)".into(), max_length: 30, precision: 0, scale: 0, code_page: 1252 });
         let id = Some(Described { name: "int".into(), max_length: 4, precision: 10, scale: 0, code_page: 0 });
@@ -735,7 +677,7 @@ mod tests {
                 assert_eq!(params, [json!("select id, name from users where id = @p_1")]);
                 return Ok(vec![vec![json!(1), json!("@p_1"), json!(56), json!("int"), json!(4), json!(10), json!(0)]]);
             }
-            if sql == FIRST_RESULT_SET {
+            if sql.contains(FIRST_RESULT_SET) {
                 assert_eq!(params[1], json!("@p_1 int"));
                 return Ok(vec![column("id", false, "int", 4, 10, 0), column("name", true, "nvarchar(50)", 100, 0, 0)]);
             }
@@ -753,10 +695,10 @@ mod tests {
     fn a_rollup_over_a_key_returns_its_row_and_the_total() {
         let customers = |sql: &str| {
             analyzed(sql, &|query, _| {
-                if query == crate::cardinality::UNIQUE_KEYS {
-                    return Ok(vec![vec![json!(1), json!("id"), json!("int"), Value::Null]]);
+                if query == crate::cardinality::unique_keys(1) {
+                    return Ok(vec![vec![json!(0), json!(1), json!("id"), json!("int"), Value::Null, json!(0), Value::Null]]);
                 }
-                if query == FIRST_RESULT_SET {
+                if query.contains(FIRST_RESULT_SET) {
                     return Ok(vec![column("id", true, "int", 4, 10, 0), column("n", true, "int", 4, 10, 0)]);
                 }
                 Ok(vec![])
@@ -773,23 +715,21 @@ mod tests {
     #[test]
     fn a_write_a_with_clause_leads_is_the_write() {
         // The tree holds a WITH-led write as a query whose body is the write: it writes all the
-        // same, and through a WITH query it writes the table under it.
+        // same. What it writes is [`crate::reads`]'s.
         let nothing = |_: &str, _: &[Value]| -> Result<Vec<Vec<Value>>, crate::api::DbError> { Ok(vec![]) };
-        for (sql, kind, written, read) in [
-            ("with x as (select 1 as id) update users set name = 'a' where id in (select id from x)", StatementKind::Update, vec!["users"], vec![]),
-            ("with x as (select 1 as id) delete from users where id in (select id from x)", StatementKind::Delete, vec!["users"], vec![]),
-            ("with x as (select id from users where id = 1) delete from x", StatementKind::Delete, vec!["users"], vec!["users"]),
-            ("with x as (select id from users), y as (select id from x where id = 1) delete from y", StatementKind::Delete, vec!["users"], vec!["users"]),
-            ("with x as (select id from users where id = 1) delete from [x]", StatementKind::Delete, vec!["users"], vec!["users"]),
-            ("with x as (select 1 as a) insert into users (id) select a from x", StatementKind::Insert, vec!["users"], vec![]),
-            ("with x as (select 1 as id) merge into users using x on users.id = x.id when matched then delete;", StatementKind::Merge, vec!["users"], vec![]),
+        for (sql, kind) in [
+            ("with x as (select 1 as id) update users set name = 'a' where id in (select id from x)", StatementKind::Update),
+            ("with x as (select 1 as id) delete from users where id in (select id from x)", StatementKind::Delete),
+            ("with x as (select id from users where id = 1) delete from x", StatementKind::Delete),
+            ("with x as (select id from users), y as (select id from x where id = 1) delete from y", StatementKind::Delete),
+            ("with x as (select id from users where id = 1) delete from [x]", StatementKind::Delete),
+            ("with x as (select 1 as a) insert into users (id) select a from x", StatementKind::Insert),
+            ("with x as (select 1 as id) merge into users using x on users.id = x.id when matched then delete;", StatementKind::Merge),
         ] {
             let a = analyzed(sql, &nothing);
             assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
             assert_eq!(a.kind, Some(kind), "{sql}");
             assert!(!a.read_only, "{sql}");
-            let tables = a.tables.unwrap();
-            assert_eq!((tables.write, tables.read), (written.iter().map(|t| t.to_string()).collect(), read.iter().map(|t| t.to_string()).collect()), "{sql}");
         }
         // A WITH query's name, bare, in brackets or in quotes, in any case; never a name of two parts.
         let ctes = ["x".to_string()];
@@ -877,7 +817,7 @@ mod tests {
                 if query == UNDECLARED {
                     return Ok(params.iter().enumerate().map(|(i, (ty, length))| vec![json!(i + 1), json!(format!("@p_{}", i + 1)), json!(0), json!(ty), json!(length), json!(0), json!(0)]).collect());
                 }
-                if query != FIRST_RESULT_SET {
+                if !query.contains(FIRST_RESULT_SET) {
                     return Ok(vec![]);
                 }
                 let text = args[0].as_str().unwrap();
@@ -922,6 +862,59 @@ mod tests {
     }
 
     #[test]
+    fn a_lookup_s_keys_are_asked_once_with_the_checks_that_hold_a_column() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let answer = |sql: &str, params: &[Value]| {
+            asked.borrow_mut().push((sql.to_string(), params.to_vec()));
+            if sql.contains(FIRST_RESULT_SET) {
+                return Ok(vec![column("name", true, "nvarchar(20)", 40, 0, 0)]);
+            }
+            // `tokens (id int primary key, kind varchar, name nvarchar)` and its CHECK, for each table.
+            if [1, 2].iter().any(|n| sql == crate::cardinality::unique_keys(*n)) {
+                let table = |i: usize| {
+                    let column = |index: Value, name: &str, ty: &str, collation: Value| vec![json!(i), index, json!(name), json!(ty), collation, json!(0), Value::Null];
+                    let string = json!("Latin1_General_CI_AS");
+                    let check = vec![json!(i), Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, json!("([kind]<>'service' OR [name] IS NOT NULL)")];
+                    [column(json!(1), "id", "int", Value::Null), column(Value::Null, "kind", "varchar", string.clone()), column(Value::Null, "name", "nvarchar", string), check]
+                };
+                return Ok((0..params.len()).flat_map(table).collect());
+            }
+            Ok(vec![])
+        };
+        let a = analyzed("select name from tokens where kind = 'service' and id = 1", &answer);
+        assert!(!a.columns[0].nullable, "{:?}", a.columns);
+        // The keys bound the row count as they do with no CHECK beside them.
+        assert_eq!(a.cardinality, Cardinality::AtMostOne);
+        // Every request for keys, as the tables each names.
+        let keys = || asked.borrow_mut().drain(..).filter(|(sql, _)| sql.contains("sys.index_columns") && !sql.contains(FIRST_RESULT_SET)).map(|(_, names)| names).collect::<Vec<_>>();
+        assert_eq!(keys(), [[json!("tokens")]]);
+        // A join's tables are asked of together, where their keys may bound it, and their CHECKs come
+        // with the keys: of a table whose row is there, and none where nothing was asked.
+        for (sql, names, cardinality, nullable) in [
+            ("select t.name from tokens t join dbo.tokens u on u.id = t.id where t.kind = 'service' and t.id = 1", vec![vec![json!("tokens"), json!("dbo.tokens")]], Cardinality::AtMostOne, false),
+            ("select t.name from tokens u left join tokens t on t.id = u.id and t.kind = 'service' where u.id = 1", vec![vec![json!("tokens"), json!("tokens")]], Cardinality::AtMostOne, true),
+            ("select t.name from tokens t join tokens u on u.id = t.id where t.kind = 'service'", vec![vec![json!("tokens"), json!("tokens")]], Cardinality::Many, false),
+            // Nothing equals a value, and a TOP 1 bounds the rest.
+            ("select t.name from tokens t join tokens u on u.id = t.id where t.id > 1", vec![], Cardinality::Many, true),
+            ("select top 1 t.name from tokens t join tokens u on u.id = t.id where t.id = 1", vec![], Cardinality::AtMostOne, true),
+            ("select name from tokens", vec![], Cardinality::Many, true),
+            ("update tokens set name = null output inserted.name where id = 1", vec![vec![json!("tokens")]], Cardinality::AtMostOne, true),
+            ("update tokens set name = null where id = 1", vec![], Cardinality::Many, true),
+        ] {
+            let a = analyzed(sql, &answer);
+            assert_eq!((a.columns[0].nullable, a.cardinality, keys()), (nullable, cardinality, names), "{sql}");
+        }
+        // Keys the server refuses to tell bound nothing.
+        let refused = analyzed("select t.name from tokens t join tokens u on u.id = t.id where t.id = 1", &|sql, params| if sql == FIRST_RESULT_SET { answer(sql, params) } else { Err(crate::api::DbError { message: "permission denied".into(), code: Some("229".into()), position: None }) });
+        assert_eq!(refused.cardinality, Cardinality::Many);
+        // After a `use`, the table is another database's, and an isolation level may read rows a
+        // CHECK is yet to refuse.
+        assert!(analyzed("use otherdb; select name from tokens where kind = 'service'", &answer).columns[0].nullable);
+        assert!(analyzed("set transaction isolation level read uncommitted; select name from tokens where kind = 'service'", &answer).columns[0].nullable);
+        assert!(!analyzed("set transaction isolation level snapshot; select name from tokens where kind = 'service'", &answer).columns[0].nullable);
+    }
+
+    #[test]
     fn a_result_after_a_use_keeps_the_server_s_types() {
         // After a `use`, the batch reads another database's tables, so nothing is asked of the
         // connection's own: no probe of the columns, no key and no written table's columns.
@@ -941,26 +934,6 @@ mod tests {
         assert_eq!(a.cardinality, Cardinality::Many);
         let asked = asked.borrow();
         assert_eq!(asked.iter().filter(|q| *q == FIRST_RESULT_SET).count(), 1, "{asked:?}");
-        assert!(!asked.iter().any(|q| q == crate::cardinality::UNIQUE_KEYS || q == crate::params::TABLE_COLUMNS), "{asked:?}");
-    }
-
-    #[test]
-    fn the_tables_a_statement_reads_and_writes() {
-        let parse = |sql: &str| Parser::parse_sql(&MsSqlDialect {}, sql).unwrap().pop().unwrap();
-        let t = tables(&parse("with c as (select id from a) select x from c join dbo.b on b.id = c.id left join (select id from d) e on e.id = b.id"));
-        assert_eq!((t.read, t.write), (vec!["a".to_string(), "d".into(), "dbo.b".into()], vec![]));
-        let t = tables(&parse("insert into t (a) output inserted.id select a from s"));
-        assert_eq!((t.read, t.write), (vec!["s".to_string()], vec!["t".to_string()]));
-        // The table a `select … into` or an `output … into` fills is written; a table variable is no table.
-        let t = tables(&parse("select a into t2 from t union all select a from u union all select a from v"));
-        assert_eq!((t.read, t.write), (vec!["t".to_string(), "u".into(), "v".into()], vec!["t2".to_string()]));
-        let t = tables(&parse("delete from t output deleted.id into dbo.log where id = 1"));
-        assert_eq!(t.write, ["dbo.log", "t"]);
-        let t = tables(&parse("delete from t output deleted.id into @log where id = 1"));
-        assert_eq!(t.write, ["t"]);
-        let t = tables(&parse("delete from dbo.jobs output deleted.id into dbo.audit_log (job_id) where id = 1"));
-        assert_eq!(t.write, ["dbo.audit_log", "dbo.jobs"]);
-        let t = tables(&parse("delete from dbo.jobs output deleted.id into @log (id) where id = 1"));
-        assert_eq!(t.write, ["dbo.jobs"]);
+        assert!(!asked.iter().any(|q| *q == crate::cardinality::unique_keys(1) || q == crate::params::TABLE_COLUMNS), "{asked:?}");
     }
 }

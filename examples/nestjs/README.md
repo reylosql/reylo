@@ -4,14 +4,28 @@ A NestJS API on Node 24+ importing `.sql` files with Reylo and `pg`, without Nes
 
 ## Run it
 
-> Use a dedicated empty Postgres database. Running `npm run setup` creates `users`, `posts`, and `user_role` once rather than replacing them. An exported `DATABASE_URL` wins over `.env`.
+> Use a dedicated empty Postgres database. An exported `DATABASE_URL` takes precedence over `.env`.
 
-From `examples/nestjs`, copy the files into a fresh temporary folder. Switch `reylo` to the published package before `npm install`, since npm refuses `link:` entries:
+From the root of a fresh clone, copy the example for the latest npm release. The [Reylo 0.13.0 example](https://github.com/reylosql/reylo/tree/fcec3484100814b5fb62b09a77fd7861b6146252/examples/nestjs) was added after its release tag:
 
 ```sh
-app=$(mktemp -d) && cp -R src setup.sql package.json tsconfig.json .env.example "$app/" && cd "$app"
-npm pkg set dependencies.reylo=0.13.0
-npm install
+version=$(npm view reylo@latest version) &&
+  test -n "$version" &&
+  case "$version" in
+    0.13.0) ref=fcec3484100814b5fb62b09a77fd7861b6146252 ;;
+    *) ref="refs/tags/v$version" ;;
+  esac &&
+  app=$(mktemp -d) &&
+  git archive -o "$app/example.tar" "$ref" examples/nestjs &&
+  tar -xf "$app/example.tar" -C "$app" &&
+  cd "$app/examples/nestjs" &&
+  npm pkg set "dependencies.reylo=$version" &&
+  npm install
+```
+
+From the temporary folder, set up the database once and start the API:
+
+```sh
 createdb reylo_nestjs         # dedicated empty Postgres database
 unset DATABASE_URL
 cp .env.example .env          # set DATABASE_URL
@@ -48,7 +62,8 @@ Node loads the copied `.sql` files at startup through the `reylo/register` prelo
 
 - **Direct `tsc` build:** Compiles with `tsc --runExternalCode` without the Nest CLI and copies `src/queries` into `dist/queries` so `dist/` includes the SQL files.
 - **Decorator metadata:** In `tsconfig.json`, `experimentalDecorators` and `emitDecoratorMetadata` preserve NestJS injection beside `contentMappers`, while `include: ["src"]` excludes `setup.sql`.
-- **Inferred query calls:** In [`src/blog.ts`](./src/blog.ts), `BlogService` wraps the pool once, with `reylo()` from `reylo/pg`, then runs reads with `db.run()` and inserts with `db.try()`. Its typed error maps only foreign-key violation `23503` on `posts_user_id_fkey` to `404`, while unrelated errors propagate.
+- **Query calls:** On `main`, [`BlogService`](./src/blog.ts) wraps the pool with `reylo()` from `reylo/pg`. It uses `db.run()` for reads and `db.try()` for inserts. The [0.13.0 service](https://github.com/reylosql/reylo/blob/fcec3484100814b5fb62b09a77fd7861b6146252/examples/nestjs/src/blog.ts) calls those methods on the queries instead.
+- **Missing users:** Only foreign-key violation `23503` on `posts_user_id_fkey` maps to `404` on insert. Other errors propagate.
 - **Production startup:** Runs `node --env-file-if-exists=.env --import reylo/register dist/main.js`. Deploy `dist/` with your package manifests, run `npm ci --omit=dev`, and provide `DATABASE_URL` at startup.
 - **Editor config:** The `.vscode/` and `.zed/` files point the TypeScript 7 language server at this project's `typescript` package.
 

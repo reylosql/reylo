@@ -83,6 +83,16 @@ func TestPgx(t *testing.T) {
 	if err != nil || w.Profile.Role != pgdb.UserWithPostsRoleAdmin || len(w.Posts) != 1 || w.Posts[0].PublishedAt == nil {
 		t.Fatalf("with posts %+v %v", w, err)
 	}
+	// A key a document leaves out where its value is null is nil, and left out again when written.
+	for i, want := range []string{`{"name":"Ada","bio":"hi","latest":{"title":"P1"}}`, `{"name":"Bob"}`} {
+		p, err := pgdb.UserProfileQuery{ID: ids[i].ID}.Run(ctx, pool)
+		if err != nil || (p.Profile.Bio == nil) != (i == 1) || (p.Profile.Latest == nil) != (i == 1) {
+			t.Fatalf("profile %+v %v", p, err)
+		}
+		if written, err := json.Marshal(p.Profile); err != nil || string(written) != want {
+			t.Fatalf("profile %s %v, want %s", written, err, want)
+		}
+	}
 	// A timestamptz inside a document is its instant, in any session time zone, where Postgres
 	// writes an offset with seconds for a time before the zone's standard time; a date and a
 	// timestamp, which have no offset, are their text.

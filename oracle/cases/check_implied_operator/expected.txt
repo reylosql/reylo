@@ -1,0 +1,3 @@
+vo.sql: many () -> { name: text(¬NUL)? }
+vo_insert.sql: one (id: int4) -> { name: text(¬NUL)? }
+vo_text.sql: many () -> { name: text(¬NUL)? }

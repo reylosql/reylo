@@ -63,9 +63,18 @@ impl TypeOptions {
 
     fn with_identity(&self, slot: &Value, ty: String) -> String {
         match slot.get("identity").and_then(Value::as_str) {
-            Some(key) if self.brand_ids => format!("Id<{ty}, {}>", js_string(key)),
+            Some(key) if self.brand_ids => id_type(&ty, key),
             _ => ty,
         }
+    }
+
+    /// In `key = any(:ids)` the key identifies the elements, not the array (src/module-types.ts, `paramSlotType`).
+    fn param_slot_type(&self, q: &Value, dialect: Dialect, members: Option<&Value>) -> String {
+        if dialect == Dialect::Postgres && kind(&q["type"]) == "array" {
+            let key = q.get("identity").and_then(Value::as_str).filter(|_| self.brand_ids);
+            return param_type(&q["type"], dialect, false, members, &self.codecs, key);
+        }
+        self.with_identity(q, render_param_type(&q["type"], dialect, false, members, &self.codecs))
     }
 }
 
@@ -727,18 +736,20 @@ pub(crate) fn js_string(s: &str) -> String {
     Value::String(s.into()).to_string()
 }
 
-/// A JSON number as JavaScript's `String()` writes it.
+/// A JSON number as JavaScript's `String()` writes it: the shortest digits that read back as it,
+/// the even ones where two are as near, which serde_json writes and Rust's own `Display` may not,
+/// with an exponent past 21 places before the point or 6 after it.
 fn js_number(n: &serde_json::Number) -> String {
-    if n.is_i64() || n.is_u64() {
-        return n.to_string();
-    }
-    let f = n.as_f64().unwrap_or(0.0);
-    if f.fract() == 0.0 && f.abs() < 1e21 {
-        return format!("{}", f as i128);
-    }
     let text = n.to_string();
+    let size = n.as_f64().unwrap_or(0.0).abs();
+    if n.is_i64() || n.is_u64() {
+        return text;
+    }
+    if size == 0.0 || (1e-6..1e21).contains(&size) {
+        return reylo_engine_core::literal::canonical_number(&text).unwrap_or(text);
+    }
     match text.split_once('e') {
-        Some((m, e)) if !e.starts_with('-') => format!("{m}e+{e}"),
+        Some((digits, exponent)) if !exponent.starts_with(['-', '+']) => format!("{digits}e+{exponent}"),
         _ => text,
     }
 }
@@ -1134,6 +1145,10 @@ pub(crate) fn last_of_each_name<'a>(items: impl IntoIterator<Item = &'a Value>) 
 
 /// The type a parameter accepts (src/render.ts, `renderParamType`).
 fn render_param_type(t: &Value, dialect: Dialect, in_row: bool, members: Option<&Value>, codecs: &Value) -> String {
+    param_type(t, dialect, in_row, members, codecs, None)
+}
+
+fn param_type(t: &Value, dialect: Dialect, in_row: bool, members: Option<&Value>, codecs: &Value, element_key: Option<&str>) -> String {
     if let Some(codec) = leaf_codec(t, dialect, codecs) {
         return codec_type(&codec, t, &|e| render_param_type(e, dialect, true, None, NO_CODECS), true);
     }
@@ -1247,13 +1262,23 @@ fn render_param_type(t: &Value, dialect: Dialect, in_row: bool, members: Option<
         if kind.ends_with("[]") {
             let element = render_param_type(&t["element"]["type"], dialect, in_row, None, codecs);
             let inner = if in_row && self::kind(&t["element"]["type"]) != "never" { or_null(&element) } else { element };
-            if nests_any_deep(t) && inner != "never" {
-                return format!("NestedArray<{inner}>");
+            let element = match element_key {
+                Some(key) => id_type(&inner, key),
+                None => inner,
+            };
+            if nests_any_deep(t) && element != "never" {
+                return format!("NestedArray<{element}>");
             }
-            return if UNION_MARK.is_match(&inner) { format!("({inner})[]") } else { format!("{inner}[]") };
+            return if element_key.is_none() && UNION_MARK.is_match(&element) { format!("({element})[]") } else { format!("{element}[]") };
         }
     }
     render_type(t, dialect, codecs)
+}
+
+/// A value's type as an ID of `key`, a type reference no union needs parentheses around
+/// (src/render.ts, `idType`).
+fn id_type(ty: &str, key: &str) -> String {
+    format!("Id<{ty}, {}>", js_string(key))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1366,19 +1391,21 @@ fn module_types(written: &Value, dialect: Dialect, options: &TypeOptions) -> Mod
 }
 
 fn render_fields(params: &[Value], columns: &[Value], value: bool, dialect: Dialect, options: &TypeOptions) -> (String, String) {
-    let codecs = &options.codecs;
+    let column_type = |c: &Value| {
+        let ty = options.with_identity(c, render_type(&c["type"], dialect, &options.codecs));
+        if is_true(&c["nullable"]) { or_null(&ty) } else { ty }
+    };
     let column_types: Vec<(String, Option<&str>)> = last_of_each_name(columns)
         .into_iter()
         .map(|c| {
-            let ty = options.with_identity(c, render_type(&c["type"], dialect, codecs));
-            (format!("{}: {}", ident(c["name"].as_str().unwrap_or_default()), if is_true(&c["nullable"]) { or_null(&ty) } else { ty }), c.get("comment").and_then(Value::as_str))
+            (format!("{}: {}", ident(c["name"].as_str().unwrap_or_default()), column_type(c)), c.get("comment").and_then(Value::as_str))
         })
         .collect();
     let param_types: Vec<(String, Option<&str>)> = params
         .iter()
         .map(|q| {
             let members = q.get("members").filter(|m| !m.is_null());
-            let rendered = options.with_identity(q, render_param_type(&q["type"], dialect, false, members, codecs));
+            let rendered = options.param_slot_type(q, dialect, members);
             let ty = if kind(&q["type"]) == "unknown" {
                 "unknown".to_string()
             } else if is_true(&q["nullable"]) {
@@ -1391,12 +1418,7 @@ fn render_fields(params: &[Value], columns: &[Value], value: bool, dialect: Dial
         })
         .collect();
     let row = if value && !columns.is_empty() {
-        let ty = render_type(&columns[0]["type"], dialect, codecs);
-        if is_true(&columns[0]["nullable"]) {
-            or_null(&ty)
-        } else {
-            ty
-        }
+        column_type(&columns[0])
     } else if column_types.is_empty() {
         "never".into()
     } else {
@@ -2401,6 +2423,36 @@ mod tests {
     }
 
     #[test]
+    fn a_list_of_ids_marks_each_element() {
+        let int = |bits: u64, label: &str| json!({ "kind": "integer", "bits": bits, "label": label });
+        let array_of = |label: &str, ty: Value| json!({ "kind": "array", "label": label, "element": { "type": ty } });
+        let a = analysis(
+            json!([]),
+            json!([
+                { "name": "ids", "type": array_of("_int4", int(32, "int4")), "identity": "public.authors.id" },
+                { "name": "wide", "type": array_of("_int8", int(64, "int8")), "identity": "public.big.id", "nullable": true },
+                { "name": "id", "type": int(64, "int8"), "identity": "public.big.id" },
+            ]),
+            "many",
+        );
+        let params = |config: &config::Project| module_types(&a, Dialect::Postgres, &TypeOptions::new(config)).params;
+        let wide = r#"Id<number | bigint | string, "public.big.id">"#;
+        let ids = r#"Id<number, "public.authors.id">"#;
+        assert_eq!(params(&Default::default()), format!("{{ ids: {ids}[]; wide?: {wide}[] | null; id: {wide} }}"));
+        assert_eq!(params(&nested()), format!("{{ ids: NestedArray<{ids}>; wide?: NestedArray<{wide}> | null; id: {wide} }}"));
+        let unbranded = config::parse("js:\n  brand_ids: false\n").unwrap();
+        assert_eq!(params(&unbranded), "{ ids: number[]; wide?: (number | bigint | string)[] | null; id: number | bigint | string }");
+    }
+
+    #[test]
+    fn an_unnamed_column_keeps_its_identity_and_nullability() {
+        let columns = [json!({ "name": "id", "type": { "kind": "integer", "bits": 32, "label": "int" }, "identity": "dbo.users.id", "nullable": true })];
+        let row = |config: &config::Project| render_fields(&[], &columns, true, Dialect::Sqlserver, &TypeOptions::new(config)).1;
+        assert_eq!(row(&Default::default()), r#"Id<number, "dbo.users.id"> | null"#);
+        assert_eq!(row(&config::parse("js:\n  brand_ids: false\n").unwrap()), "number | null");
+    }
+
+    #[test]
     fn the_cardinality_is_applied() {
         assert_eq!(result_type("{ a: string | null }", "many"), "{ a: string | null }[]");
         assert_eq!(result_type("string | null", "many"), "(string | null)[]");
@@ -2422,6 +2474,14 @@ mod tests {
         assert_eq!(or_null("Map<string, number | null>"), "Map<string, number | null> | null");
         assert_eq!(or_null("Json"), "Json");
         assert_eq!(schema_type(&json!({ "anyOf": [{ "type": ["string", "null"] }, { "type": "null" }] }), false, false, None), "string | null");
+    }
+
+    #[test]
+    fn a_number_is_written_as_javascript_writes_it() {
+        for (n, text) in [(0.5, "0.5"), (-0.0, "0"), (-2.5, "-2.5"), (1.00000762939453125, "1.0000076293945312"), (1e-6, "0.000001"), (1e-7, "1e-7"), (1.602176634e-19, "1.602176634e-19"), (1e20, "100000000000000000000"), (123456789012345680000.0, "123456789012345680000"), (1e21, "1e+21"), (-1.5e300, "-1.5e+300")] {
+            assert_eq!(js_number(&serde_json::Number::from_f64(n).unwrap()), text);
+        }
+        assert_eq!(js_number(&9007199254740991u64.into()), "9007199254740991");
     }
 
     #[test]

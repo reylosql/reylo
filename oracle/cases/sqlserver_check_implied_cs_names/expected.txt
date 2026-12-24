@@ -1,0 +1,4 @@
+alias_case.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed)? }
+alias_case_lower.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed)? }
+upper_kind.sql: many () -> { name: nvarchar(≤10 units, UTF-16, ill-formed)? }
+upper_name.sql: many () -> { Name: nvarchar(≤10 units, UTF-16, ill-formed)? }

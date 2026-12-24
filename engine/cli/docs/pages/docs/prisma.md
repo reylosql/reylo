@@ -74,7 +74,7 @@ Install [Reylo](https://reylo.dev/docs/typescript#setup) alongside Prisma Client
 If you convert queries with a coding agent, install Reylo's skills:
 
 ```sh
-npx skills add reylosql/reylo --skill reylo --skill reylo-migrate
+npx skills add https://github.com/reylosql/reylo/tree/release --skill reylo --skill reylo-migrate
 ```
 
 With `pg`, attach an `error` listener to the pool. Prisma's adapter attached one for you, and without it Node exits when an idle connection drops:

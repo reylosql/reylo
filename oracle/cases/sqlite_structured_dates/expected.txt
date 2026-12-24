@@ -1,0 +1,3 @@
+by_day.sql: many (keys: ({ day: string(UTF-8, ill-formed), uid?: string(UTF-8, ill-formed)? })[]) -> { id: INTEGER, day: string(UTF-8, ill-formed) }
+insert_from.sql: none (rows: ({ at: string(UTF-8, ill-formed), day: string(UTF-8, ill-formed), uid: string(UTF-8, ill-formed) })[]) -> {  }
+insert_into.sql: none (rows: ({ at: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), day: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), uid: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) })[]) -> {  }

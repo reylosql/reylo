@@ -142,6 +142,32 @@ When an expression's type depends on the value you pass, it's typed as every typ
 - `CAST(1.5 AS DOUBLE) + 1` → `2.5`
 - `CAST(1.5 AS DECIMAL(2,1)) + 1` → `"2.5"`
 
+### IDs
+
+In TypeScript, an unambiguous foreign key takes the ID type of its primary key:
+
+`main.ts`:
+
+```ts
+import orders from "./my_orders_by_user.sql";
+
+const rows = await db.run(orders, { user: 42 });
+//    ^? const rows: {
+//           id: Id<bigint, "orders.id">;
+//           user_id: Id<number, "users.id">;
+//       }[]
+```
+
+`my_orders_by_user.sql`:
+
+```sql
+select id, user_id from orders where user_id = :user
+```
+
+Reylo distinguishes single-column integer, `char`, and `varchar` primary keys. Boolean `tinyint(1)` keys stay plain. Each key is named `table.column` in the current database. A parameter takes the key's ID type when you write it to the column or compare the two with `=`, `<>`, `in`, or `not in`. A parameter stays plain inside a subquery in `where`, and in the filters of an `insert … select`. When a joined `update` or `delete`, or a join inside a `union` or a derived table, filters by a column, name its table too (`p.writer = :user`), or the parameter stays plain.
+
+You can pass a plain value or an ID of the right type. Composite and alternate unique keys keep plain types. So do casts, expressions, and views. Widening an ID to a plain primitive loses the distinction. To turn off the check for a project, set [`js.brand_ids`](https://reylo.dev/docs/configuration#jsbrand_ids) to `false`.
+
 ### Decimals
 
 A `DECIMAL` comes back as its exact text, keeping the column's scale. So do `SUM(…)`, `AVG(…)` and division, since MySQL computes them as `DECIMAL`: `sum(total)` returns `"19.75"`, and `id / 2` returns `"0.5000"`.
@@ -197,7 +223,7 @@ import userFlags from "./my_user_flags.sql";
 
 const rows = await db.run(userFlags);
 //    ^? const rows: {
-//           id: number;
+//           id: Id<number, "users.id">;
 //           active: boolean;
 //           is_admin: boolean;
 //       }[]
@@ -293,7 +319,7 @@ from orders o
 join users u on u.id = o.user_id
 ```
 
-Passing a duplicate key to `json_object()` is a type error. Inside `json_object`, an aggregate can sit beside the query's columns wherever its `group by` allows. So `json_object('name', u.name, 'posts', count(*))` with `group by u.id` is `{ name: string; posts: number }`. A `JSON` column inside built JSON may be `null`, even when `NOT NULL`, since it can hold JSON's `null`.
+A `NULL` value is a JSON `null` under its key, since MySQL has no clause to leave the key out. Passing a duplicate key to `json_object()` is a type error. Inside `json_object`, an aggregate can sit beside the query's columns wherever its `group by` allows. So `json_object('name', u.name, 'posts', count(*))` with `group by u.id` is `{ name: string; posts: number }`. A `JSON` column inside built JSON may be `null`, even when `NOT NULL`, since it can hold JSON's `null`.
 
 A schema's type carries through `json_arrayagg`:
 
@@ -435,7 +461,7 @@ where user_id = :user_id
 
 ```ts
 // Params
-{ user_id: number }
+{ user_id: Id<number, "users.id"> }
 // Returns
 { ids: number[] }
 ```
@@ -449,8 +475,8 @@ MySQL:
 ```sql
 select name,
   case
-    when active then json_object('email', email, 'since', created_at)
-    else json_object('inactive', true)
+    when active then json_object('kind', 'active', 'email', email)
+    else json_object('kind', 'inactive', 'since', created_at)
   end as status
 from users
 ```
@@ -462,16 +488,41 @@ void
 {
   name: string;
   status:
-    | { email: string | null; since: string }
-    | { inactive: boolean };
+    | { kind: "active"; email: string | null }
+    | { kind: "inactive"; since: string };
 }[]
+```
+
+**Values your query writes**
+
+Text, numbers, and booleans you write into JSON are typed as themselves. A `DECIMAL` like `1.50` is still a `string`.
+
+MySQL:
+
+```sql
+select json_object('kind', 'daily', 'version', 2, 'final', true, 'orders', count(*)) as report
+from orders
+```
+
+```ts
+// Params
+void
+// Returns
+{
+  report: {
+    kind: "daily";
+    version: 2;
+    final: true;
+    orders: number;
+  };
+}
 ```
 
 MySQL validates every schema as draft 4, whatever its `$schema` says. So `const`, `if`, `prefixItems` and `contains` don't narrow the type.
 
 ### Enums and sets
 
-An `ENUM` is the union of its labels, and a `SET` a JavaScript `Set` of them.
+An `ENUM` is the union of its labels, and a `SET` a JavaScript `Set` of them. A `varchar` column limited by `check (status in ('open', 'paid'))` stays a `string`, since MySQL lets `'OPEN'` past that check. Declare it `enum('open', 'paid')` to get the union.
 
 MySQL keeps a `SET`'s members once each, in the order the column declares them. A parameter written to a `SET` column, or compared with one, takes a `Set` too, or an array under [`js.codecs`](https://reylo.dev/docs/configuration#jscodecs). To send a `Set` as JSON, spread it into an array first, since JSON has no sets.
 
@@ -491,6 +542,7 @@ A `VECTOR`, new in MySQL 9, comes back as a `number[]` of 32-bit floats. A vecto
 Each column can be null unless Reylo can tell it [never is](https://reylo.dev/docs?example=left-joins#inference). On MySQL:
 
 - **The server's flags.** Reylo starts from whether MySQL reports each column `NOT NULL`. MySQL is cautious with string and date functions, most casts and division, which stay nullable even over a `NOT NULL` column: `length(name)` is never null, and `upper(name)` can be.
+- **Check constraints.** A column is non-null wherever a check would fail if it were null. With `check (kind <> 'service' or name is not null)`, `name` is non-null under `where kind = 'service'`. The same goes for `check ((kind = 'service') = (name is not null))`, and for `check (kind = 'circle' and radius is not null or kind = 'square' and side is not null)`. Write the kind as a literal, since Reylo doesn't know a parameter's value. A `not enforced` check doesn't count. JSON the query builds and columns read through a view stay nullable.
 - **Tests through `coalesce`, `ifnull` and `<=>`** don't make their column non-null, and neither does a test under an `or` that tests another column.
 - **`bit_and`, `bit_or` and `bit_xor`** are never null, even over no rows. Neither are `json_arrayagg` and `json_objectagg` over a window.
 - **Aggregates over non-empty groups.** Outside `with rollup`, `json_arrayagg` and `json_objectagg` infer non-null whenever every group holds a row. So do `sum`, `avg`, `min`, and `max` when their argument is non-null, as columns or inside built JSON. That holds under a plain `group by`, with no `where` over no `from` (or `from dual`), or under a `having` requiring a row (such as `having count(*) > 0` or `having max(x) > 0`). When `having` requires a non-null value for a column expression, `sum`, `avg`, `min`, and `max` infer non-null even on a nullable column: `select store, sum(amt) as total from sales group by store having count(amt) > 0` infers a non-null `total`.
@@ -507,6 +559,7 @@ Reylo infers [how many rows](https://reylo.dev/docs?example=unique-keys#inferenc
 
 - **A write returns nothing.** MySQL has no `returning`, so every write is `void`, as is `select … into @variable`.
 - **`values row(…)`** of one row returns that row.
+- **A key on live rows only** takes a generated column, since MySQL has no unique index with a `where`. Declare `live_email varchar(100) as (if(deleted_at is null, email, null)) unique`, and `where live_email = :email` returns a row or `null`. A lookup by `email = :email and deleted_at is null` returns an array.
 - **A key matches exactly or not at all.** It doesn't count where MySQL compares loosely:
   - under a collation it picks, as beside a `cast(… as char)`
   - as doubles, such as a string beside a number, or a `float` or number MySQL computes as a double (`'1' + 0`, `cast(… as double)`) beside a `bigint`, a `decimal` over 15 digits or a `bit` over 53 bits
@@ -632,7 +685,7 @@ where role = coalesce(:role::nullable(text), role)
 // Params
 { role?: string | null }
 // Returns
-{ id: number; name: string }[]
+{ id: Id<number, "users.id">; name: string }[]
 ```
 
 **Written to a nullable column**
@@ -648,7 +701,11 @@ values (:user_id, :total, :ships_on)
 
 ```ts
 // Params
-{ user_id: number; total: string; ships_on?: string | null }
+{
+  user_id: Id<number, "users.id">;
+  total: string;
+  ships_on?: string | null;
+}
 // Returns
 void
 ```
@@ -923,3 +980,4 @@ What Reylo can't type on MySQL, and what to do instead:
 | A file of several statements, such as a migration | Put each statement in a file of its own |
 | A change to any database the type check's account can see, since a query can read another database: Reylo analyzes your queries again | Grant that account only the databases your queries read |
 | Rows loaded by `import tablespace`, or by `exchange partition` on a server without the [fix in MySQL 8.4.13](https://dev.mysql.com/doc/relnotes/mysql/8.4/en/news-8-4-13.html). MySQL doesn't test a `check` on them and still reports it as enforced, so a type read from the check can be wrong for them | Look for them with the check's own condition: `select * from t where json_schema_valid('{…}', doc) is false` |
+| Rows already in a table when a column its `check` reads changes collation. MySQL doesn't test them again, so a column the check makes non-null can still be `NULL` in one | Look for them the same way: `select id from tokens where (kind <> 'service' or name is not null) is false` |

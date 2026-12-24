@@ -24,3 +24,15 @@ create table posts (
   user_id int not null references users (id),
   title nvarchar(200) not null
 );
+create table codes (
+  id int identity primary key,
+  code varchar(10) collate SQL_Latin1_General_CP1_CI_AS not null unique,
+  tag char(4),
+  place varchar(40) collate Latin1_General_100_CI_AS_SC_UTF8,
+  body varchar(8000),
+  born date,
+  at datetime,
+  minute smalldatetime,
+  hash binary(4),
+  blob image
+);

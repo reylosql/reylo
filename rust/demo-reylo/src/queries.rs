@@ -39,6 +39,12 @@ pub mod get_user {
 )]
 pub mod get_profile {}
 
+/// JSON that leaves a key out where its value is null: an Option, None where the key is absent.
+#[reylo::sql(
+    "select jsonb_strip_nulls(jsonb_build_object('name', u.name, 'nickname', u.nickname, 'draft', (select jsonb_build_object('title', p.title, 'nickname', u.nickname) from posts p where p.author_id = u.id order by p.id limit 1))) as card from users u where u.id = :id"
+)]
+pub mod user_card {}
+
 /// An array column: Postgres lets any element be NULL, so each is an Option.
 #[reylo::sql("select tags from posts order by id")]
 pub mod post_tags {}

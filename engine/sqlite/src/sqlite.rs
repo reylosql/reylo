@@ -16,8 +16,10 @@ use crate::dialect::Dialect;
 use crate::fresh::Tables;
 use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, Target};
-use crate::sqlite_tree::{self as tree, From, Node, Sel, Tree};
+use crate::sqlite_tree::{self as tree, From, Node, Sel, TableInfo, Tree};
 use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StringType, TupleType, Type};
+use reylo_engine_core::implied::{held, implied, Condition};
+use reylo_engine_core::literal::{narrow, narrow_inside, Literal};
 
 /// What the analysis reasons in: a value's storage class by the affinity name SQLite gives it
 /// (`integer`, `real`, `text`, `blob`, `numeric`; `int8` for a value a column declared 64 bits wide
@@ -36,6 +38,9 @@ enum Ty {
     /// One of these documents, each JSON a constructor built ([`choice`]): what a `CASE`, `iif`,
     /// `coalesce`, `min`, `max`, `lag` or a compound hands back where each of its values builds one.
     Choice { options: Vec<Ty> },
+    /// A scalar inside a document that is one of these values: the constants the statement writes,
+    /// or a column's a CHECK lists ([`Analyzer::values`]).
+    Constant { of: Box<Ty>, values: Vec<Literal> },
     Json { schema: Option<serde_json::Value> },
     Unknown,
 }
@@ -161,8 +166,8 @@ pub struct SqliteAnalysis {
     pub readonly: bool,
     /// The unique keys of every table the statement reads or writes (through views and
     /// subqueries), by the table's name as its DDL spells it: every unique, non-partial index over
-    /// plain columns, the `INTEGER PRIMARY KEY`, and `rowid` for a rowid table without one. What
-    /// the row-count proof reads, for a host that runs that proof over text of its own. Empty when
+    /// plain columns, the `INTEGER PRIMARY KEY`, and `rowid` for a rowid table without one. The keys
+    /// the row-count proof reads for every row, for a host that runs that proof over text of its own. Empty when
     /// the statement did not prepare.
     pub unique_keys: HashMap<String, Vec<Vec<String>>>,
     /// Per result column, whether it is a truth value: a comparison, `IN`, `BETWEEN`, `EXISTS`,
@@ -342,7 +347,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     }
     // The parameters cast to `nullable(…)`, by the `?n` the tree names each by.
     let nullable_params: HashSet<String> = lexed.params.iter().enumerate().filter(|(_, name)| marked.contains(name)).map(|(k, _)| format!("?{}", k + 1)).collect();
-    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), parsed: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), own_document: std::cell::Cell::new(false), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()), groups: groups(&t) };
+    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), parsed: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), own_document: std::cell::Cell::new(false), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()), groups: groups(&t), keyed: std::cell::RefCell::new(HashMap::new()) };
     let a = Analyzer { nullable_values: a.bare_nullable().into_iter().chain(a.nullable_params.iter().cloned()).collect(), ..a };
     // A command (DDL, a PRAGMA, a transaction's control) has no tree to read: SQLite's prepare
     // says what it takes and returns, and nothing says where a column comes from, so each is of
@@ -413,7 +418,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     // A truth value SQLite computes is a boolean, which the oracle holds to 0 and 1; a column
     // declared BOOLEAN, read or passed through, holds whatever was stored in it, and the loader's
     // run time reads it as a truth value by its name, refusing any other value (src/values.ts).
-    let columns: Vec<Column> = facts
+    let mut columns: Vec<Column> = facts
         .into_iter()
         .zip(a.flags())
         .zip(&booleans)
@@ -422,14 +427,15 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         .enumerate()
         .map(|(i, (((((name, fact), flag), computed), public), exact))| {
             let ty = if flag { Ty::Scalar { name: "bool".into() } } else { fact.ty };
-            let ty = descriptor(&ty, public.declared.as_deref(), *computed, exact);
-            let ty = match literals.get(i) {
-                Some(Some(written)) => reylo_engine_core::literal::narrow(&ty, written).unwrap_or(ty),
-                _ => ty,
-            };
+            let typed = |exact: bool| descriptor(&ty, public.declared.as_deref(), *computed, exact);
+            // A listed value is of its declared type in any table: a CHECK over text lets no blob by.
+            let ty = literals.get(i).and_then(Option::as_ref).and_then(|values| narrow(&typed(true), values)).unwrap_or_else(|| typed(exact));
             Column::new(name, ty, !fact.non_null)
         })
         .collect();
+    for (column, identity) in columns.iter_mut().zip(a.identities()) {
+        column.identity = identity;
+    }
     // A parameter cast to `nullable(…)` and written whole to a column that refuses null would be
     // refused at run time for the null its type allows: an error at the parameter.
     for (numbered, table, column) in refused {
@@ -844,6 +850,10 @@ struct Fact {
     non_null: bool,
 }
 
+/// A place the parameters' walk finds a parameter: its `?n`, what its context gives it, and its
+/// identity there ([`Analyzer::keyed`]).
+type Place = (String, Fact, Option<String>);
+
 impl Fact {
     fn new(aff: &str, non_null: bool) -> Fact {
         Fact { ty: affinity_type(aff), non_null }
@@ -918,6 +928,7 @@ fn descriptor(ty: &Ty, declared: Option<&str>, computed: bool, exact: bool) -> T
         Ty::Object { .. } | Ty::List { .. } | Ty::Tuple { .. } | Ty::Record { .. } | Ty::Choice { .. } => Type::json_of(crate::types::Slot::non_null(content(ty))),
         Ty::Json { schema: Some(schema) } => Type::json_schema_of(schema.clone()),
         Ty::Json { schema: None } => Type::json(),
+        Ty::Constant { .. } => content(ty),
         Ty::Unknown => Type::unknown(),
     }
 }
@@ -925,8 +936,7 @@ fn descriptor(ty: &Ty, declared: Option<&str>, computed: bool, exact: bool) -> T
 /// The values an expression is one of, where it writes them all: a string, which SQLite reads as
 /// written, a number in decimal, `TRUE` and `FALSE`, a number's negation, and a `CASE` whose every
 /// result is one, through a unary plus and a `COLLATE`. NULL is none.
-fn literals_of(n: &Node) -> Option<Vec<reylo_engine_core::literal::Literal>> {
-    use reylo_engine_core::literal::Literal;
+fn literals_of(n: &Node) -> Option<Vec<Literal>> {
     match n.op.as_str() {
         "null" => Some(Vec::new()),
         "string" => Some(vec![Literal::Text(n.value.clone()?)]),
@@ -964,11 +974,15 @@ fn content(ty: &Ty) -> Type {
         Ty::Tuple { items } => Type::new(Kind::Tuple(TupleType { elements: items.iter().map(|(t, nullable)| crate::types::Slot::new(content(t), *nullable)).collect(), ..TupleType::default() })),
         // An object of any keys: a struct of no fields beside them.
         Ty::Record { values } => {
-            let ty = Type::union(values.iter().map(|(t, _)| content(t)).collect());
+            let ty = reylo_engine_core::shape::one_of(values.iter().map(|(t, _)| content(t)).collect());
             let rest = crate::types::Slot::new(ty, values.iter().any(|(_, nullable)| *nullable));
             reylo_engine_core::shape::record(rest)
         }
-        Ty::Choice { options } => Type::union(options.iter().map(content).collect()),
+        Ty::Choice { options } => reylo_engine_core::shape::one_of(options.iter().map(content).collect()),
+        Ty::Constant { of, values } => {
+            let ty = content(of);
+            narrow_inside(&ty, values).unwrap_or(ty)
+        }
         Ty::Scalar { name } if name == LAX => Type::union(vec![int64(), real()]).named("INTEGER"),
         other => {
             let ty = descriptor(other, None, false, false);
@@ -980,6 +994,33 @@ fn content(ty: &Ty) -> Type {
             }
         }
     }
+}
+
+/// The name the values of a column's key ([`tree::Key`]) carry in TypeScript, for TypeScript alone
+/// (`Param::identity`, `Column::identity`): `main.<table>.<column>`, each name as [`quote_name`]
+/// writes it, where the column and its key both hold integers or both text, by their affinity.
+/// `None` for any other column, and for one with no key.
+fn identity(affinity: Option<&str>, key: Option<&tree::Key>) -> Option<String> {
+    let key = key?;
+    (matches!(key.affinity.as_str(), "integer" | "text") && affinity == Some(key.affinity.as_str())).then(|| format!("main.{}.{}", quote_name(&key.table), quote_name(&key.column)))
+}
+
+/// The identity of a column read whole. For `t.*`, older SQLite may read a USING
+/// column from another table. Even equal integer types need not name the same key.
+/// A derived supplier with no key cannot vouch for the identity either.
+fn column_identity(n: &Node) -> Option<String> {
+    if n.op != "column" || n.merged_from.iter().any(|m| m.key != n.key || m.affinity != n.affinity) {
+        return None;
+    }
+    identity(n.affinity.as_deref(), n.key.as_deref())
+}
+
+/// A name in an identity: bare where it is ASCII letters, digits and underscores, not starting
+/// with a digit, and in double quotes otherwise, each one in it doubled, so that two tables or
+/// columns of different names never share one (`main."m.n".a` beside `main.m."n.a"`).
+fn quote_name(name: &str) -> String {
+    let bare = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if bare { name.to_string() } else { format!("\"{}\"", name.replace('"', "\"\"")) }
 }
 
 /// The type of a table column's values: its affinity, except that a column declared with no type,
@@ -1209,7 +1250,8 @@ fn values_within(t: &Ty) -> usize {
 
 /// The documents several values are, where each builds one whose shape the statement says (an
 /// object, an array or a choice of them, never any JSON): one of them, each listed once and a
-/// choice's own options in its place, up to [`MAX_DOCUMENTS`], an empty array (`json_array()`)
+/// choice's own options in its place, those that differ only in their constants as one
+/// ([`widen`]), up to [`MAX_DOCUMENTS`], an empty array (`json_array()`)
 /// beside a list one of the list's (`coalesce(json_group_array(x), json_array())` is the list).
 /// `None` where a value is anything else, as text beside a document is, or where they are more.
 fn choice(types: &[&Ty]) -> Option<Ty> {
@@ -1223,11 +1265,10 @@ fn choice(types: &[&Ty]) -> Option<Ty> {
             if !matches!(o, Ty::Object { .. } | Ty::List { .. } | Ty::Tuple { .. } | Ty::Record { .. }) {
                 return None;
             }
-            if !options.contains(o) {
-                if options.len() == MAX_DOCUMENTS {
-                    return None;
-                }
-                options.push(o.clone());
+            match options.iter().enumerate().find_map(|(at, known)| Some((at, widen(known, o, false)?))) {
+                Some((at, ty)) => options[at] = ty,
+                None if options.len() == MAX_DOCUMENTS => return None,
+                None => options.push(o.clone()),
             }
         }
     }
@@ -1247,29 +1288,40 @@ fn textual(t: &Ty) -> Ty {
     if is_built(t) { Ty::Scalar { name: "text".into() } } else { t.clone() }
 }
 
-/// The one type several are where they differ only in that one holds an INTEGER where another
-/// holds a [`LAX`], or a value that may be null where another's may not, at any depth of a
-/// document: the [`LAX`], which may be null.
+/// The one type several are where they differ only in their constants, in that one holds an INTEGER
+/// where another holds a [`LAX`], or a value that may be null where another's may not, at any depth
+/// of a document: each one's constants, and the [`LAX`], which may be null.
 fn widened(types: &[&Ty]) -> Option<Ty> {
-    fn widen(a: &Ty, b: &Ty) -> Option<Ty> {
-        match (a, b) {
-            _ if a == b => Some(a.clone()),
-            (Ty::Scalar { name: x }, Ty::Scalar { name: y }) if matches!((x.as_str(), y.as_str()), ("integer", LAX) | (LAX, "integer")) => Some(Ty::Scalar { name: LAX.into() }),
-            (Ty::Object { fields: f }, Ty::Object { fields: g }) if f.len() == g.len() => {
-                let fields = f.iter().zip(g).map(|(f, g)| (f.name == g.name).then(|| widen(&f.ty, &g.ty).map(|ty| TyField { ty, nullable: f.nullable || g.nullable, ..f.clone() })).flatten()).collect::<Option<Vec<_>>>()?;
-                Some(Ty::Object { fields })
-            }
-            (Ty::List { of: x, nullable_items: n }, Ty::List { of: y, nullable_items: m }) => Some(Ty::List { of: Box::new(widen(x, y)?), nullable_items: *n || *m }),
-            (Ty::Tuple { items: x }, Ty::Tuple { items: y }) if x.len() == y.len() => Some(Ty::Tuple { items: widen_each(x, y)? }),
-            (Ty::Record { values: x }, Ty::Record { values: y }) if x.len() == y.len() => Some(Ty::Record { values: widen_each(x, y)? }),
-            _ => None,
-        }
-    }
-    fn widen_each(x: &[(Ty, bool)], y: &[(Ty, bool)]) -> Option<Vec<(Ty, bool)>> {
-        x.iter().zip(y).map(|((a, n), (b, m))| Some((widen(a, b)?, *n || *m))).collect()
-    }
     let (first, rest) = types.split_first()?;
-    rest.iter().try_fold((*first).clone(), |acc, t| widen(&acc, t))
+    rest.iter().try_fold((*first).clone(), |acc, t| widen(&acc, t, true))
+}
+
+/// Two types as one ([`widened`]), or, without `loosely`, where they differ in their constants
+/// alone: the constants of both, or any value where one of them is any.
+fn widen(a: &Ty, b: &Ty, loosely: bool) -> Option<Ty> {
+    let nullable = |n: bool, m: bool| (n == m || loosely).then_some(n || m);
+    let each = |x: &[(Ty, bool)], y: &[(Ty, bool)]| {
+        let one = |((a, n), (b, m)): (&(Ty, bool), &(Ty, bool))| Some((widen(a, b, loosely)?, nullable(*n, *m)?));
+        (x.len() == y.len()).then(|| x.iter().zip(y).map(one).collect::<Option<Vec<_>>>()).flatten()
+    };
+    match (a, b) {
+        _ if a == b => Some(a.clone()),
+        (Ty::Constant { of: x, values: v }, Ty::Constant { of: y, values: w }) if x == y => {
+            let more = w.iter().filter(|l| !v.contains(l));
+            Some(Ty::Constant { of: x.clone(), values: v.iter().chain(more).cloned().collect() })
+        }
+        (Ty::Constant { of, .. }, other) | (other, Ty::Constant { of, .. }) => widen(of, other, loosely),
+        (Ty::Scalar { name: x }, Ty::Scalar { name: y }) if loosely && matches!((x.as_str(), y.as_str()), ("integer", LAX) | (LAX, "integer")) => Some(Ty::Scalar { name: LAX.into() }),
+        (Ty::Object { fields: f }, Ty::Object { fields: g }) if f.len() == g.len() => {
+            let one = |(f, g): (&TyField, &TyField)| Some(TyField { ty: widen(&f.ty, (f.name == g.name).then_some(&g.ty)?, loosely)?, nullable: nullable(f.nullable, g.nullable)?, ..f.clone() });
+            Some(Ty::Object { fields: f.iter().zip(g).map(one).collect::<Option<_>>()? })
+        }
+        (Ty::List { of: x, nullable_items: n }, Ty::List { of: y, nullable_items: m }) => Some(Ty::List { of: Box::new(widen(x, y, loosely)?), nullable_items: nullable(*n, *m)? }),
+        (Ty::Tuple { items: x }, Ty::Tuple { items: y }) => Some(Ty::Tuple { items: each(x, y)? }),
+        (Ty::Record { values: x }, Ty::Record { values: y }) => Some(Ty::Record { values: each(x, y)? }),
+        (Ty::Choice { options: x }, Ty::Choice { options: y }) if x.len() == y.len() => Some(Ty::Choice { options: x.iter().zip(y).map(|(a, b)| widen(a, b, false)).collect::<Option<_>>()? }),
+        _ => None,
+    }
 }
 
 /// Whether a value carries SQLite's JSON subtype, which makes a JSON function that reads it nest
@@ -1416,6 +1468,10 @@ struct Analyzer<'a> {
     /// What each arm's grouping proves of the rows its aggregates read, by its [`Sel::id`]: an
     /// aggregate reads the rows of the arm SQLite resolved it to ([`Node::owner`]).
     groups: HashMap<u32, Group>,
+    /// The identity ([`identity`]) of each place a parameter stands that compares it, as equal or not,
+    /// with, or writes it whole to, a column that has one, by the parameter's node
+    /// ([`Analyzer::note_compared`]); the parameters' walk takes each as it finds the place.
+    keyed: std::cell::RefCell<HashMap<usize, String>>,
 }
 
 /// What one SELECT arm's WHERE and grouping prove of the expressions in its select list.
@@ -1556,15 +1612,17 @@ fn cast_variable<'n>(n: &'n Node, extras: &Extras) -> Option<&'n String> {
 /// What a SELECT arm's WHERE proves of its own FROM items, by the strict tests at its top level
 /// (not the ON terms of outer joins SQLite moved there). A test
 /// narrows the columns `stable` holds of ([`Analyzer::stable`]), and reduces the outer-joined items
-/// of all it reads.
-fn level_of(sel: &Sel, extras: &Extras, stable: &dyn Fn(&Node) -> bool) -> Level {
+/// of all it reads. A table's CHECKs, by `tables`, narrow the columns that would fail one if NULL in
+/// the rows the tests keep ([`reylo_engine_core::implied`]).
+fn level_of(sel: &Sel, tables: &HashMap<String, TableInfo>, extras: &Extras, stable: &dyn Fn(&Node) -> bool) -> Level {
     let own: HashSet<i64> = sel.from.iter().map(|f| f.cursor).collect();
     let outer: HashSet<i64> = sel.from.iter().filter(|f| f.outer).map(|f| f.cursor).collect();
     // A RIGHT or FULL JOIN null-extends the items before it after their inner joins' ON terms
     // removed rows: those terms narrow none of their columns.
     let extended: HashSet<i64> = sel.from.iter().filter(|f| f.left_of_right).map(|f| f.cursor).collect();
     let (mut narrowed, mut strict) = (HashSet::new(), HashSet::new());
-    for term in conjuncts(sel.where_.as_ref()).into_iter().filter(|t| !t.outer_on) {
+    let terms: Vec<&Node> = conjuncts(sel.where_.as_ref()).into_iter().filter(|t| !t.outer_on).collect();
+    for &term in &terms {
         for x in strict_all(term, extras).into_iter().filter(|x| x.op == "column" && own.contains(&x.cursor) && !(term.inner_on && extended.contains(&x.cursor))) {
             let Some(column) = x.column.clone() else { continue };
             strict.insert(x.cursor);
@@ -1573,9 +1631,70 @@ fn level_of(sel: &Sel, extras: &Extras, stable: &dyn Fn(&Node) -> bool) -> Level
             }
         }
     }
+    for item in &sel.from {
+        let Some(info) = item.table.as_ref().filter(|_| item.subquery.is_none() && !item.cte && !item.virtual_ && !item.tab_func).and_then(|t| tables.get(t)).filter(|info| !info.checks.is_empty()) else { continue };
+        let tests: Vec<&Node> = terms.iter().copied().filter(|t| !(t.inner_on && item.left_of_right)).collect();
+        let facts = facts(&tests, info, extras, &|n| n.cursor == item.cursor);
+        let checks: Vec<Condition> = info.checks.iter().map(|c| condition(c, &|n| stored_column(info, n))).collect();
+        narrowed.extend(held(&checks, &facts, item.outer || item.left_of_right).into_iter().map(|column| (item.cursor, column)));
+    }
     let reduced = strict.into_iter().filter(|c| outer.contains(c)).collect();
     let lone = if sel.aggregate && !filled(sel) { own } else { HashSet::new() };
     Level { narrowed, reduced, lone, aggregating: 0, around: HashSet::new(), owned: HashSet::new(), tested: HashSet::new(), windowed: sel.window }
+}
+
+/// The column of the table an expression is, but a generated one, which may be computed again where it
+/// is read.
+fn stored_column(info: &TableInfo, n: &Node) -> Option<String> {
+    n.column.clone().filter(|column| info.columns.iter().any(|c| c.name == *column && !c.generated))
+}
+
+/// What `terms`, each TRUE of a row of a table, say of the row: each as a test of its columns, and
+/// each column that holds a value, since a term is NULL where it is. `own` tells the table's columns
+/// from another item's.
+fn facts(terms: &[&Node], info: &TableInfo, extras: &Extras, own: &dyn Fn(&Node) -> bool) -> Vec<Condition> {
+    let read = |n: &Node| stored_column(info, n).filter(|_| own(n));
+    terms.iter().flat_map(|t| std::iter::once(condition(t, &read)).chain(strict_all(t, extras).into_iter().filter_map(read).map(Condition::holds))).collect()
+}
+
+/// A CHECK, a partial index's WHERE or a test of a statement's as [`reylo_engine_core::implied`]
+/// reads it, where `own` names each column of the one table whose row it is of. A column compares
+/// with a literal as written: any with a number, and one that converts no string to a number with a
+/// string, under a collation of SQLite's own.
+fn condition(n: &Node, own: &dyn Fn(&Node) -> Option<String>) -> Condition {
+    let column = |n: &Node| own(n).filter(|_| n.op == "column");
+    let numeric = |n: &Node| matches!(n.affinity.as_deref(), Some("integer" | "real" | "numeric"));
+    let one_of = |of: &Node, values: &[&Node]| {
+        let collated = of.coll.as_deref().is_none_or(|c| ["BINARY", "NOCASE", "RTRIM"].iter().any(|own| c.eq_ignore_ascii_case(own)));
+        // SQLite reads an integer past 64 bits as a REAL, which other integers equal.
+        let integer = |text: &str| text.parse::<i64>().ok().map(|n| Literal::Number(n.to_string()));
+        // SQLite writes `in ('a')` as `= +'a'`.
+        let literals = values.iter().map(|v| v.left.as_deref().filter(|_| v.op == "pos").unwrap_or(v)).map(|v| match (v.op.as_str(), v.left.as_deref()) {
+            ("string", _) if !numeric(of) && collated => v.value.clone().map(Literal::Text),
+            ("integer", _) => integer(v.value.as_deref()?),
+            ("neg", Some(digits)) if digits.op == "integer" => integer(&format!("-{}", digits.value.as_deref()?)),
+            ("truefalse", _) => integer(if v.value.as_deref()?.eq_ignore_ascii_case("true") { "1" } else { "0" }),
+            _ => None,
+        });
+        Some(Condition::one_of(column(of)?, literals.collect::<Option<_>>()?))
+    };
+    let read = |n: &Node| condition(n, own);
+    let known = match (n.op.as_str(), n.left.as_deref(), n.right.as_deref()) {
+        ("and", Some(l), Some(r)) => Some(Condition::All(vec![read(l), read(r)])),
+        ("or", Some(l), Some(r)) => Some(Condition::any(vec![read(l), read(r)])),
+        ("not", Some(l), _) => Some(Condition::not(read(l))),
+        ("isnull", Some(l), _) => column(l).map(Condition::Null),
+        ("notnull", Some(l), _) => column(l).map(Condition::holds),
+        ("in", Some(l), _) if n.select.is_none() => one_of(l, &n.list.iter().collect::<Vec<_>>()),
+        (op @ ("=" | "!="), Some(l), Some(r)) => {
+            let equal = one_of(l, &[r]).or_else(|| one_of(r, &[l])).unwrap_or_else(|| Condition::same((read(l), column(l)), (read(r), column(r))));
+            Some(if op == "=" { equal } else { Condition::not(equal) })
+        }
+        // Text a table that is not STRICT keeps in the column is false where it is no number, and is not 0.
+        ("column", ..) if numeric(n) => column(n).map(|c| Condition::OneOf(c, vec![Literal::Boolean(true)])),
+        _ => None,
+    };
+    known.unwrap_or(Condition::Other)
 }
 
 /// Which arguments of a call to a built-in make it NULL where they are NULL.
@@ -1895,36 +2014,71 @@ impl Analyzer<'_> {
         (columns, kind)
     }
 
-    /// Per result column, the constants it holds, where the statement writes nothing else into it:
-    /// a RETURNING list's, and a select's, whose every arm a UNION joins adds its values, where an
-    /// INTERSECT's or an EXCEPT's arm only removes rows ([`literals_of`]).
-    fn literals(&self) -> Vec<Option<Vec<reylo_engine_core::literal::Literal>>> {
+    /// Per result column, the values it holds, where it holds no other: a RETURNING list's, and a
+    /// select's, whose every arm a UNION joins adds its values, where an INTERSECT's or an EXCEPT's
+    /// arm only removes rows ([`Analyzer::values`]).
+    fn literals(&self) -> Vec<Option<Vec<Literal>>> {
         let t = self.tree;
         if let Some(returning) = &t.returning {
-            return returning.iter().map(|c| literals_of(&c.expr)).collect();
+            return returning.iter().map(|c| self.values(&c.expr, &Vec::new())).collect();
         }
         let (Some(sel), None) = (&t.statement, &t.dml) else { return Vec::new() };
-        let mut arms: Vec<&Sel> = Vec::new();
-        let mut s = Some(sel);
-        while let Some(arm) = s {
-            arms.push(arm);
-            s = arm.prior.as_deref();
-        }
+        (0..sel.columns.len()).map(|i| self.select_values(sel, i, &Vec::new(), &|e, scope| self.values(e, scope))).collect()
+    }
+
+    /// Column `i` of a select's values, `of` each arm's expression.
+    fn select_values(&self, sel: &Sel, i: usize, scope: &ScopeStack, of: &dyn Fn(&Node, &ScopeStack) -> Option<Vec<Literal>>) -> Option<Vec<Literal>> {
+        let mut values = Vec::new();
+        let mut arms: Vec<&Sel> = sel.arms().collect();
         arms.reverse();
-        (0..sel.columns.len())
-            .map(|i| {
-                let mut values = Vec::new();
-                for (k, arm) in arms.iter().enumerate() {
-                    if k > 0 && matches!(arm.op.as_deref(), Some("intersect" | "except")) {
-                        continue;
-                    }
-                    for e in std::iter::once(arm.columns.get(i).map(|c| &c.expr)).chain(arm.rows.iter().map(|row| row.get(i))) {
-                        values.extend(literals_of(e?)?);
-                    }
-                }
-                Some(values)
-            })
-            .collect()
+        for (k, arm) in arms.iter().enumerate() {
+            if k > 0 && matches!(arm.op.as_deref(), Some("intersect" | "except")) {
+                continue;
+            }
+            let mut inner = scope.clone();
+            inner.push(&arm.from);
+            for e in std::iter::once(arm.columns.get(i).map(|c| &c.expr)).chain(arm.rows.iter().map(|row| row.get(i))) {
+                values.extend(of(e?, &inner)?);
+            }
+        }
+        Some(values)
+    }
+
+    /// The values an expression is one of: the constants the statement writes ([`literals_of`]), or
+    /// those a CHECK keeps the column it reads to ([`Analyzer::listed`]).
+    fn values(&self, n: &Node, scope: &ScopeStack) -> Option<Vec<Literal>> {
+        literals_of(n).or_else(|| self.column_values(n, scope))
+    }
+
+    /// The values a CHECK keeps a column to, read through subqueries, views and WITH queries that
+    /// read it as it is.
+    fn column_values(&self, n: &Node, scope: &ScopeStack) -> Option<Vec<Literal>> {
+        if n.op != "column" || n.rowid || !n.merged_from.is_empty() {
+            return None;
+        }
+        if let Some((at, f)) = scope.iter().enumerate().rev().find_map(|(at, froms)| Some((at, froms.iter().find(|f| f.cursor == n.cursor)?))) {
+            if let Some(sub) = f.subquery.as_deref() {
+                let index = usize::try_from(n.index).ok().filter(|_| !reads_itself(sub))?;
+                return self.select_values(sub, index, &scope[..at].to_vec(), &|e, scope| self.column_values(e, scope));
+            }
+            if f.recursive || f.tab_func || f.virtual_ {
+                return None;
+            }
+        }
+        self.listed(n.table.as_deref()?, n.column.as_deref()?)
+    }
+
+    /// The strings the CHECKs of a table keep a column of it to, each in every list. The column has
+    /// TEXT affinity, which stores a number as text, and compares strings byte by byte: NOCASE lets
+    /// `'OPEN'` into a list of `'open'`, and RTRIM `'open '`.
+    fn listed(&self, table: &str, column: &str) -> Option<Vec<Literal>> {
+        let exact = |n: &Node| n.affinity.as_deref() == Some("text") && !n.generated && n.coll.as_deref().is_none_or(|c| c.eq_ignore_ascii_case("BINARY"));
+        let own = |n: &Node| n.column.clone().filter(|c| c.eq_ignore_ascii_case(column) && exact(n));
+        let checks: Vec<Condition> = self.tree.tables.get(table)?.checks.iter().map(|c| condition(c, &own)).collect();
+        // A list with a number in it, which the column holds as text, is no list of these strings.
+        let mut lists = checks.iter().flat_map(Condition::lists).filter(|list| list.iter().all(|v| matches!(v, Literal::Text(_))));
+        let first = lists.next()?.to_vec();
+        Some(lists.fold(first, |kept, list| kept.into_iter().filter(|v| list.contains(v)).collect()))
     }
 
     /// Per result column, whether it is a truth value ([`SqliteAnalysis::booleans`]).
@@ -2136,7 +2290,9 @@ impl Analyzer<'_> {
         let parsed = self.parsed.borrow().clone();
         let nested = self.settled.borrow().clone();
         let mut settled = None;
-        for _ in 0..=width + 1 {
+        // A round for each column that comes out nullable, and one for each the constants of a
+        // later row's document add to.
+        for _ in 0..=2 * (width + 1) {
             *self.shapes.borrow_mut() = shapes.clone();
             *self.parsed.borrow_mut() = parsed.clone();
             *self.settled.borrow_mut() = nested.clone();
@@ -2758,7 +2914,10 @@ impl Analyzer<'_> {
         let value = |x: &Node| {
             let f = self.json_fact(x, scope);
             let nullable = nullable_in_json(&f);
-            (f.ty, nullable)
+            match self.values(x, scope) {
+                Some(values) if !values.is_empty() => (Ty::Constant { of: Box::new(f.ty), values }, nullable),
+                _ => (f.ty, nullable),
+            }
         };
         match name {
             "json_object" | "jsonb_object" if !aggregate => {
@@ -3071,7 +3230,7 @@ impl Analyzer<'_> {
     /// items: what the arm proves of them, and the cursors of the arms around it that are NULL
     /// where it reads them.
     fn level_within(&self, sel: &Sel, scope: &ScopeStack) -> Level {
-        let mut level = level_of(sel, self.extras, &|x| self.stable(x, scope));
+        let mut level = level_of(sel, &self.tree.tables, self.extras, &|x| self.stable(x, scope));
         level.tested = self.tested(sel, scope);
         level.reduced.extend(self.paired(sel));
         let outer = self.level.borrow();
@@ -3113,6 +3272,16 @@ impl Analyzer<'_> {
 
     // ---- written values ----------------------------------------------------------------------
 
+    /// Whether a BEFORE or INSTEAD OF trigger on the table fires on the write.
+    fn triggered(&self, dml: &tree::Dml) -> bool {
+        let events = match dml.kind.as_str() {
+            "update" => TRIGGER_ROW_UPDATE,
+            _ if dml.upserts.iter().any(|u| u.do_update) => TRIGGER_ROW_INSERT | TRIGGER_ROW_UPDATE,
+            _ => TRIGGER_ROW_INSERT,
+        };
+        self.skipping.get(&dml.table.to_ascii_lowercase()).is_some_and(|mask| mask & events != 0)
+    }
+
     /// The target's columns (lowercase) an INSERT, an upsert or an UPDATE with a RETURNING writes
     /// a non-null value to in every row it returns: each value of every row an INSERT writes to
     /// the column, its VALUES or its SELECT's column, and each value every DO UPDATE of an upsert
@@ -3124,12 +3293,7 @@ impl Analyzer<'_> {
     fn written_non_null(&self) -> HashSet<String> {
         let t = self.tree;
         let (Some(dml), Some(_)) = (&t.dml, &t.returning) else { return HashSet::new() };
-        let events = match dml.kind.as_str() {
-            "update" => TRIGGER_ROW_UPDATE,
-            _ if dml.upserts.iter().any(|u| u.do_update) => TRIGGER_ROW_INSERT | TRIGGER_ROW_UPDATE,
-            _ => TRIGGER_ROW_INSERT,
-        };
-        if self.skipping.get(&dml.table.to_ascii_lowercase()).is_some_and(|mask| mask & events != 0) {
+        if self.triggered(dml) {
             return HashSet::new();
         }
         let scope: ScopeStack = Vec::new();
@@ -3201,7 +3365,7 @@ impl Analyzer<'_> {
     /// Beside them, each parameter cast to `nullable(…)` that is written whole to a column refusing
     /// NULL, as `(?n, table, column)`, and each parameter's type as it is bound, by its `?n`.
     fn params(&self, lexed: &Lexed) -> (Vec<Param>, Vec<(String, String, String)>, HashMap<String, Ty>) {
-        let mut found: Vec<(String, Fact)> = Vec::new();
+        let mut found: Vec<Place> = Vec::new();
         let t = self.tree;
         let checked = |c: Option<&str>| t.dml.as_ref().zip(c).is_some_and(|(dml, c)| self.checked_not_null(&dml.table, c));
         // A parameter that is, bare, with no cast, the whole value written to a column may be null
@@ -3210,6 +3374,10 @@ impl Analyzer<'_> {
         // type, never the column's.
         let mut fills: HashMap<String, bool> = HashMap::new();
         let mut refused: Vec<(String, String, String)> = Vec::new();
+        // The values the CHECKs keep a bare parameter to, by each column it fills: a column with no
+        // list limits none, nor does one whose row OR IGNORE or a trigger may skip over the value.
+        let listing = t.dml.as_ref().filter(|dml| dml.on_error != "ignore" && !self.triggered(dml));
+        let mut kept: HashMap<String, Vec<Literal>> = HashMap::new();
         let mut fill = |v: &Node, target: &Option<Fact>, column: Option<&str>| {
             let Some(target) = target else { return };
             let refuses = target.non_null || checked(column);
@@ -3217,6 +3385,13 @@ impl Analyzer<'_> {
             let Some(name) = (if bare { v.name.as_ref() } else { cast_variable(v, self.extras) }) else { return };
             if bare {
                 *fills.entry(name.clone()).or_insert(true) &= !refuses;
+                let written = t.dml.as_ref().zip(column).and_then(|(dml, c)| self.column_info(&dml.table, c));
+                if let Some(id) = written.and_then(|c| identity(Some(c.affinity.as_str()), c.key.as_ref())) {
+                    self.keyed.borrow_mut().insert(v as *const Node as usize, id);
+                }
+                if let Some(list) = listing.zip(column).and_then(|(dml, column)| self.listed(&dml.table, column)) {
+                    kept.entry(name.clone()).and_modify(|known| known.retain(|v| list.contains(v))).or_insert(list);
+                }
             }
             if let (true, true, Some(column), Some(dml)) = (refuses, self.nullable_params.contains(name), column, t.dml.as_ref()) {
                 refused.push((name.clone(), dml.table.clone(), column.to_string()));
@@ -3265,6 +3440,14 @@ impl Analyzer<'_> {
             }
             if let Some(sel) = in_order {
                 let keys = sel.columns.len() - dml.set.len();
+                // The walk reads the SET values where SQLite resolves them, in that SELECT.
+                let mut keyed = self.keyed.borrow_mut();
+                for (item, copy) in dml.set.iter().zip(&sel.columns[keys..]) {
+                    if let Some(id) = keyed.remove(&(&item.expr as *const Node as usize)) {
+                        keyed.insert(&copy.expr as *const Node as usize, id);
+                    }
+                }
+                drop(keyed);
                 let targets: Vec<Option<Fact>> = std::iter::repeat_n(None, keys).chain(dml.set.iter().map(|item| item.column.as_deref().and_then(|c| self.table_column(&dml.table, c)))).collect();
                 self.walk_select(sel, &scope, &targets, &mut found);
             } else if let Some(sel) = from {
@@ -3284,10 +3467,26 @@ impl Analyzer<'_> {
         // The tree was prepared over the `?n` rewrite (see `analyze`): SQLite's `?k` is the lexer's
         // k-th parameter, whatever the author wrote.
         let mut typed: HashMap<&str, &Fact> = HashMap::new();
-        for (name, fact) in found.iter().filter(|(_, f)| !matches!(f.ty, Ty::Unknown)) {
+        for (name, fact, _) in found.iter().filter(|(_, f, _)| !matches!(f.ty, Ty::Unknown)) {
             typed.entry(name.as_str()).or_insert(fact);
         }
         let mut bound = HashMap::new();
+        // A parameter written once takes an identity where every place the walk finds it has that
+        // one: SQLite copies a result column it names by its alias into the WHERE or the ORDER BY
+        // (`select :p as v … where owner = v`), and drops a place it folds away. One written more
+        // than once takes one where every use, typed on its own, takes the same (crate::uses):
+        // in the statement as written, one use's copies can stand where another use was dropped.
+        let mut written = HashMap::new();
+        for p in &lexed.placeholders {
+            *written.entry(p.name.as_str()).or_insert(0usize) += 1;
+        }
+        let mut places: HashMap<&str, Option<&String>> = HashMap::new();
+        for (name, _, id) in &found {
+            let agreed = places.entry(name.as_str()).or_insert(id.as_ref());
+            if *agreed != id.as_ref() {
+                *agreed = None;
+            }
+        }
         let params = lexed
             .params
             .iter()
@@ -3301,10 +3500,53 @@ impl Analyzer<'_> {
                 let fact = Fact { ty, ..fact };
                 let nullable = fills.get(&numbered).copied().unwrap_or(false) || self.nullable_params.contains(&numbered);
                 let ty = if scalar_name(&fact.ty) == Some("int8") { int64().named("BIGINT") } else { descriptor(&fact.ty, None, false, false) };
-                Param { nullable, ..Param::new(name.clone(), ty) }
+                let identity = places.get(numbered.as_str()).copied().flatten().filter(|_| written.get(name.as_str()) == Some(&1)).cloned();
+                let ty = kept.get(&numbered).and_then(|values| narrow(&ty, values)).unwrap_or(ty);
+                Param { nullable, identity, ..Param::new(name.clone(), ty) }
             })
             .collect();
         (params, refused, bound)
+    }
+
+    /// Notes a parameter compared, as equal or not, with a column that has an identity ([`identity`]):
+    /// `id = :p`, `:p = id` or `id != :p`, the parameter bare or under the unary plus SQLite writes `id IN (:p)`
+    /// as, and each parameter of `id IN (:p, :q)`; NOT IN is one of these under a NOT.
+    fn note_compared(&self, n: &Node) {
+        let param = |v: &Node| -> Option<*const Node> {
+            let v = if v.op == "pos" { v.left.as_deref()? } else { v };
+            (v.op == "variable").then_some(v as *const Node)
+        };
+        let note = |column: &Node, value: &Node| {
+            if let (Some(node), Some(id)) = (param(value), column_identity(column)) {
+                self.keyed.borrow_mut().insert(node as usize, id);
+            }
+        };
+        match (n.op.as_str(), n.left.as_deref()) {
+            ("=" | "!=", Some(left)) => {
+                if let Some(right) = n.right.as_deref() {
+                    note(left, right);
+                    note(right, left);
+                }
+            }
+            ("in", Some(left)) if n.select.is_none() => {
+                for value in &n.list {
+                    note(left, value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Per result column, its identity ([`identity`]) where it reads a column whole: a RETURNING
+    /// column, or a column of a SELECT of one arm; `None` for any other.
+    fn identities(&self) -> Vec<Option<String>> {
+        let t = self.tree;
+        let read: Vec<&Node> = match (&t.returning, &t.statement, &t.dml) {
+            (Some(returning), _, _) => returning.iter().map(|c| &c.expr).collect(),
+            (None, Some(sel), None) if sel.prior.is_none() => sel.columns.iter().map(|c| &c.expr).collect(),
+            _ => Vec::new(),
+        };
+        read.into_iter().map(column_identity).collect()
     }
 
     /// Whether a node is a parameter still being typed ([`Analyzer::params`]): there it takes the type
@@ -3318,16 +3560,21 @@ impl Analyzer<'_> {
     /// is no table here (its INSTEAD OF trigger says what a write takes), so a parameter written
     /// to one has no target column and takes no NULL.
     fn checked_not_null(&self, table: &str, column: &str) -> bool {
-        self.tree.tables.get(table).and_then(|info| info.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column))).is_some_and(|c| c.checked_not_null)
+        self.column_info(table, column).is_some_and(|c| c.checked_not_null)
+    }
+
+    /// A column of a table the statement reads or writes, by its name in any case.
+    fn column_info(&self, table: &str, column: &str) -> Option<&tree::ColumnInfo> {
+        self.tree.tables.get(table)?.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column))
     }
 
     fn table_column(&self, table: &str, column: &str) -> Option<Fact> {
         let info = self.tree.tables.get(table)?;
-        let col = info.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column))?;
+        let col = self.column_info(table, column)?;
         Some(Fact { ty: column_type(&col.declared, &col.affinity, info.strict), non_null: col.not_null || info.rowid_alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(column)) })
     }
 
-    fn walk_select(&self, sel: &Sel, scope: &ScopeStack, targets: &[Option<Fact>], found: &mut Vec<(String, Fact)>) {
+    fn walk_select(&self, sel: &Sel, scope: &ScopeStack, targets: &[Option<Fact>], found: &mut Vec<Place>) {
         // In a compound every arm's column i is one result column: a parameter in one arm takes
         // the type the other arms give it (`SELECT name FROM users UNION ALL SELECT :x`).
         let compound: Vec<Option<Fact>>;
@@ -3347,7 +3594,7 @@ impl Analyzer<'_> {
         }
     }
 
-    fn walk_arm(&self, sel: &Sel, scope: &ScopeStack, targets: &[Option<Fact>], found: &mut Vec<(String, Fact)>) {
+    fn walk_arm(&self, sel: &Sel, scope: &ScopeStack, targets: &[Option<Fact>], found: &mut Vec<Place>) {
         let mut inner = scope.clone();
         inner.push(&sel.from);
         for (i, e) in sel.columns.iter().map(|c| &c.expr).enumerate().chain(sel.rows.iter().flat_map(|row| row.iter().enumerate())) {
@@ -3395,16 +3642,18 @@ impl Analyzer<'_> {
     }
 
     /// Visits every node; a variable takes the type its context gives it.
-    fn walk(&self, n: &Node, ctx: Ctx, scope: &ScopeStack, found: &mut Vec<(String, Fact)>) {
+    fn walk(&self, n: &Node, ctx: Ctx, scope: &ScopeStack, found: &mut Vec<Place>) {
         if n.op == "variable" {
             let fact = match ctx {
                 Ctx::Typed(Some(f)) => f,
                 Ctx::Typed(None) | Ctx::Row(_) | Ctx::None => Fact::unknown(),
                 Ctx::Bool => Fact::new("integer", false),
             };
-            found.push((n.name.clone().unwrap_or_default(), fact));
+            let id = self.keyed.borrow_mut().remove(&(n as *const Node as usize));
+            found.push((n.name.clone().unwrap_or_default(), fact, id));
             return;
         }
+        self.note_compared(n);
         let sibling = |other: &Option<Box<Node>>| other.as_deref().map(|o| self.type_of(o, scope));
         let case_results: std::cell::OnceCell<Ty> = std::cell::OnceCell::new();
         let child_ctx = |slot: Position| -> Ctx {
@@ -3941,27 +4190,42 @@ impl Analyzer<'_> {
         let n = sel.from.len();
         let index: HashMap<i64, usize> = sel.from.iter().enumerate().map(|(i, f)| (f.cursor, i)).collect();
         let terms = conjuncts(sel.where_.as_ref());
+        let keys: Vec<Vec<&Vec<String>>> = sel.from.iter().map(|f| self.item_keys(f, &sel.from, &terms)).collect();
         let varies = self.varying_items(sel);
+        let seeded = done.clone();
+        // Which items stand in every row: no LEFT JOIN's right side, but where a term rejects its NULLs.
+        let present: Vec<bool> = sel.from.iter().map(|f| !f.outer || terms.iter().any(|t| filters(t, &sel.from) && strict_all(t, self.extras).iter().any(|x| x.op == "column" && x.cursor == f.cursor))).collect();
         loop {
             let mut changed = false;
             // A determined item's columns are one value each for pinning another item, but for one
             // whose statement SQLite may run again for each row it meets ([`Self::varying_items`]).
-            let steady: Vec<bool> = done.iter().zip(&varies).map(|(d, v)| *d && !v).collect();
+            let mut steady: Vec<Fixed> = Vec::with_capacity(n);
+            for (i, f) in sel.from.iter().enumerate() {
+                // Beside one row before it, a LEFT JOIN's right side is its row or its NULLs; and an ON
+                // that reads fixed values alone finds the row beside every row before it, or none.
+                let alone = steady.iter().all(|before| *before == Fixed::Yes);
+                let alike = |t: &Node| !node_calls(t, &|n| self.varies(n)) && cursors(t).is_some_and(|read| read.iter().all(|c| *c == f.cursor || index.get(c).is_none_or(|i| steady.get(*i) == Some(&Fixed::Yes))));
+                let fixed = if !done[i] || varies[i] {
+                    Fixed::No
+                } else if constant || seeded[i] || present[i] || alone || terms.iter().filter(|t| own_outer(t, f)).all(|t| alike(t)) {
+                    Fixed::Yes
+                } else {
+                    Fixed::OrNull
+                };
+                steady.push(fixed);
+            }
             for i in 0..n {
                 if done[i] {
                     continue;
                 }
                 let f = &sel.from[i];
+                // A WHERE term's `=` rejects the null extension, so it pins even an outer join's
+                // right side for every row.
+                let usable: Vec<&Node> = terms.iter().copied().filter(|t| filters(t, &sel.from) || (!constant && own_outer(t, f))).collect();
                 let pinned = if let Some(sub) = &f.subquery {
-                    let usable: Vec<&Node> = terms.iter().copied().filter(|t| !t.outer_on || (!constant && t.join == f.cursor)).collect();
                     !(constant && f.outer) && (self.at_most_one(sub).is_ok() || self.derived_pinned(&derived[i], f.cursor, &usable, &steady, &index))
-                } else if let (Some(table), false, false) = (f.table.as_deref(), f.tab_func, f.virtual_) {
-                    // A WHERE term's `=` rejects the null extension, so it pins even an outer
-                    // join's right side for every row.
-                    let usable: Vec<&Node> = terms.iter().copied().filter(|t| !t.outer_on || (!constant && t.join == f.cursor)).collect();
-                    self.key_pinned(table, f.cursor, &usable, &steady, &index)
                 } else {
-                    false
+                    self.key_pinned(&keys[i], f.cursor, &usable, &steady, &index)
                 };
                 if pinned {
                     done[i] = true;
@@ -3974,20 +4238,38 @@ impl Analyzer<'_> {
         }
     }
 
-    /// Whether some unique key of `table` (read through `cursor`) has every column equated by
-    /// one of `terms` to a value: one that reads no column of this FROM's undetermined items (a
-    /// column of a determined item is one value, and so is an enclosing query's), calls nothing
-    /// that changes from row to row, and carries no COLLATE.
-    fn key_pinned(&self, table: &str, cursor: i64, terms: &[&Node], done: &[bool], index: &HashMap<i64, usize>) -> bool {
-        let Some(info) = self.tree.tables.get(table) else { return false };
-        let pins: Vec<&str> = terms.iter().flat_map(|t| self.pins(t, cursor, done, index)).collect();
-        info.unique_keys.iter().any(|key| !key.is_empty() && key.iter().all(|c| pins.iter().any(|p| p.eq_ignore_ascii_case(c))))
+    /// The unique keys of the rows a FROM item keeps under `terms`, its WHERE's: none for anything
+    /// but a table. On the right of a LEFT JOIN, each row met that join's ON too; a RIGHT or FULL
+    /// JOIN keeps the rows its ON is not TRUE of.
+    fn item_keys(&self, f: &From, from: &[From], terms: &[&Node]) -> Vec<&Vec<String>> {
+        let table = f.table.as_deref().filter(|_| f.subquery.is_none() && !f.tab_func && !f.virtual_);
+        let Some(info) = table.and_then(|t| self.tree.tables.get(t)) else { return Vec::new() };
+        let met: Vec<&Node> = terms.iter().copied().filter(|t| filters(t, from) || (own_outer(t, f) && !f.right)).collect();
+        self.table_keys(info, &met, &|n| n.cursor == f.cursor)
+    }
+
+    /// The unique keys of the rows of a table that each of `terms` is TRUE of, whose columns `own`
+    /// tells: the table's own, and each partial unique index's whose WHERE the terms imply
+    /// ([`implied`]).
+    fn table_keys<'k>(&self, info: &'k TableInfo, terms: &[&Node], own: &dyn Fn(&Node) -> bool) -> Vec<&'k Vec<String>> {
+        let facts = if info.partial_keys.is_empty() { Vec::new() } else { facts(terms, info, self.extras, own) };
+        let partial = info.partial_keys.iter().filter(|key| implied(&condition(&key.where_, &|n| stored_column(info, n)), &facts)).map(|key| &key.columns);
+        info.unique_keys.iter().chain(partial).collect()
+    }
+
+    /// Whether some one of `keys`, of the table read through `cursor`, has every column equated by
+    /// one of `terms` to a value: one that reads of this FROM only `fixed` items' columns
+    /// ([`Self::pinned_columns`]; an enclosing query's column is one value), calls nothing that
+    /// changes from row to row, and carries no COLLATE.
+    fn key_pinned(&self, keys: &[&Vec<String>], cursor: i64, terms: &[&Node], fixed: &[Fixed], index: &HashMap<i64, usize>) -> bool {
+        let pins: Vec<&str> = terms.iter().flat_map(|t| self.pins(t, cursor, fixed, index)).collect();
+        keys.iter().any(|key| !key.is_empty() && key.iter().all(|c| pins.iter().any(|p| p.eq_ignore_ascii_case(c))))
     }
 
     /// Whether `terms` equate every column of one of `keys` (output positions of the subquery read
     /// through `cursor`) to a value, as [`Self::key_pinned`] equates a table's.
-    fn derived_pinned(&self, keys: &[Vec<i64>], cursor: i64, terms: &[&Node], done: &[bool], index: &HashMap<i64, usize>) -> bool {
-        let pinned: Vec<i64> = terms.iter().flat_map(|t| self.pinned_columns(t, cursor, done, index)).map(|c| c.index).collect();
+    fn derived_pinned(&self, keys: &[Vec<i64>], cursor: i64, terms: &[&Node], fixed: &[Fixed], index: &HashMap<i64, usize>) -> bool {
+        let pinned: Vec<i64> = terms.iter().flat_map(|t| self.pinned_columns(t, cursor, fixed, index)).map(|c| c.index).collect();
         keys.iter().any(|key| !key.is_empty() && key.iter().all(|p| pinned.contains(p)))
     }
 
@@ -4037,6 +4319,7 @@ impl Analyzer<'_> {
             return keys;
         }
         let derived = self.derived_keys(sel);
+        let terms = conjuncts(sel.where_.as_ref());
         let n = sel.from.len();
         for (r, f) in sel.from.iter().enumerate() {
             if f.tab_func || f.virtual_ {
@@ -4051,14 +4334,14 @@ impl Analyzer<'_> {
                 for key in &derived[r] {
                     keys.extend(key.iter().map(|p| position(&|e: &Node| e.cursor == f.cursor && e.index == *p)).collect::<Option<Vec<i64>>>());
                 }
-            } else if let Some(info) = f.table.as_deref().and_then(|t| self.tree.tables.get(t)) {
+            } else {
                 // A key column the select list leaves out still counts where the WHERE pins it to
                 // one value.
                 let fixed = |c: &str| {
-                    let none = vec![false; n];
-                    conjuncts(sel.where_.as_ref()).iter().filter(|t| !t.outer_on).any(|t| self.pins(t, f.cursor, &none, &index).iter().any(|name| name.eq_ignore_ascii_case(c)))
+                    let none = vec![Fixed::No; n];
+                    terms.iter().filter(|t| !t.outer_on).any(|t| self.pins(t, f.cursor, &none, &index).iter().any(|name| name.eq_ignore_ascii_case(c)))
                 };
-                for key in info.unique_keys.iter().filter(|k| !k.is_empty()) {
+                for key in self.item_keys(f, &sel.from, &terms).into_iter().filter(|k| !k.is_empty()) {
                     keys.extend(
                         key.iter()
                             .filter_map(|c| match position(&|e: &Node| e.cursor == f.cursor && e.column.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(c))) {
@@ -4114,15 +4397,25 @@ impl Analyzer<'_> {
     }
 
     /// The columns of `cursor` a term equates to a value ([`Self::pinned_columns`]), by name.
-    fn pins<'n>(&self, t: &'n Node, cursor: i64, done: &[bool], index: &HashMap<i64, usize>) -> Vec<&'n str> {
-        self.pinned_columns(t, cursor, done, index).into_iter().filter_map(|col| col.column.as_deref()).collect()
+    fn pins<'n>(&self, t: &'n Node, cursor: i64, fixed: &[Fixed], index: &HashMap<i64, usize>) -> Vec<&'n str> {
+        self.pinned_columns(t, cursor, fixed, index).into_iter().filter_map(|col| col.column.as_deref()).collect()
     }
 
     /// The columns of `cursor` a term equates to a value ([`Self::holds_to_one_value`]), where the
-    /// value reads no column of `cursor` and of this FROM only `done` items' (through `index`).
-    fn pinned_columns<'n>(&self, t: &'n Node, cursor: i64, done: &[bool], index: &HashMap<i64, usize>) -> Vec<&'n Node> {
-        let read = |other: &Node| other.select.is_none() && cursors(other).is_some_and(|read| read.iter().all(|c| *c != cursor && index.get(c).is_none_or(|i| done[*i])));
+    /// value reads no column of `cursor` and of this FROM only `fixed` items' (through `index`). Of an
+    /// item that is a row of NULLs in some rows, the value must be NULL there, which equals nothing:
+    /// `m.tenant` is, and `coalesce(m.tenant, 1)` is a second value.
+    fn pinned_columns<'n>(&self, t: &'n Node, cursor: i64, fixed: &[Fixed], index: &HashMap<i64, usize>) -> Vec<&'n Node> {
+        let one = |other: &Node, c: i64| c != cursor && index.get(&c).is_none_or(|i| fixed[*i] == Fixed::Yes || fixed[*i] == Fixed::OrNull && self.null_with(other, c));
+        let read = |other: &Node| other.select.is_none() && cursors(other).is_some_and(|read| read.iter().all(|c| one(other, *c)));
         compared(t).into_iter().filter(|(col, _, _)| col.op == "column" && col.cursor == cursor).filter(|(col, value, collation)| self.holds_to_one_value(col, value, collation, &read)).map(|(col, _, _)| col).collect()
+    }
+
+    /// Whether an expression is NULL wherever every column of `cursor` is: it answers NULL for one of
+    /// them ([`answering`]), or is a `coalesce` of nothing but such expressions.
+    fn null_with(&self, n: &Node, cursor: i64) -> bool {
+        let coalesces = n.op == "function" && matches!(n.name.as_deref(), Some("coalesce" | "ifnull")) && self.extras.function(n.name.as_deref().unwrap_or(""), n.args.len()).is_none();
+        answering(n, self.extras).iter().any(|x| x.op == "column" && x.cursor == cursor) || coalesces && n.args.iter().all(|arg| self.null_with(arg, cursor))
     }
 
     /// Whether comparing column `col` with `value` holds it to one value: under a comparison that
@@ -4155,19 +4448,18 @@ impl Analyzer<'_> {
     fn pinned(&self, sel: &Sel, e: &Node, constant: &[bool]) -> bool {
         let index: HashMap<i64, usize> = sel.from.iter().enumerate().map(|(i, f)| (f.cursor, i)).collect();
         let varies = self.varying_items(sel);
-        let constant: Vec<bool> = constant.iter().zip(&varies).map(|(c, v)| *c && !v).collect();
-        let constant = constant.as_slice();
+        let constant: Vec<Fixed> = constant.iter().zip(&varies).map(|(c, v)| if *c && !v { Fixed::Yes } else { Fixed::No }).collect();
         if e.op == "column" {
             // A varying item's column is no one value, a WHERE's equality with it included: a
             // flattened subquery computes it again in the WHERE and in the select list.
             if index.get(&e.cursor).is_some_and(|i| varies[*i]) {
                 return false;
             }
-            if index.get(&e.cursor).is_some_and(|i| constant[*i]) {
+            if index.get(&e.cursor).is_some_and(|i| constant[*i] == Fixed::Yes) {
                 return true;
             }
             let terms = conjuncts(sel.where_.as_ref());
-            return terms.iter().filter(|t| !t.outer_on).flat_map(|t| self.pins(t, e.cursor, constant, &index)).any(|c| e.column.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(c)));
+            return terms.iter().filter(|t| filters(t, &sel.from)).flat_map(|t| self.pins(t, e.cursor, &constant, &index)).any(|c| e.column.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(c)));
         }
         e.select.is_none() && !self.calls_volatile(e) && cursors(e).is_some_and(|read| read.iter().all(|c| !index.contains_key(c)))
     }
@@ -4199,7 +4491,8 @@ impl Analyzer<'_> {
         let equated = self.equated(where_);
         let Some(info) = self.tree.tables.get(table) else { return Err(format!("`{table}` is not a table the engine can read")) };
         let names: HashSet<String> = equated.iter().map(|(_, n)| n.to_ascii_lowercase()).collect();
-        if info.unique_keys.iter().any(|key| !key.is_empty() && key.iter().all(|c| names.contains(&c.to_ascii_lowercase()))) {
+        let keys = self.table_keys(info, &conjuncts(where_), &|_| true);
+        if keys.iter().any(|key| !key.is_empty() && key.iter().all(|c| names.contains(&c.to_ascii_lowercase()))) {
             return Ok(());
         }
         if info.unique_keys.is_empty() {
@@ -4648,6 +4941,29 @@ fn conjuncts(n: Option<&Node>) -> Vec<&Node> {
     out
 }
 
+/// What a determined item of a FROM is to a value that reads it.
+#[derive(Clone, Copy, PartialEq)]
+enum Fixed {
+    /// Not determined, or not one value each time it is read.
+    No,
+    /// One row, and a row of NULLs beside those rows of a LEFT JOIN's left side its ON finds none for.
+    OrNull,
+    /// The same row, or the same row of NULLs, in every row.
+    Yes,
+}
+
+/// Whether a WHERE's term is TRUE of every row a SELECT of `from` returns: one of an outer join's ON
+/// is not, nor one of an inner join's before a RIGHT or FULL JOIN, which adds rows of NULLs to what it
+/// kept.
+fn filters(t: &Node, from: &[From]) -> bool {
+    !t.outer_on && !(t.inner_on && from.iter().rev().take_while(|f| f.cursor != t.join).any(|f| f.right))
+}
+
+/// Whether a WHERE's term is of the ON of the outer join that joins item `f`.
+fn own_outer(t: &Node, f: &From) -> bool {
+    t.outer_on && t.join == f.cursor
+}
+
 /// The cursors an expression reads, or `None` when it holds a subquery, whose reads the walk
 /// does not place.
 fn cursors(n: &Node) -> Option<Vec<i64>> {
@@ -4793,16 +5109,18 @@ fn scalar_subquery_value(n: &Node) -> bool {
 /// Whether `found` holds of any expression of a SELECT, at any depth: its subqueries', its FROM
 /// items' and its set operation's arms' included.
 fn select_calls(sel: &Sel, found: &dyn Fn(&Node) -> bool) -> bool {
-    fn node(n: &Node, found: &dyn Fn(&Node) -> bool) -> bool {
-        found(n)
-            || n.left.iter().chain(n.right.iter()).chain(n.filter_where.iter()).any(|b| node(b, found))
-            || n.list.iter().chain(&n.args).chain(&n.order_by).chain(&n.partition_by).any(|c| node(c, found))
-            || n.select.as_deref().is_some_and(|s| select_calls(s, found))
-    }
     sel.arms().any(|sel| {
-        sel.from.iter().any(|f| f.args.iter().chain(f.on.iter()).any(|n| node(n, found)) || f.subquery.as_deref().is_some_and(|s| select_calls(s, found)))
-            || sel.columns.iter().map(|c| &c.expr).chain(sel.rows.iter().flatten()).chain(sel.where_.iter()).chain(&sel.group_by).chain(sel.having.iter()).chain(&sel.order_by).chain(sel.limit.iter()).chain(sel.offset.iter()).any(|n| node(n, found))
+        sel.from.iter().any(|f| f.args.iter().chain(f.on.iter()).any(|n| node_calls(n, found)) || f.subquery.as_deref().is_some_and(|s| select_calls(s, found)))
+            || sel.columns.iter().map(|c| &c.expr).chain(sel.rows.iter().flatten()).chain(sel.where_.iter()).chain(&sel.group_by).chain(sel.having.iter()).chain(&sel.order_by).chain(sel.limit.iter()).chain(sel.offset.iter()).any(|n| node_calls(n, found))
     })
+}
+
+/// [`select_calls`], of an expression.
+fn node_calls(n: &Node, found: &dyn Fn(&Node) -> bool) -> bool {
+    found(n)
+        || n.left.iter().chain(n.right.iter()).chain(n.filter_where.iter()).any(|b| node_calls(b, found))
+        || n.list.iter().chain(&n.args).chain(&n.order_by).chain(&n.partition_by).any(|c| node_calls(c, found))
+        || n.select.as_deref().is_some_and(|s| select_calls(s, found))
 }
 
 /// Whether a SELECT reads only columns of its own FROM items, at any depth: none of a query around
@@ -6089,6 +6407,47 @@ mod tests {
     }
 
     #[test]
+    fn a_check_keeps_a_text_column_to_the_strings_it_lists() {
+        let ddl = [
+            "create table orders (id integer primary key, status text not null check (status in ('open', 'paid')), tier varchar(10) check (tier is null or tier in ('free', 'pro', 'max') and tier <> 'max' and tier in ('free', 'pro')), note text)",
+            "create table loose (id integer primary key, a text collate nocase check (a in ('open', 'paid')), b text collate rtrim check (b in ('open', 'paid')), c text check (upper(c) in ('OPEN', 'PAID')), d text check (d in ('open', 'paid') or id = 1), e text check (e in ('open' collate nocase)), n integer check (n in (1, 2)), m text check (m in ('1', 2)), u check (u in ('open', 'paid')))",
+            "create table odd (id integer primary key, one text check (one in ('only')), a text check (a in ('1', '2') and a in ('1', 2)))",
+            "create view v as select id, status as s from orders",
+            "create table lowered (id integer primary key, s text check (s in ('open', 'paid')))",
+            "create trigger lower_s before insert on lowered begin insert into orders (id, status) values (new.id, lower(new.s)); select raise(ignore); end",
+        ]
+        .map(String::from);
+        let short = |sql: &str| {
+            let analysis = analyze_ddl(sql, &ddl, &Extras::default()).analysis;
+            let types = |all: Vec<String>| all.join(" ");
+            (types(analysis.params.iter().map(|p| p.ty.short()).collect()), types(analysis.columns.iter().map(|c| c.ty.short()).collect()))
+        };
+        let listed = |sql: &str| short(sql).1.matches('\'').count() / 2;
+        assert_eq!(listed("select status, tier from orders"), 4);
+        assert_eq!(listed("select x.s from (select s from v) x"), 2);
+        assert_eq!(listed("select status from orders union all select 'other'"), 3);
+        assert_eq!(listed("select status from orders union all select note from orders"), 0);
+        assert_eq!(listed("select a, b, c, d, e, n, m, u from loose"), 0);
+        assert_eq!((listed("select one from odd"), listed("select a from odd")), (1, 2));
+        assert_eq!(listed("select upper(status) as s from orders"), 0);
+        assert_eq!(listed("update orders set note = 'x' returning status"), 2);
+        // A bare parameter written whole to the column takes its list, and one compared or cast none.
+        let params = |sql: &str| short(sql).0.matches('\'').count() / 2;
+        assert_eq!(params("insert into orders (id, status, tier) values (:id, :status, :tier)"), 4);
+        assert_eq!(params("update orders set status = :status where id = :id"), 2);
+        assert_eq!(params("insert into orders (id, status, note) values (:id, :status, :status)"), 2);
+        assert_eq!(params("insert into orders (id, note, status) values (:id, :status, :status)"), 2);
+        assert_eq!(params("update orders set status = :status where id = :id and status <> :status"), 2);
+        assert_eq!(params("insert into orders (id, status) values (:id, :status::text)"), 0);
+        assert_eq!(params("select id from orders where status = :status"), 0);
+        assert_eq!(params("insert into loose (id, a) values (:id, :a)"), 0);
+        // A row SQLite may skip over a value outside the list, rather than refuse it.
+        assert_eq!(params("insert or ignore into orders (id, status) values (:id, :status)"), 0);
+        assert_eq!(params("update or ignore orders set status = :status"), 0);
+        assert_eq!((params("insert into lowered (id, s) values (:id, :s)"), params("update lowered set s = :s")), (0, 2));
+    }
+
+    #[test]
     fn a_strict_column_and_a_rowid_hold_their_declared_type_alone() {
         let ddl = [
             "create table s (id integer primary key, n int not null, x real, t text, b blob, a any, g integer generated always as (n * 2) virtual) strict",
@@ -6542,6 +6901,131 @@ mod tests {
             ("update users set name = 'x' from posts p where users.id = p.user_id", "none"),
         ] {
             assert_eq!(analysis(sql).cardinality, cardinality, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_partial_unique_index_is_a_key_of_the_rows_its_where_keeps() {
+        let ddl: Vec<String> = [
+            "create table members (id integer primary key, tenant integer not null, email text not null, code text, status text, active integer, deleted_at integer, notes text)",
+            "create unique index members_live on members (tenant, email) where deleted_at is null",
+            "create unique index members_code on members (code) where code is not null",
+            "create index members_tenant on members (tenant) where deleted_at is null",
+            "create unique index members_owner on members (tenant) where status = 'owner' or status = 'admin'",
+            "create unique index members_active on members (email) where status = 'active' and active = 1",
+            "create unique index members_kept on members (tenant, notes) where status <> 'gone'",
+            "create unique index members_lowered on members (notes) where lower(status) = 'x'",
+            "create table teams (id integer primary key, tenant integer not null)",
+            "create table handles (id integer primary key, handle text collate nocase not null, alias text not null, deleted_at integer)",
+            "create unique index handles_binary on handles (handle collate binary) where deleted_at is null",
+            "create unique index handles_nocase on handles (alias collate nocase) where deleted_at is null",
+            "create view live_members as select * from members where deleted_at is null",
+            "create table levels (id integer primary key, tenant integer not null, kind text collate nocase, rank integer, archived integer, shut integer as (archived) virtual)",
+            "create unique index levels_kept on levels (tenant) where not archived",
+            "create unique index levels_flagged on levels (rank) where archived = true",
+            "create unique index levels_kind on levels (rank) where kind = 'top'",
+            "create unique index levels_ranked on levels (tenant, kind) where rank > 2",
+            "create unique index levels_shut on levels (kind) where shut is null",
+        ]
+        .map(String::from)
+        .to_vec();
+        for (sql, cardinality) in [
+            // The WHERE holds the index's condition, in any order and by any name of the table.
+            ("select id from members where tenant = :t and email = :e and deleted_at is null", "at_most_one"),
+            ("select m.id from members m where m.deleted_at is null and m.email = 'x' and m.tenant = 1", "at_most_one"),
+            ("select id from members where tenant = :t and status = 'owner'", "at_most_one"),
+            ("select id from members where tenant = :t and status in ('admin', 'owner')", "at_most_one"),
+            ("select id from members where email = :e and active = 1 and status = 'active'", "at_most_one"),
+            ("select id from members where tenant = :t and notes = :n and status = 'open'", "at_most_one"),
+            ("select id from levels where tenant = :t and not archived", "at_most_one"),
+            ("select id from levels where tenant = :t and archived = 0", "at_most_one"),
+            ("select id from levels where rank = :r and archived = 1", "at_most_one"),
+            // No NULL equals a value.
+            ("select id from members where code = :c", "at_most_one"),
+            // Without the condition, with half of it, or with one some other row meets.
+            ("select id from members where tenant = :t and email = :e", "many"),
+            ("select id from members where tenant = :t and email = :e and deleted_at is not null", "many"),
+            ("select id from members where tenant = :t and email = :e and (deleted_at is null or notes = 'x')", "many"),
+            ("select id from members where tenant = :t and status in ('owner', 'member')", "many"),
+            ("select id from members where email = :e and status = 'active'", "many"),
+            ("select id from members where tenant = :t and notes = :n and status is not null", "many"),
+            ("select id from members where code is :c", "many"),
+            ("select id from levels where tenant = :t and archived", "many"),
+            ("select id from levels where tenant = :t and archived <> 1", "many"),
+            ("select id from levels where rank = :r and archived", "many"),
+            // Without the whole key.
+            ("select id from members where tenant = :t and deleted_at is null", "many"),
+            // A parameter may be any value, and a comparison under another collation keeps other rows.
+            ("select id from members where email = :e and status = :s and active = 1", "many"),
+            ("select id from members where tenant = :t and status = 'OWNER' collate nocase", "many"),
+            ("select id from levels where rank = :r and kind = 'top'", "at_most_one"),
+            ("select id from levels where rank = :r and kind = 'top' collate binary", "many"),
+            // A condition that calls a function, orders values or reads a generated column.
+            ("select id from members where notes = :n and lower(status) = 'x'", "many"),
+            ("select id from levels where tenant = :t and kind = :k and rank > 2", "many"),
+            ("select id from levels where kind = :k and shut is null", "many"),
+            // A comparison under the column's NOCASE reads values a BINARY index tells apart.
+            ("select id from handles where handle = :h and deleted_at is null", "many"),
+            ("select id from handles where alias = :a and deleted_at is null", "at_most_one"),
+            // Derived tables, WITH queries and views keep the key as their own, and none of what
+            // the query around them tests.
+            ("select id from (select * from members where deleted_at is null) where tenant = :t and email = :e", "at_most_one"),
+            ("with live as (select id, tenant, email from members where deleted_at is null) select id from live where tenant = :t and email = :e", "at_most_one"),
+            ("select id from live_members where tenant = :t and email = :e", "at_most_one"),
+            ("select id from (select * from members) where tenant = :t and email = :e and deleted_at is null", "many"),
+            // Joins, each way: the condition is of the item it reads.
+            ("select t.id, m.id as member from teams t join members m on m.tenant = t.tenant and m.deleted_at is null where t.id = :id and m.email = :e", "at_most_one"),
+            ("select m.id, t.id as team from members m join teams t on t.id = m.tenant where m.tenant = :t and m.email = :e and m.deleted_at is null", "at_most_one"),
+            ("select a.id, b.id as other from members a join members b on b.tenant = a.tenant and b.email = a.email where a.id = :id and b.deleted_at is null", "at_most_one"),
+            ("select a.id, b.id as other from members a join members b on b.tenant = a.tenant and b.email = a.email where a.id = :id and a.deleted_at is null", "many"),
+            // A LEFT JOIN's own ON keeps its right side's rows, and the WHERE any item's.
+            ("select t.id, m.id as member from teams t left join members m on m.tenant = t.tenant and m.email = :e and m.deleted_at is null where t.id = :id", "at_most_one"),
+            ("select t.id, m.id as member from teams t left join members m on m.tenant = t.tenant and m.email = :e where t.id = :id and m.deleted_at is null", "at_most_one"),
+            ("select t.id, m.id as member from teams t left join members m on m.tenant = t.tenant and m.email = :e where t.id = :id", "many"),
+            // It filters no row of the table before it, nor a RIGHT JOIN's any of the table it joins.
+            ("select m.id, t.id as team from members m left join teams t on t.id = m.tenant and m.deleted_at is null where m.tenant = :t and m.email = :e", "many"),
+            ("select m.id from teams t right join members m on m.tenant = t.tenant and m.deleted_at is null where m.tenant = :t and m.email = :e group by m.id", "many"),
+            ("select m.id from teams t full join members m on m.tenant = t.tenant and m.deleted_at is null where m.tenant = :t and m.email = :e group by m.id", "many"),
+            // A RIGHT or FULL JOIN adds rows of NULLs, a group of their own, to what an inner join before
+            // it kept, by any key. An inner join after it, and a WHERE, keep none of them.
+            ("select m.id from teams t join members m on m.tenant = :t and m.email = :e and m.deleted_at is null right join teams u on u.id = t.id group by m.id", "many"),
+            ("select m.id from teams t join members m on m.id = :id right join teams u on u.id = t.id group by m.id", "many"),
+            ("select t.tenant from teams t join members m on t.tenant = 1 full join teams u on u.id = t.id group by t.tenant", "many"),
+            ("select m.id from teams t join members m on m.tenant = t.tenant right join teams u on u.id = t.id where m.id = :id group by m.id", "at_most_one"),
+            ("select t.id from teams t right join teams u on u.id = t.tenant join members m on t.id = 1 group by t.id", "at_most_one"),
+            // A LEFT JOIN's right side is a row in some rows and NULLs in others: a value of it pins a
+            // table only where it is NULL with it, which equals nothing.
+            ("select t.id from teams t left join members m on m.tenant = t.id and m.id = 1 where t.id = coalesce(m.active, 1)", "many"),
+            ("select t.id from teams t left join members m on m.tenant = t.id and m.email = 'x' and m.tenant = 2 and m.deleted_at is null where t.id = coalesce(m.active, 1)", "many"),
+            ("select t.id from teams t left join members m on m.tenant = t.id and m.id = 1 where t.id = case when m.active is null then 1 else m.active end", "many"),
+            ("select t.id from teams t left join (select id, tenant from members limit 1) m on m.tenant = t.id where t.id = ifnull(m.id, 1)", "many"),
+            ("select u.id from teams t left join members m on m.tenant = t.id and m.id = 1 join teams u on u.id = coalesce(m.active, 1) where t.id = u.id", "many"),
+            ("select t.id, u.id as other from teams t left join members m on m.tenant = t.id and m.id = 1 left join teams u on u.id = coalesce(m.active, 1) where t.id = u.tenant", "many"),
+            ("select t.id from teams t left join members m on m.tenant = t.id and m.id = 1 where t.id = m.active", "at_most_one"),
+            ("select t.id from teams t left join members m on m.tenant = t.id and m.id = 1 where t.id = m.active + 1", "at_most_one"),
+            // Where its ON reads only fixed values, or a term rejects its NULLs, it is one or the other.
+            ("select t.id, u.id as other from teams t left join members m on m.tenant = t.id and m.id = 1 join teams u on u.id = coalesce(m.active, 1) where t.id = 1", "at_most_one"),
+            ("select t.id, u.id as other from teams t left join members m on m.tenant = t.id and m.id = 1 and m.deleted_at > unixepoch() and random() > 0 join teams u on u.id = coalesce(m.active, 1) where t.id = 1", "at_most_one"),
+            ("select t.id, u.id as other from teams t left join members m on m.tenant = t.id and m.id = 1 and m.active in (select tenant from teams) join teams u on u.id = coalesce(m.active, 1) where t.id = 1", "at_most_one"),
+            ("select t.id from teams t left join members m on m.id = 1 where t.id = coalesce(m.active, 1)", "at_most_one"),
+            ("select t.id from teams t left join members m on m.id = 1 and m.deleted_at > unixepoch() where t.id = coalesce(m.active, 1)", "at_most_one"),
+            // A value of nothing but its columns is NULL with them.
+            ("select t.id from teams t left join members m on m.tenant = t.id and m.id = 1 where t.id = coalesce(m.active, ifnull(m.deleted_at, m.id))", "at_most_one"),
+            ("select t.id from teams t left join members m on m.tenant = t.id and m.id = 1 where t.id = coalesce(m.active, ifnull(m.deleted_at, t.tenant))", "many"),
+            ("select t.id from teams t left join members m on m.id = 1 and random() > 0 where t.id = coalesce(m.active, 1)", "many"),
+            ("select t.id from teams t left join members m on m.tenant = t.id where m.id = 1 and t.id = coalesce(m.active, 1)", "at_most_one"),
+            ("select t.id from teams t left join members m on m.tenant = t.id and m.id = 1 where t.id = coalesce(m.active, 1) and m.notes is not null", "at_most_one"),
+            ("select team from (select t.id as team, m.id as member from teams t left join members m on m.tenant = t.id where t.id = coalesce(m.active, 1)) where member = 1", "at_most_one"),
+            // Writes.
+            ("update members set notes = :n where tenant = :t and email = :e and deleted_at is null returning id", "at_most_one"),
+            ("update members set notes = :n where tenant = :t and email = :e returning id", "many"),
+            ("delete from members where tenant = :t and email = :e and deleted_at is null returning id", "at_most_one"),
+            ("delete from members where tenant = :t and email = :e returning id", "many"),
+            ("delete from members where tenant = :t and email = :e and exists (select 1 from handles where deleted_at is null) returning id", "many"),
+            ("update members set notes = 'x' from teams t where t.id = :id and members.tenant = t.tenant and members.email = :e and members.deleted_at is null returning members.id", "at_most_one"),
+            ("update members set notes = 'x' from teams t where t.id = :id and members.tenant = t.tenant and members.email = :e returning members.id", "many"),
+        ] {
+            assert_eq!(analyze_ddl(sql, &ddl, &Extras::default()).analysis.cardinality, cardinality, "{sql}");
         }
     }
 
@@ -7126,6 +7610,213 @@ mod tests {
             assert!(unbound(sql).is_empty(), "{sql}");
         }
         assert_eq!(analysis("select id as [it's], :n as n from users").params.len(), 1);
+    }
+
+    /// The identities of a statement's parameters, by name, and of its columns, through the
+    /// protocol's whole path, which types the uses of a repeated parameter apart (crate::uses).
+    fn identities(sql: &str) -> (Vec<(String, Option<String>)>, Vec<Option<String>>) {
+        let ddl = [
+            "create table accounts (id integer primary key, name text, handle text unique)",
+            "create table events (id integer primary key, owner integer not null references accounts(id), reviewer integer references accounts, other integer, code text references accounts(handle), shared integer references accounts(id) references events(id), alt text references accounts(id))",
+            "create table copies (id integer primary key references accounts)",
+            "create table notes (id integer primary key, copy integer references copies(id), absent integer references skipped, v integer generated always as (id + 1) references accounts(id))",
+            "create table pair (a integer, b integer, primary key (a, b)) without rowid",
+            "create table refpair (x integer, y integer, foreign key (x, y) references pair(a, b))",
+            "create table \"m.n\" (\"a.b\" text primary key) without rowid",
+            "create table Slugs (\"Slug\" text primary key, body text) without rowid",
+            "create table child (s text references \"SLUGS\"(\"slug\"))",
+            "create table amounts (id numeric primary key)",
+            "create table desc_key (id integer primary key desc, owner int references accounts)",
+            "create table big (id bigint primary key, owner int references accounts(id))",
+            "create table labels (event integer not null references events, tag text not null references slugs, primary key (event, tag))",
+            "create view visible as select id, owner from events",
+        ];
+        let rows: Vec<_> = ddl.iter().map(|d| vec![serde_json::Value::String(d.to_string())]).collect();
+        let answers = HashMap::from([(format!("query:{DDL_QUERY}|[]"), crate::api::Answer::Rows { rows: rows.into() }), (format!("query:{FUNCTIONS_QUERY}|[]"), functions_answer(&[]))]);
+        let host = Host::new(&answers);
+        let a = <crate::api::Sqlite as reylo_engine_core::database::Database>::analyze(sql, &host).expect("answered");
+        assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+        (a.params.into_iter().map(|p| (p.name, p.identity)).collect(), a.columns.into_iter().map(|c| c.identity).collect())
+    }
+
+    #[test]
+    fn a_qualified_star_keeps_only_the_key_every_supplier_agrees_on() {
+        let ddl = [
+            "create table a (id integer primary key)",
+            "create table b (id integer primary key)",
+            "create table same (id integer references a)",
+            "create view v as select a.* from a right join b using (id)",
+        ];
+        for (i, (sql, key)) in [
+            ("select a.* from a right join b using (id)", None),
+            ("select a.* from a full join b using (id)", None),
+            ("select a.* from a natural right join b", None),
+            ("select a.* from a natural full join b", None),
+            ("select a.* from a full join (select id from b) x using (id)", None),
+            ("select x.* from (select id from a) x right join b using (id)", None),
+            ("select a.* from a full join same using (id) full join b using (id)", None),
+            ("select a.* from a right join same using (id)", Some("main.a.id")),
+            ("select a.* from a full join a x using (id)", Some("main.a.id")),
+            ("select a.id from a right join b using (id)", Some("main.a.id")),
+            ("select id from v", None),
+        ].into_iter().enumerate() {
+            let mut schema = ddl.map(String::from).to_vec();
+            schema.push(format!("create table schema_{i} (x int)"));
+            for read in ["first", "second"] {
+                let a = analyze_ddl(sql, &schema, &Extras::default()).analysis;
+                assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+                assert_eq!(col(&a, "id"), ("integer".into(), true), "{sql}, {read}");
+                assert_eq!(a.columns[0].identity.as_deref(), key, "{sql}, {read}");
+            }
+        }
+        for (sql, key) in [
+            ("select id from v where id = :x", None),
+            ("select id from (select a.* from a right join b using (id)) where id = :x", None),
+            ("select a.* from a right join b using (id) where a.id = :x", Some("main.a.id")),
+            ("select a.* from a right join b using (id) where id = :x", None),
+        ] {
+            let a = analyze_ddl(sql, &ddl.map(String::from), &Extras::default()).analysis;
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            assert_eq!(a.columns[0].identity, None, "{sql}");
+            assert_eq!(a.params[0].identity.as_deref(), key, "{sql}");
+        }
+        // A bare name, or a bare star's column, that a USING or NATURAL join merges is either side's;
+        // one a table names is that table's.
+        for (sql, key) in [
+            ("select id from a join b using (id) where id = :x", None),
+            ("select id from a left join b using (id) where id = :x", None),
+            ("select id from a right join b using (id) where id = :x", None),
+            ("select id from a natural join b where id = :x", None),
+            ("select * from a join b using (id) where id = :x", None),
+            ("select * from a right join b using (id) where id = :x", None),
+            ("select a.id from a natural join b where a.id = :x", Some("main.a.id")),
+            ("select b.id from a left join b using (id) where b.id = :x", Some("main.b.id")),
+        ] {
+            let a = analyze_ddl(sql, &ddl.map(String::from), &Extras::default()).analysis;
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            assert_eq!(a.columns[0].identity.as_deref(), key, "{sql}");
+            assert_eq!(a.params[0].identity.as_deref(), key, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_lookup_by_a_partial_unique_index_returns_one_row_that_keeps_its_ids() {
+        let ddl = [
+            "create table accounts (id integer primary key)",
+            "create table members (id integer primary key, account integer not null references accounts(id), email text not null, deleted text)",
+            "create unique index live on members(email) where deleted is null",
+            "create unique index live_account on members(account) where deleted is null",
+        ]
+        .map(String::from);
+        let (account, member) = (Some("main.accounts.id"), Some("main.members.id"));
+        for (sql, params, columns, cardinality) in [
+            ("select id, account from members where email = :email and deleted is null", vec![None], vec![member, account], Cardinality::AtMostOne),
+            ("select id, account from members where account = :account and deleted is null", vec![account], vec![member, account], Cardinality::AtMostOne),
+            ("select m.id, a.id as owner from accounts a join members m on m.account = a.id and m.deleted is null and a.id = :account", vec![account], vec![member, account], Cardinality::AtMostOne),
+            // Without the index's WHERE, its columns are no key.
+            ("select id, account from members where account = :account", vec![account], vec![member, account], Cardinality::Many),
+        ] {
+            let a = analyze_ddl(sql, &ddl, &Extras::default()).analysis;
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            assert_eq!(a.cardinality, cardinality, "{sql}");
+            assert_eq!(a.params.iter().map(|p| p.identity.as_deref()).collect::<Vec<_>>(), params, "{sql}");
+            assert_eq!(a.columns.iter().map(|c| c.identity.as_deref()).collect::<Vec<_>>(), columns, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_single_column_primary_key_and_a_foreign_key_to_it_name_their_values() {
+        let (acct, event) = (Some("main.accounts.id".to_string()), Some("main.events.id".to_string()));
+        let id = |s: &str| Some(s.to_string());
+        let params = |sql: &str| identities(sql).0;
+        let columns = |sql: &str| identities(sql).1;
+        // The key, and a foreign key to it by its name or by none; a unique key that is not the
+        // primary key, a column of two foreign keys, and text that references an integer key are none.
+        assert_eq!(columns("select id, owner, reviewer, other, code, shared, alt from events"), [event.clone(), acct.clone(), acct.clone(), None, None, None, None]);
+        assert_eq!(columns("select e.owner as who, a.id from events e join accounts a on a.id = e.owner"), [acct.clone(), acct.clone()]);
+        // The rowid by any name is the INTEGER PRIMARY KEY's; a table with none keys no rowid.
+        assert_eq!(columns("select rowid as a, _rowid_ as b, oid as c from accounts"), [acct.clone(), acct.clone(), acct.clone()]);
+        assert_eq!(columns("select rowid, id, owner from desc_key"), [None, id("main.desc_key.id"), acct.clone()]);
+        // A key of a bigint and an int that references an integer key: each holds integers.
+        assert_eq!(columns("select id, owner from big"), [id("main.big.id"), acct.clone()]);
+        // A key that a foreign key of its own table names, one that references it, a missing
+        // table, a generated column, a key of two columns or a foreign key of two, a numeric key:
+        // none.
+        assert_eq!(columns("select c.id, n.copy, n.absent, n.v from copies c, notes n"), [None, None, None, None]);
+        assert_eq!(columns("select p.a, p.b, r.x, r.y, m.id from pair p, refpair r, amounts m"), [None, None, None, None, None]);
+        // Names as the DDL spells them, quoted where they are not plain.
+        assert_eq!(columns("select \"a.b\" from \"m.n\""), [id("main.\"m.n\".\"a.b\"")]);
+        assert_eq!(columns("select SLUG, (select s from child) as sub from slugs"), [id("main.Slugs.Slug"), None]);
+        assert_eq!(columns("select s from child"), [id("main.Slugs.Slug")]);
+        // A foreign key that is one column of its table's key of several, as a table that links
+        // two others has, is that foreign key's.
+        assert_eq!(columns("select event, tag from labels"), [event.clone(), id("main.Slugs.Slug")]);
+        // A column read apart from its table, or computed from it, keeps none: a view's, a WITH
+        // query's of a table's name, a subquery's, a cast, an expression, a compound.
+        for sql in [
+            "select id, owner from visible",
+            "with accounts as (select id from events) select id from accounts",
+            "select id from (select id from events)",
+            "select cast(id as integer) as a, id + 0 as b, coalesce(owner, 0) as c, id collate binary as d from events",
+            "select id from events union all select id from accounts",
+            "select id from events union select owner from events",
+        ] {
+            assert!(columns(sql).iter().all(Option::is_none), "{sql}");
+        }
+        // RETURNING, starred too.
+        assert_eq!(columns("delete from events where id = 1 returning owner, id, other"), [acct.clone(), event.clone(), None]);
+        assert_eq!(columns("insert into events (owner) values (1) returning *"), [event.clone(), acct.clone(), acct.clone(), None, None, None, None]);
+
+        // A parameter compared for equality with a key, or in an IN list, or written whole to one.
+        assert_eq!(params("select id from events where owner = :a and :e = id and other = :o"), [("a".into(), acct.clone()), ("e".into(), event.clone()), ("o".into(), None)]);
+        assert_eq!(params("select id from events where owner in (:x, :y, 3) and id in (:z)"), [("x".into(), acct.clone()), ("y".into(), acct.clone()), ("z".into(), event.clone())]);
+        assert_eq!(params("select id from events where owner != :a and id not in (:e, :f) and owner not in (:b) and not (id = :g)"), [("a".into(), acct.clone()), ("e".into(), event.clone()), ("f".into(), event.clone()), ("b".into(), acct.clone()), ("g".into(), event.clone())]);
+        assert_eq!(params("update events set owner = :a, other = :o where id = :e"), [("a".into(), acct.clone()), ("o".into(), None), ("e".into(), event.clone())]);
+        assert_eq!(params("insert into events (id, owner) values (:e, :a)"), [("e".into(), event.clone()), ("a".into(), acct.clone())]);
+        assert_eq!(params("insert into events (id, owner) select :e, :a"), [("e".into(), event.clone()), ("a".into(), acct.clone())]);
+        assert_eq!(params("insert into events (id, owner) values (:e, :a), (:f, :a) on conflict (id) do update set reviewer = :r returning id"), [("e".into(), event.clone()), ("a".into(), acct.clone()), ("f".into(), event.clone()), ("r".into(), acct.clone())]);
+        assert_eq!(params("update events as q set other = 1 from accounts a where a.id = q.owner and q.id = :e"), [("e".into(), event.clone())]);
+        assert_eq!(params("update events as q set owner = :a, other = :o from accounts a where a.id = :b"), [("a".into(), acct.clone()), ("o".into(), None), ("b".into(), acct.clone())]);
+        // Anything else is none: a parameter in an expression, cast, compared otherwise or with no
+        // key, or written through a view.
+        for sql in [
+            "select id from events where owner = :p + 0",
+            "select id from events where owner = cast(:p as integer)",
+            "select id from events where owner > :p",
+            "select id from events where code = :p",
+            "select id from events where :p in (select owner from events)",
+            "select id from visible where owner = :p",
+            "with accounts as (select id from events) select id from accounts where id = :p",
+            "select id from events where alt = :p",
+            "update events set owner = :p + 1",
+        ] {
+            assert!(params(sql).iter().all(|(_, id)| id.is_none()), "{sql}");
+        }
+
+        // A parameter written more than once takes the key every use takes.
+        assert_eq!(params("select id from events where owner = :x or reviewer = :x"), [("x".into(), acct.clone())]);
+        assert_eq!(params("select id from events where owner in (:x, :x)"), [("x".into(), acct.clone())]);
+        assert_eq!(params("insert into events (id, owner) values (:e, :x) on conflict (id) do update set reviewer = :x"), [("e".into(), event.clone()), ("x".into(), acct.clone())]);
+        for sql in [
+            "select id from events where owner = :x or id = :x",
+            "select :x as v from events where owner = :x",
+            // One use SQLite copies by its alias to places of other identities, or of none.
+            "select :x as v from events where owner = v",
+            "select :x as v from events where owner = v or other = v",
+            "select :x as v from events e where e.owner = v or e.id is v",
+            "select id from events where owner = :x or other = :x",
+            "insert into events (id, owner) values (:e, :x) on conflict (id) do update set other = :x",
+            // SQLite drops the second use and repeats the first: counting places against uses
+            // would take the first's key.
+            "select owner = :x as test from events where 0 and id = :x order by test",
+            "select owner = :x as test from events where id = :x and 0 order by test",
+        ] {
+            assert!(params(sql).iter().all(|(name, id)| name != "x" || id.is_none()), "{sql}");
+        }
+        // A use SQLite repeats, as an ORDER BY repeats the column it names, takes the identity
+        // each copy has.
+        assert_eq!(params("select owner = :x as test from events order by test"), [("x".into(), acct.clone())]);
+        assert_eq!(params("select owner = :x as test from events where owner = :x order by test"), [("x".into(), acct.clone())]);
     }
 
     #[test]
