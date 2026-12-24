@@ -1,0 +1,1 @@
+with earlier as (insert into upserted values (2, 'Blue') on conflict (k) do update set v = 'Green' returning k), later as (with s as (select k from earlier) insert into upserted values (2, 'Red') on conflict (k) do update set v = (select s.k::text from s where s.k = upserted.k) returning k, v) select l.k, l.v from later l

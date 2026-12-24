@@ -4015,6 +4015,28 @@ fn inserted_rows(i: &protobuf::InsertStmt, s: &SelectStmt, trust: &Trust, catalo
     }
 }
 
+/// Whether an upsert's `DO UPDATE` reads a WITH query that writes, through others or not, of those in
+/// scope where the statement stands and of its own. One that stands beside the upsert runs once it is
+/// read, which is then after the upsert has found its conflict.
+fn updates_from_a_write(i: &protobuf::InsertStmt, catalog: &Catalog) -> bool {
+    let Some(conflict) = i.on_conflict_clause.as_deref() else { return false };
+    let mut writing: Vec<String> = Vec::new();
+    let only_reads = |query: &NodeEnum, writing: &[String]| matches!(query, NodeEnum::SelectStmt(_)) && !crate::jsonshape::reads_named(query, writing);
+    for (name, text, ..) in &catalog.enclosing_bodies {
+        if text.as_deref().and_then(|text| parsed_statement(text, |query| only_reads(query, &writing))) != Some(true) {
+            writing.push(name.clone());
+        }
+    }
+    for cte in i.with_clause.iter().flat_map(|with| &with.ctes) {
+        if let Some(NodeEnum::CommonTableExpr(cte)) = cte.node.as_ref() {
+            if !cte.ctequery.as_deref().and_then(|query| query.node.as_ref()).is_some_and(|query| only_reads(query, &writing)) {
+                writing.push(cte.ctename.clone());
+            }
+        }
+    }
+    crate::jsonshape::reads_named(conflict, &writing)
+}
+
 fn dml_node(node: &NodeEnum, trust: &Trust, catalog: &Catalog) -> Option<Result<Cardinality, String>> {
     Some(match node {
         NodeEnum::InsertStmt(i) => {
@@ -4050,11 +4072,8 @@ fn dml_node(node: &NodeEnum, trust: &Trust, catalog: &Catalog) -> Option<Result<
             // A row trigger that runs BEFORE the insert (or the update ON CONFLICT turns it into)
             // or INSTEAD of it can return NULL, and then the row is neither written nor returned.
             let skipped = |events: i32| i.relation.as_ref().and_then(|rv| catalog.skipping_triggers.get(&catalog_name(rv))).is_some_and(|mask| mask & events != 0);
-            // A `WITH` query that writes may have updated the conflicting row already, and `DO UPDATE` leaves a row this statement has written alone, and returns nothing for it. One that stands beside the insert runs that late only where `DO UPDATE` reads it, itself or through another.
-            let selects = |query: &NodeEnum| matches!(query, NodeEnum::SelectStmt(_));
-            let written_before = i.with_clause.as_ref().is_some_and(|w| w.ctes.iter().any(|c| matches!(c.node.as_ref(), Some(NodeEnum::CommonTableExpr(cte)) if !cte.ctequery.as_deref().and_then(|q| q.node.as_ref()).is_some_and(selects))))
-                || catalog.enclosing_ctes.iter().any(|name| enclosing_query(catalog, name, |query, _| selects(query)) != Some(true))
-                    && i.on_conflict_clause.as_deref().is_some_and(|c| crate::jsonshape::reads_named(c, &catalog.enclosing_ctes));
+            // A `WITH` query that writes may have updated the conflicting row already, and `DO UPDATE` leaves a row this statement has written alone, and returns nothing for it.
+            let written_before = i.with_clause.as_ref().is_some_and(|w| w.ctes.iter().any(|c| matches!(c.node.as_ref(), Some(NodeEnum::CommonTableExpr(cte)) if !matches!(cte.ctequery.as_deref().and_then(|q| q.node.as_ref()), Some(NodeEnum::SelectStmt(_)))))) || updates_from_a_write(i, catalog);
             match i.on_conflict_clause.as_deref() {
                 Some(c) if c.action == protobuf::OnConflictAction::OnconflictNothing as i32 => Ok(Cardinality::AtMostOne),
                 // `DO UPDATE … WHERE` leaves a conflicting row alone, and returns nothing for it.
@@ -6048,6 +6067,7 @@ mod tests {
             "WITH a AS (SELECT count(*) AS n FROM todos) SELECT s.n FROM (SELECT n FROM a) s",
             "WITH a AS (SELECT count(*) AS n FROM todos), b AS (SELECT n + 1 AS m FROM a) SELECT m FROM b",
             "WITH e AS (INSERT INTO todos (title) VALUES ($1) RETURNING id), up AS (INSERT INTO todos (id) VALUES ($2) ON CONFLICT (id) DO UPDATE SET title = 'x' RETURNING id) SELECT id FROM up",
+            "WITH s AS (SELECT 5 AS q), e AS (INSERT INTO todos (title) VALUES ($1) RETURNING id), up AS (INSERT INTO todos (id) VALUES ($2) ON CONFLICT (id) DO UPDATE SET title = (SELECT 'x' FROM s) RETURNING id) SELECT id FROM up",
             // A cross join of one-row items, however it is written.
             "WITH a AS (SELECT count(*) AS n FROM todos), b AS (SELECT count(*) AS m FROM users) SELECT a.n, b.m FROM a CROSS JOIN b",
             "WITH a AS (SELECT count(*) AS n FROM todos), b AS (SELECT count(*) AS m FROM users) SELECT a.n, b.m FROM a, b",
@@ -6093,6 +6113,7 @@ mod tests {
             ("WITH a AS (SELECT count(*) AS n FROM todos) SELECT s.n FROM (WITH a AS (SELECT id AS n FROM todos) SELECT n FROM a) s", "the WITH query `a` may return no row"),
             // A write beside an upsert, run once the upsert has found its conflict, may leave it nothing to return.
             ("WITH e AS (INSERT INTO todos (title) VALUES ($1) RETURNING id), up AS (INSERT INTO todos (id) VALUES ($2) ON CONFLICT (id) DO UPDATE SET title = (SELECT 'x' FROM e) RETURNING id) SELECT id FROM up", "the write may change no row"),
+            ("WITH e AS (INSERT INTO todos (title) VALUES ($1) RETURNING id), up AS (WITH s AS (SELECT id FROM e) INSERT INTO todos (id) VALUES ($2) ON CONFLICT (id) DO UPDATE SET title = (SELECT 'x' FROM s) RETURNING id) SELECT id FROM up", "the write may change no row"),
             ("WITH gone AS (DELETE FROM todos WHERE id = $1 RETURNING id) SELECT id FROM gone", "the WITH query `gone`"),
             // A locking clause can skip the row a table under the outer join holds.
             ("SELECT a.n, u.email FROM (SELECT count(*) AS n FROM todos) a LEFT JOIN users u ON u.id = $1 FOR UPDATE OF u SKIP LOCKED", "locking clause"),

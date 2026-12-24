@@ -314,7 +314,8 @@ fn lifted(sql: &str, bodies: &[(String, String)]) -> Option<String> {
         }
         ctes.push(Node { node: Some(N::CommonTableExpr(Box::new(CommonTableExpr { ctename: name.clone(), ctematerialized: CteMaterialize::Default as i32, ctequery: Some(statement), ..Default::default() }))) });
     }
-    if crate::jsonshape::reads_named(caller, &names) {
+    // Under the caller's RECURSIVE a body's query would see those after it too.
+    if crate::jsonshape::reads_named(caller, &names) || !names.is_empty() && caller.with_clause.as_ref().is_some_and(|with| with.recursive) {
         return None;
     }
     caller.with_clause.get_or_insert_with(Default::default).ctes.splice(0..0, ctes);
@@ -1030,7 +1031,8 @@ fn select_list_calls(select: &Map<String, Value>, out: &mut Vec<i64>) {
 }
 
 /// Where the calls stand that run once: a FROM item of the outermost query, joined or alone, and an
-/// entry of its select list where it has no FROM.
+/// entry of its select list where it has no FROM (once for each row of a set-returning entry beside it,
+/// each value typed alike).
 fn calls_once(statement: &Value) -> Vec<i64> {
     fn from_item(item: &Value, out: &mut Vec<i64>) {
         out.extend(item.pointer("/node/RangeFunction/functions/0/node/List/items/0/node/FuncCall/location").and_then(Value::as_i64));
@@ -1339,7 +1341,7 @@ fn inline(sql: &str, f: &Function, body: &Body, value: &Value, args: &mut [Argum
 
 /// What replaces one call.
 #[allow(clippy::too_many_arguments)]
-fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, body: &Body, callers_with: &HashSet<String>, nullable: &HashSet<String>, next: &mut usize, host: &Host, session: &postgres::Session) -> Lazy<Option<Piece>> {
+fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, body: &Body, callers_with: &HashSet<String>, nullable: &HashSet<String>, lift: bool, next: &mut usize, host: &Host, session: &postgres::Session) -> Lazy<Option<Piece>> {
     let Some((mut args, _)) = arguments_of(sql, opaque, call, f, nullable) else { return Some(None) };
     let Ok(parsed) = crate::stack::view(&body.text) else { return Some(None) };
     let Ok(value) = parsed.json() else { return Some(None) };
@@ -1374,7 +1376,7 @@ fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, 
         return Some(None);
     }
     let writes = writes(&value);
-    if writes && !(call.once && args.iter().all(Argument::names_nothing)) {
+    if writes && !(lift && call.once && args.iter().all(Argument::names_nothing)) {
         return Some(None);
     }
     // An argument that names something reads the FROM items beside the call, which LATERAL shows.
@@ -1738,6 +1740,14 @@ fn largest_parameter(sql: &str) -> Option<usize> {
 /// `sql` with each call of a function whose body is read replaced by that body; `Some(None)` where
 /// nothing is replaced.
 pub(crate) fn expand(sql: &str, nullable: &HashSet<String>, host: &Host, session: &postgres::Session) -> Lazy<Option<Expanded>> {
+    expand_with(sql, nullable, true, host, session)
+}
+
+/// [`expand`], with the bodies that write where `lift`. Where they can't stand together, or the server
+/// refuses one in a WITH query, as it does under a `DO ALSO` rule, their calls stay calls and the other
+/// functions' bodies are read all the same.
+fn expand_with(sql: &str, nullable: &HashSet<String>, lift: bool, host: &Host, session: &postgres::Session) -> Lazy<Option<Expanded>> {
+    let given = nullable;
     let mut current = sql.to_string();
     let mut read: Vec<String> = Vec::new();
     let mut fresh: Vec<String> = Vec::new();
@@ -1779,7 +1789,7 @@ pub(crate) fn expand(sql: &str, nullable: &HashSet<String>, host: &Host, session
             if calls_of(&body_value).iter().any(|(schema, name)| *name == f.name && may_call(schema.as_deref(), f)) {
                 continue;
             }
-            match replacement(&current, &lexed.opaque, call, f, &body, &with_names, &nullable, &mut next, host, session) {
+            match replacement(&current, &lexed.opaque, call, f, &body, &with_names, &nullable, lift, &mut next, host, session) {
                 None => waiting = true,
                 Some(Some(piece)) => {
                     match volatile_note(call, f, &body, host) {
@@ -1822,8 +1832,10 @@ pub(crate) fn expand(sql: &str, nullable: &HashSet<String>, host: &Host, session
         }
         out.push_str(&current[last..]);
         if !bodies.is_empty() {
-            let Some(text) = lifted(&out, &bodies) else { return Some(None) };
-            out = text;
+            match lifted(&out, &bodies) {
+                Some(text) if prepares(&text, host)? => out = text,
+                _ => return expand_with(sql, given, false, host, session),
+            }
         }
         if out.len() > MAX_TEXT {
             break;
@@ -1914,6 +1926,7 @@ mod tests {
         let moved = "WITH i AS (DELETE FROM t RETURNING id) INSERT INTO u SELECT id FROM i RETURNING id";
         assert_eq!(lift("WITH a AS (SELECT 1) SELECT * FROM w, a, app.i", moved).as_deref(), Some("WITH i AS (DELETE FROM t RETURNING id), w AS (INSERT INTO u SELECT id FROM i RETURNING id), a AS (SELECT 1) SELECT * FROM w, a, app.i"));
         assert_eq!(lift("SELECT * FROM w, i", moved), None);
+        assert_eq!(lift("WITH RECURSIVE a AS (SELECT 1) SELECT * FROM w, a", moved), None);
         assert_eq!(lifted("SELECT * FROM w, v", &[("w".into(), moved.into()), ("v".into(), "INSERT INTO u SELECT id FROM i RETURNING id".into())]), None);
     }
 

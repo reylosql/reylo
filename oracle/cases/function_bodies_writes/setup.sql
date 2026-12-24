@@ -33,6 +33,11 @@ create table i (x int);
 insert into i values (1), (null);
 -- The later write runs once the first has found its conflict, so the row is this statement's own by then, and nothing is returned.
 create function change_twice(p_sku text) returns table (id bigint) language sql as $$ with earlier as (insert into items (sku) values (p_sku) on conflict (sku) do update set qty = 5 returning id) insert into items (sku) values (p_sku) on conflict (sku) do update set qty = (select 6 from earlier e where e.id = items.id) returning id $$;
+-- `before` reads the table `i`, which stands before the WITH query of its name: under a caller's RECURSIVE it would read that query.
+create table i_log (x int);
+create function before_i() returns table (x int) language sql as $$ with before as (select x from i), i as (insert into i_log values (1) returning x) select before.x from before, i $$;
+create function read_i() returns table (x int) language sql as $$ with w as (insert into i_log values (1) returning x) select i.x from i $$;
+create function change_through(p_sku text) returns table (id bigint) language sql as $$ with e as (update items set qty = 9 where sku = p_sku returning id), up as (with s as (select id from e) insert into items (sku) values (p_sku) on conflict (sku) do update set qty = (select count(*) from s) returning id) select id from up $$;
 
 -- A NULL argument of a strict function runs nothing.
 create function strict_add(p_sku text) returns setof items language sql strict as $$ insert into items (sku) values (p_sku) returning * $$;

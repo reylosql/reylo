@@ -23,4 +23,6 @@ schema_qualified.sql: none (id: int8, name: text(¬NUL)?) -> {  } !! reylo13: ON
 view.sql: none (id: int8, name: text(¬NUL)) -> {  }
 written_before.sql: at_most_one () -> { k: int4, v: text(¬NUL)? }
 written_before_beside.sql: at_most_one () -> { k: int4, v: text(¬NUL)? }
+written_before_through.sql: at_most_one () -> { k: int4, v: text(¬NUL)? }
 written_beside.sql: one (k: int4) -> { k: int4, v: text(¬NUL) }
+written_beside_read.sql: one (k: int4) -> { k: int4, v: text(¬NUL)? }

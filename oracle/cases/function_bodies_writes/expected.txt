@@ -20,10 +20,15 @@ add_with.sql: one (sku: text(¬NUL)) -> { id: int8, label: text(¬NUL) }
 add_with_beside_table.sql: many (sku: text(¬NUL)) -> { id: int8?, x: int4? }
 add_with_beside_with.sql: many (sku: text(¬NUL)) -> { id: int8?, x: int4 }
 archive.sql: at_most_one (id: int8) -> { id: int8, sku: text(¬NUL), note: text(¬NUL)? }
+beside_a_followed_write.sql: many (id: int8) -> { id: int8, f: int8? }
+beside_a_read.sql: at_most_one (id: int8, sku: text(¬NUL)) -> { note: text(¬NUL)?, id: int8, a: int8 }
+beside_a_with_of_its_name.sql: many (id: int8) -> { id: int8, x: int4, a: int8? }
 beside_another.sql: one () -> { a: int8, b: int8 }
+beside_two_of_a_name.sql: many (id: int8) -> { id: int8, a: int8?, b: int8? }
 change.sql: at_most_one (id: int8, qty: int4) -> { id: int8, qty: int4, note: text(¬NUL)? }
 change_id.sql: one (id: int8) -> { id: int8? }
 change_row.sql: one (id: int8) -> { id: int8?, sku: text(¬NUL)?, qty: int4?, note: text(¬NUL)? }
+change_through.sql: at_most_one (sku: text(¬NUL)) -> { id: int8 }
 change_twice.sql: at_most_one (sku: text(¬NUL)) -> { id: int8 }
 clear.sql: many () -> { id: int8, note: text(¬NUL)? }
 counted.sql: one () -> { n: int8 }
@@ -45,6 +50,9 @@ overloaded.sql: many (sku: text(¬NUL)) -> { id: int8?, sku: text(¬NUL)? }
 own_path.sql: many (sku: text(¬NUL)) -> { id: int8?, sku: text(¬NUL)? }
 own_path_named.sql: one (sku: text(¬NUL)) -> { id: int8, sku: text(¬NUL) }
 per_row.sql: many (sku: text(¬NUL)) -> { id: int8? }
+reads_before.sql: many () -> { x: int4? }
+reads_before_with_recursive.sql: many () -> { x: int4?, v: int4 }
+reads_beside_another_with.sql: many () -> { x: int4?, id: int8 }
 ruled.sql: many (id: int8) -> { id: int8?, v: text(¬NUL)? }
 skipped.sql: at_most_one (id: int8) -> { id: int8, v: text(¬NUL) }
 skipped_on_view.sql: at_most_one (sku: text(¬NUL)) -> { id: int8?, sku: text(¬NUL)? }
