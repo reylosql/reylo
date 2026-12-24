@@ -8,6 +8,8 @@
 //   2628) rather than the protocol, unless that could change a result's type;
 // - text with a character the database's code page lacks is refused for a `varchar`, since tedious would
 //   write a `?` in its place;
+// - a decimal the deduced type would round or refuse goes as that type widened to hold it, so that it is
+//   compared as the number it is, and only a column it is written to rounds it;
 // - a decimal is written exactly or refused: a tedious before `options.decimalAsString` writes one
 //   through a JavaScript number;
 // - a date or a time goes as a Date of its fields in UTC, the digits past the millisecond in
@@ -97,7 +99,7 @@ async function onMssql(types: Types, lowBytes: boolean, c: AnyClient, request: A
     for (const ch of text) {
       // A database in UTF-8 holds every character, which half of a surrogate pair is not.
       if (ch < "\x80" || (held ? held.has(ch) : !/^[\ud800-\udfff]$/.test(ch))) continue;
-      refuseAt(q, i, `text for a SQL Server ${type[0]} with the character ${ch} (U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}), which the database's code page doesn't have, so mssql would send a ? in its place: keep such text in an nvarchar column.`);
+      refuseAt(q, i, `text for a SQL Server ${type[0]} with the character ${ch} (U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}), which the database's code page doesn't have, so mssql would send a ? in its place: keep such text in an nvarchar column, or for a _UTF8 column cast the parameter: cast(… as nvarchar(max)).`);
     }
   }
   // On a code page the engine can't name (CP932), a text may fit though its UTF-8 would not: the server measures those together.
@@ -114,8 +116,10 @@ async function onMssql(types: Types, lowBytes: boolean, c: AnyClient, request: A
   }
   // Every declaration is made before anything reaches a caller's own request.
   const inputs = [];
-  for (const [i, v] of values.entries()) {
-    const d = declare[i];
+  for (const [i, value] of values.entries()) {
+    const v = DECIMAL.test(declare[i]?.[0] ?? "") && typeof value === "string" ? plain(value) : value;
+    const wide = widened(declare[i], v);
+    const d = wide && (floatKeeps(v as string, wide) || going(await writesDecimals(c))) ? wide : declare[i];
     if (d && DECIMAL.test(d[0]) && typeof v === "string" && !floatKeeps(v, d) && !going(await writesDecimals(c))) refuseAt(q, i, `a SQL Server ${d[0]}, which tedious would write as ${parseFloat(v)}: Reylo binds its exact text, which tedious writes with the pool's options.decimalAsString set to true.`);
     if (lowBytes && d && PAGED.test(d[0]) && typeof v === "string" && !lowBytesKeep(v, d[4])) refuseAt(q, i, `text for a SQL Server ${d[0]} with a character that mssql before version 8 writes as another: upgrade it, to 11 or later.`);
     inputs.push(d ? [typed(types, d, v, (why) => refuseAt(q, i, why), measured[i]), bindable(d[0], v, (why) => refuseAt(q, i, why))] : [bindable("", v)]);
@@ -198,6 +202,31 @@ function clockText(v: unknown, name: string, sql: string, scale: number): string
   const clock = `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}${digits && `.${digits}`}`;
   const minutes = Math.abs(offset);
   return sql === "date" ? day : sql === "time" ? clock : `${day}T${clock}${zoned ? `${offset < 0 ? "-" : "+"}${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}` : ""}`;
+}
+
+/** A decimal's text with no exponent, `0.0000001` for `1e-7`, unless it is past any decimal of SQL Server's. */
+function plain(text: string): string {
+  const [, sign, whole = "", part = "", exponent] = /^\s*([+-]?)(\d*)\.?(\d*)e([+-]?\d+)\s*$/i.exec(text) ?? [];
+  const digits = whole + part, point = whole.length + +exponent!, at = Math.max(point, 0);
+  if (!digits || !(Math.abs(point) < 99)) return text;
+  const after = "0".repeat(at - point) + digits.slice(at);
+  return sign + (digits.slice(0, at).padEnd(at, "0") || "0") + (after && `.${after}`);
+}
+
+/** The type `d` of a decimal widened to hold `v`, where it would round or refuse it. */
+function widened(d: Declared | undefined, v: unknown): Declared | undefined {
+  if (!d || !DECIMAL.test(d[0]) || typeof v !== "string") return undefined;
+  const [type, size = 18, scale = type.endsWith("money") ? 4 : 0] = d;
+  const [, before = "", after = ""] = /^\s*[+-]?(\d*)(?:\.(\d*))?\s*$/.exec(v) ?? [];
+  const whole = before.replace(/^0+/, "").length;
+  let part = after.length;
+  while (after[part - 1] === "0") part--;
+  // A money holds only part of the numbers with as many digits as its largest.
+  const holds = type === "money" ? 14 : type === "smallmoney" ? 5 : size - scale;
+  if ((part <= scale && whole <= holds) || whole + part > 38) return undefined;
+  // With a digit to spare, which round() may carry into.
+  const places = Math.max(part, Math.min(scale, 37 - whole));
+  return ["decimal", Math.min(Math.max(whole, holds) + 1 + places, 38), places];
 }
 
 /**

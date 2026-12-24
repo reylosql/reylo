@@ -49,10 +49,11 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 	switch t.Label {
 	case "bit", "tinyint", "smallint", "int", "bigint", "real", "float", "uniqueidentifier", "datetime2", "datetimeoffset":
 		return param(t.Label), nil
-	case "decimal", "numeric", "money", "smallmoney":
-		// As its text, which SQL Server converts to the type beside it. The type it deduces for one compared
-		// with < or added is decimal(38, 19), which rounds or refuses a value the column holds.
-		return fmt.Sprintf("%s(4000, %s)", use("reyloNVarChar"), text), nil
+	case "decimal", "numeric":
+		return fmt.Sprintf("%s(%q, %d, %d, %s)", use("reyloDecimal"), fmt.Sprintf("%s(%d, %d)", t.Label, t.Precision, t.Scale), t.Precision-t.Scale, t.Scale, text), nil
+	case "money", "smallmoney":
+		// It holds only part of the numbers with as many digits as its largest.
+		return fmt.Sprintf("%s(%q, %d, %d, %s)", use("reyloDecimal"), t.Label, t.Precision-t.Scale-1, t.Scale, text), nil
 	case "date", "datetime", "smalldatetime":
 		return fmt.Sprintf("%s(%q, %s)", use("reyloDateTime"), t.Label, bound), nil
 	case "binary", "varbinary", "image", "timestamp", "rowversion":

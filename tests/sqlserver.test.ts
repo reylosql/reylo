@@ -862,7 +862,7 @@ test("SQL Server: text a varchar can't hold is refused before the statement is s
     for (const value of values) outcomes.push(await mssql(types, false).run!(pool as never, (q as any)[MODULE], { text: "insert into t values (@p_1)", values: [value], marks: undefined }).then(() => "sent", (e: Error) => e.message));
     return { asked, sent, outcomes };
   };
-  const refusal = (label: string, character: string) => `Parameter "x" is text for a SQL Server ${label} with the character ${character}, which the database's code page doesn't have, so mssql would send a ? in its place: keep such text in an nvarchar column.`;
+  const refusal = (label: string, character: string) => `Parameter "x" is text for a SQL Server ${label} with the character ${character}, which the database's code page doesn't have, so mssql would send a ? in its place: keep such text in an nvarchar column, or for a _UTF8 column cast the parameter: cast(… as nvarchar(max)).`;
   // ASCII is on every page, so nothing is asked.
   assert.deepEqual(await run("varchar", "é", "ada", "Why?"), { asked: ["statement", "statement"], sent: ["ada", "Why?"], outcomes: ["sent", "sent"] });
   for (const label of ["char", "varchar", "text"]) {
@@ -923,12 +923,40 @@ test("SQL Server: a varchar parameter takes every character mssql writes in the 
       const add = await built(root, "add", "insert into cities (id, name) values (@id, @name)");
       await assert.rejects(async () => on(db.pool).run(add, { id: 1, name: lacks }), refused);
       assert.equal((await db.pool.request().query("select count(*) as n from cities")).recordset[0].n, 0);
-      // Cast to an nvarchar, a write sends the text whole to a column that holds it.
-      await on(db.pool).run(await built(root, "whole", "insert into cities (id, anywhere) values (@id, cast(@name as nvarchar(40)))"), { id: 1, name: lacks });
+      // Cast as the message says, the text goes whole to a column that holds it, and is found there.
+      await on(db.pool).run(await built(root, "whole", "insert into cities (id, anywhere) values (@id, cast(@name as nvarchar(max)))"), { id: 1, name: lacks });
       assert.equal((await db.pool.request().query("select anywhere from cities")).recordset[0].anywhere, lacks);
+      assert.deepEqual(await on(db.pool).run(await built(root, "found", "select id from cities where anywhere = cast(@name as nvarchar(max))"), { name: lacks }), [{ id: 1 }]);
     } finally {
       await db.drop();
     }
+  }
+});
+
+test("SQL Server: a decimal its type would round or refuse is compared as it is, and rounded where it is written", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_sqlserver_decimals", "create table prices (id int not null primary key, price decimal(12, 2) not null, cash money not null); insert into prices values (1, 9.99, 9.9999), (2, 10, 10), (3, 0, 0);");
+  try {
+    const root = project(db.url);
+    let n = 0;
+    const found = async (where: string, ...values: string[]) => {
+      const q = await built(root, `found${n++}`, `select id from prices where ${where} order by id`);
+      const rows = [];
+      for (const v of values) rows.push(((await on(db.pool).run(q, { v })) as { id: number }[]).map((r) => r.id));
+      return rows;
+    };
+    const values = ["9.99", "9.990", "9.994", "9.995", "0.001", "-0.004", "10.0000", "99999999999", "1e-7", "9.99e0"];
+    assert.deepEqual(await found("price = @v", ...values), [[1], [1], [], [], [], [], [2], [], [], [1]]);
+    assert.deepEqual(await found("price in (@v, 500)", ...values), [[1], [1], [], [], [], [], [2], [], [], [1]]);
+    assert.deepEqual(await found("price <> @v", "9.99", "9.994"), [[2, 3], [1, 2, 3]]);
+    assert.deepEqual(await found("price >= @v", "9.99", "9.994", "9.995", "10"), [[1, 2], [2], [2], [2]]);
+    assert.deepEqual(await found("cash = @v", "9.9999", "9.99995", "10"), [[1], [], [2]]);
+    assert.deepEqual(await found("cash < @v", "9.99995"), [[1, 3]]);
+    // Rounding may carry into another digit, 100.00 here.
+    assert.deepEqual(await found("cash < round(@v, 2)", "99.99567"), [[1, 2, 3]]);
+    const write = await built(root, "write", "update prices set price = @price, cash = @cash output cast(inserted.price as varchar(20)) as price, convert(varchar(20), inserted.cash, 2) as cash where id = 3");
+    for (const [price, cash, as] of [["9.995", "0.00005", { price: "10.00", cash: "0.0001" }], ["-9.994", "1.23454", { price: "-9.99", cash: "1.2345" }]] as const) assert.deepEqual(await on(db.pool).run(write, { price, cash }), as);
+  } finally {
+    await db.drop();
   }
 });
 

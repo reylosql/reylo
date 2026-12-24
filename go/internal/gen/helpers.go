@@ -402,6 +402,25 @@ func reyloNVarChar(n int, v *string) reyloParam {
 	return reyloSized("nvarchar", n, length, *v)
 }
 `},
+	"reyloDecimal": {imports: []string{"fmt", "strings"}, needs: []string{"reyloNVarChar"}, src: `// reyloDecimal declares a decimal as the type the statement gives it, which holds whole digits before the
+// point and scale after it. For one that type would round or refuse, it is widened to hold the value, so
+// that it is compared as the number it is, with a digit to spare, which round() may carry into.
+func reyloDecimal(typ string, whole, scale int, v *string) reyloParam {
+	if v == nil {
+		return reyloParam{typ, nil}
+	}
+	before, after, _ := strings.Cut(strings.TrimLeft(strings.Trim(*v, " "), "+-"), ".")
+	before, after = strings.TrimLeft(before, "0"), strings.TrimRight(after, "0")
+	if len(before)+len(after) > 38 || strings.Trim(before+after, "0123456789") != "" {
+		return reyloNVarChar(4000, v)
+	}
+	if len(before) > whole || len(after) > scale {
+		scale = max(len(after), min(scale, 37-len(before)))
+		typ = fmt.Sprintf("decimal(%d, %d)", min(max(len(before), whole)+1+scale, 38), scale)
+	}
+	return reyloParam{typ, *v}
+}
+`},
 	"reyloVarChar": {imports: []string{"unicode/utf8"}, needs: []string{"reyloNVarChar"}, src: `// reyloVarChar declares text of a column that holds up to n bytes. Text past ASCII goes as an nvarchar,
 // since a varchar parameter is in the database's code page, which may not be the column's.
 func reyloVarChar(n int, v *string) reyloParam {

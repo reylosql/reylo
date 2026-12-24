@@ -65,6 +65,15 @@ func TestSQLServer(t *testing.T) {
 	if none, err := (mssqldb.GetUserQuery{ID: -1}).Run(ctx, db); err != nil || none != nil {
 		t.Fatalf("none: %v %v", none, err)
 	}
+	// A decimal is compared as the number it is, one finer than the column or past its largest included.
+	for _, c := range []struct {
+		exact, low, high string
+		want             int
+	}{{"12.5", "1", "2", 1}, {"12.504", "1", "2", 0}, {" 12.504 ", "1", "2", 0}, {"12.496", "1", "2", 0}, {"99999999999", "1", "2", 0}, {"1", "12.50", "12.504", 1}, {"1", "12.504", "12.51", 0}, {"1", "-0.011", "12.499", 1}, {"1", "-0.01", "123456789012345678901", 2}} {
+		if rows, err := (mssqldb.UsersByBalanceQuery{Exact: c.exact, Low: c.low, High: c.high}).Run(ctx, db); err != nil || len(rows) != c.want {
+			t.Errorf("balance %s or from %s to %s: %+v %v, want %d", c.exact, c.low, c.high, rows, err, c.want)
+		}
+	}
 	list, err := mssqldb.ListUsersQuery{}.Run(ctx, db)
 	if err != nil || len(list) != 2 || list[1].UID != b.UID {
 		t.Fatalf("list %v %v", list, err)

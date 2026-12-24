@@ -45,6 +45,8 @@ type Type struct {
 	Label        string      `json:"label"`
 	Bits         int         `json:"bits"`
 	Unsigned     bool        `json:"unsigned"`
+	Precision    int         `json:"precision"` // a decimal's digits, and how many follow the point
+	Scale        int         `json:"max_scale"`
 	MantissaBits int         `json:"mantissa_bits"`
 	Infinity     bool        `json:"infinity"`
 	NaN          bool        `json:"nan"`
