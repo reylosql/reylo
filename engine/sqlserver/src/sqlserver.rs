@@ -538,17 +538,20 @@ pub(crate) fn filled(target: &Expr) -> Option<String> {
 }
 
 /// Whether a table's name, as the statement writes it, is one of the WITH queries `ctes` names: a
-/// name of one part, bare, in brackets or in double quotes, compared without case.
+/// name of one part ([`one_part`]), compared without case.
 pub(crate) fn names_cte(ctes: &[String], name: &str) -> bool {
-    let one = match name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
-        Some(inner) if !inner.contains("].[") => inner.replace("]]", "]"),
+    one_part(name).is_some_and(|one| ctes.iter().any(|c| c.eq_ignore_ascii_case(&one)))
+}
+
+/// A name of one part, which a statement writes bare, in brackets or in double quotes.
+pub(crate) fn one_part(name: &str) -> Option<String> {
+    match name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
+        Some(inner) if !inner.contains("].[") => Some(inner.replace("]]", "]")),
         _ => match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
-            Some(inner) => inner.replace("\"\"", "\""),
-            None if !name.contains('.') => name.to_string(),
-            None => return false,
+            Some(inner) => Some(inner.replace("\"\"", "\"")),
+            None => (!name.contains('.')).then(|| name.to_string()),
         },
-    };
-    ctes.iter().any(|c| c.eq_ignore_ascii_case(&one))
+    }
 }
 
 #[cfg(test)]

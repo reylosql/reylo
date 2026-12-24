@@ -191,11 +191,15 @@ impl Walk {
     /// What writing `name` writes, with `factors` the statement's own: what the factor it calls by
     /// that name stands for, else the table or the WITH query so named.
     fn written(&self, name: &str, factors: &[&TableFactor]) -> Vec<Named> {
-        let so_called: Vec<&&TableFactor> = factors.iter().filter(|f| exposed(f).is_some_and(|e| crate::sqlserver::names_cte(std::slice::from_ref(&e.value), name))).collect();
-        if !so_called.is_empty() {
-            return so_called.into_iter().flat_map(|f| self.under(f)).collect();
+        let Some(one) = crate::sqlserver::one_part(name) else { return self.sources(name) };
+        let so_called: Vec<&&TableFactor> = factors.iter().filter(|f| exposed(f).is_some_and(|e| e.value.eq_ignore_ascii_case(&one))).collect();
+        let mut out: Vec<Named> = so_called.iter().flat_map(|f| self.under(f)).collect();
+        // A table whose own name differs in case is the target only where the database ignores case:
+        // either may be written.
+        if so_called.iter().all(|f| matches!(f, TableFactor::Table { alias: None, .. }) && exposed(f).is_some_and(|e| e.value != one)) {
+            out.extend(self.sources(name));
         }
-        self.sources(name)
+        out
     }
 
     /// What a name of one part stands for where it names a WITH query in scope: what that reads;
@@ -746,6 +750,10 @@ mod tests {
             ("update users set id = 1 from app.users", &[("app.users", Write)]),
             ("delete users from app.users join bans b on b.id = app.users.id", &[("app.users", Write), ("bans", Read)]),
             ("update users set id = 1 from app.users u", &[("app.users", Read), ("users", Write)]),
+            ("update [users] set id = 1 from app.users", &[("app.users", Write)]),
+            // By another case of its name, only where the database ignores case: either may be written.
+            ("update users set id = 1 from app.Users", &[("app.Users", Write), ("users", Write)]),
+            ("update U set id = 1 from users u", &[("users", Write)]),
             ("with users as (select id from dbo.bill) delete users from app.users", &[("app.users", Write), ("dbo.bill", Read)]),
             ("with users as (select id from dbo.bill) update users set id = 1 from users", &[("dbo.bill", Write)]),
             // An alias inside a parenthesized join is the statement's own too.
