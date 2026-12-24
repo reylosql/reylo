@@ -99,11 +99,12 @@ for (const order of await source.run(orders)) {
 }
 ```
 
-Each folder has its own migrations. Run `reylo migrate` from inside it:
+Each folder has its own migrations and [generators](https://reylo.dev/docs/configuration#generators). Run their commands from inside it:
 
 ```sh
 cd src/source
 npx reylo migrate dev
+npx reylo generate
 ```
 
 ## `direct_url`

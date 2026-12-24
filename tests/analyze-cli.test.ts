@@ -217,6 +217,27 @@ test("analyze reads a workspace package's file with that package's project, as t
   assert.match(lint.stdout, /No errors or missing indexes in 2 statements/);
 });
 
+test("each command reads a folder's own project file, and says how to read the app's .env where a variable is missing", () => {
+  const root = project({ "q/get_user.sql": "select name from users where id = :id\n", "src/archive/.reylo.yaml": "direct_url: ${ARCHIVE_URL}\nenv: [../../.env]\n", "src/archive/members.sql": "select id from members\n" });
+  writeFileSync(join(root, ".env"), "DATABASE_URL=file:./app.db\nARCHIVE_URL=file:./archive.db\n");
+  const archive = join(root, "src/archive");
+  const db = new DatabaseSync(join(archive, "archive.db"));
+  db.exec("create table members (id text primary key not null)");
+  db.close();
+  const run = (cwd: string, ...args: string[]) => spawnSync(nativeBinary(), args, { cwd, env: inherited(), encoding: "utf8" });
+  const typed = run(root, "analyze", "--format", "typescript", "src", "q");
+  assert.equal(typed.status, 0, typed.stderr);
+  assert.match(typed.stdout, /members\.sql\n[^]*id: Id<string, "main\.members\.id">[^]*get_user\.sql/);
+  assert.match(run(archive, "run", "select count(*) as n from members").stdout, /0/);
+  writeFileSync(join(archive, ".reylo.yaml"), "direct_url: ${ARCHIVE_URL}\n");
+  const hint = ".reylo.yaml: \"direct_url\" names ${ARCHIVE_URL}, which neither the environment nor .env.local nor .env sets. To read ../../.env, set env: [../../.env] in .reylo.yaml.";
+  for (const args of [["analyze", "members.sql"], ["migrate", "status"], ["run", "select 1"]]) {
+    const { status, stderr } = run(archive, ...args);
+    assert.notEqual(status, 0, args.join(" "));
+    assert.ok(stderr.includes(hint), `${args.join(" ")}: ${stderr}`);
+  }
+});
+
 test("analyze names each statement's file only when it reads several", () => {
   const root = project({ "q/a.sql": "select name from users\n", "q/b.sql": "select nope from users\n", "one/c.sql": "select email from users\n" });
   // One file, named or the only one under a directory, prints its descriptor alone.

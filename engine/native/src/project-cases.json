@@ -92,6 +92,22 @@
       "error": ".reylo.yaml: \"direct_url\" names ${SOURCE_DB_URL}, which neither the environment nor .env.local nor .env sets. To read ../../.env, set env: [../../.env] in .reylo.yaml."
     },
     {
+      "case": "the env files a folder's project reads already stay in the env that reads the app's too",
+      "tree": { "package.json": "{}", ".env": "DB_NAME=app\n", "src/source/.env": "DB_HOST=h\n", "src/source/.reylo.yaml": "direct_url: postgres://${DB_HOST}/${DB_NAME}\n", "src/source/q.sql": "select 1" },
+      "from": "src/source",
+      "package": "",
+      "file": "src/source/.reylo.yaml",
+      "error": ".reylo.yaml: \"direct_url\" names ${DB_NAME}, which neither the environment nor .env.local nor .env sets. To read ../../.env, set env: [.env, ../../.env] in .reylo.yaml."
+    },
+    {
+      "case": "a variable the app's env file doesn't set either names no env file to add",
+      "tree": { "package.json": "{}", ".env": "PORT=3000\n", "src/source/.reylo.yaml": "direct_url: ${SOURCE_DB_URL}\n", "src/source/q.sql": "select 1" },
+      "from": "src/source",
+      "package": "",
+      "file": "src/source/.reylo.yaml",
+      "error": ".reylo.yaml: \"direct_url\" names ${SOURCE_DB_URL}, which neither the environment nor .env.local nor .env sets."
+    },
+    {
       "case": "a folder's project with no URL names the app's env file, which it doesn't read",
       "tree": { "package.json": "{}", ".env": "SOURCE_DB_URL=postgres://h/source\nDATABASE_URL=postgres://h/app\n", "src/source/.reylo.yaml": "allow_untyped_params: true\n", "src/source/q.sql": "select 1" },
       "from": "src/source",

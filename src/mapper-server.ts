@@ -397,7 +397,7 @@ export function mapperHandlers(): MapperHandlers {
       // The types, the diagnostics the analysis gives and the untyped parameters' are one function
       // the docs site's playground shares (src/module-types.ts).
       const types = moduleTypes(sql, analysis, dialect, lexed, project.resolved, project.projectFile);
-      diagnostics.push(...types.diagnostics.map((d) => diag(size, d.code === DIAGNOSTIC.refused ? refusalOf(project.resolved, d.message) : d.message, d.start, d.length, d.code)));
+      diagnostics.push(...types.diagnostics.map((d) => diag(size, d.code === DIAGNOSTIC.refused ? refusalOf(project.resolved, outcome.unverified, d.message) : d.message, d.start, d.length, d.code)));
       // A decimal library the declared types name is the app's install beside the file, which the
       // project file can name before the app installs it.
       const { codecs } = project.resolved;

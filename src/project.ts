@@ -219,9 +219,9 @@ export function findProjectFile(from: string, env: Record<string, string | undef
   return dir === undefined ? undefined : besideIn(dir);
 }
 
-/** A database's refusal, with where its URL came from when that isn't the file's own package: a project file in a folder or above the package may name another database than the reader has in mind. */
-export function refusalOf(project: ResolvedProject, message: string): string {
-  return project.root === project.package ? message : `${message} (database from ${project.urlSource})`;
+/** A database's refusal, with where its URL came from when that isn't the file's own package: a project file in a folder or above the package may name another database than the reader has in mind. One read from the cache unchecked (`unverified`) names none, since any database's may answer. */
+export function refusalOf(project: ResolvedProject, unverified: string | undefined, message: string): string {
+  return unverified || project.root === project.package ? message : `${message} (database from ${project.urlSource})`;
 }
 
 /** How many of the cache's entries are read for the dialect where no URL names one. */
@@ -428,11 +428,13 @@ function unsetMessage(file: string, key: string, names: string[], envFiles: stri
   return `${file}: "${key}" names ${named}, which neither the environment nor ${envFiles.join(" nor ")} sets.${hint}`;
 }
 
-/** Where the project's directory is below its package, and the package's own env files aren't read, how to read them (`env_hint` in engine/native/src/project.rs). */
-function envHint(root: string, own: string | undefined, file: string | undefined, envFiles: string[], shown: (path: string) => string): string {
+/** Where the project's directory is below its package, and an env file of the package's sets one of `names` but isn't read, the `env` that reads it too (`env_hint` in engine/native/src/project.rs). */
+function envHint(root: string, own: string | undefined, file: string | undefined, envFiles: string[], names: string[], shown: (path: string) => string): string {
   if (own === undefined || !root.startsWith(own + sep)) return "";
-  const unread = DEFAULT_ENV_FILES.map((name) => join(own, name)).filter((path) => existsSync(path) && !envFiles.includes(path));
-  return unread.length ? ` To read ${unread.map(shown).join(" and ")}, set env: [${unread.map((path) => relative(root, path).split(sep).join("/")).join(", ")}] in ${shown(file ?? join(root, PROJECT_FILE))}.` : "";
+  const unread = DEFAULT_ENV_FILES.map((name) => join(own, name)).find((path) => !envFiles.includes(path) && names.some((name) => readEnvFile(path)[name] !== undefined));
+  if (unread === undefined) return "";
+  const env = [...envFiles.filter((path) => existsSync(path)), unread].map((path) => relative(root, path).split(sep).join("/"));
+  return ` To read ${shown(unread)}, set env: [${env.join(", ")}] in ${shown(file ?? join(root, PROJECT_FILE))}.`;
 }
 
 /** The variables the env files set, each read by `read`, the first file to set one winning. */
@@ -625,7 +627,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, bas
       if (engine instanceof MissingEngine) error = `${shown(file)}: ${engine.message}`;
       else {
         const refused = (r: Response, read: string[]) => {
-          if (r.status === "configError") return r.error.unset ? unsetMessage(shown(file), r.error.unset.key, r.error.unset.names, read.map(shown), envHint(root, own, file, read, shown)) : `${shown(file)}:${place(text!, r.error.start)}: ${r.error.message}`;
+          if (r.status === "configError") return r.error.unset ? unsetMessage(shown(file), r.error.unset.key, r.error.unset.names, read.map(shown), envHint(root, own, file, read, r.error.unset.names, shown)) : `${shown(file)}:${place(text!, r.error.start)}: ${r.error.message}`;
           return `${shown(file)}: ${r.status === "error" ? r.message : `unexpected ${r.status}`}`;
         };
         // The files its variables are read from first, which the `env` key names from the environment alone.
@@ -649,10 +651,10 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, bas
   // A key whose value names a variable nothing sets is refused where it is read, and reads as absent.
   const unset = config.unset ?? {};
   const within = (inner: string, outer: string) => inner === outer || inner.startsWith(`${outer}.`);
-  const hint = () => envHint(root, own, file, envFiles, shown);
+  const hint = (names: string[]) => envHint(root, own, file, envFiles, names, shown);
   const need = (key: string): string | undefined => {
     const held = Object.keys(unset).find((k) => within(k, key) || within(key, k));
-    return held === undefined ? undefined : unsetMessage(shown(file!), held, unset[held]!, envFiles.map(shown), hint());
+    return held === undefined ? undefined : unsetMessage(shown(file!), held, unset[held]!, envFiles.map(shown), hint(unset[held]!));
   };
   const typeCheckReads = (key: string): boolean => {
     const refused = need(key);
@@ -677,8 +679,8 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, bas
   const read = envFiles.map(shown);
   const files = read.length ? `, ${read.length > 1 ? `${read.slice(0, -1).join(", ")} or ` : ""}${read.at(-1)}` : "";
   const missingUrl = urlAlone
-    ? `No database URL: ${shown(file!)} sets url, which Reylo does not read; set direct_url there, or DATABASE_URL in the environment${files}.${hint()}`
-    : `No database URL: set DATABASE_URL in the environment${files}, or "direct_url" in ${shown(file ?? join(root, PROJECT_FILE))}.${hint()}`;
+    ? `No database URL: ${shown(file!)} sets url, which Reylo does not read; set direct_url there, or DATABASE_URL in the environment${files}.${hint(["DATABASE_URL"])}`
+    : `No database URL: set DATABASE_URL in the environment${files}, or "direct_url" in ${shown(file ?? join(root, PROJECT_FILE))}.${hint(["DATABASE_URL"])}`;
   // Inside `reylo migrate deploy --dry-run -- <command>`, every analysis the command runs reads the
   // shadow database it runs on, which it names in REYLO_ANALYSIS_URL. The migrations' own commands
   // never read it, so a deploy inside that command still reaches the project's database.
@@ -705,7 +707,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, bas
       });
       urlSource += sources.length ? `, ${sources.join(", ")}` : "";
       if (missing.length) {
-        error ??= unsetMessage(shown(file!), "direct_url", missing, envFiles.map(shown), hint());
+        error ??= unsetMessage(shown(file!), "direct_url", missing, envFiles.map(shown), hint(missing));
       } else if (parts.some((part) => "command" in part)) {
         const shellEnv: Record<string, string> = {};
         for (const path of [...envFiles].reverse()) Object.assign(shellEnv, envFile(path));

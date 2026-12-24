@@ -331,7 +331,7 @@ impl Project {
             }
             let refused = |e: config::ConfigError, env_files: &[PathBuf]| match e.unset {
                 // It names no value, only the variables, so it is said whole even to Cargo.
-                Some(unset) => Unread { message: unset_message(&shown(cwd, path), &unset.key, &unset.names, cwd, env_files, &env_hint(&root, &package, path, env_files, cwd)), unset: true },
+                Some(unset) => Unread { message: unset_message(&shown(cwd, path), &unset.key, &unset.names, cwd, env_files, &env_hint(&root, &package, path, env_files, &unset.names, cwd)), unset: true },
                 None => {
                     // Cargo caches compiler diagnostics. A YAML error can quote a whole database URL.
                     let why = if cargo_build(&env) { "invalid project file" } else { &e.message };
@@ -385,9 +385,9 @@ impl Project {
             Some((last, rest)) => format!(", {} or {last}", rest.join(", ")),
         };
         if self.config.url.is_some() && self.config.direct_url.is_none() {
-            format!("No database URL: {} sets url, which Reylo does not read; set direct_url there, or DATABASE_URL in the environment{files}.{}", self.shown_file(), self.env_hint())
+            format!("No database URL: {} sets url, which Reylo does not read; set direct_url there, or DATABASE_URL in the environment{files}.{}", self.shown_file(), self.env_hint(&["DATABASE_URL".to_string()]))
         } else {
-            format!("No database URL: set DATABASE_URL in the environment{files}, or \"direct_url\" in {}.{}", self.shown_file(), self.env_hint())
+            format!("No database URL: set DATABASE_URL in the environment{files}, or \"direct_url\" in {}.{}", self.shown_file(), self.env_hint(&["DATABASE_URL".to_string()]))
         }
     }
 
@@ -483,12 +483,12 @@ impl Project {
 
     /// The message for a key that names variables nothing sets.
     fn unset(&self, key: &str, names: &[String]) -> String {
-        unset_message(&self.shown_file(), key, names, &self.cwd, &self.env_files, &self.env_hint())
+        unset_message(&self.shown_file(), key, names, &self.cwd, &self.env_files, &self.env_hint(names))
     }
 
-    fn env_hint(&self) -> String {
+    fn env_hint(&self, names: &[String]) -> String {
         let file = self.file.clone().unwrap_or_else(|| self.root.join(PROJECT_FILES[0]));
-        env_hint(&self.root, &self.package, &file, &self.env_files, &self.cwd)
+        env_hint(&self.root, &self.package, &file, &self.env_files, names, &self.cwd)
     }
 
     /// The type check's connection, `direct_url`, its `$(command)`s run, else `DATABASE_URL`, and
@@ -631,15 +631,19 @@ fn unset_message(file: &str, key: &str, names: &[String], cwd: &Path, env_files:
     format!("{file}: \"{key}\" names {named}, which neither the environment nor {files} sets.{hint}")
 }
 
-/// Where the project's directory is below its package, and the package's own env files aren't read,
-/// how to read them (`envHint` in src/project.ts).
-fn env_hint(root: &Path, package: &Path, file: &Path, env_files: &[PathBuf], cwd: &Path) -> String {
-    let unread: Vec<PathBuf> = DEFAULT_ENV_FILES.iter().map(|name| package.join(name)).filter(|path| path.exists() && !env_files.iter().any(|read| lexical(read) == *path)).collect();
-    if unread.is_empty() || root == package || !root.starts_with(package) {
+/// Where the project's directory is below its package, and an env file of the package's sets one of
+/// `names` but isn't read, the `env` that reads it too (`envHint` in src/project.ts).
+fn env_hint(root: &Path, package: &Path, file: &Path, env_files: &[PathBuf], names: &[String], cwd: &Path) -> String {
+    if root == package || !root.starts_with(package) {
         return String::new();
     }
-    let join = |from: &Path, by: &str| unread.iter().map(|path| shown(from, path)).collect::<Vec<_>>().join(by);
-    format!(" To read {}, set env: [{}] in {}.", join(cwd, " and "), join(root, ", "), shown(cwd, file))
+    let mut package_files = DEFAULT_ENV_FILES.iter().map(|name| package.join(name));
+    let Some(unread) = package_files.find(|path| {
+        let set = read_env_file(path);
+        names.iter().any(|name| set.contains_key(name)) && !env_files.iter().any(|read| lexical(read) == *path)
+    }) else { return String::new() };
+    let env: Vec<String> = env_files.iter().filter(|path| path.exists()).chain([&unread]).map(|path| shown(root, path)).collect();
+    format!(" To read {}, set env: [{}] in {}.", shown(cwd, &unread), env.join(", "), shown(cwd, file))
 }
 
 /// Runs a `$(command)` of the project file in `cwd` with `env` alone and its standard input empty:
