@@ -2997,6 +2997,112 @@ fn switches_keys(statement: &str, options: syntax::mysql::Options) -> Option<boo
     (0..tree.nodes.len() as u32).filter(|_| tree.errors.is_empty()).filter_map(|id| keys(&id)).max().map(|(_, enables)| enables)
 }
 
+/// What a deploy's own MySQL server says of a change to a table before the deploy makes it: the answer
+/// turns on its version, its settings and the table itself, so no other server's holds for it.
+pub(crate) enum Says {
+    /// It lets writes through, or there is nothing to ask.
+    Nothing,
+    /// It blocks writes to these tables, which no `-- blocks writes:` line of its file names.
+    Blocks(Vec<String>, Error),
+    /// It couldn't be asked about this table.
+    Unasked(String, Error),
+    /// The connection that held the table back was lost as it was asked, so the change may be in place.
+    MayHaveRun(Error),
+}
+
+/// Asks MySQL for a file's change to a table with `lock=none`, making none of it ([`ask`]). It isn't
+/// asked about a table `there` doesn't list, which this deploy made, about an empty one, or about a
+/// statement that names its lock, takes none, or reads its rows before it waits for the table.
+pub(crate) async fn ask_server(db: &mut Db, sql: &str, there: &BTreeSet<String>) -> Says {
+    let statements = crate::sql::split_statements(sql, Dialect::Mysql);
+    let [one] = statements.as_slice() else { return Says::Nothing };
+    let index = index_as_alter(&one.tokens);
+    let alter = index.as_ref().unwrap_or(one);
+    let Some((table, online)) = with_option(&alter.text, "lock=none") else { return Says::Nothing };
+    let takes_none = words_of(&alter.tokens).windows(2).any(|w| match (w[0].as_str(), w[1].as_str()) {
+        ("RENAME", next) => !matches!(next, "COLUMN" | "INDEX" | "KEY"),
+        ("DISABLE" | "ENABLE", "KEYS") | ("DISCARD" | "IMPORT", "TABLESPACE") | ("ANALYZE" | "CHECK" | "EXCHANGE" | "OPTIMIZE" | "REPAIR", "PARTITION") => true,
+        _ => false,
+    });
+    if takes_none || named_lock(&alter.text).is_some() || !there.contains(&table.to_lowercase()) {
+        return Says::Nothing;
+    }
+    let parents = mysql_parents(std::slice::from_ref(alter), &[Hazard { table: table.clone(), what: String::new() }]);
+    let blocked: Vec<String> = std::iter::once(table.clone()).chain(parents.into_iter().map(|w| w.hazard.table)).filter(|t| there.contains(&t.to_lowercase())).collect();
+    let left = unsaid(sql, blocked.iter().map(|t| (t.as_str(), Table { name: t.to_lowercase(), ..Table::default() })).collect(), Dialect::Mysql);
+    if left.is_empty() {
+        return Says::Nothing;
+    }
+    // One the server skips could take the clause with it.
+    if !crate::sql::gates(sql, Dialect::Mysql).is_empty() {
+        return Says::Unasked(table, Error::new("it has a comment that only some servers run".into()));
+    }
+    match ask_beside(db, &alter.tokens[2].text, &online).await {
+        Ok(Told::Lost(e)) => Says::Unasked(table, e),
+        Ok(_) => Says::Nothing,
+        Err(crate::db::Ran::Partly(e)) => Says::MayHaveRun(e),
+        Err(ran) => match ran.into_error() {
+            // The algorithm the file itself names, refused whatever its lock.
+            e if online_refused(&e) && e.message.starts_with("ALGORITHM=") => Says::Nothing,
+            e if online_refused(&e) => Says::Blocks(left.into_iter().collect(), e),
+            // Refused for what the file itself gets wrong, which its own run says; but `create index` needs
+            // less of a grant than the `alter table` asked for.
+            e if crate::db::mysql_refused(&e) && !unanswered(&e) && e.code.as_deref() != Some("1142") => Says::Nothing,
+            e => Says::Unasked(table, e),
+        },
+    }
+}
+
+/// Asks for `online` beside another connection that reads `table`, or nothing where it is empty.
+async fn ask_beside(db: &mut Db, table: &str, online: &str) -> Result<Told, crate::db::Ran> {
+    // Vitess (PlanetScale's MySQL), which alone has this setting, may send a session's statements over
+    // any of its connections, so none could be told to stop.
+    if db.rows("select @@ddl_strategy").await.is_ok() {
+        return Ok(Told::Lost(Error::new("Vitess can't be asked".into())));
+    }
+    let ready = async {
+        let Some(mut reader) = db.beside().await? else { return Ok(None) };
+        reader.exec("set session lock_wait_timeout = 1").await?;
+        reader.exec("start transaction").await?;
+        if reader.rows(&format!("select 1 from {table} limit 1")).await?.is_empty() {
+            reader.close().await;
+            return Ok(None);
+        }
+        // Were it never stopped, it would give up here.
+        db.exec("set session lock_wait_timeout = 1").await?;
+        Ok(Some(reader))
+    };
+    let mut reader = match ready.await {
+        Ok(Some(reader)) => reader,
+        Ok(None) => return Ok(Told::Waited),
+        Err(e) => return Ok(Told::Lost(e)),
+    };
+    let told = match db.rows(OLD_ALTER).await.map(|rows| takes(online, is_on(&rows))) {
+        Ok(Some(takes)) => takes.map(|()| Told::Waited).map_err(|Refusal(e)| crate::db::Ran::Failed(e)),
+        Ok(None) => ask(db, &mut reader, online).await,
+        Err(e) => Ok(Told::Lost(e)),
+    };
+    let held = reader.rows("select 1").await.is_ok();
+    reader.close().await;
+    // Where it can't be set back, the connection is gone, which the file's own run says.
+    let _ = crate::commands::reset_lock_wait(db).await;
+    may_have_run(told, held)
+}
+
+/// What a change that was asked for came to, by whether its table was held to the end: one that ran
+/// though it was held changed nothing, and one that wasn't may be in place unless MySQL refused it.
+fn may_have_run(told: Result<Told, crate::db::Ran>, held: bool) -> Result<Told, crate::db::Ran> {
+    use crate::db::Ran;
+    match told {
+        Ok(Told::Ran) if !held => Err(Ran::Partly(Error::new("The connection that held the table was lost as MySQL was asked about the change.".into()))),
+        Err(ran) if !held => match ran.into_error() {
+            e if crate::db::mysql_refused(&e) => Err(Ran::Failed(e)),
+            e => Err(Ran::Partly(e)),
+        },
+        told => told,
+    }
+}
+
 /// Whether MySQL refused an `alter table` for the algorithm or the lock it names.
 fn online_refused(e: &Error) -> bool {
     e.code.as_deref().and_then(|code| code.parse().ok()).is_some_and(|n: u16| reylo_engine::server_errors::MYSQL_ONLINE_REFUSED.iter().any(|&(refused, _)| refused == n))
@@ -3073,9 +3179,7 @@ impl Tries<'_> {
         settled(told, reset)
     }
 
-    /// Whether MySQL takes a change it can't be asked for: a partition dropped, which from 8.4 waits for
-    /// the table before MySQL reads the algorithm or the lock it names, and what maintains a partition,
-    /// which names either to no effect. None for every other.
+    /// [`takes`], as this server reads the statement and as this session has `old_alter_table`.
     async fn takes(&mut self, sql: &str) -> Result<Option<Result<(), Refusal>>, Ended> {
         // An executable comment is code or nothing by the server's version.
         let run = match crate::sql::gates(sql, Dialect::Mysql).is_empty() {
@@ -3083,28 +3187,11 @@ impl Tries<'_> {
             false => Some(crate::sql::as_run(sql, mysql_reading(self).await?.version.into())),
         };
         let sql = run.as_deref().unwrap_or(sql);
-        let tokens = crate::sql::tokenize(sql, Dialect::Mysql);
-        let words = words_of(&tokens);
-        let begins = |k: usize| k == 3 || tokens.get(k - 1).is_some_and(|t| t.text == ",");
-        let on = |verbs: &[&str]| (3..words.len().saturating_sub(1)).any(|k| begins(k) && verbs.contains(&words[k].as_str()) && words[k + 1] == "PARTITION");
-        if on(&["ANALYZE", "CHECK", "OPTIMIZE", "REPAIR"]) {
-            return Ok(Some(Ok(())));
-        }
-        if !on(&["DROP"]) {
+        if takes(sql, false).is_none() {
             return Ok(None);
         }
-        let named = |option: &str| named_option(sql, option).map(|(value, ..)| value).filter(|value| value != "DEFAULT");
-        let copies = match named("ALGORITHM").as_deref() {
-            Some("COPY") => true,
-            None => self.rows("select cast(@@session.old_alter_table as char) as o").await??.first().is_some_and(|r| matches!(r.text("o"), "1" | "ON")),
-            // It is never made by changing the definition alone.
-            Some("INSTANT") => return Ok(Some(Err(Refusal(Error { code: Some("1845".into()), ..Error::new("ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY/INPLACE.".into()) })))),
-            Some(_) => false,
-        };
-        Ok(Some(match copies && named("LOCK").as_deref() == Some("NONE") {
-            true => Err(Refusal(Error { code: Some("1846".into()), ..Error::new("LOCK=NONE is not supported. Reason: COPY algorithm requires a lock. Try LOCK=SHARED.".into()) })),
-            false => Ok(()),
-        }))
+        let old = is_on(&self.rows(OLD_ALTER).await??);
+        Ok(takes(sql, old))
     }
 
     async fn asked<T>(&mut self, mut step: impl AsyncFnMut(&mut Db) -> Result<T, crate::db::Ran>) -> Asked<T> {
@@ -3177,6 +3264,41 @@ async fn ask(db: &mut Db, reader: &mut Db, sql: &str) -> Result<Told, crate::db:
         Err(Ran::Failed(e)) if held && cancelled && matches!(e.code.as_deref(), Some("1317" | "1205")) => Ok(Told::Waited),
         Err(e) => Err(e),
     }
+}
+
+/// Whether a session copies the table for a change that names no algorithm ([`is_on`]).
+const OLD_ALTER: &str = "select cast(@@session.old_alter_table as char) as o";
+
+fn is_on(rows: &[crate::db::Row]) -> bool {
+    rows.first().is_some_and(|r| matches!(r.text("o"), "1" | "ON"))
+}
+
+/// Whether MySQL takes a change it can't be asked for: a partition dropped, which from 8.4 waits for the
+/// table before MySQL reads the algorithm or the lock it names, and what maintains a partition, which
+/// names either to no effect. None for every other. `old`: whether `old_alter_table` is on.
+fn takes(sql: &str, old: bool) -> Option<Result<(), Refusal>> {
+    let tokens = crate::sql::tokenize(sql, Dialect::Mysql);
+    let words = words_of(&tokens);
+    let begins = |k: usize| k == 3 || tokens.get(k - 1).is_some_and(|t| t.text == ",");
+    let on = |verbs: &[&str]| (3..words.len().saturating_sub(1)).any(|k| begins(k) && verbs.contains(&words[k].as_str()) && words[k + 1] == "PARTITION");
+    if on(&["ANALYZE", "CHECK", "OPTIMIZE", "REPAIR"]) {
+        return Some(Ok(()));
+    }
+    if !on(&["DROP"]) {
+        return None;
+    }
+    let named = |option: &str| named_option(sql, option).map(|(value, ..)| value).filter(|value| value != "DEFAULT");
+    let copies = match named("ALGORITHM").as_deref() {
+        Some("COPY") => true,
+        None => old,
+        // It is never made by changing the definition alone.
+        Some("INSTANT") => return Some(Err(Refusal(Error { code: Some("1845".into()), ..Error::new("ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY/INPLACE.".into()) }))),
+        Some(_) => false,
+    };
+    Some(match copies && named("LOCK").as_deref() == Some("NONE") {
+        true => Err(Refusal(Error { code: Some("1846".into()), ..Error::new("LOCK=NONE is not supported. Reason: COPY algorithm requires a lock. Try LOCK=SHARED.".into()) })),
+        false => Ok(()),
+    })
 }
 
 /// What a change asked for came to, once the session was set back: a session that wasn't runs nothing
@@ -4924,6 +5046,20 @@ mod tests {
             assert_eq!(said(&found).join(" / "), says, "{old}: {change}");
         }
         db.exec(&format!("drop database {name}")).await.unwrap();
+    }
+
+    /// A change a deploy asked for is only taken for one that never ran where its table was held to the
+    /// end, or where MySQL refused it.
+    #[test]
+    fn a_change_asked_for_unheld_may_have_run() {
+        use crate::db::Ran;
+        let failed = |code: Option<&str>| Err(Ran::Failed(Error { code: code.map(String::from), ..Error::new("e".into()) }));
+        assert!(matches!(may_have_run(Ok(Told::Ran), true), Ok(Told::Ran)));
+        assert!(matches!(may_have_run(Ok(Told::Waited), true), Ok(Told::Waited)));
+        assert!(matches!(may_have_run(failed(Some("1846")), false), Err(Ran::Failed(_))));
+        for told in [Ok(Told::Ran), failed(None), failed(Some("2013")), failed(Some("1317"))] {
+            assert!(matches!(may_have_run(told, false), Err(Ran::Partly(_))));
+        }
     }
 
     /// A table named in double quotes, as `ANSI_QUOTES` reads them, on the server `REYLO_TEST_MYSQL`

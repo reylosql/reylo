@@ -949,13 +949,20 @@ impl Db {
     }
 
     /// Another connection to a MySQL session's database, as its account; None on a host's session, which
-    /// is the only one it gives.
+    /// is the only one it gives. A router may open it on another server, whose locks say nothing of this
+    /// one's.
     #[cfg(feature = "cli")]
     pub(crate) async fn beside(&mut self) -> Result<Option<Db>, Error> {
         let Db::Mysql(conn) = self else { return Ok(None) };
         let mut other = Db::Mysql(tokio::time::timeout(std::time::Duration::from_secs(10), mysql_async::Conn::new(conn.opts().clone())).await.map_err(|_| Error::new("the server didn't finish opening another connection within 10 seconds".into()))?.map_err(mysql_error)?);
         if let Some(name) = self.rows("select database() as d").await?.first().and_then(|r| r.get("d").map(str::to_string)) {
             other.exec(&format!("use `{}`", name.replace('`', "``"))).await?;
+        }
+        let server = "select @@server_uuid as s";
+        if let (Ok(ours), Ok(theirs)) = (self.rows(server).await, other.rows(server).await) {
+            if ours.first().and_then(Row::first) != theirs.first().and_then(Row::first) {
+                return Err(Error::new("another connection reached a different server".into()));
+            }
         }
         Ok(Some(other))
     }

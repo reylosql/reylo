@@ -635,7 +635,7 @@ Without that line, `reylo migrate deploy --dry-run` exits 1 on Postgres and MySQ
 - For small tables, add one comment per blocked table: table copies, plain indexes, checks or foreign keys without `not valid`, `alter domain`, or locks inside `do` blocks and functions. Name both tables of a foreign key, and name a partitioned table rather than its partitions.
 - A full-table `update`, `insert … select`, or `create table … as` after an earlier lock on that table in the same file (such as `alter table`) holds that lock. Move the backfill to its own migration.
 - Table names may be schema-qualified or bare, quoted or unquoted, and sit in any `--` comment.
-- Real deploys, uncertain locks, and tables created by earlier pending migrations never ask. If a new table takes an existing table's name, blocking it still fails. Adding comments leaves the lock checksum unchanged.
+- Uncertain locks and tables created by earlier pending migrations never ask. A real deploy checks this [only on MySQL](https://reylo.dev/docs/migrate/mysql#locks-table-copies-and-ddl-commits). If a new table takes an existing table's name, blocking it still fails. Adding comments leaves the lock checksum unchanged.
 
 On a large table, writes wait for as long as the copy takes. To avoid copying the table, add a new column and backfill it in batches. Swap the two in a later migration.
 
