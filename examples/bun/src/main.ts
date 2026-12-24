@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { reylo } from "reylo/bun-sqlite";
+import { reylo } from "reylo/adapters/bun-sqlite";
 import createPost from "../queries/create_post.sql";
 import getUser from "../queries/get_user.sql";
 import listPosts from "../queries/list_posts.sql";

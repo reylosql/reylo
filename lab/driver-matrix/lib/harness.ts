@@ -1,8 +1,8 @@
 // The scenario runner every driver job shares. A job describes one driver version against one
 // server: the client shapes it offers (pool, connection, checked-out connection, transaction,
 // savepoint, reserved connection, ...) and a raw row count that reads through the driver
-// itself, never through reylo. A job names the adapter its package goes to (`reylo/pg`), and a shape
-// another one where it needs it (Neon's neon() function, reylo/neon). Each scenario runs a statement
+// itself, never through reylo. A job names the adapter its package goes to (`reylo/adapters/pg`), and a shape
+// another one where it needs it (Neon's neon() function, reylo/adapters/neon). Each scenario runs a statement
 // through that adapter, `reylo(client).run(query, params)`, and asserts the result; a record per
 // scenario is appended to the JSON Lines file named by DM_OUT.
 //
@@ -71,7 +71,7 @@ export type Job = {
   version: string;
   target: string;
   dialect: Dialect;
-  /** The adapter the package goes to, by subpath: `pg` for `reylo/pg`. */
+  /** The adapter the package goes to, by subpath: `pg` for `reylo/adapters/pg`. */
   adapter: string;
   shapes: Shape[];
   /** Rows in the scratch table with this tag, read through the driver without reylo. */

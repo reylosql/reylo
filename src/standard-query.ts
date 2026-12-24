@@ -130,7 +130,7 @@ export declare namespace StandardQueryV1 {
 export function standardQuery<D extends Dialect>(q: Statement<D>): StandardQueryV1.Query<any, D> {
   const of = q.source ? `${q.source}: ` : "", postgres = q.dialect === "postgres", names = columnNames(q);
   const unmapped = (): never => {
-    throw new TypeError(`${of}A Standard Query maps no values on ClickHouse: run the query with reylo/clickhouse.`);
+    throw new TypeError(`${of}A Standard Query maps no values on ClickHouse: run it with reylo/adapters/clickhouse.`);
   };
   const mapped = q.dialect !== "clickhouse";
   const text = (v: unknown, name: string) => (!postgres || typeof v === "string" ? v : (() => {

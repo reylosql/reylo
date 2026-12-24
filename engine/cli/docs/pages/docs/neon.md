@@ -56,7 +56,7 @@ Pass `neon()` from `@neondatabase/serverless`, which sends each query over HTTP:
 
 ```ts
 import { neon } from "@neondatabase/serverless";
-import { reylo } from "reylo/neon";
+import { reylo } from "reylo/adapters/neon";
 import getUser from "./get_user.sql";
 
 const db = reylo(neon(process.env.DATABASE_URL!));
@@ -76,7 +76,7 @@ from users
 where id = :id
 ```
 
-Reylo also takes a `Pool` or `Client` from the same package, which connect over a WebSocket. Pass those to `reylo/pg`.
+Reylo also takes a `Pool` or `Client` from the same package, which connect over a WebSocket. Pass those to `reylo/adapters/pg`.
 
 ## Transactions
 
@@ -86,7 +86,7 @@ A transaction needs a connection, which a `Pool` holds:
 
 ```ts
 import { Pool } from "@neondatabase/serverless";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import createUser from "./create_user.sql";
 
 const db = reylo(new Pool({ connectionString: process.env.DATABASE_URL! }));
@@ -112,7 +112,7 @@ Over HTTP, send several queries as one transaction with [`.batch()`](https://rey
 
 ```ts
 import { neon } from "@neondatabase/serverless";
-import { reylo } from "reylo/neon";
+import { reylo } from "reylo/adapters/neon";
 import createUser from "./create_user.sql";
 
 const db = reylo(neon(process.env.DATABASE_URL!));
@@ -131,7 +131,7 @@ Over TCP, use the pooled connection string. Make a `pg` pool, a postgres.js clie
 
 ```ts
 import pg from "pg";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import getUser from "./get_user.sql";
 
 const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL! }));
@@ -142,7 +142,7 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import postgres from "postgres";
-import { reylo } from "reylo/postgres";
+import { reylo } from "reylo/adapters/postgres";
 import getUser from "./get_user.sql";
 
 const db = reylo(postgres(process.env.DATABASE_URL!));
@@ -153,7 +153,7 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import { Pool } from "drizzle-orm/postgres/client";
-import { reylo } from "reylo/drizzle";
+import { reylo } from "reylo/adapters/drizzle";
 import getUser from "./get_user.sql";
 
 const db = reylo(new Pool({ url: process.env.DATABASE_URL! }));
@@ -259,7 +259,7 @@ Neon's driver connects over HTTP and WebSockets, so it runs where TCP doesn't, s
 
 ```ts
 import { neon } from "@neondatabase/serverless";
-import { reylo } from "reylo/neon";
+import { reylo } from "reylo/adapters/neon";
 import getUser from "./get_user.sql";
 
 export default {

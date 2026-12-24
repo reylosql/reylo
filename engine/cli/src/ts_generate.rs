@@ -38,8 +38,8 @@ git ignores, unless the directory named is one of them. A glob in quotes is
 expanded by Reylo.
 
 The module imports reylo's run time and needs no build step or content mapper.
-Run its queries on the adapter for your driver, such as reylo/pg. Exits with 1
-when any statement fails, writing nothing.";
+Run its queries on the adapter for your driver, such as reylo/adapters/pg.
+Exits with 1 when any statement fails, writing nothing.";
 
 /// The first line of the file the generator writes, checked before overwriting an existing file.
 const MARK: &str = "// Written by `reylo generate:typescript`";

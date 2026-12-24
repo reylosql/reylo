@@ -1,7 +1,7 @@
 import { createServer, type ServerResponse } from "node:http";
 import { json } from "node:stream/consumers";
 import pg from "pg";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 // Each .sql import is a typed query: the types come from the database (tsconfig.json's content
 // mapper), and Rspack turns the file into a module (rspack.config.mjs).
 import getUser from "../queries/get_user.sql";

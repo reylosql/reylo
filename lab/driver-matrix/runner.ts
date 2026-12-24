@@ -63,7 +63,7 @@ for (const [alias, v] of [["mariadb-3", "3.5.4"], ["mariadb-34", "3.4.5"], ["mar
   for (const [port, target] of [["33406", "MySQL 8.4"]]) add({ id: `mariadb@${v}/${target}`, bin: NODE26, file: "drivers/mariadb.ts", args: ["--pkg", alias, "--version", v, "--port", port!, "--target", target!, "--adapter", v!.startsWith("2.") ? "mariadb-hyperdrive" : "mariadb"], meta: { pkg: "mariadb", version: v, target: target!, runtime: n26 } });
 }
 // The current mysql2 and mariadb through the adapters for a server that takes no prepared statement.
-for (const [driver, alias, v] of [["mysql2", "mysql2-3", "3.24.5"], ["mariadb", "mariadb-3", "3.5.4"]] as const) add({ id: `${driver}-hyperdrive@${v}/MySQL 8.4`, bin: NODE26, file: `drivers/${driver}.ts`, args: ["--pkg", alias, "--version", v, "--port", "33406", "--target", "MySQL 8.4", "--adapter", `${driver}-hyperdrive`], meta: { pkg: `${driver} (reylo/${driver}-hyperdrive)`, version: v, target: "MySQL 8.4", runtime: n26 } });
+for (const [driver, alias, v] of [["mysql2", "mysql2-3", "3.24.5"], ["mariadb", "mariadb-3", "3.5.4"]] as const) add({ id: `${driver}-hyperdrive@${v}/MySQL 8.4`, bin: NODE26, file: `drivers/${driver}.ts`, args: ["--pkg", alias, "--version", v, "--port", "33406", "--target", "MySQL 8.4", "--adapter", `${driver}-hyperdrive`], meta: { pkg: `${driver} (reylo/adapters/${driver}-hyperdrive)`, version: v, target: "MySQL 8.4", runtime: n26 } });
 for (const [port, target] of mysqlServers) add({ id: `bun-sql-mysql/${target}`, bin: BUN, file: "drivers/bunsql.ts", args: ["--adapter", "mysql", "--url", `mysql://root:porg@127.0.0.1:${port}/driver_matrix`, "--target", target!], meta: { pkg: "Bun.sql (mysql)", version: "1.4.4", target: target!, runtime: "bun" } });
 for (const [alias, v] of [["planetscale-2", "2.0.0"], ["planetscale-1", "1.20.2"]]) add({ id: `planetscale@${v}`, bin: NODE26, file: "drivers/planetscale.ts", args: ["--pkg", alias, "--version", v], meta: { pkg: "@planetscale/database", version: v, target: "MySQL 8.4 via ps-http-sim", runtime: n26 } });
 
@@ -331,7 +331,7 @@ if (typecheck) {
 
 md.push("## Every row", "");
 md.push("| Package@version | Runtime | Target | Shape | Adapter | Scenario | Result | Error or detail |", "| --- | --- | --- | --- | --- | --- | --- | --- |");
-for (const r of real) md.push(`| ${cell(`${r.pkg}@${r.version}`)} | ${cell(r.runtime)} | ${cell(r.target)} | ${cell(r.shape)} | ${r.adapter ? `reylo/${r.adapter}` : ""} | ${cell(r.scenario)} | ${r.status === "pass" ? "pass" : r.status.toUpperCase()} | ${cell(r.error ?? r.detail ?? "")} |`);
+for (const r of real) md.push(`| ${cell(`${r.pkg}@${r.version}`)} | ${cell(r.runtime)} | ${cell(r.target)} | ${cell(r.shape)} | ${r.adapter ? `reylo/adapters/${r.adapter}` : ""} | ${cell(r.scenario)} | ${r.status === "pass" ? "pass" : r.status.toUpperCase()} | ${cell(r.error ?? r.detail ?? "")} |`);
 md.push("");
 if (!only || merge) writeFileSync(join(root, "RESULTS.md"), md.join("\n"));
 

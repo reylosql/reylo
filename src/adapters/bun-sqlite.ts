@@ -1,4 +1,4 @@
-// reylo/bun-sqlite: bun:sqlite.
+// reylo/adapters/bun-sqlite: bun:sqlite.
 import { adaptSync, under, type SyncKind } from "../adapter.ts";
 import type { Drizzle, SyncTransaction } from "../adapter-types.ts";
 import { syncSqlite as driver } from "../drivers-sqlite.ts";

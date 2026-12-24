@@ -1,6 +1,6 @@
 // ESM: Jest's own linker (--experimental-vm-modules) loads the .sql file.
 import { DatabaseSync } from "node:sqlite";
-import { reylo } from "reylo/node-sqlite";
+import { reylo } from "reylo/adapters/node-sqlite";
 import query from "./query.sql";
 
 test("a .sql file imported by an ESM test runs", () => {

@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { engine } from "../src/engine.ts";
-import { connectionStringValue, dialectOf, findProjectFile, interpolate, MANIFESTS, OWN_CONFIG, ownershipCandidates, packageDir, packageLocator, readEnvFile, resolveProject, sqliteName, sqlitePath, sqliteTarget, sqliteUrl, urlQuery } from "../src/project.ts";
+import { connectionStringValue, dialectOf, findProjectFile, interpolate, MANIFESTS, OWN_CONFIG, ownershipCandidates, packageDir, projectMarkers, readEnvFile, resolveProject, sqliteName, sqlitePath, sqliteTarget, sqliteUrl, urlQuery } from "../src/project.ts";
 import { projectFileReader } from "../src/migrate-host.ts";
 import { Session } from "../src/analyze.ts";
 
@@ -37,19 +37,19 @@ test("ownership watches present manifests until the last one is removed", () => 
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("an ancestor's project file becomes a candidate when its manifest appears", () => {
-  const root = tree({ "app/package.json": "{}" });
-  const app = join(root, "app");
-  const config = join(root, ".reylo.yaml");
-  const manifest = join(root, "go.mod");
-  try {
-    assert.ok(!ownershipCandidates(app, {}).includes(config));
-    assert.ok(ownershipCandidates(app, {}).includes(manifest));
-    writeFileSync(config, "{}\n");
-    assert.ok(!ownershipCandidates(app, {}).includes(config));
-    writeFileSync(manifest, "module example.com/root\n");
-    assert.ok(ownershipCandidates(app, {}).includes(config));
-  } finally { rmSync(root, { recursive: true, force: true }); }
+test("the files that can move a project are candidates up to the nearest configuration, and up to the package", () => {
+  const root = tree({ "app/package.json": "{}", "app/src/source/q/q.sql": "select 1" });
+  const env = { [process.platform === "win32" ? "USERPROFILE" : "HOME"]: dirname(root) };
+  const from = join(root, "app/src/source/q");
+  const holding = (name: string) => ownershipCandidates(from, env).filter((file) => basename(file) === name).map((file) => dirname(file));
+  const up = [from, join(root, "app/src/source"), join(root, "app/src"), join(root, "app"), root];
+  assert.deepEqual(holding(".reylo.yaml"), up);
+  writeFileSync(join(root, "app/.reylo.yaml"), "{}\n");
+  assert.deepEqual(holding(".reylo.yaml"), up.slice(0, 4));
+  // A folder's own project file ends the search for one, and a package created below the app's still changes whose drivers it runs.
+  writeFileSync(join(root, "app/src/source/.reylo.yaml"), "{}\n");
+  assert.deepEqual(holding(".reylo.yaml"), up.slice(0, 2));
+  assert.deepEqual(holding("package.json"), up.slice(0, 4));
 });
 
 test("the type check's URL is DATABASE_URL or direct_url as written, whatever PG variables the environment or the env files set", async () => {
@@ -111,7 +111,7 @@ test("a SQLite file written back as a URL reads as itself, its options kept", ()
 
 test("the project is found as engine/native/src/project-cases.json says, as the binary and the Go module find it", async () => {
   // The binary (engine/native/src/project.rs) and the Go module's search (go/internal/gen/gen_test.go) are held to the same cases.
-  type Case = { case: string; tree: Record<string, string>; from: string; package: string | null; file: string | null; root?: string; source?: string | null; missing?: string; markers?: string[]; error?: string };
+  type Case = { case: string; tree: Record<string, string>; config?: string; from: string; package: string | null; file: string | null; root?: string; source?: string | null; missing?: string; markers?: string[]; error?: string };
   const table: { manifests: string[]; own_config: string[]; cases: Case[] } = JSON.parse(readFileSync(new URL("../engine/native/src/project-cases.json", import.meta.url), "utf8"));
   assert.deepEqual([...MANIFESTS], table.manifests);
   assert.deepEqual(OWN_CONFIG, table.own_config);
@@ -125,7 +125,7 @@ test("the project is found as engine/native/src/project-cases.json says, as the 
     const root = tree(c.tree);
     const from = join(root, c.from);
     // The search stops at the tree, as at a home directory, so nothing above it is read.
-    const env = process.platform === "win32" ? { USERPROFILE: dirname(root) } : { HOME: dirname(root) };
+    const env = { [process.platform === "win32" ? "USERPROFILE" : "HOME"]: dirname(root), ...(c.config !== undefined && { REYLO_CONFIG: join(root, c.config) }) };
     // Outside any package, the package directory is the directory itself.
     assert.equal(packageDir(from, env), c.package === null ? from : join(root, c.package), c.case);
     assert.equal(findProjectFile(from, env), c.file === null ? undefined : join(root, c.file), c.case);
@@ -134,7 +134,7 @@ test("the project is found as engine/native/src/project-cases.json says, as the 
     if (c.error !== undefined) continue;
     assert.equal(project.root, join(root, c.root!), c.case);
     assert.equal(project.package, c.package === null ? project.root : join(root, c.package), c.case);
-    assert.deepEqual(project.markers, c.markers!.map((path) => join(root, path)), c.case);
+    assert.deepEqual(projectMarkers(from, env), c.markers!.map((path) => join(root, path)), c.case);
     assert.equal(project.url === undefined ? null : project.urlSource, c.source, c.case);
     if (c.missing !== undefined) assert.equal(project.missingUrl, c.missing, c.case);
   }
@@ -164,15 +164,6 @@ test("unrelated environment files do not change project ownership", async () => 
   writeFileSync(join(nested, ".reylo.yaml"), "{}\n");
   const own = resolveProject(e, from, env);
   assert.deepEqual([own.root, own.file, own.cache, join(own.root, "reylo/migrations"), own.url], [nested, join(nested, ".reylo.yaml"), join(nested, "reylo/.cache"), join(nested, "reylo/migrations"), "postgres://h/nested"]);
-});
-
-test("a shared manifest lookup agrees with independent lookups", () => {
-  const root = tree({ "package.json": "{}", "a/b/q.sql": "select 1", "a/c/q.sql": "select 1", "other/go.mod": "module example.com/other", "other/q.sql": "select 1" });
-  const env = process.platform === "win32" ? { USERPROFILE: dirname(root) } : { HOME: dirname(root) };
-  const locate = packageLocator(env);
-  for (const from of [join(root, "a/b"), join(root, "a/c"), join(root, "other"), join(root, "missing"), dirname(root)]) {
-    assert.equal(locate(from), packageDir(from, env), from);
-  }
 });
 
 test("an env file reads as dotenv reads it, and as the binary reads it", () => {
@@ -255,7 +246,7 @@ test("the project file sits beside package.json, and its direct_url, env files a
   assert.deepEqual([inherited.file, inherited.root, inherited.url, inherited.urlSource], [join(nested, ".reylo.yaml"), nested, "file:./a.db", '"direct_url" in ../../.reylo.yaml']);
   // Its app's SQLite drivers are still its own package's.
   assert.equal(inherited.package, web);
-  for (const name of [".reylo.yaml", ".reylo.yml", "reylo/migrations"]) assert.ok(inherited.watched.includes(join(web, name)), name);
+  for (const name of [".reylo.yaml", ".reylo.yml", "reylo/migrations"]) assert.ok(projectMarkers(web, {}).includes(join(web, name)), name);
   writeFileSync(join(web, ".env.local"), "DATABASE_URL=file:./web.db\n");
   assert.equal(findProjectFile(web, {}), join(nested, ".reylo.yaml"));
   assert.deepEqual([resolveProject(e, web, {}).root, resolveProject(e, web, {}).urlSource], [nested, '"direct_url" in ../../.reylo.yaml']);

@@ -1,5 +1,5 @@
 import { createClient } from "@clickhouse/client";
-import { reylo } from "reylo/clickhouse";
+import { reylo } from "reylo/adapters/clickhouse";
 import query from "./query.sql";
 import count from "./count.sql";
 import insert from "./insert.sql";

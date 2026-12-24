@@ -1,4 +1,4 @@
-// reylo/d1: Cloudflare D1.
+// reylo/adapters/d1: Cloudflare D1.
 import { adapt, batched, under, type Kind } from "../adapter.ts";
 import type { Batches, Drizzle, Runner } from "../adapter-types.ts";
 import { d1 as driver, d1Batch } from "../drivers-sqlite.ts";

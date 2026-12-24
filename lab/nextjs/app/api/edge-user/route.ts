@@ -1,7 +1,7 @@
 // The query module on the edge runtime. postgres.js needs TCP sockets, which the edge runtime does
 // not have, so the client here is a stub of node-postgres's Pool that answers with a fixed row, each
 // value the text Postgres writes for it.
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import getUser from "../../../get_user.sql";
 import { json } from "../../../json";
 

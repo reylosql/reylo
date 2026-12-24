@@ -336,14 +336,12 @@ test("incremental tsc follows a new project boundary without changing SQL or Typ
   const clean = () => tsc(root, "--incremental", "false");
   assert.deepEqual(incremental(), []);
   assert.deepEqual(incremental(), []);
-  writeFileSync(join(root, "svc/package.json"), "{}\n");
   writeFileSync(join(root, "svc/.reylo.yaml"), "{}\n");
   const changed = incremental();
   assert.equal(changed.length, 1, changed.join("\n"));
   assert.match(changed[0]!, /Type 'Id<string, "main\.users\.id">' is not assignable to type 'number'/);
   assert.deepEqual(clean(), changed);
   rmSync(join(root, "svc/.reylo.yaml"));
-  rmSync(join(root, "svc/package.json"));
   assert.deepEqual(incremental(), []);
   assert.deepEqual(clean(), []);
 });
@@ -372,11 +370,9 @@ test("a cold tsc watch follows a new project boundary and its removal", async ()
   };
   try {
     await until(/Found 0 errors/);
-    writeFileSync(join(root, "svc/package.json"), "{}\n");
     writeFileSync(join(root, "svc/.reylo.yaml"), "{}\n");
     await until(/Type 'Id<string, "main\.users\.id">' is not assignable to type 'number'/);
     rmSync(join(root, "svc/.reylo.yaml"));
-    rmSync(join(root, "svc/package.json"));
     await until(/Found 0 errors/);
     writeFileSync(join(root, "svc/package.json"), "{}\n");
     await until(/Found 0 errors/);
@@ -457,7 +453,7 @@ for (const mode of ["cold config", "cold missing cache", "warm selector"] as con
   }
 });
 
-test("the mapper watches ownership candidates in a shared directory and refuses a misplaced project file", async () => {
+test("the mapper watches ownership candidates in a shared directory, and follows a folder's own project file", async () => {
   const root = tree();
   rmSync(join(root, "svc/go.mod"));
   rmSync(join(root, "svc/.reylo.yaml"));
@@ -469,12 +465,13 @@ test("the mapper watches ownership candidates in a shared directory and refuses 
   const shared = await open("shared");
   assert.ok(shared.watchedFiles.some((file) => file.endsWith(".signal")));
   await mapper.closeProject!({ projectHandle: "shared" });
-  writeFileSync(join(root, "svc/q/.reylo.yaml"), "{}\n");
-  const misplaced = await open("misplaced");
-  assert.notEqual(misplaced.configIdentity, shared.configIdentity);
-  const transformed = await mapper.transform!({ projectHandle: "misplaced", fileName: join(root, "svc/q/get_user.sql"), content: "select id from users" }) as Reported;
-  assert.ok(reportedDiagnostics(transformed).some((diagnostic) => diagnostic.messageText.includes("is not read")));
-  await mapper.closeProject!({ projectHandle: "misplaced" });
+  writeFileSync(join(root, "svc/q/.reylo.yaml"), "direct_url: file:../svc.db\n");
+  const own = await open("own");
+  assert.notEqual(own.configIdentity, shared.configIdentity);
+  assert.ok(own.watchedFiles.includes(join(root, "svc/q/.reylo.yaml")));
+  const transformed = await mapper.transform!({ projectHandle: "own", fileName: join(root, "svc/q/get_user.sql"), content: "select id from users" }) as { text: string };
+  assert.match(transformed.text, /id: Id<string, "main\.users\.id">/);
+  await mapper.closeProject!({ projectHandle: "own" });
   rmSync(join(root, "svc/q"), { recursive: true });
   const deleted = await open("deleted");
   assert.ok(!deleted.watchedFiles.includes(join(root, "svc/q/.reylo.yaml")));
@@ -622,13 +619,69 @@ test("an unwritable cache ignore file prevents reuse of its record identity", as
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("tsc types a .sql file another package holds with that package's project, and refuses a project file below its manifest there", () => {
+test("tsc types a .sql file another package holds with that package's project, and one in a folder with a project file with the folder's", () => {
   const root = tree();
   assert.deepEqual(tsc(root), []);
-  writeFileSync(join(root, "svc/q/.reylo.yaml"), "direct_url: file:./elsewhere.db\n");
-  const refused = tsc(root);
-  assert.equal(refused.length, 1, refused.join("\n"));
-  assert.match(refused[0]!, /^svc\/q\/get_user\.sql\(1,1\): error reylo\d+: q\/\.reylo\.yaml is not read: Reylo reads the project file beside go\.mod; move it there, or name it in REYLO_CONFIG\.$/);
+  writeFileSync(join(root, "svc/q/.reylo.yaml"), "direct_url: file:../other.db\n");
+  const typed = tsc(root);
+  assert.equal(typed.length, 1, typed.join("\n"));
+  assert.match(typed[0]!, /Type 'Id<number, "main\.users\.id">' is not assignable to type 'string'/);
+});
+
+test("one app reads two databases, each folder's .reylo.yaml naming its own, in tsc, a bundle and the preload", async () => {
+  const root = realpathSync(mkdtempSync(join(projectsTemp, "folders-")));
+  const main = (id: string) => `import { DatabaseSync } from "node:sqlite";
+import { reylo } from "reylo/adapters/node-sqlite";
+import source, { type Row as Source } from "./src/source/orders.sql";
+import target, { type Row as Target } from "./src/target/orders.sql";
+const db = (name: string) => reylo(new DatabaseSync(new URL(name, ${JSON.stringify(pathToFileURL(root + "/").href)})));
+const from: Source[] = db("source.db").run(source);
+const to: Target[] = db("target.db").run(target);
+const ids: [string, ${id}] = [from[0]!.id, to[0]!.id];
+console.log(JSON.stringify(ids));
+`;
+  const files: Record<string, string> = {
+    "package.json": `{ "type": "module" }`,
+    ".env": "SOURCE_DB=source.db\nTARGET_DB=target.db\n",
+    "main.ts": main("number"),
+    "tsconfig.json": JSON.stringify({ compilerOptions: { target: "esnext", module: "nodenext", lib: ["esnext"], types: ["node"], typeRoots: [join(ROOT, "node_modules/@types")], strict: true, noEmit: true, skipLibCheck: true, allowImportingTsExtensions: true }, contentMappers: [{ package: "reylo" }], include: ["main.ts"] }),
+  };
+  for (const name of ["source", "target"]) {
+    files[`src/${name}/.reylo.yaml`] = `direct_url: file:../../\${${name.toUpperCase()}_DB}\nenv: [../../.env]\n`;
+    files[`src/${name}/orders.sql`] = "select id from orders\n";
+  }
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(join(root, name, ".."), { recursive: true });
+    writeFileSync(join(root, name), text);
+  }
+  mkdirSync(join(root, "node_modules"));
+  symlinkSync(ROOT, join(root, "node_modules", "reylo"));
+  for (const [name, type, id] of [["source", "text not null", "'a1'"], ["target", "integer not null", "7"]]) {
+    const db = new DatabaseSync(join(root, `${name}.db`));
+    db.exec(`create table orders (id ${type}); insert into orders values (${id})`);
+    db.close();
+  }
+  assert.deepEqual(tsc(root), []);
+  writeFileSync(join(root, "main.ts"), main("string"));
+  assert.match(tsc(root).join("\n"), /^main\.ts\(8,\d+\): error TS2322: Type 'number' is not assignable to type 'string'\.$/);
+  writeFileSync(join(root, "main.ts"), main("number"));
+  // A table only the other database has is refused with where this one was named.
+  writeFileSync(join(root, "src/source/orders.sql"), "select id from invoices\n");
+  assert.match(tsc(root)[0]!, /^src\/source\/orders\.sql\(1,1\): error reylo6: no such table: invoices \(database from "direct_url" in src\/source\/\.reylo\.yaml, SOURCE_DB in \.env\)$/);
+  writeFileSync(join(root, "src/source/orders.sql"), "select id from orders\n");
+  // Each folder keeps its own cache, as a package with a project file does.
+  assert.deepEqual(["", "src/source", "src/target"].map((dir) => existsSync(join(root, dir, "reylo/.cache/queries"))), [false, true, true]);
+  const outfile = join(root, "out.mjs");
+  await build({ absWorkingDir: root, entryPoints: ["main.ts"], bundle: true, format: "esm", platform: "node", outfile, plugins: [reylo()], logLevel: "silent" });
+  const env = { PATH: process.env.PATH, ...(process.env.REYLO_ENGINE_PATH ? { REYLO_ENGINE_PATH: process.env.REYLO_ENGINE_PATH } : {}) };
+  for (const args of [[outfile], ["--import", pathToFileURL(join(ROOT, "src/register.ts")).href, "main.ts"]]) {
+    const ran = spawnSync(process.execPath, args, { cwd: root, encoding: "utf8", env });
+    assert.deepEqual([ran.stdout, ran.status], [`["a1",7]\n`, 0], ran.stderr);
+  }
+  // Every directory of one folder shares its session, and so its connection.
+  const session = (dir: string) => Session.for(join(root, dir), env);
+  assert.equal(await session("src/source"), await session("src/source/reports/daily"));
+  assert.notEqual(await session("src/source"), await session("src/target"));
 });
 
 test("a file found to belong to another project is recorded, and the tsconfig opened again watches that project's files", async () => {
@@ -745,7 +798,6 @@ test("the language server watches a new project boundary in a previously shared 
     changed(record!);
     assert.deepEqual(await diagnostics(() => true), []);
     const before = new Map(files().filter((name) => name.endsWith(".signal")).map((name) => [name, readFileSync(name, "utf8")]));
-    writeFileSync(join(root, "svc/package.json"), "{}\n");
     writeFileSync(join(root, "svc/.reylo.yaml"), "{}\n");
     let signals: string[] = [];
     for (let i = 0; !signals.length; i++) {

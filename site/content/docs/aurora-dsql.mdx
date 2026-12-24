@@ -55,7 +55,7 @@ Pass a `pg` pool whose password is a function. Each new connection then signs a 
 ```ts tab="main.ts"
 import { DsqlSigner } from "@aws-sdk/dsql-signer";
 import pg from "pg";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import getUser from "./get_user.sql";
 
 const hostname = "abc123.dsql.us-east-1.on.aws";

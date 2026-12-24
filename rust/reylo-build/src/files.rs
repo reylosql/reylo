@@ -41,12 +41,12 @@ impl Default for Homes {
 }
 
 impl Homes {
-    /// The project the directory `dir` belongs to, by its project file, else its package's directory,
+    /// The project the directory `dir` belongs to, by its project file, else its directory,
     /// as the engine finds it.
     fn project(&self, dir: &Path) -> Option<PathBuf> {
-        use reylo_engine::project::{find, project_package};
+        use reylo_engine::project::{find, project_dir};
         // REYLO_CONFIG is already absolute here (`Homes::default`), so the working directory `find` takes is moot.
-        find(dir, dir, &self.env).or_else(|| project_package(dir, &self.env))
+        find(dir, dir, &self.env).or_else(|| project_dir(dir, &self.env))
     }
 
     /// The Reylo directory of the project the directory `from` belongs to ([`Homes::of`]).

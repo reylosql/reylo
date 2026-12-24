@@ -610,11 +610,11 @@ fn has_dynamic_mysql_rows_insert(dialect: Dialect, analysis: &Analysis) -> bool 
 /// Discovers `.sql` files to analyze: explicitly passed paths/globs when non-empty, else every
 /// `.sql` file a search of `project.root` finds, which leaves out the project's Reylo directory.
 /// The project file, else the root, of the project the `.sql` files in `dir` belong to, where that is
-/// not `project`: one with a project file of its own, or a package that is its own project through
-/// an env file or migrations alone.
+/// not `project`: a directory with a project file of its own, or a package that is its own project
+/// through migrations alone.
 fn other_project(project: &Project, dir: &Path, cwd: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
     let file = project::find(dir, cwd, env);
-    if file.is_none() && project::project_package(dir, env).is_none() {
+    if file.is_none() && project::project_dir(dir, env).is_none() {
         return None;
     }
     let root = crate::ts_packages::normalize_path(&cwd.join(project::project_root(dir, cwd, env)));

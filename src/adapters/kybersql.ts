@@ -1,4 +1,4 @@
-// reylo/kybersql: kybersql, whose clients have postgres.js's API and watch queries.
+// reylo/adapters/kybersql: kybersql, whose clients have postgres.js's API and watch queries.
 import { adapt } from "../adapter.ts";
 import type { AsyncTransaction } from "../adapter-types.ts";
 import { postgresJsKind } from "../postgres-js-kind.ts";

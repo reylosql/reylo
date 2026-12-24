@@ -38,7 +38,7 @@ test("Next.js builds a standalone app and embeds its migrations with Turbopack",
   write("app/route.js", `
     import { DatabaseSync } from "node:sqlite";
     import { migrate } from "reylo";
-    import { reylo } from "reylo/node-sqlite";
+    import { reylo } from "reylo/adapters/node-sqlite";
     import query from "../q.sql";
     export const dynamic = "force-static";
     export async function GET() {
@@ -70,7 +70,7 @@ test("Next.js dev with Turbopack serves a .sql route, and a new migration or an 
   write("app/route.js", `
     import { DatabaseSync } from "node:sqlite";
     import { migrate } from "reylo";
-    import { reylo } from "reylo/node-sqlite";
+    import { reylo } from "reylo/adapters/node-sqlite";
     import query from "../q.sql";
     export const dynamic = "force-dynamic";
     export async function GET() {

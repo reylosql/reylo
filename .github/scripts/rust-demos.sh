@@ -29,8 +29,9 @@ mysql_client -e 'drop database if exists rust_demo; create database rust_demo'
 mysql_client rust_demo < rust/demo-mysql/schema.sql
 mysql_client -e 'drop database if exists rust_jiff; create database rust_jiff'
 mysql_client rust_jiff < rust/demo-jiff/schema-mysql.sql
-rm -f rust/demo-sqlite/demo.db
+rm -f rust/demo-sqlite/demo.db rust/demo-sqlite/archive.db
 python3 -c 'import sqlite3, sys; sqlite3.connect(sys.argv[1]).executescript(open(sys.argv[2]).read())' rust/demo-sqlite/demo.db rust/demo-sqlite/schema.sql
+python3 -c 'import sqlite3, sys; sqlite3.connect(sys.argv[1]).executescript("create table users (id text primary key not null, name text not null); insert into users values (\x27u-1\x27, \x27ada\x27);")' rust/demo-sqlite/archive.db
 
 echo '::group::demo-reylo, on Postgres'
 DATABASE_URL="$server/rust_demo" cargo run -q -p demo-reylo --features live
@@ -87,7 +88,9 @@ env -u DATABASE_URL REYLO_OFFLINE=1 cargo build -q -p demo-jiff --features live,
 DATABASE_URL="$mysql/rust_jiff" cargo run -q -p demo-jiff --features live-mysql --bin demo-jiff-mysql
 echo '::endgroup::'
 echo '::group::demo-sqlite, on SQLite'
-DATABASE_URL=sqlite:demo.db cargo run -q -p demo-sqlite --features live
+DATABASE_URL=sqlite:demo.db cargo run -q -p demo-sqlite --features live --bin demo-sqlite
+# Two databases in one crate: a folder's own .reylo.yaml names the one its statements are typed from.
+DATABASE_URL=sqlite:demo.db cargo run -q -p demo-sqlite --features live-folders --bin demo-sqlite-folders
 REYLO_OFFLINE=true DATABASE_URL="$server/rust_demo_empty" cargo build -q -p demo-sqlite --features live
 bash rust/demo-sqlite/refresh.sh
 echo '::endgroup::'

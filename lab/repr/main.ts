@@ -1,4 +1,4 @@
-import { reylo, type Client } from "reylo/pg";
+import { reylo, type Client } from "reylo/adapters/pg";
 import query from "./query.sql";
 import type { Row, Params } from "./query.sql";
 

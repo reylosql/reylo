@@ -1,4 +1,4 @@
-// PGlite, in-process, through reylo/pglite: the database, db.transaction(tx => ...) (a savepoint by
+// PGlite, in-process, through reylo/adapters/pglite: the database, db.transaction(tx => ...) (a savepoint by
 // hand inside it, since its API has none), and the database inside BEGIN/COMMIT by hand.
 import { args, callbackTx, manualTx, notRun, rawSavepoint, requireFrom, runJob, seedSql } from "../lib/harness.ts";
 

@@ -2,8 +2,8 @@
 //   --lib bs3-13 (any better-sqlite3 alias; --from native-old for the source-built lines)
 //   --lib node:sqlite   DatabaseSync, BEGIN/COMMIT by hand, and db.createTagStore()
 //   --lib bun:sqlite    under Bun
-// On these clients every method of the adapter (reylo/better-sqlite3, reylo/node-sqlite,
-// reylo/bun-sqlite) returns the value itself and throws synchronously, so it works inside
+// On these clients every method of the adapter (reylo/adapters/better-sqlite3, reylo/adapters/node-sqlite,
+// reylo/adapters/bun-sqlite) returns the value itself and throws synchronously, so it works inside
 // better-sqlite3's and bun:sqlite's own db.transaction(fn), whose function must not await.
 import { createRequire } from "node:module";
 import { args, here, manualTx, notRun, requireFrom, runJob, type Shape } from "../lib/harness.ts";

@@ -32,7 +32,7 @@ Pass a connection from `connect()`, a `Client`, or the transaction that `.transa
 
 ```ts
 import { connect } from "@planetscale/database";
-import { reylo } from "reylo/planetscale";
+import { reylo } from "reylo/adapters/planetscale";
 import getUser from "./get_user.sql";
 
 const db = reylo(connect({ url: process.env.DATABASE_URL! }));
@@ -67,7 +67,7 @@ Pass a pool, or a connection taken from one:
 
 ```ts
 import mysql from "mysql2/promise";
-import { reylo } from "reylo/mysql2";
+import { reylo } from "reylo/adapters/mysql2";
 import getUser from "./get_user.sql";
 
 const db = reylo(mysql.createPool(process.env.DATABASE_URL!));
@@ -133,7 +133,7 @@ Pass a Drizzle connection made over a `Client` from `@planetscale/database`:
 ```ts
 import { Client } from "@planetscale/database";
 import { drizzle } from "drizzle-orm/planetscale-serverless";
-import { reylo } from "reylo/planetscale";
+import { reylo } from "reylo/adapters/planetscale";
 import getUser from "./get_user.sql";
 
 const db = reylo(drizzle(new Client({ url: process.env.DATABASE_URL! })));

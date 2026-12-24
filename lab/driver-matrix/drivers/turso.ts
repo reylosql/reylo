@@ -29,7 +29,7 @@ await runJob(meta, async () => {
     return { ...meta, dialect: "sqlite", adapter: "better-sqlite3", count: async (tag) => Number(counter.get(tag).n), shapes, close: async () => db.close() };
   }
   const db = await turso.connect(a.file!);
-  // 0.6 has no batch() of its own, where reylo/turso's must refuse rather than fail inside.
+  // 0.6 has no batch() of its own, where reylo/adapters/turso's must refuse rather than fail inside.
   const batch = typeof db.batch === "function" || ("refused" as const);
   const shapes: Shape[] = [
     { name: "Database (connect())", kind: "async", batch, scope: (fn) => fn(db) },

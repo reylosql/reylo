@@ -1,5 +1,5 @@
 // porsager/postgres against the shared local Postgres: sql, sql.begin, tx.savepoint, sql.reserve, through
-// reylo/postgres; and db.stream() on a client of one connection.
+// reylo/adapters/postgres; and db.stream() on a client of one connection.
 import { args, notRun, oneConnection, requireFrom, runJob } from "../lib/harness.ts";
 import { taggedShapes } from "../lib/tagged.ts";
 

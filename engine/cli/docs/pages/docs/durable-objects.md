@@ -60,7 +60,7 @@ reylo migrate dev
 About that file:
 
 - Set it in `.reylo.yaml`, not in `.env`: Wrangler loads `.env` into the Worker as secrets.
-- The type check reads one database per package, the one its `.reylo.yaml` names. An object whose tables match D1's can run D1's migrations. An object with tables of its own goes in a package of its own. Its `.reylo.yaml` names a SQLite file made from that object's schema.
+- An object whose tables match D1's can run D1's migrations. An object with tables of its own goes in a folder [with its own `.reylo.yaml`](https://reylo.dev/docs/configuration#multiple-databases), which names a SQLite file made from that object's schema.
 
 ## Queries
 
@@ -70,7 +70,7 @@ Pass the object's `ctx.storage`. Calls are synchronous, so there is no promise t
 
 ```ts
 import { DurableObject } from "cloudflare:workers";
-import { reylo } from "reylo/durable-objects";
+import { reylo } from "reylo/adapters/durable-objects";
 import createUser from "./create_user.sql";
 import getUser from "./get_user.sql";
 
@@ -148,6 +148,18 @@ How the migrations reach the object:
 - Where `reylo migrate deploy` would refuse your files, `migrate` throws the same refusal and runs nothing. A migration the lock doesn't list yet is one such case.
 - Each object runs the ones it hasn't run when it starts, each in a transaction. It records them in `__reylo_migrations`, so a deploy reaches every object the next time it runs.
 - An object that ran an edited migration or split from the bundle's history throws and runs nothing. On a rollback, where newer migrations ran after the bundle's, `migrate` warns and runs nothing instead of throwing. Queries on the older code that read what those migrations changed fail when they run.
+
+A bundle holds one project's migrations. For an object in a folder [of its own](https://reylo.dev/docs/durable-objects#local-database), name that folder:
+
+`vite.config.ts`:
+
+```ts
+export default defineConfig({
+  plugins: [reylo({ project: "src/board" }), cloudflare()],
+});
+```
+
+Two objects with different migrations need a Worker each.
 
 Durable Objects keep foreign keys enabled during migrations. When `reylo migrate new` rebuilds a table, it rebuilds the tables that reference it too. A hand-written table rebuild that drops a referenced table fails and rolls back, or cascades deletes and nulls under `on delete cascade` / `on delete set null`.
 

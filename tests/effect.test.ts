@@ -146,7 +146,7 @@ test("a query for another database is a defect, naming the clients its database 
 
 test("an adapter refuses an Effect SQL client, whose unsafe() hands back an Effect rather than rows", async () => {
   const sql = await Effect.runPromise(SqlClient.SqlClient.pipe(Effect.provide(sqliteLayer())));
-  for (const database of ["postgres", "mysql", "sqlite"] as const) assert.throws(() => reyloFor(sql, database), /pass the driver's own client\./);
+  for (const database of ["postgres", "mysql", "sqlite"] as const) assert.throws(() => reyloFor(sql, database), /pass the driver's client\./);
 });
 
 

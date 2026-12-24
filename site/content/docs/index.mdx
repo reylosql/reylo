@@ -211,7 +211,7 @@ You can use it like this:
 ```ts twoslash file="main.ts" tab="TypeScript" tab-group="language" dialect="postgres"
 // @noErrors
 import postgres from "postgres";
-import { reylo } from "reylo/postgres";
+import { reylo } from "reylo/adapters/postgres";
 import getAuthor from "./get_author.sql";
 
 const db = reylo(postgres(process.env.DATABASE_URL!));

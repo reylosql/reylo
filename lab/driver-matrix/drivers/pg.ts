@@ -1,5 +1,5 @@
 // node-postgres (pg) against the shared local Postgres: Pool, a connected Client, a checked-out
-// PoolClient, and a PoolClient inside BEGIN/COMMIT, through reylo/pg; and db.stream() on a Pool of one.
+// PoolClient, and a PoolClient inside BEGIN/COMMIT, through reylo/adapters/pg; and db.stream() on a Pool of one.
 import { args, lazy, manualTx, notRun, oneConnection, requireFrom, runJob } from "../lib/harness.ts";
 
 const a = args();

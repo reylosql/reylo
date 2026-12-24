@@ -2,8 +2,8 @@
 // builds it into a module that runs it on the D1 binding, or on a Durable Object's own database.
 import { DurableObject } from "cloudflare:workers";
 import { migrate } from "reylo";
-import { reylo as d1 } from "reylo/d1";
-import { reylo as durable } from "reylo/durable-objects";
+import { reylo as d1 } from "reylo/adapters/d1";
+import { reylo as durable } from "reylo/adapters/durable-objects";
 import createPost from "../queries/create_post.sql";
 import getUser from "../queries/get_user.sql";
 import listPosts from "../queries/list_posts.sql";

@@ -1929,8 +1929,8 @@ mod tests {
         resolve(&mut server, "/app/b", "/app/b");
         assert!(server.pending.is_empty());
 
-        // A misplaced project file can leave a nested package inheriting the
-        // parent while its enclosing directory has no usable project.
+        // A nested directory looked up before its enclosing one moved can still
+        // name the parent.
         resolve(&mut server, "/app/a/sub", "/app");
         resolve(&mut server, "/app/a", "/app/a");
         resolve(&mut server, "/app/b", "/app/b");

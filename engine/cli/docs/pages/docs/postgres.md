@@ -1141,7 +1141,7 @@ Pass a `Pool`, a connected `Client`, or a client taken from the pool:
 
 ```ts
 import pg from "pg";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import getUser from "./pg_get_user.sql";
 
 const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL! }));
@@ -1163,7 +1163,7 @@ Pass the client `postgres()` returns, or a transaction, savepoint or reserved co
 
 ```ts
 import postgres from "postgres";
-import { reylo } from "reylo/postgres";
+import { reylo } from "reylo/adapters/postgres";
 import getUser from "./pg_get_user.sql";
 
 const sql = postgres(process.env.DATABASE_URL!, {
@@ -1190,7 +1190,7 @@ Pass the `db` that `pgp()` returns, or the context a task or transaction hands i
 
 ```ts
 import pgPromise from "pg-promise";
-import { reylo } from "reylo/pg-promise";
+import { reylo } from "reylo/adapters/pg-promise";
 import getUser from "./pg_get_user.sql";
 
 const pgp = pgPromise();
@@ -1208,7 +1208,7 @@ Pass the pool, or the connection or transaction a callback is handed:
 
 ```ts
 import { createPool } from "slonik";
-import { reylo } from "reylo/slonik";
+import { reylo } from "reylo/adapters/slonik";
 import getUser from "./pg_get_user.sql";
 
 const db = reylo(await createPool(process.env.DATABASE_URL!));
@@ -1227,7 +1227,7 @@ Pass the client, or a transaction, savepoint or reserved connection taken from i
 
 ```ts
 import { SQL } from "bun";
-import { reylo } from "reylo/bun-sql";
+import { reylo } from "reylo/adapters/bun-sql";
 import getUser from "./pg_get_user.sql";
 
 const sql = new SQL(process.env.DATABASE_URL!, {
@@ -1250,7 +1250,7 @@ Pass the [`PGlite`](https://www.npmjs.com/package/@electric-sql/pglite) instance
 
 ```ts
 import { PGlite } from "@electric-sql/pglite";
-import { reylo } from "reylo/pglite";
+import { reylo } from "reylo/adapters/pglite";
 import getUser from "./pg_get_user.sql";
 
 const db = reylo(new PGlite("./pgdata"));
@@ -1259,13 +1259,13 @@ const user = await db.run(getUser, { id: 1 });
 
 ### Neon
 
-Pass the `neon()` function to `reylo/neon`, which sends each query over HTTP. A `Pool` or `Client` holds a WebSocket, and goes to `reylo/pg`:
+Pass the `neon()` function to `reylo/adapters/neon`, which sends each query over HTTP. A `Pool` or `Client` holds a WebSocket, and goes to `reylo/adapters/pg`:
 
 **HTTP**:
 
 ```ts
 import { neon } from "@neondatabase/serverless";
-import { reylo } from "reylo/neon";
+import { reylo } from "reylo/adapters/neon";
 import getUser from "./pg_get_user.sql";
 
 const db = reylo(neon(process.env.DATABASE_URL!));
@@ -1276,7 +1276,7 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import { Pool } from "@neondatabase/serverless";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import getUser from "./pg_get_user.sql";
 
 const db = reylo(new Pool({ connectionString: process.env.DATABASE_URL! }));
@@ -1289,13 +1289,13 @@ An abort with `{ signal }` ends the HTTP request and rejects with `signal.reason
 
 ### `@vercel/postgres`
 
-Pass its `sql` client to `reylo/pg`:
+Pass its `sql` client to `reylo/adapters/pg`:
 
 `main.ts`:
 
 ```ts
 import { sql } from "@vercel/postgres";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import getUser from "./pg_get_user.sql";
 
 const db = reylo(sql);
@@ -1312,7 +1312,7 @@ Pass its `Pool`, a `Connection`, or a transaction or savepoint taken from one:
 
 ```ts
 import { Pool } from "drizzle-orm/postgres/client";
-import { reylo } from "reylo/drizzle";
+import { reylo } from "reylo/adapters/drizzle";
 import getUser from "./pg_get_user.sql";
 
 const db = reylo(new Pool({ url: process.env.DATABASE_URL! }));
@@ -1331,7 +1331,7 @@ Pass a Drizzle connection to the `reylo()` of the driver under it. To join a tra
 
 ```ts
 import { drizzle } from "drizzle-orm/node-postgres";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import getUser from "./pg_get_user.sql";
 
 const db = drizzle(process.env.DATABASE_URL!);
@@ -1342,16 +1342,18 @@ await db.transaction(async (tx) => {
 });
 ```
 
-The entry point for each of Drizzle's drivers:
+Each of Drizzle's drivers goes to an adapter under `reylo/adapters/`:
 
-| Drizzle over | Import `reylo` from |
+| Drizzle over | Adapter |
 | --- | --- |
-| `node-postgres`, `neon-serverless`, `vercel-postgres` | `reylo/pg` |
-| `postgres-js` | `reylo/postgres` |
-| `neon-http` | `reylo/neon` |
-| `pglite` | `reylo/pglite` |
-| `bun-sql` | `reylo/bun-sql` |
-| [Drizzle Postgres](https://reylo.dev/docs/postgres#drizzle-postgres) | `reylo/drizzle` |
+| `node-postgres` | `pg` |
+| `neon-serverless` | `pg` |
+| `vercel-postgres` | `pg` |
+| `postgres-js` | `postgres` |
+| `neon-http` | `neon` |
+| `pglite` | `pglite` |
+| `bun-sql` | `bun-sql` |
+| [Drizzle Postgres](https://reylo.dev/docs/postgres#drizzle-postgres) | `drizzle` |
 
 Cancellation with `{ signal }` follows the underlying driver.
 
@@ -1363,7 +1365,7 @@ Pass a Knex instance over `pg`, or a transaction or savepoint taken from it. Eac
 
 ```ts
 import knex from "knex";
-import { reylo } from "reylo/knex";
+import { reylo } from "reylo/adapters/knex";
 import getUser from "./pg_get_user.sql";
 
 const db = reylo(knex({ client: "pg", connection: process.env.DATABASE_URL! }));

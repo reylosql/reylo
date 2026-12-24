@@ -21,7 +21,7 @@ for (const [label, p] of [
   ["mariadb Pool on a sqlite query", () => onMariadb(pool).run(sqQ as never, { id: 1 } as never)],
   ["postgres.js sql on a mysql query", () => onPostgres(sql).run(myQ as never, { id: 1 } as never)],
   ["postgres.js sql on a sqlite query", () => onPostgres(sql).run(sqQ as never, { id: 1 } as never)],
-  ["postgres.js sql passed to reylo/pg", async () => onPg(sql as never).run(pgQ, { id: 1 })],
+  ["postgres.js sql passed to reylo/adapters/pg", async () => onPg(sql as never).run(pgQ, { id: 1 })],
   ["mariadb Pool on a mysql query, which runs", () => onMariadb(pool).run(myQ, { id: 1 })],
 ] as const) {
   try {

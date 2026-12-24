@@ -868,7 +868,7 @@ Pass the connection `new Database()` opens:
 
 ```ts
 import Database from "better-sqlite3";
-import { reylo } from "reylo/better-sqlite3";
+import { reylo } from "reylo/adapters/better-sqlite3";
 import getUser from "./lite_get_user.sql";
 
 const db = reylo(new Database("app.db"));
@@ -885,7 +885,7 @@ Pass a `DatabaseSync`:
 
 ```ts
 import { DatabaseSync } from "node:sqlite";
-import { reylo } from "reylo/node-sqlite";
+import { reylo } from "reylo/adapters/node-sqlite";
 import getUser from "./lite_get_user.sql";
 
 const db = reylo(new DatabaseSync("app.db"));
@@ -902,7 +902,7 @@ Pass the connection `new Database()` opens:
 
 ```ts
 import { Database } from "bun:sqlite";
-import { reylo } from "reylo/bun-sqlite";
+import { reylo } from "reylo/adapters/bun-sqlite";
 import getUser from "./lite_get_user.sql";
 
 const db = reylo(new Database("app.db"));
@@ -919,7 +919,7 @@ Pass the client, or a transaction taken from it:
 
 ```ts
 import { createClient } from "@libsql/client";
-import { reylo } from "reylo/libsql";
+import { reylo } from "reylo/adapters/libsql";
 import getUser from "./lite_get_user.sql";
 
 const db = reylo(createClient({ url: "file:app.db", intMode: "bigint" }));
@@ -936,20 +936,20 @@ Pass the connection `connect()` resolves to, or the transaction `.transactionAsy
 
 ```ts
 import { connect } from "@tursodatabase/database";
-import { reylo } from "reylo/turso";
+import { reylo } from "reylo/adapters/turso";
 import getUser from "./lite_get_user.sql";
 
 const db = reylo(await connect("app.db"));
 const user = await db.run(getUser, { id: 1 });
 ```
 
-The synchronous `Database` from `@tursodatabase/database/compat` uses `reylo/better-sqlite3`:
+The synchronous `Database` from `@tursodatabase/database/compat` uses `reylo/adapters/better-sqlite3`:
 
 `main.ts`:
 
 ```ts
 import { Database } from "@tursodatabase/database/compat";
-import { reylo } from "reylo/better-sqlite3";
+import { reylo } from "reylo/adapters/better-sqlite3";
 import getUser from "./lite_get_user.sql";
 
 const db = reylo(new Database("app.db"));
@@ -958,7 +958,7 @@ const user = db.run(getUser, { id: 1 });
 
 An integer past 2^53 comes back exact. Turso binds the number `2 ** 63` as 2^63 − 1, so Reylo rejects it.
 
-Reylo needs `@tursodatabase/database` 0.6.1 or later. For Turso Cloud over HTTP, pass a client of `@libsql/client` to `reylo/libsql`. `@tursodatabase/serverless` isn't supported.
+Reylo needs `@tursodatabase/database` 0.6.1 or later. For Turso Cloud over HTTP, pass a client of `@libsql/client` to `reylo/adapters/libsql`. `@tursodatabase/serverless` isn't supported.
 
 ### SQLite Wasm
 
@@ -968,7 +968,7 @@ Pass an `oo1` database of `@sqlite.org/sqlite-wasm`, such as an `OpfsDb` in a wo
 
 ```ts
 import sqlite3InitModule from "@sqlite.org/sqlite-wasm";
-import { reylo } from "reylo/sqlite-wasm";
+import { reylo } from "reylo/adapters/sqlite-wasm";
 import getUser from "./lite_get_user.sql";
 
 const sqlite3 = await sqlite3InitModule();
@@ -986,7 +986,7 @@ Pass a `Database` of `sql.js` 1.17.0 or later:
 
 ```ts
 import initSqlJs from "sql.js";
-import { reylo } from "reylo/sql.js";
+import { reylo } from "reylo/adapters/sql.js";
 import getUser from "./lite_get_user.sql";
 
 const SQL = await initSqlJs();
@@ -1004,7 +1004,7 @@ Pass the binding, or a session from `.withSession()`:
 
 ```ts
 import type { D1Database } from "@cloudflare/workers-types";
-import { reylo } from "reylo/d1";
+import { reylo } from "reylo/adapters/d1";
 import getUser from "./lite_get_user.sql";
 
 export default {
@@ -1027,7 +1027,7 @@ Pass the object's `ctx.storage`:
 
 ```ts
 import { DurableObject } from "cloudflare:workers";
-import { reylo } from "reylo/durable-objects";
+import { reylo } from "reylo/adapters/durable-objects";
 import getUser from "./lite_get_user.sql";
 
 export class Board extends DurableObject {
@@ -1049,7 +1049,7 @@ Pass the connection `new sqlite3.Database()` opens:
 
 ```ts
 import sqlite3 from "sqlite3";
-import { reylo } from "reylo/sqlite3";
+import { reylo } from "reylo/adapters/sqlite3";
 import getUser from "./lite_get_user.sql";
 
 const db = reylo(new sqlite3.Database("app.db"));
@@ -1067,7 +1067,7 @@ Pass the connection `open()` resolves to:
 ```ts
 import { open } from "sqlite";
 import sqlite3 from "sqlite3";
-import { reylo } from "reylo/sqlite";
+import { reylo } from "reylo/adapters/sqlite";
 import getUser from "./lite_get_user.sql";
 
 const db = reylo(await open({ filename: "app.db", driver: sqlite3.Database }));
@@ -1084,7 +1084,7 @@ Pass the client, or a transaction or savepoint taken from it:
 
 ```ts
 import { SQL } from "bun";
-import { reylo } from "reylo/bun-sql";
+import { reylo } from "reylo/adapters/bun-sql";
 import getUser from "./lite_get_user.sql";
 
 const sql = new SQL({
@@ -1106,7 +1106,7 @@ Pass a Drizzle connection to the `reylo()` of the driver under it. To join a tra
 
 ```ts
 import { drizzle } from "drizzle-orm/better-sqlite3";
-import { reylo } from "reylo/better-sqlite3";
+import { reylo } from "reylo/adapters/better-sqlite3";
 import getUser from "./lite_get_user.sql";
 
 const db = drizzle("app.db");
@@ -1115,7 +1115,7 @@ const user = reylo(db).run(getUser, { id: 1 });
 db.transaction((tx) => reylo(tx).run(getUser, { id: 1 }));
 ```
 
-Each driver's entry point is the one its section above names. A Drizzle connection over D1, for example, goes to `reylo/d1`.
+Each driver's entry point is the one its section above names. A Drizzle connection over D1, for example, goes to `reylo/adapters/d1`.
 
 ### Knex
 
@@ -1125,7 +1125,7 @@ Pass a Knex instance over `better-sqlite3` or `sqlite3`, or a transaction or sav
 
 ```ts
 import knex from "knex";
-import { reylo } from "reylo/knex";
+import { reylo } from "reylo/adapters/knex";
 import getUser from "./lite_get_user.sql";
 
 const db = reylo(knex({ client: "better-sqlite3", connection: { filename: "app.db" } }));

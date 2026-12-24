@@ -1,5 +1,5 @@
 import postgres from "postgres";
-import { reylo } from "reylo/postgres";
+import { reylo } from "reylo/adapters/postgres";
 import query from "./query.sql";
 const sql = postgres(process.env["DATABASE_URL"] ?? "postgres://localhost:5432/postgres");
 const db = reylo(sql);

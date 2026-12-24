@@ -784,7 +784,7 @@ Pass a pool or a connection, from `mysql2/promise` or `mysql2`:
 
 ```ts
 import mysql from "mysql2/promise";
-import { reylo } from "reylo/mysql2";
+import { reylo } from "reylo/adapters/mysql2";
 import getUser from "./my_get_user.sql";
 
 const db = reylo(mysql.createPool(process.env.DATABASE_URL!));
@@ -796,12 +796,12 @@ Reylo runs each query through `mysql2`'s `execute()`, which prepares it first.
 - Before `mysql2` 3.23.4, a `TIME` fraction loses its leading zeros, so `12:00:00.05` comes back as `12:00:00.500000`. Use 3.23.4 or later.
 - `.run()` refuses a `BIT` parameter holding 2^53 or more before sending it. Because `mysql2` sends such a value as text, MySQL can't read it into a `BIT` accurately. For larger values, pass a structured parameter such as `:rows::rows(id int not null, mask bit(64))`, or use `mariadb`, `Bun.sql`, or PlanetScale.
 
-For a server that refuses prepared statements, such as [Cloudflare Hyperdrive](https://reylo.dev/docs/hyperdrive), use `reylo/mysql2-hyperdrive`. It writes the values into the statement and calls `query()`:
+For a server that refuses prepared statements, such as [Cloudflare Hyperdrive](https://reylo.dev/docs/hyperdrive), use `reylo/adapters/mysql2-hyperdrive`. It writes the values into the statement and calls `query()`:
 
 `main.ts`:
 
 ```ts
-import { reylo } from "reylo/mysql2-hyperdrive";
+import { reylo } from "reylo/adapters/mysql2-hyperdrive";
 ```
 
 What differs there:
@@ -817,7 +817,7 @@ The `mariadb` driver works with a MySQL server. The type check refuses a MariaDB
 
 ```ts
 import mariadb from "mariadb";
-import { reylo } from "reylo/mariadb";
+import { reylo } from "reylo/adapters/mariadb";
 import getUser from "./my_get_user.sql";
 
 const db = reylo(mariadb.createPool(process.env.DATABASE_URL!));
@@ -826,12 +826,12 @@ const user = await db.run(getUser, { id: 1 });
 
 Reylo runs each query through the driver's `execute()`, which binds each value. Connect with utf8mb4: the driver writes text in the connection's charset, and stores a character that charset lacks as another. In a transaction your app opened, await every call before ending it or use [`db.transaction()`](https://reylo.dev/docs/typescript/api#transactions).
 
-For a server that refuses prepared statements, such as [Cloudflare Hyperdrive](https://reylo.dev/docs/hyperdrive), use `reylo/mariadb-hyperdrive`. Use it for `mariadb` 2 as well, which has no `execute()`:
+For a server that refuses prepared statements, such as [Cloudflare Hyperdrive](https://reylo.dev/docs/hyperdrive), use `reylo/adapters/mariadb-hyperdrive`. Use it for `mariadb` 2 as well, which has no `execute()`:
 
 `main.ts`:
 
 ```ts
-import { reylo } from "reylo/mariadb-hyperdrive";
+import { reylo } from "reylo/adapters/mariadb-hyperdrive";
 ```
 
 There, Reylo writes each value into the statement itself and hands the finished SQL to the driver's `query()`. A statement whose strings `sql_mode` reads differently (`NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES`) runs only on a session whose `sql_mode` reads them as the server Reylo typed it against did. It also refuses:
@@ -847,7 +847,7 @@ Pass a connection, or the transaction it hands its callback:
 
 ```ts
 import { connect } from "@planetscale/database";
-import { reylo } from "reylo/planetscale";
+import { reylo } from "reylo/adapters/planetscale";
 import getUser from "./my_get_user.sql";
 
 const db = reylo(connect({ url: process.env.DATABASE_URL! }));
@@ -866,7 +866,7 @@ Pass the client, or a transaction, savepoint or reserved connection taken from i
 
 ```ts
 import { SQL } from "bun";
-import { reylo } from "reylo/bun-sql";
+import { reylo } from "reylo/adapters/bun-sql";
 import getUser from "./my_get_user.sql";
 
 const db = reylo(new SQL(process.env.DATABASE_URL!));
@@ -877,13 +877,13 @@ Bun loses the microseconds of a `DATETIME` before Reylo sees them. Before Bun 1.
 
 ### Drizzle
 
-Pass a Drizzle connection to the `reylo()` of the driver under it: `reylo/mysql2` or `reylo/planetscale`. To join a transaction Drizzle opened, wrap its `tx`:
+Pass a Drizzle connection to the `reylo()` of the driver under it: `reylo/adapters/mysql2` or `reylo/adapters/planetscale`. To join a transaction Drizzle opened, wrap its `tx`:
 
 `main.ts`:
 
 ```ts
 import { drizzle } from "drizzle-orm/mysql2";
-import { reylo } from "reylo/mysql2";
+import { reylo } from "reylo/adapters/mysql2";
 import getUser from "./my_get_user.sql";
 
 const db = drizzle(process.env.DATABASE_URL!);
@@ -902,14 +902,14 @@ Pass a Knex instance over `mysql2` or `mariadb`, or a transaction or savepoint t
 
 ```ts
 import knex from "knex";
-import { reylo } from "reylo/knex";
+import { reylo } from "reylo/adapters/knex";
 import getUser from "./my_get_user.sql";
 
 const db = reylo(knex({ client: "mysql2", connection: process.env.DATABASE_URL! }));
 const user = await db.run(getUser, { id: 1 });
 ```
 
-An abort with `{ signal }` also stops waiting for a connection from Knex's pool. Knex isn't supported through Hyperdrive. Pass its driver's pool to `reylo/mysql2-hyperdrive` or `reylo/mariadb-hyperdrive` instead.
+An abort with `{ signal }` also stops waiting for a connection from Knex's pool. Knex isn't supported through Hyperdrive. Pass its driver's pool to `reylo/adapters/mysql2-hyperdrive` or `reylo/adapters/mariadb-hyperdrive` instead.
 
 ### Effect (preview)
 

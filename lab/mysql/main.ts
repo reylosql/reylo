@@ -1,5 +1,5 @@
 import type { Json } from "reylo";
-import { reylo, type Client } from "reylo/mysql2";
+import { reylo, type Client } from "reylo/adapters/mysql2";
 import query, * as q from "./query.sql";
 import type { Row, Params } from "./query.sql";
 import count, { type Row as CountRow, type Params as CountParams } from "./count.sql";

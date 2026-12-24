@@ -30,7 +30,7 @@ Converted queries run inside your existing Drizzle transactions:
 ```ts
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import { users } from "./schema";
 import renameUser from "./rename_user.sql";
 
@@ -126,7 +126,7 @@ If you convert queries with a coding agent, install Reylo's skills:
 npx skills add https://github.com/reylosql/reylo/tree/release --skill reylo --skill reylo-migrate
 ```
 
-Import the `reylo()` of the driver under Drizzle, such as `reylo/pg` for `drizzle-orm/node-postgres`. Reylo runs on Drizzle connections across Postgres, MySQL and SQLite:
+Import the `reylo()` of the driver under Drizzle, such as `reylo/adapters/pg` for `drizzle-orm/node-postgres`. Reylo runs on Drizzle connections across Postgres, MySQL and SQLite:
 
 | Database | Supported Drizzle drivers | Transactions |
 | --- | --- | --- |
@@ -140,7 +140,7 @@ On a synchronous SQLite driver such as `better-sqlite3`, `.run()` is synchronous
 
 ```ts
 import { drizzle } from "drizzle-orm/better-sqlite3";
-import { reylo } from "reylo/better-sqlite3";
+import { reylo } from "reylo/adapters/better-sqlite3";
 import createUser from "./create_user.sql";
 
 const db = drizzle("app.db");

@@ -1,5 +1,5 @@
 import postgres from "postgres";
-import { reylo } from "reylo/postgres";
+import { reylo } from "reylo/adapters/postgres";
 import query from "./query.sql";
 import nested from "./nested.sql";
 import count from "./count.sql";

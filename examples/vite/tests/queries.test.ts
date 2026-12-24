@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "vitest";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import { db, pool } from "../app/.server/db";
 import getUser from "../app/.server/queries/get_user.sql";
 import listPosts from "../app/.server/queries/list_posts.sql";

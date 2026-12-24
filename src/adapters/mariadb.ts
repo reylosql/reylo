@@ -1,4 +1,4 @@
-// reylo/mariadb: the mariadb package, from its promise and its callback API.
+// reylo/adapters/mariadb: the mariadb package, from its promise and its callback API.
 import { adapt, type Kind } from "../adapter.ts";
 import type { AsyncTransaction } from "../adapter-types.ts";
 import type { AnyClient } from "../definition.ts";

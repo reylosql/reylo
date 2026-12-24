@@ -35,7 +35,8 @@
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use reylo_engine::project::embedded as project;
+use reylo_engine::project::embedded;
+use std::path::PathBuf;
 
 #[cfg(feature = "query")]
 mod query;
@@ -74,10 +75,26 @@ pub fn migrate(input: TokenStream) -> TokenStream {
     migrations().unwrap_or_else(|e| e.to_compile_error()).into()
 }
 
+/// The crate's directory, and the one its project is read from for the code at `span`: the crate's
+/// too, or a folder below it with configuration of its own that the code's file is in, as a `.sql`
+/// file there reads it. `REYLO_CONFIG` names one project for the whole crate.
+fn project_dir(span: proc_macro2::Span) -> syn::Result<(PathBuf, PathBuf)> {
+    let krate = std::env::var("CARGO_MANIFEST_DIR").map(PathBuf::from).map_err(|_| syn::Error::new(span, "CARGO_MANIFEST_DIR is not set"))?;
+    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let folder = || {
+        let file = span.unwrap().local_file()?.canonicalize().ok()?;
+        let dir = reylo_engine::project::configured_dir(file.parent()?, &env)?;
+        let below = dir.strip_prefix(krate.canonicalize().ok()?).ok()?;
+        (!below.as_os_str().is_empty()).then(|| krate.join(below))
+    };
+    let dir = if env.get("REYLO_CONFIG").is_none_or(|file| file.is_empty()) { folder() } else { None };
+    Ok((krate.clone(), dir.unwrap_or(krate)))
+}
+
 fn migrations() -> syn::Result<TokenStream2> {
     let span = proc_macro2::Span::call_site();
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").map_err(|_| syn::Error::new(span, "CARGO_MANIFEST_DIR is not set"))?;
-    let (root, home) = project::home(std::path::Path::new(&manifest)).map_err(|e| syn::Error::new(span, e))?;
+    let (_, project) = project_dir(span)?;
+    let (root, home) = embedded::home(&project).map_err(|e| syn::Error::new(span, e))?;
     // As messages show the project's paths, `reylo/migrations` on every platform.
     let shown = home.strip_prefix(&root).unwrap_or(&home).to_string_lossy().replace('\\', "/");
     let shown = if shown.is_empty() { ".".to_string() } else { shown };
@@ -85,7 +102,7 @@ fn migrations() -> syn::Result<TokenStream2> {
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Err(syn::Error::new(span, format!("there is no {}/migrations directory ({}): reylo migrate init makes one", shown, dir.display())));
     };
-    let mut files: Vec<(String, std::path::PathBuf)> = entries.filter_map(Result::ok).map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).filter(|(name, _)| !name.starts_with('.')).collect();
+    let mut files: Vec<(String, PathBuf)> = entries.filter_map(Result::ok).map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).filter(|(name, _)| !name.starts_with('.')).collect();
     files.sort();
     // Each migration with its text; any other entry, a directory among them, by its name alone,
     // which deploy and status name as a stray, as they do on the command line.
@@ -97,7 +114,7 @@ fn migrations() -> syn::Result<TokenStream2> {
             quote!((#name, ""))
         }
     });
-    let included = |path: std::path::PathBuf| {
+    let included = |path: PathBuf| {
         if path.is_file() {
             let path = path.to_string_lossy().into_owned();
             quote!(::core::option::Option::Some(::core::include_str!(#path)))
@@ -105,13 +122,13 @@ fn migrations() -> syn::Result<TokenStream2> {
             quote!(::core::option::Option::None)
         }
     };
-    if let Some(error) = project::old_lock(&home, &shown) {
+    if let Some(error) = embedded::old_lock(&home, &shown) {
         return Err(syn::Error::new(span, error));
     }
     let lock = included(home.join("reylo.lock"));
     // A schema the project file declares is held by the commands of development and CI, and a deploy
     // runs none of its commands; one source of the schema, as every command holds it to.
-    let schema = if project::declares_schema(std::path::Path::new(&manifest)).map_err(|e| syn::Error::new(span, e))? {
+    let schema = if embedded::declares_schema(&project).map_err(|e| syn::Error::new(span, e))? {
         if home.join("schema.sql").is_file() {
             return Err(syn::Error::new(span, format!(".reylo.yaml sets migrate.schema, and {shown}/schema.sql is here too: the schema is declared in one place, so delete {shown}/schema.sql, or take migrate.schema out of .reylo.yaml")));
         }
@@ -120,7 +137,7 @@ fn migrations() -> syn::Result<TokenStream2> {
         included(home.join("schema.sql"))
     };
     // Compile in the exclusions alone: the project file can hold a database password.
-    let (exclude, _) = project::exclude(std::path::Path::new(&manifest)).map_err(|e| syn::Error::new(span, e))?;
+    let (exclude, _) = embedded::exclude(&project).map_err(|e| syn::Error::new(span, e))?;
     Ok(quote!({
         ::reylo::migrate::Migrator::__new(#shown, &[#(#files),*], #lock, #schema, #exclude)
     }))

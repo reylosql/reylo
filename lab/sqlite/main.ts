@@ -1,4 +1,4 @@
-import { reylo, type Client } from "reylo/node-sqlite";
+import { reylo, type Client } from "reylo/adapters/node-sqlite";
 import query, * as q from "./query.sql";
 import type { Row, Params } from "./query.sql";
 

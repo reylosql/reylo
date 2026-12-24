@@ -164,8 +164,8 @@ impl Dialect {
 }
 
 /// The analysis of `sql` and the database it is for, or the message a build shows for it. The
-/// project is the one `dir` is in: the crate's directory for the macro's inline SQL, and a `.sql`
-/// file's own directory for the generator and a build script. An entry holds the error the type check gives a Postgres
+/// project is the one `dir` is in: the directory of the project its source file is in for the macro's
+/// inline SQL, and a `.sql` file's own directory for the generator and a build script. An entry holds the error the type check gives a Postgres
 /// session whose DateStyle is not ISO's, for `.run()` in TypeScript, which reads a date as the
 /// text the session writes; sqlx reads it in the binary format, which no DateStyle changes, so a
 /// build leaves that error out.
@@ -273,7 +273,7 @@ fn offline_switch(env: &HashMap<String, String>) -> Option<&'static str> {
     (value.eq_ignore_ascii_case("true") || value == "1").then_some(name)
 }
 
-/// The project of the directory `dir`: `.reylo.yaml` where the project has one beside its manifest, its
+/// The project of the directory `dir`: the nearest `.reylo.yaml`, its
 /// `direct_url`, the `.env` files and `DATABASE_URL`, resolved as `reylo analyze` resolves them
 /// (`reylo_engine::project`).
 fn locate(dir: &Path, cwd: &Path, given: Option<&str>) -> Result<Located, String> {

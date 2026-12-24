@@ -1,6 +1,6 @@
 // @vercel/postgres through the local Neon proxy (porg-dm-neon-proxy, in front of the porg-dm-neon-pg
 // container): its `sql` (also exported as `db`), the pool of createPool(), a connected client of
-// createClient(), and a client checked out of the pool, alone and inside BEGIN/COMMIT, through reylo/pg. It runs on its
+// createClient(), and a client checked out of the pool, alone and inside BEGIN/COMMIT, through reylo/adapters/pg. It runs on its
 // own copy of @neondatabase/serverless (0.9), whose neonConfig points it at the proxy.
 import { createRequire } from "node:module";
 import { args, lazy, manualTx, notRun, oneConnection, requireFrom, runJob } from "../lib/harness.ts";

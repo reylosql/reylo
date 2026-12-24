@@ -72,7 +72,7 @@ Pass the binding, or a session from `.withSession()`:
 
 ```ts twoslash tab="worker.ts"
 import type { D1Database } from "@cloudflare/workers-types";
-import { reylo } from "reylo/d1";
+import { reylo } from "reylo/adapters/d1";
 import getUser from "./get_user.sql";
 
 export default {
@@ -99,7 +99,7 @@ To run several queries atomically on D1, bind each one's parameters and pass the
 
 ```ts twoslash tab="worker.ts"
 import type { D1Database } from "@cloudflare/workers-types";
-import { reylo } from "reylo/d1";
+import { reylo } from "reylo/adapters/d1";
 import getUser from "./get_user.sql";
 import setEmail from "./set_email.sql";
 
