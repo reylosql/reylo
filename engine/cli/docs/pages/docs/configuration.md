@@ -2,7 +2,7 @@
 
 > "Configure Reylo in .reylo.yaml: the database URL, env files, type checks, custom codecs, code generators, and migration settings."
 
-Configure Reylo in `.reylo.yaml` or `.reylo.yml`, usually at the root of your project. Every key is optional:
+Configure Reylo in `.reylo.yaml` or `.reylo.yml`, where every key is optional:
 
 `.reylo.yaml`:
 
@@ -32,7 +32,7 @@ Reylo locates your project root automatically from each `.sql` file:
 - **Nearest config.** Otherwise, Reylo walks up from the file to the first folder with a `.reylo.yaml`. A package with a `reylo/` folder of migrations counts too.
 - **Fallback root.** Otherwise, Reylo uses the nearest `package.json`, `Cargo.toml`, or `go.mod` outside your home directory.
 - **Environment loading.** Reylo loads `.env.local` and `.env` from that root; process environment variables always win.
-- **Inline SQL.** Queries passed via `--sql` or stdin resolve from the current working directory.
+- **Inline SQL.** Queries passed via `--sql` or stdin, and everything `reylo run` sends, resolve from the current working directory.
 
 **Upgrading a monorepo from env-based ownership**
 
@@ -56,7 +56,7 @@ An unset variable with no fallback fails only when a command reads that key. A v
 
 ## Multiple databases
 
-An app can read several databases. Give each one a folder with its own `.reylo.yaml`:
+Give each database a folder with its own `.reylo.yaml`:
 
 ```text
 package.json
@@ -128,7 +128,7 @@ DATABASE_URL=mysql://root@localhost:3306/app
 **SQLite**, `.env`:
 
 ```sh
-# the path starts at package.json
+# relative to .reylo.yaml, or package.json without one
 DATABASE_URL=sqlite:./app.db
 ```
 

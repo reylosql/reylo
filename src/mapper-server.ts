@@ -176,7 +176,7 @@ function placeOf(resolved: ResolvedProject): unknown[] {
 
 /** What a project's modules are a function of besides their text and the analysis: its settings. */
 function settings(resolved: ResolvedProject): unknown[] {
-  return [resolved.root, resolved.file ?? null, resolved.dialect, resolved.requireLive, resolved.strictParams, resolved.allowNestedArrays, resolved.brandIds, resolved.codecs, resolved.cache, resolved.url ?? null, resolved.error ?? null];
+  return [resolved.root, resolved.file ?? null, resolved.dialect, resolved.requireLive, resolved.strictParams, resolved.allowNestedArrays, resolved.brandIds, resolved.codecs, resolved.cache, resolved.url ?? null, resolved.urlSource, resolved.error ?? null];
 }
 
 /** A diagnostic of the file, its range kept inside the file's `size` bytes (`withinFile`). */

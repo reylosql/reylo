@@ -149,6 +149,18 @@ How the migrations reach the object:
 - Each object runs the ones it hasn't run when it starts, each in a transaction. It records them in `__reylo_migrations`, so a deploy reaches every object the next time it runs.
 - An object that ran an edited migration or split from the bundle's history throws and runs nothing. On a rollback, where newer migrations ran after the bundle's, `migrate` warns and runs nothing instead of throwing. Queries on the older code that read what those migrations changed fail when they run.
 
+A bundle holds one project's migrations. For an object in a folder [of its own](https://reylo.dev/docs/durable-objects#local-database), name that folder:
+
+`vite.config.ts`:
+
+```ts
+export default defineConfig({
+  plugins: [reylo({ project: "src/board" }), cloudflare()],
+});
+```
+
+Two objects with different migrations need a Worker each.
+
 Durable Objects keep foreign keys enabled during migrations. When `reylo migrate new` rebuilds a table, it rebuilds the tables that reference it too. A hand-written table rebuild that drops a referenced table fails and rolls back, or cascades deletes and nulls under `on delete cascade` / `on delete set null`.
 
 > **Migrations can delete rows in other tables.** In Reylo 0.13 and earlier, a migration that removes a table can also delete rows from tables that reference it with `on delete cascade`. Nothing warns about it.

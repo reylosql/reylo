@@ -3,6 +3,7 @@ name = "demo-sqlite"
 version = "0.0.0"
 edition = "2021"
 publish = false
+default-run = "demo-sqlite"
 
 # Its statements are typed against the demo's database as it compiles, so a build of the workspace
 # leaves it out: `cargo run -p demo-sqlite --features live` builds and runs it, and `--features

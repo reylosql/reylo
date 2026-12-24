@@ -137,13 +137,18 @@ fn searched<'a>(from: &'a Path, env: &HashMap<String, String>) -> Vec<&'a Path> 
     dirs
 }
 
-/// The directory whose project `from` belongs to: the nearest one at or above it with configuration
-/// of its own ([`OWN_CONFIG`]), so that a folder with a project file has its own database, and a
+/// The nearest directory at or above `from` with configuration of its own ([`OWN_CONFIG`]).
+pub fn configured_dir(from: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
+    searched(from, env).pop().filter(|dir| configured(dir)).map(Path::to_path_buf)
+}
+
+/// The directory whose project `from` belongs to: the nearest one with configuration of its own
+/// ([`configured_dir`]), so that a folder with a project file has its own database, and a
 /// workspace package with none takes its repository's; else the nearest package; `None` outside both.
 /// The type check (`projectDir` in src/project.ts) and the Go module's search (`projectDir` in
 /// go/internal/gen/project.go) find the same one, all three held to project-cases.json.
 pub fn project_dir(from: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
-    searched(from, env).pop().filter(|dir| configured(dir)).map(Path::to_path_buf).or_else(|| package_dir(from, env))
+    configured_dir(from, env).or_else(|| package_dir(from, env))
 }
 
 /// The SQLite engines an app runs on, beside the SQLite the type check carries, as the dependencies of
