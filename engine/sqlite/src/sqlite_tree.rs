@@ -23,7 +23,7 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// The version of the tree's format, which the walker writes as the tree's first member
 /// (`REYLO_TREE_VERSION` in `csrc/reylo_sqlite.c`): a tree of another is refused, by both numbers,
 /// before anything in it is read. A change to what either side reads or writes moves both.
-pub const TREE_VERSION: u32 = 14; // cursor: -1 where RETURNING reads a register
+pub const TREE_VERSION: u32 = 15; // pure: whether a call's value turns on its arguments alone
 
 #[derive(Debug, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
@@ -650,6 +650,12 @@ pub struct Node {
     pub over: bool,
     #[serde(default)]
     pub distinct: bool,
+    /// A call whose value turns on its arguments alone, wherever and however often SQLite
+    /// computes it in one run of the statement: of a function SQLite builds in, or an extension
+    /// the engine knows has, that is marked constant and is not the clock's, which SQLite reads
+    /// again at each step. Never one the host registers, nor an aggregate's or a window call's.
+    #[serde(default)]
+    pub pure: bool,
     #[serde(default)]
     pub args: Vec<Node>,
     /// An aggregate's own ORDER BY, absent where it has none, or a window call's.
@@ -760,7 +766,7 @@ impl Members for Node {
             "variable" => members.extend(["name", "index"]),
             "integer" | "float" | "string" | "blob" | "truefalse" | "id" => members.push("value"),
             "function" => {
-                members.extend(["name", "agg", "window", "over", "distinct", "args"]);
+                members.extend(["name", "agg", "window", "over", "distinct", "pure", "args"]);
                 if self.agg {
                     members.push("owner");
                 }
@@ -1028,6 +1034,41 @@ mod tests {
         assert_eq!(replays(&held).built - full.built, 1, "A built again, and the first kept");
         assert!(turn(1).error.is_none());
         assert_eq!(replays(&held).built - full.built, 2, "the second closed");
+    }
+
+    #[test]
+    fn a_call_is_pure_where_its_function_is_marked_constant_and_reads_no_clock() {
+        let schema = ddl(&["create table pure_t (a text, b blob)"]);
+        let calls = |sql: &str, functions: &[(&str, i32)], host: Option<&[Listed]>| -> Vec<(String, bool)> {
+            let t = analyze(&schema, sql, sql, functions, host).unwrap();
+            assert!(t.error.is_none(), "{sql}: {:?}", t.error);
+            t.statement.as_ref().unwrap().columns.iter().map(|c| (c.expr.name.clone().unwrap_or_default(), c.expr.pure)).collect()
+        };
+        let pure = |sql: &str| calls(sql, &[], None);
+        // SQLite's own, marked constant: the operators and the shorthand it parses to calls too.
+        assert_eq!(
+            pure("select lower(a), unhex(a), unhex(a, ' '), unistr(a), if(a, 1, 2), coalesce(a, 1), likely(a), max(a, 1), a -> '$', a like 'x', abs(1), pi() from pure_t"),
+            [("lower", true), ("unhex", true), ("unhex", true), ("unistr", true), ("if", true), ("coalesce", true), ("likely", true), ("max", true), ("->", true), ("like", true), ("abs", true), ("pi", true)].map(|(n, p)| (n.to_string(), p))
+        );
+        // The clock's, which SQLite marks constant but reads the time for again at each step, its
+        // shorthand, what it marks as changing between statements, and what it marks volatile.
+        assert_eq!(
+            pure("select date('now'), strftime('%f', a), timediff('now', a), current_timestamp, sqlite_version(), random(), randomblob(1), changes(), last_insert_rowid() from pure_t"),
+            [("date", false), ("strftime", false), ("timediff", false), ("current_timestamp", false), ("sqlite_version", false), ("random", false), ("randomblob", false), ("changes", false), ("last_insert_rowid", false)].map(|(n, p)| (n.to_string(), p))
+        );
+        // An aggregate's and a window call's value is its rows'.
+        assert_eq!(pure("select max(a), count(*), row_number() over (), max(a) over () from pure_t").into_iter().map(|(_, p)| p).collect::<Vec<_>>(), [false; 4]);
+        // An extension's flags say it of a function of its own.
+        assert_eq!(
+            pure("select a regexp 'x', regexp_substr(a, 'x'), uuid_blob(a), vector32('[1]'), uuid4() from pure_t"),
+            [("regexp", true), ("regexp_substr", true), ("uuid_blob", true), ("vector32", true), ("uuid4", false)].map(|(n, p)| (n.to_string(), p))
+        );
+        // A function the host registers is its code, in a built-in's place too, for the argument
+        // count it takes.
+        assert_eq!(calls("select lower(a), lower(a, 1), app_fn(a) from pure_t", &[("lower", 2), ("app_fn", 1)], None), [("lower", true), ("lower", false), ("app_fn", false)].map(|(n, p)| (n.to_string(), p)));
+        assert_eq!(calls("select lower(a), upper(a) from pure_t", &[("lower", -1)], None), [("lower", false), ("upper", true)].map(|(n, p)| (n.to_string(), p)));
+        let host: [Listed; 2] = [("lower", 1, 'S'), ("upper", 1, 's')];
+        assert_eq!(calls("select lower(a), upper(a) from pure_t", &[], Some(&host)), [("lower", false), ("upper", true)].map(|(n, p)| (n.to_string(), p)));
     }
 
     #[test]

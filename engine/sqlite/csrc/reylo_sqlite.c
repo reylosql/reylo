@@ -476,6 +476,7 @@ static int missingField(Expr *p){
 ** no p, whether there is any. The schema is read where it stands each time: the replay may load it
 ** again while a statement prepares. */
 static int mayBe(Expr *p, Expr *pIdxExpr, Table *pTab);
+static int pureCall(Expr *p);
 static int keyMayBe(Expr *p){
   int iDb, i;
   for(iDb=0; iDb<gDb->nDb; iDb++){
@@ -595,6 +596,7 @@ static void expr(sqlite3_str *s, Expr *p, Select *pSel){
       /* A FILTER alone is held as a window too; `over` is a call with an OVER clause. */
       kv_bool(s, "over", IsWindowFunc(p));
       kv_bool(s, "distinct", ExprHasProperty(p, EP_Distinct));
+      kv_bool(s, "pure", pureCall(p));
       key(s, "args");
       if( !ExprHasProperty(p, EP_TokenOnly|EP_Reduced) && ExprUseXList(p) ) exprList(s, p->x.pList, pSel);
       else sqlite3_str_appendall(s, "[]");
@@ -1400,6 +1402,24 @@ static void knownFunctionStub(sqlite3_context *ctx, int argc, sqlite3_value **ar
   sqlite3_result_null(ctx);
 }
 static void knownFinalStub(sqlite3_context *ctx){ sqlite3_result_null(ctx); }
+
+/* Whether a scalar call's value turns on its arguments alone, wherever and however often SQLite
+** computes it in one run of the statement, by the function it resolves to (looked up as resolving
+** the call did). One SQLite builds in is where SQLite marks it constant, but for the clock's, which
+** it marks constant too and yet reads the time for again at each sqlite3_step(): `date('now')` may
+** move from one row to the next. One of an extension's whose code the engine knows
+** (knownFunctionStub) is where the extension marks it deterministic. MATCH is, whose placeholder
+** SQLite overloads with a virtual table's index scan. One the host registers is not, whose code the
+** engine does not read, nor is an aggregate or a window call, whose value is its rows'. */
+static int pureCall(Expr *p){
+  FuncDef *pDef;
+  if( p->op!=TK_FUNCTION || ExprHasProperty(p, EP_TokenOnly|EP_Reduced|EP_IntValue|EP_WinFunc) || !ExprUseXList(p) ) return 0;
+  pDef = sqlite3FindFunction(gDb, p->u.zToken, p->x.pList ? p->x.pList->nExpr : 0, ENC(gDb), 0);
+  if( pDef==0 ) return 0;
+  if( pDef->xSFunc==sqlite3InvalidFunction ) return sqlite3StrICmp(p->u.zToken, "match")==0;
+  if( (pDef->funcFlags & SQLITE_FUNC_BUILTIN)==0 && pDef->xSFunc!=knownFunctionStub ) return 0;
+  return (pDef->funcFlags & (SQLITE_FUNC_CONSTANT|SQLITE_FUNC_SLOCHNG))==SQLITE_FUNC_CONSTANT;
+}
 
 /* Whether this build has a function of this name only as one SQLite builds in. */
 static int builtinOnly(const char *zName){
@@ -2408,7 +2428,7 @@ static char *missingSchema(const char *zSql, const char *zMsg, int *piOfst, int 
 /* The version of the tree's format, reylo_sqlite_analyze's first member: TREE_VERSION in
 ** src/sqlite_tree.rs, which refuses a tree of another. A change to what either side reads or writes
 ** moves both. Each line names what its version changed, so that two branches that move it conflict. */
-#define REYLO_TREE_VERSION 14 /* cursor: -1 where RETURNING reads a register */
+#define REYLO_TREE_VERSION 15 /* pure: whether a call's value turns on its arguments alone */
 
 /*
 ** Analyzes one statement against the schema DDL, with the host's scalar functions (azFn[i] taking

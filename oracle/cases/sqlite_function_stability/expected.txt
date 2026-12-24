@@ -1,0 +1,28 @@
+blob_key.sql: at_most_one (value: unknown) -> { id: BLOB(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
+clock_beside.sql: at_most_one (id: int64) -> { note: TEXT(string(UTF-8, ill-formed) | bytes)?, age: float(11,52)? }
+clock_cast.sql: many () -> { fact: string(UTF-8, ill-formed) }
+clock_column.sql: many () -> { fact: float(11,52)? }
+clock_constant.sql: many () -> { t: string(UTF-8, ill-formed)? }
+clock_distinct.sql: many () -> { fact: string(UTF-8, ill-formed)? }
+clock_group.sql: many () -> { n: int64 }
+clock_grouped.sql: many () -> { fact: string(UTF-8, ill-formed)?, n: int64 }
+clock_input.sql: at_most_one (id: unknown) -> { id: INTEGER }
+clock_key.sql: many () -> { id: TEXT(string(UTF-8, ill-formed) | bytes) }
+clock_limit.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+clock_limit_outer.sql: at_most_one () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+clock_outer.sql: many () -> { shift: TEXT(string(UTF-8, ill-formed) | bytes)? }
+clock_outer_kept.sql: at_most_one (id: int64) -> { note: TEXT(string(UTF-8, ill-formed) | bytes)?, shift: TEXT(string(UTF-8, ill-formed) | bytes)? }
+clock_sugar.sql: many () -> { fact: string(UTF-8, ill-formed) }
+clock_tested.sql: many () -> { fact: string(UTF-8, ill-formed)? }
+clock_where.sql: at_most_one (id: int64) -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+clock_with.sql: many () -> { t: string(UTF-8, ill-formed)? }
+match_first.sql: at_most_one (q: string(UTF-8, ill-formed)) -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+pure_distinct.sql: at_most_one () -> { fact: unknown? }
+pure_grouped.sql: at_most_one () -> { fact: unknown?, n: int64 }
+pure_nested.sql: at_most_one () -> { fact: unknown? }
+pure_tested.sql: many () -> { fact: unknown }
+pure_with.sql: at_most_one () -> { fact: int64 }
+random_beside.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+text_key.sql: at_most_one (value: unknown) -> { id: TEXT(string(UTF-8, ill-formed) | bytes) }
+typed_key.sql: at_most_one (value: string(UTF-8, ill-formed)) -> { id: BLOB(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
+uuid_key.sql: at_most_one (value: string(UTF-8, ill-formed)) -> { id: BLOB(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
