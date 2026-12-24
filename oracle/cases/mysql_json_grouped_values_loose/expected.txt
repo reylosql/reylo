@@ -6,7 +6,7 @@ agg_outer_row_bare.sql: one () -> { n: bigint, o: json? }
 agg_outer_row_bare_arrayagg.sql: one () -> { n: bigint, o: json? }
 agg_outer_row_bare_ungrouped.sql: one () -> { n: bigint, o: json? }
 agg_outer_row_grouped.sql: one () -> { n: bigint, o: json? }
-agg_outer_row_having.sql: many () -> { id: int?, o: json? }
+agg_outer_row_having.sql: at_most_one () -> { id: int?, o: json? }
 agg_outer_row_in_object.sql: one () -> { o: json? }
 arrayagg_arg_sub_rowless.sql: one () -> { o: json { n: int64, a: ({ c: int64, k: string? })[]? } }
 arrayagg_arg_sub_rowless_outer.sql: many () -> { id: int?, o: json? }
@@ -28,7 +28,7 @@ group_by_alias_shared.sql: many () -> { o: json { n: int64, m: int32 }, tag: var
 group_by_expr_alias.sql: one () -> { o: json { k: string?, c: int64, a: int32?[] }? }
 having_only_sub.sql: many () -> { o: json { name: string?, x: string? }? }
 having_only_sub_expr.sql: many () -> { id: int, o: json { x: string?, n: int64? }? }
-having_only_top.sql: many () -> { o: json? }
+having_only_top.sql: at_most_one () -> { o: json? }
 loose_group_by_alias_expr.sql: many () -> { o: json { n: any, x: any }, uid: int }
 loose_group_by_alias_only.sql: many () -> { o: json { n: int64, x: string? }, uid: int }
 loose_grouped_left.sql: many () -> { o: json { t: string?, x: string?, n: int64, a: int32?[] } }

@@ -27,6 +27,7 @@ count_parenthesized.sql: many () -> { n: bigint }
 count_star.sql: one () -> { n: bigint }
 count_where.sql: one (pattern: varchar) -> { n: bigint, oldest: int | bigint? }
 group_by_position.sql: many () -> { name: varchar(≤20), n: bigint }
+having_aggregate_alone.sql: at_most_one () -> { ok: bigint | int }
 having_filters_rows.sql: many () -> { name: varchar(≤20) }
 json_table.sql: many () -> { a: int? }
 key_alias_is_other_table.sql: at_most_one (id: int32) -> { id: int }
