@@ -515,7 +515,7 @@ Reylo runs SQL Server queries on `mssql`. Pass a `ConnectionPool`, or a `Transac
 
 ```ts
 import sql from "mssql";
-import { reylo } from "reylo/mssql";
+import { reylo } from "reylo/adapters/mssql";
 import getUser from "./ss_get_user.sql";
 
 const pool = await new sql.ConnectionPool({

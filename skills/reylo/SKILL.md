@@ -1,6 +1,6 @@
 ---
 name: reylo
-description: "Use in a Rust crate that depends on reylo or a project that imports .sql files with Reylo, which a tsconfig.json whose contentMappers names reylo, a .reylo.yaml file, a reylo dependency or a file reylo generate wrote shows: switching databases, writing or changing a query, running it with a driver's reylo(), as from reylo/pg (its .run(), .try(), .transaction(), .stream(), .batch() or .watch()), binding it with .bindParams(), tracing or logging its queries, fixing an error the type check reports in a .sql file, or evaluating, planning or carrying out a move of a project to Reylo from Prisma. Also use when explicitly asked to review or audit an app's existing SQL with Reylo, even in a project that does not use Reylo."
+description: "Use in a Rust crate that depends on reylo or a project that imports .sql files with Reylo, which a tsconfig.json whose contentMappers names reylo, a .reylo.yaml file, a reylo dependency or a file reylo generate wrote shows: switching databases, writing or changing a query, running it with a driver's reylo(), as from reylo/adapters/pg (its .run(), .try(), .transaction(), .stream(), .batch() or .watch()), binding it with .bindParams(), tracing or logging its queries, fixing an error the type check reports in a .sql file, or evaluating, planning or carrying out a move of a project to Reylo from Prisma. Also use when explicitly asked to review or audit an app's existing SQL with Reylo, even in a project that does not use Reylo."
 ---
 
 # Reylo
@@ -44,7 +44,7 @@ insert into users (name, email) values (:name, :email) returning id, name, email
 
 ```ts
 import pg from "pg";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import createUser, { type Row as User } from "./sql/create_user.sql";
 import getUser from "./sql/get_user.sql";
 
@@ -66,7 +66,7 @@ await db.transaction(async (tx) => {
 });
 ```
 
-Each driver has its own `reylo()`, at a subpath of the package named after it: `reylo/pg`, `reylo/postgres`, `reylo/mysql2`, `reylo/better-sqlite3`, `reylo/d1` and so on (`references/running.md` lists them all). Wrap the project's client once, where it is made, and export the result as `db`. An imported query has no `.run()` of its own.
+Each driver has its own `reylo()`, under `reylo/adapters/` and named after it: `reylo/adapters/pg`, `reylo/adapters/postgres`, `reylo/adapters/mysql2`, `reylo/adapters/better-sqlite3`, `reylo/adapters/d1` and so on (`references/running.md` lists them all). Wrap the project's client once, where it is made, and export the result as `db`. An imported query has no `.run()` of its own.
 
 On an error the database raised, `.run()` throws the driver's own error and `.try()` returns `{ error }`, where a query that succeeds gives `{ value }`. Inside `db.transaction()`, `tx.try()` lets the transaction carry on after such an error, on Postgres too. A query that fails through `tx.run()` on Postgres ends the transaction, so `db.transaction()` throws even where the function caught the error; to undo part of the work, open a transaction inside with `tx.transaction()`. Pass `{ signal }` as the third argument to `.run()` or `.try()` (after `{}` or `undefined` for parameterless queries). A cancelled call rejects with `signal.reason` even on `.try()`, while any other database error still returns `{ error }` (`references/running.md` lists per-driver cancellation).
 
@@ -111,7 +111,7 @@ On an error the database raised, `.run()` throws the driver's own error and `.tr
 ## Running a query
 
 - Make `db` from the project's own database client, with the `reylo()` of its driver: a pool, a client, a transaction or connection taken from one, or a Drizzle connection or Knex instance over one (https://reylo.dev/docs/typescript/api#drivers shows each driver's). Inside an Effect, run it with `effect(query, params)` from `reylo/effect` instead (`references/running.md`). At run time Reylo opens no connection of its own. On Postgres, pass the driver's own object, never a hand-written wrapper with a `query()` or `unsafe()` that calls the pool: `reylo()` refuses any client that isn't from its driver, since a wrapper returns values the driver already converted. Keep a wrapper a `Pool`, as a subclass or a proxy.
-- An app's bundle holds the drivers whose `reylo()` it imports, and no other. Import the one for the driver the project already uses: for a Drizzle connection, that is the driver under Drizzle (`reylo/pg` for `drizzle-orm/node-postgres`), and Knex has its own, `reylo/knex` (https://reylo.dev/docs/typescript/api#drivers).
+- An app's bundle holds the drivers whose `reylo()` it imports, and no other. Import the one for the driver the project already uses: for a Drizzle connection, that is the driver under Drizzle (`reylo/adapters/pg` for `drizzle-orm/node-postgres`), and Knex has its own, `reylo/adapters/knex` (https://reylo.dev/docs/typescript/api#drivers).
 - Call the bundler plugin's `reylo()` separately for each simultaneous Rollup or Rolldown build. A plugin instance can be reused after a build finishes.
 - Set project files and environment values before bundling. webpack and Rspack can emit stale SQL when they change during an `emit` hook; Turbopack checks SQL loads individually. Discard esbuild and Bun output after a failed build, since files may already be written. If Rollup or Rolldown cannot create watch signals, changes to missing project files or a rejected build may need another watched edit. A Rollup watch filter that excludes the retry signal, or an unavailable esbuild retry signal, can also delay a rejected build.
 - The result's shape follows the row count Reylo infers: an array, one row, a row or `null`, or nothing for a write without `returning`. An `insert … select … returning` returns a row per row its `select` returns, so `with input as (select :id::int as id) insert … select … from input` returns one row. On Postgres, a write whose table has a `BEFORE` row trigger is a row or `null` unless every `return` of the trigger's PL/pgSQL returns the row, so look there when a write is unexpectedly nullable.

@@ -1,4 +1,4 @@
-// reylo/sqlite-wasm: @sqlite.org/sqlite-wasm, SQLite in WebAssembly.
+// reylo/adapters/sqlite-wasm: @sqlite.org/sqlite-wasm, SQLite in WebAssembly.
 import { adaptSync, under, type SyncKind } from "../adapter.ts";
 import type { Drizzle, SyncTransaction } from "../adapter-types.ts";
 import { sqliteWasm as driver } from "../drivers-sqlite.ts";

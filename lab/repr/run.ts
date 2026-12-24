@@ -1,5 +1,5 @@
 import postgres from "postgres";
-import { reylo } from "reylo/postgres";
+import { reylo } from "reylo/adapters/postgres";
 import query from "./query.sql";
 // The app sets up postgres.js to build Temporal values for timestamptz, timestamp and date (and
 // their arrays, which postgres parses element by element) and a BigInt for int8. Its own queries

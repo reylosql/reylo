@@ -683,7 +683,7 @@ test("mysql: mysql2 gets an integer parameter's number as a BigInt, which MySQL 
   // A number past 2^53 is the integer the double holds; one with a fraction stays the DOUBLE it is.
   await execute(pool, q, { n: "9007199254740993", u: 2 ** 60, i: 2.5, f: -0, b: false, y: 99, l: 1 });
   assert.deepEqual(executed, [[5n, 0n, 7n, 2.5, true, 0, 10n], [-9007199254740993n, 18446744073709551615n, -1n, 3, 1, 2026, 0n], ["9007199254740993", 1152921504606846976n, 2.5, -0, false, 99, 1n]]);
-  // Through reylo/mysql2-hyperdrive, the BigInt's digits go into the text.
+  // Through reylo/adapters/mysql2-hyperdrive, the BigInt's digits go into the text.
   const sent: string[] = [];
   const refusing = hyperdrive((sql) => (sent.push(sql), []));
   await execute(refusing, q, { n: 9007199254740993n, u: 5, i: 7, f: 2.5, b: true, y: 0, l: 10 });
@@ -697,7 +697,7 @@ test("mysql: mysql2 gets an integer parameter's number as a BigInt, which MySQL 
 const MODE_REFUSAL = /built on a session whose sql_mode is with NO_BACKSLASH_ESCAPES and without ANSI_QUOTES, and this one's is without NO_BACKSLASH_ESCAPES and without ANSI_QUOTES/;
 const MODE_READ = "select @@session.sql_mode, @@session.character_set_client";
 const WIDE_READ = `${MODE_READ}, hex(_binary '中')`;
-/** A mysql2 pool of one connection for reylo/mysql2-hyperdrive, on a server that takes no prepared statement: \`query\` gets each statement's text, and \`session\` is what the connection answers of its sql_mode, its charset, and how it writes a character outside ASCII. */
+/** A mysql2 pool of one connection for reylo/adapters/mysql2-hyperdrive, on a server that takes no prepared statement: \`query\` gets each statement's text, and \`session\` is what the connection answers of its sql_mode, its charset, and how it writes a character outside ASCII. */
 function hyperdrive(query: (sql: string) => unknown[], session: () => [mode: string, charset: string, zhong?: string] = () => ["STRICT_TRANS_TABLES", "utf8mb4", "E4B8AD"], extra: object = {}) {
   const conn = {
     ...mysql2Pool(() => assert.fail("a statement was prepared")),
@@ -712,9 +712,9 @@ function hyperdrive(query: (sql: string) => unknown[], session: () => [mode: str
   return through({ ...conn, ...extra, getConnection: async () => conn }, "mysql2-hyperdrive");
 }
 
-test("mysql: through reylo/mysql2-hyperdrive each value goes into the statement's text, for a server that takes no prepared statement, as Cloudflare Hyperdrive; reylo/mysql2 names it there", async () => {
+test("mysql: through reylo/adapters/mysql2-hyperdrive each value goes into the statement's text, for a server that takes no prepared statement, as Cloudflare Hyperdrive; reylo/adapters/mysql2 names it there", async () => {
   const refusal = Object.assign(new Error("Hyperdrive does not currently support MySQL COM_STMT_PREPARE messages"), { code: "ER_UNKNOWN_COM_ERROR" });
-  await assert.rejects(async () => execute(mysql2Pool(async () => Promise.reject(refusal)), my, { id: 1, name: "ada" }), (e: Error) => /import reylo from reylo\/mysql2-hyperdrive/.test(e.message) && e.cause === refusal);
+  await assert.rejects(async () => execute(mysql2Pool(async () => Promise.reject(refusal)), my, { id: 1, name: "ada" }), (e: Error) => /import reylo from reylo\/adapters\/mysql2-hyperdrive/.test(e.message) && e.cause === refusal);
   // Any other error is the driver's own, one whose statement or value names the refusal too.
   const other = Object.assign(new Error("Unknown column 'nmae' in 'field list'"), { sql: "select 'COM_STMT_PREPARE'" });
   await assert.rejects(async () => execute(mysql2Pool(() => Promise.reject(other)), my, { id: 1, name: "ada" }), (e: unknown) => e === other);
@@ -778,7 +778,7 @@ test("mysql: a BIT wider than one bit is bound as the integer its bits make, a n
   // mysql2's execute() would bind 2^53 as its digits, which MySQL stores in a BIT as text.
   await assert.rejects(async () => execute(pool, bits64, { b: Uint8Array.of(0, 0x20, 0, 0, 0, 0, 0, 0), n: 1 }), (e: Error) => e instanceof TypeError && e.message.startsWith('Parameter "b" is a BIT holding 2^53 or more, which mysql2 binds as its digits'));
   assert.equal(executed.length, 6);
-  // Through reylo/mysql2-hyperdrive, the digits go into the text, which MySQL reads as an integer.
+  // Through reylo/adapters/mysql2-hyperdrive, the digits go into the text, which MySQL reads as an integer.
   const sent: string[] = [];
   const refusing = hyperdrive((sql) => (sent.push(sql), []));
   await execute(refusing, bits64, { b: Uint8Array.of(1), n: 1 });
@@ -854,7 +854,7 @@ test("mysql: through a server that refuses prepared statements, as Cloudflare Hy
     ];
     for (const [name, open] of clients) {
       const client = await open();
-      await assert.rejects(async () => execute(client, q, { id: 1 }), (e: Error) => e.message.includes(`import reylo from reylo/${name}-hyperdrive`));
+      await assert.rejects(async () => execute(client, q, { id: 1 }), (e: Error) => e.message.includes(`import reylo from reylo/adapters/${name}-hyperdrive`));
       through(client, `${name}-hyperdrive`);
       try {
         for (const mode of ["", "NO_BACKSLASH_ESCAPES"]) {
@@ -906,7 +906,7 @@ test("mysql: through a server that refuses prepared statements, as Cloudflare Hy
 
 // mariadb's client shapes, each opened on `connection` with `run` for a statement of the app's own
 // on the session `.run()` takes next: a pool and a Knex instance hold one connection, so that it is.
-// `hyperdrive` runs each through reylo/mariadb-hyperdrive, which takes no Knex instance.
+// `hyperdrive` runs each through reylo/adapters/mariadb-hyperdrive, which takes no Knex instance.
 type MariadbShape = [string, () => Promise<{ client: any; run(sql: string): Promise<unknown>; end(): Promise<unknown> }>];
 function mariadbShapes(connection: Record<string, unknown>, hyperdrive = false): MariadbShape[] {
   const mariadb = driver("mariadb");
@@ -1063,7 +1063,7 @@ test("mysql: PlanetScale, whose own scan finds a statement's placeholders as the
   assert.deepEqual(sent, [text]);
 });
 
-test("mysql: through reylo/mariadb-hyperdrive, mariadb's query() gets each statement with its values written in by Reylo, for the sql_mode the session reads and at the placeholders the build found, and no values of its own", async () => {
+test("mysql: through reylo/adapters/mariadb-hyperdrive, mariadb's query() gets each statement with its values written in by Reylo, for the sql_mode the session reads and at the placeholders the build found, and no values of its own", async () => {
   const sent: string[] = [];
   let session = "STRICT_TRANS_TABLES";
   // An escape() that writes a backslash before every quote, double quote and backslash, as mariadb before 3.5.4 does on every session: no value is written with it.
@@ -1880,7 +1880,7 @@ test("mysql: mariadb 3 runs through its execute(), which binds each value, and a
   assert.deepEqual(calls, ["execute", "execute"]);
   calls.length = 0;
   const { execute: _, ...older } = conn;
-  assert.throws(() => execute(through(older, "mariadb"), my, { id: 1, name: "ada" }), /This mariadb has no execute\(\): Reylo takes mariadb 3 or later, or an earlier one through reylo\/mariadb-hyperdrive/);
+  assert.throws(() => execute(through(older, "mariadb"), my, { id: 1, name: "ada" }), /This mariadb has no execute\(\): Reylo takes mariadb 3 or later, or an earlier one through reylo\/adapters\/mariadb-hyperdrive/);
   assert.deepEqual(await execute(through(older, "mariadb-hyperdrive"), my, { id: 1, name: "ada" }), [row]);
   assert.deepEqual(calls, ["query"]);
 });
@@ -2561,7 +2561,7 @@ test("a client that is not the adapter's is refused where it is wrapped, before 
   const rows = async () => (ran++, { rows: [{ id: "1" }] });
   const refused = (adapter: string, client: unknown, message: RegExp) => assert.throws(() => reyloFor(through((client ?? {}) as object, adapter)), (e: Error) => e instanceof TypeError && message.test(e.message));
   class Kysely { selectFrom() {} executeQuery() {} transaction() {} }
-  refused("pg", new Kysely(), /^This reylo\(\) takes a pg Pool or Client, and was given a Kysely\. Import the reylo\(\) of its driver, such as reylo\/pg, and pass the driver's own client\.$/);
+  refused("pg", new Kysely(), /^This reylo\(\) takes a pg Pool or Client, and was given a Kysely\. Import the reylo\(\) of its driver, such as reylo\/adapters\/pg, and pass the driver's own client\.$/);
   // A wrapper with a pool's query(), which would hand back values its driver already converted, and a pool's connect() without its Client.
   refused("pg", { query: rows }, /takes a pg Pool or Client/);
   refused("pg", { query: rows, connect: async () => ({}) }, /takes a pg Pool or Client/);

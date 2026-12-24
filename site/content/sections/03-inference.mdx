@@ -1876,7 +1876,7 @@ On SQLite, a `with` only reads. So the users and the posts are two statements in
 
 ```ts twoslash tab="main.ts"
 import Database from "better-sqlite3";
-import { reylo } from "reylo/better-sqlite3";
+import { reylo } from "reylo/adapters/better-sqlite3";
 import insertUsers, { type Params } from "./insert_users.sql";
 //                         ^?
 import insertPosts from "./insert_posts.sql";

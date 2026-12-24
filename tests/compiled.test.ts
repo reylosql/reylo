@@ -349,7 +349,7 @@ const wrong: Params = { id: post.id };`,
       "main.ts": `import author from "./author.sql";
 import post from "./post.sql";
 import add from "./add.sql";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 declare const client: Parameters<typeof reylo>[0];
 const db = reylo(client);
 const a = await db.run(author, { id: 1 });
@@ -530,8 +530,8 @@ test("Postgres: an ID list takes its key's IDs on pg and postgres.js, in a fresh
     const { root, tsc } = tscProject(undefined, {
       ...queries,
       ".reylo.yaml": "js: {}\n",
-      "main.ts": `import type { Reylo as Pg } from "reylo/pg";
-import type { Reylo as PostgresJs } from "reylo/postgres";
+      "main.ts": `import type { Reylo as Pg } from "reylo/adapters/pg";
+import type { Reylo as PostgresJs } from "reylo/adapters/postgres";
 import author from "./author.sql";
 import post from "./post.sql";
 import byWriters from "./by_writers.sql";
@@ -839,7 +839,7 @@ const wrong: Params = { id: post.id };`,
 import post from "./post.sql";
 import tag from "./tag.sql";
 import add from "./add.sql";
-declare const db: import("reylo/mysql2").Reylo;
+declare const db: import("reylo/adapters/mysql2").Reylo;
 const a = await db.run(author, { id: 1 });
 const p = await db.run(post, { id: 1 });
 const t = await db.run(tag, { id: "x" });
@@ -1282,7 +1282,7 @@ test("SQLite: a query nothing typed reports its own error alone, not one at each
     "main.ts": [
       `import getUser, { type Row } from "./get_user.sql";`,
       `import listUsers from "./list_users.sql";`,
-      `declare const db: import("reylo/node-sqlite").Reylo;`,
+      `declare const db: import("reylo/adapters/node-sqlite").Reylo;`,
       `export const one: string = db.run(getUser, { id: 1 }).name;`,
       `export const tried = db.try(getUser, { id: 1 }).value?.name;`,
       `declare const row: Row;`,
@@ -1326,7 +1326,7 @@ test("SQLite: a query that takes no parameters takes them left out, {} or undefi
   const files = {
     "list_users.sql": "select id, name from users order by id\n",
     "get_user.sql": "select id, name from users where id = :id\n",
-    "main.ts": [`import listUsers from "./list_users.sql";`, `import getUser from "./get_user.sql";`, `declare const db: import("reylo/libsql").Reylo, sync: import("reylo/node-sqlite").Reylo;`, ...taken, ...refused, ``].join("\n"),
+    "main.ts": [`import listUsers from "./list_users.sql";`, `import getUser from "./get_user.sql";`, `declare const db: import("reylo/adapters/libsql").Reylo, sync: import("reylo/adapters/node-sqlite").Reylo;`, ...taken, ...refused, ``].join("\n"),
   };
   const { tsc } = tscProject("create table users (id integer primary key, name text not null)", files);
   const lines = tsc().map((line) => Number(/^main\.ts\((\d+),/.exec(line)?.[1]));
@@ -1379,7 +1379,7 @@ import label from "./label.sql";
 import either from "./either.sql";
 import cast from "./cast.sql";
 import view from "./view.sql";
-declare const db: import("reylo/node-sqlite").Reylo;
+declare const db: import("reylo/adapters/node-sqlite").Reylo;
 const a = db.run(account, { id: 1 });
 const e = db.run(event, { id: Number("1") });
 if (a && e) {

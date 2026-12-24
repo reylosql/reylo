@@ -1,4 +1,4 @@
-// reylo/slonik: Slonik's pool, connections and transactions.
+// reylo/adapters/slonik: Slonik's pool, connections and transactions.
 import { adapt, type Around, type Kind } from "../adapter.ts";
 import type { AsyncTransaction } from "../adapter-types.ts";
 import { slonik as driver, slonikToken } from "../drivers-postgres.ts";

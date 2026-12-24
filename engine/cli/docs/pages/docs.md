@@ -212,7 +212,7 @@ You can use it like this:
 
 ```ts
 import postgres from "postgres";
-import { reylo } from "reylo/postgres";
+import { reylo } from "reylo/adapters/postgres";
 import getAuthor from "./get_author.sql";
 
 const db = reylo(postgres(process.env.DATABASE_URL!));

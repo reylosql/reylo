@@ -1293,7 +1293,7 @@ test("each driver's reylo() has a subpath of the package, and no other export at
   assert.deepEqual(Object.values(exports).filter((file) => file.startsWith("./src/adapters/")).sort(), files.sort());
   for (const file of files) {
     assert.equal(exports[file.replace("./src/adapters/", "./").replace(/\.ts$/, "")], file);
-    // reylo/mssql imports the app's own mssql, which a checkout doesn't install.
+    // reylo/adapters/mssql imports the app's own mssql, which a checkout doesn't install.
     if (file !== "./src/adapters/mssql.ts") assert.deepEqual(Object.keys(await import(new URL(file, root).href)), ["reylo"], file);
   }
 });

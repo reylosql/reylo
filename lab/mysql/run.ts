@@ -1,5 +1,5 @@
 import mysql from "mysql2/promise";
-import { reylo } from "reylo/mysql2";
+import { reylo } from "reylo/adapters/mysql2";
 import query from "./query.sql";
 import count from "./count.sql";
 import insert from "./insert.sql";

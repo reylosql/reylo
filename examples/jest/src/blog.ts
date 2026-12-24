@@ -1,4 +1,4 @@
-import type { Reylo } from "reylo/better-sqlite3";
+import type { Reylo } from "reylo/adapters/better-sqlite3";
 import createPost from "../queries/create_post.sql";
 import getUser from "../queries/get_user.sql";
 import listPosts from "../queries/list_posts.sql";

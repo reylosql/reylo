@@ -63,7 +63,7 @@ Run queries with `pg` or postgres.js through the pooled connection string:
 
 ```ts
 import pg from "pg";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import getUser from "./get_user.sql";
 
 const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL }));
@@ -79,7 +79,7 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import postgres from "postgres";
-import { reylo } from "reylo/postgres";
+import { reylo } from "reylo/adapters/postgres";
 import getUser from "./get_user.sql";
 
 const db = reylo(postgres(process.env.DATABASE_URL));

@@ -21,7 +21,7 @@ const ADAPTERS = readdirSync(join(ROOT, "src", "adapters")).map((file) => file.r
 /** The package's own subpaths, from the sources: the root last, since an alias takes the paths under it too. */
 const ALIAS: Record<string, string> = Object.fromEntries([
   ...["module", "clauses"].map((name) => [`reylo/${name}`, join(ROOT, "src", `${name}.ts`)]),
-  ...ADAPTERS.map((name) => [`reylo/${name}`, join(ROOT, "src", "adapters", `${name}.ts`)]),
+  ...ADAPTERS.map((name) => [`reylo/adapters/${name}`, join(ROOT, "src", "adapters", `${name}.ts`)]),
   ["reylo", join(ROOT, "src", "index.ts")],
 ]);
 
@@ -63,7 +63,7 @@ async function getUser(dialect: Dialect): Promise<string> {
 }
 /** An app that runs that one query on `adapter`. */
 const app = async (adapter: string) =>
-  bundle(`import { reylo } from "reylo/${adapter}";\nimport getUser from "get_user.sql";\nexport const go = (client) => reylo(client).${adapter === "watch" ? "watch" : "run"}(getUser, { id: 1 });`, queries({ "get_user.sql": await getUser(dialectOf(adapter)) }));
+  bundle(`import { reylo } from "reylo/adapters/${adapter}";\nimport getUser from "get_user.sql";\nexport const go = (client) => reylo(client).${adapter === "watch" ? "watch" : "run"}(getUser, { id: 1 });`, queries({ "get_user.sql": await getUser(dialectOf(adapter)) }));
 
 /** The most bytes each adapter's bundle of one query has, minified, and then gzipped, where a hundred or so are the difference between one zlib and another. */
 const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
@@ -98,6 +98,12 @@ const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "watch": [6800, 3400],
 };
 
+test("every adapter is exported under reylo/adapters/, and nothing else is there", () => {
+  const { exports } = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { exports: Record<string, string> };
+  const found = Object.entries(exports).filter(([key, path]) => key.startsWith("./adapters/") || path.startsWith("./src/adapters/"));
+  assert.deepEqual(Object.fromEntries(found), Object.fromEntries(ADAPTERS.map((name) => [`./adapters/${name}`, `./src/adapters/${name}.ts`])));
+});
+
 test("each adapter's bundle of one query is within its budget", async () => {
   const sizes = await Promise.all(ADAPTERS.map(async (adapter) => {
     const { text } = await app(adapter);
@@ -115,7 +121,7 @@ test("another query adds to a bundle no more than its own module", async () => {
   const columns = columnsOf(["int4", "text", "timestamptz", "jsonb"].map((name) => pg(name)));
   const names = Array.from({ length: 11 }, (_, i) => `q${i}`);
   const modules = Object.fromEntries(await Promise.all(names.map(async (name) => [`${name}.sql`, await codeOf({ dialect: "postgres", source: `src/${name}.sql`, columns, params: [{ name: "id", type: pg("int4") }] })] as const)));
-  const size = async (used: string[]) => (await bundle(`import { reylo } from "reylo/pg";\n${used.map((name) => `import ${name} from "${name}.sql";`).join("\n")}\nexport const all = [reylo, ${used.join(", ")}];`, queries(modules))).text.length;
+  const size = async (used: string[]) => (await bundle(`import { reylo } from "reylo/adapters/pg";\n${used.map((name) => `import ${name} from "${name}.sql";`).join("\n")}\nexport const all = [reylo, ${used.join(", ")}];`, queries(modules))).text.length;
   const [one, eleven] = [await size(names.slice(0, 1)), await size(names)];
   assert.ok((eleven - one) / 10 < modules["q0.sql"]!.length, `each further query adds ${(eleven - one) / 10} bytes, and its module has ${modules["q0.sql"]!.length}`);
 });
@@ -221,7 +227,7 @@ test("a query, its adapter and a count of it run from bundles of their own, each
       // A statement of one text column, whose module reads no number: the count reads its own.
       const module = (await codeOf({ dialect, columns: [{ name: "t", type: TYPES[dialect][1] }], analysis: { outer: {} } })).replace(/^export const (sql|raw) = .*$/gm, `export const $1 = "select 'x' as t";`);
       const query = await written(`${adapter}-query.mjs`, `import q from "q.sql";\nexport { q };`, { "q.sql": module });
-      const own = await written(`${adapter}.mjs`, `export { reylo } from "reylo/${adapter}";`);
+      const own = await written(`${adapter}.mjs`, `export { reylo } from "reylo/adapters/${adapter}";`);
       const out = fresh(`const { q } = await import(${query}), { reylo } = await import(${own}), { count, where } = await import(${clauses});
 ${client}
 const db = reylo(client);

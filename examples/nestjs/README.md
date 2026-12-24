@@ -62,7 +62,7 @@ Node loads the copied `.sql` files at startup through the `reylo/register` prelo
 
 - **Direct `tsc` build:** Compiles with `tsc --runExternalCode` without the Nest CLI and copies `src/queries` into `dist/queries` so `dist/` includes the SQL files.
 - **Decorator metadata:** In `tsconfig.json`, `experimentalDecorators` and `emitDecoratorMetadata` preserve NestJS injection beside `contentMappers`, while `include: ["src"]` excludes `setup.sql`.
-- **Query calls:** On `main`, [`BlogService`](./src/blog.ts) wraps the pool with `reylo()` from `reylo/pg`. It uses `db.run()` for reads and `db.try()` for inserts. The [0.13.0 service](https://github.com/reylosql/reylo/blob/fcec3484100814b5fb62b09a77fd7861b6146252/examples/nestjs/src/blog.ts) calls those methods on the queries instead.
+- **Query calls:** On `main`, [`BlogService`](./src/blog.ts) wraps the pool with `reylo()` from `reylo/adapters/pg`. It uses `db.run()` for reads and `db.try()` for inserts. The [0.13.0 service](https://github.com/reylosql/reylo/blob/fcec3484100814b5fb62b09a77fd7861b6146252/examples/nestjs/src/blog.ts) calls those methods on the queries instead.
 - **Missing users:** Only foreign-key violation `23503` on `posts_user_id_fkey` maps to `404` on insert. Other errors propagate.
 - **Production startup:** Runs `node --env-file-if-exists=.env --import reylo/register dist/main.js`. Deploy `dist/` with your package manifests, run `npm ci --omit=dev`, and provide `DATABASE_URL` at startup.
 - **Editor config:** The `.vscode/` and `.zed/` files point the TypeScript 7 language server at this project's `typescript` package.

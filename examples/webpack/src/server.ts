@@ -1,7 +1,7 @@
 import { createServer, type ServerResponse } from "node:http";
 import { json } from "node:stream/consumers";
 import mysql from "mysql2/promise";
-import { reylo } from "reylo/mysql2";
+import { reylo } from "reylo/adapters/mysql2";
 // Each .sql import is a typed query: the types come from the database (tsconfig.json's content
 // mapper), and webpack turns the file into a module (webpack.config.mjs).
 import getUser from "../queries/get_user.sql";

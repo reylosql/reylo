@@ -1,5 +1,5 @@
-// reylo/drizzle: Drizzle's own Postgres driver, `drizzle-orm/postgres`. A Drizzle database over
-// another driver goes to that driver's adapter.
+// reylo/adapters/drizzle: Drizzle's own Postgres driver, `drizzle-orm/postgres`. A Drizzle database
+// over another driver goes to that driver's adapter.
 import { adapt, under, type Around, type Kind } from "../adapter.ts";
 import type { AsyncTransaction, Drizzle } from "../adapter-types.ts";
 import { drizzlePostgres as driver, isDrizzle } from "../drivers-postgres.ts";

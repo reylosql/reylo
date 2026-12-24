@@ -1,4 +1,4 @@
-// reylo/sql.js: sql.js, SQLite in WebAssembly.
+// reylo/adapters/sql.js: sql.js, SQLite in WebAssembly.
 import { adaptSync, under, type SyncKind } from "../adapter.ts";
 import type { Drizzle, SyncTransaction } from "../adapter-types.ts";
 import { sqlJs as driver } from "../drivers-sqlite.ts";

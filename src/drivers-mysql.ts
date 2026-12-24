@@ -119,7 +119,7 @@ async function onMysql2(m: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
     );
     return mysql2Rows(q, rows, fields, current);
   } catch (error) {
-    throw refusesPrepares(error) ? new Error("This server takes no prepared statement, as Cloudflare Hyperdrive takes none: import reylo from reylo/mysql2-hyperdrive, which writes each value into the statement.", { cause: error }) : error;
+    throw refusesPrepares(error) ? new Error("This server takes no prepared statement, as Cloudflare Hyperdrive takes none: import reylo from reylo/adapters/mysql2-hyperdrive, which writes each value into the statement.", { cause: error }) : error;
   }
 }
 
@@ -171,14 +171,14 @@ export const mariadb: Driver<"mysql"> = {
   dialect: "mysql",
   label: "a mariadb pool or connection",
   is(c) {
-    if (isMariadb(c) && typeof c.execute !== "function") throw new TypeError("This mariadb has no execute(): Reylo takes mariadb 3 or later, or an earlier one through reylo/mariadb-hyperdrive, which writes each value into the statement.");
+    if (isMariadb(c) && typeof c.execute !== "function") throw new TypeError("This mariadb has no execute(): Reylo takes mariadb 3 or later, or an earlier one through reylo/adapters/mariadb-hyperdrive, which writes each value into the statement.");
     return isMariadb(c);
   },
   async run(c, q, bound) {
     try {
       return mariadbRows(q, await answer((done) => c.execute(mariadbOptions(c, q, sent(q, bound.text)), bound.values.map(mariadbValue), done)), true);
     } catch (error) {
-      throw refusesPrepares(error) ? new Error("This server takes no prepared statement, as Cloudflare Hyperdrive takes none: import reylo from reylo/mariadb-hyperdrive, which writes each value into the statement.", { cause: error }) : error;
+      throw refusesPrepares(error) ? new Error("This server takes no prepared statement, as Cloudflare Hyperdrive takes none: import reylo from reylo/adapters/mariadb-hyperdrive, which writes each value into the statement.", { cause: error }) : error;
     }
   },
 };

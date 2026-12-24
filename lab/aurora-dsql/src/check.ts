@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { DsqlSigner } from "@aws-sdk/dsql-signer";
 import pg from "pg";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import addBook from "../queries/add_book.sql";
 import booksByAuthor from "../queries/books_by_author.sql";
 import createAuthor from "../queries/create_author.sql";

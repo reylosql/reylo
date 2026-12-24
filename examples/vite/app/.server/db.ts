@@ -1,5 +1,5 @@
 import pg from "pg";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 
 // Without it, pg would connect to its own defaults (localhost:5432) instead of failing.
 const url = process.env["DATABASE_URL"];

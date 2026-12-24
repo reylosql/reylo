@@ -1,4 +1,4 @@
-// reylo/sqlite3: the sqlite3 package, whose database answers through callbacks.
+// reylo/adapters/sqlite3: the sqlite3 package, whose database answers through callbacks.
 import { adapt, type Kind } from "../adapter.ts";
 import type { AsyncTransaction } from "../adapter-types.ts";
 import { sqlite3 as driver } from "../drivers-sqlite.ts";

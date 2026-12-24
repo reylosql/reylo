@@ -28,7 +28,7 @@ Import the generated queries directly from that file:
 
 ```ts
 import postgres from "postgres";
-import { reylo } from "reylo/postgres";
+import { reylo } from "reylo/adapters/postgres";
 import { getUser } from "./queries.ts";
 
 const db = reylo(postgres(process.env.DATABASE_URL!));

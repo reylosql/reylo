@@ -310,7 +310,7 @@ const outcomes: Outcome[] = cases.map((c) => {
   const errs = byLine.get(c.line);
   const actual = errs ? "rejected" : "accepted";
   const verdict = actual === c.expect ? "ok" : actual === "accepted" ? "wrongly accepted" : "wrongly rejected";
-  return { pkg: c.entry.pkg, shape: c.entry.shape, adapter: c.entry.adapter, ...(c.other && { other: c.other }), check: c.other ? `passed to reylo/${c.other}` : c.check, expect: c.expect, actual, verdict, ...(errs ? { message: errs.join(" / ").slice(0, 400) } : {}), ...(c.entry.note ? { note: c.entry.note } : {}) };
+  return { pkg: c.entry.pkg, shape: c.entry.shape, adapter: c.entry.adapter, ...(c.other && { other: c.other }), check: c.other ? `passed to reylo/adapters/${c.other}` : c.check, expect: c.expect, actual, verdict, ...(errs ? { message: errs.join(" / ").slice(0, 400) } : {}), ...(c.entry.note ? { note: c.entry.note } : {}) };
 });
 const wrong = outcomes.filter((o) => o.verdict !== "ok");
 const summary = `${outcomes.length} cases over ${entries.length} client types: ${outcomes.filter((o) => o.verdict === "ok").length} as expected, ${outcomes.filter((o) => o.verdict === "wrongly accepted").length} wrongly accepted, ${outcomes.filter((o) => o.verdict === "wrongly rejected").length} wrongly rejected${stray.length ? `; ${stray.length} diagnostics outside the case lines (the harness itself is broken, see .out/tsc.log)` : ""}.`;
@@ -328,7 +328,7 @@ md.push("", "## Every case", "", `Each client is also passed to each of the ${Ob
 const verdictCell = (ok: boolean, verdict: string) => (ok ? "ok" : verdict.toUpperCase());
 for (const e of entries) {
   const mine = outcomes.filter((o) => o.pkg === e.pkg && o.shape === e.shape);
-  const adapterCell = e.adapter === null ? "none" : `reylo/${e.adapter}`;
+  const adapterCell = e.adapter === null ? "none" : `reylo/adapters/${e.adapter}`;
   for (const o of mine) if (!o.other) md.push(`| ${cell(o.pkg)} | ${cell(o.shape)} | ${adapterCell} | ${cell(o.check)} | ${o.expect} | ${o.actual} | ${verdictCell(o.verdict === "ok", o.verdict)} |`);
   const others = mine.filter((o) => o.other);
   const takes = (which: "expect" | "actual") => others.filter((o) => o[which] === "accepted").map((o) => o.other).join(", ") || "none";

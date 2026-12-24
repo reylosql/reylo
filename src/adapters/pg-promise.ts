@@ -1,4 +1,4 @@
-// reylo/pg-promise: pg-promise's database, tasks and transactions.
+// reylo/adapters/pg-promise: pg-promise's database, tasks and transactions.
 import { adapt, type Around, type Kind } from "../adapter.ts";
 import type { AsyncTransaction } from "../adapter-types.ts";
 import { pgPromise as driver } from "../drivers-postgres.ts";

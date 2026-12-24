@@ -1,7 +1,7 @@
 // CommonJS: Jest's own require() loads the .sql file.
 const { DatabaseSync } = require("node:sqlite");
 const { join } = require("node:path");
-const { reylo } = require("reylo/node-sqlite");
+const { reylo } = require("reylo/adapters/node-sqlite");
 const query = require("./query.sql").default;
 
 test("a .sql file required by a CommonJS test runs", () => {

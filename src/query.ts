@@ -86,7 +86,7 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    * a query with a filter or sort from `.extend()` in the final SQL. A count omits sorts.
    */
   readonly readOnly: boolean;
-  /** Standard Query's `query`: a driver that supports Standard Query runs the import with the same input and output as an adapter does. A ClickHouse query maps no values, and runs through reylo/clickhouse alone (src/standard-query.ts). */
+  /** Standard Query's `query`: a driver that supports Standard Query runs the import with the same input and output as an adapter does. A ClickHouse query maps no values, and runs through reylo/adapters/clickhouse alone (src/standard-query.ts). */
   readonly "~standard": StandardQueryV1.Props<Params, Result<Row, C>, D> & { readonly query: { readonly cardinality: C; output(rows: readonly Record<string, unknown>[]): Result<Row, C> } };
   readonly "~reylo": ReyloTypes<Params, Row, C, E>;
   /**

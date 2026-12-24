@@ -8,7 +8,7 @@ Write a query in a `.sql` file, import it, and run it with your database driver.
 
 ```ts
 import postgres from "postgres";
-import { reylo } from "reylo/postgres";
+import { reylo } from "reylo/adapters/postgres";
 import getUser from "./get_user.sql";
 
 const db = reylo(postgres(process.env.DATABASE_URL!));
@@ -33,7 +33,7 @@ Wrap your database client once with its driver's `reylo()`.
 
 ```ts
 import pg from "pg";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import getUser from "./get_user.sql";
 
 const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL! }));
@@ -45,7 +45,7 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import postgres from "postgres";
-import { reylo } from "reylo/postgres";
+import { reylo } from "reylo/adapters/postgres";
 import getUser from "./get_user.sql";
 
 const db = reylo(postgres(process.env.DATABASE_URL!));
@@ -57,7 +57,7 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import { SQL } from "bun";
-import { reylo } from "reylo/bun-sql";
+import { reylo } from "reylo/adapters/bun-sql";
 import getUser from "./get_user.sql";
 
 const db = reylo(new SQL(process.env.DATABASE_URL!));
@@ -69,7 +69,7 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import { PGlite } from "@electric-sql/pglite";
-import { reylo } from "reylo/pglite";
+import { reylo } from "reylo/adapters/pglite";
 import getUser from "./get_user.sql";
 
 const db = reylo(new PGlite("./pgdata"));
@@ -81,10 +81,10 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import { neon } from "@neondatabase/serverless";
-import { reylo } from "reylo/neon";
+import { reylo } from "reylo/adapters/neon";
 import getUser from "./get_user.sql";
 
-// each query over HTTP; its Pool, over a WebSocket, goes to reylo/pg
+// each query over HTTP; its Pool, over a WebSocket, goes to reylo/adapters/pg
 const db = reylo(neon(process.env.DATABASE_URL!));
 
 const user = await db.run(getUser, { id: 1 });
@@ -94,7 +94,7 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import pgPromise from "pg-promise";
-import { reylo } from "reylo/pg-promise";
+import { reylo } from "reylo/adapters/pg-promise";
 import getUser from "./get_user.sql";
 
 const pgp = pgPromise();
@@ -107,7 +107,7 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import { createPool } from "slonik";
-import { reylo } from "reylo/slonik";
+import { reylo } from "reylo/adapters/slonik";
 import getUser from "./get_user.sql";
 
 const db = reylo(await createPool(process.env.DATABASE_URL!));
@@ -120,7 +120,7 @@ const user = await db.run(getUser, { id: 1 });
 ```ts
 // deprecated on npm; type-checked against Reylo, not run in its tests
 import { sql } from "@vercel/postgres";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import getUser from "./get_user.sql";
 
 const db = reylo(sql);
@@ -132,7 +132,7 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import { Pool } from "drizzle-orm/postgres/client";
-import { reylo } from "reylo/drizzle";
+import { reylo } from "reylo/adapters/drizzle";
 import getUser from "./get_user.sql";
 
 const db = reylo(new Pool({ url: process.env.DATABASE_URL! }));
@@ -144,7 +144,7 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import { drizzle } from "drizzle-orm/node-postgres";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import getUser from "./get_user.sql";
 
 // the entry point of the driver under Drizzle: here, pg
@@ -157,7 +157,7 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import knex from "knex";
-import { reylo } from "reylo/knex";
+import { reylo } from "reylo/adapters/knex";
 import getUser from "./get_user.sql";
 
 const db = reylo(knex({ client: "pg", connection: process.env.DATABASE_URL! }));
@@ -188,7 +188,7 @@ await Effect.runPromise(program.pipe(Effect.provide(db)));
 
 ```ts
 import mysql from "mysql2/promise";
-import { reylo } from "reylo/mysql2";
+import { reylo } from "reylo/adapters/mysql2";
 import getUser from "./get_user.sql";
 
 const db = reylo(mysql.createPool(process.env.DATABASE_URL!));
@@ -201,7 +201,7 @@ const user = await db.run(getUser, { id: 1 });
 ```ts
 // mariadb takes only a mariadb:// URL, which Reylo reads as MySQL
 import mariadb from "mariadb";
-import { reylo } from "reylo/mariadb";
+import { reylo } from "reylo/adapters/mariadb";
 import getUser from "./get_user.sql";
 
 const db = reylo(mariadb.createPool(process.env.DATABASE_URL!));
@@ -213,7 +213,7 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import { connect } from "@planetscale/database";
-import { reylo } from "reylo/planetscale";
+import { reylo } from "reylo/adapters/planetscale";
 import getUser from "./get_user.sql";
 
 const db = reylo(connect({ url: process.env.DATABASE_URL! }));
@@ -225,7 +225,7 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import { SQL } from "bun";
-import { reylo } from "reylo/bun-sql";
+import { reylo } from "reylo/adapters/bun-sql";
 import getUser from "./get_user.sql";
 
 const db = reylo(new SQL(process.env.DATABASE_URL!));
@@ -237,7 +237,7 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import { drizzle } from "drizzle-orm/mysql2";
-import { reylo } from "reylo/mysql2";
+import { reylo } from "reylo/adapters/mysql2";
 import getUser from "./get_user.sql";
 
 // the entry point of the driver under Drizzle: here, mysql2
@@ -250,7 +250,7 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import knex from "knex";
-import { reylo } from "reylo/knex";
+import { reylo } from "reylo/adapters/knex";
 import getUser from "./get_user.sql";
 
 const db = reylo(knex({ client: "mysql2", connection: process.env.DATABASE_URL! }));
@@ -281,7 +281,7 @@ await Effect.runPromise(program.pipe(Effect.provide(db)));
 
 ```ts
 import Database from "better-sqlite3";
-import { reylo } from "reylo/better-sqlite3";
+import { reylo } from "reylo/adapters/better-sqlite3";
 import getUser from "./get_user.sql";
 
 const db = reylo(new Database("app.db"));
@@ -293,7 +293,7 @@ const user = db.run(getUser, { id: 1 });
 
 ```ts
 import { DatabaseSync } from "node:sqlite";
-import { reylo } from "reylo/node-sqlite";
+import { reylo } from "reylo/adapters/node-sqlite";
 import getUser from "./get_user.sql";
 
 const db = reylo(new DatabaseSync("app.db"));
@@ -305,7 +305,7 @@ const user = db.run(getUser, { id: 1 });
 
 ```ts
 import { Database } from "bun:sqlite";
-import { reylo } from "reylo/bun-sqlite";
+import { reylo } from "reylo/adapters/bun-sqlite";
 import getUser from "./get_user.sql";
 
 const db = reylo(new Database("app.db"));
@@ -317,7 +317,7 @@ const user = db.run(getUser, { id: 1 });
 
 ```ts
 import { SQL } from "bun";
-import { reylo } from "reylo/bun-sql";
+import { reylo } from "reylo/adapters/bun-sql";
 import getUser from "./get_user.sql";
 
 const db = reylo(new SQL({ adapter: "sqlite", filename: "app.db" }));
@@ -329,7 +329,7 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import { createClient } from "@libsql/client";
-import { reylo } from "reylo/libsql";
+import { reylo } from "reylo/adapters/libsql";
 import getUser from "./get_user.sql";
 
 const db = reylo(createClient({ url: "file:app.db" }));
@@ -341,7 +341,7 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import { connect } from "@tursodatabase/database";
-import { reylo } from "reylo/turso";
+import { reylo } from "reylo/adapters/turso";
 import getUser from "./get_user.sql";
 
 const db = reylo(await connect("app.db"));
@@ -353,7 +353,7 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import sqlite3InitModule from "@sqlite.org/sqlite-wasm";
-import { reylo } from "reylo/sqlite-wasm";
+import { reylo } from "reylo/adapters/sqlite-wasm";
 import getUser from "./get_user.sql";
 
 const sqlite3 = await sqlite3InitModule();
@@ -366,7 +366,7 @@ const user = db.run(getUser, { id: 1 });
 
 ```ts
 import type { D1Database } from "@cloudflare/workers-types";
-import { reylo } from "reylo/d1";
+import { reylo } from "reylo/adapters/d1";
 import getUser from "./get_user.sql";
 
 export default {
@@ -381,7 +381,7 @@ export default {
 
 ```ts
 import { DurableObject } from "cloudflare:workers";
-import { reylo } from "reylo/durable-objects";
+import { reylo } from "reylo/adapters/durable-objects";
 import getUser from "./get_user.sql";
 
 export class Board extends DurableObject {
@@ -397,7 +397,7 @@ export class Board extends DurableObject {
 
 ```ts
 import sqlite3 from "sqlite3";
-import { reylo } from "reylo/sqlite3";
+import { reylo } from "reylo/adapters/sqlite3";
 import getUser from "./get_user.sql";
 
 const db = reylo(new sqlite3.Database("app.db"));
@@ -410,7 +410,7 @@ const user = await db.run(getUser, { id: 1 });
 ```ts
 import { open } from "sqlite";
 import sqlite3 from "sqlite3";
-import { reylo } from "reylo/sqlite";
+import { reylo } from "reylo/adapters/sqlite";
 import getUser from "./get_user.sql";
 
 const db = reylo(await open({ filename: "app.db", driver: sqlite3.Database }));
@@ -422,7 +422,7 @@ const user = await db.run(getUser, { id: 1 });
 
 ```ts
 import { drizzle } from "drizzle-orm/better-sqlite3";
-import { reylo } from "reylo/better-sqlite3";
+import { reylo } from "reylo/adapters/better-sqlite3";
 import getUser from "./get_user.sql";
 
 // the entry point of the driver under Drizzle: here, better-sqlite3
@@ -435,7 +435,7 @@ const user = db.run(getUser, { id: 1 });
 
 ```ts
 import knex from "knex";
-import { reylo } from "reylo/knex";
+import { reylo } from "reylo/adapters/knex";
 import getUser from "./get_user.sql";
 
 const db = reylo(knex({ client: "better-sqlite3", connection: { filename: "app.db" } }));
@@ -464,7 +464,7 @@ await Effect.runPromise(program.pipe(Effect.provide(db)));
 
 ```ts
 import { createClient } from "@clickhouse/client";
-import { reylo } from "reylo/clickhouse";
+import { reylo } from "reylo/adapters/clickhouse";
 import getUser from "./get_user.sql";
 
 const db = reylo(createClient({ url: process.env.CLICKHOUSE_URL }));
@@ -480,7 +480,7 @@ The `@clickhouse/client-web` client takes the same queries ([ClickHouse](https:/
 
 ```ts
 import sql from "mssql";
-import { reylo } from "reylo/mssql";
+import { reylo } from "reylo/adapters/mssql";
 import getUser from "./get_user.sql";
 
 const pool = await new sql.ConnectionPool({
@@ -519,7 +519,7 @@ Synchronous SQLite drivers return the result directly, with no promise to await:
 
 ```ts
 import Database from "better-sqlite3";
-import { reylo } from "reylo/better-sqlite3";
+import { reylo } from "reylo/adapters/better-sqlite3";
 import getUser from "./get_user.sql";
 
 const db = reylo(new Database("app.db"));
@@ -737,7 +737,7 @@ An inner transaction runs on a savepoint. So does `tx.try()` on Postgres, where 
 To write a helper that accepts either `db` or a transaction, type its parameter as `Transaction`:
 
 ```ts
-import type { Transaction } from "reylo/postgres";
+import type { Transaction } from "reylo/adapters/postgres";
 import createUser from "./create_user.sql";
 
 const addPair = async (tx: Transaction) => {
@@ -760,7 +760,7 @@ To run queries in a transaction your driver opened, wrap the client it gives you
 
 ```ts
 import postgres from "postgres";
-import { reylo } from "reylo/postgres";
+import { reylo } from "reylo/adapters/postgres";
 import createUser from "./create_user.sql";
 
 const sql = postgres(process.env.DATABASE_URL!);
@@ -784,7 +784,7 @@ On `pg` and postgres.js, `.stream()` reads a query's rows a page at a time:
 
 ```ts
 import pg from "pg";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import userPosts from "./user_posts.sql";
 
 const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL! }));
@@ -797,7 +797,7 @@ for await (const post of db.stream(userPosts, { user_id: 1 })) {
 
 ```ts
 import postgres from "postgres";
-import { reylo } from "reylo/postgres";
+import { reylo } from "reylo/adapters/postgres";
 import userPosts from "./user_posts.sql";
 
 const db = reylo(postgres(process.env.DATABASE_URL!));
@@ -810,7 +810,7 @@ The first page returns 128 rows, and later pages target about 4 MB. Pass a fixed
 
 ```ts
 import pg from "pg";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import userPosts from "./user_posts.sql";
 
 const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL! }));
@@ -835,7 +835,7 @@ On a driver with a batch of its own, `.batch()` runs several queries in one requ
 
 ```ts
 import { neon } from "@neondatabase/serverless";
-import { reylo } from "reylo/neon";
+import { reylo } from "reylo/adapters/neon";
 import createUser from "./create_user.sql";
 import getUser from "./get_user.sql";
 
@@ -851,7 +851,7 @@ const [, user] = await db.batch([
 
 ```ts
 import { createClient } from "@libsql/client";
-import { reylo } from "reylo/libsql";
+import { reylo } from "reylo/adapters/libsql";
 import createUser from "./create_user.sql";
 import getUser from "./get_user.sql";
 
@@ -887,10 +887,10 @@ Batch behavior:
 
 ## `.watch()` (preview)
 
-Some clients keep a query's result live. With [kybersql](https://kybersql.com), `.watch()` is beside `.run()`; any other client that implements Standard Watch goes to `reylo/watch`:
+Some clients keep a query's result live. With [kybersql](https://kybersql.com), `.watch()` is beside `.run()`; any other client that implements Standard Watch goes to `reylo/adapters/watch`:
 
 ```ts
-import { reylo } from "reylo/watch";
+import { reylo } from "reylo/adapters/watch";
 import getUser from "./get_user.sql";
 
 const live = reylo(client);

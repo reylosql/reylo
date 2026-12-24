@@ -1,5 +1,5 @@
 import type { Json } from "reylo";
-import { reylo, type Client } from "reylo/pg";
+import { reylo, type Client } from "reylo/adapters/pg";
 // A snapshot of what reylo's Postgres analysis produces for one statement form per file.
 // Every type below is what the engine emits (the file type-checks green), and a
 // `// WRONG: expected <X>` would mark a place where that is still weaker than the database's

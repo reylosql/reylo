@@ -1,4 +1,4 @@
-// reylo/mysql2: mysql2, from its promise and its callback API.
+// reylo/adapters/mysql2: mysql2, from its promise and its callback API.
 import { adapt, under } from "../adapter.ts";
 import type { AsyncTransaction, Drizzle } from "../adapter-types.ts";
 import { mysql2 } from "../drivers-mysql.ts";

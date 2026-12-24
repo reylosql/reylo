@@ -1,4 +1,4 @@
-import { reylo, type Client } from "reylo/clickhouse";
+import { reylo, type Client } from "reylo/adapters/clickhouse";
 import query, * as q from "./query.sql";
 import type { Row, Params } from "./query.sql";
 import count, { type Row as CountRow, type Params as CountParams } from "./count.sql";

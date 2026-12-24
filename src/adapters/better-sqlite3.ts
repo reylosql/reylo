@@ -1,4 +1,5 @@
-// reylo/better-sqlite3: better-sqlite3, and the databases with its API: libsql's and Turso's compat one.
+// reylo/adapters/better-sqlite3: better-sqlite3, and the databases with its API: libsql's and
+// Turso's compat one.
 import { adaptSync, under, type SyncKind } from "../adapter.ts";
 import type { Drizzle, SyncTransaction } from "../adapter-types.ts";
 import { syncSqlite as driver } from "../drivers-sqlite.ts";

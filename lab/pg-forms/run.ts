@@ -2,7 +2,7 @@
 // so the inferred type can be compared with what a driver actually hands back.
 // node --env-file=.env --import ../../src/register.ts run.ts
 import postgres from "postgres";
-import { reylo } from "reylo/postgres";
+import { reylo } from "reylo/adapters/postgres";
 import jsonAgg from "./json_agg.sql";
 import arrays from "./arrays.sql";
 import rows from "./rows.sql";

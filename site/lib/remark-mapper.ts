@@ -94,11 +94,11 @@ export const DIALECT_NAME: Record<Dialect, DialectName> = { postgres: 'Postgres'
 export const SHARED: readonly Dialect[] = ['postgres', 'mysql', 'sqlite', 'sqlserver'];
 /** What an example calls `db`: `reylo()` on the client Basic usage builds in each dialect. */
 const CLIENT: Record<Dialect, string> = {
-  postgres: 'import("reylo/postgres").Reylo',
-  mysql: 'import("reylo/mysql2").Reylo',
-  sqlite: 'import("reylo/better-sqlite3").Reylo',
-  sqlserver: 'import("reylo/mssql").Reylo',
-  clickhouse: 'import("reylo/clickhouse").Reylo',
+  postgres: 'import("reylo/adapters/postgres").Reylo',
+  mysql: 'import("reylo/adapters/mysql2").Reylo',
+  sqlite: 'import("reylo/adapters/better-sqlite3").Reylo',
+  sqlserver: 'import("reylo/adapters/mssql").Reylo',
+  clickhouse: 'import("reylo/adapters/clickhouse").Reylo',
 };
 /** A tab or panel value or a meta attribute naming a dialect, in any case. */
 const dialectOf = (value: unknown): Dialect | undefined => (typeof value === 'string' ? DIALECT_OF[value.toLowerCase()] : undefined);

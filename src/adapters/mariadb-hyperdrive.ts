@@ -1,6 +1,6 @@
-// reylo/mariadb-hyperdrive: the mariadb package where the server takes no prepared statement, as
-// Cloudflare Hyperdrive takes none, and mariadb 2, which prepares none. Reylo writes each value into
-// the statement itself (src/mysql-text.ts).
+// reylo/adapters/mariadb-hyperdrive: the mariadb package where the server takes no prepared
+// statement, as Cloudflare Hyperdrive takes none, and mariadb 2, which prepares none. Reylo writes
+// each value into the statement itself (src/mysql-text.ts).
 import { adapt } from "../adapter.ts";
 import { mariadbKind } from "../mysql-kind.ts";
 import { mariadbText } from "../mysql-text.ts";

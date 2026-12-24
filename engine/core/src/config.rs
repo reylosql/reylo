@@ -537,7 +537,7 @@ fn error(text: &str, start: usize, message: &str) -> ConfigError {
     } else if message.starts_with("unknown field `cli`,") {
         "unknown field `cli`: the section said which files reylo generate analyzed, and went with it in 0.8.0; delete it".to_string()
     } else if message.contains("unknown field `drivers`,") {
-        "unknown field `drivers`: a query runs on the adapter its app imports, such as reylo/pg, so a bundle holds that driver's code alone; delete it".to_string()
+        "unknown field `drivers`: a query runs on the adapter its app imports, such as reylo/adapters/pg, so a bundle holds that driver's code alone; delete it".to_string()
     } else {
         message.to_string()
     };
@@ -1110,7 +1110,7 @@ mod tests {
         assert_eq!(serde_json::to_value(parse("js:\n  codecs:\n    set: Set\n    bytes: Uint8Array\n").unwrap()).unwrap(), serde_json::json!({ "js": { "codecs": { "set": "Set", "bytes": "Uint8Array" } } }));
         assert_eq!(serde_json::to_value(parse("js:\n  codecs: {}\n").unwrap()).unwrap(), serde_json::json!({}));
         // The drivers a query's module held were named there once.
-        assert_eq!(parse("js:\n  drivers: [d1, node:sqlite]\n").unwrap_err().message, "unknown field `drivers`: a query runs on the adapter its app imports, such as reylo/pg, so a bundle holds that driver's code alone; delete it");
+        assert_eq!(parse("js:\n  drivers: [d1, node:sqlite]\n").unwrap_err().message, "unknown field `drivers`: a query runs on the adapter its app imports, such as reylo/adapters/pg, so a bundle holds that driver's code alone; delete it");
         // A family or a type the section does not know is an error that names what it takes.
         // A decimal library is named by its package.
         for (library, codec) in [("decimal.js", DecimalCodec::DecimalJs), ("bignumber.js", DecimalCodec::BigNumberJs), ("big.js", DecimalCodec::BigJs)] {

@@ -74,7 +74,7 @@ Await a query in a server component. Route handlers and server actions run queri
 // @jsx: react-jsx
 // @filename: next.d.ts
 declare module "@/lib/db" {
-  import type { Reylo } from "reylo/postgres";
+  import type { Reylo } from "reylo/adapters/postgres";
   export const db: Reylo;
 }
 // @filename: page.tsx
@@ -112,7 +112,7 @@ A client component can't import a query. Run it in a server component, and pass 
 // @jsx: react-jsx
 // @filename: next.d.ts
 declare module "@/lib/db" {
-  import type { Reylo } from "reylo/postgres";
+  import type { Reylo } from "reylo/adapters/postgres";
   export const db: Reylo;
 }
 // @filename: post-list.tsx

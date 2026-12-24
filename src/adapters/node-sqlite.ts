@@ -1,4 +1,4 @@
-// reylo/node-sqlite: node:sqlite.
+// reylo/adapters/node-sqlite: node:sqlite.
 import { adaptSync, under, type SyncKind } from "../adapter.ts";
 import type { Drizzle, SyncTransaction } from "../adapter-types.ts";
 import { syncSqlite as driver } from "../drivers-sqlite.ts";

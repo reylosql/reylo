@@ -1,4 +1,5 @@
-// What reylo/postgres and reylo/kybersql share: a transaction on a client with postgres.js's API.
+// What reylo/adapters/postgres and reylo/adapters/kybersql share: a transaction on a client with
+// postgres.js's API.
 import type { Around, Kind } from "./adapter.ts";
 import { going } from "./cancel.ts";
 import { postgresJs as driver } from "./drivers-postgres.ts";

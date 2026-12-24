@@ -1,4 +1,4 @@
-// reylo/durable-objects: a Cloudflare Durable Object's own SQLite database.
+// reylo/adapters/durable-objects: a Cloudflare Durable Object's own SQLite database.
 import { adaptSync, under, type SyncKind } from "../adapter.ts";
 import type { Drizzle, SyncTransaction } from "../adapter-types.ts";
 import { durableObject as driver } from "../drivers-sqlite.ts";

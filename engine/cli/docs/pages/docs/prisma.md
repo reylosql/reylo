@@ -29,7 +29,7 @@ Write a query in a `.sql` file, import it, and run it against the same `DATABASE
 
 ```ts
 import pg from "pg";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import getUser from "./get_user.sql";
 
 const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL! }));
@@ -83,7 +83,7 @@ With `pg`, attach an `error` listener to the pool. Prisma's adapter attached one
 
 ```ts
 import pg from "pg";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
 pool.on("error", (err) => {

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createClient } from "@clickhouse/client";
-import { reylo } from "reylo/clickhouse";
+import { reylo } from "reylo/adapters/clickhouse";
 import createPost from "../queries/create_post.sql";
 import getUser from "../queries/get_user.sql";
 import listPosts from "../queries/list_posts.sql";
