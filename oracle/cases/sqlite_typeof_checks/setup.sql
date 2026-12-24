@@ -31,9 +31,11 @@ create table stays (
   cost money,
   guest uuid not null check (typeof(guest) = 'blob'),
   room guid not null check (typeof(room) = 'blob'),
-  ref guid
+  ref guid,
+  nights decimal not null check (typeof(nights) = 'integer'),
+  raw blob
 );
 insert into stays values
-  (1, '2026-12-24T09:00:00+00:00', 1797843600, '2026-12-24', 5, 1.5, x'0123456789abcdef0123456789abcdef', x'0a0b0c0d', 'r-1'),
-  (2, '2026-12-25 10:00:00', '2026-12-26', 20261225, 7, 'free', x'ffffffffffffffffffffffffffffffff', x'', x'0123456789abcdef0123456789abcdef'),
-  (3, 'soon', null, 'day', -3, null, x'00', x'01', 12);
+  (1, '2026-12-24T09:00:00+00:00', 1797843600, '2026-12-24', 5, 1.5, x'0123456789abcdef0123456789abcdef', x'0a0b0c0d', 'r-1', 5, x'0123456789abcdef0123456789abcdef'),
+  (2, '2026-12-25 10:00:00', '2026-12-26', 20261225, 7, 'free', x'ffffffffffffffffffffffffffffffff', x'', x'0123456789abcdef0123456789abcdef', 9007199254740993, null),
+  (3, 'soon', null, 'day', -3, null, x'00', x'01', 12, 0, x'0a0b0c0d');

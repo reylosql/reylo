@@ -15,12 +15,16 @@ mixed_union.sql: many () -> { whole: int64 | float(11,52) }
 mixed_unions.sql: many () -> { at: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
 mixed_update.sql: at_most_one (now: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), id: int64) -> { began: timestamptz(UTF-8, ill-formed), ended: datetime(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
 mixed_values.sql: many () -> { a: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), b: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), c: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, d: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), e: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), f: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, g: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), h: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, i: numeric, j: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
+no_one_type.sql: many (x: unknown) -> {  } !! reylo3: The parameter :x is timestamptz(UTF-8, ill-formed) here and uuid at its first use: cast each use to one type, as in :x::timestamptz, or select it once in a with and read it from there.
 number_params.sql: many (whole: decimal(10, 2), part: money, note: currency(UTF-8, ill-formed), step: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { id: INTEGER }
 one_param_two_columns.sql: many (id: uuid(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { id: INTEGER }
 passed_on.sql: one () -> { last: uuid?, root: uuid?, first: timestamptz(UTF-8, ill-formed)? }
 slices.sql: many (first: bytes) -> { head: bytes?, day: string(UTF-8, ill-formed) }
+three_columns.sql: many (id: bytes) -> { id: INTEGER }
+three_columns_reversed.sql: many (id: bytes) -> { id: INTEGER }
 two_classes.sql: many (x: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { id: INTEGER }
-two_names.sql: many (id: bytes) -> { id: INTEGER }
+two_integers.sql: many (low: NUMERIC, at: NUMERIC) -> { id: INTEGER, either: numeric }
+two_names.sql: many (id: NUMERIC) -> { id: INTEGER }
 union_checked.sql: many () -> { id: uuid? }
 union_unchecked.sql: many () -> { id: uuid(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
 update_param.sql: at_most_one (parent: uuid?, id: uuid) -> { parent: uuid? }

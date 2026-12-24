@@ -238,9 +238,12 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         }
         // The parameter takes the narrowest of its uses' types, the one whose values every other
         // use takes, and null only where every use does. Two uses where neither type holds the
-        // other's values have no such type, and the later of them is an error.
+        // other's values have no such type, and the later of them is an error. SQLite's columns of
+        // NUMERIC affinity store any kind of value, so uses beside those alone agree, whatever kind a
+        // CHECK keeps each to, on what the statement reads the parameter as.
         let fits = |a: &Type, b: &Type| within(a, b) || one_storage(a, b, dialect);
-        let narrowest = typed.iter().find(|(_, p)| typed.iter().all(|(_, other)| fits(&p.ty, &other.ty)));
+        let alike = dialect == Dialect::Sqlite && typed.iter().all(|(_, p)| of_numeric_affinity(&p.ty));
+        let narrowest = typed.iter().find(|(_, p)| alike || typed.iter().all(|(_, other)| fits(&p.ty, &other.ty)));
         let Some((nk, narrowest)) = narrowest else {
             let (i, j) = (0..typed.len()).flat_map(|j| (0..j).map(move |i| (i, j))).find(|&(i, j)| !fits(&typed[i].1.ty, &typed[j].1.ty) && !fits(&typed[j].1.ty, &typed[i].1.ty)).expect("types that each hold another's values have a narrowest");
             let (there, (k, here)) = (&typed[i].1.ty, &typed[j]);
@@ -253,11 +256,15 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         // The parameter is bound once, as the type the database reads the statement with, and a
         // client that binds by type names it (sqlx's argument types, SQL Server's declaration),
         // which can change what the statement does and returns. So it is that type, limited to
-        // the narrowest's values.
-        let Some(ty) = bound_as(&narrowest.ty, &param.ty, dialect) else {
+        // the narrowest's values. SQLite binds each value as it is, so a type of several kinds of
+        // value, where one use takes a single kind, gives way to the narrowest's.
+        let wider = matches!(param.ty.kind, Kind::Union(_)) && !typed.iter().all(|(_, p)| fits(&param.ty, &p.ty));
+        let bound = if wider && !alike { Type { label: None, ..narrowest.ty.clone() } } else { param.ty.clone() };
+        let ty = if alike { Some(bound.clone()) } else { bound_as(&narrowest.ty, &bound, dialect) };
+        let Some(ty) = ty else {
             let p = &lexed.placeholders[*nk];
             let written = &sql[p.start..p.end];
-            differ.push(diag(format!("The parameter {written} is {} here, and the statement binds it as {}: {}.", narrowest.ty.short(), param.ty.short(), fix(written, &narrowest.ty, &param.ty, dialect)), p.start, p.end - p.start, CODE));
+            differ.push(diag(format!("The parameter {written} is {} here, and the statement binds it as {}: {}.", narrowest.ty.short(), bound.short(), fix(written, &narrowest.ty, &bound, dialect)), p.start, p.end - p.start, CODE));
             continue;
         };
         // A typed JSON parameter's schema and whether it may be left out are the caller's to meet,
@@ -420,13 +427,14 @@ fn within(a: &Type, b: &Type) -> bool {
     }
 }
 
-/// Whether two types are what SQLite stores in columns of one affinity, whatever each is declared: a
-/// DATE and a DATETIME both hold any value a NUMERIC column does, one kind of it where a CHECK keeps
-/// the column to that. Elsewhere a name decides what a value becomes, as Postgres's `cidr` drops the
-/// host bits an `inet` keeps.
+/// Whether SQLite stores every value of `a` where it stores `b`'s, whatever each is declared: a DATE
+/// and a DATETIME both hold any value a NUMERIC column does, and one a CHECK keeps to a single kind of
+/// value holds what a column of that kind does. Elsewhere a name decides what a value becomes, as
+/// Postgres's `cidr` drops the host bits an `inet` keeps.
 fn one_storage(a: &Type, b: &Type, dialect: Dialect) -> bool {
     let holds = |b: &Type| matches!(&b.kind, Kind::Union(any) if any.members.iter().any(|m| m.kind == a.kind));
-    dialect == Dialect::Sqlite && (matches!(a.kind, Kind::Union(_)) && a.kind == b.kind || of_numeric_affinity(a) && (of_numeric_affinity(b) || a.kind == b.kind || holds(b)))
+    let stored = matches!(a.kind, Kind::Union(_)) || of_numeric_affinity(a);
+    dialect == Dialect::Sqlite && stored && (a.kind == b.kind || holds(b))
 }
 
 /// Whether a SQLite type is a value of a column of NUMERIC affinity, which stores any kind of value:

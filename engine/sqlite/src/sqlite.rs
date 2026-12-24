@@ -1116,10 +1116,12 @@ fn class_tested(n: &Node) -> Option<(&Node, &'static str)> {
 
 /// The one type two are where they differ in no more than their columns' declared names: that type,
 /// under the name where both declare one, in whichever case each table writes it, and under none
-/// where they don't, since either's name would be wrong for the other's value.
+/// where they don't, since either's name would be wrong for the other's value. Two a CHECK keeps to
+/// one storage class are of it still, under the affinity's name.
 fn one_name(a: &Ty, b: &Ty) -> Option<Ty> {
     match (a, b) {
         (Ty::Declared { name: x, holds }, Ty::Declared { name: y, holds: other }) if x.eq_ignore_ascii_case(y) => Some(Ty::Declared { name: x.clone(), holds: holds.filter(|h| Some(*h) == *other) }),
+        (Ty::Declared { holds: Some(x), .. }, Ty::Declared { holds: Some(y), .. }) if x == y => Some(Ty::Declared { name: "NUMERIC".into(), holds: Some(*x) }),
         _ if a == b => Some(a.clone()),
         _ => Some(undeclared(a)).filter(|t| *t == undeclared(b)),
     }
@@ -8521,7 +8523,7 @@ mod tests {
     #[test]
     fn a_typeof_check_keeps_a_column_to_one_storage_class() {
         let ddl = vec![
-            "CREATE TABLE jobs (id uuid PRIMARY KEY NOT NULL CHECK (typeof(id) = 'blob' AND length(id) = 16), parent uuid CHECK (parent IS NULL OR 'blob' == typeof(parent)), run_at timestamptz NOT NULL CHECK (typeof(run_at) IS 'text'), price numeric, done boolean NOT NULL, loose uuid, one_of uuid, made datetime, cost numeric, token guid, CONSTRAINT whole CHECK (typeof(price) = 'integer'), CHECK (typeof(done) = 'integer'), CHECK (typeof(one_of) = 'blob' OR typeof(one_of) = 'text'), CHECK (typeof(token) = 'blob'))".to_string(),
+            "CREATE TABLE jobs (id uuid PRIMARY KEY NOT NULL CHECK (typeof(id) = 'blob' AND length(id) = 16), parent uuid CHECK (parent IS NULL OR 'blob' == typeof(parent)), run_at timestamptz NOT NULL CHECK (typeof(run_at) IS 'text'), price numeric, done boolean NOT NULL, loose uuid, one_of uuid, made datetime, cost numeric, token guid, qty decimal CHECK (typeof(qty) = 'integer'), CONSTRAINT whole CHECK (typeof(price) = 'integer'), CHECK (typeof(done) = 'integer'), CHECK (typeof(one_of) = 'blob' OR typeof(one_of) = 'text'), CHECK (typeof(token) = 'blob'))".to_string(),
             "CREATE TABLE runs (job uuid NOT NULL)".to_string(),
         ];
         let analysis = |sql: &str| {
@@ -8566,7 +8568,8 @@ mod tests {
         assert_eq!(columns("select run_at from jobs union all select run_at from jobs union all select made from jobs"), ["NUMERIC any"]);
         assert_eq!(params("select 1 from jobs where (:a, :b) between (id, run_at) and (loose, made)"), ["uuid any", "NUMERIC any"]);
         // Two names of one class are that class, under neither.
-        assert_eq!(params("select 1 from jobs where id = :x or token = :x"), ["- blob"]);
+        assert_eq!(params("select 1 from jobs where id = :x or token = :x"), ["NUMERIC blob"]);
+        assert_eq!(params("select 1 from jobs where price = :x or qty = :x or :y between qty and price"), ["NUMERIC integer", "NUMERIC integer"]);
         // A slice of a UUID's bytes is none.
         assert_eq!(columns("select substr(id, 1, 4) as head from jobs"), ["- blob"]);
         // What is computed from a column kept to an INTEGER, and a parameter there, is what it is with no
