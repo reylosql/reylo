@@ -1,6 +1,6 @@
 key_through_setof.sql: at_most_one (id: int8) -> { id: int8, title: text(¬NUL) }
 p10_with_window.sql: many () -> { author: text(¬NUL), title: text(¬NUL), comment_count: int8, rank: int8 }
-p11_write_in_function.sql: many (id: int8) -> { id: int8?, status: text(¬NUL)? }
+p11_write_in_function.sql: at_most_one (id: int8) -> { id: int8, status: text(¬NUL, 'draft' | 'published') }
 p3_filter_narrows.sql: many () -> { id: int8, published_at: timestamptz } key (id)
 p3_filters.sql: many (viewer: int8) -> { id: int8, title: text(¬NUL), status: text(¬NUL, 'draft' | 'published') } key (id)
 p4_any_table.sql: many (query: text(¬NUL)) -> { id: int8, title: text(¬NUL) } key (id)

@@ -20,6 +20,7 @@ create function reads_a_function(p bigint) returns table (id bigint, body text) 
 create function the_default_volatility(p bigint) returns table (id bigint, body text) language sql as $$ select id, body from comments where post_id = p $$;
 create function volatile_key(x bigint) returns table (id bigint, body text) language sql volatile as $$ select id, body from comments where id = x $$;
 create function definer(x bigint) returns table (id bigint, body text) language sql stable security definer as $$ select id, body from comments where id = x $$;
+create function writes(x bigint) returns table (id bigint) language sql as $$ update comments set note = note where id = x returning id $$;
 create schema app;
 create function app.scoped(x bigint) returns table (id bigint, body text) language sql stable as $$ select id, body from comments where id = x $$;
 
@@ -73,7 +74,6 @@ create function recursive_one(n int) returns table (n2 int) language sql stable 
 create function cycle_a(n int) returns table (x int) language sql stable as $$ select n where n <= 0 $$;
 create function cycle_b(n int) returns table (x int) language sql stable as $$ select x from cycle_a(n - 1) where n > 0 $$;
 create or replace function cycle_a(n int) returns table (x int) language sql stable as $$ select n where n <= 0 union all select x from cycle_b(n) where n > 0 $$;
-create function writes(x bigint) returns table (id bigint) language sql as $$ update comments set note = note where id = x returning id $$;
 set check_function_bodies = off;
 create function no_such_table() returns table (id bigint) language sql stable as $$ select id from nowhere $$;
 create function no_such_syntax() returns table (id bigint) language sql stable as $$ selec 1 $$;
