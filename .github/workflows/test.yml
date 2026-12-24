@@ -1101,9 +1101,17 @@ jobs:
           path: ${{ runner.temp }}/engine
       - run: nub install --frozen-lockfile
       - name: Install Postgres ${{ matrix.postgres }}
+        env:
+          PG_MAJOR: ${{ matrix.postgres }}
         run: |
           .github/scripts/pgdg.sh
-          sudo apt-get install -y --no-install-recommends "postgresql-${{ matrix.postgres }}" "postgresql-server-dev-${{ matrix.postgres }}"
+          sudo apt-get install -y --no-install-recommends "postgresql-$PG_MAJOR" libpq-dev
+          # pgreylo builds without bitcode. Take the matching headers and PGXS without the
+          # server-dev package's dependencies on clang and LLVM (91 MB on Ubuntu 24.04).
+          cd "$(mktemp -d)"
+          version=$(dpkg-query -W -f='${Version}' "postgresql-$PG_MAJOR")
+          apt-get download "postgresql-server-dev-$PG_MAJOR=$version"
+          sudo dpkg-deb --extract postgresql-server-dev-*.deb /
       - run: make -C pgreylo PG_CONFIG="$PG_CONFIG"
       # As the README has it: the build before it leaves nothing for cargo, which root's PATH lacks.
       - run: sudo make -C pgreylo install PG_CONFIG="$PG_CONFIG"
