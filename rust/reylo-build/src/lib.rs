@@ -9,8 +9,10 @@
 //! }
 //! ```
 //!
-//! The rest of the crate is what `reylo::query!`, `#[reylo::sql]` and `reylo generate:rust-sqlx` run: a statement's
-//! analysis as the Rust items of its module:
+//! `rust_sqlx()` and the `RustSqlx` it returns are the whole of this crate's public API. Every other
+//! item is hidden from these docs: it belongs to Reylo's own crates and can change in any release.
+//!
+//! Each statement's module holds:
 //!
 //! - `Params`, a struct of the statement's parameters, one field per `:name` (a text parameter a
 //!   `&str`), whose `run(executor)` runs the statement on sqlx and returns what the cardinality
@@ -22,12 +24,6 @@
 //!   `json_build_object` a struct of its fields; none for a write that returns no rows;
 //! - `SQL`, the statement as it is sent;
 //! - an enum per database enum the statement reads or binds, and a struct per JSON object it builds.
-//!
-//! The module's own items can stand in for some of these ([`Overrides`]): the crate's struct as the
-//! whole row, or the crate's types for some of the row's or the parameters' fields.
-//!
-//! Every path the items name is written in full (`::core::option::Option`, `::reylo::sqlx`), since
-//! the macro puts them beside the crate's own items, which may shadow a prelude name.
 
 mod names;
 mod types;
@@ -36,6 +32,7 @@ mod cache;
 
 /// A statement's analysis, from the project's database or `reylo/.cache/`.
 #[cfg(feature = "analyze")]
+#[doc(hidden)]
 pub mod analysis;
 /// The `.sql` files a path, a directory or a glob names, for `reylo generate:rust-sqlx`.
 #[cfg(feature = "generate")]
@@ -53,14 +50,19 @@ mod builder;
 pub use builder::{rust_sqlx, RustSqlx};
 
 /// Where a statement's byte stands in the string literal that holds it.
+#[doc(hidden)]
 pub mod place;
 /// The items as a file shows them, the prelude's names written short.
+#[doc(hidden)]
 pub mod readable;
 /// A statement's Rust types as the docs' inference cards and the playground show them.
 #[cfg(feature = "shown")]
+#[doc(hidden)]
 pub mod shown;
 
+#[doc(hidden)]
 pub use names::variants;
+#[doc(hidden)]
 pub use types::{enum_impl, enum_tokens, postgres_enum_tokens, postgres_impls, text_impls, SharedEnum, Types};
 
 use proc_macro2::{Span, TokenStream};
@@ -71,6 +73,7 @@ use std::collections::BTreeSet;
 use syn::Ident;
 
 /// The database a statement is written for.
+#[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Dialect {
     Postgres,
@@ -93,6 +96,7 @@ impl Dialect {
 }
 
 /// Which crate's types the items use for dates and times.
+#[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Dates {
     Chrono,
@@ -100,6 +104,7 @@ pub enum Dates {
 }
 
 /// Which crate's type the items use for a decimal.
+#[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Decimals {
     RustDecimal,
@@ -107,6 +112,7 @@ pub enum Decimals {
 }
 
 /// Which crate's type the items use for an inet or a cidr.
+#[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Networks {
     IpNetwork,
@@ -115,6 +121,7 @@ pub enum Networks {
 
 /// The crates the generated items may name beside sqlx, each enabled in `reylo` by the feature of
 /// the same name. A statement whose types need one that is off fails, saying which to enable.
+#[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Options {
     pub dates: Option<Dates>,
@@ -131,6 +138,7 @@ pub struct Options {
 }
 
 /// What the query's module, as the crate wrote it, holds in place of the generated items.
+#[doc(hidden)]
 #[derive(Default)]
 pub struct Overrides {
     /// The row: the crate's own struct (`pub use crate::jobs::QueryJob as Row;`), or some of its
@@ -142,6 +150,7 @@ pub struct Overrides {
     pub taken: BTreeSet<String>,
 }
 
+#[doc(hidden)]
 pub enum RowOverride {
     /// The module names the crate's own struct `Row`, filled field by field: a column of an enum
     /// through `reylo::Enum::cast`, any other through `Into`.
@@ -151,6 +160,7 @@ pub enum RowOverride {
 
 /// A struct the crate wrote with some of the fields: its attributes, which stand in for the
 /// generated ones, and those fields, whose types stand in for the generated ones.
+#[doc(hidden)]
 pub struct Partial {
     pub attrs: Vec<syn::Attribute>,
     pub vis: syn::Visibility,
@@ -158,6 +168,7 @@ pub struct Partial {
     pub span: Span,
 }
 
+#[doc(hidden)]
 pub struct PartialField {
     pub name: String,
     pub attrs: Vec<syn::Attribute>,
@@ -167,6 +178,7 @@ pub struct PartialField {
 
 /// A statement's module: its items, and in a generated file, the Postgres enum types it reads from
 /// the file's schema modules.
+#[doc(hidden)]
 pub struct Generated {
     pub tokens: TokenStream,
     pub shared: Vec<SharedEnum>,
@@ -174,6 +186,7 @@ pub struct Generated {
 
 /// The items of a statement's module, from its analysis (the engine's `Analysis`, as JSON). An
 /// error stands at `span`: the macro's statement, or the call site of a generator.
+#[doc(hidden)]
 pub fn items(dialect: Dialect, options: Options, analysis: &Value, span: Span) -> syn::Result<TokenStream> {
     Ok(module(dialect, options, analysis, span, &Overrides::default(), false)?.tokens)
 }
@@ -181,12 +194,15 @@ pub fn items(dialect: Dialect, options: Options, analysis: &Value, span: Span) -
 /// The items of a statement's module, with the crate's own items standing in for some of them; with
 /// `shared`, each Postgres enum type is read from `__reylo_shared_root::<schema>`, which the
 /// generator that writes the file points at its schema modules.
+///
+/// Every path the items name is written in full (`::core::option::Option`, `::reylo::sqlx`), since
+/// the macro puts them beside the crate's own items, which may shadow a prelude name.
+#[doc(hidden)]
 pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, overrides: &Overrides, shared: bool) -> syn::Result<Generated> {
     Features::from(options).module(dialect, analysis, span, overrides, shared)
 }
 
-// A crate's resolved Cargo features. Keep the public Options struct and exhaustive Dates
-// enum source-compatible for callers constructing Options or matching the two sqlx codecs.
+/// A crate's resolved Cargo features.
 #[doc(hidden)]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Features {
@@ -1149,12 +1165,14 @@ fn check_names<'a>(own: &Partial, known: impl Iterator<Item = &'a str>, what: &s
 
 /// The stand-ins for a statement that cannot be typed, so that items written beside them add no
 /// errors of their own: none where the crate's own item stands in for one.
+#[doc(hidden)]
 pub fn stand_ins(overrides: &Overrides) -> TokenStream {
     let row = (!matches!(overrides.row, Some(RowOverride::Whole))).then(|| quote!(pub struct Row {}));
     quote!(pub struct Params {} pub use Params as Query; #row)
 }
 
 /// A column's or a parameter's name as a Rust field.
+#[doc(hidden)]
 pub fn field_ident(name: &str, span: Span) -> syn::Result<Ident> {
     // `self`, `Self`, `super`, `crate` and `_` are keywords no raw identifier can be.
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || name.starts_with(|c: char| c.is_ascii_digit()) || matches!(name, "self" | "Self" | "super" | "crate" | "_") {
@@ -1173,6 +1191,20 @@ pub fn field_ident(name: &str, span: Span) -> syn::Result<Ident> {
 mod tests {
     use super::field_ident;
     use proc_macro2::Span;
+
+    /// Every public path starts at an item of this file, so docs.rs shows a build script's API alone
+    /// where each other item here is hidden.
+    #[test]
+    fn only_a_build_scripts_api_is_documented() {
+        let (mut shown, mut hidden) = (Vec::new(), false);
+        for line in include_str!("lib.rs").lines() {
+            if line.starts_with("pub ") && !hidden {
+                shown.push(line);
+            }
+            hidden = line == "#[doc(hidden)]" || hidden && (line.starts_with("#[") || line.starts_with("///"));
+        }
+        assert_eq!(shown, ["pub use builder::{rust_sqlx, RustSqlx};"], "mark an item for Reylo's own crates #[doc(hidden)]");
+    }
 
     #[test]
     fn a_keyword_column_is_an_error_not_a_panic() {
