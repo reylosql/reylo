@@ -846,7 +846,12 @@ impl Types {
                     Affinity::Real => (quote!(f64), Leaf::Plain),
                     Affinity::Text => (quote!(::std::string::String), Leaf::Plain),
                     Affinity::Blob => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
-                    Affinity::Numeric => return Err(self.undecided(label, declared, at)),
+                    // A result alone: SQLite compares a parameter with what the column stores as text,
+                    // where the same instant written another way is another value.
+                    Affinity::Numeric => match self.sqlite_date(label, declared) {
+                        Some(date) if at == Use::Column => date,
+                        _ => return Err(self.undecided(label, declared, at)),
+                    },
                 },
                 // A number SQLite computes from what may be either (`ceil(price)` of a NUMERIC).
                 None => return Err(syn::Error::new(self.span, format!("{label} is an integer or a real, by the value: cast it in the statement to the one it holds, as `cast({label} as integer)` or `cast({label} as real)`"))),
@@ -854,6 +859,14 @@ impl Types {
             Kind::Unknown => return Err(self.any_value(label)),
             _ => return Err(self.unsupported(label, t, "")),
         })
+    }
+
+    /// The type of a SQLite column declared a date or a time, as Postgres's of that name is, where a
+    /// feature picks the crate. SQLite holds no column to the name, so each value is read through
+    /// `reylo::Exact`, which refuses a number.
+    fn sqlite_date(&self, label: &str, declared: &str) -> Option<(TokenStream2, Leaf)> {
+        let (chrono, time, jiff) = sqlite_date_types(declared)?;
+        self.date_type(label, chrono, time, jiff, Leaf::Exact).ok()
     }
 
     /// A MySQL type's Rust type, as sqlx's MySQL driver decodes it on the session it opens, whose
@@ -1849,9 +1862,14 @@ impl Types {
         };
         let casts: Vec<String> = holds.iter().map(|(to, when)| if at == Use::StructField { format!("`{written} {to}`{when}") } else { format!("`cast({written} as {to})`{when}") }).collect();
         let how = if at == Use::StructField { "write its type in the row as the one it holds" } else { "cast it in the statement to the one it holds" };
-        // An insert takes a member of its column's affinity alone, which a select's need not have.
-        let insert = if at == Use::StructField { format!("; an insert selects such rows, as `insert into t ({written}) select {written} from :rows::rows({written} …)`") } else { String::new() };
-        syn::Error::new(self.span, format!("{written} is declared {declared}, which can hold an integer, a real, text or bytes: {how}, as {}{insert}", casts.join(", or ")))
+        let also = match at {
+            // An insert takes a member of its column's affinity alone, which a select's need not have.
+            Use::StructField => format!("; an insert selects such rows, as `insert into t ({written}) select {written} from :rows::rows({written} …)`"),
+            // Reached for a date column only where no feature reads it ([`Types::sqlite_date`]).
+            Use::Column if sqlite_date_types(declared).is_some() => "; reylo's jiff, chrono or time feature reads its text with no cast".to_string(),
+            _ => String::new(),
+        };
+        syn::Error::new(self.span, format!("{written} is declared {declared}, which can hold an integer, a real, text or bytes: {how}, as {}{also}", casts.join(", or ")))
     }
 
     fn any_value(&self, label: &str) -> syn::Error {
@@ -2205,6 +2223,18 @@ fn affinity(declared: &str) -> Affinity {
     } else {
         Affinity::Numeric
     }
+}
+
+/// chrono's, time's and jiff's type of a SQLite column declared a date or a time, by the name
+/// Postgres gives the type. A time with a zone has none: no crate's time of day holds an offset.
+fn sqlite_date_types(declared: &str) -> Option<(TokenStream2, TokenStream2, TokenStream2)> {
+    Some(match reylo_engine_core::structured::sqlite_name(declared).as_str() {
+        "date" => (quote!(NaiveDate), quote!(Date), quote!(civil::Date)),
+        "time" | "time without time zone" => (quote!(NaiveTime), quote!(Time), quote!(civil::Time)),
+        "datetime" | "timestamp" | "timestamp without time zone" => (quote!(NaiveDateTime), quote!(PrimitiveDateTime), quote!(civil::DateTime)),
+        "timestamptz" | "timestamp with time zone" => (quote!(DateTime<::reylo::sqlx::types::chrono::Utc>), quote!(OffsetDateTime), quote!(Timestamp)),
+        _ => return None,
+    })
 }
 
 /// A SQLite column declared BOOLEAN, which the loader reads as a truth value too.
@@ -2599,7 +2629,8 @@ mod tests {
         use reylo_engine_core::types::{Field, Slot};
         let declared = |name: &str| Type::union(vec![Type::integer(64), Type::double(), Type::string()]).named(name);
         for (names, casts) in [
-            (&["DATE", "datetime", "timestamptz", "TIME"][..], "as `cast(c as text)`, or `cast(c as integer)` for Unix time"),
+            (&["DATE", "datetime", "timestamptz", "TIME"][..], "as `cast(c as text)`, or `cast(c as integer)` for Unix time; reylo's jiff, chrono or time feature reads its text with no cast"),
+            (&["timetz", "DATETIMEOFFSET"], "as `cast(c as text)`, or `cast(c as integer)` for Unix time"),
             (&["uuid", "UUID"], "as `cast(c as text)`, or `cast(c as blob)` for its 16 bytes"),
             (&["json", "STRING", "enum('a', 'b')", "currency"], "as `cast(c as text)`, or `cast(c as real)` for a number"),
             (&["VARBINARY(16)", "bytea"], "as `cast(c as blob)`"),
@@ -2624,6 +2655,40 @@ mod tests {
         assert_eq!(param(&declared("BOOLEAN"), "open"), Ok("bool".into()));
         let rows = Type::array(Slot::non_null(Type::structure(vec![Field::new("at", declared("NUMERIC"), false)])));
         assert!(param(&rows, "rows").unwrap_err().ends_with("write its type in the row as the one it holds, as `at real`, or `at integer` for whole numbers, or `at text` for a date or other text; an insert selects such rows, as `insert into t (at) select at from :rows::rows(at …)`"));
+    }
+
+    #[test]
+    fn a_sqlite_column_declared_a_date_is_the_date_feature_s_type_and_a_parameter_is_not() {
+        let declared = |name: &str| Type::union(vec![Type::integer(64), Type::double(), Type::string()]).named(name);
+        let types = |dates: Option<Dates>, jiff: bool| Types::with_features(Dialect::Sqlite, Features { options: Options { dates, ..Default::default() }, jiff }, BTreeMap::new(), Span::call_site(), false);
+        for (names, chrono, time, jiff) in [
+            (&["DATE", "date"][..], "NaiveDate", "Date", "civil::Date"),
+            (&["TIME", "time(3)", "time without time zone"], "NaiveTime", "Time", "civil::Time"),
+            (&["DATETIME", "timestamp", "datetime(6)", "TIMESTAMP  WITHOUT TIME ZONE"], "NaiveDateTime", "PrimitiveDateTime", "civil::DateTime"),
+            (&["timestamptz", "TIMESTAMPTZ(3)", "timestamp(3) with time zone"], "DateTime<::reylo::sqlx::types::chrono::Utc>", "OffsetDateTime", "Timestamp"),
+        ] {
+            for name in names {
+                for (mut types, ty, decoded) in [
+                    (types(Some(Dates::Chrono), false), format!("::reylo::sqlx::types::chrono::{chrono}"), format!("::reylo::Exact<::reylo::sqlx::types::chrono::{chrono}>")),
+                    (types(Some(Dates::Time), false), format!("::reylo::sqlx::types::time::{time}"), format!("::reylo::Exact<::reylo::sqlx::types::time::{time}>")),
+                    (types(Some(Dates::Chrono), true), format!("::reylo::__private::jiff::{jiff}"), format!("::reylo::__private::Jiff<::reylo::__private::jiff::{jiff}>")),
+                ] {
+                    let shape = types.column(&declared(name), false, "at").unwrap();
+                    let plain = |t: TokenStream2| t.to_string().replace(' ', "");
+                    assert_eq!((plain(shape.ty()), plain(shape.decode_ty())), (ty, decoded), "{name}");
+                    // SQLite compares a parameter with the text the column stores, whatever its form.
+                    let Err(error) = types.param(&declared(name), false, "at") else { panic!("{name} typed a parameter") };
+                    assert!(error.to_string().ends_with("as `cast(:at as text)`, or `cast(:at as integer)` for Unix time"), "{error}");
+                }
+            }
+        }
+        // Any other name still asks for the cast, a UUID's and a time's with a zone included, and a
+        // value of another affinity keeps the type its name gives it.
+        let mut on = types(None, true);
+        for name in ["UUID", "NUMERIC", "timetz", "time with time zone", "DATETIMEOFFSET", "dates"] {
+            assert!(on.column(&declared(name), false, "c").is_err(), "{name}");
+        }
+        assert_eq!(on.column(&declared("DATE TEXT"), false, "c").unwrap().ty().to_string().replace(' ', ""), "::std::string::String");
     }
 
     #[test]

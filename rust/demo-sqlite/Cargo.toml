@@ -16,6 +16,7 @@ path = "src/main.rs"
 required-features = ["live"]
 
 [dependencies]
-reylo = { workspace = true, features = ["sqlx_0_9", "macros", "sqlite"] }
+reylo = { workspace = true, features = ["sqlx_0_9", "macros", "sqlite", "jiff"] }
 sqlx = { version = "0.9", default-features = false, features = ["sqlite", "runtime-tokio", "json"] }
+jiff = { version = "1", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

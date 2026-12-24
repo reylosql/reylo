@@ -175,17 +175,22 @@ pub struct Server {
     pub collation: Option<(String, String)>,
 }
 
-/// Whether a type as written names a date, a time or a UUID, with or without a precision, which
-/// SQLite keeps as text: its CAST to `date` reads `'2026-10-12'` as 2026.
-fn sqlite_text(written: &str) -> bool {
+/// A type SQLite gives no meaning of its own, by its name alone: in lowercase, with one space between
+/// its words and no precision (`TIMESTAMP(3) WITH TIME ZONE`), as each database writes the same type.
+pub fn sqlite_name(written: &str) -> String {
     let written = written.to_ascii_lowercase();
     let name = match (written.find('('), written.find(')')) {
         // A quoted name may hold a parenthesis of its own.
         (Some(open), Some(close)) if open < close && written[open + 1..close].trim().parse::<u32>().is_ok() => format!("{}{}", &written[..open], &written[close + 1..]),
         _ => written,
     };
-    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    matches!(name.as_str(), "date" | "datetime" | "uuid" | "timestamptz" | "timetz" | "time" | "timestamp" | "time with time zone" | "timestamp with time zone" | "time without time zone" | "timestamp without time zone")
+    name.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a type as written names a date, a time or a UUID, which SQLite keeps as text: its CAST to
+/// `date` reads `'2026-10-12'` as 2026.
+fn sqlite_text(written: &str) -> bool {
+    matches!(sqlite_name(written).as_str(), "date" | "datetime" | "uuid" | "timestamptz" | "timetz" | "time" | "timestamp" | "time with time zone" | "timestamp with time zone" | "time without time zone" | "timestamp without time zone")
 }
 
 /// The type SQLite's CAST reads a value written as `written` with, for a parameter and for a member

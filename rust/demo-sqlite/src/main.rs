@@ -2,6 +2,9 @@
 //! `schema.sql` makes. Each `let` names the type the macro gave, so building this crate is the
 //! check; running it shows the rows.
 
+use jiff::civil::{date, time, Date, DateTime, Time};
+use jiff::Timestamp;
+
 #[reylo::sql("select u.name, p.title from users u left join posts p on p.author_id = u.id order by u.name, p.id")]
 mod names_and_titles {}
 
@@ -42,6 +45,16 @@ mod insert_users {}
 /// Single-row `::row(…)` in FROM position.
 #[reylo::sql("select u.id, u.name from :user::row(id integer not null, name text not null) as u")]
 mod read_user_row {}
+
+/// Columns declared a date or a time, whose text and the parameter's `datetime()` writes in one form.
+#[reylo::sql("select day, starts, created_at, at from events where datetime(created_at, 'subsec') < datetime(:before, 'subsec') order by id")]
+mod events_before {}
+
+#[reylo::sql("select max(ends) as ends from events where id = :id")]
+mod last_end {}
+
+#[reylo::sql("select cast(ends as integer) as ends from events where id = :id")]
+mod unix_end {}
 
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
@@ -107,5 +120,19 @@ async fn main() -> Result<(), sqlx::Error> {
     let single = read_user_row::Query { user: read_user_row::User { id: 7, name: "ada".into() } }.run(&pool).await?.expect("row");
     assert_eq!((single.id, single.name.as_str()), (7, "ada"));
     println!("10. ::rows      {} inserted, {single:?}", inserted.len());
+
+    let before = "2027-01-01T00:00:00Z".parse::<Timestamp>().unwrap().to_string();
+    let events = events_before::Query { before: &before }.run(&pool).await?;
+    let read: Vec<(Date, Time, DateTime, Timestamp)> = events.iter().map(|e| (e.day, e.starts, e.created_at, e.at)).collect();
+    assert_eq!(read, [
+        (date(2026, 12, 20), time(17, 37, 47, 500_000_000), date(2026, 12, 20).at(17, 37, 47, 0), "2026-12-20T17:37:47Z".parse().unwrap()),
+        (date(2026, 12, 21), time(9, 0, 0, 0), date(2026, 12, 21).at(9, 0, 0, 0), "2026-12-21T09:00:00Z".parse().unwrap()),
+    ]);
+    let none: Option<DateTime> = last_end::Query { id: 1 }.run(&pool).await?.ends;
+    assert_eq!(none, None);
+    let error = last_end::Query { id: 2 }.run(&pool).await.unwrap_err().to_string();
+    assert!(error.contains("cast(x as integer)"), "{error}");
+    assert_eq!(unix_end::Query { id: 2 }.run(&pool).await?.expect("the event").ends, Some(1_797_843_600));
+    println!("11. dates       {events:?}, {error}");
     Ok(())
 }

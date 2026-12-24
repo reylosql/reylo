@@ -93,7 +93,11 @@ In Rust, `#[reylo::sql]` writes these types. A value of another kind than the de
 | `BLOB` | `Vec<u8>` |
 | `BOOLEAN`, `BOOL` | `bool` |
 | A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `GLOB`, `EXISTS`, `NOT`, `AND`, `OR` | `bool` |
-| `NUMERIC`, `DECIMAL`, `DATE`, `DATETIME`, `UUID`, and any other name | a compile error asking for a cast to what the column holds, such as `cast(x as text)` |
+| `DATE` | `jiff::civil::Date`, `chrono::NaiveDate`, or `time::Date` |
+| `DATETIME`, `TIMESTAMP` | `jiff::civil::DateTime`, `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
+| `TIMESTAMPTZ` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
+| `TIME` | `jiff::civil::Time`, `chrono::NaiveTime`, or `time::Time` |
+| `NUMERIC`, `DECIMAL`, `UUID`, and any other name | a compile error asking for a cast to what the column holds, such as `cast(x as text)` |
 | No type, or `ANY` in a `STRICT` table | a compile error asking for a cast |
 | `count(*)`, `length(…)` | `i64` |
 | `json_object(…)`, `json_group_array(…)` | sqlx's `Json` of what it builds |
@@ -294,6 +298,28 @@ Store an instant as ISO 8601 text in UTC with a `Z`, as `strftime('%Y-%m-%dT%H:%
 - **Columns declared `DATE`.** A column declared `DATE` or `DATETIME` has `NUMERIC` affinity. It can hold a number or text, so it's typed `number | string`. Declare it `TEXT` instead, or `INTEGER` for Unix time.
 
 </Rules>
+
+<Rust>
+
+In Rust, a column declared `DATE`, `TIME`, `DATETIME`, `TIMESTAMP` or `TIMESTAMPTZ` is read as a date type. Turn on Reylo's `jiff`, `chrono` or `time` feature. With a `created_at datetime not null default current_timestamp` column:
+
+```rust
+#[reylo::sql("select id, created_at from posts where created_at < datetime(:before) order by id")]
+pub mod older_posts {}
+
+let before = jiff::Timestamp::now().to_string();
+let posts = older_posts::Query { before: &before }.run(&pool).await?;
+let created_at: jiff::civil::DateTime = posts[0].created_at;
+```
+
+- **Text.** Reylo reads `2026-10-20`, a space or a `T`, `12:00` with optional seconds, and `Z` or an offset. Any other text is an error.
+- **Numbers.** A stored number is an error, since it may count seconds, milliseconds or days. For a column of whole Unix seconds, read `cast(created_at as integer)` and compare it with `cast(:before as integer)`.
+- **Time zones.** Text with no zone in a `TIMESTAMPTZ` column is read as UTC. In a `DATETIME`, `TIMESTAMP` or `TIME` column, an offset such as `+02:00` is an error.
+- **Parameters.** SQLite compares and sorts dates as text, so a parameter isn't typed as one. Pass RFC 3339 text to `datetime()`, which writes it as `current_timestamp` does. Get that text from jiff's `Timestamp` with `.to_string()`, from chrono with `.to_rfc3339()`, or from time with `.format(&Rfc3339)`.
+- **Other text.** For a column that stores another form, such as ISO 8601 with a `Z`, write `datetime(created_at, 'subsec') < datetime(:before, 'subsec')`. SQLite can't use an index on `created_at` there.
+- **TypeScript.** The same column is `number | string` there, which holds a stored number too. No Rust type holds both.
+
+</Rust>
 
 ### Truth values
 
