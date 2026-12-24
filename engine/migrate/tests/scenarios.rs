@@ -5221,7 +5221,7 @@ mod on_mysql {
     use super::*;
     on!(Mysql, a_comment_made_by_hand_stops_nothing, a_comment_in_schema_sql_is_written, a_role_that_cannot_create_databases_is_told_of_shadow_url, a_grant_is_written_pushed_and_left_by_no_shadow, grants_an_account_cannot_read_back_are_refused, an_account_or_role_grant_in_schema_sql_is_refused_before_any_shadow);
 }
-on!(Sqlite, a_rebuild_keeps_every_row_where_foreign_keys_are_on, a_rebuild_keeps_tables_that_reference_each_other, libsqls_own_sql_migrates, a_libsql_history_replays_on_a_branch_without_it, a_table_renamed_keeps_its_rows_key_and_counter, a_turso_engines_own_tables_are_tursos);
+on!(Sqlite, a_rebuild_keeps_every_row_where_foreign_keys_are_on, a_rebuild_keeps_tables_that_reference_each_other, a_dropped_table_takes_no_kept_rows_where_foreign_keys_are_on, libsqls_own_sql_migrates, a_libsql_history_replays_on_a_branch_without_it, a_table_renamed_keeps_its_rows_key_and_counter, a_turso_engines_own_tables_are_tursos);
 mod on_turso {
     use super::*;
     on!(Turso, retargeted_foreign_key, duplicate_expressions, forward_foreign_key);
@@ -13725,6 +13725,41 @@ create trigger kids_note after insert on kids begin update parents set name = na
         db.close().await;
         assert_eq!(p.dev().await, 0, "{}", p.peek());
         p.output();
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    }
+
+    /// A table goes with the columns that reference it, and the tables that had them keep every row
+    /// where foreign keys stay on. The old tables a plan empties first are no data it changes: the dry
+    /// run says only what the drops lose, and a database it already ran on is recorded as having it.
+    pub async fn a_dropped_table_takes_no_kept_rows_where_foreign_keys_are_on(mut p: P) {
+        let tables = |team: &str| format!("create table accounts (id integer primary key{}); create table projects (id integer primary key{team});", team.replace(" on delete cascade", ""));
+        let before = format!("{} create table teams (id integer primary key, owner_id integer references accounts (id) on delete cascade);", tables(", team_id integer references teams (id) on delete cascade"));
+        p.schema(&before);
+        p.file("20261027100000_t.sql", &before);
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        p.exec("insert into accounts values (1, null), (2, null); insert into teams values (1, 1); insert into projects values (1, 1), (2, 1); update accounts set team_id = 1 where id = 2").await;
+        p.output();
+        p.schema(&tables(""));
+        let drop = reylo_migrate::Choices { drop: ["teams", "accounts.team_id", "projects.team_id"].map(String::from).to_vec(), ..Default::default() };
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "no_teams", &drop, log).await).await, 0, "{}", p.peek());
+        p.output();
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        let said = p.output();
+        assert_has!(&said, "drops the table teams and its 1 row on this database");
+        assert!(!said.contains("writes to"), "{said}");
+        let made = p.files().into_iter().find(|f| f.ends_with("_no_teams.sql")).unwrap();
+        let sql = std::fs::read_to_string(p.dir.join("migrations").join(&made)).unwrap();
+        let mut db = Db::connect(&p.url, &p.dir).await.unwrap();
+        db.exec("pragma foreign_keys = on").await.unwrap();
+        db.exec("begin").await.unwrap();
+        db.script(&sql).await.unwrap_or_else(|e| panic!("{e}\n{sql}"));
+        db.exec("commit").await.unwrap();
+        for table in ["accounts", "projects"] {
+            assert_eq!(db.rows(&format!("select count(*) as n from {table}")).await.unwrap()[0].text("n"), "2", "{table}\n{sql}");
+        }
+        db.close().await;
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"_no_teams\.sql +recorded: already in place");
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
     }
 
