@@ -1,7 +1,7 @@
 aggregate_no_group.sql: one (m: int32) -> { k: text('open' | 'closed')?, o: json { k: ('open' | 'closed')?, n: int64 } }
 group_by_read.sql: many () -> { k: text('open' | 'closed'), o: json { k: 'open' | 'closed', n: int64 } }
 group_by_read_json.sql: many () -> { k: json 'open' | 'closed', o: json { k: 'open' | 'closed', n: int64 } }
-having_no_group.sql: many (m: int32) -> { k: text('open' | 'closed')?, o: json? }
+having_no_group.sql: at_most_one (m: int32) -> { k: text('open' | 'closed')?, o: json? }
 hidden_in_where.sql: many (m: int32) -> { k: text('open' | 'closed')?, o: json?, z: bigint | int? }
 hidden_level1.sql: many (m: int32) -> { o: json { k: ('open' | 'closed')?, n: any }? }
 hidden_outer_aggregate.sql: many (m: int32) -> { o: json?, k: text('open' | 'closed')? }

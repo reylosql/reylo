@@ -1,18 +1,18 @@
 bare_middle_nested.sql: many () -> { n: int64? }
-bare_outer.sql: many () -> { n: int64? }
-bare_outer_compound.sql: many () -> { n: string(UTF-8, ill-formed)? }
+bare_outer.sql: one () -> { n: int64? }
+bare_outer_compound.sql: one () -> { n: string(UTF-8, ill-formed)? }
 bare_outer_compound_filter.sql: many () -> { id: INTEGER }
-bare_outer_derived.sql: many () -> { n: int64? }
-bare_outer_derived_item.sql: many () -> { n: int64? }
-bare_outer_expression.sql: many () -> { n: int64? }
-bare_outer_filter.sql: many () -> { n: int64? }
-bare_outer_json.sql: many () -> { names: json string[]? }
-bare_outer_json_object.sql: many () -> { names: json ({ name: string })[]? }
-bare_outer_limit.sql: many () -> { n: int64? }
-bare_outer_nested.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
-bare_outer_total.sql: many () -> { n: float(11,52)? }
-bare_outer_using.sql: many () -> { n: int64? }
-bare_outer_with.sql: many () -> { n: int64? }
+bare_outer_derived.sql: one () -> { n: int64? }
+bare_outer_derived_item.sql: one () -> { n: int64? }
+bare_outer_expression.sql: one () -> { n: int64? }
+bare_outer_filter.sql: one () -> { n: int64? }
+bare_outer_json.sql: one () -> { names: json string[]? }
+bare_outer_json_object.sql: one () -> { names: json ({ name: string })[]? }
+bare_outer_limit.sql: one () -> { n: int64? }
+bare_outer_nested.sql: one () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
+bare_outer_total.sql: one () -> { n: float(11,52)? }
+bare_outer_using.sql: one () -> { n: int64? }
+bare_outer_with.sql: one () -> { n: int64? }
 bare_own.sql: many () -> { n: int64 }
 bare_own_derived.sql: many () -> { n: int64 }
 bare_own_json.sql: many () -> { titles: json string[] }
@@ -24,10 +24,10 @@ bare_own_using.sql: many () -> { n: int64 }
 bare_own_with.sql: many () -> { n: int64 }
 no_column.sql: many () -> { n: int64 }
 owner_grouped.sql: many () -> { name: TEXT(string(UTF-8, ill-formed) | bytes), doc: json { n: int64 }? }
-owner_having_other.sql: many () -> { doc: json { t: string? }? }
+owner_having_other.sql: one () -> { doc: json { t: string? }? }
 owner_middle.sql: many () -> { doc: json { n: int64? }? }
-owner_over_grouped.sql: many () -> { doc: json { n: int64? }? }
+owner_over_grouped.sql: one () -> { doc: json { n: int64? }? }
 owner_own_grouped.sql: many () -> { doc: json { n: int64, t: string } }
-owner_through_from.sql: many () -> { doc: json { n: int64? }? }
-owner_two_levels.sql: many () -> { doc: json { n: int64? }? }
-qualified_outer_json.sql: many () -> { names: json string[]? }
+owner_through_from.sql: one () -> { doc: json { n: int64? }? }
+owner_two_levels.sql: one () -> { doc: json { n: int64? }? }
+qualified_outer_json.sql: one () -> { names: json string[]? }

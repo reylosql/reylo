@@ -522,6 +522,7 @@ Reylo infers [how many rows](/docs?example=unique-keys#inference) a query return
 
 - **A write returns nothing.** MySQL has no `returning`, so every write is `void`, as is `select … into @variable`.
 - **`values row(…)`** of one row returns that row.
+- **An aggregate with no `group by`** returns one row. With a `having` it returns a row or `null`.
 - **A key on live rows only** takes a generated column, since MySQL has no unique index with a `where`. Declare `live_email varchar(100) as (if(deleted_at is null, email, null)) unique`, and `where live_email = :email` returns a row or `null`. A lookup by `email = :email and deleted_at is null` returns an array.
 - **A key matches exactly or not at all.** It doesn't count where MySQL compares loosely:
   - under a collation it picks, as beside a `cast(… as char)`

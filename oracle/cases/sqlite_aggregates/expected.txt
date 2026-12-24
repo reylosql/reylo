@@ -1,10 +1,10 @@
 filtered.sql: many () -> { top: int64? }
-having_alias.sql: many () -> { k: int64, low: string(UTF-8, ill-formed) }
-having_bare.sql: many () -> { order_id: INTEGER, note: TEXT(UTF-8, ill-formed)?, top: int64 }
-having_count.sql: many () -> { low: string(UTF-8, ill-formed), top: int64, total: int64, mean: float(11,52), notes: string(UTF-8, ill-formed) }
-having_either.sql: many () -> { low: string(UTF-8, ill-formed)?, least: int64 }
-having_filter.sql: many () -> { low: string(UTF-8, ill-formed), high: string(UTF-8, ill-formed)? }
-having_not_positive.sql: many () -> { least: int64? }
+having_alias.sql: at_most_one () -> { k: int64, low: string(UTF-8, ill-formed) }
+having_bare.sql: at_most_one () -> { order_id: INTEGER, note: TEXT(UTF-8, ill-formed)?, top: int64 }
+having_count.sql: at_most_one () -> { low: string(UTF-8, ill-formed), top: int64, total: int64, mean: float(11,52), notes: string(UTF-8, ill-formed) }
+having_either.sql: at_most_one () -> { low: string(UTF-8, ill-formed)?, least: int64 }
+having_filter.sql: at_most_one () -> { low: string(UTF-8, ill-formed), high: string(UTF-8, ill-formed)? }
+having_not_positive.sql: at_most_one () -> { least: int64? }
 left_join_counted.sql: many () -> { id: INTEGER, least: int64, doc: json { q: int64 } }
 left_join_grouped.sql: many () -> { id: INTEGER, least: int64? }
 no_from.sql: one () -> { m: int64, x: string(UTF-8, ill-formed), g: string(UTF-8, ill-formed) }

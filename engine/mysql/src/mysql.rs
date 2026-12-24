@@ -4135,16 +4135,22 @@ pub(crate) fn one_before_limit(q: &Query) -> Result<(), String> {
     if s.having.is_some() {
         return Err("HAVING can remove the row".into());
     }
-    if s.projection.iter().any(|item| match item {
-        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => has_aggregate(e),
-        _ => false,
-    }) {
+    if lists_aggregate(s) {
         return Ok(());
     }
     if (s.from.is_empty() || is_dual(s)) && s.selection.is_none() {
         return Ok(());
     }
     Err("a FROM returns a row per row it matches, and only an aggregate with no GROUP BY collapses them to one".into())
+}
+
+/// Whether a SELECT's list calls an aggregate of its own, which with no GROUP BY makes it one row
+/// whatever its FROM matches.
+pub(crate) fn lists_aggregate(s: &Select) -> bool {
+    s.projection.iter().any(|item| match item {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => has_aggregate(e),
+        _ => false,
+    })
 }
 
 /// Whether a SELECT reads `FROM DUAL`, which is no table: the parser writes it as one named `DUAL`,
