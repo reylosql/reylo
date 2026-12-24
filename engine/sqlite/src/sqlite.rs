@@ -1066,6 +1066,23 @@ fn one_name(a: &Ty, b: &Ty) -> Option<Ty> {
     }
 }
 
+/// The type of a value compared with one of each: the first's, under its column's declared name only
+/// where the other, if its type is known, is of that name too ([`one_name`]).
+fn beside(first: &Ty, other: &Ty) -> Ty {
+    if matches!(other, Ty::Unknown) { first.clone() } else { one_name(first, other).unwrap_or_else(|| undeclared(first)) }
+}
+
+/// The type of a value compared with several at once, as `:x IN (a, b)` and `:x BETWEEN a AND b`
+/// compare one ([`beside`]). The others are read only while a name stands.
+fn first_of(mut facts: impl Iterator<Item = Fact>) -> Option<Fact> {
+    let mut first = facts.next()?;
+    while matches!(first.ty, Ty::Declared { .. }) {
+        let Some(other) = facts.next() else { break };
+        first.ty = beside(&first.ty, &other.ty);
+    }
+    Some(first)
+}
+
 /// Whether a declared type names a 64-bit integer: `BIGINT`, `INT8` or `UNSIGNED BIG INT`, the
 /// names SQLite's own documentation lists for one, in any case, with any spacing between words and
 /// a size after it ignored (`bigint(20)`, as a MySQL dump writes it). `INTEGER`, `INT` and the
@@ -3751,13 +3768,13 @@ impl Analyzer<'_> {
                     // `(created_at, id) IN (SELECT …)`: SQLite writes a list of row values as
                     // a VALUES subquery, which the left side types (see the select walk below).
                     Position::Left if is_vector(&n.left) => n.select.as_deref().map_or(Ctx::None, |s| Ctx::Row(self.select_columns(s, scope))),
-                    Position::Left => Ctx::Typed(n.list.first().map(|x| self.type_of(x, scope)).or_else(|| n.select.as_deref().map(|s| self.select_column(s, 0, scope)))),
+                    Position::Left => Ctx::Typed(first_of(n.list.iter().map(|x| self.type_of(x, scope))).or_else(|| n.select.as_deref().map(|s| self.select_column(s, 0, scope)))),
                     Position::List(_) => Ctx::Typed(sibling(&n.left)),
                     _ => Ctx::None,
                 },
                 "between" => match slot {
                     Position::Left if is_vector(&n.left) => Ctx::Row(self.rows(&n.list.iter().collect::<Vec<_>>(), scope)),
-                    Position::Left => Ctx::Typed(n.list.first().map(|x| self.type_of(x, scope))),
+                    Position::Left => Ctx::Typed(first_of(n.list.iter().map(|x| self.type_of(x, scope)))),
                     Position::List(_) => match n.left.as_deref().and_then(|l| self.row(l, scope)) {
                         Some(row) if is_vector(&n.left) => Ctx::Row(row),
                         _ => Ctx::Typed(sibling(&n.left)),
@@ -3884,7 +3901,7 @@ impl Analyzer<'_> {
     }
 
     /// The type at each place of several row values (BETWEEN's bounds, a CASE's WHEN values):
-    /// the first that has one there.
+    /// the first that has one there ([`beside`]).
     fn rows(&self, values: &[&Node], scope: &ScopeStack) -> Vec<Option<Fact>> {
         let mut out: Vec<Option<Fact>> = Vec::new();
         for row in values.iter().filter_map(|v| self.row(v, scope)) {
@@ -3892,8 +3909,10 @@ impl Analyzer<'_> {
                 if i >= out.len() {
                     out.push(None);
                 }
-                if out[i].as_ref().is_none_or(|known| matches!(known.ty, Ty::Unknown)) {
-                    out[i] = f;
+                match (&mut out[i], f) {
+                    (Some(known), Some(f)) if !matches!(known.ty, Ty::Unknown) => known.ty = beside(&known.ty, &f.ty),
+                    (Some(known), None) if !matches!(known.ty, Ty::Unknown) => {}
+                    (place, f) => *place = f,
                 }
             }
         }
@@ -8231,6 +8250,10 @@ mod tests {
         assert_eq!(params("select 1 from events e, owners o where o.day = :day and e.day = :day"), ["NUMERIC"]);
         assert_eq!(params("select 1 from events e, owners o where e.id = :id and o.event = :id and o.id = :id"), ["uuid"]);
         assert_eq!(params("select day - :days from events"), ["NUMERIC"]);
+        // So is one compared with several at once: of the name they share, in either order.
+        assert_eq!(params("select 1 from events where :a in (at, ended) and :b between at and ended and :c in (done, null)"), ["timestamptz", "timestamptz", "BOOLEAN"]);
+        assert_eq!(params("select 1 from events where :a in (done, price) and :b in (price, done) and :c between day and at"), ["NUMERIC"; 3]);
+        assert_eq!(params("select 1 from events where (:a, :b) between (at, day) and (ended, ended)"), ["timestamptz", "NUMERIC"]);
         // So is a value passed on whole; one of two names, or computed, is not.
         assert_eq!(columns("select max(at) as a, coalesce(ended, at) as b, case when done then at end as c, (select at from events) as d from events"), ["timestamptz"; 4]);
         assert_eq!(columns("select at from events union all select ended from events"), ["timestamptz"]);
