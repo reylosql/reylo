@@ -60,7 +60,7 @@ reylo migrate dev
 About that file:
 
 - Set it in `.reylo.yaml`, not in `.env`: Wrangler loads `.env` into the Worker as secrets.
-- The type check reads one database per package, the one its `.reylo.yaml` names. An object whose tables match D1's can run D1's migrations. An object with tables of its own goes in a package of its own. Its `.reylo.yaml` names a SQLite file made from that object's schema.
+- An object whose tables match D1's can run D1's migrations. An object with tables of its own goes in a folder [with its own `.reylo.yaml`](https://reylo.dev/docs/configuration#multiple-databases), which names a SQLite file made from that object's schema.
 
 ## Queries
 
