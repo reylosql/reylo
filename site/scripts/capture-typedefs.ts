@@ -1,6 +1,8 @@
 // `nub run capture-typedefs` in site/: what `reylo analyze` prints for each `<Analyzed>` card of the
 // docs (lib/typedefs.ts), as YAML and as JSON, written to lib/typedefs.json, which
-// lib/remark-typedefs.ts renders each card from; the build fails on a card it holds nothing for.
+// lib/remark-typedefs.ts renders each card from; the build fails on a card it holds nothing for. And
+// what it prints for each sample of lib/analyze-samples.ts, run as the page shows the command, on a
+// terminal of its own, written to lib/analyze-samples.json.
 //
 // Each card's schema is built in a scratch database of its own, made again for every card: on
 // Postgres and MySQL `reylo_capture_typedefs`, on the servers REYLO_CAPTURE_POSTGRES and
@@ -16,6 +18,7 @@ import postgres from 'postgres';
 import mysql from 'mysql2/promise';
 import { createClient } from '@clickhouse/client';
 import { nativeBinary } from '../../src/native.ts';
+import { samples, written, type Sample } from '../lib/analyze-samples.ts';
 import { parsePage } from '../lib/remark-mapper.ts';
 import { analyzedCards, CAPTURES, keyOf, type AnalyzedCard, type Captures, type CardDialect } from '../lib/typedefs.ts';
 
@@ -103,16 +106,37 @@ async function build(dialect: CardDialect, schema: string, dir: string): Promise
   return `file:${file}`;
 }
 
-// Every page and every section a page holds (lib/page-sections.ts).
-const files = ['docs', 'sections'].flatMap((dir) => readdirSync(path.join(site, 'content', dir)).filter((f) => f.endsWith('.mdx')).map((f) => path.join(site, 'content', dir, f)));
-const found: { file: string; card: AnalyzedCard }[] = files.flatMap((file) => analyzedCards(parsePage(file)).map((card) => ({ file: path.relative(site, file), card })));
 const dir = mkdtempSync(path.join(tmpdir(), 'reylo-capture-typedefs-'));
 writeFileSync(path.join(dir, 'package.json'), '{}');
 // The project's install, as an app's holds it: reylo, this checkout.
 mkdirSync(path.join(dir, 'node_modules'), { recursive: true });
 symlinkSync(path.resolve(site, '..'), path.join(dir, 'node_modules', 'reylo'));
 const captures: Captures = {};
+const outputs: [Sample, string][] = [];
+mkdirSync(path.join(dir, 'bin'));
+symlinkSync(nativeBinary(), path.join(dir, 'bin', 'reylo'));
 try {
+  for (const sample of samples()) {
+    const url = await build(sample.dialect, sample.schema, dir);
+    const project = mkdtempSync(path.join(dir, 'sample-'));
+    for (const [name, text] of Object.entries({ 'package.json': '{}', ...sample.files })) {
+      mkdirSync(path.dirname(path.join(project, name)), { recursive: true });
+      writeFileSync(path.join(project, name), text);
+    }
+    // On a terminal, as the CLI lays its JSON out for a reader only there.
+    const pty = ['-c', 'import pty, sys; pty.spawn(sys.argv[1:])', 'sh', '-c', sample.command];
+    const out = spawnSync('python3', pty, { cwd: project, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, PATH: `${dir}/bin:${process.env.PATH}`, DATABASE_URL: url, NO_COLOR: '1' } });
+    const output = (out.stdout ?? '').replaceAll('\r\n', '\n').trimEnd();
+    if (!output || /^reylo analyze: /m.test(output)) fail(`\`${sample.command}\` printed ${output || 'nothing'}`);
+    outputs.push([sample, output]);
+    console.log(`lib/analyze-samples.ts: ${sample.dialect} ${sample.command}`);
+  }
+  // Before any page is read, since reading one fills its samples in.
+  writeFileSync(path.join(site, 'lib', 'analyze-samples.json'), written(outputs));
+  console.log(`wrote lib/analyze-samples.json: ${outputs.length} outputs`);
+  // Every page and every section a page holds (lib/page-sections.ts).
+  const files = ['docs', 'sections'].flatMap((dir) => readdirSync(path.join(site, 'content', dir)).filter((f) => f.endsWith('.mdx')).map((f) => path.join(site, 'content', dir, f)));
+  const found: { file: string; card: AnalyzedCard }[] = files.flatMap((file) => analyzedCards(parsePage(file)).map((card) => ({ file: path.relative(site, file), card })));
   for (const { file, card } of found) {
     const url = await build(card.dialect, card.schema ?? '', dir);
     mkdirSync(path.dirname(path.join(dir, card.file)), { recursive: true });

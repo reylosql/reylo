@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { Plugin } from 'vite';
+import { fillSamples } from './analyze-samples.ts';
 import { rustContent } from './rust-content.ts';
 
 let version: string | undefined;
@@ -11,9 +12,10 @@ const reyloVersion = (): string => (version ??= (JSON.parse(readFileSync(path.re
 /**
  * A file of content/ as the site builds it: its Rust content kept or left out (lib/rust-content.ts),
  * and each `{{version}}` written as Reylo's version, so that an example pinning one, such as an
- * image's tag, pins the release the docs describe. Every reader of content/ reads it through this.
+ * image's tag, pins the release the docs describe, and each `{{reylo analyze …}}` as what the command
+ * prints (lib/analyze-samples.ts). Every reader of content/ reads it through this.
  */
-export const builtContent = (source: string): string => rustContent(source.replace(/\r\n/g, '\n')).replaceAll('{{version}}', reyloVersion);
+export const builtContent = (source: string): string => fillSamples(rustContent(source.replace(/\r\n/g, '\n')).replaceAll('{{version}}', reyloVersion));
 
 const DRAFT_STUB = '---\ntitle: ""\ndescription: ""\ndate: "1970-01-01"\ndraft: true\n---\n';
 

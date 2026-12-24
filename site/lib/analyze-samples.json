@@ -1,0 +1,26 @@
+{
+  "reylo analyze queries/get_user.sql": {
+    "hash": "90bf98fabbf04f54",
+    "output": "{\n  \"$schema\": \"https://reylo.dev/typedefs/preview.json\",\n  \"dialect\": { \"name\": \"postgres\", \"version\": \"18.7\" },\n  \"sql\": \"-- One user, by id.\\nselect id, email, bio from users where id = $1\\n\",\n  \"kind\": \"select\",\n  \"comment\": \"One user, by id.\",\n  \"params\": [\n    { \"name\": \"id\", \"type\": { \"kind\": \"integer\", \"bits\": 64, \"label\": \"int8\" } }\n  ],\n  \"result\": {\n    \"kind\": \"table\",\n    \"cardinality\": \"at_most_one\",\n    \"columns\": [\n      {\n        \"name\": \"id\",\n        \"type\": { \"kind\": \"integer\", \"bits\": 64, \"label\": \"int8\" }\n      },\n      {\n        \"name\": \"email\",\n        \"type\": {\n          \"kind\": \"string\",\n          \"code_points\": [[1, 1114111]],\n          \"size\": { \"max\": 255 },\n          \"label\": \"varchar\"\n        }\n      },\n      {\n        \"name\": \"bio\",\n        \"type\": {\n          \"kind\": \"string\",\n          \"code_points\": [[1, 1114111]],\n          \"label\": \"text\"\n        },\n        \"nullable\": true,\n        \"comment\": \"Shown on the profile page\"\n      }\n    ]\n  },\n  \"capabilities\": {\n    \"tables\": { \"public.users\": \"read\" },\n    \"reads\": [\n      {\n        \"table\": \"public.users\",\n        \"conditions\": [\n          { \"sql\": \"id = :id\", \"column\": \"id\", \"op\": \"=\", \"param\": \"id\" }\n        ]\n      }\n    ]\n  },\n  \"diagnostics\": []\n}"
+  },
+  "reylo analyze --sql 'select count(*) as n from users' | cat": {
+    "hash": "331a7629fa8d1412",
+    "output": "{\"$schema\":\"https://reylo.dev/typedefs/preview.json\",\"dialect\":{\"name\":\"postgres\",\"version\":\"18.7\"},\"sql\":\"select count(*) as n from users\",\"kind\":\"select\",\"params\":[],\"result\":{\"kind\":\"table\",\"cardinality\":\"one\",\"columns\":[{\"name\":\"n\",\"type\":{\"kind\":\"integer\",\"bits\":64,\"label\":\"int8\"}}]},\"capabilities\":{\"tables\":{\"public.users\":\"read\"},\"reads\":[{\"table\":\"public.users\",\"conditions\":[]}]},\"diagnostics\":[]}"
+  },
+  "reylo analyze queries/get_user.sql --format typescript": {
+    "hash": "99a00f5a60bcdfc0",
+    "output": "type Id<T, K extends string> = T & { readonly \"~reylo:id\"?: K };\ntype Params = { id: Id<number | bigint | string, \"public.users.id\"> };\ntype Returns = {\n  id: Id<bigint, \"public.users.id\">;\n  email: string;\n  /** Shown on the profile page */\n  bio: string | null;\n} | null;"
+  },
+  "reylo analyze queries/broken.sql > /dev/null": {
+    "hash": "4bd386cfd4a8fea6",
+    "output": "queries/broken.sql:4:7: column u.emial does not exist (42703)\n  where u.emial = :email\n        ^^^^^^^"
+  },
+  "reylo analyze q > types.json": {
+    "hash": "e0202a4985b0f838",
+    "output": "q/by_name.sql:1:16: warning: SQLite reads every row of users: no index serves its filter on name\n  select id from users where name = :name\n                 ^^^^^"
+  },
+  "reylo analyze queries/get_email.sql": {
+    "hash": "59a4930f1a65431b",
+    "output": "{\n  \"$schema\": \"https://reylo.dev/typedefs/preview.json\",\n  \"dialect\": { \"name\": \"postgres\", \"version\": \"18.7\" },\n  \"sql\": \"select id, email from users where id = $1\\n\",\n  \"kind\": \"select\",\n  \"params\": [\n    { \"name\": \"id\", \"type\": { \"kind\": \"integer\", \"bits\": 64, \"label\": \"int8\" } }\n  ],\n  \"result\": {\n    \"kind\": \"table\",\n    \"cardinality\": \"at_most_one\",\n    \"columns\": [\n      {\n        \"name\": \"id\",\n        \"type\": { \"kind\": \"integer\", \"bits\": 64, \"label\": \"int8\" }\n      },\n      {\n        \"name\": \"email\",\n        \"type\": {\n          \"kind\": \"string\",\n          \"code_points\": [[1, 1114111]],\n          \"label\": \"text\"\n        },\n        \"nullable\": true\n      }\n    ]\n  },\n  \"capabilities\": {\n    \"tables\": { \"public.users\": \"read\" },\n    \"reads\": [\n      {\n        \"table\": \"public.users\",\n        \"conditions\": [\n          { \"sql\": \"id = :id\", \"column\": \"id\", \"op\": \"=\", \"param\": \"id\" }\n        ]\n      }\n    ]\n  },\n  \"diagnostics\": []\n}"
+  }
+}

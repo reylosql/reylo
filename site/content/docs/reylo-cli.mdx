@@ -102,58 +102,7 @@ select id, email, bio from users where id = :id
 Analyze it:
 
 ```terminal
-$ reylo analyze queries/get_user.sql
-{
-  "$schema": "https://reylo.dev/typedefs/preview.json",
-  "dialect": { "name": "postgres", "version": "18.7" },
-  "sql": "-- One user, by id.\nselect id, email, bio from users where id = $1\n",
-  "kind": "select",
-  "comment": "One user, by id.",
-  "params": [
-    { "name": "id", "type": { "kind": "integer", "bits": 64, "label": "int8" } }
-  ],
-  "result": {
-    "kind": "table",
-    "cardinality": "at_most_one",
-    "columns": [
-      {
-        "name": "id",
-        "type": { "kind": "integer", "bits": 64, "label": "int8" }
-      },
-      {
-        "name": "email",
-        "type": {
-          "kind": "string",
-          "code_points": [[1, 1114111]],
-          "size": { "max": 255 },
-          "label": "varchar"
-        }
-      },
-      {
-        "name": "bio",
-        "type": {
-          "kind": "string",
-          "code_points": [[1, 1114111]],
-          "label": "text"
-        },
-        "nullable": true,
-        "comment": "Shown on the profile page"
-      }
-    ]
-  },
-  "capabilities": {
-    "tables": { "public.users": "read" },
-    "reads": [
-      {
-        "table": "public.users",
-        "conditions": [
-          { "sql": "id = :id", "column": "id", "op": "=", "param": "id" }
-        ]
-      }
-    ]
-  },
-  "diagnostics": []
-}
+{{$ reylo analyze queries/get_user.sql}}
 ```
 
 Each field of the result:
@@ -193,22 +142,13 @@ reylo analyze --sql 'select count(*) as n from users'
 Piped, each statement prints as one line of JSON:
 
 ```terminal
-$ reylo analyze --sql 'select count(*) as n from users' | cat
-{"$schema":"https://reylo.dev/typedefs/preview.json","dialect":{"name":"postgres","version":"18.7"},"sql":"select count(*) as n from users","kind":"select","params":[],"result":{"kind":"table","cardinality":"one","columns":[{"name":"n","type":{"kind":"integer","bits":64,"label":"int8"}}]},"capabilities":{"tables":{"public.users":"read"},"reads":[{"table":"public.users","conditions":[]}]},"diagnostics":[]}
+{{$ reylo analyze --sql 'select count(*) as n from users' | cat}}
 ```
 
 With `--format typescript`, it prints the parameters and what `.run()` resolves to:
 
 ```terminal
-$ reylo analyze queries/get_user.sql --format typescript
-type Id<T, K extends string> = T & { readonly "~reylo:id"?: K };
-type Params = { id: Id<number | bigint | string, "public.users.id"> };
-type Returns = {
-  id: Id<bigint, "public.users.id">;
-  email: string;
-  /** Shown on the profile page */
-  bio: string | null;
-} | null;
+{{$ reylo analyze queries/get_user.sql --format typescript}}
 ```
 
 <Rust>
@@ -220,10 +160,7 @@ The `--format yaml` flag prints a YAML document per statement.
 A statement the database refuses prints its error on stderr, and the command exits with 1:
 
 ```terminal
-$ reylo analyze queries/broken.sql > /dev/null
-queries/broken.sql:4:7: column u.emial does not exist (42703)
-  where u.emial = :email
-        ^^^^^^^
+{{$ reylo analyze queries/broken.sql > /dev/null}}
 ```
 
 If Reylo cannot reach the database or read the input, it exits with 2.
@@ -231,10 +168,7 @@ If Reylo cannot reach the database or read the input, it exits with 2.
 Unindexed filters, joins, and foreign key checks print a warning on stderr without changing stdout or the exit code:
 
 ```terminal
-$ reylo analyze q > types.json
-q/by_name.sql:1:16: warning: SQLite reads every row of users: no index serves its filter on name
-  select id from users where name = :name
-                 ^^^^^
+{{$ reylo analyze q > types.json}}
 ```
 
 ### CLI piping
