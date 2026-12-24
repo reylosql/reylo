@@ -19,30 +19,32 @@ use std::sync::Arc;
 
 /// The table or the view of a name (`?`, compared as the server compares names), as one JSON
 /// document: its columns, the parts of its unique indexes, its enforced CHECKs and the parts of its
-/// foreign keys, in no order, and a view's defining SELECT with what it reads and calls.
+/// foreign keys, in no order, and a view's defining SELECT with what it reads and calls. Each key
+/// names its character set, since a session under `set names binary` reads a bare one as bytes, which
+/// no JSON holds.
 ///
 /// Its CHECKs are found before their clauses are read, since `check_constraints` has no index the
 /// server reads here. A foreign key's part carries the primary key of the table it references and
 /// the columns there that a foreign key holds, where that table is of the session's database, and
 /// matches the constraint by that table too, which lets the server seek it.
 pub(crate) const TABLE_QUERY: &str = "select json_object(
-  'name', t.table_name, 'origin', if(@@lower_case_table_names = 2, lower(t.table_name), t.table_name), 'schema', t.table_schema, 'kind', t.table_type,
-  'definition', (select v.view_definition from information_schema.views v where v.table_schema = t.table_schema and v.table_name = t.table_name),
-  'reads', (select json_arrayagg(json_object('schema', u.table_schema, 'table', u.table_name)) from information_schema.view_table_usage u where u.view_schema = t.table_schema and u.view_name = t.table_name),
-  'calls', exists(select 1 from information_schema.view_routine_usage u where u.table_schema = t.table_schema and u.table_name = t.table_name),
-  'columns', (select json_arrayagg(json_object('place', c.ordinal_position, 'name', c.column_name, 'type', c.column_type, 'charset', c.character_set_name, 'collation', c.collation_name,
-      'nullable', c.is_nullable = 'YES', 'extra', c.extra, 'generated', c.generation_expression, 'comment', c.column_comment, 'srid', c.srs_id))
+  _utf8mb4'name', t.table_name, _utf8mb4'origin', if(@@lower_case_table_names = 2, lower(t.table_name), t.table_name), _utf8mb4'schema', t.table_schema, _utf8mb4'kind', t.table_type,
+  _utf8mb4'definition', (select v.view_definition from information_schema.views v where v.table_schema = t.table_schema and v.table_name = t.table_name),
+  _utf8mb4'reads', (select json_arrayagg(json_object(_utf8mb4'schema', u.table_schema, _utf8mb4'table', u.table_name)) from information_schema.view_table_usage u where u.view_schema = t.table_schema and u.view_name = t.table_name),
+  _utf8mb4'calls', exists(select 1 from information_schema.view_routine_usage u where u.table_schema = t.table_schema and u.table_name = t.table_name),
+  _utf8mb4'columns', (select json_arrayagg(json_object(_utf8mb4'place', c.ordinal_position, _utf8mb4'name', c.column_name, _utf8mb4'type', c.column_type, _utf8mb4'charset', c.character_set_name, _utf8mb4'collation', c.collation_name,
+      _utf8mb4'nullable', c.is_nullable = 'YES', _utf8mb4'extra', c.extra, _utf8mb4'generated', c.generation_expression, _utf8mb4'comment', c.column_comment, _utf8mb4'srid', c.srs_id))
     from information_schema.columns c where c.table_schema = t.table_schema and c.table_name = t.table_name),
-  'keys', (select json_arrayagg(json_object('index', s.index_name, 'place', s.seq_in_index, 'column', s.column_name))
+  _utf8mb4'keys', (select json_arrayagg(json_object(_utf8mb4'index', s.index_name, _utf8mb4'place', s.seq_in_index, _utf8mb4'column', s.column_name))
     from information_schema.statistics s where s.table_schema = t.table_schema and s.table_name = t.table_name and s.non_unique = 0),
-  'checks', (select json_arrayagg(cc.check_clause) from information_schema.table_constraints tc
+  _utf8mb4'checks', (select json_arrayagg(cc.check_clause) from information_schema.table_constraints tc
     straight_join information_schema.check_constraints cc on cc.constraint_schema = tc.constraint_schema and cc.constraint_name = tc.constraint_name
     where tc.table_schema = t.table_schema and tc.table_name = t.table_name and tc.constraint_type = 'CHECK' and tc.enforced = 'YES'),
-  'references', (select json_arrayagg(json_object('constraint', k.constraint_name, 'place', k.ordinal_position, 'column', k.column_name, 'index', f.unique_constraint_name, 'key', k.referenced_column_name,
-      'primary', (select json_arrayagg(json_object('table', p.table_name, 'column', p.column_name, 'type', c.column_type)) from information_schema.statistics p
+  _utf8mb4'references', (select json_arrayagg(json_object(_utf8mb4'constraint', k.constraint_name, _utf8mb4'place', k.ordinal_position, _utf8mb4'column', k.column_name, _utf8mb4'index', f.unique_constraint_name, _utf8mb4'key', k.referenced_column_name,
+      _utf8mb4'primary', (select json_arrayagg(json_object(_utf8mb4'table', p.table_name, _utf8mb4'column', p.column_name, _utf8mb4'type', c.column_type)) from information_schema.statistics p
         left join information_schema.columns c on c.table_schema = p.table_schema and c.table_name = p.table_name and c.column_name = p.column_name
         where p.table_schema = k.referenced_table_schema and p.table_schema = database() and p.table_name = k.referenced_table_name and p.index_name = 'PRIMARY'),
-      'held', (select json_arrayagg(h.column_name) from information_schema.key_column_usage h
+      _utf8mb4'held', (select json_arrayagg(h.column_name) from information_schema.key_column_usage h
         where h.table_schema = k.referenced_table_schema and h.table_schema = database() and h.table_name = k.referenced_table_name and h.referenced_table_name is not null)))
     from information_schema.key_column_usage k
     left join information_schema.referential_constraints f on f.constraint_schema = k.constraint_schema and f.table_name = k.table_name and f.constraint_name = k.constraint_name

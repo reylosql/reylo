@@ -56,16 +56,20 @@ pub type Describe = <Mysql as Database>::Describe;
 /// COLUMNS` too, which takes none of its own, and a list cut short says what isn't so, as that a
 /// table's CHECKs are the first few.
 #[derive(Default)]
-pub struct Results(Option<Vec<(&'static str, String)>>);
+pub struct Results {
+    held: Vec<(&'static str, String)>,
+    /// Whether every setting is as an analysis runs, so that none is asked for or set again.
+    whole: bool,
+}
 
 /// The `sql_select_limit` of a session that sets none.
 pub(crate) const NO_LIMIT: u64 = u64::MAX;
 
 impl Results {
-    /// Sets each, unless they are held already. A session that won't say what it has is left as it
-    /// is, and asked again by the next analysis; a setting it refuses is left alone.
+    /// Sets each that isn't held already. A session that won't say what it has, or refuses a setting,
+    /// keeps its own, and is asked again by the next analysis.
     pub async fn hold(&mut self, conn: &mut Conn) {
-        if self.0.is_some() {
+        if self.whole {
             return;
         }
         let Some((results, limit)) = own(conn).await else { return };
@@ -73,27 +77,26 @@ impl Results {
         // is letters, digits and underscores.
         let results = results.filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).map(|name| ("character_set_results", "NULL".to_string(), name));
         let limit = limit.map(|limit| ("sql_select_limit", NO_LIMIT.to_string(), limit.to_string()));
-        let mut held = Vec::new();
+        self.whole = true;
         for (name, to, own) in results.into_iter().chain(limit) {
-            if set(conn, [(name, to)]).await.is_ok() {
-                held.push((name, own));
+            match set(conn, [(name, to)]).await {
+                Ok(()) => self.held.push((name, own)),
+                Err(_) => self.whole = false,
             }
         }
-        self.0 = Some(held);
     }
 
     /// Puts back what the session had. Until that succeeds, text still comes in its own set.
     pub async fn restore(&mut self, conn: &mut Conn) -> ::mysql_async::Result<()> {
-        let held = self.0.as_deref().unwrap_or_default();
-        set(conn, held.iter().map(|(name, own)| (*name, own))).await.map_err(|e| match e {
+        set(conn, self.held.iter().map(|(name, own)| (*name, own))).await.map_err(|e| match e {
             ::mysql_async::Error::Server(mut e) => {
-                let names: Vec<&str> = held.iter().map(|(name, _)| *name).collect();
+                let names: Vec<&str> = self.held.iter().map(|(name, _)| *name).collect();
                 e.message = format!("cannot put back the session's {}: {}", names.join(" and "), e.message);
                 ::mysql_async::Error::Server(e)
             }
             e => e,
         })?;
-        self.0 = None;
+        *self = Results::default();
         Ok(())
     }
 }

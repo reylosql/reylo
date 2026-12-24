@@ -1939,7 +1939,7 @@ test("a MariaDB server is refused by the type check, once per connection, with a
       );
     }
     // One connection asked once, then closed; nothing else ran on it.
-    assert.deepEqual(server.queries, ["select version()"]);
+    assert.deepEqual(server.queries, ["select version() limit 1"]);
     assert.ok(server.ended());
     assert.ok((await session.schema()).fatal);
   } finally {
@@ -1965,7 +1965,7 @@ test("a MySQL server is not refused: the type check goes on to read its schema",
     assert.ok(!schema.fatal);
     assert.match(schema.value ?? "", /^[0-9a-f]{16}$/);
     // The version, the results' character set and the session's row limit, autocommit and the bound on waiting for a table's lock, then the schema's fingerprint.
-    assert.equal(server.queries[0], "select version()");
+    assert.equal(server.queries[0], "select version() limit 1");
     assert.equal(server.queries[1], "select @@session.character_set_results, @@session.sql_select_limit limit 1");
     assert.equal(server.queries[2], "set session autocommit = 1, lock_wait_timeout = cast(least(@@session.lock_wait_timeout, 10) as unsigned)");
     assert.equal(server.queries.length, 4);

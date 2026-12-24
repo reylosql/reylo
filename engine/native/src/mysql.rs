@@ -636,7 +636,8 @@ async fn connect(url: &str, bridge: Option<&str>) -> Result<(Conn, String), Valu
         Ok(Err(e)) => return Err(failure(&e)),
         Ok(Ok(conn)) => conn,
     };
-    let version: Option<String> = conn.query_first("select version()").await.map_err(|e| failure(&e))?;
+    // Under a limit of its own, which a `sql_select_limit` of 0 leaves.
+    let version: Option<String> = conn.query_first("select version() limit 1").await.map_err(|e| failure(&e))?;
     if let Some(server) = mariadb(version.as_deref().unwrap_or_default()) {
         let _ = conn.disconnect().await;
         return Err(json!({ "status": "notMysql", "server": server }));
@@ -1099,8 +1100,9 @@ mod tests {
     /// A `sql_select_limit` of a lent session's cuts no list the engine reads of the catalog, which
     /// would take a key's first column for the key and promise one row, or the first CHECK for them
     /// all: each statement is analyzed as over a session without one, whose limit is its own after.
+    /// Nor does `set names binary`, under which a session reads a string it writes as bytes.
     #[test]
-    fn a_sessions_row_limit_cuts_no_answer_of_the_catalogs() {
+    fn a_sessions_own_settings_cut_no_answer_of_the_catalogs() {
         live(|base| async move {
             let db = format!("reylo_row_limit_{}", std::process::id());
             let mut admin = open(&base).await.expect("the test server").0;
@@ -1116,10 +1118,10 @@ mod tests {
             }
             let url = format!("{}/{db}?prefer_socket=false", base.trim_end_matches('/'));
             let mut analyzed = Vec::new();
-            for limit in [None, Some(1), Some(0)] {
+            for (setting, limit) in [(None, None), (Some("sql_select_limit = 1"), Some(1)), (Some("sql_select_limit = 0"), Some(0)), (Some("names binary"), None)] {
                 let mut conn = Conn::from_url(&url).await.expect("the test server");
-                if let Some(limit) = limit {
-                    conn.query_drop(format!("set session sql_select_limit = {limit}")).await.unwrap();
+                if let Some(setting) = setting {
+                    conn.query_drop(format!("set {setting}")).await.unwrap();
                 }
                 let mut cardinalities = Vec::new();
                 for sql in [
@@ -1134,18 +1136,21 @@ mod tests {
                     "update pairs set done = :done where c = :c",
                 ] {
                     let analysis = answers::analyze(&mut conn, sql, &mut Default::default()).await.expect(sql);
-                    assert!(analysis.diagnostics.is_empty(), "{limit:?}: {sql}: {:?}", analysis.diagnostics);
+                    assert!(analysis.diagnostics.is_empty(), "{setting:?}: {sql}: {:?}", analysis.diagnostics);
                     cardinalities.push(analysis.cardinality.as_str());
-                    analyzed.push((limit, sql, serde_json::to_value(&analysis).unwrap()));
+                    analyzed.push((setting, sql, serde_json::to_value(&analysis).unwrap()));
                 }
-                assert_eq!(cardinalities, ["many", "at_most_one", "at_most_one", "many", "many", "many", "many", "none", "none"], "{limit:?}");
+                assert_eq!(cardinalities, ["many", "at_most_one", "at_most_one", "many", "many", "many", "many", "none", "none"], "{setting:?}");
                 let own: Option<u64> = conn.query_first("select @@session.sql_select_limit limit 1").await.unwrap();
                 assert_eq!(own, Some(limit.unwrap_or(answers::NO_LIMIT)));
                 conn.disconnect().await.unwrap();
             }
-            let (whole, limited) = analyzed.split_at(analyzed.len() / 3);
-            for ((limit, sql, analysis), (_, _, whole)) in limited.iter().zip(whole.iter().cycle()) {
-                assert_eq!(analysis, whole, "{limit:?}: {sql}");
+            // Under `set names binary` the server types text parameters as bytes, so their rows alone are alike.
+            let (whole, others) = analyzed.split_at(analyzed.len() / 4);
+            for ((setting, sql, analysis), (_, _, whole)) in others.iter().zip(whole.iter().cycle()) {
+                if *setting != Some("names binary") {
+                    assert_eq!(analysis, whole, "{setting:?}: {sql}");
+                }
             }
             admin.query_drop(format!("drop database {db}")).await.unwrap();
         });
@@ -1193,10 +1198,14 @@ mod tests {
     fn a_refused_character_set_results_is_left_as_it_is() {
         live(|base| async move {
             for refused in ["select @@session.character_set_results", "set session character_set_results = NULL"] {
-                let url = relay(&base, Some(refused), None).await;
+                let sent = Sent::default();
+                let url = relay_into(&base, Some(refused), None, sent.clone()).await;
                 let mut connection = Session::open(&url).await.expect("the test server").connection;
                 for alias in ["a", "b"] {
+                    let asked = || sent.lock().unwrap().iter().filter(|sql| sql.starts_with(refused)).count();
+                    let before = asked();
                     assert!(!held(&mut connection, alias).await, "{refused}");
+                    assert_eq!(asked() - before, 1, "{refused}");
                     let own: Option<String> = connection.conn.as_mut().expect(OPEN).query_first("select @@character_set_results").await.unwrap();
                     assert_eq!(own.as_deref(), Some("utf8mb4"), "{refused}");
                 }
