@@ -366,7 +366,7 @@ test("the catalog queries look for no key from a NOT NULL, and scan pg_constrain
   const own = await postgresDatabase("reylo_wide", `
     create table people (id int4 primary key);
     create table wide (id int4 primary key, who int4 not null references people (id), ${columns(120)});
-    create table parted (id int4 not null, who int4 references people (id), ${columns(20)}) partition by range (id);
+    create table parted (id int4 not null, who int4 default 0 references people (id) on delete set default, ${columns(20)}) partition by range (id);
     ${Array.from({ length: 60 }, (_, i) => `create table parted_${i} partition of parted for values from (${i}) to (${i + 1});`).join("\n")}
     analyze pg_catalog.pg_constraint; analyze pg_catalog.pg_attribute; analyze pg_catalog.pg_class; analyze pg_catalog.pg_inherits;`);
   try {

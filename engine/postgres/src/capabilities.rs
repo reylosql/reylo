@@ -132,7 +132,7 @@ pub const TABLES_QUERY: &str = concat!(
     r(oid) AS (SELECT t.oid FROM walk t WHERE t.path OPERATOR(pg_catalog.=) 0), \
     up(oid) AS (SELECT w.oid FROM w UNION SELECT h.inhparent FROM pg_catalog.pg_inherits h JOIN up ON h.inhrelid OPERATOR(pg_catalog.=) up.oid), \
     defaulted(oid) AS (SELECT up.oid FROM up WHERE $6::pg_catalog.bool \
-      UNION SELECT k.conrelid FROM pg_catalog.pg_constraint k JOIN w ON k.confrelid OPERATOR(pg_catalog.=) w.oid WHERE $3::pg_catalog.bool AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
+      UNION SELECT k.conrelid FROM pg_catalog.pg_constraint k WHERE k.confrelid OPERATOR(pg_catalog.=) ANY (ARRAY(SELECT w.oid FROM w)) AND $3::pg_catalog.bool AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
         AND (k.confdeltype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" OR k.confupdtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\")), \
     defaults(classid, objid) AS ( \
       SELECT ", catalog!("pg_attrdef"), ", ad.oid FROM pg_catalog.pg_attrdef ad JOIN defaulted x ON ad.adrelid OPERATOR(pg_catalog.=) x.oid \
