@@ -416,7 +416,7 @@ let session = get_session::Query { id }.run(&pool).await?;
 
 sqlx stores a `Uuid` as 16 bytes. How other `UUID` columns work:
 
-- **Text.** With `check (typeof(id) = 'text')`, a parameter is a `&str`. Write it as the column does, since `'019A'` and `'019a'` don't match.
+- **Text.** With `check (typeof(id) = 'text')`, a parameter is a `&str`. Write it as the column does, since `'019A'` and `'019a'` don't match. Keep the hyphens: SQLite can turn text such as `'12e10'` into a number, which the check refuses.
 - **No check.** A parameter needs a cast to the stored form: `cast(:id as blob)` or `cast(:id as text)`. The other form matches no rows. SQLite reports no error.
 - **A cast to `uuid`.** SQLite takes `:id::uuid` as text. Leave the cast out beside a column of bytes.
 - **Anything else.** A number, or bytes or text that aren't a UUID, is an error when the row is read.
@@ -784,7 +784,7 @@ where name = coalesce(:name::nullable(text), name)
 
 **Written to a nullable column**
 
-Written directly into a column that accepts `NULL`, with no cast. A column accepts it unless it's `NOT NULL` or a `check (… is not null)` covers it. It also refuses `NULL` when passing `NULL` makes a `NOT NULL` generated column `NULL`, like `nu + 1`.
+Written directly into a column that accepts `NULL`, with no cast. A column accepts it unless it's `NOT NULL`, or has a check on `is not null` or on `typeof()` that refuses it. It also refuses `NULL` when passing `NULL` makes a `NOT NULL` generated column `NULL`, like `nu + 1`.
 
 SQLite:
 
