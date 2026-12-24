@@ -270,7 +270,7 @@ select id, email from users where org_id = :org_id order by email
 
 ### Table ownership
 
-Map each protected table to its owning query directory, failing closed when `capabilities.tables` is `"unknown"`. Postgres qualifies names by schema (`public.invoices`), MySQL by database, and SQLite uses bare names:
+Map each protected table to its owning query directory, failing closed when `capabilities.tables` is `"unknown"`. Postgres qualifies names by schema (`public.invoices`), MySQL by database, and SQLite uses bare names, spelled as in the schema:
 
 `scripts/rules.ts`:
 

@@ -1,3 +1,4 @@
+delete_cascaded.sql: none (id: int64) -> {  }
 delete_mixed.sql: at_most_one (id: int64) -> { ISBN: TEXT(string(UTF-8, ill-formed) | bytes)? }
 insert_upper.sql: one (title: string(UTF-8, ill-formed), note: string(UTF-8, ill-formed)?) -> { id: INTEGER, note: TEXT(string(UTF-8, ill-formed) | bytes)? }
 json_each_upper.sql: many (ids: string(UTF-8, ill-formed)) -> { value: unknown? }
