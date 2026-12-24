@@ -300,21 +300,16 @@ fn enclosing_body<T>(catalog: &Catalog, name: &str, f: impl FnOnce(&SelectStmt, 
     view_select(text, |body| f(body, &scoped, columns))
 }
 
-/// Whether the WITH query of an enclosing statement named `name` returns one row at most, as
-/// [`with_query_at_most_one`] proves a WITH query read by the statement that declares it: the same
-/// statement, computed once, read under the catalog it is written in.
-fn enclosing_at_most_one(catalog: &Catalog, name: &str, dialect: Dialect, trust: &Trust) -> bool {
-    let Some(at) = catalog.enclosing_bodies.iter().rposition(|(n, _, _, _)| n == name) else { return false };
-    let (_, Some(text), _, names) = &catalog.enclosing_bodies[at] else { return false };
+/// `f` of the WITH query of an enclosing statement named `name`, a SELECT or a write, under the
+/// catalog it is written in: the same statement, computed once, that a statement which declares it
+/// reads. `None` where none is in scope that the engine reads.
+fn enclosing_query<T>(catalog: &Catalog, name: &str, f: impl FnOnce(&NodeEnum, &Catalog) -> T) -> Option<T> {
+    let at = catalog.enclosing_bodies.iter().rposition(|(n, _, _, _)| n == name)?;
+    let (_, text, _, names) = &catalog.enclosing_bodies[at];
     let mut scoped = catalog.clone();
     scoped.enclosing_bodies.truncate(at);
     scoped.enclosing_ctes.truncate(*names);
-    parsed_statement(text, |body| match body {
-        NodeEnum::SelectStmt(inner) => at_most_one_select(inner, dialect, trust, &scoped).is_ok(),
-        NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_) => matches!(dml_node(body, trust, &scoped), Some(Ok(_))),
-        _ => false,
-    })
-    .unwrap_or(false)
+    parsed_statement(text.as_deref()?, |body| f(body, &scoped))
 }
 
 /// The names declared by a statement's own WITH clause.
@@ -944,6 +939,8 @@ fn exactly_one_anew(s: &SelectStmt, reading: Reading, dialect: Dialect, trust: &
     one_row(s, &from, dialect, trust, catalog)
 }
 
+const ROWS: &str = "a FROM returns a row per row it matches, and only an aggregate with no GROUP BY collapses them to one";
+
 /// Why a FROM item, with what it joins, may return no row; `Ok` when it returns at least one row
 /// on every database state. An item of exactly one row is never empty: a WITH query or a subquery
 /// the proof shows to be one (a LATERAL one is one row per row before it), a function that returns
@@ -951,7 +948,6 @@ fn exactly_one_anew(s: &SelectStmt, reading: Reading, dialect: Dialect, trust: &
 /// empty when neither side is, and an outer join when its preserved side is not, whatever its
 /// condition; an inner join under a condition that can fail is empty when it does.
 fn never_empty(node: &protobuf::Node, s: &SelectStmt, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Result<(), String> {
-    const ROWS: &str = "a FROM returns a row per row it matches, and only an aggregate with no GROUP BY collapses them to one";
     match node.node.as_ref() {
         Some(NodeEnum::RangeVar(rv)) => {
             // A schema-qualified name is the table, never the WITH query of that name.
@@ -964,20 +960,13 @@ fn never_empty(node: &protobuf::Node, s: &SelectStmt, dialect: Dialect, trust: &
             match cte {
                 Some((cte, false)) => {
                     let inside = catalog.inside(s.with_clause.as_ref(), Some(cte.as_ref()));
-                    let one = match cte.ctequery.as_deref().and_then(|q| q.node.as_ref()) {
-                        Some(NodeEnum::SelectStmt(inner)) => exactly_one_select(inner, dialect, trust, &inside),
-                        Some(body @ (NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_))) => match dml_node(body, trust, &inside) {
-                            Some(Ok(Cardinality::One)) => Ok(()),
-                            Some(Ok(Cardinality::AtMostOne)) => Err("the write may change no row".to_string()),
-                            Some(Err(why)) => Err(why),
-                            None => Err(ROWS.to_string()),
-                        },
-                        _ => Err(ROWS.to_string()),
-                    };
+                    let one = cte.ctequery.as_deref().and_then(|q| q.node.as_ref()).map_or_else(|| Err(ROWS.into()), |body| exactly_one_query(body, dialect, trust, &inside));
                     one.map_err(|why| format!("the WITH query `{}` may return no row, or several: {why}", rv.relname))
                 }
                 Some((_, true)) => Err(format!("the WITH query `{}` is recursive, which returns any number of rows", rv.relname)),
-                None if rv.schemaname.is_empty() && catalog.enclosing_ctes.contains(&rv.relname) => Err(format!("`{}` is a WITH query of an enclosing statement, which returns any number of rows", rv.relname)),
+                None if rv.schemaname.is_empty() && catalog.enclosing_ctes.contains(&rv.relname) => enclosing_query(catalog, &rv.relname, |body, scoped| exactly_one_query(body, dialect, trust, scoped))
+                    .unwrap_or_else(|| Err(ROWS.into()))
+                    .map_err(|why| format!("the WITH query `{}` of an enclosing statement may return no row, or several: {why}", rv.relname)),
                 None if catalog.single_row.contains(&catalog_name(rv)) => Ok(()),
                 None => Err(ROWS.into()),
             }
@@ -1629,7 +1618,7 @@ impl<'a> From<'a> {
                     Source::With(cte, recursive) => !*recursive && (with_query_at_most_one(cte, dialect, trust, inside(i)) || self.derived_pinned(i, &keys[i], &steady, constant, catalog)),
                     Source::Subquery(sub, lateral) => (!*lateral || rest()) && (at_most_one_select(sub, dialect, trust, inside(i)).is_ok() || self.derived_pinned(i, &keys[i], &steady, constant, catalog)),
                     Source::Function(f) => !constant && rest() && one_row_function(f, catalog).is_ok(),
-                    Source::Enclosing(name) => enclosing_at_most_one(catalog, name, dialect, trust) || self.derived_pinned(i, &keys[i], &steady, constant, catalog),
+                    Source::Enclosing(name) => enclosing_query(catalog, name, |body, scoped| at_most_one_query(body, dialect, trust, scoped)) == Some(true) || self.derived_pinned(i, &keys[i], &steady, constant, catalog),
                     Source::Opaque => false,
                 };
                 if pinned {
@@ -2491,10 +2480,29 @@ impl<'a> From<'a> {
 
 /// Whether a WITH query returns one row at most: a SELECT the proof bounds, or a write it does.
 fn with_query_at_most_one(cte: &protobuf::CommonTableExpr, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> bool {
-    match cte.ctequery.as_deref().and_then(|q| q.node.as_ref()) {
-        Some(NodeEnum::SelectStmt(inner)) => at_most_one_select(inner, dialect, trust, catalog).is_ok(),
-        Some(body @ (NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_))) => matches!(dml_node(body, trust, catalog), Some(Ok(_))),
+    cte.ctequery.as_deref().and_then(|q| q.node.as_ref()).is_some_and(|body| at_most_one_query(body, dialect, trust, catalog))
+}
+
+/// [`with_query_at_most_one`] of its statement.
+fn at_most_one_query(body: &NodeEnum, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> bool {
+    match body {
+        NodeEnum::SelectStmt(inner) => at_most_one_select(inner, dialect, trust, catalog).is_ok(),
+        NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_) => matches!(dml_node(body, trust, catalog), Some(Ok(_))),
         _ => false,
+    }
+}
+
+/// Why the statement of a WITH query may return no row, or several; `Ok` when it returns one.
+fn exactly_one_query(body: &NodeEnum, dialect: Dialect, trust: &Trust, catalog: &Catalog) -> Result<(), String> {
+    match body {
+        NodeEnum::SelectStmt(inner) => exactly_one_select(inner, dialect, trust, catalog),
+        NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_) => match dml_node(body, trust, catalog) {
+            Some(Ok(Cardinality::One)) => Ok(()),
+            Some(Ok(Cardinality::AtMostOne)) => Err("the write may change no row".into()),
+            Some(Err(why)) => Err(why),
+            None => Err(ROWS.into()),
+        },
+        _ => Err(ROWS.into()),
     }
 }
 
@@ -4042,8 +4050,11 @@ fn dml_node(node: &NodeEnum, trust: &Trust, catalog: &Catalog) -> Option<Result<
             // A row trigger that runs BEFORE the insert (or the update ON CONFLICT turns it into)
             // or INSTEAD of it can return NULL, and then the row is neither written nor returned.
             let skipped = |events: i32| i.relation.as_ref().and_then(|rv| catalog.skipping_triggers.get(&catalog_name(rv))).is_some_and(|mask| mask & events != 0);
-            // A `WITH` query that writes may have updated the conflicting row already, and `DO UPDATE` leaves a row this statement has written alone, and returns nothing for it.
-            let written_before = i.with_clause.as_ref().is_some_and(|w| w.ctes.iter().any(|c| matches!(c.node.as_ref(), Some(NodeEnum::CommonTableExpr(cte)) if !matches!(cte.ctequery.as_deref().and_then(|q| q.node.as_ref()), Some(NodeEnum::SelectStmt(_))))));
+            // A `WITH` query that writes may have updated the conflicting row already, and `DO UPDATE` leaves a row this statement has written alone, and returns nothing for it. One that stands beside the insert runs that late only where `DO UPDATE` reads it, itself or through another.
+            let selects = |query: &NodeEnum| matches!(query, NodeEnum::SelectStmt(_));
+            let written_before = i.with_clause.as_ref().is_some_and(|w| w.ctes.iter().any(|c| matches!(c.node.as_ref(), Some(NodeEnum::CommonTableExpr(cte)) if !cte.ctequery.as_deref().and_then(|q| q.node.as_ref()).is_some_and(selects))))
+                || catalog.enclosing_ctes.iter().any(|name| enclosing_query(catalog, name, |query, _| selects(query)) != Some(true))
+                    && i.on_conflict_clause.as_deref().is_some_and(|c| crate::jsonshape::reads_named(c, &catalog.enclosing_ctes));
             match i.on_conflict_clause.as_deref() {
                 Some(c) if c.action == protobuf::OnConflictAction::OnconflictNothing as i32 => Ok(Cardinality::AtMostOne),
                 // `DO UPDATE … WHERE` leaves a conflicting row alone, and returns nothing for it.
@@ -6033,6 +6044,10 @@ mod tests {
             "SELECT * FROM (SELECT count(*) AS n FROM todos) s",
             "SELECT pk FROM (SELECT nextval('s') AS pk) alias",
             "SELECT s.n FROM (SELECT t.n FROM (SELECT count(*) AS n FROM todos) t) s",
+            // So is one read from inside another query.
+            "WITH a AS (SELECT count(*) AS n FROM todos) SELECT s.n FROM (SELECT n FROM a) s",
+            "WITH a AS (SELECT count(*) AS n FROM todos), b AS (SELECT n + 1 AS m FROM a) SELECT m FROM b",
+            "WITH e AS (INSERT INTO todos (title) VALUES ($1) RETURNING id), up AS (INSERT INTO todos (id) VALUES ($2) ON CONFLICT (id) DO UPDATE SET title = 'x' RETURNING id) SELECT id FROM up",
             // A cross join of one-row items, however it is written.
             "WITH a AS (SELECT count(*) AS n FROM todos), b AS (SELECT count(*) AS m FROM users) SELECT a.n, b.m FROM a CROSS JOIN b",
             "WITH a AS (SELECT count(*) AS n FROM todos), b AS (SELECT count(*) AS m FROM users) SELECT a.n, b.m FROM a, b",
@@ -6072,8 +6087,12 @@ mod tests {
             ("SELECT * FROM (SELECT count(*) AS n FROM todos GROUP BY owner_id) s", "the subquery `s` may return no row"),
             ("SELECT * FROM (SELECT count(*) AS n FROM todos LIMIT $1) s", "the subquery `s` may return no row"),
             ("WITH RECURSIVE a AS (SELECT 1 AS n) SELECT n FROM a", "recursive"),
-            // A subquery is proven on its own, and does not read the body of a WITH query around it.
-            ("WITH a AS (SELECT count(*) AS n FROM todos) SELECT s.n FROM (SELECT n FROM a) s", "enclosing statement"),
+            // A WITH query of an enclosing statement is one row only where it is one on its own, and is not the nearer one of its name.
+            ("WITH gone AS (DELETE FROM todos WHERE id = $1 RETURNING id) SELECT s.id FROM (SELECT id FROM gone) s", "`gone` of an enclosing statement"),
+            ("WITH RECURSIVE a AS (SELECT 1 AS n) SELECT s.n FROM (SELECT n FROM a) s", "`a` of an enclosing statement"),
+            ("WITH a AS (SELECT count(*) AS n FROM todos) SELECT s.n FROM (WITH a AS (SELECT id AS n FROM todos) SELECT n FROM a) s", "the WITH query `a` may return no row"),
+            // A write beside an upsert, run once the upsert has found its conflict, may leave it nothing to return.
+            ("WITH e AS (INSERT INTO todos (title) VALUES ($1) RETURNING id), up AS (INSERT INTO todos (id) VALUES ($2) ON CONFLICT (id) DO UPDATE SET title = (SELECT 'x' FROM e) RETURNING id) SELECT id FROM up", "the write may change no row"),
             ("WITH gone AS (DELETE FROM todos WHERE id = $1 RETURNING id) SELECT id FROM gone", "the WITH query `gone`"),
             // A locking clause can skip the row a table under the outer join holds.
             ("SELECT a.n, u.email FROM (SELECT count(*) AS n FROM todos) a LEFT JOIN users u ON u.id = $1 FOR UPDATE OF u SKIP LOCKED", "locking clause"),

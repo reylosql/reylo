@@ -2463,11 +2463,16 @@ fn reads_with(select: &SelectStmt, with: &protobuf::WithClause) -> bool {
         Some(NodeEnum::CommonTableExpr(c)) => Some(c.ctename.as_str()),
         _ => None,
     }).collect();
-    fn hunt(v: &Value, names: &[&str]) -> bool {
+    reads_named(select, &names)
+}
+
+/// Whether `tree` names a relation by one of `names`, without a schema, anywhere in it.
+pub(crate) fn reads_named<S: AsRef<str>>(tree: &impl serde::Serialize, names: &[S]) -> bool {
+    fn hunt<S: AsRef<str>>(v: &Value, names: &[S]) -> bool {
         match v {
             Value::Object(map) => {
                 let named = map.get("RangeVar").is_some_and(|r| {
-                    r.get("schemaname").and_then(Value::as_str).is_none_or(str::is_empty) && r.get("relname").and_then(Value::as_str).is_some_and(|n| names.contains(&n))
+                    r.get("schemaname").and_then(Value::as_str).is_none_or(str::is_empty) && r.get("relname").and_then(Value::as_str).is_some_and(|n| names.iter().any(|name| name.as_ref() == n))
                 });
                 named || map.values().any(|child| hunt(child, names))
             }
@@ -2475,7 +2480,7 @@ fn reads_with(select: &SelectStmt, with: &protobuf::WithClause) -> bool {
             _ => false,
         }
     }
-    serde_json::to_value(select).is_ok_and(|v| hunt(&v, &names))
+    serde_json::to_value(tree).is_ok_and(|v| hunt(&v, names))
 }
 
 /// `sql` with every `$n` outside strings, quoted identifiers and comments written as `NULL`.

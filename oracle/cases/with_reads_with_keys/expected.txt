@@ -2,8 +2,13 @@ chained.sql: at_most_one (id: uuid) -> { id: uuid }
 chained_cross.sql: many (id: uuid) -> { id: uuid }
 chained_join.sql: at_most_one (id: uuid) -> { id: uuid }
 chained_limit_two.sql: many () -> { id: uuid } key (id)
+chained_one.sql: one () -> { m: int8 }
 column_list_duplicate_names.sql: many () -> { id: int8 } key (id)
 column_list_duplicate_names_row.sql: many () -> { id: int8 } key (id)
-insert_chained.sql: at_most_one (id: uuid) -> { id: uuid }
+insert_chained.sql: one (id: uuid) -> { id: uuid }
+nested_filtered.sql: at_most_one () -> { n: int8 }
+nested_one.sql: one (id: uuid, name: text(¬NUL)) -> { id: uuid }
+nested_one_or_none.sql: at_most_one (name: text(¬NUL), id: uuid) -> { id: uuid }
+nested_shadowed.sql: many () -> { v: int4 }
 recursive.sql: many (id: uuid) -> { id: uuid }
 update_from_cte.sql: at_most_one (id: int8) -> { old_tier: int4, new_tier: int4 }

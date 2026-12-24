@@ -1,0 +1,1 @@
+with other as (insert into upserted values (3, 'Blue') on conflict (k) do update set v = 'Green' returning k), later as (insert into upserted values (:k::int4, 'Red') on conflict (k) do update set v = excluded.v returning k, v) select l.k, l.v from later l
