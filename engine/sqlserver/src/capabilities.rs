@@ -139,7 +139,7 @@ pub fn of(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
             // A catalog the session may not read says nothing of what the names are.
             Err(_) => {
                 unknown = true;
-                unseen(reading.writes, &mut capabilities);
+                unseen(reading.may_write(), &mut capabilities);
             }
         }
     }
@@ -223,6 +223,8 @@ fn reached(rows: &[Vec<Value>], ddl: bool, writes: bool, capabilities: &mut Capa
         })
         .collect();
     let mut unknown = false;
+    // Whether the batch may write a table the catalog has yet to say is one.
+    let possible = rows.iter().any(|r| r.kind == 3);
     // The views and functions whose bodies hold locks: what is reached through them is locked.
     let mut locking: HashSet<i64> = HashSet::new();
     let mut read: HashSet<i64> = HashSet::new();
@@ -233,7 +235,7 @@ fn reached(rows: &[Vec<Value>], ddl: bool, writes: bool, capabilities: &mut Capa
         // a name sets off.
         if !row.seen || row.depth >= 16 {
             unknown = true;
-            unseen(writes, capabilities);
+            unseen(writes || possible, capabilities);
         }
         // A database's DDL trigger runs on the DDL the batch does, and its code is not read.
         if row.ddl_triggers > 0 && ddl {
@@ -496,6 +498,14 @@ mod tests {
         assert_eq!((tables(&c), unknown), (vec![("dbo.bill".to_string(), Access::Write)], false));
         let (c, unknown) = caps(&[bill, row(Some(20), None, 2, None, Some(("customers", 3)), Some("U"), Some("customers"), None)]);
         assert_eq!((tables(&c), unknown), (vec![("dbo.bill".to_string(), Access::Write), ("dbo.customers".to_string(), Access::Write)], false));
+        // Alone, as where the write is a table variable's by its alias, it leaves nothing written, but
+        // where the session does not see every trigger.
+        let mut alone = row(None, None, 2, None, Some(("U", 3)), None, None, None);
+        let (c, unknown) = caps(&[alone.clone()]);
+        assert!(!unknown && c.only_reads());
+        alone[14] = json!(0);
+        let (c, unknown) = caps(&[alone]);
+        assert!(unknown && c.ddl && c.transaction && c.session && c.external);
         // A synonym names its object, and a function's tables are read whatever reached it.
         let (c, _) = caps(&[
             row(Some(10), None, 2, None, Some(("s", 0)), Some("SN"), Some("s"), None),

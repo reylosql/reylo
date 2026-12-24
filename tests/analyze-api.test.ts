@@ -331,6 +331,7 @@ test("analyze names the tables a SQL Server write changes, through the WITH quer
     ["update customers set marker = 0 from sales.customers c", { "dbo.customers": "write", "sales.customers": "read" }],
     // `C` is no table, so the target is the alias alone.
     ["update C set marker = 0 from customers c", { "dbo.customers": "write" }],
+    ["declare @t table (id int, marker int); update C set marker = 0 from @t c", {}],
     // The statement sees those inside a parenthesized join.
     ["update customers set marker = 0 from (dbo.bill as customers join dbo.bans b on b.id = customers.id)", { "dbo.bans": "read", "dbo.bill": "write" }],
     ["delete x from (dbo.bans b join (dbo.bill as x join customers c on c.id = x.id) on b.id = x.id)", { "dbo.bans": "read", "dbo.bill": "write", "dbo.customers": "read" }],

@@ -81,9 +81,14 @@ pub struct Reading {
 }
 
 impl Reading {
+    /// Whether it writes rows of a table, or may, as the catalog says of `maybe`.
+    pub fn may_write(&self) -> bool {
+        self.writes || !self.maybe.is_empty()
+    }
+
     /// Whether, as far as its tree says, it only reads.
     pub fn only_reads(&self) -> bool {
-        !self.writes && self.named.iter().chain(&self.temporary).chain(&self.called).all(|(_, a)| *a == Access::Read) && !(self.ddl || self.transaction || self.session || self.external || self.unread || self.unknown)
+        !self.may_write() && self.named.iter().chain(&self.temporary).chain(&self.called).all(|(_, a)| *a == Access::Read) && !(self.ddl || self.transaction || self.session || self.external || self.unread || self.unknown)
     }
 }
 
@@ -239,7 +244,7 @@ impl Walk {
     fn write(&mut self, target: &str, factor: Option<&TableFactor>, factors: &[&TableFactor]) {
         let (written, instead) = self.written(target, factors);
         // A target that stands for nothing named still writes a table.
-        self.writes |= written.is_empty() || written.iter().chain(&instead).any(|n| n.called || !n.name.starts_with('@'));
+        self.writes |= written.is_empty() || written.iter().any(|n| n.called || !n.name.starts_with('@'));
         if let Some(f) = factor {
             if !(written.len() == 1 && written[0].name == target && !written[0].called) {
                 self.stand_ins.push(f as *const TableFactor);
@@ -252,7 +257,7 @@ impl Walk {
                 self.touch(n.name, Access::Write);
             }
         }
-        self.maybe.extend(instead.into_iter().map(|n| n.name));
+        self.maybe.extend(instead.into_iter().map(|n| n.name).filter(|n| !n.starts_with('@')));
     }
 
     fn into_reading(self) -> Reading {
@@ -271,7 +276,7 @@ impl Walk {
         // reach past the database, and on a write its triggers may do anything.
         if reading.unknown {
             reading.external = true;
-            if reading.writes {
+            if reading.may_write() {
                 (reading.ddl, reading.transaction, reading.session) = (true, true, true);
             }
         }
@@ -786,7 +791,7 @@ mod tests {
             assert!(r.named.contains(&(written.to_string(), Write)), "{sql}: {:?}", r.named);
             assert_eq!(r.maybe, maybe, "{sql}");
         }
-        // It writes then, though what its FROM calls so is a variable of the batch's.
+        // It may write then, though what its FROM calls so is a variable of the batch's.
         assert!(reads("declare @t table (id int); update u set id = 1 from (@t as u join bans b on b.id = u.id)"));
         more("declare @t table (id int); update users set id = 1 from (@t as Users join bans b on b.id = Users.id)");
         let r = reading("declare @t table (id int); insert into @t select id from users; select id from @t");
