@@ -557,7 +557,7 @@ mod tests {
              create table \"Log\" (id integer primary key, post integer references post on delete cascade);
              create view \"Author\" as select u.id from USER u join post p on p.author = u.id;
              create view \"Feed\" as select * from author;
-             create trigger logged after insert on LOG begin delete from \"Draft\"; end;",
+             create trigger drafted after insert on DRAFT begin delete from \"Log\"; end;",
         );
         let mut cache = AnswerCache::until_cleared();
         let mut tables = |sql: &str| facts(&file.analyze(sql, &mut cache)).0.map(|tables| tables.iter().map(|(t, a)| format!("{t} {a:?}")).collect::<Vec<_>>().join(", "));
@@ -566,7 +566,7 @@ mod tests {
         // A key to a table the schema lacks names none.
         assert_eq!(tables("insert into post (author) values (:author)"), named("Post Write, User Read"));
         assert_eq!(tables("select id from feed"), named("Author Read, Feed Read, Post Read, User Read"));
-        assert_eq!(tables("insert into log (post) values (:post)"), None);
+        assert_eq!(tables("insert into draft (owner) values (:owner)"), None);
     }
 
     #[test]
