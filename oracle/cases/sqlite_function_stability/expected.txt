@@ -11,6 +11,7 @@ clock_key.sql: many () -> { id: TEXT(string(UTF-8, ill-formed) | bytes) }
 clock_limit.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
 clock_limit_outer.sql: at_most_one () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
 clock_outer.sql: many () -> { shift: TEXT(string(UTF-8, ill-formed) | bytes)? }
+clock_outer_kept.sql: at_most_one (id: int64) -> { note: TEXT(string(UTF-8, ill-formed) | bytes)?, shift: TEXT(string(UTF-8, ill-formed) | bytes)? }
 clock_sugar.sql: many () -> { fact: string(UTF-8, ill-formed) }
 clock_tested.sql: many () -> { fact: string(UTF-8, ill-formed)? }
 clock_where.sql: at_most_one (id: int64) -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }

@@ -4578,8 +4578,9 @@ impl Analyzer<'_> {
 
     /// Whether a column of a subquery, a WITH query or a view may be another value each time it is
     /// read: where its own expression, or that of a column it reads, calls a function that may give
-    /// each call another value ([`may_differ`]), or where one may choose the row it is read from
-    /// ([`Self::varying_row`]) and the WHERE does not hold it to one value ([`Self::held`]).
+    /// each call another value ([`may_differ`]), or where the WHERE does not hold it to one value
+    /// ([`Self::held`]) and one may choose the row it is read from ([`Self::varying_row`]) or whether
+    /// an outer join finds it ([`Self::varying_join`]).
     fn varying_column(&self, sub: &Sel, index: i64) -> bool {
         let k = usize::try_from(index).unwrap_or(usize::MAX);
         let key = (sub as *const Sel as usize, k);
@@ -4587,7 +4588,10 @@ impl Analyzer<'_> {
             return *found;
         }
         let varying = select_calls(sub, &may_differ)
-            && sub.columns.get(k).is_none_or(|c| node_calls(&c.expr, &may_differ) || self.reads_varying(&sub.from, &c.expr) || self.varying_row(sub) && !self.held(sub, &c.expr));
+            && sub.columns.get(k).is_none_or(|c| {
+                let joined = |x: &Node| x.op == "column" && sub.from.iter().any(|f| f.outer && f.cursor == x.cursor);
+                node_calls(&c.expr, &may_differ) || self.reads_varying(&sub.from, &c.expr) || (self.varying_row(sub) || node_calls(&c.expr, &joined) && self.varying_join(sub)) && !self.held(sub, &c.expr)
+            });
         self.varying_columns.borrow_mut().insert(key, varying);
         varying
     }
@@ -4595,18 +4599,22 @@ impl Analyzer<'_> {
     /// Whether a call of a function that may give each call another value ([`may_differ`]) may choose
     /// which row a subquery, a WITH query or a view of one row returns: SQLite may run it again for
     /// each row of an item before it. One in the WHERE of a row a key finds only keeps or removes that
-    /// row. One in the ON of an outer join finds a row or none, one in what a LIMIT cuts finds
-    /// another, and any in a grouped, DISTINCT, windowed or compound SELECT changes what it returns.
+    /// row. One in what a LIMIT cuts finds another, and any in a grouped, DISTINCT, windowed or
+    /// compound SELECT changes what it returns.
     fn varying_row(&self, sel: &Sel) -> bool {
-        if sel.prior.is_some() || sel.values || sel.distinct || sel.aggregate || !sel.group_by.is_empty() || sel.window {
+        if sel.prior.is_some() || sel.values || sel.distinct || sel.aggregate || !sel.group_by.is_empty() || sel.window || sel.from.iter().any(|f| f.right) {
             return select_calls(sel, &may_differ);
         }
         if sel.limit.is_some() || sel.offset.is_some() {
             return clauses_call(sel, &may_differ);
         }
-        let joined = |t: &&Node| t.outer_on && (node_calls(t, &may_differ) || self.reads_varying(&sel.from, t));
-        conjuncts(sel.where_.as_ref()).iter().any(joined)
-            || sel.from.iter().any(|f| f.subquery.as_deref().is_some_and(|sub| if f.outer || f.right { select_calls(sub, &may_differ) } else { self.varying_row(sub) }))
+        sel.from.iter().filter(|f| !f.outer).any(|f| f.subquery.as_deref().is_some_and(|sub| self.varying_row(sub)))
+    }
+
+    /// Whether a call of such a function in the ON of an outer join, or in the statement of its right
+    /// side, may find that side's row at one time and none at another.
+    fn varying_join(&self, sel: &Sel) -> bool {
+        conjuncts(sel.where_.as_ref()).iter().any(|t| t.outer_on && (node_calls(t, &may_differ) || self.reads_varying(&sel.from, t))) || sel.from.iter().any(|f| f.outer && f.subquery.as_deref().is_some_and(|sub| select_calls(sub, &may_differ)))
     }
 
     /// Whether the WHERE of a SELECT holds an expression to one value, whichever rows it keeps: the
@@ -7082,7 +7090,11 @@ mod tests {
             ("select u.id from users u, (select user_id from posts order by random() limit 1) p where u.id = p.user_id", "many"),
             ("select u.id from users u, (select q.id from users q, (select user_id from posts order by random() limit 1) p where q.id = p.user_id) x where u.id = x.id", "many"),
             ("select u.id from users u, (select user_id, count(*) as n from posts where user_id = 2 and title < datetime('now')) p where u.id = coalesce(p.user_id, 1)", "many"),
-            // An outer join inside one may find its row beside some rows and none beside others.
+            // An outer join inside one may find its row beside some rows and none beside others; the row
+            // it joins to is the one a key finds.
+            ("select u.id, a.title from users u join (select q.id, q.score as boss, p.title from users q left join posts p on p.id = q.id and p.title > datetime('now')) a on u.id = a.id where a.id = 1", "at_most_one"),
+            ("select u.id from users u join (select q.id, p.user_id from users q left join posts p on p.id = q.id and p.title > datetime('now')) a on u.id = coalesce(a.user_id, 1) where a.id = 1", "many"),
+            ("select u.id from users u join (select q.id, r.user_id from users q left join posts p on p.id = q.id and p.title > datetime('now') left join posts r on r.id = p.user_id) a on u.id = coalesce(a.user_id, 1) where a.id = 1", "many"),
             ("select distinct a.user_id from users u join (select q.id, p.user_id from users q left join posts p on p.id = q.id and p.title > datetime('now')) a where a.id = 1", "many"),
             ("select distinct a.user_id from users u join (select q.id, p.user_id from users q left join posts p on p.id = q.id and p.title > 'a') a where a.id = 1", "at_most_one"),
             ("select distinct p.user_id from users u cross join (select user_id, datetime('now') as at from posts where id = 1) p", "at_most_one"),
