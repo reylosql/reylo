@@ -15,9 +15,10 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// One row `('trigger', table)` for each trigger, and `('key', child, parent, on update, on
-/// delete)` for each foreign key.
-pub const SCHEMA_QUERY: &str = "select 'trigger', tbl_name, null, null, null from sqlite_schema where type = 'trigger' \
+/// One row `('table', name)` for each table, `('trigger', table)` for each trigger, and `('key',
+/// child, parent, on update, on delete)` for each foreign key, which spells its parent as it pleases.
+pub const SCHEMA_QUERY: &str = "select 'table', name, null, null, null from sqlite_schema where type = 'table' \
+    union all select 'trigger', tbl_name, null, null, null from sqlite_schema where type = 'trigger' \
     union all select 'key', m.name, f.\"table\", f.on_update, f.on_delete from sqlite_schema m join pragma_foreign_key_list(m.name) f where m.type = 'table'";
 
 /// What a statement may do as far as the statement alone says ([`refine`] adds what the schema
@@ -288,9 +289,8 @@ pub(crate) enum By {
     Updating,
 }
 
-/// One time a write reaches a table ([`Keys::reach`]): the table, as the statement names it or, for
-/// one a key's action reaches, in ASCII lowercase; how; and whether the write reaches it for the
-/// first time, by any name SQLite reads as the same.
+/// One time a write reaches a table ([`Keys::reach`]): the table, as the schema spells it; how; and
+/// whether the write reaches it for the first time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Arrival {
     pub table: String,
@@ -315,10 +315,10 @@ pub(crate) fn key_graph(host: &Host) -> Lazy<Arc<Keys>> {
     host.read(SCHEMA_QUERY, Vec::new(), Scope::Session)
 }
 
-/// The schema's triggers and foreign keys, from [`SCHEMA_QUERY`]'s rows, by table, each name in
-/// ASCII lowercase, as SQLite matches a name whatever its case: a trigger and a foreign key spell a
-/// table as they please. A host that refuses the query says nothing of them, so any table may have
-/// a trigger.
+/// The schema's triggers and foreign keys, from [`SCHEMA_QUERY`]'s rows, by table: found by its name
+/// in ASCII lowercase, as SQLite matches a name whatever its case, and named as the schema spells it,
+/// however a trigger or a foreign key does. A key to a table the schema lacks refers to none. A host
+/// that refuses the query says nothing of them, so any table may have a trigger.
 #[derive(Debug)]
 pub(crate) struct Keys {
     tables: HashMap<String, Table>,
@@ -340,17 +340,18 @@ impl Keys {
             row.get(k).and_then(Value::as_str)
         }
         let acts = |action: Option<&str>| action.is_some_and(|a| ["cascade", "set null", "set default"].iter().any(|act| a.eq_ignore_ascii_case(act)));
-        let mut tables: HashMap<String, Table> = HashMap::with_capacity(rows.len());
+        let spelled: HashMap<String, &str> = rows.iter().filter(|row| text(row, 0) == Some("table")).filter_map(|row| text(row, 1)).map(|name| (name.to_ascii_lowercase(), name)).collect();
+        let mut tables: HashMap<String, Table> = HashMap::with_capacity(spelled.len());
         for row in rows {
             match (text(row, 0), text(row, 1), text(row, 2)) {
                 (Some("trigger"), Some(table), _) => tables.entry(table.to_ascii_lowercase()).or_default().triggered = true,
                 (Some("key"), Some(child), Some(parent)) => {
-                    let (child, parent) = (child.to_ascii_lowercase(), parent.to_ascii_lowercase());
+                    let Some(parent) = spelled.get(&parent.to_ascii_lowercase()) else { continue };
                     let (on_update, on_delete) = (text(row, 3), text(row, 4));
                     let deletes = !acts(on_update) && on_delete.is_some_and(|d| d.eq_ignore_ascii_case("cascade"));
                     let action = (acts(on_update) || acts(on_delete)).then_some(if deletes { By::Deleting } else { By::Updating });
-                    tables.entry(child.clone()).or_default().refers.push(parent.clone());
-                    tables.entry(parent).or_default().referred.push((child, action));
+                    tables.entry(child.to_ascii_lowercase()).or_default().refers.push(parent.to_string());
+                    tables.entry(parent.to_ascii_lowercase()).or_default().referred.push((child.to_string(), action));
                 }
                 _ => {}
             }
@@ -497,8 +498,8 @@ mod tests {
         let acting = |action: &str| matches!(action, "cascade" | "set null" | "set default");
         // What a write to Root that may change its key reaches: the children an action writes, and
         // what their keys reach in turn; it reads every child its key's check reads, and each table
-        // a table it writes refers to. A table a key reaches is named in ASCII lowercase.
-        let mut tables = vec![("Root".to_string(), Access::Write), ("root".to_string(), Access::Read)];
+        // a table it writes refers to.
+        let mut tables = vec![("Root".to_string(), Access::Write)];
         let mut written = vec!["Root".to_string()];
         for d in ACTIONS {
             for u in ACTIONS {
@@ -535,17 +536,37 @@ mod tests {
         let tables = |names: &[(&str, Access)]| Some(names.iter().map(|(t, a)| (t.to_string(), *a)).collect::<Vec<_>>());
         let named = |names: &[&str]| Some(names.iter().map(|t| t.to_string()).collect::<Vec<_>>());
         // A cycle: B's delete deletes the rows of A that refer to it, and theirs the rows of O'Guest;
-        // a change to A's rows sets B's key to null. Its errors name each table it reaches, as the
-        // schema spells it, the quoted name a key reached in lowercase too.
-        assert_eq!(facts(&file.analyze("delete from b", &mut cache)), (tables(&[("B", Access::Write), ("a", Access::Write), ("b", Access::Read), ("o'guest", Access::Write)]), named(&["A", "B", "O'Guest"])));
+        // a change to A's rows sets B's key to null. Each is named as the schema spells it.
+        assert_eq!(facts(&file.analyze("delete from b", &mut cache)), (tables(&[("A", Access::Write), ("B", Access::Write), ("O'Guest", Access::Write)]), named(&["A", "B", "O'Guest"])));
         // A key to its own table.
         assert_eq!(facts(&file.analyze("delete from node where id = :id", &mut cache)), (tables(&[("node", Access::Write)]), named(&["node"])));
-        // The name the statement writes keeps its spelling, and the table its key refers to is read.
-        assert_eq!(facts(&file.analyze("update \"o'guest\" set id = :id", &mut cache)), (tables(&[("O'Guest", Access::Write), ("a", Access::Read)]), named(&["O'Guest"])));
+        // The table its key refers to is read.
+        assert_eq!(facts(&file.analyze("update \"o'guest\" set id = :id", &mut cache)), (tables(&[("A", Access::Read), ("O'Guest", Access::Write)]), named(&["O'Guest"])));
         // SQLite's message names a column of `part.no` as `part.no.g`, which the run time reads as
         // table `part`: nothing is narrowed where a write reaches it.
         let mut dotted = File::of("create table p (id integer primary key); create table \"part.no\" (id integer primary key, p integer references P on delete set default);");
         assert_eq!(facts(&dotted.analyze("delete from p", &mut AnswerCache::until_cleared())), (tables(&[("p", Access::Write), ("part.no", Access::Write)]), None));
+    }
+
+    #[test]
+    fn a_table_is_named_once_as_the_schema_spells_it() {
+        let mut file = File::of(
+            "create table \"User\" (id integer primary key);
+             create table \"Post\" (id integer primary key, author integer references user on delete cascade, gone integer references Gone);
+             create table \"Draft\" (id integer primary key, owner integer references USER);
+             create table \"Log\" (id integer primary key, post integer references post on delete cascade);
+             create view \"Author\" as select u.id from USER u join post p on p.author = u.id;
+             create view \"Feed\" as select * from author;
+             create trigger logged after insert on LOG begin delete from \"Draft\"; end;",
+        );
+        let mut cache = AnswerCache::until_cleared();
+        let mut tables = |sql: &str| facts(&file.analyze(sql, &mut cache)).0.map(|tables| tables.iter().map(|(t, a)| format!("{t} {a:?}")).collect::<Vec<_>>().join(", "));
+        let named = |tables: &str| Some(tables.to_string());
+        assert_eq!(tables("delete from uSER where id = :id"), named("Draft Read, Log Write, Post Write, User Write"));
+        // A key to a table the schema lacks names none.
+        assert_eq!(tables("insert into post (author) values (:author)"), named("Post Write, User Read"));
+        assert_eq!(tables("select id from feed"), named("Author Read, Feed Read, Post Read, User Read"));
+        assert_eq!(tables("insert into log (post) values (:post)"), None);
     }
 
     #[test]
@@ -607,10 +628,13 @@ mod tests {
         let row = |values: &[Option<&str>]| values.iter().map(|v| v.map_or(Value::Null, |v| json!(v))).collect::<Vec<Value>>();
         let rows = [
             row(&[Some("key"), Some("Child"), Some("PARENT"), Some("NO ACTION"), Some("CASCADE")]),
-            row(&[Some("key"), Some("child"), Some("Parent"), Some("SET NULL"), Some("RESTRICT")]),
-            row(&[Some("key"), Some("parent"), Some("child"), Some("NO ACTION"), Some("SET DEFAULT")]),
+            row(&[Some("key"), Some("Child"), Some("Parent"), Some("SET NULL"), Some("RESTRICT")]),
+            row(&[Some("key"), Some("Parent"), Some("child"), Some("NO ACTION"), Some("SET DEFAULT")]),
             row(&[Some("key"), Some("Reader"), Some("parent"), Some("RESTRICT"), Some("NO ACTION")]),
-            row(&[Some("trigger"), Some("Reader"), None, None, None]),
+            row(&[Some("trigger"), Some("reader"), None, None, None]),
+            row(&[Some("table"), Some("Parent"), None, None, None]),
+            row(&[Some("table"), Some("Child"), None, None, None]),
+            row(&[Some("table"), Some("Reader"), None, None, None]),
         ];
         let keys = Keys::of(&rows);
         // Each key's action is judged, the second to reach the child too, and each table's keys are
@@ -618,8 +642,8 @@ mod tests {
         let reach = keys.reach(&["Parent".to_string()], true);
         let mut judged: Vec<String> = reach.iter().map(|a| format!("{} {:?}", a.table, a.by)).collect();
         judged.sort();
-        assert_eq!(judged, ["Parent Statement", "child Deleting", "child Updating", "parent Updating"]);
-        assert_eq!(reach.iter().filter(|a| a.first).map(|a| a.table.as_str()).collect::<Vec<_>>(), ["Parent", "child"]);
+        assert_eq!(judged, ["Child Deleting", "Child Updating", "Parent Statement", "Parent Updating"]);
+        assert_eq!(reach.iter().filter(|a| a.first).map(|a| a.table.as_str()).collect::<Vec<_>>(), ["Parent", "Child"]);
         assert_eq!(keys.reach(&["Parent".to_string()], false), [Arrival { table: "Parent".to_string(), by: By::Statement, first: true }]);
         assert!(keys.triggered("READER") && !keys.triggered("parent"));
     }

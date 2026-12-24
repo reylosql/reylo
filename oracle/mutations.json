@@ -7,6 +7,7 @@
   { "check": "a key that repeats", "statement": "limits/scan_limit_param.sql", "pointer": "/unique", "value": [["name"]], "problem": "key (name) repeats in two rows" },
   { "check": "a column count that differs, on Postgres", "statement": "limits/scan_limit_param.sql", "pointer": "/columns", "value": [{ "name": "id", "type": { "kind": "integer", "bits": 64, "label": "int8" } }], "problem": "typed with 1 column(s), returned 2" },
   { "check": "the tables a run reads, against its capabilities", "statement": "limits/scan_limit_param.sql", "pointer": "/capabilities/tables", "value": {}, "problem": "capabilities name no public.bar" },
+  { "check": "the tables a run writes, against its capabilities, on SQLite", "statement": "sqlite_names/delete_cascaded.sql", "pointer": "/capabilities/tables", "value": { "User": "write", "post": "write" }, "problem": "capabilities say nothing of Post, and the run wrote its rows" },
   { "check": "the columns a result is sorted on", "statement": "result_order/ascending.sql", "pointer": "/order/0/desc", "value": true, "problem": "sorted on score descending" },
   { "check": "an order the analysis says is total", "statement": "result_order/ascending.sql", "pointer": "/ordered", "value": true, "problem": "tie on every sort key" },
   { "check": "a parameter typed nullable whose NULL the database refuses", "statement": "write_rules/insert_plain.sql", "pointer": "/params/0/nullable", "value": true, "problem": "parameter id typed nullable, and the database refuses its NULL" },

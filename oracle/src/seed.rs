@@ -47,7 +47,7 @@
 
 use reylo_engine_core::types::{ArrayType, Coordinates, DecimalType, DurationType, FloatType, GeometrySubtype, GeometryType, Kind, Size, StringType, Type};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::Client;
@@ -1906,6 +1906,9 @@ pub trait SqliteDb {
     fn in_autocommit(&self) -> bool;
     /// Interrupts every run once `at` has passed; `None` lifts it.
     fn set_deadline(&self, at: Option<Instant>);
+    /// Records in [`WRITTEN`] each table a row is written to, by a foreign key's action or a trigger
+    /// too. libSQL's engine, whose shim exports no such hook, records none.
+    fn record_writes(&self) {}
 }
 
 impl SqliteDb for rusqlite::Connection {
@@ -1942,11 +1945,25 @@ impl SqliteDb for rusqlite::Connection {
         DEADLINE.with(|deadline| deadline.set(at));
         unsafe { rusqlite::ffi::sqlite3_progress_handler(self.handle(), if at.is_some() { 1000 } else { 0 }, at.map(|_| past_deadline as unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int), std::ptr::null_mut()) };
     }
+
+    fn record_writes(&self) {
+        unsafe { rusqlite::ffi::sqlite3_update_hook(self.handle(), Some(row_written), std::ptr::null_mut()) };
+    }
 }
 
 thread_local! {
     /// When the run on this thread's SQLite connection is interrupted ([`SqliteDb::set_deadline`]).
     static DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    /// The tables this thread's SQLite connection wrote rows of, as the schema spells them
+    /// ([`SqliteDb::record_writes`]).
+    static WRITTEN: std::cell::RefCell<BTreeSet<String>> = const { std::cell::RefCell::new(BTreeSet::new()) };
+}
+
+/// SQLite's update hook, called for each row written, but one of a WITHOUT ROWID table and those a
+/// REPLACE or a DELETE with no WHERE deletes.
+unsafe extern "C" fn row_written(_: *mut std::ffi::c_void, _: std::ffi::c_int, _: *const std::ffi::c_char, table: *const std::ffi::c_char, _: i64) {
+    let table = unsafe { std::ffi::CStr::from_ptr(table) }.to_string_lossy();
+    WRITTEN.with_borrow_mut(|written| written.contains(&*table) || written.insert(table.into_owned()));
 }
 
 /// SQLite's progress handler: nonzero, which interrupts the run, once the thread's deadline passed.
@@ -2055,6 +2072,7 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
     for ((_, _, analysis), tally) in statements.iter().zip(tallies.iter_mut()) {
         tally.refused = unwritten(analysis);
     }
+    db.record_writes();
     for scenario in SCENARIOS {
         let mut refused = HashSet::new();
         let seeded = begin_seeded(db, &tables, scenario, timeout_ms, &mut refused)?;
@@ -2114,6 +2132,7 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                     if read_only(analysis) {
                         db.run_batch("PRAGMA query_only = on").map_err(|e| e.to_string())?;
                     }
+                    WRITTEN.take();
                     let (returned, outcome) = run_sqlite_statement(db, &text, &bound, timeout_ms, |row| {
                         for (i, col) in columns.iter().enumerate() {
                             let name = col["name"].as_str().unwrap_or("?");
@@ -2183,6 +2202,15 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                             }
                         }
                     });
+                    // Where the capabilities name every table, a run writes only those they say it does.
+                    if let Some(named) = analysis["capabilities"]["tables"].as_object() {
+                        for table in WRITTEN.take() {
+                            let access = named.get(&table).and_then(Value::as_str);
+                            if access != Some("write") {
+                                found.push(format!("{file}: capabilities say {} of {table}, and the run wrote its rows with ({shown})", access.unwrap_or("nothing")));
+                            }
+                        }
+                    }
                     if read_only(analysis) {
                         db.run_batch("PRAGMA query_only = off").map_err(|e| e.to_string())?;
                         if let Err(e) = &outcome {

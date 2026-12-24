@@ -13,11 +13,10 @@ use reylo_engine_core::errors::Errors;
 use reylo_engine_core::host::Lazy;
 use serde_json::Value;
 
-/// `{reached}` lists the tables a write reaches ([`crate::capabilities::Keys::reach`]), each
-/// matched as SQLite matches a name, whatever its case: a table a key's action reaches is named in
-/// lowercase. One row `(code, field, name)` for each name an error may carry: a unique key's
+/// `{reached}` lists the tables a write reaches ([`crate::capabilities::Keys::reach`]), each as the
+/// schema spells it. One row `(code, field, name)` for each name an error may carry: a unique key's
 /// columns as SQLite's message lists them, `a, b`.
-pub(crate) const ERRORS_QUERY: &str = "with w(t) as (select name from sqlite_schema where type in ('table', 'view') and name collate nocase in ({reached})), \
+pub(crate) const ERRORS_QUERY: &str = "with w(t) as (select name from sqlite_schema where type in ('table', 'view') and name in ({reached})), \
     keys(t, code, name, columns, expression) as ( \
       select w.t, case i.origin when 'pk' then 'SQLITE_CONSTRAINT_PRIMARYKEY' else 'SQLITE_CONSTRAINT_UNIQUE' end, i.name, \
         (select group_concat(name, ', ') from (select name from pragma_index_info(i.name) order by seqno)), \
