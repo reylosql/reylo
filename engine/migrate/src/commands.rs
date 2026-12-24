@@ -8715,7 +8715,7 @@ async fn row_checks(db: &mut Db) -> BTreeMap<String, RowCheck> {
             let bt = |s: &str| format!("`{}`", s.replace('`', "``"));
             let reads = [
                 "select c.table_name as t, c.column_name as name from information_schema.columns c join information_schema.tables x on x.table_schema = c.table_schema and x.table_name = c.table_name
-                   where c.table_schema = database() and x.table_type = 'BASE TABLE' and c.is_nullable = 'NO'",
+                   where c.table_schema = database() and x.table_type = 'BASE TABLE' and c.is_nullable = _utf8mb4'NO'",
                 "select tc.table_name as t, tc.constraint_name as name, cc.check_clause as def from information_schema.table_constraints tc join information_schema.check_constraints cc
                    on cc.constraint_schema = tc.constraint_schema and cc.constraint_name = tc.constraint_name
                    where tc.table_schema = database() and tc.constraint_type = 'CHECK' and tc.enforced = 'YES'",
@@ -9384,7 +9384,7 @@ async fn reach(db: &mut Db, tables: &[(String, Option<Vec<String>>)], changes_ro
                      exists (select 1 from information_schema.referential_constraints f where f.constraint_schema = t.table_schema and f.referenced_table_name = t.table_name
                          and (f.delete_rule not in ('RESTRICT', 'NO ACTION') or f.update_rule not in ('RESTRICT', 'NO ACTION'))) as cascades,
                      (select group_concat(lower(c.column_name) separator '\u{1f}') from information_schema.columns c where c.table_schema = t.table_schema and c.table_name = t.table_name
-                       and (c.extra like '%VIRTUAL GENERATED%' or c.extra like '%STORED GENERATED%' or c.extra like '%on update%')) as derived
+                       and (c.extra like _utf8mb4'%VIRTUAL GENERATED%' or c.extra like _utf8mb4'%STORED GENERATED%' or c.extra like _utf8mb4'%on update%')) as derived
                    from information_schema.tables t where t.table_schema = database() and t.table_name = {}",
                 mysql_literal(&unquoted(&crate::sql::last_written(name), d))
             ),
@@ -13928,7 +13928,7 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
                 out.push(format!("{};", DEFINER.replace(row.first().map(|x| x.text("SQL Original Statement")).unwrap_or_default(), "")));
             }
             // Recurring events, as the catalog reads them: a one-time event is gone once it fires.
-            for r in db.rows(&format!("select event_name as n from information_schema.events where event_schema = database() and event_type <> 'ONE TIME' and {}", crate::catalog::mysql_project_event())).await? {
+            for r in db.rows(&format!("select event_name as n from information_schema.events where event_schema = database() and event_type <> _utf8mb4'ONE TIME' and {}", crate::catalog::mysql_project_event())).await? {
                 let row = db.rows(&format!("show create event `{}`", r.text("n"))).await?;
                 out.push(format!("{};", DEFINER.replace(row.first().map(|x| x.text("Create Event")).unwrap_or_default(), "")));
             }

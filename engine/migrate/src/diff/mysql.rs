@@ -404,7 +404,7 @@ async fn read_objects(db: &mut Db) -> Result<Schema, Error> {
     for r in db
         .rows(&format!(
             "select table_name as t, column_name as c, column_type as type, collation_name as collation, generation_expression as gen, extra as extra,
-              case when extra like '%DEFAULT_GENERATED%' then column_default end as expression
+              case when extra like _utf8mb4'%DEFAULT_GENERATED%' then column_default end as expression
             from information_schema.columns where table_schema = database() and {kept}"
         ))
         .await?

@@ -2363,9 +2363,11 @@ pub const SQLITE_TABLE_QUERY: &str = "select name, type, \"notnull\", dflt_value
 
 /// Every column of a MySQL table: its schema (the session's, when null) and its name. An ENUM or a
 /// SET always has a character set, and the catalog gives NULL where it is `binary`, so the query
-/// names that one.
-pub const MYSQL_TABLE_QUERY: &str = "select column_name, data_type, column_type, is_nullable = 'NO', \
-    column_default is not null or extra like '%auto_increment%', extra like '%VIRTUAL GENERATED%' or extra like '%STORED GENERATED%', \
+/// names that one. MySQL builds `is_nullable` and `extra` from strings of its own in
+/// `utf8mb3_general_ci`, which a bare string can't be compared with where the connection's collation
+/// is another of `utf8mb3`'s, so what they are compared with names its character set.
+pub const MYSQL_TABLE_QUERY: &str = "select column_name, data_type, column_type, is_nullable = _utf8mb4'NO', \
+    column_default is not null or extra like _utf8mb4'%auto_increment%', extra like _utf8mb4'%VIRTUAL GENERATED%' or extra like _utf8mb4'%STORED GENERATED%', \
     if(data_type in ('enum', 'set'), coalesce(character_set_name, 'binary'), character_set_name), if(data_type in ('enum', 'set'), coalesce(collation_name, 'binary'), collation_name) \
     from information_schema.columns where table_schema = coalesce(?, database()) and table_name = ? order by ordinal_position";
 

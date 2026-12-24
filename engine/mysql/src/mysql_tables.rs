@@ -21,7 +21,8 @@ use std::sync::Arc;
 /// document: its columns, the parts of its unique indexes, its enforced CHECKs and the parts of its
 /// foreign keys, in no order, and a view's defining SELECT with what it reads and calls. Each key
 /// names its character set, since a session under `set names binary` reads a bare one as bytes, which
-/// no JSON holds.
+/// no JSON holds, and so does the string `is_nullable` is compared with
+/// ([`reylo_engine_core::structured::MYSQL_TABLE_QUERY`]).
 ///
 /// Its CHECKs are found before their clauses are read, since `check_constraints` has no index the
 /// server reads here. A foreign key's part carries the primary key of the table it references and
@@ -33,7 +34,7 @@ pub(crate) const TABLE_QUERY: &str = "select json_object(
   _utf8mb4'reads', (select json_arrayagg(json_object(_utf8mb4'schema', u.table_schema, _utf8mb4'table', u.table_name)) from information_schema.view_table_usage u where u.view_schema = t.table_schema and u.view_name = t.table_name),
   _utf8mb4'calls', exists(select 1 from information_schema.view_routine_usage u where u.table_schema = t.table_schema and u.table_name = t.table_name),
   _utf8mb4'columns', (select json_arrayagg(json_object(_utf8mb4'place', c.ordinal_position, _utf8mb4'name', c.column_name, _utf8mb4'type', c.column_type, _utf8mb4'charset', c.character_set_name, _utf8mb4'collation', c.collation_name,
-      _utf8mb4'nullable', c.is_nullable = 'YES', _utf8mb4'extra', c.extra, _utf8mb4'generated', c.generation_expression, _utf8mb4'comment', c.column_comment, _utf8mb4'srid', c.srs_id))
+      _utf8mb4'nullable', c.is_nullable = _utf8mb4'YES', _utf8mb4'extra', c.extra, _utf8mb4'generated', c.generation_expression, _utf8mb4'comment', c.column_comment, _utf8mb4'srid', c.srs_id))
     from information_schema.columns c where c.table_schema = t.table_schema and c.table_name = t.table_name),
   _utf8mb4'keys', (select json_arrayagg(json_object(_utf8mb4'index', s.index_name, _utf8mb4'place', s.seq_in_index, _utf8mb4'column', s.column_name))
     from information_schema.statistics s where s.table_schema = t.table_schema and s.table_name = t.table_name and s.non_unique = 0),

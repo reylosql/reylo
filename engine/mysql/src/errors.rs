@@ -81,7 +81,7 @@ pub(crate) const REACH_QUERY: &str = "with recursive \
       union all select 'ER_ROW_IS_REFERENCED_2', 'table', cast(c.table_name as char) from fk c join w on c.unique_constraint_schema = w.s and c.referenced_table_name = w.t where {cascades} \
       union all select 'ER_CHECK_CONSTRAINT_VIOLATED', 'constraint', cast(c.constraint_name as char) from information_schema.table_constraints c join w on c.table_schema = w.s and c.table_name = w.t where c.constraint_type = 'CHECK' \
       union all select n.code, 'column', cast(c.column_name as char) from information_schema.columns c join w on c.table_schema = w.s and c.table_name = w.t \
-        cross join (select 'ER_BAD_NULL_ERROR' as code union all select 'ER_NO_DEFAULT_FOR_FIELD') n where c.is_nullable = 'NO' \
+        cross join (select 'ER_BAD_NULL_ERROR' as code union all select 'ER_NO_DEFAULT_FOR_FIELD') n where c.is_nullable = _utf8mb4'NO' \
     ) k";
 
 /// A string literal every MySQL session reads as written: a quote doubled. A name with a backslash

@@ -2259,7 +2259,7 @@ async fn mysql_unmodeled(db: &mut Db) -> Result<Vec<String>, Error> {
         mysql_project_trigger(&tools)
     );
     let mut out: Vec<String> = db.rows(&sql).await?.iter().map(|r| format!("{} {}: made under sql_mode '{}', which a migration doesn't set", r.text("kind"), r.text("name"), r.text("mode"))).collect();
-    let disabled = format!("select distinct table_name as t, index_name as i from information_schema.statistics where table_schema = database() and comment = 'disabled' and {} order by 1, 2", mysql_project("table_name", &tools));
+    let disabled = format!("select distinct table_name as t, index_name as i from information_schema.statistics where table_schema = database() and comment = _utf8mb4'disabled' and {} order by 1, 2", mysql_project("table_name", &tools));
     out.extend(db.rows(&disabled).await?.iter().map(|r| format!("index {} on {}: its keys are disabled (alter table … disable keys)", r.text("i"), r.text("t"))));
     Ok(out)
 }
@@ -2513,7 +2513,7 @@ fn mysql_lines(reads: &mut Reads, tools: &[String]) -> Result<Vec<String>, Error
     for r in reads
         .rows(
             format!("select event_name as n, event_type as type, interval_value as every, interval_field as unit, ends as ends, on_completion as completion, status as status, event_definition as body, event_comment as comment
-            from information_schema.events where event_schema = database() and event_type <> 'ONE TIME' and {}", mysql_project_event()),
+            from information_schema.events where event_schema = database() and event_type <> _utf8mb4'ONE TIME' and {}", mysql_project_event()),
         )?
     {
         let every = r.get("every").map(|v| format!(" every {v} {}", r.text("unit"))).unwrap_or_default();
