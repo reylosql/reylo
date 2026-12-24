@@ -344,6 +344,7 @@ func TestProjectCases(t *testing.T) {
 		Cases     []struct {
 			Case    string            `json:"case"`
 			Tree    map[string]string `json:"tree"`
+			Config  string            `json:"config"`
 			From    string            `json:"from"`
 			Package *string           `json:"package"`
 			File    *string           `json:"file"`
@@ -379,6 +380,10 @@ func TestProjectCases(t *testing.T) {
 		root := t.TempDir()
 		// The search stops at the tree, as at a home directory, so nothing above it is read.
 		p.stops = []string{filepath.Dir(root)}
+		p.config = ""
+		if c.Config != "" {
+			p.config = filepath.Join(root, c.Config)
+		}
 		for f, body := range c.Tree {
 			path := filepath.Join(root, filepath.FromSlash(f))
 			os.MkdirAll(filepath.Dir(path), 0o755)

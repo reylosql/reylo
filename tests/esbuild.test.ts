@@ -456,7 +456,8 @@ test("esbuild follows a workspace query between databases as project files appea
     db.close();
   }
   writeFileSync(join(root, ".env"), "DATABASE_URL=file:./email.db\n");
-  writeFileSync(join(app, "q.sql"), "select * from users");
+  mkdirSync(join(app, "queries"));
+  writeFileSync(join(app, "queries/q.sql"), "select * from users");
   const builds: string[] = [];
   const results: Plugin = {
     name: "results",
@@ -466,7 +467,7 @@ test("esbuild follows a workspace query between databases as project files appea
       });
     },
   };
-  const ctx = await context({ absWorkingDir: app, entryPoints: ["q.sql"], bundle: true, external: ["reylo"], format: "esm", write: false, logLevel: "silent", plugins: [reylo(), results] });
+  const ctx = await context({ absWorkingDir: app, entryPoints: ["queries/q.sql"], bundle: true, external: ["reylo"], format: "esm", write: false, logLevel: "silent", plugins: [reylo(), results] });
   const expect = async (pattern: RegExp) => {
     for (const deadline = Date.now() + 15_000; !pattern.test(builds.at(-1) ?? ""); await sleep(50)) {
       if (Date.now() > deadline) assert.match(builds.at(-1) ?? "", pattern);
@@ -482,6 +483,7 @@ test("esbuild follows a workspace query between databases as project files appea
     for (const [file, text] of [
       [join(root, ".env.local"), "DATABASE_URL=file:./phone.db\n"],
       [join(app, ".reylo.yaml"), "direct_url: file:../phone.db\n"],
+      [join(app, "queries/.reylo.yaml"), "direct_url: file:../../phone.db\n"],
     ] as const) {
       for (let i = 0; i < 2; i++) {
         writeFileSync(file, text);

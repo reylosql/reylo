@@ -166,8 +166,7 @@ export class Session {
    * connection) and process. `url` names a database to read in place of the project's.
    */
   static async for(from: string, env: Record<string, string | undefined> = process.env, url?: string, inputs?: BuildInputs): Promise<Session> {
-    // From the package's directory, so that a message names a file as the project sees it, and from
-    // the file's own, where a project file below the manifest is refused as every host refuses it.
+    // Its messages name files from the package's directory, whichever directory of it asks.
     const dir = packageDir(from, env);
     const { project, engine } = await openProject(dir, env, url, from, inputs);
     // The whole project as resolved is the key, every setting a build step reads from it (`js.codecs`,
@@ -188,8 +187,8 @@ export class Session {
 
   /**
    * A session of its own, for a caller that must not share one (the type check, a test); it keeps its
-   * connection until closed. The project is resolved from `dir`, and a project file below its manifest
-   * is refused from `from`, as `for` resolves a file's project from its package's directory and its own.
+   * connection until closed. The project is the one `from` belongs to, and its messages name files from
+   * `dir`, as `for` names them from the file's package.
    */
   static async open(from: string, env: Record<string, string | undefined> = process.env, idle = Infinity, dir = from): Promise<Session> {
     const { project, engine } = await openProject(dir, env, undefined, from);

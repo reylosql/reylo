@@ -2,7 +2,7 @@
 
 > "Configure Reylo in .reylo.yaml: the database URL, env files, type checks, custom codecs, code generators, and migration settings."
 
-Configure Reylo in `.reylo.yaml` or `.reylo.yml` beside `package.json`, `Cargo.toml`, or `go.mod`. Every key is optional:
+Configure Reylo in `.reylo.yaml` or `.reylo.yml`, where every key is optional:
 
 `.reylo.yaml`:
 
@@ -29,10 +29,10 @@ dir: reylo
 Reylo locates your project root automatically from each `.sql` file:
 
 - **Explicit config.** Set `REYLO_CONFIG` to point directly at a config file.
-- **Configured package.** Otherwise, Reylo walks up parent manifests and picks the nearest one with a config file or existing `reylo/` folder.
-- **Fallback root.** Otherwise, Reylo uses the nearest package manifest outside your home directory.
+- **Nearest config.** Otherwise, Reylo walks up from the file to the first folder with a `.reylo.yaml`. A package with a `reylo/` folder of migrations counts too.
+- **Fallback root.** Otherwise, Reylo uses the nearest `package.json`, `Cargo.toml`, or `go.mod` outside your home directory.
 - **Environment loading.** Reylo loads `.env.local` and `.env` from that root; process environment variables always win.
-- **Inline SQL.** Queries passed via `--sql` or stdin resolve from the current working directory.
+- **Inline SQL.** Queries passed via `--sql` or stdin, and everything `reylo run` sends, resolve from the current working directory.
 
 **Upgrading a monorepo from env-based ownership**
 
@@ -40,6 +40,7 @@ Environment files no longer establish project ownership on their own:
 
 - **Root env files only:** Nested packages without a config or `reylo/` folder now use their nearest manifest. Add a root `.reylo.yaml` to share one project.
 - **Nested env files under a configured ancestor:** A nested package with only `.env` files now inherits the ancestor's config and migrations. Add an empty `.reylo.yaml` beside that manifest to keep it separate.
+- **A config above a package:** A `.reylo.yaml` now applies to the packages below it with no `package.json` beside it. Add an empty `.reylo.yaml` to a package to keep it separate.
 
 Every value in `.reylo.yaml` expands `${VAR}` and `${VAR:-fallback}` from the environment and `env` files after YAML parsing. Each expanded value takes its key's type (text, boolean, list, or codec name), with empty leaving a non-text key unset:
 
@@ -52,6 +53,59 @@ migrate:
 ```
 
 An unset variable with no fallback fails only when a command reads that key. A variable that is a whole boolean, list, or codec name fails on any read unless given a fallback. Variables in keys or comments stay as written, and substituted values never expand again or add other keys.
+
+## Multiple databases
+
+Give each database a folder with its own `.reylo.yaml`:
+
+```text
+package.json
+tsconfig.json
+.env
+src/source/.reylo.yaml
+src/source/orders.sql
+src/target/.reylo.yaml
+src/target/add_order.sql
+```
+
+Each file names its database, and the app's `.env`:
+
+`src/source/.reylo.yaml`:
+
+```yaml
+direct_url: ${SOURCE_DB_URL}
+env: [../../.env]
+```
+
+`src/target/.reylo.yaml`:
+
+```yaml
+direct_url: ${TARGET_DB_URL}
+env: [../../.env]
+```
+
+Run each query on its own connection:
+
+```ts
+import { reylo } from "reylo/pg";
+import orders from "./source/orders.sql";
+import addOrder from "./target/add_order.sql";
+
+const source = reylo(sourcePool);
+const target = reylo(targetPool);
+
+for (const order of await source.run(orders)) {
+  await target.run(addOrder, order);
+}
+```
+
+Each folder has its own migrations and [generators](https://reylo.dev/docs/configuration#generators). Run their commands from inside it:
+
+```sh
+cd src/source
+npx reylo migrate dev
+npx reylo generate
+```
 
 ## `direct_url`
 
@@ -74,7 +128,7 @@ DATABASE_URL=mysql://root@localhost:3306/app
 **SQLite**, `.env`:
 
 ```sh
-# the path starts at package.json
+# relative to .reylo.yaml, or package.json without one
 DATABASE_URL=sqlite:./app.db
 ```
 

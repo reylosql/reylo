@@ -492,6 +492,30 @@ fn the_same_relative_url_in_a_new_project_names_another_database() {
 }
 
 #[test]
+fn a_folders_own_project_file_names_its_database_until_it_is_deleted() {
+    let project = Project::new("folder");
+    let folder = project.0.join("src/source");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut client = Client::start(&project.0);
+    let uri = project.uri("src/source/q.sql");
+    let sql = "select nope from users";
+    client.open(&uri, sql);
+    client.wait_for(&uri, "no such column: nope");
+
+    std::fs::write(folder.join("source.db"), "").unwrap();
+    std::fs::write(folder.join(".reylo.yaml"), "direct_url: file:./source.db\n").unwrap();
+    run_in(&folder, "create table orders (id integer)");
+    client.notify("textDocument/didSave", json!({ "textDocument": { "uri": uri } }));
+    client.wait_for(&uri, "no such table: users");
+    assert_eq!(labels(&client.complete(&uri, sql, "from ")), ["orders"]);
+
+    std::fs::remove_file(folder.join(".reylo.yaml")).unwrap();
+    client.notify("textDocument/didSave", json!({ "textDocument": { "uri": uri } }));
+    client.wait_for(&uri, "no such column: nope");
+    client.finish();
+}
+
+#[test]
 fn a_new_database_url_takes_effect_on_the_next_edit() {
     let project = Project::new("moved");
     let mut client = Client::start(&project.0);

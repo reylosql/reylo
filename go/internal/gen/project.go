@@ -21,8 +21,8 @@ var manifests = []string{"package.json", "Cargo.toml", "go.mod"}
 
 var projectFiles = []string{".reylo.yaml", ".reylo.yml"}
 
-// ownConfig are the files that give a package configuration of its own: a project file
-// or what Reylo Migrate keeps in its Reylo directory (reylo/, as no
+// ownConfig are the files that give a directory configuration of its own: a project file, wherever it
+// sits, or beside a manifest what Reylo Migrate keeps in its Reylo directory (reylo/, as no
 // project file names another): its schema, its migrations and its lock. Its cache alone is not one,
 // since a type check writes it wherever it ran. The engine (OWN_CONFIG in engine/native/src/project.rs) and the
 // type check (OWN_CONFIG in src/project.ts) keep the same list, all three held to
@@ -87,36 +87,35 @@ func exists(path string) bool {
 	return err == nil
 }
 
+// isPackage says whether d holds one of manifests.
+func isPackage(d string) bool {
+	return slices.ContainsFunc(manifests, func(m string) bool { return exists(filepath.Join(d, m)) })
+}
+
 // packageDir is the nearest directory at or above from that holds one of manifests, or "".
 func (p *projects) packageDir(from string) string {
 	for _, d := range p.ancestors(from) {
-		for _, m := range manifests {
-			if exists(filepath.Join(d, m)) {
-				return d
-			}
+		if isPackage(d) {
+			return d
 		}
 	}
 	return ""
 }
 
-// configured says whether d is a package that holds configuration of its own (ownConfig).
+// configured says whether d holds configuration of its own (ownConfig).
 func configured(d string) bool {
-	return slices.ContainsFunc(manifests, func(m string) bool { return exists(filepath.Join(d, m)) }) &&
+	return beside(d) != "" || isPackage(d) &&
 		slices.ContainsFunc(ownConfig, func(name string) bool { return exists(filepath.Join(d, filepath.FromSlash(name))) })
 }
 
-// projectDir is the package whose project the package at or above from belongs to: the nearest
-// package at or above it that holds configuration of its own (ownConfig), so that a workspace
-// package with none takes its repository's, though never past a node_modules, since a dependency is
-// no part of the app's project; else the nearest package itself; "" outside any
-// package. The engine (project_package in engine/native/src/project.rs) and the type check
-// (projectPackage in src/project.ts) find the same one.
+// projectDir is the directory whose project from belongs to: the nearest one at or above it with
+// configuration of its own (ownConfig), so that a folder with a project file has its own database, and
+// a workspace package with none takes its repository's, though never past a node_modules, since a
+// dependency is no part of the app's project; else the nearest package; "" outside both. The engine
+// (project_dir in engine/native/src/project.rs) and the type check (projectDir in src/project.ts)
+// find the same one.
 func (p *projects) projectDir(from string) string {
-	own := p.packageDir(from)
-	if own == "" {
-		return ""
-	}
-	for _, d := range p.ancestors(own) {
+	for _, d := range p.ancestors(from) {
 		if filepath.Base(d) == "node_modules" {
 			break
 		}
@@ -124,7 +123,7 @@ func (p *projects) projectDir(from string) string {
 			return d
 		}
 	}
-	return own
+	return p.packageDir(from)
 }
 
 // beside is the project file in d, or "".
@@ -137,19 +136,14 @@ func beside(d string) string {
 	return ""
 }
 
-// find is the project file for the directory from: REYLO_CONFIG, else the one beside the manifest
-// of its project's package (projectDir), else, outside any package, the nearest one at or above it.
+// find is the project file for the directory from: REYLO_CONFIG, else the one in its project's
+// directory (projectDir).
 func (p *projects) find(from string) string {
 	if p.config != "" {
 		return p.config
 	}
 	if d := p.projectDir(from); d != "" {
 		return beside(d)
-	}
-	for _, d := range p.ancestors(from) {
-		if f := beside(d); f != "" {
-			return f
-		}
 	}
 	return ""
 }
@@ -192,8 +186,7 @@ func (p *projects) home(from string) (string, error) {
 }
 
 // key is the project file of the project the directory from belongs to ("" for none), and the key
-// that project is kept by: that file, else its project package's directory, else "" outside any
-// project.
+// that project is kept by: that file, else its directory, else "" outside any project.
 func (p *projects) key(from string) (file, key string) {
 	file = p.find(from)
 	if file != "" {
@@ -214,7 +207,7 @@ func (p *projects) untoldFor(dir string) error {
 }
 
 // reyloDir is the Reylo directory of the project whose file is file ("" for none) found from from:
-// beside the project file, else its project package's manifest, named by the file's dir, else reylo. A
+// beside the project file, else its package's manifest, named by the file's dir, else reylo. A
 // project file the engine doesn't read, one that can't be read, or one beside another of the other
 // name, names none, as its project then has no files of its own to leave out.
 func (p *projects) reyloDir(file, from string) (string, error) {
@@ -245,7 +238,7 @@ func (p *projects) reyloDir(file, from string) (string, error) {
 }
 
 // root is the directory a relative path in the project of from, whose project file is file ("" for
-// none), resolves against: the project file's, else its project package's, else from, as the
+// none), resolves against: the project file's, else the project's (projectDir), else from, as the
 // engine's Project.root.
 func (p *projects) root(from, file string) string {
 	if file != "" {
