@@ -319,6 +319,8 @@ A parameter accepts the same values `.run()` returns for its type. It's bound as
 | `binary`, `varbinary` | `Uint8Array` |
 | `uniqueidentifier`, `date`, `time`, `datetime2`, `datetimeoffset` | `string` |
 
+A `varchar` parameter takes the characters in the database's code page. Calling `.run()` with any other, such as `李` in a Latin1 database, throws. Keep such text in an `nvarchar` column. To write it to a `_UTF8` one, cast it, as in `values (@id, cast(@name as nvarchar(40)))`.
+
 ### Casts
 
 Cast a parameter whose type SQL Server can't deduce, as in a `select` list:
