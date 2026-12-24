@@ -12,7 +12,7 @@ import { engine, reason, Unreachable } from "../src/engine.ts";
 import { hostUrl } from "../src/host-url.ts";
 import { nativeBinary } from "../src/native.ts";
 import { mysqlStandIn } from "./mysql-stand-in.ts";
-import { PG, PG_TLS, MYSQL, driver, measureTrips, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, recording } from "./helpers.ts";
+import { PG, PG_TLS, MYSQL, driver, measureTrips, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, postgresMessages, recording } from "./helpers.ts";
 
 const noPg = !PG && "REYLO_TEST_PG names no server";
 const noPgTls = !PG_TLS && "REYLO_TEST_PG_TLS names no server";
@@ -62,15 +62,36 @@ test("a Postgres URL that requires channel binding signs in over TLS, as a hoste
   }
 });
 
-test("a connection that fails at every address reports what a server answered, not only the last address's error", { skip: noPg }, async () => {
-  // The server answers first, and an address that refuses the connection comes last: tokio-postgres
-  // keeps only the last address's error, which alone would read as a network problem.
-  const { username, host } = new URL(PG!);
-  const [r] = await Promise.allSettled([(await engine("postgres")).open(`postgres://${username}@${host},127.0.0.1:1/reylo_no_such_database`)]);
-  assert.equal(r!.status, "rejected");
-  const message = reason((r as PromiseRejectedResult).reason);
-  assert.match(message, /^[^;]*database "reylo_no_such_database" does not exist/);
-  assert.match(message, /127\.0\.0\.1:1: error connecting to server/);
+test("a connection that fails at every address reports what a server answered, not only the last address's error", async () => {
+  // A Postgres backend exits after a FATAL. On Windows the socket can reset before the client
+  // reads it. Send AuthenticationOk and ErrorResponse and leave the close to the client.
+  const fields = Buffer.from('SFATAL\0VFATAL\0C3D000\0Mdatabase "reylo_no_such_database" does not exist\0\0');
+  const header = Buffer.alloc(5);
+  header[0] = 0x45; // E
+  header.writeInt32BE(4 + fields.length, 1);
+  const server = createServer((socket) => {
+    socket.on("data", postgresMessages(true, (_, startup) => {
+      assert.ok(startup.includes("database\0reylo_no_such_database\0"));
+      socket.write(Buffer.concat([Buffer.from("R\0\0\0\x08\0\0\0\0"), header, fields]));
+    }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    // A refused address on either side: neither URL order nor the last error puts the answer first.
+    const host = `127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const url = `postgres://postgres@127.0.0.1:2,${host},127.0.0.1:1/reylo_no_such_database?sslmode=disable`;
+    await assert.rejects((await engine("postgres")).open(url), (e: unknown) => {
+      assert.ok(e instanceof Unreachable);
+      assert.equal(e.message.split("; ")[0], `${host}: database "reylo_no_such_database" does not exist`);
+      assert.match(e.message, /127\.0\.0\.1:2: error connecting to server/);
+      assert.match(e.message, /127\.0\.0\.1:1: error connecting to server/);
+      assert.equal((e.cause as NodeJS.ErrnoException).code, "3D000");
+      return true;
+    });
+  } finally {
+    server.close();
+  }
 });
 
 test("analyses waiting on a server that never answers fail together, at the one connect timeout", { timeout: 30_000 }, async () => {
