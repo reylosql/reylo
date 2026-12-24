@@ -301,7 +301,9 @@ Store an instant as ISO 8601 text in UTC with a `Z`, as `strftime('%Y-%m-%dT%H:%
 
 <Rust>
 
-In Rust, a column declared `DATE`, `TIME`, `DATETIME`, `TIMESTAMP` or `TIMESTAMPTZ` is read as a date type. Turn on Reylo's `jiff`, `chrono` or `time` feature. With a `created_at datetime not null default current_timestamp` column:
+In Rust, a column declared `DATE`, `TIME`, `DATETIME`, `TIMESTAMP` or `TIMESTAMPTZ` is read as a date type. Turn on Reylo's `jiff`, `chrono` or `time` feature.
+
+SQLite compares dates as text, so write a parameter in the form its column holds. For a column filled by `current_timestamp`, use `datetime()`:
 
 ```rust
 #[reylo::sql("select id, created_at from posts where created_at < datetime(:before) order by id")]
@@ -312,11 +314,24 @@ let posts = older_posts::Query { before: &before }.run(&pool).await?;
 let created_at: jiff::civil::DateTime = posts[0].created_at;
 ```
 
+For a column sqlx fills from a chrono `DateTime<Utc>`, such as `2026-10-20T12:00:00+00:00`, pass `.to_rfc3339()`:
+
+```rust
+#[reylo::sql("select id, run_at from jobs where run_at <= :now::timestamptz order by id")]
+pub mod due_jobs {}
+
+let now = chrono::Utc::now().to_rfc3339();
+let jobs = due_jobs::Query { now: &now }.run(&pool).await?;
+let run_at: chrono::DateTime<chrono::Utc> = jobs[0].run_at;
+```
+
+Don't write `datetime(:now)` there. It misses jobs that were due earlier the same day, because `T` sorts after a space.
+
 - **Text.** Reylo reads `2026-10-20`, a space or a `T`, `12:00` with optional seconds, and `Z` or an offset. Any other text is an error.
 - **Numbers.** A stored number is an error, since it may count seconds, milliseconds or days. For a column of whole Unix seconds, read `cast(created_at as integer)` and compare it with `cast(:before as integer)`.
 - **Time zones.** Text with no zone in a `TIMESTAMPTZ` column is read as UTC. In a `DATETIME`, `TIMESTAMP` or `TIME` column, an offset such as `+02:00` is an error.
-- **Parameters.** SQLite compares and sorts dates as text, so a parameter isn't typed as one. Pass RFC 3339 text to `datetime()`, which writes it as `current_timestamp` does, to the whole second. Get that text from jiff's `Timestamp` with `.to_string()`, from chrono with `.to_rfc3339()`, or from time with `.format(&Rfc3339)`.
-- **Other text.** For a column that stores another form, such as ISO 8601 with a `Z`, write `datetime(created_at, 'subsec') < datetime(:before, 'subsec')`, which compares them to the millisecond. SQLite can't use an index on `created_at` there.
+- **Whole seconds.** Give `datetime()` RFC 3339 text, which it cuts to the whole second. Get that text from jiff's `Timestamp` with `.to_string()`, from chrono with `.to_rfc3339()`, or from time with `.format(&Rfc3339)`.
+- **Other forms.** For a column that holds ISO 8601 with a `Z`, or a mix of forms, write `datetime(created_at, 'subsec') < datetime(:before, 'subsec')`. It compares to the millisecond, and SQLite can't use an index on `created_at` there.
 - **TypeScript.** The same column is `number | string` there, which holds a stored number too. No Rust type holds both.
 
 </Rust>
@@ -587,7 +602,7 @@ Each column can be null unless Reylo can tell it [never is](/docs?example=left-j
 - **What a write returns.** A column a write sets to a non-null value isn't null in `returning`. A `before` trigger on the write turns this off.
 - **Check constraints.** A column is non-null wherever a check would fail if it were null. With `check (kind <> 'service' or name is not null)`, `name` is non-null under `where kind = 'service'`. The same goes for `check ((kind = 'service') = (name is not null))`, and for `check (kind = 'circle' and radius is not null or kind = 'square' and side is not null)`. Write the kind as a literal, since Reylo doesn't know a parameter's value.
 - **An aggregate's `filter (where …)`** narrows its own arguments the same way `where` narrows the select list.
-- **Testing a view, subquery, or non-recursive `with` query column** narrows it only when every read returns the same value. SQLite may evaluate it again, so a test won't narrow columns calling `random()` or date/time functions. Nor does it narrow columns with a scalar subquery or a function outside Reylo's table.
+- **Testing a view, subquery, or non-recursive `with` query column** narrows it only when every read returns the same value. SQLite may evaluate it again, so a test won't narrow columns calling `random()` or date/time functions. Nor does it narrow columns with a scalar subquery or a function your app registers.
 
 To say a value is never null, write `coalesce(x, …)`. Outside the cases above, `where x is not null` works too.
 
@@ -597,10 +612,12 @@ Reylo infers [how many rows](/docs?example=unique-keys#inference) a query return
 
 - **`integer primary key`** is a key, and so is a unique index. A unique index on an expression isn't.
 - **Partial unique indexes** count when the query includes the index's condition, such as `deleted_at is null`. The condition can test for null, or use `=`, `<>`, or `in` with strings and whole numbers.
+- **An aggregate with no `group by`** returns one row, with or without a `filter`. With a `having` it returns a row or `null`.
 - **An insert with `returning`** returns a row per row it inserts. An `insert … select` inserts a row per row of its `select`. It returns `null` where something can skip the row, such as `on conflict do nothing`.
 - **An `update … from`** writes each row once, whatever it joins. So it returns a row or `null` where the join pins the updated table's key.
 - **A fallback for a missing row** can match a second key. After `left join members m on m.team = t.id and m.id = 10`, the condition `t.id = coalesce(m.team, 1)` can find two teams, so the query returns an array. With a plain `t.id = m.team` it returns a row or `null`.
 - **A key matches exactly or not at all.** It doesn't count when a `TEXT` key is compared with a number, since `'1'` and `'01'` both match. Nor does it under another collation.
+- **Function calls.** A key compared with a function of fixed values finds one row, as in `where id = unhex(:value)`. One that can change between calls doesn't, like `random()` or a date function, since SQLite reads the clock again for each row. So `select distinct` over a subquery's `strftime('%f', 'now')` column returns an array. So does joining on the latest row before `datetime('now')`, or on a `coalesce` fallback for a left join whose `on` reads the clock. Add `limit 1` to the outer query to get a row or `null`. A lookup by key stays a row or `null`, as with `where token = :token and expires_at > datetime('now')`.
 - **An unnamed expression** among several columns is a type error where its text isn't an identifier, as with `count(*)`: SQLite names the column by that text, and leaves the name unspecified from one release to the next. Name it with `as`.
 
 ## Parameters

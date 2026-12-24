@@ -29,6 +29,10 @@
 //!   of the caller's a name the body reads as a whole row ([`keeps_rows`]).
 //! - **Position and coercion.** Result columns go by position, under the names the function declares,
 //!   each coerced to the declared type.
+//! - **Writes.** Postgres runs a write inside a query only as a WITH query at the statement's top, so a
+//!   body that writes stands there ([`lifted`]) and the call reads it by name. That is one run, where a
+//!   call may run anew for each row around it: only a call of the outermost query that runs once is
+//!   read ([`calls_once`]), and only where its arguments read no column.
 //! - **One statement.** Only the last statement of a body returns rows; a body of several is not read.
 //! - **Settings.** A string body parses under the function's own settings, which the session describing
 //!   it does not hold: one with any setting but a search path is not read, and one with a search path
@@ -43,6 +47,7 @@ use crate::lex;
 use crate::postgres;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
+use syntax::postgres::protobuf::{node::Node as N, CommonTableExpr, CteMaterialize, Node};
 
 /// `$1` is a `text[]` of function names: one row per function of each name, built-ins included,
 /// since which overloads are in scope decides whether a call's function is known.
@@ -247,7 +252,7 @@ fn identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// The one SELECT of a function's body, deparsed: a string body, or the `BEGIN ATOMIC` or `RETURN`
+/// The one query or write of a function's body, deparsed: a string body, or the `BEGIN ATOMIC` or `RETURN`
 /// the server prints for a body stored parsed. `None` for any other body.
 fn body_statement(f: &Function) -> Option<String> {
     let text = match &f.atomic {
@@ -263,9 +268,58 @@ fn body_statement(f: &Function) -> Option<String> {
     let parsed = crate::stack::view(&text).ok()?;
     let [stmt] = parsed.protobuf.stmts.as_slice() else { return None };
     match stmt.stmt.as_deref()?.node.as_ref()? {
-        syntax::postgres::protobuf::node::Node::SelectStmt(s) if !crate::analyze::creates_table(s) => crate::stack::deparse(&parsed.protobuf).ok(),
+        N::SelectStmt(s) if crate::analyze::creates_table(s) => None,
+        N::SelectStmt(_) | N::InsertStmt(_) | N::UpdateStmt(_) | N::DeleteStmt(_) | N::MergeStmt(_) => crate::stack::deparse(&parsed.protobuf).ok(),
         _ => None,
     }
+}
+
+/// Whether a body writes, itself or in a WITH query.
+fn writes(body: &Value) -> bool {
+    let mut found = false;
+    each_object("", body, &mut |key, _| found |= matches!(key, "InsertStmt" | "UpdateStmt" | "DeleteStmt" | "MergeStmt"));
+    found
+}
+
+/// `sql` with each body of `bodies` that writes, beside the name it is read by, a WITH query at its top.
+/// A WITH query of the body's that writes stands there too, with those beside it, so nothing but the
+/// body may read a relation of their names.
+fn lifted(sql: &str, bodies: &[(String, String)]) -> Option<String> {
+    let mut tree = crate::stack::view(sql).ok()?.protobuf.clone();
+    let N::SelectStmt(caller) = tree.stmts.first_mut()?.stmt.as_mut()?.node.as_mut()? else { return None };
+    let (mut ctes, mut names) = (Vec::new(), Vec::new());
+    for (name, body) in bodies {
+        let mut statement = crate::stack::view(body).ok()?.protobuf.stmts.first()?.stmt.clone()?;
+        if crate::jsonshape::reads_named(&statement, &names) {
+            return None;
+        }
+        let with = match statement.node.as_mut()? {
+            N::SelectStmt(s) => &mut s.with_clause,
+            N::InsertStmt(s) => &mut s.with_clause,
+            N::UpdateStmt(s) => &mut s.with_clause,
+            N::DeleteStmt(s) => &mut s.with_clause,
+            N::MergeStmt(s) => &mut s.with_clause,
+            _ => return None,
+        };
+        let query = |cte: &Node| match cte.node.as_ref() {
+            Some(N::CommonTableExpr(cte)) => Some((cte.ctename.clone(), matches!(cte.ctequery.as_ref()?.node, Some(N::SelectStmt(_))))),
+            _ => None,
+        };
+        if let Some(with) = with.take_if(|with| with.ctes.iter().filter_map(query).any(|(_, selects)| !selects)) {
+            if with.recursive {
+                return None;
+            }
+            names.extend(with.ctes.iter().filter_map(query).map(|(name, _)| name));
+            ctes.extend(with.ctes);
+        }
+        ctes.push(Node { node: Some(N::CommonTableExpr(Box::new(CommonTableExpr { ctename: name.clone(), ctematerialized: CteMaterialize::Default as i32, ctequery: Some(statement), ..Default::default() }))) });
+    }
+    // Under the caller's RECURSIVE a body's query would see those after it too.
+    if crate::jsonshape::reads_named(caller, &names) || !names.is_empty() && caller.with_clause.as_ref().is_some_and(|with| with.recursive) {
+        return None;
+    }
+    caller.with_clause.get_or_insert_with(Default::default).ctes.splice(0..0, ctes);
+    crate::stack::deparse(&tree).ok()
 }
 
 /// The byte offset of the 1-based character position the server reported.
@@ -745,7 +799,8 @@ fn settings_allow(f: &Function, body: &Value, functions: &[Function]) -> bool {
     }
     let mut holds = true;
     each_object("", body, &mut |key, map| match key {
-        "RangeVar" if string => holds &= !map.get("schemaname").and_then(Value::as_str).unwrap_or("").is_empty(),
+        // What a write writes stands in the tree as no node of its own.
+        _ if string && map.contains_key("relname") => holds &= !map.get("schemaname").and_then(Value::as_str).unwrap_or("").is_empty(),
         "CommonTableExpr" if string => holds = false,
         "FuncCall" => {
             let names = names_of(map.get("funcname"));
@@ -892,6 +947,8 @@ struct Call<'a> {
     /// Whether it stands in a select list that neither groups nor is distinct, where its value
     /// decides nothing of how many rows there are.
     in_select_list: bool,
+    /// Whether it runs once, in the outermost query ([`calls_once`]).
+    once: bool,
     schema: Option<String>,
     name: String,
     location: usize,
@@ -973,6 +1030,23 @@ fn select_list_calls(select: &Map<String, Value>, out: &mut Vec<i64>) {
     }
 }
 
+/// Where the calls stand that run once: a FROM item of the outermost query, joined or alone, and an
+/// entry of its select list where it has no FROM (once for each row of a set-returning entry beside it,
+/// each value typed alike).
+fn calls_once(statement: &Value) -> Vec<i64> {
+    fn from_item(item: &Value, out: &mut Vec<i64>) {
+        out.extend(item.pointer("/node/RangeFunction/functions/0/node/List/items/0/node/FuncCall/location").and_then(Value::as_i64));
+        ["larg", "rarg"].iter().filter_map(|side| item.get("node")?.get("JoinExpr")?.get(side)).for_each(|side| from_item(side, out));
+    }
+    let list = |key: &str| statement.pointer(&format!("/stmts/0/stmt/node/SelectStmt/{key}")).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let mut out = Vec::new();
+    list("from_clause").iter().for_each(|item| from_item(item, &mut out));
+    if list("from_clause").is_empty() {
+        out.extend(list("target_list").iter().filter_map(|entry| entry.pointer("/node/ResTarget/val/node/FuncCall/location")?.as_i64()));
+    }
+    out
+}
+
 /// The calls in a parsed statement, in text order. A call in `ROWS FROM`, `WITH ORDINALITY` or with a
 /// column definition list, and an aggregate's or a window function's form, is none.
 fn calls_in(value: &Value) -> Vec<Call<'_>> {
@@ -1009,6 +1083,7 @@ fn calls_in(value: &Value) -> Vec<Call<'_>> {
             select_list_calls(statement.1, &mut listed);
         }
     }
+    let once = calls_once(value);
     let mut calls = Vec::new();
     each_object("", value, &mut |key, map| {
         if key != "FuncCall" {
@@ -1031,7 +1106,7 @@ fn calls_in(value: &Value) -> Vec<Call<'_>> {
             _ => return,
         };
         let item = items.iter().find(|(c, _, _, _)| c.get("location").and_then(Value::as_i64) == Some(location)).map(|(_, alias, lateral, listed)| (alias.clone(), *lateral, *listed));
-        calls.push(Call { target: targets.contains(&location), in_select_list: listed.contains(&location), schema, name, location: location as usize, call: map, item });
+        calls.push(Call { target: targets.contains(&location), in_select_list: listed.contains(&location), once: once.contains(&location), schema, name, location: location as usize, call: map, item });
     });
     calls.sort_by_key(|c| c.location);
     calls
@@ -1194,7 +1269,6 @@ fn inline_text(body: &str, f: &Function, args: &[Argument]) -> Option<String> {
 
 /// The expression of a body that is `SELECT <expression>` and nothing more, as the planner inlines it.
 fn bare_expression(body: &str) -> Option<String> {
-    use syntax::postgres::protobuf::node::Node as N;
     let parsed = crate::stack::view(body).ok()?;
     let [stmt] = parsed.protobuf.stmts.as_slice() else { return None };
     let Some(N::SelectStmt(s)) = stmt.stmt.as_deref()?.node.as_ref() else { return None };
@@ -1222,6 +1296,8 @@ struct Piece {
     text: String,
     /// The parameters it adds for arguments, which may be null.
     fresh: Vec<String>,
+    /// A body that writes, which it reads by this name ([`lifted`]).
+    write: Option<(String, String)>,
 }
 
 /// An expression call's text where the body is one expression and the arguments are columns: the
@@ -1265,7 +1341,7 @@ fn inline(sql: &str, f: &Function, body: &Body, value: &Value, args: &mut [Argum
 
 /// What replaces one call.
 #[allow(clippy::too_many_arguments)]
-fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, body: &Body, callers_with: &HashSet<String>, nullable: &HashSet<String>, next: &mut usize, host: &Host, session: &postgres::Session) -> Lazy<Option<Piece>> {
+fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, body: &Body, callers_with: &HashSet<String>, nullable: &HashSet<String>, lift: bool, next: &mut usize, host: &Host, session: &postgres::Session) -> Lazy<Option<Piece>> {
     let Some((mut args, _)) = arguments_of(sql, opaque, call, f, nullable) else { return Some(None) };
     let Ok(parsed) = crate::stack::view(&body.text) else { return Some(None) };
     let Ok(value) = parsed.json() else { return Some(None) };
@@ -1299,9 +1375,14 @@ fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, 
     if call.item.is_none() && (f.set || !f.one_value) {
         return Some(None);
     }
+    let writes = writes(&value);
+    if writes && !(lift && call.once && args.iter().all(|a| a.columns.is_empty() && !a.subquery)) {
+        return Some(None);
+    }
     // An argument that names something reads the FROM items beside the call, which LATERAL shows.
     let keyword = if args.iter().any(|a| !a.names_nothing()) && !matches!(call.item, Some((_, true, _))) { "LATERAL " } else { "" };
-    if !keeps_rows(sql, (start, close + 1), call, f, &value, keyword, host)? {
+    // No column of the caller's is in scope at the statement's top.
+    if !writes && !keeps_rows(sql, (start, close + 1), call, f, &value, keyword, host)? {
         return Some(None);
     }
     // A user's cast can return NULL for a value, written or implicit: an argument is certain only
@@ -1312,6 +1393,11 @@ fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, 
         (0..args.len()).filter(|i| !(args[*i].never_null && args[*i].casts.iter().all(keeps) && f.input_typenames.get(*i).is_some_and(keeps))).collect()
     } else {
         Vec::new()
+    };
+    // What reads the rows of a body, and the body that writes it reads by name, one no table goes by.
+    let source = |text: &str| {
+        let name = format!("reylo.write{start}");
+        if writes { (identifier(&name), Some((name, text.to_string()))) } else { (format!("({text})"), None) }
     };
     // In FROM a non-set function needs the proof that its body returns exactly one row.
     let body_columns = |renames: &str, names: &[String], reads: &[String], text: &str| -> String {
@@ -1324,7 +1410,7 @@ fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, 
         } else {
             format!("(SELECT {}) AS reylo_args, ", reads.iter().enumerate().map(|(i, r)| format!("{r} AS a{i}")).collect::<Vec<_>>().join(", "))
         };
-        format!("SELECT {list} FROM {from_args}({text}) AS reylo_body{renames}")
+        format!("SELECT {list} FROM {from_args}{text} AS reylo_body{renames}")
     };
     match &call.item {
         None => {
@@ -1342,7 +1428,8 @@ fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, 
                     (text, fresh)
                 }
             };
-            let value = format!("({text})");
+            let (rows, write) = source(&text);
+            let value = if writes { format!("(SELECT * FROM {rows})") } else { rows };
             let expression = match &body.casts[0] {
                 Some(ty) => format!("({value})::{ty}"),
                 None => value,
@@ -1356,7 +1443,7 @@ fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, 
             };
             // A select list's bare call names its column after the function.
             let text = if call.target { format!("{expression} AS {}", identifier(&f.name)) } else { expression };
-            Some(Some(Piece { start, end: close + 1, text, fresh }))
+            Some(Some(Piece { start, end: close + 1, text, fresh, write }))
         }
         Some((alias, _, listed)) => {
             // A one-value function's item read as a value is that value, and a derived table's is a
@@ -1397,16 +1484,21 @@ fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, 
                 }
             }
             let Some((text, mut fresh, reads)) = isolated(&body.text, f, &args, next) else { return Some(None) };
+            let (rows, write) = source(&text);
             if !f.set {
                 // One row, whatever the body returns: read only where the body returns exactly one,
                 // and is not skipped for a NULL argument.
                 if !uncertain.is_empty() {
                     return Some(None);
                 }
-                let Some(statement) = parsed_text(&parsed) else { return Some(None) };
-                let analyzed = analyze::analyze(&statement).ok();
+                let alone = match &write {
+                    Some(write) => lifted(&format!("SELECT * FROM {rows}"), std::slice::from_ref(write)),
+                    None => Some(text),
+                };
+                let Some(text) = alone else { return Some(None) };
+                let analyzed = analyze::analyze(&text).ok();
                 let functions = analyzed.as_ref().map(|a| a.functions.clone()).unwrap_or_default();
-                let relations: Vec<String> = analyzed.iter().flat_map(|a| a.read_set.iter().cloned()).collect();
+                let relations: Vec<String> = analyzed.iter().flat_map(|a| a.read_set.iter().chain(&a.write_set).cloned()).collect();
                 let catalog = postgres::catalog_in(host, &functions, &relations, session);
                 let trust = session.trust(host).cloned();
                 let (Some(mut catalog), Some(mut trust)) = (catalog, trust) else { return None };
@@ -1419,7 +1511,7 @@ fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, 
             let names: Vec<String> = f.outputs.iter().enumerate().map(|(i, o)| if i == 0 && f.scalar { identifier(alias.as_deref().unwrap_or(&o.name)) } else { identifier(&o.name) }).collect();
             let name = if alias.is_none() { format!(" AS {}", identifier(&f.name)) } else { String::new() };
             let renames = if body.named { String::new() } else { format!(" ({})", names.join(", ")) };
-            let mut inner = body_columns(&renames, &names, &reads, &text);
+            let mut inner = body_columns(&renames, &names, &reads, &rows);
             // A strict set function returns no row for a NULL argument without running its body.
             let tests: Vec<String> = uncertain.iter().map(|i| {
                 let number = *next;
@@ -1430,13 +1522,9 @@ fn replacement(sql: &str, opaque: &[(usize, usize)], call: &Call, f: &Function, 
             if !tests.is_empty() {
                 inner.push_str(&format!(" WHERE {}", tests.join(" AND ")));
             }
-            Some(Some(Piece { start, end: close + 1, text: format!("{keyword}({inner}){name}"), fresh }))
+            Some(Some(Piece { start, end: close + 1, text: format!("{keyword}({inner}){name}"), fresh, write }))
         }
     }
-}
-
-fn parsed_text(parsed: &crate::stack::Parsed) -> Option<String> {
-    crate::stack::deparse(&parsed.protobuf).ok()
 }
 
 /// Which of `rows` a call of `call`'s name is: the one function in scope of that name, else none:
@@ -1652,6 +1740,14 @@ fn largest_parameter(sql: &str) -> Option<usize> {
 /// `sql` with each call of a function whose body is read replaced by that body; `Some(None)` where
 /// nothing is replaced.
 pub(crate) fn expand(sql: &str, nullable: &HashSet<String>, host: &Host, session: &postgres::Session) -> Lazy<Option<Expanded>> {
+    expand_with(sql, nullable, true, host, session)
+}
+
+/// [`expand`], with the bodies that write where `lift`. Where they can't stand together, or the server
+/// refuses one in a WITH query, as it does under a `DO ALSO` rule, their calls stay calls and the other
+/// functions' bodies are read all the same.
+fn expand_with(sql: &str, nullable: &HashSet<String>, lift: bool, host: &Host, session: &postgres::Session) -> Lazy<Option<Expanded>> {
+    let given = nullable;
     let mut current = sql.to_string();
     let mut read: Vec<String> = Vec::new();
     let mut fresh: Vec<String> = Vec::new();
@@ -1693,7 +1789,7 @@ pub(crate) fn expand(sql: &str, nullable: &HashSet<String>, host: &Host, session
             if calls_of(&body_value).iter().any(|(schema, name)| *name == f.name && may_call(schema.as_deref(), f)) {
                 continue;
             }
-            match replacement(&current, &lexed.opaque, call, f, &body, &with_names, &nullable, &mut next, host, session) {
+            match replacement(&current, &lexed.opaque, call, f, &body, &with_names, &nullable, lift, &mut next, host, session) {
                 None => waiting = true,
                 Some(Some(piece)) => {
                     match volatile_note(call, f, &body, host) {
@@ -1714,6 +1810,7 @@ pub(crate) fn expand(sql: &str, nullable: &HashSet<String>, host: &Host, session
         let mut out = String::with_capacity(current.len());
         let mut last = 0;
         let mut any = false;
+        let mut bodies = Vec::new();
         for (piece, signature) in pieces {
             if piece.start < last {
                 continue;
@@ -1725,6 +1822,7 @@ pub(crate) fn expand(sql: &str, nullable: &HashSet<String>, host: &Host, session
             // A parameter an argument became may be null in the bodies it reaches next.
             nullable.extend(piece.fresh.iter().cloned());
             fresh.extend(piece.fresh);
+            bodies.extend(piece.write);
             if !read.contains(&signature) {
                 read.push(signature);
             }
@@ -1733,6 +1831,12 @@ pub(crate) fn expand(sql: &str, nullable: &HashSet<String>, host: &Host, session
             break;
         }
         out.push_str(&current[last..]);
+        if !bodies.is_empty() {
+            match lifted(&out, &bodies) {
+                Some(text) if prepares(&text, host)? => out = text,
+                _ => return expand_with(sql, given, false, host, session),
+            }
+        }
         if out.len() > MAX_TEXT {
             break;
         }
@@ -1813,6 +1917,29 @@ mod tests {
         assert!(listed("select distinct (select f(x)) from t").is_empty());
         assert!(listed("select count(*) from t group by f(x)").is_empty());
         assert!(listed("select x from t order by f(x)").is_empty());
+    }
+
+    #[test]
+    fn a_body_that_writes_is_lifted_with_its_own_writes_where_no_name_meets_another() {
+        let lift = |sql: &str, body: &str| lifted(sql, &[("w".into(), body.into())]);
+        assert_eq!(lift("SELECT * FROM w", "INSERT INTO t VALUES (1) RETURNING id").as_deref(), Some("WITH w AS (INSERT INTO t VALUES (1) RETURNING id) SELECT * FROM w"));
+        let moved = "WITH i AS (DELETE FROM t RETURNING id) INSERT INTO u SELECT id FROM i RETURNING id";
+        assert_eq!(lift("WITH a AS (SELECT 1) SELECT * FROM w, a, app.i", moved).as_deref(), Some("WITH i AS (DELETE FROM t RETURNING id), w AS (INSERT INTO u SELECT id FROM i RETURNING id), a AS (SELECT 1) SELECT * FROM w, a, app.i"));
+        assert_eq!(lift("SELECT * FROM w, i", moved), None);
+        assert_eq!(lift("WITH RECURSIVE a AS (SELECT 1) SELECT * FROM w, a", moved), None);
+        assert_eq!(lifted("SELECT * FROM w, v", &[("w".into(), moved.into()), ("v".into(), "INSERT INTO u SELECT id FROM i RETURNING id".into())]), None);
+    }
+
+    #[test]
+    fn a_call_runs_once_in_the_outermost_from_or_alone_in_its_select_list() {
+        let once = |sql: &str| calls_in(crate::stack::view(sql).unwrap().json().unwrap()).iter().filter(|c| c.once).map(|c| c.name.clone()).collect::<Vec<_>>();
+        assert_eq!(once("select * from t left join f($1) a on true, g($2)"), ["f", "g"]);
+        assert_eq!(once("select f($1) as x, g($2)"), ["f", "g"]);
+        assert!(once("select f($1) from t").is_empty());
+        assert!(once("select (select f($1)), (select x from g($2)) from t").is_empty());
+        assert!(once("select * from (select * from f($1)) a").is_empty());
+        assert!(once("with a as (select * from f($1)) select * from a").is_empty());
+        assert!(once("select * from f($1) union all select * from g($2)").is_empty());
     }
 
     #[test]

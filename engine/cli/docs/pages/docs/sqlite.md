@@ -304,7 +304,9 @@ Store an instant as ISO 8601 text in UTC with a `Z`, as `strftime('%Y-%m-%dT%H:%
 
 - **Columns declared `DATE`.** A column declared `DATE` or `DATETIME` has `NUMERIC` affinity. It can hold a number or text, so it's typed `number | string`. Declare it `TEXT` instead, or `INTEGER` for Unix time.
 
-In Rust, a column declared `DATE`, `TIME`, `DATETIME`, `TIMESTAMP` or `TIMESTAMPTZ` is read as a date type. Turn on Reylo's `jiff`, `chrono` or `time` feature. With a `created_at datetime not null default current_timestamp` column:
+In Rust, a column declared `DATE`, `TIME`, `DATETIME`, `TIMESTAMP` or `TIMESTAMPTZ` is read as a date type. Turn on Reylo's `jiff`, `chrono` or `time` feature.
+
+SQLite compares dates as text, so write a parameter in the form its column holds. For a column filled by `current_timestamp`, use `datetime()`:
 
 ```rust
 #[reylo::sql("select id, created_at from posts where created_at < datetime(:before) order by id")]
@@ -315,11 +317,24 @@ let posts = older_posts::Query { before: &before }.run(&pool).await?;
 let created_at: jiff::civil::DateTime = posts[0].created_at;
 ```
 
+For a column sqlx fills from a chrono `DateTime<Utc>`, such as `2026-10-20T12:00:00+00:00`, pass `.to_rfc3339()`:
+
+```rust
+#[reylo::sql("select id, run_at from jobs where run_at <= :now::timestamptz order by id")]
+pub mod due_jobs {}
+
+let now = chrono::Utc::now().to_rfc3339();
+let jobs = due_jobs::Query { now: &now }.run(&pool).await?;
+let run_at: chrono::DateTime<chrono::Utc> = jobs[0].run_at;
+```
+
+Don't write `datetime(:now)` there. It misses jobs that were due earlier the same day, because `T` sorts after a space.
+
 - **Text.** Reylo reads `2026-10-20`, a space or a `T`, `12:00` with optional seconds, and `Z` or an offset. Any other text is an error.
 - **Numbers.** A stored number is an error, since it may count seconds, milliseconds or days. For a column of whole Unix seconds, read `cast(created_at as integer)` and compare it with `cast(:before as integer)`.
 - **Time zones.** Text with no zone in a `TIMESTAMPTZ` column is read as UTC. In a `DATETIME`, `TIMESTAMP` or `TIME` column, an offset such as `+02:00` is an error.
-- **Parameters.** SQLite compares and sorts dates as text, so a parameter isn't typed as one. Pass RFC 3339 text to `datetime()`, which writes it as `current_timestamp` does, to the whole second. Get that text from jiff's `Timestamp` with `.to_string()`, from chrono with `.to_rfc3339()`, or from time with `.format(&Rfc3339)`.
-- **Other text.** For a column that stores another form, such as ISO 8601 with a `Z`, write `datetime(created_at, 'subsec') < datetime(:before, 'subsec')`, which compares them to the millisecond. SQLite can't use an index on `created_at` there.
+- **Whole seconds.** Give `datetime()` RFC 3339 text, which it cuts to the whole second. Get that text from jiff's `Timestamp` with `.to_string()`, from chrono with `.to_rfc3339()`, or from time with `.format(&Rfc3339)`.
+- **Other forms.** For a column that holds ISO 8601 with a `Z`, or a mix of forms, write `datetime(created_at, 'subsec') < datetime(:before, 'subsec')`. It compares to the millisecond, and SQLite can't use an index on `created_at` there.
 - **TypeScript.** The same column is `number | string` there, which holds a stored number too. No Rust type holds both.
 
 ### Truth values

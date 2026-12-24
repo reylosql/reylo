@@ -549,6 +549,16 @@ async fn try_execute(client: &Client, sql: &str) -> Result<bool, String> {
     }
 }
 
+/// One run of a statement under the session's `statement_timeout`. The server stops a statement only
+/// where it looks for interrupts, which it does not do while a finished one frees what it held, as a
+/// sort's files on disk: a timeout that passes there stops the session's next command instead. The
+/// empty one sent here takes it, so that it counts as this run's.
+async fn run(client: &Client, sql: &str) -> Result<Vec<tokio_postgres::SimpleQueryMessage>, tokio_postgres::Error> {
+    let messages = client.simple_query(sql).await?;
+    client.batch_execute("").await?;
+    Ok(messages)
+}
+
 /// What a statement's placeholders are bound with.
 struct Bound {
     /// The type of each placeholder `$n`, as the cast that names it.
@@ -894,7 +904,7 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                     // rollback to the savepoint undoes.
                     client.batch_execute(if read_only(analysis) { "SAVEPOINT q; SET LOCAL transaction_read_only = on" } else { "SAVEPOINT q" }).await.map_err(|e| message(&e))?;
                     let before = if named.is_some() { table_activity(client).await? } else { HashMap::new() };
-                    let mut outcome = client.simple_query(&text).await;
+                    let mut outcome = run(client, &text).await;
                     let mut held = read_only(analysis);
                     // A refusal the verdict owns is a problem. One a function's label owns is not,
                     // and the statement runs again as written, for the checks of its rows.
@@ -908,7 +918,7 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                                 }
                                 None => {
                                     held = false;
-                                    outcome = client.simple_query(&text).await;
+                                    outcome = run(client, &text).await;
                                 }
                             }
                         }
@@ -970,14 +980,14 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                                             control[i] = values[i].clone();
                                         }
                                         client.batch_execute("SAVEPOINT q").await.map_err(|e| message(&e))?;
-                                        let outcome = client.simple_query(&text_of(&control)).await;
+                                        let outcome = run(client, &text_of(&control)).await;
                                         client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
                                         if !matches!(&outcome, Err(f) if refuses_null(f) && refusal_of(f) == before) {
                                             break;
                                         }
                                     }
                                     client.batch_execute("SAVEPOINT q").await.map_err(|e| message(&e))?;
-                                    let outcome = client.simple_query(&text_of(&filled(None, k))).await;
+                                    let outcome = run(client, &text_of(&filled(None, k))).await;
                                     client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
                                     let fill = match outcome {
                                         Ok(messages) if messages.iter().any(|m| matches!(m, tokio_postgres::SimpleQueryMessage::CommandComplete(n) if *n > 0)) => Fill::Wrote,
@@ -997,7 +1007,7 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                                                 continue;
                                             }
                                             client.batch_execute("SAVEPOINT q").await.map_err(|e| message(&e))?;
-                                            let outcome = client.simple_query(&text_of(&filled(Some(i), k))).await;
+                                            let outcome = run(client, &text_of(&filled(Some(i), k))).await;
                                             client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
                                             if let Err(alone) = &outcome {
                                                 if refuses_null(alone) {
@@ -1072,7 +1082,7 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                         }
                         Some((Some(wrapped), at)) => {
                             client.batch_execute("SAVEPOINT q").await.map_err(|e| message(&e))?;
-                            let outcome = client.simple_query(&fill(wrapped, &values)).await;
+                            let outcome = run(client, &fill(wrapped, &values)).await;
                             client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
                             match outcome {
                                 Ok(messages) => {

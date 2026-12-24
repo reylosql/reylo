@@ -168,4 +168,4 @@ whole_row_beside_subquery.sql: many () -> { open: bool? }
 window_as_argument.sql: many () -> { n: int8? }
 window_in_body.sql: many () -> { r: int8 }
 with_body.sql: many (p: int8) -> { id: int8, body: text(¬NUL) } key (id)
-writes.sql: many (x: int8) -> { id: int8? }
+writes.sql: at_most_one (x: int8) -> { id: int8 }

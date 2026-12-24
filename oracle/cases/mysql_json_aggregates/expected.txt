@@ -7,7 +7,7 @@ distinct_argument.sql: many () -> { o: json { kinds: number(decimal), paid: numb
 expression_argument.sql: many () -> { o: json { value: number(decimal), next: int64? } }
 grouped.sql: many () -> { o: json { total: number(decimal), mean: number(decimal), low: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/), high: number(double), paid: number(decimal)?, n: int64 } }
 guarded.sql: many () -> { o: json { paid: number(decimal), total: number(decimal) } }
-having_row.sql: many () -> { o: json { total: number(decimal), paid: number(decimal)? } }
+having_row.sql: at_most_one () -> { o: json { total: number(decimal), paid: number(decimal)? } }
 having_value.sql: many () -> { o: json { paid: number(decimal), top: number(decimal) } }
 json_null.sql: many () -> { o: json { d: any } }
 left_joined.sql: many () -> { o: json { name: string, total: number(decimal)?, last: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)? } }
