@@ -80,7 +80,7 @@ pub(crate) struct Table {
     /// part over an expression, which is no key of its columns alone.
     #[serde(skip)]
     pub(crate) unique: Vec<Vec<String>>,
-    /// Each as `information_schema` prints it ([`crate::mysql::check_clause`]).
+    /// Each as `information_schema` prints it ([`crate::mysql::catalog_expr`]).
     #[serde(deserialize_with = "or_default")]
     pub(crate) checks: Vec<String>,
     #[serde(deserialize_with = "or_default")]
@@ -108,7 +108,7 @@ pub(crate) struct Column {
     pub(crate) nullable: bool,
     #[serde(deserialize_with = "or_default")]
     extra: String,
-    /// A generated column's expression, as `information_schema` prints it ([`crate::mysql::check_clause`]).
+    /// A generated column's expression, as `information_schema` prints it ([`crate::mysql::catalog_expr`]).
     #[serde(deserialize_with = "or_default")]
     pub(crate) generated: String,
     #[serde(deserialize_with = "or_default")]

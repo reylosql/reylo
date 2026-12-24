@@ -1574,15 +1574,20 @@ pub async fn read_mysql(session: &mut crate::mysql::Session) -> Result<SchemaDes
         collation: Option<String>,
     }
 
+    // An expression the catalog prints, as SQL.
+    let expression = |r: &[Value], i: usize| text_nonempty(r, i).map(|text| reylo_engine_mysql::mysql::catalog_text(&text).unwrap_or(text));
+
     let mut cols_by_table: HashMap<String, Vec<MyColRow>> = HashMap::new();
     for r in col_rows {
         let tname = text(&r, 0).unwrap_or_default();
+        let extra = text(&r, 4).unwrap_or_default();
         cols_by_table.entry(tname).or_default().push(MyColRow {
             name: text(&r, 1).unwrap_or_default(),
             nullable: text(&r, 2).as_deref().is_some_and(|s| s.eq_ignore_ascii_case("YES")),
-            default_sql: text(&r, 3),
-            extra: text(&r, 4).unwrap_or_default(),
-            gen_expr: text_nonempty(&r, 5),
+            // A plain value is printed as it is.
+            default_sql: if extra.contains("DEFAULT_GENERATED") { expression(&r, 3) } else { text(&r, 3) },
+            extra,
+            gen_expr: expression(&r, 5),
             comment: text_nonempty(&r, 6),
             column_type: text_nonempty(&r, 7),
             collation: text_nonempty(&r, 8),
@@ -1605,7 +1610,7 @@ pub async fn read_mysql(session: &mut crate::mysql::Session) -> Result<SchemaDes
         let iname = text(&r, 1).unwrap_or_default();
         let unique = int(&r, 2) == 0;
         let col_name = text_nonempty(&r, 4);
-        let expression = text_nonempty(&r, 5);
+        let expression = expression(&r, 5);
         let desc = text(&r, 6).as_deref() == Some("D");
         let method = text_nonempty(&r, 7).map(|m| m.to_ascii_lowercase());
         let entry = stats_grouped.entry((tname, iname)).or_insert_with(|| (unique, method, Vec::new()));
@@ -1687,7 +1692,7 @@ pub async fn read_mysql(session: &mut crate::mysql::Session) -> Result<SchemaDes
         let tname = text(&r, 0).unwrap_or_default();
         checks.entry(tname).or_default().push(CheckConstraint {
             name: text_nonempty(&r, 1),
-            expression: text(&r, 2).unwrap_or_default(),
+            expression: expression(&r, 2).unwrap_or_default(),
             not_valid: text(&r, 3).as_deref().is_some_and(|s| s.eq_ignore_ascii_case("NO")),
         });
     }

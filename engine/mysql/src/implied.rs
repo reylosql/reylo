@@ -8,7 +8,7 @@
 //! or not by the session's SQL mode.
 
 use crate::host::{Host, Lazy};
-use crate::mysql::{check_clause, parse_expr};
+use crate::mysql::catalog_expr;
 use crate::mysql_names::Reads;
 use crate::mysql_nulls::{column, declared, flatten, from_names, merged, names_one, nulled, strict_in, strip};
 use reylo_engine_core::implied::{held, Condition};
@@ -51,7 +51,7 @@ struct Checked {
 
 impl Checked {
     fn of(table: &crate::mysql_tables::Table) -> Checked {
-        let checks = table.checks.iter().filter_map(|text| parse_expr(&check_clause(text)?)).collect();
+        let checks = table.checks.iter().filter_map(|text| catalog_expr(text)).collect();
         Checked { checks, columns: table.columns.iter().filter_map(|column| Some((column.name.clone(), compares(column)?))).collect() }
     }
 }

@@ -11,6 +11,9 @@ insert_values.sql: none (id: int, email: varchar(≤40), nickname: varchar(≤20
 nullable_cast_select.sql: none (id: int, email: varchar(≤40)?) -> {  } !! reylo20: The parameter :email is cast to nullable(…), but it is written to accounts.email, which refuses null: cast it to its type alone.
 nullable_cast_update.sql: none (nick: varchar(≤20)?, note: varchar(≤40)?) -> {  } !! reylo20: The parameter :nick is cast to nullable(…), but it is written to accounts.nickname, which refuses null: cast it to its type alone.
 nullable_cast_values.sql: none (id: int, email: varchar(≤40)?) -> {  } !! reylo20: The parameter :email is cast to nullable(…), but it is written to accounts.email, which refuses null: cast it to its type alone.
+texted_insert.sql: none (id: int, blank: varchar(≤20), prefixed: varchar(≤20), quoted: varchar(≤20), slashed: varchar(≤20), listed: varchar(≤20), accented: varchar(≤20), prenom: varchar(≤20), any_v: varchar(≤20)?, kept: varchar(≤20)?, src: varchar(≤20)) -> {  }
+texted_nullable_cast.sql: none (quoted: varchar(≤20)?, kept: varchar(≤20)?, id: int32) -> {  } !! reylo20: The parameter :quoted is cast to nullable(…), but it is written to texted.quoted, which refuses null: cast it to its type alone.
+texted_update.sql: none (blank: varchar(≤20), listed: varchar(≤20), any_v: varchar(≤20)?, id: int32) -> {  }
 update_set.sql: none (email: varchar(≤40), nickname: varchar, id: int32) -> {  }
 upsert.sql: none (id: int, email: varchar(≤40), nickname: varchar(≤20), note: varchar(≤40)?) -> {  }
 view_nullable_cast.sql: none (id: int, n: int32?) -> {  }
