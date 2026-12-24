@@ -5221,10 +5221,10 @@ mod on_mysql {
     use super::*;
     on!(Mysql, a_comment_made_by_hand_stops_nothing, a_comment_in_schema_sql_is_written, a_role_that_cannot_create_databases_is_told_of_shadow_url, a_grant_is_written_pushed_and_left_by_no_shadow, grants_an_account_cannot_read_back_are_refused, an_account_or_role_grant_in_schema_sql_is_refused_before_any_shadow);
 }
-on!(Sqlite, a_rebuild_keeps_every_row_where_foreign_keys_are_on, a_rebuild_keeps_tables_that_reference_each_other, a_dropped_table_takes_no_kept_rows_where_foreign_keys_are_on, libsqls_own_sql_migrates, a_libsql_history_replays_on_a_branch_without_it, a_table_renamed_keeps_its_rows_key_and_counter, a_turso_engines_own_tables_are_tursos);
+on!(Sqlite, a_rebuild_keeps_every_row_where_foreign_keys_are_on, a_rebuild_keeps_tables_that_reference_each_other, a_foreign_key_to_a_missing_table_is_refused, a_dropped_table_takes_no_kept_rows_where_foreign_keys_are_on, libsqls_own_sql_migrates, a_libsql_history_replays_on_a_branch_without_it, a_table_renamed_keeps_its_rows_key_and_counter, a_turso_engines_own_tables_are_tursos);
 mod on_turso {
     use super::*;
-    on!(Turso, retargeted_foreign_key, duplicate_expressions, forward_foreign_key);
+    on!(Turso, retargeted_foreign_key, duplicate_expressions, forward_foreign_key, a_foreign_key_to_a_missing_table_is_refused);
     on!(Turso, sqlite_foreign_key_indexes);
     on!(Turso, a_virtual_tables_own_tables_are_not_in_the_dump, an_external_content_index_is_rebuilt_from_its_rows, a_rebuild_keeps_every_row_where_foreign_keys_are_on, a_rebuild_keeps_tables_that_reference_each_other, a_vector_indexs_own_tables_are_libsqls, libsqls_own_sql_migrates, a_libsql_history_replays_on_a_branch_without_it);
 }
@@ -7955,16 +7955,35 @@ mod adversarial {
         for target in ["(handle)", ""] {
             let child = format!("create table logs (id integer primary key, owner_id int references accounts{target});");
             p.schema(&format!("{child}\n{parent}"));
-            for (first, second, code) in [(allow, "", 0), ("", allow, 1)] {
+            // The file that makes the table answers for the key: until then no index can serve it.
+            for (first, second, code) in [(allow, "", 1), ("", allow, 0)] {
                 p.file("20261027100000_first.sql", &format!("{first}{child}"));
                 p.file("20261027110000_second.sql", &format!("{second}{parent}"));
                 assert_eq!(p.dry_run().await, code, "{}", p.peek());
                 let out = p.output();
-                assert_has!(&out, r"_first\.sql\n      [!✗] adds a foreign key with no matching index: logs \(owner_id\) → accounts");
+                assert_has!(&out, r"_second\.sql\n      [!✗] adds a foreign key with no matching index: logs \(owner_id\) → accounts");
+                assert!(!out.contains("missing table"), "{out}");
                 assert_eq!(out.contains("which it allows"), code == 0, "{out}");
             }
         }
         assert!(p.try_rows("select * from logs").await.is_err());
+        // Written by two commands, each file allows what it was told of, and both deploy together.
+        for file in p.files() {
+            std::fs::remove_file(p.opts().dir.join(file)).unwrap();
+        }
+        let child = "create table logs (id integer primary key, owner_id int references accounts);";
+        for (name, schema, finding) in [("child", child.to_string(), r"foreign key to a missing table"), ("parent", format!("{child} {parent}"), r"foreign key with no matching index")] {
+            p.schema(&schema);
+            for (allow, code) in [(false, 1), (true, 0)] {
+                p.allow = allow;
+                assert_eq!(p.run(async |o, log| reylo_migrate::create(o, name, &Default::default(), log).await).await, code, "{}", p.peek());
+                let out = p.output();
+                assert_has!(&out, &format!(r"adds a {finding}: logs \(owner_id\) → accounts"));
+                assert_eq!(out.matches(" adds a foreign key").count(), 1, "{out}");
+            }
+        }
+        p.allow = false;
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
     }
 
     pub async fn retargeted_foreign_key(mut p: P) {
@@ -13760,6 +13779,61 @@ create trigger kids_note after insert on kids begin update parents set name = na
         db.close().await;
         assert_eq!(p.history_push().await, 0, "{}", p.peek());
         assert_has!(p.output(), r"_no_teams\.sql +recorded: already in place");
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    }
+
+    /// SQLite alone takes a foreign key to a table that isn't there, so a change that adds one, or
+    /// drops the table one references, is refused unless it is allowed, and never told to add an
+    /// index. One the schema had already stays, as does one to a table the project leaves out.
+    pub async fn a_foreign_key_to_a_missing_table_is_refused(mut p: P) {
+        p.held_to_every_rule();
+        let teams = "create table teams (id integer primary key, name text);";
+        let projects = |parent: &str| format!("create table projects (id integer primary key, team_id integer references {parent} (id) on delete cascade); create index projects_team on projects (team_id); create table legacy (id integer primary key, owner_id integer references nowhere (id));");
+        let v1 = format!("{teams} {}", projects("teams"));
+        p.schema(&v1);
+        p.file("20261027100000_init.sql", &v1);
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        p.output();
+        let drop = reylo_migrate::Choices { drop: vec!["teams".into()], ..Default::default() };
+        let none = reylo_migrate::Choices::default();
+        for (parent, schema, choices) in [("teams", projects("teams"), &drop), ("Team", format!("{teams} {}", projects("Team")), &none)] {
+            p.schema(&schema);
+            assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "change", choices, log).await).await, 1, "{}", p.peek());
+            let out = p.output();
+            assert_has!(&out, &format!(r"✗ This migration adds a foreign key to a missing table: projects \(team_id\) → {parent}\n"));
+            assert_has!(&out, r"  Fix or remove the reference in [^\n]*schema\.sql\n[^\n]*\n    reylo migrate new change (.*\\\n +)*--allow\n");
+            assert!(!out.contains("matching index") && !out.contains("nowhere"), "{out}");
+            assert_eq!(p.files().len(), 1, "nothing is written");
+        }
+        // One written by hand meets the rule in the dry run, unless its file allows it.
+        p.schema(&projects("teams"));
+        p.file("20261027110000_gone.sql", "drop table teams;");
+        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"✗ adds a foreign key to a missing table: projects \(team_id\) → teams\n");
+        assert_has!(&out, r"Allow this rule at the top of the file:\n    -- allow: missing-referenced-table");
+        assert!(!out.contains("matching index") && !out.contains("nowhere"), "{out}");
+        std::fs::remove_file(p.opts().dir.join("20261027110000_gone.sql")).unwrap();
+        // `--allow` writes that line, and leaves the comment on the rows the drop takes.
+        p.allow = true;
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "allowed", &drop, log).await).await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"! adds a foreign key to a missing table: projects \(team_id\) → teams \(missing-referenced-table, allowed by --allow\)");
+        p.allow = false;
+        let allowed = p.files().into_iter().find(|f| f.contains("_allowed")).unwrap();
+        let sql = std::fs::read_to_string(p.opts().dir.join(&allowed)).unwrap();
+        assert!(sql.starts_with("-- allow: missing-referenced-table\n") && sql.contains("-- projects still references teams, which this drops"), "{sql}");
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"adds a foreign key to a missing table: projects \(team_id\) → teams, which it allows");
+        std::fs::remove_file(p.opts().dir.join(allowed)).unwrap();
+        // One renamed is there under its new name.
+        let renamed = format!("{} {}", teams.replace("teams", "squads"), projects("squads"));
+        p.schema(&renamed);
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "renamed", &none, log).await).await, 0, "{}", p.peek());
+        // One another tool makes isn't schema.sql's to have.
+        p.exclude = reylo_engine_core::config::Exclude { tables: vec!["owners".into()], ..Default::default() };
+        p.schema(&format!("{renamed} create table tasks (id integer primary key, owner_id integer references owners (id)); create index tasks_owner on tasks (owner_id);"));
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tasks", &none, log).await).await, 0, "{}", p.peek());
+        p.output();
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
     }
 
