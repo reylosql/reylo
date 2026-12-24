@@ -2,8 +2,9 @@
 -- not one of the clock's: SQLite reads the time again at each step, so a date or time function may
 -- give each row another value, constant arguments or not. A one-row lookup joined to every event
 -- keeps one row under DISTINCT only where the column's value is one, and a key equated to a call of
--- such a function is one value, a BLOB key read from hex text included. A clock in a lookup's WHERE,
--- or in a column beside the one read, leaves the row it finds as it is.
+-- such a function is one value, a BLOB key read from hex text included. A clock in the WHERE of a
+-- lookup by key, or in a column beside the one read, leaves the row it finds as it is. A grouped or
+-- limited lookup, or one that holds an outer join, may find another row as the clock moves.
 create table settings (id integer primary key, shift text, stamp text, banner text);
 create table events (id integer primary key, note text);
 create table bytes (id blob primary key not null) without rowid;

@@ -4568,25 +4568,21 @@ impl Analyzer<'_> {
     /// may flatten such an item into the query that reads it and compute the column again for each
     /// row it meets, so a determined item's is still no one value: `t.id = x.id`, with `x.id` a
     /// `random()`, may match a row of `t` for each, and a `strftime('%f', 'now')` may be another for
-    /// each row a DISTINCT keeps. Which row a determined item is never changes: SQLite flattens no
-    /// aggregate, DISTINCT or compound, and none with a LIMIT into a join, and a key finds the same
-    /// row each time.
+    /// each row a DISTINCT keeps.
     fn reads_varying(&self, from: &[From], n: &Node) -> bool {
         node_calls(n, &|x| x.op == "column" && from.iter().find(|f| f.cursor == x.cursor).and_then(|f| f.subquery.as_deref()).is_some_and(|sub| self.varying_column(sub, x.index)))
     }
 
-    /// Whether a column of a subquery, a WITH query or a view calls a function that may give each
-    /// call another value ([`may_differ`]), in its own expression or in that of a column it reads.
+    /// Whether a column of a subquery, a WITH query or a view may be another value each time it is
+    /// read: of another row ([`varying_row`]), or where its own expression, or that of a column it
+    /// reads, calls a function that may give each call another value ([`may_differ`]).
     fn varying_column(&self, sub: &Sel, index: i64) -> bool {
         let Ok(k) = usize::try_from(index) else { return true };
         let key = (sub as *const Sel as usize, k);
         if let Some(found) = self.varying_columns.borrow().get(&key) {
             return *found;
         }
-        let varying = sub.arms().any(|arm| {
-            let expressions = arm.columns.get(k).map(|c| &c.expr).into_iter().chain(arm.rows.iter().filter_map(|row| row.get(k)));
-            expressions.into_iter().any(|e| node_calls(e, &may_differ) || self.reads_varying(&arm.from, e))
-        });
+        let varying = varying_row(sub) || sub.columns.get(k).is_some_and(|c| node_calls(&c.expr, &may_differ) || self.reads_varying(&sub.from, &c.expr));
         self.varying_columns.borrow_mut().insert(key, varying);
         varying
     }
@@ -5213,6 +5209,16 @@ fn node_calls(n: &Node, found: &dyn Fn(&Node) -> bool) -> bool {
         || n.left.iter().chain(n.right.iter()).chain(n.filter_where.iter()).any(|b| node_calls(b, found))
         || n.list.iter().chain(&n.args).chain(&n.order_by).chain(&n.partition_by).any(|c| node_calls(c, found))
         || n.select.as_deref().is_some_and(|s| select_calls(s, found))
+}
+
+/// Whether a subquery, a WITH query or a view of one row may be another each time SQLite runs it. A
+/// call in the WHERE of a plain SELECT, which a key bounds, keeps its row or removes it. Any other
+/// that calls a function that may give each call another value ([`may_differ`]) may find another: a
+/// grouped, limited or compound one, which SQLite may run again for each row of an item before it,
+/// and one that holds an outer join, whose ON may find a row beside some rows and none beside others.
+fn varying_row(sel: &Sel) -> bool {
+    let plain = sel.prior.is_none() && !sel.values && !sel.aggregate && sel.group_by.is_empty() && !sel.distinct && !sel.window && sel.limit.is_none() && sel.offset.is_none() && sel.from.iter().all(|f| !f.outer && !f.right);
+    if plain { sel.from.iter().filter_map(|f| f.subquery.as_deref()).any(varying_row) } else { select_calls(sel, &may_differ) }
 }
 
 /// Whether a SELECT reads only columns of its own FROM items, at any depth: none of a query around
@@ -7026,12 +7032,20 @@ mod tests {
             // An aggregate's value is one value for the statement.
             ("select u.id from users u, (select max(user_id) as id from posts) x where u.id = x.id", "at_most_one"),
             // `'now'` is not, and a column that reads it is no one value: SQLite reads the clock again
-            // at each step. The columns beside it are, and so is the row its WHERE keeps.
+            // at each step. The columns beside it are, and so is the row a key finds, which a WHERE that
+            // reads the clock keeps or removes.
             ("with input as (select :id as id, datetime('now') as at) update users set name = input.at from input where users.id = input.id returning users.id", "at_most_one"),
             ("with input as (select strftime('%s', 'now') as id) update users set name = 'x' from input where users.id = input.id returning users.id", "many"),
             ("select u.id from users u, (select user_id from posts where id = :id and title < datetime('now')) p where u.id = p.user_id", "at_most_one"),
-            ("select u.id from users u, (select user_id from posts where title < datetime('now') order by id desc limit 1) p where u.id = p.user_id", "at_most_one"),
-            ("select u.id from users u, (select max(user_id) as id from posts where title < datetime('now')) p where u.id = p.id", "at_most_one"),
+            // Any other lookup may find another row: SQLite may run one again for each row before it.
+            ("select u.id from users u, (select user_id from posts where title < datetime('now', body) order by id desc limit 1) p where u.id = p.user_id", "many"),
+            ("select distinct p.n from users u join (select user_id, count(*) as n from posts where user_id = 1 and title < datetime('now', body) group by user_id) p", "many"),
+            ("select u.id from users u, (select max(user_id) as id from posts where title < datetime('now', body)) p where u.id = p.id", "many"),
+            ("select u.id from users u, (select user_id from posts order by random() limit 1) p where u.id = p.user_id", "many"),
+            ("select u.id from users u, (select q.id from users q, (select user_id from posts order by random() limit 1) p where q.id = p.user_id) x where u.id = x.id", "many"),
+            // An outer join inside one may find its row beside some rows and none beside others.
+            ("select distinct a.user_id from users u join (select q.id, p.user_id from users q left join posts p on p.id = q.id and p.title > datetime('now')) a where a.id = 1", "many"),
+            ("select distinct a.user_id from users u join (select q.id, p.user_id from users q left join posts p on p.id = q.id and p.title > 'a') a where a.id = 1", "at_most_one"),
             ("select distinct p.user_id from users u cross join (select user_id, datetime('now') as at from posts where id = 1) p", "at_most_one"),
             ("select distinct p.at from users u cross join (select user_id, datetime('now') as at from posts where id = 1) p", "many"),
             ("select u.id from users u, (select q.id as id from (select unixepoch() as id, title from posts where id = 1) q) p where u.id = p.id", "many"),
@@ -7220,7 +7234,9 @@ mod tests {
             ("select t.id, u.id as other from teams t left join members m on m.tenant = t.id and m.id = 1 and m.deleted_at > unixepoch() and random() > 0 join teams u on u.id = coalesce(m.active, 1) where t.id = 1", "at_most_one"),
             ("select t.id, u.id as other from teams t left join members m on m.tenant = t.id and m.id = 1 and m.active in (select tenant from teams) join teams u on u.id = coalesce(m.active, 1) where t.id = 1", "at_most_one"),
             ("select t.id from teams t left join members m on m.id = 1 where t.id = coalesce(m.active, 1)", "at_most_one"),
-            ("select t.id from teams t left join members m on m.id = 1 and m.deleted_at > unixepoch() where t.id = coalesce(m.active, 1)", "at_most_one"),
+            ("select t.id from teams t left join members m on m.id = 1 and m.deleted_at > 5 where t.id = coalesce(m.active, 1)", "at_most_one"),
+            // The clock may pass `deleted_at` between two rows.
+            ("select t.id from teams t left join members m on m.id = 1 and m.deleted_at > unixepoch() where t.id = coalesce(m.active, 1)", "many"),
             // A value of nothing but its columns is NULL with them.
             ("select t.id from teams t left join members m on m.tenant = t.id and m.id = 1 where t.id = coalesce(m.active, ifnull(m.deleted_at, m.id))", "at_most_one"),
             ("select t.id from teams t left join members m on m.tenant = t.id and m.id = 1 where t.id = coalesce(m.active, ifnull(m.deleted_at, t.tenant))", "many"),
