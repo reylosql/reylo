@@ -97,9 +97,9 @@ macro_rules! harmless_function {
 ///
 /// What a read reaches, what a write reaches, and what a write reaches through no foreign key's
 /// action (`own`) are one walk, as in [`crate::errors::ERRORS_QUERY`]: `path` 0, 1 and 2 of each
-/// relation reached. `acted` reads `own` as an array,
-/// which `pg_constraint` is scanned once against: no index of it leads with `confrelid`, so a join
-/// may be planned as a scan of it for each relation of `own`.
+/// relation reached. The keys that refer to `w`, and `acted` with those that refer to `own`, read
+/// it as an array, which `pg_constraint` is scanned once against: no index of it leads with
+/// `confrelid`, so a join may be planned as a scan of it for each of those relations.
 pub const TABLES_QUERY: &str = concat!(
     "WITH RECURSIVE \
     named(oid, written) AS ( \
@@ -132,7 +132,7 @@ pub const TABLES_QUERY: &str = concat!(
     r(oid) AS (SELECT t.oid FROM walk t WHERE t.path OPERATOR(pg_catalog.=) 0), \
     up(oid) AS (SELECT w.oid FROM w UNION SELECT h.inhparent FROM pg_catalog.pg_inherits h JOIN up ON h.inhrelid OPERATOR(pg_catalog.=) up.oid), \
     defaulted(oid) AS (SELECT up.oid FROM up WHERE $6::pg_catalog.bool \
-      UNION SELECT k.conrelid FROM pg_catalog.pg_constraint k JOIN w ON k.confrelid OPERATOR(pg_catalog.=) w.oid WHERE $3::pg_catalog.bool AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
+      UNION SELECT k.conrelid FROM pg_catalog.pg_constraint k WHERE k.confrelid OPERATOR(pg_catalog.=) ANY (ARRAY(SELECT w.oid FROM w)) AND $3::pg_catalog.bool AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
         AND (k.confdeltype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" OR k.confupdtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\")), \
     defaults(classid, objid) AS ( \
       SELECT ", catalog!("pg_attrdef"), ", ad.oid FROM pg_catalog.pg_attrdef ad JOIN defaulted x ON ad.adrelid OPERATOR(pg_catalog.=) x.oid \
@@ -153,8 +153,8 @@ pub const TABLES_QUERY: &str = concat!(
     names!("$7::pg_catalog.text[]", "$8::pg_catalog.int4", "x"),
     " WHERE pg_catalog.to_regclass(x.name) IS NOT NULL \
       UNION ALL SELECT k.confrelid, 1 FROM pg_catalog.pg_constraint k JOIN w ON k.conrelid OPERATOR(pg_catalog.=) w.oid WHERE k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
-      UNION ALL SELECT k.conrelid, 1 FROM pg_catalog.pg_constraint k JOIN w ON k.confrelid OPERATOR(pg_catalog.=) w.oid \
-        WHERE $3::pg_catalog.bool AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
+      UNION ALL SELECT k.conrelid, 1 FROM pg_catalog.pg_constraint k WHERE k.confrelid OPERATOR(pg_catalog.=) ANY (ARRAY(SELECT w.oid FROM w)) \
+        AND $3::pg_catalog.bool AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
       UNION ALL SELECT r.oid, 0 FROM r), \
     acted(fired) AS (SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
       WHERE k.confrelid OPERATOR(pg_catalog.=) ANY (ARRAY(SELECT own.oid FROM own)) AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" AND ( \
