@@ -1875,6 +1875,10 @@ fn drop_order(going: &[(&str, &str)], beside: &[(&str, &str)], gone_later: bool,
         });
         with.iter().all(|x| sound[*x] && !met(*x) && parents[*x].iter().all(|p| !gone[*p])) && with.iter().chain([&k]).all(sets)
     };
+    // One whose own rows go by a key to itself is dropped before any it references: known at once, it
+    // spares the search every order of the rest.
+    let itself = |x: usize| children[x].iter().any(|(child, does)| *child == x && *does == OnDelete::Deletes);
+    let first: Vec<Vec<usize>> = (0..going.len()).map(|k| (0..going.len()).filter(|x| *x != k && parents[*x].contains(&k) && itself(*x)).collect()).collect();
     let mut gone = vec![false; all.len()];
     let (mut order, mut stuck, mut tries): (Vec<usize>, BTreeSet<Vec<bool>>, usize) = (Vec::new(), BTreeSet::new(), 0);
     while order.len() < going.len() && tries < 20_000 {
@@ -1883,7 +1887,7 @@ fn drop_order(going: &[(&str, &str)], beside: &[(&str, &str)], gone_later: bool,
             tries += 1 + with.len();
             let mut then = gone.clone();
             then[k] = true;
-            safe(k, &with, &gone) && !stuck.contains(&then)
+            first[k].iter().all(|x| gone[*x]) && safe(k, &with, &gone) && !stuck.contains(&then)
         });
         match next {
             Some(k) => {
