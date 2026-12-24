@@ -215,7 +215,7 @@ from orders
 group by user_id
 ```
 
-Reading decimals and money at runtime waits on tedious's `decimalAsString` option ([tediousjs/tedious#1839](https://github.com/tediousjs/tedious/pull/1839)). Until tedious releases it, `.run()` throws on decimal and money columns. Any decimal parameter that a JavaScript number would round throws too.
+Reading decimals and money at runtime waits on tedious's `decimalAsString` option ([tediousjs/tedious#1839](https://github.com/tediousjs/tedious/pull/1839)). Until tedious releases it, `.run()` throws on decimal and money columns. Any decimal parameter that a JavaScript number would round throws too, unless its column has fewer places.
 
 ### Dates and times
 
@@ -321,7 +321,7 @@ A parameter accepts the same values `.run()` returns for its type. It's bound as
 
 A `varchar` parameter takes the characters in the database's code page. Calling `.run()` with any other, such as `李` in a Latin1 database, throws. Keep such text in an `nvarchar` column. For a `_UTF8` column, cast the parameter, as in `cast(@name as nvarchar(max))`.
 
-A decimal is compared as it is, so `9.994` doesn't match the `9.99` in a `decimal(12, 2)` column. A column you write it to rounds it. Until tedious releases `decimalAsString`, a value with more digits than a JavaScript number carries, such as `1.4000000000000001`, is still rounded first.
+A decimal is compared as it is, so `9.994` doesn't match the `9.99` in a `decimal(12, 2)` column. A column you write it to rounds it. Until tedious releases `decimalAsString`, a value with more digits than a JavaScript number carries, such as `1.4000000000000001`, is still rounded first by `=` and throws in a range.
 
 ### Casts
 
