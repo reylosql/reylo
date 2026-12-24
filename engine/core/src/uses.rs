@@ -357,7 +357,9 @@ fn bound_as(narrowest: &Type, bound: &Type, dialect: Dialect) -> Option<Type> {
 /// not carry. Reading the value once in a `with` makes them one use either way.
 fn fix(written: &str, ty: &Type, there: &Type, dialect: Dialect) -> String {
     let with = "select it once in a with and read it from there";
-    let labels: Vec<&String> = [&ty.label, &there.label].into_iter().flatten().filter(|l| crate::structured::castable(l, dialect)).collect();
+    // SQLite casts to a `uuid` as text, which no bytes equal.
+    let text = |t: &Type| dialect == Dialect::Sqlite && matches!(t.kind, Kind::Bytes(_)) && of_numeric_affinity(t);
+    let labels: Vec<&String> = [ty, there].into_iter().filter(|t| !text(t)).filter_map(|t| t.label.as_ref()).filter(|l| crate::structured::castable(l, dialect)).collect();
     match labels.as_slice() {
         [a, b] if a != b => format!("cast each use to one type, as in {written}::{a} or {written}::{b}, or {with}"),
         [a] => format!("cast each use to one type, as in {written}::{a}, or {with}"),
@@ -419,12 +421,18 @@ fn within(a: &Type, b: &Type) -> bool {
 }
 
 /// Whether two types are what SQLite stores in columns of one affinity, whatever each is declared: a
-/// DATE and a DATETIME both hold any value a NUMERIC column does, and one declared as the other is
-/// holds one of its kinds of value where a CHECK keeps it to that. Elsewhere a name decides what a
-/// value becomes, as Postgres's `cidr` drops the host bits an `inet` keeps.
+/// DATE and a DATETIME both hold any value a NUMERIC column does, one kind of it where a CHECK keeps
+/// the column to that. Elsewhere a name decides what a value becomes, as Postgres's `cidr` drops the
+/// host bits an `inet` keeps.
 fn one_storage(a: &Type, b: &Type, dialect: Dialect) -> bool {
-    let named = || a.label.as_deref().zip(b.label.as_deref()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
-    dialect == Dialect::Sqlite && matches!(&b.kind, Kind::Union(any) if a.kind == b.kind || named() && any.members.iter().any(|m| m.kind == a.kind))
+    let holds = |b: &Type| matches!(&b.kind, Kind::Union(any) if any.members.iter().any(|m| m.kind == a.kind));
+    dialect == Dialect::Sqlite && (matches!(a.kind, Kind::Union(_)) && a.kind == b.kind || of_numeric_affinity(a) && (of_numeric_affinity(b) || a.kind == b.kind || holds(b)))
+}
+
+/// Whether a SQLite type is a value of a column of NUMERIC affinity, which stores any kind of value:
+/// each of them, or the one a CHECK keeps it to, under the name the column declares.
+fn of_numeric_affinity(t: &Type) -> bool {
+    matches!(t.kind, Kind::Union(_) | Kind::Integer(_) | Kind::Float(_) | Kind::String(_) | Kind::Bytes(_)) && t.label.as_deref().is_some_and(|declared| crate::structured::affinity(declared) == "NUMERIC")
 }
 
 /// Whether every value of the text `a` is one of the text `b`'s.

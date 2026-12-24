@@ -20,3 +20,20 @@ create view recent as select id, max(run_at) as at from jobs group by id;
 -- Numbers a CHECK keeps to one class, at the ends of an integer's range and past a real's whole numbers.
 create table amounts (id integer primary key, whole decimal(10, 2) check (typeof(whole) = 'integer'), part money check (typeof(part) = 'real'), note currency check (typeof(note) = 'text'));
 insert into amounts values (1, 9223372036854775807, 0.5, 'a'), (2, -9223372036854775807, 1e300, '1x'), (3, 0, -2.25, '');
+-- Columns a CHECK keeps to one class beside others of the same affinity that none does, or that one
+-- keeps to another class: where a value may be either's, it is what the tables declare.
+create table stays (
+  id integer primary key,
+  began timestamptz not null check (typeof(began) = 'text'),
+  ended datetime,
+  day date not null,
+  price numeric not null check (typeof(price) = 'integer'),
+  cost money,
+  guest uuid not null check (typeof(guest) = 'blob'),
+  room guid not null check (typeof(room) = 'blob'),
+  ref guid
+);
+insert into stays values
+  (1, '2026-12-24T09:00:00+00:00', 1797843600, '2026-12-24', 5, 1.5, x'0123456789abcdef0123456789abcdef', x'0a0b0c0d', 'r-1'),
+  (2, '2026-12-25 10:00:00', '2026-12-26', 20261225, 7, 'free', x'ffffffffffffffffffffffffffffffff', x'', x'0123456789abcdef0123456789abcdef'),
+  (3, 'soon', null, 'day', -3, null, x'00', x'01', 12);

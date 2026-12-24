@@ -1,16 +1,26 @@
-aggregates.sql: one () -> { n: int64?, a: decimal(10, 2)?, b: money?, c: float(11,52)?, d: float(11,52), e: float(11,52)?, f: int64, g: string(UTF-8, ill-formed)? }
-arithmetic.sql: many () -> { a: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), b: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), c: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), d: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), e: int64, f: float(11,52), g: float(11,52), h: float(11,52), i: string(UTF-8, ill-formed), j: string(UTF-8, ill-formed) }
+aggregates.sql: one () -> { n: int64?, a: decimal(10, 2)?, b: money?, c: float(11,52)?, d: float(11,52)?, e: float(11,52)?, f: int64, g: string(UTF-8, ill-formed)? }
+arithmetic.sql: many () -> { a: int64 | float(11,52), b: int64 | float(11,52), c: int64 | float(11,52), d: int64 | float(11,52), e: int64 | float(11,52), f: float(11,52), g: float(11,52), h: float(11,52), i: string(UTF-8, ill-formed), j: string(UTF-8, ill-formed) }
 columns.sql: many () -> { id: uuid, parent: uuid?, run_at: timestamptz(UTF-8, ill-formed), price: numeric?, done: boolean(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), loose: uuid(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, either: uuid(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
 constants_union.sql: many () -> { whole: int64 | float(11,52) }
-documents.sql: many () -> { doc: json { whole: int64, part: number, note: string }, wholes: json int64[] }
-functions.sql: many () -> { a: float(11,52), b: float(11,52), c: decimal(10, 2), d: int64, e: int64 | float(11,52), f: currency(UTF-8, ill-formed), g: int64 | float(11,52), h: string(UTF-8, ill-formed), i: string(UTF-8, ill-formed), j: string(UTF-8, ill-formed) }
+divided.sql: many (n: unknown, rate: unknown) -> {  } !! reylo3: The parameter :n is float(11,52) here and NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) at its first use: cast each use to one type, as in :n::NUMERIC, or select it once in a with and read it from there.
+documents.sql: many () -> { doc: json { whole: int64 | number, part: number, note: string }, wholes: json (int64 | number)[] }
+functions.sql: many () -> { a: float(11,52), b: float(11,52), c: decimal(10, 2), d: int64 | float(11,52), e: int64 | float(11,52), f: currency(UTF-8, ill-formed), g: int64 | float(11,52), h: string(UTF-8, ill-formed), i: string(UTF-8, ill-formed), j: string(UTF-8, ill-formed) }
 insert_params.sql: one (id: uuid, parent: uuid?, at: timestamptz(UTF-8, ill-formed), price: numeric?, done: boolean(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), either: uuid(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { id: uuid, parent: uuid?, run_at: timestamptz(UTF-8, ill-formed) }
 left_join.sql: many () -> { id: uuid, child: uuid?, run_at: timestamptz(UTF-8, ill-formed)? }
 length.sql: many () -> { n: int64, h: string(UTF-8, ill-formed), t: string(UTF-8, ill-formed) }
+mixed_compared.sql: many (now: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), who: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), at: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { id: INTEGER }
+mixed_documents.sql: many () -> { doc: json { ended: int64 | number | string, price: int64 | number, half: int64 | number } }
+mixed_params.sql: many (since: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), min: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { id: INTEGER }
 mixed_union.sql: many () -> { whole: int64 | float(11,52) }
-number_params.sql: many (whole: decimal(10, 2), part: money, note: currency(UTF-8, ill-formed), step: int64) -> { id: INTEGER }
+mixed_unions.sql: many () -> { at: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
+mixed_update.sql: at_most_one (now: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), id: int64) -> { began: timestamptz(UTF-8, ill-formed), ended: datetime(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
+mixed_values.sql: many () -> { a: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), b: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), c: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, d: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), e: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), f: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, g: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), h: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, i: numeric, j: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
+number_params.sql: many (whole: decimal(10, 2), part: money, note: currency(UTF-8, ill-formed), step: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { id: INTEGER }
 one_param_two_columns.sql: many (id: uuid(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { id: INTEGER }
 passed_on.sql: one () -> { last: uuid?, root: uuid?, first: timestamptz(UTF-8, ill-formed)? }
+slices.sql: many (first: bytes) -> { head: bytes?, day: string(UTF-8, ill-formed) }
+two_classes.sql: many (x: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { id: INTEGER }
+two_names.sql: many (id: bytes) -> { id: INTEGER }
 union_checked.sql: many () -> { id: uuid? }
 union_unchecked.sql: many () -> { id: uuid(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
 update_param.sql: at_most_one (parent: uuid?, id: uuid) -> { parent: uuid? }

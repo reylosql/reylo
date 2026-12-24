@@ -1,0 +1,1 @@
+select coalesce(ended, began) as a, max(began, day) as b, case when id > 1 then began else ended end as c, ifnull(ended, 0) as d, coalesce(cost, began) as e, min(guest, ref) as f, coalesce(ref, guest) as g, iif(id > 1, price, cost) as h, coalesce(price, 0) as i, lead(began, 1, 0) over (order by id) as j from stays

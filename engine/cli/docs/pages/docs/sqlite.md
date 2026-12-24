@@ -88,7 +88,8 @@ In Rust, `#[reylo::sql]` writes these types. A value of another kind than the de
 | `DATETIME`, `TIMESTAMP` | `jiff::civil::DateTime`, `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
 | `TIMESTAMPTZ` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
 | `TIME` | `jiff::civil::Time`, `chrono::NaiveTime`, or `time::Time` |
-| `NUMERIC`, `DECIMAL`, `UUID`, and any other name | a compile error asking for a cast to what the column holds, such as `cast(x as text)` |
+| `UUID` | `uuid::Uuid` |
+| `NUMERIC`, `DECIMAL`, and any other name | a compile error asking for a cast to what the column holds, such as `cast(x as text)` |
 | No type, or `ANY` in a `STRICT` table | a compile error asking for a cast |
 | `count(*)`, `length(…)` | `i64` |
 | `json_object(…)`, `json_group_array(…)` | sqlx's `Json` of what it builds |
@@ -186,6 +187,36 @@ void
 // Returns
 { role: "admin" | "member" }[]
 ```
+
+**`typeof()` checks**
+
+SQLite enforces a `CHECK` on `typeof()`. It gives one type to a column declared `NUMERIC`, `UUID`, `DATE`, or any other name SQLite has no type for:
+
+```sql
+-- Schema
+create table payments (
+  id uuid primary key not null check (typeof(id) = 'blob'),
+  price numeric not null check (typeof(price) = 'integer'),
+  paid_at timestamptz check (paid_at is null or typeof(paid_at) = 'text')
+);
+```
+
+SQLite:
+
+```sql
+select price, paid_at
+from payments
+where id = :id
+```
+
+```ts
+// Params
+{ id: Uint8Array }
+// Returns
+{ price: number; paid_at: string | null } | null
+```
+
+The check refuses `NULL` too. To allow it, start the check with `paid_at is null or`.
 
 ### Integers
 
@@ -335,7 +366,60 @@ Don't write `datetime(:now)` there. It misses jobs that were due earlier the sam
 - **Time zones.** Text with no zone in a `TIMESTAMPTZ` column is read as UTC. In a `DATETIME`, `TIMESTAMP` or `TIME` column, an offset such as `+02:00` is an error.
 - **Whole seconds.** Give `datetime()` RFC 3339 text, which it cuts to the whole second. Get that text from jiff's `Timestamp` with `.to_string()`, from chrono with `.to_rfc3339()`, or from time with `.format(&Rfc3339)`.
 - **Other forms.** For a column that holds ISO 8601 with a `Z`, or a mix of forms, write `datetime(created_at, 'subsec') < datetime(:before, 'subsec')`. It compares to the millisecond, and SQLite can't use an index on `created_at` there.
+- **Checks.** With `check (typeof(run_at) = 'text')` on the column, `:now` needs no cast.
 - **TypeScript.** The same column is `number | string` there, which holds a stored number too. No Rust type holds both.
+
+### UUIDs
+
+SQLite has no UUID type. A column declared `UUID` holds 16 bytes or text, and a check on `typeof()` says which:
+
+```sql
+-- Schema
+create table sessions (
+  id uuid primary key not null check (typeof(id) = 'blob'),
+  user_name text not null
+);
+```
+
+SQLite:
+
+```sql
+select id, user_name
+from sessions
+where id = :id
+```
+
+```ts
+// Params
+{ id: Uint8Array }
+// Returns
+{ id: Uint8Array; user_name: string } | null
+```
+
+Without the check, the column is `number | string` in TypeScript. Then `.run()` throws if it holds bytes.
+
+SQLite 3.53 and later can add the check to a table you already have:
+
+```sql
+alter table sessions add constraint id_is_bytes check (typeof(id) = 'blob');
+```
+
+In Rust, Reylo's `uuid` feature reads the column as a `Uuid`, from its bytes or its text. With the check above, a parameter is one too:
+
+```rust
+#[reylo::sql("select id, user_name from sessions where id = :id")]
+pub mod get_session {}
+
+let id: uuid::Uuid = "019a6b2c-3d4e-7f80-9a1b-2c3d4e5f6071".parse()?;
+let session = get_session::Query { id }.run(&pool).await?;
+```
+
+sqlx stores a `Uuid` as 16 bytes. How other `UUID` columns work:
+
+- **Text.** With `check (typeof(id) = 'text')`, a parameter is a `&str`. Write it as the column does, since `'019A'` and `'019a'` don't match.
+- **No check.** A parameter needs a cast to the stored form: `cast(:id as blob)` or `cast(:id as text)`. The other form matches no rows. SQLite reports no error.
+- **A cast to `uuid`.** SQLite takes `:id::uuid` as text. Leave the cast out beside a column of bytes.
+- **Anything else.** A number, or bytes or text that aren't a UUID, is an error when the row is read.
 
 ### Truth values
 
@@ -597,7 +681,7 @@ Each column can be null unless Reylo can tell it [never is](https://reylo.dev/do
 - **What a write returns.** A column a write sets to a non-null value isn't null in `returning`. A `before` trigger on the write turns this off.
 - **Check constraints.** A column is non-null wherever a check would fail if it were null. With `check (kind <> 'service' or name is not null)`, `name` is non-null under `where kind = 'service'`. The same goes for `check ((kind = 'service') = (name is not null))`, and for `check (kind = 'circle' and radius is not null or kind = 'square' and side is not null)`. Write the kind as a literal, since Reylo doesn't know a parameter's value.
 - **An aggregate's `filter (where …)`** narrows its own arguments the same way `where` narrows the select list.
-- **Testing a view, subquery, or non-recursive `with` query column** narrows it only when every read returns the same value. SQLite may evaluate it again, so a test won't narrow columns calling `random()` or date/time functions. Nor does it narrow columns with a scalar subquery or a function outside Reylo's table.
+- **Testing a view, subquery, or non-recursive `with` query column** narrows it only when every read returns the same value. SQLite may evaluate it again, so a test won't narrow columns calling `random()` or date/time functions. Nor does it narrow columns with a scalar subquery or a function your app registers.
 
 To say a value is never null, write `coalesce(x, …)`. Outside the cases above, `where x is not null` works too.
 
@@ -607,10 +691,12 @@ Reylo infers [how many rows](https://reylo.dev/docs?example=unique-keys#inferenc
 
 - **`integer primary key`** is a key, and so is a unique index. A unique index on an expression isn't.
 - **Partial unique indexes** count when the query includes the index's condition, such as `deleted_at is null`. The condition can test for null, or use `=`, `<>`, or `in` with strings and whole numbers.
+- **An aggregate with no `group by`** returns one row, with or without a `filter`. With a `having` it returns a row or `null`.
 - **An insert with `returning`** returns a row per row it inserts. An `insert … select` inserts a row per row of its `select`. It returns `null` where something can skip the row, such as `on conflict do nothing`.
 - **An `update … from`** writes each row once, whatever it joins. So it returns a row or `null` where the join pins the updated table's key.
 - **A fallback for a missing row** can match a second key. After `left join members m on m.team = t.id and m.id = 10`, the condition `t.id = coalesce(m.team, 1)` can find two teams, so the query returns an array. With a plain `t.id = m.team` it returns a row or `null`.
 - **A key matches exactly or not at all.** It doesn't count when a `TEXT` key is compared with a number, since `'1'` and `'01'` both match. Nor does it under another collation.
+- **Function calls.** A key compared with a function of fixed values finds one row, as in `where id = unhex(:value)`. One that can change between calls doesn't, like `random()` or a date function, since SQLite reads the clock again for each row. So `select distinct` over a subquery's `strftime('%f', 'now')` column returns an array. So does joining on the latest row before `datetime('now')`, or on a `coalesce` fallback for a left join whose `on` reads the clock. Add `limit 1` to the outer query to get a row or `null`. A lookup by key stays a row or `null`, as with `where token = :token and expires_at > datetime('now')`.
 - **An unnamed expression** among several columns is a type error where its text isn't an identifier, as with `count(*)`: SQLite names the column by that text, and leaves the name unspecified from one release to the next. Name it with `as`.
 
 ## Parameters
@@ -1101,7 +1187,7 @@ What Reylo can't type on SQLite, and what to do instead:
 | Declared types outside a `STRICT` table, which SQLite doesn't enforce, so Reylo's types there are optimistic. A value of another kind makes `.run()` throw where a query returns it as it is, but it's returned as it is inside JSON a query builds, and a function of it, such as `ceil()` or `substr()`, can return `NULL` where Reylo types a value | Make tables `strict` where you can |
 | A `rows(…)` or `row(…)` member whose name holds a backslash or a double quote: it's an error, since SQLite before 3.47, as in libSQL, reads a double quote's member from another key, and MySQL can misread either character | Rename the member, and for an insert its column |
 | A `rows(…)` or `row(…)` member whose name starts with `reylo.` (in any case), reserved for Reylo's own columns and tables: it's an error | Rename the member, and for an insert its column |
-| Rows a `check` never tested: ones written under `pragma ignore_check_constraints`, and on libSQL ones already there when `alter table … alter column` adds the check. A column the check makes non-null can still be `NULL` in one, and a column it limits to a list can hold another string | Look for them with `pragma integrity_check` |
+| Rows a `check` never tested: ones written under `pragma ignore_check_constraints`, and on libSQL ones already there when `alter table … alter column` adds the check. A column the check makes non-null can still be `NULL` in one, a column it limits to a list can hold another string, and a column it limits to one `typeof()` can hold another kind of value | Look for them with `pragma integrity_check` |
 | Functions your app registers, or an extension's, which Reylo's SQLite doesn't have: the type check fails with "no such function" | Call the function in TypeScript on what `.run()` returns |
 | A function your app registers under a built-in's name, such as `lower`, which your connection then calls: Reylo types it as SQLite's built-in | Register it under a name of its own |
 | Attached databases and `TEMP` tables, since the type check reads one database file | None: a query on one is an error in the type check |
