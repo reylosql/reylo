@@ -3769,11 +3769,19 @@ pub(crate) fn table_names(from: &[TableWithJoins]) -> Option<Vec<String>> {
     Some(tables)
 }
 
-/// `CHECK_CLAUSE` as the CHECK was written, or `GENERATION_EXPRESSION` as the generated column's
-/// expression was, which `information_schema` prints alike. It hands their text back double
-/// encoded, each byte of its UTF-8 as the character of that number, and with one more level of
-/// backslash escapes than the server's own reprint. `None` where that does not read back.
-pub(crate) fn check_clause(text: &str) -> Option<String> {
+/// The expression of a CHECK or a generated column, from the text `information_schema` prints of it: the
+/// one way to read either ([`catalog_text`]).
+pub(crate) fn catalog_expr(text: &str) -> Option<Expr> {
+    parse_expr(&catalog_text(text)?)
+}
+
+/// An expression as the server's own reprint writes it, from the text `information_schema` prints of
+/// it: a CHECK's (`CHECK_CLAUSE`), a generated column's (`GENERATION_EXPRESSION`), an index part's
+/// (`EXPRESSION`) or a default's (`COLUMN_DEFAULT` where `EXTRA` says `DEFAULT_GENERATED`; a plain
+/// value is printed as it is). It hands their text back double encoded, each byte of its UTF-8 as the
+/// character of that number, and with one more level of backslash escapes. `None` where that does not
+/// read back.
+pub fn catalog_text(text: &str) -> Option<String> {
     let text = if text.chars().all(|c| (c as u32) <= 0xFF) { String::from_utf8(text.chars().map(|c| c as u8).collect()).ok()? } else { text.to_string() };
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
@@ -3843,7 +3851,7 @@ fn repeats_key(text: &str) -> bool {
 /// `(column, schema)`: the call alone, a conjunct of an AND (each one holds), or beside `column
 /// is null` under an OR, which only lets NULL through as well. The function is NULL for a NULL
 /// document and true or false for any other, so a row the CHECK lets in holds a value the schema
-/// admits. `clause` is `CHECK_CLAUSE` ([`check_clause`]).
+/// admits. `clause` is `CHECK_CLAUSE` ([`catalog_expr`]).
 fn check_documents(clause: &str) -> Vec<(String, String)> {
     fn column(e: &Expr) -> Option<String> {
         match e {
@@ -3904,8 +3912,7 @@ fn check_documents(clause: &str) -> Vec<(String, String)> {
             }
         }
     }
-    let Some(text) = check_clause(clause) else { return Vec::new() };
-    let Some(expr) = parse_expr(&text) else { return Vec::new() };
+    let Some(expr) = catalog_expr(clause) else { return Vec::new() };
     let mut out = Vec::new();
     conjuncts(&expr, None, &mut out);
     out
@@ -4499,7 +4506,7 @@ mod tests {
         let schema: Value = serde_json::from_str(&found[0].1).unwrap();
         assert_eq!(schema, json!({"enum": ["it's", "a\\b", "\u{e9}", "\u{e9}", "\"q\"", "\u{1f600}", "\u{20ac}", "t\tx", "%_"]}));
         // A backslash before any other letter is that letter, as MySQL reads it.
-        assert_eq!(check_clause(r"json_schema_valid(_utf8mb4\'\\f\',`doc`)").as_deref(), Some(r"json_schema_valid(_utf8mb4'\f',`doc`)"));
+        assert_eq!(catalog_text(r"json_schema_valid(_utf8mb4\'\\f\',`doc`)").as_deref(), Some(r"json_schema_valid(_utf8mb4'\f',`doc`)"));
     }
 
     #[test]

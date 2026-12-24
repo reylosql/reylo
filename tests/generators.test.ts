@@ -699,6 +699,14 @@ test("MySQL: reylo generate exposes auto_increment, enums, FKs, checks and queri
       constraint posts_user_fk foreign key (user_id) references users(id) on delete cascade
     );
     create view active_users as select id, email from users where active = 1;
+    create table labels (
+      id int primary key,
+      name varchar(40) default (concat('it''s ', 'café')),
+      plain varchar(40) default 'it''s',
+      shout varchar(80) generated always as (concat(name, '''é')) stored,
+      constraint labels_name_chk check (name <> 'it''s \\\\ café'),
+      index labels_lower ((lower(concat(name, '''é'))))
+    );
     `,
   );
   try {
@@ -722,6 +730,14 @@ test("MySQL: reylo generate exposes auto_increment, enums, FKs, checks and queri
     assert.equal(posts.foreign_keys?.[0]?.on_delete, "cascade");
     const scoreChk = posts.checks?.find((c) => c.name === "posts_score_chk");
     assert.equal(scoreChk?.not_valid, true);
+    // Each expression as SQL, though information_schema prints it escaped and double encoded.
+    const labels = payload.schema.tables.find((t) => t.name === "labels")!;
+    const label = (name: string) => labels.columns.find((c) => c.name === name)!;
+    assert.equal(labels.checks?.[0]?.expression, "(`name` <> _utf8mb4'it\\'s \\\\ café')");
+    assert.equal(label("name").default_sql, "concat(_utf8mb4'it\\'s ',_utf8mb4'café')");
+    assert.equal(label("plain").default_sql, "it's");
+    assert.equal(label("shout").generated_expression, "concat(`name`,_utf8mb4'\\'é')");
+    assert.equal(labels.indexes?.find((i) => i.name === "labels_lower")?.columns[0]?.expression, "lower(concat(`name`,_utf8mb4'\\'é'))");
     const activeView = payload.schema.tables.find((t) => t.name === "active_users")!;
     assert.equal(activeView.kind, "view");
     assert.equal(activeView.comment, undefined);

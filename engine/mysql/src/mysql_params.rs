@@ -579,8 +579,7 @@ fn refused_by(table: &Table) -> HashSet<String> {
     let mut refused: HashSet<String> = table.checks.iter().flat_map(|clause| refuses_null(clause)).collect();
     // Each generated column's strict columns.
     let strict = |column: &Column| -> Vec<String> {
-        let read = crate::mysql::check_clause(&column.generated).and_then(|text| crate::mysql::parse_expr(&text));
-        read.map(|e| crate::mysql_nulls::nulls_with(&e).into_iter().filter_map(|parts| parts.last().cloned()).collect()).unwrap_or_default()
+        crate::mysql::catalog_expr(&column.generated).map(|e| crate::mysql_nulls::nulls_with(&e).into_iter().filter_map(|parts| parts.last().cloned()).collect()).unwrap_or_default()
     };
     let generated: HashMap<&str, Vec<String>> = table.columns.iter().filter(|column| column.is_generated()).map(|column| (column.name.as_str(), strict(column))).collect();
     let refusing = table.columns.iter().filter(|column| !column.nullable || refused.contains(&column.name));
@@ -616,7 +615,7 @@ fn refuses_null(clause: &str) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    if let Some(e) = crate::mysql::parse_expr(clause) {
+    if let Some(e) = crate::mysql::catalog_expr(clause) {
         conjuncts(&e, &mut out);
     }
     out
@@ -1281,9 +1280,9 @@ mod tests {
         let measures = generated.iter().fold(measures, |table, (column, how, expression)| table.column(column, json!({ "extra": format!("{how} GENERATED"), "generated": expression })));
         let tables = [
             refusing(table("accounts", &[("id", "int"), ("email", text), ("nick", text), ("note", text)]), &["id"])
-                .check("((`email` <> _utf8mb4'') and (`email` is not null))")
+                .check(r"((`email` <> _utf8mb4\'\') and (`email` is not null))")
                 .check("(`nick` is not null)")
-                .check("(`note` <> _utf8mb4'')"),
+                .check(r"(`note` <> _utf8mb4\'\')"),
             refusing(table("posts", &[("id", "int"), ("user_id", "int"), ("title", text), ("tag", text)]), &["id", "user_id", "title"]),
             refusing(table("users", &[("id", "int"), ("name", text), ("secret", text), ("email", text), ("bio", text)]), &["id", "name", "secret"]).column("secret", json!({ "extra": "INVISIBLE" })),
             refusing(measures, &["id", "g", "h", "j", "k", "at"]).column("at", json!({ "extra": "DEFAULT_GENERATED", "generated": "now()" })),
@@ -1576,6 +1575,33 @@ mod tests {
         // `g`, `j` and `k` (through `g2`) are NULL wherever `nu`, `ns` and `nw` are; `h` never is.
         assert_eq!(may_be_null("insert into measures (id, nu, nv, ns, nw) values (:id, :u, :v, :s, :w)"), ["v"]);
         assert_eq!(may_be_null("update measures set nu = :u, nv = :v, nw = :w where id = :id"), ["v"]);
+    }
+
+    /// Each CHECK as MySQL 8.0.46, 8.4.11 and 9.7.2 print it alike in `information_schema`: a string's
+    /// quotes behind a backslash, one it holds behind two more, and the UTF-8 of any text as characters.
+    #[test]
+    fn a_check_refuses_null_whatever_text_it_reads_beside_the_column() {
+        for clause in [
+            r"(`v` is not null)",
+            r"((`v` <> _utf8mb4\'\') and (`v` is not null))",
+            r"((`v` <> _latin1\'x\') and (`v` is not null))",
+            r"((`v` <> _utf8mb4\'it\\\'s\') and (`v` is not null))",
+            r#"((`v` <> _utf8mb4\'say "hi"\') and (`v` is not null))"#,
+            r"((`v` <> _utf8mb4\'a\\\\b\') and (`v` is not null))",
+            r"((`v` <> _utf8mb4\'end\\\\\') and (`v` is not null))",
+            r"((`v` in (_utf8mb4\'a\',_utf8mb4\'it\\\'s\')) and (`v` is not null))",
+            r"((not((`v` like _utf8mb4\'%\\\\_%\'))) and (`v` is not null))",
+            "((`v` <> _utf8mb4\\'caf\u{c3}\u{a9}\\') and (`v` is not null))",
+            "((`v` <> _utf8mb4\\'\u{f0}\u{9f}\u{98}\u{80}\\') and (`v` is not null))",
+        ] {
+            assert_eq!(super::refuses_null(clause), ["v"], "{clause}");
+        }
+        // One that passes for a null, by its OR or with no test of it, refuses none.
+        for clause in [r"((`v` <> _utf8mb4\'\') or (`v` is not null))", r"(`v` <> _utf8mb4\'is not null\')"] {
+            assert!(super::refuses_null(clause).is_empty(), "{clause}");
+        }
+        assert_eq!(super::refuses_null("(`pr\u{c3}\u{a9}nom` is not null)"), ["prénom"]);
+        assert_eq!(may_be_null("insert into accounts (id, email, nick, note) values (:id, :email, :nick, :note)"), ["note"]);
     }
 
     #[test]

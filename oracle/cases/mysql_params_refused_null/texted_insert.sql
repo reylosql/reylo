@@ -1,0 +1,1 @@
+insert into texted (id, blank, prefixed, quoted, slashed, listed, accented, `prénom`, any_v, kept, src) values (:id, :blank, :prefixed, :quoted, :slashed, :listed, :accented, :prenom, :any_v, :kept, :src)
