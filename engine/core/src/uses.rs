@@ -258,7 +258,7 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         // which can change what the statement does and returns. So it is that type, limited to
         // the narrowest's values. SQLite binds each value as it is, so a type of several kinds of
         // value, where one use takes a single kind, gives way to the narrowest's.
-        let wider = matches!(param.ty.kind, Kind::Union(_)) && !typed.iter().all(|(_, p)| fits(&param.ty, &p.ty));
+        let wider = dialect == Dialect::Sqlite && matches!(param.ty.kind, Kind::Union(_)) && !typed.iter().all(|(_, p)| fits(&param.ty, &p.ty));
         let bound = if wider && !alike { Type { label: None, ..narrowest.ty.clone() } } else { param.ty.clone() };
         let ty = if alike { Some(bound.clone()) } else { bound_as(&narrowest.ty, &bound, dialect) };
         let Some(ty) = ty else {
