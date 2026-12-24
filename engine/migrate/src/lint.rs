@@ -1,11 +1,12 @@
 //! The rules a schema change is held to: a table with no primary key, a counter narrower than bigint,
-//! a foreign key no index serves, and on Postgres a `timestamp` with no time zone and a `json`
-//! column, and an index that repeats another. Each is read from the database's own catalog, so the
-//! rule says what the database holds, never what a statement's text looks like. A change is held to
-//! what it adds: the findings after it that weren't there before ([`added`]), so a schema that broke
-//! a rule before a project began never blocks one. Structural findings are refused, type preferences
-//! are warnings. `--allow` accepts the current change, `migrate.allow` silences rules project-wide.
-//! A file's `-- allow: <rule>` lines name only the rules the change needed to allow.
+//! a foreign key no index serves, on SQLite one whose table isn't there, on Postgres a `timestamp`
+//! with no time zone and a `json` column, and an index that repeats another. Each is read from the
+//! database's own catalog, so the rule says what the database holds, never what a statement's text
+//! looks like. A change is held to what it adds: the findings after it that weren't there before
+//! ([`added`]), so a schema that broke a rule before a project began never blocks one. Structural
+//! findings are refused, type preferences are warnings. `--allow` accepts the current change,
+//! `migrate.allow` silences rules project-wide. A file's `-- allow: <rule>` lines name only the
+//! rules the change needed to allow.
 
 use crate::catalog;
 use crate::db::Db;
@@ -52,13 +53,14 @@ pub(crate) enum Rule {
     MissingPrimaryKey,
     IntKey,
     UnindexedForeignKey,
+    MissingReferencedTable,
     TimestampWithoutTimeZone,
     JsonNotJsonb,
     DuplicateIndex,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 6] = [Rule::MissingPrimaryKey, Rule::IntKey, Rule::UnindexedForeignKey, Rule::TimestampWithoutTimeZone, Rule::JsonNotJsonb, Rule::DuplicateIndex];
+    pub const ALL: [Rule; 7] = [Rule::MissingPrimaryKey, Rule::IntKey, Rule::UnindexedForeignKey, Rule::MissingReferencedTable, Rule::TimestampWithoutTimeZone, Rule::JsonNotJsonb, Rule::DuplicateIndex];
 
     /// Its name, as `migrate.allow` and a file's `-- allow:` line write it.
     pub fn name(self) -> &'static str {
@@ -66,6 +68,7 @@ impl Rule {
             Rule::MissingPrimaryKey => "missing-primary-key",
             Rule::IntKey => "int-key",
             Rule::UnindexedForeignKey => "unindexed-foreign-key",
+            Rule::MissingReferencedTable => "missing-referenced-table",
             Rule::TimestampWithoutTimeZone => "timestamp-without-time-zone",
             Rule::JsonNotJsonb => "json-not-jsonb",
             Rule::DuplicateIndex => "duplicate-index",
@@ -78,7 +81,7 @@ impl Rule {
 
     pub(crate) fn blocks(self) -> bool {
         match self {
-            Rule::MissingPrimaryKey | Rule::IntKey | Rule::UnindexedForeignKey | Rule::DuplicateIndex => true,
+            Rule::MissingPrimaryKey | Rule::IntKey | Rule::UnindexedForeignKey | Rule::MissingReferencedTable | Rule::DuplicateIndex => true,
             Rule::TimestampWithoutTimeZone | Rule::JsonNotJsonb => false,
         }
     }
@@ -89,6 +92,7 @@ impl Rule {
             Rule::MissingPrimaryKey => "a table with no primary key",
             Rule::IntKey => "an auto-numbered key narrower than bigint",
             Rule::UnindexedForeignKey => "a foreign key with no matching index",
+            Rule::MissingReferencedTable => "a foreign key to a missing table",
             Rule::TimestampWithoutTimeZone => "a timestamp without a time zone",
             Rule::JsonNotJsonb => "a json column",
             Rule::DuplicateIndex => "a redundant index",
@@ -100,6 +104,7 @@ impl Rule {
             Rule::MissingPrimaryKey => "tables with no primary key",
             Rule::IntKey => "auto-numbered keys narrower than bigint",
             Rule::UnindexedForeignKey => "foreign keys with no matching index",
+            Rule::MissingReferencedTable => "foreign keys to missing tables",
             Rule::TimestampWithoutTimeZone => "timestamps without a time zone",
             Rule::JsonNotJsonb => "json columns",
             Rule::DuplicateIndex => "redundant indexes",
@@ -112,6 +117,7 @@ impl Rule {
             Rule::MissingPrimaryKey => "A table with no primary key lacks a default row identity for logical replication and tools that require one.",
             Rule::IntKey => "Auto-numbered columns narrower than bigint can exhaust their range, and widening one later can rewrite the table while blocking writes.",
             Rule::UnindexedForeignKey => "Without a matching index, deleting or updating a referenced row can scan the referencing table.",
+            Rule::MissingReferencedTable => "With foreign keys on, inserts into the referencing table fail with \"no such table\", and dropping a table can delete the rows that still reference it.",
             Rule::TimestampWithoutTimeZone => "Postgres stores timestamp without a time zone, which fits local wall time but does not record an instant.",
             Rule::JsonNotJsonb => "Postgres json preserves exact input text, while jsonb parses once and supports indexing and operators.",
             Rule::DuplicateIndex => "A redundant non-unique index adds write overhead without helping queries another index already covers.",
@@ -124,6 +130,7 @@ impl Rule {
             Rule::MissingPrimaryKey => "Add a primary key",
             Rule::IntKey => "Use bigint",
             Rule::UnindexedForeignKey => "Add a matching index on the key columns",
+            Rule::MissingReferencedTable => "Fix or remove the reference",
             Rule::TimestampWithoutTimeZone => "Use timestamptz",
             Rule::JsonNotJsonb => "Use jsonb",
             Rule::DuplicateIndex => "Drop the redundant index",
@@ -184,6 +191,8 @@ pub(crate) struct Observation {
     shown: String,
     // How SQLite got the target columns, not part of their identity.
     implicit_pk: bool,
+    // Whether the referenced table isn't there, so no index can match: a later file may make it.
+    unmade: bool,
 }
 
 pub(crate) type Findings = BTreeMap<(Rule, Subject), Observation>;
@@ -191,12 +200,12 @@ pub(crate) type Findings = BTreeMap<(Rule, Subject), Observation>;
 /// Follow only findings that survive each step. None means it was already there before
 /// the first file, not that every object ever made under that name is exempt.
 pub(crate) struct Change {
-    current: BTreeMap<(Rule, Subject), (Option<usize>, String)>,
+    current: BTreeMap<(Rule, Subject), (Option<usize>, Observation)>,
 }
 
 impl Change {
     pub(crate) fn new(before: Findings) -> Self {
-        Self { current: before.into_iter().map(|(key, row)| (key, (None, row.shown))).collect() }
+        Self { current: before.into_iter().map(|(key, row)| (key, (None, row))).collect() }
     }
 
     /// A database-confirmed rename (or a drop, for None) where the catalog has no object ids.
@@ -234,12 +243,12 @@ impl Change {
                 forward.1.referenced.clear();
                 self.current.get(&forward)
             });
-            (key, (previous.map_or(Some(file), |(origin, _)| *origin), row.shown))
+            (key, (previous.map_or(Some(file), |(origin, _)| *origin), row))
         }).collect();
     }
 
     pub(crate) fn added(self) -> impl Iterator<Item = (usize, Found)> {
-        self.current.into_iter().filter_map(|((rule, _), (file, shown))| Some((file?, Found { rule, shown })))
+        self.current.into_iter().filter(|(_, (_, row))| !row.unmade).filter_map(|((rule, _), (file, row))| Some((file?, Found { rule, shown: row.shown })))
     }
 }
 
@@ -343,6 +352,7 @@ pub(crate) async fn read(db: &mut Db, replay: bool) -> Result<Findings, Error> {
             } else {
                 let row = out.entry((rule, key)).or_default();
                 row.implicit_pk |= r.flag("implicit_pk");
+                row.unmade |= r.flag("unmade");
                 &mut row.shown
             };
             if entry.is_empty() || shown < *entry {
@@ -621,23 +631,24 @@ fn sqlite(turso: bool) -> Vec<(Rule, String)> {
            (select count(*) from pragma_index_xinfo(l.name) x where x.key = 1 and x.name is null) as exprs
          from ({tables}) t, pragma_index_list(t.name) l"
     );
+    // Explicit targets are known even before the parent exists. Keep
+    // the actual lookup separate: it needs the resolved columns.
+    let keys = format!(
+        "with fk as (select t.name as tbl, f.id, f.\"from\" as col, f.\"table\" as parent, f.\"to\" as declared, p.name as target
+           from ({tables}) t cross join pragma_foreign_key_list(t.name{main}) f
+           left join pragma_table_xinfo(f.\"table\"{main}) p on case when f.\"to\" is null then p.pk = f.seq + 1 else p.name = f.\"to\" collate nocase end
+           order by t.name, f.id, f.seq)
+         select tbl, json_group_array(col) as cols_json, parent as parent_name, count(declared) = 0 as implicit_pk,
+           lower(parent) not in (select lower(name) from pragma_table_list where schema = 'main') as unmade,
+           case when count(declared) > 0 then json_group_array(declared) when count(target) = count(*) then json_group_array(target) end as ref_json,
+           json_group_array(json_array(col, target)) as pairs,
+           tbl || ' (' || group_concat(col, ', ') || ') → ' || parent as shown from fk group by tbl, id, parent"
+    );
     vec![
         (Rule::MissingPrimaryKey, format!("select name as tbl, name as shown from ({tables}) t where not exists (select 1 from pragma_table_info(t.name) where pk > 0)")),
-        (
-            Rule::UnindexedForeignKey,
-            // Explicit targets are known even before the parent exists. Keep
-            // the actual lookup separate: it needs the resolved columns.
-            format!(
-                "with fk as (select t.name as tbl, f.id, f.\"from\" as col, f.\"table\" as parent, f.\"to\" as declared, p.name as target
-                   from ({tables}) t cross join pragma_foreign_key_list(t.name{main}) f
-                   left join pragma_table_xinfo(f.\"table\"{main}) p on case when f.\"to\" is null then p.pk = f.seq + 1 else p.name = f.\"to\" collate nocase end
-                   order by t.name, f.id, f.seq)
-                 select tbl, json_group_array(col) as cols_json, parent as parent_name, count(declared) = 0 as implicit_pk,
-                   case when count(declared) > 0 then json_group_array(declared) when count(target) = count(*) then json_group_array(target) end as ref_json,
-                   json_group_array(json_array(col, target)) as pairs,
-                   tbl || ' (' || group_concat(col, ', ') || ') → ' || parent as shown from fk group by tbl, id, parent"
-            ),
-        ),
+        // A table that `migrate.exclude` names, or another tool's, is never the project's to have.
+        (Rule::MissingReferencedTable, format!("select tbl, cols_json, name as parent_name, shown from (select tbl, cols_json, parent_name as name, shown from ({keys}) where unmade) where {}", catalog::sqlite_project("name"))),
+        (Rule::UnindexedForeignKey, keys),
         (
             Rule::DuplicateIndex,
             // Joined to itself, a WITH that isn't materialized reads every index again for each one.
