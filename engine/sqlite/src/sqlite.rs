@@ -4127,13 +4127,7 @@ impl Analyzer<'_> {
         if sel.having.is_some() {
             return Err("HAVING can remove the row".into());
         }
-        // With no GROUP BY, SQLite marks a SELECT an aggregate (`SF_Aggregate`) when its result
-        // set holds a call that belongs to it, which makes it one row whatever its FROM matches:
-        // a call with a FILTER too, and one written in a subquery that reads only this query's
-        // columns (`count(a.id)` in a subquery over `b`, in its ORDER BY or HAVING as well). A call
-        // that reads only a query around this one is that query's, and leaves this one a row per
-        // row of its FROM.
-        if sel.aggregate {
+        if self.one_group(sel) {
             return Ok(());
         }
         if sel.from.is_empty() && sel.where_.is_none() {
@@ -4144,6 +4138,17 @@ impl Analyzer<'_> {
             return Ok(());
         }
         Err("a FROM returns a row per row it matches, and only an aggregate with no GROUP BY collapses them to one".into())
+    }
+
+    /// Whether a SELECT with no GROUP BY is one row whatever its FROM matches. SQLite marks it an
+    /// aggregate (`SF_Aggregate`) when its result set holds a call that belongs to it: a call with a
+    /// FILTER too, and one written in a subquery that reads only this query's columns (`count(a.id)`
+    /// in a subquery over `b`, in its ORDER BY or HAVING as well). A call that reads only a query
+    /// around this one is that query's, and leaves this one a row per row of its FROM. Turso's own
+    /// engine gives some calls written in a subquery to another query, so there the call must stand
+    /// outside one.
+    fn one_group(&self, sel: &Sel) -> bool {
+        sel.aggregate && (!self.app_runs().turso || sel.columns.iter().any(|c| holds_aggregate(&c.expr)))
     }
 
     /// Whether the FROM returns a row whatever the tables hold: every item is a subquery or a WITH
@@ -4227,9 +4232,9 @@ impl Analyzer<'_> {
             }
             return Err("GROUP BY returns one row per group; the engine proves one group only when every GROUP BY expression is pinned to one value: a column of a relation whose unique key the WHERE pins, or a column the WHERE equates to a value".into());
         }
-        // An aggregate with no GROUP BY is one row ([`Self::one_before_limit`]), which a HAVING
-        // keeps or removes: SQLite refuses a HAVING on any other query.
-        if sel.aggregate {
+        // A HAVING keeps the row of an aggregate with no GROUP BY or removes it, and SQLite refuses
+        // one on any other query.
+        if self.one_group(sel) {
             return Ok(());
         }
         // With no FROM there is one row for the WHERE to keep or remove: SQLite has no
@@ -6693,11 +6698,31 @@ mod tests {
 
     /// The functions Turso's own engine lists, as many as these tests read, beside the engine's own.
     fn turso_host(libsql_too: bool) -> Extras {
-        let mut names = vec!["lower", "uuid4", "uuid4_str", "uuid7", "fts_match"];
+        let mut names = vec!["lower", "count", "max", "min", "uuid4", "uuid4_str", "uuid7", "fts_match"];
         if libsql_too {
             names.push("libsql_vector_idx");
         }
         Extras { total: vec![], host: Some(names.into_iter().map(|name| HostFunction { name: name.into(), arity: -1, kind: 's', builtin: true }).collect()) }
+    }
+
+    #[test]
+    fn turso_s_own_engine_bounds_an_aggregate_written_outside_a_subquery() {
+        // Measured on `@tursodatabase/database` 0.8.3, which returns a row per user where the call is
+        // in a subquery's ORDER BY, or in one inside another.
+        for (sql, sqlite, turso) in [
+            ("select count(*) as n from users", "one", "one"),
+            ("select max(id) as n from users having count(*) > 0", "at_most_one", "at_most_one"),
+            ("select (select count(u.id) from users b) as n, count(*) as c from users u", "one", "one"),
+            ("select (select max(b.id) from users b order by count(u.id)) as n from users u", "one", "many"),
+            ("select (select (select min(u.id) from users c group by c.id) from users b) as n from users u", "one", "many"),
+            ("select (select max(b.id) from users b order by count(u.id)) as n from users u having count(*) > 0", "at_most_one", "many"),
+        ] {
+            for (extras, cardinality) in [(Extras::default(), sqlite), (turso_host(false), turso)] {
+                let a = analyze_ddl(sql, &turso_schema(), &extras).analysis;
+                assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+                assert_eq!(a.cardinality, cardinality, "{sql}");
+            }
+        }
     }
 
     #[test]

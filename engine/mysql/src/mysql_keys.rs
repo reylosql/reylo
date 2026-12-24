@@ -23,7 +23,7 @@
 //! two strings of different collations compare under one the server picks, and an exact number
 //! compared with a FLOAT or DOUBLE compares as a double.
 
-use crate::mysql::{builtin, casts_to_text, compares_as_is, const_limit, deterministic, is_dual, is_variable, names_column, one_before_limit, output_position, reads_column, select_of, value_class, Class, Keys};
+use crate::mysql::{builtin, casts_to_text, compares_as_is, const_limit, deterministic, is_dual, is_variable, lists_aggregate, names_column, one_before_limit, output_position, reads_column, select_of, value_class, Class, Keys};
 use crate::mysql_names::Reads;
 use syntax::mysql::ast::{self, Distinct, Expr, GroupByExpr, JoinConstraint, JoinOperator, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins};
 use std::cell::RefCell;
@@ -1545,7 +1545,9 @@ fn at_most_one_anew(q: &Query, outer: &[Cte], enclosed: bool, folds: bool, keys:
         return Err("GROUP BY returns one row per group; the engine proves one group only when every GROUP BY expression is pinned to one value: a column of a table whose unique key the WHERE pins, or a column the WHERE equates to a value".into());
     }
     if s.having.is_some() {
-        return Err("HAVING leaves a row per group".into());
+        // It keeps the one row of an aggregate with no GROUP BY or removes it. With no aggregate in
+        // the list, MySQL reads it as a WHERE.
+        return if lists_aggregate(s) { Ok(()) } else { Err("HAVING leaves a row per row it keeps".into()) };
     }
     let determined = from.determined(vec![false; n], &all, false);
     if determined.iter().all(|d| *d) {
