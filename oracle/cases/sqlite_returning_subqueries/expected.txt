@@ -1,0 +1,4 @@
+delete_document.sql: many () -> { name: TEXT(string(UTF-8, ill-formed) | bytes)?, summary: json { name: string, note: string? }? }
+insert_document.sql: one () -> { id: INTEGER, summary: json { name: string, orders: int64, note: string? }? }
+insert_select_document.sql: many () -> { id: INTEGER, summary: json { name: string, city: string? }? }
+update_document.sql: many () -> { n: int64, name: TEXT(string(UTF-8, ill-formed) | bytes)?, email: TEXT(string(UTF-8, ill-formed) | bytes)?, summary: json { name: string, note: string? }? }

@@ -23,7 +23,7 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// The version of the tree's format, which the walker writes as the tree's first member
 /// (`REYLO_TREE_VERSION` in `csrc/reylo_sqlite.c`): a tree of another is refused, by both numbers,
 /// before anything in it is read. A change to what either side reads or writes moves both.
-pub const TREE_VERSION: u32 = 13; // key: whose primary key a column holds
+pub const TREE_VERSION: u32 = 14; // cursor: -1 where RETURNING reads a register
 
 #[derive(Debug, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
@@ -612,7 +612,7 @@ pub struct Node {
     #[serde(default)]
     pub merged_from: Vec<Node>,
     /// The column of the row the statement wrote, as its RETURNING reads it: from the registers
-    /// that hold the row, with no cursor (`cursor` is a register's number).
+    /// that hold the row, with no cursor (`cursor` is -1, which no FROM item has).
     #[serde(default)]
     pub register: bool,
     /// The column's collation, which a comparison with it uses where the column decides.

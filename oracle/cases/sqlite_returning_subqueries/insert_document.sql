@@ -1,0 +1,1 @@
+insert into orders (customer_id, status, total) values (1, 'open', 5.0) returning id, (select json_object('name', t.name, 'orders', t.orders, 'note', orders.note) from customer_totals t where t.id = customer_id) as summary

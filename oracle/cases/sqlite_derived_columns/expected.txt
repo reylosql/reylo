@@ -1,0 +1,17 @@
+chain.sql: many () -> { id: INTEGER, a: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, b: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, c: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
+chain_compound.sql: many () -> { id: INTEGER, a: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, b: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, c: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
+chain_in_recursion.sql: many () -> { k: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), v: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
+chain_json.sql: many () -> { doc: json { a: any, b: any, c: any } }
+chain_lone.sql: one () -> { n: int64, top: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, doc: json (int64 | number)[] }
+chain_recursive.sql: one () -> { top: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, k: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
+chain_view.sql: one () -> { doc: json (int64 | number)[], n: int64 }
+correlated_grouped.sql: many () -> { n: int64, name: TEXT(string(UTF-8, ill-formed) | bytes) }
+correlated_lone.sql: one () -> { n: int64, name: TEXT(string(UTF-8, ill-formed) | bytes)? }
+correlated_twice.sql: one () -> { inside: string(UTF-8, ill-formed)?, outside: TEXT(string(UTF-8, ill-formed) | bytes)? }
+derived_joined_twice.sql: many () -> { left_v: INTEGER, right_v: INTEGER? }
+derived_params.sql: many (p: int64) -> { left_v: int64, right_v: int64 }
+lone_and_aggregated.sql: one () -> { m: int64?, lone: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, doc: json int64[] }
+recursion_document.sql: many () -> { doc: json [any, any] | { a: 1 } }
+recursion_read_twice.sql: many () -> { k: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), x0: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, x1: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, x2: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
+recursion_through_subquery.sql: many () -> { k: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), x0: int64?, x1: int64? }
+returning_derived.sql: at_most_one () -> { memo: TEXT(UTF-8, ill-formed), again: TEXT(string(UTF-8, ill-formed) | bytes)? }
