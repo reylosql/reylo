@@ -400,7 +400,7 @@ async fn plan(conn: &mut Conn, analysis: &Analysis, fold: bool) -> Result<crate:
     for some in read.tables(&aliases).chunks(TABLES_AT_ONCE) {
         let named = vec!["(table_schema = convert(unhex(?) using utf8mb4) and table_name = convert(unhex(?) using utf8mb4))"; some.len()].join(" or ");
         let first: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = conn
-            .exec(format!("select table_schema, table_name, index_name, column_name from information_schema.statistics where ({named}) and seq_in_index = 1 and column_name is not null and index_type not in ('FULLTEXT', 'SPATIAL') and is_visible = 'YES'"), some.iter().flat_map(|(db, table)| [hex(db), hex(table)]).collect::<Vec<_>>())
+            .exec(format!("select table_schema, table_name, index_name, column_name from information_schema.statistics where ({named}) and seq_in_index = 1 and column_name is not null and index_type not in ('FULLTEXT', 'SPATIAL') and is_visible = _utf8mb4'YES'"), some.iter().flat_map(|(db, table)| [hex(db), hex(table)]).collect::<Vec<_>>())
             .await
             .map_err(failed)?;
         for (db, table, index, column) in first {
@@ -1100,7 +1100,8 @@ mod tests {
     /// A `sql_select_limit` of a lent session's cuts no list the engine reads of the catalog, which
     /// would take a key's first column for the key and promise one row, or the first CHECK for them
     /// all: each statement is analyzed as over a session without one, whose limit is its own after.
-    /// Nor does `set names binary`, under which a session reads a string it writes as bytes.
+    /// Nor does `set names binary`, under which a session reads a string it writes as bytes, or a
+    /// collation of `utf8mb3`'s other than its default, which a server may give every session.
     #[test]
     fn a_sessions_own_settings_cut_no_answer_of_the_catalogs() {
         live(|base| async move {
@@ -1118,7 +1119,7 @@ mod tests {
             }
             let url = format!("{}/{db}?prefer_socket=false", base.trim_end_matches('/'));
             let mut analyzed = Vec::new();
-            for (setting, limit) in [(None, None), (Some("sql_select_limit = 1"), Some(1)), (Some("sql_select_limit = 0"), Some(0)), (Some("names binary"), None)] {
+            for (setting, limit) in [(None, None), (Some("sql_select_limit = 1"), Some(1)), (Some("sql_select_limit = 0"), Some(0)), (Some("collation_connection = utf8mb3_unicode_ci"), None), (Some("names binary"), None)] {
                 let mut conn = Conn::from_url(&url).await.expect("the test server");
                 if let Some(setting) = setting {
                     conn.query_drop(format!("set {setting}")).await.unwrap();
@@ -1146,12 +1147,18 @@ mod tests {
                 conn.disconnect().await.unwrap();
             }
             // Under `set names binary` the server types text parameters as bytes, so their rows alone are alike.
-            let (whole, others) = analyzed.split_at(analyzed.len() / 4);
+            let (whole, others) = analyzed.split_at(analyzed.len() / 5);
             for ((setting, sql, analysis), (_, _, whole)) in others.iter().zip(whole.iter().cycle()) {
                 if *setting != Some("names binary") {
                     assert_eq!(analysis, whole, "{setting:?}: {sql}");
                 }
             }
+            // A structured parameter's columns are read by a query of its own.
+            let mut conn = Conn::from_url(&url).await.expect("the test server");
+            conn.query_drop("set collation_connection = utf8mb3_unicode_ci").await.unwrap();
+            let rows = answers::analyze(&mut conn, "insert into notes :notes::rows(id int not null, a int not null, body text not null)", &mut Default::default()).await.expect("an analysis");
+            assert!(rows.diagnostics.is_empty(), "{:?}", rows.diagnostics);
+            conn.disconnect().await.unwrap();
             admin.query_drop(format!("drop database {db}")).await.unwrap();
         });
     }

@@ -524,8 +524,8 @@ fn mysql(tools: &[String]) -> Vec<(Rule, String)> {
     // Compare complete key parts, never a prefix truncated at group_concat_max_len.
     let indexes = "select table_name as t, index_name as i, non_unique as nu, index_type as ty,
            group_concat(json_quote(column_name) order by seq_in_index separator ',') as names,
-           group_concat(concat_ws(':', coalesce(sub_part, ''), coalesce(collation, '')) order by seq_in_index separator ',') as attrs
-         from information_schema.statistics where table_schema = database() and is_visible = 'YES' and index_type = 'BTREE'
+           group_concat(concat_ws(':', coalesce(sub_part, ''), coalesce(collation, _utf8mb4'')) order by seq_in_index separator ',') as attrs
+         from information_schema.statistics where table_schema = database() and is_visible = _utf8mb4'YES' and index_type = 'BTREE'
          group by table_name, index_name, non_unique, index_type
          having count(column_name) = count(*) and octet_length(names) < @@group_concat_max_len and octet_length(attrs) < @@group_concat_max_len";
     vec![
@@ -541,7 +541,7 @@ fn mysql(tools: &[String]) -> Vec<(Rule, String)> {
             Rule::IntKey,
             format!(
                 "select table_name as tbl, column_name as col_name, concat(table_name, '.', column_name) as shown from information_schema.columns
-                 where table_schema = database() and extra like '%auto_increment%' and data_type in ('tinyint', 'smallint', 'mediumint', 'int') and {own}"
+                 where table_schema = database() and extra like _utf8mb4'%auto_increment%' and data_type in ('tinyint', 'smallint', 'mediumint', 'int') and {own}"
             ),
         ),
         (

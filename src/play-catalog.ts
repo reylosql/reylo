@@ -45,7 +45,7 @@ export const CATALOG_QUERIES: Record<Dialect, Queries> = {
   order by 1`,
   },
   mysql: {
-    tables: `select table_name, column_name, column_type, is_nullable = 'YES' from information_schema.columns
+    tables: `select table_name, column_name, column_type, is_nullable = _utf8mb4'YES' from information_schema.columns
   where table_schema = database() order by table_name, ordinal_position`,
   },
   sqlserver: {
