@@ -1322,7 +1322,7 @@ fn alter_table(from: &Object, to: &Object, decided: Renamed, schemas: Option<&(S
     going.sort();
     let mut out: Vec<String> = theirs.iter().map(|o| o.drop[0].clone()).collect();
     out.extend(going.into_iter().rev().map(|(_, drop)| drop));
-    let why = if circular || was_circular { "these tables reference each other, so no order fills them" } else { "a table the plan drops references these" };
+    let why = if binding { "a table this migration drops references these" } else { "these tables reference each other, so no order fills them" };
     let deferral = [format!("-- {why}: their keys wait for the commit"), "pragma defer_foreign_keys = on".to_string()].into_iter().filter(|_| circular || was_circular || binding);
     let mut empties: Vec<String> = Vec::new();
     if let (Some(l), Some((f, t))) = (live, schemas.filter(|_| binding)) {
