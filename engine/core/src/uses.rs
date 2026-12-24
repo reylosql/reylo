@@ -242,8 +242,8 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         // NUMERIC affinity store any kind of value, so uses beside those alone agree, whatever kind a
         // CHECK keeps each to, on what the statement reads the parameter as.
         let fits = |a: &Type, b: &Type| within(a, b) || one_storage(a, b, dialect);
-        let alike = dialect == Dialect::Sqlite && typed.iter().all(|(_, p)| of_numeric_affinity(&p.ty));
-        let narrowest = typed.iter().find(|(_, p)| alike || typed.iter().all(|(_, other)| fits(&p.ty, &other.ty)));
+        let alike = dialect == Dialect::Sqlite && typed.iter().all(|(_, p)| p.ty.is_unknown() || of_numeric_affinity(&p.ty));
+        let narrowest = typed.iter().find(|(_, p)| alike && !p.ty.is_unknown() || typed.iter().all(|(_, other)| fits(&p.ty, &other.ty)));
         let Some((nk, narrowest)) = narrowest else {
             let (i, j) = (0..typed.len()).flat_map(|j| (0..j).map(move |i| (i, j))).find(|&(i, j)| !fits(&typed[i].1.ty, &typed[j].1.ty) && !fits(&typed[j].1.ty, &typed[i].1.ty)).expect("types that each hold another's values have a narrowest");
             let (there, (k, here)) = (&typed[i].1.ty, &typed[j]);

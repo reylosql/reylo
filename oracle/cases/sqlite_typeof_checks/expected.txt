@@ -18,6 +18,7 @@ mixed_values.sql: many () -> { a: NUMERIC(int64 | float(11,52) | string(UTF-8, i
 no_one_type.sql: many (x: unknown) -> {  } !! reylo3: The parameter :x is timestamptz(UTF-8, ill-formed) here and uuid at its first use: cast each use to one type, as in :x::timestamptz, or select it once in a with and read it from there.
 number_params.sql: many (whole: decimal(10, 2), part: money, note: currency(UTF-8, ill-formed), step: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { id: INTEGER }
 one_param_two_columns.sql: many (id: uuid(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { id: INTEGER }
+optional_bound.sql: many (min: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { id: INTEGER }
 passed_on.sql: one () -> { last: uuid?, root: uuid?, first: timestamptz(UTF-8, ill-formed)? }
 slices.sql: many (first: bytes) -> { head: bytes?, day: string(UTF-8, ill-formed) }
 three_columns.sql: many (id: bytes) -> { id: INTEGER }
