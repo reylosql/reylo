@@ -787,7 +787,7 @@ const db = reylo(connect({ url: process.env.DATABASE_URL! }));
 const user = await db.run(getUser, { id: 1 });
 ```
 
-Use `@planetscale/database` 1.14 or later. Earlier 1.x releases quote `bigint` parameters, so MySQL compares them as floats. Version 2.0 isn't supported, since it can't bind parameters.
+Use `@planetscale/database` 1.20.2 or later. Earlier 1.x releases quote `bigint` parameters, so MySQL compares them as floats. Version 2.0 isn't supported, since it can't bind parameters.
 
 The driver finds the placeholders itself. So a statement whose strings `NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES` read otherwise is refused where the server Reylo read it on has either. So is an array, which the driver writes as a list of values.
 
