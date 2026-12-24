@@ -878,15 +878,22 @@ test("SQL Server: text a varchar can't hold is refused before the statement is s
 
 test("SQL Server: a transaction that holds the pool's one connection asks what the database holds itself", { skip: sqlserverLive, timeout: 60_000 }, async () => {
   const db = await sqlserverDatabase("reylo_sqlserver_one", "create table cities (id int not null primary key, name varchar(40) not null);");
-  const pool = await db.connect({ max: 1 });
+  const pool = await new db.mssql.ConnectionPool({ ...db.pool.config, pool: { max: 1 } }).connect();
   try {
     const root = project(db.url);
     const add = await built(root, "add", "insert into cities (id, name) values (@id, @name)");
     const transaction = new db.mssql.Transaction(pool);
     await transaction.begin();
     const waiting = on(pool).run(add, { id: 1, name: "Orléans" });
-    await on(transaction).run(add, { id: 2, name: "Nîmes" });
-    await transaction.commit();
+    waiting.catch(() => {});
+    try {
+      await on(transaction).run(add, { id: 2, name: "Nîmes" });
+      await transaction.commit();
+    } catch (error) {
+      // The pool closes once its connection is back.
+      await transaction.rollback();
+      throw error;
+    }
     await waiting;
     assert.equal((await pool.request().query("select count(*) as n from cities")).recordset[0].n, 2);
   } finally {
