@@ -7,8 +7,8 @@
 //! DOUBLE or a date, MySQL converts it (`24` and `2024` are one YEAR), and a CHAR's value is padded
 //! or not by the session's SQL mode.
 
-use crate::host::{as_str, Host, Lazy};
-use crate::mysql::{answered_by_table, check_clause, parse_expr, DEFINITIONS_QUERY};
+use crate::host::{Host, Lazy};
+use crate::mysql::{check_clause, parse_expr};
 use crate::mysql_names::Reads;
 use crate::mysql_nulls::{column, declared, flatten, from_names, merged, names_one, nulled, strict_in, strip};
 use reylo_engine_core::implied::{held, Condition};
@@ -43,60 +43,41 @@ fn items(q: &Query) -> Vec<(String, String)> {
     factors.into_iter().filter_map(table).collect()
 }
 
-/// The tables, as written, whose CHECKs [`columns`] reads.
-pub(crate) fn tables(q: &Query) -> Vec<String> {
-    let mut tables: Vec<String> = items(q).into_iter().map(|(_, table)| table).collect();
-    tables.sort();
-    tables.dedup();
-    tables
-}
-
 /// A table's enforced CHECKs, and what each of its columns compares with, by name in lower case.
-struct Table {
+struct Checked {
     checks: Vec<Expr>,
     columns: HashMap<String, Compares>,
 }
 
+impl Checked {
+    fn of(table: &crate::mysql_tables::Table) -> Checked {
+        let checks = table.checks.iter().filter_map(|text| parse_expr(&check_clause(text)?)).collect();
+        Checked { checks, columns: table.columns.iter().filter_map(|column| Some((column.name.clone(), compares(column)?))).collect() }
+    }
+}
+
 /// The columns, each by its table's name in the FROM and its own, that the CHECKs of the tables `q`
 /// reads hold to a value in every row its WHERE keeps. `q` declares every WITH query it may read, as
-/// a derived table's own query does too ([`crate::mysql_derived::standalone`]). The CHECKs come with the answer the views'
-/// queries are read from, and the types with the one the result columns are typed by.
+/// a derived table's own query does too ([`crate::mysql_derived::standalone`]).
 pub(crate) fn columns(q: &Query, host: &Host) -> Lazy<Vec<Vec<String>>> {
-    let none = || Some(Vec::new());
-    let Ok((rows, named)) = answered_by_table(host, DEFINITIONS_QUERY, &tables(q))? else { return none() };
-    let mut read: HashMap<String, Table> = HashMap::new();
-    for table in tables(q) {
-        let texts = named.name(&table).and_then(|name| rows.iter().find(|row| row.first().and_then(as_str) == Some(name))?.get(3)).and_then(|checks| match checks {
-            serde_json::Value::String(text) => serde_json::from_str::<Vec<String>>(text).ok(),
-            checks => serde_json::from_value(checks.clone()).ok(),
-        });
-        let checks: Vec<Expr> = texts.unwrap_or_default().iter().filter_map(|text| parse_expr(&check_clause(text)?)).collect();
-        if !checks.is_empty() {
-            read.insert(table, Table { checks, columns: HashMap::new() });
-        }
-    }
-    let checked: Vec<String> = read.keys().cloned().collect();
-    let Ok((rows, named)) = answered_by_table(host, crate::mysql_params::TYPES_QUERY, &checked)? else { return none() };
-    for (table, read) in &mut read {
-        let Some(name) = named.name(table) else { continue };
-        read.columns = rows.iter().filter(|row| row.first().and_then(as_str) == Some(name)).filter_map(compares).collect();
-    }
+    let named: Vec<String> = items(q).into_iter().map(|(_, table)| table).collect();
+    let tables = crate::mysql_tables::of(host, &named)?;
+    let read = named.into_iter().filter_map(|name| tables.get(&name).filter(|table| !table.checks.is_empty()).map(|table| (name, Checked::of(table)))).collect();
     Some(narrowed(q, &read))
 }
 
-/// A column of [`crate::mysql_params::TYPES_QUERY`]'s, and what it compares with; none for a virtual
-/// generated one, which each read computes again in its own session, nor for a NOT NULL date, whose
-/// `is null` in a WHERE is a test for the zero date. A string compares as written under a collation
-/// of no one language ([`common`]).
-fn compares(row: &Vec<serde_json::Value>) -> Option<(String, Compares)> {
-    let text = |at: usize| row.get(at).and_then(as_str).map(str::to_ascii_lowercase);
-    let compares = match text(2)?.as_str() {
-        "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" if text(9).is_some_and(|collation| common(&collation)) => Compares::Strings,
+/// What a column compares with: none for a virtual generated one, which each read computes again in
+/// its own session, nor for a NOT NULL date, whose `is null` in a WHERE is a test for the zero date.
+/// A string compares as written under a collation of no one language ([`common`]).
+fn compares(column: &crate::mysql_tables::Column) -> Option<Compares> {
+    let data_type = crate::mysql_tables::data_type(&column.column_type);
+    let compares = match data_type.as_str() {
+        "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" if column.collation.as_deref().is_some_and(common) => Compares::Strings,
         "tinyint" | "smallint" | "mediumint" | "int" | "bigint" => Compares::Integers,
         _ => Compares::Neither,
     };
-    let zero_date = matches!(text(2)?.as_str(), "date" | "datetime") && text(10).as_deref() != Some("yes");
-    (!zero_date && !text(4)?.contains("virtual generated")).then_some((text(1)?, compares))
+    let zero_date = matches!(data_type.as_str(), "date" | "datetime") && !column.nullable;
+    (!zero_date && !column.is_virtual()).then_some(compares)
 }
 
 /// Whether a collation takes two printable ASCII strings for one only by their case or the spaces
@@ -108,14 +89,14 @@ fn common(collation: &str) -> bool {
 }
 
 /// [`columns`], of the tables `read`, by name as written.
-fn narrowed(q: &Query, read: &HashMap<String, Table>) -> Vec<Vec<String>> {
+fn narrowed(q: &Query, read: &HashMap<String, Checked>) -> Vec<Vec<String>> {
     let SetExpr::Select(select) = q.body.as_ref() else { return Vec::new() };
     let (every, nulled) = (from_names(&select.from), nulled(&select.from));
     let (mut using, mut natural) = (Vec::new(), false);
     select.from.iter().for_each(|item| merged(item, &mut using, &mut natural));
     let mut out = Vec::new();
     for (item, table) in items(q) {
-        let Some(Table { checks, columns }) = read.get(&table) else { continue };
+        let Some(Checked { checks, columns }) = read.get(&table) else { continue };
         let typed = |name: &String| Some((name.clone(), *columns.get(name)?));
         // A bare name is the one item's that has a column of it, but where a join merges two.
         let own = |parts: &[String]| match parts {
@@ -181,6 +162,8 @@ fn literal(e: &Expr, compares: Compares) -> Option<Literal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mysql_tables::fixture::table;
+    use serde_json::json;
 
     fn query(sql: &str) -> Query {
         match crate::mysql::parse_default(sql).unwrap().pop() {
@@ -193,24 +176,30 @@ mod tests {
     fn held(sql: &str) -> Vec<String> {
         // As MySQL 8.4 prints them in `information_schema.check_constraints`, each quote escaped once
         // more, under a session whose character set was latin1.
-        let table = |checks: &[&str], columns: &[(&str, &str, &str)]| Table {
-            checks: checks.iter().map(|text| parse_expr(&check_clause(text).unwrap()).unwrap()).collect(),
-            columns: columns.iter().filter_map(|(name, ty, extra)| compares(&vec!["t".into(), (*name).into(), (*ty).into(), (*ty).into(), (*extra).into(), "".into(), "utf8mb4".into(), serde_json::Value::Null, 0.into(), "utf8mb4_0900_ai_ci".into(), if *extra == "NOT NULL" { "NO" } else { "YES" }.into()])).collect(),
+        let checked = |name: &str, checks: &[&str], columns: &[(&str, &str)]| {
+            let table = checks.iter().fold(table(name, columns), |table, check| table.check(check));
+            columns.iter().fold(table, |table, (name, _)| table.column(name, json!({ "collation": "utf8mb4_0900_ai_ci" })))
         };
-        let read = HashMap::from([
-            ("tokens".to_string(), table(
+        let tables = [
+            checked(
+                "tokens",
                 &[r"((`kind` <> _latin1\'service\') or (`name` is not null))", r"((`kind` not in (_latin1\'user\',_latin1\'refresh\')) or (`user_id` is not null))", r"((`kind` = _latin1\'service\') = (`secret` is not null))"],
-                &[("id", "int", ""), ("kind", "varchar", ""), ("name", "varchar", ""), ("secret", "varchar", ""), ("user_id", "int", "")],
-            )),
-            ("members".to_string(), table(
+                &[("id", "int"), ("kind", "varchar(9)"), ("name", "varchar(9)"), ("secret", "varchar(9)"), ("user_id", "int")],
+            ),
+            checked(
+                "members",
                 &["((0 = `active`) or (`note` is not null))", "((0 <> `active`) or (`reason` is not null))", "((`deleted_at` is null) or (`deleted_by` is not null))", "(`nick` is not null)"],
-                &[("id", "int", ""), ("active", "tinyint", ""), ("note", "varchar", ""), ("reason", "varchar", ""), ("deleted_at", "datetime", ""), ("deleted_by", "varchar", ""), ("nick", "varchar", "")],
-            )),
-            ("perks".to_string(), table(
+                &[("id", "int"), ("active", "tinyint"), ("note", "varchar(9)"), ("reason", "varchar(9)"), ("deleted_at", "datetime"), ("deleted_by", "varchar(9)"), ("nick", "varchar(9)")],
+            ),
+            checked(
+                "perks",
                 &["((`tier` = 0) or (`perk` is not null))", r"((`label` <> _utf8mb4\'x\') or (`extra` is not null))", "((`year` <> 2024) or (`extra` is not null))", r"((`kind` not in (_utf8mb4\'user\',(_utf8mb4\'x\' collate utf8mb4_bin))) or (`extra` is not null))", "((`closed_at` is not null) or (`extra` is not null))"],
-                &[("id", "int", ""), ("tier", "int", ""), ("perk", "varchar", ""), ("extra", "varchar", ""), ("year", "year", ""), ("kind", "varchar", ""), ("label", "varchar", "VIRTUAL GENERATED"), ("closed_at", "datetime", "NOT NULL")],
-            )),
-        ]);
+                &[("id", "int"), ("tier", "int"), ("perk", "varchar(9)"), ("extra", "varchar(9)"), ("year", "year"), ("kind", "varchar(9)"), ("label", "varchar(9)"), ("closed_at", "datetime")],
+            )
+            .column("label", json!({ "extra": "VIRTUAL GENERATED" }))
+            .column("closed_at", json!({ "nullable": false })),
+        ];
+        let read = tables.into_iter().map(|table| table.read()).map(|table| (table.name.clone(), Checked::of(&table))).collect();
         let q = query(sql);
         narrowed(&q, &read).into_iter().map(|column| column.join(".")).collect()
     }
