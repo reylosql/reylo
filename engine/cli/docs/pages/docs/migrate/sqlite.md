@@ -203,7 +203,7 @@ The same history reset applies if an older migration contains an embedded NUL by
 
 ### Foreign keys and referencing tables
 
-Dropping a referenced table while `PRAGMA foreign_keys = ON` deletes its rows and fires cascading actions. To keep every row on every runtime, Reylo rebuilds referencing tables alongside the rebuilt parent.
+Dropping a referenced table while `PRAGMA foreign_keys = ON` deletes its rows and fires cascading actions. To keep those rows, Reylo rebuilds referencing tables alongside the rebuilt parent. In Reylo 0.13 and earlier, a migration that also removes a table [can still delete rows](https://reylo.dev/docs/d1#migrations).
 
 Add a `CHECK` constraint to a parent table referenced with `ON DELETE CASCADE`:
 
@@ -545,7 +545,7 @@ export class Board extends DurableObject {
 }
 ```
 
-The [Durable Objects](https://reylo.dev/docs/durable-objects#migrations) overload runs synchronously and returns the applied migration names. Reylo's Vite and esbuild plugins bundle your locked migrations automatically. Generated rebuilds rebuild referencing tables together, keeping every row even with forced `PRAGMA foreign_keys = ON`.
+The [Durable Objects](https://reylo.dev/docs/durable-objects#migrations) overload runs synchronously and returns the applied migration names. Reylo's Vite and esbuild plugins bundle your locked migrations automatically. Generated rebuilds rebuild referencing tables together. In Reylo 0.13 and earlier, a migration that removes a table [can still delete rows](https://reylo.dev/docs/durable-objects#migrations).
 
 ### Cloudflare D1
 

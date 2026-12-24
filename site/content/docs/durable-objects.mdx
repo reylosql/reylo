@@ -148,7 +148,20 @@ How the migrations reach the object:
 - Each object runs the ones it hasn't run when it starts, each in a transaction. It records them in `__reylo_migrations`, so a deploy reaches every object the next time it runs.
 - An object that ran an edited migration or split from the bundle's history throws and runs nothing. On a rollback, where newer migrations ran after the bundle's, `migrate` warns and runs nothing instead of throwing. Queries on the older code that read what those migrations changed fail when they run.
 
-Durable Objects keep foreign keys enabled during migrations. Migrations from `reylo migrate new` preserve every row by rebuilding referencing tables alongside any rebuilt table. A hand-written table rebuild that drops a referenced table fails and rolls back, or cascades deletes and nulls under `on delete cascade` / `on delete set null`.
+Durable Objects keep foreign keys enabled during migrations. When `reylo migrate new` rebuilds a table, it rebuilds the tables that reference it too. A hand-written table rebuild that drops a referenced table fails and rolls back, or cascades deletes and nulls under `on delete cascade` / `on delete set null`.
+
+<Callout type="warning" title="Removing a table can delete rows in other tables">
+
+In Reylo 0.13 and earlier, a migration that removes a table can also delete rows from tables that reference it with `on delete cascade`. Nothing warns about it.
+
+Make the change in two migrations:
+
+1. Remove the columns that reference the table.
+2. Remove the table, and make any other changes.
+
+On 0.8 or 0.9, upgrade first. Two migrations aren't enough there.
+
+</Callout>
 
 ## Tests
 
