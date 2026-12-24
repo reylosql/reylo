@@ -1,5 +1,5 @@
-// The project file, `.reylo.yaml` (or `.reylo.yml`), and the connection it names. The file sits
-// beside the nearest manifest with a project file or migration markers, else the nearest manifest;
+// The project file, `.reylo.yaml` (or `.reylo.yml`), and the connection it names. The nearest one at
+// or above a directory is its project's, unless a package nearer holds Reylo Migrate's files;
 // `REYLO_CONFIG` names another file. It is read by the engine so that every reylo tool reads the
 // same YAML the same way, with the variables of the environment: the process environment first,
 // then the `.env` files the project file names under `env` (by default `.env.local`, then `.env`,
@@ -80,10 +80,8 @@ export type ResolvedProject = {
    * command failed, whose failure is then `error`.
    */
   refreshUrl: (() => string | undefined) | undefined;
-  /** The files a change to which changes the project: the project file and the `.env` files. */
+  /** The files a change to which changes the project: the project file and the `.env` files. Which directory is the project is `projectMarkers`'. */
   watched: string[];
-  /** The files that decide which package is the project (among `watched`): configuration of its own (`OWN_CONFIG`) in each package from the one the project was resolved for up to the project's, or, where no package has any, up to the last below the home directory. */
-  markers: string[];
   /** Why the project cannot be used, already placed (`.reylo.yaml:3:1: ...`); every transform reports it. */
   error: string | undefined;
   /** Why the project file couldn't be read, which leaves every setting at its default, the directory included. */
@@ -135,99 +133,67 @@ export function packageDir(from: string, env: Record<string, string | undefined>
   return manifestDir(from, env) ?? resolve(from);
 }
 
-/** A manifest lookup shared by a batch of directories, with the same boundaries as packageDir. */
-export function packageLocator(env: Record<string, string | undefined> = process.env): (from: string) => string {
-  const found = new Map<string, string | null>();
-  return (from) => {
-    const visited: string[] = [];
-    let result: string | null = null;
-    for (const dir of ancestors(from, env)) {
-      if (found.has(dir)) { result = found.get(dir)!; break; }
-      visited.push(dir);
-      if (isPackage(dir)) { result = dir; break; }
-    }
-    for (const dir of visited) found.set(dir, result);
-    return result ?? resolve(from);
-  };
-}
-
-/** The files that give a package configuration of its own: a project file or what Reylo Migrate keeps in its default Reylo directory. A cache or environment file alone does not establish ownership. The engine and Go module keep the same list, held to engine/native/src/project-cases.json. */
+/** The files that give a directory configuration of its own: a project file, wherever it sits, or beside a manifest what Reylo Migrate keeps in its default Reylo directory. A cache or environment file alone does not. The engine and Go module keep the same list, held to engine/native/src/project-cases.json. */
 export const OWN_CONFIG = [...PROJECT_FILES, "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"];
 
-/** Missing manifests and misplaced project files that can change a directory's project. */
-export function ownershipCandidates(from: string, env: Record<string, string | undefined> = process.env, includeMarkers = false): string[] {
-  const own = manifestDir(from, env);
-  const owner = own ? projectPackage(own, env) : undefined;
-  const candidates: string[] = [];
-  let aboveOwn = false;
+/** The files that make `dir` a project's once one is there (`OWN_CONFIG`). */
+function ownConfig(dir: string): string[] {
+  return (isPackage(dir) ? OWN_CONFIG : PROJECT_FILES).map((name) => join(dir, name));
+}
+
+/** The directories a project is looked for in: `from` and those above it, up to the first with configuration of its own, the home directory, or a `node_modules`, since a dependency is no part of the app's project. */
+function searched(from: string, env: Record<string, string | undefined>): string[] {
+  const dirs: string[] = [];
   for (const dir of ancestors(from, env)) {
     if (basename(dir) === "node_modules") break;
-    const manifests = MANIFESTS.map((name) => join(dir, name));
-    const present = includeMarkers ? [] : manifests.filter(existsSync);
+    dirs.push(dir);
+    if (ownConfig(dir).some(existsSync)) break;
+  }
+  return dirs;
+}
+
+/** The files that decide which directory is the project of `from`: configuration of its own in each one searched. */
+export function projectMarkers(from: string, env: Record<string, string | undefined> = process.env): string[] {
+  return env.REYLO_CONFIG ? [] : searched(from, env).flatMap(ownConfig);
+}
+
+/** The files that decide a directory's project and package: a manifest in each directory up to both, then `projectMarkers`. */
+export function ownershipCandidates(from: string, env: Record<string, string | undefined> = process.env, discovery = false): string[] {
+  const above = [...ancestors(from, env)];
+  const own = above.findIndex(isPackage);
+  const project = env.REYLO_CONFIG ? [] : searched(from, env);
+  const manifests = above.slice(0, own < 0 ? above.length : Math.max(own + 1, project.length)).flatMap((dir) => {
+    const all = MANIFESTS.map((name) => join(dir, name));
     // Discovery snapshots every candidate, including an absent one that can
     // appear during resolution. Afterward, one manifest makes the package
     // whichever others appear beside it.
-    candidates.push(...(present.length ? present : manifests));
-    // Above the nearest package a project file matters only beside a manifest.
-    // A newly created manifest is watched and exposes its project files then.
-    if (!env.REYLO_CONFIG && (!own || dir !== own) && (includeMarkers || !aboveOwn || present.length)) candidates.push(...PROJECT_FILES.map((name) => join(dir, name)));
-    if (includeMarkers && !env.REYLO_CONFIG && isPackage(dir)) candidates.push(...OWN_CONFIG.map((name) => join(dir, name)));
-    if (dir === own && env.REYLO_CONFIG) break;
-    if (dir === owner && configured(dir)) break;
-    if (dir === own) aboveOwn = true;
-  }
-  return candidates;
-}
-
-/** Whether the package `dir` holds configuration of its own (`OWN_CONFIG`). */
-function configured(dir: string): boolean {
-  return isPackage(dir) && OWN_CONFIG.some((name) => existsSync(join(dir, name)));
-}
-
-/** The directories a package's project is looked for in: `own` and those above it, below the home directory, up to a `node_modules`, since a dependency is no part of the app's project. */
-function* projectAncestors(own: string, env: Record<string, string | undefined>): Generator<string> {
-  for (const dir of ancestors(own, env)) {
-    if (basename(dir) === "node_modules") return;
-    yield dir;
-  }
+    const present = discovery ? [] : all.filter(existsSync);
+    return present.length ? present : all;
+  });
+  return [...manifests, ...project.flatMap(ownConfig)];
 }
 
 /**
- * The package whose project the package at or above `from` belongs to: the nearest package at or
- * above it that holds configuration of its own (`OWN_CONFIG`), so that a workspace package with none
- * takes its repository's; else the nearest package itself; undefined outside any package. The
- * engine (`project_package` in engine/native/src/project.rs) and the Go module's search
- * (`projectDir` in go/internal/gen/project.go) find the same one, all three held to
+ * The directory whose project `from` belongs to: the nearest one at or above it with configuration of
+ * its own (`OWN_CONFIG`), so that a folder with a project file has its own database, and a workspace
+ * package with none takes its repository's; else the nearest package; undefined outside both. The
+ * engine (`project_dir` in engine/native/src/project.rs) and the Go module's search (`projectDir` in
+ * go/internal/gen/project.go) find the same one, all three held to
  * engine/native/src/project-cases.json.
  */
-function projectPackage(from: string, env: Record<string, string | undefined>): string | undefined {
-  const own = manifestDir(from, env);
-  if (own === undefined) return undefined;
-  for (const dir of projectAncestors(own, env)) if (configured(dir)) return dir;
-  return own;
+function projectDir(from: string, env: Record<string, string | undefined>): string | undefined {
+  const last = searched(from, env).at(-1);
+  return last !== undefined && ownConfig(last).some(existsSync) ? last : manifestDir(from, env);
 }
 
-/** The root of the project of the directory `from`: its project file's directory, else its project's package, else `from`, as the engine finds it (`project_root` in engine/native/src/project.rs). */
+/** The root of the project of the directory `from`: its project file's directory, else `projectDir`, else `from`, as the engine finds it (`project_root` in engine/native/src/project.rs). */
 export function projectRoot(from: string, env: Record<string, string | undefined> = process.env): string {
-  const file = findProjectFile(from, env);
-  return file ? dirname(file) : (projectPackage(from, env) ?? resolve(from));
+  return env.REYLO_CONFIG ? dirname(resolve(env.REYLO_CONFIG)) : (projectDir(from, env) ?? resolve(from));
 }
 
 /** The project file in `dir`, if any. */
 function besideIn(dir: string): string | undefined {
   return PROJECT_FILES.map((name) => join(dir, name)).find((path) => existsSync(path));
-}
-
-/** A project file nearer `from` than the nearest manifest, which `findProjectFile` never reads, and that manifest: the project's file sits beside its manifest, so one below it would otherwise be passed over without a word. */
-function misplaced(from: string, env: Record<string, string | undefined>): { file: string; manifest: string } | undefined {
-  const dir = manifestDir(from, env);
-  if (dir === undefined) return undefined;
-  for (const d of ancestors(from, env)) {
-    if (d === dir) return undefined;
-    const file = besideIn(d);
-    if (file) return { file, manifest: MANIFESTS.map((name) => join(dir, name)).find((path) => existsSync(path))! };
-  }
-  return undefined;
 }
 
 function realOr(path: string): string {
@@ -246,16 +212,16 @@ export function sourceName(path: string, env: Record<string, string | undefined>
   return relative(projectRoot(dirname(path), env), path).split(sep).join("/");
 }
 
-/** The project file for a project directory: `REYLO_CONFIG`, or `.reylo.yaml` (else `.reylo.yml`) beside the manifest of its project's package (`projectPackage`), else, outside any package, the nearest one at or above it, below the home directory, as the engine finds it (`find` in engine/native/src/project.rs). */
+/** The project file for a directory: `REYLO_CONFIG`, or `.reylo.yaml` (else `.reylo.yml`) in its project's directory (`projectDir`), as the engine finds it (`find` in engine/native/src/project.rs). */
 export function findProjectFile(from: string, env: Record<string, string | undefined> = process.env): string | undefined {
   if (env.REYLO_CONFIG) return resolve(env.REYLO_CONFIG);
-  const dir = projectPackage(from, env);
-  if (dir !== undefined) return besideIn(dir);
-  for (const d of ancestors(from, env)) {
-    const file = besideIn(d);
-    if (file) return file;
-  }
-  return undefined;
+  const dir = projectDir(from, env);
+  return dir === undefined ? undefined : besideIn(dir);
+}
+
+/** A database's refusal, with where its URL came from when that isn't the file's own package: a project file in a folder or above the package may name another database than the reader has in mind. */
+export function refusalOf(project: ResolvedProject, message: string): string {
+  return project.root === project.package ? message : `${message} (database from ${project.urlSource})`;
 }
 
 /** How many of the cache's entries are read for the dialect where no URL names one. */
@@ -455,11 +421,18 @@ export function interpolate(text: string, get: (name: string) => string | undefi
   }
 }
 
-/** The message for a key of the project file `file` that names variables nothing sets, which names the env files read: none for `env`, which reads the environment alone (`unset_message` in engine/native/src/project.rs). */
-function unsetMessage(file: string, key: string, names: string[], envFiles: string[]): string {
+/** The message for a key of the project file `file` that names variables nothing sets, which names the env files read, then `hint` (`envHint`): none for `env`, which reads the environment alone (`unset_message` in engine/native/src/project.rs). */
+function unsetMessage(file: string, key: string, names: string[], envFiles: string[], hint: string): string {
   const named = names.map((n) => `\${${n}}`).join(", ");
   if (key === "env") return `${file}: "env" names ${named}, which the environment does not set.`;
-  return `${file}: "${key}" names ${named}, which neither the environment nor ${envFiles.join(" nor ")} sets.`;
+  return `${file}: "${key}" names ${named}, which neither the environment nor ${envFiles.join(" nor ")} sets.${hint}`;
+}
+
+/** Where the project's directory is below its package, and the package's own env files aren't read, how to read them (`env_hint` in engine/native/src/project.rs). */
+function envHint(root: string, own: string | undefined, file: string | undefined, envFiles: string[], shown: (path: string) => string): string {
+  if (own === undefined || !root.startsWith(own + sep)) return "";
+  const unread = DEFAULT_ENV_FILES.map((name) => join(own, name)).filter((path) => existsSync(path) && !envFiles.includes(path));
+  return unread.length ? ` To read ${unread.map(shown).join(" and ")}, set env: [${unread.map((path) => relative(root, path).split(sep).join("/")).join(", ")}] in ${shown(file ?? join(root, PROJECT_FILE))}.` : "";
 }
 
 /** The variables the env files set, each read by `read`, the first file to set one winning. */
@@ -606,19 +579,21 @@ function commandOutput(command: string, cwd: string, env: Record<string, string>
 export const ANALYSIS_URL = "REYLO_ANALYSIS_URL";
 
 /**
- * The project `projectDir` belongs to. `engine` reads the project file: any database's engine does
+ * The project the directory `from` belongs to. `engine` reads the project file: any database's engine does
  * (src/engine.ts, `anyEngine`), and where reylo has none to run a project file is the project's error.
  * With `urlGiven`, a caller has named its own database, so the project's connection is left unread,
  * and neither a command in `direct_url` nor a variable it names can fail; with `url`, that database
- * is the project's, its source named in messages as `url.source` names it. `from`, the directory of
- * the `.sql` file the project is for when a caller resolves it from the file's package (default
- * `projectDir`), is where a project file below the manifest is looked for.
+ * is the project's, its source named in messages as `url.source` names it. The project is looked for
+ * from `from`, the directory of the `.sql` file it is for (default `base`), and messages name its
+ * files from `base`, which a caller gives as the file's package.
  */
-export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, projectDir: string, env: Record<string, string | undefined> = process.env, options: { urlGiven?: boolean; url?: { value: string; source: string }; from?: string; inputs?: BuildInputs } = {}): ResolvedProject {
+export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, base: string, env: Record<string, string | undefined> = process.env, options: { urlGiven?: boolean; url?: { value: string; source: string }; from?: string; inputs?: BuildInputs } = {}): ResolvedProject {
   const given = options.urlGiven || options.url !== undefined;
-  const file = findProjectFile(projectDir, env);
-  const root = projectRoot(projectDir, env);
-  const shown = (path: string) => (isAbsolute(path) ? relative(projectDir, path).split(sep).join("/") || path : path);
+  const from = options.from ?? base;
+  const file = findProjectFile(from, env);
+  const root = projectRoot(from, env);
+  const own = manifestDir(from, env);
+  const shown = (path: string) => (isAbsolute(path) ? relative(base, path).split(sep).join("/") || path : path);
   let config: ProjectFile = {};
   let error: string | undefined;
   let text: string | undefined;
@@ -650,7 +625,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
       if (engine instanceof MissingEngine) error = `${shown(file)}: ${engine.message}`;
       else {
         const refused = (r: Response, read: string[]) => {
-          if (r.status === "configError") return r.error.unset ? unsetMessage(shown(file), r.error.unset.key, r.error.unset.names, read.map(shown)) : `${shown(file)}:${place(text!, r.error.start)}: ${r.error.message}`;
+          if (r.status === "configError") return r.error.unset ? unsetMessage(shown(file), r.error.unset.key, r.error.unset.names, read.map(shown), envHint(root, own, file, read, shown)) : `${shown(file)}:${place(text!, r.error.start)}: ${r.error.message}`;
           return `${shown(file)}: ${r.status === "error" ? r.message : `unexpected ${r.status}`}`;
         };
         // The files its variables are read from first, which the `env` key names from the environment alone.
@@ -665,21 +640,19 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
       }
     }
   }
-  // Both names beside one package.json: whichever were read, edits to the other would do nothing.
+  // Both names in one directory: whichever were read, edits to the other would do nothing.
   const both = PROJECT_FILES.map((name) => join(root, name));
   if (!env.REYLO_CONFIG && both.every((path) => existsSync(path))) error = `${both.map(shown).join(" and ")} are both project files; keep one.`;
-  // A project file below its project's manifest is never read, so it is said, before all else, as the engine says it.
-  const below = env.REYLO_CONFIG ? undefined : misplaced(options.from ?? projectDir, env);
-  if (below) error = `${shown(below.file)} is not read: Reylo reads the project file beside ${shown(below.manifest)}; move it there, or name it in REYLO_CONFIG.`;
   const unread = error;
   // Each env file it names is an input, whether or not a value came from it, since a variable it sets would win over a later file's.
   for (const path of envFiles) observe(options.inputs, path);
   // A key whose value names a variable nothing sets is refused where it is read, and reads as absent.
   const unset = config.unset ?? {};
   const within = (inner: string, outer: string) => inner === outer || inner.startsWith(`${outer}.`);
+  const hint = () => envHint(root, own, file, envFiles, shown);
   const need = (key: string): string | undefined => {
     const held = Object.keys(unset).find((k) => within(k, key) || within(key, k));
-    return held === undefined ? undefined : unsetMessage(shown(file!), held, unset[held]!, envFiles.map(shown));
+    return held === undefined ? undefined : unsetMessage(shown(file!), held, unset[held]!, envFiles.map(shown), hint());
   };
   const typeCheckReads = (key: string): boolean => {
     const refused = need(key);
@@ -704,8 +677,8 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   const read = envFiles.map(shown);
   const files = read.length ? `, ${read.length > 1 ? `${read.slice(0, -1).join(", ")} or ` : ""}${read.at(-1)}` : "";
   const missingUrl = urlAlone
-    ? `No database URL: ${shown(file!)} sets url, which Reylo does not read; set direct_url there, or DATABASE_URL in the environment${files}.`
-    : `No database URL: set DATABASE_URL in the environment${files}, or "direct_url" in ${shown(file ?? join(root, PROJECT_FILE))}.`;
+    ? `No database URL: ${shown(file!)} sets url, which Reylo does not read; set direct_url there, or DATABASE_URL in the environment${files}.${hint()}`
+    : `No database URL: set DATABASE_URL in the environment${files}, or "direct_url" in ${shown(file ?? join(root, PROJECT_FILE))}.${hint()}`;
   // Inside `reylo migrate deploy --dry-run -- <command>`, every analysis the command runs reads the
   // shadow database it runs on, which it names in REYLO_ANALYSIS_URL. The migrations' own commands
   // never read it, so a deploy inside that command still reaches the project's database.
@@ -732,7 +705,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
       });
       urlSource += sources.length ? `, ${sources.join(", ")}` : "";
       if (missing.length) {
-        error ??= unsetMessage(shown(file!), "direct_url", missing, envFiles.map(shown));
+        error ??= unsetMessage(shown(file!), "direct_url", missing, envFiles.map(shown), hint());
       } else if (parts.some((part) => "command" in part)) {
         const shellEnv: Record<string, string> = {};
         for (const path of [...envFiles].reverse()) Object.assign(shellEnv, envFile(path));
@@ -785,20 +758,10 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
     const read = engine.call({ op: "connection", url });
     if (read.status === "error") error ??= `Cannot read the SQL Server connection (${urlSource}): ${read.message}.`;
   }
-  // Either name, created or removed, changes the project, and so does moving a project file that is
-  // refused below its manifest; on SQLite so do the package.json and pnpm-workspace.yaml that say
-  // which drivers each statement is prepared on too (src/sqlite-drivers.ts).
-  // So do the files that decide which package is the project: configuration of its own in each
-  // package from this one up to the project's, which one created moves, and one removed may.
-  const markers: string[] = [];
-  const own = manifestDir(projectDir, env);
-  if (own !== undefined && !env.REYLO_CONFIG) {
-    for (const dir of projectAncestors(own, env)) {
-      if (isPackage(dir)) markers.push(...OWN_CONFIG.map((name) => join(dir, name)));
-      if (dir === root && configured(dir)) break;
-    }
-  }
-  const watched = [...new Set([...(file ? [file] : []), ...both, ...(below ? [below.file] : []), ...markers]), ...envFiles, ...(dialect === "sqlite" ? ["package.json", "pnpm-workspace.yaml"].map((f) => join(own ?? root, f)) : [])];
+  // Either name, created or removed, changes the project; on SQLite so do the package.json and
+  // pnpm-workspace.yaml that say which drivers each statement is prepared on too
+  // (src/sqlite-drivers.ts).
+  const watched = [...new Set([...(file ? [file] : []), ...both]), ...envFiles, ...(dialect === "sqlite" ? ["package.json", "pnpm-workspace.yaml"].map((f) => join(own ?? root, f)) : [])];
   // No URL names the database: the entries of the cache, which a build with no URL reads
   // (src/analyze.ts), do where they are all of one dialect.
   const cache = join(resolve(root, (typeCheckReads("dir") ? config.dir : undefined) ?? "reylo"), ".cache");
@@ -806,7 +769,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, pro
   if (cached.length === 1) dialect = cached[0];
   const live = env.REYLO_REQUIRE_LIVE;
   if (live !== undefined && live !== "0" && live !== "1") error ??= "REYLO_REQUIRE_LIVE must be 0 or 1.";
-  return { file, root, package: own ?? root, cache, requireLive: live === "1", markers, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, brandIds: config.js?.brand_ids ?? true, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl, need };
+  return { file, root, package: own ?? root, cache, requireLive: live === "1", dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, brandIds: config.js?.brand_ids ?? true, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl, need };
 }
 
 /**

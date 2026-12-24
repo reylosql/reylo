@@ -257,7 +257,7 @@ test("reylo generate:typescript writes and maintains reylo/.cache/ for offline r
   assert.equal(existsSync(join(root, "after.ts")), false);
 });
 
-test("each .sql file's project is its own directory's, in reylo generate:rust-sqlx and reylo generate:typescript, and a project file below its manifest is refused", () => {
+test("each .sql file's project is its own directory's, in reylo generate:rust-sqlx and reylo generate:typescript, and a folder's own project file is read", () => {
   // A crate (and a package) whose own database types id as an integer, holding a Go module whose .env names one that types it as text.
   const root = project({ "Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\n', "q/get_user.sql": "select id from users where id = :id\n", "svc/go.mod": "module example.com/svc\n", "svc/.env": "DATABASE_URL=file:./svc.db\n", "svc/q/get_svc_user.sql": "select id from users where id = :id\n" }, { sqlite: "create table users (id integer primary key)" });
   const svc = new DatabaseSync(join(root, "svc", "svc.db"));
@@ -280,12 +280,12 @@ test("each .sql file's project is its own directory's, in reylo generate:rust-sq
     assert.equal(r.status, 0, r.stderr);
     assert.doesNotMatch(readFileSync(join(root, out), "utf8"), typed, generator);
   }
-  // A project file nearer the file than its manifest would never be read: each generator says so.
-  writeFileSync(join(root, "svc/q/.reylo.yaml"), "direct_url: file:./elsewhere.db\n");
-  for (const generator of ["typescript", "rust-sqlx"]) {
-    const r = reylo(root, [`generate:${generator}`, ".", "--out", `refused.${generator === "typescript" ? "ts" : "rs"}`]);
-    assert.notEqual(r.status, 0, generator);
-    assert.match(r.err + r.out, /\.reylo\.yaml is not read: Reylo reads the project file beside [^ ]*go\.mod; move it there, or name it in REYLO_CONFIG\./, generator);
+  // A folder's own project file names the database of the queries in it: here the one that types id as an integer.
+  writeFileSync(join(root, "svc/q/.reylo.yaml"), "direct_url: file:../../app.db\n");
+  for (const [generator, out, typed] of [["typescript", "folder.ts", /type Params = \{ id: Id<string, "main\.users\.id"> \}/], ["rust-sqlx", "folder.rs", /\bid: String\b/]] as const) {
+    const r = reylo(root, [`generate:${generator}`, ".", "--out", out]);
+    assert.equal(r.status, 0, r.err);
+    assert.doesNotMatch(readFileSync(join(root, out), "utf8"), typed, generator);
   }
 });
 

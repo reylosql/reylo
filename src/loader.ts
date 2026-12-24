@@ -8,7 +8,7 @@
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { Session } from "./analyze.ts";
-import { libraryProblem, ownershipCandidates, sourceName } from "./project.ts";
+import { libraryProblem, ownershipCandidates, refusalOf, sourceName } from "./project.ts";
 import { analysisWithBases } from "./engine-type.ts";
 import type { Codecs, Library } from "./codecs.ts";
 import type { Dialect } from "./definition.ts";
@@ -121,7 +121,7 @@ export async function moduleInputOf(path: string, sql: string, session?: Session
   // A statement nothing typed fails the build, at its line and column as the type check places it:
   // its module would run a statement with no columns and any number of rows.
   const untyped = untypedBy(analysis);
-  if (untyped) throw new Error(`${path}:${place(sql, untyped.start)}: ${untyped.message}`);
+  if (untyped) throw new Error(`${path}:${place(sql, untyped.start)}: ${untyped.code === DIAGNOSTIC.refused ? refusalOf(session.project, untyped.message) : untyped.message}`);
   let params: string[];
   if (session.project.dialect === "mysql") {
     // A MySQL session reads its strings by its sql_mode, which the analysis asked for: its

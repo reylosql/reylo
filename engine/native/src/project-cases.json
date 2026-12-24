@@ -10,7 +10,7 @@
       "file": null,
       "root": "mod",
       "source": "DATABASE_URL in ../.env",
-      "markers": ["mod/.reylo.yaml", "mod/.reylo.yml", "mod/reylo/schema.sql", "mod/reylo/migrations", "mod/reylo/reylo.lock"]
+      "markers": ["mod/db/.reylo.yaml", "mod/db/.reylo.yml", "mod/.reylo.yaml", "mod/.reylo.yml", "mod/reylo/schema.sql", "mod/reylo/migrations", "mod/reylo/reylo.lock", ".reylo.yaml", ".reylo.yml"]
     },
     {
       "case": "a Go module's project file sits beside go.mod",
@@ -20,7 +20,7 @@
       "file": "mod/.reylo.yaml",
       "root": "mod",
       "source": "\"direct_url\" in ../.reylo.yaml",
-      "markers": ["mod/.reylo.yaml", "mod/.reylo.yml", "mod/reylo/schema.sql", "mod/reylo/migrations", "mod/reylo/reylo.lock"]
+      "markers": ["mod/db/.reylo.yaml", "mod/db/.reylo.yml", "mod/.reylo.yaml", "mod/.reylo.yml", "mod/reylo/schema.sql", "mod/reylo/migrations", "mod/reylo/reylo.lock"]
     },
     {
       "case": "a go.mod beside a package.json makes one project",
@@ -30,7 +30,7 @@
       "file": "app/.reylo.yaml",
       "root": "app",
       "source": "\"direct_url\" in ../.reylo.yaml",
-      "markers": ["app/.reylo.yaml", "app/.reylo.yml", "app/reylo/schema.sql", "app/reylo/migrations", "app/reylo/reylo.lock"]
+      "markers": ["app/db/.reylo.yaml", "app/db/.reylo.yml", "app/.reylo.yaml", "app/.reylo.yml", "app/reylo/schema.sql", "app/reylo/migrations", "app/reylo/reylo.lock"]
     },
     {
       "case": "a Go module with no project file or env file of its own takes its repository's project",
@@ -40,7 +40,7 @@
       "file": ".reylo.yaml",
       "root": "",
       "source": "\"direct_url\" in ../../../.reylo.yaml",
-      "markers": ["services/api/.reylo.yaml", "services/api/.reylo.yml", "services/api/reylo/schema.sql", "services/api/reylo/migrations", "services/api/reylo/reylo.lock", ".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"]
+      "markers": ["services/api/db/.reylo.yaml", "services/api/db/.reylo.yml", "services/api/.reylo.yaml", "services/api/.reylo.yml", "services/api/reylo/schema.sql", "services/api/reylo/migrations", "services/api/reylo/reylo.lock", "services/.reylo.yaml", "services/.reylo.yml", ".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"]
     },
     {
       "case": "a crate env file does not override its repository project",
@@ -50,7 +50,7 @@
       "file": ".reylo.yaml",
       "root": "",
       "source": "\"direct_url\" in ../../../.reylo.yaml",
-      "markers": ["crates/q/.reylo.yaml", "crates/q/.reylo.yml", "crates/q/reylo/schema.sql", "crates/q/reylo/migrations", "crates/q/reylo/reylo.lock", ".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"]
+      "markers": ["crates/q/src/.reylo.yaml", "crates/q/src/.reylo.yml", "crates/q/.reylo.yaml", "crates/q/.reylo.yml", "crates/q/reylo/schema.sql", "crates/q/reylo/migrations", "crates/q/reylo/reylo.lock", "crates/.reylo.yaml", "crates/.reylo.yml", ".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"]
     },
     {
       "case": "the project file's env files are the ones a missing URL names",
@@ -61,15 +61,87 @@
       "root": "mod",
       "source": null,
       "missing": "No database URL: set DATABASE_URL in the environment, ../config/.env or ../.env, or \"direct_url\" in ../.reylo.yaml.",
-      "markers": ["mod/.reylo.yaml", "mod/.reylo.yml", "mod/reylo/schema.sql", "mod/reylo/migrations", "mod/reylo/reylo.lock"]
+      "markers": ["mod/db/.reylo.yaml", "mod/db/.reylo.yml", "mod/.reylo.yaml", "mod/.reylo.yml", "mod/reylo/schema.sql", "mod/reylo/migrations", "mod/reylo/reylo.lock"]
     },
     {
-      "case": "a project file below its project's manifest is refused, since it would never be read",
+      "case": "a folder's own project file is its project's, whatever manifest is above it",
       "tree": { "mod/go.mod": "module example.com/mod\n", "mod/db/.reylo.yaml": "direct_url: postgres://h/db\n", "mod/db/q.sql": "select 1" },
       "from": "mod/db",
       "package": "mod",
+      "file": "mod/db/.reylo.yaml",
+      "root": "mod/db",
+      "source": "\"direct_url\" in .reylo.yaml",
+      "markers": ["mod/db/.reylo.yaml", "mod/db/.reylo.yml"]
+    },
+    {
+      "case": "a folder's project file reads the app's env file where its env key names it",
+      "tree": { "package.json": "{}", ".env": "SOURCE_DB_URL=postgres://h/source\nDATABASE_URL=postgres://h/app\n", "src/source/.reylo.yaml": "direct_url: ${SOURCE_DB_URL}\nenv: [../../.env]\n", "src/source/orders/q.sql": "select 1" },
+      "from": "src/source/orders",
+      "package": "",
+      "file": "src/source/.reylo.yaml",
+      "root": "src/source",
+      "source": "\"direct_url\" in ../.reylo.yaml, SOURCE_DB_URL in ../../../.env",
+      "markers": ["src/source/orders/.reylo.yaml", "src/source/orders/.reylo.yml", "src/source/.reylo.yaml", "src/source/.reylo.yml"]
+    },
+    {
+      "case": "a variable a folder's project file can't find names the app's env file, which it doesn't read",
+      "tree": { "package.json": "{}", ".env": "SOURCE_DB_URL=postgres://h/source\nDATABASE_URL=postgres://h/app\n", "src/source/.reylo.yaml": "direct_url: ${SOURCE_DB_URL}\n", "src/source/q.sql": "select 1" },
+      "from": "src/source",
+      "package": "",
+      "file": "src/source/.reylo.yaml",
+      "error": ".reylo.yaml: \"direct_url\" names ${SOURCE_DB_URL}, which neither the environment nor .env.local nor .env sets. To read ../../.env, set env: [../../.env] in .reylo.yaml."
+    },
+    {
+      "case": "a folder's project with no URL names the app's env file, which it doesn't read",
+      "tree": { "package.json": "{}", ".env": "SOURCE_DB_URL=postgres://h/source\nDATABASE_URL=postgres://h/app\n", "src/source/.reylo.yaml": "allow_untyped_params: true\n", "src/source/q.sql": "select 1" },
+      "from": "src/source",
+      "package": "",
+      "file": "src/source/.reylo.yaml",
+      "root": "src/source",
+      "source": null,
+      "missing": "No database URL: set DATABASE_URL in the environment, .env.local or .env, or \"direct_url\" in .reylo.yaml. To read ../../.env, set env: [../../.env] in .reylo.yaml.",
+      "markers": ["src/source/.reylo.yaml", "src/source/.reylo.yml"]
+    },
+    {
+      "case": "a package nested in a folder with a project file takes that folder's project",
+      "tree": { "package.json": "{}", ".reylo.yaml": "direct_url: postgres://h/app\n", "src/source/.reylo.yaml": "direct_url: postgres://h/source\n", "src/source/lib/package.json": "{\"type\":\"module\"}", "src/source/lib/q.sql": "select 1" },
+      "from": "src/source/lib",
+      "package": "src/source/lib",
+      "file": "src/source/.reylo.yaml",
+      "root": "src/source",
+      "source": "\"direct_url\" in ../.reylo.yaml",
+      "markers": ["src/source/lib/.reylo.yaml", "src/source/lib/.reylo.yml", "src/source/lib/reylo/schema.sql", "src/source/lib/reylo/migrations", "src/source/lib/reylo/reylo.lock", "src/source/.reylo.yaml", "src/source/.reylo.yml"]
+    },
+    {
+      "case": "a package with a schema of its own stays its own project below a project file",
+      "tree": { ".reylo.yaml": "direct_url: postgres://h/repo\n", "web/package.json": "{}", "web/reylo/schema.sql": "create table users (id int);\n", "web/q.sql": "select 1" },
+      "from": "web",
+      "package": "web",
       "file": null,
-      "error": ".reylo.yaml is not read: Reylo reads the project file beside ../go.mod; move it there, or name it in REYLO_CONFIG."
+      "root": "web",
+      "source": null,
+      "markers": ["web/.reylo.yaml", "web/.reylo.yml", "web/reylo/schema.sql", "web/reylo/migrations", "web/reylo/reylo.lock"]
+    },
+    {
+      "case": "a folder with migrations and neither a project file nor a manifest is no project of its own",
+      "tree": { "package.json": "{}", ".reylo.yaml": "direct_url: postgres://h/app\n", "src/db/reylo/migrations/20260101000000_users.sql": "create table users (id int);\n", "src/db/q.sql": "select 1" },
+      "from": "src/db",
+      "package": "",
+      "file": ".reylo.yaml",
+      "root": "",
+      "source": "\"direct_url\" in ../../.reylo.yaml",
+      "markers": ["src/db/.reylo.yaml", "src/db/.reylo.yml", "src/.reylo.yaml", "src/.reylo.yml", ".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"]
+    },
+    {
+      "case": "REYLO_CONFIG names the project file over a folder's own",
+      "tree": { "package.json": "{}", "dev.yaml": "direct_url: postgres://h/dev\n", "src/source/.reylo.yaml": "direct_url: postgres://h/source\n", "src/source/q.sql": "select 1" },
+      "config": "dev.yaml",
+      "from": "src/source",
+      "package": "",
+      "file": "dev.yaml",
+      "root": "",
+      "source": "\"direct_url\" in ../../dev.yaml",
+      "markers": []
     },
     {
       "case": "a workspace package with no project file or env file of its own falls back to its nearest manifest when only the repository has an env file",
@@ -80,7 +152,7 @@
       "root": "packages/db",
       "source": null,
       "missing": "No database URL: set DATABASE_URL in the environment, .env.local or .env, or \"direct_url\" in .reylo.yaml.",
-      "markers": ["packages/db/.reylo.yaml", "packages/db/.reylo.yml", "packages/db/reylo/schema.sql", "packages/db/reylo/migrations", "packages/db/reylo/reylo.lock", ".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"]
+      "markers": ["packages/db/.reylo.yaml", "packages/db/.reylo.yml", "packages/db/reylo/schema.sql", "packages/db/reylo/migrations", "packages/db/reylo/reylo.lock", "packages/.reylo.yaml", "packages/.reylo.yml", ".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"]
     },
     {
       "case": "a workspace package takes the repository's project file, and the env files it names",
@@ -90,7 +162,7 @@
       "file": ".reylo.yaml",
       "root": "",
       "source": "DATABASE_URL in ../../../config/.env",
-      "markers": ["packages/db/.reylo.yaml", "packages/db/.reylo.yml", "packages/db/reylo/schema.sql", "packages/db/reylo/migrations", "packages/db/reylo/reylo.lock", ".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"]
+      "markers": ["packages/db/sql/.reylo.yaml", "packages/db/sql/.reylo.yml", "packages/db/.reylo.yaml", "packages/db/.reylo.yml", "packages/db/reylo/schema.sql", "packages/db/reylo/migrations", "packages/db/reylo/reylo.lock", "packages/.reylo.yaml", "packages/.reylo.yml", ".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"]
     },
     {
       "case": "a crate falls back to its own manifest when only its repository has an env file",
@@ -101,7 +173,7 @@
       "root": "crates/q",
       "source": null,
       "missing": "No database URL: set DATABASE_URL in the environment, ../.env.local or ../.env, or \"direct_url\" in ../.reylo.yaml.",
-      "markers": ["crates/q/.reylo.yaml", "crates/q/.reylo.yml", "crates/q/reylo/schema.sql", "crates/q/reylo/migrations", "crates/q/reylo/reylo.lock", ".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"]
+      "markers": ["crates/q/src/.reylo.yaml", "crates/q/src/.reylo.yml", "crates/q/.reylo.yaml", "crates/q/.reylo.yml", "crates/q/reylo/schema.sql", "crates/q/reylo/migrations", "crates/q/reylo/reylo.lock", "crates/.reylo.yaml", "crates/.reylo.yml", ".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"]
     },
     {
       "case": "a workspace package env file does not override its repository project",
@@ -111,7 +183,7 @@
       "file": ".reylo.yaml",
       "root": "",
       "source": "\"direct_url\" in ../../.reylo.yaml",
-      "markers": ["packages/db/.reylo.yaml", "packages/db/.reylo.yml", "packages/db/reylo/schema.sql", "packages/db/reylo/migrations", "packages/db/reylo/reylo.lock", ".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"]
+      "markers": ["packages/db/.reylo.yaml", "packages/db/.reylo.yml", "packages/db/reylo/schema.sql", "packages/db/reylo/migrations", "packages/db/reylo/reylo.lock", "packages/.reylo.yaml", "packages/.reylo.yml", ".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"]
     },
     {
       "case": "the nearest package with configuration of its own is the project",
@@ -132,7 +204,7 @@
       "root": "packages/db",
       "source": null,
       "missing": "No database URL: set DATABASE_URL in the environment, .env.local or .env, or \"direct_url\" in .reylo.yaml.",
-      "markers": ["packages/db/.reylo.yaml", "packages/db/.reylo.yml", "packages/db/reylo/schema.sql", "packages/db/reylo/migrations", "packages/db/reylo/reylo.lock", ".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"]
+      "markers": ["packages/db/.reylo.yaml", "packages/db/.reylo.yml", "packages/db/reylo/schema.sql", "packages/db/reylo/migrations", "packages/db/reylo/reylo.lock", "packages/.reylo.yaml", "packages/.reylo.yml", ".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"]
     },
     {
       "case": "where no package has configuration of its own, the nearest package is the project",
@@ -143,26 +215,27 @@
       "root": "packages/db",
       "source": null,
       "missing": "No database URL: set DATABASE_URL in the environment, .env.local or .env, or \"direct_url\" in .reylo.yaml.",
-      "markers": ["packages/db/.reylo.yaml", "packages/db/.reylo.yml", "packages/db/reylo/schema.sql", "packages/db/reylo/migrations", "packages/db/reylo/reylo.lock", ".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"]
+      "markers": ["packages/db/.reylo.yaml", "packages/db/.reylo.yml", "packages/db/reylo/schema.sql", "packages/db/reylo/migrations", "packages/db/reylo/reylo.lock", "packages/.reylo.yaml", "packages/.reylo.yml", ".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"]
     },
     {
-      "case": "a project file in a directory with no manifest is not taken by a package below it",
+      "case": "a package with no configuration of its own takes a project file above it with no manifest beside it",
       "tree": { ".reylo.yaml": "direct_url: postgres://h/repo\n", "mod/go.mod": "module example.com/mod\n", "mod/q.sql": "select 1" },
       "from": "mod",
       "package": "mod",
-      "file": null,
-      "root": "mod",
-      "source": null,
-      "missing": "No database URL: set DATABASE_URL in the environment, .env.local or .env, or \"direct_url\" in .reylo.yaml.",
-      "markers": ["mod/.reylo.yaml", "mod/.reylo.yml", "mod/reylo/schema.sql", "mod/reylo/migrations", "mod/reylo/reylo.lock"]
+      "file": ".reylo.yaml",
+      "root": "",
+      "source": "\"direct_url\" in ../.reylo.yaml",
+      "markers": ["mod/.reylo.yaml", "mod/.reylo.yml", "mod/reylo/schema.sql", "mod/reylo/migrations", "mod/reylo/reylo.lock", ".reylo.yaml", ".reylo.yml"]
     },
     {
-      "case": "a project file below a workspace package's manifest is refused, though the package takes its repository's project",
+      "case": "a folder of a workspace package has its own project, though the package takes its repository's",
       "tree": { "package.json": "{}", ".reylo.yaml": "direct_url: postgres://h/repo\n", "packages/db/package.json": "{}", "packages/db/sql/.reylo.yaml": "direct_url: postgres://h/db\n", "packages/db/sql/q.sql": "select 1" },
       "from": "packages/db/sql",
       "package": "packages/db",
-      "file": ".reylo.yaml",
-      "error": ".reylo.yaml is not read: Reylo reads the project file beside ../package.json; move it there, or name it in REYLO_CONFIG."
+      "file": "packages/db/sql/.reylo.yaml",
+      "root": "packages/db/sql",
+      "source": "\"direct_url\" in .reylo.yaml",
+      "markers": ["packages/db/sql/.reylo.yaml", "packages/db/sql/.reylo.yml"]
     },
     {
       "case": "a workspace package with migrations of its own is a project of its own, which reads them",
@@ -184,7 +257,7 @@
       "root": "packages/a",
       "source": null,
       "missing": "No database URL: set DATABASE_URL in the environment, .env.local or .env, or \"direct_url\" in .reylo.yaml.",
-      "markers": ["packages/a/.reylo.yaml", "packages/a/.reylo.yml", "packages/a/reylo/schema.sql", "packages/a/reylo/migrations", "packages/a/reylo/reylo.lock", ".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"]
+      "markers": ["packages/a/.reylo.yaml", "packages/a/.reylo.yml", "packages/a/reylo/schema.sql", "packages/a/reylo/migrations", "packages/a/reylo/reylo.lock", "packages/.reylo.yaml", "packages/.reylo.yml", ".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"]
     },
     {
       "case": "a dependency in node_modules never takes the app's project",
@@ -195,7 +268,7 @@
       "root": "node_modules/@scope/lib",
       "source": null,
       "missing": "No database URL: set DATABASE_URL in the environment, .env.local or .env, or \"direct_url\" in .reylo.yaml.",
-      "markers": ["node_modules/@scope/lib/.reylo.yaml", "node_modules/@scope/lib/.reylo.yml", "node_modules/@scope/lib/reylo/schema.sql", "node_modules/@scope/lib/reylo/migrations", "node_modules/@scope/lib/reylo/reylo.lock"]
+      "markers": ["node_modules/@scope/lib/.reylo.yaml", "node_modules/@scope/lib/.reylo.yml", "node_modules/@scope/lib/reylo/schema.sql", "node_modules/@scope/lib/reylo/migrations", "node_modules/@scope/lib/reylo/reylo.lock", "node_modules/@scope/.reylo.yaml", "node_modules/@scope/.reylo.yml"]
     },
     {
       "case": "outside any manifest, the nearest project file at or above",
@@ -205,7 +278,7 @@
       "file": "x/.reylo.yaml",
       "root": "x",
       "source": "\"direct_url\" in ../.reylo.yaml",
-      "markers": []
+      "markers": ["x/db/.reylo.yaml", "x/db/.reylo.yml", "x/.reylo.yaml", "x/.reylo.yml"]
     }
   ]
 }

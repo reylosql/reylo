@@ -18,7 +18,7 @@ import { readSqlFile } from "./sql-text.ts";
 import { dirname, join, relative, sep } from "node:path";
 import { anyEngine, MissingEngine, REYLO_VERSION, type Engine } from "./engine.ts";
 import { projectFileReader, type DeployFiles } from "./migrate-host.ts";
-import { resolveProject } from "./project.ts";
+import { projectMarkers, resolveProject } from "./project.ts";
 import type { Migration } from "./migrate.ts";
 import { canonical, normalized } from "./migration-text.ts";
 
@@ -209,7 +209,7 @@ export async function projectMigrations(root: string, env: Record<string, string
   const oldPath = join(dir, "reylo-lock.yaml");
   const schemaPath = join(dir, "schema.sql");
   // The project's own files and its env files, whose variables may name the directory or what the deploy leaves out.
-  const watched = [...new Set([...project.watched, lockPath, oldPath, schemaPath])];
+  const watched = [...new Set([...project.watched, ...projectMarkers(root, env), lockPath, oldPath, schemaPath])];
   // The migrations directory, whose added and removed files change what is read as much as an edit does.
   const dirs = [migrationsDir];
   // A project file that couldn't be read may name another directory, whose migrations these aren't,
@@ -299,7 +299,7 @@ export async function projectFiles(root: string, reader?: Pick<Engine, "call">, 
   const oldPath = join(dir, "reylo-lock.yaml");
   const schemaPath = join(dir, "schema.sql");
   // The project's own files and its env files, whose variables may name the directory or what the deploy leaves out.
-  const watched = [...new Set([...project.watched, lockPath, oldPath, schemaPath])];
+  const watched = [...new Set([...project.watched, ...projectMarkers(root, env), lockPath, oldPath, schemaPath])];
   // The migrations directory, whose added and removed files change what is read as much as an edit does.
   const dirs = [migrationsDir];
   // A project file that couldn't be read may name another directory, whose migrations these aren't,
