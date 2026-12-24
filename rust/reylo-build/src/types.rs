@@ -1855,7 +1855,8 @@ impl Types {
     }
 
     fn any_value(&self, label: &str) -> syn::Error {
-        syn::Error::new(self.span, format!("{label} may hold a value of any type: cast it in the statement to the one it holds, as `cast({label} as integer)`, or `cast({label} as text)` for a date or other text"))
+        let (integer, text) = if self.dialect == Dialect::Mysql { ("signed", "char") } else { ("integer", "text") };
+        syn::Error::new(self.span, format!("{label} may hold a value of any type: cast it in the statement to the one it holds, as `cast({label} as {integer})`, or `cast({label} as {text})` for a date or other text"))
     }
 
     fn unsupported(&self, label: &str, t: &Type, hint: &str) -> syn::Error {
@@ -2610,7 +2611,12 @@ mod tests {
                 assert!(error.starts_with(&format!("c is declared {name}, ")) && error.ends_with(&format!("cast it in the statement to the one it holds, {casts}")), "{error}");
             }
         }
-        // A parameter is written as the statement writes it, and a row's member by its type there.
+        // A value of no known type is cast to a type each database has a cast to.
+        for (dialect, casts) in [(Dialect::Sqlite, "as `cast(c as integer)`, or `cast(c as text)`"), (Dialect::Mysql, "as `cast(c as signed)`, or `cast(c as char)`")] {
+            let error = column(dialect, Type::unknown()).unwrap_err();
+            assert!(error.contains(casts), "{error}");
+        }
+        // A parameter is written with a colon, and a row's member by its type there.
         let mut types = Types::new(Dialect::Sqlite, Options::default(), BTreeMap::new(), Span::call_site(), false);
         let mut param = |t: &Type, name: &str| types.param(t, false, name).map(|(s, _)| s.ty().to_string()).map_err(|e| e.to_string());
         assert!(param(&declared("DATE"), "since").unwrap_err().contains("as `cast(:since as text)`, or `cast(:since as integer)`"));
