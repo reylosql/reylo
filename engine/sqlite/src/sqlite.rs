@@ -7039,6 +7039,7 @@ mod tests {
             ("select u.id from users u, (select user_id from posts where id = :id and title < datetime('now')) p where u.id = p.user_id", "at_most_one"),
             // Any other lookup may find another row: SQLite may run one again for each row before it.
             ("select u.id from users u, (select user_id from posts where title < datetime('now', body) order by id desc limit 1) p where u.id = p.user_id", "many"),
+            ("select u.id from users u, (select user_id from posts where title < datetime('now', body) order by id desc limit 1) p where u.id = p.user_id limit 1", "at_most_one"),
             ("select distinct p.n from users u join (select user_id, count(*) as n from posts where user_id = 1 and title < datetime('now', body) group by user_id) p", "many"),
             ("select u.id from users u, (select max(user_id) as id from posts where title < datetime('now', body)) p where u.id = p.id", "many"),
             ("select u.id from users u, (select user_id from posts order by random() limit 1) p where u.id = p.user_id", "many"),
