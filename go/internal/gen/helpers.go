@@ -356,6 +356,97 @@ func reyloUUIDArg[T uuid.UUID | *uuid.UUID](v T) any {
 	return nil
 }
 `},
+	"reyloDeclared": {imports: []string{"database/sql", "fmt", "strings"}, src: `// reyloParam is a parameter's value and the type SQL Server is told it has.
+type reyloParam struct {
+	typ   string
+	value any
+}
+
+// reyloDeclared is the arguments of sp_executesql for a statement, whose @types declares each parameter as
+// the type the statement gives it. go-mssqldb would declare the type of its Go value: a varchar column
+// compared with an nvarchar can match other rows, and reads every row to find them.
+func reyloDeclared(statement string, params ...reyloParam) []any {
+	types := make([]string, len(params))
+	args := []any{sql.Named("statement", statement), nil}
+	for i, p := range params {
+		name := fmt.Sprintf("p_%d", i+1)
+		types[i] = "@" + name + " " + p.typ
+		args = append(args, sql.Named(name, p.value))
+	}
+	args[1] = sql.Named("types", strings.Join(types, ", "))
+	return args
+}
+`},
+	"reyloSized": {imports: []string{"fmt"}, needs: []string{"reyloDeclared"}, src: `// reyloSized declares a value of a type that holds up to n, 0 for no bound: as its max where the value is
+// longer, which SQL Server would otherwise cut to n without an error. An empty one is a max too, as
+// go-mssqldb declares it, since what it is joined to is then not cut at 8000 bytes.
+func reyloSized(typ string, n, length int, value any) reyloParam {
+	if n == 0 || length == 0 || length > n {
+		return reyloParam{typ + "(max)", value}
+	}
+	return reyloParam{fmt.Sprintf("%s(%d)", typ, n), value}
+}
+`},
+	"reyloVarBinary": {needs: []string{"reyloSized"}, src: `// reyloVarBinary declares bytes of a column that holds up to n.
+func reyloVarBinary(n int, v []byte) reyloParam { return reyloSized("varbinary", n, len(v), v) }
+`},
+	"reyloNVarChar": {imports: []string{"unicode/utf16"}, needs: []string{"reyloSized"}, src: `// reyloNVarChar declares text of a column that holds up to n UTF-16 code units.
+func reyloNVarChar(n int, v *string) reyloParam {
+	if v == nil {
+		return reyloSized("nvarchar", n, 0, nil)
+	}
+	length := 0
+	for _, r := range *v {
+		length += utf16.RuneLen(r)
+	}
+	return reyloSized("nvarchar", n, length, *v)
+}
+`},
+	"reyloVarChar": {imports: []string{"unicode/utf8"}, needs: []string{"reyloNVarChar"}, src: `// reyloVarChar declares text of a column that holds up to n bytes. Text past ASCII goes as an nvarchar,
+// since a varchar parameter is in the database's code page, which may not be the column's.
+func reyloVarChar(n int, v *string) reyloParam {
+	if v == nil {
+		return reyloSized("varchar", n, 0, nil)
+	}
+	for i := range len(*v) {
+		if (*v)[i] >= utf8.RuneSelf {
+			return reyloNVarChar(4000, v)
+		}
+	}
+	if len(*v) > 4000 {
+		// What a varchar(8000) is added to is cut at 8000 bytes without an error, and a varchar(max)'s isn't.
+		n = 0
+	}
+	return reyloSized("varchar", n, len(*v), *v)
+}
+`},
+	"reyloDateTime": {imports: []string{"time"}, needs: []string{"reyloDeclared"}, src: `// reyloDateTime declares a date, a datetime or a smalldatetime, whose value reyloWallClockArg gives: as a
+// datetime2 where the type doesn't hold the value, which SQL Server would otherwise round to one it does,
+// or refuse.
+func reyloDateTime(typ string, v any) reyloParam {
+	t, ok := v.(time.Time)
+	if !ok {
+		return reyloParam{typ, nil}
+	}
+	held := false
+	switch {
+	case t.Year() > 9999:
+		// go-mssqldb sends the last instant of 9999 for it.
+	case typ == "date":
+		held = t.Equal(t.Truncate(24 * time.Hour))
+	case typ == "datetime":
+		// Its ticks are 1/300 of a second, which go-mssqldb reads to the millisecond: .000, .003 and .007.
+		tick := t.Nanosecond() / 1e6 % 10
+		held = t.Year() >= 1753 && t.Nanosecond()%1e6 == 0 && (tick == 0 || tick == 3 || tick == 7)
+	case typ == "smalldatetime":
+		held = t.Year() >= 1900 && t.Before(time.Date(2079, 6, 7, 0, 0, 0, 0, time.UTC)) && t.Equal(t.Truncate(time.Minute))
+	}
+	if !held {
+		typ = "datetime2"
+	}
+	return reyloParam{typ, t}
+}
+`},
 	"JSONFloat": {imports: []string{"encoding/json", "errors", "fmt", "math", "strconv"}, src: `// JSONFloat is a float inside a JSON document: a number, which may be past float64's range where
 // SQLite writes an infinity, or the text "NaN", "Infinity" or "-Infinity", as Postgres writes them.
 type JSONFloat float64

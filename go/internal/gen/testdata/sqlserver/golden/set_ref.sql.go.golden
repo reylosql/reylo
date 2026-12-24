@@ -4,7 +4,6 @@ package db
 
 import (
 	"context"
-	"database/sql"
 
 	"github.com/google/uuid"
 )
@@ -19,7 +18,7 @@ type SetRefQuery struct {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q SetRefQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	res, err := db.ExecContext(ctx, setRefSQL, sql.Named("p_1", reyloUUIDArg(q.Ref)), sql.Named("p_2", q.ID))
+	res, err := db.ExecContext(ctx, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2 /* set_ref.sql */", reyloDeclared(setRefSQL, reyloParam{"uniqueidentifier", reyloUUIDArg(q.Ref)}, reyloParam{"int", q.ID})...)
 	if err != nil {
 		return 0, err
 	}

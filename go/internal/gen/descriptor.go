@@ -49,7 +49,8 @@ type Type struct {
 	Infinity     bool        `json:"infinity"`
 	NaN          bool        `json:"nan"`
 	Distinct     bool        `json:"distinct"`
-	Size         *Size       `json:"size"` // an array's: how many elements it holds
+	Encoding     string      `json:"encoding"` // a string's character set, where it isn't any Unicode text
+	Size         *Size       `json:"size"`     // how many elements an array holds, or characters or bytes a string or bytes do
 	Element      *Slot       `json:"element"`
 	Of           *Type       `json:"type"` // an enum's: the kind its values are
 	Fields       []Slot      `json:"fields"`
@@ -59,9 +60,10 @@ type Type struct {
 	Schema json.RawMessage `json:"schema"`
 }
 
-// Size is how many elements an array holds; exactly Exact where it is known.
+// Size is how many elements, characters or bytes a value holds: exactly Exact, or at most Max, where known.
 type Size struct {
 	Exact *int64 `json:"exact"`
+	Max   *int64 `json:"max"`
 }
 
 type EnumValue struct {

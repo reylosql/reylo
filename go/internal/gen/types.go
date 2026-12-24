@@ -36,7 +36,7 @@ func newPkg(name string, t target) *pkg {
 	} else {
 		shared = append(shared, "ErrTooManyRows", "reyloExactlyOne", "reyloCollect", "reyloCloseRows")
 	}
-	shared = append(shared, "reyloJSONValue")
+	shared = append(shared, "reyloJSONValue", "reyloParam")
 	for h := range helpers {
 		shared = append(shared, h)
 	}
