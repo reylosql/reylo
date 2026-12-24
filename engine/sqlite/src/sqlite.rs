@@ -29,6 +29,10 @@ use reylo_engine_core::literal::{narrow, narrow_inside, Literal};
 #[derive(Debug, Clone, PartialEq)]
 enum Ty {
     Scalar { name: String },
+    /// A `numeric` scalar that is a column's value as it is, under the type its table declares, as
+    /// written (`DATE`, `uuid`, `BOOLEAN`): what a parameter beside it is, and what a value passed
+    /// on (`max(created_at)`) still is. Two of different names are both `numeric` ([`one_name`]).
+    Declared { name: String },
     Object { fields: Vec<TyField> },
     List { of: Box<Ty>, nullable_items: bool },
     /// A JSON array of exactly these values, in this order, each with whether it may be null.
@@ -901,9 +905,13 @@ fn descriptor(ty: &Ty, declared: Option<&str>, computed: bool, exact: bool) -> T
     let declared = declared.map(str::trim).filter(|d| !d.is_empty()).filter(|d| match ty {
         Ty::Scalar { name } if name == "bool" => is_boolean_declared(d),
         Ty::Scalar { .. } => !is_boolean_declared(d) && (column_type(d, affinity(d), false) == *ty || lax(column_type(d, affinity(d), false)) == *ty),
+        Ty::Declared { name } => name == d && !is_boolean_declared(d),
         _ => false,
     });
     match ty {
+        // A truth value is one by the analysis alone ([`Analyzer::truth`]), as `bool`: any other
+        // value of a BOOLEAN column's (`max(done)`) stays a number.
+        Ty::Declared { name } => stored("numeric").named(declared.unwrap_or(if is_boolean_declared(name) { "NUMERIC" } else { name })),
         Ty::Scalar { name } if name == "bool" && computed => Type::boolean(),
         Ty::Scalar { name } if name == "bool" => stored("numeric").named(declared.unwrap_or("BOOLEAN")),
         Ty::Scalar { name } => match (declared, name.as_str()) {
@@ -1035,9 +1043,44 @@ fn column_type(declared: &str, aff: &str, strict: bool) -> Ty {
         Ty::Unknown
     } else if aff == "integer" && is_int8_declared(declared) {
         Ty::Scalar { name: "int8".into() }
+    } else if aff == "numeric" {
+        Ty::Declared { name: declared.to_string() }
     } else {
         affinity_type(aff)
     }
+}
+
+/// A type without the name its column declares: `numeric` for a [`Ty::Declared`], any other as it is.
+fn undeclared(t: &Ty) -> Ty {
+    if matches!(t, Ty::Declared { .. }) { affinity_type("numeric") } else { t.clone() }
+}
+
+/// The one type two are where they differ in no more than their columns' declared names: that type,
+/// under the name where both declare one, in whichever case each table writes it, and under none
+/// where they don't, since either's name would be wrong for the other's value.
+fn one_name(a: &Ty, b: &Ty) -> Option<Ty> {
+    match (a, b) {
+        (Ty::Declared { name: x }, Ty::Declared { name: y }) if x.eq_ignore_ascii_case(y) => Some(a.clone()),
+        _ if a == b => Some(a.clone()),
+        _ => Some(undeclared(a)).filter(|t| *t == undeclared(b)),
+    }
+}
+
+/// The type of a value compared with one of each: the first's, under its column's declared name only
+/// where the other, if its type is known, is of that name too ([`one_name`]).
+fn beside(first: &Ty, other: &Ty) -> Ty {
+    if matches!(other, Ty::Unknown) { first.clone() } else { one_name(first, other).unwrap_or_else(|| undeclared(first)) }
+}
+
+/// The type of a value compared with several at once, as `:x IN (a, b)` and `:x BETWEEN a AND b`
+/// compare one ([`beside`]). The others are read only while a name stands.
+fn first_of(mut facts: impl Iterator<Item = Fact>) -> Option<Fact> {
+    let mut first = facts.next()?;
+    while matches!(first.ty, Ty::Declared { .. }) {
+        let Some(other) = facts.next() else { break };
+        first.ty = beside(&first.ty, &other.ty);
+    }
+    Some(first)
 }
 
 /// Whether a declared type names a 64-bit integer: `BIGINT`, `INT8` or `UNSIGNED BIG INT`, the
@@ -1061,6 +1104,7 @@ fn affinity_type(aff: &str) -> Ty {
 fn scalar_name(t: &Ty) -> Option<&str> {
     match t {
         Ty::Scalar { name } => Some(name.as_str()),
+        Ty::Declared { .. } => Some("numeric"),
         _ => None,
     }
 }
@@ -1156,8 +1200,8 @@ fn shared(facts: &[&Fact]) -> Ty {
     if known.len() < facts.len() && known.iter().any(|t| is_built(t)) {
         return Ty::Scalar { name: "text".into() };
     }
-    if known.iter().all(|t| t == first) {
-        return (*first).clone();
+    if let Some(ty) = known.iter().try_fold((*first).clone(), |ty, t| one_name(&ty, t)) {
+        return ty;
     }
     if let Some(ty) = widened(&known).filter(is_built) {
         return ty;
@@ -1395,7 +1439,7 @@ fn in_json(t: &Ty) -> Ty {
         // Nothing refuses a 64-bit column's REAL inside a document.
         Some("int8") => Ty::Scalar { name: LAX.into() },
         Some(WIDE) => Ty::Scalar { name: "integer".into() },
-        Some("integer" | "real" | "text" | "numeric" | "blob" | LAX | "number") => t.clone(),
+        Some("integer" | "real" | "text" | "numeric" | "blob" | LAX | "number") => undeclared(t),
         _ => Ty::Unknown,
     }
 }
@@ -2335,10 +2379,8 @@ impl Analyzer<'_> {
         // A column SQLite 3.54 reads from t and an app's earlier SQLite from the columns of
         // `merged_from`: t's type where each of those is of it, else of either type, unknown.
         let own = self.own_column(n, scope);
-        if n.merged_from.iter().any(|m| self.own_column(m, scope).ty != own.ty) {
-            return Fact::unknown();
-        }
-        own
+        let ty = n.merged_from.iter().try_fold(own.ty.clone(), |ty, m| one_name(&ty, &self.own_column(m, scope).ty));
+        ty.map_or_else(Fact::unknown, |ty| Fact { ty, ..own })
     }
 
     fn own_column(&self, n: &Node, scope: &ScopeStack) -> Fact {
@@ -3506,9 +3548,14 @@ impl Analyzer<'_> {
         }
         // The tree was prepared over the `?n` rewrite (see `analyze`): SQLite's `?k` is the lexer's
         // k-th parameter, whatever the author wrote.
-        let mut typed: HashMap<&str, &Fact> = HashMap::new();
+        // One written more than once is of its first use's type, named only where its uses agree
+        // ([`one_name`]); uses of two types are compared, and refused, in `uses.rs`.
+        let mut typed: HashMap<&str, Fact> = HashMap::new();
         for (name, fact, _) in found.iter().filter(|(_, f, _)| !matches!(f.ty, Ty::Unknown)) {
-            typed.entry(name.as_str()).or_insert(fact);
+            let first = typed.entry(name.as_str()).or_insert_with(|| fact.clone());
+            if let Some(ty) = one_name(&first.ty, &fact.ty) {
+                first.ty = ty;
+            }
         }
         let mut bound = HashMap::new();
         // A parameter written once takes an identity where every place the walk finds it has that
@@ -3533,13 +3580,18 @@ impl Analyzer<'_> {
             .enumerate()
             .map(|(k, name)| {
                 let numbered = format!("?{}", k + 1);
-                let fact = typed.get(numbered.as_str()).map(|f| (*f).clone()).unwrap_or_else(Fact::unknown);
+                let fact = typed.get(numbered.as_str()).cloned().unwrap_or_else(Fact::unknown);
                 // As it is bound ([`bound_as`]), which is what its value is wherever the statement hands it back.
                 let ty = bound_as(&fact.ty);
                 bound.insert(numbered.clone(), ty.clone());
                 let fact = Fact { ty, ..fact };
                 let nullable = fills.get(&numbered).copied().unwrap_or(false) || self.nullable_params.contains(&numbered);
-                let ty = if scalar_name(&fact.ty) == Some("int8") { int64().named("BIGINT") } else { descriptor(&fact.ty, None, false, false) };
+                let ty = match &fact.ty {
+                    // Named by its column's declared type, a BOOLEAN's too: it takes what the column returns.
+                    Ty::Declared { name } => stored("numeric").named(name),
+                    ty if scalar_name(ty) == Some("int8") => int64().named("BIGINT"),
+                    ty => descriptor(ty, None, false, false),
+                };
                 let identity = places.get(numbered.as_str()).copied().flatten().filter(|_| written.get(name.as_str()) == Some(&1)).cloned();
                 let ty = kept.get(&numbered).and_then(|values| narrow(&ty, values)).unwrap_or(ty);
                 Param { nullable, identity, ..Param::new(name.clone(), ty) }
@@ -3716,13 +3768,13 @@ impl Analyzer<'_> {
                     // `(created_at, id) IN (SELECT …)`: SQLite writes a list of row values as
                     // a VALUES subquery, which the left side types (see the select walk below).
                     Position::Left if is_vector(&n.left) => n.select.as_deref().map_or(Ctx::None, |s| Ctx::Row(self.select_columns(s, scope))),
-                    Position::Left => Ctx::Typed(n.list.first().map(|x| self.type_of(x, scope)).or_else(|| n.select.as_deref().map(|s| self.select_column(s, 0, scope)))),
+                    Position::Left => Ctx::Typed(first_of(n.list.iter().map(|x| self.type_of(x, scope))).or_else(|| n.select.as_deref().map(|s| self.select_column(s, 0, scope)))),
                     Position::List(_) => Ctx::Typed(sibling(&n.left)),
                     _ => Ctx::None,
                 },
                 "between" => match slot {
                     Position::Left if is_vector(&n.left) => Ctx::Row(self.rows(&n.list.iter().collect::<Vec<_>>(), scope)),
-                    Position::Left => Ctx::Typed(n.list.first().map(|x| self.type_of(x, scope))),
+                    Position::Left => Ctx::Typed(first_of(n.list.iter().map(|x| self.type_of(x, scope)))),
                     Position::List(_) => match n.left.as_deref().and_then(|l| self.row(l, scope)) {
                         Some(row) if is_vector(&n.left) => Ctx::Row(row),
                         _ => Ctx::Typed(sibling(&n.left)),
@@ -3749,8 +3801,9 @@ impl Analyzer<'_> {
                         Position::Left => sibling(&n.right),
                         _ => sibling(&n.left),
                     };
+                    // A number, not a value of the column beside it: `placed_on - :days`.
                     Ctx::Typed(Some(match other {
-                        Some(f) if is_numeric(&f.ty) => f,
+                        Some(f) if is_numeric(&f.ty) => Fact { ty: undeclared(&f.ty), ..f },
                         _ => Fact::new("real", true),
                     }))
                 }
@@ -3848,7 +3901,7 @@ impl Analyzer<'_> {
     }
 
     /// The type at each place of several row values (BETWEEN's bounds, a CASE's WHEN values):
-    /// the first that has one there.
+    /// the first that has one there ([`beside`]).
     fn rows(&self, values: &[&Node], scope: &ScopeStack) -> Vec<Option<Fact>> {
         let mut out: Vec<Option<Fact>> = Vec::new();
         for row in values.iter().filter_map(|v| self.row(v, scope)) {
@@ -3856,8 +3909,10 @@ impl Analyzer<'_> {
                 if i >= out.len() {
                     out.push(None);
                 }
-                if out[i].as_ref().is_none_or(|known| matches!(known.ty, Ty::Unknown)) {
-                    out[i] = f;
+                match (&mut out[i], f) {
+                    (Some(known), Some(f)) if !matches!(known.ty, Ty::Unknown) => known.ty = beside(&known.ty, &f.ty),
+                    (Some(known), None) if !matches!(known.ty, Ty::Unknown) => {}
+                    (place, f) => *place = f,
                 }
             }
         }
@@ -7305,12 +7360,12 @@ mod tests {
         let params = |a: &Analysis| a.params.iter().map(|p| (affinity_of(&p.ty).unwrap_or("unknown").to_string(), p.nullable)).collect::<Vec<_>>();
         let typed = |types: &[&str]| types.iter().map(|t| (t.to_string(), false)).collect::<Vec<_>>();
         // A select-list parameter takes its target column's type; one the WHERE compares, the
-        // column's: `bool` is a declared type of NUMERIC affinity, a number or a text.
+        // column's, by its declared name: `bool` takes the truth value the column returns.
         // A bare one written to a column that may hold NULL takes NULL, as in a VALUES row.
         let got = a("insert into foo (name, meta) select name, ? from bar where ready = ?");
         assert_eq!((got.kind.map_or("", StatementKind::as_str), got.cardinality.as_str()), ("insert", "none"));
-        assert_eq!(params(&got), [("text".to_string(), true), ("numeric".to_string(), false)]);
-        assert_eq!(params(&a("select name from bar where ready = ?")), typed(&["numeric"]));
+        assert_eq!(params(&got), [("text".to_string(), true), ("bool".to_string(), false)]);
+        assert_eq!(params(&a("select name from bar where ready = ?")), typed(&["bool"]));
         // Without a column list, through an expression, in every arm of a compound, and under a
         // LIMIT; only a bare column of the one SELECT is a value written whole.
         assert_eq!(params(&a("insert into foo select :n, :m, :k from bar")), [("text".to_string(), false), ("text".to_string(), true), ("integer".to_string(), true)]);
@@ -8168,6 +8223,58 @@ mod tests {
         assert_ne!(affinity_of(&r.analysis.columns[0].ty), Some("bool"));
         let r = analyze_ddl("select done from flags union all select id > 1 from flags", &ddl, &Extras::default());
         assert_eq!(affinity_of(&r.analysis.columns[0].ty), Some("bool"));
+    }
+
+    #[test]
+    fn a_value_of_a_numeric_column_keeps_the_name_its_table_declares() {
+        let ddl = vec![
+            "CREATE TABLE events (id uuid PRIMARY KEY NOT NULL, day DATE NOT NULL, at timestamptz NOT NULL, ended timestamptz, price DECIMAL(10, 2), done BOOLEAN NOT NULL)".to_string(),
+            "CREATE TABLE owners (id uuid NOT NULL, event uuid, day DATETIME NOT NULL, done bool)".to_string(),
+        ];
+        let analysis = |sql: &str| {
+            let a = analyze_ddl(sql, &ddl, &Extras::default()).analysis;
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            a
+        };
+        let label = |t: &Type| t.label.clone().unwrap_or_default();
+        let params = |sql: &str| analysis(sql).params.iter().map(|p| label(&p.ty)).collect::<Vec<_>>();
+        let columns = |sql: &str| analysis(sql).columns.iter().map(|c| label(&c.ty)).collect::<Vec<_>>();
+        // A parameter is of the column it is compared with or written to, in the name's own case.
+        assert_eq!(params("select 1 from events where id = :id and at > :at and day in (:day) and price < :price and done = :done"), ["uuid", "timestamptz", "DATE", "DECIMAL(10, 2)", "BOOLEAN"]);
+        assert_eq!(params("select 1 from events where at between :from and :to"), ["timestamptz", "timestamptz"]);
+        assert_eq!(params("insert into events (id, day, at, done) values (:id, :day, :at, :done)"), ["uuid", "DATE", "timestamptz", "BOOLEAN"]);
+        assert_eq!(params("update events set ended = coalesce(:ended, ended), done = :done"), ["timestamptz", "BOOLEAN"]);
+        // One used beside columns of two names is of neither, in either order, and of a name both
+        // tables declare in their own case. One arithmetic takes is a number.
+        assert_eq!(params("select 1 from events e, owners o where e.day = :day and o.day = :day"), ["NUMERIC"]);
+        assert_eq!(params("select 1 from events e, owners o where o.day = :day and e.day = :day"), ["NUMERIC"]);
+        assert_eq!(params("select 1 from events e, owners o where e.id = :id and o.event = :id and o.id = :id"), ["uuid"]);
+        assert_eq!(params("select day - :days from events"), ["NUMERIC"]);
+        // So is one compared with several at once: of the name they share, in either order.
+        assert_eq!(params("select 1 from events where :a in (at, ended) and :b between at and ended and :c in (done, null)"), ["timestamptz", "timestamptz", "BOOLEAN"]);
+        assert_eq!(params("select 1 from events where :a in (done, price) and :b in (price, done) and :c between day and at"), ["NUMERIC"; 3]);
+        assert_eq!(params("select 1 from events where (:a, :b) between (at, day) and (ended, ended)"), ["timestamptz", "NUMERIC"]);
+        // So is a value passed on whole; one of two names, or computed, is not.
+        assert_eq!(columns("select max(at) as a, coalesce(ended, at) as b, case when done then at end as c, (select at from events) as d from events"), ["timestamptz"; 4]);
+        assert_eq!(columns("select at from events union all select ended from events"), ["timestamptz"]);
+        assert_eq!(columns("select coalesce(ended, day) as a, coalesce(ended, 0) as b from events"), ["NUMERIC", "NUMERIC"]);
+        assert_eq!(columns("select at from events union all select day from owners"), ["NUMERIC"]);
+        // A truth value is one by the analysis, so another value of a BOOLEAN column's is a number.
+        assert_eq!(columns("select max(done) as m from events"), ["NUMERIC"]);
+        // An ID and a declared name are apart: each of a statement's values has its own.
+        let ids = vec!["CREATE TABLE tasks (id INTEGER PRIMARY KEY, done BOOLEAN NOT NULL, due DATE)".to_string()];
+        for sql in ["select id, done from tasks where id = :id and done = :done", "select id, done from tasks where done = :done and id = :id"] {
+            let a = analyze_ddl(sql, &ids, &Extras::default()).analysis;
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            let mut found: Vec<_> = a.params.iter().map(|p| (p.name.as_str(), label(&p.ty) == "BOOLEAN", p.identity.as_deref())).collect();
+            found.sort();
+            assert_eq!(found, [("done", true, None), ("id", false, Some("main.tasks.id"))], "{sql}");
+            assert_eq!(a.columns.iter().map(|c| c.identity.as_deref()).collect::<Vec<_>>(), [Some("main.tasks.id"), None], "{sql}");
+        }
+        // A column merged of two is of a name both declare.
+        assert_eq!(columns("select id from events right join owners using (id)"), ["uuid"]);
+        assert_eq!(columns("select a.* from (select id from events) a right join (select id from owners) b using (id)"), ["uuid"]);
+        assert_eq!(columns("select a.* from (select day from events) a right join (select day from owners) b using (day)"), ["NUMERIC"]);
     }
 
     /// A type as src/render.ts writes a SQLite one, compactly: the value `.run()` returns at the

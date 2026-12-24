@@ -142,6 +142,9 @@ test("SQLite: an INTEGER is a number, exact or an error; a NUMERIC whichever the
   // The driver binds a number for an INTEGER, and the run time a truth value as 1 or 0.
   assert.equal(renderParamType(lite("integer"), "sqlite"), "number");
   assert.equal(renderParamType(lite("numeric"), "sqlite"), "number | string | boolean");
+  // A BOOLEAN column stores what a NUMERIC one does; a structured parameter's member is cast, so it takes no text.
+  assert.equal(renderParamType(lite("bool"), "sqlite"), "number | string | boolean");
+  assert.equal(renderParamType(lite("bool"), "sqlite", true), "boolean | number");
 });
 
 // Each column type beside the type the engine gives a parameter compared with that column, as
@@ -150,7 +153,7 @@ test("SQLite: an INTEGER is a number, exact or an error; a NUMERIC whichever the
 // MySQL describes every integer context as a BIGINT and a BIT one as BIT, so the engine types a
 // parameter by the column it is compared with (engine/mysql `column_types`), and keeps the
 // prepare's (`int4`, `bool|bytea`) for an expression; SQLite types a parameter by the column's
-// affinity, a BOOLEAN column's being NUMERIC.
+// affinity, one of NUMERIC affinity (a BOOLEAN's or a DATE's) under the column's declared name.
 const composite: EngineType = record([field("name", pg("text"), true)], "public.user_in");
 const mood = enumOf("public.mood", ["ok", "sad"]);
 const ROUND_TRIPS: Record<"postgres" | "mysql" | "sqlite", [column: EngineType, param: EngineType][]> = {
@@ -180,8 +183,7 @@ const ROUND_TRIPS: Record<"postgres" | "mysql" | "sqlite", [column: EngineType, 
     [my("set"), my("set")],
   ],
   sqlite: [
-    ...["integer", "int8", "real", "text", "blob", "numeric"].map((n): [EngineType, EngineType] => [lite(n), lite(n)]),
-    [lite("bool"), lite("numeric")],
+    ...["integer", "int8", "real", "text", "blob", "numeric", "bool"].map((n): [EngineType, EngineType] => [lite(n), lite(n)]),
     [{ kind: "unknown" }, { kind: "unknown" }],
   ],
 };

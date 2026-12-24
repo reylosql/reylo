@@ -6649,7 +6649,7 @@
           }
         },
         "rust": {
-          "error": "raw may hold a value of any type: cast it in the statement, as `cast(raw as integer)`"
+          "error": "raw may hold a value of any type: cast it in the statement to the one it holds, as `cast(raw as integer)`, or `cast(raw as text)` for a date or other text"
         }
       }
     },
@@ -6680,7 +6680,7 @@
           }
         },
         "rust": {
-          "error": "mixed may hold a value of any type: cast it in the statement, as `cast(mixed as integer)`"
+          "error": "mixed may hold a value of any type: cast it in the statement to the one it holds, as `cast(mixed as integer)`, or `cast(mixed as text)` for a date or other text"
         }
       }
     },

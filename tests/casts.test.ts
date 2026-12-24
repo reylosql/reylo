@@ -90,6 +90,8 @@ test("SQLite: an integer parameter and a BOOLEAN column's truth value bind as th
     const ready = await built(root, "file:./app.db", "ready", "select id, typeof(:ready) as t from posts where ready = :ready");
     assert.deepEqual(plain(await on(db).run(ready.query, { ready: true })), [{ id: 1, t: "integer" }]);
     assert.deepEqual(plain(await on(db).run(ready.query, { ready: false })), [{ id: 2, t: "integer" }]);
+    // The column's NUMERIC affinity compares a text of digits as its number.
+    assert.deepEqual(plain(await on(db).run(ready.query, { ready: "1" })), [{ id: 1, t: "text" }]);
   } finally {
     db.close();
     await closeSessions();

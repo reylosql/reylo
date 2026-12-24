@@ -2250,7 +2250,7 @@ test("sqlite: sql.js's Database answers at once, its statements read row by row 
 test("sqlite: a parameter typed as an integer, and a truth value, bind as the INTEGER the same value written in the statement is, on every driver", { skip: existsSync(join(DRIVERS, "sql.js")) ? false : "lab/drivers is not installed" }, async () => {
   const integer = liteType("integer");
   const level: EngineType = { kind: "enum", type: integer, values: [{ value: "1" }, { value: "2" }] };
-  // A parameter beside a BOOLEAN column is NUMERIC, which may be a REAL, so only a truth value there is an INTEGER.
+  // A parameter beside a BOOLEAN column is BOOLEAN, which may be a REAL, so only a truth value there is an INTEGER.
   const sql = "select typeof(:n) as t, 7 / :n as q, json_object('n', :n) as j, typeof(:b) as tb, typeof(:e) as te, typeof(:r) as tr, typeof(:u) as tu, typeof(:f) as tf";
   const q: QueryModule<"sqlite"> = { dialect: "sqlite", sql, params: ["n", "b", "e", "r", "u", "f"], inputs: { n: { type: integer }, b: { type: { kind: "boolean" } }, e: { type: level }, r: { type: liteType("real") }, u: { type: oneOf(integer, liteType("text")) }, f: { type: liteType("bool") } } };
   const params = { n: 2, b: true, e: 1, r: 2, u: 2, f: false };

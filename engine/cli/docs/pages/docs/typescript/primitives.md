@@ -138,7 +138,8 @@ Reylo decodes values itself so every driver agrees: 64-bit integers are `bigint`
 | `BLOB` | `Vec<u8>` |
 | `BOOLEAN`, `BOOL` | `bool` |
 | A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `EXISTS`, `NOT`, `AND`, `OR` | `bool` |
-| `NUMERIC`, `DATE`, `DATETIME` | not yet: cast it, as `cast(x as real)` |
+| `NUMERIC` | not yet: cast it, as `cast(x as real)` |
+| `DATE`, `DATETIME` | not yet: cast it, as `cast(x as text)` |
 | No type, or `ANY` in a `STRICT` table | not yet: cast it |
 | `json_object(…)`, `json_group_array(…)` | sqlx's `Json` of what it builds |
 
