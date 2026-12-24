@@ -1,0 +1,63 @@
+add.sql: one (sku: text(¬NUL), qty: int4) -> { id: int8, sku: text(¬NUL), note: text(¬NUL)? }
+add_alias.sql: one (sku: text(¬NUL), qty: int4) -> { id: int8, note: text(¬NUL)? }
+add_atomic.sql: one (sku: text(¬NUL), qty: int4) -> { id: int8, note: text(¬NUL)? }
+add_columns_renamed.sql: one (sku: text(¬NUL), qty: int4) -> { x: int8, y: text(¬NUL), z: text(¬NUL)? }
+add_constant.sql: one () -> { id: int8, sku: text(¬NUL), note: text(¬NUL)? }
+add_default.sql: one (sku: text(¬NUL)) -> { id: int8 }
+add_from_with.sql: one (sku: text(¬NUL)) -> { id: int8, sku: text(¬NUL) }
+add_id.sql: one (sku: text(¬NUL), qty: int4) -> { id: int8 }
+add_id_from.sql: one (sku: text(¬NUL), qty: int4) -> { add_id: int8 }
+add_id_twice.sql: one () -> { y: int8, add_id: int8 }
+add_named.sql: one (qty: int4, sku: text(¬NUL)) -> { id: int8, sku: text(¬NUL) }
+add_note.sql: one (sku: text(¬NUL), note: text(¬NUL)) -> { id: int8, note: text(¬NUL) }
+add_nullable_argument.sql: one (sku: text(¬NUL), note: text(¬NUL)?) -> { id: int8, note: text(¬NUL)? }
+add_or_change.sql: one (sku: text(¬NUL), qty: int4) -> { id: int8, sku: text(¬NUL), note: text(¬NUL)? }
+add_renamed.sql: one (sku: text(¬NUL), qty: int4) -> { item: int8, amount: int8, label: varchar(¬NUL) }
+add_row.sql: one (sku: text(¬NUL)) -> { id: int8, sku: text(¬NUL), qty: int4, note: text(¬NUL)? }
+add_setof.sql: one (sku: text(¬NUL)) -> { id: int8, sku: text(¬NUL), qty: int4, note: text(¬NUL)? }
+add_unless_there.sql: at_most_one (sku: text(¬NUL)) -> { id: int8, sku: text(¬NUL), note: text(¬NUL)? }
+add_with.sql: one (sku: text(¬NUL)) -> { id: int8, label: text(¬NUL) }
+add_with_beside_table.sql: many (sku: text(¬NUL)) -> { id: int8?, x: int4? }
+add_with_beside_with.sql: many (sku: text(¬NUL)) -> { id: int8?, x: int4 }
+archive.sql: at_most_one (id: int8) -> { id: int8, sku: text(¬NUL), note: text(¬NUL)? }
+beside_another.sql: one () -> { a: int8, b: int8 }
+change.sql: at_most_one (id: int8, qty: int4) -> { id: int8, qty: int4, note: text(¬NUL)? }
+change_id.sql: one (id: int8) -> { id: int8? }
+change_row.sql: one (id: int8) -> { id: int8?, sku: text(¬NUL)?, qty: int4?, note: text(¬NUL)? }
+change_twice.sql: at_most_one (sku: text(¬NUL)) -> { id: int8 }
+clear.sql: many () -> { id: int8, note: text(¬NUL)? }
+counted.sql: one () -> { n: int8 }
+definer.sql: one (sku: text(¬NUL)) -> { id: int8, sku: text(¬NUL) }
+distinct_values.sql: many () -> { v: int8? } key (v)
+filtered.sql: at_most_one (sku: text(¬NUL), qty: int4) -> { id: int8 }
+followed.sql: many (id: int8) -> { id: int8?, v: text(¬NUL)? }
+get.sql: at_most_one (id: int8) -> { id: int8, note: text(¬NUL)? }
+in_a_derived_table.sql: many (sku: text(¬NUL), qty: int4) -> { id: int8? }
+in_a_subquery.sql: one (sku: text(¬NUL), qty: int4) -> { id: int8? }
+joined.sql: many (sku: text(¬NUL), qty: int4) -> { id: int8, sku: text(¬NUL) } key (sku)
+left_joined.sql: many (sku: text(¬NUL), qty: int4) -> { id: int8, sku: text(¬NUL)? }
+merge.sql: many (sku: text(¬NUL), qty: int4) -> { id: int8, sku: text(¬NUL), note: text(¬NUL)? }
+of_a_column.sql: many () -> { i: int8, a: int8? }
+of_a_column_in_list.sql: many () -> { id: int8? }
+on_the_nullable_side.sql: many (sku: text(¬NUL), qty: int4) -> { x: int4?, id: int8? }
+ordered.sql: many () -> { id: int8, note: text(¬NUL)? } sorted (id nulls last)
+overloaded.sql: many (sku: text(¬NUL)) -> { id: int8?, sku: text(¬NUL)? }
+own_path.sql: many (sku: text(¬NUL)) -> { id: int8?, sku: text(¬NUL)? }
+own_path_named.sql: one (sku: text(¬NUL)) -> { id: int8, sku: text(¬NUL) }
+per_row.sql: many (sku: text(¬NUL)) -> { id: int8? }
+ruled.sql: many (id: int8) -> { id: int8?, v: text(¬NUL)? }
+skipped.sql: at_most_one (id: int8) -> { id: int8, v: text(¬NUL) }
+skipped_on_view.sql: at_most_one (sku: text(¬NUL)) -> { id: int8?, sku: text(¬NUL)? }
+skipped_row.sql: one (id: int8) -> { id: int8?, v: text(¬NUL)? }
+skipped_value.sql: one (id: int8) -> { v: text(¬NUL)? }
+strict_id_null.sql: one () -> { id: int8? }
+strict_id_param.sql: one (sku: text(¬NUL)) -> { id: int8 }
+strict_null.sql: at_most_one () -> { id: int8, sku: text(¬NUL) }
+strict_nullable.sql: at_most_one (sku: text(¬NUL)?) -> { id: int8, sku: text(¬NUL) }
+strict_param.sql: one (sku: text(¬NUL)) -> { id: int8, sku: text(¬NUL), qty: int4, note: text(¬NUL)? }
+strict_row_null.sql: one () -> { id: int8?, sku: text(¬NUL)? }
+strict_row_param.sql: one (sku: text(¬NUL)) -> { id: int8, sku: text(¬NUL) }
+through_a_function.sql: many (sku: text(¬NUL)) -> { id: int8? }
+two_statements.sql: many (sku: text(¬NUL)) -> { id: int8? }
+with_of_the_tables_name.sql: one (sku: text(¬NUL), qty: int4) -> { id: int8, one: int4 }
+with_recursive_caller.sql: many (sku: text(¬NUL), qty: int4) -> { id: int8, v: int4 }

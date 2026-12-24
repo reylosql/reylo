@@ -695,7 +695,7 @@ fn analyze_plain(sql: &str, host: &Host, marked: &[String], session: &Session) -
         let mut tables: Vec<String> = own.iter().cloned().filter(|t| first.iter().any(|p| p.read_set.contains(t))).chain(through.iter().flat_map(|p| p.read_set.iter().cloned())).collect();
         tables.sort_unstable();
         tables.dedup();
-        analysis.tables = Some(reylo_engine_core::fresh::Tables { read: tables, write: first.map(|p| p.write_set).unwrap_or_default(), functions: expanded.functions, expanded: Some(text) });
+        analysis.tables = Some(reylo_engine_core::fresh::Tables { read: tables, write: through.map(|p| p.write_set).unwrap_or_default(), functions: expanded.functions, expanded: Some(text) });
     }
     Some(analysis)
 }
