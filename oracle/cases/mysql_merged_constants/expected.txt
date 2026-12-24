@@ -20,7 +20,7 @@ lateral_with.sql: many () -> { id: int, user_id: int?, m: text(≤65535)? }
 listed_space.sql: many () -> { id: int,  v: int?, v: bigint | int? }
 literal_compared.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 merge_hint.sql: many () -> { m: int | bigint? }
-merge_hint_having.sql: many () -> { best: int | bigint? }
+merge_hint_having.sql: at_most_one () -> { best: int | bigint? }
 merge_view.sql: many () -> { id: int | bigint, m: int | bigint? }
 nbsp_alias.sql: many () -> { id: int,  v: bigint | int? }
 nested.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
