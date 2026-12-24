@@ -387,6 +387,12 @@ pub trait Alterer: Send {
         let _ = (from, to, written);
         None
     }
+    /// The schemas to plan again from, once a plan is written, where its order came to what no plan
+    /// may do (a SQLite drop that deletes the rows of a table the plan keeps): the same objects,
+    /// with the dependencies that keep it from that order.
+    fn again(&self) -> Option<(Schema, Schema)> {
+        None
+    }
     /// The plan's statements once ordered, for the settings that let them run in that order: a
     /// Postgres function's body calls others the server keeps no record of, so no order is safe.
     fn finish(&self, statements: &mut Vec<String>) {
@@ -2532,6 +2538,9 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
             Op::Create(id) => written.created.insert(id.clone()),
             Op::Unhook(_) | Op::Rehook(_) => false,
         };
+    }
+    if let Some((from, to)) = alterer.again() {
+        return plan_with(&from, &to, alterer, renames_stated, dropped);
     }
     alterer.finish(&mut plan.statements);
     plan

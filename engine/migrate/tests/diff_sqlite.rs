@@ -296,6 +296,22 @@ async fn sqlite() {
     assert!(failures.is_empty(), "{} of {} cases failed:\n\n{}", failures.len(), cases.len(), failures.join("\n\n"));
 }
 
+/// A table that still references one the target lacks loses its rows to that one's drop where foreign
+/// keys are on, whatever the plan's order: the plan says so, naming both.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reference_left_to_a_dropped_table_is_warned_of() {
+    let teams = "create table teams (id integer primary key);";
+    for (action, what) in [("on delete cascade", Some("that deletes the rows that do")), ("on delete set null", Some("that clears the columns that do")), ("", None)] {
+        let projects = format!("create table projects (id integer primary key, team_id integer references teams (id) {action});");
+        let (mut from, mut to) = (memory().await, memory().await);
+        from.exec(&format!("{teams} {projects}")).await.unwrap();
+        to.exec(&projects).await.unwrap();
+        let text = plan(&mut from, &mut to).await.sql();
+        let warned = text.lines().find(|l| l.starts_with("-- projects still references teams, which this drops"));
+        assert_eq!(warned.map(|l| l.rsplit(", ").next().unwrap()), what, "{text}");
+    }
+}
+
 /// Every SQLite schema the oracle's cases set up (`oracle/cases/<case>/setup.sql` where `dialect`
 /// says `sqlite`), built from an empty database by its plan, and dropped back to an empty one by the
 /// plan the other way: each direction must end with the other side's catalog. A case with a `libsql`
