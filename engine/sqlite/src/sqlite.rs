@@ -8238,6 +8238,16 @@ mod tests {
         assert_eq!(columns("select at from events union all select day from owners"), ["NUMERIC"]);
         // A truth value is one by the analysis, so another value of a BOOLEAN column's is a number.
         assert_eq!(columns("select max(done) as m from events"), ["NUMERIC"]);
+        // An ID and a declared name are apart: each of a statement's values has its own.
+        let ids = vec!["CREATE TABLE tasks (id INTEGER PRIMARY KEY, done BOOLEAN NOT NULL, due DATE)".to_string()];
+        for sql in ["select id, done from tasks where id = :id and done = :done", "select id, done from tasks where done = :done and id = :id"] {
+            let a = analyze_ddl(sql, &ids, &Extras::default()).analysis;
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            let mut found: Vec<_> = a.params.iter().map(|p| (p.name.as_str(), label(&p.ty) == "BOOLEAN", p.identity.as_deref())).collect();
+            found.sort();
+            assert_eq!(found, [("done", true, None), ("id", false, Some("main.tasks.id"))], "{sql}");
+            assert_eq!(a.columns.iter().map(|c| c.identity.as_deref()).collect::<Vec<_>>(), [Some("main.tasks.id"), None], "{sql}");
+        }
         // A column merged of two is of a name both declare.
         assert_eq!(columns("select id from events right join owners using (id)"), ["uuid"]);
         assert_eq!(columns("select a.* from (select id from events) a right join (select id from owners) b using (id)"), ["uuid"]);
