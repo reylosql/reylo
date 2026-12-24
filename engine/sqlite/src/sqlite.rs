@@ -8564,7 +8564,7 @@ mod tests {
         assert_eq!(params("select 1 from jobs where coalesce(made, run_at) <= :now"), ["NUMERIC any"]);
         assert_eq!(columns("select coalesce(made, run_at) as a, max(run_at, made) as b, coalesce(made, 0) as c, case when done then id else loose end as d from jobs"), ["NUMERIC any", "NUMERIC any", "NUMERIC any", "uuid any"]);
         assert_eq!(columns("select run_at from jobs union all select run_at from jobs union all select made from jobs"), ["NUMERIC any"]);
-        assert_eq!(params("select 1 from jobs where (id, run_at) between (:a, :b) and (loose, made)"), ["uuid any", "timestamptz any"]);
+        assert_eq!(params("select 1 from jobs where (:a, :b) between (id, run_at) and (loose, made)"), ["uuid any", "NUMERIC any"]);
         // Two names of one class are that class, under neither.
         assert_eq!(params("select 1 from jobs where id = :x or token = :x"), ["- blob"]);
         // A slice of a UUID's bytes is none.
