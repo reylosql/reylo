@@ -18,7 +18,7 @@ pub(crate) fn inline(input: TokenStream) -> TokenStream {
         }
         let args = input.parse_terminated(syn::Expr::parse, syn::Token![,])?;
         let (dialect, analysis) = analyze(&sql, &sql.value())?;
-        options().expression(dialect, &analysis, sql.span(), &args, query_inputs())
+        options().expression(dialect, &analysis, sql.span(), &args, query_inputs(sql.span()))
     };
     parse.parse(input).unwrap_or_else(|e| {
         let error = e.to_compile_error();
@@ -51,7 +51,7 @@ fn expand(sql: &LitStr, module: ItemMod) -> TokenStream2 {
         let stand_ins = reylo_build::stand_ins(&overrides);
         quote!(#error #stand_ins)
     });
-    let inputs = query_inputs();
+    let inputs = query_inputs(sql.span());
     quote! {
         #(#attrs)*
         #vis mod #ident {
@@ -65,8 +65,8 @@ fn expand(sql: &LitStr, module: ItemMod) -> TokenStream2 {
 }
 
 /// Both forms of query have the same Cargo dependencies.
-fn query_inputs() -> TokenStream2 {
-    let tracked = tracked();
+fn query_inputs(span: proc_macro2::Span) -> TokenStream2 {
+    let tracked = tracked(span);
     let key = analysis_key();
     quote! {
         #(const _: &str = ::core::include_str!(#tracked);)*
@@ -77,9 +77,8 @@ fn query_inputs() -> TokenStream2 {
 /// Include only the schema and lock. A build script can watch paths alone, but `include_str!`
 /// puts their contents in the expansion, and both the project file and any of the env files it
 /// names can hold credentials.
-fn tracked() -> Vec<LitStr> {
-    let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") else { return Vec::new() };
-    let Ok((_, home)) = reylo_build::analysis::home(std::path::Path::new(&manifest)) else { return Vec::new() };
+fn tracked(span: proc_macro2::Span) -> Vec<LitStr> {
+    let Ok((_, home)) = crate::project_dir(span).and_then(|(_, project)| reylo_build::analysis::home(&project).map_err(|e| syn::Error::new(span, e))) else { return Vec::new() };
     [home.join("schema.sql"), home.join("reylo.lock")]
         .into_iter()
         .filter(|path| path.is_file())
@@ -183,8 +182,8 @@ fn items(sql: &LitStr, overrides: &Overrides) -> syn::Result<TokenStream2> {
 /// literal, each placed inside it.
 fn analyze(at: &LitStr, text: &str) -> syn::Result<(Dialect, serde_json::Value)> {
     let span = at.span();
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").map_err(|_| syn::Error::new(span, "CARGO_MANIFEST_DIR is not set"))?;
-    let (dialect, analysis) = reylo_build::analysis::analyze(std::path::Path::new(&manifest), text).map_err(|message| syn::Error::new(span, message))?;
+    let (krate, project) = crate::project_dir(span)?;
+    let (dialect, analysis) = reylo_build::analysis::analyze_on(&project, &krate, text, None).map_err(|message| syn::Error::new(span, message))?;
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
         let each = diagnostics.iter().map(|d| (d["message"].as_str().unwrap_or("the statement cannot be analyzed"), d["start"].as_u64().map_or(0, |s| s as usize)));
         return Err(refused(at, each));
@@ -298,8 +297,8 @@ enum Lookup {
 }
 
 fn lookup(at: &LitStr, sql: &str) -> syn::Result<Lookup> {
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").map_err(|_| syn::Error::new(at.span(), "CARGO_MANIFEST_DIR is not set"))?;
-    let (dialect, analysis) = reylo_build::analysis::analyze(std::path::Path::new(&manifest), sql).map_err(|message| syn::Error::new(at.span(), message))?;
+    let (krate, project) = crate::project_dir(at.span())?;
+    let (dialect, analysis) = reylo_build::analysis::analyze_on(&project, &krate, sql, None).map_err(|message| syn::Error::new(at.span(), message))?;
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
         return Ok(Lookup::Refused(diagnostics.iter().map(|d| d["message"].as_str().unwrap_or("the statement cannot be analyzed").to_string()).collect()));
     }

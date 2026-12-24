@@ -9,7 +9,7 @@ import { serve } from "./rpc.ts";
 import { anyEngine, DIAGNOSTIC, type Lexed } from "./engine.ts";
 import { moduleTypes, queryErrorType, withinFile } from "./module-types.ts";
 import { queryModule, queryModuleAt, UNTYPED } from "./query-module.ts";
-import { decimalLibraryProblem, geojsonTypesProblem, libraryProblem, MANIFESTS, OWN_CONFIG, packageDir, packageLocator, projectRoot, PROJECT_FILE, PROJECT_FILES, resolveProject, type ResolvedProject } from "./project.ts";
+import { decimalLibraryProblem, geojsonTypesProblem, libraryProblem, ownershipCandidates, packageDir, projectMarkers, projectRoot, refusalOf, PROJECT_FILE, PROJECT_FILES, resolveProject, type ResolvedProject } from "./project.ts";
 import { ignoreCache, Session, writeCache } from "./analyze.ts";
 import { docComment, leadingComment, statementAfter, withoutMark } from "./doc-comment.ts";
 import { reportDiagnostics, type MapperDiagnostic } from "./mapper-diagnostics.ts";
@@ -62,8 +62,6 @@ type Opened = {
   dirs: Map<string, Promise<Project>>;
   resolutions: Map<string, Promise<Project>>;
   recordedDirs: Set<string>;
-  packageDir: (from: string) => string;
-  boundaries: Map<string, string | undefined>;
   monitor: SelectorWatch;
   signal: string;
   releaseSignal: () => void;
@@ -105,49 +103,20 @@ function real(path: string): string {
   }
 }
 
-/** The project of a `.sql` file's directory: resolved from its package's directory, and refusing a project file below the manifest from its own, as `Session.for` resolves it; opened once per key for the tsconfig. */
+/** The project of a `.sql` file's directory: its messages naming files from its package's, as `Session.for` resolves it; opened once per key for the tsconfig. */
 function projectOf(tsconfig: Opened, from: string): Promise<Project> {
   let project = tsconfig.dirs.get(from);
   if (project) return project;
   project = (async () => {
-    const dir = tsconfig.packageDir(from);
-    const candidates: string[] = [];
-    let misplaced = "";
-    for (let path = resolve(from); ; path = dirname(path)) {
-      for (const name of [...MANIFESTS, ...PROJECT_FILES]) candidates.push(join(path, name));
-      if (!process.env.REYLO_CONFIG && path !== dir && !misplaced) misplaced = PROJECT_FILES.map((name) => join(path, name)).find(existsSync) ?? "";
-      if (path === dir || dirname(path) === path) break;
-    }
-    let boundary = tsconfig.boundaries.get(dir);
-    if (!tsconfig.boundaries.has(dir)) {
-      const root = projectRoot(dir);
-      boundary = process.env.REYLO_CONFIG ? dir : MANIFESTS.some((name) => existsSync(join(root, name))) && OWN_CONFIG.some((name) => existsSync(join(root, name))) ? root : undefined;
-      tsconfig.boundaries.set(dir, boundary);
-    }
-    // A manifest may also appear above the nearest package, beside an existing project marker.
-    const home = process.platform === "win32" ? process.env.USERPROFILE : process.env.HOME;
-    for (let path = dir; path !== boundary && basename(path) !== "node_modules" && (!home || (path !== resolve(home) && path !== real(home))); ) {
-      path = dirname(path);
-      if (basename(path) === "node_modules" || (home && (path === resolve(home) || path === real(home)))) break;
-      for (const name of [...MANIFESTS, ...PROJECT_FILES]) candidates.push(join(path, name));
-      if (path === boundary || dirname(path) === path) break;
-    }
-    tsconfig.monitor.add(candidates);
-    const currentDir = packageDir(from);
-    let currentMisplaced = "";
-    if (!process.env.REYLO_CONFIG) {
-      for (let path = resolve(from); path !== currentDir && dirname(path) !== path; path = dirname(path)) {
-        currentMisplaced = PROJECT_FILES.map((name) => join(path, name)).find(existsSync) ?? "";
-        if (currentMisplaced) break;
-      }
-    }
-    if (dir !== currentDir || misplaced !== currentMisplaced) {
-      tsconfig.packageDir = packageLocator();
-      tsconfig.boundaries.clear();
+    const place = () => JSON.stringify([packageDir(from), projectRoot(from)]);
+    const resolution = place();
+    tsconfig.monitor.add(ownershipCandidates(from, process.env, true));
+    // The watch reports a move from here on; one before it is read again.
+    if (place() !== resolution) {
       tsconfig.dirs.delete(from);
       return projectOf(tsconfig, from);
     }
-    const resolution = JSON.stringify([dir, misplaced]);
+    const dir = packageDir(from);
     const existing = tsconfig.resolutions.get(resolution);
     if (existing) return existing;
     const opening = (async () => {
@@ -170,7 +139,7 @@ function projectOf(tsconfig: Opened, from: string): Promise<Project> {
         const currentSession = session;
         tsconfig.projects.set(key, (shared = (async () => {
           if (reused && tsconfig.answered) await currentSession.then((s) => s.retryOffline());
-          return { key, settings: settings(resolved), watched: resolved.watched, projectFile: relative(tsconfig.dir, resolved.file ?? join(resolved.root, PROJECT_FILE)).split(sep).join("/"), resolved, session: currentSession };
+          return { key, settings: settings(resolved), watched: [...resolved.watched, ...projectMarkers(dir)], projectFile: relative(tsconfig.dir, resolved.file ?? join(resolved.root, PROJECT_FILE)).split(sep).join("/"), resolved, session: currentSession };
         })()));
       }
       return shared;
@@ -197,7 +166,7 @@ function flushRecord(tsconfig: Opened): void {
 /**
  * Which project a directory's is: its root, its package (whose app drivers it checks, and whose own
  * configuration would make it a project of its own, so that each package's files are watched), the file
- * it reads, and why that file is not read (a project file below its manifest among them). Within one opening of a tsconfig nothing else tells two apart, since
+ * it reads, and why that file is not read. Within one opening of a tsconfig nothing else tells two apart, since
  * a change to any file they read is watched and opens it again; a `direct_url` command that fails and later
  * succeeds is the session's to read again (`Session`), and never makes a second project.
  */
@@ -207,7 +176,7 @@ function placeOf(resolved: ResolvedProject): unknown[] {
 
 /** What a project's modules are a function of besides their text and the analysis: its settings. */
 function settings(resolved: ResolvedProject): unknown[] {
-  return [resolved.root, resolved.file ?? null, resolved.dialect, resolved.requireLive, resolved.strictParams, resolved.allowNestedArrays, resolved.brandIds, resolved.codecs, resolved.cache, resolved.url ?? null, resolved.error ?? null];
+  return [resolved.root, resolved.file ?? null, resolved.dialect, resolved.requireLive, resolved.strictParams, resolved.allowNestedArrays, resolved.brandIds, resolved.codecs, resolved.cache, resolved.url ?? null, resolved.urlSource, resolved.error ?? null];
 }
 
 /** A diagnostic of the file, its range kept inside the file's `size` bytes (`withinFile`). */
@@ -313,7 +282,7 @@ export function mapperHandlers(): MapperHandlers {
       const chosen = lease;
       const signal = chosen.path;
       let ready!: () => void;
-      const tsconfig: Opened = { dir, cache: own.cache, record, signal, releaseSignal: chosen.close, projects: new Map(), sessions: new Map(), identities: new Map(), active: new Set(), ready: new Promise<void>((resolve) => { ready = resolve; }), dirs: new Map(), resolutions: new Map(), recordedDirs: new Set(before ?? []), packageDir: packageLocator(), boundaries: new Map(), monitor: undefined!, answered: false };
+      const tsconfig: Opened = { dir, cache: own.cache, record, signal, releaseSignal: chosen.close, projects: new Map(), sessions: new Map(), identities: new Map(), active: new Set(), ready: new Promise<void>((resolve) => { ready = resolve; }), dirs: new Map(), resolutions: new Map(), recordedDirs: new Set(before ?? []), monitor: undefined!, answered: false };
       const notify = () => {
         if (cacheSignal) try { mkdirSync(own.cache, { recursive: true }); ignoreCache(own.cache); } catch { return; }
         chosen.notify();
@@ -428,7 +397,7 @@ export function mapperHandlers(): MapperHandlers {
       // The types, the diagnostics the analysis gives and the untyped parameters' are one function
       // the docs site's playground shares (src/module-types.ts).
       const types = moduleTypes(sql, analysis, dialect, lexed, project.resolved, project.projectFile);
-      diagnostics.push(...types.diagnostics.map((d) => diag(size, d.message, d.start, d.length, d.code)));
+      diagnostics.push(...types.diagnostics.map((d) => diag(size, d.code === DIAGNOSTIC.refused ? refusalOf(project.resolved, outcome.unverified, d.message) : d.message, d.start, d.length, d.code)));
       // A decimal library the declared types name is the app's install beside the file, which the
       // project file can name before the app installs it.
       const { codecs } = project.resolved;

@@ -1,8 +1,7 @@
 //! The project file, `.reylo.yaml` (or `.reylo.yml`), and the connection it names, resolved as the
-//! type check resolves them (src/project.ts): the file is `REYLO_CONFIG`, else the one beside the
-//! nearest manifest ([`MANIFESTS`]: a `package.json`, a `Cargo.toml` or a `go.mod`) at or above the
-//! working directory with a project file or migration markers, else the nearest manifest; with no
-//! manifest there, the nearest project file at or above it. A `${VAR}` in any of its keys comes
+//! type check resolves them (src/project.ts): the file is `REYLO_CONFIG`, else the nearest one at or
+//! above the working directory, unless a package nearer ([`MANIFESTS`]: a `package.json`, a
+//! `Cargo.toml` or a `go.mod`) holds Reylo Migrate's files. A `${VAR}` in any of its keys comes
 //! from the process environment, then the `.env` files the project file names under `env`
 //! (`.env.local`, then `.env`, beside it, by default), and a key that needs one nothing sets is
 //! refused where it is read ([`Project::need`]); a `$(command)` in `direct_url` is replaced by what
@@ -59,11 +58,11 @@ impl From<String> for Unread {
 pub struct Project {
     pub file: Option<PathBuf>,
     /// The directory a relative path in the project resolves against: the project file's, else its
-    /// project's package's ([`project_package`]), else the working directory.
+    /// project's ([`project_dir`]), else the working directory.
     pub root: PathBuf,
     /// The package the project was resolved for, whose `package.json` names the SQLite engines the
     /// app runs ([`sqlite_engines`]): the nearest one at or above its directory, which a workspace
-    /// package that takes its repository's project keeps; else `root`.
+    /// package that takes its repository's project keeps, as a folder with a project file does; else `root`.
     pub package: PathBuf,
     /// The working directory, which paths in messages are written from.
     cwd: PathBuf,
@@ -74,7 +73,7 @@ pub struct Project {
     /// What each of `env_files` set, read once as the project was resolved, so that every value
     /// taken from them, a command's environment included, agrees with the file's.
     env_file_values: Vec<HashMap<String, String>>,
-    /// The files that decide which package is the project ([`Project::markers`]).
+    /// The files that decide which directory is the project ([`Project::markers`]).
     markers: Vec<PathBuf>,
     env: HashMap<String, String>,
 }
@@ -106,34 +105,50 @@ pub fn package_dir(from: &Path, env: &HashMap<String, String>) -> Option<PathBuf
     ancestors(from, env).find(|d| is_package(d)).map(Path::to_path_buf)
 }
 
-/// The files that give a package configuration of its own: a project file or what Reylo Migrate
-/// keeps in its Reylo directory (`reylo/`, as no project
+/// The files that give a directory configuration of its own: a project file, wherever it sits, or
+/// beside a manifest what Reylo Migrate keeps in its Reylo directory (`reylo/`, as no project
 /// file names another): its schema, its migrations and its lock. Its cache alone is not one, since a
 /// type check writes it wherever it ran. The type check (`OWN_CONFIG` in src/project.ts) and the Go module's search
 /// (`ownConfig` in go/internal/gen/project.go) keep the same list, all three held to
 /// project-cases.json.
 pub const OWN_CONFIG: &[&str] = &[".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"];
 
-/// Whether the package `dir` holds configuration of its own ([`OWN_CONFIG`]).
+/// The files that make `dir` a project's once one is there ([`OWN_CONFIG`]).
+fn own_config(dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    (if is_package(dir) { OWN_CONFIG } else { PROJECT_FILES }).iter().map(|name| dir.join(name))
+}
+
+/// Whether `dir` holds configuration of its own ([`own_config`]).
 fn configured(dir: &Path) -> bool {
-    is_package(dir) && OWN_CONFIG.iter().any(|name| dir.join(name).exists())
+    own_config(dir).any(|path| path.exists())
 }
 
-/// The directories a package's project is looked for in: `own` and those above it, below the home
-/// directory, up to a `node_modules`, since a dependency is no part of the app's project.
-fn project_ancestors<'a>(own: &'a Path, env: &'a HashMap<String, String>) -> impl Iterator<Item = &'a Path> {
-    ancestors(own, env).take_while(|d| d.file_name() != Some(std::ffi::OsStr::new("node_modules")))
+/// The directories a project is looked for in: `from` and those above it, up to the first with
+/// configuration of its own, the home directory, or a `node_modules`, since a dependency is no part
+/// of the app's project.
+fn searched<'a>(from: &'a Path, env: &HashMap<String, String>) -> Vec<&'a Path> {
+    let mut dirs = Vec::new();
+    for dir in from.ancestors().take_while(|d| !is_home(d, env) && d.file_name() != Some(std::ffi::OsStr::new("node_modules"))) {
+        dirs.push(dir);
+        if configured(dir) {
+            break;
+        }
+    }
+    dirs
 }
 
-/// The package whose project the package at or above `from` belongs to: the nearest package at or
-/// above it that holds configuration of its own ([`OWN_CONFIG`]), so that a workspace package with
-/// none takes its repository's; else the nearest package itself; `None` outside any package. The
-/// type check (`projectPackage` in src/project.ts) and the Go module's search (`projectDir` in
+/// The nearest directory at or above `from` with configuration of its own ([`OWN_CONFIG`]).
+pub fn configured_dir(from: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
+    searched(from, env).pop().filter(|dir| configured(dir)).map(Path::to_path_buf)
+}
+
+/// The directory whose project `from` belongs to: the nearest one with configuration of its own
+/// ([`configured_dir`]), so that a folder with a project file has its own database, and a
+/// workspace package with none takes its repository's; else the nearest package; `None` outside both.
+/// The type check (`projectDir` in src/project.ts) and the Go module's search (`projectDir` in
 /// go/internal/gen/project.go) find the same one, all three held to project-cases.json.
-pub fn project_package(from: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
-    let own = package_dir(from, env)?;
-    let found = project_ancestors(&own, env).find(|d| configured(d)).map(Path::to_path_buf);
-    Some(found.unwrap_or(own))
+pub fn project_dir(from: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
+    configured_dir(from, env).or_else(|| package_dir(from, env))
 }
 
 /// The SQLite engines an app runs on, beside the SQLite the type check carries, as the dependencies of
@@ -163,32 +178,19 @@ pub fn sqlite_engines(from: &Path, env: &HashMap<String, String>) -> SqliteEngin
 }
 
 /// The project file for the directory `from`: `REYLO_CONFIG`, from the working directory `cwd`,
-/// else the one beside the manifest of its project's package ([`project_package`]), else, outside
-/// any package, the nearest one at or above it, below the home directory.
+/// else the one in its project's directory ([`project_dir`]).
 pub fn find(from: &Path, cwd: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
     if let Some(file) = env.get("REYLO_CONFIG").filter(|f| !f.is_empty()) {
         return Some(cwd.join(file));
     }
-    let beside = |d: &Path| PROJECT_FILES.iter().map(|name| d.join(name)).find(|p| p.exists());
-    match project_package(from, env) {
-        Some(dir) => beside(&dir),
-        None => ancestors(from, env).find_map(beside),
-    }
+    let dir = project_dir(from, env)?;
+    PROJECT_FILES.iter().map(|name| dir.join(name)).find(|p| p.exists())
 }
 
 /// The root of the project of the directory `from`: its project file's directory ([`find`]), else
-/// its project's package ([`project_package`]), else `from`.
+/// [`project_dir`], else `from`.
 pub fn project_root(from: &Path, cwd: &Path, env: &HashMap<String, String>) -> PathBuf {
-    find(from, cwd, env).as_deref().and_then(Path::parent).map(Path::to_path_buf).or_else(|| project_package(from, env)).unwrap_or_else(|| from.to_path_buf())
-}
-
-/// A project file nearer `from` than the nearest manifest, which [`find`] never reads, and that
-/// manifest: the project's file sits beside its manifest, so one below it would otherwise be
-/// passed over without a word.
-fn misplaced(from: &Path, env: &HashMap<String, String>) -> Option<(PathBuf, PathBuf)> {
-    let dir = package_dir(from, env)?;
-    let file = ancestors(from, env).take_while(|d| *d != dir).find_map(|d| PROJECT_FILES.iter().map(|name| d.join(name)).find(|p| p.exists()))?;
-    Some((file, MANIFESTS.iter().map(|m| dir.join(m)).find(|m| m.exists())?))
+    find(from, cwd, env).as_deref().and_then(Path::parent).map(Path::to_path_buf).or_else(|| project_dir(from, env)).unwrap_or_else(|| from.to_path_buf())
 }
 
 /// The database a connection setting names, as the type check reads it: [`Dialect::of_url`]
@@ -313,12 +315,8 @@ impl Project {
     #[doc(hidden)]
     pub fn read_watching(from: &Path, cwd: &Path, env: HashMap<String, String>, watch: impl FnOnce(&Path, Option<&Path>, &[PathBuf])) -> Result<Project, Unread> {
         let file = find(from, cwd, &env);
-        if env.get("REYLO_CONFIG").is_none_or(|f| f.is_empty()) {
-            if let Some((unread, manifest)) = misplaced(from, &env) {
-                return Err(format!("{} is not read: Reylo reads the project file beside {}; move it there, or name it in REYLO_CONFIG.", shown(cwd, &unread), shown(cwd, &manifest)).into());
-            }
-        }
         let root = project_root(from, cwd, &env);
+        let package = package_dir(from, &env).unwrap_or_else(|| root.clone());
         // Both names beside one another: whichever were read, edits to the other would do nothing.
         // Said before anything wrong inside one, which keeping the other may leave moot. An empty
         // REYLO_CONFIG names no file, as `find` reads it.
@@ -338,7 +336,7 @@ impl Project {
             }
             let refused = |e: config::ConfigError, env_files: &[PathBuf]| match e.unset {
                 // It names no value, only the variables, so it is said whole even to Cargo.
-                Some(unset) => Unread { message: unset_message(&shown(cwd, path), &unset.key, &unset.names, cwd, env_files), unset: true },
+                Some(unset) => Unread { message: unset_message(&shown(cwd, path), &unset.key, &unset.names, cwd, env_files, &env_hint(&root, &package, path, env_files, &unset.names, cwd)), unset: true },
                 None => {
                     // Cargo caches compiler diagnostics. A YAML error can quote a whole database URL.
                     let why = if cargo_build(&env) { "invalid project file" } else { &e.message };
@@ -356,22 +354,7 @@ impl Project {
             watch(&root, None, &env_files);
         }
         let env_file_values = env_file_values.unwrap_or_else(|| env_files.iter().map(|p| read_env_file(p)).collect());
-        // The files that decide which package is the project: configuration of its own in each
-        // package from this one up to the project's, which one created moves, and one removed may.
-        let mut markers = Vec::new();
-        if env.get("REYLO_CONFIG").is_none_or(|f| f.is_empty()) {
-            if let Some(own) = package_dir(from, &env) {
-                for dir in project_ancestors(&own, &env) {
-                    if is_package(dir) {
-                        markers.extend(OWN_CONFIG.iter().map(|name| dir.join(name)));
-                    }
-                    if dir == root && configured(dir) {
-                        break;
-                    }
-                }
-            }
-        }
-        let package = package_dir(from, &env).unwrap_or_else(|| root.clone());
+        let markers = if env.get("REYLO_CONFIG").is_none_or(|f| f.is_empty()) { searched(from, &env).into_iter().flat_map(own_config).collect() } else { Vec::new() };
         Ok(Project { file, root, package, cwd: cwd.to_path_buf(), config, migrate_allow, env_files, env_file_values, markers, env })
     }
 
@@ -380,9 +363,9 @@ impl Project {
         &self.env_files
     }
 
-    /// The files that decide which package is the project: configuration of its own ([`OWN_CONFIG`])
-    /// in each package from the one it was resolved for up to the project's, or, where no package has
-    /// any, up to the last below the home directory (`markers` in src/project.ts).
+    /// The files that decide which directory is the project: configuration of its own ([`OWN_CONFIG`])
+    /// in each one from where it was resolved up to the project's, or, where none has any, up to the
+    /// last below the home directory (`projectMarkers` in src/project.ts).
     pub fn markers(&self) -> &[PathBuf] {
         &self.markers
     }
@@ -407,9 +390,9 @@ impl Project {
             Some((last, rest)) => format!(", {} or {last}", rest.join(", ")),
         };
         if self.config.url.is_some() && self.config.direct_url.is_none() {
-            format!("No database URL: {} sets url, which Reylo does not read; set direct_url there, or DATABASE_URL in the environment{files}.", self.shown_file())
+            format!("No database URL: {} sets url, which Reylo does not read; set direct_url there, or DATABASE_URL in the environment{files}.{}", self.shown_file(), self.env_hint(&["DATABASE_URL".to_string()]))
         } else {
-            format!("No database URL: set DATABASE_URL in the environment{files}, or \"direct_url\" in {}.", self.shown_file())
+            format!("No database URL: set DATABASE_URL in the environment{files}, or \"direct_url\" in {}.{}", self.shown_file(), self.env_hint(&["DATABASE_URL".to_string()]))
         }
     }
 
@@ -505,7 +488,12 @@ impl Project {
 
     /// The message for a key that names variables nothing sets.
     fn unset(&self, key: &str, names: &[String]) -> String {
-        unset_message(&self.shown_file(), key, names, &self.cwd, &self.env_files)
+        unset_message(&self.shown_file(), key, names, &self.cwd, &self.env_files, &self.env_hint(names))
+    }
+
+    fn env_hint(&self, names: &[String]) -> String {
+        let file = self.file.clone().unwrap_or_else(|| self.root.join(PROJECT_FILES[0]));
+        env_hint(&self.root, &self.package, &file, &self.env_files, names, &self.cwd)
     }
 
     /// The type check's connection, `direct_url`, its `$(command)`s run, else `DATABASE_URL`, and
@@ -638,14 +626,29 @@ fn file_variables(values: &[HashMap<String, String>]) -> HashMap<String, String>
 }
 
 /// The message for a key of the project file `file` that names variables nothing sets, which
-/// names the env files read: none for `env`, which reads the environment alone.
-fn unset_message(file: &str, key: &str, names: &[String], cwd: &Path, env_files: &[PathBuf]) -> String {
+/// names the env files read, then `hint` ([`env_hint`]): none for `env`, which reads the environment alone.
+fn unset_message(file: &str, key: &str, names: &[String], cwd: &Path, env_files: &[PathBuf], hint: &str) -> String {
     let named = names.iter().map(|n| format!("${{{n}}}")).collect::<Vec<_>>().join(", ");
     if key == "env" {
         return format!("{file}: \"env\" names {named}, which the environment does not set.");
     }
     let files = env_files.iter().map(|p| shown(cwd, p)).collect::<Vec<_>>().join(" nor ");
-    format!("{file}: \"{key}\" names {named}, which neither the environment nor {files} sets.")
+    format!("{file}: \"{key}\" names {named}, which neither the environment nor {files} sets.{hint}")
+}
+
+/// Where the project's directory is below its package, and an env file of the package's sets one of
+/// `names` but isn't read, the `env` that reads it too (`envHint` in src/project.ts).
+fn env_hint(root: &Path, package: &Path, file: &Path, env_files: &[PathBuf], names: &[String], cwd: &Path) -> String {
+    if root == package || !root.starts_with(package) {
+        return String::new();
+    }
+    let mut package_files = DEFAULT_ENV_FILES.iter().map(|name| package.join(name));
+    let Some(unread) = package_files.find(|path| {
+        let set = read_env_file(path);
+        names.iter().any(|name| set.contains_key(name)) && !env_files.iter().any(|read| lexical(read) == *path)
+    }) else { return String::new() };
+    let env: Vec<String> = env_files.iter().filter(|path| path.exists()).chain([&unread]).map(|path| shown(root, path)).collect();
+    format!(" To read {}, set env: [{}] in {}.", shown(cwd, &unread), env.join(", "), shown(cwd, file))
 }
 
 /// Runs a `$(command)` of the project file in `cwd` with `env` alone and its standard input empty:
@@ -884,9 +887,9 @@ mod tests {
         // Outside any package, the nearest project file at or above.
         std::fs::write(root.join(".reylo.yaml"), "").unwrap();
         assert_eq!(find(&sub, &sub, &HashMap::new()), Some(root.join(".reylo.yaml")));
-        // Inside one, the file beside its package.json alone, as src/project.ts finds it.
+        // Inside one with none of its own, the same, as src/project.ts finds it.
         std::fs::write(root.join("app/package.json"), "{}").unwrap();
-        assert_eq!(find(&sub, &sub, &HashMap::new()), None);
+        assert_eq!(find(&sub, &sub, &HashMap::new()), Some(root.join(".reylo.yaml")));
         std::fs::write(root.join("app/.reylo.yml"), "").unwrap();
         assert_eq!(find(&sub, &sub, &HashMap::new()), Some(root.join("app/.reylo.yml")));
         assert_eq!(Project::resolve(&sub, HashMap::new()).unwrap().root, root.join("app"));
@@ -896,7 +899,7 @@ mod tests {
         // A directory's project is found from that directory, and its paths are said from the working one.
         let from_root = Project::resolve_from(&sub, &root, HashMap::new()).unwrap();
         assert_eq!((from_root.root.clone(), from_root.shown_file()), (root.join("app"), "app/.reylo.yml".to_string()));
-        // Both names beside one package.json are one too many.
+        // Both names in one directory are one too many.
         std::fs::write(root.join("app/.reylo.yaml"), "").unwrap();
         assert!(Project::resolve(&sub, HashMap::new()).err().unwrap().ends_with("are both project files; keep one."));
         // An empty REYLO_CONFIG names no file, so the two still are; and that is said before what is wrong inside one.
@@ -1113,12 +1116,13 @@ mod tests {
             }
             let from = root.join(case["from"].as_str().unwrap());
             // The search stops at the tree, as at a home directory, so nothing above it is read.
-            let env = HashMap::from([(if cfg!(windows) { "USERPROFILE" } else { "HOME" }.to_string(), base.display().to_string())]);
+            let mut env = HashMap::from([(if cfg!(windows) { "USERPROFILE" } else { "HOME" }.to_string(), base.display().to_string())]);
+            env.extend(case["config"].as_str().map(|file| ("REYLO_CONFIG".to_string(), root.join(file).display().to_string())));
             assert_eq!(package_dir(&from, &env), case["package"].as_str().map(|p| root.join(p)), "{name}");
             assert_eq!(find(&from, &from, &env), case["file"].as_str().map(|f| root.join(f)), "{name}");
             let resolved = Project::resolve(&from, env);
             if let Some(expected) = case["error"].as_str() {
-                assert_eq!(resolved.err().as_deref(), Some(expected), "{name}");
+                assert_eq!(resolved.and_then(|project| project.type_check_url()).err().as_deref(), Some(expected), "{name}");
                 continue;
             }
             let project = resolved.unwrap();

@@ -314,10 +314,10 @@ fn settings(args: &Args, schema: SchemaRead, check_rules: bool) -> Result<(Optio
     let project = Arc::new(Project::resolve(&cwd, environment())?);
     let url = match args.values.get("url") {
         Some(url) => url.clone(),
-        None => project.type_check_url().unwrap_or_default().map(|(url, _)| url).unwrap_or_default(),
+        None => project.type_check_url()?.map(|(url, _)| url).unwrap_or_default(),
     };
     if url.is_empty() {
-        return Err("no database: set direct_url in .reylo.yaml, or DATABASE_URL".into());
+        return Err(project.missing_url());
     }
     let dialect = reylo_migrate::Dialect::of_url(&url).map_err(|e| e.message)?;
     let exclude = project.exclude()?;

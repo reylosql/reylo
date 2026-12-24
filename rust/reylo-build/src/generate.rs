@@ -295,8 +295,8 @@ fn diagnostic(shown: &str, sql: &str, d: &Value) -> String {
 }
 
 /// The directory a `.sql` file's project is resolved from: its own, as `reylo analyze` and the type
-/// check resolve it (a relative `REYLO_CONFIG` still reads from the working directory, `base`), so that a file under a nested `package.json` or `go.mod` reads that project's
-/// file and `.env` files, and a project file below the manifest is refused rather than passed over.
+/// check resolve it (a relative `REYLO_CONFIG` still reads from the working directory, `base`), so that a file under a folder's `.reylo.yaml`, or a nested `package.json` or
+/// `go.mod`, reads that project's file and `.env` files.
 fn project_dir(file: &Path) -> &Path {
     file.parent().unwrap_or(file)
 }

@@ -100,7 +100,9 @@ Reylo finds your dev database through the `DATABASE_URL` environment variable, o
 DATABASE_URL=postgres://postgres@localhost:5432/app
 ```
 
-The URL's scheme names the database: `postgres://`, `mysql://`, or `sqlite:` with a path relative to the crate.
+The URL's scheme names the database: `postgres://`, `mysql://`, or `sqlite:` with a path relative to `.reylo.yaml`, or to the crate without one.
+
+A crate can read [several databases](/docs/configuration#multiple-databases), each from its own folder in `src/`.
 
 Cargo can reuse old types after changing `DATABASE_URL`, `.env` or `REYLO_CONFIG`. This includes edits to `direct_url` in the project file. After switching databases, editing the project file or changing the schema by hand, clean the affected package:
 

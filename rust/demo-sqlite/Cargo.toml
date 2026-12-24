@@ -3,17 +3,25 @@ name = "demo-sqlite"
 version = "0.0.0"
 edition = "2021"
 publish = false
+default-run = "demo-sqlite"
 
 # Its statements are typed against the demo's database as it compiles, so a build of the workspace
-# leaves it out: `cargo run -p demo-sqlite --features live` builds and runs it, as
-# .github/scripts/rust-demos.sh does in CI.
+# leaves it out: `cargo run -p demo-sqlite --features live` builds and runs it, and `--features
+# live-folders --bin demo-sqlite-folders` the one on two databases, as .github/scripts/rust-demos.sh
+# does in CI.
 [features]
 live = []
+live-folders = []
 
 [[bin]]
 name = "demo-sqlite"
 path = "src/main.rs"
 required-features = ["live"]
+
+[[bin]]
+name = "demo-sqlite-folders"
+path = "src/folders/main.rs"
+required-features = ["live-folders"]
 
 [dependencies]
 reylo = { workspace = true, features = ["sqlx_0_9", "macros", "sqlite", "jiff"] }
