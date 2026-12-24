@@ -192,6 +192,29 @@ function plain(value: unknown): unknown {
 
 type Asked = Map<string, { sql: string; params: unknown[]; rows: unknown[][] }>;
 
+/** Every catalog query the analysis of `statements` asks of the database at `url`, each with an empty cache. */
+async function askedOf(url: string, statements: string[]): Promise<Asked> {
+  // The engine's analysis run here over a connection the engine opened, so that every catalog query
+  // it asks, and its rows, pass through this side.
+  const postgresEngine = await engine("postgres");
+  const asked: Asked = new Map();
+  const clean = await postgresEngine.open(url);
+  try {
+    const io = {
+      describe: (sql: string) => clean.describe(sql),
+      query: async (sql: string, params: unknown[]) => {
+        const rows = await clean.query(sql, params);
+        asked.set(JSON.stringify([sql, params]), { sql, params, rows });
+        return rows;
+      },
+    };
+    for (const statement of statements) await postgresEngine.analyze(statement, "postgres", io, new AnswerCache());
+  } finally {
+    await clean.close();
+  }
+  return asked;
+}
+
 /**
  * A database of the schema above, every catalog query the analysis of the statements above asks
  * of it with its rows, by its text and parameters, and `body` run on the two; the database is
@@ -204,24 +227,7 @@ async function withAsked(body: (url: string, asked: Asked, postgres: any) => Pro
   const db = own.sql;
   try {
     await db.unsafe(SCHEMA);
-    // The engine's analysis run here over a connection the engine opened, so that every catalog query
-    // it asks, and its rows, pass through this side.
-    const postgresEngine = await engine("postgres");
-    const asked: Asked = new Map();
-    const clean = await postgresEngine.open(url.href);
-    try {
-      const io = {
-        describe: (sql: string) => clean.describe(sql),
-        query: async (sql: string, params: unknown[]) => {
-          const rows = await clean.query(sql, params);
-          asked.set(JSON.stringify([sql, params]), { sql, params, rows });
-          return rows;
-        },
-      };
-      for (const statement of STATEMENTS) await postgresEngine.analyze(statement, "postgres", io, new AnswerCache());
-    } finally {
-      await clean.close();
-    }
+    const asked = await askedOf(url.href, STATEMENTS);
     const kinds = new Set([...asked.values()].map((q) => kindOf(q.sql)));
     assert.deepEqual([...kinds].sort(), KINDS.map(([k]) => k).sort());
     await body(url.href, asked, postgres);
@@ -350,6 +356,41 @@ test("the unique-key query reads pg_attribute through its index, never by a scan
       await db.end();
     }
   });
+});
+
+// From Postgres 18 each NOT NULL is a row of pg_constraint, so a table holds one for each of its
+// columns, and the catalog one for each column of every partition. Work is counted in the pages and
+// scans a query's plan reports, since a time depends on the machine.
+test("the catalog queries look for no key from a NOT NULL, and scan pg_constraint once however many partitions a write reaches", { skip: live }, async () => {
+  const columns = (n: number) => Array.from({ length: n }, (_, i) => `c${i} int4 not null`).join(", ");
+  const own = await postgresDatabase("reylo_wide", `
+    create table people (id int4 primary key);
+    create table wide (id int4 primary key, who int4 not null references people (id), ${columns(120)});
+    create table parted (id int4 not null, who int4 references people (id), ${columns(20)}) partition by range (id);
+    ${Array.from({ length: 60 }, (_, i) => `create table parted_${i} partition of parted for values from (${i}) to (${i + 1});`).join("\n")}
+    analyze pg_catalog.pg_constraint; analyze pg_catalog.pg_attribute; analyze pg_catalog.pg_class; analyze pg_catalog.pg_inherits;`);
+  try {
+    const plans = new Map<string, any>();
+    for (const { sql, params } of (await askedOf(own.url, ["select id, who from wide where id = :id", "update parted set c0 = :c where id = :id"])).values()) {
+      const [row] = await own.sql.unsafe(`explain (analyze, buffers, format json) ${sql}`, params as any[]);
+      plans.set(`${kindOf(sql)} of ${JSON.stringify(params)}`, row["QUERY PLAN"][0].Plan);
+    }
+
+    const [{ constraints }] = await own.sql`select count(*)::int4 as constraints from pg_constraint where conrelid = 'wide'::regclass`;
+    const keys = plans.get('RELATION_COLUMNS_QUERY of ["wide"]');
+    const pages = keys["Shared Hit Blocks"] + keys["Shared Read Blocks"];
+    // Each of the 122 columns reads the table's constraints, and what its one key leads to.
+    assert.ok(pages <= 122 * (2 * constraints + 100), `RELATION_COLUMNS_QUERY reads ${pages} pages for 122 columns and ${constraints} constraints`);
+
+    const scans = (node: unknown): number =>
+      Array.isArray(node) ? Math.max(0, ...node.map(scans))
+      : node && typeof node === "object" ? Math.max((node as any)["Node Type"] === "Seq Scan" && (node as any)["Relation Name"] === "pg_constraint" ? (node as any)["Actual Loops"] : 0, ...Object.values(node).map(scans))
+      : 0;
+    const tables = [...plans].filter(([k]) => k.startsWith('CAPABILITIES_TABLES_QUERY of [["parted"]'));
+    assert.deepEqual(tables.map(([, plan]) => scans(plan)), [1]);
+  } finally {
+    await own.drop();
+  }
 });
 
 test("the engine binds and reads the catalog queries' arrays itself, each value as its type", { skip: live }, async () => {
