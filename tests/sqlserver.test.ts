@@ -856,7 +856,7 @@ test("SQL Server: text a varchar can't hold is refused before the statement is s
   const types = { VarChar: (n: number) => ["varchar", n], NVarChar: (n: number) => ["nvarchar", n], Text: () => ["text"] } as never;
   const run = async (label: string, held: string | null, ...values: unknown[]) => {
     const asked: string[] = [], sent: unknown[] = [];
-    const pool = { connect() {}, request: () => ({ input: (_: string, ...rest: unknown[]) => void sent.push(rest.at(-1)), query: async (text: string) => (asked.push(text.includes("CodePage") ? "page" : "statement"), { recordset: text.includes("CodePage") ? [[held]] : [], recordsets: [], columns: [] }) }) };
+    const pool = { connect() {}, request: () => ({ input: (_: string, ...rest: unknown[]) => void sent.push(rest.at(-1)), query: async (text: string) => (asked.push(text.includes("CodePage") ? "page" : "statement"), { recordset: text.includes("CodePage") ? [[held && Buffer.from(held, "utf16le")]] : [], recordsets: [], columns: [] }) }) };
     const q = defineQuery({ dialect: "sqlserver", sql: "insert into t values (@x)", params: ["x"], inputs: { x: { type: { kind: "string", label, size: { max: 20 }, encoding: "windows-1252" }, nullable: false } }, columns: [] } as never);
     const outcomes: string[] = [];
     for (const value of values) outcomes.push(await mssql(types, false).run!(pool as never, (q as any)[MODULE], { text: "insert into t values (@p_1)", values: [value], marks: undefined }).then(() => "sent", (e: Error) => e.message));
@@ -869,9 +869,30 @@ test("SQL Server: text a varchar can't hold is refused before the statement is s
     assert.deepEqual(await run(label, "é", "é", "日", "e\u0301", "é😀", "é"), { asked: ["page", "statement", "statement"], sent: ["é", "é"], outcomes: ["sent", refusal(label, "日 (U+65E5)"), refusal(label, "\u0301 (U+0301)"), refusal(label, "😀 (U+1F600)"), "sent"] });
   }
   // An object goes as its text, and a database in UTF-8 lacks only half of a pair.
-  assert.deepEqual((await run("varchar", "é", new String("日"))).outcomes, [refusal("varchar", "日 (U+65E5)")]);
+  let read = 0;
+  assert.deepEqual((await run("varchar", "é", new String("日"), { valueOf: () => (read++ ? "日" : "ada") }, (async function* () { yield "日"; })())).outcomes, [refusal("varchar", "日 (U+65E5)"), "sent", 'Parameter "x" is text for a SQL Server varchar, which takes a string, not a stream.']);
+  assert.equal(read, 1);
   assert.deepEqual((await run("varchar", null, "日😀", "a\ud83d")).outcomes, ["sent", refusal("varchar", "\ud83d (U+D83D)")]);
   assert.deepEqual((await run("nvarchar", "é", "日")).asked, ["statement"]);
+});
+
+test("SQL Server: a transaction that holds the pool's one connection asks what the database holds itself", { skip: sqlserverLive, timeout: 60_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_sqlserver_one", "create table cities (id int not null primary key, name varchar(40) not null);");
+  const pool = await db.connect({ max: 1 });
+  try {
+    const root = project(db.url);
+    const add = await built(root, "add", "insert into cities (id, name) values (@id, @name)");
+    const transaction = new db.mssql.Transaction(pool);
+    await transaction.begin();
+    const waiting = on(pool).run(add, { id: 1, name: "Orléans" });
+    await on(transaction).run(add, { id: 2, name: "Nîmes" });
+    await transaction.commit();
+    await waiting;
+    assert.equal((await pool.request().query("select count(*) as n from cities")).recordset[0].n, 2);
+  } finally {
+    await pool.close();
+    await db.drop();
+  }
 });
 
 test("SQL Server: a varchar parameter takes every character mssql writes in the database's code page, and refuses others", { skip: sqlserverLive, timeout: 120_000 }, async () => {

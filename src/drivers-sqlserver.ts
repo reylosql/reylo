@@ -81,21 +81,23 @@ async function onMssql(types: Types, lowBytes: boolean, c: AnyClient, request: A
   let at: AnyClient | undefined = request;
   while (at && !at.config?.options) at = at.parent;
   if (at?.config.options.useUTC === false) throw new TypeError("Reylo reads SQL Server's dates and times in UTC, and this pool reads them in the process's time zone: create it with options.useUTC left on, its default.");
-  const { values, signal } = bound;
+  const { signal } = bound, values = [...bound.values];
   const declare = (q.declare ?? []) as readonly (Declared | undefined)[];
   const going = <T>(v: T): T => {
     if (signal?.aborted) throw signal.reason;
     return v;
   };
-  for (const [i, v] of values.entries()) {
-    // `mssql` binds an object as what its valueOf() gives.
-    const type = declare[i]?.[0], text = (v as object | null | undefined)?.valueOf();
-    if (!type || !PAGED.test(type) || typeof text !== "string" || ASCII.test(text)) continue;
+  for (const [i, type] of declare.entries()) {
+    if (!type || !PAGED.test(type[0])) continue;
+    // `mssql` binds an object as what its valueOf() gives, and a stream piece by piece.
+    const text = (values[i] = (values[i] as object | null | undefined)?.valueOf() ?? null);
+    if (text !== null && typeof text === "object" && Symbol.asyncIterator in text) refuseAt(q, i, `text for a SQL Server ${type[0]}, which takes a string, not a stream.`);
+    if (typeof text !== "string" || ASCII.test(text)) continue;
     const held = going(await charactersOf(c));
     for (const ch of text) {
       // A database in UTF-8 holds every character, which half of a surrogate pair is not.
       if (ch < "\x80" || (held ? held.has(ch) : !/^[\ud800-\udfff]$/.test(ch))) continue;
-      refuseAt(q, i, `text for a SQL Server ${type} with the character ${ch} (U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}), which the database's code page doesn't have, so mssql would send a ? in its place: keep such text in an nvarchar column.`);
+      refuseAt(q, i, `text for a SQL Server ${type[0]} with the character ${ch} (U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}), which the database's code page doesn't have, so mssql would send a ? in its place: keep such text in an nvarchar column.`);
     }
   }
   // On a code page the engine can't name (CP932), a text may fit though its UTF-8 would not: the server measures those together.
@@ -214,31 +216,27 @@ function floatKeeps(text: string, [type, , declared = 0]: Declared): boolean {
   return Number.isInteger(written) && BigInt(written) === (sign === "-" ? -kept : kept);
 }
 
-/** What `of` answers for the pool `c` runs on, asked once a pool, and again after it fails. */
-function oncePerPool<T>(known: WeakMap<object, Promise<T>>, c: AnyClient, of: () => Promise<T>): Promise<T> {
+/** What `of` answers for the pool `c` runs on, asked until it has answered once. Two that ask at once each do: a transaction can't wait for a request of the pool, which may be waiting for its connection. */
+async function oncePerPool<T>(known: WeakMap<object, { answer: T }>, c: AnyClient, of: () => Promise<T>): Promise<T> {
   let pool = c;
   while (pool.parent) pool = pool.parent;
-  let answer = known.get(pool);
-  if (!answer) {
-    answer = of();
-    known.set(pool, answer);
-    answer.catch(() => known.delete(pool));
-  }
-  return answer;
+  let answered = known.get(pool);
+  if (!answered) known.set(pool, (answered = { answer: await of() }));
+  return answered.answer;
 }
 
-const exact = /* @__PURE__ */ new WeakMap<object, Promise<boolean>>();
+const exact = /* @__PURE__ */ new WeakMap<object, { answer: boolean }>();
 /** Whether the tedious of the pool `c` runs on reads a decimal as its text, which the version that writes one exactly also adds. */
 const writesDecimals = (c: AnyClient): Promise<boolean> =>
   oncePerPool(exact, c, async () => typeof (await ask(c.request(), "select cast(1.5 as decimal(2, 1)) as d"))?.recordset?.[0]?.[0] === "string").catch(() => false);
 
-// Each character the database's own conversion gives back, but for the control and private ones tedious has no byte for.
+// Each character the database's own conversion gives back, but for the control and private ones tedious has no byte for: in UTF-16, which no handler an app gives `mssql` for its text reads.
 const HELD = `with d as (select v from (values (0), (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12), (13), (14), (15)) d (v)), n as (select a.v * 4096 + b.v * 256 + c.v * 16 + d.v as n from d a, d b, d c, d d)
-select case when collationproperty(convert(nvarchar(128), databasepropertyex(db_name(), 'Collation')), 'CodePage') <> 65001 then (select string_agg(convert(nvarchar(max), nchar(n)), N'') from n where n >= 160 and n not between 55296 and 63743 and convert(varbinary(4), convert(nvarchar(4), convert(varchar(4), nchar(n) collate database_default))) = convert(varbinary(2), nchar(n))) end as held`;
-const characters = /* @__PURE__ */ new WeakMap<object, Promise<ReadonlySet<string> | undefined>>();
+select case when collationproperty(convert(nvarchar(128), databasepropertyex(db_name(), 'Collation')), 'CodePage') <> 65001 then (select convert(varbinary(max), string_agg(convert(nvarchar(max), nchar(n)), N'')) from n where n >= 160 and n not between 55296 and 63743 and convert(varbinary(4), convert(nvarchar(4), convert(varchar(4), nchar(n) collate database_default))) = convert(varbinary(2), nchar(n))) end as held`;
+const characters = /* @__PURE__ */ new WeakMap<object, { answer: ReadonlySet<string> | undefined }>();
 /** The characters past ASCII that the code page of the database `c` runs on holds, or undefined for UTF-8, which holds them all. */
 const charactersOf = (c: AnyClient): Promise<ReadonlySet<string> | undefined> =>
   oncePerPool(characters, c, async () => {
     const held = (await ask(c.request(), HELD)).recordset?.[0]?.[0];
-    return typeof held === "string" ? new Set(held) : undefined;
+    return held ? new Set(new (globalThis as any).TextDecoder("utf-16le").decode(held) as string) : undefined;
   });
