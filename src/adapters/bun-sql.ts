@@ -1,5 +1,5 @@
-// reylo/bun-sql: Bun.sql, over Postgres, MySQL or SQLite. The client says which, so this adapter
-// holds all three.
+// reylo/adapters/bun-sql: Bun.sql, over Postgres, MySQL or SQLite. The client says which, so this
+// adapter holds all three.
 import { adapt, under, type Around, type Kind } from "../adapter.ts";
 import type { AsyncTransaction, Drizzle } from "../adapter-types.ts";
 import { bunMysql } from "../drivers-mysql.ts";

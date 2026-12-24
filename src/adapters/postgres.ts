@@ -1,4 +1,4 @@
-// reylo/postgres: postgres.js.
+// reylo/adapters/postgres: postgres.js.
 import { adapt, under } from "../adapter.ts";
 import type { AsyncTransaction, Drizzle } from "../adapter-types.ts";
 import { postgresJsKind } from "../postgres-js-kind.ts";

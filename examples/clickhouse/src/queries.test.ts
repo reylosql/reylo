@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, test } from "node:test";
 import { createClient } from "@clickhouse/client";
-import { reylo } from "reylo/clickhouse";
+import { reylo } from "reylo/adapters/clickhouse";
 import createPost from "../queries/create_post.sql";
 import deletePost from "../queries/delete_post.sql";
 import getUser from "../queries/get_user.sql";

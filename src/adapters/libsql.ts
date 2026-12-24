@@ -1,4 +1,4 @@
-// reylo/libsql: @libsql/client, for libSQL and Turso Cloud.
+// reylo/adapters/libsql: @libsql/client, for libSQL and Turso Cloud.
 import { adapt, batched, between, OPEN, under, type Kind } from "../adapter.ts";
 import type { AsyncTransaction, Batches, Drizzle } from "../adapter-types.ts";
 import { libsql as driver, libsqlBatch } from "../drivers-sqlite.ts";

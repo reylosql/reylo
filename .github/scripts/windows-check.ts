@@ -44,7 +44,7 @@ writeFileSync(join(project, "tsconfig.json"), JSON.stringify({
 writeFileSync(join(project, "queries", "get_user.sql"), "select id, name from users where id = :id");
 writeFileSync(join(project, "src", "main.ts"), [
   `import { DatabaseSync } from "node:sqlite";`,
-  `import { reylo } from "reylo/node-sqlite";`,
+  `import { reylo } from "reylo/adapters/node-sqlite";`,
   `import getUser from "../queries/get_user.sql";`,
   `const db = reylo(new DatabaseSync(":memory:"));`,
   `const user = db.run(getUser, { id: 1 });`,

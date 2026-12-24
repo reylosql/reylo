@@ -59,7 +59,7 @@ Run queries with postgres.js or `pg`. Through the transaction pooler, create a p
 
 ```ts
 import postgres from "postgres";
-import { reylo } from "reylo/postgres";
+import { reylo } from "reylo/adapters/postgres";
 import getNote from "./get_note.sql";
 
 // the transaction pooler, on port 6543
@@ -71,7 +71,7 @@ const note = await db.run(getNote, { id: noteId });
 
 ```ts
 import pg from "pg";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import getNote from "./get_note.sql";
 
 // any of supabase's connections, with no setting
@@ -188,7 +188,7 @@ To run a query as a signed-in user, switch to the `authenticated` role in a tran
 
 ```ts
 import postgres from "postgres";
-import { reylo } from "reylo/postgres";
+import { reylo } from "reylo/adapters/postgres";
 import listNotes from "./list_notes.sql";
 
 const sql = postgres(process.env.DATABASE_URL!, { prepare: false });

@@ -1,7 +1,7 @@
 // @neondatabase/serverless through a local Neon proxy (porg-dm-neon-proxy, in front of the
-// porg-dm-neon-pg container): Pool, Client and PoolClient over WebSocket, through reylo/pg
+// porg-dm-neon-pg container): Pool, Client and PoolClient over WebSocket, through reylo/adapters/pg
 // (db.stream() on a Pool of one among them), and the neon() HTTP function, with and without
-// fullResults, through reylo/neon.
+// fullResults, through reylo/adapters/neon.
 import ws from "ws";
 import { args, lazy, manualTx, notRun, oneConnection, requireFrom, runJob } from "../lib/harness.ts";
 

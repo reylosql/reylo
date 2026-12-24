@@ -84,7 +84,7 @@ test("reylo generate:typescript writes one module that type-checks with no conte
       "src/queries/users/asked.sql": "select '?' as mark, id from users where name = :length\n",
       "src/main.ts": [
         `import { DatabaseSync } from "node:sqlite";`,
-        `import { reylo } from "reylo/node-sqlite";`,
+        `import { reylo } from "reylo/adapters/node-sqlite";`,
         `import { asked, byLength, getUser, listUsers } from "./queries.ts";`,
         `const db = reylo(new DatabaseSync("app.db"));`,
         `const user: getUser.Row | null = db.run(getUser, { id: 2 });`,
@@ -129,7 +129,7 @@ test("SQLite: generated queries share a key's ID type and run as before, and js.
       "sql/events_of.sql": "select id, owner from events where owner = :owner\n",
       "main.ts": [
         `import { DatabaseSync } from "node:sqlite";`,
-        `import { reylo } from "reylo/node-sqlite";`,
+        `import { reylo } from "reylo/adapters/node-sqlite";`,
         `import { getAccount, eventsOf } from "./queries.ts";`,
         `const db = reylo(new DatabaseSync("app.db"));`,
         `const account = db.run(getAccount, { id: 1 });`,
@@ -179,7 +179,7 @@ test("reylo generate:typescript writes the same file whatever drivers the packag
   writeFileSync(join(root, ".reylo.yaml"), "js:\n  drivers: [d1]\n");
   const refused = generate();
   assert.equal(refused.status, 1, refused.out);
-  assert.match(refused.err, /unknown field `drivers`: a query runs on the adapter its app imports, such as reylo\/pg, so a bundle holds that driver's code alone/);
+  assert.match(refused.err, /unknown field `drivers`: a query runs on the adapter its app imports, such as reylo\/adapters\/pg, so a bundle holds that driver's code alone/);
 });
 
 test("the first line names the paths from the package's directory, so the command runs again from there, wherever it ran", () => {
@@ -349,7 +349,7 @@ test("Postgres: the module carries JSON shapes and enum types, and runs on a dri
         "sql/get_person.sql": "select id, name, mood, tags, json_build_object('id', id, 'name', name) as card from people where id = :id\n",
         "main.ts": [
           `import postgres from "postgres";`,
-          `import { reylo } from "reylo/postgres";`,
+          `import { reylo } from "reylo/adapters/postgres";`,
           `import { getPerson, getTeam } from "./queries.ts";`,
           `const sql = postgres(process.env.DATABASE_URL!);`,
           `const person = await reylo(sql).run(getPerson, { id: 1 });`,
@@ -428,7 +428,7 @@ test("reylo generate:typescript marks definitions pure so bundlers drop unused q
       "src/queries/get_user.sql": "select id, name from users where id = :id\n",
       "src/queries/list_users.sql": "select id, name, bio from users where bio is not null order by id\n",
       "src/app.ts": [
-        `import { reylo } from "reylo/node-sqlite";`,
+        `import { reylo } from "reylo/adapters/node-sqlite";`,
         `import { getUser } from "./queries.ts";`,
         `export type UserParams = getUser.Params;`,
         `export type UserRow = getUser.Row;`,
@@ -453,7 +453,7 @@ test("reylo generate:typescript marks definitions pure so bundlers drop unused q
     platform: "node",
     format: "esm",
     write: false,
-    alias: { "reylo/module": join(ROOT, "src", "module.ts"), "reylo/node-sqlite": join(ROOT, "src", "adapters", "node-sqlite.ts"), reylo: join(ROOT, "src", "index.ts") },
+    alias: { "reylo/module": join(ROOT, "src", "module.ts"), "reylo/adapters/node-sqlite": join(ROOT, "src", "adapters", "node-sqlite.ts"), reylo: join(ROOT, "src", "index.ts") },
     logLevel: "silent",
   });
   const code = bundled.outputFiles[0]!.text;

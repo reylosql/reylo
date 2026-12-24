@@ -27,7 +27,7 @@ const mysql2 = (r: Result, kinds: readonly string[]) => ({
   execute: async () => [r.rows, r.names?.map((name, i) => ({ name, orgTable: tableOf(name), columnType: MYSQL2_TYPES[kinds[i]!] ?? 253, decimals: 0 }))],
 });
 
-/** reylo/mysql2-hyperdrive: query() runs the statement, its values written into the text. */
+/** reylo/adapters/mysql2-hyperdrive: query() runs the statement, its values written into the text. */
 const hyperdrive = (r: Result, kinds: readonly string[]) => through({ query: mysql2(r, kinds).execute, execute: async () => assert.fail("a statement was prepared") }, "mysql2-hyperdrive");
 
 /** mariadb's promise API: execute() resolves to the rows, with their `meta`. */

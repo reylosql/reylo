@@ -1,5 +1,6 @@
-// reylo/mysql2-hyperdrive: mysql2 where the server takes no prepared statement, as Cloudflare
-// Hyperdrive takes none. Reylo writes each value into the statement itself (src/mysql-text.ts).
+// reylo/adapters/mysql2-hyperdrive: mysql2 where the server takes no prepared statement, as
+// Cloudflare Hyperdrive takes none. Reylo writes each value into the statement itself
+// (src/mysql-text.ts).
 import { adapt, under } from "../adapter.ts";
 import type { Drizzle } from "../adapter-types.ts";
 import { mysql2Kind } from "../mysql-kind.ts";

@@ -19,7 +19,7 @@ Connect with the binding's connection string and close the client with `ctx.wait
 
 ```ts
 import { Client } from "pg";
-import { reylo } from "reylo/pg";
+import { reylo } from "reylo/adapters/pg";
 import getUser from "./get_user.sql";
 
 export default {
@@ -37,7 +37,7 @@ export default {
 
 ```ts
 import { connect } from "drizzle-orm/postgres/client";
-import { reylo } from "reylo/drizzle";
+import { reylo } from "reylo/adapters/drizzle";
 import getUser from "./get_user.sql";
 
 export default {
@@ -58,7 +58,7 @@ Hyperdrive refuses prepared statements. Use the dedicated Hyperdrive entry point
 
 ```ts
 import mysql from "mysql2/promise";
-import { reylo } from "reylo/mysql2-hyperdrive";
+import { reylo } from "reylo/adapters/mysql2-hyperdrive";
 import getUser from "./get_user.sql";
 
 export default {
@@ -83,7 +83,7 @@ export default {
 
 ```ts
 import mariadb from "mariadb";
-import { reylo } from "reylo/mariadb-hyperdrive";
+import { reylo } from "reylo/adapters/mariadb-hyperdrive";
 import getUser from "./get_user.sql";
 
 export default {

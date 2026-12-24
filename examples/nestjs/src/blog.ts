@@ -11,7 +11,7 @@ import {
   Post,
 } from "@nestjs/common";
 import { Pool } from "pg";
-import { reylo, type Reylo } from "reylo/pg";
+import { reylo, type Reylo } from "reylo/adapters/pg";
 import createPost from "./queries/create_post.sql";
 import getUser from "./queries/get_user.sql";
 import listPosts from "./queries/list_posts.sql";

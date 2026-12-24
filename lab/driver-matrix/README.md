@@ -27,8 +27,8 @@ Each job runs in its own process: Node 26.7.0 by default, Node 24.19.0 for the s
 | knex | 3.3.0, 2.5.1, over pg 8.23.0 | Postgres 14 (local) | the instance, `knex.transaction(trx)`, the savepoint `trx.transaction(sp)`, the transaction `await knex.transaction()` hands out, committed or rolled back by hand |
 | Bun.sql | Bun 1.4.4 | Postgres 14, MySQL 8.4, MySQL 8.0, SQLite file | `sql`, `sql.begin(tx)`, `tx.savepoint(sp)`, `sql.reserve()` (not on SQLite), and on SQLite `sql` inside BEGIN/COMMIT by hand |
 | mysql2 | 3.24.5, 3.15.3, 2.3.3 | MySQL 8.4, MySQL 8.0 | promise Pool, Connection, PoolConnection, PoolConnection inside `beginTransaction()`; callback Pool, Connection and PoolConnection passed without `.promise()` |
-| mariadb (a MySQL client) | 3.5.4, 3.4.5, 2.5.6 | MySQL 8.4 | Pool, Connection, PoolConnection, PoolConnection inside `beginTransaction()`; `mariadb/callback` Connection, Pool, and PoolConnection inside `beginTransaction()`. 2.5.6 runs through `reylo/mariadb-hyperdrive`, and `reylo/mariadb` refuses it (S9) |
-| mysql2 and mariadb through `reylo/mysql2-hyperdrive` and `reylo/mariadb-hyperdrive` | 3.24.5, 3.5.4 | MySQL 8.4 | the shapes of the two rows above |
+| mariadb (a MySQL client) | 3.5.4, 3.4.5, 2.5.6 | MySQL 8.4 | Pool, Connection, PoolConnection, PoolConnection inside `beginTransaction()`; `mariadb/callback` Connection, Pool, and PoolConnection inside `beginTransaction()`. 2.5.6 runs through `reylo/adapters/mariadb-hyperdrive`, and `reylo/adapters/mariadb` refuses it (S9) |
+| mysql2 and mariadb through `reylo/adapters/mysql2-hyperdrive` and `reylo/adapters/mariadb-hyperdrive` | 3.24.5, 3.5.4 | MySQL 8.4 | the shapes of the two rows above |
 | @planetscale/database | 2.0.0, 1.20.2 | MySQL 8.4 behind ps-http-sim | `connect()` Connection, Client, `conn.transaction(tx)`, a Connection inside BEGIN/COMMIT by hand; 2.0.0, which Reylo refuses (S9) |
 | better-sqlite3 | 13.0.3, 12.11.1; 11.10.0 on Node 24 from a source build (9.6.0, 8.7.0: see below) | SQLite file | Database, `db.transaction(fn)` |
 | node:sqlite | Node 26.7.0, Node 24.19.0 | SQLite file | DatabaseSync, DatabaseSync inside BEGIN/COMMIT, `db.createTagStore()`, `db.createTagStore().db` |
@@ -155,7 +155,7 @@ On Bun 1.4.3, S14d, S14h and S16a fail on a Postgres `sql.reserve()` (3 rows), w
 
 Documented, where the driver alone leaves the same rows:
 
-- **S16h, a nested `transaction()` (49 rows):** Bun.sql (postgres) 1.4.4, Bun.sql (sqlite) 1.4.4, drizzle-orm (mysql2) 0.45.4, drizzle-orm (neon-serverless) 0.45.4, drizzle-orm (postgres-js) 0.45.4, drizzle-orm/postgres/client (tcp) 1.0.0-rc.6, @electric-sql/pglite 0.2.17, 0.3.16, 0.4.6, 0.5.8, 0.6.3, mariadb 2.5.6, 3.4.5, 3.5.4, mariadb (reylo/mariadb-hyperdrive) 3.5.4, mysql2 2.3.3, 3.15.3, 3.24.5, mysql2 (reylo/mysql2-hyperdrive) 3.24.5, @neondatabase/serverless 0.10.4, 0.9.5, 1.1.0, pg-promise 12.7.1, postgres 3.4.9, 4.2.0, slonik 49.12.0, sqlite 5.1.1, sqlite3 5.1.7, 6.0.1, @tursodatabase/database 0.6.1, 0.7.2, 0.8.3, @vercel/postgres 0.10.0.
+- **S16h, a nested `transaction()` (49 rows):** Bun.sql (postgres) 1.4.4, Bun.sql (sqlite) 1.4.4, drizzle-orm (mysql2) 0.45.4, drizzle-orm (neon-serverless) 0.45.4, drizzle-orm (postgres-js) 0.45.4, drizzle-orm/postgres/client (tcp) 1.0.0-rc.6, @electric-sql/pglite 0.2.17, 0.3.16, 0.4.6, 0.5.8, 0.6.3, mariadb 2.5.6, 3.4.5, 3.5.4, mariadb (reylo/adapters/mariadb-hyperdrive) 3.5.4, mysql2 2.3.3, 3.15.3, 3.24.5, mysql2 (reylo/adapters/mysql2-hyperdrive) 3.24.5, @neondatabase/serverless 0.10.4, 0.9.5, 1.1.0, pg-promise 12.7.1, postgres 3.4.9, 4.2.0, slonik 49.12.0, sqlite 5.1.1, sqlite3 5.1.7, 6.0.1, @tursodatabase/database 0.6.1, 0.7.2, 0.8.3, @vercel/postgres 0.10.0.
 - **S16k, several `try()` calls (17 rows):** drizzle-orm (neon-serverless) 0.45.4, drizzle-orm (postgres-js) 0.45.4, @electric-sql/pglite 0.2.17, 0.3.16, 0.4.6, 0.5.8, 0.6.3, @neondatabase/serverless 0.10.4, 0.9.5, 1.1.0, pg-promise 12.7.1, postgres 3.4.9, @vercel/postgres 0.10.0. On Postgres each is a savepoint of its own, which a failed one goes back to before the next call.
 - **S16j, a statement's first run (4 rows):** mariadb 3.4.5, 3.5.4. PlanetScale's row does the same in some runs.
 
@@ -192,7 +192,7 @@ The whole matrix ran again on the same servers and versions, against src/ at b62
 | mariadb 2.5.6 callback Pool | unsupported (14 rows) | That pool hands its callback no column metadata, and Reylo now refuses the rows of a query defined by hand without `columns` there, rather than give each as `{}`. S2d is among them, which passed before because it only counts the rows |
 | mysql2 3.15.3 and 2.3.3, S10 and S11 (56 rows); @planetscale/database 1.20.2 and Drizzle over it, S8 (4 rows) | fail | Not Reylo, as before: a TIME's fraction, and the simulator's session lock |
 
-One run had a 61st failure, S14c on mariadb through `reylo/mariadb-hyperdrive`: a deadlock with the job beside it on MySQL 8.4. After each had undone an insert at the end of `scratch`, both held InnoDB's lock past the table's last row, and each then waited for the other's to insert there. [runner.ts](runner.ts) now runs one job at a time on each MySQL server, and two full runs since agree.
+One run had a 61st failure, S14c on mariadb through `reylo/adapters/mariadb-hyperdrive`: a deadlock with the job beside it on MySQL 8.4. After each had undone an insert at the end of `scratch`, both held InnoDB's lock past the table's last row, and each then waited for the other's to insert there. [runner.ts](runner.ts) now runs one job at a time on each MySQL server, and two full runs since agree.
 
 On Bun 1.4.3 the Bun jobs fail only S11b on Postgres (7 rows), as with the old run time.
 
@@ -211,7 +211,7 @@ A query holds no client any more, and each client shape runs through its own ada
 | Turso 0.6.1, S13 | fail (2 rows) | Reylo. The driver has no `batch()`, and `db.batch()` rejects with "c.batch is not a function" rather than a refusal of Reylo's |
 | mysql2 3.15.3 and 2.3.3, S10 and S11; @planetscale/database 1.20.2 and Drizzle over it, S8 | fail (60 rows) | Not Reylo, as before: a TIME's fraction, and the simulator's session lock |
 | @planetscale/database 2.0.0 | unsupported (3 rows, S9) | Refused by name at each statement, one without parameters too, which ran before |
-| mariadb 2.5.6 on `reylo/mariadb` | unsupported (1 row, S9) | It has no `execute()`, and the refusal names `reylo/mariadb-hyperdrive` |
+| mariadb 2.5.6 on `reylo/adapters/mariadb` | unsupported (1 row, S9) | It has no `execute()`, and the refusal names `reylo/adapters/mariadb-hyperdrive` |
 
 The Bun jobs also ran on Bun 1.4.3, whose values Reylo writes back to text: the same rows fail as on 1.4.4, and S11b on Postgres, whose instant before 1 AD that Bun cannot decode, as with the old run time.
 
@@ -395,11 +395,11 @@ The MySQL jobs ran on Node 26.13.1 and Bun 1.4.3, with the containers in colima 
 
 | Client | Wrongly accepted by |
 | --- | --- |
-| Drizzle 0.45 `PgTransaction` (5) | `reylo/postgres`, `reylo/neon`, `reylo/pglite`, `reylo/drizzle`, `reylo/bun-sql` |
-| Drizzle 0.45 `MySqlTransaction` (2) | `reylo/bun-sql`, `reylo/planetscale` |
-| Drizzle 0.45 `SQLiteTransaction<'sync', …>` (3) | `reylo/sqlite-wasm`, `reylo/sql.js`, `reylo/durable-objects` |
-| Drizzle 0.45 `SQLiteTransaction<'async', …>` (3) | `reylo/bun-sql`, `reylo/turso`, `reylo/d1` |
-| Drizzle 1.0 `PostgresTransaction` and `PostgresAuroraTransaction` (5 each) | `reylo/pg`, `reylo/postgres`, `reylo/neon`, `reylo/pglite`, `reylo/bun-sql` |
+| Drizzle 0.45 `PgTransaction` (5) | `reylo/adapters/postgres`, `reylo/adapters/neon`, `reylo/adapters/pglite`, `reylo/adapters/drizzle`, `reylo/adapters/bun-sql` |
+| Drizzle 0.45 `MySqlTransaction` (2) | `reylo/adapters/bun-sql`, `reylo/adapters/planetscale` |
+| Drizzle 0.45 `SQLiteTransaction<'sync', …>` (3) | `reylo/adapters/sqlite-wasm`, `reylo/adapters/sql.js`, `reylo/adapters/durable-objects` |
+| Drizzle 0.45 `SQLiteTransaction<'async', …>` (3) | `reylo/adapters/bun-sql`, `reylo/adapters/turso`, `reylo/adapters/d1` |
+| Drizzle 1.0 `PostgresTransaction` and `PostgresAuroraTransaction` (5 each) | `reylo/adapters/pg`, `reylo/adapters/postgres`, `reylo/adapters/neon`, `reylo/adapters/pglite`, `reylo/adapters/bun-sql` |
 
 A Drizzle transaction's type tells its database and not its driver, so the adapters of one database take each other's.
 
@@ -411,8 +411,8 @@ A Drizzle transaction's type tells its database and not its driver, so the adapt
 - **The real Neon and PlanetScale services.** Both are live against local stand-ins: Neon's proxy image (built 2026-03-27) and ps-http-sim. The real services could differ in details such as PlanetScale's session concurrency.
 - **Neon's HTTP `transaction()`** takes an array of queries built by the `sql` function, not a client, so a Reylo query cannot join it. D1 has no interactive transaction either (`batch()` takes prepared statements).
 - **Other server and driver pairs:** @libsql/client against a sqld server (`http:` or `ws:` URLs), Turso's `@tursodatabase/serverless`, `@tursodatabase/sync` and `@tursodatabase/database-wasm`, PGlite through `PGliteWorker`, `pg-native`, Neon's `arrayMode`, and better-sqlite3 or the npm drivers under Bun.
-- **Other runtimes:** Deno, a Cloudflare Worker's own D1 binding, and a Durable Object's storage, which the type check alone passes to `reylo/durable-objects`.
-- **`reylo/clickhouse`, `reylo/mssql` and `reylo/kybersql`**, and Knex over any driver but pg, have no job here. The Hyperdrive adapters run against MySQL itself, not Hyperdrive.
+- **Other runtimes:** Deno, a Cloudflare Worker's own D1 binding, and a Durable Object's storage, which the type check alone passes to `reylo/adapters/durable-objects`.
+- **`reylo/adapters/clickhouse`, `reylo/adapters/mssql` and `reylo/adapters/kybersql`**, and Knex over any driver but pg, have no job here. The Hyperdrive adapters run against MySQL itself, not Hyperdrive.
 
 ## Layout
 

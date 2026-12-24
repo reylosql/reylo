@@ -1,4 +1,4 @@
-// reylo/neon: Neon's neon() function, which runs each query as an HTTP request.
+// reylo/adapters/neon: Neon's neon() function, which runs each query as an HTTP request.
 import { adapt, batched, under, type Kind } from "../adapter.ts";
 import type { Batches, Drizzle, Runner } from "../adapter-types.ts";
 import { neon as driver, neonBatch } from "../drivers-postgres.ts";
@@ -9,7 +9,7 @@ export type Client = ((...args: any[]) => unknown) & { transaction(queries: any[
 
 const kind: Kind = { ...postgres, driver };
 
-/** Reylo on Neon's `neon()` function. A transaction needs a connection, which Neon's Pool has: it goes to `reylo/pg`. */
+/** Reylo on Neon's `neon()` function. A transaction needs a connection, which Neon's Pool has: it goes to `reylo/adapters/pg`. */
 export interface Reylo extends Runner<"postgres">, Batches<"postgres"> {}
 
 /**

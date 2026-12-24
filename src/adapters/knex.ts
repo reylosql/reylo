@@ -1,5 +1,5 @@
-// reylo/knex: a Knex instance over pg, mysql2, mariadb, better-sqlite3 or sqlite3. The instance
-// says which, so this adapter holds them all.
+// reylo/adapters/knex: a Knex instance over pg, mysql2, mariadb, better-sqlite3 or sqlite3. The
+// instance says which, so this adapter holds them all.
 import { adapt, between, OPEN, type Around, type Kind } from "../adapter.ts";
 import type { AsyncTransaction } from "../adapter-types.ts";
 import { checkedOut } from "../cancel.ts";

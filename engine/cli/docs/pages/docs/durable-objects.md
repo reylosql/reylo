@@ -70,7 +70,7 @@ Pass the object's `ctx.storage`. Calls are synchronous, so there is no promise t
 
 ```ts
 import { DurableObject } from "cloudflare:workers";
-import { reylo } from "reylo/durable-objects";
+import { reylo } from "reylo/adapters/durable-objects";
 import createUser from "./create_user.sql";
 import getUser from "./get_user.sql";
 

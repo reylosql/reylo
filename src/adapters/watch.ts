@@ -1,4 +1,4 @@
-// reylo/watch: any client that keeps a query's result live (Standard Watch).
+// reylo/adapters/watch: any client that keeps a query's result live (Standard Watch).
 import type { StandardWatchV1 } from "../standard-watch.ts";
 import { watching, type Watches } from "../watch.ts";
 

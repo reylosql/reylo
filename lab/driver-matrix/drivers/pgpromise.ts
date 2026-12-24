@@ -1,6 +1,6 @@
 // pg-promise against the shared local Postgres: the db object, a task, a tx, and a nested tx
 // (pg-promise runs a tx inside a tx as a savepoint), and a task inside BEGIN/COMMIT by hand, through
-// reylo/pg-promise.
+// reylo/adapters/pg-promise.
 import { args, callbackTx, manualTx, notRun, requireFrom, runJob } from "../lib/harness.ts";
 
 const a = args();

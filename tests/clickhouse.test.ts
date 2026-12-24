@@ -645,7 +645,7 @@ test("ClickHouse: a select is typed from the server's own description, nullabili
     // goes by its name, and a result comes as one body, which `.run()` reads.
     const standard = user["~standard"].query;
     assert.deepEqual([standard.dialect, standard.cardinality, standard.columns], ["clickhouse", "maybeOne", undefined]);
-    assert.throws(() => standard.encode({ id: 1 }), /A Standard Query maps no values on ClickHouse: run the query with reylo\/clickhouse/);
+    assert.throws(() => standard.encode({ id: 1 }), /A Standard Query maps no values on ClickHouse: run it with reylo\/adapters\/clickhouse/);
     assert.throws(() => standard.decode([[1n]]), /A Standard Query maps no values on ClickHouse/);
     assert.throws(() => standard.output([{ id: "1" }]), /A Standard Query maps no values on ClickHouse/);
     assert.doesNotMatch(out["user.sql"]!, /~standard/);

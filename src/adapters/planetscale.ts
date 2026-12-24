@@ -1,4 +1,4 @@
-// reylo/planetscale: @planetscale/database, which runs each query as an HTTP request.
+// reylo/adapters/planetscale: @planetscale/database, which runs each query as an HTTP request.
 import { adapt, under, type Kind } from "../adapter.ts";
 import type { AsyncTransaction, Drizzle } from "../adapter-types.ts";
 import type { AnyClient } from "../definition.ts";

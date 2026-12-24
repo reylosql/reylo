@@ -1,4 +1,4 @@
-// reylo/clickhouse: @clickhouse/client and @clickhouse/client-web.
+// reylo/adapters/clickhouse: @clickhouse/client and @clickhouse/client-web.
 import { adapt, type Kind } from "../adapter.ts";
 import type { Runner } from "../adapter-types.ts";
 import { clickhouse as driver } from "../drivers-clickhouse.ts";

@@ -5,8 +5,8 @@ import createPost from "../queries/create_post.sql";
 import getUser from "../queries/get_user.sql";
 import listPosts from "../queries/list_posts.sql";
 import { migrate } from "reylo";
-import { reylo } from "reylo/d1";
-import { reylo as durable } from "reylo/durable-objects";
+import { reylo } from "reylo/adapters/d1";
+import { reylo as durable } from "reylo/adapters/durable-objects";
 
 const db = reylo(env.DB);
 

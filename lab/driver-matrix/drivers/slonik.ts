@@ -1,6 +1,6 @@
 // Slonik against the shared local Postgres, with its own type parsers left on: the pool, a
 // connection from pool.connect(), a transaction, a transaction inside it (a savepoint), and a
-// connection inside BEGIN/COMMIT by hand, through reylo/slonik.
+// connection inside BEGIN/COMMIT by hand, through reylo/adapters/slonik.
 import { args, callbackTx, manualTx, notRun, requireFrom, runJob } from "../lib/harness.ts";
 
 const a = args();

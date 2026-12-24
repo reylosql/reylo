@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { reylo } from "reylo/node-sqlite";
+import { reylo } from "reylo/adapters/node-sqlite";
 import query from "./query.sql";
 import search from "./search.sql";
 import byEmail from "./by_email.sql";

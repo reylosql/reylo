@@ -74,7 +74,7 @@ Reylo executes queries on your app's own client. Use `@clickhouse/client` in Nod
 
 ```ts
 import { createClient } from "@clickhouse/client";
-import { reylo } from "reylo/clickhouse";
+import { reylo } from "reylo/adapters/clickhouse";
 import getUser from "./ch_get_user.sql";
 
 const db = reylo(createClient({ url: process.env.CLICKHOUSE_URL }));

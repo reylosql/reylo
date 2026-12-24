@@ -597,7 +597,7 @@ Each column can be null unless Reylo can tell it [never is](https://reylo.dev/do
 - **What a write returns.** A column a write sets to a non-null value isn't null in `returning`. A `before` trigger on the write turns this off.
 - **Check constraints.** A column is non-null wherever a check would fail if it were null. With `check (kind <> 'service' or name is not null)`, `name` is non-null under `where kind = 'service'`. The same goes for `check ((kind = 'service') = (name is not null))`, and for `check (kind = 'circle' and radius is not null or kind = 'square' and side is not null)`. Write the kind as a literal, since Reylo doesn't know a parameter's value.
 - **An aggregate's `filter (where …)`** narrows its own arguments the same way `where` narrows the select list.
-- **Testing a view, subquery, or non-recursive `with` query column** narrows it only when every read returns the same value. SQLite may evaluate it again, so a test won't narrow columns calling `random()` or date/time functions. Nor does it narrow columns with a scalar subquery or a function outside Reylo's table.
+- **Testing a view, subquery, or non-recursive `with` query column** narrows it only when every read returns the same value. SQLite may evaluate it again, so a test won't narrow columns calling `random()` or date/time functions. Nor does it narrow columns with a scalar subquery or a function your app registers.
 
 To say a value is never null, write `coalesce(x, …)`. Outside the cases above, `where x is not null` works too.
 
@@ -607,10 +607,12 @@ Reylo infers [how many rows](https://reylo.dev/docs?example=unique-keys#inferenc
 
 - **`integer primary key`** is a key, and so is a unique index. A unique index on an expression isn't.
 - **Partial unique indexes** count when the query includes the index's condition, such as `deleted_at is null`. The condition can test for null, or use `=`, `<>`, or `in` with strings and whole numbers.
+- **An aggregate with no `group by`** returns one row, with or without a `filter`. With a `having` it returns a row or `null`.
 - **An insert with `returning`** returns a row per row it inserts. An `insert … select` inserts a row per row of its `select`. It returns `null` where something can skip the row, such as `on conflict do nothing`.
 - **An `update … from`** writes each row once, whatever it joins. So it returns a row or `null` where the join pins the updated table's key.
 - **A fallback for a missing row** can match a second key. After `left join members m on m.team = t.id and m.id = 10`, the condition `t.id = coalesce(m.team, 1)` can find two teams, so the query returns an array. With a plain `t.id = m.team` it returns a row or `null`.
 - **A key matches exactly or not at all.** It doesn't count when a `TEXT` key is compared with a number, since `'1'` and `'01'` both match. Nor does it under another collation.
+- **Function calls.** A key compared with a function of fixed values finds one row, as in `where id = unhex(:value)`. One that can change between calls doesn't, like `random()` or a date function, since SQLite reads the clock again for each row. So `select distinct` over a subquery's `strftime('%f', 'now')` column returns an array. So does joining on the latest row before `datetime('now')`, or on a `coalesce` fallback for a left join whose `on` reads the clock. Add `limit 1` to the outer query to get a row or `null`. A lookup by key stays a row or `null`, as with `where token = :token and expires_at > datetime('now')`.
 - **An unnamed expression** among several columns is a type error where its text isn't an identifier, as with `count(*)`: SQLite names the column by that text, and leaves the name unspecified from one release to the next. Name it with `as`.
 
 ## Parameters
@@ -782,7 +784,7 @@ Pass the connection `new Database()` opens:
 
 ```ts
 import Database from "better-sqlite3";
-import { reylo } from "reylo/better-sqlite3";
+import { reylo } from "reylo/adapters/better-sqlite3";
 import getUser from "./lite_get_user.sql";
 
 const db = reylo(new Database("app.db"));
@@ -799,7 +801,7 @@ Pass a `DatabaseSync`:
 
 ```ts
 import { DatabaseSync } from "node:sqlite";
-import { reylo } from "reylo/node-sqlite";
+import { reylo } from "reylo/adapters/node-sqlite";
 import getUser from "./lite_get_user.sql";
 
 const db = reylo(new DatabaseSync("app.db"));
@@ -816,7 +818,7 @@ Pass the connection `new Database()` opens:
 
 ```ts
 import { Database } from "bun:sqlite";
-import { reylo } from "reylo/bun-sqlite";
+import { reylo } from "reylo/adapters/bun-sqlite";
 import getUser from "./lite_get_user.sql";
 
 const db = reylo(new Database("app.db"));
@@ -833,7 +835,7 @@ Pass the client, or a transaction taken from it:
 
 ```ts
 import { createClient } from "@libsql/client";
-import { reylo } from "reylo/libsql";
+import { reylo } from "reylo/adapters/libsql";
 import getUser from "./lite_get_user.sql";
 
 const db = reylo(createClient({ url: "file:app.db", intMode: "bigint" }));
@@ -850,20 +852,20 @@ Pass the connection `connect()` resolves to, or the transaction `.transactionAsy
 
 ```ts
 import { connect } from "@tursodatabase/database";
-import { reylo } from "reylo/turso";
+import { reylo } from "reylo/adapters/turso";
 import getUser from "./lite_get_user.sql";
 
 const db = reylo(await connect("app.db"));
 const user = await db.run(getUser, { id: 1 });
 ```
 
-The synchronous `Database` from `@tursodatabase/database/compat` uses `reylo/better-sqlite3`:
+The synchronous `Database` from `@tursodatabase/database/compat` uses `reylo/adapters/better-sqlite3`:
 
 `main.ts`:
 
 ```ts
 import { Database } from "@tursodatabase/database/compat";
-import { reylo } from "reylo/better-sqlite3";
+import { reylo } from "reylo/adapters/better-sqlite3";
 import getUser from "./lite_get_user.sql";
 
 const db = reylo(new Database("app.db"));
@@ -872,7 +874,7 @@ const user = db.run(getUser, { id: 1 });
 
 An integer past 2^53 comes back exact. Turso binds the number `2 ** 63` as 2^63 − 1, so Reylo rejects it.
 
-Reylo needs `@tursodatabase/database` 0.6.1 or later. For Turso Cloud over HTTP, pass a client of `@libsql/client` to `reylo/libsql`. `@tursodatabase/serverless` isn't supported.
+Reylo needs `@tursodatabase/database` 0.6.1 or later. For Turso Cloud over HTTP, pass a client of `@libsql/client` to `reylo/adapters/libsql`. `@tursodatabase/serverless` isn't supported.
 
 ### SQLite Wasm
 
@@ -882,7 +884,7 @@ Pass an `oo1` database of `@sqlite.org/sqlite-wasm`, such as an `OpfsDb` in a wo
 
 ```ts
 import sqlite3InitModule from "@sqlite.org/sqlite-wasm";
-import { reylo } from "reylo/sqlite-wasm";
+import { reylo } from "reylo/adapters/sqlite-wasm";
 import getUser from "./lite_get_user.sql";
 
 const sqlite3 = await sqlite3InitModule();
@@ -900,7 +902,7 @@ Pass a `Database` of `sql.js` 1.17.0 or later:
 
 ```ts
 import initSqlJs from "sql.js";
-import { reylo } from "reylo/sql.js";
+import { reylo } from "reylo/adapters/sql.js";
 import getUser from "./lite_get_user.sql";
 
 const SQL = await initSqlJs();
@@ -918,7 +920,7 @@ Pass the binding, or a session from `.withSession()`:
 
 ```ts
 import type { D1Database } from "@cloudflare/workers-types";
-import { reylo } from "reylo/d1";
+import { reylo } from "reylo/adapters/d1";
 import getUser from "./lite_get_user.sql";
 
 export default {
@@ -941,7 +943,7 @@ Pass the object's `ctx.storage`:
 
 ```ts
 import { DurableObject } from "cloudflare:workers";
-import { reylo } from "reylo/durable-objects";
+import { reylo } from "reylo/adapters/durable-objects";
 import getUser from "./lite_get_user.sql";
 
 export class Board extends DurableObject {
@@ -963,7 +965,7 @@ Pass the connection `new sqlite3.Database()` opens:
 
 ```ts
 import sqlite3 from "sqlite3";
-import { reylo } from "reylo/sqlite3";
+import { reylo } from "reylo/adapters/sqlite3";
 import getUser from "./lite_get_user.sql";
 
 const db = reylo(new sqlite3.Database("app.db"));
@@ -981,7 +983,7 @@ Pass the connection `open()` resolves to:
 ```ts
 import { open } from "sqlite";
 import sqlite3 from "sqlite3";
-import { reylo } from "reylo/sqlite";
+import { reylo } from "reylo/adapters/sqlite";
 import getUser from "./lite_get_user.sql";
 
 const db = reylo(await open({ filename: "app.db", driver: sqlite3.Database }));
@@ -998,7 +1000,7 @@ Pass the client, or a transaction or savepoint taken from it:
 
 ```ts
 import { SQL } from "bun";
-import { reylo } from "reylo/bun-sql";
+import { reylo } from "reylo/adapters/bun-sql";
 import getUser from "./lite_get_user.sql";
 
 const sql = new SQL({
@@ -1020,7 +1022,7 @@ Pass a Drizzle connection to the `reylo()` of the driver under it. To join a tra
 
 ```ts
 import { drizzle } from "drizzle-orm/better-sqlite3";
-import { reylo } from "reylo/better-sqlite3";
+import { reylo } from "reylo/adapters/better-sqlite3";
 import getUser from "./lite_get_user.sql";
 
 const db = drizzle("app.db");
@@ -1029,7 +1031,7 @@ const user = reylo(db).run(getUser, { id: 1 });
 db.transaction((tx) => reylo(tx).run(getUser, { id: 1 }));
 ```
 
-Each driver's entry point is the one its section above names. A Drizzle connection over D1, for example, goes to `reylo/d1`.
+Each driver's entry point is the one its section above names. A Drizzle connection over D1, for example, goes to `reylo/adapters/d1`.
 
 ### Knex
 
@@ -1039,7 +1041,7 @@ Pass a Knex instance over `better-sqlite3` or `sqlite3`, or a transaction or sav
 
 ```ts
 import knex from "knex";
-import { reylo } from "reylo/knex";
+import { reylo } from "reylo/adapters/knex";
 import getUser from "./lite_get_user.sql";
 
 const db = reylo(knex({ client: "better-sqlite3", connection: { filename: "app.db" } }));

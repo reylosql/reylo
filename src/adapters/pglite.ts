@@ -1,4 +1,4 @@
-// reylo/pglite: PGlite, Postgres in WebAssembly.
+// reylo/adapters/pglite: PGlite, Postgres in WebAssembly.
 import { adapt, under, type Kind } from "../adapter.ts";
 import type { AsyncTransaction, Drizzle } from "../adapter-types.ts";
 import { pglite as driver } from "../drivers-postgres.ts";

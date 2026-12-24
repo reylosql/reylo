@@ -1,4 +1,4 @@
-// reylo/turso: @tursodatabase/database, Turso's own engine.
+// reylo/adapters/turso: @tursodatabase/database, Turso's own engine.
 import { adapt, batched, under, type Kind } from "../adapter.ts";
 import type { AsyncTransaction, Batches, Drizzle } from "../adapter-types.ts";
 import type { AnyClient } from "../definition.ts";

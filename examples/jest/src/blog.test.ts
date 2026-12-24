@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, expect, test } from "@jest/globals";
-import { reylo } from "reylo/better-sqlite3";
+import { reylo } from "reylo/adapters/better-sqlite3";
 import getUser from "../queries/get_user.sql";
 import { adminPosts, publish } from "./blog.ts";
 import { openDatabase } from "./db.ts";

@@ -246,7 +246,7 @@ export const turso: Driver<"sqlite"> = {
   label: "a @tursodatabase/database database or transaction",
   is(c) {
     // Its connection, and the transaction it hands a callback, have the same methods, but its all() takes the values as one array, and spread into it binds the first alone.
-    if (typeof c.reconnect === "function" || (typeof c.execute === "function" && typeof c.finish === "function")) throw new TypeError("Reylo does not run on @tursodatabase/serverless, Turso Cloud's HTTP client. Pass a client from @libsql/client, made with the database's libsql:// URL, to reylo/libsql.");
+    if (typeof c.reconnect === "function" || (typeof c.execute === "function" && typeof c.finish === "function")) throw new TypeError("Reylo does not run on @tursodatabase/serverless, Turso Cloud's HTTP client. Pass a client from @libsql/client, made with the database's libsql:// URL, to reylo/adapters/libsql.");
     return prepares(c, "each") && typeof c.exec === "function" && typeof c.all === "function";
   },
   run(c, q, bound) {

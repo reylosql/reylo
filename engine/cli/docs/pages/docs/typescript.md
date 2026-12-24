@@ -8,7 +8,7 @@ Reylo imports `.sql` files as typed TypeScript modules via TypeScript 7.1 [conte
 
 ```ts
 import postgres from "postgres";
-import { reylo } from "reylo/postgres";
+import { reylo } from "reylo/adapters/postgres";
 import getUser from "./get_user.sql";
 
 const db = reylo(postgres(process.env.DATABASE_URL!));
