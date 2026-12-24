@@ -300,6 +300,19 @@ test("analyze says what a SQL Server batch may do: the tables it reaches, and wh
   }
 });
 
+/** Which of `names`, each a table of one row whose marker is 1, a statement changes, in a transaction it rolls back. */
+async function changedBy(db: Awaited<ReturnType<typeof sqlserverDatabase>>, sql: string, names: string[]): Promise<string[]> {
+  const tx = new db.mssql.Transaction(db.pool);
+  await tx.begin();
+  try {
+    await tx.request().query(sql);
+    const { recordset } = await tx.request().query(names.map((t) => `select '${t}' as name where not exists (select 1 from ${t} where marker = 1)`).join(" union all "));
+    return recordset.map((r: { name: string }) => r.name);
+  } finally {
+    await tx.rollback();
+  }
+}
+
 test("analyze names the tables a SQL Server write changes, through the WITH query or the FROM item its target names", { skip: sqlserverLive }, async () => {
   const names = ["dbo.bans", "dbo.bill", "dbo.customers", "sales.customers"];
   const db = await sqlserverDatabase("reylo_analyze_api_scope", `create schema sales\ngo\n${names.map((t) => `create table ${t} (id int primary key, marker int not null); insert into ${t} values (1, 1);`).join("\n")}`);
@@ -316,6 +329,8 @@ test("analyze names the tables a SQL Server write changes, through the WITH quer
     ["with customers as (select id, marker from dbo.bill) delete customers from dbo.customers", { "dbo.bill": "read", "dbo.customers": "write" }],
     ["update customers set marker = 0 from sales.customers join dbo.bans b on b.id = sales.customers.id", { "dbo.bans": "read", "sales.customers": "write" }],
     ["update customers set marker = 0 from sales.customers c", { "dbo.customers": "write", "sales.customers": "read" }],
+    // `C` is no table, so the target is the alias alone.
+    ["update C set marker = 0 from customers c", { "dbo.customers": "write" }],
     // The statement sees those inside a parenthesized join.
     ["update customers set marker = 0 from (dbo.bill as customers join dbo.bans b on b.id = customers.id)", { "dbo.bans": "read", "dbo.bill": "write" }],
     ["delete x from (dbo.bans b join (dbo.bill as x join customers c on c.id = x.id) on b.id = x.id)", { "dbo.bans": "read", "dbo.bill": "write", "dbo.customers": "read" }],
@@ -324,18 +339,28 @@ test("analyze names the tables a SQL Server write changes, through the WITH quer
     const found = await same(db.url, statements.map(([sql]) => sql));
     for (const [i, [sql, tables]] of statements.entries()) {
       assert.deepEqual(found[i]!.capabilities, { tables }, sql);
-      const tx = new db.mssql.Transaction(db.pool);
-      await tx.begin();
-      try {
-        await tx.request().query(sql);
-        const { recordset } = await tx.request().query(names.map((t) => `select '${t}' as name where not exists (select 1 from ${t} where marker = 1)`).join(" union all "));
-        assert.deepEqual(recordset.map((r: { name: string }) => r.name), names.filter((name) => tables[name] === "write"), sql);
-      } finally {
-        await tx.rollback();
-      }
+      assert.deepEqual(await changedBy(db, sql, names), names.filter((name) => tables[name] === "write"), sql);
     }
   } finally {
     await db.drop();
+  }
+});
+
+test("analyze names both tables a SQL Server write may change where its FROM spells the target in another case", { skip: sqlserverLive }, async () => {
+  const names = ["dbo.bans", "dbo.bill", "dbo.customers"];
+  const setup = names.map((t) => `create table ${t} (id int primary key, marker int not null); insert into ${t} values (1, 1);`).join("\n");
+  const statements = ["update customers set marker = 0", "delete customers"].map((write) => `${write} from (dbo.bill as Customers join dbo.bans b on b.id = Customers.id)`);
+  // The alias is the target where the database ignores case, and the table where it doesn't.
+  for (const [collation, target] of [["Latin1_General_100_CI_AS", "dbo.bill"], ["Latin1_General_100_CS_AS", "dbo.customers"]] as const) {
+    const db = await sqlserverDatabase("reylo_analyze_api_case", setup, {}, collation);
+    try {
+      for (const { sql, capabilities } of await same(db.url, statements)) {
+        assert.deepEqual(capabilities, { tables: { "dbo.bans": "read", "dbo.bill": "write", "dbo.customers": "write" } }, `${collation}: ${sql}`);
+        assert.deepEqual(await changedBy(db, sql, names), [target], `${collation}: ${sql}`);
+      }
+    } finally {
+      await db.drop();
+    }
   }
 });
 

@@ -28,8 +28,9 @@ use std::collections::{HashMap, HashSet};
 
 /// `@P1` is whether the batch deletes or updates rows, and `@P2` the batch's names, as XML, each an
 /// element `<r n="…" a="…" k="…"/>`: its name; its access (0 reads, 1 locks, 2 writes); and its kind
-/// (0 a name in a table's place, 1 a table the batch makes, 2 a name it calls). One row for each
-/// object the walk reaches from each name, by each path it takes that visits no object twice:
+/// (0 a name in a table's place, 1 a table the batch makes, 2 a name it calls, 3 one a write may
+/// stand for, which may be no table's). One row for each object the walk reaches from each name, by
+/// each path it takes that visits no object twice:
 /// `(id, via, access, unread, root, kind, type, schema, name, definition, ms_shipped, root's schema,
 /// root's name, depth, whether the session may see every object's definition, how many DDL
 /// triggers the database has)`, where `via` is the object it was reached through (none for a name
@@ -129,6 +130,7 @@ pub fn of(analysis: &Analysis, host: &Host) -> Lazy<Option<Capabilities>> {
         .map(|(name, access)| (name, *access, 0))
         .chain(reading.made.iter().map(|name| (name, Access::Write, 1)))
         .chain(reading.called.iter().map(|(name, access)| (name, *access, 2)))
+        .chain(reading.maybe.iter().map(|name| (name, Access::Write, 3)))
         .map(|(name, access, kind)| format!("<r n=\"{}\" a=\"{}\" k=\"{kind}\"/>", escaped(name), level(access)))
         .collect();
     if !roots.is_empty() {
@@ -254,6 +256,8 @@ fn reached(rows: &[Vec<Value>], ddl: bool, writes: bool, capabilities: &mut Capa
                 }
                 // A built-in function, or a column's method, which nothing writes.
                 2 if row.access != Access::Write => {}
+                // The target of a write by its FROM's name for it, which is no table's.
+                3 => {}
                 // A name the catalog does not resolve says nothing of what it reaches, and a write
                 // to it nothing of the triggers it sets off.
                 _ => {
@@ -486,6 +490,12 @@ mod tests {
     fn a_built_in_function_reads_nothing_and_a_made_table_is_written() {
         let (c, unknown) = caps(&[row(None, None, 0, None, Some(("string_split", 2)), None, None, None), row(None, None, 2, None, Some(("t2", 1)), None, None, None)]);
         assert_eq!((tables(&c), unknown), (vec![("dbo.t2".to_string(), Access::Write)], false));
+        // A name a write may stand for is written where the catalog holds a table of it, and is nothing where not.
+        let bill = row(Some(10), None, 2, None, Some(("dbo.bill", 0)), Some("U"), Some("bill"), None);
+        let (c, unknown) = caps(&[bill.clone(), row(None, None, 2, None, Some(("U", 3)), None, None, None)]);
+        assert_eq!((tables(&c), unknown), (vec![("dbo.bill".to_string(), Access::Write)], false));
+        let (c, unknown) = caps(&[bill, row(Some(20), None, 2, None, Some(("customers", 3)), Some("U"), Some("customers"), None)]);
+        assert_eq!((tables(&c), unknown), (vec![("dbo.bill".to_string(), Access::Write), ("dbo.customers".to_string(), Access::Write)], false));
         // A synonym names its object, and a function's tables are read whatever reached it.
         let (c, _) = caps(&[
             row(Some(10), None, 2, None, Some(("s", 0)), Some("SN"), Some("s"), None),
