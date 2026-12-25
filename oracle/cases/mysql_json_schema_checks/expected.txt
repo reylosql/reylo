@@ -17,15 +17,26 @@ refs.sql: many () -> { a: json?, b: json string? }
 repeated_key.sql: many () -> { dup: json }
 repeated_key_constructor.sql: many () -> { o: json { d: any } }
 star_beside_subquery.sql: many (n: int32) -> { id: int, doc: json integer?, other: json string?, state: enum('on' | 'off'), mode: enum('auto' | 'manual') }
+star_beside_view.sql: many () -> { id: int, doc: json integer?, other: json string?, state: enum('on' | 'off'), mode: enum('auto' | 'manual'), n: bigint }
 tagged.sql: at_most_one (id: int32) -> { payload: json { type: 'click', x: number } | { type: 'key', key: string }? }
 tuple.sql: many () -> { o: json [{ name: string, tags?: string[], kind: 'a' | 'b', *: any }, ((({ type: 'click', x: number } | { type: 'key', key: string })?)[])?] }
+two_stars.sql: many () -> { id: int, doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, alt: json?, owner: int, mark: json boolean?, level: enum('low' | 'high') }
+two_stars_around.sql: many () -> { id: int, doc: json, alt: json?, size: bigint?, owner: int, mark: json?, level: enum('low' | 'high') }
 view.sql: many () -> { doc: json }
-view_alone.sql: many () -> { id: int, doc: json?, other: json?, state: enum, mode: enum, n: bigint, one: bigint | int }
+view_all.sql: many () -> { owner: int, mark: json boolean?, level: enum('low' | 'high'), id: int, doc: json?, other: json?, state: enum('auto' | 'manual'), mode: enum('on' | 'off'), n: bigint }
+view_alone.sql: many () -> { id: int, doc: json?, other: json?, state: enum('auto' | 'manual'), mode: enum('on' | 'off'), n: bigint, one: bigint | int }
 view_beside.sql: many () -> { doc: json?, state: enum('auto' | 'manual'), own: json integer?, own_state: enum('on' | 'off'), whole: json? }
-view_star.sql: many () -> { id: int, doc: json?, other: json?, state: enum, mode: enum, n: bigint, whole: json? }
-view_star_labels.sql: many () -> { id: int, doc: json?, other: json?, state: enum('on' | 'off' | 'auto' | 'manual'), mode: enum('auto' | 'manual' | 'on' | 'off'), n: bigint, tid: int }
-view_star_nested.sql: many () -> { id: int, doc: json?, other: json?, state: enum, mode: enum, n: bigint, one: bigint | int }
-view_star_right.sql: many () -> { id: int, doc: json?, other: json?, state: enum('on' | 'off' | 'auto' | 'manual'), mode: enum('auto' | 'manual' | 'on' | 'off'), n: bigint, tid: int? }
+view_merged_left.sql: many () -> { id: int, doc: json?, other: json?, state: enum('auto' | 'manual' | 'on' | 'off'), mode: enum('on' | 'off' | 'auto' | 'manual'), n: bigint }
+view_merged_named.sql: many () -> { state: enum('auto' | 'manual'), mode: enum('on' | 'off'), doc: json?, other: json? }
+view_merged_natural.sql: many () -> { id: int, doc: json?, other: json?, state: enum('on' | 'off' | 'auto' | 'manual'), mode: enum('auto' | 'manual' | 'on' | 'off'), n: bigint, one: bigint | int }
+view_merged_star.sql: many () -> { id: int, doc: json?, other: json?, state: enum('on' | 'off' | 'auto' | 'manual'), mode: enum('auto' | 'manual' | 'on' | 'off'), n: bigint }
+view_star.sql: many () -> { id: int, doc: json?, other: json?, state: enum('auto' | 'manual'), mode: enum('on' | 'off'), n: bigint, whole: json? }
+view_star_labels.sql: many () -> { id: int, doc: json?, other: json?, state: enum('auto' | 'manual'), mode: enum('on' | 'off'), n: bigint, tid: int }
+view_star_named.sql: many () -> { id: int, doc: json?, other: json?, state: enum('auto' | 'manual'), mode: enum('on' | 'off'), n: bigint, own_state: enum('on' | 'off'), own: json integer? }
+view_star_nested.sql: many () -> { id: int, doc: json?, other: json?, state: enum('auto' | 'manual'), mode: enum('on' | 'off'), n: bigint, one: bigint | int }
+view_star_right.sql: many () -> { id: int, doc: json?, other: json?, state: enum('auto' | 'manual'), mode: enum('on' | 'off'), n: bigint, tid: int? }
+view_star_union.sql: many () -> { id: int | bigint, doc: json?, other: json?, state: enum('auto' | 'manual'), mode: enum('on' | 'off'), n: bigint, tid: int | bigint }
+view_two_stars.sql: many () -> { id: int, doc: json?, other: json?, state: enum('auto' | 'manual'), mode: enum('on' | 'off'), n: bigint, owner: int, mark: json boolean?, level: enum('low' | 'high'), one: bigint | int }
 windowed.sql: many () -> { doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, place: bigint, previous: json? }
 with_query.sql: many () -> { doc: json? }
 words.sql: many () -> { w: json 'it''s' | 'a\b' | 'café' | '😀'? }
