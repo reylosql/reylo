@@ -1306,16 +1306,19 @@ static void indexKeys(sqlite3_str *s, Table *pTab, int bPartial){
 typedef int (*FactsKept)(const void *pKept, int iBuilt, const char *zTable);
 
 /* The facts of each table the statement reads or writes, by its name: what the schema says of the
-** table, whatever the statement does with it, so null for one whose facts the caller has. */
+** table, whatever the statement does with it, so null for one whose facts the caller has. A
+** temporary table's are written each time: another table of the main schema may have its name. */
 static void tables(sqlite3_str *s, FactsKept xKept, const void *pKept){
   int t, i;
   sqlite3_str_appendchar(s, 1, '{');
   for(t=0; t<gTables.n; t++){
     Table *pTab = gTables.a[t];
+    int bTemp = sqlite3SchemaToIndex(gDb, pTab->pSchema)==1;
     u8 *aRefused;
     key(s, pTab->zName);
-    if( xKept && xKept(pKept, gReplay->iBuilt, pTab->zName) ){ sqlite3_str_appendall(s, "null,"); continue; }
+    if( !bTemp && xKept && xKept(pKept, gReplay->iBuilt, pTab->zName) ){ sqlite3_str_appendall(s, "null,"); continue; }
     sqlite3_str_appendchar(s, 1, '{');
+    kv_bool(s, "temp", bTemp);
     kv_bool(s, "strict", (pTab->tabFlags & TF_Strict)!=0);
     kv_bool(s, "withoutRowid", (pTab->tabFlags & TF_WithoutRowid)!=0);
     kv_str(s, "rowidAlias", pTab->iPKey>=0 ? pTab->aCol[pTab->iPKey].zCnName : 0);

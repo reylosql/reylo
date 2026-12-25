@@ -199,6 +199,8 @@ pub struct PublicParam {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TableInfo {
+    /// The table is temporary, so a table of the main schema may have its name.
+    temp: bool,
     pub strict: bool,
     /// The table is WITHOUT ROWID: its primary key is its rows' key (libSQL's `vector_top_k` returns it).
     pub without_rowid: bool,
@@ -908,7 +910,8 @@ impl Facts {
         facts.0.borrow().iter().any(|(number, tables)| *number == replay && tables.contains_key(&*table.to_string_lossy())) as c_int
     }
 
-    /// Fills in the tree's tables: keeps those the walker wrote, and takes the rest from those kept.
+    /// Fills in the tree's tables: keeps those the walker wrote, but for a temporary one, and takes
+    /// the rest from those kept.
     fn settle(&self, tree: &mut Tree) -> Result<(), String> {
         if tree.written.is_empty() {
             return Ok(());
@@ -919,11 +922,16 @@ impl Facts {
             None => (tree.replay, HashMap::new()),
         };
         for (name, info) in std::mem::take(&mut tree.written) {
-            if let Some(info) = info {
-                kept.insert(name.clone(), Arc::new(info));
-            }
-            let info = kept.get(&name).ok_or_else(|| format!("the embedded SQLite's answer left out the table {name}"))?;
-            tree.tables.insert(name, info.clone());
+            let info = match info.map(Arc::new) {
+                Some(info) => {
+                    if !info.temp {
+                        kept.insert(name.clone(), info.clone());
+                    }
+                    info
+                }
+                None => kept.get(&name).cloned().ok_or_else(|| format!("the embedded SQLite's answer left out the table {name}"))?,
+            };
+            tree.tables.insert(name, info);
         }
         if replays.len() == Self::KEPT {
             replays.remove(0);
@@ -1141,6 +1149,9 @@ mod tests {
         // The same table's name in a schema with another CHECK, and in the first again.
         assert!(run(&schema(""), "select state from once_t").tables["once_t"].checks.is_empty());
         assert!(Arc::ptr_eq(&first["once_t"], &run(&listed, "select id from once_t where state = 'open'").tables["once_t"]));
+        // A temporary table of a main one's name, each read after the other.
+        let both = ddl(&["create table once_b (state text check (state = 'open'))", "create temp table once_b (state text)"]);
+        assert_eq!(["main", "temp", "main", "temp"].map(|s| run(&both, &format!("select state from {s}.once_b")).tables["once_b"].checks.len()), [1, 0, 1, 0]);
         // The replay closed to make room for others, and built again: read again, and the same.
         assert_eq!(Facts::KEPT as i32, replays(&held).bound);
         for i in 0..Facts::KEPT {
