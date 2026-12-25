@@ -375,6 +375,12 @@ impl Overloads {
         self.casts_from.contains(&ty)
     }
 
+    /// Whether a user's cast function converts some type to the built-in one of the short name
+    /// `name`, which no other type has.
+    pub fn converted_to(&self, name: &str) -> bool {
+        self.casts.contains_key(name)
+    }
+
     /// Whether a built-in function `name` takes every argument as it is, of any type, so that no
     /// implicit cast runs on one ([`Overloads::through`]).
     pub fn passes_through(&self, name: &str) -> bool {

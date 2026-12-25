@@ -5479,7 +5479,7 @@ fn finite_clock(node: &Node, trust: &Trust) -> bool {
 }
 
 /// `bit`, the type of a bit-string literal.
-const BIT: u32 = 1560;
+pub(crate) const BIT: u32 = 1560;
 
 /// The type Postgres gives a numeric literal the parse keeps as text (`make_const`): `int4` where
 /// it fits, `int8`, and `numeric` for a fraction, an exponent or an integer past `int8`. A
