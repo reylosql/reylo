@@ -4212,7 +4212,7 @@ pub(crate) fn value_class(e: &Expr) -> Option<Class> {
     }
     // A binary string over fixed values yields to a string key's own collation, which the key's index
     // tells its values apart by. It never brings the connection's, whatever its arguments are cast to.
-    if matches!(e, Expr::Function(f) if BYTES.contains(&builtin(f).as_str())) {
+    if matches!(as_parsed(e), Expr::Function(f) if BYTES.contains(&builtin(f).as_str())) {
         return Some(Class::Text);
     }
     // A cast to a character type takes the connection's collation, as IMPLICIT as a column's, and
@@ -4837,7 +4837,7 @@ mod tests {
         assert_eq!(card("select id from users where email = concat(convert(? using utf8mb4), '')"), "many");
         assert_eq!(card("select id from users where email = cast(? as binary)"), "at_most_one");
         // A binary string has no collation, whatever its argument is cast to, and is no number.
-        for value in ["unhex(?)", "uuid_to_bin(?, 1)", "inet6_aton(cast(? as char))", "from_base64(cast(? as char))", "aes_encrypt(?, 'k')", "unhex(sha2(?, 256))"] {
+        for value in ["unhex(?)", "uuid_to_bin(?, 1)", "inet6_aton(cast(? as char))", "(unhex(cast(? as char)))", "from_base64(cast(? as char))", "aes_encrypt(?, 'k')", "unhex(sha2(?, 256))"] {
             assert_eq!(card(&format!("select id from users where email = {value}")), "at_most_one", "{value}");
             assert_eq!(card(&format!("select email from users where id = {value}")), "many", "{value}");
         }
