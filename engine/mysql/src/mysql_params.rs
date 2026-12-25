@@ -86,12 +86,29 @@ pub(crate) struct Traced<'s> {
 }
 
 impl Traced<'_> {
+    /// The column of `tables` a result column reads, with its table, where the prepare's origin of it
+    /// is that column. `items` are those of the select list it may be ([`crate::mysql_names::items_at`]).
+    /// Not one a wildcard may spread from a view beside the origin's table: of a view MySQL
+    /// materializes, a wildcard's column names the view's base table with the view's own name for the
+    /// column (`v.*` of `select other as doc from t group by …` names `t.doc`), as a derived table's
+    /// does. A view's column the select list names has the view for its origin.
+    pub(crate) fn origin<'t>(&self, tables: &'t mysql_tables::Tables, items: &[&ast::SelectItem], c: &crate::api::MysqlColumn) -> Option<(&'t Table, &'t Column)> {
+        let origin = c.org_table.as_deref()?;
+        let other_view = |name: &str| tables.get(name).is_some_and(|table| table.is_view() && table.origin != origin);
+        if !self.from.iter().any(|(_, table)| table.eq_ignore_ascii_case(origin)) || self.spread(items).into_iter().any(other_view) {
+            return None;
+        }
+        tables.column(origin, c.org_name.as_deref()?)
+    }
+
     /// The tables whose columns a wildcard among `items` may spread: the one it names, or every one.
-    fn spread<'t>(&'t self, items: &'t [&ast::SelectItem]) -> impl Iterator<Item = &'t str> {
-        items.iter().filter_map(|item| crate::mysql_names::read(item)).filter(|read| read.wildcard).flat_map(|read| {
+    fn spread(&self, items: &[&ast::SelectItem]) -> Vec<&str> {
+        let mut out = Vec::new();
+        for read in items.iter().filter_map(|item| crate::mysql_names::read(item)).filter(|read| read.wildcard) {
             let named = read.of.and_then(|of| crate::mysql_names::item(self.from.iter().map(|(name, _)| *name), of.table));
-            named.map_or(self.from.as_slice(), |i| &self.from[i..=i]).iter().map(|(_, table)| *table)
-        })
+            out.extend(named.map_or(self.from.as_slice(), |i| &self.from[i..=i]).iter().map(|(_, table)| *table));
+        }
+        out
     }
 }
 
@@ -99,7 +116,7 @@ impl Traced<'_> {
 /// WITH and no set operation, over tables (or views) of the current schema alone. Through a derived
 /// table or a WITH query MySQL gives the base table and the derived column's own name as a column's
 /// origin (`select doc from (select other as doc from o) s` reads `o.doc`), which may be another
-/// column of that table, as it does for a view's column under a wildcard ([`Typed::origin`]); an
+/// column of that table, as it does for a view's column under a wildcard ([`Traced::origin`]); an
 /// expression has no origin.
 pub(crate) fn traced(statement: &Statement) -> Option<Traced<'_>> {
     fn factors<'s>(factor: &'s TableFactor, out: &mut Vec<(&'s str, &'s str)>) -> Option<()> {
@@ -155,25 +172,7 @@ pub(crate) struct Typed {
     /// equality ([`Compare::Equal`]), the one key all those columns hold, with its family.
     pub identities: HashMap<String, (String, crate::mysql_ids::Family)>,
     /// The tables of those columns, and those the result columns read ([`traced`]).
-    tables: mysql_tables::Tables,
-}
-
-impl Typed {
-    /// The column a result column of `traced` reads, with its table, where the prepare's origin of it
-    /// is that column. `items` are those of the select list it may be ([`crate::mysql_names::items_at`]).
-    /// Not one a wildcard may spread from a view beside the origin's table: of a view MySQL
-    /// materializes, a wildcard's column names the view's base table with the view's own name for the
-    /// column (`v.*` of `select other as doc from t group by …` names `t.doc`), as a derived table's
-    /// does. A view's column the select list names has the view for its origin.
-    pub(crate) fn origin(&self, traced: &Traced, items: &[&ast::SelectItem], c: &crate::api::MysqlColumn) -> Option<(&Table, &Column)> {
-        let origin = c.org_table.as_deref()?;
-        let other_view = |name: &str| self.tables.get(name).is_some_and(|table| table.is_view() && table.origin != origin);
-        if !traced.from.iter().any(|(_, table)| table.eq_ignore_ascii_case(origin)) || traced.spread(items).any(other_view) {
-            return None;
-        }
-        let table = self.tables.origin(origin)?;
-        Some((table, table.column(&c.org_name.as_deref()?.to_ascii_lowercase())?))
-    }
+    pub tables: mysql_tables::Tables,
 }
 
 /// The type a column's definition gives where a prepare says less of it: a BIGINT's 64 bits, a
