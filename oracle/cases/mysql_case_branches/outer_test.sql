@@ -1,1 +1,1 @@
-select i.id, (select json_arrayagg(case when i.status = 'paid' then json_object('id', id, 'total', o.total, 'at', i.paid_at) else json_object('id', id) end) from orders o where o.invoice_id = i.id) as orders from invoices i
+select i.id, (select json_arrayagg(case when i.status = 'paid' then json_object('id', id, 'total', o.total) else json_object('id', id) end) from orders o where o.invoice_id = i.id) as orders from invoices i

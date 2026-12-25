@@ -352,7 +352,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edit
     };
     let nonempty = matches!(top, NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres && crate::infer::statement_nonempty_input(s, trust));
     let lockstep = crate::infer::targets_lockstep(top, targets, statement, dialect, trust);
-    let mut builder = Builder { stack: vec![Frame { nonempty, windows, lockstep, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows: Rows::of(top), edited, ahead, next_ctx: 0, drafts: Vec::new(), groups: group.into_iter().map(|g| (0, g)).collect(), opened: HashMap::new(), in_aggregate: 0, grouping_sets, under_aggregate: false, laterals: 0, fields, untested };
+    let mut builder = Builder { stack: vec![Frame { nonempty, windows, lockstep, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows: Rows::of(top), edited, ahead, next_ctx: 0, drafts: Vec::new(), groups: group.into_iter().map(|g| (0, g)).collect(), opened: HashMap::new(), in_aggregate: 0, grouping_sets, under_aggregate: false, branches: 0, laterals: 0, fields, untested };
     let mut columns: Vec<(usize, Shape)> = Vec::new();
     for (place, target) in targets.iter().enumerate() {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
@@ -671,6 +671,8 @@ struct Builder<'a> {
     grouping_sets: bool,
     /// Whether the builder stands in the argument of a plain aggregate of the top statement.
     under_aggregate: bool,
+    /// How many branches of a CASE have been read, which [`crate::branches::MAX`] bounds.
+    branches: usize,
     /// How many LATERAL subqueries' targets have been read, which [`MAX_LATERAL`] bounds.
     laterals: usize,
     /// The columns the statement's own rows may have ([`crate::infer::row_fields`]).
@@ -1002,7 +1004,7 @@ impl Builder<'_> {
                 let mark = self.mark();
                 // A RETURNING's old and new rows are read as one, of which a test of the other says nothing.
                 let one_row = self.rows.as_ref().is_none_or(|rows| rows.rewrite(expr, &|name| self.no_column(name)) == (expr.clone(), false));
-                match crate::branches::branches(c).filter(|_| case_builds(c, self.edited)).and_then(|branches| self.alternatives(branches, one_row)) {
+                match crate::branches::branches(c).filter(|_| case_builds(c, self.edited)).and_then(|branches| self.alternatives(&branches, one_row)) {
                     Some((arms, or_null)) => {
                         let shape = one_of(arms, false);
                         if or_null { force_nullable(shape) } else { shape }
@@ -1092,9 +1094,9 @@ impl Builder<'_> {
     /// none it takes where no `WHEN` holds, as no `ELSE` is `ELSE NULL`. `None` where one is no such value,
     /// and the caller undoes what the walks drafted. A branch is read in the rows that take it where the
     /// CASE reads `one_row`.
-    fn alternatives(&mut self, branches: Vec<crate::branches::Branch>, one_row: bool) -> Option<(Vec<Shape>, bool)> {
-        let (null, built): (Vec<_>, Vec<_>) = branches.into_iter().partition(|branch| branch.value.is_none_or(is_null_const));
-        let arms = built.into_iter().map(|branch| Some(self.branch(branch.value?, if one_row { branch.given } else { Vec::new() })).filter(alternative));
+    fn alternatives(&mut self, branches: &crate::branches::Branches, one_row: bool) -> Option<(Vec<Shape>, bool)> {
+        let (null, built): (Vec<_>, Vec<_>) = branches.each.iter().partition(|branch| branch.value.is_none_or(is_null_const));
+        let arms = built.into_iter().map(|branch| Some(self.branch(branch.value?, if one_row { branches.given(branch) } else { Vec::new() })).filter(alternative));
         Some((arms.collect::<Option<_>>()?, !null.is_empty()))
     }
 
@@ -1103,7 +1105,8 @@ impl Builder<'_> {
     fn branch(&mut self, arm: &Node, given: Vec<Node>) -> Shape {
         let depth = self.stack.len() - 1;
         let around = self.stack[depth].given.len();
-        let given: Vec<Node> = given.into_iter().filter(|test| crate::infer::reads_one_row(test, self.trust) && !self.renamed_in_probe(test, depth)).collect();
+        self.branches += 1;
+        let given: Vec<Node> = given.into_iter().filter(|_| self.branches <= crate::branches::MAX).filter(|test| crate::infer::reads_one_row(test, self.trust) && !self.renamed_in_probe(test, depth)).collect();
         self.stack[depth].given.extend(given);
         let shape = self.walk(arm);
         self.stack[depth].given.truncate(around);

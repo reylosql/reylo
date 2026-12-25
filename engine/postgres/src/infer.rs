@@ -3264,10 +3264,11 @@ impl Reader<'_> {
         if tested { Expr::Narrowed(Box::new(read)) } else { read }
     }
 
-    /// The value a branch of a CASE gives, whose leaves are read again where each of `given` is TRUE of the
-    /// row ([`Plan::given`]). A test that aggregates, or reads a window, is none a probe's WHERE takes.
-    fn read_branch(&mut self, value: &Node, given: &[Node]) -> Expr {
-        let Some(branch) = self.branch.as_mut() else { return self.read(value) };
+    /// The value a branch of a CASE gives, whose leaves are read again in the rows that take it
+    /// ([`Plan::given`]). A test that aggregates, or reads a window, is none a probe's WHERE takes.
+    fn read_branch(&mut self, value: &Node, branches: &crate::branches::Branches, branch: &crate::branches::Branch) -> Expr {
+        let given = if self.branch.is_some() { branches.given(branch) } else { Vec::new() };
+        let Some(branch) = self.branch.as_mut().filter(|_| self.given.len() < crate::branches::MAX) else { return self.read(value) };
         let (around, leaves) = (branch.given.len(), std::mem::take(&mut branch.leaves));
         let as_written = |test: &&Node| self.rows.is_none_or(|(rows, from)| rows.rewrite(test, &|name| from.lacks(name)) == ((*test).clone(), false));
         branch.given.extend(given.iter().filter(|test| reads_one_row(test, self.trust)).filter(as_written).cloned());
@@ -3577,33 +3578,31 @@ impl Reader<'_> {
                 // those is strict in is not NULL there: `WHEN x > 0 THEN x`, and after `WHEN x IS NULL`.
                 let Some(branches) = crate::branches::branches(c) else { return Expr::Unknown };
                 let outer = self.narrowed.len();
-                let mut results = Vec::with_capacity(branches.len());
-                let mut nodes: Vec<&Node> = Vec::with_capacity(branches.len());
+                let mut results = Vec::with_capacity(branches.each.len());
+                let mut nodes: Vec<&Node> = Vec::with_capacity(branches.each.len());
                 // How many of the tests that failed are read: each branch holds the ones before it did.
                 let mut read = 0;
-                for branch in &branches {
+                for branch in &branches.each {
                     let Some(value) = branch.value else { continue };
-                    let failed = branch.failed();
-                    for test in &branch.given[read.min(failed)..failed] {
+                    for test in &branches.failed[read..branch.before] {
                         let strict = self.narrowings(test, false);
                         self.narrowed.extend(strict);
                     }
-                    read = failed;
+                    read = branch.before;
                     let before = self.narrowed.len();
-                    for test in &branch.given[failed..] {
+                    if let Some(test) = &branch.holds {
                         let strict = self.narrowings(test, false);
                         self.narrowed.extend(strict);
                     }
-                    results.push(self.read_branch(value, &branch.given));
+                    results.push(self.read_branch(value, &branches, branch));
                     nodes.push(value);
                     self.narrowed.truncate(before);
                 }
                 // Postgres converts the results to their common type ([`Conversion`]).
                 let values = self.converted(Expr::Every(results, Ty::Shared), &nodes, |_| Role::Converted);
                 // No `ELSE` is `ELSE NULL`, which a row takes only where no `WHEN` holds.
-                let given = &branches[branches.len() - 1].given;
                 let level = self.scope.as_ref().and_then(|scope| scope.last()).filter(|_| c.defresult.is_none() && self.columns.lists());
-                let exhausted = level.and_then(|level| crate::implied::exhausted(level, self.columns, self.trust, given));
+                let exhausted = level.and_then(|level| crate::implied::exhausted(level, self.columns, self.trust, &branches.failed));
                 let read = match exhausted {
                     _ if c.defresult.is_some() => values,
                     Some(column) => Expr::NullWith(Box::new(values), Box::new(self.read(column))),

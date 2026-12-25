@@ -4,25 +4,34 @@
 
 use syntax::postgres::protobuf::{self, node::Node as N, AExprKind, BoolExprType, BoolTestType, Node};
 
-/// A branch of a CASE.
+/// The branches of a CASE, in the order it tries them, its ELSE last.
+pub(crate) struct Branches<'n> {
+    pub each: Vec<Branch<'n>>,
+    /// Conditions each TRUE of a row that a WHEN was FALSE or NULL of, in the order of the WHENs.
+    pub failed: Vec<Node>,
+}
+
 pub(crate) struct Branch<'n> {
     /// The value it gives; none for the ELSE a CASE leaves out, which gives NULL.
     pub value: Option<&'n Node>,
-    /// Conditions each TRUE of a row that takes it: what each WHEN before it says by failing, and its own.
-    pub given: Vec<Node>,
-    otherwise: bool,
+    /// Its WHEN, which is TRUE of a row that takes it, where a WHERE reads it as the CASE does.
+    pub holds: Option<Node>,
+    /// How many of [`Branches::failed`] the WHENs before it say.
+    pub before: usize,
 }
 
-impl Branch<'_> {
-    /// How many of its conditions, which come first, the WHENs before it say.
-    pub fn failed(&self) -> usize {
-        self.given.len() - usize::from(!self.otherwise)
+/// How many WHENs a CASE has at most whose later branches a probe reads by the ones before them, and how
+/// many branches of a statement are read by a probe of their own.
+pub(crate) const MAX: usize = 64;
+
+impl Branches<'_> {
+    /// Conditions each TRUE of a row that takes a branch: what each WHEN before it says by failing, and its
+    /// own.
+    pub fn given(&self, branch: &Branch) -> Vec<Node> {
+        let before = if self.failed.len() <= MAX { branch.before } else { 0 };
+        self.failed[..before].iter().chain(&branch.holds).cloned().collect()
     }
 }
-
-/// How many WHENs a CASE has at most whose later branches are read by the ones before them: each such
-/// branch holds them all, and the ELSE of a table of codes as long as that is a list no type narrows by.
-const MAX_FAILED: usize = 64;
 
 /// What each branch of a CASE gives, in the order it tries them, its ELSE last ([`Branch::value`]).
 pub(crate) fn values(c: &protobuf::CaseExpr) -> impl Iterator<Item = Option<&Node>> {
@@ -32,10 +41,12 @@ pub(crate) fn values(c: &protobuf::CaseExpr) -> impl Iterator<Item = Option<&Nod
     }).chain([c.defresult.as_deref()])
 }
 
-/// The branches of a CASE, in the order it tries them, its ELSE last.
-pub(crate) fn branches(c: &protobuf::CaseExpr) -> Option<Vec<Branch<'_>>> {
+pub(crate) fn branches(c: &protobuf::CaseExpr) -> Option<Branches<'_>> {
+    // `CASE (a, b) WHEN (c, d)` compares two values of type `record`, whose NULL fields are equal, where a
+    // WHERE's `(a, b) = (c, d)` compares field by field.
+    let rows = matches!(c.arg.as_deref().and_then(|of| of.node.as_ref()), Some(N::RowExpr(_)));
     let mut failed: Vec<Node> = Vec::new();
-    let mut out = Vec::with_capacity(c.args.len() + 1);
+    let mut each = Vec::with_capacity(c.args.len() + 1);
     for when in &c.args {
         let Some(N::CaseWhen(when)) = when.node.as_ref() else { return None };
         let test = when.expr.as_deref()?;
@@ -44,12 +55,13 @@ pub(crate) fn branches(c: &protobuf::CaseExpr) -> Option<Vec<Branch<'_>>> {
             Some(of) => compare(of, test),
             None => test.clone(),
         };
-        let not_true = (c.args.len() <= MAX_FAILED).then(|| untrue(&test)).flatten();
-        out.push(Branch { value: Some(when.result.as_deref()?), given: failed.iter().cloned().chain([test]).collect(), otherwise: false });
+        let test = Some(test).filter(|_| !rows);
+        let not_true = test.as_ref().and_then(untrue);
+        each.push(Branch { value: Some(when.result.as_deref()?), holds: test, before: failed.len() });
         failed.extend(not_true);
     }
-    out.push(Branch { value: c.defresult.as_deref(), given: failed, otherwise: true });
-    Some(out)
+    each.push(Branch { value: c.defresult.as_deref(), holds: None, before: failed.len() });
+    Some(Branches { each, failed })
 }
 
 /// A condition TRUE of each row `test` is FALSE or NULL of, where a rule reads one: a test of a value
@@ -112,7 +124,8 @@ mod tests {
         let Some(N::ResTarget(target)) = select.target_list[0].node.as_ref() else { panic!("{case}") };
         let Some(N::CaseExpr(c)) = target.val.as_deref().unwrap().node.as_ref() else { panic!("{case}") };
         let written = |given: &Vec<Node>| given.iter().map(|test| crate::jsonshape::select_text(parsed.protobuf.version, std::slice::from_ref(test), &[], None, None).unwrap().replace("SELECT ", "").replace(" AS a0", "")).collect::<Vec<_>>().join(" & ");
-        branches(c).unwrap().iter().map(|branch| written(&branch.given)).collect()
+        let branches = branches(c).unwrap();
+        branches.each.iter().map(|branch| written(&branches.given(branch))).collect()
     }
 
     #[test]
@@ -124,5 +137,6 @@ mod tests {
         assert_eq!(given("CASE WHEN a IS NULL AND b IS NULL THEN 1 ELSE 3 END")[1], "NOT a IS NULL OR NOT b IS NULL");
         assert_eq!(given("CASE WHEN a IS NULL AND n > 5 THEN 1 ELSE 3 END")[1], "");
         assert_eq!(given("CASE WHEN NOT a IS NULL THEN 1 ELSE 3 END")[1], "a IS NULL");
+        assert_eq!(given("CASE (a, b) WHEN (1, 2) THEN 1 ELSE 3 END"), ["", ""]);
     }
 }

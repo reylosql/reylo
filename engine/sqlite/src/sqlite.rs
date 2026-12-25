@@ -1671,8 +1671,9 @@ struct When<'n> {
 /// A branch's value, none where it is the ELSE left out, and the WHENs that say which rows take it.
 type Branch<'n> = (Option<&'n Node>, Vec<When<'n>>);
 
-/// How many WHENs a CASE has at most whose later branches are read by the ones before them.
-const MAX_FAILED: usize = 64;
+/// How many WHENs a CASE has at most whose later branches are read by the ones before them, and how many a
+/// branch is read by at most, those of the CASEs around it among them.
+const MAX_WHENS: usize = 64;
 
 /// The branches of a CASE or an `iif`, in the order it tries them, the ELSE last.
 fn branches(n: &Node) -> Vec<Branch<'_>> {
@@ -1683,7 +1684,7 @@ fn branches(n: &Node) -> Vec<Branch<'_>> {
     for pair in arms.chunks_exact(2) {
         let when = When { base, test: &pair[0], holds: true };
         out.push((Some(&pair[1]), failed.iter().copied().chain([when]).collect()));
-        if arms.len() / 2 <= MAX_FAILED {
+        if arms.len() / 2 <= MAX_WHENS {
             failed.push(When { holds: false, ..when });
         }
     }
@@ -3619,7 +3620,7 @@ impl Analyzer<'_> {
     /// `f` in a branch of a CASE or an `iif` that `whens` say which rows take, `scope` ending in the FROM
     /// items of the arm it stands in.
     fn branch<T>(&self, whens: &[When], scope: &ScopeStack, f: impl FnOnce() -> T) -> T {
-        if whens.is_empty() {
+        if whens.is_empty() || self.level.borrow().taken.tests.len() + whens.len() > MAX_WHENS {
             return f();
         }
         let mut taken = self.level.borrow().taken.clone();

@@ -12,6 +12,7 @@ in_an_aggregate.sql: many () -> { total: int4, invoices: jsonb (({ id: int32, du
 kinds_left.sql: many () -> { event: jsonb { kind: 'comment' } | { kind: 'follow', followed: int32? }, mood: jsonb { mood: 'glad' } | { mood: 'sad'? } }
 kinds_whole.sql: many () -> { some: jsonb { status: 'open' | 'paid' | 'void' }?, plain: text(¬NUL, 'open' | 'paid')? }
 lateral.sql: many () -> { at: jsonb { at: string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$/) | 'infinity' | '-infinity', n: 1 }? }
+many_whens.sql: many () -> { note: text(¬NUL) }
 nested.sql: many () -> { at: jsonb { at: string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$/) | 'infinity' | '-infinity', note: string } | { at: string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$/) | 'infinity' | '-infinity' } | { note: string? } }
 not_and_or.sql: many () -> { negated: jsonb { at: string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$/) | 'infinity' | '-infinity' }?, both: text(¬NUL), either: jsonb { at: (string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$/) | 'infinity' | '-infinity')?, note: string? }?, one: text(¬NUL)? }
 not_equal.sql: many () -> { at: timestamptz?, at_two: timestamptz? }
@@ -21,12 +22,15 @@ outer_join.sql: many () -> { id: int4, invoice: jsonb { id: int32, due_on: strin
 outer_join_checked.sql: many () -> { at: timestamptz, built: json { at: string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$/) | 'infinity' | '-infinity', note: string? }? }
 outer_join_other_side.sql: many () -> { pair: jsonb { invoice: int32?, order: int32, total: int32 } | { invoice: int32?, order: int32? } }
 outer_join_plain.sql: many () -> { due: date?, due_or_today: date, status: text(¬NUL, 'open' | 'paid' | 'void' | 'none') }
+outer_test.sql: many () -> { id: int4, orders: jsonb ({ id: int32, total: int32 } | { id: int32 })[]? } key (id)
 paid.sql: many () -> { payment: jsonb { status: 'paid', paid_at: string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$/) | 'infinity' | '-infinity' } | { status: 'unpaid', due_on: string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}( BC)?$/) | 'infinity' | '-infinity' } }
 parameter_test.sql: many (status: text(¬NUL, 'open' | 'paid' | 'void'), since: timestamptz) -> { at: jsonb { status: 'open' | 'paid' | 'void', at: (string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$/) | 'infinity' | '-infinity')? }?, late: timestamptz }
 plain.sql: many () -> { at: timestamptz, later: timestamptz }
 returning.sql: many () -> { at: jsonb { at: string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$/) | 'infinity' | '-infinity' }?, plain: timestamptz }
 returning_old.sql: many () -> { at: jsonb { was: (string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$/) | 'infinity' | '-infinity')?, is: (string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$/) | 'infinity' | '-infinity')? }?, is_null: jsonb { was: (string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$/) | 'infinity' | '-infinity')?, is: (string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$/) | 'infinity' | '-infinity')? }? }
 rollup.sql: many () -> { at: jsonb { at: (string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$/) | 'infinity' | '-infinity')? } | { status: ('open' | 'paid' | 'void')? }?, plain: timestamptz? }
+rollup_aggregate.sql: many () -> { kind: text(¬NUL, 'comment' | 'follow')?, least: text(¬NUL, 'c' | 'comment' | 'follow')?, most: text(¬NUL, 'f' | 'comment' | 'follow')? }
+row_compared.sql: many () -> { place: int4?, none: int4?, by_field: int4 }
 same_tests.sql: many () -> { at: jsonb { at: string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$/) | 'infinity' | '-infinity' } | { never: string? }? }
 simple.sql: many () -> { event: jsonb { kind: 'comment', body: string, followed: int32? } | { kind: 'follow', body: string?, followed: int32 } }
 simple_plain.sql: many () -> { event: text(¬NUL), word: text(¬NUL, 'comment' | 'other') }

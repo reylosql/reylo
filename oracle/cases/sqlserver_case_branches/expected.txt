@@ -8,4 +8,6 @@ outer_join.sql: many () -> { due: date?, paid: date, checked: date? }
 outer_join_where.sql: many () -> { due_on: date? }
 plain.sql: many () -> { at: date, later: date, iffed: date }
 sets.sql: many () -> { status: varchar(≤10 bytes, windows-1252), at: date? }
+volatile_column.sql: many () -> { again: int }
+volatile_joined.sql: many () -> { again: int }
 windows.sql: many () -> { most: varchar(≤20 bytes, windows-1252)?, before: varchar(≤20 bytes, windows-1252)? }

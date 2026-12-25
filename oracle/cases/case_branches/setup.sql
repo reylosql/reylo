@@ -21,3 +21,7 @@ create table activity (
   check (kind <> 'follow' or followed is not null)
 );
 insert into activity values (1, 'comment', 'hi', null, 'glad'), (2, 'follow', null, 7, null), (3, 'comment', 'yo', 3, 'sad');
+create table people (id int primary key, city text, zip text);
+create table places (id int primary key, person_id int not null, city text, zip text);
+insert into people values (1, null, null), (2, 'a', 'b');
+insert into places values (1, 2, 'a', 'b');

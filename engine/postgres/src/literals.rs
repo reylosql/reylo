@@ -603,10 +603,11 @@ impl<'q> Reader<'q, '_> {
             // A comparison under a collation of the database's own may take two strings for one.
             N::CollateClause(c) if trust.deterministic_only || matches!(crate::infer::builtin_name(&c.collname).as_deref(), Some("C" | "POSIX")) => Some(Known { source: Source::Other, ..self.expr(c.arg.as_deref()?, query)? }),
             N::CaseExpr(c) => {
-                let results = crate::branches::branches(c)?.into_iter().filter_map(|branch| {
+                let branches = crate::branches::branches(c)?;
+                let results = branches.each.iter().filter_map(|branch| {
                     let value = branch.value?;
                     let around = self.given.borrow().len();
-                    self.given.borrow_mut().extend(branch.given.into_iter().map(|test| (std::ptr::from_ref(query), test)));
+                    self.given.borrow_mut().extend(branches.given(branch).into_iter().map(|test| (std::ptr::from_ref(query), test)));
                     let known = self.expr(value, query);
                     self.given.borrow_mut().truncate(around);
                     Some(known)
@@ -642,10 +643,10 @@ impl<'q> Reader<'q, '_> {
                 if !matches!(name.as_str(), "min" | "max") {
                     return None;
                 }
-                // A window reads other rows than the one a `case` around it tested.
-                let given = call.over.as_ref().map(|_| self.given.take());
+                // It reads other rows than the one a `case` around it tested.
+                let given = self.given.take();
                 let known = self.expr(arg, query);
-                given.into_iter().for_each(|given| _ = self.given.replace(given));
+                self.given.replace(given);
                 let known = known?;
                 trust.resolves(Kind::Function, &name, &[Operand::Is(known.ty.unwrap_or(oid::TEXT))])?;
                 Some(Known { stable: false, ..known })

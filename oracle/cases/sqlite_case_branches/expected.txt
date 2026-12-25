@@ -18,6 +18,7 @@ null_test.sql: many () -> { at: json { when: 'later' | 'before', at: string } | 
 outer_join.sql: many () -> { id: INTEGER, invoice: json { id: int64, due_on: string, paid_at: string? }?, iffed: json { due_on: string }? }
 outer_join_checked.sql: many () -> { at: string(UTF-8, ill-formed), built: json { at: string, note: string? }? }
 outer_join_plain.sql: many () -> { due: string(UTF-8, ill-formed)?, due_or_none: string(UTF-8, ill-formed), status: string(UTF-8, ill-formed, 'open' | 'paid' | 'void' | 'none') }
+outer_test.sql: many () -> { id: INTEGER, orders: json ({ id: int64, total: int64, at: string? } | { id: int64 })[] }
 paid.sql: many () -> { payment: json { status: 'paid', paid_at: string } | { status: 'unpaid', due_on: string } }
 parameter_test.sql: many (status: string(UTF-8, ill-formed, 'open' | 'paid' | 'void'), since: string(UTF-8, ill-formed)) -> { at: json { status: 'open' | 'paid' | 'void', at: string? }?, late: string(UTF-8, ill-formed) }
 plain.sql: many () -> { at: string(UTF-8, ill-formed), later: string(UTF-8, ill-formed), iffed: string(UTF-8, ill-formed) }

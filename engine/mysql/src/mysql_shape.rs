@@ -141,7 +141,7 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), follows: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), aggregated: HashSet::new(), nulled_rows: Vec::new(), position: Position::Column, apart, in_tuple: false, in_choice: false, place: 0 };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), follows: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), aggregated: HashSet::new(), nulled_rows: Vec::new(), branches: 0, position: Position::Column, apart, in_tuple: false, in_choice: false, place: 0 };
     b.over_no_rows(0, q);
     let mut columns = Vec::new();
     for (place, item) in select.projection.iter().enumerate() {
@@ -632,6 +632,8 @@ struct Builder<'a> {
     /// column of one ([`Builder::reads_rows_there`]) may be NULL there, whatever its probe says, even
     /// where the subquery itself returns a row.
     nulled_rows: Vec<usize>,
+    /// How many branches of a CASE or an IF have been walked.
+    branches: usize,
     /// What reads the value now walked.
     position: Position,
     /// Whether each select item has probes of its own ([`plan_apart`]), and the place of the one now
@@ -1378,11 +1380,13 @@ impl Builder<'_> {
         shape
     }
 
-    /// `walk` where each of `given` is TRUE of the row the walk reads.
+    /// `walk` where each of `given` is TRUE of the row the walk reads, for so many branches as
+    /// [`crate::mysql_branches::MAX`].
     fn within<T>(&mut self, given: Vec<Expr>, walk: impl FnOnce(&mut Self) -> T) -> T {
         let top = self.stack.len() - 1;
         let around = self.stack[top].given.len();
-        self.stack[top].given.extend(given);
+        self.branches += 1;
+        self.stack[top].given.extend(given.into_iter().filter(|_| self.branches <= crate::mysql_branches::MAX));
         let found = walk(self);
         self.stack[top].given.truncate(around);
         found
@@ -2480,11 +2484,11 @@ mod tests {
         let planned = |sql: &str| plan(&query(sql), &Columns::new());
         let first = |sql: &str| planned(sql).columns.into_iter().next().map(|(_, s)| s);
         let probes = |sql: &str| planned(sql).probes.into_iter().map(|p| p.sql).collect::<Vec<_>>();
-        let object = |key: &str, index: usize| Shape::Object { fields: vec![(key.to_string(), Shape::Column { probe: 0, index })], non_null: true, skips_nulls: false };
-        // Each branch's values, in one probe; never NULL where every branch is a constructor.
+        let object = |key: &str, probe: usize| Shape::Object { fields: vec![(key.to_string(), Shape::Column { probe, index: 0 })], non_null: true, skips_nulls: false };
+        // Each branch's values, in a probe of the rows that take it; never NULL where every branch is a constructor.
         let both = "select case when u.id > 1 then json_object('a', u.id) else json_object('b', u.name) end as o from users u";
         assert_eq!(first(both), Some(Shape::Choice { arms: vec![object("a", 0), object("b", 1)], first: false }));
-        assert_eq!(probes(both), ["SELECT u.id, u.name FROM users u"]);
+        assert_eq!(probes(both), ["SELECT u.id FROM users u WHERE u.id > 1", "SELECT u.name FROM users u"]);
         assert!(matches!(first("select if(u.id > 1, json_object('a', u.id), json_array(u.name)) as o from users u"), Some(Shape::Choice { arms, first: false }) if matches!(arms[1], Shape::Tuple { .. })));
         // NULL where a branch is NULL or no ELSE is; with one branch, that branch, nullable.
         assert!(matches!(first("select case when u.id > 1 then json_object('a', u.id) when u.id > 0 then json_array() end as o from users u"), Some(Shape::Nullable(inner)) if matches!(*inner, Shape::Choice { .. })));
@@ -2505,7 +2509,7 @@ mod tests {
         assert!(matches!(first("select cast(if(u.id > 1, json_object('a', u.id), json_array()) as json) as o from users u"), Some(Shape::Choice { .. })));
         // Each branch reads its own truth values, as a constructor alone does.
         let split = planned("select if(u.id > 1, json_object('t', u.id = 1), json_object('t', u.id = 2, 'm', max(u.n))) as o from users u group by u.id");
-        assert_eq!((split.booleans, split.either), (vec![(0, 0)], vec![(0, 1)]));
+        assert_eq!((split.booleans, split.either), (vec![(0, 0)], vec![(1, 0)]));
         // A branch of anything else leaves the whole one value: text, which makes it a string inside a
         // document, JSON the build cannot explain (JSON's null among it), a guard of another type, a
         // placeholder, and a function of a schema's. The select list's one is planned no more than
@@ -2531,7 +2535,7 @@ mod tests {
         assert!(scalar.columns.is_empty() && scalar.wanted.is_empty(), "{scalar:?}");
         // A branch's values have a probe of their own, which the server's refusal of one costs no
         // other value of the select list.
-        assert_eq!(probes("select json_object('a', u.name, 'd', if(u.id > 1, json_object('g', u.id), json_object())) as o from users u"), ["SELECT u.name FROM users u", "SELECT u.id FROM users u"]);
+        assert_eq!(probes("select json_object('a', u.name, 'd', if(u.id > 1, json_object('g', u.id), json_object())) as o from users u"), ["SELECT u.name FROM users u", "SELECT u.id FROM users u WHERE u.id > 1"]);
     }
 
     #[test]
@@ -2620,7 +2624,7 @@ mod tests {
         }
         // One a kept choice reads is a member like any other.
         let kept = plan(&query("select case when u.n > 0 then json_object('t', u.doc->>'$.kind') else json_object('x', u.doc->'$.plan') end as o from users u"), &Columns::new());
-        assert_eq!(kept.members.iter().map(|(leaf, m)| (*leaf, m.keys.join("/"), m.text)).collect::<Vec<_>>(), [((0, 0), "kind".into(), true), ((0, 1), "plan".into(), false)]);
+        assert_eq!(kept.members.iter().map(|(leaf, m)| (*leaf, m.keys.join("/"), m.text)).collect::<Vec<_>>(), [((0, 0), "kind".into(), true), ((1, 0), "plan".into(), false)]);
     }
 
     #[test]
@@ -2650,13 +2654,13 @@ mod tests {
     #[test]
     fn a_chain_of_choices_as_deep_as_the_parser_takes_is_planned() {
         // Each level walks its values once and asks of its branches by what they are alone, so a chain
-        // at the depth the parser takes is planned at once, every branch in one probe.
+        // at the depth the parser takes is planned at once, only so many branches in probes of their own.
         let ifnulls = (0..150).fold("(select json_object('a', u.id) from users u limit 1)".to_string(), |s, i| format!("ifnull({s}, if(u.n > {i}, json_object('b', u.n), null))"));
         let cases = (0..150).fold("json_array()".to_string(), |s, i| format!("case when u.id = {i} then json_object('k', u.n) else {s} end"));
         for sql in [format!("select {ifnulls} as o from users u"), format!("select {cases} as o from users u")] {
             let p = crate::stack::run(|| plan(&query(&sql), &Columns::new()));
             assert!(matches!(p.columns[..], [(0, Shape::Choice { .. })]), "{:?}", p.columns.first());
-            assert!(p.probes.len() <= 2, "{:?}", p.probes.len());
+            assert!(p.probes.len() <= crate::mysql_branches::MAX + 2, "{:?}", p.probes.len());
         }
     }
 
