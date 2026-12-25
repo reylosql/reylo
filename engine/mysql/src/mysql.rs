@@ -993,9 +993,10 @@ fn probe<'p>(probes: &'p [crate::shape::Probe], host: &Host, dialect: &SessionDi
 /// ([`through_derived`]). `depth` is how many derived tables the query is inside.
 ///
 /// Each query is proven with the WITH queries it reads, and each of those with the ones it reads in
-/// turn, so a proof once settled is every later one's of the query ([`Host::settled`]).
+/// turn, so a proof once settled is every later one's of the query ([`Host::settled`]). The proof
+/// reads the tree, and two trees may print alike (`0x1` and `0x01`), so it is kept beside the tree.
 fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Arc<Proven>> {
-    host.settled("mysql::prove", &q.to_string(), &(raw.cloned(), views.clone(), *dialect, depth), || prove_here(q, raw, views, host, dialect, depth))
+    host.settled("mysql::prove", &q.to_string(), &(q.clone(), raw.cloned(), views.clone(), *dialect, depth), || prove_here(q, raw, views, host, dialect, depth))
 }
 
 fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Proven> {
@@ -5474,9 +5475,11 @@ mod tests {
 
     #[test]
     fn a_name_that_holds_quotes_prints_as_it_was_written() {
-        for sql in ["SELECT `a``b`, `a````b`, `a\"b` FROM `t``````x` AS `'`", "SELECT 1 AS 'it''s', 2 AS 'it''''s'"] {
+        for sql in ["SELECT `a``b`, `a````b`, `a\"b` FROM `t``````x` AS `'`", r"SELECT 1 AS 'it''s', 2 AS 'it''''s', 3 AS 'a\\''b'"] {
             assert_eq!(parse_default(sql).unwrap().pop().unwrap().to_string(), sql);
         }
+        // A string by its other quotes is the same string.
+        assert_eq!(parse_default(r#"select 1 as "it's \"it\"""#).unwrap().pop().unwrap().to_string(), r#"SELECT 1 AS 'it''s "it"'"#);
     }
 
     #[test]

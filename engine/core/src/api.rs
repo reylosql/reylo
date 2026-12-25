@@ -658,7 +658,10 @@ fn call_here<D: Database>(request: &str) -> String {
                 let (text, kept) = last.take();
                 let mut kept = if text == sql { kept } else { Readings::default() };
                 let (response, _) = round::<D>(&sql, &answers, None, Asks::Analysis, &mut kept);
-                last.replace((sql, kept.of_texts()));
+                // The last round's go with it.
+                if matches!(response, Response::Need { .. }) {
+                    last.replace((sql, kept.of_texts()));
+                }
                 response
             }),
             Err(e) => Response::Error { message: format!("bad request: {e}") },
