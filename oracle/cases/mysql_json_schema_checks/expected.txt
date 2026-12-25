@@ -23,7 +23,9 @@ view.sql: many () -> { doc: json }
 view_alone.sql: many () -> { id: int, doc: json?, other: json?, state: enum, mode: enum, n: bigint, one: bigint | int }
 view_beside.sql: many () -> { doc: json?, state: enum('auto' | 'manual'), own: json integer?, own_state: enum('on' | 'off'), whole: json? }
 view_star.sql: many () -> { id: int, doc: json?, other: json?, state: enum, mode: enum, n: bigint, whole: json? }
-view_star_merged.sql: many () -> { id: int, doc: json?, other: json?, state: enum, mode: enum, n: bigint, doc: json?, other: json?, state: enum?, mode: enum?, one: bigint | int } !! reylo14: Columns 2 and 7 are both named "doc", and a row keeps only the last of them. Give one of them another name with `as`. !! reylo14: Columns 3 and 8 are both named "other", and a row keeps only the last of them. Give one of them another name with `as`. !! reylo14: Columns 4 and 9 are both named "state", and a row keeps only the last of them. Give one of them another name with `as`. !! reylo14: Columns 5 and 10 are both named "mode", and a row keeps only the last of them. Give one of them another name with `as`.
+view_star_labels.sql: many () -> { id: int, doc: json?, other: json?, state: enum('on' | 'off' | 'auto' | 'manual'), mode: enum('auto' | 'manual' | 'on' | 'off'), n: bigint, tid: int }
+view_star_nested.sql: many () -> { id: int, doc: json?, other: json?, state: enum, mode: enum, n: bigint, one: bigint | int }
+view_star_right.sql: many () -> { id: int, doc: json?, other: json?, state: enum('on' | 'off' | 'auto' | 'manual'), mode: enum('auto' | 'manual' | 'on' | 'off'), n: bigint, tid: int? }
 windowed.sql: many () -> { doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, place: bigint, previous: json? }
 with_query.sql: many () -> { doc: json? }
 words.sql: many () -> { w: json 'it''s' | 'a\b' | 'café' | '😀'? }
