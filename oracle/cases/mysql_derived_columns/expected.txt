@@ -4,6 +4,7 @@ column_list_wildcard.sql: many () -> { a: int, b: int, c: bigint? }
 correlated.sql: many () -> { id: int, n: bigint }
 expression_items.sql: many () -> { next: bigint, shout: text?, mail: text? }
 grouped.sql: many () -> { n: bigint, c: bigint }
+hex_literals.sql: many () -> { tested: bigint, untested: bigint? }
 lateral.sql: many () -> { id: int, n: bigint }
 left_join.sql: many () -> { id: int, user_id: int?, n: bigint? }
 left_join_expression.sql: many () -> { id: int, next: bigint?, title: text(≤65535)? }
@@ -18,6 +19,7 @@ plain.sql: many () -> { id: int, n: bigint }
 quoted_names.sql: many () -> { tested: int, untested: int? }
 right_join.sql: many () -> { id: int?, n: bigint?, name: text(≤65535) }
 rollup.sql: many () -> { n: bigint?, c: bigint }
+string_alias.sql: many () -> { n: bigint?, a\'b: bigint | int }
 union.sql: many () -> { id: int | bigint }
 union_counts.sql: many () -> { n: bigint? }
 where_rejects_null.sql: many () -> { id: int, next: bigint }
