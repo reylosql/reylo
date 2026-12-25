@@ -381,6 +381,12 @@ impl Overloads {
         self.casts.contains_key(name)
     }
 
+    /// Whether a cast of a value of type `ty` to the built-in type of the short name `name` may run a
+    /// user's function: the catalog names each built-in type one converts, and no type of a user's.
+    pub fn converts_to(&self, name: &str, ty: u32) -> bool {
+        self.casts.get(name).is_some_and(|(_, sources)| ty >= FIRST_USER_OID || RECORD_TYPES.contains(&ty) || sources.contains(&ty))
+    }
+
     /// Whether a built-in function `name` takes every argument as it is, of any type, so that no
     /// implicit cast runs on one ([`Overloads::through`]).
     pub fn passes_through(&self, name: &str) -> bool {

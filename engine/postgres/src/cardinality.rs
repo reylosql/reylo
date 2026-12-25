@@ -2554,20 +2554,20 @@ fn trusted_operator(name: &str, catalog: &Catalog) -> bool {
 
 /// Whether a cast may call a user's cast function: one to a type outside the built-in targets no
 /// such function has, of anything but a string literal, which the type's input function reads, or a
-/// parameter the server types as the target, which it does but where another use types it first.
+/// parameter, which the server types as the target or, where another use types it first, as a type
+/// no such function converts.
 fn user_cast(cast: &Value, catalog: &Catalog) -> bool {
     let Some(targets) = &catalog.cast_targets else { return false };
     let name = last_name(cast.get("type_name").and_then(|t| t.get("names")));
     if name.as_ref().is_some_and(|n| targets.contains(n)) {
         return false;
     }
-    let as_target = |param: &Value| {
-        let described = param.get("number").and_then(Value::as_u64).and_then(|n| catalog.param_types.get((n as usize).wrapping_sub(1))).filter(|t| **t != 0);
-        let target = CAST_TYPES.iter().find(|(c, _)| name.as_deref() == Some(*c));
-        described.zip(target).is_none_or(|(described, (_, target))| described == target)
+    let converted = |param: &Value| {
+        let described = param.get("number").and_then(Value::as_u64).and_then(|n| catalog.param_types.get((n as usize).wrapping_sub(1)));
+        described.zip(name.as_deref()).zip(catalog.overloads.as_ref()).is_some_and(|((ty, name), o)| o.0.converts_to(name, *ty))
     };
     let arg = cast.get("arg").and_then(|a| a.get("node"));
-    !arg.is_some_and(|a| a.get("ParamRef").is_some_and(as_target) || a.get("AConst").and_then(|c| c.get("val")).is_some_and(|v| v.get("Sval").is_some()))
+    !arg.is_some_and(|a| a.get("ParamRef").is_some_and(|param| !converted(param)) || a.get("AConst").and_then(|c| c.get("val")).is_some_and(|v| v.get("Sval").is_some()))
 }
 
 /// The type of a column of an enclosing query, through [`Catalog::outer_aliases`].
@@ -5667,6 +5667,12 @@ mod tests {
         b.param_types = vec![oid::TEXT, oid::UUID];
         bounds(&["code = $1::text"], &b, true);
         bounds(&["code = $2::text"], &b, false);
+        // An array of the type's is no value a function converts to it.
+        const TEXTS: u32 = 1009;
+        b.functions.insert("array_to_string".into());
+        b.param_types = vec![TEXTS];
+        b.overloads = catalog_of(vec![vec![json!("cast from"), json!("text"), json!([oid::UUID]), json!(oid::TEXT), serde_json::Value::Null]]);
+        bounds(&["code = array_to_string($1::text[], '-')"], &b, true);
     }
 
     #[test]
