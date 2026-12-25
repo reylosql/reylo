@@ -93,10 +93,10 @@ macro_rules! harmless_function {
 /// it locks the rows a foreign key checks, in the table the key refers to and, where `$3`, in the
 /// tables that refer to it. A read reaches the read relations, their partitions and inheritance
 /// children, and through views and policies the relations they read, as
-/// [`crate::errors::ERRORS_QUERY`] reaches them.
+/// [`crate::errors::READ_ERRORS_QUERY`] reaches them.
 ///
 /// What a read reaches, what a write reaches, and what a write reaches through no foreign key's
-/// action (`own`) are one walk, as in [`crate::errors::ERRORS_QUERY`]: `path` 0, 1 and 2 of each
+/// action (`own`) are one walk: `path` 0, 1 and 2 of each
 /// relation reached. The keys that refer to `w`, and `acted` with those that refer to `own`, read
 /// it as an array, which `pg_constraint` is scanned once against: no index of it leads with
 /// `confrelid`, so a join may be planned as a scan of it for each of those relations.
@@ -183,7 +183,7 @@ pub const TABLES_QUERY: &str = concat!(
             AND s.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.\"char\"))"
 );
 
-/// `$1` to `$4` are `text[]` of what [`crate::errors::ERRORS_QUERY`] found the statement sets off
+/// `$1` to `$4` are `text[]` of what [`crate::errors::READ_ERRORS_QUERY`] found the statement sets off
 /// that a user or an extension wrote: the oids it depends on, the functions it calls by name, the
 /// casts it may make by oid, and the operators it may apply by name; `$5` to `$8` how many each
 /// holds. One row `(what, name)` for each of them that touches no table: an operator class or
@@ -222,7 +222,7 @@ macro_rules! made_by_extension {
     };
 }
 
-/// `$1` and `$2` are `text[]` of what [`crate::errors::ERRORS_QUERY`] found the statement sets off
+/// `$1` and `$2` are `text[]` of what [`crate::errors::READ_ERRORS_QUERY`] found the statement sets off
 /// that a user or an extension wrote, each `open` row's kind and name, and `$3` how many. Every
 /// relation an extension that wrote any of it owns, qualified by its schema: the tables its code may
 /// read, as PostGIS's functions read `spatial_ref_sys`. A type counts with its element and, for a
