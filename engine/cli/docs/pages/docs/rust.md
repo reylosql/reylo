@@ -300,6 +300,20 @@ pub mod find_member {
 
 An `Into` conversion failure on a field stops compilation and names the column; enum casts report separately. For a nullable column, use an `Option` field or make it non-null in SQL with `coalesce` or `where … is not null`.
 
+A `Uuid` field also reads a column of bytes or text, with Reylo's `uuid` feature on:
+
+```rust
+#[reylo::sql("select id, user_name from sessions where id = :id")]
+pub mod get_session {
+    pub struct Params { pub id: uuid::Uuid }
+    pub struct Row { pub id: uuid::Uuid } // a bytea, BINARY(16), or CHAR(36) column
+}
+```
+
+A value that isn't a UUID is an error that names the column and the query. An `i32` field for a `bigint` column still doesn't compile.
+
+In `Params`, a `Uuid` for a text column is sent in lowercase with hyphens. Store the column that way too, or the query finds no rows.
+
 To add a method to the row, implement it inside the module, which sees the items of the one around it:
 
 ```rust

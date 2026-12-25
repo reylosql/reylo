@@ -212,6 +212,50 @@ A value has as many fraction digits as its type. A `DATETIME(3)` always has thre
 - **A `TIMESTAMP`'s zone.** MySQL returns a `TIMESTAMP` in the session's `time_zone`, which Reylo can't know, so the text has no zone. To read UTC, run `set time_zone = '+00:00'` on the connection. Or store UTC in a `DATETIME` with `utc_timestamp()`, as the schema above does.
 - **Year 0000.** MySQL's default `sql_mode` refuses `0000-00-00`, but stores a date in year 0000, and date arithmetic reaches one: `last_day('0000-02-01')` is `"0000-02-28"`. So a `DATE`'s and a `DATETIME`'s [type descriptors](https://reylo.dev/docs/typedefs) start at 0000-01-01.
 
+### UUIDs
+
+MySQL has no UUID type. Store one as text, or as bytes in a `BINARY(16)` column. Look bytes up with `uuid_to_bin(:id)`, and read them with `bin_to_uuid(id)`:
+
+```sql
+-- Schema
+create table sessions (
+  id binary(16) primary key,
+  user_name varchar(50) not null
+);
+```
+
+MySQL:
+
+```sql
+select user_name
+from sessions
+where id = uuid_to_bin(:id)
+```
+
+```ts
+// Params
+{ id: string }
+// Returns
+{ user_name: string } | null
+```
+
+In Rust, you can leave the conversion to Reylo. Turn on its `uuid` feature, and declare the parameter and the field as a `Uuid`:
+
+```rust
+#[reylo::sql("select id, user_name from sessions where id = :id")]
+pub mod get_session {
+    pub struct Params { pub id: uuid::Uuid }
+    pub struct Row { pub id: uuid::Uuid }
+}
+
+let id: uuid::Uuid = "019a6b2c-3d4e-7f80-9a1b-2c3d4e5f6071".parse()?;
+let session = get_session::Query { id }.run(&pool).await?;
+```
+
+This works for a `CHAR(36)` column too. A value that isn't a UUID is an error when the row is read.
+
+Some tables store `uuid_to_bin(id, 1)`, which moves the bytes of the time to the front. Read those with `bin_to_uuid(id, 1)`, and compare them with `uuid_to_bin(:id, 1)`. Read any other way, the bytes are a different UUID.
+
 ### Truth values
 
 MySQL has no boolean type: a `BOOLEAN` column is a `TINYINT(1)`, and a comparison returns 1 or 0. Reylo types `TINYINT(1)` and `BIT(1)` columns as `boolean`, and every comparison your query makes:

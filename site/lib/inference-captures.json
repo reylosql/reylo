@@ -5226,6 +5226,41 @@
         }
       }
     },
+    "my_uuid.sql": {
+      "7077d8336dac1658": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "id",
+              "type": {
+                "kind": "string",
+                "label": "varchar"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "user_name",
+                "type": {
+                  "kind": "string",
+                  "size": {
+                    "max": 50
+                  },
+                  "label": "varchar"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { id: &'a str }",
+          "returns": "Option<{ user_name: String }>"
+        }
+      }
+    },
     "post_counts.sql": {
       "efaa7eb28b711555": {
         "descriptor": {

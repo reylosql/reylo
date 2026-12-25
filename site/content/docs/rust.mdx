@@ -307,7 +307,9 @@ pub mod get_session {
 }
 ```
 
-A value that isn't a UUID is an error that names the column and the query. No other conversion can fail when the query runs: an `i32` field for a `bigint` column doesn't compile.
+A value that isn't a UUID is an error that names the column and the query. An `i32` field for a `bigint` column still doesn't compile.
+
+In `Params`, a `Uuid` for a text column is sent in lowercase with hyphens. Store the column that way too, or the query finds no rows.
 
 To add a method to the row, implement it inside the module, which sees the items of the one around it:
 

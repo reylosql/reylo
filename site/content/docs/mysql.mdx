@@ -221,7 +221,7 @@ A value has as many fraction digits as its type. A `DATETIME(3)` always has thre
 
 ### UUIDs
 
-MySQL has no UUID type. Store one as text, or as bytes in a `BINARY(16)` column and convert it in the query:
+MySQL has no UUID type. Store one as text, or as bytes in a `BINARY(16)` column. Look bytes up with `uuid_to_bin(:id)`, and read them with `bin_to_uuid(id)`:
 
 <InferenceCard>
 
@@ -233,7 +233,7 @@ create table sessions (
 ```
 
 ```sql file="my_uuid.sql" dialect="mysql"
-select bin_to_uuid(id) as id, user_name
+select user_name
 from sessions
 where id = uuid_to_bin(:id)
 ```

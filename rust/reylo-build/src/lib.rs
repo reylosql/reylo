@@ -320,6 +320,11 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     if overrides.row.is_some() && columns.is_empty() {
         return Err(syn::Error::new(span, "the statement returns no rows, so its module has no `Row` for the crate's own to stand in for"));
     }
+    let (db, db_row) = match dialect {
+        Dialect::Postgres => (quote!(::reylo::sqlx::Postgres), quote!(::reylo::sqlx::postgres::PgRow)),
+        Dialect::Sqlite => (quote!(::reylo::sqlx::Sqlite), quote!(::reylo::sqlx::sqlite::SqliteRow)),
+        Dialect::Mysql => (quote!(::reylo::sqlx::MySql), quote!(::reylo::sqlx::mysql::MySqlRow)),
+    };
     let mut fields = Vec::new();
     let mut gets = Vec::new();
     let mut values = Vec::new();
@@ -334,22 +339,29 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             (Dialect::Postgres, Some(element)) => quote!(::reylo::__private::array::<#decode, #element>(row, #index)?),
             _ => quote!(::reylo::sqlx::Row::try_get::<#decode, _>(row, #index)?),
         };
-        gets.push(quote!(let #local = #get;));
+        let mut read = quote!(let #local = #get;);
         if !shape.decoded_as_is() {
             let decoded = shape.decode(quote!(#local), &column.name);
             // Typed, since a vector converts into the field's type with `From`, which the crate's
             // own row would take through `Into` again.
             let ty = shape.ty();
-            gets.push(quote!(let #local: #ty = #decoded;));
+            read.extend(quote!(let #local: #ty = #decoded;));
         }
         let own = row_partial.and_then(|p| p.fields.iter().find(|f| f.name == column.name));
+        let holds_uuid = shape.holds_uuid(&column.ty);
+        // A field the crate declares may be the UUID such a column holds, which the field's type
+        // says, so the trait reads the column itself.
+        let by_field = (whole_row || own.is_some()) && holds_uuid && options.uuid;
         let mut convert = |at: Span| {
             let ident = format_ident!("__ReyloColumn{}", i, span = at);
-            let holds = shape.holds_uuid(&column.ty);
-            let uuid = holds.filter(|_| options.uuid);
-            column_traits.push(column_into(&ident, column, &shape.ty(), uuid, holds.is_some() && uuid.is_none()));
-            let fallible = uuid.map(|_| quote_spanned!(at=> ?));
-            quote_spanned!(at=> #ident::__reylo_from(#local)#fallible)
+            if by_field {
+                column_traits.push(column_or_uuid(&ident, column, &shape.ty(), dialect, &db_row, &index, quote!(#read ::core::result::Result::Ok(#local))));
+                let row = quote!(row);
+                quote_spanned!(at=> #ident::__reylo_from(#row)?)
+            } else {
+                column_traits.push(column_into(&ident, column, &shape.ty(), holds_uuid));
+                quote_spanned!(at=> #ident::__reylo_from(#local))
+            }
         };
         let (ty, value) = if whole_row {
             // The crate's struct: an enum through `reylo::Enum::cast`, whose type the field gives.
@@ -378,6 +390,9 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         };
         fields.push(quote!(#(#attrs)* #vis #field: #ty));
         values.push(quote!(#field: #value));
+        if !by_field {
+            gets.push(read);
+        }
     }
 
     // The parameters, one field each, in the order the statement first names them; text is borrowed.
@@ -489,11 +504,6 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         binds.push(quote!(.bind(#encode)));
     }
 
-    let (db, db_row) = match dialect {
-        Dialect::Postgres => (quote!(::reylo::sqlx::Postgres), quote!(::reylo::sqlx::postgres::PgRow)),
-        Dialect::Sqlite => (quote!(::reylo::sqlx::Sqlite), quote!(::reylo::sqlx::sqlite::SqliteRow)),
-        Dialect::Mysql => (quote!(::reylo::sqlx::MySql), quote!(::reylo::sqlx::mysql::MySqlRow)),
-    };
     let text = analysis["rewritten"]["sql"].as_str().unwrap_or_default().to_string();
     let query = quote!(::reylo::sqlx::query::<#db>(SQL) #(#binds)*);
     let cardinality = analysis["cardinality"].as_str();
@@ -799,36 +809,12 @@ fn type_mismatch(description: String) -> String {
 
 /// The trait a field of the crate's own row takes `column` through, from `ty`, the column's own Rust
 /// type: implemented for each type `ty` converts into with `Into`, and refusing any other with one
-/// message naming the column, its type and the field's, where Rust's own would name neither. Where the
-/// column holds bytes or text that may be a UUID (`uuid`), a field declared a `Uuid` is one too, read
-/// from it: nothing in the schema says which column holds UUIDs, so the field does. No other fallible
-/// conversion is taken, so that an `i32` field over a `bigint` fails to compile, not to run. Such a
-/// column says so in its message, or with `needs_feature` which feature of reylo's reads one.
-fn column_into(ident: &Ident, column: &Column, ty: &TokenStream, uuid: Option<types::HoldsUuid>, needs_feature: bool) -> TokenStream {
-    let shown = ty.to_string().replace(' ', "").replace("::reylo::sqlx::types::", "").replace("::std::string::", "").replace("::std::vec::", "").replace("::core::option::", "");
-    // A type the module itself declares (a built JSON object's struct) is named only once the
-    // module's names are settled, after this message is written: say the column's own type instead.
-    let reads = if shown.contains("__reylo") { format!("is {}", column.ty.label.as_deref().map_or_else(|| column.ty.short(), String::from)) } else { format!("reads as `{shown}`") };
-    let (message, note) = if column.nullable {
-        (
-            format!("the column `{}` may be null, and {reads}, which doesn't convert into", column.name),
-            "a field takes a column that may be null as an `Option`, or as a value once the statement makes it non-null, as with `coalesce` or a `where … is not null` filter",
-        )
-    } else {
-        (format!("the column `{}` {reads}, which doesn't convert into", column.name), "a field of the crate's own `Row` takes its column through `Into`")
-    };
-    let message = type_mismatch(message);
-    let note = match (uuid, needs_feature) {
-        (Some(_), _) => format!("{note}; a `Uuid` field reads the UUID this one holds"),
-        (None, true) => format!("{note}; with reylo's `uuid` feature, a `Uuid` field reads the UUID this one holds"),
-        (None, false) => note.to_string(),
-    };
-    if let Some(uuid) = uuid {
-        return column_into_or_uuid(ident, column, ty, uuid, &message, &note);
-    }
+/// message naming the column, its type and the field's, where Rust's own would name neither. Where
+/// the column may hold a UUID (`needs_feature`), the message says which feature of reylo's reads one.
+fn column_into(ident: &Ident, column: &Column, ty: &TokenStream, needs_feature: bool) -> TokenStream {
+    let refusal = column_refusal(column, ty, needs_feature.then_some(", with reylo's `uuid` feature"));
     quote! {
-        #[doc(hidden)]
-        #[diagnostic::on_unimplemented(message = #message, note = #note)]
+        #refusal
         trait #ident {
             fn __reylo_from(value: #ty) -> Self;
         }
@@ -844,54 +830,84 @@ fn column_into(ident: &Ident, column: &Column, ty: &TokenStream, uuid: Option<ty
     }
 }
 
-/// [`column_into`] where the column may hold a UUID. The trait's parameter tells the two impls apart,
-/// which Rust would otherwise take to overlap: a field's type picks the one that holds for it, since no
-/// bytes and no text convert into a `Uuid` with `Into`.
-fn column_into_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, uuid: types::HoldsUuid, message: &str, note: &str) -> TokenStream {
+/// [`column_into`] where the column's bytes or text may be a UUID, read by `read`: a field declared a
+/// `Uuid` is the one the column holds. Nothing in the schema says which column holds UUIDs, so the
+/// field does. No other fallible conversion is taken, so that an `i32` field over a `bigint` fails to
+/// compile, not to run. The trait's parameter tells its two impls apart, which Rust would otherwise
+/// take to overlap: a field's type picks the one that holds for it, since no bytes and no text convert
+/// into a `Uuid` with `Into`. A SQLite column stores either form whatever its declared type, as sqlx
+/// writes a `Uuid`'s bytes into a `TEXT` column, so there the value is read as it is stored.
+fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dialect, db_row: &TokenStream, index: &proc_macro2::Literal, read: TokenStream) -> TokenStream {
+    let refusal = column_refusal(column, ty, Some(""));
     let name = &column.name;
-    let read = match uuid {
-        types::HoldsUuid::Bytes => quote!(::reylo::__private::uuid_of_bytes),
-        types::HoldsUuid::Text => quote!(::reylo::__private::uuid_of_text),
+    let one = quote!(::reylo::__private::Uuid);
+    let optional = quote!(::core::option::Option<#one>);
+    let held = match dialect {
+        Dialect::Sqlite => {
+            let stored = quote!(::reylo::__private::StoredUuid);
+            let stored = if column.nullable { quote!(::core::option::Option<#stored>) } else { stored };
+            quote!(::reylo::sqlx::Row::try_get::<#stored, _>(row, #index))
+        }
+        _ => quote!(<Self as #ident<#one>>::__reylo_read(row)),
     };
-    let one = quote!(::reylo::sqlx::types::Uuid);
+    let uuid = quote!(::reylo::__private::uuid(#held, #name, SQL));
     let impls = if column.nullable {
-        quote! {
-            impl #ident<#one> for ::core::option::Option<#one> {
-                fn __reylo_from(value: #ty) -> ::reylo::sqlx::Result<Self> {
-                    value.map(|value| #read(value, #name, SQL)).transpose()
-                }
-            }
-        }
+        vec![(&optional, uuid)]
     } else {
+        vec![(&one, uuid.clone()), (&optional, quote!(#uuid.map(::core::option::Option::Some)))]
+    };
+    let impls = impls.into_iter().map(|(field, uuid)| {
         quote! {
-            impl #ident<#one> for #one {
-                fn __reylo_from(value: #ty) -> ::reylo::sqlx::Result<Self> {
-                    #read(value, #name, SQL)
-                }
-            }
-            impl #ident<#one> for ::core::option::Option<#one> {
-                fn __reylo_from(value: #ty) -> ::reylo::sqlx::Result<Self> {
-                    #read(value, #name, SQL).map(::core::option::Option::Some)
+            #[diagnostic::do_not_recommend]
+            impl #ident<#one> for #field {
+                fn __reylo_from(row: &#db_row) -> ::reylo::sqlx::Result<Self> {
+                    #uuid
                 }
             }
         }
-    };
+    });
     quote! {
-        #[doc(hidden)]
-        #[diagnostic::on_unimplemented(message = #message, note = #note)]
+        #refusal
         trait #ident<__Via>: ::core::marker::Sized {
-            fn __reylo_from(value: #ty) -> ::reylo::sqlx::Result<Self>;
+            fn __reylo_read(row: &#db_row) -> ::reylo::sqlx::Result<#ty> {
+                #read
+            }
+            fn __reylo_from(row: &#db_row) -> ::reylo::sqlx::Result<Self>;
         }
         #[diagnostic::do_not_recommend]
         impl<__Field> #ident<()> for __Field
         where
             #ty: ::core::convert::Into<__Field>,
         {
-            fn __reylo_from(value: #ty) -> ::reylo::sqlx::Result<__Field> {
-                ::core::result::Result::Ok(::core::convert::Into::into(value))
+            fn __reylo_from(row: &#db_row) -> ::reylo::sqlx::Result<__Field> {
+                ::core::result::Result::Ok(::core::convert::Into::into(<Self as #ident<()>>::__reylo_read(row)?))
             }
         }
-        #impls
+        #(#impls)*
+    }
+}
+
+/// What the compiler says of a field `column`, of the Rust type `ty`, does not convert into. `uuid` is
+/// what a `Uuid` field needs, where the column may hold one.
+fn column_refusal(column: &Column, ty: &TokenStream, uuid: Option<&str>) -> TokenStream {
+    let shown = ty.to_string().replace(' ', "").replace("::reylo::sqlx::types::", "").replace("::std::string::", "").replace("::std::vec::", "").replace("::core::option::", "");
+    // A type the module itself declares (a built JSON object's struct) is named only once the
+    // module's names are settled, after this message is written: say the column's own type instead.
+    let reads = if shown.contains("__reylo") { format!("is {}", column.ty.label.as_deref().map_or_else(|| column.ty.short(), String::from)) } else { format!("reads as `{shown}`") };
+    let (message, note, one) = if column.nullable {
+        (
+            format!("the column `{}` may be null, and {reads}, which doesn't convert into", column.name),
+            "a field takes a column that may be null as an `Option`, or as a value once the statement makes it non-null, as with `coalesce` or a `where … is not null` filter",
+            "an `Option<Uuid>`",
+        )
+    } else {
+        (format!("the column `{}` {reads}, which doesn't convert into", column.name), "a field of the crate's own `Row` takes its column through `Into`", "a `Uuid`")
+    };
+    let message = type_mismatch(message);
+    let note = uuid.map_or_else(|| note.to_string(), |needs| format!("{note}; a column that holds UUIDs can be {one} field{needs}"));
+    quote! {
+        #[doc(hidden)]
+        #[diagnostic::on_unimplemented(message = #message, note = #note)]
     }
 }
 
@@ -1393,16 +1409,21 @@ mod tests {
             super::module(dialect, super::Options { uuid, ..Default::default() }, &analysis, Span::call_site(), &overrides, false).unwrap().tokens.to_string().replace(' ', "")
         };
         let (bytes, text) = (serde_json::json!({ "kind": "bytes", "label": "binary(16)" }), serde_json::json!({ "kind": "string", "label": "char(36)" }));
-        let one = "::reylo::sqlx::types::Uuid";
-        for (dialect, ty, from) in [(super::Dialect::Mysql, &bytes, "uuid_of_bytes"), (super::Dialect::Mysql, &text, "uuid_of_text"), (super::Dialect::Postgres, &text, "uuid_of_text"), (super::Dialect::Sqlite, &bytes, "uuid_of_bytes")] {
+        let one = "::reylo::__private::Uuid";
+        let read_as = format!("<Selfas__ReyloColumn0<{one}>>::__reylo_read(row)");
+        // SQLite stores bytes or text in a column of either, so its value is read as it is stored.
+        let stored = "::reylo::sqlx::Row::try_get::<::reylo::__private::StoredUuid,_>(row,0)";
+        for (dialect, ty, held) in [(super::Dialect::Mysql, &bytes, &*read_as), (super::Dialect::Postgres, &text, &read_as), (super::Dialect::Sqlite, &bytes, stored), (super::Dialect::Sqlite, &text, stored)] {
             let module = read(dialect, true, ty.clone(), false);
             assert!(module.contains(&format!("impl__ReyloColumn0<{one}>for{one}{{")) && module.contains(&format!("impl__ReyloColumn0<{one}>for::core::option::Option<{one}>{{")), "{module}");
-            assert!(module.contains(&format!("::reylo::__private::{from}(value,\"id\",SQL)")) && module.contains("id:__ReyloColumn0::__reylo_from(__reylo_0)?"), "{module}");
+            assert!(module.contains(&format!("::reylo::__private::uuid({held},\"id\",SQL)")) && module.contains("Row{id:__ReyloColumn0::__reylo_from(row)?,}"), "{module}");
+            // sqlx 0.8 has a `Uuid` only with its own feature, which a crate that reads none leaves off.
+            assert!(!module.contains("sqlx::types::Uuid"), "{module}");
             // A column that may be NULL needs an `Option`.
             let module = read(dialect, true, ty.clone(), true);
             assert!(!module.contains(&format!("<{one}>for{one}{{")) && module.contains(&format!("<{one}>for::core::option::Option<{one}>{{")), "{module}");
             let module = read(dialect, false, ty.clone(), false);
-            assert!(!module.contains("Uuid>") && module.contains("withreylo's`uuid`feature"), "{module}");
+            assert!(!module.contains(one) && module.contains("canbea`Uuid`field,withreylo's`uuid`feature"), "{module}");
         }
         for ty in [serde_json::json!({ "kind": "integer", "bits": 64, "label": "bigint" }), serde_json::json!({ "kind": "geometry", "label": "geometry" }), serde_json::json!({ "kind": "json", "label": "json" })] {
             let module = read(super::Dialect::Mysql, true, ty, false);

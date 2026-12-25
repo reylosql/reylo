@@ -81,6 +81,11 @@ mod add_link {
     }
 }
 
+#[reylo::sql("select id, legacy_id, parent_id from links")]
+mod get_link {
+    pub use crate::Link as Row;
+}
+
 #[reylo::sql("select id, legacy_id from links")]
 mod links {
     #[derive(Debug)]
@@ -183,9 +188,12 @@ async fn main() -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     let link = add_link::Query { id, legacy_id: legacy, parent_id: Some(legacy.as_bytes().to_vec()) }.run(&mut *tx).await?;
     assert_eq!(link, Link { id, legacy_id: legacy, parent_id: Some(legacy) });
+    // Either column may hold the other form: sqlx writes a `Uuid` as bytes, into text too.
+    sqlx::query("update links set id = ?1, legacy_id = ?2").bind(id.to_string()).bind(legacy).execute(&mut *tx).await?;
+    assert_eq!(get_link::Query.run(&mut *tx).await?, [Link { id, legacy_id: legacy, parent_id: Some(legacy) }]);
     sqlx::query("update links set legacy_id = 'job-1'").execute(&mut *tx).await?;
     let error = links::Query.run(&mut *tx).await.unwrap_err().to_string();
-    assert!(error.contains(r#"column legacy_id: the column holds "job-1", which is no UUID, in the query `select id, legacy_id from links`"#), "{error}");
+    assert!(error.contains(r#"column legacy_id: the column holds "job-1", which is no UUID: read it as text (`cast(x as text)`) to keep it, in the query `select id, legacy_id from links`"#), "{error}");
     tx.rollback().await?;
     println!("13. links       {link:?}, {error}");
     Ok(())

@@ -97,30 +97,17 @@ pub enum Shape {
     Vec(Box<Shape>),
 }
 
-/// What a column that may hold a UUID stores it as ([`Shape::holds_uuid`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HoldsUuid {
-    Bytes,
-    Text,
-}
-
 impl Shape {
-    /// How a column of type `t` and this shape, one value or one that may be null, would hold a UUID:
-    /// as bytes or as text. Not a type Reylo only reads into bytes or text, as a geometry, and not an
-    /// array.
-    pub fn holds_uuid(&self, t: &Type) -> Option<HoldsUuid> {
+    /// Whether a column of type `t` and this shape, one value or one that may be null, is bytes or
+    /// text that may be a UUID. Not a type Reylo only reads into bytes or text, as a geometry, and not
+    /// an array.
+    pub fn holds_uuid(&self, t: &Type) -> bool {
         let one = match self {
             Shape::Option(s) => s,
             one => one,
         };
-        match one {
-            Shape::Leaf { ty, enumeration: None, .. } if matches!(t.kind, Kind::Bytes(_) | Kind::String(_) | Kind::Union(_)) => match ty.to_string().replace(' ', "").as_str() {
-                "::std::vec::Vec<u8>" => Some(HoldsUuid::Bytes),
-                "::std::string::String" => Some(HoldsUuid::Text),
-                _ => None,
-            },
-            _ => None,
-        }
+        let Shape::Leaf { ty, enumeration: None, .. } = one else { return false };
+        matches!(t.kind, Kind::Bytes(_) | Kind::String(_) | Kind::Union(_)) && matches!(ty.to_string().replace(' ', "").as_str(), "::std::vec::Vec<u8>" | "::std::string::String")
     }
 
     /// The field's type.

@@ -365,11 +365,13 @@ echo '::endgroup::'
 project="$projects/fresh-sqlx08-mysql"
 mkdir -p "$project/src"
 manifest fresh-sqlx08-mysql '[dependencies]
-reylo = { version = "='"$version"'", default-features = false, features = ["sqlx_0_8", "mysql", "macros", "migrate", "jiff"] }
+reylo = { version = "='"$version"'", default-features = false, features = ["sqlx_0_8", "mysql", "macros", "migrate", "jiff", "uuid"] }
 sqlx = { version = "0.8", default-features = false, features = ["mysql", "runtime-tokio", "time"] }
 jiff = { version = "1", default-features = false, features = ["std"] }
+uuid = { version = "1", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }' > "$project/Cargo.toml"
 cat > "$project/schema.sql" <<'EOF'
+create table links (id binary(16) primary key, word_id char(36) collate utf8mb4_bin not null, note varchar(20) not null);
 create table words (id int primary key, word varchar(20) collate utf8mb4_bin not null);
 insert into words values (1, 'Hello');
 create table spots (id int primary key, pin point not null, seen datetime(6) not null);
@@ -382,6 +384,19 @@ mod word {}
 
 #[reylo::sql("insert into words :words::rows(id int not null, word varchar(20) not null)")]
 mod insert_words {}
+
+// Reylo's uuid feature without sqlx's own, which only a UUID column needs.
+#[reylo::sql("insert into links (id, word_id, note) values (:id, :word_id, 'first')")]
+mod add_link {
+    pub struct Params { pub id: uuid::Uuid, pub word_id: uuid::Uuid }
+}
+
+#[reylo::sql("select id, word_id, note from links where id = :id")]
+mod get_link {
+    pub struct Params { pub id: uuid::Uuid }
+    #[derive(Debug, PartialEq)]
+    pub struct Row { pub id: uuid::Uuid, pub word_id: Option<uuid::Uuid>, pub note: String }
+}
 
 #[reylo::sql("select pin, seen from spots where id = 1")]
 mod get_spot {}
@@ -397,6 +412,9 @@ $(migrate_main MySqlPool)
     assert_eq!(reylo::query!("select word from words where id = ?", 1).run(&pool).await?.expect("hello").word, "Hello");
     let word: String = word::Query { id: 1 }.run(&pool).await?.expect("hello").word;
     assert_eq!(word, "Hello");
+    let (id, word_id) = (uuid::Uuid::from_u128(0x019a6b2c3d4e7f809a1b2c3d4e5f6071), uuid::Uuid::from_u128(7));
+    add_link::Query { id, word_id }.run(&pool).await?;
+    assert_eq!(get_link::Query { id }.run(&pool).await?, Some(get_link::Row { id, word_id: Some(word_id), note: "first".into() }));
     let mut tx = pool.begin().await?;
     let added = insert_words::Query { words: vec![insert_words::Word { id: 2, word: "World".into() }] }.run(&mut *tx).await?;
     let stored: String = word::Query { id: 2 }.run(&mut *tx).await?.expect("world").word;
