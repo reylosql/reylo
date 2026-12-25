@@ -955,14 +955,14 @@ impl Proven {
 /// What the server says of a plan's probes: each one's prepare, `None` where it refuses it, with the
 /// JSON Schema a CHECK holds each JSON column it reads to, and the text it prepared.
 #[derive(Default)]
-struct Probed<'p> {
+struct Probed {
     outcomes: Vec<Option<MysqlDescribe>>,
     documents: Vec<Vec<Option<Value>>>,
-    texts: Vec<&'p str>,
+    texts: Vec<String>,
 }
 
 /// Prepare a plan's probes, and whether an answer is still to come.
-fn probe<'p>(plan: &'p crate::mysql_shape::Plan, host: &Host, dialect: &SessionDialect) -> (Probed<'p>, bool) {
+fn probe(plan: &crate::mysql_shape::Plan, host: &Host, dialect: &SessionDialect) -> (Probed, bool) {
     let mut probed = Probed::default();
     let mut pending = false;
     for (at, probe) in plan.probes.iter().enumerate() {
@@ -987,7 +987,7 @@ fn probe<'p>(plan: &'p crate::mysql_shape::Plan, host: &Host, dialect: &SessionD
         pending |= documents.is_none();
         probed.documents.push(documents.unwrap_or_default());
         probed.outcomes.push(outcome);
-        probed.texts.push(described);
+        probed.texts.push(described.clone());
     }
     (probed, pending)
 }
