@@ -427,6 +427,9 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
   const costs = checked({ anyOf: [{ type: "array", items: { type: "array", items: decimal } }, { type: "array", prefixItems: [{ type: "array", prefixItems: [{ type: "array", items: { type: "number" } }], items: false }, { enum: ["none"] }], items: false, minItems: 2 }] });
   assert.throws(() => numbersInJson(exactJson("[[[1234567890123456.1234]], [8]]"), jsonNumbers(costs)!, "doc", undefined, describes), /a Postgres array of more than one dimension/);
   assert.deepEqual(numbersInJson(exactJson(`[[[1.5]], "none"]`), jsonNumbers(costs)!, "doc", undefined, describes), [[[1.5]], "none"]);
+  // JSON of any type beside it, which no plan reads, may nest deeper than the stack.
+  const beyond = checked({ anyOf: [object({ any: {}, xs: { type: "array", items: int4 } }), object({ any: {}, xs: { type: "array", prefixItems: [{ type: "array", items: int4 }], items: false } })] });
+  assert.ok(numbersInJson(JSON.parse(`{"any" : ${'{"a":'.repeat(50_000)}1${"}".repeat(50_000)}, "xs" : [[1]]}`), jsonNumbers(beyond)!, "doc", undefined, describes));
   // An object that never holds the decimal's key leaves it read (`price` beside `count`).
   const apart = checked({ type: "array", items: { anyOf: [object({ price: decimal, id: int8 }), object({ count: int4 }), { type: "string" }] } });
   assert.equal(renderType(apart), "({ price: string; id: number } | { count: number } | string)[]");

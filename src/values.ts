@@ -337,8 +337,18 @@ export function sameDecimal(text: string, n: number): boolean {
   return canonical(text) === canonical(String(n));
 }
 
-/** Whether a parsed JSON value holds an array in an array. */
-const holdsNested = (v: unknown): boolean => v !== null && typeof v === "object" && Object.values(v).some((x) => (Array.isArray(v) && Array.isArray(x)) || holdsNested(x));
+/** Whether a parsed JSON value holds an array in an array, asked without recursion, since JSON of any type may nest deeper than the stack. */
+function holdsNested(v: unknown): boolean {
+  for (const held = [v]; held.length; ) {
+    const x = held.pop();
+    if (x === null || typeof x !== "object") continue;
+    for (const y of Object.values(x)) {
+      if (Array.isArray(x) && Array.isArray(y)) return true;
+      held.push(y);
+    }
+  }
+  return false;
+}
 
 /** The value at `at` inside a document, which `holder` holds at `key` (none at the document's root). */
 function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefined, key: string): unknown {
