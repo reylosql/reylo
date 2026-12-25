@@ -1,0 +1,24 @@
+address.sql: at_most_one (ip: varchar) -> { ip: varchar? }
+base64.sql: at_most_one (token: varchar) -> { ip: varbinary(≤16) }
+bin_scan.sql: at_most_one (x: varchar) -> { id: int }
+both.sql: at_most_one (org: varchar, person: varchar) -> { role: varchar(≤10) }
+ci_scan.sql: at_most_one (x: varchar) -> { id: int }
+compressed.sql: at_most_one (value: varchar) -> { ip: varbinary(≤16) }
+fine.sql: at_most_one (at: varchar) -> { id: int }
+fine_scan.sql: at_most_one () -> { id: int }
+half.sql: many (org: varchar) -> { role: varchar(≤10) }
+hex_cast.sql: at_most_one (id: varchar) -> { ip: varbinary(≤16) }
+hex_dashes.sql: at_most_one (id: varchar) -> { ip: varbinary(≤16) }
+latin_scan.sql: at_most_one (x: varchar) -> { id: int }
+mb3_scan.sql: at_most_one (x: varchar) -> { id: int }
+number_scan.sql: many (n: varchar) -> { id: int }
+pad_scan.sql: at_most_one (x: varchar) -> { id: int }
+random.sql: many () -> { ip: varbinary(≤16) }
+random_inside.sql: many (value: varchar) -> { ip: varbinary(≤16) }
+sealed.sql: at_most_one (value: varchar) -> { ip: varbinary(≤16) }
+token.sql: at_most_one (token: varchar) -> { ip: varbinary(≤16) }
+uuid.sql: at_most_one (id: varchar) -> { id: varchar? }
+uuid_hashed.sql: at_most_one (id: varchar) -> { id: varchar? }
+uuid_scan.sql: at_most_one (id: varchar) -> { ip: varbinary(≤16) }
+uuid_swapped.sql: at_most_one (id: varchar) -> { id: varchar? }
+uuid_update.sql: none (id: varchar) -> {  }

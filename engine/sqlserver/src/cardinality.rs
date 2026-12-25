@@ -44,7 +44,7 @@ use crate::grouping::Grouping;
 use crate::levels::{Level, Levels};
 use reylo_engine_core::types::Cardinality;
 use serde_json::{json, Value};
-use sqlparser::ast::{BinaryOperator, DataType, ExactNumberInfo, Expr, FromTable, JoinConstraint, JoinOperator, ObjectName, OutputClause, Query, Select, SetExpr, Statement, TableFactor, TopQuantity};
+use sqlparser::ast::{BinaryOperator, DataType, ExactNumberInfo, Expr, FromTable, FunctionArg, FunctionArgExpr, FunctionArguments, JoinConstraint, JoinOperator, ObjectName, OutputClause, Query, Select, SetExpr, Statement, TableFactor, TopQuantity};
 
 /// Whether the database takes `ID` for the name `id`: a Turkish collation, whose `i` is no `I`, does
 /// not, whatever case it ignores in other letters.
@@ -468,7 +468,8 @@ pub struct Names<'a> {
 
 /// The type of a value a key column is compared with, where it is one value for the whole
 /// statement: a parameter, which SQL Server types from the comparison itself, so as the column; a
-/// variable the batch declared, of its declared type; a literal; or a cast of any of them.
+/// variable the batch declared, of its declared type; a literal; a cast or a `CONVERT` of any of
+/// them; or a `HASHBYTES` over them, a `varbinary`.
 #[derive(Debug, PartialEq)]
 enum ValueType {
     /// A parameter standing alone: SQL Server gives it the column's type.
@@ -499,6 +500,11 @@ fn value_type(e: &Expr, names: Names) -> Option<ValueType> {
             _ => None,
         },
         Expr::Cast { data_type, expr, .. } if value_type(expr, names).is_some() => Some(ValueType::Named(system_type(data_type))),
+        Expr::Convert { data_type: Some(data_type), expr, styles, .. } if std::iter::once(expr.as_ref()).chain(styles).all(|e| value_type(e, names).is_some()) => Some(ValueType::Named(system_type(data_type))),
+        Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("hashbytes") => match &f.args {
+            FunctionArguments::List(list) => list.args.iter().all(|a| matches!(a, FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) if value_type(e, names).is_some())).then(|| ValueType::Named("varbinary".into())),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -860,6 +866,15 @@ mod tests {
         assert_eq!(typed("select id from t where k = @p_1 + 1", &[&k], None), Cardinality::Many);
         assert_eq!(typed("select id from t where k = -5", &[&k], None), Cardinality::AtMostOne);
         assert_eq!(typed("select id from t where k = cast(1 as float)", &[&k], None), Cardinality::Many);
+        // `CONVERT` is a cast, and `HASHBYTES` a `varbinary`, over values fixed for the statement.
+        let hash = [("hash", "binary")];
+        for value in ["hashbytes('SHA2_256', @p_1)", "convert(varbinary(32), @p_1, 2)", "try_convert(binary(32), hashbytes('MD5', @p_1))"] {
+            assert_eq!(typed(&format!("select id from t where hash = {value}"), &[&hash], None), Cardinality::AtMostOne, "{value}");
+        }
+        for value in ["convert(int, @p_1)", "hashbytes('SHA2_256', other)", "convert(varbinary(32), other, 2)", "convert(varbinary(16), newid())", "dbo.hashbytes(@p_1)"] {
+            assert_eq!(typed(&format!("select id from t where hash = {value}"), &[&hash], None), Cardinality::Many, "{value}");
+        }
+        assert_eq!(typed("select id from t where k = convert(float, @p_1)", &[&k], None), Cardinality::Many);
     }
 
     #[test]

@@ -4152,7 +4152,7 @@ fn catalog_name(rv: &protobuf::RangeVar) -> String {
 ///   that resolves to is the btree equality of every unique index's key of that type, as the
 ///   trust query reads it from `pg_amop` ([`crate::resolution::Overloads::key_equality`]).
 /// - A value whose type the build cannot name counts only for a column whose type no implicit cast
-///   maps to a wider one with loss ([`ANY_VALUE_TYPES`]). A column, or a scalar subquery's
+///   maps to a wider one with loss ([`ANY_VALUE_TYPES`], [`UNCAST_TYPES`]). A column, or a scalar subquery's
 ///   column, on the other side has the type `type_of` gives it, from the catalog.
 /// - A volatile call is evaluated for each row, so `id = floor(random() * 3)::int` can match
 ///   several rows ([`calls_volatile`]).
@@ -4185,7 +4185,10 @@ fn equality_bounds(catalog: &Catalog, relation: &str, column: &str, value: &prot
             }
             compatible(column_type, t) && catalog.equality(operand(column_type, domain), value)
         }
-        ValueType::Unnamed => !catalog.equality_shadowed && ANY_VALUE_TYPES.contains(&column_type),
+        ValueType::Unnamed => {
+            let cast_by_a_user = || catalog.overloads.as_ref().is_some_and(|o| o.0.casts_implicitly_from(column_type));
+            !catalog.equality_shadowed && (ANY_VALUE_TYPES.contains(&column_type) || (UNCAST_TYPES.contains(&column_type) && !cast_by_a_user()))
+        }
     }
 }
 
@@ -4250,13 +4253,15 @@ const TEXT_OF_A_STRING: &[&str] = &[
 ];
 /// The built-ins that return `text` whatever their arguments are.
 const TEXT_ALWAYS: &[&str] = &["concat", "concat_ws", "format", "md5", "to_char", "quote_literal", "quote_nullable"];
+/// The built-ins that return `bytea` whatever their arguments are.
+pub(crate) const BYTEA_ALWAYS: &[&str] = &["decode", "convert_to", "sha224", "sha256", "sha384", "sha512"];
 /// The string types, each of which a string function takes as `text`.
 const STRING_TYPES: &[u32] = &[oid::TEXT, oid::VARCHAR, oid::BPCHAR, oid::NAME];
 
 /// The type a call over values the build types is, where the call can only be the built-in one:
 /// the string functions of [`TEXT_OF_A_STRING`] over a string, or an untyped argument, which takes
 /// the string category, and those of [`TEXT_ALWAYS`], are `text`, and so is `||` of two strings;
-/// and `+`, `-`, `*`, `/` and `%` over integers are the wider integer (`int2 + int4` is `int4`,
+/// those of [`BYTEA_ALWAYS`] are `bytea`; and `+`, `-`, `*`, `/` and `%` over integers are the wider integer (`int2 + int4` is `int4`,
 /// either side `int8` is `int8`), an untyped side taking the other's type. Only a name the trust
 /// check read and no user or extension defined, and only where no function of theirs converts a
 /// built-in type implicitly, which a built-in's candidate may run on its operand. The operands
@@ -4291,8 +4296,14 @@ fn built_in_result(value: &protobuf::Node, catalog: &Catalog, type_of: &dyn Fn(&
             let plain = f.agg_order.is_empty() && f.agg_filter.is_none() && f.over.is_none() && !f.agg_within_group && !f.agg_star && !f.agg_distinct && !f.func_variadic;
             let named = f.args.iter().any(|a| matches!(a.node.as_ref(), Some(NodeEnum::NamedArgExpr(_))));
             let first = f.args.first()?;
-            let text = TEXT_ALWAYS.contains(&name.as_str()) || (TEXT_OF_A_STRING.contains(&name.as_str()) && string(first));
-            (plain && !named && text && infer::postgres_function_names().contains(&name.as_str()) && built_in(&name)).then_some(oid::TEXT)
+            let result = if BYTEA_ALWAYS.contains(&name.as_str()) {
+                oid::BYTEA
+            } else if TEXT_ALWAYS.contains(&name.as_str()) || (TEXT_OF_A_STRING.contains(&name.as_str()) && string(first)) {
+                oid::TEXT
+            } else {
+                return None;
+            };
+            (plain && !named && infer::postgres_function_names().contains(&name.as_str()) && built_in(&name)).then_some(result)
         }
         NodeEnum::AExpr(e) if e.kind == protobuf::AExprKind::AexprOp as i32 && infer::builtin_name(&e.name).as_deref() == Some("||") => {
             let (l, r) = (e.lexpr.as_deref()?, e.rexpr.as_deref()?);
@@ -4344,6 +4355,9 @@ const CAST_TYPES: &[(&str, u32)] = &[
     ("float8", oid::FLOAT8),
     ("bool", oid::BOOL),
     ("uuid", oid::UUID),
+    ("bytea", oid::BYTEA),
+    ("inet", oid::INET),
+    ("cidr", oid::CIDR),
     ("date", oid::DATE),
     ("timestamp", oid::TIMESTAMP),
     ("timestamptz", oid::TIMESTAMPTZ),
@@ -4356,9 +4370,14 @@ const CAST_TYPES: &[(&str, u32)] = &[
 /// match one value.
 const ANY_VALUE_TYPES: &[u32] = &[oid::INT2, oid::INT4, oid::BOOL, oid::UUID, oid::DATE, oid::TEXT];
 
+/// Column types that Postgres itself converts implicitly to no other, but a `cidr` to an `inet`, which
+/// loses nothing, so a value of any type bounds one where no user's function converts it implicitly:
+/// one from `inet` to `bigint` drops the mask, and `10.0.0.1/8` and `10.0.0.1/24` are one number.
+const UNCAST_TYPES: &[u32] = &[oid::BYTEA, oid::INET, oid::CIDR];
+
 /// Whether a column of type `column` compared with a value of type `value` uses an equality of the
 /// column's btree operator family on the column as it is: the cross-type members of `integer_ops`,
-/// `float_ops`, `text_ops` and `datetime_ops`, or a value the server converts to the column's type
+/// `float_ops`, `text_ops` and `datetime_ops`, an `inet` and a `cidr`, which `network_ops` compares as `inet`, or a value the server converts to the column's type
 /// (an integer to `numeric`, an integer or a `numeric` to a float). One member of `datetime_ops`
 /// converts the column: `timestamp = timestamptz` reads the timestamp in the session's time zone,
 /// where two wall-clock times are one instant (02:30 and 03:30 on a day that skips 02:00).
@@ -4367,11 +4386,13 @@ fn compatible(column: u32, value: u32) -> bool {
     const FLOATS: &[u32] = &[oid::FLOAT4, oid::FLOAT8];
     const STRINGS: &[u32] = &[oid::TEXT, oid::VARCHAR, oid::NAME];
     const DATES: &[u32] = &[oid::DATE, oid::TIMESTAMP, oid::TIMESTAMPTZ];
+    const NETWORKS: &[u32] = &[oid::INET, oid::CIDR];
     let both = |set: &[u32]| set.contains(&column) && set.contains(&value);
     column == value
         || both(INTEGERS)
         || both(FLOATS)
         || both(STRINGS)
+        || both(NETWORKS)
         || (both(DATES) && !(column == oid::TIMESTAMP && value == oid::TIMESTAMPTZ))
         || (column == oid::NUMERIC && INTEGERS.contains(&value))
         || (FLOATS.contains(&column) && (INTEGERS.contains(&value) || value == oid::NUMERIC))
@@ -4384,7 +4405,7 @@ const IDENTITY_TYPES: &[u32] = &[oid::INT2, oid::INT4, oid::INT8, oid::BOOL, oid
 
 /// Column types that have no collation, so that whatever a comparison's other side carries, the
 /// comparison is the type's own.
-const UNCOLLATED_TYPES: &[u32] = &[oid::BOOL, oid::BYTEA, oid::INT2, oid::INT4, oid::INT8, oid::FLOAT4, oid::FLOAT8, oid::NUMERIC, oid::UUID, oid::DATE, oid::TIME, oid::TIMESTAMP, oid::TIMESTAMPTZ, oid::INTERVAL, oid::JSONB];
+const UNCOLLATED_TYPES: &[u32] = &[oid::BOOL, oid::BYTEA, oid::INET, oid::CIDR, oid::INT2, oid::INT4, oid::INT8, oid::FLOAT4, oid::FLOAT8, oid::NUMERIC, oid::UUID, oid::DATE, oid::TIME, oid::TIMESTAMP, oid::TIMESTAMPTZ, oid::INTERVAL, oid::JSONB];
 
 /// Whether this column's equality is identity ([`IDENTITY_TYPES`]), as far as the catalog says.
 fn identity(catalog: &Catalog, relation: &str, column: &str) -> bool {
@@ -5578,6 +5599,32 @@ mod tests {
         assert!(at("select 1 from ev where ts = '2026-03-08 03:30'::timestamptz", &t).is_err());
         assert!(at("select 1 from ev where tstz = '2026-03-08 03:30'::timestamp", &t).is_ok());
         assert!(at("select 1 from ev where ts = '2026-03-08'::date", &t).is_ok());
+        // No built-in cast converts a bytea or an inet implicitly, so a value of any type bounds one, and
+        // a cidr converts to an inet as it is. With a user's implicit cast from the column's type, or a
+        // user's `=`, a type the build names.
+        let mut b = catalog();
+        b.functions.extend(["decode", "sha256", "convert_to", "digest", "substring", "set_masklen", "network"].map(String::from));
+        b.unique_keys.insert("b".into(), vec![vec!["h".into()], vec!["ip".into()], vec!["net".into()]]);
+        b.column_types.insert("b".into(), [("h".to_string(), oid::BYTEA), ("ip".to_string(), oid::INET), ("net".to_string(), oid::CIDR)].into_iter().collect());
+        let named = ["h = decode($1, 'hex')", "h = sha256(convert_to($1, 'UTF8'))", "h = '\\x00'::bytea", "ip = $1::inet", "ip = $1::cidr", "net = $1::inet"];
+        let unnamed = ["h = digest($1, 'sha256')", "h = substring($1::bytea from 1 for 2)", "ip = set_masklen($1::inet, 8)", "net = network($1::inet)"];
+        for value in named.iter().chain(&unnamed) {
+            assert!(at(&format!("select 1 from b where {value}"), &b).is_ok(), "{value}");
+        }
+        let cast_from = |ty: u32| vec![json!("implicit"), serde_json::Value::Null, serde_json::Value::Null, json!(ty), serde_json::Value::Null];
+        b.overloads = catalog_of([oid::BYTEA, oid::INET, oid::CIDR].map(cast_from).to_vec());
+        let only_named = |b: &Catalog| {
+            for value in named {
+                assert!(at(&format!("select 1 from b where {value}"), b).is_ok(), "{value}");
+            }
+            for value in unnamed {
+                assert!(at(&format!("select 1 from b where {value}"), b).is_err(), "{value}");
+            }
+        };
+        only_named(&b);
+        b.equality_shadowed = true;
+        b.overloads = catalog_of(vec![opaque, builtin(oid::BYTEA, oid::BYTEA), builtin(oid::INET, oid::INET)]);
+        only_named(&b);
     }
 
     #[test]

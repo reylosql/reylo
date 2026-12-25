@@ -324,6 +324,7 @@ function chr(integer) returns text
 function clock_timestamp() returns timestamp with time zone
 function concat("any") returns text, not strict
 function concat_ws(text, "any") returns text, not strict
+function convert_to(text, name) returns bytea
 function count("any") returns bigint, aggregate, not strict
 function count() returns bigint, aggregate, not strict
 function cume_dist("any") returns double precision, aggregate, not strict  # no value returned
@@ -705,6 +706,10 @@ function rtrim(bytea, bytea) returns bytea
 function rtrim(text) returns text
 function rtrim(text, text) returns text
 function session_user() returns name  # not read: written as a keyword, which the rules read as an SQL value function
+function sha224(bytea) returns bytea
+function sha256(bytea) returns bytea
+function sha384(bytea) returns bytea
+function sha512(bytea) returns bytea
 function sign(double precision) returns double precision
 function sign(numeric) returns numeric
 function similar_to_escape(text) returns text
