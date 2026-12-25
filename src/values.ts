@@ -57,23 +57,25 @@ export type Columns = readonly (readonly [name: string, kind: Kind, delimiter?: 
  * integer wider than a double holds exactly, `"integer"` for a 64-bit one, `"unsigned"` for one
  * never below zero, or `"unbounded"` for one of any size, as a CHECK's JSON Schema admits; where it
  * holds a decimal, `"decimal"`, read as its exact digits as a decimal column is, or
- * the codec `js.codecs.decimal` gives one (`decimal:number`, `decimal:decimal.js`, …); for an
+ * the codec `js.codecs.decimal` gives one (`decimal:number`, `decimal:decimal.js`, …), and
+ * `"unrounded"` where one stands beside a value those would change, a number that is refused unless
+ * it is the text's every digit; for an
  * array, `items` for its elements (`false` where they need nothing), the first of them by place in
  * `elements` where they differ, through nested arrays where `deep`, and `flat` where it is held to
- * one level; `keys` for an object's fields, `others` for every key they don't name; and `either`
- * where a place may hold values of different kinds, the readings of each (a number or text, an
- * array, an object), the value's own kind picking them: one, or several, in turn, which refuse what
- * any of them refuses, and of which only the last may read a decimal. A null element or named field skips the reading that
- * applies everywhere else, and an array held to one level nests where the value is one of `nested`.
+ * one level, but where the value is one of `nested`; `keys` for an object's fields, `others` for
+ * every key they don't name; and `either` where a place may hold values of different kinds, the
+ * readings of each (a number or text, an array, an object), the value's own kind picking them. A
+ * null element or named field skips the reading that applies everywhere else.
  */
 export type JsonNumbers =
   | "integer"
   | "unsigned"
   | "unbounded"
+  | "unrounded"
   | JsonDecimal
   | { readonly items: JsonNumbers | false; readonly elements?: readonly (JsonNumbers | null)[]; readonly deep?: true; readonly flat?: true; readonly nested?: readonly JsonSchema[] }
   | { readonly keys: readonly (readonly [key: string, at: JsonNumbers | null])[]; readonly others?: JsonNumbers }
-  | { readonly either: readonly JsonNumbers[]; readonly nested?: readonly JsonSchema[] };
+  | { readonly either: readonly JsonNumbers[] };
 
 /** A decimal inside a JSON value: its digits, or the codec `js.codecs.decimal` gives it (src/codecs.ts). */
 export type JsonDecimal = "decimal" | `decimal:${string}`;
@@ -91,7 +93,7 @@ export const isDecimal = (at: JsonNumbers | false | null | undefined): at is Jso
  * columns' plans hold one reads its documents with `exactJson`, which keeps each number's text.
  */
 export function holdsDecimal(at: JsonNumbers | false | null): boolean {
-  if (at === null || at === false || typeof at === "string") return isDecimal(at);
+  if (at === null || at === false || typeof at === "string") return isDecimal(at) || at === "unrounded";
   if ("either" in at) return at.either.some(holdsDecimal);
   if ("items" in at) return holdsDecimal(at.items) || (at.elements ?? []).some(holdsDecimal);
   return at.keys.some(([, inner]) => holdsDecimal(inner)) || (at.others !== undefined && holdsDecimal(at.others));
@@ -212,14 +214,14 @@ function keepTexts(v: object, quoted: object): void {
 
 /**
  * A number inside a document that the run time refuses, and where it stands, built up as the walk
- * returns: an integer JSON.parse may have rounded, or a decimal whose digits were read by something
- * that kept none of its text (`exactJson`).
+ * returns: an integer JSON.parse may have rounded, a decimal whose digits were read by something
+ * that kept none of its text (`exactJson`), or the text of one a number doesn't hold (`"unrounded"`).
  */
 class Refused {
-  readonly value: number;
+  readonly value: number | string;
   readonly decimal: boolean;
   readonly path: string[] = [];
-  constructor(value: number, decimal = false) {
+  constructor(value: number | string, decimal = false) {
     this.value = value;
     this.decimal = decimal;
   }
@@ -261,6 +263,7 @@ export function numbersInJson(v: unknown, at: JsonNumbers, column = "", codec?: 
   } catch (e) {
     if (!(e instanceof Refused)) throw e;
     const where = e.path.length ? ` at /${e.path.reverse().join("/")}` : "";
+    if (typeof e.value === "string") throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the number ${e.value}, which a JavaScript number cannot hold exactly. A decimal may stand there beside a value of another type, so Reylo refuses it rather than return it rounded. Write the decimal into the document as text (a cast to text) to read it exactly.`);
     if (e.decimal) throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the decimal ${e.value}, whose digits were read as a JavaScript number before Reylo could read their text (by a driver that parses JSON itself, or a JavaScript runtime whose JSON.parse gives no source text), so it may have been another one. Write it into the document as text (a cast to text) to read it exactly.`);
     throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the integer ${Math.abs(e.value) < 1e21 ? BigInt(e.value) : e.value}, which is ${e.value < 0 ? "below -(2^53 - 1)" : "past 2^53 - 1"}, where JSON.parse rounds a number, so it may have been another one. Write it into the document as text, or read it out of a stored one with ->>, and pass that to BigInt().`);
   }
@@ -275,7 +278,7 @@ export function numbersInJson(v: unknown, at: JsonNumbers, column = "", codec?: 
  * asks first (src/pieces.ts), by a function made for its plan.
  */
 export function needsReading(at: JsonNumbers): (v: unknown) => boolean {
-  if (typeof at === "string") return isDecimal(at) ? (v) => typeof v === "number" || typeof v === "string" : isWide;
+  if (typeof at === "string") return isDecimal(at) ? (v) => typeof v === "number" || typeof v === "string" : at === "unrounded" ? (v) => typeof v === "number" : isWide;
   if ("either" in at) {
     const each = at.either.map(needsReading);
     return (v) => each.some((holds) => holds(v));
@@ -307,23 +310,48 @@ export function needsReading(at: JsonNumbers): (v: unknown) => boolean {
 
 const isWide = (v: unknown): boolean => typeof v === "number" && (v > Number.MAX_SAFE_INTEGER || v < -Number.MAX_SAFE_INTEGER);
 
+/** Whether every digit of a decimal's text survives as a double: the number's own shortest text is the same decimal. */
+export function sameDecimal(text: string, n: number): boolean {
+  const canonical = (s: string): string => {
+    let sign = "";
+    if (s[0] === "-" || s[0] === "+") (sign = s[0] === "-" ? "-" : ""), (s = s.slice(1));
+    let [whole = "", frac = ""] = s.split(".");
+    let exp = 0;
+    const e = /[eE]([+-]?\d+)$/.exec(frac || whole);
+    if (e) {
+      exp = +e[1]!;
+      if (frac) frac = frac.slice(0, e.index);
+      else whole = whole.slice(0, e.index);
+    }
+    // The digits and where the point falls in them, then neither zero at either end.
+    let digits = whole + frac;
+    let point = whole.length + exp;
+    const lead = digits.length - digits.replace(/^0+/, "").length;
+    digits = digits.slice(lead).replace(/0+$/, "");
+    point -= lead;
+    if (digits === "") return "0";
+    return `${sign}${digits}@${point}`;
+  };
+  return canonical(text) === canonical(String(n));
+}
+
 /** The value at `at` inside a document, which `holder` holds at `key` (none at the document's root). */
 function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefined, key: string): unknown {
   if (typeof at === "object" && "either" in at) {
     const kind = v === null || typeof v !== "object" ? "string" : Array.isArray(v) ? "items" : "keys";
-    let deeper = walk.deeper;
-    for (const inner of at.either) {
-      if (typeof inner === "string" ? kind !== "string" : !(kind in inner)) continue;
-      walk.deeper = false;
-      v = read(v, inner, walk, holder, key);
-      // Asked of the reading that found it, before a later one turns the value's decimals into text.
-      deeper ||= walk.deeper && !at.nested?.some((schema) => walk.matches!(schema, v));
-    }
-    walk.deeper = deeper;
+    for (const inner of at.either) if (typeof inner === "string" ? kind === "string" : kind in inner) v = read(v, inner, walk, holder, key);
     return v;
   }
   if (at === "integer" || at === "unsigned" || at === "unbounded") {
     if (typeof v === "number" && Math.abs(v) > Number.MAX_SAFE_INTEGER && Math.abs(v) <= WIDEST[at]) throw new Refused(v);
+    return v;
+  }
+  if (at === "unrounded") {
+    if (typeof v !== "number") return v;
+    const texts = holder === undefined ? undefined : numberTexts.get(holder);
+    if (texts === undefined) throw new Refused(v, true);
+    const text = texts?.[key];
+    if (text !== undefined && !sameDecimal(text, v)) throw new Refused(text);
     return v;
   }
   if (isDecimal(at)) {
@@ -341,7 +369,9 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
   if (v === null || typeof v !== "object") return v;
   if ("items" in at) {
     if (!Array.isArray(v)) return v;
-    const nests = at.flat === true && v.some(Array.isArray);
+    // Asked before a reading below turns the value's decimals into text. A JSON tuple can stand
+    // beside a SQL array in a union: only the tuple's own shape admits nesting.
+    if (at.flat === true && v.some(Array.isArray) && !at.nested?.some((schema) => walk.matches!(schema, v))) walk.deeper = true;
     const { items, elements = [] } = at;
     // A Postgres array nests to any depth, each level an array; where its element is a JSON array
     // as well, an array is read as the element, since the two cannot be told apart.
@@ -357,9 +387,6 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
         throw e;
       }
     }
-    // A JSON tuple can stand beside a SQL array in a union. Only the tuple's own shape admits
-    // nesting; a multidimensional SQL array still fails the check.
-    if (nests && !at.nested?.some((schema) => walk.matches!(schema, v))) walk.deeper = true;
     return v;
   }
   // An array in another arm of a union has indexes, not object keys.

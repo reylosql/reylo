@@ -546,10 +546,12 @@ test("Postgres: a key a statement leaves out where its value is null is typed as
     "strip.sql": "select jsonb_strip_nulls(jsonb_build_object('id', id, 'cost', cost, 'in', jsonb_build_object('note', note), 'list', jsonb_build_array(note, jsonb_build_object('n', qty)))) as doc from amounts where id > 1 order by id\n",
     "count.sql": "select jsonb_strip_nulls(jsonb_build_object('qty', qty)) as doc from amounts where id = :id\n",
     "fill.sql": "select a.id, coalesce((select jsonb_strip_nulls(jsonb_agg(jsonb_build_object('id', b.id, 'note', b.note) order by b.id)) from amounts b where b.id < a.id), '[]') as before from amounts a order by a.id\n",
-    // A decimal keeps its digits beside objects that hold it as one or not at all, and is a number
-    // beside one that holds a float under its key.
+    // A decimal keeps its digits whatever the other object holds, and so does a number under its key.
     "apart.sql": "select case when id < 3 then json_object('cost': cost, 'note': note absent on null returning jsonb) else jsonb_build_object('kept', cost) end as doc from amounts order by id\n",
     "mixed.sql": "select case when id < 3 then json_object('n': cost absent on null) else json_object('n': ratio, 'cost': cost absent on null) end as doc from amounts order by id\n",
+    "branches.sql": "select case when id = 1 then jsonb_build_object('amount', cost, 'fee', cost) else jsonb_build_object('amount', cost, 'fee', 0) end as doc from amounts where id <> 2 order by id\n",
+    // Beside JSON of any type, whose numbers stay numbers, it is one, refused where a number can't hold it.
+    "untyped.sql": "select case when id < 3 then jsonb_build_object('amount', cost) else jsonb_build_object('amount', qty::text::jsonb) end as doc from amounts where id = :id\n",
     // Documents with a kind of their own stay apart where only one may leave a key they share out.
     "tagged.sql": "select case when id < 3 then json_object('kind': 'noted', 'note': note absent on null returning jsonb) else jsonb_build_object('kind', 'plain', 'note', cost::text) end as doc from amounts order by id\n",
   };
@@ -564,7 +566,9 @@ test("Postgres: a key a statement leaves out where its value is null is typed as
     assert.equal(row("count.sql"), "export type Row = { doc: { qty?: number } };");
     assert.equal(row("fill.sql"), 'export type Row = { id: Id<number, "public.amounts.id">; before: { id: number; note?: string }[] };');
     assert.equal(row("apart.sql"), "export type Row = { doc: { cost?: string; note?: string } | { kept: string | null } };");
-    assert.equal(row("mixed.sql"), 'export type Row = { doc: { n?: number | "NaN" } | { n?: number | "NaN" | "Infinity" | "-Infinity"; cost?: number | "NaN" } };');
+    assert.equal(row("mixed.sql"), "export type Row = { doc: { n?: string } | { n?: string; cost?: string } };");
+    assert.equal(row("branches.sql"), "export type Row = { doc: { amount: string | null; fee: string | null } | { amount: string | null; fee: string } };");
+    assert.equal(row("untyped.sql"), 'export type Row = { doc: { amount: number | "NaN" | null } | { amount: Json } };');
     assert.equal(row("tagged.sql"), 'export type Row = { doc: { kind: "noted"; note?: string } | { kind: "plain"; note: string | null } };');
     await closeSessions();
     const read = Object.fromEntries(await Promise.all(Object.entries(statements).map(async ([file, sql]) => [file, await built(root, file.replace(".sql", ""), sql)] as const)));
@@ -581,7 +585,10 @@ test("Postgres: a key a statement leaves out where its value is null is typed as
       assert.deepEqual({ ...((await on(db).run(read["count.sql"]!, { id: 3 })) as object) }, { doc: { qty: 2 } });
       assert.deepEqual(((await on(db).run(read["fill.sql"]!)) as object[]).map((r) => ({ ...r })), [{ id: 1, before: [] }, { id: 2, before: [{ id: 1, note: "a" }] }, { id: 3, before: [{ id: 1, note: "a" }, { id: 2 }] }]);
       assert.deepEqual(await docs("apart.sql"), [{ cost: "1234567890123456.123456789012", note: "a" }, {}, { kept: "0.100000000000" }]);
-      assert.deepEqual(await docs("mixed.sql"), [{ n: Number("1234567890123456.123456789012") }, {}, { n: 1.25, cost: 0.1 }]);
+      assert.deepEqual(await docs("mixed.sql"), [{ n: "1234567890123456.123456789012" }, {}, { n: "1.25", cost: "0.100000000000" }]);
+      assert.deepEqual(await docs("branches.sql"), [{ amount: "1234567890123456.123456789012", fee: "1234567890123456.123456789012" }, { amount: "0.100000000000", fee: "0" }]);
+      await assert.rejects(async () => on(db).run(read["untyped.sql"]!, { id: 1 }), /Column "doc" holds, inside its JSON at \/amount, the number 1234567890123456\.123456789012, which a JavaScript number cannot hold exactly/);
+      assert.deepEqual({ ...((await on(db).run(read["untyped.sql"]!, { id: 3 })) as object) }, { doc: { amount: 2 } });
       assert.deepEqual(await docs("tagged.sql"), [{ kind: "noted", note: "a" }, { kind: "noted" }, { kind: "plain", note: "0.100000000000" }]);
     }
   } finally {
