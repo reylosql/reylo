@@ -26,3 +26,5 @@ insert into tasks values (1, 'low', 'open'), (2, 'high', 'done');
 -- A list of a negative number, of a wider one, and of one value alone.
 create table votes (id int primary key, vote smallint not null check (vote in (-1, 0, 1)), big bigint not null check (big in (1, 2)), one int not null check (one = 1), kind text not null check (kind = 'post'));
 insert into votes values (1, -1, 1, 1, 'post'), (2, 0, 2, 1, 'post'), (3, 1, 2, 1, 'post');
+create table wide (n int not null check (n = 1::bigint));
+insert into wide values (1);
