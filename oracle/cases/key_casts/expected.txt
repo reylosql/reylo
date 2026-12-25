@@ -1,0 +1,19 @@
+big_interval.sql: many () -> { id: int4 } key (id)
+big_param.sql: at_most_one (big: bool) -> { id: int4 }
+bits_literal.sql: many () -> { id: int4 } key (id)
+born_number.sql: many () -> { id: int4 } key (id)
+born_param.sql: at_most_one (born: date) -> { id: int4 }
+code_cast.sql: at_most_one (code: text(¬NUL)) -> { id: int4 }
+code_number.sql: many () -> { id: int4 } key (id)
+code_of_uuid.sql: many (ref: uuid) -> { id: int4 } key (id)
+code_param.sql: at_most_one (code: text(¬NUL)) -> { id: int4 }
+id_cast.sql: at_most_one (id: int4) -> { id: int4 }
+id_interval.sql: many () -> { id: int4 } key (id)
+id_literal.sql: at_most_one () -> { id: int4 }
+id_param.sql: at_most_one (id: int4) -> { id: int4 }
+mask_literal.sql: at_most_one () -> { id: int4 }
+param_twice.sql: many (turn: public.turn('next')) -> { turn: public.turn('next'), id: int4 } key (id)
+ref_param.sql: at_most_one (ref: uuid) -> { id: int4 }
+ref_text.sql: many () -> { id: int4 } key (id)
+small_interval.sql: many () -> { id: int4 } key (id)
+small_param.sql: at_most_one (small: int2) -> { id: int4 }

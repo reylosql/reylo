@@ -112,6 +112,9 @@ pub struct Overloads {
     /// Types a user's implicit cast function converts to a built-in type: built-in ones, and the
     /// user's own.
     implicit: HashSet<u32>,
+    /// Types a user's implicit cast of any kind converts to a built-in type: by a function, as
+    /// [`Overloads::implicit`] holds, through their text (`WITH INOUT`), or as they are stored.
+    casts_from: HashSet<u32>,
     /// Function names every built-in overload of which takes each argument as it is, which no
     /// implicit cast runs on.
     through: HashSet<String>,
@@ -212,6 +215,7 @@ impl Overloads {
                         }
                     }
                     "implicit" => out.implicit.extend(a),
+                    "casts from" => out.casts_from.extend(a),
                     "converts" | "converts across" => {
                         let pairs = if tag == "converts" { &mut out.converts } else { &mut out.converts_across };
                         pairs.extend(a.zip(b));
@@ -366,9 +370,21 @@ impl Overloads {
         !self.implicit.is_empty()
     }
 
-    /// Whether a user's function converts the type `ty` to a built-in one implicitly.
+    /// Whether a user's cast converts the type `ty` to a built-in one implicitly.
     pub fn casts_implicitly_from(&self, ty: u32) -> bool {
-        self.implicit.contains(&ty)
+        self.casts_from.contains(&ty)
+    }
+
+    /// Whether a user's cast function converts some type to the built-in one of the short name
+    /// `name`, which no other type has.
+    pub fn converted_to(&self, name: &str) -> bool {
+        self.casts.contains_key(name)
+    }
+
+    /// Whether a cast of a value of type `ty` to the built-in type of the short name `name` may run a
+    /// user's function: the catalog names each built-in type one converts, and no type of a user's.
+    pub fn converts_to(&self, name: &str, ty: u32) -> bool {
+        self.casts.get(name).is_some_and(|(_, sources)| ty >= FIRST_USER_OID || RECORD_TYPES.contains(&ty) || sources.contains(&ty))
     }
 
     /// Whether a built-in function `name` takes every argument as it is, of any type, so that no

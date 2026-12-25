@@ -2006,7 +2006,7 @@ impl<'a> From<'a> {
                 // A type named by the expression can bring a domain's collation, whether
                 // it is a cast target or the RETURNING type of a SQL/JSON expression.
                 "type_name" if !child.is_null() => !built_in(names(child.get("names"))).is_some_and(|name| {
-                    CAST_TYPES.iter().any(|(c, _)| *c == name) && catalog.cast_targets.as_ref().is_none_or(|t| t.contains(&name))
+                    CAST_TYPES.iter().any(|(c, _)| *c == name) && catalog.names_built_in_type(&name)
                 }),
                 "FuncCall" => {
                     let known = built_in(names(child.get("funcname"))).is_some_and(|name| infer::postgres_function_names().contains(&name.as_str()) && !catalog.user_operators.contains(&name));
@@ -2553,15 +2553,21 @@ fn trusted_operator(name: &str, catalog: &Catalog) -> bool {
 }
 
 /// Whether a cast may call a user's cast function: one to a type outside the built-in targets no
-/// such function has, of anything but a string literal or a parameter, which the type's input
-/// function reads and the server types as the target.
+/// such function has, of anything but a string literal, which the type's input function reads, or a
+/// parameter, which the server types as the target or, where another use types it first, as a type
+/// no such function converts.
 fn user_cast(cast: &Value, catalog: &Catalog) -> bool {
     let Some(targets) = &catalog.cast_targets else { return false };
-    if last_name(cast.get("type_name").and_then(|t| t.get("names"))).is_some_and(|n| targets.contains(&n)) {
+    let name = last_name(cast.get("type_name").and_then(|t| t.get("names")));
+    if name.as_ref().is_some_and(|n| targets.contains(n)) {
         return false;
     }
+    let converted = |param: &Value| {
+        let described = param.get("number").and_then(Value::as_u64).and_then(|n| catalog.param_types.get((n as usize).wrapping_sub(1)));
+        described.zip(name.as_deref()).zip(catalog.overloads.as_ref()).is_some_and(|((ty, name), o)| o.0.converts_to(name, *ty))
+    };
     let arg = cast.get("arg").and_then(|a| a.get("node"));
-    !arg.is_some_and(|a| a.get("ParamRef").is_some() || a.get("AConst").and_then(|c| c.get("val")).is_some_and(|v| v.get("Sval").is_some()))
+    !arg.is_some_and(|a| a.get("ParamRef").is_some_and(|param| !converted(param)) || a.get("AConst").and_then(|c| c.get("val")).is_some_and(|v| v.get("Sval").is_some()))
 }
 
 /// The type of a column of an enclosing query, through [`Catalog::outer_aliases`].
@@ -4151,8 +4157,8 @@ fn catalog_name(rv: &protobuf::RangeVar) -> String {
 ///   of a user's (`citext`) counts beside an untyped value or one of its own type where the `=`
 ///   that resolves to is the btree equality of every unique index's key of that type, as the
 ///   trust query reads it from `pg_amop` ([`crate::resolution::Overloads::key_equality`]).
-/// - A value whose type the build cannot name counts only for a column whose type no implicit cast
-///   maps to a wider one with loss ([`ANY_VALUE_TYPES`], [`UNCAST_TYPES`]). A column, or a scalar subquery's
+/// - A value whose type the build cannot name counts only for a column whose type no implicit cast,
+///   of Postgres's ([`ANY_VALUE_TYPES`]) or a user's, converts with loss. A column, or a scalar subquery's
 ///   column, on the other side has the type `type_of` gives it, from the catalog.
 /// - A volatile call is evaluated for each row, so `id = floor(random() * 3)::int` can match
 ///   several rows ([`calls_volatile`]).
@@ -4187,12 +4193,18 @@ fn equality_bounds(catalog: &Catalog, relation: &str, column: &str, value: &prot
         }
         ValueType::Unnamed => {
             let cast_by_a_user = || catalog.overloads.as_ref().is_some_and(|o| o.0.casts_implicitly_from(column_type));
-            !catalog.equality_shadowed && (ANY_VALUE_TYPES.contains(&column_type) || (UNCAST_TYPES.contains(&column_type) && !cast_by_a_user()))
+            !catalog.equality_shadowed && ANY_VALUE_TYPES.contains(&column_type) && !cast_by_a_user()
         }
     }
 }
 
 impl Catalog {
+    /// Whether the short name of a built-in type is no other type's, one a user's cast function
+    /// converts to among them, which [`Catalog::cast_targets`] leaves out.
+    fn names_built_in_type(&self, name: &str) -> bool {
+        self.cast_targets.as_ref().is_none_or(|targets| targets.contains(name)) || self.overloads.as_ref().is_some_and(|o| o.0.converted_to(name))
+    }
+
     /// Whether `=` over operands of these types can only resolve to the built-in one.
     fn equality(&self, left: Operand, right: Operand) -> bool {
         !self.equality_shadowed || self.overloads.as_ref().is_some_and(|o| o.0.resolve(Kind::Infix, "=", &[left, right]).is_some())
@@ -4222,6 +4234,7 @@ fn value_type(value: &protobuf::Node, catalog: &Catalog, type_of: &dyn Fn(&proto
             Some(protobuf::a_const::Val::Ival(_)) => ValueType::Is(oid::INT4),
             Some(protobuf::a_const::Val::Fval(f)) => crate::infer::postgres_number(&f.fval).map_or(ValueType::Unnamed, ValueType::Is),
             Some(protobuf::a_const::Val::Boolval(_)) => ValueType::Is(oid::BOOL),
+            Some(protobuf::a_const::Val::Bsval(_)) => ValueType::Is(infer::BIT),
             _ => ValueType::Adapts,
         },
         Some(NodeEnum::ParamRef(p)) => match catalog.param_types.get((p.number as usize).wrapping_sub(1)) {
@@ -4232,7 +4245,7 @@ fn value_type(value: &protobuf::Node, catalog: &Catalog, type_of: &dyn Fn(&proto
             // A domain in another schema can share a built-in's name but compare as a
             // different type. Only pg_catalog or an unambiguous short name identifies it.
             let name = t.type_name.as_ref().filter(|n| n.array_bounds.is_empty() && !n.setof && !n.pct_type).and_then(|n| {
-                infer::builtin_name(&n.names).filter(|name| n.names.len() == 2 || catalog.cast_targets.as_ref().is_none_or(|targets| targets.contains(name)))
+                infer::builtin_name(&n.names).filter(|name| n.names.len() == 2 || catalog.names_built_in_type(name))
             });
             match name.and_then(|n| CAST_TYPES.iter().find(|(c, _)| *c == n).map(|(_, o)| *o)) {
                 Some(o) => ValueType::Is(o),
@@ -4363,21 +4376,18 @@ const CAST_TYPES: &[(&str, u32)] = &[
     ("timestamptz", oid::TIMESTAMPTZ),
 ];
 
-/// Column types that no implicit cast converts with loss, so a value of any type bounds them:
-/// the server converts the value, or converts the column exactly (`int4` to `float8`, `date` to
-/// `timestamp`), or refuses the comparison. Not `varchar`: beside a value of type `bpchar` the
-/// server converts the column to `bpchar`, whose `=` ignores trailing blanks, so `'a '` and `'a'`
-/// match one value.
-const ANY_VALUE_TYPES: &[u32] = &[oid::INT2, oid::INT4, oid::BOOL, oid::UUID, oid::DATE, oid::TEXT];
-
-/// Column types that Postgres itself converts implicitly to no other, but a `cidr` to an `inet`, which
-/// loses nothing, so a value of any type bounds one where no user's function converts it implicitly:
-/// one from `inet` to `bigint` drops the mask, and `10.0.0.1/8` and `10.0.0.1/24` are one number.
-const UNCAST_TYPES: &[u32] = &[oid::BYTEA, oid::INET, oid::CIDR];
+/// Column types that no implicit cast of Postgres's converts with loss, so a value of any type
+/// bounds them where no user's cast converts them implicitly: the server converts the value, or
+/// converts the column exactly (`int4` to `float8`, `date` to `timestamp`, `cidr` to `inet`), or
+/// refuses the comparison. A user's may lose what tells two keys apart: one from `text` to `int4`
+/// reads `'01'` and `'1'` as 1, and one from `inet` to `int8` drops the mask. Not `varchar`: beside a
+/// value of type `bpchar` the server converts the column to `bpchar`, whose `=` ignores trailing
+/// blanks, so `'a '` and `'a'` match one value.
+const ANY_VALUE_TYPES: &[u32] = &[oid::INT2, oid::INT4, oid::BOOL, oid::UUID, oid::DATE, oid::TEXT, oid::BYTEA, oid::INET, oid::CIDR];
 
 /// Whether a column of type `column` compared with a value of type `value` uses an equality of the
 /// column's btree operator family on the column as it is: the cross-type members of `integer_ops`,
-/// `float_ops`, `text_ops` and `datetime_ops`, an `inet` and a `cidr`, which `network_ops` compares as `inet`, or a value the server converts to the column's type
+/// `float_ops`, `text_ops` and `datetime_ops`, an `inet` and a `cidr`, which `network_ops` compares as `inet`, a `bit` and a `varbit`, or a value the server converts to the column's type
 /// (an integer to `numeric`, an integer or a `numeric` to a float). One member of `datetime_ops`
 /// converts the column: `timestamp = timestamptz` reads the timestamp in the session's time zone,
 /// where two wall-clock times are one instant (02:30 and 03:30 on a day that skips 02:00).
@@ -4387,16 +4397,20 @@ fn compatible(column: u32, value: u32) -> bool {
     const STRINGS: &[u32] = &[oid::TEXT, oid::VARCHAR, oid::NAME];
     const DATES: &[u32] = &[oid::DATE, oid::TIMESTAMP, oid::TIMESTAMPTZ];
     const NETWORKS: &[u32] = &[oid::INET, oid::CIDR];
+    const BITS: &[u32] = &[infer::BIT, VARBIT];
     let both = |set: &[u32]| set.contains(&column) && set.contains(&value);
     column == value
         || both(INTEGERS)
         || both(FLOATS)
         || both(STRINGS)
         || both(NETWORKS)
+        || both(BITS)
         || (both(DATES) && !(column == oid::TIMESTAMP && value == oid::TIMESTAMPTZ))
         || (column == oid::NUMERIC && INTEGERS.contains(&value))
         || (FLOATS.contains(&column) && (INTEGERS.contains(&value) || value == oid::NUMERIC))
 }
+
+const VARBIT: u32 = 1562;
 
 /// Column types whose equality is identity: two equal values are the same value, so anything
 /// computed from one is computed from the other. Not `numeric` (1 = 1.0, of another scale), not
@@ -5616,14 +5630,49 @@ mod tests {
         };
         bounds(&[&casts[..], &calls, &unnamed].concat(), &b, true);
         // The cast may also run on what a call takes, so beside one no call's type is named.
-        let cast_from = |ty: u32| vec![json!("implicit"), serde_json::Value::Null, serde_json::Value::Null, json!(ty), serde_json::Value::Null];
-        b.overloads = catalog_of([oid::BYTEA, oid::INET, oid::CIDR].map(cast_from).to_vec());
+        let says = |tag: &str, ty: u32| vec![json!(tag), serde_json::Value::Null, serde_json::Value::Null, json!(ty), serde_json::Value::Null];
+        b.overloads = catalog_of([oid::BYTEA, oid::INET, oid::CIDR].into_iter().flat_map(|ty| [says("implicit", ty), says("casts from", ty)]).collect());
         bounds(&casts, &b, true);
         bounds(&[&calls[..], &unnamed].concat(), &b, false);
         b.equality_shadowed = true;
         b.overloads = catalog_of(vec![opaque, builtin(oid::BYTEA, oid::BYTEA), builtin(oid::INET, oid::INET)]);
         bounds(&[&casts[..], &calls].concat(), &b, true);
         bounds(&unnamed, &b, false);
+        // So does a cast of any other type whose keys a value of no named type bounds, whichever way it
+        // converts: one through a value's text, or as it is stored, runs no function a call's type turns on.
+        let types = [("small", oid::INT2, "int2"), ("n", oid::INT4, "int4"), ("flag", oid::BOOL, "bool"), ("ref", oid::UUID, "uuid"), ("day", oid::DATE, "date"), ("code", oid::TEXT, "text")];
+        let mut b = catalog();
+        b.functions.insert("make_interval".into());
+        b.unique_keys.insert("b".into(), types.iter().map(|(column, ..)| vec![column.to_string()]).collect());
+        b.column_types.insert("b".into(), types.iter().map(|(column, ty, _)| (column.to_string(), *ty)).collect());
+        for (column, ty, name) in types {
+            let (own, unnamed) = (format!("{column} = $1::{name}"), format!("{column} = make_interval(days => 1)"));
+            b.overloads = catalog_of(types.iter().filter(|(other, ..)| *other != column).map(|(_, ty, _)| says("casts from", *ty)).collect());
+            bounds(&[&own, &unnamed], &b, true);
+            b.overloads = catalog_of(vec![says("casts from", ty)]);
+            bounds(&[&own], &b, true);
+            bounds(&[&unnamed], &b, false);
+        }
+        bounds(&["code = lower('X')"], &b, true);
+        // A bit string is a `bit`, which no key of another type is compared with as it is.
+        bounds(&["code = B'01'", "code = x'1'", "n = B'01'"], &b, false);
+        // A cast a user's function also makes, from another type, is still to the built-in type, and
+        // of a parameter or a string runs none.
+        b.cast_targets = Some(HashSet::new());
+        bounds(&["code = $1::text"], &b, false);
+        b.overloads = catalog_of(vec![says("casts from", oid::TEXT), vec![json!("cast from"), json!("text"), json!([oid::UUID]), json!(oid::TEXT), serde_json::Value::Null]]);
+        bounds(&["code = $1::text", "code = 'x'::text"], &b, true);
+        bounds(&["code = $1::text::uuid::text", "code = abs(1)::text"], &b, false);
+        // A parameter another use types first is cast as a value of that type is.
+        b.param_types = vec![oid::TEXT, oid::UUID];
+        bounds(&["code = $1::text"], &b, true);
+        bounds(&["code = $2::text"], &b, false);
+        // An array of the type's is no value a function converts to it.
+        const TEXTS: u32 = 1009;
+        b.functions.insert("array_to_string".into());
+        b.param_types = vec![TEXTS];
+        b.overloads = catalog_of(vec![vec![json!("cast from"), json!("text"), json!([oid::UUID]), json!(oid::TEXT), serde_json::Value::Null]]);
+        bounds(&["code = array_to_string($1::text[], '-')"], &b, true);
     }
 
     #[test]
