@@ -1,0 +1,29 @@
+beside_aggregate.sql: one (n: int32) -> { id: varchar?, n: bigint }
+beside_window.sql: many () -> { parent: varchar?, total: decimal }
+both_ways.sql: many () -> { id: varchar? }
+by_key.sql: at_most_one (id: varchar) -> { id: varchar, n: int }
+coalesced.sql: many () -> { parent: varchar, id: varchar? }
+derived.sql: many () -> { id: varchar, parent: varchar? }
+derived_joined.sql: many () -> { n: int, id: varchar? }
+distinct_ids.sql: many () -> { id: varchar }
+grouped.sql: many () -> { id: varchar, n: bigint }
+grouped_by_call.sql: many () -> { id: varchar?, n: bigint }
+joined.sql: many () -> { id: varchar, parent: varchar? }
+joined_tested.sql: many () -> { id: varchar, parent: varchar }
+json.sql: many () -> { o: json { id: string, parent: string?, n: int32 } }
+json_grouped.sql: many () -> { o: json { id: string, n: int64 } }
+json_ids.sql: one () -> { ids: json string[]?, parents: json string?[]? }
+json_items.sql: many () -> { n: int, children: json ({ id: string, parent: string? })[]? }
+json_joined.sql: many () -> { o: json { id: string, parent: string? } }
+json_latest.sql: one () -> { o: json { id: string? } }
+json_over_no_rows.sql: one (n: int32) -> { o: json { id: string?, n: int64 } }
+json_rolled_up.sql: many () -> { o: json { id: string?, n: int64? } }
+latest.sql: one () -> { id: varchar? }
+latest_grouped.sql: many () -> { n: int, id: varchar, parent: varchar? }
+plain.sql: many () -> { id: varchar, swapped: varchar, kept: varchar, nested: varchar, parent: varchar? }
+rolled_up.sql: many () -> { id: varchar?, n: bigint }
+rolled_up_by_call.sql: many () -> { id: varchar?, n: bigint }
+scalar.sql: many () -> { n: int, parent: varchar? }
+tested.sql: many () -> { parent: varchar }
+viewed.sql: many () -> { id: varchar?, parent: varchar? }
+with_query.sql: many () -> { id: varchar }

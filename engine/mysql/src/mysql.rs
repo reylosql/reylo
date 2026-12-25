@@ -1099,10 +1099,13 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
         }
         None => pending = true,
     }
-    // A window aggregate over a frame that holds the current row: the argument's flag there.
-    match window_flags(q, count, &definitions, host) {
-        Some(found) => not_null.extend(found),
-        None => pending = true,
+    // A window aggregate over a frame that holds the current row, or a `bin_to_uuid`: the argument's
+    // flag there.
+    for calls in [crate::mysql_nulls::Calls::Windows, crate::mysql_nulls::Calls::Followed] {
+        match following_flags(q, calls, count, &definitions, host) {
+            Some(found) => not_null.extend(found),
+            None => pending = true,
+        }
     }
     // The outer columns' flags without the subquery items' pessimism, by projection position.
     match outer_flags(q, host) {
@@ -2023,13 +2026,14 @@ fn branches(sql: &str, lexed: &Lexed) -> bool {
     false
 }
 
-/// The positions of the columns that are an aggregate called as a window function over a frame
-/// that always holds the current row ([`crate::mysql_nulls::windowed`]) and are never NULL: a JSON
-/// aggregate, and one that follows its argument where the copy of the statement that selects the
-/// argument in its place flags it NOT NULL or the WHERE proves it. The server flags every such
-/// call nullable but the bit functions. `count` is how many columns the query has.
-fn window_flags(q: &Query, count: Option<usize>, views: &crate::mysql_nulls::Views, host: &Host) -> Lazy<Vec<usize>> {
-    let Some((probe, follows, mut found)) = crate::mysql_nulls::window_probe(q) else { return Some(Vec::new()) };
+/// The positions of the columns that are one of `calls` as NULL as its argument, an aggregate called
+/// as a window function over a frame that always holds the current row
+/// ([`crate::mysql_nulls::windowed`]) or a `bin_to_uuid` ([`crate::mysql_nulls::followed`]), and are
+/// never NULL: a JSON aggregate, and one that follows its argument where the copy of the statement
+/// that selects the argument in its place flags it NOT NULL or the WHERE proves it. The server flags
+/// every such call nullable but the bit functions. `count` is how many columns the query has.
+fn following_flags(q: &Query, calls: crate::mysql_nulls::Calls, count: Option<usize>, views: &crate::mysql_nulls::Views, host: &Host) -> Lazy<Vec<usize>> {
+    let Some((probe, follows, mut found)) = crate::mysql_nulls::following_probe(q, calls) else { return Some(Vec::new()) };
     if !follows.is_empty() {
         if let Ok(d) = host.describe(&probe.to_string())? {
             if Some(d.columns.len()) == count {
@@ -3419,8 +3423,10 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
         let (ty, non_null) = resolve(s, outcomes, plan, flows, documents, views, true);
         Slot::new(ty, !non_null)
     };
-    // The server's flag, or what the statement's groups say of an aggregate.
-    let flagged = |c: &crate::api::MysqlColumn| c.flags & 1 != 0 || matches!(shape, Shape::Column { probe, index } if plan.never_null.contains(&(*probe, *index)));
+    // The server's flag, or what the statement's groups say of an aggregate, or the flag of the
+    // argument a call is as NULL as.
+    let argument = |leaf: (usize, usize)| plan.follows.iter().find(|(call, _)| *call == leaf).and_then(|(_, (probe, index))| outcomes.get(*probe)?.as_ref()?.columns.get(*index));
+    let flagged = |c: &crate::api::MysqlColumn| c.flags & 1 != 0 || matches!(shape, Shape::Column { probe, index } if plan.never_null.contains(&(*probe, *index)) || argument((*probe, *index)).is_some_and(|c| c.flags & 1 != 0));
     // A value inside the document, narrowed to the constants the statement writes there.
     let constant = |ty: Type, probe: usize, index: usize| match plan.constants.get(probe).and_then(|items| items.get(index)?.as_deref()) {
         Some(written) if inside => reylo_engine_core::literal::narrow_inside(&ty, written).unwrap_or(ty),
@@ -3926,6 +3932,25 @@ impl Keys {
     /// What a column of a table compares as.
     pub(crate) fn class_of(&self, table: &str, column: &str) -> Option<Class> {
         self.tables.get(table)?.column(column).map(|column| class_of(&column.column_type))
+    }
+
+    /// The collation the strings of a column of a table compare under: its own, or
+    /// [`crate::mysql_keys::BINARY`] where it holds binary strings. None for a column of another
+    /// type, an ENUM or a SET among them, whose index holds the numbers of its labels.
+    pub(crate) fn collation_of(&self, table: &str, column: &str) -> Option<String> {
+        let column = self.tables.get(table)?.column(column)?;
+        match crate::mysql_tables::data_type(&column.column_type).as_str() {
+            "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" => column.collation.clone(),
+            "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => Some(crate::mysql_keys::BINARY.into()),
+            _ => None,
+        }
+    }
+
+    /// The collation a unique key's column tells its strings apart by ([`Keys::collation_of`]). None
+    /// for one an index holds only a prefix of: two texts a collation finds equal may have prefixes it
+    /// does not, as `'ß'` and `'ss'` to one character. Equal binary strings have equal prefixes.
+    pub(crate) fn key_collation(&self, table: &str, column: &str) -> Option<String> {
+        self.collation_of(table, column).filter(|collation| collation == crate::mysql_keys::BINARY || !self.tables.get(table).is_some_and(|table| table.prefixed(column)))
     }
 
     /// The columns of a table or a view a `*` reads: all but its INVISIBLE ones.
@@ -4848,6 +4873,51 @@ mod tests {
         assert_eq!(card("select id from users where email = @n"), "many");
         assert_eq!(card("select id from users where email = @`n`"), "many");
         assert_eq!(card("select id from users where email = concat(@`n`, '')"), "many");
+    }
+
+    #[test]
+    fn a_string_key_is_pinned_by_a_column_compared_under_its_own_collation_or_byte_for_byte() {
+        let types = [("id", "int", None), ("raw", "varbinary(8)", None), ("uuid", "binary(16)", None), ("ci", "varchar(20)", Some("utf8mb4_0900_ai_ci")), ("fixed", "char(9)", Some("utf8mb4_0900_ai_ci")), ("bin", "varchar(20)", Some("utf8mb4_bin")), ("kind", "enum('a','b')", Some("utf8mb4_0900_ai_ci"))];
+        let of = |name: &str| types.iter().filter_map(|(column, _, collation)| Some((column, (*collation)?))).fold(table(name, &types.map(|(column, ty, _)| (column, ty))), |t, (column, collation)| t.column(column, json!({ "collation": collation })));
+        let keyed = types.iter().fold(of("k"), |t, (column, ..)| t.key(column, column));
+        let k = keys_over(&[keyed, of("v").key("PRIMARY", "id"), of("p").prefix("ci_10", "ci").prefix("raw_4", "raw")]);
+        let rows = |sql: &str| {
+            let Statement::Query(q) = parse(&SessionDialect::default(), sql).unwrap().pop().unwrap() else { panic!("not a query") };
+            cardinality(&q, &k).0.as_str()
+        };
+        for (key, column, count) in [
+            ("k.raw", "raw", "at_most_one"),
+            ("k.raw", "uuid", "at_most_one"),
+            ("k.uuid", "raw", "at_most_one"),
+            ("k.ci", "ci", "at_most_one"),
+            ("k.ci", "fixed", "at_most_one"),
+            ("k.fixed", "ci", "at_most_one"),
+            // Two columns, one a binary string, compare byte for byte.
+            ("k.ci", "raw", "at_most_one"),
+            ("k.raw", "ci", "at_most_one"),
+            // Under a collation that is not the key's, or as a number, two keys may be equal, and an
+            // ENUM's index holds numbers.
+            ("k.ci", "bin", "many"),
+            ("k.bin", "ci", "many"),
+            ("k.ci", "id", "many"),
+            ("k.kind", "kind", "many"),
+            // An index on a prefix tells no two texts apart that its collation finds equal, and tells
+            // equal bytes apart by none.
+            ("p.ci", "ci", "many"),
+            ("p.raw", "raw", "at_most_one"),
+        ] {
+            let of = key.split('.').next().unwrap();
+            for sql in [
+                format!("select v.id from v join {of} on {key} = v.{column} where v.id = ?"),
+                format!("select v.id from v left join {of} on v.{column} = {key} where v.id = ?"),
+                format!("select {key} from {of} where {key} = (select max(v.{column}) from v where v.id = ?)"),
+                format!("select v.id from v join (select {key} as x from {of}) d on d.x = v.{column} where v.id = ?"),
+            ] {
+                assert_eq!(rows(&sql), count, "{sql}");
+            }
+        }
+        // A constant still finds one row of an index on a prefix.
+        assert_eq!(rows("select ci from p where ci = ?"), "at_most_one");
     }
 
     #[test]

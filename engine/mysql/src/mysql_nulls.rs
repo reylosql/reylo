@@ -1151,6 +1151,18 @@ const WINDOW_FOLLOWING: &[&str] = &["sum", "avg", "min", "max"];
 /// are an array or an object, NULL inputs and all (a NULL key is an error).
 const WINDOW_NEVER_NULL: &[&str] = &["json_arrayagg", "json_objectagg"];
 
+/// The argument a call is as NULL as, where the server flags the call nullable whatever its argument
+/// is: `bin_to_uuid(id)` is NULL for a NULL `id` alone, since it raises an error for a value that is
+/// not 16 bytes, and it takes a NULL second argument as 0.
+pub(crate) fn followed(e: &Expr) -> Option<&Expr> {
+    let Expr::Function(f) = strip(e) else { return None };
+    let ast::FunctionArguments::List(list) = &f.args else { return None };
+    match list.args.as_slice() {
+        [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(id))] | [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(id)), _] if crate::mysql::builtin(f) == "bin_to_uuid" => Some(id),
+        _ => None,
+    }
+}
+
 /// What a window call says of its result column, where its frame always holds the current row.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Windowed<'a> {
@@ -1255,13 +1267,22 @@ fn holds_current_row(frame: &ast::WindowFrame) -> bool {
     start && end && ranged
 }
 
-/// The statement with each select-list item that is a window call [`windowed`] finds following
-/// its argument written as that argument, and the positions of those items and of the ones never
-/// NULL: prepared, the copy's flag for such an item is the argument's on the current row, under
-/// the same FROM, WHERE and GROUP BY. `None` for anything but a plain SELECT with such an item,
-/// where a wildcard makes the positions unreadable, and under a ROLLUP, whose summary rows the
-/// window reads too: the server's flags there are left as they are.
-pub(crate) fn window_probe(q: &Query) -> Option<(Query, Vec<usize>, Vec<usize>)> {
+/// Which calls [`following_probe`] writes as their arguments: window calls ([`windowed`]), or the
+/// ones [`followed`] reads. Each has a copy of its own, since the server may refuse the argument of a
+/// call a GROUP BY names, and with it the copy.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Calls {
+    Windows,
+    Followed,
+}
+
+/// The statement with each select-list item that is one of `calls` as NULL as its argument written
+/// as that argument, and the positions of those items and of the ones never NULL: prepared, the
+/// copy's flag for such an item is the argument's on the current row, under the same FROM, WHERE and
+/// GROUP BY. `None` for anything but a plain SELECT with such an item, where a wildcard makes the
+/// positions unreadable, and under a ROLLUP, whose summary rows the window reads too, and which
+/// nulls a call it groups by and not its argument: the server's flags there are left as they are.
+pub(crate) fn following_probe(q: &Query, calls: Calls) -> Option<(Query, Vec<usize>, Vec<usize>)> {
     let SetExpr::Select(select) = q.body.as_ref() else { return None };
     if select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) || rolls_up(&select.group_by) {
         return None;
@@ -1270,7 +1291,11 @@ pub(crate) fn window_probe(q: &Query) -> Option<(Query, Vec<usize>, Vec<usize>)>
     let mut projection = select.projection.clone();
     for (i, item) in select.projection.iter().enumerate() {
         let (SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) = item else { continue };
-        match windowed(e, &select.named_window) {
+        let found = match calls {
+            Calls::Windows => windowed(e, &select.named_window),
+            Calls::Followed => followed(e).map(Windowed::Follows),
+        };
+        match found {
             Some(Windowed::Follows(arg)) => {
                 follows.push(i);
                 match &mut projection[i] {

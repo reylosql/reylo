@@ -5227,7 +5227,7 @@
       }
     },
     "my_uuid.sql": {
-      "7077d8336dac1658": {
+      "803923b4ed16b7da": {
         "descriptor": {
           "params": [
             {
@@ -5243,6 +5243,13 @@
             "cardinality": "at_most_one",
             "columns": [
               {
+                "name": "id",
+                "type": {
+                  "kind": "string",
+                  "label": "varchar"
+                }
+              },
+              {
                 "name": "user_name",
                 "type": {
                   "kind": "string",
@@ -5257,7 +5264,7 @@
         },
         "rust": {
           "params": "Query { id: &'a str }",
-          "returns": "Option<{ user_name: String }>"
+          "returns": "Option<{ id: String, user_name: String }>"
         }
       }
     },

@@ -1,0 +1,12 @@
+code_code.sql: at_most_one (id: int) -> { id: int, k: int }
+code_tag.sql: at_most_one (id: int) -> { id: int, k: int }
+code_wide.sql: many (id: int) -> { id: int, k: int }
+fixed_fixed.sql: at_most_one (id: int) -> { id: int, k: int }
+fixed_raw.sql: at_most_one (id: int) -> { id: int, k: int }
+guid.sql: at_most_one (id: int) -> { id: int, k: int }
+left.sql: at_most_one (id: int) -> { id: int, k: int? }
+raw_fixed.sql: at_most_one (id: int) -> { id: int, k: int }
+raw_raw.sql: at_most_one (id: int) -> { id: int, k: int }
+tag_code.sql: at_most_one (id: int) -> { id: int, k: int }
+wide_thin.sql: at_most_one (id: int) -> { id: int, k: int }
+wide_wide.sql: at_most_one (id: int) -> { id: int, k: int }
