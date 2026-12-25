@@ -6,9 +6,9 @@
 //!   in full ([`reylo_engine_core::literal::Literal`]): a string with no backslash in it, which
 //!   `standard_conforming_strings = off` would read otherwise, a number, `true` and `false`.
 //! - A table's column is each value its CHECKs list ([`crate::implied::listed`]), or each label of the enum
-//!   it is of, which a cast to `text` writes as it is; and a column of a
-//!   view, a WITH query or a derived table what that query gives it. The WHERE of the query that reads
-//!   it leaves out those it is FALSE of ([`reylo_engine_core::implied::passing`]).
+//!   it is of, which a cast to `text` writes as it is; and a column of a view, a WITH query or a derived
+//!   table is what that query gives it. The WHERE of the query that reads it leaves out those it is FALSE
+//!   of ([`reylo_engine_core::implied::passing`]).
 //! - A `case`, a `coalesce`, `greatest`, `least`, `nullif`, `min`, `max` and a scalar subquery is one of
 //!   the values it picks from, a `union`'s column either arm's, an `intersect`'s or an `except`'s the
 //!   left's, a `values` list's each row's, and a cast to a built-in type without a modifier what it
@@ -49,10 +49,8 @@ pub(crate) struct Reads<'c> {
 /// Each result column's values, in order, and whether a WHERE left one out, where every column's place is
 /// known; `None` where the statement returns no rows of its own targets.
 pub(crate) fn columns(sql: &str, reads: Reads) -> Option<(Vec<Values>, bool)> {
-    crate::stack::run(|| {
-        let relations = Relations { reads, views: RefCell::default(), tables: RefCell::default(), narrowed: Cell::new(false) };
-        relations.columns(sql).map(|columns| (columns, relations.narrowed.get()))
-    })
+    let relations = Relations { reads, views: RefCell::default(), tables: RefCell::default(), narrowed: Cell::new(false) };
+    relations.columns(sql).map(|columns| (columns, relations.narrowed.get()))
 }
 
 /// The columns of the relations a statement reads, each relation's read once.

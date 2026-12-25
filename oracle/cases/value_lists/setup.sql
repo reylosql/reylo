@@ -19,3 +19,7 @@ create rule redirect as on insert to ruled do instead insert into ruled_log valu
 -- A generated column is computed by each read.
 create table sized (id int primary key, n int not null check (n in (1, 2)), twice int generated always as (n * 2) stored check (twice in (2, 4)));
 insert into sized (id, n) values (1, 1), (2, 2);
+-- An enum's labels, which a cast to text writes.
+create type level as enum ('low', 'high');
+create table tasks (id int primary key, level level not null, status text not null check (status in ('open', 'done')));
+insert into tasks values (1, 'low', 'open'), (2, 'high', 'done');

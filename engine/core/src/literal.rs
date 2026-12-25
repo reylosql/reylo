@@ -6,10 +6,12 @@
 //! module says what they are as values of the type the server describes the column as, or that
 //! one of them is no value it holds unchanged, which leaves the type as it was.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::types::{DecimalType, EnumType, IntegerType, Kind, SizeUnit, StringType, Type};
 
 /// A constant as the statement writes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Literal {
     /// A string, as its quotes and escapes give it.
     Text(String),
@@ -21,13 +23,10 @@ pub enum Literal {
 /// The values an expression holds that is one of several, each with its own: every value of any, once,
 /// or `None` where one's are not all known.
 pub fn any_of(each: impl IntoIterator<Item = Option<Vec<Literal>>>) -> Option<Vec<Literal>> {
-    let mut out: Vec<Literal> = Vec::new();
+    // A statement a program writes may list thousands.
+    let (mut out, mut known) = (Vec::new(), HashSet::new());
     for values in each {
-        for value in values? {
-            if !out.contains(&value) {
-                out.push(value);
-            }
-        }
+        out.extend(values?.into_iter().filter(|value| known.insert(value.clone())));
     }
     Some(out)
 }
@@ -118,7 +117,7 @@ pub fn narrow(ty: &Type, literals: &[Literal]) -> Option<Type> {
         Kind::Enum(e) | Kind::Literal(e) => (&*e.ty, Some(&e.values)),
         _ => (ty, None),
     };
-    let mut values: Vec<String> = Vec::new();
+    let (mut values, mut seen) = (Vec::new(), HashSet::new());
     for l in literals {
         let value = match (&base.kind, l) {
             (Kind::String(t), Literal::Text(s)) if fits_text(s, t) => s.clone(),
@@ -145,14 +144,17 @@ pub fn narrow(ty: &Type, literals: &[Literal]) -> Option<Type> {
         if !base.holds(&value) || known.is_some_and(|known| !known.iter().any(|k| k.value == value)) {
             return None;
         }
-        push(&mut values, value);
+        if seen.insert(value.clone()) {
+            values.push(value);
+        }
     }
     if matches!(base.kind, Kind::Boolean(_)) && values.len() > 1 {
         return None;
     }
     let label = if known.is_some() { ty.label.clone() } else { None };
     // A value the enum already lists keeps its name.
-    let values = values.into_iter().map(|v| known.and_then(|known| known.iter().find(|k| k.value == v)).cloned().unwrap_or_else(|| v.into())).collect();
+    let named: HashMap<&str, _> = known.into_iter().flatten().map(|k| (k.value.as_str(), k)).collect();
+    let values = values.into_iter().map(|v: String| named.get(v.as_str()).map_or_else(|| v.clone().into(), |k| (*k).clone())).collect();
     Some(Type { kind: EnumType { ty: Box::new(base.clone()), values }.into_kind(), label, comment: ty.comment.clone().filter(|_| known.is_some()), title: ty.title.clone().filter(|_| known.is_some()), ext: ty.ext.clone().filter(|_| known.is_some()) })
 }
 
@@ -215,12 +217,6 @@ fn encodes(encoding: &str, c: char) -> bool {
         "US-ASCII" => c.is_ascii(),
         "ISO-8859-1" => (c as u32) <= 0xFF,
         _ => c.is_ascii_alphanumeric() || " !\"#%&'()*+,-./:;<=>?_".contains(c),
-    }
-}
-
-fn push(values: &mut Vec<String>, value: String) {
-    if !values.contains(&value) {
-        values.push(value);
     }
 }
 
