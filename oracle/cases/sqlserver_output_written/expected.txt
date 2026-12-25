@@ -15,4 +15,5 @@ update_joined.sql: many () -> { name: nvarchar(≤20 units, UTF-16, ill-formed),
 update_kept.sql: many () -> { note: nvarchar(≤20 units, UTF-16, ill-formed), name: nvarchar(≤20 units, UTF-16, ill-formed), was: nvarchar(≤20 units, UTF-16, ill-formed)? }
 update_literal.sql: at_most_one (id: int) -> { note: nvarchar(≤20 units, UTF-16, ill-formed), was: nvarchar(≤20 units, UTF-16, ill-formed)? }
 update_param.sql: many (note: nvarchar(≤20 units, UTF-16, ill-formed)?) -> { note: nvarchar(≤20 units, UTF-16, ill-formed)?, was: nvarchar(≤20 units, UTF-16, ill-formed) }
+update_spaced_target.sql: at_most_one (id: int) -> { qty: int? }
 update_through_variable.sql: many () -> { note: nvarchar(≤20 units, UTF-16, ill-formed)? }

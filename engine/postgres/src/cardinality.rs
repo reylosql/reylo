@@ -772,6 +772,8 @@ struct Answers {
     exactly_one: HashMap<Asked, Result<(), String>>,
     at_most_one: HashMap<Asked, Result<(), String>>,
     keys: HashMap<Asked, Vec<Key>>,
+    /// The columns each USING or NATURAL join merges, by the join ([`From::merging`]).
+    merges: HashMap<Asked, Option<Vec<Placed>>>,
     /// The trees the proofs parse from text (a view's statement, an enclosing WITH query's), one
     /// per text ([`view_select`]), and the SELECTs of INSERTs read with the INSERT's WITH clause
     /// ([`inserted_rows`]), one per INSERT, each kept to the end of the run: so no statement a proof
@@ -834,12 +836,17 @@ fn answering<T>(prove: impl FnOnce() -> T) -> T {
 /// What `prove` answers for `s` under `catalog`, proved once in each [`answering`] run, and anew
 /// outside one. `table` is where the answers of `prove`'s kind are kept.
 fn answered<T: Clone>(table: fn(&mut Answers) -> &mut HashMap<Asked, T>, s: &SelectStmt, reading: Reading, dialect: Dialect, catalog: &Catalog, prove: impl FnOnce() -> T) -> T {
+    answered_at(table, std::ptr::from_ref(s) as usize, reading, dialect, catalog, prove)
+}
+
+/// [`answered`], of what stands at `place` in a statement's tree.
+fn answered_at<T: Clone>(table: fn(&mut Answers) -> &mut HashMap<Asked, T>, place: usize, reading: Reading, dialect: Dialect, catalog: &Catalog, prove: impl FnOnce() -> T) -> T {
     let running = ANSWERS.with(|answers| answers.borrow().is_some());
     if !running {
         return prove();
     }
     let asked = Asked {
-        statement: s as *const SelectStmt as usize,
+        statement: place,
         reading,
         dialect,
         enclosing_ctes: catalog.enclosing_ctes.clone(),
@@ -1423,8 +1430,18 @@ struct Merged {
     of: Option<usize>,
 }
 
+/// A column a join merges: the item of each side whose column it compares, where the proof knows both,
+/// and [`Merged::of`].
+#[derive(Clone)]
+struct Placed {
+    column: String,
+    sides: Option<(usize, usize)>,
+    of: Option<usize>,
+}
+
 /// A USING join, by the columns it names, or a NATURAL one, before its columns are placed.
 struct Merging<'a> {
+    join: &'a protobuf::JoinExpr,
     named: Option<Vec<&'a str>>,
     left: std::ops::Range<usize>,
     right: std::ops::Range<usize>,
@@ -1516,31 +1533,44 @@ impl<'a> From<'a> {
         }
     }
 
-    /// Read a USING or a NATURAL join as the equalities it stands for, one for each column it merges:
-    /// those a USING names, and for a NATURAL one every column both sides show.
+    /// Read a USING or a NATURAL join as the equalities it stands for, one for each column it merges.
     fn merge(&mut self, join: Merging<'a>, catalog: &Catalog) {
-        let named = join.named.map(|named| named.into_iter().map(String::from).collect());
-        let Some(columns) = named.or_else(|| {
-            let shown = |side: &std::ops::Range<usize>| Some(side.clone().map(|i| self.level(catalog).columns_of(&self.items[i].alias)).collect::<Option<Vec<_>>>()?.concat());
-            let (left, right) = (shown(&join.left)?, shown(&join.right)?);
-            Some(left.into_iter().filter(|column| right.contains(column)).map(String::from).collect::<Vec<_>>())
-        }) else {
+        let place = std::ptr::from_ref(join.join) as usize;
+        let placed = answered_at(|answers| &mut answers.merges, place, Reading::Whole, Dialect::Postgres, catalog, || self.merging(&join, catalog));
+        let Some(placed) = placed else {
             self.natural = true;
             return;
         };
-        for column in columns {
-            let sides = self.holder(&column, &join.left, catalog).zip(self.holder(&column, &join.right, catalog));
-            let of = sides.filter(|(l, r)| {
-                let ty = self.item_type(*l, &column, catalog);
-                let deterministic = |i: usize| catalog.deterministic_only || self.item_column_is_deterministic(i, &column, catalog);
-                ty.is_some() && ty == self.item_type(*r, &column, catalog) && deterministic(*l) && deterministic(*r)
-            });
+        for Placed { column, sides, of } in placed {
             if let Some((l, r)) = sides {
                 let node = Cow::Owned(equal_columns([&self.items[l].alias, &self.items[r].alias], &column));
                 self.conjuncts.push(Conjunct { node, may_pin: Some(join.may_pin.clone()), inner: join.inner });
             }
-            self.merges.push(Merged { column, items: join.left.start..join.right.end, of: of.map(|(l, r)| if join.mirrored { r } else { l }) });
+            self.merges.push(Merged { column, items: join.left.start..join.right.end, of });
         }
+    }
+
+    /// The columns a join merges: those a USING names, and for a NATURAL one every column both sides show,
+    /// where the proof can name them all. What a side's column holds is read through the queries that side
+    /// reads, so a join is read once in each scope while a proof runs.
+    fn merging(&self, join: &Merging, catalog: &Catalog) -> Option<Vec<Placed>> {
+        let shown = |side: &std::ops::Range<usize>| Some(side.clone().map(|i| self.level(catalog).columns_of(&self.items[i].alias)).collect::<Option<Vec<_>>>()?.concat());
+        let columns = match &join.named {
+            Some(named) => named.clone(),
+            None => {
+                let (left, right) = (shown(&join.left)?, shown(&join.right)?);
+                left.into_iter().filter(|column| right.contains(column)).collect()
+            }
+        };
+        Some(columns.into_iter().map(|column| {
+            let sides = self.holder(column, &join.left, catalog).zip(self.holder(column, &join.right, catalog));
+            let of = sides.filter(|(l, r)| {
+                let Some(ty) = self.item_type(*l, column, catalog) else { return false };
+                let deterministic = |i: usize| catalog.deterministic_only || UNCOLLATED_TYPES.contains(&ty) || self.item_column_is_deterministic(i, column, catalog);
+                self.item_type(*r, column, catalog) == Some(ty) && deterministic(*l) && deterministic(*r)
+            });
+            Placed { column: column.to_string(), sides, of: of.map(|(l, r)| if join.mirrored { r } else { l }) }
+        }).collect())
     }
 
     /// The item of one side of a join whose column a USING or a NATURAL join of the name compares: the
@@ -1636,7 +1666,7 @@ impl<'a> From<'a> {
                 }
                 if merges {
                     let named = (!j.is_natural).then(|| j.using_clause.iter().filter_map(field_name).collect());
-                    merging.push(Merging { named, left, right, may_pin, inner, mirrored });
+                    merging.push(Merging { join: j, named, left, right, may_pin, inner, mirrored });
                 }
             }
             other => {
@@ -2046,7 +2076,9 @@ impl<'a> From<'a> {
         let (alias, relation) = (&self.items[i].alias, catalog_name(rv));
         let tests: Vec<&protobuf::Node> = self.conjuncts.iter().filter(|k| passed(k) && !self.mentions_another(&k.node, i)).map(|k| &*k.node).collect();
         let have: Vec<Value> = tests.iter().map(|test| normalized(test, alias)).collect();
-        let equal: Vec<String> = tests.iter().filter(|_| !catalog.null_equals).flat_map(|test| equated_sides(test)).filter_map(|(side, _)| self.own(side, alias)).collect();
+        // A user's `=` may be TRUE of a NULL, so only the built-in one holds its column to a value.
+        let holds = |(side, value): (&protobuf::Node, &protobuf::Node)| self.own(side, alias).filter(|column| equality_bounds(catalog, &relation, column, value, &|n| self.node_type(n, catalog)));
+        let equal: Vec<String> = tests.iter().filter(|_| !catalog.null_equals).flat_map(|test| equated_sides(test)).filter_map(holds).collect();
         // A nondeterministic collation takes literals that differ for one: no literal compares there.
         let loose = |column: &str| catalog.nondeterministic.get(&relation).is_some_and(|n| n.contains(column));
         let ty = |column: &str| catalog.column_types.get(&relation)?.get(column).map(|ty| if loose(column) { oid::UNKNOWN } else { *ty });
@@ -5918,6 +5950,25 @@ mod tests {
         let mut trust = Trust::default();
         trust.overloads = Some(Shared(std::sync::Arc::new(Overloads::read(&rows, &mut trust.shadowed))));
         trust
+    }
+
+    #[test]
+    fn a_join_that_merges_columns_is_read_once_at_each_level() {
+        // Where a collation may take two strings for one, what each side's column holds is read through the
+        // query that side reads, whose own join merges.
+        let mut c = stock();
+        c.column_types.insert("pairs".into(), [("a".to_string(), oid::TEXT), ("b".to_string(), oid::TEXT)].into_iter().collect());
+        c.columns.insert("pairs", vec!["a".into(), "b".into()]);
+        c.unique_keys.insert("pairs".into(), vec![vec!["a".into(), "b".into()]]);
+        c.deterministic_only = false;
+        let proofs = |depth: usize| {
+            let sql = (0..depth).fold("SELECT a, b FROM pairs WHERE a = 'x' AND b = 'y'".to_string(), |sql, _| format!("SELECT a::text AS a, b::text AS b FROM ({sql}) s JOIN pairs USING (a, b)"));
+            PROOFS.set(0);
+            assert!(at_most_one(&sql, Dialect::Postgres, &Trust::default(), &c).is_ok(), "{sql}");
+            PROOFS.get()
+        };
+        let (shallow, deep) = (proofs(6), proofs(12));
+        assert!(deep <= 2 * shallow + 4, "{deep} proofs at 12 levels, {shallow} at 6");
     }
 
     #[test]

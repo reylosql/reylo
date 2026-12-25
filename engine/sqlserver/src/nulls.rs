@@ -187,9 +187,12 @@ pub(crate) fn written(statement: Option<&Statement>, keys: Option<&Keys>, count:
     // `@v = note = 'x'` writes a column too, and an XML column may be a column set, which writes every
     // sparse column.
     let mut writes: Vec<(&str, bool)> = Vec::new();
-    let mut named = true;
+    // Whether the write names each by a name read here, and each is then found in the catalog: SQL Server
+    // takes `[qty ]` for `qty`.
+    let (mut named, mut placed) = (true, true);
     crate::params::writes(statement, |target, value| match target.and_then(|t| t.as_ident()).map(|t| t.value.as_str()) {
         Some(name) if !name.starts_with('@') && column(name).is_none_or(|c| c.ty != "xml") => {
+            placed &= column(name).is_some();
             writes.push((name, never_null_by(value, false, levels, &mut |e| column_of(e, tables, keys).is_some_and(|(_, name)| holds(name)))));
         }
         _ => named = false,
@@ -198,7 +201,7 @@ pub(crate) fn written(statement: Option<&Statement>, keys: Option<&Keys>, count:
         let mut values = writes.iter().filter(|(written, _)| same_name(written, name, keys)).peekable();
         match values.peek() {
             Some(_) => values.all(|(_, never)| *never),
-            None => matches!(statement, Statement::Update(_)) && holds(name),
+            None => matches!(statement, Statement::Update(_)) && placed && holds(name),
         }
     };
     let mut row = |e: &Expr| match strip(e) {
