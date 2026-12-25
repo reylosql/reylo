@@ -587,7 +587,7 @@ test("Postgres: a key a statement leaves out where its value is null is typed as
       assert.deepEqual(await docs("apart.sql"), [{ cost: "1234567890123456.123456789012", note: "a" }, {}, { kept: "0.100000000000" }]);
       assert.deepEqual(await docs("mixed.sql"), [{ n: "1234567890123456.123456789012" }, {}, { n: "1.25", cost: "0.100000000000" }]);
       assert.deepEqual(await docs("branches.sql"), [{ amount: "1234567890123456.123456789012", fee: "1234567890123456.123456789012" }, { amount: "0.100000000000", fee: "0" }]);
-      await assert.rejects(async () => on(db).run(read["untyped.sql"]!, { id: 1 }), /Column "doc" holds, inside its JSON at \/amount, the number 1234567890123456\.123456789012, which a JavaScript number cannot hold exactly/);
+      await assert.rejects(async () => on(db).run(read["untyped.sql"]!, { id: 1 }), /Column "doc" holds, inside its JSON at \/amount, the number 1234567890123456\.123456789012, whose digits a JavaScript number wouldn't keep/);
       assert.deepEqual({ ...((await on(db).run(read["untyped.sql"]!, { id: 3 })) as object) }, { doc: { amount: 2 } });
       assert.deepEqual(await docs("tagged.sql"), [{ kind: "noted", note: "a" }, { kind: "noted" }, { kind: "plain", note: "0.100000000000" }]);
     }

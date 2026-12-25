@@ -255,15 +255,15 @@ const mayBe = (m: Member, kind: string) => isAny(m) || (literalsOf(m) === undefi
  * infinities. Where a decimal may stand, every number is read as its digits, as Postgres makes a
  * decimal of the two where one `case` gives either. Two values a decimal's reading would change are
  * no decimal: a number in JSON of any type, and under a codec, which reads that text too, the same
- * text where another alternative holds it, since a check of another key can tell the two apart. The
- * decimal there is the number JSON gives, refused where that isn't its digits (`"unrounded"`).
+ * text where another alternative holds it as its own and not a float's, since a check of another key
+ * can tell the two apart. The decimal there is the number JSON gives, refused where that isn't its digits (`"unrounded"`).
  * Integers read apart are read as the widest, which refuses all that each refuses.
  */
 function leafNumbers(values: readonly Member[][], of: Place): JsonNumbers | undefined {
   const leaves = values.map((members) => members.map((m) => leafOf(m, of)));
   const read = leaves.flat();
   if (!read.includes(of.decimal) || of.decimal === undefined) return (["unbounded", "unsigned", "integer"] as const).find((at) => read.includes(at));
-  const another = of.decimal !== "decimal" && values.some((members, i) => !leaves[i]!.includes(of.decimal) && members.some(admitsNonFiniteText));
+  const another = of.decimal !== "decimal" && values.some((members, i) => !leaves[i]!.includes(of.decimal) && holdsNonFiniteText(members));
   return another || values.some((members) => members.some(isAny)) ? "unrounded" : of.decimal;
 }
 
@@ -281,8 +281,11 @@ function leafOf(m: Member, { dialect, decimal, root }: Place): JsonNumbers | und
   return !kinds.length && listed?.some((v) => typeof v === "number" && !safe(v) && Math.abs(v) <= 2 ** 64) ? "unsigned" : undefined;
 }
 
-/** Whether a member admits the text Postgres writes for a decimal's NaN or infinities, which a decimal codec takes. */
-const admitsNonFiniteText = (m: Member) => literalsOf(m)?.some(isNonFiniteText) ?? (kindsOf(m).includes("string") && !WORDLESS_FORMATS.includes(m.format));
+/** Whether text one alternative holds may be what Postgres writes for a decimal's NaN or infinities, which a decimal codec takes; a float's own, beside its number, is read as that number is. */
+function holdsNonFiniteText(members: readonly Member[]): boolean {
+  const float = members.some((m) => kindsOf(m).includes("number"));
+  return members.some((m) => (literalsOf(m)?.some(isNonFiniteText) ? !float || !literalsOf(m)!.every(isNonFiniteText) : literalsOf(m) === undefined && kindsOf(m).includes("string") && !WORDLESS_FORMATS.includes(m.format)));
+}
 
 /** Whether a value is the text Postgres writes inside a document for a decimal's NaN or infinities. */
 const isNonFiniteText = (v: unknown) => typeof v === "string" && NON_FINITE_TEXT.includes(v);
@@ -302,7 +305,7 @@ const same = (a: JsonNumbers | undefined, b: JsonNumbers | undefined) => JSON.st
  * the dimensions its type has. Where the project lets such an array nest, its items are read at any
  * depth (`deep`); else on Postgres an array whose items hold no array is held to one (`flat`), but
  * for one that is always empty, which no Postgres array's type is, and but for a value that is
- * another of the arrays (`nested`).
+ * another of the arrays (`nested`), as any is where one of them may be any JSON.
  *
  * A list's items are read once for each position a tuple beside it names, so a plan grows as many
  * times at each level of a list of such lists. Past `REPEATS` of them what stands at any position is
@@ -313,7 +316,7 @@ function arrayNumbers(arrays: readonly Member[], of: Place): JsonNumbers | undef
   const prefixOf = (m: Member) => (Array.isArray(m.prefixItems) ? (m.prefixItems as unknown[]) : []);
   const places = (m: Member) => [...prefixOf(m), m.items ?? true];
   const holding = arrays.filter((m) => places(m).some(admitsArray));
-  const deep = arrays.some(schemaNests), flat = !deep && of.dialect === "postgres" && arrays.some((m) => m.prefixItems === undefined && isTyped(m.items) && !holding.includes(m));
+  const deep = arrays.some(schemaNests), flat = !deep && of.dialect === "postgres" && !holding.some(isAny) && arrays.some((m) => m.prefixItems === undefined && isTyped(m.items) && !holding.includes(m));
   const width = Math.max(0, ...arrays.map((m) => prefixOf(m).length));
   const repeats = arrays.some((m) => isTyped(m.items) && prefixOf(m).length < width), inside = { ...of, repeated: of.repeated + Number(repeats) };
   let elements: (JsonNumbers | undefined)[] = [], items: JsonNumbers | undefined;

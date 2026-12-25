@@ -417,7 +417,7 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
   assert.deepEqual(jsonNumbers(stored), { keys: [["amount", "unrounded"], ["fee", "decimal"]] });
   assert.equal(holdsDecimal(jsonNumbers(stored)!), true);
   for (const kept of ["12.50", "1e3", "-0", "9007199254740992", "0.1", '"NaN"', '{"n":1.50}']) assert.deepEqual(numbersInJson(exactJson(`{"amount" : ${kept}}`), jsonNumbers(stored)!, "doc"), { amount: JSON.parse(kept) }, kept);
-  for (const lost of ["1234567890123456.1234", "9007199254740993", "0.1000000000000000055"]) assert.throws(() => numbersInJson(exactJson(`{"amount" : ${lost}}`), jsonNumbers(stored)!, "doc"), new RegExp(`Column "doc" holds, inside its JSON at /amount, the number ${lost.replace(".", "\\.")}, which a JavaScript number cannot hold exactly`), lost);
+  for (const lost of ["1234567890123456.1234", "9007199254740993", "0.1000000000000000055"]) assert.throws(() => numbersInJson(exactJson(`{"amount" : ${lost}}`), jsonNumbers(stored)!, "doc"), new RegExp(`Column "doc" holds, inside its JSON at /amount, the number ${lost.replace(".", "\\.")}, whose digits a JavaScript number wouldn't keep`), lost);
   assert.throws(() => numbersInJson({ amount: 1.5 }, jsonNumbers(stored)!, "doc"), /the decimal 1\.5, whose digits were read as a JavaScript number/);
   // An object that never holds the decimal's key leaves it read (`price` beside `count`).
   const apart = checked({ type: "array", items: { anyOf: [object({ price: decimal, id: int8 }), object({ count: int4 }), { type: "string" }] } });

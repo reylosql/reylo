@@ -272,16 +272,6 @@ impl<'v> Member<'v> {
         self.is_any() || (self.scalars().is_none() && self.kinds().iter().any(|k| k == kind))
     }
 
-    /// Whether it admits the text Postgres writes for a decimal's NaN or infinities, which a decimal
-    /// codec takes (src/render.ts, `admitsNonFiniteText`).
-    fn admits_non_finite_text(self) -> bool {
-        match (self.scalars(), self) {
-            (Some(values), _) => values.into_iter().any(is_non_finite_text),
-            (None, Member::Schema(m)) => kinds_of(m).iter().any(|k| k == "string") && !m.get("format").and_then(Value::as_str).is_some_and(|f| WORDLESS_FORMATS.contains(&f)),
-            (None, Member::Listed(_)) => false,
-        }
-    }
-
     /// An array's tuple positions.
     fn prefix(self) -> &'v [Value] {
         match self {
@@ -410,8 +400,8 @@ pub(crate) fn parts_of(at: &Value) -> Vec<&Value> {
 /// infinities (src/render.ts, `leafNumbers`). Where a decimal may stand, every number is read as its
 /// digits, as Postgres makes a decimal of the two where one `case` gives either. Two values a
 /// decimal's reading would change are no decimal: a number in JSON of any type, and under a codec,
-/// which reads that text too, the same text where another alternative holds it, since a check of
-/// another key can tell the two apart. The decimal there is the number JSON gives, refused where that
+/// which reads that text too, the same text where another alternative holds it as its own and not a
+/// float's, since a check of another key can tell the two apart. The decimal there is the number JSON gives, refused where that
 /// isn't its digits (`"unrounded"`). Integers read apart are read as the widest, which refuses all
 /// that each refuses.
 fn leaf_numbers(values: &[Vec<Member<'_>>], of: Place<'_>) -> Option<Value> {
@@ -420,8 +410,20 @@ fn leaf_numbers(values: &[Vec<Member<'_>>], of: Place<'_>) -> Option<Value> {
     let Some(decimal) = of.decimal.filter(|decimal| leaves.iter().any(|leaves| read(leaves, decimal))) else {
         return ["unbounded", "unsigned", "integer"].into_iter().find(|at| leaves.iter().any(|leaves| read(leaves, at))).map(Value::from);
     };
-    let another = decimal != "decimal" && values.iter().zip(&leaves).any(|(members, leaves)| !read(leaves, decimal) && members.iter().any(|m| m.admits_non_finite_text()));
+    let another = decimal != "decimal" && values.iter().zip(&leaves).any(|(members, leaves)| !read(leaves, decimal) && holds_non_finite_text(members));
     Some(if another || values.iter().flatten().any(|m| m.is_any()) { "unrounded" } else { decimal }.into())
+}
+
+/// Whether text one alternative holds may be what Postgres writes for a decimal's NaN or infinities,
+/// which a decimal codec takes; a float's own, beside its number, is read as that number is
+/// (src/render.ts, `holdsNonFiniteText`).
+fn holds_non_finite_text(members: &[Member<'_>]) -> bool {
+    let float = members.iter().any(|m| m.kinds().iter().any(|k| k == "number"));
+    members.iter().any(|m| match (m.scalars(), m) {
+        (Some(values), _) => values.iter().any(|v| is_non_finite_text(v)) && !(float && values.iter().all(|v| is_non_finite_text(v))),
+        (None, Member::Schema(m)) => kinds_of(m).iter().any(|k| k == "string") && !m.get("format").and_then(Value::as_str).is_some_and(|f| WORDLESS_FORMATS.contains(&f)),
+        (None, Member::Listed(_)) => false,
+    })
 }
 
 /// What a number a member describes reads as by itself (src/render.ts, `leafOf`).
@@ -456,7 +458,8 @@ const REPEATS: usize = 3;
 /// array may, since Postgres holds no array to the dimensions its type has. Where the project lets
 /// such an array nest, its items are read at any depth (`deep`); else on Postgres an array whose
 /// items hold no array is held to one (`flat`), but for one that is always empty, which no Postgres
-/// array's type is, and but for a value that is another of the arrays (`nested`).
+/// array's type is, and but for a value that is another of the arrays (`nested`), as any is where one
+/// of them may be any JSON.
 ///
 /// A list's items are read once for each position a tuple beside it names, so a plan grows as many
 /// times at each level of a list of such lists. Past `REPEATS` of them what stands at any position is
@@ -466,7 +469,7 @@ fn array_numbers(arrays: &[Member<'_>], of: Place<'_>) -> Option<Value> {
     let holding: Vec<Member<'_>> = arrays.iter().copied().filter(|m| m.holds_array()).collect();
     let deep = arrays.iter().any(|m| matches!(m, Member::Schema(m) if schema_nests(m)));
     let list = |m: &Member<'_>| matches!(m, Member::Schema(m) if !m.contains_key("prefixItems")) && is_typed(m.items()) && !m.holds_array();
-    let flat = !deep && of.dialect == Dialect::Postgres && arrays.iter().any(list);
+    let flat = !deep && of.dialect == Dialect::Postgres && !holding.iter().any(|m| m.is_any()) && arrays.iter().any(list);
     let width = arrays.iter().map(|m| m.prefix().len()).max().unwrap_or(0);
     let repeats = arrays.iter().any(|m| is_typed(m.items()) && m.prefix().len() < width);
     let inside = Place { repeated: of.repeated + usize::from(repeats), ..of };
