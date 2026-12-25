@@ -1,9 +1,10 @@
-//! The columns a table's CHECKs hold to a value in the rows a statement reads, on Postgres
-//! ([`reylo_engine_core::implied`] has the rule every database shares).
+//! The columns a table's CHECKs hold to a value in the rows a statement reads, on Postgres, and the
+//! partial indexes that hold every row it reads ([`reylo_engine_core::implied`] has the rules every
+//! database shares).
 //!
 //! Every row a scan of a table reads passed the CHECKs [`crate::cardinality::COLUMNS_QUERY`] lists.
-//! One reader takes a CHECK, as the server prints it, and the top-level tests of the WHERE and of
-//! each inner join's ON to the same [`Condition`]: `=`, `<>`, IN and NOT IN over a column and
+//! One reader takes a CHECK or an index's predicate, as the server prints it, and the top-level tests
+//! of the WHERE and of a join's ON to the same [`Condition`]: `=`, `<>`, IN and NOT IN over a column and
 //! literals, IS [NOT] NULL, a `boolean` column, IS TRUE and IS FALSE, and AND, OR and NOT.
 //! A literal reads only where every session reads it alike: a string beside a string or an enum, an
 //! integer, a boolean. A date turns on `DateStyle`, and `uuid` spells one value two ways.
@@ -12,7 +13,7 @@ use crate::infer::{builtin_name, Trust};
 use crate::levels::{Columns, Level};
 use crate::pgtypes::oid;
 use crate::resolution::{Kind, Operand};
-use reylo_engine_core::implied::{held, Condition};
+use reylo_engine_core::implied::{held, implied, Condition};
 use reylo_engine_core::literal::Literal;
 use syntax::postgres::protobuf::{self, node::Node as NodeEnum, Node};
 
@@ -162,6 +163,36 @@ fn compared(node: &Node) -> &Node {
     }
 }
 
+/// The name and the type of the table's column a side of a comparison reads, where `ty` gives each
+/// column's and `own` tells the names of the table's own from another item's.
+fn typed(node: &Node, ty: &dyn Fn(&str) -> Option<u32>, own: &dyn Fn(&[&str]) -> bool) -> Option<(String, u32)> {
+    let read = compared(node);
+    let Some(NodeEnum::ColumnRef(c)) = read.node.as_ref() else { return None };
+    let fields: Vec<&str> = c.fields.iter().map(|f| match f.node.as_ref() {
+        Some(NodeEnum::String(s)) => Some(s.sval.as_str()),
+        _ => None,
+    }).collect::<Option<_>>()?;
+    let name = *fields.last()?;
+    let ty = ty(name).filter(|ty| std::ptr::eq(read, node) || matches!(*ty, oid::TEXT | oid::VARCHAR))?;
+    own(&fields).then(|| (name.to_string(), ty))
+}
+
+/// Whether a name is one the server prints a CHECK's or an index's own column by.
+fn bare(fields: &[&str]) -> bool {
+    fields.len() == 1
+}
+
+/// Whether `condition`, a conjunct of a partial index's predicate as the server prints it, is TRUE of
+/// each row of the index's table that passed every one of `tests`, which hold each column of `equal`
+/// to a value. `ty` gives the type of each of the table's columns, and `own` tells the names the tests
+/// read them by.
+pub(crate) fn admits(condition: &Node, tests: &[&Node], equal: &[String], trust: &Trust, ty: &dyn Fn(&str) -> Option<u32>, own: &dyn Fn(&[&str]) -> bool) -> bool {
+    let stored = Conditions { trust, column: &|node| typed(node, ty, &bare) };
+    let tested = Conditions { trust, column: &|node| typed(node, ty, own) };
+    let facts: Vec<Condition> = tests.iter().map(|test| tested.read(test)).chain(equal.iter().map(Condition::holds)).collect();
+    implied(&stored.read(condition), &facts)
+}
+
 /// A CHECK as the server prints it, as a condition of the table's row.
 fn check(text: &str, conditions: &Conditions) -> Option<Condition> {
     let parsed = crate::stack::view(&format!("SELECT 1 WHERE {text}")).ok()?;
@@ -187,24 +218,14 @@ pub(crate) fn columns(level: &Level, columns: &Columns, trust: &Trust, tests: &[
             [of, column] => *of == item && level.has_column(of, column),
             _ => false,
         };
-        let typed = |node: &Node, own: &dyn Fn(&[&str]) -> bool| {
-            let read = compared(node);
-            let Some(NodeEnum::ColumnRef(c)) = read.node.as_ref() else { return None };
-            let fields: Vec<&str> = c.fields.iter().map(|f| match f.node.as_ref() {
-                Some(NodeEnum::String(s)) => Some(s.sval.as_str()),
-                _ => None,
-            }).collect::<Option<_>>()?;
-            let name = *fields.last()?;
-            let ty = columns.type_of(relation, name).filter(|ty| std::ptr::eq(read, node) || matches!(*ty, oid::TEXT | oid::VARCHAR))?;
-            own(&fields).then(|| (name.to_string(), ty))
-        };
-        let tested = Conditions { trust, column: &|node| typed(node, &own) };
+        let ty = |column: &str| columns.type_of(relation, column);
+        let tested = Conditions { trust, column: &|node| typed(node, &ty, &own) };
         let mut facts: Vec<Condition> = tests.iter().map(|test| tested.read(test)).collect();
         for fields in strict {
             let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
             facts.extend(fields.last().filter(|_| own(&fields)).map(|column| Condition::holds(*column)));
         }
-        let stored = Conditions { trust, column: &|node| typed(node, &|fields| fields.len() == 1) };
+        let stored = Conditions { trust, column: &|node| typed(node, &ty, &bare) };
         let checks: Vec<Condition> = checks.iter().filter_map(|text| check(text, &stored)).collect();
         out.extend(held(&checks, &facts, outer).into_iter().map(|column| [item.to_string(), column]));
     }

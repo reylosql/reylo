@@ -395,6 +395,11 @@ impl Level {
         self.qualified(&[qualifier]).is_some_and(|item| item.shown.has(column))
     }
 
+    /// Every column the one item of this FROM that goes by `name` shows, where each is known.
+    pub(crate) fn columns_of(&self, name: &str) -> Option<Vec<&str>> {
+        self.qualified(&[name])?.shown.names.iter().map(Option::as_deref).collect()
+    }
+
     /// Whether an ON's references still denote the same rows or columns in a larger FROM.
     /// A bare whole-row name, unlike a column, can be shadowed by a sibling's column.
     pub(crate) fn local_reads(&self, expr: &Node) -> bool {

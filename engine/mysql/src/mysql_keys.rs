@@ -10,7 +10,8 @@
 //!    column of `r` and only columns of determined items (or no column), determines `r` in any
 //!    join: the `=` rejects a null-extended row.
 //! 2. The same equalities in the ON clause of an inner join determine either side, and of a LEFT
-//!    JOIN its right side (RIGHT JOIN mirrors it). A FULL JOIN is refused.
+//!    JOIN its right side (RIGHT JOIN mirrors it). A USING and a NATURAL join are the ON of the
+//!    equalities they stand for ([`From::merge`]). A FULL JOIN is refused.
 //! 3. A derived table, a WITH query or a view that is one row at most is determined.
 //! 4. A LATERAL derived table bounded so is determined once every other item is: it is computed
 //!    anew for each row of the rest.
@@ -26,8 +27,10 @@
 use crate::mysql::{builtin, casts_to_text, compares_as_is, const_limit, deterministic, has_aggregate, is_dual, is_variable, lists_aggregate, names_column, one_before_limit, output_position, reads_column, select_of, value_class, Class, Keys};
 use crate::mysql_names::Reads;
 use syntax::mysql::ast::{self, Distinct, Expr, GroupByExpr, JoinConstraint, JoinOperator, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 
 /// One WITH query in scope: its name as written, its body (`None` for one of a RECURSIVE WITH),
 /// how many of the entries before it its body sees, and the names its column list gives its
@@ -155,11 +158,45 @@ struct Item<'a> {
 }
 
 struct Conjunct<'a> {
-    expr: &'a Expr,
-    /// For an ON clause, the items it may pin; `None` for the WHERE, which may pin any.
+    /// A condition the statement writes, or an equality a USING or a NATURAL join stands for.
+    expr: Cow<'a, Expr>,
+    /// For an ON clause, the items its names may be of, which are those its join joins.
+    sees: Option<Range<usize>>,
+    /// For a join's, the items it may pin; `None` for the WHERE, which may pin any.
     may_pin: Option<Vec<usize>>,
     /// Whether it holds of every row the FROM returns.
     inner: bool,
+}
+
+/// A column a USING or a NATURAL join merges, in lower case. A bare name for it reads the left side's
+/// column (the right side's under a RIGHT JOIN), or one equal to it.
+struct Merged {
+    column: String,
+    /// The items the join joins.
+    items: Range<usize>,
+    /// The item whose column a bare name reads as it is: none where the two sides' types differ, or
+    /// are not known.
+    of: Option<usize>,
+}
+
+/// A column a USING or a NATURAL join merges, as the join reads it alone: the item of each side whose
+/// column it compares, where the proof knows both, and [`Merged::of`].
+#[derive(Clone)]
+struct Merging {
+    column: String,
+    sides: Option<(usize, usize)>,
+    of: Option<usize>,
+}
+
+/// A join of the items `left` and `right`.
+struct Joined {
+    left: Range<usize>,
+    right: Range<usize>,
+    /// The items its condition may pin.
+    may_pin: Vec<usize>,
+    inner: bool,
+    /// Whether it is a RIGHT JOIN.
+    mirrored: bool,
 }
 
 /// Where a column reference points.
@@ -173,8 +210,10 @@ enum Placed {
 struct From<'a> {
     items: Vec<Item<'a>>,
     conjuncts: Vec<Conjunct<'a>>,
-    /// Whether a USING or NATURAL join merges columns under one bare name.
-    merged: bool,
+    /// The columns USING and NATURAL joins merge, a join's after those of the joins inside it.
+    merges: Vec<Merged>,
+    /// Whether a NATURAL join merges columns the proof cannot name, so that any bare name may be one.
+    natural: bool,
     refused: Option<&'static str>,
     /// Whether the SELECT sees the FROM items of an enclosing query, as a LATERAL derived table's
     /// does and every query inside one: there a qualifier that matches one of its own items only in
@@ -192,13 +231,23 @@ struct From<'a> {
 
 impl<'a> From<'a> {
     fn read(s: &'a Select, ctes: &[Cte<'a>], enclosed: bool, folds: bool, keys: &'a Keys) -> From<'a> {
-        let mut from = From { items: Vec::new(), conjuncts: Vec::new(), merged: false, refused: None, enclosed, folds, keys, ctes: ctes.to_vec() };
+        let mut from = From { items: Vec::new(), conjuncts: Vec::new(), merges: Vec::new(), natural: false, refused: None, enclosed, folds, keys, ctes: ctes.to_vec() };
         for twj in &s.from {
             from.flatten(twj, ctes, false);
         }
+        // An ON whose bare name is read as a column a join around it merges, which it does not see.
+        if from.merges_any() {
+            let mut tests = std::mem::take(&mut from.conjuncts);
+            let beyond = |name: &Vec<String>, sees: &Range<usize>| matches!(name.as_slice(), [column] if from.merged(column).flatten().is_some_and(|i| !sees.contains(&i)));
+            tests.retain(|c| {
+                let Some(sees) = c.sees.as_ref().filter(|sees| sees.len() < from.items.len()) else { return true };
+                crate::mysql_nulls::read(&c.expr).is_some_and(|names| !names.own.iter().chain(&names.nested).any(|name| beyond(name, sees)))
+            });
+            from.conjuncts = tests;
+        }
         if let Some(w) = &s.selection {
             for expr in conjuncts(w) {
-                from.conjuncts.push(Conjunct { expr, may_pin: None, inner: true });
+                from.conjuncts.push(Conjunct { expr: Cow::Borrowed(expr), sees: None, may_pin: None, inner: true });
             }
         }
         from
@@ -230,22 +279,89 @@ impl<'a> From<'a> {
                     item.nullable = true;
                 }
             }
+            let (may_pin, inner): (Vec<usize>, bool) = match kind {
+                Kind::Inner => ((start..end).collect(), true),
+                Kind::Left => ((middle..end).collect(), false),
+                Kind::Right => ((start..middle).collect(), false),
+            };
+            let joined = Joined { left: start..middle, right: middle..end, may_pin, inner, mirrored: matches!(kind, Kind::Right) };
             match constraint {
                 JoinConstraint::On(on) => {
-                    let (may_pin, inner): (Vec<usize>, bool) = match kind {
-                        Kind::Inner => ((start..end).collect(), true),
-                        Kind::Left => ((middle..end).collect(), false),
-                        Kind::Right => ((start..middle).collect(), false),
-                    };
                     for expr in conjuncts(on) {
-                        self.conjuncts.push(Conjunct { expr, may_pin: Some(may_pin.clone()), inner });
+                        self.conjuncts.push(Conjunct { expr: Cow::Borrowed(expr), sees: Some(start..end), may_pin: Some(joined.may_pin.clone()), inner });
                     }
                 }
-                // They equate columns the tree does not spell out, so they pin nothing here.
-                JoinConstraint::Using(_) | JoinConstraint::Natural => self.merged = true,
+                JoinConstraint::Using(_) | JoinConstraint::Natural => match self.merging(constraint, &joined) {
+                    Some(merging) => self.merge(merging, &joined),
+                    None => self.natural = true,
+                },
                 JoinConstraint::None => {}
             }
         }
+    }
+
+    /// Read a join that merges columns as the equalities it stands for, one for each.
+    fn merge(&mut self, merging: Vec<Merging>, join: &Joined) {
+        for Merging { column, sides, of } in merging {
+            if let Some((l, r)) = sides {
+                let [left, right] = [l, r].map(|i| Box::new(Expr::CompoundIdentifier(vec![ast::Ident::new(self.items[i].alias.clone()), ast::Ident::new(column.clone())])));
+                self.conjuncts.push(Conjunct { expr: Cow::Owned(Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right }), sees: None, may_pin: Some(join.may_pin.clone()), inner: join.inner });
+            }
+            self.merges.push(Merged { column, items: join.left.start..join.right.end, of });
+        }
+    }
+
+    /// The columns a USING or a NATURAL join merges, read once while a [`finding`] runs: what each
+    /// side's column holds is read through the queries that side reads. `None` for a NATURAL join that
+    /// may merge a column the proof cannot name, an INVISIBLE one among them.
+    fn merging(&self, constraint: &JoinConstraint, join: &Joined) -> Option<Vec<Merging>> {
+        found_at(|found| &mut found.merges, std::ptr::from_ref(constraint) as usize, &self.ctes, self.enclosed, self.folds, || {
+            let columns: Vec<String> = match constraint {
+                JoinConstraint::Using(names) => names.iter().filter_map(|name| Some(name.0.last()?.as_ident()?.value.to_ascii_lowercase())).collect(),
+                _ => {
+                    let shown = |side: &Range<usize>| Some(side.clone().map(|i| self.columns(i).filter(|columns| self.star(i).as_ref() == Some(columns))).collect::<Option<Vec<_>>>()?.concat());
+                    let (left, right) = shown(&join.left).zip(shown(&join.right))?;
+                    left.into_iter().filter(|column| right.contains(column)).collect()
+                }
+            };
+            Some(columns.into_iter().map(|column| {
+                let sides = self.holder(&column, &join.left).zip(self.holder(&column, &join.right));
+                let of = sides.filter(|(l, r)| {
+                    let ty = self.held(*l, &column).ty;
+                    ty.is_some() && ty == self.held(*r, &column).ty
+                });
+                Merging { column, sides, of: of.map(|(l, r)| if join.mirrored { r } else { l }) }
+            }).collect())
+        })
+    }
+
+    /// The item of one side of a join whose column a USING or a NATURAL join of the name compares: the
+    /// one item there that has the column, or the one whose column a join inside the side merged it
+    /// into. The server refuses a name two of them have.
+    fn holder(&self, column: &str, side: &Range<usize>) -> Option<usize> {
+        if self.natural {
+            return None;
+        }
+        if let Some(merged) = self.merges.iter().rev().find(|m| m.column == column && side.start <= m.items.start && m.items.end <= side.end) {
+            return merged.of;
+        }
+        let mut having = side.clone().filter(|i| self.columns(*i).is_some_and(|columns| columns.iter().any(|c| c == column)));
+        having.next().filter(|_| having.next().is_none())
+    }
+
+    /// For a bare name, in lower case, that a USING or a NATURAL join may merge, the item whose column
+    /// it reads as it is, if it reads one so ([`Merged::of`]). The last such join is the outermost,
+    /// whose column the name is.
+    fn merged(&self, column: &str) -> Option<Option<usize>> {
+        if self.natural {
+            return Some(None);
+        }
+        self.merges.iter().rev().find(|m| m.column == column).map(|m| m.of)
+    }
+
+    /// Whether a join merges columns, which a `*` then lists first.
+    fn merges_any(&self) -> bool {
+        self.natural || !self.merges.is_empty()
     }
 
     fn factor(&mut self, factor: &'a TableFactor, ctes: &[Cte<'a>], nullable: bool) {
@@ -360,8 +476,11 @@ impl<'a> From<'a> {
             [q, c] => qualified(q, c),
             // The view's own schema as it is spelled ([`From::factor`]).
             [s, q, c] if self.keys.schema.as_deref() == Some(s.value.as_str()) => qualified(q, c),
-            [c] if !self.merged => {
+            [c] => {
                 let c = &c.value.to_ascii_lowercase();
+                if let Some(of) = self.merged(c) {
+                    return of.map_or(Placed::Unknown, |i| Placed::Item(i, c.clone()));
+                }
                 let mut known = true;
                 let mut having = Vec::new();
                 for i in 0..self.items.len() {
@@ -511,8 +630,10 @@ impl<'a> From<'a> {
         if q.with.is_some() || !modifiers.is_empty() {
             return false;
         }
-        let sub = From::read(s, &self.ctes, true, folded, self.keys);
-        if sub.refused.is_some() || sub.merged || !sub.items.iter().all(|it| matches!(it.source, Source::Table(_)) && !it.renamed) {
+        // The subquery may be a copy that lives no longer than this call, which no answer kept by its place
+        // may outlive.
+        let sub = finding(|| From::read(s, &self.ctes, true, folded, self.keys));
+        if sub.refused.is_some() || sub.merges_any() || !sub.items.iter().all(|it| matches!(it.source, Source::Table(_)) && !it.renamed) {
             return false;
         }
         // Its ORDER BY picks which row a LIMIT keeps, so a column of the query around there is a
@@ -530,10 +651,10 @@ impl<'a> From<'a> {
         // An ON clause sees only the items its join joins, so a bare name there that is not one of
         // theirs is an enclosing query's even where a sibling of the join holds it: only a
         // qualified name is placed there.
-        let on = sub.conjuncts.iter().filter(|c| c.may_pin.is_some()).map(|c| c.expr);
+        let on = sub.conjuncts.iter().filter(|c| c.may_pin.is_some()).map(|c| &*c.expr);
         // Every value of the row, not the compared one alone: another may pick which row a LIMIT
         // keeps (`ORDER BY 2`), and so read a column of the query around.
-        let exprs = values.iter().copied().chain(sub.conjuncts.iter().filter(|c| c.may_pin.is_none()).map(|c| c.expr)).chain(group).chain(s.having.iter()).chain(ordered).chain(limits);
+        let exprs = values.iter().copied().chain(sub.conjuncts.iter().filter(|c| c.may_pin.is_none()).map(|c| &*c.expr)).chain(group).chain(s.having.iter()).chain(ordered).chain(limits);
         exprs.into_iter().all(|e| self.one_value_beside(&sub, e, i, done, true)) && on.into_iter().all(|e| self.one_value_beside(&sub, e, i, done, false))
             && held.pinned_by(&sub.output_held(value))
             && (!bounded || at_most_one_in(q, &self.ctes, true, folded, self.keys).is_ok())
@@ -644,7 +765,7 @@ impl<'a> From<'a> {
             None => true,
             Some(may) => may.contains(&i) && (!constant || (c.inner && !item.nullable)),
         };
-        keys.iter().any(|key| !key.is_empty() && key.iter().all(|part| self.conjuncts.iter().any(|c| usable(c) && self.equates(c.expr, i, &part.name, &part.held, done, self.folds && (c.may_pin.is_none() || (c.inner && !item.nullable))))))
+        keys.iter().any(|key| !key.is_empty() && key.iter().all(|part| self.conjuncts.iter().any(|c| usable(c) && self.equates(&c.expr, i, &part.name, &part.held, done, self.folds && (c.may_pin.is_none() || (c.inner && !item.nullable))))))
     }
 
     /// Whether the server folds the comparisons of query `q`, item `i`'s: where it computes `q` on its
@@ -738,7 +859,7 @@ impl<'a> From<'a> {
                 (constant[i] && !varies) || !varies && {
                     let held = self.held(i, &column);
                     let none = vec![false; self.items.len()];
-                    self.conjuncts.iter().any(|c| c.may_pin.is_none() && self.equates(c.expr, i, &column, &held, &none, self.folds))
+                    self.conjuncts.iter().any(|c| c.may_pin.is_none() && self.equates(&c.expr, i, &column, &held, &none, self.folds))
                 }
             }
             Some(_) => false,
@@ -780,7 +901,7 @@ impl<'a> From<'a> {
         for item in &s.projection {
             match item {
                 SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => list.push(Entry::Written(e)),
-                SelectItem::Wildcard(_) if !self.merged => {
+                SelectItem::Wildcard(_) if !self.merges_any() => {
                     for i in 0..self.items.len() {
                         list.extend(star(i)?);
                     }
@@ -817,7 +938,8 @@ impl<'a> From<'a> {
                 Placed::Item(j, c) if j == i && c == column => Some(alias.value.to_ascii_lowercase()),
                 _ => None,
             },
-            SelectItem::Wildcard(_) if !self.merged && starred() => Some(column.to_string()),
+            // A column a join merges stands once, as its one item's.
+            SelectItem::Wildcard(_) if self.merged(column).is_none_or(|of| of == Some(i)) && starred() => Some(column.to_string()),
             SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => match name.0.as_slice() {
                 [ObjectNamePart::Identifier(q)] if self.named(&q.value) == Some(i) && starred() => Some(column.to_string()),
                 _ => None,
@@ -1088,7 +1210,7 @@ fn output_names(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys) -> Option
             SelectItem::UnnamedExpr(Expr::Identifier(i)) => out.push(i.value.to_ascii_lowercase()),
             SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => out.push(parts.last()?.value.to_ascii_lowercase()),
             SelectItem::ExprWithAlias { alias, .. } => out.push(alias.value.to_ascii_lowercase()),
-            SelectItem::Wildcard(_) if !from.merged && from.refused.is_none() => {
+            SelectItem::Wildcard(_) if !from.merges_any() && from.refused.is_none() => {
                 for i in 0..from.items.len() {
                     out.extend(from.star(i)?);
                 }
@@ -1150,7 +1272,7 @@ fn output_held(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys, output: Ou
             let (expr, out) = match item {
                 SelectItem::UnnamedExpr(e) => (e, None),
                 SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.to_ascii_lowercase())),
-                SelectItem::Wildcard(_) if !from.merged => {
+                SelectItem::Wildcard(_) if !from.merges_any() => {
                     return (0..from.items.len()).find(|i| from.star(*i).is_some_and(|c| c.iter().any(|c| c == name))).map(|i| from.held(i, name));
                 }
                 _ => return None,
@@ -1174,7 +1296,7 @@ fn output_held(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys, output: Ou
 /// INVISIBLE column of the name that the second reads.
 pub(crate) fn output_origins(q: &Query, outer: &[Cte], enclosed: bool, columns: &[String], name: &str, sole: bool) -> Vec<(String, String)> {
     let keys = Keys::default();
-    let origins = |output| body_origins(&q.body, &ctes_of(q, outer), enclosed, &keys, output, sole);
+    let origins = |output| finding(|| body_origins(&q.body, &ctes_of(q, outer), enclosed, &keys, output, sole));
     Output::read(name, columns).and_then(origins).unwrap_or_default()
 }
 
@@ -1245,7 +1367,7 @@ fn select_origins<'a>(s: &'a Select, ctes: &[Cte<'a>], enclosed: bool, keys: &'a
             Placed::Item(i, c) => through(i, &c),
             _ => None,
         },
-        SelectItem::Wildcard(_) if !from.merged && from.items.len() == 1 => through(0, name),
+        SelectItem::Wildcard(_) if !from.merges_any() && from.items.len() == 1 => through(0, name),
         SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) => match n.0.as_slice() {
             [ObjectNamePart::Identifier(q)] => from.named(&q.value).and_then(|i| through(i, name)),
             _ => None,
@@ -1348,7 +1470,7 @@ fn body_keys<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, folds: boo
         }
         // A key column of a table the select list leaves out still counts where the WHERE pins
         // it to one value.
-        let fixed = |p: &Part| matches!(from.items[r].source, Source::Table(_)) && from.conjuncts.iter().any(|c| c.may_pin.is_none() && from.equates(c.expr, r, &p.name, &p.held, &vec![false; n], from.folds));
+        let fixed = |p: &Part| matches!(from.items[r].source, Source::Table(_)) && from.conjuncts.iter().any(|c| c.may_pin.is_none() && from.equates(&c.expr, r, &p.name, &p.held, &vec![false; n], from.folds));
         for key in &all[r] {
             out.extend(
                 key.iter()
@@ -1388,7 +1510,7 @@ fn set_keys<'a>(op: &ast::SetOperator, quantifier: &ast::SetQuantifier, left: &'
 }
 
 /// Whether [`body_columns`] reads what each column holds, through the derived tables it reads, or
-/// only the names, which [`output_origins`] reads without the catalog and with nothing kept.
+/// only the names, which [`output_origins`] reads without the catalog.
 #[derive(Clone, Copy, PartialEq)]
 enum Reading {
     All,
@@ -1398,7 +1520,7 @@ enum Reading {
 /// The output columns of a query's body by position, each with its name in lower case and, read
 /// `All`, what it holds where it is a column; `None` where the engine cannot name them all. A set
 /// operation's are its left side's names, holding what both sides' make together
-/// ([`Held::joined`]), read once while [`at_most_one`] runs: a query reads a WITH query's or a
+/// ([`Held::joined`]), read once while a [`finding`] runs: a query reads a WITH query's or a
 /// view's set operation as often as it names it, at each level of nesting.
 fn body_columns<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys, reading: Reading) -> Option<Vec<(String, Held)>> {
     if let (SetExpr::SetOperation { .. }, Reading::All) = (body, reading) {
@@ -1424,7 +1546,7 @@ fn body_columns_anew<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, ke
                     SelectItem::UnnamedExpr(e @ Expr::Identifier(i)) => out.push((i.value.to_ascii_lowercase(), held(e))),
                     SelectItem::UnnamedExpr(e @ Expr::CompoundIdentifier(parts)) => out.push((parts.last()?.value.to_ascii_lowercase(), held(e))),
                     SelectItem::ExprWithAlias { expr, alias } => out.push((alias.value.to_ascii_lowercase(), held(expr))),
-                    SelectItem::Wildcard(_) if !from.merged => {
+                    SelectItem::Wildcard(_) if !from.merges_any() => {
                         for i in 0..from.items.len() {
                             for c in from.star(i)? {
                                 let h = if matches!(reading, Reading::All) { from.held(i, &c) } else { Held::default() };
@@ -1458,6 +1580,12 @@ fn body_columns_anew<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, ke
 
 /// Prove that a query returns at most one row, or say why the engine cannot.
 pub(crate) fn at_most_one(q: &Query, keys: &Keys) -> Result<(), String> {
+    finding(|| at_most_one_in(q, &[], false, true, keys))
+}
+
+/// Runs `read`, whose every reading of a query is kept to its end ([`Found`]). What it finds is of its
+/// own catalog, so a run inside another keeps its own.
+fn finding<T>(read: impl FnOnce() -> T) -> T {
     struct Outer(Option<Found>);
     impl Drop for Outer {
         fn drop(&mut self) {
@@ -1466,11 +1594,11 @@ pub(crate) fn at_most_one(q: &Query, keys: &Keys) -> Result<(), String> {
         }
     }
     let _outer = Outer(FOUND.with(|found| found.borrow_mut().replace(Found::default())));
-    at_most_one_in(q, &[], false, true, keys)
+    read()
 }
 
-/// What [`at_most_one_in`] and [`output_keys`] found of each query while one [`at_most_one`] runs,
-/// by the query and the WITH queries it sees. A FROM asks both of each derived table and WITH
+/// What [`at_most_one_in`], [`output_keys`] and the others below found of each query while one
+/// [`finding`] runs, by the query and the WITH queries it sees. A FROM asks both of each derived table and WITH
 /// query it reads, and asks again for each item it seeds a closure with, so answered anew each
 /// time, the work would double with each level of nesting. Every query asked about lives as long
 /// as the call: in the statement's tree, or among the views of [`Keys`].
@@ -1480,6 +1608,8 @@ struct Found {
     keys: HashMap<Asked, Vec<Key>>,
     /// [`body_columns`] of a set operation, by its place.
     columns: HashMap<Asked, Option<Vec<(String, Held)>>>,
+    /// [`From::merging`] of a join, by the place of its USING or NATURAL.
+    merges: HashMap<Asked, Option<Vec<Merging>>>,
 }
 
 /// A query, by its place, whether it sees an enclosing query's FROM items, whether the server folds
@@ -1497,8 +1627,8 @@ thread_local! {
     pub(crate) static FINDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// What `find` answers for `q` under `outer`, found once while an [`at_most_one`] runs, and anew
-/// outside one. `table` is where the answers of `find`'s kind are kept.
+/// What `find` answers for `q` under `outer`, found once while a [`finding`] runs, and anew outside
+/// one. `table` is where the answers of `find`'s kind are kept.
 fn found<T: Clone>(table: fn(&mut Found) -> &mut HashMap<Asked, T>, q: &Query, outer: &[Cte], enclosed: bool, folds: bool, find: impl FnOnce() -> T) -> T {
     found_at(table, q as *const Query as usize, outer, enclosed, folds, find)
 }

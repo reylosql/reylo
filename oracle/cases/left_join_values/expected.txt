@@ -13,7 +13,7 @@ by_limit_one.sql: many () -> { id: int4, tenant: int4? } key (id)
 by_merged_alias.sql: many () -> { id: int4, member: int4? } key (id)
 by_null_test.sql: many () -> { id: int4, member: int4? } key (id)
 by_one_row.sql: many () -> { id: int4, tenant: int4? } key (id)
-by_partial_key.sql: many () -> { id: int4, member: int4? }
+by_partial_key.sql: many () -> { id: int4, member: int4? } key (id)
 by_right_join.sql: many () -> { id: int4, member: int4? } key (id)
 by_subquery.sql: many () -> { id: int4, member: int4? } key (id)
 cast.sql: at_most_one () -> { id: int4, member: int4 }
@@ -21,7 +21,7 @@ coalesce_of_group.sql: at_most_one () -> { id: int4, note: int4? }
 coalesce_of_member.sql: at_most_one () -> { id: int4, member: int4? }
 current_plan.sql: at_most_one (1: int4) -> { id: int4, name: text(¬NUL) }
 current_plan_listed.sql: at_most_one () -> { id: int4, name: text(¬NUL) }
-current_plan_using.sql: many () -> { id: int4, name: text(¬NUL) }
+current_plan_using.sql: at_most_one () -> { id: int4, name: text(¬NUL) }
 current_plan_view.sql: at_most_one () -> { name: text(¬NUL)? }
 current_plans.sql: many () -> { id: int4, name: text(¬NUL) } key (id)
 distinct_by_expression.sql: many () -> { id: int4? } key (id)

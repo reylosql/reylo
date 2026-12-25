@@ -4792,6 +4792,23 @@ mod tests {
     }
 
     #[test]
+    fn a_join_that_merges_columns_is_read_once_at_each_level() {
+        // What the merged column holds is read through the WITH query before, whose own join merges.
+        let chain = |depth: usize| {
+            let withs: Vec<String> = (1..=depth).map(|i| format!("c{i} as (select id from c{} join posts using (id))", i - 1)).collect();
+            format!("with c0 as (select id from posts where id = ?), {} select id from c{depth}", withs.join(", "))
+        };
+        assert_eq!(card(&chain(3)), "at_most_one");
+        let finds = |depth: usize| {
+            crate::mysql_keys::FINDS.set(0);
+            card(&chain(depth));
+            crate::mysql_keys::FINDS.get()
+        };
+        let (shallow, deep) = (finds(15), finds(30));
+        assert!(deep <= 2 * shallow + 10, "{deep} reads at 30 levels, {shallow} at 15");
+    }
+
+    #[test]
     fn placeholders_parse_and_keys_prove() {
         // A name qualified with a schema is that schema's: a stored function is no aggregate,
         // and a table there has keys of its own.

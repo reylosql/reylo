@@ -153,15 +153,14 @@ fn naming(statement: &Statement, s: &Select, calls: &[Function]) -> Option<Strin
 pub(crate) fn names(from: &[TableWithJoins]) -> Vec<String> {
     let mut out = Vec::new();
     for t in from {
-        name(&t.relation, &mut out);
-        for j in &t.joins {
-            name(&j.relation, &mut out);
-        }
+        out.extend(name(&t.relation));
+        t.joins.iter().for_each(|j| out.extend(name(&j.relation)));
     }
     out
 }
 
-fn name(t: &TableFactor, out: &mut Vec<String>) {
+/// The name a FROM item gives its rows, or those of a join's items.
+pub(crate) fn name(t: &TableFactor) -> Vec<String> {
     match t {
         TableFactor::Table { alias: Some(a), .. }
         | TableFactor::Derived { alias: Some(a), .. }
@@ -170,10 +169,10 @@ fn name(t: &TableFactor, out: &mut Vec<String>) {
         | TableFactor::OpenJsonTable { alias: Some(a), .. }
         | TableFactor::NestedJoin { alias: Some(a), .. }
         | TableFactor::Pivot { alias: Some(a), .. }
-        | TableFactor::Unpivot { alias: Some(a), .. } => out.push(a.name.value.clone()),
-        TableFactor::Table { name, .. } => out.extend(name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone())),
-        TableFactor::NestedJoin { table_with_joins, .. } => out.extend(names(std::slice::from_ref(table_with_joins.as_ref()))),
-        _ => {}
+        | TableFactor::Unpivot { alias: Some(a), .. } => vec![a.name.value.clone()],
+        TableFactor::Table { name, .. } => name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone()).into_iter().collect(),
+        TableFactor::NestedJoin { table_with_joins, .. } => names(std::slice::from_ref(table_with_joins.as_ref())),
+        _ => Vec::new(),
     }
 }
 

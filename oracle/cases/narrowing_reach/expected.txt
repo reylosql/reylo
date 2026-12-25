@@ -21,7 +21,7 @@ right_on.sql: many () -> { author_id: int8?, uid: int8 }
 star_bare_where.sql: many (n: text(¬NUL)) -> { id: int8, note: text(¬NUL)?, total: numeric?, user_id: int8 } key (id)
 star_joined_where.sql: many (p: text(¬NUL)) -> { id: int8, note: text(¬NUL), total: numeric?, user_id: int8?, id: int8, name: text(¬NUL), nickname: text(¬NUL) } !! reylo14: Columns 1 and 5 are both named "id", and a row keeps only the last of them. Give one of them another name with `as`.
 star_qualified_where.sql: many (n: text(¬NUL)) -> { id: int8, note: text(¬NUL), total: numeric, user_id: int8? } key (id)
-star_using.sql: many (n: text(¬NUL)) -> { id: int8, note: text(¬NUL)?, total: numeric?, user_id: int8?, name: text(¬NUL), nickname: text(¬NUL)? }
+star_using.sql: many (n: text(¬NUL)) -> { id: int8, note: text(¬NUL)?, total: numeric?, user_id: int8?, name: text(¬NUL), nickname: text(¬NUL)? } key (id)
 star_where.sql: many (n: text(¬NUL)) -> { id: int8, note: text(¬NUL), total: numeric?, user_id: int8? } key (id)
 update_assigned.sql: many (n: text(¬NUL)) -> { note: text(¬NUL)? }
 update_from.sql: many () -> { author_id: int8 }

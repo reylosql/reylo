@@ -1760,15 +1760,23 @@ fn level_of(sel: &Sel, tables: &HashMap<String, Arc<TableInfo>>, extras: &Extras
         }
     }
     for item in &sel.from {
-        let Some(info) = item.table.as_ref().filter(|_| item.subquery.is_none() && !item.cte && !item.virtual_ && !item.tab_func).and_then(|t| tables.get(t)).filter(|info| !info.checks.is_empty()) else { continue };
+        let Some(info) = item.table.as_ref().filter(|_| item.subquery.is_none() && !item.cte && !item.virtual_ && !item.tab_func).and_then(|t| tables.get(t)) else { continue };
         let tests: Vec<&Node> = terms.iter().copied().filter(|t| !(t.inner_on && item.left_of_right)).collect();
-        let facts = facts(&tests, info, extras, &|n| n.cursor == item.cursor);
-        let checks: Vec<Condition> = info.checks.iter().map(|c| condition(c, &|n| stored_column(info, n))).collect();
-        narrowed.extend(held(&checks, &facts, item.outer || item.left_of_right).into_iter().map(|column| (item.cursor, column)));
+        narrowed.extend(checked(&tests, info, extras, &|n| n.cursor == item.cursor, item.outer || item.left_of_right).into_iter().map(|column| (item.cursor, column)));
     }
     let reduced = strict.into_iter().filter(|c| outer.contains(c)).collect();
     let lone = if sel.aggregate && !filled(sel) { own } else { HashSet::new() };
     Level { narrowed, reduced, lone, aggregating: 0, around: HashSet::new(), owned: HashSet::new(), tested: HashSet::new(), windowed: sel.window }
+}
+
+/// The columns of a table its CHECKs hold to a value in the rows `terms` keep ([`facts`]), where the row
+/// may be one of NULLs an outer join adds (`outer`).
+fn checked(terms: &[&Node], info: &TableInfo, extras: &Extras, own: &dyn Fn(&Node) -> bool, outer: bool) -> Vec<String> {
+    if info.checks.is_empty() {
+        return Vec::new();
+    }
+    let checks: Vec<Condition> = info.checks.iter().map(|c| condition(c, &|n| stored_column(info, n))).collect();
+    held(&checks, &facts(terms, info, extras, own), outer)
 }
 
 /// The column of the table an expression is, but a generated one, which may be computed again where it
@@ -2905,12 +2913,16 @@ impl Analyzer<'_> {
             "pi" => done("real", Nulls::Never),
             // The full-text functions, which an FTS table answers for the rows of its own MATCH.
             // FTS5's `bm25` is a real on every row, 0 where no MATCH ranks it; with weights it is
-            // NULL where an infinite or overflowing weight makes the score NaN
-            // (`bm25(t, 1e308, 1.0)` on a row that matches twice). `highlight` is NULL
+            // NULL where an infinite, an overflowing or a negative one makes the score NaN
+            // (`bm25(t, 1e308, 1.0)` on a row that matches twice), which a plain literal below 1e100
+            // can't. `highlight` is NULL
             // where its column is, and so is FTS5's `snippet` where its column is (every column,
             // for -1); FTS4's `snippet` has the same name. FTS3's and FTS4's `offsets` and
             // `matchinfo` answer every row.
-            "bm25" => done("real", if n.args.len() == 1 { Nulls::Never } else { Nulls::Always }),
+            "bm25" => {
+                let ordinary = |weight: &Node| matches!(weight.op.as_str(), "integer" | "float") && weight.value.as_deref().and_then(|v| v.parse::<f64>().ok()).is_some_and(|v| v < 1e100);
+                done("real", if n.args.iter().skip(1).all(ordinary) { Nulls::Never } else { Nulls::Always })
+            }
             "highlight" | "snippet" => done("text", Nulls::Always),
             "offsets" => done("text", Nulls::Never),
             "matchinfo" => done("blob", Nulls::Never),
@@ -3458,17 +3470,18 @@ impl Analyzer<'_> {
     fn triggered(&self, dml: &tree::Dml) -> bool {
         let events = match dml.kind.as_str() {
             "update" => TRIGGER_ROW_UPDATE,
+            "delete" => TRIGGER_ROW_DELETE,
             _ if dml.upserts.iter().any(|u| u.do_update) => TRIGGER_ROW_INSERT | TRIGGER_ROW_UPDATE,
             _ => TRIGGER_ROW_INSERT,
         };
         self.skipping.get(&dml.table.to_ascii_lowercase()).is_some_and(|mask| mask & events != 0)
     }
 
-    /// The target's columns (lowercase) an INSERT, an upsert or an UPDATE with a RETURNING writes
-    /// a non-null value to in every row it returns: each value of every row an INSERT writes to
-    /// the column, its VALUES or its SELECT's column, and each value every DO UPDATE of an upsert
-    /// assigns it (a DO NOTHING returns no row), or each value an UPDATE's SET assigns it, all of
-    /// them non-null. A column a write leaves out takes its default, or keeps what the row held,
+    /// The target's columns (lowercase) that hold a non-null value in every row a write with a
+    /// RETURNING returns: each value of every row an INSERT writes to the column, its VALUES or its
+    /// SELECT's column, and each value every DO UPDATE of an upsert assigns it (a DO NOTHING returns no
+    /// row), or each value an UPDATE's SET assigns it, all of them non-null. A column an UPDATE leaves out keeps what the row held, which its WHERE read, as
+    /// a DELETE's did ([`Analyzer::kept_non_null`]). One an INSERT leaves out takes its default,
     /// and `excluded.<column>` proves nothing here. Nothing at all where a BEFORE or INSTEAD OF
     /// trigger on the table fires on the write: SQLite leaves undefined what a BEFORE UPDATE
     /// trigger's change to the row being updated does to the update.
@@ -3489,7 +3502,15 @@ impl Analyzer<'_> {
             non_null(known)
         };
         match dml.kind.as_str() {
-            "update" => assigned(&dml.set),
+            "update" => {
+                let mut written = assigned(&dml.set);
+                let set: Option<HashSet<String>> = dml.set.iter().map(|item| item.column.as_ref().map(|c| c.to_ascii_lowercase())).collect();
+                if let Some(set) = set {
+                    written.extend(self.kept_non_null(dml).difference(&set).cloned());
+                }
+                written
+            }
+            "delete" => self.kept_non_null(dml),
             "insert" | "upsert" => {
                 let mut known: HashMap<String, bool> = HashMap::new();
                 for (i, column) in dml.columns.iter().enumerate() {
@@ -3510,6 +3531,32 @@ impl Analyzer<'_> {
             }
             _ => HashSet::new(),
         }
+    }
+
+    /// The target's columns (lowercase) that hold a value in every row an UPDATE or a DELETE keeps to
+    /// write, as a SELECT of the same WHERE proves it of what it returns ([`level_of`]). Only of a write
+    /// of one row at most: SQLite finds every row first and reads each again as it writes it, after what
+    /// the row before it set off, an AFTER trigger or a foreign key's `on delete set null`, which may
+    /// have put a NULL there.
+    fn kept_non_null(&self, dml: &tree::Dml) -> HashSet<String> {
+        if self.cardinality().0 == Cardinality::Many {
+            return HashSet::new();
+        }
+        let columns: Vec<String> = match &self.tree.update_from {
+            // The target is the first item an UPDATE ... FROM joins.
+            Some(sel) => {
+                let scope: ScopeStack = vec![&sel.from];
+                let target = sel.from.first().map(|f| f.cursor);
+                level_of(sel, &self.tree.tables, self.extras, &|x| self.stable(x, &scope)).narrowed.into_iter().filter(|(cursor, _)| Some(*cursor) == target).map(|(_, c)| c).collect()
+            }
+            None => {
+                let terms = conjuncts(dml.where_.as_ref());
+                let tested = terms.iter().flat_map(|t| strict_all(t, self.extras)).filter(|x| x.op == "column").filter_map(|x| x.column.clone());
+                let held = self.tree.tables.get(&dml.table).map(|info| checked(&terms, info, self.extras, &|_| true, false));
+                tested.chain(held.into_iter().flatten()).collect()
+            }
+        };
+        columns.into_iter().map(|c| c.to_ascii_lowercase()).collect()
     }
 
     /// The parameters that are, bare, with no cast, the whole value written to a column that may
@@ -5885,6 +5932,17 @@ mod tests {
         assert_eq!(triggered("insert into users (name, email) values ('a', 'x') returning email", "create trigger a after insert on users begin update users set email = null; end"), [false]);
         // A DELETE returns the row as it was, and a column read elsewhere than the row is the table's.
         assert_eq!(nullable("delete from users where id = 1 returning email"), [true]);
+        // What the WHERE read of the row is what it returns, but of a column the SET writes.
+        assert_eq!(nullable("delete from users where email = :e returning email, avatar, upper(email) as loud"), [false, true, false]);
+        assert_eq!(nullable("update users set name = 'b' where email = :e and score > 1 returning email, score, avatar"), [false, false, true]);
+        // Of several rows, what one sets off may null the next before it is read.
+        assert_eq!(nullable("delete from users where score > 1 returning score"), [true]);
+        assert_eq!(nullable("update users set email = :e where email is not null returning email"), [true]);
+        assert_eq!(nullable("update users set name = 'b' where email = :e or id = 1 returning email"), [true]);
+        assert_eq!(nullable("update users set name = o.name from users o where users.email = o.email and o.id = 1 returning email, score"), [false, true]);
+        assert_eq!(nullable("update users set email = o.name || o.avatar from users o where users.email = o.email returning email"), [true]);
+        assert_eq!(triggered("delete from users where email = :e returning email", "create trigger b before delete on users begin update users set email = null where id = old.id; end"), [true]);
+        assert_eq!(triggered("delete from users where email = :e returning email", "create trigger b before update on users begin select 1; end"), [false]);
         assert_eq!(nullable("update users set email = 'x' returning (select email from users where id = 2) as other"), [true]);
     }
 
@@ -5910,6 +5968,8 @@ mod tests {
                       snippet(docs, -1, '<b>', '</b>', '…', 8) as excerpt from docs where docs match :q order by rank");
         assert_eq!(col(&fts5, "rank"), ("real".into(), false));
         assert_eq!(col(&fts5, "weighted"), ("real".into(), true));
+        let ranked = a("select bm25(docs, 10, 2.5) as rank, bm25(docs, 1e308, 1) as huge, bm25(docs, -1, 1) as negative from docs where docs match :q");
+        assert_eq!(["rank", "huge", "negative"].map(|name| col(&ranked, name)), [("real".into(), false), ("real".into(), true), ("real".into(), true)]);
         assert_eq!(col(&fts5, "hit"), ("text".into(), true));
         assert_eq!(col(&fts5, "excerpt"), ("text".into(), true));
         assert_eq!((param(&fts5, "w"), param(&fts5, "col"), param(&fts5, "open"), param(&fts5, "q")), ("real".into(), "integer".into(), "text".into(), "text".into()));
