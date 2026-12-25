@@ -111,8 +111,8 @@ export function renderType(t: EngineType, dialect: Dialect = "postgres", codecs:
       const item = renderType(t.element.type, dialect, codecs);
       const inner = t.element.nullable ? orNull(item) : item;
       if (nestsAnyDeep(t) && inner !== "never") return `NestedArray<${inner}>`;
-      // An array of arrays reads `(number | null)[][]`: an inner array takes no more parentheses.
-      return /[|&]/.test(inner) && !/^(?:\(.*\)\[\]|NestedArray<.*>)(?:\[\])*$/.test(inner) ? `(${inner})[]` : `${inner}[]`;
+      // An array of arrays reads `(number | null)[][]`: an inner array takes no more parentheses, but a union of them does.
+      return /[|&]/.test(inner) && (unionMembers(inner).length > 1 || !/^(?:\(.*\)\[\]|NestedArray<.*>)(?:\[\])*$/.test(inner)) ? `(${inner})[]` : `${inner}[]`;
     }
     case "struct":
       // A Postgres row value, and a geometric type, is an object of its fields, each as a column

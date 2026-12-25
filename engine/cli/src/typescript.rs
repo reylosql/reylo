@@ -783,7 +783,7 @@ pub(crate) fn render_type(t: &Value, dialect: Dialect, codecs: &Value) -> String
             if nests_any_deep(t) && inner != "never" {
                 return format!("NestedArray<{inner}>");
             }
-            return if UNION_MARK.is_match(&inner) && !NESTED_ALREADY.is_match(&inner) { format!("({inner})[]") } else { format!("{inner}[]") };
+            return if UNION_MARK.is_match(&inner) && (members_of(&inner).len() > 1 || !NESTED_ALREADY.is_match(&inner)) { format!("({inner})[]") } else { format!("{inner}[]") };
         }
         "struct" => {
             if dialect == Dialect::Postgres || dialect == Dialect::Clickhouse {
@@ -2591,6 +2591,15 @@ mod tests {
         assert_eq!(ident("$ok_1"), "$ok_1");
         assert_eq!(bare_name(&json!({ "label": "app.\"Odd\"\"\"" })), "Odd\"");
         assert_eq!(bare_name(&json!({ "label": "public.vector" })), "vector");
+    }
+
+    #[test]
+    fn an_array_of_a_union_of_arrays_takes_parentheses() {
+        let list = |ty: Value, nullable: bool| json!({ "kind": "array", "element": { "type": ty, "nullable": nullable } });
+        let maybe = |kind: &str| list(json!({ "kind": kind }), true);
+        let either = list(json!({ "kind": "union", "members": [maybe("string"), maybe("float")] }), false);
+        assert_eq!(render_type(&either, Dialect::Clickhouse, NO_CODECS), "((string | null)[] | (number | null)[])[]");
+        assert_eq!(render_type(&list(maybe("float"), false), Dialect::Clickhouse, NO_CODECS), "(number | null)[][]");
     }
 
     #[test]

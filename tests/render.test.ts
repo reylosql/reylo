@@ -88,6 +88,10 @@ test("a union is either", () => {
   const bytes = array({ kind: "integer", bits: 8, unsigned: true }, false);
   assert.equal(renderType(oneOf(bytes, { kind: "string" }), "clickhouse"), "number[] | string");
   assert.equal(renderType(oneOf(bytes, { kind: "unknown" }), "clickhouse"), "unknown");
+  // An array of it takes parentheses, whose own members may be arrays that end in them.
+  const listOf = (type: EngineType): EngineType => ({ kind: "array", element: { type, nullable: false } }), maybe = (kind: "string" | "float"): EngineType => ({ kind: "array", element: { type: { kind } as EngineType, nullable: true } });
+  assert.equal(renderType(listOf(oneOf(maybe("string"), maybe("float"))), "clickhouse"), "((string | null)[] | (number | null)[])[]");
+  assert.equal(renderType(listOf(maybe("float")), "clickhouse"), "(number | null)[][]");
   // A codec reaches a Variant whose members are all of its family, and no member of any other.
   const decimal = (precision: number): EngineType => ({ kind: "decimal", precision, min_scale: 2, max_scale: 2 });
   assert.equal(renderType(oneOf(decimal(9), decimal(18)), "clickhouse", { decimal: "number" }), "number");
