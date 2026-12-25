@@ -15,8 +15,13 @@ collated.sql: many (s: text(¬NUL)) -> { id: int4 } key (id)
 column_cast.sql: many (s: text(¬NUL)) -> { id: int4 } key (id)
 computed.sql: many (s: text(¬NUL)) -> { id: int4 } key (id)
 defaulted.sql: many (s: text(¬NUL)) -> { id: int4 } key (id)
+defaulted_column.sql: many (s: text(¬NUL, 'open' | 'paid' | 'void')) -> { id: int4 } key (id)
+defaulted_column_enum.sql: many (s: public.stage('open' | 'paid' | 'void')) -> { id: int4 } key (id)
+defaulted_other.sql: many (s: text(¬NUL)) -> { id: int4 } key (id)
 delete_with.sql: many (s: text(¬NUL, 'open' | 'paid' | 'void')) -> { id: int4 }
 delete_with_enum.sql: many (s: public.stage('open' | 'paid' | 'void')) -> { id: int4 }
+either_column.sql: many (s: text(¬NUL, 'open' | 'paid' | 'void')) -> { id: int4 } key (id)
+either_column_enum.sql: many (s: public.stage('open' | 'paid' | 'void')) -> { id: int4 } key (id)
 equal.sql: many (s: text(¬NUL, 'open' | 'paid' | 'void')) -> { id: int4 } key (id)
 equal_enum.sql: many (s: public.stage('open' | 'paid' | 'void')) -> { id: int4 } key (id)
 exists_around.sql: many (s: text(¬NUL, 'open' | 'paid' | 'void')) -> { id: int4 } key (id)
@@ -41,6 +46,11 @@ joined_text.sql: many (s: text(¬NUL)) -> { id: int4 } key (id)
 lateral.sql: many (s: text(¬NUL, 'open' | 'paid' | 'void')) -> { id: int4, n: int8 } key (id)
 lateral_enum.sql: many (s: public.stage('open' | 'paid' | 'void')) -> { id: int4, n: int8 } key (id)
 loose.sql: many (s: text(¬NUL)) -> { id: int4 } key (id)
+membership.sql: at_most_one (s: text(¬NUL, 'open' | 'paid' | 'void')) -> { found: int4(1) }
+membership_enum.sql: at_most_one (s: public.stage('open' | 'paid' | 'void')) -> { found: int4(1) }
+merge_source.sql: none (s: text(¬NUL, 'open' | 'paid' | 'void')) -> {  }
+merge_source_enum.sql: none (s: public.stage('open' | 'paid' | 'void')) -> {  }
+merge_target.sql: none (s: text(¬NUL)) -> {  }
 mixed_constant.sql: many (s: text(¬NUL)) -> { status: text(¬NUL, 'open' | 'paid' | 'void' | 'none') }
 nested.sql: many (s: text(¬NUL, 'open' | 'paid' | 'void'), w: text(¬NUL, 'open' | 'paid' | 'void')) -> { id: int4 } key (id)
 nested_enum.sql: many (s: public.stage('open' | 'paid' | 'void'), w: public.stage('open' | 'paid' | 'void')) -> { id: int4 } key (id)
@@ -48,8 +58,10 @@ not_distinct.sql: many (s: text(¬NUL, 'open' | 'paid' | 'void')) -> { id: int4 
 not_distinct_enum.sql: many (s: public.stage('open' | 'paid' | 'void')) -> { id: int4 } key (id)
 not_equal.sql: many (s: text(¬NUL, 'open' | 'paid' | 'void')) -> { id: int4 } key (id)
 not_equal_enum.sql: many (s: public.stage('open' | 'paid' | 'void')) -> { id: int4 } key (id)
-null_tested.sql: many (s: unknown) -> {  } !! reylo6: could not determine data type of parameter $1 (42P08)
+null_tested.sql: many (s: text(¬NUL)) -> { id: int4 } key (id)
+nullif_first.sql: many (s: text(¬NUL)) -> { id: int4, other: text(¬NUL)? } key (id)
 number_list.sql: many (n: int4) -> { id: int4 } key (id)
+on_around.sql: many (s: text(¬NUL)) -> { id: int4 } key (id)
 other_column.sql: many (s: text(¬NUL)) -> { id: int4 } key (id)
 padded.sql: many (s: bpchar(¬NUL)) -> { id: int4 } key (id)
 param_collated.sql: many (s: text(¬NUL)) -> { id: int4 } key (id)
@@ -58,7 +70,7 @@ passed_on_enum.sql: many (s: public.stage('open' | 'paid' | 'void')) -> { id: in
 pattern.sql: many (s: text(¬NUL)) -> { id: int4 } key (id)
 picked.sql: many (s: text(¬NUL, 'open' | 'paid' | 'void')) -> { id: int4 } key (id)
 picked_enum.sql: many (s: public.stage('open' | 'paid' | 'void')) -> { id: int4 } key (id)
-row_after.sql: many (s: text(¬NUL), id: int4) -> { id: int4 } key (id) ordered
+row_after.sql: many (s: text(¬NUL, 'open' | 'paid' | 'void'), id: int4) -> { id: int4 } key (id) ordered
 row_after_enum.sql: many (s: public.stage('open' | 'paid' | 'void'), id: int4) -> { id: int4 } key (id) ordered
 scalar.sql: many (s: text(¬NUL, 'open' | 'paid' | 'void')) -> { id: int4 } key (id)
 scalar_enum.sql: many (s: public.stage('open' | 'paid' | 'void')) -> { id: int4 } key (id)

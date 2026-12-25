@@ -1,15 +1,18 @@
 above.sql: many (s: string(UTF-8, ill-formed, 'open' | 'paid' | 'void')) -> { id: INTEGER }
 all_or_one.sql: many (s: string(UTF-8, ill-formed)) -> { id: INTEGER }
 between.sql: many (a: string(UTF-8, ill-formed, 'open' | 'paid' | 'void'), b: string(UTF-8, ill-formed, 'open' | 'paid' | 'void')) -> { id: INTEGER }
+case_collated.sql: many (s: string(UTF-8, ill-formed)) -> { id: INTEGER }
 case_when.sql: many (s: string(UTF-8, ill-formed, 'open' | 'paid' | 'void')) -> { id: INTEGER, rank: int64(1 | 2) }
 cast_text.sql: many (s: string(UTF-8, ill-formed)) -> { id: INTEGER }
 column_cast.sql: many (s: string(UTF-8, ill-formed)) -> { id: INTEGER }
 computed.sql: many (s: string(UTF-8, ill-formed)) -> { id: INTEGER }
 defaulted.sql: many (s: string(UTF-8, ill-formed)) -> { id: INTEGER }
+defaulted_column.sql: many (s: string(UTF-8, ill-formed, 'open' | 'paid' | 'void')) -> { id: INTEGER }
+defaulted_other.sql: many (s: string(UTF-8, ill-formed)) -> { id: INTEGER }
 delete_where.sql: many (s: string(UTF-8, ill-formed, 'open' | 'paid' | 'void')) -> { id: INTEGER }
+either_column.sql: many (s: string(UTF-8, ill-formed, 'open' | 'paid' | 'void')) -> { id: INTEGER }
 equal.sql: many (s: string(UTF-8, ill-formed, 'open' | 'paid' | 'void')) -> { id: INTEGER }
 exists_around.sql: many (s: string(UTF-8, ill-formed, 'open' | 'paid' | 'void')) -> { id: INTEGER }
-filtered.sql: one (s: unknown) -> { n: int64 }
 flipped.sql: many (s: string(UTF-8, ill-formed, 'open' | 'paid' | 'void')) -> { id: INTEGER }
 grouped.sql: many (s: string(UTF-8, ill-formed, 'open' | 'paid' | 'void')) -> { status: TEXT(UTF-8, ill-formed, 'open' | 'paid' | 'void'), n: int64 }
 in_list.sql: many (a: string(UTF-8, ill-formed, 'open' | 'paid' | 'void'), b: string(UTF-8, ill-formed, 'open' | 'paid' | 'void')) -> { id: INTEGER }
@@ -21,11 +24,13 @@ joined.sql: many (s: string(UTF-8, ill-formed, 'open' | 'paid' | 'void')) -> { i
 joined_text.sql: many (s: string(UTF-8, ill-formed)) -> { id: INTEGER }
 loose.sql: many (s: string(UTF-8, ill-formed)) -> { id: INTEGER }
 loose_column.sql: many (s: string(UTF-8, ill-formed)) -> { id: INTEGER }
+membership.sql: at_most_one (s: string(UTF-8, ill-formed, 'open' | 'paid' | 'void')) -> { found: int64(1) }
 mixed_constant.sql: many (s: string(UTF-8, ill-formed)) -> { status: string(UTF-8, ill-formed, 'open' | 'paid' | 'void' | 'none') }
 nested.sql: many (s: string(UTF-8, ill-formed, 'open' | 'paid' | 'void'), w: string(UTF-8, ill-formed, 'open' | 'paid' | 'void')) -> { id: INTEGER }
 not_distinct.sql: many (s: string(UTF-8, ill-formed, 'open' | 'paid' | 'void')) -> { id: INTEGER }
 not_equal.sql: many (s: string(UTF-8, ill-formed, 'open' | 'paid' | 'void')) -> { id: INTEGER }
 null_tested.sql: many (s: string(UTF-8, ill-formed)) -> { id: INTEGER }
+nullif_first.sql: many (s: string(UTF-8, ill-formed)) -> { id: INTEGER, other: string(UTF-8, ill-formed)? }
 number_list.sql: many (n: int64) -> { id: INTEGER }
 other_column.sql: many (s: string(UTF-8, ill-formed)) -> { id: INTEGER }
 param_collated.sql: many (s: string(UTF-8, ill-formed)) -> { id: INTEGER }
