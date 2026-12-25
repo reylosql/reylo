@@ -6,7 +6,7 @@
 //! shorter one, once, where it is parsed ([`crate::batch::parse`]), so that every rule that asks whose
 //! a column is reads it written either way. Where another item goes by the name too, the longer one
 //! stays, and so it does where two items write the name otherwise, as a database that tells names apart
-//! by case reads two tables.
+//! by case reads two tables, and where the table is named as an OUTPUT names the row a write read or left.
 
 use sqlparser::ast::{visit_expressions, visit_expressions_mut, Expr, Ident, Statement, TableFactor, Visit, Visitor};
 use std::ops::ControlFlow;
@@ -53,7 +53,7 @@ pub(crate) fn shorten(statements: &mut Vec<Statement>) {
             let mut named = items.0.iter().filter(|(name, _)| name.eq_ignore_ascii_case(&parts[parts.len() - 1].value)).map(|(_, whole)| whole);
             // The parts both write, from the last: a name may leave out its database.
             let same = |whole: &Vec<String>| whole.len() > 1 && whole.iter().rev().zip(parts.iter().rev()).all(|(a, b)| a.eq_ignore_ascii_case(&b.value));
-            named.next().is_some_and(|first| first.as_ref().is_some_and(same) && named.all(|other| other == first))
+            !["inserted", "deleted"].iter().any(|row| parts[parts.len() - 1].value.eq_ignore_ascii_case(row)) && named.next().is_some_and(|first| first.as_ref().is_some_and(same) && named.all(|other| other == first))
         });
         if let (true, Expr::CompoundIdentifier(parts)) = (one, e) {
             parts.drain(..parts.len() - 2);
@@ -89,6 +89,7 @@ mod tests {
             // Another database's table, and one that may be another where names keep their case.
             "SELECT (SELECT count(shop.dbo.orgs.id) FROM archive.dbo.orgs) FROM shop.dbo.orgs",
             "SELECT (SELECT max(dbo.orgs.id) FROM Dbo.orgs) FROM dbo.orgs",
+            "UPDATE o SET note = 'x' OUTPUT dbo.inserted.note FROM dbo.orgs AS o JOIN dbo.inserted ON dbo.inserted.id = o.id",
             "SELECT (SELECT dbo.orgs.id FROM teams orgs) FROM dbo.orgs",
             "SELECT (SELECT dbo.orgs.id FROM (SELECT 1 AS id) orgs) FROM dbo.orgs",
         ] {

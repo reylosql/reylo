@@ -221,7 +221,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         plan.checked = crate::implied::columns(s, &plan.refs, keys);
     }
     let never_null = crate::nulls::never_null(parsed, &plan, probed.as_deref(), described.len(), &levels);
-    let written = crate::nulls::written(parsed, keys.as_ref(), described.len(), &levels);
+    let written = crate::nulls::written(parsed, keys.as_ref(), described.len(), &|i| described[i].ty.name == "xml", &levels);
     // Every aggregate a rule asked the server to place, placed: until then each read as the outer
     // query's, and a rule bounded nothing by it.
     levels.settled()?;

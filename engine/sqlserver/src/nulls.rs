@@ -167,8 +167,10 @@ pub fn never_null(statement: Option<&Statement>, plan: &Plan, probed: Option<&[b
 /// `deleted` is the row the WHERE of an UPDATE or a DELETE of one table kept, and `inserted` the row an
 /// UPDATE or an INSERT of VALUES leaves: in each column it writes, the values it writes there, and in
 /// any other of an UPDATE's what `deleted` holds. SQL Server returns both as they are before any
-/// trigger runs. A computed column is worked out anew from what the write left.
-pub(crate) fn written(statement: Option<&Statement>, keys: Option<&Keys>, count: usize, levels: &Levels) -> Vec<bool> {
+/// trigger runs. A computed column is worked out anew from what the write left, and an XML one, as `xml`
+/// says each output column is, may be a column set: it holds what the sparse columns do, whatever was
+/// written to it.
+pub(crate) fn written(statement: Option<&Statement>, keys: Option<&Keys>, count: usize, xml: &dyn Fn(usize) -> bool, levels: &Levels) -> Vec<bool> {
     let none = vec![false; count];
     let Some(statement) = statement.filter(|s| !matches!(s, Statement::Query(_))) else { return none };
     let items: Vec<&Expr> = crate::sqlserver::result_items(statement).unwrap_or_default().iter().filter_map(item_expr).collect();
@@ -186,8 +188,7 @@ pub(crate) fn written(statement: Option<&Statement>, keys: Option<&Keys>, count:
     let stored = |name: &str| keys.is_some_and(|k| k.columns.iter().any(|c| same_name(&c.name, name, keys) && !c.computed));
     let holds = |name: &str| stored(name) && kept.iter().any(|k| same_name(k, name, keys));
     // Each column the write names, and whether every value it writes there is never NULL. A variable's
-    // `@v = note = 'x'` writes a column too, and an XML column may be a column set, which writes every
-    // sparse column.
+    // `@v = note = 'x'` writes a column too, and a column set every sparse one.
     let mut writes: Vec<(String, bool)> = Vec::new();
     let mut named = true;
     let columns = |name: &str| !name.starts_with('@') && !keys.is_some_and(|k| k.columns.iter().any(|c| same_name(&c.name, name, keys) && c.ty == "xml"));
@@ -195,20 +196,23 @@ pub(crate) fn written(statement: Option<&Statement>, keys: Option<&Keys>, count:
         Some(name) if columns(&name.value) => writes.push((name.value.clone(), never_null_by(value, false, levels, &mut |e| read(e, &lookup, keys).is_some_and(holds)))),
         _ => named = false,
     });
-    let leaves = |name: &str| {
+    let leaves = |name: &str, whole: bool| {
         let mut values = writes.iter().filter(|(column, _)| same_name(column, name, keys)).peekable();
         match values.peek() {
-            Some(_) => values.all(|(_, never)| *never),
+            Some(_) => whole && values.all(|(_, never)| *never),
             None => matches!(statement, Statement::Update(_)) && holds(name),
         }
     };
     items
         .into_iter()
-        .map(|item| {
+        .enumerate()
+        .map(|(i, item)| {
+            // A value written is read in a column of its own, whose type the server gives.
+            let whole = matches!(strip(item), Expr::CompoundIdentifier(_)) && !xml(i);
             never_null_by(item, false, levels, &mut |e| match strip(e) {
                 Expr::CompoundIdentifier(parts) => match parts.as_slice() {
                     [of, column] if of.value.eq_ignore_ascii_case("deleted") => holds(&column.value),
-                    [of, column] if of.value.eq_ignore_ascii_case("inserted") => named && leaves(&column.value),
+                    [of, column] if of.value.eq_ignore_ascii_case("inserted") => named && leaves(&column.value, whole),
                     _ => false,
                 },
                 _ => false,
@@ -692,7 +696,7 @@ mod tests {
         let s = parse(sql);
         let columns = ["id", "name", "note", "tag", "qty", "doc", "total"].map(|name| crate::cardinality::Column { name: name.into(), ty: if name == "doc" { "xml" } else { "int" }.into(), computed: name == "total", ..Default::default() });
         let keys = Keys { columns: columns.to_vec(), ignores_case: true, ..Keys::default() };
-        written(Some(&s), Some(&keys), crate::sqlserver::result_items(&s).unwrap().len(), &Levels::text())
+        written(Some(&s), Some(&keys), crate::sqlserver::result_items(&s).unwrap().len(), &|_| false, &Levels::text())
     }
 
     #[test]
@@ -710,6 +714,9 @@ mod tests {
         assert_eq!(output("update o set name = 'x' output inserted.name, inserted.note from orgs o join notes n on n.id = o.id where o.note = 'a'"), [true, false]);
         assert_eq!(output("insert into orgs output inserted.name values (1, 'a', 'b', 'c', 2)"), [false]);
         assert_eq!(output("delete from orgs output deleted.note where note = 'a' or id = 1"), [false]);
+        // A value written to a column the server calls XML, or read inside an expression.
+        let s = parse("insert into orgs (doc, name) output inserted.doc, inserted.name, upper(inserted.name) values ('', 'a')");
+        assert_eq!(written(Some(&s), None, 3, &|i| i == 0, &Levels::text()), [false, true, false]);
         // `@v = column = value` writes the column, and a column set every sparse one.
         assert_eq!(output("update orgs set @old = note = null output inserted.note, deleted.note where note is not null"), [false, true]);
         assert_eq!(output("update orgs set doc = '<b>2</b>' output inserted.note where note is not null"), [false]);

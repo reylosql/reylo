@@ -226,12 +226,14 @@ impl<'a> From<'a> {
         for twj in &s.from {
             from.flatten(twj, ctes, false);
         }
-        // A bare name in an ON may be a column a join around it merges, which the ON does not see.
+        // An ON whose bare name is read as a column a join around it merges, which it does not see.
         if from.merges_any() {
             let all = 0..from.items.len();
-            let own: Vec<bool> = from.conjuncts.iter().map(|c| c.sees.as_ref().is_none_or(|sees| *sees == all || from.reads(&c.expr).is_some_and(|read| read.iter().all(|i| sees.contains(i))))).collect();
-            let mut own = own.into_iter();
-            from.conjuncts.retain(|_| own.next().unwrap_or(false));
+            let merges = &from.merges;
+            let beyond = |name: &[String], sees: &Range<usize>| matches!(name, [column] if merges.iter().rev().find(|m| m.column == *column).and_then(|m| m.of).is_some_and(|i| !sees.contains(&i)));
+            from.conjuncts.retain(|c| {
+                c.sees.as_ref().is_none_or(|sees| *sees == all || crate::mysql_nulls::read(&c.expr).is_some_and(|names| !names.own.iter().chain(&names.nested).any(|name| beyond(name, sees))))
+            });
         }
         if let Some(w) = &s.selection {
             for expr in conjuncts(w) {

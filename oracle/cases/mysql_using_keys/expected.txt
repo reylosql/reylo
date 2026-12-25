@@ -17,7 +17,9 @@ natural_invisible.sql: many (org: int32, id: int32) -> { note: varchar(≤20)?, 
 natural_left.sql: at_most_one (org: int32, id: int32) -> { name: varchar(≤20), seats: int? }
 natural_more_columns.sql: at_most_one (org: int32, id: int32) -> { seats: int, plan: varchar(≤20) }
 nested_on_bare.sql: many () -> { id: int, y: varbinary(≤10) }
+nested_on_in.sql: at_most_one () -> { name: varchar(≤9), x: varchar(≤10) }
 nested_on_own.sql: many () -> { id: int, y: varbinary(≤10) }
+nested_on_tuple.sql: at_most_one () -> { name: varchar(≤9), cents: int }
 no_filter.sql: many () -> { name: varchar(≤20), seats: int }
 part_of_the_key.sql: many (org: int32, id: int32) -> { name: varchar(≤20), email: varchar(≤20) }
 right.sql: at_most_one (org: int32, id: int32) -> { name: varchar(≤20)?, seats: int }

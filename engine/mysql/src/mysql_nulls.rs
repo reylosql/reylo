@@ -545,17 +545,17 @@ fn parts(e: &Expr) -> Option<Vec<String>> {
 
 /// What an expression names, each column as its parts in lower case.
 #[derive(Default)]
-struct Names {
+pub(crate) struct Names {
     /// The columns it names outside its subqueries.
-    own: Vec<Vec<String>>,
+    pub own: Vec<Vec<String>>,
     /// Those its subqueries name, at any depth: their own, and those of the queries around them.
-    nested: Vec<Vec<String>>,
+    pub nested: Vec<Vec<String>>,
     /// The tables its subqueries read.
     tables: Vec<ast::ObjectName>,
 }
 
 /// What an expression names; `None` where it has a part this does not read.
-fn read(e: &Expr) -> Option<Names> {
+pub(crate) fn read(e: &Expr) -> Option<Names> {
     let mut names = Names::default();
     walk(e, &mut names).then_some(names)
 }
