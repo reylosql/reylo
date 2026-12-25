@@ -269,6 +269,13 @@ impl Tables {
         self.iter().find(|table| table.origin == name)
     }
 
+    /// A column, with its table, by the table's name as a prepare names an origin and its own in
+    /// lower case.
+    pub(crate) fn column(&self, table: &str, column: &str) -> Option<(&Table, &Column)> {
+        let table = self.origin(table)?;
+        Some((table, table.column(column)?))
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Table> {
         self.0.values().filter_map(|found| found.table())
     }

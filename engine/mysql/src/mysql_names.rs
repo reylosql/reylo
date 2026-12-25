@@ -9,6 +9,8 @@
 //! A server that folds names folds letters past ASCII too, comparing with `utf8mb3_tolower_ci`, so
 //! `Ä` and `ä` are one name there ([`may_match`]).
 
+use syntax::mysql::ast::{Select, SelectItem, SelectItemQualifiedWildcardKind};
+
 /// A table as a FROM or a column reference names it: its schema where the name gives one (`app.users`), and its own name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TableName<'a> {
@@ -41,6 +43,67 @@ pub(crate) fn column_reference(e: &syntax::mysql::ast::Expr) -> Option<(Option<T
         Expr::Nested(inner) => column_reference(inner),
         _ => None,
     }
+}
+
+/// What an item of a select list reads bare of the FROM: a column, or a wildcard's columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Read<'a> {
+    /// The FROM item it names (`p.id`, `p.*`), where it names one.
+    pub(crate) of: Option<TableName<'a>>,
+    /// Whether it is a wildcard.
+    pub(crate) wildcard: bool,
+}
+
+/// What an item of a select list reads bare: a column reference, renamed or in parentheses or not,
+/// or a wildcard. `None` for any other expression, a cast of a column and a variable among them.
+pub(crate) fn read(item: &SelectItem) -> Option<Read<'_>> {
+    match item {
+        SelectItem::Wildcard(_) => Some(Read { of: None, wildcard: true }),
+        SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => Some(Read { of: TableName::of(name), wildcard: true }),
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } if !crate::mysql::is_variable(e) => column_reference(e).map(|(of, _)| Read { of, wildcard: false }),
+        _ => None,
+    }
+}
+
+/// The items of a select list each of its result columns may be ([`items_at`]).
+pub(crate) struct Listed<'s> {
+    /// Per column, the item at its place, where that is known.
+    placed: Vec<Option<&'s SelectItem>>,
+    /// The items with no known place.
+    unplaced: Vec<&'s SelectItem>,
+}
+
+impl<'s> Listed<'s> {
+    /// The items the column at `position` may be.
+    pub(crate) fn at(&self, position: usize) -> &[&'s SelectItem] {
+        match &self.placed[position] {
+            Some(item) => std::slice::from_ref(item),
+            None => &self.unplaced,
+        }
+    }
+}
+
+/// The items of a select list each of its `count` result columns may be: the one at its place, or,
+/// where two wildcards leave the places between them unknown, each item that has none
+/// ([`reylo_engine_core::analysis::places`]).
+pub(crate) fn items_at(select: &Select, count: usize) -> Listed<'_> {
+    let wildcard = |item: &SelectItem| matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..));
+    let widths: Vec<Option<usize>> = select.projection.iter().map(|item| (!wildcard(item)).then_some(1)).collect();
+    let mut listed = Listed { placed: vec![None; count], unplaced: Vec::new() };
+    for (item, place) in select.projection.iter().zip(reylo_engine_core::analysis::places(&widths, count)) {
+        match place {
+            Some(place) => listed.placed[place].fill(Some(item)),
+            None => listed.unplaced.push(item),
+        }
+    }
+    listed
+}
+
+/// Whether two names of columns are one, which every server compares without regard to case, letter
+/// by letter and past ASCII too: `État` and `état`, but not `ΟΣ` and `ος`, whose last letters are two.
+pub(crate) fn same_column(a: &str, b: &str) -> bool {
+    let folded = |name: &str| name.chars().flat_map(char::to_lowercase).collect::<String>();
+    a.eq_ignore_ascii_case(b) || folded(a) == folded(b)
 }
 
 /// Whether two names may be one on some server: equal without regard to ASCII case, or, where
@@ -279,6 +342,13 @@ pub(crate) fn within_own_database(sql: &str, prefixes: &Prefixes, current: &Curr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_columns_name_is_folded_letter_by_letter() {
+        assert!(same_column("État", "état") && same_column("STATE", "state"));
+        // A capital sigma is `σ` wherever it stands, and a final one, `ς`, is another letter.
+        assert!(same_column("ΤΎΠΟΣ", "τύποσ") && !same_column("ΤΎΠΟΣ", "τύπος"));
+    }
 
     #[test]
     fn a_table_named_with_the_session_database_reads_as_its_bare_name() {

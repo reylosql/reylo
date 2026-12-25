@@ -15,7 +15,7 @@
 //! shows; and a key's column whose type the catalog does not give is no key's.
 
 use crate::mysql_tables::{data_type, Column, Table};
-use syntax::mysql::ast::{Expr, SelectItem, SetExpr, Statement};
+use syntax::mysql::ast::{SelectItem, SetExpr, Statement};
 
 /// Which values a key column holds, which a parameter's or a result column's type must hold too
 /// for it to take the key's ID type.
@@ -69,40 +69,24 @@ fn named(table: &str, column: &str) -> String {
     format!("{}.{}", quoted(table), quoted(column))
 }
 
-/// Which of a statement's result columns, by the names of the columns they read, read a column of a
-/// FROM item bare, so that the column the prepare names as its origin is the one whose values it
-/// holds: a select list's column reference, renamed or not, and a wildcard's columns, of a SELECT
-/// with no WITH and no set operation, whose origins the prepare names
-/// ([`crate::mysql_params::traced_from`]). Not a cast of one, which the prepare names the same origin
-/// for, nor a column a USING join merges, or any under a NATURAL one, which is either side's, but
-/// where the statement names its table (`p.id`, `p.*`).
+/// Which of a statement's result columns, by the names of the columns they read, hold the values of
+/// the one table's column they read: a select list's column reference ([`crate::mysql_names::read`])
+/// and a wildcard's columns, of a SELECT with no WITH and no set operation. Not a cast of one, which
+/// the prepare names the same origin for, nor a column a USING join merges, or any under a NATURAL
+/// one, which stands for both sides', but where the statement names its table.
 pub(crate) fn bare_columns(statement: &Statement, columns: &[&str]) -> Vec<bool> {
-    let mut out = vec![false; columns.len()];
-    let Statement::Query(q) = statement else { return out };
-    let SetExpr::Select(select) = q.body.as_ref() else { return out };
+    let none = || vec![false; columns.len()];
+    let Statement::Query(q) = statement else { return none() };
+    let SetExpr::Select(select) = q.body.as_ref() else { return none() };
     if q.with.is_some() {
-        return out;
+        return none();
     }
     let (mut using, mut natural) = (Vec::new(), false);
     select.from.iter().for_each(|item| crate::mysql_nulls::merged(item, &mut using, &mut natural));
     let own = |name: &str| !natural && !using.iter().any(|merged| merged.eq_ignore_ascii_case(name));
-    let widths: Vec<Option<usize>> = select.projection.iter().map(|item| (!matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))).then_some(1)).collect();
-    for (item, place) in select.projection.iter().zip(reylo_engine_core::analysis::places(&widths, columns.len())) {
-        let Some(place) = place else { continue };
-        for i in place {
-            out[i] = match item {
-                SelectItem::Wildcard(_) => own(columns[i]),
-                SelectItem::QualifiedWildcard(..) => true,
-                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => match e {
-                    Expr::Identifier(name) => own(&name.value) && !crate::mysql::is_variable(e),
-                    Expr::CompoundIdentifier(parts) => parts.len() > 1,
-                    _ => false,
-                },
-                _ => false,
-            };
-        }
-    }
-    out
+    let bare = |item: &&SelectItem, name: &str| crate::mysql_names::read(item).is_some_and(|read| read.of.is_some() || own(name));
+    let listed = crate::mysql_names::items_at(select, columns.len());
+    columns.iter().enumerate().map(|(position, name)| listed.at(position).iter().all(|item| bare(item, name))).collect()
 }
 
 /// A name as a key's name writes it: as it is where it is a plain identifier, else in backquotes,
@@ -181,7 +165,7 @@ mod tests {
     fn a_result_column_is_bare_where_the_select_list_reads_a_column_whole() {
         let named = |sql: &str, columns: &[&str]| bare_columns(&crate::mysql::parse_default(sql).unwrap().remove(0), columns);
         let bare = |sql: &str, count: usize| named(sql, &vec!["id"; count]);
-        assert_eq!(bare("select id, p.writer as w, cast(id as signed), id + 0, (id), @v, 1 from posts p", 7), [true, true, false, false, false, false, false]);
+        assert_eq!(bare("select id, p.writer as w, cast(id as signed), id + 0, (id), @v, 1 from posts p", 7), [true, true, false, false, true, false, false]);
         assert_eq!(bare("select *, id from posts", 3), [true, true, true]);
         assert_eq!(bare("select p.*, a.id from posts p join authors a on a.id = p.writer", 3), [true, true, true]);
         // A USING or NATURAL join merges a column under its bare name, at any depth.
@@ -192,8 +176,10 @@ mod tests {
         assert_eq!(named("select * from posts p join authors a using (id)", &["id", "writer", "name"]), [false, true, true]);
         assert_eq!(named("select p.* from posts p join authors a using (id)", &["id", "writer"]), [true, true]);
         assert_eq!(named("select writer, p.* from posts p natural join authors a", &["writer", "id"]), [false, true]);
-        // Two wildcards' places are unknown, and so is a set operation's or a WITH's origin.
-        assert_eq!(bare("select *, * from posts", 4), [false; 4]);
+        // Between two wildcards a column may be any item there, an expression too.
+        assert_eq!(bare("select id + 0, p.*, id, a.* from posts p join authors a on a.id = p.writer", 6), [false, true, true, true, true, true]);
+        assert_eq!(bare("select id, p.*, id + 0, a.*, id from posts p join authors a on a.id = p.writer", 6), [true, false, false, false, false, true]);
+        // A set operation's or a WITH's origin is not known.
         assert_eq!(bare("select id from posts union select id from authors", 1), [false]);
         assert_eq!(bare("with t as (select id from posts) select id from t", 1), [false]);
         assert_eq!(bare("insert into posts (id) values (1)", 0), Vec::<bool>::new());

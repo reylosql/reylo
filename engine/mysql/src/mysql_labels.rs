@@ -3,7 +3,8 @@
 //!
 //! - Through a derived table or a WITH query the column keeps the ENUM or SET flag, and its origin
 //!   is the base table with the derived column's own name (`select x.r from (select role as r from
-//!   users) x` reads `users.r`), which may be another column of that table or none.
+//!   users) x` reads `users.r`), which may be another column of that table or none. So does a
+//!   wildcard's column of a view the server materializes.
 //! - A UNION is a VARCHAR with no flag, though each of its rows is a row of one of its sides.
 //!
 //! So the engine follows the column down the tree itself: in a query block, the item at its
@@ -20,9 +21,10 @@
 
 use crate::api::{MysqlColumn, MysqlDescribe, Scope};
 use crate::host::{as_str, Host, Lazy};
-use crate::mysql_names::{column_reference, Reads, TableName};
+use crate::mysql::Views;
+use crate::mysql_names::{column_reference, same_column, Read, Reads, TableName};
 use crate::types::Type;
-use syntax::mysql::ast::{Cte, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, TableFactor, TableWithJoins, With};
+use syntax::mysql::ast::{Cte, ObjectNamePart, Query, Select, SelectItem, SetExpr, SetOperator, TableFactor, TableWithJoins, With};
 
 /// How many derived tables, WITH queries and UNION sides deep a column is followed.
 const MAX_DEPTH: usize = 8;
@@ -70,8 +72,8 @@ impl Labels {
 
 /// Per result column of `q`, as the server describes it (`raw`), the type with the labels of the
 /// ENUM or SET columns it reads itself, where the server's own type lacks them; `None` for every
-/// other column.
-pub(crate) fn columns(q: &Query, raw: &MysqlDescribe, host: &Host) -> Lazy<Vec<Option<Type>>> {
+/// other column. `views`: the views it may read, `None` where the server refused to list them.
+pub(crate) fn columns(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, host: &Host) -> Lazy<Vec<Option<Type>>> {
     if crate::mysql_derived::with_outlives_operand(q) || crate::mysql_derived::with_rebound(q) {
         return Some(vec![None; raw.columns.len()]);
     }
@@ -85,7 +87,7 @@ pub(crate) fn columns(q: &Query, raw: &MysqlDescribe, host: &Host) -> Lazy<Vec<O
             out.push(None);
             continue;
         }
-        let traced = match trace(q, position, Some(c), host, 0) {
+        let traced = match trace(q, position, Some(raw), views, host, 0) {
             Some(traced) => traced,
             None => {
                 pending = true;
@@ -131,16 +133,16 @@ fn holds_set_operation(q: &Query) -> bool {
 }
 
 /// The labels the column at `position` of `q` holds, a query whose WITH holds every WITH query in
-/// scope. `described` is the server's description of the column where the caller has it. The
+/// scope. `described` is the server's description of `q` where the caller has it. The
 /// outer `None` is a describe or a catalog query still to be answered.
-fn trace(q: &Query, position: usize, described: Option<&MysqlColumn>, host: &Host, depth: usize) -> Lazy<Option<Labels>> {
+fn trace(q: &Query, position: usize, described: Option<&MysqlDescribe>, views: Option<&Views>, host: &Host, depth: usize) -> Lazy<Option<Labels>> {
     if depth > MAX_DEPTH {
         return Some(None);
     }
     match q.body.as_ref() {
-        SetExpr::Select(select) => select_column(q, select, position, described, host, depth),
+        SetExpr::Select(select) => select_column(q, select, position, described, views, host, depth),
         SetExpr::Query(inner) => match crate::mysql_derived::standalone(inner, q.with.as_ref()) {
-            Some(inner) => trace(&inner, position, None, host, depth + 1),
+            Some(inner) => trace(&inner, position, None, views, host, depth + 1),
             None => Some(None),
         },
         SetExpr::SetOperation { op: SetOperator::Union, .. } => {
@@ -150,7 +152,7 @@ fn trace(q: &Query, position: usize, described: Option<&MysqlColumn>, host: &Hos
             let mut pending = false;
             for side in sides {
                 let side = Query { body: Box::new(side.clone()), order_by: None, limit_clause: None, fetch: None, locks: Vec::new(), for_clause: None, ..q.clone() };
-                match trace(&side, position, None, host, depth + 1) {
+                match trace(&side, position, None, views, host, depth + 1) {
                     Some(Some(labels)) => found.push(labels),
                     Some(None) => return Some(None),
                     None => pending = true,
@@ -174,22 +176,6 @@ fn union_sides<'a>(b: &'a SetExpr, out: &mut Vec<&'a SetExpr>) {
             union_sides(right, out);
         }
         other => out.push(other),
-    }
-}
-
-/// The column an item of a select list references, if it is one.
-fn reference_of(item: &SelectItem) -> Option<(Option<TableName<'_>>, &str)> {
-    match item {
-        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => column_reference(e),
-        _ => None,
-    }
-}
-
-/// The FROM item a select list of one qualified wildcard names (`d.*`, `app.users.*`).
-fn lone_qualifier(select: &Select) -> Option<TableName<'_>> {
-    match select.projection.as_slice() {
-        [SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _)] => TableName::of(name),
-        _ => None,
     }
 }
 
@@ -268,55 +254,62 @@ fn items(q: &Query, select: &Select) -> Vec<(String, Item)> {
 
 /// The labels of the column at `position` of a query block: the column it references, in each
 /// FROM item that may hold it.
-fn select_column(q: &Query, select: &Select, position: usize, described: Option<&MysqlColumn>, host: &Host, depth: usize) -> Lazy<Option<Labels>> {
+fn select_column(q: &Query, select: &Select, position: usize, described: Option<&MysqlDescribe>, views: Option<&Views>, host: &Host, depth: usize) -> Lazy<Option<Labels>> {
     // The server's own description of the column, which says what the name resolved to: the
     // catalog lists a table a TEMPORARY table of the same name hides from this session.
-    let column = match described {
-        Some(c) => c.clone(),
+    let asked;
+    let described = match described {
+        Some(described) => described,
         None => match host.describe(&q.to_string())? {
-            Ok(d) => match d.columns.get(position) {
-                Some(c) => c.clone(),
-                None => return Some(None),
-            },
+            Ok(described) => {
+                asked = described;
+                &asked
+            }
             Err(_) => return Some(None),
         },
     };
-    let wildcards = select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)));
-    // The column's qualifier and name: the item at its position, or behind a wildcard, which
-    // spreads no expression, the name the server gives as its origin, in the one FROM item a lone
-    // `d.*` names, else in any.
-    let (qualifier, name): (Option<TableName<'_>>, String) = if !wildcards {
-        let Some((qualifier, name)) = select.projection.get(position).and_then(reference_of) else { return Some(None) };
-        (qualifier, name.to_string())
-    } else {
-        if !select.projection.iter().all(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)) || reference_of(i).is_some()) {
-            return Some(None);
-        }
-        let Some(name) = column.org_name.clone().filter(|n| !n.is_empty()) else { return Some(None) };
-        (lone_qualifier(select), name)
+    let Some(column) = described.columns.get(position) else { return Some(None) };
+    let listed = crate::mysql_names::items_at(select, described.columns.len());
+    let listed = listed.at(position);
+    let Some(reads) = listed.iter().map(|item| crate::mysql_names::read(item)).collect::<Option<Vec<Read>>>() else { return Some(None) };
+    // The column's name: the reference's own, or behind a wildcard the name the server gives as its
+    // origin.
+    let name = match listed {
+        [SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }] => column_reference(e).map(|(_, name)| name),
+        _ => column.org_name.as_deref().filter(|name| !name.is_empty()),
     };
+    let Some(name) = name else { return Some(None) };
+    // The FROM items the column may be of: the one its item names, or each where it names none.
     let items = items(q, select);
-    let candidates: Vec<&(String, Item)> = match &qualifier {
-        Some(qualifier) => match named(&items, qualifier) {
-            Some(i) => vec![&items[i]],
-            None => return Some(None),
-        },
-        None => from_origin(&items, &column),
-    };
+    let mut of = vec![false; items.len()];
+    for read in &reads {
+        match read.of.map(|qualifier| named(&items, &qualifier)) {
+            Some(Some(i)) => of[i] = true,
+            Some(None) => return Some(None),
+            None => of.fill(true),
+        }
+    }
+    let items: Vec<(String, Item)> = items.into_iter().zip(of).filter(|(_, of)| *of).map(|(item, _)| item).collect();
+    let mut candidates = from_origin(&items, column);
+    // A wildcard's column of a view MySQL materializes names the view's base table as its origin, as
+    // a derived table's does, so beside a view it may be any of theirs.
+    if reads.iter().any(|read| read.wildcard) && may_hold_a_view(&items, &candidates, views) {
+        candidates = items.iter().collect();
+    }
     let mut found = Vec::new();
     let mut pending = false;
     for (_, item) in candidates {
         let labels = match item {
             Item::Unknown => return Some(None),
-            Item::Table { schema, table, .. } => match table_column(schema.as_deref(), table, &name, host) {
+            Item::Table { schema, table, .. } => match table_column(schema.as_deref(), table, name, host) {
                 Some(Column::Labelled(labels)) if labels.flagged(column.flags) => Some(Some(labels)),
-                Some(Column::Absent) if qualifier.is_none() => continue,
+                Some(Column::Absent) => continue,
                 Some(_) => Some(None),
                 None => None,
             },
-            Item::Query(inner, listed) => match inner_position(inner, listed, &name, host) {
-                Some(Found::At(i)) => trace(inner, i, None, host, depth + 1),
-                Some(Found::Absent) if qualifier.is_none() => continue,
+            Item::Query(inner, listed) => match inner_position(inner, listed, name, host) {
+                Some(Found::At(i)) => trace(inner, i, None, views, host, depth + 1),
+                Some(Found::Absent) => continue,
                 Some(_) => Some(None),
                 None => None,
             },
@@ -371,6 +364,15 @@ fn from_origin<'i>(items: &'i [(String, Item)], column: &MysqlColumn) -> Vec<&'i
     items.iter().enumerate().filter(|(i, (_, item))| tables.contains(i) || !matches!(item, Item::Table { .. })).map(|(_, item)| item).collect()
 }
 
+/// Whether a table of the FROM that is none of `of` is a view, or may be where the server would not
+/// list them.
+fn may_hold_a_view(items: &[(String, Item)], of: &[&(String, Item)], views: Option<&Views>) -> bool {
+    items.iter().filter(|item| !of.iter().any(|kept| std::ptr::eq(*kept, *item))).any(|(_, item)| match item {
+        Item::Table { schema, table, .. } => views.is_none_or(|views| views.table(schema.as_deref(), table)),
+        _ => false,
+    })
+}
+
 /// Where a derived table's or a WITH query's query has the column `name`: by its column list, or
 /// by the names the server gives its columns.
 enum Found {
@@ -384,10 +386,10 @@ enum Found {
 fn inner_position(inner: &Query, listed: &[String], name: &str, host: &Host) -> Lazy<Found> {
     let at = |position: Option<usize>| position.map_or(Found::Absent, Found::At);
     if !listed.is_empty() {
-        return Some(at(listed.iter().position(|c| c.eq_ignore_ascii_case(name))));
+        return Some(at(listed.iter().position(|c| same_column(c, name))));
     }
     Some(match host.describe(&inner.to_string())? {
-        Ok(d) => at(d.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name))),
+        Ok(d) => at(d.columns.iter().position(|c| same_column(&c.name, name))),
         Err(_) => Found::Unknown,
     })
 }
@@ -426,7 +428,7 @@ fn table_column(schema: Option<&str>, table: &str, column: &str, host: &Host) ->
     if rows.is_empty() {
         return Some(Column::Unknown);
     }
-    let Some(row) = rows.iter().find(|row| row.first().and_then(as_str).is_some_and(|c| c.eq_ignore_ascii_case(column))) else { return Some(Column::Absent) };
+    let Some(row) = rows.iter().find(|row| row.first().and_then(as_str).is_some_and(|c| same_column(c, column))) else { return Some(Column::Absent) };
     let Some(column_type) = row.get(1).and_then(as_str) else { return Some(Column::Other) };
     let lower = column_type.to_ascii_lowercase();
     let labels = crate::mysql_types::labels(column_type);
@@ -464,7 +466,7 @@ mod tests {
             let mut answers: std::collections::HashMap<String, crate::api::Answer> = Default::default();
             for _ in 0..8 {
                 let host = Host::new(&answers);
-                if let Some(found) = columns(&q, &raw, &host) {
+                if let Some(found) = columns(&q, &raw, Some(&Views::default()), &host) {
                     return found[0].as_ref().map(Type::short);
                 }
                 for need in host.needs() {

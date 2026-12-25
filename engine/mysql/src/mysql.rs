@@ -96,13 +96,18 @@ impl Views {
         self.of.iter().any(|(s, t)| self.one(t, table) && schema.is_none_or(|schema| self.one(s, schema)))
     }
 
+    /// Whether `table` is a view in `schema`, or in the session's database where it is `None`.
+    pub(crate) fn table(&self, schema: Option<&str>, table: &str) -> bool {
+        self.viewed(schema.or(self.own.as_ref().map(crate::mysql_names::Current::name)), table)
+    }
+
     /// Whether a table a statement names is a view: one of its name in the schema the name gives,
     /// or the session's database where it gives none.
     pub(crate) fn names(&self, name: &ast::ObjectName) -> bool {
         let parts: Option<Vec<&str>> = name.0.iter().map(|part| part.as_ident().map(|ident| ident.value.as_str())).collect();
         match parts.as_deref() {
-            Some([table]) => self.viewed(self.own.as_ref().map(crate::mysql_names::Current::name), table),
-            Some([.., schema, table]) => self.viewed(Some(*schema), table),
+            Some([table]) => self.table(None, table),
+            Some([.., schema, table]) => self.table(Some(*schema), table),
             _ => false,
         }
     }
@@ -530,11 +535,9 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         None => Default::default(),
     };
     // The table column a result column reads itself, where the prepare's origin is it, with its table.
-    let traced = parsed.as_ref().and_then(crate::mysql_params::traced_from);
-    let origin_of = |c: &crate::api::MysqlColumn| {
-        let (table, column) = (c.org_table.as_deref()?, c.org_name.as_deref()?);
-        traced.as_ref()?.iter().any(|t| t.eq_ignore_ascii_case(table)).then(|| typed.column(table, column)).flatten()
-    };
+    let traced = parsed.as_ref().and_then(crate::mysql_params::traced);
+    let listed = traced.as_ref().map(|traced| crate::mysql_names::items_at(traced.select, raw.columns.len()));
+    let origin_of = |position: usize, c: &crate::api::MysqlColumn| traced.as_ref()?.origin(&typed.tables, listed.as_ref()?.at(position), c);
     // One that reads a key's column bare holds that key's values ([`crate::mysql_ids`]), where its
     // type holds them too.
     let bare = parsed.as_ref().map(|statement| crate::mysql_ids::bare_columns(statement, &raw.columns.iter().map(|c| c.org_name.as_deref().unwrap_or_default()).collect::<Vec<_>>())).unwrap_or_default();
@@ -594,7 +597,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     // The labels of the ENUM and SET columns a column reads through derived tables, WITH queries
     // and UNIONs, which the prepare does not give (`mysql_labels`).
     let traced_labels = match &parsed {
-        Some(Statement::Query(q)) => crate::mysql_labels::columns(q, &raw, host)?,
+        // A set operation's own columns have no origin, but a side of it may still read a view.
+        Some(Statement::Query(q)) => crate::mysql_labels::columns(q, &raw, Views::asked(host, read.as_ref())?.as_ref(), host)?,
         _ => Vec::new(),
     };
     // The constants each column holds, where the query writes nothing else into it.
@@ -604,7 +608,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         .iter()
         .enumerate()
         .map(|(position, c)| {
-            let origin = origin_of(c);
+            let origin = origin_of(position, c);
             let declared = origin.and_then(|(table, column)| crate::mysql_params::declared(table, column));
             // A table's own column is of its type whatever is bound, narrowed by its definition.
             let ty = settled.get(position).cloned().flatten().unwrap_or_else(|| defined_type(c, views.as_ref(), origin.and_then(|(_, column)| column.charset.as_deref())));
@@ -3116,7 +3120,7 @@ fn written_types(typed: &crate::mysql_params::Typed, host: &Host) -> Lazy<HashMa
             None => pending = true,
             Some(Ok(described)) => {
                 for (c, column) in described.columns.iter().zip(columns) {
-                    let charset = typed.column(table, column).and_then(|(_, column)| column.charset.as_deref());
+                    let charset = typed.tables.column(table, column).and_then(|(_, column)| column.charset.as_deref());
                     read.insert((*table, *column), defined_type(c, Some(&no_views), charset));
                 }
             }
@@ -3684,78 +3688,35 @@ fn other_columns(database: &str, table: &str, host: &Host) -> Lazy<Option<Vec<St
     Some((!rows.is_empty()).then(|| rows.iter().filter_map(|row| row.first().and_then(as_str)).map(str::to_string).collect()))
 }
 
-/// Per result column, the canonical schema of the values a CHECK's `json_schema_valid` lets into
-/// the JSON column it reads ([`crate::schema_type`]), where the prepare's origin of the column is
-/// the column itself ([`traced_tables`]).
+/// Per result column, the canonical schema of the values a CHECK lets into the JSON column it reads
+/// ([`document`]), where it reads a table's column bare, whatever the select list holds beside it.
 fn documents(statement: Option<&Statement>, raw: &MysqlDescribe, host: &Host) -> Lazy<Vec<Option<Value>>> {
-    let none = || Some(vec![None; raw.columns.len()]);
-    let Some(Statement::Query(q)) = statement else { return none() };
-    let Some(tables) = traced_tables(q) else { return none() };
-    let wanted: Vec<(usize, String, String)> = raw
-        .columns
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| {
-            let (table, column) = (c.org_table.as_deref()?, c.org_name.as_deref()?);
-            let read = c.r#type == 245 && !column.is_empty() && tables.iter().any(|t| t.eq_ignore_ascii_case(table));
-            read.then(|| (i, table.to_string(), column.to_ascii_lowercase()))
-        })
-        .collect();
-    if wanted.is_empty() {
-        return none();
-    }
-    let tables = crate::mysql_tables::of(host, &tables)?;
-    let mut schemas: HashMap<(String, String), Vec<(String, &[&crate::schema_type::Validator])>> = HashMap::new();
-    for table in tables.iter() {
-        for (column, schema) in table.checks.iter().flat_map(|clause| check_documents(clause)) {
-            // A schema that names a key twice in one object narrows nothing: MySQL's validator
-            // reads the first, and the engine's reading the last.
-            if repeats_key(&schema) {
-                continue;
-            }
-            schemas.entry((table.origin.clone(), column.to_ascii_lowercase())).or_default().push((schema, &[&crate::schema_type::MYSQL]));
-        }
-    }
-    let mut out = vec![None; raw.columns.len()];
-    for (i, table, column) in wanted {
-        if let Some(texts) = schemas.get(&(table, column)) {
-            out[i] = crate::schema_type::checked_type(texts);
-        }
-    }
-    Some(out)
+    let json = |c: &crate::api::MysqlColumn| c.r#type == 245 && c.org_table.as_ref().is_some_and(|table| !table.is_empty());
+    let Some(traced) = statement.and_then(crate::mysql_params::traced).filter(|_| raw.columns.iter().any(json)) else { return Some(vec![None; raw.columns.len()]) };
+    let names: Vec<String> = traced.from.iter().map(|(_, table)| table.to_string()).collect();
+    let tables = crate::mysql_tables::of(host, &names)?;
+    let listed = crate::mysql_names::items_at(traced.select, raw.columns.len());
+    let read = |(position, c): (usize, &crate::api::MysqlColumn)| {
+        let items = listed.at(position);
+        let bare = json(c) && items.iter().all(|item| crate::mysql_names::read(item).is_some());
+        let (table, column) = traced.origin(&tables, items, c).filter(|_| bare)?;
+        document(table, column)
+    };
+    Some(raw.columns.iter().enumerate().map(read).collect())
 }
 
-/// The tables of a SELECT whose columns' origins in the prepare are the columns themselves: one
-/// with no WITH and no set operation, every item a column or a `*`, over tables named without a
-/// schema. Through a derived table or a WITH query MySQL gives the base table and the derived
-/// column's own name as a column's origin (`select doc from (select other as doc from o) s` reads
-/// `o.doc`), and an expression's origin is not its value's; a view's columns name the view, which
-/// has no CHECK.
-fn traced_tables(q: &Query) -> Option<Vec<String>> {
-    fn column(e: &Expr) -> bool {
-        match e {
-            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
-            Expr::Nested(inner) => column(inner),
-            _ => false,
-        }
-    }
-    if q.with.is_some() {
-        return None;
-    }
-    let SetExpr::Select(select) = q.body.as_ref() else { return None };
-    let items = select.projection.iter().all(|item| match item {
-        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => column(e),
-        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => true,
-        _ => false,
-    });
-    if !items {
-        return None;
-    }
-    table_names(&select.from)
+/// The canonical schema of the values the CHECKs of `table` that call `json_schema_valid` on `column`,
+/// a JSON column, let into it ([`crate::schema_type`]).
+fn document(table: &crate::mysql_tables::Table, column: &crate::mysql_tables::Column) -> Option<Value> {
+    let checked = table.checks.iter().flat_map(|clause| check_documents(clause)).filter(|(name, _)| name.eq_ignore_ascii_case(&column.name));
+    // A schema that names a key twice in one object narrows nothing: MySQL's validator reads the
+    // first, and the engine's reading the last.
+    let schemas: Vec<(String, &[&crate::schema_type::Validator])> = checked.filter(|(_, schema)| !repeats_key(schema)).map(|(_, schema)| (schema, &[&crate::schema_type::MYSQL][..])).collect();
+    crate::schema_type::checked_type(&schemas)
 }
 
 /// The tables of a FROM that names nothing but tables, each without a schema; `None` for any other
-/// FROM. A column's origin in a prepare over such a FROM is the column itself ([`traced_tables`]).
+/// FROM.
 pub(crate) fn table_names(from: &[TableWithJoins]) -> Option<Vec<String>> {
     let mut tables = Vec::new();
     for from in from {

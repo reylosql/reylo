@@ -67,25 +67,64 @@ pub(crate) fn prefetch(statement: &Statement, names: &Names, host: &Host) {
 }
 
 /// The tables whose columns [`typed`] reads: those a parameter is written to or compared with,
-/// and those whose columns the result columns read ([`traced_from`]).
+/// and those whose columns the result columns read ([`traced`]).
 fn typed_tables(statement: &Statement, names: &Names) -> Vec<String> {
     let mut tables = written_tables(&typed_targets(statement, names));
     tables.extend(written_tables(&filled(statement, names, Fill::Bare)));
-    tables.extend(traced_from(statement).unwrap_or_default());
+    tables.extend(traced(statement).into_iter().flat_map(|traced| traced.from).map(|(_, table)| table.to_string()));
     tables.sort();
     tables.dedup();
     tables
 }
 
-/// The tables of a SELECT whose result columns' origins in the prepare are the columns
-/// themselves: one with no WITH and no set operation, over tables (or views) of the current schema
-/// alone. Through a derived table or a WITH query MySQL gives the base table and the derived
-/// column's own name as a column's origin (`select doc from (select other as doc from o) s` reads
-/// `o.doc`), which may be another column of that table; an expression has no origin.
-pub(crate) fn traced_from(statement: &Statement) -> Option<Vec<String>> {
-    fn factors(factor: &TableFactor, out: &mut Vec<String>) -> Option<()> {
+/// A SELECT whose result columns' origins in the prepare are the columns themselves
+/// ([`traced`]).
+pub(crate) struct Traced<'s> {
+    pub(crate) select: &'s ast::Select,
+    /// The tables of its FROM, each with the name its columns are qualified by.
+    pub(crate) from: Vec<(&'s str, &'s str)>,
+}
+
+impl Traced<'_> {
+    /// The column of `tables` a result column reads, with its table, where the prepare's origin of it
+    /// is that column. `items` are those of the select list it may be ([`crate::mysql_names::items_at`]).
+    /// Not one a wildcard may spread from a view with a column of that name: of a view MySQL
+    /// materializes, a wildcard's column names the view's base table with the view's own name for the
+    /// column (`v.*` of `select other as doc from t group by …` names `t.doc`), as a derived table's
+    /// does. A view's column the select list names has the view for its origin.
+    pub(crate) fn origin<'t>(&self, tables: &'t mysql_tables::Tables, items: &[&ast::SelectItem], c: &crate::api::MysqlColumn) -> Option<(&'t Table, &'t Column)> {
+        let (origin, name) = (c.org_table.as_deref()?, c.org_name.as_deref()?.to_ascii_lowercase());
+        let views = |table: &str| tables.get(table).is_some_and(|table| table.is_view() && table.origin != origin && table.column(&name).is_some());
+        if !self.from.iter().any(|(_, table)| table.eq_ignore_ascii_case(origin)) || self.spread(items).into_iter().any(views) {
+            return None;
+        }
+        tables.column(origin, &name)
+    }
+
+    /// The tables whose columns a wildcard among `items` may spread: the one it names, or every one.
+    fn spread(&self, items: &[&ast::SelectItem]) -> Vec<&str> {
+        let mut out = Vec::new();
+        for read in items.iter().filter_map(|item| crate::mysql_names::read(item)).filter(|read| read.wildcard) {
+            let named = read.of.and_then(|of| crate::mysql_names::item(self.from.iter().map(|(name, _)| *name), of.table));
+            out.extend(named.map_or(self.from.as_slice(), |i| &self.from[i..=i]).iter().map(|(_, table)| *table));
+        }
+        out
+    }
+}
+
+/// A SELECT whose result columns' origins in the prepare are the columns themselves: one with no
+/// WITH and no set operation, over tables (or views) of the current schema alone. Through a derived
+/// table or a WITH query MySQL gives the base table and the derived column's own name as a column's
+/// origin (`select doc from (select other as doc from o) s` reads `o.doc`), which may be another
+/// column of that table, as it does for a view's column under a wildcard ([`Traced::origin`]); an
+/// expression has no origin.
+pub(crate) fn traced(statement: &Statement) -> Option<Traced<'_>> {
+    fn factors<'s>(factor: &'s TableFactor, out: &mut Vec<(&'s str, &'s str)>) -> Option<()> {
         match factor {
-            TableFactor::Table { name, args: None, .. } => out.push(table_name(name)?),
+            TableFactor::Table { name, alias, args: None, .. } => {
+                let [ast::ObjectNamePart::Identifier(table)] = name.0.as_slice() else { return None };
+                out.push((alias.as_ref().map_or(&table.value, |alias| &alias.name.value), &table.value));
+            }
             TableFactor::NestedJoin { table_with_joins, .. } => {
                 factors(&table_with_joins.relation, out)?;
                 for join in &table_with_joins.joins {
@@ -101,14 +140,14 @@ pub(crate) fn traced_from(statement: &Statement) -> Option<Vec<String>> {
         return None;
     }
     let SetExpr::Select(select) = q.body.as_ref() else { return None };
-    let mut tables = Vec::new();
-    for from in &select.from {
-        factors(&from.relation, &mut tables)?;
-        for join in &from.joins {
-            factors(&join.relation, &mut tables)?;
+    let mut from = Vec::new();
+    for item in &select.from {
+        factors(&item.relation, &mut from)?;
+        for join in &item.joins {
+            factors(&join.relation, &mut from)?;
         }
     }
-    Some(tables)
+    Some(Traced { select, from })
 }
 
 /// The parameters written whole to a column or compared whole with one, each with that column.
@@ -132,16 +171,8 @@ pub(crate) struct Typed {
     /// Per parameter whose every use is bare, written whole to a column or compared with one for
     /// equality ([`Compare::Equal`]), the one key all those columns hold, with its family.
     pub identities: HashMap<String, (String, crate::mysql_ids::Family)>,
-    /// The tables of those columns, and those the result columns read ([`traced_from`]).
-    tables: mysql_tables::Tables,
-}
-
-impl Typed {
-    /// A column of those tables, by its table and its own name as a prepare names a column's origin.
-    pub(crate) fn column(&self, table: &str, column: &str) -> Option<(&Table, &Column)> {
-        let table = self.tables.origin(table)?;
-        Some((table, table.column(&column.to_ascii_lowercase())?))
-    }
+    /// The tables of those columns, and those the result columns read ([`traced`]).
+    pub tables: mysql_tables::Tables,
 }
 
 /// The type a column's definition gives where a prepare says less of it: a BIGINT's 64 bits, a
@@ -282,7 +313,7 @@ fn compared(statement: &Statement, names: &Names, mode: Compare) -> Vec<(String,
     }
     // A bare name over a join takes the columns of every table in it, which only a SELECT whose
     // columns are traced to its tables reads whatever its parameters ([`typed_tables`]).
-    if traced_from(statement).is_none() {
+    if traced(statement).is_none() {
         out.retain(|(_, _, target)| !matches!(target, Target::Among(..)));
     }
     out
