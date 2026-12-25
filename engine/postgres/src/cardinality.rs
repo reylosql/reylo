@@ -5606,25 +5606,24 @@ mod tests {
         b.functions.extend(["decode", "sha256", "convert_to", "digest", "substring", "set_masklen", "network"].map(String::from));
         b.unique_keys.insert("b".into(), vec![vec!["h".into()], vec!["ip".into()], vec!["net".into()]]);
         b.column_types.insert("b".into(), [("h".to_string(), oid::BYTEA), ("ip".to_string(), oid::INET), ("net".to_string(), oid::CIDR)].into_iter().collect());
-        let named = ["h = decode($1, 'hex')", "h = sha256(convert_to($1, 'UTF8'))", "h = '\\x00'::bytea", "ip = $1::inet", "ip = $1::cidr", "net = $1::inet"];
+        let casts = ["h = '\\x00'::bytea", "ip = $1::inet", "ip = $1::cidr", "net = $1::inet"];
+        let calls = ["h = decode($1, 'hex')", "h = sha256(convert_to($1, 'UTF8'))"];
         let unnamed = ["h = digest($1, 'sha256')", "h = substring($1::bytea from 1 for 2)", "ip = set_masklen($1::inet, 8)", "net = network($1::inet)"];
-        for value in named.iter().chain(&unnamed) {
-            assert!(at(&format!("select 1 from b where {value}"), &b).is_ok(), "{value}");
-        }
-        let cast_from = |ty: u32| vec![json!("implicit"), serde_json::Value::Null, serde_json::Value::Null, json!(ty), serde_json::Value::Null];
-        b.overloads = catalog_of([oid::BYTEA, oid::INET, oid::CIDR].map(cast_from).to_vec());
-        let only_named = |b: &Catalog| {
-            for value in named {
-                assert!(at(&format!("select 1 from b where {value}"), b).is_ok(), "{value}");
-            }
-            for value in unnamed {
-                assert!(at(&format!("select 1 from b where {value}"), b).is_err(), "{value}");
+        let bounds = |values: &[&str], b: &Catalog, one: bool| {
+            for value in values {
+                assert_eq!(at(&format!("select 1 from b where {value}"), b).is_ok(), one, "{value}");
             }
         };
-        only_named(&b);
+        bounds(&[&casts[..], &calls, &unnamed].concat(), &b, true);
+        // The cast may also run on what a call takes, so beside one no call's type is named.
+        let cast_from = |ty: u32| vec![json!("implicit"), serde_json::Value::Null, serde_json::Value::Null, json!(ty), serde_json::Value::Null];
+        b.overloads = catalog_of([oid::BYTEA, oid::INET, oid::CIDR].map(cast_from).to_vec());
+        bounds(&casts, &b, true);
+        bounds(&[&calls[..], &unnamed].concat(), &b, false);
         b.equality_shadowed = true;
         b.overloads = catalog_of(vec![opaque, builtin(oid::BYTEA, oid::BYTEA), builtin(oid::INET, oid::INET)]);
-        only_named(&b);
+        bounds(&[&casts[..], &calls].concat(), &b, true);
+        bounds(&unnamed, &b, false);
     }
 
     #[test]
