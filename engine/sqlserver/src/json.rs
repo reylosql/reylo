@@ -39,6 +39,8 @@ pub enum Json {
     Tuple { items: Vec<Json>, skips_nulls: bool, nullable: bool },
     /// A SQL value written as JSON: column `index` of probe `probe`.
     Value { probe: usize, index: usize, outer_sets: bool },
+    /// The NULL the statement writes there.
+    Null,
     /// JSON nothing types, as `json_query` of a text column.
     Any { nullable: bool },
     /// JSON written as a string inside a document, as a `without_array_wrapper` subquery is.
@@ -171,6 +173,9 @@ fn probe_sql(l: &Level, values: &[Expr]) -> String {
 impl Builder<'_> {
     /// The value `e` adds to `level`'s probe, which this call makes where the level has none yet.
     fn value(&mut self, e: &Expr, level: &mut Level) -> Json {
+        if matches!(e, Expr::Value(v) if v.value == Value::Null) {
+            return Json::Null;
+        }
         let at = match level.probe {
             Some(at) => at,
             None => {
@@ -413,7 +418,7 @@ impl Json {
     pub fn nullable(&self) -> bool {
         match self {
             Json::Object { nullable, .. } | Json::Record { nullable, .. } | Json::Tuple { nullable, .. } | Json::Array { nullable, .. } | Json::Any { nullable } | Json::Text { nullable } => *nullable,
-            Json::Value { .. } => true,
+            Json::Value { .. } | Json::Null => true,
         }
     }
 }
@@ -424,6 +429,7 @@ pub fn resolve(shape: &Json, probes: &[Option<Vec<Described1>>]) -> (Type, bool)
         Json::Object { keys, nullable, .. } => {
             let fields = keys
                 .iter()
+                .filter(|k| !never_there(k))
                 .map(|k| {
                     let (ty, null) = resolve(&k.value, probes);
                     // A key a NULL leaves out is never `null`.
@@ -433,15 +439,21 @@ pub fn resolve(shape: &Json, probes: &[Option<Vec<Described1>>]) -> (Type, bool)
             (Type::structure(fields), *nullable)
         }
         Json::Record { values, absent_on_null, nullable } => {
+            if *absent_on_null && **values == Json::Null {
+                return (Type::structure(Vec::new()), *nullable);
+            }
             let (ty, null) = resolve(values, probes);
             (reylo_engine_core::shape::record(Slot::new(ty, null && !absent_on_null)), *nullable)
         }
         Json::Array { items, nullable, skips_nulls } => {
+            if *skips_nulls && **items == Json::Null {
+                return (Kind::Tuple(TupleType::default()).into(), *nullable);
+            }
             let (ty, null) = resolve(items, probes);
             (Type::array(Slot::new(ty, null && !skips_nulls)), *nullable)
         }
         Json::Tuple { items, skips_nulls, nullable } => {
-            let elements: Vec<(Type, bool)> = items.iter().map(|i| resolve(i, probes)).collect();
+            let elements: Vec<(Type, bool)> = items.iter().filter(|i| !(*skips_nulls && **i == Json::Null)).map(|i| resolve(i, probes)).collect();
             // A NULL left out moves every value after it, so where one may be, the array is typed
             // by what any of its values may be.
             if *skips_nulls && elements.iter().any(|(_, null)| *null) {
@@ -456,6 +468,7 @@ pub fn resolve(shape: &Json, probes: &[Option<Vec<Described1>>]) -> (Type, bool)
             Some(c) => (crate::types::of(&c.ty), *outer_sets || c.nullable),
             None => (Type::unknown(), true),
         },
+        Json::Null => (Type::null(), true),
         Json::Any { nullable } => (Type::json(), *nullable),
         Json::Text { nullable } => (Type::string(), *nullable),
     }
@@ -465,6 +478,16 @@ pub fn resolve(shape: &Json, probes: &[Option<Vec<Described1>>]) -> (Type, bool)
 /// and an object a dotted name makes whose every key may be, at any depth.
 fn vanishes(k: &Key, probes: &[Option<Vec<Described1>>]) -> bool {
     k.absent || (k.absent_on_null && resolve(&k.value, probes).1) || matches!(&k.value, Json::Object { keys, dotted: true, .. } if !keys.is_empty() && keys.iter().all(|inner| vanishes(inner, probes)))
+}
+
+/// Whether a key is never there: one whose NULL value leaves it out, and an object a dotted name
+/// makes of such keys alone.
+fn never_there(k: &Key) -> bool {
+    k.absent_on_null && match &k.value {
+        Json::Null => true,
+        Json::Object { keys, dotted: true, .. } => !keys.is_empty() && keys.iter().all(never_there),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -546,6 +569,24 @@ mod tests {
         let starred = planned("select *, (select id from t for json path) as j from t");
         assert_eq!(starred.widths, [None, Some(1)]);
         assert!(matches!(starred.columns.as_slice(), [None, Some(Json::Array { .. })]));
+    }
+
+    #[test]
+    fn a_written_null_is_null_or_left_out() {
+        let typed = |sql: &str| {
+            let p = planned(&format!("select {sql} as doc from t"));
+            assert!(p.probes.iter().all(|probe| !probe.contains("NULL")), "{:?}", p.probes);
+            let (ty, nullable) = resolve(p.columns[0].as_ref().unwrap(), &[]);
+            ty.check().unwrap();
+            assert!(!nullable || sql.starts_with('('), "{sql}");
+            ty.short()
+        };
+        assert_eq!(typed("json_object('a': null)"), "{ a: null? }");
+        assert_eq!(typed("json_object('a': null absent on null)"), "{  }");
+        assert_eq!(typed("json_array(null, null null on null)"), "(null?, null?)");
+        assert_eq!(typed("json_array(null)"), "()");
+        assert_eq!(typed("(select null as a, null as [b.c], json_object('e': null) as [d.e], null as [d.f] from t for json path)"), "({ d: { e: { e: null? } } })[]");
+        assert_eq!(typed("(select null as a, null as [b.c] from t for json path, include_null_values)"), "({ a: null?, b: { c: null? } })[]");
     }
 
     #[test]

@@ -12,7 +12,7 @@ in_aggregate.sql: one () -> { methods: jsonb ({ kind: 'card', last4: string } | 
 json.sql: many () -> { doc: json { kind: 'card', at: ['b', 1] }, standard: json { k: 'v', n: 2 }, list: json ['a', int32] }
 keyed.sql: many () -> { doc: jsonb, held: jsonb { *: 'z' } }
 lateral.sql: many () -> { id: int4, doc: jsonb { kind: 'card' | 'bank' } } key (id)
-object.sql: many () -> { doc: jsonb { kind: 'card', n: 1, price: number(decimal) | 'NaN' | 'Infinity' | '-Infinity', ok: true, none: string?, id: int32 } }
+object.sql: many () -> { doc: jsonb { kind: 'card', n: 1, price: number(decimal) | 'NaN' | 'Infinity' | '-Infinity', ok: true, none: null, id: int32 } }
 of_union.sql: many () -> { doc: jsonb { kind: string }, kind: text(¬NUL) }
 optional.sql: many () -> { doc: jsonb { kind: 'gift', note?: string } | { kind: 'plain', note: string }, stripped: jsonb { kind: 'card', n: 1, note?: string } }
 rows.sql: one () -> { docs: jsonb ({ id: int32, kind: string })[]?, edited: jsonb ({ id: int32, kind: 'row' })[]? }

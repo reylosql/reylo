@@ -2606,12 +2606,18 @@ impl ResolveCtx<'_> {
             // An object of any keys: a struct of no fields beside them, each value in one slot.
             Shape::Record { values, non_null, skips_nulls } => {
                 let (of, values_non_null) = self.node(values, &join(path, "*"), unresolved);
+                if *skips_nulls && always_null(&of) {
+                    return (Type::structure(Vec::new()), *non_null);
+                }
                 (reylo_engine_core::shape::record(Slot::new(of, !values_non_null && !skips_nulls)), *non_null)
             }
             // An array that leaves a NULL item out holds none of SQL's, though an item may still be
             // JSON's `null`, which a document holds as one ([`json_null_slots`]).
             Shape::Array { items, non_null, distinct, skips_nulls } => {
                 let (of, items_non_null) = self.node(items, &join(path, "[]"), unresolved);
+                if *skips_nulls && always_null(&of) {
+                    return (Type::new(Kind::Tuple(TupleType::default())), *non_null);
+                }
                 (crate::postgres::with_distinct(Type::array(Slot::new(of, !items_non_null && !skips_nulls)), *distinct), *non_null)
             }
             // Keep fixed positions as slots until the edits have been read, like an object's
@@ -2619,10 +2625,14 @@ impl ResolveCtx<'_> {
             // an array of any of the items, as many at most.
             Shape::Tuple { items, non_null, skips_nulls } => {
                 use reylo_engine_core::schema::SchemaOptions;
-                let elements: Vec<_> = items.iter().map(|item| {
+                let mut elements: Vec<_> = items.iter().map(|item| {
                     let (ty, present) = self.node(item, &join(path, "[]"), unresolved);
                     Slot::new(ty, !present)
                 }).collect();
+                if *skips_nulls {
+                    elements.retain(|s| !always_null(&s.ty));
+                }
+                let len = elements.len();
                 if !*skips_nulls || !elements.iter().any(|s| s.nullable) {
                     return (Type::new(Kind::Tuple(TupleType { elements, ..TupleType::default() })), *non_null);
                 }
@@ -2642,7 +2652,7 @@ impl ResolveCtx<'_> {
                 } else {
                     serde_json::json!({ "anyOf": members })
                 };
-                (shifting_array(items.len(), one), *non_null)
+                (shifting_array(len, one), *non_null)
             }
             Shape::Column { probe, index } => match self.probes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| Some((o.columns.get(*index)?, o.built.get(*index).and_then(Option::as_ref), o.constants.get(*index).and_then(Option::as_deref)))) {
                 // JSON a WITH query or a derived table builds, NULL where the item's row has it so
@@ -2794,13 +2804,24 @@ impl ResolveCtx<'_> {
     }
 }
 
+/// Whether a value is the NULL the statement writes there, which what leaves a null out always does.
+fn always_null(ty: &Type) -> bool {
+    matches!(ty.kind, Kind::Null)
+}
+
 /// An object without its own null keys: each is absent then, and where it is there null only as a
 /// value of its type may be whatever leaves a null out (`ABSENT ON NULL` returning `json` keeps a
-/// JSON `null`).
+/// JSON `null`). One that is always null is never there.
 fn leave_out(ty: &mut Type) {
     // JSON the statement did not build, or a value of no known type, as one a user's cast writes.
     let may_hold_null = |ty: &Type| ty.is_unknown() || may_be_json_null(ty);
     let Kind::Struct(record) = &mut ty.kind else { return };
+    // One beside another key of its name may be the value that name holds ([`hide_repeated`]).
+    let names: HashSet<String> = record.fields.iter().map(|field| field.name.clone()).collect();
+    if names.len() == record.fields.len() {
+        record.fields.retain(|field| !always_null(&field.ty));
+    }
+    record.extra.take_if(|extra| always_null(&extra.ty));
     for field in &mut record.fields {
         let null = may_hold_null(&field.ty);
         field.optional |= field.nullable || null;
@@ -4727,6 +4748,28 @@ mod tests {
         let branches = "CASE WHEN u.id > 1 THEN jsonb_build_object('n', u.name) ELSE JSON_OBJECT('n': u.email ABSENT ON NULL RETURNING jsonb) END";
         assert_eq!(read(&format!("SELECT {branches} AS o FROM users u"), names(2)).0, "json { n: text(¬NUL)? } | { n?: text(¬NUL) }");
         assert_eq!(read(&format!("SELECT jsonb_strip_nulls({branches}) AS o FROM users u"), names(2)).0, "json { n?: text(¬NUL) }");
+        // A key or an item that is always NULL is never there.
+        let written = |sql: &str, nulls: &[bool]| {
+            let columns = nulls.iter().enumerate().map(|(i, null)| column(&format!("a{i}"), oid::TEXT, "text", *null)).collect();
+            let constants = nulls.iter().map(|null| null.then(Vec::new)).collect();
+            let ty = resolve(&edited(sql).columns[0].1, &[Some(Outcome { columns, outer_join: false, present: None, built: Vec::new(), constants })], &registry, &[]).ty;
+            crate::types::Slot::non_null(ty.clone()).ty.check().unwrap();
+            ty.short()
+        };
+        for (sql, nulls, ty) in [
+            ("JSON_OBJECT('a': NULL, 'n': u.name ABSENT ON NULL)", &[true, false][..], "json { n: text(¬NUL) }"),
+            ("jsonb_strip_nulls(jsonb_build_object('a', NULL, 'in', jsonb_build_object('b', NULL)))", &[true, true], "json { in: {  } }"),
+            ("jsonb_strip_nulls(jsonb_build_object('a', u.name, 'a', NULL))", &[false, true], "json"),
+            ("jsonb_strip_nulls(jsonb_build_array(NULL, u.name))", &[true, false], "json (null?, text(¬NUL))"),
+            ("jsonb_strip_nulls(jsonb_object_agg(u.id, NULL::text))", &[true], "json {  }"),
+            ("jsonb_object_agg_strict(u.id, NULL::text)", &[true], "json {  }"),
+            ("JSON_ARRAY(NULL, u.name)", &[true, false], "json (text(¬NUL))"),
+            ("JSON_ARRAY(NULL)", &[true], "json ()"),
+            ("JSON_ARRAYAGG(NULL::text)", &[true], "json ()"),
+            ("JSON_ARRAYAGG(NULL::text NULL ON NULL)", &[true], "json null?[]"),
+        ] {
+            assert_eq!(written(&format!("SELECT {sql} AS o FROM users u"), nulls), ty, "{sql}");
+        }
         // A value of a type with a cast of its own to JSON may be written as a JSON `null`, NOT NULL
         // as it is.
         let mut cast = TypeRegistry::with_builtins();

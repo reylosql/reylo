@@ -1,0 +1,1 @@
+select json_object('never', case when id = 1 then null end, 'some', case when id = 1 then null else last4 end, 'state', case when id = 1 then 'on' else null end, 'first', coalesce(null, last4), 'if', iif(id = 1, null, last4)) as doc from payment

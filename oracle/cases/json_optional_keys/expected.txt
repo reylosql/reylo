@@ -2,7 +2,7 @@ absent.sql: many () -> { o: json { id: int64, name: string, bio?: string, score?
 absent_cast.sql: many () -> { o: jsonb { feel?: any, id: int64 }, s: jsonb { feel?: any, id: int64 } }
 absent_cast_required.sql: many () -> { s: jsonb { id: int64, feel?: any }, j: json { id: int64, feel?: any }, a: jsonb { id: int64, feel?: any }, r: jsonb { id: int64, feel?: any }, deep: jsonb { in: [{ feel?: any }] } }
 absent_format_json.sql: many () -> { kept: json { id: int64, raw?: any, n?: any }, dropped: jsonb { id: int64, n?: any } }
-absent_json_null.sql: many () -> { kept: jsonb { x?: any, y?: any, z?: string, id: int64 }, dropped: jsonb { x?: any, y?: any, z?: string, id: int64 } }
+absent_json_null.sql: many () -> { kept: jsonb { x?: any, y?: any, id: int64 }, dropped: jsonb { x?: any, y?: any, id: int64 } }
 absent_nested.sql: many () -> { o: json { id: int64, inner: { bio: string? }, list: [string?, int32?], feel?: any }, p: jsonb { posts?: ({ title: string, body?: string })[] } }
 absent_repeated.sql: many () -> { o: jsonb, j: json, slash: json { a\b?: string } }
 beside_grouping.sql: many () -> { good: jsonb { s: int32?, b: string? }?, s: jsonb { g?: any, s?: any } }
@@ -20,7 +20,7 @@ params.sql: many (1: text(¬NUL), 2: int4, 3: text(¬NUL)) -> { o: json { id: in
 returning.sql: many () -> { o: jsonb { id: int64, body?: string, member?: int64 }, a: json { member?: int64, title: string, body?: string } }
 strip.sql: many () -> { o: jsonb { id: int64, bio?: string, in: { score?: int32, doc?: any, in: { bio?: string } } }, j: json { id: int64, bio?: string, doc?: any } }
 strip_aggregate.sql: many () -> { id: int8, posts: jsonb ({ title?: string, body?: string })[], bodies: jsonb ({ body?: string })[], plain: jsonb string?[] } key (id)
-strip_arrays.sql: many () -> { o: jsonb { items: [string?, { bio?: string }, string?], tags?: any, docs: [any] }, a: json [string?, { bio?: string }] }
+strip_arrays.sql: many () -> { o: jsonb { items: [string?, { bio?: string }, null], tags?: any, docs: [any] }, a: json [string?, { bio?: string }] }
 strip_case.sql: many () -> { o: jsonb { bio?: string }?, a: json { bio?: string }? }
 strip_case_alike.sql: many () -> { o: jsonb { bio?: string } | { bio: string }, a: jsonb ({ a?: string } | { b?: int32 })[] }
 strip_checked.sql: many () -> { o: jsonb { profile: any }, kept: jsonb { profile: { nick: string?, *: any } }, inner: jsonb { stripped: any } }
@@ -35,4 +35,4 @@ strip_row.sql: many () -> { o: jsonb { id: int64, name: string, bio?: string, sc
 strip_sql_json.sql: many () -> { fixed: jsonb [string?, { bio?: string, doc?: any }], shifting: jsonb?, listed: json ({ body?: string })[]?, gathered: jsonb ({ body?: string })[]? }
 strip_stored.sql: many () -> { o: jsonb { doc: any, meta: any } }
 strip_subquery.sql: many () -> { o: jsonb { last: { title: string, body?: string }? }, maybe: jsonb { n: 1 }? }
-strip_with.sql: many () -> { doc: jsonb { bio?: string, doc?: any }, o: jsonb { nested: { bio?: string, doc?: any }, again: any }, derived: jsonb { score?: int32, id: int64 } }
+strip_with.sql: many () -> { doc: jsonb { bio?: string, doc?: any }, o: jsonb { nested: { bio?: string, doc?: any }, again: any }, derived: jsonb { id: int64 } }

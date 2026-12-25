@@ -1,0 +1,1 @@
+select jsonb_strip_nulls(jsonb_build_object('a', null, 'b', 1, 'c', jsonb_build_object('d', null))) as stripped, jsonb_strip_nulls(jsonb_build_object('a', jsonb_build_array(1, null))) as items, json_object('a': null, 'b': id, 'c': jsonb_build_object('d', null) absent on null) as object, json_object('a': null absent on null) as empty, json_object('a': null) as written from payment

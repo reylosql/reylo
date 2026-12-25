@@ -45,7 +45,7 @@ enum Ty {
     /// `coalesce`, `min`, `max`, `lag` or a compound hands back where each of its values builds one.
     Choice { options: Vec<Ty> },
     /// A scalar inside a document that is one of these values: the constants the statement writes,
-    /// or a column's a CHECK lists ([`Analyzer::values`]).
+    /// or a column's a CHECK lists ([`Analyzer::values`]). With none, it is always NULL.
     Constant { of: Box<Ty>, values: Vec<Literal> },
     Json { schema: Option<serde_json::Value> },
     Unknown,
@@ -3087,8 +3087,11 @@ impl Analyzer<'_> {
             let f = self.json_fact(x, scope);
             let nullable = nullable_in_json(&f);
             match self.values(x, scope) {
-                Some(values) if !values.is_empty() => (Ty::Constant { of: Box::new(f.ty), values }, nullable),
-                _ => (f.ty, nullable),
+                Some(values) => {
+                    let nullable = nullable || values.is_empty();
+                    (Ty::Constant { of: Box::new(f.ty), values }, nullable)
+                }
+                None => (f.ty, nullable),
             }
         };
         match name {

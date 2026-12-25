@@ -1,0 +1,1 @@
+select json_group_array(null) as items, json_group_object(kind, null) as held, json_group_array(json_object('id', id, 'none', null)) as docs, json_object(kind, null, 'n', 1) as keyed, json_object(kind, null) as none from payment

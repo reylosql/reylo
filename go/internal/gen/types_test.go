@@ -186,6 +186,9 @@ func TestSchemaType(t *testing.T) {
 		{pgx, `{"type": "integer", "format": "int32", "enum": [1]}`, "int32"},
 		{pgx, `{"type": "number", "format": "double", "enum": [1]}`, "float64"},
 		{sqlLib, `{"type": "number", "enum": [1]}`, "JSONFloat"},
+		// One that is always null has no Go type of its own.
+		{pgx, `{"type": "null"}`, "json.RawMessage"},
+		{sqlLib, `{"type": "array", "items": {"type": "null"}}`, "[]json.RawMessage"},
 		{pgx, `{"type": "array", "items": {"type": ["string", "null"]}}`, "[]*string"},
 		{pgx, `{"type": "object", "additionalProperties": {"type": ["string", "null"]}}`, "map[string]*string"},
 		{pgx, `{"type": "object", "properties": {"id": {"type": "integer", "format": "int32"}}, "required": ["id"], "additionalProperties": false}`, "QC"},

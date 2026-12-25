@@ -495,7 +495,7 @@ void
 
 **Values your query writes**
 
-Text, numbers, and booleans you write into JSON are typed as themselves. A `DECIMAL` like `1.50` is still a `string`.
+Text, numbers, booleans, and `null` you write into JSON are typed as themselves. A `DECIMAL` like `1.50` is still a `string`.
 
 MySQL:
 
