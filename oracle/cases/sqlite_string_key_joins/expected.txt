@@ -1,0 +1,11 @@
+blob.sql: at_most_one (id: int64) -> { id: INTEGER, k: INTEGER }
+blob_loose.sql: at_most_one (id: int64) -> { id: INTEGER, k: INTEGER }
+blob_text.sql: many (id: int64) -> { id: INTEGER, k: INTEGER }
+folded.sql: at_most_one (id: int64) -> { id: INTEGER, k: INTEGER }
+folded_first.sql: many (id: int64) -> { id: INTEGER, k: INTEGER }
+folded_text.sql: at_most_one (id: int64) -> { id: INTEGER, k: INTEGER }
+left.sql: at_most_one (id: int64) -> { id: INTEGER, k: INTEGER? }
+text.sql: at_most_one (id: int64) -> { id: INTEGER, k: INTEGER }
+text_blob.sql: at_most_one (id: int64) -> { id: INTEGER, k: INTEGER }
+text_folded.sql: at_most_one (id: int64) -> { id: INTEGER, k: INTEGER }
+text_number.sql: many (id: int64) -> { id: INTEGER, k: INTEGER }

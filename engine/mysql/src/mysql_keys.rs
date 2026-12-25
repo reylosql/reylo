@@ -19,8 +19,8 @@
 //! ([`output_keys`]), and pin it as a table's pin the table.
 //!
 //! An equality pins a key column only where it compares the column as it is: with a value of the
-//! column's class ([`compares_as_is`]), and with a column only where both are exact numbers, since
-//! two strings of different collations compare under one the server picks, and an exact number
+//! column's class ([`compares_as_is`]), and with a column only where both are exact numbers or both
+//! strings the server compares as the key's index does ([`Held::pinned_by`]). An exact number
 //! compared with a FLOAT or DOUBLE compares as a double.
 
 use crate::mysql::{builtin, casts_to_text, compares_as_is, const_limit, deterministic, has_aggregate, is_dual, is_variable, lists_aggregate, names_column, one_before_limit, output_position, reads_column, select_of, value_class, Class, Keys};
@@ -33,6 +33,9 @@ use std::collections::HashMap;
 /// how many of the entries before it its body sees, and the names its column list gives its
 /// columns, by position.
 pub(crate) type Cte<'a> = (String, Option<&'a Query>, usize, Vec<String>);
+
+/// The collation of a binary string: a BINARY, a VARBINARY or a BLOB.
+pub(crate) const BINARY: &str = "binary";
 
 /// The WITH queries in scope, outermost first.
 pub(crate) type Ctes<'a> = Vec<Cte<'a>>;
@@ -52,25 +55,52 @@ pub(crate) fn ctes_of<'a>(q: &'a Query, outer: &[Cte<'a>]) -> Ctes<'a> {
 }
 
 /// One column of a key of a derived table's rows: its name in their output, in lower case, and
-/// what it compares as.
+/// what it holds.
 #[derive(Debug, Clone)]
 pub(crate) struct Part {
     name: String,
-    class: Option<Class>,
+    held: Held,
 }
 
 type Key = Vec<Part>;
 
 /// What a column holds, where the engine can tell: what it compares as, and its type as the catalog
-/// writes it with its collation (`bigint`, `varchar(10) latin1_bin`), where it passes a column of a
-/// table or a view through.
+/// writes it with its collation (`bigint`, `varchar(10) latin1_bin`) and the collation its strings
+/// compare under, where it passes a column of a table or a view through.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Held {
     class: Option<Class>,
     ty: Option<String>,
+    collation: Option<String>,
 }
 
 impl Held {
+    /// Whether a column that holds `value` equals one value at most of a key column that holds
+    /// `self`: both are exact numbers, or both are strings and the server compares them under the
+    /// key's own collation, which its index tells its values apart by, or byte for byte, which finds
+    /// no two of them equal either. Of two columns it compares byte for byte where either is a
+    /// binary string, whatever the other's collation. Where their collations differ otherwise it
+    /// takes one that may find two of the key's values equal: `utf8mb4_bin` ignores the trailing
+    /// spaces `utf8mb4_0900_ai_ci` counts, and a `latin1` key converts to the other's character set.
+    fn pinned_by(&self, value: &Held) -> bool {
+        if self.class.is_some_and(Class::exact) {
+            return value.class.is_some_and(Class::exact);
+        }
+        match (&self.collation, &value.collation) {
+            (Some(key), Some(value)) => key == value || [key, value].into_iter().any(|collation| collation == BINARY),
+            _ => false,
+        }
+    }
+
+    /// What it holds as a column of the key a GROUP BY or a DISTINCT gives its rows. The server may
+    /// sort the rows to group them, and of a text under a PAD SPACE collation it sorts by the first
+    /// `max_sort_length` bytes alone, so one longer text may come back as several rows: no other
+    /// column finds one row by it. A binary string sorts whole, and so does a text under a NO PAD
+    /// collation, which are the `_0900_` ones.
+    fn grouped(self) -> Held {
+        Held { collation: self.collation.filter(|collation| collation == BINARY || collation.contains("_0900_")), ..self }
+    }
+
     /// What a set operation's column holds, of a left side's column that holds `self` and a right
     /// side's that holds `other`. Both of one type, the column is the left side's as it is.
     /// Otherwise the server converts both sides' values to a type that takes either, in which two of
@@ -94,7 +124,7 @@ impl Held {
             }),
             _ => None,
         };
-        Held { class, ty: None }
+        Held { class, ty: None, collation: None }
     }
 }
 
@@ -414,15 +444,10 @@ impl<'a> From<'a> {
         }
     }
 
-    /// What column `column` of item `i` compares as.
-    fn class(&self, i: usize, column: &str) -> Option<Class> {
-        self.held(i, column).class
-    }
-
     /// What column `column` of item `i` holds.
     fn held(&self, i: usize, column: &str) -> Held {
         match &self.items[i].source {
-            Source::Table(t) => Held { class: self.keys.class_of(t, column), ty: self.keys.type_of(t, column) },
+            Source::Table(t) => Held { class: self.keys.class_of(t, column), ty: self.keys.type_of(t, column), collation: self.keys.collation_of(t, column) },
             Source::Query(q, ctes, enclosed) => Output::read(column, &self.items[i].columns).map_or_else(Held::default, |output| output_held(q, ctes, *enclosed, self.keys, output)),
             Source::Lateral(q, ctes) => output_held(q, ctes, true, self.keys, Output::Named(column)),
             Source::Other => Held::default(),
@@ -437,27 +462,27 @@ impl<'a> From<'a> {
     /// y)`, `(a, b) = (SELECT x, y …)`, and `(a, b) IN (SELECT x, y …)` of one row at most. An IN
     /// list of one value is that value's `=`. `folded` says the server folds the comparison
     /// ([`From::compares`]).
-    fn equates(&self, e: &Expr, i: usize, column: &str, class: Option<Class>, done: &[bool], folded: bool) -> bool {
+    fn equates(&self, e: &Expr, i: usize, column: &str, held: &Held, done: &[bool], folded: bool) -> bool {
         let own = |side: &Expr| matches!(self.place_expr(side), Some(Placed::Item(j, c)) if j == i && c == column);
         let eq = |left: &Expr, right: &Expr| Expr::BinaryOp { left: Box::new(left.clone()), op: ast::BinaryOperator::Eq, right: Box::new(right.clone()) };
         match e {
             Expr::InSubquery { expr, subquery, negated: false } => match expr.as_ref() {
-                Expr::Tuple(fields) => fields.iter().enumerate().any(|(at, field)| own(field) && self.subquery_value(subquery, at, fields.len(), class, i, done, true, folded)),
-                expr => own(expr) && self.subquery_value(subquery, 0, 1, class, i, done, true, folded),
+                Expr::Tuple(fields) => fields.iter().enumerate().any(|(at, field)| own(field) && self.subquery_value(subquery, at, fields.len(), held, i, done, true, folded)),
+                expr => own(expr) && self.subquery_value(subquery, 0, 1, held, i, done, true, folded),
             },
             // `IN (v)` of one value compares as `= v` where the key is an exact number: IN converts
             // its values by a type of its own, which for a temporal key and a number is not the
             // key's. `IN ((SELECT …))` is an IN of the subquery's every row, however the
             // parentheses read.
-            Expr::InList { expr, list, negated: false } if list.len() == 1 && !is_subquery(&list[0]) && class.is_some_and(Class::exact) => self.equates(&eq(expr, &list[0]), i, column, class, done, folded),
+            Expr::InList { expr, list, negated: false } if list.len() == 1 && !is_subquery(&list[0]) && held.class.is_some_and(Class::exact) => self.equates(&eq(expr, &list[0]), i, column, held, done, folded),
             Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } => match (left.as_ref(), right.as_ref()) {
-                (Expr::Tuple(l), Expr::Tuple(r)) => l.len() == r.len() && l.iter().zip(r).any(|(a, b)| self.equates(&eq(a, b), i, column, class, done, folded)),
-                (Expr::Tuple(fields), Expr::Subquery(q)) | (Expr::Subquery(q), Expr::Tuple(fields)) => fields.iter().enumerate().any(|(at, field)| own(field) && self.subquery_value(q, at, fields.len(), class, i, done, false, folded)),
+                (Expr::Tuple(l), Expr::Tuple(r)) => l.len() == r.len() && l.iter().zip(r).any(|(a, b)| self.equates(&eq(a, b), i, column, held, done, folded)),
+                (Expr::Tuple(fields), Expr::Subquery(q)) | (Expr::Subquery(q), Expr::Tuple(fields)) => fields.iter().enumerate().any(|(at, field)| own(field) && self.subquery_value(q, at, fields.len(), held, i, done, false, folded)),
                 _ => [(left, right), (right, left)].into_iter().any(|(side, value)| {
                     own(side)
                         && match value.as_ref() {
-                            Expr::Subquery(q) => self.subquery_value(q, 0, 1, class, i, done, false, folded),
-                            value => self.reads(value).is_some_and(|read| read.iter().all(|j| *j != i && done[*j])) && self.compares(class, value, folded),
+                            Expr::Subquery(q) => self.subquery_value(q, 0, 1, held, i, done, false, folded),
+                            value => self.reads(value).is_some_and(|read| read.iter().all(|j| *j != i && done[*j])) && self.compares(held, value, folded),
                         }
                 }),
             },
@@ -466,13 +491,13 @@ impl<'a> From<'a> {
     }
 
     /// Whether the value at place `at` of subquery `q`'s row, compared with a key column of item `i`
-    /// that compares as `class`, is one value for every row: a plain SELECT over tables, which reads no column of `i`,
+    /// that holds `held`, is one value for every row: a plain SELECT over tables, which reads no column of `i`,
     /// of this FROM only `done` items' and otherwise only its own tables' and enclosing queries',
-    /// calls nothing that changes from row to row, and returns an exact number, as the key is one:
-    /// as with a column, both sides must be exact numbers ([`From::compares`]). The server refuses a
+    /// calls nothing that changes from row to row, and returns what a column would that pins the
+    /// key's ([`Held::pinned_by`]). The server refuses a
     /// scalar subquery of more than one row; IN takes any number, so for it (`bounded`) the
     /// subquery must be proved to return one row at most.
-    fn subquery_value(&self, q: &Query, at: usize, count: usize, class: Option<Class>, i: usize, done: &[bool], bounded: bool, folded: bool) -> bool {
+    fn subquery_value(&self, q: &Query, at: usize, count: usize, held: &Held, i: usize, done: &[bool], bounded: bool, folded: bool) -> bool {
         let Some(s) = plain(q) else { return false };
         // The value at place `at` of a row of `count`, where every item is one value: a `*` is as
         // many as it expands to.
@@ -483,7 +508,7 @@ impl<'a> From<'a> {
         let Some(values) = values.filter(|v| v.len() == count) else { return false };
         let value = values[at];
         let GroupByExpr::Expressions(group, modifiers) = &s.group_by else { return false };
-        if q.with.is_some() || !modifiers.is_empty() || !class.is_some_and(Class::exact) {
+        if q.with.is_some() || !modifiers.is_empty() {
             return false;
         }
         let sub = From::read(s, &self.ctes, true, folded, self.keys);
@@ -510,7 +535,7 @@ impl<'a> From<'a> {
         // keeps (`ORDER BY 2`), and so read a column of the query around.
         let exprs = values.iter().copied().chain(sub.conjuncts.iter().filter(|c| c.may_pin.is_none()).map(|c| c.expr)).chain(group).chain(s.having.iter()).chain(ordered).chain(limits);
         exprs.into_iter().all(|e| self.one_value_beside(&sub, e, i, done, true)) && on.into_iter().all(|e| self.one_value_beside(&sub, e, i, done, false))
-            && sub.output_class(value).is_some_and(Class::exact)
+            && held.pinned_by(&sub.output_held(value))
             && (!bounded || at_most_one_in(q, &self.ctes, true, folded, self.keys).is_ok())
     }
 
@@ -559,30 +584,31 @@ impl<'a> From<'a> {
         }
     }
 
-    /// What a subquery's one column compares as: a column of its own, as `min` and `max` keep it,
-    /// or a count, a BIGINT.
-    fn output_class(&self, e: &Expr) -> Option<Class> {
+    /// What a subquery's one column holds: a column of its own, as `min` and `max` keep it, or a
+    /// count, a BIGINT.
+    fn output_held(&self, e: &Expr) -> Held {
         match e {
-            Expr::Nested(inner) => self.output_class(inner),
-            Expr::Function(f) if builtin(f) == "count" => Some(Class::Wide),
+            Expr::Nested(inner) => self.output_held(inner),
+            Expr::Function(f) if builtin(f) == "count" => Held { class: Some(Class::Wide), ..Held::default() },
             Expr::Function(f) if matches!(builtin(f).as_str(), "min" | "max") => match &f.args {
                 ast::FunctionArguments::List(list) if list.clauses.is_empty() => match list.args.as_slice() {
-                    [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x))] => self.output_class(x),
-                    _ => None,
+                    [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x))] => self.output_held(x),
+                    _ => Held::default(),
                 },
-                _ => None,
+                _ => Held::default(),
             },
-            _ => match self.place_expr(e)? {
-                Placed::Item(j, c) => self.class(j, &c),
-                _ => None,
+            _ => match self.place_expr(e) {
+                Some(Placed::Item(j, c)) => self.held(j, &c),
+                _ => Held::default(),
             },
         }
     }
 
-    /// Whether a key column of `class` compared with `value` compares as it is, and the value is
-    /// one value for every row. `folded` says the server folds the comparison, which it does in a
+    /// Whether a key column that holds `held` compared with `value` compares as it is, and the value
+    /// is one value for every row. `folded` says the server folds the comparison, which it does in a
     /// WHERE and in an inner join's ON outside any outer join, and not in an outer join's ON.
-    fn compares(&self, class: Option<Class>, value: &Expr, folded: bool) -> bool {
+    fn compares(&self, held: &Held, value: &Expr, folded: bool) -> bool {
+        let class = held.class;
         if !reads_column(value) {
             let read = value_class(value);
             // A DATETIME to a hundredth of a second compares a number as a double, which its
@@ -605,11 +631,7 @@ impl<'a> From<'a> {
             }
             return deterministic(value) && compares_as_is(class, read);
         }
-        // Another column: both must be exact numbers.
-        match self.place_expr(value) {
-            Some(Placed::Item(j, c)) => class.is_some_and(Class::exact) && self.class(j, &c).is_some_and(Class::exact),
-            _ => false,
-        }
+        matches!(self.place_expr(value), Some(Placed::Item(j, c)) if held.pinned_by(&self.held(j, &c)))
     }
 
     /// Whether the equalities pin every column of one of `keys`, the unique keys of item `i`.
@@ -622,7 +644,7 @@ impl<'a> From<'a> {
             None => true,
             Some(may) => may.contains(&i) && (!constant || (c.inner && !item.nullable)),
         };
-        keys.iter().any(|key| !key.is_empty() && key.iter().all(|part| self.conjuncts.iter().any(|c| usable(c) && self.equates(c.expr, i, &part.name, part.class, done, self.folds && (c.may_pin.is_none() || (c.inner && !item.nullable))))))
+        keys.iter().any(|key| !key.is_empty() && key.iter().all(|part| self.conjuncts.iter().any(|c| usable(c) && self.equates(c.expr, i, &part.name, &part.held, done, self.folds && (c.may_pin.is_none() || (c.inner && !item.nullable))))))
     }
 
     /// Whether the server folds the comparisons of query `q`, item `i`'s: where it computes `q` on its
@@ -642,7 +664,7 @@ impl<'a> From<'a> {
                 .keys
                 .keys(t)
                 .iter()
-                .map(|key| key.iter().map(|c| Part { name: c.clone(), class: self.keys.class_of(t, c) }).collect())
+                .map(|key| key.iter().map(|c| Part { name: c.clone(), held: Held { collation: self.keys.key_collation(t, c), ..self.held(i, c) } }).collect())
                 .collect(),
             Source::Query(q, ctes, enclosed) => renamed_keys(output_keys(q, ctes, *enclosed, self.child_folds(i, q), self.keys), &self.items[i].columns, || output_names(q, ctes, *enclosed, self.keys)),
             Source::Lateral(q, ctes) => output_keys(q, ctes, true, self.child_folds(i, q), self.keys),
@@ -714,9 +736,9 @@ impl<'a> From<'a> {
                 // merged derived table computes it again in the WHERE and in the select list.
                 let varies = self.varying()[i];
                 (constant[i] && !varies) || !varies && {
-                    let class = self.class(i, &column);
+                    let held = self.held(i, &column);
                     let none = vec![false; self.items.len()];
-                    self.conjuncts.iter().any(|c| c.may_pin.is_none() && self.equates(c.expr, i, &column, class, &none, self.folds))
+                    self.conjuncts.iter().any(|c| c.may_pin.is_none() && self.equates(c.expr, i, &column, &held, &none, self.folds))
                 }
             }
             Some(_) => false,
@@ -1052,7 +1074,7 @@ fn renamed_keys(keys: Vec<Key>, columns: &[String], names: impl FnOnce() -> Opti
             _ => None,
         }
     };
-    keys.into_iter().filter_map(|key| key.into_iter().map(|p| Some(Part { name: columns[at(&p.name)?].clone(), class: p.class })).collect()).collect()
+    keys.into_iter().filter_map(|key| key.into_iter().map(|p| Some(Part { name: columns[at(&p.name)?].clone(), held: p.held })).collect()).collect()
 }
 
 /// The names of a query's output columns, in lower case, where the engine can tell them all.
@@ -1285,7 +1307,7 @@ fn body_keys<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, folds: boo
             },
         };
         let Placed::Item(i, c) = placed else { return None };
-        Some(Part { name: from.output(s, i, &c)?, class: from.class(i, &c) })
+        Some(Part { name: from.output(s, i, &c)?, held: from.held(i, &c).grouped() })
     };
     match &s.group_by {
         GroupByExpr::Expressions(exprs, modifiers) if !exprs.is_empty() => {
@@ -1308,7 +1330,7 @@ fn body_keys<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, folds: boo
                     _ => return None,
                 };
                 let Placed::Item(i, c) = from.place_expr(e)? else { return None };
-                Some(Part { name: alias.unwrap_or_else(|| c.clone()), class: from.class(i, &c) })
+                Some(Part { name: alias.unwrap_or_else(|| c.clone()), held: from.held(i, &c).grouped() })
             })
             .collect();
         out.extend(key);
@@ -1326,12 +1348,12 @@ fn body_keys<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, folds: boo
         }
         // A key column of a table the select list leaves out still counts where the WHERE pins
         // it to one value.
-        let fixed = |p: &Part| matches!(from.items[r].source, Source::Table(_)) && from.conjuncts.iter().any(|c| c.may_pin.is_none() && from.equates(c.expr, r, &p.name, p.class, &vec![false; n], from.folds));
+        let fixed = |p: &Part| matches!(from.items[r].source, Source::Table(_)) && from.conjuncts.iter().any(|c| c.may_pin.is_none() && from.equates(c.expr, r, &p.name, &p.held, &vec![false; n], from.folds));
         for key in &all[r] {
             out.extend(
                 key.iter()
                     .filter_map(|p| match from.output(s, r, &p.name) {
-                        Some(name) => Some(Some(Part { name, class: p.class })),
+                        Some(name) => Some(Some(Part { name, held: p.held.clone() })),
                         None if fixed(p) => None,
                         None => Some(None),
                     })
@@ -1360,7 +1382,7 @@ fn set_keys<'a>(op: &ast::SetOperator, quantifier: &ast::SetQuantifier, left: &'
     }
     let joined: Vec<(String, Held)> = l.iter().zip(&r).map(|((name, a), (_, b))| (name.clone(), a.joined(b))).collect();
     if !all {
-        out.extend(joined.into_iter().map(|(name, held)| held.class.map(|class| Part { name, class: Some(class) })).collect::<Option<Key>>());
+        out.extend(joined.into_iter().map(|(name, held)| held.class.is_some().then_some(Part { name, held })).collect::<Option<Key>>());
     }
     out
 }

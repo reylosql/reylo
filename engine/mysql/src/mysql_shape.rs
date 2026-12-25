@@ -60,6 +60,9 @@ pub struct Plan {
     pub aggregates: Vec<((usize, usize), Expr)>,
     /// The leaves found never NULL, whatever the server flags them.
     pub never_null: HashSet<(usize, usize)>,
+    /// The leaves that are a call as NULL as its argument ([`crate::mysql_nulls::followed`]), each
+    /// with the leaf of that argument, a column.
+    pub follows: Vec<((usize, usize), (usize, usize))>,
     /// The tables whose columns the plan needed and `columns` did not have: with them it may
     /// read a subquery's aggregate over a bare column as the subquery's own. The probes do not
     /// depend on the answer.
@@ -137,7 +140,7 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), aggregated: HashSet::new(), nulled_rows: Vec::new(), position: Position::Column, apart, in_tuple: false, in_choice: false, place: 0 };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), follows: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), aggregated: HashSet::new(), nulled_rows: Vec::new(), position: Position::Column, apart, in_tuple: false, in_choice: false, place: 0 };
     b.over_no_rows(0, q);
     let mut columns = Vec::new();
     for (place, item) in select.projection.iter().enumerate() {
@@ -183,7 +186,7 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     b.wanted.dedup();
     let sources = sources.into_iter().map(|(_, tables)| tables).collect();
     let constants = b.drafts.iter().map(|d| d.items.iter().map(crate::mysql_literals::expr).collect()).collect();
-    Some(Plan { columns, probes, shared, booleans: b.booleans, either: b.either, digits: b.digits, constants, aggregates: b.aggregates, never_null: HashSet::new(), wanted: b.wanted, members: b.members, member_items: b.member_items, sources })
+    Some(Plan { columns, probes, shared, booleans: b.booleans, either: b.either, digits: b.digits, constants, aggregates: b.aggregates, never_null: HashSet::new(), follows: b.follows, wanted: b.wanted, members: b.members, member_items: b.member_items, sources })
 }
 
 /// The GROUP BY the probe of a query's own expressions outside an aggregate's arguments carries:
@@ -574,6 +577,7 @@ struct Builder<'a> {
     either: Vec<(usize, usize)>,
     digits: Vec<(usize, usize)>,
     aggregates: Vec<((usize, usize), Expr)>,
+    follows: Vec<((usize, usize), (usize, usize))>,
     /// The leaves that read a member of a JSON column, and the select items that are such a read
     /// ([`Plan::members`], [`Plan::member_items`]), each column a place in `sources`.
     members: Vec<((usize, usize), Member)>,
@@ -716,7 +720,7 @@ struct Wrap {
 /// entries name a draft's values.
 struct Mark {
     items: Vec<(usize, bool)>,
-    leaves: [usize; 5],
+    leaves: [usize; 6],
 }
 
 impl Builder<'_> {
@@ -1267,7 +1271,7 @@ impl Builder<'_> {
     fn mark(&self) -> Mark {
         Mark {
             items: self.drafts.iter().map(|d| (d.items.len(), d.shared)).collect(),
-            leaves: [self.booleans.len(), self.either.len(), self.digits.len(), self.aggregates.len(), self.members.len()],
+            leaves: [self.booleans.len(), self.either.len(), self.digits.len(), self.aggregates.len(), self.follows.len(), self.members.len()],
         }
     }
 
@@ -1279,11 +1283,12 @@ impl Builder<'_> {
             draft.items.truncate(items);
             draft.shared = shared;
         }
-        let [booleans, either, digits, aggregates, members] = mark.leaves;
+        let [booleans, either, digits, aggregates, follows, members] = mark.leaves;
         self.booleans.truncate(booleans);
         self.either.truncate(either);
         self.digits.truncate(digits);
         self.aggregates.truncate(aggregates);
+        self.follows.truncate(follows);
         self.members.truncate(members);
     }
 
@@ -1412,6 +1417,12 @@ impl Builder<'_> {
         }
         if self.stack.len() == 1 && self.has_rows && self.reads_grouped_rows() && matches!(crate::mysql_nulls::grouped_aggregate(e), Some(crate::mysql_nulls::Windowed::Follows(_))) {
             self.aggregates.push(((probe, index), e.clone()));
+        }
+        // Only a column is asked for beside the call: the server may refuse another argument outside
+        // the call a GROUP BY names, and with it the types of the values the probe asks for.
+        let argument = crate::mysql_nulls::followed(e).map(crate::mysql_nulls::strip).filter(|argument| crate::mysql_nulls::column(argument).is_some());
+        if let Some(Shape::Column { probe: from, index: at }) = argument.map(|argument| self.leaf(argument)) {
+            self.follows.push(((probe, index), (from, at)));
         }
         Shape::Column { probe, index }
     }
@@ -2890,6 +2901,22 @@ mod tests {
             let plan = plan(&query(sql), &Columns::new());
             assert!(plan.members.is_empty() && plan.member_items.is_empty() && plan.sources.is_empty(), "{sql}: {plan:?}");
         }
+    }
+
+    #[test]
+    fn a_uuid_read_from_a_columns_bytes_asks_for_the_column_beside_it() {
+        let follows = |sql: &str| {
+            let plan = plan(&query(sql), &Columns::new());
+            (plan.probes.iter().map(|p| p.sql.clone()).collect::<Vec<_>>(), plan.follows)
+        };
+        assert_eq!(follows("select json_object('id', bin_to_uuid(u.id, 1)) as o from users u"), (vec!["SELECT bin_to_uuid(u.id, 1), u.id FROM users u".to_string()], vec![((0, 0), (0, 1))]));
+        // Beside an aggregate over no rows both are NULL, and a computed argument is not asked for.
+        assert_eq!(follows("select json_object('id', bin_to_uuid(u.id), 'n', count(*)) as o from users u").1, []);
+        assert_eq!(follows("select json_object('id', bin_to_uuid(unhex(u.id))) as o from users u").1, []);
+        // Under a GROUP BY the call is asked for under it, and the column of the rows it groups.
+        let (probes, found) = follows("select json_object('id', bin_to_uuid(u.id), 'n', count(*)) as o from users u group by u.id");
+        assert_eq!((found.len(), probes.len()), (1, 2), "{probes:?}");
+        assert!(found[0].0 .0 != found[0].1 .0, "{found:?}");
     }
 
     #[test]

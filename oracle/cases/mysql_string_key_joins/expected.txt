@@ -1,0 +1,68 @@
+all_rows.sql: many () -> { id: int, k: int }
+bin_ci.sql: many (id: int32) -> { id: int, k: int }
+blob_raw.sql: at_most_one (id: int32) -> { id: int, k: int }
+by_key.sql: at_most_one (raw: varbinary) -> { id: int, v: int }
+chain.sql: at_most_one (id: int32) -> { role: varchar(≤10), k: int, id: int }
+char_ci.sql: at_most_one (id: int32) -> { id: int, k: int }
+ci_bin.sql: many (id: int32) -> { id: int, k: int }
+ci_bin_scan.sql: many (id: int32) -> { id: int, k: int }
+ci_char.sql: at_most_one (id: int32) -> { id: int, k: int }
+ci_ci.sql: at_most_one (id: int32) -> { id: int, k: int }
+ci_ci_scan.sql: at_most_one (id: int32) -> { id: int, k: int }
+ci_label.sql: many (id: int32) -> { id: int, k: int }
+ci_number.sql: many (id: int32) -> { id: int, k: int }
+ci_raw.sql: at_most_one (id: int32) -> { id: int, k: int }
+ci_raw_scan.sql: at_most_one (id: int32) -> { id: int, k: int }
+ci_text.sql: at_most_one (id: int32) -> { id: int, k: int }
+collated.sql: many (id: int32) -> { id: int, k: int }
+comma.sql: at_most_one (id: int32) -> { id: int, k: int }
+computed.sql: many (id: int32) -> { id: int, k: int }
+derived.sql: at_most_one (id: int32) -> { id: int, k: int }
+derived_value.sql: at_most_one (id: int32) -> { id: int, k: int }
+distinct_data.sql: at_most_one (id: int32) -> { id: int }
+distinct_key.sql: at_most_one (id: int32) -> { id: int, raw: varbinary(≤20) }
+distinct_padded.sql: many (id: int32) -> { id: int }
+distinct_whole.sql: at_most_one (id: int32) -> { id: int }
+fixed_fixed.sql: at_most_one (id: int32) -> { id: int, k: int }
+fixed_raw.sql: at_most_one (id: int32) -> { id: int, k: int }
+grouped.sql: at_most_one (id: int32) -> { id: int, n: bigint }
+grouped_data.sql: at_most_one (id: int32) -> { id: int, ns: json? }
+grouped_key.sql: at_most_one (id: int32) -> { id: int, n: bigint }
+grouped_padded.sql: many (id: int32) -> { id: int, ns: json? }
+grouped_whole.sql: at_most_one (id: int32) -> { id: int, ns: json? }
+half.sql: many (id: int32) -> { id: int, role: varchar(≤10) }
+label.sql: many (id: int32) -> { id: int, k: int }
+latin_ci.sql: many (id: int32) -> { id: int, k: int }
+latin_latin.sql: at_most_one (id: int32) -> { id: int, k: int }
+latin_raw.sql: at_most_one (id: int32) -> { id: int, k: int }
+latin_raw_scan.sql: at_most_one (id: int32) -> { id: int, k: int }
+left.sql: at_most_one (id: int32) -> { id: int, k: int? }
+left_ci_bin.sql: many (id: int32) -> { id: int, k: int? }
+no_key.sql: many (id: int32) -> { id: int, k: int }
+other_half.sql: at_most_one (person: varchar, id: int32) -> { id: int, role: varchar(≤10) }
+pad_pad.sql: at_most_one (id: int32) -> { id: int, k: int }
+pad_pad_scan.sql: at_most_one (id: int32) -> { id: int, k: int }
+prefix.sql: many (id: int32) -> { id: int, k: int }
+prefix_raw.sql: many (id: int32) -> { id: int, k: int }
+prefix_scan.sql: many (id: int32) -> { id: int, k: int }
+raw_blob.sql: at_most_one (id: int32) -> { id: int, k: int }
+raw_ci.sql: at_most_one (id: int32) -> { id: int, k: int }
+raw_fixed.sql: at_most_one (id: int32) -> { id: int, k: int }
+raw_raw.sql: at_most_one (id: int32) -> { id: int, k: int }
+raw_raw_scan.sql: at_most_one (id: int32) -> { id: int, k: int }
+reversed.sql: at_most_one (id: int32) -> { id: int, k: int }
+right.sql: at_most_one (id: int32) -> { id: int, k: int? }
+row.sql: at_most_one (id: int32) -> { id: int, role: varchar(≤10) }
+row_half_bin.sql: many (id: int32) -> { id: int, role: varchar(≤10) }
+subquery.sql: at_most_one (id: int32) -> { id: int }
+subquery_bin.sql: many (id: int32) -> { id: int }
+subquery_in.sql: at_most_one (id: int32) -> { id: int }
+subquery_in_many.sql: many (note: varchar) -> { id: int }
+subquery_max.sql: at_most_one (id: int32) -> { id: int }
+subquery_row.sql: at_most_one (id: int32) -> { role: varchar(≤10) }
+union_key.sql: many (id: int32) -> { id: int, ci: varchar? }
+union_mixed.sql: many (id: int32) -> { id: int, ci: varchar? }
+union_padded.sql: at_most_one (id: int32) -> { id: int }
+viewed.sql: at_most_one (id: int32) -> { id: int, k: int | bigint }
+viewed_bin.sql: many (id: int32) -> { id: int, k: int | bigint }
+with_query.sql: at_most_one (id: int32) -> { id: int, k: int }

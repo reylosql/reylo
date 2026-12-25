@@ -36,4 +36,4 @@ key_subquery_join_on_reused_alias.sql: many () -> { id: int }
 key_subquery_max.sql: at_most_one () -> { id: int }
 no_from_rollup.sql: many () -> { one: bigint | int? }
 no_from_where.sql: at_most_one (n: varchar, ok: int32) -> { n: varchar? }
-text_key_subquery.sql: many (id: int32) -> { id: int }
+text_key_subquery.sql: at_most_one (id: int32) -> { id: int }
