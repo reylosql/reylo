@@ -3685,19 +3685,21 @@ fn other_columns(database: &str, table: &str, host: &Host) -> Lazy<Option<Vec<St
 }
 
 /// Per result column, the canonical schema of the values a CHECK's `json_schema_valid` lets into
-/// the JSON column it reads ([`crate::schema_type`]), where the prepare's origin of the column is
-/// the column itself ([`traced_tables`]).
+/// the JSON column it reads ([`crate::schema_type`]), where it reads a table's column bare
+/// ([`crate::mysql_ids::bare_columns`]), whose values the prepare's origin of it then names, whatever
+/// the select list holds beside it.
 fn documents(statement: Option<&Statement>, raw: &MysqlDescribe, host: &Host) -> Lazy<Vec<Option<Value>>> {
     let none = || Some(vec![None; raw.columns.len()]);
-    let Some(Statement::Query(q)) = statement else { return none() };
-    let Some(tables) = traced_tables(q) else { return none() };
+    let Some(statement) = statement else { return none() };
+    let Some(tables) = crate::mysql_params::traced_from(statement) else { return none() };
+    let bare = crate::mysql_ids::bare_columns(statement, &raw.columns.iter().map(|c| c.org_name.as_deref().unwrap_or_default()).collect::<Vec<_>>());
     let wanted: Vec<(usize, String, String)> = raw
         .columns
         .iter()
         .enumerate()
         .filter_map(|(i, c)| {
             let (table, column) = (c.org_table.as_deref()?, c.org_name.as_deref()?);
-            let read = c.r#type == 245 && !column.is_empty() && tables.iter().any(|t| t.eq_ignore_ascii_case(table));
+            let read = c.r#type == 245 && bare[i] && tables.iter().any(|t| t.eq_ignore_ascii_case(table));
             read.then(|| (i, table.to_string(), column.to_ascii_lowercase()))
         })
         .collect();
@@ -3725,37 +3727,8 @@ fn documents(statement: Option<&Statement>, raw: &MysqlDescribe, host: &Host) ->
     Some(out)
 }
 
-/// The tables of a SELECT whose columns' origins in the prepare are the columns themselves: one
-/// with no WITH and no set operation, every item a column or a `*`, over tables named without a
-/// schema. Through a derived table or a WITH query MySQL gives the base table and the derived
-/// column's own name as a column's origin (`select doc from (select other as doc from o) s` reads
-/// `o.doc`), and an expression's origin is not its value's; a view's columns name the view, which
-/// has no CHECK.
-fn traced_tables(q: &Query) -> Option<Vec<String>> {
-    fn column(e: &Expr) -> bool {
-        match e {
-            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
-            Expr::Nested(inner) => column(inner),
-            _ => false,
-        }
-    }
-    if q.with.is_some() {
-        return None;
-    }
-    let SetExpr::Select(select) = q.body.as_ref() else { return None };
-    let items = select.projection.iter().all(|item| match item {
-        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => column(e),
-        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => true,
-        _ => false,
-    });
-    if !items {
-        return None;
-    }
-    table_names(&select.from)
-}
-
 /// The tables of a FROM that names nothing but tables, each without a schema; `None` for any other
-/// FROM. A column's origin in a prepare over such a FROM is the column itself ([`traced_tables`]).
+/// FROM.
 pub(crate) fn table_names(from: &[TableWithJoins]) -> Option<Vec<String>> {
     let mut tables = Vec::new();
     for from in from {

@@ -71,7 +71,7 @@ fn named(table: &str, column: &str) -> String {
 
 /// Which of a statement's result columns, by the names of the columns they read, read a column of a
 /// FROM item bare, so that the column the prepare names as its origin is the one whose values it
-/// holds: a select list's column reference, renamed or not, and a wildcard's columns, of a SELECT
+/// holds: a select list's column reference, renamed or in parentheses or not, and a wildcard's columns, of a SELECT
 /// with no WITH and no set operation, whose origins the prepare names
 /// ([`crate::mysql_params::traced_from`]). Not a cast of one, which the prepare names the same origin
 /// for, nor a column a USING join merges, or any under a NATURAL one, which is either side's, but
@@ -85,6 +85,9 @@ pub(crate) fn bare_columns(statement: &Statement, columns: &[&str]) -> Vec<bool>
     }
     let (mut using, mut natural) = (Vec::new(), false);
     select.from.iter().for_each(|item| crate::mysql_nulls::merged(item, &mut using, &mut natural));
+    fn written(e: &Expr) -> &Expr {
+        if let Expr::Nested(inner) = e { written(inner) } else { e }
+    }
     let own = |name: &str| !natural && !using.iter().any(|merged| merged.eq_ignore_ascii_case(name));
     let widths: Vec<Option<usize>> = select.projection.iter().map(|item| (!matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))).then_some(1)).collect();
     for (item, place) in select.projection.iter().zip(reylo_engine_core::analysis::places(&widths, columns.len())) {
@@ -93,8 +96,8 @@ pub(crate) fn bare_columns(statement: &Statement, columns: &[&str]) -> Vec<bool>
             out[i] = match item {
                 SelectItem::Wildcard(_) => own(columns[i]),
                 SelectItem::QualifiedWildcard(..) => true,
-                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => match e {
-                    Expr::Identifier(name) => own(&name.value) && !crate::mysql::is_variable(e),
+                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => match written(e) {
+                    e @ Expr::Identifier(name) => own(&name.value) && !crate::mysql::is_variable(e),
                     Expr::CompoundIdentifier(parts) => parts.len() > 1,
                     _ => false,
                 },
@@ -181,7 +184,7 @@ mod tests {
     fn a_result_column_is_bare_where_the_select_list_reads_a_column_whole() {
         let named = |sql: &str, columns: &[&str]| bare_columns(&crate::mysql::parse_default(sql).unwrap().remove(0), columns);
         let bare = |sql: &str, count: usize| named(sql, &vec!["id"; count]);
-        assert_eq!(bare("select id, p.writer as w, cast(id as signed), id + 0, (id), @v, 1 from posts p", 7), [true, true, false, false, false, false, false]);
+        assert_eq!(bare("select id, p.writer as w, cast(id as signed), id + 0, (id), @v, 1 from posts p", 7), [true, true, false, false, true, false, false]);
         assert_eq!(bare("select *, id from posts", 3), [true, true, true]);
         assert_eq!(bare("select p.*, a.id from posts p join authors a on a.id = p.writer", 3), [true, true, true]);
         // A USING or NATURAL join merges a column under its bare name, at any depth.

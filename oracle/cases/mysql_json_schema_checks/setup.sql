@@ -22,3 +22,8 @@ create view doc_view as select id, doc from docs;
 -- A schema that names a key twice in one object is read by its first: `dup` holds strings.
 create table repeated (id int primary key, dup json not null, check (json_schema_valid('{"type":"string","type":"integer"}', dup)));
 insert into repeated values (1, '"str"');
+-- A join's merged column is either side's, so no one table's CHECK types it.
+create table left_side (id int primary key, tag json, check (json_schema_valid('{"type":"string"}', tag)));
+create table right_side (id int primary key, tag json, check (json_schema_valid('{"type":"integer"}', tag)));
+insert into left_side values (1, '"a"');
+insert into right_side values (1, '7'), (2, '8');
