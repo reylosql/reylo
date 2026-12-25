@@ -531,13 +531,12 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     };
     // The table column a result column reads itself, where the prepare's origin is it, with its table.
     let traced = parsed.as_ref().and_then(crate::mysql_params::traced_from);
-    let (reads, viewed) = (parsed.as_ref().map(|statement| crate::mysql_ids::column_reads(statement, raw.columns.len())).unwrap_or_default(), typed.hold_a_view());
+    let reads = parsed.as_ref().map(|statement| crate::mysql_ids::column_reads(statement, raw.columns.len())).unwrap_or_default();
     let origin_of = |position: usize, c: &crate::api::MysqlColumn| {
-        if reads.get(position).copied().flatten().is_some_and(|read| !read.traced(viewed)) {
-            return None;
-        }
         let (table, column) = (c.org_table.as_deref()?, c.org_name.as_deref()?);
-        traced.as_ref()?.iter().any(|t| t.eq_ignore_ascii_case(table)).then(|| typed.column(table, column)).flatten()
+        let from = traced.as_ref()?;
+        let wildcard = reads.get(position).copied().flatten().is_some_and(|read| read.wildcard);
+        (from.iter().any(|t| t.eq_ignore_ascii_case(table)) && !(wildcard && typed.beside_a_view(from, table))).then(|| typed.column(table, column)).flatten()
     };
     // One that reads a key's column bare holds that key's values ([`crate::mysql_ids`]), where its
     // type holds them too.
@@ -3695,7 +3694,7 @@ fn other_columns(database: &str, table: &str, host: &Host) -> Lazy<Option<Vec<St
 fn documents(statement: Option<&Statement>, raw: &MysqlDescribe, host: &Host) -> Lazy<Vec<Option<Value>>> {
     let none = || Some(vec![None; raw.columns.len()]);
     let Some(statement) = statement else { return none() };
-    let Some(tables) = crate::mysql_params::traced_from(statement) else { return none() };
+    let Some(from) = crate::mysql_params::traced_from(statement) else { return none() };
     let reads = crate::mysql_ids::column_reads(statement, raw.columns.len());
     let mut wanted: Vec<(usize, String, String)> = raw
         .columns
@@ -3703,16 +3702,15 @@ fn documents(statement: Option<&Statement>, raw: &MysqlDescribe, host: &Host) ->
         .enumerate()
         .filter_map(|(i, c)| {
             let (table, column) = (c.org_table.as_deref()?, c.org_name.as_deref()?);
-            let read = c.r#type == 245 && reads[i].is_some() && tables.iter().any(|t| t.eq_ignore_ascii_case(table));
+            let read = c.r#type == 245 && reads[i].is_some() && from.iter().any(|t| t.eq_ignore_ascii_case(table));
             read.then(|| (i, table.to_string(), column.to_ascii_lowercase()))
         })
         .collect();
     if wanted.is_empty() {
         return none();
     }
-    let tables = crate::mysql_tables::of(host, &tables)?;
-    let viewed = tables.hold_a_view();
-    wanted.retain(|(i, ..)| reads[*i].is_some_and(|read| read.traced(viewed)));
+    let tables = crate::mysql_tables::of(host, &from)?;
+    wanted.retain(|(i, table, _)| !(reads[*i].is_some_and(|read| read.wildcard) && tables.beside_a_view(&from, table)));
     let mut schemas: HashMap<(String, String), Vec<(String, &[&crate::schema_type::Validator])>> = HashMap::new();
     for table in tables.iter() {
         for (column, schema) in table.checks.iter().flat_map(|clause| check_documents(clause)) {

@@ -143,9 +143,9 @@ impl Typed {
         Some((table, table.column(&column.to_ascii_lowercase())?))
     }
 
-    /// Whether one of those tables is a view.
-    pub(crate) fn hold_a_view(&self) -> bool {
-        self.tables.hold_a_view()
+    /// Whether a wildcard over the tables `from` may give a view's column the origin `origin`.
+    pub(crate) fn beside_a_view(&self, from: &[String], origin: &str) -> bool {
+        self.tables.beside_a_view(from, origin)
     }
 }
 

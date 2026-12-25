@@ -78,22 +78,13 @@ pub(crate) struct ColumnRead {
     pub wildcard: bool,
 }
 
-impl ColumnRead {
-    /// Whether the column the prepare names as its origin is the one whose values it holds, over a
-    /// FROM that holds a view (`viewed`) or none. A wildcard's column of a view MySQL materializes
-    /// names the view's base table with the view's own name for the column (`v.*` of `select other as
-    /// doc from t group by …` reads `t.doc`), as a derived table's does.
-    pub(crate) fn traced(self, viewed: bool) -> bool {
-        !(self.wildcard && viewed)
-    }
-}
-
 /// How each of a statement's `count` result columns reads a column of a FROM item bare, where it
-/// does, so that the prepare names the column it reads as its origin ([`ColumnRead::traced`]): a
-/// select list's column reference, renamed or in parentheses or not, and a wildcard's columns, of a
-/// SELECT with no WITH and no set operation ([`crate::mysql_params::traced_from`]). Not a cast of
-/// one, which the prepare names the same origin for. Of a column a USING or a NATURAL join merges,
-/// the prepare names the side its values are read from, the right one's under a RIGHT join.
+/// does, so that the prepare names the column it reads as its origin: a select list's column
+/// reference, renamed or in parentheses or not, and a wildcard's columns, of a SELECT with no WITH
+/// and no set operation ([`crate::mysql_params::traced_from`]). Not a cast of one, which the prepare
+/// names the same origin for. Of a column a USING or a NATURAL join merges, the prepare names the
+/// side its values are read from, the right one's under a RIGHT join. A wildcard's may be a view's
+/// ([`crate::mysql_tables::Tables::beside_a_view`]).
 pub(crate) fn column_reads(statement: &Statement, count: usize) -> Vec<Option<ColumnRead>> {
     let mut out = vec![None; count];
     let Statement::Query(q) = statement else { return out };
@@ -238,8 +229,6 @@ mod tests {
         assert_eq!(reads("select id, a.id, * from posts p right join authors a using (id)", 4), [unnamed, named, star, star]);
         // An expression beside a wildcard leaves the wildcard's columns their own.
         assert_eq!(reads("select *, count(*) over () from posts", 3), [star, star, None]);
-        // Beside a view, a wildcard's column may be the view's, which the prepare names as its base table's.
-        assert_eq!([named, unnamed, star, table_star].map(|read| (read.unwrap().traced(false), read.unwrap().traced(true))), [(true, true), (true, true), (true, false), (true, false)]);
         assert_eq!(reads("with t as (select id from posts) select id from t", 1), [None]);
     }
 

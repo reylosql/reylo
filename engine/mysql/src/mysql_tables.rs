@@ -278,9 +278,13 @@ impl Tables {
         self.0.values().all(|found| found.table().is_some_and(|table| !table.is_view()))
     }
 
-    /// Whether one is a view.
-    pub(crate) fn hold_a_view(&self) -> bool {
-        self.iter().any(Table::is_view)
+    /// Whether a FROM of the tables `from` holds a view beside the table a prepare names `origin`,
+    /// whose column a wildcard's may then not be: of a view MySQL materializes, a wildcard's column
+    /// names the view's base table with the view's own name for the column (`v.*` of `select other as
+    /// doc from t group by …` names `t.doc`), as a derived table's does. A view's column that
+    /// is named in the select list names the view.
+    pub(crate) fn beside_a_view(&self, from: &[String], origin: &str) -> bool {
+        from.iter().filter_map(|name| self.get(name)).any(|table| table.is_view() && table.origin != origin)
     }
 
     /// Whether all the catalog lists of them was read.
