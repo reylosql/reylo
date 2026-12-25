@@ -1930,16 +1930,20 @@ enum SchemaMember<'a> {
     Any,
 }
 
-/// Leaves one of the members that differ in the values they list alone: lists of strings, or of one other
-/// kind of value, and a type beside a list of its own values.
+/// A schema's keywords but `left`.
+fn without(schema: &serde_json::Map<String, serde_json::Value>, left: &[&str]) -> BTreeMap<String, serde_json::Value> {
+    schema.iter().filter(|(key, _)| !left.contains(&key.as_str())).map(|(key, value)| (key.clone(), value.clone())).collect()
+}
+
+/// Leaves one of the members that differ in the values they list alone: lists, and a type beside a list of
+/// its own values.
 fn alike(members: &mut Vec<SchemaMember>) {
-    // Beside its kind, and whether it may be null, which a member's `type` says too.
-    let unlisted = |m: &serde_json::Map<String, serde_json::Value>| m.iter().filter(|(key, _)| !matches!(key.as_str(), "enum" | "type")).map(|(key, value)| (key.clone(), value.clone())).collect::<BTreeMap<_, _>>();
     let mut kept: Vec<SchemaMember> = Vec::with_capacity(members.len());
     for member in members.drain(..) {
         let same = kept.iter_mut().find(|known| match (&**known, &member) {
-            (SchemaMember::Literals(a), SchemaMember::Literals(b)) => a.iter().chain(b).all(|v| v.is_string()) || a.iter().chain(b).all(|v| v.is_boolean()),
-            (SchemaMember::Kind(a, m), SchemaMember::Kind(b, n)) => a == b && unlisted(m) == unlisted(n),
+            (SchemaMember::Literals(_), SchemaMember::Literals(_)) => true,
+            // Their `type` says whether each may be null too.
+            (SchemaMember::Kind(a, m), SchemaMember::Kind(b, n)) => a == b && without(m, &["enum", "type"]) == without(n, &["enum", "type"]),
             _ => false,
         });
         match (same, member) {
@@ -1959,8 +1963,7 @@ fn same_keys(members: &[SchemaMember]) -> Option<serde_json::Value> {
         _ => None,
     }).collect::<Option<_>>()?;
     let [(first, properties), rest @ ..] = objects.as_slice() else { return None };
-    let rest_of = |m: &serde_json::Map<String, serde_json::Value>| m.iter().filter(|(key, _)| *key != "properties").map(|(key, value)| (key.clone(), value.clone())).collect::<BTreeMap<_, _>>();
-    if rest.is_empty() || rest.iter().any(|(m, p)| rest_of(m) != rest_of(first) || !p.keys().eq(properties.keys())) {
+    if rest.is_empty() || rest.iter().any(|(m, p)| without(m, &["properties"]) != without(first, &["properties"]) || !p.keys().eq(properties.keys())) {
         return None;
     }
     let mut merged = (*first).clone();

@@ -604,10 +604,11 @@ impl<'q> Reader<'q, '_> {
             N::CollateClause(c) if trust.deterministic_only || matches!(crate::infer::builtin_name(&c.collname).as_deref(), Some("C" | "POSIX")) => Some(Known { source: Source::Other, ..self.expr(c.arg.as_deref()?, query)? }),
             N::CaseExpr(c) => {
                 let branches = crate::branches::branches(c)?;
-                let results = branches.each.iter().filter_map(|branch| {
+                let given = crate::branches::given(&branches, |_| true);
+                let results = branches.iter().zip(given).filter_map(|(branch, given)| {
                     let value = branch.value?;
                     let around = self.given.borrow().len();
-                    self.given.borrow_mut().extend(branches.given(branch).into_iter().map(|test| (std::ptr::from_ref(query), test)));
+                    self.given.borrow_mut().extend(given.into_iter().map(|test| (std::ptr::from_ref(query), test)));
                     let known = self.expr(value, query);
                     self.given.borrow_mut().truncate(around);
                     Some(known)

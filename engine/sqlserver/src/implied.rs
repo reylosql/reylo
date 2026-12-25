@@ -150,35 +150,39 @@ fn read<'r>(statement: &'r Statement, keys: &'r Keys) -> Vec<Read<'r>> {
     out
 }
 
-/// The columns of a lone SELECT's list and those its expressions read (`refs`), each as the
-/// statement writes it, that the CHECKs of the table each is of hold to a value in every row the
-/// SELECT returns.
-pub(crate) fn columns(statement: &Statement, refs: &[String], keys: &Keys) -> HashSet<String> {
-    columns_where(statement, refs, &[], keys)
+/// The columns of a lone SELECT's list and those its expressions read, each as the statement writes it, and
+/// the tables with a CHECK they are of.
+pub(crate) struct Checked<'r> {
+    tables: Vec<Read<'r>>,
+    named: Vec<Expr>,
 }
 
-/// [`columns`], in the rows that take a branch of a `case` or an `iif` by `whens`.
-pub(crate) fn columns_where(statement: &Statement, refs: &[String], whens: &[When], keys: &Keys) -> HashSet<String> {
-    let mut out = HashSet::new();
-    let Some((_, s)) = lone_select(statement) else { return out };
-    let named: Vec<Expr> = s.projection.iter().filter_map(item_expr).map(|e| strip(e).clone()).chain(refs.iter().map(|r| parse_ref(r))).collect();
-    for table in read(statement, keys) {
-        let mut facts = table.facts.clone();
-        for when in whens {
-            let own = |e: &Expr| table.own(e);
-            let condition = match when.base {
-                Some(base) => equal(base, when.test, &own).unwrap_or(Condition::Other),
-                None => condition(when.test, &own),
-            };
-            facts.push(if when.holds { condition } else { Condition::untrue(condition) });
-            let mut strict = Vec::new();
-            when.filtered(&mut strict);
-            facts.extend(strict.into_iter().filter_map(own).map(|(name, _)| Condition::holds(name)));
-        }
-        let held = held(&table.checks, &facts, table.outer);
-        out.extend(named.iter().filter(|e| table.own(e).is_some_and(|(name, _)| held.contains(&name))).map(|e| e.to_string()));
+impl<'r> Checked<'r> {
+    pub(crate) fn of(statement: &'r Statement, refs: &[String], keys: &'r Keys) -> Checked<'r> {
+        let listed = lone_select(statement).into_iter().flat_map(|(_, s)| s.projection.iter().filter_map(item_expr)).map(|e| strip(e).clone());
+        Checked { tables: read(statement, keys), named: listed.chain(refs.iter().map(|r| parse_ref(r))).collect() }
     }
-    out
+
+    /// The ones a CHECK holds to a value in every row the SELECT returns, of those that take a branch of a
+    /// `case` or an `iif` by `whens`.
+    pub(crate) fn held(&self, whens: &[When]) -> HashSet<String> {
+        self.tables.iter().flat_map(|table| {
+            let own = |e: &Expr| table.own(e);
+            let taken = whens.iter().flat_map(|when| {
+                let condition = match when.base {
+                    Some(base) => equal(base, when.test, &own).unwrap_or(Condition::Other),
+                    None => condition(when.test, &own),
+                };
+                let mut strict = Vec::new();
+                when.filtered(&mut strict);
+                let holds: Vec<Condition> = strict.into_iter().filter_map(own).map(|(name, _)| Condition::holds(name)).collect();
+                std::iter::once(if when.holds { condition } else { Condition::untrue(condition) }).chain(holds)
+            });
+            let facts: Vec<Condition> = table.facts.iter().cloned().chain(taken).collect();
+            let held = held(&table.checks, &facts, table.outer);
+            self.named.iter().filter(|e| table.own(e).is_some_and(|(name, _)| held.contains(&name))).map(|e| e.to_string()).collect::<Vec<_>>()
+        }).collect()
+    }
 }
 
 /// The whole numbers the CHECKs of the tables a lone SELECT reads list for each of their columns its
@@ -272,7 +276,7 @@ mod tests {
     }
 
     fn held(sql: &str, keys: &Keys) -> Vec<String> {
-        let mut held: Vec<String> = columns(&parse(sql), &[], keys).into_iter().collect();
+        let mut held: Vec<String> = Checked::of(&parse(sql), &[], keys).held(&[]).into_iter().collect();
         held.sort();
         held
     }
@@ -316,7 +320,7 @@ mod tests {
             assert_eq!(held("select name from wines where kind = 'vine'", &answered(&["([kind]='wine' OR [name] IS NOT NULL)"], &[("kind", &kind), ("name", "nvarchar")])), held_by, "{collation}");
         }
         // A column an expression reads, where the rules read it; a table with no CHECK.
-        assert!(columns(&parse("select upper(name) as shout from tokens where kind = 'service'"), &["name".to_string()], &tokens).contains("name"));
+        assert!(Checked::of(&parse("select upper(name) as shout from tokens where kind = 'service'"), &["name".to_string()], &tokens).held(&[]).contains("name"));
         assert!(held("select name from tokens where kind = 'service'", &answered(&[], &[])).is_empty());
     }
 

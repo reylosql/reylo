@@ -58,7 +58,7 @@ pub struct Plan {
     /// row that takes it ([`crate::mysql_branches`]), each with the same one without it, for where the server
     /// takes it in neither form: a test may read a query around it, by a name the wider form reads as two
     /// columns.
-    pub given: Vec<(usize, Probe)>,
+    pub plain: Vec<(usize, Probe)>,
     /// The leaves found never NULL, whatever the server flags them.
     pub never_null: HashSet<(usize, usize)>,
     /// The leaves that are a call as NULL as its argument ([`crate::mysql_nulls::followed`]), each
@@ -141,7 +141,7 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), follows: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), aggregated: HashSet::new(), nulled_rows: Vec::new(), branches: 0, position: Position::Column, apart, in_tuple: false, in_choice: false, place: 0 };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), follows: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), aggregated: HashSet::new(), nulled_rows: Vec::new(), branches: crate::mysql_branches::MAX, position: Position::Column, apart, in_tuple: false, in_choice: false, place: 0 };
     b.over_no_rows(0, q);
     let mut columns = Vec::new();
     for (place, item) in select.projection.iter().enumerate() {
@@ -185,11 +185,11 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     let mut probes: Vec<Probe> = b.drafts.iter().map(|d| probe(d, true)).collect();
     probes.extend(sources.iter().map(|(d, _)| Probe { sql: text("", &hint, &d.items, &d.from, ""), wider: d.wider.as_ref().map(|f| text("", &hint, &d.items, f, "")) }));
     let shared = b.drafts.iter().enumerate().filter(|(_, d)| d.shared).map(|(i, _)| i).collect();
-    let given = b.drafts.iter().enumerate().filter(|(_, d)| !d.given.is_empty()).map(|(i, d)| (i, probe(d, false))).collect();
+    let plain = b.drafts.iter().enumerate().filter(|(_, d)| !d.given.is_empty()).map(|(i, d)| (i, probe(d, false))).collect();
     b.wanted.sort_unstable();
     b.wanted.dedup();
     let sources = sources.into_iter().map(|(_, tables)| tables).collect();
-    Some(Plan { columns, probes, shared, booleans: b.booleans, either: b.either, digits: b.digits, aggregates: b.aggregates, given, never_null: HashSet::new(), follows: b.follows, wanted: b.wanted, members: b.members, member_items: b.member_items, sources })
+    Some(Plan { columns, probes, shared, booleans: b.booleans, either: b.either, digits: b.digits, aggregates: b.aggregates, plain, never_null: HashSet::new(), follows: b.follows, wanted: b.wanted, members: b.members, member_items: b.member_items, sources })
 }
 
 /// The GROUP BY the probe of a query's own expressions outside an aggregate's arguments carries:
@@ -632,7 +632,7 @@ struct Builder<'a> {
     /// column of one ([`Builder::reads_rows_there`]) may be NULL there, whatever its probe says, even
     /// where the subquery itself returns a row.
     nulled_rows: Vec<usize>,
-    /// How many branches of a CASE or an IF have been walked.
+    /// How many more branches of a CASE or an IF are read by a probe of their own.
     branches: usize,
     /// What reads the value now walked.
     position: Position,
@@ -1323,17 +1323,12 @@ impl Builder<'_> {
     /// explain may be any. Which branch it takes is never read off its condition, but what holds of a row
     /// that takes one is.
     fn choice(&mut self, e: &Expr) -> Option<Shape> {
-        let (branches, or_null) = branches(e)?;
+        let branches = crate::mysql_branches::branches(e).filter(|_| may_choose(e))?;
+        let (null, built): (Vec<_>, Vec<_>) = branches.into_iter().partition(|branch| branch.value.is_none_or(is_null));
+        let or_null = !null.is_empty();
         let reads = self.branches_read(e);
         let around = std::mem::replace(&mut self.in_choice, true);
-        let taken = crate::mysql_branches::branches(e)?;
-        let arms = self.attempt(|b| {
-            let arm = |v: &&Expr| {
-                let given = taken.iter().find(|branch| branch.value.is_some_and(|value| std::ptr::eq(value, *v))).map(|branch| branch.given.clone());
-                Some(b.within(given.unwrap_or_default(), |b| b.walk_as(v, reads))).filter(builds)
-            };
-            branches.iter().map(arm).collect::<Option<Vec<_>>>()
-        });
+        let arms = self.attempt(|b| built.into_iter().map(|branch| branch.value.map(|value| b.within(branch.given, |b| b.walk_as(value, reads))).filter(builds)).collect::<Option<Vec<_>>>());
         self.in_choice = around;
         let mut arms = arms?;
         let shape = if arms.len() == 1 { arms.remove(0) } else { Shape::Choice { arms, first: false } };
@@ -1380,13 +1375,12 @@ impl Builder<'_> {
         shape
     }
 
-    /// `walk` where each of `given` is TRUE of the row the walk reads, for so many branches as
-    /// [`crate::mysql_branches::MAX`].
+    /// `walk` where each of `given` is TRUE of the row the walk reads.
     fn within<T>(&mut self, given: Vec<Expr>, walk: impl FnOnce(&mut Self) -> T) -> T {
         let top = self.stack.len() - 1;
         let around = self.stack[top].given.len();
-        self.branches += 1;
-        self.stack[top].given.extend(given.into_iter().filter(|_| self.branches <= crate::mysql_branches::MAX));
+        self.stack[top].given.extend(given.into_iter().filter(|_| self.branches > 0));
+        self.branches = self.branches.saturating_sub(1);
         let found = walk(self);
         self.stack[top].given.truncate(around);
         found
@@ -1710,27 +1704,11 @@ fn builds(shape: &Shape) -> bool {
     }
 }
 
-/// A `CASE`'s or an `IF`'s values that are not NULL, where each may build JSON by what it is
-/// ([`may_build`]), and whether it may take NULL: a value of NULL, or none it takes where no
-/// `WHEN` holds, as no `ELSE` is `ELSE NULL`. Whether each builds is the walk's to find.
-fn branches(e: &Expr) -> Option<(Vec<&Expr>, bool)> {
-    let (values, mut or_null) = match e {
-        Expr::Case { conditions, else_result, .. } => (conditions.iter().map(|w| &w.result).chain(else_result.as_deref()).collect::<Vec<_>>(), else_result.is_none()),
-        Expr::Function(f) if name(f) == "if" => match args(f)?.as_slice() {
-            [_, then, otherwise] => (vec![*then, *otherwise], false),
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let mut built = Vec::with_capacity(values.len());
-    for value in values {
-        match value {
-            v if is_null(v) => or_null = true,
-            v if may_build(v) => built.push(v),
-            _ => return None,
-        }
-    }
-    (!built.is_empty()).then_some((built, or_null))
+/// Whether each value of a `CASE` or an `IF` that is not NULL may build JSON by what it is ([`may_build`]),
+/// and there is one. Whether each does is the walk's to find.
+fn may_choose(e: &Expr) -> bool {
+    let values: Vec<&Expr> = crate::mysql_branches::gives(e).into_iter().flatten().flatten().filter(|value| !is_null(value)).collect();
+    !values.is_empty() && values.into_iter().all(may_build)
 }
 
 /// Whether the walk may find that an expression builds JSON, by its outermost call alone, or the one
@@ -1773,10 +1751,10 @@ fn core(e: &Expr) -> Option<Core> {
             "json_object" | "json_arrayagg" | "json_objectagg" => Some(Core::Constructor),
             "json_array" => Some(Core::Tuple),
             "coalesce" | "ifnull" => args(f).and_then(|a| a.into_iter().find(|a| !is_null(a))).and_then(core),
-            "if" => branches(e).map(|_| Core::Choice),
+            "if" => may_choose(e).then_some(Core::Choice),
             _ => None,
         },
-        Expr::Case { .. } => branches(e).map(|_| Core::Choice),
+        Expr::Case { .. } => may_choose(e).then_some(Core::Choice),
         Expr::Cast { expr, data_type: DataType::JSON, .. } => core(expr),
         Expr::Subquery(q) => single_projection(q).and_then(core),
         _ => None,

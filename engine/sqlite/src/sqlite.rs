@@ -19,7 +19,7 @@ use crate::lex::{self, Lexed, Target};
 use crate::sqlite_tree::{self as tree, From, Node, Sel, TableInfo, Tree};
 use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StringType, TupleType, Type};
 use reylo_engine_core::implied::{self, excluded, held, implied, passing, Condition};
-use reylo_engine_core::literal::{any_of, narrow, narrow_inside, same_values, Held, Literal};
+use reylo_engine_core::literal::{any_of, narrow, narrow_inside, same_values, told, Held, Literal};
 
 /// What the analysis reasons in: a value's storage class by the affinity name SQLite gives it
 /// (`integer`, `real`, `text`, `blob`, `numeric`; `int8` for a value a column declared 64 bits wide
@@ -2041,17 +2041,13 @@ fn strict_all<'n>(n: &'n Node, extras: &Extras) -> Vec<&'n Node> {
 }
 
 /// What is not NULL in a row a test is FALSE or NULL of, as one before a CASE's branch was: what `IS NULL`
-/// tests; under OR what either side says, and under AND what both do.
+/// tests, and under OR what either side says.
 fn strict_failed<'n>(n: &'n Node, extras: &Extras) -> Vec<&'n Node> {
     let (left, right) = (n.left.as_deref(), n.right.as_deref());
     match (n.op.as_str(), left, right) {
         ("isnull", Some(x), _) => answering(x, extras),
         ("not", Some(inner), _) if inner.op == "notnull" => inner.left.as_deref().map(|x| answering(x, extras)).unwrap_or_default(),
         ("or", Some(l), Some(r)) => [l, r].into_iter().flat_map(|x| strict_failed(x, extras)).collect(),
-        ("and", Some(l), Some(r)) => {
-            let right = strict_failed(r, extras);
-            strict_failed(l, extras).into_iter().filter(|c| right.iter().any(|x| same(x, c))).collect()
-        }
         _ => Vec::new(),
     }
 }
@@ -2774,14 +2770,23 @@ impl Analyzer<'_> {
         if let Some(ty) = self.built_text(n, scope) {
             return Fact { ty, non_null: self.built_non_null(n, scope) };
         }
-        let branches = if matches!(self.builtin_name(n), Some("iif" | "if")) { branches(n) } else { Vec::new() };
-        let whens = |a: &Node| branches.iter().find(|(value, _)| value.is_some_and(|value| std::ptr::eq(value, a))).map_or(&[][..], |(_, whens)| whens);
-        let args: Vec<Fact> = n.args.iter().map(|a| self.branch(whens(a), scope, || self.type_of(a, scope))).collect();
+        if matches!(self.builtin_name(n), Some("iif" | "if")) {
+            return self.taken(n, scope);
+        }
+        let args: Vec<Fact> = n.args.iter().map(|a| self.type_of(a, scope)).collect();
         let fact = self.function(n, &args, scope);
         // A call NULL for a NULL argument ([`NULL_STRICT`]) is NULL where that argument may be,
         // whatever the function's own row says of it.
         let nullable_strict = strict_args(n, &self.extras).iter().any(|i| args.get(*i).is_some_and(|a| !a.non_null));
         Fact { non_null: fact.non_null && !nullable_strict, ..fact }
+    }
+
+    /// What a CASE or an `iif` picks from its branches, each read in the rows that take it: NULL where one
+    /// may be, or where no test holds and there is no ELSE ([`Analyzer::exhausted`]).
+    fn taken(&self, n: &Node, scope: &ScopeStack) -> Fact {
+        let results: Vec<Option<(&Node, Fact)>> = branches(n).into_iter().map(|(value, whens)| value.map(|value| (value, self.branch(&whens, scope, || self.type_of(value, scope))))).collect();
+        let values: Vec<(&Node, &Fact)> = results.iter().flatten().map(|(e, f)| (*e, f)).collect();
+        Fact { ty: values_type(&values, &|e| self.typing(e)), non_null: values.iter().all(|(_, f)| f.non_null) && (values.len() == results.len() || self.exhausted(n, scope)) }
     }
 
     /// Each value a JSON function writes into a document, as core's table of JSON writers reads it
@@ -2918,11 +2923,7 @@ impl Analyzer<'_> {
                 Fact::new(n.affinity.as_deref().unwrap_or("none"), l.non_null)
             }
             "collate" => arg(&n.left),
-            "case" => {
-                let results: Vec<Option<(&Node, Fact)>> = branches(n).into_iter().map(|(value, whens)| value.map(|value| (value, self.branch(&whens, scope, || self.type_of(value, scope))))).collect();
-                let values: Vec<(&Node, &Fact)> = results.iter().flatten().map(|(e, f)| (*e, f)).collect();
-                Fact { ty: values_type(&values, &|e| self.typing(e)), non_null: values.iter().all(|(_, f)| f.non_null) && (n.list.len() % 2 == 1 || self.exhausted(n, scope)) }
-            }
+            "case" => self.taken(n, scope),
             "select" => {
                 // A scalar subquery: its first column, NULL when it finds no row, unless it always
                 // finds exactly one (an ungrouped aggregate: `(SELECT count(*) FROM t)`). Its
@@ -3017,13 +3018,6 @@ impl Analyzer<'_> {
             // json_group_array(…) …), '[]')` is the array.
             "coalesce" | "ifnull" => Fact { ty: values_type(&n.args.iter().zip(reached(&handed(n, args, &|e| self.typing(e)))).collect::<Vec<_>>(), &|e| self.typing(e)), non_null: args.iter().any(|a| a.non_null) },
             "nullif" => Fact { ty: handed(n, args, &|e| self.typing(e)).into_iter().next().map_or(Ty::Unknown, |f| f.ty), non_null: false },
-            // `iif(c1, v1, c2, v2, …, else)`: NULL where no condition holds and there is no ELSE,
-            // an even count of arguments ([`Analyzer::exhausted`]).
-            "iif" | "if" => {
-                let values = iif_values(args.len());
-                let arms: Vec<(&Node, &Fact)> = values.iter().filter_map(|i| Some((n.args.get(*i)?, args.get(*i)?))).collect();
-                Fact { ty: values_type(&arms, &|e| self.typing(e)), non_null: arms.iter().all(|(_, a)| a.non_null) && (args.len() % 2 == 1 || self.exhausted(n, scope)) }
-            }
             "min" | "max" => Fact { ty: values_type(&n.args.iter().zip(args).collect::<Vec<_>>(), &|e| self.typing(e)), non_null: all_non_null },
             // `abs` of the least integer is an error, not NULL. It converts no value to a number
             // first: text gives a REAL (`abs('-5')` is 5.0), and an INTEGER stays one, as it may
@@ -3285,16 +3279,13 @@ impl Analyzer<'_> {
         let value = |x: &Node| {
             let f = self.json_fact(x, scope);
             let nullable = nullable_in_json(&f);
-            // A document keeps each list whole, whatever the WHERE leaves of it, but the one value a branch
-            // of a CASE leaves is that value, by which its object is told from another branch's.
-            let taken = !self.level.borrow().taken.tests.is_empty();
-            let left = taken.then(|| {
+            let left = (!self.level.borrow().taken.tests.is_empty()).then(|| {
                 let around = self.tested.replace(true);
                 let left = self.values(x, scope);
                 self.tested.set(around);
                 left
             });
-            match left.flatten().filter(|left| left.len() == 1).or_else(|| self.values(x, scope)) {
+            match told(self.values(x, scope), left.flatten()) {
                 Some(values) => {
                     let nullable = nullable || values.is_empty();
                     (Ty::Constant { of: Box::new(f.ty), values }, nullable)

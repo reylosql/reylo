@@ -1,4 +1,5 @@
 checked.sql: many () -> { at: date?, note: varchar(≤20 bytes, windows-1252)?, simple: date? }
+checked_where.sql: many () -> { at: date, note: varchar(≤20 bytes, windows-1252), simple: date, other: date? }
 derived.sql: many () -> { again: int }
 grouped.sql: many () -> { note: varchar(≤20 bytes, windows-1252), most: varchar(≤20 bytes, windows-1252) }
 nested.sql: many () -> { note: varchar(≤60 bytes, windows-1252), filled: varchar(≤20 bytes, windows-1252) }

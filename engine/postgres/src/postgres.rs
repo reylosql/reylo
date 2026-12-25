@@ -21,7 +21,7 @@ use crate::lex::{self, Lexed, Rewritten, Target};
 use crate::pgtypes::{not_null_rows, TypeRegistry, RELATION_TYPES_QUERY, TYPE_QUERY};
 use crate::returning::{self, Rows};
 use crate::types::{Cardinality, CheckFacts, DescribedColumn, DescribedStatement, Kind as TyKind, NonFinite, StatementKind, Type};
-use reylo_engine_core::literal::{Held, Literal};
+use reylo_engine_core::literal::{told, Held, Literal};
 use syntax::postgres::protobuf::node::Node as NodeEnum;
 use reylo_engine_core::kept::kept;
 use serde_json::{json, Value};
@@ -2386,26 +2386,25 @@ impl<'a> Engine<'a> {
         let queries = plan.statements().filter(|p| !self.probed.borrow().contains(&p.sql)).count();
         self.limits.set(Limits { probes: limits.probes + QUERY_PROBES * queries, calls: limits.calls + QUERY_PROBE_CALLS * queries });
         let mut described = Vec::with_capacity(plan.probes.len());
-        let mut given = vec![false; plan.probes.len()];
-        for (at, (probe, &held)) in plan.probes.iter().zip(&plan.held).enumerate() {
+        // Whether each was described by what holds in a branch of a CASE.
+        let mut given = Vec::with_capacity(plan.probes.len());
+        for ((probe, plain), &held) in plan.probes.iter().zip(&plan.plain).zip(&plan.held) {
             // A bare name read as an item's whole row may be a column of a FROM around it, which the narrow probe leaves out: such a probe is read over every FROM around it.
             let around_first = probe.wider.is_some() && infer::whole_row_names(&probe.sql).is_none_or(|names| !names.is_empty());
-            let mut one = match (&probe.wider, around_first) {
-                (Some(wider), true) => (wider.as_str(), self.draft(wider, trust, held)),
-                _ => (probe.sql.as_str(), self.draft(&probe.sql, trust, held)),
-            };
-            if let (Some(None), Some(wider), false) = (&one.1, &probe.wider, around_first) {
-                one = (wider.as_str(), self.draft(wider, trust, held));
+            fn forms(probe: &jsonshape::Probe, wide: bool) -> impl Iterator<Item = &str> {
+                Some(probe.sql.as_str()).filter(|_| !wide).into_iter().chain(probe.wider.as_deref())
             }
-            given[at] = plan.given[at].is_some();
-            for sql in plan.given[at].iter().flat_map(|plain| std::iter::once(&plain.sql).chain(&plain.wider)) {
-                if let Some(None) = &one.1 {
-                    given[at] = false;
-                    one = (sql.as_str(), self.draft(sql, trust, held));
+            let mut one = ("", Some(None));
+            let mut holds = false;
+            for (branch, sql) in forms(probe, around_first).map(|sql| (plain.is_some(), sql)).chain(plain.iter().flat_map(|plain| forms(plain, around_first)).map(|sql| (false, sql))) {
+                (holds, one) = (branch, (sql, self.draft(sql, trust, held)));
+                if !matches!(one.1, Some(None)) {
+                    break;
                 }
             }
             pending |= one.1.is_none();
             described.push(one);
+            given.push(holds);
         }
         // A whole row an outer join may null is read again with the row there, over the same
         // `FROM` its probe was described over, for the fields an object that exists holds: after
@@ -2442,16 +2441,10 @@ impl<'a> Engine<'a> {
                     Vec::new()
                 }
             };
-            // A document keeps each list whole, whatever its query's WHERE leaves of it, but the one value a
-            // branch of a CASE leaves is that value, by which its object is told from another branch's.
             let read = |tested: bool| Some(self.values(text, trust, columns, tested)?.map(|(values, _)| values).filter(|v| v.len() == d.columns.len()).unwrap_or_default());
             let mut values = read(false)?;
             if given {
-                for (whole, left) in values.iter_mut().zip(read(true)?) {
-                    if left.as_ref().is_some_and(|left| left.len() == 1) {
-                        *whole = left;
-                    }
-                }
+                values = values.into_iter().zip(read(true)?).map(|(whole, left)| told(whole, left)).collect();
             }
             outcomes.push(Some(jsonshape::Outcome { columns: d.columns, outer_join, present, built, values }));
         }
@@ -3826,7 +3819,8 @@ impl<'a> Engine<'a> {
         let plan = infer::plan(&query.sql, Dialect::Postgres, trust, &columns);
         let Some(leaves) = plan.leaves.as_ref().filter(|_| plan.set_op.is_none() && !plan.star && plan.reads_leaves()) else { return Some(Vec::new()) };
         let plain = plan.plain_leaves.as_ref().map(|plain| around.with(plain));
-        let Some(described) = self.leaf_columns(&around.with(leaves), plain.as_deref(), &plan.operands, &[], trust)? else { return Some(Vec::new()) };
+        let given: Vec<infer::Given> = plan.given.iter().map(|given| infer::Given { probe: around.with(&given.probe), leaves: given.leaves.clone() }).collect();
+        let Some(described) = self.leaf_columns(&around.with(leaves), plain.as_deref(), &plan.operands, &given, trust)? else { return Some(Vec::new()) };
         Some(plan.head.iter().map(|claim| claim.as_ref().is_some_and(|e| infer::resolve(e, Some(&described)).non_null)).collect())
     }
 

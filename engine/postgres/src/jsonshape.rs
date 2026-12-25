@@ -96,14 +96,14 @@ pub struct Plan {
     /// Per probe of the values in a branch of a CASE, whose WHERE holds what the branch does, the same one
     /// without it, for where the server takes it in neither form: a test may read a query around it, by
     /// a name the wider form reads as two columns.
-    pub given: Vec<Option<Probe>>,
+    pub plain: Vec<Option<Probe>>,
 }
 
 impl Plan {
     /// Every statement the plan may describe: its probes, then the reads of a row where it is
     /// there.
     pub fn statements(&self) -> impl Iterator<Item = &Probe> {
-        self.probes.iter().chain(self.present.iter().flatten()).chain(self.given.iter().flatten())
+        self.probes.iter().chain(self.present.iter().flatten()).chain(self.plain.iter().flatten())
     }
 }
 
@@ -352,7 +352,9 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edit
     };
     let nonempty = matches!(top, NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres && crate::infer::statement_nonempty_input(s, trust));
     let lockstep = crate::infer::targets_lockstep(top, targets, statement, dialect, trust);
-    let mut builder = Builder { stack: vec![Frame { nonempty, windows, lockstep, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows: Rows::of(top), edited, ahead, next_ctx: 0, drafts: Vec::new(), groups: group.into_iter().map(|g| (0, g)).collect(), opened: HashMap::new(), in_aggregate: 0, grouping_sets, under_aggregate: false, branches: 0, laterals: 0, fields, untested };
+    let rows = Rows::of(top);
+    let two_rows = rows.as_ref().is_some_and(|rows| rows.names_one(targets));
+    let mut builder = Builder { stack: vec![Frame { nonempty, windows, lockstep, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows, edited, ahead, next_ctx: 0, drafts: Vec::new(), groups: group.into_iter().map(|g| (0, g)).collect(), opened: HashMap::new(), in_aggregate: 0, grouping_sets, under_aggregate: false, branches: if two_rows { 0 } else { crate::branches::MAX }, laterals: 0, fields, untested };
     let mut columns: Vec<(usize, Shape)> = Vec::new();
     for (place, target) in targets.iter().enumerate() {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
@@ -403,8 +405,8 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edit
         })
         .collect();
     let held = builder.drafts.iter().map(|d| d.held).collect();
-    let given = builder.drafts.iter().map(|d| Some(probe(&Draft { filter: d.given.clone()?, ..d.clone() }))).collect();
-    Plan { columns, probes, present, held, given }
+    let plain = builder.drafts.iter().map(|d| Some(probe(&Draft { filter: d.plain.clone()?, ..d.clone() }))).collect();
+    Plan { columns, probes, present, held, plain }
 }
 
 /// Turn one shape plus its probes' describes into the column's type.
@@ -671,7 +673,8 @@ struct Builder<'a> {
     grouping_sets: bool,
     /// Whether the builder stands in the argument of a plain aggregate of the top statement.
     under_aggregate: bool,
-    /// How many branches of a CASE have been read, which [`crate::branches::MAX`] bounds.
+    /// How many more branches of a CASE are read by a probe of their own, of [`crate::branches::MAX`]: none
+    /// in a RETURNING that names its old or its new row, which a probe reads as one.
     branches: usize,
     /// How many LATERAL subqueries' targets have been read, which [`MAX_LATERAL`] bounds.
     laterals: usize,
@@ -740,7 +743,7 @@ struct Draft {
     /// there.
     filter: Option<Node>,
     /// The condition without what holds in the branch, where that is part of it.
-    given: Option<Option<Node>>,
+    plain: Option<Option<Node>>,
     /// Every enclosing `FROM`, outermost first, then this one, for a correlated constructor.
     wider: Option<Vec<Node>>,
     /// Where in `wider` this `FROM` begins, where a join of it reads a query around it in its ON,
@@ -1002,9 +1005,7 @@ impl Builder<'_> {
             // it may take a NULL one.
             Some(NodeEnum::CaseExpr(c)) => {
                 let mark = self.mark();
-                // A RETURNING's old and new rows are read as one, of which a test of the other says nothing.
-                let one_row = self.rows.as_ref().is_none_or(|rows| rows.rewrite(expr, &|name| self.no_column(name)) == (expr.clone(), false));
-                match crate::branches::branches(c).filter(|_| case_builds(c, self.edited)).and_then(|branches| self.alternatives(&branches, one_row)) {
+                match crate::branches::branches(c).filter(|_| case_builds(c, self.edited)).and_then(|branches| self.alternatives(&branches)) {
                     Some((arms, or_null)) => {
                         let shape = one_of(arms, false);
                         if or_null { force_nullable(shape) } else { shape }
@@ -1092,22 +1093,22 @@ impl Builder<'_> {
     /// What each of a CASE's branches that is not NULL builds, each walked once, where every one is a
     /// value a choice may take ([`alternative`]), and whether it may take a NULL one: a branch of NULL, or
     /// none it takes where no `WHEN` holds, as no `ELSE` is `ELSE NULL`. `None` where one is no such value,
-    /// and the caller undoes what the walks drafted. A branch is read in the rows that take it where the
-    /// CASE reads `one_row`.
-    fn alternatives(&mut self, branches: &crate::branches::Branches, one_row: bool) -> Option<(Vec<Shape>, bool)> {
-        let (null, built): (Vec<_>, Vec<_>) = branches.each.iter().partition(|branch| branch.value.is_none_or(is_null_const));
-        let arms = built.into_iter().map(|branch| Some(self.branch(branch.value?, if one_row { branches.given(branch) } else { Vec::new() })).filter(alternative));
+    /// and the caller undoes what the walks drafted.
+    fn alternatives(&mut self, branches: &[crate::branches::Branch]) -> Option<(Vec<Shape>, bool)> {
+        // A test that aggregates, or reads a window, is none a probe's WHERE takes.
+        let depth = self.stack.len() - 1;
+        let given = crate::branches::given(branches, |test| crate::infer::reads_one_row(test, self.trust) && !self.renamed_in_probe(test, depth));
+        let (null, built): (Vec<_>, Vec<_>) = branches.iter().zip(given).partition(|(branch, _)| branch.value.is_none_or(is_null_const));
+        let arms = built.into_iter().map(|(branch, given)| Some(self.branch(branch.value?, given)).filter(alternative));
         Some((arms.collect::<Option<_>>()?, !null.is_empty()))
     }
 
-    /// What a branch of a CASE builds, where each of `given` is TRUE of the row. A test that aggregates,
-    /// or reads a window, is none a probe's WHERE takes.
+    /// What a branch of a CASE builds, where each of `given` is TRUE of the row.
     fn branch(&mut self, arm: &Node, given: Vec<Node>) -> Shape {
         let depth = self.stack.len() - 1;
         let around = self.stack[depth].given.len();
-        self.branches += 1;
-        let given: Vec<Node> = given.into_iter().filter(|_| self.branches <= crate::branches::MAX).filter(|test| crate::infer::reads_one_row(test, self.trust) && !self.renamed_in_probe(test, depth)).collect();
-        self.stack[depth].given.extend(given);
+        self.stack[depth].given.extend(given.into_iter().filter(|_| self.branches > 0));
+        self.branches = self.branches.saturating_sub(1);
         let shape = self.walk(arm);
         self.stack[depth].given.truncate(around);
         shape
@@ -1443,11 +1444,7 @@ impl Builder<'_> {
     /// row, or NULL where the statement has no such row.
     fn whole(&mut self, alias: &str) -> Shape {
         let Some((target, missing)) = self.rows.as_ref().and_then(|r| r.whole(alias)).map(|(target, missing)| (target.to_string(), missing)) else { return self.row_or_value(alias) };
-        // A CASE around it may have tested the other of the old and the new row.
-        let depth = self.stack.len() - 1;
-        let given = std::mem::take(&mut self.stack[depth].given);
         let row = self.row(&target);
-        self.stack[depth].given = given;
         if missing { force_nullable(row) } else { row }
     }
 
@@ -1839,8 +1836,8 @@ impl Builder<'_> {
         let Frame { ctx, from, filter, aggregate_filter, given: held, .. } = &self.stack[depth];
         let (ctx, from) = (*ctx, from.clone());
         let around: Vec<Node> = filter.iter().filter(|_| read_over[depth]).chain(aggregate_filter).cloned().collect();
-        let given = (given && !held.is_empty()).then(|| crate::branches::all(around.clone()));
-        let filter = crate::branches::all(around.into_iter().chain(held.iter().filter(|_| given.is_some()).cloned()).collect());
+        let plain = (given && !held.is_empty()).then(|| crate::branches::all(around.clone()));
+        let filter = crate::branches::all(around.into_iter().chain(held.iter().filter(|_| plain.is_some()).cloned()).collect());
         let narrowing = |at: usize, item: Node| if read_over[at] { item } else { untested_joins(item) };
         // The FROMs around come first, outermost first, and each subquery of one inside the top
         // statement's is LATERAL: one may read a query around it (`(SELECT … FROM (SELECT … WHERE
@@ -1861,7 +1858,7 @@ impl Builder<'_> {
         let (from, wider) = if from.is_empty() && !wider.is_empty() { (wider, None) } else { (from, Some(wider)) };
         let wider = wider.filter(|w| w.len() != from.len());
         let inner = inner.filter(|_| wider.is_some());
-        Draft { ctx, row, from, filter, given, wider, inner, grouped: false, aggregates: false, held: false, home: None, widened: false, items: Vec::new() }
+        Draft { ctx, row, from, filter, plain, wider, inner, grouped: false, aggregates: false, held: false, home: None, widened: false, items: Vec::new() }
     }
 
     /// A probe to describe. A statement has as many as the contexts and the whole rows it writes, so

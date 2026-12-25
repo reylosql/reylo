@@ -5,7 +5,7 @@
 //! Every row a scan of a table reads passed the CHECKs [`crate::cardinality::COLUMNS_QUERY`] lists.
 //! One reader takes a CHECK or an index's predicate, as the server prints it, and the top-level tests
 //! of the WHERE and of a join's ON to the same [`Condition`]: `=`, `<>`, IN and NOT IN over a column and
-//! literals, IS [NOT] NULL, a `boolean` column, IS TRUE and IS FALSE, and AND, OR and NOT.
+//! literals, IS [NOT] NULL, a `boolean` column, IS [NOT] TRUE and IS FALSE, and AND, OR and NOT.
 //! A literal reads only where every session reads it alike: a string beside a string or an enum, an
 //! integer, a boolean. A date turns on `DateStyle`, and `uuid` spells one value two ways.
 
@@ -224,7 +224,7 @@ pub(crate) fn passing(values: Vec<Literal>, tests: &[&Node], ty: u32, trust: &Tr
 
 /// The column, as `tests` write it, whose every value its CHECKs list is one they are FALSE of, so that it
 /// is NULL in a row each is TRUE of.
-pub(crate) fn exhausted<'t>(level: &Level, columns: &Columns, trust: &Trust, tests: &'t [Node]) -> Option<&'t Node> {
+pub(crate) fn exhausted<'t>(level: &Level, columns: &Columns, trust: &Trust, tests: &[&'t Node]) -> Option<&'t Node> {
     fn compared_in<'t>(test: &'t Node, out: &mut Vec<&'t Node>) {
         match test.node.as_ref() {
             Some(NodeEnum::BooleanTest(t)) => t.arg.iter().for_each(|of| compared_in(of, out)),

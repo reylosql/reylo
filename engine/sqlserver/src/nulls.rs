@@ -155,13 +155,12 @@ pub(crate) fn never_null(statement: Option<&Statement>, plan: &Plan, probed: Opt
     if let Some(probed) = probed.filter(|p| p.len() == plan.refs.len()) {
         known.extend(plan.refs.iter().zip(probed).filter(|(_, nullable)| !**nullable).map(|(r, _)| r.clone()));
     }
+    let checked = keys.map(|keys| crate::implied::Checked::of(read, &plan.refs, keys));
+    let held = |whens: &[When]| checked.as_ref().map(|checked| checked.held(whens)).unwrap_or_default();
     s.projection
         .iter()
         .map(|item| match item_expr(item) {
-            Some(e) if g != Grouping::Sets => {
-                let held = |whens: &[When]| keys.map(|keys| crate::implied::columns_where(read, &plan.refs, whens, keys)).unwrap_or_default();
-                never_null_in(e, &mut Reads { nonempty, levels, column: &mut |r| known.contains(&r.to_string()), held: &held, given: Vec::new() })
-            }
+            Some(e) if g != Grouping::Sets => never_null_in(e, &mut Reads { nonempty, levels, column: &mut |r| known.contains(&r.to_string()), held: &held, given: HashSet::new() }),
             Some(e) => never_null_by(e, nonempty, levels, &mut |_| false),
             None => false,
         })
@@ -387,7 +386,7 @@ pub(crate) fn args(f: &Function) -> Vec<&Expr> {
 /// one, and `levels` whose each subquery's aggregates are. Every argument a rule reads is asked,
 /// even past one that decides it, so that a probe's plan sees every column.
 fn never_null_by(e: &Expr, nonempty: bool, levels: &Levels, column: &mut dyn FnMut(&Expr) -> bool) -> bool {
-    never_null_in(e, &mut Reads { nonempty, levels, column, held: &|_| HashSet::new(), given: Vec::new() })
+    never_null_in(e, &mut Reads { nonempty, levels, column, held: &|_| HashSet::new(), given: HashSet::new() })
 }
 
 /// What [`never_null_by`] reads an expression by.
@@ -398,8 +397,8 @@ struct Reads<'r> {
     /// The columns a CHECK holds to a value where the conditions of a branch say which rows take it, each
     /// as the statement writes it.
     held: &'r dyn Fn(&[When]) -> HashSet<String>,
-    /// Those of each branch the expression stands in, beside the ones its conditions keep no NULL of.
-    given: Vec<HashSet<String>>,
+    /// Those in the branches the expression stands in, beside the ones their conditions keep no NULL of.
+    given: HashSet<String>,
 }
 
 fn never_null_in(e: &Expr, reads: &mut Reads) -> bool {
@@ -407,10 +406,10 @@ fn never_null_in(e: &Expr, reads: &mut Reads) -> bool {
         let each: Vec<bool> = branches.into_iter().map(|(value, whens)| {
             let mut strict = Vec::new();
             whens.iter().for_each(|when| when.filtered(&mut strict));
-            let given = strict.into_iter().map(Expr::to_string).chain((reads.held)(&whens)).collect();
-            reads.given.push(given);
+            let around = reads.given.clone();
+            reads.given.extend(strict.into_iter().map(Expr::to_string).chain((reads.held)(&whens)));
             let never = never_null_in(value, reads);
-            reads.given.pop();
+            reads.given = around;
             never
         }).collect();
         return each.iter().all(|never| *never);
@@ -418,7 +417,7 @@ fn never_null_in(e: &Expr, reads: &mut Reads) -> bool {
     match e {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
             let known = (reads.column)(e);
-            known || (!reads.given.is_empty() && reads.given.iter().any(|given| given.contains(&e.to_string())))
+            known || (!reads.given.is_empty() && reads.given.contains(&e.to_string()))
         }
         Expr::Value(v) => !matches!(v.value, Value::Null),
         Expr::Nested(inner) => never_null_in(inner, reads),
@@ -452,7 +451,7 @@ fn one_count(q: &Query, levels: &Levels) -> bool {
 
 fn function(f: &Function, reads: &mut Reads) -> bool {
     // A window reads other rows than the one a branch around it tested.
-    let given = if f.over.is_some() { std::mem::take(&mut reads.given) } else { Vec::new() };
+    let given = if f.over.is_some() { std::mem::take(&mut reads.given) } else { HashSet::new() };
     let never = called(f, reads);
     if f.over.is_some() {
         reads.given = given;

@@ -50,13 +50,6 @@ impl<'a> Views<'a> {
         Views { viewed, schema: None, definitions: HashMap::new(), columns: HashMap::new(), checked: Vec::new() }
     }
 
-    /// The same views, beside the columns of the tables `q` reads that a CHECK holds in the rows its WHERE
-    /// keeps.
-    pub(crate) fn under(&self, q: &Query, host: &crate::host::Host) -> crate::host::Lazy<Views<'a>> {
-        let checked = crate::implied::columns(q, host)?;
-        Some(Views { viewed: self.viewed, schema: self.schema.clone(), definitions: self.definitions.clone(), columns: self.columns.clone(), checked })
-    }
-
     /// The query and columns held of the view a name reads: the one view of [`Views::schema`] the
     /// name is, as the server compares names ([`crate::mysql::Views::same`]). A name of another
     /// schema, and one two views' names may be, have none.
@@ -819,6 +812,11 @@ fn names(factor: &TableFactor) -> Vec<String> {
 /// what reads columns that [`tracks`] their rows, as `views` says of a view's. A column
 /// [`Views::checked`] names is one a CHECK holds to a value in those rows, as a test of it would.
 pub(crate) fn tested(q: &Query, views: &Views) -> Vec<usize> {
+    tested_by(q, views, &views.checked)
+}
+
+/// [`tested`], where the columns a CHECK holds are `checked`.
+pub(crate) fn tested_by(q: &Query, views: &Views, checked: &[Vec<String>]) -> Vec<usize> {
     let SetExpr::Select(select) = q.body.as_ref() else { return Vec::new() };
     if select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) || rolls_up(&select.group_by) {
         return Vec::new();
@@ -826,7 +824,7 @@ pub(crate) fn tested(q: &Query, views: &Views) -> Vec<usize> {
     let scope = Scope::of(q, &select.from, views);
     let selection = select.selection.as_ref();
     let tested_exprs: Vec<&Expr> = selection.map(strict_all).unwrap_or_default().into_iter().filter(|t| column(t).is_none() && scope.reads_tracked(t)).collect();
-    let strict: Vec<Vec<String>> = selection.map(strict_in).unwrap_or_default().into_iter().filter(|c| scope.tracks(c)).chain(views.checked.iter().cloned()).collect();
+    let strict: Vec<Vec<String>> = selection.map(strict_in).unwrap_or_default().into_iter().filter(|c| scope.tracks(c)).chain(checked.iter().cloned()).collect();
     if strict.is_empty() && tested_exprs.is_empty() {
         return Vec::new();
     }

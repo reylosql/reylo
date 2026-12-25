@@ -1344,7 +1344,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
     let fields = parsed.json().map(row_fields).unwrap_or_default();
     // The statement as the tree's JSON holds it, which the rules that read it as JSON read there.
     let statement = parsed.statement_json();
-    let mut reader = Reader { dialect, trust, columns, withs, rows: rows.as_ref(), leaves: Some(Vec::new()), sources: Vec::new(), nonempty: vec![nonempty], narrowed: Vec::new(), scope: froms, windows, fields: Some(&fields), lockstep: targets_lockstep(top, targets, statement, dialect, trust), operands: Vec::new(), untested: false, aggregating: 0, branch: None, given: Vec::new() };
+    let mut reader = Reader { dialect, trust, columns, withs, rows: rows.as_ref(), leaves: Some(Vec::new()), sources: Vec::new(), nonempty: vec![nonempty], narrowed: Vec::new(), scope: froms, windows, fields: Some(&fields), lockstep: targets_lockstep(top, targets, statement, dialect, trust), operands: Vec::new(), untested: false, aggregating: 0, branch: None };
     let scope = match top {
         NodeEnum::SelectStmt(s) if dialect == Dialect::Postgres => {
             reader.untested = reader.untested(s, statement);
@@ -1360,8 +1360,10 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
     }
     // Where an outer join may null a table's row or a CHECK hold one of its columns to a value, a branch
     // of a CASE says more of the row than of the columns it tests. A grouping set nulls one column and
-    // not another, and the row is then none of the table's.
-    reader.branch = (dialect == Dialect::Postgres && !grouped && (columns.checked() || joins_outer(&from))).then(ReadBranch::default);
+    // not another, and the row is then none of the table's; and a probe reads a RETURNING's old and new
+    // rows as one, of which a test of the other says nothing.
+    let two_rows = rows.as_ref().is_some_and(|(rows, _)| rows.names_one(targets));
+    reader.branch = (dialect == Dialect::Postgres && !grouped && !two_rows && (columns.checked() || joins_outer(&from))).then(ReadBranch::default);
     // A HAVING narrows the aggregates it tests in the select list, which reads the same group.
     if let (Some(_), NodeEnum::SelectStmt(s)) = (&scope, top) {
         if let Some(having) = s.having_clause.as_deref() {
@@ -1437,7 +1439,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
             plan.plain_leaves = select_text(version, &plain, &from, filter, with);
             plan.operands = reader.operands.clone();
         }
-        plan.given = reader.given.into_iter().filter_map(|(tests, places)| {
+        plan.given = reader.branch.into_iter().flat_map(|branch| branch.read).filter_map(|(tests, places)| {
             let read: Vec<Node> = places.iter().map(|&at| leaves[at].clone()).collect();
             let filter = crate::branches::all(filter.into_iter().cloned().chain(tests).collect());
             Some(Given { probe: select_text(version, &read, &from, filter.as_ref(), with)?, leaves: places })
@@ -3003,7 +3005,7 @@ fn array_elements(node: &Node) -> Option<Vec<&Node>> {
 /// rows may have ([`row_fields`]), `None` where the caller does not see the whole statement, and
 /// `arg_type` gives the type of a column an argument reads where the caller knows it.
 pub fn aggregates(expr: &Node, dialect: Dialect, trust: &Trust, level: Option<&Level>, fields: Option<&HashSet<String>>, arg_type: &dyn Fn(&Node) -> Option<u32>) -> bool {
-    Reader { dialect, trust, columns: &Columns::default(), withs: Withs::default(), rows: None, leaves: None, sources: Vec::new(), nonempty: Vec::new(), narrowed: Vec::new(), scope: None, windows: &[], fields, lockstep: false, operands: Vec::new(), untested: false, aggregating: 0, branch: None, given: Vec::new() }.aggregates(expr, true, level, arg_type)
+    Reader { dialect, trust, columns: &Columns::default(), withs: Withs::default(), rows: None, leaves: None, sources: Vec::new(), nonempty: Vec::new(), narrowed: Vec::new(), scope: None, windows: &[], fields, lockstep: false, operands: Vec::new(), untested: false, aggregating: 0, branch: None }.aggregates(expr, true, level, arg_type)
 }
 
 /// The aggregates the rules read that no built-in of takes a row on every server Reylo supports
@@ -3228,19 +3230,18 @@ struct Reader<'a> {
     /// `aggregating` counts the reader into.
     untested: bool,
     aggregating: u32,
-    /// The branch of a CASE the reader stands in; `None` where no probe reads one apart
-    /// ([`Plan::given`]).
+    /// The branch of a CASE the reader stands in, and those it read; `None` where no probe reads one
+    /// apart ([`Plan::given`]).
     branch: Option<ReadBranch>,
-    /// The branches read, each with what holds there and the places of the leaves it reads.
-    given: Vec<(Vec<Node>, Vec<usize>)>,
 }
 
-/// What holds of the row in the branch of a CASE the reader stands in, and the places of the leaves read
-/// there.
 #[derive(Default)]
 struct ReadBranch {
+    /// What holds of the row in the branch the reader stands in, and the places of the leaves read there.
     given: Vec<Node>,
     leaves: Vec<usize>,
+    /// The same of each branch read.
+    read: Vec<(Vec<Node>, Vec<usize>)>,
 }
 
 /// A column, as written, that a test is strict in, where every check holds: one per call of a
@@ -3264,19 +3265,23 @@ impl Reader<'_> {
         if tested { Expr::Narrowed(Box::new(read)) } else { read }
     }
 
-    /// The value a branch of a CASE gives, whose leaves are read again in the rows that take it
-    /// ([`Plan::given`]). A test that aggregates, or reads a window, is none a probe's WHERE takes.
-    fn read_branch(&mut self, value: &Node, branches: &crate::branches::Branches, branch: &crate::branches::Branch) -> Expr {
-        let given = if self.branch.is_some() { branches.given(branch) } else { Vec::new() };
-        let Some(branch) = self.branch.as_mut().filter(|_| self.given.len() < crate::branches::MAX) else { return self.read(value) };
+    /// Narrows what the reader reads next by a test every row it reads passed.
+    fn narrow(&mut self, test: Option<&Node>) {
+        let strict = test.map(|test| self.narrowings(test, false));
+        self.narrowed.extend(strict.into_iter().flatten());
+    }
+
+    /// The value a branch of a CASE gives, whose leaves are read again where each of `given` is TRUE of the
+    /// row ([`Plan::given`]).
+    fn read_branch(&mut self, value: &Node, given: Vec<Node>) -> Expr {
+        let Some(branch) = self.branch.as_mut().filter(|branch| branch.read.len() < crate::branches::MAX) else { return self.read(value) };
         let (around, leaves) = (branch.given.len(), std::mem::take(&mut branch.leaves));
-        let as_written = |test: &&Node| self.rows.is_none_or(|(rows, from)| rows.rewrite(test, &|name| from.lacks(name)) == ((*test).clone(), false));
-        branch.given.extend(given.iter().filter(|test| reads_one_row(test, self.trust)).filter(as_written).cloned());
+        branch.given.extend(given);
         let read = self.read(value);
         if let Some(branch) = self.branch.as_mut() {
             let read_here = std::mem::replace(&mut branch.leaves, leaves);
             if !read_here.is_empty() {
-                self.given.push((branch.given.clone(), read_here));
+                branch.read.push((branch.given.clone(), read_here));
             }
             branch.given.truncate(around);
         }
@@ -3350,9 +3355,7 @@ impl Reader<'_> {
                 let Some(fields) = fields else { return read };
                 let when: Vec<Vec<Check>> = self.narrowed.iter().filter(|n| n.column == fields).map(|n| n.checks.clone()).collect();
                 if when.is_empty() {
-                    // A RETURNING's old and new rows are read as one, of which a test of the other says nothing.
-                    let branch = self.branch.as_mut().filter(|branch| !branch.given.is_empty() && self.sources.last() == self.leaves.as_ref().and_then(|leaves| leaves.last()));
-                    if let (Some(branch), Expr::Leaf(at)) = (branch, &read) {
+                    if let (Some(branch), Expr::Leaf(at)) = (self.branch.as_mut().filter(|branch| !branch.given.is_empty()), &read) {
                         branch.leaves.push(*at);
                     }
                     read
@@ -3577,32 +3580,28 @@ impl Reader<'_> {
                 // A branch runs only where its WHEN is TRUE and each before it was not, so a column one of
                 // those is strict in is not NULL there: `WHEN x > 0 THEN x`, and after `WHEN x IS NULL`.
                 let Some(branches) = crate::branches::branches(c) else { return Expr::Unknown };
+                // A test that aggregates, or reads a window, is none a probe's WHERE takes.
+                let mut given = self.branch.as_ref().map(|_| crate::branches::given(&branches, |test| reads_one_row(test, self.trust))).unwrap_or_default().into_iter();
                 let outer = self.narrowed.len();
-                let mut results = Vec::with_capacity(branches.each.len());
-                let mut nodes: Vec<&Node> = Vec::with_capacity(branches.each.len());
-                // How many of the tests that failed are read: each branch holds the ones before it did.
-                let mut read = 0;
-                for branch in &branches.each {
-                    let Some(value) = branch.value else { continue };
-                    for test in &branches.failed[read..branch.before] {
-                        let strict = self.narrowings(test, false);
-                        self.narrowed.extend(strict);
+                let mut results = Vec::with_capacity(branches.len());
+                let mut nodes: Vec<&Node> = Vec::with_capacity(branches.len());
+                for branch in &branches {
+                    let given = given.next().unwrap_or_default();
+                    if let Some(value) = branch.value {
+                        let before = self.narrowed.len();
+                        self.narrow(branch.holds.as_ref());
+                        results.push(self.read_branch(value, given));
+                        nodes.push(value);
+                        self.narrowed.truncate(before);
                     }
-                    read = branch.before;
-                    let before = self.narrowed.len();
-                    if let Some(test) = &branch.holds {
-                        let strict = self.narrowings(test, false);
-                        self.narrowed.extend(strict);
-                    }
-                    results.push(self.read_branch(value, &branches, branch));
-                    nodes.push(value);
-                    self.narrowed.truncate(before);
+                    self.narrow(branch.failed.as_ref());
                 }
                 // Postgres converts the results to their common type ([`Conversion`]).
                 let values = self.converted(Expr::Every(results, Ty::Shared), &nodes, |_| Role::Converted);
                 // No `ELSE` is `ELSE NULL`, which a row takes only where no `WHEN` holds.
                 let level = self.scope.as_ref().and_then(|scope| scope.last()).filter(|_| c.defresult.is_none() && self.columns.lists());
-                let exhausted = level.and_then(|level| crate::implied::exhausted(level, self.columns, self.trust, &branches.failed));
+                let failed: Vec<&Node> = branches.iter().filter_map(|branch| branch.failed.as_ref()).collect();
+                let exhausted = level.and_then(|level| crate::implied::exhausted(level, self.columns, self.trust, &failed));
                 let read = match exhausted {
                     _ if c.defresult.is_some() => values,
                     Some(column) => Expr::NullWith(Box::new(values), Box::new(self.read(column))),
@@ -3683,8 +3682,7 @@ impl Reader<'_> {
         // A window function reads its arguments from other rows of its frame, of which the WHEN
         // of a CASE arm it stands in proves nothing (`lag(x) OVER …` under `WHEN x IS NOT NULL`
         // reads the previous row's `x`): only its own FILTER narrows them.
-        let outer = f.over.is_some().then(|| std::mem::take(&mut self.narrowed));
-        let branch = self.branch.take_if(|branch| !branch.given.is_empty() && (f.over.is_some() || serde_json::to_value(f).map_or(true, |call| may_aggregate(&call, self.trust))));
+        let outer = f.over.is_some().then(|| (std::mem::take(&mut self.narrowed), self.branch.take()));
         let before = self.narrowed.len();
         if let Some(filter) = f.agg_filter.as_deref() {
             let strict = self.narrowings(filter, false);
@@ -3693,9 +3691,8 @@ impl Reader<'_> {
         let read = self.call_unfiltered(f);
         self.narrowed.truncate(before);
         if let Some(outer) = outer {
-            self.narrowed = outer;
+            (self.narrowed, self.branch) = outer;
         }
-        self.branch = branch.or(self.branch.take());
         read
     }
 
@@ -4135,7 +4132,7 @@ impl Reader<'_> {
         if !nonempty.is_empty() {
             nonempty.push(self.dialect == Dialect::Postgres && nonempty_input(select, self.trust, Some(&level)));
         }
-        let mut inner_reader = Reader { dialect: self.dialect, trust: self.trust, columns: self.columns, withs, rows: None, leaves: None, sources: Vec::new(), nonempty, narrowed: Vec::new(), scope, windows: &select.window_clause, fields: self.fields, lockstep, operands: Vec::new(), untested: false, aggregating: 0, branch: None, given: Vec::new() };
+        let mut inner_reader = Reader { dialect: self.dialect, trust: self.trust, columns: self.columns, withs, rows: None, leaves: None, sources: Vec::new(), nonempty, narrowed: Vec::new(), scope, windows: &select.window_clause, fields: self.fields, lockstep, operands: Vec::new(), untested: false, aggregating: 0, branch: None };
         let value = inner_reader.read(inner);
         // The subquery's own grouping sets null their keys in its rows, as the statement's do.
         // Its one target is output column 1, by the name it carries.
@@ -6008,7 +6005,7 @@ fn holds_current_row(options: i32) -> bool {
 /// A bare `VALUES (…), (…)` arm: a column is non-null when it is in every row.
 fn values_plan(s: &SelectStmt, dialect: Dialect, trust: &Trust, columns: &Columns) -> Plan {
     let withs = Withs::default().with(s.with_clause.as_ref(), columns);
-    let mut reader = Reader { dialect, trust, columns, withs, rows: None, leaves: None, sources: Vec::new(), nonempty: Vec::new(), narrowed: Vec::new(), scope: None, windows: &[], fields: None, lockstep: false, operands: Vec::new(), untested: false, aggregating: 0, branch: None, given: Vec::new() };
+    let mut reader = Reader { dialect, trust, columns, withs, rows: None, leaves: None, sources: Vec::new(), nonempty: Vec::new(), narrowed: Vec::new(), scope: None, windows: &[], fields: None, lockstep: false, operands: Vec::new(), untested: false, aggregating: 0, branch: None };
     let mut rows: Vec<Vec<Expr>> = Vec::new();
     let mut lists: Vec<&[Node]> = Vec::new();
     for row in &s.values_lists {
@@ -6157,7 +6154,7 @@ fn write_narrowing_here(sql: &str, trust: &Trust, columns: &Columns) -> Option<W
     let withs = Withs::default().with(with, columns);
     let level = Level::of(&from, &withs, columns);
     let target = relation.alias.as_ref().map_or_else(|| relation.relname.clone(), |a| a.aliasname.clone());
-    let mut reader = Reader { dialect: Dialect::Postgres, trust, columns, withs, rows: None, leaves: None, sources: Vec::new(), nonempty: vec![false], narrowed: Vec::new(), scope: Some(vec![level]), windows: &[], fields: None, lockstep: false, operands: Vec::new(), untested: false, aggregating: 0, branch: None, given: Vec::new() };
+    let mut reader = Reader { dialect: Dialect::Postgres, trust, columns, withs, rows: None, leaves: None, sources: Vec::new(), nonempty: vec![false], narrowed: Vec::new(), scope: Some(vec![level]), windows: &[], fields: None, lockstep: false, operands: Vec::new(), untested: false, aggregating: 0, branch: None };
     let scope = Scope::over(&from, filter, true, &mut reader);
     // The reference's claim, and whose column it reads.
     let mut narrowed = |c: &protobuf::ColumnRef| -> Option<WriteRead> {
@@ -6388,7 +6385,7 @@ fn written_returning_here(sql: &str, trust: &Trust, columns: &Columns) -> Option
     // A CASE in an assignment sees the write's FROM. An INSERT's VALUES cannot see
     // the target, and ON CONFLICT also sees a separate excluded row.
     let scope = (!matches!(top, NodeEnum::InsertStmt(_))).then(|| vec![level.clone()]);
-    let mut reader = Reader { dialect: Dialect::Postgres, trust, columns, withs: withs.clone(), rows: None, leaves: Some(Vec::new()), sources: Vec::new(), nonempty: vec![false], narrowed: Vec::new(), scope, windows: &[], fields: None, lockstep: false, operands: Vec::new(), untested: false, aggregating: 0, branch: None, given: Vec::new() };
+    let mut reader = Reader { dialect: Dialect::Postgres, trust, columns, withs: withs.clone(), rows: None, leaves: Some(Vec::new()), sources: Vec::new(), nonempty: vec![false], narrowed: Vec::new(), scope, windows: &[], fields: None, lockstep: false, operands: Vec::new(), untested: false, aggregating: 0, branch: None };
     // One value as the rules read it. `excluded` says whether `excluded.<column>` is the row an
     // upsert proposed, and `own` names the column the value is written to.
     let mut value = |node: &Node, excluded: bool, own: &str| -> Option<WrittenValue> {
