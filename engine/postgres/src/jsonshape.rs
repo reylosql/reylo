@@ -2671,7 +2671,9 @@ impl ResolveCtx<'_> {
                 Some((col, None, constants)) if col.type_oid != oid::UNKNOWN => {
                     let ty = self.column(col, constants);
                     let json_null = self.document && !path.is_empty() && may_be_json_null(&ty);
-                    (ty, !col.nullable && !json_null)
+                    // A NULL the statement tests is not one is NULL all the same, in no row.
+                    let non_null = !col.nullable && !json_null && !always_null(&ty);
+                    (ty, non_null)
                 }
                 _ => {
                     unresolved.push(display_path(path));

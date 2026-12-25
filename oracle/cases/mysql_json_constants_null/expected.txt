@@ -1,5 +1,5 @@
 aggregates.sql: one () -> { items: json null[]?, held: json { *: null }?, docs: json ({ id: int32, none: null })[]? }
-casts.sql: one () -> { others: json { int: int64?, text: string?, json: any, null: any, chosen: int32? }, kept: json { nested: null } }
+casts.sql: one () -> { others: json { int: int64?, text: string?, json: any, null: any, chosen: int64? }, kept: json { nested: null } }
 discriminated.sql: many () -> { method: json { kind: 'card', last4: string?, iban: null } | { kind: 'bank', last4: null, iban: string? } }
 fallback.sql: many () -> { next: json { n: int32 } | { n: null } }
 if_choice.sql: many () -> { method: json { kind: 'card', last4: string? } | { kind: 'bank', last4: null } }
