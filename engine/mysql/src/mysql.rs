@@ -24,6 +24,7 @@ use crate::types::{Cardinality, Field, Kind as TyKind, Slot, StatementKind, Tupl
 use serde_json::Value;
 use syntax::mysql::ast::{self, Expr, FunctionArg, FunctionArgExpr, GroupByExpr, LimitClause, Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// The session's `sql_mode`, asked only for a statement whose reading turns on it.
 pub(crate) const SQL_MODE_QUERY: &str = "select @@session.sql_mode";
@@ -41,9 +42,9 @@ pub(crate) const VIEWS_QUERY: &str = "select table_schema, table_name, database(
 /// writes them, and the tables the statement reads. A name is a view's only in its own schema, so a
 /// table the statement reads is no view for a view of its name in another database, as `sys` has
 /// `metrics` and `session` on every server.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Views {
-    of: Vec<(String, String)>,
+    of: Arc<Vec<(String, String)>>,
     /// The session's database and how the server compares names: none where no view answered, or
     /// no database is in use.
     own: Option<crate::mysql_names::Current>,
@@ -56,7 +57,7 @@ impl Views {
     /// The views of [`VIEWS_QUERY`]'s rows, for a statement that reads `read`.
     pub(crate) fn from_rows(rows: &[Vec<Value>], read: Vec<(Option<String>, String)>) -> Views {
         Views {
-            of: rows.iter().filter_map(|row| Some((row.first().and_then(as_str)?.to_string(), row.get(1).and_then(as_str)?.to_string()))).collect(),
+            of: Arc::new(rows.iter().filter_map(|row| Some((row.first().and_then(as_str)?.to_string(), row.get(1).and_then(as_str)?.to_string()))).collect()),
             own: rows.first().and_then(|row| crate::mysql_names::Current::of(&[row.get(2..).unwrap_or_default().to_vec()])),
             read,
         }
@@ -222,7 +223,7 @@ fn analyze_text_plain(sql: &str, host: &Host, marked: &[String], written: &[(usi
 /// the session's `sql_mode` has PIPES_AS_CONCAT, where it joins strings ([`pipes_are_or`]), and
 /// whether a built-in's name before a spaced parenthesis is the built-in, as under IGNORE_SPACE
 /// ([`misread`]).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct SessionDialect(MysqlText, bool, bool);
 
 impl Default for SessionDialect {
@@ -554,8 +555,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         // An unread query claims no column non-null: the server flags a column of a derived table,
         // a WITH query or a view merged into the null-extended side of an outer join NOT NULL
         // ([`crate::mysql_derived`]), and only the tree says where one stands.
-        _ if unread => Proven { flags: vec![false; raw.columns.len()], ..Proven::default() },
-        _ => Proven { flags: raw.columns.iter().map(|c| c.flags & 1 != 0).collect(), ..Proven::default() },
+        _ if unread => Arc::new(Proven { flags: vec![false; raw.columns.len()], ..Proven::default() }),
+        _ => Arc::new(Proven { flags: raw.columns.iter().map(|c| c.flags & 1 != 0).collect(), ..Proven::default() }),
     };
     // The tables the query reads and the views among them, which its cardinality reads, and whose
     // own calls the flags below may miss.
@@ -990,7 +991,15 @@ fn probe<'p>(probes: &'p [crate::shape::Probe], host: &Host, dialect: &SessionDi
 /// proves beyond them: what the WHERE proves (`mysql_nulls`), the JSON shapes and the scalar
 /// subqueries (`mysql_shape`), and its derived tables' and WITH queries' own columns
 /// ([`through_derived`]). `depth` is how many derived tables the query is inside.
-fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Proven> {
+///
+/// Each query is proven with the WITH queries it reads, and each of those with the ones it reads in
+/// turn, so a proof once settled is every later one's of the query ([`Host::settled`]). The proof
+/// reads the tree, and two trees may print alike (`0x1` and `0x01`), so it is kept beside the tree.
+fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Arc<Proven>> {
+    host.settled("mysql::prove", &q.to_string(), &(q.clone(), raw.cloned(), views.clone(), *dialect, depth), || prove_here(q, raw, views, host, dialect, depth))
+}
+
+fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Proven> {
     let written = q;
     let mut pending = false;
     let mut materialized = crate::mysql_derived::materialized(q, views);
@@ -2113,14 +2122,14 @@ fn through_derived(q: &Query, count: Option<usize>, views: &Views, host: &Host, 
         return Some(Vec::new());
     }
     let mut pending = false;
-    let proofs: Vec<Proven> = alone
+    let proofs: Vec<Arc<Proven>> = alone
         .iter()
         .map(|q| match q {
             Some(q) => prove(q, None, views, host, dialect, depth + 1).unwrap_or_else(|| {
                 pending = true;
-                Proven::default()
+                Default::default()
             }),
-            None => Proven::default(),
+            None => Default::default(),
         })
         .collect();
     if pending {
@@ -5462,6 +5471,15 @@ mod tests {
         for sql in ["select !0 = 1", "select !a + 1 from t", "select !a ^ 1 from t"] {
             assert!(matches!(item(sql), Expr::BinaryOp { left, .. } if matches!(*left, Expr::UnaryOp { op: ast::UnaryOperator::BangNot, .. })), "{sql}");
         }
+    }
+
+    #[test]
+    fn a_name_that_holds_quotes_prints_as_it_was_written() {
+        for sql in ["SELECT `a``b`, `a````b`, `a\"b` FROM `t``````x` AS `'`", r"SELECT 1 AS 'it''s', 2 AS 'it''''s', 3 AS 'a\\''b'"] {
+            assert_eq!(parse_default(sql).unwrap().pop().unwrap().to_string(), sql);
+        }
+        // A string by its other quotes is the same string.
+        assert_eq!(parse_default(r#"select 1 as "it's \"it\"""#).unwrap().pop().unwrap().to_string(), r#"SELECT 1 AS 'it''s "it"'"#);
     }
 
     #[test]

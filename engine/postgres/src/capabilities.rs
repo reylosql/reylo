@@ -12,6 +12,7 @@ use syntax::postgres::protobuf::node::Node as NodeEnum;
 use syntax::postgres::protobuf::CmdType;
 use reylo_engine_core::api::{Analysis, Scope};
 use reylo_engine_core::host::Lazy;
+use reylo_engine_core::kept::kept;
 use reylo_engine_core::types::{Access, Capabilities};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -407,6 +408,10 @@ fn tables_params(sql: &str, node: &NodeEnum, parsed: &analyze::Analysis) -> (Vec
 /// ever is.
 #[doc(hidden)]
 pub fn changes(sql: &str) -> (bool, bool, Vec<String>) {
+    kept("capabilities::changes", sql, || changes_here(sql)).as_ref().clone()
+}
+
+fn changes_here(sql: &str) -> (bool, bool, Vec<String>) {
     let anything = || (true, true, vec!["*".to_string()]);
     let Ok(view) = crate::stack::view(sql) else { return anything() };
     let Ok(tree) = view.json() else { return anything() };
@@ -458,6 +463,10 @@ pub fn changes(sql: &str) -> (bool, bool, Vec<String>) {
 /// or a column set to its DEFAULT (an UPDATE's or a MERGE's, alone or in a row), in the statement
 /// or one of its WITH queries, as its tree says, read whole; also where it does not parse.
 fn runs_defaults(sql: &str) -> bool {
+    *kept("capabilities::runs_defaults", sql, || runs_defaults_here(sql))
+}
+
+fn runs_defaults_here(sql: &str) -> bool {
     let Ok(tree) = crate::stack::view(sql) else { return true };
     let Ok(tree) = tree.json() else { return true };
     fn walk(v: &Value) -> bool {

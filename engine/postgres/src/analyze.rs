@@ -7,6 +7,7 @@
 
 use syntax::postgres::protobuf::{self, node::Node as NodeEnum};
 use serde_json::Value;
+use reylo_engine_core::kept::kept;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -218,11 +219,7 @@ pub fn analyze(sql: &str) -> Result<Analysis, AnalyzeError> {
 type Parsed = (Analysis, Writes);
 
 pub(crate) fn with_writes(sql: &str) -> Result<Parsed, AnalyzeError> {
-    crate::stack::kept(&ANALYZED, sql, || crate::stack::run(|| analyze_here(sql)))
-}
-
-thread_local! {
-    static ANALYZED: std::cell::RefCell<Vec<(String, Result<Parsed, AnalyzeError>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    kept("analyze::with_writes", sql, || crate::stack::run(|| analyze_here(sql))).as_ref().clone()
 }
 
 fn analyze_here(sql: &str) -> Result<Parsed, AnalyzeError> {

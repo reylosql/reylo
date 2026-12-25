@@ -88,6 +88,22 @@ impl<'a, D: Describe> Host<'a, D> {
         !self.needs.borrow().is_empty()
     }
 
+    /// What `settle` works out once everything it asks is answered, made once in a statement's replay:
+    /// its answers stay as they are from round to round, so what they settled in one round they
+    /// settle in the next ([`crate::kept`]). `settling` is its name, and `text` and `beside` are all
+    /// it turns on beside the answers and the request. Nothing is kept of a round that has asked
+    /// for anything yet, since what a lookup left unanswered may have been read as unknown.
+    pub fn settled<K: PartialEq + Clone + Send + 'static, T: Send + Sync + 'static>(&self, settling: &'static str, text: &str, beside: &K, settle: impl FnOnce() -> Lazy<T>) -> Lazy<Arc<T>> {
+        if let Some(settled) = crate::kept::settled(settling, text, beside) {
+            return Some(settled);
+        }
+        let settled = Arc::new(settle()?);
+        if !self.pending() {
+            crate::kept::settle(settling, text, beside, &settled);
+        }
+        Some(settled)
+    }
+
     /// How many lookups took a held answer first, a `query_each` counting once.
     pub(crate) fn taken(&self) -> usize {
         self.taken.get()

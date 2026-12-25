@@ -45,6 +45,7 @@ use crate::api::Scope;
 use crate::host::{as_bool, as_str, as_strings, as_u32, Host, Lazy};
 use crate::lex;
 use crate::postgres;
+use reylo_engine_core::kept::kept;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use syntax::postgres::protobuf::{node::Node as N, CommonTableExpr, CteMaterialize, Node};
@@ -265,7 +266,12 @@ fn body_statement(f: &Function) -> Option<String> {
         }
         None => f.source.clone(),
     };
-    let parsed = crate::stack::view(&text).ok()?;
+    kept("bodies::one_statement", &text, || one_statement(&text)).as_ref().clone()
+}
+
+/// The one query or write `text` holds, deparsed.
+fn one_statement(text: &str) -> Option<String> {
+    let parsed = crate::stack::view(text).ok()?;
     let [stmt] = parsed.protobuf.stmts.as_slice() else { return None };
     match stmt.stmt.as_deref()?.node.as_ref()? {
         N::SelectStmt(s) if crate::analyze::creates_table(s) => None,
