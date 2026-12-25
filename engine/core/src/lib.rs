@@ -24,6 +24,7 @@ pub mod history;
 #[doc(hidden)]
 pub mod implied;
 pub mod host;
+pub mod kept;
 pub mod lex;
 pub mod lexical;
 pub mod literal;

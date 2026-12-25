@@ -2337,9 +2337,10 @@ impl<'a> B<'a> {
         out
     }
 
+    /// A name written as a string, by either of its quotes: a string that single quotes hold, which
+    /// it reads back as whether or not the session takes double quotes for a name's.
     fn string_ident(&self, id: NodeId) -> Ident {
-        let text = self.tx(id);
-        Ident::with_quote(text.chars().next().unwrap(), self.unquote(text))
+        Ident::with_quote('\'', self.unquote(self.tx(id)))
     }
 
     fn ident(&self, id: NodeId) -> R<Ident> {

@@ -19,13 +19,13 @@ pub type Answers = reylo_engine_core::api::Answers<MysqlDescribe>;
 /// A column also carries its length, its decimals and the schema, table and column it is a column
 /// of, which are empty for an expression; a host that sends none of them gets the answer that holds
 /// whatever they are.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct MysqlDescribe {
     pub columns: Vec<MysqlColumn>,
     pub params: Vec<MysqlParam>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct MysqlColumn {
     pub name: String,
     pub r#type: u32,
@@ -52,7 +52,7 @@ pub struct MysqlColumn {
     pub org_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct MysqlParam {
     pub r#type: u32,
     #[serde(default)]
