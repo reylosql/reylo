@@ -12,4 +12,4 @@ values_positional.sql: many (name: string(UTF-8, ill-formed), meta: string(UTF-8
 values_repeated_param.sql: many (x: string(UTF-8, ill-formed), y: string(UTF-8, ill-formed), z: string(UTF-8, ill-formed)?) -> { name: TEXT(string(UTF-8, ill-formed) | bytes), nick: TEXT(string(UTF-8, ill-formed) | bytes)? }
 values_rows.sql: none (a: int64, b: string(UTF-8, ill-formed), c: int64, d: string(UTF-8, ill-formed)) -> {  }
 values_rows_returning.sql: many (a: string(UTF-8, ill-formed), n: string(UTF-8, ill-formed)?, b: string(UTF-8, ill-formed), m: string(UTF-8, ill-formed)?, c: string(UTF-8, ill-formed), u: string(UTF-8, ill-formed)) -> { id: INTEGER, name: TEXT(string(UTF-8, ill-formed) | bytes), nick: TEXT(string(UTF-8, ill-formed) | bytes)? }
-values_subquery.sql: many () -> { column1: int64 }
+values_subquery.sql: many () -> { column1: int64(1 | 2) }

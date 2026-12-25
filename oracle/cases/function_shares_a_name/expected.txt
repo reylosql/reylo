@@ -21,7 +21,7 @@ collate_keeps_a_name.sql: many () -> { v: text(¬NUL)? }
 distinct_keeps_a_name.sql: many () -> { v: text(¬NUL)? }
 distinct_reads_a_type.sql: many () -> { d: date?, id: int4? }
 domain_cast.sql: many () -> { v: int4? }
-field_by_no_row.sql: one () -> { v: text(¬NUL), w: text(¬NUL) }
+field_by_no_row.sql: one () -> { v: text(¬NUL, 'a' | 'none'), w: text(¬NUL, 'a' | 'none') }
 field_of_a_built_row.sql: one () -> { v: text(¬NUL)? }
 field_of_a_named_type.sql: one () -> { v: text(¬NUL)? }
 field_of_a_null_row.sql: one () -> { v: text(¬NUL)? }
@@ -52,7 +52,7 @@ one_column_record.sql: many () -> { name: text(¬NUL)? }
 one_column_value.sql: many () -> { name: text(¬NUL) }
 out_columns.sql: many () -> { id: int4, title: text(¬NUL), note: text(¬NUL)? }
 output_first.sql: one () -> { v: int4? }
-output_first_expression.sql: one () -> { v: int4?, s: int4 }
+output_first_expression.sql: one () -> { v: int4?, s: int4(1) }
 own_schema.sql: many () -> { id: int4, title: text(¬NUL), org: int4, note: text(¬NUL)? }
 row_aliased.sql: many () -> { t: jsonb { id: int32, title: string, org: int32, note: string? }, title: text(¬NUL) }
 row_alone.sql: many () -> { todos: jsonb ({ id: int32, title: string, org: int32, note: string? })[] } value
@@ -77,7 +77,7 @@ string_column_wins.sql: many () -> { v: text(¬NUL) }
 table_aliased.sql: many () -> { id: int4, title: text(¬NUL), note: text(¬NUL)? }
 table_aliased_value.sql: many () -> { v: text(¬NUL)? }
 table_columns.sql: many () -> { id: int4, title: text(¬NUL), note: text(¬NUL)? }
-table_named.sql: many () -> { v: int4, r: int4 }
+table_named.sql: many () -> { v: int4(7), r: int4(7) }
 under_with.sql: many () -> { title: text(¬NUL)? }
 unnamed_argument.sql: many (org: int4) -> { id: int4, title: text(¬NUL), note: text(¬NUL)? }
 whole_row_json.sql: many () -> { doc: jsonb { id: int32, title: string, org: int32, note: string? }? }

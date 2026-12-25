@@ -188,6 +188,55 @@ void
 { role: "admin" | "member" }[]
 ```
 
+A parameter compared with it takes one of its values too. Cast it as `:role::text`, or also use it for something else in the query, and it takes any string:
+
+```sql
+-- Schema
+create table members (
+  id integer primary key,
+  role text not null check (role in ('admin', 'member'))
+) strict;
+```
+
+SQLite:
+
+```sql
+select role
+from members
+where role <> :role
+```
+
+```ts
+// Params
+{ role: "admin" | "member" }
+// Returns
+{ role: "admin" | "member" }[]
+```
+
+An `integer` column limited to a list is a union of its numbers in a result. A parameter written to it is still a `number`.
+
+```sql
+-- Schema
+create table tools (
+  id integer primary key,
+  enabled integer not null check (enabled in (0, 1))
+) strict;
+```
+
+SQLite:
+
+```sql
+select id, enabled
+from tools
+```
+
+```ts
+// Params
+void
+// Returns
+{ id: Id<number, "main.tools.id">; enabled: 0 | 1 }[]
+```
+
 **`typeof()` checks**
 
 SQLite enforces a `CHECK` on `typeof()`. It gives one type to a column declared `NUMERIC`, `UUID`, `DATE`, or any other name SQLite has no type for:
@@ -679,7 +728,7 @@ Each column can be null unless Reylo can tell it [never is](https://reylo.dev/do
 - **Aggregates and bare columns.** SQLite assigns each aggregate to a specific query, even inside a nested subquery. That query has a non-empty group under `group by`, or with no `from` and no `where`. A `having` requiring a positive count of its own, like `having count(*) > 0`, ensures a non-empty group. A bare column beside an aggregate over possibly empty input is nullable, even if `not null`.
 - **Non-null aggregates.** Over a non-empty group, unfiltered `min`, `max` and `group_concat` infer non-null for a non-null argument. A positive `having` count like `having count(note) > 0` also covers an unfiltered call on that stable column. That holds even when the `having` count has a `filter`. Unfiltered `sum` and `avg` additionally need a non-generated integer column of a `STRICT` table or `rowid`. Adding a `filter` to one of those calls leaves it nullable, even beside a matching `having` filter. That `filter` narrows arguments inside the call without guaranteeing a matching row.
 - **Window aggregates.** In a frame guaranteed to include the current row with no `filter`, `min` and `max` follow a non-null argument. Under that same unfiltered frame, `sum` and `avg` follow a non-null, non-generated integer column of a `STRICT` table or `rowid`. Window `group_concat` stays nullable.
-- **What a write returns.** A column a write sets to a non-null value isn't null in `returning`. A `before` trigger on the write turns this off.
+- **What a write returns.** A column a write sets to a non-null value isn't null in `returning`. In a write by key, neither is a column its `where` tests and it leaves alone, as in `delete from sessions where token = :token returning token`. A `before` trigger on the write turns this off.
 - **Check constraints.** A column is non-null wherever a check would fail if it were null. With `check (kind <> 'service' or name is not null)`, `name` is non-null under `where kind = 'service'`. The same goes for `check ((kind = 'service') = (name is not null))`, and for `check (kind = 'circle' and radius is not null or kind = 'square' and side is not null)`. Write the kind as a literal, since Reylo doesn't know a parameter's value.
 - **An aggregate's `filter (where …)`** narrows its own arguments the same way `where` narrows the select list.
 - **Testing a view, subquery, or non-recursive `with` query column** narrows it only when every read returns the same value. SQLite may evaluate it again, so a test won't narrow columns calling `random()` or date/time functions. Nor does it narrow columns with a scalar subquery or a function your app registers.
@@ -718,7 +767,7 @@ A parameter accepts the same values `.run()` returns for its type. You can pass 
 | A `BIGINT`, `INT8` or `UNSIGNED BIG INT` column | `number` or `bigint` |
 | `REAL` | `number` |
 | `TEXT` | `string` |
-| A `TEXT` column a `CHECK` limits to a list | the union of the list, written into the column with no cast |
+| A `TEXT` column a `CHECK` limits to a list | the union of the list, written into the column or compared with it with no cast |
 | `BLOB` | `Uint8Array` |
 | `NUMERIC`, a `BOOLEAN` or `DATE` column's included | `number`, `string` or `boolean` |
 | A typed JSON parameter | what its schema admits |

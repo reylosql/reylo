@@ -12,7 +12,7 @@ left_join_beside_union.sql: many () -> { title: text(¬NUL)? }
 nested_beside_union.sql: many () -> { title: text(¬NUL) }
 nulled_inside_beside_union.sql: many () -> { title: text(¬NUL)? }
 qualified_bare_beside_union.sql: many () -> { title: text(¬NUL) }
-read_union_beside.sql: many () -> { title: text(¬NUL), k: int4 }
+read_union_beside.sql: many () -> { title: text(¬NUL), k: int4(1 | 2) }
 renamed_beside_union.sql: many () -> { t: text(¬NUL) }
 renamed_star_beside_union.sql: many () -> { t: text(¬NUL) }
 star_beside_union.sql: many () -> { id: int8, title: text(¬NUL) }

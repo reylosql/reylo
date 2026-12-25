@@ -13,9 +13,9 @@ json.sql: many () -> { doc: json { kind: 'card', at: ['b', 1] }, standard: json 
 keyed.sql: many () -> { doc: jsonb, held: jsonb { *: 'z' } }
 lateral.sql: many () -> { id: int4, doc: jsonb { kind: 'card' | 'bank' } } key (id)
 object.sql: many () -> { doc: jsonb { kind: 'card', n: 1, price: number(decimal) | 'NaN' | 'Infinity' | '-Infinity', ok: true, none: null, id: int32 } }
-of_union.sql: many () -> { doc: jsonb { kind: string }, kind: text(¬NUL) }
+of_union.sql: many () -> { doc: jsonb { kind: 'card' | 'bank' }, kind: text(¬NUL, 'card' | 'bank') }
 optional.sql: many () -> { doc: jsonb { kind: 'gift', note?: string } | { kind: 'plain', note: string }, stripped: jsonb { kind: 'card', n: 1, note?: string } }
-rows.sql: one () -> { docs: jsonb ({ id: int32, kind: string })[]?, edited: jsonb ({ id: int32, kind: 'row' })[]? }
+rows.sql: one () -> { docs: jsonb ({ id: int32, kind: 'card' | 'bank' })[]?, edited: jsonb ({ id: int32, kind: 'row' })[]? }
 same_keys.sql: many () -> { doc: jsonb { state: 'on' | 'off', id: int32 } }
 same_kind.sql: many () -> { method: jsonb { kind: 'card' | 'bank', id: int32 } | { kind: 'card', last4: string } | { kind: 'bank', iban: string } }
 scalar_case.sql: many () -> { doc: jsonb { size: ('small' | 'large')?, state: string? } }

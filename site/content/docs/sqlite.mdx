@@ -179,6 +179,13 @@ A parameter compared with it takes one of its values too. Cast it as `:role::tex
 
 <InferenceCard>
 
+```sql schema dialect="sqlite"
+create table members (
+  id integer primary key,
+  role text not null check (role in ('admin', 'member'))
+) strict;
+```
+
 ```sql file="lite_types_check_param.sql" dialect="sqlite"
 select role
 from members

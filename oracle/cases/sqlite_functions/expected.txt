@@ -5,7 +5,7 @@ math.sql: many () -> { id: INTEGER, a: float(11,52)? }
 math_in_where.sql: many (s: float(11,52)) -> { id: INTEGER }
 offset_missing.sql: many () -> {  } !! reylo6: no such function: sqlite_offset on this database's SQLite
 offset_missing_in_where.sql: many (s: unknown) -> {  } !! reylo6: no such function: sqlite_offset on this database's SQLite
-operators.sql: many (p: string(UTF-8, ill-formed), a: int64, b: int64) -> { l: boolean, g: boolean, j: unknown?, k: unknown?, c: string(UTF-8, ill-formed), t: string(UTF-8, ill-formed), i: int64, e: string(UTF-8, ill-formed), ty: string(UTF-8, ill-formed), n: int64 }
+operators.sql: many (p: string(UTF-8, ill-formed), a: int64, b: int64) -> { l: boolean, g: boolean, j: unknown?, k: unknown?, c: string(UTF-8, ill-formed), t: string(UTF-8, ill-formed), i: int64(1 | 0), e: string(UTF-8, ill-formed), ty: string(UTF-8, ill-formed), n: int64 }
 soundex.sql: many (x: string(UTF-8, ill-formed)) -> { s: string(UTF-8, ill-formed), e: string(UTF-8, ill-formed)? }
 strings.sql: many () -> { u: string(UTF-8, ill-formed), l: int64, s: string(UTF-8, ill-formed), r: string(UTF-8, ill-formed), t: string(UTF-8, ill-formed), i: int64, h: string(UTF-8, ill-formed), q: string(UTF-8, ill-formed), p: string(UTF-8, ill-formed), a: float(11,52)?, rd: float(11,52)?, nu: string(UTF-8, ill-formed)?, em: string(UTF-8, ill-formed), ch: string(UTF-8, ill-formed), un: int64?, rn: int64, lk: boolean }
 view.sql: at_most_one (id: int64) -> { name: string(UTF-8, ill-formed), sound: string(UTF-8, ill-formed) }

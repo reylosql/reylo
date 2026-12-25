@@ -37,5 +37,5 @@ to_many_join.sql: many () -> { id: int8, title: text(¬NUL)? }
 to_one_join.sql: many () -> { id: int8, title: text(¬NUL)?, name: text(¬NUL)? } key (id)
 union.sql: many () -> { title: text(¬NUL)? } key (title)
 union_all.sql: many () -> { title: text(¬NUL)? }
-values.sql: many () -> { x: int4 }
+values.sql: many () -> { x: int4(1) }
 view.sql: many () -> { id: int8, name: text(¬NUL)? } key (id)

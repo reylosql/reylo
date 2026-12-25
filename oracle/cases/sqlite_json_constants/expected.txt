@@ -12,7 +12,7 @@ many_nested.sql: many () -> { doc: json { kind: 'k0' | 'k1' | 'k2' | 'k3' | 'k4'
 nullable.sql: many () -> { doc: json { kind: 'a' | 'b', note: string? } }
 numbers.sql: one () -> { doc: json { real: 1, half: -2.5, long: number, negative: -5, plus: 7, true: 1, hex: 16 } }
 object.sql: many () -> { doc: json { kind: 'card', n: 1, price: 1.5, ok: 1, none: null, id: int64 } }
-of_union.sql: many () -> { doc: json { kind: string }, kind: string(UTF-8, ill-formed) }
+of_union.sql: many () -> { doc: json { kind: 'card' | 'bank' }, kind: string(UTF-8, ill-formed, 'card' | 'bank') }
 recursive.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), doc: json { step: 'first' | 'next', n: int64 | number } }
 same_keys.sql: many () -> { doc: json { state: 'on' | 'off', id: int64 } }
 same_kind.sql: many () -> { method: json { kind: 'card' | 'bank', id: int64 } | { kind: 'card', last4: string } | { kind: 'bank', iban: string } }

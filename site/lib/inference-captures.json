@@ -963,6 +963,53 @@
         }
       }
     },
+    "inferred_event_clicks.sql": {
+      "5b6e902aef5ce489": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              },
+              {
+                "name": "kind",
+                "type": {
+                  "kind": "literal",
+                  "type": {
+                    "kind": "string",
+                    "code_points": [
+                      [
+                        1,
+                        1114111
+                      ]
+                    ],
+                    "label": "text"
+                  },
+                  "value": "click"
+                }
+              }
+            ],
+            "unique": [
+              [
+                "id"
+              ]
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{ id: i32, kind: Kind }>\n\npub enum Kind {\n    Click,\n    Key,\n}"
+        }
+      }
+    },
     "inferred_event_kinds.sql": {
       "7f2ec0dab6b0fa00": {
         "descriptor": {
@@ -1030,6 +1077,50 @@
         "rust": {
           "params": "Query { limit: i32 }",
           "returns": "Vec<{ id: i32, kind: Kind }>\n\npub enum Kind {\n    Click,\n    Key,\n}"
+        }
+      }
+    },
+    "inferred_event_last.sql": {
+      "29367f2ecb9f26bf": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "one",
+            "columns": [
+              {
+                "name": "last_kind",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "string",
+                    "code_points": [
+                      [
+                        1,
+                        1114111
+                      ]
+                    ],
+                    "label": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "click"
+                    },
+                    {
+                      "value": "key"
+                    },
+                    {
+                      "value": "none"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "{ last_kind: LastKind }\n\npub enum LastKind {\n    Click,\n    Key,\n    None,\n}"
         }
       }
     },
@@ -1174,6 +1265,153 @@
         "rust": {
           "params": "Query { id: i32 }",
           "returns": "Option<{ id: i32, payload: Json<Payload> }>\n\npub struct Payload {\n    pub x: i64,\n    pub y: i64,\n}"
+        }
+      }
+    },
+    "inferred_events_by_text.sql": {
+      "0879b5c885f725df": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "kind",
+              "type": {
+                "kind": "string",
+                "code_points": [
+                  [
+                    1,
+                    1114111
+                  ]
+                ],
+                "label": "text"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              },
+              {
+                "name": "kind",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "string",
+                    "code_points": [
+                      [
+                        1,
+                        1114111
+                      ]
+                    ],
+                    "label": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "click"
+                    },
+                    {
+                      "value": "key"
+                    }
+                  ]
+                }
+              }
+            ],
+            "unique": [
+              [
+                "id"
+              ]
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { kind: &'a str }",
+          "returns": "Vec<{ id: i32, kind: Kind }>\n\npub enum Kind {\n    Click,\n    Key,\n}"
+        }
+      }
+    },
+    "inferred_events_of_kind.sql": {
+      "06178e8fbc37109b": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "kind",
+              "type": {
+                "kind": "enum",
+                "type": {
+                  "kind": "string",
+                  "code_points": [
+                    [
+                      1,
+                      1114111
+                    ]
+                  ],
+                  "label": "text"
+                },
+                "values": [
+                  {
+                    "value": "click"
+                  },
+                  {
+                    "value": "key"
+                  }
+                ]
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              },
+              {
+                "name": "kind",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "string",
+                    "code_points": [
+                      [
+                        1,
+                        1114111
+                      ]
+                    ],
+                    "label": "text"
+                  },
+                  "values": [
+                    {
+                      "value": "click"
+                    },
+                    {
+                      "value": "key"
+                    }
+                  ]
+                }
+              }
+            ],
+            "unique": [
+              [
+                "id"
+              ]
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { kind: Kind }\n\npub enum Kind {\n    Click,\n    Key,\n}",
+          "returns": "Vec<{ id: i32, kind: Kind }>"
         }
       }
     },
@@ -6518,9 +6756,20 @@
             {
               "name": "role",
               "type": {
-                "kind": "string",
-                "encoding": "UTF-8",
-                "ill_formed": true
+                "kind": "enum",
+                "type": {
+                  "kind": "string",
+                  "encoding": "UTF-8",
+                  "ill_formed": true
+                },
+                "values": [
+                  {
+                    "value": "admin"
+                  },
+                  {
+                    "value": "member"
+                  }
+                ]
               }
             }
           ],
@@ -6555,7 +6804,7 @@
           }
         },
         "rust": {
-          "params": "Query { role: &'a str }",
+          "params": "Query { role: Role }\n\npub enum Role {\n    Admin,\n    Member,\n}",
           "returns": "Vec<{ name: String, email: String, has_posts: bool }>"
         }
       }
@@ -6629,9 +6878,20 @@
             {
               "name": "role",
               "type": {
-                "kind": "string",
-                "encoding": "UTF-8",
-                "ill_formed": true
+                "kind": "enum",
+                "type": {
+                  "kind": "string",
+                  "encoding": "UTF-8",
+                  "ill_formed": true
+                },
+                "values": [
+                  {
+                    "value": "admin"
+                  },
+                  {
+                    "value": "member"
+                  }
+                ]
               }
             }
           ],
@@ -6660,7 +6920,7 @@
           }
         },
         "rust": {
-          "params": "Query { role: &'a str }",
+          "params": "Query { role: Role }\n\npub enum Role {\n    Admin,\n    Member,\n}",
           "returns": "Vec<{ id: i64, name: String }>"
         }
       }
@@ -6978,6 +7238,107 @@
         "rust": {
           "params": "pub struct Query;",
           "returns": "Vec<{ nick: Option<String> }>"
+        }
+      }
+    },
+    "lite_types_check_int.sql": {
+      "0858d99744e9a5b1": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "INTEGER"
+                }
+              },
+              {
+                "name": "enabled",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "integer",
+                    "bits": 64,
+                    "label": "INTEGER"
+                  },
+                  "values": [
+                    {
+                      "value": "0"
+                    },
+                    {
+                      "value": "1"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{ id: i64, enabled: i64 }>"
+        }
+      }
+    },
+    "lite_types_check_param.sql": {
+      "96756f423ba95d08": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "role",
+              "type": {
+                "kind": "enum",
+                "type": {
+                  "kind": "string",
+                  "encoding": "UTF-8",
+                  "ill_formed": true
+                },
+                "values": [
+                  {
+                    "value": "admin"
+                  },
+                  {
+                    "value": "member"
+                  }
+                ]
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "role",
+                "type": {
+                  "kind": "enum",
+                  "type": {
+                    "kind": "string",
+                    "encoding": "UTF-8",
+                    "ill_formed": true,
+                    "label": "TEXT"
+                  },
+                  "values": [
+                    {
+                      "value": "admin"
+                    },
+                    {
+                      "value": "member"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { role: Role }\n\npub enum Role {\n    Admin,\n    Member,\n}",
+          "returns": "Vec<{ role: Role }>"
         }
       }
     },

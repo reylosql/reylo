@@ -59,8 +59,8 @@ scalar_outer_count.sql: many () -> { id: int8, n: int8? } key (id)
 scalar_star_table.sql: one () -> { doc: jsonb { v: any } }
 strict_distinct_numbers.sql: one () -> { bigs: jsonb int64[]?, ns: json (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')[]?, fs: jsonb (number(double) | 'NaN' | 'Infinity' | '-Infinity')[]? }
 subquery_outer_from.sql: many () -> { id: int8, doc: jsonb { names: string[] }? } key (id)
-values_full_join.sql: one () -> { ids: json int64[], ns: json int32[] }
-values_offset.sql: one () -> { ns: json int32[]? }
+values_full_join.sql: one () -> { ids: json int64[], ns: json 1[] }
+values_offset.sql: one () -> { ns: json 1[]? }
 window_exclude_ties.sql: many () -> { id: int8, own: json int64[], own_range: jsonb string[] } key (id)
 window_grouping_sets.sql: many () -> { bucket: text(¬NUL)?, all_buckets: jsonb ({ b: string? }?)[]?, same: json string[]? }
 window_named_frames.sql: many () -> { id: int8, earlier: json string[]?, peers: jsonb int64[]?, next: json int64[]? } key (id)

@@ -42,14 +42,14 @@ echo_null_column.sql: many () -> { x2: int8? }
 echo_nullable.sql: one (x: int8?) -> { x2: int8? }
 echo_param.sql: one (x: int8) -> { x2: int8 }
 from_view.sql: many (p: int8) -> { id: int8, body: text(¬NUL) } key (id)
-function_named_as_type.sql: one () -> { a: int4 }
+function_named_as_type.sql: one () -> { a: int4(1) }
 group_by_scalar.sql: many () -> { n: int8?, c: int8 }
 group_key_in_body.sql: at_most_one (p: int8) -> { post_id: int8, n: int8 }
 group_key_outside.sql: at_most_one (p: int8, q: int8) -> { n: int8 }
 in_a_subquery.sql: many (p: int8) -> { id: int8, body: text(¬NUL) } key (id)
 in_a_with.sql: many (p: int8) -> { id: int8, body: text(¬NUL) } key (id)
 in_exists.sql: many () -> { id: int8 } key (id)
-inout_parameter.sql: one (a: int4) -> { a: int4, b: text(¬NUL) }
+inout_parameter.sql: one (a: int4) -> { a: int4, b: text(¬NUL, 'x') }
 is_open.sql: many () -> { id: int8, open: bool } key (id)
 is_open_left_join.sql: many () -> { open: bool? }
 is_open_numbered.sql: many () -> { id: int8, open: bool } key (id)
@@ -120,7 +120,7 @@ scalar_expression_nullable.sql: many () -> { both: text(¬NUL)? }
 scalar_in_from.sql: one (x: int8) -> { b: text(¬NUL)? }
 scalar_in_where.sql: many () -> { id: int8 } key (id)
 scalar_may_be_empty.sql: one (x: int8) -> { b: text(¬NUL)? }
-scalar_no_row.sql: one () -> { v: int8? }
+scalar_no_row.sql: one () -> { v: int8(1)? }
 schema_qualified.sql: at_most_one (x: int8) -> { id: int8, body: text(¬NUL) }
 second_default.sql: at_most_one (x: int8) -> { id: int8, y: int8? }
 second_default_given.sql: at_most_one (x: int8, y: int8) -> { id: int8, y: int8 }
@@ -138,14 +138,14 @@ shadow_inner.sql: many (id: int8) -> { found: int8 } key (found)
 shadowed.sql: many (id: int8) -> { found: int8 } key (found)
 single_composite_column.sql: many () -> { id: int8?, body: text(¬NUL)? }
 strict_out_null.sql: one () -> { a: text(¬NUL)? }
-strict_out_param.sql: one (p: int8) -> { a: text(¬NUL) }
-strict_scalar_column.sql: many () -> { v: text(¬NUL)? }
-strict_scalar_null.sql: one () -> { v: text(¬NUL)? }
-strict_scalar_nullable.sql: one (p: int8?) -> { v: text(¬NUL)? }
-strict_scalar_param.sql: one (p: int8) -> { v: text(¬NUL) }
-strict_set_column.sql: many () -> { a: text(¬NUL) }
-strict_set_null.sql: at_most_one () -> { a: text(¬NUL) }
-strict_set_param.sql: one (p: int8) -> { a: text(¬NUL) }
+strict_out_param.sql: one (p: int8) -> { a: text(¬NUL, 'x') }
+strict_scalar_column.sql: many () -> { v: text(¬NUL, 'x')? }
+strict_scalar_null.sql: one () -> { v: text(¬NUL, 'x')? }
+strict_scalar_nullable.sql: one (p: int8?) -> { v: text(¬NUL, 'x')? }
+strict_scalar_param.sql: one (p: int8) -> { v: text(¬NUL, 'x') }
+strict_set_column.sql: many () -> { a: text(¬NUL, 'x') }
+strict_set_null.sql: at_most_one () -> { a: text(¬NUL, 'x') }
+strict_set_param.sql: one (p: int8) -> { a: text(¬NUL, 'x') }
 strict_whole_row.sql: many () -> { open: bool? }
 sublink_distinct.sql: many () -> { v: int8? } key (v)
 sublink_distinct_pin.sql: many () -> { post_id: int8 } key (post_id)
@@ -153,8 +153,8 @@ sublink_group.sql: many () -> { n: int8 }
 sublink_in_select_list.sql: many () -> { id: int8, v: int8? } key (id)
 sublink_lateral_distinct.sql: many () -> { v: int8? } key (v)
 sublink_pin.sql: many () -> { id: int8 } key (id)
-through_strict.sql: many () -> { v: text(¬NUL)? }
-through_strict_set.sql: at_most_one () -> { v: text(¬NUL)? }
+through_strict.sql: many () -> { v: text(¬NUL, 'x')? }
+through_strict_set.sql: at_most_one () -> { v: text(¬NUL, 'x')? }
 to_jsonb_alias.sql: many (p: int8) -> { doc: jsonb { id: int64, body: string } }
 top_comment.sql: at_most_one (p: int8) -> { id: int8, body: text(¬NUL) }
 two_statements.sql: many (p: int8) -> { x: int8? }
