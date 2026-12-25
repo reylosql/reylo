@@ -3686,20 +3686,20 @@ fn other_columns(database: &str, table: &str, host: &Host) -> Lazy<Option<Vec<St
 
 /// Per result column, the canonical schema of the values a CHECK's `json_schema_valid` lets into
 /// the JSON column it reads ([`crate::schema_type`]), where it reads a table's column bare
-/// ([`crate::mysql_ids::bare_columns`]), whose values the prepare's origin of it then names, whatever
+/// ([`crate::mysql_ids::column_reads`]), whose values the prepare's origin of it then names, whatever
 /// the select list holds beside it.
 fn documents(statement: Option<&Statement>, raw: &MysqlDescribe, host: &Host) -> Lazy<Vec<Option<Value>>> {
     let none = || Some(vec![None; raw.columns.len()]);
     let Some(statement) = statement else { return none() };
     let Some(tables) = crate::mysql_params::traced_from(statement) else { return none() };
-    let bare = crate::mysql_ids::bare_columns(statement, &raw.columns.iter().map(|c| c.org_name.as_deref().unwrap_or_default()).collect::<Vec<_>>());
+    let reads = crate::mysql_ids::column_reads(statement, raw.columns.len());
     let wanted: Vec<(usize, String, String)> = raw
         .columns
         .iter()
         .enumerate()
         .filter_map(|(i, c)| {
             let (table, column) = (c.org_table.as_deref()?, c.org_name.as_deref()?);
-            let read = c.r#type == 245 && bare[i] && tables.iter().any(|t| t.eq_ignore_ascii_case(table));
+            let read = c.r#type == 245 && reads[i].is_some() && tables.iter().any(|t| t.eq_ignore_ascii_case(table));
             read.then(|| (i, table.to_string(), column.to_ascii_lowercase()))
         })
         .collect();
