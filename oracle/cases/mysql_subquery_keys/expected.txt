@@ -33,7 +33,7 @@ join_double_column.sql: many (id: bigint) -> { name: varchar(≤200) }
 join_many.sql: many (id: bigint) -> { id: bigint, tag: varchar(≤100) }
 join_on_key.sql: at_most_one (id: bigint) -> { title: text(≤65535 bytes, UTF-8), name: varchar(≤200) }
 join_pinned.sql: at_most_one (id: bigint) -> { id: bigint, title: text(≤65535), name: varchar(≤200) }
-join_text_column.sql: many (id: bigint) -> { title: text(≤65535 bytes, UTF-8), name: varchar(≤200) }
+join_text_column.sql: at_most_one (id: bigint) -> { title: text(≤65535 bytes, UTF-8), name: varchar(≤200) }
 join_unpinned.sql: many (id: bigint) -> { title: text(≤65535 bytes, UTF-8), name: varchar(≤200) }
 joined_on_key.sql: at_most_one (id: bigint) -> { title: text(≤65535), name: varchar(≤200) }
 key_double_arithmetic.sql: many (x: double) -> { id: bigint }
