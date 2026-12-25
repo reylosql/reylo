@@ -3,7 +3,8 @@
 //!
 //! - Through a derived table or a WITH query the column keeps the ENUM or SET flag, and its origin
 //!   is the base table with the derived column's own name (`select x.r from (select role as r from
-//!   users) x` reads `users.r`), which may be another column of that table or none.
+//!   users) x` reads `users.r`), which may be another column of that table or none. So does a
+//!   wildcard's column of a view the server materializes.
 //! - A UNION is a VARCHAR with no flag, though each of its rows is a row of one of its sides.
 //!
 //! So the engine follows the column down the tree itself: in a query block, the item at its
@@ -301,7 +302,12 @@ fn select_column(q: &Query, select: &Select, position: usize, described: Option<
             Some(i) => vec![&items[i]],
             None => return Some(None),
         },
-        None => from_origin(&items, &column),
+        None => {
+            let of = from_origin(&items, &column);
+            // A wildcard's column of a view MySQL materializes names the view's base table as its
+            // origin, as a derived table's does, so beside a view it may be any table's.
+            if wildcards && of.len() < items.len() && may_hold_a_view(&items, &of, host)? { items.iter().collect() } else { of }
+        }
     };
     let mut found = Vec::new();
     let mut pending = false;
@@ -369,6 +375,22 @@ fn from_origin<'i>(items: &'i [(String, Item)], column: &MysqlColumn) -> Vec<&'i
         return items.iter().collect();
     }
     items.iter().enumerate().filter(|(i, (_, item))| tables.contains(i) || !matches!(item, Item::Table { .. })).map(|(_, item)| item).collect()
+}
+
+/// Whether a table of the FROM that is none of `of` is a view, or may be, as one of another schema.
+fn may_hold_a_view(items: &[(String, Item)], of: &[&(String, Item)], host: &Host) -> Lazy<bool> {
+    let mut names = Vec::new();
+    for item in items.iter().filter(|item| !of.iter().any(|kept| std::ptr::eq(*kept, *item))) {
+        match &item.1 {
+            Item::Table { schema: None, table, .. } => names.push(table.clone()),
+            Item::Table { schema: Some(_), .. } => return Some(true),
+            _ => {}
+        }
+    }
+    if names.is_empty() {
+        return Some(false);
+    }
+    Some(crate::mysql_tables::of(host, &names)?.iter().any(|table| table.is_view()))
 }
 
 /// Where a derived table's or a WITH query's query has the column `name`: by its column list, or
