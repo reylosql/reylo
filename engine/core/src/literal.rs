@@ -44,7 +44,7 @@ pub struct Held {
 impl Held {
     /// What `read` gives, told whether to heed the tests, where it knows every column's place among
     /// `count`; it says whether one left out a value.
-    pub fn read(count: usize, read: impl Fn(bool) -> Option<(Vec<Option<Vec<Literal>>>, bool)>) -> Held {
+    pub fn read(count: usize, mut read: impl FnMut(bool) -> Option<(Vec<Option<Vec<Literal>>>, bool)>) -> Held {
         let Some((values, narrowed)) = read(true).filter(|(values, _)| values.len() == count) else { return Held::default() };
         Held { values, whole: if narrowed { read(false).map(|(whole, _)| whole) } else { None } }
     }

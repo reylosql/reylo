@@ -1118,6 +1118,29 @@ select 'post', id, title from posts
 
 </InferenceCard>
 
+A `where` leaves out the values it rules out:
+
+<InferenceCard>
+
+```sql file="inferred_event_clicks.sql" dialect="postgres"
+select id, kind
+from events
+where kind = 'click'
+```
+
+</InferenceCard>
+
+The list carries through subqueries, unions, and expressions that pick one of its values:
+
+<InferenceCard>
+
+```sql file="inferred_event_last.sql" dialect="postgres"
+select coalesce(max(kind), 'none') as last_kind
+from events
+```
+
+</InferenceCard>
+
 ## JSON aggregation [#json]
 
 Type information bubbles up through JSON aggregation:

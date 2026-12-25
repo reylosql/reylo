@@ -1472,12 +1472,14 @@ impl<'a> Engine<'a> {
         // What the statement builds: the JSON its constructors build, the JSON it reads straight from
         // a WITH query or a derived table, and the fields of the rows it reads whole.
         let (shaped, places) = self.shaped_columns(&rewritten.sql, &described.columns, &trust, &catalog.columns, &raw.params)?;
+        // The values each column holds, where they are all known ([`crate::literals`]).
+        let mut tested = self.values(&rewritten.sql, &trust, &catalog.columns, true)?;
+        let mut whole = if tested.as_ref().is_some_and(|(_, narrowed)| *narrowed) { self.values(&rewritten.sql, &trust, &catalog.columns, false)? } else { None };
+        let held = Held::read(described.columns.len(), |by_tests| if by_tests { tested.take() } else { whole.take() });
         let registry = self.registry.borrow();
         let mut unresolved = Vec::new();
         let mut columns = Vec::with_capacity(described.columns.len());
         let comments = self.comments.borrow();
-        // The values each column holds, where they are all known ([`crate::literals`]).
-        let held = Held::read(described.columns.len(), |tested| self.values(&rewritten.sql, &trust, &catalog.columns, tested));
         for (position, (col, shaped)) in described.columns.iter().zip(shaped).enumerate() {
             let ((ty, whole), nullable) = match shaped {
                 Some(shaped) => {
@@ -2326,12 +2328,28 @@ impl<'a> Engine<'a> {
     }
 
     /// The values each result column of `sql` holds ([`crate::literals::columns`]).
-    fn values(&self, sql: &str, trust: &Trust, columns: &Columns, tested: bool) -> Option<(Vec<Option<Vec<Literal>>>, bool)> {
+    fn values(&self, sql: &str, trust: &Trust, columns: &Columns, tested: bool) -> Lazy<Option<(Vec<Option<Vec<Literal>>>, bool)>> {
         let written = match self.written_rows.borrow().as_ref().filter(|rows| !rows.targets.is_empty()) {
             Some(rows) => self.oids_by_name.borrow().iter().filter(|(_, oid)| rows.targets.contains_key(oid)).map(|(name, _)| name.clone()).collect(),
             None => HashSet::new(),
         };
-        crate::literals::columns(sql, crate::literals::Reads { columns, views: &self.definitions.borrow(), written: &written, trust, tested })
+        loop {
+            // An enum none of the statement's own columns is of, whose labels are read here first.
+            let unread = RefCell::new(Vec::new());
+            let labels = |oid: u32| match self.registry.borrow().get(oid) {
+                Some(ty) => (ty.kind == crate::pgtypes::TypeKind::Enum).then(|| ty.labels.clone()),
+                None => {
+                    unread.borrow_mut().push(oid);
+                    None
+                }
+            };
+            let values = crate::literals::columns(sql, crate::literals::Reads { columns, views: &self.definitions.borrow(), written: &written, trust, labels: &labels, tested });
+            let unread = unread.into_inner();
+            if unread.is_empty() {
+                return Some(values);
+            }
+            self.types(&unread)?;
+        }
     }
 
     /// The JSON shapes `sql`'s own constructors build, with the describes of the probes they read
@@ -2394,7 +2412,7 @@ impl<'a> Engine<'a> {
                 }
             };
             // A document keeps each list whole, whatever its query's WHERE leaves of it.
-            let values = self.values(text, trust, columns, false).map(|(values, _)| values).filter(|v| v.len() == d.columns.len()).unwrap_or_default();
+            let values = self.values(text, trust, columns, false)?.map(|(values, _)| values).filter(|v| v.len() == d.columns.len()).unwrap_or_default();
             outcomes.push(Some(jsonshape::Outcome { columns: d.columns, outer_join, present, built, values }));
         }
         if pending {

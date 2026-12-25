@@ -1325,6 +1325,28 @@ mod tests {
         assert!(call(&analysis, args()).unwrap_err().to_string().contains("parameter 2 is missing"));
     }
 
+    /// A column's enum is named after it, so it is the same in the query whose WHERE leaves one value of
+    /// its list as in the one that reads them all; a list of whole numbers is the integer it is over.
+    #[test]
+    fn a_narrowed_column_is_the_enum_of_its_whole_list() {
+        let list = |values: &[&str], over: serde_json::Value| serde_json::json!({ "kind": "enum", "type": over, "values": values.iter().map(|value| serde_json::json!({ "value": value })).collect::<Vec<_>>() });
+        let text = || serde_json::json!({ "kind": "string", "label": "text" });
+        let one = serde_json::json!({ "kind": "literal", "type": text(), "value": "live" });
+        let module = |db: super::Dialect, column: serde_json::Value| {
+            let analysis = serde_json::json!({ "columns": [column], "params": [], "rewritten": { "sql": "select 1", "order": [] } });
+            super::module(db, super::Options::default(), &analysis, Span::call_site(), &Default::default(), false).unwrap().tokens.to_string().replace(' ', "")
+        };
+        let whole = module(super::Dialect::Postgres, serde_json::json!({ "name": "status", "type": list(&["draft", "live"], text()) }));
+        assert!(whole.contains("enumStatus{") && whole.contains("Draft,"), "{whole}");
+        assert_eq!(module(super::Dialect::Postgres, serde_json::json!({ "name": "status", "type": one, "whole": list(&["draft", "live"], text()) })), whole);
+        // A constant the query writes, which no test narrowed.
+        assert!(!module(super::Dialect::Postgres, serde_json::json!({ "name": "status", "type": one })).contains("enumStatus"));
+        for (db, label) in [(super::Dialect::Postgres, "int4"), (super::Dialect::Mysql, "int"), (super::Dialect::Sqlite, "INTEGER")] {
+            let module = module(db, serde_json::json!({ "name": "live", "type": list(&["0", "1"], serde_json::json!({ "kind": "integer", "bits": 32, "label": label })) }));
+            assert!(module.contains("live:i32") || module.contains("live:i64"), "{module}");
+        }
+    }
+
     /// The module of `params`, each with the type written beside it in the crate's own `Params`.
     fn declared(params: serde_json::Value, written: &[(&str, &str)]) -> String {
         let names: Vec<serde_json::Value> = params.as_array().unwrap().iter().map(|p| p["name"].clone()).collect();

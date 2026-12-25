@@ -825,6 +825,10 @@ A `vector` or `halfvec` comes back as a `number[]`, and a parameter of either ta
 
 An enum is typed as the union of its labels. So is a `text` column whose `CHECK` limits it to a list, as `kind in ('click', 'key')`. A `text[]` column held within a list by `tags <@ array['a', 'b']` is an array of that union. A domain is typed as its base type.
 
+An integer column limited by `check (rating in (1, 2, 3))` is a union of those numbers in a result. A parameter written to it is still a `number`.
+
+A `where` like `kind = 'click'` narrows a checked column to the values it keeps. An enum column keeps all its labels, and so does a value inside JSON your query builds.
+
 <Pairs>
 
 - `'{admin,member}'::user_role[]` → `[ "admin", "member" ]`

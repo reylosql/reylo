@@ -5,7 +5,8 @@
 //! - A constant the statement writes is itself (spec/README.md rule 2). It is a value the parser reads
 //!   in full ([`reylo_engine_core::literal::Literal`]): a string with no backslash in it, which
 //!   `standard_conforming_strings = off` would read otherwise, a number, `true` and `false`.
-//! - A table's column is each value its CHECKs list ([`crate::implied::listed`]), and a column of a
+//! - A table's column is each value its CHECKs list ([`crate::implied::listed`]), or each label of the enum
+//!   it is of, which a cast to `text` writes as it is; and a column of a
 //!   view, a WITH query or a derived table what that query gives it. The WHERE of the query that reads
 //!   it leaves out those it is FALSE of ([`reylo_engine_core::implied::passing`]).
 //! - A `case`, a `coalesce`, `greatest`, `least`, `nullif`, `min`, `max` and a scalar subquery is one of
@@ -39,6 +40,8 @@ pub(crate) struct Reads<'c> {
     /// The relations the statement writes and may return rows of that they do not hold.
     pub written: &'c HashSet<String>,
     pub trust: &'c Trust,
+    /// The labels of an enum type, by its oid.
+    pub labels: &'c dyn Fn(u32) -> Option<Vec<String>>,
     /// Whether a WHERE leaves out the values it is FALSE of.
     pub tested: bool,
 }
@@ -265,11 +268,15 @@ impl<'q> Reader<'q, '_> {
 
     /// The values of a column of an item of the FROM, those the query's tests leave.
     fn shown(&self, query: &Query<'q>, item: usize, at: usize) -> Values {
-        let Reads { columns, views, written, trust, tested } = self.relations.reads;
+        let Reads { columns, views, written, trust, labels, tested } = self.relations.reads;
         let (values, ty) = match (query.items.get(item)?.node.as_ref()?, query.level.relation_at(item)) {
             (N::RangeVar(_), Some(relation)) if written.contains(relation) => return None,
             (N::RangeVar(_), Some(relation)) if views.contains_key(relation) => (self.relations.view(relation)?.get(at)?.clone()?, None),
-            (N::RangeVar(_), Some(relation)) => (self.relations.table(relation, at)?, columns.type_at(relation, at)),
+            (N::RangeVar(_), Some(relation)) => {
+                let ty = columns.type_at(relation, at);
+                let listed = self.relations.table(relation, at).or_else(|| Some(labels(ty?)?.into_iter().map(Literal::Text).collect()));
+                (listed?, ty)
+            }
             (N::RangeVar(table), None) => {
                 let (select, scope) = query.scope.query(&table.relname)?;
                 (self.column(select, &scope, at)?, None)
@@ -307,6 +314,11 @@ impl<'q> Reader<'q, '_> {
                 // Only a type that keeps a constant as written, NULL's too: `null::"char"` makes the
                 // type a union's other arms are read as, which cuts `'abc'` to `'a'`.
                 let target = crate::infer::builtin_name(&name.names).filter(|t| KEEPS.contains(&t.as_str()))?;
+                // And only by the built-in cast, where a user may have made one to the type.
+                if !matches!(arg.node, Some(N::AConst(_))) {
+                    let of = query.level.column_type(arg, self.relations.reads.columns).map_or(Operand::Opaque, Operand::Is);
+                    trust.resolves(Kind::Cast, &target, &[of])?;
+                }
                 self.expr(arg, query)?.into_iter().map(|l| cast_to(&target, l)).collect()
             }
             // A comparison under a collation of the database's own may take two strings for one.
@@ -402,7 +414,7 @@ mod tests {
     use super::*;
 
     fn columns(sql: &str) -> Option<Vec<Values>> {
-        super::columns(sql, Reads { columns: &Columns::default(), views: &HashMap::new(), written: &HashSet::new(), trust: &Trust::default(), tested: true }).map(|(columns, _)| columns)
+        super::columns(sql, Reads { columns: &Columns::default(), views: &HashMap::new(), written: &HashSet::new(), trust: &Trust::default(), labels: &|_| None, tested: true }).map(|(columns, _)| columns)
     }
 
     fn shown(sql: &str) -> Vec<Option<Vec<String>>> {
@@ -460,13 +472,13 @@ mod tests {
                 "live = ANY (ARRAY[0, 1])",
                 "code = ANY (ARRAY['a'::bpchar, 'b'::bpchar])",
             ])],
-            vec![json!("notes"), json!(["id", "org_id", "status"]), json!([23, 23, 25]), json!(vec![true; 3]), json!(false), json!([23, 23, 25]), json!(["status = ANY (ARRAY['live'::text, 'gone'::text])"])],
+            vec![json!("notes"), json!(["id", "org_id", "status", "level"]), json!([23, 23, 25, 16700]), json!(vec![true; 4]), json!(false), json!([23, 23, 25, 16700]), json!(["status = ANY (ARRAY['live'::text, 'gone'::text])"])],
             vec![json!("feed"), json!(["id", "status", "live"]), json!([23, 25, 21]), json!(vec![true; 3]), json!(false), json!([23, 25, 21]), json!([])],
             vec![json!("loop"), json!(["status"]), json!([25]), json!([true]), json!(false), json!([25]), json!([])],
         ]);
         let views = HashMap::from([("feed".to_string(), "SELECT id, status, live FROM orgs WHERE live = 1".to_string()), ("loop".to_string(), "SELECT status FROM loop".to_string())]);
         let trust = Trust::default();
-        written(super::columns(sql, Reads { columns: &columns, views: &views, written: &HashSet::from(["ruled".to_string()]), trust: &trust, tested: true }).expect("columns").0)
+        written(super::columns(sql, Reads { columns: &columns, views: &views, written: &HashSet::from(["ruled".to_string()]), trust: &trust, labels: &|oid| (oid == 16700).then(|| vec!["low".into(), "high".into()]), tested: true }).expect("columns").0)
     }
 
     #[test]
@@ -476,6 +488,7 @@ mod tests {
         assert_eq!(held("select * from orgs"), [None, status.clone(), tier.clone(), live.clone(), None]);
         assert_eq!(held("select o.live, o.status::text from orgs o"), [live.clone(), status.clone()]);
         assert_eq!(held("select live::text, upper(status), status || 'x' from orgs"), [None, None, None]);
+        assert_eq!(held("select level::text, (level::text)::varchar from notes where level <> 'low'"), [v(&["'high'"]), None]);
         // Through a WITH query, a derived table, a view, an alias's column list and a scalar subquery.
         assert_eq!(held("with a as (select * from orgs), b as (select status as s from a) select s from b"), [status.clone()]);
         assert_eq!(held("select x.a, x.b from (select status, live from orgs) x (a, b)"), [status.clone(), live.clone()]);
