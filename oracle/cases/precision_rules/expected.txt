@@ -8,9 +8,9 @@ like.sql: many () -> { l: bool, n: bool, i: bool }
 nested_view.sql: many () -> { id: int4, first_name: text(¬NUL) } key (id)
 nullable_operand.sql: many () -> { m: int4?, c: text(¬NUL)? }
 roots.sql: many () -> { r: float8, c: float8, p: float8 }
-same_table_with.sql: many () -> { last_name: text(¬NUL), v: text(¬NUL)? }
+same_table_with.sql: many () -> { last_name: text(¬NUL), v: text(¬NUL, 'v')? }
 scalar_none.sql: one () -> { g: int4?, u: int4?, l: int8?, a: int4? }
-scalar_one.sql: one () -> { n: int4, c: int8, m: int4 }
+scalar_one.sql: one () -> { n: int4(1), c: int8, m: int4 }
 scalar_set_returning.sql: one () -> { g: int4?, p: int8?, t: text(¬NUL)?, c: int8 }
 self_join.sql: many () -> { id: int4, first_name: text(¬NUL), boss: text(¬NUL)?, boss_id: int4? } key (id)
 series.sql: many () -> { g: int4 }

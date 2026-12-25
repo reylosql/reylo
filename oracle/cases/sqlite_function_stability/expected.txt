@@ -21,7 +21,7 @@ pure_distinct.sql: at_most_one () -> { fact: unknown? }
 pure_grouped.sql: at_most_one () -> { fact: unknown?, n: int64 }
 pure_nested.sql: at_most_one () -> { fact: unknown? }
 pure_tested.sql: many () -> { fact: unknown }
-pure_with.sql: at_most_one () -> { fact: int64 }
+pure_with.sql: at_most_one () -> { fact: int64(1 | 2) }
 random_beside.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
 text_key.sql: at_most_one (value: unknown) -> { id: TEXT(string(UTF-8, ill-formed) | bytes) }
 typed_key.sql: at_most_one (value: string(UTF-8, ill-formed)) -> { id: BLOB(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }

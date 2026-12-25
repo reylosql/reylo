@@ -27,11 +27,11 @@ seats.sql: many () -> { card: text(¬NUL), invoice: text(¬NUL) }
 select_expression.sql: many () -> { shout: text(¬NUL), n: int4 }
 select_json.sql: many () -> { doc: json { name: string, secret: string } }
 select_or.sql: many (id: int4) -> { name: text(¬NUL)? }
-select_param.sql: many (kind: text(¬NUL)) -> { name: text(¬NUL)?, secret: text(¬NUL)?, user_id: int4? }
+select_param.sql: many (kind: text(¬NUL, 'service' | 'user' | 'refresh')) -> { name: text(¬NUL)?, secret: text(¬NUL)?, user_id: int4? }
 select_qualified.sql: many () -> { name: text(¬NUL), secret: text(¬NUL) }
 select_refresh.sql: many () -> { user_id: int4, label: varchar(≤20, ¬NUL), name: text(¬NUL)? }
 select_service.sql: many (org_id: int4) -> { id: int4, name: text(¬NUL), secret: text(¬NUL) } key (id)
-select_star.sql: many () -> { id: int4, org_id: int4?, kind: text(¬NUL, 'service' | 'user' | 'refresh'), name: text(¬NUL), secret: text(¬NUL), user_id: int4?, label: varchar(≤20, ¬NUL)? } key (id)
+select_star.sql: many () -> { id: int4, org_id: int4?, kind: text(¬NUL, 'service'), name: text(¬NUL), secret: text(¬NUL), user_id: int4?, label: varchar(≤20, ¬NUL)? } key (id)
 select_user.sql: many () -> { name: text(¬NUL)?, user_id: int4, label: varchar(≤20, ¬NUL)? }
 self_join.sql: many () -> { name: text(¬NUL)? }
 update_changes_kind.sql: many () -> { name: text(¬NUL), user_id: int4 }

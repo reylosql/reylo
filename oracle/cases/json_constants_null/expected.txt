@@ -1,5 +1,5 @@
 aggregates.sql: one () -> { texts: jsonb null[]?, held: jsonb { *: null }?, kept: json null[]?, docs: jsonb ({ id: int32, none: null })[]? }
-casts.sql: one () -> { kept: jsonb { int: null, text: null, numeric: null, bool: null, varchar: null, collated: null }, others: jsonb { cut: string?, date: (string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}( BC)?$/) | 'infinity' | '-infinity')?, jsonb: any, null: any, code: string?, chosen: int32? } }
+casts.sql: one () -> { kept: jsonb { int: null, text: null, numeric: null, bool: null, varchar: null, collated: null }, others: jsonb { cut: string?, date: (string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}( BC)?$/) | 'infinity' | '-infinity')?, jsonb: any, null: any, code: string?, chosen: 1? } }
 discriminated.sql: many () -> { method: jsonb { kind: 'card', last4: string?, iban: null } | { kind: 'bank', last4: null, iban: string? } }
 edited.sql: many () -> { doc: jsonb { a: 1, code: null }, less: jsonb { b: null }, filled: jsonb { a: int32? } }
 fallback.sql: many () -> { next: jsonb { n: int32 } | { n: null } }
@@ -9,7 +9,7 @@ left_out_branches.sql: many () -> { method: jsonb { kind: 'card', last4?: string
 left_out_items.sql: many () -> { one: json [1], none: json never[], some: json int32[], id: json [int32] }
 left_out_repeated.sql: many () -> { last: jsonb, nested: jsonb { in: any }, absent: jsonb }
 not_null.sql: many () -> { method: jsonb { kind: 'card', code: string } | { kind: 'bank', code: null }, doc: jsonb { id: int32, code: string } | { id: int32, code: null } }
-of_column.sql: many () -> { doc: jsonb { n: int32? }, whole: jsonb { n: int32? }, n: int4?, bare: text(¬NUL)? }
+of_column.sql: many () -> { doc: jsonb { n: null }, whole: jsonb { n: null }, n: int4?, bare: text(¬NUL)? }
 param.sql: many (1: int4, 2: text(¬NUL), 3: text(¬NUL)) -> { doc: jsonb { a: int32?, b: any, c: string?, none: null } }
 rollup.sql: many () -> { doc: jsonb { kind: string?, none: null, n: int64? }? }
 same_keys.sql: many () -> { doc: jsonb { id: int32, last4: string? }, first: jsonb { n: int32? }, nested: jsonb { kind: string, of: [int32?] } }

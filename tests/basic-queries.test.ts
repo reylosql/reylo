@@ -256,7 +256,7 @@ const BASICS: Basic[] = [
     value: [{ id: 10 }],
     on: {
       postgres: "select id from orders where status = :status",
-      mysql: { sql: "select id from orders where status = :status", takes: "{ status: string }", because: "MySQL types a parameter beside an enum as a string" },
+      mysql: "select id from orders where status = :status",
       sqlite: "select id from orders where status = :status",
       sqlserver: { sql: "select id from orders where status = :status", takes: "{ status: string }", because: "SQL Server's check lets 'open ' in" },
       clickhouse: { sql: "select id from orders where status = {status: String}", takes: "{ status: string }", because: "ClickHouse's parameters declare their type" },

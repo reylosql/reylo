@@ -826,6 +826,12 @@ A `vector` or `halfvec` comes back as a `number[]`, and a parameter of either ta
 
 An enum is typed as the union of its labels. So is a `text` column whose `CHECK` limits it to a list, as `kind in ('click', 'key')`. A `text[]` column held within a list by `tags <@ array['a', 'b']` is an array of that union. A domain is typed as its base type.
 
+An integer column limited by `check (rating in (1, 2, 3))` is a union of those numbers in a result. A parameter written to it is still a `number`.
+
+A `where` like `kind = 'click'` narrows a checked column to the values it keeps. An enum column keeps all its labels, and so does a value inside JSON your query builds.
+
+A parameter compared with a checked column takes its values too, as in `kind = :kind`, `kind in (:a, :b)`, or `kind = any(:kinds)`. If you also use the parameter for something else in the query, or cast it as `:kind::text`, it takes any string.
+
 - `'{admin,member}'::user_role[]` → `[ "admin", "member" ]`
 
 A domain over `jsonb` with a JSON Schema `CHECK` is typed by its schema. A `CHECK` added `NOT VALID` is ignored, since older rows may break it.
@@ -977,7 +983,7 @@ Each column can be null unless Reylo can tell it [never is](https://reylo.dev/do
 Reylo infers [how many rows](https://reylo.dev/docs?example=unique-keys#inference) a query returns. On Postgres:
 
 - **Unique indexes on an expression** count when the query compares the same expression, cast included.
-- **Partial unique indexes** count only when the `where` includes the index's condition.
+- **Partial unique indexes** count only when the `where` includes the index's condition. An index `where status in ('open', 'paid')` counts under `status = 'open'` too.
 - **A key compared with a converted value** finds one row, as in `where hash = decode(:hash, 'hex')` or `where ip = :ip::inet`.
 - **A key type your database converts** with a cast of its own, such as `create cast (text as int) with inout as implicit`, counts beside a parameter or a value cast to that type. Beside another expression, the query can return an array. In `where code = abs(:n::int)`, the keys `'01'` and `'1'` both equal `1`.
 - **A fallback for a missing row** can match a second key. After `left join members m on m.team = t.id and m.id = 10`, the condition `t.id = coalesce(m.team, 1)` can find two teams, so the query returns an array. With a plain `t.id = m.team` it returns a row or `null`.
@@ -1019,7 +1025,7 @@ A parameter accepts the same values `.run()` returns for its type. You can pass 
 | `bytea` | `Uint8Array` |
 | An array | an array of its element's parameter type, without `null` |
 | An enum | the union of its labels |
-| `text`, `varchar` a `CHECK` limits to a list | the union of the list, written into the column with no cast |
+| `text`, `varchar` a `CHECK` limits to a list | the union of the list, written into the column or compared with it with no cast |
 | pgvector's `vector`, `halfvec` | `number[]` |
 | `hstore` | an object whose values are strings or `null` |
 | A row value, a geometric type, a range | the object `.run()` returns for it |

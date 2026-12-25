@@ -5,7 +5,7 @@ control.sql: many () -> { x: int }
 derived.sql: many () -> { x: bigint? }
 exists.sql: at_most_one () -> { x: int }
 hidden.sql: many () -> { x: bigint? }
-independent.sql: at_most_one () -> { x: int }
+independent.sql: at_most_one () -> { x: int(1) }
 json.sql: one () -> { j: json int32?[]? }
 keys.sql: many () -> { x: bigint }
 lateral.sql: many () -> { x: bigint? }

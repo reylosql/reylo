@@ -1,7 +1,7 @@
 before_right.sql: many () -> { x: string(UTF-8, ill-formed)? }
 coalesced.sql: many () -> { x: string(UTF-8, ill-formed) }
 compared.sql: many () -> { l: string(UTF-8, ill-formed) }
-constants_only.sql: one () -> { v: int64?, c: int64 }
+constants_only.sql: one () -> { v: int64(1)?, c: int64 }
 either_arm.sql: many () -> { n: unknown }
 grouped.sql: many () -> { n: unknown, c: int64 }
 inside.sql: many () -> { u: string(UTF-8, ill-formed) }

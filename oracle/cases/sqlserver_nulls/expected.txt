@@ -1,5 +1,5 @@
 arithmetic.sql: many () -> { doubled: decimal(14,2), third: decimal(16,6), negated: decimal(12,2), odd: decimal(15,4)? }
-case.sql: many () -> { tier: varchar(≤7 bytes, windows-1252), vip_name: nvarchar(≤100 units, UTF-16, ill-formed)?, flag: int }
+case.sql: many () -> { tier: varchar(≤7 bytes, windows-1252, 'vip' | 'regular'), vip_name: nvarchar(≤100 units, UTF-16, ill-formed)?, flag: int(1 | 0) }
 coalesce.sql: many () -> { shown: nvarchar(≤200 units, UTF-16, ill-formed), credit: money(19,4, -922337203685477.5808..922337203685477.5807), still_null: nvarchar(≤100 units, UTF-16, ill-formed)?, blank: nvarchar(≤200 units, UTF-16, ill-formed)? }
 count_subquery.sql: many () -> { id: int, orders: int, lines: bigint, topped: int }
 cross_apply.sql: many () -> { id: int, total: decimal(12,2) }

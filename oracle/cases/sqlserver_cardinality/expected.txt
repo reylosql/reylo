@@ -8,7 +8,7 @@ cube_composite.sql: many (order_id: bigint, n: int) -> { order_id: bigint?, n: i
 cube_key.sql: many (id: int) -> { id: int?, n: int }
 delete_output.sql: many (order_id: bigint) -> { order_id: bigint, n: int }
 derived.sql: many () -> { n: int? }
-exists.sql: one (customer_id: int) -> { has_orders: int }
+exists.sql: one (customer_id: int) -> { has_orders: int(1 | 0) }
 group_by_all_key.sql: many (id: int) -> { id: int, n: int? }
 group_by_key.sql: at_most_one (id: int) -> { id: int, n: int }
 grouping_sets_key.sql: many (id: int) -> { id: int?, n: int? }
@@ -27,5 +27,5 @@ top_n.sql: many () -> { id: int }
 union_distinct.sql: many () -> { id: int }
 update_key.sql: at_most_one (name: nvarchar(≤100 units, UTF-16, ill-formed)?, id: int) -> { old_name: nvarchar(≤100 units, UTF-16, ill-formed)?, new_name: nvarchar(≤100 units, UTF-16, ill-formed)? }
 update_many.sql: none (customer_id: int) -> {  }
-values_union.sql: many () -> { a: int }
+values_union.sql: many () -> { a: int(1 | 2) }
 with_rollup_key.sql: many (id: int) -> { id: int?, n: int? }
