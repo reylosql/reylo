@@ -1,0 +1,1 @@
+select abs(part) as a, round(part, 1) as b, coalesce(whole, 0) as c, max(whole, 1) as d, max(part, 1) as e, ifnull(note, whole) as f, iif(id > 1, whole, part) as g, cast(whole as text) as h, upper(note) as i, quote(part) as j from amounts

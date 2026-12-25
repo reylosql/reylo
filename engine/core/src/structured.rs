@@ -2665,7 +2665,7 @@ fn mysql_type(written: &str) -> String {
 }
 
 /// SQLite's affinity of a declared type, by its rules (https://sqlite.org/datatype3.html, 3.1).
-fn affinity(declared: &str) -> &'static str {
+pub(crate) fn affinity(declared: &str) -> &'static str {
     let t = declared.to_ascii_uppercase();
     if t.contains("INT") {
         "INTEGER"

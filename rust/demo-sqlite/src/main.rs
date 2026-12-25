@@ -4,6 +4,7 @@
 
 use jiff::civil::{date, time, Date, DateTime, Time};
 use jiff::Timestamp;
+use sqlx::types::Uuid;
 
 #[reylo::sql("select u.name, p.title from users u left join posts p on p.author_id = u.id order by u.name, p.id")]
 mod names_and_titles {}
@@ -55,6 +56,13 @@ mod last_end {}
 
 #[reylo::sql("select cast(ends as integer) as ends from events where id = :id")]
 mod unix_end {}
+
+/// A column a CHECK keeps to the bytes sqlx stores for a `Uuid` takes one, and one kept to text a `&str`.
+#[reylo::sql("insert into sessions (id, legacy_id, seen_at) values (:id, cast(:legacy as text), :seen)")]
+mod add_session {}
+
+#[reylo::sql("select id, legacy_id, seen_at from sessions where id = :id and seen_at <= :now")]
+mod get_session {}
 
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
@@ -134,5 +142,17 @@ async fn main() -> Result<(), sqlx::Error> {
     assert!(error.contains("cast(x as integer)"), "{error}");
     assert_eq!(unix_end::Query { id: 2 }.run(&pool).await?.expect("the event").ends, Some(1_797_843_600));
     println!("11. dates       {events:?}, {error}");
+
+    let mut tx = pool.begin().await?;
+    let (id, legacy) = (Uuid::from_u128(0x019a6b2c3d4e7f809a1b2c3d4e5f6071), Uuid::from_u128(7));
+    add_session::Query { id, legacy: &legacy.to_string(), seen: "2026-12-20T17:37:47Z" }.run(&mut *tx).await?;
+    let session = get_session::Query { id, now: "2026-12-21T00:00:00Z" }.run(&mut *tx).await?.expect("the session");
+    let read: (Uuid, Uuid, Timestamp) = (session.id, session.legacy_id, session.seen_at);
+    assert_eq!(read, (id, legacy, "2026-12-20T17:37:47Z".parse().unwrap()));
+    // The table refuses the other form, which no `:id` would find.
+    let error = sqlx::query("insert into sessions values (?1, ?1, 'now')").bind(id.to_string()).execute(&mut *tx).await.unwrap_err().to_string();
+    assert!(error.contains("CHECK constraint failed"), "{error}");
+    tx.rollback().await?;
+    println!("12. uuids       {session:?}, {error}");
     Ok(())
 }

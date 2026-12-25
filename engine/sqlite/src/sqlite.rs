@@ -32,7 +32,9 @@ enum Ty {
     /// A `numeric` scalar that is a column's value as it is, under the type its table declares, as
     /// written (`DATE`, `uuid`, `BOOLEAN`): what a parameter beside it is, and what a value passed
     /// on (`max(created_at)`) still is. Two of different names are both `numeric` ([`one_name`]).
-    Declared { name: String },
+    /// `holds` is the one storage class a CHECK keeps the column to ([`class_kept`]), which its
+    /// values are then of.
+    Declared { name: String, holds: Option<&'static str> },
     Object { fields: Vec<TyField> },
     List { of: Box<Ty>, nullable_items: bool },
     /// A JSON array of exactly these values, in this order, each with whether it may be null.
@@ -905,13 +907,13 @@ fn descriptor(ty: &Ty, declared: Option<&str>, computed: bool, exact: bool) -> T
     let declared = declared.map(str::trim).filter(|d| !d.is_empty()).filter(|d| match ty {
         Ty::Scalar { name } if name == "bool" => is_boolean_declared(d),
         Ty::Scalar { .. } => !is_boolean_declared(d) && (column_type(d, affinity(d), false) == *ty || lax(column_type(d, affinity(d), false)) == *ty),
-        Ty::Declared { name } => name == d && !is_boolean_declared(d),
+        Ty::Declared { name, .. } => name == d && !is_boolean_declared(d),
         _ => false,
     });
     match ty {
         // A truth value is one by the analysis alone ([`Analyzer::truth`]), as `bool`: any other
         // value of a BOOLEAN column's (`max(done)`) stays a number.
-        Ty::Declared { name } => stored("numeric").named(declared.unwrap_or(if is_boolean_declared(name) { "NUMERIC" } else { name })),
+        Ty::Declared { name, holds } => held_type(*holds).named(declared.unwrap_or(if is_boolean_declared(name) { "NUMERIC" } else { name })),
         Ty::Scalar { name } if name == "bool" && computed => Type::boolean(),
         Ty::Scalar { name } if name == "bool" => stored("numeric").named(declared.unwrap_or("BOOLEAN")),
         Ty::Scalar { name } => match (declared, name.as_str()) {
@@ -1044,43 +1046,104 @@ fn column_type(declared: &str, aff: &str, strict: bool) -> Ty {
     } else if aff == "integer" && is_int8_declared(declared) {
         Ty::Scalar { name: "int8".into() }
     } else if aff == "numeric" {
-        Ty::Declared { name: declared.to_string() }
+        Ty::Declared { name: declared.to_string(), holds: None }
     } else {
         affinity_type(aff)
     }
 }
 
-/// A type without the name its column declares: `numeric` for a [`Ty::Declared`], any other as it is.
+/// A type without the name its column declares: `numeric` for a [`Ty::Declared`], or what the storage
+/// class it holds is to the rest of the statement ([`held_name`]), and any other as it is.
 fn undeclared(t: &Ty) -> Ty {
-    if matches!(t, Ty::Declared { .. }) { affinity_type("numeric") } else { t.clone() }
+    if let Ty::Declared { holds, .. } = t { affinity_type(held_name(*holds)) } else { t.clone() }
+}
+
+/// The scalar a [`Ty::Declared`]'s value is to what is computed from it. An INTEGER's is a number, as
+/// one of a column no CHECK keeps to it: a parameter beside an `integer` is bound as an INTEGER, and
+/// `sum(price) / :n` would divide as whole numbers do.
+fn held_name(holds: Option<&'static str>) -> &'static str {
+    match holds {
+        Some("integer") => "number",
+        Some(class) => class,
+        None => "numeric",
+    }
+}
+
+/// A type as its column's declaration alone gives it, without the storage class a CHECK keeps it to.
+fn unchecked(t: &Ty) -> Ty {
+    if let Ty::Declared { name, .. } = t { Ty::Declared { name: name.clone(), holds: None } } else { t.clone() }
+}
+
+/// The format's type of a [`Ty::Declared`]'s values: those of the storage class it holds alone, or all
+/// a NUMERIC column stores.
+fn held_type(holds: Option<&str>) -> Type {
+    match holds {
+        Some("integer") => int64(),
+        Some("real") => real(),
+        Some("text") => text(),
+        Some("blob") => Type::bytes(),
+        _ => stored("numeric"),
+    }
+}
+
+/// The one storage class a CHECK keeps a column's values to, NULL aside: `typeof(id) = 'blob'`, alone,
+/// in an AND, or beside the column's own `id is null` under an OR.
+fn class_kept(check: &Node, column: &str) -> Option<&'static str> {
+    let reads = |n: &Node| n.op == "column" && n.column.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(column));
+    if let Some((of, class)) = class_tested(check) {
+        return Some(class).filter(|_| reads(of));
+    }
+    let (left, right) = (check.left.as_deref()?, check.right.as_deref()?);
+    let null = |n: &Node| n.op == "isnull" && n.left.as_deref().is_some_and(reads);
+    match check.op.as_str() {
+        "and" => class_kept(left, column).or_else(|| class_kept(right, column)),
+        "or" if null(left) => class_kept(right, column),
+        "or" if null(right) => class_kept(left, column),
+        _ => None,
+    }
+}
+
+/// What a test `typeof(id) = 'blob'` reads and the storage class it is TRUE of, which a NULL is not.
+fn class_tested(n: &Node) -> Option<(&Node, &'static str)> {
+    let class = |of: &Node, value: &Node| {
+        let typed = of.op == "function" && of.name.as_deref() == Some("typeof") && value.op == "string";
+        ["integer", "real", "text", "blob"].into_iter().find(|c| typed && value.value.as_deref() == Some(c))
+    };
+    let (left, right) = (n.left.as_deref()?, n.right.as_deref()?);
+    let (of, class) = class(left, right).map(|c| (left, c)).or_else(|| class(right, left).map(|c| (right, c))).filter(|_| matches!(n.op.as_str(), "=" | "is"))?;
+    Some((of.args.first()?, class))
 }
 
 /// The one type two are where they differ in no more than their columns' declared names: that type,
 /// under the name where both declare one, in whichever case each table writes it, and under none
-/// where they don't, since either's name would be wrong for the other's value.
+/// where they don't, since either's name would be wrong for the other's value. Two a CHECK keeps to
+/// one storage class are of it still, under the affinity's name.
 fn one_name(a: &Ty, b: &Ty) -> Option<Ty> {
     match (a, b) {
-        (Ty::Declared { name: x }, Ty::Declared { name: y }) if x.eq_ignore_ascii_case(y) => Some(a.clone()),
+        (Ty::Declared { name: x, holds }, Ty::Declared { name: y, holds: other }) if x.eq_ignore_ascii_case(y) => Some(Ty::Declared { name: x.clone(), holds: holds.filter(|h| Some(*h) == *other) }),
+        (Ty::Declared { holds: Some(x), .. }, Ty::Declared { holds: Some(y), .. }) if x == y => Some(Ty::Declared { name: "NUMERIC".into(), holds: Some(*x) }),
         _ if a == b => Some(a.clone()),
         _ => Some(undeclared(a)).filter(|t| *t == undeclared(b)),
     }
 }
 
-/// The type of a value compared with one of each: the first's, under its column's declared name only
-/// where the other, if its type is known, is of that name too ([`one_name`]).
-fn beside(first: &Ty, other: &Ty) -> Ty {
-    if matches!(other, Ty::Unknown) { first.clone() } else { one_name(first, other).unwrap_or_else(|| undeclared(first)) }
+/// The one type several are ([`one_name`]). A storage class a CHECK keeps a column to is part of it
+/// only where every one is of that class: beside any other, each is what its table declares.
+fn one_type(types: &[Ty]) -> Option<Ty> {
+    let of = |types: &[Ty]| types.split_first().and_then(|(first, rest)| rest.iter().try_fold(first.clone(), |ty, t| one_name(&ty, t)));
+    of(types).or_else(|| of(&types.iter().map(unchecked).collect::<Vec<_>>()))
 }
 
 /// The type of a value compared with several at once, as `:x IN (a, b)` and `:x BETWEEN a AND b`
-/// compare one ([`beside`]). The others are read only while a name stands.
+/// compare one: the first's, under its column's declared name only where the others whose types are
+/// known are of that name too ([`one_type`]). They are read only where the first has a name.
 fn first_of(mut facts: impl Iterator<Item = Fact>) -> Option<Fact> {
-    let mut first = facts.next()?;
-    while matches!(first.ty, Ty::Declared { .. }) {
-        let Some(other) = facts.next() else { break };
-        first.ty = beside(&first.ty, &other.ty);
+    let first = facts.next()?;
+    if !matches!(first.ty, Ty::Declared { .. }) {
+        return Some(first);
     }
-    Some(first)
+    let types: Vec<Ty> = std::iter::once(first.ty.clone()).chain(facts.map(|f| f.ty).filter(|t| !matches!(t, Ty::Unknown))).collect();
+    Some(Fact { ty: one_type(&types).unwrap_or_else(|| undeclared(&unchecked(&first.ty))), ..first })
 }
 
 /// Whether a declared type names a 64-bit integer: `BIGINT`, `INT8` or `UNSIGNED BIG INT`, the
@@ -1104,7 +1167,7 @@ fn affinity_type(aff: &str) -> Ty {
 fn scalar_name(t: &Ty) -> Option<&str> {
     match t {
         Ty::Scalar { name } => Some(name.as_str()),
-        Ty::Declared { .. } => Some("numeric"),
+        Ty::Declared { holds, .. } => Some(held_name(*holds)),
         _ => None,
     }
 }
@@ -1151,7 +1214,7 @@ fn lax(t: Ty) -> Ty {
 /// as the text it is compared with, one where an INTEGER or a REAL serves (`coalesce(:n, 1.5)`) as
 /// a REAL's number, and one beside a [`LAX`] or [`WIDE`] value as an INTEGER's.
 fn bound_as(ty: &Ty) -> Ty {
-    if scalar_name(ty) == Some("number") { Ty::Scalar { name: "real".into() } } else { unlax(textual(ty)) }
+    if matches!(ty, Ty::Declared { .. }) { ty.clone() } else if scalar_name(ty) == Some("number") { Ty::Scalar { name: "real".into() } } else { unlax(textual(ty)) }
 }
 
 /// The type the arguments of a call other than `i` share ([`shared`]), which a parameter written at
@@ -1191,8 +1254,19 @@ fn is_integral(t: &Ty) -> bool {
 /// `number` for another mix of numbers, each value keeping its own storage class
 /// (`coalesce(n, 1.5)` is the INTEGER `n` where it is not NULL), one of several documents where
 /// each builds one ([`choice`]): the text SQLite hands back is one of them whatever it did to their
-/// subtype, unknown otherwise.
+/// subtype, unknown otherwise. Arms a CHECK keeps to storage classes that share none share what
+/// their tables declare ([`unchecked`]).
 fn shared(facts: &[&Fact]) -> Ty {
+    let ty = shared_as_read(facts);
+    if !matches!(ty, Ty::Unknown) || !facts.iter().any(|f| matches!(f.ty, Ty::Declared { holds: Some(_), .. })) {
+        return ty;
+    }
+    let declared: Vec<Fact> = facts.iter().map(|f| Fact { ty: unchecked(&f.ty), non_null: f.non_null }).collect();
+    shared_as_read(&declared.iter().collect::<Vec<_>>())
+}
+
+/// [`shared`], over the types as they are.
+fn shared_as_read(facts: &[&Fact]) -> Ty {
     let known: Vec<&Ty> = facts.iter().map(|f| &f.ty).filter(|t| !matches!(t, Ty::Unknown)).collect();
     let Some(first) = known.first() else { return Ty::Unknown };
     // Built JSON is text to SQLite: beside a value of no known type (a parameter:
@@ -1732,6 +1806,10 @@ fn condition(n: &Node, own: &dyn Fn(&Node) -> Option<String>) -> Condition {
         Some(Condition::one_of(column(of)?, literals.collect::<Option<_>>()?))
     };
     let read = |n: &Node| condition(n, own);
+    // TRUE only of a value, and FALSE of a NULL.
+    if let Some(of) = class_tested(n).and_then(|(of, _)| column(of)) {
+        return Condition::All(vec![Condition::holds(of), Condition::Other]);
+    }
     let known = match (n.op.as_str(), n.left.as_deref(), n.right.as_deref()) {
         ("and", Some(l), Some(r)) => Some(Condition::All(vec![read(l), read(r)])),
         ("or", Some(l), Some(r)) => Some(Condition::any(vec![read(l), read(r)])),
@@ -2382,7 +2460,10 @@ impl Analyzer<'_> {
         // A column SQLite 3.54 reads from t and an app's earlier SQLite from the columns of
         // `merged_from`: t's type where each of those is of it, else of either type, unknown.
         let own = self.own_column(n, scope);
-        let ty = n.merged_from.iter().try_fold(own.ty.clone(), |ty, m| one_name(&ty, &self.own_column(m, scope).ty));
+        if n.merged_from.is_empty() {
+            return own;
+        }
+        let ty = one_type(&std::iter::once(own.ty.clone()).chain(n.merged_from.iter().map(|m| self.own_column(m, scope).ty)).collect::<Vec<_>>());
         ty.map_or_else(Fact::unknown, |ty| Fact { ty, ..own })
     }
 
@@ -2393,11 +2474,7 @@ impl Analyzer<'_> {
         // view's INSTEAD OF trigger is no table.
         if n.register && !n.view && !n.generated && n.column.as_ref().is_some_and(|c| self.written.borrow().contains(&c.to_ascii_lowercase())) {
             let aff = n.affinity.as_deref().unwrap_or(&n.aff);
-            let ty = match &n.declared {
-                Some(declared) if !n.rowid => column_type(declared, aff, n.strict),
-                _ => affinity_type(aff),
-            };
-            return Fact { ty, non_null: true };
+            return Fact { ty: self.declared_type(n, aff), non_null: true };
         }
         // A strict WHERE test on the column, or on any column of its outer-joined item, keeps
         // its NULL (or the item's null extension) out of every returned row.
@@ -2432,11 +2509,26 @@ impl Analyzer<'_> {
             return Fact::unknown();
         }
         let aff = n.affinity.as_deref().unwrap_or(&n.aff);
-        let ty = match &n.declared {
-            Some(declared) if !n.rowid => column_type(declared, aff, n.strict),
+        Fact { ty: self.declared_type(n, aff), non_null: !lone && (narrowed || ((n.not_null || n.rowid) && (!n.outer || reduced))) }
+    }
+
+    /// The type of a table's column read as it is, by what its table declares ([`column_type`]) and,
+    /// for a name SQLite gives no meaning, by the storage class a CHECK keeps it to.
+    fn declared_type(&self, n: &Node, aff: &str) -> Ty {
+        match (&n.declared, &n.table, &n.column) {
+            (Some(declared), Some(table), Some(column)) if !n.rowid && !n.generated => self.with_class(column_type(declared, aff, n.strict), table, column),
+            (Some(declared), ..) if !n.rowid => column_type(declared, aff, n.strict),
             _ => affinity_type(aff),
-        };
-        Fact { ty, non_null: !lone && (narrowed || ((n.not_null || n.rowid) && (!n.outer || reduced))) }
+        }
+    }
+
+    /// A column's type with the storage class its table's CHECKs keep it to. A BOOLEAN's stays a truth
+    /// value, whatever it is stored as.
+    fn with_class(&self, ty: Ty, table: &str, column: &str) -> Ty {
+        match ty {
+            Ty::Declared { name, .. } if !is_boolean_declared(&name) => Ty::Declared { holds: self.tree.tables.get(table).and_then(|t| t.checks.iter().find_map(|c| class_kept(c, column))), name },
+            ty => ty,
+        }
     }
 
     /// Column `i` of a subquery, a view or a WITH query that does not read itself, worked out once
@@ -2766,7 +2858,7 @@ impl Analyzer<'_> {
             "substr" | "substring" => {
                 let blob = matches!(scalar_name(&first.ty), Some("blob"));
                 let any = matches!(first.ty, Ty::Unknown) && n.args.first().is_some_and(|a| !self.typing(a));
-                let ty = if blob { first.ty.clone() } else if any { Ty::Unknown } else { Ty::Scalar { name: "text".into() } };
+                let ty = if blob { undeclared(&first.ty) } else if any { Ty::Unknown } else { Ty::Scalar { name: "text".into() } };
                 Fact { ty, non_null: all_non_null && !blob && !any }
             }
             // NULL where it writes nothing, as for an empty format or one that stops at a
@@ -2875,7 +2967,7 @@ impl Analyzer<'_> {
             "regexp_substr" | "regexp_capture" => done("text", Nulls::Always),
             // Where nothing matches, or the replacement is NULL, it hands back its value as it was:
             // `regexp_replace(123, 'z', 'x')` is the integer 123.
-            "regexp_replace" => Fact { ty: if scalar_name(&first.ty) == Some("text") { first.ty.clone() } else { Ty::Unknown }, non_null: first.non_null },
+            "regexp_replace" => Fact { ty: if scalar_name(&first.ty) == Some("text") { undeclared(&first.ty) } else { Ty::Unknown }, non_null: first.non_null },
             // Turso's own engine (`csrc/reylo_sqlite.c`, `aTurso`), as `@tursodatabase/database`
             // 0.8.4 answers. Full-text search: a match is 1 or 0 and a score a real, whatever the
             // arguments, a NULL among them included. A highlight, `fts_highlight(cols…, open, close,
@@ -3552,14 +3644,16 @@ impl Analyzer<'_> {
         // The tree was prepared over the `?n` rewrite (see `analyze`): SQLite's `?k` is the lexer's
         // k-th parameter, whatever the author wrote.
         // One written more than once is of its first use's type, named only where its uses agree
-        // ([`one_name`]); uses of two types are compared, and refused, in `uses.rs`.
-        let mut typed: HashMap<&str, Fact> = HashMap::new();
+        // ([`one_type`]); uses of two types are compared, and refused, in `uses.rs`.
+        let mut typed: HashMap<&str, Vec<&Fact>> = HashMap::new();
         for (name, fact, _) in found.iter().filter(|(_, f, _)| !matches!(f.ty, Ty::Unknown)) {
-            let first = typed.entry(name.as_str()).or_insert_with(|| fact.clone());
-            if let Some(ty) = one_name(&first.ty, &fact.ty) {
-                first.ty = ty;
-            }
+            typed.entry(name.as_str()).or_default().push(fact);
         }
+        let of_uses = |uses: &[&Fact]| {
+            let types: Vec<Ty> = uses.iter().map(|f| f.ty.clone()).collect();
+            let ty = one_type(&types).unwrap_or_else(|| types[1..].iter().fold(types[0].clone(), |ty, t| one_name(&ty, t).unwrap_or(ty)));
+            Fact { ty, ..uses[0].clone() }
+        };
         let mut bound = HashMap::new();
         // A parameter written once takes an identity where every place the walk finds it has that
         // one: SQLite copies a result column it names by its alias into the WHERE or the ORDER BY
@@ -3583,7 +3677,7 @@ impl Analyzer<'_> {
             .enumerate()
             .map(|(k, name)| {
                 let numbered = format!("?{}", k + 1);
-                let fact = typed.get(numbered.as_str()).cloned().unwrap_or_else(Fact::unknown);
+                let fact = typed.get(numbered.as_str()).map_or_else(Fact::unknown, |uses| of_uses(uses));
                 // As it is bound ([`bound_as`]), which is what its value is wherever the statement hands it back.
                 let ty = bound_as(&fact.ty);
                 bound.insert(numbered.clone(), ty.clone());
@@ -3591,7 +3685,7 @@ impl Analyzer<'_> {
                 let nullable = fills.get(&numbered).copied().unwrap_or(false) || self.nullable_params.contains(&numbered);
                 let ty = match &fact.ty {
                     // Named by its column's declared type, a BOOLEAN's too: it takes what the column returns.
-                    Ty::Declared { name } => stored("numeric").named(name),
+                    Ty::Declared { name, holds } => held_type(*holds).named(name),
                     ty if scalar_name(ty) == Some("int8") => int64().named("BIGINT"),
                     ty => descriptor(ty, None, false, false),
                 };
@@ -3651,11 +3745,14 @@ impl Analyzer<'_> {
         e.op == "variable" && e.name.as_ref().is_none_or(|name| !self.bound.borrow().contains_key(name))
     }
 
-    /// Whether a CHECK of the table refuses NULL in the column (`check (col is not null)`). A view
+    /// Whether a CHECK of the table refuses NULL in the column (`check (col is not null)`, or a test of
+    /// its storage class with no `is null` beside it). A view
     /// is no table here (its INSTEAD OF trigger says what a write takes), so a parameter written
     /// to one has no target column and takes no NULL.
     fn checked_not_null(&self, table: &str, column: &str) -> bool {
-        self.column_info(table, column).is_some_and(|c| c.checked_not_null)
+        let own = |n: &Node| n.column.clone().filter(|c| c.eq_ignore_ascii_case(column));
+        let fails = |info: &TableInfo| !held(&info.checks.iter().map(|c| condition(c, &own)).collect::<Vec<_>>(), &[], false).is_empty();
+        self.column_info(table, column).is_some_and(|c| c.checked_not_null) || self.tree.tables.get(table).is_some_and(fails)
     }
 
     /// A column of a table the statement reads or writes, by its name in any case.
@@ -3666,7 +3763,8 @@ impl Analyzer<'_> {
     fn table_column(&self, table: &str, column: &str) -> Option<Fact> {
         let info = self.tree.tables.get(table)?;
         let col = self.column_info(table, column)?;
-        Some(Fact { ty: column_type(&col.declared, &col.affinity, info.strict), non_null: col.not_null || info.rowid_alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(column)) })
+        let ty = column_type(&col.declared, &col.affinity, info.strict);
+        Some(Fact { ty: if col.generated { ty } else { self.with_class(ty, table, column) }, non_null: col.not_null || info.rowid_alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(column)) })
     }
 
     fn walk_select(&self, sel: &Sel, scope: &ScopeStack, targets: &[Option<Fact>], found: &mut Vec<Place>) {
@@ -3805,8 +3903,8 @@ impl Analyzer<'_> {
                         _ => sibling(&n.left),
                     };
                     // A number, not a value of the column beside it: `placed_on - :days`.
-                    Ctx::Typed(Some(match other {
-                        Some(f) if is_numeric(&f.ty) => Fact { ty: undeclared(&f.ty), ..f },
+                    Ctx::Typed(Some(match other.map(|f| Fact { ty: undeclared(&unchecked(&f.ty)), ..f }) {
+                        Some(f) if is_numeric(&f.ty) => f,
                         _ => Fact::new("real", true),
                     }))
                 }
@@ -3904,22 +4002,11 @@ impl Analyzer<'_> {
     }
 
     /// The type at each place of several row values (BETWEEN's bounds, a CASE's WHEN values):
-    /// the first that has one there ([`beside`]).
+    /// the first that has one there ([`first_of`]).
     fn rows(&self, values: &[&Node], scope: &ScopeStack) -> Vec<Option<Fact>> {
-        let mut out: Vec<Option<Fact>> = Vec::new();
-        for row in values.iter().filter_map(|v| self.row(v, scope)) {
-            for (i, f) in row.into_iter().enumerate() {
-                if i >= out.len() {
-                    out.push(None);
-                }
-                match (&mut out[i], f) {
-                    (Some(known), Some(f)) if !matches!(known.ty, Ty::Unknown) => known.ty = beside(&known.ty, &f.ty),
-                    (Some(known), None) if !matches!(known.ty, Ty::Unknown) => {}
-                    (place, f) => *place = f,
-                }
-            }
-        }
-        out
+        let rows: Vec<Vec<Option<Fact>>> = values.iter().filter_map(|v| self.row(v, scope)).collect();
+        let places = rows.iter().map(Vec::len).max().unwrap_or(0);
+        (0..places).map(|i| first_of(rows.iter().filter_map(|row| row.get(i)?.clone()).filter(|f| !matches!(f.ty, Ty::Unknown)))).collect()
     }
 
     /// The type a built-in function gives its argument `i`, for a parameter written there.
@@ -8431,6 +8518,69 @@ mod tests {
         assert_ne!(affinity_of(&r.analysis.columns[0].ty), Some("bool"));
         let r = analyze_ddl("select done from flags union all select id > 1 from flags", &ddl, &Extras::default());
         assert_eq!(affinity_of(&r.analysis.columns[0].ty), Some("bool"));
+    }
+
+    #[test]
+    fn a_typeof_check_keeps_a_column_to_one_storage_class() {
+        let ddl = vec![
+            "CREATE TABLE jobs (id uuid PRIMARY KEY NOT NULL CHECK (typeof(id) = 'blob' AND length(id) = 16), parent uuid CHECK (parent IS NULL OR 'blob' == typeof(parent)), run_at timestamptz NOT NULL CHECK (typeof(run_at) IS 'text'), price numeric, done boolean NOT NULL, loose uuid, one_of uuid, made datetime, cost numeric, token guid, qty decimal CHECK (typeof(qty) = 'integer'), CONSTRAINT whole CHECK (typeof(price) = 'integer'), CHECK (typeof(done) = 'integer'), CHECK (typeof(one_of) = 'blob' OR typeof(one_of) = 'text'), CHECK (typeof(token) = 'blob'))".to_string(),
+            "CREATE TABLE runs (job uuid NOT NULL)".to_string(),
+        ];
+        let analysis = |sql: &str| {
+            let a = analyze_ddl(sql, &ddl, &Extras::default()).analysis;
+            assert!(a.diagnostics.is_empty(), "{sql}: {:?}", a.diagnostics);
+            a
+        };
+        let name = |t: &Type| {
+            let of = match t.kind { Kind::Bytes(_) => "blob", Kind::String(_) => "text", Kind::Integer(_) => "integer", Kind::Union(_) => "any", _ => "other" };
+            format!("{} {of}", t.label.as_deref().unwrap_or("-"))
+        };
+        let params = |sql: &str| analysis(sql).params.iter().map(|p| name(&p.ty)).collect::<Vec<_>>();
+        let columns = |sql: &str| analysis(sql).columns.iter().map(|c| name(&c.ty)).collect::<Vec<_>>();
+        // The column, and a parameter beside it or written to it, is of that class, under its name. One
+        // no check covers, or one a check gives two classes, holds any, and a BOOLEAN is a truth value.
+        assert_eq!(columns("select id, parent, run_at, price, done, loose, one_of from jobs"), ["uuid blob", "uuid blob", "timestamptz text", "numeric integer", "boolean any", "uuid any", "uuid any"]);
+        assert_eq!(params("select 1 from jobs where id = :id and parent in (:parent) and run_at <= :now and done = :done and loose = :loose"), ["uuid blob", "uuid blob", "timestamptz text", "boolean any", "uuid any"]);
+        assert_eq!(params("insert into jobs (id, parent, run_at, price, done) values (:id, :parent, :at, :price, :done)"), ["uuid blob", "uuid blob", "timestamptz text", "numeric integer", "boolean any"]);
+        assert_eq!(params("update jobs set parent = :parent where id = :id returning id"), ["uuid blob", "uuid blob"]);
+        // So is one read through a subquery, a join and a function that hands one on.
+        assert_eq!(columns("with j as (select id, max(run_at) as at from jobs) select j.id, j.at, p.id as up from j left join jobs p on p.parent = j.id"), ["uuid blob", "timestamptz text", "uuid blob"]);
+        assert_eq!(columns("select id from jobs union all select parent from jobs"), ["uuid blob"]);
+        // A NULL is of no class, so the column and what is written to it take none, but beside its own
+        // `is null`.
+        let nullable = |sql: &str| { let a = analysis(sql); (a.columns.iter().map(|c| c.nullable).collect::<Vec<_>>(), a.params.iter().map(|p| p.nullable).collect::<Vec<_>>()) };
+        assert_eq!(nullable("select price, parent, loose from jobs"), (vec![false, true, true], vec![]));
+        assert_eq!(nullable("insert into jobs (id, parent, run_at, price, done, loose, one_of) values (:id, :parent, :at, :price, 1, :loose, :one)"), (vec![], vec![false, true, false, false, true, false]));
+        assert_eq!(nullable("select p.price from jobs j left join jobs p on p.parent = j.id"), (vec![true], vec![]));
+        // One compared with a column no check covers as well may be of any, in either order.
+        assert_eq!(params("select 1 from jobs j, runs r where j.id = :id and r.job = :id"), ["uuid any"]);
+        assert_eq!(params("select 1 from jobs j, runs r where r.job = :id and j.id = :id"), ["uuid any"]);
+        assert_eq!(columns("select id from jobs union all select job from runs"), ["uuid any"]);
+        // So may one compared with a column of another name, or one kept to another class, and a value
+        // that is either's: what the tables declare, as with no check.
+        assert_eq!(params("select 1 from jobs where run_at >= :x and made >= :x"), ["NUMERIC any"]);
+        assert_eq!(params("select 1 from jobs where made >= :x and run_at >= :x"), ["NUMERIC any"]);
+        assert_eq!(params("update jobs set run_at = :now, made = :now"), ["NUMERIC any"]);
+        assert_eq!(params("select 1 from jobs where id = :x or run_at = :x"), ["NUMERIC any"]);
+        assert_eq!(params("select 1 from jobs where :x in (id, loose) or :y in (loose, id) or :z in (run_at, parent, made)"), ["uuid any", "uuid any", "NUMERIC any"]);
+        assert_eq!(params("select 1 from jobs where coalesce(made, run_at) <= :now"), ["NUMERIC any"]);
+        assert_eq!(columns("select coalesce(made, run_at) as a, max(run_at, made) as b, coalesce(made, 0) as c, case when done then id else loose end as d from jobs"), ["NUMERIC any", "NUMERIC any", "NUMERIC any", "uuid any"]);
+        assert_eq!(columns("select run_at from jobs union all select run_at from jobs union all select made from jobs"), ["NUMERIC any"]);
+        assert_eq!(params("select 1 from jobs where (:a, :b) between (id, run_at) and (loose, made)"), ["uuid any", "NUMERIC any"]);
+        // Two names of one class are that class, under neither.
+        assert_eq!(params("select 1 from jobs where id = :x or token = :x"), ["NUMERIC blob"]);
+        assert_eq!(params("select 1 from jobs where price = :x or qty = :x or :y between qty and price"), ["NUMERIC integer", "NUMERIC integer"]);
+        // A slice of a UUID's bytes is none.
+        assert_eq!(columns("select substr(id, 1, 4) as head from jobs"), ["- blob"]);
+        // What is computed from a column kept to an INTEGER, and a parameter there, is what it is with no
+        // check: one bound as an INTEGER would divide as whole numbers do.
+        let same = |checked: &str, plain: &str| assert_eq!(analysis(checked).params[0].ty.kind, analysis(plain).params[0].ty.kind, "{checked}");
+        same("select price / :n as each from jobs", "select cost / :n as each from jobs");
+        same("select sum(price) / :n as each from jobs", "select sum(cost) / :n as each from jobs");
+        same("select 1 from jobs where price + 1 > :n", "select 1 from jobs where cost + 1 > :n");
+        assert_eq!(params("select 1 from jobs where price > :n"), ["numeric integer"]);
+        // Its bytes are no JSON, as a BLOB column's are not.
+        assert!(!analyze_ddl("select json_object('id', id) as doc from jobs", &ddl, &Extras::default()).analysis.diagnostics.is_empty());
     }
 
     #[test]

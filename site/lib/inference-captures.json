@@ -7017,6 +7017,98 @@
         }
       }
     },
+    "lite_types_typeof.sql": {
+      "a05133c8a57636e5": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "id",
+              "type": {
+                "kind": "bytes",
+                "label": "uuid"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "price",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "numeric"
+                }
+              },
+              {
+                "name": "paid_at",
+                "type": {
+                  "kind": "string",
+                  "encoding": "UTF-8",
+                  "ill_formed": true,
+                  "label": "timestamptz"
+                },
+                "nullable": true
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { id: uuid::Uuid }",
+          "returns": "Option<{ price: i64, paid_at: Option<jiff::Timestamp> }>"
+        }
+      }
+    },
+    "lite_uuid.sql": {
+      "7afb4e16d23a736d": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "id",
+              "type": {
+                "kind": "bytes",
+                "label": "uuid"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "bytes",
+                  "label": "uuid"
+                }
+              },
+              {
+                "name": "user_name",
+                "type": {
+                  "kind": "union",
+                  "members": [
+                    {
+                      "kind": "string",
+                      "encoding": "UTF-8",
+                      "ill_formed": true
+                    },
+                    {
+                      "kind": "bytes"
+                    }
+                  ],
+                  "label": "TEXT"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { id: uuid::Uuid }",
+          "returns": "Option<{ id: uuid::Uuid, user_name: String }>"
+        }
+      }
+    },
     "post_counts.sql": {
       "efaa7eb28b711555": {
         "descriptor": {
