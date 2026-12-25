@@ -439,9 +439,12 @@ pub(crate) struct Request {
     /// writes may change a key.
     written: Vec<String>,
     keys: bool,
-    /// The functions it calls and the types it names ([`NAMED_ERRORS_QUERY`]).
+    /// The functions it calls and the types it names, asked of together ([`NAMED_ERRORS_QUERY`]).
     functions: Vec<String>,
     types: Vec<String>,
+    /// The functions a field selection may call, each asked of alone: one the columns say is a
+    /// column is asked of no more, and leaves the rest as they were asked.
+    fields: Vec<String>,
     /// The operators the statement writes.
     operators: Vec<String>,
 }
@@ -451,9 +454,15 @@ impl Request {
     fn rows(&self, host: &Host) -> Lazy<Result<Vec<Vec<Value>>, DbError>> {
         let read = by_relation(host, READ_ERRORS_QUERY, &self.read);
         let written = host.query_each(WRITE_ERRORS_QUERY, self.written.iter().map(|t| vec![json!(t), json!(self.keys)]), Scope::Statement);
-        let named = host.query(NAMED_ERRORS_QUERY, vec![json!(self.functions), json!(self.types)], Scope::Statement);
+        let named = host.query_each(NAMED_ERRORS_QUERY, self.named().into_iter(), Scope::Statement);
         let (read, written, named) = (read?, written?, named?);
         Some(read.and_then(|read| Ok([read, written?, named?].concat())))
+    }
+
+    /// What [`NAMED_ERRORS_QUERY`] is asked of.
+    fn named(&self) -> Vec<Vec<Value>> {
+        let alone = self.fields.iter().map(|f| vec![json!([f]), json!([])]);
+        std::iter::once(vec![json!(self.functions), json!(self.types)]).chain(alone).collect()
     }
 }
 
@@ -533,8 +542,9 @@ pub(crate) fn request(parsed: &analyze::Analysis, called: &[String]) -> Option<R
         read: sorted(&parsed.named),
         written: sorted(&parsed.write_set),
         keys: !parsed.write_set.is_empty() && parsed.changes_keys,
-        functions: sorted(called),
+        functions: sorted(&parsed.functions),
         types: sorted(&parsed.types),
+        fields: sorted(&called.iter().filter(|f| !parsed.functions.contains(f)).cloned().collect::<Vec<_>>()),
         operators: sorted(&operators),
     })
 }
@@ -705,6 +715,15 @@ mod tests {
         }
         assert_eq!(first.read, ["items", "orders", "reviews", "users"]);
         assert_eq!(first.operators, vec!["<", "<=", "<>", "=", ">", ">=", "~~"]);
+    }
+
+    #[test]
+    fn a_field_that_is_a_column_leaves_nothing_to_ask_again() {
+        let parsed = analyze::analyze("select o.id, o.total, o.label, lower('x'), 1::mood from orders o").unwrap();
+        let asked = |fields: &[&str]| request(&parsed, &parsed.functions.iter().map(String::as_str).chain(fields.iter().copied()).map(String::from).collect::<Vec<_>>()).unwrap().named();
+        let first = asked(&["label", "total"]);
+        assert_eq!(first, [[json!(["lower"]), json!(["mood"])], [json!(["label"]), json!([])], [json!(["total"]), json!([])]]);
+        assert!(asked(&["total"]).iter().chain(&asked(&[])).all(|ask| first.contains(ask)));
     }
 
     #[test]

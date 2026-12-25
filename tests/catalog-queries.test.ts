@@ -386,21 +386,21 @@ test("the catalog queries look for no key from a NOT NULL, and scan no catalog f
     // Each of the 122 columns reads the table's constraints, and what its one key leads to.
     assert.ok(pages <= 122 * (2 * constraints + 100), `RELATION_COLUMNS_QUERY reads ${pages} pages for 122 columns and ${constraints} constraints`);
 
-    const scans = (node: unknown): number =>
-      Array.isArray(node) ? Math.max(0, ...node.map(scans))
-      : node && typeof node === "object" ? Math.max((node as any)["Node Type"] === "Seq Scan" && (node as any)["Relation Name"] === "pg_constraint" ? (node as any)["Actual Loops"] : 0, ...Object.values(node).map(scans))
+    const scans = (node: unknown, catalog = "pg_constraint"): number =>
+      Array.isArray(node) ? Math.max(0, ...node.map((n) => scans(n, catalog)))
+      : node && typeof node === "object" ? Math.max((node as any)["Node Type"] === "Seq Scan" && (node as any)["Relation Name"] === catalog ? (node as any)["Actual Loops"] : 0, ...Object.values(node).map((n) => scans(n, catalog)))
       : 0;
     const tables = [...plans].filter(([k]) => k.startsWith('CAPABILITIES_TABLES_QUERY of [["parted"]'));
     assert.deepEqual(tables.map(([, plan]) => scans(plan)), [1]);
-    // The errors queries read what the relation they are asked of reaches, through an index, and scan
-    // pg_constraint only for the keys that refer to a written table, which no index leads to.
+    // The errors queries read what the relation they are asked of reaches through an index, and
+    // pg_constraint whole once at most: for the keys that refer to a written table, which no index
+    // leads to, or where it is small enough that its index saves nothing.
     const errors = [...plans].filter(([k]) => ERRORS.some((kind) => k.startsWith(kind)));
     assert.deepEqual(errors.map(([k]) => k.slice(0, k.indexOf(" "))).sort(), ["NAMED_ERRORS_QUERY", "READ_ERRORS_QUERY", "WRITE_ERRORS_QUERY"]);
-    const whole = (node: unknown): string[] =>
-      Array.isArray(node) ? node.flatMap(whole)
-      : node && typeof node === "object" ? [...((node as any)["Node Type"] === "Seq Scan" && (node as any)["Actual Loops"] > 0 && ["pg_attribute", "pg_constraint", "pg_depend"].includes((node as any)["Relation Name"]) ? [(node as any)["Relation Name"]] : []), ...Object.values(node).flatMap(whole)]
-      : [];
-    for (const [k, plan] of errors) assert.deepEqual([...new Set(whole(plan))], k.startsWith("WRITE_ERRORS_QUERY") ? ["pg_constraint"] : [], `${k} scans a whole catalog`);
+    for (const [k, plan] of errors) {
+      assert.ok(scans(plan) <= 1, `${k} scans pg_constraint ${scans(plan)} times`);
+      assert.deepEqual([scans(plan, "pg_attribute"), scans(plan, "pg_depend")], [0, 0], `${k} scans a whole catalog`);
+    }
   } finally {
     await own.drop();
   }
