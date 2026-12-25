@@ -1,0 +1,16 @@
+address.sql: at_most_one (ip: inet({ address: bytes(=4), prefix: uint8(..32) } | { address: bytes(=16), prefix: uint8(..128) })) -> { hash: bytea }
+address_of_network.sql: at_most_one (net: cidr({ address: bytes(=4), prefix: uint8(..32) } | { address: bytes(=16), prefix: uint8(..128) })) -> { hash: bytea }
+address_of_text.sql: at_most_one (ip: inet({ address: bytes(=4), prefix: uint8(..32) } | { address: bytes(=16), prefix: uint8(..128) })) -> { hash: bytea }
+both.sql: at_most_one (org: text(¬NUL), person: uuid) -> { role: text(¬NUL) }
+column.sql: many (role: text(¬NUL)) -> { owner: int4 }
+half.sql: many (org: text(¬NUL)) -> { role: text(¬NUL) }
+hashed.sql: at_most_one (token: text(¬NUL)) -> { owner: int4 }
+hex.sql: at_most_one (hash: text(¬NUL)) -> { owner: int4 }
+joined_bytes.sql: many (a: bytea, b: bytea) -> { owner: int4 }
+literal.sql: at_most_one () -> { owner: int4 }
+network.sql: at_most_one (net: cidr({ address: bytes(=4), prefix: uint8(..32) } | { address: bytes(=16), prefix: uint8(..128) })) -> { hash: bytea }
+network_of_address.sql: many (ip: inet({ address: bytes(=4), prefix: uint8(..32) } | { address: bytes(=16), prefix: uint8(..128) })) -> { hash: bytea } key (hash)
+network_param.sql: at_most_one (net: inet({ address: bytes(=4), prefix: uint8(..32) } | { address: bytes(=16), prefix: uint8(..128) })) -> { hash: bytea }
+random.sql: many () -> { owner: int4 }
+slice.sql: many (token: bytea) -> { owner: int4 }
+update.sql: at_most_one (owner: int4, token: text(¬NUL)) -> { ip: inet({ address: bytes(=4), prefix: uint8(..32) } | { address: bytes(=16), prefix: uint8(..128) }) }

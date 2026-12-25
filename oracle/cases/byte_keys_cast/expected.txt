@@ -1,0 +1,7 @@
+address.sql: at_most_one (ip: inet({ address: bytes(=4), prefix: uint8(..32) } | { address: bytes(=16), prefix: uint8(..128) })) -> { id: int4 }
+address_number.sql: many () -> { id: int4 } key (id)
+address_param.sql: at_most_one (ip: inet({ address: bytes(=4), prefix: uint8(..32) } | { address: bytes(=16), prefix: uint8(..128) })) -> { id: int4 }
+hash.sql: at_most_one (hash: bytea) -> { id: int4 }
+hash_text.sql: many () -> { id: int4 } key (id)
+network.sql: at_most_one (net: cidr({ address: bytes(=4), prefix: uint8(..32) } | { address: bytes(=16), prefix: uint8(..128) })) -> { id: int4 }
+network_number.sql: many () -> { id: int4 } key (id)

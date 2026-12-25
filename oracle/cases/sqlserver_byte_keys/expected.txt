@@ -1,0 +1,7 @@
+code_as_int.sql: many (code: int) -> { id: int }
+converted.sql: at_most_one (raw: varchar(≤34 bytes, windows-1252)) -> { id: int }
+guid.sql: at_most_one (id: varbinary(≤16)) -> { id: int }
+hashed.sql: at_most_one (token: varchar(windows-1252)) -> { id: int }
+hashed_column.sql: many (id: int) -> { id: int }
+newid.sql: many () -> { id: int }
+try_guid.sql: at_most_one (id: varchar(≤36 bytes, windows-1252)) -> { id: int }

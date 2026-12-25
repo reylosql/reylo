@@ -524,7 +524,7 @@ pub fn postgres_function_names() -> &'static [&'static str] {
             FUNCTIONS, POSTGRES_TOTAL, &typed, POSTGRES_NEVER_NULL, POSTGRES_NO_ARGUMENT_NEVER_NULL, POSTGRES_TOTAL_ONE_ARGUMENT, POSTGRES_FIRST_ARG,
             POSTGRES_GROUPED, POSTGRES_GROUPED_NEVER_NULL, POSTGRES_GROUPED_JSON, POSTGRES_ORDERED_SET, POSTGRES_STRICT, POSTGRES_WINDOW,
             POSTGRES_FRAME_VALUES, POSTGRES_DATE_PARTS, &["substring", "uuid_extract_version", POSTGRES_ENUM_RANGE, "unnest"], POSTGRES_JSON_PATHS, crate::jsonshape::POSTGRES_FUNCTIONS,
-            &constructors,
+            &constructors, crate::cardinality::BYTEA_ALWAYS,
         ];
         let from = FROM_FUNCTIONS.iter().map(|(name, ..)| *name).collect::<Vec<_>>();
         for list in lists.iter().copied().chain([from.as_slice()]) {

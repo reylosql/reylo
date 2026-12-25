@@ -22,6 +22,8 @@ pub mod oid {
     pub const VARCHAR_ARRAY: u32 = 1015;
     pub const JSON: u32 = 114;
     pub const UUID: u32 = 2950;
+    pub const INET: u32 = 869;
+    pub const CIDR: u32 = 650;
     pub const FLOAT4: u32 = 700;
     pub const FLOAT8: u32 = 701;
     pub const BPCHAR: u32 = 1042;

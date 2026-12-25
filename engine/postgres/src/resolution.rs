@@ -366,6 +366,11 @@ impl Overloads {
         !self.implicit.is_empty()
     }
 
+    /// Whether a user's function converts the type `ty` to a built-in one implicitly.
+    pub fn casts_implicitly_from(&self, ty: u32) -> bool {
+        self.implicit.contains(&ty)
+    }
+
     /// Whether a built-in function `name` takes every argument as it is, of any type, so that no
     /// implicit cast runs on one ([`Overloads::through`]).
     pub fn passes_through(&self, name: &str) -> bool {
