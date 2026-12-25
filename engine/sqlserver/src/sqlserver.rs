@@ -222,7 +222,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     if let (Some(s), Some(keys)) = (parsed.filter(|_| checked), &keys) {
         plan.checked = crate::implied::columns(s, &plan.refs, keys);
     }
-    let never_null = crate::nulls::never_null(parsed, &plan, probed.as_deref(), described.len(), &levels);
+    let never_null = crate::nulls::never_null(parsed, &plan, probed.as_deref(), keys.as_ref().filter(|_| checked), described.len(), &levels);
     let written = crate::nulls::written(parsed, keys.as_ref(), described.len(), &levels);
     // The CHECKs a value rests on are read as those a column's null does.
     let held = Held::read(described.len(), |tested| crate::literals::columns(parsed?, keys.as_ref().filter(|_| checked), tested));

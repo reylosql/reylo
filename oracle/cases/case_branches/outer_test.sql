@@ -1,0 +1,1 @@
+select i.id, (select jsonb_agg(case when i.status = 'paid' then jsonb_build_object('id', id, 'total', o.total, 'at', i.paid_at) else jsonb_build_object('id', id) end) from orders o where o.invoice_id = i.id) as orders from invoices i

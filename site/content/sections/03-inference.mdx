@@ -465,6 +465,56 @@ where u.role = @role
 
 </InferenceCard>
 
+## Case branches [#case]
+
+In a `case`, each branch knows what its `when` ruled out:
+
+<InferenceCard>
+
+```sql file="post_previews.sql" dialect="postgres,mysql,sqlite,sqlserver"
+select id,
+  case when body is not null then body else title end as preview
+from posts
+```
+
+</InferenceCard>
+
+That makes a joined row an optional object:
+
+<InferenceCard>
+
+```sql file="admin_posts.sql" dialect="postgres"
+select p.title,
+  case
+    when u.id is not null
+      then jsonb_build_object('id', u.id, 'name', u.name)
+  end as admin
+from posts p
+left join users u on u.id = p.user_id and u.role = 'admin'
+```
+
+```sql file="admin_posts.sql" dialect="mysql"
+select p.title,
+  case
+    when u.id is not null
+      then json_object('id', u.id, 'name', u.name)
+  end as admin
+from posts p
+left join users u on u.id = p.user_id and u.role = 'admin'
+```
+
+```sql file="admin_posts.sql" dialect="sqlite"
+select p.title,
+  case
+    when u.id is not null
+      then json_object('id', u.id, 'name', u.name)
+  end as admin
+from posts p
+left join users u on u.id = p.user_id and u.role = 'admin'
+```
+
+</InferenceCard>
+
 ## Nullable parameters
 
 To accept null or make a parameter optional, cast it to `nullable(…)`. Leaving it out passes `null`:
@@ -1223,7 +1273,7 @@ select
   case
     when published_at is null
       then jsonb_build_object('kind', 'draft', 'title', title)
-    else jsonb_build_object('kind', 'published', 'id', id, 'title', title)
+    else jsonb_build_object('kind', 'published', 'title', title, 'published_at', published_at)
   end as post
 from posts
 order by id
@@ -1234,7 +1284,7 @@ select
   case
     when published_at is null
       then json_object('kind', 'draft', 'title', title)
-    else json_object('kind', 'published', 'id', id, 'title', title)
+    else json_object('kind', 'published', 'title', title, 'published_at', published_at)
   end as post
 from posts
 order by id
@@ -1245,7 +1295,7 @@ select
   case
     when published_at is null
       then json_object('kind', 'draft', 'title', title)
-    else json_object('kind', 'published', 'id', id, 'title', title)
+    else json_object('kind', 'published', 'title', title, 'published_at', published_at)
   end as post
 from posts
 order by id

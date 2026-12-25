@@ -962,15 +962,21 @@ struct Probed<'p> {
 }
 
 /// Prepare a plan's probes, and whether an answer is still to come.
-fn probe<'p>(probes: &'p [crate::shape::Probe], host: &Host, dialect: &SessionDialect) -> (Probed<'p>, bool) {
+fn probe<'p>(plan: &'p crate::mysql_shape::Plan, host: &Host, dialect: &SessionDialect) -> (Probed<'p>, bool) {
     let mut probed = Probed::default();
     let mut pending = false;
-    for probe in probes {
+    for (at, probe) in plan.probes.iter().enumerate() {
         let mut described = &probe.sql;
         let mut outcome = host.describe(&probe.sql);
         if let (Some(Err(_)), Some(wider)) = (&outcome, &probe.wider) {
             described = wider;
             outcome = host.describe(wider);
+        }
+        for plain in plan.given.iter().filter(|(given, _)| *given == at).flat_map(|(_, plain)| std::iter::once(&plain.sql).chain(&plain.wider)) {
+            if let Some(Err(_)) = &outcome {
+                described = plain;
+                outcome = host.describe(plain);
+            }
         }
         pending |= outcome.is_none();
         let outcome = outcome.and_then(Result::ok);
@@ -1076,7 +1082,7 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
         plan.without_members();
     }
     pending |= read_branches(&mut plan, &definitions, host, dialect).is_none();
-    let (mut probed, mut waits) = probe(&plan.probes, host, dialect);
+    let (mut probed, mut waits) = probe(&plan, host, dialect);
     // A probe the server refuses for one column's value is asked again for each column alone.
     if !waits && plan.shared.iter().any(|&i| probed.outcomes[i].is_none()) {
         plan = crate::mysql_shape::plan_apart(q, &columns);
@@ -1084,7 +1090,7 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
             plan.without_members();
         }
         pending |= read_branches(&mut plan, &definitions, host, dialect).is_none();
-        (probed, waits) = probe(&plan.probes, host, dialect);
+        (probed, waits) = probe(&plan, host, dialect);
     }
     pending |= waits;
     let Probed { outcomes, documents, texts } = probed;
@@ -1170,7 +1176,7 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
             // branch of a CASE leaves is that value, by which its object is told from another branch's.
             Statement::Query(probe) => {
                 let (mut values, _) = crate::mysql_literals::columns(&probe, &keys, false)?;
-                if plan.given.contains(&at) {
+                if plan.given.iter().any(|(given, plain)| *given == at && plain.sql != sql && plain.wider.as_deref() != Some(sql)) {
                     let (left, _) = crate::mysql_literals::columns(&probe, &keys, true)?;
                     values.iter_mut().zip(left).filter(|(_, left)| left.as_ref().is_some_and(|left| left.len() == 1)).for_each(|(whole, left)| *whole = left);
                 }
@@ -1210,8 +1216,8 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
 /// FROM with the outer joins inner whose null-extended rows take no such branch.
 fn read_branches(plan: &mut crate::mysql_shape::Plan, definitions: &crate::mysql_nulls::Views, host: &Host, dialect: &SessionDialect) -> Lazy<()> {
     let mut pending = false;
-    for &at in &plan.given {
-        let probe = &mut plan.probes[at];
+    for (at, _) in &plan.given {
+        let (at, probe) = (*at, &mut plan.probes[*at]);
         for (narrow, sql) in std::iter::once((true, &mut probe.sql)).chain(probe.wider.iter_mut().map(|sql| (false, sql))) {
             let Some(Statement::Query(q)) = parse(dialect, sql).ok().and_then(|mut read| read.pop()) else { continue };
             let Some(definitions) = definitions.under(&q, host) else {
@@ -1240,16 +1246,12 @@ fn branch_flags(q: &Query, definitions: &crate::mysql_nulls::Views, host: &Host)
     if crate::mysql_nulls::rolls_up(&select.group_by) || widths.contains(&None) {
         return Some(Vec::new());
     }
-    let whole = |e: &Expr| {
-        let branches = crate::mysql_branches::branches(e)?;
-        let read = |branch: crate::mysql_branches::Branch<'_>| Some((branch.value.filter(|value| crate::mysql_branches::reads_one_row(value))?.clone(), branch.given));
-        branches.into_iter().map(read).collect::<Option<Vec<_>>>()
-    };
-    let items: Vec<(usize, Vec<(Expr, Vec<Expr>)>)> = select.projection.iter().enumerate().filter_map(|(i, item)| Some((i, whole(item_expr(item)?)?))).collect();
+    let values = |item| crate::mysql_branches::values(item_expr(item)?).filter(|values| values.iter().all(|(value, _)| crate::mysql_branches::reads_one_row(value)));
+    let items: Vec<(usize, Vec<(&Expr, Vec<Expr>)>)> = select.projection.iter().enumerate().filter_map(|(i, item)| Some((i, values(item)?))).collect();
     if items.is_empty() {
         return Some(Vec::new());
     }
-    let values = crate::mysql_branches::reading(q, items.iter().flat_map(|(_, branches)| branches.iter().map(|(value, _)| value)), &[]);
+    let values = crate::mysql_branches::reading(q, items.iter().flat_map(|(_, branches)| branches.iter().map(|(value, _)| *value)), &[]);
     let described = host.describe(&values.to_string());
     let mut pending = described.is_none();
     let described = described.and_then(Result::ok);
@@ -1259,7 +1261,7 @@ fn branch_flags(q: &Query, definitions: &crate::mysql_nulls::Views, host: &Host)
         for (value, given) in branches {
             let flagged = |columns: &[crate::api::MysqlColumn], at: usize| columns.get(at).is_some_and(|c| c.flags & 1 != 0);
             if !described.as_ref().is_some_and(|d| flagged(&d.columns, at)) && never_null {
-                let branch = crate::mysql_branches::reading(q, [value], given);
+                let branch = crate::mysql_branches::reading(q, [*value], given);
                 never_null = match definitions.under(&branch, host) {
                     None => {
                         pending = true;

@@ -1,0 +1,1 @@
+select case when i.status = 'paid' then i.paid_at else now() end as at, case when i.status = 'paid' then json_object('at', i.paid_at, 'note', i.note) end as built from orders o left join invoices i on i.id = o.invoice_id

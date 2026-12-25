@@ -1,0 +1,1 @@
+select case when paid_at is not null then json_object('before', lag(paid_at) over (order by id), 'all', json_arrayagg(paid_at) over (), 'own', paid_at) end as at, case when paid_at is not null then first_value(paid_at) over (order by id) else now() end as first, if(paid_at is not null, max(note) over (), 'none') as most from invoices

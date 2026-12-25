@@ -2386,7 +2386,8 @@ impl<'a> Engine<'a> {
         let queries = plan.statements().filter(|p| !self.probed.borrow().contains(&p.sql)).count();
         self.limits.set(Limits { probes: limits.probes + QUERY_PROBES * queries, calls: limits.calls + QUERY_PROBE_CALLS * queries });
         let mut described = Vec::with_capacity(plan.probes.len());
-        for (probe, &held) in plan.probes.iter().zip(&plan.held) {
+        let mut given = vec![false; plan.probes.len()];
+        for (at, (probe, &held)) in plan.probes.iter().zip(&plan.held).enumerate() {
             // A bare name read as an item's whole row may be a column of a FROM around it, which the narrow probe leaves out: such a probe is read over every FROM around it.
             let around_first = probe.wider.is_some() && infer::whole_row_names(&probe.sql).is_none_or(|names| !names.is_empty());
             let mut one = match (&probe.wider, around_first) {
@@ -2395,6 +2396,13 @@ impl<'a> Engine<'a> {
             };
             if let (Some(None), Some(wider), false) = (&one.1, &probe.wider, around_first) {
                 one = (wider.as_str(), self.draft(wider, trust, held));
+            }
+            given[at] = plan.given[at].is_some();
+            for sql in plan.given[at].iter().flat_map(|plain| std::iter::once(&plain.sql).chain(&plain.wider)) {
+                if let Some(None) = &one.1 {
+                    given[at] = false;
+                    one = (sql.as_str(), self.draft(sql, trust, held));
+                }
             }
             pending |= one.1.is_none();
             described.push(one);
@@ -2418,7 +2426,7 @@ impl<'a> Engine<'a> {
             });
         }
         let mut outcomes: Vec<Option<jsonshape::Outcome>> = Vec::with_capacity(plan.probes.len());
-        for (((text, one), present), &given) in described.into_iter().zip(present).zip(&plan.given) {
+        for (((text, one), present), given) in described.into_iter().zip(present).zip(given) {
             let Some(Some(d)) = one else {
                 outcomes.push(None);
                 continue;

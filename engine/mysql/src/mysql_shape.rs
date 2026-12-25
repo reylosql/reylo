@@ -55,8 +55,10 @@ pub struct Plan {
     /// server flags it nullable all the same ([`Plan::asking`]).
     pub aggregates: Vec<((usize, usize), Expr)>,
     /// The probes whose values stand in a branch of a CASE or an IF, by place, whose WHERE is what holds of a
-    /// row that takes it ([`crate::mysql_branches`]).
-    pub given: Vec<usize>,
+    /// row that takes it ([`crate::mysql_branches`]), each with the same one without it, for where the server
+    /// takes it in neither form: a test may read a query around it, by a name the wider form reads as two
+    /// columns.
+    pub given: Vec<(usize, Probe)>,
     /// The leaves found never NULL, whatever the server flags them.
     pub never_null: HashSet<(usize, usize)>,
     /// The leaves that are a call as NULL as its argument ([`crate::mysql_nulls::followed`]), each
@@ -170,19 +172,20 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
         }
     }
     let sources = b.sources_kept(&columns);
-    let after = |d: &Draft| {
+    let after = |d: &Draft, given: bool| {
         let group = b.groups.get(&d.ctx).filter(|_| d.grouped).map_or(&[][..], Vec::as_slice);
-        let given = crate::mysql_branches::all(d.given.iter().cloned()).filter(|_| !d.from.is_empty());
+        let given = crate::mysql_branches::all(d.given.iter().cloned()).filter(|_| given && !d.from.is_empty());
         format!("{}{}{}", given.map(|given| format!(" WHERE {given}")).unwrap_or_default(), group_text(group), window_text(&d.windows, &d.items))
     };
-    let wider = |d: &Draft, from: &[TableWithJoins]| match &d.wrap {
-        Some(w) => wrapped_text(w, &hint, &d.items, from, &after(d)),
-        None => text(&d.with, &hint, &d.items, from, &after(d)),
+    let wider = |d: &Draft, from: &[TableWithJoins], given: bool| match &d.wrap {
+        Some(w) => wrapped_text(w, &hint, &d.items, from, &after(d, given)),
+        None => text(&d.with, &hint, &d.items, from, &after(d, given)),
     };
-    let mut probes: Vec<Probe> = b.drafts.iter().map(|d| Probe { sql: text(&d.with, &hint, &d.items, &d.from, &after(d)), wider: d.wider.as_ref().map(|f| wider(d, f)) }).collect();
+    let probe = |d: &Draft, given: bool| Probe { sql: text(&d.with, &hint, &d.items, &d.from, &after(d, given)), wider: d.wider.as_ref().map(|f| wider(d, f, given)) };
+    let mut probes: Vec<Probe> = b.drafts.iter().map(|d| probe(d, true)).collect();
     probes.extend(sources.iter().map(|(d, _)| Probe { sql: text("", &hint, &d.items, &d.from, ""), wider: d.wider.as_ref().map(|f| text("", &hint, &d.items, f, "")) }));
     let shared = b.drafts.iter().enumerate().filter(|(_, d)| d.shared).map(|(i, _)| i).collect();
-    let given = b.drafts.iter().enumerate().filter(|(_, d)| !d.given.is_empty()).map(|(i, _)| i).collect();
+    let given = b.drafts.iter().enumerate().filter(|(_, d)| !d.given.is_empty()).map(|(i, d)| (i, probe(d, false))).collect();
     b.wanted.sort_unstable();
     b.wanted.dedup();
     let sources = sources.into_iter().map(|(_, tables)| tables).collect();

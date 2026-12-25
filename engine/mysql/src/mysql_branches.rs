@@ -9,7 +9,7 @@ use syntax::mysql::ast::{BinaryOperator, Expr, GroupByExpr, Query, SelectItem, S
 pub(crate) struct Branch<'e> {
     /// The value it gives; none for the ELSE a `CASE` leaves out, which gives NULL.
     pub value: Option<&'e Expr>,
-    /// Conditions each TRUE of a row that takes it, of those a probe's WHERE can hold ([`tells`]).
+    /// Conditions each TRUE of a row that takes it, of those a probe's WHERE can hold ([`reads_one_row`]).
     pub given: Vec<Expr>,
 }
 
@@ -38,23 +38,33 @@ pub(crate) fn branches(e: &Expr) -> Option<Vec<Branch<'_>>> {
     let (many, mut failed, mut out) = (whens.len() > MAX_FAILED, Vec::new(), Vec::with_capacity(whens.len() + 1));
     for (test, value) in whens {
         let not_true = if many { None } else { untrue(&test) };
-        out.push(Branch { value: Some(value), given: failed.iter().cloned().chain([test]).filter(tells).collect() });
+        out.push(Branch { value: Some(value), given: failed.iter().cloned().chain([test]).filter(reads_one_row).collect() });
         failed.extend(not_true);
     }
-    failed.retain(tells);
+    failed.retain(reads_one_row);
     out.push(Branch { value: otherwise, given: failed });
+    Some(out)
+}
+
+/// The values a `CASE` or an `IF` picks from, those of each one among them in its place, each with what holds
+/// of a row that takes it; `None` where one gives NULL for want of an ELSE.
+pub(crate) fn values(e: &Expr) -> Option<Vec<(&Expr, Vec<Expr>)>> {
+    fn each<'e>(e: &'e Expr, given: &[Expr], out: &mut Vec<(&'e Expr, Vec<Expr>)>) -> Option<()> {
+        let Some(branches) = branches(e) else {
+            out.push((e, given.to_vec()));
+            return Some(());
+        };
+        branches.into_iter().try_for_each(|branch| each(branch.value?, &[given, &branch.given].concat(), out))
+    }
+    branches(e)?;
+    let mut out = Vec::new();
+    each(e, &[], &mut out)?;
     Some(out)
 }
 
 /// Whether an expression reads the one row it is computed for: it calls no aggregate and no window function.
 pub(crate) fn reads_one_row(e: &Expr) -> bool {
     !calls_aggregate(e) && !calls_window_anywhere(e)
-}
-
-/// Whether a probe's WHERE can hold a condition: one that reads one row, and no parameter, which in a
-/// probe would stand where none of the statement's does.
-fn tells(test: &Expr) -> bool {
-    reads_one_row(test) && !test.to_string().contains('?')
 }
 
 /// A condition TRUE of each row `test` is FALSE or NULL of, where a rule reads one: a test of a value for
@@ -124,7 +134,9 @@ mod tests {
         assert_eq!(given("case k when 1 then 1 when 2 then 2 end"), ["k = 1", "(k = 1) IS NOT TRUE & k = 2", "(k = 1) IS NOT TRUE & (k = 2) IS NOT TRUE"]);
         assert_eq!(given("if(a is null or n > 5, 1, 2)"), ["a IS NULL OR n > 5", "a IS NOT NULL"]);
         assert_eq!(given("case when a is null and b is null then 1 else 2 end")[1], "(a IS NOT NULL) OR (b IS NOT NULL)");
-        // One that aggregates, reads a window or takes a parameter is none a WHERE holds.
-        assert_eq!(given("case when count(*) > 1 then 1 when lag(a) over () is null then 2 when a = ? then 3 when a is not null then 4 end"), ["", "", "", "a IS NOT NULL", "a IS NULL"]);
+        // One that aggregates or reads a window is none a WHERE holds.
+        assert_eq!(given("case when count(*) > 1 then 1 when lag(a) over () is null then 2 when a is not null then 4 end"), ["", "", "a IS NOT NULL", "a IS NULL"]);
+        let e = crate::mysql::parse_expr("if(a is null, 1, case when b is null then 2 else b end)").unwrap();
+        assert_eq!(values(&e).unwrap().iter().map(|(value, given)| format!("{value}: {}", given.iter().map(Expr::to_string).collect::<Vec<_>>().join(" & "))).collect::<Vec<_>>(), ["1: a IS NULL", "2: a IS NOT NULL & b IS NULL", "b: a IS NOT NULL & b IS NOT NULL"]);
     }
 }

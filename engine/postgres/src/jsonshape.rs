@@ -93,15 +93,17 @@ pub struct Plan {
     /// group of which holds a row ([`crate::infer::nonempty_input`]): the probe's own SELECT reads
     /// it over at least that group's rows, so its groups hold a row too ([`Trust::drafted`]).
     pub held: Vec<bool>,
-    /// Per probe, whether its values stand in a branch of a CASE, whose WHEN its WHERE holds too.
-    pub given: Vec<bool>,
+    /// Per probe of the values in a branch of a CASE, whose WHERE holds what the branch does, the same one
+    /// without it, for where the server takes it in neither form: a test may read a query around it, by
+    /// a name the wider form reads as two columns.
+    pub given: Vec<Option<Probe>>,
 }
 
 impl Plan {
     /// Every statement the plan may describe: its probes, then the reads of a row where it is
     /// there.
     pub fn statements(&self) -> impl Iterator<Item = &Probe> {
-        self.probes.iter().chain(self.present.iter().flatten())
+        self.probes.iter().chain(self.present.iter().flatten()).chain(self.given.iter().flatten())
     }
 }
 
@@ -384,11 +386,8 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edit
     // A probe that reads the wider FROM wraps the FROM where its constructor stands where that
     // reads a query around it in a join's ON ([`Draft::inner`]).
     let own = |d: &Draft| d.inner.filter(|_| d.widened);
-    let probes = builder
-        .drafts
-        .iter()
-        .map(|d| Probe { sql: text(&d.from, own(d), d).unwrap_or_default(), wider: d.wider.as_ref().and_then(|f| text(f, d.inner, d)) })
-        .collect();
+    let probe = |d: &Draft| Probe { sql: text(&d.from, own(d), d).unwrap_or_default(), wider: d.wider.as_ref().and_then(|f| text(f, d.inner, d)) };
+    let probes = builder.drafts.iter().map(&probe).collect();
     let present = builder
         .drafts
         .iter()
@@ -404,7 +403,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edit
         })
         .collect();
     let held = builder.drafts.iter().map(|d| d.held).collect();
-    let given = builder.drafts.iter().map(|d| d.given).collect();
+    let given = builder.drafts.iter().map(|d| Some(probe(&Draft { filter: d.given.clone()?, ..d.clone() }))).collect();
     Plan { columns, probes, present, held, given }
 }
 
@@ -738,8 +737,8 @@ struct Draft {
     /// aggregate's FILTER for what it aggregates; and for a value in a branch of a CASE, what holds
     /// there.
     filter: Option<Node>,
-    /// Whether it holds what a branch of a CASE does.
-    given: bool,
+    /// The condition without what holds in the branch, where that is part of it.
+    given: Option<Option<Node>>,
     /// Every enclosing `FROM`, outermost first, then this one, for a correlated constructor.
     wider: Option<Vec<Node>>,
     /// Where in `wider` this `FROM` begins, where a join of it reads a query around it in its ON,
@@ -1104,7 +1103,7 @@ impl Builder<'_> {
     fn branch(&mut self, arm: &Node, given: Vec<Node>) -> Shape {
         let depth = self.stack.len() - 1;
         let around = self.stack[depth].given.len();
-        let given = given.into_iter().filter(|test| crate::infer::reads_one_row(test, self.trust));
+        let given: Vec<Node> = given.into_iter().filter(|test| crate::infer::reads_one_row(test, self.trust) && !self.renamed_in_probe(test, depth)).collect();
         self.stack[depth].given.extend(given);
         let shape = self.walk(arm);
         self.stack[depth].given.truncate(around);
@@ -1836,9 +1835,9 @@ impl Builder<'_> {
         let depth = self.stack.len() - 1;
         let Frame { ctx, from, filter, aggregate_filter, given: held, .. } = &self.stack[depth];
         let (ctx, from) = (*ctx, from.clone());
-        let given = given && !held.is_empty();
-        let filter = filter.iter().filter(|_| read_over[depth]).chain(aggregate_filter).chain(held.iter().filter(|_| given)).cloned().collect();
-        let filter = crate::branches::all(filter);
+        let around: Vec<Node> = filter.iter().filter(|_| read_over[depth]).chain(aggregate_filter).cloned().collect();
+        let given = (given && !held.is_empty()).then(|| crate::branches::all(around.clone()));
+        let filter = crate::branches::all(around.into_iter().chain(held.iter().filter(|_| given.is_some()).cloned()).collect());
         let narrowing = |at: usize, item: Node| if read_over[at] { item } else { untested_joins(item) };
         // The FROMs around come first, outermost first, and each subquery of one inside the top
         // statement's is LATERAL: one may read a query around it (`(SELECT … FROM (SELECT … WHERE
@@ -4772,9 +4771,9 @@ mod tests {
         assert_eq!(read("SELECT jsonb_strip_nulls(jsonb_agg(DISTINCT u.name)) AS o FROM users u", names(1)).0, "json text(¬NUL)?[]");
         let branches = "CASE WHEN u.id > 1 THEN jsonb_build_object('n', u.name) ELSE JSON_OBJECT('n': u.email ABSENT ON NULL RETURNING jsonb) END";
         // Each branch has a probe of its own.
-        let read = |sql: &str| resolve(&edited(sql).columns[0].1, &[outcome(names(1)), outcome(names(1))], &registry, &[]).ty.short();
-        assert_eq!(read(&format!("SELECT {branches} AS o FROM users u")), "json { n: text(¬NUL)? } | { n?: text(¬NUL) }");
-        assert_eq!(read(&format!("SELECT jsonb_strip_nulls({branches}) AS o FROM users u")), "json { n?: text(¬NUL) }");
+        let apart = |sql: &str| resolve(&edited(sql).columns[0].1, &[outcome(names(1)), outcome(names(1))], &registry, &[]).ty.short();
+        assert_eq!(apart(&format!("SELECT {branches} AS o FROM users u")), "json { n: text(¬NUL)? } | { n?: text(¬NUL) }");
+        assert_eq!(apart(&format!("SELECT jsonb_strip_nulls({branches}) AS o FROM users u")), "json { n?: text(¬NUL) }");
         // A key or an item that is always NULL is never there.
         let written = |sql: &str, nulls: &[bool]| {
             let columns = nulls.iter().enumerate().map(|(i, null)| column(&format!("a{i}"), oid::TEXT, "text", *null)).collect();

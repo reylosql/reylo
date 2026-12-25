@@ -1,0 +1,1 @@
+select case status when 'paid' then json_object('status', status, 'at', paid_at) when 'void' then json_object('status', status, 'note', note) end as event, case status when 'paid' then paid_at else due_on end as at from invoices

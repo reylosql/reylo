@@ -1686,6 +1686,10 @@ impl Types {
         if members.iter().any(|m| matches!(m, SchemaMember::Kind("string", _))) {
             members.retain(|m| !matches!(m, SchemaMember::Literals(values) if values.iter().all(|v| v.is_string())));
         }
+        alike(&mut members);
+        if let Some(merged) = same_keys(&members) {
+            return Ok(self.schema_parts(&merged, label)?.map(|(ty, _)| (ty, null)));
+        }
         let ty = match members.as_slice() {
             // A number that may be an integer or a float, as SQLite writes an INTEGER column's value or
             // a sum: serde_json's Number, which holds either as it is written.
@@ -1924,6 +1928,45 @@ enum SchemaMember<'a> {
     Literals(Vec<&'a serde_json::Value>),
     /// Any value, as `true` or `{}` admit.
     Any,
+}
+
+/// Leaves one of the members that differ in the values they list alone: lists of strings, or of one other
+/// kind of value, and a type beside a list of its own values.
+fn alike(members: &mut Vec<SchemaMember>) {
+    // Beside its kind, and whether it may be null, which a member's `type` says too.
+    let unlisted = |m: &serde_json::Map<String, serde_json::Value>| m.iter().filter(|(key, _)| !matches!(key.as_str(), "enum" | "type")).map(|(key, value)| (key.clone(), value.clone())).collect::<BTreeMap<_, _>>();
+    let mut kept: Vec<SchemaMember> = Vec::with_capacity(members.len());
+    for member in members.drain(..) {
+        let same = kept.iter_mut().find(|known| match (&**known, &member) {
+            (SchemaMember::Literals(a), SchemaMember::Literals(b)) => a.iter().chain(b).all(|v| v.is_string()) || a.iter().chain(b).all(|v| v.is_boolean()),
+            (SchemaMember::Kind(a, m), SchemaMember::Kind(b, n)) => a == b && unlisted(m) == unlisted(n),
+            _ => false,
+        });
+        match (same, member) {
+            (Some(SchemaMember::Literals(known)), SchemaMember::Literals(values)) => known.extend(values),
+            (Some(_), _) => {}
+            (None, member) => kept.push(member),
+        }
+    }
+    *members = kept;
+}
+
+/// Several objects of the same keys as one, each of whose values is what it is in any of them: the
+/// branches of a `case` build such objects, where what each knows of its row is all they differ in.
+fn same_keys(members: &[SchemaMember]) -> Option<serde_json::Value> {
+    let objects: Vec<_> = members.iter().map(|member| match member {
+        SchemaMember::Kind("object", m) => Some((*m, m.get("properties")?.as_object().filter(|p| !p.is_empty())?)),
+        _ => None,
+    }).collect::<Option<_>>()?;
+    let [(first, properties), rest @ ..] = objects.as_slice() else { return None };
+    let rest_of = |m: &serde_json::Map<String, serde_json::Value>| m.iter().filter(|(key, _)| *key != "properties").map(|(key, value)| (key.clone(), value.clone())).collect::<BTreeMap<_, _>>();
+    if rest.is_empty() || rest.iter().any(|(m, p)| rest_of(m) != rest_of(first) || !p.keys().eq(properties.keys())) {
+        return None;
+    }
+    let mut merged = (*first).clone();
+    let each = properties.keys().map(|key| (key.clone(), serde_json::json!({ "anyOf": objects.iter().map(|(_, p)| &p[key]).collect::<Vec<_>>() }))).collect();
+    merged.insert("properties".into(), serde_json::Value::Object(each));
+    Some(serde_json::Value::Object(merged))
 }
 
 /// The Rust integer of the values an integer's JSON Schema admits: the one its width's format names,
@@ -2340,6 +2383,26 @@ mod tests {
         assert_eq!(checked(json!({ "type": "object", "additionalProperties": { "type": "number" } })).0, "::reylo::sqlx::types::Json<::std::collections::BTreeMap<::std::string::String,f64>>");
         assert_eq!(checked(json!({ "type": ["boolean", "null"] })).0, "::reylo::sqlx::types::Json<::core::option::Option<bool>>");
         assert_eq!(checked(json!({ "anyOf": [{ "type": "object", "properties": { "x": { "type": "integer" } }, "required": ["x"], "additionalProperties": false }, { "type": "null" }] })).0, "::reylo::sqlx::types::Json<::core::option::Option<Prefs>>");
+    }
+
+    #[test]
+    fn objects_of_the_same_keys_are_one_struct() {
+        let object = |properties: serde_json::Value| {
+            let required: Vec<String> = properties.as_object().unwrap().keys().cloned().collect();
+            json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
+        };
+        // As a `case` builds, whose branches each know one kind, and which of the others is there.
+        let comment = object(json!({ "kind": { "enum": ["comment"] }, "body": { "type": "string" }, "to": { "type": ["integer", "null"], "format": "int32" }, "n": { "type": "integer", "format": "int32", "enum": [1] } }));
+        let follow = object(json!({ "kind": { "enum": ["follow"] }, "body": { "type": ["string", "null"] }, "to": { "type": "integer", "format": "int32" }, "n": { "type": "integer", "format": "int32" } }));
+        let (ty, items) = checked(json!({ "anyOf": [comment, follow, { "type": "null" }] }));
+        assert_eq!(ty, "::reylo::sqlx::types::Json<::core::option::Option<Prefs>>");
+        for field in ["pubkind:::std::string::String", "pubbody:::core::option::Option<::std::string::String>", "pubto:::core::option::Option<i32>", "pubn:i32"] {
+            assert!(items[0].contains(field), "{field}: {}", items[0]);
+        }
+        // Another key, and a value of another kind under one key.
+        assert_eq!(checked(json!({ "anyOf": [comment, object(json!({ "kind": { "enum": ["like"] } }))] })).0, "::reylo::serde_json::Value");
+        let (_, items) = checked(json!({ "anyOf": [object(json!({ "id": { "type": "string" } })), object(json!({ "id": { "type": "integer" } }))] }));
+        assert!(items[0].contains("pubid:::reylo::serde_json::Value"), "{}", items[0]);
     }
 
     #[test]

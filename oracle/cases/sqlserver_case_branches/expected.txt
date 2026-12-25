@@ -1,0 +1,11 @@
+checked.sql: many () -> { at: date?, note: varchar(≤20 bytes, windows-1252)?, simple: date? }
+derived.sql: many () -> { again: int }
+grouped.sql: many () -> { note: varchar(≤20 bytes, windows-1252), most: varchar(≤20 bytes, windows-1252) }
+nested.sql: many () -> { note: varchar(≤60 bytes, windows-1252), filled: varchar(≤20 bytes, windows-1252) }
+no_else.sql: many () -> { at: date?, other: date? }
+not_and_or.sql: many () -> { negated: varchar(≤20 bytes, windows-1252)?, either: varchar(≤20 bytes, windows-1252), neither: varchar(≤20 bytes, windows-1252)?, compared: varchar(≤20 bytes, windows-1252) }
+outer_join.sql: many () -> { due: date?, paid: date, checked: date? }
+outer_join_where.sql: many () -> { due_on: date? }
+plain.sql: many () -> { at: date, later: date, iffed: date }
+sets.sql: many () -> { status: varchar(≤10 bytes, windows-1252), at: date? }
+windows.sql: many () -> { most: varchar(≤20 bytes, windows-1252)?, before: varchar(≤20 bytes, windows-1252)? }
