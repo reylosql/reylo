@@ -1,15 +1,29 @@
 bare.sql: many () -> { id: int, doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any } }
+beside_expressions.sql: many () -> { doc: json string[]?, whole: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, either_one: json, cast_one: json?, others: json? }
+beside_reads.sql: many () -> { id: int, doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, name: json string, kind: text('a' | 'b'), loud: text?, wrapped: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, alt: json? }
+beside_star.sql: many () -> { id: int, doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, alt: json?, size: bigint? }
 constructor.sql: many () -> { o: json { d: { name: string, tags?: string[], kind: 'a' | 'b', *: any }, n: ((({ type: 'click', x: number } | { type: 'key', key: string })?)[])? } }
 consts.sql: many () -> { c: json? }
 derived.sql: many () -> { doc: json? }
-expression.sql: at_most_one () -> { n: json string, doc: json }
+expression.sql: at_most_one () -> { n: json string, doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any } }
+grouped.sql: many () -> { payload: json?, n: bigint, latest: int | bigint? }
 join.sql: many () -> { doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, plain: json? }
+merged_column.sql: many () -> { tag: json integer?, l: json string?, r: json integer?, one: bigint | int }
+merged_left.sql: many () -> { tag: json string?, one: bigint | int }
+nested_join.sql: many () -> { doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, payload: json { type: 'click', x: number } | { type: 'key', key: string }?, kind: text? }
+outer_joined.sql: many () -> { doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, payload: json { type: 'click', x: number } | { type: 'key', key: string }?, either_one: json }
 pairs.sql: many () -> { p: json [string, integer]? }
 refs.sql: many () -> { a: json?, b: json string? }
 repeated_key.sql: many () -> { dup: json }
 repeated_key_constructor.sql: many () -> { o: json { d: any } }
+star_beside_subquery.sql: many (n: int32) -> { id: int, doc: json integer?, other: json string?, state: enum('on' | 'off'), mode: enum('auto' | 'manual') }
 tagged.sql: at_most_one (id: int32) -> { payload: json { type: 'click', x: number } | { type: 'key', key: string }? }
 tuple.sql: many () -> { o: json [{ name: string, tags?: string[], kind: 'a' | 'b', *: any }, ((({ type: 'click', x: number } | { type: 'key', key: string })?)[])?] }
 view.sql: many () -> { doc: json }
+view_alone.sql: many () -> { id: int, doc: json?, other: json?, state: enum, mode: enum, n: bigint, one: bigint | int }
+view_beside.sql: many () -> { doc: json?, state: enum('auto' | 'manual'), own: json integer?, own_state: enum('on' | 'off'), whole: json? }
+view_star.sql: many () -> { id: int, doc: json?, other: json?, state: enum, mode: enum, n: bigint, whole: json? }
+view_star_merged.sql: many () -> { id: int, doc: json?, other: json?, state: enum, mode: enum, n: bigint, doc: json?, other: json?, state: enum?, mode: enum?, one: bigint | int } !! reylo14: Columns 2 and 7 are both named "doc", and a row keeps only the last of them. Give one of them another name with `as`. !! reylo14: Columns 3 and 8 are both named "other", and a row keeps only the last of them. Give one of them another name with `as`. !! reylo14: Columns 4 and 9 are both named "state", and a row keeps only the last of them. Give one of them another name with `as`. !! reylo14: Columns 5 and 10 are both named "mode", and a row keeps only the last of them. Give one of them another name with `as`.
+windowed.sql: many () -> { doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, place: bigint, previous: json? }
 with_query.sql: many () -> { doc: json? }
 words.sql: many () -> { w: json 'it''s' | 'a\b' | 'café' | '😀'? }

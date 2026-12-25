@@ -58,8 +58,8 @@ where_keeps_nulls.sql: many () -> { k: text('open' | 'closed')?, o: json { k: ('
 where_keeps_nulls2.sql: many () -> { k: text('open' | 'closed')?, o: json { k: ('open' | 'closed')? } }
 where_keeps_nulls3.sql: many () -> { k: text('open' | 'closed')?, o: json { k: ('open' | 'closed')? } }
 where_keeps_nulls4.sql: many () -> { k: text('open' | 'closed')?, o: json { k: ('open' | 'closed')? } }
-wildcard_after.sql: many () -> { k: text('open' | 'closed'), id: int, team: int, doc: json, opt: json? }
-wildcard_before.sql: many () -> { id: int, team: int, doc: json, opt: json?, k: text('open' | 'closed') }
+wildcard_after.sql: many () -> { k: text('open' | 'closed'), id: int, team: int, doc: json { kind: 'open' | 'closed', n: integer, sub: { plan: 'pro' | 'free', *: any }, nul: string?, arr?: any[], *: any }, opt: json { kind: 'x' | 'y', *: any }? }
+wildcard_before.sql: many () -> { id: int, team: int, doc: json { kind: 'open' | 'closed', n: integer, sub: { plan: 'pro' | 'free', *: any }, nul: string?, arr?: any[], *: any }, opt: json { kind: 'x' | 'y', *: any }?, k: text('open' | 'closed') }
 wildcards_mixed.sql: many () -> { id: int, team: int, doc: json, opt: json?, wa: int?, wb: text(≤65535 bytes, UTF-8)?, k: text?, xk: text?, xa: int?, xb: json? }
 wildcards_nullable_after.sql: many () -> { k: text('open' | 'closed'), wa: int?, wb: text(≤65535 bytes, UTF-8)?, o: json?, xa: int?, xb: json? }
 wildcards_two.sql: many () -> { wa: int?, wb: text(≤65535 bytes, UTF-8)?, k: text?, xa: int?, xb: json? }
