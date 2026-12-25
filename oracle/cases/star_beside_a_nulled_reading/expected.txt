@@ -5,4 +5,4 @@ self_join_star.sql: many () -> { id: int4, tid: int4, a: text(¬NUL), st: text(�
 set_operation_elsewhere.sql: many () -> { id: int4, tid: int4, a: text(¬NUL), st: text(¬NUL), short: int4, b: text(¬NUL)? }
 update_star.sql: many () -> { id: int4, tid: int4, a: text(¬NUL), st: text(¬NUL), short: int4, b: text(¬NUL) }
 upsert_returning_star.sql: many () -> { id: int4, tid: int4, a: text(¬NUL), st: text(¬NUL), short: int4, b: text(¬NUL)? }
-using_star.sql: many () -> { id: int4, tid: int4, a: text(¬NUL), st: text(¬NUL), short: int4, b: text(¬NUL)? }
+using_star.sql: many () -> { id: int4, tid: int4, a: text(¬NUL), st: text(¬NUL), short: int4, b: text(¬NUL)? } key (id)

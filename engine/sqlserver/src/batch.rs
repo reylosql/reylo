@@ -162,7 +162,8 @@ impl Dialect for TSql {
 /// The batch's statements, as T-SQL takes them, with or without a `;` after each. sqlparser 0.63
 /// reads that at a batch's top level alone: it stops for a `;` after each statement of a block
 /// (`begin … end`, a `while`'s body), and reads a `return` with no value as returning the statement
-/// after it. T-SQL wants neither, so the engine puts a `;` after such a `return`, and where the
+/// after it. A column named with its table's schema is read by the table's name alone
+/// ([`crate::qualified_names`]). T-SQL wants neither, so the engine puts a `;` after such a `return`, and where the
 /// parser stops for one after a statement it has read whole.
 pub fn parse(sql: &str) -> Option<Vec<Statement>> {
     let dialect = TSql;
@@ -175,7 +176,10 @@ pub fn parse(sql: &str) -> Option<Vec<Statement>> {
         options.require_semicolon_stmt_delimiter = false;
         let mut parser = Parser::new(&dialect).with_options(options).with_tokens_with_locations(tokens.clone());
         let error = match parser.parse_statements() {
-            Ok(statements) => return Some(statements),
+            Ok(mut statements) => {
+                crate::qualified_names::shorten(&mut statements);
+                return Some(statements);
+            }
             Err(e) => e.to_string(),
         };
         let next = parser.peek_token_ref();

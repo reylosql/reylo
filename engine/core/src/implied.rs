@@ -125,8 +125,11 @@ impl Condition {
                 known(&OneOf(column.clone(), vec![Literal::Number(if one { "1" } else { "0" }.into())]))
             }
             Null(column) if null == Some(column.as_str()) => Some(true),
-            Null(_) => facts.iter().find_map(|fact| match fact {
+            Null(column) => facts.iter().find_map(|fact| match fact {
                 Not(of) if **of == *self => Some(false),
+                // No comparison of a NULL is TRUE.
+                OneOf(of, _) if of == column => Some(false),
+                Not(of) if matches!(&**of, OneOf(of, _) if of == column) => Some(false),
                 fact => (*fact == self).then_some(true),
             }),
             OneOf(column, values) => facts.iter().find_map(|fact| match fact {

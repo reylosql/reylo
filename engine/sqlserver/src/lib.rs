@@ -23,6 +23,7 @@ pub mod json;
 pub mod levels;
 pub mod nulls;
 pub mod params;
+mod qualified_names;
 pub mod reads;
 pub mod schema_fingerprint;
 pub mod sqlserver;

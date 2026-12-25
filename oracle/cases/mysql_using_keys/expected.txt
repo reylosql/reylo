@@ -1,0 +1,28 @@
+another_collation.sql: many (id: int32) -> { code: varchar(≤20), n: int }
+another_type.sql: many (id: int32) -> { label: varchar(≤20), id: int }
+bare.sql: at_most_one (org: int32, id: int32) -> { name: varchar(≤20), seats: int }
+bare_beside_another_column.sql: at_most_one (org: int32, id: int32) -> { name: varchar(≤20), seats: int }
+chain.sql: at_most_one (id: int32, org: int32) -> { name: varchar(≤20), seats: int, plan: varchar(≤20)? }
+chain_beside_an_on.sql: many (org: int32, id: int32) -> { name: varchar(≤20), plan: varchar(≤20) }
+chain_in_parentheses.sql: at_most_one (org: int32, id: int32) -> { name: varchar(≤20), plan: varchar(≤20) }
+chain_right_of_a_left.sql: at_most_one (org: int32, id: int32) -> { name: varchar(≤20), plan: varchar(≤20)? }
+from_the_right.sql: at_most_one (org: int32, id: int32) -> { name: varchar(≤20), seats: int }
+grouped.sql: at_most_one (org: int32) -> { org_id: int, n: bigint }
+inner.sql: at_most_one (org: int32, id: int32) -> { name: varchar(≤20), seats: int }
+left.sql: at_most_one (org: int32, id: int32) -> { name: varchar(≤20), seats: int? }
+left_by_its_right.sql: many (org: int32, id: int32) -> { name: varchar(≤20), seats: int }
+many_right.sql: many (org: int32, id: int32) -> { name: varchar(≤20), email: varchar(≤20) }
+natural.sql: at_most_one (org: int32, id: int32) -> { name: varchar(≤20), seats: int }
+natural_invisible.sql: many (org: int32, id: int32) -> { note: varchar(≤20)?, seats: int }
+natural_left.sql: at_most_one (org: int32, id: int32) -> { name: varchar(≤20), seats: int? }
+natural_more_columns.sql: at_most_one (org: int32, id: int32) -> { seats: int, plan: varchar(≤20) }
+no_filter.sql: many () -> { name: varchar(≤20), seats: int }
+part_of_the_key.sql: many (org: int32, id: int32) -> { name: varchar(≤20), email: varchar(≤20) }
+right.sql: at_most_one (org: int32, id: int32) -> { name: varchar(≤20)?, seats: int }
+right_by_its_left.sql: many (org: int32, id: int32) -> { name: varchar(≤20), seats: int }
+star.sql: at_most_one (org: int32, id: int32) -> { org_id: int, id: int, name: varchar(≤20), seats: int? }
+star_keys.sql: at_most_one (org: int32, id: int32) -> { org_id: int, id: int, name: varchar(≤20), seats: int }
+star_keys_left.sql: many (org: int32, id: int32) -> { org_id: int, id: int, name: varchar(≤20), email: varchar(≤20)? }
+subquery.sql: at_most_one (org: int32, id: int32) -> { name: varchar(≤20), n: bigint }
+view.sql: at_most_one (org: int32, id: int32) -> { name: varchar, seats: int }
+with_query.sql: at_most_one (org: int32, id: int32) -> { name: varchar(≤20) }

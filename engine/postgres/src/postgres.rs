@@ -2876,10 +2876,21 @@ impl<'a> Engine<'a> {
             // A column every row a scan of the relation reads holds a value in ([`Catalog::not_null`]).
             let reads = relations.get(oid).map(|(_, reads)| reads);
             let not_null = |column: &str| attnum(column).is_some_and(|a| reads.is_some_and(|reads| reads.get(&a) == Some(&true)));
-            let selected = |i: usize| selected.as_ref().and_then(|s| s.columns.get(i)).is_some_and(|c| !c.nullable);
-            // A column whose type, a domain's base type, no user's or extension's cast targets.
-            let uncast = |column: &str| columns.type_of(&found.target, column).and_then(|t| registry.get(registry.resolve_domain(t))).is_some_and(|t| trust.cast_targets.as_ref().is_none_or(|targets| targets.contains(&t.name)));
-            let written = found.non_null(&not_null, &selected, &uncast);
+            let source = selected.as_ref();
+            let selected = |i: usize| source.and_then(|s| s.columns.get(i)).is_some_and(|c| !c.nullable);
+            let ty = |leaf: &infer::WrittenLeaf| match leaf {
+                infer::WrittenLeaf::Target(column) | infer::WrittenLeaf::Excluded(column) => columns.type_of(&found.target, column),
+                infer::WrittenLeaf::Selected(i) => source.and_then(|s| s.columns.get(*i)).map(|c| c.type_oid),
+                infer::WrittenLeaf::Other => None,
+            };
+            // No user's or extension's cast targets the column's type, a domain's base type, or none
+            // converts a value of the type written.
+            let uncast = |column: &str, from: Option<u32>| {
+                columns.type_of(&found.target, column).and_then(|t| registry.get(registry.resolve_domain(t))).is_some_and(|t| {
+                    trust.cast_targets.as_ref().is_none_or(|targets| targets.contains(&t.name)) || from.zip(trust.overloads.as_ref()).is_some_and(|(from, o)| !o.0.converts_to(&t.name, from))
+                })
+            };
+            let written = found.non_null(&not_null, &selected, &ty, &uncast);
             for ((column, raw), col) in found.columns.iter().zip(&raw.columns).zip(described.columns.iter_mut()) {
                 if column.as_deref().is_some_and(|column| raw.table == *oid && attnum(column) == Some(raw.attnum) && written.contains(column)) {
                     col.nullable = false;

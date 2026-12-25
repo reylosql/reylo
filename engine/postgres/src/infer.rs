@@ -100,7 +100,7 @@ pub const FUNCTIONS: &[&str] = &["count", "sum", "avg", "min", "max", "json_agg"
 pub const POSTGRES_TOTAL: &[&str] = &[
     "initcap", "casefold", "length", "char_length", "character_length", "octet_length", "btrim", "ltrim", "rtrim", "md5", "hashtext", "hashtextextended",
     "reverse", "repeat", "replace", "left", "right", "lpad", "rpad", "translate", "ascii", "chr", "split_part", "strpos", "starts_with",
-    "regexp_replace", "quote_ident", "quote_literal", "encode", "decode", "to_hex", "to_timestamp", "to_date", "uuidv7",
+    "regexp_replace", "quote_ident", "quote_literal", "encode", "decode", "convert_to", "convert_from", "sha224", "sha256", "sha384", "sha512", "pg_column_size", "to_hex", "to_timestamp", "to_date", "uuidv7",
     "abs", "round", "floor", "ceil", "ceiling", "trunc", "sign", "sqrt", "cbrt", "exp", "ln", "log", "power", "mod",
     "date_trunc", "date_bin", "age", "make_date", "make_timestamp", "make_timestamptz", "nextval",
     // `make_interval` and `make_time` raise for a value out of range; `x AT TIME ZONE z` and `x AT
@@ -250,14 +250,14 @@ const POSTGRES_JSONB_NULL_CASTS: &[&str] = &["bool", "numeric", "int2", "int4", 
 /// there on may be a domain over any type.
 const FIRST_USER_OID: u32 = 16384;
 /// Postgres built-ins that never answer NULL, whatever their arguments: the clock and random
-/// functions, the constructors that turn a NULL argument into an empty string or a JSON null, and
-/// `enum_first` and `enum_last`, whose argument only says the enum, and which raise for an enum
+/// functions, the constructors that turn a NULL argument into an empty string or a JSON null,
+/// `set_config`, which answers the setting it leaves and resets one given NULL, and `enum_first` and `enum_last`, whose argument only says the enum, and which raise for an enum
 /// with no label. A `VARIADIC` call is read as nothing, since `concat(VARIADIC NULL::text[])` is NULL.
 /// `uuidv4` is PostgreSQL 18's; `uuidv7` is NULL for a NULL shift, so it is in [`POSTGRES_TOTAL`],
 /// and never NULL without one.
 pub const POSTGRES_NEVER_NULL: &[&str] = &[
     "now", "clock_timestamp", "statement_timestamp", "transaction_timestamp", "gen_random_uuid", "uuidv4", "random",
-    "concat", "quote_nullable", "num_nulls", "num_nonnulls",
+    "concat", "quote_nullable", "num_nulls", "num_nonnulls", "set_config",
     "json_build_object", "json_build_array", "jsonb_build_object", "jsonb_build_array", "enum_first", "enum_last",
 ];
 /// The type a never-null built-in of [`POSTGRES_NEVER_NULL`] returns, where it is the one type
@@ -268,7 +268,7 @@ fn never_null_type(name: &str) -> Option<u32> {
         "now" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp" => oid::TIMESTAMPTZ,
         "gen_random_uuid" | "uuidv4" => oid::UUID,
         "random" => oid::FLOAT8,
-        "concat" | "quote_nullable" => oid::TEXT,
+        "concat" | "quote_nullable" | "set_config" => oid::TEXT,
         "num_nulls" | "num_nonnulls" => oid::INT4,
         "json_build_object" | "json_build_array" => oid::JSON,
         "jsonb_build_object" | "jsonb_build_array" => oid::JSONB,
@@ -314,7 +314,7 @@ pub const POSTGRES_STRICT: &[&str] = &[
 /// function, never a column of the row.
 const POSTGRES_ROW_TAKERS: &[&str] = &[
     "count", "row_to_json", "to_json", "to_jsonb", "array_agg", "json_agg", "jsonb_agg", "concat", "num_nulls", "num_nonnulls",
-    "quote_nullable", "quote_literal", "json_build_object", "json_build_array", "jsonb_build_object", "jsonb_build_array",
+    "quote_nullable", "quote_literal", "pg_column_size", "json_build_object", "json_build_array", "jsonb_build_object", "jsonb_build_array",
 ];
 /// The functions the rules read with a built-in that may return a row: `min` and `max` of a
 /// `record` (PostgreSQL 16 on), and `lag`, `lead`, `first_value`, `last_value`, `any_value`,
@@ -6180,10 +6180,10 @@ pub struct WrittenReturning {
 impl WrittenReturning {
     /// The target's columns the statement writes a non-null value to in every row it returns.
     /// `not_null` says which of the target's columns hold a value in every row of it, `selected`
-    /// which columns of the INSERT's SELECT do, and `uncast` which columns are of a type no cast of
-    /// a user's or an extension's targets: a value that may reach a column through an assignment
-    /// cast is non-null there only then.
-    pub fn non_null(&self, not_null: &dyn Fn(&str) -> bool, selected: &dyn Fn(usize) -> bool, uncast: &dyn Fn(&str) -> bool) -> HashSet<String> {
+    /// which columns of the INSERT's SELECT do, `ty` the type of what a leaf reads, where it is known,
+    /// and `uncast` whether a value of a type, or of any where it is not known, reaches a column
+    /// through no cast function of a user's or an extension's, which may give NULL.
+    pub fn non_null(&self, not_null: &dyn Fn(&str) -> bool, selected: &dyn Fn(usize) -> bool, ty: &dyn Fn(&WrittenLeaf) -> Option<u32>, uncast: &dyn Fn(&str, Option<u32>) -> bool) -> HashSet<String> {
         let holds = |value: &WrittenValue, column: &str, excluded: &dyn Fn(&str) -> bool| {
             let leaves: Vec<DescribedColumn> = value
                 .leaves
@@ -6195,10 +6195,11 @@ impl WrittenReturning {
                         WrittenLeaf::Selected(i) => selected(*i),
                         WrittenLeaf::Other => false,
                     };
-                    DescribedColumn { name: String::new(), type_oid: oid::UNKNOWN, typmod: -1, type_name: String::new(), nullable: !non_null, nullable_items: None, distinct_items: false, nested: None, values: None, document: None, document_unsure: false, non_finite: Default::default(), facts: Default::default(), whole_row: false, own_row: false }
+                    DescribedColumn { name: String::new(), type_oid: ty(leaf).unwrap_or(oid::UNKNOWN), typmod: -1, type_name: String::new(), nullable: !non_null, nullable_items: None, distinct_items: false, nested: None, values: None, document: None, document_unsure: false, non_finite: Default::default(), facts: Default::default(), whole_row: false, own_row: false }
                 })
                 .collect();
-            (!value.cast || uncast(column)) && resolve(&value.claim, Some(&leaves)).non_null
+            let written = resolve(&value.claim, Some(&leaves));
+            written.non_null && (!value.cast || uncast(column, written.type_oid.filter(|t| *t != oid::UNKNOWN)))
         };
         // The columns every way writes a non-null value to.
         let every = |ways: &[HashMap<String, Vec<WrittenValue>>], excluded: &dyn Fn(&str) -> bool| -> Option<HashSet<String>> {
@@ -7330,7 +7331,7 @@ mod tests {
         // in every row of the table, `n` is of a type a user's cast targets, and the SELECT that
         // feeds an INSERT has its second column non-null.
         let written = |sql: &str| {
-            let mut out: Vec<String> = found(sql).non_null(&|c| c == "id", &|i| i == 1, &|c| c != "n").into_iter().collect();
+            let mut out: Vec<String> = found(sql).non_null(&|c| c == "id", &|i| i == 1, &|_| None, &|c, _| c != "n").into_iter().collect();
             out.sort();
             out
         };
@@ -8355,7 +8356,7 @@ mod tests {
         assert_eq!(reads("SELECT id, name FROM users"), vec![ItemRead::Table, ItemRead::Table]);
         assert_eq!(reads("SELECT u.name, public.users.id FROM users u"), vec![ItemRead::Table, ItemRead::Other]);
         assert_eq!(reads("SELECT u.name, p.title, name FROM users u JOIN posts p ON p.user_id = u.id"), vec![ItemRead::Table, ItemRead::Table, ItemRead::Other]);
-        assert_eq!(reads("SELECT public.users.id FROM public.users"), vec![ItemRead::Other]);
+        assert_eq!(reads("SELECT public.users.id FROM public.users"), vec![ItemRead::Table]);
         assert_eq!(reads("SELECT x.id FROM public.users x"), vec![ItemRead::Table]);
         // A WITH query of that name is no table, whatever its statement reads, and a write's is
         // the rows it returns; an expression and a `*` read no one column.

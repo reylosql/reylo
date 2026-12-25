@@ -15,7 +15,8 @@ pub fn parse(sql: &str) -> syntax::postgres::Result<Parsed> {
 }
 
 /// Parse `sql`, on the engine's stack, with its row comparisons read as the scalar comparisons
-/// Postgres makes of them ([`crate::row_comparisons`]). Every parse of the engine and of a host
+/// Postgres makes of them ([`crate::row_comparisons`]) and a column named with its table's schema by
+/// the table's name alone ([`crate::qualified_names`]). Every parse of the engine and of a host
 /// that reads the tree itself comes through here: the reading of the tree is the deepest recursion
 /// of an analysis, and a caller that is not on the engine's stack (a helper on a tokio worker) gets the
 /// room for it all the same. The tree comes back to the caller, whose own walks over it take far
@@ -39,7 +40,10 @@ pub(crate) fn view(sql: &str) -> syntax::postgres::Result<Rc<Tree>> {
     if let Some(tree) = kept {
         return Ok(tree);
     }
-    let parsed = run(|| syntax::postgres::parse_at_most_with(sql, MAX_DEPTH as u32, crate::row_comparisons::expand).map(|protobuf| Parsed { protobuf }))?;
+    let parsed = run(|| syntax::postgres::parse_at_most_with(sql, MAX_DEPTH as u32, |list| {
+            crate::row_comparisons::expand(list);
+            crate::qualified_names::shorten(sql, list);
+        }).map(|protobuf| Parsed { protobuf }))?;
     let tree = Rc::new(Tree { parsed, json: OnceCell::new(), edits: OnceCell::new() });
     TREES.with(|kept| {
         let mut kept = kept.borrow_mut();

@@ -221,6 +221,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         plan.checked = crate::implied::columns(s, &plan.refs, keys);
     }
     let never_null = crate::nulls::never_null(parsed, &plan, probed.as_deref(), described.len(), &levels);
+    let written = crate::nulls::written(parsed, keys.as_ref(), described.len(), &levels);
     // Every aggregate a rule asked the server to place, placed: until then each read as the outer
     // query's, and a rule bounded nothing by it.
     levels.settled()?;
@@ -230,7 +231,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let nullable = c.nullable && !never_null.get(i).copied().unwrap_or(false);
+            let nullable = c.nullable && ![&never_null, &written].iter().any(|never| never.get(i).copied().unwrap_or(false));
             match shapes[i].clone() {
                 // A document the statement builds: what it holds, and NULL only where the shape may be.
                 Some(shape) => {

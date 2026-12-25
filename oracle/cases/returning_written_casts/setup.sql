@@ -9,3 +9,6 @@ create function boxed_text(boxed) returns text language sql as 'select null::tex
 create cast (boxed as text) with function boxed_text(boxed) as assignment;
 create table u (id int primary key, note varchar, other text);
 insert into u values (1, 'a', 'b');
+-- An operator of an extension's beside a built-in one of its name, as `hstore` adds `||`.
+create function boxed_joined(boxed, boxed) returns text language sql as 'select null::text';
+create operator || (leftarg = boxed, rightarg = boxed, function = boxed_joined);

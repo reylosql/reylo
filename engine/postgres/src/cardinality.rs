@@ -1282,9 +1282,9 @@ fn output(s: &SelectStmt, n: i32) -> Option<&protobuf::Node> {
 struct From<'a> {
     items: Vec<Item<'a>>,
     conjuncts: Vec<Conjunct<'a>>,
-    /// Each outer join: the items it may leave as NULLs, those of its other side, and its ON, where
-    /// it is no USING or NATURAL join, which compares columns of any of them.
-    outer: Vec<(std::ops::Range<usize>, std::ops::Range<usize>, Option<&'a protobuf::Node>)>,
+    /// Each outer join: the items it may leave as NULLs, those of its other side, and the tests that
+    /// pair the two, where the proof reads each.
+    outer: Vec<(std::ops::Range<usize>, std::ops::Range<usize>, Option<Vec<Test<'a>>>)>,
     /// The unflattened FROM, for field names shared with functions. Its visible columns
     /// include renamed and derived outputs, not just the base tables' catalog columns.
     clause: &'a [protobuf::Node],
@@ -1292,9 +1292,9 @@ struct From<'a> {
     /// The names of the statement's own and enclosing WITH queries, for resolving unqualified
     /// references. Only `with` introduces names when descending into a child statement.
     ctes: Vec<String>,
-    /// The column names a USING join merges, and whether a NATURAL join merges any: a bare such
-    /// name reads the merged column, which is of a type common to both sides and neither one's.
-    using: Vec<String>,
+    /// The columns USING and NATURAL joins merge, a join's after those of the joins inside it.
+    merges: Vec<Merged>,
+    /// Whether a NATURAL join merges columns the proof cannot name, so that any bare name may be one.
     natural: bool,
     /// The aliases of USING joins' merged columns (`using (id) as k`), which are of either side.
     using_aliases: Vec<String>,
@@ -1354,9 +1354,52 @@ enum Source<'a> {
     Opaque,
 }
 
-/// A conjunct of the WHERE or of an ON clause.
+/// A column a USING or a NATURAL join merges. A bare name for it reads the left side's column (the
+/// right side's under a RIGHT JOIN), converted to a type common to both sides where theirs differ.
+struct Merged {
+    column: String,
+    /// The items the join joins.
+    items: std::ops::Range<usize>,
+    /// The item whose column a bare name reads as it is: none where the two sides' types differ, or
+    /// are not known.
+    of: Option<usize>,
+}
+
+/// A USING join, by the columns it names, or a NATURAL one, before its columns are placed.
+struct Merging<'a> {
+    named: Option<Vec<&'a str>>,
+    left: std::ops::Range<usize>,
+    right: std::ops::Range<usize>,
+    may_pin: Vec<usize>,
+    inner: bool,
+    /// Whether it is a RIGHT JOIN.
+    mirrored: bool,
+    /// Its place in [`From::outer`], for an outer join.
+    outer: Option<usize>,
+}
+
+/// A test the proof reads: one the statement writes, or an equality a USING or a NATURAL join stands
+/// for, which the server makes of its columns and compares as an ON would (`transformJoinUsingClause`).
+#[derive(Clone)]
+enum Test<'a> {
+    Written(&'a protobuf::Node),
+    Merging(Rc<protobuf::Node>),
+}
+
+impl Deref for Test<'_> {
+    type Target = protobuf::Node;
+
+    fn deref(&self) -> &protobuf::Node {
+        match self {
+            Test::Written(node) => node,
+            Test::Merging(node) => node,
+        }
+    }
+}
+
+/// A conjunct of the WHERE or of a join's condition.
 struct Conjunct<'a> {
-    node: &'a protobuf::Node,
+    node: Test<'a>,
     /// For an ON clause, the items it may pin, by index: either side of an inner join, the right
     /// side of a LEFT JOIN, the left of a RIGHT JOIN. `None` for the WHERE, which may pin any.
     may_pin: Option<Vec<usize>>,
@@ -1387,11 +1430,11 @@ pub(crate) fn conjuncts_of(node: &protobuf::Node) -> Vec<&protobuf::Node> {
 impl<'a> From<'a> {
     fn read(s: &'a SelectStmt, catalog: &Catalog) -> From<'a> {
         let ctes = with_names(s.with_clause.as_ref()).chain(catalog.enclosing_ctes.iter()).cloned().collect();
-        let mut from = From { items: Vec::new(), conjuncts: Vec::new(), outer: Vec::new(), clause: &s.from_clause, level: OnceCell::new(), ctes, using: Vec::new(), natural: false, using_aliases: Vec::new(), refused: None, with: s.with_clause.as_ref(), one_row_ins: OnceCell::new() };
+        let mut from = From { items: Vec::new(), conjuncts: Vec::new(), outer: Vec::new(), clause: &s.from_clause, level: OnceCell::new(), ctes, merges: Vec::new(), natural: false, using_aliases: Vec::new(), refused: None, with: s.with_clause.as_ref(), one_row_ins: OnceCell::new() };
         from.joins(&s.from_clause, catalog);
         if let Some(w) = s.where_clause.as_deref() {
             for node in conjuncts_of(w) {
-                from.conjuncts.push(Conjunct { node, may_pin: None, inner: true });
+                from.conjuncts.push(Conjunct { node: Test::Written(node), may_pin: None, inner: true });
             }
         }
         from
@@ -1404,8 +1447,8 @@ impl<'a> From<'a> {
         let ctes = with_names(with).chain(catalog.enclosing_ctes.iter()).cloned().collect();
         let (alias, renamed) = rv.alias.as_ref().map_or_else(|| (rv.relname.clone(), false), |a| (a.aliasname.clone(), !a.colnames.is_empty()));
         let item = Item { alias, source: Source::Relation(rv), nullable: false, proven_one: false, renamed, columns: Vec::new() };
-        let conjuncts = where_clause.into_iter().flat_map(conjuncts_of).map(|node| Conjunct { node, may_pin: None, inner: true }).collect();
-        let mut from = From { items: vec![item], conjuncts, outer: Vec::new(), clause: joined, level: OnceCell::new(), ctes, using: Vec::new(), natural: false, using_aliases: Vec::new(), refused: None, with, one_row_ins: OnceCell::new() };
+        let conjuncts = where_clause.into_iter().flat_map(conjuncts_of).map(|node| Conjunct { node: Test::Written(node), may_pin: None, inner: true }).collect();
+        let mut from = From { items: vec![item], conjuncts, outer: Vec::new(), clause: joined, level: OnceCell::new(), ctes, merges: Vec::new(), natural: false, using_aliases: Vec::new(), refused: None, with, one_row_ins: OnceCell::new() };
         from.joins(joined, catalog);
         from
     }
@@ -1420,18 +1463,72 @@ impl<'a> From<'a> {
     /// An ON sees just the two sides of its join. Once the whole FROM is flat, discard
     /// any conjunct the proof would read against a sibling instead, even by a bare name.
     fn joins(&mut self, items: &'a [protobuf::Node], catalog: &Catalog) {
-        let mut tests = Vec::new();
+        let (mut tests, mut merging) = (Vec::new(), Vec::new());
         for item in items {
-            self.flatten(item, false, &mut tests);
+            self.flatten(item, false, &mut tests, &mut merging);
+        }
+        for join in merging {
+            self.merge(join, catalog);
         }
         for (visible, test) in tests {
-            if visible.len() == self.items.len() || self.reads(test.node, catalog).is_some_and(|reads| reads.iter().all(|(i, _)| visible.contains(i))) {
+            if visible.len() == self.items.len() || self.reads(&test.node, catalog).is_some_and(|reads| reads.iter().all(|(i, _)| visible.contains(i))) {
                 self.conjuncts.push(test);
             }
         }
     }
 
-    fn flatten(&mut self, node: &'a protobuf::Node, nullable: bool, tests: &mut Vec<(std::ops::Range<usize>, Conjunct<'a>)>) {
+    /// Read a USING or a NATURAL join as the equalities it stands for, one for each column it merges:
+    /// those a USING names, and for a NATURAL one every column both sides show.
+    fn merge(&mut self, join: Merging<'a>, catalog: &Catalog) {
+        let named = join.named.map(|named| named.into_iter().map(String::from).collect());
+        let Some(columns) = named.or_else(|| {
+            let shown = |side: &std::ops::Range<usize>| Some(side.clone().map(|i| self.level(catalog).columns_of(&self.items[i].alias)).collect::<Option<Vec<_>>>()?.concat());
+            let (left, right) = (shown(&join.left)?, shown(&join.right)?);
+            Some(left.into_iter().filter(|column| right.contains(column)).map(String::from).collect::<Vec<_>>())
+        }) else {
+            self.natural = true;
+            return;
+        };
+        let mut on = Some(Vec::new());
+        for column in columns {
+            let sides = self.holder(&column, &join.left, catalog).zip(self.holder(&column, &join.right, catalog));
+            let of = sides.filter(|(l, r)| {
+                let ty = self.item_type(*l, &column, catalog);
+                ty.is_some() && ty == self.item_type(*r, &column, catalog)
+            });
+            match sides {
+                Some((l, r)) => {
+                    let test = Test::Merging(Rc::new(equal_columns([&self.items[l].alias, &self.items[r].alias], &column)));
+                    on.iter_mut().for_each(|on| on.push(test.clone()));
+                    self.conjuncts.push(Conjunct { node: test, may_pin: Some(join.may_pin.clone()), inner: join.inner });
+                }
+                None => on = None,
+            }
+            self.merges.push(Merged { column, items: join.left.start..join.right.end, of: of.map(|(l, r)| if join.mirrored { r } else { l }) });
+        }
+        if let Some(at) = join.outer {
+            self.outer[at].2 = on;
+        }
+    }
+
+    /// The item of one side of a join whose column a USING or a NATURAL join of the name compares: the
+    /// one item there that shows the column, or the one whose column a join inside the side merged it
+    /// into. The server refuses a name two of them show.
+    fn holder(&self, column: &str, side: &std::ops::Range<usize>, catalog: &Catalog) -> Option<usize> {
+        if self.natural {
+            return None;
+        }
+        if let Some(merged) = self.merges.iter().rev().find(|m| m.column == column && side.start <= m.items.start && m.items.end <= side.end) {
+            return merged.of;
+        }
+        let mut showing = side.clone().filter(|i| {
+            let alias = &self.items[*i].alias;
+            self.items.iter().filter(|it| it.alias == *alias).count() == 1 && (self.has_column(*i, column, catalog) || self.level(catalog).has_column(alias, column))
+        });
+        showing.next().filter(|_| showing.next().is_none())
+    }
+
+    fn flatten(&mut self, node: &'a protobuf::Node, nullable: bool, tests: &mut Vec<(std::ops::Range<usize>, Conjunct<'a>)>, merging: &mut Vec<Merging<'a>>) {
         let named = |a: &protobuf::Alias| (a.aliasname.clone(), !a.colnames.is_empty());
         let columns = |a: Option<&protobuf::Alias>| a.map(|a| a.colnames.iter().filter_map(field_name).map(String::from).collect()).unwrap_or_default();
         match node.node.as_ref() {
@@ -1464,8 +1561,6 @@ impl<'a> From<'a> {
                     self.refused = Some("a join with an alias of its own hides the names of the relations it joins");
                 }
                 let kind = j.jointype;
-                self.natural |= j.is_natural;
-                self.using.extend(j.using_clause.iter().filter_map(|n| field_name(n).map(String::from)));
                 self.using_aliases.extend(j.join_using_alias.iter().map(|a| a.aliasname.clone()));
                 let (left, right) = if kind == JoinType::JoinLeft as i32 {
                     (nullable, true)
@@ -1479,33 +1574,36 @@ impl<'a> From<'a> {
                 };
                 let start = self.items.len();
                 if let Some(l) = j.larg.as_deref() {
-                    self.flatten(l, left, tests);
+                    self.flatten(l, left, tests, merging);
                 }
                 let middle = self.items.len();
                 if let Some(r) = j.rarg.as_deref() {
-                    self.flatten(r, right, tests);
+                    self.flatten(r, right, tests, merging);
                 }
                 let end = self.items.len();
-                if kind != JoinType::JoinInner as i32 {
-                    let (left, right) = (start..middle, middle..end);
-                    let (nulled, kept) = if kind == JoinType::JoinLeft as i32 { (right, left) } else { (left, right) };
-                    self.outer.push((nulled, kept, j.quals.as_deref()));
+                let (left, right) = (start..middle, middle..end);
+                let mirrored = kind == JoinType::JoinRight as i32;
+                let merges = j.is_natural || !j.using_clause.is_empty();
+                let outer = (kind != JoinType::JoinInner as i32).then(|| {
+                    let (nulled, kept) = if kind == JoinType::JoinLeft as i32 { (right.clone(), left.clone()) } else { (left.clone(), right.clone()) };
+                    self.outer.push((nulled, kept, j.quals.as_deref().map(|on| vec![Test::Written(on)])));
+                    self.outer.len() - 1
+                });
+                let (may_pin, inner): (Vec<usize>, bool) = if kind == JoinType::JoinInner as i32 {
+                    ((start..end).collect(), true)
+                } else if kind == JoinType::JoinLeft as i32 {
+                    (right.clone().collect(), false)
+                } else if mirrored {
+                    (left.clone().collect(), false)
+                } else {
+                    (Vec::new(), false)
+                };
+                for node in j.quals.as_deref().into_iter().flat_map(conjuncts_of) {
+                    tests.push((start..end, Conjunct { node: Test::Written(node), may_pin: Some(may_pin.clone()), inner }));
                 }
-                // USING and NATURAL equate columns the parse tree does not spell out, so they
-                // pin nothing here; the WHERE still may.
-                if let (Some(quals), true, false) = (j.quals.as_deref(), j.using_clause.is_empty(), j.is_natural) {
-                    let (may_pin, inner): (Vec<usize>, bool) = if kind == JoinType::JoinInner as i32 {
-                        ((start..end).collect(), true)
-                    } else if kind == JoinType::JoinLeft as i32 {
-                        ((middle..end).collect(), false)
-                    } else if kind == JoinType::JoinRight as i32 {
-                        ((start..middle).collect(), false)
-                    } else {
-                        (Vec::new(), false)
-                    };
-                    for node in conjuncts_of(quals) {
-                        tests.push((start..end, Conjunct { node, may_pin: Some(may_pin.clone()), inner }));
-                    }
+                if merges {
+                    let named = (!j.is_natural).then(|| j.using_clause.iter().filter_map(field_name).collect());
+                    merging.push(Merging { named, left, right, may_pin, inner, mirrored, outer });
                 }
             }
             other => {
@@ -1574,7 +1672,7 @@ impl<'a> From<'a> {
                         _ => at_most_one_select(sub, dialect, trust, &inside).is_ok(),
                     }
             };
-            self.conjuncts.iter().filter_map(|c| one_row_in(c.node).filter(|(_, sub)| bounded(sub)).map(|_| c.node as *const protobuf::Node as usize)).collect()
+            self.conjuncts.iter().filter_map(|c| one_row_in(&c.node).filter(|(_, sub)| bounded(sub)).map(|_| &*c.node as *const protobuf::Node as usize)).collect()
         });
         // The items of one row at most per row of the rest (rule 4).
         let per_row: Vec<bool> = self
@@ -1595,7 +1693,7 @@ impl<'a> From<'a> {
         // join may leave as NULLs, and those whose NULLs a condition of every row rejects. An inner
         // join's ON is no such condition inside an outer join's side.
         let every_row = |c: &&Conjunct| c.inner && c.may_pin.as_ref().is_none_or(|sides| !self.outer.iter().any(|join| sides.iter().all(|k| join.0.contains(k))));
-        let strict: Vec<Vec<infer::Strict>> = if self.outer.is_empty() { Vec::new() } else { self.conjuncts.iter().filter(every_row).map(|c| infer::strict_in(c.node)).collect() };
+        let strict: Vec<Vec<infer::Strict>> = if self.outer.is_empty() { Vec::new() } else { self.conjuncts.iter().filter(every_row).map(|c| infer::strict_in(&c.node)).collect() };
         let present: Vec<bool> = (0..n).map(|i| !self.items[i].nullable || strict.iter().any(|s| self.null_in(s, i, catalog))).collect();
         let stands: Vec<bool> = (0..n).map(|i| constant || done[i] || present[i]).collect();
         let turns = if constant { Vec::new() } else { self.turns(&varies, catalog) };
@@ -1613,7 +1711,7 @@ impl<'a> From<'a> {
                     Source::Relation(_) if per_row[i] => !constant && rest(),
                     // A row of NULLs passes a key's CHECK, an IS NULL and `coalesce(code, 0) = 0`.
                     Source::Relation(_) if constant && !present[i] => false,
-                    Source::Relation(rv) => self.key_pinned(i, rv, &steady, constant, catalog) || self.derived_pinned(i, &keys[i], &steady, constant, catalog),
+                    Source::Relation(rv) => self.key_pinned(i, rv, &steady, constant, trust, catalog) || self.derived_pinned(i, &keys[i], &steady, constant, catalog),
                     _ if constant && item.nullable => false,
                     Source::With(cte, recursive) => !*recursive && (with_query_at_most_one(cte, dialect, trust, inside(i)) || self.derived_pinned(i, &keys[i], &steady, constant, catalog)),
                     Source::Subquery(sub, lateral) => (!*lateral || rest()) && (at_most_one_select(sub, dialect, trust, inside(i)).is_ok() || self.derived_pinned(i, &keys[i], &steady, constant, catalog)),
@@ -1649,7 +1747,7 @@ impl<'a> From<'a> {
                     _ => Some(Vec::new()),
                 };
                 let side = if volatile || nulled.clone().any(|j| varies[j]) { None } else { nulled.clone().map(within).collect::<Option<Vec<_>>>() };
-                (side.map(|read| read.concat()), on.and_then(read))
+                (side.map(|read| read.concat()), on.as_ref().and_then(|on| Some(on.iter().map(|test| read(test)).collect::<Option<Vec<_>>>()?.concat())))
             })
             .collect()
     }
@@ -1704,7 +1802,7 @@ impl<'a> From<'a> {
             Some(may) => may.contains(&i) && (!constant || (c.inner && !item.nullable)),
         };
         keys.iter().any(|key| {
-            !key.is_empty() && key.iter().all(|part| self.conjuncts.iter().any(|c| usable(c) && self.equates_as(c.node, i, &part.name, &part.relation, &part.column, done, catalog)))
+            !key.is_empty() && key.iter().all(|part| self.conjuncts.iter().any(|c| usable(c) && self.equates_as(&c.node, i, &part.name, &part.relation, &part.column, done, catalog)))
         })
     }
 
@@ -1722,7 +1820,7 @@ impl<'a> From<'a> {
             Source::Relation(rv) => {
                 let relation = catalog_name(rv);
                 let full = catalog.unique_keys.get(&relation).into_iter().flatten();
-                let partial = catalog.partial_keys.get(&relation).into_iter().flatten().filter(|(_, p)| self.restricts(i, p)).map(|(k, _)| k);
+                let partial = catalog.partial_keys.get(&relation).into_iter().flatten().filter(|(_, p)| self.restricts(i, p, &|k| k.inner, trust, catalog)).map(|(k, _)| k);
                 full.chain(partial).filter(|k| !k.is_empty()).map(|k| k.iter().map(|c| Part { name: c.clone(), relation: relation.clone(), column: c.clone() }).collect()).collect()
             }
             _ => self.through(i, catalog, |body, scope, columns| renamed_keys(output_keys(body, dialect, trust, scope), body, columns)).unwrap_or_default(),
@@ -1806,7 +1904,7 @@ impl<'a> From<'a> {
             // A table's own columns are placed above; a name it lacks is an enclosing query's. The
             // item's own name may be no column of it but the whole row, which `name.name` would
             // read as a function of that row: neither is placed.
-            [column] if self.items.len() == 1 && c.fields.len() == 1 && !self.merged(column) && !matches!(self.items[0].source, Source::Relation(_)) && self.items[0].alias != *column => Some((0, column.to_string())),
+            [column] if self.items.len() == 1 && c.fields.len() == 1 && self.merged(column).is_none() && !matches!(self.items[0].source, Source::Relation(_)) && self.items[0].alias != *column => Some((0, column.to_string())),
             _ => None,
         }
     }
@@ -1819,8 +1917,8 @@ impl<'a> From<'a> {
             let Some(NodeEnum::ColumnRef(c)) = r.val.as_deref().and_then(|v| v.node.as_ref()) else { return None };
             let star = c.fields.last().is_some_and(|f| matches!(f.node, Some(NodeEnum::AStar(_))));
             if star {
-                // A USING or NATURAL join merges columns under one name.
-                let every = c.fields.len() == 1 && !self.natural && self.using.is_empty();
+                // A column a USING or NATURAL join merges stands once, as its one item's.
+                let every = c.fields.len() == 1 && self.merged(column).is_none_or(|of| of == Some(i));
                 let its = c.fields.len() == 2 && c.fields.first().and_then(field_name) == Some(self.items[i].alias.as_str());
                 return (every || its).then(|| column.to_string());
             }
@@ -1836,7 +1934,7 @@ impl<'a> From<'a> {
         s.target_list.iter().find_map(|t| {
             let Some(NodeEnum::ResTarget(t)) = t.node.as_ref() else { return None };
             let value = t.val.as_deref()?;
-            (!t.name.is_empty() && !self.mentions_merged(value) && matches_expression(value, &p.name, alias)).then(|| Part { name: t.name.clone(), relation: p.relation.clone(), column: p.column.clone() })
+            (!t.name.is_empty() && !self.mentions_another(value, r) && matches_expression(value, &p.name, alias)).then(|| Part { name: t.name.clone(), relation: p.relation.clone(), column: p.column.clone() })
         })
     }
 
@@ -1871,7 +1969,7 @@ impl<'a> From<'a> {
     }
 
     /// Whether the equalities pin every column of a unique key of item `i`.
-    fn key_pinned(&self, i: usize, rv: &protobuf::RangeVar, done: &[Fixed], constant: bool, catalog: &Catalog) -> bool {
+    fn key_pinned(&self, i: usize, rv: &protobuf::RangeVar, done: &[Fixed], constant: bool, trust: &Trust, catalog: &Catalog) -> bool {
         let item = &self.items[i];
         if item.renamed {
             return false;
@@ -1884,12 +1982,12 @@ impl<'a> From<'a> {
         let full = catalog.unique_keys.get(&relation).into_iter().flatten().map(|key| (key, None));
         let partial = catalog.partial_keys.get(&relation).into_iter().flatten().map(|(key, predicate)| (key, Some(predicate.as_str())));
         let nulls_equal = |key: &Vec<String>, predicate: Option<&str>| catalog.nulls_not_distinct.get(&relation).is_some_and(|keys| keys.iter().any(|(k, p)| k == key && p.as_deref() == predicate));
-        let equated = |part: &String| self.conjuncts.iter().any(|c| usable(c) && self.equates(c.node, i, &relation, part, done, catalog));
+        let equated = |part: &String| self.conjuncts.iter().any(|c| usable(c) && self.equates(&c.node, i, &relation, part, done, catalog));
         full.chain(partial).any(|(key, predicate)| {
             let is_null = nulls_equal(key, predicate);
             !key.is_empty()
-                && key.iter().all(|part| checked_constant(catalog, &relation, part) || equated(part) || (is_null && self.conjuncts.iter().any(|c| usable(c) && self.tests_null(c.node, i, part))))
-                && predicate.is_none_or(|p| self.restricts(i, p))
+                && key.iter().all(|part| checked_constant(catalog, &relation, part) || equated(part) || (is_null && self.conjuncts.iter().any(|c| usable(c) && self.tests_null(&c.node, i, part))))
+                && predicate.is_none_or(|p| self.restricts(i, p, &usable, trust, catalog))
         })
     }
 
@@ -1900,26 +1998,28 @@ impl<'a> From<'a> {
         t.nulltesttype == protobuf::NullTestType::IsNull as i32 && t.arg.as_deref().is_some_and(|arg| self.own(arg, &self.items[i].alias).as_deref() == Some(column))
     }
 
-    /// Whether the WHERE restricts item `i` to the rows a partial index's predicate admits: each
-    /// conjunct of the predicate is one of the WHERE's own top-level conjuncts, or of the ON of an
-    /// inner join `i` is a side of, read with `i`'s name, and `col IS NOT NULL` is also met by an
-    /// equality on `col`, which no NULL passes. Every row of `i` an inner join keeps meets its ON,
-    /// where an outer join's ON only decides which rows it pairs. A string literal the server
+    /// Whether each row of item `i` that passed the tests `passed` takes is one a partial index holds:
+    /// each conjunct of its predicate is one of those tests, a WHERE's or a join's own top-level
+    /// conjuncts read with `i`'s name, or is TRUE wherever they are ([`crate::implied::admits`]), as
+    /// `status IN ('held', 'paid')` is where `status = 'held'`; and `col IS NOT NULL` is
+    /// also met by an equality on `col`, which no NULL passes. The rows an inner join keeps passed its
+    /// ON, and so did those an outer join pairs, but not its row of NULLs. A string literal the server
     /// prints with a cast to text (`status = 'active'::text`) matches the same literal written
     /// without one.
-    fn restricts(&self, i: usize, predicate: &str) -> bool {
-        // A bare name in the WHERE may be a merged column, which is neither side's.
-        if self.natural || !self.using.is_empty() {
-            return false;
-        }
+    fn restricts(&self, i: usize, predicate: &str, passed: &dyn Fn(&Conjunct) -> bool, trust: &Trust, catalog: &Catalog) -> bool {
         let Ok(parsed) = crate::stack::view(&format!("SELECT 1 WHERE {predicate}")) else { return false };
         let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else { return false };
         let Some(wanted) = select.where_clause.as_deref() else { return false };
-        let alias = &self.items[i].alias;
-        let have: Vec<Value> = self.conjuncts.iter().filter(|k| k.may_pin.as_ref().is_none_or(|may| k.inner && may.contains(&i))).map(|k| normalized(k.node, alias)).collect();
-        conjuncts_of(wanted).into_iter().all(|w| {
-            let w = normalized(w, alias);
-            have.contains(&w) || not_null_column(&w).is_some_and(|column| have.iter().any(|h| equates_column(h, &column)))
+        let Source::Relation(rv) = &self.items[i].source else { return false };
+        let (alias, relation) = (&self.items[i].alias, catalog_name(rv));
+        let tests: Vec<&protobuf::Node> = self.conjuncts.iter().filter(|k| k.may_pin.as_ref().is_none_or(|may| may.contains(&i)) && passed(k) && !self.mentions_another(&k.node, i)).map(|k| &*k.node).collect();
+        let have: Vec<Value> = tests.iter().map(|test| normalized(test, alias)).collect();
+        // A nondeterministic collation takes literals that differ for one.
+        let ty = |column: &str| catalog.column_types.get(&relation)?.get(column).copied().filter(|_| !catalog.nondeterministic.get(&relation).is_some_and(|n| n.contains(column)));
+        let own = |name: &[&str]| matches!(name, [_]) || matches!(name, [of, _] if of == alias);
+        conjuncts_of(wanted).into_iter().all(|conjunct| {
+            let w = normalized(conjunct, alias);
+            have.contains(&w) || not_null_column(&w).is_some_and(|column| have.iter().any(|h| equates_column(h, &column))) || crate::implied::admits(conjunct, &tests, trust, &ty, &own)
         })
     }
 
@@ -1937,7 +2037,7 @@ impl<'a> From<'a> {
     fn equates_as(&self, node: &protobuf::Node, i: usize, name: &str, relation: &str, column: &str, done: &[Fixed], catalog: &Catalog) -> bool {
         let alias = &self.items[i].alias;
         let is_part = |side: &protobuf::Node| match expression(name) {
-            Some(_) => !self.mentions_merged(side) && matches_expression(side, name, alias),
+            Some(_) => !self.mentions_another(side, i) && matches_expression(side, name, alias),
             None => self.own(side, alias).as_deref() == Some(name),
         };
         // A value of an item that is a row of NULLs in some rows must be NULL there, which equals
@@ -2035,13 +2135,7 @@ impl<'a> From<'a> {
                 Some(i) => self.item_column_is_deterministic(i, column, catalog),
                 None => catalog.outer_aliases.get(*q).is_some_and(|relation| relation_column_is_deterministic(catalog, relation, column)),
             },
-            [column] if !self.merged(column) => {
-                let mut having = (0..self.items.len()).filter(|i| self.has_column(*i, column, catalog));
-                match (having.next(), having.next()) {
-                    (Some(i), None) => self.item_column_is_deterministic(i, column, catalog),
-                    _ => false,
-                }
-            }
+            [column] => self.bare(column, catalog).is_some_and(|i| self.item_column_is_deterministic(i, column, catalog)),
             _ => false,
         }
     }
@@ -2071,7 +2165,7 @@ impl<'a> From<'a> {
             return false;
         }
         self.conjuncts.iter().filter(|k| k.may_pin.is_none()).any(|k| {
-            equated_sides(k.node).into_iter().any(|(side, value)| {
+            equated_sides(&k.node).into_iter().any(|(side, value)| {
                 self.own(side, &item.alias).as_deref() == Some(column)
                     && self.reads(value, catalog).is_some_and(|read| read.is_empty())
                     && equality_bounds(catalog, &relation, column, value, &|n| self.node_type(n, catalog))
@@ -2098,43 +2192,48 @@ impl<'a> From<'a> {
             }
             let Source::Relation(rv) = &self.items[i].source else { return false };
             let relation = catalog_name(rv);
-            return self.conjuncts.iter().any(|k| k.may_pin.is_none() && self.equates(k.node, i, &relation, &column, &constant, catalog));
+            return self.conjuncts.iter().any(|k| k.may_pin.is_none() && self.equates(&k.node, i, &relation, &column, &constant, catalog));
         }
         self.reads(expr, catalog).is_some_and(|read| read.is_empty()) && !calls_volatile(expr, catalog)
     }
 
     /// The column of the item read as `alias` this expression names ([`own_column`]), unless it is
-    /// a bare name a USING or NATURAL join merges, which is neither side's column.
+    /// a bare name a USING or NATURAL join merges into another item's.
     fn own(&self, node: &protobuf::Node, alias: &str) -> Option<String> {
         let column = own_column(node, alias)?;
         let bare = matches!(node.node.as_ref(), Some(NodeEnum::ColumnRef(c)) if c.fields.len() == 1);
-        (!bare || !self.merged(&column)).then_some(column)
+        let merged = if bare { self.merged(&column) } else { None };
+        merged.is_none_or(|of| of.is_some_and(|i| self.items[i].alias == alias)).then_some(column)
     }
 
-    /// Whether a bare name may read a column a USING or NATURAL join merges.
-    fn merged(&self, column: &str) -> bool {
-        self.natural || self.using.iter().any(|u| u == column)
+    /// For a bare name a USING or NATURAL join may merge, the item whose column it reads as it is, if
+    /// it reads one so ([`Merged::of`]). The last such join is the outermost, whose column the name is.
+    fn merged(&self, column: &str) -> Option<Option<usize>> {
+        if self.natural {
+            return Some(None);
+        }
+        self.merges.iter().rev().find(|m| m.column == column).map(|m| m.of)
     }
 
-    /// Whether `node` reads a merged column by a bare name anywhere.
-    fn mentions_merged(&self, node: &protobuf::Node) -> bool {
-        if !self.natural && self.using.is_empty() {
+    /// Whether `node` reads by a bare name anywhere a merged column that is not item `i`'s.
+    fn mentions_another(&self, node: &protobuf::Node, i: usize) -> bool {
+        if !self.natural && self.merges.is_empty() {
             return false;
         }
         let Ok(tree) = serde_json::to_value(node) else { return true };
-        fn walk(v: &Value, from: &From) -> bool {
+        fn walk(v: &Value, from: &From, i: usize) -> bool {
             match v {
                 Value::Object(map) => map.iter().any(|(key, child)| {
                     let bare = (key == "ColumnRef")
                         .then(|| child.get("fields")?.as_array().filter(|f| f.len() == 1)?.first()?.get("node")?.get("String")?.get("sval")?.as_str())
                         .flatten();
-                    bare.is_some_and(|name| from.merged(name)) || walk(child, from)
+                    bare.is_some_and(|name| from.merged(name).is_some_and(|of| of != Some(i))) || walk(child, from, i)
                 }),
-                Value::Array(items) => items.iter().any(|i| walk(i, from)),
+                Value::Array(items) => items.iter().any(|item| walk(item, from, i)),
                 _ => false,
             }
         }
-        walk(&tree, self)
+        walk(&tree, self, i)
     }
 
     /// The item a column belongs to, and its name there: qualified by an item's name, or a bare
@@ -2158,16 +2257,18 @@ impl<'a> From<'a> {
                 }
                 Some((i, column.to_string()))
             }
-            [column] if self.merged(column) => None,
-            [column] => {
-                let mut having = (0..self.items.len()).filter(|i| self.has_column(*i, column, catalog));
-                match (having.next(), having.next()) {
-                    (Some(i), None) => Some((i, column.to_string())),
-                    _ => None,
-                }
-            }
+            [column] => self.bare(column, catalog).map(|i| (i, column.to_string())),
             _ => None,
         }
+    }
+
+    /// The item whose column a bare name reads: the one a join merged it into, or the one item that
+    /// certainly has it.
+    fn bare(&self, column: &str, catalog: &Catalog) -> Option<usize> {
+        self.merged(column).unwrap_or_else(|| {
+            let mut having = (0..self.items.len()).filter(|i| self.has_column(*i, column, catalog));
+            having.next().filter(|_| having.next().is_none())
+        })
     }
 
     /// Whether item `i` certainly has a column of this name.
@@ -2400,7 +2501,7 @@ impl<'a> From<'a> {
             }
             ([column], 1) => {
                 // A system column (`ctid`) is in no column list, and another value in each row.
-                if SYSTEM_COLUMNS.contains(column) || self.merged(column) {
+                if SYSTEM_COLUMNS.contains(column) {
                     return None;
                 }
                 for scope in inner.iter().rev() {
@@ -2416,7 +2517,10 @@ impl<'a> From<'a> {
                         }
                     }
                 }
-                let having: Vec<usize> = (0..self.items.len()).filter(|i| self.has_column(*i, column, catalog)).collect();
+                let having: Vec<usize> = match self.merged(column) {
+                    Some(of) => vec![of?],
+                    None => (0..self.items.len()).filter(|i| self.has_column(*i, column, catalog)).collect(),
+                };
                 match having.as_slice() {
                     [i] => {
                         out.push((*i, Some(column.to_string())));
@@ -3816,7 +3920,7 @@ fn output_is_deterministic(s: &SelectStmt, name: &str, columns: &[String], catal
             (EntryName::Expands, Some(NodeEnum::ColumnRef(c))) => {
                 // `*` over one item, or `q.*`, keeps that item's column of the name.
                 let i = match c.fields.len() {
-                    1 if from.items.len() == 1 && !from.natural && from.using.is_empty() => Some(0),
+                    1 if from.items.len() == 1 => Some(0),
                     2 => from.items.iter().position(|it| Some(it.alias.as_str()) == c.fields.first().and_then(field_name)),
                     _ => None,
                 };
@@ -3860,7 +3964,7 @@ fn output_base(s: &SelectStmt, name: &str, dialect: Dialect, trust: &Trust, cata
             (EntryName::Expands, Some(c)) => {
                 // `*` over one item, or `q.*`, keeps that item's column of the name, where it has one.
                 let i = match c.fields.len() {
-                    1 if from.items.len() == 1 && !from.natural && from.using.is_empty() => Some(0),
+                    1 if from.items.len() == 1 => Some(0),
                     2 => from.items.iter().position(|it| Some(it.alias.as_str()) == c.fields.first().and_then(field_name)),
                     _ => None,
                 };
@@ -4653,6 +4757,13 @@ fn row_values(s: &SelectStmt) -> Option<Vec<&protobuf::Node>> {
     }
 }
 
+/// `left.column = right.column`, as a USING join compares the two.
+fn equal_columns(of: [&str; 2], column: &str) -> protobuf::Node {
+    let name = |text: &str| protobuf::Node { node: Some(NodeEnum::String(protobuf::String { sval: text.into() })) };
+    let [left, right] = of.map(|item| Some(Box::new(protobuf::Node { node: Some(NodeEnum::ColumnRef(protobuf::ColumnRef { fields: vec![name(item), name(column)], location: -1 })) })));
+    protobuf::Node { node: Some(NodeEnum::AExpr(Box::new(protobuf::AExpr { kind: protobuf::AExprKind::AexprOp as i32, name: vec![name("=")], lexpr: left, rexpr: right, location: -1, ..Default::default() }))) }
+}
+
 /// The column name this expression is, when it names a column of `alias` — `alias.col`, or a bare
 /// `col`, which SQL resolves to the innermost relation that has it, and a unique key's column is
 /// one this relation has.
@@ -5215,8 +5326,6 @@ mod tests {
             ("select u.email, p.title from users u left join posts p on u.id = $1 and p.id = $2", "of `u`"),
             // A FULL JOIN returns a row for each side that matches nothing.
             ("select p.title, u.email from posts p full join users u on u.id = p.author_id where p.id = $1", "FULL JOIN"),
-            // USING equates columns the build does not read.
-            ("select p.title from posts p join users u using (id) where p.id = $1", "of `u`"),
             // A derived table of many rows, and LATERAL before its outer row is pinned.
             ("select u.email, x.title from users u cross join lateral (select title from posts where author_id = u.id limit 1) x", "of `u`"),
             // A function in FROM, and a join with an alias of its own.
@@ -5274,6 +5383,95 @@ mod tests {
         let at = |sql: &str| at_most_one(sql, Dialect::Postgres, &Trust::default(), &c);
         assert!(at("select id from users where lower(name) = $1").is_err());
         assert_eq!(at(r#"select id from users where "(lower(name))" = $1"#), Ok(()));
+    }
+
+    #[test]
+    fn a_using_join_pins_what_the_on_it_stands_for_does() {
+        let mut c = joined();
+        let columns = |cols: &[(&str, u32)]| cols.iter().map(|(n, t)| (n.to_string(), *t)).collect();
+        c.column_types.insert("scores".into(), columns(&[("id", oid::INT8), ("score", oid::NUMERIC)]));
+        c.column_types.insert("badges".into(), columns(&[("id", oid::INT4), ("label", oid::TEXT)]));
+        c.unique_keys.insert("scores".into(), vec![vec!["score".into()]]);
+        c.unique_keys.insert("badges".into(), vec![vec!["id".into()]]);
+        for (relation, names) in [("users", vec!["id", "email", "name", "pinned_post"]), ("posts", vec!["id", "author_id", "title", "score"]), ("comments", vec!["id", "post_id", "body"])] {
+            c.columns.insert(relation, names.into_iter().map(String::from).collect());
+        }
+        let at = |sql: &str| at_most_one(sql, Dialect::Postgres, &Trust::default(), &c);
+        for sql in [
+            "select p.title from posts p join users u using (id) where p.id = $1",
+            "select p.title from posts p join users u using (id) where id = $1",
+            "select p.title from posts p left join users u using (id) where id = $1",
+            "select p.title from posts p right join users u using (id) where id = $1",
+            // A chain reads the first side's column, inside parentheses too.
+            "select p.title from posts p join users u using (id) join comments c using (id) where id = $1",
+            "select p.title from posts p left join (users u join comments c using (id)) using (id) where id = $1",
+            "select p.title from posts p join users u using (id) join comments c on c.id = u.id where id = $1",
+            // The columns both sides show, and a subquery's or a WITH query's.
+            "select p.title from posts p natural join users u where p.id = $1",
+            "with w as (select $1::int8 as id) select p.title from w join posts p using (id)",
+            "select u.name from posts p join (select id, name from users) u using (id) where p.id = $1",
+            // A key of the left side's column alone, by the bare name.
+            "select count(*) from posts p join comments c using (id) where id = $1 group by id",
+            // One column's test is the other's, whatever their types, where the key's stays as it is.
+            "select b.label from users u join badges b using (id) where u.id = $1 and b.id = $2",
+        ] {
+            assert_eq!(at(sql), Ok(()), "{sql}");
+        }
+        for (sql, fragment) in [
+            // The ON of a LEFT JOIN pins its right side only, and the merged column is its left side's.
+            ("select p.title from posts p left join users u using (id)", "of `p`"),
+            // `numeric` meets `float8` as `float8`, in which two of the key's values may be one.
+            ("select s.id from posts p join scores s using (score) where p.id = $1", "of `s`"),
+            // The merged column of `int8` and `int4` is neither's as it is.
+            ("select b.label from users u join badges b using (id) where id = $1", "of `u`"),
+            // A column list the build does not know may share a name with any other.
+            ("select p.title from posts p natural join generate_series(1, 2) g where p.id = $1", "`g` in the FROM"),
+            ("select p.title from posts p natural join elsewhere e where p.id = $1", "of `e`"),
+            ("select u.name from users u full join posts p using (id) where id = $1", "FULL JOIN"),
+        ] {
+            assert!(at(sql).is_err(), "{sql}: {fragment}");
+        }
+    }
+
+    #[test]
+    fn a_partial_index_counts_where_the_tests_make_its_predicate_true() {
+        let mut c = joined();
+        let columns = |cols: &[(&str, u32)]| cols.iter().map(|(n, t)| (n.to_string(), *t)).collect();
+        c.column_types.insert("bookings".into(), columns(&[("id", oid::INT8), ("room", oid::INT8), ("status", oid::TEXT), ("state", oid::VARCHAR), ("rank", oid::INT4)]));
+        // As the server prints each: `in ('held', 'paid')`, the same of a `varchar`, and `<>`.
+        c.partial_keys.insert("bookings".into(), vec![
+            (vec!["room".into()], "status = ANY (ARRAY['held'::text, 'paid'::text])".into()),
+            (vec!["rank".into()], "(state)::text = ANY ((ARRAY['ready'::character varying, 'running'::character varying])::text[])".into()),
+            (vec!["id".into()], "state::text <> 'gone'::text AND room IS NOT NULL".into()),
+        ]);
+        let holds = |sql: &str, c: &Catalog| at_most_one(sql, Dialect::Postgres, &Trust::default(), c).is_ok();
+        for (tests, one) in [
+            ("room = $1 and status in ('held', 'paid')", true),
+            ("room = $1 and status in ('paid', 'held')", true),
+            ("room = $1 and r.status = 'held'", true),
+            ("room = $1 and (status = 'held' or status = 'paid')", true),
+            ("room = $1 and status = any (array['held', 'paid'])", true),
+            ("rank = $1 and state in ('ready', 'running')", true),
+            ("r.id = $1 and state = 'ready' and room = $2", true),
+            ("r.id = $1 and state = 'ready' and room in (1, 2)", true),
+            // A wider list, a value the build does not know, one side of an OR, and the value left out.
+            ("room = $1 and status in ('held', 'paid', 'gone')", false),
+            ("room = $1 and status = $2", false),
+            ("room = $1 and (status = 'held' or rank = 1)", false),
+            ("room = $1", false),
+            ("r.id = $1 and state = 'gone' and room = $2", false),
+            ("r.id = $1 and state = 'ready'", false),
+            // Another relation's column of the name says nothing.
+            ("room = $1 and u.name = 'held'", false),
+        ] {
+            assert_eq!(holds(&format!("select r.id from bookings r, users u where u.id = 1 and {tests}"), &c), one, "{tests}");
+        }
+        // The rows a LEFT JOIN pairs passed its ON, and its row of NULLs is one row.
+        assert!(holds("select u.id from users u left join bookings r on r.room = u.id and r.status = 'held' where u.id = $1", &c));
+        assert!(!holds("select u.id from users u left join bookings r on r.room = u.id where u.id = $1 and (r.status = 'held' or r.id is null)", &c));
+        // A nondeterministic collation may take a literal that differs for the same value.
+        c.nondeterministic.insert("bookings".into(), HashSet::from(["state".to_string()]));
+        assert!(!holds("select id from bookings where id = $1 and state = 'ready' and room = $2", &c));
     }
 
     #[test]

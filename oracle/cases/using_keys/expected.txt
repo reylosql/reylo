@@ -1,0 +1,35 @@
+alias.sql: many (org: int4, id: int4) -> { name: text(¬NUL) }
+another_collation.sql: many (id: int4) -> { code: text(¬NUL), n: int4 } key (code)
+another_type.sql: many (id: int4) -> { label: text(¬NUL), id: int4 }
+another_type_bare.sql: many (amount: float8) -> { label: text(¬NUL), id: int4 }
+another_type_wider.sql: at_most_one (id: int8, org: int4) -> { name: text(¬NUL), note: text(¬NUL)? }
+another_type_wider_bare.sql: many (id: int8, org: int4) -> { name: text(¬NUL), note: text(¬NUL)? }
+bare.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL), seats: int4 }
+chain.sql: at_most_one (id: int4, org: int4) -> { name: text(¬NUL), seats: int4, plan: text(¬NUL)? }
+chain_beside_an_on.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL), plan: text(¬NUL) }
+chain_in_parentheses.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL), plan: text(¬NUL) }
+chain_right_of_a_left.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL), plan: text(¬NUL)? }
+expression_key.sql: many (email: text(¬NUL)) -> { id: int4, person: int4 } key (person)
+expression_key_of_the_right.sql: many (email: text(¬NUL)) -> { id: int4, person: int4 } key (id, person)
+from_the_right.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL), seats: int4 }
+full.sql: many (org: int4, id: int4) -> { name: text(¬NUL)?, seats: int4? }
+grouped.sql: at_most_one (org: int4) -> { org_id: int4, n: int8 }
+inner.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL), seats: int4 }
+left.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL), seats: int4? }
+left_by_its_right.sql: many (org: int4, id: int4) -> { name: text(¬NUL), seats: int4 }
+many_right.sql: many (org: int4, id: int4) -> { name: text(¬NUL), email: text(¬NUL) }
+natural.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL), seats: int4 }
+natural_beside_a_function.sql: many (org: int4, id: int4) -> { name: text(¬NUL), id: int4 }
+natural_left.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL), seats: int4? }
+natural_more_columns.sql: at_most_one (org: int4, id: int4) -> { seats: int4, plan: text(¬NUL) }
+no_filter.sql: many () -> { name: text(¬NUL), seats: int4 }
+part_of_the_key.sql: many (org: int4, id: int4) -> { name: text(¬NUL), email: text(¬NUL) }
+partial_key.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL), state: text(¬NUL) }
+right.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL)?, seats: int4 }
+right_by_its_left.sql: many (org: int4, id: int4) -> { name: text(¬NUL), seats: int4 }
+star.sql: at_most_one (org: int4, id: int4) -> { org_id: int4, id: int4, name: text(¬NUL), seats: int4? }
+star_keys.sql: at_most_one (org: int4, id: int4) -> { org_id: int4, id: int4, name: text(¬NUL), seats: int4 }
+star_keys_left.sql: many (org: int4, id: int4) -> { org_id: int4, id: int4, name: text(¬NUL), email: text(¬NUL)? }
+subquery.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL), n: int8 }
+update_from.sql: at_most_one (org: int4, id: int4) -> { plan: text(¬NUL) }
+with_query.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL) }

@@ -3,5 +3,22 @@ bool_is_not_false.sql: many () -> { id: int4 } key (id)
 bool_is_true.sql: at_most_one () -> { id: int4 }
 bool_not.sql: at_most_one () -> { id: int4 }
 inner_join_on.sql: at_most_one (n: text(¬NUL)) -> { id: int4 }
+list.sql: at_most_one (room: int4, guest: int4) -> { id: int4 }
+list_any.sql: at_most_one (room: int4, guest: int4) -> { id: int4 }
+list_collated.sql: many (owner: int4) -> { id: int4 } key (id)
+list_enum.sql: at_most_one (owner: int4) -> { id: int4 }
+list_holds_a_value.sql: many (owner: int4) -> { id: int4 } key (id)
+list_left_join.sql: at_most_one (guest: int4, id: int4) -> { id: int4, booking: int4? }
+list_left_join_where.sql: many (guest: int4, id: int4) -> { id: int4, booking: int4? }
+list_none.sql: many (room: int4, guest: int4) -> { id: int4 } key (id)
+list_numbers.sql: at_most_one (room: int4) -> { id: int4 }
+list_one.sql: at_most_one (room: int4, guest: int4) -> { id: int4 }
+list_or.sql: at_most_one (room: int4, guest: int4) -> { id: int4 }
+list_param.sql: many (room: int4, guest: int4, status: text(¬NUL)) -> { id: int4 } key (id)
+list_reordered.sql: at_most_one (room: int4, guest: int4) -> { id: int4 }
+list_varchar.sql: at_most_one (queue: text(¬NUL)) -> { id: int4 }
+list_wider.sql: many (room: int4, guest: int4) -> { id: int4 } key (id)
+negated.sql: at_most_one (slug: text(¬NUL)) -> { id: int4 }
+negated_same.sql: many (slug: text(¬NUL)) -> { id: int4 } key (id)
 not_default.sql: many () -> { id: int4 } key (id)
-outer_join_on.sql: many (n: text(¬NUL)) -> { id: int4? }
+outer_join_on.sql: at_most_one (n: text(¬NUL)) -> { id: int4? }

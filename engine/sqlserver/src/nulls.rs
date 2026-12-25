@@ -27,9 +27,13 @@
 //! that sum others up, and `ALL` brings back groups no row of the WHERE reached
 //! ([`crate::grouping`]): there the engine narrows nothing a column or an aggregate reads.
 //!
+//! A write's OUTPUT is read by the same rules, over what its WHERE and its own values say of each
+//! column of `deleted` and `inserted` ([`written`]).
+//!
 //! A HAVING's count of `x` above zero is not taken to make `x` non-null in another aggregate:
 //! SQL Server may evaluate an expression of a derived table again for each place that reads it.
 
+use crate::cardinality::{column_of, lookup_of, same_name, Keys, Lookup};
 use crate::grouping::Grouping;
 use crate::levels::{Level, Levels};
 use reylo_engine_core::types::Cardinality;
@@ -155,6 +159,57 @@ pub fn never_null(statement: Option<&Statement>, plan: &Plan, probed: Option<&[b
             Some(e) if g != Grouping::Sets => never_null_by(e, nonempty, levels, &mut |r| known.contains(&r.to_string())),
             Some(e) => never_null_by(e, nonempty, levels, &mut |_| false),
             None => false,
+        })
+        .collect()
+}
+
+/// Which columns of a write's OUTPUT are never NULL by the rules, by position among `count` columns.
+/// `deleted` is the row the WHERE of an UPDATE or a DELETE of one table kept, and `inserted` the row an
+/// UPDATE or an INSERT of VALUES leaves: in each column it writes, the values it writes there, and in
+/// any other of an UPDATE's what `deleted` holds. SQL Server returns both as they are before any
+/// trigger runs. A computed column is worked out anew from what the write left.
+pub(crate) fn written(statement: Option<&Statement>, keys: Option<&Keys>, count: usize, levels: &Levels) -> Vec<bool> {
+    let none = vec![false; count];
+    let Some(statement) = statement.filter(|s| !matches!(s, Statement::Query(_))) else { return none };
+    let items: Vec<&Expr> = crate::sqlserver::result_items(statement).unwrap_or_default().iter().filter_map(item_expr).collect();
+    if items.len() != count {
+        return none;
+    }
+    // The WHERE of an UPDATE or a DELETE that joins nothing.
+    let lookup = lookup_of(statement, keys);
+    let mut filters = Vec::new();
+    lookup.iter().flat_map(|l| &l.tests).for_each(|test| filtered(test.condition, &mut filters));
+    fn read<'e>(e: &'e Expr, lookup: &Option<Lookup>, keys: Option<&Keys>) -> Option<&'e str> {
+        column_of(e, &lookup.as_ref()?.tables, keys).map(|(_, name)| name)
+    }
+    let kept: Vec<&str> = filters.into_iter().filter_map(|e| read(e, &lookup, keys)).collect();
+    let stored = |name: &str| keys.is_some_and(|k| k.columns.iter().any(|c| same_name(&c.name, name, keys) && !c.computed));
+    let holds = |name: &str| stored(name) && kept.iter().any(|k| same_name(k, name, keys));
+    // Each column the write names, and whether every value it writes there is never NULL.
+    let mut writes: Vec<(String, bool)> = Vec::new();
+    let mut named = true;
+    crate::params::writes(statement, |column, value| match column.and_then(|c| c.as_ident()) {
+        Some(name) => writes.push((name.value.clone(), never_null_by(value, false, levels, &mut |e| read(e, &lookup, keys).is_some_and(holds)))),
+        None => named = false,
+    });
+    let leaves = |name: &str| {
+        let mut values = writes.iter().filter(|(column, _)| same_name(column, name, keys)).peekable();
+        match values.peek() {
+            Some(_) => values.all(|(_, never)| *never),
+            None => matches!(statement, Statement::Update(_)) && holds(name),
+        }
+    };
+    items
+        .into_iter()
+        .map(|item| {
+            never_null_by(item, false, levels, &mut |e| match strip(e) {
+                Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+                    [of, column] if of.value.eq_ignore_ascii_case("deleted") => holds(&column.value),
+                    [of, column] if of.value.eq_ignore_ascii_case("inserted") => named && leaves(&column.value),
+                    _ => false,
+                },
+                _ => false,
+            })
         })
         .collect()
 }
@@ -626,5 +681,32 @@ mod tests {
         let s = parse("select 1 + 2 as a, null as b, newid() as c, concat(null, null) as d, row_number() over (order by (select 1)) as e, iif(1 = 1, 'a', null) as f, try_cast('x' as int) as g");
         assert!(plan(&s, &Levels::text()).probe.is_none());
         assert_eq!(never_null(Some(&s), &plan(&s, &Levels::text()), None, 7, &Levels::text()), [true, false, true, true, true, false, false]);
+    }
+
+    /// Which columns of an OUTPUT are never NULL, of a write to `orgs (id int, name, note, tag, qty int,
+    /// total as qty * 2)`.
+    fn output(sql: &str) -> Vec<bool> {
+        let s = parse(sql);
+        let columns = ["id", "name", "note", "tag", "qty", "total"].map(|name| crate::cardinality::Column { name: name.into(), ty: "int".into(), computed: name == "total", ..Default::default() });
+        let keys = Keys { columns: columns.to_vec(), ignores_case: true, ..Keys::default() };
+        written(Some(&s), Some(&keys), crate::sqlserver::result_items(&s).unwrap().len(), &Levels::text())
+    }
+
+    #[test]
+    fn a_write_returns_what_its_where_read_and_what_it_wrote() {
+        assert_eq!(output("delete from orgs output deleted.note, deleted.name, upper(deleted.Note) where Note = @p_1"), [true, false, true]);
+        assert_eq!(output("update orgs set name = 'x' output inserted.name, inserted.note, deleted.note, deleted.name, inserted.tag where note is not null"), [true, true, true, false, false]);
+        assert_eq!(output("update orgs set note = @p_1 output inserted.note, deleted.note where note is not null"), [false, true]);
+        assert_eq!(output("update orgs set name = note, note = null output inserted.name, inserted.note where orgs.note > 'a'"), [true, false]);
+        // The values alone, with no WHERE, and of every row of an INSERT.
+        assert_eq!(output("update orgs set name = concat(note, '!') output inserted.name, inserted.note"), [true, false]);
+        assert_eq!(output("insert into orgs (name, note) output inserted.name, inserted.note, inserted.tag values ('a', 'b'), ('c', @p_1)"), [true, false, false]);
+        // A computed column of the row the write leaves, a joined table's column, a list of no names,
+        // a value only one side of an OR reads, and a MERGE's row, which may be either's.
+        assert_eq!(output("update orgs set qty = null output inserted.total, deleted.total where total > 1"), [false, false]);
+        assert_eq!(output("update o set name = 'x' output inserted.name, inserted.note from orgs o join notes n on n.id = o.id where o.note = 'a'"), [true, false]);
+        assert_eq!(output("insert into orgs output inserted.name values (1, 'a', 'b', 'c', 2)"), [false]);
+        assert_eq!(output("delete from orgs output deleted.note where note = 'a' or id = 1"), [false]);
+        assert_eq!(output("merge orgs t using notes n on n.id = t.id when matched then update set note = 'x' output inserted.note;"), [false]);
     }
 }

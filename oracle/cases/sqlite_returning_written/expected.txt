@@ -1,4 +1,10 @@
+delete_check_held.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'open' | 'paid'), at: TEXT(string(UTF-8, ill-formed) | bytes) }
+delete_either.sql: many (note: string(UTF-8, ill-formed), id: int64) -> { note: TEXT(UTF-8, ill-formed)? }
 delete_row.sql: at_most_one () -> { note: TEXT(UTF-8, ill-formed)? }
+delete_tested.sql: many (note: string(UTF-8, ill-formed)) -> { id: INTEGER, note: TEXT(UTF-8, ill-formed), at: TEXT(UTF-8, ill-formed)? }
+delete_text_key.sql: at_most_one (id: string(UTF-8, ill-formed)) -> { id: TEXT(string(UTF-8, ill-formed) | bytes), name: TEXT(string(UTF-8, ill-formed) | bytes)? }
+delete_triggered.sql: many (note: string(UTF-8, ill-formed)) -> { note: TEXT(string(UTF-8, ill-formed) | bytes)?, id: INTEGER }
+delete_untested.sql: at_most_one (id: int64) -> { note: TEXT(UTF-8, ill-formed)? }
 insert_expression.sql: one () -> { loud: string(UTF-8, ill-formed) }
 insert_literal.sql: one () -> { note: TEXT(UTF-8, ill-formed), at: TEXT(UTF-8, ill-formed), n: INTEGER? }
 insert_param_bare.sql: one (id: int64, note: string(UTF-8, ill-formed)?) -> { note: TEXT(UTF-8, ill-formed)? }
@@ -11,8 +17,14 @@ insert_select_nullable.sql: many () -> { note: TEXT(UTF-8, ill-formed)? }
 replace_row.sql: one () -> { note: TEXT(UTF-8, ill-formed) }
 trigger_insert.sql: one () -> { note: TEXT(string(UTF-8, ill-formed) | bytes) }
 trigger_update.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)?, other: TEXT(string(UTF-8, ill-formed) | bytes)? }
+update_check_held.sql: many () -> { at: TEXT(string(UTF-8, ill-formed) | bytes), note: TEXT(string(UTF-8, ill-formed) | bytes) }
 update_expression.sql: many () -> { note: TEXT(UTF-8, ill-formed) }
 update_from.sql: many () -> { note: TEXT(UTF-8, ill-formed)? }
+update_from_kept.sql: many (at: string(UTF-8, ill-formed)) -> { note: TEXT(UTF-8, ill-formed), at: TEXT(UTF-8, ill-formed), n: INTEGER? }
+update_generated.sql: many () -> { twice: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, a: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
+update_kept.sql: many (note: string(UTF-8, ill-formed)) -> { note: TEXT(UTF-8, ill-formed), at: TEXT(UTF-8, ill-formed), n: INTEGER }
+update_kept_triggered.sql: many (note: string(UTF-8, ill-formed)) -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
+update_kept_written.sql: many (next: string(UTF-8, ill-formed)?, note: string(UTF-8, ill-formed)) -> { note: TEXT(UTF-8, ill-formed)?, at: TEXT(UTF-8, ill-formed)? }
 update_literal.sql: at_most_one () -> { note: TEXT(UTF-8, ill-formed), at: TEXT(UTF-8, ill-formed)? }
 upsert_excluded.sql: many () -> { note: TEXT(UTF-8, ill-formed)? }
 upsert_keeps.sql: many () -> { note: TEXT(UTF-8, ill-formed)? }
