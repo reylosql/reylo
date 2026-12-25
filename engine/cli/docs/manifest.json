@@ -155,6 +155,11 @@
           "file": "pages/docs/aurora-dsql.md"
         },
         {
+          "slug": "/docs/better-auth",
+          "title": "Better Auth",
+          "file": "pages/docs/better-auth.md"
+        },
+        {
           "slug": "/docs/typedefs",
           "title": "Type Defs (preview)",
           "file": "pages/docs/typedefs.md"

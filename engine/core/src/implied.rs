@@ -187,8 +187,8 @@ impl Condition {
 /// number is written, or a number of a truth value's.
 fn within(a: &Literal, b: &Literal) -> bool {
     match (a, b) {
-        (Literal::Number(a), Literal::Number(b)) => a == b || canonical_number(a).is_some_and(|a| canonical_number(b) == Some(a)),
-        (Literal::Number(n), Literal::Boolean(truth)) => zero(n).is_some_and(|zero| zero != *truth),
+        (Literal::Number(a), Literal::Number(b)) => same(a, b) == Some(true),
+        (Literal::Number(n), Literal::Boolean(truth)) => same(n, "0").is_some_and(|zero| zero != *truth),
         _ => a == b,
     }
 }
@@ -201,16 +201,26 @@ fn differ(a: &Literal, b: &Literal) -> bool {
     let printable = |text: &str| text.bytes().all(|b| (b' '..=b'~').contains(&b));
     match (a, b) {
         (Literal::Text(a), Literal::Text(b)) => !a.trim_end_matches(' ').eq_ignore_ascii_case(b.trim_end_matches(' ')) && printable(a) && printable(b),
-        (Literal::Number(a), Literal::Number(b)) => a != b && canonical_number(a).zip(canonical_number(b)).is_some_and(|(a, b)| a != b),
+        (Literal::Number(a), Literal::Number(b)) => same(a, b) == Some(false),
         (Literal::Boolean(a), Literal::Boolean(b)) => a != b,
-        (Literal::Number(n), Literal::Boolean(truth)) | (Literal::Boolean(truth), Literal::Number(n)) => zero(n).is_some_and(|zero| zero == *truth),
+        (Literal::Number(n), Literal::Boolean(truth)) | (Literal::Boolean(truth), Literal::Number(n)) => same(n, "0").is_some_and(|zero| zero == *truth),
         _ => false,
     }
 }
 
-/// Whether a number is 0, where its digits say.
-fn zero(n: &str) -> Option<bool> {
-    canonical_number(n).map(|n| n == "0")
+/// Whether two numbers are one, where their digits say: a fraction or an exponent may be a double's,
+/// which past fifteen digits is the number nearest them.
+fn same(a: &str, b: &str) -> Option<bool> {
+    // A whole number as a server prints it, of which another text is another.
+    let whole = |n: &str| {
+        let digits = n.strip_prefix('-').unwrap_or(n);
+        (digits.bytes().all(|b| b.is_ascii_digit()) && !digits.is_empty() && !digits.starts_with('0')) || n == "0"
+    };
+    if a == b || whole(a) && whole(b) {
+        return Some(a == b);
+    }
+    let exact = |n: &str| canonical_number(n).filter(|canonical| whole(n) || !n.contains(['.', 'e', 'E']) || canonical.trim_start_matches('-').replace('.', "").trim_matches('0').len() <= 15);
+    Some(exact(a)? == exact(b)?)
 }
 
 /// The columns a table's CHECKs hold to a value in each of its rows of which every one of `facts`,
@@ -333,6 +343,7 @@ mod tests {
         // One number written two ways, and one whose digits do not say.
         let numbers = |values: &[&str]| values.iter().map(|v| Literal::Number(v.to_string())).collect::<Vec<_>>();
         assert_eq!(passing("n", numbers(&["-0", "007", "0x10", "8"]), &[OneOf("n".into(), numbers(&["0", "7"]))]), numbers(&["-0", "007", "0x10"]));
+        assert_eq!(passing("n", numbers(&["1.00000000000000001", "9007199254740993.0", "2.50", "3e0", "4"]), &[OneOf("n".into(), numbers(&["1", "9007199254740992", "2.5", "3"]))]), numbers(&["1.00000000000000001", "9007199254740993.0", "2.50", "3e0"]));
     }
 
     #[test]

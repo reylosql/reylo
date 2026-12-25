@@ -19,7 +19,7 @@ use crate::lex::{self, Lexed, Target};
 use crate::sqlite_tree::{self as tree, From, Node, Sel, TableInfo, Tree};
 use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StringType, TupleType, Type};
 use reylo_engine_core::implied::{self, excluded, held, implied, passing, Condition};
-use reylo_engine_core::literal::{any_of, narrow, narrow_inside, Held, Literal};
+use reylo_engine_core::literal::{any_of, narrow, narrow_inside, same_values, Held, Literal};
 
 /// What the analysis reasons in: a value's storage class by the affinity name SQLite gives it
 /// (`integer`, `real`, `text`, `blob`, `numeric`; `int8` for a value a column declared 64 bits wide
@@ -354,7 +354,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     }
     // The parameters cast to `nullable(…)`, by the `?n` the tree names each by.
     let nullable_params: HashSet<String> = lexed.params.iter().enumerate().filter(|(_, name)| marked.contains(name)).map(|(k, _)| format!("?{}", k + 1)).collect();
-    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), parsed: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), own_document: std::cell::Cell::new(false), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()), varying_columns: std::cell::RefCell::new(HashMap::new()), groups: groups(&t), keyed: std::cell::RefCell::new(HashMap::new()), wheres: std::cell::OnceCell::new(), tested: std::cell::Cell::new(false), narrowed: std::cell::Cell::new(false), derived: std::cell::RefCell::new(HashMap::new()) };
+    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), parsed: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), own_document: std::cell::Cell::new(false), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()), varying_columns: std::cell::RefCell::new(HashMap::new()), groups: groups(&t), beside: std::cell::RefCell::new(HashMap::new()), wheres: std::cell::OnceCell::new(), tested: std::cell::Cell::new(false), stored: std::cell::Cell::new(false), selected: std::cell::RefCell::new(HashMap::new()), narrowed: std::cell::Cell::new(false), derived: std::cell::RefCell::new(HashMap::new()) };
     let a = Analyzer { nullable_values: a.bare_nullable().into_iter().chain(a.nullable_params.iter().cloned()).collect(), ..a };
     // A command (DDL, a PRAGMA, a transaction's control) has no tree to read: SQLite's prepare
     // says what it takes and returns, and nothing says where a column comes from, so each is of
@@ -858,9 +858,17 @@ struct Fact {
     non_null: bool,
 }
 
-/// A place the parameters' walk finds a parameter: its `?n`, what its context gives it, and its
-/// identity there ([`Analyzer::keyed`]).
-type Place = (String, Fact, Option<String>);
+/// A place the parameters' walk finds a parameter: its `?n`, what its context gives it, and what the
+/// column it stands bare beside there gives it ([`Analyzer::beside`]).
+type Place = (String, Fact, Beside);
+
+/// What a column gives a parameter it is compared with, or whole written to it: its identity
+/// ([`identity`]); and, of one compared with it, the strings its CHECKs list, which the parameter takes.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Beside {
+    identity: Option<String>,
+    values: Option<Vec<Literal>>,
+}
 
 impl Fact {
     fn new(aff: &str, non_null: bool) -> Fact {
@@ -1578,13 +1586,20 @@ struct Analyzer<'a> {
     /// The identity ([`identity`]) of each place a parameter stands that compares it, as equal or not,
     /// with, or writes it whole to, a column that has one, by the parameter's node
     /// ([`Analyzer::note_compared`]); the parameters' walk takes each as it finds the place.
-    keyed: std::cell::RefCell<HashMap<usize, String>>,
+    beside: std::cell::RefCell<HashMap<usize, Beside>>,
     /// The WHERE of each SELECT arm, by its FROM ([`Analyzer::wheres`]).
     wheres: std::cell::OnceCell<HashMap<*const From, &'a Node>>,
     /// Whether a column's values leave out those a WHERE is FALSE of, as a result column's do and a
     /// document's don't, and whether one did ([`Analyzer::literals`]).
     tested: std::cell::Cell<bool>,
     narrowed: std::cell::Cell<bool>,
+    /// Whether only the values a table's CHECKs list for a column are read, and a constant's is none
+    /// ([`Analyzer::stored_values`]).
+    stored: std::cell::Cell<bool>,
+    /// The values of column `i` of each SELECT, by its node, `i`, `tested` and `stored`, each read once: a
+    /// chain of queries whose columns each read one of the query before twice is read in time linear in its
+    /// size.
+    selected: std::cell::RefCell<HashMap<(usize, usize, bool, bool), Option<Vec<Literal>>>>,
     /// Column `k` of a subquery, a view or a WITH query as a reference reads it
     /// ([`Analyzer::derived_column`]), by the SELECT's node, `k` and the cursors around it that are
     /// NULL to it ([`Analyzer::around`]). It starts empty once the parameters are typed, and in each
@@ -2262,6 +2277,7 @@ impl Analyzer<'_> {
     fn literals(&self, tested: bool) -> Option<(Vec<Option<Vec<Literal>>>, bool)> {
         self.tested.set(tested);
         self.narrowed.set(false);
+        self.selected.borrow_mut().clear();
         let t = self.tree;
         let values = match (&t.returning, &t.statement, &t.dml) {
             (Some(returning), _, _) => returning.iter().map(|c| self.values(&c.expr, &Vec::new())).collect(),
@@ -2274,13 +2290,22 @@ impl Analyzer<'_> {
 
     /// Column `i` of a select's values, each arm's.
     fn select_values(&self, sel: &Sel, i: usize, scope: &ScopeStack) -> Option<Vec<Literal>> {
+        let key = (sel as *const Sel as usize, i, self.tested.get(), self.stored.get());
+        if let Some(values) = self.selected.borrow().get(&key) {
+            return values.clone();
+        }
+        // What a branch of a CASE around it holds is of the row there, and the answer is kept for every reader.
+        let around = std::mem::take(&mut self.level.borrow_mut().taken);
         let mut arms: Vec<&Sel> = sel.arms().filter(|arm| arm.prior.is_none() || !matches!(arm.op.as_deref(), Some("intersect" | "except"))).collect();
         arms.reverse();
-        any_of(arms.into_iter().flat_map(|arm| {
+        let values = any_of(arms.into_iter().flat_map(|arm| {
             let mut inner = scope.clone();
             inner.push(&arm.from);
             std::iter::once(arm.columns.get(i).map(|c| &c.expr)).chain(arm.rows.iter().map(|row| row.get(i))).map(|e| self.values(e?, &inner)).collect::<Vec<_>>()
-        }))
+        }));
+        self.level.borrow_mut().taken = around;
+        self.selected.borrow_mut().insert(key, values.clone());
+        values
     }
 
     /// The values an expression is one of, NULL aside, where they are all known. A constant the statement
@@ -2292,6 +2317,11 @@ impl Analyzer<'_> {
         let each = |nodes: &mut dyn Iterator<Item = &Node>| any_of(nodes.map(|x| self.values(x, scope)));
         match n.op.as_str() {
             "null" => Some(Vec::new()),
+            "string" | "integer" | "float" | "truefalse" if self.stored.get() => Some(Vec::new()),
+            // What an expression is compared by is the collation of a column or of a COLLATE anywhere in it, a
+            // CASE's condition included.
+            "column" if self.stored.get() && n.coll.as_deref().is_some_and(|c| !c.eq_ignore_ascii_case("BINARY")) => None,
+            "collate" | "case" if self.stored.get() => None,
             "string" => Some(vec![Literal::Text(n.value.clone()?)]),
             "integer" | "float" => Some(vec![Literal::Number(n.value.clone()?)]),
             "truefalse" => Some(vec![Literal::Boolean(n.value.as_deref()?.eq_ignore_ascii_case("true"))]),
@@ -2309,6 +2339,7 @@ impl Analyzer<'_> {
             _ => match self.builtin_name(n)? {
                 "coalesce" | "ifnull" => each(&mut n.args.iter()),
                 "min" | "max" => self.aggregated(n, scope, || each(&mut n.args.iter())),
+                _ if self.stored.get() => None,
                 "nullif" | "likely" | "unlikely" | "likelihood" => each(&mut n.args.iter().take(1)),
                 "iif" | "if" => self.branch_values(n, scope),
                 _ => None,
@@ -3823,7 +3854,7 @@ impl Analyzer<'_> {
                 *fills.entry(name.clone()).or_insert(true) &= !refuses;
                 let written = t.dml.as_ref().zip(column).and_then(|(dml, c)| self.column_info(&dml.table, c));
                 if let Some(id) = written.and_then(|c| identity(Some(c.affinity.as_str()), c.key.as_ref())) {
-                    self.keyed.borrow_mut().insert(v as *const Node as usize, id);
+                    self.beside.borrow_mut().insert(v as *const Node as usize, Beside { identity: Some(id), values: None });
                 }
                 // A list of whole numbers leaves the parameter a number, as a flag's `Number(on)` is.
                 if let Some(list) = listing.zip(column).and_then(|(dml, column)| self.listed(&dml.table, column)).filter(|list| list.iter().all(|v| matches!(v, Literal::Text(_)))) {
@@ -3878,13 +3909,13 @@ impl Analyzer<'_> {
             if let Some(sel) = in_order {
                 let keys = sel.columns.len() - dml.set.len();
                 // The walk reads the SET values where SQLite resolves them, in that SELECT.
-                let mut keyed = self.keyed.borrow_mut();
+                let mut beside = self.beside.borrow_mut();
                 for (item, copy) in dml.set.iter().zip(&sel.columns[keys..]) {
-                    if let Some(id) = keyed.remove(&(&item.expr as *const Node as usize)) {
-                        keyed.insert(&copy.expr as *const Node as usize, id);
+                    if let Some(column) = beside.remove(&(&item.expr as *const Node as usize)) {
+                        beside.insert(&copy.expr as *const Node as usize, column);
                     }
                 }
-                drop(keyed);
+                drop(beside);
                 let targets: Vec<Option<Fact>> = std::iter::repeat_n(None, keys).chain(dml.set.iter().map(|item| item.column.as_deref().and_then(|c| self.table_column(&dml.table, c)))).collect();
                 self.walk_select(sel, &scope, &targets, &mut found);
             } else if let Some(sel) = from {
@@ -3924,11 +3955,15 @@ impl Analyzer<'_> {
         for p in &lexed.placeholders {
             *written.entry(p.name.as_str()).or_insert(0usize) += 1;
         }
-        let mut places: HashMap<&str, Option<&String>> = HashMap::new();
-        for (name, _, id) in &found {
-            let agreed = places.entry(name.as_str()).or_insert(id.as_ref());
-            if *agreed != id.as_ref() {
-                *agreed = None;
+        // The values of the listed column it is compared with are taken as the identity is.
+        let mut places: HashMap<&str, Beside> = HashMap::new();
+        for (name, _, beside) in &found {
+            let agreed = places.entry(name.as_str()).or_insert_with(|| beside.clone());
+            if agreed.identity != beside.identity {
+                agreed.identity = None;
+            }
+            if !agreed.values.as_deref().zip(beside.values.as_deref()).is_some_and(|(a, b)| same_values(a, b)) {
+                agreed.values = None;
             }
         }
         let params = lexed
@@ -3949,41 +3984,80 @@ impl Analyzer<'_> {
                     ty if scalar_name(ty) == Some("int8") => int64().named("BIGINT"),
                     ty => descriptor(ty, None, false, false),
                 };
-                let identity = places.get(numbered.as_str()).copied().flatten().filter(|_| written.get(name.as_str()) == Some(&1)).cloned();
+                let Beside { identity, values: compared } = places.remove(numbered.as_str()).filter(|_| written.get(name.as_str()) == Some(&1)).unwrap_or_default();
                 let ty = kept.get(&numbered).and_then(|values| narrow(&ty, values)).unwrap_or(ty);
-                Param { nullable, identity, ..Param::new(name.clone(), ty) }
+                Param { nullable, identity, compared, ..Param::new(name.clone(), ty) }
             })
             .collect();
         (params, refused, bound)
     }
 
-    /// Notes a parameter compared, as equal or not, with a column that has an identity ([`identity`]):
-    /// `id = :p`, `:p = id` or `id != :p`, the parameter bare or under the unary plus SQLite writes `id IN (:p)`
-    /// as, and each parameter of `id IN (:p, :q)`; NOT IN is one of these under a NOT.
-    fn note_compared(&self, n: &Node) {
+    /// Notes what the column a parameter is compared with gives it, the parameter bare or under the unary
+    /// plus SQLite writes `id IN (:p)` as. Its identity, where they are compared as equal or not (`id = :p`,
+    /// `:p = id`, `id != :p` and each parameter of `id IN (:p, :q)`; NOT IN is one of these under a NOT); and
+    /// by any comparison, the strings its CHECKs list, where they are compared byte by byte.
+    fn note_compared(&self, n: &Node, scope: &ScopeStack) {
         let param = |v: &Node| -> Option<*const Node> {
             let v = if v.op == "pos" { v.left.as_deref()? } else { v };
             (v.op == "variable").then_some(v as *const Node)
         };
-        let note = |column: &Node, value: &Node| {
-            if let (Some(node), Some(id)) = (param(value), column_identity(column)) {
-                self.keyed.borrow_mut().insert(node as usize, id);
+        let note = |column: &Node, value: &Node, equal: bool| {
+            let Some(node) = param(value) else { return };
+            let beside = Beside { identity: column_identity(column).filter(|_| equal), values: self.stored_values(column, scope) };
+            if beside != Beside::default() {
+                self.beside.borrow_mut().insert(node as usize, beside);
             }
         };
-        match (n.op.as_str(), n.left.as_deref()) {
-            ("=" | "!=", Some(left)) => {
-                if let Some(right) = n.right.as_deref() {
-                    note(left, right);
-                    note(right, left);
+        // A parameter compared with each of several values.
+        let taken = |value: &Node, values: &dyn Fn() -> Option<Vec<Literal>>| {
+            if let Some((node, values)) = param(value).and_then(|node| Some((node, values()?))) {
+                self.beside.borrow_mut().insert(node as usize, Beside { identity: None, values: Some(values) });
+            }
+        };
+        match (n.op.as_str(), n.left.as_deref(), n.right.as_deref()) {
+            (op @ ("=" | "!=" | "<" | "<=" | ">" | ">=" | "is" | "is not"), Some(left), Some(right)) => {
+                // Row values compare element by element.
+                let rows = left.op == "vector" && right.op == "vector";
+                let equal = !rows && matches!(op, "=" | "!=");
+                let pairs = if rows { left.list.iter().zip(&right.list).collect() } else { vec![(left, right)] };
+                for (left, right) in pairs {
+                    note(left, right, equal);
+                    note(right, left, equal);
                 }
             }
-            ("in", Some(left)) if n.select.is_none() => {
+            ("in" | "between", Some(left), _) if n.select.is_none() => {
                 for value in &n.list {
-                    note(left, value);
+                    note(left, value, n.op == "in");
+                }
+                if n.op == "in" {
+                    taken(left, &|| any_of(n.list.iter().map(|value| self.stored_values(value, scope))));
+                }
+            }
+            ("in", Some(left), _) => taken(left, &|| self.read_stored(&|| self.select_values(n.select.as_deref()?, 0, scope))),
+            // `case status when :s then …`: `list` alternates WHEN and THEN, before an odd ELSE.
+            ("case", Some(base), _) => {
+                for arm in n.list.chunks_exact(2) {
+                    note(base, &arm[0], false);
                 }
             }
             _ => {}
         }
+    }
+
+    /// The strings the CHECKs of a table keep a column to, where an expression is always such a column's
+    /// value, as each subquery, view and WITH query around it passes it on, or a constant that is one of them.
+    fn stored_values(&self, n: &Node, scope: &ScopeStack) -> Option<Vec<Literal>> {
+        self.read_stored(&|| self.values(n, scope))
+    }
+
+    /// The values `read` finds a table's CHECKs list, where they are strings and every value it finds.
+    fn read_stored(&self, read: &dyn Fn() -> Option<Vec<Literal>>) -> Option<Vec<Literal>> {
+        self.stored.set(true);
+        let listed = read();
+        self.stored.set(false);
+        let listed = listed.filter(|listed| !listed.is_empty() && listed.iter().all(|v| matches!(v, Literal::Text(_))))?;
+        let known: HashSet<&Literal> = listed.iter().collect();
+        read()?.iter().all(|value| known.contains(value)).then_some(listed)
     }
 
     /// Per result column, its identity ([`identity`]) where it reads a column whole: a RETURNING
@@ -4102,11 +4176,11 @@ impl Analyzer<'_> {
                 Ctx::Typed(None) | Ctx::Row(_) | Ctx::None => Fact::unknown(),
                 Ctx::Bool => Fact::new("integer", false),
             };
-            let id = self.keyed.borrow_mut().remove(&(n as *const Node as usize));
-            found.push((n.name.clone().unwrap_or_default(), fact, id));
+            let beside = self.beside.borrow_mut().remove(&(n as *const Node as usize)).unwrap_or_default();
+            found.push((n.name.clone().unwrap_or_default(), fact, beside));
             return;
         }
-        self.note_compared(n);
+        self.note_compared(n, scope);
         let sibling = |other: &Option<Box<Node>>| other.as_deref().map(|o| self.type_of(o, scope));
         let case_results: std::cell::OnceCell<Ty> = std::cell::OnceCell::new();
         let child_ctx = |slot: Position| -> Ctx {
@@ -6985,7 +7059,7 @@ mod tests {
         assert_eq!((listed("select one from odd"), listed("select a from odd")), (1, 2));
         assert_eq!(listed("select upper(status) as s from orders"), 0);
         assert_eq!(listed("update orders set note = 'x' returning status"), 2);
-        // A bare parameter written whole to the column takes its list, and one compared or cast none.
+        // A bare parameter written whole to the column takes its list, and one cast none.
         let params = |sql: &str| short(sql).0.matches('\'').count() / 2;
         assert_eq!(params("insert into orders (id, status, tier) values (:id, :status, :tier)"), 4);
         assert_eq!(params("update orders set status = :status where id = :id"), 2);
@@ -6999,6 +7073,34 @@ mod tests {
         assert_eq!(params("insert or ignore into orders (id, status) values (:id, :status)"), 0);
         assert_eq!(params("update or ignore orders set status = :status"), 0);
         assert_eq!((params("insert into lowered (id, s) values (:id, :s)"), params("update lowered set s = :s")), (0, 2));
+    }
+
+    #[test]
+    fn a_parameter_takes_the_strings_of_the_listed_column_it_is_compared_with() {
+        let ddl = [
+            "create table orders (id integer primary key, status text not null check (status in ('open', 'paid')), was text check (was in ('open', 'paid')), note text, n integer check (n in (1, 2)))",
+            "create table loose (id integer primary key, a text collate nocase check (a in ('open', 'paid')), b text collate nocase check (b collate binary in ('open', 'paid')))",
+            "create view v as select id, status as s from orders",
+        ]
+        .map(String::from);
+        // How many of each parameter's values the statement compares it with.
+        let taken = |sql: &str| analyze_ddl(sql, &ddl, &Extras::default()).analysis.params.iter().map(|p| p.compared.as_ref().map_or(0, Vec::len)).collect::<Vec<_>>();
+        for test in ["status = :s", ":s = status", "status != :s", "status is :s", "status is not :s", "status > :s", "status in (:s)", "status not in (:s, 'open')", "status between :s and 'x'", "case status when :s then 1 end", "(id, status) > (1, :s)", "coalesce(was, status) = :s", "(select max(status) from orders) = :s", "id in (select id from v where s = :s)", "exists (select 1 from loose l where l.id = orders.id and orders.status = :s)", ":s in (status, was)", ":s in (select status from orders)", "coalesce(was, 'open') = :s"] {
+            assert_eq!(taken(&format!("select id from orders where {test}")), [2], "{test}");
+        }
+        assert_eq!(taken("with a as (select s from v union all select was from orders) select s from a where s = :s"), [2]);
+        assert_eq!(taken("update orders set note = 'x' where status = :s"), [2]);
+        assert_eq!(taken("delete from orders where status in (:a, :b)"), [2, 2]);
+        for test in ["status = cast(:s as text)", "cast(status as text) = :s", "status = :s collate nocase", "status like :s", "status = :s || ''", "status || '' = :s", "status = coalesce(:s, status)", "n = :s", "note = :s", "case when n = 1 then 'a' else 'b' end = :s", "nullif(:s, status) = 'x'", "coalesce(was, 'none') = :s", ":s in (status, note)", "case when note = 'x' collate nocase then status else was end = :s"] {
+            assert_eq!(taken(&format!("select id from orders where {test}")), [0], "{test}");
+        }
+        assert_eq!((taken("select id from loose where a = :s"), taken("select id from loose where b = :s")), (vec![0], vec![0]));
+        assert_eq!(taken("select s from (select s from v union all select 'none') where s = :s"), [0]);
+        // A query a chain of queries reads twice at each link is read once.
+        let chain: String = (1..60).map(|i| format!(", q{i} as materialized (select id, coalesce(s, s) as s from q{})", i - 1)).collect();
+        assert_eq!(taken(&format!("with q0 as materialized (select id, status as s from orders){chain} select id from q59 where s = :s")), [2]);
+        // SQLite copies a result column into the WHERE that names it, where its parameter is another use.
+        assert_eq!(taken("select :s as asked from orders where status = asked"), [0]);
     }
 
     #[test]

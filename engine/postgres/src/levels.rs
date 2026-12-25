@@ -68,6 +68,11 @@ impl Columns {
         self.2.get(relation).map_or(&[], Vec::as_slice)
     }
 
+    /// Whether a CHECK of a relation may list a column's values.
+    pub(crate) fn lists(&self) -> bool {
+        !self.3.is_empty()
+    }
+
     /// And those that list a column's values.
     pub(crate) fn listing(&self, relation: &str) -> &[String] {
         self.3.get(relation).map_or(&[], Vec::as_slice)
@@ -242,7 +247,7 @@ pub struct Level {
 
 /// The items of a FROM as the statement writes them, in the order [`Level::of`] holds them: a join is
 /// its two sides', beside the name its `USING (…) AS` gives, and one under an alias is an item itself.
-pub(crate) fn items(from: &[Node]) -> Vec<&Node> {
+pub(crate) fn items<'n>(from: &'n [Node], statement: Option<&NodeEnum>) -> Vec<&'n Node> {
     fn each<'n>(item: &'n Node, out: &mut Vec<&'n Node>) {
         match item.node.as_ref() {
             Some(NodeEnum::JoinExpr(j)) if j.alias.is_none() => {
@@ -259,7 +264,17 @@ pub(crate) fn items(from: &[Node]) -> Vec<&Node> {
     }
     let mut out = Vec::new();
     from.iter().for_each(|item| each(item, &mut out));
+    in_order(&mut out, statement);
     out
+}
+
+/// Puts the items of a FROM a write's probe reads in the order its `*` shows them: the probe puts the
+/// target first for name resolution, but MERGE expands RETURNING * with every source column before the
+/// target's.
+fn in_order<T>(items: &mut [T], statement: Option<&NodeEnum>) {
+    if matches!(statement, Some(NodeEnum::MergeStmt(_))) && items.len() > 1 {
+        items.rotate_left(1);
+    }
 }
 
 impl Level {
@@ -276,11 +291,7 @@ impl Level {
         for (i, item) in from.iter().enumerate() {
             level.read(item, withs, columns, writing && i == 0, on);
         }
-        // The probe puts the target first for name resolution, but MERGE
-        // expands RETURNING * with every source column before the target's.
-        if matches!(statement, Some(NodeEnum::MergeStmt(_))) && level.items.len() > 1 {
-            level.items.rotate_left(1);
-        }
+        in_order(&mut level.items, statement);
         level
     }
 
@@ -626,7 +637,7 @@ impl Level {
     /// Whether a column reference, as its fields, may be to this FROM: a bare name no item lacks
     /// for certain or that names an item's whole row, a qualified one whose qualifier an item may
     /// go by, and any longer one.
-    fn may_name(&self, fields: &[Option<String>]) -> bool {
+    pub(crate) fn may_name(&self, fields: &[Option<String>]) -> bool {
         match fields {
             [Some(column)] => !self.lacks(column) || self.items.iter().any(|i| i.name.as_deref() == Some(column.as_str())),
             [Some(item), _] => self.items.iter().any(|i| i.name.as_deref().is_none_or(|n| n == item)),

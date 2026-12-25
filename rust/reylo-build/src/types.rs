@@ -2051,7 +2051,10 @@ pub fn enum_tokens(ident: &Ident, type_name: &str, values: &[String], more: Toke
 
 /// `reylo::Enum` for the enum `ident` of `values`, whose variants are named by [`names::variants`],
 /// and `reylo::HasLabel` for each value, so that a list's value casts into it. A Postgres enum
-/// type's `Id` is the type (`reylo::EnumId`), and a list's its values (`reylo::Labels`).
+/// type's `Id` is the type (`reylo::EnumId`), and a list's its values (`reylo::Labels`). Each value is
+/// named by its hash as a number, not by a call of `reylo::__private::label_hash`, which is the same: the
+/// compiler compares each two impls of a trait for one type, at once by two numbers and by evaluating a
+/// call otherwise, which took a list of 5,000 values most of a minute.
 pub fn enum_impl(ident: &Ident, type_name: &str, values: &[String]) -> TokenStream2 {
     let variants: Vec<Ident> = names::variants(values).iter().map(|v| format_ident!("{}", v)).collect();
     let id = if type_name.is_empty() {
@@ -2061,8 +2064,9 @@ pub fn enum_impl(ident: &Ident, type_name: &str, values: &[String]) -> TokenStre
         let hash = proc_macro2::Literal::u64_suffixed(enum_hash(type_name, values));
         quote!(::reylo::EnumId<#hash>)
     };
+    let hashes = values.iter().map(|value| label_hash(value));
     quote!(
-        #(impl ::reylo::HasLabel<{ ::reylo::__private::label_hash(#values) }> for #ident {
+        #(impl ::reylo::HasLabel<#hashes> for #ident {
             const VARIANT: Self = #ident::#variants;
         })*
         impl ::reylo::Enum for #ident {
@@ -2088,13 +2092,22 @@ pub fn enum_impl(ident: &Ident, type_name: &str, values: &[String]) -> TokenStre
 fn label_tree(values: &[String]) -> TokenStream2 {
     match values {
         [] => quote!(()),
-        [value] => quote!(::reylo::Label<{ ::reylo::__private::label_hash(#value) }>),
+        [value] => {
+            let hash = label_hash(value);
+            quote!(::reylo::Label<#hash>)
+        }
         _ => {
             let (first, rest) = values.split_at(values.len() / 2);
             let (first, rest) = (label_tree(first), label_tree(rest));
             quote!((#first, #rest))
         }
     }
+}
+
+/// The hash that names a value of a list as a type (`reylo::Label`), as `reylo::__private::label_hash`
+/// computes it.
+fn label_hash(value: &str) -> proc_macro2::Literal {
+    proc_macro2::Literal::u64_suffixed(enum_hash(value, &[]))
 }
 
 /// FNV-1a over the type's name and each value, each ended by a zero byte: the same for every Rust
@@ -2333,7 +2346,7 @@ mod tests {
     fn a_lists_labels_are_a_balanced_tree_in_order() {
         let values: Vec<String> = (0..200).map(|i| format!("v{i}")).collect();
         let tree = super::label_tree(&values).to_string();
-        // Each pair opens one parenthesis and each label's hash call one more.
+        // Each pair opens one parenthesis.
         let (mut depth, mut deepest) = (0usize, 0usize);
         for c in tree.chars() {
             match c {
@@ -2345,11 +2358,11 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(deepest, 8 + 1, "{tree}");
-        let quoted: Vec<String> = values.iter().map(|v| format!("\"{v}\"")).collect();
-        let positions: Vec<usize> = quoted.iter().map(|q| tree.find(q.as_str()).unwrap_or_else(|| panic!("{q} is missing"))).collect();
+        assert_eq!(deepest, 8, "{tree}");
+        let positions: Vec<usize> = values.iter().map(|v| tree.find(&super::label_hash(v).to_string()).unwrap_or_else(|| panic!("{v} is missing"))).collect();
         assert!(positions.windows(2).all(|p| p[0] < p[1]), "{tree}");
-        assert_eq!(super::label_tree(&values[..1]).to_string(), quote!(::reylo::Label<{ ::reylo::__private::label_hash("v0") }>).to_string());
+        // `reylo::__private::label_hash`, whose own test holds it to the same, which modules written before name.
+        assert_eq!(super::label_tree(&["".into()]).to_string(), quote!(::reylo::Label<0xaf63_bd4c_8601_b7dfu64>).to_string().replace("0xaf63_bd4c_8601_b7dfu64", &format!("{}u64", 0xaf63_bd4c_8601_b7dfu64)));
         assert_eq!(super::label_tree(&[]).to_string(), "()");
     }
 

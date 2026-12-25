@@ -239,6 +239,10 @@ pub struct Param {
     /// record's fields ([`crate::structured`]), which the run time checks each value against.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<Member>,
+    /// The values the CHECKs list of the column the parameter is compared with, where it is used for
+    /// nothing else: what its type is limited to once every use is read ([`crate::uses`]).
+    #[serde(skip)]
+    pub compared: Option<Vec<crate::literal::Literal>>,
 }
 
 /// A structured parameter's member as its column list writes it.
@@ -255,7 +259,7 @@ pub struct Member {
 impl Param {
     /// A parameter of `ty`, with nothing else known of it.
     pub fn new(name: impl Into<String>, ty: Type) -> Param {
-        Param { name: name.into(), ty, identity: None, nullable: false, optional: false, comment: None, schema: None, cast: None, bind_length: None, delimiter: None, members: Vec::new() }
+        Param { name: name.into(), ty, identity: None, nullable: false, optional: false, comment: None, schema: None, cast: None, bind_length: None, delimiter: None, members: Vec::new(), compared: None }
     }
 
     /// The parameter as the format writes it.

@@ -141,6 +141,7 @@ const reyloItems: PageListItem[] = [
       { title: 'Aurora DSQL', href: '/docs/aurora-dsql', badge: 'Preview' },
     ],
   },
+  { title: 'Better Auth', href: '/docs/better-auth' },
   {
     title: 'Engine',
     items: engineItems,

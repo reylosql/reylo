@@ -695,6 +695,22 @@ from events
 
 Postgres enforces a `CHECK` constraint on every `UPDATE` to a row, even on unrelated columns and while `NOT VALID`. To change a schema on live traffic, widen it with `anyOf` first and deploy readers accepting both shapes. Switch all writers to the new shape, backfill old rows and tighten the check later. Reylo ignores a `NOT VALID` `CHECK` when inferring types until it validates.
 
+**A JSON Schema in a domain**
+
+Postgres reads a table's `CHECK` again for every statement, but a domain's once per connection. Put a large schema in a domain for faster inserts:
+
+```sql
+create domain webhook_payload as jsonb
+  check (jsonb_matches_schema('{ … }', value));
+
+create table webhooks (
+  id bigserial primary key,
+  payload webhook_payload not null
+);
+```
+
+The inferred types stay the same. Switching an existing column to a domain rewrites its table.
+
 **Values your query writes**
 
 Text, numbers, booleans, and `null` you write into JSON are typed as themselves. A `numeric` like `1.50` is still a `string`.
@@ -828,6 +844,8 @@ An enum is typed as the union of its labels. So is a `text` column whose `CHECK`
 An integer column limited by `check (rating in (1, 2, 3))` is a union of those numbers in a result. A parameter written to it is still a `number`.
 
 A `where` like `kind = 'click'` narrows a checked column to the values it keeps. An enum column keeps all its labels, and so does a value inside JSON your query builds.
+
+A parameter compared with a checked column takes its values too, as in `kind = :kind`, `kind in (:a, :b)`, or `kind = any(:kinds)`. If you also use the parameter for something else in the query, or cast it as `:kind::text`, it takes any string.
 
 <Pairs>
 
@@ -1004,7 +1022,7 @@ A parameter accepts the same values `.run()` returns for its type. You can pass 
 | `bytea` | `Uint8Array` |
 | An array | an array of its element's parameter type, without `null` |
 | An enum | the union of its labels |
-| `text`, `varchar` a `CHECK` limits to a list | the union of the list, written into the column with no cast |
+| `text`, `varchar` a `CHECK` limits to a list | the union of the list, written into the column or compared with it with no cast |
 | pgvector's `vector`, `halfvec` | `number[]` |
 | `hstore` | an object whose values are strings or `null` |
 | A row value, a geometric type, a range | the object `.run()` returns for it |

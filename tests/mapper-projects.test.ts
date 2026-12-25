@@ -434,8 +434,10 @@ for (const mode of ["cold config", "cold missing cache", "warm selector"] as con
     rmSync(unrelated, { recursive: true, force: true });
     await new Promise((resolve) => setTimeout(resolve, 2500));
     if (mode === "cold missing cache" && /File change detected|Starting incremental compilation/.test(output)) {
-      // Creating this project's cache also creates the watched migrations parent.
-      assert.match(history, /\[watch\] \d+ event\(s\):[^\n]*[\\/]svc[\\/]reylo(?:,|\r?\n|$)/, history);
+      // Creating this project's cache also creates the watched migrations parent. The watcher writes
+      // an event's kind and path at once, and the words before them apart, so another of its lines
+      // may fall between those.
+      assert.match(history, /\b(?:update|delete) [^\n,]*[\\/]svc[\\/]reylo(?![\\/\w.-])/, history);
       assert.equal((output.match(/Starting incremental compilation/g) ?? []).length, 1, history);
       assert.match(output, /Found 1 error/);
       output = "";

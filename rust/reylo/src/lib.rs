@@ -139,7 +139,8 @@ pub mod __private {
         true
     }
 
-    /// FNV-1a over a value's text and a zero byte: the value as a type, `reylo::Label`.
+    /// FNV-1a over a value's text and a zero byte: the value as a type, `reylo::Label`. A module written
+    /// since 0.14 holds the number, as `reylo-build` computes it.
     pub const fn label_hash(label: &str) -> u64 {
         let bytes = label.as_bytes();
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;

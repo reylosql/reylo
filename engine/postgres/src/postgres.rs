@@ -1539,6 +1539,11 @@ impl<'a> Engine<'a> {
             out
         };
         let (written_to, bare_written_to) = (by_number(&written), by_number(&bare_written));
+        // The values of the listed column each is compared with, where the statement uses it for nothing else.
+        let mut compared = match raw.params.iter().any(|&oid| registry.holds_strings(oid)) && catalog.columns.lists() {
+            true => crate::literals::params(&rewritten.sql, &catalog.columns, &catalog.views, &trust),
+            false => HashMap::new(),
+        };
         let bare_numbers: HashSet<i32> = parsed.as_ref().map(|p| p.bare.iter().map(|(n, _, _)| *n).collect()).unwrap_or_default();
         let params = lexed
             .params
@@ -1589,7 +1594,7 @@ impl<'a> Engine<'a> {
                 let mut noted = written_to[i].iter().map(|(rel, att)| comments.written.get(&(*rel, *att)));
                 let first = noted.next().flatten();
                 let comment = first.filter(|c| noted.all(|other| other == Some(*c))).cloned();
-                Param { nullable, comment, delimiter: registry.delimiter(o), ..Param::new(name.clone(), facts.apply(with_document(with_values(ty, values.as_deref(), registry.holds_strings(o)), document.as_ref()))) }
+                Param { nullable, comment, delimiter: registry.delimiter(o), compared: compared.remove(&(i as i32 + 1)), ..Param::new(name.clone(), facts.apply(with_document(with_values(ty, values.as_deref(), registry.holds_strings(o)), document.as_ref()))) }
             })
             .collect();
 
@@ -1988,27 +1993,13 @@ impl<'a> Engine<'a> {
         }
         // Each parameter's appearances in the tree the walk reads, which repeats one a row
         // comparison compares more than once (`row_comparisons`), so that every one is a use.
-        let mut counts = vec![0usize; uses.len()];
-        let mut pending = Vec::new();
-        if uses.iter().any(|keys| !keys.is_empty()) {
-            pending.push(tree.json().ok()?);
-        }
-        while let Some(value) = pending.pop() {
-            match value {
-                Value::Object(map) => {
-                    let number = map.get("ParamRef").and_then(|p| p.get("number")).and_then(Value::as_u64);
-                    if let Some(count) = number.and_then(|n| usize::try_from(n).ok()?.checked_sub(1)).and_then(|i| counts.get_mut(i)) {
-                        *count += 1;
-                    }
-                    pending.extend(map.values());
-                }
-                Value::Array(items) => pending.extend(items),
-                _ => {}
-            }
-        }
-        for ((param, keys), count) in analysis.params.iter_mut().zip(uses).zip(counts) {
+        let counts = match uses.iter().any(|keys| !keys.is_empty()) {
+            true => crate::literals::appearances(tree.json().ok()?),
+            false => HashMap::new(),
+        };
+        for ((param, keys), number) in analysis.params.iter_mut().zip(uses).zip(1..) {
             if let Some(first) = keys.first() {
-                if keys.iter().all(|key| key == first) && count == keys.len() {
+                if keys.iter().all(|key| key == first) && counts.get(&number) == Some(&keys.len()) {
                     param.identity = Some(first.to_string());
                 }
             }

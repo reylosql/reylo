@@ -15,6 +15,7 @@ min_max_by_group.sql: many () -> { live: INTEGER(0 | 1), s: string(UTF-8, ill-fo
 nocase_union.sql: many () -> { tag: TEXT(string(UTF-8, ill-formed) | bytes) }
 nullif_one.sql: many () -> { s: string(UTF-8, ill-formed, 'draft' | 'live' | 'gone')? }
 number_hex.sql: many () -> { n: int64 }
+numbers_double.sql: many () -> { n: float(11,52) }
 numbers_written.sql: many () -> { n: int64(0 | 1) }
 recursive.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), status: TEXT(string(UTF-8, ill-formed) | bytes) }
 scalar_min_max.sql: many () -> { a: string(UTF-8, ill-formed, 'draft' | 'live' | 'gone' | 'zzz'), b: int64(0 | 1) }
@@ -36,6 +37,6 @@ where_or.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'g
 where_other_table.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'gone'), note: TEXT(UTF-8, ill-formed, 'live') }
 where_outer_null.sql: many () -> { id: INTEGER, status: TEXT(UTF-8, ill-formed, 'live' | 'gone')? }
 where_over_with.sql: many () -> { kind: string(UTF-8, ill-formed, 'note'), status: TEXT(UTF-8, ill-formed, 'live') }
-where_param.sql: many (status: string(UTF-8, ill-formed)) -> { status: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'gone') }
+where_param.sql: many (status: string(UTF-8, ill-formed, 'draft' | 'live' | 'gone')) -> { status: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'gone') }
 whole_number.sql: many () -> { live: INTEGER(0 | 1), l: int64(0 | 1 | 2) }
 with_star.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'gone'), live: INTEGER(0 | 1) }
