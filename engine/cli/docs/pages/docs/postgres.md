@@ -828,7 +828,7 @@ An enum is typed as the union of its labels. So is a `text` column whose `CHECK`
 
 An integer column limited by `check (rating in (1, 2, 3))` is a union of those numbers in a result. A parameter written to it is still a `number`.
 
-A `where` like `kind = 'click'` narrows a checked column to the values it keeps. An enum column keeps all its labels, and so does a value inside JSON your query builds.
+A `where` like `kind = 'click'` narrows a checked column to the values it keeps. An enum column keeps all its labels. So does a value inside JSON your query builds, unless a `case` branch leaves only one.
 
 A parameter compared with a checked column takes its values too, as in `kind = :kind`, `kind in (:a, :b)`, or `kind = any(:kinds)`. If you also use the parameter for something else in the query, or cast it as `:kind::text`, it takes any string.
 
@@ -976,6 +976,7 @@ Each column can be null unless Reylo can tell it [never is](https://reylo.dev/do
 - **Casting a timestamp to `time` or `timetz`** can return null. An infinite timestamp has no time of day.
 - **Computed fields on a left join.** Testing `p.f` in `where` when `p` has no column `f` calls the function `f(p)`. A function can still return a value for a missing row, so the joined table's columns stay nullable.
 - **Check constraints.** A column is non-null wherever a check would fail if it were null. With `check (kind <> 'service' or name is not null)`, `name` is non-null under `where kind = 'service'`. The same goes for `check ((kind = 'service') = (name is not null))`, and for `check (kind = 'circle' and radius is not null or kind = 'square' and side is not null)`. Write the kind as a literal, since Reylo doesn't know a parameter's value. A check still marked `not valid` doesn't count.
+- **Case branches.** A branch reads its columns as `where` would on its `when`, once every earlier `when` failed. After `when note is null`, `note` is non-null in the `else`. A `case` with no `else` is non-null when its `when`s name every value a check lists for a `not null` column.
 - **Your own operators, casts and functions** tell Reylo nothing, and neither do an extension's. Their results may be null. To say a value is never null, write `coalesce(x, …)` or `where x is not null`.
 
 ## Cardinality
