@@ -50,10 +50,14 @@ pub(crate) fn shorten(statements: &mut Vec<Statement>) {
     let _ = Visit::visit(statements, &mut items);
     let _ = visit_expressions_mut(statements, |e| {
         let one = qualified(e).is_some_and(|parts| {
-            let mut named = items.0.iter().filter(|(name, _)| name.eq_ignore_ascii_case(&parts[parts.len() - 1].value)).map(|(_, whole)| whole);
+            let table = &parts[parts.len() - 1].value;
+            if ["inserted", "deleted"].iter().any(|row| table.eq_ignore_ascii_case(row)) {
+                return false;
+            }
+            let mut named = items.0.iter().filter(|(name, _)| name.eq_ignore_ascii_case(table)).map(|(_, whole)| whole);
             // The parts both write, from the last: a name may leave out its database.
             let same = |whole: &Vec<String>| whole.len() > 1 && whole.iter().rev().zip(parts.iter().rev()).all(|(a, b)| a.eq_ignore_ascii_case(&b.value));
-            !["inserted", "deleted"].iter().any(|row| parts[parts.len() - 1].value.eq_ignore_ascii_case(row)) && named.next().is_some_and(|first| first.as_ref().is_some_and(same) && named.all(|other| other == first))
+            named.next().is_some_and(|first| first.as_ref().is_some_and(same) && named.all(|other| other == first))
         });
         if let (true, Expr::CompoundIdentifier(parts)) = (one, e) {
             parts.drain(..parts.len() - 2);

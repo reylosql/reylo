@@ -24,3 +24,4 @@ create table fares (city int primary key, cents int not null);
 insert into trips values (1, 2, 3);
 insert into stops values (2, 3, 'a'), (2, 4, 'b');
 insert into fares values (2, 5);
+create view seated as select t.org_id, t.id, t.name, s.seats from teams t join stats s using (org_id, id);

@@ -1,9 +1,10 @@
-//! The columns a table's CHECKs hold to a value in the rows a statement reads, on Postgres
-//! ([`reylo_engine_core::implied`] has the rule every database shares).
+//! The columns a table's CHECKs hold to a value in the rows a statement reads, on Postgres, and the
+//! partial indexes that hold every row it reads ([`reylo_engine_core::implied`] has the rules every
+//! database shares).
 //!
 //! Every row a scan of a table reads passed the CHECKs [`crate::cardinality::COLUMNS_QUERY`] lists.
-//! One reader takes a CHECK, as the server prints it, and the top-level tests of the WHERE and of
-//! each inner join's ON to the same [`Condition`]: `=`, `<>`, IN and NOT IN over a column and
+//! One reader takes a CHECK or an index's predicate, as the server prints it, and the top-level tests
+//! of the WHERE and of a join's ON to the same [`Condition`]: `=`, `<>`, IN and NOT IN over a column and
 //! literals, IS [NOT] NULL, a `boolean` column, IS TRUE and IS FALSE, and AND, OR and NOT.
 //! A literal reads only where every session reads it alike: a string beside a string or an enum, an
 //! integer, a boolean. A date turns on `DateStyle`, and `uuid` spells one value two ways.
@@ -182,12 +183,14 @@ fn bare(fields: &[&str]) -> bool {
 }
 
 /// Whether `condition`, a conjunct of a partial index's predicate as the server prints it, is TRUE of
-/// each row of the index's table that passed every one of `tests`. `ty` gives the type of each of the
-/// table's columns, and `own` tells the names the tests read them by.
-pub(crate) fn admits(condition: &Node, tests: &[&Node], trust: &Trust, ty: &dyn Fn(&str) -> Option<u32>, own: &dyn Fn(&[&str]) -> bool) -> bool {
+/// each row of the index's table that passed every one of `tests`, which hold each column of `equal`
+/// to a value. `ty` gives the type of each of the table's columns, and `own` tells the names the tests
+/// read them by.
+pub(crate) fn admits(condition: &Node, tests: &[&Node], equal: &[String], trust: &Trust, ty: &dyn Fn(&str) -> Option<u32>, own: &dyn Fn(&[&str]) -> bool) -> bool {
     let stored = Conditions { trust, column: &|node| typed(node, ty, &bare) };
     let tested = Conditions { trust, column: &|node| typed(node, ty, own) };
-    implied(&stored.read(condition), &tests.iter().map(|test| tested.read(test)).collect::<Vec<_>>())
+    let facts: Vec<Condition> = tests.iter().map(|test| tested.read(test)).chain(equal.iter().map(Condition::holds)).collect();
+    implied(&stored.read(condition), &facts)
 }
 
 /// A CHECK as the server prints it, as a condition of the table's row.

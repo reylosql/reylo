@@ -229,7 +229,7 @@ pub fn widenable(statements: &[Statement], rewritten: &crate::lex::Rewritten) ->
 }
 
 /// Each assigned expression and its column name, absent for an INSERT without a column list.
-pub(crate) fn writes(statement: &Statement, mut visit: impl FnMut(Option<&ObjectNamePart>, &Expr)) {
+pub(crate) fn writes<'s>(statement: &'s Statement, mut visit: impl FnMut(Option<&'s ObjectNamePart>, &'s Expr)) {
     match statement {
         Statement::Insert(i) => {
             if let Some(SetExpr::Values(v)) = i.source.as_deref().map(|s| s.body.as_ref()) {

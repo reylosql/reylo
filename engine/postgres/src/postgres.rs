@@ -2835,8 +2835,8 @@ impl<'a> Engine<'a> {
     /// relation or any partition or child of it, for any event the write sets off (a row an UPDATE
     /// moves to another partition is deleted and inserted); no rewrite rule acts on the write and no
     /// view takes it; the relation and its partitions are no foreign tables, whose wrapper returns a
-    /// row of its own; and no cast a user or an extension defined turns a value into the column's
-    /// type, which a string literal and a bare parameter never need, as the server reads them as
+    /// row of its own; and no cast a user or an extension defined turns a value of its type into the
+    /// column's, which a string literal and a bare parameter never need, as the server reads them as
     /// that type. Each result column must read the column by its provenance too. The catalog
     /// query that names the triggers and the rules must have answered. A probe is narrowed this
     /// way too, as a data-modifying WITH query is.
@@ -2844,6 +2844,7 @@ impl<'a> Engine<'a> {
         if parsed.is_none_or(|p| !matches!(p.statement, "insert" | "update" | "merge") || !p.has_returning) {
             return Some(());
         }
+        use crate::resolution::{Kind, Operand};
         let columns = columns_where(true, sql, self.host)?;
         let Some(found) = infer::written_returning(sql, trust, &columns) else { return Some(()) };
         if found.columns.len() != raw.columns.len() || found.columns.len() != described.columns.len() || found.columns.iter().chain(&found.leaf_columns).all(Option::is_none) {
@@ -2883,12 +2884,11 @@ impl<'a> Engine<'a> {
                 infer::WrittenLeaf::Selected(i) => source.and_then(|s| s.columns.get(*i)).map(|c| c.type_oid),
                 infer::WrittenLeaf::Other => None,
             };
-            // No user's or extension's cast targets the column's type, a domain's base type, or the
-            // catalog says what those that do convert, and it is not the type written.
+            // No user's or extension's cast turns a value of the type into the column's, a domain's by
+            // its base type.
             let uncast = |column: &str, from: Option<u32>| {
-                columns.type_of(&found.target, column).and_then(|t| registry.get(registry.resolve_domain(t))).is_some_and(|t| {
-                    trust.cast_targets.as_ref().is_none_or(|targets| targets.contains(&t.name)) || from.zip(trust.overloads.as_ref()).is_some_and(|(from, o)| o.0.converted_to(&t.name) && !o.0.converts_to(&t.name, from))
-                })
+                let to = columns.type_of(&found.target, column).and_then(|t| registry.get(registry.resolve_domain(t)));
+                to.is_some_and(|to| trust.resolves(Kind::Cast, &to.name, &[from.map_or(Operand::Opaque, Operand::Is)]).is_some())
             };
             let written = found.non_null(&not_null, &selected, &ty, &uncast);
             for ((column, raw), col) in found.columns.iter().zip(&raw.columns).zip(described.columns.iter_mut()) {

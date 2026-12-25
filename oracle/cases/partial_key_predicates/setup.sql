@@ -22,6 +22,6 @@ create collation loose (provider = icu, locale = 'und-u-ka-shifted-ks-level1', d
 create table marks (id int primary key, owner int not null, mark text collate loose not null);
 create unique index marks_other on marks (owner) where mark <> 'a-b';
 create table handles (id int primary key, owner int not null, handle text);
-create unique index handles_owner on handles (owner, handle) where handle is not null;
+create unique index handles_owner on handles (owner) where handle is not null;
 create table posts (id int primary key, slug text not null, state text not null);
 create unique index posts_slug on posts (slug) where state <> 'gone';

@@ -32,4 +32,5 @@ star_keys.sql: at_most_one (org: int4, id: int4) -> { org_id: int4, id: int4, na
 star_keys_left.sql: many (org: int4, id: int4) -> { org_id: int4, id: int4, name: text(¬NUL), email: text(¬NUL)? }
 subquery.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL), n: int8 }
 update_from.sql: at_most_one (org: int4, id: int4) -> { plan: text(¬NUL) }
+view_that_merges.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL), seats: int4 }
 with_query.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL) }

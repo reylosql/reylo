@@ -11,11 +11,8 @@
 use syntax::postgres::generated_names::{f, t};
 use syntax::postgres::nodes::V;
 
-/// Shorten each such name under `list`, the grammar's list of statements of `sql`, in place.
-pub fn shorten(sql: &str, list: &V) {
-    if !may_name_a_schema(sql) {
-        return;
-    }
+/// Shorten each such name under `list`, the grammar's list of statements, in place.
+pub fn shorten(list: &V) {
     // What each item goes by, with its schema where it is a table under no alias. A call goes by its
     // function's name in a FROM.
     let mut items: Vec<(String, Option<String>)> = Vec::new();
@@ -59,19 +56,6 @@ fn name(part: &V) -> Option<String> {
     }
 }
 
-/// Whether the text may hold a name of three parts: a word or a quoted name between two dots.
-/// Few statements do, and the walk is for those alone.
-fn may_name_a_schema(sql: &str) -> bool {
-    sql.match_indices('.').any(|(at, _)| {
-        let rest = sql[at + 1..].trim_start();
-        let after = match rest.strip_prefix('"') {
-            Some(quoted) => quoted.split_once('"').map_or("", |(_, after)| after),
-            None => rest.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$'),
-        };
-        after.len() < rest.len() && after.trim_start().starts_with('.')
-    })
-}
-
 #[cfg(test)]
 mod tests {
     /// `sql` as the engine reads it.
@@ -83,7 +67,7 @@ mod tests {
     fn a_name_with_its_tables_schema_is_the_shorter_one() {
         for (sql, short) in [
             ("select app.orgs.id from app.orgs where app.orgs.id = 1", "SELECT orgs.id FROM app.orgs WHERE orgs.id = 1"),
-            ("select \"App\" . \"Orgs\" . id from \"App\".\"Orgs\"", "SELECT \"Orgs\".id FROM \"App\".\"Orgs\""),
+            ("select \"App\" . \"Or\"\"gs\" /* its key */ . id from \"App\".\"Or\"\"gs\"", "SELECT \"Or\"\"gs\".id FROM \"App\".\"Or\"\"gs\""),
             ("select app.orgs.* from app.orgs", "SELECT orgs.* FROM app.orgs"),
             ("select db.app.orgs.id from app.orgs", "SELECT orgs.id FROM app.orgs"),
             // From the same table in another query, each under no alias, and beside another table.

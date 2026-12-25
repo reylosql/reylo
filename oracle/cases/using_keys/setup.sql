@@ -15,3 +15,4 @@ create unique index people_email on people (lower(email));
 create table logins (person int primary key, email text not null);
 create table seats (org_id int not null, id int not null, state text not null);
 create unique index seats_held on seats (org_id, id) where state = 'held';
+create view seated as select t.org_id, t.id, t.name, s.seats from teams t join stats s using (org_id, id);

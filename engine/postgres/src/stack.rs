@@ -40,10 +40,11 @@ pub(crate) fn view(sql: &str) -> syntax::postgres::Result<Rc<Tree>> {
     if let Some(tree) = kept {
         return Ok(tree);
     }
-    let parsed = run(|| syntax::postgres::parse_at_most_with(sql, MAX_DEPTH as u32, |list| {
-            crate::row_comparisons::expand(list);
-            crate::qualified_names::shorten(sql, list);
-        }).map(|protobuf| Parsed { protobuf }))?;
+    let rewrite = |list: &syntax::postgres::nodes::V| {
+        crate::row_comparisons::expand(list);
+        crate::qualified_names::shorten(list);
+    };
+    let parsed = run(|| syntax::postgres::parse_at_most_with(sql, MAX_DEPTH as u32, rewrite).map(|protobuf| Parsed { protobuf }))?;
     let tree = Rc::new(Tree { parsed, json: OnceCell::new(), edits: OnceCell::new() });
     TREES.with(|kept| {
         let mut kept = kept.borrow_mut();

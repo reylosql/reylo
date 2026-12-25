@@ -1760,15 +1760,23 @@ fn level_of(sel: &Sel, tables: &HashMap<String, Arc<TableInfo>>, extras: &Extras
         }
     }
     for item in &sel.from {
-        let Some(info) = item.table.as_ref().filter(|_| item.subquery.is_none() && !item.cte && !item.virtual_ && !item.tab_func).and_then(|t| tables.get(t)).filter(|info| !info.checks.is_empty()) else { continue };
+        let Some(info) = item.table.as_ref().filter(|_| item.subquery.is_none() && !item.cte && !item.virtual_ && !item.tab_func).and_then(|t| tables.get(t)) else { continue };
         let tests: Vec<&Node> = terms.iter().copied().filter(|t| !(t.inner_on && item.left_of_right)).collect();
-        let facts = facts(&tests, info, extras, &|n| n.cursor == item.cursor);
-        let checks: Vec<Condition> = info.checks.iter().map(|c| condition(c, &|n| stored_column(info, n))).collect();
-        narrowed.extend(held(&checks, &facts, item.outer || item.left_of_right).into_iter().map(|column| (item.cursor, column)));
+        narrowed.extend(checked(&tests, info, extras, &|n| n.cursor == item.cursor, item.outer || item.left_of_right).into_iter().map(|column| (item.cursor, column)));
     }
     let reduced = strict.into_iter().filter(|c| outer.contains(c)).collect();
     let lone = if sel.aggregate && !filled(sel) { own } else { HashSet::new() };
     Level { narrowed, reduced, lone, aggregating: 0, around: HashSet::new(), owned: HashSet::new(), tested: HashSet::new(), windowed: sel.window }
+}
+
+/// The columns of a table its CHECKs hold to a value in the rows `terms` keep ([`facts`]), where the row
+/// may be one of NULLs an outer join adds (`outer`).
+fn checked(terms: &[&Node], info: &TableInfo, extras: &Extras, own: &dyn Fn(&Node) -> bool, outer: bool) -> Vec<String> {
+    if info.checks.is_empty() {
+        return Vec::new();
+    }
+    let checks: Vec<Condition> = info.checks.iter().map(|c| condition(c, &|n| stored_column(info, n))).collect();
+    held(&checks, &facts(terms, info, extras, own), outer)
 }
 
 /// The column of the table an expression is, but a generated one, which may be computed again where it
@@ -2906,8 +2914,8 @@ impl Analyzer<'_> {
             // The full-text functions, which an FTS table answers for the rows of its own MATCH.
             // FTS5's `bm25` is a real on every row, 0 where no MATCH ranks it; with weights it is
             // NULL where an infinite, an overflowing or a negative one makes the score NaN
-            // (`bm25(t, 1e308, 1.0)` on a row that matches twice), which a number written out and
-            // not near a double's bound is not. `highlight` is NULL
+            // (`bm25(t, 1e308, 1.0)` on a row that matches twice), which a plain literal below 1e100
+            // can't. `highlight` is NULL
             // where its column is, and so is FTS5's `snippet` where its column is (every column,
             // for -1); FTS4's `snippet` has the same name. FTS3's and FTS4's `offsets` and
             // `matchinfo` answer every row.
@@ -3470,10 +3478,9 @@ impl Analyzer<'_> {
     }
 
     /// The target's columns (lowercase) that hold a non-null value in every row a write with a
-    /// RETURNING returns: each value of every row an INSERT writes to
-    /// the column, its VALUES or its SELECT's column, and each value every DO UPDATE of an upsert
-    /// assigns it (a DO NOTHING returns no row), or each value an UPDATE's SET assigns it, all of
-    /// them non-null. A column an UPDATE leaves out keeps what the row held, which its WHERE read, as
+    /// RETURNING returns: each value of every row an INSERT writes to the column, its VALUES or its
+    /// SELECT's column, and each value every DO UPDATE of an upsert assigns it (a DO NOTHING returns no
+    /// row), or each value an UPDATE's SET assigns it, all of them non-null. A column an UPDATE leaves out keeps what the row held, which its WHERE read, as
     /// a DELETE's did ([`Analyzer::kept_non_null`]). One an INSERT leaves out takes its default,
     /// and `excluded.<column>` proves nothing here. Nothing at all where a BEFORE or INSTEAD OF
     /// trigger on the table fires on the write: SQLite leaves undefined what a BEFORE UPDATE
@@ -3497,8 +3504,10 @@ impl Analyzer<'_> {
         match dml.kind.as_str() {
             "update" => {
                 let mut written = assigned(&dml.set);
-                let set: Option<Vec<String>> = dml.set.iter().map(|item| item.column.as_ref().map(|c| c.to_ascii_lowercase())).collect();
-                written.extend(set.into_iter().flat_map(|set| self.kept_non_null(dml).into_iter().filter(move |c| !set.contains(c))));
+                let set: Option<HashSet<String>> = dml.set.iter().map(|item| item.column.as_ref().map(|c| c.to_ascii_lowercase())).collect();
+                if let Some(set) = set {
+                    written.extend(self.kept_non_null(dml).difference(&set).cloned());
+                }
                 written
             }
             "delete" => self.kept_non_null(dml),
@@ -3543,11 +3552,8 @@ impl Analyzer<'_> {
             None => {
                 let terms = conjuncts(dml.where_.as_ref());
                 let tested = terms.iter().flat_map(|t| strict_all(t, self.extras)).filter(|x| x.op == "column").filter_map(|x| x.column.clone());
-                let checked = self.tree.tables.get(&dml.table).filter(|info| !info.checks.is_empty()).map(|info| {
-                    let checks: Vec<Condition> = info.checks.iter().map(|c| condition(c, &|n| stored_column(info, n))).collect();
-                    held(&checks, &facts(&terms, info, self.extras, &|_| true), false)
-                });
-                tested.chain(checked.into_iter().flatten()).collect()
+                let held = self.tree.tables.get(&dml.table).map(|info| checked(&terms, info, self.extras, &|_| true, false));
+                tested.chain(held.into_iter().flatten()).collect()
             }
         };
         columns.into_iter().map(|c| c.to_ascii_lowercase()).collect()

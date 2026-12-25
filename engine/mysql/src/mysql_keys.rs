@@ -160,7 +160,7 @@ struct Item<'a> {
 struct Conjunct<'a> {
     /// A condition the statement writes, or an equality a USING or a NATURAL join stands for.
     expr: Cow<'a, Expr>,
-    /// For a join's, the items its names may be of, which are those the join joins.
+    /// For an ON clause, the items its names may be of, which are those its join joins.
     sees: Option<Range<usize>>,
     /// For a join's, the items it may pin; `None` for the WHERE, which may pin any.
     may_pin: Option<Vec<usize>>,
@@ -228,12 +228,13 @@ impl<'a> From<'a> {
         }
         // An ON whose bare name is read as a column a join around it merges, which it does not see.
         if from.merges_any() {
-            let all = 0..from.items.len();
-            let merges = &from.merges;
-            let beyond = |name: &[String], sees: &Range<usize>| matches!(name, [column] if merges.iter().rev().find(|m| m.column == *column).and_then(|m| m.of).is_some_and(|i| !sees.contains(&i)));
-            from.conjuncts.retain(|c| {
-                c.sees.as_ref().is_none_or(|sees| *sees == all || crate::mysql_nulls::read(&c.expr).is_some_and(|names| !names.own.iter().chain(&names.nested).any(|name| beyond(name, sees))))
+            let mut tests = std::mem::take(&mut from.conjuncts);
+            let beyond = |name: &Vec<String>, sees: &Range<usize>| matches!(name.as_slice(), [column] if from.merged(column).flatten().is_some_and(|i| !sees.contains(&i)));
+            tests.retain(|c| {
+                let Some(sees) = c.sees.as_ref().filter(|sees| sees.len() < from.items.len()) else { return true };
+                crate::mysql_nulls::read(&c.expr).is_some_and(|names| !names.own.iter().chain(&names.nested).any(|name| beyond(name, sees)))
             });
+            from.conjuncts = tests;
         }
         if let Some(w) = &s.selection {
             for expr in conjuncts(w) {
@@ -308,7 +309,7 @@ impl<'a> From<'a> {
             });
             if let Some((l, r)) = sides {
                 let [left, right] = [l, r].map(|i| Box::new(Expr::CompoundIdentifier(vec![ast::Ident::new(self.items[i].alias.clone()), ast::Ident::new(column.clone())])));
-                self.conjuncts.push(Conjunct { expr: Cow::Owned(Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right }), sees: Some(join.left.start..join.right.end), may_pin: Some(join.may_pin.clone()), inner: join.inner });
+                self.conjuncts.push(Conjunct { expr: Cow::Owned(Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right }), sees: None, may_pin: Some(join.may_pin.clone()), inner: join.inner });
             }
             self.merges.push(Merged { column, items: join.left.start..join.right.end, of: of.map(|(l, r)| if join.mirrored { r } else { l }) });
         }

@@ -2,12 +2,13 @@ bool_conjunct.sql: at_most_one () -> { id: int4 }
 bool_is_not_false.sql: many () -> { id: int4 } key (id)
 bool_is_true.sql: at_most_one () -> { id: int4 }
 bool_not.sql: at_most_one () -> { id: int4 }
+equal_holds_a_value.sql: at_most_one (handle: text(¬NUL), owner: int4) -> { id: int4 }
 inner_join_on.sql: at_most_one (n: text(¬NUL)) -> { id: int4 }
 list.sql: at_most_one (room: int4, guest: int4) -> { id: int4 }
 list_any.sql: at_most_one (room: int4, guest: int4) -> { id: int4 }
 list_collated.sql: many (owner: int4) -> { id: int4 } key (id)
 list_enum.sql: at_most_one (owner: int4) -> { id: int4 }
-list_holds_a_value.sql: many (owner: int4) -> { id: int4 } key (id)
+list_holds_a_value.sql: at_most_one (owner: int4) -> { id: int4 }
 list_left_join.sql: at_most_one (guest: int4, id: int4) -> { id: int4, booking: int4? }
 list_left_join_where.sql: many (guest: int4, id: int4) -> { id: int4, booking: int4? }
 list_none.sql: many (room: int4, guest: int4) -> { id: int4 } key (id)
