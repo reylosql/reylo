@@ -13,8 +13,8 @@ import { sqlModule } from "../src/loader.ts";
 import { DRIVERS, MODULE, ROOT, clickhouseDatabase, clickhouseLive, closeSessions, declarations, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
 import { imported, on } from "./run.ts";
 
-/** What a query gives: how many rows its module says, the type of one, and what `.run()` returns. */
-type Answer = { returns: "one" | "maybeOne" | "many"; row: string; value: unknown };
+/** What a query gives: how many rows its module says, the type of one, and what `.run()` returns; and, where the query is there to show it, the type its parameters take. */
+type Answer = { returns: "one" | "maybeOne" | "many"; row: string; value: unknown; takes?: string };
 
 /** A query as a database writes it, or its own answer to it: what differs from the others', and why. One with no `sql` can't be written there, and one with `unordered` gives that column's list in any order. */
 type Written = string | ({ because: string; sql?: string; unordered?: "orders" } & Partial<Answer>);
@@ -247,6 +247,34 @@ const BASICS: Basic[] = [
       clickhouse: { sql: "select status from orders where id = {id: Int32}", returns: "many", value: [{ status: "paid" }], because: NO_KEY },
     },
   },
+  {
+    name: "a filter by a column a check limits to a list",
+    params: { status: "paid" },
+    takes: `{ status: "open" | "paid" }`,
+    returns: "many",
+    row: "{ id: number }",
+    value: [{ id: 10 }],
+    on: {
+      postgres: "select id from orders where status = :status",
+      mysql: { sql: "select id from orders where status = :status", takes: "{ status: string }", because: "MySQL types a parameter beside an enum as a string" },
+      sqlite: "select id from orders where status = :status",
+      sqlserver: { sql: "select id from orders where status = :status", takes: "{ status: string }", because: "SQL Server's check lets 'open ' in" },
+      clickhouse: { sql: "select id from orders where status = {status: String}", takes: "{ status: string }", because: "ClickHouse's parameters declare their type" },
+    },
+  },
+  {
+    name: "a filter that leaves one value of a list",
+    returns: "many",
+    row: `{ id: number; status: "paid" }`,
+    value: [{ id: 10, status: "paid" }],
+    on: {
+      postgres: "select id, status from orders where status = 'paid'",
+      mysql: { sql: "select id, status from orders where status = 'paid'", row: `{ id: number; status: "open" | "paid" }`, because: "an enum column keeps each of its labels" },
+      sqlite: "select id, status from orders where status = 'paid'",
+      sqlserver: { sql: "select id, status from orders where status = 'paid'", row: "{ id: number; status: string }", because: "SQL Server's check lets 'open ' in" },
+      clickhouse: { sql: "select id, status from orders where status = 'paid'", row: `{ id: number; status: "open" | "paid" }`, because: "an enum column keeps each of its labels" },
+    },
+  },
 ];
 
 const ROWS = `
@@ -331,21 +359,22 @@ for (const [dialect, { skip, open }] of Object.entries(DATABASES) as [Dialect, (
       const declared = await declarations(root, Object.fromEntries(queries.map((q) => [q.file, q.sql])));
       const found: Record<string, Answer> = {};
       const checks: string[] = [];
-      for (const { name, file, sql, params, unordered } of queries) {
+      for (const { name, file, sql, params, unordered, takes } of queries) {
         const text = declared[file]!;
         // An ID column's brand names its key, which each database spells its own way, and only some have one: the type under it is what they share.
-        const row = /^export type Row = ([\s\S]*?);\n(?=\/\*\*|export )/m.exec(text)![1]!.replace(/\bId<([^,<>]+), "[^"]*">/g, "$1");
+        const type = (name: "Row" | "Params") => new RegExp(`^export type ${name} = ([\\s\\S]*?);\n(?=/\\*\\*|export |declare )`, "m").exec(text)![1]!.replace(/\bId<([^,<>]+), "[^"]*">/g, "$1");
+        const row = type("Row");
         const returns = /^declare const [\w$]+: Query<[\s\S]*?, "(one|maybeOne|many)", /m.exec(text)![1] as Answer["returns"];
         const { code } = await sqlModule(join(root, file), sql);
         const module = join(root, `${file}.mjs`);
         writeFileSync(module, code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
         const value = plain(await on(client).run(await imported(module), params ?? {}));
         if (unordered) for (const row of value as { orders: { id: number }[] }[]) row[unordered].sort((a, b) => a.id - b.id);
-        found[name] = { returns, row, value };
+        found[name] = { returns, row, value, ...(takes === undefined ? {} : { takes: type("Params") }) };
         // The value `.run()` returned, as a literal of the type its declaration promises.
         checks.push(`export const ${file.slice(0, -4)}: ${returns === "many" ? `(${row})[]` : returns === "maybeOne" ? `${row} | null` : row} = ${literal(value)};`);
       }
-      assert.deepEqual(found, Object.fromEntries(queries.map(({ name, returns, row, value }) => [name, { returns, row, value }])));
+      assert.deepEqual(found, Object.fromEntries(queries.map(({ name, returns, row, value, takes }) => [name, { returns, row, value, ...(takes === undefined ? {} : { takes }) }])));
 
       writeFileSync(join(root, "values.ts"), checks.join("\n"));
       const tsc = spawnSync(process.execPath, [join(ROOT, "node_modules", "typescript", "bin", "tsc"), "--strict", "--noEmit", "--target", "esnext", "--types", "", "values.ts"], { cwd: root, encoding: "utf8" });

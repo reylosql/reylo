@@ -1130,6 +1130,30 @@ where kind = 'click'
 
 </InferenceCard>
 
+A parameter you compare with the column takes one of its values:
+
+<InferenceCard>
+
+```sql file="inferred_events_of_kind.sql" dialect="postgres"
+select id, kind
+from events
+where kind = :kind
+```
+
+</InferenceCard>
+
+If the value comes from a URL, cast the parameter to `text` and it takes any string:
+
+<InferenceCard>
+
+```sql file="inferred_events_by_text.sql" dialect="postgres"
+select id, kind
+from events
+where kind = :kind::text
+```
+
+</InferenceCard>
+
 The list carries through subqueries, unions, and expressions that pick one of its values:
 
 <InferenceCard>
