@@ -535,14 +535,9 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         None => Default::default(),
     };
     // The table column a result column reads itself, where the prepare's origin is it, with its table.
-    let traced = parsed.as_ref().and_then(crate::mysql_params::traced_from);
-    let reads = parsed.as_ref().map(|statement| crate::mysql_ids::column_reads(statement, raw.columns.len())).unwrap_or_default();
-    let origin_of = |position: usize, c: &crate::api::MysqlColumn| {
-        let (table, column) = (c.org_table.as_deref()?, c.org_name.as_deref()?);
-        let from = traced.as_ref()?;
-        let wildcard = reads.get(position).copied().flatten().is_some_and(|read| read.wildcard);
-        (from.iter().any(|t| t.eq_ignore_ascii_case(table)) && !(wildcard && typed.beside_a_view(from, table))).then(|| typed.column(table, column)).flatten()
-    };
+    let traced = parsed.as_ref().and_then(crate::mysql_params::traced);
+    let items = traced.as_ref().map(|traced| crate::mysql_names::items_at(traced.select, raw.columns.len())).unwrap_or_default();
+    let origin_of = |position: usize, c: &crate::api::MysqlColumn| typed.origin(traced.as_ref()?, &items[position], c);
     // One that reads a key's column bare holds that key's values ([`crate::mysql_ids`]), where its
     // type holds them too.
     let bare = parsed.as_ref().map(|statement| crate::mysql_ids::bare_columns(statement, &raw.columns.iter().map(|c| c.org_name.as_deref().unwrap_or_default()).collect::<Vec<_>>())).unwrap_or_default();
@@ -591,8 +586,6 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         }
         _ => Vec::new(),
     };
-    // A JSON column a CHECK holds to a JSON Schema: the values the schema lets in.
-    let documents = documents(parsed.as_ref(), &raw, host)?;
     // The truth values: what the statement computes as 1 or 0, by the engine's reading of it, and
     // a table's TINYINT(1) or BIT(1) column, by the prepare's.
     let truths = match &parsed {
@@ -602,7 +595,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     // The labels of the ENUM and SET columns a column reads through derived tables, WITH queries
     // and UNIONs, which the prepare does not give (`mysql_labels`).
     let traced_labels = match &parsed {
-        Some(Statement::Query(q)) => crate::mysql_labels::columns(q, &raw, views.as_ref(), host)?,
+        // A set operation's own columns have no origin, but a side of it may still read a view.
+        Some(Statement::Query(q)) => crate::mysql_labels::columns(q, &raw, Views::asked(host, read.as_ref())?.as_ref(), host)?,
         _ => Vec::new(),
     };
     // The constants each column holds, where the query writes nothing else into it.
@@ -628,12 +622,16 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             } else {
                 ty
             };
+            // A JSON column a CHECK holds to a JSON Schema, read bare: the values the schema lets in,
+            // whatever the select list holds beside it.
+            let bare = |item: &&syntax::mysql::ast::SelectItem| crate::mysql_names::read(item).is_some();
+            let document = origin.filter(|_| c.r#type == 245 && items[position].iter().all(bare)).and_then(|(table, column)| document(table, column));
             let (not_null, shape) = never_null[position];
             let ty = match shape.and_then(|i| proven.shaped[i].as_ref()) {
                 // A JSON column takes the shape's type; any other keeps the server's.
                 Some((shaped_ty, _)) if c.r#type == 245 => Type { label: Some("json".into()), ..crate::mysql_types::document(shaped_ty.clone()) },
                 Some(_) => ty,
-                None => match (documents.get(position).cloned().flatten(), proven.members.get(position).and_then(Option::as_ref)) {
+                None => match (document, proven.members.get(position).and_then(Option::as_ref)) {
                     (Some(schema), _) if ty.is_json() && ty.schema().is_none() => Type { kind: Type::json_schema_of(schema).kind, ..ty },
                     // A member of such a column: what the schema holds there.
                     (_, Some(found)) => member_type(ty, found),
@@ -3692,48 +3690,14 @@ fn other_columns(database: &str, table: &str, host: &Host) -> Lazy<Option<Vec<St
     Some((!rows.is_empty()).then(|| rows.iter().filter_map(|row| row.first().and_then(as_str)).map(str::to_string).collect()))
 }
 
-/// Per result column, the canonical schema of the values a CHECK's `json_schema_valid` lets into
-/// the JSON column it reads ([`crate::schema_type`]), where it reads a table's column bare
-/// ([`crate::mysql_ids::column_reads`]), whose values the prepare's origin of it then names, whatever
-/// the select list holds beside it.
-fn documents(statement: Option<&Statement>, raw: &MysqlDescribe, host: &Host) -> Lazy<Vec<Option<Value>>> {
-    let none = || Some(vec![None; raw.columns.len()]);
-    let Some(statement) = statement else { return none() };
-    let Some(from) = crate::mysql_params::traced_from(statement) else { return none() };
-    let reads = crate::mysql_ids::column_reads(statement, raw.columns.len());
-    let mut wanted: Vec<(usize, String, String)> = raw
-        .columns
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| {
-            let (table, column) = (c.org_table.as_deref()?, c.org_name.as_deref()?);
-            let read = c.r#type == 245 && reads[i].is_some() && from.iter().any(|t| t.eq_ignore_ascii_case(table));
-            read.then(|| (i, table.to_string(), column.to_ascii_lowercase()))
-        })
-        .collect();
-    if wanted.is_empty() {
-        return none();
-    }
-    let tables = crate::mysql_tables::of(host, &from)?;
-    wanted.retain(|(i, table, _)| !(reads[*i].is_some_and(|read| read.wildcard) && tables.beside_a_view(&from, table)));
-    let mut schemas: HashMap<(String, String), Vec<(String, &[&crate::schema_type::Validator])>> = HashMap::new();
-    for table in tables.iter() {
-        for (column, schema) in table.checks.iter().flat_map(|clause| check_documents(clause)) {
-            // A schema that names a key twice in one object narrows nothing: MySQL's validator
-            // reads the first, and the engine's reading the last.
-            if repeats_key(&schema) {
-                continue;
-            }
-            schemas.entry((table.origin.clone(), column.to_ascii_lowercase())).or_default().push((schema, &[&crate::schema_type::MYSQL]));
-        }
-    }
-    let mut out = vec![None; raw.columns.len()];
-    for (i, table, column) in wanted {
-        if let Some(texts) = schemas.get(&(table, column)) {
-            out[i] = crate::schema_type::checked_type(texts);
-        }
-    }
-    Some(out)
+/// The canonical schema of the values the CHECKs of `table` that call `json_schema_valid` on `column`,
+/// a JSON column, let into it ([`crate::schema_type`]).
+fn document(table: &crate::mysql_tables::Table, column: &crate::mysql_tables::Column) -> Option<Value> {
+    let checked = table.checks.iter().flat_map(|clause| check_documents(clause)).filter(|(name, _)| name.eq_ignore_ascii_case(&column.name));
+    // A schema that names a key twice in one object narrows nothing: MySQL's validator reads the
+    // first, and the engine's reading the last.
+    let schemas: Vec<(String, &[&crate::schema_type::Validator])> = checked.filter(|(_, schema)| !repeats_key(schema)).map(|(_, schema)| (schema, &[&crate::schema_type::MYSQL][..])).collect();
+    crate::schema_type::checked_type(&schemas)
 }
 
 /// The tables of a FROM that names nothing but tables, each without a schema; `None` for any other

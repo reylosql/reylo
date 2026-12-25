@@ -15,7 +15,7 @@
 //! shows; and a key's column whose type the catalog does not give is no key's.
 
 use crate::mysql_tables::{data_type, Column, Table};
-use syntax::mysql::ast::{Expr, SelectItem, SetExpr, Statement};
+use syntax::mysql::ast::{SelectItem, SetExpr, Statement};
 
 /// Which values a key column holds, which a parameter's or a result column's type must hold too
 /// for it to take the key's ID type.
@@ -69,61 +69,23 @@ fn named(table: &str, column: &str) -> String {
     format!("{}.{}", quoted(table), quoted(column))
 }
 
-/// How a select list reads a column of a FROM item bare ([`column_reads`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct ColumnRead {
-    /// Whether it names its table (`p.id`, `p.*`).
-    pub named: bool,
-    /// Whether a wildcard reads it.
-    pub wildcard: bool,
-}
-
-/// How each of a statement's `count` result columns reads a column of a FROM item bare, where it
-/// does, so that the prepare names the column it reads as its origin: a select list's column
-/// reference, renamed or in parentheses or not, and a wildcard's columns, of a SELECT with no WITH
-/// and no set operation ([`crate::mysql_params::traced_from`]). Not a cast of one, which the prepare
-/// names the same origin for. Of a column a USING or a NATURAL join merges, the prepare names the
-/// side its values are read from, the right one's under a RIGHT join. A wildcard's may be a view's
-/// ([`crate::mysql_tables::Tables::beside_a_view`]).
-pub(crate) fn column_reads(statement: &Statement, count: usize) -> Vec<Option<ColumnRead>> {
-    let mut out = vec![None; count];
-    let Statement::Query(q) = statement else { return out };
-    let SetExpr::Select(select) = q.body.as_ref() else { return out };
-    if q.with.is_some() {
-        return out;
-    }
-    fn written(e: &Expr) -> &Expr {
-        if let Expr::Nested(inner) = e { written(inner) } else { e }
-    }
-    let widths: Vec<Option<usize>> = select.projection.iter().map(|item| (!matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))).then_some(1)).collect();
-    for (item, place) in select.projection.iter().zip(reylo_engine_core::analysis::places(&widths, count)) {
-        let read = match item {
-            SelectItem::Wildcard(_) => Some(ColumnRead { named: false, wildcard: true }),
-            SelectItem::QualifiedWildcard(..) => Some(ColumnRead { named: true, wildcard: true }),
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => match written(e) {
-                e @ Expr::Identifier(_) => (!crate::mysql::is_variable(e)).then_some(ColumnRead { named: false, wildcard: false }),
-                Expr::CompoundIdentifier(parts) => (parts.len() > 1).then_some(ColumnRead { named: true, wildcard: false }),
-                _ => None,
-            },
-            _ => None,
-        };
-        place.into_iter().flatten().for_each(|i| out[i] = read);
-    }
-    out
-}
-
 /// Which of a statement's result columns, by the names of the columns they read, hold the values of
-/// the one table's column they read ([`column_reads`]). Not a column a USING join merges, or any under
-/// a NATURAL one, which stands for both sides', but where the statement names its table.
+/// the one table's column they read: a select list's column reference ([`crate::mysql_names::read`])
+/// and a wildcard's columns, of a SELECT with no WITH and no set operation. Not a cast of one, which
+/// the prepare names the same origin for, nor a column a USING join merges, or any under a NATURAL
+/// one, which stands for both sides', but where the statement names its table.
 pub(crate) fn bare_columns(statement: &Statement, columns: &[&str]) -> Vec<bool> {
-    let (mut using, mut natural) = (Vec::new(), false);
-    if let Statement::Query(q) = statement {
-        if let SetExpr::Select(select) = q.body.as_ref() {
-            select.from.iter().for_each(|item| crate::mysql_nulls::merged(item, &mut using, &mut natural));
-        }
+    let none = || vec![false; columns.len()];
+    let Statement::Query(q) = statement else { return none() };
+    let SetExpr::Select(select) = q.body.as_ref() else { return none() };
+    if q.with.is_some() {
+        return none();
     }
+    let (mut using, mut natural) = (Vec::new(), false);
+    select.from.iter().for_each(|item| crate::mysql_nulls::merged(item, &mut using, &mut natural));
     let own = |name: &str| !natural && !using.iter().any(|merged| merged.eq_ignore_ascii_case(name));
-    column_reads(statement, columns.len()).into_iter().zip(columns).map(|(read, name)| read.is_some_and(|read| read.named || own(name))).collect()
+    let bare = |item: &&SelectItem, name: &str| crate::mysql_names::read(item).is_some_and(|read| read.of.is_some() || own(name));
+    crate::mysql_names::items_at(select, columns.len()).iter().zip(columns).map(|(items, name)| items.iter().all(|item| bare(item, name))).collect()
 }
 
 /// A name as a key's name writes it: as it is where it is a plain identifier, else in backquotes,
@@ -213,23 +175,13 @@ mod tests {
         assert_eq!(named("select * from posts p join authors a using (id)", &["id", "writer", "name"]), [false, true, true]);
         assert_eq!(named("select p.* from posts p join authors a using (id)", &["id", "writer"]), [true, true]);
         assert_eq!(named("select writer, p.* from posts p natural join authors a", &["writer", "id"]), [false, true]);
-        // Two wildcards' places are unknown, and so is a set operation's or a WITH's origin.
-        assert_eq!(bare("select *, * from posts", 4), [false; 4]);
+        // Between two wildcards a column may be any item there, an expression too.
+        assert_eq!(bare("select id + 0, p.*, id, a.* from posts p join authors a on a.id = p.writer", 6), [false, true, true, true, true, true]);
+        assert_eq!(bare("select id, p.*, id + 0, a.*, id from posts p join authors a on a.id = p.writer", 6), [true, false, false, false, false, true]);
+        // A set operation's or a WITH's origin is not known.
         assert_eq!(bare("select id from posts union select id from authors", 1), [false]);
         assert_eq!(bare("with t as (select id from posts) select id from t", 1), [false]);
         assert_eq!(bare("insert into posts (id) values (1)", 0), Vec::<bool>::new());
-    }
-
-    #[test]
-    fn a_result_column_read_from_a_table_says_whether_it_names_the_table() {
-        let reads = |sql: &str, count: usize| column_reads(&crate::mysql::parse_default(sql).unwrap().remove(0), count);
-        let [named, unnamed, star, table_star] = [(true, false), (false, false), (false, true), (true, true)].map(|(named, wildcard)| Some(ColumnRead { named, wildcard }));
-        assert_eq!(reads("select id, (p.id) as k, id + 1, @v, upper(p.id), p.* from posts p", 7), [unnamed, named, None, None, None, table_star, table_star]);
-        // A merged column too, whose values are those of the side the prepare names.
-        assert_eq!(reads("select id, a.id, * from posts p right join authors a using (id)", 4), [unnamed, named, star, star]);
-        // An expression beside a wildcard leaves the wildcard's columns their own.
-        assert_eq!(reads("select *, count(*) over () from posts", 3), [star, star, None]);
-        assert_eq!(reads("with t as (select id from posts) select id from t", 1), [None]);
     }
 
     #[test]
