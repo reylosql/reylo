@@ -54,6 +54,9 @@ pub struct Plan {
     /// group holds a row ([`crate::mysql_nulls::grouped_aggregate`]), each with the aggregate: the
     /// server flags it nullable all the same ([`Plan::asking`]).
     pub aggregates: Vec<((usize, usize), Expr)>,
+    /// The probes whose values stand in a branch of a CASE or an IF, by place, whose WHERE is what holds of a
+    /// row that takes it ([`crate::mysql_branches`]).
+    pub given: Vec<usize>,
     /// The leaves found never NULL, whatever the server flags them.
     pub never_null: HashSet<(usize, usize)>,
     /// The leaves that are a call as NULL as its argument ([`crate::mysql_nulls::followed`]), each
@@ -131,7 +134,7 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     // A probe of a statement read materialized is read so too ([`crate::mysql_derived`]).
     let hint = if crate::mysql_derived::is_materialized(q) { crate::mysql_derived::hint() } else { String::new() };
     let has_rows = crate::mysql_nulls::input(select).rows;
-    let top = Level { ctx: 0, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone() };
+    let top = Level { ctx: 0, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone(), given: Vec::new() };
     // A statement that groups or aggregates keeps every expression of its select list outside an
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
@@ -169,7 +172,8 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     let sources = b.sources_kept(&columns);
     let after = |d: &Draft| {
         let group = b.groups.get(&d.ctx).filter(|_| d.grouped).map_or(&[][..], Vec::as_slice);
-        format!("{}{}", group_text(group), window_text(&d.windows, &d.items))
+        let given = crate::mysql_branches::all(d.given.iter().cloned()).filter(|_| !d.from.is_empty());
+        format!("{}{}{}", given.map(|given| format!(" WHERE {given}")).unwrap_or_default(), group_text(group), window_text(&d.windows, &d.items))
     };
     let wider = |d: &Draft, from: &[TableWithJoins]| match &d.wrap {
         Some(w) => wrapped_text(w, &hint, &d.items, from, &after(d)),
@@ -178,10 +182,11 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     let mut probes: Vec<Probe> = b.drafts.iter().map(|d| Probe { sql: text(&d.with, &hint, &d.items, &d.from, &after(d)), wider: d.wider.as_ref().map(|f| wider(d, f)) }).collect();
     probes.extend(sources.iter().map(|(d, _)| Probe { sql: text("", &hint, &d.items, &d.from, ""), wider: d.wider.as_ref().map(|f| text("", &hint, &d.items, f, "")) }));
     let shared = b.drafts.iter().enumerate().filter(|(_, d)| d.shared).map(|(i, _)| i).collect();
+    let given = b.drafts.iter().enumerate().filter(|(_, d)| !d.given.is_empty()).map(|(i, _)| i).collect();
     b.wanted.sort_unstable();
     b.wanted.dedup();
     let sources = sources.into_iter().map(|(_, tables)| tables).collect();
-    Some(Plan { columns, probes, shared, booleans: b.booleans, either: b.either, digits: b.digits, aggregates: b.aggregates, never_null: HashSet::new(), follows: b.follows, wanted: b.wanted, members: b.members, member_items: b.member_items, sources })
+    Some(Plan { columns, probes, shared, booleans: b.booleans, either: b.either, digits: b.digits, aggregates: b.aggregates, given, never_null: HashSet::new(), follows: b.follows, wanted: b.wanted, members: b.members, member_items: b.member_items, sources })
 }
 
 /// The GROUP BY the probe of a query's own expressions outside an aggregate's arguments carries:
@@ -554,6 +559,8 @@ struct Level {
     with: Option<ast::With>,
     /// The query's WINDOW clause, which an OVER clause of its own SELECT names windows of.
     windows: Vec<ast::NamedWindowDefinition>,
+    /// What holds of its row in each branch of a CASE or an IF the walk stands in.
+    given: Vec<Expr>,
 }
 
 struct Builder<'a> {
@@ -689,6 +696,8 @@ struct Draft {
     /// Where the wider form reads this `FROM` in a LATERAL derived table of its own
     /// ([`wrapped_text`]), so that what is around it is a query around it again.
     wrap: Option<Wrap>,
+    /// What holds of the row its values are read from ([`Level::given`]).
+    given: Vec<Expr>,
     /// Whether the probe carries its query's GROUP BY ([`Builder::groups`]).
     grouped: bool,
     /// Whether its values are aggregates a window call reads of the grouped rows ([`Builder::item`]).
@@ -976,6 +985,9 @@ impl Builder<'_> {
                         };
                         // A window's argument reads the grouped rows, super-aggregate rows and all.
                         let window = usize::from(f.over.is_some());
+                        // Nor does an aggregate read the one row a CASE around it tested.
+                        let top = self.stack.len() - 1;
+                        let given = std::mem::take(&mut self.stack[top].given);
                         self.in_aggregate += 1;
                         self.in_window += window;
                         let position = std::mem::replace(&mut self.position, Position::Document);
@@ -983,6 +995,7 @@ impl Builder<'_> {
                         self.position = position;
                         self.in_aggregate -= 1;
                         self.in_window -= window;
+                        self.stack[top].given = given;
                         if keyed {
                             Shape::Record { values: Box::new(items), non_null: has_a_row, skips_nulls: false }
                         } else {
@@ -1087,7 +1100,7 @@ impl Builder<'_> {
                 if reads_no_table(&select.from) && select.having.is_none() && (self.rollups.contains(&around) || self.folded.contains(&around)) && self.reads_grouped_rows() {
                     self.folded.insert(self.next_ctx);
                 }
-                self.stack.push(Level { ctx: self.next_ctx, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone() });
+                self.stack.push(Level { ctx: self.next_ctx, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone(), given: Vec::new() });
                 // The subquery's select list is outside its own aggregates, wherever it stands.
                 let in_aggregate = std::mem::take(&mut self.in_aggregate);
                 let in_window = std::mem::take(&mut self.in_window);
@@ -1302,12 +1315,20 @@ impl Builder<'_> {
     /// as JSON then, which a document holds as it is. NULL where a branch is NULL or no `ELSE` is.
     /// `None` where a branch builds none, with nothing drafted: one of another type makes the whole
     /// that type (a text makes it a string inside a document), and one of JSON the build cannot
-    /// explain may be any. Which branch it takes is never read off its condition.
+    /// explain may be any. Which branch it takes is never read off its condition, but what holds of a row
+    /// that takes one is.
     fn choice(&mut self, e: &Expr) -> Option<Shape> {
         let (branches, or_null) = branches(e)?;
         let reads = self.branches_read(e);
         let around = std::mem::replace(&mut self.in_choice, true);
-        let arms = self.attempt(|b| branches.iter().map(|v| Some(b.walk_as(v, reads)).filter(builds)).collect::<Option<Vec<_>>>());
+        let taken = crate::mysql_branches::branches(e)?;
+        let arms = self.attempt(|b| {
+            let arm = |v: &&Expr| {
+                let given = taken.iter().find(|branch| branch.value.is_some_and(|value| std::ptr::eq(value, *v))).map(|branch| branch.given.clone());
+                Some(b.within(given.unwrap_or_default(), |b| b.walk_as(v, reads))).filter(builds)
+            };
+            branches.iter().map(arm).collect::<Option<Vec<_>>>()
+        });
         self.in_choice = around;
         let mut arms = arms?;
         let shape = if arms.len() == 1 { arms.remove(0) } else { Shape::Choice { arms, first: false } };
@@ -1352,6 +1373,16 @@ impl Builder<'_> {
         });
         self.in_choice = around;
         shape
+    }
+
+    /// `walk` where each of `given` is TRUE of the row the walk reads.
+    fn within<T>(&mut self, given: Vec<Expr>, walk: impl FnOnce(&mut Self) -> T) -> T {
+        let top = self.stack.len() - 1;
+        let around = self.stack[top].given.len();
+        self.stack[top].given.extend(given);
+        let found = walk(self);
+        self.stack[top].given.truncate(around);
+        found
     }
 
     /// Walk a value that the function writing it reads as `reads`.
@@ -1439,11 +1470,13 @@ impl Builder<'_> {
             }
             ctx = self.next_ctx;
         }
-        let probe = match self.drafts.iter().position(|d| d.ctx == ctx && d.grouped == grouped && d.windowed == windowed && d.in_tuple == self.in_tuple && d.in_choice == self.in_choice && (!self.apart || d.place == self.place)) {
+        let given = Some(&self.stack[self.stack.len() - 1].given).filter(|_| crate::mysql_branches::reads_one_row(&e)).cloned().unwrap_or_default();
+        let probe = match self.drafts.iter().position(|d| d.given == given && d.ctx == ctx && d.grouped == grouped && d.windowed == windowed && d.in_tuple == self.in_tuple && d.in_choice == self.in_choice && (!self.apart || d.place == self.place)) {
             Some(i) => i,
             None => {
                 let i = self.draft()?;
                 (self.drafts[i].ctx, self.drafts[i].grouped, self.drafts[i].windowed) = (ctx, grouped, windowed);
+                self.drafts[i].given = given;
                 i
             }
         };
@@ -1574,7 +1607,7 @@ impl Builder<'_> {
         };
         let wider = wider.filter(|w| w.len() != from.len());
         let wrap = wrap.filter(|_| wider.is_some());
-        Some(Draft { ctx, with, from, windows, wider, wrap, grouped: false, windowed: false, in_tuple: self.in_tuple, in_choice: self.in_choice, place: self.place, shared: false, items: Vec::new() })
+        Some(Draft { ctx, with, from, windows, wider, wrap, given: Vec::new(), grouped: false, windowed: false, in_tuple: self.in_tuple, in_choice: self.in_choice, place: self.place, shared: false, items: Vec::new() })
     }
 }
 

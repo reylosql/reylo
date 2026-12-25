@@ -7,7 +7,7 @@
 //!   quoted string, a number, `TRUE` and `FALSE`, which MySQL holds as 1 and 0, and a number's negation.
 //!   A string with an introducer (`_latin1'a'`) or of the national set (`N'a'`) is the set's, and none.
 //! - A table's column of whole numbers is each its CHECKs list ([`crate::implied::listed`]), but those the
-//!   WHERE is FALSE of. A CHECK compares strings under the column's collation, which takes `'LIVE'` for
+//!   WHERE is FALSE of, or what holds in the branch of a `CASE` or an `IF` it is read in. A CHECK compares strings under the column's collation, which takes `'LIVE'` for
 //!   `'live'` or `'live '` for it, so it lists none of a string column's.
 //! - A column of a derived table, a WITH query or a view is what that query gives it.
 //! - A `CASE`, an `IF`, a `COALESCE`, `GREATEST`, `LEAST`, `NULLIF`, `MIN`, `MAX` and a scalar subquery is
@@ -20,7 +20,7 @@
 use crate::mysql::{builtin, Keys};
 use crate::mysql_keys::{ctes_of, finding, found_at, Cte, From, Placed, Source};
 use reylo_engine_core::literal::{any_of, Literal};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use syntax::mysql::ast::{Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, UnaryOperator, Value};
 
 /// The values an expression is one of, NULL aside, or `None` where it may hold another.
@@ -57,7 +57,7 @@ fn body(set: &SetExpr, ctes: &[Cte], enclosed: bool, catalog: &Catalog) -> Optio
     match set {
         SetExpr::Select(s) => {
             let from = From::read(s, ctes, enclosed, true, catalog.keys);
-            let reads = Reads { select: s, from: &from, ctes, catalog };
+            let reads = Reads { select: s, from: &from, ctes, catalog, given: RefCell::default() };
             let mut out = Vec::with_capacity(s.projection.len());
             for item in &s.projection {
                 match item {
@@ -136,20 +136,28 @@ struct Reads<'r, 'a> {
     from: &'r From<'a>,
     ctes: &'r [Cte<'a>],
     catalog: &'r Catalog<'r>,
+    /// What holds in each branch the expression read stands in.
+    given: RefCell<Vec<Expr>>,
 }
 
 impl Reads<'_, '_> {
     fn expr(&self, e: &Expr) -> Values {
         match e {
             Expr::Nested(inner) | Expr::Collate { expr: inner, .. } => self.expr(inner),
-            Expr::Case { conditions, else_result, .. } => any_of(conditions.iter().map(|when| self.expr(&when.result)).chain(else_result.as_deref().map(|e| self.expr(e)))),
+            Expr::Case { .. } => self.branches(e),
+            Expr::Function(f) if builtin(f) == "if" => self.branches(e),
             Expr::Function(f) => {
                 let args = arguments(f)?;
                 let picked: &[&Expr] = match (builtin(f).as_str(), args.as_slice()) {
                     ("coalesce" | "ifnull" | "greatest" | "least", args) => args,
                     ("nullif", [of, _]) => std::slice::from_ref(of),
-                    ("if", [_, args @ ..]) if args.len() == 2 => args,
-                    ("min" | "max", [_]) => &args,
+                    ("min" | "max", [_]) => {
+                        // An aggregate reads other rows than the one a branch around it tested.
+                        let given = self.given.take();
+                        let values = self.expr(args[0]);
+                        self.given.replace(given);
+                        return values;
+                    }
                     _ => return None,
                 };
                 any_of(picked.iter().map(|e| self.expr(e)))
@@ -161,6 +169,18 @@ impl Reads<'_, '_> {
             },
             _ => constant(e),
         }
+    }
+
+    /// Those of a `CASE` or an `IF`: each branch's, by what holds in it.
+    fn branches(&self, e: &Expr) -> Values {
+        any_of(crate::mysql_branches::branches(e)?.into_iter().filter_map(|branch| {
+            let value = branch.value?;
+            let around = self.given.borrow().len();
+            self.given.borrow_mut().extend(branch.given);
+            let values = self.expr(value);
+            self.given.borrow_mut().truncate(around);
+            Some(values)
+        }))
     }
 
     /// The values of a column, in lower case, of item `i` of the FROM.
@@ -176,7 +196,8 @@ impl Reads<'_, '_> {
                     return Some(values);
                 }
                 let count = values.len();
-                let passing = crate::implied::passing(values, self.select.selection.as_ref(), &|e| matches!(self.from.place_expr(e), Some(Placed::Item(j, name)) if j == i && name == column));
+                let given = self.given.borrow();
+                let passing = crate::implied::passing(values, self.select.selection.iter().chain(given.iter()), &|e| matches!(self.from.place_expr(e), Some(Placed::Item(j, name)) if j == i && name == column));
                 self.catalog.narrowed.set(self.catalog.narrowed.get() || passing.len() < count);
                 return Some(passing);
             }

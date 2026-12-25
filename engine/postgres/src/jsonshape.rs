@@ -93,6 +93,8 @@ pub struct Plan {
     /// group of which holds a row ([`crate::infer::nonempty_input`]): the probe's own SELECT reads
     /// it over at least that group's rows, so its groups hold a row too ([`Trust::drafted`]).
     pub held: Vec<bool>,
+    /// Per probe, whether its values stand in a branch of a CASE, whose WHEN its WHERE holds too.
+    pub given: Vec<bool>,
 }
 
 impl Plan {
@@ -402,7 +404,8 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edit
         })
         .collect();
     let held = builder.drafts.iter().map(|d| d.held).collect();
-    Plan { columns, probes, present, held }
+    let given = builder.drafts.iter().map(|d| d.given).collect();
+    Plan { columns, probes, present, held, given }
 }
 
 /// Turn one shape plus its probes' describes into the column's type.
@@ -691,6 +694,8 @@ struct Frame {
     /// For the context of an aggregate's argument, the aggregate's FILTER, which every row the
     /// argument is read in passed, wherever those rows come from.
     aggregate_filter: Option<Node>,
+    /// What holds of its row in each branch of a CASE the walk stands in ([`Builder::branch`]).
+    given: Vec<Node>,
     /// How many of the aggregates it owns the walk stands in the arguments of
     /// ([`crate::levels::owner`]).
     owned: usize,
@@ -708,7 +713,7 @@ struct Frame {
 
 impl Frame {
     fn new(ctx: usize, from: Vec<Node>, filter: Option<Node>) -> Frame {
-        Frame { ctx, from, filter, aggregate_filter: None, owned: 0, from_item: false, nonempty: false, windows: Vec::new(), lockstep: false }
+        Frame { ctx, from, filter, aggregate_filter: None, given: Vec::new(), owned: 0, from_item: false, nonempty: false, windows: Vec::new(), lockstep: false }
     }
 }
 
@@ -730,8 +735,11 @@ struct Draft {
     row: Option<String>,
     from: Vec<Node>,
     /// The condition every row the context reads passed: the statement's WHERE, and an
-    /// aggregate's FILTER for what it aggregates.
+    /// aggregate's FILTER for what it aggregates; and for a value in a branch of a CASE, what holds
+    /// there.
     filter: Option<Node>,
+    /// Whether it holds what a branch of a CASE does.
+    given: bool,
     /// Every enclosing `FROM`, outermost first, then this one, for a correlated constructor.
     wider: Option<Vec<Node>>,
     /// Where in `wider` this `FROM` begins, where a join of it reads a query around it in its ON,
@@ -993,7 +1001,9 @@ impl Builder<'_> {
             // it may take a NULL one.
             Some(NodeEnum::CaseExpr(c)) => {
                 let mark = self.mark();
-                match case_arms(c, self.edited).and_then(|(arms, or_null)| Some((self.alternatives(&arms)?, or_null))) {
+                // A RETURNING's old and new rows are read as one, of which a test of the other says nothing.
+                let one_row = self.rows.as_ref().is_none_or(|rows| rows.rewrite(expr, &|name| self.no_column(name)) == (expr.clone(), false));
+                match crate::branches::branches(c).filter(|_| case_builds(c, self.edited)).and_then(|branches| self.alternatives(branches, one_row)) {
                     Some((arms, or_null)) => {
                         let shape = one_of(arms, false);
                         if or_null { force_nullable(shape) } else { shape }
@@ -1078,11 +1088,27 @@ impl Builder<'_> {
         }
     }
 
-    /// What each of a CASE's branches builds, each walked once, where every one is a value a choice
-    /// may take ([`alternative`]); `None` where one is not, and the caller undoes what the walks
-    /// drafted.
-    fn alternatives(&mut self, arms: &[&Node]) -> Option<Vec<Shape>> {
-        arms.iter().map(|arm| Some(self.walk(arm)).filter(alternative)).collect()
+    /// What each of a CASE's branches that is not NULL builds, each walked once, where every one is a
+    /// value a choice may take ([`alternative`]), and whether it may take a NULL one: a branch of NULL, or
+    /// none it takes where no `WHEN` holds, as no `ELSE` is `ELSE NULL`. `None` where one is no such value,
+    /// and the caller undoes what the walks drafted. A branch is read in the rows that take it where the
+    /// CASE reads `one_row`.
+    fn alternatives(&mut self, branches: Vec<crate::branches::Branch>, one_row: bool) -> Option<(Vec<Shape>, bool)> {
+        let (null, built): (Vec<_>, Vec<_>) = branches.into_iter().partition(|branch| branch.value.is_none_or(is_null_const));
+        let arms = built.into_iter().map(|branch| Some(self.branch(branch.value?, if one_row { branch.given } else { Vec::new() })).filter(alternative));
+        Some((arms.collect::<Option<_>>()?, !null.is_empty()))
+    }
+
+    /// What a branch of a CASE builds, where each of `given` is TRUE of the row. A test that aggregates,
+    /// or reads a window, is none a probe's WHERE takes.
+    fn branch(&mut self, arm: &Node, given: Vec<Node>) -> Shape {
+        let depth = self.stack.len() - 1;
+        let around = self.stack[depth].given.len();
+        let given = given.into_iter().filter(|test| crate::infer::reads_one_row(test, self.trust));
+        self.stack[depth].given.extend(given);
+        let shape = self.walk(arm);
+        self.stack[depth].given.truncate(around);
+        shape
     }
 
     /// `coalesce(x, …)` where `head`, the shape of `x`, may be NULL: the first of its values that is
@@ -1229,6 +1255,8 @@ impl Builder<'_> {
         if let Some(at) = owner {
             self.stack[at].owned += 1;
         }
+        // It reads other rows than the one a CASE around it tested.
+        let given = std::mem::take(&mut self.stack[depth].given);
         // Only rows its FILTER passes reach its argument, whoever owns it: it is read in a context
         // of its own whose probe filters by it too, so `FILTER (WHERE p.id IS NOT NULL)` over a
         // LEFT JOIN reads `p` as a row that exists. The rows are the query's own, passed by its
@@ -1262,6 +1290,7 @@ impl Builder<'_> {
                 items
             }
         };
+        self.stack[depth].given = given;
         if let Some(at) = owner {
             self.stack[at].owned -= 1;
         }
@@ -1411,11 +1440,13 @@ impl Builder<'_> {
     /// A whole row by its alias: the old or the new row of a RETURNING is the target relation's
     /// row, or NULL where the statement has no such row.
     fn whole(&mut self, alias: &str) -> Shape {
-        match self.rows.as_ref().and_then(|r| r.whole(alias)).map(|(target, missing)| (target.to_string(), missing)) {
-            Some((target, true)) => force_nullable(self.row(&target)),
-            Some((target, false)) => self.row(&target),
-            None => self.row_or_value(alias),
-        }
+        let Some((target, missing)) = self.rows.as_ref().and_then(|r| r.whole(alias)).map(|(target, missing)| (target.to_string(), missing)) else { return self.row_or_value(alias) };
+        // A CASE around it may have tested the other of the old and the new row.
+        let depth = self.stack.len() - 1;
+        let given = std::mem::take(&mut self.stack[depth].given);
+        let row = self.row(&target);
+        self.stack[depth].given = given;
+        if missing { force_nullable(row) } else { row }
     }
 
     /// `alias.*`, where the alias may be a function's: a function that returns one value of no
@@ -1485,7 +1516,8 @@ impl Builder<'_> {
         let grouped = self.outside_aggregates(depth) && !matches!(expr.node, Some(NodeEnum::ColumnRef(_)));
         let draft = |expr: &Node| {
             let (read_over, aggregates, held) = self.read_over(expr);
-            let mut draft = Draft { grouped, aggregates, held, ..self.drafted(&read_over, None) };
+            let given = !self.stack[depth].given.is_empty() && crate::infer::reads_one_row(expr, self.trust);
+            let mut draft = Draft { grouped, aggregates, held, ..self.drafted(&read_over, None, given) };
             // A bare name the probe over this FROM alone would read as something else is read over
             // this FROM and every one around it, as one: a column there is a column before an item's
             // row, as in the statement.
@@ -1676,7 +1708,7 @@ impl Builder<'_> {
             return Shape::Unknown;
         }
         let star = star_of(alias);
-        let draft = self.drafted(&self.read_over(&star).0, Some(alias.to_string()));
+        let draft = self.drafted(&self.read_over(&star).0, Some(alias.to_string()), true);
         let probe = self.push_draft(draft);
         self.drafts[probe].items.push(star);
         Shape::Row { probe }
@@ -1798,15 +1830,15 @@ impl Builder<'_> {
     /// The probe of the query where the walk stands: its FROM, and for a correlated value every FROM
     /// around it. A query whose rows the value is not read over (`read_over`) narrows nothing
     /// there: its WHERE is left out and its inner joins are read as LEFT joins, while its FROM
-    /// stays for the columns of queries around it the value names.
-    fn drafted(&self, read_over: &[bool], row: Option<String>) -> Draft {
+    /// stays for the columns of queries around it the value names. What a CASE around the value holds of
+    /// its row (`given`) holds whatever rows the query reads.
+    fn drafted(&self, read_over: &[bool], row: Option<String>, given: bool) -> Draft {
         let depth = self.stack.len() - 1;
-        let Frame { ctx, from, filter, aggregate_filter, .. } = &self.stack[depth];
+        let Frame { ctx, from, filter, aggregate_filter, given: held, .. } = &self.stack[depth];
         let (ctx, from) = (*ctx, from.clone());
-        let filter = match (filter.clone().filter(|_| read_over[depth]), aggregate_filter.clone()) {
-            (Some(filter), Some(aggregate)) => Some(and(filter, aggregate)),
-            (filter, aggregate) => filter.or(aggregate),
-        };
+        let given = given && !held.is_empty();
+        let filter = filter.iter().filter(|_| read_over[depth]).chain(aggregate_filter).chain(held.iter().filter(|_| given)).cloned().collect();
+        let filter = crate::branches::all(filter);
         let narrowing = |at: usize, item: Node| if read_over[at] { item } else { untested_joins(item) };
         // The FROMs around come first, outermost first, and each subquery of one inside the top
         // statement's is LATERAL: one may read a query around it (`(SELECT … FROM (SELECT … WHERE
@@ -1827,7 +1859,7 @@ impl Builder<'_> {
         let (from, wider) = if from.is_empty() && !wider.is_empty() { (wider, None) } else { (from, Some(wider)) };
         let wider = wider.filter(|w| w.len() != from.len());
         let inner = inner.filter(|_| wider.is_some());
-        Draft { ctx, row, from, filter, wider, inner, grouped: false, aggregates: false, held: false, home: None, widened: false, items: Vec::new() }
+        Draft { ctx, row, from, filter, given, wider, inner, grouped: false, aggregates: false, held: false, home: None, widened: false, items: Vec::new() }
     }
 
     /// A probe to describe. A statement has as many as the contexts and the whole rows it writes, so
@@ -1914,7 +1946,7 @@ fn is_constructor(expr: &Node, edited: bool) -> bool {
         Some(NodeEnum::JsonObjectConstructor(_) | NodeEnum::JsonArrayConstructor(_) | NodeEnum::JsonObjectAgg(_) | NodeEnum::JsonArrayAgg(_) | NodeEnum::JsonArrayQueryConstructor(_)) => true,
         Some(NodeEnum::CoalesceExpr(c)) => c.args.iter().find(|a| !is_null_const(a)).is_some_and(|a| is_constructor(a, edited)),
         Some(NodeEnum::TypeCast(t)) => casts_to_json(t) && t.arg.as_deref().is_some_and(|a| is_constructor(a, edited)),
-        Some(NodeEnum::CaseExpr(c)) => case_arms(c, edited).is_some(),
+        Some(NodeEnum::CaseExpr(c)) => case_builds(c, edited),
         Some(NodeEnum::AExpr(a)) => edited && edits(a),
         Some(NodeEnum::SubLink(s)) => {
             s.sub_link_type == protobuf::SubLinkType::ExprSublink as i32
@@ -2195,24 +2227,10 @@ fn column_names(body: &SelectStmt, lists: &[Vec<Node>]) -> Option<Vec<Option<Str
     Some(names)
 }
 
-/// The branches of a CASE that are not NULL, where every one builds JSON ([`is_constructor`]) and there
-/// is one, and whether it may take a NULL one: a branch of NULL, or none it takes where no `WHEN`
-/// holds, as no `ELSE` is `ELSE NULL`.
-fn case_arms(c: &protobuf::CaseExpr, edited: bool) -> Option<(Vec<&Node>, bool)> {
-    let results = c.args.iter().map(|w| match w.node.as_ref() {
-        Some(NodeEnum::CaseWhen(w)) => w.result.as_deref(),
-        _ => None,
-    });
-    let mut arms = Vec::new();
-    let mut or_null = c.defresult.is_none();
-    for result in results.chain(c.defresult.as_deref().map(Some)) {
-        match result {
-            Some(r) if is_null_const(r) => or_null = true,
-            Some(r) if is_constructor(r, edited) => arms.push(r),
-            _ => return None,
-        }
-    }
-    (!arms.is_empty()).then_some((arms, or_null))
+/// Whether every branch of a CASE that is not NULL builds JSON ([`is_constructor`]), and there is one.
+fn case_builds(c: &protobuf::CaseExpr, edited: bool) -> bool {
+    let mut arms = crate::branches::values(c).flatten().filter(|value| !is_null_const(value)).peekable();
+    arms.peek().is_some() && arms.all(|value| is_constructor(value, edited))
 }
 
 /// The value a CASE or a `coalesce` takes among `arms` ([`Shape::Choice`]), a lone one itself.
@@ -2260,7 +2278,7 @@ fn never_null(shape: &Shape) -> bool {
 }
 
 /// A NULL constant, under casts.
-fn is_null_const(node: &Node) -> bool {
+pub(crate) fn is_null_const(node: &Node) -> bool {
     match node.node.as_ref() {
         Some(NodeEnum::AConst(c)) => c.isnull,
         Some(NodeEnum::TypeCast(t)) => t.arg.as_deref().is_some_and(is_null_const),
@@ -2498,11 +2516,6 @@ pub(crate) fn without_placeholders(sql: &str) -> String {
     }
     out.push_str(&sql[at..]);
     out
-}
-
-/// `a AND b`, as the parser writes it.
-fn and(a: Node, b: Node) -> Node {
-    Node { node: Some(NodeEnum::BoolExpr(Box::new(protobuf::BoolExpr { xpr: None, boolop: protobuf::BoolExprType::AndExpr as i32, args: vec![a, b], location: -1 }))) }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4221,11 +4234,13 @@ mod tests {
         let outcome = |columns| Some(Outcome { columns, outer_join: false, present: None, built: Vec::new(), values: Vec::new() });
         let resolved = |sql: &str, outcomes: &[Option<Outcome>]| resolve(&shapes(sql).columns[0].1, outcomes, &registry, &[]);
         let users = || outcome(vec![column("a0", oid::INT8, "int8", false), column("a1", oid::TEXT, "text", true)]);
+        // Each branch is read in the rows that take it.
+        let apart = [outcome(vec![column("a0", oid::INT8, "int8", false)]), outcome(vec![column("a0", oid::TEXT, "text", true)])];
         // A CASE is NULL only where a branch it may take is.
-        let r = resolved("SELECT CASE WHEN u.id > 1 THEN jsonb_build_object('id', u.id) ELSE jsonb_build_object('name', u.name) END AS o FROM users u", &[users()]);
+        let r = resolved("SELECT CASE WHEN u.id > 1 THEN jsonb_build_object('id', u.id) ELSE jsonb_build_object('name', u.name) END AS o FROM users u", &apart);
         assert!(r.non_null);
         assert_eq!(r.ty.short(), "json { id: int8 } | { name: text(¬NUL)? }");
-        let r = resolved("SELECT CASE WHEN u.id > 1 THEN jsonb_build_object('id', u.id) WHEN u.id > 0 THEN NULL ELSE jsonb_build_object('name', u.name) END AS o FROM users u", &[users()]);
+        let r = resolved("SELECT CASE WHEN u.id > 1 THEN jsonb_build_object('id', u.id) WHEN u.id > 0 THEN NULL ELSE jsonb_build_object('name', u.name) END AS o FROM users u", &apart);
         assert!(!r.non_null);
         // A `coalesce` is NULL only where every value is, and reads none past one that never is.
         let found = "(SELECT jsonb_build_object('title', p.title) FROM posts p WHERE p.author_id = u.id LIMIT 1)";
@@ -4756,8 +4771,10 @@ mod tests {
         assert_eq!(read("SELECT jsonb_strip_nulls(jsonb_agg(DISTINCT jsonb_build_object('name', u.name))) AS o FROM users u", names(1)).0, "json ({ name?: text(¬NUL) })[]");
         assert_eq!(read("SELECT jsonb_strip_nulls(jsonb_agg(DISTINCT u.name)) AS o FROM users u", names(1)).0, "json text(¬NUL)?[]");
         let branches = "CASE WHEN u.id > 1 THEN jsonb_build_object('n', u.name) ELSE JSON_OBJECT('n': u.email ABSENT ON NULL RETURNING jsonb) END";
-        assert_eq!(read(&format!("SELECT {branches} AS o FROM users u"), names(2)).0, "json { n: text(¬NUL)? } | { n?: text(¬NUL) }");
-        assert_eq!(read(&format!("SELECT jsonb_strip_nulls({branches}) AS o FROM users u"), names(2)).0, "json { n?: text(¬NUL) }");
+        // Each branch has a probe of its own.
+        let read = |sql: &str| resolve(&edited(sql).columns[0].1, &[outcome(names(1)), outcome(names(1))], &registry, &[]).ty.short();
+        assert_eq!(read(&format!("SELECT {branches} AS o FROM users u")), "json { n: text(¬NUL)? } | { n?: text(¬NUL) }");
+        assert_eq!(read(&format!("SELECT jsonb_strip_nulls({branches}) AS o FROM users u")), "json { n?: text(¬NUL) }");
         // A key or an item that is always NULL is never there.
         let written = |sql: &str, nulls: &[bool]| {
             let columns = nulls.iter().enumerate().map(|(i, null)| column(&format!("a{i}"), oid::TEXT, "text", *null)).collect();

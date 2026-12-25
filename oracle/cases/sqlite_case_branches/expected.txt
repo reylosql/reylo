@@ -1,0 +1,33 @@
+bare_beside_an_aggregate.sql: one () -> { at: json { at: string?, all: string?[], last: string? } | { n: int64 }, least: string(UTF-8, ill-formed, 'open' | 'paid' | 'void' | 'none')? }
+checked.sql: many () -> { at: string(UTF-8, ill-formed), built: json { at: string, note: string? } | { note: string? }, note: string(UTF-8, ill-formed) }
+checked_else.sql: many () -> { built: json { due: string } | { at: string? }, at: string(UTF-8, ill-formed)? }
+coalesced.sql: many () -> { at: json { at: string }?, pair: json [string, string?]? }
+derived.sql: many () -> { at: json { at: string, due: string }?, kind: json { kind: 'x' }? }
+exhausted.sql: many () -> { n: int64, event: json { kind: 'comment' } | { kind: 'follow', followed: int64 }, listed: string(UTF-8, ill-formed), nested: json { event: { body: string } | { followed: int64 } } }
+exhausted_outer.sql: many () -> { n: int64? }
+full_join.sql: many () -> { pair: json { invoice: int64?, order: int64, total: int64 } | { invoice: int64?, order: int64? } }
+grouped.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'open' | 'paid' | 'void'), at: json { n: int64, all: string?[] } | { at: string?, status: 'paid' } | { status: 'open' | 'paid' | 'void' } }
+in_an_aggregate.sql: many () -> { total: INTEGER, invoices: json ({ id: int64, due_on: string }?)[], paid: int64? }
+kinds_left.sql: many () -> { event: json { kind: 'comment' } | { kind: 'follow', followed: int64? }, mood: json { mood: 'glad' } | { mood: 'sad'? } }
+kinds_whole.sql: many () -> { some: json { status: 'open' | 'paid' | 'void' }?, plain: string(UTF-8, ill-formed)? }
+nested.sql: many () -> { at: json { at: string, note: string } | { at: string } | { note: string? } }
+not_and_or.sql: many () -> { negated: json { at: string }?, both: string(UTF-8, ill-formed), either: json { at: string?, note: string? }? }
+not_equal.sql: many () -> { at: string(UTF-8, ill-formed)?, at_two: string(UTF-8, ill-formed)? }
+not_exhausted.sql: many () -> { one: int64?, may_be_null: int64?, body: string(UTF-8, ill-formed)?, both: int64? }
+null_test.sql: many () -> { at: json { when: 'later' | 'before', at: string } | { when: 'never', at: string? } }
+outer_join.sql: many () -> { id: INTEGER, invoice: json { id: int64, due_on: string, paid_at: string? }?, iffed: json { due_on: string }? }
+outer_join_checked.sql: many () -> { at: string(UTF-8, ill-formed), built: json { at: string, note: string? }? }
+outer_join_plain.sql: many () -> { due: string(UTF-8, ill-formed)?, due_or_none: string(UTF-8, ill-formed), status: string(UTF-8, ill-formed, 'open' | 'paid' | 'void' | 'none') }
+paid.sql: many () -> { payment: json { status: 'paid', paid_at: string } | { status: 'unpaid', due_on: string } }
+parameter_test.sql: many (status: string(UTF-8, ill-formed), since: string(UTF-8, ill-formed)) -> { at: json { status: 'open' | 'paid' | 'void', at: string? }?, late: string(UTF-8, ill-formed) }
+plain.sql: many () -> { at: string(UTF-8, ill-formed), later: string(UTF-8, ill-formed), iffed: string(UTF-8, ill-formed) }
+returning.sql: many () -> { at: json { at: string }?, plain: string(UTF-8, ill-formed) }
+simple.sql: many () -> { event: json { kind: 'comment', body: string, followed: int64? } | { kind: 'follow', body: string?, followed: int64 } }
+simple_plain.sql: many () -> { event: string(UTF-8, ill-formed), word: string(UTF-8, ill-formed, 'comment' | 'other') }
+subquery_branch.sql: many () -> { built: json { id: int64, n: int64, due: string? }? }
+subquery_test.sql: many () -> { at: json { at: string }?, again: int64? }
+volatile_column.sql: many () -> { again: int64?, word: string(UTF-8, ill-formed, 'x' | 'z' | 'y') }
+volatile_test.sql: many () -> { at: json { at: string }?, maybe: string(UTF-8, ill-formed)? }
+window_of_a_list.sql: many () -> { least: string(UTF-8, ill-formed, 'open' | 'paid' | 'void' | 'none'), built: json { least: 'open' | 'paid' | 'void', own: 'paid' }? }
+window_reads_others.sql: many () -> { at: json { before: string?, all: any, own: string }?, first: string(UTF-8, ill-formed)?, before: string(UTF-8, ill-formed)? }
+with_query.sql: many () -> { at: json { status: 'paid', at: string? }? }

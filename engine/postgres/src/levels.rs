@@ -57,6 +57,11 @@ impl Columns {
         !self.2.is_empty()
     }
 
+    /// Whether a CHECK of a relation lists a column's values.
+    pub(crate) fn lists(&self) -> bool {
+        !self.3.is_empty()
+    }
+
     /// The CHECKs of `relation` that test a column for NULL, which every row a scan of it reads passed,
     /// as the server prints them.
     pub(crate) fn checks(&self, relation: &str) -> &[String] {

@@ -1,0 +1,1 @@
+select case when random() < 2 and paid_at is not null then jsonb_build_object('at', paid_at) end as at, case when random() < 0.5 then paid_at when paid_at is not null then paid_at else now() end as maybe from invoices

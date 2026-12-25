@@ -972,7 +972,7 @@ fn catalog_here(host: &Host, functions: &[String], relations: &[String], session
 /// its own.
 fn level_columns(sql: &str, host: &Host) -> Lazy<Columns> {
     let columns = columns_where(true, sql, host)?;
-    Some(if columns.checked() || reads_by_columns(sql) { columns } else { Columns::default() })
+    Some(if columns.checked() || columns.lists() || reads_by_columns(sql) { columns } else { Columns::default() })
 }
 
 /// Whether the text of a statement alone says that how it is read turns on its relations' columns.
@@ -2427,7 +2427,7 @@ impl<'a> Engine<'a> {
             });
         }
         let mut outcomes: Vec<Option<jsonshape::Outcome>> = Vec::with_capacity(plan.probes.len());
-        for ((text, one), present) in described.into_iter().zip(present) {
+        for (((text, one), present), &given) in described.into_iter().zip(present).zip(&plan.given) {
             let Some(Some(d)) = one else {
                 outcomes.push(None);
                 continue;
@@ -2443,8 +2443,17 @@ impl<'a> Engine<'a> {
                     Vec::new()
                 }
             };
-            // A document keeps each list whole, whatever its query's WHERE leaves of it.
-            let values = self.values(text, trust, columns, false)?.map(|(values, _)| values).filter(|v| v.len() == d.columns.len()).unwrap_or_default();
+            // A document keeps each list whole, whatever its query's WHERE leaves of it, but the one value a
+            // branch of a CASE leaves is that value, by which its object is told from another branch's.
+            let read = |tested: bool| Some(self.values(text, trust, columns, tested)?.map(|(values, _)| values).filter(|v| v.len() == d.columns.len()).unwrap_or_default());
+            let mut values = read(false)?;
+            if given {
+                for (whole, left) in values.iter_mut().zip(read(true)?) {
+                    if left.as_ref().is_some_and(|left| left.len() == 1) {
+                        *whole = left;
+                    }
+                }
+            }
             outcomes.push(Some(jsonshape::Outcome { columns: d.columns, outer_join, present, built, values }));
         }
         if pending {
@@ -2767,6 +2776,7 @@ impl<'a> Engine<'a> {
         }
         if let (Some(leaves), true) = (&plan.leaves, plan.reads_leaves()) {
             self.prewarm_probe(leaves, trust);
+            plan.given.iter().for_each(|given| self.prewarm_probe(&given.probe, trust));
         }
     }
 
@@ -2818,6 +2828,7 @@ impl<'a> Engine<'a> {
             }
             if let (Some(leaves), true) = (&plan.leaves, plan.reads_leaves()) {
                 self.prewarm(leaves);
+                plan.given.iter().for_each(|given| self.prewarm(&given.probe));
             }
         }
         let (Some(raw), Some(trust), Some(())) = (raw, trust, prefetched) else { return None };
@@ -2966,7 +2977,7 @@ impl<'a> Engine<'a> {
         // An expression of the list reads a column written a value as that value: its leaf is
         // non-null, and the expression is read again over the leaves.
         let Some(probe) = found.plan.leaves.as_ref().filter(|_| found.plan.reads_leaves() && written.contains(&true)) else { return Some(()) };
-        let Some(mut leaves) = self.leaf_columns(probe, found.plan.plain_leaves.as_deref(), &found.plan.operands, trust)? else { return Some(()) };
+        let Some(mut leaves) = self.leaf_columns(probe, found.plan.plain_leaves.as_deref(), &found.plan.operands, &found.plan.given, trust)? else { return Some(()) };
         if leaves.len() != written.len() {
             return Some(());
         }
@@ -3816,7 +3827,7 @@ impl<'a> Engine<'a> {
         let plan = infer::plan(&query.sql, Dialect::Postgres, trust, &columns);
         let Some(leaves) = plan.leaves.as_ref().filter(|_| plan.set_op.is_none() && !plan.star && plan.reads_leaves()) else { return Some(Vec::new()) };
         let plain = plan.plain_leaves.as_ref().map(|plain| around.with(plain));
-        let Some(described) = self.leaf_columns(&around.with(leaves), plain.as_deref(), &plan.operands, trust)? else { return Some(Vec::new()) };
+        let Some(described) = self.leaf_columns(&around.with(leaves), plain.as_deref(), &plan.operands, &[], trust)? else { return Some(Vec::new()) };
         Some(plan.head.iter().map(|claim| claim.as_ref().is_some_and(|e| infer::resolve(e, Some(&described)).non_null)).collect())
     }
 
@@ -3890,7 +3901,7 @@ impl<'a> Engine<'a> {
                     return Some(());
                 }
                 let leaves = match &plan.leaves {
-                    Some(probe) if plan.reads_leaves() => self.leaf_columns(probe, plan.plain_leaves.as_deref(), &plan.operands, trust)?,
+                    Some(probe) if plan.reads_leaves() => self.leaf_columns(probe, plan.plain_leaves.as_deref(), &plan.operands, &plan.given, trust)?,
                     _ => None,
                 };
                 // The types the rules name are read before they are asked which are arrays: one
@@ -4021,21 +4032,43 @@ impl<'a> Engine<'a> {
 
     /// The columns of a plan's leaf probe, or of the probe with its cast operands written as NULL
     /// where the server describes no statement that selects them ([`infer::Plan::plain_leaves`]),
-    /// those operands then of no type.
-    fn leaf_columns(&self, probe: &str, plain: Option<&str>, operands: &[usize], trust: &Trust) -> Lazy<Option<Vec<DescribedColumn>>> {
-        match (self.draft(probe, trust, false)?, plain) {
-            (Some(described), _) => Some(Some(described.columns)),
-            (None, Some(plain)) => Some(self.draft(plain, trust, false)?.map(|d| {
-                let mut columns = d.columns;
+    /// those operands then of no type. A leaf a branch of a CASE reads is never NULL where it is not in
+    /// the rows that take the branch ([`infer::Plan::given`]).
+    fn leaf_columns(&self, probe: &str, plain: Option<&str>, operands: &[usize], given: &[infer::Given], trust: &Trust) -> Lazy<Option<Vec<DescribedColumn>>> {
+        let mut columns = match (self.draft(probe, trust, false)?, plain) {
+            (Some(described), _) => described.columns,
+            (None, Some(plain)) => {
+                let Some(described) = self.draft(plain, trust, false)? else { return Some(None) };
+                let mut columns = described.columns;
                 for at in operands {
                     if let Some(column) = columns.get_mut(*at) {
                         column.type_oid = crate::pgtypes::oid::UNKNOWN;
                     }
                 }
                 columns
-            })),
-            (None, None) => Some(None),
+            }
+            (None, None) => return Some(None),
+        };
+        // Each is a query of its own, allowed what one is ([`Engine::shapes`]).
+        let limits = self.limits.get();
+        let given: Vec<&infer::Given> = given.iter().filter(|given| given.leaves.iter().any(|&at| columns.get(at).is_some_and(|column| column.nullable))).collect();
+        let queries = given.iter().filter(|given| !self.probed.borrow().contains(&given.probe)).count();
+        self.limits.set(Limits { probes: limits.probes + QUERY_PROBES * queries, calls: limits.calls + QUERY_PROBE_CALLS * queries });
+        let mut pending = false;
+        for given in given {
+            match self.draft(&given.probe, trust, false) {
+                Some(Some(read)) if read.columns.len() == given.leaves.len() => {
+                    for (&at, read) in given.leaves.iter().zip(&read.columns) {
+                        if let Some(column) = columns.get_mut(at) {
+                            column.nullable &= read.nullable;
+                        }
+                    }
+                }
+                Some(_) => {}
+                None => pending = true,
+            }
         }
+        (!pending).then_some(Some(columns))
     }
 
     /// Describe a statement the main one holds, or one that selects a column of it, the way the main

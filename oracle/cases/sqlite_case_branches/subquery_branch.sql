@@ -1,0 +1,1 @@
+select case when i.id is not null then json_object('id', i.id, 'n', (select count(*) from orders p where p.invoice_id = i.id), 'due', (select i.due_on)) end as built from orders o left join invoices i on i.id = o.invoice_id

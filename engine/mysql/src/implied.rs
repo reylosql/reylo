@@ -92,11 +92,11 @@ pub(crate) fn listed(table: &crate::mysql_tables::Table) -> Option<Vec<(String, 
     Some(rules::listed(&checks, |_, _| true).into_iter().map(|(column, values)| (column.to_string(), values)).collect())
 }
 
-/// Which of `values`, a column's of whole numbers, a row that passed `filter` may hold in it, where
+/// Which of `values`, a column's of whole numbers, a row that passed each of `filters` may hold in it, where
 /// `reads` tells the column from another ([`rules::passing`]).
-pub(crate) fn passing(values: Vec<Literal>, filter: Option<&Expr>, reads: &dyn Fn(&Expr) -> bool) -> Vec<Literal> {
+pub(crate) fn passing<'e>(values: Vec<Literal>, filters: impl IntoIterator<Item = &'e Expr>, reads: &dyn Fn(&Expr) -> bool) -> Vec<Literal> {
     let own = |e: &Expr| reads(e).then(|| (String::new(), Compares::Integers));
-    let facts: Vec<Condition> = filter.into_iter().map(|filter| condition(filter, &own)).collect();
+    let facts: Vec<Condition> = filters.into_iter().map(|filter| condition(filter, &own)).collect();
     rules::passing("", values, &facts)
 }
 
@@ -157,6 +157,7 @@ fn condition(e: &Expr, own: &dyn Fn(&Expr) -> Option<(String, Compares)>) -> Con
         // column.
         Expr::IsTrue(of) => Some(Condition::All(vec![read(of)])),
         Expr::IsFalse(of) => Some(Condition::All(vec![Condition::not(read(of))])),
+        Expr::IsNotTrue(of) => Some(Condition::untrue(read(of))),
         // An integer is true where it is not 0, and MySQL prints one so: `0 <> active`.
         of => own(of).filter(|(_, compares)| *compares == Compares::Integers).map(|(name, _)| Condition::not(Condition::OneOf(name, vec![Literal::Number("0".into())]))),
     };

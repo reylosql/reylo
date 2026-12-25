@@ -50,6 +50,13 @@ impl<'a> Views<'a> {
         Views { viewed, schema: None, definitions: HashMap::new(), columns: HashMap::new(), checked: Vec::new() }
     }
 
+    /// The same views, beside the columns of the tables `q` reads that a CHECK holds in the rows its WHERE
+    /// keeps.
+    pub(crate) fn under(&self, q: &Query, host: &crate::host::Host) -> crate::host::Lazy<Views<'a>> {
+        let checked = crate::implied::columns(q, host)?;
+        Some(Views { viewed: self.viewed, schema: self.schema.clone(), definitions: self.definitions.clone(), columns: self.columns.clone(), checked })
+    }
+
     /// The query and columns held of the view a name reads: the one view of [`Views::schema`] the
     /// name is, as the server compares names ([`crate::mysql::Views::same`]). A name of another
     /// schema, and one two views' names may be, have none.

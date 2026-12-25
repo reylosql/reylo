@@ -1075,6 +1075,7 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
     if checked != Some(true) {
         plan.without_members();
     }
+    pending |= read_branches(&mut plan, &definitions, host, dialect).is_none();
     let (mut probed, mut waits) = probe(&plan.probes, host, dialect);
     // A probe the server refuses for one column's value is asked again for each column alone.
     if !waits && plan.shared.iter().any(|&i| probed.outcomes[i].is_none()) {
@@ -1082,6 +1083,7 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
         if checked != Some(true) {
             plan.without_members();
         }
+        pending |= read_branches(&mut plan, &definitions, host, dialect).is_none();
         (probed, waits) = probe(&plan.probes, host, dialect);
     }
     pending |= waits;
@@ -1116,6 +1118,11 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
             Some(found) => not_null.extend(found),
             None => pending = true,
         }
+    }
+    // A CASE or an IF whose every branch gives a value that is never NULL in the rows that take it.
+    match branch_flags(q, &definitions, host) {
+        Some(found) => not_null.extend(found),
+        None => pending = true,
     }
     // The outer columns' flags without the subquery items' pessimism, by projection position.
     match outer_flags(q, host) {
@@ -1158,12 +1165,20 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
         Vec::new()
     } else {
         let keys = Keys { rebound: crate::mysql_derived::rebound(q), ..catalog(host, q)? };
-        let of = |sql: &str| match parse(dialect, sql).ok()?.pop()? {
-            // A document keeps each list whole, whatever its query's WHERE leaves of it.
-            Statement::Query(probe) => crate::mysql_literals::columns(&probe, &keys, false).map(|(values, _)| values),
+        let of = |at: usize, sql: &str| match parse(dialect, sql).ok()?.pop()? {
+            // A document keeps each list whole, whatever its query's WHERE leaves of it, but the one value a
+            // branch of a CASE leaves is that value, by which its object is told from another branch's.
+            Statement::Query(probe) => {
+                let (mut values, _) = crate::mysql_literals::columns(&probe, &keys, false)?;
+                if plan.given.contains(&at) {
+                    let (left, _) = crate::mysql_literals::columns(&probe, &keys, true)?;
+                    values.iter_mut().zip(left).filter(|(_, left)| left.as_ref().is_some_and(|left| left.len() == 1)).for_each(|(whole, left)| *whole = left);
+                }
+                Some(values)
+            }
             _ => None,
         };
-        texts.iter().map(|sql| of(sql).unwrap_or_default()).collect()
+        texts.iter().enumerate().map(|(at, sql)| of(at, sql).unwrap_or_default()).collect()
     };
     // Each projection item's shape, in the column the item is.
     let widths = widths(q);
@@ -1188,6 +1203,83 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
     let hidden = hides_aggregate(written, &read, &mut Vec::new());
     let (rowless, rowless_flagged) = rowless(q, described.columns.len(), &read, hidden);
     Some(Proven { flags: described.columns.iter().map(|c| c.flags & 1 != 0).collect(), columns: described.columns, not_null, shaped, members, rowless, rowless_flagged })
+}
+
+/// Reads each probe of the values in a branch of a CASE or an IF ([`crate::mysql_shape::Plan::given`]) as
+/// the statement is read under its WHERE: which of its columns what holds there proves never NULL, and its
+/// FROM with the outer joins inner whose null-extended rows take no such branch.
+fn read_branches(plan: &mut crate::mysql_shape::Plan, definitions: &crate::mysql_nulls::Views, host: &Host, dialect: &SessionDialect) -> Lazy<()> {
+    let mut pending = false;
+    for &at in &plan.given {
+        let probe = &mut plan.probes[at];
+        for (narrow, sql) in std::iter::once((true, &mut probe.sql)).chain(probe.wider.iter_mut().map(|sql| (false, sql))) {
+            let Some(Statement::Query(q)) = parse(dialect, sql).ok().and_then(|mut read| read.pop()) else { continue };
+            let Some(definitions) = definitions.under(&q, host) else {
+                pending = true;
+                continue;
+            };
+            if narrow {
+                plan.never_null.extend(crate::mysql_nulls::tested(&q, &definitions).into_iter().map(|column| (at, column)));
+            }
+            if let Some(reduced) = crate::mysql_nulls::reduce(&q, &definitions) {
+                *sql = reduced.to_string();
+            }
+        }
+    }
+    (!pending).then_some(())
+}
+
+/// The positions of the columns that are a CASE with an ELSE or an IF ([`crate::mysql_branches`]) whose
+/// every value is never NULL in the rows that take its branch: by the server's flag for it over the
+/// statement's own rows, or by what holds in the branch, as the statement's WHERE proves what it selects.
+/// The server flags the whole by the values alone. None under a ROLLUP, whose summary rows hold NULL in
+/// one column and not another.
+fn branch_flags(q: &Query, definitions: &crate::mysql_nulls::Views, host: &Host) -> Lazy<Vec<usize>> {
+    let SetExpr::Select(select) = q.body.as_ref() else { return Some(Vec::new()) };
+    let widths = widths(q);
+    if crate::mysql_nulls::rolls_up(&select.group_by) || widths.contains(&None) {
+        return Some(Vec::new());
+    }
+    let whole = |e: &Expr| {
+        let branches = crate::mysql_branches::branches(e)?;
+        let read = |branch: crate::mysql_branches::Branch<'_>| Some((branch.value.filter(|value| crate::mysql_branches::reads_one_row(value))?.clone(), branch.given));
+        branches.into_iter().map(read).collect::<Option<Vec<_>>>()
+    };
+    let items: Vec<(usize, Vec<(Expr, Vec<Expr>)>)> = select.projection.iter().enumerate().filter_map(|(i, item)| Some((i, whole(item_expr(item)?)?))).collect();
+    if items.is_empty() {
+        return Some(Vec::new());
+    }
+    let values = crate::mysql_branches::reading(q, items.iter().flat_map(|(_, branches)| branches.iter().map(|(value, _)| value)), &[]);
+    let described = host.describe(&values.to_string());
+    let mut pending = described.is_none();
+    let described = described.and_then(Result::ok);
+    let (mut at, mut found) = (0, Vec::new());
+    for (i, branches) in &items {
+        let mut never_null = true;
+        for (value, given) in branches {
+            let flagged = |columns: &[crate::api::MysqlColumn], at: usize| columns.get(at).is_some_and(|c| c.flags & 1 != 0);
+            if !described.as_ref().is_some_and(|d| flagged(&d.columns, at)) && never_null {
+                let branch = crate::mysql_branches::reading(q, [value], given);
+                never_null = match definitions.under(&branch, host) {
+                    None => {
+                        pending = true;
+                        true
+                    }
+                    Some(definitions) => crate::mysql_nulls::tested(&branch, &definitions).contains(&0) || match crate::mysql_nulls::reduce(&branch, &definitions).map(|reduced| host.describe(&reduced.to_string())) {
+                        Some(None) => {
+                            pending = true;
+                            true
+                        }
+                        Some(Some(Ok(d))) => flagged(&d.columns, 0),
+                        _ => false,
+                    },
+                };
+            }
+            at += 1;
+        }
+        found.extend(never_null.then_some(*i));
+    }
+    (!pending).then_some(found)
 }
 
 /// Whether a CHECK of one of the tables the probes of member reads' columns read
