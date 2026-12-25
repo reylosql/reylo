@@ -415,7 +415,7 @@ A path takes plain keys such as `$.customer.plan`. An array index, a wildcard, o
 
 **Where a schema's type applies**
 
-A schema's type reaches the column and the values read from it when you select them straight from its table, and inside `json_object`, `json_array`, `json_arrayagg`, or `json_objectagg`. Anywhere else, such as through a subquery or in an expression, it's `Json`. Where a query joins the table to a view, name the column: under a `*` it's `Json`.
+A schema's type reaches the column and the values read from it when you select them straight from its table, and inside `json_object`, `json_array`, `json_arrayagg`, or `json_objectagg`. Anywhere else, such as through a subquery or in an expression, it's `Json`.
 
 <InferenceCard>
 
