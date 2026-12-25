@@ -67,14 +67,14 @@ const app = async (adapter: string) =>
 
 /** The most bytes each adapter's bundle of one query has, minified, and then gzipped, where a hundred or so are the difference between one zlib and another. */
 const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
-  "better-sqlite3": [18700, 8300],
+  "better-sqlite3": [19000, 8300],
   "bun-sql": [33700, 14300],
-  "bun-sqlite": [18700, 8300],
+  "bun-sqlite": [19000, 8300],
   "clickhouse": [40400, 15900],
   "d1": [21900, 9500],
   "drizzle": [16900, 7700],
   "durable-objects": [19300, 8600],
-  "knex": [34600, 14300],
+  "knex": [34900, 14300],
   "kybersql": [20800, 9000],
   "libsql": [22700, 9900],
   "mariadb": [20300, 8900],
@@ -83,7 +83,7 @@ const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "mysql2": [20100, 8900],
   "mysql2-hyperdrive": [22500, 9900],
   "neon": [16500, 7400],
-  "node-sqlite": [18700, 8300],
+  "node-sqlite": [19000, 8300],
   "pg": [20700, 9100],
   "pg-promise": [17000, 7700],
   "pglite": [16900, 7700],

@@ -20,8 +20,10 @@ function read(q: Q, rows: unknown[], names: () => readonly string[] | undefined,
     const first = rows[0] as Record<string, unknown>;
     // One value per row has a name SQLite made up.
     const mine = columnNames(q);
-    if (mine.includes("__proto__") && !Object.hasOwn(first, "__proto__")) throw new DecodeError("This client cannot return a column named __proto__: it builds each row by assigning each name, which sets the object's prototype and loses the value. Give the column an alias in the statement.");
-    const keys = mine.length && mine.every((n) => n! in first) ? (mine as string[]) : Object.keys(first);
+    // Its own names alone: every object answers to `constructor` and the rest of its prototype's.
+    const has = (n: string) => Object.hasOwn(first, n);
+    if (mine.includes("__proto__") && !has("__proto__")) throw new DecodeError("This client cannot return a column named __proto__: it builds each row by assigning each name, which sets the object's prototype and loses the value. Give the column an alias in the statement.");
+    const keys = mine.length && mine.every(has) ? (mine as string[]) : Object.keys(first);
     rows = rows.map((row) => keys.map((k) => (row as Record<string, unknown>)[k]));
     at = keys;
   } else if (moves(q)) at = names();
@@ -32,19 +34,32 @@ function read(q: Q, rows: unknown[], names: () => readonly string[] | undefined,
 const prepares = (c: AnyClient, ...others: string[]) => typeof c.prepare === "function" && !others.some((name) => typeof c[name] === "function");
 
 /** The statements each database has prepared for Reylo, by their text: those that read every INTEGER as a BigInt apart, since a statement keeps the mode it was prepared in. */
-const kept = [/* @__PURE__ */ new WeakMap<object, Map<string, AnyClient>>(), /* @__PURE__ */ new WeakMap<object, Map<string, AnyClient>>()] as const;
+const kept = [/* @__PURE__ */ new WeakMap<object, Map<string, Prepared>>(), /* @__PURE__ */ new WeakMap<object, Map<string, Prepared>>()] as const;
 const KEPT = 500;
 
-/** Prepares a statement to read its rows as arrays, and every INTEGER as a BigInt where a column may need it: a mode of this statement's own, whatever the database's. */
-function prepare(c: AnyClient, q: Q, text: string): AnyClient {
+/** A statement prepared for Reylo, and what gives its result's names after a read. */
+type Prepared = readonly [st: AnyClient, names: () => readonly string[] | undefined];
+
+/**
+ * Prepares a statement to read its rows as arrays, and every INTEGER as a BigInt where a column may need it: a mode of this statement's own, whatever the database's.
+ *
+ * better-sqlite3's and node:sqlite's columns() costs more than reading a row does. Where node:sqlite counts how often a statement was compiled (Node 26.8 and later), its names are kept until the count moves, since nothing changes them without compiling it again. Where it doesn't, and on better-sqlite3, `one` has the row of a query of at most one read as an object, which holds its names.
+ */
+function prepare(c: AnyClient, q: Q, text: string, one: unknown): Prepared {
   const st = c.prepare(text);
   // better-sqlite3 and Turso. bun:sqlite's raw() runs the statement, and its values() reads arrays (below).
-  if (st.reader !== false && typeof st.values !== "function") st.raw?.(true);
+  if (!one && st.reader !== false && typeof st.values !== "function") st.raw?.(true);
   st.safeIntegers?.(q.bigints === 1);
   // node:sqlite's own spellings; its numbers past 2^53 throw, so it always reads BigInts.
   st.setReadBigInts?.(true);
-  st.setReturnArrays?.(true);
-  return st;
+  st.setReturnArrays?.(!one || !!st.stat);
+  let names: readonly string[] | undefined, compiled: number | undefined;
+  return [st, () => {
+    const now = st.stat?.("reprepare");
+    if (now === undefined || now !== compiled) names = st.columns?.().map((f: { name: string }) => f.name) ?? st.columnNames;
+    compiled = now;
+    return names;
+  }];
 }
 
 /** better-sqlite3, node:sqlite, bun:sqlite, and the Database of libsql and of Turso's compat module, which have better-sqlite3's API. */
@@ -59,15 +74,17 @@ export const syncSqlite: Driver<"sqlite"> = {
     const text = sent(q, bound.text);
     const of = kept[q.bigints ?? 0];
     let statements = of.get(c);
-    let st = statements?.get(text);
-    if (!st) {
-      st = prepare(c, q, text);
+    let prepared = statements?.get(text);
+    if (!prepared) {
+      // An object only for a read, which can run again (below), with no column named __proto__, whose value better-sqlite3's objects lose.
+      prepared = prepare(c, q, text, !turso && q.count && q.readOnly && q.row && moves(q) && !columnNames(q).includes("__proto__"));
       if (!turso) {
         if (!statements) of.set(c, (statements = new Map()));
         if (statements.size >= KEPT) statements.delete(statements.keys().next().value!);
-        statements.set(text, st);
+        statements.set(text, prepared);
       }
     }
+    const [st, names] = prepared;
     try {
       // better-sqlite3 refuses all() on a statement that returns no rows. Turso 0.4's `reader` throws, and its all() runs any statement.
       let reader: unknown;
@@ -75,8 +92,15 @@ export const syncSqlite: Driver<"sqlite"> = {
         reader = st.reader;
       } catch {}
       if (reader === false) return st.run(...bound.values), [];
-      const rows = typeof st.values === "function" ? (st.values(...bound.values) ?? []) : st.all(...bound.values);
-      const names = () => st!.columns?.().map((f: { name: string }) => f.name) ?? st!.columnNames;
+      const all = () => (typeof st.values === "function" ? (st.values(...bound.values) ?? []) : st.all(...bound.values));
+      let rows: unknown;
+      try {
+        rows = all();
+      } catch (error) {
+        // Node 22, 24 before 24.20, 25, and 26 before 26.6 count the columns before the read that compiles the statement again, so the first read of an object after a column was dropped finds a column with no name, and throws. The next finds them all.
+        if (!q.readOnly || !/^Cannot get name of column/.test((error as Error).message)) throw error;
+        rows = all();
+      }
       const exact = q.bigints === 1 || typeof st.setReadBigInts === "function";
       if (!Array.isArray(rows)) throw new TypeError("This database answers through a promise, and this reylo() takes one that answers at once: import the one for its driver.");
       return read(q, rows, names, exact);
