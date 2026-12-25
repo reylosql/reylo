@@ -1,0 +1,38 @@
+affinity.sql: many () -> { tag: TEXT(string(UTF-8, ill-formed) | bytes), n: unknown, flag: numeric(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), done: boolean(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), r: REAL(float(11,52) | string(UTF-8, ill-formed) | bytes), word: TEXT(string(UTF-8, ill-formed) | bytes) }
+affinity_where.sql: many () -> { tag: TEXT(string(UTF-8, ill-formed) | bytes), n: unknown, flag: numeric(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), done: boolean(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
+case_mixed.sql: many () -> { s: string(UTF-8, ill-formed, 'draft' | 'live' | 'gone' | 'other') }
+coalesce_default.sql: many () -> { id: INTEGER, note: string(UTF-8, ill-formed, 'live' | 'gone' | 'none') }
+computed.sql: many () -> { u: string(UTF-8, ill-formed), n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
+generated.sql: many () -> { n: INT(1), twice: INT(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
+iif.sql: many () -> { s: string(UTF-8, ill-formed, 'draft' | 'live' | 'gone' | 'off'), t: string(UTF-8, ill-formed, 'free' | 'paid' | 'none') }
+insert_param.sql: one (id: int64, status: string(UTF-8, ill-formed, 'draft' | 'live' | 'gone'), live: int64) -> { live: INTEGER(0 | 1) }
+intersect.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'gone')? }
+json.sql: many () -> { doc: json { status: 'live', live: 0 | 1, tier: 'free' | 'paid' | 'none' } }
+json_group.sql: one () -> { items: json ({ kind: 'org' | 'note', status: ('draft' | 'live' | 'gone')? })[] }
+min_max.sql: one () -> { first: string(UTF-8, ill-formed, 'draft' | 'live' | 'gone')?, live: int64(0 | 1)? }
+min_max_by_group.sql: many () -> { live: INTEGER(0 | 1), s: string(UTF-8, ill-formed, 'draft' | 'live' | 'gone') }
+nocase_union.sql: many () -> { tag: TEXT(string(UTF-8, ill-formed) | bytes) }
+nullif_one.sql: many () -> { s: string(UTF-8, ill-formed, 'draft' | 'live' | 'gone')? }
+recursive.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), status: TEXT(string(UTF-8, ill-formed) | bytes) }
+scalar_min_max.sql: many () -> { a: string(UTF-8, ill-formed, 'draft' | 'live' | 'gone' | 'zzz'), b: int64(0 | 1) }
+scalar_subquery.sql: many () -> { id: INTEGER, s: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'gone')? }
+unary.sql: many () -> { l: int64(0 | 1), m: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
+union.sql: many () -> { kind: string(UTF-8, ill-formed, 'org' | 'note'), status: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'gone')? }
+union_in_with.sql: many () -> { kind: string(UTF-8, ill-formed, 'org' | 'note'), status: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'gone')?, id: INTEGER }
+update_live.sql: many () -> { live: INTEGER(0 | 1), tier: string(UTF-8, ill-formed, 'free' | 'paid' | 'none') }
+update_moves.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'gone'), live: INTEGER(0 | 1) }
+view_kept.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'gone'), live: INTEGER(1) }
+view_union.sql: many () -> { kind: string(UTF-8, ill-formed, 'org'), status: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'gone')? }
+volatile_case.sql: many () -> { k: string(UTF-8, ill-formed, 'a' | 'b') }
+where_before_max.sql: one () -> { s: string(UTF-8, ill-formed, 'live')? }
+where_equal.sql: many () -> { id: INTEGER, status: TEXT(UTF-8, ill-formed, 'live') }
+where_in.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'live' | 'gone'), live: INTEGER(1) }
+where_none.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'gone') }
+where_not.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'live' | 'gone') }
+where_or.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'gone'), live: INTEGER(0 | 1) }
+where_other_table.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'gone'), note: TEXT(UTF-8, ill-formed, 'live') }
+where_outer_null.sql: many () -> { id: INTEGER, status: TEXT(UTF-8, ill-formed, 'live' | 'gone')? }
+where_over_with.sql: many () -> { kind: string(UTF-8, ill-formed, 'note'), status: TEXT(UTF-8, ill-formed, 'live') }
+where_param.sql: many (status: string(UTF-8, ill-formed)) -> { status: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'gone') }
+whole_number.sql: many () -> { live: INTEGER(0 | 1), l: int64(0 | 1 | 2) }
+with_star.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'gone'), live: INTEGER(0 | 1) }

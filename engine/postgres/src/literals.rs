@@ -22,7 +22,7 @@ use crate::levels::{items, Columns, Level, Withs};
 use crate::pgtypes::oid;
 use crate::resolution::{Kind, Operand};
 use reylo_engine_core::literal::{any_of, Literal};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use syntax::postgres::protobuf::{self, a_const::Val, node::Node as N, AConst, AExprKind, Node, SelectStmt, SetOperation, SubLinkType};
@@ -39,12 +39,17 @@ pub(crate) struct Reads<'c> {
     /// The relations the statement writes and may return rows of that they do not hold.
     pub written: &'c HashSet<String>,
     pub trust: &'c Trust,
+    /// Whether a WHERE leaves out the values it is FALSE of.
+    pub tested: bool,
 }
 
-/// Each result column's values, in order, where every column's place is known; `None` where the
-/// statement returns no rows of its own targets.
-pub(crate) fn columns(sql: &str, reads: Reads) -> Option<Vec<Values>> {
-    crate::stack::run(|| Relations { reads, views: RefCell::default(), tables: RefCell::default() }.columns(sql))
+/// Each result column's values, in order, and whether a WHERE left one out, where every column's place is
+/// known; `None` where the statement returns no rows of its own targets.
+pub(crate) fn columns(sql: &str, reads: Reads) -> Option<(Vec<Values>, bool)> {
+    crate::stack::run(|| {
+        let relations = Relations { reads, views: RefCell::default(), tables: RefCell::default(), narrowed: Cell::new(false) };
+        relations.columns(sql).map(|columns| (columns, relations.narrowed.get()))
+    })
 }
 
 /// The columns of the relations a statement reads, each relation's read once.
@@ -52,6 +57,8 @@ struct Relations<'c> {
     reads: Reads<'c>,
     views: RefCell<HashMap<String, Option<Rc<Vec<Values>>>>>,
     tables: RefCell<HashMap<String, Rc<Vec<(String, Vec<Literal>)>>>>,
+    /// Whether a WHERE left out a value of a column.
+    narrowed: Cell<bool>,
 }
 
 impl Relations<'_> {
@@ -258,7 +265,7 @@ impl<'q> Reader<'q, '_> {
 
     /// The values of a column of an item of the FROM, those the query's tests leave.
     fn shown(&self, query: &Query<'q>, item: usize, at: usize) -> Values {
-        let Reads { columns, views, written, trust } = self.relations.reads;
+        let Reads { columns, views, written, trust, tested } = self.relations.reads;
         let (values, ty) = match (query.items.get(item)?.node.as_ref()?, query.level.relation_at(item)) {
             (N::RangeVar(_), Some(relation)) if written.contains(relation) => return None,
             (N::RangeVar(_), Some(relation)) if views.contains_key(relation) => (self.relations.view(relation)?.get(at)?.clone()?, None),
@@ -270,8 +277,11 @@ impl<'q> Reader<'q, '_> {
             (N::RangeSubselect(sub), _) => (self.column(sub.subquery.as_deref().and_then(crate::jsonshape::as_select)?, &query.scope, at)?, None),
             _ => return None,
         };
-        let Some(ty) = ty.or_else(|| type_of(&values)) else { return Some(values) };
-        Some(crate::implied::passing(values, &query.tests, ty, trust, &|node| query.place(node) == Some((item, at))))
+        let Some(ty) = ty.or_else(|| type_of(&values)).filter(|_| tested) else { return Some(values) };
+        let count = values.len();
+        let passing = crate::implied::passing(values, &query.tests, ty, trust, &|node| query.place(node) == Some((item, at)));
+        self.relations.narrowed.set(self.relations.narrowed.get() || passing.len() < count);
+        Some(passing)
     }
 
     fn expr(&self, node: &'q Node, query: &Query<'q>) -> Values {
@@ -392,7 +402,7 @@ mod tests {
     use super::*;
 
     fn columns(sql: &str) -> Option<Vec<Values>> {
-        super::columns(sql, Reads { columns: &Columns::default(), views: &HashMap::new(), written: &HashSet::new(), trust: &Trust::default() })
+        super::columns(sql, Reads { columns: &Columns::default(), views: &HashMap::new(), written: &HashSet::new(), trust: &Trust::default(), tested: true }).map(|(columns, _)| columns)
     }
 
     fn shown(sql: &str) -> Vec<Option<Vec<String>>> {
@@ -456,7 +466,7 @@ mod tests {
         ]);
         let views = HashMap::from([("feed".to_string(), "SELECT id, status, live FROM orgs WHERE live = 1".to_string()), ("loop".to_string(), "SELECT status FROM loop".to_string())]);
         let trust = Trust::default();
-        written(super::columns(sql, Reads { columns: &columns, views: &views, written: &HashSet::from(["ruled".to_string()]), trust: &trust }).expect("columns"))
+        written(super::columns(sql, Reads { columns: &columns, views: &views, written: &HashSet::from(["ruled".to_string()]), trust: &trust, tested: true }).expect("columns").0)
     }
 
     #[test]

@@ -924,7 +924,8 @@ impl Types {
             Kind::Decimal(_) => (self.decimal(label)?, Leaf::Plain),
             // A SET is its elements joined by commas, as MySQL sends them. Text is read through
             // `reylo::Exact`, which reads it whatever its collation, as sqlx 0.8 does not.
-            Kind::String(_) | Kind::Enum(_) | Kind::Literal(_) => (quote!(::std::string::String), Leaf::Exact),
+            Kind::String(_) => (quote!(::std::string::String), Leaf::Exact),
+            Kind::Enum(e) | Kind::Literal(e) => self.mysql(&e.ty, label)?,
             Kind::Array(_) if name == "set" => (quote!(::std::string::String), Leaf::Exact),
             Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
             // MySQL 9's VECTOR: packed little-endian f32 values. sqlx 0.8 rejects MySQL's 0xf2

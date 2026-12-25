@@ -22,6 +22,7 @@
 
 use crate::levels::Levels;
 use crate::sqlserver::Described1;
+use reylo_engine_core::literal::narrow_inside;
 use reylo_engine_core::types::{Field, Kind, Slot, TupleType, Type};
 use sqlparser::ast::{Expr, ForClause, ForJson, FunctionArg, FunctionArgExpr, FunctionArgOperator, FunctionArgumentClause, FunctionArguments, GroupByExpr, JsonNullClause, Query, SelectItem, SetExpr, Statement, TableWithJoins, Value};
 
@@ -423,8 +424,24 @@ impl Json {
     }
 }
 
-/// The type of a shape, and whether it may be NULL, its values typed by the probes' descriptions.
-pub fn resolve(shape: &Json, probes: &[Option<Vec<Described1>>]) -> (Type, bool) {
+/// What a probe says of the values it selects: their columns as the server describes them, none where it
+/// refuses the probe, and the values each holds, where they are all known ([`crate::literals`]).
+#[derive(Debug, Default)]
+pub(crate) struct Probe {
+    pub columns: Option<Vec<Described1>>,
+    pub values: Vec<crate::literals::Values>,
+}
+
+impl Probe {
+    /// The probe of this text, as the server describes it.
+    pub(crate) fn of(sql: &str, columns: Option<Vec<Described1>>) -> Probe {
+        let statement = crate::batch::parse(sql).filter(|_| columns.is_some()).and_then(|mut statements| statements.pop());
+        Probe { columns, values: statement.and_then(|statement| crate::literals::columns(&statement, None, false)).map(|(values, _)| values).unwrap_or_default() }
+    }
+}
+
+/// The type of a shape, and whether it may be NULL, its values typed by what the probes say of them.
+pub(crate) fn resolve(shape: &Json, probes: &[Probe]) -> (Type, bool) {
     match shape {
         Json::Object { keys, nullable, .. } => {
             let fields = keys
@@ -467,8 +484,11 @@ pub fn resolve(shape: &Json, probes: &[Option<Vec<Described1>>]) -> (Type, bool)
             let slots = elements.into_iter().map(|(ty, null)| Slot::new(ty, null && !skips_nulls)).collect();
             (Kind::Tuple(TupleType { elements: slots, optional_elements: Vec::new(), rest: None }).into(), *nullable)
         }
-        Json::Value { probe, index, outer_sets } => match probes.get(*probe).and_then(Option::as_ref).and_then(|columns| columns.get(*index)) {
-            Some(c) => (crate::types::of(&c.ty), *outer_sets || c.nullable),
+        Json::Value { probe, index, outer_sets } => match probes.get(*probe).and_then(|probe| Some((probe.columns.as_ref()?.get(*index)?, probe.values.get(*index).and_then(Option::as_deref)))) {
+            Some((c, values)) => {
+                let ty = crate::types::of(&c.ty);
+                (values.and_then(|values| narrow_inside(&ty, values)).unwrap_or(ty), *outer_sets || c.nullable)
+            }
             None => (Type::unknown(), true),
         },
         Json::Null => (Type::null(), true),
@@ -479,7 +499,7 @@ pub fn resolve(shape: &Json, probes: &[Option<Vec<Described1>>]) -> (Type, bool)
 
 /// Whether a key may be absent: one that may be whatever its value, one a NULL value leaves out,
 /// and an object a dotted name makes whose every key may be, at any depth.
-fn vanishes(k: &Key, probes: &[Option<Vec<Described1>>]) -> bool {
+fn vanishes(k: &Key, probes: &[Probe]) -> bool {
     k.absent || (k.absent_on_null && resolve(&k.value, probes).1) || matches!(&k.value, Json::Object { keys, dotted: true, .. } if !keys.is_empty() && keys.iter().all(|inner| vanishes(inner, probes)))
 }
 

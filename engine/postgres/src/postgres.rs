@@ -21,7 +21,7 @@ use crate::lex::{self, Lexed, Rewritten, Target};
 use crate::pgtypes::{not_null_rows, TypeRegistry, RELATION_TYPES_QUERY, TYPE_QUERY};
 use crate::returning::{self, Rows};
 use crate::types::{Cardinality, CheckFacts, DescribedColumn, DescribedStatement, Kind as TyKind, NonFinite, StatementKind, Type};
-use reylo_engine_core::literal::{narrow, Literal};
+use reylo_engine_core::literal::{Held, Literal};
 use syntax::postgres::protobuf::node::Node as NodeEnum;
 use serde_json::{json, Value};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -1477,20 +1477,21 @@ impl<'a> Engine<'a> {
         let mut columns = Vec::with_capacity(described.columns.len());
         let comments = self.comments.borrow();
         // The values each column holds, where they are all known ([`crate::literals`]).
-        let literals = self.values(&rewritten.sql, &trust, &catalog.columns).filter(|l| l.len() == described.columns.len()).unwrap_or_default();
+        let held = Held::read(described.columns.len(), |tested| self.values(&rewritten.sql, &trust, &catalog.columns, tested));
         for (position, (col, shaped)) in described.columns.iter().zip(shaped).enumerate() {
-            let (ty, nullable) = match shaped {
+            let ((ty, whole), nullable) = match shaped {
                 Some(shaped) => {
                     unresolved.extend(shaped.unresolved.iter().map(|p| format!("{}: {p}", col.name)));
-                    (shaped.ty, shaped.nullable)
+                    ((shaped.ty, None), shaped.nullable)
                 }
                 None => {
-                    (column_type(col, &registry, literals.get(position).and_then(Option::as_deref), narrow), col.nullable)
+                    let ty = column_type(col, &registry);
+                    (held.narrow(position, &ty).filter(|_| holds_constants(col)).unwrap_or((ty, None)), col.nullable)
                 }
             };
             let comment = comments.columns.get(position).cloned().flatten();
             let delimiter = registry.delimiter(col.type_oid);
-            columns.push(Column { name: col.name.clone(), ty, nullable, comment, delimiter, described: None, identity: None });
+            columns.push(Column { name: col.name.clone(), ty, nullable, comment, delimiter, described: None, identity: None, whole });
         }
         // Each parameter's columns by its number, gathered once: those it is written to, and those
         // it is written to whole and bare.
@@ -2325,12 +2326,12 @@ impl<'a> Engine<'a> {
     }
 
     /// The values each result column of `sql` holds ([`crate::literals::columns`]).
-    fn values(&self, sql: &str, trust: &Trust, columns: &Columns) -> Option<Vec<Option<Vec<Literal>>>> {
+    fn values(&self, sql: &str, trust: &Trust, columns: &Columns, tested: bool) -> Option<(Vec<Option<Vec<Literal>>>, bool)> {
         let written = match self.written_rows.borrow().as_ref().filter(|rows| !rows.targets.is_empty()) {
             Some(rows) => self.oids_by_name.borrow().iter().filter(|(_, oid)| rows.targets.contains_key(oid)).map(|(name, _)| name.clone()).collect(),
             None => HashSet::new(),
         };
-        crate::literals::columns(sql, crate::literals::Reads { columns, views: &self.definitions.borrow(), written: &written, trust })
+        crate::literals::columns(sql, crate::literals::Reads { columns, views: &self.definitions.borrow(), written: &written, trust, tested })
     }
 
     /// The JSON shapes `sql`'s own constructors build, with the describes of the probes they read
@@ -2392,8 +2393,9 @@ impl<'a> Engine<'a> {
                     Vec::new()
                 }
             };
-            let constants = self.values(text, trust, columns).filter(|c| c.len() == d.columns.len()).unwrap_or_default();
-            outcomes.push(Some(jsonshape::Outcome { columns: d.columns, outer_join, present, built, constants }));
+            // A document keeps each list whole, whatever its query's WHERE leaves of it.
+            let values = self.values(text, trust, columns, false).map(|(values, _)| values).filter(|v| v.len() == d.columns.len()).unwrap_or_default();
+            outcomes.push(Some(jsonshape::Outcome { columns: d.columns, outer_join, present, built, values }));
         }
         if pending {
             return None;
@@ -4573,18 +4575,19 @@ struct ItemColumn {
 
 /// A described column as a type, a result column's or a probe's: what the catalog says of it, with
 /// what its statement's analysis says of an array it builds (`array[x, null]` holds a NULL element)
-/// and of the values, the document and the non-finite values a CHECK keeps it to or out of, and
-/// `narrow`ed to the `constants` the statement writes there ([`crate::literals`]). A built-in type
-/// holds a constant as written; a user's type reads it with an input function of its own.
-pub(crate) fn column_type(col: &DescribedColumn, registry: &TypeRegistry, constants: Option<&[Literal]>, narrow: fn(&Type, &[Literal]) -> Option<Type>) -> Type {
+/// and of the values, the document and the non-finite values a CHECK keeps it to or out of.
+pub(crate) fn column_type(col: &DescribedColumn, registry: &TypeRegistry) -> Type {
     let ty = if col.whole_row { registry.render_row(col.type_oid) } else { nest(col, registry) };
     // A built array of arrays carries its elements' nullability at its innermost level ([`nest`]).
     let items = if col.nested.is_some() { None } else { col.nullable_items };
-    let ty = col.facts.apply(col.non_finite.apply(with_document(with_values(with_distinct(with_items(ty, items), col.distinct_items), col.values.as_deref(), registry.holds_strings(col.type_oid)), col.document.as_ref())));
-    match constants {
-        Some(constants) if col.type_oid < FIRST_NORMAL_OID && !col.whole_row => narrow(&ty, constants).unwrap_or(ty),
-        _ => ty,
-    }
+    col.facts.apply(col.non_finite.apply(with_document(with_values(with_distinct(with_items(ty, items), col.distinct_items), col.values.as_deref(), registry.holds_strings(col.type_oid)), col.document.as_ref())))
+}
+
+/// Whether a column holds the constants the statement writes there as it writes them, and so narrows to
+/// them ([`crate::literals`]): a built-in type does, and a user's type reads each with an input function
+/// of its own.
+pub(crate) fn holds_constants(col: &DescribedColumn) -> bool {
+    col.type_oid < FIRST_NORMAL_OID && !col.whole_row
 }
 
 /// `ty` as the values `document` admits, when it is a JSON value a CHECK holds to a JSON Schema
@@ -6427,7 +6430,7 @@ fn total_order(sql: &str, parsed: Option<&Parsed>, cardinality: &Cardinality, co
 
 /// Whether values of `ty` have no collation: a number, a truth value, bytes, a UUID or a time.
 fn uncollated(ty: &Type) -> bool {
-    matches!(ty.kind, TyKind::Boolean(_) | TyKind::Integer(_) | TyKind::Float(_) | TyKind::Decimal(_) | TyKind::Bytes(_) | TyKind::Uuid(_) | TyKind::Date(_) | TyKind::Time(_) | TyKind::DateTime(_) | TyKind::Instant(_) | TyKind::Duration(_))
+    matches!(ty.base().kind, TyKind::Boolean(_) | TyKind::Integer(_) | TyKind::Float(_) | TyKind::Decimal(_) | TyKind::Bytes(_) | TyKind::Uuid(_) | TyKind::Date(_) | TyKind::Time(_) | TyKind::DateTime(_) | TyKind::Instant(_) | TyKind::Duration(_))
 }
 
 #[cfg(test)]

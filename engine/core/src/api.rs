@@ -289,12 +289,17 @@ pub struct Column {
     /// a type the analysis read. The format's field leaves it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub described: Option<String>,
+    /// The column's type before a test of the statement left out some of the values it lists
+    /// (`status = 'live'`): the one another statement that reads the column gives it, which a type named
+    /// after the column takes. Not part of RTD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole: Option<Type>,
 }
 
 impl Column {
     /// A column of `ty`, with nothing else known of it.
     pub fn new(name: impl Into<String>, ty: Type, nullable: bool) -> Column {
-        Column { name: name.into(), ty, identity: None, nullable, comment: None, delimiter: None, described: None }
+        Column { name: name.into(), ty, identity: None, nullable, comment: None, delimiter: None, described: None, whole: None }
     }
 
     /// The column as the format writes it: a field of the result's record.

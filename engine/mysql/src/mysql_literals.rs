@@ -20,29 +20,44 @@
 use crate::mysql::{builtin, Keys};
 use crate::mysql_keys::{ctes_of, finding, found_at, Cte, From, Placed, Source};
 use reylo_engine_core::literal::{any_of, Literal};
+use std::cell::Cell;
 use syntax::mysql::ast::{Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, UnaryOperator, Value};
 
 /// The values an expression is one of, NULL aside, or `None` where it may hold another.
-type Values = Option<Vec<Literal>>;
+pub(crate) type Values = Option<Vec<Literal>>;
 
 /// A query's columns, each by its name in lower case, none for an expression the server names.
 pub(crate) type Columns = Vec<(String, Values)>;
 
-/// Each result column's values, in order, where the engine can name every one; `None` where it cannot.
-pub(crate) fn columns(q: &Query, keys: &Keys) -> Option<Vec<Values>> {
-    Some(finding(|| query(q, &[], false, keys))?.into_iter().map(|(_, values)| values).collect())
+/// The values a table's CHECKs list for its columns, each by its name in lower case.
+pub(crate) type Listed = Vec<(String, Vec<Literal>)>;
+
+/// What a query's values are read by: the catalog, whether a WHERE leaves out the values it is FALSE of,
+/// and whether one did.
+struct Catalog<'k> {
+    keys: &'k Keys,
+    tested: bool,
+    narrowed: Cell<bool>,
+}
+
+/// Each result column's values, in order, and whether a WHERE, where they are `tested`, left one out;
+/// `None` where the engine cannot name every column.
+pub(crate) fn columns(q: &Query, keys: &Keys, tested: bool) -> Option<(Vec<Values>, bool)> {
+    let catalog = Catalog { keys, tested, narrowed: Cell::new(false) };
+    let columns = finding(|| query(q, &[], false, &catalog))?.into_iter().map(|(_, values)| values).collect();
+    Some((columns, catalog.narrowed.get()))
 }
 
 /// The columns of a query that sees the WITH queries `outer`, read once while a [`finding`] runs.
-fn query(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys) -> Option<Columns> {
-    found_at(|found| &mut found.values, std::ptr::from_ref(q) as usize, outer, enclosed, true, || body(&q.body, &ctes_of(q, outer), enclosed, keys))
+fn query(q: &Query, outer: &[Cte], enclosed: bool, catalog: &Catalog) -> Option<Columns> {
+    found_at(|found| &mut found.values, std::ptr::from_ref(q) as usize, outer, enclosed, true, || body(&q.body, &ctes_of(q, outer), enclosed, catalog))
 }
 
-fn body(set: &SetExpr, ctes: &[Cte], enclosed: bool, keys: &Keys) -> Option<Columns> {
+fn body(set: &SetExpr, ctes: &[Cte], enclosed: bool, catalog: &Catalog) -> Option<Columns> {
     match set {
         SetExpr::Select(s) => {
-            let from = From::read(s, ctes, enclosed, true, keys);
-            let reads = Reads { select: s, from: &from, ctes, enclosed, keys };
+            let from = From::read(s, ctes, enclosed, true, catalog.keys);
+            let reads = Reads { select: s, from: &from, ctes, catalog };
             let mut out = Vec::with_capacity(s.projection.len());
             for item in &s.projection {
                 match item {
@@ -63,9 +78,9 @@ fn body(set: &SetExpr, ctes: &[Cte], enclosed: bool, keys: &Keys) -> Option<Colu
             }
             Some(out)
         }
-        SetExpr::Query(q) => query(q, ctes, enclosed, keys),
+        SetExpr::Query(q) => query(q, ctes, enclosed, catalog),
         SetExpr::SetOperation { left, op, right, .. } => {
-            let (left, right) = (body(left, ctes, enclosed, keys)?, body(right, ctes, enclosed, keys)?);
+            let (left, right) = (body(left, ctes, enclosed, catalog)?, body(right, ctes, enclosed, catalog)?);
             if left.len() != right.len() {
                 return None;
             }
@@ -120,8 +135,7 @@ struct Reads<'r, 'a> {
     select: &'r Select,
     from: &'r From<'a>,
     ctes: &'r [Cte<'a>],
-    enclosed: bool,
-    keys: &'r Keys,
+    catalog: &'r Catalog<'r>,
 }
 
 impl Reads<'_, '_> {
@@ -140,7 +154,7 @@ impl Reads<'_, '_> {
                 };
                 any_of(picked.iter().map(|e| self.expr(e)))
             }
-            Expr::Subquery(q) => query(q, self.ctes, true, self.keys)?.swap_remove(0).1,
+            Expr::Subquery(q) => query(q, self.ctes, true, self.catalog)?.swap_remove(0).1,
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) if self.from.refused.is_none() => match self.from.place_expr(e)? {
                 Placed::Item(i, column) => self.column(i, &column),
                 _ => None,
@@ -154,11 +168,19 @@ impl Reads<'_, '_> {
         let item = &self.from.items[i];
         let (columns, names) = match &item.source {
             Source::Table(table) => {
-                let values = found_at(|found| &mut found.listed, std::ptr::from_ref(self.keys.table(table)?) as usize, &[], false, true, || crate::implied::listed(self.keys.table(table)?))?.into_iter().find(|(name, _)| name == column)?.1;
-                return Some(crate::implied::passing(values, self.select.selection.as_ref(), &|e| matches!(self.from.place_expr(e), Some(Placed::Item(j, name)) if j == i && name == column)));
+                let table = self.catalog.keys.table(table)?;
+                let listed = found_at(|found| &mut found.listed, std::ptr::from_ref(table) as usize, &[], false, true, || crate::implied::listed(table))?;
+                let (_, values) = listed.into_iter().find(|(name, _)| name == column)?;
+                if !self.catalog.tested {
+                    return Some(values);
+                }
+                let count = values.len();
+                let passing = crate::implied::passing(values, self.select.selection.as_ref(), &|e| matches!(self.from.place_expr(e), Some(Placed::Item(j, name)) if j == i && name == column));
+                self.catalog.narrowed.set(self.catalog.narrowed.get() || passing.len() < count);
+                return Some(passing);
             }
-            Source::Query(q, ctes, enclosed) => (query(q, ctes, *enclosed, self.keys)?, item.columns.as_slice()),
-            Source::Lateral(q, ctes) => (query(q, ctes, true, self.keys)?, &[][..]),
+            Source::Query(q, ctes, enclosed) => (query(q, ctes, *enclosed, self.catalog)?, item.columns.as_slice()),
+            Source::Lateral(q, ctes) => (query(q, ctes, true, self.catalog)?, &[][..]),
             Source::Other => return None,
         };
         if !names.is_empty() {
@@ -181,6 +203,7 @@ fn arguments(f: &Function) -> Option<Vec<&Expr>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mysql_tables::fixture::table;
 
     fn shown(sql: &str) -> Option<Vec<Option<Vec<String>>>> {
         shown_over(sql, &Keys::default())
@@ -188,7 +211,7 @@ mod tests {
 
     fn shown_over(sql: &str, keys: &Keys) -> Option<Vec<Option<Vec<String>>>> {
         let Some(syntax::mysql::ast::Statement::Query(q)) = crate::mysql::parse_default(sql).unwrap().pop() else { panic!("no query") };
-        columns(&q, keys).map(|cs| {
+        columns(&q, keys, true).map(|(cs, _)| {
             cs.into_iter()
                 .map(|c| {
                     c.map(|ls| {
@@ -221,5 +244,24 @@ mod tests {
         assert_eq!(shown("select _latin1'a' as a, N'b' as b, X'61' as c, 0x61 as d"), Some(vec![None, None, None, None]));
         // A `*` stands for columns the select list does not list.
         assert_eq!(shown("select 'a' as k, t.* from t"), None);
+    }
+    #[test]
+    fn an_expression_holds_what_it_picks_from() {
+        let keys = crate::mysql::tests::keys_over(&[
+            table("tools", &[("id", "int"), ("enabled", "int"), ("flag", "tinyint(1)"), ("status", "varchar(9)")]).check("(`enabled` in (0,1))").check("(`flag` in (0,1))").check(r"(`status` in (_utf8mb4\'live\',_utf8mb4\'gone\'))"),
+        ]);
+        let held = |sql: &str| shown_over(sql, &keys).unwrap();
+        let flags = v(&["0", "1"]);
+        // A client reads a TINYINT(1) as a truth value, and a CHECK of strings may let another case by.
+        assert_eq!(held("select * from tools"), [None, flags.clone(), None, None]);
+        assert_eq!(held("select t.enabled from (select enabled from tools) t union all select 2"), [v(&["0", "1", "2"])]);
+        assert_eq!(held("with a as (select 'tool' as kind, enabled from tools union all select 'none', null), b (k, e) as (select kind, enabled from a) select * from b"), [v(&["'tool'", "'none'"]), flags.clone()]);
+        assert_eq!(held("select coalesce(enabled, 2), max(enabled), if(id = 1, 'a', 'b'), nullif(enabled, 1), (select enabled from tools limit 1), count(enabled), enabled + 1 from tools"), [v(&["0", "1", "2"]), flags.clone(), v(&["'a'", "'b'"]), flags.clone(), flags.clone(), None, None]);
+        assert_eq!(held("select enabled from tools where enabled = 1 and id = ?"), [v(&["1"])]);
+        assert_eq!(held("select enabled from tools where enabled"), [v(&["1"])]);
+        assert_eq!(held("select enabled from tools where enabled = ? or id = 1"), [flags.clone()]);
+        // MySQL may compute a derived column again after a WHERE tested it.
+        assert_eq!(held("select n from (select case when rand() < 0.5 then 1 else 0 end as n from tools) t where n = 1"), [v(&["1", "0"])]);
+        assert_eq!(held("with recursive r as (select 'a' as k union all select k from r) select k from r"), [None]);
     }
 }

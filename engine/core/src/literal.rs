@@ -32,6 +32,33 @@ pub fn any_of(each: impl IntoIterator<Item = Option<Vec<Literal>>>) -> Option<Ve
     Some(out)
 }
 
+/// What each of a statement's result columns holds, in order: the values it is one of, NULL aside, where
+/// they are all known. A test of the statement's own may leave out some that another statement reads of
+/// the same column, and `whole` is then what each holds whatever the tests.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Held {
+    values: Vec<Option<Vec<Literal>>>,
+    whole: Option<Vec<Option<Vec<Literal>>>>,
+}
+
+impl Held {
+    /// What `read` gives, told whether to heed the tests, where it knows every column's place among
+    /// `count`; it says whether one left out a value.
+    pub fn read(count: usize, read: impl Fn(bool) -> Option<(Vec<Option<Vec<Literal>>>, bool)>) -> Held {
+        let Some((values, narrowed)) = read(true).filter(|(values, _)| values.len() == count) else { return Held::default() };
+        Held { values, whole: if narrowed { read(false).map(|(whole, _)| whole) } else { None } }
+    }
+
+    /// The type of column `at`, which its server describes as `ty`, narrowed to the values it holds, where
+    /// it narrows; and, where a test left out some, its type with every one ([`crate::api::Column::whole`]).
+    pub fn narrow(&self, at: usize, ty: &Type) -> Option<(Type, Option<Type>)> {
+        let held = |columns: &[Option<Vec<Literal>>]| narrow(ty, columns.get(at)?.as_deref()?);
+        let narrowed = held(&self.values)?;
+        let whole = self.whole.as_deref().map(|whole| held(whole).unwrap_or_else(|| ty.clone())).filter(|whole| *whole != narrowed);
+        Some((narrowed, whole))
+    }
+}
+
 /// The longest canonical text a literal is written in: past it (`1e99999`, which a decimal holds),
 /// the type keeps every value rather than list one of a hundred thousand digits.
 const LONGEST: usize = 1000;
@@ -171,6 +198,8 @@ fn fits_text(s: &str, t: &StringType) -> bool {
         (Some(SizeUnit::Byte | SizeUnit::CodeUnit), Some("UTF-8")) => s.len(),
         (Some(SizeUnit::CodeUnit), Some("UTF-16")) => s.encode_utf16().count(),
         (Some(SizeUnit::Byte), Some("UTF-16")) => s.encode_utf16().count() * 2,
+        // Every other character set writes the characters it is known to hold ([`encodes`]) in a byte each.
+        (Some(SizeUnit::Byte), Some(e)) if s.is_ascii() && !e.starts_with("UTF-") => s.len(),
         _ => return false,
     } as u64;
     size.max.is_none_or(|m| length <= m) && size.min.is_none_or(|m| length >= m)
@@ -248,6 +277,17 @@ mod tests {
     }
 
     #[test]
+    fn a_column_keeps_its_whole_list_beside_what_a_test_leaves() {
+        let text = |values: &[&str]| Some(values.iter().map(|v| Literal::Text(v.to_string())).collect::<Vec<_>>());
+        let read = |tested: bool| Some((vec![text(if tested { &["live"] } else { &["draft", "live"] }), text(&["org"]), None], true));
+        let held = Held::read(3, read);
+        let short = |at: usize| held.narrow(at, &Type::string().named("text")).map(|(ty, whole)| (ty.short(), whole.map(|whole| whole.short())));
+        assert_eq!(short(0), Some(("text('live')".to_string(), Some("text('draft' | 'live')".to_string()))));
+        assert_eq!((short(1), short(2)), (Some(("text('org')".to_string(), None)), None));
+        assert_eq!(Held::read(2, read), Held::default());
+    }
+
+    #[test]
     fn a_type_narrows_to_the_constants_it_holds_unchanged() {
         let int4 = Type::new(Kind::Integer(IntegerType { bits: Some(32), ..IntegerType::default() })).named("int4");
         assert_eq!(narrow(&int4, &[number("1"), number("2"), number("1")]).unwrap().short(), "int4(1 | 2)");
@@ -293,6 +333,8 @@ mod tests {
         assert_eq!((narrow(&latin1("ISO-8859-1"), &[Literal::Text("café".into())]).is_some(), narrow(&latin1("ISO-8859-1"), &[Literal::Text("🙂".into())])), (true, None));
         assert_eq!((narrow(&latin1("windows-1252"), &[Literal::Text("a b-c".into())]).is_some(), narrow(&latin1("windows-1252"), &[Literal::Text("café".into())])), (true, None));
         assert_eq!(narrow(&latin1("SEN_850200_B"), &[Literal::Text("a[1]".into())]), None);
+        let bytes = |max: u64| Type::new(Kind::String(StringType { encoding: Some("windows-1252".into()), size: Some(Size { max: Some(max), unit: Some(SizeUnit::Byte), ..Size::default() }), ..StringType::default() }));
+        assert_eq!((narrow(&bytes(4), &[Literal::Text("note".into())]).is_some(), narrow(&bytes(3), &[Literal::Text("note".into())])), (true, None));
         // An enum's labels narrow to those written, under the enum's own name, and a string of
         // none of them is no value of it.
         let mood = Type::string_of(vec!["happy".into(), "sad".into()]).named("public.mood");

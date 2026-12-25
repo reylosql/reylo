@@ -330,7 +330,9 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     let mut values = Vec::new();
     for (i, column) in columns.iter().enumerate() {
         let field = field_ident(&column.name, span)?;
-        let shape = types.column(&column.ty, column.nullable, &column.name)?;
+        // An enum is named after its column, so it lists what the column holds in every query, not what
+        // this one's WHERE leaves of it.
+        let shape = types.column(column.whole.as_ref().unwrap_or(&column.ty), column.nullable, &column.name)?;
         let decode = shape.decode_ty();
         let index = proc_macro2::Literal::usize_unsuffixed(i);
         let local = format_ident!("__reylo_{}", i);

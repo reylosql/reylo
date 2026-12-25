@@ -19,7 +19,7 @@ use crate::lex::{self, Lexed, Target};
 use crate::sqlite_tree::{self as tree, From, Node, Sel, TableInfo, Tree};
 use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StringType, TupleType, Type};
 use reylo_engine_core::implied::{self, held, implied, passing, Condition};
-use reylo_engine_core::literal::{any_of, narrow, narrow_inside, Literal};
+use reylo_engine_core::literal::{any_of, narrow, narrow_inside, Held, Literal};
 
 /// What the analysis reasons in: a value's storage class by the affinity name SQLite gives it
 /// (`integer`, `real`, `text`, `blob`, `numeric`; `int8` for a value a column declared 64 bits wide
@@ -354,7 +354,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     }
     // The parameters cast to `nullable(…)`, by the `?n` the tree names each by.
     let nullable_params: HashSet<String> = lexed.params.iter().enumerate().filter(|(_, name)| marked.contains(name)).map(|(k, _)| format!("?{}", k + 1)).collect();
-    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), parsed: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), own_document: std::cell::Cell::new(false), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()), varying_columns: std::cell::RefCell::new(HashMap::new()), groups: groups(&t), keyed: std::cell::RefCell::new(HashMap::new()), wheres: std::cell::OnceCell::new(), derived: std::cell::RefCell::new(HashMap::new()) };
+    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), parsed: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), own_document: std::cell::Cell::new(false), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()), varying_columns: std::cell::RefCell::new(HashMap::new()), groups: groups(&t), keyed: std::cell::RefCell::new(HashMap::new()), wheres: std::cell::OnceCell::new(), tested: std::cell::Cell::new(false), narrowed: std::cell::Cell::new(false), derived: std::cell::RefCell::new(HashMap::new()) };
     let a = Analyzer { nullable_values: a.bare_nullable().into_iter().chain(a.nullable_params.iter().cloned()).collect(), ..a };
     // A command (DDL, a PRAGMA, a transaction's control) has no tree to read: SQLite's prepare
     // says what it takes and returns, and nothing says where a column comes from, so each is of
@@ -422,7 +422,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         diagnostics.push(diag(why, 0, sql.trim_end().len(), reylo_engine_core::schema::UNWRITTEN));
     }
     let booleans = a.booleans();
-    let literals = a.literals();
+    let held = Held::read(t.columns.len(), |tested| a.literals(tested));
     // A truth value SQLite computes is a boolean, which the oracle holds to 0 and 1; a column
     // declared BOOLEAN, read or passed through, holds whatever was stored in it, and the loader's
     // run time reads it as a truth value by its name, refusing any other value (src/values.ts).
@@ -437,8 +437,8 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
             let ty = if flag { Ty::Scalar { name: "bool".into() } } else { fact.ty };
             let typed = |exact: bool| descriptor(&ty, public.declared.as_deref(), *computed, exact);
             // A listed value is of its declared type in any table: a CHECK over text lets no blob by.
-            let ty = literals.get(i).and_then(Option::as_ref).and_then(|values| narrow(&typed(true), values)).unwrap_or_else(|| typed(exact));
-            Column::new(name, ty, !fact.non_null)
+            let (ty, whole) = held.narrow(i, &typed(true)).unwrap_or_else(|| (typed(exact), None));
+            Column { whole, ..Column::new(name, ty, !fact.non_null) }
         })
         .collect();
     for (column, identity) in columns.iter_mut().zip(a.identities()) {
@@ -1568,6 +1568,10 @@ struct Analyzer<'a> {
     keyed: std::cell::RefCell<HashMap<usize, String>>,
     /// The WHERE of each SELECT arm, by its FROM ([`Analyzer::wheres`]).
     wheres: std::cell::OnceCell<HashMap<*const From, &'a Node>>,
+    /// Whether a column's values leave out those a WHERE is FALSE of, as a result column's do and a
+    /// document's don't, and whether one did ([`Analyzer::literals`]).
+    tested: std::cell::Cell<bool>,
+    narrowed: std::cell::Cell<bool>,
     /// Column `k` of a subquery, a view or a WITH query as a reference reads it
     /// ([`Analyzer::derived_column`]), by the SELECT's node, `k` and the cursors around it that are
     /// NULL to it ([`Analyzer::around`]). It starts empty once the parameters are typed, and in each
@@ -2130,14 +2134,19 @@ impl Analyzer<'_> {
 
     /// Per result column, the values it holds, where it holds no other: a RETURNING list's, and a
     /// select's, whose every arm a UNION joins adds its values, where an INTERSECT's or an EXCEPT's
-    /// arm only removes rows ([`Analyzer::values`]).
-    fn literals(&self) -> Vec<Option<Vec<Literal>>> {
+    /// arm only removes rows ([`Analyzer::values`]). Where they are `tested`, they leave out those a
+    /// WHERE is FALSE of, and the answer says whether one did.
+    fn literals(&self, tested: bool) -> Option<(Vec<Option<Vec<Literal>>>, bool)> {
+        self.tested.set(tested);
+        self.narrowed.set(false);
         let t = self.tree;
-        if let Some(returning) = &t.returning {
-            return returning.iter().map(|c| self.values(&c.expr, &Vec::new())).collect();
-        }
-        let (Some(sel), None) = (&t.statement, &t.dml) else { return Vec::new() };
-        (0..sel.columns.len()).map(|i| self.select_values(sel, i, &Vec::new())).collect()
+        let values = match (&t.returning, &t.statement, &t.dml) {
+            (Some(returning), _, _) => returning.iter().map(|c| self.values(&c.expr, &Vec::new())).collect(),
+            (None, Some(sel), None) => (0..sel.columns.len()).map(|i| self.select_values(sel, i, &Vec::new())).collect(),
+            _ => Vec::new(),
+        };
+        self.tested.set(false);
+        Some((values, self.narrowed.get()))
     }
 
     /// Column `i` of a select's values, each arm's.
@@ -2200,10 +2209,13 @@ impl Analyzer<'_> {
             None if f.recursive || f.tab_func || f.virtual_ => return None,
             None => self.listed(n.table.as_deref()?, n.column.as_deref()?)?,
         };
-        let tests = self.wheres().get(&scope[at].as_ptr()).filter(|_| self.stable_column(n, scope));
+        let Some(tests) = self.wheres().get(&scope[at].as_ptr()).filter(|_| self.tested.get() && self.stable_column(n, scope)) else { return Some(values) };
         let read = |x: &Node| (x.op == "column" && x.cursor == n.cursor && x.index == n.index).then(String::new);
-        let facts: Vec<Condition> = conjuncts(tests.copied()).into_iter().filter(|t| !t.outer_on).map(|t| condition(t, &read)).collect();
-        Some(passing("", values, &facts))
+        let facts: Vec<Condition> = conjuncts(Some(tests)).into_iter().filter(|t| !t.outer_on).map(|t| condition(t, &read)).collect();
+        let count = values.len();
+        let passing = passing("", values, &facts);
+        self.narrowed.set(self.narrowed.get() || passing.len() < count);
+        Some(passing)
     }
 
     /// The WHERE of each SELECT arm that has one, by its FROM.

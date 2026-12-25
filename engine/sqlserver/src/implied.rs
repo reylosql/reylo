@@ -10,10 +10,10 @@
 
 use crate::cardinality::{column_of, same_name, Column, Keys, Lookup};
 use crate::nulls::{filtered, item_expr, lone_select, parse_ref, strip};
-use reylo_engine_core::implied::{held, implied, Condition};
+use reylo_engine_core::implied::{self as rules, held, implied, Condition};
 use reylo_engine_core::literal::{canonical_number, Literal};
 use sqlparser::ast::{BinaryOperator, Expr, Ident, JoinConstraint, JoinOperator, Query, Select, Statement, TableFactor, UnaryOperator, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// What a column's type compares with as written.
 #[derive(Clone, Copy, PartialEq)]
@@ -98,40 +98,92 @@ fn joined(s: &Select) -> Option<(Vec<(&TableFactor, bool)>, Vec<(usize, &Expr)>)
     Some((tables, tests))
 }
 
-/// The columns of a lone SELECT's list and those its expressions read (`refs`), each as the
-/// statement writes it, that the CHECKs of the table each is of hold to a value in every row the
-/// SELECT returns. The CHECKs come with the `keys` its row count asks for: none where it asks for none.
-pub(crate) fn columns(statement: &Statement, refs: &[String], keys: &Keys) -> HashSet<String> {
-    let mut out = HashSet::new();
+/// A table a lone SELECT reads, by its place in the FROM, which is its place in `keys`, and the name its
+/// columns go by.
+struct Read<'r> {
+    keys: &'r Keys,
+    place: usize,
+    item: &'r str,
+    /// Whether a left join may make its row one of NULLs.
+    outer: bool,
+    checks: Vec<Condition>,
+    /// What the SELECT's tests say of its row.
+    facts: Vec<Condition>,
+}
+
+impl Read<'_> {
+    /// A column of the table, as an expression names it. A database whose collation tells case apart holds
+    /// `Name` and `name` apart, so names compare as written. A name with no table is of the one that has a
+    /// column of it: the server refuses it of two.
+    fn own(&self, e: &Expr) -> Option<(String, Compares)> {
+        let named = |name: &str| typed(self.keys.columns.iter().find(|c| c.table == self.place && c.name == name)?);
+        let column = |name: &Ident| named(&name.value).filter(|_| crate::reads::names_column(name));
+        match strip(e) {
+            Expr::Identifier(name) => column(name),
+            Expr::CompoundIdentifier(parts) if parts.len() == 2 && parts[0].value == self.item => column(&parts[1]),
+            _ => None,
+        }
+    }
+}
+
+/// The tables with a CHECK that a lone SELECT reads. The CHECKs come with the `keys` its row count asks
+/// for: none where it asks for none.
+fn read<'r>(statement: &'r Statement, keys: &'r Keys) -> Vec<Read<'r>> {
+    let mut out = Vec::new();
     let Some((q, s)) = lone_select(statement) else { return out };
     let Some((tables, tests)) = joined(s) else { return out };
-    let read: Vec<Expr> = s.projection.iter().filter_map(item_expr).map(|e| strip(e).clone()).chain(refs.iter().map(|r| parse_ref(r))).collect();
-    // A table's place in the FROM is its place in `keys`.
     for (place, (table, outer)) in tables.into_iter().enumerate() {
         let definitions: Vec<&String> = keys.checks.iter().filter(|(table, _)| *table == place).map(|(_, definition)| definition).collect();
         let Some(item) = item(q, table).filter(|_| !definitions.is_empty()) else { continue };
-        // A database whose collation tells case apart holds `Name` and `name` apart, so names compare
-        // as written.
-        let named = |name: &str| typed(keys.columns.iter().find(|c| c.table == place && c.name == name)?);
-        let column = |name: &Ident| named(&name.value).filter(|_| crate::reads::names_column(name));
-        // A name with no table is of the one that has a column of it: the server refuses it of two.
-        let own = |e: &Expr| match strip(e) {
-            Expr::Identifier(name) => column(name),
-            Expr::CompoundIdentifier(parts) if parts.len() == 2 && parts[0].value == item => column(&parts[1]),
-            _ => None,
-        };
-        let mut facts = Vec::new();
+        let mut table = Read { keys, place, item, outer, checks: Vec::new(), facts: Vec::new() };
         for (_, test) in tests.iter().filter(|(named, _)| place < *named) {
-            facts.push(condition(test, &own));
             let mut strict = Vec::new();
             filtered(test, &mut strict);
-            facts.extend(strict.into_iter().filter_map(&own).map(|(name, _)| Condition::holds(name)));
+            let holds = strict.into_iter().filter_map(|e| table.own(e)).map(|(name, _)| Condition::holds(name)).collect::<Vec<_>>();
+            table.facts.push(condition(test, &|e| table.own(e)));
+            table.facts.extend(holds);
         }
-        let checks: Vec<Condition> = definitions.into_iter().map(|definition| condition(&parse_ref(definition), &own)).collect();
-        let held = held(&checks, &facts, outer);
-        out.extend(read.iter().filter(|e| own(e).is_some_and(|(name, _)| held.contains(&name))).map(|e| e.to_string()));
+        table.checks = definitions.into_iter().map(|definition| condition(&parse_ref(definition), &|e| table.own(e))).collect();
+        out.push(table);
     }
     out
+}
+
+/// The columns of a lone SELECT's list and those its expressions read (`refs`), each as the
+/// statement writes it, that the CHECKs of the table each is of hold to a value in every row the
+/// SELECT returns.
+pub(crate) fn columns(statement: &Statement, refs: &[String], keys: &Keys) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Some((_, s)) = lone_select(statement) else { return out };
+    let named: Vec<Expr> = s.projection.iter().filter_map(item_expr).map(|e| strip(e).clone()).chain(refs.iter().map(|r| parse_ref(r))).collect();
+    for table in read(statement, keys) {
+        let held = held(&table.checks, &table.facts, table.outer);
+        out.extend(named.iter().filter(|e| table.own(e).is_some_and(|(name, _)| held.contains(&name))).map(|e| e.to_string()));
+    }
+    out
+}
+
+/// The whole numbers the CHECKs of the tables a lone SELECT reads list for each of their columns its
+/// select list reads, as the statement writes it; where they are `tested`, but those its tests are FALSE of
+/// ([`rules::passing`]), with whether one was.
+pub(crate) fn listed(statement: &Statement, keys: &Keys, tested: bool) -> (HashMap<String, Vec<Literal>>, bool) {
+    let (mut out, mut narrowed) = (HashMap::new(), false);
+    let Some((_, s)) = lone_select(statement) else { return (out, narrowed) };
+    for table in read(statement, keys) {
+        let numbers = |values: &[Literal]| values.iter().all(|value| matches!(value, Literal::Number(_)));
+        let lists = rules::listed(&table.checks, |_, values| numbers(values));
+        let _ = sqlparser::ast::visit_expressions(&s.projection, |e| {
+            if let Some((name, _)) = table.own(e).filter(|_| !lists.is_empty()) {
+                if let Some((_, values)) = lists.iter().find(|(column, _)| *column == name) {
+                    let passing = rules::passing(&name, values.clone(), if tested { &table.facts } else { &[] });
+                    narrowed |= passing.len() < values.len();
+                    out.insert(e.to_string(), passing);
+                }
+            }
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+    }
+    (out, narrowed)
 }
 
 /// A CHECK or a WHERE as a condition of the table's row, whose columns `own` names.

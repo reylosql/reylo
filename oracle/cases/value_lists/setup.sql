@@ -1,0 +1,21 @@
+-- A value list is what a CHECK keeps a column to, and it survives whatever picks one of the values.
+create table orgs (id int primary key, status text not null check (status in ('draft', 'live', 'gone')), tier varchar(9) check (tier is null or tier in ('free', 'paid')), live smallint not null check (live in (0, 1)));
+create table notes (id int primary key, org_id int not null, status text check (status in ('live', 'gone')));
+insert into orgs (id, status, tier, live) values (1, 'draft', null, 0), (2, 'live', 'free', 1), (3, 'live', 'paid', 0), (4, 'gone', 'paid', 1);
+insert into notes (id, org_id, status) values (1, 1, 'live'), (2, 2, null), (3, 2, 'gone');
+create view live_orgs as select id, status, live from orgs where live = 1;
+create view feed_view as select 'org'::text as kind, status from orgs union all select 'note', status from notes;
+-- A char pads what it lists, a nondeterministic collation takes another string for one, and a table a
+-- user's `=` compares is no list the CHECK keeps.
+create table padded (id int primary key, code char(3) not null check (code in ('a', 'b')), name text not null);
+insert into padded values (1, 'a', 'x'), (2, 'b', 'y');
+create collation loose (provider = icu, locale = 'und-u-ka-shifted-ks-level1', deterministic = false);
+create table marks (id int primary key, mark text collate loose not null check (mark in ('ab', 'c')));
+insert into marks values (1, 'a-b'), (2, 'AB'), (3, 'c');
+-- A rule returns rows of its own, and a trigger on a view what it makes.
+create table ruled (id int primary key, status text not null check (status in ('on', 'off')));
+create table ruled_log (id int primary key, status text not null);
+create rule redirect as on insert to ruled do instead insert into ruled_log values (new.id, 'moved') returning ruled_log.*;
+-- A generated column is computed by each read.
+create table sized (id int primary key, n int not null check (n in (1, 2)), twice int generated always as (n * 2) stored check (twice in (2, 4)));
+insert into sized (id, n) values (1, 1), (2, 2);
