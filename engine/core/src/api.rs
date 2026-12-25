@@ -13,6 +13,7 @@
 use crate::database::Database;
 use crate::dialect::Dialect;
 use crate::host::{Holding, Host};
+use crate::kept::Readings;
 use crate::lex;
 use crate::types::{self, Cardinality, DialectVersion, ResultRows, StatementDescriptor, StatementKind, Type};
 use serde::de::DeserializeOwned;
@@ -499,9 +500,10 @@ impl Analysis {
 /// as its database reads a statement (a byte order mark as blank space), and refused where it holds
 /// none, before the database's own round. A replay hands over what its cache holds as `held`, with
 /// how many lookups may take from it, and gets back with the response how many took a held answer
-/// first ([`Host::taken`]), for a request that asks what `asks` asks ([`Asks`]).
-pub(crate) fn round<D: Database>(sql: &str, answers: &Answers<D::Describe>, held: Option<(Holding<'_, D::Describe>, usize)>, asks: Asks) -> (Response, usize) {
-    crate::stack::run(|| {
+/// first ([`Host::taken`]), for a request that asks what `asks` asks ([`Asks`]). `kept` is what the
+/// rounds before it worked out ([`crate::kept`]).
+pub(crate) fn round<D: Database>(sql: &str, answers: &Answers<D::Describe>, held: Option<(Holding<'_, D::Describe>, usize)>, asks: Asks, kept: &mut Readings) -> (Response, usize) {
+    crate::stack::run(|| kept.during(|| {
         let sql = unmarked(sql);
         let sql = sql.as_ref();
         if holds_no_statement(sql, D::DIALECT) {
@@ -518,7 +520,7 @@ pub(crate) fn round<D: Database>(sql: &str, answers: &Answers<D::Describe>, held
             other => other,
         };
         (response, host.taken())
-    })
+    }))
 }
 
 /// What every analysis of `sql` carries beside what its database's engine read: the prose of the
@@ -632,6 +634,12 @@ pub fn call<D: Database>(request: &str) -> String {
     crate::stack::run(|| call_here::<D>(request))
 }
 
+thread_local! {
+    /// The statement [`call`] was last asked a round of on this thread, with what its rounds read of
+    /// its texts: a host that replays over requests sends the statement again in each.
+    static LAST: std::cell::RefCell<(String, Readings)> = Default::default();
+}
+
 fn call_here<D: Database>(request: &str) -> String {
     let head = serde_json::from_str::<Head>(request).ok();
     let response = match head {
@@ -645,7 +653,13 @@ fn call_here<D: Database>(request: &str) -> String {
                 Ok(lexed) => Response::Lexed { lexed },
                 Err(e) => Response::Error { message: e.message },
             },
-            Ok(Request::Analyze { sql, answers, .. }) => round::<D>(&sql, &answers, None, Asks::Analysis).0,
+            Ok(Request::Analyze { sql, answers, .. }) => LAST.with(|last| {
+                let (text, kept) = last.take();
+                let mut kept = if text == sql { kept.of_texts() } else { Readings::default() };
+                let (response, _) = round::<D>(&sql, &answers, None, Asks::Analysis, &mut kept);
+                last.replace((sql, kept));
+                response
+            }),
             Err(e) => Response::Error { message: format!("bad request: {e}") },
         },
     };

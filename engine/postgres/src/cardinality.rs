@@ -74,31 +74,34 @@ use crate::resolution::{Kind, Operand};
 use crate::levels::{Columns, Level, Withs};
 use crate::pgtypes::oid;
 use syntax::postgres::protobuf::{self, node::Node as NodeEnum, SelectStmt};
+use reylo_engine_core::kept::{kept, kept_beside};
 use serde_json::Value;
 use std::cell::{LazyCell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// The shapes the build proves return exactly one row, for the diagnostic that refuses a
 /// middleware it cannot prove.
 pub const PROVABLE: &str = "a SELECT with no FROM and no WHERE, such as `SELECT EXISTS (SELECT 1 FROM org_members WHERE org_id = :org_id AND user_id = :auth.user_id) AS authorized` or `SELECT (SELECT role FROM org_members WHERE org_id = :org_id AND user_id = :auth.user_id) AS role`; or a SELECT whose select list calls an aggregate (count, sum, avg, min, max) outside a subquery and without OVER, such as `SELECT count(*) > 0 AS authorized FROM org_members WHERE org_id = :org_id AND user_id = :auth.user_id`. Either may start with a WITH. Neither may have GROUP BY, HAVING, LIMIT, OFFSET, UNION, INTERSECT, EXCEPT, or VALUES, or call a set-returning function such as generate_series or unnest outside a subquery";
 
 /// The catalog facts the proof needs and the parse tree cannot carry, all by name. The host
-/// answers the three queries below and the orchestration fills this in.
+/// answers the three queries below and the orchestration fills this in. Every statement of a proof
+/// reads them through its [`Catalog`].
 #[derive(Debug, Clone, Default)]
-pub struct Catalog {
+pub struct Facts {
     /// Function names with at least one entry in `pg_proc`.
     pub functions: HashSet<String>,
     /// Function names with at least one set-returning overload (`proretset`), in any schema.
     pub set_returning: HashSet<String>,
     /// Operator names some set-returning function implements, in any schema.
-    pub set_returning_operators: HashSet<String>,
+    pub set_returning_operators: Arc<HashSet<String>>,
     /// Names of set-returning functions one argument can call, in any schema: `(x).f` and `t.f` call `f` where `x` or `t` has no field of the name.
-    pub set_returning_attributes: HashSet<String>,
+    pub set_returning_attributes: Arc<HashSet<String>>,
     /// Field selections that may call a volatile function, or a user's or extension's,
     /// by name. None where the server refused the catalog question.
-    pub acting_attributes: Option<std::sync::Arc<HashSet<String>>>,
+    pub acting_attributes: Option<Arc<HashSet<String>>>,
     /// Per relation, the column lists of its unique keys: every unique, valid, non-partial index
     /// over plain columns. This is the fact [`at_most_one`] rests on, and it is a fact about the
     /// database rather than about the statement — adding an index makes a read provably single
@@ -142,7 +145,7 @@ pub struct Catalog {
     /// two values, as `current_setting('x')` does after a `set_config('x', …)` beside it.
     pub mutable: HashSet<String>,
     /// Operator names some function that is not immutable implements, in any schema.
-    pub mutable_operators: HashSet<String>,
+    pub mutable_operators: Arc<HashSet<String>>,
     /// Function names with an overload of a user's or an extension's, whose value the build
     /// cannot vouch for: an aggregate's may turn on the order it reads its rows in, and so may a
     /// function's whose body runs one.
@@ -156,11 +159,11 @@ pub struct Catalog {
     pub labelled: HashSet<String>,
     /// Operator names a user or an extension defined, as the trust check reports them: such an
     /// operator may be the one a comparison or an arithmetic resolves to, and may be volatile.
-    pub user_operators: HashSet<String>,
+    pub user_operators: Arc<HashSet<String>>,
     /// The built-in type names no user's cast function targets, as the trust check reports them,
     /// or `None` where the host did not ask. A cast to another type may call such a function,
     /// which may be volatile.
-    pub cast_targets: Option<HashSet<String>>,
+    pub cast_targets: Option<Arc<HashSet<String>>>,
     /// Every alias the whole statement gives a relation, to its name as `unique_keys` keys it, for
     /// a subquery proven on its own whose equality reads a column of an enclosing query
     /// (`u.id = p.author_id`): that column's type is the enclosing relation's. An alias the
@@ -195,6 +198,24 @@ pub struct Catalog {
     /// for a view every event it has no INSTEAD OF trigger for, as it hands such a write to a table
     /// whose triggers and rules this catalog did not read. RETURNING then gives any number of rows.
     pub rewritten: std::collections::HashMap<String, i32>,
+    /// Every column of each relation, in order, as [`COLUMNS_QUERY`] reports them: what says
+    /// which query a bare column name in a nested statement belongs to.
+    pub columns: Columns,
+    /// Per view, as named in `unique_keys`, its defining SELECT as `pg_get_viewdef` prints it:
+    /// read as a subquery, it gives the view the keys its statement keeps ([`output_keys`]). The
+    /// tables it reads are among the relations the rest of this catalog covers.
+    pub views: std::collections::HashMap<String, String>,
+    /// Per relation as named in `unique_keys`, its columns every row a scan of it reads holds a value
+    /// in: a valid `NOT NULL` through its inheritance tree. A key of these alone orders a relation's
+    /// rows totally ([`total_order`]), since no two rows share NULLs in it.
+    pub not_null: std::collections::HashMap<String, HashSet<String>>,
+}
+
+/// What a statement is proved under: the catalog's facts, which every statement nested in it shares,
+/// and where it stands among the statements around it, which is all a proof changes.
+#[derive(Debug, Clone, Default)]
+pub struct Catalog {
+    facts: Arc<Facts>,
     /// The names of the WITH queries of the statements enclosing the one being proven, which a
     /// subquery, a WITH query's body or a set operation's arm is proven on its own as: such a
     /// name read there unqualified is that WITH query, never the table of the same name.
@@ -206,7 +227,7 @@ pub struct Catalog {
     /// engine does not read (a recursive one, a MERGE, one that does not deparse) has no statement,
     /// and still hides an outer one of its name.
     /// The proof fills it in; a host leaves it empty.
-    pub enclosing_bodies: Vec<(String, Option<String>, Vec<String>, usize)>,
+    pub enclosing_bodies: Vec<Enclosing>,
     /// Whether the statement being proven is a subquery of another one, whose columns it may read
     /// (a `SUBQ` site, proven on its own). An aggregate over such columns alone
     /// belongs to that statement and leaves the subquery a row per row of its FROM, so a nested
@@ -214,24 +235,36 @@ pub struct Catalog {
     /// own, from `columns`. A host that sets this lists the enclosing statement's WITH queries in
     /// `enclosing_ctes` ([`with_queries`]).
     pub nested: bool,
-    /// Every column of each relation, in order, as [`COLUMNS_QUERY`] reports them: what says
-    /// which query a bare column name in a nested statement belongs to.
-    pub columns: Columns,
     /// The columns the rows the statement being proven builds may have ([`infer::row_fields`]), set
     /// where the proof starts from the statement's text; `None` for a statement nested in one the
     /// proof does not see, and for a view's defining statement.
     pub row_fields: Option<HashSet<String>>,
-    /// Per view, as named in `unique_keys`, its defining SELECT as `pg_get_viewdef` prints it:
-    /// read as a subquery, it gives the view the keys its statement keeps ([`output_keys`]). The
-    /// tables it reads are among the relations the rest of this catalog covers.
-    pub views: std::collections::HashMap<String, String>,
-    /// Per relation as named in `unique_keys`, its columns every row a scan of it reads holds a value
-    /// in: a valid `NOT NULL` through its inheritance tree. A key of these alone orders a relation's
-    /// rows totally ([`total_order`]), since no two rows share NULLs in it.
-    pub not_null: std::collections::HashMap<String, HashSet<String>>,
+}
+
+/// A WITH query in scope: its name, its statement's text, its column names, and how many names are in
+/// scope where it is written ([`Catalog::enclosing_bodies`]).
+type Enclosing = (String, Option<Arc<str>>, Vec<String>, usize);
+
+impl Deref for Catalog {
+    type Target = Facts;
+
+    fn deref(&self) -> &Facts {
+        &self.facts
+    }
+}
+
+impl std::ops::DerefMut for Catalog {
+    fn deref_mut(&mut self) -> &mut Facts {
+        Arc::make_mut(&mut self.facts)
+    }
 }
 
 impl Catalog {
+    /// `facts` for a statement that stands alone.
+    pub fn of(facts: Facts) -> Catalog {
+        Catalog { facts: Arc::new(facts), ..Catalog::default() }
+    }
+
     /// This catalog for a view's defining statement, which sees none of the WITH queries of the
     /// statement that reads the view.
     fn for_view(&self) -> Catalog {
@@ -265,7 +298,7 @@ impl Catalog {
         for (at, cte) in with.into_iter().flat_map(|w| w.ctes.iter().take(upto.unwrap_or(usize::MAX))).enumerate() {
             let Some(NodeEnum::CommonTableExpr(cte)) = cte.node.as_ref() else { continue };
             let text = match cte.ctequery.as_deref().and_then(|q| q.node.as_ref()) {
-                Some(body @ (NodeEnum::SelectStmt(_) | NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_))) if !recursive => deparse_statement(body),
+                Some(body @ (NodeEnum::SelectStmt(_) | NodeEnum::InsertStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::DeleteStmt(_))) if !recursive => written(body),
                 _ => None,
             };
             // Its statement sees the names before it.
@@ -500,7 +533,7 @@ pub const TRIGGERS_QUERY: RelationQuery = RelationQuery::new(concat!(
 /// returns NULL; a field's assignment leaves the record a row. A CALL can write either back through
 /// an INOUT parameter. A body the parser does not read says nothing.
 pub fn keeps_the_row(body: &str, events: i32) -> bool {
-    syntax::postgres::plpgsql::keeps_the_row(body, events & TRIGGER_ROW_DELETE == 0, events & TRIGGER_ROW_INSERT == 0)
+    *kept_beside("cardinality::keeps_the_row", body, &events, || syntax::postgres::plpgsql::keeps_the_row(body, events & TRIGGER_ROW_DELETE == 0, events & TRIGGER_ROW_INSERT == 0))
 }
 
 /// Whether part `k` is all of index `i`, which has no predicate, and is of a domain over `text`,
@@ -742,6 +775,9 @@ struct Answers {
     /// asked about is freed while it runs, and its address names it, and it alone, for the whole run.
     parsed: HashMap<String, Rc<crate::stack::Tree>>,
     inserted: HashMap<usize, Rc<SelectStmt>>,
+    /// The text of each WITH query's statement ([`written`]), by the statement's address: every
+    /// statement nested in the one that declares it is proved with it in scope.
+    written: HashMap<usize, Option<Arc<str>>>,
 }
 
 /// What an answer turns on, past what every proof of one public proof shares (the catalog's facts
@@ -755,7 +791,7 @@ struct Asked {
     reading: Reading,
     dialect: Dialect,
     enclosing_ctes: Vec<String>,
-    enclosing_bodies: Vec<(String, Option<String>, Vec<String>, usize)>,
+    enclosing_bodies: Vec<Enclosing>,
     nested: bool,
     row_fields: bool,
 }
@@ -842,6 +878,22 @@ fn inserted<T>(s: &SelectStmt, make: impl FnOnce() -> SelectStmt, f: impl FnOnce
             f(&statement)
         }
     }
+}
+
+/// The text of the statement `body` of a WITH query ([`deparse_statement`]), written once in each
+/// [`answering`] run.
+fn written(body: &NodeEnum) -> Option<Arc<str>> {
+    let key = body as *const NodeEnum as usize;
+    if let Some(text) = ANSWERS.with(|answers| answers.borrow().as_ref()?.written.get(&key).cloned()) {
+        return text;
+    }
+    let text: Option<Arc<str>> = deparse_statement(body).map(Arc::from);
+    ANSWERS.with(|answers| {
+        if let Some(answers) = answers.borrow_mut().as_mut() {
+            answers.written.insert(key, text.clone());
+        }
+    });
+    text
 }
 
 /// Prove that one rewritten statement (placeholders already `$n` or `?n`) returns exactly one
@@ -2759,7 +2811,7 @@ fn scalar_type(l: &protobuf::SubLink, catalog: &Catalog) -> Option<u32> {
 /// [`Catalog::enclosing_ctes`] before it proves a subquery of the statement on its own, so that a
 /// name the subquery reads is never taken for the table of the same name.
 pub fn with_queries(sql: &str) -> Vec<String> {
-    crate::stack::run(|| with_queries_here(sql))
+    kept("cardinality::with_queries", sql, || crate::stack::run(|| with_queries_here(sql))).as_ref().clone()
 }
 
 fn with_queries_here(sql: &str) -> Vec<String> {
@@ -2788,7 +2840,7 @@ fn with_queries_here(sql: &str) -> Vec<String> {
 /// [`Catalog::unique_keys`] keys it: what a host puts in [`Catalog::outer_aliases`] before it
 /// proves a subquery of the statement on its own. An alias given to two relations is left out.
 pub fn aliases(sql: &str) -> std::collections::HashMap<String, String> {
-    crate::stack::run(|| aliases_here(sql))
+    kept("cardinality::aliases", sql, || crate::stack::run(|| aliases_here(sql))).as_ref().clone()
 }
 
 fn aliases_here(sql: &str) -> std::collections::HashMap<String, String> {
@@ -4988,7 +5040,7 @@ mod tests {
     use super::*;
 
     fn catalog() -> Catalog {
-        let mut c = Catalog { acting_attributes: Some(Default::default()), ..Catalog::default() };
+        let mut c = Catalog::of(Facts { acting_attributes: Some(Default::default()), ..Facts::default() });
         c.unique_keys.insert("users".into(), vec![vec!["id".into()], vec!["email".into()]]);
         c.unique_keys.insert("posts".into(), vec![vec!["id".into()]]);
         for f in ["count", "lower", "abs", "floor"] {
@@ -5196,9 +5248,9 @@ mod tests {
         c.null_equals = true;
         assert!(at(&c, &null_post).is_err());
         // A `+` or a cast of a user's may give NULL a value.
-        c.user_operators.insert("+".into());
+        Arc::make_mut(&mut c.user_operators).insert("+".into());
         assert!(at(&c, &format!("{post} where u.id = p.author_id + 0")).is_err());
-        c.cast_targets = Some(HashSet::new());
+        c.cast_targets = Some(Default::default());
         assert!(at(&c, &format!("{post} where u.id = p.author_id::int8")).is_err());
     }
 
@@ -5384,17 +5436,17 @@ mod tests {
         assert_eq!(at("select id from users where email = 'a' || 'b'"), Ok(()));
         // A built-in spelling a user also defined may resolve to theirs.
         let mut shadowed = joined();
-        shadowed.user_operators.insert("||".into());
+        Arc::make_mut(&mut shadowed.user_operators).insert("||".into());
         assert!(at_most_one("select id from users where email = 'a' || 'b'", Dialect::Postgres, &Trust::default(), &shadowed).is_err());
         // A cast to a type a user's cast function targets may call it for each row; a literal's
         // cast reads the type's input function instead.
         let mut cast = joined();
-        cast.cast_targets = Some(HashSet::new());
+        cast.cast_targets = Some(Default::default());
         assert!(at_most_one("select email from users where id = (1 + 2)::int8", Dialect::Postgres, &Trust::default(), &cast).is_err());
         assert_eq!(at_most_one("select email from users where id = '7'::pg_catalog.int8", Dialect::Postgres, &Trust::default(), &cast), Ok(()));
         // The unqualified name may instead be a domain over a different type.
         assert!(at_most_one("select email from users where id = '7'::int8", Dialect::Postgres, &Trust::default(), &cast).is_err());
-        cast.cast_targets.as_mut().unwrap().insert("int8".into());
+        Arc::make_mut(cast.cast_targets.as_mut().unwrap()).insert("int8".into());
         assert_eq!(at_most_one("select email from users where id = '7'::int8", Dialect::Postgres, &Trust::default(), &cast), Ok(()));
     }
 
@@ -5658,7 +5710,7 @@ mod tests {
         bounds(&["code = B'01'", "code = x'1'", "n = B'01'"], &b, false);
         // A cast a user's function also makes, from another type, is still to the built-in type, and
         // of a parameter or a string runs none.
-        b.cast_targets = Some(HashSet::new());
+        b.cast_targets = Some(Default::default());
         bounds(&["code = $1::text"], &b, false);
         b.overloads = catalog_of(vec![says("casts from", oid::TEXT), vec![json!("cast from"), json!("text"), json!([oid::UUID]), json!(oid::TEXT), serde_json::Value::Null]]);
         bounds(&["code = $1::text", "code = 'x'::text"], &b, true);
@@ -5737,10 +5789,10 @@ mod tests {
     fn stock() -> Catalog {
         let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<HashSet<String>>();
         let key = |cols: &[&str]| vec![cols.iter().map(|c| c.to_string()).collect::<Vec<String>>()];
-        Catalog {
+        Catalog::of(Facts {
             functions: set(&["generate_series", "unnest", "count", "sum", "max", "abs", "lower"]),
             set_returning: set(&["generate_series", "unnest"]),
-            set_returning_operators: HashSet::new(),
+            set_returning_operators: Default::default(),
             acting_attributes: Some(Default::default()),
             unique_keys: [
                 ("todos".to_string(), key(&["id"])),
@@ -5749,8 +5801,8 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            ..Catalog::default()
-        }
+            ..Facts::default()
+        })
     }
 
     fn pg(sql: &str) -> Result<(), String> {
@@ -5836,7 +5888,7 @@ mod tests {
     #[test]
     fn an_attribute_may_be_a_call_of_a_set_returning_function() {
         let mut catalog = stock();
-        catalog.set_returning_attributes.insert("jsonb_object_keys".into());
+        Arc::make_mut(&mut catalog.set_returning_attributes).insert("jsonb_object_keys".into());
         let one = |sql: &str| exactly_one(sql, Dialect::Postgres, &Trust::default(), &catalog);
         refused(one("SELECT ('{}'::jsonb).jsonb_object_keys AS k"), "set-returning function", "field notation");
         refused(one("SELECT count(*) AS n, t.jsonb_object_keys AS k FROM t"), "set-returning function", "a qualified name");
@@ -5887,13 +5939,13 @@ mod tests {
         let mut catalog = stock();
         let with = |c: &Catalog, sql: &str| exactly_one(sql, Dialect::Postgres, &Trust::default(), c);
         assert_eq!(with(&catalog, "SELECT 1 ##> 3 AS x"), Ok(()), "an operator no set-returning function implements is a value");
-        catalog.set_returning_operators.insert("##>".into());
+        Arc::make_mut(&mut catalog.set_returning_operators).insert("##>".into());
         refused(with(&catalog, "SELECT 1 ##> 3 AS x"), "operator ##>", "##>");
         refused(with(&catalog, "SELECT abs(1 ##> 3) IS NOT NULL AS x"), "operator ##>", "nested ##>");
         assert_eq!(with(&catalog, "SELECT 1 + 1 AS x"), Ok(()));
-        catalog.set_returning_operators = ["<="].map(String::from).into_iter().collect();
+        catalog.set_returning_operators = Arc::new(["<="].map(String::from).into_iter().collect());
         refused(with(&catalog, "SELECT $1 BETWEEN 1 AND 2 AS x"), "operator <=", "between");
-        catalog.set_returning_operators = ["="].map(String::from).into_iter().collect();
+        catalog.set_returning_operators = Arc::new(["="].map(String::from).into_iter().collect());
         refused(with(&catalog, "SELECT $1 IN (SELECT 1) AS x"), "operator =", "in subquery");
         refused(with(&catalog, "SELECT $1 IS DISTINCT FROM 2 AS x"), "operator =", "distinct");
     }
@@ -6069,7 +6121,7 @@ mod tests {
             assert_eq!(pg_most(sql), Ok(()), "{sql}");
         }
         // SQLite reads the same rule; its negative LIMIT is no limit at all.
-        let catalog = Catalog { unique_keys: stock().unique_keys, ..Catalog::default() };
+        let catalog = Catalog::of(Facts { unique_keys: stock().unique_keys.clone(), ..Facts::default() });
         let most = |sql: &str| at_most_one(sql, Dialect::Sqlite, &Trust::default(), &catalog);
         assert_eq!(most("SELECT title FROM todos WHERE id = ?1 LIMIT 5"), Ok(()));
         assert_eq!(most("SELECT title FROM todos WHERE id = ?1 LIMIT ?2 OFFSET ?3"), Ok(()));
@@ -6269,7 +6321,7 @@ mod tests {
 
     #[test]
     fn the_same_proof_runs_on_sqlite_against_the_keys_sqlite_reports() {
-        let catalog = Catalog { unique_keys: stock().unique_keys, ..Catalog::default() };
+        let catalog = Catalog::of(Facts { unique_keys: stock().unique_keys.clone(), ..Facts::default() });
         let lite = |sql: &str| at_most_one(sql, Dialect::Sqlite, &Trust::default(), &catalog);
         assert_eq!(lite("SELECT title FROM todos WHERE id = ?1"), Ok(()));
         assert_eq!(lite("SELECT title FROM todos WHERE owner_id = ?1 LIMIT 1"), Ok(()));

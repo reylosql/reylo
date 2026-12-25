@@ -10,11 +10,16 @@
 //! ([`reylo_engine_core::literal::narrow`]).
 
 use syntax::postgres::protobuf::{a_const::Val, node::Node as N, AConst, Node, SelectStmt, SetOperation};
+use reylo_engine_core::kept::kept;
 use reylo_engine_core::literal::Literal;
 
 /// Each result column's literals, in order, where the statement's columns are its targets one
 /// for one (no `*`); `None` where it is no statement that returns rows of its own targets.
 pub fn columns(sql: &str) -> Option<Vec<Option<Vec<Literal>>>> {
+    kept("literals::columns", sql, || columns_here(sql)).as_ref().clone()
+}
+
+fn columns_here(sql: &str) -> Option<Vec<Option<Vec<Literal>>>> {
     let parsed = crate::stack::view(sql).ok()?;
     let [stmt] = parsed.protobuf.stmts.as_slice() else { return None };
     match stmt.stmt.as_deref()?.node.as_ref()? {
