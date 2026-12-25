@@ -1,1 +1,1 @@
-select d.*, json_length(d.doc) as size, e.* from docs d join events e on e.id = d.id
+select d.*, json_length(d.doc) as size, m.* from docs d join marks m on m.owner = d.id

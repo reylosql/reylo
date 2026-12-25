@@ -88,17 +88,17 @@ pub(crate) struct Traced<'s> {
 impl Traced<'_> {
     /// The column of `tables` a result column reads, with its table, where the prepare's origin of it
     /// is that column. `items` are those of the select list it may be ([`crate::mysql_names::items_at`]).
-    /// Not one a wildcard may spread from a view beside the origin's table: of a view MySQL
+    /// Not one a wildcard may spread from a view with a column of that name: of a view MySQL
     /// materializes, a wildcard's column names the view's base table with the view's own name for the
     /// column (`v.*` of `select other as doc from t group by …` names `t.doc`), as a derived table's
     /// does. A view's column the select list names has the view for its origin.
     pub(crate) fn origin<'t>(&self, tables: &'t mysql_tables::Tables, items: &[&ast::SelectItem], c: &crate::api::MysqlColumn) -> Option<(&'t Table, &'t Column)> {
-        let origin = c.org_table.as_deref()?;
-        let other_view = |name: &str| tables.get(name).is_some_and(|table| table.is_view() && table.origin != origin);
-        if !self.from.iter().any(|(_, table)| table.eq_ignore_ascii_case(origin)) || self.spread(items).into_iter().any(other_view) {
+        let (origin, name) = (c.org_table.as_deref()?, c.org_name.as_deref()?.to_ascii_lowercase());
+        let views = |table: &str| tables.get(table).is_some_and(|table| table.is_view() && table.origin != origin && table.column(&name).is_some());
+        if !self.from.iter().any(|(_, table)| table.eq_ignore_ascii_case(origin)) || self.spread(items).into_iter().any(views) {
             return None;
         }
-        tables.column(origin, c.org_name.as_deref()?)
+        tables.column(origin, &name)
     }
 
     /// The tables whose columns a wildcard among `items` may spread: the one it names, or every one.

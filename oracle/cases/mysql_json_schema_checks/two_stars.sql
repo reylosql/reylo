@@ -1,1 +1,1 @@
-select d.*, e.* from docs d join events e on e.id = d.id
+select d.*, m.* from docs d join marks m on m.owner = d.id

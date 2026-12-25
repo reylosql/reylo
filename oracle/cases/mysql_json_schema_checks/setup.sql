@@ -31,3 +31,6 @@ insert into right_side values (1, '7'), (2, '8');
 create table swaps (id int primary key, doc json, other json, state enum('on','off') not null, mode enum('auto','manual') not null, check (json_schema_valid('{"type":"integer"}', doc)), check (json_schema_valid('{"type":"string"}', other)));
 insert into swaps values (1, '1', '"o1"', 'on', 'auto'), (2, '2', '"o2"', 'off', 'manual');
 create view swapped as select id, other as doc, doc as other, mode as state, state as mode, count(*) as n from swaps group by id;
+-- A table that shares no column's name with the others, so that a wildcard of it can stand beside theirs.
+create table marks (owner int primary key, mark json, level enum('low','high') not null, check (json_schema_valid('{"type":"boolean"}', mark)));
+insert into marks values (1, 'true', 'low'), (2, 'false', 'high');
