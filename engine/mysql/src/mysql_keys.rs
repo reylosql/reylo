@@ -630,7 +630,9 @@ impl<'a> From<'a> {
         if q.with.is_some() || !modifiers.is_empty() {
             return false;
         }
-        let sub = From::read(s, &self.ctes, true, folded, self.keys);
+        // The subquery may be a copy that lives no longer than this call, which no answer kept by its place
+        // may outlive.
+        let sub = finding(|| From::read(s, &self.ctes, true, folded, self.keys));
         if sub.refused.is_some() || sub.merges_any() || !sub.items.iter().all(|it| matches!(it.source, Source::Table(_)) && !it.renamed) {
             return false;
         }

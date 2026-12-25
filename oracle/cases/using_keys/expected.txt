@@ -18,6 +18,12 @@ inner.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL), seats: int4
 left.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL), seats: int4? }
 left_by_its_right.sql: many (org: int4, id: int4) -> { name: text(¬NUL), seats: int4 }
 many_right.sql: many (org: int4, id: int4) -> { name: text(¬NUL), email: text(¬NUL) }
+merged_domain.sql: many () -> { n: int4, m: int4 }
+merged_in_derived.sql: many () -> { code: varchar(¬NUL) }
+merged_key.sql: many () -> { code: varchar(¬NUL), m: int4 }
+merged_natural.sql: many () -> { n: int4, m: int4 }
+merged_other_length.sql: many () -> { n: int4, m: int4 }
+merged_other_length_left.sql: at_most_one () -> { n: int4, m: int4? }
 natural.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL), seats: int4 }
 natural_beside_a_function.sql: many (org: int4, id: int4) -> { name: text(¬NUL), id: int4 }
 natural_left.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL), seats: int4? }
