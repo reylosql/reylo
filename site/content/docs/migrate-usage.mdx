@@ -609,6 +609,7 @@ Without that line, `reylo migrate deploy --dry-run` exits 1 on Postgres and MySQ
 - A full-table `update`, `insert … select`, or `create table … as` after an earlier lock on that table in the same file (such as `alter table`) holds that lock. Move the backfill to its own migration.
 - Table names may be schema-qualified or bare, quoted or unquoted, and sit in any `--` comment.
 - Uncertain locks and tables created by earlier pending migrations never ask. A real deploy checks this [only on MySQL](/docs/migrate/mysql#locks-table-copies-and-ddl-commits). If a new table takes an existing table's name, blocking it still fails. Adding comments leaves the lock checksum unchanged.
+- Keep `-- blocks writes:` lines that Reylo writes, even when one database's dry run doesn't report that table. Another database's partitions may still need them.
 
 On a large table, writes wait for as long as the copy takes. To avoid copying the table, add a new column and backfill it in batches. Swap the two in a later migration.
 
