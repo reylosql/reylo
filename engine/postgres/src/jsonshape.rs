@@ -2616,7 +2616,7 @@ impl ResolveCtx<'_> {
             Shape::Array { items, non_null, distinct, skips_nulls } => {
                 let (of, items_non_null) = self.node(items, &join(path, "[]"), unresolved);
                 if *skips_nulls && always_null(&of) {
-                    return (Type::new(Kind::Tuple(TupleType::default())), *non_null);
+                    return (reylo_engine_core::shape::empty_array(), *non_null);
                 }
                 (crate::postgres::with_distinct(Type::array(Slot::new(of, !items_non_null && !skips_nulls)), *distinct), *non_null)
             }
@@ -2631,6 +2631,9 @@ impl ResolveCtx<'_> {
                 }).collect();
                 if *skips_nulls {
                     elements.retain(|s| !always_null(&s.ty));
+                    if elements.is_empty() {
+                        return (reylo_engine_core::shape::empty_array(), *non_null);
+                    }
                 }
                 let len = elements.len();
                 if !*skips_nulls || !elements.iter().any(|s| s.nullable) {
@@ -4755,7 +4758,7 @@ mod tests {
             let columns = nulls.iter().enumerate().map(|(i, null)| column(&format!("a{i}"), oid::TEXT, "text", *null)).collect();
             let constants = nulls.iter().map(|null| null.then(Vec::new)).collect();
             let ty = resolve(&edited(sql).columns[0].1, &[Some(Outcome { columns, outer_join: false, present: None, built: Vec::new(), constants })], &registry, &[]).ty;
-            crate::types::Slot::non_null(ty.clone()).ty.check().unwrap();
+            ty.check().unwrap();
             ty.short()
         };
         for (sql, nulls, ty) in [
@@ -4766,8 +4769,8 @@ mod tests {
             ("jsonb_strip_nulls(jsonb_object_agg(u.id, NULL::text))", &[true], "json {  }"),
             ("jsonb_object_agg_strict(u.id, NULL::text)", &[true], "json {  }"),
             ("JSON_ARRAY(NULL, u.name)", &[true, false], "json (text(¬NUL))"),
-            ("JSON_ARRAY(NULL)", &[true], "json ()"),
-            ("JSON_ARRAYAGG(NULL::text)", &[true], "json ()"),
+            ("JSON_ARRAY(NULL)", &[true], "json never[]"),
+            ("JSON_ARRAYAGG(NULL::text)", &[true], "json never[]"),
             ("JSON_ARRAYAGG(NULL::text NULL ON NULL)", &[true], "json null?[]"),
         ] {
             assert_eq!(written(&format!("SELECT {sql} AS o FROM users u"), nulls), ty, "{sql}");

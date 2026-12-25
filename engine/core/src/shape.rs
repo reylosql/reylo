@@ -70,6 +70,11 @@ pub fn record(values: Slot) -> Type {
     Type::new(Kind::Struct(StructType { fields: Vec::new(), patterns: Vec::new(), extra: Some(Box::new(values)) }))
 }
 
+/// The type of an array that never holds an item, as one of NULLs alone is where they are left out.
+pub fn empty_array() -> Type {
+    Type::array(Slot::non_null(Type::never()))
+}
+
 /// The type of a value that is one of `members`, each JSON the statement builds: a union of them,
 /// where those that are the same but for the values a place in them lists are one, which lists the
 /// values of each there. `{ kind: 'card', id: int4 }` and `{ kind: 'bank', id: int4 }` are

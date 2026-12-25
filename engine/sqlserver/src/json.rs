@@ -447,13 +447,16 @@ pub fn resolve(shape: &Json, probes: &[Option<Vec<Described1>>]) -> (Type, bool)
         }
         Json::Array { items, nullable, skips_nulls } => {
             if *skips_nulls && **items == Json::Null {
-                return (Kind::Tuple(TupleType::default()).into(), *nullable);
+                return (reylo_engine_core::shape::empty_array(), *nullable);
             }
             let (ty, null) = resolve(items, probes);
             (Type::array(Slot::new(ty, null && !skips_nulls)), *nullable)
         }
         Json::Tuple { items, skips_nulls, nullable } => {
             let elements: Vec<(Type, bool)> = items.iter().filter(|i| !(*skips_nulls && **i == Json::Null)).map(|i| resolve(i, probes)).collect();
+            if elements.is_empty() && !items.is_empty() {
+                return (reylo_engine_core::shape::empty_array(), *nullable);
+            }
             // A NULL left out moves every value after it, so where one may be, the array is typed
             // by what any of its values may be.
             if *skips_nulls && elements.iter().any(|(_, null)| *null) {
@@ -584,7 +587,7 @@ mod tests {
         assert_eq!(typed("json_object('a': null)"), "{ a: null? }");
         assert_eq!(typed("json_object('a': null absent on null)"), "{  }");
         assert_eq!(typed("json_array(null, null null on null)"), "(null?, null?)");
-        assert_eq!(typed("json_array(null)"), "()");
+        assert_eq!(typed("json_array(null)"), "never[]");
         assert_eq!(typed("(select null as a, null as [b.c], json_object('e': null) as [d.e], null as [d.f] from t for json path)"), "({ d: { e: { e: null? } } })[]");
         assert_eq!(typed("(select null as a, null as [b.c] from t for json path, include_null_values)"), "({ a: null?, b: { c: null? } })[]");
     }
