@@ -28,7 +28,7 @@ use crate::infer::Trust;
 use crate::levels::{items, Columns, Level, Withs};
 use crate::pgtypes::oid;
 use crate::resolution::{Kind, Operand};
-use reylo_engine_core::literal::{any_of, Literal};
+use reylo_engine_core::literal::{any_of, same_values, Literal};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -47,17 +47,20 @@ struct Known {
     /// wherever it is computed: Postgres may compute an expression of a subquery again after the WHERE
     /// around it tested it, and a scalar subquery may then find another row.
     stable: bool,
+    /// Whether the values are those a table's CHECKs list for a column, passed on as they are: a constant
+    /// beside such a column is one of them.
+    listed: bool,
 }
 
 impl Known {
     fn of(value: Literal, ty: Option<u32>) -> Known {
-        Known { values: vec![value], ty, stable: true }
+        Known { values: vec![value], ty, stable: true, listed: false }
     }
 
     /// One of several, where one type reads each as it is.
     fn any(each: impl Iterator<Item = Option<Known>>) -> Option<Known> {
         let mut every = Vec::new();
-        let mut of = Known { values: Vec::new(), ty: None, stable: true };
+        let (mut of, mut lists) = (Known { values: Vec::new(), ty: None, stable: true, listed: false }, Vec::new());
         for known in each {
             let known = known?;
             of.ty = match (of.ty, known.ty) {
@@ -65,7 +68,12 @@ impl Known {
                 (Some(a), Some(b)) => Some(common(a, b)?),
             };
             of.stable &= known.stable;
+            lists.push(known.listed);
             every.push(Some(known.values));
+        }
+        if lists.contains(&true) {
+            let listed: HashSet<&Literal> = every.iter().zip(&lists).filter(|(_, listed)| **listed).flat_map(|(values, _)| values.iter().flatten()).collect();
+            of.listed = every.iter().flatten().flatten().all(|value| listed.contains(value));
         }
         of.values = any_of(every)?;
         // A string constant beside a value of another type is read as one of that type.
@@ -104,9 +112,6 @@ pub(crate) struct Reads<'c> {
     pub labels: &'c dyn Fn(u32) -> Option<Vec<String>>,
     /// Whether a WHERE leaves out the values it is FALSE of.
     pub tested: bool,
-    /// Whether a constant the statement writes is known to be itself, or only what a table's column holds
-    /// is known.
-    pub constants: bool,
 }
 
 /// Each result column's values, in order, and whether a WHERE left one out, where every column's place is
@@ -121,7 +126,7 @@ pub(crate) fn columns(sql: &str, reads: Reads) -> Option<(Vec<Values>, bool)> {
 /// and every such column lists the same. One of an array's elements is, where it is compared with each
 /// (`= any(:list)`).
 pub(crate) fn params(sql: &str, columns: &Columns, views: &HashMap<String, String>, trust: &Trust) -> HashMap<i32, Vec<Literal>> {
-    let reads = Reads { columns, views, written: &HashSet::new(), trust, labels: &|_| None, tested: false, constants: false };
+    let reads = Reads { columns, views, written: &HashSet::new(), trust, labels: &|_| None, tested: false };
     let relations = Relations { reads, views: RefCell::default(), tables: RefCell::default(), narrowed: Cell::new(false) };
     let mut compared = Compared::default();
     let Ok(parsed) = crate::stack::view(sql) else { return HashMap::new() };
@@ -163,7 +168,7 @@ impl Compared {
     fn note(&mut self, number: i32, values: Vec<Literal>) {
         let (count, known) = self.0.entry(number).or_insert_with(|| (0, Some(values.clone())));
         *count += 1;
-        *known = known.take().filter(|known| known.len() == values.len() && known.iter().all(|value| values.contains(value)));
+        *known = known.take().filter(|known| same_values(known, &values));
     }
 }
 
@@ -223,9 +228,10 @@ impl Relations<'_> {
         if let N::SelectStmt(s) = top {
             return Reader { relations: self, queries: RefCell::default(), known: RefCell::default() }.compare(s, scope, around, found);
         }
-        let Some((returning, from, with)) = crate::jsonshape::top_context(top) else { return };
+        let Some((_, from, with)) = crate::jsonshape::top_context(top) else { return };
         let reader = Reader { relations: self, queries: RefCell::default(), known: RefCell::default() };
-        let mut read: Vec<&Node> = returning.iter().collect();
+        // What a write returns may be a row a trigger or a rule made, so its RETURNING compares nothing.
+        let (mut read, mut sources): (Vec<&Node>, Vec<&Node>) = (Vec::new(), from.iter().collect());
         match top {
             N::InsertStmt(s) => {
                 if let Some(conflict) = s.on_conflict_clause.as_deref() {
@@ -235,6 +241,7 @@ impl Relations<'_> {
             N::UpdateStmt(s) => read.extend(s.target_list.iter().chain(s.where_clause.as_deref())),
             N::DeleteStmt(s) => read.extend(s.where_clause.as_deref()),
             N::MergeStmt(s) => {
+                sources = s.source_relation.as_deref().into_iter().collect();
                 read.extend(s.join_condition.as_deref());
                 for when in &s.merge_when_clauses {
                     let Some(N::MergeWhenClause(when)) = when.node.as_ref() else { continue };
@@ -250,9 +257,9 @@ impl Relations<'_> {
                 reader.compare(select, &scope, around, found);
             }
         }
-        let query = Rc::new(Query::over(returning, &from, None, scope, self.reads.columns, Some(top)));
+        let query = Rc::new(Query::over(&[], &from, None, scope, self.reads.columns, Some(top)));
         let within: Vec<Rc<Query>> = around.iter().cloned().chain([query]).collect();
-        from.iter().for_each(|item| reader.compare_from(item, &within, found));
+        sources.into_iter().for_each(|item| reader.compare_from(item, &within, found));
         read.into_iter().for_each(|node| reader.compare_in(node, &within, found));
     }
 }
@@ -325,7 +332,7 @@ impl<'q> Query<'q> {
                 Some(read)
             });
         }
-        Query { scope, level, items: items(from), columns: read, tests: filter.map(conjuncts_of).unwrap_or_default() }
+        Query { scope, level, items: items(from, write), columns: read, tests: filter.map(conjuncts_of).unwrap_or_default() }
     }
 
     /// The item of the FROM a column reference reads, and which of its columns.
@@ -419,14 +426,17 @@ impl<'q> Reader<'q, '_> {
 
     /// What a column of an item of the FROM holds in the rows the query's tests leave.
     fn shown(&self, query: &Query<'q>, item: usize, at: usize) -> Option<Known> {
-        let Reads { columns, views, written, trust, labels, tested, .. } = self.relations.reads;
+        let Reads { columns, views, written, trust, labels, tested } = self.relations.reads;
         let known = match (query.items.get(item)?.node.as_ref()?, query.level.relation_at(item)) {
             (N::RangeVar(_), Some(relation)) if written.contains(relation) => return None,
             (N::RangeVar(_), Some(relation)) if views.contains_key(relation) => self.relations.view(relation)?.get(at)?.clone()?,
             (N::RangeVar(_), Some(relation)) => {
                 let ty = columns.type_at(relation, at)?;
-                let values = self.relations.table(relation, at).or_else(|| Some(labels(ty)?.into_iter().map(Literal::Text).collect()))?;
-                Known { values, ty: Some(ty), stable: true }
+                let (values, listed) = match self.relations.table(relation, at) {
+                    Some(values) => (values, true),
+                    None => (labels(ty)?.into_iter().map(Literal::Text).collect(), false),
+                };
+                Known { values, ty: Some(ty), stable: true, listed }
             }
             (N::RangeVar(table), None) => {
                 let (select, scope) = query.scope.query(&table.relname)?;
@@ -469,20 +479,25 @@ impl<'q> Reader<'q, '_> {
     }
 
     /// The ON conditions of an item of the FROM of the innermost of `within`, and what its subqueries and
-    /// function calls hold. Only a LATERAL subquery reads the FROM it stands in.
+    /// function calls hold.
     fn compare_from(&self, item: &'q Node, within: &[Rc<Query<'q>>], found: &mut Compared) {
         let Some((query, around)) = within.split_last() else { return };
+        // A LATERAL subquery and a function read the items before theirs, and an ON its join's two sides
+        // alone: a name another item shows is a query's around it, where there is one.
         match item.node.as_ref() {
             Some(N::JoinExpr(join)) => {
                 [&join.larg, &join.rarg].into_iter().filter_map(|side| side.as_deref()).for_each(|side| self.compare_from(side, within, found));
-                join.quals.iter().for_each(|on| self.compare_in(on, within, found));
+                if let Some(on) = join.quals.as_deref().filter(|on| join.alias.is_none() && holds_param(on)) {
+                    let sides = Query::over(&[], std::slice::from_ref(item), None, query.scope.clone(), self.relations.reads.columns, None);
+                    self.compare_in(on, &around.iter().cloned().chain([Rc::new(sides)]).collect::<Vec<_>>(), found);
+                }
             }
-            Some(N::RangeSubselect(sub)) => {
+            Some(N::RangeSubselect(sub)) if !sub.lateral || around.is_empty() => {
                 if let Some(select) = sub.subquery.as_deref().and_then(crate::jsonshape::as_select) {
                     self.compare(select, &query.scope, if sub.lateral { within } else { around }, found);
                 }
             }
-            Some(N::RangeFunction(calls)) => calls.functions.iter().for_each(|call| self.compare_in(call, within, found)),
+            Some(N::RangeFunction(calls)) if around.is_empty() => calls.functions.iter().for_each(|call| self.compare_in(call, within, found)),
             _ => {}
         }
     }
@@ -517,18 +532,21 @@ impl<'q> Reader<'q, '_> {
         // A name is a column of the innermost query that has one.
         let names = fields(value).map(|names| names.into_iter().map(|name| name.map(String::from)).collect::<Vec<_>>());
         let read = within.iter().rev().find(|query| names.as_ref().is_none_or(|names| query.level.may_name(names)))?;
-        let known = self.expr(value, read)?;
-        let column = known.ty.filter(|column| strings(*column) && strings(ty))?;
+        let known = match value.node.as_ref()? {
+            // Each row of the query is compared with it.
+            N::SubLink(link) if link.sub_link_type != SubLinkType::ExprSublink as i32 => self.column(link.subselect.as_deref().and_then(crate::jsonshape::as_select)?, &read.scope, 0)?,
+            _ => self.expr(value, read)?,
+        };
+        let column = known.ty.filter(|column| known.listed && strings(*column) && strings(ty))?;
         let builtin = |operator: &&str| trust.resolves(Kind::Infix, operator, &[Operand::Is(column), Operand::Param(Some(ty))]).is_some();
-        (!known.values.is_empty() && operators.iter().all(builtin)).then_some(known.values)
+        operators.iter().all(builtin).then_some(known.values)
     }
 
     fn expr(&self, node: &'q Node, query: &Query<'q>) -> Option<Known> {
         let trust = self.relations.reads.trust;
         let any = |args: &'q [Node]| Known::any(args.iter().map(|arg| self.expr(arg, query)));
         match node.node.as_ref()? {
-            N::AConst(c) if c.isnull => Some(Known { values: Vec::new(), ty: None, stable: true }),
-            N::AConst(_) | N::TypeCast(_) | N::CollateClause(_) if !self.relations.reads.constants => None,
+            N::AConst(c) if c.isnull => Some(Known { values: Vec::new(), ty: None, stable: true, listed: false }),
             N::AConst(c) => {
                 let value = constant(c)?;
                 let ty = match (&value, c.val.as_ref()?) {
@@ -562,10 +580,11 @@ impl<'q> Reader<'q, '_> {
                     trust.resolves(Kind::Cast, name, &[Operand::Is(ty)]).filter(|_| keeps)?;
                 }
                 let values = known.values.into_iter().map(|value| cast_to(name, value)).collect::<Option<_>>()?;
-                Some(Known { values, ty: Some(target), stable: known.stable })
+                // A cast names the type a comparison is by, as one of an enum to `text` does.
+                Some(Known { values, ty: Some(target), stable: known.stable, listed: false })
             }
             // A comparison under a collation of the database's own may take two strings for one.
-            N::CollateClause(c) if trust.deterministic_only || matches!(crate::infer::builtin_name(&c.collname).as_deref(), Some("C" | "POSIX")) => self.expr(c.arg.as_deref()?, query),
+            N::CollateClause(c) if trust.deterministic_only || matches!(crate::infer::builtin_name(&c.collname).as_deref(), Some("C" | "POSIX")) => Some(Known { listed: false, ..self.expr(c.arg.as_deref()?, query)? }),
             N::CaseExpr(c) => {
                 let results = c.args.iter().map(|arm| match arm.node.as_ref()? {
                     N::CaseWhen(when) => self.expr(when.result.as_deref()?, query),
@@ -574,6 +593,7 @@ impl<'q> Reader<'q, '_> {
                 Some(Known { stable: false, ..Known::any(results.chain(c.defresult.as_deref().map(|otherwise| self.expr(otherwise, query))))? })
             }
             N::CoalesceExpr(c) => any(&c.args),
+            N::List(items) => any(&items.items),
             N::MinMaxExpr(m) => any(&m.args),
             N::AExpr(e) if e.kind == AExprKind::AexprNullif as i32 => {
                 let known = self.expr(e.lexpr.as_deref()?, query)?;
@@ -593,7 +613,8 @@ impl<'q> Reader<'q, '_> {
                     None if strings(ty) || (written && !matches!(ty, oid::NUMERIC | oid::FLOAT8)) => ty,
                     None => return None,
                 };
-                Some(Known { ty: Some(ty), stable: known.stable && written, ..known })
+                // It is compared by the collation of either operand.
+                Some(Known { ty: Some(ty), stable: known.stable && written, listed: false, ..known })
             }
             N::FuncCall(call) => {
                 let ([arg], name) = (call.args.as_slice(), crate::infer::builtin_name(&call.funcname)?) else { return None };
@@ -617,34 +638,41 @@ impl<'q> Reader<'q, '_> {
 /// that compare the two, and whether they compare each element of it. They are those every type with an
 /// order has, `=` and `<` among them, in each form the grammar writes them.
 fn comparisons(node: &Node) -> Vec<(&Node, &Node, Vec<&str>, bool)> {
-    const COMPARE: &[&str] = &["=", "<>", "<", "<=", ">", ">="];
+    let written = |name: &[Node]| -> Option<&'static str> {
+        let [name] = name else { return None };
+        let Some(N::String(name)) = name.node.as_ref() else { return None };
+        ["=", "<>", "<", "<=", ">", ">="].into_iter().find(|operator| *operator == name.sval)
+    };
+    let both = |left, right, operator| [(left, right, vec![operator], false), (right, left, vec![operator], false)];
     match node.node.as_ref() {
         Some(N::AExpr(e)) => {
             let (Some(left), Some(right)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) else { return Vec::new() };
-            let written = match e.name.as_slice() {
-                [name] => match name.node.as_ref() {
-                    Some(N::String(name)) => COMPARE.iter().find(|operator| **operator == name.sval).copied(),
-                    _ => None,
-                },
-                _ => None,
-            };
             let items = match right.node.as_ref() {
                 Some(N::List(list)) => list.items.as_slice(),
                 _ => &[],
             };
-            // Rows compared by an order compare their fields by it, as `=` does (`row_comparisons`).
-            let rows = match (left.node.as_ref(), right.node.as_ref()) {
-                (Some(N::RowExpr(left)), Some(N::RowExpr(right))) if left.args.len() == right.args.len() => Some(left.args.iter().zip(&right.args)),
-                _ => None,
-            };
-            match (AExprKind::try_from(e.kind), written) {
-                (Ok(AExprKind::AexprOp), Some(operator)) if rows.is_some() => rows.into_iter().flatten().flat_map(|(left, right)| [(left, right, vec![operator], false), (right, left, vec![operator], false)]).collect(),
-                (Ok(AExprKind::AexprOp | AExprKind::AexprDistinct | AExprKind::AexprNotDistinct | AExprKind::AexprNullif), Some(operator)) => vec![(left, right, vec![operator], false), (right, left, vec![operator], false)],
+            match (AExprKind::try_from(e.kind), written(&e.name)) {
+                // Rows compared by an order compare their fields by it, as `=` does (`row_comparisons`).
+                (Ok(AExprKind::AexprOp), Some(operator)) => match (left.node.as_ref(), right.node.as_ref()) {
+                    (Some(N::RowExpr(left)), Some(N::RowExpr(right))) if left.args.len() == right.args.len() => left.args.iter().zip(&right.args).flat_map(|(left, right)| both(left, right, operator)).collect(),
+                    _ => both(left, right, operator).into(),
+                },
+                (Ok(AExprKind::AexprDistinct | AExprKind::AexprNotDistinct), Some(operator)) => both(left, right, operator).into(),
+                // It hands back its first operand, which is another use of a parameter there.
+                (Ok(AExprKind::AexprNullif), Some(operator)) => vec![(left, right, vec![operator], false)],
                 (Ok(AExprKind::AexprOpAny | AExprKind::AexprOpAll), Some(operator)) => vec![(left, right, vec![operator], true)],
-                (Ok(AExprKind::AexprIn), Some(operator)) => items.iter().map(|item| (left, item, vec![operator], false)).collect(),
+                // One item's collation is every item's.
+                (Ok(AExprKind::AexprIn), Some(operator)) if !items.iter().any(|item| matches!(item.node, Some(N::CollateClause(_)))) => {
+                    items.iter().map(|item| (left, item, vec![operator], false)).chain([(right, left, vec![operator], false)]).collect()
+                }
                 (Ok(AExprKind::AexprBetween | AExprKind::AexprNotBetween | AExprKind::AexprBetweenSym | AExprKind::AexprNotBetweenSym), _) => items.iter().map(|item| (left, item, vec![">=", "<="], false)).collect(),
                 _ => Vec::new(),
             }
+        }
+        // `:s in (select …)` writes no operator.
+        Some(N::SubLink(link)) if link.sub_link_type == SubLinkType::AnySublink as i32 || link.sub_link_type == SubLinkType::AllSublink as i32 => {
+            let operator = if link.oper_name.is_empty() { Some("=") } else { written(&link.oper_name) };
+            link.testexpr.as_deref().zip(operator).map(|(test, operator)| (node, test, vec![operator], false)).into_iter().collect()
         }
         Some(N::CaseExpr(c)) => {
             let Some(value) = c.arg.as_deref() else { return Vec::new() };
@@ -655,6 +683,11 @@ fn comparisons(node: &Node) -> Vec<(&Node, &Node, Vec<&str>, bool)> {
         }
         _ => Vec::new(),
     }
+}
+
+/// Whether an expression, or a subquery in it, may hold a parameter.
+fn holds_param(node: &Node) -> bool {
+    matches!(node.node, Some(N::ParamRef(_) | N::SubLink(_))) || operands(node).into_iter().any(holds_param)
 }
 
 /// The expressions an expression is made of, outside the query of a subquery. A kind not read here hides
@@ -739,7 +772,7 @@ mod tests {
     use super::*;
 
     fn columns(sql: &str) -> Option<Vec<Values>> {
-        super::columns(sql, Reads { columns: &Columns::default(), views: &HashMap::new(), written: &HashSet::new(), trust: &Trust::default(), labels: &|_| None, tested: true, constants: true }).map(|(columns, _)| columns)
+        super::columns(sql, Reads { columns: &Columns::default(), views: &HashMap::new(), written: &HashSet::new(), trust: &Trust::default(), labels: &|_| None, tested: true }).map(|(columns, _)| columns)
     }
 
     fn shown(sql: &str) -> Vec<Option<Vec<String>>> {
@@ -799,6 +832,7 @@ mod tests {
             ])],
             vec![json!("notes"), json!(["id", "org_id", "status", "level"]), json!([23, 23, 25, 16700]), json!(vec![true; 4]), json!(false), json!([23, 23, 25, 16700]), json!(["status = ANY (ARRAY['live'::text, 'gone'::text])"])],
             vec![json!("feed"), json!(["id", "status", "live"]), json!([23, 25, 21]), json!(vec![true; 3]), json!(false), json!([23, 25, 21]), json!([])],
+            vec![json!("tasks"), json!(["id", "status"]), json!([23, 25]), json!([true, true]), json!(false), json!([23, 25]), json!([])],
             vec![json!("loop"), json!(["status"]), json!([25]), json!([true]), json!(false), json!([25]), json!([])],
         ]);
         let views = HashMap::from([("feed".to_string(), "SELECT id, status, live FROM orgs WHERE live = 1".to_string()), ("loop".to_string(), "SELECT status FROM loop".to_string())]);
@@ -809,7 +843,7 @@ mod tests {
     fn held(sql: &str) -> Vec<Option<Vec<String>>> {
         let (columns, views) = catalog();
         let trust = Trust::default();
-        written(super::columns(sql, Reads { columns: &columns, views: &views, written: &HashSet::from(["ruled".to_string()]), trust: &trust, labels: &|oid| (oid == 16700).then(|| vec!["low".into(), "high".into()]), tested: true, constants: true }).expect("columns").0)
+        written(super::columns(sql, Reads { columns: &columns, views: &views, written: &HashSet::from(["ruled".to_string()]), trust: &trust, labels: &|oid| (oid == 16700).then(|| vec!["low".into(), "high".into()]), tested: true }).expect("columns").0)
     }
 
     #[test]
@@ -827,6 +861,7 @@ mod tests {
             "status = $1", "$1 = o.status", "status <> $1", "status < $1", "status is distinct from $1", "status in ('live', $1)", "status between $1 and 'x'", "(id, status) > (1, $1)", "(id, status) = (1, $1)",
             "not (status = $1 or tier = 'free')", "case status when $1 then true end", "nullif(status, $1) is null", "status = $1 or $1 = status", "(select status from orgs limit 1) = $1", "coalesce(status, null) = $1",
             "exists (select from notes n where n.org_id = o.id and o.status = $1)", "id in (select id from feed where status = $1)", "exists (select from notes n join feed f on f.status = $1)", "id = (select count(*) filter (where status = $1) from orgs)",
+            "$1 in (status, status)", "$1 in (select status from orgs)", "$1 = any (select status from feed)", "coalesce(status, 'live') = $1",
         ] {
             assert_eq!(taken(&format!("select id from orgs o where {test}")), one(1, &status), "{test}");
         }
@@ -836,6 +871,9 @@ mod tests {
             "update orgs set tier = 'free' where status = $1", "delete from orgs o using notes n where n.id = o.id and o.status = $1", "insert into notes (id) select id from orgs where status = $1", "with gone as (delete from orgs where status = $1 returning id) select from gone",
             "with a as (select status as s from orgs), b as (select * from a union select tier from orgs where false) select s from a where s = $1", "select x.s from (select status from orgs) x (s) where x.s = $1", "select status from orgs group by status having status = $1 order by status = $1",
             "select id from orgs union all select id from orgs where status = $1", "select n.id from notes n, lateral (select id from orgs o where o.status = $1 and n.id = o.id) x",
+            // An ON reads its join's two sides alone, and a MERGE its source before its target.
+            "select from orgs o join (select 1 as b) g on status = $1 join tasks t on t.id = o.id",
+            "merge into tasks t using (select id, status from orgs) s on s.id = t.id when matched and s.status = $1 then delete", "merge into orgs o using tasks t on t.id = o.id and o.status = $1 when matched then delete",
         ] {
             assert_eq!(taken(sql), one(1, &status), "{sql}");
         }
@@ -844,10 +882,18 @@ mod tests {
         for test in [
             "status = $1::text", "status = $1 or $1 = 'all'", "status = $1 or $1 is null", "status = $1 or tier = $1", "status = $1 or id::text = $1", "status like $1", "status = $1 || ''", "status = coalesce($1, status)", "status::text = $1", "status = $1 collate \"C\"", "status collate \"C\" = $1",
             "case when id = 1 then 'a' else 'b' end = $1", "code = $1", "status = any(array[$1])", "exists (select from (select 'x' as status) n where status = $1)", "status operator(app.=) $1",
+            "nullif($1, status) = 'x'", "coalesce(status, 'none') = $1", "$1 in (status, tier || '')", "status in ($1, 'x' collate \"C\")", "nullif(status, 'x') = $1",
         ] {
             assert_eq!(taken(&format!("select id from orgs o where {test}")), [], "{test}");
         }
         assert_eq!(taken("select id, $1 as asked from orgs where status = $1"), []);
+        for sql in [
+            "merge into tasks t using (select id, status from orgs) s on s.id = t.id when matched and t.status = $1 then delete",
+            "select t.id from tasks t where exists (select from (select 1 as a) m join (select 1 as b) g on g.b = m.a and status = $1 join orgs p on p.id = g.b)",
+            "update orgs set tier = 'free' where id = 1 returning status = $1 as hit",
+        ] {
+            assert_eq!(taken(sql), [], "{sql}");
+        }
         assert_eq!(taken("select id from orgs where status = any($9::text[])"), []);
         assert_eq!(taken("with a as (select status from orgs union all select 'none') select from a where status = $1"), []);
     }

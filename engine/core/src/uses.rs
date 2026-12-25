@@ -27,7 +27,7 @@ use crate::api::{Analysis, Describe, Diagnostic, Param};
 use crate::dialect::Dialect;
 use crate::host::{Host, Lazy};
 use crate::lex::{Lexed, Style};
-use crate::literal::{narrow, Literal};
+use crate::literal::{narrow, same_values, Literal};
 use crate::types::{ArrayType, IntegerType, Kind, Slot, StringType, Type};
 use std::collections::{HashMap, HashSet};
 
@@ -317,7 +317,7 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
             Typing::Apart => {
                 let agreed = |same: &dyn Fn(&Param) -> bool| typed.len() == uses.len() && typed.iter().all(|(_, p)| same(p));
                 let first = &typed[0].1;
-                (first.identity.clone().filter(|_| agreed(&|p| p.identity == first.identity)), first.compared.clone().filter(|_| agreed(&|p| p.compared == first.compared)))
+                (first.identity.clone().filter(|_| agreed(&|p| p.identity == first.identity)), first.compared.clone().filter(|_| agreed(&|p| p.compared.as_deref().zip(first.compared.as_deref()).is_some_and(|(a, b)| same_values(a, b)))))
             }
         };
         // The narrowest use's parameter, with what any use adds: the comment of a column it is

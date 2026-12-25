@@ -2366,7 +2366,7 @@ impl<'a> Engine<'a> {
                     None
                 }
             };
-            let values = crate::literals::columns(sql, crate::literals::Reads { columns, views: &self.definitions.borrow(), written: &written, trust, labels: &labels, tested, constants: true });
+            let values = crate::literals::columns(sql, crate::literals::Reads { columns, views: &self.definitions.borrow(), written: &written, trust, labels: &labels, tested });
             let unread = unread.into_inner();
             if unread.is_empty() {
                 return Some(values);
