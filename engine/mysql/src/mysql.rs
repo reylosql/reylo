@@ -44,7 +44,7 @@ pub(crate) const VIEWS_QUERY: &str = "select table_schema, table_name, database(
 /// `metrics` and `session` on every server.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Views {
-    of: Vec<(String, String)>,
+    of: Arc<Vec<(String, String)>>,
     /// The session's database and how the server compares names: none where no view answered, or
     /// no database is in use.
     own: Option<crate::mysql_names::Current>,
@@ -57,7 +57,7 @@ impl Views {
     /// The views of [`VIEWS_QUERY`]'s rows, for a statement that reads `read`.
     pub(crate) fn from_rows(rows: &[Vec<Value>], read: Vec<(Option<String>, String)>) -> Views {
         Views {
-            of: rows.iter().filter_map(|row| Some((row.first().and_then(as_str)?.to_string(), row.get(1).and_then(as_str)?.to_string()))).collect(),
+            of: Arc::new(rows.iter().filter_map(|row| Some((row.first().and_then(as_str)?.to_string(), row.get(1).and_then(as_str)?.to_string()))).collect()),
             own: rows.first().and_then(|row| crate::mysql_names::Current::of(&[row.get(2..).unwrap_or_default().to_vec()])),
             read,
         }
@@ -5469,6 +5469,13 @@ mod tests {
         }
         for sql in ["select !0 = 1", "select !a + 1 from t", "select !a ^ 1 from t"] {
             assert!(matches!(item(sql), Expr::BinaryOp { left, .. } if matches!(*left, Expr::UnaryOp { op: ast::UnaryOperator::BangNot, .. })), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_holds_quotes_prints_as_it_was_written() {
+        for sql in ["SELECT `a``b`, `a````b`, `a\"b` FROM `t``````x` AS `'`", "SELECT 1 AS 'it''s', 2 AS 'it''''s'"] {
+            assert_eq!(parse_default(sql).unwrap().pop().unwrap().to_string(), sql);
         }
     }
 

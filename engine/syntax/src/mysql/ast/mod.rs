@@ -363,9 +363,10 @@ impl From<&str> for Ident {
 impl fmt::Display for Ident {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self.quote_style {
+            // The value is the name as read, so each quote in it is doubled: two names never print
+            // alike.
             Some(q) if q == '"' || q == '\'' || q == '`' => {
-                let escaped = value::escape_quoted_string(&self.value, q);
-                write!(f, "{q}{escaped}{q}")
+                write!(f, "{q}{}{q}", self.value.replace(q, &format!("{q}{q}")))
             }
             Some('[') => write!(f, "[{}]", self.value),
             None => f.write_str(&self.value),
