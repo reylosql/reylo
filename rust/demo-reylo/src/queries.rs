@@ -516,3 +516,28 @@ pub mod echo_int2vector {}
 /// `tsvector` with repeated positions normalizes to the highest weight per position.
 #[reylo::sql("select :tsv::tsvector as tsv")]
 pub mod echo_tsvector {}
+
+/// UUIDs in columns of bytes and of text, which the fields say they are.
+#[derive(Debug, PartialEq)]
+pub struct Link {
+    pub id: sqlx::types::Uuid,
+    pub legacy_id: sqlx::types::Uuid,
+    pub parent_id: Option<sqlx::types::Uuid>,
+}
+
+#[reylo::sql("insert into links (id, legacy_id, parent_id) values (:id, :legacy_id, :parent_id) returning id, legacy_id, parent_id")]
+pub mod add_link {
+    pub use super::Link as Row;
+    pub struct Params {
+        pub id: sqlx::types::Uuid,
+        pub legacy_id: sqlx::types::Uuid,
+    }
+}
+
+#[reylo::sql("select id, legacy_id from links")]
+pub mod link_ids {
+    #[derive(Debug)]
+    pub struct Row {
+        pub id: sqlx::types::Uuid,
+    }
+}

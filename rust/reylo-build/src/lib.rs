@@ -153,7 +153,8 @@ pub struct Overrides {
 #[doc(hidden)]
 pub enum RowOverride {
     /// The module names the crate's own struct `Row`, filled field by field: a column of an enum
-    /// through `reylo::Enum::cast`, any other through `Into`.
+    /// through `reylo::Enum::cast`, one of bytes or text into a `Uuid` as the UUID it holds, any other
+    /// through `Into`.
     Whole,
     Partial(Partial),
 }
@@ -344,8 +345,11 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         let own = row_partial.and_then(|p| p.fields.iter().find(|f| f.name == column.name));
         let mut convert = |at: Span| {
             let ident = format_ident!("__ReyloColumn{}", i, span = at);
-            column_traits.push(column_into(&ident, column, &shape.ty()));
-            quote_spanned!(at=> #ident::__reylo_from(#local))
+            let holds = shape.holds_uuid(&column.ty);
+            let uuid = holds.filter(|_| options.uuid);
+            column_traits.push(column_into(&ident, column, &shape.ty(), uuid, holds.is_some() && uuid.is_none()));
+            let fallible = uuid.map(|_| quote_spanned!(at=> ?));
+            quote_spanned!(at=> #ident::__reylo_from(#local)#fallible)
         };
         let (ty, value) = if whole_row {
             // The crate's struct: an enum through `reylo::Enum::cast`, whose type the field gives.
@@ -795,8 +799,12 @@ fn type_mismatch(description: String) -> String {
 
 /// The trait a field of the crate's own row takes `column` through, from `ty`, the column's own Rust
 /// type: implemented for each type `ty` converts into with `Into`, and refusing any other with one
-/// message naming the column, its type and the field's, where Rust's own would name neither.
-fn column_into(ident: &Ident, column: &Column, ty: &TokenStream) -> TokenStream {
+/// message naming the column, its type and the field's, where Rust's own would name neither. Where the
+/// column holds bytes or text that may be a UUID (`uuid`), a field declared a `Uuid` is one too, read
+/// from it: nothing in the schema says which column holds UUIDs, so the field does. No other fallible
+/// conversion is taken, so that an `i32` field over a `bigint` fails to compile, not to run. Such a
+/// column says so in its message, or with `needs_feature` which feature of reylo's reads one.
+fn column_into(ident: &Ident, column: &Column, ty: &TokenStream, uuid: Option<types::HoldsUuid>, needs_feature: bool) -> TokenStream {
     let shown = ty.to_string().replace(' ', "").replace("::reylo::sqlx::types::", "").replace("::std::string::", "").replace("::std::vec::", "").replace("::core::option::", "");
     // A type the module itself declares (a built JSON object's struct) is named only once the
     // module's names are settled, after this message is written: say the column's own type instead.
@@ -810,6 +818,14 @@ fn column_into(ident: &Ident, column: &Column, ty: &TokenStream) -> TokenStream 
         (format!("the column `{}` {reads}, which doesn't convert into", column.name), "a field of the crate's own `Row` takes its column through `Into`")
     };
     let message = type_mismatch(message);
+    let note = match (uuid, needs_feature) {
+        (Some(_), _) => format!("{note}; a `Uuid` field reads the UUID this one holds"),
+        (None, true) => format!("{note}; with reylo's `uuid` feature, a `Uuid` field reads the UUID this one holds"),
+        (None, false) => note.to_string(),
+    };
+    if let Some(uuid) = uuid {
+        return column_into_or_uuid(ident, column, ty, uuid, &message, &note);
+    }
     quote! {
         #[doc(hidden)]
         #[diagnostic::on_unimplemented(message = #message, note = #note)]
@@ -825,6 +841,57 @@ fn column_into(ident: &Ident, column: &Column, ty: &TokenStream) -> TokenStream 
                 ::core::convert::Into::into(value)
             }
         }
+    }
+}
+
+/// [`column_into`] where the column may hold a UUID. The trait's parameter tells the two impls apart,
+/// which Rust would otherwise take to overlap: a field's type picks the one that holds for it, since no
+/// bytes and no text convert into a `Uuid` with `Into`.
+fn column_into_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, uuid: types::HoldsUuid, message: &str, note: &str) -> TokenStream {
+    let name = &column.name;
+    let read = match uuid {
+        types::HoldsUuid::Bytes => quote!(::reylo::__private::uuid_of_bytes),
+        types::HoldsUuid::Text => quote!(::reylo::__private::uuid_of_text),
+    };
+    let one = quote!(::reylo::sqlx::types::Uuid);
+    let impls = if column.nullable {
+        quote! {
+            impl #ident<#one> for ::core::option::Option<#one> {
+                fn __reylo_from(value: #ty) -> ::reylo::sqlx::Result<Self> {
+                    value.map(|value| #read(value, #name, SQL)).transpose()
+                }
+            }
+        }
+    } else {
+        quote! {
+            impl #ident<#one> for #one {
+                fn __reylo_from(value: #ty) -> ::reylo::sqlx::Result<Self> {
+                    #read(value, #name, SQL)
+                }
+            }
+            impl #ident<#one> for ::core::option::Option<#one> {
+                fn __reylo_from(value: #ty) -> ::reylo::sqlx::Result<Self> {
+                    #read(value, #name, SQL).map(::core::option::Option::Some)
+                }
+            }
+        }
+    };
+    quote! {
+        #[doc(hidden)]
+        #[diagnostic::on_unimplemented(message = #message, note = #note)]
+        trait #ident<__Via>: ::core::marker::Sized {
+            fn __reylo_from(value: #ty) -> ::reylo::sqlx::Result<Self>;
+        }
+        #[diagnostic::do_not_recommend]
+        impl<__Field> #ident<()> for __Field
+        where
+            #ty: ::core::convert::Into<__Field>,
+        {
+            fn __reylo_from(value: #ty) -> ::reylo::sqlx::Result<__Field> {
+                ::core::result::Result::Ok(::core::convert::Into::into(value))
+            }
+        }
+        #impls
     }
 }
 
@@ -1314,5 +1381,32 @@ mod tests {
         assert!(overridden.contains("theparameter`events`isalistofrows,andtakesa`Vec`ofvaluesserdewrites,not`{Self}`"), "{overridden}");
         assert!(overridden.contains("impl<T:::reylo::serde::Serialize>__ReyloParam1forT{typeBound=::reylo::__private::JsonText;"), "{overridden}");
         assert!(overridden.contains("theparameter`one`isarow,andtakesavalueserdewrites,not`{Self}`"), "{overridden}");
+    }
+
+    /// Of the fallible conversions, a declared field takes one: a UUID from the bytes or the text that
+    /// holds it, with the `uuid` feature. Every other field converts with `Into` or fails to compile.
+    #[test]
+    fn a_declared_row_reads_a_uuid_from_bytes_or_text_and_takes_no_other_fallible_conversion() {
+        let read = |dialect, uuid: bool, ty: serde_json::Value, nullable: bool| {
+            let analysis = serde_json::json!({ "columns": [{ "name": "id", "type": ty, "nullable": nullable }], "cardinality": "many", "params": [], "rewritten": { "sql": "select id from t", "order": [] } });
+            let overrides = super::Overrides { row: Some(super::RowOverride::Whole), ..Default::default() };
+            super::module(dialect, super::Options { uuid, ..Default::default() }, &analysis, Span::call_site(), &overrides, false).unwrap().tokens.to_string().replace(' ', "")
+        };
+        let (bytes, text) = (serde_json::json!({ "kind": "bytes", "label": "binary(16)" }), serde_json::json!({ "kind": "string", "label": "char(36)" }));
+        let one = "::reylo::sqlx::types::Uuid";
+        for (dialect, ty, from) in [(super::Dialect::Mysql, &bytes, "uuid_of_bytes"), (super::Dialect::Mysql, &text, "uuid_of_text"), (super::Dialect::Postgres, &text, "uuid_of_text"), (super::Dialect::Sqlite, &bytes, "uuid_of_bytes")] {
+            let module = read(dialect, true, ty.clone(), false);
+            assert!(module.contains(&format!("impl__ReyloColumn0<{one}>for{one}{{")) && module.contains(&format!("impl__ReyloColumn0<{one}>for::core::option::Option<{one}>{{")), "{module}");
+            assert!(module.contains(&format!("::reylo::__private::{from}(value,\"id\",SQL)")) && module.contains("id:__ReyloColumn0::__reylo_from(__reylo_0)?"), "{module}");
+            // A column that may be NULL needs an `Option`.
+            let module = read(dialect, true, ty.clone(), true);
+            assert!(!module.contains(&format!("<{one}>for{one}{{")) && module.contains(&format!("<{one}>for::core::option::Option<{one}>{{")), "{module}");
+            let module = read(dialect, false, ty.clone(), false);
+            assert!(!module.contains("Uuid>") && module.contains("withreylo's`uuid`feature"), "{module}");
+        }
+        for ty in [serde_json::json!({ "kind": "integer", "bits": 64, "label": "bigint" }), serde_json::json!({ "kind": "geometry", "label": "geometry" }), serde_json::json!({ "kind": "json", "label": "json" })] {
+            let module = read(super::Dialect::Mysql, true, ty, false);
+            assert!(module.contains("trait__ReyloColumn0{") && !module.contains("Uuid"), "{module}");
+        }
     }
 }

@@ -408,6 +408,7 @@ sqlx stores a `Uuid` as 16 bytes. How other `UUID` columns work:
 - **Text.** With `check (typeof(id) = 'text')`, a parameter is a `&str`. Write it as the column does, since `'019A'` and `'019a'` don't match. Keep the hyphens: SQLite can turn text such as `'12e10'` into a number, which the check refuses.
 - **No check.** A parameter needs a cast to the stored form: `cast(:id as blob)` or `cast(:id as text)`. The other form matches no rows. SQLite reports no error.
 - **A cast to `uuid`.** SQLite takes `:id::uuid` as text. Leave the cast out beside a column of bytes.
+- **`BLOB` and `TEXT` columns.** Declare the field: `pub struct Row { pub id: uuid::Uuid }`. Do the same in `Params` for a parameter ([Results](/docs/rust#results)).
 - **Anything else.** A number, or bytes or text that aren't a UUID, is an error when the row is read.
 
 </Rust>

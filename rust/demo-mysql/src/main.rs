@@ -2,6 +2,8 @@
 //! `DATABASE_URL` names, which `schema.sql` fills. Each `let` names the type the macro gave, so
 //! building this crate is the check; running it shows the rows.
 
+use sqlx::types::Uuid;
+
 #[reylo::sql("select u.name, p.title from users u left join posts p on p.author_id = u.id order by u.name, p.id")]
 mod names_and_titles {}
 
@@ -67,6 +69,51 @@ mod get_place {}
 
 #[reylo::sql("update places set pin = :pin, shape = :shape where id = :id")]
 mod set_place {}
+
+/// UUIDs in columns of bytes and of text, which nothing in the schema says they are: the fields do.
+#[derive(Debug, PartialEq)]
+pub struct Session {
+    pub id: Uuid,
+    pub legacy_id: Uuid,
+    pub parent_id: Option<Uuid>,
+}
+
+#[reylo::sql("insert into sessions (id, legacy_id, parent_id) values (:id, :legacy_id, :parent_id)")]
+mod add_session {
+    pub struct Params {
+        pub id: crate::Uuid,
+        pub legacy_id: crate::Uuid,
+        pub parent_id: Option<crate::Uuid>,
+    }
+}
+
+#[reylo::sql("select id, legacy_id, parent_id from sessions where id = :id")]
+mod get_session {
+    pub use crate::Session as Row;
+    pub struct Params {
+        pub id: crate::Uuid,
+    }
+}
+
+/// Some of the fields, one of them of a column that is never NULL as an `Option`.
+#[reylo::sql("select id, legacy_id, parent_id from sessions where legacy_id = :legacy_id")]
+mod sessions_by_legacy_id {
+    pub struct Row {
+        pub id: Option<crate::Uuid>,
+        pub parent_id: Option<crate::Uuid>,
+    }
+}
+
+#[reylo::sql("update sessions set parent_id = unhex(:parent) where id = :id")]
+mod set_parent {}
+
+/// The bytes `uuid_to_bin(x, 1)` reorders, put back by the statement.
+#[reylo::sql("select bin_to_uuid(uuid_to_bin(:id, 1), 1) as id")]
+mod swapped {
+    pub struct Row {
+        pub id: Option<crate::Uuid>,
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
@@ -190,5 +237,20 @@ async fn main() -> Result<(), sqlx::Error> {
     tx.rollback().await?;
     assert_eq!((changed, reread.pin, reread.shape), (1, pin, shape));
     println!("13. geometry    {} bytes", place.pin.len());
+
+    let mut tx = pool.begin().await?;
+    let (id, legacy_id, parent_id) = (Uuid::from_u128(0x019a6b2c3d4e7f809a1b2c3d4e5f6071), Uuid::from_u128(7), Uuid::from_u128(8));
+    add_session::Query { id, legacy_id, parent_id: Some(parent_id) }.run(&mut *tx).await?;
+    add_session::Query { id: parent_id, legacy_id, parent_id: None }.run(&mut *tx).await?;
+    assert_eq!(get_session::Query { id }.run(&mut *tx).await?, Some(Session { id, legacy_id, parent_id: Some(parent_id) }));
+    assert_eq!(get_session::Query { id: parent_id }.run(&mut *tx).await?, Some(Session { id: parent_id, legacy_id, parent_id: None }));
+    let rows = sessions_by_legacy_id::Query { legacy_id: &legacy_id.to_string() }.run(&mut *tx).await?;
+    assert_eq!(rows.iter().filter_map(|row| row.id).collect::<std::collections::HashSet<_>>(), [id, parent_id].into());
+    set_parent::Query { parent: "0102", id: id.as_bytes().to_vec() }.run(&mut *tx).await?;
+    let error = get_session::Query { id }.run(&mut *tx).await.unwrap_err().to_string();
+    assert!(error.contains(r#"column parent_id: the column holds 2 bytes, and a UUID is 16, in the query `select id, legacy_id"#), "{error}");
+    assert_eq!(swapped::Query { id: &id.to_string() }.run(&mut *tx).await?.id, Some(id));
+    tx.rollback().await?;
+    println!("14. uuids       {error}");
     Ok(())
 }

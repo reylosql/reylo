@@ -192,6 +192,24 @@ pub mod __private {
         })
     }
 
+    /// The UUID a column of bytes holds, for a field of the crate's own row declared a `Uuid`: an error
+    /// that names the column and the query where it holds none.
+    #[cfg(feature = "uuid")]
+    pub fn uuid_of_bytes(value: Vec<u8>, column: &str, sql: &str) -> sqlx::Result<::uuid::Uuid> {
+        ::uuid::Uuid::from_slice(&value).map_err(|_| no_uuid(format!("holds {} bytes, and a UUID is 16", value.len()), column, sql))
+    }
+
+    /// The UUID a column of text holds, as [`uuid_of_bytes`].
+    #[cfg(feature = "uuid")]
+    pub fn uuid_of_text(value: String, column: &str, sql: &str) -> sqlx::Result<::uuid::Uuid> {
+        ::uuid::Uuid::try_parse(&value).map_err(|_| no_uuid(format!("holds {value:?}, which is no UUID"), column, sql))
+    }
+
+    #[cfg(feature = "uuid")]
+    fn no_uuid(holds: String, column: &str, sql: &str) -> sqlx::Error {
+        sqlx::Error::ColumnDecode { index: column.to_string(), source: format!("the column {holds}, in the query `{sql}`").into() }
+    }
+
     /// The statement's one row: none is sqlx's `RowNotFound`, and a second an [`crate::UnexpectedRow`].
     pub async fn exactly_one<R>(rows: BoxStream<'_, sqlx::Result<R>>, sql: &'static str) -> sqlx::Result<R> {
         at_most_one(rows, sql).await?.ok_or(sqlx::Error::RowNotFound)

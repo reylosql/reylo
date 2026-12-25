@@ -25,6 +25,11 @@ create table sessions (
   legacy_id uuid not null,
   seen_at timestamptz not null check (typeof(seen_at) = 'text')
 );
+create table links (
+  id blob primary key not null,
+  legacy_id text not null,
+  parent_id blob
+);
 insert into users (id, name, nickname, score, active, visits, avatar) values (1, 'ada', null, 9.5, 1, 12, x'00ff'), (2, 'bob', 'bobby', 3.25, 0, 3, null);
 insert into posts (author_id, title) values (1, 'hello'), (1, 'again');
 insert into events values (1, '2026-12-20', '17:37:47.5', '2026-12-20 17:37:47', '2026-12-20T18:37:47+01:00', null), (2, '2026-12-21', '09:00', '2026-12-21T09:00:00Z', '2026-12-21 09:00:00', 1797843600);

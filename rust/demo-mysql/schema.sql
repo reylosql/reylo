@@ -18,6 +18,11 @@ create table posts (
   title varchar(100) not null,
   foreign key (author_id) references users (id)
 );
+create table sessions (
+  id binary(16) primary key,
+  legacy_id char(36) not null,
+  parent_id varbinary(16)
+);
 -- A JSON column a CHECK holds to a JSON Schema, which types it field by field.
 create table settings (
   user_id bigint unsigned primary key,

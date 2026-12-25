@@ -573,6 +573,7 @@ dependencies = [
  "reylo",
  "sqlx 0.9.1",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

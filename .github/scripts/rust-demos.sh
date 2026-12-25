@@ -331,6 +331,20 @@ pub mod narrow_user {
     pub use super::NarrowUser as Row;
 }
 EOF
+# A column of bytes or text is read into a Uuid and into nothing else it doesn't convert into: a type
+# with a fallible conversion, as an i32 from a BIGINT, fails to compile, not to run.
+row_refuses bytes_into_text demo-mysql "$mysql/rust_demo" "$mysql_main" 'the column `id` reads as `Vec<u8>`, which doesn'"'"'t convert into `(std::string::)?String`' <<'EOF'
+#[reylo::sql("select id from sessions")]
+mod session_text {
+    pub struct Row { pub id: String }
+}
+EOF
+row_refuses integer_into_narrower demo-mysql "$mysql/rust_demo" "$mysql_main" 'the column `id` reads as `u64`, which doesn'"'"'t convert into `i32`' <<'EOF'
+#[reylo::sql("select id from users")]
+mod user_ids {
+    pub struct Row { pub id: i32 }
+}
+EOF
 # A shape's braces must not keep rustc from substituting the field's type.
 row_refuses json_into_plain demo-sqlite sqlite:demo.db rust/demo-sqlite/src/main.rs 'the column `profile` is json \{ id: int64 \}, which doesn'"'"'t convert into `(std::string::)?String`' <<'EOF'
 #[reylo::sql("select json_object('id', id) as profile from users")]

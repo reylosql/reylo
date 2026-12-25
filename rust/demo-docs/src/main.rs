@@ -84,6 +84,13 @@ pub mod find_member {
     pub use crate::Member as Row;
 }
 
+// A UUID kept as bytes.
+#[reylo::sql("select id, user_name from sessions where id = :id")]
+pub mod get_session {
+    pub struct Params { pub id: uuid::Uuid }
+    pub struct Row { pub id: uuid::Uuid } // a bytea, BINARY(16), or CHAR(36) column
+}
+
 // Your own methods.
 #[reylo::sql("select id, name, email from users where id = :id::int")]
 pub mod get_contact {
@@ -173,6 +180,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (_, _, whole): (i32, String, UserRole) = (found.id, found.name, found.role);
     assert_eq!((role, whole.label()), (Role::Member, "admin"));
     println!("own types   {role:?} {}", whole.label());
+
+    let id: uuid::Uuid = "019a6b2c-3d4e-7f80-9a1b-2c3d4e5f6071".parse().expect("a uuid");
+    let session = get_session::Query { id }.run(&pool).await?.expect("ada's session");
+    let read: uuid::Uuid = session.id;
+    assert_eq!((read, session.user_name.as_str()), (id, "ada"));
+    println!("uuids       {read}");
 
     let contact = get_contact::Query { id: 2 }.run(&pool).await?.expect("bob");
     println!("methods     {}", contact.label());

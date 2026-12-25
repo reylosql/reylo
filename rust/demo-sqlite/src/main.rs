@@ -64,6 +64,31 @@ mod add_session {}
 #[reylo::sql("select id, legacy_id, seen_at from sessions where id = :id and seen_at <= :now")]
 mod get_session {}
 
+/// UUIDs in columns declared `BLOB` and `TEXT`, which the fields say they are.
+#[derive(Debug, PartialEq)]
+pub struct Link {
+    pub id: Uuid,
+    pub legacy_id: Uuid,
+    pub parent_id: Option<Uuid>,
+}
+
+#[reylo::sql("insert into links (id, legacy_id, parent_id) values (:id, :legacy_id, :parent_id) returning id, legacy_id, parent_id")]
+mod add_link {
+    pub use crate::Link as Row;
+    pub struct Params {
+        pub id: crate::Uuid,
+        pub legacy_id: crate::Uuid,
+    }
+}
+
+#[reylo::sql("select id, legacy_id from links")]
+mod links {
+    #[derive(Debug)]
+    pub struct Row {
+        pub legacy_id: crate::Uuid,
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     // The file the macro read at compile time, wherever the demo is run from.
@@ -154,5 +179,14 @@ async fn main() -> Result<(), sqlx::Error> {
     assert!(error.contains("CHECK constraint failed"), "{error}");
     tx.rollback().await?;
     println!("12. uuids       {session:?}, {error}");
+
+    let mut tx = pool.begin().await?;
+    let link = add_link::Query { id, legacy_id: legacy, parent_id: Some(legacy.as_bytes().to_vec()) }.run(&mut *tx).await?;
+    assert_eq!(link, Link { id, legacy_id: legacy, parent_id: Some(legacy) });
+    sqlx::query("update links set legacy_id = 'job-1'").execute(&mut *tx).await?;
+    let error = links::Query.run(&mut *tx).await.unwrap_err().to_string();
+    assert!(error.contains(r#"column legacy_id: the column holds "job-1", which is no UUID, in the query `select id, legacy_id from links`"#), "{error}");
+    tx.rollback().await?;
+    println!("13. links       {link:?}, {error}");
     Ok(())
 }
