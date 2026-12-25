@@ -636,7 +636,8 @@ pub fn call<D: Database>(request: &str) -> String {
 
 thread_local! {
     /// The statement [`call`] was last asked a round of on this thread, with what its rounds read of
-    /// its texts: a host that replays over requests sends the statement again in each.
+    /// its texts alone: a host that replays over requests sends the statement again in each, and its
+    /// answers may be others.
     static LAST: std::cell::RefCell<(String, Readings)> = Default::default();
 }
 
@@ -655,9 +656,9 @@ fn call_here<D: Database>(request: &str) -> String {
             },
             Ok(Request::Analyze { sql, answers, .. }) => LAST.with(|last| {
                 let (text, kept) = last.take();
-                let mut kept = if text == sql { kept.of_texts() } else { Readings::default() };
+                let mut kept = if text == sql { kept } else { Readings::default() };
                 let (response, _) = round::<D>(&sql, &answers, None, Asks::Analysis, &mut kept);
-                last.replace((sql, kept));
+                last.replace((sql, kept.of_texts()));
                 response
             }),
             Err(e) => Response::Error { message: format!("bad request: {e}") },
