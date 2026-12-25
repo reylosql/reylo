@@ -3,17 +3,15 @@
 
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
 
 pub use syntax::postgres::ParseResult as Parsed;
 pub use reylo_engine_core::stack::{host, nested, run, MAX_DEPTH, STACK_BYTES};
-use reylo_engine_core::kept::kept;
 
 /// An owned copy of the tree of `sql`, for a caller that changes it or takes it apart, and for a
 /// host that reads the tree itself: a copy of the one the engine's own passes share, which costs a
 /// fraction of the parse.
 pub fn parse(sql: &str) -> syntax::postgres::Result<Parsed> {
-    view(sql).map(|tree| Parsed::clone(&tree))
+    view(sql).map(|tree| tree.parsed.clone())
 }
 
 /// Parse `sql`, on the engine's stack, with its row comparisons read as the scalar comparisons
@@ -24,12 +22,11 @@ pub fn parse(sql: &str) -> syntax::postgres::Result<Parsed> {
 /// less stack per level.
 ///
 /// An analysis reads one statement, and each probe of it, many times over, and a host replays it
-/// round after round, so each is parsed once while the statement is analyzed ([`kept`]), and every
-/// reader of the same text shares its tree; [`parse`] copies one out. A tree's JSON
-/// ([`Tree::json`]) takes several times what the tree does, so it is kept for the last texts read
-/// alone.
+/// round after round, so the trees of the last statements read are kept by their text, each with
+/// its JSON once a reader asks for it ([`Tree::json`]), and every reader of the same text shares
+/// them; [`parse`] copies one out.
 pub(crate) fn view(sql: &str) -> syntax::postgres::Result<Rc<Tree>> {
-    let last = TREES.with(|kept| {
+    let kept = TREES.with(|kept| {
         let mut kept = kept.borrow_mut();
         let at = kept.iter().rposition(|(text, _)| text == sql)?;
         // The tree read last goes last, so that a statement an analysis keeps coming back to
@@ -39,13 +36,10 @@ pub(crate) fn view(sql: &str) -> syntax::postgres::Result<Rc<Tree>> {
         kept.push(entry);
         Some(tree)
     });
-    if let Some(tree) = last {
+    if let Some(tree) = kept {
         return Ok(tree);
     }
-    let parsed = kept("stack::parsed", sql, || run(|| syntax::postgres::parse_at_most_with(sql, MAX_DEPTH as u32, crate::row_comparisons::expand).map(|protobuf| Parsed { protobuf })));
-    if let Err(error) = parsed.as_ref() {
-        return Err(error.clone());
-    }
+    let parsed = run(|| syntax::postgres::parse_at_most_with(sql, MAX_DEPTH as u32, crate::row_comparisons::expand).map(|protobuf| Parsed { protobuf }))?;
     let tree = Rc::new(Tree { parsed, json: OnceCell::new() });
     TREES.with(|kept| {
         let mut kept = kept.borrow_mut();
@@ -60,8 +54,7 @@ pub(crate) fn view(sql: &str) -> syntax::postgres::Result<Rc<Tree>> {
 
 /// A statement's tree as [`view`] shares it, and the tree as JSON, made when a reader first asks.
 pub(crate) struct Tree {
-    /// Parsed, which [`view`] has seen to.
-    parsed: Arc<syntax::postgres::Result<Parsed>>,
+    parsed: Parsed,
     json: OnceCell<serde_json::Value>,
 }
 
@@ -69,7 +62,7 @@ impl std::ops::Deref for Tree {
     type Target = Parsed;
 
     fn deref(&self) -> &Parsed {
-        self.parsed.as_ref().as_ref().expect("a tree is of a text that parses")
+        &self.parsed
     }
 }
 
@@ -96,7 +89,7 @@ impl Tree {
         if let Some(json) = self.json.get() {
             return Ok(json);
         }
-        let json = serde_json::to_value(&self.protobuf)?;
+        let json = serde_json::to_value(&self.parsed.protobuf)?;
         Ok(self.json.get_or_init(|| json))
     }
 
@@ -108,17 +101,18 @@ impl Tree {
     }
 }
 
-/// How many of the texts read last keep their tree's JSON.
+/// How many trees [`view`] keeps: more than most analyses parse, their probes and the expressions
+/// they read alone included.
 const KEPT: usize = 64;
 
-/// How long those texts may be between them. A tree's JSON takes hundreds of times the bytes of its
-/// text, so fewer of long statements are kept: the ones read longest ago go first, and the last
-/// [`KEPT_LAST`] read stay whatever their length.
+/// How long the texts of the trees [`view`] keeps may be between them. A tree and its JSON take
+/// hundreds of times the bytes of their text, so fewer trees of long statements are kept: the ones
+/// read longest ago go first, and the last [`KEPT_LAST`] read stay whatever their length.
 const KEPT_BYTES: usize = 32 << 10;
 
-/// How many of them keep it however long they are: the one just read and the one read before it. So
-/// a statement longer than [`KEPT_BYTES`] keeps its JSON while an analysis reads it again after each
-/// probe, and no more than two such texts do.
+/// How many of the trees [`view`] read last it keeps however long their texts: the one just read
+/// and the one read before it. So a statement longer than [`KEPT_BYTES`] stays parsed while an
+/// analysis reads it again after each probe, and the trees of no more than two such texts are kept.
 const KEPT_LAST: usize = 2;
 
 thread_local! {
@@ -179,7 +173,7 @@ mod tests {
         assert!(one.json.get().is_none());
         assert!(std::ptr::eq(one.json().unwrap(), two.json().unwrap()));
         assert_eq!(one.json().unwrap(), &serde_json::to_value(&one.protobuf).unwrap());
-        assert_eq!(parse(sql).unwrap(), **one);
+        assert_eq!(parse(sql).unwrap(), one.parsed);
     }
 
     #[test]
@@ -225,7 +219,7 @@ mod tests {
                 node.insert("node".into(), json);
                 json = serde_json::Value::Array(vec![serde_json::Value::Object(node)]);
             }
-            drop(Tree { parsed: Arc::new(parse("SELECT 1")), json: OnceCell::from(json) });
+            drop(Tree { parsed: parse("SELECT 1").unwrap(), json: OnceCell::from(json) });
         });
     }
 

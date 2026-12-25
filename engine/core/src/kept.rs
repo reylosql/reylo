@@ -5,22 +5,25 @@
 //! time ([`kept`]), and so is what it settles from answers it has, since a replay's answers never
 //! change ([`crate::host::Host::settled`]). A replay so holds one [`Readings`] for its rounds, and what
 //! one round works out is there in the next. It ends with the replay, so nothing in it is ever out
-//! of date, and what it holds is bounded by what one statement may probe.
+//! of date.
+//!
+//! A long statement's probes are together many times its length, so what is kept of each is what was
+//! read, never its tree.
 
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// By what was worked out, then by the text it was worked out of.
-type Table = HashMap<&'static str, HashMap<String, Box<dyn Any + Send>>>;
+/// By the text it was worked out of, then by what was.
+type Table = HashMap<String, Vec<(&'static str, Box<dyn Any + Send>)>>;
 
 /// What one statement's replay has worked out.
 #[derive(Default)]
 pub struct Readings {
     /// Of a text alone, true of it in any replay.
     texts: Table,
-    /// Of the replay's answers too, true in it alone.
+    /// Of what the replay's answers say too, true in it alone.
     settled: Table,
 }
 
@@ -57,7 +60,7 @@ type Found<K, T> = Vec<(K, Arc<T>)>;
 fn find<K: PartialEq + 'static, T: 'static>(table: impl Fn(&Readings) -> &Table, name: &str, text: &str, beside: &K) -> Option<Arc<T>> {
     KEPT.with(|kept| {
         let kept = kept.borrow();
-        let found = table(kept.as_ref()?).get(name)?.get(text)?.downcast_ref::<Found<K, T>>()?;
+        let found = table(kept.as_ref()?).get(text)?.iter().find(|(of, _)| *of == name)?.1.downcast_ref::<Found<K, T>>()?;
         found.iter().find(|(k, _)| k == beside).map(|(_, answer)| answer.clone())
     })
 }
@@ -65,11 +68,16 @@ fn find<K: PartialEq + 'static, T: 'static>(table: impl Fn(&Readings) -> &Table,
 fn keep<K: Clone + Send + 'static, T: Send + Sync + 'static>(table: impl Fn(&mut Readings) -> &mut Table, name: &'static str, text: &str, beside: &K, answer: &Arc<T>) {
     KEPT.with(|kept| {
         let Some(kept) = &mut *kept.borrow_mut() else { return };
-        let texts = table(kept).entry(name).or_default();
-        if !texts.contains_key(text) {
-            texts.insert(text.to_string(), Box::<Found<K, T>>::default());
+        let table = table(kept);
+        if !table.contains_key(text) {
+            table.insert(text.to_string(), Vec::new());
         }
-        if let Some(found) = texts.get_mut(text).and_then(|found| found.downcast_mut::<Found<K, T>>()) {
+        let Some(readings) = table.get_mut(text) else { return };
+        let at = readings.iter().position(|(of, _)| *of == name).unwrap_or_else(|| {
+            readings.push((name, Box::<Found<K, T>>::default()));
+            readings.len() - 1
+        });
+        if let Some(found) = readings[at].1.downcast_mut::<Found<K, T>>() {
             found.push((beside.clone(), answer.clone()));
         }
     });
@@ -77,16 +85,21 @@ fn keep<K: Clone + Send + 'static, T: Send + Sync + 'static>(table: impl Fn(&mut
 
 /// What `read` reads of `text` alone, `reading` its name: made once in a statement's replay.
 pub fn kept<T: Send + Sync + 'static>(reading: &'static str, text: &str, read: impl FnOnce() -> T) -> Arc<T> {
-    kept_beside(reading, text, &(), read)
+    once(|kept| &kept.texts, |kept| &mut kept.texts, reading, text, &(), read)
 }
 
-/// [`kept`] of a reading that turns on `beside` too, which one text is read beside few of.
+/// [`kept`] of a reading that turns on `beside` too, which one text is read beside few of: what the
+/// answers so far say, as a rule.
 pub fn kept_beside<K: PartialEq + Clone + Send + 'static, T: Send + Sync + 'static>(reading: &'static str, text: &str, beside: &K, read: impl FnOnce() -> T) -> Arc<T> {
-    if let Some(answer) = find(|kept| &kept.texts, reading, text, beside) {
+    once(|kept| &kept.settled, |kept| &mut kept.settled, reading, text, beside, read)
+}
+
+fn once<K: PartialEq + Clone + Send + 'static, T: Send + Sync + 'static>(held: impl Fn(&Readings) -> &Table, holds: impl Fn(&mut Readings) -> &mut Table, reading: &'static str, text: &str, beside: &K, read: impl FnOnce() -> T) -> Arc<T> {
+    if let Some(answer) = find(held, reading, text, beside) {
         return answer;
     }
     let answer = Arc::new(read());
-    keep(|kept| &mut kept.texts, reading, text, beside, &answer);
+    keep(holds, reading, text, beside, &answer);
     answer
 }
 

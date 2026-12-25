@@ -422,8 +422,17 @@ impl<'s, D: crate::api::Describe> Replay<'s, D> {
         Replay { sql, asks, asker: statement(sql), answers: Answers::new(), rounds: 0, bound: 0, given: None, kept: Readings::default() }
     }
 
-    /// The next round, on the engine's stack ([`crate::api::round`]).
+    /// The next round, on the engine's stack ([`crate::api::round`]). What the rounds worked out goes
+    /// with the last of them: a window's other statements may go on for long.
     fn round<Db: Database<Describe = D>, E>(&mut self, cache: &mut AnswerCache<D>) -> Round<E> {
+        let round = self.next::<Db, E>(cache);
+        if matches!(round, Round::Ended(_)) {
+            self.kept = Readings::default();
+        }
+        round
+    }
+
+    fn next<Db: Database<Describe = D>, E>(&mut self, cache: &mut AnswerCache<D>) -> Round<E> {
         loop {
             if self.rounds == ROUNDS {
                 return Round::Ended(Err(ReplayError::Unsettled));
