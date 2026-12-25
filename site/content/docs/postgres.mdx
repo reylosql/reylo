@@ -548,6 +548,22 @@ from events
 
 Postgres enforces a `CHECK` constraint on every `UPDATE` to a row, even on unrelated columns and while `NOT VALID`. To change a schema on live traffic, widen it with `anyOf` first and deploy readers accepting both shapes. Switch all writers to the new shape, backfill old rows and tighten the check later. Reylo ignores a `NOT VALID` `CHECK` when inferring types until it validates.
 
+**A JSON Schema in a domain**
+
+Postgres reads a table's `CHECK` again for every statement, but a domain's once per connection. Put a large schema in a domain for faster inserts:
+
+```sql
+create domain webhook_payload as jsonb
+  check (jsonb_matches_schema('{ … }', value));
+
+create table webhooks (
+  id bigserial primary key,
+  payload webhook_payload not null
+);
+```
+
+The inferred types stay the same. Switching an existing column to a domain rewrites its table.
+
 **Through a `with` query or a subquery**
 
 JSON built in a `with` query or subquery keeps its type when selected, nested, or defaulted with `coalesce(…, '[]')`. Through a `union`, or a `*` over a join that merges columns with `using`, it becomes `Json`.
