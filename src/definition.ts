@@ -59,7 +59,7 @@ export type QueryDefinition<D extends Dialect = Dialect> = {
   inputs?: Inputs;
   /** Each output column's name and kind (src/values.ts), in order. Without them the values are read by the types the result names. */
   columns?: Columns;
-  /** Where each JSON column, by position beside `columns`, holds a 64-bit integer, a decimal or, on Postgres, an array written from a Postgres array, `null` for one that holds none (src/values.ts, `numbersInJson`). */
+  /** Where each JSON column, by position beside `columns`, holds an integer that may pass 2^53 - 1, a decimal or, on Postgres, an array written from a Postgres array, `null` for one that holds none (src/values.ts, `numbersInJson`). */
   nonFinite?: readonly (JsonNumbers | null)[];
   /** Each row from its values (src/row.ts); without it, an object of the columns' names built in a loop. */
   row?: RowBuilder;

@@ -9,7 +9,7 @@ import { cloneJson, validate, withDefaults, type describes, type Format } from "
 import type { Check } from "./checks.ts";
 import { prepareRows, rowsOf, variant, type Members, type Structured } from "./rows.ts";
 import { required, type Read, type Write } from "./statement.ts";
-import { exactJson, numbersInJson, ParameterError, type JsonNumbers } from "./values.ts";
+import { exactJson, needsReading, numbersInJson, ParameterError, type DecimalCodec, type JsonNumbers } from "./values.ts";
 
 /** A document from its text with its numbers' texts, where it holds a decimal. `parsed` says the driver read it itself. */
 export const readExactJson: Read = (v, _, parsed) => (typeof v === "string" && !parsed ? exactJson(v) : v);
@@ -17,10 +17,18 @@ export const readExactJson: Read = (v, _, parsed) => (typeof v === "string" && !
 /** Whether an array is of the JSON a schema describes (src/json-schema.ts, `describes`), which only a plan that lets one nest asks (`JsonNumbers`, `nested`). */
 type Matches = typeof describes;
 
-/** A document read by `read`, with the 64-bit integers and the decimals `plan` places in it, whose every digit JSON.parse would not keep. */
-export const numbersReader = (read: Read, plan: JsonNumbers, matches?: Matches): Read => (v, column, exact) => numbersInJson(read(v, column, exact), plan, column, undefined, matches);
+/** A document read by `read`, and by `plan` where it holds a value that needs it. */
+const planned = (read: Read, plan: JsonNumbers, matches: Matches | undefined, codecOf?: (column: string) => DecimalCodec): Read => {
+  const needs = needsReading(plan);
+  return (v, column, exact) => {
+    const doc = read(v, column, exact);
+    return needs(doc) ? numbersInJson(doc, plan, column, codecOf?.(column), matches) : doc;
+  };
+};
+/** A document read by `read`, with the integers and the decimals `plan` places in it, whose every digit JSON.parse would not keep. */
+export const numbersReader = (read: Read, plan: JsonNumbers, matches?: Matches): Read => planned(read, plan, matches);
 /** The same, each decimal as `js.codecs.decimal` gives one. */
-export const codedNumbersReader = (read: Read, plan: JsonNumbers, libraries?: Libraries, matches?: Matches): Read => (v, column, exact) => numbersInJson(read(v, column, exact), plan, column, (codec, text) => decodePlan(codec as never, text, column, libraries), matches);
+export const codedNumbersReader = (read: Read, plan: JsonNumbers, libraries?: Libraries, matches?: Matches): Read => planned(read, plan, matches, (column) => (codec, text) => decodePlan(codec as never, text, column, libraries));
 
 /** A column's value as `js.codecs` gives its family. */
 export const codedReader = (read: Read | undefined, plan: Plan, libraries?: Libraries): Read => (v, column, exact) => decodePlan(plan, read ? read(v, column, exact) : v, column, libraries);
