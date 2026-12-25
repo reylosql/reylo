@@ -3279,7 +3279,8 @@ impl Analyzer<'_> {
         let value = |x: &Node| {
             let f = self.json_fact(x, scope);
             let nullable = nullable_in_json(&f);
-            let left = (!self.level.borrow().taken.tests.is_empty()).then(|| {
+            let taken = !self.level.borrow().taken.tests.is_empty();
+            let left = taken.then(|| {
                 let around = self.tested.replace(true);
                 let left = self.values(x, scope);
                 self.tested.set(around);
