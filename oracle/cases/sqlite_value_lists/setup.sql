@@ -15,3 +15,6 @@ insert into sized (id, n) values (1, 1), (2, 2);
 -- A bare column is a test that it is not 0, TRUE of every other number.
 create table counts (id integer primary key, qty integer not null check (qty and qty < 100), n integer not null check (n and n in (1, 2)), off integer not null check (not off));
 insert into counts values (1, 5, 1, 0), (2, -3, 2, 0);
+-- A list of a negative number, of a wider one, and of one value alone.
+create table votes (id int primary key, vote smallint not null check (vote in (-1, 0, 1)), big bigint not null check (big in (1, 2)), one int not null check (one = 1), kind text not null check (kind = 'post'));
+insert into votes values (1, -1, 1, 1, 'post'), (2, 0, 2, 1, 'post'), (3, 1, 2, 1, 'post');

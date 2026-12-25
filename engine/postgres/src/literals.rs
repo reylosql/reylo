@@ -306,6 +306,11 @@ impl<'q> Scope<'q> {
         Some((cte.ctequery.as_deref().and_then(crate::jsonshape::as_select)?, *sees))
     }
 
+    /// How many of the queries here the WITH query `cte` sees.
+    fn sees(&self, cte: &protobuf::CommonTableExpr) -> usize {
+        self.queries.iter().rev().find(|(own, _)| std::ptr::eq(*own, cte)).map_or(0, |(_, sees)| *sees)
+    }
+
     /// The scope of the first `count` queries here.
     fn first(&self, count: usize) -> Rc<Scope<'q>> {
         Rc::new(Scope { withs: self.withs.first(count), queries: self.queries[..count].to_vec() })
@@ -499,7 +504,7 @@ impl<'q> Reader<'q, '_> {
             match (query, self.with_query(scope, &cte.ctename)) {
                 (N::SelectStmt(_), Some((select, scope))) => self.compare(select, &scope, around, found),
                 (N::SelectStmt(_), None) => {}
-                (write, _) => self.relations.compare(write, scope, around, found),
+                (write, _) => self.relations.compare(write, &scope.first(scope.sees(cte)), around, found),
             }
         }
     }
@@ -624,9 +629,6 @@ impl<'q> Reader<'q, '_> {
             N::MinMaxExpr(m) => any(&m.args),
             N::AExpr(e) if e.kind == AExprKind::AexprNullif as i32 => {
                 let known = self.expr(e.lexpr.as_deref()?, query)?;
-                if known.values.is_empty() {
-                    return Some(known);
-                }
                 // It is of the type its operands are compared as, which types a string of no type and may
                 // convert a number.
                 let (beside, ty) = (e.rexpr.as_deref()?, known.ty?);
@@ -777,7 +779,7 @@ const KEEPS: &[(&str, u32)] = &[("text", oid::TEXT), ("varchar", oid::VARCHAR), 
 /// string, a whole number written in digits to an integer, and a number to `numeric` or a double.
 /// A cast to `real` rounds to fewer digits than a client may read it with, one to an integer
 /// rounds a fraction, and one to a string of a number writes the server's text of it.
-fn cast_to(target: &str, l: Literal) -> Option<Literal> {
+pub(crate) fn cast_to(target: &str, l: Literal) -> Option<Literal> {
     let plain = |s: &str, fraction: bool| {
         let digits = s.strip_prefix('-').unwrap_or(s);
         let (whole, rest) = digits.split_once('.').map_or((digits, None), |(w, f)| (w, Some(f)));
@@ -859,6 +861,7 @@ mod tests {
             ])],
             vec![json!("notes"), json!(["id", "org_id", "status", "level"]), json!([23, 23, 25, 16700]), json!(vec![true; 4]), json!(false), json!([23, 23, 25, 16700]), json!(["status = ANY (ARRAY['live'::text, 'gone'::text])"])],
             vec![json!("feed"), json!(["id", "status", "live"]), json!([23, 25, 21]), json!(vec![true; 3]), json!(false), json!([23, 25, 21]), json!([])],
+            vec![json!("votes"), json!(["vote", "big", "kind", "rank"]), json!([21, 20, 25, 23]), json!(vec![true; 4]), json!(false), json!([21, 20, 25, 23]), json!(["vote = ANY (ARRAY['-1'::integer, 0, 1])", "big = ANY (ARRAY[1::bigint, 2::bigint])", "kind = 'post'::text", "rank = 1 OR rank = 2"])],
             vec![json!("tasks"), json!(["id", "status"]), json!([23, 25]), json!([true, true]), json!(false), json!([23, 25]), json!([])],
             vec![json!("loop"), json!(["status"]), json!([25]), json!([true]), json!(false), json!([25]), json!([])],
         ]);
@@ -918,6 +921,7 @@ mod tests {
             "merge into tasks t using (select id, status from orgs) s on s.id = t.id when matched and t.status = $1 then delete",
             "select t.id from tasks t where exists (select from (select 1 as a) m join (select 1 as b) g on g.b = m.a and status = $1 join orgs p on p.id = g.b)",
             "update orgs set tier = 'free' where id = 1 returning status = $1 as hit",
+            "with gone as (delete from notes n using tasks t where t.id = n.id and t.status = $1 returning n.id), tasks as (select id, status from orgs) select from gone",
             "select from (tasks t join lateral (select 1 as n where status = $1) x on true) as j (a, b), orgs o",
         ] {
             assert_eq!(taken(sql), [], "{sql}");
@@ -934,6 +938,8 @@ mod tests {
         assert_eq!(held("select o.live, o.status::text from orgs o"), [live.clone(), status.clone()]);
         assert_eq!(held("select live::text, upper(status), status || 'x' from orgs"), [None, None, None]);
         assert_eq!(held("select level::text, (level::text)::varchar, level::text::int4 from notes where level <> 'low'"), [v(&["'high'"]), v(&["'high'"]), None]);
+        assert_eq!(held("select * from votes"), [v(&["-1", "0", "1"]), v(&["1", "2"]), v(&["'post'"]), v(&["1", "2"])]);
+        assert_eq!(held("select vote from votes where vote < 5 and vote <> -1"), [v(&["0", "1"])]);
         // Through a WITH query, a derived table, a view, an alias's column list and a scalar subquery.
         assert_eq!(held("with a as (select * from orgs), b as (select status as s from a) select s from b"), [status.clone()]);
         assert_eq!(held("select x.a, x.b from (select status, live from orgs) x (a, b)"), [status.clone(), live.clone()]);
@@ -961,7 +967,7 @@ mod tests {
     #[test]
     fn a_constant_is_read_as_what_types_it() {
         // An integer, a date and a single character read a string of no type as their own.
-        for sql in ["nullif('01', id)::text", "coalesce('01', null::int4)::text", "nullif('a ', code)::text", "nullif('ordinary', status)", "case when true then '01' else null::int4 end"] {
+        for sql in ["nullif('01', id)::text", "coalesce('01', null::int4)::text", "nullif('a ', code)::text", "nullif('ordinary', status)", "case when true then '01' else null::int4 end", "coalesce('01', nullif(null, 1))::text"] {
             assert_eq!(held(&format!("select {sql} from orgs")), [None], "{sql}");
         }
         assert_eq!(held("select b::text from (select 'yes' as b except select live from orgs) x"), [None]);

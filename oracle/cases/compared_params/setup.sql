@@ -13,3 +13,6 @@ create view open_tickets as select id, status, note from tickets where status <>
 create collation loose (provider = icu, locale = 'und-u-ka-shifted-ks-level1', deterministic = false);
 create table marks (id int primary key, code char(3) not null check (code in ('a', 'b')), mark text collate loose not null check (mark in ('ab', 'c')));
 insert into marks values (1, 'a', 'a-b'), (2, 'b', 'C');
+-- A list of one value.
+create table posts (id int primary key, kind text not null check (kind = 'post'));
+insert into posts values (1, 'post');

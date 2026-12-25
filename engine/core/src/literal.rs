@@ -31,6 +31,12 @@ pub fn any_of(each: impl IntoIterator<Item = Option<Vec<Literal>>>) -> Option<Ve
     Some(out)
 }
 
+/// A whole number's negation.
+pub fn negative(number: Literal) -> Option<Literal> {
+    let Literal::Number(n) = number else { return None };
+    canonical_number(&n.strip_prefix('-').map_or_else(|| format!("-{n}"), str::to_string)).map(Literal::Number)
+}
+
 /// Whether two lists hold the same values, in any order.
 pub fn same_values(a: &[Literal], b: &[Literal]) -> bool {
     a == b || a.iter().collect::<HashSet<_>>() == b.iter().collect()

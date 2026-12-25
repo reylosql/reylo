@@ -8,3 +8,6 @@ create view live_orgs as select id, status, live from orgs where live = 1;
 create view feed_view as select 'org' as kind, status from orgs union all select 'note', status from notes;
 create table sized (id int primary key, n int not null check (n in (1, 2)), twice int generated always as (n * 2) virtual check (twice in (2, 4)), loose int check (loose in (1, 2)) not enforced);
 insert into sized (id, n, loose) values (1, 1, 7), (2, 2, 1);
+-- A list of a negative number, of a wider one, and of one value alone.
+create table votes (id int primary key, vote smallint not null check (vote in (-1, 0, 1)), big bigint not null check (big in (1, 2)), one int not null check (one = 1), kind varchar(9) not null check (kind = 'post'));
+insert into votes values (1, -1, 1, 1, 'post'), (2, 0, 2, 1, 'post'), (3, 1, 2, 1, 'post');

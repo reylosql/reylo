@@ -11,7 +11,7 @@
 use crate::cardinality::{column_of, same_name, Column, Keys, Lookup};
 use crate::nulls::{filtered, item_expr, lone_select, parse_ref, strip};
 use reylo_engine_core::implied::{self as rules, held, implied, Condition};
-use reylo_engine_core::literal::{canonical_number, Literal};
+use reylo_engine_core::literal::{canonical_number, negative, Literal};
 use sqlparser::ast::{BinaryOperator, Expr, Ident, JoinConstraint, JoinOperator, Query, Select, Statement, TableFactor, UnaryOperator, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -211,7 +211,11 @@ fn condition(e: &Expr, own: &dyn Fn(&Expr) -> Option<(String, Compares)>) -> Con
 /// A literal as a column that `compares` so reads it: a string is ASCII, the same characters in
 /// every code page.
 fn literal(e: &Expr, compares: Compares) -> Option<Literal> {
-    let Expr::Value(v) = strip(e) else { return None };
+    let v = match strip(e) {
+        Expr::Value(v) => v,
+        Expr::UnaryOp { op: UnaryOperator::Minus, expr } if compares == Compares::Integers => return negative(literal(expr, compares)?),
+        _ => return None,
+    };
     match (&v.value, compares) {
         (Value::SingleQuotedString(s), Compares::Strings { .. }) | (Value::NationalStringLiteral(s), Compares::Strings { unicode: true }) if s.is_ascii() => Some(Literal::Text(s.clone())),
         (Value::Number(n, _), Compares::Integers) if n.bytes().all(|b| b.is_ascii_digit()) => canonical_number(n).map(Literal::Number),

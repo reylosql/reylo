@@ -149,6 +149,17 @@ fn literal(node: &Node, ty: u32) -> Option<(Literal, Operand)> {
         (Literal::Text(label), cast) if ty >= FIRST_USER_OID && !label.starts_with(['{', '[', '(', ' ']) => (value, cast.map_or(Operand::Unknown, |_| Operand::Is(ty))),
         (Literal::Text(_), None) if !string.is_empty() => (value, Operand::Unknown),
         (Literal::Text(_), Some(cast)) if cast.typmods.is_empty() && cast.array_bounds.is_empty() && string.contains(&builtin_name(&cast.names)?.as_str()) => (value, Operand::Is(if ty == oid::BPCHAR { ty } else { oid::TEXT })),
+        // The server prints a negative number as `'-1'::integer`, and one of a `bigint` as `1::bigint`.
+        (_, Some(cast)) if matches!(ty, oid::INT2 | oid::INT4 | oid::INT8) && cast.typmods.is_empty() && cast.array_bounds.is_empty() => {
+            let name = builtin_name(&cast.names)?;
+            let of = match name.as_str() {
+                "int2" => oid::INT2,
+                "int4" => oid::INT4,
+                "int8" => oid::INT8,
+                _ => return None,
+            };
+            (crate::literals::cast_to(&name, value)?, Operand::Is(of))
+        }
         (Literal::Number(n), None) if matches!(ty, oid::INT2 | oid::INT4 | oid::INT8) && !n.contains(['.', 'e', 'E']) => (value, Operand::Is(oid::INT4)),
         (Literal::Boolean(_), None) if ty == oid::BOOL => (value, Operand::Is(oid::BOOL)),
         _ => return None,
