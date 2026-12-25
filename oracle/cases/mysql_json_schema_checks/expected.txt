@@ -5,6 +5,7 @@ beside_star.sql: many () -> { id: int, doc: json { name: string, tags?: string[]
 constructor.sql: many () -> { o: json { d: { name: string, tags?: string[], kind: 'a' | 'b', *: any }, n: ((({ type: 'click', x: number } | { type: 'key', key: string })?)[])? } }
 consts.sql: many () -> { c: json? }
 derived.sql: many () -> { doc: json? }
+derived_final_sigma.sql: many () -> { s: enum('auto' | 'manual') }
 expression.sql: at_most_one () -> { n: json string, doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any } }
 grouped.sql: many () -> { payload: json?, n: bigint, latest: int | bigint? }
 join.sql: many () -> { doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, plain: json? }
