@@ -296,8 +296,8 @@ $(migrate_main PgPool)
     let rows: Vec<other_items::Row> = other_items::Query { name: "a" }.stream(&pool).map(|row| row.expect("a row")).collect().await;
     assert_eq!(rows.len(), 1);
     // A value of the enum the CHECK lists, whose encoder writes into the buffer each sqlx version
-    // names its own way, as the text a parameter compared with it takes.
-    let done = items_by_status::Query { status: rows[0].status.label() }.run(&pool).await?;
+    // names its own way: another query's parameter compared with the column takes it.
+    let done = items_by_status::Query { status: reylo::Enum::cast(rows[0].status) }.run(&pool).await?;
     assert_eq!(done.len(), 1);
     let exact: Option<reylo::sqlx::types::Decimal> = price::Query { id: 1 }.run(&pool).await?.expect("a").price;
     assert_eq!(exact.map(|d| d.to_string()), Some("1.50".to_string()));

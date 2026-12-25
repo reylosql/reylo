@@ -1,6 +1,9 @@
 -- A CHECK compares strings without case, so it lists none of a string column's; a whole number is itself.
 create table orgs (id int primary key, status varchar(9) not null check (status in ('draft', 'live', 'gone')), tier varchar(9), live int not null check (live in (0, 1)), flag bit not null default 1 check (flag in (0, 1)));
 create table notes (id int primary key, org_id int not null, status varchar(9) check (status in ('live', 'gone')));
+-- A constant beside an nchar is an nvarchar, which pads nothing.
+create table padded (id int primary key, code nchar(3) not null);
+insert into padded values (1, N'zz'), (2, N'a');
 insert into orgs (id, status, tier, live) values (1, 'draft', null, 0), (2, 'live', 'free', 1), (3, 'live', 'paid', 0), (4, 'gone', 'paid', 1);
 insert into notes (id, org_id, status) values (1, 1, 'live'), (2, 2, null), (3, 2, 'gone');
 insert into orgs (id, status, live) values (5, 'LIVE', 0.4);

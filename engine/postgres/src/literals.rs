@@ -198,7 +198,7 @@ impl Relations<'_> {
         let parsed = crate::stack::view(sql).ok()?;
         let [stmt] = parsed.protobuf.stmts.as_slice() else { return None };
         let top = stmt.stmt.as_deref()?.node.as_ref()?;
-        let reader = Reader { relations: self, queries: RefCell::default(), known: RefCell::default(), given: RefCell::default() };
+        let reader = self.reader();
         if let N::SelectStmt(s) = top {
             let scope = Rc::new(Scope::default());
             return (0..reader.width(s, &scope)?).map(|at| Some(reader.column(s, &scope, at))).collect();
@@ -234,14 +234,18 @@ impl Relations<'_> {
         tables[relation].iter().find(|(column, _)| column == name).map(|(_, values)| values.clone())
     }
 
+    fn reader<'q>(&self) -> Reader<'q, '_> {
+        Reader { relations: self, queries: RefCell::default(), scopes: RefCell::default(), known: RefCell::default(), given: RefCell::default() }
+    }
+
     /// Finds the parameters a statement compares with a listed column ([`Reader::compare`]), standing where
     /// the queries `around` it, the innermost last, may be read.
     fn compare<'q>(&self, top: &'q N, scope: &Rc<Scope<'q>>, around: &[Rc<Query<'q>>], found: &mut Compared) {
         if let N::SelectStmt(s) = top {
-            return Reader { relations: self, queries: RefCell::default(), known: RefCell::default(), given: RefCell::default() }.compare(s, scope, around, found);
+            return self.reader().compare(s, scope, around, found);
         }
         let Some((_, from, with)) = crate::jsonshape::top_context(top) else { return };
-        let reader = Reader { relations: self, queries: RefCell::default(), known: RefCell::default(), given: RefCell::default() };
+        let reader = self.reader();
         // What a write returns may be a row a trigger or a rule made, so its RETURNING compares nothing.
         let (mut read, mut sources): (Vec<&Node>, Vec<&Node>) = (Vec::new(), from.iter().collect());
         match top {
@@ -300,11 +304,15 @@ impl<'q> Scope<'q> {
         Rc::new(Scope { withs: self.withs.with(clause, columns), queries })
     }
 
-    /// The statement of the WITH query a name reads, and the scope it stands in.
-    fn query(&self, name: &str) -> Option<(&'q SelectStmt, Rc<Scope<'q>>)> {
+    /// The statement of the WITH query a name reads, and how many of the queries here it sees.
+    fn query(&self, name: &str) -> Option<(&'q SelectStmt, usize)> {
         let (cte, sees) = self.queries.iter().rev().find(|(cte, _)| cte.ctename == name)?;
-        let select = cte.ctequery.as_deref().and_then(crate::jsonshape::as_select)?;
-        Some((select, Rc::new(Scope { withs: self.withs.first(*sees), queries: self.queries[..*sees].to_vec() })))
+        Some((cte.ctequery.as_deref().and_then(crate::jsonshape::as_select)?, *sees))
+    }
+
+    /// The scope of the first `count` queries here.
+    fn first(&self, count: usize) -> Rc<Scope<'q>> {
+        Rc::new(Scope { withs: self.withs.first(count), queries: self.queries[..count].to_vec() })
     }
 }
 
@@ -370,6 +378,9 @@ struct Reader<'q, 'r> {
     relations: &'r Relations<'r>,
     /// Each SELECT read so far, by its address in the tree.
     queries: RefCell<HashMap<*const SelectStmt, Rc<Query<'q>>>>,
+    /// The scope each WITH query stands in, and (`true`) that of what a query with a WITH clause holds, each
+    /// made once: it names every column of every WITH query it sees.
+    scopes: RefCell<HashMap<(*const SelectStmt, bool), Rc<Scope<'q>>>>,
     /// Each query's columns read so far, `None` while one is being read, as a recursive query's is where
     /// it reads itself.
     known: RefCell<HashMap<(*const SelectStmt, usize), Option<Known>>>,
@@ -389,11 +400,18 @@ impl<'q> Reader<'q, '_> {
         }
     }
 
+    /// The scope of what a query holds, which stands in `scope` itself.
     fn scope(&self, s: &'q SelectStmt, scope: &Rc<Scope<'q>>) -> Rc<Scope<'q>> {
         match s.with_clause.as_ref() {
-            Some(clause) => scope.with(Some(clause), self.relations.reads.columns),
+            Some(clause) => self.scopes.borrow_mut().entry((std::ptr::from_ref(s), true)).or_insert_with(|| scope.with(Some(clause), self.relations.reads.columns)).clone(),
             None => scope.clone(),
         }
+    }
+
+    /// The statement of the WITH query a name reads in `scope`, and the scope it stands in.
+    fn with_query(&self, scope: &Scope<'q>, name: &str) -> Option<(&'q SelectStmt, Rc<Scope<'q>>)> {
+        let (select, sees) = scope.query(name)?;
+        Some((select, self.scopes.borrow_mut().entry((std::ptr::from_ref(select), false)).or_insert_with(|| scope.first(sees)).clone()))
     }
 
     fn query(&self, s: &'q SelectStmt, scope: &Rc<Scope<'q>>) -> Rc<Query<'q>> {
@@ -453,7 +471,7 @@ impl<'q> Reader<'q, '_> {
                 Known { values, ty: Some(ty), stable: true, source }
             }
             (N::RangeVar(table), None) => {
-                let (select, scope) = query.scope.query(&table.relname)?;
+                let (select, scope) = self.with_query(&query.scope, &table.relname)?;
                 self.column(select, &scope, at)?
             }
             (N::RangeSubselect(sub), _) => self.column(sub.subquery.as_deref().and_then(crate::jsonshape::as_select)?, &query.scope, at)?,
@@ -486,7 +504,7 @@ impl<'q> Reader<'q, '_> {
         for cte in with.into_iter().flat_map(|with| &with.ctes) {
             let Some(N::CommonTableExpr(cte)) = cte.node.as_ref() else { continue };
             let Some(query) = cte.ctequery.as_deref().and_then(|query| query.node.as_ref()) else { continue };
-            match (query, scope.query(&cte.ctename)) {
+            match (query, self.with_query(scope, &cte.ctename)) {
                 (N::SelectStmt(_), Some((select, scope))) => self.compare(select, &scope, around, found),
                 (N::SelectStmt(_), None) => {}
                 (write, _) => self.relations.compare(write, scope, around, found),
