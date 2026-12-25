@@ -4151,8 +4151,8 @@ fn catalog_name(rv: &protobuf::RangeVar) -> String {
 ///   of a user's (`citext`) counts beside an untyped value or one of its own type where the `=`
 ///   that resolves to is the btree equality of every unique index's key of that type, as the
 ///   trust query reads it from `pg_amop` ([`crate::resolution::Overloads::key_equality`]).
-/// - A value whose type the build cannot name counts only for a column whose type no implicit cast
-///   maps to a wider one with loss ([`ANY_VALUE_TYPES`], [`UNCAST_TYPES`]). A column, or a scalar subquery's
+/// - A value whose type the build cannot name counts only for a column whose type no implicit cast,
+///   of Postgres's ([`ANY_VALUE_TYPES`]) or a user's, converts with loss. A column, or a scalar subquery's
 ///   column, on the other side has the type `type_of` gives it, from the catalog.
 /// - A volatile call is evaluated for each row, so `id = floor(random() * 3)::int` can match
 ///   several rows ([`calls_volatile`]).
@@ -4187,7 +4187,7 @@ fn equality_bounds(catalog: &Catalog, relation: &str, column: &str, value: &prot
         }
         ValueType::Unnamed => {
             let cast_by_a_user = || catalog.overloads.as_ref().is_some_and(|o| o.0.casts_implicitly_from(column_type));
-            !catalog.equality_shadowed && (ANY_VALUE_TYPES.contains(&column_type) || (UNCAST_TYPES.contains(&column_type) && !cast_by_a_user()))
+            !catalog.equality_shadowed && ANY_VALUE_TYPES.contains(&column_type) && !cast_by_a_user()
         }
     }
 }
@@ -4363,17 +4363,14 @@ const CAST_TYPES: &[(&str, u32)] = &[
     ("timestamptz", oid::TIMESTAMPTZ),
 ];
 
-/// Column types that no implicit cast converts with loss, so a value of any type bounds them:
-/// the server converts the value, or converts the column exactly (`int4` to `float8`, `date` to
-/// `timestamp`), or refuses the comparison. Not `varchar`: beside a value of type `bpchar` the
-/// server converts the column to `bpchar`, whose `=` ignores trailing blanks, so `'a '` and `'a'`
-/// match one value.
-const ANY_VALUE_TYPES: &[u32] = &[oid::INT2, oid::INT4, oid::BOOL, oid::UUID, oid::DATE, oid::TEXT];
-
-/// Column types that Postgres itself converts implicitly to no other, but a `cidr` to an `inet`, which
-/// loses nothing, so a value of any type bounds one where no user's function converts it implicitly:
-/// one from `inet` to `bigint` drops the mask, and `10.0.0.1/8` and `10.0.0.1/24` are one number.
-const UNCAST_TYPES: &[u32] = &[oid::BYTEA, oid::INET, oid::CIDR];
+/// Column types that no implicit cast of Postgres's converts with loss, so a value of any type
+/// bounds them where no user's cast converts them implicitly: the server converts the value, or
+/// converts the column exactly (`int4` to `float8`, `date` to `timestamp`, `cidr` to `inet`), or
+/// refuses the comparison. A user's may lose what tells two keys apart: one from `text` to `int4`
+/// reads `'01'` and `'1'` as 1, and one from `inet` to `int8` drops the mask. Not `varchar`: beside a
+/// value of type `bpchar` the server converts the column to `bpchar`, whose `=` ignores trailing
+/// blanks, so `'a '` and `'a'` match one value.
+const ANY_VALUE_TYPES: &[u32] = &[oid::INT2, oid::INT4, oid::BOOL, oid::UUID, oid::DATE, oid::TEXT, oid::BYTEA, oid::INET, oid::CIDR];
 
 /// Whether a column of type `column` compared with a value of type `value` uses an equality of the
 /// column's btree operator family on the column as it is: the cross-type members of `integer_ops`,
@@ -5616,14 +5613,30 @@ mod tests {
         };
         bounds(&[&casts[..], &calls, &unnamed].concat(), &b, true);
         // The cast may also run on what a call takes, so beside one no call's type is named.
-        let cast_from = |ty: u32| vec![json!("implicit"), serde_json::Value::Null, serde_json::Value::Null, json!(ty), serde_json::Value::Null];
-        b.overloads = catalog_of([oid::BYTEA, oid::INET, oid::CIDR].map(cast_from).to_vec());
+        let says = |tag: &str, ty: u32| vec![json!(tag), serde_json::Value::Null, serde_json::Value::Null, json!(ty), serde_json::Value::Null];
+        b.overloads = catalog_of([oid::BYTEA, oid::INET, oid::CIDR].into_iter().flat_map(|ty| [says("implicit", ty), says("casts from", ty)]).collect());
         bounds(&casts, &b, true);
         bounds(&[&calls[..], &unnamed].concat(), &b, false);
         b.equality_shadowed = true;
         b.overloads = catalog_of(vec![opaque, builtin(oid::BYTEA, oid::BYTEA), builtin(oid::INET, oid::INET)]);
         bounds(&[&casts[..], &calls].concat(), &b, true);
         bounds(&unnamed, &b, false);
+        // So does a cast of any other type whose keys a value of no named type bounds, whichever way it
+        // converts: one through a value's text, or as it is stored, runs no function a call's type turns on.
+        let types = [("small", oid::INT2, "int2"), ("n", oid::INT4, "int4"), ("flag", oid::BOOL, "bool"), ("ref", oid::UUID, "uuid"), ("day", oid::DATE, "date"), ("code", oid::TEXT, "text")];
+        let mut b = catalog();
+        b.functions.insert("make_interval".into());
+        b.unique_keys.insert("b".into(), types.iter().map(|(column, ..)| vec![column.to_string()]).collect());
+        b.column_types.insert("b".into(), types.iter().map(|(column, ty, _)| (column.to_string(), *ty)).collect());
+        for (column, ty, name) in types {
+            let (own, unnamed) = (format!("{column} = $1::{name}"), format!("{column} = make_interval(days => 1)"));
+            b.overloads = catalog_of(types.iter().filter(|(other, ..)| *other != column).map(|(_, ty, _)| says("casts from", *ty)).collect());
+            bounds(&[&own, &unnamed], &b, true);
+            b.overloads = catalog_of(vec![says("casts from", ty)]);
+            bounds(&[&own], &b, true);
+            bounds(&[&unnamed], &b, false);
+        }
+        bounds(&["code = lower('X')"], &b, true);
     }
 
     #[test]

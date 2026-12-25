@@ -555,6 +555,8 @@ pub const TRUST_QUERY: &str = "WITH RECURSIVE \
     UNION ALL SELECT 'implicit', NULL, NULL, c.castsource::pg_catalog.int8, NULL FROM pg_catalog.pg_cast c \
     WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND c.castcontext OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\" AND c.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
     AND c.casttarget OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND c.castsource OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid \
+    UNION ALL SELECT 'casts from', NULL, NULL, c.castsource::pg_catalog.int8, NULL FROM pg_catalog.pg_cast c \
+    WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND c.castcontext OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\" AND c.casttarget OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid GROUP BY c.castsource \
     UNION ALL SELECT CASE WHEN s.typcategory OPERATOR(pg_catalog.=) t.typcategory THEN 'converts'::pg_catalog.text ELSE 'converts across'::pg_catalog.text END, \
     CASE WHEN c.castsource OPERATOR(pg_catalog.=) ANY (SELECT a.t FROM arrays a) THEN 'array'::pg_catalog.text END, NULL, \
     c.castsource::pg_catalog.int8, c.casttarget::pg_catalog.int8 FROM pg_catalog.pg_cast c \
