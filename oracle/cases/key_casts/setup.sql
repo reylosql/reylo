@@ -18,3 +18,8 @@ create function start_of(uuid) returns text language sql immutable strict as $$ 
 create cast (uuid as text) with function start_of(uuid) as implicit;
 create function weeks_of(bool) returns interval language sql immutable strict as $$ select make_interval(weeks => 0) $$;
 create cast (bool as interval) with function weeks_of(bool) as implicit;
+-- A cast function that gives each call another value, which a parameter of its type runs for each row.
+create type turn as enum ('next');
+create sequence turns;
+create function turn_of(turn) returns text language sql volatile strict as $$ select case nextval('turns') % 2 when 1 then '01' else '1' end $$;
+create cast (turn as text) with function turn_of(turn);

@@ -12,6 +12,7 @@ id_interval.sql: many () -> { id: int4 } key (id)
 id_literal.sql: at_most_one () -> { id: int4 }
 id_param.sql: at_most_one (id: int4) -> { id: int4 }
 mask_literal.sql: at_most_one () -> { id: int4 }
+param_twice.sql: many (turn: public.turn('next')) -> { turn: public.turn('next'), id: int4 } key (id)
 ref_param.sql: at_most_one (ref: uuid) -> { id: int4 }
 ref_text.sql: many () -> { id: int4 } key (id)
 small_interval.sql: many () -> { id: int4 } key (id)
