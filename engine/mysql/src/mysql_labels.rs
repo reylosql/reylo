@@ -278,10 +278,17 @@ fn select_column(q: &Query, select: &Select, position: usize, described: Option<
         _ => column.org_name.as_deref().filter(|name| !name.is_empty()),
     };
     let Some(name) = name else { return Some(None) };
-    // The FROM items the column may be of: the one its item names, else each.
+    // The FROM items the column may be of: the one its item names, or each where it names none.
     let items = items(q, select);
-    let named_by: Vec<Option<usize>> = reads.iter().map(|read| read.of.and_then(|qualifier| named(&items, &qualifier))).collect();
-    let items: Vec<(String, Item)> = items.into_iter().enumerate().filter(|(i, _)| named_by.iter().any(|named| named.is_none_or(|named| named == *i))).map(|(_, item)| item).collect();
+    let mut of = Vec::new();
+    for read in &reads {
+        match read.of.map(|qualifier| named(&items, &qualifier)) {
+            Some(Some(i)) => of.push(i),
+            Some(None) => return Some(None),
+            None => of.extend(0..items.len()),
+        }
+    }
+    let items: Vec<(String, Item)> = items.into_iter().enumerate().filter(|(i, _)| of.contains(i)).map(|(_, item)| item).collect();
     let mut candidates = from_origin(&items, column);
     // A wildcard's column of a view MySQL materializes names the view's base table as its origin, as
     // a derived table's does, so beside a view it may be any of theirs.
