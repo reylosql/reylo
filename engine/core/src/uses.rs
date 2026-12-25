@@ -17,13 +17,18 @@
 //! each use on its own, and Postgres types every use of `$1` as one parameter, so there a use takes
 //! that one type unless a cast or a column it is written to converts it. ClickHouse's parameters
 //! declare their type at each use, and its engine holds them to one.
+//!
+//! A parameter compared with a column whose CHECKs list its values takes those values, as one compared
+//! with an enum's column takes its labels, where each of its uses is such a comparison
+//! ([`Param::compared`]): any other use may be given another value.
 
 use crate::analysis::{bare, diag};
 use crate::api::{Analysis, Describe, Diagnostic, Param};
 use crate::dialect::Dialect;
 use crate::host::{Host, Lazy};
 use crate::lex::{Lexed, Style};
-use crate::types::{IntegerType, Kind, StringType, Type};
+use crate::literal::{narrow, Literal};
+use crate::types::{ArrayType, IntegerType, Kind, Slot, StringType, Type};
 use std::collections::{HashMap, HashSet};
 
 /// The diagnostic code of a use of a parameter whose type no other use's fits inside, nor it in theirs.
@@ -45,6 +50,24 @@ pub enum Typing<'a> {
 /// does, and otherwise, where each repeated parameter has a narrowest type, with each parameter as
 /// its uses type it.
 pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, typing: Typing, analyze: &dyn Fn(&str) -> Lazy<Analysis>) -> Lazy<Analysis> {
+    let mut analysis = each_use(sql, dialect, host, typing, analyze)?;
+    for param in &mut analysis.params {
+        if let Some(ty) = param.compared.take().and_then(|values| limited(&param.ty, &values)) {
+            param.ty = ty;
+        }
+    }
+    Some(analysis)
+}
+
+/// A parameter's type, or an array's of its elements, limited to the values of the column it is
+/// compared with.
+fn limited(ty: &Type, values: &[Literal]) -> Option<Type> {
+    let Kind::Array(array) = &ty.kind else { return narrow(ty, values) };
+    let element = Slot { ty: limited(&array.element.ty, values)?, ..(*array.element).clone() };
+    Some(Type { kind: Kind::Array(ArrayType { element: Box::new(element), ..array.clone() }), ..ty.clone() })
+}
+
+fn each_use<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, typing: Typing, analyze: &dyn Fn(&str) -> Lazy<Analysis>) -> Lazy<Analysis> {
     let Some(text) = crate::structured::reading(sql, dialect, host)? else { return analyze(sql) };
     let Ok(lexed) = crate::structured::read_as(sql, dialect, text) else { return analyze(sql) };
     // A statement that writes each parameter once has no uses to compare.
@@ -288,15 +311,19 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         }
         // The key belongs to the whole statement where the database types every use as one; where
         // it types each apart, it is the one every use takes on its own, and none where any use
-        // takes none or another.
-        let identity = match typing {
-            Typing::Shared(_) => param.identity.clone(),
-            Typing::Apart => typed.first().and_then(|(_, p)| p.identity.clone()).filter(|key| typed.len() == uses.len() && typed.iter().all(|(_, p)| p.identity.as_ref() == Some(key))),
+        // takes none or another. So do the values of the column it is compared with.
+        let (identity, compared) = match typing {
+            Typing::Shared(_) => (param.identity.clone(), param.compared.clone()),
+            Typing::Apart => {
+                let agreed = |same: &dyn Fn(&Param) -> bool| typed.len() == uses.len() && typed.iter().all(|(_, p)| same(p));
+                let first = &typed[0].1;
+                (first.identity.clone().filter(|_| agreed(&|p| p.identity == first.identity)), first.compared.clone().filter(|_| agreed(&|p| p.compared == first.compared)))
+            }
         };
         // The narrowest use's parameter, with what any use adds: the comment of a column it is
         // written to, and the cast. The declaration the server saw belongs to the whole statement,
         // not the narrowest use.
-        let mut taken = Param { ty, identity, bind_length: param.bind_length, ..narrowest.clone() };
+        let mut taken = Param { ty, identity, compared, bind_length: param.bind_length, ..narrowest.clone() };
         taken.nullable = typed.iter().all(|(_, p)| p.nullable);
         for (_, p) in &typed {
             taken.comment = taken.comment.or_else(|| p.comment.clone());

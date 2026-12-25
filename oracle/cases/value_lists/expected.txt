@@ -26,7 +26,9 @@ json_agg.sql: one () -> { items: jsonb ({ kind: 'org' | 'note', status: ('draft'
 lateral.sql: many () -> { s: text(¬NUL, 'draft' | 'live' | 'gone') }
 min_max.sql: one () -> { first: text(¬NUL, 'draft' | 'live' | 'gone')?, live: int2(0 | 1)? }
 min_max_by_group.sql: many () -> { live: int2(0 | 1), s: text(¬NUL, 'draft' | 'live' | 'gone') } key (live)
+nullif_double.sql: one () -> { n: numeric?, b: int8? }
 nullif_one.sql: many () -> { s: text(¬NUL, 'draft' | 'live' | 'gone')? }
+nullif_sampled.sql: many () -> { s: text(¬NUL, 'draft' | 'live' | 'gone' | 'none') }
 numbers_written.sql: many () -> { n: int4(7 | 8 | 0) }
 padded.sql: many () -> { code: bpchar(=3, ¬NUL), t: text(¬NUL), z: bpchar(¬NUL) }
 recursive.sql: many () -> { n: int4, status: text(¬NUL) }
@@ -55,7 +57,7 @@ where_or.sql: many () -> { status: text(¬NUL, 'draft' | 'live' | 'gone'), live:
 where_other_table.sql: many () -> { status: text(¬NUL, 'draft' | 'live' | 'gone'), note: text(¬NUL, 'live') }
 where_outer_null.sql: many () -> { id: int4, status: text(¬NUL, 'live' | 'gone')? }
 where_over_with.sql: many () -> { kind: text(¬NUL, 'note'), status: text(¬NUL, 'live') }
-where_param.sql: many (status: text(¬NUL)) -> { status: text(¬NUL, 'draft' | 'live' | 'gone') }
+where_param.sql: many (status: text(¬NUL, 'draft' | 'live' | 'gone')) -> { status: text(¬NUL, 'draft' | 'live' | 'gone') }
 whole_number.sql: many () -> { live: int2(0 | 1), l: int4(0 | 1 | 2) }
 with_star.sql: many () -> { status: text(¬NUL, 'draft' | 'live' | 'gone'), live: int2(0 | 1) }
 write_in_with.sql: many () -> { status: text(¬NUL, 'draft' | 'live' | 'gone'), live: int2 }

@@ -63,6 +63,11 @@ impl Columns {
         self.2.get(relation).map_or(&[], Vec::as_slice)
     }
 
+    /// Whether a CHECK of a relation may list a column's values.
+    pub(crate) fn lists(&self) -> bool {
+        !self.3.is_empty()
+    }
+
     /// And those that list a column's values.
     pub(crate) fn listing(&self, relation: &str) -> &[String] {
         self.3.get(relation).map_or(&[], Vec::as_slice)
@@ -621,7 +626,7 @@ impl Level {
     /// Whether a column reference, as its fields, may be to this FROM: a bare name no item lacks
     /// for certain or that names an item's whole row, a qualified one whose qualifier an item may
     /// go by, and any longer one.
-    fn may_name(&self, fields: &[Option<String>]) -> bool {
+    pub(crate) fn may_name(&self, fields: &[Option<String>]) -> bool {
         match fields {
             [Some(column)] => !self.lacks(column) || self.items.iter().any(|i| i.name.as_deref() == Some(column.as_str())),
             [Some(item), _] => self.items.iter().any(|i| i.name.as_deref().is_none_or(|n| n == item)),
