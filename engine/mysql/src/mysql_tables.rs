@@ -36,7 +36,7 @@ pub(crate) const TABLE_QUERY: &str = "select json_object(
   _utf8mb4'columns', (select json_arrayagg(json_object(_utf8mb4'place', c.ordinal_position, _utf8mb4'name', c.column_name, _utf8mb4'type', c.column_type, _utf8mb4'charset', c.character_set_name, _utf8mb4'collation', c.collation_name,
       _utf8mb4'nullable', c.is_nullable = _utf8mb4'YES', _utf8mb4'extra', c.extra, _utf8mb4'generated', c.generation_expression, _utf8mb4'comment', c.column_comment, _utf8mb4'srid', c.srs_id))
     from information_schema.columns c where c.table_schema = t.table_schema and c.table_name = t.table_name),
-  _utf8mb4'keys', (select json_arrayagg(json_object(_utf8mb4'index', s.index_name, _utf8mb4'place', s.seq_in_index, _utf8mb4'column', s.column_name))
+  _utf8mb4'keys', (select json_arrayagg(json_object(_utf8mb4'index', s.index_name, _utf8mb4'place', s.seq_in_index, _utf8mb4'column', s.column_name, _utf8mb4'prefix', s.sub_part is not null))
     from information_schema.statistics s where s.table_schema = t.table_schema and s.table_name = t.table_name and s.non_unique = 0),
   _utf8mb4'checks', (select json_arrayagg(cc.check_clause) from information_schema.table_constraints tc
     straight_join information_schema.check_constraints cc on cc.constraint_schema = tc.constraint_schema and cc.constraint_name = tc.constraint_name
@@ -125,6 +125,8 @@ struct KeyPart {
     place: u32,
     /// None for a part over an expression (MySQL 8.0.13's functional indexes).
     column: Option<String>,
+    /// Whether the index holds only the column's first characters or bytes (`name(10)`).
+    prefix: bool,
 }
 
 /// A column of a foreign key.
@@ -165,6 +167,11 @@ impl Table {
     /// The column of a name, in lower case.
     pub(crate) fn column(&self, name: &str) -> Option<&Column> {
         self.columns.iter().find(|column| column.name == name)
+    }
+
+    /// Whether a unique index holds only a prefix of a column, by its name in lower case.
+    pub(crate) fn prefixed(&self, column: &str) -> bool {
+        self.keys.iter().any(|part| part.prefix && part.column.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(column)))
     }
 
     /// The columns of its primary key, as the catalog writes them.
@@ -355,7 +362,14 @@ pub(crate) mod fixture {
         /// The next column of a unique index.
         pub(crate) fn key(self, index: &str, column: &str) -> Document {
             let place = 1 + self.0["keys"].as_array().map_or(0, |parts| parts.iter().filter(|part| part["index"] == index).count());
-            self.with("keys", json!({ "index": index, "place": place, "column": column }))
+            self.with("keys", json!({ "index": index, "place": place, "column": column, "prefix": false }))
+        }
+
+        /// The next column of a unique index, which holds only a prefix of it.
+        pub(crate) fn prefix(self, index: &str, column: &str) -> Document {
+            let mut document = self.key(index, column);
+            document.0["keys"][0]["prefix"] = json!(true);
+            document
         }
 
         /// The next part of a unique index, over an expression.

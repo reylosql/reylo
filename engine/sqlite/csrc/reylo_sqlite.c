@@ -51,6 +51,7 @@ struct Replay {
   int nKey;
   char *zErrors;     /* what building it reported, as openSchema's errors list them; 0 for nothing */
   char *zTriggers;   /* the headers of the schema's triggers as SQLite parsed them, as JSON (triggerHook) */
+  int iBuilt;        /* its number, which no other replay of the process has */
   int bChanged;      /* a statement prepared on it changed it (statementAuth) */
   Replay *pNext;     /* the one used before it */
 };
@@ -64,7 +65,7 @@ struct Replay {
 static Replay *gReplays;
 static int gnReplays;
 static int gnOpen;              /* replay connections open, which the tests hold to gnReplays */
-static int gnBuilt;             /* replays built, which the tests count */
+static int gnBuilt;             /* replays ever built: each one's number, and what the tests count */
 
 /* ---- capture state: one statement at a time ------------------------------------------------ */
 
@@ -82,7 +83,6 @@ static sqlite3_str *gReturning; /* the RETURNING list */
 static sqlite3_str *gUpdateFrom; /* the SELECT SQLite builds for an UPDATE ... FROM, its target first */
 static sqlite3_str *gDdlSelect;  /* a CREATE TABLE ... AS's SELECT, which runs as the table is made */
 static int gCaptured;           /* the first top-level hook has fired */
-static Table *gWritten;         /* the table an INSERT or UPDATE writes, whose columns tables() keys */
 static Select *gInsertSelect;   /* the SELECT or VALUES that feeds the INSERT, about to be coded */
 static int gUpdateFromNext;     /* the statement is an UPDATE ... FROM whose SELECT is not coded yet */
 typedef struct Seen { Table **a; int n, nAlloc; } Seen;
@@ -1001,7 +1001,6 @@ static void insertHook(Parse *pParse, Table *pTab, IdList *pColumn, ExprList *pL
   int i, n;
   if( skipHook(pParse) || gCaptured ) return;
   gCaptured = 1;
-  gWritten = pTab;
   tableSeen(pTab);
   sqlite3_str_appendchar(gDml, 1, '{');
   kv_str(gDml, "kind", "insert");
@@ -1039,7 +1038,6 @@ static void updateHook(Parse *pParse, Table *pTab, ExprList *pChanges, Expr *pWh
     return;
   }
   gCaptured = 1;
-  gWritten = pTab;
   tableSeen(pTab);
   sqlite3_str_appendchar(gDml, 1, '{');
   kv_str(gDml, "kind", pUpsert ? "upsert" : "update");
@@ -1303,13 +1301,24 @@ static void indexKeys(sqlite3_str *s, Table *pTab, int bPartial){
   }
 }
 
-static void tables(sqlite3_str *s){
+/* Whether the caller already has the facts of table zTable of the replay numbered iBuilt, from the
+** tree of an earlier statement. */
+typedef int (*FactsKept)(const void *pKept, int iBuilt, const char *zTable);
+
+/* The facts of each table the statement reads or writes, by its name: what the schema says of the
+** table, whatever the statement does with it, so null for one whose facts the caller has. A
+** temporary table's are written each time: another table of the main schema may have its name. */
+static void tables(sqlite3_str *s, FactsKept xKept, const void *pKept){
   int t, i;
   sqlite3_str_appendchar(s, 1, '{');
   for(t=0; t<gTables.n; t++){
     Table *pTab = gTables.a[t];
+    int bTemp = sqlite3SchemaToIndex(gDb, pTab->pSchema)==1;
     u8 *aRefused;
-    key(s, pTab->zName); sqlite3_str_appendchar(s, 1, '{');
+    key(s, pTab->zName);
+    if( !bTemp && xKept && xKept(pKept, gReplay->iBuilt, pTab->zName) ){ sqlite3_str_appendall(s, "null,"); continue; }
+    sqlite3_str_appendchar(s, 1, '{');
+    kv_bool(s, "temp", bTemp);
     kv_bool(s, "strict", (pTab->tabFlags & TF_Strict)!=0);
     kv_bool(s, "withoutRowid", (pTab->tabFlags & TF_WithoutRowid)!=0);
     kv_str(s, "rowidAlias", pTab->iPKey>=0 ? pTab->aCol[pTab->iPKey].zCnName : 0);
@@ -1332,8 +1341,7 @@ static void tables(sqlite3_str *s){
       ** by no INSERT. */
       kv_bool(s, "generated", (pCol->colFlags & COLFLAG_GENERATED)!=0);
       kv_bool(s, "hasDefault", hasDefault(pTab, pCol));
-      /* A parameter is written whole only to a column of the table an INSERT or UPDATE writes. */
-      if( pTab==gWritten ) keyMember(s, pTab, i);
+      keyMember(s, pTab, i);
       closeObj(s); sqlite3_str_appendchar(s, 1, ',');
     }
     sqlite3_free(aRefused);
@@ -2309,7 +2317,7 @@ static int openSchema(
   rc = sqlite3_open(":memory:", &p->db);
   if( p->db ) gnOpen++;
   if( rc!=SQLITE_OK ){ replayFree(p); return rc; }
-  gnBuilt++;
+  p->iBuilt = ++gnBuilt;
   gReplay = p; gDb = p->db;
   replayBuild(p, azDdl, nDdl, azFn, aFnArg, nFn, azHost, aHostArg, zHostType, nHost, errors);
   p->pNext = gReplays; gReplays = p; gnReplays++;
@@ -2428,7 +2436,7 @@ static char *missingSchema(const char *zSql, const char *zMsg, int *piOfst, int 
 /* The version of the tree's format, reylo_sqlite_analyze's first member: TREE_VERSION in
 ** src/sqlite_tree.rs, which refuses a tree of another. A change to what either side reads or writes
 ** moves both. Each line names what its version changed, so that two branches that move it conflict. */
-#define REYLO_TREE_VERSION 15 /* pure: whether a call's value turns on its arguments alone */
+#define REYLO_TREE_VERSION 16 /* replay: the facts of its tables are written once */
 
 /*
 ** Analyzes one statement against the schema DDL, with the host's scalar functions (azFn[i] taking
@@ -2437,13 +2445,14 @@ static char *missingSchema(const char *zSql, const char *zMsg, int *piOfst, int 
 ** host's SQLite (azHost[i] taking aHostArg[i] arguments, of type zHostType[i], in capitals for one
 ** it does not build in; nHost is negative
 ** when the host did not list them, and every function this build has is then taken to exist).
-** Returns a JSON document (free with reylo_sqlite_free): { version, statement, dml, updateFrom,
+** xKept is asked, with pKept, whether the caller has a table's facts already (tables); 0 where it has none.
+** Returns a JSON document (free with reylo_sqlite_free): { version, replay, statement, dml, updateFrom,
 ** returning, ddlSelect, tables, virtualTables, hostTables, views, hostCalls, unsafeCalls, triggers, pragma, columns, params,
 ** readonly, error, schemaErrors }.
 */
 char *reylo_sqlite_analyze(
   const char *const *azDdl, int nDdl, const char *zSql, const char *zSent, const char *const *azFn, const int *aFnArg, int nFn,
-  const char *const *azHost, const int *aHostArg, const char *zHostType, int nHost
+  const char *const *azHost, const int *aHostArg, const char *zHostType, int nHost, FactsKept xKept, const void *pKept
 ){
   sqlite3_str *out = sqlite3_str_new(0);
   sqlite3_str *schemaErrors = sqlite3_str_new(0);
@@ -2462,7 +2471,7 @@ char *reylo_sqlite_analyze(
     return sqlite3_str_finish(out);
   }
   gStmt = sqlite3_str_new(0); gDml = sqlite3_str_new(0); gReturning = sqlite3_str_new(0); gUpdateFrom = sqlite3_str_new(0); gDdlSelect = sqlite3_str_new(0);
-  gCaptured = 0; gWritten = 0; gInsertSelect = 0; gUpdateFromNext = 0; gTables.n = 0; gVirtual.n = 0; gViews.n = 0; keysReset(); gHostCall = 0; gnUnsafe = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0; gArm = 0; gnArms = 0;
+  gCaptured = 0; gInsertSelect = 0; gUpdateFromNext = 0; gTables.n = 0; gVirtual.n = 0; gViews.n = 0; keysReset(); gHostCall = 0; gnUnsafe = 0; gTooDeep = 0; gTooTall = 0; gDepth = 0; gFrames = 0; gInView = 0; gArm = 0; gnArms = 0;
   gKeys = -1;
   gHost = azHost; gnHost = nHost; gExtra = azFn; gnExtra = nFn; gnDenied = 0; gDeniedView = 0; gDeniedFn = 0; gPragma = 0;
   sqlite3_set_authorizer(gDb, statementAuth, 0);
@@ -2494,6 +2503,7 @@ char *reylo_sqlite_analyze(
     closeObj(out); sqlite3_str_appendchar(out, 1, ',');
     sqlite3_free(zSchema);
   }else{
+    kv_int(out, "replay", gReplay->iBuilt);
     key(out, "statement"); if( sqlite3_str_length(gStmt) ) sqlite3_str_appendall(out, sqlite3_str_value(gStmt)); else sqlite3_str_appendall(out, "null");
     sqlite3_str_appendchar(out, 1, ',');
     key(out, "dml"); if( sqlite3_str_length(gDml) ) sqlite3_str_appendall(out, sqlite3_str_value(gDml)); else sqlite3_str_appendall(out, "null");
@@ -2527,7 +2537,7 @@ char *reylo_sqlite_analyze(
     }
     closeArr(out); sqlite3_str_appendchar(out, 1, ',');
     kv_bool(out, "readonly", sqlite3_stmt_readonly(pStmt));
-    key(out, "tables"); tables(out); sqlite3_str_appendchar(out, 1, ',');
+    key(out, "tables"); tables(out, xKept, pKept); sqlite3_str_appendchar(out, 1, ',');
     key(out, "virtualTables"); virtualTables(out); sqlite3_str_appendchar(out, 1, ',');
     key(out, "hostTables"); hostTables(out); sqlite3_str_appendchar(out, 1, ',');
     key(out, "views"); views(out); sqlite3_str_appendchar(out, 1, ',');
@@ -2589,7 +2599,7 @@ int main(int argc, char **argv){
   while( fgets(line, sizeof line, f) ){
     char *nl = strchr(line, '\n'); if( nl ) *nl = 0;
     if( line[0]==0 || line[0]=='#' ) continue;
-    char *json = reylo_sqlite_analyze(azDdl, nDdl, line, 0, 0, 0, 0, 0, 0, 0, -1);
+    char *json = reylo_sqlite_analyze(azDdl, nDdl, line, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0);
     printf("%s\n", json);
     reylo_sqlite_free(json);
   }

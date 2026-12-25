@@ -58,6 +58,7 @@ struct TyField {
     nullable: bool,
 }
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// The schema, as SQLite stores it: its `sql` column is the DDL the engine replays into its
 /// in-memory copy. The replayed entry asks the host for it; a host with a connection of its own
@@ -542,7 +543,7 @@ pub(crate) fn may_cascade(analysis: &Analysis, host: &Host) -> Lazy<bool> {
     let sql = &analysis.rewritten.sql;
     let Ok(t) = tree::analyze(&ddl, sql, sql, &[], listed(host_functions.as_deref()).as_deref()) else { return Some(true) };
     let Some(dml) = t.dml.as_ref() else { return Some(true) };
-    let replaces = |info: &tree::TableInfo| match dml.on_error.as_str() {
+    let replaces = |info: &Arc<TableInfo>| match dml.on_error.as_str() {
         "replace" => true,
         "default" => info.replaces,
         _ => false,
@@ -1741,7 +1742,7 @@ fn cast_variable<'n>(n: &'n Node, extras: &Extras) -> Option<&'n String> {
 /// narrows the columns `stable` holds of ([`Analyzer::stable`]), and reduces the outer-joined items
 /// of all it reads. A table's CHECKs, by `tables`, narrow the columns that would fail one if NULL in
 /// the rows the tests keep ([`reylo_engine_core::implied`]).
-fn level_of(sel: &Sel, tables: &HashMap<String, TableInfo>, extras: &Extras, stable: &dyn Fn(&Node) -> bool) -> Level {
+fn level_of(sel: &Sel, tables: &HashMap<String, Arc<TableInfo>>, extras: &Extras, stable: &dyn Fn(&Node) -> bool) -> Level {
     let own: HashSet<i64> = sel.from.iter().map(|f| f.cursor).collect();
     let outer: HashSet<i64> = sel.from.iter().filter(|f| f.outer).map(|f| f.cursor).collect();
     // A RIGHT or FULL JOIN null-extends the items before it after their inner joins' ON terms
@@ -1931,12 +1932,13 @@ fn strict_all<'n>(n: &'n Node, extras: &Extras) -> Vec<&'n Node> {
     }
 }
 
-/// Whether two expressions are one column, or one expression as written ([`written`]).
+/// Whether two expressions are one column, or one expression as written ([`written`]), whose kind
+/// tells most pairs apart with neither written out.
 fn same(a: &Node, b: &Node) -> bool {
     match (a.op.as_str(), b.op.as_str()) {
         ("column", "column") => a.cursor == b.cursor && a.column.is_some() && a.column == b.column,
         ("column", _) | (_, "column") => false,
-        _ => written(a).is_some_and(|w| written(b) == Some(w)),
+        (kind, other) => kind == other && written(a).is_some_and(|w| written(b) == Some(w)),
     }
 }
 
@@ -3754,7 +3756,7 @@ impl Analyzer<'_> {
     /// to one has no target column and takes no NULL.
     fn checked_not_null(&self, table: &str, column: &str) -> bool {
         let own = |n: &Node| n.column.clone().filter(|c| c.eq_ignore_ascii_case(column));
-        let fails = |info: &TableInfo| !held(&info.checks.iter().map(|c| condition(c, &own)).collect::<Vec<_>>(), &[], false).is_empty();
+        let fails = |info: &Arc<TableInfo>| !held(&info.checks.iter().map(|c| condition(c, &own)).collect::<Vec<_>>(), &[], false).is_empty();
         self.column_info(table, column).is_some_and(|c| c.checked_not_null) || self.tree.tables.get(table).is_some_and(fails)
     }
 

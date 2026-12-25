@@ -447,13 +447,16 @@ pub(crate) fn column_of<'e>(e: &'e Expr, tables: &[Table], keys: Option<&Keys>) 
 }
 
 /// Whether a key column compared with another table's column keeps two keys apart: two integers,
-/// which SQL Server compares as the wider, or two columns of one type, and of one collation where
-/// they are strings. Any other two may meet as one's conversion to the other's type.
+/// which SQL Server compares as the wider, two strings of one encoding and one collation or two
+/// binary strings, whichever is padded to its length, or two columns of one type. A comparison and
+/// an index both ignore trailing spaces, and a binary string's trailing zeros. Any other two may
+/// meet as one's conversion to the other's type.
 fn same_domain(key: &Column, other: &Column) -> bool {
     match (family(&key.ty), family(&other.ty)) {
         ("integer", "integer") => true,
         ("other", _) => false,
-        _ => key.ty == other.ty && key.collation == other.collation,
+        (strings @ ("string" | "unicode" | "binary"), others) => strings == others && key.collation == other.collation,
+        _ => key.ty == other.ty,
     }
 }
 
@@ -655,7 +658,7 @@ mod tests {
     }
 
     /// The cardinality of a SELECT of these tables: `ord (id int primary key, acct int, wide bigint,
-    /// ratio real, tag varchar, utag nvarchar)`, `account (id int primary key, parent int, code
+    /// ratio real, tag varchar, ptag char, utag nvarchar)`, `account (id int primary key, parent int, code
     /// varchar unique, twin int computed)`, `items (acct int, sku int, primary key (acct, sku))` and `nodes (h
     /// hierarchyid, n int, primary key (h, n))`, whose first column's type the catalog has no name for.
     fn joined(sql: &str) -> Cardinality {
@@ -666,7 +669,7 @@ mod tests {
     fn joined_where_case(sql: &str, ignores_case: bool) -> Cardinality {
         let s = Parser::parse_sql(&MsSqlDialect {}, sql).unwrap().pop().unwrap();
         let columns = |table: &str| match table {
-            "ord" => json!([[1, "id", "int"], [null, "acct", "int"], [null, "wide", "bigint"], [null, "ratio", "real"], [null, "tag", "varchar"], [null, "utag", "nvarchar"]]),
+            "ord" => json!([[1, "id", "int"], [null, "acct", "int"], [null, "wide", "bigint"], [null, "ratio", "real"], [null, "tag", "varchar"], [null, "ptag", "char"], [null, "utag", "nvarchar"]]),
             "account" => json!([[1, "id", "int"], [null, "parent", "int"], [2, "code", "varchar"], [null, "twin", "int", "computed"]]),
             "items" => json!([[1, "acct", "int"], [1, "sku", "int"]]),
             "nodes" => json!([[1, "h", null], [1, "n", "int"]]),
@@ -698,9 +701,10 @@ mod tests {
             // Unqualified columns, each of the one table that has it where it is named.
             "select tag from ord join account a on a.id = acct where wide = 1 and ord.id = @p_1",
             "select sku from account join items i on i.acct = id and sku = 7 where code = 'x'",
-            // Integers of any width, strings of one type, and a plain GROUP BY.
+            // Integers of any width, strings of one encoding, padded or not, and a plain GROUP BY.
             "select a.id from ord o join account a on a.id = o.wide where o.id = @p_1",
             "select a.id from ord o join account a on a.code = o.tag where o.id = @p_1",
+            "select a.id from ord o join account a on a.code = o.ptag where o.id = @p_1",
             "select a.id, count(*) as n from ord o join account a on a.id = o.acct where o.id = @p_1 group by a.id",
         ] {
             assert_eq!(joined(sql), Cardinality::AtMostOne, "{sql}");

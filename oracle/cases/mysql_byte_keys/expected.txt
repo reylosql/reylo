@@ -17,8 +17,8 @@ random.sql: many () -> { ip: varbinary(≤16) }
 random_inside.sql: many (value: varchar) -> { ip: varbinary(≤16) }
 sealed.sql: at_most_one (value: varchar) -> { ip: varbinary(≤16) }
 token.sql: at_most_one (token: varchar) -> { ip: varbinary(≤16) }
-uuid.sql: at_most_one (id: varchar) -> { id: varchar? }
-uuid_hashed.sql: at_most_one (id: varchar) -> { id: varchar? }
+uuid.sql: at_most_one (id: varchar) -> { id: varchar }
+uuid_hashed.sql: at_most_one (id: varchar) -> { id: varchar }
 uuid_scan.sql: at_most_one (id: varchar) -> { ip: varbinary(≤16) }
-uuid_swapped.sql: at_most_one (id: varchar) -> { id: varchar? }
+uuid_swapped.sql: at_most_one (id: varchar) -> { id: varchar }
 uuid_update.sql: none (id: varchar) -> {  }
