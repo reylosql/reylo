@@ -12,3 +12,10 @@ insert into u values (1, 'a', 'b');
 -- An operator of an extension's beside a built-in one of its name, as `hstore` adds `||`.
 create function boxed_joined(boxed, boxed) returns text language sql as 'select null::text';
 create operator || (leftarg = boxed, rightarg = boxed, function = boxed_joined);
+
+-- A cast to a type of the database's own, whose sources the catalog query does not list.
+create type mood as enum ('sad', 'ok');
+create function mood_of(int) returns mood language sql immutable as $$ select case $1 when 1 then 'sad'::mood end $$;
+create cast (int as mood) with function mood_of(int) as assignment;
+create table people (id int primary key, mood mood);
+insert into people values (1, 'ok'), (7, 'ok');

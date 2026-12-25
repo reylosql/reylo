@@ -160,6 +160,8 @@ struct Item<'a> {
 struct Conjunct<'a> {
     /// A condition the statement writes, or an equality a USING or a NATURAL join stands for.
     expr: Cow<'a, Expr>,
+    /// For a join's, the items its names may be of, which are those the join joins.
+    sees: Option<Range<usize>>,
     /// For a join's, the items it may pin; `None` for the WHERE, which may pin any.
     may_pin: Option<Vec<usize>>,
     /// Whether it holds of every row the FROM returns.
@@ -224,9 +226,16 @@ impl<'a> From<'a> {
         for twj in &s.from {
             from.flatten(twj, ctes, false);
         }
+        // A bare name in an ON may be a column a join around it merges, which the ON does not see.
+        if from.merges_any() {
+            let all = 0..from.items.len();
+            let own: Vec<bool> = from.conjuncts.iter().map(|c| c.sees.as_ref().is_none_or(|sees| *sees == all || from.reads(&c.expr).is_some_and(|read| read.iter().all(|i| sees.contains(i))))).collect();
+            let mut own = own.into_iter();
+            from.conjuncts.retain(|_| own.next().unwrap_or(false));
+        }
         if let Some(w) = &s.selection {
             for expr in conjuncts(w) {
-                from.conjuncts.push(Conjunct { expr: Cow::Borrowed(expr), may_pin: None, inner: true });
+                from.conjuncts.push(Conjunct { expr: Cow::Borrowed(expr), sees: None, may_pin: None, inner: true });
             }
         }
         from
@@ -267,7 +276,7 @@ impl<'a> From<'a> {
             match constraint {
                 JoinConstraint::On(on) => {
                     for expr in conjuncts(on) {
-                        self.conjuncts.push(Conjunct { expr: Cow::Borrowed(expr), may_pin: Some(joined.may_pin.clone()), inner });
+                        self.conjuncts.push(Conjunct { expr: Cow::Borrowed(expr), sees: Some(start..end), may_pin: Some(joined.may_pin.clone()), inner });
                     }
                 }
                 JoinConstraint::Using(names) => {
@@ -297,7 +306,7 @@ impl<'a> From<'a> {
             });
             if let Some((l, r)) = sides {
                 let [left, right] = [l, r].map(|i| Box::new(Expr::CompoundIdentifier(vec![ast::Ident::new(self.items[i].alias.clone()), ast::Ident::new(column.clone())])));
-                self.conjuncts.push(Conjunct { expr: Cow::Owned(Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right }), may_pin: Some(join.may_pin.clone()), inner: join.inner });
+                self.conjuncts.push(Conjunct { expr: Cow::Owned(Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right }), sees: Some(join.left.start..join.right.end), may_pin: Some(join.may_pin.clone()), inner: join.inner });
             }
             self.merges.push(Merged { column, items: join.left.start..join.right.end, of: of.map(|(l, r)| if join.mirrored { r } else { l }) });
         }

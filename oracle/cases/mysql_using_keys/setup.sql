@@ -10,3 +10,11 @@ create table codes (code varchar(20) collate utf8mb4_bin primary key, n int not 
 create table tags (id int primary key, code varchar(20) collate utf8mb4_0900_ai_ci not null);
 create table hidden (org_id int not null, id int not null, seats int not null invisible, note varchar(20), primary key (org_id, id));
 create view held as select org_id, id, name from teams;
+
+-- 'a' and 'A' are one value to the join of these two, and two keys of `labels`.
+create table teams2 (id int primary key, x varchar(10) collate utf8mb4_0900_ai_ci not null);
+create table tags2 (id int primary key, x varchar(10) collate utf8mb4_0900_ai_ci not null);
+create table labels (y varbinary(10) primary key, tag int not null);
+insert into teams2 values (1, 'a');
+insert into tags2 values (1, 'a'), (2, 'A');
+insert into labels values ('a', 1), ('A', 2);

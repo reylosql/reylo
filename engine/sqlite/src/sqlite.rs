@@ -3525,8 +3525,14 @@ impl Analyzer<'_> {
     }
 
     /// The target's columns (lowercase) that hold a value in every row an UPDATE or a DELETE keeps to
-    /// write, as a SELECT of the same WHERE proves it of what it returns ([`level_of`]).
+    /// write, as a SELECT of the same WHERE proves it of what it returns ([`level_of`]). Only of a write
+    /// of one row at most: SQLite finds every row first and reads each again as it writes it, after what
+    /// the row before it set off, an AFTER trigger or a foreign key's `on delete set null`, which may
+    /// have put a NULL there.
     fn kept_non_null(&self, dml: &tree::Dml) -> HashSet<String> {
+        if self.cardinality().0 == Cardinality::Many {
+            return HashSet::new();
+        }
         let columns: Vec<String> = match &self.tree.update_from {
             // The target is the first item an UPDATE ... FROM joins.
             Some(sel) => {
@@ -5923,9 +5929,11 @@ mod tests {
         // What the WHERE read of the row is what it returns, but of a column the SET writes.
         assert_eq!(nullable("delete from users where email = :e returning email, avatar, upper(email) as loud"), [false, true, false]);
         assert_eq!(nullable("update users set name = 'b' where email = :e and score > 1 returning email, score, avatar"), [false, false, true]);
+        // Of several rows, what one sets off may null the next before it is read.
+        assert_eq!(nullable("delete from users where score > 1 returning score"), [true]);
         assert_eq!(nullable("update users set email = :e where email is not null returning email"), [true]);
         assert_eq!(nullable("update users set name = 'b' where email = :e or id = 1 returning email"), [true]);
-        assert_eq!(nullable("update users set name = o.name from users o where users.email = o.email and o.score = 1 returning email, score"), [false, true]);
+        assert_eq!(nullable("update users set name = o.name from users o where users.email = o.email and o.id = 1 returning email, score"), [false, true]);
         assert_eq!(nullable("update users set email = o.name || o.avatar from users o where users.email = o.email returning email"), [true]);
         assert_eq!(triggered("delete from users where email = :e returning email", "create trigger b before delete on users begin update users set email = null where id = old.id; end"), [true]);
         assert_eq!(triggered("delete from users where email = :e returning email", "create trigger b before update on users begin select 1; end"), [false]);

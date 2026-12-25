@@ -2,17 +2,18 @@
 //!
 //! SQL Server finds the FROM item `dbo.orgs.id` reads by the table, among the items under no alias,
 //! and the one `orgs.id` reads by the name each item goes by. So where every item of the batch that
-//! goes by `orgs` is `dbo.orgs` itself, both names read the same column. The batch is read with the
+//! goes by `orgs` is `dbo.orgs` itself, of one database, both names read the same column. The batch is read with the
 //! shorter one, once, where it is parsed ([`crate::batch::parse`]), so that every rule that asks whose
 //! a column is reads it written either way. Where another item goes by the name too, the longer one
-//! stays. A database may tell names apart by case, so names that differ in it alone are one here.
+//! stays, and so it does where two items write the name otherwise, as a database that tells names apart
+//! by case reads two tables.
 
 use sqlparser::ast::{visit_expressions, visit_expressions_mut, Expr, Ident, Statement, TableFactor, Visit, Visitor};
 use std::ops::ControlFlow;
 
-/// What each FROM item goes by, with its schema where it is a table under no alias.
+/// What each FROM item goes by, with its whole name where it is a table under no alias.
 #[derive(Default)]
-struct Items(Vec<(String, Option<String>)>);
+struct Items(Vec<(String, Option<Vec<String>>)>);
 
 impl Visitor for Items {
     type Break = ();
@@ -20,10 +21,8 @@ impl Visitor for Items {
     fn pre_visit_table_factor(&mut self, item: &TableFactor) -> ControlFlow<()> {
         match item {
             TableFactor::Table { name, alias: None, args: None, .. } => {
-                let mut parts = name.0.iter().rev().map(|part| part.as_ident().map(|i| i.value.clone()));
-                if let Some(table) = parts.next().flatten() {
-                    self.0.push((table, Some(parts.next().flatten().unwrap_or_default())));
-                }
+                let whole: Vec<String> = name.0.iter().map(|part| part.as_ident().map_or_else(String::new, |i| i.value.clone())).collect();
+                self.0.extend(whole.last().cloned().map(|table| (table, Some(whole))));
             }
             // Its own items are visited after it.
             TableFactor::NestedJoin { alias: None, .. } => {}
@@ -33,13 +32,10 @@ impl Visitor for Items {
     }
 }
 
-/// The schema and the table a column's name gives, where it gives both.
-fn qualified(e: &Expr) -> Option<(&Ident, &Ident)> {
+/// The table a column's name gives, with its schema at least.
+fn qualified(e: &Expr) -> Option<&[Ident]> {
     match e {
-        Expr::CompoundIdentifier(parts) => match parts.as_slice() {
-            [.., schema, table, _] => Some((schema, table)),
-            _ => None,
-        },
+        Expr::CompoundIdentifier(parts) => parts.split_last().map(|(_, table)| table).filter(|table| table.len() > 1),
         _ => None,
     }
 }
@@ -53,9 +49,11 @@ pub(crate) fn shorten(statements: &mut Vec<Statement>) {
     let mut items = Items::default();
     let _ = Visit::visit(statements, &mut items);
     let _ = visit_expressions_mut(statements, |e| {
-        let one = qualified(e).is_some_and(|(schema, table)| {
-            let mut named = items.0.iter().filter(|(name, _)| name.eq_ignore_ascii_case(&table.value)).peekable();
-            named.peek().is_some() && named.all(|(_, of)| of.as_ref().is_some_and(|of| of.eq_ignore_ascii_case(&schema.value)))
+        let one = qualified(e).is_some_and(|parts| {
+            let mut named = items.0.iter().filter(|(name, _)| name.eq_ignore_ascii_case(&parts[parts.len() - 1].value)).map(|(_, whole)| whole);
+            // The parts both write, from the last: a name may leave out its database.
+            let same = |whole: &Vec<String>| whole.len() > 1 && whole.iter().rev().zip(parts.iter().rev()).all(|(a, b)| a.eq_ignore_ascii_case(&b.value));
+            named.next().is_some_and(|first| first.as_ref().is_some_and(same) && named.all(|other| other == first))
         });
         if let (true, Expr::CompoundIdentifier(parts)) = (one, e) {
             parts.drain(..parts.len() - 2);
@@ -88,6 +86,9 @@ mod tests {
         for sql in [
             "SELECT dbo.orgs.id FROM dbo.orgs JOIN old.orgs ON old.orgs.id = dbo.orgs.id",
             "SELECT (SELECT dbo.orgs.id FROM Orgs) FROM dbo.orgs",
+            // Another database's table, and one that may be another where names keep their case.
+            "SELECT (SELECT count(shop.dbo.orgs.id) FROM archive.dbo.orgs) FROM shop.dbo.orgs",
+            "SELECT (SELECT max(dbo.orgs.id) FROM Dbo.orgs) FROM dbo.orgs",
             "SELECT (SELECT dbo.orgs.id FROM teams orgs) FROM dbo.orgs",
             "SELECT (SELECT dbo.orgs.id FROM (SELECT 1 AS id) orgs) FROM dbo.orgs",
         ] {

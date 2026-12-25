@@ -2883,11 +2883,11 @@ impl<'a> Engine<'a> {
                 infer::WrittenLeaf::Selected(i) => source.and_then(|s| s.columns.get(*i)).map(|c| c.type_oid),
                 infer::WrittenLeaf::Other => None,
             };
-            // No user's or extension's cast targets the column's type, a domain's base type, or none
-            // converts a value of the type written.
+            // No user's or extension's cast targets the column's type, a domain's base type, or the
+            // catalog says what those that do convert, and it is not the type written.
             let uncast = |column: &str, from: Option<u32>| {
                 columns.type_of(&found.target, column).and_then(|t| registry.get(registry.resolve_domain(t))).is_some_and(|t| {
-                    trust.cast_targets.as_ref().is_none_or(|targets| targets.contains(&t.name)) || from.zip(trust.overloads.as_ref()).is_some_and(|(from, o)| !o.0.converts_to(&t.name, from))
+                    trust.cast_targets.as_ref().is_none_or(|targets| targets.contains(&t.name)) || from.zip(trust.overloads.as_ref()).is_some_and(|(from, o)| o.0.converted_to(&t.name) && !o.0.converts_to(&t.name, from))
                 })
             };
             let written = found.non_null(&not_null, &selected, &ty, &uncast);

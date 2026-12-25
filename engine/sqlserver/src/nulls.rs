@@ -185,12 +185,15 @@ pub(crate) fn written(statement: Option<&Statement>, keys: Option<&Keys>, count:
     let kept: Vec<&str> = filters.into_iter().filter_map(|e| read(e, &lookup, keys)).collect();
     let stored = |name: &str| keys.is_some_and(|k| k.columns.iter().any(|c| same_name(&c.name, name, keys) && !c.computed));
     let holds = |name: &str| stored(name) && kept.iter().any(|k| same_name(k, name, keys));
-    // Each column the write names, and whether every value it writes there is never NULL.
+    // Each column the write names, and whether every value it writes there is never NULL. A variable's
+    // `@v = note = 'x'` writes a column too, and an XML column may be a column set, which writes every
+    // sparse column.
     let mut writes: Vec<(String, bool)> = Vec::new();
     let mut named = true;
+    let columns = |name: &str| !name.starts_with('@') && !keys.is_some_and(|k| k.columns.iter().any(|c| same_name(&c.name, name, keys) && c.ty == "xml"));
     crate::params::writes(statement, |column, value| match column.and_then(|c| c.as_ident()) {
-        Some(name) => writes.push((name.value.clone(), never_null_by(value, false, levels, &mut |e| read(e, &lookup, keys).is_some_and(holds)))),
-        None => named = false,
+        Some(name) if columns(&name.value) => writes.push((name.value.clone(), never_null_by(value, false, levels, &mut |e| read(e, &lookup, keys).is_some_and(holds)))),
+        _ => named = false,
     });
     let leaves = |name: &str| {
         let mut values = writes.iter().filter(|(column, _)| same_name(column, name, keys)).peekable();
@@ -684,10 +687,10 @@ mod tests {
     }
 
     /// Which columns of an OUTPUT are never NULL, of a write to `orgs (id int, name, note, tag, qty int,
-    /// total as qty * 2)`.
+    /// doc xml, total as qty * 2)`.
     fn output(sql: &str) -> Vec<bool> {
         let s = parse(sql);
-        let columns = ["id", "name", "note", "tag", "qty", "total"].map(|name| crate::cardinality::Column { name: name.into(), ty: "int".into(), computed: name == "total", ..Default::default() });
+        let columns = ["id", "name", "note", "tag", "qty", "doc", "total"].map(|name| crate::cardinality::Column { name: name.into(), ty: if name == "doc" { "xml" } else { "int" }.into(), computed: name == "total", ..Default::default() });
         let keys = Keys { columns: columns.to_vec(), ignores_case: true, ..Keys::default() };
         written(Some(&s), Some(&keys), crate::sqlserver::result_items(&s).unwrap().len(), &Levels::text())
     }
@@ -707,6 +710,9 @@ mod tests {
         assert_eq!(output("update o set name = 'x' output inserted.name, inserted.note from orgs o join notes n on n.id = o.id where o.note = 'a'"), [true, false]);
         assert_eq!(output("insert into orgs output inserted.name values (1, 'a', 'b', 'c', 2)"), [false]);
         assert_eq!(output("delete from orgs output deleted.note where note = 'a' or id = 1"), [false]);
+        // `@v = column = value` writes the column, and a column set every sparse one.
+        assert_eq!(output("update orgs set @old = note = null output inserted.note, deleted.note where note is not null"), [false, true]);
+        assert_eq!(output("update orgs set doc = '<b>2</b>' output inserted.note where note is not null"), [false]);
         assert_eq!(output("merge orgs t using notes n on n.id = t.id when matched then update set note = 'x' output inserted.note;"), [false]);
     }
 }

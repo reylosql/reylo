@@ -22,3 +22,10 @@ create table made (id integer primary key, a integer, twice integer as (a * 2));
 insert into made (id, a) values (1, 1), (2, null);
 create table paid (id integer primary key, status text not null check (status in ('open', 'paid')), at text, note text, check (status <> 'paid' or at is not null));
 insert into paid values (1, 'paid', 'x', null), (2, 'open', null, null);
+
+-- A write of several rows reads each again after what the row before it set off.
+create table replies (id integer primary key, parent integer references replies (id) on delete set null);
+insert into replies values (1, null), (2, 1), (3, 2), (4, 3);
+create table staff (id integer primary key, email text, boss integer);
+insert into staff values (1, 'a', null), (2, 'b', 1), (3, 'c', 2);
+create trigger staff_after after delete on staff begin update staff set email = null where boss = old.id; end;
