@@ -85,7 +85,8 @@ pub(crate) fn bare_columns(statement: &Statement, columns: &[&str]) -> Vec<bool>
     select.from.iter().for_each(|item| crate::mysql_nulls::merged(item, &mut using, &mut natural));
     let own = |name: &str| !natural && !using.iter().any(|merged| merged.eq_ignore_ascii_case(name));
     let bare = |item: &&SelectItem, name: &str| crate::mysql_names::read(item).is_some_and(|read| read.of.is_some() || own(name));
-    crate::mysql_names::items_at(select, columns.len()).iter().zip(columns).map(|(items, name)| items.iter().all(|item| bare(item, name))).collect()
+    let listed = crate::mysql_names::items_at(select, columns.len());
+    columns.iter().enumerate().map(|(position, name)| listed.at(position).iter().all(|item| bare(item, name))).collect()
 }
 
 /// A name as a key's name writes it: as it is where it is a plain identifier, else in backquotes,

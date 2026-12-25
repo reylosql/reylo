@@ -536,8 +536,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     };
     // The table column a result column reads itself, where the prepare's origin is it, with its table.
     let traced = parsed.as_ref().and_then(crate::mysql_params::traced);
-    let items = traced.as_ref().map(|traced| crate::mysql_names::items_at(traced.select, raw.columns.len())).unwrap_or_default();
-    let origin_of = |position: usize, c: &crate::api::MysqlColumn| traced.as_ref()?.origin(&typed.tables, &items[position], c);
+    let listed = traced.as_ref().map(|traced| crate::mysql_names::items_at(traced.select, raw.columns.len()));
+    let origin_of = |position: usize, c: &crate::api::MysqlColumn| traced.as_ref()?.origin(&typed.tables, listed.as_ref()?.at(position), c);
     // One that reads a key's column bare holds that key's values ([`crate::mysql_ids`]), where its
     // type holds them too.
     let bare = parsed.as_ref().map(|statement| crate::mysql_ids::bare_columns(statement, &raw.columns.iter().map(|c| c.org_name.as_deref().unwrap_or_default()).collect::<Vec<_>>())).unwrap_or_default();
@@ -3695,13 +3695,14 @@ fn documents(statement: Option<&Statement>, raw: &MysqlDescribe, host: &Host) ->
     let Some(traced) = statement.and_then(crate::mysql_params::traced).filter(|_| raw.columns.iter().any(json)) else { return Some(vec![None; raw.columns.len()]) };
     let names: Vec<String> = traced.from.iter().map(|(_, table)| table.to_string()).collect();
     let tables = crate::mysql_tables::of(host, &names)?;
-    let items = crate::mysql_names::items_at(traced.select, raw.columns.len());
-    let read = |(c, items): (&crate::api::MysqlColumn, &Vec<&SelectItem>)| {
+    let listed = crate::mysql_names::items_at(traced.select, raw.columns.len());
+    let read = |(position, c): (usize, &crate::api::MysqlColumn)| {
+        let items = listed.at(position);
         let bare = json(c) && items.iter().all(|item| crate::mysql_names::read(item).is_some());
         let (table, column) = traced.origin(&tables, items, c).filter(|_| bare)?;
         document(table, column)
     };
-    Some(raw.columns.iter().zip(&items).map(read).collect())
+    Some(raw.columns.iter().enumerate().map(read).collect())
 }
 
 /// The canonical schema of the values the CHECKs of `table` that call `json_schema_valid` on `column`,

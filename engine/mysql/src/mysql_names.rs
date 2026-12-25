@@ -65,18 +65,44 @@ pub(crate) fn read(item: &SelectItem) -> Option<Read<'_>> {
     }
 }
 
+/// The items of a select list each of its result columns may be ([`items_at`]).
+pub(crate) struct Listed<'s> {
+    /// Per column, the item at its place, where that is known.
+    placed: Vec<Option<&'s SelectItem>>,
+    /// The items with no known place.
+    unplaced: Vec<&'s SelectItem>,
+}
+
+impl<'s> Listed<'s> {
+    /// The items the column at `position` may be.
+    pub(crate) fn at(&self, position: usize) -> &[&'s SelectItem] {
+        match &self.placed[position] {
+            Some(item) => std::slice::from_ref(item),
+            None => &self.unplaced,
+        }
+    }
+}
+
 /// The items of a select list each of its `count` result columns may be: the one at its place, or,
 /// where two wildcards leave the places between them unknown, each item that has none
 /// ([`reylo_engine_core::analysis::places`]).
-pub(crate) fn items_at(select: &Select, count: usize) -> Vec<Vec<&SelectItem>> {
+pub(crate) fn items_at(select: &Select, count: usize) -> Listed<'_> {
     let wildcard = |item: &SelectItem| matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..));
     let widths: Vec<Option<usize>> = select.projection.iter().map(|item| (!wildcard(item)).then_some(1)).collect();
-    let (placed, unplaced): (Vec<_>, Vec<_>) = select.projection.iter().zip(reylo_engine_core::analysis::places(&widths, count)).partition(|(_, place)| place.is_some());
-    let mut out = vec![unplaced.into_iter().map(|(item, _)| item).collect::<Vec<_>>(); count];
-    for (item, place) in placed {
-        place.into_iter().flatten().for_each(|i| out[i] = vec![item]);
+    let mut listed = Listed { placed: vec![None; count], unplaced: Vec::new() };
+    for (item, place) in select.projection.iter().zip(reylo_engine_core::analysis::places(&widths, count)) {
+        match place {
+            Some(place) => listed.placed[place].fill(Some(item)),
+            None => listed.unplaced.push(item),
+        }
     }
-    out
+    listed
+}
+
+/// Whether two names of columns are one, which every server compares without regard to case, in
+/// letters past ASCII too: `État` and `état`.
+pub(crate) fn same_column(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
 }
 
 /// Whether two names may be one on some server: equal without regard to ASCII case, or, where

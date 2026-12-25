@@ -22,7 +22,7 @@
 use crate::api::{MysqlColumn, MysqlDescribe, Scope};
 use crate::host::{as_str, Host, Lazy};
 use crate::mysql::Views;
-use crate::mysql_names::{column_reference, Read, Reads, TableName};
+use crate::mysql_names::{column_reference, same_column, Read, Reads, TableName};
 use crate::types::Type;
 use syntax::mysql::ast::{Cte, ObjectNamePart, Query, Select, SelectItem, SetExpr, SetOperator, TableFactor, TableWithJoins, With};
 
@@ -269,26 +269,27 @@ fn select_column(q: &Query, select: &Select, position: usize, described: Option<
         },
     };
     let Some(column) = described.columns.get(position) else { return Some(None) };
-    let listed = crate::mysql_names::items_at(select, described.columns.len()).swap_remove(position);
+    let listed = crate::mysql_names::items_at(select, described.columns.len());
+    let listed = listed.at(position);
     let Some(reads) = listed.iter().map(|item| crate::mysql_names::read(item)).collect::<Option<Vec<Read>>>() else { return Some(None) };
     // The column's name: the reference's own, or behind a wildcard the name the server gives as its
     // origin.
-    let name = match listed.as_slice() {
+    let name = match listed {
         [SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }] => column_reference(e).map(|(_, name)| name),
         _ => column.org_name.as_deref().filter(|name| !name.is_empty()),
     };
     let Some(name) = name else { return Some(None) };
     // The FROM items the column may be of: the one its item names, or each where it names none.
     let items = items(q, select);
-    let mut of = Vec::new();
+    let mut of = vec![false; items.len()];
     for read in &reads {
         match read.of.map(|qualifier| named(&items, &qualifier)) {
-            Some(Some(i)) => of.push(i),
+            Some(Some(i)) => of[i] = true,
             Some(None) => return Some(None),
-            None => of.extend(0..items.len()),
+            None => of.fill(true),
         }
     }
-    let items: Vec<(String, Item)> = items.into_iter().enumerate().filter(|(i, _)| of.contains(i)).map(|(_, item)| item).collect();
+    let items: Vec<(String, Item)> = items.into_iter().zip(of).filter(|(_, of)| *of).map(|(item, _)| item).collect();
     let mut candidates = from_origin(&items, column);
     // A wildcard's column of a view MySQL materializes names the view's base table as its origin, as
     // a derived table's does, so beside a view it may be any of theirs.
@@ -385,10 +386,10 @@ enum Found {
 fn inner_position(inner: &Query, listed: &[String], name: &str, host: &Host) -> Lazy<Found> {
     let at = |position: Option<usize>| position.map_or(Found::Absent, Found::At);
     if !listed.is_empty() {
-        return Some(at(listed.iter().position(|c| c.eq_ignore_ascii_case(name))));
+        return Some(at(listed.iter().position(|c| same_column(c, name))));
     }
     Some(match host.describe(&inner.to_string())? {
-        Ok(d) => at(d.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name))),
+        Ok(d) => at(d.columns.iter().position(|c| same_column(&c.name, name))),
         Err(_) => Found::Unknown,
     })
 }
@@ -427,7 +428,7 @@ fn table_column(schema: Option<&str>, table: &str, column: &str, host: &Host) ->
     if rows.is_empty() {
         return Some(Column::Unknown);
     }
-    let Some(row) = rows.iter().find(|row| row.first().and_then(as_str).is_some_and(|c| c.eq_ignore_ascii_case(column))) else { return Some(Column::Absent) };
+    let Some(row) = rows.iter().find(|row| row.first().and_then(as_str).is_some_and(|c| same_column(c, column))) else { return Some(Column::Absent) };
     let Some(column_type) = row.get(1).and_then(as_str) else { return Some(Column::Other) };
     let lower = column_type.to_ascii_lowercase();
     let labels = crate::mysql_types::labels(column_type);
