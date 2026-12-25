@@ -8,9 +8,12 @@ export type Handle = { run(query: any, params?: any): any; transaction?(f: (tx: 
 type Runner = Pick<Handle, "run">;
 type Name = "postgres" | "mysql" | "sqlite";
 
+/** The driver a handle runs on: `run` where it answers through a promise, `sync` alone where it answers at once. */
+const driverOf = (db: Handle) => (db as { "~driver"?: { dialect: string; run?: unknown; sync?: unknown } })["~driver"];
+
 /** The database of the handle's driver. */
 export function dialectOf(db: Handle): Name {
-  const dialect = (db as { "~dialect"?: string })["~dialect"];
+  const dialect = driverOf(db)?.dialect;
   if (dialect && dialect in dialects) return dialect as Name;
   throw new TypeError(dialect ? `Better Auth has no ${dialect} database: pass a reylo() on Postgres, MySQL or SQLite.` : "This takes a Reylo handle, as reylo(pool) returns.");
 }
@@ -75,7 +78,7 @@ class ReyloDriver implements Driver {
     this.#db = db;
     this.#dialect = dialect;
     this.#fields = fields;
-    this.#sync = (db as { "~sync"?: boolean })["~sync"] === true;
+    this.#sync = !driverOf(db)?.run;
   }
 
   async init() {}

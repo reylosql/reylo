@@ -68,10 +68,10 @@ const app = async (adapter: string) =>
 /** The most bytes each adapter's bundle of one query has, minified, and then gzipped, where a hundred or so are the difference between one zlib and another. */
 const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "better-sqlite3": [19000, 8300],
-  "bun-sql": [33700, 14300],
+  "bun-sql": [33800, 14300],
   "bun-sqlite": [19000, 8300],
   "clickhouse": [40400, 15900],
-  "d1": [21900, 9500],
+  "d1": [22000, 9500],
   "drizzle": [16900, 7700],
   "durable-objects": [19300, 8600],
   "knex": [34900, 14300],

@@ -292,7 +292,7 @@ function methods(kind: Kind, level: Level): any {
     );
   const transaction = <T>(f: (tx: any) => Promise<T>, trying?: Options): Promise<T> => kept(inTurn(level, true, () => open(kind, level, f, !!trying), trying?.signal, !trying || !!level.parent));
   return {
-    "~dialect": driver.dialect,
+    "~driver": driver,
     run: (query: unknown, params?: unknown, options?: Options) => run(query, params, options),
     async try(query: unknown, params?: unknown, options?: Options) {
       try {
@@ -486,8 +486,7 @@ function syncMethods(kind: SyncKind, client: Client, level: SyncLevel): any {
       }
     });
   return {
-    "~dialect": driver.dialect,
-    "~sync": true,
+    "~driver": driver,
     run,
     try(query: unknown, params?: unknown) {
       try {
