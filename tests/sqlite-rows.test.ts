@@ -200,6 +200,22 @@ test("sqlite: node:sqlite's columns() is called once for each time a statement i
   }
 });
 
+test("sqlite: a column a migration renamed is undefined in the row, where its old name is also a property every object inherits", async () => {
+  const { db, built, file } = sqliteProject("reylo-rows-inherited-", "create table items (id integer primary key, constructor text); insert into items values (1, 'a')");
+  const other = new (driver("better-sqlite3"))(file);
+  try {
+    const first = await built("first", "select * from items where id = 1");
+    const clients = { "node:sqlite": db, "without stat()": nodeSqliteWith(db, { stat: undefined }), "better-sqlite3": other };
+    for (const [name, client] of Object.entries(clients)) assert.deepEqual(on(client).run(first), { id: 1, constructor: "a" }, name);
+    db.exec("alter table items rename column constructor to manufacturer");
+    for (const [name, client] of Object.entries(clients)) assert.deepEqual(on(client).run(first), { id: 1, constructor: undefined }, name);
+  } finally {
+    other.close();
+    db.close();
+    await closeSessions();
+  }
+});
+
 test("sqlite: a read whose object some Nodes can't name after a column was dropped is run again, and a write is not", async () => {
   const { db, built } = sqliteProject("reylo-rows-unnamed-", "create table items (id integer primary key, name text); insert into items values (1, 'a')");
   try {

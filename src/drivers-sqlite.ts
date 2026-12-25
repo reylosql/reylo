@@ -20,8 +20,10 @@ function read(q: Q, rows: unknown[], names: () => readonly string[] | undefined,
     const first = rows[0] as Record<string, unknown>;
     // One value per row has a name SQLite made up.
     const mine = columnNames(q);
-    if (mine.includes("__proto__") && !Object.hasOwn(first, "__proto__")) throw new DecodeError("This client cannot return a column named __proto__: it builds each row by assigning each name, which sets the object's prototype and loses the value. Give the column an alias in the statement.");
-    const keys = mine.length && mine.every((n) => n! in first) ? (mine as string[]) : Object.keys(first);
+    // Its own names alone: every object answers to `constructor` and the rest of its prototype's.
+    const has = (n: string) => Object.hasOwn(first, n);
+    if (mine.includes("__proto__") && !has("__proto__")) throw new DecodeError("This client cannot return a column named __proto__: it builds each row by assigning each name, which sets the object's prototype and loses the value. Give the column an alias in the statement.");
+    const keys = mine.length && mine.every(has) ? (mine as string[]) : Object.keys(first);
     rows = rows.map((row) => keys.map((k) => (row as Record<string, unknown>)[k]));
     at = keys;
   } else if (moves(q)) at = names();
