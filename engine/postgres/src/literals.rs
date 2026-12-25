@@ -10,9 +10,11 @@
 //!   table is what that query gives it. The WHERE of the query that reads it leaves out those it is FALSE
 //!   of ([`reylo_engine_core::implied::passing`]).
 //! - A `case`, a `coalesce`, `greatest`, `least`, `nullif`, `min`, `max` and a scalar subquery is one of
-//!   the values it picks from, a `union`'s column either arm's, an `intersect`'s or an `except`'s the
-//!   left's, a `values` list's each row's, and a cast to a built-in type without a modifier what it
-//!   casts, where it keeps that as written.
+//!   the values it picks from, a set operation's column either arm's, a `values` list's each row's, and a
+//!   cast to a built-in type without a modifier what it casts, where it keeps that as written.
+//!
+//! Each goes with its type ([`Known`]), since what stands beside a constant may be what types it: `'01'`
+//! beside an integer is 1.
 //!
 //! The type the server describes the column as narrows to them, or keeps every value where one is no
 //! value it holds unchanged ([`reylo_engine_core::literal::narrow`]).
@@ -26,10 +28,64 @@ use reylo_engine_core::literal::{any_of, Literal};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use syntax::postgres::protobuf::{self, a_const::Val, node::Node as N, AConst, AExprKind, Node, SelectStmt, SetOperation, SubLinkType};
+use syntax::postgres::protobuf::{self, a_const::Val, node::Node as N, AConst, AExprKind, Node, SelectStmt, SubLinkType};
 
 /// The values an expression is one of, NULL aside, or `None` where it may hold another.
 type Values = Option<Vec<Literal>>;
+
+/// What an expression is known to hold.
+#[derive(Clone)]
+struct Known {
+    values: Vec<Literal>,
+    /// Its type: none for a string constant or a NULL written with none, which what stands beside it types.
+    ty: Option<u32>,
+    /// Whether it is a constant or a table's column, or made of those alone by what gives one value
+    /// wherever it is computed: Postgres may compute an expression of a subquery again after the WHERE
+    /// around it tested it, and a scalar subquery may then find another row.
+    stable: bool,
+}
+
+impl Known {
+    fn of(value: Literal, ty: Option<u32>) -> Known {
+        Known { values: vec![value], ty, stable: true }
+    }
+
+    /// One of several, where one type reads each as it is.
+    fn any(each: impl Iterator<Item = Option<Known>>) -> Option<Known> {
+        let mut every = Vec::new();
+        let mut of = Known { values: Vec::new(), ty: None, stable: true };
+        for known in each {
+            let known = known?;
+            of.ty = match (of.ty, known.ty) {
+                (ty, None) | (None, ty) => ty,
+                (Some(a), Some(b)) => Some(common(a, b)?),
+            };
+            of.stable &= known.stable;
+            every.push(Some(known.values));
+        }
+        of.values = any_of(every)?;
+        // A string constant beside a value of another type is read as one of that type.
+        let read = of.ty.is_some_and(|ty| !strings(ty)) && of.values.iter().any(|value| matches!(value, Literal::Text(_)));
+        (!read).then_some(of)
+    }
+}
+
+/// Whether a type holds a string as it is written.
+fn strings(ty: u32) -> bool {
+    matches!(ty, oid::TEXT | oid::VARCHAR)
+}
+
+/// The type two others' values are both read as unchanged, of those the values here are of.
+fn common(a: u32, b: u32) -> Option<u32> {
+    const NUMBERS: &[u32] = &[oid::INT2, oid::INT4, oid::INT8, oid::NUMERIC, oid::FLOAT8];
+    let rank = |ty: u32| NUMBERS.iter().position(|number| *number == ty);
+    match (rank(a), rank(b)) {
+        _ if a == b => Some(a),
+        (Some(x), Some(y)) => Some(NUMBERS[x.max(y)]),
+        _ if strings(a) && strings(b) => Some(oid::TEXT),
+        _ => None,
+    }
+}
 
 /// What the catalog says that the values rest on.
 #[derive(Clone, Copy)]
@@ -50,20 +106,20 @@ pub(crate) struct Reads<'c> {
 /// known; `None` where the statement returns no rows of its own targets.
 pub(crate) fn columns(sql: &str, reads: Reads) -> Option<(Vec<Values>, bool)> {
     let relations = Relations { reads, views: RefCell::default(), tables: RefCell::default(), narrowed: Cell::new(false) };
-    relations.columns(sql).map(|columns| (columns, relations.narrowed.get()))
+    relations.columns(sql).map(|columns| (columns.into_iter().map(|known| known.map(|known| known.values)).collect(), relations.narrowed.get()))
 }
 
 /// The columns of the relations a statement reads, each relation's read once.
 struct Relations<'c> {
     reads: Reads<'c>,
-    views: RefCell<HashMap<String, Option<Rc<Vec<Values>>>>>,
+    views: RefCell<HashMap<String, Option<Rc<Vec<Option<Known>>>>>>,
     tables: RefCell<HashMap<String, Rc<Vec<(String, Vec<Literal>)>>>>,
     /// Whether a WHERE left out a value of a column.
     narrowed: Cell<bool>,
 }
 
 impl Relations<'_> {
-    fn columns(&self, sql: &str) -> Option<Vec<Values>> {
+    fn columns(&self, sql: &str) -> Option<Vec<Option<Known>>> {
         let parsed = crate::stack::view(sql).ok()?;
         let [stmt] = parsed.protobuf.stmts.as_slice() else { return None };
         let top = stmt.stmt.as_deref()?.node.as_ref()?;
@@ -83,7 +139,7 @@ impl Relations<'_> {
     }
 
     /// The values of each column of the view `relation`, none of them known where it reads itself.
-    fn view(&self, relation: &str) -> Option<Rc<Vec<Values>>> {
+    fn view(&self, relation: &str) -> Option<Rc<Vec<Option<Known>>>> {
         if let Some(known) = self.views.borrow().get(relation) {
             return known.clone();
         }
@@ -200,7 +256,7 @@ struct Reader<'q, 'r> {
     queries: RefCell<HashMap<*const SelectStmt, Rc<Query<'q>>>>,
     /// Each query's columns read so far, `None` while one is being read, as a recursive query's is where
     /// it reads itself.
-    known: RefCell<HashMap<(*const SelectStmt, usize), Values>>,
+    known: RefCell<HashMap<(*const SelectStmt, usize), Option<Known>>>,
 }
 
 impl<'q> Reader<'q, '_> {
@@ -231,69 +287,79 @@ impl<'q> Reader<'q, '_> {
         query
     }
 
-    /// The values of column `at` of a query's result.
-    fn column(&self, s: &'q SelectStmt, scope: &Rc<Scope<'q>>, at: usize) -> Values {
+    /// What column `at` of a query's result holds. A string of no type is a `text` there.
+    fn column(&self, s: &'q SelectStmt, scope: &Rc<Scope<'q>>, at: usize) -> Option<Known> {
         let key = (std::ptr::from_ref(s), at);
         if let Some(known) = self.known.borrow().get(&key) {
             return known.clone();
         }
         self.known.borrow_mut().insert(key, None);
-        let values = self.result(s, scope, at);
-        self.known.borrow_mut().insert(key, values.clone());
-        values
+        let known = self.result(s, scope, at).map(|known| Known { ty: known.ty.or((!known.values.is_empty()).then_some(oid::TEXT)), ..known });
+        self.known.borrow_mut().insert(key, known.clone());
+        known
     }
 
-    fn result(&self, s: &'q SelectStmt, scope: &Rc<Scope<'q>>, at: usize) -> Values {
+    fn result(&self, s: &'q SelectStmt, scope: &Rc<Scope<'q>>, at: usize) -> Option<Known> {
+        // An INTERSECT and an EXCEPT compare the arms' rows, and may return the right one's writing of an
+        // equal value.
         if let (Some(left), Some(right)) = (s.larg.as_deref(), s.rarg.as_deref()) {
             let scope = self.scope(s, scope);
-            let left = self.column(left, &scope, at);
-            // An INTERSECT's and an EXCEPT's rows are its left arm's, as that arm wrote them.
-            return if s.op == SetOperation::SetopUnion as i32 { any_of([left, self.column(right, &scope, at)]) } else { left };
+            return Known::any([left, right].into_iter().map(|arm| self.column(arm, &scope, at)));
         }
         let query = self.query(s, scope);
         if s.values_lists.is_empty() {
             return self.read(query.columns.as_ref()?.get(at)?, &query);
         }
-        any_of(s.values_lists.iter().map(|row| self.expr(row_of(row)?.get(at)?, &query)))
+        Known::any(s.values_lists.iter().map(|row| self.expr(row_of(row)?.get(at)?, &query)))
     }
 
-    fn read(&self, read: &Read<'q>, query: &Query<'q>) -> Values {
+    fn read(&self, read: &Read<'q>, query: &Query<'q>) -> Option<Known> {
         match read {
             Read::Of(node) => self.expr(node, query),
             Read::Place(item, at) => self.shown(query, *item, *at),
         }
     }
 
-    /// The values of a column of an item of the FROM, those the query's tests leave.
-    fn shown(&self, query: &Query<'q>, item: usize, at: usize) -> Values {
+    /// What a column of an item of the FROM holds in the rows the query's tests leave.
+    fn shown(&self, query: &Query<'q>, item: usize, at: usize) -> Option<Known> {
         let Reads { columns, views, written, trust, labels, tested } = self.relations.reads;
-        let (values, ty) = match (query.items.get(item)?.node.as_ref()?, query.level.relation_at(item)) {
+        let known = match (query.items.get(item)?.node.as_ref()?, query.level.relation_at(item)) {
             (N::RangeVar(_), Some(relation)) if written.contains(relation) => return None,
-            (N::RangeVar(_), Some(relation)) if views.contains_key(relation) => (self.relations.view(relation)?.get(at)?.clone()?, None),
+            (N::RangeVar(_), Some(relation)) if views.contains_key(relation) => self.relations.view(relation)?.get(at)?.clone()?,
             (N::RangeVar(_), Some(relation)) => {
-                let ty = columns.type_at(relation, at);
-                let listed = self.relations.table(relation, at).or_else(|| Some(labels(ty?)?.into_iter().map(Literal::Text).collect()));
-                (listed?, ty)
+                let ty = columns.type_at(relation, at)?;
+                let values = self.relations.table(relation, at).or_else(|| Some(labels(ty)?.into_iter().map(Literal::Text).collect()))?;
+                Known { values, ty: Some(ty), stable: true }
             }
             (N::RangeVar(table), None) => {
                 let (select, scope) = query.scope.query(&table.relname)?;
-                (self.column(select, &scope, at)?, None)
+                self.column(select, &scope, at)?
             }
-            (N::RangeSubselect(sub), _) => (self.column(sub.subquery.as_deref().and_then(crate::jsonshape::as_select)?, &query.scope, at)?, None),
+            (N::RangeSubselect(sub), _) => self.column(sub.subquery.as_deref().and_then(crate::jsonshape::as_select)?, &query.scope, at)?,
             _ => return None,
         };
-        let Some(ty) = ty.or_else(|| type_of(&values)).filter(|_| tested) else { return Some(values) };
-        let count = values.len();
-        let passing = crate::implied::passing(values, &query.tests, ty, trust, &|node| query.place(node) == Some((item, at)));
-        self.relations.narrowed.set(self.relations.narrowed.get() || passing.len() < count);
-        Some(passing)
+        let Some(ty) = known.ty.filter(|_| tested && known.stable) else { return Some(known) };
+        let count = known.values.len();
+        let values = crate::implied::passing(known.values, &query.tests, ty, trust, &|node| query.place(node) == Some((item, at)));
+        self.relations.narrowed.set(self.relations.narrowed.get() || values.len() < count);
+        Some(Known { values, ..known })
     }
 
-    fn expr(&self, node: &'q Node, query: &Query<'q>) -> Values {
+    fn expr(&self, node: &'q Node, query: &Query<'q>) -> Option<Known> {
         let trust = self.relations.reads.trust;
+        let any = |args: &'q [Node]| Known::any(args.iter().map(|arg| self.expr(arg, query)));
         match node.node.as_ref()? {
-            N::AConst(c) if c.isnull => Some(Vec::new()),
-            N::AConst(c) => Some(vec![constant(c)?]),
+            N::AConst(c) if c.isnull => Some(Known { values: Vec::new(), ty: None, stable: true }),
+            N::AConst(c) => {
+                let value = constant(c)?;
+                let ty = match (&value, c.val.as_ref()?) {
+                    (Literal::Boolean(_), _) => Some(oid::BOOL),
+                    (_, Val::Ival(_)) => Some(oid::INT4),
+                    (Literal::Number(n), _) => Some(if n.parse::<i64>().is_ok() { oid::INT8 } else { oid::NUMERIC }),
+                    (Literal::Text(_), _) => None,
+                };
+                Some(Known::of(value, ty))
+            }
             N::ColumnRef(_) => {
                 let (item, at) = query.place(node)?;
                 self.shown(query, item, at)
@@ -303,21 +369,21 @@ impl<'q> Reader<'q, '_> {
                 if !name.typmods.is_empty() || !name.array_bounds.is_empty() || name.setof || name.pct_type {
                     return None;
                 }
-                let arg = cast.arg.as_deref()?;
-                // A cast of a cast reads the value through the inner type, which may round it:
-                // `0.30000000000000004::float8::numeric` is 0.3.
-                if matches!(arg.node, Some(N::TypeCast(_))) {
-                    return None;
-                }
                 // Only a type that keeps a constant as written, NULL's too: `null::"char"` makes the
                 // type a union's other arms are read as, which cuts `'abc'` to `'a'`.
-                let target = crate::infer::builtin_name(&name.names).filter(|t| KEEPS.contains(&t.as_str()))?;
-                // And only by the built-in cast, where a user may have made one to the type.
-                if !matches!(arg.node, Some(N::AConst(_))) {
-                    let of = query.level.column_type(arg, self.relations.reads.columns).map_or(Operand::Opaque, Operand::Is);
-                    trust.resolves(Kind::Cast, &target, &[of])?;
+                let (name, target) = crate::infer::builtin_name(&name.names).and_then(|name| KEEPS.iter().find(|(kept, _)| *kept == name)).copied()?;
+                let known = self.expr(cast.arg.as_deref()?, query)?;
+                if let Some(ty) = known.ty {
+                    // A cast from one type to another that keeps each value, and the built-in one, where a
+                    // user may have made another: a double to a `numeric` rounds, `0.30000000000000004` to 0.3.
+                    let keeps = match common(ty, target) {
+                        Some(_) => ty != oid::FLOAT8 || target == oid::FLOAT8,
+                        None => strings(target) && ty >= crate::implied::FIRST_USER_OID,
+                    };
+                    trust.resolves(Kind::Cast, name, &[Operand::Is(ty)]).filter(|_| keeps)?;
                 }
-                self.expr(arg, query)?.into_iter().map(|l| cast_to(&target, l)).collect()
+                let values = known.values.into_iter().map(|value| cast_to(name, value)).collect::<Option<_>>()?;
+                Some(Known { values, ty: Some(target), stable: known.stable })
             }
             // A comparison under a collation of the database's own may take two strings for one.
             N::CollateClause(c) if trust.deterministic_only || matches!(crate::infer::builtin_name(&c.collname).as_deref(), Some("C" | "POSIX")) => self.expr(c.arg.as_deref()?, query),
@@ -326,21 +392,34 @@ impl<'q> Reader<'q, '_> {
                     N::CaseWhen(when) => self.expr(when.result.as_deref()?, query),
                     _ => None,
                 });
-                any_of(results.chain(c.defresult.as_deref().map(|otherwise| self.expr(otherwise, query))))
+                Some(Known { stable: false, ..Known::any(results.chain(c.defresult.as_deref().map(|otherwise| self.expr(otherwise, query))))? })
             }
-            N::CoalesceExpr(c) => any_of(c.args.iter().map(|arg| self.expr(arg, query))),
-            N::MinMaxExpr(m) => any_of(m.args.iter().map(|arg| self.expr(arg, query))),
-            N::AExpr(e) if e.kind == AExprKind::AexprNullif as i32 => self.expr(e.lexpr.as_deref()?, query),
+            N::CoalesceExpr(c) => any(&c.args),
+            N::MinMaxExpr(m) => any(&m.args),
+            N::AExpr(e) if e.kind == AExprKind::AexprNullif as i32 => {
+                let known = self.expr(e.lexpr.as_deref()?, query)?;
+                // What it is compared with types a string of no type, and may convert it.
+                let beside = e.rexpr.as_deref()?;
+                let typed = |ty: u32| match beside.node.as_ref() {
+                    Some(N::AConst(_) | N::ParamRef(_)) => Some(ty),
+                    _ => common(ty, query.level.column_type(beside, self.relations.reads.columns).or_else(|| self.expr(beside, query)?.ty)?),
+                };
+                let stable = known.stable && matches!(beside.node, Some(N::AConst(_) | N::ParamRef(_) | N::ColumnRef(_)));
+                (known.values.is_empty() || known.ty.and_then(typed).is_some()).then_some(Known { stable, ..known })
+            }
             N::FuncCall(call) => {
                 let ([arg], name) = (call.args.as_slice(), crate::infer::builtin_name(&call.funcname)?) else { return None };
                 if !matches!(name.as_str(), "min" | "max") {
                     return None;
                 }
-                let values = self.expr(arg, query)?;
-                trust.resolves(Kind::Function, &name, &[Operand::Is(type_of(&values)?)])?;
-                Some(values)
+                let known = self.expr(arg, query)?;
+                trust.resolves(Kind::Function, &name, &[Operand::Is(known.ty.unwrap_or(oid::TEXT))])?;
+                Some(Known { stable: false, ..known })
             }
-            N::SubLink(link) if link.sub_link_type == SubLinkType::ExprSublink as i32 => self.column(link.subselect.as_deref().and_then(crate::jsonshape::as_select)?, &query.scope, 0),
+            N::SubLink(link) if link.sub_link_type == SubLinkType::ExprSublink as i32 => {
+                let known = self.column(link.subselect.as_deref().and_then(crate::jsonshape::as_select)?, &query.scope, 0)?;
+                Some(Known { stable: false, ..known })
+            }
             _ => None,
         }
     }
@@ -351,19 +430,6 @@ impl<'q> Reader<'q, '_> {
 fn row_of(row: &Node) -> Option<&[Node]> {
     let N::List(row) = row.node.as_ref()? else { return None };
     (!row.items.iter().any(crate::infer::spreads)).then_some(&row.items)
-}
-
-/// The type an operator or a function reads an expression of these values as: every one that gives a
-/// string is a `text`, a `varchar` or an untyped constant, which each compare as `text`.
-fn type_of(values: &[Literal]) -> Option<u32> {
-    let all = |is: fn(&Literal) -> bool| !values.is_empty() && values.iter().all(is);
-    if all(|v| matches!(v, Literal::Text(_))) {
-        Some(oid::TEXT)
-    } else if all(|v| matches!(v, Literal::Number(n) if n.bytes().all(|b| b.is_ascii_digit() || b == b'-'))) {
-        Some(oid::INT8)
-    } else {
-        None
-    }
 }
 
 /// Whether every server reads a string constant as the parser does: one with no backslash in it,
@@ -384,7 +450,7 @@ pub(crate) fn constant(c: &AConst) -> Option<Literal> {
 }
 
 /// The built-in types a constant may be cast to and keep its value as written ([`cast_to`]).
-const KEEPS: &[&str] = &["text", "varchar", "int2", "int4", "int8", "numeric", "float8", "bool"];
+const KEEPS: &[(&str, u32)] = &[("text", oid::TEXT), ("varchar", oid::VARCHAR), ("int2", oid::INT2), ("int4", oid::INT4), ("int8", oid::INT8), ("numeric", oid::NUMERIC), ("float8", oid::FLOAT8), ("bool", oid::BOOL)];
 
 /// A constant cast to a built-in type, where the cast keeps the value as written: a string to a
 /// string, a whole number written in digits to an integer, and a number to `numeric` or a double.
@@ -436,7 +502,7 @@ mod tests {
         assert_eq!(shown("select 'user' as kind, 1 as n, -2.50 as d, true as t, null as z, id from users"), [v(&["'user'"]), v(&["1"]), v(&["-2.50"]), v(&["true"]), v(&[]), None]);
         // Each arm of a union, the left of an intersect or an except, and each row of a values list.
         assert_eq!(shown("select 'user' as kind, id from users union all select 'org', id from orgs"), [v(&["'user'", "'org'"]), None]);
-        assert_eq!(shown("select 'a' as k intersect select 'b' except select 'c'"), [v(&["'a'"])]);
+        assert_eq!(shown("select 'a' as k intersect select 'b' except select 'c'"), [v(&["'a'", "'b'", "'c'"])]);
         assert_eq!(shown("select 'a' as k union select k from t"), [None]);
         assert_eq!(shown("values (1, 'a'), (2, null)"), [v(&["1", "2"]), v(&["'a'"])]);
         // A case whose every result is one, and a collation, which keeps the value.
@@ -486,7 +552,7 @@ mod tests {
         assert_eq!(held("select * from orgs"), [None, status.clone(), tier.clone(), live.clone(), None]);
         assert_eq!(held("select o.live, o.status::text from orgs o"), [live.clone(), status.clone()]);
         assert_eq!(held("select live::text, upper(status), status || 'x' from orgs"), [None, None, None]);
-        assert_eq!(held("select level::text, (level::text)::varchar from notes where level <> 'low'"), [v(&["'high'"]), None]);
+        assert_eq!(held("select level::text, (level::text)::varchar, level::text::int4 from notes where level <> 'low'"), [v(&["'high'"]), v(&["'high'"]), None]);
         // Through a WITH query, a derived table, a view, an alias's column list and a scalar subquery.
         assert_eq!(held("with a as (select * from orgs), b as (select status as s from a) select s from b"), [status.clone()]);
         assert_eq!(held("select x.a, x.b from (select status, live from orgs) x (a, b)"), [status.clone(), live.clone()]);
@@ -512,6 +578,21 @@ mod tests {
     }
 
     #[test]
+    fn a_constant_is_read_as_what_types_it() {
+        // An integer, a date and a single character read a string of no type as their own.
+        for sql in ["nullif('01', id)::text", "coalesce('01', null::int4)::text", "nullif('a ', code)::text", "nullif('ordinary', status)", "case when true then '01' else null::int4 end"] {
+            assert_eq!(held(&format!("select {sql} from orgs")), [None], "{sql}");
+        }
+        assert_eq!(held("select b::text from (select 'yes' as b except select live from orgs) x"), [None]);
+        assert_eq!(held("select '01' union select 1"), [None]);
+        // A double rounds as it is read as another type, however far from the cast it is written.
+        assert_eq!(held("select n::numeric, n::float8 from (select 0.30000000000000004::float8 as n) x"), [None, v(&["0.30000000000000004"])]);
+        assert_eq!(held("select coalesce(0.30000000000000004::float8)::numeric, (select 0.1::float8)::numeric from orgs"), [None, None]);
+        assert_eq!(held("select nullif(status, 'live'), nullif(status, $1), nullif(live, id), (case when id = 1 then status end)::varchar from orgs"), [v(&["'draft'", "'live'"]), v(&["'draft'", "'live'"]), v(&["0", "1"]), v(&["'draft'", "'live'"])]);
+        assert_eq!(held("select status from orgs intersect select status from notes"), [v(&["'draft'", "'live'", "'gone'"])]);
+    }
+
+    #[test]
     fn a_where_leaves_out_the_values_it_is_false_of() {
         for test in ["status = 'live'", "'live' = status", "status in ('live', 'other')", "status <> 'draft'", "o.status = 'live' and o.id = 1", "status not in ('draft')"] {
             assert_eq!(held(&format!("select status, tier from orgs o where {test}")), [v(&["'live'"]), v(&["'free'", "'paid'"])], "{test}");
@@ -520,6 +601,11 @@ mod tests {
         assert_eq!(held("select status from (select status from orgs) x where status = 'live'"), [v(&["'live'"])]);
         assert_eq!(held("select kind from (select 'org' as kind from orgs union all select 'note' from notes) x where kind = 'org'"), [v(&["'org'"])]);
         assert_eq!(held("select max(status) from orgs where status = 'live'"), [v(&["'live'"])]);
+        // One a subquery computes, which Postgres may compute again after the test.
+        assert_eq!(held("select s from (select (select status from orgs limit 1) as s) x where s = 'live'"), [v(&["'draft'", "'live'"])]);
+        assert_eq!(held("select s from (select coalesce(status, 'none') as s from orgs) x where s = 'live'"), [v(&["'live'"])]);
+        // The number it is, however it is written.
+        assert_eq!(held("select n from (select '007'::int4 as n union all select 8) x where n in (7, 8)"), [v(&["007", "8"])]);
         // Another table's column, a parameter, an OR with another column's test, and a value the CHECK
         // refuses, which no row holds.
         for test in ["n.status = 'live'", "o.status = $1", "o.status = 'live' or o.id = 1", "o.status = 'gone'", "lower(o.status) = 'live'"] {

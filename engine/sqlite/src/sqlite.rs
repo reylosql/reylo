@@ -2240,8 +2240,10 @@ impl Analyzer<'_> {
         let exact = |n: &Node| !n.generated && (!text || n.coll.as_deref().is_none_or(|c| c.eq_ignore_ascii_case("BINARY")));
         let own = |n: &Node| n.column.clone().filter(|c| c.eq_ignore_ascii_case(column) && exact(n));
         let checks: Vec<Condition> = self.tree.tables.get(table)?.checks.iter().map(|c| condition(c, &own)).collect();
-        // A list with a number in it, which a TEXT column holds as text, is no list of its strings.
-        implied::listed(&checks, |_, list| list.iter().all(|v| matches!(v, Literal::Text(_)) == text)).pop().map(|(_, values)| values)
+        // A list with a number in it, which a TEXT column holds as text, is no list of its strings; and
+        // `check (n)` is TRUE of every number but 0.
+        let written = |v: &Literal| if text { matches!(v, Literal::Text(_)) } else { matches!(v, Literal::Number(_)) };
+        implied::listed(&checks, |_, list| list.iter().all(written)).pop().map(|(_, values)| values)
     }
 
     /// Per result column, whether it is a truth value ([`SqliteAnalysis::booleans`]).

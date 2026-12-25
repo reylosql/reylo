@@ -12,3 +12,6 @@ create table loose (id integer primary key, tag text collate nocase not null che
 insert into loose values (1, 'A', 1.0, 1.0, 1, 1, '1'), (2, 'b', 0, '0', 0, 0, 2);
 create table sized (id integer primary key, n int not null check (n in (1, 2)), twice int generated always as (n * 2) virtual check (twice in (2, 4)));
 insert into sized (id, n) values (1, 1), (2, 2);
+-- A bare column is a test that it is not 0, TRUE of every other number.
+create table counts (id integer primary key, qty integer not null check (qty and qty < 100), n integer not null check (n and n in (1, 2)), off integer not null check (not off));
+insert into counts values (1, 5, 1, 0), (2, -3, 2, 0);

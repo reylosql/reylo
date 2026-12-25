@@ -10,7 +10,7 @@
 //! column each, and [`held`] supposes each column NULL in turn. Nothing here evaluates an
 //! expression: whatever else a CHECK holds is [`Condition::Other`], which is never known.
 
-use crate::literal::Literal;
+use crate::literal::{canonical_number, Literal};
 
 /// A CHECK, a partial index's WHERE, or a test a statement makes of a row, as far as it tests one
 /// column at a time.
@@ -169,10 +169,14 @@ impl Condition {
     }
 }
 
-/// Whether every value a literal stands for is one another does: the same literal, or a number of a
-/// truth value's.
+/// Whether every value a literal stands for is one another does: the same string or number, however the
+/// number is written, or a number of a truth value's.
 fn within(a: &Literal, b: &Literal) -> bool {
-    a == b || matches!((a, b), (Literal::Number(n), Literal::Boolean(truth)) if (n != "0") == *truth)
+    match (a, b) {
+        (Literal::Number(a), Literal::Number(b)) => a == b || canonical_number(a).is_some_and(|a| canonical_number(b) == Some(a)),
+        (Literal::Number(n), Literal::Boolean(truth)) => zero(n).is_some_and(|zero| zero != *truth),
+        _ => a == b,
+    }
 }
 
 /// Whether two literals are two values of a column that compares with both: numbers that differ, or
@@ -180,16 +184,19 @@ fn within(a: &Literal, b: &Literal) -> bool {
 /// a padding collation ignore. An engine reads a string only beside a column whose collation takes
 /// no other two for one, as one of a language's own may (Lithuanian `ch` and `c`, Latin `i` and `j`).
 fn differ(a: &Literal, b: &Literal) -> bool {
-    let folded = |text: &str| {
-        text.bytes().all(|b| (b' '..=b'~').contains(&b)).then(|| text.trim_end_matches(' ').to_ascii_lowercase())
-    };
+    let printable = |text: &str| text.bytes().all(|b| (b' '..=b'~').contains(&b));
     match (a, b) {
-        (Literal::Text(a), Literal::Text(b)) => folded(a).zip(folded(b)).is_some_and(|(a, b)| a != b),
-        (Literal::Number(a), Literal::Number(b)) => a != b,
+        (Literal::Text(a), Literal::Text(b)) => !a.trim_end_matches(' ').eq_ignore_ascii_case(b.trim_end_matches(' ')) && printable(a) && printable(b),
+        (Literal::Number(a), Literal::Number(b)) => a != b && canonical_number(a).zip(canonical_number(b)).is_some_and(|(a, b)| a != b),
         (Literal::Boolean(a), Literal::Boolean(b)) => a != b,
-        (Literal::Number(n), Literal::Boolean(truth)) | (Literal::Boolean(truth), Literal::Number(n)) => (n != "0") != *truth,
+        (Literal::Number(n), Literal::Boolean(truth)) | (Literal::Boolean(truth), Literal::Number(n)) => zero(n).is_some_and(|zero| zero == *truth),
         _ => false,
     }
+}
+
+/// Whether a number is 0, where its digits say.
+fn zero(n: &str) -> Option<bool> {
+    canonical_number(n).map(|n| n == "0")
 }
 
 /// The columns a table's CHECKs hold to a value in each of its rows of which every one of `facts`,
@@ -290,6 +297,9 @@ mod tests {
         assert_eq!(kept(&[is("kind", &["z"])]), text(&["a", "b", "c"]));
         let flags = |facts: &[Condition]| passing("on", vec![Literal::Number("0".into()), Literal::Number("1".into())], facts);
         assert_eq!(flags(&[OneOf("on".into(), vec![Literal::Number("1".into())])]), [Literal::Number("1".into())]);
+        // One number written two ways, and one whose digits do not say.
+        let numbers = |values: &[&str]| values.iter().map(|v| Literal::Number(v.to_string())).collect::<Vec<_>>();
+        assert_eq!(passing("n", numbers(&["-0", "007", "0x10", "8"]), &[OneOf("n".into(), numbers(&["0", "7"]))]), numbers(&["-0", "007", "0x10"]));
     }
 
     #[test]

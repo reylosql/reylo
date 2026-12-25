@@ -21,7 +21,7 @@ use crate::cardinality::Keys;
 use crate::sqlserver::result_items;
 use reylo_engine_core::literal::{any_of, Literal};
 use sqlparser::ast::{Cte, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, Statement, TableAlias, TableFactor, UnaryOperator, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 /// The values an expression is one of, NULL aside, or `None` where it may hold another.
@@ -35,19 +35,22 @@ type Columns = Vec<(String, Values)>;
 /// reads, where its row count asked for them.
 pub(crate) fn columns(statement: &Statement, keys: Option<&Keys>, tested: bool) -> Option<(Vec<Values>, bool)> {
     let (listed, narrowed) = keys.map(|keys| crate::implied::listed(statement, keys, tested)).unwrap_or_default();
-    let mut reader = Reader { ctes: Vec::new(), lone: crate::nulls::lone_select(statement).map(|(_, s)| s), listed, known: RefCell::default() };
+    let mut reader = Reader { ctes: Vec::new(), sees: Cell::new(0), lone: crate::nulls::lone_select(statement).map(|(_, s)| s), listed, known: RefCell::default() };
     let Statement::Query(q) = statement else {
         let written = result_items(statement)?.iter().map(|item| crate::nulls::item_expr(item).map(|e| reader.expr(e, &From::default())));
         return Some((written.collect::<Option<_>>()?, false));
     };
     reader.ctes.extend(q.with.iter().flat_map(|with| &with.cte_tables));
+    reader.sees.set(reader.ctes.len());
     Some((reader.query(q)?.into_iter().map(|(_, values)| values).collect(), narrowed))
 }
 
 /// Reads the values of one statement's expressions.
 struct Reader<'q> {
-    /// The statement's WITH queries, each of which sees itself and those before it.
+    /// The statement's WITH queries, each of which sees itself and those before it, and how many the query
+    /// being read sees.
     ctes: Vec<&'q Cte>,
+    sees: Cell<usize>,
     /// The statement, where it is a SELECT alone, and what the CHECKs list for each column its select list
     /// reads of a table, by how it writes it.
     lone: Option<&'q Select>,
@@ -146,8 +149,14 @@ impl<'q> Reader<'q> {
         match factor {
             TableFactor::Table { name, alias, args: None, .. } => {
                 let [ObjectNamePart::Identifier(table)] = name.0.as_slice() else { return (alias.as_ref().map_or("", |alias| &alias.name.value), None) };
-                let cte = self.ctes.iter().find(|cte| cte.alias.name.value == table.value);
-                (alias.as_ref().map_or(&table.value, |alias| &alias.name.value), cte.and_then(|cte| renamed(renamed(self.query(&cte.query), Some(&cte.alias)), alias.as_ref())))
+                let cte = self.ctes[..self.sees.get()].iter().position(|cte| cte.alias.name.value == table.value);
+                let columns = cte.and_then(|at| {
+                    let around = self.sees.replace(at + 1);
+                    let columns = renamed(self.query(&self.ctes[at].query), Some(&self.ctes[at].alias));
+                    self.sees.set(around);
+                    renamed(columns, alias.as_ref())
+                });
+                (alias.as_ref().map_or(&table.value, |alias| &alias.name.value), columns)
             }
             TableFactor::Derived { subquery, alias, .. } => (alias.as_ref().map_or("", |alias| &alias.name.value), renamed(self.query(subquery), alias.as_ref())),
             _ => ("", None),
@@ -160,6 +169,8 @@ impl<'q> Reader<'q> {
             Expr::Value(v) => Some(match &v.value {
                 Value::Null => Vec::new(),
                 Value::Number(n, _) if n.bytes().all(|b| b.is_ascii_digit()) => vec![Literal::Number(n.clone())],
+                // A backslash at the end of a line joins it to the next.
+                Value::NationalStringLiteral(s) | Value::SingleQuotedString(s) if s.contains("\\\n") || s.contains("\\\r") => return None,
                 Value::NationalStringLiteral(s) => vec![Literal::Text(s.clone())],
                 Value::SingleQuotedString(s) if s.is_ascii() => vec![Literal::Text(s.clone())],
                 _ => return None,
@@ -248,6 +259,9 @@ mod tests {
         assert_eq!(held("with feed as (select 'post' as kind, id from posts union all select 'note', id from notes) select f.kind, id, kind from feed f"), Some(vec![v(&["'post'", "'note'"]), None, v(&["'post'", "'note'"])]));
         assert_eq!(held("with a (k) as (select 'x'), b as (select k from a) select * from b"), Some(vec![v(&["'x'"])]));
         assert_eq!(held("select v.k, d.* from (values ('a', 1), ('b', 2)) v (k, n) join (select 3 as three) d on d.three = v.n"), Some(vec![v(&["'a'", "'b'"]), v(&["3"])]));
+        // A WITH query sees none after it, whose name is a table's there.
+        assert_eq!(held("with a as (select kind from posts), posts as (select 'x' as kind) select a.kind, p.kind from a cross join posts p"), Some(vec![None, v(&["'x'"])]));
+        assert_eq!(held("select 'a\\\nb' as k, N'a\\\r\nb' as n, 'a\\b' as b"), Some(vec![None, None, v(&["'a\\b'"])]));
         // A query that reads itself, and a table's column.
         assert_eq!(held("with r as (select 'a' as k union all select k from r) select k from r"), Some(vec![None]));
         assert_eq!(held("select kind, (select kind from posts) as other from posts cross join (select 'x' as kind) d"), Some(vec![v(&["'x'"]), None]));

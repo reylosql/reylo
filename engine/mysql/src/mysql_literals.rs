@@ -165,7 +165,8 @@ impl Reads<'_, '_> {
 
     /// The values of a column, in lower case, of item `i` of the FROM.
     fn column(&self, i: usize, column: &str) -> Values {
-        let item = &self.from.items[i];
+        // One whose alias renames its columns, which the names here are not.
+        let item = Some(&self.from.items[i]).filter(|item| !item.renamed)?;
         let (columns, names) = match &item.source {
             Source::Table(table) => {
                 let table = self.catalog.keys.table(table)?;
@@ -263,5 +264,6 @@ mod tests {
         // MySQL may compute a derived column again after a WHERE tested it.
         assert_eq!(held("select n from (select case when rand() < 0.5 then 1 else 0 end as n from tools) t where n = 1"), [v(&["1", "0"])]);
         assert_eq!(held("with recursive r as (select 'a' as k union all select k from r) select k from r"), [None]);
+        assert_eq!(held("select a from tools, lateral (select 1 as a, 2 as b) x (b, a)"), [None]);
     }
 }

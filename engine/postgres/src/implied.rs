@@ -18,7 +18,7 @@ use reylo_engine_core::literal::Literal;
 use syntax::postgres::protobuf::{self, node::Node as NodeEnum, Node};
 
 /// The first oid a database assigns to a type of its own, among them its enums.
-const FIRST_USER_OID: u32 = 16384;
+pub(crate) const FIRST_USER_OID: u32 = 16384;
 
 /// Reads conditions of one table's row.
 struct Conditions<'r> {

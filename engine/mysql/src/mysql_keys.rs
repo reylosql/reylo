@@ -151,7 +151,7 @@ pub(crate) struct Item<'a> {
     nullable: bool,
     /// Whether its alias renames its columns where the proof cannot follow: a table's or a LATERAL
     /// derived table's.
-    renamed: bool,
+    pub(crate) renamed: bool,
     /// The names a derived table's, a WITH query's or a view's columns go by, by position, where a
     /// column list renames them.
     pub(crate) columns: Vec<String>,

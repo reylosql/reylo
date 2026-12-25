@@ -7,6 +7,7 @@ if_ifnull.sql: many () -> { s: varchar('on' | 'off'), t: bigint | int, small: ti
 json.sql: many () -> { doc: json { kind: 'org', live: 0 | 1, flag: int8, small: 1 | 2 | 9 } }
 json_arrayagg.sql: one () -> { items: json ({ kind: 'org' | 'note' })[]? }
 lateral.sql: many () -> { s: int }
+lateral_renamed.sql: many () -> { a: int }
 min_max.sql: one () -> { first: varchar?, live: int | bigint? }
 min_max_by_group.sql: many () -> { live: int(0 | 1), s: varchar }
 mixed_types.sql: many () -> { a: varchar, b: decimal(0 | 1 | 1.5), c: varchar }
