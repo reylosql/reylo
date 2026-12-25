@@ -26,6 +26,7 @@
 use crate::jsonshape::{as_select, last_string};
 use syntax::postgres::protobuf::{self, node::Node as NodeEnum, Node, SelectStmt};
 use serde_json::Value;
+use reylo_engine_core::kept::kept;
 use std::collections::HashMap;
 
 /// The columns of the relations a statement names, in order, by the name the statement writes
@@ -108,11 +109,7 @@ impl<R: Into<String>, C: Into<String>> FromIterator<(R, Vec<C>)> for Columns {
 /// Whether a statement holds a scalar or array subquery, where the walk asks whose an
 /// aggregate is or whether the column it collects is an array.
 pub fn needed(sql: &str) -> bool {
-    crate::stack::kept(&NEEDED, sql, || crate::stack::run(|| needed_here(sql)))
-}
-
-thread_local! {
-    static NEEDED: std::cell::RefCell<Vec<(String, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    *kept("levels::needed", sql, || crate::stack::run(|| needed_here(sql)))
 }
 
 fn needed_here(sql: &str) -> bool {

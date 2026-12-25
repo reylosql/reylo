@@ -1,0 +1,1 @@
+select tested.v as tested, untested.v as untested from (select `a``b` + 0x1 as v from quoted where `a``b` + 0x1 is not null) as tested, (select `a``b` + 0x1 as v from quoted where `a``b` + 0x01 is not null) as untested

@@ -86,9 +86,11 @@ const OWN_FUNCTIONS = ["stamp", "pairs"];
 // Each catalog query by a fragment of its text, so the test fails when a statement stops asking one.
 const KINDS: [string, RegExp][] = [
   ["TRUST_QUERY", /users\(kind, name, args/],
-  // Before ERRORS_QUERY, whose CTE the tables query shares.
   ["CAPABILITIES_TABLES_QUERY", /reached\(oid, access\)/],
-  ["ERRORS_QUERY", /named\(oid, written\)/],
+  // Before READ_ERRORS_QUERY, whose walk of what a relation reaches it shares.
+  ["WRITE_ERRORS_QUERY", /acted\(parent, child\)/],
+  ["READ_ERRORS_QUERY", /r\(oid\) AS \(SELECT n\.oid FROM named n/],
+  ["NAMED_ERRORS_QUERY", /^WITH RECURSIVE dom\(oid\)/],
   ["IMMUTABLE_QUERY", /'depends on'::pg_catalog\.text, x\.name/],
   ["EXTENSION_TABLES_QUERY", /d\.deptype OPERATOR\(pg_catalog\.=\) 'e'::pg_catalog\."char"/],
   ["OPERATORS_QUERY", /'operator'::pg_catalog\.text/],
@@ -116,6 +118,8 @@ const KINDS: [string, RegExp][] = [
   ["RELNAMES_QUERY", /^SELECT c\.oid::pg_catalog\.int8, c\.relname::pg_catalog\.text FROM pg_catalog\.pg_class c WHERE/],
   ["ATTNOTNULL_QUERY", /^SELECT a\.attrelid::pg_catalog\.int8, a\.attnum::pg_catalog\.int4 FROM pg_catalog\.pg_attribute a JOIN/],
 ];
+/** The three queries of what a statement sets off and the names its errors carry, whose rows are of one shape. */
+const ERRORS = ["READ_ERRORS_QUERY", "WRITE_ERRORS_QUERY", "NAMED_ERRORS_QUERY"];
 const kindOf = (sql: string) => KINDS.find(([, r]) => r.test(sql))?.[0] ?? `another query: ${sql.slice(0, 80)}`;
 
 /**
@@ -255,7 +259,7 @@ test("every catalog query answers the same rows under a search path that puts a 
         // statement calls, and names a domain of a type name the statement writes.
         if (kind === "TRUST_QUERY" || kind === "OPERATORS_QUERY" || kind === "USER_OPERATORS_QUERY") continue;
         let again = await captured.query(sql, params);
-        if (kind === "ERRORS_QUERY") {
+        if (ERRORS.includes(kind)) {
           const theirs = (r: unknown[]) =>
             r[0] === "present" ||
             (r[0] === "open"
@@ -267,7 +271,7 @@ test("every catalog query answers the same rows under a search path that puts a 
         // (ruleutils.c's query_getviewrule), which a user's `=` captures: the view's text is then
         // NULL, which leaves the view unread, never misread.
         let expected = rows;
-        if (kind === "ERRORS_QUERY") expected = rows.filter((r) => r[0] !== "present");
+        if (ERRORS.includes(kind)) expected = rows.filter((r) => r[0] !== "present");
         if (kind === "RELATION_COLUMNS_QUERY") {
           const unread = new Set(again.filter((r) => r[4] === null).map((r) => `${r[0]} ${r[2]}`));
           expected = rows.map((r) => (unread.has(`${r[0]} ${r[2]}`) ? [...r.slice(0, 4), null, ...r.slice(5)] : r));
@@ -361,7 +365,7 @@ test("the unique-key query reads pg_attribute through its index, never by a scan
 // From Postgres 18 each NOT NULL is a row of pg_constraint, so a table holds one for each of its
 // columns, and the catalog one for each column of every partition. Work is counted in the pages and
 // scans a query's plan reports, since a time depends on the machine.
-test("the catalog queries look for no key from a NOT NULL, and scan pg_constraint once however many partitions a write reaches", { skip: live }, async () => {
+test("the catalog queries look for no key from a NOT NULL, and scan no catalog for each relation or partition a statement reaches", { skip: live }, async () => {
   const columns = (n: number) => Array.from({ length: n }, (_, i) => `c${i} int4 not null`).join(", ");
   const own = await postgresDatabase("reylo_wide", `
     create table people (id int4 primary key);
@@ -382,12 +386,23 @@ test("the catalog queries look for no key from a NOT NULL, and scan pg_constrain
     // Each of the 122 columns reads the table's constraints, and what its one key leads to.
     assert.ok(pages <= 122 * (2 * constraints + 100), `RELATION_COLUMNS_QUERY reads ${pages} pages for 122 columns and ${constraints} constraints`);
 
-    const scans = (node: unknown): number =>
-      Array.isArray(node) ? Math.max(0, ...node.map(scans))
-      : node && typeof node === "object" ? Math.max((node as any)["Node Type"] === "Seq Scan" && (node as any)["Relation Name"] === "pg_constraint" ? (node as any)["Actual Loops"] : 0, ...Object.values(node).map(scans))
+    /** The most times the plan runs any one scan of the catalog. */
+    const scans = (node: unknown, catalog = "pg_constraint"): number =>
+      Array.isArray(node) ? Math.max(0, ...node.map((n) => scans(n, catalog)))
+      : node && typeof node === "object" ? Math.max((node as any)["Node Type"] === "Seq Scan" && (node as any)["Relation Name"] === catalog ? (node as any)["Actual Loops"] : 0, ...Object.values(node).map((n) => scans(n, catalog)))
       : 0;
     const tables = [...plans].filter(([k]) => k.startsWith('CAPABILITIES_TABLES_QUERY of [["parted"]'));
     assert.deepEqual(tables.map(([, plan]) => scans(plan)), [1]);
+    // The errors queries read what the relation they are asked of reaches through an index. A step
+    // may scan pg_constraint, for the keys that refer to a written table, which no index leads to,
+    // or where it is small enough that its index saves nothing, but never again for each relation
+    // reached.
+    const errors = [...plans].filter(([k]) => ERRORS.some((kind) => k.startsWith(kind)));
+    assert.deepEqual(errors.map(([k]) => k.slice(0, k.indexOf(" "))).sort(), ["NAMED_ERRORS_QUERY", "READ_ERRORS_QUERY", "WRITE_ERRORS_QUERY"]);
+    for (const [k, plan] of errors) {
+      assert.ok(scans(plan) <= 1, `${k} runs a scan of pg_constraint ${scans(plan)} times`);
+      assert.deepEqual([scans(plan, "pg_attribute"), scans(plan, "pg_depend")], [0, 0], `${k} scans a whole catalog`);
+    }
   } finally {
     await own.drop();
   }

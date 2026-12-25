@@ -973,13 +973,13 @@ macro_rules! key_changed {
     };
 }
 
-/// Whether the key `k` has a trigger on the table it refers to for the event `$event` (`8` a delete,
+/// Whether the key `$k` has a trigger on the table it refers to for the event `$event` (`8` a delete,
 /// `16` an update, of `pg_trigger.tgtype`) that fires in a session whose replication role is the
 /// default: one enabled for it (`O`) or always (`A`) ([`KEYS_QUERY`]).
 macro_rules! key_fires {
-    ($event:literal) => {
+    ($k:literal, $event:literal) => {
         concat!(
-            "EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgconstraint OPERATOR(pg_catalog.=) k.oid AND t.tgrelid OPERATOR(pg_catalog.=) k.confrelid \
+            "EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgconstraint OPERATOR(pg_catalog.=) ", $k, ".oid AND t.tgrelid OPERATOR(pg_catalog.=) ", $k, ".confrelid \
               AND (t.tgtype OPERATOR(pg_catalog.&) '", $event, "'::pg_catalog.int2) OPERATOR(pg_catalog.<>) '0'::pg_catalog.int2 \
               AND t.tgenabled OPERATOR(pg_catalog.=) ANY ('{O,A}'::pg_catalog.\"char\"[]))"
         )
@@ -995,7 +995,7 @@ macro_rules! key_fires {
 /// updates, so a key whose trigger for the write is missing, as a `NOT ENFORCED` key's, or doesn't
 /// fire in an ordinary session, is never checked by it ([`key_fires`]). A partitioned table's key is
 /// copied onto each partition, and each copy has triggers of its own: a copy is checked as the key
-/// it was copied from, read once. A key's action writes its own table in turn, whose keys are
+/// it was copied from, read once, and `declared` holds each key and copy with what the key declares. A key's action writes its own table in turn, whose keys are
 /// checked as well: a cascade deletes its rows, and `SET NULL`, `SET DEFAULT` and an update's cascade
 /// change its key, a delete's `SET NULL (…)` and `SET DEFAULT (…)` only the columns they name, which
 /// Postgres keeps from 15 on (`confdelsetcols`, read from the row as JSON, which before 15 has none).
@@ -1015,24 +1015,23 @@ const KEYS_QUERY: &str = concat!(
         pg_catalog.unnest($5::pg_catalog.bool[])) AS t(s, n, d, u, a) \
       JOIN pg_catalog.pg_namespace ns ON ns.nspname OPERATOR(pg_catalog.=) t.s \
       JOIN pg_catalog.pg_class c ON c.relnamespace OPERATOR(pg_catalog.=) ns.oid AND c.relname OPERATOR(pg_catalog.=) t.n), \
-    declared(oid, root) AS (SELECT k.oid, k.oid FROM pg_catalog.pg_constraint k \
+    declared(oid, root, confrelid, confkey, conrelid, conkey, confdeltype, confupdtype) AS ( \
+        SELECT k.oid, k.oid, k.confrelid, k.confkey, k.conrelid, k.conkey, k.confdeltype, k.confupdtype FROM pg_catalog.pg_constraint k \
         WHERE k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" AND k.conparentid OPERATOR(pg_catalog.=) '0'::pg_catalog.oid \
-      UNION ALL SELECT k.oid, d.root FROM pg_catalog.pg_constraint k JOIN declared d ON k.conparentid OPERATOR(pg_catalog.=) d.oid), \
-    fk(root, confrelid, confkey, on_delete, on_update) AS (SELECT d.root, k.confrelid, k.confkey, ", key_fires!("8"), ", ", key_fires!("16"), " \
-      FROM pg_catalog.pg_constraint k JOIN declared d ON d.oid OPERATOR(pg_catalog.=) k.oid), \
+      UNION ALL SELECT k.oid, d.root, k.confrelid, k.confkey, d.conrelid, d.conkey, d.confdeltype, d.confupdtype \
+        FROM pg_catalog.pg_constraint k JOIN declared d ON k.conparentid OPERATOR(pg_catalog.=) d.oid WHERE k.conparentid OPERATOR(pg_catalog.>) '0'::pg_catalog.oid), \
     write(oid, deletes, updates, cols) AS ( \
       SELECT top.oid, top.deletes, top.updates, CASE WHEN top.wide OR '*'::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($6::pg_catalog.text[]) THEN NULL \
         ELSE ARRAY(SELECT a.attnum FROM pg_catalog.pg_attribute a WHERE a.attrelid OPERATOR(pg_catalog.=) top.oid AND a.attname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($6::pg_catalog.text[])) END FROM top \
-      UNION SELECT r.conrelid, v.deletes, v.updates, v.cols FROM write w JOIN fk k ON k.confrelid OPERATOR(pg_catalog.=) w.oid \
-        JOIN pg_catalog.pg_constraint r ON r.oid OPERATOR(pg_catalog.=) k.root \
+      UNION SELECT k.conrelid, v.deletes, v.updates, v.cols FROM write w JOIN declared k ON k.confrelid OPERATOR(pg_catalog.=) w.oid \
         CROSS JOIN LATERAL (VALUES \
-          (w.deletes AND k.on_delete AND r.confdeltype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\", true, false, '{}'::pg_catalog.int2[]), \
-          (w.deletes AND k.on_delete AND r.confdeltype OPERATOR(pg_catalog.=) ANY ('{n,d}'::pg_catalog.\"char\"[]), false, true, \
-            CASE WHEN pg_catalog.jsonb_typeof(pg_catalog.to_jsonb(r) OPERATOR(pg_catalog.->) 'confdelsetcols'::pg_catalog.text) OPERATOR(pg_catalog.=) 'array'::pg_catalog.text \
+          (w.deletes AND k.confdeltype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" AND ", key_fires!("k", "8"), ", true, false, '{}'::pg_catalog.int2[]), \
+          (w.deletes AND k.confdeltype OPERATOR(pg_catalog.=) ANY ('{n,d}'::pg_catalog.\"char\"[]) AND ", key_fires!("k", "8"), ", false, true, \
+            (SELECT CASE WHEN pg_catalog.jsonb_typeof(pg_catalog.to_jsonb(r) OPERATOR(pg_catalog.->) 'confdelsetcols'::pg_catalog.text) OPERATOR(pg_catalog.=) 'array'::pg_catalog.text \
               AND pg_catalog.jsonb_array_length(pg_catalog.to_jsonb(r) OPERATOR(pg_catalog.->) 'confdelsetcols'::pg_catalog.text) OPERATOR(pg_catalog.>) 0 \
             THEN ARRAY(SELECT x::pg_catalog.int2 FROM pg_catalog.jsonb_array_elements_text(pg_catalog.to_jsonb(r) OPERATOR(pg_catalog.->) 'confdelsetcols'::pg_catalog.text) AS x) \
-            ELSE r.conkey END), \
-          (k.on_update AND ", key_changed!("k"), " AND r.confupdtype OPERATOR(pg_catalog.=) ANY ('{c,n,d}'::pg_catalog.\"char\"[]), false, true, r.conkey)) AS v(acts, deletes, updates, cols) \
+            ELSE r.conkey END FROM pg_catalog.pg_constraint r WHERE r.oid OPERATOR(pg_catalog.=) k.root)), \
+          (", key_changed!("k"), " AND k.confupdtype OPERATOR(pg_catalog.=) ANY ('{c,n,d}'::pg_catalog.\"char\"[]) AND ", key_fires!("k", "16"), ", false, true, k.conkey)) AS v(acts, deletes, updates, cols) \
         WHERE v.acts) \
     SELECT r.relname::pg_catalog.text, c.relname::pg_catalog.text, \
       ARRAY(SELECT a.attname::pg_catalog.text FROM pg_catalog.unnest(k.conkey) WITH ORDINALITY AS u(n, i) \
@@ -1054,8 +1053,8 @@ const KEYS_QUERY: &str = concat!(
     FROM pg_catalog.pg_constraint k \
     JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) k.conrelid JOIN pg_catalog.pg_namespace cn ON cn.oid OPERATOR(pg_catalog.=) c.relnamespace \
     JOIN pg_catalog.pg_class r ON r.oid OPERATOR(pg_catalog.=) k.confrelid \
-    WHERE k.oid OPERATOR(pg_catalog.=) ANY (ARRAY(SELECT f.root FROM write w JOIN fk f ON f.confrelid OPERATOR(pg_catalog.=) w.oid \
-      WHERE w.deletes AND f.on_delete OR f.on_update AND ", key_changed!("f"), ")) \
+    WHERE k.oid OPERATOR(pg_catalog.=) ANY (ARRAY(SELECT f.root FROM write w JOIN declared f ON f.confrelid OPERATOR(pg_catalog.=) w.oid \
+      WHERE w.deletes AND ", key_fires!("f", "8"), " OR ", key_changed!("f"), " AND ", key_fires!("f", "16"), ")) \
     ORDER BY r.relname, c.relname, k.conname"
 );
 
@@ -1074,7 +1073,8 @@ impl ScanCatalog {
 
 /// The catalog's word on the relations a plan reads ([`crate::scans::PgCatalog`]): each one's
 /// partitioned table, the first column of each index on it, and whether a foreign key refers to it,
-/// by schema and name.
+/// by schema and name. No index of `pg_constraint` leads with `confrelid`, so the tables a key refers
+/// to are read in one scan of it.
 async fn scan_catalog(client: &Client, relations: &[(String, String)]) -> Result<ScanCatalog, tokio_postgres::Error> {
     let mut catalog = ScanCatalog::default();
     if relations.is_empty() {
@@ -1089,7 +1089,7 @@ async fn scan_catalog(client: &Client, relations: &[(String, String)]) -> Result
              coalesce(am.amname OPERATOR(pg_catalog.=) 'btree' and x.indisvalid and x.indpred is null, false), \
              coalesce(a.atttypid OPERATOR(pg_catalog.=) ANY ('{text,varchar,bpchar,name}'::pg_catalog.regtype[]::pg_catalog.oid[]), false), \
              pg_catalog.pg_get_expr(x.indpred, x.indrelid), \
-             exists (select from pg_catalog.pg_constraint k where k.confrelid operator(pg_catalog.=) c.oid and k.contype operator(pg_catalog.=) 'f'::pg_catalog.\"char\") \
+             f.confrelid is not null \
              from pg_catalog.pg_class c \
              join pg_catalog.pg_namespace n on n.oid OPERATOR(pg_catalog.=) c.relnamespace \
              left join pg_catalog.pg_class r on r.oid OPERATOR(pg_catalog.=) pg_catalog.pg_partition_root(c.oid)::pg_catalog.oid \
@@ -1098,6 +1098,7 @@ async fn scan_catalog(client: &Client, relations: &[(String, String)]) -> Result
              left join pg_catalog.pg_class i on i.oid OPERATOR(pg_catalog.=) x.indexrelid \
              left join pg_catalog.pg_am am on am.oid OPERATOR(pg_catalog.=) i.relam \
              left join pg_catalog.pg_attribute a on a.attrelid OPERATOR(pg_catalog.=) c.oid and a.attnum OPERATOR(pg_catalog.=) x.indkey[0] \
+             left join (select distinct k.confrelid from pg_catalog.pg_constraint k where k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\") f on f.confrelid OPERATOR(pg_catalog.=) c.oid \
              where (n.nspname::pg_catalog.text, c.relname::pg_catalog.text) in (select * from rows from (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[])))",
             &[(&schemas, text_array.clone()), (&names, text_array)],
         )

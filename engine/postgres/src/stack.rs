@@ -45,7 +45,7 @@ pub(crate) fn view(sql: &str) -> syntax::postgres::Result<Rc<Tree>> {
         crate::qualified_names::shorten(list);
     };
     let parsed = run(|| syntax::postgres::parse_at_most_with(sql, MAX_DEPTH as u32, rewrite).map(|protobuf| Parsed { protobuf }))?;
-    let tree = Rc::new(Tree { parsed, json: OnceCell::new(), edits: OnceCell::new() });
+    let tree = Rc::new(Tree { parsed, json: OnceCell::new() });
     TREES.with(|kept| {
         let mut kept = kept.borrow_mut();
         kept.push((sql.to_string(), tree.clone()));
@@ -61,9 +61,6 @@ pub(crate) fn view(sql: &str) -> syntax::postgres::Result<Rc<Tree>> {
 pub(crate) struct Tree {
     parsed: Parsed,
     json: OnceCell<serde_json::Value>,
-    /// Whether it holds an edit of an object ([`crate::jsonshape::holds_edit`]), read once, since every
-    /// round of an analysis asks.
-    pub(crate) edits: OnceCell<bool>,
 }
 
 impl std::ops::Deref for Tree {
@@ -109,25 +106,8 @@ impl Tree {
     }
 }
 
-/// What `read` answers for `sql`, kept with the last answers by the text: a pure reading of a
-/// statement, which an analysis asks for over and over ([`view`]).
-pub(crate) fn kept<T: Clone + 'static>(answers: &'static std::thread::LocalKey<RefCell<Vec<(String, T)>>>, sql: &str, read: impl FnOnce() -> T) -> T {
-    if let Some(answer) = answers.with(|kept| kept.borrow().iter().find(|(text, _)| text == sql).map(|(_, answer)| answer.clone())) {
-        return answer;
-    }
-    let answer = read();
-    answers.with(|kept| {
-        let mut kept = kept.borrow_mut();
-        if kept.len() >= KEPT {
-            kept.remove(0);
-        }
-        kept.push((sql.to_string(), answer.clone()));
-    });
-    answer
-}
-
-/// How many trees [`view`] keeps, and how many answers [`kept`] keeps: more than the statements one
-/// analysis parses, its probes and the expressions it reads alone included.
+/// How many trees [`view`] keeps: more than most analyses parse, their probes and the expressions
+/// they read alone included.
 const KEPT: usize = 64;
 
 /// How long the texts of the trees [`view`] keeps may be between them. A tree and its JSON take
@@ -244,7 +224,7 @@ mod tests {
                 node.insert("node".into(), json);
                 json = serde_json::Value::Array(vec![serde_json::Value::Object(node)]);
             }
-            drop(Tree { parsed: parse("SELECT 1").unwrap(), json: OnceCell::from(json), edits: OnceCell::new() });
+            drop(Tree { parsed: parse("SELECT 1").unwrap(), json: OnceCell::from(json) });
         });
     }
 

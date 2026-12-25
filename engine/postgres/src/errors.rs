@@ -4,9 +4,9 @@
 //! each constraint error may name.
 
 use crate::analyze;
-use crate::cardinality::{by_relation, names, relation_named, ATTRIBUTE_FUNCTIONS_QUERY, COLUMNS_QUERY, FUNCTIONS_QUERY};
+use crate::cardinality::{by_relation, relation, relation_named, RelationQuery, ATTRIBUTE_FUNCTIONS_QUERY, COLUMNS_QUERY, FUNCTIONS_QUERY};
 use crate::host::Host;
-use reylo_engine_core::api::{Analysis, Scope};
+use reylo_engine_core::api::{Analysis, DbError, Scope};
 use reylo_engine_core::errors::Errors;
 use reylo_engine_core::host::Lazy;
 use serde_json::{json, Value};
@@ -58,19 +58,239 @@ macro_rules! relname {
     };
 }
 
-/// `$1` and `$2` are `text[]` of the relations the statement writes and reads, as it writes them;
-/// `$3` and `$4` the functions and the types it names; `$5` whether a row it
-/// writes may change a key another table's foreign key refers to; `$6` and `$7` how many names
-/// `$1` and `$2` hold. One row `('open', why)`
+/// Whether the type `$t` runs a user's or an extension's code of its own as it is read or written:
+/// a base type, a range or a composite with an input function that is not an array's.
+macro_rules! own_io {
+    ($t:literal) => {
+        concat!(
+            "(", $t, ".oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND ", $t, ".typtype OPERATOR(pg_catalog.=) ANY ('{b,r,m,c}'::pg_catalog.\"char\"[]) \
+            AND ", $t, ".typinput::pg_catalog.oid OPERATOR(pg_catalog.<>) ", array_in!(), ")"
+        )
+    };
+}
+
+/// The types beside the type `t` that say whether its input and output run code: its element `e`,
+/// its base `b`, and its base's element `f`, each read by its oid, for [`coded!`].
+macro_rules! coded_from {
+    () => {
+        "LEFT JOIN pg_catalog.pg_type e ON e.oid OPERATOR(pg_catalog.=) t.typelem LEFT JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) t.typbasetype \
+        LEFT JOIN pg_catalog.pg_type f ON f.oid OPERATOR(pg_catalog.=) b.typelem"
+    };
+}
+
+/// Whether the type `t`'s input and output may run a user's or an extension's code: its own
+/// ([`own_io!`]), an array's element's, or a domain's base's, a domain over a domain always.
+macro_rules! coded {
+    () => {
+        concat!(
+            "(", own_io!("t"), " OR (t.typinput::pg_catalog.oid OPERATOR(pg_catalog.=) ", array_in!(), " AND ", own_io!("e"), ") \
+            OR (t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" AND (", own_io!("b"), " OR b.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" \
+              OR (b.typinput::pg_catalog.oid OPERATOR(pg_catalog.=) ", array_in!(), " AND ", own_io!("f"), "))))"
+        )
+    };
+}
+
+/// The relation a query asks of, as `named(oid)`.
+macro_rules! named {
+    () => {
+        concat!("named(oid) AS (SELECT c.oid FROM ", relation!("x"), " JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) ", relation_named!("x.name"), ")")
+    };
+}
+
+/// The relations the relation `$of` reaches as it is read or written: its partitions and
+/// inheritance children, and the relations a view (not a materialized one) reads. Each is read
+/// from the relation outward, through an index, however many views the database holds.
+macro_rules! edges {
+    ($of:literal) => {
+        concat!(
+            "SELECT h.inhrelid FROM pg_catalog.pg_inherits h WHERE h.inhparent OPERATOR(pg_catalog.=) ", $of, " \
+            UNION ALL SELECT d.refobjid FROM pg_catalog.pg_rewrite q \
+              JOIN pg_catalog.pg_class v ON v.oid OPERATOR(pg_catalog.=) q.ev_class JOIN pg_catalog.pg_depend d \
+              ON d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_rewrite"), " AND d.objid OPERATOR(pg_catalog.=) q.oid \
+              AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " AND d.refobjid OPERATOR(pg_catalog.<>) q.ev_class \
+              WHERE q.ev_class OPERATOR(pg_catalog.=) ", $of, " AND q.rulename OPERATOR(pg_catalog.=) '_RETURN'::pg_catalog.name AND v.relkind OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\""
+        )
+    };
+}
+
+/// The relations a read reaches, `r(oid)`, from `named`: along [`edges!`], and to those its policies
+/// read.
+macro_rules! read_relations {
+    () => {
+        concat!(
+            "r(oid) AS (SELECT n.oid FROM named n UNION SELECT e.child FROM r CROSS JOIN LATERAL (", edges!("r.oid"), " \
+              UNION ALL SELECT d.refobjid FROM pg_catalog.pg_policy y JOIN pg_catalog.pg_depend d \
+                ON d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_policy"), " AND d.objid OPERATOR(pg_catalog.=) y.oid \
+                AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " AND d.refobjid OPERATOR(pg_catalog.<>) y.polrelid \
+                WHERE y.polrelid OPERATOR(pg_catalog.=) r.oid) AS e(child))"
+        )
+    };
+}
+
+/// Equal to one of the oids the CTE `$of` holds. The planner takes a CTE that walks to hold hundreds
+/// of rows and reads a whole catalog to join it, where an array it looks up through an index.
+macro_rules! among {
+    ($of:literal) => {
+        concat!("OPERATOR(pg_catalog.=) ANY (ARRAY(SELECT z.oid FROM ", $of, " z))")
+    };
+}
+
+/// The domains a query reads, `dom(oid)`: those `$from` selects, and each domain one is over.
+macro_rules! domains {
+    ($from:expr) => {
+        concat!(
+            "dom(oid) AS (", $from, " UNION SELECT t.typbasetype FROM dom JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) dom.oid \
+              JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) t.typbasetype WHERE b.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\")"
+        )
+    };
+}
+
+/// The types present, `present(oid)`: those `$from` selects, a preferred type of a user's, one an
+/// implicit cast converts to, and what each is built of.
+macro_rules! present {
+    ($from:expr) => {
+        concat!(
+            "present(oid) AS (", $from, " \
+              UNION SELECT t.oid FROM pg_catalog.pg_type t WHERE t.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND t.typispreferred \
+              UNION SELECT c.casttarget FROM pg_catalog.pg_cast c WHERE c.castcontext OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\" AND c.casttarget OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid \
+              UNION SELECT y.oid FROM present p JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) p.oid CROSS JOIN LATERAL ( \
+                SELECT t.typbasetype UNION ALL SELECT t.typelem UNION ALL SELECT t.typarray \
+                UNION ALL SELECT a.atttypid FROM pg_catalog.pg_attribute a WHERE a.attrelid OPERATOR(pg_catalog.=) t.typrelid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped \
+                UNION ALL SELECT g.rngsubtype FROM pg_catalog.pg_range g WHERE g.rngtypid OPERATOR(pg_catalog.=) t.oid) AS y(oid) WHERE y.oid OPERATOR(pg_catalog.<>) '0'::pg_catalog.oid)"
+        )
+    };
+}
+
+/// The types of the columns of the relations `$of` holds, and each one's row type, for [`present!`].
+macro_rules! present_of {
+    ($of:literal) => {
+        concat!(
+            "SELECT a.atttypid FROM pg_catalog.pg_attribute a WHERE a.attrelid ", among!($of), " AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped \
+            UNION SELECT c.reltype FROM pg_catalog.pg_class c WHERE c.oid ", among!($of)
+        )
+    };
+}
+
+/// The stored expressions a query's subject runs, `trees(tree)`: those `$from` selects, and the
+/// argument defaults of each function one calls; and each function they call, `reached(oid)`.
+macro_rules! trees {
+    ($from:expr) => {
+        concat!(
+            "trees(tree) AS (", $from, " \
+              UNION SELECT p.proargdefaults::pg_catalog.text FROM trees t ", calls_of!(), " JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) (m.found[1])::pg_catalog.oid WHERE p.proargdefaults IS NOT NULL), \
+            reached(oid) AS (SELECT DISTINCT (m.found[1])::pg_catalog.oid FROM trees t ", calls_of!(), ")"
+        )
+    };
+}
+
+/// The stored expressions of the views and the policies among the relations `r`, for [`trees!`].
+macro_rules! read_trees {
+    () => {
+        concat!(
+            "SELECT q.ev_action::pg_catalog.text FROM pg_catalog.pg_rewrite q JOIN pg_catalog.pg_class v ON v.oid OPERATOR(pg_catalog.=) q.ev_class \
+              WHERE q.ev_class ", among!("r"), " AND q.rulename OPERATOR(pg_catalog.=) '_RETURN'::pg_catalog.name AND v.relkind OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" \
+            UNION SELECT y.polqual::pg_catalog.text FROM pg_catalog.pg_policy y WHERE y.polrelid ", among!("r")
+        )
+    };
+}
+
+/// One `('open', 'depends on', its oid)` for each function, operator, operator class and operator
+/// family of a user's or an extension's that an object `$from` selects depends on: rows of a
+/// catalog's oid, an object's, and whether its operator classes and families alone count.
+macro_rules! depends_on {
+    ($from:expr) => {
+        concat!(
+            "SELECT 'open'::pg_catalog.text, 'depends on'::pg_catalog.text, pg_catalog.textin(pg_catalog.oidout(d.refobjid)), \
+              CASE WHEN d.refclassid OPERATOR(pg_catalog.=) ANY (ARRAY[", catalog!("pg_opclass"), ", ", catalog!("pg_opfamily"), "]) \
+                OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_proc p WHERE p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" AND ( \
+                  (d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_proc"), " AND p.oid OPERATOR(pg_catalog.=) d.refobjid) \
+                  OR (d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_operator"), " AND p.oid OPERATOR(pg_catalog.=) (SELECT o.oprcode::pg_catalog.oid FROM pg_catalog.pg_operator o WHERE o.oid OPERATOR(pg_catalog.=) d.refobjid)))) \
+                THEN 'reads'::pg_catalog.text END \
+              FROM (", $from, ") AS x(classid, objid, classes) JOIN pg_catalog.pg_depend d ON d.classid OPERATOR(pg_catalog.=) x.classid AND d.objid OPERATOR(pg_catalog.=) x.objid \
+              WHERE d.refobjid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND (d.refclassid OPERATOR(pg_catalog.=) ANY (ARRAY[", catalog!("pg_opclass"), ", ", catalog!("pg_opfamily"), "]) \
+                OR (NOT x.classes AND d.refclassid OPERATOR(pg_catalog.=) ANY (ARRAY[", catalog!("pg_proc"), ", ", catalog!("pg_operator"), "])))"
+        )
+    };
+}
+
+/// What a read of the relations `$of` holds depends on, for [`depends_on!`]: the operator classes
+/// of each one and its indexes, its policies, and a view's statement.
+macro_rules! read_dependers {
+    ($of:literal) => {
+        concat!(
+            "SELECT ", catalog!("pg_class"), ", z.oid, true FROM ", $of, " z \
+            UNION ALL SELECT ", catalog!("pg_class"), ", i.indexrelid, true FROM pg_catalog.pg_index i WHERE i.indrelid ", among!($of), " \
+            UNION ALL SELECT ", catalog!("pg_policy"), ", p.oid, false FROM pg_catalog.pg_policy p WHERE p.polrelid ", among!($of), " \
+            UNION ALL SELECT ", catalog!("pg_rewrite"), ", q.oid, false FROM pg_catalog.pg_rewrite q \
+              JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) q.ev_class WHERE q.ev_class ", among!($of), " AND c.relkind OPERATOR(pg_catalog.<>) 'm'::pg_catalog.\"char\""
+        )
+    };
+}
+
+/// One `('open', …)` for each foreign table among the relations `$of` holds, and for each type of
+/// their columns whose input and output run code ([`coded!`]).
+macro_rules! open_relations {
+    ($of:literal) => {
+        concat!(
+            "SELECT 'open'::pg_catalog.text, 'foreign table'::pg_catalog.text, c.relname::pg_catalog.text, NULL::pg_catalog.text FROM pg_catalog.pg_class c \
+              WHERE c.oid ", among!($of), " AND c.relkind OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
+            UNION ALL SELECT 'open', 'column type', t.typname::pg_catalog.text, 'reads' FROM pg_catalog.pg_attribute a \
+              JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid ", coded_from!(), " \
+              WHERE a.attrelid ", among!($of), " AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped AND ", coded!()
+        )
+    };
+}
+
+/// The names an error of a domain among `dom` may carry, its own and its constraints'.
+macro_rules! domain_names {
+    () => {
+        concat!("SELECT 'name'::pg_catalog.text, '23502'::pg_catalog.text, 'dataType'::pg_catalog.text, t.typname::pg_catalog.text FROM pg_catalog.pg_type t WHERE t.oid ", among!("dom"), " AND t.typnotnull \
+        UNION ALL SELECT 'name', '23514', 'constraint', k.conname::pg_catalog.text FROM pg_catalog.pg_constraint k WHERE k.oid ", among!("cons"), " AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" \
+        UNION ALL SELECT 'name', '23514', 'dataType', t.typname::pg_catalog.text FROM pg_catalog.pg_type t WHERE t.oid ", among!("dom"))
+    };
+}
+
+/// What every query of these ends in: the server's version where it is newer than the engine
+/// knows, the casts of a user's or an extension's the types `present` may take, those types, and
+/// what the expressions `trees` run ([`trees!`]).
+macro_rules! rest {
+    () => {
+        "SELECT 'open'::pg_catalog.text, 'a server newer than 19'::pg_catalog.text, NULL::pg_catalog.text, NULL::pg_catalog.text \
+          WHERE pg_catalog.to_number(pg_catalog.current_setting('server_version_num'::pg_catalog.text), '999999'::pg_catalog.text) OPERATOR(pg_catalog.>=) '200000'::pg_catalog.numeric \
+        UNION ALL SELECT 'open', 'cast', pg_catalog.textin(pg_catalog.oidout(c.oid)), \
+            CASE WHEN (SELECT p.provolatile FROM pg_catalog.pg_proc p WHERE p.oid OPERATOR(pg_catalog.=) c.castfunc) OPERATOR(pg_catalog.<>) 'v'::pg_catalog.\"char\" THEN 'reads'::pg_catalog.text END FROM pg_catalog.pg_cast c \
+          WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND c.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
+          AND ((c.castsource OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND c.casttarget OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid) \
+            OR c.castsource OPERATOR(pg_catalog.=) ANY (ARRAY(SELECT z.oid FROM present z)) OR c.casttarget OPERATOR(pg_catalog.=) ANY (ARRAY(SELECT z.oid FROM present z))) \
+        UNION ALL SELECT 'present', pg_catalog.textin(pg_catalog.oidout(p.oid)), NULL, NULL FROM present p WHERE p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid \
+        UNION ALL SELECT DISTINCT 'runs', p.proname::pg_catalog.text, CASE WHEN p.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid THEN 'built in'::pg_catalog.text END, \
+            CASE WHEN p.provolatile OPERATOR(pg_catalog.=) 's'::pg_catalog.\"char\" THEN 'stable'::pg_catalog.text END FROM reached \
+          JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) reached.oid \
+          WHERE p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" \
+            OR (p.provolatile OPERATOR(pg_catalog.=) 's'::pg_catalog.\"char\" AND p.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid) OR EXISTS (SELECT 1 FROM pg_catalog.pg_aggregate a JOIN pg_catalog.pg_proc f \
+            ON f.oid OPERATOR(pg_catalog.=) ANY (ARRAY[a.aggtransfn::pg_catalog.oid, a.aggfinalfn::pg_catalog.oid, a.aggcombinefn::pg_catalog.oid, a.aggmtransfn::pg_catalog.oid, a.aggminvtransfn::pg_catalog.oid, a.aggmfinalfn::pg_catalog.oid]) \
+            WHERE a.aggfnoid::pg_catalog.oid OPERATOR(pg_catalog.=) p.oid AND f.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\") \
+        UNION ALL SELECT DISTINCT 'calls', p.proname::pg_catalog.text, NULL, NULL FROM reached \
+          JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) reached.oid \
+          WHERE p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND p.provolatile OPERATOR(pg_catalog.<>) 'v'::pg_catalog.\"char\" \
+        UNION ALL SELECT 'locks', NULL, NULL, NULL WHERE EXISTS (SELECT 1 FROM trees t WHERE t.tree OPERATOR(pg_catalog.~) ':rowMarks [(]'::pg_catalog.text)"
+    };
+}
+
+/// What a statement sets off and the names its errors may carry, in three queries asked together
+/// ([`Request`]): this one of each relation it reads, [`WRITE_ERRORS_QUERY`] of each it writes, and
+/// [`NAMED_ERRORS_QUERY`] of the functions and types it names. What the catalog says of them together
+/// is what it says of each, so a relation another statement asked of is not asked again, and each
+/// query reads the catalog's indexes for what it is asked of alone. One row `('open', why)`
 /// for each thing the statement may set off that a user or an extension wrote (an object with an
 /// oid of 16384 or more, the first a user's database gives), and one `('name', code, field, name)`
 /// for each name an error may carry.
 ///
 /// A trigger a partition copies from its parent's is internal on Postgres 14 and earlier, and still
 /// runs, so it counts as the parent's does; a domain counts in an array column's element too.
-/// What a write reaches: the written relations, their partitions and inheritance children, a
-/// view's base relations, and, where `$5`, the tables a foreign key's action writes in turn. What a read
-/// reaches: the read relations, their partitions and inheritance children, whose indexes a scan of
+/// What a write reaches: the written relation, its partitions and inheritance children, a
+/// view's base relations, and, where the write may change a key, the tables a foreign key's action writes in turn. What a read
+/// reaches: the read relation, its partitions and inheritance children, whose indexes a scan of
 /// the parent may use, and, through views, the relations they read. Code runs there in a
 /// trigger or a rule; in a default, a generated column, a check, an index's expression, a
 /// partition key, a domain's default or check or a policy, which `pg_depend` ties to the functions
@@ -91,7 +311,7 @@ macro_rules! relname {
 /// that is not volatile. One row `('present', oid)` for
 /// each type of a user's present, which [`OPERATORS_QUERY`] takes. The stored expressions the
 /// statement runs (`trees`) are those of the views and the policies it reaches, a written relation's
-/// `WITH CHECK` among them, and the argument defaults of each function of a name in `$3` and of each
+/// `WITH CHECK` among them, and the argument defaults of each function it calls and of each
 /// one of them calls in turn, which Postgres puts in place of an argument a call leaves out as it
 /// plans. One row `('runs', name, 'built in' or NULL, 'stable' or NULL)` for each function they call
 /// that is volatile, an aggregate over one included, or that is the server's own and stable, read
@@ -102,174 +322,95 @@ macro_rules! relname {
 /// `FOR SHARE`, at any level of it), as the statement's own locking clause would. A materialized view is a stored relation: what its definition calls
 /// runs at a refresh, and a read of it reaches none of the relations it was made from. A policy's relations are among what a read reaches, and never among what a write does: it only reads them.
 ///
-/// What a write reaches and what a read reaches are one walk, which reads the edges between
-/// relations once: a relation comes once for each kind of path that reaches it (`path` 0 a read's,
-/// 1 a write's), so one that both reach is in both. `coded`'s types are distinct and joined: a
-/// search of them with `ANY` may be planned to build their set again for each relation reached.
-pub const ERRORS_QUERY: &str = concat!(
-    "WITH RECURSIVE \
-    named(oid, written) AS ( \
-      SELECT c.oid, true FROM ",
-    names!("$1::pg_catalog.text[]", "$6::pg_catalog.int4", "x"),
-    " JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) ",
-    relation_named!("x.name"),
-    " UNION ALL SELECT c.oid, false FROM ",
-    names!("$2::pg_catalog.text[]", "$7::pg_catalog.int4", "x"),
-    " JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) ",
-    relation_named!("x.name"),
-    "), \
-    edge(parent, child, read, written) AS MATERIALIZED ( \
-      SELECT h.inhparent, h.inhrelid, true, true FROM pg_catalog.pg_inherits h \
-      UNION ALL SELECT q.ev_class, d.refobjid, true, true FROM pg_catalog.pg_rewrite q \
-        JOIN pg_catalog.pg_class v ON v.oid OPERATOR(pg_catalog.=) q.ev_class JOIN pg_catalog.pg_depend d \
-        ON d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_rewrite"), " AND d.objid OPERATOR(pg_catalog.=) q.oid \
-        AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " AND d.refobjid OPERATOR(pg_catalog.<>) q.ev_class \
-        WHERE q.rulename OPERATOR(pg_catalog.=) '_RETURN'::pg_catalog.name AND v.relkind OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" \
-      UNION ALL SELECT k.confrelid, k.conrelid, false, true FROM pg_catalog.pg_constraint k WHERE $5::pg_catalog.bool AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
-        AND (k.confdeltype OPERATOR(pg_catalog.=) ANY ('{c,n,d}'::pg_catalog.\"char\"[]) OR k.confupdtype OPERATOR(pg_catalog.=) ANY ('{c,n,d}'::pg_catalog.\"char\"[])) \
-      UNION ALL SELECT y.polrelid, d.refobjid, true, false FROM pg_catalog.pg_policy y JOIN pg_catalog.pg_depend d \
-        ON d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_policy"), " AND d.objid OPERATOR(pg_catalog.=) y.oid \
-        AND d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " AND d.refobjid OPERATOR(pg_catalog.<>) y.polrelid), \
-    walk(oid, path) AS ((SELECT n.oid, 0 FROM named n UNION ALL SELECT n.oid, 1 FROM named n WHERE n.written) \
-      UNION SELECT e.child, t.path FROM walk t JOIN edge e ON e.parent OPERATOR(pg_catalog.=) t.oid \
-        WHERE (t.path OPERATOR(pg_catalog.=) 0 AND e.read) OR (t.path OPERATOR(pg_catalog.=) 1 AND e.written)), \
-    w(oid) AS (SELECT t.oid FROM walk t WHERE t.path OPERATOR(pg_catalog.=) 1), \
-    r(oid) AS (SELECT t.oid FROM walk t WHERE t.path OPERATOR(pg_catalog.=) 0), \
-    rel(oid) AS (SELECT w.oid FROM w UNION SELECT r.oid FROM r), \
-    dom(oid) AS ( \
-      SELECT t.oid FROM pg_catalog.pg_attribute a JOIN w ON a.attrelid OPERATOR(pg_catalog.=) w.oid JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid \
-        WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" \
-      UNION SELECT e.oid FROM pg_catalog.pg_attribute a JOIN w ON a.attrelid OPERATOR(pg_catalog.=) w.oid JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid \
+/// This one is asked of a relation the statement reads.
+pub const READ_ERRORS_QUERY: RelationQuery = RelationQuery::new(concat!(
+    "WITH RECURSIVE ", named!(), ", ", read_relations!(), ", ", present!(present_of!("r")), ", ", trees!(read_trees!()), " ",
+    rest!(), " UNION ALL ", open_relations!("r"), " UNION ALL ", depends_on!(read_dependers!("r"))
+));
+
+/// [`READ_ERRORS_QUERY`] of a relation the statement writes, `$1`, which the write reads too; `$2` is
+/// whether a row it writes may change a key another table's foreign key refers to.
+///
+/// What the write reaches (`w`) and what it reads (`r`) are each a walk of the relations' edges, and
+/// `rel` is both: a relation both reach is in both. No index of `pg_constraint` leads with
+/// `confrelid`, so the keys that act on another table (`acted`) and those that refer to `w` are each
+/// read in one scan of it, and only where `$2`.
+pub const WRITE_ERRORS_QUERY: &str = concat!(
+    "WITH RECURSIVE ", named!(), ", ", read_relations!(), ", \
+    acted(parent, child) AS MATERIALIZED (SELECT k.confrelid, k.conrelid FROM pg_catalog.pg_constraint k WHERE $2::pg_catalog.bool AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
+      AND (k.confdeltype OPERATOR(pg_catalog.=) ANY ('{c,n,d}'::pg_catalog.\"char\"[]) OR k.confupdtype OPERATOR(pg_catalog.=) ANY ('{c,n,d}'::pg_catalog.\"char\"[]))), \
+    w(oid) AS (SELECT n.oid FROM named n UNION SELECT e.child FROM w CROSS JOIN LATERAL (", edges!("w.oid"), " \
+      UNION ALL SELECT a.child FROM acted a WHERE a.parent OPERATOR(pg_catalog.=) w.oid) AS e(child)), \
+    rel(oid) AS (SELECT w.oid FROM w UNION SELECT r.oid FROM r), ",
+    domains!(concat!("SELECT t.oid FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid \
+        WHERE a.attrelid ", among!("w"), " AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" \
+      UNION SELECT e.oid FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid \
         JOIN pg_catalog.pg_type e ON e.oid OPERATOR(pg_catalog.=) t.typelem \
-        WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped AND e.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" \
-      UNION SELECT t.oid FROM pg_catalog.pg_type t WHERE t.typname OPERATOR(pg_catalog.=) ANY ($4::pg_catalog.text[]) AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" \
-      UNION SELECT t.typbasetype FROM dom JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) dom.oid \
-        JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) t.typbasetype WHERE b.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\"), \
-    userio(oid) AS (SELECT t.oid FROM pg_catalog.pg_type t WHERE t.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid \
-      AND t.typtype OPERATOR(pg_catalog.=) ANY ('{b,r,m,c}'::pg_catalog.\"char\"[]) AND t.typinput::pg_catalog.oid OPERATOR(pg_catalog.<>) ", array_in!(), "), \
-    coded(oid) AS ( \
-      SELECT u.oid FROM userio u \
-      UNION SELECT a.oid FROM pg_catalog.pg_type a JOIN userio u ON a.typelem OPERATOR(pg_catalog.=) u.oid WHERE a.typinput::pg_catalog.oid OPERATOR(pg_catalog.=) ", array_in!(), " \
-      UNION SELECT d.oid FROM pg_catalog.pg_type d JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) d.typbasetype WHERE d.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" \
-        AND (b.oid OPERATOR(pg_catalog.=) ANY (SELECT u.oid FROM userio u) OR b.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" \
-          OR (b.typinput::pg_catalog.oid OPERATOR(pg_catalog.=) ", array_in!(), " AND b.typelem OPERATOR(pg_catalog.=) ANY (SELECT u.oid FROM userio u)))), \
-    cons(oid) AS (SELECT c.oid FROM pg_catalog.pg_constraint c \
-      WHERE c.conrelid OPERATOR(pg_catalog.=) ANY (SELECT w.oid FROM w) OR c.contypid OPERATOR(pg_catalog.=) ANY (SELECT dom.oid FROM dom)), \
-    present(oid) AS ( \
-      SELECT a.atttypid FROM pg_catalog.pg_attribute a JOIN rel ON a.attrelid OPERATOR(pg_catalog.=) rel.oid WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped \
-      UNION SELECT c.reltype FROM pg_catalog.pg_class c JOIN rel ON c.oid OPERATOR(pg_catalog.=) rel.oid \
-      UNION SELECT t.oid FROM pg_catalog.pg_type t WHERE t.typname OPERATOR(pg_catalog.=) ANY ($4::pg_catalog.text[]) \
-      UNION SELECT p.prorettype FROM pg_catalog.pg_proc p WHERE p.proname OPERATOR(pg_catalog.=) ANY ($3::pg_catalog.text[]) \
-      UNION SELECT t.oid FROM pg_catalog.pg_type t WHERE t.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND t.typispreferred \
-      UNION SELECT c.casttarget FROM pg_catalog.pg_cast c WHERE c.castcontext OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\" AND c.casttarget OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid \
-      UNION SELECT y.oid FROM present p JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) p.oid CROSS JOIN LATERAL ( \
-        SELECT t.typbasetype UNION ALL SELECT t.typelem UNION ALL SELECT t.typarray \
-        UNION ALL SELECT a.atttypid FROM pg_catalog.pg_attribute a WHERE a.attrelid OPERATOR(pg_catalog.=) t.typrelid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped \
-        UNION ALL SELECT g.rngsubtype FROM pg_catalog.pg_range g WHERE g.rngtypid OPERATOR(pg_catalog.=) t.oid) AS y(oid) WHERE y.oid OPERATOR(pg_catalog.<>) '0'::pg_catalog.oid), \
-    trees(tree) AS ( \
-      SELECT q.ev_action::pg_catalog.text FROM r JOIN pg_catalog.pg_rewrite q ON q.ev_class OPERATOR(pg_catalog.=) r.oid JOIN pg_catalog.pg_class v ON v.oid OPERATOR(pg_catalog.=) q.ev_class \
-        WHERE q.rulename OPERATOR(pg_catalog.=) '_RETURN'::pg_catalog.name AND v.relkind OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" \
-      UNION SELECT y.polqual::pg_catalog.text FROM r JOIN pg_catalog.pg_policy y ON y.polrelid OPERATOR(pg_catalog.=) r.oid \
-      UNION SELECT y.polwithcheck::pg_catalog.text FROM w JOIN pg_catalog.pg_policy y ON y.polrelid OPERATOR(pg_catalog.=) w.oid \
-      UNION SELECT p.proargdefaults::pg_catalog.text FROM pg_catalog.pg_proc p WHERE p.proname OPERATOR(pg_catalog.=) ANY ($3::pg_catalog.text[]) AND p.proargdefaults IS NOT NULL \
-      UNION SELECT p.proargdefaults::pg_catalog.text FROM trees t ", calls_of!(), " JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) (m.found[1])::pg_catalog.oid WHERE p.proargdefaults IS NOT NULL), \
-    reached(oid) AS (SELECT DISTINCT (m.found[1])::pg_catalog.oid FROM trees t ", calls_of!(), ") \
-    SELECT 'open'::pg_catalog.text, 'a server newer than 19'::pg_catalog.text, NULL::pg_catalog.text, NULL::pg_catalog.text \
-      WHERE pg_catalog.to_number(pg_catalog.current_setting('server_version_num'::pg_catalog.text), '999999'::pg_catalog.text) OPERATOR(pg_catalog.>=) '200000'::pg_catalog.numeric \
-    UNION ALL SELECT 'open', 'trigger', g.tgname::pg_catalog.text, NULL FROM pg_catalog.pg_trigger g JOIN w ON g.tgrelid OPERATOR(pg_catalog.=) w.oid \
-      WHERE (NOT g.tgisinternal OR (g.tgparentid OPERATOR(pg_catalog.<>) '0'::pg_catalog.oid AND g.tgconstraint OPERATOR(pg_catalog.=) '0'::pg_catalog.oid)) \
+        WHERE a.attrelid ", among!("w"), " AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped AND e.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\"")),
+    ", cons(oid) AS (SELECT c.oid FROM pg_catalog.pg_constraint c WHERE c.conrelid ", among!("w"), " \
+      UNION SELECT c.oid FROM pg_catalog.pg_constraint c WHERE c.contypid ", among!("dom"), "), ",
+    present!(present_of!("rel")), ", ",
+    trees!(concat!(read_trees!(), " UNION SELECT y.polwithcheck::pg_catalog.text FROM pg_catalog.pg_policy y WHERE y.polrelid ", among!("w"))), " ",
+    rest!(), " UNION ALL ", open_relations!("rel"), " UNION ALL ",
+    depends_on!(concat!(
+        read_dependers!("rel"), " \
+        UNION ALL SELECT ", catalog!("pg_class"), ", w.oid, false FROM w \
+        UNION ALL SELECT ", catalog!("pg_class"), ", i.indexrelid, false FROM pg_catalog.pg_index i WHERE i.indrelid ", among!("w"), " \
+        UNION ALL SELECT ", catalog!("pg_attrdef"), ", ad.oid, false FROM pg_catalog.pg_attrdef ad WHERE ad.adrelid ", among!("w"), " \
+        UNION ALL SELECT ", catalog!("pg_type"), ", dom.oid, false FROM dom \
+        UNION ALL SELECT ", catalog!("pg_constraint"), ", cons.oid, false FROM cons"
+    )), " \
+    UNION ALL SELECT 'open', 'trigger', g.tgname::pg_catalog.text, NULL FROM pg_catalog.pg_trigger g \
+      WHERE g.tgrelid ", among!("w"), " AND (NOT g.tgisinternal OR (g.tgparentid OPERATOR(pg_catalog.<>) '0'::pg_catalog.oid AND g.tgconstraint OPERATOR(pg_catalog.=) '0'::pg_catalog.oid)) \
         AND g.tgenabled OPERATOR(pg_catalog.<>) 'D'::pg_catalog.\"char\" \
-    UNION ALL SELECT 'open', 'rule', q.rulename::pg_catalog.text, NULL FROM pg_catalog.pg_rewrite q JOIN w ON q.ev_class OPERATOR(pg_catalog.=) w.oid \
-      WHERE q.rulename OPERATOR(pg_catalog.<>) '_RETURN'::pg_catalog.name AND q.ev_enabled OPERATOR(pg_catalog.<>) 'D'::pg_catalog.\"char\" \
-    UNION ALL SELECT 'open', 'foreign table', c.relname::pg_catalog.text, NULL FROM pg_catalog.pg_class c JOIN rel ON c.oid OPERATOR(pg_catalog.=) rel.oid \
-      WHERE c.relkind OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
-    UNION ALL SELECT 'open', 'depends on', pg_catalog.textin(pg_catalog.oidout(d.refobjid)), \
-        CASE WHEN d.refclassid OPERATOR(pg_catalog.=) ANY (ARRAY[", catalog!("pg_opclass"), ", ", catalog!("pg_opfamily"), "]) \
-          OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_proc p WHERE p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" AND ( \
-            (d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_proc"), " AND p.oid OPERATOR(pg_catalog.=) d.refobjid) \
-            OR (d.refclassid OPERATOR(pg_catalog.=) ", catalog!("pg_operator"), " AND p.oid OPERATOR(pg_catalog.=) (SELECT o.oprcode::pg_catalog.oid FROM pg_catalog.pg_operator o WHERE o.oid OPERATOR(pg_catalog.=) d.refobjid)))) \
-          THEN 'reads'::pg_catalog.text END FROM pg_catalog.pg_depend d \
-      WHERE d.refclassid OPERATOR(pg_catalog.=) ANY (ARRAY[", catalog!("pg_proc"), ", ", catalog!("pg_operator"), ", ", catalog!("pg_opclass"), ", ", catalog!("pg_opfamily"), "]) \
-        AND d.refobjid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND ( \
-        (d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_type"), " AND d.objid OPERATOR(pg_catalog.=) ANY (SELECT dom.oid FROM dom)) \
-        OR (d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_attrdef"), " \
-          AND d.objid OPERATOR(pg_catalog.=) ANY (SELECT ad.oid FROM pg_catalog.pg_attrdef ad JOIN w ON ad.adrelid OPERATOR(pg_catalog.=) w.oid)) \
-        OR (d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_constraint"), " AND d.objid OPERATOR(pg_catalog.=) ANY (SELECT cons.oid FROM cons)) \
-        OR (d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " AND d.objid OPERATOR(pg_catalog.=) ANY (SELECT w.oid FROM w \
-          UNION SELECT i.indexrelid FROM pg_catalog.pg_index i JOIN w ON i.indrelid OPERATOR(pg_catalog.=) w.oid)) \
-        OR (d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_class"), " AND d.refclassid OPERATOR(pg_catalog.=) ANY (ARRAY[", catalog!("pg_opclass"), ", ", catalog!("pg_opfamily"), "]) \
-          AND d.objid OPERATOR(pg_catalog.=) ANY (SELECT rel.oid FROM rel UNION SELECT i.indexrelid FROM pg_catalog.pg_index i JOIN rel ON i.indrelid OPERATOR(pg_catalog.=) rel.oid)) \
-        OR (d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_policy"), " \
-          AND d.objid OPERATOR(pg_catalog.=) ANY (SELECT p.oid FROM pg_catalog.pg_policy p JOIN rel ON p.polrelid OPERATOR(pg_catalog.=) rel.oid)) \
-        OR (d.classid OPERATOR(pg_catalog.=) ", catalog!("pg_rewrite"), " \
-          AND d.objid OPERATOR(pg_catalog.=) ANY (SELECT q.oid FROM pg_catalog.pg_rewrite q JOIN rel ON q.ev_class OPERATOR(pg_catalog.=) rel.oid \
-            JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) q.ev_class WHERE c.relkind OPERATOR(pg_catalog.<>) 'm'::pg_catalog.\"char\"))) \
-    UNION ALL SELECT 'open', 'column type', t.typname::pg_catalog.text, 'reads' FROM pg_catalog.pg_attribute a JOIN rel ON a.attrelid OPERATOR(pg_catalog.=) rel.oid \
-      JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid JOIN coded ON coded.oid OPERATOR(pg_catalog.=) t.oid \
-      WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped \
+    UNION ALL SELECT 'open', 'rule', q.rulename::pg_catalog.text, NULL FROM pg_catalog.pg_rewrite q \
+      WHERE q.ev_class ", among!("w"), " AND q.rulename OPERATOR(pg_catalog.<>) '_RETURN'::pg_catalog.name AND q.ev_enabled OPERATOR(pg_catalog.<>) 'D'::pg_catalog.\"char\" \
+    UNION ALL ", domain_names!(), " \
+    UNION ALL SELECT 'name', f.code, f.field, f.name FROM pg_catalog.pg_index i \
+      JOIN pg_catalog.pg_class ic ON ic.oid OPERATOR(pg_catalog.=) i.indexrelid JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) i.indrelid \
+      CROSS JOIN LATERAL (VALUES ('constraint'::pg_catalog.text, ic.relname::pg_catalog.text), ('table', c.relname::pg_catalog.text)) AS n(field, name) \
+      CROSS JOIN LATERAL (VALUES (CASE WHEN i.indisexclusion THEN '23P01'::pg_catalog.text ELSE '23505'::pg_catalog.text END, n.field, n.name)) AS f(code, field, name) \
+      WHERE i.indrelid ", among!("w"), " AND (i.indisunique OR i.indisexclusion) \
+    UNION ALL SELECT 'name', '23502', 'column', a.attname::pg_catalog.text FROM pg_catalog.pg_attribute a \
+      WHERE a.attrelid ", among!("w"), " AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped AND a.attnotnull \
+    UNION ALL SELECT 'name', f.code, 'table', c.relname::pg_catalog.text FROM pg_catalog.pg_class c \
+      CROSS JOIN LATERAL (VALUES ('23502'::pg_catalog.text), ('23514')) AS f(code) WHERE c.oid ", among!("w"), " \
+    UNION ALL SELECT 'name', f.code, f.field, f.name FROM (SELECT k.oid FROM pg_catalog.pg_constraint k WHERE k.conrelid ", among!("w"), " AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
+        UNION SELECT k.oid FROM pg_catalog.pg_constraint k WHERE $2::pg_catalog.bool AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" AND k.confrelid ", among!("w"), ") z \
+      JOIN pg_catalog.pg_constraint k ON k.oid OPERATOR(pg_catalog.=) z.oid CROSS JOIN LATERAL (VALUES ('23503'::pg_catalog.text), ('23001')) AS e(code) \
+      CROSS JOIN LATERAL (VALUES (e.code, 'constraint'::pg_catalog.text, k.conname::pg_catalog.text), (e.code, 'table', ", relname!("k.conrelid"), "), \
+        (e.code, 'table', ", relname!("k.confrelid"), ")) AS f(code, field, name) \
+      WHERE f.name IS NOT NULL AND (e.code OPERATOR(pg_catalog.=) '23503'::pg_catalog.text OR ($2::pg_catalog.bool AND k.confrelid ", among!("w"), " \
+        AND (k.confdeltype OPERATOR(pg_catalog.=) 'r'::pg_catalog.\"char\" OR k.confupdtype OPERATOR(pg_catalog.=) 'r'::pg_catalog.\"char\"))) \
+    UNION ALL SELECT 'name', '23P01', 'constraint', k.conname::pg_catalog.text FROM pg_catalog.pg_constraint k \
+      WHERE k.conrelid ", among!("w"), " AND k.contype OPERATOR(pg_catalog.=) 'x'::pg_catalog.\"char\""
+);
+
+/// [`READ_ERRORS_QUERY`]'s rows for what the statement names beside its relations: `$1` and `$2` are
+/// `text[]` of the functions and the types it names. Asked of every statement, since what holds of
+/// each (the server's version, a cast between two built-in types) is among its rows.
+pub const NAMED_ERRORS_QUERY: &str = concat!(
+    "WITH RECURSIVE ",
+    domains!("SELECT t.oid FROM pg_catalog.pg_type t WHERE t.typname OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[]) AND t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\""),
+    ", cons(oid) AS (SELECT c.oid FROM pg_catalog.pg_constraint c WHERE c.contypid ", among!("dom"), "), ",
+    present!("SELECT t.oid FROM pg_catalog.pg_type t WHERE t.typname OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[]) \
+      UNION SELECT p.prorettype FROM pg_catalog.pg_proc p WHERE p.proname OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.text[])"), ", ",
+    trees!("SELECT p.proargdefaults::pg_catalog.text FROM pg_catalog.pg_proc p WHERE p.proname OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.text[]) AND p.proargdefaults IS NOT NULL"), " ",
+    rest!(), " UNION ALL ",
+    depends_on!(concat!("SELECT ", catalog!("pg_type"), ", dom.oid, false FROM dom UNION ALL SELECT ", catalog!("pg_constraint"), ", cons.oid, false FROM cons")), " \
     UNION ALL SELECT 'open', 'function', p.proname::pg_catalog.text, 'reads' FROM pg_catalog.pg_proc p \
-      WHERE p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND p.proname OPERATOR(pg_catalog.=) ANY ($3::pg_catalog.text[]) \
-    UNION ALL SELECT 'open', 'type', t.typname::pg_catalog.text, 'reads' FROM pg_catalog.pg_type t JOIN coded ON coded.oid OPERATOR(pg_catalog.=) t.oid \
-      WHERE t.typname OPERATOR(pg_catalog.=) ANY ($4::pg_catalog.text[]) \
-    UNION ALL SELECT 'open', 'cast', pg_catalog.textin(pg_catalog.oidout(c.oid)), \
-        CASE WHEN (SELECT p.provolatile FROM pg_catalog.pg_proc p WHERE p.oid OPERATOR(pg_catalog.=) c.castfunc) OPERATOR(pg_catalog.<>) 'v'::pg_catalog.\"char\" THEN 'reads'::pg_catalog.text END FROM pg_catalog.pg_cast c \
-      WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND c.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
-      AND ((c.castsource OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid AND c.casttarget OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid) \
-        OR c.castsource OPERATOR(pg_catalog.=) ANY (SELECT present.oid FROM present) OR c.casttarget OPERATOR(pg_catalog.=) ANY (SELECT present.oid FROM present)) \
-    UNION ALL SELECT 'name', k.code, k.field, k.name FROM ( \
-      SELECT CASE WHEN i.indisexclusion THEN '23P01'::pg_catalog.text ELSE '23505'::pg_catalog.text END AS code, 'constraint'::pg_catalog.text AS field, ic.relname::pg_catalog.text AS name \
-        FROM pg_catalog.pg_index i JOIN w ON i.indrelid OPERATOR(pg_catalog.=) w.oid JOIN pg_catalog.pg_class ic ON ic.oid OPERATOR(pg_catalog.=) i.indexrelid \
-        WHERE i.indisunique OR i.indisexclusion \
-      UNION ALL SELECT CASE WHEN i.indisexclusion THEN '23P01' ELSE '23505' END, 'table', c.relname::pg_catalog.text \
-        FROM pg_catalog.pg_index i JOIN w ON i.indrelid OPERATOR(pg_catalog.=) w.oid JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) i.indrelid \
-        WHERE i.indisunique OR i.indisexclusion \
-      UNION ALL SELECT '23P01', 'constraint', ic.relname::pg_catalog.text \
-        FROM pg_catalog.pg_index i JOIN w ON i.indrelid OPERATOR(pg_catalog.=) w.oid JOIN pg_catalog.pg_class ic ON ic.oid OPERATOR(pg_catalog.=) i.indexrelid \
-        WHERE i.indisunique AND i.indisexclusion \
-      UNION ALL SELECT '23P01', 'table', c.relname::pg_catalog.text \
-        FROM pg_catalog.pg_index i JOIN w ON i.indrelid OPERATOR(pg_catalog.=) w.oid JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) i.indrelid \
-        WHERE i.indisunique AND i.indisexclusion \
-      UNION ALL SELECT '23502', 'column', a.attname::pg_catalog.text FROM pg_catalog.pg_attribute a JOIN w ON a.attrelid OPERATOR(pg_catalog.=) w.oid \
-        WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped AND a.attnotnull \
-      UNION ALL SELECT '23502', 'table', c.relname::pg_catalog.text FROM pg_catalog.pg_class c JOIN w ON c.oid OPERATOR(pg_catalog.=) w.oid \
-      UNION ALL SELECT '23502', 'dataType', t.typname::pg_catalog.text FROM pg_catalog.pg_type t JOIN dom ON t.oid OPERATOR(pg_catalog.=) dom.oid WHERE t.typnotnull \
-      UNION ALL SELECT f.code, f.field, f.name FROM pg_catalog.pg_constraint k \
-        CROSS JOIN LATERAL (VALUES ('23503'::pg_catalog.text, 'constraint'::pg_catalog.text, k.conname::pg_catalog.text), ('23503', 'table', ", relname!("k.conrelid"), "), \
-          ('23503', 'table', ", relname!("k.confrelid"), ")) AS f(code, field, name) \
-        WHERE k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" \
-          AND (k.conrelid OPERATOR(pg_catalog.=) ANY (SELECT w.oid FROM w) OR ($5::pg_catalog.bool AND k.confrelid OPERATOR(pg_catalog.=) ANY (SELECT w.oid FROM w))) \
-      UNION ALL SELECT f.code, f.field, f.name FROM pg_catalog.pg_constraint k \
-        CROSS JOIN LATERAL (VALUES ('23001'::pg_catalog.text, 'constraint'::pg_catalog.text, k.conname::pg_catalog.text), ('23001', 'table', ", relname!("k.conrelid"), "), \
-          ('23001', 'table', ", relname!("k.confrelid"), ")) AS f(code, field, name) \
-        WHERE $5::pg_catalog.bool AND k.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" AND k.confrelid OPERATOR(pg_catalog.=) ANY (SELECT w.oid FROM w) \
-          AND (k.confdeltype OPERATOR(pg_catalog.=) 'r'::pg_catalog.\"char\" OR k.confupdtype OPERATOR(pg_catalog.=) 'r'::pg_catalog.\"char\") \
-      UNION ALL SELECT '23514', 'constraint', k.conname::pg_catalog.text FROM pg_catalog.pg_constraint k \
-        WHERE k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" AND k.oid OPERATOR(pg_catalog.=) ANY (SELECT cons.oid FROM cons) \
-      UNION ALL SELECT '23514', 'table', c.relname::pg_catalog.text FROM pg_catalog.pg_class c JOIN w ON c.oid OPERATOR(pg_catalog.=) w.oid \
-      UNION ALL SELECT '23514', 'dataType', t.typname::pg_catalog.text FROM pg_catalog.pg_type t JOIN dom ON t.oid OPERATOR(pg_catalog.=) dom.oid \
-      UNION ALL SELECT '23P01', 'constraint', k.conname::pg_catalog.text FROM pg_catalog.pg_constraint k JOIN w ON k.conrelid OPERATOR(pg_catalog.=) w.oid \
-        WHERE k.contype OPERATOR(pg_catalog.=) 'x'::pg_catalog.\"char\" \
-    ) AS k(code, field, name) WHERE k.name IS NOT NULL \
-    UNION ALL SELECT 'present', pg_catalog.textin(pg_catalog.oidout(p.oid)), NULL, NULL FROM present p WHERE p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid \
-    UNION ALL SELECT DISTINCT 'runs', p.proname::pg_catalog.text, CASE WHEN p.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid THEN 'built in'::pg_catalog.text END, \
-        CASE WHEN p.provolatile OPERATOR(pg_catalog.=) 's'::pg_catalog.\"char\" THEN 'stable'::pg_catalog.text END FROM reached \
-      JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) reached.oid \
-      WHERE p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" \
-        OR (p.provolatile OPERATOR(pg_catalog.=) 's'::pg_catalog.\"char\" AND p.oid OPERATOR(pg_catalog.<) '16384'::pg_catalog.oid) OR EXISTS (SELECT 1 FROM pg_catalog.pg_aggregate a JOIN pg_catalog.pg_proc f \
-        ON f.oid OPERATOR(pg_catalog.=) ANY (ARRAY[a.aggtransfn::pg_catalog.oid, a.aggfinalfn::pg_catalog.oid, a.aggcombinefn::pg_catalog.oid, a.aggmtransfn::pg_catalog.oid, a.aggminvtransfn::pg_catalog.oid, a.aggmfinalfn::pg_catalog.oid]) \
-        WHERE a.aggfnoid::pg_catalog.oid OPERATOR(pg_catalog.=) p.oid AND f.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\") \
-    UNION ALL SELECT DISTINCT 'calls', p.proname::pg_catalog.text, NULL, NULL FROM reached \
-      JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) reached.oid \
-      WHERE p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND p.provolatile OPERATOR(pg_catalog.<>) 'v'::pg_catalog.\"char\" \
-    UNION ALL SELECT 'locks', NULL, NULL, NULL WHERE EXISTS (SELECT 1 FROM trees t WHERE t.tree OPERATOR(pg_catalog.~) ':rowMarks [(]'::pg_catalog.text)"
+      WHERE p.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND p.proname OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.text[]) \
+    UNION ALL SELECT 'open', 'type', t.typname::pg_catalog.text, 'reads' FROM pg_catalog.pg_type t ", coded_from!(), " \
+      WHERE t.typname OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[]) AND ", coded!(), " \
+    UNION ALL ", domain_names!()
 );
 
 /// Every operator a user or an extension defined, by name: the only ones [`OPERATORS_QUERY`] can find.
 pub const USER_OPERATORS_QUERY: &str = "SELECT DISTINCT o.oprname::pg_catalog.text FROM pg_catalog.pg_operator o WHERE o.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid";
 
 /// `$1` is a `text[]` of the operators the statement writes, `$2` an `oid[]` of the types of a user's
-/// present, as [`ERRORS_QUERY`] reports them, and `$3` how many: one `('open', 'operator', its name)`
-/// per operator of a user's or an extension's it may call, on the rule [`ERRORS_QUERY`] states. Apart
+/// present, as [`READ_ERRORS_QUERY`] reports them, and `$3` how many: one `('open', 'operator', its name)`
+/// per operator of a user's or an extension's it may call, on the rule [`READ_ERRORS_QUERY`] states. Apart
 /// from it, since whether one may be called rests on the types present and nothing else of the
 /// statement, which few statements differ in.
 pub const OPERATORS_QUERY: &str = concat!(
@@ -287,19 +428,50 @@ pub const OPERATORS_QUERY: &str = concat!(
           ELSE 'pg_catalog.text'::pg_catalog.regtype::pg_catalog.oid END))"
 );
 
-/// The names of a list, borrowed.
-fn names(list: &[String]) -> Vec<&str> {
-    list.iter().map(String::as_str).collect()
-}
-
 /// What [`errors`] asks of a statement as the analysis rewrites it, or `None` where it calls a
-/// function that runs SQL it is given.
+/// function that runs SQL it is given. Each list is sorted, since the parse gives the tables in no
+/// order and a need is named by what it asks.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct Request {
-    /// [`ERRORS_QUERY`]'s parameters for each thing the statement names, on its own: what it says of
-    /// them together is what it says of each, so a thing another statement named reads no more.
-    each: Vec<Vec<Value>>,
+    /// The relations it reads, each asked of alone ([`READ_ERRORS_QUERY`]).
+    read: Vec<String>,
+    /// The relations it writes, each asked of alone ([`WRITE_ERRORS_QUERY`]), and whether a row it
+    /// writes may change a key.
+    written: Vec<String>,
+    keys: bool,
+    /// The functions it calls and the types it names, asked of together ([`NAMED_ERRORS_QUERY`]).
+    functions: Vec<String>,
+    types: Vec<String>,
+    /// The functions a field selection may call, each asked of alone: one the columns say is a
+    /// column is asked of no more, and leaves the rest as they were asked.
+    fields: Vec<String>,
     /// The operators the statement writes.
     operators: Vec<String>,
+}
+
+impl Request {
+    /// The rows of the three queries, asked together.
+    fn rows(&self, host: &Host) -> Lazy<Result<Vec<Vec<Value>>, DbError>> {
+        let read = by_relation(host, READ_ERRORS_QUERY, &self.read);
+        let written = host.query_each(WRITE_ERRORS_QUERY, self.written.iter().map(|t| vec![json!(t), json!(self.keys)]), Scope::Statement);
+        let named = host.query_each(NAMED_ERRORS_QUERY, self.named().into_iter(), Scope::Statement);
+        let (read, written, named) = (read?, written?, named?);
+        Some(read.and_then(|read| Ok([read, written?, named?].concat())))
+    }
+
+    /// What [`NAMED_ERRORS_QUERY`] is asked of.
+    fn named(&self) -> Vec<Vec<Value>> {
+        let alone = self.fields.iter().map(|f| vec![json!([f]), json!([])]);
+        std::iter::once(vec![json!(self.functions), json!(self.types)]).chain(alone).collect()
+    }
+}
+
+/// `names`, sorted, each once.
+fn sorted(names: &[String]) -> Vec<String> {
+    let mut names = names.to_vec();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// Every name the statement may call a function by, as far as a call may act: those it calls, and
@@ -364,28 +536,20 @@ pub(crate) fn request(parsed: &analyze::Analysis, called: &[String]) -> Option<R
     if called.iter().any(|f| runs_sql(f)) {
         return None;
     }
-    let none: &[&str] = &[];
-    let ask = |written: &[&str], read: &[&str], functions: &[&str], types: &[&str]| {
-        vec![json!(written), json!(read), json!(functions), json!(types), json!(!written.is_empty() && parsed.changes_keys), json!(written.len()), json!(read.len())]
-    };
-    // One asked of nothing, for what holds of every statement.
-    let mut each = vec![ask(none, none, none, none)];
-    each.extend(names(&parsed.write_set).into_iter().map(|t| ask(&[t], none, none, none)));
-    each.extend(names(&parsed.named).into_iter().map(|t| ask(none, &[t], none, none)));
-    each.extend(names(called).into_iter().map(|f| ask(none, none, &[f], none)));
-    each.extend(names(&parsed.types).into_iter().map(|t| ask(none, none, none, &[t])));
-    // In a fixed order: the parse gives the tables in none, and a need is named by what it asks.
-    each.sort_by_key(|ask| serde_json::to_string(ask).unwrap_or_default());
-    each.dedup();
-    let mut operators = names(&parsed.operators);
-    operators.extend(IMPLICIT_OPERATORS);
-    let mut operators: Vec<String> = operators.into_iter().map(String::from).collect();
-    operators.sort_unstable();
-    operators.dedup();
-    Some(Request { each, operators })
+    let mut operators = parsed.operators.clone();
+    operators.extend(IMPLICIT_OPERATORS.map(String::from));
+    Some(Request {
+        read: sorted(&parsed.named),
+        written: sorted(&parsed.write_set),
+        keys: !parsed.write_set.is_empty() && parsed.changes_keys,
+        functions: sorted(&parsed.functions),
+        types: sorted(&parsed.types),
+        fields: sorted(&called.iter().filter(|f| !parsed.functions.contains(f)).cloned().collect::<Vec<_>>()),
+        operators: sorted(&operators),
+    })
 }
 
-/// Asks [`ERRORS_QUERY`] in the statement's first round, beside its other needs, since it waits on
+/// Asks a statement's [`Request`] in its first round, beside its other needs, since it waits on
 /// nothing but the parse: asked only once the analysis is done, it would take a round of its own.
 pub fn prefetch(rewritten: &str, host: &Host) {
     let Ok(parsed) = analyze::analyze(rewritten) else { return };
@@ -394,7 +558,7 @@ pub fn prefetch(rewritten: &str, host: &Host) {
     let mut called = parsed.functions.clone();
     called.extend(callable_fields(&parsed, host).unwrap_or_default());
     if let Some(request) = request(&parsed, &called) {
-        let _ = host.query_each(ERRORS_QUERY, request.each, Scope::Statement);
+        let _ = request.rows(host);
         let _ = host.rows(USER_OPERATORS_QUERY, Vec::new(), Scope::Session);
         let _ = functions(&called, host);
     }
@@ -405,10 +569,10 @@ fn functions(called: &[String], host: &Host) -> Lazy<Result<Vec<Vec<Value>>, rey
     host.query_each(FUNCTIONS_QUERY, called.iter().map(|f| vec![json!([f])]), Scope::Statement)
 }
 
-/// [`ERRORS_QUERY`]'s rows for a statement, with those of [`OPERATORS_QUERY`] among them: `Some(None)`
+/// The rows of a statement's [`Request`], with those of [`OPERATORS_QUERY`] among them: `Some(None)`
 /// where a query was refused.
 pub(crate) fn catalog_rows(request: Request, host: &Host) -> Lazy<Option<Vec<Vec<Value>>>> {
-    let rows = host.query_each(ERRORS_QUERY, request.each, Scope::Statement);
+    let rows = request.rows(host);
     let defined = host.rows(USER_OPERATORS_QUERY, Vec::new(), Scope::Session);
     let (rows, defined) = (rows?, defined?);
     let (Ok(mut rows), Ok(defined)) = (rows, defined) else { return Some(None) };
@@ -457,7 +621,7 @@ pub fn read_only(analysis: &Analysis, host: &Host) -> Lazy<bool> {
 }
 
 /// The functions of a user's or an extension's, not labelled volatile, that a view or a policy a
-/// read of `sql` reaches calls, read from their stored expressions ([`ERRORS_QUERY`]'s `calls`
+/// read of `sql` reaches calls, read from their stored expressions ([`READ_ERRORS_QUERY`]'s `calls`
 /// rows): `Some(None)` where `sql` cannot be read so.
 pub(crate) fn reached_functions(sql: &str, host: &Host) -> Lazy<Option<Vec<String>>> {
     let Ok(parsed) = analyze::analyze(sql) else { return Some(None) };
@@ -506,7 +670,7 @@ fn only_reads(sql: &str, quiet: &dyn Fn(&str, bool) -> bool, host: &Host) -> Laz
     Some(reached && called)
 }
 
-/// What [`ERRORS_QUERY`]'s rows say: nothing where one opens the statement.
+/// What a [`Request`]'s rows say: nothing where one opens the statement.
 fn narrowed(rows: &[Vec<Value>]) -> Option<Errors> {
     let text = |row: &[Value], k: usize| row.get(k).and_then(Value::as_str).map(str::to_string);
     let mut errors = Errors::default();
@@ -547,12 +711,19 @@ mod tests {
         let first = asked();
         for _ in 0..32 {
             let again = asked();
-            assert_eq!((again.each, again.operators), (first.each.clone(), first.operators.clone()));
+            assert_eq!(again, first);
         }
-        for table in ["items", "orders", "reviews", "users"] {
-            assert!(first.each.iter().any(|ask| ask[1] == json!([table])), "{table}");
-        }
+        assert_eq!(first.read, ["items", "orders", "reviews", "users"]);
         assert_eq!(first.operators, vec!["<", "<=", "<>", "=", ">", ">=", "~~"]);
+    }
+
+    #[test]
+    fn a_field_that_is_a_column_leaves_nothing_to_ask_again() {
+        let parsed = analyze::analyze("select o.id, o.total, o.label, lower('x'), 1::mood from orders o").unwrap();
+        let asked = |fields: &[&str]| request(&parsed, &parsed.functions.iter().map(String::as_str).chain(fields.iter().copied()).map(String::from).collect::<Vec<_>>()).unwrap().named();
+        let first = asked(&["label", "total"]);
+        assert_eq!(first, [[json!(["lower"]), json!(["mood"])], [json!(["label"]), json!([])], [json!(["total"]), json!([])]]);
+        assert!(asked(&["total"]).iter().chain(&asked(&[])).all(|ask| first.contains(ask)));
     }
 
     #[test]

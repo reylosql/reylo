@@ -36,6 +36,7 @@ use crate::resolution::{self, Operand};
 use crate::returning::Rows;
 use crate::types::{DescribedColumn, Field, JsonType, Kind, Slot, TupleType, Type};
 use syntax::postgres::protobuf::{self, node::Node as NodeEnum, AStar, ColumnRef, Node, ParseResult, RawStmt, ResTarget, SelectStmt};
+use reylo_engine_core::kept::{kept, kept_beside};
 use reylo_engine_core::literal::Literal;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -156,24 +157,22 @@ pub fn plan(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edite
 pub fn holds_edit(sql: &str) -> bool {
     use crate::analyze::{last_sval, visit};
     let named = |node: &Value, names: &str, known: &[&str]| last_sval(node.get(names)).is_some_and(|n| known.contains(&n));
-    crate::stack::run(|| {
+    *kept("jsonshape::holds_edit", sql, || crate::stack::run(|| {
         let Ok(tree) = crate::stack::view(sql) else { return false };
-        *tree.edits.get_or_init(|| {
-            let mut holds = false;
-            if let Ok(json) = tree.json() {
-                visit(json, &mut |key, node| {
-                    holds |= match key {
-                        // An edit's innermost operator stands after a call that builds jsonb.
-                        "AExpr" => named(node, "name", POSTGRES_OPERATORS) && node.pointer("/lexpr/node/FuncCall").is_some_and(|f| named(f, "funcname", JSONB_OBJECT_FNS)),
-                        "FuncCall" => named(node, "funcname", STRIP_FNS),
-                        "JsonObjectConstructor" => node["absent_on_null"] == true,
-                        _ => false,
-                    };
-                });
-            }
-            holds
-        })
-    })
+        let mut holds = false;
+        if let Ok(json) = tree.json() {
+            visit(json, &mut |key, node| {
+                holds |= match key {
+                    // An edit's innermost operator stands after a call that builds jsonb.
+                    "AExpr" => named(node, "name", POSTGRES_OPERATORS) && node.pointer("/lexpr/node/FuncCall").is_some_and(|f| named(f, "funcname", JSONB_OBJECT_FNS)),
+                    "FuncCall" => named(node, "funcname", STRIP_FNS),
+                    "JsonObjectConstructor" => node["absent_on_null"] == true,
+                    _ => false,
+                };
+            });
+        }
+        holds
+    }))
 }
 
 /// An unknown value or JSON with no shape or schema of its own.
@@ -281,7 +280,7 @@ pub(crate) fn refine(was: &mut Type, now: &Type) -> bool {
 /// aggregate may be the outer query's ([`crate::levels`]), and for `to_json`, `to_jsonb`, `array_to_json` and
 /// `row_to_json`, whose bare argument is a whole row only where it is no column.
 pub fn needs_columns(sql: &str) -> bool {
-    crate::stack::run(|| needs_columns_here(sql))
+    *kept("jsonshape::needs_columns", sql, || crate::stack::run(|| needs_columns_here(sql)))
 }
 
 fn needs_columns_here(sql: &str) -> bool {
@@ -292,7 +291,7 @@ fn needs_columns_here(sql: &str) -> bool {
 /// Every probe [`plan`] may ask for, whatever the trust check and the relations' columns turn out
 /// to say: what a host can describe ahead of them, in its first round.
 pub fn probes_ahead(sql: &str) -> Vec<Probe> {
-    crate::stack::run(|| probes_ahead_here(sql))
+    kept("jsonshape::probes_ahead", sql, || crate::stack::run(|| probes_ahead_here(sql))).as_ref().clone()
 }
 
 fn probes_ahead_here(sql: &str) -> Vec<Probe> {
@@ -302,6 +301,10 @@ fn probes_ahead_here(sql: &str) -> Vec<Probe> {
 }
 
 fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edited: bool, ahead: bool) -> Plan {
+    kept_beside("jsonshape::plan", sql, &(dialect, trust.clone(), columns.clone(), edited, ahead), || plan_here(sql, dialect, trust, columns, edited, ahead)).as_ref().clone()
+}
+
+fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edited: bool, ahead: bool) -> Plan {
     let Ok(parsed) = crate::stack::view(sql) else { return Plan::default() };
     let version = parsed.protobuf.version;
     let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else {
@@ -2293,7 +2296,7 @@ pub(crate) fn select_text(version: i32, items: &[Node], from: &[Node], filter: O
 /// describe has as many columns as it expands to. `None` for every other target, and for one that
 /// reads a placeholder.
 pub(crate) fn star_probes(sql: &str) -> Vec<Option<String>> {
-    crate::stack::run(|| {
+    kept("jsonshape::star_probes", sql, || crate::stack::run(|| {
         let Ok(parsed) = crate::stack::view(sql) else { return Vec::new() };
         let [stmt] = parsed.protobuf.stmts.as_slice() else { return Vec::new() };
         let Some(top) = stmt.stmt.as_deref().and_then(|n| n.node.as_ref()) else { return Vec::new() };
@@ -2323,13 +2326,13 @@ pub(crate) fn star_probes(sql: &str) -> Vec<Option<String>> {
                 crate::stack::deparse(write).ok()
             })
             .collect()
-    })
+    })).as_ref().clone()
 }
 
 /// `SELECT <name>.* FROM <the statement's FROM>`, whose describe has the columns of the FROM item
 /// that goes by `name`, as a `*` of the statement shows them ([`crate::infer::ItemRead::Star`]).
 pub(crate) fn item_star_probe(sql: &str, name: &str) -> Option<String> {
-    crate::stack::run(|| {
+    kept_beside("jsonshape::item_star_probe", sql, &name.to_string(), || crate::stack::run(|| {
         let parsed = crate::stack::view(sql).ok()?;
         let top = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()?;
         let (_, from, with) = top_context(top)?;
@@ -2338,7 +2341,7 @@ pub(crate) fn item_star_probe(sql: &str, name: &str) -> Option<String> {
             return None;
         }
         select_text(parsed.protobuf.version, &[star_of(name)], &from, None, with)
-    })
+    })).as_ref().clone()
 }
 
 /// `SELECT <name>.<column> FROM <the statement's FROM> WHERE <its WHERE>`: the statement's one

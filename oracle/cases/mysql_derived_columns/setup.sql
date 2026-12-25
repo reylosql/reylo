@@ -6,3 +6,5 @@
 -- null-extends it, which the engine reads past by preparing the statement materialized.
 create table users (id int auto_increment primary key, name text not null, email text);
 create table posts (id int auto_increment primary key, user_id int not null, title text not null);
+-- A name holding one quote and one holding two are two columns, wherever the engine writes a derived table out again.
+create table quoted (id int auto_increment primary key, `a``b` int, `a````b` int);

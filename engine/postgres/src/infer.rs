@@ -55,6 +55,7 @@ use crate::resolution::{Kind, Operand, Shared};
 use crate::returning::Rows;
 use crate::schema_type::JsonStep;
 use syntax::postgres::protobuf::{self, node::Node as NodeEnum, Node, ParseResult, RawStmt, SelectStmt};
+use reylo_engine_core::kept::{kept, kept_beside};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -961,7 +962,7 @@ pub struct Fact {
 /// can shadow a built-in for its own argument types and answer NULL where the built-in never
 /// does. A rule whose name is shadowed proves nothing, but where its operands' types resolve the
 /// call to the built-in ([`Trust::overloads`]).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Trust {
     /// Operator and function names with a definition outside the built-ins.
     pub shadowed: HashSet<String>,
@@ -980,14 +981,14 @@ pub struct Trust {
     /// The type names a cast may target and keep its argument's nullability, a type of a user's
     /// among them. `None` trusts every name, which is what SQLite gets: nothing there can define
     /// a cast.
-    pub cast_targets: Option<HashSet<String>>,
+    pub cast_targets: Option<std::sync::Arc<HashSet<String>>>,
     /// The oid of each type [`Trust::cast_targets`] names that the catalog gave one for, which a
     /// cast names as the type of its value where [`POSTGRES_CASTS`] does not.
-    pub cast_oids: HashMap<String, u32>,
+    pub cast_oids: std::sync::Arc<HashMap<String, u32>>,
     /// Each domain the catalog resolved, as the coercion a cast to it runs: one value of the
     /// ultimate base type, or each element of an array, domains over domains resolved. A cast to
     /// a domain runs that coercion, and is decided as the coercion is.
-    pub coercions: HashMap<String, Coercion>,
+    pub coercions: std::sync::Arc<HashMap<String, Coercion>>,
     /// Where the build drafted the statement, what its drafter says of the groups its own SELECT's
     /// aggregates stand for: whether every group of the queries they belong to holds a row. Such a
     /// SELECT reads values of another statement's expressions over that statement's FROM, with
@@ -1030,7 +1031,7 @@ pub struct Trust {
 /// functions all so, and operators no function that is not immutable implements, as the catalog
 /// says. A stable function is not enough: `current_setting('x')` reads one value in the WHERE and
 /// another in the select list after a `set_config('x', …)` there.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Immutable {
     pub functions: HashSet<String>,
     /// The function names of the statement's whose every overload is an aggregate.
@@ -1039,7 +1040,7 @@ pub struct Immutable {
     /// overload that is an aggregate ([`Reader::may_aggregate`]).
     pub listed: HashSet<String>,
     pub some_aggregate: HashSet<String>,
-    pub mutable_operators: HashSet<String>,
+    pub mutable_operators: std::sync::Arc<HashSet<String>>,
     /// Field selections that may call a volatile function or a user's or extension's function.
     /// The same catalog covers probes of views whose calls the statement itself never names.
     pub field_calls: Option<std::sync::Arc<HashSet<String>>>,
@@ -1264,7 +1265,7 @@ impl Coercion {
 /// Read one rewritten statement's expression columns. SQLite's `?n` placeholders are read as
 /// `$n`, which is how Postgres spells one; nothing runs against the database here.
 pub fn plan(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> Plan {
-    crate::stack::run(|| plan_here(sql, dialect, trust, columns))
+    kept_beside("infer::plan", sql, &(dialect, trust.clone(), columns.clone()), || crate::stack::run(|| plan_here(sql, dialect, trust, columns))).as_ref().clone()
 }
 
 fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> Plan {
@@ -4289,30 +4290,32 @@ pub const FROM_FUNCTIONS: &[(&str, usize, usize, &[(Option<&str>, bool)])] = &[
     ("regexp_split_to_table", 2, 3, &[(None, false)]),
 ];
 
-thread_local! {
-    static READS: std::cell::RefCell<Vec<(String, Option<(Vec<ItemRead>, Vec<ItemQuery>)>)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 /// Per target of the select list, or of a write's RETURNING list, what it reads of the FROM items
 /// that are statements of their own, and those items. `None` when the statement is a set
 /// operation or a `VALUES`, or reads no such item.
 pub fn item_reads(sql: &str) -> Option<(Vec<ItemRead>, Vec<ItemQuery>)> {
-    let (reads, queries) = crate::stack::kept(&READS, sql, || crate::stack::run(|| reads_here(sql)))?;
+    let kept = reads(sql);
+    let (reads, queries) = kept.as_ref().as_ref()?;
     let read = |i: usize| reads.iter().any(|r| r.reads(i));
-    (0..queries.len()).any(read).then_some((reads, queries))
+    (0..queries.len()).any(read).then(|| (reads.clone(), queries.clone()))
 }
 
 /// Per target of the select list, what it reads of the statement's FROM items, whether or not
 /// any of them is a statement of its own. `None` where [`item_reads`] cannot tell.
 pub fn target_reads(sql: &str) -> Option<Vec<ItemRead>> {
-    crate::stack::run(|| reads_here(sql)).map(|(reads, _)| reads)
+    reads(sql).as_ref().as_ref().map(|(reads, _)| reads.clone())
+}
+
+#[allow(clippy::type_complexity)]
+fn reads(sql: &str) -> std::sync::Arc<Option<(Vec<ItemRead>, Vec<ItemQuery>)>> {
+    kept("infer::reads", sql, || crate::stack::run(|| reads_here(sql)))
 }
 
 /// How many result columns each target of `sql`'s select list, or of a write's RETURNING list, is:
 /// one, or `None` for a target that [`spreads`], as many as it expands to. `None` for a statement
 /// no list of its own gives the columns of: a set operation or a `VALUES`.
 pub fn target_widths(sql: &str) -> Option<Vec<Option<usize>>> {
-    crate::stack::run(|| {
+    kept("infer::target_widths", sql, || crate::stack::run(|| {
         let parsed = crate::stack::view(sql).ok()?;
         let top = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref()?;
         if matches!(top, NodeEnum::SelectStmt(select) if !select.values_lists.is_empty()) {
@@ -4326,7 +4329,7 @@ pub fn target_widths(sql: &str) -> Option<Vec<Option<usize>>> {
                 _ => None,
             })
             .collect()
-    })
+    })).as_ref().clone()
 }
 
 /// Each target's place among `sql`'s `count` result columns ([`crate::analysis::places`]), where only a target that
@@ -4827,7 +4830,7 @@ impl Around {
 /// statement of its own, the statement's WITH clause in front of it, and what reads it over the
 /// statement's FROM; [`places`] puts each in its column. `None` as for [`array_subqueries`].
 pub fn scalar_subqueries(sql: &str) -> Option<Vec<Option<(String, String)>>> {
-    crate::stack::run(|| {
+    kept("infer::scalar_subqueries", sql, || crate::stack::run(|| {
         let parsed = crate::stack::view(sql).ok()?;
         let version = parsed.protobuf.version;
         let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
@@ -4853,7 +4856,7 @@ pub fn scalar_subqueries(sql: &str) -> Option<Vec<Option<(String, String)>>> {
                 }
             })
             .collect()
-    })
+    })).as_ref().clone()
 }
 
 /// Per target of a SELECT, what reads the subquery of one that is `ARRAY(SELECT …)` over the
@@ -4861,7 +4864,7 @@ pub fn scalar_subqueries(sql: &str) -> Option<Vec<Option<(String, String)>>> {
 /// column. `None` for a set operation or a `VALUES`, and for a statement that groups by grouping
 /// sets, which null the keys such a subquery may read, where a probe over the FROM never sees it.
 pub fn array_subqueries(sql: &str) -> Option<Vec<Option<String>>> {
-    crate::stack::run(|| {
+    kept("infer::array_subqueries", sql, || crate::stack::run(|| {
         let parsed = crate::stack::view(sql).ok()?;
         let version = parsed.protobuf.version;
         let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
@@ -4885,7 +4888,7 @@ pub fn array_subqueries(sql: &str) -> Option<Vec<Option<String>>> {
                 }
             })
             .collect()
-    })
+    })).as_ref().clone()
 }
 
 /// Per target of the statement's select list, whether it is an array of distinct elements:
@@ -5563,6 +5566,10 @@ pub(crate) fn is_null_constant(node: &Node) -> bool {
 /// is never true. Either way it pins no key and narrows no column, though a probe writes `x = NULL`
 /// for `x = $1`, which does: in a statement that holds one, no `= NULL` is read as either.
 pub fn compares_with_null(sql: &str) -> bool {
+    *kept("infer::compares_with_null", sql, || compares_with_null_here(sql))
+}
+
+fn compares_with_null_here(sql: &str) -> bool {
     fn walk(v: &serde_json::Value) -> bool {
         match v {
             serde_json::Value::Object(map) => {
@@ -6540,17 +6547,17 @@ pub fn subscripts(sql: &str) -> bool {
             _ => false,
         }
     }
-    sql.contains('[') && crate::stack::kept(&SUBSCRIPTS, sql, || crate::stack::run(|| crate::stack::view(sql).is_ok_and(|parsed| parsed.json().is_ok_and(walk))))
-}
-
-thread_local! {
-    static SUBSCRIPTS: RefCell<Vec<(String, bool)>> = const { RefCell::new(Vec::new()) };
+    sql.contains('[') && *kept("infer::subscripts", sql, || crate::stack::run(|| crate::stack::view(sql).is_ok_and(|parsed| parsed.json().is_ok_and(walk))))
 }
 
 /// Whether narrowing needs the FROM's columns: a qualified read may be a field call,
 /// even inside a CASE or an aggregate filter. A nested ON sees only part of the FROM,
 /// so even bare names must be resolved there. A star needs the columns to expand it.
 pub fn narrows_by_name(sql: &str) -> bool {
+    *kept("infer::narrows_by_name", sql, || narrows_by_name_here(sql))
+}
+
+fn narrows_by_name_here(sql: &str) -> bool {
     fn qualified(v: &serde_json::Value) -> bool {
         match v {
             serde_json::Value::Object(map) => {
@@ -7453,7 +7460,7 @@ mod tests {
 
     #[test]
     fn a_cast_array_constructor_or_literal_runs_no_cast_of_the_array() {
-        let trust = Trust { cast_targets: Some(HashSet::new()), ..Trust::default() };
+        let trust = Trust { cast_targets: Some(Default::default()), ..Trust::default() };
         let non_null = |sql| first(&plan(sql, Dialect::Postgres, &trust)).non_null;
         assert!(non_null("SELECT ARRAY[]::text[]"));
         assert!(non_null("SELECT coalesce(NULL::text[], ARRAY[]::text[])"));
@@ -7475,7 +7482,7 @@ mod tests {
         assert_eq!(first(&lite("SELECT CAST(1 AS NUMERIC)")), Fact { non_null: false, type_oid: None });
         assert!(!first(&lite("SELECT CAST(NULL AS INTEGER)")).non_null);
         // On Postgres a cast needs a target the catalog says only the built-ins reach.
-        let shadowed = Trust { shadowed: HashSet::new(), cast_targets: Some(["text".to_string()].into_iter().collect()), ..Default::default() };
+        let shadowed = Trust { shadowed: HashSet::new(), cast_targets: Some(std::sync::Arc::new(["text".to_string()].into_iter().collect())), ..Default::default() };
         assert!(first(&plan("SELECT 1::text", Dialect::Postgres, &shadowed)).non_null);
         assert!(!first(&plan("SELECT 1::int4", Dialect::Postgres, &shadowed)).non_null);
         // A cast to an array of a built-in type keeps an array an array.
@@ -7483,12 +7490,12 @@ mod tests {
         assert!(first(&pg("SELECT ARRAY[]::int[]")).non_null);
         assert!(!first(&pg("SELECT NULL::int[]")).non_null);
         // A user's cast to the array type is listed under the array type's own name.
-        let element_only = Trust { cast_targets: Some(["int4".to_string()].into_iter().collect()), ..Default::default() };
+        let element_only = Trust { cast_targets: Some(std::sync::Arc::new(["int4".to_string()].into_iter().collect())), ..Default::default() };
         assert!(!first(&plan("SELECT (ARRAY[1]::int8[])::int[]", Dialect::Postgres, &element_only)).non_null);
         // A literal is read by the input function, and `ARRAY[…]` casts each element itself.
         assert!(first(&plan("SELECT '{}'::int[]", Dialect::Postgres, &element_only)).non_null);
         assert!(first(&plan("SELECT ARRAY[1]::int[]", Dialect::Postgres, &element_only)).non_null);
-        let both = Trust { cast_targets: Some(["int4".to_string(), "_int4".to_string()].into_iter().collect()), ..Default::default() };
+        let both = Trust { cast_targets: Some(std::sync::Arc::new(["int4".to_string(), "_int4".to_string()].into_iter().collect())), ..Default::default() };
         assert!(first(&plan("SELECT '{}'::int[]", Dialect::Postgres, &both)).non_null);
     }
 
@@ -7670,7 +7677,7 @@ mod tests {
         assert_eq!(non_null("SELECT a::path + b FROM t", &[col(false, 604), path.clone()]), [false]);
         // Where the catalog names the built-in cast targets, a cast to one other than `path` is no
         // path; and where a user's implicit cast converts some type to `path`, no `+` is non-null.
-        let named = Trust { cast_targets: Some(["point".to_string(), "path".to_string()].into_iter().collect()), ..Trust::default() };
+        let named = Trust { cast_targets: Some(std::sync::Arc::new(["point".to_string(), "path".to_string()].into_iter().collect())), ..Trust::default() };
         let under = |sql: &str, trust: &Trust, leaves: &[DescribedColumn]| -> Vec<bool> {
             plan(sql, Dialect::Postgres, trust).head.iter().map(|e| resolve(e.as_ref().expect("a claim"), Some(leaves)).non_null).collect()
         };
@@ -7686,7 +7693,7 @@ mod tests {
         use serde_json::{json, Value};
         // PostGIS's cast of a `geometry` to `text`, which takes `text` off the trusted targets.
         let rows = vec![vec![json!("cast from"), json!("text"), json!([]), json!(oid::TEXT), Value::Null]];
-        let mut trust = Trust { cast_targets: Some(HashSet::new()), non_null_params: true, param_types: vec![oid::INT4], ..Trust::default() };
+        let mut trust = Trust { cast_targets: Some(Default::default()), non_null_params: true, param_types: vec![oid::INT4], ..Trust::default() };
         trust.overloads = Some(Shared(std::sync::Arc::new(Overloads::read(&rows, &mut trust.shadowed))));
         let fact = |sql: &str, leaves: &[DescribedColumn]| resolve(plan(sql, Dialect::Postgres, &trust).head[0].as_ref().expect("a claim"), Some(leaves));
         assert_eq!(fact("SELECT a::text FROM t", &[col(false, oid::INT4)]), Fact { non_null: true, type_oid: Some(oid::TEXT) });
@@ -7787,7 +7794,7 @@ mod tests {
         // A user's cast function from `bool` to `int8`: `int8` is no trusted target, and no name
         // is shadowed.
         let rows = vec![vec![json!("cast from"), json!("int8"), json!([oid::BOOL]), json!(oid::INT8), Value::Null]];
-        let mut trust = Trust { cast_targets: Some(["text".to_string()].into_iter().collect()), ..Trust::default() };
+        let mut trust = Trust { cast_targets: Some(std::sync::Arc::new(["text".to_string()].into_iter().collect())), ..Trust::default() };
         trust.overloads = Some(Shared(std::sync::Arc::new(Overloads::read(&rows, &mut trust.shadowed))));
         assert!(trust.shadowed.is_empty());
         assert_eq!(trust.resolves(Kind::Cast, "int8", &[Operand::Is(oid::BOOL)]), None);
@@ -8701,7 +8708,7 @@ mod tests {
         assert_eq!(unsure("SELECT doc -> 'o' ->> 'b' FROM t"), Some((vec!["b".to_string()], false)));
         // Nor where a type of a user's named `text` may come first on the search path, unless the
         // cast names the built-in's schema, as the grammar does for `varchar`.
-        let catalog = Trust { cast_targets: Some(HashSet::new()), ..Trust::default() };
+        let catalog = Trust { cast_targets: Some(Default::default()), ..Trust::default() };
         assert_eq!(found_in("SELECT doc -> 'aaaa'::text ->> 0 FROM t", &catalog), None);
         assert_eq!(found_in("SELECT jsonb_extract_path_text(doc, VARIADIC '{aaaa,0}'::text[]) FROM t", &catalog), None);
         assert_eq!(found_in("SELECT doc -> 'aaaa'::pg_catalog.text ->> 0 FROM t", &catalog), is("y"));
@@ -8758,13 +8765,13 @@ pub fn whole_row_names(sql: &str) -> Option<HashSet<String>> {
             _ => {}
         }
     }
-    crate::stack::run(|| {
+    kept("infer::whole_row_names", sql, || crate::stack::run(|| {
         let parsed = crate::stack::view(sql).ok()?;
         let tree = parsed.json().ok()?;
         let (mut bare, mut items) = (HashSet::new(), HashSet::new());
         walk(&tree, &mut bare, &mut items);
         Some(bare.intersection(&items).cloned().collect())
-    })
+    })).as_ref().clone()
 }
 
 #[cfg(test)]

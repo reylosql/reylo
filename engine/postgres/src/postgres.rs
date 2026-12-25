@@ -11,7 +11,7 @@
 use crate::analysis::{bare, bare_of, constant_key, diag, lexed, KeyClause, ResultTarget};
 use crate::analyze::{self, Analysis as Parsed};
 use crate::api::{Analysis, Asks, Column, DbError, Diagnostic, Param, RawDescribe, Scope};
-use crate::cardinality::{self, by_relation, Catalog, RelationQuery};
+use crate::cardinality::{self, by_relation, Catalog, Facts, RelationQuery};
 use crate::dialect::Dialect;
 use crate::host::{as_bool, as_str, as_strings, as_u32, Host, Lazy};
 use crate::infer::{self, Coercion, Trust};
@@ -23,9 +23,11 @@ use crate::returning::{self, Rows};
 use crate::types::{Cardinality, CheckFacts, DescribedColumn, DescribedStatement, Kind as TyKind, NonFinite, StatementKind, Type};
 use reylo_engine_core::literal::{Held, Literal};
 use syntax::postgres::protobuf::node::Node as NodeEnum;
+use reylo_engine_core::kept::kept;
 use serde_json::{json, Value};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 /// Each SELECT or RETURNING target's span in the described result, where known.
 type TargetPlaces = Vec<Option<std::ops::Range<usize>>>;
@@ -472,11 +474,11 @@ pub const TRUST_QUERY: &str = "WITH RECURSIVE \
     SELECT g.u, s.s FROM targets g JOIN sources s ON s.b OPERATOR(pg_catalog.=) g.b \
     UNION SELECT g.u, s.s FROM targets g JOIN pg_catalog.pg_cast c ON c.casttarget OPERATOR(pg_catalog.=) g.b AND c.castcontext OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\" \
     JOIN sources s ON s.b OPERATOR(pg_catalog.=) c.castsource \
-    UNION SELECT g.u, s.s FROM targets g JOIN arrays ga ON ga.t OPERATOR(pg_catalog.=) g.b \
-    JOIN arrays sa ON (sa.e OPERATOR(pg_catalog.=) ga.e) OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast c \
-    WHERE c.castsource OPERATOR(pg_catalog.=) sa.e AND c.casttarget OPERATOR(pg_catalog.=) ga.e AND c.castcontext OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\") \
-    JOIN sources s ON s.b OPERATOR(pg_catalog.=) sa.t \
-    WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_cast c WHERE c.castsource OPERATOR(pg_catalog.=) s.b AND c.casttarget OPERATOR(pg_catalog.=) g.b) \
+    UNION SELECT i.u, s.s FROM (SELECT g.u, g.b, ga.e FROM targets g JOIN arrays ga ON ga.t OPERATOR(pg_catalog.=) g.b \
+      UNION ALL SELECT g.u, g.b, c.castsource FROM targets g JOIN arrays ga ON ga.t OPERATOR(pg_catalog.=) g.b \
+      JOIN pg_catalog.pg_cast c ON c.casttarget OPERATOR(pg_catalog.=) ga.e AND c.castcontext OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\") i \
+    JOIN arrays sa ON sa.e OPERATOR(pg_catalog.=) i.e JOIN sources s ON s.b OPERATOR(pg_catalog.=) sa.t \
+    WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_cast c WHERE c.castsource OPERATOR(pg_catalog.=) s.b AND c.casttarget OPERATOR(pg_catalog.=) i.b) \
     UNION SELECT g.u, s.s FROM targets g JOIN sources s ON true JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) s.b \
     WHERE CASE WHEN g.u OPERATOR(pg_catalog.=) ANY ('{2277,5078}'::pg_catalog.oid[]) THEN s.b OPERATOR(pg_catalog.=) ANY (SELECT a.t FROM arrays a) \
     WHEN g.u OPERATOR(pg_catalog.=) ANY ('{2776,5079}'::pg_catalog.oid[]) THEN NOT (s.b OPERATOR(pg_catalog.=) ANY (SELECT a.t FROM arrays a)) \
@@ -653,6 +655,27 @@ fn analyze_here(sql: &str, host: &Host) -> Lazy<Analysis> {
     })
 }
 
+/// One engine's whole run of a statement ([`Engine::run`]), and what it found beside the analysis.
+struct Ran {
+    analysis: Analysis,
+    /// [`Engine::column_oids`].
+    column_oids: Vec<u32>,
+    /// [`Engine::belied`].
+    belied: Vec<String>,
+}
+
+impl Ran {
+    /// The run of `sql`, made again in a later round only until it is settled: a statement whose
+    /// functions' bodies are read in place takes more rounds after its own.
+    fn of(sql: &str, lexed: &Lexed, marked: &[String], host: &Host, session: &Session) -> Lazy<Arc<Ran>> {
+        host.settled("postgres::run", sql, &marked.to_vec(), || {
+            let engine = Engine::new(host, session);
+            let analysis = engine.run(sql, lexed, marked)?;
+            Some(Ran { analysis, column_oids: engine.column_oids.take(), belied: engine.belied.take() })
+        })
+    }
+}
+
 /// The analysis of a statement without structured parameters; `marked` names the parameters cast
 /// to `nullable(…)`.
 fn analyze_plain(sql: &str, host: &Host, marked: &[String], session: &Session) -> Lazy<Analysis> {
@@ -667,28 +690,27 @@ fn analyze_plain(sql: &str, host: &Host, marked: &[String], session: &Session) -
     if is_select {
         crate::bodies::ask(parsed.as_ref().map_or(&[], |p| p.functions.as_slice()), host);
     }
-    let engine = Engine::new(host, session);
-    let analysis = engine.run(sql, &lexed, marked)?;
+    let ran = Ran::of(sql, &lexed, marked, host, session)?;
+    let analysis = ran.analysis.clone();
     if !is_select {
         return Some(analysis);
     }
     // The statement with each call replaced by the body it runs, analyzed as a statement of its own:
     // what that says narrows what the statement as written says, column for column.
     let nullable: HashSet<String> = analysis.rewritten.order.iter().enumerate().filter(|(_, n)| marked.contains(n)).map(|(k, _)| (k + 1).to_string()).collect();
-    let Some(expanded) = crate::bodies::expand(&analysis.rewritten.sql, &nullable, host, session)? else { return Some(analysis) };
+    let expanded = host.settled("bodies::expand", &analysis.rewritten.sql, &nullable, || crate::bodies::expand(&analysis.rewritten.sql, &nullable, host, session))?;
+    let Some(expanded) = expanded.as_ref() else { return Some(analysis) };
     let Some((text, order)) = crate::bodies::renumbered(&expanded.sql) else { return Some(analysis) };
     // An argument the body reads as a parameter of its own may be null.
     let inner_marked: Vec<String> = order.iter().enumerate().filter(|(_, old)| nullable.contains(*old) || expanded.fresh.contains(*old)).map(|(i, _)| (i + 1).to_string()).collect();
     // An argument a body reads twice is one value, written twice here.
     let Ok(inner_lexed) = lex::lex(&text, Dialect::Postgres) else { return Some(analysis) };
-    let inner = Engine::new(host, session);
-    let read = inner.run(&text, &inner_lexed, &inner_marked)?;
-    let (declared, found) = (engine.column_oids.borrow(), inner.column_oids.borrow());
+    let read = Ran::of(&text, &inner_lexed, &inner_marked, host, session)?;
     // A function whose body belies its label runs again for each call, where its body in place is a
     // subquery the server may run once: what that says of the rows holds of the expansion alone.
-    let rows = engine.belied.borrow().is_empty();
-    let (mut analysis, narrowed) = narrowed(analysis, &declared, read, &found, rows);
-    analysis.notes = expanded.notes;
+    let rows = ran.belied.is_empty();
+    let (mut analysis, narrowed) = narrowed(analysis, &ran.column_oids, read.analysis.clone(), &read.column_oids, rows);
+    analysis.notes = expanded.notes.clone();
     // The tables the body reads and the functions read through, which no parse of the statement
     // as written gives.
     if narrowed {
@@ -697,7 +719,7 @@ fn analyze_plain(sql: &str, host: &Host, marked: &[String], session: &Session) -
         let mut tables: Vec<String> = own.iter().cloned().filter(|t| first.iter().any(|p| p.read_set.contains(t))).chain(through.iter().flat_map(|p| p.read_set.iter().cloned())).collect();
         tables.sort_unstable();
         tables.dedup();
-        analysis.tables = Some(reylo_engine_core::fresh::Tables { read: tables, write: through.map(|p| p.write_set).unwrap_or_default(), functions: expanded.functions, expanded: Some(text) });
+        analysis.tables = Some(reylo_engine_core::fresh::Tables { read: tables, write: through.map(|p| p.write_set).unwrap_or_default(), functions: expanded.functions.clone(), expanded: Some(text) });
     }
     Some(analysis)
 }
@@ -839,7 +861,7 @@ pub fn trust(host: &Host) -> Lazy<Trust> {
 
 /// [`trust`], read once from the session's answer for every round and statement that shares it
 /// ([`Host::read`]).
-fn shared_trust(host: &Host) -> Lazy<std::sync::Arc<Trust>> {
+fn shared_trust(host: &Host) -> Lazy<Arc<Trust>> {
     let operators = infer::postgres_operator_names();
     let functions = infer::postgres_function_names();
     host.read(TRUST_QUERY, vec![json!(operators), json!(functions)], Scope::Session)
@@ -855,7 +877,7 @@ impl reylo_engine_core::api::Reading for Trust {
 fn trust_of(rows: Result<&[Vec<Value>], &DbError>) -> Trust {
     let (operators, functions) = (infer::postgres_operator_names(), infer::postgres_function_names());
     let asked: HashSet<String> = operators.iter().chain(functions).map(|n| n.to_string()).collect();
-    let mut trust = Trust { shadowed: HashSet::new(), asked: Some(std::sync::Arc::new(asked)), cast_targets: Some(HashSet::new()), ..Default::default() };
+    let mut trust = Trust { shadowed: HashSet::new(), asked: Some(Arc::new(asked)), cast_targets: Some(Default::default()), ..Default::default() };
     match rows {
         Ok(rows) => {
             // A domain's row names by oid the type its cast converts to, and the array type where
@@ -866,7 +888,7 @@ fn trust_of(rows: Result<&[Vec<Value>], &DbError>) -> Trust {
                     Some("cast") => {
                         if let Some(name) = row.get(1).and_then(as_str) {
                             if let Some(oid) = row.get(3).and_then(as_u32) {
-                                trust.cast_oids.insert(name.to_string(), oid);
+                                Arc::make_mut(&mut trust.cast_oids).insert(name.to_string(), oid);
                             }
                             match row.get(4).and_then(as_u32) {
                                 Some(oid) => {
@@ -875,7 +897,7 @@ fn trust_of(rows: Result<&[Vec<Value>], &DbError>) -> Trust {
                                         // An array type names itself: a cast to it may target it,
                                         // and converts each element to its element type.
                                         if array.is_some() && array == row.get(3).and_then(as_u32) {
-                                            trust.cast_targets.get_or_insert_with(HashSet::new).insert(name.to_string());
+                                            Arc::make_mut(trust.cast_targets.get_or_insert_default()).insert(name.to_string());
                                         }
                                         let coercion = match array {
                                             Some(array) => cast_names.get(&array).map(|array| Coercion::Elements { to: to.to_string(), array: array.to_string() }),
@@ -883,12 +905,12 @@ fn trust_of(rows: Result<&[Vec<Value>], &DbError>) -> Trust {
                                             None => None,
                                         };
                                         if let Some(coercion) = coercion {
-                                            trust.coercions.insert(name.to_string(), coercion);
+                                            Arc::make_mut(&mut trust.coercions).insert(name.to_string(), coercion);
                                         }
                                     }
                                 }
                                 None => {
-                                    trust.cast_targets.get_or_insert_with(HashSet::new).insert(name.to_string());
+                                    Arc::make_mut(trust.cast_targets.get_or_insert_default()).insert(name.to_string());
                                 }
                             }
                         }
@@ -900,7 +922,7 @@ fn trust_of(rows: Result<&[Vec<Value>], &DbError>) -> Trust {
             }
             let catalog = crate::resolution::Overloads::read(rows, &mut trust.shadowed);
             trust.jsonb_casts_raise = catalog.server_version.is_some_and(|v| v < 180000);
-            trust.overloads = Some(crate::resolution::Shared(std::sync::Arc::new(catalog)));
+            trust.overloads = Some(crate::resolution::Shared(Arc::new(catalog)));
         }
         Err(_) => trust.shadowed.extend(operators.iter().chain(functions).map(|n| n.to_string())),
     }
@@ -917,6 +939,10 @@ pub fn catalog(host: &Host, functions: &[String], relations: &[String]) -> Lazy<
 
 /// [`catalog`], in an analysis that reads the session once ([`Session`]).
 pub(crate) fn catalog_in(host: &Host, functions: &[String], relations: &[String], session: &Session) -> Lazy<Catalog> {
+    host.settled("postgres::catalog", "", &(functions.to_vec(), relations.to_vec()), || catalog_here(host, functions, relations, session)).map(|catalog| Catalog::clone(&catalog))
+}
+
+fn catalog_here(host: &Host, functions: &[String], relations: &[String], session: &Session) -> Lazy<Catalog> {
     let relations = sorted(relations.to_vec());
     let engine = Engine::new(host, session);
     let prefetched = engine.prefetch(&relations);
@@ -930,6 +956,7 @@ pub(crate) fn catalog_in(host: &Host, functions: &[String], relations: &[String]
     if let Some(rows) = view_rows {
         merge_keys(&mut catalog, build_catalog(operators, rows));
     }
+    let mut catalog = Catalog::of(catalog);
     crate::bodies::belied_labels(&mut catalog, host)?;
     catalog.views = views;
     trusted(&mut catalog, trust);
@@ -976,7 +1003,7 @@ fn columns_where(needed: bool, sql: &str, host: &Host) -> Lazy<Columns> {
 fn trusted(catalog: &mut Catalog, trust: &Trust) {
     catalog.null_equals = trust.null_equals;
     catalog.equality_shadowed = !trust.builtin("=");
-    catalog.user_operators = trust.shadowed.clone();
+    catalog.user_operators = Arc::new(trust.shadowed.clone());
     catalog.cast_targets = trust.cast_targets.clone();
     catalog.overloads = trust.overloads.clone();
     catalog.deterministic_only = trust.deterministic_only;
@@ -989,7 +1016,7 @@ fn trusted(catalog: &mut Catalog, trust: &Trust) {
 /// this one.
 #[derive(Default)]
 pub(crate) struct Session {
-    trust: OnceCell<Lazy<std::sync::Arc<Trust>>>,
+    trust: OnceCell<Lazy<Arc<Trust>>>,
     operators: OnceCell<Lazy<Operators>>,
 }
 
@@ -1003,7 +1030,7 @@ impl Session {
     /// the host only asks for the described columns or their shapes.
     fn statement_trust(&self, host: &Host, sql: &str, parsed: Option<&Parsed>) -> Lazy<Trust> {
         let (trust, immutable) = (self.trust(host), immutable(host, parsed, self));
-        Some(Trust { null_equals: infer::compares_with_null(sql), immutable: Some(std::sync::Arc::new(immutable?)), ..trust?.clone() })
+        Some(Trust { null_equals: infer::compares_with_null(sql), immutable: Some(Arc::new(immutable?)), ..trust?.clone() })
     }
 
     /// The session's [`set_returning_operators`].
@@ -1014,11 +1041,11 @@ impl Session {
 
 /// The operators and field selections that might return a set or vary between calls.
 struct Operators {
-    set_returning: HashSet<String>,
-    attributes: Option<std::sync::Arc<HashSet<String>>>,
-    acting_attributes: Option<std::sync::Arc<HashSet<String>>>,
+    set_returning: Arc<HashSet<String>>,
+    attributes: Option<Arc<HashSet<String>>>,
+    acting_attributes: Option<Arc<HashSet<String>>>,
     aggregate_attributes: Option<HashSet<String>>,
-    mutable: HashSet<String>,
+    mutable: Arc<HashSet<String>>,
 }
 
 /// The session's [`Operators`].
@@ -1032,11 +1059,11 @@ fn set_returning_operators(host: &Host) -> Lazy<Operators> {
     });
     let attributes = attributes?.ok();
     Some(Operators {
-        set_returning: operators?.unwrap_or_default().iter().filter_map(|r| r.first().and_then(as_str).map(String::from)).collect(),
-        attributes: attributes.as_deref().map(|rows| rows.iter().filter(|r| r.get(1).and_then(as_bool) == Some(true)).filter_map(|r| r.first().and_then(as_str).map(String::from)).collect()).map(std::sync::Arc::new),
-        acting_attributes: attributes.as_deref().map(crate::errors::acting_attributes).map(std::sync::Arc::new),
+        set_returning: Arc::new(operators?.unwrap_or_default().iter().filter_map(|r| r.first().and_then(as_str).map(String::from)).collect()),
+        attributes: attributes.as_deref().map(|rows| rows.iter().filter(|r| r.get(1).and_then(as_bool) == Some(true)).filter_map(|r| r.first().and_then(as_str).map(String::from)).collect()).map(Arc::new),
+        acting_attributes: attributes.as_deref().map(crate::errors::acting_attributes).map(Arc::new),
         aggregate_attributes: attributes.as_deref().map(|rows| rows.iter().filter(|r| r.get(3).and_then(as_bool) != Some(false)).filter_map(|r| r.first().and_then(as_str).map(String::from)).collect()),
-        mutable: mutable?,
+        mutable: Arc::new(mutable?),
     })
 }
 
@@ -1162,6 +1189,10 @@ fn catalog_rows(host: &Host, functions: &[String], relations: &[String], reads: 
 /// Whether an index's expression part, as the server prints it, holds a SQL/JSON output clause
 /// (`RETURNING`), or does not parse.
 fn returns_sql_json(part: &str) -> bool {
+    *kept("postgres::returns_sql_json", part, || returns_sql_json_here(part))
+}
+
+fn returns_sql_json_here(part: &str) -> bool {
     fn walk(v: &Value) -> bool {
         match v {
             Value::Object(map) => map.get("output").is_some_and(|o| o.get("type_name").is_some_and(|t| !t.is_null())) || map.values().any(walk),
@@ -1434,6 +1465,7 @@ impl<'a> Engine<'a> {
         if let Some(rows) = view_rows {
             merge_keys(&mut catalog, build_catalog(operators, rows));
         }
+        let mut catalog = Catalog::of(catalog);
         *self.belied.borrow_mut() = crate::bodies::belied_labels(&mut catalog, self.host)?;
         self.definitions.borrow_mut().clone_from(&view_definitions);
         catalog.views = view_definitions;
@@ -4125,7 +4157,7 @@ impl<'a> Engine<'a> {
 }
 
 /// An `ON CONFLICT (a, b)` that names its arbiter index by plain columns alone.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct ConflictTarget {
     /// The INSERT's target, as the statement writes it.
     relation: String,
@@ -4140,6 +4172,10 @@ struct ConflictTarget {
 /// CONSTRAINT name` names its index, and a target with an expression (`(lower(email))`) is matched
 /// against index expressions the build does not compare: neither is one.
 fn conflict_targets(sql: &str) -> Vec<ConflictTarget> {
+    kept("postgres::conflict_targets", sql, || conflict_targets_here(sql)).as_ref().clone()
+}
+
+fn conflict_targets_here(sql: &str) -> Vec<ConflictTarget> {
     let Ok(parsed) = crate::stack::view(sql) else { return Vec::new() };
     let Ok(tree) = parsed.json() else { return Vec::new() };
     fn walk(v: &Value, out: &mut Vec<ConflictTarget>) {
@@ -4190,6 +4226,10 @@ fn conflict_targets(sql: &str) -> Vec<ConflictTarget> {
 /// other key. A key that only holds a parameter (`case :sort when 'name' then name end`) is none,
 /// and neither is a grouping set's.
 fn constant_keys(sql: &str) -> Vec<(usize, KeyClause, bool)> {
+    kept("postgres::constant_keys", sql, || constant_keys_here(sql)).as_ref().clone()
+}
+
+fn constant_keys_here(sql: &str) -> Vec<(usize, KeyClause, bool)> {
     let Ok(parsed) = crate::stack::view(sql) else { return Vec::new() };
     let Ok(tree) = parsed.json() else { return Vec::new() };
     fn param(wrapper: &Value) -> Option<usize> {
@@ -5660,7 +5700,7 @@ fn sorted(mut names: Vec<String>) -> Vec<String> {
 /// The keys, column types, domains and collations of another catalog's relations, and what it
 /// knows of functions, added to `into`: those of the tables a view reads and the functions it
 /// calls.
-fn merge_keys(into: &mut Catalog, from: Catalog) {
+fn merge_keys(into: &mut Facts, from: Facts) {
     into.columns.merge(from.columns);
     for (rel, keys) in from.unique_keys {
         into.unique_keys.entry(rel).or_insert(keys);
@@ -5696,8 +5736,8 @@ fn merge_keys(into: &mut Catalog, from: Catalog) {
     into.labelled.extend(from.labelled);
 }
 
-fn build_catalog(operators: &Operators, rows: CatalogRows) -> Catalog {
-    let mut catalog = Catalog { set_returning_operators: operators.set_returning.clone(), set_returning_attributes: operators.attributes.as_deref().cloned().unwrap_or_default(), acting_attributes: operators.acting_attributes.clone(), mutable_operators: operators.mutable.clone(), columns: Columns::from_rows(&rows.columns), ..Catalog::default() };
+fn build_catalog(operators: &Operators, rows: CatalogRows) -> Facts {
+    let mut catalog = Facts { set_returning_operators: operators.set_returning.clone(), set_returning_attributes: operators.attributes.clone().unwrap_or_default(), acting_attributes: operators.acting_attributes.clone(), mutable_operators: operators.mutable.clone(), columns: Columns::from_rows(&rows.columns), ..Facts::default() };
     for row in rows.columns {
         if let (Some(rel), Some(cols)) = (row.first().and_then(as_str), row.get(1).and_then(as_strings)) {
             let types: Vec<Option<u32>> = row.get(2).and_then(Value::as_array).map(|a| a.iter().map(as_u32).collect()).unwrap_or_default();
@@ -6779,7 +6819,7 @@ mod tests {
         // pgvector's `=`, which no built-in type converts to.
         let rows = vec![vec![json!("opaque b"), json!("="), Value::Null, json!(2), json!(0)], vec![json!("builtin b"), json!("="), json!([oid::TEXT, oid::TEXT]), json!(oid::BOOL), Value::Null]];
         let mut trust = Trust::default();
-        trust.overloads = Some(Shared(std::sync::Arc::new(Overloads::read(&rows, &mut trust.shadowed))));
+        trust.overloads = Some(Shared(Arc::new(Overloads::read(&rows, &mut trust.shadowed))));
         let held = |sql: &str| users_reduced(sql, &trust);
         assert!(held("SELECT p.id FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE u.email = 'x'"));
         assert!(!held("SELECT p.id FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE u.code = 'x'"), "a domain's column");
@@ -6829,7 +6869,7 @@ mod tests {
             vec![json!("builtin b"), json!("="), json!([oid::TEXT, oid::TEXT]), json!(oid::BOOL), Value::Null],
         ];
         let mut trust = Trust::default();
-        trust.overloads = Some(Shared(std::sync::Arc::new(Overloads::read(&rows, &mut trust.shadowed))));
+        trust.overloads = Some(Shared(Arc::new(Overloads::read(&rows, &mut trust.shadowed))));
         let text = (Some(oid::TEXT), Some(oid::TEXT));
         assert_eq!(check_values("status = ANY (ARRAY['a'::text, 'b'::text])", "status", text, &trust), list(&["a", "b"]));
         assert_eq!(check_values("status = 'a'::text", "status", text, &trust), list(&["a"]));
