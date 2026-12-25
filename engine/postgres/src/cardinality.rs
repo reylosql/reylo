@@ -1359,13 +1359,15 @@ enum Source<'a> {
 }
 
 /// A column a USING or a NATURAL join merges. A bare name for it reads the left side's column (the
-/// right side's under a RIGHT JOIN), converted to a type common to both sides where theirs differ.
+/// right side's under a RIGHT JOIN), converted to a type common to both sides where theirs differ. An
+/// inner join reads the other side's instead where that one alone needs no conversion, not even to
+/// another length, which is the same value but under a collation that takes two for one.
 struct Merged {
     column: String,
     /// The items the join joins.
     items: std::ops::Range<usize>,
-    /// The item whose column a bare name reads as it is: none where the two sides' types differ, or
-    /// are not known.
+    /// The item whose column a bare name reads as it is, or one of the same value: none where the two
+    /// sides' types differ or a collation may tell them apart, or either is not known.
     of: Option<usize>,
 }
 
@@ -1478,7 +1480,8 @@ impl<'a> From<'a> {
             let sides = self.holder(&column, &join.left, catalog).zip(self.holder(&column, &join.right, catalog));
             let of = sides.filter(|(l, r)| {
                 let ty = self.item_type(*l, &column, catalog);
-                ty.is_some() && ty == self.item_type(*r, &column, catalog)
+                let deterministic = |i: usize| catalog.deterministic_only || self.item_column_is_deterministic(i, &column, catalog);
+                ty.is_some() && ty == self.item_type(*r, &column, catalog) && deterministic(*l) && deterministic(*r)
             });
             if let Some((l, r)) = sides {
                 let node = Cow::Owned(equal_columns([&self.items[l].alias, &self.items[r].alias], &column));
