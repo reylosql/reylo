@@ -54,9 +54,10 @@ test("libsql", async () => {
   await signUps(onLibsql(client), (sql) => client.executeMultiple(sql));
 });
 
-test("the section is written again in place", () => {
-  const first = section("create table a (id int);\n", "one;");
-  expect(first).toContain("create table a (id int);\n\n-- better-auth:");
-  expect(section(`${first}\ncreate table b (id int);\n`, "two;")).toBe(`${first.replace("one;", "two;")}\ncreate table b (id int);\n`);
+test("the section goes first, and is written again in place", () => {
+  const app = "create table a (id text references \"user\");\n";
+  const first = section(app, "one;");
+  expect(first).toMatch(/^-- better-auth: .*\none;\n-- better-auth: end\n\ncreate table a/);
+  expect(section(`create extension citext;\n\n${first}`, "two;")).toBe(`create extension citext;\n\n${first.replace("one;", "two;")}`);
   expect(section(first, "one;")).toBe(first);
 });

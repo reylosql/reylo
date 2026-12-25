@@ -29,10 +29,10 @@ function lines(statement: string): string {
   return `${head}\n${parts.map((p) => `  ${p.trim()}`).join(",\n")}\n${tail};`;
 }
 
-/** `file` with its section holding `sql`, added at the end where it has none. */
+/** `file` with its section holding `sql`. A new one goes first: it needs none of the app's tables, and they refer to its users. */
 export function section(file: string, sql: string): string {
   const own = `${START}\n${sql}\n${END}`;
   const from = file.indexOf(START), to = file.indexOf(END, from);
-  if (from < 0 || to < 0) return `${file.trimEnd()}${file.trim() ? "\n\n" : ""}${own}\n`;
+  if (from < 0 || to < 0) return `${own}\n${file.trim() && `\n${file.trimStart()}`}`;
   return file.slice(0, from) + own + file.slice(to + END.length);
 }

@@ -1,0 +1,7 @@
+{
+  "extends": "../../../tsconfig.json",
+  "compilerOptions": { "noEmit": true },
+  "contentMappers": [{ "package": "reylo" }],
+  "include": ["*.ts"],
+  "exclude": []
+}
