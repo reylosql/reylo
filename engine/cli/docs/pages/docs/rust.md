@@ -69,10 +69,10 @@ features = [
 
 A statement that reads a type whose feature is off fails to compile, and says which feature to turn on. A Postgres multirange column or parameter fails to compile: cast it with `::text`, or read it as `array(select unnest(col))`. Reylo's crates need Rust 1.94 or later, the oldest sqlx 0.9 builds on.
 
-When multiple date features are on, macros and codegen prefer `jiff` over `chrono`, then `time`. To name types like `jiff::Timestamp` directly, add the dependency:
+When multiple date features are on, macros and codegen prefer `jiff` over `chrono`, then `time`. To name types like `jiff::Timestamp` or `uuid::Uuid` directly, add the dependency:
 
 ```sh
-cargo add jiff@1
+cargo add jiff@1 uuid@1
 ```
 
 On sqlx 0.8, turn off Reylo's default features and turn on `sqlx_0_8`:
@@ -312,7 +312,7 @@ pub mod get_session {
 
 A value that isn't a UUID is an error that names the column and the query. An `i32` field for a `bigint` column still doesn't compile.
 
-In `Params`, a `Uuid` for a text column is sent in lowercase with hyphens. Store the column that way too, or the query finds no rows.
+In `Params`, a `Uuid` for a text column is sent in lowercase with hyphens. Store the column that way too, or the query can miss the row.
 
 To add a method to the row, implement it inside the module, which sees the items of the one around it:
 

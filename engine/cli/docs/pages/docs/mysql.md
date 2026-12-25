@@ -214,7 +214,9 @@ A value has as many fraction digits as its type. A `DATETIME(3)` always has thre
 
 ### UUIDs
 
-MySQL has no UUID type. Store one as text, or as bytes in a `BINARY(16)` column. Look bytes up with `uuid_to_bin(:id)`, and read them with `bin_to_uuid(id)`:
+MySQL has no UUID type.
+
+Store a UUID as text, or as bytes in a `BINARY(16)` column. Look bytes up with `uuid_to_bin(:id)`, and read them with `bin_to_uuid(id)`:
 
 ```sql
 -- Schema

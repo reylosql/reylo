@@ -1409,11 +1409,13 @@ mod tests {
             super::module(dialect, super::Options { uuid, ..Default::default() }, &analysis, Span::call_site(), &overrides, false).unwrap().tokens.to_string().replace(' ', "")
         };
         let (bytes, text) = (serde_json::json!({ "kind": "bytes", "label": "binary(16)" }), serde_json::json!({ "kind": "string", "label": "char(36)" }));
+        // `select '019a…' as id`: one text the statement writes, whose Rust type is a text's.
+        let literal = serde_json::json!({ "kind": "literal", "type": { "kind": "string" }, "value": "019a6b2c-3d4e-7f80-9a1b-2c3d4e5f6071" });
         let one = "::reylo::__private::Uuid";
         let read_as = format!("<Selfas__ReyloColumn0<{one}>>::__reylo_read(row)");
         // SQLite stores bytes or text in a column of either, so its value is read as it is stored.
         let stored = "::reylo::sqlx::Row::try_get::<::reylo::__private::StoredUuid,_>(row,0)";
-        for (dialect, ty, held) in [(super::Dialect::Mysql, &bytes, &*read_as), (super::Dialect::Postgres, &text, &read_as), (super::Dialect::Sqlite, &bytes, stored), (super::Dialect::Sqlite, &text, stored)] {
+        for (dialect, ty, held) in [(super::Dialect::Mysql, &bytes, &*read_as), (super::Dialect::Postgres, &text, &read_as), (super::Dialect::Sqlite, &bytes, stored), (super::Dialect::Sqlite, &text, stored), (super::Dialect::Sqlite, &literal, stored)] {
             let module = read(dialect, true, ty.clone(), false);
             assert!(module.contains(&format!("impl__ReyloColumn0<{one}>for{one}{{")) && module.contains(&format!("impl__ReyloColumn0<{one}>for::core::option::Option<{one}>{{")), "{module}");
             assert!(module.contains(&format!("::reylo::__private::uuid({held},\"id\",SQL)")) && module.contains("Row{id:__ReyloColumn0::__reylo_from(row)?,}"), "{module}");

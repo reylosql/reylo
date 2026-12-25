@@ -107,7 +107,7 @@ impl Shape {
             one => one,
         };
         let Shape::Leaf { ty, enumeration: None, .. } = one else { return false };
-        matches!(t.kind, Kind::Bytes(_) | Kind::String(_) | Kind::Union(_)) && matches!(ty.to_string().replace(' ', "").as_str(), "::std::vec::Vec<u8>" | "::std::string::String")
+        matches!(t.base().kind, Kind::Bytes(_) | Kind::String(_) | Kind::Union(_)) && matches!(ty.to_string().replace(' ', "").as_str(), "::std::vec::Vec<u8>" | "::std::string::String")
     }
 
     /// The field's type.
