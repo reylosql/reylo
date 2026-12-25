@@ -8,6 +8,7 @@ derived.sql: many () -> { doc: json? }
 expression.sql: at_most_one () -> { n: json string, doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any } }
 grouped.sql: many () -> { payload: json?, n: bigint, latest: int | bigint? }
 join.sql: many () -> { doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, plain: json? }
+merged_accented.sql: many () -> { s: enum('on' | 'off' | 'auto' | 'manual'), État: enum('on' | 'off')? }
 merged_column.sql: many () -> { tag: json integer?, l: json string?, r: json integer?, one: bigint | int }
 merged_left.sql: many () -> { tag: json string?, one: bigint | int }
 nested_join.sql: many () -> { doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, payload: json { type: 'click', x: number } | { type: 'key', key: string }?, kind: text? }
