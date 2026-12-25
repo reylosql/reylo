@@ -959,6 +959,7 @@ Reylo infers [how many rows](/docs?example=unique-keys#inference) a query return
 
 - **Unique indexes on an expression** count when the query compares the same expression, cast included.
 - **Partial unique indexes** count only when the `where` includes the index's condition.
+- **A key compared with a converted value** finds one row, as in `where hash = decode(:hash, 'hex')` or `where ip = :ip::inet`.
 - **A fallback for a missing row** can match a second key. After `left join members m on m.team = t.id and m.id = 10`, the condition `t.id = coalesce(m.team, 1)` can find two teams, so the query returns an array. With a plain `t.id = m.team` it returns a row or `null`.
 - **A single group** returns one row even on empty input with `group by ()`. With no `group by` or with `group by ()`, `having` filters that group. For example, `select count(*) as n from orders having count(*) > 1` returns a row or `null`. A set-returning expression can still produce several rows.
 - **SQL/JSON constructors.** Ungrouped aggregates inside `json_object` or value-list `json_array` group rows, while window calls do not. Inner set calls in `json_array(select …)` don't multiply outer rows, unlike direct outer calls. Unequal sets across that inner `select` list and `order by` can make nested fields nullable.

@@ -4190,6 +4190,9 @@ pub(crate) fn compares_as_is(key: Option<Class>, value: Option<Class>) -> bool {
 const NUMBER: &[&str] = &["abs", "round", "ceiling", "length", "char_length", "character_length"];
 const FOLLOWS: &[&str] = &["abs", "round", "ceiling"];
 
+/// The built-ins that return a binary string whatever their arguments are.
+const BYTES: &[&str] = &["unhex", "uuid_to_bin", "inet6_aton", "from_base64", "aes_encrypt", "aes_decrypt", "compress", "uncompress"];
+
 /// The casts to an exact number, which make any value one.
 const EXACT_CASTS: &[&str] = &["signed", "unsigned", "decimal"];
 
@@ -4207,6 +4210,11 @@ pub(crate) fn value_class(e: &Expr) -> Option<Class> {
     if approximate(e) && has_placeholder(e) {
         return Some(Class::Real);
     }
+    // A binary string over fixed values yields to a string key's own collation, which the key's index
+    // tells its values apart by. It never brings the connection's, whatever its arguments are cast to.
+    if matches!(as_parsed(e), Expr::Function(f) if BYTES.contains(&builtin(f).as_str())) {
+        return Some(Class::Text);
+    }
     // A cast to a character type takes the connection's collation, as IMPLICIT as a column's, and
     // between the two the server compares under the wider character set's: a utf8mb3 or latin1 key
     // beside one compares under the connection's collation, not its own.
@@ -4215,7 +4223,7 @@ pub(crate) fn value_class(e: &Expr) -> Option<Class> {
     }
     const TEXT: &[&str] = &[
         "lower", "upper", "lcase", "ucase", "trim", "ltrim", "rtrim", "concat", "concat_ws", "substring", "substr", "replace", "left", "right", "lpad", "rpad",
-        "md5", "sha", "sha1", "sha2", "hex", "to_base64", "from_base64", "date_format", "bin_to_uuid",
+        "md5", "sha", "sha1", "sha2", "hex", "to_base64", "date_format", "bin_to_uuid",
     ];
     use ast::BinaryOperator::{Divide, Minus, Modulo, Multiply, MyIntegerDivide, Plus, StringConcat};
     let number = || if exact(e) { Class::Number } else { Class::Computed };
@@ -4342,7 +4350,7 @@ pub(crate) fn deterministic(e: &Expr) -> bool {
     const KNOWN: &[&str] = &[
         "lower", "upper", "lcase", "ucase", "trim", "ltrim", "rtrim", "concat", "concat_ws", "abs", "round", "floor", "ceil", "ceiling", "length",
         "char_length", "character_length", "substring", "substr", "replace", "left", "right", "lpad", "rpad", "coalesce", "ifnull", "nullif", "if",
-        "md5", "sha", "sha1", "sha2", "hex", "unhex", "to_base64", "from_base64", "date_format", "str_to_date", "from_unixtime", "uuid_to_bin", "bin_to_uuid",
+        "md5", "sha", "sha1", "sha2", "hex", "to_base64", "date_format", "str_to_date", "from_unixtime", "bin_to_uuid",
     ];
     match e {
         Expr::Value(_) | Expr::TypedString { .. } => true,
@@ -4350,7 +4358,7 @@ pub(crate) fn deterministic(e: &Expr) -> bool {
         Expr::BinaryOp { left, right, .. } => deterministic(left) && deterministic(right),
         Expr::Function(f) => {
             let name = builtin(f);
-            KNOWN.contains(&name.as_str())
+            (KNOWN.contains(&name.as_str()) || BYTES.contains(&name.as_str()))
                 && match &f.args {
                     ast::FunctionArguments::None => true,
                     ast::FunctionArguments::List(list) => list.args.iter().all(|a| match a {
@@ -4828,6 +4836,14 @@ mod tests {
         assert_eq!(card("select id from users where email = lower(cast(? as char(10)))"), "many");
         assert_eq!(card("select id from users where email = concat(convert(? using utf8mb4), '')"), "many");
         assert_eq!(card("select id from users where email = cast(? as binary)"), "at_most_one");
+        // A binary string has no collation, whatever its argument is cast to, and is no number.
+        for value in ["unhex(?)", "uuid_to_bin(?, 1)", "inet6_aton(cast(? as char))", "(unhex(cast(? as char)))", "from_base64(cast(? as char))", "aes_encrypt(?, 'k')", "unhex(sha2(?, 256))"] {
+            assert_eq!(card(&format!("select id from users where email = {value}")), "at_most_one", "{value}");
+            assert_eq!(card(&format!("select email from users where id = {value}")), "many", "{value}");
+        }
+        assert_eq!(card("select id from users where email = random_bytes(16)"), "many");
+        assert_eq!(card("select id from users where email = aes_encrypt(?, 'k', random_bytes(16))"), "many");
+        assert_eq!(card("select id from users where email = unhex(name)"), "many");
     }
 
     #[test]
