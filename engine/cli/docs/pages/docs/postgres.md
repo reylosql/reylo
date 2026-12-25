@@ -704,7 +704,7 @@ Postgres enforces a `CHECK` constraint on every `UPDATE` to a row, even on unrel
 
 **Values your query writes**
 
-Text, numbers, and booleans you write into JSON are typed as themselves. A `numeric` like `1.50` is still a `string`.
+Text, numbers, booleans, and `null` you write into JSON are typed as themselves. A `numeric` like `1.50` is still a `string`.
 
 ```sql
 select jsonb_build_object(

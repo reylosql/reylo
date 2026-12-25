@@ -14,7 +14,7 @@ cast.sql: many () -> { doc: json [int32, number(decimal)] }
 derived.sql: many () -> { doc: json [int32, number(decimal)] }
 direct.sql: many () -> { doc: json [int32, string, number(decimal)] }
 division.sql: many () -> { doc: json [number(decimal)?, number(decimal)?, int64?] }
-duplicate_key.sql: one () -> { doc: json [{ a: any }] } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
+duplicate_key.sql: one () -> { doc: json [{ a: null }] } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
 empty.sql: many () -> { doc: json never[], again: json never[] }
 fallback.sql: many () -> { doc: json [int32, number(decimal)], other: json [string] }
 guard_column_top.sql: at_most_one () -> { doc: json number(decimal)[], pair: text }
@@ -27,7 +27,7 @@ lone_aggregate.sql: one () -> { doc: json [number(decimal)?, int64, string?] }
 mixed_past_the_limit.sql: many () -> { k: varchar(≤20), t: json ['USD', number(decimal)], s1: json { t: string }?, s2: json { t: string }?, s3: json { t: string }?, s4: json { t: string }?, s5: json { t: string }?, s6: json { t: string }?, s7: json { t: string }? }
 nested.sql: many () -> { doc: json { label: string, pair: [int32, number(decimal)] } }
 nested_tuple.sql: many () -> { doc: json [int32, [string, [number(decimal), int64?]]] }
-nulls.sql: many () -> { doc: json [any, int32?, int32?, number(decimal), any, any] }
+nulls.sql: many () -> { doc: json [null, int32?, int32?, number(decimal), any, any] }
 outer_join.sql: many () -> { doc: json [int32, string?, number(decimal)?, boolean] }
 param_cast.sql: many (amount: decimal, flag: int32) -> { doc: json [number(decimal)?, int64?] }
 params.sql: at_most_one (item: varchar, n: int32) -> { doc: json [string?, (int64 | number(double) | number(decimal))?, number(decimal)] }

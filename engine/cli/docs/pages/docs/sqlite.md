@@ -556,7 +556,7 @@ void
 
 **Values your query writes**
 
-Text, numbers, and booleans you write into JSON are typed as themselves. SQLite writes `true` there as `1`.
+Text, numbers, booleans, and `null` you write into JSON are typed as themselves. SQLite writes `true` there as `1`.
 
 SQLite:
 

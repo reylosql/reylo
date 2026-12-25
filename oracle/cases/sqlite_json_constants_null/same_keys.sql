@@ -1,0 +1,2 @@
+-- The document that may be null there holds all the other does, whichever comes first.
+select case when id = 1 then json_object('id', id, 'last4', last4) else json_object('id', id, 'last4', null) end as doc, case when id = 1 then json_object('n', null) when id = 2 then json_object('n', last4) else json_object('n', null) end as first, case when id = 1 then json_object('kind', 'x', 'of', json_array(null)) else json_object('kind', kind, 'of', json_array(last4)) end as nested from payment

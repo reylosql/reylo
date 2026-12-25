@@ -1,0 +1,1 @@
+select case kind when 'card' then jsonb_strip_nulls(jsonb_build_object('kind', 'card', 'last4', last4)) else jsonb_strip_nulls(jsonb_build_object('kind', 'bank', 'last4', null)) end as method from payment

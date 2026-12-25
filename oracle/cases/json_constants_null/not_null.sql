@@ -1,0 +1,1 @@
+select case kind when 'card' then jsonb_build_object('kind', 'card', 'code', code) else jsonb_build_object('kind', 'bank', 'code', null) end as method, case when id = 1 then jsonb_build_object('id', id, 'code', code) else jsonb_build_object('id', id, 'code', null) end as doc from payment

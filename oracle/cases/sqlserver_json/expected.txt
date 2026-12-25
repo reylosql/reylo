@@ -39,3 +39,5 @@ param.sql: one (min: decimal(38,19)) -> { posts: json ({ id: int32 })[]? }
 root.sql: one () -> { doc: json { users: ({ id: int32 })[]? }? }
 single.sql: many () -> { id: int, first_post: json { title: string }? }
 unwrapped_many.sql: one () -> { doc: nvarchar(UTF-16, ill-formed)? }
+written_nulls.sql: many () -> { kept: json { id: int32, none: null }, left_out: json { id: int32 }, pair: json [int32, null], one: json [int32], empty: json never[] }
+written_nulls_rows.sql: one () -> { left_out: json ({ id: int32, c: { d: string } })[]?, kept: json ({ id: int32, none: null, a: { b: null } })[]? }

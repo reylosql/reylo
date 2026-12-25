@@ -1,0 +1,1 @@
+select jsonb_agg(null::text) as texts, jsonb_object_agg(kind, null::int) as held, json_arrayagg(null::int null on null) as kept, jsonb_agg(jsonb_build_object('id', id, 'none', null)) as docs from payment

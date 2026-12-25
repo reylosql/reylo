@@ -1,2 +1,2 @@
-qualified.sql: many () -> { o: json { bio: string? }, nested: json { k: { bio: string? } }, builtin: json? }
+qualified.sql: many () -> { o: json { bio: null }, nested: json { k: { bio: null } }, builtin: json? }
 users_function.sql: many () -> { o: jsonb?, nested: jsonb { k: any }, builtin: jsonb }

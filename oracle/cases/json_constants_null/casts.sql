@@ -1,0 +1,2 @@
+-- A cast keeps a NULL where it keeps a constant, and any other type is that type.
+select jsonb_build_object('int', null::int, 'text', null::text, 'numeric', null::numeric, 'bool', null::bool, 'varchar', null::varchar, 'collated', null collate "C") as kept, jsonb_build_object('cut', null::varchar(2), 'date', null::date, 'jsonb', null::jsonb, 'null', 'null'::jsonb, 'code', null::code, 'chosen', nullif(1, 1)) as others

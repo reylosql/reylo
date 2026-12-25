@@ -10,7 +10,7 @@ in_aggregate.sql: one () -> { methods: json ({ kind: 'card', last4: string } | {
 keyed.sql: many () -> { doc: json?, held: json { *: 'z' } }
 materialized.sql: one () -> { docs: json ({ kind: string, ok: int32, as: 'copy' })[]? }
 numbers.sql: one () -> { doc: json { double: 1, half: -2.5, long: number(double), decimal: number(decimal), negative: -5, false: false, compared: boolean } }
-object.sql: many () -> { doc: json { kind: 'card', n: 1, price: number(decimal), ok: true, none: any, id: int32 } }
+object.sql: many () -> { doc: json { kind: 'card', n: 1, price: number(decimal), ok: true, none: null, id: int32 } }
 of_union.sql: many () -> { doc: json { kind: string }, kind: varchar }
 rollup.sql: many () -> { doc: json { kind: string?, row: 'total'?, n: int64? } }
 same_keys.sql: many () -> { doc: json { state: 'on' | 'off', id: int32 } }
