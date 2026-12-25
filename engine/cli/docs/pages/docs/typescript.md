@@ -2,7 +2,7 @@
 
 > Import .sql files into TypeScript with full type inference. A TypeScript 7.1 content mapper types each query from your live Postgres, MySQL, SQLite, ClickHouse, or SQL Server database.
 
-Reylo imports `.sql` files as typed TypeScript modules via TypeScript 7.1 [content mappers](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1/#content-mappers). Once set up, write plain SQL and import it directly:
+Import `.sql` files as typed TypeScript modules, using TypeScript 7.1 [content mappers](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1/#content-mappers). Write plain SQL and import it directly:
 
 `main.ts`:
 
@@ -32,7 +32,7 @@ To install Reylo, you'll need:
 
 - **TypeScript 7.1 or later** — install with `npm i -D typescript`
 - **Node 24 or later**
-- **A running dev database** — Reylo reads your current schema from it ([Database](https://reylo.dev/docs/typescript#database) points Reylo at it):
+- **A running dev database** — where Reylo reads your current schema ([setup](https://reylo.dev/docs/typescript#database)):
   - **Postgres** — 14 to 19, including Neon and [PGlite](https://pglite.dev/)
   - **MySQL** — 8.0.38 or later, including PlanetScale
   - **SQLite** — including Cloudflare D1 and Durable Objects, Turso and libSQL
@@ -59,11 +59,11 @@ Each setup has a complete, working example project to copy, whose README's "How 
 8. Install Reylo's agent skill, which gives later sessions its rules for writing queries: npx skills add https://github.com/reylosql/reylo/tree/release --skill reylo
 ```
 
-Follow these steps to get started.
+Or set it up yourself:
 
 ### Install
 
-Install Reylo, which brings its engine for your machine, and TypeScript 7.1:
+Install Reylo and TypeScript 7.1. Reylo includes the engine for your machine:
 
 ```sh
 npm install reylo
@@ -72,7 +72,7 @@ npm install -D typescript
 
 ### TypeScript
 
-Add Reylo to `tsconfig.json`, for `.sql` files and for its project file, `.reylo.yaml` or `.reylo.yml`:
+Add Reylo to `tsconfig.json`. It handles `.sql` files and `.reylo.yaml` (or `.reylo.yml`):
 
 `tsconfig.json`:
 
@@ -83,7 +83,7 @@ Add Reylo to `tsconfig.json`, for `.sql` files and for its project file, `.reylo
 }
 ```
 
-When type-checking with `tsc`, you must pass the `--runExternalCode` flag. Update your type check scripts accordingly:
+Always pass `--runExternalCode` to `tsc`. Update your type check scripts:
 
 `package.json`:
 
@@ -97,7 +97,7 @@ When type-checking with `tsc`, you must pass the `--runExternalCode` flag. Updat
 
 ### Runtime / framework
 
-While the Content Mapper API lets Reylo integrate with the TypeScript compiler, you also need to configure a corresponding plugin for your runtime or framework of choice. This plugin lets Reylo handle `.sql` imports in your application.
+Content mappers only cover the type check. To load `.sql` files when your app runs, add the plugin for your runtime or framework:
 
 **Node**
 
@@ -117,7 +117,7 @@ Then load Reylo's preload with `--import`:
 node --env-file=.env --import reylo/register main.ts
 ```
 
-See the complete working project in [`examples/node`](https://github.com/reylosql/reylo/tree/release/examples/node).
+Complete project: [`examples/node`](https://github.com/reylosql/reylo/tree/release/examples/node).
 
 **Bun**
 
@@ -147,7 +147,7 @@ await Bun.build({
 });
 ```
 
-See the complete working project in [`examples/bun`](https://github.com/reylosql/reylo/tree/release/examples/bun).
+Complete project: [`examples/bun`](https://github.com/reylosql/reylo/tree/release/examples/bun).
 
 **Nub**
 
@@ -161,15 +161,15 @@ Add the preload to `nub.jsonc`:
 }
 ```
 
-Nub refuses to add a name close to a popular package's, which takes in `reylo`. Allow it with this flag, from Nub 0.10 on, and add `-W` at a workspace's root:
+Nub blocks package names that look like a popular one, including `reylo`. Allow it with this flag (Nub 0.10 or later). At a workspace root, add `-W`:
 
 ```sh
 nub add --allow-similar-name reylo
 ```
 
-A `nub.jsonc` applies to every package below it, and the preload fails where Reylo isn't installed. Give a workspace package that installs on its own, without Reylo, a `nub.jsonc` of its own holding `{}`.
+The preload applies to every package below this `nub.jsonc`, and fails where Reylo isn't installed. If a workspace package installs on its own without Reylo, give it a `nub.jsonc` containing `{}`.
 
-See the complete working project in [`examples/nub`](https://github.com/reylosql/reylo/tree/release/examples/nub).
+Complete project: [`examples/nub`](https://github.com/reylosql/reylo/tree/release/examples/nub).
 
 **Vite / Rollup**
 
@@ -210,9 +210,14 @@ export default defineConfig({
 });
 ```
 
-Import `.sql` files from server code only, such as a `.server/` directory: Vite bundles a query wherever it is imported, the browser included. For Vitest, the Vite plugin is all you need. Rollup compiles TypeScript with `@rollup/plugin-sucrase`, since TypeScript 7 has no JavaScript API for `@rollup/plugin-typescript`. Give concurrent Rollup or Rolldown builds separate `reylo()` instances; sequential builds can reuse one. If Reylo cannot create watch signals, changes to missing project files or a rejected build may need another watched edit. A Rollup watch filter that excludes the retry signal can also delay a rejected build.
+Only import `.sql` files from server code, such as a `.server/` directory. Vite bundles a query wherever it's imported, including the browser.
 
-See the complete working project in [`examples/vite`](https://github.com/reylosql/reylo/tree/release/examples/vite), [`examples/rollup`](https://github.com/reylosql/reylo/tree/release/examples/rollup) and [`examples/rolldown`](https://github.com/reylosql/reylo/tree/release/examples/rolldown).
+- **Vitest.** The Vite plugin is all you need.
+- **Rollup.** Compile TypeScript with `@rollup/plugin-sucrase`. TypeScript 7 has no JavaScript API for `@rollup/plugin-typescript`.
+- **Concurrent builds.** Give each Rollup or Rolldown build its own `reylo()` instance. Sequential builds can share one.
+- **Watch mode.** After a rejected build, or a change to a missing project file, you may need to edit a watched file again. This happens when Reylo can't create its watch signals. A Rollup watch filter that excludes the retry signal can also delay a rejected build.
+
+Complete projects: [`examples/vite`](https://github.com/reylosql/reylo/tree/release/examples/vite), [`examples/rollup`](https://github.com/reylosql/reylo/tree/release/examples/rollup), and [`examples/rolldown`](https://github.com/reylosql/reylo/tree/release/examples/rolldown).
 
 **Next.js**
 
@@ -231,9 +236,9 @@ const nextConfig: NextConfig = {
 export default withReylo(nextConfig);
 ```
 
-It works with Turbopack and webpack, and `next build` fails on a type error in a query or its caller. Keep project files and environment values unchanged during a build. Turbopack checks each SQL load separately; webpack cannot reject changes made during an `emit` hook.
+Works with Turbopack and webpack. A type error in a query or its caller fails `next build`. Don't change project files or environment values during a build. Turbopack checks each SQL load separately. Webpack can't reject changes made during an `emit` hook.
 
-To type-check without building, run `next typegen` first, which writes the route types:
+To type-check without building, run `next typegen` first. It writes the route types:
 
 `package.json`:
 
@@ -251,7 +256,7 @@ The Next.js wrapper runs the type check after compilation:
 
 Next.js type-checks without `--runExternalCode`. So `withReylo` turns that check off and runs `tsc --noEmit --runExternalCode` itself, after the compile. Next.js still prints "Skipping validation of types" for its own check.
 
-See the complete working project in [`examples/nextjs`](https://github.com/reylosql/reylo/tree/release/examples/nextjs).
+Complete project: [`examples/nextjs`](https://github.com/reylosql/reylo/tree/release/examples/nextjs).
 
 **esbuild**
 
@@ -273,7 +278,7 @@ await esbuild.build({
 });
 ```
 
-Discard output from a failed build: esbuild can write files before reporting an error. If Reylo cannot create its retry signal, a rejected watch build may need another watched edit to restart.
+Discard the output of a failed build, since esbuild can write files before it reports an error. In watch mode, a rejected build may need another edit to a watched file to restart. This happens when Reylo can't create its retry signal.
 
 If you bundle a CommonJS driver like `pg` or `mysql2` as ESM, provide `require` in a banner:
 
@@ -284,7 +289,7 @@ banner: {
 },
 ```
 
-See the complete working project in [`examples/esbuild`](https://github.com/reylosql/reylo/tree/release/examples/esbuild).
+Complete project: [`examples/esbuild`](https://github.com/reylosql/reylo/tree/release/examples/esbuild).
 
 **webpack**
 
@@ -303,11 +308,13 @@ export default {
 };
 ```
 
-Replace `{ test: /\.sql$/, use: "reylo/webpack" }` with `rule()`, since keeping both runs the loader twice and fails the build. If your config keeps `reylo` external, migrations load from `reylo/` at run time instead, so ship that directory. Write project files and environment values before bundling: changes during an `emit` hook can leave the output using an older SQL schema.
+If your config has `{ test: /\.sql$/, use: "reylo/webpack" }`, replace it with `rule()`. Keeping both runs the loader twice and fails the build.
 
-Compile TypeScript with `swc-loader` or `babel-loader`, since TypeScript 7 has no JavaScript API for `ts-loader`.
+- **TypeScript.** Compile with `swc-loader` or `babel-loader`. TypeScript 7 has no JavaScript API for `ts-loader`.
+- **External `reylo`.** If your config keeps `reylo` external, migrations load from `reylo/` at run time. Ship that directory.
+- **Build inputs.** Write project files and environment values before bundling. Changes during an `emit` hook can leave the output on an older SQL schema.
 
-See the complete working project in [`examples/webpack`](https://github.com/reylosql/reylo/tree/release/examples/webpack).
+Complete project: [`examples/webpack`](https://github.com/reylosql/reylo/tree/release/examples/webpack).
 
 **Rspack**
 
@@ -326,9 +333,12 @@ export default {
 };
 ```
 
-Replace `{ test: /\.sql$/, use: "reylo/webpack" }` with `rule()`, since keeping both runs the loader twice and fails the build. If your config keeps `reylo` external, migrations load from `reylo/` at run time instead, so ship that directory. Write project files and environment values before bundling: changes during an `emit` hook can leave the output using an older SQL schema.
+If your config has `{ test: /\.sql$/, use: "reylo/webpack" }`, replace it with `rule()`. Keeping both runs the loader twice and fails the build.
 
-See the complete working project in [`examples/rspack`](https://github.com/reylosql/reylo/tree/release/examples/rspack).
+- **External `reylo`.** If your config keeps `reylo` external, migrations load from `reylo/` at run time. Ship that directory.
+- **Build inputs.** Write project files and environment values before bundling. Changes during an `emit` hook can leave the output on an older SQL schema.
+
+Complete project: [`examples/rspack`](https://github.com/reylosql/reylo/tree/release/examples/rspack).
 
 **Jest**
 
@@ -350,11 +360,11 @@ Run Jest with ES modules enabled and `.env` loaded:
 node --env-file-if-exists=.env --experimental-vm-modules node_modules/jest/bin/jest.js
 ```
 
-See the complete working project in [`examples/jest`](https://github.com/reylosql/reylo/tree/release/examples/jest).
+Complete project: [`examples/jest`](https://github.com/reylosql/reylo/tree/release/examples/jest).
 
 ### Database
 
-**Reylo requires a connection to a live dev database.** Reylo finds your dev database through the `DATABASE_URL` environment variable, and the URL's scheme tells it which database you use:
+**Reylo requires a connection to a live dev database.** Reylo finds your dev database through the `DATABASE_URL` environment variable. The dialect is inferred from the scheme:
 
 **Postgres**, `.env`:
 
@@ -442,13 +452,13 @@ createdb "$db" 2>/dev/null
 echo "postgres://localhost:5432/$db"
 ```
 
-Reylo caches analyzed query types in `reylo/.cache/`, which carries its own `.gitignore` so git skips it. See [offline builds](https://reylo.dev/docs/deployment#offline-builds) for how builds fall back to that cache.
+Reylo caches analyzed query types in `reylo/.cache/`. It has its own `.gitignore`, so Git ignores it by default. Without a database, builds can [fall back to this cache](https://reylo.dev/docs/deployment#offline-builds).
 
 ### Editor
 
-Hover over a query to see its types and the associated SQL statement. If a filter or join has no [serving index](https://reylo.dev/docs/linting), the hover notes it without failing the type check.
+Hover over a query to see its types and SQL. The hover also points out a filter or join with no [serving index](https://reylo.dev/docs/linting). This never fails the type check.
 
-Go-to-definition on a row property jumps to that column in the `.sql` file. Find references on a SQL column shows its TypeScript reads.
+Go to definition on a row property jumps to its column in the `.sql` file. Find references on a SQL column lists where TypeScript reads it.
 
 `get_user.sql`:
 
@@ -497,14 +507,14 @@ get_user.sql:1:12 - error reylo6: column "nmae" does not exist (42703)
 Found 1 error in get_user.sql:1
 ```
 
-While the database refuses a `.sql` file, `tsc` types that query as `any`, so fix the SQL first.
+Fix SQL errors first. Until your database accepts a `.sql` file, `tsc` types its query as `any`.
 
 Set up your editor:
 
 **VS Code**
 
 1. Install the **TypeScript 7** extension (`TypeScriptTeam.native-preview`).
-2. Point it at the project's TypeScript: the extension's own copy is TypeScript 7.0, which has no content mappers.
+2. Point it at your project's TypeScript. The extension bundles TypeScript 7.0, which has no content mappers.
 
    `.vscode/settings.json`:
 
@@ -517,12 +527,12 @@ Set up your editor:
 
 3. Trust the workspace and click **Allow** when prompted to use the workspace's TypeScript. Content mappers run in trusted workspaces only. If you dismiss the prompt, reopen it from the status bar bell or run **Developer: Reload Window**.
 
-Keep `DATABASE_URL` in `.env`: the editor doesn't see your shell's environment.
+Keep `DATABASE_URL` in `.env`. The editor doesn't see your shell's environment.
 
 **Cursor**
 
 1. Install the **TypeScript 7** extension (`TypeScriptTeam.native-preview`).
-2. Point it at the project's TypeScript: the extension's own copy is TypeScript 7.0, which has no content mappers.
+2. Point it at your project's TypeScript. The extension bundles TypeScript 7.0, which has no content mappers.
 
    `.vscode/settings.json`:
 
@@ -535,7 +545,7 @@ Keep `DATABASE_URL` in `.env`: the editor doesn't see your shell's environment.
 
 3. Trust the workspace and click **Allow** when prompted to use the workspace's TypeScript. Content mappers run in trusted workspaces only. If you dismiss the prompt, reopen it from the status bar bell or run **Developer: Reload Window**.
 
-Keep `DATABASE_URL` in `.env`: the editor doesn't see your shell's environment.
+Keep `DATABASE_URL` in `.env`. The editor doesn't see your shell's environment.
 
 **Zed**
 
@@ -579,11 +589,11 @@ Keep `DATABASE_URL` in `.env`: the editor doesn't see your shell's environment.
 
 3. Trust the folder. In restricted mode, Zed starts no language server.
 
-Zed doesn't send `.sql` files to the language server, so an error inside one shows only in the type check.
+Zed doesn't send `.sql` files to the language server. Errors inside them only show in the type check.
 
 ### Skill
 
-Install Reylo's agent skill, which gives your coding agent Reylo's rules for writing and running queries in every session:
+Install Reylo's agent skill, so your coding agent knows how to write and run queries in every session:
 
 ```sh
 npx skills add https://github.com/reylosql/reylo/tree/release --skill reylo

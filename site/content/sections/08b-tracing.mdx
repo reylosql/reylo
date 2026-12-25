@@ -6,7 +6,7 @@ Trace queries and catch Postgres schema drift at run time.
 
 ## Tracing
 
-Subscribe to Node's [tracing channel](https://nodejs.org/api/diagnostics_channel.html#class-tracingchannel) `reylo:query` to wrap each query in a span (streams are untraced):
+Subscribe to `reylo:query`, a Node.js [tracing channel](https://nodejs.org/api/diagnostics_channel.html#class-tracingchannel), and wrap each query in a span. Streams aren't traced:
 
 ```ts twoslash
 type Span = { recordException(error: unknown): void; end(): void };
@@ -38,9 +38,13 @@ queries.subscribe({
 });
 ```
 
-Each event carries the `query`, its `params` and the `client`. A later event adds `result` or `error` and sets `changed` when a Postgres column changed type ([Schema drift](#schema-drift)). On a synchronous driver such as `better-sqlite3`, a call sets `sync` and ends on `end`. Every other call ends on `asyncEnd`.
+What each event holds:
 
-The channel is there on Node, on Bun, and on Cloudflare Workers with the `nodejs_compat` flag. Elsewhere, queries run untraced.
+- **Every event.** The `query`, its `params`, and the `client`.
+- **Once the query settles.** The `result` or `error` too, and `changed` if a Postgres column changed type ([Schema drift](#schema-drift)).
+- **The last event.** Calls end on `asyncEnd`. On a synchronous driver such as `better-sqlite3`, they set `sync` and end on `end`.
+
+Works on Node, Bun, and Cloudflare Workers with the `nodejs_compat` flag. On other runtimes, queries run untraced.
 
 ## Schema drift [#schema-drift]
 
@@ -52,9 +56,9 @@ When a migration retypes a column, Reylo emits a `REYLO_COLUMN_RETYPED` warning 
 (node:4821) [REYLO_COLUMN_RETYPED] Warning: queries/get_user.sql: the type of "cm_id" changed since the query was built, so values may not match the query's types until the next build.
 ```
 
-Until then, values are decoded as the build's type when their text parses as one. Otherwise they return as the server's text.
+Until the next build, values are decoded as the old type if their text still parses. Otherwise, you get the server's text.
 
-Route the warning to your logger through `process.on("warning")`, or silence it with `--no-warnings`. Runtimes without `process.emitWarning` log with `console.warn` instead:
+To silence the warning, pass `--no-warnings`. Runtimes without `process.emitWarning` use `console.warn` instead. To send it to your logger, use `process.on("warning")`:
 
 ```ts
 process.on("warning", (warning) => {
@@ -64,7 +68,7 @@ process.on("warning", (warning) => {
 });
 ```
 
-Each `reylo:query` event also sets `changed` to the list of retyped columns before `asyncEnd`, and before `error` when reading the result failed:
+The `reylo:query` event also lists the retyped columns in `changed`. It's set before `asyncEnd`, or before `error` if reading the result failed:
 
 ```ts
 queries.subscribe({
@@ -76,11 +80,11 @@ queries.subscribe({
 });
 ```
 
-When every column matches or the driver doesn't report column types, `changed` is omitted. Drift detection works on every Postgres driver whose result carries column type OIDs, and skips six cases:
+If every column matches, `changed` is omitted. The same goes for a driver that doesn't report column type OIDs. Every Postgres driver that does is covered, except in these cases:
 
-- **Dropped `NOT NULL`.** The column's type doesn't change, so `null` can still return where TypeScript expects a value.
+- **Dropped `NOT NULL`.** The column's type doesn't change, so you can still get `null` where TypeScript expects a value.
 - **Added columns under `select *`.** The rows hold only the columns the query was built with, so you can add columns before deploying new code.
 - **Columns built as `text`.** They come back as the server's text, whatever the new type.
 - **Same kind of value.** Retypes Reylo reads the same way, like `int4` to `int2`.
-- **Types your database created.** A retype to an enum, a composite or an extension's type, like `hstore` or `vector`.
+- **Types your database created.** A retype to an enum, a composite, or an extension's type, like `hstore` or `vector`.
 - **Other databases.** MySQL, SQLite, and SQL Server aren't checked, and [ClickHouse](/docs/clickhouse#nullability) throws on any mismatch.

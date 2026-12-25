@@ -2,7 +2,7 @@
 
 > Run imported SQL files in TypeScript with driver bindings, transactions, streaming, typed error handling, batches, and live queries.
 
-Write a query in a `.sql` file, import it, and run it with your database driver. The query is your database's own SQL: any function, operator or syntax it supports works.
+Write a query in a `.sql` file, import it, and run it with your database driver. Use any function, operator, or syntax your database supports.
 
 `main.ts`:
 
@@ -555,7 +555,7 @@ const posts = await db.run(listPosts, {}, { signal: AbortSignal.timeout(5000) })
 How cancellation behaves:
 
 - If the signal is already aborted, `.run()` rejects with `signal.reason` without contacting the database.
-- Mid-statement cancellation depends on your driver. See the driver notes for [Postgres](https://reylo.dev/docs/postgres#drivers), [MySQL](https://reylo.dev/docs/mysql#drivers), [SQLite](https://reylo.dev/docs/sqlite#drivers), [ClickHouse](https://reylo.dev/docs/clickhouse#client) and [SQL Server](https://reylo.dev/docs/sqlserver#driver).
+- Mid-statement cancellation depends on your driver. See the driver notes for [Postgres](https://reylo.dev/docs/postgres#drivers), [MySQL](https://reylo.dev/docs/mysql#drivers), [SQLite](https://reylo.dev/docs/sqlite#drivers), [ClickHouse](https://reylo.dev/docs/clickhouse#client), and [SQL Server](https://reylo.dev/docs/sqlserver#driver).
 - A cancelled call rejects with `signal.reason` and removes its listener, so one signal can serve many calls. Inside a transaction, a cancelled query fails the transaction like any error.
 - Synchronous drivers do not take a signal.
 
@@ -692,9 +692,9 @@ if (result.error) console.error(postgresErrors[result.error.code]); // "unique_v
 
 The error maps are `postgresErrors`, `mysqlErrors`, and `clickhouseErrors`. Your bundle includes a map only if you import it.
 
-Reylo also narrows each error to the names it can carry. A unique violation names one of the unique keys of the tables the query writes. A trigger or function of your own turns this off. Your database's page lists what it narrows.
+Reylo narrows each error to the names it can carry. A unique violation names one of the unique keys on the tables the query writes. Your own triggers and functions turn this off. Your database's page lists what it narrows.
 
-- Each driver's error is read into the same fields, and the driver's own error is the `cause`. Any other error, such as a refused connection, still throws.
+- The fields are the same for every driver. The driver's own error is the `cause`. Any other error, such as a refused connection, still throws.
 - A cancelled query rejects with `signal.reason` instead of returning `{ error }`, even when the database reports a cancel error. Any other database error from the query still comes back as `{ error }`.
 - The file exports the error's type as `QueryError`.
 - In a [transaction](https://reylo.dev/docs/typescript/api#transactions), `tx.try()` lets the transaction continue after a database error, including on Postgres. A MySQL `ER_LOCK_DEADLOCK` (errno 1213) rolls back the whole transaction and makes later calls on `tx` throw.
@@ -712,7 +712,7 @@ await db.transaction(async (tx) => {
 });
 ```
 
-It commits when your function returns, and resolves to what it returned. When your function throws, it rolls back and throws the same error.
+Commits when your function returns, and resolves to its return value. If your function throws, the transaction rolls back and rethrows the error.
 
 Open a transaction inside another to undo only part of the work:
 
@@ -749,11 +749,11 @@ await db.transaction(addPair);
 
 How transactions behave:
 
-- Run each query on the `tx` your function is given, and await it. A call after the transaction has ended throws.
-- Calls started together on one transaction run in start order on every driver. With `Promise.all()` or a nested transaction beside a query, a rollback never undoes the sibling query.
-- Calling `db.run()` inside `db.transaction()` throws on single-connection clients such as `pg.Client` or SQLite, saying to use `tx`. On a pool, it runs on another connection outside the transaction.
-- On synchronous SQLite drivers, pass a synchronous function rather than `async`.
-- On SQLite, a transaction Reylo opens takes the write lock when it starts (`begin immediate`), so another connection can't write between your reads and your writes. While another connection holds the lock, `db.transaction()` waits for your driver's busy timeout, then throws `SQLITE_BUSY` without running your function.
+- Run every query on `tx`, and await it. A call made after the transaction ends throws.
+- Concurrent calls on one transaction run in the order they started, on every driver. With `Promise.all()` or a nested transaction beside a query, a rollback never undoes the sibling query.
+- Use `tx` inside the function, not `db`. On single-connection clients, such as `pg.Client` or SQLite, `db.run()` throws. On a pool, it runs on another connection, outside the transaction.
+- On synchronous SQLite drivers, pass a synchronous function.
+- On SQLite, transactions opened by Reylo take the write lock up front (`begin immediate`). No other connection can write between your reads and your writes. If another connection holds the lock, `db.transaction()` waits for your driver's busy timeout. Then it throws `SQLITE_BUSY` without running your function.
 - ClickHouse has no transactions. D1 and Neon's `neon()` run several queries as one [batch](https://reylo.dev/docs/typescript/api#batch).
 
 To run queries in a transaction your driver opened, wrap the client it gives you:
@@ -771,7 +771,7 @@ await sql.begin(async (client) => {
 });
 ```
 
-Inside `db.transaction()`, Reylo waits for every call before ending and stops after a MySQL deadlock. When your own code manages the transaction:
+Inside `db.transaction()`, Reylo waits for every call before ending, and stops after a MySQL deadlock. If you manage the transaction yourself, do the same:
 
 - Await every Reylo call before beginning, committing, or rolling back on that connection, or releasing it. For concurrent calls, use `Promise.allSettled()` instead of `Promise.all()`. If one rejects early, unfinished calls or nested transactions can run after rollback and commit.
 - On `pg`, wait before `ROLLBACK AND CHAIN` or a single `ROLLBACK; BEGIN` too. Reylo can’t tell that the next transaction has started.
@@ -822,16 +822,16 @@ for await (const post of db.stream(userPosts, { user_id: 1 }, options)) {
 }
 ```
 
-A stream holds a pool connection until it finishes. Avoid awaiting another query on an exhausted pool inside the loop:
+A stream holds a pool connection until it finishes. Inside the loop, don't await another query on an exhausted pool. How streams behave:
 
-- Only read-only queries that return a list are accepted.
+- Streams only take read-only queries that return a list.
 - The next page is fetched once you've read the current one.
 - Breaking, throwing, or aborting releases the connection.
 - Its cursor runs in a read-only transaction, so it works through a pooler such as PgBouncer.
 
 ## `.batch()` (preview)
 
-On a driver with a batch of its own, `.batch()` runs several queries in one request. Either all of them land, or none:
+To send several queries in one request, use `.batch()`. Your driver must have batches of its own. Either every query lands, or none:
 
 **Neon**:
 
@@ -870,26 +870,26 @@ const [, user] = await db.batch([
 ]);
 ```
 
-The return value is a tuple of each query's `.run()` result, or an array when built with `.map()`. Parameters are validated before sending. If any statement fails, nothing is written and `.batch()` rejects with the driver's error.
+Returns a tuple with each query's `.run()` result, or an array when built with `.map()`. Parameters are validated before sending. If any statement fails, nothing is written, and `.batch()` rejects with the driver's error.
 
 Supported drivers:
 
 - **Neon (`@neondatabase/serverless` 0.9.5+):** The `neon()` HTTP function, sent as one `sql.transaction([...])` request.
 - **libSQL (`@libsql/client`):** A client (`libsql://` or `file:`) or transaction. Set `intMode: "bigint"` so integers past 2^53 don't throw a `RangeError` after commit.
-- **Turso's engine (`@tursodatabase/database` 0.7+):** A `connect()` database or `.transactionAsync()` transaction. In a batch, a `BIGINT` past 2^53 throws after commit (where `.run()` returns it exact), and so does a whole `REAL` past 2^53 in a column that may hold an `INTEGER`.
+- **Turso's engine (`@tursodatabase/database` 0.7+):** A `connect()` database or `.transactionAsync()` transaction. In a batch, a `BIGINT` past 2^53 throws after commit, though `.run()` returns it exactly. So does a whole `REAL` past 2^53 in a column that may hold an `INTEGER`.
 - **Cloudflare D1:** A D1 binding or `.withSession()` session ([D1 batches](https://reylo.dev/docs/d1#batches)).
 - **Drizzle:** A Drizzle connection over any client above, or a Drizzle transaction over libSQL or Turso.
 
 Batch behavior:
 
-- Errors starting with `"The batch committed"` occurred while decoding results after every write landed.
-- Inside an open transaction, the batch joins it. Failing statements leave earlier ones to that transaction, and `"The batch committed"` means it ran there.
+- An error starting with `"The batch committed"` means every write landed, but decoding a result failed.
+- Inside an open transaction, the batch joins it. If a statement fails, the earlier ones stay in that transaction. There, `"The batch committed"` only means that the batch ran.
 - On libSQL and Turso, read-only batches run as read transactions so read-only tokens work. Other batches run as write transactions.
 - On any other driver, use [`.transaction()`](https://reylo.dev/docs/typescript/api#transactions).
 
 ## `.watch()` (preview)
 
-Some clients keep a query's result live. With [kybersql](https://kybersql.com), `.watch()` is beside `.run()`; any other client that implements Standard Watch goes to `reylo/adapters/watch`:
+Some clients keep a query's result live. With [kybersql](https://kybersql.com), `.watch()` is right beside `.run()`. For any other client that implements Standard Watch, use `reylo/adapters/watch`:
 
 ```ts
 import { reylo } from "reylo/adapters/watch";
@@ -957,11 +957,11 @@ import getUser from "./get_user.sql";
 getUser.sql; // "select id, name, email from users where id = $1::int"
 ```
 
-To get the file's contents as written, before Reylo compiles its [parameters](https://reylo.dev/docs/typescript/inference#named-parameters), use `.raw`. Its path in your project is `.source`, for your [logs and traces](https://reylo.dev/docs/typescript/observability).
+To get the file as written, before Reylo compiles its [parameters](https://reylo.dev/docs/typescript/inference#named-parameters), use `.raw`. For its path in your project, use `.source`. It's useful in [logs and traces](https://reylo.dev/docs/typescript/observability).
 
 ## `.readOnly`
 
-To tell whether a query only reads, read `.readOnly`:
+To check whether a query only reads, use `.readOnly`:
 
 ```ts
 import getUser from "./get_user.sql";
@@ -970,7 +970,7 @@ getUser.readOnly;
 //      ^? readOnly: boolean
 ```
 
-It is `true` only when a query has no writes or side effects, making retries safe after a lost connection. It is `false` whenever Reylo can't tell, or for:
+It's `true` only when a query has no writes or side effects, so it's safe to retry after a lost connection. It's `false` when Reylo can't tell, and for:
 
 - Writes, including in `with` queries, `into` clauses, views, policies, or functions.
 - Row locks and session changes (`set`, user variables, `set_config`, or named and advisory locks).
@@ -982,7 +982,7 @@ Dialect details:
 - **MySQL:** Any query calling a stored function is `false`.
 - **SQL Server:** Table reads are `false` for logins without `VIEW DEFINITION`.
 
-Adding a filter or sort with `.extend()` sets `.readOnly` to `false` because Reylo hasn't analyzed that SQL. Paging keeps the statement's flag, and `count()` drops sorts so only a filter clears it.
+Filters and sorts added with `.extend()` set `.readOnly` to `false`, because Reylo hasn't analyzed that SQL. Paging doesn't change it. With `count()`, only a filter does, since sorts are dropped.
 
 ## `.bindParams()`
 
@@ -994,4 +994,4 @@ import getUser from "./get_user.sql";
 const bound = getUser.bindParams({ id: 1 });
 ```
 
-The parameters are type-checked there. A [batch](https://reylo.dev/docs/typescript/api#batch) takes bound queries.
+Parameters are type-checked here. Pass bound queries to a [batch](https://reylo.dev/docs/typescript/api#batch).

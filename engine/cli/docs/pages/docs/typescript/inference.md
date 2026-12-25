@@ -13,7 +13,7 @@ Reylo infers types, nullability, and cardinality directly from your live databas
 
 ## Named parameters
 
-Write parameters as `:name` (or `@name` on SQL Server) and pass an object with those keys to `.run()`. Where the query doesn't pin down a type, add a [cast](https://reylo.dev/docs/typescript/inference#casts) such as `:q::text`:
+Write parameters as `:name`, or `@name` on SQL Server. Pass them to `.run()` as an object. If the query doesn't determine a parameter's type, add a [cast](https://reylo.dev/docs/typescript/inference#casts) such as `:q::text`:
 
 `main.ts`:
 
@@ -72,11 +72,11 @@ await db.run(createUser, { name: "Grace", email: null });
 insert into users (name, email) values (:name, :email)
 ```
 
-Writing `coalesce(:x, col)` or `:x is null` does not make `:x` nullable on its own; add `::nullable(…)` to accept `null`. Any other parameter rejects `null` or omission at compile time and throws in `.run()`.
+Writing `coalesce(:x, col)` or `:x is null` isn't enough to make `:x` nullable. Add `::nullable(…)`. For any other parameter, passing `null` or leaving it out is a type error, and throws in `.run()`.
 
 ## Casts
 
-Where a query doesn't pin down a parameter's type, cast it. Reylo compiles the cast to each database's own syntax:
+Cast a parameter when the query doesn't determine its type. Reylo compiles the cast to your database's own syntax:
 
 Postgres:
 
@@ -123,11 +123,11 @@ where name like concat('%', :q::text, '%')
 { id: Id<number, "main.users.id">; name: string }[]
 ```
 
-Where nothing gives a parameter a type:
+If nothing determines a parameter's type:
 
 **When a parameter's type cannot be inferred**
 
-It's an error that says to [cast it](https://reylo.dev/docs/typescript/inference#casts), unless [`allow_untyped_params: true`](https://reylo.dev/docs/configuration#allow_untyped_params) types it `unknown`.
+You'll get an error telling you to [cast it](https://reylo.dev/docs/typescript/inference#casts). To type it as `unknown` instead, set [`allow_untyped_params: true`](https://reylo.dev/docs/configuration#allow_untyped_params).
 
 **Postgres**
 
@@ -137,7 +137,7 @@ Postgres types a parameter from its context. A bare `select :x` is a `string`, a
 
 A bare `select :x` is a `string`. Beside a bare `NULL`, like `greatest(null, :x)` or `coalesce(:x, null, 1)`, MySQL types `:x` as a binary string. Inside an aggregate, a `case` without `else` like `min(case when id = 1 then :x end)` types the column as binary too. So the same query returns bytes on one driver and text on another.
 
-Reylo reports an error there, even with `allow_untyped_params: true`. Write MySQL's own `cast()` instead of `:x::text`, which compiles to a bare placeholder:
+Reylo reports an error in both cases, even with `allow_untyped_params: true`. Reylo's `:x::text` compiles to a bare placeholder, so use MySQL's own `cast()`:
 
 ```sql
 select greatest(null, cast(:x as char))
@@ -147,21 +147,21 @@ Use `cast(:x as binary)` or `:x::binary` when the parameter should be bytes.
 
 **SQLite**
 
-A bare `select :x` has no type until a cast gives it one. Neither does an argument of a table-valued function, except `json_each` and `json_tree`:
+A bare `select :x` has no type until you cast it. Neither does an argument of a table-valued function, except `json_each` and `json_tree`:
 
 ```sql
 select length(:text::text) as n
 ```
 
-A function your application registers fails the type check. Reylo prepares the statement in its own SQLite, which doesn't have it. Apply that function in TypeScript instead.
+Functions your application registers fail the type check. Reylo prepares the statement in its own SQLite, which doesn't have them. Apply them in TypeScript instead.
 
 **ClickHouse**
 
-ClickHouse infers no parameter types. Declare each one as `{x:String}` or `:x::String`; a bare `:x` is an error.
+ClickHouse doesn't infer parameter types. Declare each one as `{x:String}` or `:x::String`. A bare `:x` is an error.
 
 **SQL Server**
 
-SQL Server types a parameter from its context, and a bare `select @x` is an error until a cast types it:
+SQL Server types a parameter from its context. A bare `select @x` is an error until you cast it:
 
 ```sql
 select len(@text::text) as n
@@ -169,18 +169,23 @@ select len(@text::text) as n
 
 ## Repeated parameters
 
-You can reuse a parameter name in the same statement. Reylo takes the narrowest type among its uses, one whose values every other use accepts:
+You can use a parameter more than once. Reylo infers the narrowest type among its uses, one that every other use accepts:
 
 ```sql
 -- email is nullable, so the comparison narrows :email to string (not null)
 update users set email = :email where id = :id and email <> :email
 ```
 
-A repeated parameter accepts `null` only when every use accepts `null`. Tighter limits win within the same kind, such as `varchar(20)` beside `text` or `int` beside `bigint`. Uses of different kinds, differing casts, or incompatible limits error and name the fix. On Postgres, a test like `:min is null` still needs a cast at each use.
+How different uses combine:
+
+- **Nulls.** The parameter accepts `null` only when every use does.
+- **Limits.** Within the same kind, the tighter limit wins. For example, `varchar(20)` wins over `text`, and `int` over `bigint`.
+- **Conflicts.** Different kinds, different casts, or incompatible limits are an error. The message names the fix.
+- **Null checks.** On Postgres, a test like `:min is null` still needs a cast at each use.
 
 ## JSON parameters
 
-Pass a JSON Schema string inside a `::json('{…}')` or `::jsonb('{…}')` cast. Reylo infers the TypeScript type and validates values when `.run()` executes:
+Put a JSON Schema inside a `::json('{…}')` or `::jsonb('{…}')` cast. Reylo uses it to infer the parameter's type, and validates your input when you call `.run()`:
 
 `main.ts`:
 
@@ -219,11 +224,11 @@ await db.run(recordClick, { payload: { x: 9007199254740993n, y: 20 } });
 await db.run(recordClick, { payload: { x: 9007199254740993, y: 20 } });
 ```
 
-A few rules apply across queries:
+A few rules:
 
-- **SQL `NULL` vs JSON `null`:** A non-nullable JSON parameter passes `null` as JSON `null` when its schema allows `"null"`. Wrap the cast in `nullable(…)` (such as `:meta::nullable(jsonb('{…}'))`) to make it optional and pass SQL `NULL`.
-- **Inferred column schemas on Postgres:** Writing into a column with a [JSON Schema `CHECK` constraint](https://reylo.dev/docs/postgres#json) infers the parameter schema with no cast.
-- **More schema forms:** Explore [nested objects and formats](https://reylo.dev/docs/typescript/inference?example=typed-json), [`oneOf` unions](https://reylo.dev/docs/typescript/inference?example=oneof), and [JSON bulk inserts](https://reylo.dev/docs/typescript/inference?example=bulk-inserts).
+- **SQL `NULL` vs JSON `null`:** For a non-nullable parameter, `null` is passed as JSON `null`, if the schema allows `"null"`. To make it optional and pass SQL `NULL`, wrap the cast in `nullable(…)`, as in `:meta::nullable(jsonb('{…}'))`.
+- **Inferred column schemas on Postgres:** A parameter written to a column with a [JSON Schema `CHECK` constraint](https://reylo.dev/docs/postgres#json) takes that schema. No cast needed.
+- **More schema forms:** See [nested objects and formats](https://reylo.dev/docs/typescript/inference?example=typed-json), [`oneOf` unions](https://reylo.dev/docs/typescript/inference?example=oneof), and [JSON bulk inserts](https://reylo.dev/docs/typescript/inference?example=bulk-inserts).
 
 Syntax and compiled SQL vary by database:
 
@@ -237,7 +242,7 @@ Syntax and compiled SQL vary by database:
 
 ## Structured parameters
 
-Cast a parameter to `::rows(…)` for an array of objects, or `::row(…)` for one object. Put it right after `insert into <table>`, and Reylo generates the column list from the descriptor:
+To pass an array of objects, cast a parameter to `::rows(…)`. For one object, use `::row(…)`. Put it right after `insert into <table>`, and Reylo writes the column list for you:
 
 **main.ts (Postgres)**:
 
@@ -301,7 +306,7 @@ insert into users :users::rows(name text not null, email text, role? text not nu
 returning id, name, email, role
 ```
 
-Each member writes `name[?] type [not null]`, and can carry a [JSON Schema cast](https://reylo.dev/docs/typescript/inference#json-parameters) like `jsonb('…')`:
+Write each member as `name[?] type [not null]`. The type can be a [JSON Schema cast](https://reylo.dev/docs/typescript/inference#json-parameters) like `jsonb('…')`:
 
 | Column syntax | TypeScript type | Behavior |
 | --- | --- | --- |
@@ -309,7 +314,7 @@ Each member writes `name[?] type [not null]`, and can carry a [JSON Schema cast]
 | `email text` | `string \| null` (optional) | Omitting uses the column default on insert (or `NULL`); passing `null` stores `NULL` |
 | `role? user_role not null` | `"admin" \| "member"` (optional) | Omitting uses the column default; explicit `null` is rejected |
 
-In an insert, Reylo checks every member against the target table. Type mismatches, generated columns, and missing required columns fail the check. Adding `?` requires a column default. For a single object, cast to `::row(…)` instead:
+In an insert, every member is checked against the table. Type mismatches, generated columns, and missing required columns are errors. A `?` needs a column default. For a single object, cast to `::row(…)`:
 
 `main.ts`:
 
@@ -328,7 +333,7 @@ insert into users :user::row(name text not null, email text, role? user_role not
 returning id, name, email, role
 ```
 
-Structured parameters also work anywhere a table goes, such as `from` or `join`. Reference them by an alias or parameter name; `?` is allowed only in inserts:
+Use them anywhere a table goes, such as `from` or `join`. Refer to them by alias or parameter name. A `?` is only allowed in inserts:
 
 `main.ts`:
 
@@ -357,6 +362,6 @@ Support and per-row defaults vary by database:
 
 | Database | Support |
 | --- | --- |
-| Postgres, SQLite | Supported; one static statement handles rows omitting different keys, applying database defaults checked for freshness |
-| MySQL | Supported; every row in one insert batch must pass the same keys, or `.run()` throws a `TypeError` |
-| SQL Server, ClickHouse | Refused at type check; use [JSON Schema bulk inserts](https://reylo.dev/docs/typescript/inference?example=bulk-inserts) on SQL Server instead |
+| Postgres, SQLite | Supported. Rows can omit different keys. One static statement applies the database defaults, checked for freshness |
+| MySQL | Supported. Every row in one insert batch must pass the same keys, or `.run()` throws a `TypeError` |
+| SQL Server, ClickHouse | Not supported (a type error). On SQL Server, use [JSON Schema bulk inserts](https://reylo.dev/docs/typescript/inference?example=bulk-inserts) |

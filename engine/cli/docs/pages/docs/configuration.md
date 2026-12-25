@@ -2,7 +2,7 @@
 
 > "Configure Reylo in .reylo.yaml: the database URL, env files, type checks, custom codecs, code generators, and migration settings."
 
-Configure Reylo in `.reylo.yaml` or `.reylo.yml`, where every key is optional:
+Configure Reylo with a `.reylo.yaml` (or `.reylo.yml`) file. All keys are optional:
 
 `.reylo.yaml`:
 
@@ -26,23 +26,23 @@ sqlcommenter: true
 dir: reylo
 ```
 
-Reylo locates your project root automatically from each `.sql` file:
+Reylo finds your project root from each `.sql` file:
 
 - **Explicit config.** Set `REYLO_CONFIG` to point directly at a config file.
 - **Nearest config.** Otherwise, Reylo walks up from the file to the first folder with a `.reylo.yaml`. A package with a `reylo/` folder of migrations counts too.
 - **Fallback root.** Otherwise, Reylo uses the nearest `package.json`, `Cargo.toml`, or `go.mod` outside your home directory.
-- **Environment loading.** Reylo loads `.env.local` and `.env` from that root; process environment variables always win.
-- **Inline SQL.** Queries passed via `--sql` or stdin, and everything `reylo run` sends, resolve from the current working directory.
+- **Environment loading.** Reylo loads `.env.local` and `.env` from that root. Existing environment variables are never overridden.
+- **Inline SQL.** Queries from `--sql`, stdin, or `reylo run` use the current working directory.
 
 **Upgrading a monorepo from env-based ownership**
 
-Environment files no longer establish project ownership on their own:
+An `.env` file alone no longer makes a folder its own project:
 
-- **Root env files only:** Nested packages without a config or `reylo/` folder now use their nearest manifest. Add a root `.reylo.yaml` to share one project.
-- **Nested env files under a configured ancestor:** A nested package with only `.env` files now inherits the ancestor's config and migrations. Add an empty `.reylo.yaml` beside that manifest to keep it separate.
-- **A config above a package:** A `.reylo.yaml` now applies to the packages below it with no `package.json` beside it. Add an empty `.reylo.yaml` to a package to keep it separate.
+- **Root env files only:** Nested packages without a config or `reylo/` folder now use their nearest manifest. To share one project, add a root `.reylo.yaml`.
+- **Nested env files under a configured ancestor:** A nested package with only `.env` files now inherits the ancestor's config and migrations. To keep it separate, add an empty `.reylo.yaml` beside its manifest.
+- **A config above a package:** A `.reylo.yaml` now applies to the packages below it, even with no `package.json` beside it. To keep a package separate, add an empty `.reylo.yaml` to it.
 
-Every value in `.reylo.yaml` expands `${VAR}` and `${VAR:-fallback}` from the environment and `env` files after YAML parsing. Each expanded value takes its key's type (text, boolean, list, or codec name), with empty leaving a non-text key unset:
+Use `${VAR}` or `${VAR:-fallback}` in any value. Variables come from the environment and your `env` files, and are expanded after the YAML is parsed. The result takes the key's type (text, boolean, list, or codec name). An empty result leaves a non-text key unset:
 
 `.reylo.yaml`:
 
@@ -52,7 +52,11 @@ migrate:
   strict_checks: ${STRICT_CHECKS:-true}
 ```
 
-An unset variable with no fallback fails only when a command reads that key. A variable that is a whole boolean, list, or codec name fails on any read unless given a fallback. Variables in keys or comments stay as written, and substituted values never expand again or add other keys.
+How variables behave:
+
+- **Unset variables.** With no fallback, it's an error only when a command reads that key. If the variable is a whole boolean, list, or codec name, it's an error on every read of the file.
+- **Keys and comments.** Variables here are left as written.
+- **Expanded values.** They're never expanded again, and can't add other keys.
 
 ## Multiple databases
 
@@ -109,7 +113,7 @@ npx reylo generate
 
 ## `direct_url`
 
-The dev database Reylo reads your schema from. It defaults to `DATABASE_URL`, and its scheme names the dialect (an ADO.NET connection string is SQL Server's):
+The URL of your dev database. Defaults to `DATABASE_URL`. The dialect is inferred from the scheme. An ADO.NET connection string means SQL Server:
 
 **Postgres**, `.env`:
 
@@ -147,9 +151,9 @@ DATABASE_URL=sqlserver://sa:secret@localhost:1433/app?trustServerCertificate=tru
 # DATABASE_URL="Server=localhost;Database=app;User ID=sa;Password=secret;TrustServerCertificate=true"
 ```
 
-Point it at a direct connection, not a pooler. A pooler in transaction mode, such as PgBouncer, can fail to describe a query.
+Use a direct connection. Describing queries can fail with a pooler like PgBouncer in transaction mode.
 
-Reylo reads the connection from this URL alone, never from `PGHOST`, `PGPASSWORD` or the other PG variables. Interpolate variables from your environment to build it:
+Reylo ignores `PGHOST`, `PGPASSWORD`, and the other PG variables. To construct the URL from environment variables, use string interpolation:
 
 `.reylo.yaml`:
 
@@ -158,7 +162,7 @@ Reylo reads the connection from this URL alone, never from `PGHOST`, `PGPASSWORD
 direct_url: postgres:///?host=${PGHOST}&user=${PGUSER}&password=${PGPASSWORD}&dbname=${PGDATABASE}
 ```
 
-Variables are inserted into the URL as written. Percent-encode any password character outside ASCII letters, digits, and `-._~` in its own variable:
+Variables are inserted as is. In a password's own variable, percent-encode any character that isn't an ASCII letter, a digit, or one of `-._~`:
 
 `.reylo.yaml`:
 
@@ -167,7 +171,7 @@ Variables are inserted into the URL as written. Percent-encode any password char
 direct_url: postgres://app:${DB_PASSWORD}@db:5432/app
 ```
 
-A variable can fall back, as in a shell, when it is unset or empty:
+Set a fallback for an unset or empty variable with `:-`, as in a shell:
 
 `.reylo.yaml`:
 
@@ -175,7 +179,7 @@ A variable can fall back, as in a shell, when it is unset or empty:
 direct_url: ${BUILD_DATABASE_URL:-${DATABASE_URL}}
 ```
 
-To keep a password out of every file, use `$(…)`. It runs a command, such as a password manager's, and puts what it prints in its place. Reylo runs it once per editor session or build, and again when a login is refused.
+To avoid storing a password in plaintext, use `$(…)` to insert the output of a command. This works with password managers and short-lived cloud tokens. The command runs once per editor session or build, and again if your database rejects the login.
 
 `.reylo.yaml`:
 
@@ -186,13 +190,13 @@ direct_url: postgres://app:$(op read op://dev/db/password)@db:5432/app
 
 Shell commands run in `sh` on macOS and Linux, and in a built-in shell on Windows. Pipes, globs, and built-ins like `cat` work on every OS.
 
-A type check or build reads this database, while `.run()` uses the client you pass in. Apply your migrations first in CI and on your host. To type-check a script against production directly:
+Type checks and builds read this database. At run time, `.run()` uses the client you pass in. In CI and on your host, apply your migrations first. To type-check a script directly against production:
 
 ```sh
 DATABASE_URL="$PRODUCTION_URL" node --import reylo/register report.ts
 ```
 
-The type check reads TLS settings from the URL in `direct_url`:
+To configure TLS for the type check, add settings to the URL:
 
 `.env`:
 
@@ -207,17 +211,20 @@ DATABASE_URL=mysql://…/app?ssl-mode=REQUIRED
 DATABASE_URL=mysql://…/app?ssl-mode=VERIFY_IDENTITY
 ```
 
-The defaults, and the other settings each reads:
+Defaults and other settings:
 
-- With no setting, a Postgres connection is encrypted where the server offers it, a SQL Server connection is encrypted, and a MySQL connection isn't.
-- Postgres also reads libpq's `sslrootcert`, `sslcert`, `sslkey`, and `channel_binding`, and node-postgres's `ssl=true`.
-- MySQL also reads mysql2's `ssl` JSON setting and Prisma's `sslaccept=strict`.
-- SQL Server reads `encrypt=false` (login encrypted only, but all of a Microsoft Entra ID sign-in), `encrypt=strict` (TDS 8.0 strict encryption, ignoring `TrustServerCertificate`), `trustServerCertificate=true`, and [`authentication=`](https://reylo.dev/docs/sqlserver#entra-id) for Microsoft Entra ID, in either URL or ADO.NET connection-string spelling.
-- A certificate is also checked against the certificates `NODE_EXTRA_CA_CERTS` names, as Node checks it.
+- **Defaults.** Postgres connections are encrypted if the server offers it. SQL Server connections are encrypted. MySQL connections aren't.
+- **Postgres.** Also reads libpq's `sslrootcert`, `sslcert`, `sslkey`, and `channel_binding`, and node-postgres's `ssl=true`.
+- **MySQL.** Also reads mysql2's `ssl` JSON setting and Prisma's `sslaccept=strict`.
+- **SQL Server.** Write settings as in a URL or an ADO.NET connection string:
+  - With `encrypt=false`, only the login is encrypted. A Microsoft Entra ID sign-in is encrypted in full.
+  - With `encrypt=strict`, it uses TDS 8.0 strict encryption and ignores `TrustServerCertificate`.
+  - It also reads `trustServerCertificate=true`, and [`authentication=`](https://reylo.dev/docs/sqlserver#entra-id) for Microsoft Entra ID.
+- **Extra certificates.** Certificates in `NODE_EXTRA_CA_CERTS` are trusted too, as in Node.
 
 ## `env`
 
-The `.env` files Reylo reads, relative to `.reylo.yaml`. The first file that sets a variable wins, and the environment wins over every file.
+The `.env` files to load, relative to `.reylo.yaml`. Earlier files take precedence. Existing environment variables are never overridden.
 
 `.reylo.yaml`:
 
@@ -226,9 +233,9 @@ The `.env` files Reylo reads, relative to `.reylo.yaml`. The first file that set
 env: [.env.development, .env]
 ```
 
-Variables in `env` itself come from the process environment alone, as in `env: [.env.${APP_ENV:-local}, .env]`. Watch builds track changes to the selected project's environment files and to project ownership markers.
+Variables in `env` itself only come from the process environment, as in `env: [.env.${APP_ENV:-local}, .env]`. Watch builds pick up changes to these files, and to the files that decide a query's project.
 
-Reylo reads them as `dotenv` does. A `#` outside quotes starts a comment, so quote a value that holds one:
+Files are parsed the way `dotenv` does it. An unquoted `#` starts a comment, so quote any value that contains one:
 
 `.env`:
 
@@ -239,9 +246,7 @@ DATABASE_URL="postgres://app:pa#ss@localhost:5432/app" # the dev database
 
 ## `allow_untyped_params`
 
-Whether a [parameter whose type cannot be inferred](https://reylo.dev/docs/typescript/inference#a-parameter-nothing-types) may stay `unknown`.
-
-By default it's an error that says to [cast it](https://reylo.dev/docs/typescript/inference#casts).
+By default, you'll get an error if a [parameter's type can't be inferred](https://reylo.dev/docs/typescript/inference#a-parameter-nothing-types). Add a [cast](https://reylo.dev/docs/typescript/inference#casts) to fix it. To type these parameters as `unknown` instead, set this to `true`:
 
 `.reylo.yaml`:
 
@@ -252,9 +257,7 @@ allow_untyped_params: true
 
 ## `allow_nested_arrays`
 
-Whether Postgres arrays may nest, in a column or a parameter.
-
-Postgres doesn't track array dimensions, so Reylo types arrays as one-dimensional by default. Enabling `allow_nested_arrays` types arrays as `NestedArray<T>` at any depth, while JSON arrays stay `Json[]`.
+By default, Postgres arrays are typed as one-dimensional, because Postgres doesn't track array dimensions. To allow nested arrays in columns and parameters, set this to `true`. Arrays are then typed as `NestedArray<T>`, at any depth. JSON arrays stay `Json[]`:
 
 `.reylo.yaml`:
 
@@ -265,7 +268,7 @@ allow_nested_arrays: true
 
 ## `sqlcommenter`
 
-Reylo appends a [sqlcommenter](https://google.github.io/sqlcommenter/) comment naming each query's file, so tools like Datadog and PlanetScale can group queries by source. Set `sqlcommenter: false` to omit it:
+Adds a comment to each query with the name of its file, in [sqlcommenter](https://google.github.io/sqlcommenter/) format. Tools like Datadog and PlanetScale use this to group queries by file. Set to `false` to disable:
 
 `.reylo.yaml`:
 
@@ -274,7 +277,7 @@ Reylo appends a [sqlcommenter](https://google.github.io/sqlcommenter/) comment n
 sqlcommenter: false
 ```
 
-On SQLite, the comment opens the query instead. The query's [`.sql`](https://reylo.dev/docs/typescript/api#sql) property leaves the comment out. By default, Postgres receives:
+On SQLite, the comment goes at the start of the query. It isn't included in the query's [`.sql`](https://reylo.dev/docs/typescript/api#sql) property. By default, Postgres receives:
 
 **What Postgres receives for queries/get_user.sql, by default**:
 
@@ -284,7 +287,7 @@ select id, name, email from users where id = $1::int /*file='queries%2Fget_user.
 
 ## `dir`
 
-The directory beside `.reylo.yaml` that holds Reylo's files. You commit its [migrations](https://reylo.dev/docs/migrate), and its `.cache/` keeps itself out of git.
+The directory for Reylo's files, beside `.reylo.yaml`. Commit its [migrations](https://reylo.dev/docs/migrate). Git ignores its `.cache/` by default.
 
 `.reylo.yaml`:
 
@@ -295,9 +298,7 @@ dir: db
 
 ## `js.brand_ids`
 
-TypeScript distinguishes primary-key IDs by default. That applies to [Postgres](https://reylo.dev/docs/postgres#ids), [MySQL](https://reylo.dev/docs/mysql#ids), [SQLite](https://reylo.dev/docs/sqlite#ids) and [SQL Server](https://reylo.dev/docs/sqlserver#ids).
-
-To use plain types for both parameters and results:
+By default, TypeScript tells one table's primary-key IDs from another's. This applies to [Postgres](https://reylo.dev/docs/postgres#ids), [MySQL](https://reylo.dev/docs/mysql#ids), [SQLite](https://reylo.dev/docs/sqlite#ids), and [SQL Server](https://reylo.dev/docs/sqlserver#ids). For plain types in parameters and results, set this to `false`:
 
 `.reylo.yaml`:
 
@@ -308,7 +309,7 @@ js:
 
 ## `js.codecs` (preview)
 
-The TypeScript type of a family of values, in what `.run()` returns and in its parameters. A family you leave out keeps [its default](https://reylo.dev/docs/typescript/primitives):
+The TypeScript type for each family of values, in results and parameters. Families you leave out keep their [default](https://reylo.dev/docs/typescript/primitives):
 
 `.reylo.yaml`:
 
@@ -382,30 +383,30 @@ Each family covers these types:
 | `time` | `time` |
 | `datetime` | `datetime2`, `datetime`, `smalldatetime` |
 
-A codec refuses a value its type can't hold, and the error names the column:
+Codecs reject values their type can't hold. The error names the column:
 
-- A `number` refuses a decimal it can't write back digit for digit, such as `0.12345678901234567`. Its arithmetic still rounds, as a double's does.
-- A Temporal class refuses a value it has no form for, such as `infinity` or an interval of a month less a day.
-- A big.js value refuses a `numeric` that holds `NaN` or an infinity.
-- GeoJSON refuses a geometry with M coordinates or curves.
+- A `number` rejects a decimal it can't write back digit for digit, such as `0.12345678901234567`. Arithmetic still rounds, as with any double.
+- A Temporal class rejects values it can't represent, such as `infinity`, or an interval of a month less a day.
+- With big.js, a `numeric` can't be `NaN` or infinite.
+- GeoJSON rejects geometries with M coordinates or curves.
 
-A parameter takes the codec's type too. A codec reaches nested values, such as an array's elements or a row value's fields. Inside JSON the query builds, `decimal` reaches decimal values; every other value keeps its JSON type.
+Parameters take the codec's type too. Codecs also apply to nested values, such as array elements or a row value's fields. Inside JSON built by the query, only `decimal` applies. Other values keep their JSON type.
 
-Some codecs need more of your project:
+Some codecs need extra setup:
 
-- A decimal library, named by its package, comes from your own install beside the `.sql` file. For big.js, also install `@types/big.js`. Arithmetic in decimal.js rounds to 20 significant digits unless you raise its `precision`.
-- A Temporal codec needs a runtime with a global `Temporal`, and TypeScript's `esnext` lib.
-- A vector is a `Float32Array`, or a `Float16Array` for a `halfvec`. A `halfvec` needs a runtime with a global `Float16Array`, and TypeScript's `es2025` lib.
-- A geometry is typed by `@types/geojson`, which you install, with its SRID as `srid`. A parameter without an `srid` takes the SRID of the table column it's written to or compared with.
-- A network address is an `Address4` or `Address6` from your own install of ip-address.
+- **Decimals.** Install the library beside the `.sql` file, and use its package name. For big.js, also install `@types/big.js`. In decimal.js, arithmetic rounds to 20 significant digits unless you raise its `precision`.
+- **Temporal.** Needs a runtime with a global `Temporal`, and TypeScript's `esnext` lib.
+- **Vectors.** Typed as `Float32Array`, or `Float16Array` for a `halfvec`. A `halfvec` needs a runtime with a global `Float16Array`, and TypeScript's `es2025` lib.
+- **Geometries.** Install `@types/geojson`. The SRID is in `srid`. If a parameter has no `srid`, it takes the SRID of the table column it's written to or compared with.
+- **Network addresses.** Install ip-address. Typed as its `Address4` or `Address6`.
 
-Sent as JSON, a typed array or an address is an object of its fields. Spread the array, or send the address's `.address`.
+Typed arrays and addresses turn into objects in JSON. To send one, spread the array, or use the address's `.address`.
 
-A 64-bit integer is always a `bigint`, its one exact type. Cast it in the query where you want a `number`, as `count(*)::int`.
+64-bit integers are always `bigint`, the only type that holds them exactly. For a `number`, cast in the query, as in `count(*)::int`.
 
 ## `generators` (preview)
 
-Third-party code generators run by [`reylo generate`](https://reylo.dev/docs/codegen). Each key names a generator and maps to its command and CLI arguments:
+Third-party code generators, run by [`reylo generate`](https://reylo.dev/docs/codegen). Map each name to a command and its arguments:
 
 `.reylo.yaml`:
 
@@ -416,14 +417,14 @@ generators:
 
 How `generators` behaves:
 
-- **Built-in generators.** An entry calling `reylo generate:typescript` or `reylo generate:rust-sqlx` runs that built-in from your project root with the same `reylo` binary (such as `queries: [reylo, generate:typescript, src/queries, --out, src/queries.ts]`). No entry names are reserved.
-- **Command lists.** Every entry needs a non-empty command list. Reylo expands `${VAR}` and `${VAR:-fallback}` in command arguments, refusing an unset variable only when that generator runs. Each command spawns from your project root with your resolved `.env` environment.
-- **Execution order.** Running `reylo generate` runs every generator sequentially by name (or only those named with `-g`), analyzing your schema and queries once, when the first one that isn't a built-in runs.
-- **Protocol.** Every other generator receives your database schema and analyzed queries over [JSON-RPC on stdio](https://reylo.dev/docs/codegen#custom-codegen) and writes its own files.
+- **Built-in generators.** You can also call `reylo generate:typescript` or `reylo generate:rust-sqlx`, as in `queries: [reylo, generate:typescript, src/queries, --out, src/queries.ts]`. It runs from your project root, with the same `reylo` binary. No names are reserved.
+- **Command lists.** The list can't be empty. Arguments can use `${VAR}` and `${VAR:-fallback}`. An unset variable is an error only when that generator runs. Commands run from your project root, with the variables from your `.env` files.
+- **Execution order.** Generators run one at a time, in order of name. To run only some, name them with `-g`. Your schema and queries are analyzed once, when the first generator that isn't a built-in runs.
+- **Protocol.** Every other generator receives your database schema and analyzed queries over [JSON-RPC on stdio](https://reylo.dev/docs/codegen#custom-codegen). It writes its own files.
 
 ## `shadow_url`
 
-The server where [migrations](https://reylo.dev/docs/migrate) build their shadow databases, for a database whose own server refuses `create database`:
+The server where [migrations](https://reylo.dev/docs/migrate) build their shadow databases. Set this if your database's own server refuses `create database`:
 
 `.reylo.yaml`:
 
@@ -432,11 +433,11 @@ The server where [migrations](https://reylo.dev/docs/migrate) build their shadow
 shadow_url: ${SHADOW_URL}
 ```
 
-On [Aurora DSQL](https://reylo.dev/docs/aurora-dsql#shadow-clusters), leave it unset: each shadow is a cluster of its own.
+On [Aurora DSQL](https://reylo.dev/docs/aurora-dsql#shadow-clusters), leave it unset. Each shadow is its own cluster.
 
 ## `migrate.schema` (preview)
 
-The desired schema's SQL for [migrations](https://reylo.dev/docs/migrate), read in place of `reylo/schema.sql`. Like [`direct_url`](https://reylo.dev/docs/configuration#direct_url), it also runs `$(command)` substitutions and keeps their output in memory:
+The SQL for your desired schema, used by [migrations](https://reylo.dev/docs/migrate) in place of `reylo/schema.sql`. Like [`direct_url`](https://reylo.dev/docs/configuration#direct_url), it can run commands with `$(…)`. Their output stays in memory:
 
 `.reylo.yaml`:
 
@@ -468,15 +469,15 @@ migrate:
 
 How `migrate.schema` behaves across commands:
 
-- **Schema commands.** Every command that reads `schema.sql` runs this command instead. The lockfile checksums the output to catch unmigrated changes.
-- **Deploys stay standalone.** Running `reylo migrate deploy` or bundled migrations never runs the command. Running `deploy --dry-run` in CI does, so install what the command needs there.
-- **One schema source.** Having `reylo/schema.sql` beside `migrate.schema` is refused by every command. Running `reylo migrate init` with the key set writes `init.sql` and the lockfile, with no `schema.sql`.
-- **Errors and empty output.** A command that fails or prints nothing is refused. That catches tools like `prisma migrate diff` when they exit 0 with empty output.
-- **Watch mode.** Calling `reylo db push --watch` re-runs the command when any file not ignored by git changes.
+- **Schema commands.** Every command that reads `schema.sql` runs this command instead. The lockfile has a checksum of its output, to catch unmigrated changes.
+- **Deploys stay standalone.** Running `reylo migrate deploy` or bundled migrations never runs the command. Running `deploy --dry-run` does, so install what the command needs in CI.
+- **One schema source.** Don't keep a `reylo/schema.sql` too. Every command refuses to run with both. With the key set, `reylo migrate init` writes `init.sql` and the lockfile, but no `schema.sql`.
+- **Errors and empty output.** It's an error if the command fails or prints nothing. This catches tools like `prisma migrate diff` when they exit 0 with empty output.
+- **Watch mode.** With `reylo db push --watch`, the command runs again when any file changes, unless Git ignores it.
 
 ## `migrate.exclude` (preview)
 
-The objects [migrations](https://reylo.dev/docs/migrate) leave out of your database, as they leave out [other tools' objects](https://reylo.dev/docs/migrate/cli#init). A name may use `*` for any run of characters and `?` for one:
+Objects for [migrations](https://reylo.dev/docs/migrate) to ignore, as they already ignore [other tools' objects](https://reylo.dev/docs/migrate/cli#init). In a name, `*` matches any run of characters, and `?` matches one:
 
 `.reylo.yaml`:
 
@@ -488,7 +489,7 @@ migrate:
     triggers: [public.orders.audit_*]
 ```
 
-On Postgres, a table's, a trigger's or a routine's name starts with its schema, and a schema's, a publication's or an event trigger's is the name alone. On MySQL and SQLite, every name is the name alone. A partition goes with its partitioned table. A key your database has none of is an error:
+On Postgres, include the schema in the names of tables, triggers, and routines. Schemas, publications, and event triggers are just the name. On MySQL and SQLite, everything is just the name. Partitions go with their partitioned table. A key your database doesn't have is an error:
 
 | Key | Postgres | MySQL | SQLite |
 | --- | --- | --- | --- |
@@ -501,11 +502,11 @@ On Postgres, a table's, a trigger's or a routine's name starts with its schema, 
 | `event_triggers` | ✓ | | |
 | `events` | | ✓ | |
 
-Setting `migrate.exclude` on SQL Server isn't supported while SQL Server is in preview.
+Not supported while SQL Server is in preview.
 
 ## `migrate.strict_checks` (preview)
 
-On Postgres, `reylo migrate new` prepends a non-blocking pre-check to split `CHECK` and `SET NOT NULL` migrations by default. Set `migrate.strict_checks: false` to leave it out:
+On Postgres, `reylo migrate new` adds a non-blocking pre-check to the start of split `CHECK` and `SET NOT NULL` migrations. To leave it out, set this to `false`:
 
 `.reylo.yaml`:
 
@@ -514,7 +515,7 @@ migrate:
   strict_checks: false
 ```
 
-The pre-check runs before `ADD CONSTRAINT … NOT VALID`, so bad existing rows roll back the migration without blocking writes. Override the setting for one command with `--no-strict-checks` or `--strict-checks`.
+The pre-check runs before `ADD CONSTRAINT … NOT VALID`. If existing rows fail it, the migration rolls back without blocking writes. To override this for one command, pass `--no-strict-checks` or `--strict-checks`.
 
 ## `migrate.allow` (preview)
 
@@ -527,7 +528,7 @@ migrate:
   allow: [missing-primary-key]
 ```
 
-Set `all` to silence every current and future schema lint rule without affecting other migration checks:
+To silence every schema lint rule, including future ones, use `all`. Other migration checks still run:
 
 `.reylo.yaml`:
 
@@ -536,4 +537,4 @@ migrate:
   allow: all
 ```
 
-Omitting the key or setting `[]` silences no rules, and pre-existing findings are already ignored. Pass `--allow` or `-a` for a single migration, push, or watch session. Hand-written migrations take named `-- allow: <rule>` headers ([schema checks](https://reylo.dev/docs/migrate/cli#new)).
+By default (or with `[]`), no rules are silenced. Existing findings are already ignored. For a single migration, push, or watch session, pass `--allow` or `-a`. In a hand-written migration, add a named `-- allow: <rule>` header ([schema checks](https://reylo.dev/docs/migrate/cli#new)).
