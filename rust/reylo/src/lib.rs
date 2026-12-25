@@ -192,6 +192,84 @@ pub mod __private {
         })
     }
 
+    #[cfg(feature = "uuid")]
+    pub use ::uuid::Uuid;
+
+    /// What a column that holds a UUID is read as before it is one ([`uuid`]).
+    #[cfg(feature = "uuid")]
+    pub trait HoldsUuid {
+        type Uuid;
+        fn uuid(self) -> Result<Self::Uuid, sqlx::error::BoxDynError>;
+    }
+
+    #[cfg(feature = "uuid")]
+    impl HoldsUuid for Vec<u8> {
+        type Uuid = Uuid;
+        fn uuid(self) -> Result<Uuid, sqlx::error::BoxDynError> {
+            Uuid::from_slice(&self).map_err(|_| format!("the column holds {} bytes, and a UUID is 16", self.len()).into())
+        }
+    }
+
+    #[cfg(feature = "uuid")]
+    impl HoldsUuid for String {
+        type Uuid = Uuid;
+        fn uuid(self) -> Result<Uuid, sqlx::error::BoxDynError> {
+            Uuid::try_parse(&self).map_err(|_| format!("the column holds {self:?}, which is no UUID").into())
+        }
+    }
+
+    #[cfg(feature = "uuid")]
+    impl<T: HoldsUuid> HoldsUuid for Option<T> {
+        type Uuid = Option<T::Uuid>;
+        fn uuid(self) -> Result<Option<T::Uuid>, sqlx::error::BoxDynError> {
+            self.map(T::uuid).transpose()
+        }
+    }
+
+    /// A SQLite column's UUID, from its 16 bytes or its text, whichever the row stores. sqlx 0.8 reads
+    /// a `Uuid` only with its own `uuid` feature, which this one does not need.
+    #[cfg(all(feature = "uuid", feature = "sqlite"))]
+    pub struct StoredUuid(Uuid);
+
+    #[cfg(all(feature = "uuid", feature = "sqlite"))]
+    impl sqlx::Type<sqlx::Sqlite> for StoredUuid {
+        fn type_info() -> sqlx::sqlite::SqliteTypeInfo {
+            <Vec<u8> as sqlx::Type<sqlx::Sqlite>>::type_info()
+        }
+
+        /// Any value, for the decoder's error to say how to read one that is no UUID.
+        fn compatible(_: &sqlx::sqlite::SqliteTypeInfo) -> bool {
+            true
+        }
+    }
+
+    #[cfg(all(feature = "uuid", feature = "sqlite"))]
+    impl<'r> sqlx::Decode<'r, sqlx::Sqlite> for StoredUuid {
+        fn decode(value: sqlx::sqlite::SqliteValueRef<'r>) -> Result<Self, sqlx::error::BoxDynError> {
+            <crate::Exact<Uuid> as sqlx::Decode<sqlx::Sqlite>>::decode(value).map(|id| StoredUuid(id.0))
+        }
+    }
+
+    #[cfg(all(feature = "uuid", feature = "sqlite"))]
+    impl HoldsUuid for StoredUuid {
+        type Uuid = Uuid;
+        fn uuid(self) -> Result<Uuid, sqlx::error::BoxDynError> {
+            Ok(self.0)
+        }
+    }
+
+    /// The UUID a column holds, for a field of the crate's own row declared a `Uuid`: an error that
+    /// names the column and the query where it holds none, or could not be read.
+    #[cfg(feature = "uuid")]
+    pub fn uuid<T: HoldsUuid>(held: sqlx::Result<T>, column: &str, sql: &str) -> sqlx::Result<T::Uuid> {
+        let source = match held.map(T::uuid) {
+            Ok(Ok(id)) => return Ok(id),
+            Ok(Err(source)) | Err(sqlx::Error::ColumnDecode { source, .. }) => source,
+            Err(error) => return Err(error),
+        };
+        Err(sqlx::Error::ColumnDecode { index: column.to_string(), source: format!("{source}, in the query `{sql}`").into() })
+    }
+
     /// The statement's one row: none is sqlx's `RowNotFound`, and a second an [`crate::UnexpectedRow`].
     pub async fn exactly_one<R>(rows: BoxStream<'_, sqlx::Result<R>>, sql: &'static str) -> sqlx::Result<R> {
         at_most_one(rows, sql).await?.ok_or(sqlx::Error::RowNotFound)

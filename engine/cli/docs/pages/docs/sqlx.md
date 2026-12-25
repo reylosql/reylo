@@ -113,7 +113,7 @@ let count = reylo::query!(
 .n;
 ```
 
-Replace `sqlx::query_as!` with a `#[reylo::sql]` module that re-exports your struct as `Row`. Each field converts from its column through `Into`, and any mismatch names the column at compile time:
+Replace `sqlx::query_as!` with a `#[reylo::sql]` module that re-exports your struct as `Row`. Each field converts from its column through `Into`, or into a `Uuid` from bytes or text. Any mismatch names the column at compile time:
 
 **sqlx**:
 

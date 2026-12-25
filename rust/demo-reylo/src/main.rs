@@ -651,5 +651,15 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(etsv.tsv, "'word':1A,2C");
 
     println!("34. all types   timetz, ranges, multiranges, composites, extensions, catalog codecs OK");
+
+    let mut tx = pool.begin().await?;
+    let (id, legacy_id) = (sqlx::types::Uuid::from_u128(0x019a6b2c3d4e7f809a1b2c3d4e5f6071), sqlx::types::Uuid::from_u128(7));
+    let link = add_link::Query { id, legacy_id, parent_id: Some(legacy_id.as_bytes().to_vec()) }.run(&mut *tx).await?;
+    assert_eq!(link, Link { id, legacy_id, parent_id: Some(legacy_id) });
+    sqlx::query(r"update links set id = '\x0102'").execute(&mut *tx).await?;
+    let error = link_ids::Query.run(&mut *tx).await.unwrap_err().to_string();
+    assert!(error.contains(r#"column id: the column holds 2 bytes, and a UUID is 16, in the query `select id, legacy_id from links`"#), "{error}");
+    tx.rollback().await?;
+    println!("35. uuids       {link:?}, {error}");
     Ok(())
 }

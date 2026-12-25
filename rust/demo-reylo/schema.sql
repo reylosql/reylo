@@ -112,3 +112,6 @@ insert into extras values (
   ll_to_earth(37.7749, -122.4194),
   '{1:1.5,3:-2.5}/5'
 );
+
+-- UUIDs an application keeps as bytes and as text, which nothing here says they are.
+create table links (id bytea primary key, legacy_id varchar(36) not null, parent_id bytea);

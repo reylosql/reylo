@@ -98,6 +98,18 @@ pub enum Shape {
 }
 
 impl Shape {
+    /// Whether a column of type `t` and this shape, one value or one that may be null, is bytes or
+    /// text that may be a UUID. Not a type Reylo only reads into bytes or text, as a geometry, and not
+    /// an array.
+    pub fn holds_uuid(&self, t: &Type) -> bool {
+        let one = match self {
+            Shape::Option(s) => s,
+            one => one,
+        };
+        let Shape::Leaf { ty, enumeration: None, .. } = one else { return false };
+        matches!(t.base().kind, Kind::Bytes(_) | Kind::String(_) | Kind::Union(_)) && matches!(ty.to_string().replace(' ', "").as_str(), "::std::vec::Vec<u8>" | "::std::string::String")
+    }
+
     /// The field's type.
     pub fn ty(&self) -> TokenStream2 {
         match self {
