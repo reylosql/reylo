@@ -16,6 +16,8 @@ lookup_where.sql: at_most_one (id: int) -> { live: int(1), l: int(1 | 2) }
 min_max.sql: one () -> { first: varchar(≤9 bytes, windows-1252)?, live: int? }
 min_max_by_group.sql: many () -> { live: int, s: varchar(≤9 bytes, windows-1252) }
 nullif_one.sql: many () -> { s: varchar(≤9 bytes, windows-1252)? }
+number_forms.sql: many () -> { vote: smallint(1 | 0 | -1), big: bigint(2 | 1), one: int(1), kind: varchar(≤9 bytes, windows-1252), named: varchar(≤9 bytes, windows-1252) }
+number_negative.sql: many () -> { vote: smallint(1 | 0) }
 output.sql: one (id: int) -> { did: varchar(≤4 bytes, windows-1252, 'made'), live: int }
 recursive.sql: many () -> { n: int?, k: varchar(≤1 bytes, windows-1252)? }
 scalar_subquery.sql: many () -> { id: int, s: varchar(≤9 bytes, windows-1252)? }

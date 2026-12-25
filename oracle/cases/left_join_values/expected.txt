@@ -27,8 +27,8 @@ current_plans.sql: many () -> { id: int4, name: text(¬NUL) } key (id)
 distinct_by_expression.sql: many () -> { id: int4? } key (id)
 distinct_checked.sql: many () -> { tag: int4? } key (tag)
 grouped.sql: many () -> { id: int4, n: int8 } key (id)
-grouped_by_checked.sql: many () -> { id: int4? } key (id)
-grouped_by_pinned.sql: at_most_one () -> { id: int4 }
+grouped_by_checked.sql: many () -> { id: int4(1)? } key (id)
+grouped_by_pinned.sql: at_most_one () -> { id: int4(1) }
 grouped_full.sql: many () -> { id: int4, n: int8 }
 in_view.sql: many () -> { id: int4 } key (id)
 joined_later.sql: at_most_one () -> { id: int4, name: text(¬NUL) }

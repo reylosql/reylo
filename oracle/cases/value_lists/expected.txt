@@ -27,8 +27,11 @@ lateral.sql: many () -> { s: text(¬NUL, 'draft' | 'live' | 'gone') }
 min_max.sql: one () -> { first: text(¬NUL, 'draft' | 'live' | 'gone')?, live: int2(0 | 1)? }
 min_max_by_group.sql: many () -> { live: int2(0 | 1), s: text(¬NUL, 'draft' | 'live' | 'gone') } key (live)
 nullif_double.sql: one () -> { n: numeric?, b: int8? }
+nullif_null.sql: one () -> { v: text(¬NUL), doc: jsonb { v: string } }
 nullif_one.sql: many () -> { s: text(¬NUL, 'draft' | 'live' | 'gone')? }
 nullif_sampled.sql: many () -> { s: text(¬NUL, 'draft' | 'live' | 'gone' | 'none') }
+number_forms.sql: many () -> { vote: int2(-1 | 0 | 1), big: int8(1 | 2), one: int4(1), kind: text(¬NUL, 'post'), named: text(¬NUL, 'post' | 'none') }
+number_negative.sql: many () -> { vote: int2(0 | 1) }
 numbers_written.sql: many () -> { n: int4(7 | 8 | 0) }
 padded.sql: many () -> { code: bpchar(=3, ¬NUL), t: text(¬NUL), z: bpchar(¬NUL) }
 recursive.sql: many () -> { n: int4, status: text(¬NUL) }
