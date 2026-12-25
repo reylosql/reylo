@@ -21,6 +21,7 @@
 
 use crate::api::{MysqlColumn, MysqlDescribe, Scope};
 use crate::host::{as_str, Host, Lazy};
+use crate::mysql::Views;
 use crate::mysql_names::{column_reference, Reads, TableName};
 use crate::types::Type;
 use syntax::mysql::ast::{Cte, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, TableFactor, TableWithJoins, With};
@@ -71,8 +72,8 @@ impl Labels {
 
 /// Per result column of `q`, as the server describes it (`raw`), the type with the labels of the
 /// ENUM or SET columns it reads itself, where the server's own type lacks them; `None` for every
-/// other column.
-pub(crate) fn columns(q: &Query, raw: &MysqlDescribe, host: &Host) -> Lazy<Vec<Option<Type>>> {
+/// other column. `views`: the views it may read, `None` where the server refused to list them.
+pub(crate) fn columns(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, host: &Host) -> Lazy<Vec<Option<Type>>> {
     if crate::mysql_derived::with_outlives_operand(q) || crate::mysql_derived::with_rebound(q) {
         return Some(vec![None; raw.columns.len()]);
     }
@@ -86,7 +87,7 @@ pub(crate) fn columns(q: &Query, raw: &MysqlDescribe, host: &Host) -> Lazy<Vec<O
             out.push(None);
             continue;
         }
-        let traced = match trace(q, position, Some(c), host, 0) {
+        let traced = match trace(q, position, Some(c), views, host, 0) {
             Some(traced) => traced,
             None => {
                 pending = true;
@@ -134,14 +135,14 @@ fn holds_set_operation(q: &Query) -> bool {
 /// The labels the column at `position` of `q` holds, a query whose WITH holds every WITH query in
 /// scope. `described` is the server's description of the column where the caller has it. The
 /// outer `None` is a describe or a catalog query still to be answered.
-fn trace(q: &Query, position: usize, described: Option<&MysqlColumn>, host: &Host, depth: usize) -> Lazy<Option<Labels>> {
+fn trace(q: &Query, position: usize, described: Option<&MysqlColumn>, views: Option<&Views>, host: &Host, depth: usize) -> Lazy<Option<Labels>> {
     if depth > MAX_DEPTH {
         return Some(None);
     }
     match q.body.as_ref() {
-        SetExpr::Select(select) => select_column(q, select, position, described, host, depth),
+        SetExpr::Select(select) => select_column(q, select, position, described, views, host, depth),
         SetExpr::Query(inner) => match crate::mysql_derived::standalone(inner, q.with.as_ref()) {
-            Some(inner) => trace(&inner, position, None, host, depth + 1),
+            Some(inner) => trace(&inner, position, None, views, host, depth + 1),
             None => Some(None),
         },
         SetExpr::SetOperation { op: SetOperator::Union, .. } => {
@@ -151,7 +152,7 @@ fn trace(q: &Query, position: usize, described: Option<&MysqlColumn>, host: &Hos
             let mut pending = false;
             for side in sides {
                 let side = Query { body: Box::new(side.clone()), order_by: None, limit_clause: None, fetch: None, locks: Vec::new(), for_clause: None, ..q.clone() };
-                match trace(&side, position, None, host, depth + 1) {
+                match trace(&side, position, None, views, host, depth + 1) {
                     Some(Some(labels)) => found.push(labels),
                     Some(None) => return Some(None),
                     None => pending = true,
@@ -269,7 +270,7 @@ fn items(q: &Query, select: &Select) -> Vec<(String, Item)> {
 
 /// The labels of the column at `position` of a query block: the column it references, in each
 /// FROM item that may hold it.
-fn select_column(q: &Query, select: &Select, position: usize, described: Option<&MysqlColumn>, host: &Host, depth: usize) -> Lazy<Option<Labels>> {
+fn select_column(q: &Query, select: &Select, position: usize, described: Option<&MysqlColumn>, views: Option<&Views>, host: &Host, depth: usize) -> Lazy<Option<Labels>> {
     // The server's own description of the column, which says what the name resolved to: the
     // catalog lists a table a TEMPORARY table of the same name hides from this session.
     let column = match described {
@@ -306,7 +307,7 @@ fn select_column(q: &Query, select: &Select, position: usize, described: Option<
             let of = from_origin(&items, &column);
             // A wildcard's column of a view MySQL materializes names the view's base table as its
             // origin, as a derived table's does, so beside a view it may be any table's.
-            if wildcards && of.len() < items.len() && may_hold_a_view(&items, &of, host)? { items.iter().collect() } else { of }
+            if wildcards && of.len() < items.len() && may_hold_a_view(&items, &of, views) { items.iter().collect() } else { of }
         }
     };
     let mut found = Vec::new();
@@ -321,7 +322,7 @@ fn select_column(q: &Query, select: &Select, position: usize, described: Option<
                 None => None,
             },
             Item::Query(inner, listed) => match inner_position(inner, listed, &name, host) {
-                Some(Found::At(i)) => trace(inner, i, None, host, depth + 1),
+                Some(Found::At(i)) => trace(inner, i, None, views, host, depth + 1),
                 Some(Found::Absent) if qualifier.is_none() => continue,
                 Some(_) => Some(None),
                 None => None,
@@ -377,20 +378,13 @@ fn from_origin<'i>(items: &'i [(String, Item)], column: &MysqlColumn) -> Vec<&'i
     items.iter().enumerate().filter(|(i, (_, item))| tables.contains(i) || !matches!(item, Item::Table { .. })).map(|(_, item)| item).collect()
 }
 
-/// Whether a table of the FROM that is none of `of` is a view, or may be, as one of another schema.
-fn may_hold_a_view(items: &[(String, Item)], of: &[&(String, Item)], host: &Host) -> Lazy<bool> {
-    let mut names = Vec::new();
-    for item in items.iter().filter(|item| !of.iter().any(|kept| std::ptr::eq(*kept, *item))) {
-        match &item.1 {
-            Item::Table { schema: None, table, .. } => names.push(table.clone()),
-            Item::Table { schema: Some(_), .. } => return Some(true),
-            _ => {}
-        }
-    }
-    if names.is_empty() {
-        return Some(false);
-    }
-    Some(crate::mysql_tables::of(host, &names)?.iter().any(|table| table.is_view()))
+/// Whether a table of the FROM that is none of `of` is a view, or may be where the server would not
+/// list them.
+fn may_hold_a_view(items: &[(String, Item)], of: &[&(String, Item)], views: Option<&Views>) -> bool {
+    items.iter().filter(|item| !of.iter().any(|kept| std::ptr::eq(*kept, *item))).any(|(_, item)| match item {
+        Item::Table { schema, table, .. } => views.is_none_or(|views| views.table(schema.as_deref(), table)),
+        _ => false,
+    })
 }
 
 /// Where a derived table's or a WITH query's query has the column `name`: by its column list, or
@@ -486,7 +480,7 @@ mod tests {
             let mut answers: std::collections::HashMap<String, crate::api::Answer> = Default::default();
             for _ in 0..8 {
                 let host = Host::new(&answers);
-                if let Some(found) = columns(&q, &raw, &host) {
+                if let Some(found) = columns(&q, &raw, Some(&Views::default()), &host) {
                     return found[0].as_ref().map(Type::short);
                 }
                 for need in host.needs() {

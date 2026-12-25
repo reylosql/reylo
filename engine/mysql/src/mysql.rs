@@ -96,13 +96,18 @@ impl Views {
         self.of.iter().any(|(s, t)| self.one(t, table) && schema.is_none_or(|schema| self.one(s, schema)))
     }
 
+    /// Whether `table` is a view in `schema`, or in the session's database where it is `None`.
+    pub(crate) fn table(&self, schema: Option<&str>, table: &str) -> bool {
+        self.viewed(schema.or(self.own.as_ref().map(crate::mysql_names::Current::name)), table)
+    }
+
     /// Whether a table a statement names is a view: one of its name in the schema the name gives,
     /// or the session's database where it gives none.
     pub(crate) fn names(&self, name: &ast::ObjectName) -> bool {
         let parts: Option<Vec<&str>> = name.0.iter().map(|part| part.as_ident().map(|ident| ident.value.as_str())).collect();
         match parts.as_deref() {
-            Some([table]) => self.viewed(self.own.as_ref().map(crate::mysql_names::Current::name), table),
-            Some([.., schema, table]) => self.viewed(Some(*schema), table),
+            Some([table]) => self.table(None, table),
+            Some([.., schema, table]) => self.table(Some(*schema), table),
             _ => false,
         }
     }
@@ -597,7 +602,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     // The labels of the ENUM and SET columns a column reads through derived tables, WITH queries
     // and UNIONs, which the prepare does not give (`mysql_labels`).
     let traced_labels = match &parsed {
-        Some(Statement::Query(q)) => crate::mysql_labels::columns(q, &raw, host)?,
+        Some(Statement::Query(q)) => crate::mysql_labels::columns(q, &raw, views.as_ref(), host)?,
         _ => Vec::new(),
     };
     // The constants each column holds, where the query writes nothing else into it.
