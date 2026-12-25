@@ -31,9 +31,9 @@ pub fn any_of(each: impl IntoIterator<Item = Option<Vec<Literal>>>) -> Option<Ve
     Some(out)
 }
 
-/// Whether two lists, each without a repeat, hold the same values, in any order.
+/// Whether two lists hold the same values, in any order.
 pub fn same_values(a: &[Literal], b: &[Literal]) -> bool {
-    a.len() == b.len() && (a == b || a.iter().collect::<HashSet<_>>() == b.iter().collect())
+    a == b || a.iter().collect::<HashSet<_>>() == b.iter().collect()
 }
 
 /// What each of a statement's result columns holds, in order: the values it is one of, NULL aside, where

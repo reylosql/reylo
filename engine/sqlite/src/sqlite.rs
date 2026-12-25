@@ -2194,8 +2194,8 @@ impl Analyzer<'_> {
             "string" | "integer" | "float" | "truefalse" if self.stored.get() => Some(Vec::new()),
             // What an expression is compared by is the collation of a column or of a COLLATE anywhere in it, a
             // CASE's condition included.
+            _ if self.stored.get() && collates(n) => None,
             "column" if self.stored.get() && n.coll.as_deref().is_some_and(|c| !c.eq_ignore_ascii_case("BINARY")) => None,
-            "collate" | "case" if self.stored.get() => None,
             "string" => Some(vec![Literal::Text(n.value.clone()?)]),
             "integer" | "float" => Some(vec![Literal::Number(n.value.clone()?)]),
             "truefalse" => Some(vec![Literal::Boolean(n.value.as_deref()?.eq_ignore_ascii_case("true"))]),
@@ -2213,7 +2213,6 @@ impl Analyzer<'_> {
             "column" => self.column_values(n, scope),
             _ => match self.builtin_name(n)? {
                 "coalesce" | "ifnull" | "min" | "max" => each(&mut n.args.iter()),
-                _ if self.stored.get() => None,
                 "nullif" | "likely" | "unlikely" | "likelihood" => each(&mut n.args.iter().take(1)),
                 "iif" | "if" => each(&mut iif_values(n.args.len()).into_iter().filter_map(|i| n.args.get(i))),
                 _ => None,
@@ -3844,7 +3843,7 @@ impl Analyzer<'_> {
                     note(left, value, n.op == "in");
                 }
                 if n.op == "in" {
-                    taken(left, &|| any_of(n.list.iter().map(|value| self.stored_values(value, scope))));
+                    taken(left, &|| self.read_stored(&|| any_of(n.list.iter().map(|value| self.values(value, scope)))));
                 }
             }
             ("in", Some(left), _) => taken(left, &|| self.read_stored(&|| self.select_values(n.select.as_deref()?, 0, scope))),
@@ -5489,6 +5488,11 @@ fn clauses_call(sel: &Sel, found: &dyn Fn(&Node) -> bool) -> bool {
         || sel.where_.iter().chain(&sel.group_by).chain(sel.having.iter()).chain(&sel.order_by).chain(sel.limit.iter()).chain(sel.offset.iter()).any(|n| node_calls(n, found))
 }
 
+/// Whether a COLLATE stands anywhere in an expression, outside its subqueries.
+fn collates(n: &Node) -> bool {
+    n.op == "collate" || n.left.iter().chain(&n.right).map(|x| &**x).chain(&n.list).chain(&n.args).any(collates)
+}
+
 /// [`select_calls`], of an expression.
 fn node_calls(n: &Node, found: &dyn Fn(&Node) -> bool) -> bool {
     found(n)
@@ -6894,7 +6898,7 @@ mod tests {
         .map(String::from);
         // How many of each parameter's values the statement compares it with.
         let taken = |sql: &str| analyze_ddl(sql, &ddl, &Extras::default()).analysis.params.iter().map(|p| p.compared.as_ref().map_or(0, Vec::len)).collect::<Vec<_>>();
-        for test in ["status = :s", ":s = status", "status != :s", "status is :s", "status is not :s", "status > :s", "status in (:s)", "status not in (:s, 'open')", "status between :s and 'x'", "case status when :s then 1 end", "(id, status) > (1, :s)", "coalesce(was, status) = :s", "(select max(status) from orders) = :s", "id in (select id from v where s = :s)", "exists (select 1 from loose l where l.id = orders.id and orders.status = :s)", ":s in (status, was)", ":s in (select status from orders)", "coalesce(was, 'open') = :s"] {
+        for test in ["status = :s", ":s = status", "status != :s", "status is :s", "status is not :s", "status > :s", "status in (:s)", "status not in (:s, 'open')", "status between :s and 'x'", "case status when :s then 1 end", "(id, status) > (1, :s)", "coalesce(was, status) = :s", "(select max(status) from orders) = :s", "id in (select id from v where s = :s)", "exists (select 1 from loose l where l.id = orders.id and orders.status = :s)", ":s in (status, was)", ":s in (select status from orders)", "coalesce(was, 'open') = :s", ":s in (status, 'open')", "case when note is null then status else was end = :s", "nullif(status, 'open') = :s"] {
             assert_eq!(taken(&format!("select id from orders where {test}")), [2], "{test}");
         }
         assert_eq!(taken("with a as (select s from v union all select was from orders) select s from a where s = :s"), [2]);
