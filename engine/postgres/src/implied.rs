@@ -13,7 +13,7 @@ use crate::infer::{builtin_name, Trust};
 use crate::levels::{Columns, Level};
 use crate::pgtypes::oid;
 use crate::resolution::{Kind, Operand};
-use reylo_engine_core::implied::{held, implied, Condition};
+use reylo_engine_core::implied::{self as rules, held, implied, Condition};
 use reylo_engine_core::literal::Literal;
 use syntax::postgres::protobuf::{self, node::Node as NodeEnum, Node};
 
@@ -198,6 +198,27 @@ fn check(text: &str, conditions: &Conditions) -> Option<Condition> {
     let parsed = crate::stack::view(&format!("SELECT 1 WHERE {text}")).ok()?;
     let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
     Some(conditions.read(select.where_clause.as_deref()?))
+}
+
+/// The values the CHECKs of `relation` list for each of its columns that holds a `text`, a `varchar` or a
+/// whole number, by its name. A `char` pads what it lists.
+pub(crate) fn listed(columns: &Columns, relation: &str, trust: &Trust) -> Vec<(String, Vec<Literal>)> {
+    let ty = |column: &str| columns.type_of(relation, column).filter(|ty| matches!(*ty, oid::TEXT | oid::VARCHAR | oid::INT2 | oid::INT4 | oid::INT8));
+    let stored = Conditions { trust, column: &|node| typed(node, &ty, &bare) };
+    let checks: Vec<Condition> = columns.listing(relation).iter().filter_map(|text| check(text, &stored)).collect();
+    rules::listed(&checks, |_, _| true).into_iter().map(|(column, values)| (column.to_string(), values)).collect()
+}
+
+/// Which of `values`, a column's of type `ty`, a row that passed every one of `tests` may hold in it,
+/// where `reads` tells the column's name from another's ([`rules::passing`]).
+pub(crate) fn passing(values: Vec<Literal>, tests: &[&Node], ty: u32, trust: &Trust, reads: &dyn Fn(&Node) -> bool) -> Vec<Literal> {
+    let column = |node: &Node| {
+        let read = compared(node);
+        (reads(read) && (std::ptr::eq(read, node) || matches!(ty, oid::TEXT | oid::VARCHAR))).then(|| (String::new(), ty))
+    };
+    let tested = Conditions { trust, column: &column };
+    let facts: Vec<Condition> = tests.iter().map(|test| tested.read(test)).collect();
+    rules::passing("", values, &facts)
 }
 
 /// The columns the CHECKs of each table of a FROM hold to a value in the rows `tests` keep, each

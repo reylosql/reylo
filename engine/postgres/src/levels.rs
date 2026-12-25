@@ -32,9 +32,10 @@ use std::collections::HashMap;
 /// (`posts`, `app.posts`): the first two columns of [`crate::cardinality::COLUMNS_QUERY`]'s rows,
 /// and the third, each column's type (a domain's by its base type), where the host gave it. A
 /// relation that is missing is one whose columns are not known. Then the CHECKs of the seventh,
-/// which every row a scan of the relation reads passed ([`crate::implied`]).
+/// which every row a scan of the relation reads passed ([`crate::implied`]): those that test a column
+/// for NULL, and those that list a column's values.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Columns(HashMap<String, Vec<String>>, HashMap<String, Vec<Option<u32>>>, HashMap<String, Vec<String>>);
+pub struct Columns(HashMap<String, Vec<String>>, HashMap<String, Vec<Option<u32>>>, HashMap<String, Vec<String>>, HashMap<String, Vec<String>>);
 
 impl Columns {
     pub fn from_rows(rows: &[Vec<Value>]) -> Columns {
@@ -43,18 +44,40 @@ impl Columns {
             let types: Vec<Option<u32>> = row.get(2)?.as_array()?.iter().map(crate::host::as_u32).collect();
             Some((crate::host::as_str(row.first()?)?.to_string(), types))
         };
-        let checked = |row: &Vec<Value>| Some((crate::host::as_str(row.first()?)?.to_string(), crate::host::as_strings(row.get(6)?)?));
-        Columns(rows.iter().filter_map(named).collect(), rows.iter().filter_map(typed).collect(), rows.iter().filter_map(checked).collect())
+        let checked = |row: &Vec<Value>, test: &str| {
+            let checks: Vec<String> = crate::host::as_strings(row.get(6)?)?.into_iter().filter(|check| check.contains(test)).collect();
+            (!checks.is_empty()).then_some((crate::host::as_str(row.first()?)?.to_string(), checks))
+        };
+        Columns(rows.iter().filter_map(named).collect(), rows.iter().filter_map(typed).collect(), rows.iter().filter_map(|row| checked(row, " NULL")).collect(), rows.iter().filter_map(|row| checked(row, "= ANY (")).collect())
     }
 
     /// Whether a CHECK of a relation may hold a column to a value.
     pub(crate) fn checked(&self) -> bool {
-        self.2.values().any(|checks| !checks.is_empty())
+        !self.2.is_empty()
     }
 
-    /// The CHECKs of `relation` every row a scan of it reads passed, as the server prints them.
+    /// The CHECKs of `relation` that test a column for NULL, which every row a scan of it reads passed,
+    /// as the server prints them.
     pub(crate) fn checks(&self, relation: &str) -> &[String] {
         self.2.get(relation).map_or(&[], Vec::as_slice)
+    }
+
+    /// And those that list a column's values.
+    pub(crate) fn listing(&self, relation: &str) -> &[String] {
+        self.3.get(relation).map_or(&[], Vec::as_slice)
+    }
+
+    /// The columns of the relations of `other` this holds none of.
+    pub(crate) fn merge(&mut self, other: Columns) {
+        for (relation, names) in other.0 {
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.0.entry(relation) {
+                let relation = entry.key().clone();
+                self.1.extend(other.1.get(&relation).map(|types| (relation.clone(), types.clone())));
+                self.2.extend(other.2.get(&relation).map(|checks| (relation.clone(), checks.clone())));
+                self.3.extend(other.3.get(&relation).map(|checks| (relation.clone(), checks.clone())));
+                entry.insert(names);
+            }
+        }
     }
 
     pub fn insert(&mut self, relation: impl Into<String>, columns: Vec<String>) {
@@ -71,14 +94,14 @@ impl Columns {
         self.type_at(relation, position)
     }
 
-    fn type_at(&self, relation: &str, position: usize) -> Option<u32> {
+    pub(crate) fn type_at(&self, relation: &str, position: usize) -> Option<u32> {
         self.1.get(relation)?.get(position).copied().flatten()
     }
 }
 
 impl<R: Into<String>, C: Into<String>> FromIterator<(R, Vec<C>)> for Columns {
     fn from_iter<I: IntoIterator<Item = (R, Vec<C>)>>(iter: I) -> Self {
-        Columns(iter.into_iter().map(|(r, c)| (r.into(), c.into_iter().map(Into::into).collect())).collect(), HashMap::new(), HashMap::new())
+        Columns(iter.into_iter().map(|(r, c)| (r.into(), c.into_iter().map(Into::into).collect())).collect(), HashMap::new(), HashMap::new(), HashMap::new())
     }
 }
 
@@ -173,6 +196,11 @@ impl Withs {
         out
     }
 
+    /// The first `count` queries of the scope: what the query after them sees.
+    pub(crate) fn first(&self, count: usize) -> Withs {
+        Withs(self.0[..count.min(self.0.len())].to_vec())
+    }
+
     /// The scope under WITH queries of these names whose columns are not known.
     pub fn unknown(names: impl IntoIterator<Item = String>) -> Withs {
         Withs(names.into_iter().map(|name| (name, Shown::unknown())).collect())
@@ -208,6 +236,28 @@ pub struct Level {
     /// The FROMs of every query around this one, where the caller knows them all ([`Level::within`]):
     /// what says a bare name no FROM in scope has a column of is an item's whole row.
     outside: Option<Vec<Level>>,
+}
+
+/// The items of a FROM as the statement writes them, in the order [`Level::of`] holds them: a join is
+/// its two sides', beside the name its `USING (…) AS` gives, and one under an alias is an item itself.
+pub(crate) fn items(from: &[Node]) -> Vec<&Node> {
+    fn each<'n>(item: &'n Node, out: &mut Vec<&'n Node>) {
+        match item.node.as_ref() {
+            Some(NodeEnum::JoinExpr(j)) if j.alias.is_none() => {
+                if j.join_using_alias.is_some() {
+                    out.push(item);
+                }
+                for side in [&j.larg, &j.rarg] {
+                    side.as_deref().into_iter().for_each(|side| each(side, out));
+                }
+            }
+            Some(NodeEnum::RangeTableSample(t)) => t.relation.as_deref().into_iter().for_each(|relation| each(relation, out)),
+            _ => out.push(item),
+        }
+    }
+    let mut out = Vec::new();
+    from.iter().for_each(|item| each(item, &mut out));
+    out
 }
 
 impl Level {
@@ -350,12 +400,32 @@ impl Level {
 
     /// The base relation and live column position, never a WITH query or derived table.
     pub(crate) fn source_of(&self, qualifier: &[&str], column: &str) -> Option<(&str, usize)> {
+        let (item, position) = self.shown_at(qualifier, column)?;
+        Some((item.relation.as_deref()?, position))
+    }
+
+    /// The item a column reference reads, by its place among [`items`], and which of the columns that
+    /// item shows it is.
+    pub(crate) fn place_of(&self, qualifier: &[&str], column: &str) -> Option<(usize, usize)> {
+        let (item, position) = self.shown_at(qualifier, column)?;
+        Some((self.place(item)?, position))
+    }
+
+    fn shown_at(&self, qualifier: &[&str], column: &str) -> Option<(&Item, usize)> {
         let item = if qualifier.is_empty() { self.reader(column)? } else { self.qualified(qualifier)? };
-        let relation = item.relation.as_deref()?;
         if !item.shown.exact { return None }
         let mut positions = item.shown.names.iter().enumerate().filter(|(_, n)| n.as_deref() == Some(column));
         let (position, _) = positions.next()?;
-        positions.next().is_none().then_some((relation, position))
+        positions.next().is_none().then_some((item, position))
+    }
+
+    fn place(&self, item: &Item) -> Option<usize> {
+        self.items.iter().position(|i| std::ptr::eq(i, item))
+    }
+
+    /// The catalog relation the item at `place` among [`items`] is, never a WITH query or derived table.
+    pub(crate) fn relation_at(&self, place: usize) -> Option<&str> {
+        self.items.get(place)?.relation.as_deref()
     }
 
     fn qualified(&self, qualifier: &[&str]) -> Option<&Item> {
@@ -449,6 +519,11 @@ impl Level {
     /// The same expansion by base relation, keeping a place for every derived column.
     pub(crate) fn star_sources(&self, qualifier: &[&str]) -> Option<Vec<(Option<&str>, usize)>> {
         Some(self.star_fields(qualifier)?.into_iter().map(|(item, position)| (item.relation.as_deref(), position)).collect())
+    }
+
+    /// The same expansion by each column's item, as [`Level::place_of`] gives it.
+    pub(crate) fn star_places(&self, qualifier: &[&str]) -> Option<Vec<(usize, usize)>> {
+        self.star_fields(qualifier)?.into_iter().map(|(item, position)| Some((self.place(item)?, position))).collect()
     }
 
     fn star_fields(&self, qualifier: &[&str]) -> Option<Vec<(&Item, usize)>> {

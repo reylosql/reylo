@@ -18,6 +18,20 @@ pub enum Literal {
     Boolean(bool),
 }
 
+/// The values an expression holds that is one of several, each with its own: every value of any, once,
+/// or `None` where one's are not all known.
+pub fn any_of(each: impl IntoIterator<Item = Option<Vec<Literal>>>) -> Option<Vec<Literal>> {
+    let mut out: Vec<Literal> = Vec::new();
+    for values in each {
+        for value in values? {
+            if !out.contains(&value) {
+                out.push(value);
+            }
+        }
+    }
+    Some(out)
+}
+
 /// The longest canonical text a literal is written in: past it (`1e99999`, which a decimal holds),
 /// the type keeps every value rather than list one of a hundred thousand digits.
 const LONGEST: usize = 1000;

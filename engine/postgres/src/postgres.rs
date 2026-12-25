@@ -1211,6 +1211,8 @@ struct Engine<'a> {
     /// view's columns, so they are settled from this statement instead. Not a materialized
     /// view's: its rows are those the statement returned at its last REFRESH.
     views: RefCell<HashMap<u32, String>>,
+    /// Those of the views the statement reads, and of the ones those read, by the name each goes by there.
+    definitions: RefCell<HashMap<String, String>>,
     /// The WITH queries being settled, outermost first: the statement text of each, the output
     /// positions taken as nullable for a read from inside itself, and whether such a read happened.
     with_stack: RefCell<Vec<(String, HashSet<usize>, bool)>>,
@@ -1318,7 +1320,7 @@ struct Nullable {
 
 impl<'a> Engine<'a> {
     fn new(host: &'a Host<'a>, session: &'a Session) -> Engine<'a> {
-        Engine { host, session, identities: RefCell::new(HashMap::new()), registry: RefCell::new(TypeRegistry::with_builtins()), relations: RefCell::new(HashMap::new()), columns_by_name: RefCell::new(HashMap::new()), oids_by_name: RefCell::new(HashMap::new()), stored: RefCell::new(HashSet::new()), column_types: RefCell::new(HashMap::new()), written_facts: RefCell::new(HashMap::new()), views: RefCell::new(HashMap::new()), with_stack: RefCell::new(Vec::new()), probed: RefCell::new(HashSet::new()), prewarmed: RefCell::new(HashSet::new()), probing: RefCell::new(Vec::new()), probe_calls: Cell::new(0), settled: RefCell::new(HashMap::new()), assumptions: Cell::new(0), casts: RefCell::new(Vec::new()), pinned: Cell::new(false), written: RefCell::new(HashMap::new()), written_values: RefCell::new(HashMap::new()), comments: RefCell::new(Comments::default()), limits: Cell::new(Limits { probes: MAX_PROBES, calls: MAX_PROBE_CALLS }), written_rows: RefCell::new(None), edited: Cell::new(false), column_oids: RefCell::new(Vec::new()), belied: RefCell::new(Vec::new()) }
+        Engine { host, session, identities: RefCell::new(HashMap::new()), registry: RefCell::new(TypeRegistry::with_builtins()), relations: RefCell::new(HashMap::new()), columns_by_name: RefCell::new(HashMap::new()), oids_by_name: RefCell::new(HashMap::new()), stored: RefCell::new(HashSet::new()), column_types: RefCell::new(HashMap::new()), written_facts: RefCell::new(HashMap::new()), views: RefCell::new(HashMap::new()), definitions: RefCell::new(HashMap::new()), with_stack: RefCell::new(Vec::new()), probed: RefCell::new(HashSet::new()), prewarmed: RefCell::new(HashSet::new()), probing: RefCell::new(Vec::new()), probe_calls: Cell::new(0), settled: RefCell::new(HashMap::new()), assumptions: Cell::new(0), casts: RefCell::new(Vec::new()), pinned: Cell::new(false), written: RefCell::new(HashMap::new()), written_values: RefCell::new(HashMap::new()), comments: RefCell::new(Comments::default()), limits: Cell::new(Limits { probes: MAX_PROBES, calls: MAX_PROBE_CALLS }), written_rows: RefCell::new(None), edited: Cell::new(false), column_oids: RefCell::new(Vec::new()), belied: RefCell::new(Vec::new()) }
     }
 
     fn run(&self, sql: &str, lexed: &Lexed, marked: &[String]) -> Lazy<Analysis> {
@@ -1433,6 +1435,7 @@ impl<'a> Engine<'a> {
             merge_keys(&mut catalog, build_catalog(operators, rows));
         }
         *self.belied.borrow_mut() = crate::bodies::belied_labels(&mut catalog, self.host)?;
+        self.definitions.borrow_mut().clone_from(&view_definitions);
         catalog.views = view_definitions;
         catalog.not_null = self.not_null_columns();
         catalog.param_types = raw.params.clone();
@@ -1473,8 +1476,8 @@ impl<'a> Engine<'a> {
         let mut unresolved = Vec::new();
         let mut columns = Vec::with_capacity(described.columns.len());
         let comments = self.comments.borrow();
-        // The constants each column holds, where the statement writes them ([`crate::literals`]).
-        let literals = crate::literals::columns(&rewritten.sql).filter(|l| l.len() == described.columns.len()).unwrap_or_default();
+        // The values each column holds, where they are all known ([`crate::literals`]).
+        let literals = self.values(&rewritten.sql, &trust, &catalog.columns).filter(|l| l.len() == described.columns.len()).unwrap_or_default();
         for (position, (col, shaped)) in described.columns.iter().zip(shaped).enumerate() {
             let (ty, nullable) = match shaped {
                 Some(shaped) => {
@@ -2321,6 +2324,15 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// The values each result column of `sql` holds ([`crate::literals::columns`]).
+    fn values(&self, sql: &str, trust: &Trust, columns: &Columns) -> Option<Vec<Option<Vec<Literal>>>> {
+        let written = match self.written_rows.borrow().as_ref().filter(|rows| !rows.targets.is_empty()) {
+            Some(rows) => self.oids_by_name.borrow().iter().filter(|(_, oid)| rows.targets.contains_key(oid)).map(|(name, _)| name.clone()).collect(),
+            None => HashSet::new(),
+        };
+        crate::literals::columns(sql, crate::literals::Reads { columns, views: &self.definitions.borrow(), written: &written, trust })
+    }
+
     /// The JSON shapes `sql`'s own constructors build, with the describes of the probes they read
     /// and the JSON each probe column reads from a WITH query or a derived table ([`Engine::built`]).
     fn shapes(&self, sql: &str, trust: &Trust, columns: &Columns, params: &[u32], depth: usize) -> Lazy<(jsonshape::Plan, Vec<Option<jsonshape::Outcome>>)> {
@@ -2380,7 +2392,7 @@ impl<'a> Engine<'a> {
                     Vec::new()
                 }
             };
-            let constants = crate::literals::columns(text).filter(|c| c.len() == d.columns.len()).unwrap_or_default();
+            let constants = self.values(text, trust, columns).filter(|c| c.len() == d.columns.len()).unwrap_or_default();
             outcomes.push(Some(jsonshape::Outcome { columns: d.columns, outer_join, present, built, constants }));
         }
         if pending {
@@ -5628,6 +5640,7 @@ fn sorted(mut names: Vec<String>) -> Vec<String> {
 /// knows of functions, added to `into`: those of the tables a view reads and the functions it
 /// calls.
 fn merge_keys(into: &mut Catalog, from: Catalog) {
+    into.columns.merge(from.columns);
     for (rel, keys) in from.unique_keys {
         into.unique_keys.entry(rel).or_insert(keys);
     }

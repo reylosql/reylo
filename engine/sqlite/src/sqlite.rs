@@ -18,8 +18,8 @@ use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, Target};
 use crate::sqlite_tree::{self as tree, From, Node, Sel, TableInfo, Tree};
 use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StringType, TupleType, Type};
-use reylo_engine_core::implied::{held, implied, Condition};
-use reylo_engine_core::literal::{narrow, narrow_inside, Literal};
+use reylo_engine_core::implied::{self, held, implied, passing, Condition};
+use reylo_engine_core::literal::{any_of, narrow, narrow_inside, Literal};
 
 /// What the analysis reasons in: a value's storage class by the affinity name SQLite gives it
 /// (`integer`, `real`, `text`, `blob`, `numeric`; `int8` for a value a column declared 64 bits wide
@@ -354,7 +354,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     }
     // The parameters cast to `nullable(…)`, by the `?n` the tree names each by.
     let nullable_params: HashSet<String> = lexed.params.iter().enumerate().filter(|(_, name)| marked.contains(name)).map(|(k, _)| format!("?{}", k + 1)).collect();
-    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), parsed: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), own_document: std::cell::Cell::new(false), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()), varying_columns: std::cell::RefCell::new(HashMap::new()), groups: groups(&t), keyed: std::cell::RefCell::new(HashMap::new()), derived: std::cell::RefCell::new(HashMap::new()) };
+    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), parsed: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), own_document: std::cell::Cell::new(false), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()), varying_columns: std::cell::RefCell::new(HashMap::new()), groups: groups(&t), keyed: std::cell::RefCell::new(HashMap::new()), wheres: std::cell::OnceCell::new(), derived: std::cell::RefCell::new(HashMap::new()) };
     let a = Analyzer { nullable_values: a.bare_nullable().into_iter().chain(a.nullable_params.iter().cloned()).collect(), ..a };
     // A command (DDL, a PRAGMA, a transaction's control) has no tree to read: SQLite's prepare
     // says what it takes and returns, and nothing says where a column comes from, so each is of
@@ -942,35 +942,6 @@ fn descriptor(ty: &Ty, declared: Option<&str>, computed: bool, exact: bool) -> T
         Ty::Json { schema: None } => Type::json(),
         Ty::Constant { .. } => content(ty),
         Ty::Unknown => Type::unknown(),
-    }
-}
-
-/// The values an expression is one of, where it writes them all: a string, which SQLite reads as
-/// written, a number in decimal, `TRUE` and `FALSE`, a number's negation, and a `CASE` whose every
-/// result is one, through a unary plus and a `COLLATE`. NULL is none.
-fn literals_of(n: &Node) -> Option<Vec<Literal>> {
-    match n.op.as_str() {
-        "null" => Some(Vec::new()),
-        "string" => Some(vec![Literal::Text(n.value.clone()?)]),
-        "integer" | "float" => Some(vec![Literal::Number(n.value.clone()?)]),
-        "truefalse" => Some(vec![Literal::Boolean(n.value.as_deref()?.eq_ignore_ascii_case("true"))]),
-        "neg" => match literals_of(n.left.as_deref()?)?.as_slice() {
-            [Literal::Number(v)] => Some(vec![Literal::Number(match v.strip_prefix('-') {
-                Some(positive) => positive.to_string(),
-                None => format!("-{v}"),
-            })]),
-            _ => None,
-        },
-        "pos" | "collate" => literals_of(n.left.as_deref()?),
-        "case" => {
-            // `list` alternates WHEN and THEN; an odd tail is the ELSE.
-            let mut values = Vec::new();
-            for pair in n.list.chunks(2) {
-                values.extend(literals_of(pair.last()?)?);
-            }
-            Some(values)
-        }
-        _ => None,
     }
 }
 
@@ -1595,6 +1566,8 @@ struct Analyzer<'a> {
     /// with, or writes it whole to, a column that has one, by the parameter's node
     /// ([`Analyzer::note_compared`]); the parameters' walk takes each as it finds the place.
     keyed: std::cell::RefCell<HashMap<usize, String>>,
+    /// The WHERE of each SELECT arm, by its FROM ([`Analyzer::wheres`]).
+    wheres: std::cell::OnceCell<HashMap<*const From, &'a Node>>,
     /// Column `k` of a subquery, a view or a WITH query as a reference reads it
     /// ([`Analyzer::derived_column`]), by the SELECT's node, `k` and the cursors around it that are
     /// NULL to it ([`Analyzer::around`]). It starts empty once the parameters are typed, and in each
@@ -2164,62 +2137,99 @@ impl Analyzer<'_> {
             return returning.iter().map(|c| self.values(&c.expr, &Vec::new())).collect();
         }
         let (Some(sel), None) = (&t.statement, &t.dml) else { return Vec::new() };
-        (0..sel.columns.len()).map(|i| self.select_values(sel, i, &Vec::new(), &|e, scope| self.values(e, scope))).collect()
+        (0..sel.columns.len()).map(|i| self.select_values(sel, i, &Vec::new())).collect()
     }
 
-    /// Column `i` of a select's values, `of` each arm's expression.
-    fn select_values(&self, sel: &Sel, i: usize, scope: &ScopeStack, of: &dyn Fn(&Node, &ScopeStack) -> Option<Vec<Literal>>) -> Option<Vec<Literal>> {
-        let mut values = Vec::new();
-        let mut arms: Vec<&Sel> = sel.arms().collect();
+    /// Column `i` of a select's values, each arm's.
+    fn select_values(&self, sel: &Sel, i: usize, scope: &ScopeStack) -> Option<Vec<Literal>> {
+        let mut arms: Vec<&Sel> = sel.arms().filter(|arm| arm.prior.is_none() || !matches!(arm.op.as_deref(), Some("intersect" | "except"))).collect();
         arms.reverse();
-        for (k, arm) in arms.iter().enumerate() {
-            if k > 0 && matches!(arm.op.as_deref(), Some("intersect" | "except")) {
-                continue;
-            }
+        any_of(arms.into_iter().flat_map(|arm| {
             let mut inner = scope.clone();
             inner.push(&arm.from);
-            for e in std::iter::once(arm.columns.get(i).map(|c| &c.expr)).chain(arm.rows.iter().map(|row| row.get(i))) {
-                values.extend(of(e?, &inner)?);
-            }
-        }
-        Some(values)
+            std::iter::once(arm.columns.get(i).map(|c| &c.expr)).chain(arm.rows.iter().map(|row| row.get(i))).map(|e| self.values(e?, &inner)).collect::<Vec<_>>()
+        }))
     }
 
-    /// The values an expression is one of: the constants the statement writes ([`literals_of`]), or
-    /// those a CHECK keeps the column it reads to ([`Analyzer::listed`]).
+    /// The values an expression is one of, NULL aside, where they are all known. A constant the statement
+    /// writes is itself: a string, which SQLite reads as written, a number in decimal, `TRUE`, `FALSE`
+    /// and a number's negation. A column is each value a CHECK keeps it to ([`Analyzer::column_values`]).
+    /// A `CASE`, a scalar subquery and a function that hands back one of its arguments, `min` and `max`
+    /// among them, is one of the values it picks from, and a unary plus and a `COLLATE` what they are of.
     fn values(&self, n: &Node, scope: &ScopeStack) -> Option<Vec<Literal>> {
-        literals_of(n).or_else(|| self.column_values(n, scope))
+        let each = |nodes: &mut dyn Iterator<Item = &Node>| any_of(nodes.map(|x| self.values(x, scope)));
+        match n.op.as_str() {
+            "null" => Some(Vec::new()),
+            "string" => Some(vec![Literal::Text(n.value.clone()?)]),
+            "integer" | "float" => Some(vec![Literal::Number(n.value.clone()?)]),
+            "truefalse" => Some(vec![Literal::Boolean(n.value.as_deref()?.eq_ignore_ascii_case("true"))]),
+            "neg" => match self.values(n.left.as_deref()?, scope)?.as_slice() {
+                [Literal::Number(v)] => Some(vec![Literal::Number(match v.strip_prefix('-') {
+                    Some(positive) => positive.to_string(),
+                    None => format!("-{v}"),
+                })]),
+                _ => None,
+            },
+            "pos" | "collate" => self.values(n.left.as_deref()?, scope),
+            // `list` alternates WHEN and THEN; an odd tail is the ELSE.
+            "case" => each(&mut n.list.chunks(2).filter_map(<[Node]>::last)),
+            "select" => self.select_values(n.select.as_deref()?, 0, scope),
+            "column" => self.column_values(n, scope),
+            _ => match self.builtin_name(n)? {
+                "coalesce" | "ifnull" | "min" | "max" => each(&mut n.args.iter()),
+                "nullif" | "likely" | "unlikely" | "likelihood" => each(&mut n.args.iter().take(1)),
+                "iif" | "if" => each(&mut iif_values(n.args.len()).into_iter().filter_map(|i| n.args.get(i))),
+                _ => None,
+            },
+        }
     }
 
-    /// The values a CHECK keeps a column to, read through subqueries, views and WITH queries that
-    /// read it as it is.
+    /// The values a CHECK keeps a column to, or those the subquery, the view or the WITH query it is a
+    /// column of gives it, but the ones the WHERE of the SELECT that reads it is FALSE of ([`passing`]).
+    /// SQLite may compute a column that is not stable again after the WHERE tested it
+    /// ([`Analyzer::stable`]).
     fn column_values(&self, n: &Node, scope: &ScopeStack) -> Option<Vec<Literal>> {
-        if n.op != "column" || n.rowid || !n.merged_from.is_empty() {
+        if n.rowid || !n.merged_from.is_empty() {
             return None;
         }
-        if let Some((at, f)) = scope.iter().enumerate().rev().find_map(|(at, froms)| Some((at, froms.iter().find(|f| f.cursor == n.cursor)?))) {
-            if let Some(sub) = f.subquery.as_deref() {
-                let index = usize::try_from(n.index).ok().filter(|_| !reads_itself(sub))?;
-                return self.select_values(sub, index, &scope[..at].to_vec(), &|e, scope| self.column_values(e, scope));
-            }
-            if f.recursive || f.tab_func || f.virtual_ {
-                return None;
-            }
-        }
-        self.listed(n.table.as_deref()?, n.column.as_deref()?)
+        let Some((at, f)) = scope.iter().enumerate().rev().find_map(|(at, froms)| Some((at, froms.iter().find(|f| f.cursor == n.cursor)?))) else {
+            return self.listed(n.table.as_deref()?, n.column.as_deref()?);
+        };
+        let values = match f.subquery.as_deref() {
+            Some(sub) => self.select_values(sub, usize::try_from(n.index).ok().filter(|_| !reads_itself(sub))?, &scope[..at].to_vec())?,
+            None if f.recursive || f.tab_func || f.virtual_ => return None,
+            None => self.listed(n.table.as_deref()?, n.column.as_deref()?)?,
+        };
+        let tests = self.wheres().get(&scope[at].as_ptr()).filter(|_| self.stable_column(n, scope));
+        let read = |x: &Node| (x.op == "column" && x.cursor == n.cursor && x.index == n.index).then(String::new);
+        let facts: Vec<Condition> = conjuncts(tests.copied()).into_iter().filter(|t| !t.outer_on).map(|t| condition(t, &read)).collect();
+        Some(passing("", values, &facts))
     }
 
-    /// The strings the CHECKs of a table keep a column of it to, each in every list. The column has
-    /// TEXT affinity, which stores a number as text, and compares strings byte by byte: NOCASE lets
-    /// `'OPEN'` into a list of `'open'`, and RTRIM `'open '`.
+    /// The WHERE of each SELECT arm that has one, by its FROM.
+    fn wheres(&self) -> &HashMap<*const From, &Node> {
+        self.wheres.get_or_init(|| {
+            let mut out = HashMap::new();
+            self.tree.each_arm(&mut |arm| out.extend(arm.where_.as_ref().map(|tests| (arm.from.as_ptr(), tests))));
+            out
+        })
+    }
+
+    /// The strings or the whole numbers the CHECKs of a table keep a column of it to, each in every
+    /// list. A column of TEXT affinity stores a number as text, and compares strings byte by byte: NOCASE
+    /// lets `'OPEN'` into a list of `'open'`, and RTRIM `'open '`. One of INTEGER or NUMERIC affinity
+    /// stores the text or the REAL of a whole number as the number.
     fn listed(&self, table: &str, column: &str) -> Option<Vec<Literal>> {
-        let exact = |n: &Node| n.affinity.as_deref() == Some("text") && !n.generated && n.coll.as_deref().is_none_or(|c| c.eq_ignore_ascii_case("BINARY"));
+        let text = match self.column_info(table, column)?.affinity.as_str() {
+            "text" => true,
+            "integer" | "numeric" => false,
+            _ => return None,
+        };
+        let exact = |n: &Node| !n.generated && (!text || n.coll.as_deref().is_none_or(|c| c.eq_ignore_ascii_case("BINARY")));
         let own = |n: &Node| n.column.clone().filter(|c| c.eq_ignore_ascii_case(column) && exact(n));
         let checks: Vec<Condition> = self.tree.tables.get(table)?.checks.iter().map(|c| condition(c, &own)).collect();
-        // A list with a number in it, which the column holds as text, is no list of these strings.
-        let mut lists = checks.iter().flat_map(Condition::lists).filter(|list| list.iter().all(|v| matches!(v, Literal::Text(_))));
-        let first = lists.next()?.to_vec();
-        Some(lists.fold(first, |kept, list| kept.into_iter().filter(|v| list.contains(v)).collect()))
+        // A list with a number in it, which a TEXT column holds as text, is no list of its strings.
+        implied::listed(&checks, |_, list| list.iter().all(|v| matches!(v, Literal::Text(_)) == text)).pop().map(|(_, values)| values)
     }
 
     /// Per result column, whether it is a truth value ([`SqliteAnalysis::booleans`]).
@@ -3618,7 +3628,8 @@ impl Analyzer<'_> {
                 if let Some(id) = written.and_then(|c| identity(Some(c.affinity.as_str()), c.key.as_ref())) {
                     self.keyed.borrow_mut().insert(v as *const Node as usize, id);
                 }
-                if let Some(list) = listing.zip(column).and_then(|(dml, column)| self.listed(&dml.table, column)) {
+                // A list of whole numbers leaves the parameter a number, as a flag's `Number(on)` is.
+                if let Some(list) = listing.zip(column).and_then(|(dml, column)| self.listed(&dml.table, column)).filter(|list| list.iter().all(|v| matches!(v, Literal::Text(_)))) {
                     kept.entry(name.clone()).and_modify(|known| known.retain(|v| list.contains(v))).or_insert(list);
                 }
             }
