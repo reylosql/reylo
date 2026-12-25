@@ -472,11 +472,11 @@ pub const TRUST_QUERY: &str = "WITH RECURSIVE \
     SELECT g.u, s.s FROM targets g JOIN sources s ON s.b OPERATOR(pg_catalog.=) g.b \
     UNION SELECT g.u, s.s FROM targets g JOIN pg_catalog.pg_cast c ON c.casttarget OPERATOR(pg_catalog.=) g.b AND c.castcontext OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\" \
     JOIN sources s ON s.b OPERATOR(pg_catalog.=) c.castsource \
-    UNION SELECT g.u, s.s FROM targets g JOIN arrays ga ON ga.t OPERATOR(pg_catalog.=) g.b \
-    JOIN arrays sa ON (sa.e OPERATOR(pg_catalog.=) ga.e) OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast c \
-    WHERE c.castsource OPERATOR(pg_catalog.=) sa.e AND c.casttarget OPERATOR(pg_catalog.=) ga.e AND c.castcontext OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\") \
-    JOIN sources s ON s.b OPERATOR(pg_catalog.=) sa.t \
-    WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_cast c WHERE c.castsource OPERATOR(pg_catalog.=) s.b AND c.casttarget OPERATOR(pg_catalog.=) g.b) \
+    UNION SELECT i.u, s.s FROM (SELECT g.u, g.b, ga.e FROM targets g JOIN arrays ga ON ga.t OPERATOR(pg_catalog.=) g.b \
+      UNION ALL SELECT g.u, g.b, c.castsource FROM targets g JOIN arrays ga ON ga.t OPERATOR(pg_catalog.=) g.b \
+      JOIN pg_catalog.pg_cast c ON c.casttarget OPERATOR(pg_catalog.=) ga.e AND c.castcontext OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\") i \
+    JOIN arrays sa ON sa.e OPERATOR(pg_catalog.=) i.e JOIN sources s ON s.b OPERATOR(pg_catalog.=) sa.t \
+    WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_cast c WHERE c.castsource OPERATOR(pg_catalog.=) s.b AND c.casttarget OPERATOR(pg_catalog.=) i.b) \
     UNION SELECT g.u, s.s FROM targets g JOIN sources s ON true JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) s.b \
     WHERE CASE WHEN g.u OPERATOR(pg_catalog.=) ANY ('{2277,5078}'::pg_catalog.oid[]) THEN s.b OPERATOR(pg_catalog.=) ANY (SELECT a.t FROM arrays a) \
     WHEN g.u OPERATOR(pg_catalog.=) ANY ('{2776,5079}'::pg_catalog.oid[]) THEN NOT (s.b OPERATOR(pg_catalog.=) ANY (SELECT a.t FROM arrays a)) \
