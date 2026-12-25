@@ -15,6 +15,7 @@ nested_join.sql: many () -> { id: int, n: bigint? }
 nullable_column.sql: many () -> { id: int, email: text(≤65535)? }
 outer_expression.sql: many () -> { m: bigint, label: text? }
 plain.sql: many () -> { id: int, n: bigint }
+quoted_names.sql: many () -> { tested: int, untested: int? }
 right_join.sql: many () -> { id: int?, n: bigint?, name: text(≤65535) }
 rollup.sql: many () -> { n: bigint?, c: bigint }
 union.sql: many () -> { id: int | bigint }
