@@ -510,9 +510,11 @@ Inside JSON, a `numeric` keeps its exact digits as a string, or uses your [`deci
 | Value | Inside JSON |
 | --- | --- |
 | A 64-bit integer past 2^53 | an error naming its column, since `JSON.parse` rounds it |
+| An integer past 2^53 in a column a JSON Schema `CHECK` holds | the same error; read its digits with `payload ->> 'big'` |
+| A number past 2^53 where such an integer may stand too, as in two members of a `oneOf` | the same error, since it may be that integer rounded |
 | A 64-bit integer beside a float, or a `numeric` read as a number | an error naming its column for magnitudes from 2^53 through 2^63, either sign, since it may be that integer rounded; cast to text to read it exactly |
 | Every `numeric` in an object union where any key pairs a `numeric` with an integer, a float, or (under a `decimal` codec) plain text | a JavaScript `number` for finite values (may round), or `"NaN"`, `"Infinity"`, or `"-Infinity"` for non-finite values, including `numeric`s under unshared keys; cast them to text to keep exact digits (formatted text like `uuid`, dates, or email does not trigger this) |
-| A number in untyped JSON past 2^53 | rounded by `JSON.parse` |
+| A number past 2^53 in untyped JSON, or where a JSON Schema says `"number"` | rounded by `JSON.parse` |
 | `timestamptz` | the session's time zone, not UTC |
 | `bytea` | its text in `bytea_output`, hex by default (octal escapes under `escape`) |
 | `oid` | text |
