@@ -1143,11 +1143,8 @@ fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dia
     // What may reach each leaf: a placeholder in a document is the value it is given too. It is read
     // off the text the server prepared, whose tables a placeholder may reach a leaf through.
     let flows: Vec<Vec<u8>> = texts.iter().zip(&outcomes).map(|(sql, outcome)| outcome.as_ref().map(|d| probe_flow(sql, d, dialect)).unwrap_or_default()).collect();
-    // Each projection item's shape, in the column the item is: a `*` is the columns the others leave.
-    let widths: Vec<Option<usize>> = match q.body.as_ref() {
-        SetExpr::Select(select) => select.projection.iter().map(|item| (!matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))).then_some(1)).collect(),
-        _ => Vec::new(),
-    };
+    // Each projection item's shape, in the column the item is.
+    let widths = widths(q);
     let mut targets: Vec<Option<(Type, bool)>> = vec![None; widths.len()];
     for (target, shape) in &plan.columns {
         if let Some(slot) = targets.get_mut(*target) {
@@ -2026,6 +2023,15 @@ fn branches(sql: &str, lexed: &Lexed) -> bool {
     false
 }
 
+/// How many columns each item of a SELECT's list is, a `*` as many as the others leave
+/// ([`crate::analysis::places`]).
+fn widths(q: &Query) -> Vec<Option<usize>> {
+    match q.body.as_ref() {
+        SetExpr::Select(select) => select.projection.iter().map(|item| (!matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))).then_some(1)).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The positions of the columns that are one of `calls` as NULL as its argument, an aggregate called
 /// as a window function over a frame that always holds the current row
 /// ([`crate::mysql_nulls::windowed`]) or a `bin_to_uuid` ([`crate::mysql_nulls::followed`]), and are
@@ -2041,7 +2047,11 @@ fn following_flags(q: &Query, calls: crate::mysql_nulls::Calls, count: Option<us
                 // An argument that is an aggregate whose every group holds a row (`sum(max(x)) over ()`)
                 // is as NULL as that aggregate's own argument.
                 let grouped = grouped_flags(&probe, views, host)?;
-                found.extend(follows.into_iter().filter(|&i| d.columns.get(i).is_some_and(|c| c.flags & 1 != 0) || tested.contains(&i) || grouped.contains(&i)));
+                let places = crate::analysis::places(&widths(&probe), d.columns.len());
+                found.extend(follows.into_iter().filter_map(|i| {
+                    let at = places.get(i)?.as_ref()?.start;
+                    (d.columns[at].flags & 1 != 0 || tested.contains(&i) || grouped.contains(&i)).then_some(at)
+                }));
             }
         }
     }
@@ -4916,7 +4926,7 @@ mod tests {
                 assert_eq!(rows(&sql), count, "{sql}");
             }
         }
-        // A constant still finds one row of an index on a prefix.
+        // A constant the server looks up in the index, which holds one row of its prefix.
         assert_eq!(rows("select ci from p where ci = ?"), "at_most_one");
     }
 

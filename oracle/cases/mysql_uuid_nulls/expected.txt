@@ -1,3 +1,4 @@
+aggregate_flag.sql: one () -> { uuid: varchar? }
 beside_aggregate.sql: one (n: int32) -> { id: varchar?, n: bigint }
 beside_window.sql: many () -> { parent: varchar?, total: decimal }
 both_ways.sql: many () -> { id: varchar? }
@@ -20,10 +21,14 @@ json_over_no_rows.sql: one (n: int32) -> { o: json { id: string?, n: int64 } }
 json_rolled_up.sql: many () -> { o: json { id: string?, n: int64? } }
 latest.sql: one () -> { id: varchar? }
 latest_grouped.sql: many () -> { n: int, id: varchar, parent: varchar? }
+param_flag.sql: many (swap: int32) -> { uuid: varchar }
 plain.sql: many () -> { id: varchar, swapped: varchar, kept: varchar, nested: varchar, parent: varchar? }
 rolled_up.sql: many () -> { id: varchar?, n: bigint }
 rolled_up_by_call.sql: many () -> { id: varchar?, n: bigint }
 scalar.sql: many () -> { n: int, parent: varchar? }
+starred.sql: many () -> { id: binary(=16), parent: binary(=16)?, n: int, uuid: varchar, parent_uuid: varchar? }
+starred_joined.sql: many () -> { id: binary(=16)?, parent: binary(=16)?, n: int?, uuid: varchar? }
+starred_last.sql: many () -> { parent_uuid: varchar?, uuid: varchar, id: binary(=16), parent: binary(=16)?, n: int }
 tested.sql: many () -> { parent: varchar }
 viewed.sql: many () -> { id: varchar?, parent: varchar? }
 with_query.sql: many () -> { id: varchar }

@@ -1153,12 +1153,13 @@ const WINDOW_NEVER_NULL: &[&str] = &["json_arrayagg", "json_objectagg"];
 
 /// The argument a call is as NULL as, where the server flags the call nullable whatever its argument
 /// is: `bin_to_uuid(id)` is NULL for a NULL `id` alone, since it raises an error for a value that is
-/// not 16 bytes, and it takes a NULL second argument as 0.
+/// not 16 bytes, and it takes a NULL second argument as 0. A second argument that is no plain value
+/// may hold the one aggregate of its query, which a copy without the call would lose.
 pub(crate) fn followed(e: &Expr) -> Option<&Expr> {
     let Expr::Function(f) = strip(e) else { return None };
     let ast::FunctionArguments::List(list) = &f.args else { return None };
     match list.args.as_slice() {
-        [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(id))] | [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(id)), _] if crate::mysql::builtin(f) == "bin_to_uuid" => Some(id),
+        [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(id))] | [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(id)), ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(Expr::Value(_)))] if crate::mysql::builtin(f) == "bin_to_uuid" => Some(id),
         _ => None,
     }
 }
@@ -1277,14 +1278,14 @@ pub(crate) enum Calls {
 }
 
 /// The statement with each select-list item that is one of `calls` as NULL as its argument written
-/// as that argument, and the positions of those items and of the ones never NULL: prepared, the
-/// copy's flag for such an item is the argument's on the current row, under the same FROM, WHERE and
-/// GROUP BY. `None` for anything but a plain SELECT with such an item, where a wildcard makes the
-/// positions unreadable, and under a ROLLUP, whose summary rows the window reads too, and which
-/// nulls a call it groups by and not its argument: the server's flags there are left as they are.
+/// as that argument, and the places in the list of those items and of the ones never NULL: prepared,
+/// the copy's flag for such an item is the argument's on the current row, under the same FROM, WHERE
+/// and GROUP BY. `None` for anything but a plain SELECT with such an item, for window calls beside a
+/// wildcard, and under a ROLLUP, whose summary rows the window reads too, and which nulls a call it
+/// groups by and not its argument: the server's flags there are left as they are.
 pub(crate) fn following_probe(q: &Query, calls: Calls) -> Option<(Query, Vec<usize>, Vec<usize>)> {
     let SetExpr::Select(select) = q.body.as_ref() else { return None };
-    if select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) || rolls_up(&select.group_by) {
+    if calls == Calls::Windows && select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) || rolls_up(&select.group_by) {
         return None;
     }
     let (mut follows, mut always) = (Vec::new(), Vec::new());
