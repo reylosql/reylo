@@ -179,6 +179,15 @@ struct Merged {
     of: Option<usize>,
 }
 
+/// A column a USING or a NATURAL join merges, as the join reads it alone: the item of each side whose
+/// column it compares, where the proof knows both, and [`Merged::of`].
+#[derive(Clone)]
+struct Merging {
+    column: String,
+    sides: Option<(usize, usize)>,
+    of: Option<usize>,
+}
+
 /// A join of the items `left` and `right`.
 struct Joined {
     left: Range<usize>,
@@ -282,37 +291,48 @@ impl<'a> From<'a> {
                         self.conjuncts.push(Conjunct { expr: Cow::Borrowed(expr), sees: Some(start..end), may_pin: Some(joined.may_pin.clone()), inner });
                     }
                 }
-                JoinConstraint::Using(names) => {
-                    let named = names.iter().filter_map(|name| Some(name.0.last()?.as_ident()?.value.to_ascii_lowercase())).collect();
-                    self.merge(named, &joined);
-                }
-                // The columns both sides show; an INVISIBLE one leaves the pairs unsaid.
-                JoinConstraint::Natural => {
-                    let shown = |side: &Range<usize>| Some(side.clone().map(|i| self.columns(i).filter(|columns| self.star(i).as_ref() == Some(columns))).collect::<Option<Vec<_>>>()?.concat());
-                    match shown(&joined.left).zip(shown(&joined.right)) {
-                        Some((left, right)) => self.merge(left.into_iter().filter(|column| right.contains(column)).collect(), &joined),
-                        None => self.natural = true,
-                    }
-                }
+                JoinConstraint::Using(_) | JoinConstraint::Natural => match self.merging(constraint, &joined) {
+                    Some(merging) => self.merge(merging, &joined),
+                    None => self.natural = true,
+                },
                 JoinConstraint::None => {}
             }
         }
     }
 
-    /// Read a join that merges `columns` as the equalities it stands for, one for each.
-    fn merge(&mut self, columns: Vec<String>, join: &Joined) {
-        for column in columns {
-            let sides = self.holder(&column, &join.left).zip(self.holder(&column, &join.right));
-            let of = sides.filter(|(l, r)| {
-                let ty = self.held(*l, &column).ty;
-                ty.is_some() && ty == self.held(*r, &column).ty
-            });
+    /// Read a join that merges columns as the equalities it stands for, one for each.
+    fn merge(&mut self, merging: Vec<Merging>, join: &Joined) {
+        for Merging { column, sides, of } in merging {
             if let Some((l, r)) = sides {
                 let [left, right] = [l, r].map(|i| Box::new(Expr::CompoundIdentifier(vec![ast::Ident::new(self.items[i].alias.clone()), ast::Ident::new(column.clone())])));
                 self.conjuncts.push(Conjunct { expr: Cow::Owned(Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right }), sees: None, may_pin: Some(join.may_pin.clone()), inner: join.inner });
             }
-            self.merges.push(Merged { column, items: join.left.start..join.right.end, of: of.map(|(l, r)| if join.mirrored { r } else { l }) });
+            self.merges.push(Merged { column, items: join.left.start..join.right.end, of });
         }
+    }
+
+    /// The columns a USING or a NATURAL join merges, read once while a [`finding`] runs: what each
+    /// side's column holds is read through the queries that side reads. `None` for a NATURAL join that
+    /// may merge a column the proof cannot name, an INVISIBLE one among them.
+    fn merging(&self, constraint: &JoinConstraint, join: &Joined) -> Option<Vec<Merging>> {
+        found_at(|found| &mut found.merges, std::ptr::from_ref(constraint) as usize, &self.ctes, self.enclosed, self.folds, || {
+            let columns: Vec<String> = match constraint {
+                JoinConstraint::Using(names) => names.iter().filter_map(|name| Some(name.0.last()?.as_ident()?.value.to_ascii_lowercase())).collect(),
+                _ => {
+                    let shown = |side: &Range<usize>| Some(side.clone().map(|i| self.columns(i).filter(|columns| self.star(i).as_ref() == Some(columns))).collect::<Option<Vec<_>>>()?.concat());
+                    let (left, right) = shown(&join.left).zip(shown(&join.right))?;
+                    left.into_iter().filter(|column| right.contains(column)).collect()
+                }
+            };
+            Some(columns.into_iter().map(|column| {
+                let sides = self.holder(&column, &join.left).zip(self.holder(&column, &join.right));
+                let of = sides.filter(|(l, r)| {
+                    let ty = self.held(*l, &column).ty;
+                    ty.is_some() && ty == self.held(*r, &column).ty
+                });
+                Merging { column, sides, of: of.map(|(l, r)| if join.mirrored { r } else { l }) }
+            }).collect())
+        })
     }
 
     /// The item of one side of a join whose column a USING or a NATURAL join of the name compares: the
@@ -1274,7 +1294,7 @@ fn output_held(q: &Query, outer: &[Cte], enclosed: bool, keys: &Keys, output: Ou
 /// INVISIBLE column of the name that the second reads.
 pub(crate) fn output_origins(q: &Query, outer: &[Cte], enclosed: bool, columns: &[String], name: &str, sole: bool) -> Vec<(String, String)> {
     let keys = Keys::default();
-    let origins = |output| body_origins(&q.body, &ctes_of(q, outer), enclosed, &keys, output, sole);
+    let origins = |output| finding(|| body_origins(&q.body, &ctes_of(q, outer), enclosed, &keys, output, sole));
     Output::read(name, columns).and_then(origins).unwrap_or_default()
 }
 
@@ -1488,7 +1508,7 @@ fn set_keys<'a>(op: &ast::SetOperator, quantifier: &ast::SetQuantifier, left: &'
 }
 
 /// Whether [`body_columns`] reads what each column holds, through the derived tables it reads, or
-/// only the names, which [`output_origins`] reads without the catalog and with nothing kept.
+/// only the names, which [`output_origins`] reads without the catalog.
 #[derive(Clone, Copy, PartialEq)]
 enum Reading {
     All,
@@ -1498,7 +1518,7 @@ enum Reading {
 /// The output columns of a query's body by position, each with its name in lower case and, read
 /// `All`, what it holds where it is a column; `None` where the engine cannot name them all. A set
 /// operation's are its left side's names, holding what both sides' make together
-/// ([`Held::joined`]), read once while [`at_most_one`] runs: a query reads a WITH query's or a
+/// ([`Held::joined`]), read once while a [`finding`] runs: a query reads a WITH query's or a
 /// view's set operation as often as it names it, at each level of nesting.
 fn body_columns<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, keys: &'a Keys, reading: Reading) -> Option<Vec<(String, Held)>> {
     if let (SetExpr::SetOperation { .. }, Reading::All) = (body, reading) {
@@ -1558,6 +1578,12 @@ fn body_columns_anew<'a>(body: &'a SetExpr, ctes: &[Cte<'a>], enclosed: bool, ke
 
 /// Prove that a query returns at most one row, or say why the engine cannot.
 pub(crate) fn at_most_one(q: &Query, keys: &Keys) -> Result<(), String> {
+    finding(|| at_most_one_in(q, &[], false, true, keys))
+}
+
+/// Runs `read`, whose every reading of a query is kept to its end ([`Found`]). What it finds is of its
+/// own catalog, so a run inside another keeps its own.
+fn finding<T>(read: impl FnOnce() -> T) -> T {
     struct Outer(Option<Found>);
     impl Drop for Outer {
         fn drop(&mut self) {
@@ -1566,11 +1592,11 @@ pub(crate) fn at_most_one(q: &Query, keys: &Keys) -> Result<(), String> {
         }
     }
     let _outer = Outer(FOUND.with(|found| found.borrow_mut().replace(Found::default())));
-    at_most_one_in(q, &[], false, true, keys)
+    read()
 }
 
-/// What [`at_most_one_in`] and [`output_keys`] found of each query while one [`at_most_one`] runs,
-/// by the query and the WITH queries it sees. A FROM asks both of each derived table and WITH
+/// What [`at_most_one_in`], [`output_keys`] and the others below found of each query while one
+/// [`finding`] runs, by the query and the WITH queries it sees. A FROM asks both of each derived table and WITH
 /// query it reads, and asks again for each item it seeds a closure with, so answered anew each
 /// time, the work would double with each level of nesting. Every query asked about lives as long
 /// as the call: in the statement's tree, or among the views of [`Keys`].
@@ -1580,6 +1606,8 @@ struct Found {
     keys: HashMap<Asked, Vec<Key>>,
     /// [`body_columns`] of a set operation, by its place.
     columns: HashMap<Asked, Option<Vec<(String, Held)>>>,
+    /// [`From::merging`] of a join, by the place of its USING or NATURAL.
+    merges: HashMap<Asked, Option<Vec<Merging>>>,
 }
 
 /// A query, by its place, whether it sees an enclosing query's FROM items, whether the server folds
@@ -1597,8 +1625,8 @@ thread_local! {
     pub(crate) static FINDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// What `find` answers for `q` under `outer`, found once while an [`at_most_one`] runs, and anew
-/// outside one. `table` is where the answers of `find`'s kind are kept.
+/// What `find` answers for `q` under `outer`, found once while a [`finding`] runs, and anew outside
+/// one. `table` is where the answers of `find`'s kind are kept.
 fn found<T: Clone>(table: fn(&mut Found) -> &mut HashMap<Asked, T>, q: &Query, outer: &[Cte], enclosed: bool, folds: bool, find: impl FnOnce() -> T) -> T {
     found_at(table, q as *const Query as usize, outer, enclosed, folds, find)
 }
