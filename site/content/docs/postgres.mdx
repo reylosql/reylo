@@ -389,7 +389,7 @@ Inside JSON, a `numeric` keeps its exact digits as a string, or uses your [`deci
 | Value | Inside JSON |
 | --- | --- |
 | A 64-bit integer past 2^53 | an error naming its column, since `JSON.parse` rounds it |
-| A number in untyped JSON past 2^53 | rounded by `JSON.parse` |
+| A number with more digits than JavaScript keeps, in untyped JSON such as `to_jsonb(price)` | rounded by `JSON.parse`; cast it to text to read every digit |
 | `timestamptz` | the session's time zone, not UTC |
 | `bytea` | its text in `bytea_output`, hex by default (octal escapes under `escape`) |
 | `oid` | text |
