@@ -25,3 +25,7 @@ create table handles (id int primary key, owner int not null, handle text);
 create unique index handles_owner on handles (owner) where handle is not null;
 create table posts (id int primary key, slug text not null, state text not null);
 create unique index posts_slug on posts (slug) where state <> 'gone';
+-- A row with a NULL field is neither IS NULL nor IS NOT NULL.
+create type span as (low int, high int);
+create table bands (id int primary key, owner int not null, span span);
+create unique index bands_owner on bands (owner) where span is not null;

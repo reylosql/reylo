@@ -23,3 +23,5 @@ negated.sql: at_most_one (slug: text(¬NUL)) -> { id: int4 }
 negated_same.sql: many (slug: text(¬NUL)) -> { id: int4 } key (id)
 not_default.sql: many () -> { id: int4 } key (id)
 outer_join_on.sql: at_most_one (n: text(¬NUL)) -> { id: int4? }
+row_equal.sql: many (owner: int4) -> { id: int4 } key (id)
+row_not_null.sql: many (owner: int4) -> { id: int4 } key (id)

@@ -567,7 +567,8 @@ macro_rules! domain_collation {
 /// any depth, so the engine leaves out a part that holds one. One more counts, as the whole of
 /// an index with no predicate: a string column cast to a domain over one of the string types, which
 /// compares under the domain's own collation, where that is the index's ([`cast_column`]). A partial
-/// index's predicate is the proof's to check. A name resolves as the server resolves it, through
+/// index's predicate is the proof's to check, but one that tests a row for NULL, which `(1, NULL)` is
+/// neither `IS NULL` nor `IS NOT NULL` of, holds for no index here. A name resolves as the server resolves it, through
 /// the search path when unqualified.
 pub const UNIQUE_KEYS_QUERY: RelationQuery = RelationQuery::new(concat!(
     "SELECT x.name, \
@@ -602,6 +603,7 @@ pub const UNIQUE_KEYS_QUERY: RelationQuery = RelationQuery::new(concat!(
     relation_named!("x.name"),
     " JOIN pg_catalog.pg_index i ON i.indrelid OPERATOR(pg_catalog.=) c.oid \
     WHERE i.indisunique AND NOT i.indisexclusion AND i.indisvalid AND i.indimmediate \
+      AND coalesce(i.indpred::pg_catalog.text OPERATOR(pg_catalog.!~~) '%:argisrow true%'::pg_catalog.text, true) \
       AND (c.relkind OPERATOR(pg_catalog.=) 'p'::pg_catalog.\"char\" OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhparent OPERATOR(pg_catalog.=) c.oid)) \
       AND (SELECT pg_catalog.count(*) ",
     key_parts!(),
