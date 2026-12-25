@@ -3,8 +3,10 @@ coalesce_default.sql: many () -> { id: int, note: varchar(≤9 bytes, windows-12
 computed.sql: many () -> { u: varchar(≤9 bytes, windows-1252), n: int }
 cte_any_case.sql: many () -> { kind: varchar(≤3 bytes, windows-1252), k: varchar(≤3 bytes, windows-1252) }
 derived_renamed.sql: many () -> { a: varchar(≤9 bytes, windows-1252), b: int }
+except_padded.sql: many () -> { k: nvarchar(≤5 units, UTF-16, ill-formed, 'a' | 'other') }
 for_json.sql: many () -> {  } !! reylo10: SQL Server sends a top-level FOR JSON's or FOR XML's text in pieces, which drivers join differently: select it as a column instead, as in select (select … for json path) as doc.
 iif.sql: many () -> { s: varchar(≤3 bytes, windows-1252, 'on' | 'off'), c: varchar(≤1 bytes, windows-1252)? }
+intersect_padded.sql: many () -> { k: nvarchar(≤4 units, UTF-16, ill-formed, 'a' | 'none') }
 isnull_constant.sql: one () -> { k: varchar(≤3 bytes, windows-1252) }
 isnull_cuts.sql: many () -> { k: varchar(≤3 bytes, windows-1252) }
 joined_lines.sql: many () -> { k: varchar(≤14 bytes, windows-1252) }
