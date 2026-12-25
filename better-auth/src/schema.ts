@@ -1,5 +1,7 @@
 // The tables Better Auth needs, as a section of schema.sql that `npx auth generate` writes again.
 import type { BetterAuthOptions } from "better-auth";
+import { initGetModelName } from "@better-auth/core/db/adapter";
+import { getAuthTables } from "better-auth/db";
 import { getMigrations } from "better-auth/db/migration";
 import { Kysely } from "kysely";
 import { dialects } from "./dialect.ts";
@@ -8,10 +10,21 @@ const START = "-- better-auth: written by `npx auth generate`, which replaces ev
 const END = "-- better-auth: end";
 
 /** Every table of the auth config and its plugins, as Better Auth itself declares them: what it would run on an empty database. */
-export async function tables(auth: BetterAuthOptions, dialect: keyof typeof dialects): Promise<string> {
+export async function tables(auth: BetterAuthOptions, dialect: keyof typeof dialects, usePlural = false): Promise<string> {
   const { type, empty } = dialects[dialect];
   const { compileMigrations } = await getMigrations({ ...auth, database: { db: new Kysely<any>({ dialect: empty() }), type } });
-  return (await compileMigrations()).split(/;\s*/).filter(Boolean).map(lines).join("\n\n");
+  // MySQL indexes every foreign key itself.
+  return [...(await compileMigrations()).split(/;\s*/).filter(Boolean).map(lines), ...(dialect === "mysql" ? [] : unindexed(auth, usePlural))].join("\n\n");
+}
+
+/** An index for each foreign key a plugin declares without one, named as Better Auth names its own: deleting a user would read the whole table, and `reylo migrate new` refuses it. */
+function unindexed(auth: BetterAuthOptions, usePlural: boolean): string[] {
+  const schema = getAuthTables(auth), nameOf = initGetModelName({ usePlural, schema });
+  return Object.entries(schema).flatMap(([key, { fields, indexes = [] }]) =>
+    Object.entries(fields)
+      .filter(([name, field]) => field.references && !field.index && !field.unique && !indexes.some((index) => index.fields[0] === name))
+      .map(([name, { fieldName = name }]) => `create index "${nameOf(key)}_${fieldName}_idx" on "${nameOf(key)}" ("${fieldName}");`),
+  );
 }
 
 /** A `create table` with each column on its own line. */

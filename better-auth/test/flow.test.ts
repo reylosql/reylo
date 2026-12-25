@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createClient } from "@libsql/client";
 import { betterAuth } from "better-auth";
+import { organization } from "better-auth/plugins";
 import pg from "pg";
 import postgres from "postgres";
 import { reylo as onLibsql } from "reylo/adapters/libsql";
@@ -60,4 +61,11 @@ test("the section goes first, and is written again in place", () => {
   expect(first).toMatch(/^-- better-auth: .*\none;\n-- better-auth: end\n\ncreate table a/);
   expect(section(`create extension citext;\n\n${first}`, "two;")).toBe(`create extension citext;\n\n${first.replace("one;", "two;")}`);
   expect(section(first, "one;")).toBe(first);
+});
+
+test("every foreign key has an index", async () => {
+  const sql = await tables({ ...options, plugins: [organization({ teams: { enabled: true } })] }, "postgres");
+  const keys = [...sql.matchAll(/create table "(\w+)" \(\n([^;]*)\);/g)].flatMap(([, table, body]) => [...body!.matchAll(/^ {2}"(\w+)" .* references /gm)].map(([, column]) => `"${table}" ("${column}")`));
+  expect(keys.length).toBeGreaterThan(6);
+  for (const key of keys) expect(sql.split(`create index`).filter((s) => s.includes(` on ${key};`))).toHaveLength(1);
 });

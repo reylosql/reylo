@@ -35,7 +35,7 @@ export function reyloAdapter(db: Handle, { schema = "reylo/schema.sql", ...optio
       id: "reylo",
       async createSchema(auth: BetterAuthOptions, file = schema) {
         const before = await readFile(file, "utf8").catch(() => "");
-        const after = section(before, await tables(auth, dialect));
+        const after = section(before, await tables(auth, dialect, options.usePlural));
         return { path: file, code: after === before ? "" : after, overwrite: before !== "" };
       },
     });
