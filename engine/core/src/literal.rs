@@ -122,8 +122,12 @@ const EXACT: i128 = (1 << 53) - 1;
 /// `ty` narrowed to `literals` ([`narrow`]) for a value inside a JSON document the statement
 /// builds. A document's decimal is read by its digits as written (`1.50`), where a list names the
 /// number they are (`1.5`), so it keeps every value; and so does an integer past [`EXACT`], which is
-/// refused rather than read.
+/// refused rather than read. An expression of no literal at all writes nothing but NULL, which a
+/// document holds as `null` whatever its type (`null::int`).
 pub fn narrow_inside(ty: &Type, literals: &[Literal]) -> Option<Type> {
+    if literals.is_empty() {
+        return Some(Type::null());
+    }
     let narrowed = narrow(ty, literals)?;
     let kept = match &ty.base().kind {
         Kind::Decimal(_) => false,
@@ -296,7 +300,8 @@ mod tests {
         assert!(narrow_inside(&float8, &[number("1e17")]).is_some());
         let int8 = Type::integer(64);
         assert_eq!((narrow_inside(&int8, &[number("9007199254740991")]).is_some(), narrow_inside(&int8, &[number("-9007199254740992")])), (true, None));
-        assert_eq!(narrow(&text, &[]), None);
+        // Nothing but NULL is `null` inside a document, and leaves a column's type as it was.
+        assert_eq!((narrow(&text, &[]), narrow_inside(&text, &[])), (None, Some(Type::null())));
         // A number outside the type's bounds is none of its values.
         let year = Type::new(Kind::Integer(IntegerType { bits: Some(16), bounds: crate::types::Bounds::between("1901", "2155"), ..IntegerType::default() }));
         assert_eq!((narrow(&year, &[number("2026")]).is_some(), narrow(&year, &[number("1900")])), (true, None));

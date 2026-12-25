@@ -1,0 +1,1 @@
+select (select id, null as none, null as [a.b], title as [c.d], null as [c.e] from posts for json path) as left_out, (select id, null as none, null as [a.b] from posts for json path, include_null_values) as kept

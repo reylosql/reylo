@@ -1,0 +1,1 @@
+select jsonb_build_object('never', case when id = 1 then null end, 'some', case when id = 1 then null else amount end, 'state', case when id = 1 then 'on' else null end, 'first', coalesce(null, amount)) as doc from payment

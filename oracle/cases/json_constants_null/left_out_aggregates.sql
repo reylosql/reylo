@@ -1,0 +1,1 @@
+select json_arrayagg(null::int) as items, jsonb_agg_strict(null::text) as strict, jsonb_object_agg_strict(kind || id, null::int) as held, json_objectagg(kind || id : null::int absent on null) as standard, jsonb_strip_nulls(jsonb_object_agg(kind, null::int)) as stripped from payment

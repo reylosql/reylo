@@ -1,0 +1,2 @@
+-- The document that may be null there holds all the other does, whichever comes first.
+select case when id = 1 then jsonb_build_object('id', id, 'last4', last4) else jsonb_build_object('id', id, 'last4', null) end as doc, case when id = 1 then jsonb_build_object('n', null) when id = 2 then jsonb_build_object('n', amount) else jsonb_build_object('n', null) end as first, case when id = 1 then jsonb_build_object('kind', 'x', 'of', jsonb_build_array(null)) else jsonb_build_object('kind', kind, 'of', jsonb_build_array(amount)) end as nested from payment

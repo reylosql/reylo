@@ -5,7 +5,7 @@ array_agg_grouped.sql: many () -> { user_id: int, titles: json string[] }
 array_agg_guarded.sql: one () -> { ids: json int32[] }
 array_agg_guarded_bad_cast.sql: one () -> { ids: text? }
 array_agg_guarded_cast.sql: one () -> { ids: json int32[] }
-array_agg_guarded_filled_array.sql: one () -> { ids: json int32[] | [any] }
+array_agg_guarded_filled_array.sql: one () -> { ids: json int32[] | [null] }
 array_agg_guarded_ifnull.sql: one () -> { ids: json int32[] }
 array_agg_guarded_item.sql: one () -> { o: json string[]? }
 array_agg_guarded_null.sql: one () -> { ids: json int32[]? }
@@ -63,8 +63,8 @@ object_correlated_leaf.sql: many () -> { id: int, o: json { post: int32, author:
 object_duplicate_key.sql: many () -> { o: json { id: string? } } !! reylo14: Column 1 holds a row or a JSON object that names "id" twice, and JavaScript keeps only one of them. Give one of them another name.
 object_dynamic_key.sql: many () -> { o: json? }
 object_every_type.sql: many () -> { o: json { flag: int8, score: number(decimal)?, ratio: number(double)?, born: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, seen: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, at: string(/^-?[0-9]{2,}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, doc: any, raw: string(/^base64:type[0-9]+:/)?, kind: string?, bits: string(/^base64:type[0-9]+:/)?, y: int16?, big: int64?, tags: string? } }
-object_expressions.sql: many () -> { o: json { next: int64, upper: string?, len: int64, half: number(decimal)?, null: any, one: 1, text: 'x', now: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/), sum: number(decimal)? } }
-object_from_dual.sql: one () -> { o: json { one: 1, t: true, n: any } }
+object_expressions.sql: many () -> { o: json { next: int64, upper: string?, len: int64, half: number(decimal)?, null: null, one: 1, text: 'x', now: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/), sum: number(decimal)? } }
+object_from_dual.sql: one () -> { o: json { one: 1, t: true, n: null } }
 object_geometry.sql: one () -> { o: json { pt: { type: string, coordinates?: any, geometries?: any, bbox?: any, crs?: any }? } }
 object_group.sql: many () -> { o: json { id: int32, n: int64, last: int32? } }
 object_group_alias.sql: many () -> { k: varchar(≤20), doc: json { name: string, n: int64, top: number(decimal)?, ids: int32[], t: boolean | int64 } }
@@ -97,7 +97,7 @@ object_key_odbc_date.sql: one () -> { o: json? }
 object_key_odbc_upper_case.sql: one () -> { o: json { 2020-1-1: 42 } }
 object_left_join.sql: many () -> { o: json { user: int32, post: int32?, title: string? } }
 object_nested.sql: many () -> { o: json { user: { id: int32, name: string }, meta: { email: string? } } }
-object_null_literal_field.sql: many () -> { o: json { a: any, b: int64?, c: int32? } }
+object_null_literal_field.sql: many () -> { o: json { a: null, b: int64?, c: int32? } }
 object_odd_arguments.sql: many () -> { o: json { a: int32, b: string }, none: json {} }
 object_outer_aggregate.sql: many () -> { doc: json? }
 object_placeholder.sql: at_most_one (n: int32, s: varchar, id: int32) -> { o: json { n: (int64 | number(double) | number(decimal))?, s: string?, id: int32 } }
@@ -138,5 +138,5 @@ object_window_lone_subquery.sql: one () -> { doc: json { n: int64, xs: int64?[]?
 object_window_lone_subquery_aggregate.sql: one () -> { doc: json { n: int64, xs: int64[]? } }
 object_window_lone_subquery_own.sql: one () -> { doc: json { n: int64, xs: int64[]? } }
 object_window_lone_subquery_top.sql: one () -> { doc: json? }
-repeated_key.sql: one () -> { v: json { a: any } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
+repeated_key.sql: one () -> { v: json { a: null } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
 scalar_guarded_by_object.sql: one () -> { o: text? }

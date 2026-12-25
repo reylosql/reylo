@@ -1,0 +1,1 @@
+select case kind when 'card' then json_object('kind', 'card', 'code', code) else json_object('kind', 'bank', 'code', null) end as method, case when id = 1 then json_object('id', id, 'code', code) else json_object('id', id, 'code', null) end as doc from payment

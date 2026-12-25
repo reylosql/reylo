@@ -2293,6 +2293,10 @@ mod tests {
         assert!(item.contains("pubstructPrefs{"), "{item}");
         assert!(item.contains("#[serde(rename=\"theme\")]pubtheme:::std::string::String"), "{item}");
         assert!(item.contains("#[serde(rename=\"font_size\")]pubfont_size:i64"), "{item}");
+        // A key a statement always writes null at.
+        let (_, items) = checked(json!({ "type": "object", "properties": { "last4": { "type": "null" }, "gone": { "type": "array", "items": { "type": "null" } } }, "required": ["last4", "gone"], "additionalProperties": false }));
+        assert!(items[0].contains("#[serde(rename=\"last4\")]publast4:::reylo::serde_json::Value"), "{}", items[0]);
+        assert!(items[0].contains("pubgone:::std::vec::Vec<::reylo::serde_json::Value>"), "{}", items[0]);
         // Left out, or null: the one Option either way.
         assert!(item.contains("#[serde(rename=\"tab-width\",default,skip_serializing_if=\"::core::option::Option::is_none\")]pubtab_width:::core::option::Option<i64>"), "{item}");
         assert!(!item.contains("additional_properties"), "{item}");

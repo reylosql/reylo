@@ -136,7 +136,7 @@ test("SQLite: a value that is one of the documents a statement builds is typed a
   }
 });
 
-test("SQLite: text, numbers and truth values a statement writes into JSON are typed as themselves, so that a switch on one narrows a union of its documents", async () => {
+test("SQLite: text, numbers, truth values and nulls a statement writes into JSON are typed as themselves, so that a switch on one narrows a union of its documents", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-json-")));
   writeFileSync(join(root, "package.json"), `{ "type": "module" }`);
   writeFileSync(join(root, ".env"), "DATABASE_URL=file:./app.db\n");
@@ -148,7 +148,7 @@ test("SQLite: text, numbers and truth values a statement writes into JSON are ty
   const compilerOptions = { target: "esnext", module: "nodenext", lib: ["esnext"], types: [], strict: true, noEmit: true, skipLibCheck: true, allowImportingTsExtensions: true };
   writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ compilerOptions, contentMappers: [{ package: "reylo" }], include: ["main.ts"] }));
   const files = {
-    "methods.sql": "select case kind when 'card' then json_object('kind', 'card', 'last4', last4) when 'bank' then json_object('kind', 'bank', 'iban', iban) else json_object('kind', 'cash', 'fee', 0) end as method from payments order by id\n",
+    "methods.sql": "select case kind when 'card' then json_object('kind', 'card', 'last4', last4) when 'bank' then json_object('kind', 'bank', 'iban', iban) else json_object('kind', 'cash', 'last4', null, 'fee', 0) end as method from payments order by id\n",
     // Documents that differ only in what they write are one, more than the 64 a value may be among them.
     "states.sql": `select case id ${Array.from({ length: 70 }, (_, i) => `when ${i} then json_object('state', 's${i % 3}', 'n', ${i})`).join(" ")} else json_object('state', 'other', 'n', id) end as doc, json_object('ok', true, 'half', 1.5, 'big', 9007199254740993, 'size', case when id = 1 then 'small' else 'large' end) as fixed from payments order by id\n`,
   };
@@ -164,7 +164,7 @@ test("SQLite: text, numbers and truth values a statement writes into JSON are ty
       `  switch (method.kind) {`,
       `    case "card": return method.last4;`,
       `    case "bank": return method.iban;`,
-      `    case "cash": return String(method.fee satisfies 0);`,
+      `    case "cash": return String((method.last4 satisfies null) ?? (method.fee satisfies 0));`,
       `    default: return method satisfies never;`,
       `  }`,
       `}`,
@@ -175,7 +175,7 @@ test("SQLite: text, numbers and truth values a statement writes into JSON are ty
   );
   try {
     const declared = await declarations(root, files);
-    assert.deepEqual(types(declared["methods.sql"]!).at(-1), 'export type Row = { method: { kind: "card"; last4: string } | { kind: "bank"; iban: string } | { kind: "cash"; fee: 0 } };');
+    assert.deepEqual(types(declared["methods.sql"]!).at(-1), 'export type Row = { method: { kind: "card"; last4: string } | { kind: "bank"; iban: string } | { kind: "cash"; last4: null; fee: 0 } };');
     assert.deepEqual(types(declared["states.sql"]!).at(-1), 'export type Row = { doc: { state: "s0" | "s1" | "s2" | "other"; n: number }; fixed: { ok: 1; half: 1.5; big: number; size: "small" | "large" } };');
     const r = spawnSync(process.execPath, [TSC, "-p", "tsconfig.json", "--runExternalCode", "--pretty", "false"], { cwd: root, encoding: "utf8" });
     assert.equal(r.stdout + r.stderr, "");
@@ -188,7 +188,7 @@ test("SQLite: text, numbers and truth values a statement writes into JSON are ty
     }
     await closeSessions();
     const rows = (await on(lite).run(await built(root, "methods", files["methods.sql"]))) as { method: unknown }[];
-    assert.deepEqual(rows.map((row) => row.method), [{ kind: "card", last4: "4242" }, { kind: "bank", iban: "DE89" }, { kind: "cash", fee: 0 }]);
+    assert.deepEqual(rows.map((row) => row.method), [{ kind: "card", last4: "4242" }, { kind: "bank", iban: "DE89" }, { kind: "cash", last4: null, fee: 0 }]);
     // A constant past 2^53 - 1 is still refused, as a column's value there is.
     await assert.rejects(async () => on(lite).run(await built(root, "states", files["states.sql"])), /Column "fixed" holds, inside its JSON at \/big, the integer 9007199254740992, which is past 2\^53 - 1/);
   } finally {
@@ -1043,6 +1043,43 @@ test("MySQL: a CASE, an IF or a coalesce of JSON the statement builds is one of 
     }
   } finally {
     await mariadb.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+/** A decimal and a 64-bit integer, each beside a null the statement writes there in another document. */
+const plans = (object: string) => `select case when id = 1 then ${object}('kind', 'free', 'fee', null, 'seats', null) else ${object}('kind', 'paid', 'fee', fee, 'seats', seats) end as plan from plans where id <> :without order by id\n`;
+const planRows = "create table plans (id int primary key, fee decimal(20,2) not null, seats bigint not null); insert into plans values (1, 0, 0), (2, 1234567890123456.50, 5), (3, 1, 9007199254740993)";
+
+/** Holds [`plans`] to its type and to what `.run()` returns for it on each of `clients`. */
+async function writtenNulls(root: string, object: string, clients: unknown[]): Promise<void> {
+  const declared = await declarations(root, { "plans.sql": plans(object) });
+  assert.deepEqual(types(declared["plans.sql"]!).at(-1), 'export type Row = { plan: { kind: "free"; fee: null; seats: null } | { kind: "paid"; fee: string; seats: number } };');
+  await closeSessions();
+  const query = await built(root, "plans", plans(object));
+  for (const db of clients) {
+    const rows = (await on(db).run(query, { without: 3 })) as { plan: unknown }[];
+    assert.deepEqual(rows.map((row) => row.plan), [{ kind: "free", fee: null, seats: null }, { kind: "paid", fee: "1234567890123456.50", seats: 5 }]);
+    await assert.rejects(async () => on(db).run(query, { without: 2 }), /Column "plan" holds, inside its JSON at \/seats, the integer 9007199254740992, which is past 2\^53 - 1/);
+  }
+}
+
+test("Postgres: a null a statement writes into JSON is typed as null, and a numeric beside one keeps its exact digits", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_json_nulls", planRows);
+  try {
+    await writtenNulls(project(own.url, "pg"), "jsonb_build_object", [own.sql]);
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("MySQL: a null a statement writes into JSON is typed as null, and a DECIMAL beside one keeps its exact digits", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_json_nulls", planRows);
+  try {
+    await writtenNulls(project(own.url, "mysql2"), "json_object", [own.db]);
+  } finally {
     await closeSessions();
     await own.drop();
   }

@@ -45,7 +45,7 @@ enum Ty {
     /// `coalesce`, `min`, `max`, `lag` or a compound hands back where each of its values builds one.
     Choice { options: Vec<Ty> },
     /// A scalar inside a document that is one of these values: the constants the statement writes,
-    /// or a column's a CHECK lists ([`Analyzer::values`]).
+    /// or a column's a CHECK lists ([`Analyzer::values`]). With none, it is always NULL.
     Constant { of: Box<Ty>, values: Vec<Literal> },
     Json { schema: Option<serde_json::Value> },
     Unknown,
@@ -3087,8 +3087,11 @@ impl Analyzer<'_> {
             let f = self.json_fact(x, scope);
             let nullable = nullable_in_json(&f);
             match self.values(x, scope) {
-                Some(values) if !values.is_empty() => (Ty::Constant { of: Box::new(f.ty), values }, nullable),
-                _ => (f.ty, nullable),
+                Some(values) => {
+                    let nullable = nullable || values.is_empty();
+                    (Ty::Constant { of: Box::new(f.ty), values }, nullable)
+                }
+                None => (f.ty, nullable),
             }
         };
         match name {
@@ -8638,10 +8641,11 @@ mod tests {
     /// A type as src/render.ts writes a SQLite one, compactly: the value `.run()` returns at the
     /// top, and what JSON writes inside a document.
     fn ts(t: &Type, in_json: bool) -> String {
-        let null = |s: String, nullable: bool| if nullable { format!("{s} | null") } else { s };
+        let null = |s: String, nullable: bool| if nullable && s != "null" { format!("{s} | null") } else { s };
         let list = |s: String| if s.contains('|') { format!("({s})[]") } else { format!("{s}[]") };
         match &t.kind {
             Kind::Json(crate::types::JsonType { content: Some(c), .. }) => ts(&c.ty, true),
+            Kind::Null => "null".into(),
             Kind::Struct(r) if r.fields.is_empty() && r.extra.is_some() => {
                 let rest = r.extra.as_deref().expect("a record's values");
                 format!("{{ [key: string]: {} }}", null(ts(&rest.ty, true), rest.nullable))
@@ -9007,7 +9011,7 @@ mod tests {
         // hold anything.
         assert_eq!(
             json_typed("select json_object('i', 1, 'id', id, 'big', github_id, 'r', score, 't', name, 'e', email, 'n', n, 'nul', null, 'cmp', id > 1, 'tru', true, 'flag', active, 'any', extra) as o from users"),
-            "o: { i: number; id: number; big: number | null; r: number | null; t: string; e: string | null; n: number | string | null; nul: unknown; cmp: number; tru: number; flag: number | string; any: unknown }"
+            "o: { i: number; id: number; big: number | null; r: number | null; t: string; e: string | null; n: number | string | null; nul: null; cmp: number; tru: number; flag: number | string; any: unknown }"
         );
         // A BLOB stays one inside a document, whether a column's, a literal's or a function's, which
         // core's table of JSON writers refuses: SQLite reads it as JSONB. Its hex() is text.

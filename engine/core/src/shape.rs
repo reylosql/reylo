@@ -70,14 +70,22 @@ pub fn record(values: Slot) -> Type {
     Type::new(Kind::Struct(StructType { fields: Vec::new(), patterns: Vec::new(), extra: Some(Box::new(values)) }))
 }
 
+/// The type of an array that never holds an item, as one of NULLs alone is where they are left out.
+pub fn empty_array() -> Type {
+    Type::array(Slot::non_null(Type::never()))
+}
+
 /// The type of a value that is one of `members`, each JSON the statement builds: a union of them,
 /// where those that are the same but for the values a place in them lists are one, which lists the
 /// values of each there. `{ kind: 'card', id: int4 }` and `{ kind: 'bank', id: int4 }` are
-/// `{ kind: 'card' | 'bank', id: int4 }`, and `{ n: 0 }` beside `{ n: int4 }` is the second.
+/// `{ kind: 'card' | 'bank', id: int4 }`, and `{ n: 0 }` beside `{ n: int4 }` is the second. One that
+/// is always null in a place is another's only where that holds all it does: `{ n: null }` beside
+/// `{ n: int4? }` is the second, and `{ kind: 'bank', n: null }` stays apart from
+/// `{ kind: 'card', n: int4? }`, since its kind says that it has no `n`.
 pub fn one_of(members: Vec<Type>) -> Type {
     let mut kept: Vec<Type> = Vec::with_capacity(members.len());
     for member in members.iter().flat_map(|m| if m.label.is_none() { m.members() } else { std::slice::from_ref(m) }) {
-        match kept.iter().enumerate().find_map(|(at, known)| Some((at, joined(known, member)?))) {
+        match kept.iter().enumerate().find_map(|(at, known)| Some((at, joined(known, member).or_else(|| wider(known, member))?))) {
             Some((at, ty)) => kept[at] = ty,
             None => kept.push(member.clone()),
         }
@@ -94,8 +102,6 @@ fn joined(a: &Type, b: &Type) -> Option<Type> {
     if a.list().is_some() || b.list().is_some() {
         return listed(a, b);
     }
-    // All of a type but the types inside it.
-    let around = |ty: &Type| with_inside(ty, &mut |_| Type::never());
     if around(a) != around(b) {
         return None;
     }
@@ -105,6 +111,20 @@ fn joined(a: &Type, b: &Type) -> Option<Type> {
         Kind::Union(UnionType { members }) if both.label.is_none() => Type::union(members),
         _ => both,
     })
+}
+
+/// The one of two documents that holds every value of the other, where each place the two differ in
+/// is always null in the other, or lists fewer values there.
+fn wider(a: &Type, b: &Type) -> Option<Type> {
+    fn holds(ty: &Type, other: &Type) -> bool {
+        matches!(other.kind, Kind::Null) || joined(ty, other).is_some_and(|both| both == *ty) || (!ty.inner().is_empty() && around(ty) == around(other) && ty.inner().into_iter().zip(other.inner()).all(|(ty, other)| holds(ty, other)))
+    }
+    [(a, b), (b, a)].into_iter().find(|(ty, other)| holds(ty, other)).map(|(ty, _)| ty.clone())
+}
+
+/// All of a type but the types inside it, whether each may be null among it.
+fn around(ty: &Type) -> Type {
+    with_inside(ty, &mut |_| Type::never())
 }
 
 /// A type with each type directly inside a document it is of, in the order of [`Type::inner`],
@@ -235,6 +255,13 @@ mod tests {
         for (constant, column) in [(wide("3"), object(&[("n", fives)])), (wide("16777217"), object(&[("n", single)])), (wide("0"), object(&[("n", Type::unsigned(32).named("oid"))])), (wide("0"), object(&[("n", Type::unsigned(32).named("public.ref"))])), (object(&[("m", text("none"))]), object(&[("m", mood)]))] {
             assert_eq!(one_of(vec![constant.clone(), column.clone()]).members().len(), 2, "{} beside {}", constant.short(), column.short());
         }
+        // A place that is always null is one of the values another holds there, where that holds the rest.
+        let last4 = |k: &str, ty: Type| Type::structure(vec![Field::new("kind", text(k), false), Field::new("last4", ty, true)]);
+        assert_eq!(shown(&[last4("card", Type::null()), last4("card", Type::string())]), "{ kind: string('card'), last4: string? }");
+        assert_eq!(shown(&[last4("card", Type::string()), last4("bank", Type::null()), last4("cash", Type::null())]), "{ kind: string('card'), last4: string? } | { kind: string('bank' | 'cash'), last4: null? }");
+        assert_eq!(shown(&[object(&[("last4", Type::string())]), Type::structure(vec![Field::new("last4", Type::null(), true)])]), "{ last4: string } | { last4: null? }");
+        assert_eq!(shown(&[Type::array(Slot::nullable(Type::null())), Type::array(Slot::nullable(int.clone()))]), "int32?[]");
+        assert_eq!(shown(&[Type::null(), int.clone(), Type::null()]), "int32");
         // Both booleans are the boolean, and what each joins to is a valid type.
         let flag = |b: bool| object(&[("ok", narrow(&Type::boolean(), &[Literal::Boolean(b)]).unwrap())]);
         assert_eq!(shown(&[flag(true), flag(false)]), "{ ok: boolean }");

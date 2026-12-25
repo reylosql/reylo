@@ -1,0 +1,1 @@
+select jsonb_build_object('a', 1, 'code', code) || jsonb_build_object('code', null) as doc, jsonb_build_object('a', null, 'b', null) - 'a' as less, jsonb_build_object('a', null) || jsonb_build_object('a', amount) as filled from payment

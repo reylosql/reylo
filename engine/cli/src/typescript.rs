@@ -2475,6 +2475,7 @@ mod tests {
         assert_eq!(or_null("Map<string, number | null>"), "Map<string, number | null> | null");
         assert_eq!(or_null("Json"), "Json");
         assert_eq!(schema_type(&json!({ "anyOf": [{ "type": ["string", "null"] }, { "type": "null" }] }), false, false, None), "string | null");
+        assert_eq!(schema_type(&json!({ "type": "array", "items": { "type": "null" } }), false, false, None), "null[]");
     }
 
     #[test]
