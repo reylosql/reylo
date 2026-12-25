@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { sqlModule } from "../src/loader.ts";
 import { DecodeError } from "../src/values.ts";
 import { defineQuery } from "../src/index.ts";
-import { closeSessions, handWritten, MODULE } from "./helpers.ts";
+import { closeSessions, driver, handWritten, MODULE } from "./helpers.ts";
 import { imported, on, onSync } from "./run.ts";
 
 /** A node:sqlite database whose statements answer `changed` of StatementSync's methods otherwise (undefined: they lack it), and whose reads hand back `rows` of what node:sqlite read. */
@@ -41,14 +41,17 @@ function sqliteProject(prefix: string, setup: string) {
     writeFileSync(join(root, `${name}.mjs`), code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
     return await imported(join(root, `${name}.mjs`));
   };
-  const clients = { "node:sqlite": db, "without setReturnArrays()": nodeSqliteWith(db, { setReturnArrays: undefined }) };
-  return { db, built, clients };
+  const clients: Record<string, Pick<DatabaseSync, "prepare">> = { "node:sqlite": db, "without setReturnArrays()": nodeSqliteWith(db, { setReturnArrays: undefined }) };
+  return { db, built, clients, file: join(root, "app.db") };
 }
 
 test("sqlite: a migration between reads of a statement on node:sqlite is read on the next: a module's rows hold the columns its type declares, each under its own name, and those of a query defined by hand what node:sqlite's own hold", async () => {
-  const { db, built, clients } = sqliteProject("reylo-rows-drift-", "create table items (id integer primary key, name text, price real); insert into items values (1, 'a', 1.5), (2, null, 2.5)");
+  const { db, built, clients, file } = sqliteProject("reylo-rows-drift-", "create table items (id integer primary key, name text, price real); insert into items values (1, 'a', 1.5), (2, null, 2.5)");
+  const other = new (driver("better-sqlite3"))(file);
   try {
     const items = await built("items", "select * from items order by id");
+    // At most one row, which a client that doesn't count a statement's compilations reads as an object; the last of its columns named `id` is the one a row keeps.
+    const first = await built("first", "select b.*, a.* from items a join (select -1 as id) b where a.id = 1");
     // The same statement defined by hand, sent as the module sends it, so that they share one of node:sqlite's.
     const untyped = defineQuery({ dialect: "sqlite", ...handWritten(items.sql, "sqlite"), cardinality: "many", source: items.source, sqlcommenter: true } as never) as any;
     const same = [{ id: 1, name: "a", price: 1.5 }, { id: 2, name: null, price: 2.5 }];
@@ -63,12 +66,19 @@ test("sqlite: a migration between reads of a statement on node:sqlite is read on
       ["create table moved (id integer primary key, price real, name text); insert into moved select id, price, name from items; drop table items; alter table moved rename to items", same],
     ];
     const own = db.prepare(items.sql);
+    clients["without stat()"] = nodeSqliteWith(db, { stat: undefined });
     for (const [migration, expected] of migrations) {
       db.exec(migration);
+      // Another connection's statements, kept from before the migration.
+      for (let i = 0; i < 2; i++) {
+        assert.deepEqual(on(other).run(items), expected, `better-sqlite3, after ${JSON.stringify(migration)}`);
+        assert.deepEqual(on(other).run(first), expected[0], `better-sqlite3, after ${JSON.stringify(migration)}`);
+      }
       for (const [name, client] of Object.entries(clients)) {
         for (let i = 0; i < 2; i++) {
           const where = `${name}, after ${JSON.stringify(migration)}`;
           assert.deepEqual(on(client).run(items), expected, where);
+          assert.deepEqual(on(client).run(first), expected[0], where);
           const want = (own.all() as Record<string, unknown>[]).map((row) => ({ ...row })), got = on(client).run(untyped) as Record<string, unknown>[];
           assert.deepEqual(got, want, where);
           assert.deepEqual(Object.keys(got[0]!), Object.keys(want[0]!), where);
@@ -76,6 +86,7 @@ test("sqlite: a migration between reads of a statement on node:sqlite is read on
       }
     }
   } finally {
+    other.close();
     db.close();
     await closeSessions();
   }
@@ -155,6 +166,55 @@ test("sqlite: a node:sqlite row as wide as its statement's columns were before a
     assert.deepEqual(on(wider).run(items), [{ id: 1, name: "a", price: 1.5 }]);
     db.exec("alter table items add column qty integer default 7");
     assert.deepEqual(on(narrower).run(items), [{ id: 1, name: "a", price: 1.5 }]);
+  } finally {
+    db.close();
+    await closeSessions();
+  }
+});
+
+test("sqlite: node:sqlite's columns() is called once for each time a statement is compiled where the statement counts them, and never for one row where it doesn't", async () => {
+  const { db, built } = sqliteProject("reylo-rows-names-", "create table items (id integer primary key, name text, price real); insert into items values (1, 'a', 1.5)");
+  try {
+    const items = await built("items", "select * from items order by id"), first = await built("first", "select * from items where id = 1");
+    const row = { id: 1, name: "a", price: 1.5 };
+    let calls = 0, compiled = 0;
+    const columns = () => (calls++, db.prepare("select * from items").columns());
+    // Node counts them from 26.8.
+    const counts = nodeSqliteWith(db, typeof (db.prepare("select 1") as { stat?: unknown }).stat === "function" ? { columns } : { columns, stat: () => compiled });
+    const reads = (client: typeof counts, query: typeof items, expected: unknown) => {
+      calls = 0;
+      for (let i = 0; i < 5; i++) assert.deepEqual(on(client).run(query), expected);
+      return calls;
+    };
+    assert.equal(reads(counts, items, [row]), 1);
+    assert.equal(reads(counts, items, [row]), 0);
+    assert.equal(reads(counts, first, row), 1);
+    assert.equal(reads(nodeSqliteWith(db, { columns, stat: undefined }), first, row), 0);
+    db.exec("create table moved (price real, name text, id integer primary key); insert into moved select price, name, id from items; drop table items; alter table moved rename to items");
+    compiled++;
+    assert.equal(reads(counts, items, [row]), 1);
+    assert.equal(reads(counts, first, row), 1);
+  } finally {
+    db.close();
+    await closeSessions();
+  }
+});
+
+test("sqlite: a read whose object some Nodes can't name after a column was dropped is run again, and a write is not", async () => {
+  const { db, built } = sqliteProject("reylo-rows-unnamed-", "create table items (id integer primary key, name text); insert into items values (1, 'a')");
+  try {
+    let thrown = 0;
+    // Node 22, 24 before 24.20, 25, and 26 before 26.6.
+    const unnamed = nodeSqliteWith(db, { stat: undefined }, (read) => {
+      if (thrown++) return read;
+      throw new Error("Cannot get name of column 2");
+    });
+    assert.deepEqual(on(unnamed).run(await built("first", "select * from items where id = 1")), { id: 1, name: "a" });
+    assert.equal(thrown, 2);
+    const add = await built("add", "insert into items (name) values ('b') returning *");
+    thrown = 0;
+    assert.throws(() => on(unnamed).run(add), /Cannot get name of column 2/);
+    assert.equal((db.prepare("select count(*) as n from items").get() as { n: number }).n, 2);
   } finally {
     db.close();
     await closeSessions();
