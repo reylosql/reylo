@@ -31,7 +31,7 @@ import { bareName, namedFields, type EngineType } from "./engine-type.ts";
 import { fromHex, fromWkb, toHex, toWkb, type Geometry } from "./geojson.ts";
 import { arrayWriter, writeDate, writeInterval } from "./postgres-values.ts";
 import type { Write } from "./statement.ts";
-import { columnKind, DecodeError, describe, elementKind, isoYear, ParameterError, vectorText, type Dialect } from "./values.ts";
+import { columnKind, DecodeError, describe, elementKind, isoYear, ParameterError, sameDecimal, vectorText, type Dialect } from "./values.ts";
 
 /** The `js.codecs` section as the engine parses it (engine/core/src/config.rs). */
 export type Codecs = {
@@ -357,31 +357,6 @@ function isoDuration(text: string): string {
   if (m === null) return text;
   const fraction = (m[5] ?? "").replace(/\.?0+$/, "");
   return `${m[1] ?? ""}PT${+m[2]!}H${+m[3]!}M${+m[4]!}${fraction}S`;
-}
-
-/** Whether every digit of a decimal's text survives as a double: the number's own shortest text is the same decimal. */
-function sameDecimal(text: string, n: number): boolean {
-  const canonical = (s: string): string => {
-    let sign = "";
-    if (s[0] === "-" || s[0] === "+") (sign = s[0] === "-" ? "-" : ""), (s = s.slice(1));
-    let [whole = "", frac = ""] = s.split(".");
-    let exp = 0;
-    const e = /[eE]([+-]?\d+)$/.exec(frac || whole);
-    if (e) {
-      exp = +e[1]!;
-      if (frac) frac = frac.slice(0, e.index);
-      else whole = whole.slice(0, e.index);
-    }
-    // The digits and where the point falls in them, then neither zero at either end.
-    let digits = whole + frac;
-    let point = whole.length + exp;
-    const lead = digits.length - digits.replace(/^0+/, "").length;
-    digits = digits.slice(lead).replace(/0+$/, "");
-    point -= lead;
-    if (digits === "") return "0";
-    return `${sign}${digits}@${point}`;
-  };
-  return canonical(text) === canonical(String(n));
 }
 
 // The whole text each Temporal codec reads. Temporal's own parsers take more, and change it
