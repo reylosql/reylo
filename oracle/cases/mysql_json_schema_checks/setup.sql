@@ -27,3 +27,7 @@ create table left_side (id int primary key, tag json, check (json_schema_valid('
 create table right_side (id int primary key, tag json, check (json_schema_valid('{"type":"integer"}', tag)));
 insert into left_side values (1, '"a"');
 insert into right_side values (1, '7'), (2, '8');
+-- A view MySQL materializes: a wildcard's column of it names the base table's column of the view's own name for it.
+create table swaps (id int primary key, doc json, other json, state enum('on','off') not null, mode enum('auto','manual') not null, check (json_schema_valid('{"type":"integer"}', doc)), check (json_schema_valid('{"type":"string"}', other)));
+insert into swaps values (1, '1', '"o1"', 'on', 'auto'), (2, '2', '"o2"', 'off', 'manual');
+create view swapped as select id, other as doc, doc as other, mode as state, state as mode, count(*) as n from swaps group by id;

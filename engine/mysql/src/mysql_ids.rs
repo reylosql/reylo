@@ -69,14 +69,32 @@ fn named(table: &str, column: &str) -> String {
     format!("{}.{}", quoted(table), quoted(column))
 }
 
-/// Which of a statement's `count` result columns read a column of a FROM item bare, so that the
-/// column the prepare names as its origin is the one whose values it holds: a select list's column
-/// reference, renamed or in parentheses or not, and a wildcard's columns, of a SELECT with no WITH and
-/// no set operation, whose origins the prepare names ([`crate::mysql_params::traced_from`]); each with
-/// whether it names its table (`p.id`, `p.*`). Not a cast of one, which the prepare names the same
-/// origin for. Of a column a USING or a NATURAL join merges, the prepare names the side its values
-/// are read from, the right one's under a RIGHT join.
-pub(crate) fn column_reads(statement: &Statement, count: usize) -> Vec<Option<bool>> {
+/// How a select list reads a column of a FROM item bare ([`column_reads`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ColumnRead {
+    /// Whether it names its table (`p.id`, `p.*`).
+    pub named: bool,
+    /// Whether a wildcard reads it.
+    pub wildcard: bool,
+}
+
+impl ColumnRead {
+    /// Whether the column the prepare names as its origin is the one whose values it holds, over a
+    /// FROM that holds a view (`viewed`) or none. A wildcard's column of a view MySQL materializes
+    /// names the view's base table with the view's own name for the column (`v.*` of `select other as
+    /// doc from t group by …` reads `t.doc`), as a derived table's does.
+    pub(crate) fn traced(self, viewed: bool) -> bool {
+        !(self.wildcard && viewed)
+    }
+}
+
+/// How each of a statement's `count` result columns reads a column of a FROM item bare, where it
+/// does, so that the prepare names the column it reads as its origin ([`ColumnRead::traced`]): a
+/// select list's column reference, renamed or in parentheses or not, and a wildcard's columns, of a
+/// SELECT with no WITH and no set operation ([`crate::mysql_params::traced_from`]). Not a cast of
+/// one, which the prepare names the same origin for. Of a column a USING or a NATURAL join merges,
+/// the prepare names the side its values are read from, the right one's under a RIGHT join.
+pub(crate) fn column_reads(statement: &Statement, count: usize) -> Vec<Option<ColumnRead>> {
     let mut out = vec![None; count];
     let Statement::Query(q) = statement else { return out };
     let SetExpr::Select(select) = q.body.as_ref() else { return out };
@@ -89,11 +107,11 @@ pub(crate) fn column_reads(statement: &Statement, count: usize) -> Vec<Option<bo
     let widths: Vec<Option<usize>> = select.projection.iter().map(|item| (!matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))).then_some(1)).collect();
     for (item, place) in select.projection.iter().zip(reylo_engine_core::analysis::places(&widths, count)) {
         let read = match item {
-            SelectItem::Wildcard(_) => Some(false),
-            SelectItem::QualifiedWildcard(..) => Some(true),
+            SelectItem::Wildcard(_) => Some(ColumnRead { named: false, wildcard: true }),
+            SelectItem::QualifiedWildcard(..) => Some(ColumnRead { named: true, wildcard: true }),
             SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => match written(e) {
-                e @ Expr::Identifier(_) => (!crate::mysql::is_variable(e)).then_some(false),
-                Expr::CompoundIdentifier(parts) => (parts.len() > 1).then_some(true),
+                e @ Expr::Identifier(_) => (!crate::mysql::is_variable(e)).then_some(ColumnRead { named: false, wildcard: false }),
+                Expr::CompoundIdentifier(parts) => (parts.len() > 1).then_some(ColumnRead { named: true, wildcard: false }),
                 _ => None,
             },
             _ => None,
@@ -114,7 +132,7 @@ pub(crate) fn bare_columns(statement: &Statement, columns: &[&str]) -> Vec<bool>
         }
     }
     let own = |name: &str| !natural && !using.iter().any(|merged| merged.eq_ignore_ascii_case(name));
-    column_reads(statement, columns.len()).into_iter().zip(columns).map(|(read, name)| read.is_some_and(|qualified| qualified || own(name))).collect()
+    column_reads(statement, columns.len()).into_iter().zip(columns).map(|(read, name)| read.is_some_and(|read| read.named || own(name))).collect()
 }
 
 /// A name as a key's name writes it: as it is where it is a plain identifier, else in backquotes,
@@ -214,12 +232,14 @@ mod tests {
     #[test]
     fn a_result_column_read_from_a_table_says_whether_it_names_the_table() {
         let reads = |sql: &str, count: usize| column_reads(&crate::mysql::parse_default(sql).unwrap().remove(0), count);
-        let (named, unnamed) = (Some(true), Some(false));
-        assert_eq!(reads("select id, (p.id) as k, id + 1, @v, upper(p.id), p.* from posts p", 7), [unnamed, named, None, None, None, named, named]);
+        let [named, unnamed, star, table_star] = [(true, false), (false, false), (false, true), (true, true)].map(|(named, wildcard)| Some(ColumnRead { named, wildcard }));
+        assert_eq!(reads("select id, (p.id) as k, id + 1, @v, upper(p.id), p.* from posts p", 7), [unnamed, named, None, None, None, table_star, table_star]);
         // A merged column too, whose values are those of the side the prepare names.
-        assert_eq!(reads("select id, a.id, * from posts p right join authors a using (id)", 4), [unnamed, named, unnamed, unnamed]);
+        assert_eq!(reads("select id, a.id, * from posts p right join authors a using (id)", 4), [unnamed, named, star, star]);
         // An expression beside a wildcard leaves the wildcard's columns their own.
-        assert_eq!(reads("select *, count(*) over () from posts", 3), [unnamed, unnamed, None]);
+        assert_eq!(reads("select *, count(*) over () from posts", 3), [star, star, None]);
+        // Beside a view, a wildcard's column may be the view's, which the prepare names as its base table's.
+        assert_eq!([named, unnamed, star, table_star].map(|read| (read.unwrap().traced(false), read.unwrap().traced(true))), [(true, true), (true, true), (true, false), (true, false)]);
         assert_eq!(reads("with t as (select id from posts) select id from t", 1), [None]);
     }
 

@@ -142,6 +142,11 @@ impl Typed {
         let table = self.tables.origin(table)?;
         Some((table, table.column(&column.to_ascii_lowercase())?))
     }
+
+    /// Whether one of those tables is a view.
+    pub(crate) fn hold_a_view(&self) -> bool {
+        self.tables.hold_a_view()
+    }
 }
 
 /// The type a column's definition gives where a prepare says less of it: a BIGINT's 64 bits, a

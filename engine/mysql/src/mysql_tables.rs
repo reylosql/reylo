@@ -278,6 +278,11 @@ impl Tables {
         self.0.values().all(|found| found.table().is_some_and(|table| !table.is_view()))
     }
 
+    /// Whether one is a view.
+    pub(crate) fn hold_a_view(&self) -> bool {
+        self.iter().any(Table::is_view)
+    }
+
     /// Whether all the catalog lists of them was read.
     pub(crate) fn all_read(&self) -> bool {
         !self.0.values().any(|found| matches!(**found, Found::Unread))
