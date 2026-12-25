@@ -251,7 +251,7 @@ test("the run time leaves a document as its database wrote it, NaN's text includ
   assert.deepEqual(numbersInJson([1, 2], { items: false, flat: true }, "doc"), [1, 2]);
   assert.throws(() => numbersInJson({ xs: [[1, 2]] }, { keys: [["xs", { items: false, flat: true }]] }, "doc"), /Column "doc" holds, inside its JSON, a Postgres array of more than one dimension/);
   // One another alternative lets nest is read as that alternative's, its integers refused as any.
-  const nests = { items: false, elements: [{ items: "integer", flat: true }], flat: true, nested: [{ type: "array", prefixItems: [{ type: "array", items: { type: "integer" } }], items: false }] } as const;
+  const nests = { either: [{ items: false, elements: [{ items: "integer", flat: true }], flat: true }], nested: [{ type: "array", prefixItems: [{ type: "array", items: { type: "integer" } }], items: false }] } as const;
   assert.deepEqual(numbersInJson([[7]], nests, "doc", undefined, describes), [[7]]);
   assert.throws(() => numbersInJson([[2 ** 53]], nests, "doc", undefined, describes), /at \/0\/0, the integer 9007199254740992/);
   assert.throws(() => numbersInJson([[7], [7]], nests, "doc", undefined, describes), /a Postgres array of more than one dimension/);
@@ -419,6 +419,14 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
   for (const kept of ["12.50", "1e3", "-0", "9007199254740992", "0.1", '"NaN"', '{"n":1.50}']) assert.deepEqual(numbersInJson(exactJson(`{"amount" : ${kept}}`), jsonNumbers(stored)!, "doc"), { amount: JSON.parse(kept) }, kept);
   for (const lost of ["1234567890123456.1234", "9007199254740993", "0.1000000000000000055"]) assert.throws(() => numbersInJson(exactJson(`{"amount" : ${lost}}`), jsonNumbers(stored)!, "doc"), new RegExp(`Column "doc" holds, inside its JSON at /amount, the number ${lost.replace(".", "\\.")}, whose digits a JavaScript number wouldn't keep`), lost);
   assert.throws(() => numbersInJson({ amount: 1.5 }, jsonNumbers(stored)!, "doc"), /the decimal 1\.5, whose digits were read as a JavaScript number/);
+  // A 64-bit integer there is refused past 2^53 as anywhere, though the number's shortest text is its digits.
+  const wide = object({ amount: int8 });
+  for (const [type, codecs] of [[checked({ anyOf: [object({ amount: decimal }), wide, object({ amount: {} })] }), {}], [checked({ anyOf: [object({ amount: decimal }), wide] }), { decimal: "number" }]] as const)
+    assert.throws(() => numbersInJson(exactJson(`{"amount" : 1000000000000000100}`), jsonNumbers(type, "postgres", codecs)!, "doc", (_, text) => Number(text)), /at \/amount, the integer 1000000000000000128, which is past 2\^53 - 1/);
+  // An array of more dimensions than its type has is told from another alternative's by the whole document.
+  const costs = checked({ anyOf: [{ type: "array", items: { type: "array", items: decimal } }, { type: "array", prefixItems: [{ type: "array", prefixItems: [{ type: "array", items: { type: "number" } }], items: false }, { enum: ["none"] }], items: false, minItems: 2 }] });
+  assert.throws(() => numbersInJson(exactJson("[[[1234567890123456.1234]], [8]]"), jsonNumbers(costs)!, "doc", undefined, describes), /a Postgres array of more than one dimension/);
+  assert.deepEqual(numbersInJson(exactJson(`[[[1.5]], "none"]`), jsonNumbers(costs)!, "doc", undefined, describes), [[[1.5]], "none"]);
   // An object that never holds the decimal's key leaves it read (`price` beside `count`).
   const apart = checked({ type: "array", items: { anyOf: [object({ price: decimal, id: int8 }), object({ count: int4 }), { type: "string" }] } });
   assert.equal(renderType(apart), "({ price: string; id: number } | { count: number } | string)[]");
@@ -492,10 +500,10 @@ test("JSON alternatives are read place by place, each number as what every alter
   assert.deepEqual(numbersInJson(exactJson(`{"a" : {"price" : 12345678901234567.890, "meta" : {"w" : 1}}, "b" : {"price" : 0.10, "meta" : {}}}`), priced, "doc"), { a: { price: "12345678901234567.890", meta: { w: 1 } }, b: { price: "0.10", meta: {} } });
   assert.throws(() => numbersInJson(exactJson(`{"a" : {"price" : 1.50, "meta" : {"w" : 9007199254740993}}}`), priced, "doc"), /at \/a\/meta\/w, the integer 9007199254740992/);
   // An array one member lets nest is told by its schema before the numbers beside it are read as text.
-  const nests = { type: "array", prefixItems: [{ type: "number" }, { type: "array" }], items: false };
-  assert.deepEqual(numbersInJson(exactJson(`{"n" : 1.50, "xs" : [2.50, [1]]}`), { keys: [["xs", { items: "decimal", flat: true, nested: [nests] }], ["n", "decimal"]] }, "doc", undefined, describes), { n: "1.50", xs: ["2.50", [1]] });
-  const texts = { type: "array", prefixItems: [{ type: "string" }, { type: "array" }], items: false };
-  assert.throws(() => numbersInJson(exactJson(`{"n" : 1.50, "xs" : [2.50, [1]]}`), { keys: [["xs", { items: "decimal", flat: true, nested: [texts] }], ["n", "decimal"]] }, "doc", undefined, describes), /a Postgres array of more than one dimension/);
+  const nests = { type: "object", properties: { n: { type: "number" }, xs: { type: "array", prefixItems: [{ type: "number" }, { type: "array" }], items: false } } };
+  assert.deepEqual(numbersInJson(exactJson(`{"n" : 1.50, "xs" : [2.50, [1]]}`), { either: [{ keys: [["n", "decimal"], ["xs", { items: "decimal", flat: true }]] }], nested: [nests] }, "doc", undefined, describes), { n: "1.50", xs: ["2.50", [1]] });
+  const texts = { type: "object", properties: { n: { type: "string" }, xs: { type: "array", prefixItems: [{ type: "number" }, { type: "array" }], items: false } } };
+  assert.throws(() => numbersInJson(exactJson(`{"n" : 1.50, "xs" : [2.50, [1]]}`), { either: [{ keys: [["n", "decimal"], ["xs", { items: "decimal", flat: true }]] }], nested: [texts] }, "doc", undefined, describes), /a Postgres array of more than one dimension/);
   // An unsigned 64-bit integer's reading refuses every number a signed one's does.
   assert.throws(() => numbersInJson(JSON.parse(`[{"v" : -9007199254740993}]`), of("a signed and an unsigned 64-bit integer under one key"), "doc"), /at \/0\/v, the integer -9007199254740992, which is below -\(2\^53 - 1\)/);
   // Text, a float and a truth value beside the objects are left as JSON gives them.

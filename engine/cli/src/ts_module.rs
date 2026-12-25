@@ -17,6 +17,7 @@ use crate::typescript::{
 use reylo_engine_core::api::utf16_offset;
 use reylo_engine_core::dialect::Dialect;
 use serde_json::{json, Map, Value};
+use std::cell::Cell;
 use std::sync::LazyLock;
 
 /// What a statement's module is written from (src/loader.ts, `ModuleInput`).
@@ -193,20 +194,25 @@ fn is_safe_bound(n: Option<&Value>) -> bool {
 /// Where JSON a schema describes holds what the run time reads (src/render.ts, `schemaNumbers`):
 /// an integer that may pass 2^53 - 1, as every one may but those its bounds hold within it, a decimal,
 /// read as `decimal` says (`json_decimal`) where it stands inside an array or an object (not at the
-/// `root`, a lone number), and on Postgres an array whose items hold no array.
-fn schema_numbers(schema: &Value, dialect: Dialect, decimal: Option<&str>, root: bool) -> Option<Value> {
-    place_numbers(&[members_of(schema)], Place { dialect, decimal, root, repeated: 0 })
+/// document's root, a lone number), and on Postgres an array whose items hold no array, in a document
+/// that isn't one another of its alternatives describes.
+fn schema_numbers(schema: &Value, dialect: Dialect, decimal: Option<&str>) -> Option<Value> {
+    let nests = Cell::new(false);
+    let at = place_numbers(&[members_of(schema)], Place { dialect, decimal, root: true, repeated: 0, nests: &nests })?;
+    Some(if nests.get() { json!({ "either": parts_of(&at), "nested": [schema] }) } else { at })
 }
 
 /// What the numbers at a place are read by (src/render.ts, `Place`): the document's database, how a
-/// decimal is read, whether the place is the whole document, and how many places above it are ones
-/// whose schemas are each read at several places beneath (`repeated`).
+/// decimal is read, whether the place is the whole document, how many places above it are ones whose
+/// schemas are each read at several places beneath (`repeated`), and whether an array held to one
+/// level was found where another alternative's holds arrays (`nests`).
 #[derive(Clone, Copy)]
 struct Place<'a> {
     dialect: Dialect,
     decimal: Option<&'a str>,
     root: bool,
     repeated: usize,
+    nests: &'a Cell<bool>,
 }
 
 /// One of the schemas a value may be described by (src/render.ts, `Member`): one that is no union,
@@ -349,15 +355,6 @@ impl<'v> Member<'v> {
             (_, None) => self.unnamed().into_iter().flat_map(members_of).collect(),
         }
     }
-
-    /// Its JSON Schema (src/render.ts, `literalSchema`).
-    fn schema(self) -> Value {
-        match self {
-            Member::Schema(m) => Value::Object(m.clone()),
-            Member::Listed(Value::Array(values)) => json!({ "type": "array", "prefixItems": values.iter().map(|v| json!({ "enum": [v] })).collect::<Vec<_>>(), "items": false }),
-            Member::Listed(v) => json!({ "enum": [v] }),
-        }
-    }
 }
 
 /// What a place reads as where a value there is one that any of `values` describes, each the members
@@ -403,15 +400,15 @@ pub(crate) fn parts_of(at: &Value) -> Vec<&Value> {
 /// which reads that text too, the same text where another alternative holds it as its own and not a
 /// float's, since a check of another key can tell the two apart. The decimal there is the number JSON gives, refused where that
 /// isn't its digits (`"unrounded"`). Integers read apart are read as the widest, which refuses all
-/// that each refuses.
+/// that each refuses, and so are they beside a decimal read as a number.
 fn leaf_numbers(values: &[Vec<Member<'_>>], of: Place<'_>) -> Option<Value> {
     let leaves: Vec<Vec<Option<&str>>> = values.iter().map(|members| members.iter().map(|m| leaf_of(*m, of)).collect()).collect();
     let read = |leaves: &[Option<&str>], at: &str| leaves.contains(&Some(at));
-    let Some(decimal) = of.decimal.filter(|decimal| leaves.iter().any(|leaves| read(leaves, decimal))) else {
-        return ["unbounded", "unsigned", "integer"].into_iter().find(|at| leaves.iter().any(|leaves| read(leaves, at))).map(Value::from);
-    };
+    let integer = ["unbounded", "unsigned", "integer"].into_iter().find(|at| leaves.iter().any(|leaves| read(leaves, at))).map(Value::from);
+    let Some(decimal) = of.decimal.filter(|decimal| leaves.iter().any(|leaves| read(leaves, decimal))) else { return integer };
     let another = decimal != "decimal" && values.iter().zip(&leaves).any(|(members, leaves)| !read(leaves, decimal) && holds_non_finite_text(members));
-    Some(if another || values.iter().flatten().any(|m| m.is_any()) { "unrounded" } else { decimal }.into())
+    let at = if another || values.iter().flatten().any(|m| m.is_any()) { "unrounded" } else { decimal };
+    either([integer.filter(|_| at == "unrounded" || at == "decimal:number"), Some(at.into())])
 }
 
 /// Whether text one alternative holds may be what Postgres writes for a decimal's NaN or infinities,
@@ -458,8 +455,7 @@ const REPEATS: usize = 3;
 /// array may, since Postgres holds no array to the dimensions its type has. Where the project lets
 /// such an array nest, its items are read at any depth (`deep`); else on Postgres an array whose
 /// items hold no array is held to one (`flat`), but for one that is always empty, which no Postgres
-/// array's type is, and but for a value that is another of the arrays (`nested`), as any is where one
-/// of them may be any JSON.
+/// array's type is.
 ///
 /// A list's items are read once for each position a tuple beside it names, so a plan grows as many
 /// times at each level of a list of such lists. Past `REPEATS` of them what stands at any position is
@@ -469,7 +465,10 @@ fn array_numbers(arrays: &[Member<'_>], of: Place<'_>) -> Option<Value> {
     let holding: Vec<Member<'_>> = arrays.iter().copied().filter(|m| m.holds_array()).collect();
     let deep = arrays.iter().any(|m| matches!(m, Member::Schema(m) if schema_nests(m)));
     let list = |m: &Member<'_>| matches!(m, Member::Schema(m) if !m.contains_key("prefixItems")) && is_typed(m.items()) && !m.holds_array();
-    let flat = !deep && of.dialect == Dialect::Postgres && !holding.iter().any(|m| m.is_any()) && arrays.iter().any(list);
+    let flat = !deep && of.dialect == Dialect::Postgres && arrays.iter().any(list);
+    if flat && !holding.is_empty() {
+        of.nests.set(true);
+    }
     let width = arrays.iter().map(|m| m.prefix().len()).max().unwrap_or(0);
     let repeats = arrays.iter().any(|m| is_typed(m.items()) && m.prefix().len() < width);
     let inside = Place { repeated: of.repeated + usize::from(repeats), ..of };
@@ -501,9 +500,6 @@ fn array_numbers(arrays: &[Member<'_>], of: Place<'_>) -> Option<Value> {
     }
     if flat {
         plan.insert("flat".into(), Value::Bool(true));
-        if !holding.is_empty() {
-            plan.insert("nested".into(), holding.iter().map(|m| m.schema()).collect());
-        }
     }
     Some(Value::Object(plan))
 }
@@ -590,7 +586,7 @@ pub(crate) fn json_numbers(t: &Value, dialect: Dialect, decimal: Option<&str>) -
             if dialect == Dialect::Clickhouse || t.get("schema").is_none() {
                 None
             } else {
-                schema_numbers(&schema_of(t), dialect, decimal, true)
+                schema_numbers(&schema_of(t), dialect, decimal)
             }
         }
         _ => None,

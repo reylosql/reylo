@@ -7,7 +7,7 @@
 // or `jsonb` value nothing constrains is any JSON value: `Json`, which the generated module imports
 // from `reylo`.
 import { CODEC_TYPE, leafCodec, type Codec, type Codecs } from "./codecs.ts";
-import { admitsArray, asList, bareName, isFalseSchema, isMysqlSet, namedFields, nestsAnyDeep, schemaNests, schemaOf, type EngineType } from "./engine-type.ts";
+import { admitsArray, asList, bareName, isFalseSchema, isMysqlSet, namedFields, nestsAnyDeep, schemaNests, schemaOf, type EngineType, type JsonSchema } from "./engine-type.ts";
 import { columnKind, holdsDecimal, isDecimal, isRowKind, kindType as typeOfKind, NON_FINITE_TEXT, partsOf, RANGE_BOUNDS, type Dialect, type JsonDecimal, type JsonNumbers } from "./values.ts";
 
 /** GeoJSON's type of each geometry subtype the type descriptor names (@types/geojson). */
@@ -166,7 +166,7 @@ export function jsonNumbers(t: EngineType, dialect: Dialect = "postgres", codecs
     case "struct":
       return dialect === "postgres" ? objectPlan(lastOfEachName(namedFields(t)).map((f) => [f.name, jsonNumbers(f.type, dialect, codecs)])) : undefined;
     case "json":
-      return dialect === "clickhouse" || t.schema === undefined ? undefined : schemaNumbers(schemaOf(t), dialect, jsonDecimal(dialect, codecs), true);
+      return dialect === "clickhouse" || t.schema === undefined ? undefined : schemaNumbers(schemaOf(t), dialect, jsonDecimal(dialect, codecs));
     default:
       return undefined;
   }
@@ -183,18 +183,21 @@ const safe = (n: unknown) => typeof n === "number" && Math.abs(n) <= Number.MAX_
  * pass 2^53 - 1, as every one may but those its bounds hold within it, a decimal, which its `format`
  * says, read as `decimal` says where it stands inside an array or an object (not at the `root`,
  * where a document is a lone number, whose text no reader keeps), and on Postgres an array whose
- * items hold no array.
+ * items hold no array, in a document that isn't one another of its alternatives describes.
  */
-function schemaNumbers(schema: unknown, dialect: Dialect, decimal: JsonDecimal | undefined, root = false): JsonNumbers | undefined {
-  return placeNumbers([membersOf(schema)], { dialect, decimal, root, repeated: 0 });
+function schemaNumbers(schema: unknown, dialect: Dialect, decimal: JsonDecimal | undefined): JsonNumbers | undefined {
+  const nests = { found: false };
+  const at = placeNumbers([membersOf(schema)], { dialect, decimal, root: true, repeated: 0, nests });
+  return at && nests.found ? { either: partsOf(at), nested: [schema as JsonSchema] } : at;
 }
 
 /**
  * What the numbers at a place are read by: the document's database, how a decimal is read,
- * whether the place is the whole document, and how many places above it are ones whose schemas are
- * each read at several places beneath (`repeated`).
+ * whether the place is the whole document, how many places above it are ones whose schemas are
+ * each read at several places beneath (`repeated`), and whether an array held to one level was found
+ * where another alternative's holds arrays (`nests`).
  */
-type Place = { readonly dialect: Dialect; readonly decimal: JsonDecimal | undefined; readonly root: boolean; readonly repeated: number };
+type Place = { readonly dialect: Dialect; readonly decimal: JsonDecimal | undefined; readonly root: boolean; readonly repeated: number; readonly nests: { found: boolean } };
 
 /** A schema that is no union and lists no array or object, one of those a value may be described by (`membersOf`). */
 type Member = Record<string, unknown>;
@@ -257,14 +260,17 @@ const mayBe = (m: Member, kind: string) => isAny(m) || (literalsOf(m) === undefi
  * no decimal: a number in JSON of any type, and under a codec, which reads that text too, the same
  * text where another alternative holds it as its own and not a float's, since a check of another key
  * can tell the two apart. The decimal there is the number JSON gives, refused where that isn't its digits (`"unrounded"`).
- * Integers read apart are read as the widest, which refuses all that each refuses.
+ * Integers read apart are read as the widest, which refuses all that each refuses, and so are they
+ * beside a decimal read as a number.
  */
 function leafNumbers(values: readonly Member[][], of: Place): JsonNumbers | undefined {
   const leaves = values.map((members) => members.map((m) => leafOf(m, of)));
   const read = leaves.flat();
-  if (!read.includes(of.decimal) || of.decimal === undefined) return (["unbounded", "unsigned", "integer"] as const).find((at) => read.includes(at));
+  const integer = (["unbounded", "unsigned", "integer"] as const).find((at) => read.includes(at));
+  if (!read.includes(of.decimal) || of.decimal === undefined) return integer;
   const another = of.decimal !== "decimal" && values.some((members, i) => !leaves[i]!.includes(of.decimal) && holdsNonFiniteText(members));
-  return another || values.some((members) => members.some(isAny)) ? "unrounded" : of.decimal;
+  const at = another || values.some((members) => members.some(isAny)) ? "unrounded" : of.decimal;
+  return at === "unrounded" || at === "decimal:number" ? either([integer, at]) : at;
 }
 
 /** What a number a member describes reads as by itself. */
@@ -304,8 +310,7 @@ const same = (a: JsonNumbers | undefined, b: JsonNumbers | undefined) => JSON.st
  * than its items, but one Postgres wrote from a Postgres array may, since Postgres holds no array to
  * the dimensions its type has. Where the project lets such an array nest, its items are read at any
  * depth (`deep`); else on Postgres an array whose items hold no array is held to one (`flat`), but
- * for one that is always empty, which no Postgres array's type is, and but for a value that is
- * another of the arrays (`nested`), as any is where one of them may be any JSON.
+ * for one that is always empty, which no Postgres array's type is.
  *
  * A list's items are read once for each position a tuple beside it names, so a plan grows as many
  * times at each level of a list of such lists. Past `REPEATS` of them what stands at any position is
@@ -316,7 +321,8 @@ function arrayNumbers(arrays: readonly Member[], of: Place): JsonNumbers | undef
   const prefixOf = (m: Member) => (Array.isArray(m.prefixItems) ? (m.prefixItems as unknown[]) : []);
   const places = (m: Member) => [...prefixOf(m), m.items ?? true];
   const holding = arrays.filter((m) => places(m).some(admitsArray));
-  const deep = arrays.some(schemaNests), flat = !deep && of.dialect === "postgres" && !holding.some(isAny) && arrays.some((m) => m.prefixItems === undefined && isTyped(m.items) && !holding.includes(m));
+  const deep = arrays.some(schemaNests), flat = !deep && of.dialect === "postgres" && arrays.some((m) => m.prefixItems === undefined && isTyped(m.items) && !holding.includes(m));
+  if (flat && holding.length) of.nests.found = true;
   const width = Math.max(0, ...arrays.map((m) => prefixOf(m).length));
   const repeats = arrays.some((m) => isTyped(m.items) && prefixOf(m).length < width), inside = { ...of, repeated: of.repeated + Number(repeats) };
   let elements: (JsonNumbers | undefined)[] = [], items: JsonNumbers | undefined;
@@ -331,7 +337,7 @@ function arrayNumbers(arrays: readonly Member[], of: Place): JsonNumbers | undef
     while (elements.length && same(elements.at(-1), items)) elements.pop();
   }
   if (items === undefined && !elements.length && !flat) return undefined;
-  return { items: items ?? false, ...(elements.length ? { elements: elements.map((at) => at ?? null) } : {}), ...(deep ? { deep } : {}), ...(flat ? { flat, ...(holding.length ? { nested: holding } : {}) } : {}) };
+  return { items: items ?? false, ...(elements.length ? { elements: elements.map((at) => at ?? null) } : {}), ...(deep ? { deep } : {}), ...(flat ? { flat } : {}) };
 }
 
 /**

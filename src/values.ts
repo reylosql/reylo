@@ -62,10 +62,11 @@ export type Columns = readonly (readonly [name: string, kind: Kind, delimiter?: 
  * it is the text's every digit; for an
  * array, `items` for its elements (`false` where they need nothing), the first of them by place in
  * `elements` where they differ, through nested arrays where `deep`, and `flat` where it is held to
- * one level, but where the value is one of `nested`; `keys` for an object's fields, `others` for
- * every key they don't name; and `either` where a place may hold values of different kinds, the
- * readings of each (a number or text, an array, an object), the value's own kind picking them. A
- * null element or named field skips the reading that applies everywhere else.
+ * one level; `keys` for an object's fields, `others` for every key they don't name; and `either`
+ * where a place may hold values of different kinds, the readings of each (a number or text, an
+ * array, an object), the value's own kind picking them, each in turn where a wide integer is refused
+ * beside a decimal read as a number. A null element or named field skips the reading that applies
+ * everywhere else, and no array is held to one level in a document that one of `nested` describes.
  */
 export type JsonNumbers =
   | "integer"
@@ -73,9 +74,9 @@ export type JsonNumbers =
   | "unbounded"
   | "unrounded"
   | JsonDecimal
-  | { readonly items: JsonNumbers | false; readonly elements?: readonly (JsonNumbers | null)[]; readonly deep?: true; readonly flat?: true; readonly nested?: readonly JsonSchema[] }
+  | { readonly items: JsonNumbers | false; readonly elements?: readonly (JsonNumbers | null)[]; readonly deep?: true; readonly flat?: true }
   | { readonly keys: readonly (readonly [key: string, at: JsonNumbers | null])[]; readonly others?: JsonNumbers }
-  | { readonly either: readonly JsonNumbers[] };
+  | { readonly either: readonly JsonNumbers[]; readonly nested?: readonly JsonSchema[] };
 
 /** A decimal inside a JSON value: its digits, or the codec `js.codecs.decimal` gives it (src/codecs.ts). */
 export type JsonDecimal = "decimal" | `decimal:${string}`;
@@ -239,10 +240,11 @@ export type DecimalCodec = (codec: string, text: string) => unknown;
 
 /**
  * What a walk of one value reads by, its column, its decimals' codec and, where the plan holds
- * `nested`, whether a schema describes a value (src/json-schema.ts, `describes`), and whether it met
- * an array of more dimensions than its type has, which is refused once every number is read.
+ * `nested`, whether a schema describes a value (src/json-schema.ts, `describes`), whether one of
+ * them describes the document it is in, and whether it met an array of more dimensions than its
+ * type has, which is refused once every number is read.
  */
-type Walk = { readonly column: string; readonly codec: DecimalCodec | undefined; readonly matches: ((schema: JsonSchema, v: unknown) => boolean) | undefined; deeper: boolean };
+type Walk = { readonly column: string; readonly codec: DecimalCodec | undefined; readonly matches: ((schema: JsonSchema, v: unknown) => boolean) | undefined; nests: boolean; deeper: boolean };
 
 /**
  * A parsed JSON value, held to its type at `at`: a Postgres array there is written with as many
@@ -256,7 +258,7 @@ type Walk = { readonly column: string; readonly codec: DecimalCodec | undefined;
  * wrote, which the run time leaves as it is.
  */
 export function numbersInJson(v: unknown, at: JsonNumbers, column = "", codec?: DecimalCodec, matches?: Walk["matches"]): unknown {
-  const walk: Walk = { column, codec, matches, deeper: false };
+  const walk: Walk = { column, codec, matches, nests: false, deeper: false };
   let value: unknown;
   try {
     value = read(v, at, walk, undefined, "");
@@ -335,11 +337,18 @@ export function sameDecimal(text: string, n: number): boolean {
   return canonical(text) === canonical(String(n));
 }
 
+/** Whether a parsed JSON value holds an array in an array. */
+const holdsNested = (v: unknown): boolean => v !== null && typeof v === "object" && Object.values(v).some((x) => (Array.isArray(v) && Array.isArray(x)) || holdsNested(x));
+
 /** The value at `at` inside a document, which `holder` holds at `key` (none at the document's root). */
 function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefined, key: string): unknown {
   if (typeof at === "object" && "either" in at) {
     const kind = v === null || typeof v !== "object" ? "string" : Array.isArray(v) ? "items" : "keys";
+    // Asked before a reading below turns the document's decimals into text.
+    const outer = walk.nests;
+    if (at.nested) walk.nests = holdsNested(v) && at.nested.some((schema) => walk.matches!(schema, v));
     for (const inner of at.either) if (typeof inner === "string" ? kind === "string" : kind in inner) v = read(v, inner, walk, holder, key);
+    walk.nests = outer;
     return v;
   }
   if (at === "integer" || at === "unsigned" || at === "unbounded") {
@@ -369,9 +378,9 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
   if (v === null || typeof v !== "object") return v;
   if ("items" in at) {
     if (!Array.isArray(v)) return v;
-    // Asked before a reading below turns the value's decimals into text. A JSON tuple can stand
-    // beside a SQL array in a union: only the tuple's own shape admits nesting.
-    if (at.flat === true && v.some(Array.isArray) && !at.nested?.some((schema) => walk.matches!(schema, v))) walk.deeper = true;
+    // A JSON tuple that holds arrays can stand beside a SQL array in a union, which only the whole
+    // document tells apart.
+    if (at.flat === true && !walk.nests && v.some(Array.isArray)) walk.deeper = true;
     const { items, elements = [] } = at;
     // A Postgres array nests to any depth, each level an array; where its element is a JSON array
     // as well, an array is read as the element, since the two cannot be told apart.
