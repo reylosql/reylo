@@ -99,10 +99,11 @@ pub(crate) fn items_at(select: &Select, count: usize) -> Listed<'_> {
     listed
 }
 
-/// Whether two names of columns are one, which every server compares without regard to case, in
-/// letters past ASCII too: `État` and `état`.
+/// Whether two names of columns are one, which every server compares without regard to case, letter
+/// by letter and past ASCII too: `État` and `état`, but not `ΟΣ` and `ος`, whose last letters are two.
 pub(crate) fn same_column(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+    let folded = |name: &str| name.chars().flat_map(char::to_lowercase).collect::<String>();
+    a.eq_ignore_ascii_case(b) || folded(a) == folded(b)
 }
 
 /// Whether two names may be one on some server: equal without regard to ASCII case, or, where
@@ -341,6 +342,13 @@ pub(crate) fn within_own_database(sql: &str, prefixes: &Prefixes, current: &Curr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_columns_name_is_folded_letter_by_letter() {
+        assert!(same_column("État", "état") && same_column("STATE", "state"));
+        // A capital sigma is `σ` wherever it stands, and a final one, `ς`, is another letter.
+        assert!(same_column("ΤΎΠΟΣ", "τύποσ") && !same_column("ΤΎΠΟΣ", "τύπος"));
+    }
 
     #[test]
     fn a_table_named_with_the_session_database_reads_as_its_bare_name() {
