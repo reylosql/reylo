@@ -1,1 +1,1 @@
-select s from (select (select status from orgs tablesample bernoulli (50) limit 1) as s from notes) x where s = 'live'
+select s from (select (select coalesce(max(status), 'gone') from orgs tablesample bernoulli (50)) as s from notes) x where s = 'live'
