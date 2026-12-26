@@ -1,0 +1,1 @@
+select case when paid_at > '2026-01-04' then json_object('when', 'later', 'at', paid_at) when paid_at <= '2026-01-04' then json_object('when', 'before', 'at', paid_at) else json_object('when', 'never', 'at', paid_at) end as at from invoices

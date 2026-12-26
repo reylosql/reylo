@@ -23,16 +23,16 @@ path_with_loophole.sql: many () -> { body: text(¬NUL)? }
 projection.sql: many () -> { v: int4? }
 row_pin_cycle.sql: many () -> { id: int8, comment: int8 } key (id)
 strict_capture.sql: many () -> { a: text(¬NUL)? }
-strict_no_rows.sql: many () -> { a: text(¬NUL) }
-through_strict.sql: many () -> { j: jsonb { a: string? } }
-through_strict_set.sql: at_most_one () -> { v: text(¬NUL)? }
+strict_no_rows.sql: many () -> { a: text(¬NUL, 'x') }
+through_strict.sql: many () -> { j: jsonb { a: 'x'? } }
+through_strict_set.sql: at_most_one () -> { v: text(¬NUL, 'x')? }
 transform_null_equals.sql: many () -> { id: int8?, code: text(¬NUL)? }
-two_casts.sql: one () -> { v: text(¬NUL)? }
-two_casts_set.sql: at_most_one () -> { a: text(¬NUL) }
+two_casts.sql: one () -> { v: text(¬NUL, 'x')? }
+two_casts_set.sql: at_most_one () -> { a: text(¬NUL, 'x') }
 unaliased_capture.sql: many () -> { v: text(¬NUL)? }
-user_cast_implicit.sql: one () -> { v: text(¬NUL)? }
-user_cast_set.sql: at_most_one (x: int4) -> { a: text(¬NUL) }
-user_cast_written.sql: one () -> { v: text(¬NUL)? }
+user_cast_implicit.sql: one () -> { v: text(¬NUL, 'x')? }
+user_cast_set.sql: at_most_one (x: int4) -> { a: text(¬NUL, 'x') }
+user_cast_written.sql: one () -> { v: text(¬NUL, 'x')? }
 values_column.sql: many () -> { open: bool? }
 whole_row_derived.sql: many () -> { v: bool? }
 whole_row_inner_alias.sql: many () -> { v: bool? }

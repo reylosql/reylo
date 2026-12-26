@@ -11,8 +11,8 @@ sql_object.sql: one () -> { v: json { a: null } } !! reylo14: Column 1 holds a r
 sql_object_jsonb.sql: one () -> { v: jsonb { a: null } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
 three_times.sql: one () -> { v: jsonb { a: true } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
 type_changes.sql: one () -> { v: jsonb { a: 'x', b: 2 } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
-whole_row.sql: one () -> { v: jsonb { a: int32? } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
-whole_row_aggregate.sql: one () -> { v: jsonb ({ a: int32? })[] } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
+whole_row.sql: one () -> { v: jsonb { a: null } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
+whole_row_aggregate.sql: one () -> { v: jsonb ({ a: null })[] } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
 whole_row_at_sql_position.sql: one () -> { v: (record{ a: int4, a: int4? })[] } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
-whole_row_json.sql: one () -> { v: json { a: int32? } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
-whole_row_star.sql: one () -> { v: jsonb { a: int32? } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
+whole_row_json.sql: one () -> { v: json { a: null } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
+whole_row_star.sql: one () -> { v: jsonb { a: null } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.

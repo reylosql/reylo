@@ -188,6 +188,8 @@ Each SQL Server type has one TypeScript type:
 
 A column limited by `check (status in ('open', 'paid'))` is still a `string`. SQL Server ignores trailing spaces when it compares strings, so `'open '` passes that check.
 
+An integer column limited by `check (rating in (1, 2, 3))` is a union of those numbers in a query with a `where`. A parameter written to it is still a `number`.
+
 A `uniqueidentifier` comes back in capitals, as SQL Server writes it. A `char`, `varchar`, or `text` column in a `_UTF8` collation can hold ill-formed UTF-8 bytes. SQL Server refuses `0xFF` yet stores `0xEDA080`, `0x618062`, and `0xF4908080`. Calling `.run()` returns them as `U+FFFD`, so use `cast(v as varbinary(100))` to read the raw bytes.
 
 ### IDs
@@ -279,7 +281,9 @@ Each column can be null unless Reylo can tell it never is ([Inference](https://r
 - **The server's description.** Reylo starts from whether SQL Server describes each column as nullable. SQL Server marks most computed expressions nullable, such as `upper(name)`.
 - **Expressions over columns that are never null** are never null, such as `upper(u.name)` or `total * 2`. That holds with `ANSI_WARNINGS` on, as `mssql` sets it. An overflow then fails instead of giving `NULL`.
 - **A `where` test** makes its column non-null, even across a `left join`: `where o.total > @min` rules out a missing order.
+- **What a write returns.** A column a write sets to a non-null value isn't null in `output`. Neither is a column its `where` tests and it leaves alone, as in `delete from posts output deleted.slug where slug = @slug`.
 - **Check constraints.** A column is non-null wherever a check would fail if it were null. With `check (kind <> 'service' or name is not null)`, `name` is non-null under `where kind = 'service'`. The same goes for `check (kind = 'circle' and radius is not null or kind = 'square' and side is not null)`. Write the kind as a literal, since Reylo doesn't know a parameter's value. This covers a `select` from one table with a `where`, and inner and left joins where some column equals a value, as `kind = 'service'` does. Reylo doesn't read the checks of a join with `top 1`. A check added or enabled `with nocheck` doesn't count.
+- **Case branches.** A branch of a `case` or `iif` reads its columns as `where` would on its `when`, once every earlier `when` failed. After `when note is null`, `note` is non-null in the `else`. A `case` with no `else` stays nullable.
 - **Counts and rankings** are never null: `count(*)`, `count_big(*)`, `row_number()`, and `rank()`.
 - **Aggregates over non-empty groups.** With a non-null argument, `sum`, `avg`, `min`, `max`, and `string_agg` infer non-null when every group holds a row. That includes `string_agg` with `within group (order by …)`. It holds for a plain `group by`, a positive-count `having`, or a `select` with no `from` and no `where`. Groupings with `rollup`, `cube`, `grouping sets`, or `group by all` leave them nullable. For example, `select max(total) as largest from orders having count(*) > 0` infers a non-null `largest`. Calling `.run()` still returns a row or `null`.
 - **Window functions.** Over a window, `sum`, `avg`, `min`, `max`, `first_value`, and `last_value` infer non-null when their argument is non-null. That requires no frame clause, or a frame spanning the current row such as `rows between 1 preceding and 1 following`. Named windows like `over w` and frames that can be empty, such as `rows between 1 following and 2 following`, leave them nullable.
@@ -402,7 +406,7 @@ A cast to `nullable(type)` makes the parameter that type or `null`. Read it into
 
 **Written to a nullable column**
 
-A parameter written directly into a nullable column in an `insert` or `update` accepts `null` with no cast:
+A parameter written directly into a nullable column in an `insert`, `update` or `merge` accepts `null` with no cast:
 
 Any other cast sets the parameter's whole type, so `@email::nvarchar(255)` never accepts `null`. Null tests, `isnull`, and `coalesce` don't make a parameter nullable.
 

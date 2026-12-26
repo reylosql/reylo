@@ -1,0 +1,1 @@
+select case level when 1 then json_object('level', level, 'note', note) when 2 then json_object('level', level) else json_object('level', level, 'at', paid_at) end as event, case when level = 1 then level else 0 end as one, if(level <> 3, level, 0) as some from invoices

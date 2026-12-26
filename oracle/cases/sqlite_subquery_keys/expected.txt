@@ -48,7 +48,7 @@ two_withs.sql: at_most_one (id: int64) -> { id: INTEGER, title: TEXT(string(UTF-
 union.sql: at_most_one (id: int64) -> { id: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
 union_all.sql: many (id: int64) -> { id: INTEGER }
 union_mixed_affinity.sql: many (id: unknown) -> { id: unknown }
-values_list.sql: many (id: int64) -> { column1: int64 }
+values_list.sql: many (id: int64) -> { column1: int64(1) }
 view.sql: at_most_one (id: int64) -> { id: INTEGER, title: TEXT(string(UTF-8, ill-formed) | bytes) }
 view_column_list.sql: at_most_one (id: int64) -> { post_id: INTEGER, headline: TEXT(string(UTF-8, ill-formed) | bytes) }
 view_group_by.sql: at_most_one (a: int64) -> { author_id: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), n: int64 }

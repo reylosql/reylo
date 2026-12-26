@@ -387,6 +387,26 @@ test("analyze reads a Postgres statement over its own connection, the server's v
   }
 });
 
+test("Postgres: an enum the database names has every label in a descriptor, whichever a where leaves, and the type check's result has those left", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_analyze_enum", "create type stage as enum ('open', 'paid', 'void'); create table invoices (id int4 primary key, stage stage not null, note text not null check (note in ('a', 'b', 'c')))");
+  try {
+    const root = project({});
+    const sql = "select stage, note, jsonb_build_object('kind', stage) as whole, case when stage <> 'open' and stage <> 'void' then jsonb_build_object('kind', stage) end as built from invoices where stage = 'paid' and note = 'a' and stage = :stage";
+    const { lines, stderr } = analyzeIn(root, ["--url", own.url, "--sql", sql]);
+    const [line] = lines as [Line];
+    const named = { kind: "enum", type: { kind: "string" }, values: ["open", "paid", "void"].map((value) => ({ value })), label: "public.stage" };
+    assert.deepEqual(line.params[0]!.type, named, stderr);
+    assert.deepEqual(line.result.columns[0]!.type, named);
+    assert.equal(line.result.columns[1]!.type.kind, "literal");
+    const typed = spawnSync(nativeBinary(), ["analyze", "--url", own.url, "--format", "typescript", "--sql", sql], { cwd: root, env: inherited(), encoding: "utf8" });
+    assert.match(typed.stdout, /stage: "paid"/, typed.stderr);
+    assert.match(typed.stdout, /whole: \{ kind: "open" \| "paid" \| "void" \};/);
+    assert.match(typed.stdout, /built: \{ kind: "paid" \} \| null/);
+  } finally {
+    await own.drop();
+  }
+});
+
 test("Postgres: analyze reads a file saved with a byte order mark, and refuses one that holds no statement", { skip: pgLive }, async () => {
   const own = await postgresDatabase("reylo_analyze_cli_marked", "create table users (id int4 primary key, name text not null)");
   try {

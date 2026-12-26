@@ -1,0 +1,1 @@
+select case when i.id is not null then (select jsonb_build_object('id', i.id, 'n', count(*)) from orders p where p.invoice_id = i.id) end as invoice, case when i.id is not null then jsonb_build_object('id', i.id, 'orders', (select jsonb_agg(p.total) from orders p where p.invoice_id = i.id)) end as built from orders o left join invoices i on i.id = o.invoice_id

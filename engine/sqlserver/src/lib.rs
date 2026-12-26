@@ -13,6 +13,7 @@
 
 pub mod api;
 pub mod batch;
+mod branches;
 pub mod capabilities;
 pub mod cardinality;
 pub mod grouping;
@@ -21,8 +22,10 @@ mod ids;
 mod implied;
 pub mod json;
 pub mod levels;
+mod literals;
 pub mod nulls;
 pub mod params;
+mod qualified_names;
 pub mod reads;
 pub mod schema_fingerprint;
 pub mod sqlserver;

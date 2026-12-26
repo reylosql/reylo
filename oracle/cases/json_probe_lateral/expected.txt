@@ -28,7 +28,7 @@ own_concat_on.sql: many () -> { j: jsonb { x: string? } }
 own_concat_where.sql: many () -> { j: jsonb { x: any } }
 own_const_corr_on.sql: many () -> { j: jsonb { x: string? } }
 own_const_on.sql: many () -> { j: jsonb { x: string? } }
-own_grouped_lateral.sql: many () -> { j: jsonb { wrapped: { xs: int32[] } }? }
+own_grouped_lateral.sql: many () -> { j: jsonb { wrapped: { xs: 1[] } }? }
 own_window_leaf.sql: many () -> { j: jsonb { x: string? } }
 right_on_outer.sql: many () -> { j: jsonb { x: string? } }
 scalar_in_agg.sql: many () -> { j: jsonb { xs: ({ x: any, e: any })[]? } }

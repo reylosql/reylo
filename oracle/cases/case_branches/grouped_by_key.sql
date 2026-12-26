@@ -1,0 +1,1 @@
+select i.id, case when i.status = 'paid' then i.paid_at else now() end as at, case when i.status = 'paid' then jsonb_build_object('at', i.paid_at, 'n', count(o.id)) end as built from invoices i left join orders o on o.invoice_id = i.id group by i.id

@@ -11,8 +11,8 @@ use crate::host::{Host, Lazy};
 use crate::mysql::catalog_expr;
 use crate::mysql_names::Reads;
 use crate::mysql_nulls::{column, declared, flatten, from_names, merged, names_one, nulled, strict_in, strip};
-use reylo_engine_core::implied::{held, Condition};
-use reylo_engine_core::literal::{canonical_number, Literal};
+use reylo_engine_core::implied::{self as rules, held, Condition};
+use reylo_engine_core::literal::{canonical_number, negative, Literal};
 use std::collections::HashMap;
 use syntax::mysql::ast::{self, BinaryOperator, Expr, Query, SetExpr, TableFactor, UnaryOperator, Value};
 
@@ -80,6 +80,35 @@ fn compares(column: &crate::mysql_tables::Column) -> Option<Compares> {
     (!zero_date && !column.is_virtual()).then_some(compares)
 }
 
+/// What an ENUM column holds beside its labels: MySQL stores it for a value the column does not list, outside
+/// strict mode. No label a test names equals it, so the labels an `=` or an IN leaves are all a row holds,
+/// where a `<>` leaves it too.
+pub(crate) const UNLISTED: &str = "";
+
+/// The values each column of `table` keeps to, by its name in lower case: the whole numbers its CHECKs list,
+/// and an ENUM's labels with [`UNLISTED`]. A client reads a TINYINT(1) as a truth value, whatever numbers it
+/// holds.
+pub(crate) fn listed(table: &crate::mysql_tables::Table) -> Option<Vec<(String, Vec<Literal>)>> {
+    let columns: Vec<&str> = table.columns.iter().filter(|column| column.column_type != "tinyint(1)" && compares(column) == Some(Compares::Integers)).map(|column| column.name.as_str()).collect();
+    let own = |e: &Expr| column(e)?.pop().filter(|name| columns.contains(&name.as_str())).map(|name| (name, Compares::Integers));
+    let checks: Vec<Condition> = table.checks.iter().filter(|_| !columns.is_empty()).filter_map(|text| catalog_expr(text)).map(|check| condition(&check, &own)).collect();
+    let labels = table.columns.iter().filter(|column| crate::mysql_tables::data_type(&column.column_type) == "enum" && compares(column) == Some(Compares::Strings)).filter_map(|column| {
+        let labels = crate::mysql_types::labels(&column.column_type)?;
+        Some((column.name.clone(), labels.into_iter().chain([UNLISTED.to_string()]).map(Literal::Text).collect()))
+    });
+    let listed: Vec<_> = rules::listed(&checks, |_, _| true).into_iter().map(|(column, values)| (column.to_string(), values)).chain(labels).collect();
+    (!listed.is_empty()).then_some(listed)
+}
+
+/// Which of `values`, a column's ([`listed`]), a row that passed each of `filters` may hold in it, where
+/// `reads` tells the column from another ([`rules::passing`]).
+pub(crate) fn passing<'e>(values: Vec<Literal>, filters: impl IntoIterator<Item = &'e Expr>, reads: &dyn Fn(&Expr) -> bool) -> Vec<Literal> {
+    let compares = if matches!(values.first(), Some(Literal::Text(_))) { Compares::Strings } else { Compares::Integers };
+    let own = |e: &Expr| reads(e).then(|| (String::new(), compares));
+    let facts: Vec<Condition> = filters.into_iter().map(|filter| condition(filter, &own)).collect();
+    rules::passing("", values, &facts)
+}
+
 /// Whether a collation takes two printable ASCII strings for one only by their case or the spaces
 /// they end in, as each of a common character set's that is of no one language does (measured over
 /// 26,715 strings on MySQL 8.4): `utf8mb4_lithuanian_ci` takes `ch` for `c`, and `utf8mb4_la_0900_ai_ci`
@@ -137,6 +166,7 @@ fn condition(e: &Expr, own: &dyn Fn(&Expr) -> Option<(String, Compares)>) -> Con
         // column.
         Expr::IsTrue(of) => Some(Condition::All(vec![read(of)])),
         Expr::IsFalse(of) => Some(Condition::All(vec![Condition::not(read(of))])),
+        Expr::IsNotTrue(of) => Some(Condition::untrue(read(of))),
         // An integer is true where it is not 0, and MySQL prints one so: `0 <> active`.
         of => own(of).filter(|(_, compares)| *compares == Compares::Integers).map(|(name, _)| Condition::not(Condition::OneOf(name, vec![Literal::Number("0".into())]))),
     };
@@ -149,6 +179,7 @@ fn condition(e: &Expr, own: &dyn Fn(&Expr) -> Option<(String, Compares)>) -> Con
 fn literal(e: &Expr, compares: Compares) -> Option<Literal> {
     match (strip(e), compares) {
         (Expr::Prefixed { prefix, value }, Compares::Strings) if ["_utf8mb4", "_utf8mb3", "_utf8", "_latin1", "_ascii"].iter().any(|set| prefix.value.eq_ignore_ascii_case(set)) => literal(value, compares),
+        (Expr::UnaryOp { op: UnaryOperator::Minus, expr }, Compares::Integers) => negative(literal(expr, compares)?),
         (Expr::Value(v), _) => match (&v.value, compares) {
             (Value::SingleQuotedString(s), Compares::Strings) if s.is_ascii() && !s.contains('\\') => Some(Literal::Text(s.clone())),
             (Value::Number(n, _), Compares::Integers) if n.bytes().all(|b| b.is_ascii_digit()) => canonical_number(n).map(Literal::Number),

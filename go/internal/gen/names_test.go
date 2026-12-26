@@ -18,7 +18,8 @@ func TestNames(t *testing.T) {
 			t.Errorf("unexported(%q) = %q, want %q", in, got, want)
 		}
 	}
-	for in, want := range map[string]string{"posts": "post", "addresses": "address", "entries": "entry", "status": "status", "boxes": "box", "data": "data"} {
+	for in, want := range map[string]string{"posts": "post", "addresses": "address", "entries": "entry", "status": "status", "boxes": "box", "data": "data",
+		"statuses": "status", "job_statuses": "job_status", "coupon_uses": "coupon_use", "warehouses": "warehouse", "species": "species", "time_series": "time_series"} {
 		if got := singular(in); got != want {
 			t.Errorf("singular(%q) = %q, want %q", in, got, want)
 		}

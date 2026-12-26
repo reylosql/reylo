@@ -152,6 +152,33 @@ func TestRowParameterBitMember(t *testing.T) {
 	}
 }
 
+// TestListsOfOneName gives a statement's parameter and column of one name one type where they allow
+// the same values, in any order, and a type each where they don't.
+func TestListsOfOneName(t *testing.T) {
+	m := &mapper{pkg: newPkg("db", pgx), file: newFile("q.sql"), query: "Q"}
+	for _, c := range []struct {
+		name, values, want string
+	}{
+		{"status", "draft published", "QStatus"},
+		{"status", "published draft", "QStatus"},
+		{"status", "published", "QStatus2"},
+		{"status", "published", "QStatus2"},
+		{"state", "draft published", "QState"},
+	} {
+		list := &Type{Kind: "enum", Of: &Type{Kind: "string"}}
+		for _, v := range strings.Fields(c.values) {
+			list.Values = append(list.Values, EnumValue{Value: v})
+		}
+		got, err := m.goType(list, place{name: c.name, where: c.name})
+		if err != nil || got != c.want {
+			t.Errorf("%s of %s: got %q, %v, want %q", c.name, c.values, got, err, c.want)
+		}
+	}
+	if len(m.file.decls) != 3 {
+		t.Errorf("declared %d types, want 3", len(m.file.decls))
+	}
+}
+
 // TestSchemaType types each JSON value by the JSON Schema the engine writes for it: a document's
 // values as their database writes them, a text's values as an enum.
 func TestSchemaType(t *testing.T) {

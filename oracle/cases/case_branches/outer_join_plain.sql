@@ -1,0 +1,1 @@
+select case when i.id is not null then i.due_on end as due, case when i.id is null then current_date else i.due_on end as due_or_today, case when i.due_on > '2026-01-02' then i.status else 'none' end as status from orders o left join invoices i on i.id = o.invoice_id

@@ -1,0 +1,1 @@
+select case when kind = 'comment' then jsonb_build_object('kind', kind) else jsonb_build_object('kind', kind, 'followed', followed) end as event, case when mood = 'glad' then jsonb_build_object('mood', mood) else jsonb_build_object('mood', mood) end as mood from activity

@@ -14,7 +14,7 @@ left_joined.sql: many () -> { o: json { name: string, total: number(decimal)?, l
 left_joined_tested.sql: many () -> { o: json { name: string, total: number(decimal) } }
 merged_constant.sql: many () -> { o: json { m: int32? } }
 nested.sql: many () -> { o: json { range: { low: int32, high: int32 }, ids: ({ id: int32, amt: number(decimal)? })[] } }
-no_from.sql: one () -> { o: json { n: number(decimal), x: any } }
+no_from.sql: one () -> { o: json { n: number(decimal), x: null } }
 outer_aggregate.sql: many () -> { o: json? }
 parameter.sql: many (p: int32) -> { o: json { p: int64?, total: number(decimal) } }
 rollup.sql: many () -> { o: json { store: int32?, total: number(decimal)? } }

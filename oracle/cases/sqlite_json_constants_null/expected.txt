@@ -1,10 +1,10 @@
 aggregates.sql: one () -> { items: json null[], held: json { *: null }, docs: json ({ id: int64, none: null })[], keyed: json { *: 1? }, none: json { *: null } }
-casts.sql: one () -> { others: json { int: int64?, text: string?, null: any, chosen: int64? }, kept: json { nested: null, signed: null, collated: null } }
+casts.sql: one () -> { others: json { int: int64?, text: string?, null: any, chosen: 1? }, kept: json { nested: null, signed: null, collated: null } }
 discriminated.sql: many () -> { method: json { kind: 'card', last4: string?, iban: null } | { kind: 'bank', last4: null, iban: string? } }
 fallback.sql: many () -> { next: json { n: int64 } | { n: null } }
 iif_choice.sql: many () -> { method: json { kind: 'card', last4: string? } | { kind: 'bank', last4: null } }
 not_null.sql: many () -> { method: json { kind: 'card', code: string } | { kind: 'bank', code: null }, doc: json { id: int64, code: string } | { id: int64, code: null } }
-of_column.sql: many () -> { doc: json { n: any }, n: unknown?, bare: unknown? }
+of_column.sql: many () -> { doc: json { n: null }, n: unknown?, bare: unknown? }
 param.sql: many (1: int64, 2: string(UTF-8, ill-formed)) -> { doc: json { a: int64, b: string?, none: null } }
 recursive.sql: many () -> { doc: json { n: null } | { n: int64 | number } }
 same_keys.sql: many () -> { doc: json { id: int64, last4: string? }, first: json { n: string? }, nested: json { kind: string, of: [string?] } }

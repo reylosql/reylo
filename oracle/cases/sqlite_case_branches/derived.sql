@@ -1,0 +1,1 @@
+select case when d.at is not null then json_object('at', d.at, 'due', d.due_on) end as at, case when d.kind = 'x' then json_object('kind', d.kind) end as kind from orders o left join (select id, paid_at as at, due_on, case when status = 'paid' then 'x' else 'y' end as kind from invoices) d on d.id = o.invoice_id

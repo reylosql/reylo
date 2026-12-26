@@ -377,7 +377,7 @@ What changes inside JSON:
 
 **Values inside a document**
 
-Inside JSON, a `DECIMAL` keeps its exact digits as a string, or uses your [`decimal` codec](/docs/configuration#jscodecs). An object union reads every `DECIMAL` or none, returning `number` for all of them if any key conflicts. A conflict is another number, or plain text under a `decimal` codec; cast them to text. A `BIGINT` past 2^53 throws an error naming its column, since `JSON.parse` rounds it. So does an integer in a column a JSON Schema `CHECK` holds. Read its digits with `payload ->> '$.big'`. Where either shares a place with another number, as in two members of a `oneOf`, magnitudes of 2^53–2^63 throw, or 2^53–2^64 for a `BIGINT UNSIGNED` or a schema's integer; cast to text. Numbers past 2^53 are rounded in untyped JSON, and where a JSON Schema says `"number"`. A `DATETIME` is MySQL's text, and a boolean may be `true` or `1`.
+Inside JSON, a `DECIMAL` keeps its exact digits as a string, or uses your [`decimal` codec](/docs/configuration#jscodecs). A number that shares a key with one, as in two branches of a `CASE`, is its digits too: `5` is `"5"`. A `DECIMAL` that shares a key with untyped JSON, or under a `decimal` codec with another object's plain text, is a number. It throws an error naming its column where that wouldn't keep its digits; cast it to text. A `BIGINT` past 2^53 throws an error naming its column, since `JSON.parse` rounds it. So does an integer in a column a JSON Schema `CHECK` holds. Read its digits with `payload ->> '$.big'`. Where either shares a place with a `DOUBLE`, as in two members of a `oneOf`, magnitudes of 2^53–2^63 throw, or 2^53–2^64 for a `BIGINT UNSIGNED` or a schema's integer; cast to text. Numbers with more digits than JavaScript keeps are rounded in untyped JSON, and where a JSON Schema says `"number"`; cast them to text. A `DATETIME` is MySQL's text, and a boolean may be `true` or `1`.
 
 <Pairs>
 
@@ -523,6 +523,10 @@ MySQL validates every schema as draft 4, whatever its `$schema` says. So `const`
 
 An `ENUM` is the union of its labels, and a `SET` a JavaScript `Set` of them. A `varchar` column limited by `check (status in ('open', 'paid'))` stays a `string`, since MySQL lets `'OPEN'` past that check. Declare it `enum('open', 'paid')` to get the union.
 
+An integer column limited by `check (rating in (1, 2, 3))` is a union of those numbers in a result, but a `tinyint(1)` stays a `boolean`. A parameter written to it is still a `number`.
+
+Testing an `ENUM` with `=` or `in` narrows it to the labels you name, in a `where` or a `case` branch. A test like `role <> 'guest'` doesn't, since a stored `''` passes it.
+
 MySQL keeps a `SET`'s members once each, in the order the column declares them. A parameter written to a `SET` column, or compared with one, takes a `Set` too, or an array under [`js.codecs`](/docs/configuration#jscodecs). To send a `Set` as JSON, spread it into an array first, since JSON has no sets.
 
 <Pairs>
@@ -549,7 +553,8 @@ A `VECTOR`, new in MySQL 9, comes back as a `number[]` of 32-bit floats. A vecto
 Each column can be null unless Reylo can tell it [never is](/docs?example=left-joins#inference). On MySQL:
 
 - **The server's flags.** Reylo starts from whether MySQL reports each column `NOT NULL`. MySQL is cautious with string and date functions, most casts and division, which stay nullable even over a `NOT NULL` column: `length(name)` is never null, and `upper(name)` can be.
-- **Check constraints.** A column is non-null wherever a check would fail if it were null. With `check (kind <> 'service' or name is not null)`, `name` is non-null under `where kind = 'service'`. The same goes for `check ((kind = 'service') = (name is not null))`, and for `check (kind = 'circle' and radius is not null or kind = 'square' and side is not null)`. Write the kind as a literal, since Reylo doesn't know a parameter's value. A `not enforced` check doesn't count. JSON the query builds and columns read through a view stay nullable.
+- **Check constraints.** A column is non-null wherever a check would fail if it were null. With `check (kind <> 'service' or name is not null)`, `name` is non-null under `where kind = 'service'`. The same goes for `check ((kind = 'service') = (name is not null))`, and for `check (kind = 'circle' and radius is not null or kind = 'square' and side is not null)`. Write the kind as a literal, since Reylo doesn't know a parameter's value. A `not enforced` check doesn't count. Columns read through a view stay nullable, and so does JSON the query builds outside a `case` or `if`.
+- **Case branches.** A branch of a `case` or `if` reads its columns as `where` would on its `when`, once every earlier `when` failed. After `when note is null`, `note` is non-null in the `else`. A `case` with no `else` stays nullable.
 - **A UUID read with `bin_to_uuid(id)`** is non-null when `id` is a `NOT NULL` column, selected or inside JSON the query builds.
 - **Tests through `coalesce`, `ifnull` and `<=>`** don't make their column non-null, and neither does a test under an `or` that tests another column.
 - **`bit_and`, `bit_or` and `bit_xor`** are never null, even over no rows. Neither are `json_arrayagg` and `json_objectagg` over a window.

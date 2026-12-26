@@ -1,0 +1,1 @@
+select case when paid_at > now() then jsonb_build_object('when', 'later', 'at', paid_at) when paid_at <= now() then jsonb_build_object('when', 'before', 'at', paid_at) else jsonb_build_object('when', 'never', 'at', paid_at) end as at from invoices

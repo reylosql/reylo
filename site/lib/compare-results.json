@@ -1,9 +1,9 @@
 {
- "at": "2026-12-09T17:18:40.617Z",
+ "at": "2026-12-26T00:20:41.484Z",
  "tools": {
   "reylo": {
    "name": "Reylo",
-   "version": "0.11.0",
+   "version": "0.13.0",
    "cells": {
     "no-codegen": {
      "state": "y",
@@ -67,7 +67,7 @@
   },
   "sqlc": {
    "name": "sqlc",
-   "version": "v1.31.1, sqlc-gen-typescript 0.1.3",
+   "version": "v1.32.0, sqlc-gen-typescript 0.1.3",
    "cells": {
     "no-codegen": {
      "state": "n",
@@ -251,7 +251,7 @@
   },
   "pgtyped": {
    "name": "PgTyped",
-   "version": "2.4.3",
+   "version": "2.6.0",
    "cells": {
     "no-codegen": {
      "state": "n",
@@ -748,76 +748,20 @@
   },
   "safeql": {
    "name": "SafeQL",
-   "version": "5.4.2",
+   "version": "6.1.0",
    "cells": {
     "no-codegen": {
      "state": "p",
      "note": "A run leaves changed source to commit: `right.ts`."
     },
     "from-the-database": {
-     "state": "p",
-     "example": {
-      "sql": "select add_one(id) as v from users",
-      "schema": "create type role as enum ('admin', 'member');\ncreate table users (id int primary key, email text not null unique, name text not null, nickname text, external_id uuid, role role not null default 'member');\ncreate function add_one(n int) returns int language sql immutable as 'select n + 1';",
-      "params": [],
-      "columns": [
-       {
-        "name": "v",
-        "type": "unknown | null",
-        "wrong": true
-       }
-      ],
-      "reylo": {
-       "params": "Record<string, never>",
-       "row": "{ v: number }",
-       "cardinality": "many",
-       "rows": "many rows"
-      }
-     }
+     "state": "y"
     },
     "outer-joins": {
-     "state": "p",
-     "example": {
-      "sql": "select u.name, p.title from users u left join posts p on p.author_id = u.id where p.score > 0",
-      "params": [],
-      "columns": [
-       {
-        "name": "name",
-        "type": "string"
-       },
-       {
-        "name": "title",
-        "type": "string | null",
-        "wrong": true
-       }
-      ],
-      "reylo": {
-       "params": "Record<string, never>",
-       "row": "{ name: string; title: string }",
-       "cardinality": "many",
-       "rows": "many rows"
-      }
-     }
+     "state": "y"
     },
     "expression-nullability": {
-     "state": "p",
-     "example": {
-      "sql": "select nullif(name, 'x') as v from users",
-      "params": [],
-      "columns": [
-       {
-        "name": "v",
-        "type": "boolean",
-        "wrong": true
-       }
-      ],
-      "reylo": {
-       "params": "Record<string, never>",
-       "row": "{ v: string | null }",
-       "cardinality": "many",
-       "rows": "many rows"
-      }
-     }
+     "state": "y"
     },
     "parameter-types": {
      "state": "p",
@@ -917,7 +861,7 @@
   },
   "sqlx": {
    "name": "sqlx",
-   "version": "0.9.0",
+   "version": "0.9.1",
    "cells": {
     "no-codegen": {
      "state": "y",
@@ -1087,7 +1031,7 @@
   },
   "typesql": {
    "name": "TypeSQL",
-   "version": "0.24.0",
+   "version": "0.25.0",
    "cells": {
     "no-codegen": {
      "state": "n",
@@ -1123,22 +1067,22 @@
     "expression-nullability": {
      "state": "p",
      "example": {
-      "sql": "select upper(name) as v from users",
+      "sql": "select max(id) as v from posts",
       "params": [],
       "columns": [
        {
         "name": "v",
-        "type": "string | null",
+        "type": "number",
         "wrong": true
        }
       ],
       "reylo": {
        "params": "Record<string, never>",
-       "row": "{ v: string }",
-       "cardinality": "many",
-       "rows": "many rows"
+       "row": "{ v: number | null }",
+       "cardinality": "one",
+       "rows": "exactly one row"
       },
-      "on": "Postgres"
+      "on": "SQLite"
      }
     },
     "parameter-types": {
@@ -1240,11 +1184,11 @@
   },
   "postgrestypedsql": {
    "name": "Postgres Typed SQL",
-   "version": "0.1.0-beta.22",
+   "version": "0.1.0-beta.42",
    "cells": {
     "no-codegen": {
      "state": "p",
-     "note": "By default it writes files to commit. An experimental workflow on TypeScript 7.1 types the import with nothing generated."
+     "note": "By default it writes files to commit. Its content mapper for `tsrs`, a TypeScript 7.1 compiler, types the import with nothing generated."
     },
     "from-the-database": {
      "state": "n",
@@ -1269,7 +1213,7 @@
         "wrong": true
        },
        {
-        "type": "bigint | number | string"
+        "type": "number"
        }
       ],
       "columns": [],
@@ -1287,7 +1231,7 @@
       "sql": "insert into users (id, email, name) values ($1, $2, $3) returning id",
       "params": [
        {
-        "type": "bigint | number | string"
+        "type": "number"
        },
        {
         "type": "string"
@@ -1323,7 +1267,7 @@
       "columns": [
        {
         "name": "payload",
-        "type": "DbJsonSelected",
+        "type": "PgJson<PgJsonValue>",
         "wrong": true
        }
       ],
@@ -1354,7 +1298,7 @@
    "cells": {
     "no-codegen": {
      "state": "n",
-     "note": "A run leaves new files to commit: `db/0000_fluffy_bucky.sql`, `db/meta/0000_snapshot.json`, `db/meta/_journal.json`."
+     "note": "A run leaves new files to commit: `db/0000_calm_payback.sql`, `db/meta/0000_snapshot.json`, `db/meta/_journal.json`."
     },
     "from-the-database": {
      "state": "n",
@@ -1417,30 +1361,7 @@
      "note": "Each call picks how many rows it takes: a query returns an array, and `findFirst` at most one row."
     },
     "json-shapes": {
-     "state": "p",
-     "example": {
-      "sql": "select u.name, jsonb_agg(jsonb_build_object('id', p.id, 'title', p.title)) as v from users u join posts p on p.author_id = u.id group by u.id",
-      "code": "db.select({ name: users.name, v: sql`jsonb_agg(jsonb_build_object('id', ${posts.id}, 'title', ${posts.title}))` }).from(users).innerJoin(posts, eq(posts.authorId, users.id)).groupBy(users.id)",
-      "params": [],
-      "columns": [
-       {
-        "name": "name",
-        "type": "string"
-       },
-       {
-        "name": "v",
-        "type": "unknown",
-        "wrong": true
-       }
-      ],
-      "reylo": {
-       "params": "Record<string, never>",
-       "row": "{ name: string; v: { id: number; title: string }[] }",
-       "cardinality": "many",
-       "rows": "many rows"
-      },
-      "on": "Postgres"
-     }
+     "state": "y"
     },
     "json-schema": {
      "state": "n",
@@ -1641,7 +1562,7 @@
   },
   "kysely": {
    "name": "Kysely",
-   "version": "0.29.9",
+   "version": "0.29.10",
    "cells": {
     "no-codegen": {
      "state": "n",
@@ -1731,30 +1652,7 @@
      "note": "Each call picks how many rows it takes: `execute` returns an array, and `executeTakeFirst` at most one row."
     },
     "json-shapes": {
-     "state": "p",
-     "example": {
-      "sql": "select u.name, json_arrayagg(json_object('id', p.id, 'title', p.title)) as v from users u join posts p on p.author_id = u.id group by u.id, u.name",
-      "code": "db.selectFrom('users as u').innerJoin('posts as p', 'p.author_id', 'u.id').select((eb) => ['u.name', eb.fn('json_arrayagg', [jsonBuildObject({ id: eb.ref('p.id'), title: eb.ref('p.title') })]).as('v')]).groupBy(['u.id', 'u.name']).execute()",
-      "params": [],
-      "columns": [
-       {
-        "name": "name",
-        "type": "string"
-       },
-       {
-        "name": "v",
-        "type": "unknown",
-        "wrong": true
-       }
-      ],
-      "reylo": {
-       "params": "Record<string, never>",
-       "row": "{ name: string; v: { id: number; title: string }[] }",
-       "cardinality": "many",
-       "rows": "many rows"
-      },
-      "on": "MySQL"
-     }
+     "state": "y"
     },
     "json-schema": {
      "state": "n",
@@ -1955,27 +1853,36 @@
   },
   "prisma": {
    "name": "Prisma",
-   "version": "7.10.1",
+   "version": "8.0.1",
    "cells": {
     "no-codegen": {
      "state": "n",
-     "note": "A run leaves new files to commit: `prisma/schema.prisma`, `generated/prisma/browser.ts`, `generated/prisma/client.ts`."
+     "note": "A run leaves new files to commit: `prisma/contract.d.ts`, `prisma/contract.json`, `prisma/contract.prisma`."
     },
     "from-the-database": {
      "state": "n",
      "note": "It types each query from the schema kept in your code, and never asks the database."
     },
     "outer-joins": {
-     "state": "n",
+     "state": "p",
      "example": {
-      "sql": "select u.name, p.title from users u left join posts p on p.author_id = u.id",
-      "code": "prisma.$queryRaw`select u.name, p.title from users u left join posts p on p.author_id = u.id`",
-      "error": "It types each row as unknown.",
+      "sql": "select u.name, p.title from users u left join posts p on p.author_id = u.id where p.score > 0",
+      "code": "{ const query = users.outerLeftJoin(posts, (f, fns) => fns.eq(f.posts.author_id, f.users.id)).select((f) => ({ name: f.users.name, title: f.posts.title })).where((f, fns) => fns.gt(f.posts.score, 0)); return db.query(query.build()); }",
       "params": [],
-      "columns": [],
+      "columns": [
+       {
+        "name": "name",
+        "type": "string"
+       },
+       {
+        "name": "title",
+        "type": "string | null",
+        "wrong": true
+       }
+      ],
       "reylo": {
        "params": "Record<string, never>",
-       "row": "{ name: string; title: string | null }",
+       "row": "{ name: string; title: string }",
        "cardinality": "many",
        "rows": "many rows"
       }
@@ -1985,10 +1892,15 @@
      "state": "p",
      "example": {
       "sql": "select coalesce(nickname, 'x') as v from users",
-      "code": "prisma.$queryRaw`select coalesce(nickname, 'x') as v from users`",
-      "error": "It types each row as unknown.",
+      "code": "{ const query = users.select('v', (f, fns) => fns.raw`coalesce(${f.nickname}, 'x')`.returns('pg/text@1')); return db.query(query.build()); }",
+      "error": "Its raw SQL returns the type you write by hand.",
       "params": [],
-      "columns": [],
+      "columns": [
+       {
+        "name": "v",
+        "type": "string"
+       }
+      ],
       "reylo": {
        "params": "Record<string, never>",
        "row": "{ v: string }",
@@ -2005,36 +1917,22 @@
     },
     "cardinality": {
      "state": "n",
-     "note": "Each call picks how many rows it takes: `findMany` returns an array, and `findUnique` and `findFirst` at most one row."
+     "note": "Each call picks how many rows it takes: `all` returns an array, and `first` at most one row."
     },
     "json-shapes": {
-     "state": "p",
-     "example": {
-      "sql": "select u.name, jsonb_agg(jsonb_build_object('id', p.id, 'title', p.title)) as v from users u join posts p on p.author_id = u.id group by u.id",
-      "code": "prisma.$queryRaw`select u.name, jsonb_agg(jsonb_build_object('id', p.id, 'title', p.title)) as v from users u join posts p on p.author_id = u.id group by u.id`",
-      "error": "It types each row as unknown.",
-      "params": [],
-      "columns": [],
-      "reylo": {
-       "params": "Record<string, never>",
-       "row": "{ name: string; v: { id: number; title: string }[] }",
-       "cardinality": "many",
-       "rows": "many rows"
-      },
-      "on": "Postgres"
-     }
+     "state": "y"
     },
     "json-schema": {
      "state": "n",
      "example": {
       "sql": "select payload from events",
       "schema": "create table events (id int primary key, payload jsonb not null check (jsonb_matches_schema('{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"}},\"required\":[\"x\"],\"additionalProperties\":false}', payload)));",
-      "code": "prisma.events.findMany({ select: { payload: true } })",
+      "code": "{ const query = events.select('payload'); return db.query(query.build()); }",
       "params": [],
       "columns": [
        {
         "name": "payload",
-        "type": "string | number | boolean | JsonObject | JsonArray | null",
+        "type": "string | number | boolean | { readonly [key: string]: JsonValue; } | readonly JsonValue[]",
         "wrong": true
        }
       ],
@@ -2050,10 +1948,15 @@
      "state": "p",
      "example": {
       "sql": "select count(distinct author_id) as v from posts",
-      "code": "prisma.$queryRaw`select count(distinct author_id) as v from posts`",
-      "error": "It types each row as unknown.",
+      "code": "{ const query = posts.select('v', (f, fns) => fns.raw`count(distinct ${f.author_id})`.returns('pg/int8@1')); return db.query(query.build()); }",
+      "error": "Its raw SQL returns the type you write by hand.",
       "params": [],
-      "columns": [],
+      "columns": [
+       {
+        "name": "v",
+        "type": "bigint"
+       }
+      ],
       "reylo": {
        "params": "Record<string, never>",
        "row": "{ v: bigint }",
@@ -2066,10 +1969,19 @@
      "state": "n",
      "example": {
       "sql": "select id, row_number() over (partition by author_id order by id) as v from posts",
-      "code": "prisma.$queryRaw`select id, row_number() over (partition by author_id order by id) as v from posts`",
-      "error": "It types each row as unknown.",
+      "code": "{ const query = posts.select('id').select('v', (f, fns) => fns.raw`row_number() over (partition by ${f.author_id} order by ${f.id})`.returns('pg/int8@1')); return db.query(query.build()); }",
+      "error": "Its raw SQL returns the type you write by hand.",
       "params": [],
-      "columns": [],
+      "columns": [
+       {
+        "name": "id",
+        "type": "number"
+       },
+       {
+        "name": "v",
+        "type": "bigint"
+       }
+      ],
       "reylo": {
        "params": "Record<string, never>",
        "row": "{ id: number; v: bigint }",
@@ -2082,27 +1994,40 @@
      "state": "p",
      "example": {
       "sql": "with recent as (select id, title from posts order by id desc limit 5) select (select count(*)::int from users) as user_count, (select coalesce(jsonb_agg(jsonb_build_object('id', r.id, 'title', r.title)), '[]') from recent r) as recent_posts",
-      "code": "prisma.$queryRaw`with recent as (select id, title from posts order by id desc limit 5) select (select count(*)::int from users) as user_count, (select coalesce(jsonb_agg(jsonb_build_object('id', r.id, 'title', r.title)), '[]') from recent r) as recent_posts`",
-      "error": "It types each row as unknown.",
+      "code": "{ const query = db.raw.sql`with recent as (select id, title from posts order by id desc limit 5) select (select count(*)::int from users) as user_count, (select coalesce(jsonb_agg(jsonb_build_object('id', r.id, 'title', r.title)), '[]') from recent r) as recent_posts`.returnsRow({ user_count: 'pg/int4@1', recent_posts: 'pg/jsonb@1' }); return db.query(query.build()); }",
+      "error": "Its raw SQL returns the type you write by hand.",
       "params": [],
-      "columns": [],
+      "columns": [
+       {
+        "name": "user_count",
+        "type": "number"
+       },
+       {
+        "name": "recent_posts",
+        "type": "JsonPrimitive | { readonly [key: string]: JsonValue; } | readonly JsonValue[]"
+       }
+      ],
       "reylo": {
        "params": "Record<string, never>",
        "row": "{ user_count: number; recent_posts: { id: number; title: string }[] }",
        "cardinality": "one",
        "rows": "exactly one row"
-      },
-      "on": "Postgres"
+      }
      }
     },
     "with-queries": {
      "state": "n",
      "example": {
       "sql": "with recursive nums (n) as (select 1 union all select n + 1 from nums where n < 5) select n from nums",
-      "code": "prisma.$queryRaw`with recursive nums (n) as (select 1 union all select n + 1 from nums where n < 5) select n from nums`",
-      "error": "It types each row as unknown.",
+      "code": "{ const query = db.raw.sql`with recursive nums (n) as (select 1 union all select n + 1 from nums where n < 5) select n from nums`.returnsRow({ n: 'pg/int4@1' }); return db.query(query.build()); }",
+      "error": "Its raw SQL returns the type you write by hand.",
       "params": [],
-      "columns": [],
+      "columns": [
+       {
+        "name": "n",
+        "type": "number"
+       }
+      ],
       "reylo": {
        "params": "Record<string, never>",
        "row": "{ n: number }",
@@ -2115,10 +2040,15 @@
      "state": "n",
      "example": {
       "sql": "select id as v from users union all select score from posts",
-      "code": "prisma.$queryRaw`select id as v from users union all select score from posts`",
-      "error": "It types each row as unknown.",
+      "code": "{ const query = db.raw.sql`select id as v from users union all select score from posts`.returnsRow({ v: { codecId: 'pg/int4@1', nullable: true } }); return db.query(query.build()); }",
+      "error": "Its raw SQL returns the type you write by hand.",
       "params": [],
-      "columns": [],
+      "columns": [
+       {
+        "name": "v",
+        "type": "number | null"
+       }
+      ],
       "reylo": {
        "params": "Record<string, never>",
        "row": "{ v: number | null }",
@@ -2131,7 +2061,7 @@
      "state": "p",
      "example": {
       "sql": "update users set nickname = 'anon' where id = $1 returning nickname",
-      "code": "prisma.users.update({ where: { id: $1 }, data: { nickname: 'anon' }, select: { nickname: true } })",
+      "code": "{ const query = users.update({ nickname: 'anon' }).where((f, fns) => fns.eq(f.id, $1)).returning('nickname'); return db.query(query.build()); }",
       "params": [
        {
         "type": "number"
@@ -2156,10 +2086,19 @@
      "state": "p",
      "example": {
       "sql": "select 'user' as kind, name as label from users union all select 'post', title from posts",
-      "code": "prisma.$queryRaw`select 'user' as kind, name as label from users union all select 'post', title from posts`",
-      "error": "It types each row as unknown.",
+      "code": "{ const query = db.raw.sql`select 'user' as kind, name as label from users union all select 'post', title from posts`.returnsRow({ kind: 'pg/text@1', label: 'pg/text@1' }); return db.query(query.build()); }",
+      "error": "Its raw SQL returns the type you write by hand.",
       "params": [],
-      "columns": [],
+      "columns": [
+       {
+        "name": "kind",
+        "type": "string"
+       },
+       {
+        "name": "label",
+        "type": "string"
+       }
+      ],
       "reylo": {
        "params": "Record<string, never>",
        "row": "{ kind: \"user\" | \"post\"; label: string }",
@@ -2172,16 +2111,18 @@
      "state": "y"
     },
     "mysql": {
-     "state": "y"
+     "state": "n",
+     "note": "Prisma 8 supports it in early access."
     },
     "sqlite": {
-     "state": "y"
+     "state": "n",
+     "note": "Prisma 8 supports it in early access."
     }
    }
   },
   "typeorm": {
    "name": "TypeORM",
-   "version": "1.1.3",
+   "version": "1.1.4",
    "cells": {
     "no-codegen": {
      "state": "y",
@@ -2234,21 +2175,7 @@
      "note": "Each call picks how many rows it takes: `find` returns an array, and `findOne` at most one row."
     },
     "json-shapes": {
-     "state": "p",
-     "example": {
-      "sql": "select u.name, jsonb_agg(jsonb_build_object('id', p.id, 'title', p.title)) as v from users u join posts p on p.author_id = u.id group by u.id",
-      "code": "ds.query(\"select u.name, jsonb_agg(jsonb_build_object('id', p.id, 'title', p.title)) as v from users u join posts p on p.author_id = u.id group by u.id\", [])",
-      "error": "It types each row as any.",
-      "params": [],
-      "columns": [],
-      "reylo": {
-       "params": "Record<string, never>",
-       "row": "{ name: string; v: { id: number; title: string }[] }",
-       "cardinality": "many",
-       "rows": "many rows"
-      },
-      "on": "Postgres"
-     }
+     "state": "y"
     },
     "json-schema": {
      "state": "n",

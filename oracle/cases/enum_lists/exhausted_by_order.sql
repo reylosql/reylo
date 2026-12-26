@@ -1,0 +1,1 @@
+select case when es > 'open' then 1 when es <= 'open' then 2 end as ordered, case when es between 'void' and 'open' then jsonb_build_object('kind', es) else jsonb_build_object('late', es) end as ranged from invoices

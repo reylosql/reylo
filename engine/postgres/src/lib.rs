@@ -10,6 +10,7 @@
 
 pub mod analyze;
 pub mod bodies;
+mod branches;
 pub mod api;
 pub mod capabilities;
 pub mod cardinality;
@@ -27,6 +28,7 @@ pub mod pgtypes;
 pub mod postgres;
 pub mod resolution;
 pub mod returning;
+mod qualified_names;
 mod row_comparisons;
 pub mod schema_fingerprint;
 pub mod stack;

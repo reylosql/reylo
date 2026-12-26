@@ -1,0 +1,19 @@
+delete_either.sql: many (id: int) -> { note: nvarchar(≤20 units, UTF-16, ill-formed)? }
+delete_tested.sql: many (note: nvarchar(≤20 units, UTF-16, ill-formed)) -> { note: nvarchar(≤20 units, UTF-16, ill-formed), name: nvarchar(≤20 units, UTF-16, ill-formed)?, loud: nvarchar(≤20 units, UTF-16, ill-formed) }
+delete_untested.sql: at_most_one (id: int) -> { note: nvarchar(≤20 units, UTF-16, ill-formed)? }
+insert_column_set.sql: one () -> { extra: xml? }
+insert_literal.sql: one (id: int, a: nvarchar(≤4000 units, UTF-16, ill-formed)) -> { name: nvarchar(≤20 units, UTF-16, ill-formed), note: nvarchar(≤20 units, UTF-16, ill-formed), qty: int? }
+insert_param.sql: one (id: int, name: nvarchar(≤20 units, UTF-16, ill-formed)?) -> { name: nvarchar(≤20 units, UTF-16, ill-formed)? }
+insert_rows.sql: many (a: int, b: int) -> { name: nvarchar(≤20 units, UTF-16, ill-formed)? }
+insert_select.sql: many () -> { name: nvarchar(≤20 units, UTF-16, ill-formed)? }
+merge.sql: many () -> { note: nvarchar(≤20 units, UTF-16, ill-formed)? }
+update_column_set.sql: many () -> { a: int? }
+update_column_set_itself.sql: many () -> { extra: xml? }
+update_computed.sql: many () -> { total: int?, was: int? }
+update_from_kept.sql: many () -> { name: nvarchar(≤20 units, UTF-16, ill-formed), note: nvarchar(≤20 units, UTF-16, ill-formed)? }
+update_joined.sql: many () -> { name: nvarchar(≤20 units, UTF-16, ill-formed), note: nvarchar(≤20 units, UTF-16, ill-formed)? }
+update_kept.sql: many () -> { note: nvarchar(≤20 units, UTF-16, ill-formed), name: nvarchar(≤20 units, UTF-16, ill-formed), was: nvarchar(≤20 units, UTF-16, ill-formed)? }
+update_literal.sql: at_most_one (id: int) -> { note: nvarchar(≤20 units, UTF-16, ill-formed), was: nvarchar(≤20 units, UTF-16, ill-formed)? }
+update_param.sql: many (note: nvarchar(≤20 units, UTF-16, ill-formed)?) -> { note: nvarchar(≤20 units, UTF-16, ill-formed)?, was: nvarchar(≤20 units, UTF-16, ill-formed) }
+update_spaced_target.sql: at_most_one (id: int) -> { qty: int? }
+update_through_variable.sql: many () -> { note: nvarchar(≤20 units, UTF-16, ill-formed)? }

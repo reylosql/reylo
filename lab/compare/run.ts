@@ -18,7 +18,11 @@ const results: any = existsSync(resolve(here, "results.json")) ? JSON.parse(read
 // `--report` writes the reports from the results already held, and runs nothing.
 const reportOnly = process.argv.includes("--report");
 if (!reportOnly) results.at = new Date().toISOString();
-for (const id of reportOnly ? [] : toolIds) {
+const MARK = { y: "yes", p: "partly", n: "no" };
+const changed: string[] = [];
+// A tool that fails, or no longer types the simplest query on a database it supports, is an adapter its new version broke, not a worse tool: its results stay as they were, and the run fails.
+const broken = (id: string, why: string) => { console.error(`\n${id} keeps its old results: ${why}. Fix tools/${id}.ts for its new version.`); process.exitCode = 1; };
+for (const id of reportOnly ? [] : toolIds) try {
   const tool: Tool = (await import(`./tools/${id}.ts`))[id];
   const answers: Record<string, Answer> = {};
   let wrote: string[] = [];
@@ -46,15 +50,26 @@ for (const id of reportOnly ? [] : toolIds) {
       Object.assign(answers, await tool.withDatabaseSetting(statements, urls));
     }
   }
-  const cells = gradeTool(answers, tool.dbs, { wrote, connects, cardinalityNote: tool.cardinalityNote, noConnectNote: tool.noConnectNote, optInNote: tool.optInNote, withoutGenerating: await tool.withoutGenerating?.() });
+  const cells = gradeTool(answers, tool.dbs, { wrote, connects, cardinalityNote: tool.cardinalityNote, noConnectNote: tool.noConnectNote, optInNote: tool.optInNote, supportNotes: tool.supportNotes, withoutGenerating: await tool.withoutGenerating?.() });
+  const untyped = tool.dbs.filter((db) => cells[db].state !== "y");
+  if (untyped.length) { broken(id, `it does not type \`${smokeSql}\` on ${untyped.join(" or ")}: ${cells[untyped[0]].note}`); continue; }
+  const before = results.tools[id];
   results.tools[id] = { name: tool.name, version: tool.version, dbs: tool.dbs, connects, wrote, cells };
   writeFileSync(resolve(here, "results.json"), `${JSON.stringify(results, null, 1)}\n`);
   console.log(`\n${tool.name} ${tool.version} (${((Date.now() - t0) / 1000).toFixed(0)}s, connects: ${connects})`);
-  for (const [row, c] of Object.entries(cells)) console.log(`  ${c.state}  ${row.padEnd(24)} ${c.right}/${c.total}${c.note ? `  ${c.note}` : ""}`);
-}
+  for (const [row, c] of Object.entries(cells)) {
+    console.log(`  ${c.state}  ${row.padEnd(24)} ${c.right}/${c.total}${c.note ? `  ${c.note}` : ""}`);
+    const was = before?.cells[row];
+    if (was && was.state !== c.state) changed.push(`${tool.name}, ${row}: ${MARK[was.state as "y"]} → ${MARK[c.state]} (${before.version} → ${tool.version})`);
+    for (const r of c.results) {
+      const old = was?.results.find((x: any) => x.db === r.db && x.probe === r.probe);
+      if (old && old.ok !== r.ok) console.log(`       ${r.db}: ${r.sql}\n         was ${old.ok ? "right" : old.problems.join("; ")}\n         now ${r.ok ? "right" : r.problems.join("; ")}`);
+    }
+  }
+} catch (e) { broken(id, (e as Error).message); }
+if (!reportOnly) console.log(`\n${changed.length ? `Marks that changed, each to be checked by hand against the tool's own output:\n${changed.join("\n")}` : "No mark changed."}`);
 
 // RESULTS.md: the grid, then every query a tool got wrong and what it answered.
-const MARK = { y: "yes", p: "partly", n: "no" };
 const ROW_LABELS: Record<string, string> = { "no-codegen": "No codegen", "from-the-database": "Live database", "outer-joins": "Nullable left joins", "expression-nullability": "Nullable expressions", "parameter-types": "Parameter types", "parameter-nullability": "Nullable parameters", cardinality: "Cardinality", "json-shapes": "Nested JSON", "json-schema": "JSON Schema types", aggregates: "Aggregates", windows: "Window functions", subqueries: "Subqueries", "with-queries": "WITH queries", "set-operations": "Set operations", returning: "Returning rows", enums: "Enums", postgres: "Postgres", mysql: "MySQL", sqlite: "SQLite" };
 const ids = Object.keys(results.tools);
 const lines = [`# Results`, ``, `Written by \`./run.sh\` on ${results.at.slice(0, 10)}. Each mark comes from what the tool answered; [probes.ts](probes.ts) holds the queries and the right answers, and [grade.ts](grade.ts) the rules.`, ``, `| | ${ids.map((i) => results.tools[i].name).join(" | ")} |`, `| --- | ${ids.map(() => "---").join(" | ")} |`, `| Version | ${ids.map((i) => results.tools[i].version).join(" | ")} |`];
@@ -89,8 +104,8 @@ writeFileSync(resolve(here, "RESULTS.md"), `${lines.join("\n")}\n`);
 
 // What the docs' table shows of each mark: the clearest query the tool got wrong, with what it answered, the lines that are wrong and Reylo's answer to the same query on the same database; or, where no query shows it, the tool's note.
 const ERROR_WORDS = (p: string) => (/invalid SQL/.test(p) ? "It marks this query as invalid SQL." : "It stops with an error on this query.");
-// An ORM's query that its own type check refuses, or whose rows it leaves untyped.
-const ORM_WORDS = (a: any) => (a.untyped ? `It types each row as ${a.untyped}.` : "Its type check refuses this query.");
+// An ORM's query that its own type check refuses, or whose rows it leaves untyped or has the user type.
+const ORM_WORDS = (a: any) => (a.declared && !a.error ? "Its raw SQL returns the type you write by hand." : a.untyped ? `It types each row as ${a.untyped}.` : "Its type check refuses this query.");
 // The queries a reader can judge from the text alone come first, so a popover opens on a mistake that needs no explaining.
 const CLEAREST: Record<string, string[]> = {
   "outer-joins": ["left", "left-narrowed", "left-where", "left-sorted", "left-subquery", "right", "full"],
@@ -124,7 +139,7 @@ for (const i of ids) {
     const wrong = c.results.filter((r: any) => !r.ok && !r.problems.every((p: string) => p === "it does not infer one"));
     // The clearest query the tool got wrong, with every database it is wrong on.
     // A card marks a line of the answer, so a query whose mistake is on no line of it (a column the tool left out) comes after every other.
-    const drawn = (r: any) => !!r.answer.error || !!r.answer.untyped || r.at.some((at: any) => (at.cardinality && r.answer.cardinality) || (at.param && r.answer.params?.[at.param - 1]) || (at.column && r.answer.columns?.some((c: any) => c.name.toLowerCase() === at.column.toLowerCase())));
+    const drawn = (r: any) => !!r.answer.error || !!r.answer.untyped || !!r.answer.declared || r.at.some((at: any) => (at.cardinality && r.answer.cardinality) || (at.param && r.answer.params?.[at.param - 1]) || (at.column && r.answer.columns?.some((c: any) => c.name.toLowerCase() === at.column.toLowerCase())));
     // For an ORM, prefer failures that show it cannot type the query at all (unknown/any, compile refusal, or dropping to raw SQL), then unsound non-null types (runtime crash bugs), then over-broad nullability (`T | null` when `T`).
     const vague = (r: any) => r.at.length > 0 && r.at.every((at: any) => r.answer.columns?.find((c: any) => c.name.toLowerCase() === String(at.column).toLowerCase())?.kind === "any");
     const overBroadNull = (r: any) => r.problems.length > 0 && r.problems.every((p: string) => p.includes("it is never null"));
@@ -148,7 +163,7 @@ for (const i of ids) {
         ...(NEEDS_SCHEMA.has(`${row}:${first.probe}`) ? { schema: schemaFor(first.sql) } : {}),
         // An ORM's query as its user writes it.
         ...(a.code ? { code: a.code } : {}),
-        ...(a.code && (a.error || a.untyped) ? { error: ORM_WORDS(a) } : a.error ? { error: ERROR_WORDS(first.problems[0]) } : {}),
+        ...(a.code && (a.error || a.untyped || a.declared) ? { error: ORM_WORDS(a) } : a.error ? { error: ERROR_WORDS(first.problems[0]) } : {}),
         // A tool that checks each value instead of typing the parameter is wrong in what it lets through: "A null passes for $1".
         // A parameter typed as one member of the union Reylo takes is wrong in what it refuses, which its type beside Reylo's would not show: "A number is refused for $1".
         params: (a.params ?? []).map((v: any, k: number) => {

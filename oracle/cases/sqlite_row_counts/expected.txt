@@ -29,7 +29,7 @@ full_join.sql: many () -> { n: int64?, m: int64? }
 having_count.sql: at_most_one () -> { n: int64, first: string(UTF-8, ill-formed) }
 having_filter.sql: at_most_one () -> { n: int64 }
 having_limit.sql: at_most_one () -> { n: int64 }
-having_no_from.sql: at_most_one () -> { n: int64 }
+having_no_from.sql: at_most_one () -> { n: int64(1) }
 inner_filter.sql: many () -> { n: int64 }
 inner_join_never.sql: at_most_one () -> { n: int64, m: int64 }
 inner_owned_middle.sql: many () -> { n: int64? }
@@ -49,7 +49,7 @@ left_join_table_first.sql: at_most_one (id: int64) -> { n: int64?, name: TEXT(st
 left_join_unpinned.sql: many (name: string(UTF-8, ill-formed)) -> { n: int64, name: TEXT(string(UTF-8, ill-formed) | bytes)? }
 many_side.sql: many () -> { n: int64, name: TEXT(string(UTF-8, ill-formed) | bytes) }
 no_from_filter.sql: one () -> { n: int64 }
-no_from_where.sql: one () -> { n: int64? }
+no_from_where.sql: one () -> { n: int64(1)? }
 outer_aggregate_derived.sql: one () -> { n: int64? }
 outer_aggregate_limit.sql: one () -> { n: int64? }
 outer_aggregate_scalar.sql: one () -> { n: int64? }
@@ -64,8 +64,8 @@ scan.sql: many () -> { id: INTEGER, name: TEXT(string(UTF-8, ill-formed) | bytes
 scan_limit_1.sql: at_most_one () -> { id: INTEGER, name: TEXT(string(UTF-8, ill-formed) | bytes), email: TEXT(string(UTF-8, ill-formed) | bytes)? }
 scan_limit_5.sql: many () -> { id: INTEGER, name: TEXT(string(UTF-8, ill-formed) | bytes), email: TEXT(string(UTF-8, ill-formed) | bytes)? }
 scan_limit_negative.sql: many () -> { id: INTEGER, name: TEXT(string(UTF-8, ill-formed) | bytes), email: TEXT(string(UTF-8, ill-formed) | bytes)? }
-values.sql: many () -> { column1: int64 }
-values_joined.sql: many () -> { n: int64, column1: int64 }
+values.sql: many () -> { column1: int64(1 | 2) }
+values_joined.sql: many () -> { n: int64, column1: int64(1 | 2) }
 values_rows.sql: many () -> { column1: int64(1 | 2) } value
 window_beside_aggregate.sql: one () -> { top: int64?, n: int64 }
 window_count.sql: many () -> { n: int64 }

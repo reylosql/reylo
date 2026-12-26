@@ -294,7 +294,7 @@ fn recursive(body: &Query) -> bool {
 }
 
 /// The name a statement calls a table factor by: its alias, or a table's own without its schema.
-fn exposed(factor: &TableFactor) -> Option<&Ident> {
+pub(crate) fn exposed(factor: &TableFactor) -> Option<&Ident> {
     match factor {
         TableFactor::Table { name, alias, .. } => alias.as_ref().map(|a| &a.name).or_else(|| name.0.last()?.as_ident()),
         TableFactor::Derived { alias, .. } => alias.as_ref().map(|a| &a.name),
@@ -304,7 +304,7 @@ fn exposed(factor: &TableFactor) -> Option<&Ident> {
 
 /// The table factors of a FROM: each relation and what it joins, those inside a parenthesized join
 /// included, whose names the statement sees too.
-fn factors_of(from: &[TableWithJoins]) -> Vec<&TableFactor> {
+pub(crate) fn factors_of(from: &[TableWithJoins]) -> Vec<&TableFactor> {
     from.iter()
         .flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)))
         .flat_map(|f| match f {

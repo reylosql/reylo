@@ -14,7 +14,7 @@ type InsertUserQuery struct {
 	Email string
 	Name  string
 	Bio   *string
-	Role  string
+	Role  InsertUserRole
 }
 
 // InsertUserRow is one row of InsertUserQuery.
@@ -22,6 +22,14 @@ type InsertUserRow struct {
 	ID        int64  `json:"id"`
 	CreatedAt string `json:"created_at"`
 }
+
+// InsertUserRole is one of the values its column allows.
+type InsertUserRole string
+
+const (
+	InsertUserRoleAdmin  InsertUserRole = "admin"
+	InsertUserRoleMember InsertUserRole = "member"
+)
 
 // Run runs the statement and returns its one row.
 func (q InsertUserQuery) Run(ctx context.Context, db DBTX) (InsertUserRow, error) {

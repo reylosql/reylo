@@ -22,6 +22,7 @@ use crate::lex::{self, Lexed, Style, Target};
 use crate::types::Described;
 use reylo_engine_core::analysis::ResultTarget;
 use reylo_engine_core::host::as_bool;
+use reylo_engine_core::literal::Held;
 use reylo_engine_core::types::{Cardinality, Slot, StatementKind, Type};
 use serde_json::{json, Value};
 use sqlparser::ast::{Expr, OutputClause, Query, SelectItem, SetExpr, Statement};
@@ -178,18 +179,18 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let json_probes: Vec<_> = json_plan.probes.iter().map(|p| describe(&format!("{prelude}{p}"))).collect();
     let keys = parsed.map(|s| crate::cardinality::keys(s, host));
     // A written table's columns are read where the engine follows every statement: one it does not,
-    // as a `use`, may move the batch to another database's tables.
+    // as a `use`, may move the batch to another database's tables. They tell which parameters take NULL.
     let followed = read.as_ref().is_some_and(|r| r.understood);
-    let written: Vec<_> = if followed { all.iter().map(|s| crate::params::columns(s, host)).collect() } else { Vec::new() };
+    let written: Vec<_> = if followed && !rewritten.order.is_empty() { all.iter().map(|s| crate::params::columns(s, host)).collect() } else { Vec::new() };
     let described = described?;
     let probe = match probe {
         Some(p) => Some(p?),
         None => None,
     };
     // A probe the server refused types its values as nothing.
-    let mut json_described: Vec<Option<Vec<Described1>>> = Vec::new();
-    for p in json_probes {
-        json_described.push(p?.ok().filter(|rows| rows.iter().all(|r| r.get(13).is_none_or(Value::is_null))).map(|rows| rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(described_column).collect()));
+    let mut json_described: Vec<crate::json::Probe> = Vec::new();
+    for (p, sql) in json_probes.into_iter().zip(&json_plan.probes) {
+        json_described.push(crate::json::Probe::of(sql, p?.ok().filter(|rows| rows.iter().all(|r| r.get(13).is_none_or(Value::is_null))).map(|rows| rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(described_column).collect())));
     }
     let keys = match keys {
         Some(k) => Some(k?),
@@ -217,10 +218,14 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let probed: Option<Vec<bool>> = probe.and_then(|p| p.ok()).filter(|rows| rows.iter().all(|r| r.get(13).is_none_or(Value::is_null))).map(|rows| rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(|r| r.get(3).and_then(as_bool).unwrap_or(true)).collect());
     // The CHECKs that come with a table's keys are read where the engine follows every statement, as a
     // written table's columns are, and none has the batch read what is not committed.
-    if let (Some(s), Some(keys)) = (parsed.filter(|_| followed && !all.iter().any(|s| crate::reads::sets_uncommitted(s))), &keys) {
-        plan.checked = crate::implied::columns(s, &plan.refs, keys);
+    let checked = followed && !all.iter().any(|s| crate::reads::sets_uncommitted(s));
+    if let (Some(s), Some(keys)) = (parsed.filter(|_| checked), &keys) {
+        plan.checked = crate::implied::Checked::of(s, &plan.refs, keys).held(&[]);
     }
-    let never_null = crate::nulls::never_null(parsed, &plan, probed.as_deref(), described.len(), &levels);
+    let never_null = crate::nulls::never_null(parsed, &plan, probed.as_deref(), keys.as_ref().filter(|_| checked), described.len(), &levels);
+    let written = crate::nulls::written(parsed, keys.as_ref(), described.len(), &levels);
+    // The CHECKs a value rests on are read as those a column's null does.
+    let held = Held::read(described.len(), |tested| crate::literals::columns(parsed?, keys.as_ref().filter(|_| checked), tested));
     // Every aggregate a rule asked the server to place, placed: until then each read as the outer
     // query's, and a rule bounded nothing by it.
     levels.settled()?;
@@ -230,18 +235,24 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let nullable = c.nullable && !never_null.get(i).copied().unwrap_or(false);
+            // An XML column may be a column set, which holds what the sparse columns do, whatever was
+            // written to it.
+            let nullable = c.nullable && !never_null[i] && !(written[i] && c.ty.name != "xml");
             match shapes[i].clone() {
                 // A document the statement builds: what it holds, and NULL only where the shape may be.
                 Some(shape) => {
                     let (content, _) = crate::json::resolve(&shape, &json_described);
                     Column::new(c.name.clone(), Type::json_of(Slot::new(content, false)), nullable && shape.nullable())
                 }
-                None => Column::new(c.name.clone(), crate::types::of(&c.ty), nullable),
+                None => {
+                    let ty = crate::types::of(&c.ty);
+                    let (ty, whole) = held.narrow(i, &ty).unwrap_or((ty, None));
+                    Column { whole, ..Column::new(c.name.clone(), ty, nullable) }
+                }
             }
         })
         .collect();
-    let nullable: std::collections::HashSet<String> = all.iter().enumerate().flat_map(|(i, s)| crate::params::nullable(s, &rewritten.order, columns_written.get(i))).chain(marked.iter().cloned()).collect();
+    let nullable: std::collections::HashSet<String> = crate::params::nullable(&all, &rewritten.order, &columns_written).into_iter().chain(marked.iter().cloned()).collect();
     // `@p_n` binds the parameters in their order, so the `i`th is declared `i`th.
     let params: Vec<Param> = lexed
         .params

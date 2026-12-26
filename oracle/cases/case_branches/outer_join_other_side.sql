@@ -1,0 +1,1 @@
+select case when o.id is not null then jsonb_build_object('invoice', i.id, 'order', o.id, 'total', o.total) else jsonb_build_object('invoice', i.id, 'order', o.id) end as pair from orders o full join invoices i on i.id = o.invoice_id

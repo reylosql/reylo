@@ -1,0 +1,1 @@
+update invoices set paid_at = null, status = 'open' returning case when old.paid_at is not null then jsonb_build_object('was', old.paid_at, 'is', new.paid_at) end as at, case when paid_at is null then jsonb_build_object('was', old.paid_at, 'is', paid_at) end as is_null

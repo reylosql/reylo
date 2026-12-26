@@ -55,8 +55,9 @@ const queries: Record<string, Entry> = {
   "json-shapes:aggregate": noFrom("jsonArrayFrom(eb.selectFrom('posts').select(['id', 'title']))"),
   "json-shapes:grouped-aggregate": {
     postgres: "db.selectFrom('users as u').innerJoin('posts as p', 'p.author_id', 'u.id').select((eb) => ['u.name', eb.fn.jsonAgg(jsonBuildObject({ id: eb.ref('p.id'), title: eb.ref('p.title') })).as('v')]).groupBy('u.id').execute()",
-    mysql: "db.selectFrom('users as u').innerJoin('posts as p', 'p.author_id', 'u.id').select((eb) => ['u.name', eb.fn('json_arrayagg', [jsonBuildObject({ id: eb.ref('p.id'), title: eb.ref('p.title') })]).as('v')]).groupBy(['u.id', 'u.name']).execute()",
-    sqlite: "db.selectFrom('users as u').innerJoin('posts as p', 'p.author_id', 'u.id').select((eb) => ['u.name', eb.fn('json_group_array', [jsonBuildObject({ id: eb.ref('p.id'), title: eb.ref('p.title') })]).as('v')]).groupBy('u.id').execute()",
+    // Kysely types no JSON aggregate on MySQL and SQLite but its helper's, over a subquery.
+    mysql: "db.selectFrom('users as u').select((eb) => ['u.name', jsonArrayFrom(eb.selectFrom('posts as p').select(['p.id', 'p.title']).whereRef('p.author_id', '=', 'u.id')).as('v')]).where((eb) => eb.exists(eb.selectFrom('posts as p').select('p.id').whereRef('p.author_id', '=', 'u.id'))).execute()",
+    sqlite: "db.selectFrom('users as u').select((eb) => ['u.name', jsonArrayFrom(eb.selectFrom('posts as p').select(['p.id', 'p.title']).whereRef('p.author_id', '=', 'u.id')).as('v')]).where((eb) => eb.exists(eb.selectFrom('posts as p').select('p.id').whereRef('p.author_id', '=', 'u.id'))).execute()",
   },
   "json-shapes:correlated-rows": "db.selectFrom('users as u').select((eb) => ['u.name', eb.selectFrom('posts as p').select((sub) => sub.fn.jsonAgg('p').as('a')).whereRef('p.author_id', '=', 'u.id').as('v')]).execute()",
 

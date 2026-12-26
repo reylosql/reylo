@@ -1,31 +1,31 @@
-bare_param.sql: at_most_one (k: int) -> { k: int }
-double_precision.sql: at_most_one () -> { k: int }
-float25_cast.sql: at_most_one () -> { k: int }
-float53_try_cast.sql: at_most_one () -> { k: int }
-float_cast.sql: at_most_one () -> { k: int }
-float_declare.sql: at_most_one () -> { k: int }
-float_int_max.sql: at_most_one () -> { k: int }
-float_literal.sql: at_most_one () -> { k: int }
-float_negative.sql: at_most_one () -> { k: int }
-float_shorthand.sql: at_most_one (v: float) -> { k: int }
+bare_param.sql: at_most_one (k: int) -> { k: int(16777217 | 16777216) }
+double_precision.sql: at_most_one () -> { k: int(16777217 | 16777216) }
+float25_cast.sql: at_most_one () -> { k: int(16777217 | 16777216) }
+float53_try_cast.sql: at_most_one () -> { k: int(16777217 | 16777216) }
+float_cast.sql: at_most_one () -> { k: int(16777217 | 16777216) }
+float_declare.sql: at_most_one () -> { k: int(16777217 | 16777216) }
+float_int_max.sql: at_most_one () -> { k: int(2147483647 | 2147483646) }
+float_literal.sql: at_most_one () -> { k: int(16777217 | 16777216) }
+float_negative.sql: at_most_one () -> { k: int(-16777217 | -16777216) }
+float_shorthand.sql: at_most_one (v: float) -> { k: int(16777217 | 16777216) }
 float_update_output.sql: at_most_one () -> { k: int }
-int_literal.sql: at_most_one () -> { k: int }
-real_bracketed.sql: many () -> { k: int }
-real_cast.sql: many () -> { k: int }
-real_declare.sql: many () -> { k: int }
+int_literal.sql: at_most_one () -> { k: int(16777217) }
+real_bracketed.sql: many () -> { k: int(16777217 | 16777216) }
+real_cast.sql: many () -> { k: int(16777217 | 16777216) }
+real_declare.sql: many () -> { k: int(16777217 | 16777216) }
 real_declare_output.sql: many () -> { k: int }
-real_declare_reversed.sql: many () -> { k: int }
+real_declare_reversed.sql: many () -> { k: int(16777217 | 16777216) }
 real_delete_output.sql: many () -> { k: int }
-real_int_max.sql: many () -> { k: int }
+real_int_max.sql: many () -> { k: int(2147483647 | 2147483646) }
 real_int_max_declare.sql: many () -> { k: int }
-real_negated.sql: many () -> { k: int }
-real_negative.sql: many () -> { k: int }
-real_param.sql: many (v: real) -> { k: int }
-real_reversed.sql: many () -> { k: int }
-real_shorthand.sql: many (v: real) -> { k: int }
-real_try_cast.sql: many () -> { k: int }
+real_negated.sql: many () -> { k: int(-16777217 | -16777216) }
+real_negative.sql: many () -> { k: int(-16777217 | -16777216) }
+real_param.sql: many (v: real) -> { k: int(16777217 | 16777216) }
+real_reversed.sql: many () -> { k: int(16777217 | 16777216) }
+real_shorthand.sql: many (v: real) -> { k: int(16777217 | 16777216) }
+real_try_cast.sql: many () -> { k: int(16777217 | 16777216) }
 real_update_output.sql: many () -> { k: int }
-repeated_int_param.sql: at_most_one (v: int) -> { k: int }
+repeated_int_param.sql: at_most_one (v: int) -> { k: int(16777217 | 16777216) }
 repeated_param.sql: many (v: unknown) -> {  } !! reylo3: The parameter :v is real here and int at its first use: cast each use to one type, as in :v::real or :v::int, or select it once in a with and read it from there.
-small_negated.sql: at_most_one () -> { k: smallint }
-small_real.sql: at_most_one () -> { k: smallint }
+small_negated.sql: at_most_one () -> { k: smallint(32767 | 32766) }
+small_real.sql: at_most_one () -> { k: smallint(32767 | 32766) }

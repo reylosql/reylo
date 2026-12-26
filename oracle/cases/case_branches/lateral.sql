@@ -1,0 +1,1 @@
+select case when l.at is not null then jsonb_build_object('at', l.at, 'n', l.n) end as at from orders o left join lateral (select i.paid_at as at, 1 as n from invoices i where i.id = o.invoice_id) l on true

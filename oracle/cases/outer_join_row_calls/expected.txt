@@ -37,7 +37,7 @@ local_on_bare.sql: many () -> { nn: int4? }
 local_on_column.sql: many () -> { label: text(¬NUL) }
 local_on_exists.sql: many () -> { label: text(¬NUL) }
 nested_count_call.sql: many () -> { v: text(¬NUL)? }
-nested_count_column.sql: many () -> { format: text(¬NUL), n: int4 }
+nested_count_column.sql: many () -> { format: text(¬NUL), n: int4(1) }
 nested_count_subscript.sql: many () -> { v: text(¬NUL)? }
 on_inside_an_aliased_join.sql: many () -> { pid: int4? }
 ordered_call.sql: many () -> { id: int4 } key (id)

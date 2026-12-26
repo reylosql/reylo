@@ -184,7 +184,7 @@ pub(crate) struct Table<'a> {
 /// The lookup a statement is: a SELECT its form does not bound, an UPDATE or a DELETE, of one table
 /// under a WHERE, or a SELECT of tables joined by inner and left joins under some condition. Its
 /// names are read by what the catalog says in `keys`, or until it does, as any that could match.
-fn lookup_of<'a>(statement: &'a Statement, keys: Option<&Keys>) -> Option<Lookup<'a>> {
+pub(crate) fn lookup_of<'a>(statement: &'a Statement, keys: Option<&Keys>) -> Option<Lookup<'a>> {
     let (from, selection) = match statement {
         Statement::Query(q) => {
             let s = lone_select(q)?;

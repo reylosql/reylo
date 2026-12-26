@@ -1,6 +1,6 @@
 // Turns each tool's answers into the comparison's marks: a mark is computed from what the tool answered and nothing else.
-import { DBS, ORM_GROUPS, CARDINALITY, EXPRESSIONS, FROM_THE_DATABASE, FROM_THE_DATABASE_KINDS, JSON_SCHEMA, JSON_SHAPES, OUTER_JOINS, PARAMETER_NULLABILITY, PARAMETER_TYPES, sqlFor, type Db, type Probe } from "./probes.ts";
-import type { Answer, FieldShape, TypedValue } from "./tools/lib.ts";
+import { DBS, ORM_GROUPS, CARDINALITY, EXPRESSIONS, FROM_THE_DATABASE, FROM_THE_DATABASE_KINDS, JSON_SCHEMA, JSON_SHAPES, OUTER_JOINS, PARAMETER_NULLABILITY, PARAMETER_TYPES, sqlFor, type Db, type Probe, type WantColumn } from "./probes.ts";
+import type { Answer, FieldShape, Tool, TypedValue } from "./tools/lib.ts";
 
 export type State = "y" | "p" | "n";
 // `at`: what each problem is about, a column by name, a parameter by its position, or the row count, so the docs can mark that line of the answer. `answer`: everything the tool answered, right or wrong.
@@ -12,6 +12,8 @@ type Answers = Record<string, Answer>; // keyed `${db}:${group}:${probe}`
 const CARD_WORDS = { one: "exactly one row", maybeOne: "at most one row", many: "many rows", none: "no rows" };
 const key = (db: Db, group: string, p: Probe) => `${db}:${group}:${p.id}`;
 
+// Whether the right answer admits null, for the query this tool ran.
+const wantsNull = (want: WantColumn, a: Answer) => (a.neverNull?.includes(want.name) ? false : want.nullable);
 function checkColumns(p: Probe, a: Answer, checkNull: boolean, db: Db): Problem[] {
   const out: Problem[] = [];
   (p.columns ?? []).forEach((want, i) => {
@@ -19,7 +21,7 @@ function checkColumns(p: Probe, a: Answer, checkNull: boolean, db: Db): Problem[
     const column = want.name;
     if (!got) return void out.push({ text: `\`${want.name}\` is missing`, column });
     if (got.kind === "any") return void out.push({ text: `\`${want.name}\` is typed \`${got.type}\``, column });
-    if (checkNull && want.nullable !== undefined && !want.anyNullOn?.includes(db) && got.nullable !== want.nullable) out.push({ text: `\`${want.name}\` is typed \`${got.type}\`, but ${want.nullable ? "it can be null" : "it is never null"}`, column });
+    if (checkNull && want.nullable !== undefined && !want.anyNullOn?.includes(db) && got.nullable !== wantsNull(want, a)) out.push({ text: `\`${want.name}\` is typed \`${got.type}\`, but ${wantsNull(want, a) ? "it can be null" : "it is never null"}`, column });
     if (want.shape && !want.shape.every((f) => got.fields?.includes(f))) out.push({ text: `\`${want.name}\` is typed \`${got.type}\`, without its fields`, column });
   });
   return out;
@@ -72,7 +74,7 @@ function run(answers: Answers, dbs: Db[], group: string, probes: Probe[], check:
     if (!sql) continue;
     const a = answers[key(db, group, p)];
     if (!a) continue;
-    const found: Problem[] = !a.ok ? [{ text: `it reports an error: ${a.error ?? "unknown"}` }] : a.untyped ? [{ text: `it types each row as \`${a.untyped}\`` }, ...check(p, { ...a, columns: [] }, db).filter((f) => f.param)] : check(p, a, db);
+    const found: Problem[] = !a.ok ? [{ text: `it reports an error: ${a.error ?? "unknown"}` }] : a.untyped ? [{ text: `it types each row as \`${a.untyped}\`` }, ...check(p, { ...a, columns: [] }, db).filter((f) => f.param)] : a.declared ? [{ text: "its type is written by hand" }] : check(p, a, db);
     const { ok: _, ...answer } = a;
     out.push({ db, probe: p.id, sql, ok: found.length === 0, problems: found.map((f) => f.text), at: found.map(({ text: _, ...at }) => at), answer });
   }
@@ -86,7 +88,7 @@ function cell(results: ProbeResult[], constant = false, note?: string): Cell {
 // True when every answer on a database is the same whatever the statement, the sign of a rule that reads nothing from the query.
 function constantOn(values: boolean[]) { return values.length > 1 && values.every((v) => v === values[0]); }
 
-export function gradeTool(answers: Answers, dbs: Db[], facts: { wrote: string[]; connects: "yes" | "opt-in" | "no"; cardinalityNote?: string; noConnectNote?: string; optInNote?: string; withoutGenerating?: string | null; supportNotes?: Partial<Record<string, string>> }) {
+export function gradeTool(answers: Answers, dbs: Db[], facts: { wrote: string[]; connects: "yes" | "opt-in" | "no"; cardinalityNote?: string; noConnectNote?: string; optInNote?: string; withoutGenerating?: string | null; supportNotes?: Tool["supportNotes"] }) {
   const cells: Record<string, Cell> = {};
 
   const none = facts.wrote.length === 0;

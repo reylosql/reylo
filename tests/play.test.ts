@@ -53,7 +53,7 @@ test("Postgres: the playground keeps angle brackets in a key's values", { skip: 
   try {
     const { body } = await get(`${play.url}api/analyze?q=${encodeURIComponent("select sign from ops where sign = :sign")}`);
     assert.deepEqual(body.diagnostics, []);
-    assert.equal(body.params, '{ sign: Id<string, "public.ops.sign"> }');
+    assert.equal(body.params, '{ sign: Id<"<" | ">", "public.ops.sign"> }');
     assert.equal(body.element, '{ sign: Id<"<" | ">", "public.ops.sign"> }');
   } finally {
     await play.close();

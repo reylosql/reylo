@@ -1,6 +1,7 @@
 highlight_unmatched.sql: many (col: int64, open: string(UTF-8, ill-formed), close: string(UTF-8, ill-formed)) -> { id: INTEGER, hit: string(UTF-8, ill-formed)?, rank: float(11,52) }
 notes_fts4.sql: many (q: string(UTF-8, ill-formed)) -> { id: INTEGER, o: string(UTF-8, ill-formed), m: bytes, s: string(UTF-8, ill-formed)? }
 rank.sql: many (weight: float(11,52), q: string(UTF-8, ill-formed)) -> { id: INTEGER, rank: float(11,52), weighted: float(11,52)?, body_hit: string(UTF-8, ill-formed)?, excerpt: string(UTF-8, ill-formed)? }
+rank_weighted.sql: many (q: string(UTF-8, ill-formed)) -> { id: INTEGER, rank: float(11,52) }
 recipe.sql: at_most_one (id: int64) -> { title: TEXT(string(UTF-8, ill-formed) | bytes) }
 remove.sql: at_most_one (id: int64) -> { id: INTEGER, body: TEXT(string(UTF-8, ill-formed) | bytes)? }
 retitle.sql: at_most_one (title: string(UTF-8, ill-formed)?, id: int64) -> { id: INTEGER, title: TEXT(string(UTF-8, ill-formed) | bytes)? }

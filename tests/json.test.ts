@@ -437,7 +437,7 @@ test("Postgres: JSON alternatives that hold their numbers under different keys e
     "wide.sql": either("jsonb_build_object('val', qty)", "jsonb_build_object('ok', id::bigint)"),
     "money.sql": either("jsonb_build_object('money', cost)", "jsonb_build_object('other', cost * 2)"),
     "deep.sql": either("jsonb_build_object('extra', jsonb_build_object('due', cost))", "jsonb_build_object('extra', jsonb_build_object('recommended', cost * 2))"),
-    // A key both objects hold, the one a numeric and the other an int4, is read as neither, and typed so.
+    // A key both objects hold, the one a numeric and the other an int4, is each number's digits.
     "shared.sql": either("jsonb_build_object('price', cost)", "jsonb_build_object('price', id)"),
     // Values of different kinds at one place are each read as their own: the objects by their keys, an array by its items.
     "kinds.sql": "select json_array(case when id % 2 = 1 then jsonb_build_object('val', qty, 'cost', cost) end, jsonb_build_array(id::bigint), jsonb_build_object('ok', id::bigint) absent on null) as doc from amounts order by id\n",
@@ -455,7 +455,7 @@ test("Postgres: JSON alternatives that hold their numbers under different keys e
     assert.deepEqual(types(declared["wide.sql"]!).slice(-1), ["export type Row = { doc: ({ val: number | null } | { ok: number })[] };"]);
     assert.deepEqual(types(declared["money.sql"]!).slice(-1), ["export type Row = { doc: ({ money: string } | { other: string })[] };"]);
     assert.deepEqual(types(declared["deep.sql"]!).slice(-1), ["export type Row = { doc: ({ extra: { due: string } } | { extra: { recommended: string } })[] };"]);
-    assert.deepEqual(types(declared["shared.sql"]!).slice(-1), ['export type Row = { doc: ({ price: number | "NaN" } | { price: number })[] };']);
+    assert.deepEqual(types(declared["shared.sql"]!).slice(-1), ["export type Row = { doc: { price: string }[] };"]);
     assert.deepEqual(types(declared["kinds.sql"]!).slice(-1), ["export type Row = { doc: ({ val: number | null; cost: string } | [number] | { ok: number })[] };"]);
     assert.deepEqual(types(declared["kindsDecimal.sql"]!).slice(-1), ["export type Row = { doc: ({ cost: string } | [string])[] };"]);
     await closeSessions();
@@ -472,7 +472,7 @@ test("Postgres: JSON alternatives that hold their numbers under different keys e
         [{ extra: { recommended: "30.000000000002" } }],
         [{ extra: { due: "0.100000000000" } }, { extra: { recommended: "0.200000000000" } }],
       ]);
-      assert.deepEqual(((await on(db).run(read["shared.sql"]!)) as { doc: unknown }[]).map((row) => row.doc), [[{ price: 1234567890123456 }, { price: 1 }], [{ price: 2 }], [{ price: 0.1 }, { price: 3 }]]);
+      assert.deepEqual(((await on(db).run(read["shared.sql"]!)) as { doc: unknown }[]).map((row) => row.doc), [[{ price: "1234567890123456.123456789012" }, { price: "1" }], [{ price: "2" }], [{ price: "0.100000000000" }, { price: "3" }]]);
       await assert.rejects(on(db).run(read["kinds.sql"]!), /Column "doc" holds, inside its JSON at \/0\/val, the integer 9007199254740992, which is past 2\^53 - 1/);
       await assert.rejects(on(db).run(read["dimensions.sql"]!), /a Postgres array of more than one dimension/);
       await assert.rejects(on(db).run(read["nests.sql"]!), /Column "doc" holds, inside its JSON at \/0\/0\/0, the integer 9007199254740992, which is past 2\^53 - 1/);
@@ -546,10 +546,12 @@ test("Postgres: a key a statement leaves out where its value is null is typed as
     "strip.sql": "select jsonb_strip_nulls(jsonb_build_object('id', id, 'cost', cost, 'in', jsonb_build_object('note', note), 'list', jsonb_build_array(note, jsonb_build_object('n', qty)))) as doc from amounts where id > 1 order by id\n",
     "count.sql": "select jsonb_strip_nulls(jsonb_build_object('qty', qty)) as doc from amounts where id = :id\n",
     "fill.sql": "select a.id, coalesce((select jsonb_strip_nulls(jsonb_agg(jsonb_build_object('id', b.id, 'note', b.note) order by b.id)) from amounts b where b.id < a.id), '[]') as before from amounts a order by a.id\n",
-    // A decimal keeps its digits beside objects that hold it as one or not at all, and is a number
-    // beside one that holds a float under its key.
+    // A decimal keeps its digits whatever the other object holds, and so does a number under its key.
     "apart.sql": "select case when id < 3 then json_object('cost': cost, 'note': note absent on null returning jsonb) else jsonb_build_object('kept', cost) end as doc from amounts order by id\n",
     "mixed.sql": "select case when id < 3 then json_object('n': cost absent on null) else json_object('n': ratio, 'cost': cost absent on null) end as doc from amounts order by id\n",
+    "branches.sql": "select case when id = 1 then jsonb_build_object('amount', cost, 'fee', cost) else jsonb_build_object('amount', cost, 'fee', 0) end as doc from amounts where id <> 2 order by id\n",
+    // Beside JSON of any type, whose numbers stay numbers, it is one, refused where a number can't hold it.
+    "untyped.sql": "select case when id < 3 then jsonb_build_object('amount', cost) else jsonb_build_object('amount', qty::text::jsonb) end as doc from amounts where id = :id\n",
     // Documents with a kind of their own stay apart where only one may leave a key they share out.
     "tagged.sql": "select case when id < 3 then json_object('kind': 'noted', 'note': note absent on null returning jsonb) else jsonb_build_object('kind', 'plain', 'note', cost::text) end as doc from amounts order by id\n",
   };
@@ -564,7 +566,9 @@ test("Postgres: a key a statement leaves out where its value is null is typed as
     assert.equal(row("count.sql"), "export type Row = { doc: { qty?: number } };");
     assert.equal(row("fill.sql"), 'export type Row = { id: Id<number, "public.amounts.id">; before: { id: number; note?: string }[] };');
     assert.equal(row("apart.sql"), "export type Row = { doc: { cost?: string; note?: string } | { kept: string | null } };");
-    assert.equal(row("mixed.sql"), 'export type Row = { doc: { n?: number | "NaN" } | { n?: number | "NaN" | "Infinity" | "-Infinity"; cost?: number | "NaN" } };');
+    assert.equal(row("mixed.sql"), "export type Row = { doc: { n?: string } | { n?: string; cost?: string } };");
+    assert.equal(row("branches.sql"), "export type Row = { doc: { amount: string | null; fee: string | null } | { amount: string | null; fee: string } };");
+    assert.equal(row("untyped.sql"), 'export type Row = { doc: { amount: number | "NaN" | null } | { amount: Json } };');
     assert.equal(row("tagged.sql"), 'export type Row = { doc: { kind: "noted"; note?: string } | { kind: "plain"; note: string | null } };');
     await closeSessions();
     const read = Object.fromEntries(await Promise.all(Object.entries(statements).map(async ([file, sql]) => [file, await built(root, file.replace(".sql", ""), sql)] as const)));
@@ -581,7 +585,10 @@ test("Postgres: a key a statement leaves out where its value is null is typed as
       assert.deepEqual({ ...((await on(db).run(read["count.sql"]!, { id: 3 })) as object) }, { doc: { qty: 2 } });
       assert.deepEqual(((await on(db).run(read["fill.sql"]!)) as object[]).map((r) => ({ ...r })), [{ id: 1, before: [] }, { id: 2, before: [{ id: 1, note: "a" }] }, { id: 3, before: [{ id: 1, note: "a" }, { id: 2 }] }]);
       assert.deepEqual(await docs("apart.sql"), [{ cost: "1234567890123456.123456789012", note: "a" }, {}, { kept: "0.100000000000" }]);
-      assert.deepEqual(await docs("mixed.sql"), [{ n: Number("1234567890123456.123456789012") }, {}, { n: 1.25, cost: 0.1 }]);
+      assert.deepEqual(await docs("mixed.sql"), [{ n: "1234567890123456.123456789012" }, {}, { n: "1.25", cost: "0.100000000000" }]);
+      assert.deepEqual(await docs("branches.sql"), [{ amount: "1234567890123456.123456789012", fee: "1234567890123456.123456789012" }, { amount: "0.100000000000", fee: "0" }]);
+      await assert.rejects(async () => on(db).run(read["untyped.sql"]!, { id: 1 }), /Column "doc" holds, inside its JSON at \/amount, the number 1234567890123456\.123456789012, whose digits a JavaScript number wouldn't keep/);
+      assert.deepEqual({ ...((await on(db).run(read["untyped.sql"]!, { id: 3 })) as object) }, { doc: { amount: 2 } });
       assert.deepEqual(await docs("tagged.sql"), [{ kind: "noted", note: "a" }, { kind: "noted" }, { kind: "plain", note: "0.100000000000" }]);
     }
   } finally {
@@ -993,13 +1000,13 @@ test("MySQL: json_array is a tuple of its values, each as inside json_object: a 
   }
 });
 
-test("MySQL: a CASE, an IF or a coalesce of JSON the statement builds is one of its values, each as alone: a DECIMAL its exact digits where every value agrees, a BIGINT past 2^53 - 1 refused, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
+test("MySQL: a CASE, an IF or a coalesce of JSON the statement builds is one of its values, each as alone: a DECIMAL and any number beside it its exact digits, a BIGINT past 2^53 - 1 refused, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_json_choices", "create table charges (doc json not null, check (json_schema_valid('{\"type\":\"object\",\"properties\":{\"q\":{\"enum\":[1.602176634e-19,1.00000762939453125]}},\"required\":[\"q\"],\"additionalProperties\":false}', doc))); create table entries (id int primary key, tag varchar(20) not null, price decimal(30,12) not null, quantity bigint, code enum('paid','new')); insert into entries values (1, 'bravo', 1234567890123456.123456789012, 9007199254740993, 'new'), (2, 'delta', -100.000000000001, null, null), (3, 'echo', 12.34, 7, 'paid')");
   const root = project(own.url, "mysql2");
   const u = new URL(own.url);
   const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
   const shapes = `select case when id % 2 = 0 then json_object('id', id, 'ok', id > 2) else json_object('tag', tag, 'code', code) end as doc, coalesce((select json_object('v', b.id) from entries b where b.id = e.id + 1), json_object('missing', e.id)) as next from entries e order by id\n`;
-  // A DECIMAL every value holds under one key is its digits; beside a number under that key, a number, as before.
+  // A DECIMAL is its digits, and so is a number another value holds under its key.
   const costs = `select if(id > 1, json_object('tag', tag, 'cost', price), json_object('id', id, 'cost', price)) as doc, if(id = 1, json_object('cost', price), json_object('cost', id)) as mixed from entries order by id\n`;
   const counts = `select if(id < 3, json_object('n', quantity), json_object('tag', tag)) as doc from entries where id = :id\n`;
   // What a statement writes is typed as itself, but for a DECIMAL, which is its digits as written.
@@ -1011,7 +1018,7 @@ test("MySQL: a CASE, an IF or a coalesce of JSON the statement builds is one of 
     // A number a CHECK lists is the double nearest it, written as JavaScript writes it.
     assert.deepEqual(types(declared["charges.sql"]!).slice(-1), ["export type Row = { doc: { q: 1.602176634e-19 | 1.0000076293945312 } };"]);
     assert.deepEqual(types(declared["shapes.sql"]!).slice(-1), ['export type Row = { doc: { id: number; ok: boolean } | { tag: string; code: string | null }; next: { v: number } | { missing: number } };']);
-    assert.deepEqual(types(declared["costs.sql"]!).slice(-1), ["export type Row = { doc: { tag: string; cost: string } | { id: number; cost: string }; mixed: { cost: number } };"]);
+    assert.deepEqual(types(declared["costs.sql"]!).slice(-1), ["export type Row = { doc: { tag: string; cost: string } | { id: number; cost: string }; mixed: { cost: string } };"]);
     assert.deepEqual(types(declared["counts.sql"]!).slice(-1), ["export type Row = { doc: { n: number | null } | { tag: string } };"]);
     assert.deepEqual(types(declared["strings.sql"]!).slice(-1), ["export type Row = { doc: { child: string | null } };"]);
     assert.deepEqual(types(declared["tagged.sql"]!).slice(-1), ['export type Row = { doc: { kind: "paid"; tag: string } | { kind: "open"; n: 0 }; fixed: { n: 1; ok: true; fee: string; half: 0.5; size: "small" | "large" } };']);
@@ -1029,7 +1036,7 @@ test("MySQL: a CASE, an IF or a coalesce of JSON the statement builds is one of 
       ]);
       const rows = ((await on(db).run(cost)) as { doc: unknown; mixed: { cost: unknown } }[]).map((row) => ({ ...row }));
       assert.deepEqual(rows.map((row) => row.doc), [{ id: 1, cost: "1234567890123456.123456789012" }, { tag: "delta", cost: "-100.000000000001" }, { tag: "echo", cost: "12.340000000000" }]);
-      assert.deepEqual(rows.map((row) => typeof row.mixed.cost), ["number", "number", "number"]);
+      assert.deepEqual(rows.map((row) => row.mixed.cost), ["1234567890123456.123456789012", "2", "3"]);
       await assert.rejects(async () => on(db).run(count, { id: 1 }), /Column "doc" holds, inside its JSON at \/n, the integer 9007199254740992, which is past 2\^53 - 1/);
       assert.deepEqual({ ...((await on(db).run(count, { id: 2 })) as object) }, { doc: { n: null } });
       assert.deepEqual({ ...((await on(db).run(count, { id: 3 })) as object) }, { doc: { tag: "echo" } });

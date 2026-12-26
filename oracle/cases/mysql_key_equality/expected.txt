@@ -76,7 +76,7 @@ decimal_whole_scan.sql: at_most_one (whole: decimal) -> { whole: decimal(20,0) }
 double_decimal_literal.sql: at_most_one () -> { d: double }
 double_param.sql: at_most_one (d: double) -> { d: double }
 double_string_literal.sql: many () -> { d: double }
-enum_literal.sql: at_most_one () -> { kind: enum('a' | 'b' | 'c') }
+enum_literal.sql: at_most_one () -> { kind: enum('a') }
 enum_number.sql: many () -> { kind: enum('a' | 'b' | 'c') }
 enum_param.sql: at_most_one (kind: enum('a' | 'b' | 'c')) -> { kind: enum('a' | 'b' | 'c') }
 enum_scan.sql: at_most_one (kind: enum('a' | 'b' | 'c')) -> { kind: enum('a' | 'b' | 'c') }

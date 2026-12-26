@@ -1,4 +1,8 @@
+bytes.sql: many () -> { h: bytea, l: bytea, c: bytea, back: text(¬NUL), n: bytea? }
 concat_ws.sql: many () -> { joined: text(¬NUL)?, listed: text(¬NUL) }
 ranges.sql: many () -> { lo: int4?, hi: int4? }
+set_config.sql: one (v: text(¬NUL)) -> { v: text(¬NUL), reset: text(¬NUL) }
+sizes.sql: many () -> { size: int4, whole: int4, n: int4? }
+sizes_joined.sql: many () -> { id: int4, whole: int4? } key (id)
 timestamps.sql: many () -> { y: text(¬NUL)?, m: numeric?, d: float8? }
 total.sql: many () -> { lo: text(¬NUL), up: text(¬NUL), num: text(¬NUL), len: int4, day: timestamp }

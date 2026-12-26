@@ -52,15 +52,11 @@ const queries: Record<string, Entry> = {
   "parameter-nullability:eq-key": "db.select({ name: users.name }).from(users).where(eq(users.id, $1))",
   "parameter-nullability:eq-nullable": "db.select({ id: users.id }).from(users).where(eq(users.nickname, $1))",
 
-  // A nested object is a nested selection; rows nested in a row are the relational query's `with`.
+  // A nested object is a nested selection; rows nested in a row are the relational query's `with`, an empty array where there are none.
   "json-shapes:object": "db.select({ v: { id: users.id, name: users.name } }).from(users)",
   "json-shapes:aggregate": "db.query.users.findMany({ columns: {}, with: { posts: { columns: { id: true, title: true } } } })",
-  "json-shapes:grouped-aggregate": {
-    postgres: "db.select({ name: users.name, v: sql`jsonb_agg(jsonb_build_object('id', ${posts.id}, 'title', ${posts.title}))` }).from(users).innerJoin(posts, eq(posts.authorId, users.id)).groupBy(users.id)",
-    mysql: "db.select({ name: users.name, v: sql`json_arrayagg(json_object('id', ${posts.id}, 'title', ${posts.title}))` }).from(users).innerJoin(posts, eq(posts.authorId, users.id)).groupBy(users.id, users.name)",
-    sqlite: "db.select({ name: users.name, v: sql`json_group_array(json_object('id', ${posts.id}, 'title', ${posts.title}))` }).from(users).innerJoin(posts, eq(posts.authorId, users.id)).groupBy(users.id)",
-  },
-  "json-shapes:correlated-rows": "db.select({ name: users.name, v: sql`(select jsonb_agg(p order by p.id) from ${posts} p where p.author_id = ${users.id})` }).from(users)",
+  "json-shapes:grouped-aggregate": { code: "db.query.users.findMany({ columns: { name: true }, with: { posts: { columns: { id: true, title: true } } }, where: exists(db.select({ id: posts.id }).from(posts).where(eq(posts.authorId, users.id))) })", paths: { name: "name", v: "posts" } },
+  "json-shapes:correlated-rows": { code: "db.query.users.findMany({ columns: { name: true }, with: { posts: true } })", paths: { name: "name", v: "posts" }, neverNull: ["v"] },
 
   "json-schema:column": "db.select({ payload: events.payload }).from(events)",
   "json-schema:parameter": "db.insert(events).values({ id: $1, payload: $2 })",

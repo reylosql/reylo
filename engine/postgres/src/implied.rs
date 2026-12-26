@@ -1,10 +1,11 @@
-//! The columns a table's CHECKs hold to a value in the rows a statement reads, on Postgres
-//! ([`reylo_engine_core::implied`] has the rule every database shares).
+//! The columns a table's CHECKs hold to a value in the rows a statement reads, on Postgres, and the
+//! partial indexes that hold every row it reads ([`reylo_engine_core::implied`] has the rules every
+//! database shares).
 //!
 //! Every row a scan of a table reads passed the CHECKs [`crate::cardinality::COLUMNS_QUERY`] lists.
-//! One reader takes a CHECK, as the server prints it, and the top-level tests of the WHERE and of
-//! each inner join's ON to the same [`Condition`]: `=`, `<>`, IN and NOT IN over a column and
-//! literals, IS [NOT] NULL, a `boolean` column, IS TRUE and IS FALSE, and AND, OR and NOT.
+//! One reader takes a CHECK or an index's predicate, as the server prints it, and the top-level tests
+//! of the WHERE and of a join's ON to the same [`Condition`]: `=`, `<>`, IN and NOT IN over a column and
+//! literals, IS [NOT] NULL, a `boolean` column, IS [NOT] TRUE and IS FALSE, and AND, OR and NOT.
 //! A literal reads only where every session reads it alike: a string beside a string or an enum, an
 //! integer, a boolean. A date turns on `DateStyle`, and `uuid` spells one value two ways.
 
@@ -12,12 +13,12 @@ use crate::infer::{builtin_name, Trust};
 use crate::levels::{Columns, Level};
 use crate::pgtypes::oid;
 use crate::resolution::{Kind, Operand};
-use reylo_engine_core::implied::{held, Condition};
+use reylo_engine_core::implied::{self as rules, held, implied, Condition};
 use reylo_engine_core::literal::Literal;
 use syntax::postgres::protobuf::{self, node::Node as NodeEnum, Node};
 
 /// The first oid a database assigns to a type of its own, among them its enums.
-const FIRST_USER_OID: u32 = 16384;
+pub(crate) const FIRST_USER_OID: u32 = 16384;
 
 /// Reads conditions of one table's row.
 struct Conditions<'r> {
@@ -54,6 +55,7 @@ impl Conditions<'_> {
                 match BoolTestType::try_from(t.booltesttype).ok()? {
                     BoolTestType::IsTrue => Condition::All(vec![of]),
                     BoolTestType::IsFalse => Condition::All(vec![Condition::not(of)]),
+                    BoolTestType::IsNotTrue => Condition::untrue(of),
                     _ => return None,
                 }
             }
@@ -148,6 +150,17 @@ fn literal(node: &Node, ty: u32) -> Option<(Literal, Operand)> {
         (Literal::Text(label), cast) if ty >= FIRST_USER_OID && !label.starts_with(['{', '[', '(', ' ']) => (value, cast.map_or(Operand::Unknown, |_| Operand::Is(ty))),
         (Literal::Text(_), None) if !string.is_empty() => (value, Operand::Unknown),
         (Literal::Text(_), Some(cast)) if cast.typmods.is_empty() && cast.array_bounds.is_empty() && string.contains(&builtin_name(&cast.names)?.as_str()) => (value, Operand::Is(if ty == oid::BPCHAR { ty } else { oid::TEXT })),
+        // The server prints a negative number as `'-1'::integer`, and one of a `bigint` as `1::bigint`.
+        (_, Some(cast)) if matches!(ty, oid::INT2 | oid::INT4 | oid::INT8) && cast.typmods.is_empty() && cast.array_bounds.is_empty() => {
+            let name = builtin_name(&cast.names)?;
+            let of = match name.as_str() {
+                "int2" => oid::INT2,
+                "int4" => oid::INT4,
+                "int8" => oid::INT8,
+                _ => return None,
+            };
+            (crate::literals::cast_to(&name, value)?, Operand::Is(of))
+        }
         (Literal::Number(n), None) if matches!(ty, oid::INT2 | oid::INT4 | oid::INT8) && !n.contains(['.', 'e', 'E']) => (value, Operand::Is(oid::INT4)),
         (Literal::Boolean(_), None) if ty == oid::BOOL => (value, Operand::Is(oid::BOOL)),
         _ => return None,
@@ -162,11 +175,100 @@ fn compared(node: &Node) -> &Node {
     }
 }
 
+/// The name and the type of the table's column a side of a comparison reads, where `ty` gives each
+/// column's and `own` tells the names of the table's own from another item's.
+fn typed(node: &Node, ty: &dyn Fn(&str) -> Option<u32>, own: &dyn Fn(&[&str]) -> bool) -> Option<(String, u32)> {
+    let read = compared(node);
+    let Some(NodeEnum::ColumnRef(c)) = read.node.as_ref() else { return None };
+    let fields: Vec<&str> = c.fields.iter().map(|f| match f.node.as_ref() {
+        Some(NodeEnum::String(s)) => Some(s.sval.as_str()),
+        _ => None,
+    }).collect::<Option<_>>()?;
+    let name = *fields.last()?;
+    let ty = ty(name).filter(|ty| std::ptr::eq(read, node) || matches!(*ty, oid::TEXT | oid::VARCHAR))?;
+    own(&fields).then(|| (name.to_string(), ty))
+}
+
+/// Whether a name is one the server prints a CHECK's or an index's own column by.
+fn bare(fields: &[&str]) -> bool {
+    fields.len() == 1
+}
+
+/// Whether `condition`, a conjunct of a partial index's predicate as the server prints it, is TRUE of
+/// each row of the index's table that passed every one of `tests`, which hold each column of `equal`
+/// to a value. `ty` gives the type of each of the table's columns, and `own` tells the names the tests
+/// read them by.
+pub(crate) fn admits(condition: &Node, tests: &[&Node], equal: &[String], trust: &Trust, ty: &dyn Fn(&str) -> Option<u32>, own: &dyn Fn(&[&str]) -> bool) -> bool {
+    let stored = Conditions { trust, column: &|node| typed(node, ty, &bare) };
+    let tested = Conditions { trust, column: &|node| typed(node, ty, own) };
+    let facts: Vec<Condition> = tests.iter().map(|test| tested.read(test)).chain(equal.iter().map(Condition::holds)).collect();
+    implied(&stored.read(condition), &facts)
+}
+
 /// A CHECK as the server prints it, as a condition of the table's row.
 fn check(text: &str, conditions: &Conditions) -> Option<Condition> {
     let parsed = crate::stack::view(&format!("SELECT 1 WHERE {text}")).ok()?;
     let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
     Some(conditions.read(select.where_clause.as_deref()?))
+}
+
+/// The values each column of `relation` keeps to, by its name: those the CHECKs list for one that holds a
+/// `text`, a `varchar` or a whole number, and the labels of the enum one is of. A `char` pads what it lists.
+pub(crate) fn listed(columns: &Columns, relation: &str, trust: &Trust) -> Vec<(String, Vec<Literal>)> {
+    let ty = |column: &str| columns.type_of(relation, column).filter(|ty| matches!(*ty, oid::TEXT | oid::VARCHAR | oid::INT2 | oid::INT4 | oid::INT8));
+    let stored = Conditions { trust, column: &|node| typed(node, &ty, &bare) };
+    let checks: Vec<Condition> = columns.listing(relation).iter().filter_map(|text| check(text, &stored)).collect();
+    let labels = columns.of(relation).into_iter().flatten().enumerate().filter_map(|(at, column)| {
+        let labels = columns.labels(columns.type_at(relation, at)?)?;
+        Some((column.clone(), labels.iter().cloned().map(Literal::Text).collect()))
+    });
+    rules::listed(&checks, |_, _| true).into_iter().map(|(column, values)| (column.to_string(), values)).chain(labels).collect()
+}
+
+/// Which of `values`, a column's of type `ty`, a row that passed every one of `tests` may hold in it,
+/// where `reads` tells the column's name from another's ([`rules::passing`]).
+pub(crate) fn passing(values: Vec<Literal>, tests: &[&Node], ty: u32, trust: &Trust, reads: &dyn Fn(&Node) -> bool) -> Vec<Literal> {
+    let column = |node: &Node| {
+        let read = compared(node);
+        (reads(read) && (std::ptr::eq(read, node) || matches!(ty, oid::TEXT | oid::VARCHAR))).then(|| (String::new(), ty))
+    };
+    let tested = Conditions { trust, column: &column };
+    let facts: Vec<Condition> = tests.iter().map(|test| tested.read(test)).collect();
+    rules::passing("", values, &facts)
+}
+
+/// The column, as `tests` write it, whose every value ([`listed`]) is one they are FALSE of, so that it is
+/// NULL in a row each is TRUE of.
+pub(crate) fn exhausted<'t>(level: &Level, columns: &Columns, trust: &Trust, tests: &[&'t Node]) -> Option<&'t Node> {
+    fn compared_in<'t>(test: &'t Node, out: &mut Vec<&'t Node>) {
+        match test.node.as_ref() {
+            Some(NodeEnum::BooleanTest(t)) => t.arg.iter().for_each(|of| compared_in(of, out)),
+            Some(NodeEnum::BoolExpr(b)) => b.args.iter().for_each(|of| compared_in(of, out)),
+            Some(NodeEnum::AExpr(e)) => out.extend([&e.lexpr, &e.rexpr].into_iter().flatten().map(|side| compared(side)).filter(|side| matches!(side.node, Some(NodeEnum::ColumnRef(_))))),
+            _ => {}
+        }
+    }
+    let place = |node: &Node| {
+        let Some(NodeEnum::ColumnRef(c)) = node.node.as_ref() else { return None };
+        let names: Vec<&str> = c.fields.iter().map(|f| match f.node.as_ref() {
+            Some(NodeEnum::String(s)) => Some(s.sval.as_str()),
+            _ => None,
+        }).collect::<Option<_>>()?;
+        let (column, qualifier) = names.split_last()?;
+        level.place_of(qualifier, column)
+    };
+    let mut read = Vec::new();
+    tests.iter().for_each(|test| compared_in(test, &mut read));
+    let mut seen = Vec::new();
+    read.into_iter().find(|node| {
+        let Some(at @ (item, position)) = place(node).filter(|at| !seen.contains(at)) else { return false };
+        seen.push(at);
+        let Some((relation, ty)) = level.relation_at(item).and_then(|relation| Some((relation, columns.type_at(relation, position)?))) else { return false };
+        let name = columns.of(relation).and_then(|names| names.get(position));
+        let Some((_, values)) = listed(columns, relation, trust).into_iter().find(|(column, _)| Some(column) == name) else { return false };
+        let tested = Conditions { trust, column: &|node| typed(node, &|_| Some(ty), &|_| place(compared(node)) == Some(at)).map(|(_, ty)| (String::new(), ty)) };
+        rules::excluded("", &values, &tests.iter().map(|test| tested.read(test)).collect::<Vec<_>>())
+    })
 }
 
 /// The columns the CHECKs of each table of a FROM hold to a value in the rows `tests` keep, each
@@ -187,24 +289,14 @@ pub(crate) fn columns(level: &Level, columns: &Columns, trust: &Trust, tests: &[
             [of, column] => *of == item && level.has_column(of, column),
             _ => false,
         };
-        let typed = |node: &Node, own: &dyn Fn(&[&str]) -> bool| {
-            let read = compared(node);
-            let Some(NodeEnum::ColumnRef(c)) = read.node.as_ref() else { return None };
-            let fields: Vec<&str> = c.fields.iter().map(|f| match f.node.as_ref() {
-                Some(NodeEnum::String(s)) => Some(s.sval.as_str()),
-                _ => None,
-            }).collect::<Option<_>>()?;
-            let name = *fields.last()?;
-            let ty = columns.type_of(relation, name).filter(|ty| std::ptr::eq(read, node) || matches!(*ty, oid::TEXT | oid::VARCHAR))?;
-            own(&fields).then(|| (name.to_string(), ty))
-        };
-        let tested = Conditions { trust, column: &|node| typed(node, &own) };
+        let ty = |column: &str| columns.type_of(relation, column);
+        let tested = Conditions { trust, column: &|node| typed(node, &ty, &own) };
         let mut facts: Vec<Condition> = tests.iter().map(|test| tested.read(test)).collect();
         for fields in strict {
             let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
             facts.extend(fields.last().filter(|_| own(&fields)).map(|column| Condition::holds(*column)));
         }
-        let stored = Conditions { trust, column: &|node| typed(node, &|fields| fields.len() == 1) };
+        let stored = Conditions { trust, column: &|node| typed(node, &ty, &bare) };
         let checks: Vec<Condition> = checks.iter().filter_map(|text| check(text, &stored)).collect();
         out.extend(held(&checks, &facts, outer).into_iter().map(|column| [item.to_string(), column]));
     }
@@ -333,6 +425,8 @@ mod tests {
         assert_eq!(held("SELECT note FROM shapes WHERE tier = 'gold'"), [true]);
         assert_eq!(held("SELECT note FROM shapes WHERE tier IN ('gold', 'silver')"), [true]);
         assert_eq!(held("SELECT note FROM shapes WHERE tier IN ('gold', 'tin')"), [false]);
+        // A test that was FALSE or NULL, as one before a CASE's branch was.
+        assert_eq!(held("SELECT deleted_by FROM members WHERE (deleted_at IS NULL) IS NOT TRUE"), [true]);
         // A cast that cuts each element, and a list of none, which a row of NULLs passes.
         assert_eq!(held("SELECT note FROM shapes WHERE tier = ANY (ARRAY['gold', 'silver']::varchar(4)[])"), [false]);
         assert_eq!(held("SELECT m.nick FROM orgs o LEFT JOIN members m ON m.id = o.id WHERE m.note <> ALL (ARRAY[]::text[])"), [false]);

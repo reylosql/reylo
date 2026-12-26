@@ -74,7 +74,7 @@ export function ownPool(c: AnyClient): boolean {
 }
 
 /** Resolves once `client` has run every statement queued on it, and rejects if its connection ends first. */
-const idle = (client: AnyClient): Promise<void> =>
+export const idle = (client: AnyClient): Promise<void> =>
   new Promise((resolve, reject) => {
     if (client.readyForQuery === true) return resolve();
     const settle = (error?: unknown) => {

@@ -545,17 +545,17 @@ fn parts(e: &Expr) -> Option<Vec<String>> {
 
 /// What an expression names, each column as its parts in lower case.
 #[derive(Default)]
-struct Names {
+pub(crate) struct Names {
     /// The columns it names outside its subqueries.
-    own: Vec<Vec<String>>,
+    pub own: Vec<Vec<String>>,
     /// Those its subqueries name, at any depth: their own, and those of the queries around them.
-    nested: Vec<Vec<String>>,
+    pub nested: Vec<Vec<String>>,
     /// The tables its subqueries read.
     tables: Vec<ast::ObjectName>,
 }
 
 /// What an expression names; `None` where it has a part this does not read.
-fn read(e: &Expr) -> Option<Names> {
+pub(crate) fn read(e: &Expr) -> Option<Names> {
     let mut names = Names::default();
     walk(e, &mut names).then_some(names)
 }
@@ -812,6 +812,11 @@ fn names(factor: &TableFactor) -> Vec<String> {
 /// what reads columns that [`tracks`] their rows, as `views` says of a view's. A column
 /// [`Views::checked`] names is one a CHECK holds to a value in those rows, as a test of it would.
 pub(crate) fn tested(q: &Query, views: &Views) -> Vec<usize> {
+    tested_by(q, views, &views.checked)
+}
+
+/// [`tested`], where the columns a CHECK holds are `checked`.
+pub(crate) fn tested_by(q: &Query, views: &Views, checked: &[Vec<String>]) -> Vec<usize> {
     let SetExpr::Select(select) = q.body.as_ref() else { return Vec::new() };
     if select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) || rolls_up(&select.group_by) {
         return Vec::new();
@@ -819,7 +824,7 @@ pub(crate) fn tested(q: &Query, views: &Views) -> Vec<usize> {
     let scope = Scope::of(q, &select.from, views);
     let selection = select.selection.as_ref();
     let tested_exprs: Vec<&Expr> = selection.map(strict_all).unwrap_or_default().into_iter().filter(|t| column(t).is_none() && scope.reads_tracked(t)).collect();
-    let strict: Vec<Vec<String>> = selection.map(strict_in).unwrap_or_default().into_iter().filter(|c| scope.tracks(c)).chain(views.checked.iter().cloned()).collect();
+    let strict: Vec<Vec<String>> = selection.map(strict_in).unwrap_or_default().into_iter().filter(|c| scope.tracks(c)).chain(checked.iter().cloned()).collect();
     if strict.is_empty() && tested_exprs.is_empty() {
         return Vec::new();
     }

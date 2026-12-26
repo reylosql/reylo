@@ -18,8 +18,8 @@ use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, Target};
 use crate::sqlite_tree::{self as tree, From, Node, Sel, TableInfo, Tree};
 use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StringType, TupleType, Type};
-use reylo_engine_core::implied::{held, implied, Condition};
-use reylo_engine_core::literal::{narrow, narrow_inside, Literal};
+use reylo_engine_core::implied::{self, excluded, held, implied, passing, Condition};
+use reylo_engine_core::literal::{any_of, narrow, narrow_inside, same_values, told, Held, Literal};
 
 /// What the analysis reasons in: a value's storage class by the affinity name SQLite gives it
 /// (`integer`, `real`, `text`, `blob`, `numeric`; `int8` for a value a column declared 64 bits wide
@@ -354,7 +354,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     }
     // The parameters cast to `nullable(…)`, by the `?n` the tree names each by.
     let nullable_params: HashSet<String> = lexed.params.iter().enumerate().filter(|(_, name)| marked.contains(name)).map(|(k, _)| format!("?{}", k + 1)).collect();
-    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), parsed: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), own_document: std::cell::Cell::new(false), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()), varying_columns: std::cell::RefCell::new(HashMap::new()), groups: groups(&t), keyed: std::cell::RefCell::new(HashMap::new()), derived: std::cell::RefCell::new(HashMap::new()) };
+    let a = Analyzer { tree: &t, extras, skipping: &skipping, nullable_values: nullable_params.clone(), nullable_params, written: std::cell::RefCell::new(HashSet::new()), level: std::cell::RefCell::new(Level::default()), shapes: std::cell::RefCell::new(HashMap::new()), parsed: std::cell::RefCell::new(HashMap::new()), unwritable: std::cell::RefCell::new(None), checked: std::cell::RefCell::new(HashSet::new()), recursion: std::cell::RefCell::new(Vec::new()), own_document: std::cell::Cell::new(false), settled: std::cell::RefCell::new(HashMap::new()), proofs: std::cell::RefCell::new(HashMap::new()), keys: std::cell::RefCell::new(HashMap::new()), bound: std::cell::RefCell::new(HashMap::new()), stable_columns: std::cell::RefCell::new(HashMap::new()), varying_columns: std::cell::RefCell::new(HashMap::new()), groups: groups(&t), beside: std::cell::RefCell::new(HashMap::new()), wheres: std::cell::OnceCell::new(), tested: std::cell::Cell::new(false), stored: std::cell::Cell::new(false), selected: std::cell::RefCell::new(HashMap::new()), narrowed: std::cell::Cell::new(false), derived: std::cell::RefCell::new(HashMap::new()) };
     let a = Analyzer { nullable_values: a.bare_nullable().into_iter().chain(a.nullable_params.iter().cloned()).collect(), ..a };
     // A command (DDL, a PRAGMA, a transaction's control) has no tree to read: SQLite's prepare
     // says what it takes and returns, and nothing says where a column comes from, so each is of
@@ -422,7 +422,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         diagnostics.push(diag(why, 0, sql.trim_end().len(), reylo_engine_core::schema::UNWRITTEN));
     }
     let booleans = a.booleans();
-    let literals = a.literals();
+    let held = Held::read(t.columns.len(), |tested| a.literals(tested));
     // A truth value SQLite computes is a boolean, which the oracle holds to 0 and 1; a column
     // declared BOOLEAN, read or passed through, holds whatever was stored in it, and the loader's
     // run time reads it as a truth value by its name, refusing any other value (src/values.ts).
@@ -437,8 +437,8 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
             let ty = if flag { Ty::Scalar { name: "bool".into() } } else { fact.ty };
             let typed = |exact: bool| descriptor(&ty, public.declared.as_deref(), *computed, exact);
             // A listed value is of its declared type in any table: a CHECK over text lets no blob by.
-            let ty = literals.get(i).and_then(Option::as_ref).and_then(|values| narrow(&typed(true), values)).unwrap_or_else(|| typed(exact));
-            Column::new(name, ty, !fact.non_null)
+            let (ty, whole) = held.narrow(i, &typed(true)).unwrap_or_else(|| (typed(exact), None));
+            Column { whole, ..Column::new(name, ty, !fact.non_null) }
         })
         .collect();
     for (column, identity) in columns.iter_mut().zip(a.identities()) {
@@ -858,9 +858,17 @@ struct Fact {
     non_null: bool,
 }
 
-/// A place the parameters' walk finds a parameter: its `?n`, what its context gives it, and its
-/// identity there ([`Analyzer::keyed`]).
-type Place = (String, Fact, Option<String>);
+/// A place the parameters' walk finds a parameter: its `?n`, what its context gives it, and what the
+/// column it stands bare beside there gives it ([`Analyzer::beside`]).
+type Place = (String, Fact, Beside);
+
+/// What a column gives a parameter it is compared with, or whole written to it: its identity
+/// ([`identity`]); and, of one compared with it, the strings its CHECKs list, which the parameter takes.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Beside {
+    identity: Option<String>,
+    values: Option<Vec<Literal>>,
+}
 
 impl Fact {
     fn new(aff: &str, non_null: bool) -> Fact {
@@ -942,35 +950,6 @@ fn descriptor(ty: &Ty, declared: Option<&str>, computed: bool, exact: bool) -> T
         Ty::Json { schema: None } => Type::json(),
         Ty::Constant { .. } => content(ty),
         Ty::Unknown => Type::unknown(),
-    }
-}
-
-/// The values an expression is one of, where it writes them all: a string, which SQLite reads as
-/// written, a number in decimal, `TRUE` and `FALSE`, a number's negation, and a `CASE` whose every
-/// result is one, through a unary plus and a `COLLATE`. NULL is none.
-fn literals_of(n: &Node) -> Option<Vec<Literal>> {
-    match n.op.as_str() {
-        "null" => Some(Vec::new()),
-        "string" => Some(vec![Literal::Text(n.value.clone()?)]),
-        "integer" | "float" => Some(vec![Literal::Number(n.value.clone()?)]),
-        "truefalse" => Some(vec![Literal::Boolean(n.value.as_deref()?.eq_ignore_ascii_case("true"))]),
-        "neg" => match literals_of(n.left.as_deref()?)?.as_slice() {
-            [Literal::Number(v)] => Some(vec![Literal::Number(match v.strip_prefix('-') {
-                Some(positive) => positive.to_string(),
-                None => format!("-{v}"),
-            })]),
-            _ => None,
-        },
-        "pos" | "collate" => literals_of(n.left.as_deref()?),
-        "case" => {
-            // `list` alternates WHEN and THEN; an odd tail is the ELSE.
-            let mut values = Vec::new();
-            for pair in n.list.chunks(2) {
-                values.extend(literals_of(pair.last()?)?);
-            }
-            Some(values)
-        }
-        _ => None,
     }
 }
 
@@ -1433,6 +1412,19 @@ fn widen(a: &Ty, b: &Ty, loosely: bool) -> Option<Ty> {
         (Ty::Constant { of, .. }, other) | (other, Ty::Constant { of, .. }) => widen(of, other, loosely),
         (Ty::Scalar { name: x }, Ty::Scalar { name: y }) if loosely && matches!((x.as_str(), y.as_str()), ("integer", LAX) | (LAX, "integer")) => Some(Ty::Scalar { name: LAX.into() }),
         (Ty::Object { fields: f }, Ty::Object { fields: g }) if f.len() == g.len() => {
+            // A key that holds one constant in the one and another in the other tells them apart, so a field
+            // that may be null in the one alone keeps them so.
+            let constants = |ty: &Ty| match ty {
+                Ty::Constant { values, .. } => values.clone(),
+                _ => Vec::new(),
+            };
+            let told = |(f, g): (&TyField, &TyField)| {
+                let (v, w) = (constants(&f.ty), constants(&g.ty));
+                !v.is_empty() && !w.is_empty() && !v.iter().any(|value| w.contains(value))
+            };
+            if f.iter().zip(g).any(|(f, g)| f.nullable != g.nullable) && f.iter().zip(g).any(told) {
+                return None;
+            }
             let one = |(f, g): (&TyField, &TyField)| Some(TyField { ty: widen(&f.ty, (f.name == g.name).then_some(&g.ty)?, loosely)?, nullable: nullable(f.nullable, g.nullable)?, ..f.clone() });
             Some(Ty::Object { fields: f.iter().zip(g).map(one).collect::<Option<_>>()? })
         }
@@ -1594,7 +1586,20 @@ struct Analyzer<'a> {
     /// The identity ([`identity`]) of each place a parameter stands that compares it, as equal or not,
     /// with, or writes it whole to, a column that has one, by the parameter's node
     /// ([`Analyzer::note_compared`]); the parameters' walk takes each as it finds the place.
-    keyed: std::cell::RefCell<HashMap<usize, String>>,
+    beside: std::cell::RefCell<HashMap<usize, Beside>>,
+    /// The WHERE of each SELECT arm, by its FROM ([`Analyzer::wheres`]).
+    wheres: std::cell::OnceCell<HashMap<*const From, &'a Node>>,
+    /// Whether a column's values leave out those a WHERE is FALSE of, as a result column's do and a
+    /// document's don't, and whether one did ([`Analyzer::literals`]).
+    tested: std::cell::Cell<bool>,
+    narrowed: std::cell::Cell<bool>,
+    /// Whether only the values a table's CHECKs list for a column are read, and a constant's is none
+    /// ([`Analyzer::stored_values`]).
+    stored: std::cell::Cell<bool>,
+    /// The values of column `i` of each SELECT, by its node, `i`, `tested` and `stored`, each read once: a
+    /// chain of queries whose columns each read one of the query before twice is read in time linear in its
+    /// size.
+    selected: std::cell::RefCell<HashMap<(usize, usize, bool, bool), Option<Vec<Literal>>>>,
     /// Column `k` of a subquery, a view or a WITH query as a reference reads it
     /// ([`Analyzer::derived_column`]), by the SELECT's node, `k` and the cursors around it that are
     /// NULL to it ([`Analyzer::around`]). It starts empty once the parameters are typed, and in each
@@ -1638,6 +1643,78 @@ struct Level {
     /// `json_object('a', json_group_array(x))` beside `count(*) over ()` is `{"a":"[1]"}` on
     /// 3.45.1 to 3.54.1.
     windowed: bool,
+    /// What the branch of a CASE the expression being typed stands in adds.
+    taken: Taken,
+}
+
+/// What holds of a row that takes a branch of a CASE or an `iif`, those around it included: its WHEN is
+/// TRUE and each before it was not, which say of the row what a WHERE's terms do ([`Level`]).
+#[derive(Debug, Clone, Default)]
+struct Taken {
+    narrowed: HashSet<(i64, String)>,
+    reduced: HashSet<i64>,
+    tested: HashSet<String>,
+    /// Each test, of the columns it reads by their places ([`place`]).
+    tests: Vec<Condition>,
+}
+
+/// A WHEN of a CASE, or a condition of an `iif`, in one of its branches.
+#[derive(Clone, Copy)]
+struct When<'n> {
+    /// What a simple CASE compares with it.
+    base: Option<&'n Node>,
+    test: &'n Node,
+    /// Whether it is the branch's own, which is TRUE there, or one before it, which was FALSE or NULL.
+    holds: bool,
+}
+
+/// A branch's value, none where it is the ELSE left out, and the WHENs that say which rows take it.
+type Branch<'n> = (Option<&'n Node>, Vec<When<'n>>);
+
+/// How many WHENs a CASE has at most whose later branches are read by the ones before them, and how many a
+/// branch is read by at most, those of the CASEs around it among them.
+const MAX_WHENS: usize = 64;
+
+/// The branches of a CASE or an `iif`, in the order it tries them, the ELSE last.
+fn branches(n: &Node) -> Vec<Branch<'_>> {
+    // Tests and values alternate, and an odd tail is the ELSE.
+    let (base, arms) = if n.op == "case" { (n.left.as_deref(), &n.list) } else { (None, &n.args) };
+    let mut out = Vec::with_capacity(arms.len() / 2 + 1);
+    let mut failed = Vec::new();
+    for pair in arms.chunks_exact(2) {
+        let when = When { base, test: &pair[0], holds: true };
+        out.push((Some(&pair[1]), failed.iter().copied().chain([when]).collect()));
+        if arms.len() / 2 <= MAX_WHENS {
+            failed.push(When { holds: false, ..when });
+        }
+    }
+    out.push((arms.chunks_exact(2).remainder().first(), failed));
+    out
+}
+
+impl<'n> When<'n> {
+    /// What is not NULL in a row the test is so of ([`strict_all`]).
+    fn strict(&self, extras: &Extras) -> Vec<&'n Node> {
+        match (self.base, self.holds) {
+            (None, true) => strict_all(self.test, extras),
+            (None, false) => strict_failed(self.test, extras),
+            (Some(base), true) => [base, self.test].into_iter().flat_map(|x| answering(x, extras)).collect(),
+            (Some(_), false) => Vec::new(),
+        }
+    }
+
+    fn condition(&self, own: &dyn Fn(&Node) -> Option<String>) -> Condition {
+        let condition = match self.base {
+            Some(base) => equal(base, self.test, own),
+            None => condition(self.test, own),
+        };
+        if self.holds { condition } else { Condition::untrue(condition) }
+    }
+}
+
+/// Which column of the FROM a reference reads.
+fn place(n: &Node) -> String {
+    format!("{}.{}", n.cursor, n.index)
 }
 
 /// What an arm's grouping proves of the rows each aggregate it owns reads ([`Node::owner`]).
@@ -1759,16 +1836,38 @@ fn level_of(sel: &Sel, tables: &HashMap<String, Arc<TableInfo>>, extras: &Extras
             }
         }
     }
-    for item in &sel.from {
-        let Some(info) = item.table.as_ref().filter(|_| item.subquery.is_none() && !item.cte && !item.virtual_ && !item.tab_func).and_then(|t| tables.get(t)).filter(|info| !info.checks.is_empty()) else { continue };
-        let tests: Vec<&Node> = terms.iter().copied().filter(|t| !(t.inner_on && item.left_of_right)).collect();
-        let facts = facts(&tests, info, extras, &|n| n.cursor == item.cursor);
-        let checks: Vec<Condition> = info.checks.iter().map(|c| condition(c, &|n| stored_column(info, n))).collect();
-        narrowed.extend(held(&checks, &facts, item.outer || item.left_of_right).into_iter().map(|column| (item.cursor, column)));
-    }
+    narrowed.extend(checked_items(&sel.from, &terms, &[], tables, extras));
     let reduced = strict.into_iter().filter(|c| outer.contains(c)).collect();
     let lone = if sel.aggregate && !filled(sel) { own } else { HashSet::new() };
-    Level { narrowed, reduced, lone, aggregating: 0, around: HashSet::new(), owned: HashSet::new(), tested: HashSet::new(), windowed: sel.window }
+    Level { narrowed, reduced, lone, aggregating: 0, around: HashSet::new(), owned: HashSet::new(), tested: HashSet::new(), windowed: sel.window, taken: Taken::default() }
+}
+
+/// The columns, each by its item's cursor and its name, that the CHECKs of a FROM's tables hold to a value
+/// in the rows `terms`, a WHERE's, keep, of those that take a branch of a CASE by `whens`.
+fn checked_items(from: &[From], terms: &[&Node], whens: &[When], tables: &HashMap<String, Arc<TableInfo>>, extras: &Extras) -> Vec<(i64, String)> {
+    let mut out = Vec::new();
+    for item in from {
+        let Some(info) = item.table.as_ref().filter(|_| item.subquery.is_none() && !item.cte && !item.virtual_ && !item.tab_func).and_then(|t| tables.get(t)) else { continue };
+        let tests: Vec<&Node> = terms.iter().copied().filter(|t| !(t.inner_on && item.left_of_right)).collect();
+        out.extend(checked(&tests, whens, info, extras, &|n| n.cursor == item.cursor, item.outer || item.left_of_right).into_iter().map(|column| (item.cursor, column)));
+    }
+    out
+}
+
+/// The columns of a table its CHECKs hold to a value in the rows `terms` keep ([`facts`]) and `whens` tell
+/// apart, where the row may be one of NULLs an outer join adds (`outer`).
+fn checked(terms: &[&Node], whens: &[When], info: &TableInfo, extras: &Extras, own: &dyn Fn(&Node) -> bool, outer: bool) -> Vec<String> {
+    if info.checks.is_empty() {
+        return Vec::new();
+    }
+    let checks: Vec<Condition> = info.checks.iter().map(|c| condition(c, &|n| stored_column(info, n))).collect();
+    let read = |n: &Node| stored_column(info, n).filter(|_| own(n));
+    let mut facts = facts(terms, info, extras, own);
+    for when in whens {
+        facts.push(when.condition(&read));
+        facts.extend(when.strict(extras).into_iter().filter(|x| x.op == "column").filter_map(read).map(Condition::holds));
+    }
+    held(&checks, &facts, outer)
 }
 
 /// The column of the table an expression is, but a generated one, which may be computed again where it
@@ -1791,21 +1890,6 @@ fn facts(terms: &[&Node], info: &TableInfo, extras: &Extras, own: &dyn Fn(&Node)
 /// string, under a collation of SQLite's own.
 fn condition(n: &Node, own: &dyn Fn(&Node) -> Option<String>) -> Condition {
     let column = |n: &Node| own(n).filter(|_| n.op == "column");
-    let numeric = |n: &Node| matches!(n.affinity.as_deref(), Some("integer" | "real" | "numeric"));
-    let one_of = |of: &Node, values: &[&Node]| {
-        let collated = of.coll.as_deref().is_none_or(|c| ["BINARY", "NOCASE", "RTRIM"].iter().any(|own| c.eq_ignore_ascii_case(own)));
-        // SQLite reads an integer past 64 bits as a REAL, which other integers equal.
-        let integer = |text: &str| text.parse::<i64>().ok().map(|n| Literal::Number(n.to_string()));
-        // SQLite writes `in ('a')` as `= +'a'`.
-        let literals = values.iter().map(|v| v.left.as_deref().filter(|_| v.op == "pos").unwrap_or(v)).map(|v| match (v.op.as_str(), v.left.as_deref()) {
-            ("string", _) if !numeric(of) && collated => v.value.clone().map(Literal::Text),
-            ("integer", _) => integer(v.value.as_deref()?),
-            ("neg", Some(digits)) if digits.op == "integer" => integer(&format!("-{}", digits.value.as_deref()?)),
-            ("truefalse", _) => integer(if v.value.as_deref()?.eq_ignore_ascii_case("true") { "1" } else { "0" }),
-            _ => None,
-        });
-        Some(Condition::one_of(column(of)?, literals.collect::<Option<_>>()?))
-    };
     let read = |n: &Node| condition(n, own);
     // TRUE only of a value, and FALSE of a NULL.
     if let Some(of) = class_tested(n).and_then(|(of, _)| column(of)) {
@@ -1817,16 +1901,40 @@ fn condition(n: &Node, own: &dyn Fn(&Node) -> Option<String>) -> Condition {
         ("not", Some(l), _) => Some(Condition::not(read(l))),
         ("isnull", Some(l), _) => column(l).map(Condition::Null),
         ("notnull", Some(l), _) => column(l).map(Condition::holds),
-        ("in", Some(l), _) if n.select.is_none() => one_of(l, &n.list.iter().collect::<Vec<_>>()),
-        (op @ ("=" | "!="), Some(l), Some(r)) => {
-            let equal = one_of(l, &[r]).or_else(|| one_of(r, &[l])).unwrap_or_else(|| Condition::same((read(l), column(l)), (read(r), column(r))));
-            Some(if op == "=" { equal } else { Condition::not(equal) })
-        }
+        ("in", Some(l), _) if n.select.is_none() => one_of(l, &n.list.iter().collect::<Vec<_>>(), own),
+        ("=", Some(l), Some(r)) => Some(equal(l, r, own)),
+        ("!=", Some(l), Some(r)) => Some(Condition::not(equal(l, r, own))),
         // Text a table that is not STRICT keeps in the column is false where it is no number, and is not 0.
         ("column", ..) if numeric(n) => column(n).map(|c| Condition::OneOf(c, vec![Literal::Boolean(true)])),
         _ => None,
     };
     known.unwrap_or(Condition::Other)
+}
+
+/// `l = r` as [`condition`] reads it, which a simple CASE's base and its WHEN compare as too.
+fn equal(l: &Node, r: &Node, own: &dyn Fn(&Node) -> Option<String>) -> Condition {
+    let truth = |n: &Node| (condition(n, own), own(n).filter(|_| n.op == "column"));
+    one_of(l, &[r], own).or_else(|| one_of(r, &[l], own)).unwrap_or_else(|| Condition::same(truth(l), truth(r)))
+}
+
+fn numeric(n: &Node) -> bool {
+    matches!(n.affinity.as_deref(), Some("integer" | "real" | "numeric"))
+}
+
+/// That the column `of` is one of these literals.
+fn one_of(of: &Node, values: &[&Node], own: &dyn Fn(&Node) -> Option<String>) -> Option<Condition> {
+    let collated = of.coll.as_deref().is_none_or(|c| ["BINARY", "NOCASE", "RTRIM"].iter().any(|own| c.eq_ignore_ascii_case(own)));
+    // SQLite reads an integer past 64 bits as a REAL, which other integers equal.
+    let integer = |text: &str| text.parse::<i64>().ok().map(|n| Literal::Number(n.to_string()));
+    // SQLite writes `in ('a')` as `= +'a'`.
+    let literals = values.iter().map(|v| v.left.as_deref().filter(|_| v.op == "pos").unwrap_or(v)).map(|v| match (v.op.as_str(), v.left.as_deref()) {
+        ("string", _) if !numeric(of) && collated => v.value.clone().map(Literal::Text),
+        ("integer", _) => integer(v.value.as_deref()?),
+        ("neg", Some(digits)) if digits.op == "integer" => integer(&format!("-{}", digits.value.as_deref()?)),
+        ("truefalse", _) => integer(if v.value.as_deref()?.eq_ignore_ascii_case("true") { "1" } else { "0" }),
+        _ => None,
+    });
+    Some(Condition::one_of(own(of).filter(|_| of.op == "column")?, literals.collect::<Option<_>>()?))
 }
 
 /// Which arguments of a call to a built-in make it NULL where they are NULL.
@@ -1932,6 +2040,18 @@ fn strict_all<'n>(n: &'n Node, extras: &Extras) -> Vec<&'n Node> {
     }
 }
 
+/// What is not NULL in a row a test is FALSE or NULL of, as one before a CASE's branch was: what `IS NULL`
+/// tests, and under OR what either side says.
+fn strict_failed<'n>(n: &'n Node, extras: &Extras) -> Vec<&'n Node> {
+    let (left, right) = (n.left.as_deref(), n.right.as_deref());
+    match (n.op.as_str(), left, right) {
+        ("isnull", Some(x), _) => answering(x, extras),
+        ("not", Some(inner), _) if inner.op == "notnull" => inner.left.as_deref().map(|x| answering(x, extras)).unwrap_or_default(),
+        ("or", Some(l), Some(r)) => [l, r].into_iter().flat_map(|x| strict_failed(x, extras)).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Whether two expressions are one column, or one expression as written ([`written`]), whose kind
 /// tells most pairs apart with neither written out.
 fn same(a: &Node, b: &Node) -> bool {
@@ -1944,9 +2064,10 @@ fn same(a: &Node, b: &Node) -> bool {
 
 /// An expression as written, as SQLite resolved it, without where it is written: two writings of
 /// it give the same text. `None` for one that holds a subquery, which may read another row each
-/// time it runs, or a COLLATE, whose collation the tree does not name.
+/// time it runs, a COLLATE, whose collation the tree does not name, or a window call, whose rows it names
+/// in part.
 fn written(n: &Node) -> Option<String> {
-    if n.select.is_some() || n.filter_where.is_some() || n.op == "collate" {
+    if n.select.is_some() || n.filter_where.is_some() || n.over || n.op == "collate" {
         return None;
     }
     let all = |nodes: &[Node]| nodes.iter().map(written).collect::<Option<Vec<_>>>().map(|w| w.join(","));
@@ -1955,8 +2076,8 @@ fn written(n: &Node) -> Option<String> {
         None => Some(String::new()),
     };
     Some(format!(
-        "{}:{}:{:?}:{}:{:?}:{:?}:{:?}:{}:{}:{}:{}({})[{}]<{}|{}>{{{}}}",
-        n.op, n.aff, n.value, n.cursor, n.column, n.name, n.coll, n.index, n.agg, n.distinct, n.over,
+        "{}:{}:{:?}:{}:{:?}:{:?}:{:?}:{}:{}:{}({})[{}]<{}|{}>{{{}}}",
+        n.op, n.aff, n.value, n.cursor, n.column, n.name, n.coll, n.index, n.agg, n.distinct,
         all(&n.args)?, all(&n.list)?, one(&n.left)?, one(&n.right)?, all(&n.order_by)?,
     ))
 }
@@ -2149,69 +2270,140 @@ impl Analyzer<'_> {
 
     /// Per result column, the values it holds, where it holds no other: a RETURNING list's, and a
     /// select's, whose every arm a UNION joins adds its values, where an INTERSECT's or an EXCEPT's
-    /// arm only removes rows ([`Analyzer::values`]).
-    fn literals(&self) -> Vec<Option<Vec<Literal>>> {
+    /// arm only removes rows ([`Analyzer::values`]). Where they are `tested`, they leave out those a
+    /// WHERE is FALSE of, and the answer says whether one did.
+    fn literals(&self, tested: bool) -> Option<(Vec<Option<Vec<Literal>>>, bool)> {
+        self.tested.set(tested);
+        self.narrowed.set(false);
+        self.selected.borrow_mut().clear();
         let t = self.tree;
-        if let Some(returning) = &t.returning {
-            return returning.iter().map(|c| self.values(&c.expr, &Vec::new())).collect();
-        }
-        let (Some(sel), None) = (&t.statement, &t.dml) else { return Vec::new() };
-        (0..sel.columns.len()).map(|i| self.select_values(sel, i, &Vec::new(), &|e, scope| self.values(e, scope))).collect()
+        let values = match (&t.returning, &t.statement, &t.dml) {
+            (Some(returning), _, _) => returning.iter().map(|c| self.values(&c.expr, &Vec::new())).collect(),
+            (None, Some(sel), None) => (0..sel.columns.len()).map(|i| self.select_values(sel, i, &Vec::new())).collect(),
+            _ => Vec::new(),
+        };
+        self.tested.set(false);
+        Some((values, self.narrowed.get()))
     }
 
-    /// Column `i` of a select's values, `of` each arm's expression.
-    fn select_values(&self, sel: &Sel, i: usize, scope: &ScopeStack, of: &dyn Fn(&Node, &ScopeStack) -> Option<Vec<Literal>>) -> Option<Vec<Literal>> {
-        let mut values = Vec::new();
-        let mut arms: Vec<&Sel> = sel.arms().collect();
+    /// Column `i` of a select's values, each arm's.
+    fn select_values(&self, sel: &Sel, i: usize, scope: &ScopeStack) -> Option<Vec<Literal>> {
+        let key = (sel as *const Sel as usize, i, self.tested.get(), self.stored.get());
+        if let Some(values) = self.selected.borrow().get(&key) {
+            return values.clone();
+        }
+        // What a branch of a CASE around it holds is of the row there, and the answer is kept for every reader.
+        let around = std::mem::take(&mut self.level.borrow_mut().taken);
+        let mut arms: Vec<&Sel> = sel.arms().filter(|arm| arm.prior.is_none() || !matches!(arm.op.as_deref(), Some("intersect" | "except"))).collect();
         arms.reverse();
-        for (k, arm) in arms.iter().enumerate() {
-            if k > 0 && matches!(arm.op.as_deref(), Some("intersect" | "except")) {
-                continue;
-            }
+        let values = any_of(arms.into_iter().flat_map(|arm| {
             let mut inner = scope.clone();
             inner.push(&arm.from);
-            for e in std::iter::once(arm.columns.get(i).map(|c| &c.expr)).chain(arm.rows.iter().map(|row| row.get(i))) {
-                values.extend(of(e?, &inner)?);
-            }
-        }
-        Some(values)
+            std::iter::once(arm.columns.get(i).map(|c| &c.expr)).chain(arm.rows.iter().map(|row| row.get(i))).map(|e| self.values(e?, &inner)).collect::<Vec<_>>()
+        }));
+        self.level.borrow_mut().taken = around;
+        self.selected.borrow_mut().insert(key, values.clone());
+        values
     }
 
-    /// The values an expression is one of: the constants the statement writes ([`literals_of`]), or
-    /// those a CHECK keeps the column it reads to ([`Analyzer::listed`]).
+    /// The values an expression is one of, NULL aside, where they are all known. A constant the statement
+    /// writes is itself: a string, which SQLite reads as written, a number in decimal, `TRUE`, `FALSE`
+    /// and a number's negation. A column is each value a CHECK keeps it to ([`Analyzer::column_values`]).
+    /// A `CASE`, a scalar subquery and a function that hands back one of its arguments, `min` and `max`
+    /// among them, is one of the values it picks from, and a unary plus and a `COLLATE` what they are of.
     fn values(&self, n: &Node, scope: &ScopeStack) -> Option<Vec<Literal>> {
-        literals_of(n).or_else(|| self.column_values(n, scope))
+        let each = |nodes: &mut dyn Iterator<Item = &Node>| any_of(nodes.map(|x| self.values(x, scope)));
+        match n.op.as_str() {
+            "null" => Some(Vec::new()),
+            "string" | "integer" | "float" | "truefalse" if self.stored.get() => Some(Vec::new()),
+            // What an expression is compared by is the collation of a column or of a COLLATE anywhere in it, a
+            // CASE's condition included.
+            _ if self.stored.get() && collates(n) => None,
+            "column" if self.stored.get() && n.coll.as_deref().is_some_and(|c| !c.eq_ignore_ascii_case("BINARY")) => None,
+            "string" => Some(vec![Literal::Text(n.value.clone()?)]),
+            "integer" | "float" => Some(vec![Literal::Number(n.value.clone()?)]),
+            "truefalse" => Some(vec![Literal::Boolean(n.value.as_deref()?.eq_ignore_ascii_case("true"))]),
+            "neg" => match self.values(n.left.as_deref()?, scope)?.as_slice() {
+                [Literal::Number(v)] => Some(vec![Literal::Number(match v.strip_prefix('-') {
+                    Some(positive) => positive.to_string(),
+                    None => format!("-{v}"),
+                })]),
+                _ => None,
+            },
+            "pos" | "collate" => self.values(n.left.as_deref()?, scope),
+            "case" => self.branch_values(n, scope),
+            "select" => self.select_values(n.select.as_deref()?, 0, scope),
+            "column" => self.column_values(n, scope),
+            _ => match self.builtin_name(n)? {
+                "coalesce" | "ifnull" => each(&mut n.args.iter()),
+                "min" | "max" => self.aggregated(n, scope, || each(&mut n.args.iter())),
+                "nullif" | "likely" | "unlikely" | "likelihood" => each(&mut n.args.iter().take(1)),
+                "iif" | "if" => self.branch_values(n, scope),
+                _ => None,
+            },
+        }
     }
 
-    /// The values a CHECK keeps a column to, read through subqueries, views and WITH queries that
-    /// read it as it is.
+    fn branch_values(&self, n: &Node, scope: &ScopeStack) -> Option<Vec<Literal>> {
+        any_of(branches(n).into_iter().filter_map(|(value, whens)| value.map(|value| self.branch(&whens, scope, || self.values(value, scope)))))
+    }
+
+    /// The values a CHECK keeps a column to, or those the subquery, the view or the WITH query it is a
+    /// column of gives it, but the ones the WHERE of the SELECT that reads it is FALSE of ([`passing`]).
+    /// SQLite may compute a column that is not stable again after the WHERE tested it
+    /// ([`Analyzer::stable`]).
     fn column_values(&self, n: &Node, scope: &ScopeStack) -> Option<Vec<Literal>> {
-        if n.op != "column" || n.rowid || !n.merged_from.is_empty() {
+        if n.rowid || !n.merged_from.is_empty() {
             return None;
         }
-        if let Some((at, f)) = scope.iter().enumerate().rev().find_map(|(at, froms)| Some((at, froms.iter().find(|f| f.cursor == n.cursor)?))) {
-            if let Some(sub) = f.subquery.as_deref() {
-                let index = usize::try_from(n.index).ok().filter(|_| !reads_itself(sub))?;
-                return self.select_values(sub, index, &scope[..at].to_vec(), &|e, scope| self.column_values(e, scope));
-            }
-            if f.recursive || f.tab_func || f.virtual_ {
-                return None;
-            }
+        let Some((at, f)) = scope.iter().enumerate().rev().find_map(|(at, froms)| Some((at, froms.iter().find(|f| f.cursor == n.cursor)?))) else {
+            return self.listed(n.table.as_deref()?, n.column.as_deref()?);
+        };
+        let values = match f.subquery.as_deref() {
+            Some(sub) => self.select_values(sub, usize::try_from(n.index).ok().filter(|_| !reads_itself(sub))?, &scope[..at].to_vec())?,
+            None if f.recursive || f.tab_func || f.virtual_ => return None,
+            None => self.listed(n.table.as_deref()?, n.column.as_deref()?)?,
+        };
+        let level = self.level.borrow();
+        let tests = self.wheres().get(&scope[at].as_ptr());
+        if !self.tested.get() || (tests.is_none() && level.taken.tests.is_empty()) || !self.stable_column(n, scope) {
+            return Some(values);
         }
-        self.listed(n.table.as_deref()?, n.column.as_deref()?)
+        let read = |x: &Node| (x.op == "column" && x.cursor == n.cursor && x.index == n.index).then(|| place(n));
+        let filters = tests.into_iter().flat_map(|tests| conjuncts(Some(tests))).filter(|t| !t.outer_on).map(|t| condition(t, &read));
+        let facts: Vec<Condition> = filters.chain(level.taken.tests.iter().cloned()).collect();
+        let count = values.len();
+        let passing = passing(&place(n), values, &facts);
+        self.narrowed.set(self.narrowed.get() || passing.len() < count);
+        Some(passing)
     }
 
-    /// The strings the CHECKs of a table keep a column of it to, each in every list. The column has
-    /// TEXT affinity, which stores a number as text, and compares strings byte by byte: NOCASE lets
-    /// `'OPEN'` into a list of `'open'`, and RTRIM `'open '`.
+    /// The WHERE of each SELECT arm that has one, by its FROM.
+    fn wheres(&self) -> &HashMap<*const From, &Node> {
+        self.wheres.get_or_init(|| {
+            let mut out = HashMap::new();
+            self.tree.each_arm(&mut |arm| out.extend(arm.where_.as_ref().map(|tests| (arm.from.as_ptr(), tests))));
+            out
+        })
+    }
+
+    /// The strings or the whole numbers the CHECKs of a table keep a column of it to, each in every
+    /// list. A column of TEXT affinity stores a number as text, and compares strings byte by byte: NOCASE
+    /// lets `'OPEN'` into a list of `'open'`, and RTRIM `'open '`. One of INTEGER or NUMERIC affinity
+    /// stores the text or the REAL of a whole number as the number.
     fn listed(&self, table: &str, column: &str) -> Option<Vec<Literal>> {
-        let exact = |n: &Node| n.affinity.as_deref() == Some("text") && !n.generated && n.coll.as_deref().is_none_or(|c| c.eq_ignore_ascii_case("BINARY"));
+        let text = match self.column_info(table, column)?.affinity.as_str() {
+            "text" => true,
+            "integer" | "numeric" => false,
+            _ => return None,
+        };
+        let exact = |n: &Node| !n.generated && (!text || n.coll.as_deref().is_none_or(|c| c.eq_ignore_ascii_case("BINARY")));
         let own = |n: &Node| n.column.clone().filter(|c| c.eq_ignore_ascii_case(column) && exact(n));
         let checks: Vec<Condition> = self.tree.tables.get(table)?.checks.iter().map(|c| condition(c, &own)).collect();
-        // A list with a number in it, which the column holds as text, is no list of these strings.
-        let mut lists = checks.iter().flat_map(Condition::lists).filter(|list| list.iter().all(|v| matches!(v, Literal::Text(_))));
-        let first = lists.next()?.to_vec();
-        Some(lists.fold(first, |kept, list| kept.into_iter().filter(|v| list.contains(v)).collect()))
+        // A list with a number in it, which a TEXT column holds as text, is no list of its strings; and
+        // `check (n)` is TRUE of every number but 0.
+        let written = |v: &Literal| if text { matches!(v, Literal::Text(_)) } else { matches!(v, Literal::Number(_)) };
+        implied::listed(&checks, |_, list| list.iter().all(written)).pop().map(|(_, values)| values)
     }
 
     /// Per result column, whether it is a truth value ([`SqliteAnalysis::booleans`]).
@@ -2482,7 +2674,9 @@ impl Analyzer<'_> {
         // its NULL (or the item's null extension) out of every returned row.
         let (narrowed, reduced, lone) = {
             let level = self.level.borrow();
-            (n.column.as_ref().is_some_and(|c| level.narrowed.contains(&(n.cursor, c.clone()))), level.reduced.contains(&n.cursor), (level.aggregating == 0 && level.lone.contains(&n.cursor)) || (level.around.contains(&n.cursor) && !level.owned.contains(&n.cursor)))
+            let taken = &level.taken;
+            let narrowed = n.column.as_ref().map(|c| (n.cursor, c.clone())).is_some_and(|column| level.narrowed.contains(&column) || taken.narrowed.contains(&column));
+            (narrowed, level.reduced.contains(&n.cursor) || taken.reduced.contains(&n.cursor), (level.aggregating == 0 && level.lone.contains(&n.cursor)) || (level.around.contains(&n.cursor) && !level.owned.contains(&n.cursor)))
         };
         for (at, froms) in scope.iter().enumerate().rev() {
             if let Some(f) = froms.iter().find(|f| f.cursor == n.cursor) {
@@ -2577,12 +2771,27 @@ impl Analyzer<'_> {
         if let Some(ty) = self.built_text(n, scope) {
             return Fact { ty, non_null: self.built_non_null(n, scope) };
         }
+        if matches!(self.builtin_name(n), Some("iif" | "if")) {
+            // A test writes its JSON whichever branch it takes ([`Self::refuse_unwritten`]).
+            for test in n.args.chunks_exact(2) {
+                let _ = self.type_of(&test[0], scope);
+            }
+            return self.taken(n, scope);
+        }
         let args: Vec<Fact> = n.args.iter().map(|a| self.type_of(a, scope)).collect();
         let fact = self.function(n, &args, scope);
         // A call NULL for a NULL argument ([`NULL_STRICT`]) is NULL where that argument may be,
         // whatever the function's own row says of it.
         let nullable_strict = strict_args(n, &self.extras).iter().any(|i| args.get(*i).is_some_and(|a| !a.non_null));
         Fact { non_null: fact.non_null && !nullable_strict, ..fact }
+    }
+
+    /// What a CASE or an `iif` picks from its branches, each read in the rows that take it: NULL where one
+    /// may be, or where no test holds and there is no ELSE ([`Analyzer::exhausted`]).
+    fn taken(&self, n: &Node, scope: &ScopeStack) -> Fact {
+        let results: Vec<Option<(&Node, Fact)>> = branches(n).into_iter().map(|(value, whens)| value.map(|value| (value, self.branch(&whens, scope, || self.type_of(value, scope))))).collect();
+        let values: Vec<(&Node, &Fact)> = results.iter().flatten().map(|(e, f)| (*e, f)).collect();
+        Fact { ty: values_type(&values, &|e| self.typing(e)), non_null: values.iter().all(|(_, f)| f.non_null) && (values.len() == results.len() || self.exhausted(n, scope)) }
     }
 
     /// Each value a JSON function writes into a document, as core's table of JSON writers reads it
@@ -2652,11 +2861,11 @@ impl Analyzer<'_> {
     /// columns, nor an arm's around this one there.
     fn tested_here(&self, n: &Node) -> bool {
         let level = self.level.borrow();
-        if level.tested.is_empty() {
+        if level.tested.is_empty() && level.taken.tested.is_empty() {
             return false;
         }
         let unseen = cursors(n).unwrap_or_default().iter().any(|c| (level.aggregating == 0 && level.lone.contains(c)) || (level.around.contains(c) && !level.owned.contains(c)));
-        !unseen && written(n).is_some_and(|w| level.tested.contains(&w))
+        !unseen && written(n).is_some_and(|w| level.tested.contains(&w) || level.taken.tested.contains(&w))
     }
 
     fn type_here(&self, n: &Node, scope: &ScopeStack) -> Fact {
@@ -2719,17 +2928,7 @@ impl Analyzer<'_> {
                 Fact::new(n.affinity.as_deref().unwrap_or("none"), l.non_null)
             }
             "collate" => arg(&n.left),
-            "case" => {
-                // `list` alternates WHEN and THEN; an odd tail is the ELSE.
-                let results: Vec<(&Node, Fact)> = n.list.chunks(2).filter_map(|pair| if pair.len() == 2 { Some((&pair[1], self.type_of(&pair[1], scope))) } else { None }).collect();
-                let otherwise = if n.list.len() % 2 == 1 { n.list.last().map(|e| (e, self.type_of(e, scope))) } else { None };
-                let mut all: Vec<&(&Node, Fact)> = results.iter().collect();
-                if let Some(o) = &otherwise {
-                    all.push(o);
-                }
-                let values: Vec<(&Node, &Fact)> = all.iter().map(|(e, f)| (*e, f)).collect();
-                Fact { ty: values_type(&values, &|e| self.typing(e)), non_null: otherwise.is_some() && all.iter().all(|(_, f)| f.non_null) }
-            }
+            "case" => self.taken(n, scope),
             "select" => {
                 // A scalar subquery: its first column, NULL when it finds no row, unless it always
                 // finds exactly one (an ungrouped aggregate: `(SELECT count(*) FROM t)`). Its
@@ -2824,13 +3023,6 @@ impl Analyzer<'_> {
             // json_group_array(…) …), '[]')` is the array.
             "coalesce" | "ifnull" => Fact { ty: values_type(&n.args.iter().zip(reached(&handed(n, args, &|e| self.typing(e)))).collect::<Vec<_>>(), &|e| self.typing(e)), non_null: args.iter().any(|a| a.non_null) },
             "nullif" => Fact { ty: handed(n, args, &|e| self.typing(e)).into_iter().next().map_or(Ty::Unknown, |f| f.ty), non_null: false },
-            // `iif(c1, v1, c2, v2, …, else)`: NULL where no condition holds and there is no ELSE,
-            // an even count of arguments.
-            "iif" | "if" => {
-                let values = iif_values(args.len());
-                let arms: Vec<(&Node, &Fact)> = values.iter().filter_map(|i| Some((n.args.get(*i)?, args.get(*i)?))).collect();
-                Fact { ty: values_type(&arms, &|e| self.typing(e)), non_null: args.len() >= 3 && args.len() % 2 == 1 && arms.iter().all(|(_, a)| a.non_null) }
-            }
             "min" | "max" => Fact { ty: values_type(&n.args.iter().zip(args).collect::<Vec<_>>(), &|e| self.typing(e)), non_null: all_non_null },
             // `abs` of the least integer is an error, not NULL. It converts no value to a number
             // first: text gives a REAL (`abs('-5')` is 5.0), and an INTEGER stays one, as it may
@@ -2905,12 +3097,16 @@ impl Analyzer<'_> {
             "pi" => done("real", Nulls::Never),
             // The full-text functions, which an FTS table answers for the rows of its own MATCH.
             // FTS5's `bm25` is a real on every row, 0 where no MATCH ranks it; with weights it is
-            // NULL where an infinite or overflowing weight makes the score NaN
-            // (`bm25(t, 1e308, 1.0)` on a row that matches twice). `highlight` is NULL
+            // NULL where an infinite, an overflowing or a negative one makes the score NaN
+            // (`bm25(t, 1e308, 1.0)` on a row that matches twice), which a plain literal below 1e100
+            // can't. `highlight` is NULL
             // where its column is, and so is FTS5's `snippet` where its column is (every column,
             // for -1); FTS4's `snippet` has the same name. FTS3's and FTS4's `offsets` and
             // `matchinfo` answer every row.
-            "bm25" => done("real", if n.args.len() == 1 { Nulls::Never } else { Nulls::Always }),
+            "bm25" => {
+                let ordinary = |weight: &Node| matches!(weight.op.as_str(), "integer" | "float") && weight.value.as_deref().and_then(|v| v.parse::<f64>().ok()).is_some_and(|v| v < 1e100);
+                done("real", if n.args.iter().skip(1).all(ordinary) { Nulls::Never } else { Nulls::Always })
+            }
             "highlight" | "snippet" => done("text", Nulls::Always),
             "offsets" => done("text", Nulls::Never),
             "matchinfo" => done("blob", Nulls::Never),
@@ -3088,7 +3284,14 @@ impl Analyzer<'_> {
         let value = |x: &Node| {
             let f = self.json_fact(x, scope);
             let nullable = nullable_in_json(&f);
-            match self.values(x, scope) {
+            let taken = !self.level.borrow().taken.tests.is_empty();
+            let left = taken.then(|| {
+                let around = self.tested.replace(true);
+                let left = self.values(x, scope);
+                self.tested.set(around);
+                left
+            });
+            match told(self.values(x, scope), left.flatten()) {
                 Some(values) => {
                     let nullable = nullable || values.is_empty();
                     (Ty::Constant { of: Box::new(f.ty), values }, nullable)
@@ -3188,15 +3391,14 @@ impl Analyzer<'_> {
                 let first = n.args.first().into_iter();
                 let non_null = || self.type_of(n, scope).non_null;
                 match name {
-                    "coalesce" | "ifnull" => self.json_arms(n.args.iter(), true, scope).map(|f| JsonFact { non_null: f.non_null, ..f }).unwrap_or_else(plain),
-                    "nullif" => self.json_arms(first, false, scope).map(|f| JsonFact { non_null: false, ..f }).unwrap_or_else(plain),
-                    "likely" | "unlikely" | "likelihood" => self.json_arms(first, false, scope).unwrap_or_else(plain),
+                    "coalesce" | "ifnull" => self.json_arms(whole(n.args.iter()), true, scope).map(|f| JsonFact { non_null: f.non_null, ..f }).unwrap_or_else(plain),
+                    "nullif" => self.json_arms(whole(first), false, scope).map(|f| JsonFact { non_null: false, ..f }).unwrap_or_else(plain),
+                    "likely" | "unlikely" | "likelihood" => self.json_arms(whole(first), false, scope).unwrap_or_else(plain),
                     "iif" | "if" => {
-                        let arms = iif_values(n.args.len()).into_iter().filter_map(|i| n.args.get(i));
-                        self.json_arms(arms, false, scope).map(|f| JsonFact { non_null: non_null(), ..f }).unwrap_or_else(plain)
+                        self.json_arms(branches(n), false, scope).map(|f| JsonFact { non_null: non_null(), ..f }).unwrap_or_else(plain)
                     }
                     // The aggregate hands back one of its values.
-                    "min" | "max" if n.args.len() == 1 && !n.window => self.json_arms(first, false, scope).map(|f| JsonFact { non_null: non_null(), ..f }).unwrap_or_else(plain),
+                    "min" | "max" if n.args.len() == 1 && !n.window => self.aggregated(n, scope, || self.json_arms(whole(first), false, scope)).map(|f| JsonFact { non_null: non_null(), ..f }).unwrap_or_else(plain),
                     _ if is_json_result(name) => JsonFact { ty: Ty::Json { schema: None }, non_null: non_null(), carry: Carry::Yes },
                     // `max(a, b)` and `lag(x)` hand back one of their arguments: `max` kept the
                     // subtype on 3.53.4 and `lag` dropped it.
@@ -3211,14 +3413,10 @@ impl Analyzer<'_> {
             // `json()`, it nests as the JSON it is on every SQLite.
             "select" => if self.carry(n, scope) == Carry::No { plain() } else { any },
             "collate" | "pos" => n.left.as_deref().map_or(any, |l| self.json_fact(l, scope)),
-            "case" => {
-                let results = n.list.chunks(2).filter_map(|pair| if pair.len() == 2 { Some(&pair[1]) } else { None });
-                let otherwise = if n.list.len() % 2 == 1 { n.list.last() } else { None };
-                match self.json_arms(results.chain(otherwise), false, scope) {
-                    Some(f) => JsonFact { non_null: self.type_of(n, scope).non_null, ..f },
-                    None => plain(),
-                }
-            }
+            "case" => match self.json_arms(branches(n), false, scope) {
+                Some(f) => JsonFact { non_null: self.type_of(n, scope).non_null, ..f },
+                None => plain(),
+            },
             // `cast(json_array(1) as text)` kept the subtype on 3.53.4 ([`Analyzer::carry`]).
             "cast" | "column" => if self.carry(n, scope) == Carry::No { plain() } else { any },
             _ => plain(),
@@ -3228,10 +3426,10 @@ impl Analyzer<'_> {
     /// A value that is one of `arms`, NULL arms aside: `None` where none carries the subtype, so
     /// the value is the plain one its type says. `coalesce`: an arm after one that is never NULL
     /// is never reached.
-    fn json_arms<'n>(&self, arms: impl Iterator<Item = &'n Node>, coalesce: bool, scope: &ScopeStack) -> Option<JsonFact> {
+    fn json_arms(&self, arms: Vec<Branch>, coalesce: bool, scope: &ScopeStack) -> Option<JsonFact> {
         let mut facts: Vec<JsonFact> = Vec::new();
-        for arm in arms.filter(|a| a.op != "null") {
-            let f = self.json_fact(arm, scope);
+        for (arm, whens) in arms.into_iter().filter_map(|(arm, whens)| Some((arm.filter(|a| a.op != "null")?, whens))) {
+            let f = self.branch(&whens, scope, || self.json_fact(arm, scope));
             let last = coalesce && f.non_null;
             facts.push(f);
             if last {
@@ -3369,7 +3567,7 @@ impl Analyzer<'_> {
         // arguments reads its group's rows, which the FILTER never tested: `json(json_group_array(v))`
         // inside `json_group_array(…) filter (where v is not null) over ()` holds the group's NULLs.
         let filter = n.filter_where.as_deref().filter(|_| aggregate || !n.args.iter().any(holds_aggregate));
-        if !aggregate && filter.is_none() {
+        if !aggregate && !n.over && filter.is_none() {
             return f();
         }
         let owned = n.owner.filter(|_| aggregate).and_then(|id| self.groups.get(&id)).map(|g| g.cursors.clone());
@@ -3385,6 +3583,9 @@ impl Analyzer<'_> {
         let outer = self.level.borrow().clone();
         {
             let mut level = self.level.borrow_mut();
+            // It reads other rows than the one a CASE around it tested: a bare column beside an aggregate is
+            // one row's of the group.
+            level.taken = Taken::default();
             level.aggregating += u32::from(aggregate);
             level.owned.extend(owned.into_iter().flatten());
             level.narrowed.extend(narrowed);
@@ -3393,6 +3594,52 @@ impl Analyzer<'_> {
         }
         let out = f();
         self.level.replace(outer);
+        out
+    }
+
+    /// Whether a CASE or an `iif` with no ELSE always takes a branch: its tests name every value a CHECK
+    /// lists for a column that is never NULL.
+    fn exhausted(&self, n: &Node, scope: &ScopeStack) -> bool {
+        let Some((None, whens)) = branches(n).pop() else { return false };
+        let columns = whens.iter().flat_map(|when| match when.base {
+            Some(base) => vec![Some(base)],
+            None => vec![when.test.left.as_deref(), when.test.right.as_deref()],
+        });
+        columns.flatten().filter(|x| x.op == "column").any(|column| {
+            let read = |x: &Node| (x.op == "column" && x.cursor == column.cursor && x.index == column.index).then(|| place(column));
+            let around = self.tested.replace(false);
+            let values = self.stable_column(column, scope).then(|| self.column_values(column, scope)).flatten();
+            self.tested.set(around);
+            values.is_some_and(|values| excluded(&place(column), &values, &whens.iter().map(|when| when.condition(&read)).collect::<Vec<_>>())) && self.type_of(column, scope).non_null
+        })
+    }
+
+    /// `f` in a branch of a CASE or an `iif` that `whens` say which rows take, `scope` ending in the FROM
+    /// items of the arm it stands in.
+    fn branch<T>(&self, whens: &[When], scope: &ScopeStack, f: impl FnOnce() -> T) -> T {
+        if whens.is_empty() || self.level.borrow().taken.tests.len() + whens.len() > MAX_WHENS {
+            return f();
+        }
+        let mut taken = self.level.borrow().taken.clone();
+        for when in whens {
+            for x in when.strict(self.extras) {
+                if x.op == "column" {
+                    taken.reduced.insert(x.cursor);
+                    // The row a RETURNING reads holds each value in a register of its own.
+                    taken.narrowed.extend(x.column.clone().filter(|_| x.register || self.stable(x, scope)).map(|c| (x.cursor, c)));
+                } else if cursors(x).is_some_and(|read| !read.is_empty()) && self.stable(x, scope) {
+                    taken.tested.extend(written(x));
+                }
+            }
+            taken.tests.push(when.condition(&|n| (n.op == "column").then(|| place(n))));
+        }
+        if let Some(from) = scope.last() {
+            let terms: Vec<&Node> = self.wheres().get(&from.as_ptr()).into_iter().flat_map(|tests| conjuncts(Some(tests))).filter(|t| !t.outer_on).collect();
+            taken.narrowed.extend(checked_items(from, &terms, whens, &self.tree.tables, self.extras));
+        }
+        let outer = std::mem::replace(&mut self.level.borrow_mut().taken, taken);
+        let out = f();
+        self.level.borrow_mut().taken = outer;
         out
     }
 
@@ -3458,17 +3705,18 @@ impl Analyzer<'_> {
     fn triggered(&self, dml: &tree::Dml) -> bool {
         let events = match dml.kind.as_str() {
             "update" => TRIGGER_ROW_UPDATE,
+            "delete" => TRIGGER_ROW_DELETE,
             _ if dml.upserts.iter().any(|u| u.do_update) => TRIGGER_ROW_INSERT | TRIGGER_ROW_UPDATE,
             _ => TRIGGER_ROW_INSERT,
         };
         self.skipping.get(&dml.table.to_ascii_lowercase()).is_some_and(|mask| mask & events != 0)
     }
 
-    /// The target's columns (lowercase) an INSERT, an upsert or an UPDATE with a RETURNING writes
-    /// a non-null value to in every row it returns: each value of every row an INSERT writes to
-    /// the column, its VALUES or its SELECT's column, and each value every DO UPDATE of an upsert
-    /// assigns it (a DO NOTHING returns no row), or each value an UPDATE's SET assigns it, all of
-    /// them non-null. A column a write leaves out takes its default, or keeps what the row held,
+    /// The target's columns (lowercase) that hold a non-null value in every row a write with a
+    /// RETURNING returns: each value of every row an INSERT writes to the column, its VALUES or its
+    /// SELECT's column, and each value every DO UPDATE of an upsert assigns it (a DO NOTHING returns no
+    /// row), or each value an UPDATE's SET assigns it, all of them non-null. A column an UPDATE leaves out keeps what the row held, which its WHERE read, as
+    /// a DELETE's did ([`Analyzer::kept_non_null`]). One an INSERT leaves out takes its default,
     /// and `excluded.<column>` proves nothing here. Nothing at all where a BEFORE or INSTEAD OF
     /// trigger on the table fires on the write: SQLite leaves undefined what a BEFORE UPDATE
     /// trigger's change to the row being updated does to the update.
@@ -3489,7 +3737,15 @@ impl Analyzer<'_> {
             non_null(known)
         };
         match dml.kind.as_str() {
-            "update" => assigned(&dml.set),
+            "update" => {
+                let mut written = assigned(&dml.set);
+                let set: Option<HashSet<String>> = dml.set.iter().map(|item| item.column.as_ref().map(|c| c.to_ascii_lowercase())).collect();
+                if let Some(set) = set {
+                    written.extend(self.kept_non_null(dml).difference(&set).cloned());
+                }
+                written
+            }
+            "delete" => self.kept_non_null(dml),
             "insert" | "upsert" => {
                 let mut known: HashMap<String, bool> = HashMap::new();
                 for (i, column) in dml.columns.iter().enumerate() {
@@ -3510,6 +3766,32 @@ impl Analyzer<'_> {
             }
             _ => HashSet::new(),
         }
+    }
+
+    /// The target's columns (lowercase) that hold a value in every row an UPDATE or a DELETE keeps to
+    /// write, as a SELECT of the same WHERE proves it of what it returns ([`level_of`]). Only of a write
+    /// of one row at most: SQLite finds every row first and reads each again as it writes it, after what
+    /// the row before it set off, an AFTER trigger or a foreign key's `on delete set null`, which may
+    /// have put a NULL there.
+    fn kept_non_null(&self, dml: &tree::Dml) -> HashSet<String> {
+        if self.cardinality().0 == Cardinality::Many {
+            return HashSet::new();
+        }
+        let columns: Vec<String> = match &self.tree.update_from {
+            // The target is the first item an UPDATE ... FROM joins.
+            Some(sel) => {
+                let scope: ScopeStack = vec![&sel.from];
+                let target = sel.from.first().map(|f| f.cursor);
+                level_of(sel, &self.tree.tables, self.extras, &|x| self.stable(x, &scope)).narrowed.into_iter().filter(|(cursor, _)| Some(*cursor) == target).map(|(_, c)| c).collect()
+            }
+            None => {
+                let terms = conjuncts(dml.where_.as_ref());
+                let tested = terms.iter().flat_map(|t| strict_all(t, self.extras)).filter(|x| x.op == "column").filter_map(|x| x.column.clone());
+                let held = self.tree.tables.get(&dml.table).map(|info| checked(&terms, &[], info, self.extras, &|_| true, false));
+                tested.chain(held.into_iter().flatten()).collect()
+            }
+        };
+        columns.into_iter().map(|c| c.to_ascii_lowercase()).collect()
     }
 
     /// The parameters that are, bare, with no cast, the whole value written to a column that may
@@ -3569,9 +3851,10 @@ impl Analyzer<'_> {
                 *fills.entry(name.clone()).or_insert(true) &= !refuses;
                 let written = t.dml.as_ref().zip(column).and_then(|(dml, c)| self.column_info(&dml.table, c));
                 if let Some(id) = written.and_then(|c| identity(Some(c.affinity.as_str()), c.key.as_ref())) {
-                    self.keyed.borrow_mut().insert(v as *const Node as usize, id);
+                    self.beside.borrow_mut().insert(v as *const Node as usize, Beside { identity: Some(id), values: None });
                 }
-                if let Some(list) = listing.zip(column).and_then(|(dml, column)| self.listed(&dml.table, column)) {
+                // A list of whole numbers leaves the parameter a number, as a flag's `Number(on)` is.
+                if let Some(list) = listing.zip(column).and_then(|(dml, column)| self.listed(&dml.table, column)).filter(|list| list.iter().all(|v| matches!(v, Literal::Text(_)))) {
                     kept.entry(name.clone()).and_modify(|known| known.retain(|v| list.contains(v))).or_insert(list);
                 }
             }
@@ -3623,13 +3906,13 @@ impl Analyzer<'_> {
             if let Some(sel) = in_order {
                 let keys = sel.columns.len() - dml.set.len();
                 // The walk reads the SET values where SQLite resolves them, in that SELECT.
-                let mut keyed = self.keyed.borrow_mut();
+                let mut beside = self.beside.borrow_mut();
                 for (item, copy) in dml.set.iter().zip(&sel.columns[keys..]) {
-                    if let Some(id) = keyed.remove(&(&item.expr as *const Node as usize)) {
-                        keyed.insert(&copy.expr as *const Node as usize, id);
+                    if let Some(column) = beside.remove(&(&item.expr as *const Node as usize)) {
+                        beside.insert(&copy.expr as *const Node as usize, column);
                     }
                 }
-                drop(keyed);
+                drop(beside);
                 let targets: Vec<Option<Fact>> = std::iter::repeat_n(None, keys).chain(dml.set.iter().map(|item| item.column.as_deref().and_then(|c| self.table_column(&dml.table, c)))).collect();
                 self.walk_select(sel, &scope, &targets, &mut found);
             } else if let Some(sel) = from {
@@ -3669,11 +3952,15 @@ impl Analyzer<'_> {
         for p in &lexed.placeholders {
             *written.entry(p.name.as_str()).or_insert(0usize) += 1;
         }
-        let mut places: HashMap<&str, Option<&String>> = HashMap::new();
-        for (name, _, id) in &found {
-            let agreed = places.entry(name.as_str()).or_insert(id.as_ref());
-            if *agreed != id.as_ref() {
-                *agreed = None;
+        // The values of the listed column it is compared with are taken as the identity is.
+        let mut places: HashMap<&str, Beside> = HashMap::new();
+        for (name, _, beside) in &found {
+            let agreed = places.entry(name.as_str()).or_insert_with(|| beside.clone());
+            if agreed.identity != beside.identity {
+                agreed.identity = None;
+            }
+            if !agreed.values.as_deref().zip(beside.values.as_deref()).is_some_and(|(a, b)| same_values(a, b)) {
+                agreed.values = None;
             }
         }
         let params = lexed
@@ -3694,41 +3981,80 @@ impl Analyzer<'_> {
                     ty if scalar_name(ty) == Some("int8") => int64().named("BIGINT"),
                     ty => descriptor(ty, None, false, false),
                 };
-                let identity = places.get(numbered.as_str()).copied().flatten().filter(|_| written.get(name.as_str()) == Some(&1)).cloned();
+                let Beside { identity, values: compared } = places.remove(numbered.as_str()).filter(|_| written.get(name.as_str()) == Some(&1)).unwrap_or_default();
                 let ty = kept.get(&numbered).and_then(|values| narrow(&ty, values)).unwrap_or(ty);
-                Param { nullable, identity, ..Param::new(name.clone(), ty) }
+                Param { nullable, identity, compared, ..Param::new(name.clone(), ty) }
             })
             .collect();
         (params, refused, bound)
     }
 
-    /// Notes a parameter compared, as equal or not, with a column that has an identity ([`identity`]):
-    /// `id = :p`, `:p = id` or `id != :p`, the parameter bare or under the unary plus SQLite writes `id IN (:p)`
-    /// as, and each parameter of `id IN (:p, :q)`; NOT IN is one of these under a NOT.
-    fn note_compared(&self, n: &Node) {
+    /// Notes what the column a parameter is compared with gives it, the parameter bare or under the unary
+    /// plus SQLite writes `id IN (:p)` as. Its identity, where they are compared as equal or not (`id = :p`,
+    /// `:p = id`, `id != :p` and each parameter of `id IN (:p, :q)`; NOT IN is one of these under a NOT); and
+    /// by those, IS and a CASE's WHEN, the strings its CHECKs list, where they are compared byte by byte. By
+    /// order it gives neither: every string has a place before or after a listed one, as the `''` a first
+    /// page starts after does.
+    fn note_compared(&self, n: &Node, scope: &ScopeStack) {
         let param = |v: &Node| -> Option<*const Node> {
             let v = if v.op == "pos" { v.left.as_deref()? } else { v };
             (v.op == "variable").then_some(v as *const Node)
         };
-        let note = |column: &Node, value: &Node| {
-            if let (Some(node), Some(id)) = (param(value), column_identity(column)) {
-                self.keyed.borrow_mut().insert(node as usize, id);
+        let note = |column: &Node, value: &Node, equal: bool| {
+            let Some(node) = param(value) else { return };
+            let beside = Beside { identity: column_identity(column).filter(|_| equal), values: self.stored_values(column, scope) };
+            if beside != Beside::default() {
+                self.beside.borrow_mut().insert(node as usize, beside);
             }
         };
-        match (n.op.as_str(), n.left.as_deref()) {
-            ("=" | "!=", Some(left)) => {
-                if let Some(right) = n.right.as_deref() {
-                    note(left, right);
-                    note(right, left);
+        // A parameter compared with each of several values.
+        let taken = |value: &Node, values: &dyn Fn() -> Option<Vec<Literal>>| {
+            if let Some((node, values)) = param(value).and_then(|node| Some((node, values()?))) {
+                self.beside.borrow_mut().insert(node as usize, Beside { identity: None, values: Some(values) });
+            }
+        };
+        match (n.op.as_str(), n.left.as_deref(), n.right.as_deref()) {
+            (op @ ("=" | "!=" | "is" | "is not"), Some(left), Some(right)) => {
+                // Row values compare element by element.
+                let rows = left.op == "vector" && right.op == "vector";
+                let equal = !rows && matches!(op, "=" | "!=");
+                let pairs = if rows { left.list.iter().zip(&right.list).collect() } else { vec![(left, right)] };
+                for (left, right) in pairs {
+                    note(left, right, equal);
+                    note(right, left, equal);
                 }
             }
-            ("in", Some(left)) if n.select.is_none() => {
+            ("in", Some(left), _) if n.select.is_none() => {
                 for value in &n.list {
-                    note(left, value);
+                    note(left, value, true);
+                }
+                taken(left, &|| self.read_stored(&|| any_of(n.list.iter().map(|value| self.values(value, scope)))));
+            }
+            ("in", Some(left), _) => taken(left, &|| self.read_stored(&|| self.select_values(n.select.as_deref()?, 0, scope))),
+            // `case status when :s then …`: `list` alternates WHEN and THEN, before an odd ELSE.
+            ("case", Some(base), _) => {
+                for arm in n.list.chunks_exact(2) {
+                    note(base, &arm[0], false);
                 }
             }
             _ => {}
         }
+    }
+
+    /// The strings the CHECKs of a table keep a column to, where an expression is always such a column's
+    /// value, as each subquery, view and WITH query around it passes it on, or a constant that is one of them.
+    fn stored_values(&self, n: &Node, scope: &ScopeStack) -> Option<Vec<Literal>> {
+        self.read_stored(&|| self.values(n, scope))
+    }
+
+    /// The values `read` finds a table's CHECKs list, where they are strings and every value it finds.
+    fn read_stored(&self, read: &dyn Fn() -> Option<Vec<Literal>>) -> Option<Vec<Literal>> {
+        self.stored.set(true);
+        let listed = read();
+        self.stored.set(false);
+        let listed = listed.filter(|listed| !listed.is_empty() && listed.iter().all(|v| matches!(v, Literal::Text(_))))?;
+        let known: HashSet<&Literal> = listed.iter().collect();
+        read()?.iter().all(|value| known.contains(value)).then_some(listed)
     }
 
     /// Per result column, its identity ([`identity`]) where it reads a column whole: a RETURNING
@@ -3847,11 +4173,11 @@ impl Analyzer<'_> {
                 Ctx::Typed(None) | Ctx::Row(_) | Ctx::None => Fact::unknown(),
                 Ctx::Bool => Fact::new("integer", false),
             };
-            let id = self.keyed.borrow_mut().remove(&(n as *const Node as usize));
-            found.push((n.name.clone().unwrap_or_default(), fact, id));
+            let beside = self.beside.borrow_mut().remove(&(n as *const Node as usize)).unwrap_or_default();
+            found.push((n.name.clone().unwrap_or_default(), fact, beside));
             return;
         }
-        self.note_compared(n);
+        self.note_compared(n, scope);
         let sibling = |other: &Option<Box<Node>>| other.as_deref().map(|o| self.type_of(o, scope));
         let case_results: std::cell::OnceCell<Ty> = std::cell::OnceCell::new();
         let child_ctx = |slot: Position| -> Ctx {
@@ -4848,6 +5174,11 @@ fn literal_text(n: &Node) -> Option<&str> {
     if n.op == "string" { n.value.as_deref() } else { None }
 }
 
+/// Values no test tells apart, as branches.
+fn whole<'n>(values: impl Iterator<Item = &'n Node>) -> Vec<Branch<'n>> {
+    values.map(|value| (Some(value), Vec::new())).collect()
+}
+
 /// The arguments of `iif(c1, v1, c2, v2, …, else)` that are its values: each one after a
 /// condition, and the last of an odd count, the ELSE.
 fn iif_values(count: usize) -> Vec<usize> {
@@ -5344,6 +5675,11 @@ fn select_calls(sel: &Sel, found: &dyn Fn(&Node) -> bool) -> bool {
 fn clauses_call(sel: &Sel, found: &dyn Fn(&Node) -> bool) -> bool {
     sel.from.iter().any(|f| f.args.iter().chain(f.on.iter()).any(|n| node_calls(n, found)) || f.subquery.as_deref().is_some_and(|s| select_calls(s, found)))
         || sel.where_.iter().chain(&sel.group_by).chain(sel.having.iter()).chain(&sel.order_by).chain(sel.limit.iter()).chain(sel.offset.iter()).any(|n| node_calls(n, found))
+}
+
+/// Whether a COLLATE stands anywhere in an expression, outside its subqueries.
+fn collates(n: &Node) -> bool {
+    n.op == "collate" || n.left.iter().chain(&n.right).map(|x| &**x).chain(&n.list).chain(&n.args).any(collates)
 }
 
 /// [`select_calls`], of an expression.
@@ -5885,6 +6221,17 @@ mod tests {
         assert_eq!(triggered("insert into users (name, email) values ('a', 'x') returning email", "create trigger a after insert on users begin update users set email = null; end"), [false]);
         // A DELETE returns the row as it was, and a column read elsewhere than the row is the table's.
         assert_eq!(nullable("delete from users where id = 1 returning email"), [true]);
+        // What the WHERE read of the row is what it returns, but of a column the SET writes.
+        assert_eq!(nullable("delete from users where email = :e returning email, avatar, upper(email) as loud"), [false, true, false]);
+        assert_eq!(nullable("update users set name = 'b' where email = :e and score > 1 returning email, score, avatar"), [false, false, true]);
+        // Of several rows, what one sets off may null the next before it is read.
+        assert_eq!(nullable("delete from users where score > 1 returning score"), [true]);
+        assert_eq!(nullable("update users set email = :e where email is not null returning email"), [true]);
+        assert_eq!(nullable("update users set name = 'b' where email = :e or id = 1 returning email"), [true]);
+        assert_eq!(nullable("update users set name = o.name from users o where users.email = o.email and o.id = 1 returning email, score"), [false, true]);
+        assert_eq!(nullable("update users set email = o.name || o.avatar from users o where users.email = o.email returning email"), [true]);
+        assert_eq!(triggered("delete from users where email = :e returning email", "create trigger b before delete on users begin update users set email = null where id = old.id; end"), [true]);
+        assert_eq!(triggered("delete from users where email = :e returning email", "create trigger b before update on users begin select 1; end"), [false]);
         assert_eq!(nullable("update users set email = 'x' returning (select email from users where id = 2) as other"), [true]);
     }
 
@@ -5910,6 +6257,8 @@ mod tests {
                       snippet(docs, -1, '<b>', '</b>', '…', 8) as excerpt from docs where docs match :q order by rank");
         assert_eq!(col(&fts5, "rank"), ("real".into(), false));
         assert_eq!(col(&fts5, "weighted"), ("real".into(), true));
+        let ranked = a("select bm25(docs, 10, 2.5) as rank, bm25(docs, 1e308, 1) as huge, bm25(docs, -1, 1) as negative from docs where docs match :q");
+        assert_eq!(["rank", "huge", "negative"].map(|name| col(&ranked, name)), [("real".into(), false), ("real".into(), true), ("real".into(), true)]);
         assert_eq!(col(&fts5, "hit"), ("text".into(), true));
         assert_eq!(col(&fts5, "excerpt"), ("text".into(), true));
         assert_eq!((param(&fts5, "w"), param(&fts5, "col"), param(&fts5, "open"), param(&fts5, "q")), ("real".into(), "integer".into(), "text".into(), "text".into()));
@@ -6712,7 +7061,7 @@ mod tests {
         assert_eq!((listed("select one from odd"), listed("select a from odd")), (1, 2));
         assert_eq!(listed("select upper(status) as s from orders"), 0);
         assert_eq!(listed("update orders set note = 'x' returning status"), 2);
-        // A bare parameter written whole to the column takes its list, and one compared or cast none.
+        // A bare parameter written whole to the column takes its list, and one cast none.
         let params = |sql: &str| short(sql).0.matches('\'').count() / 2;
         assert_eq!(params("insert into orders (id, status, tier) values (:id, :status, :tier)"), 4);
         assert_eq!(params("update orders set status = :status where id = :id"), 2);
@@ -6726,6 +7075,34 @@ mod tests {
         assert_eq!(params("insert or ignore into orders (id, status) values (:id, :status)"), 0);
         assert_eq!(params("update or ignore orders set status = :status"), 0);
         assert_eq!((params("insert into lowered (id, s) values (:id, :s)"), params("update lowered set s = :s")), (0, 2));
+    }
+
+    #[test]
+    fn a_parameter_takes_the_strings_of_the_listed_column_it_is_compared_with() {
+        let ddl = [
+            "create table orders (id integer primary key, status text not null check (status in ('open', 'paid')), was text check (was in ('open', 'paid')), note text, n integer check (n in (1, 2)))",
+            "create table loose (id integer primary key, a text collate nocase check (a in ('open', 'paid')), b text collate nocase check (b collate binary in ('open', 'paid')))",
+            "create view v as select id, status as s from orders",
+        ]
+        .map(String::from);
+        // How many of each parameter's values the statement compares it with.
+        let taken = |sql: &str| analyze_ddl(sql, &ddl, &Extras::default()).analysis.params.iter().map(|p| p.compared.as_ref().map_or(0, Vec::len)).collect::<Vec<_>>();
+        for test in ["status = :s", ":s = status", "status != :s", "status is :s", "status is not :s", "status in (:s)", "status not in (:s, 'open')", "case status when :s then 1 end", "(id, status) = (1, :s)", "coalesce(was, status) = :s", "(select max(status) from orders) = :s", "id in (select id from v where s = :s)", "exists (select 1 from loose l where l.id = orders.id and orders.status = :s)", ":s in (status, was)", ":s in (select status from orders)", "coalesce(was, 'open') = :s", ":s in (status, 'open')", "case when note is null then status else was end = :s", "nullif(status, 'open') = :s"] {
+            assert_eq!(taken(&format!("select id from orders where {test}")), [2], "{test}");
+        }
+        assert_eq!(taken("with a as (select s from v union all select was from orders) select s from a where s = :s"), [2]);
+        assert_eq!(taken("update orders set note = 'x' where status = :s"), [2]);
+        assert_eq!(taken("delete from orders where status in (:a, :b)"), [2, 2]);
+        for test in ["status > :s", "status between :s and 'x'", "(id, status) > (1, :s)", "status > :s or (status = :s and id > 1)", "status = cast(:s as text)", "cast(status as text) = :s", "status = :s collate nocase", "status like :s", "status = :s || ''", "status || '' = :s", "status = coalesce(:s, status)", "n = :s", "note = :s", "case when n = 1 then 'a' else 'b' end = :s", "nullif(:s, status) = 'x'", "coalesce(was, 'none') = :s", ":s in (status, note)", "case when note = 'x' collate nocase then status else was end = :s"] {
+            assert_eq!(taken(&format!("select id from orders where {test}")), [0], "{test}");
+        }
+        assert_eq!((taken("select id from loose where a = :s"), taken("select id from loose where b = :s")), (vec![0], vec![0]));
+        assert_eq!(taken("select s from (select s from v union all select 'none') where s = :s"), [0]);
+        // A query a chain of queries reads twice at each link is read once.
+        let chain: String = (1..60).map(|i| format!(", q{i} as materialized (select id, coalesce(s, s) as s from q{})", i - 1)).collect();
+        assert_eq!(taken(&format!("with q0 as materialized (select id, status as s from orders){chain} select id from q59 where s = :s")), [2]);
+        // SQLite copies a result column into the WHERE that names it, where its parameter is another use.
+        assert_eq!(taken("select :s as asked from orders where status = asked"), [0]);
     }
 
     #[test]
@@ -9026,6 +9403,8 @@ mod tests {
             "select json_object('i', (select json_object('c', avatar) from users limit 1)) as d from users",
             "select json_object('a', s.x) as d from (select json_array(avatar) as x from users) s",
             "select json_object('w', json_group_array(avatar) over ()) as d from users",
+            "select iif(length(json_array(avatar)), 1, 0) as n from users",
+            "select json_object('o', iif(length(json_array(avatar)), json_array(1), json_object('b', name))) as d from users",
             "select json_object('o', coalesce(json_extract(doc, '$.x'), json_array(avatar))) as d from users"] {
             let a = analyze_ddl(sql, &json_ddl(), &Extras::default()).analysis;
             assert_eq!(a.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), [reylo_engine_core::schema::UNWRITTEN], "{sql}");

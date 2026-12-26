@@ -119,8 +119,8 @@ truth_beside_arrayagg_sub.sql: one () -> { o: json { t: boolean | int64, a: (boo
 truth_grouped_no_agg_sub.sql: one () -> { o: json { t: boolean, f: int8 }? }
 truth_grouped_sub.sql: one () -> { o: json { t: boolean | int64, i: boolean | int64, nt: boolean | int64, lk: boolean | int64, isn: boolean | int64, c: boolean, n: int64 }? }
 truth_grouped_top.sql: many () -> { o: json { t: boolean | int64, i: boolean | int64, nt: boolean | int64, bt: boolean | int64, lk: boolean | int64, isn: boolean | int64, c: boolean, mx: boolean?, n: int64 } }
-truth_split_sub.sql: one () -> { o: json { rl: boolean | int64, isn: boolean | int64, rx: boolean | int64, ns: boolean | int64, it: boolean | int64, ex: boolean | int64, ins: (boolean | int64)?, co: int64, if: int64, cs: 1 | 0, an: boolean | int64, xo: boolean | int64, nt: boolean | int64, c: int64 }? }
-truth_split_top.sql: many () -> { o: json { rl: boolean | int64, isn: boolean | int64, rx: boolean | int64, ns: boolean | int64, it: boolean | int64, ex: boolean | int64, ins: (boolean | int64)?, co: int64, if: int64, cs: 1 | 0, an: boolean | int64, xo: boolean | int64, nt: boolean | int64, jc: (boolean | int64)?, c: int64 } }
-truth_unsplit_grouped_sub.sql: one () -> { o: json { rl: boolean | int64, isn: boolean | int64, it: boolean | int64, co: int64, if: int64, a: (boolean | int64)[] }? }
+truth_split_sub.sql: one () -> { o: json { rl: boolean | int64, isn: boolean | int64, rx: boolean | int64, ns: boolean | int64, it: boolean | int64, ex: boolean | int64, ins: (boolean | int64)?, co: int64, if: 1 | 0, cs: 1 | 0, an: boolean | int64, xo: boolean | int64, nt: boolean | int64, c: int64 }? }
+truth_split_top.sql: many () -> { o: json { rl: boolean | int64, isn: boolean | int64, rx: boolean | int64, ns: boolean | int64, it: boolean | int64, ex: boolean | int64, ins: (boolean | int64)?, co: int64, if: 1 | 0, cs: 1 | 0, an: boolean | int64, xo: boolean | int64, nt: boolean | int64, jc: (boolean | int64)?, c: int64 } }
+truth_unsplit_grouped_sub.sql: one () -> { o: json { rl: boolean | int64, isn: boolean | int64, it: boolean | int64, co: int64, if: 1 | 0, a: (boolean | int64)[] }? }
 window_in_grouped_sub.sql: one () -> { o: json { r: uint64, s: any, l: any, c: any }? }
 with_sub.sql: one () -> { o: json { m: int32?, a: int32?[], k: string? }? }

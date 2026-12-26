@@ -117,6 +117,18 @@ impl Rows {
         [&self.old, &self.new].into_iter().flatten().find(|r| r.name == name)
     }
 
+    /// Whether a RETURNING list names the old or the new row anywhere, or a column that goes by its name.
+    pub fn names_one(&self, list: &[Node]) -> bool {
+        fn any(v: &Value, named: &dyn Fn(&str) -> bool) -> bool {
+            match v {
+                Value::Object(map) => map.iter().any(|(key, child)| (key == "ColumnRef" && child.pointer("/fields/0/node/String/sval").and_then(Value::as_str).is_some_and(named)) || any(child, named)),
+                Value::Array(items) => items.iter().any(|item| any(item, named)),
+                _ => false,
+            }
+        }
+        serde_json::to_value(list).map_or(true, |list| any(&list, &|name| self.named(name).is_some()))
+    }
+
     /// Whether `name`, the first field of a column reference, is for certain the new row (`true`)
     /// or the old one (`false`); `None` where it is neither for certain.
     pub fn row(&self, name: &str) -> Option<bool> {

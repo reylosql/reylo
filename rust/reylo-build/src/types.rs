@@ -924,7 +924,8 @@ impl Types {
             Kind::Decimal(_) => (self.decimal(label)?, Leaf::Plain),
             // A SET is its elements joined by commas, as MySQL sends them. Text is read through
             // `reylo::Exact`, which reads it whatever its collation, as sqlx 0.8 does not.
-            Kind::String(_) | Kind::Enum(_) | Kind::Literal(_) => (quote!(::std::string::String), Leaf::Exact),
+            Kind::String(_) => (quote!(::std::string::String), Leaf::Exact),
+            Kind::Enum(e) | Kind::Literal(e) => self.mysql(&e.ty, label)?,
             Kind::Array(_) if name == "set" => (quote!(::std::string::String), Leaf::Exact),
             Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
             // MySQL 9's VECTOR: packed little-endian f32 values. sqlx 0.8 rejects MySQL's 0xf2
@@ -1685,6 +1686,10 @@ impl Types {
         if members.iter().any(|m| matches!(m, SchemaMember::Kind("string", _))) {
             members.retain(|m| !matches!(m, SchemaMember::Literals(values) if values.iter().all(|v| v.is_string())));
         }
+        alike(&mut members);
+        if let Some(merged) = same_keys(&members) {
+            return Ok(self.schema_parts(&merged, label)?.map(|(ty, _)| (ty, null)));
+        }
         let ty = match members.as_slice() {
             // A number that may be an integer or a float, as SQLite writes an INTEGER column's value or
             // a sum: serde_json's Number, which holds either as it is written.
@@ -1925,6 +1930,48 @@ enum SchemaMember<'a> {
     Any,
 }
 
+/// A schema's keywords but `left`.
+fn without(schema: &serde_json::Map<String, serde_json::Value>, left: &[&str]) -> BTreeMap<String, serde_json::Value> {
+    schema.iter().filter(|(key, _)| !left.contains(&key.as_str())).map(|(key, value)| (key.clone(), value.clone())).collect()
+}
+
+/// Leaves one of the members that differ in the values they list alone: lists, and a type beside a list of
+/// its own values.
+fn alike(members: &mut Vec<SchemaMember>) {
+    let mut kept: Vec<SchemaMember> = Vec::with_capacity(members.len());
+    for member in members.drain(..) {
+        let same = kept.iter_mut().find(|known| match (&**known, &member) {
+            (SchemaMember::Literals(_), SchemaMember::Literals(_)) => true,
+            // Their `type` says whether each may be null too.
+            (SchemaMember::Kind(a, m), SchemaMember::Kind(b, n)) => a == b && without(m, &["enum", "type"]) == without(n, &["enum", "type"]),
+            _ => false,
+        });
+        match (same, member) {
+            (Some(SchemaMember::Literals(known)), SchemaMember::Literals(values)) => known.extend(values),
+            (Some(_), _) => {}
+            (None, member) => kept.push(member),
+        }
+    }
+    *members = kept;
+}
+
+/// Several objects of the same keys as one, each of whose values is what it is in any of them: the
+/// branches of a `case` build such objects, where what each knows of its row is all they differ in.
+fn same_keys(members: &[SchemaMember]) -> Option<serde_json::Value> {
+    let objects: Vec<_> = members.iter().map(|member| match member {
+        SchemaMember::Kind("object", m) => Some((*m, m.get("properties")?.as_object().filter(|p| !p.is_empty())?)),
+        _ => None,
+    }).collect::<Option<_>>()?;
+    let [(first, properties), rest @ ..] = objects.as_slice() else { return None };
+    if rest.is_empty() || rest.iter().any(|(m, p)| without(m, &["properties"]) != without(first, &["properties"]) || !p.keys().eq(properties.keys())) {
+        return None;
+    }
+    let mut merged = (*first).clone();
+    let each = properties.keys().map(|key| (key.clone(), serde_json::json!({ "anyOf": objects.iter().map(|(_, p)| &p[key]).collect::<Vec<_>>() }))).collect();
+    merged.insert("properties".into(), serde_json::Value::Object(each));
+    Some(serde_json::Value::Object(merged))
+}
+
 /// The Rust integer of the values an integer's JSON Schema admits: the one its width's format names,
 /// which the engine writes for an integer inside a document; else an `i64`, as a CHECK's schema
 /// reads, or a `u64` where its bounds need one; and a JSON number where they pass 64 bits.
@@ -2050,7 +2097,10 @@ pub fn enum_tokens(ident: &Ident, type_name: &str, values: &[String], more: Toke
 
 /// `reylo::Enum` for the enum `ident` of `values`, whose variants are named by [`names::variants`],
 /// and `reylo::HasLabel` for each value, so that a list's value casts into it. A Postgres enum
-/// type's `Id` is the type (`reylo::EnumId`), and a list's its values (`reylo::Labels`).
+/// type's `Id` is the type (`reylo::EnumId`), and a list's its values (`reylo::Labels`). Each value is
+/// named by its hash as a number, not by a call of `reylo::__private::label_hash`, which is the same: the
+/// compiler compares each two impls of a trait for one type, at once by two numbers and by evaluating a
+/// call otherwise, which took a list of 5,000 values most of a minute.
 pub fn enum_impl(ident: &Ident, type_name: &str, values: &[String]) -> TokenStream2 {
     let variants: Vec<Ident> = names::variants(values).iter().map(|v| format_ident!("{}", v)).collect();
     let id = if type_name.is_empty() {
@@ -2060,8 +2110,9 @@ pub fn enum_impl(ident: &Ident, type_name: &str, values: &[String]) -> TokenStre
         let hash = proc_macro2::Literal::u64_suffixed(enum_hash(type_name, values));
         quote!(::reylo::EnumId<#hash>)
     };
+    let hashes = values.iter().map(|value| label_hash(value));
     quote!(
-        #(impl ::reylo::HasLabel<{ ::reylo::__private::label_hash(#values) }> for #ident {
+        #(impl ::reylo::HasLabel<#hashes> for #ident {
             const VARIANT: Self = #ident::#variants;
         })*
         impl ::reylo::Enum for #ident {
@@ -2087,13 +2138,22 @@ pub fn enum_impl(ident: &Ident, type_name: &str, values: &[String]) -> TokenStre
 fn label_tree(values: &[String]) -> TokenStream2 {
     match values {
         [] => quote!(()),
-        [value] => quote!(::reylo::Label<{ ::reylo::__private::label_hash(#value) }>),
+        [value] => {
+            let hash = label_hash(value);
+            quote!(::reylo::Label<#hash>)
+        }
         _ => {
             let (first, rest) = values.split_at(values.len() / 2);
             let (first, rest) = (label_tree(first), label_tree(rest));
             quote!((#first, #rest))
         }
     }
+}
+
+/// The hash that names a value of a list as a type (`reylo::Label`), as `reylo::__private::label_hash`
+/// computes it.
+fn label_hash(value: &str) -> proc_macro2::Literal {
+    proc_macro2::Literal::u64_suffixed(enum_hash(value, &[]))
 }
 
 /// FNV-1a over the type's name and each value, each ended by a zero byte: the same for every Rust
@@ -2329,10 +2389,30 @@ mod tests {
     }
 
     #[test]
+    fn objects_of_the_same_keys_are_one_struct() {
+        let object = |properties: serde_json::Value| {
+            let required: Vec<String> = properties.as_object().unwrap().keys().cloned().collect();
+            json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
+        };
+        // As a `case` builds, whose branches each know one kind, and which of the others is there.
+        let comment = object(json!({ "kind": { "enum": ["comment"] }, "body": { "type": "string" }, "to": { "type": ["integer", "null"], "format": "int32" }, "n": { "type": "integer", "format": "int32", "enum": [1] } }));
+        let follow = object(json!({ "kind": { "enum": ["follow"] }, "body": { "type": ["string", "null"] }, "to": { "type": "integer", "format": "int32" }, "n": { "type": "integer", "format": "int32" } }));
+        let (ty, items) = checked(json!({ "anyOf": [comment, follow, { "type": "null" }] }));
+        assert_eq!(ty, "::reylo::sqlx::types::Json<::core::option::Option<Prefs>>");
+        for field in ["pubkind:::std::string::String", "pubbody:::core::option::Option<::std::string::String>", "pubto:::core::option::Option<i32>", "pubn:i32"] {
+            assert!(items[0].contains(field), "{field}: {}", items[0]);
+        }
+        // Another key, and a value of another kind under one key.
+        assert_eq!(checked(json!({ "anyOf": [comment, object(json!({ "kind": { "enum": ["like"] } }))] })).0, "::reylo::serde_json::Value");
+        let (_, items) = checked(json!({ "anyOf": [object(json!({ "id": { "type": "string" } })), object(json!({ "id": { "type": "integer" } }))] }));
+        assert!(items[0].contains("pubid:::reylo::serde_json::Value"), "{}", items[0]);
+    }
+
+    #[test]
     fn a_lists_labels_are_a_balanced_tree_in_order() {
         let values: Vec<String> = (0..200).map(|i| format!("v{i}")).collect();
         let tree = super::label_tree(&values).to_string();
-        // Each pair opens one parenthesis and each label's hash call one more.
+        // Each pair opens one parenthesis.
         let (mut depth, mut deepest) = (0usize, 0usize);
         for c in tree.chars() {
             match c {
@@ -2344,11 +2424,11 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(deepest, 8 + 1, "{tree}");
-        let quoted: Vec<String> = values.iter().map(|v| format!("\"{v}\"")).collect();
-        let positions: Vec<usize> = quoted.iter().map(|q| tree.find(q.as_str()).unwrap_or_else(|| panic!("{q} is missing"))).collect();
+        assert_eq!(deepest, 8, "{tree}");
+        let positions: Vec<usize> = values.iter().map(|v| tree.find(&super::label_hash(v).to_string()).unwrap_or_else(|| panic!("{v} is missing"))).collect();
         assert!(positions.windows(2).all(|p| p[0] < p[1]), "{tree}");
-        assert_eq!(super::label_tree(&values[..1]).to_string(), quote!(::reylo::Label<{ ::reylo::__private::label_hash("v0") }>).to_string());
+        // `reylo::__private::label_hash`, whose own test holds it to the same, which modules written before name.
+        assert_eq!(super::label_tree(&["".into()]).to_string(), quote!(::reylo::Label<0xaf63_bd4c_8601_b7dfu64>).to_string().replace("0xaf63_bd4c_8601_b7dfu64", &format!("{}u64", 0xaf63_bd4c_8601_b7dfu64)));
         assert_eq!(super::label_tree(&[]).to_string(), "()");
     }
 

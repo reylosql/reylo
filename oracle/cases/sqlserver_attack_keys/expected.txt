@@ -10,7 +10,7 @@ dollar_identity.sql: many () -> { n: int }
 dollar_identity_bracketed.sql: at_most_one () -> { n: int }
 fetch_one.sql: at_most_one () -> { id: int }
 group_by_empty.sql: many () -> { c: int? }
-having_fromless.sql: at_most_one () -> { a: int }
+having_fromless.sql: at_most_one () -> { a: int(1) }
 identitycol.sql: many () -> { n: int }
 identitycol_bracketed.sql: at_most_one () -> { n: int }
 idk_default.sql: many () -> { id: int }
@@ -19,13 +19,13 @@ idk_synonym_insert.sql: at_most_one (id: int, v: int) -> { id: int }
 idk_view_insert.sql: at_most_one (id: int, v: int) -> { id: int }
 merge_trig.sql: many (id: int) -> { n: int? }
 offset_count.sql: at_most_one () -> { c: int }
-offset_fromless.sql: at_most_one () -> { a: int }
+offset_fromless.sql: at_most_one () -> { a: int(1) }
 soft_by_k.sql: many (k: int) -> { id: int }
 soft_by_k_live.sql: at_most_one (k: int) -> { id: int }
 table_bracketed.sql: at_most_one () -> { id: int }
 table_variable.sql: many () -> { id: int }
 top0_count.sql: at_most_one () -> { c: int }
-top0_fromless.sql: at_most_one () -> { a: int }
+top0_fromless.sql: at_most_one () -> { a: int(1) }
 top0_percent_count.sql: at_most_one () -> { c: int }
 top_param_count.sql: at_most_one (n: bigint) -> { c: int }
 top_percent.sql: many () -> { id: int }

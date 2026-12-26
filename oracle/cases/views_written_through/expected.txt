@@ -1,11 +1,11 @@
-delete_through_filter.sql: many (id: int4) -> { id: int4, title: text(¬NUL), published_at: timestamptz, status: text(¬NUL) }
+delete_through_filter.sql: many (id: int4) -> { id: int4, title: text(¬NUL), published_at: timestamptz, status: text(¬NUL, 'draft' | 'live') }
 insert_also_ruled.sql: many (id: int4, note: text(¬NUL)) -> { id: int4, note: text(¬NUL), state: text(¬NUL, 'new' | 'paid') }
 insert_instead_of.sql: at_most_one (id: int4) -> { id: int4?, body: text(¬NUL)?, kind: text(¬NUL)?, n: int4? }
 insert_ruled.sql: many (id: int4, name: text(¬NUL)) -> { id: int4?, name: text(¬NUL)? }
 insert_star.sql: many (id: int4, title: text(¬NUL)) -> { id: int4?, title: text(¬NUL)?, published_at: timestamptz?, status: text(¬NUL)? }
 insert_through_filter.sql: many (id: int4, title: text(¬NUL)) -> { id: int4?, title: text(¬NUL)?, published_at: timestamptz?, status: text(¬NUL)? }
 merge_through_filter.sql: many (id: int4) -> { published_at: timestamptz? }
-read.sql: at_most_one (id: int4) -> { id: int4, title: text(¬NUL), published_at: timestamptz, status: text(¬NUL) }
+read.sql: at_most_one (id: int4) -> { id: int4, title: text(¬NUL), published_at: timestamptz, status: text(¬NUL, 'draft' | 'live') }
 table_itself.sql: one (id: int4, title: text(¬NUL)) -> { id: int4, title: text(¬NUL), published_at: timestamptz?, status: text(¬NUL, 'draft' | 'live') }
 update_instead_of.sql: at_most_one (body: text(¬NUL), id: int4) -> { body: text(¬NUL)?, kind: text(¬NUL)? }
 update_old_new.sql: many (id: int4) -> { was: timestamptz?, now: timestamptz? }

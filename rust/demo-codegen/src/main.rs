@@ -29,6 +29,12 @@ async fn main() -> Result<(), sqlx::Error> {
     let same: reports::Mood = bob;
     let sad = reports::sad_users::Query { mood: same }.run(&pool).await?;
     println!("4. shared enum   {moods:?} {sad:?}");
+    // One whose `where` leaves a single label gives the same type, with every variant.
+    let ada: reports::Mood = reports::cheerful::Query.run(&pool).await?[0].mood;
+    assert!(match ada {
+        reports::Mood::Ok => moods[0].mood == Some(ada),
+        reports::Mood::Sad => false,
+    });
 
     // ipnet's type, as the crate's reylo feature picks, which a build script reads from Cargo.
     use reylo::sqlx::types::ipnet::IpNet;

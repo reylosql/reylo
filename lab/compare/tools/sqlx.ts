@@ -2,16 +2,14 @@
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { Kind } from "../probes.ts";
-import { failed, gitDelta, gitInit, rewrite, sh, workdir, type Answer, type Tool, type TypedValue } from "./lib.ts";
+import { CARGO_PATH, failed, gitDelta, gitInit, rewrite, sh, workdir, type Answer, type Tool, type TypedValue } from "./lib.ts";
 
 const here = import.meta.dirname;
 const target = resolve(here, "../.out/target");
-// Homebrew's own cargo comes first on a Mac unless rustup's is named.
-const PATH = existsSync("/opt/homebrew/opt/rustup/bin") ? `/opt/homebrew/opt/rustup/bin:${process.env.PATH}` : process.env.PATH!;
-const version = "0.9.0";
+const version = /^sqlx = \{ version = "=([^"]+)"/m.exec(readFileSync(join(here, "sqlx-describe/Cargo.toml"), "utf8"))![1];
 
 function build() {
-  const r = sh("cargo", ["build", "--release", "--manifest-path", join(here, "sqlx-describe/Cargo.toml")], { env: { PATH, CARGO_TARGET_DIR: target }, timeout: 1_800_000 });
+  const r = sh("cargo", ["build", "--release", "--manifest-path", join(here, "sqlx-describe/Cargo.toml")], { env: { PATH: CARGO_PATH, CARGO_TARGET_DIR: target }, timeout: 1_800_000 });
   if (r.status !== 0) throw new Error(`sqlx-describe failed to build:\n${r.all}`);
 }
 function kindOf(t: string): Kind {
@@ -32,9 +30,9 @@ function checkOption(url: string): { accepted: boolean; wrote: string[] } {
   cpSync(join(here, "sqlx-check"), dir, { recursive: true });
   const lock = join(here, "sqlx-describe/Cargo.lock");
   if (existsSync(lock)) copyFileSync(lock, join(dir, "Cargo.lock"));
-  sh("cargo", ["generate-lockfile"], { cwd: dir, env: { PATH } });
+  sh("cargo", ["generate-lockfile"], { cwd: dir, env: { PATH: CARGO_PATH } });
   gitInit(dir);
-  const r = sh("cargo", ["check"], { cwd: dir, env: { PATH, CARGO_TARGET_DIR: target, DATABASE_URL: url, SQLX_OFFLINE: "false" }, timeout: 1_800_000 });
+  const r = sh("cargo", ["check"], { cwd: dir, env: { PATH: CARGO_PATH, CARGO_TARGET_DIR: target, DATABASE_URL: url, SQLX_OFFLINE: "false" }, timeout: 1_800_000 });
   return { accepted: r.status === 0, wrote: gitDelta(dir) };
 }
 

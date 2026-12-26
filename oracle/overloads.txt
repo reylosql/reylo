@@ -324,6 +324,7 @@ function chr(integer) returns text
 function clock_timestamp() returns timestamp with time zone
 function concat("any") returns text, not strict
 function concat_ws(text, "any") returns text, not strict
+function convert_from(bytea, name) returns text
 function convert_to(text, name) returns bytea
 function count("any") returns bigint, aggregate, not strict
 function count() returns bigint, aggregate, not strict
@@ -589,6 +590,7 @@ function pg_advisory_xact_lock_shared(integer, integer) returns void  # no value
 function pg_backend_pid() returns integer
 function pg_backup_start_time() returns timestamp with time zone  # not read: NULL where no backup runs; PostgreSQL 14's alone
 function pg_client_encoding() returns name
+function pg_column_size("any") returns integer
 function pg_conf_load_time() returns timestamp with time zone
 function pg_control_checkpoint() returns record  # not read: returns a row
 function pg_control_init() returns record  # not read: returns a row
@@ -706,6 +708,7 @@ function rtrim(bytea, bytea) returns bytea
 function rtrim(text) returns text
 function rtrim(text, text) returns text
 function session_user() returns name  # not read: written as a keyword, which the rules read as an SQL value function
+function set_config(text, text, boolean) returns text, not strict  # a NULL value resets the setting, and the call answers what it leaves
 function sha224(bytea) returns bytea
 function sha256(bytea) returns bytea
 function sha384(bytea) returns bytea

@@ -18,7 +18,7 @@ add_setof.sql: one (sku: text(¬NUL)) -> { id: int8, sku: text(¬NUL), qty: int4
 add_unless_there.sql: at_most_one (sku: text(¬NUL)) -> { id: int8, sku: text(¬NUL), note: text(¬NUL)? }
 add_with.sql: one (sku: text(¬NUL)) -> { id: int8, label: text(¬NUL) }
 add_with_beside_table.sql: many (sku: text(¬NUL)) -> { id: int8?, x: int4? }
-add_with_beside_with.sql: many (sku: text(¬NUL)) -> { id: int8?, x: int4 }
+add_with_beside_with.sql: many (sku: text(¬NUL)) -> { id: int8?, x: int4(1) }
 archive.sql: at_most_one (id: int8) -> { id: int8, sku: text(¬NUL), note: text(¬NUL)? }
 argument_calls.sql: one (sku: text(¬NUL), qty: int4) -> { id: int8, sku: text(¬NUL), note: text(¬NUL)? }
 argument_calls_a_write.sql: one () -> { id: int8, sku: text(¬NUL), note: text(¬NUL)? }
@@ -30,7 +30,7 @@ argument_default_calls.sql: one (by: text(¬NUL)) -> { id: int8, at: timestamptz
 argument_may_be_null.sql: one (by: text(¬NUL)) -> { id: int8, by: text(¬NUL)? }
 beside_a_followed_write.sql: many (id: int8) -> { id: int8, f: int8? }
 beside_a_read.sql: at_most_one (id: int8, sku: text(¬NUL)) -> { note: text(¬NUL)?, id: int8, a: int8 }
-beside_a_with_of_its_name.sql: many (id: int8) -> { id: int8, x: int4, a: int8? }
+beside_a_with_of_its_name.sql: many (id: int8) -> { id: int8, x: int4(1), a: int8? }
 beside_another.sql: one () -> { a: int8, b: int8 }
 beside_two_of_a_name.sql: many (id: int8) -> { id: int8, a: int8?, b: int8? }
 change.sql: at_most_one (id: int8, qty: int4) -> { id: int8, qty: int4, note: text(¬NUL)? }
@@ -78,5 +78,5 @@ strict_row_null.sql: one () -> { id: int8?, sku: text(¬NUL)? }
 strict_row_param.sql: one (sku: text(¬NUL)) -> { id: int8, sku: text(¬NUL) }
 through_a_function.sql: many (sku: text(¬NUL)) -> { id: int8? }
 two_statements.sql: many (sku: text(¬NUL)) -> { id: int8? }
-with_of_the_tables_name.sql: one (sku: text(¬NUL), qty: int4) -> { id: int8, one: int4 }
+with_of_the_tables_name.sql: one (sku: text(¬NUL), qty: int4) -> { id: int8, one: int4(1) }
 with_recursive_caller.sql: many (sku: text(¬NUL), qty: int4) -> { id: int8, v: int4 }

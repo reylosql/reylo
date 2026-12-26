@@ -75,7 +75,7 @@ pub struct Report {
 }
 
 /// The REAL of extreme magnitude a SQLite pool holds in the edge state ([`sqlite_pool`]).
-const SQLITE_REAL_EDGE: f64 = 1e19;
+pub(crate) const SQLITE_REAL_EDGE: f64 = 1e19;
 
 /// A seeded state: the edge state holds every pool whole, the plain state leaves out the values of
 /// extreme magnitude, and the empty state holds no row in any table.

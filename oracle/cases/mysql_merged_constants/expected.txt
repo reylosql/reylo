@@ -3,9 +3,9 @@ all_counted.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 computed.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 computed_from_rows.sql: many () -> { id: int, user_id: int, m: bigint }
 counted_between.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
-distinct_found.sql: many () -> { id: int, user_id: int, found: int }
+distinct_found.sql: many () -> { id: int, user_id: int, found: int(1) }
 folded_alias.sql: many () -> { id: int, É: bigint | int? }
-generated_157.sql: many () -> { c0: boolean(true), c1: varchar?, c2: bigint, c3: bigint }
+generated_157.sql: many () -> { c0: boolean(true), c1: varchar('c')?, c2: bigint, c3: bigint }
 inner_join_on.sql: many () -> { id: int, user_id: int?, m: bigint | int?, w: int }
 is_null_folded.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 isnull_call.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
@@ -51,7 +51,7 @@ view_reads_rows.sql: many () -> { id: int, user_id: int | bigint, size: bigint }
 view_value_for_null_row.sql: many () -> { id: int, user_id: int | bigint?, day: text? }
 volatile.sql: many () -> { id: int, v: int | bigint? }
 windowed.sql: many () -> { id: int, user_id: int, m: bigint }
-windowed_case.sql: many () -> { id: int, user_id: int, m: int }
+windowed_case.sql: many () -> { id: int, user_id: int, m: int(1 | 0) }
 windowed_in.sql: many () -> { id: int, user_id: int, m: int }
 with_case.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 with_names_itself.sql: many () -> { m: int | bigint? }

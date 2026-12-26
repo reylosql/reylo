@@ -1,0 +1,1 @@
+select case when random() > 0 and paid_at is not null then json_object('at', paid_at) end as at, case when random() > 0 then paid_at when paid_at is not null then paid_at else 'none' end as maybe from invoices

@@ -1,0 +1,1 @@
+select case when paid_at is not null then case when note is not null then json_object('at', paid_at, 'note', note) else json_object('at', paid_at) end else json_object('note', note) end as at from invoices

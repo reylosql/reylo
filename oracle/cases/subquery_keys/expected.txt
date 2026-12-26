@@ -61,7 +61,7 @@ union_across_tables.sql: at_most_one (id: int8) -> { id: int8 }
 union_all.sql: many (id: int8) -> { id: int8 }
 union_distinct.sql: at_most_one (id: int8) -> { id: int8 }
 union_no_base.sql: many (id: int8) -> { id: int8 }
-values_list.sql: many (id: int4) -> { id: int4 }
+values_list.sql: many (id: int4) -> { id: int4(1) }
 view.sql: at_most_one (id: int8) -> { id: int8, title: text(¬NUL) }
 view_beside_with.sql: at_most_one (id: int8) -> { title: text(¬NUL) }
 view_column_list.sql: at_most_one (id: int8) -> { post_id: int8, headline: text(¬NUL) }

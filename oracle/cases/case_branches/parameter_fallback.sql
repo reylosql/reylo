@@ -1,0 +1,1 @@
+select id, case when (case when status = 'paid' then note else :fallback end) is not null then note else 'none' end as shown, case when (case status when 'paid' then note else :fallback end) = 'x' then jsonb_build_object('note', note) end as nested from invoices

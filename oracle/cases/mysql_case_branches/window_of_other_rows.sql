@@ -1,0 +1,1 @@
+select id, case when lag(note) over (order by id) is not null then lag(note) over (order by id desc) else 'none' end as other_order, case when max(note) over () is not null then max(note) over (partition by status) else 'none' end as other_rows from invoices

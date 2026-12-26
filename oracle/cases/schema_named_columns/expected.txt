@@ -1,0 +1,13 @@
+check_held.sql: many () -> { paid_at: timestamptz }
+correlated.sql: at_most_one (id: int4) -> { id: int4, last: int4? }
+delete.sql: at_most_one (id: int4) -> { note: text(¬NUL) }
+hidden_by_an_alias.sql: many (id: int4) -> { last: int4? }
+joined.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL), email: text(¬NUL) }
+json.sql: at_most_one (id: int4) -> { doc: json { name: string, note: string } }
+narrowed.sql: many () -> { note: text(¬NUL), same: text(¬NUL), whole: text(¬NUL) }
+narrowed_whole.sql: many () -> { whole: text(¬NUL) }
+pinned.sql: at_most_one (id: int4) -> { name: text(¬NUL) }
+star.sql: at_most_one (id: int4) -> { id: int4, name: text(¬NUL), note: text(¬NUL)?, plan: text(¬NUL, 'free' | 'pro'), paid_at: timestamptz? }
+two_schemas.sql: many (id: int4) -> { name: text(¬NUL), note: text(¬NUL)? }
+update_from.sql: at_most_one (id: int4, note: text(¬NUL)) -> { name: text(¬NUL), note: text(¬NUL)? }
+upsert.sql: one (id: int4, name: text(¬NUL)) -> { name: text(¬NUL) }

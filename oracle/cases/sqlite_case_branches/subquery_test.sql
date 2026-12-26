@@ -1,0 +1,1 @@
+select case when exists (select 1 from orders o where o.invoice_id = i.id) and i.paid_at is not null then json_object('at', i.paid_at) end as at, case when (select o.invoice_id from orders o order by random() limit 1) is not null then (select o.invoice_id from orders o order by random() limit 1) else 0 end as again from invoices i

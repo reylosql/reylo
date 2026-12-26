@@ -2,7 +2,7 @@ all_columns.sql: many () -> { id: int, tiny: tinyint?, small: smallint?, medium:
 arithmetic.sql: many () -> { plus: bigint?, times: bigint?, divided: decimal?, quotient: bigint?, remainder: bigint?, negated: bigint?, doubled: decimal?, f1: double?, n15: decimal?, d1: double?, narrow: bigint | int?, below: bigint | int? }
 binary_columns.sql: many () -> { b: binary(=3)?, vb: varbinary(≤8)?, tb: blob(≤255)?, bl: blob(≤65535)?, mb: blob(≤16777215)?, lb: blob(≤4294967295)?, bits: bit(boolean[8])?, one_bit: bit(boolean[1])?, pt: point? }
 casts.sql: many () -> { c: varchar?, s: bigint?, u: bigint?, n: decimal?, d: double?, f: float?, day: date?, at: datetime?, t: time?, y: year?, j: json?, b: varbinary?, wj: json? }
-conditional.sql: many () -> { i: decimal?, c: varchar?, co: decimal?, ifn: varchar?, nf: int | bigint?, g: decimal?, l: bigint?, dt: datetime?, dtt: datetime?, dv: varchar?, wj: text?, gd: datetime?, fw: double?, tb2: bigint?, ub2: bigint? }
+conditional.sql: many () -> { i: decimal?, c: varchar, co: decimal?, ifn: varchar?, nf: int | bigint?, g: decimal?, l: bigint?, dt: datetime?, dtt: datetime?, dv: varchar?, wj: text?, gd: datetime?, fw: double?, tb2: bigint?, ub2: bigint? }
 decimal_columns.sql: many () -> { price: decimal(10,2)?, exact: decimal(40,20)?, f: float?, d: double? }
 delete_by_key.sql: none (id: int32) -> {  }
 delete_join.sql: none (v: varchar) -> {  }

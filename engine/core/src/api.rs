@@ -239,6 +239,10 @@ pub struct Param {
     /// record's fields ([`crate::structured`]), which the run time checks each value against.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<Member>,
+    /// The values the CHECKs list of the column the parameter is compared with, where it is used for
+    /// nothing else: what its type is limited to once every use is read ([`crate::uses`]).
+    #[serde(skip)]
+    pub compared: Option<Vec<crate::literal::Literal>>,
 }
 
 /// A structured parameter's member as its column list writes it.
@@ -255,7 +259,7 @@ pub struct Member {
 impl Param {
     /// A parameter of `ty`, with nothing else known of it.
     pub fn new(name: impl Into<String>, ty: Type) -> Param {
-        Param { name: name.into(), ty, identity: None, nullable: false, optional: false, comment: None, schema: None, cast: None, bind_length: None, delimiter: None, members: Vec::new() }
+        Param { name: name.into(), ty, identity: None, nullable: false, optional: false, comment: None, schema: None, cast: None, bind_length: None, delimiter: None, members: Vec::new(), compared: None }
     }
 
     /// The parameter as the format writes it.
@@ -290,17 +294,24 @@ pub struct Column {
     /// a type the analysis read. The format's field leaves it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub described: Option<String>,
+    /// The column's type before a test of the statement left out some of the values it lists
+    /// (`status = 'live'`): the one another statement that reads the column gives it, which a type named
+    /// after the column takes. Not part of RTD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole: Option<Type>,
 }
 
 impl Column {
     /// A column of `ty`, with nothing else known of it.
     pub fn new(name: impl Into<String>, ty: Type, nullable: bool) -> Column {
-        Column { name: name.into(), ty, identity: None, nullable, comment: None, delimiter: None, described: None }
+        Column { name: name.into(), ty, identity: None, nullable, comment: None, delimiter: None, described: None, whole: None }
     }
 
-    /// The column as the format writes it: a field of the result's record.
+    /// The column as the format writes it: a field of the result's record. An enum type is one
+    /// type in every statement, by its label, so it has every value here, whichever a test left out.
     pub fn descriptor(&self) -> types::Field {
-        types::Field { comment: self.comment.clone(), ..types::Field::new(self.name.clone(), self.ty.clone(), self.nullable) }
+        let ty = self.whole.as_ref().filter(|whole| whole.label.is_some() && whole.list().is_some()).unwrap_or(&self.ty);
+        types::Field { comment: self.comment.clone(), ..types::Field::new(self.name.clone(), ty.clone(), self.nullable) }
     }
 }
 

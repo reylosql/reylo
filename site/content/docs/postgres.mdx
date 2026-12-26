@@ -457,9 +457,10 @@ Inside JSON, a `numeric` keeps its exact digits as a string, or uses your [`deci
 | A 64-bit integer past 2^53 | an error naming its column, since `JSON.parse` rounds it |
 | An integer past 2^53 in a column a JSON Schema `CHECK` holds | the same error; read its digits with `payload ->> 'big'` |
 | A number past 2^53 where such an integer may stand too, as in two members of a `oneOf` | the same error, since it may be that integer rounded |
-| A 64-bit integer beside a float, or a `numeric` read as a number | an error naming its column for magnitudes from 2^53 through 2^63, either sign, since it may be that integer rounded; cast to text to read it exactly |
-| Every `numeric` in an object union where any key pairs a `numeric` with an integer, a float, or (under a `decimal` codec) plain text | a JavaScript `number` for finite values (may round), or `"NaN"`, `"Infinity"`, or `"-Infinity"` for non-finite values, including `numeric`s under unshared keys; cast them to text to keep exact digits (formatted text like `uuid`, dates, or email does not trigger this) |
-| A number past 2^53 in untyped JSON, or where a JSON Schema says `"number"` | rounded by `JSON.parse` |
+| A 64-bit integer beside a float | an error naming its column for magnitudes from 2^53 through 2^63, either sign, since it may be that integer rounded; cast to text to read it exactly |
+| A number that shares a key with a `numeric`, as `'value', 5` in one branch of a `case` and `'value', price` in another | its digits too: `5` is `"5"` |
+| A `numeric` that shares a key with untyped JSON, or under a `decimal` codec with another object's plain text | a number, or an error naming its column where that wouldn't keep its digits; cast it to text to read it exactly |
+| A number with more digits than JavaScript keeps, in untyped JSON such as `to_jsonb(price)`, or where a JSON Schema says `"number"` | rounded by `JSON.parse`; cast it to text to read every digit |
 | `timestamptz` | the session's time zone, not UTC |
 | `bytea` | its text in `bytea_output`, hex by default (octal escapes under `escape`) |
 | `oid` | text |
@@ -695,6 +696,22 @@ from events
 
 Postgres enforces a `CHECK` constraint on every `UPDATE` to a row, even on unrelated columns and while `NOT VALID`. To change a schema on live traffic, widen it with `anyOf` first and deploy readers accepting both shapes. Switch all writers to the new shape, backfill old rows and tighten the check later. Reylo ignores a `NOT VALID` `CHECK` when inferring types until it validates.
 
+**A JSON Schema in a domain**
+
+Postgres reads a table's `CHECK` again for every statement, but a domain's once per connection. Put a large schema in a domain for faster inserts:
+
+```sql
+create domain webhook_payload as jsonb
+  check (jsonb_matches_schema('{ … }', value));
+
+create table webhooks (
+  id bigserial primary key,
+  payload webhook_payload not null
+);
+```
+
+The inferred types stay the same. Switching an existing column to a domain rewrites its table.
+
 **Values your query writes**
 
 Text, numbers, booleans, and `null` you write into JSON are typed as themselves. A `numeric` like `1.50` is still a `string`.
@@ -825,6 +842,12 @@ A `vector` or `halfvec` comes back as a `number[]`, and a parameter of either ta
 
 An enum is typed as the union of its labels. So is a `text` column whose `CHECK` limits it to a list, as `kind in ('click', 'key')`. A `text[]` column held within a list by `tags <@ array['a', 'b']` is an array of that union. A domain is typed as its base type.
 
+An integer column limited by `check (rating in (1, 2, 3))` is a union of those numbers in a result. A parameter written to it is still a `number`.
+
+A `where` like `kind = 'click'` narrows an enum or a checked column to the values it keeps. A value inside JSON your query builds keeps them all, unless a `case` branch leaves only one.
+
+A parameter compared with a checked column takes its values too, as in `kind = :kind`, `kind in (:a, :b)`, or `kind = any(:kinds)`. If you also use the parameter for something else in the query, compare it by order (`kind > :kind`), or cast it as `:kind::text`, it takes any string.
+
 <Pairs>
 
 - `'{admin,member}'::user_role[]` → `[ "admin", "member" ]`
@@ -951,6 +974,7 @@ Each column can be null unless Reylo can tell it [never is](/docs?example=left-j
 - **Casting a timestamp to `time` or `timetz`** can return null. An infinite timestamp has no time of day.
 - **Computed fields on a left join.** Testing `p.f` in `where` when `p` has no column `f` calls the function `f(p)`. A function can still return a value for a missing row, so the joined table's columns stay nullable.
 - **Check constraints.** A column is non-null wherever a check would fail if it were null. With `check (kind <> 'service' or name is not null)`, `name` is non-null under `where kind = 'service'`. The same goes for `check ((kind = 'service') = (name is not null))`, and for `check (kind = 'circle' and radius is not null or kind = 'square' and side is not null)`. Write the kind as a literal, since Reylo doesn't know a parameter's value. A check still marked `not valid` doesn't count.
+- **Case branches.** A branch reads its columns as `where` would on its `when`, once every earlier `when` failed. After `when note is null`, `note` is non-null in the `else`. A `case` with no `else` is non-null when its `when`s name every value of a `not null` enum or checked column.
 - **Your own operators, casts and functions** tell Reylo nothing, and neither do an extension's. Their results may be null. To say a value is never null, write `coalesce(x, …)` or `where x is not null`.
 
 ## Cardinality
@@ -958,7 +982,7 @@ Each column can be null unless Reylo can tell it [never is](/docs?example=left-j
 Reylo infers [how many rows](/docs?example=unique-keys#inference) a query returns. On Postgres:
 
 - **Unique indexes on an expression** count when the query compares the same expression, cast included.
-- **Partial unique indexes** count only when the `where` includes the index's condition.
+- **Partial unique indexes** count only when the `where` includes the index's condition. An index `where status in ('open', 'paid')` counts under `status = 'open'` too.
 - **A key compared with a converted value** finds one row, as in `where hash = decode(:hash, 'hex')` or `where ip = :ip::inet`.
 - **A key type your database converts** with a cast of its own, such as `create cast (text as int) with inout as implicit`, counts beside a parameter or a value cast to that type. Beside another expression, the query can return an array. In `where code = abs(:n::int)`, the keys `'01'` and `'1'` both equal `1`.
 - **A fallback for a missing row** can match a second key. After `left join members m on m.team = t.id and m.id = 10`, the condition `t.id = coalesce(m.team, 1)` can find two teams, so the query returns an array. With a plain `t.id = m.team` it returns a row or `null`.
@@ -1000,7 +1024,7 @@ A parameter accepts the same values `.run()` returns for its type. You can pass 
 | `bytea` | `Uint8Array` |
 | An array | an array of its element's parameter type, without `null` |
 | An enum | the union of its labels |
-| `text`, `varchar` a `CHECK` limits to a list | the union of the list, written into the column with no cast |
+| `text`, `varchar` a `CHECK` limits to a list | the union of the list, written into the column or compared with it by `=`, `<>`, or `in`, with no cast |
 | pgvector's `vector`, `halfvec` | `number[]` |
 | `hstore` | an object whose values are strings or `null` |
 | A row value, a geometric type, a range | the object `.run()` returns for it |

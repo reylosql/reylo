@@ -1,0 +1,1 @@
+select coalesce(case when mood in ('glad', 'sad') then jsonb_agg(id) end, '[]'::jsonb) as ids, jsonb_build_object('by_id', coalesce(case when mood in ('glad', 'sad') then jsonb_object_agg(id, kind) end, '{}'), 'stripped', coalesce(jsonb_strip_nulls(case when mood in ('glad', 'sad') then jsonb_agg(id) end), '[]')) as nested from activity group by mood

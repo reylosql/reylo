@@ -46,7 +46,7 @@ subquery_in_object.sql: many () -> { doc: jsonb { id: int64, costs: ((number(dec
 subquery_outer.sql: many () -> { id: int8, doc: jsonb { names: string[] } } key (id)
 subquery_outer_grouped.sql: many () -> { doc: jsonb { t: string, names: string[]? }? }
 subquery_own.sql: many () -> { id: int8, costs: json (number(decimal) | 'NaN')[]? } key (id)
-values_rows.sql: one () -> { ns: json int32[], strict_ns: json int32[] }
+values_rows.sql: one () -> { ns: json 1[], strict_ns: json 1[] }
 window_filter.sql: many () -> { ids: json int64[]? }
 window_frames.sql: many () -> { id: int8, around: json string?[], next: json string[]?, quantities: jsonb int64[] } key (id)
 window_input.sql: one () -> { counts: json int64[] }

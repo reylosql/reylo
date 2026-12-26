@@ -1,0 +1,1 @@
+select i.id, (select json_group_array(case when i.status = 'paid' then json_object('id', o.id, 'total', o.total, 'at', i.paid_at) else json_object('id', o.id) end) from orders o where o.invoice_id = i.id) as orders from invoices i

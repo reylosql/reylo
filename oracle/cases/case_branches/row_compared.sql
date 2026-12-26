@@ -1,0 +1,1 @@
+select case (p.city, p.zip) when (l.city, l.zip) then l.id else 0 end as place, case (l.id, l.person_id) when (null::int, null::int) then l.id else 0 end as none, case when (p.city, p.zip) = (l.city, l.zip) then l.id else 0 end as by_field from people p left join places l on l.person_id = p.id

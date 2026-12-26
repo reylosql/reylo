@@ -1,0 +1,1 @@
+select case when rand() < 2 and paid_at is not null then json_object('at', paid_at) end as at, case when rand() < 0.5 then paid_at when paid_at is not null then paid_at else now() end as maybe from invoices

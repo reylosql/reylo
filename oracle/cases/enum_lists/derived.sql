@@ -1,0 +1,1 @@
+with paid as (select id, cs, es from invoices where cs = 'paid' and es = 'paid') select p.cs, p.es, x.es as again from paid p join (select id, es from invoices where es in ('paid', 'open')) x using (id)

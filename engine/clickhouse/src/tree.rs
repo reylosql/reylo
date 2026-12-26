@@ -5,7 +5,7 @@
 //! their column.
 //!
 //! How many rows: ClickHouse enforces no unique key, a primary key being a sort key, so no
-//! `WHERE id = …` bounds a result. Two things do:
+//! `WHERE id = …` bounds a result. Three things do:
 //!
 //! - `LIMIT 1`, written as a number, which the tree gives as a constant with nothing under it: at
 //!   most one row. A limit the server folded from an expression is none the statement fixes: a
@@ -20,9 +20,13 @@
 //!   drops rows (`empty_result_for_aggregation_by_empty_set`, `limit`, `offset`,
 //!   `additional_result_filter`): at most one row. One that names `distributed_group_by_no_merge`
 //!   leaves each shard's rows unmerged, and bounds nothing.
+//! - No `FROM`: one row, the one of `system.one`, which the tree names in the table's place. What
+//!   lifts an aggregate's bound or may drop its row does so here too, and so does a `GROUP BY`; a
+//!   `WHERE` may drop the row, and an `arrayJoin` in one makes several of it.
 //!
-//! The tree's text is the server's to change, so what is not recognized proves nothing, and a
-//! tree that does not read as one ([`Tree::read`]) proves nothing at all.
+//! The tree's text is the server's to change, so what is not recognized proves nothing, a clause of
+//! the query's own included ([`CLAUSES`]), and a tree that does not read as one ([`Tree::read`])
+//! proves nothing at all.
 //!
 //! A parameter is written into what the server is asked as a stand-in of the engine's own, whose
 //! type's name carries a comment that numbers the placeholder (`CAST(1, 'UInt8 /*reylo 3*/')`,
@@ -82,12 +86,15 @@ pub enum Pick {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rows {
     /// The statement's own `LIMIT` is the constant 1 or 0, with no ties, or the statement is an
-    /// aggregate with no `GROUP BY` whose row nothing multiplies.
+    /// aggregate with no `GROUP BY`, or a query with no `FROM`, whose row nothing multiplies.
     pub at_most_one: bool,
-    /// The statement is one aggregate with no `GROUP BY`, and nothing after it drops or adds a row.
+    /// The statement is one aggregate with no `GROUP BY`, or a query with no `FROM`, and nothing
+    /// drops or adds a row.
     pub one: bool,
     /// The statement is an aggregate with no `GROUP BY` whose row nothing multiplies: what bounds it.
     pub aggregate: bool,
+    /// The statement has no `FROM`, and nothing multiplies its row: what bounds it.
+    pub tableless: bool,
 }
 
 impl Rows {
@@ -95,7 +102,7 @@ impl Rows {
     /// values: the one it runs as, the one before the server's passes put the branch an `if` takes
     /// in its place, and the one with every parameter a value.
     pub fn and(self, other: Rows) -> Rows {
-        Rows { at_most_one: self.at_most_one && other.at_most_one, one: self.one && other.one, aggregate: self.aggregate && other.aggregate }
+        Rows { at_most_one: self.at_most_one && other.at_most_one, one: self.one && other.one, aggregate: self.aggregate && other.aggregate, tableless: self.tableless && other.tableless }
     }
 }
 
@@ -167,6 +174,14 @@ pub fn unread(lines: &[&str]) -> Option<String> {
 /// The settings that may drop the one row an aggregate returns, which a `SETTINGS` clause names
 /// as the session's own are read (`ROW_SETTINGS`).
 const DROPS: [&str; 4] = ["empty_result_for_aggregation_by_empty_set", "limit", "offset", "additional_result_filter"];
+
+/// The sections a query's node may have, beside its `SETTINGS`, whose part in how many rows it
+/// returns is known here. A later server's clause may add rows or drop them: 26.9's `LIMIT AFTER` and
+/// `LIMIT UNTIL` do both.
+const CLAUSES: [&str; 18] = [
+    "WITH", "CORRELATED COLUMNS", "PROJECTION COLUMNS", "PROJECTION", "JOIN TREE", "PREWHERE", "WHERE", "GROUP BY", "HAVING", "WINDOW", "QUALIFY", "ORDER BY", "INTERPOLATE", "LIMIT BY LIMIT", "LIMIT BY OFFSET",
+    "LIMIT BY", "LIMIT", "OFFSET",
+];
 
 /// The setting that has each shard of a distributed table answer for itself: a row for each, of an
 /// aggregate or within a limit.
@@ -582,7 +597,11 @@ impl<'a> Tree<'a> {
         let nodes: Vec<usize> = (0..self.nodes.len()).filter(|&i| !self.names[i]).collect();
         // A setting a SETTINGS clause names, the statement's own or a subquery's.
         let set = |names: &[&str]| nodes.iter().filter_map(|&i| self.nodes[i].1.strip_prefix("SETTINGS ")).flat_map(pairs).any(|(name, _)| names.contains(&name));
-        if set(&[UNMERGED]) {
+        let known = |s: usize| CLAUSES.contains(&self.nodes[s].1) || self.nodes[s].1.starts_with("SETTINGS");
+        // A filter on the result is SQL in its setting's text, and one that calls a function may call
+        // `arrayJoin`, which makes several rows of one. The text may go on over the lines after.
+        let expands = nodes.iter().any(|&i| self.nodes[i].1.starts_with("SETTINGS ") && self.nodes[i].1.contains("additional_result_filter=") && self.nodes[i..].iter().any(|(_, text)| text.contains('(')));
+        if set(&[UNMERGED]) || expands || !self.children(0).iter().all(|&s| known(s)) {
             return Rows::default();
         }
         let root = fields(self.nodes[0].1);
@@ -668,12 +687,19 @@ impl<'a> Tree<'a> {
         let aggregated = section("PROJECTION").is_some_and(|at| self.own(at).into_iter().any(|i| function(self.nodes[i].1).is_some_and(|(_, kind)| kind == Some("aggregate")) && unconditional(i)));
         // An arrayJoin in what the statement computes after it aggregates; one in what it reads, its
         // tables and its WHERE, multiplies the rows the aggregate takes in.
-        let multiplied = self.children(0).iter().filter(|&&s| !matches!(self.nodes[s].1, "JOIN TREE" | "WHERE" | "PREWHERE")).any(|&s| self.own(s).into_iter().any(|i| function(self.nodes[i].1).is_some_and(|(name, _)| name == "arrayJoin")));
+        let joins = |s: usize| self.own(s).into_iter().any(|i| function(self.nodes[i].1).is_some_and(|(name, _)| name == "arrayJoin"));
+        let filter = |s: usize| matches!(self.nodes[s].1, "WHERE" | "PREWHERE");
+        let multiplied = self.children(0).iter().any(|&s| self.nodes[s].1 != "JOIN TREE" && !filter(s) && joins(s));
         let aggregate = aggregated && !multiplied && !grouped && !filled;
-        let at_most_one = aggregate || (!ties && matches!(limit, Some(Some(0 | 1))));
+        // A query with no FROM reads the one row of `system.one`. The name is the line's last field,
+        // and the node's one line, so no text another table's name holds is taken for it.
+        let single = section("JOIN TREE").is_some_and(|at| matches!(self.children(at), [t] if self.kind(*t) == "TABLE" && self.children(*t).is_empty() && self.nodes[*t].1.split_once(", table_name: ").is_some_and(|(_, name)| name == "system.one")));
+        let filters: Vec<usize> = self.children(0).iter().copied().filter(|&s| filter(s)).collect();
+        let tableless = single && !multiplied && !grouped && !filled && !filters.iter().any(|&s| joins(s));
+        let at_most_one = aggregate || tableless || (!ties && matches!(limit, Some(Some(0 | 1))));
         let kept = matches!(limit, Some(None)) || matches!(limit, Some(Some(n)) if n >= 1);
-        let one = aggregate && !dropped && !settings && !ties && kept;
-        Rows { at_most_one, one, aggregate }
+        let one = (aggregate || (tableless && filters.is_empty())) && !dropped && !settings && !ties && kept;
+        Rows { at_most_one, one, aggregate, tableless }
     }
 
     /// Which of the SELECT's columns depend on a parameter ([`flows`]).
@@ -1900,11 +1926,11 @@ mod tests {
 
     #[test]
     fn an_aggregate_with_no_group_by_is_one_row() {
-        assert_eq!(read(AGGREGATE), Rows { at_most_one: true, one: true, aggregate: true });
+        assert_eq!(read(AGGREGATE), Rows { at_most_one: true, one: true, aggregate: true, ..Rows::default() });
         let limited = format!("{AGGREGATE}\n  LIMIT\n    CONSTANT id: 4, constant_value: UInt64_10, constant_value_type: UInt64");
-        assert_eq!(read(&limited), Rows { at_most_one: true, one: true, aggregate: true });
+        assert_eq!(read(&limited), Rows { at_most_one: true, one: true, aggregate: true, ..Rows::default() });
         let one = format!("{AGGREGATE}\n  LIMIT\n    CONSTANT id: 4, constant_value: UInt64_1, constant_value_type: UInt64");
-        assert_eq!(read(&one), Rows { at_most_one: true, one: true, aggregate: true });
+        assert_eq!(read(&one), Rows { at_most_one: true, one: true, aggregate: true, ..Rows::default() });
         // An aggregate a value only the run knows can fold away makes no row: a choice's result or a
         // condition past its first, an argument of `and`, one past the first of `coalesce`, and one
         // the server already folded into a constant. Under an operator that keeps every argument, or
@@ -1951,7 +1977,7 @@ mod tests {
         // A window's ORDER BY holds its expression under the sort's EXPRESSION, a live aggregate there: the condition of
         // `if(row_number() OVER (ORDER BY sum(number)) > 0, max(number), 0)` is no constant, as ClickHouse 26.9 trees it.
         let window = "QUERY id: 0\n  PROJECTION COLUMNS\n    a UInt64\n  PROJECTION\n    LIST id: 1, nodes: 1\n      FUNCTION id: 2, function_name: if, function_type: ordinary, result_type: UInt64\n        ARGUMENTS\n          LIST id: 3, nodes: 3\n            FUNCTION id: 4, function_name: greater, function_type: ordinary, result_type: UInt8\n              ARGUMENTS\n                LIST id: 5, nodes: 2\n                  FUNCTION id: 6, function_name: row_number, function_type: window, result_type: UInt64\n                    WINDOW\n                      WINDOW id: 7, frame_type: RANGE, frame_begin_type: unbounded preceding, frame_end_type: current\n                        ORDER BY\n                          LIST id: 8, nodes: 1\n                            SORT id: 9, sort_direction: ASCENDING, with_fill: 0\n                              EXPRESSION\n                                FUNCTION id: 10, function_name: sum, function_type: aggregate, result_type: UInt64\n                                  ARGUMENTS\n                                    LIST id: 11, nodes: 1\n                                      COLUMN id: 12, column_name: number, result_type: UInt64, source_id: 13\n                  CONSTANT id: 14, constant_value: UInt64_0, constant_value_type: UInt8\n            FUNCTION id: 15, function_name: max, function_type: aggregate, result_type: UInt64\n              ARGUMENTS\n                LIST id: 16, nodes: 1\n                  COLUMN id: 12, column_name: number, result_type: UInt64, source_id: 13\n            CONSTANT id: 17, constant_value: UInt64_0, constant_value_type: UInt8\n  JOIN TREE\n    TABLE_FUNCTION id: 13, alias: __table1, table_function_name: numbers\n      ARGUMENTS\n        LIST id: 18, nodes: 1\n          CONSTANT id: 19, constant_value: UInt64_3, constant_value_type: UInt8";
-        assert_eq!(read(window), Rows { at_most_one: true, one: true, aggregate: true });
+        assert_eq!(read(window), Rows { at_most_one: true, one: true, aggregate: true, ..Rows::default() });
         let folded = AGGREGATE.replace("      FUNCTION id: 2, function_name: count, function_type: aggregate, result_type: UInt64", "      CONSTANT id: 2, constant_value: NULL, constant_value_type: Nullable(Nothing)\n        EXPRESSION\n          FUNCTION id: 9, function_name: count, function_type: aggregate, result_type: UInt64");
         assert_eq!(read(&folded).aggregate, false);
     }
@@ -2008,9 +2034,40 @@ mod tests {
     }
 
     #[test]
+    fn a_query_with_no_from_is_one_row() {
+        const ONE: &str = "QUERY id: 0\n  PROJECTION COLUMNS\n    one UInt8\n  PROJECTION\n    LIST id: 1, nodes: 1\n      CONSTANT id: 2, constant_value: UInt64_1, constant_value_type: UInt8\n  JOIN TREE\n    TABLE id: 3, alias: __table1, table_name: system.one";
+        assert_eq!(read(ONE), Rows { at_most_one: true, one: true, tableless: true, ..Rows::default() });
+        let array_join = "FUNCTION id: 9, function_name: arrayJoin, function_type: ordinary, result_type: UInt8";
+        // (one row, at most one row)
+        for (after, one, bounded) in [
+            ("  LIMIT\n    CONSTANT id: 4, constant_value: UInt64_1, constant_value_type: UInt64".to_string(), true, true),
+            ("  WHERE\n    CONSTANT id: 4, constant_value: UInt64_0, constant_value_type: UInt8".into(), false, true),
+            ("  OFFSET\n    CONSTANT id: 4, constant_value: UInt64_1, constant_value_type: UInt64".into(), false, true),
+            ("  SETTINGS limit=0".into(), false, true),
+            ("  SETTINGS additional_result_filter=arrayJoin([one, one]) > 0".into(), false, false),
+            ("  SETTINGS additional_result_filter=\narrayJoin([one, one]) > 0".into(), false, false),
+            // A clause of a later server: `LIMIT UNTIL one = 1`, as ClickHouse 26.9 trees it.
+            ("  LIMIT UNTIL\n    FUNCTION id: 4, function_name: equals, function_type: ordinary, result_type: UInt8".into(), false, false),
+            (format!("  WHERE\n    {array_join}"), false, false),
+            (format!("  ORDER BY\n    LIST id: 6, nodes: 1\n      SORT id: 7, sort_direction: ASCENDING, with_fill: 0\n        EXPRESSION\n          {array_join}"), false, false),
+            ("  ORDER BY\n    LIST id: 6, nodes: 1\n      SORT id: 7, sort_direction: ASCENDING, with_fill: 1".into(), false, false),
+            ("  GROUP BY\n    LIST id: 4, nodes: 1\n      CONSTANT id: 5, constant_value: UInt64_1, constant_value_type: UInt8".into(), false, false),
+        ] {
+            let found = read(&format!("{ONE}\n{after}"));
+            assert_eq!((found.one, found.at_most_one), (one, bounded), "{after}");
+        }
+        assert_eq!(read(&ONE.replace("CONSTANT id: 2, constant_value: UInt64_1, constant_value_type: UInt8", array_join)), Rows::default());
+        // Beside another table, or as another table's name or alias, `system.one` is no lone row.
+        assert_eq!(read(&ONE.replace("TABLE id: 3, alias: __table1, table_name: system.one", "JOIN id: 3, strictness: ALL, kind: INNER\n      LEFT TABLE EXPRESSION\n        TABLE id: 4, alias: __table1, table_name: system.one\n      RIGHT TABLE EXPRESSION\n        TABLE id: 5, alias: __table2, table_name: app.t")), Rows::default());
+        for named in ["alias: __table1, table_name: app.a, table_name: system.one", "alias: a, table_name: system.one, table_name: app.t", "alias: __table1, table_name: app.system.one", "alias: __table1, table_name: system.one\n      x.t"] {
+            assert_eq!(read(&ONE.replace("alias: __table1, table_name: system.one", named)), Rows::default(), "{named}");
+        }
+    }
+
+    #[test]
     fn a_limit_of_one_is_at_most_one_row() {
         let limited = "QUERY id: 0\n  PROJECTION\n    LIST id: 1, nodes: 1\n      COLUMN id: 2, column_name: id, result_type: UInt64, source_id: 3\n  JOIN TREE\n    TABLE id: 3, table_name: app.users\n  LIMIT\n    CONSTANT id: 4, constant_value: UInt64_1, constant_value_type: UInt64";
-        assert_eq!(read(limited), Rows { at_most_one: true, one: false, aggregate: false });
+        assert_eq!(read(limited), Rows { at_most_one: true, ..Rows::default() });
         // A limit folded from an expression is not the statement's to fix: a parameter as the
         // limit is written as a cast when the tree is asked, and a subquery's answer is computed
         // as the tree is built. The tree shows under the value what it was folded from.
@@ -2044,7 +2101,7 @@ mod tests {
 
     #[test]
     fn a_text_the_statement_writes_is_no_setting_no_sort_and_no_function() {
-        assert_eq!(read(TEXTS), Rows { at_most_one: true, one: true, aggregate: true });
+        assert_eq!(read(TEXTS), Rows { at_most_one: true, one: true, aggregate: true, ..Rows::default() });
         let choices = choices(&TEXTS.lines().collect::<Vec<_>>());
         assert_eq!(choices, [None, None]);
     }

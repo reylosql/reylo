@@ -1,0 +1,5 @@
+computed.sql: many () -> { loud: nvarchar(≤20 units, UTF-16, ill-formed), same: nvarchar(≤20 units, UTF-16, ill-formed) }
+hidden_by_an_alias.sql: many (id: int) -> { last: int? }
+joined.sql: at_most_one (id: int) -> { name: nvarchar(≤20 units, UTF-16, ill-formed), label: nvarchar(≤20 units, UTF-16, ill-formed) }
+pinned.sql: at_most_one (id: int) -> { name: nvarchar(≤20 units, UTF-16, ill-formed) }
+update.sql: at_most_one (name: nvarchar(≤20 units, UTF-16, ill-formed), id: int) -> { name: nvarchar(≤20 units, UTF-16, ill-formed) }

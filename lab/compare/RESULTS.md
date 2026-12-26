@@ -1,35 +1,35 @@
 # Results
 
-Written by `./run.sh` on 2026-12-09. Each mark comes from what the tool answered; [probes.ts](probes.ts) holds the queries and the right answers, and [grade.ts](grade.ts) the rules.
+Written by `./run.sh` on 2026-12-26. Each mark comes from what the tool answered; [probes.ts](probes.ts) holds the queries and the right answers, and [grade.ts](grade.ts) the rules.
 
 | | Reylo | sqlc | PgTyped | TypedSQL | sqlx-ts | SafeQL | sqlx | TypeSQL | Postgres Typed SQL | Drizzle | Kysely | Prisma | TypeORM |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Version | 0.11.0 | v1.31.1, sqlc-gen-typescript 0.1.3 | 2.4.3 | 7.10.1 | 0.49.0 | 5.4.2 | 0.9.0 | 0.24.0 | 0.1.0-beta.22 | 0.45.4 | 0.29.9 | 7.10.1 | 1.1.3 |
+| Version | 0.13.0 | v1.32.0, sqlc-gen-typescript 0.1.3 | 2.6.0 | 7.10.1 | 0.49.0 | 6.1.0 | 0.9.1 | 0.25.0 | 0.1.0-beta.42 | 0.45.4 | 0.29.10 | 8.0.1 | 1.1.4 |
 | No codegen | yes | no | no | no | no | partly | yes | no | partly | no | no | no | yes |
-| Live database | yes (3/3) | partly (2/3) | yes (3/3) | yes (3/3) | partly (1/3) | partly (2/3) | yes (3/3) | yes (3/3) | no (3/3) | no | no | no | no |
-| Nullable left joins | yes (20/20) | partly (9/13) | no (1/7) | partly (14/20) | no (3/20) | partly (6/7) | partly (14/20) | partly (11/20) | yes (7/7) | partly (17/20) | partly (17/20) | no (0/20) | no (0/20) |
-| Nullable expressions | yes (57/57) | partly (21/38) | no (9/19) | partly (43/57) | partly (27/57) | partly (15/19) | partly (43/57) | partly (49/57) | yes (19/19) | partly (12/57) | partly (28/57) | partly (9/57) | partly (6/57) |
-| Parameter types | yes (17/17) | partly (10/12) | yes (7/7) | partly (12/17) | partly (16/17) | partly (5/7) | partly (7/17) | partly (16/17) | yes (7/7) | yes (17/17) | yes (17/17) | yes (17/17) | yes (17/17) |
-| Nullable parameters | yes (12/12) | partly (6/8) | no (0/4) | no (4/12) | partly (9/12) | no (0/4) | no (0/12) | yes (12/12) | no (2/4) | yes (12/12) | partly (3/12) | yes (9/9) | yes (12/12) |
-| Cardinality | yes (28/28) | no (0/18) | no (0/10) | no (0/28) | no (0/28) | no (0/10) | no (0/28) | partly (16/28) | partly (9/10) | no (0/28) | no (0/28) | no (0/28) | no (0/28) |
-| Nested JSON | yes (10/10) | no (0/7) | no (0/4) | no (0/10) | partly (7/10) | yes (4/4) | no (0/10) | partly (3/10) | yes (4/4) | partly (6/10) | partly (8/10) | partly (6/10) | partly (6/10) |
+| Live database | yes (3/3) | partly (2/3) | yes (3/3) | yes (3/3) | partly (1/3) | yes (3/3) | yes (3/3) | yes (3/3) | no (3/3) | no | no | no | no |
+| Nullable left joins | yes (20/20) | partly (9/13) | no (1/7) | partly (14/20) | no (3/20) | yes (7/7) | partly (14/20) | partly (11/20) | yes (7/7) | partly (17/20) | partly (17/20) | partly (6/7) | no (0/20) |
+| Nullable expressions | yes (57/57) | partly (22/38) | no (9/19) | partly (43/57) | partly (27/57) | yes (19/19) | partly (43/57) | partly (50/57) | yes (19/19) | partly (12/57) | partly (28/57) | partly (6/19) | partly (6/57) |
+| Parameter types | yes (17/17) | partly (10/12) | yes (7/7) | partly (12/17) | partly (16/17) | partly (5/7) | partly (7/17) | partly (16/17) | yes (7/7) | yes (17/17) | yes (17/17) | yes (7/7) | yes (17/17) |
+| Nullable parameters | yes (12/12) | partly (6/8) | no (0/4) | no (4/12) | partly (9/12) | no (0/4) | no (0/12) | yes (12/12) | no (2/4) | yes (12/12) | partly (3/12) | yes (3/3) | yes (12/12) |
+| Cardinality | yes (28/28) | no (0/18) | no (0/10) | no (0/28) | no (0/28) | no (0/10) | no (0/28) | partly (16/28) | partly (9/10) | no (0/28) | no (0/28) | no (0/10) | no (0/28) |
+| Nested JSON | yes (10/10) | no (0/7) | no (0/4) | no (0/10) | partly (7/10) | yes (4/4) | no (0/10) | partly (3/10) | yes (4/4) | yes (10/10) | yes (10/10) | yes (4/4) | yes (10/10) |
 | JSON Schema types | yes (2/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) |
-| Aggregates | yes (15/15) | no | no | no | no | no | no | no | no | partly (12/15) | partly (9/15) | partly (9/15) | no (0/15) |
-| Window functions | yes (12/12) | no | no | no | no | no | no | no | no | no (0/12) | no (0/12) | no (0/12) | no (0/12) |
-| Subqueries | yes (20/20) | no | no | no | no | no | no | no | no | partly (11/20) | partly (14/20) | partly (6/20) | partly (3/20) |
-| WITH queries | yes (9/9) | no | no | no | no | no | no | no | no | partly (3/9) | partly (6/9) | no (0/9) | no (0/9) |
-| Set operations | yes (12/12) | no | no | no | no | no | no | no | no | partly (9/12) | partly (9/12) | no (0/12) | no (0/12) |
-| Returning rows | yes (10/10) | no | no | no | no | no | no | no | no | partly (8/10) | partly (6/10) | partly (8/10) | partly (6/10) |
-| Enums | yes (8/8) | no | no | no | no | no | no | no | no | partly (4/8) | partly (4/8) | partly (2/8) | partly (2/8) |
+| Aggregates | yes (15/15) | no | no | no | no | no | no | no | no | partly (12/15) | partly (9/15) | partly (3/5) | no (0/15) |
+| Window functions | yes (12/12) | no | no | no | no | no | no | no | no | no (0/12) | no (0/12) | no (0/4) | no (0/12) |
+| Subqueries | yes (20/20) | no | no | no | no | no | no | no | no | partly (11/20) | partly (14/20) | partly (5/7) | partly (3/20) |
+| WITH queries | yes (9/9) | no | no | no | no | no | no | no | no | partly (3/9) | partly (6/9) | no (0/3) | no (0/9) |
+| Set operations | yes (12/12) | no | no | no | no | no | no | no | no | partly (9/12) | partly (9/12) | no (0/4) | no (0/12) |
+| Returning rows | yes (10/10) | no | no | no | no | no | no | no | no | partly (8/10) | partly (6/10) | partly (4/5) | partly (6/10) |
+| Enums | yes (8/8) | no | no | no | no | no | no | no | no | partly (4/8) | partly (4/8) | partly (1/4) | partly (2/8) |
 | Postgres | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |
-| MySQL | yes | yes | no | yes | yes | no | yes | yes | no | yes | yes | yes | yes |
-| SQLite | yes | no | no | yes | yes | no | yes | yes | no | yes | yes | yes | yes |
+| MySQL | yes | yes | no | yes | yes | no | yes | yes | no | yes | yes | no | yes |
+| SQLite | yes | no | no | yes | yes | no | yes | yes | no | yes | yes | no | yes |
 
-## Reylo 0.11.0
+## Reylo 0.13.0
 
 **No codegen**: yes. Nothing to commit after a run.
 
-## sqlc v1.31.1, sqlc-gen-typescript 0.1.3
+## sqlc v1.32.0, sqlc-gen-typescript 0.1.3
 
 **No codegen**: no. A run leaves new files to commit: `db/query_sql.ts`.
 
@@ -44,7 +44,7 @@ Written by `./run.sh` on 2026-12-09. Each mark comes from what the tool answered
 - mysql: `select u.name, p.title from users u left join posts p on p.author_id = u.id where p.score > 0`: `title` is typed `string | null`, but it is never null
 - mysql: `select u.name, x.title from users u left join (select author_id, title from posts) x on x.author_id = u.id`: `title` is typed `string`, but it can be null
 
-**Nullable expressions**: partly, 21 of 38
+**Nullable expressions**: partly, 22 of 38
 
 - postgres: `select max(id) as v from posts`: `v` is typed `string`, but it can be null
 - postgres: `select sum(score) as v from posts`: `v` is typed `string`, but it can be null
@@ -55,14 +55,13 @@ Written by `./run.sh` on 2026-12-09. Each mark comes from what the tool answered
 - postgres: `select nickname is null as v from users`: `v` is typed `string | null`, but it is never null
 - postgres: `select lag(id) over (order by id) as v from users`: `v` is typed `string`, but it can be null
 - postgres: `select id as v from users union all select score from posts`: `v` is typed `number`, but it can be null
-- mysql: `select max(id) as v from posts`: `v` is typed `string`, but it can be null
-- mysql: `select sum(score) as v from posts`: `v` is typed `string`, but it can be null
 - mysql: `select concat(nickname, '!') as v from users`: `v` is typed `string`, but it can be null
 - mysql: `select upper(nickname) as v from users`: `v` is typed `string`, but it can be null
 - mysql: `select score + 1 as v from posts`: `v` is typed `number`, but it can be null
 - mysql: `select nullif(name, 'x') as v from users`: `v` is typed `string`, but it can be null
 - mysql: `select row_number() over (order by id) as v from users`: `v` is typed `string | null`, but it is never null
 - mysql: `select id as v from users union all select score from posts`: `v` is typed `number`, but it can be null
+- mysql: `select max(id) as v from posts group by author_id`: `v` is typed `string | null`, but it is never null
 
 **Parameter types**: partly, 10 of 12
 
@@ -102,8 +101,8 @@ Written by `./run.sh` on 2026-12-09. Each mark comes from what the tool answered
 - postgres: `select u.name, jsonb_agg(jsonb_build_object('id', p.id, 'title', p.title)) as v from users u join posts p on p.author_id = u.id group by u.id`: `v` is typed `any`
 - postgres: `select u.name, (select jsonb_agg(p order by p.id) from posts p where p.author_id = u.id) as v from users u`: `v` is typed `any`
 - mysql: `select json_object('id', id, 'name', name) as v from users`: `v` is typed `any`
-- mysql: `select json_arrayagg(json_object('id', id, 'title', title)) as v from posts`: `v` is typed `any`
-- mysql: `select u.name, json_arrayagg(json_object('id', p.id, 'title', p.title)) as v from users u join posts p on p.author_id = u.id group by u.id, u.name`: `v` is typed `any`
+- mysql: `select json_arrayagg(json_object('id', id, 'title', title)) as v from posts`: `v` is typed `any | null`
+- mysql: `select u.name, json_arrayagg(json_object('id', p.id, 'title', p.title)) as v from users u join posts p on p.author_id = u.id group by u.id, u.name`: `v` is typed `any | null`
 
 **JSON Schema types**: no, 0 of 2
 
@@ -112,7 +111,7 @@ Written by `./run.sh` on 2026-12-09. Each mark comes from what the tool answered
 
 **SQLite**: no. It is not available for SQLite.
 
-## PgTyped 2.4.3
+## PgTyped 2.6.0
 
 **No codegen**: no. A run leaves new files to commit: `src/q.queries.ts`.
 
@@ -386,29 +385,14 @@ Written by `./run.sh` on 2026-12-09. Each mark comes from what the tool answered
 - postgres: `select payload from events`: `payload` is typed `object`
 - postgres: `insert into events (id, payload) values ($1, $2)`: parameter 2 is typed `object`, without its fields
 
-## SafeQL 5.4.2
+## SafeQL 6.1.0
 
 **No codegen**: partly. A run leaves changed source to commit: `right.ts`.
-
-**Live database**: partly, 2 of 3. It connects, but types some expressions itself.
-
-- postgres: `select add_one(id) as v from users`: it types the result `unknown | null`
-
-**Nullable left joins**: partly, 6 of 7
-
-- postgres: `select u.name, p.title from users u left join posts p on p.author_id = u.id where p.score > 0`: `title` is typed `string | null`, but it is never null
-
-**Nullable expressions**: partly, 15 of 19
-
-- postgres: `select upper(nickname) as v from users`: `v` is typed `string`, but it can be null
-- postgres: `select nullif(name, 'x') as v from users`: `v` is typed `boolean`, but it can be null
-- postgres: `select lag(id) over (order by id) as v from users`: it reports an error: Query has incorrect type annotation. 	Expected: { v: any | null }[] 	  Actual: { v: anyelement | null }[]
-- postgres: `select max(id) as v from posts group by author_id`: `v` is typed `number | null`, but it is never null
 
 **Parameter types**: partly, 5 of 7
 
 - postgres: `insert into posts (id, author_id, title, score) values ($1, $2, $3, $4)`: a boolean value passes for parameter 3, which takes text
-- postgres: `select id from users where external_id = $1`: it reports an error: Invalid Query: operator does not exist: uuid = text
+- postgres: `select id from users where external_id = $1`: it reports an error: Invalid Query: operator does not exist: uuid = text Hint: No operator matches the given name and argument types. You might need to add explicit type casts.
 
 **Nullable parameters**: no, 0 of 4. It gives every parameter the same answer.
 
@@ -439,7 +423,7 @@ Written by `./run.sh` on 2026-12-09. Each mark comes from what the tool answered
 
 **SQLite**: no. It is not available for SQLite.
 
-## sqlx 0.9.0
+## sqlx 0.9.1
 
 **No codegen**: yes. Nothing to commit after a run.
 
@@ -546,7 +530,7 @@ Written by `./run.sh` on 2026-12-09. Each mark comes from what the tool answered
 - postgres: `select payload from events`: `payload` is typed `JSONB`
 - postgres: `insert into events (id, payload) values ($1, $2)`: parameter 2 is typed `JSONB or Option<JSONB>`, without its fields
 
-## TypeSQL 0.24.0
+## TypeSQL 0.25.0
 
 **No codegen**: no. A run leaves new files to commit: `sql/index.ts`, `sql/q0.ts`, `sql/q1.ts`.
 
@@ -562,9 +546,8 @@ Written by `./run.sh` on 2026-12-09. Each mark comes from what the tool answered
 - sqlite: `select u.name, p.title from posts p right join users u on u.id = p.author_id`: `title` is typed `string`, but it can be null
 - sqlite: `select u.name, p.title from users u full join posts p on p.author_id = u.id`: `name` is typed `string`, but it can be null; `title` is typed `string`, but it can be null
 
-**Nullable expressions**: partly, 49 of 57
+**Nullable expressions**: partly, 50 of 57
 
-- postgres: `select upper(name) as v from users`: `v` is typed `string | null`, but it is never null
 - postgres: `select (select count(*) from posts) as v`: `v` is typed `string | null`, but it is never null
 - postgres: `select max(id) as v from posts group by author_id`: `v` is typed `number | null`, but it is never null
 - mysql: `select (select count(*) from posts) as v`: `v` is typed `number | null`, but it is never null
@@ -607,9 +590,9 @@ Written by `./run.sh` on 2026-12-09. Each mark comes from what the tool answered
 - postgres: `select payload from events`: `payload` is typed `any`
 - postgres: `insert into events (id, payload) values ($1, $2)`: parameter 2 is typed `any`, without its fields
 
-## Postgres Typed SQL 0.1.0-beta.22
+## Postgres Typed SQL 0.1.0-beta.42
 
-**No codegen**: partly. By default it writes files to commit. An experimental workflow on TypeScript 7.1 types the import with nothing generated.
+**No codegen**: partly. By default it writes files to commit. Its content mapper for `tsrs`, a TypeScript 7.1 compiler, types the import with nothing generated.
 
 **Live database**: no, 3 of 3. It loads your schema file into an embedded Postgres, and never connects to your database.
 
@@ -624,8 +607,8 @@ Written by `./run.sh` on 2026-12-09. Each mark comes from what the tool answered
 
 **JSON Schema types**: no, 0 of 2
 
-- postgres: `select payload from events`: `payload` is typed `DbJsonSelected`
-- postgres: `insert into events (id, payload) values ($1, $2)`: parameter 2 is typed `DbJsonParameter`, without its fields
+- postgres: `select payload from events`: `payload` is typed `PgJson<PgJsonValue>`
+- postgres: `insert into events (id, payload) values ($1, $2)`: parameter 2 is typed `PgJsonParameter`, without its fields
 
 **MySQL**: no. It is not available for MySQL.
 
@@ -633,7 +616,7 @@ Written by `./run.sh` on 2026-12-09. Each mark comes from what the tool answered
 
 ## Drizzle 0.45.4
 
-**No codegen**: no. A run leaves new files to commit: `db/0000_fluffy_bucky.sql`, `db/meta/0000_snapshot.json`, `db/meta/_journal.json`.
+**No codegen**: no. A run leaves new files to commit: `db/0000_calm_payback.sql`, `db/meta/0000_snapshot.json`, `db/meta/_journal.json`.
 
 **Live database**: no. It types each query from the schema kept in your code, and never asks the database.
 
@@ -722,13 +705,6 @@ Written by `./run.sh` on 2026-12-09. Each mark comes from what the tool answered
 - sqlite: `select id from posts where author_id = $1`: it does not infer one
 - sqlite: `delete from users where id = $1`: it does not infer one
 
-**Nested JSON**: partly, 6 of 10
-
-- postgres: `select u.name, jsonb_agg(jsonb_build_object('id', p.id, 'title', p.title)) as v from users u join posts p on p.author_id = u.id group by u.id`: `v` is typed `unknown`
-- postgres: `select u.name, (select jsonb_agg(p order by p.id) from posts p where p.author_id = u.id) as v from users u`: `v` is typed `unknown`
-- mysql: `select u.name, json_arrayagg(json_object('id', p.id, 'title', p.title)) as v from users u join posts p on p.author_id = u.id group by u.id, u.name`: `v` is typed `unknown`
-- sqlite: `select u.name, json_group_array(json_object('id', p.id, 'title', p.title)) as v from users u join posts p on p.author_id = u.id group by u.id`: `v` is typed `unknown`
-
 **JSON Schema types**: no, 0 of 2
 
 - postgres: `select payload from events`: `payload` is typed `unknown`
@@ -794,7 +770,7 @@ Written by `./run.sh` on 2026-12-09. Each mark comes from what the tool answered
 - mysql: `select 'user' as kind, name as label from users union all select 'post', title from posts`: `kind` is typed `unknown`
 - sqlite: `select 'user' as kind, name as label from users union all select 'post', title from posts`: `kind` is typed `unknown`
 
-## Kysely 0.29.9
+## Kysely 0.29.10
 
 **No codegen**: no. A run leaves new files to commit: `db.d.ts`.
 
@@ -881,11 +857,6 @@ Written by `./run.sh` on 2026-12-09. Each mark comes from what the tool answered
 - sqlite: `select id from posts where author_id = $1`: it does not infer one
 - sqlite: `delete from users where id = $1`: it does not infer one
 
-**Nested JSON**: partly, 8 of 10
-
-- mysql: `select u.name, json_arrayagg(json_object('id', p.id, 'title', p.title)) as v from users u join posts p on p.author_id = u.id group by u.id, u.name`: `v` is typed `unknown`
-- sqlite: `select u.name, json_group_array(json_object('id', p.id, 'title', p.title)) as v from users u join posts p on p.author_id = u.id group by u.id`: `v` is typed `unknown`
-
 **JSON Schema types**: no, 0 of 2
 
 - postgres: `select payload from events`: `payload` is typed `JsonArray | JsonObject | JsonPrimitive`, without its fields
@@ -950,87 +921,33 @@ Written by `./run.sh` on 2026-12-09. Each mark comes from what the tool answered
 - mysql: `select 'user' as kind, name as label from users union all select 'post', title from posts`: `kind` is typed `string`, without its values
 - sqlite: `select 'user' as kind, name as label from users union all select 'post', title from posts`: `kind` is typed `string`, without its values
 
-## Prisma 7.10.1
+## Prisma 8.0.1
 
-**No codegen**: no. A run leaves new files to commit: `prisma/schema.prisma`, `generated/prisma/browser.ts`, `generated/prisma/client.ts`.
+**No codegen**: no. A run leaves new files to commit: `prisma/contract.d.ts`, `prisma/contract.json`, `prisma/contract.prisma`.
 
 **Live database**: no. It types each query from the schema kept in your code, and never asks the database.
 
-**Nullable left joins**: no, 0 of 20
+**Nullable left joins**: partly, 6 of 7
 
-- postgres: `select u.name, p.title from users u left join posts p on p.author_id = u.id`: it types each row as `unknown`
-- postgres: `select u.name, p.title from users u left join posts p on p.author_id = u.id order by p.title`: it types each row as `unknown`
-- postgres: `select u.name, p.title from users u left join posts p on p.author_id = u.id where u.id = $1`: it types each row as `unknown`
-- postgres: `select u.name, p.title from users u left join posts p on p.author_id = u.id where p.score > 0`: it types each row as `unknown`
-- postgres: `select u.name, x.title from users u left join (select author_id, title from posts) x on x.author_id = u.id`: it types each row as `unknown`
-- postgres: `select u.name, p.title from posts p right join users u on u.id = p.author_id`: it types each row as `unknown`
-- postgres: `select u.name, p.title from users u full join posts p on p.author_id = u.id`: it types each row as `unknown`
-- mysql: `select u.name, p.title from users u left join posts p on p.author_id = u.id`: it types each row as `unknown`
-- mysql: `select u.name, p.title from users u left join posts p on p.author_id = u.id order by p.title`: it types each row as `unknown`
-- mysql: `select u.name, p.title from users u left join posts p on p.author_id = u.id where u.id = $1`: it types each row as `unknown`
-- mysql: `select u.name, p.title from users u left join posts p on p.author_id = u.id where p.score > 0`: it types each row as `unknown`
-- mysql: `select u.name, x.title from users u left join (select author_id, title from posts) x on x.author_id = u.id`: it types each row as `unknown`
-- mysql: `select u.name, p.title from posts p right join users u on u.id = p.author_id`: it types each row as `unknown`
-- sqlite: `select u.name, p.title from users u left join posts p on p.author_id = u.id`: it types each row as `unknown`
-- sqlite: `select u.name, p.title from users u left join posts p on p.author_id = u.id order by p.title`: it types each row as `unknown`
-- sqlite: `select u.name, p.title from users u left join posts p on p.author_id = u.id where u.id = $1`: it types each row as `unknown`
-- sqlite: `select u.name, p.title from users u left join posts p on p.author_id = u.id where p.score > 0`: it types each row as `unknown`
-- sqlite: `select u.name, x.title from users u left join (select author_id, title from posts) x on x.author_id = u.id`: it types each row as `unknown`
-- sqlite: `select u.name, p.title from posts p right join users u on u.id = p.author_id`: it types each row as `unknown`
-- sqlite: `select u.name, p.title from users u full join posts p on p.author_id = u.id`: it types each row as `unknown`
+- postgres: `select u.name, p.title from users u left join posts p on p.author_id = u.id where p.score > 0`: `title` is typed `string | null`, but it is never null
 
-**Nullable expressions**: partly, 9 of 57
+**Nullable expressions**: partly, 6 of 19
 
-- postgres: `select coalesce(nickname, 'x') as v from users`: it types each row as `unknown`
-- postgres: `select name || '!' as v from users`: it types each row as `unknown`
-- postgres: `select nickname || '!' as v from users`: it types each row as `unknown`
-- postgres: `select upper(name) as v from users`: it types each row as `unknown`
-- postgres: `select upper(nickname) as v from users`: it types each row as `unknown`
-- postgres: `select id + 1 as v from posts`: it types each row as `unknown`
-- postgres: `select score + 1 as v from posts`: it types each row as `unknown`
-- postgres: `select nullif(name, 'x') as v from users`: it types each row as `unknown`
-- postgres: `select case when id > 0 then name end as v from users`: it types each row as `unknown`
-- postgres: `select nickname is null as v from users`: it types each row as `unknown`
-- postgres: `select (select count(*) from posts) as v`: it types each row as `unknown`
-- postgres: `select exists (select 1 from posts) as v`: it types each row as `unknown`
-- postgres: `select row_number() over (order by id) as v from users`: it types each row as `unknown`
-- postgres: `select lag(id) over (order by id) as v from users`: it types each row as `unknown`
-- postgres: `select id as v from users union all select score from posts`: it types each row as `unknown`
+- postgres: `select coalesce(nickname, 'x') as v from users`: its type is written by hand
+- postgres: `select name || '!' as v from users`: its type is written by hand
+- postgres: `select nickname || '!' as v from users`: its type is written by hand
+- postgres: `select upper(name) as v from users`: its type is written by hand
+- postgres: `select upper(nickname) as v from users`: its type is written by hand
+- postgres: `select nullif(name, 'x') as v from users`: its type is written by hand
+- postgres: `select case when id > 0 then name end as v from users`: its type is written by hand
+- postgres: `select nickname is null as v from users`: its type is written by hand
+- postgres: `select (select count(*) from posts) as v`: its type is written by hand
+- postgres: `select row_number() over (order by id) as v from users`: its type is written by hand
+- postgres: `select lag(id) over (order by id) as v from users`: its type is written by hand
+- postgres: `select id as v from users union all select score from posts`: its type is written by hand
 - postgres: `select max(id) as v from posts group by author_id`: `v` is typed `number | null`, but it is never null
-- mysql: `select coalesce(nickname, 'x') as v from users`: it types each row as `unknown`
-- mysql: `select concat(name, '!') as v from users`: it types each row as `unknown`
-- mysql: `select concat(nickname, '!') as v from users`: it types each row as `unknown`
-- mysql: `select upper(name) as v from users`: it types each row as `unknown`
-- mysql: `select upper(nickname) as v from users`: it types each row as `unknown`
-- mysql: `select id + 1 as v from posts`: it types each row as `unknown`
-- mysql: `select score + 1 as v from posts`: it types each row as `unknown`
-- mysql: `select nullif(name, 'x') as v from users`: it types each row as `unknown`
-- mysql: `select case when id > 0 then name end as v from users`: it types each row as `unknown`
-- mysql: `select nickname is null as v from users`: it types each row as `unknown`
-- mysql: `select (select count(*) from posts) as v`: it types each row as `unknown`
-- mysql: `select exists (select 1 from posts) as v`: it types each row as `unknown`
-- mysql: `select row_number() over (order by id) as v from users`: it types each row as `unknown`
-- mysql: `select lag(id) over (order by id) as v from users`: it types each row as `unknown`
-- mysql: `select id as v from users union all select score from posts`: it types each row as `unknown`
-- mysql: `select max(id) as v from posts group by author_id`: `v` is typed `number | null`, but it is never null
-- sqlite: `select coalesce(nickname, 'x') as v from users`: it types each row as `unknown`
-- sqlite: `select name || '!' as v from users`: it types each row as `unknown`
-- sqlite: `select nickname || '!' as v from users`: it types each row as `unknown`
-- sqlite: `select upper(name) as v from users`: it types each row as `unknown`
-- sqlite: `select upper(nickname) as v from users`: it types each row as `unknown`
-- sqlite: `select id + 1 as v from posts`: it types each row as `unknown`
-- sqlite: `select score + 1 as v from posts`: it types each row as `unknown`
-- sqlite: `select nullif(name, 'x') as v from users`: it types each row as `unknown`
-- sqlite: `select case when id > 0 then name end as v from users`: it types each row as `unknown`
-- sqlite: `select nickname is null as v from users`: it types each row as `unknown`
-- sqlite: `select (select count(*) from posts) as v`: it types each row as `unknown`
-- sqlite: `select exists (select 1 from posts) as v`: it types each row as `unknown`
-- sqlite: `select row_number() over (order by id) as v from users`: it types each row as `unknown`
-- sqlite: `select lag(id) over (order by id) as v from users`: it types each row as `unknown`
-- sqlite: `select id as v from users union all select score from posts`: it types each row as `unknown`
-- sqlite: `select max(id) as v from posts group by author_id`: `v` is typed `number | null`, but it is never null
 
-**Cardinality**: no, 0 of 28. Each call picks how many rows it takes: `findMany` returns an array, and `findUnique` and `findFirst` at most one row.
+**Cardinality**: no, 0 of 10. Each call picks how many rows it takes: `all` returns an array, and `first` at most one row.
 
 - postgres: `select id, name from users where id = $1`: it does not infer one
 - postgres: `select id from users where email = $1`: it does not infer one
@@ -1042,120 +959,57 @@ Written by `./run.sh` on 2026-12-09. Each mark comes from what the tool answered
 - postgres: `select p.title from posts p join users u on u.id = p.author_id where p.id = $1`: it does not infer one
 - postgres: `select id from posts where author_id = $1`: it does not infer one
 - postgres: `delete from users where id = $1`: it does not infer one
-- mysql: `select id, name from users where id = $1`: it does not infer one
-- mysql: `select id from users where email = $1`: it does not infer one
-- mysql: `select count(*) as v from users`: it does not infer one
-- mysql: `select id from users`: it does not infer one
-- mysql: `select id from users limit 1`: it does not infer one
-- mysql: `select p.title from posts p join users u on u.id = p.author_id where p.id = $1`: it does not infer one
-- mysql: `select id from posts where author_id = $1`: it does not infer one
-- mysql: `delete from users where id = $1`: it does not infer one
-- sqlite: `select id, name from users where id = $1`: it does not infer one
-- sqlite: `select id from users where email = $1`: it does not infer one
-- sqlite: `select count(*) as v from users`: it does not infer one
-- sqlite: `insert into users (id, email, name) values ($1, $2, $3) returning id`: it does not infer one
-- sqlite: `select id from users`: it does not infer one
-- sqlite: `select id from users limit 1`: it does not infer one
-- sqlite: `update users set name = $1 where id = $2 returning id`: it does not infer one
-- sqlite: `select p.title from posts p join users u on u.id = p.author_id where p.id = $1`: it does not infer one
-- sqlite: `select id from posts where author_id = $1`: it does not infer one
-- sqlite: `delete from users where id = $1`: it does not infer one
-
-**Nested JSON**: partly, 6 of 10
-
-- postgres: `select u.name, jsonb_agg(jsonb_build_object('id', p.id, 'title', p.title)) as v from users u join posts p on p.author_id = u.id group by u.id`: it types each row as `unknown`
-- postgres: `select u.name, (select jsonb_agg(p order by p.id) from posts p where p.author_id = u.id) as v from users u`: it types each row as `unknown`
-- mysql: `select u.name, json_arrayagg(json_object('id', p.id, 'title', p.title)) as v from users u join posts p on p.author_id = u.id group by u.id, u.name`: it types each row as `unknown`
-- sqlite: `select u.name, json_group_array(json_object('id', p.id, 'title', p.title)) as v from users u join posts p on p.author_id = u.id group by u.id`: it types each row as `unknown`
 
 **JSON Schema types**: no, 0 of 2
 
-- postgres: `select payload from events`: `payload` is typed `string | number | boolean | JsonObject | JsonArray | null`, without its fields
+- postgres: `select payload from events`: `payload` is typed `string | number | boolean | { readonly [key: string]: JsonValue; } | readonly JsonValue[]`, without its fields
 - postgres: `insert into events (id, payload) values ($1, $2)`: parameter 2 is typed `{ x: number }`, without its fields
 
-**Aggregates**: partly, 9 of 15
+**Aggregates**: partly, 3 of 5
 
 - postgres: `select author_id, min(title) as v from posts group by author_id`: `v` is typed `string | null`, but it is never null
-- postgres: `select count(distinct author_id) as v from posts`: it types each row as `unknown`
-- mysql: `select author_id, min(title) as v from posts group by author_id`: `v` is typed `string | null`, but it is never null
-- mysql: `select count(distinct author_id) as v from posts`: it types each row as `unknown`
-- sqlite: `select author_id, min(title) as v from posts group by author_id`: `v` is typed `string | null`, but it is never null
-- sqlite: `select count(distinct author_id) as v from posts`: it types each row as `unknown`
+- postgres: `select count(distinct author_id) as v from posts`: its type is written by hand
 
-**Window functions**: no, 0 of 12
+**Window functions**: no, 0 of 4
 
-- postgres: `select id, row_number() over (partition by author_id order by id) as v from posts`: it types each row as `unknown`
-- postgres: `select id, rank() over (order by score) as v from posts`: it types each row as `unknown`
-- postgres: `select id, sum(score) over (partition by author_id order by id) as v from posts`: it types each row as `unknown`
-- postgres: `select id, lag(title) over (order by id) as v from posts`: it types each row as `unknown`
-- mysql: `select id, row_number() over (partition by author_id order by id) as v from posts`: it types each row as `unknown`
-- mysql: `select id, rank() over (order by score) as v from posts`: it types each row as `unknown`
-- mysql: `select id, sum(score) over (partition by author_id order by id) as v from posts`: it types each row as `unknown`
-- mysql: `select id, lag(title) over (order by id) as v from posts`: it types each row as `unknown`
-- sqlite: `select id, row_number() over (partition by author_id order by id) as v from posts`: it types each row as `unknown`
-- sqlite: `select id, rank() over (order by score) as v from posts`: it types each row as `unknown`
-- sqlite: `select id, sum(score) over (partition by author_id order by id) as v from posts`: it types each row as `unknown`
-- sqlite: `select id, lag(title) over (order by id) as v from posts`: it types each row as `unknown`
+- postgres: `select id, row_number() over (partition by author_id order by id) as v from posts`: its type is written by hand
+- postgres: `select id, rank() over (order by score) as v from posts`: its type is written by hand
+- postgres: `select id, sum(score) over (partition by author_id order by id) as v from posts`: its type is written by hand
+- postgres: `select id, lag(title) over (order by id) as v from posts`: its type is written by hand
 
-**Subqueries**: partly, 6 of 20
+**Subqueries**: partly, 5 of 7
 
-- postgres: `with recent as (select id, title from posts order by id desc limit 5) select (select count(*)::int from users) as user_count, (select coalesce(jsonb_agg(jsonb_build_object('id', r.id, 'title', r.title)), '[]') from recent r) as recent_posts`: it types each row as `unknown`
-- postgres: `select u.name, p.title, p.score from users u left join lateral (select title, score from posts where author_id = u.id order by created_at desc limit 1) p on true`: it types each row as `unknown`
-- postgres: `select u.name, (select max(p.title) from posts p where p.author_id = u.id) as v from users u`: it types each row as `unknown`
-- postgres: `select u.name, exists (select 1 from posts p where p.author_id = u.id) as v from users u`: it types each row as `unknown`
-- postgres: `select x.author_id, x.n from (select author_id, count(*) as n from posts group by author_id) x`: it types each row as `unknown`
-- mysql: `with recent as (select id, title from posts order by id desc limit 5) select (select count(*) from users) as user_count, (select coalesce(json_arrayagg(json_object('id', r.id, 'title', r.title)), json_array()) from recent r) as recent_posts`: it types each row as `unknown`
-- mysql: `select u.name, p.title, p.score from users u left join lateral (select title, score from posts where author_id = u.id order by created_at desc limit 1) p on true`: it types each row as `unknown`
-- mysql: `select u.name, (select max(p.title) from posts p where p.author_id = u.id) as v from users u`: it types each row as `unknown`
-- mysql: `select u.name, exists (select 1 from posts p where p.author_id = u.id) as v from users u`: it types each row as `unknown`
-- mysql: `select x.author_id, x.n from (select author_id, count(*) as n from posts group by author_id) x`: it types each row as `unknown`
-- sqlite: `with recent as (select id, title from posts order by id desc limit 5) select (select count(*) from users) as user_count, (select json_group_array(json_object('id', r.id, 'title', r.title)) from recent r) as recent_posts`: it types each row as `unknown`
-- sqlite: `select u.name, (select max(p.title) from posts p where p.author_id = u.id) as v from users u`: it types each row as `unknown`
-- sqlite: `select u.name, exists (select 1 from posts p where p.author_id = u.id) as v from users u`: it types each row as `unknown`
-- sqlite: `select x.author_id, x.n from (select author_id, count(*) as n from posts group by author_id) x`: it types each row as `unknown`
+- postgres: `with recent as (select id, title from posts order by id desc limit 5) select (select count(*)::int from users) as user_count, (select coalesce(jsonb_agg(jsonb_build_object('id', r.id, 'title', r.title)), '[]') from recent r) as recent_posts`: its type is written by hand
+- postgres: `select x.author_id, x.n from (select author_id, count(*) as n from posts group by author_id) x`: its type is written by hand
 
-**WITH queries**: no, 0 of 9
+**WITH queries**: no, 0 of 3
 
-- postgres: `with counts as (select author_id, count(*) as n from posts group by author_id) select u.name, c.n from users u join counts c on c.author_id = u.id`: it types each row as `unknown`
-- postgres: `with counts as (select author_id, count(*) as n from posts group by author_id) select u.name, c.n from users u left join counts c on c.author_id = u.id`: it types each row as `unknown`
-- postgres: `with recursive nums (n) as (select 1 union all select n + 1 from nums where n < 5) select n from nums`: it types each row as `unknown`
-- mysql: `with counts as (select author_id, count(*) as n from posts group by author_id) select u.name, c.n from users u join counts c on c.author_id = u.id`: it types each row as `unknown`
-- mysql: `with counts as (select author_id, count(*) as n from posts group by author_id) select u.name, c.n from users u left join counts c on c.author_id = u.id`: it types each row as `unknown`
-- mysql: `with recursive nums (n) as (select 1 union all select n + 1 from nums where n < 5) select n from nums`: it types each row as `unknown`
-- sqlite: `with counts as (select author_id, count(*) as n from posts group by author_id) select u.name, c.n from users u join counts c on c.author_id = u.id`: it types each row as `unknown`
-- sqlite: `with counts as (select author_id, count(*) as n from posts group by author_id) select u.name, c.n from users u left join counts c on c.author_id = u.id`: it types each row as `unknown`
-- sqlite: `with recursive nums (n) as (select 1 union all select n + 1 from nums where n < 5) select n from nums`: it types each row as `unknown`
+- postgres: `with counts as (select author_id, count(*) as n from posts group by author_id) select u.name, c.n from users u join counts c on c.author_id = u.id`: its type is written by hand
+- postgres: `with counts as (select author_id, count(*) as n from posts group by author_id) select u.name, c.n from users u left join counts c on c.author_id = u.id`: its type is written by hand
+- postgres: `with recursive nums (n) as (select 1 union all select n + 1 from nums where n < 5) select n from nums`: its type is written by hand
 
-**Set operations**: no, 0 of 12
+**Set operations**: no, 0 of 4
 
-- postgres: `select name as v from users union select title from posts`: it types each row as `unknown`
-- postgres: `select nickname as v from users union all select title from posts`: it types each row as `unknown`
-- postgres: `select id as v from users union all select score from posts`: it types each row as `unknown`
-- postgres: `select id as v from users except select author_id from posts`: it types each row as `unknown`
-- mysql: `select name as v from users union select title from posts`: it types each row as `unknown`
-- mysql: `select nickname as v from users union all select title from posts`: it types each row as `unknown`
-- mysql: `select id as v from users union all select score from posts`: it types each row as `unknown`
-- mysql: `select id as v from users except select author_id from posts`: it types each row as `unknown`
-- sqlite: `select name as v from users union select title from posts`: it types each row as `unknown`
-- sqlite: `select nickname as v from users union all select title from posts`: it types each row as `unknown`
-- sqlite: `select id as v from users union all select score from posts`: it types each row as `unknown`
-- sqlite: `select id as v from users except select author_id from posts`: it types each row as `unknown`
+- postgres: `select name as v from users union select title from posts`: its type is written by hand
+- postgres: `select nickname as v from users union all select title from posts`: its type is written by hand
+- postgres: `select id as v from users union all select score from posts`: its type is written by hand
+- postgres: `select id as v from users except select author_id from posts`: its type is written by hand
 
-**Returning rows**: partly, 8 of 10
+**Returning rows**: partly, 4 of 5
 
 - postgres: `update users set nickname = 'anon' where id = $1 returning nickname`: `nickname` is typed `string | null`, but it is never null
-- sqlite: `update users set nickname = 'anon' where id = $1 returning nickname`: `nickname` is typed `string | null`, but it is never null
 
-**Enums**: partly, 2 of 8
+**Enums**: partly, 1 of 4
 
-- postgres: `select x.r from (select role as r from users) x`: it types each row as `unknown`
+- postgres: `select x.r from (select role as r from users) x`: its type is written by hand
 - postgres: `select status from tickets`: `status` is typed `string`, without its values
-- postgres: `select 'user' as kind, name as label from users union all select 'post', title from posts`: it types each row as `unknown`
-- mysql: `select x.r from (select role as r from users) x`: it types each row as `unknown`
-- mysql: `select 'user' as kind, name as label from users union all select 'post', title from posts`: it types each row as `unknown`
-- sqlite: `select 'user' as kind, name as label from users union all select 'post', title from posts`: it types each row as `unknown`
+- postgres: `select 'user' as kind, name as label from users union all select 'post', title from posts`: its type is written by hand
 
-## TypeORM 1.1.3
+**MySQL**: no. Prisma 8 supports it in early access.
+
+**SQLite**: no. Prisma 8 supports it in early access.
+
+## TypeORM 1.1.4
 
 **No codegen**: yes. Nothing to commit after a run.
 
@@ -1268,13 +1122,6 @@ Written by `./run.sh` on 2026-12-09. Each mark comes from what the tool answered
 - sqlite: `select p.title from posts p join users u on u.id = p.author_id where p.id = $1`: it does not infer one
 - sqlite: `select id from posts where author_id = $1`: it does not infer one
 - sqlite: `delete from users where id = $1`: it does not infer one
-
-**Nested JSON**: partly, 6 of 10
-
-- postgres: `select u.name, jsonb_agg(jsonb_build_object('id', p.id, 'title', p.title)) as v from users u join posts p on p.author_id = u.id group by u.id`: it types each row as `any`
-- postgres: `select u.name, (select jsonb_agg(p order by p.id) from posts p where p.author_id = u.id) as v from users u`: it types each row as `any`
-- mysql: `select u.name, json_arrayagg(json_object('id', p.id, 'title', p.title)) as v from users u join posts p on p.author_id = u.id group by u.id, u.name`: it types each row as `any`
-- sqlite: `select u.name, json_group_array(json_object('id', p.id, 'title', p.title)) as v from users u join posts p on p.author_id = u.id group by u.id`: it types each row as `any`
 
 **JSON Schema types**: no, 0 of 2
 

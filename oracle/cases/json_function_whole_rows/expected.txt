@@ -8,7 +8,7 @@ outer_joined.sql: many () -> { doc: jsonb string? }
 renamed_column.sql: many (p: int8) -> { doc: jsonb string? }
 row_column_definitions.sql: many () -> { doc: jsonb { a: int32?, b: string? } }
 row_of_a_table.sql: many () -> { doc: jsonb { id: int64, post_id: int64, body: string } }
-row_of_one_field.sql: one () -> { doc: jsonb { x: int32 } }
+row_of_one_field.sql: one () -> { doc: jsonb { x: 1 } }
 row_of_one_field_domain.sql: many () -> { doc: jsonb { x: int32? } }
 row_outer_joined.sql: many () -> { doc: jsonb { id: int64, body: string }? }
 row_rows_from_two.sql: many () -> { doc: jsonb { many_bodies: string?, generate_series: int32? } }

@@ -1,0 +1,1 @@
+select case when note is not null then case when paid_on is not null then concat(note, paid_on) else note end else 'none' end as note, coalesce(case when note is not null then note else null end, 'none') as filled from invoices

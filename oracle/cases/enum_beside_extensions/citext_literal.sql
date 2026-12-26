@@ -1,0 +1,1 @@
+select status, case when status = 'OPEN'::citext then jsonb_build_object('status', status) else jsonb_build_object('status', status, 'n', 1) end as built from loose where status = 'PAID'::citext or status::citext = 'OPEN'

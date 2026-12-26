@@ -1,0 +1,1 @@
+select case when i.id is not null then to_jsonb(i) end as invoice, case when i.id is not null then jsonb_build_object('it', to_jsonb(i)) end as within from orders o left join invoices i on i.id = o.invoice_id

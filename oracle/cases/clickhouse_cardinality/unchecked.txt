@@ -1,0 +1,1 @@
+no_table_totals.sql: the engine refuses it

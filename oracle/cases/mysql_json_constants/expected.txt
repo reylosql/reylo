@@ -5,13 +5,13 @@ discriminated.sql: many () -> { method: json { kind: 'card', last4: string } | {
 fallback.sql: many () -> { next: json { n: int32 } }
 five_kinds.sql: many () -> { event: json { type: 'created', by: string } | { type: 'paid', amount: int32, last4: string } | { type: 'refunded', amount: int32, reason: string? } | { type: 'shipped', tracking: string } | { type: 'closed' } }
 grouped.sql: many () -> { kind: varchar(≤20), doc: json { kind: 'total', n: int64 } }
-if_choice.sql: many () -> { method: json { kind: 'card', last4: string } | { kind: 'bank', iban: string }, doc: json { size: string } }
+if_choice.sql: many () -> { method: json { kind: 'card', last4: string } | { kind: 'bank', iban: string }, doc: json { size: 'small' | 'large' } }
 in_aggregate.sql: one () -> { methods: json ({ kind: 'card', last4: string } | { kind: 'bank', iban: string })[]?, cards: json ({ kind: 'card' })[]?, texts: json 'x'[]? }
 keyed.sql: many () -> { doc: json?, held: json { *: 'z' } }
-materialized.sql: one () -> { docs: json ({ kind: string, ok: int32, as: 'copy' })[]? }
+materialized.sql: one () -> { docs: json ({ kind: 'card', ok: 1, as: 'copy' })[]? }
 numbers.sql: one () -> { doc: json { double: 1, half: -2.5, long: number(double), decimal: number(decimal), negative: -5, false: false, compared: boolean } }
 object.sql: many () -> { doc: json { kind: 'card', n: 1, price: number(decimal), ok: true, none: null, id: int32 } }
-of_union.sql: many () -> { doc: json { kind: string }, kind: varchar }
+of_union.sql: many () -> { doc: json { kind: 'card' | 'bank' }, kind: varchar('card' | 'bank') }
 rollup.sql: many () -> { doc: json { kind: string?, row: 'total'?, n: int64? } }
 same_keys.sql: many () -> { doc: json { state: 'on' | 'off', id: int32 } }
 same_kind.sql: many () -> { method: json { kind: 'card' | 'bank', id: int32 } | { kind: 'card', last4: string } | { kind: 'bank', iban: string } }

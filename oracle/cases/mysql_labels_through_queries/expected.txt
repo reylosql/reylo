@@ -20,7 +20,7 @@ union_sets.sql: many () -> { tags: varchar? }
 union_two_enums.sql: many () -> { role: enum('admin' | 'member' | 'draft' | 'published') }
 union_with_literal.sql: many () -> { role: varchar }
 union_with_text.sql: many () -> { role: varchar }
-with_beside_table.sql: many () -> { role: enum('admin' | 'member'), one: int }
+with_beside_table.sql: many () -> { role: enum('admin' | 'member'), one: int(1) }
 with_chained.sql: many () -> { r: enum('admin' | 'member') }
 with_column_list.sql: many () -> { r: enum('admin' | 'member') }
 with_in_operand.sql: many () -> { v: varchar }

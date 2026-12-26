@@ -45,7 +45,7 @@ stable_view.sql: one () -> { doc: json int64[] }
 stable_window.sql: one () -> { doc: json int64[] }
 subquery_parenthesized.sql: many () -> { v: int64? }
 tested_expression.sql: one () -> { doc: json ((int64 | number)?)[] }
-values_row.sql: one () -> { doc: json int64?[] }
+values_row.sql: one () -> { doc: json ((1 | 2 | 3)?)[] }
 view_alias.sql: many () -> { w: int64? }
 view_column.sql: many () -> { v: int64? }
 view_derived.sql: one () -> { doc: json ((int64 | number)?)[] }

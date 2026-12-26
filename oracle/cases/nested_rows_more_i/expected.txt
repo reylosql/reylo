@@ -9,7 +9,7 @@ i08_derived_inside_array.sql: many () -> { arr: (public.addr{ street: text(¬NUL
 i09_union_jsonb.sql: many () -> { j: jsonb? }
 i10_union_array.sql: many () -> { arr: (public.addr{ street: text(¬NUL)?, zip: int4? }?)[]? }
 i11_join_alias.sql: many () -> { j: jsonb { id: int64, comment_id: int64, body: string, k: int32? } }
-i13_alias_equals_table.sql: many () -> { j: jsonb { id: int32 } }
+i13_alias_equals_table.sql: many () -> { j: jsonb { id: 1 } }
 i14_with_inside.sql: many () -> { j: jsonb? }
 i15_with_named_c.sql: many () -> { j: jsonb? }
 i16_correlated_array.sql: many () -> { arr: (public.addr{ street: text(¬NUL)?, zip: int4? }?)[] }

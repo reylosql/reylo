@@ -1,5 +1,5 @@
 // What the MySQL adapters share: a transaction's statements, and what a failed one ends.
-import { between, savepoint, TRANSACTION, TransactionError, type Around, type Kind, type Lost } from "./adapter.ts";
+import { between, holding, savepoint, TRANSACTION, TransactionError, type Around, type Kind, type Lost } from "./adapter.ts";
 import type { AnyClient } from "./definition.ts";
 import { answer, isPool, promised } from "./drivers-mysql.ts";
 import { readMysqlError } from "./query-error.ts";
@@ -60,8 +60,8 @@ export const beginOrNest = (say: Say): Around => async (c, f, gone) => {
 
 export const onMysql2: Say = (c, sql) => promised(c).query(sql);
 /** The adapter's kind on a mysql2 pool or connection, whose statements `driver` runs. A promise wrapper holds its connection, and the callback API makes a new wrapper each time it is asked for one. */
-export const mysql2Kind = (driver: Driver): Kind => ({ ...mysql(onMysql2), driver, pool: isPool, connection: (c) => c.connection ?? c, begin: mysqlTransaction(onMysql2, isPool, (c) => promised(c).getConnection()) });
+export const mysql2Kind = (driver: Driver): Kind => ({ ...mysql(onMysql2), driver, pool: isPool, lent: holding, connection: (c) => c.connection ?? c, begin: mysqlTransaction(onMysql2, isPool, (c) => promised(c).getConnection()) });
 
 export const onMariadb: Say = (c, sql) => answer((done) => c.query(sql, undefined, done));
 /** The same on a mariadb pool or connection. */
-export const mariadbKind = (driver: Driver): Kind => ({ ...mysql(onMariadb), driver, pool: isPool, begin: mysqlTransaction(onMariadb, isPool, (c) => answer((done) => c.getConnection(done))) });
+export const mariadbKind = (driver: Driver): Kind => ({ ...mysql(onMariadb), driver, pool: isPool, lent: holding, begin: mysqlTransaction(onMariadb, isPool, (c) => answer((done) => c.getConnection(done))) });

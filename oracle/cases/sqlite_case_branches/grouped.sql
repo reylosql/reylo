@@ -1,0 +1,1 @@
+select status, case when count(*) > 1 then json_object('n', count(*), 'all', json_group_array(paid_at)) when status = 'paid' then json_object('at', max(paid_at), 'status', status) else json_object('status', status) end as at from invoices group by status

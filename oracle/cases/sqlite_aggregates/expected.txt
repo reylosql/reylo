@@ -7,8 +7,8 @@ having_filter.sql: at_most_one () -> { low: string(UTF-8, ill-formed), high: str
 having_not_positive.sql: at_most_one () -> { least: int64? }
 left_join_counted.sql: many () -> { id: INTEGER, least: int64, doc: json { q: int64 } }
 left_join_grouped.sql: many () -> { id: INTEGER, least: int64? }
-no_from.sql: one () -> { m: int64, x: string(UTF-8, ill-formed), g: string(UTF-8, ill-formed) }
-no_from_where.sql: one () -> { m: int64? }
+no_from.sql: one () -> { m: int64(1), x: string(UTF-8, ill-formed, 'x'), g: string(UTF-8, ill-formed) }
+no_from_where.sql: one () -> { m: int64(1)? }
 sum_all.sql: one () -> { cents: int64? }
 sum_derived.sql: many () -> { order_id: INTEGER, total: int64 }
 sum_grouped.sql: many () -> { customer: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), cents: int64?, weight: float(11,52)? }

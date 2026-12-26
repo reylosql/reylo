@@ -1,0 +1,37 @@
+case_mixed.sql: many () -> { s: varchar }
+coalesce_default.sql: many () -> { id: int, note: varchar }
+computed.sql: many () -> { u: varchar?, n: bigint }
+derived_renamed.sql: many () -> { a: varchar(≤9), b: int(0 | 1) }
+generated.sql: many () -> { n: int(1), twice: int?, loose: int? }
+if_ifnull.sql: many () -> { s: varchar('on' | 'off'), t: bigint | int, small: tinyint(1 | 2)?, flag: tinyint(1) }
+json.sql: many () -> { doc: json { kind: 'org', live: 0 | 1, flag: int8, small: 1 | 2 | 9 } }
+json_arrayagg.sql: one () -> { items: json ({ kind: 'org' | 'note' })[]? }
+lateral.sql: many () -> { s: int }
+lateral_renamed.sql: many () -> { a: int }
+min_max.sql: one () -> { first: varchar?, live: int | bigint? }
+min_max_by_group.sql: many () -> { live: int(0 | 1), s: varchar }
+mixed_types.sql: many () -> { a: varchar, b: decimal(0 | 1 | 1.5), c: varchar }
+nullif_one.sql: many () -> { s: varchar? }
+number_forms.sql: many () -> { vote: smallint(-1 | 0 | 1), big: bigint(1 | 2), one: int(1), kind: varchar(≤9), named: varchar }
+number_negative.sql: many () -> { vote: smallint(0 | 1) }
+recursive.sql: many () -> { n: bigint | int, k: varchar }
+scalar_subquery.sql: many () -> { id: int, s: varchar? }
+union.sql: many () -> { kind: varchar('org' | 'note'), status: varchar? }
+union_in_with.sql: many () -> { kind: varchar('org' | 'note'), status: varchar?, id: int | bigint }
+view_kept.sql: many () -> { status: varchar, live: int | bigint }
+view_union.sql: many () -> { kind: varchar, status: varchar? }
+volatile_case.sql: many () -> { n: bigint | int }
+where_before_max.sql: one () -> { s: varchar? }
+where_case.sql: many () -> { kind: varchar('Org' | 'note') }
+where_equal.sql: many () -> { id: int, status: varchar(≤9) }
+where_in.sql: many () -> { status: varchar(≤9), live: int(1) }
+where_live.sql: many () -> { live: int(1), small: tinyint(2) }
+where_none.sql: many () -> { status: varchar(≤9) }
+where_not.sql: many () -> { status: varchar(≤9) }
+where_or.sql: many () -> { status: varchar(≤9), live: int(0 | 1) }
+where_other_table.sql: many () -> { status: varchar(≤9), note: varchar(≤9) }
+where_outer_null.sql: many () -> { id: int, status: varchar(≤9)? }
+where_over_with.sql: many () -> { kind: varchar('org' | 'note'), status: varchar }
+where_param.sql: many (status: varchar) -> { status: varchar(≤9) }
+whole_number.sql: many () -> { live: int(0 | 1), l: bigint(0 | 1 | 2) }
+with_star.sql: many () -> { status: varchar(≤9), live: int(0 | 1) }

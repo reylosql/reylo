@@ -10,6 +10,9 @@ const version: string = JSON.parse(readFileSync(join(root, "node_modules/postgre
 // The embedded Postgres has no pg_jsonschema, so the schema file loads without that extension and its CHECK.
 const schema = readFileSync(join(root, "schema/postgres.sql"), "utf8").replace(/create extension[^\n]*\n/, "").replace(/ check \(jsonb_matches_schema\(.*?, payload\)\)/, "");
 
+// What its scalar types for a parameter take (`postgres-typed-sql/scalars`): a generated file imports them by name.
+const SCALARS = { PgInt8Input: "bigint | number | string", PgTimestampTzInput: "Date | string" };
+
 function bounds(text: string): Card | null {
   const m = text.match(/rowBounds:\s*\{\s*min:\s*(\d+),\s*max:\s*(\d+|null)/);
   if (!m) return null;
@@ -25,21 +28,21 @@ export const postgrestypedsql: Tool = {
   version,
   dbs: ["postgres"],
   noConnectNote: "It loads your schema file into an embedded Postgres, and never connects to your database.",
-  // Its experimental import workflow: TypeScript 7.1 types a .typed.sql import through its content mapper. A wrong assignment must fail with the query's type, with nothing left to commit.
+  // Its second way: tsrs, a TypeScript 7.1 compiler, types a .typed.sql import through the package's content mapper. A wrong assignment must fail with the query's type, with nothing left to commit.
   async withoutGenerating() {
     const dir = workdir("pts-direct");
     symlinkSync(join(root, "node_modules"), join(dir, "node_modules"));
     mkdirSync(join(dir, "src"));
     writeFileSync(join(dir, "package.json"), '{"name":"p","private":true,"type":"module"}\n');
     writeFileSync(join(dir, "schema.sql"), schema);
-    writeFileSync(join(dir, "postgres-typed-sql.config.mjs"), "export default { schema: ['schema.sql'], codecProfile: 'node-postgres', imports: { runtime: 'postgres-typed-sql/adapters/node-postgres', scalars: 'postgres-typed-sql/scalars' } }\n");
+    writeFileSync(join(dir, "postgres-typed-sql.config.mjs"), "export default { schema: './schema.sql' }\n");
     writeFileSync(join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true, noEmit: true, module: "nodenext", target: "es2023", skipLibCheck: true, types: [] }, include: ["src"], contentMappers: [{ package: "postgres-typed-sql", extensions: [".typed.sql"], options: { config: "./postgres-typed-sql.config.mjs" } }] }));
     writeFileSync(join(dir, "src/q.typed.sql"), "select id, name from users where id = :id\n");
     writeFileSync(join(dir, "src/main.ts"), 'import q from "./q.typed.sql";\nconst wrong: number = q;\nexport { wrong };\n');
     gitInit(dir);
-    const run = sh("node", [join(root, "node_modules/typescript-7/bin/tsc"), "--noEmit", "--runExternalCode"], { cwd: dir });
+    const run = sh(join(root, "node_modules/.bin/tsrs"), ["--project", "tsconfig.json", "--runExternalCode"], { cwd: dir });
     const typed = /TS2322/.test(run.all) && /main\.ts/.test(run.all);
-    return typed && gitDelta(dir).length === 0 ? "By default it writes files to commit. An experimental workflow on TypeScript 7.1 types the import with nothing generated." : null;
+    return typed && gitDelta(dir).length === 0 ? "By default it writes files to commit. Its content mapper for `tsrs`, a TypeScript 7.1 compiler, types the import with nothing generated." : null;
   },
   async analyze(_db, statements, urls) {
     const answers: Record<string, Answer> = {};
@@ -51,14 +54,14 @@ export const postgrestypedsql: Tool = {
     mkdirSync(join(dir, "src/q"), { recursive: true });
     writeFileSync(join(dir, "package.json"), '{"name":"p","private":true,"type":"module"}\n');
     writeFileSync(join(dir, "db/schema.sql"), schema);
-    writeFileSync(join(dir, "postgres-typed-sql.config.mjs"), "import { defineConfig } from 'postgres-typed-sql'\nexport default defineConfig({ schema: './db/schema.sql', include: ['./src'], imports: { runtime: 'postgres-typed-sql/adapters/node-postgres', scalars: 'postgres-typed-sql/scalars' }, codecProfile: 'node-postgres' })\n");
+    writeFileSync(join(dir, "postgres-typed-sql.config.mjs"), "import { defineConfig } from 'postgres-typed-sql'\nexport default defineConfig({ schema: './db/schema.sql', include: ['./src'] })\n");
     statements.forEach((s, i) => writeFileSync(join(dir, `src/q/q${i}.typed.sql`), `${rewrite(s.sql, (n) => `:p${n}`)}\n`));
     gitInit(dir);
     const run = sh(bin, ["generate"], { cwd: dir, timeout: 600_000 });
     statements.forEach((s, i) => {
       const out = join(dir, `src/q/q${i}.typed-sql.ts`);
       if (!existsSync(out)) { answers[s.key] = failed(run.all.split("\n").filter((l) => l.includes(`q${i}`)).slice(0, 3).join(" ") || run.all); return; }
-      const d = readTsDeclarations(out);
+      const d = { ...SCALARS, ...readTsDeclarations(out) };
       const params = d[`Q${i}Params`];
       const row = d[`Q${i}Row`];
       const order = (s.sql.match(/\$\d+/g) ?? []).map((m) => `p${m.slice(1)}`);
