@@ -30,6 +30,8 @@ jobs:
     runs-on: ubuntu-latest
     name: Check the dispatch
     permissions: {}
+    outputs:
+      released: ${{ steps.released.outputs.released }}
     steps:
       # Steps, not a job-level `if:`: a skipped job is silent, and the run would go green having released nothing while looking like it had.
       - name: Refuse to release from any ref but main
@@ -47,6 +49,22 @@ jobs:
           NOTES: ${{ inputs.notes }}
         run: |
           [ -n "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ] || { echo "::error::the notes input is empty: gh workflow run release.yml -R $GITHUB_REPOSITORY -f notes=\"\$(cat notes.md)\""; exit 1; }
+
+      # npm's trusted publishing cannot make a package's first publish, so a name npm lacks would fail `stage` with the packages before it staged already.
+      - name: Refuse a package npm doesn't know yet
+        run: |
+          curl -sf "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/npm/platforms.json" > "$RUNNER_TEMP/platforms.json"
+          for name in $(jq -r '.[].platform | "@reylosql%2fengine-\(.)"' "$RUNNER_TEMP/platforms.json") reylo @reylosql%2fbetter-auth; do
+            curl -sf -o /dev/null "https://registry.npmjs.org/$name" || { echo "::error::npm has no package ${name/\%2f//}: publish its 0.0.0 placeholder and add its stage-only trusted publisher, then dispatch again"; exit 1; }
+          done
+
+      # A dispatch of a version already tagged rewrites its notes and stages nothing. A package that came after that version isn't on npm at it, and is not staged or waited for.
+      - name: Read whether the version is released
+        id: released
+        run: |
+          version="$(curl -sf "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/package.json" | jq -r .version)"
+          tag="$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/v$version")" || { echo "::error::could not look up the tag v$version"; exit 1; }
+          if [ -n "$tag" ]; then echo "v$version is released"; echo "released=true" >> "$GITHUB_OUTPUT"; else echo "released=false" >> "$GITHUB_OUTPUT"; fi
 
       # A quick docs fix is made on `release`, which reylo.dev serves, and then merged into main. `finish` moves `release` to the new tag, so a fix main doesn't hold yet would drop off the site with nothing to say so. `git cherry` lists each commit of `release` whose change this commit lacks, by reachability or by an equal patch (a cherry-pick), and a prerelease, which leaves `release` alone, is not held up. The public repository answers a fetch without a credential, and a refusal stages nothing.
       - name: Refuse to move reylo.dev past a docs fix main lacks
@@ -214,6 +232,7 @@ jobs:
       - name: Stage every package on npm
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          RELEASED: ${{ needs.preflight.outputs.released }}
         # npm refuses a prerelease without a dist-tag, and one under `latest` would reach every `npm install reylo`, so a prerelease goes under its first identifier (0.8.0-beta.1 under `beta`) and a release under `latest`, npm's default
         run: |
           tag=()
@@ -222,6 +241,7 @@ jobs:
             bash .github/scripts/npm-stage-publish.sh "dist/engine-$platform" --provenance --access public ${tag[@]+"${tag[@]}"}
           done
           for name in reylo better-auth; do
+            if [ "$name" = better-auth ] && [ "$RELEASED" = true ]; then continue; fi
             bash .github/scripts/npm-stage-publish.sh "dist/$name" --provenance --access public ${tag[@]+"${tag[@]}"}
           done
 
@@ -229,9 +249,10 @@ jobs:
         id: served
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          RELEASED: ${{ needs.preflight.outputs.released }}
         run: |
           served=true
-          for name in $(jq -r '.[].platform | "@reylosql%2fengine-\(.)"' npm/platforms.json) reylo @reylosql%2fbetter-auth; do
+          for name in $(jq -r '.[].platform | "@reylosql%2fengine-\(.)"' npm/platforms.json) reylo $([ "$RELEASED" = true ] || echo @reylosql%2fbetter-auth); do
             curl -sf "https://registry.npmjs.org/$name/$VERSION" > /dev/null || served=false
           done
           echo "served=$served" >> "$GITHUB_OUTPUT"
@@ -265,7 +286,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   finish:
-    needs: [build, playground, stage]
+    needs: [preflight, build, playground, stage]
     # held by the environment's required reviewer, not by a runner: GitHub keeps the run waiting for up to 30 days, with no six-hour cap, until the deployment is approved. It is a resume signal only; a version nobody approved on npm still stops this job at the registry check.
     environment: release-approval
     runs-on: ubuntu-latest
@@ -282,6 +303,7 @@ jobs:
         env:
           VERSION: ${{ needs.stage.outputs.version }}
           PLATFORMS: ${{ needs.build.outputs.matrix }}
+          RELEASED: ${{ needs.preflight.outputs.released }}
         run: |
           deadline=$(( $(date +%s) + 340 * 60 ))
           wait_for () {
@@ -301,7 +323,7 @@ jobs:
             wait_for "@reylosql/engine-$platform@$VERSION" "https://registry.npmjs.org/@reylosql%2fengine-$platform/$VERSION"
           done
           wait_for "reylo@$VERSION" "https://registry.npmjs.org/reylo/$VERSION"
-          wait_for "@reylosql/better-auth@$VERSION" "https://registry.npmjs.org/@reylosql%2fbetter-auth/$VERSION"
+          [ "$RELEASED" = true ] || wait_for "@reylosql/better-auth@$VERSION" "https://registry.npmjs.org/@reylosql%2fbetter-auth/$VERSION"
 
       # the public repository answers `git ls-remote` without a credential, so none is kept on disk
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

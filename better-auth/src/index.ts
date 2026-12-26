@@ -31,7 +31,7 @@ export function reyloAdapter(db: Handle, { schema = "reylo/schema.sql", debugLog
     // Better Auth looks an adapter up by the object itself, so it is added to and never copied.
     const adapter = Object.assign(on(db, false), {
       id: "reylo",
-      // Loaded where it is asked for, so that an app's bundle holds none of it.
+      // Loaded where it is asked for, by the command alone.
       async createSchema(auth: BetterAuthOptions, file = schema) {
         return (await import("./schema.ts")).schemaFile(file, auth, target, db);
       },

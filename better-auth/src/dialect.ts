@@ -1,7 +1,7 @@
 // Kysely's dialects over a Reylo handle: Kysely writes each of Better Auth's statements, and the
 // handle runs it on whichever driver it has.
 import { AliasNode, IdentifierNode, MssqlAdapter, MssqlIntrospector, MssqlQueryCompiler, MysqlAdapter, MysqlIntrospector, MysqlQueryCompiler, PostgresAdapter, PostgresIntrospector, PostgresQueryCompiler, RawNode, SelectionNode, SelectQueryNode, SqliteAdapter, SqliteIntrospector, SqliteQueryCompiler, type CompiledQuery, type DatabaseConnection, type Dialect, type Driver, type QueryResult } from "kysely";
-import { defineQuery } from "reylo";
+import { defineQuery } from "reylo/module";
 import { documents, driverZone, read, refuseZoneless, written, type Fields } from "./fields.ts";
 
 /** What a `reylo()` returns, on any driver. */
@@ -50,7 +50,7 @@ export type Target = {
 
 export function targetOf(db: Handle): Target {
   const on = (db as { "~on"?: On } | undefined)?.["~on"];
-  if (!on) throw new TypeError("reyloAdapter() takes what reylo() returns: reyloAdapter(reylo(pool)).");
+  if (!on) throw new TypeError(typeof db?.run === "function" ? "This reylo is older than @reylosql/better-auth needs: install the same version of both." : "reyloAdapter() takes what reylo() returns: reyloAdapter(reylo(pool)).");
   const [{ driver, begin, say }, client] = on, database = driver.dialect as Database;
   if (!DATABASES[database]) throw new TypeError(`Better Auth does not run on ${driver.dialect}: pass a reylo() on Postgres, MySQL, SQLite or SQL Server.`);
   return { database, type: DATABASES[database].type, transacts: !!(driver.run ? begin : say), say: say && ((sql) => say(client, sql)), mysql2: driver.label.includes("mysql2") };

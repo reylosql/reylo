@@ -247,7 +247,7 @@ describe("dates Better Auth wrote on the app's own client, before the app moved 
     const create = async (email: string) => (await betterAuth({ ...dated, database: reyloAdapter(onPg(pool)) }).$context).adapter.create<{ createdAt: Date; birthday: Date }>({ model: "user", data: { name: "a", email, emailVerified: false, createdAt: at, updatedAt: at, birthday } });
     await pool.query(sql.replaceAll("timestamptz", "timestamp"));
     process.env.TZ = "Asia/Tokyo";
-    await expect(create("a@example.com")).rejects.toThrow('"user"."createdAt", "user"."updatedAt"');
+    await expect(create("a@example.com")).rejects.toThrow('what time "user"."createdAt" holds, nor 12 more');
     expect(await users(onPg(pool))).toBe(0);
     process.env.TZ = "UTC";
     expect((await create("b@example.com")).createdAt).toEqual(at);
@@ -317,6 +317,7 @@ test("a statement waits its turn only on a connection that answers at once", asy
 
 test("refuses what it can't run on", () => {
   expect(() => reyloAdapter(new pg.Pool() as never)).toThrow("reyloAdapter() takes what reylo() returns");
+  expect(() => reyloAdapter({ run() {} })).toThrow("install the same version of both");
   expect(() => reyloAdapter(onClickhouse({ query() {}, command() {}, insert() {}, exec() {} } as never) as never)).toThrow("Better Auth does not run on clickhouse");
   expect(targetOf(onD1({ prepare() {}, batch() {}, exec() {} } as never)).transacts).toBe(false);
 });

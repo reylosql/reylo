@@ -19,6 +19,9 @@ export function query<Params, Row, C extends Cardinality, D extends Dialect>(for
   return format === FORMAT ? make<Params, Row, C, D>(q, raw) : outdated(q);
 }
 
+/** For @reylosql/better-auth, whose statements are written as the app runs: `reylo` itself would load the migrations with it. */
+export { defineQuery } from "./query.ts";
+
 // On every database.
 export { castWriter, codedNumbersReader, codedReader, codedWriter, numbersReader, readExactJson, rowsWriter, schemaWriter } from "./pieces.ts";
 export { checkAny, checkArray, checkBoolean, checkBytes, checkClockCast, checkDate, checkDecimal, checkFloat, checkFormats, checkInstant, checkInteger, checkIntegerCast, checkInterval, checkJson, checkLabel, checkPlain, checkSchema, checkText, checkUuid } from "./checks.ts";

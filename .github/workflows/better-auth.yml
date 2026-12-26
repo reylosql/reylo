@@ -1,0 +1,94 @@
+# .github/workflows/better-auth.yml
+
+name: better-auth
+
+# @reylosql/better-auth (better-auth/): Better Auth's own adapter tests on a Reylo handle over each driver, but the
+# one Better Auth leaves out on MySQL, then sign-ups through Better Auth itself, then the built package in an app.
+# test.yml calls it with the versions the lockfile holds. Each night it runs on the newest Better Auth, whose adapter
+# and migrations this package builds on.
+on:
+  workflow_call:
+  schedule:
+    - cron: "47 5 * * *"
+  workflow_dispatch:
+    inputs:
+      latest:
+        description: Run on the newest Better Auth, as each night does
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  better-auth:
+    if: ${{ !github.event.repository.private }}
+    name: Run Better Auth on every driver
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 25432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+        ports:
+          - 23306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
+      # SQL Server 2022 for Linux, on x86-64 alone. Its sa password is the run's own, never a secret kept anywhere.
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: Rx-${{ github.run_id }}-pw
+        ports:
+          - 14333:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$MSSQL_SA_PASSWORD\" -Q 'select 1' -b -o /dev/null"
+          --health-interval 3s
+          --health-timeout 10s
+          --health-retries 60
+    env:
+      REYLO_TEST_PG: postgres://postgres@127.0.0.1:25432/postgres
+      REYLO_TEST_MYSQL: mysql://root@127.0.0.1:23306
+      REYLO_TEST_SQLSERVER: sqlserver://sa:Rx-${{ github.run_id }}-pw@127.0.0.1:14333/master
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
+        with:
+          nub-version: "0.9.6"
+          node-version: "24"
+          cache-key-prefix: ${{ github.job }}
+          cache-dependency-path: |
+            **/pnpm-lock.yaml
+            **/package-lock.json
+      - run: nub install --frozen-lockfile
+      - run: nub install --frozen-lockfile
+        working-directory: better-auth
+      # Better Auth releases a few times a week, and an app may install any of them.
+      - name: Take the newest Better Auth
+        if: github.event_name == 'schedule' || inputs.latest
+        run: |
+          nub add --save-dev better-auth@latest auth@latest @better-auth/test-utils@latest @better-auth/sso@latest
+          nub add @better-auth/kysely-adapter@latest
+        working-directory: better-auth
+      - run: node node_modules/typescript/bin/tsc -p better-auth/tsconfig.json
+      - run: nub run test
+        working-directory: better-auth
+      - run: node better-auth/build.ts

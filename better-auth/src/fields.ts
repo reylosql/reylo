@@ -65,7 +65,7 @@ export async function refuseZoneless(ask: Ask, fields: Fields): Promise<void> {
   const dates = [...fields].flatMap(([table, columns]) => [...columns].flatMap(([column, type]) => (type === "date" ? [[table, column] as const] : [])));
   const zoneless = await ask("select case when pg_table_is_visible(c.oid) then c.relname end as \"table\", n.nspname || '.' || c.relname as \"qualified\", a.attname as \"column\" from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace where a.atttypid = 'timestamp'::regtype and not a.attisdropped", []);
   const found = dates.filter(([table, column]) => zoneless.some((z) => (z.table === table || z.qualified === table) && z.column === column)).map(([table, column]) => `"${table}"."${column}"`);
-  if (found.length) throw new TypeError(`Better Auth can't tell what time ${found.join(", ")} ${found.length > 1 ? "hold" : "holds"}: a Postgres timestamp names no time zone, libraries write one in different zones, and this process is not in UTC. Make ${found.length > 1 ? "each" : "it"} a timestamptz (alter column … type timestamptz using … at time zone 'UTC', or the zone it was written in).`);
+  if (found.length) throw new TypeError(`Better Auth can't tell what time ${found[0]} holds${found.length > 1 ? `, nor ${found.length - 1} more of its columns` : ""}: a Postgres timestamp names no time zone, libraries write one in different zones, and this process is not in UTC. Make each a timestamptz (alter column … type timestamptz using … at time zone 'UTC', or the zone it was written in).`);
 }
 
 /** `rows` as Better Auth reads them: a date as a Date, and an integer past 32 bits as a number. A joined table's columns are under names Better Auth gives them. */

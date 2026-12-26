@@ -30,6 +30,7 @@
     "defineClickhouseQuery",
     "defineMysqlQuery",
     "definePostgresQuery",
+    "defineQuery",
     "defineSqliteQuery",
     "defineSqlserverQuery",
     "describes",

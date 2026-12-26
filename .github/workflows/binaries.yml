@@ -29,7 +29,7 @@ on:
       - engine/core/src/stack.rs
       - npm/**
       - scripts/build.ts
-      - better-auth/build.ts
+      - better-auth/**
       - src/cli.ts
       - src/native.ts
       - src/engine.ts
@@ -68,7 +68,7 @@ on:
       - package.json
       - tsconfig.build.json
       - scripts/build.ts
-      - better-auth/build.ts
+      - better-auth/**
       - src/cli.ts
       - src/native.ts
       - src/engine.ts

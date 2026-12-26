@@ -17,6 +17,8 @@
     "kysely": "^0.29.0"
   },
   "peerDependencies": {
+    "@better-auth/core": "^1.7.32",
+    "@better-auth/utils": "^0.4.2 || ^0.5.0",
     "better-auth": "^1.7.32",
     "reylo": "*"
   },
@@ -36,6 +38,7 @@
     "mysql2-3.15": "npm:mysql2@3.15.3",
     "pg": "^8.23.0",
     "postgres": "^4.2.0",
+    "reylo": "link:..",
     "vitest": "^4.0.0"
   }
 }
