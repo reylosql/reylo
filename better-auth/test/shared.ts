@@ -38,7 +38,7 @@ export async function sqlserverPool(name: string) {
 }
 
 /** What brings `db` up to the auth config, as one script. */
-export const schemaOf = async (auth: BetterAuthOptions, db: Handle) => `${(await lacking(auth, targetOf(db), db)).statements.join(";\n\n")};`;
+export const schemaOf = async (auth: BetterAuthOptions, db: Handle) => `${(await lacking(auth, targetOf(db), db)).join(";\n\n")};`;
 
 /** `open` gives an empty database, each time it is called. */
 export async function suites(name: string, open: () => Promise<Handle> | Handle, onFinish?: () => unknown) {
@@ -50,7 +50,7 @@ export async function suites(name: string, open: () => Promise<Handle> | Handle,
       db = await open();
       // The tables as `npx auth generate` writes them to schema.sql.
       const target = targetOf(db);
-      for (const sql of (await lacking(options, target, db)).statements) await db.run(defineQuery({ dialect: target.database, sql, params: [], cardinality: "none" } as any));
+      for (const sql of await lacking(options, target, db)) await db.run(defineQuery({ dialect: target.database, sql, params: [], cardinality: "none" } as any));
     },
     // MySQL's default collation takes an upper case letter for a lower case one, so Better Auth's own tests of its adapter leave this one out there too.
     tests: [normalTestSuite(), transactionsTestSuite(), authFlowTestSuite(), numberIdTestSuite(), joinsTestSuite(), uuidTestSuite(), caseInsensitiveTestSuite(targetOf(db).database === "mysql" ? { disableTests: { "findOne - eq with mode sensitive (default) should not match different case": true } } : {})],

@@ -19,6 +19,12 @@ beforeEach(() => {
   writeFileSync(file, projects);
 });
 
+test("makes the file where neither it nor the database holds anything", { timeout: 60_000 }, () => {
+  rmSync(file);
+  generate();
+  new DatabaseSync(":memory:").exec(readFileSync(file, "utf8"));
+});
+
 test("adds the tables before the app's own, then a plugin's after them", { timeout: 60_000 }, () => {
   generate();
   const first = readFileSync(file, "utf8");
@@ -26,7 +32,7 @@ test("adds the tables before the app's own, then a plugin's after them", { timeo
   // Before the database has them, a second run would write them again.
   const again = spawnSync(process.execPath, [cli, "generate", "--yes"], { cwd: app, env: env({ ORGANIZATIONS: "1" }), encoding: "utf8" });
   expect(again.status).not.toBe(0);
-  expect(again.stderr).toContain("already has some of what the database lacks");
+  expect(again.stderr).toContain("has more of user than the database does");
   expect(again.stderr).not.toContain("    at ");
   expect(readFileSync(file, "utf8")).toBe(first);
 

@@ -159,6 +159,26 @@ describe.each(Object.keys(CLIENTS))("%s", (name) => {
     expect(await adapter.deleteMany({ model: "user", where })).toBe(1);
   });
 
+  test("keeps the statements of one transaction apart when they run side by side", { timeout: 60_000 }, async ({ skip }) => {
+    const { db, exec } = await CLIENTS[name]!();
+    if (!targetOf(db).transacts) skip();
+    const serial = { ...options, advanced: { database: { generateId: "serial" } } } satisfies BetterAuthOptions;
+    await exec(await schemaOf(serial, db));
+    const { adapter } = await betterAuth({ ...serial, database: reyloAdapter(db) }).$context;
+    const emails = ["a", "b", "c", "d"].map((n) => `${n}@example.com`), now = new Date();
+    await adapter.transaction(async (trx) => {
+      const made = await Promise.all(emails.flatMap((email) => [
+        trx.create<{ id: string; email: string }>({ model: "user", data: { name: "a", email, emailVerified: false, createdAt: now, updatedAt: now } }),
+        trx.findOne({ model: "user", where: [{ field: "email", value: "none" }] }),
+      ]));
+      const users = made.filter((user) => user !== null) as { id: string; email: string }[];
+      expect(users.map((user) => user.email)).toEqual(emails);
+      expect(new Set(users.map((user) => user.id)).size).toBe(4);
+      const claim = () => trx.updateMany({ model: "user", where: [{ field: "id", value: users[0]!.id }, { field: "name", value: "a" }], update: { name: "claimed" } });
+      expect(await Promise.all([claim(), claim()])).toEqual([1, 0]);
+    });
+  });
+
   test("refuses an update of a row another request deleted since the transaction read it", { timeout: 60_000 }, async ({ skip }) => {
     if (!/^(?:pg$|postgres\.js|drizzle|mysql2|mariadb)/.test(name)) skip();
     const { db, exec } = await CLIENTS[name]!();

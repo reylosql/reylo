@@ -86,6 +86,8 @@ class Connection implements DatabaseConnection {
   /** The error SQLite undid the transaction with. */
   lost?: { readonly cause: unknown } | undefined;
   readonly driver: ReyloDriver;
+  /** The last statement on the connection: MySQL's takes two, which another would come between. */
+  last: Promise<unknown> = Promise.resolve();
 
   constructor(driver: ReyloDriver) {
     this.driver = driver;
@@ -97,7 +99,11 @@ class Connection implements DatabaseConnection {
     // Outside the transaction, what follows would commit by itself.
     if (this.lost) throw new Error("SQLite rolled this transaction back when a statement in it failed.", this.lost);
     try {
-      return (await this.#run(compiled)) as QueryResult<R>;
+      if (this.driver.target.database !== "mysql" || !(this.end || this.driver.held)) return await this.#run(compiled);
+      // One transaction is one connection, which each Connection on a held handle shares.
+      const connection = this.driver.held ? this.driver : this, turn = connection.last.then(() => this.#run(compiled));
+      connection.last = turn.catch(() => {});
+      return await turn;
     } catch (error) {
       if (say && this.end && undone(say)) this.lost = { cause: error };
       throw error;
@@ -149,6 +155,7 @@ class ReyloDriver implements Driver {
   readonly db: Handle;
   readonly fields: Fields;
   readonly held: boolean;
+  last: Promise<unknown> = Promise.resolve();
 
   constructor(target: Target, db: Handle, fields: Fields, held: boolean) {
     this.target = target;
