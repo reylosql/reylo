@@ -45,11 +45,11 @@ impl Columns {
             let types: Vec<Option<u32>> = row.get(2)?.as_array()?.iter().map(crate::host::as_u32).collect();
             Some((crate::host::as_str(row.first()?)?.to_string(), types))
         };
-        let checked = |row: &Vec<Value>, test: &str| {
-            let checks: Vec<String> = crate::host::as_strings(row.get(6)?)?.into_iter().filter(|check| check.contains(test)).collect();
+        let checked = |row: &Vec<Value>, test: &dyn Fn(&str) -> bool| {
+            let checks: Vec<String> = crate::host::as_strings(row.get(6)?)?.into_iter().filter(|check| test(check)).collect();
             (!checks.is_empty()).then_some((crate::host::as_str(row.first()?)?.to_string(), checks))
         };
-        Columns(rows.iter().filter_map(named).collect(), rows.iter().filter_map(typed).collect(), rows.iter().filter_map(|row| checked(row, " NULL")).collect(), rows.iter().filter_map(|row| checked(row, "= ANY (")).collect())
+        Columns(rows.iter().filter_map(named).collect(), rows.iter().filter_map(typed).collect(), rows.iter().filter_map(|row| checked(row, &|check| check.contains(" NULL"))).collect(), rows.iter().filter_map(|row| checked(row, &|check| check.split(" = ").skip(1).any(|value| value.starts_with("ANY (") || value.starts_with(|c: char| c == '\'' || c.is_ascii_digit())))).collect())
     }
 
     /// Whether a CHECK of a relation may hold a column to a value.

@@ -8,8 +8,8 @@ import { failed, rewrite, type Answer, type FieldShape, type Statement, type Too
 export const root = resolve(import.meta.dirname, "..");
 export const versionOf = (pkg: string): string => JSON.parse(readFileSync(join(root, "node_modules", pkg, "package.json"), "utf8")).version;
 
-// `value`: the code evaluates to the column's value itself, as a count does, rather than to rows. `pick`: the path to the column's value in each row, for an ORM that nests it (`_max.id`); `paths`: the same for each of several columns, by the probe's name for it.
-export type Code = string | { code: string; value?: true; pick?: string; paths?: Record<string, string> };
+// `value`: the code evaluates to the column's value itself, as a count does, rather than to rows. `pick`: the path to the column's value in each row, for an ORM that nests it (`_max.id`); `paths`: the same for each of several columns, by the probe's name for it. `declared`: the code names its own result's type, as an ORM's raw SQL that takes no fragment without one does, so what comes back is the user's word and not the ORM's. `neverNull`: the columns this query never returns null for where the probe's SQL does.
+export type Code = string | { code: string; value?: true; pick?: string; paths?: Record<string, string>; declared?: true; neverNull?: string[] };
 // A function writes the query from the probe's SQL, for an ORM whose only way to say it is its raw SQL. `null`: the ORM has no query this probe can fairly stand for, and the comment beside it says why.
 export type Entry = Code | Partial<Record<Db, Code>> | ((sql: string) => Code) | null;
 export interface Project {
@@ -25,6 +25,7 @@ export interface OrmSpec {
   version: string;
   dbs: Db[];
   cardinalityNote: string;
+  supportNotes?: Tool["supportNotes"];
   // The schema as the ORM's users get it from an existing database, made once per database: a later run with no server reads the same copy, as the ORM's type check does.
   project(db: Db, urls: Urls): Project;
   // Each probe in the ORM's API, by `<group>:<probe>`.
@@ -49,11 +50,11 @@ const candidates = (s: Statement, i: number): string[] => {
   return [...new Set((want?.kinds ?? ["text"]).map(kindToValue))];
 };
 
-function resolveCode(entry: Entry | undefined, db: Db, sql: string): { code: string; value: boolean; pick?: string; paths?: Record<string, string> } | undefined {
+function resolveCode(entry: Entry | undefined, db: Db, sql: string): { code: string; value: boolean; pick?: string; paths?: Record<string, string>; declared?: true; neverNull?: string[] } | undefined {
   if (entry === undefined || entry === null) return undefined;
   if (typeof entry === "function") return resolveCode(entry(sql), db, sql);
   if (typeof entry === "string") return { code: entry, value: false };
-  if ("code" in entry) return { code: entry.code as string, value: !!entry.value, pick: entry.pick as string | undefined, paths: entry.paths as Record<string, string> | undefined };
+  if ("code" in entry) return { code: entry.code as string, value: !!entry.value, pick: entry.pick as string | undefined, paths: entry.paths as Record<string, string> | undefined, declared: entry.declared as true | undefined, neverNull: entry.neverNull as string[] | undefined };
   const c = (entry as Partial<Record<Db, Code>>)[db];
   return c === undefined ? undefined : resolveCode(c, db, sql);
 }
@@ -161,12 +162,13 @@ export function ormTool(spec: OrmSpec): Tool {
     version: spec.version,
     dbs: spec.dbs,
     cardinalityNote: spec.cardinalityNote,
+    supportNotes: spec.supportNotes,
     noConnectNote: "It types each query from the schema kept in your code, and never asks the database.",
     async analyze(db, statements, urls) {
       if (!projects.has(db)) projects.set(db, spec.project(db, urls));
       const project = projects.get(db)!;
       const answers: Record<string, Answer> = {};
-      type Item = { s: Statement; name: string; code: string; value: boolean; paths?: Record<string, string>; n: number; pick: number[]; options: string[][] };
+      type Item = { s: Statement; name: string; code: string; value: boolean; paths?: Record<string, string>; declared?: true; neverNull?: string[]; n: number; pick: number[]; options: string[][] };
       const items: Item[] = [];
       statements.forEach((s, i) => {
         // The run's check for a database to reach names its statement by a bare key: the smoke query.
@@ -181,7 +183,7 @@ export function ormTool(spec: OrmSpec): Tool {
         const n = new Set([...c.code.matchAll(/\$(\d+)/g)].map((m) => m[1])).size;
         const options = Array.from({ length: n }, (_, k) => candidates(s, k));
         const paths = c.paths ?? (c.pick ? { [s.probe.columns?.[0]?.name ?? c.pick.split(".").pop()!]: c.pick } : undefined);
-        items.push({ s, name: `q${i}`, code: c.code, value: c.value, paths, n, pick: options.map(() => 0), options });
+        items.push({ s, name: `q${i}`, code: c.code, value: c.value, paths, declared: c.declared, neverNull: c.neverNull, n, pick: options.map(() => 0), options });
       });
       if (!items.length) return { answers, wrote: project.wrote };
       const valuesOf = (it: Item) => it.pick.map((p, k) => it.options[k][p]);
@@ -211,7 +213,7 @@ export function ormTool(spec: OrmSpec): Tool {
       const nullRefused = perParam.length ? variant("nulls.ts", (v) => `${v} | null`) : () => false;
 
       for (const it of items) {
-        const raw = spec.raw.test(it.code) ? { raw: true } : {};
+        const raw = { ...(spec.raw.test(it.code) ? { raw: true } : {}), ...(it.declared ? { declared: true } : {}), ...(it.neverNull ? { neverNull: it.neverNull } : {}) };
         const errs = right.errors.get(lines[it.name]);
         if (errs) { answers[it.s.key] = { ...failed(errs.join("; ")), code: it.code, ...raw }; continue; }
         const params: TypedValue[] = Array.from({ length: it.n }, (_, k) => {

@@ -14,7 +14,9 @@ min_max.sql: one () -> { first: string(UTF-8, ill-formed, 'draft' | 'live' | 'go
 min_max_by_group.sql: many () -> { live: INTEGER(0 | 1), s: string(UTF-8, ill-formed, 'draft' | 'live' | 'gone') }
 nocase_union.sql: many () -> { tag: TEXT(string(UTF-8, ill-formed) | bytes) }
 nullif_one.sql: many () -> { s: string(UTF-8, ill-formed, 'draft' | 'live' | 'gone')? }
+number_forms.sql: many () -> { vote: smallint(-1 | 0 | 1), big: bigint(1 | 2), one: INT(1), kind: TEXT(UTF-8, ill-formed, 'post'), named: string(UTF-8, ill-formed, 'post' | 'none') }
 number_hex.sql: many () -> { n: int64 }
+number_negative.sql: many () -> { vote: smallint(0 | 1) }
 numbers_double.sql: many () -> { n: float(11,52) }
 numbers_written.sql: many () -> { n: int64(0 | 1) }
 recursive.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), status: TEXT(string(UTF-8, ill-formed) | bytes) }

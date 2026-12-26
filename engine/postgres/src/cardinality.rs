@@ -677,8 +677,8 @@ pub const UNIQUE_KEYS_QUERY: RelationQuery = RelationQuery::new(concat!(
 
 /// `$1` is a relation's name as the statement writes it ([`RelationQuery`]): every column of it, `(the
 /// name, column names, their type oids, whether each one's collation is deterministic, whether the
-/// relation is a sequence, their declared type oids, the CHECKs that test a column for NULL and every
-/// row a scan of it reads passed), a domain's column by its base type, whose equality it uses, and
+/// relation is a sequence, their declared type oids, the CHECKs that test a column for NULL, or for a
+/// value, and every row a scan of it reads passed), a domain's column by its base type, whose equality it uses, and
 /// then by the domain. What the other side of an equality is when it is a column (`u.id =
 /// p.author_id`), which relation a bare column belongs to, whether a column's equality is identity,
 /// and whether the relation holds exactly one row. The CHECKs are a table's validated ones, as the
@@ -686,7 +686,8 @@ pub const UNIQUE_KEYS_QUERY: RelationQuery = RelationQuery::new(concat!(
 /// one (PostgreSQL 18) is never validated. A child holds a validated copy of each of its parent's,
 /// so a parent's speaks for its children's rows. None of a column of a row type, whose `IS NULL` is
 /// true of a row of NULLs too, nor of a virtual generated one, which each read computes again, nor of
-/// one whose collation takes two strings for one; and none under `standard_conforming_strings` off, where the server prints a backslash doubled.
+/// one whose collation takes two strings for one. A test for one value is told by its operator, the `=` of two
+/// integers or two `text`s, whose oids are the same on every server. None is read under `standard_conforming_strings` off, where the server prints a backslash doubled.
 pub const COLUMNS_QUERY: RelationQuery = RelationQuery::new(concat!(
     "SELECT x.name, ",
     relation_columns!("a.attname::pg_catalog.text"),
@@ -698,7 +699,7 @@ pub const COLUMNS_QUERY: RelationQuery = RelationQuery::new(concat!(
     relation_columns!("a.atttypid::pg_catalog.int8"),
     ", ARRAY(SELECT pg_catalog.pg_get_expr(k.conbin, k.conrelid, true) FROM pg_catalog.pg_constraint k \
       WHERE k.conrelid OPERATOR(pg_catalog.=) c.oid AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" AND k.convalidated \
-        AND (k.conbin::pg_catalog.text OPERATOR(pg_catalog.~~) '%{NULLTEST %'::pg_catalog.text OR k.conbin::pg_catalog.text OPERATOR(pg_catalog.~~) '%{SCALARARRAYOPEXPR %'::pg_catalog.text) \
+        AND (k.conbin::pg_catalog.text OPERATOR(pg_catalog.~~) '%{NULLTEST %'::pg_catalog.text OR k.conbin::pg_catalog.text OPERATOR(pg_catalog.~~) '%{SCALARARRAYOPEXPR %'::pg_catalog.text OR k.conbin::pg_catalog.text OPERATOR(pg_catalog.~) '[{]OPEXPR :opno (15|94|96|98|410|416|532|533|1862|1868) '::pg_catalog.text) \
         AND c.relkind OPERATOR(pg_catalog.=) ANY ('{r,p}'::pg_catalog.\"char\"[]) \
         AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute v JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) v.atttypid LEFT JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) t.typbasetype LEFT JOIN pg_catalog.pg_collation o ON o.oid OPERATOR(pg_catalog.=) v.attcollation \
           WHERE v.attrelid OPERATOR(pg_catalog.=) c.oid AND v.attnum OPERATOR(pg_catalog.=) ANY (k.conkey) AND (v.attgenerated OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" OR NOT o.collisdeterministic OR coalesce(b.typtype, t.typtype) OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\")) \

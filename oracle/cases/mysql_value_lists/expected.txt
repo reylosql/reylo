@@ -12,6 +12,8 @@ min_max.sql: one () -> { first: varchar?, live: int | bigint? }
 min_max_by_group.sql: many () -> { live: int(0 | 1), s: varchar }
 mixed_types.sql: many () -> { a: varchar, b: decimal(0 | 1 | 1.5), c: varchar }
 nullif_one.sql: many () -> { s: varchar? }
+number_forms.sql: many () -> { vote: smallint(-1 | 0 | 1), big: bigint(1 | 2), one: int(1), kind: varchar(≤9), named: varchar }
+number_negative.sql: many () -> { vote: smallint(0 | 1) }
 recursive.sql: many () -> { n: bigint | int, k: varchar }
 scalar_subquery.sql: many () -> { id: int, s: varchar? }
 union.sql: many () -> { kind: varchar('org' | 'note'), status: varchar? }

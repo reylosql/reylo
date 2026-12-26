@@ -12,7 +12,7 @@ use crate::mysql::catalog_expr;
 use crate::mysql_names::Reads;
 use crate::mysql_nulls::{column, declared, flatten, from_names, merged, names_one, nulled, strict_in, strip};
 use reylo_engine_core::implied::{self as rules, held, Condition};
-use reylo_engine_core::literal::{canonical_number, Literal};
+use reylo_engine_core::literal::{canonical_number, negative, Literal};
 use std::collections::HashMap;
 use syntax::mysql::ast::{self, BinaryOperator, Expr, Query, SetExpr, TableFactor, UnaryOperator, Value};
 
@@ -170,6 +170,7 @@ fn condition(e: &Expr, own: &dyn Fn(&Expr) -> Option<(String, Compares)>) -> Con
 fn literal(e: &Expr, compares: Compares) -> Option<Literal> {
     match (strip(e), compares) {
         (Expr::Prefixed { prefix, value }, Compares::Strings) if ["_utf8mb4", "_utf8mb3", "_utf8", "_latin1", "_ascii"].iter().any(|set| prefix.value.eq_ignore_ascii_case(set)) => literal(value, compares),
+        (Expr::UnaryOp { op: UnaryOperator::Minus, expr }, Compares::Integers) => negative(literal(expr, compares)?),
         (Expr::Value(v), _) => match (&v.value, compares) {
             (Value::SingleQuotedString(s), Compares::Strings) if s.is_ascii() && !s.contains('\\') => Some(Literal::Text(s.clone())),
             (Value::Number(n, _), Compares::Integers) if n.bytes().all(|b| b.is_ascii_digit()) => canonical_number(n).map(Literal::Number),

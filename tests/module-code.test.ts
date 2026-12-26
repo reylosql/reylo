@@ -86,8 +86,9 @@ test("the renderer and the emitted module agree on integer and dimension checks 
     { items: "integer", flat: true },
     { keys: [], others: "integer" },
     { items: "integer", flat: true },
-    { keys: [["v", { items: "integer", flat: true, nested: [tuple] }]] },
-    { items: "integer", flat: true, nested: [tuple] },
+    // The whole document tells an array of too many dimensions from the tuple that holds one.
+    { either: [{ keys: [["v", { items: "integer", flat: true }]] }], nested: [{ anyOf: [object({ v: { type: "array", items: int } }), object({ v: tuple })] }] },
+    { either: [{ items: "integer", flat: true }], nested: [{ anyOf: [{ type: "array", items: int }, { anyOf: [{ type: "array", items: int }, tuple] }] }] },
   ];
   assert.deepEqual(columns.map(({ type }) => jsonNumbers(type) ?? null), expected);
   assert.deepEqual(jsonNumbers(columns[0]!.type, "sqlite"), { keys: [["v", "integer"], ["id", "integer"]] });
