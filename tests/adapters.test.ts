@@ -728,17 +728,41 @@ test("pg: a connection lost, or closed by a second release(true), while its rele
   const pool = new (driver("pg").Pool)({ connectionString: PG, max: 1 }), outside = driver("postgres")(PG, { max: 1 });
   const pid = defineQuery<{}, { pid: number }, "one", "postgres">({ dialect: "postgres", source: "pid.sql", sql: "select pg_backend_pid() as pid", params: [], columns: [["pid", "int"]], cardinality: "one", readOnly: true } as never);
   try {
-    for (const end of [(_: any, id: number) => outside`select pg_terminate_backend(${id})`, (c: any) => c.release(true)]) {
-      const own = await pool.connect(), on = reyloPg(own), { pid: id } = await on.run(pid);
-      const left = assert.rejects(on.transaction(async (tx: any) => { await tx.run(pid); await sleep(40); await tx.run(pid); }));
-      await sleep(5);
-      own.release();
-      await end(own, id);
-      await left;
+    for (const terminate of [true, false]) {
+      const own = await pool.connect();
+      const entered = Promise.withResolvers<number>(), resume = Promise.withResolvers<void>();
+      const work = reyloPg(own).transaction(async (tx) => {
+        entered.resolve((await tx.run(pid)).pid);
+        await resume.promise;
+        await tx.run(pid);
+      });
+      const id = await Promise.race([entered.promise, work]).finally(() => { own.release(); });
+      // Postgres acknowledges the signal before pg sees the disconnect. Listen for end alone:
+      // an error listener here would hide a missing one on the held client.
+      const closed = new Promise<void>((resolve) => own.once("end", resolve));
+      try {
+        assert.ok(id);
+        assert.equal(pool.idleCount, 0);
+        if (terminate) {
+          assert.ok(own.listenerCount("error") > 0, "nobody listens for a lost connection while release waits");
+          const [row] = await outside`select pg_terminate_backend(${id}) as killed`;
+          assert.equal(row.killed, true);
+        } else {
+          own.release(true);
+          assert.equal(pool.totalCount, 0);
+        }
+        await closed;
+      } finally {
+        resume.resolve();
+      }
+      await assert.rejects(work);
       // An error nobody listens for, and a rejection nobody handles, would each have ended the process by now.
       const next = await pool.connect();
-      assert.notEqual((await reyloPg(next).run(pid)).pid, id);
-      next.release();
+      try {
+        assert.notEqual((await reyloPg(next).run(pid)).pid, id);
+      } finally {
+        next.release();
+      }
     }
   } finally {
     await pool.end();
