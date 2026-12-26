@@ -10,8 +10,8 @@ import type { Card, Db, Kind, Probe } from "../probes.ts";
 // `labels`: the string literals the type allows, as an enum's values.
 export type FieldShape = Record<string, { kind: Kind; nullable: boolean }>;
 export interface TypedValue { type: string; kind: Kind; nullable: boolean; array?: boolean; fields?: string[]; fieldTypes?: FieldShape; elements?: (FieldShape | null)[]; checksValues?: boolean; wrongValuePasses?: string; labels?: string[] }
-// `shown`: the parameters and row as the tool writes them in TypeScript, for a tool whose types the docs show whole. `code`: the query as an ORM's user writes it. `untyped`: what an ORM types the whole row as, when it reads nothing of the query. `raw`: the ORM's query is its raw SQL, not its typed API.
-export interface Answer { ok: boolean; error?: string; params: TypedValue[] | null; columns: (TypedValue & { name: string })[] | null; cardinality: Card | null; shown?: { params: string; row: string }; code?: string; untyped?: string; raw?: boolean }
+// `shown`: the parameters and row as the tool writes them in TypeScript, for a tool whose types the docs show whole. `code`: the query as an ORM's user writes it. `untyped`: what an ORM types the whole row as, when it reads nothing of the query. `raw`: the ORM's query is its raw SQL, not its typed API. `declared`: the ORM takes that raw SQL only with its type written by hand. `neverNull`: columns this tool's query never returns null for where the probe's SQL does, as a relation with no rows, which is an empty array.
+export interface Answer { ok: boolean; error?: string; params: TypedValue[] | null; columns: (TypedValue & { name: string })[] | null; cardinality: Card | null; shown?: { params: string; row: string }; code?: string; untyped?: string; raw?: boolean; declared?: boolean; neverNull?: string[] }
 export interface Statement { key: string; probe: Probe; sql: string }
 export interface Urls { postgres: string; mysql: string; sqlite: string }
 export interface Tool {
@@ -27,6 +27,8 @@ export interface Tool {
   withoutGenerating?(): Promise<string | null>;
   // Why it never connects, for a tool that reads its types elsewhere.
   noConnectNote?: string;
+  // What to say of a database the tool is not graded on, by database, where it is more than "not available".
+  supportNotes?: Partial<Record<Db, string>>;
   // A setting that makes a tool that needs no database ask one, on Postgres, and what it says of it.
   withDatabaseSetting?(statements: Statement[], urls: Urls): Promise<Record<string, Answer>>;
   optInNote?: string;
@@ -46,6 +48,9 @@ export function sh(cmd: string, args: string[], opts: { cwd?: string; env?: Reco
   const r = spawnSync(cmd, args, { cwd: opts.cwd, env, encoding: "utf8", timeout: opts.timeout ?? 180_000, maxBuffer: 64 * 1024 * 1024 });
   return { status: r.status, out: r.stdout ?? "", err: r.stderr ?? "", all: `${r.stdout ?? ""}${r.stderr ?? ""}` };
 }
+
+// Homebrew's own cargo comes first on a Mac unless rustup's is named.
+export const CARGO_PATH = existsSync("/opt/homebrew/opt/rustup/bin") ? `/opt/homebrew/opt/rustup/bin:${process.env.PATH}` : process.env.PATH!;
 
 // Starts a project as a git repository, so that a run's new and changed files can be read back as a user's `git status` would show them.
 export function gitInit(dir: string, ignore: string[] = ["node_modules", "target"]) {
@@ -133,9 +138,11 @@ export function readTsType(text: string, decls: Declarations = {}, readFields = 
         for (const m of d) recordField(m.name, m.type, m.optional);
         return;
       }
-      if (top) hasNonArray = true;
+      if (top && name !== "PgJson") hasNonArray = true;
       if (name === "Date") return void kinds.add("time");
-      if (/(^|\.)Decimal$/.test(name)) return void kinds.add("num");
+      if (/(^|\.)(Pg)?Decimal$/.test(name)) return void kinds.add("num");
+      // Postgres Typed SQL's JSON document, whose type argument is what it holds.
+      if (name === "PgJson" && n.typeArguments) return visit(n.typeArguments[0], top, seen);
       if (/^Pg\w*String$/.test(name)) return void kinds.add("text");
       return void kinds.add("any");
     }

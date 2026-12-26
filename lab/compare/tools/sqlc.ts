@@ -1,12 +1,15 @@
 // sqlc: `sqlc generate` with sqlc's TypeScript plugin, sqlc-gen-typescript, writes a TypeScript file whose row and argument interfaces are what it inferred. Each statement runs alone, since one error stops a whole run.
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import pins from "../pins.json" with { type: "json" };
 import type { Db } from "../probes.ts";
 import { failed, gitDelta, gitInit, readTsDeclarations, readTsType, rewrite, sh, workdir, type Answer, type Statement, type Tool } from "./lib.ts";
 
 const schemaDir = resolve(import.meta.dirname, "../schema");
-const PLUGIN = { version: "0.1.3", sha256: "287df8f6cc06377d67ad5ba02c9e0f00c585509881434d15ea8bd9fc751a9368" };
-const version = `${sh("sqlc", ["version"]).out.trim()}, sqlc-gen-typescript ${PLUGIN.version}`;
+const home = resolve(import.meta.dirname, `../.out/sqlc-${pins.sqlc}`);
+const bin = join(home, "sqlc");
+const PLUGIN = pins["sqlc-gen-typescript"];
+const version = `v${pins.sqlc}, sqlc-gen-typescript ${PLUGIN.version}`;
 const ENGINE: Partial<Record<Db, string>> = { postgres: "postgresql", mysql: "mysql" };
 // The plugin's driver for each database. Its released versions have none for SQLite: `better-sqlite3` is on its main branch only.
 const DRIVER: Partial<Record<Db, string>> = { postgres: "pg", mysql: "mysql2" };
@@ -22,8 +25,18 @@ function readQuery(path: string, wantColumns: string[] | undefined): Answer {
   return { ok: true, params, columns, cardinality: null };
 }
 
+// The pinned release's own binary.
+function install() {
+  if (existsSync(bin)) return;
+  mkdirSync(home, { recursive: true });
+  const asset = `sqlc_${pins.sqlc}_${process.platform}_${process.arch === "x64" ? "amd64" : process.arch}.tar.gz`;
+  const r = sh("bash", ["-c", `set -o pipefail; curl -fsSL https://github.com/sqlc-dev/sqlc/releases/download/v${pins.sqlc}/${asset} | tar xz -C "$0" sqlc`, home]);
+  if (r.status !== 0) throw new Error(`sqlc ${pins.sqlc} did not download:\n${r.all}`);
+}
+
 // Each statement runs alone, on its own project. `databaseUrl` adds the `database:` setting, which has sqlc ask that server.
 async function run(db: Db, statements: Statement[], databaseUrl?: string) {
+  install();
   const answers: Record<string, Answer> = {};
   let wrote: string[] = [];
   const database = databaseUrl ? `\n    database:\n      uri: ${databaseUrl}` : "";
@@ -35,7 +48,7 @@ async function run(db: Db, statements: Statement[], databaseUrl?: string) {
     writeFileSync(join(dir, "query.sql"), `-- name: Q ${returns ? ":many" : ":exec"}\n${sql};\n`);
     writeFileSync(join(dir, "sqlc.yaml"), `version: "2"\nplugins:\n  - name: ts\n    wasm:\n      url: https://downloads.sqlc.dev/plugin/sqlc-gen-typescript_${PLUGIN.version}.wasm\n      sha256: ${PLUGIN.sha256}\nsql:\n  - engine: ${ENGINE[db]}\n    schema: schema.sql\n    queries: query.sql${database}\n    codegen:\n      - out: db\n        plugin: ts\n        options:\n          runtime: node\n          driver: ${DRIVER[db]}\n`);
     gitInit(dir);
-    const generated = sh("sqlc", ["generate"], { cwd: dir });
+    const generated = sh(bin, ["generate"], { cwd: dir });
     const out = join(dir, "db", "query_sql.ts");
     if (generated.status !== 0 || !existsSync(out)) { answers[s.key] = failed(generated.all); continue; }
     answers[s.key] = readQuery(out, s.probe.columns?.map((c) => c.name));

@@ -15,7 +15,7 @@ export const compareTools = [
   { id: 'sqlc', name: 'sqlc', sub: 'TypeScript', href: 'https://sqlc.dev' },
   { id: 'pgtyped', name: 'PgTyped', sub: 'TypeScript', href: 'https://pgtyped.dev' },
   { id: 'sqlx', name: 'sqlx', sub: 'Rust', href: 'https://github.com/transact-rs/sqlx' },
-  { id: 'typedsql', name: 'TypedSQL', sub: 'Prisma', href: 'https://www.prisma.io/docs/orm/prisma-client/using-raw-sql/typedsql' },
+  { id: 'typedsql', name: 'TypedSQL', sub: 'Prisma 7', href: 'https://www.prisma.io/docs/orm/v7/prisma-client/using-raw-sql/typedsql' },
   { id: 'safeql', name: 'SafeQL', sub: 'ESLint', href: 'https://safeql.dev' },
   { id: 'typesql', name: 'TypeSQL', sub: 'TypeScript', href: 'https://github.com/wsporto/typesql' },
   { id: 'postgrestypedsql', name: 'Typed SQL', sub: 'Postgres', href: 'https://github.com/fli/postgres-typed-sql' },
@@ -45,7 +45,7 @@ export const compareRows: { id: string; label: string; asks?: string }[] = [
   { id: 'sqlite', label: 'SQLite' },
 ];
 
-/** The rows of the ORM table: what the SQL table asks that a query built in TypeScript can be asked, then each shape of query an ORM's API may or may not type. Every ORM runs on every database, so the table has no row for each. */
+/** The rows of the ORM table: what the SQL table asks that a query built in TypeScript can be asked, then each shape of query an ORM's API may or may not type. The table has no row for each database: every ORM runs on all three but Prisma 8, which is stable on Postgres alone. */
 const row = (id: string) => compareRows.find((r) => r.id === id)!;
 export const compareOrmRows: { id: string; label: string; asks?: string }[] = [
   row('from-the-database'),

@@ -1,11 +1,18 @@
 // sqlx-ts: `sqlx-ts <dir> -g` writes a .queries.ts file beside each source file, whose Params and Result types are what it inferred.
 import { resolve, join } from "node:path";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { failed, gitDelta, gitInit, readTsDeclarations, readTsTuple, readTsType, rewrite, sh, workdir, type Answer, type Tool } from "./lib.ts";
+import pins from "../pins.json" with { type: "json" };
+import { CARGO_PATH, failed, gitDelta, gitInit, readTsDeclarations, readTsTuple, readTsType, rewrite, sh, workdir, type Answer, type Tool } from "./lib.ts";
 
-const bin = process.env.SQLX_TS_BIN ?? resolve(import.meta.dirname, "../.out/sqlx-ts/bin/sqlx-ts");
-// Built from the tag v0.49.0, whose binary still reports 0.48.0.
-const version = "0.49.0";
+// The tag it is built from: v0.49.0's binary still reports 0.48.0.
+const version = pins["sqlx-ts"];
+const home = resolve(import.meta.dirname, `../.out/sqlx-ts-${version}`);
+const bin = join(home, "bin/sqlx-ts");
+function build() {
+  if (existsSync(bin)) return;
+  const r = sh("cargo", ["install", "--locked", "--git", "https://github.com/JasonShin/sqlx-ts", "--tag", `v${version}`, "--root", home, "sqlx-ts"], { env: { PATH: CARGO_PATH }, timeout: 1_800_000 });
+  if (r.status !== 0) throw new Error(`sqlx-ts ${version} failed to build:\n${r.all}`);
+}
 const TYPE = { postgres: "postgres", mysql: "mysql", sqlite: "sqlite" } as const;
 
 export const sqlxts: Tool = {
@@ -15,6 +22,7 @@ export const sqlxts: Tool = {
   dbs: ["postgres", "mysql", "sqlite"],
   cardinalityNote: "It types the row only, and how many rows come back is left to you.",
   async analyze(db, statements, urls) {
+    build();
     const url = db === "postgres" ? urls.postgres.replace("localhost", "127.0.0.1") : db === "mysql" ? urls.mysql : urls.sqlite;
     const config = JSON.stringify({ generate_types: { enabled: true }, connections: { default: db === "sqlite" ? { DB_TYPE: TYPE[db], DB_NAME: url } : { DB_TYPE: TYPE[db], DB_URL: url } } });
     const answers: Record<string, Answer> = {};
