@@ -1024,7 +1024,7 @@ A parameter accepts the same values `.run()` returns for its type. You can pass 
 | `bytea` | `Uint8Array` |
 | An array | an array of its element's parameter type, without `null` |
 | An enum | the union of its labels |
-| `text`, `varchar` a `CHECK` limits to a list | the union of the list, written into the column or compared with it with no cast |
+| `text`, `varchar` a `CHECK` limits to a list | the union of the list, written into the column or compared with it by `=`, `<>`, or `in`, with no cast |
 | pgvector's `vector`, `halfvec` | `number[]` |
 | `hstore` | an object whose values are strings or `null` |
 | A row value, a geometric type, a range | the object `.run()` returns for it |

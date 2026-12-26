@@ -458,7 +458,7 @@ create table comments (
 How Reylo infers each rule:
 
 - **JSON schemas.** Reylo reads five [JSON Schema validators](https://reylo.dev/docs/postgres#json). Without one, `check (jsonb_typeof(settings) = 'object')` narrows the column to `Record<string, Json> | null`.
-- **Text enums.** A `CHECK` types the column as the string union, and so is a parameter you write to it or compare with it.
+- **Text enums.** A `CHECK` types the column as the string union, and so is a parameter you write to it or compare with it by `=`.
 - **Branded columns.** Branded `$type<UserId>()` columns infer as `string`, even for Postgres domains. Cast `row.id as UserId` when passing a value back into Drizzle.
 
 Reylo Migrate splits new constraints into two migrations so neither blocks writes while validating rows:

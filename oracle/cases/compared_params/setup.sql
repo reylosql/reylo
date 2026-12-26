@@ -1,5 +1,6 @@
 -- A parameter compared with a column whose CHECK lists its values takes those values, as one compared
--- with an enum's column takes the enum's: each statement here is written over both (`_enum`).
+-- with an enum's column takes the enum's: each statement here is written over both (`_enum`). By order
+-- it takes any string, since one the list leaves out still comes before or after each that it holds.
 create type stage as enum ('open', 'paid', 'void');
 create table payments (id int primary key, status text not null check (status in ('open', 'paid', 'void')), was varchar(9) check (was in ('open', 'paid', 'void')), kind text not null check (kind in ('card', 'cash')), note text, tries int not null check (tries in (1, 2)));
 create table tickets (id int primary key, status stage not null, was stage, note text);

@@ -19,9 +19,9 @@
 //! The type the server describes the column as narrows to them, or keeps every value where one is no
 //! value it holds unchanged ([`reylo_engine_core::literal::narrow`]).
 //!
-//! A parameter compared with a column whose CHECKs list its values takes those values ([`params`]), as
-//! the server gives one compared with an enum's column the enum's type: by whichever operator the two
-//! types share, wherever in the statement the comparison stands, and wherever the column is read from.
+//! A parameter compared by `=` or `<>` with a column whose CHECKs list its values takes those values
+//! ([`params`]), as the server gives one compared with an enum's column the enum's type: in whichever form
+//! the comparison is written, wherever in the statement it stands, and wherever the column is read from.
 
 use crate::cardinality::conjuncts_of;
 use crate::implied::FIRST_USER_OID;

@@ -18,9 +18,9 @@
 //! that one type unless a cast or a column it is written to converts it. ClickHouse's parameters
 //! declare their type at each use, and its engine holds them to one.
 //!
-//! A parameter compared with a column whose CHECKs list its values takes those values, as one compared
-//! with an enum's column takes its labels, where each of its uses is such a comparison
-//! ([`Param::compared`]): any other use may be given another value.
+//! A parameter compared by `=`, `<>` or `in` with a column whose CHECKs list its values takes those
+//! values, as one compared with an enum's column takes its labels, where each of its uses is such a
+//! comparison ([`Param::compared`]): any other use, `<` among them, may be given another value.
 
 use crate::analysis::{bare, diag};
 use crate::api::{Analysis, Describe, Diagnostic, Param};
