@@ -101,7 +101,7 @@ const queueOf = (connection: Client, lent: Kind["lent"]): Queue => {
 
 /**
  * Has the app's own release() of the connection `c` wait for the calls made on it. The pool lends it
- * on at once, and no driver refuses what is still sent on it, so that the rest of a transaction
+ * on at once, and most drivers take what is still sent on it, so that the rest of a transaction
  * would run among the next request's statements: its end would undo that request's writes, or its
  * writes be committed with them.
  */
@@ -110,16 +110,29 @@ export function holding(c: Client, queue: Queue): void {
   if (!release || release === queue.given) return;
   // On a connection of mariadb's pool, end() and close() are its release() too.
   const swap = (from: unknown, to: unknown) => ["release", "end", "close"].forEach((name) => c[name] === from && Reflect.set(c, name, to));
-  let last: Promise<unknown> | undefined;
-  const given = (queue.given = (...args: unknown[]) => {
-    const give = () => (swap(given, release), release.apply(c, args));
+  const ignore = () => {};
+  let held: object | undefined;
+  const given = (...args: unknown[]) => {
+    const give = () => {
+      held = undefined;
+      c.off?.("error", ignore);
+      swap(given, release);
+      return release.apply(c, args);
+    };
     // pg's release(true) closes the connection, and mariadb's callback API passes a function.
     if (!queue.calls.size || (args[0] && typeof args[0] !== "function")) return give();
-    last ??= Promise.all(queue.calls).then(give);
-    // A transaction's own callback that awaited it would wait for itself.
-    return waitsForItself(storage?.getStore(), queue) ? undefined : last;
-  });
+    if (!held) {
+      const mine = (held = {});
+      // pg's pool listens for a lost connection only once it has it back, and one nobody listens for ends the process.
+      c.on?.("error", ignore);
+      void Promise.all(queue.calls).then(() => held === mine && give());
+    }
+    // An app that awaits it waits for none of them: one may never end, or be the caller itself.
+    return Promise.resolve();
+  };
   swap(release, given);
+  // As the connection gives it back: a proxy may bind it.
+  queue.given = c.release;
 }
 
 /** The transaction whose callback is running, where the runtime can say (Node, Bun, a Worker with nodejs_compat, and Vercel's Edge runtime, which has the class as a global). */

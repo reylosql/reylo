@@ -536,7 +536,9 @@ for (const { name, subpath, dialect, make, take, ways } of GIVEN_BACK) {
         const next = () => take(pool).then((c) => (events.push("lent"), c));
         const waited = waits ? next() : undefined;
         await sleep(5);
-        void give(own, pool);
+        // Awaited, it waits for none of them.
+        await give(own, pool);
+        assert.deepEqual(events, [], way);
         const second = await (waited ?? next());
         await reylo(second).run(get, { id: 1 });
         await Promise.all(calls);
@@ -573,6 +575,28 @@ test("pg: release(true) closes a client at once, whatever runs on it, and an ada
     }
   } finally {
     await pool.end();
+  }
+});
+
+test("pg: a connection lost, or closed by a second release(true), while its release waits for a call ends that call alone", { skip: pgLive }, async () => {
+  const pool = new (driver("pg").Pool)({ connectionString: PG, max: 1 }), outside = driver("postgres")(PG, { max: 1 });
+  const pid = defineQuery<{}, { pid: number }, "one", "postgres">({ dialect: "postgres", source: "pid.sql", sql: "select pg_backend_pid() as pid", params: [], columns: [["pid", "int"]], cardinality: "one", readOnly: true } as never);
+  try {
+    for (const end of [(_: any, id: number) => outside`select pg_terminate_backend(${id})`, (c: any) => c.release(true)]) {
+      const own = await pool.connect(), on = reyloPg(own), { pid: id } = await on.run(pid);
+      const left = assert.rejects(on.transaction(async (tx: any) => { await tx.run(pid); await sleep(40); await tx.run(pid); }));
+      await sleep(5);
+      own.release();
+      await end(own, id);
+      await left;
+      // An error nobody listens for, and a rejection nobody handles, would each have ended the process by now.
+      const next = await pool.connect();
+      assert.notEqual((await reyloPg(next).run(pid)).pid, id);
+      next.release();
+    }
+  } finally {
+    await pool.end();
+    await outside.end();
   }
 });
 

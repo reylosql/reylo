@@ -684,6 +684,7 @@ await sql.begin(async (client) => {
 Inside `db.transaction()`, Reylo waits for every call before ending and stops after a MySQL deadlock. When your own code manages the transaction:
 
 - Await every Reylo call before beginning, committing, or rolling back on that connection. For concurrent calls, use `Promise.allSettled()` instead of `Promise.all()`. If one rejects early, unfinished calls or nested transactions can run after rollback and commit.
+- Releasing a borrowed connection waits for the Reylo calls still running on it. To drop the connection at once, call `client.release(true)` on `pg`, or `connection.destroy()` on `mysql2` and `mariadb`.
 - On MySQL, await each call in turn and throw if `.try()` returns a deadlock. The server has already rolled back the transaction, so concurrent or later calls commit on their own.
 
 ## `.stream()`
