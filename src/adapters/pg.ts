@@ -1,6 +1,6 @@
 // reylo/adapters/pg: node-postgres, and the pools and clients of its shape, Neon's and
 // @vercel/postgres's.
-import { adapt, TransactionError, under, type Kind } from "../adapter.ts";
+import { adapt, appEnded, TransactionError, under, type Kind } from "../adapter.ts";
 import type { AsyncTransaction, Drizzle } from "../adapter-types.ts";
 import { idle, isPgPool, pg as driver } from "../drivers-postgres.ts";
 import type { AnyClient } from "../definition.ts";
@@ -18,56 +18,80 @@ const outsideOne = (c: AnyClient) => !c.pipeline && c.readyForQuery === true && 
 const within = (c: AnyClient) => !c._ended && ["T", "E"].includes(c.getTransactionStatus?.());
 const busy = (c: AnyClient) => !c._ended && c.getTransactionStatus && c.readyForQuery === false;
 
-/** pg-pool lends the same object again, with a new release function for each checkout. */
-function checkout(client: AnyClient): Kind {
-  const release = client?.release;
-  const current = () => client.release === release;
-  const ended = () => new TransactionError("The transaction on this connection has ended.");
-
-  /** The app's rollback may already be in flight as a savepoint ends. Neither its release nor its undo belongs in the next transaction. */
-  const say = (c: AnyClient) => {
-    let open = false;
-    return async (sql: string) => {
-      while (open && current() && busy(c)) await idle(c);
-      if (!current() || (open && c.getTransactionStatus && !within(c))) {
-        // A failed commit can itself have rolled back the transaction. Keep its error.
-        if (sql === "rollback") return;
-        throw ended();
-      }
-      const result = await c.query(sql);
-      open = true;
-      return result;
-    };
+// A new BEGIN can have answered by the time a waiting call resumes. Postgres reports the
+// return to idle in between, even if the app never gave the connection back to the pool.
+type Active = { ended: boolean };
+const transactions = new WeakMap<AnyClient, Active>();
+function transaction(c: AnyClient, app: boolean): Active {
+  const known = transactions.get(c);
+  if (known) return known;
+  const connection = c.connection, current = { ended: false };
+  const answered = ({ status }: { status: string }) => {
+    if (status !== "I") return;
+    current.ended = true;
+    if (app) appEnded(c);
+    transactions.delete(c);
+    connection.off?.("readyForQuery", answered);
   };
+  connection?.on?.("readyForQuery", answered);
+  transactions.set(c, current);
+  return current;
+}
 
+const pool: Kind = {
+  ...postgres,
+  driver,
+  pool: isPgPool,
+  async begin(c, f, gone) {
+    const own = await c.connect();
+    let broken = false;
+    // A client whose connection ends while the pool lends it says so in an event, which ends the process where nothing listens.
+    own.on?.("error", ignore);
+    try {
+      return await begin((sql) => own.query(sql), () => f(own), gone, () => (broken = true));
+    } finally {
+      own.off?.("error", ignore);
+      own.release(broken);
+    }
+  },
+  nest: (c, f, gone) => nest((sql) => c.query(sql), () => f(c), gone),
+};
+
+/** The app holds this connection. Its rollback can run between the SAVEPOINT and the first statement, or before the last savepoint is released. */
+function held(c: AnyClient): Kind {
+  let open: Active | undefined;
+  const send = async (command: string | (() => Promise<unknown[]>)) => {
+    while (open && !open.ended && busy(c)) await idle(c);
+    if (open && (open.ended || (c.getTransactionStatus && !within(c)))) {
+      // A failed commit can itself have rolled back the transaction. Keep its error.
+      if (command === "rollback") return;
+      throw new TransactionError("The transaction on this connection has ended.");
+    }
+    if (typeof command !== "string") return command();
+    const result = await c.query(command);
+    // A successful SAVEPOINT tells us the app opened the transaction, even if BEGIN was pending.
+    open ??= transaction(c, command !== "begin");
+    return result;
+  };
   return {
     ...postgres,
-    driver: {
-      ...driver,
-      run(c, q, bound) {
-        // A BEGIN still in flight when the callback was queued isn't in pg's transaction status yet.
-        if (!current()) throw ended();
-        return driver.run!(c, q, bound);
-      },
+    driver: { ...driver, run: (client, q, bound) => send(() => driver.run!(client, q, bound)) },
+    within: () => {
+      if (!within(c)) return false;
+      transaction(c, true);
+      return true;
     },
-    pool: isPgPool,
-    connection: () => typeof release === "function" ? release : client,
-    within: (c) => current() && within(c),
-    settled: (c) => current() && busy(c) ? idle(c).then(() => within(c)) : undefined,
-    async begin(c, f, gone, trying) {
-      if (!isPgPool(c)) return !outsideOne(c) ? beginOrNest(say(c), () => f(c), gone, trying) : trying ? f(c) : begin(say(c), () => f(c), gone);
-      const own = await c.connect();
-      let broken = false;
-      // A client whose connection ends while the pool lends it says so in an event, which ends the process where nothing listens.
-      own.on?.("error", ignore);
+    settled: () => busy(c) ? idle(c).then(() => within(c)) : undefined,
+    async begin(_, f, gone, trying) {
+      const work = () => f(c);
       try {
-        return await begin((sql) => own.query(sql), () => f(own), gone, () => (broken = true));
+        if (!outsideOne(c)) return await beginOrNest(send, work, gone, trying);
+        return await (trying ? work() : begin(send, work, gone));
       } finally {
-        own.off?.("error", ignore);
-        own.release(broken);
+        open = undefined;
       }
     },
-    nest: (c, f, gone) => nest(say(c), () => f(c), gone),
+    nest: (_, f, gone) => nest(send, () => f(c), gone),
   };
 }
 
@@ -85,5 +109,5 @@ export type Transaction = AsyncTransaction<"postgres">;
  */
 export function reylo(client: Client | Drizzle<Client, "postgres">): Reylo {
   const c = under(client);
-  return { ...adapt(checkout(c), c), stream: streamPg(c) };
+  return { ...adapt(c && isPgPool(c) ? pool : held(c), c), stream: streamPg(c) };
 }
