@@ -521,6 +521,7 @@ const GIVEN_BACK: { name: string; subpath: string; dialect: "postgres" | "mysql"
   { name: "mysql2", subpath: "mysql2", dialect: "mysql", make: (uri) => driver("mysql2/promise").createPool({ uri, connectionLimit: 1 }), take: (p) => p.getConnection(), ways: { "release()": (c) => c.release(), "releaseConnection()": (c, p) => p.releaseConnection(c) } },
   { name: "mysql2's callback API", subpath: "mysql2", dialect: "mysql", make: (uri) => driver("mysql2").createPool({ uri, connectionLimit: 1 }), take: (p) => new Promise((resolve, reject) => p.getConnection((e: unknown, c: any) => (e ? reject(e) : resolve(c)))), ways: { "release()": (c) => c.release() } },
   { name: "mariadb", subpath: "mariadb", dialect: "mysql", make: (url) => driver("mariadb").createPool(url.replace("mysql:", "mariadb:") + "?connectionLimit=1"), take: (p) => p.getConnection(), ways: { "release()": (c) => c.release(), "end()": (c) => c.end(), "close()": (c) => c.close() } },
+  { name: "mariadb's callback API", subpath: "mariadb", dialect: "mysql", make: (url) => driver("mariadb/callback").createPool(url.replace("mysql:", "mariadb:") + "?connectionLimit=1"), take: (p) => new Promise((resolve, reject) => p.getConnection((e: unknown, c: any) => (e ? reject(e) : resolve(c)))), ways: { "release(callback)": (c) => new Promise<void>((resolve) => c.release(resolve)) } },
 ];
 for (const { name, subpath, dialect, make, take, ways } of GIVEN_BACK) {
   test(`${name}: however the app gives a connection back, a request that waited for it and one that comes after have it once the calls on it have ended`, { skip: dialect === "mysql" ? mysqlLive : pgLive }, async () => {
@@ -547,7 +548,7 @@ for (const { name, subpath, dialect, make, take, ways } of GIVEN_BACK) {
       }
       // One the transaction's own callback awaits gives the connection back once that has committed.
       const own = await take(pool);
-      await reylo(own).transaction(async (tx: any) => { await tx.run(add, { id: 1, name: "a" }); await own.release(); await tx.run(add, { id: 2, name: "b" }); });
+      await reylo(own).transaction(async (tx: any) => { await tx.run(add, { id: 1, name: "a" }); await Object.values(ways)[0]!(own, pool); await tx.run(add, { id: 2, name: "b" }); });
       const last = await take(pool);
       assert.equal((await reylo(last).run(get, { id: 2 }))?.name, "b");
       await last.release();

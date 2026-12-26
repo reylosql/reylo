@@ -127,8 +127,8 @@ export function holding(c: Client, queue: Queue): void {
       c.on?.("error", ignore);
       void Promise.all(queue.calls).then(() => held === mine && give());
     }
-    // An app that awaits it waits for none of them: one may never end, or be the caller itself.
-    return Promise.resolve();
+    // An app that awaits it, or its callback, waits for none of them: one may never end, or be the caller itself.
+    return Promise.resolve().then(args.pop() as (() => void) | undefined);
   };
   swap(release, given);
   // As the connection gives it back: a proxy may bind it.
