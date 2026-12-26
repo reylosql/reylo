@@ -2,14 +2,14 @@
 // handle runs it on whichever driver it has.
 import { AliasNode, IdentifierNode, MssqlAdapter, MssqlIntrospector, MssqlQueryCompiler, MysqlAdapter, MysqlIntrospector, MysqlQueryCompiler, PostgresAdapter, PostgresIntrospector, PostgresQueryCompiler, RawNode, SelectionNode, SelectQueryNode, SqliteAdapter, SqliteIntrospector, SqliteQueryCompiler, type CompiledQuery, type DatabaseConnection, type Dialect, type Driver, type QueryResult } from "kysely";
 import { defineQuery } from "reylo";
-import { documents, driverZone, read, written, type Fields } from "./fields.ts";
+import { documents, driverZone, read, refuseZoneless, written, type Fields } from "./fields.ts";
 
 /** What a `reylo()` returns, on any driver. */
 export type Handle = { run(query: any, params?: any): any; transaction?(f: (tx: any) => any): any };
 type Runner = Pick<Handle, "run">;
 
 /** What a handle keeps for this package: its driver's adapter and its client (reylo's src/adapter.ts). */
-type On = readonly [kind: { driver: { dialect: string; run?: unknown }; begin?: unknown; say?: (client: any, sql: string) => unknown }, client: any];
+type On = readonly [kind: { driver: { dialect: string; label: string; run?: unknown }; begin?: unknown; say?: (client: any, sql: string) => unknown }, client: any];
 
 /** SQL Server's compiler, with its placeholders under the names Reylo binds. */
 class SqlserverQueryCompiler extends MssqlQueryCompiler {
@@ -42,7 +42,9 @@ export type Target = {
   readonly transacts: boolean;
   /** A statement of a transaction's own, on a client that answers at once. Reylo's transactions take no promise there, so these are opened in SQL. */
   readonly say?: ((sql: string) => unknown) | undefined;
-  /** The time zone of a date whose text names none: on MySQL the one the driver writes a Date in, once it has been asked. */
+  /** Whether Better Auth may have run on the driver's client itself and left dates in the zone the driver writes one in. */
+  readonly mysql2: boolean;
+  /** The time zone of a date whose text names none, once it is known. */
   zone?: string | undefined;
 };
 
@@ -51,7 +53,7 @@ export function targetOf(db: Handle): Target {
   if (!on) throw new TypeError("reyloAdapter() takes what reylo() returns: reyloAdapter(reylo(pool)).");
   const [{ driver, begin, say }, client] = on, database = driver.dialect as Database;
   if (!DATABASES[database]) throw new TypeError(`Better Auth does not run on ${driver.dialect}: pass a reylo() on Postgres, MySQL, SQLite or SQL Server.`);
-  return { database, type: DATABASES[database].type, transacts: !!(driver.run ? begin : say), say: say && ((sql) => say(client, sql)), zone: database === "mysql" ? undefined : "Z" };
+  return { database, type: DATABASES[database].type, transacts: !!(driver.run ? begin : say), say: say && ((sql) => say(client, sql)), mysql2: driver.label.includes("mysql2") };
 }
 
 /** Kysely's dialect on `db`. `held` says that `db` is a transaction already, so that one opened inside it is part of it. */
@@ -64,16 +66,19 @@ export const dialectOn = (target: Target, db: Handle, fields: Fields = new Map()
 /** Kysely's dialect on an empty database, for the statements that would fill it. */
 export const dialectEmpty = (database: Database): Dialect => ({ ...DATABASES[database], createDriver: () => new Empty() });
 
+/** Each placeholder's place in a statement Kysely wrote, past its names and its strings, for a driver that writes the values into the text. */
+const marksOf = (sql: string) => [...sql.matchAll(/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|(\?|\$\d+|@p_\d+)/g)].flatMap((m) => (m[1] ? [[m.index, m.index + m[0].length] as const] : []));
+
 const ROLLBACK = Symbol();
 
 /** Whether SQLite has undone the transaction by itself, as on a full disk: it then takes a `begin`, which it refuses inside one. */
 function undone(say: (sql: string) => unknown): boolean {
   try {
     say("begin");
-  } catch {
-    return false;
+    say("rollback");
+  } catch (error) {
+    return !/within a transaction/.test((error as Error)?.message);
   }
-  say("rollback");
   return true;
 }
 
@@ -110,7 +115,7 @@ class Connection implements DatabaseConnection {
     const { returning, output } = query as { returning?: unknown; output?: unknown };
     if (!writes || returning || output) {
       const rows = await driver.send(this.on, sql, parameters, writes || /^\s*(?:select|with|pragma)\b/i.test(sql) ? "many" : "none", json);
-      return { rows: read(rows, query, driver.fields, target) };
+      return { rows: read(rows, query, driver.fields, target.zone) };
     }
     // Reylo answers with rows, and Better Auth counts the ones a write reached.
     if (database !== "mysql") {
@@ -119,16 +124,18 @@ class Connection implements DatabaseConnection {
       return { rows: [], numAffectedRows: BigInt(database === "sqlite" ? rows.length : rows[0].n) };
     }
     const counted = async (on: Runner) => {
+      if (kind === "UpdateQueryNode") {
+        // Unless the client asks otherwise, MySQL counts the rows an update changed, and none that held the values already. So the rows it matches are counted, as they stand rather than as the transaction first saw them, and locked until it ends.
+        const { table, where } = query as { table?: any; where?: any };
+        const count = SelectionNode.create(AliasNode.create(RawNode.createWithSql("count(*)"), IdentifierNode.create("n")));
+        const matched = new MysqlQueryCompiler().compileQuery({ ...SelectQueryNode.createFrom([table]), selections: [count], ...(where && { where }) }, { queryId: "" });
+        const numAffectedRows = BigInt((await driver.send(on, `${matched.sql} for update`, matched.parameters))[0].n);
+        if (numAffectedRows) await driver.send(on, sql, parameters, "none");
+        return { rows: [], numAffectedRows };
+      }
       await driver.send(on, sql, parameters, "none");
       const [{ n, id }] = await driver.send(on, "select row_count() as n, last_insert_id() as id");
-      return { rows: [], numAffectedRows: BigInt(n) || (kind === "UpdateQueryNode" ? await matched(on) : 0n), insertId: BigInt(id) };
-    };
-    // Unless the client asks otherwise, MySQL counts the rows an update changed, and none where each held the values already: those still match.
-    const matched = async (on: Runner) => {
-      const { table, where } = query as { table?: any; where?: any };
-      const count = SelectionNode.create(AliasNode.create(RawNode.createWithSql("count(*)"), IdentifierNode.create("n")));
-      const select = new MysqlQueryCompiler().compileQuery({ ...SelectQueryNode.createFrom([table]), selections: [count], ...(where && { where }) }, { queryId: "" });
-      return BigInt((await driver.send(on, select.sql, select.parameters))[0].n);
+      return { rows: [], numAffectedRows: BigInt(n), insertId: BigInt(id) };
     };
     // All on one connection, which a pool gives for a transaction alone.
     return this.end || driver.held ? counted(this.on) : driver.db.transaction!(counted);
@@ -160,11 +167,15 @@ class ReyloDriver implements Driver {
     const inputs = Object.fromEntries(json.map((i) => [params[i], { type: { kind: "json" } }]));
     // Better Auth hands Postgres an array as its JSON text, which it writes for node-postgres.
     const value = (v: unknown, i: number) => (json.includes(i) && typeof v === "string" ? JSON.parse(v) : written(v, target));
-    return (await on.run(defineQuery({ dialect, sql, params, inputs, cardinality } as any), Object.fromEntries(values.map((v, i) => [params[i], value(v, i)])))) ?? [];
+    return (await on.run(defineQuery({ dialect, sql, params, inputs, cardinality, marks: marksOf(sql) } as any), Object.fromEntries(values.map((v, i) => [params[i], value(v, i)])))) ?? [];
   }
 
   async init() {
-    this.target.zone ??= await driverZone(async (sql, values) => (await this.send(this.db, sql, values))[0]);
+    const { target } = this, ask = (sql: string, values: unknown[]) => this.send(this.db, sql, values);
+    if (target.zone) return;
+    // Settled before the first statement, so that nothing is written and then refused.
+    if (target.database === "postgres") await refuseZoneless(ask, this.fields);
+    target.zone = target.mysql2 ? await driverZone(ask) : "Z";
   }
 
   async destroy() {}
@@ -208,13 +219,17 @@ class ReyloDriver implements Driver {
     return this.#end(c as Connection, "rollback");
   }
 
-  /** Ends the transaction, unless a commit that failed has ended it already. */
+  /** Ends the transaction, unless a commit that failed or SQLite itself has ended it already. */
   async #end(c: Connection, how: "commit" | "rollback") {
-    const { end, lost } = c;
-    if (lost && how === "commit") throw new Error("SQLite rolled this transaction back when a statement in it failed.", lost);
-    // SQLite keeps a transaction whose commit failed.
-    if (how === "rollback" || !this.target.say) c.end = undefined;
-    if (!lost) await end?.[how]();
+    const { end, lost } = c, { say } = this.target;
+    if (how === "commit" && lost) throw new Error("SQLite rolled this transaction back when a statement in it failed.", lost);
+    try {
+      if (!say) c.end = undefined;
+      if (!lost) await end?.[how]();
+    } catch (error) {
+      if (say && how === "commit" && undone(say)) c.lost = { cause: error };
+      throw error;
+    }
     c.end = c.lost = undefined;
     c.on = this.db;
   }

@@ -84,6 +84,14 @@ export const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL
 
 Any Reylo driver works on Postgres, MySQL, SQLite, and SQL Server.
 
+In a new app on `mysql2`, set the pool's time zone to UTC, so that dates read the same on every machine:
+
+`db.ts`:
+
+```ts
+createPool({ uri: process.env.DATABASE_URL!, timezone: "Z" })
+```
+
 ## Schema `schema.sql`
 
 Write Better Auth's tables into [`schema.sql`](https://reylo.dev/docs/migrate):
@@ -114,7 +122,7 @@ create table projects (
 );
 ```
 
-Write the migration and run it:
+If the file already has some of these tables, only what they lack is added. Write the migration and run it:
 
 ```sh
 reylo migrate new add_auth

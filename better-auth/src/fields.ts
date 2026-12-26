@@ -6,12 +6,15 @@ import { initGetModelName } from "better-auth/adapters";
 import { getAuthTables } from "better-auth/db";
 import type { Target } from "./dialect.ts";
 
-/** Each table's columns by the type Better Auth gives them, under the names the database has for both. */
+/** Each table's columns by the type Better Auth gives them, under the names the database has for both: a table in a schema it names is under its name alone and with the schema's. */
 export type Fields = ReadonlyMap<string, ReadonlyMap<string, unknown>>;
 
 export function fieldsOf(auth: BetterAuthOptions): Fields {
   const schema = getAuthTables(auth), nameOf = initGetModelName({ usePlural: false, schema });
-  return new Map(Object.keys(schema).map((key) => [nameOf(key).split(".").at(-1)!, new Map(Object.entries(schema[key]!.fields).map(([name, field]) => [field.fieldName ?? name, field.type]))]));
+  return new Map(Object.keys(schema).flatMap((key) => {
+    const name = nameOf(key), columns = new Map(Object.entries(schema[key]!.fields).map(([name, field]) => [field.fieldName ?? name, field.type]));
+    return [name.split(".").at(-1)!, name].map((name) => [name, columns] as const);
+  }));
 }
 
 /** The table a statement reads or writes, past the aliases and the subquery a join puts it in. */
@@ -39,46 +42,50 @@ export function documents(query: any, fields: Fields): number[] {
   return found;
 }
 
+type Ask = (sql: string, values: unknown[]) => Promise<Record<string, any>[]>;
+
 /**
- * The zone a MySQL driver writes a Date in, by its own settings (mysql2's `timezone`, the app's zone
- * by default): the one Better Auth's dates are in where it has run on the driver's client itself.
- * The driver is asked for the text of two dates half a year apart, so that a zone with a summer
- * time is told from a fixed one.
+ * The zone mysql2 writes a Date in, by its `timezone` (the process's by default): the one Better
+ * Auth's dates are in where it has run on the app's pool itself. The driver is asked for the text of a date in each month, so that a zone whose offset changes is
+ * told from a fixed one.
  */
-export async function driverZone(ask: (sql: string, values: unknown[]) => Promise<Record<string, string>>): Promise<string> {
-  const dates = [0, 6].map((month) => new Date(Date.UTC(2026, month, 15, 12)));
-  const texts = Object.values(await ask("select cast(? as datetime) as a, cast(? as datetime) as b", dates));
-  const minutes = texts.map((text, i) => (+new Date(`${text.replace(" ", "T")}Z`) - +dates[i]!) / 60_000);
+export async function driverZone(ask: Ask): Promise<string> {
+  const dates = Array.from({ length: 12 }, (_, month) => new Date(Date.UTC(2026, month, 15, 12)));
+  const [texts] = await ask(`select ${dates.map((_, i) => `cast(? as datetime) as d${i}`)}`, dates);
+  const minutes = dates.map((date, i) => (+new Date(`${texts![`d${i}`].replace(" ", "T")}Z`) - +date) / 60_000);
   if (dates.every((date, i) => minutes[i] === -date.getTimezoneOffset())) return "local";
-  const [offset] = minutes as [number, number];
-  if (minutes[1] !== offset) throw new TypeError(`Better Auth's dates can't be told on this MySQL client, which writes them in a time zone of its own with a summer time: set its timezone to "local", "Z" or an offset.`);
-  const size = Math.abs(offset), two = (n: number) => String(n).padStart(2, "0");
+  const offset = minutes[0]!, size = Math.abs(offset), two = (n: number) => String(n).padStart(2, "0");
+  if (minutes.some((m) => m !== offset)) throw new TypeError(`This mysql2 client writes dates in a time zone whose offset changes, and that is not the process's, so Better Auth's can't be read back: set its timezone to "Z", "local" or an offset.`);
   return offset ? `${offset < 0 ? "-" : "+"}${two(Math.floor(size / 60))}:${two(size % 60)}` : "Z";
 }
 
+/** Refuses a Postgres `timestamp` among Better Auth's dates where the process is not in UTC: node-postgres writes a Date to one in the process's zone and every other library in UTC, so a session would end hours early or late. */
+export async function refuseZoneless(ask: Ask, fields: Fields): Promise<void> {
+  if (![...Array(12).keys()].some((month) => new Date(2026, month).getTimezoneOffset())) return;
+  const dates = [...fields].flatMap(([table, columns]) => [...columns].flatMap(([column, type]) => (type === "date" ? [[table, column] as const] : [])));
+  const zoneless = await ask("select case when pg_table_is_visible(c.oid) then c.relname end as \"table\", n.nspname || '.' || c.relname as \"qualified\", a.attname as \"column\" from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace where a.atttypid = 'timestamp'::regtype and not a.attisdropped", []);
+  const found = dates.filter(([table, column]) => zoneless.some((z) => (z.table === table || z.qualified === table) && z.column === column)).map(([table, column]) => `"${table}"."${column}"`);
+  if (found.length) throw new TypeError(`Better Auth can't tell what time ${found.join(", ")} ${found.length > 1 ? "hold" : "holds"}: a Postgres timestamp names no time zone, libraries write one in different zones, and this process is not in UTC. Make ${found.length > 1 ? "each" : "it"} a timestamptz (alter column … type timestamptz using … at time zone 'UTC', or the zone it was written in).`);
+}
+
 /** `rows` as Better Auth reads them: a date as a Date, and an integer past 32 bits as a number. A joined table's columns are under names Better Auth gives them. */
-export function read(rows: any[], query: unknown, fields: Fields, target: Target): any[] {
+export function read(rows: any[], query: unknown, fields: Fields, zone: string | undefined): any[] {
   if (!rows.length) return rows;
   const own = fields.get(tableOf(query));
   const dates = new Set(Object.keys(rows[0]).filter((name) => own?.get(name) === "date" || [...fields].some(([table, columns]) => name.startsWith(`_joined_${table}_`) && columns.get(name.slice(table.length + 9)) === "date")));
   for (const row of rows) {
     for (const [name, value] of Object.entries(row)) {
-      if (typeof value === "string" && dates.has(name)) row[name] = dateOf(value, name, target);
+      if (typeof value === "string" && dates.has(name)) row[name] = dateOf(value, zone);
       else if (typeof value === "bigint") row[name] = Number.isSafeInteger(Number(value)) ? Number(value) : String(value);
     }
   }
   return rows;
 }
 
-/** A date from its text, in the target's zone where it names none. */
-function dateOf(text: string, column: string, { database, zone }: Target): Date {
+/** A date from its text, in `zone` where it names none. */
+function dateOf(text: string, zone = "Z"): Date {
   const iso = text.replace(" ", "T");
-  if (/T.*(?:Z|[+-]\d\d(?::?\d\d)?)$/.test(iso)) return new Date(iso);
-  // node-postgres writes a Date to such a column in the process's zone, and every other library in UTC.
-  if (database === "postgres" && [0, 6].some((month) => new Date(2026, month).getTimezoneOffset())) {
-    throw new TypeError(`Better Auth's column "${column}" has no time zone, so its dates mean another time to each library that writes them, and this process is not in UTC. Make it a timestamptz: alter column "${column}" type timestamptz using "${column}" at time zone '<the zone it was written in>'.`);
-  }
-  return new Date(!iso.includes("T") || zone === "local" ? iso : `${iso}${zone}`);
+  return new Date(/T.*(?:Z|[+-]\d\d(?::?\d\d)?)$/.test(iso) || !iso.includes("T") || zone === "local" ? iso : `${iso}${zone}`);
 }
 
 /** A value as the database takes it: a Date as its text, which on MySQL names no zone, so it is written in the target's; and there an integer as a BigInt, since an older mysql2 binds a number as a DOUBLE, which MySQL takes for no LIMIT. */

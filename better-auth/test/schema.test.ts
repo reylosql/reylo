@@ -19,10 +19,60 @@ test("the section goes first, and is written again in place", () => {
   expect(section(first.replace(/written by.*/, "by an older version"), "one;")).toBe(first);
 });
 
-test("a table the file makes itself is never made twice", () => {
-  const made = 'create table "user" (id text);\ncreate table if not exists public.session (id text);\ncreate table users_seen (id int);\n';
-  expect(() => section(made, 'create table "user" (\n);\n\ncreate table "session" (\n);\n\ncreate table "account" (\n);')).toThrow("already makes user, session, which");
-  expect(() => section("create table `user` (id int);", "create table `user` (\n);")).toThrow("already makes user, which");
+// As `reylo migrate init` writes the tables of an app that has run Better Auth's own adapter.
+const EXISTING = `create table account (
+  id text not null,
+  "accountId" text not null, -- the provider's, as (text, always)
+  "providerId" text not null,
+  "userId" text not null,
+  "accessToken" text,
+  "refreshToken" text,
+  "idToken" text,
+  "accessTokenExpiresAt" timestamp with time zone,
+  "refreshTokenExpiresAt" timestamp with time zone,
+  scope text default 'a,b (c)',
+  password text,
+  "createdAt" timestamp with time zone default CURRENT_TIMESTAMP not null,
+  "updatedAt" timestamp with time zone not null,
+  constraint account_pkey primary key (id)
+);
+
+create table public.session (id text not null, "expiresAt" timestamptz not null, token text not null, "createdAt" timestamptz not null, "updatedAt" timestamptz not null, "ipAddress" text, "userId" text not null);
+
+alter table session add column "userAgent" text;
+
+create table "user" (id text not null, name text not null, email text not null, "emailVerified" boolean not null, image text, "createdAt" timestamptz not null, "updatedAt" timestamptz not null, plan text not null);
+
+create table if not exists verification (id text not null, identifier text not null, value text not null, "expiresAt" timestamptz not null, "createdAt" timestamptz not null, "updatedAt" timestamptz not null);
+
+alter table account add constraint "account_userId_fkey" foreign key ("userId") references "user"(id) on delete cascade;
+
+create index "account_userId_idx" on account using btree ("userId");
+
+create index sessions_by_user on public.session using btree ("userId");
+
+create index "verification_identifier_idx" on verification using btree (identifier);
+`;
+
+test("tables the app keeps itself stay its own, and a plugin adds only what they lack", async () => {
+  const file = join(await mkdtemp(join(tmpdir(), "ba-existing-")), "schema.sql");
+  await writeFile(file, EXISTING);
+  expect((await schemaFile(file, {}, POSTGRES)).code).toBe("");
+  const { code } = await schemaFile(file, { plugins: [organization()] }, POSTGRES);
+  const [own, added] = code.split(/^-- better-auth: written.*\n/m);
+  expect(own).toBe(`${EXISTING}\n`);
+  expect(added!.match(/^alter table [^]*?;$/gm)).toEqual(['alter table "session" add column "activeOrganizationId" text;']);
+  expect(added!.match(/^create table "(\w+)"/gm)).toHaveLength(3);
+  expect(added).not.toMatch(/index "(?:session|account|verification)_/);
+  await writeFile(file, code);
+  expect((await schemaFile(file, { plugins: [organization()] }, POSTGRES)).code).toBe("");
+});
+
+test.each([["mysql", "mysql", "`user`"], ["sqlserver", "mssql", "[dbo].[user]"]] as const)("a column a plugin adds to the app's own table: %s", async (database, type, table) => {
+  const file = join(await mkdtemp(join(tmpdir(), "ba-existing-")), "schema.sql");
+  await writeFile(file, `create table ${table} (id varchar(36) not null, name varchar(255) not null, email varchar(255) not null, ${database === "mysql" ? "`emailVerified`" : "[emailVerified]"} smallint not null, image text, createdAt datetime not null, updatedAt datetime not null);\n`);
+  const { code } = await schemaFile(file, { user: { additionalFields: { plan: { type: "string", required: false } } } }, { database, type });
+  expect(code.match(/^alter table .*$/gm)).toEqual([expect.stringMatching(database === "mysql" ? /^alter table `user` add column `plan` / : /^alter table "user" add "plan" /)]);
 });
 
 test("a plugin's tables join the section, and what the app wrote around it stays", async () => {
