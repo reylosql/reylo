@@ -1,5 +1,6 @@
 set_coalesced.sql: many (fallback: string(UTF-8, ill-formed)) -> { id: INTEGER, name: TEXT(string(UTF-8, ill-formed) | bytes) }
 set_joined.sql: none (delta: int64) -> {  }
+set_nullable.sql: none (name: string(UTF-8, ill-formed)?, tag: string(UTF-8, ill-formed)) -> {  }
 virtual_target.sql: none (fallback: string(UTF-8, ill-formed), min: int64) -> {  }
 where_joined.sql: none (tag: string(UTF-8, ill-formed)) -> {  }
 where_target.sql: none (id: int64, min: int64) -> {  }

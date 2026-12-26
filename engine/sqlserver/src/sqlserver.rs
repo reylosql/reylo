@@ -179,9 +179,9 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let json_probes: Vec<_> = json_plan.probes.iter().map(|p| describe(&format!("{prelude}{p}"))).collect();
     let keys = parsed.map(|s| crate::cardinality::keys(s, host));
     // A written table's columns are read where the engine follows every statement: one it does not,
-    // as a `use`, may move the batch to another database's tables.
+    // as a `use`, may move the batch to another database's tables. They tell which parameters take NULL.
     let followed = read.as_ref().is_some_and(|r| r.understood);
-    let written: Vec<_> = if followed { all.iter().map(|s| crate::params::columns(s, host)).collect() } else { Vec::new() };
+    let written: Vec<_> = if followed && !rewritten.order.is_empty() { all.iter().map(|s| crate::params::columns(s, host)).collect() } else { Vec::new() };
     let described = described?;
     let probe = match probe {
         Some(p) => Some(p?),
@@ -252,7 +252,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
             }
         })
         .collect();
-    let nullable: std::collections::HashSet<String> = all.iter().enumerate().flat_map(|(i, s)| crate::params::nullable(s, &rewritten.order, columns_written.get(i))).chain(marked.iter().cloned()).collect();
+    let nullable: std::collections::HashSet<String> = crate::params::nullable(&all, &rewritten.order, &columns_written).into_iter().chain(marked.iter().cloned()).collect();
     // `@p_n` binds the parameters in their order, so the `i`th is declared `i`th.
     let params: Vec<Param> = lexed
         .params

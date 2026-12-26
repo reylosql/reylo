@@ -361,7 +361,7 @@ select id, name from users where @e is null or email = @e
 
 **Written to a nullable column**
 
-A parameter written directly into a nullable column in an `insert` or `update` accepts `null` with no cast:
+A parameter written directly into a nullable column in an `insert`, `update` or `merge` accepts `null` with no cast:
 
 <InferenceCard>
 
