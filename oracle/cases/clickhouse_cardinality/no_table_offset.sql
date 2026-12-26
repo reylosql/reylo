@@ -1,0 +1,1 @@
+SELECT 1 AS one OFFSET {skip:UInt64}

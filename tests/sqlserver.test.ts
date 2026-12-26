@@ -203,7 +203,7 @@ test("SQL Server: a key, its references and the parameters that read and write t
     assert.equal(types(out["scalar.sql"]!).row, person);
     assert.deepEqual(types(out["now.sql"]!), { params: `{ id: ${person} }`, row: `{ person: ${person} }` });
     assert.deepEqual(types(out["past.sql"]!), { params: "{ id: number }", row: "{ person: number }" });
-    assert.equal(types(out["assign.sql"]!).params, `{ id: ${person} }`);
+    assert.equal(types(out["assign.sql"]!).params, `{ id?: ${person} | null }`);
     assert.deepEqual(types(out["view.sql"]!), { params: "{ v: number }", row: `{ via: number; direct: ${person} }` });
     assert.equal(types(out["view_star.sql"]!).row, `{ id: number; direct: ${person} }`);
     assert.deepEqual(types(out["write.sql"]!), {
@@ -215,7 +215,7 @@ test("SQL Server: a key, its references and the parameters that read and write t
       row: `{ prior: ${person} | null; current_author: ${person} | null }`,
     });
     assert.deepEqual(types(out["remove.sql"]!), { params: `{ id: ${post} }`, row: `{ id: ${post} }` });
-    assert.deepEqual(types(out["edit_joined.sql"]!), { params: `{ person: ${person}; id: ${post}; other: ${person} }`, row: `{ id: ${post}; reader: ${person} }` });
+    assert.deepEqual(types(out["edit_joined.sql"]!), { params: `{ person?: ${person} | null; id: ${post}; other: ${person} }`, row: `{ id: ${post}; reader: ${person} }` });
     assert.equal(types(out["remove_joined.sql"]!).params, `{ person: ${person}; id: ${post} }`);
     assert.deepEqual(types(out["cased.sql"]!), { params: `{ id: ${person} }`, row: `{ person: ${person} }` });
     assert.equal(types(out["bare_join.sql"]!).params, `{ who: ${person} }`);
@@ -238,7 +238,7 @@ test("SQL Server: a key, its references and the parameters that read and write t
     writeFileSync(join(root, ".reylo.yaml"), "js:\n  brand_ids: false\n");
     const plainTypes = await declarations(root, { "joined.sql": queries["joined.sql"], "write.sql": queries["write.sql"], "scalar.sql": queries["scalar.sql"], "assign.sql": queries["assign.sql"] });
     assert.equal(types(plainTypes["scalar.sql"]!).row, "number");
-    assert.equal(types(plainTypes["assign.sql"]!).params, "{ id: number }");
+    assert.equal(types(plainTypes["assign.sql"]!).params, "{ id?: number | null }");
     for (const text of Object.values(plainTypes)) assert.doesNotMatch(text, /~reylo:id|Id</);
   } finally {
     await db.drop();

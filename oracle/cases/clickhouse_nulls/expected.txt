@@ -11,4 +11,4 @@ rollup_nulls.sql: many () -> { name: String(UTF-8, ill-formed)?, n: UInt64 }
 subqueries.sql: many () -> { id: UInt64, biggest: Decimal(19,2)?, nobody: String(UTF-8, ill-formed)?, has_orders: UInt8, any_big: UInt8 }
 unions.sql: many () -> { id: UInt64?, email: String(UTF-8, ill-formed)? }
 windows.sql: many () -> { id: UInt64, name: String(UTF-8, ill-formed), previous: String(UTF-8, ill-formed), next_email: String(UTF-8, ill-formed)?, position: UInt64, running: UInt64 }
-written_in_values.sql: many () -> { pair: (UInt8, null?), held: Map(({ key: String(UTF-8, ill-formed), value: null? })[]), list: null?[] }
+written_in_values.sql: one () -> { pair: (UInt8, null?), held: Map(({ key: String(UTF-8, ill-formed), value: null? })[]), list: null?[] }

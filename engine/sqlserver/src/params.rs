@@ -1,52 +1,99 @@
 //! Which parameters may be bound wider than SQL Server deduced, and which the caller may pass
 //! null for. As on the other databases, NULL is allowed for one cast to `nullable(…)` and one
-//! written whole to a column that takes NULL, in an INSERT's VALUES or an UPDATE's SET. A test for
-//! NULL (`:p is null`) or a fallback (`coalesce(:p, …)`) takes none on its own.
+//! written whole to a column that takes NULL, in an INSERT, an UPDATE or a MERGE, unless the statement
+//! also writes it to one that refuses it. A test for NULL (`:p is null`) or a fallback (`coalesce(:p, …)`)
+//! takes none on its own.
 
 use crate::api::Scope;
 use crate::host::{as_str, Host, Lazy};
 use reylo_engine_core::host::as_bool;
 use serde_json::{json, Value};
-use sqlparser::ast::{AssignmentTarget, DeclareAssignment, Expr, ObjectNamePart, Select, SelectItem, SetExpr, Statement, TableFactor, TableObject, Visit, Visitor};
+use sqlparser::ast::{Assignment, AssignmentTarget, DeclareAssignment, Expr, MergeAction, MergeInsertExpr, MergeInsertKind, MergeUpdateExpr, MergeUpdateKind, ObjectName, ObjectNamePart, Select, SelectItem, SetExpr, Statement, TableFactor, TableObject, UpdateTableFromKind, Visit, Visitor};
 use sqlparser::tokenizer::Location;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 
-/// Each column of the table `@P1` names, and whether it takes NULL, for a user table of this
-/// database alone. A view's columns are left out: whether one takes NULL is the base table's, which
-/// a column of an outer join's side reports as nullable all the same. A name with a database part
-/// has an object id of that database's.
-pub const TABLE_COLUMNS: &str = "select c.name, c.is_nullable from sys.columns c where c.object_id = object_id(@P1) and parsename(@P1, 3) is null and parsename(@P1, 4) is null and objectproperty(c.object_id, 'IsUserTable') = 1";
+/// Each column of the table `@P1` names, whether it takes NULL, and whether an INSERT with no column
+/// list gives it a value, in the table's order, for a user table of this database alone. A view's
+/// columns are left out: whether one takes NULL is the base table's, which a column of an outer
+/// join's side reports as nullable all the same. A name with a database part has an object id of
+/// that database's.
+pub const TABLE_COLUMNS: &str = "select c.name, c.is_nullable, case when c.is_identity = 1 or c.is_computed = 1 or c.is_hidden = 1 then 0 else 1 end from sys.columns c where c.object_id = object_id(@P1) and parsename(@P1, 3) is null and parsename(@P1, 4) is null and objectproperty(c.object_id, 'IsUserTable') = 1 order by c.column_id";
 
-/// The columns of the table a statement writes, each by name with whether it takes NULL.
-#[derive(Debug, Clone, Default)]
-pub struct Columns {
-    pub nullable: HashMap<String, bool>,
+/// A column of the table a statement writes.
+#[derive(Debug, Clone)]
+pub struct Column {
+    pub name: String,
+    pub nullable: bool,
+    /// Whether an INSERT with no column list gives it a value.
+    pub listed: bool,
 }
 
-fn written_table(statement: &Statement) -> Option<String> {
-    match statement {
-        Statement::Insert(i) => match &i.table {
-            TableObject::TableName(name) => Some(name.to_string()),
-            _ => None,
-        },
-        Statement::Update(u) => match &u.table.relation {
-            TableFactor::Table { name, args: None, .. } if u.table.joins.is_empty() && u.from.is_none() => Some(name.to_string()),
-            _ => None,
-        },
+/// A table factor's name, where it is a table's or a view's.
+fn table(factor: &TableFactor) -> Option<&ObjectName> {
+    match factor {
+        TableFactor::Table { name, args: None, .. } => Some(name),
         _ => None,
     }
 }
 
-/// The columns of the table an INSERT or an UPDATE writes, asked where the statement is one.
-pub fn columns(statement: &Statement, host: &Host) -> Lazy<Columns> {
-    let Some(table) = written_table(statement) else { return Some(Columns::default()) };
-    let rows = match host.query(TABLE_COLUMNS, vec![json!(table)], Scope::Statement)? {
-        Ok(rows) => rows,
-        Err(_) => return Some(Columns::default()),
+/// The table a write sets columns of. An UPDATE's FROM may call it by an alias, which hides a table
+/// of that name; a name the FROM holds in another case, or twice, may be either's, and is none's here.
+fn written_table(statement: &Statement) -> Option<&ObjectName> {
+    let name = match crate::sqlserver::write(statement)? {
+        Statement::Insert(i) => match &i.table {
+            TableObject::TableName(name) => name,
+            _ => return None,
+        },
+        Statement::Update(u) if u.table.joins.is_empty() => {
+            let name = table(&u.table.relation)?;
+            let from = match &u.from {
+                None => &[][..],
+                Some(UpdateTableFromKind::AfterSet(from)) => from,
+                Some(UpdateTableFromKind::BeforeSet(_)) => return None,
+            };
+            match one_part(name) {
+                None => name,
+                Some(called) => {
+                    let factors = crate::reads::factors_of(from);
+                    let mut so_called = factors.into_iter().filter_map(|f| Some((f, crate::reads::exposed(f)?))).filter(|(_, e)| e.value.eq_ignore_ascii_case(called));
+                    match (so_called.next(), so_called.next()) {
+                        (None, _) => name,
+                        (Some((factor, exposed)), None) if exposed.value == called => table(factor).filter(|t| matches!(factor, TableFactor::Table { alias: Some(_), .. }) || one_part(t).is_some())?,
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        Statement::Merge(m) => table(&m.table)?,
+        _ => return None,
     };
-    let nullable = rows.iter().filter_map(|r| Some((r.first().and_then(as_str)?.to_string(), r.get(1).and_then(as_bool).or_else(|| r.get(1).and_then(Value::as_i64).map(|n| n != 0))?))).collect();
-    Some(Columns { nullable })
+    // A WITH query's name hides a table's.
+    let with = match statement {
+        Statement::Query(q) => q.with.as_ref(),
+        _ => None,
+    };
+    let hidden = one_part(name).is_some_and(|n| with.is_some_and(|w| w.cte_tables.iter().any(|cte| cte.alias.name.value.eq_ignore_ascii_case(n))));
+    (!hidden).then_some(name)
+}
+
+/// A name with no schema.
+fn one_part(name: &ObjectName) -> Option<&str> {
+    match name.0.as_slice() {
+        [part] => Some(part.as_ident()?.value.as_str()),
+        _ => None,
+    }
+}
+
+/// The columns of the table an INSERT, an UPDATE or a MERGE writes, asked where the statement is one.
+pub fn columns(statement: &Statement, host: &Host) -> Lazy<Vec<Column>> {
+    let Some(table) = written_table(statement) else { return Some(Vec::new()) };
+    let rows = match host.query(TABLE_COLUMNS, vec![json!(table.to_string())], Scope::Statement)? {
+        Ok(rows) => rows,
+        Err(_) => return Some(Vec::new()),
+    };
+    let flag = |v: Option<&Value>| v.and_then(as_bool).or_else(|| v.and_then(Value::as_i64).map(|n| n != 0));
+    Some(rows.iter().filter_map(|r| Some(Column { name: r.first().and_then(as_str)?.to_string(), nullable: flag(r.get(1))?, listed: flag(r.get(2))? })).collect())
 }
 
 /// The parameter a rewritten placeholder names (`@p_2` is the second parameter).
@@ -91,21 +138,85 @@ pub fn openjson(sql: &str, index: usize) -> bool {
     })
 }
 
-/// The parameters the caller may pass null for, by name.
-pub fn nullable(statement: &Statement, order: &[String], columns: Option<&Columns>) -> HashSet<String> {
-    let mut out: HashSet<String> = HashSet::new();
-    let Some(columns) = columns else { return out };
-    let takes_null = |column: &str| columns.nullable.iter().any(|(c, n)| *n && c == column);
-    writes(statement, |column, value| {
-        if let Some(p) = param(value, order) {
-            // Keep the original spelling rule for allowing a caller to omit a value.
-            let name = column.map(ToString::to_string).unwrap_or_default();
-            if takes_null(name.trim_matches(['[', ']'])) {
-                out.insert(p.clone());
+/// The parameters the caller may pass null for, by name: each one a statement writes whole to a column
+/// that takes NULL, unless the same statement writes it to a column that refuses it too. Another
+/// statement of the batch that does may be one an `if` leaves out for a null.
+pub fn nullable(statements: &[&Statement], order: &[String], columns: &[Vec<Column>]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for (statement, columns) in statements.iter().zip(columns) {
+        let (mut takes, mut refuses) = (HashSet::new(), HashSet::new());
+        for (column, value) in filled(statement, columns) {
+            if let Some(p) = param(value, order) {
+                if column.nullable { &mut takes } else { &mut refuses }.insert(p.clone());
             }
         }
-    });
+        out.extend(takes.into_iter().filter(|p| !refuses.contains(p)));
+    }
     out
+}
+
+/// A query without the parentheses around it.
+fn unwrapped(body: &SetExpr) -> &SetExpr {
+    match body {
+        SetExpr::Query(q) => unwrapped(&q.body),
+        _ => body,
+    }
+}
+
+/// Each value a write gives a column whole, by the column: an INSERT's VALUES and the SELECT that
+/// feeds one, an UPDATE's SET, and what a MERGE inserts and sets. An INSERT with no column list
+/// fills the columns it gives a value in their order. A column of another name than the catalog's
+/// is found in any case, where one column alone is so named: the server took the statement.
+fn filled<'a>(statement: &'a Statement, columns: &'a [Column]) -> Vec<(&'a Column, &'a Expr)> {
+    let find = |name: &ObjectName| {
+        let name = name.0.last()?.as_ident()?.value.as_str();
+        columns.iter().find(|c| c.name == name).or_else(|| {
+            let mut folded = columns.iter().filter(|c| c.name.eq_ignore_ascii_case(name));
+            folded.next().filter(|_| folded.next().is_none())
+        })
+    };
+    let out = std::cell::RefCell::new(Vec::new());
+    let row = |names: &[ObjectName], values: Vec<&'a Expr>| {
+        let targets: Vec<Option<&'a Column>> = if names.is_empty() { columns.iter().filter(|c| c.listed).map(Some).collect() } else { names.iter().map(find).collect() };
+        if targets.len() == values.len() {
+            out.borrow_mut().extend(targets.into_iter().zip(values).filter_map(|(column, value)| Some((column?, value))));
+        }
+    };
+    let set = |assignments: &'a [Assignment]| {
+        for a in assignments {
+            if let AssignmentTarget::ColumnName(column) = &a.target {
+                row(std::slice::from_ref(column), vec![&a.value]);
+            }
+        }
+    };
+    match crate::sqlserver::write(statement) {
+        Some(Statement::Update(u)) => set(&u.assignments),
+        Some(Statement::Insert(i)) => match i.source.as_deref().map(|s| unwrapped(&s.body)) {
+            Some(SetExpr::Values(v)) => v.rows.iter().for_each(|r| row(&i.columns, r.content.iter().collect())),
+            Some(SetExpr::Select(s)) => {
+                // A star is any number of values.
+                let values = s.projection.iter().map(|item| match item {
+                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
+                    _ => None,
+                });
+                if let Some(values) = values.collect() {
+                    row(&i.columns, values);
+                }
+            }
+            _ => {}
+        },
+        Some(Statement::Merge(m)) => {
+            for clause in &m.clauses {
+                match &clause.action {
+                    MergeAction::Update(MergeUpdateExpr { kind: MergeUpdateKind::Set(assignments), .. }) => set(assignments),
+                    MergeAction::Insert(MergeInsertExpr { columns, kind: MergeInsertKind::Values(v), .. }) => v.rows.iter().for_each(|r| row(columns, r.content.iter().collect())),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out.into_inner()
 }
 
 /// A wider declaration can change a result's type, as DATALENGTH of a MAX value returns bigint,
@@ -304,11 +415,59 @@ mod tests {
         let order: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
         // A test for NULL or a fallback takes none on its own, as on the other databases.
         let s = parse("select id from t where (@p_1 is null or x = 1) and y = isnull(@p_2, 0) and z = coalesce(@p_3, @p_4)");
-        assert!(nullable(&s, &order, None).is_empty());
-        let columns = Columns { nullable: [("note".to_string(), true), ("name".to_string(), false)].into_iter().collect() };
-        let s = parse("insert into t (name, note) values (@p_1, @p_2)");
-        assert_eq!(nullable(&s, &order, Some(&columns)), ["b".to_string()].into_iter().collect());
-        let s = parse("update t set note = @p_1, name = @p_2 where id = @p_3");
-        assert_eq!(nullable(&s, &order, Some(&columns)), ["a".to_string()].into_iter().collect());
+        let column = |name: &str, nullable: bool, listed: bool| Column { name: name.into(), nullable, listed };
+        let columns = vec![column("id", false, false), column("name", false, true), column("note", true, true)];
+        let takes = |statements: &[Statement]| {
+            let mut out: Vec<String> = nullable(&statements.iter().collect::<Vec<_>>(), &order, &vec![columns.clone(); statements.len()]).into_iter().collect();
+            out.sort();
+            out.concat()
+        };
+        assert_eq!(takes(&[s]), "");
+        for (sql, takes_null) in [
+            ("insert into t (name, note) values (@p_1, @p_2)", "b"),
+            ("insert into t (Name, [NOTE]) values (@p_1, @p_2), ('x', (@p_3))", "bc"),
+            // With no column list, the values go to the columns an INSERT may give one, in their order.
+            ("insert into t values (@p_1, @p_2)", "b"),
+            ("insert into t values (@p_1, @p_2, @p_3)", ""),
+            ("insert into t (name, note) select @p_1, @p_2 where not exists (select 1 from t where name = @p_1)", "b"),
+            ("insert into t (name, note) ((select @p_1, @p_2 from u))", "b"),
+            ("insert into t (name, note) select u.*, @p_1 from u", ""),
+            ("update t set note = @p_1, name = @p_2 where id = @p_3", "a"),
+            ("update x set x.note = @p_1 from t x join u on u.id = x.id where u.name = @p_2", "a"),
+            ("with u as (select 1 as id) update x set note = @p_1 from t x join u on u.id = x.id", "a"),
+            ("merge into t using (values (@p_1)) u (id) on u.id = t.id when matched then update set note = @p_2 when not matched then insert (name, note) values (@p_3, @p_4);", "bd"),
+            // A value computed from one, and one that a column refusing NULL is given too.
+            ("update t set note = concat(@p_1, 'x')", ""),
+            ("insert into t (name, note) values (@p_1, @p_1)", ""),
+        ] {
+            assert_eq!(takes(&[parse(sql)]), takes_null, "{sql}");
+        }
+        // Over a batch, a statement alone says which of its own columns refuse one.
+        assert_eq!(takes(&[parse("insert into t (name) values (@p_1)"), parse("update t set note = @p_1, name = @p_2")]), "a");
+    }
+
+    #[test]
+    fn the_table_a_write_sets_is_the_one_its_from_calls_by_that_name() {
+        let written = |sql: &str| written_table(&parse(sql)).map(ToString::to_string);
+        for (sql, table) in [
+            ("update t set a = 1", Some("t")),
+            ("update x set a = 1 from dbo.t x join u on u.id = x.id", Some("dbo.t")),
+            ("update x set a = 1 from u join (t as x join v on v.id = x.id) on u.id = x.id", Some("t")),
+            ("update t set a = 1 from t join u on u.id = t.id", Some("t")),
+            ("update dbo.t set a = 1 from dbo.t join u on u.id = t.id", Some("dbo.t")),
+            // The FROM calls the table something else, or does not list it.
+            ("update t set a = 1 from t x join u on u.id = x.id", Some("t")),
+            // An alias hides a table of its name; one of no table, or in another case, names none here.
+            ("update u set a = 1 from t u", Some("t")),
+            ("update x set a = 1 from (select * from t) x", None),
+            ("update X set a = 1 from t x", None),
+            ("update t set a = 1 from archive.t", None),
+            ("with x as (select * from t) update x set a = 1", None),
+            ("with x as (select 1 as a) insert into t (a) select a from x", Some("t")),
+            ("merge into dbo.t as x using u on u.id = x.id when matched then delete;", Some("dbo.t")),
+            ("delete from t", None),
+        ] {
+            assert_eq!(written(sql).as_deref(), table, "{sql}");
+        }
     }
 }

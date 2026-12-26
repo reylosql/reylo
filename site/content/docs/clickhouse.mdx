@@ -262,6 +262,7 @@ Settings on a shared user profile apply to both connections too. At runtime, `.r
 Reylo infers how many rows a query returns from its aggregates and `LIMIT`:
 
 - **An aggregate without `GROUP BY`** returns exactly one row. ClickHouse can fold an aggregate away inside `if`, a `CASE` branch or later `WHEN`, or an `AND`, where a parameter, a subquery's answer or a value the server computes, such as `now()`, can settle it. When a query's only aggregates sit there, Reylo types it as an array if ClickHouse can analyze every branch. If an untaken branch fails analysis, ClickHouse keeps only the taken branch, so Reylo types the [branch its type check takes](#types-and-queries). Aggregates in an `if`'s condition, a `CASE`'s first `WHEN`, or outside those expressions still return one row.
+- **A query without `FROM`** returns exactly one row, as `SELECT now() AS at` does. A `WHERE` makes it `Row | null`, and an `arrayJoin` makes it an array.
 - **A literal `LIMIT 1`** returns at most one row (`Row | null`).
 - **Everything else** returns an array (`Row[]`). ClickHouse does not enforce primary-key uniqueness, so add `LIMIT 1` for single-row lookups.
 
@@ -291,7 +292,7 @@ FROM orders
 WHERE user_id = {user:UInt64}
 ```
 
-An aggregate without `GROUP BY` becomes `Row | null` when a clause or setting can drop its row:
+An aggregate without `GROUP BY`, or a query without `FROM`, becomes `Row | null` when a clause or setting can drop its row:
 
 | Source | What can drop the row |
 | --- | --- |
