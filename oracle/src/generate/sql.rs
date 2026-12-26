@@ -521,8 +521,8 @@ fn functions(dialect: Dialect) -> &'static [F] {
             F(Float, &[Float, Float], "({0} / {1})"),
             F(Float, &[Float], "sqrt({0})"),
             F(Float, &[Float], "ln({0})"),
-            // No function here makes an infinity of a finite number, as `power(0.0, -2.5)` does:
-            // arithmetic on one can give a NaN, which SQLite returns as NULL (a documented limit).
+            // No call here makes an infinity of a value seeded or written, as `power(0.0, -2.5)`
+            // does: arithmetic on one can give a NaN, which SQLite returns as NULL (a documented limit).
             F(Float, &[Float], "power({0}, 0.5)"),
             F(Float, &[Float, Int], "round({0}, {1})"),
             F(Float, &[Int], "CAST({0} AS REAL)"),
@@ -1958,7 +1958,7 @@ mod tests {
     }
 
     #[test]
-    fn no_sqlite_function_makes_an_infinity_of_finite_numbers() {
+    fn no_sqlite_function_makes_an_infinity_of_a_seeded_value() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         let edge = format!("{:e}", crate::seed::SQLITE_REAL_EDGE);
         let values = |sort: &Sort| match sort {
