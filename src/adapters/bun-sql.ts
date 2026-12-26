@@ -1,6 +1,6 @@
 // reylo/adapters/bun-sql: Bun.sql, over Postgres, MySQL or SQLite. The client says which, so this
 // adapter holds all three.
-import { adapt, under, type Around, type Kind } from "../adapter.ts";
+import { adapt, holding, under, type Around, type Kind } from "../adapter.ts";
 import type { AsyncTransaction, Drizzle } from "../adapter-types.ts";
 import { bunMysql } from "../drivers-mysql.ts";
 import { bunPostgres } from "../drivers-postgres.ts";
@@ -20,7 +20,7 @@ const held = (c: AnyClient) => typeof c.release === "function";
 /** Bun.sql's own transaction, or its savepoint inside one; on a held connection, `asked`. */
 const own = (asked: Around) => {
   const around: Around = (c, f, gone, trying) => (inside(c) ? c.savepoint(f) : held(c) ? asked(c, f, gone, trying) : c.begin(f));
-  return { pool: (c: AnyClient) => !inside(c) && !held(c), begin: around, nest: around };
+  return { pool: (c: AnyClient) => !inside(c) && !held(c), lent: holding, begin: around, nest: around };
 };
 const say = (c: AnyClient, sql: string): PromiseLike<unknown[]> => going(c.unsafe(sql));
 const KINDS: Readonly<Record<string, Kind>> = {

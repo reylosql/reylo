@@ -8,8 +8,8 @@
 // started at once undoes the other's work, nor that of a statement started beside them. On a
 // connection the app holds, a statement goes to the driver the moment it is called, unless it waits
 // for a transaction of Reylo's: held back any longer, it could follow a rollback of the app's own,
-// and commit by itself. A pool runs each statement on whichever connection is free, and has no order
-// to keep.
+// and commit by itself. The app's release() of a connection waits for every call made before it. A
+// pool runs each statement on whichever connection is free, and has no order to keep.
 import { checkedOut } from "./cancel.ts";
 import type { AbortSignal, AnyClient } from "./definition.ts";
 import { MODULE } from "./query-internals.ts";
@@ -35,7 +35,9 @@ export type Kind = {
   /** Whether each statement runs on a connection of its own. */
   readonly pool?: (c: Client) => boolean;
   /** What stands for the connection of `c`, where the app may hold more than one object for it. */
-  readonly connection?: (c: Client) => object;
+  readonly connection?: (c: Client) => Client;
+  /** Has the app's release() of a connection wait for the calls on it, where a pool lends it on (`holding`). */
+  readonly lent?: (connection: Client, queue: Queue) => void;
   /** A transaction on `c`, and one inside another on its connection `c`. */
   readonly begin?: Around;
   readonly nest?: Around;
@@ -61,6 +63,9 @@ type Queue = {
   /** The last of them that runs alone, kept until every call that waited for it has begun, and how many wait. */
   last?: Promise<void> | undefined;
   waiting: number;
+  /** Has the app's release() of the connection wait for them (`Kind.lent`), as `given` does. */
+  readonly lent?: (() => void) | undefined;
+  given?: unknown;
   /** Whether the connection was in a transaction of the app's as the last of the calls began: the client's own word holds one of Reylo's too. */
   inside?: boolean | undefined;
   /** The last refusal of the calls that were waiting, where the app may have opened the transaction itself. */
@@ -88,11 +93,34 @@ type Level = {
 
 /** The queue of each connection an app holds, so that two adapters over one share it. */
 const queues = /* @__PURE__ */ new WeakMap<object, Queue>();
-const queueOf = (connection: object): Queue => {
+const queueOf = (connection: Client, lent: Kind["lent"]): Queue => {
   let queue = queues.get(connection);
-  if (!queue) queues.set(connection, (queue = { calls: new Set(), waiting: 0 }));
+  if (!queue) queues.set(connection, (queue = { calls: new Set(), waiting: 0, lent: lent && (() => lent(connection, queue!)) }));
   return queue;
 };
+
+/**
+ * Has the app's own release() of the connection `c` wait for the calls made on it. The pool lends it
+ * on at once, and no driver refuses what is still sent on it, so that the rest of a transaction
+ * would run among the next request's statements: its end would undo that request's writes, or its
+ * writes be committed with them.
+ */
+export function holding(c: Client, queue: Queue): void {
+  const { release } = c;
+  if (!release || release === queue.given) return;
+  // On a connection of mariadb's pool, end() and close() are its release() too.
+  const swap = (from: unknown, to: unknown) => ["release", "end", "close"].forEach((name) => c[name] === from && Reflect.set(c, name, to));
+  let last: Promise<unknown> | undefined;
+  const given = (queue.given = (...args: unknown[]) => {
+    const give = () => (swap(given, release), release.apply(c, args));
+    // pg's release(true) closes the connection, and mariadb's callback API passes a function.
+    if (!queue.calls.size || (args[0] && typeof args[0] !== "function")) return give();
+    last ??= Promise.all(queue.calls).then(give);
+    // A transaction's own callback that awaited it would wait for itself.
+    return waitsForItself(storage?.getStore(), queue) ? undefined : last;
+  });
+  swap(release, given);
+}
 
 /** The transaction whose callback is running, where the runtime can say (Node, Bun, a Worker with nodejs_compat, and Vercel's Edge runtime, which has the class as a global). */
 type Storage = { run<T>(level: Level, f: () => T): T; getStore(): Level | undefined };
@@ -137,6 +165,7 @@ async function inTurn<T>(level: Level, alone: boolean, run: () => Promise<T>, si
   const { undone } = queue, inside = (!before.length || queue.inside) && within?.();
   let end!: () => void;
   const mine = new Promise<void>((resolve) => (end = resolve));
+  queue.lent?.();
   queue.calls.add(mine);
   if (alone) queue.last = mine;
   // A call made as those that waited are about to begin waits too, or it would overtake them.
@@ -251,7 +280,7 @@ export function under(client: any): Client {
 /** The methods of every adapter whose client answers through a promise. `batch` runs bound queries as one batch of the driver's own, which waits its turn on the connection as a transaction does. */
 export function adapt(kind: Kind, client: Client, batch?: (queries: any) => Promise<unknown[]>): any {
   check(kind.driver, client);
-  const level: Level = { client, busy: new Set(), queue: kind.begin && !kind.pool?.(client) ? queueOf(kind.connection?.(client) ?? client) : undefined, within: kind.within && (() => kind.within!(client)), settled: kind.settled && (() => kind.settled!(client)) };
+  const level: Level = { client, busy: new Set(), queue: kind.begin && !kind.pool?.(client) ? queueOf(kind.connection?.(client) ?? client, kind.lent) : undefined, within: kind.within && (() => kind.within!(client)), settled: kind.settled && (() => kind.settled!(client)) };
   return { ...methods(kind, level), ...(batch && { batch: (queries: unknown) => inTurn(level, true, () => batch(queries)) }) };
 }
 
