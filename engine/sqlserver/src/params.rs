@@ -155,6 +155,14 @@ pub fn nullable(statements: &[&Statement], order: &[String], columns: &[Vec<Colu
     out
 }
 
+/// A query without the parentheses around it.
+fn unwrapped(body: &SetExpr) -> &SetExpr {
+    match body {
+        SetExpr::Query(q) => unwrapped(&q.body),
+        _ => body,
+    }
+}
+
 /// Each value a write gives a column whole, by the column: an INSERT's VALUES and the SELECT that
 /// feeds one, an UPDATE's SET, and what a MERGE inserts and sets. An INSERT with no column list
 /// fills the columns it gives a value in their order. A column of another name than the catalog's
@@ -183,7 +191,7 @@ fn filled<'a>(statement: &'a Statement, columns: &'a [Column]) -> Vec<(&'a Colum
     };
     match crate::sqlserver::write(statement) {
         Some(Statement::Update(u)) => set(&u.assignments),
-        Some(Statement::Insert(i)) => match i.source.as_deref().map(|s| s.body.as_ref()) {
+        Some(Statement::Insert(i)) => match i.source.as_deref().map(|s| unwrapped(&s.body)) {
             Some(SetExpr::Values(v)) => v.rows.iter().for_each(|r| row(&i.columns, r.content.iter().collect())),
             Some(SetExpr::Select(s)) => {
                 // A star is any number of values.
@@ -422,6 +430,7 @@ mod tests {
             ("insert into t values (@p_1, @p_2)", "b"),
             ("insert into t values (@p_1, @p_2, @p_3)", ""),
             ("insert into t (name, note) select @p_1, @p_2 where not exists (select 1 from t where name = @p_1)", "b"),
+            ("insert into t (name, note) ((select @p_1, @p_2 from u))", "b"),
             ("insert into t (name, note) select u.*, @p_1 from u", ""),
             ("update t set note = @p_1, name = @p_2 where id = @p_3", "a"),
             ("update x set x.note = @p_1 from t x join u on u.id = x.id where u.name = @p_2", "a"),

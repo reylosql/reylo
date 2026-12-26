@@ -5,6 +5,7 @@ insert_other_case.sql: none (team_id: int, name: nvarchar(≤40 units, UTF-16, i
 insert_output.sql: one (team_id: int, name: nvarchar(≤40 units, UTF-16, ill-formed), note: nvarchar(≤40 units, UTF-16, ill-formed)?) -> { id: int, note: nvarchar(≤40 units, UTF-16, ill-formed)? }
 insert_select.sql: none (team_id: int, name: nvarchar(≤40 units, UTF-16, ill-formed), note: nvarchar(≤40 units, UTF-16, ill-formed)?) -> {  }
 insert_select_from.sql: none (name: nvarchar(≤40 units, UTF-16, ill-formed), note: nvarchar(≤40 units, UTF-16, ill-formed)?, team: nvarchar(≤40 units, UTF-16, ill-formed)) -> {  }
+insert_select_parens.sql: none (name: nvarchar(≤40 units, UTF-16, ill-formed), note: nvarchar(≤40 units, UTF-16, ill-formed)?, team: nvarchar(≤40 units, UTF-16, ill-formed)) -> {  }
 merge.sql: none (id: int, note: nvarchar(≤40 units, UTF-16, ill-formed)?, name: nvarchar(≤40 units, UTF-16, ill-formed), team_id: int, new_name: nvarchar(≤40 units, UTF-16, ill-formed), new_note: nvarchar(≤40 units, UTF-16, ill-formed)?, new_rank: int?) -> {  }
 update_alias_hides_a_table.sql: none (note: nvarchar(≤40 units, UTF-16, ill-formed)?, team: nvarchar(≤40 units, UTF-16, ill-formed)) -> {  }
 update_joined.sql: none (note: nvarchar(≤40 units, UTF-16, ill-formed)?, rank: int?, team: nvarchar(≤40 units, UTF-16, ill-formed)) -> {  }

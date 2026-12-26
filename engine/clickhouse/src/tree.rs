@@ -598,7 +598,10 @@ impl<'a> Tree<'a> {
         // A setting a SETTINGS clause names, the statement's own or a subquery's.
         let set = |names: &[&str]| nodes.iter().filter_map(|&i| self.nodes[i].1.strip_prefix("SETTINGS ")).flat_map(pairs).any(|(name, _)| names.contains(&name));
         let known = |s: usize| CLAUSES.contains(&self.nodes[s].1) || self.nodes[s].1.starts_with("SETTINGS");
-        if set(&[UNMERGED]) || !self.children(0).iter().all(|&s| known(s)) {
+        // A filter on the result is SQL in its setting's text, and one that calls a function may call
+        // `arrayJoin`, which makes several rows of one. The text may go on over the lines after.
+        let expands = nodes.iter().any(|&i| self.nodes[i].1.starts_with("SETTINGS ") && self.nodes[i].1.contains("additional_result_filter=") && self.nodes[i..].iter().any(|(_, text)| text.contains('(')));
+        if set(&[UNMERGED]) || expands || !self.children(0).iter().all(|&s| known(s)) {
             return Rows::default();
         }
         let root = fields(self.nodes[0].1);
@@ -2041,6 +2044,8 @@ mod tests {
             ("  WHERE\n    CONSTANT id: 4, constant_value: UInt64_0, constant_value_type: UInt8".into(), false, true),
             ("  OFFSET\n    CONSTANT id: 4, constant_value: UInt64_1, constant_value_type: UInt64".into(), false, true),
             ("  SETTINGS limit=0".into(), false, true),
+            ("  SETTINGS additional_result_filter=arrayJoin([one, one]) > 0".into(), false, false),
+            ("  SETTINGS additional_result_filter=\narrayJoin([one, one]) > 0".into(), false, false),
             // A clause of a later server: `LIMIT UNTIL one = 1`, as ClickHouse 26.9 trees it.
             ("  LIMIT UNTIL\n    FUNCTION id: 4, function_name: equals, function_type: ordinary, result_type: UInt8".into(), false, false),
             (format!("  WHERE\n    {array_join}"), false, false),

@@ -59,6 +59,7 @@ no_table_offset.sql: at_most_one (skip: UInt64) -> { one: UInt8 }
 no_table_qualify.sql: at_most_one (n: UInt8) -> { one: UInt8 }
 no_table_scalar.sql: one () -> { oldest: UInt8?, later: UInt8 }
 no_table_setting.sql: at_most_one () -> { one: UInt8 }
+no_table_setting_expands.sql: many () -> { tags: UInt8[] }
 no_table_setting_offset.sql: many () -> { one: UInt8 }
 no_table_totals.sql: many () -> {  } !! reylo10: WITH TOTALS returns its totals beside the rows, and a typed result is its rows alone: write WITH ROLLUP, whose totals are rows, or select the totals in a statement of their own.
 no_table_union.sql: many () -> { n: UInt8 }

@@ -75,8 +75,9 @@ use serde_json::Value;
 
 /// The settings of the session that may drop the one row an aggregate returns: the three that
 /// leave it are off, `0`, by default, and the filter every result passes is empty. With them,
-/// the one that leaves each shard's rows of a distributed table unmerged, which bounds nothing.
-pub const ROW_SETTINGS: &str = "SELECT name, value FROM system.settings WHERE name IN ('empty_result_for_aggregation_by_empty_set', 'limit', 'offset', 'additional_result_filter', 'distributed_group_by_no_merge')";
+/// the filters a table's rows pass, `system.one`'s included, and the one that leaves each shard's
+/// rows of a distributed table unmerged, which bounds nothing.
+pub const ROW_SETTINGS: &str = "SELECT name, value FROM system.settings WHERE name IN ('empty_result_for_aggregation_by_empty_set', 'limit', 'offset', 'additional_result_filter', 'additional_table_filters', 'distributed_group_by_no_merge')";
 
 /// The setting that has the server infer a type from a text it converts to a Dynamic, and the
 /// one that has a CAST keep its value's nullability, whatever type it names.
@@ -995,8 +996,12 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     let session = settings.ok().unwrap_or_default();
     let value = |name: &str| session.iter().find(|row| row.first().and_then(as_str) == Some(name)).and_then(|row| row.get(1).and_then(as_str));
     let defaults = ["empty_result_for_aggregation_by_empty_set", "limit", "offset"].iter().all(|name| value(name) == Some("0")) && value("additional_result_filter") == Some("");
+    // A filter is SQL, and one that calls a function may call `arrayJoin`, which makes several rows of one.
+    let multiplied = value("additional_result_filter").is_some_and(|filter| filter.contains('(')) || (proven.tableless && value("additional_table_filters") != Some("{}"));
     let (cardinality, reason) = if value(crate::tree::UNMERGED).is_some_and(|merge| merge != "0") {
         (Cardinality::Many, Some("the session's distributed_group_by_no_merge has each shard of a distributed table answer for itself, so nothing bounds a result"))
+    } else if multiplied {
+        (Cardinality::Many, Some("a filter the session sets (additional_result_filter or additional_table_filters) may make several rows of one, so nothing bounds a result"))
     } else if proven.one && defaults {
         (Cardinality::One, None)
     } else if proven.one {
@@ -2874,7 +2879,7 @@ mod tests {
         DbError { message: message.into(), code: Some(code.into()), position: None }
     }
 
-    const DEFAULTS: fn() -> Vec<Vec<Value>> = || vec![vec![json!("additional_result_filter"), json!("")], vec![json!("empty_result_for_aggregation_by_empty_set"), json!("0")], vec![json!("limit"), json!("0")], vec![json!("offset"), json!("0")]];
+    const DEFAULTS: fn() -> Vec<Vec<Value>> = || vec![vec![json!("additional_result_filter"), json!("")], vec![json!("additional_table_filters"), json!("{}")], vec![json!("empty_result_for_aggregation_by_empty_set"), json!("0")], vec![json!("limit"), json!("0")], vec![json!("offset"), json!("0")]];
 
     /// A server that describes every statement as `columns` and gives `tree` as its query tree.
     fn server<'a>(columns: &'a [(&'a str, &'a str)], tree: &'a str) -> impl Fn(&str) -> Result<Vec<Vec<Value>>, DbError> + 'a {
@@ -3353,6 +3358,7 @@ mod tests {
         assert_eq!(run("SELECT count() AS n FROM users", &with("empty_result_for_aggregation_by_empty_set", "1")).cardinality, Cardinality::AtMostOne);
         // So does one that filters every result, which the aggregate's row may not pass.
         assert_eq!(run("SELECT count() AS n FROM users", &with("additional_result_filter", "n > 5")).cardinality, Cardinality::AtMostOne);
+        assert_eq!(run("SELECT count() AS n FROM users", &with("additional_result_filter", "arrayJoin([n, n]) > 5")).cardinality, Cardinality::Many);
     }
 
     #[test]
