@@ -1,0 +1,1 @@
+select case when paid_at is not null then case when note is not null then jsonb_build_object('at', paid_at, 'note', note) else jsonb_build_object('at', paid_at) end else jsonb_build_object('note', note) end as at from invoices

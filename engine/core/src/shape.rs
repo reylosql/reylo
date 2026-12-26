@@ -44,6 +44,9 @@ pub enum Shape {
     Param(i32),
     /// The shape inside, or NULL: the value of a scalar subquery that may find no row, say.
     Nullable(Box<Shape>),
+    /// `shape`, NULL where `column` is too: a `CASE` with no `ELSE` whose `WHEN`s name every value a CHECK
+    /// lists for the column.
+    NullWith { shape: Box<Shape>, column: Box<Shape> },
     /// One of `arms`, each JSON the statement builds: the branch a `CASE` takes, NULL where that
     /// one is, or, where `first`, the first that is not NULL, as `coalesce` takes it, NULL only
     /// where every one is. A `CASE` that may take a NULL branch is [`Shape::Nullable`] around it.

@@ -18,8 +18,8 @@ use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, Target};
 use crate::sqlite_tree::{self as tree, From, Node, Sel, TableInfo, Tree};
 use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StringType, TupleType, Type};
-use reylo_engine_core::implied::{self, held, implied, passing, Condition};
-use reylo_engine_core::literal::{any_of, narrow, narrow_inside, same_values, Held, Literal};
+use reylo_engine_core::implied::{self, excluded, held, implied, passing, Condition};
+use reylo_engine_core::literal::{any_of, narrow, narrow_inside, same_values, told, Held, Literal};
 
 /// What the analysis reasons in: a value's storage class by the affinity name SQLite gives it
 /// (`integer`, `real`, `text`, `blob`, `numeric`; `int8` for a value a column declared 64 bits wide
@@ -1412,6 +1412,19 @@ fn widen(a: &Ty, b: &Ty, loosely: bool) -> Option<Ty> {
         (Ty::Constant { of, .. }, other) | (other, Ty::Constant { of, .. }) => widen(of, other, loosely),
         (Ty::Scalar { name: x }, Ty::Scalar { name: y }) if loosely && matches!((x.as_str(), y.as_str()), ("integer", LAX) | (LAX, "integer")) => Some(Ty::Scalar { name: LAX.into() }),
         (Ty::Object { fields: f }, Ty::Object { fields: g }) if f.len() == g.len() => {
+            // A key that holds one constant in the one and another in the other tells them apart, so a field
+            // that may be null in the one alone keeps them so.
+            let constants = |ty: &Ty| match ty {
+                Ty::Constant { values, .. } => values.clone(),
+                _ => Vec::new(),
+            };
+            let told = |(f, g): (&TyField, &TyField)| {
+                let (v, w) = (constants(&f.ty), constants(&g.ty));
+                !v.is_empty() && !w.is_empty() && !v.iter().any(|value| w.contains(value))
+            };
+            if f.iter().zip(g).any(|(f, g)| f.nullable != g.nullable) && f.iter().zip(g).any(told) {
+                return None;
+            }
             let one = |(f, g): (&TyField, &TyField)| Some(TyField { ty: widen(&f.ty, (f.name == g.name).then_some(&g.ty)?, loosely)?, nullable: nullable(f.nullable, g.nullable)?, ..f.clone() });
             Some(Ty::Object { fields: f.iter().zip(g).map(one).collect::<Option<_>>()? })
         }
@@ -1630,6 +1643,78 @@ struct Level {
     /// `json_object('a', json_group_array(x))` beside `count(*) over ()` is `{"a":"[1]"}` on
     /// 3.45.1 to 3.54.1.
     windowed: bool,
+    /// What the branch of a CASE the expression being typed stands in adds.
+    taken: Taken,
+}
+
+/// What holds of a row that takes a branch of a CASE or an `iif`, those around it included: its WHEN is
+/// TRUE and each before it was not, which say of the row what a WHERE's terms do ([`Level`]).
+#[derive(Debug, Clone, Default)]
+struct Taken {
+    narrowed: HashSet<(i64, String)>,
+    reduced: HashSet<i64>,
+    tested: HashSet<String>,
+    /// Each test, of the columns it reads by their places ([`place`]).
+    tests: Vec<Condition>,
+}
+
+/// A WHEN of a CASE, or a condition of an `iif`, in one of its branches.
+#[derive(Clone, Copy)]
+struct When<'n> {
+    /// What a simple CASE compares with it.
+    base: Option<&'n Node>,
+    test: &'n Node,
+    /// Whether it is the branch's own, which is TRUE there, or one before it, which was FALSE or NULL.
+    holds: bool,
+}
+
+/// A branch's value, none where it is the ELSE left out, and the WHENs that say which rows take it.
+type Branch<'n> = (Option<&'n Node>, Vec<When<'n>>);
+
+/// How many WHENs a CASE has at most whose later branches are read by the ones before them, and how many a
+/// branch is read by at most, those of the CASEs around it among them.
+const MAX_WHENS: usize = 64;
+
+/// The branches of a CASE or an `iif`, in the order it tries them, the ELSE last.
+fn branches(n: &Node) -> Vec<Branch<'_>> {
+    // Tests and values alternate, and an odd tail is the ELSE.
+    let (base, arms) = if n.op == "case" { (n.left.as_deref(), &n.list) } else { (None, &n.args) };
+    let mut out = Vec::with_capacity(arms.len() / 2 + 1);
+    let mut failed = Vec::new();
+    for pair in arms.chunks_exact(2) {
+        let when = When { base, test: &pair[0], holds: true };
+        out.push((Some(&pair[1]), failed.iter().copied().chain([when]).collect()));
+        if arms.len() / 2 <= MAX_WHENS {
+            failed.push(When { holds: false, ..when });
+        }
+    }
+    out.push((arms.chunks_exact(2).remainder().first(), failed));
+    out
+}
+
+impl<'n> When<'n> {
+    /// What is not NULL in a row the test is so of ([`strict_all`]).
+    fn strict(&self, extras: &Extras) -> Vec<&'n Node> {
+        match (self.base, self.holds) {
+            (None, true) => strict_all(self.test, extras),
+            (None, false) => strict_failed(self.test, extras),
+            (Some(base), true) => [base, self.test].into_iter().flat_map(|x| answering(x, extras)).collect(),
+            (Some(_), false) => Vec::new(),
+        }
+    }
+
+    fn condition(&self, own: &dyn Fn(&Node) -> Option<String>) -> Condition {
+        let condition = match self.base {
+            Some(base) => equal(base, self.test, own),
+            None => condition(self.test, own),
+        };
+        if self.holds { condition } else { Condition::untrue(condition) }
+    }
+}
+
+/// Which column of the FROM a reference reads.
+fn place(n: &Node) -> String {
+    format!("{}.{}", n.cursor, n.index)
 }
 
 /// What an arm's grouping proves of the rows each aggregate it owns reads ([`Node::owner`]).
@@ -1751,24 +1836,38 @@ fn level_of(sel: &Sel, tables: &HashMap<String, Arc<TableInfo>>, extras: &Extras
             }
         }
     }
-    for item in &sel.from {
-        let Some(info) = item.table.as_ref().filter(|_| item.subquery.is_none() && !item.cte && !item.virtual_ && !item.tab_func).and_then(|t| tables.get(t)) else { continue };
-        let tests: Vec<&Node> = terms.iter().copied().filter(|t| !(t.inner_on && item.left_of_right)).collect();
-        narrowed.extend(checked(&tests, info, extras, &|n| n.cursor == item.cursor, item.outer || item.left_of_right).into_iter().map(|column| (item.cursor, column)));
-    }
+    narrowed.extend(checked_items(&sel.from, &terms, &[], tables, extras));
     let reduced = strict.into_iter().filter(|c| outer.contains(c)).collect();
     let lone = if sel.aggregate && !filled(sel) { own } else { HashSet::new() };
-    Level { narrowed, reduced, lone, aggregating: 0, around: HashSet::new(), owned: HashSet::new(), tested: HashSet::new(), windowed: sel.window }
+    Level { narrowed, reduced, lone, aggregating: 0, around: HashSet::new(), owned: HashSet::new(), tested: HashSet::new(), windowed: sel.window, taken: Taken::default() }
 }
 
-/// The columns of a table its CHECKs hold to a value in the rows `terms` keep ([`facts`]), where the row
-/// may be one of NULLs an outer join adds (`outer`).
-fn checked(terms: &[&Node], info: &TableInfo, extras: &Extras, own: &dyn Fn(&Node) -> bool, outer: bool) -> Vec<String> {
+/// The columns, each by its item's cursor and its name, that the CHECKs of a FROM's tables hold to a value
+/// in the rows `terms`, a WHERE's, keep, of those that take a branch of a CASE by `whens`.
+fn checked_items(from: &[From], terms: &[&Node], whens: &[When], tables: &HashMap<String, Arc<TableInfo>>, extras: &Extras) -> Vec<(i64, String)> {
+    let mut out = Vec::new();
+    for item in from {
+        let Some(info) = item.table.as_ref().filter(|_| item.subquery.is_none() && !item.cte && !item.virtual_ && !item.tab_func).and_then(|t| tables.get(t)) else { continue };
+        let tests: Vec<&Node> = terms.iter().copied().filter(|t| !(t.inner_on && item.left_of_right)).collect();
+        out.extend(checked(&tests, whens, info, extras, &|n| n.cursor == item.cursor, item.outer || item.left_of_right).into_iter().map(|column| (item.cursor, column)));
+    }
+    out
+}
+
+/// The columns of a table its CHECKs hold to a value in the rows `terms` keep ([`facts`]) and `whens` tell
+/// apart, where the row may be one of NULLs an outer join adds (`outer`).
+fn checked(terms: &[&Node], whens: &[When], info: &TableInfo, extras: &Extras, own: &dyn Fn(&Node) -> bool, outer: bool) -> Vec<String> {
     if info.checks.is_empty() {
         return Vec::new();
     }
     let checks: Vec<Condition> = info.checks.iter().map(|c| condition(c, &|n| stored_column(info, n))).collect();
-    held(&checks, &facts(terms, info, extras, own), outer)
+    let read = |n: &Node| stored_column(info, n).filter(|_| own(n));
+    let mut facts = facts(terms, info, extras, own);
+    for when in whens {
+        facts.push(when.condition(&read));
+        facts.extend(when.strict(extras).into_iter().filter(|x| x.op == "column").filter_map(read).map(Condition::holds));
+    }
+    held(&checks, &facts, outer)
 }
 
 /// The column of the table an expression is, but a generated one, which may be computed again where it
@@ -1791,21 +1890,6 @@ fn facts(terms: &[&Node], info: &TableInfo, extras: &Extras, own: &dyn Fn(&Node)
 /// string, under a collation of SQLite's own.
 fn condition(n: &Node, own: &dyn Fn(&Node) -> Option<String>) -> Condition {
     let column = |n: &Node| own(n).filter(|_| n.op == "column");
-    let numeric = |n: &Node| matches!(n.affinity.as_deref(), Some("integer" | "real" | "numeric"));
-    let one_of = |of: &Node, values: &[&Node]| {
-        let collated = of.coll.as_deref().is_none_or(|c| ["BINARY", "NOCASE", "RTRIM"].iter().any(|own| c.eq_ignore_ascii_case(own)));
-        // SQLite reads an integer past 64 bits as a REAL, which other integers equal.
-        let integer = |text: &str| text.parse::<i64>().ok().map(|n| Literal::Number(n.to_string()));
-        // SQLite writes `in ('a')` as `= +'a'`.
-        let literals = values.iter().map(|v| v.left.as_deref().filter(|_| v.op == "pos").unwrap_or(v)).map(|v| match (v.op.as_str(), v.left.as_deref()) {
-            ("string", _) if !numeric(of) && collated => v.value.clone().map(Literal::Text),
-            ("integer", _) => integer(v.value.as_deref()?),
-            ("neg", Some(digits)) if digits.op == "integer" => integer(&format!("-{}", digits.value.as_deref()?)),
-            ("truefalse", _) => integer(if v.value.as_deref()?.eq_ignore_ascii_case("true") { "1" } else { "0" }),
-            _ => None,
-        });
-        Some(Condition::one_of(column(of)?, literals.collect::<Option<_>>()?))
-    };
     let read = |n: &Node| condition(n, own);
     // TRUE only of a value, and FALSE of a NULL.
     if let Some(of) = class_tested(n).and_then(|(of, _)| column(of)) {
@@ -1817,16 +1901,40 @@ fn condition(n: &Node, own: &dyn Fn(&Node) -> Option<String>) -> Condition {
         ("not", Some(l), _) => Some(Condition::not(read(l))),
         ("isnull", Some(l), _) => column(l).map(Condition::Null),
         ("notnull", Some(l), _) => column(l).map(Condition::holds),
-        ("in", Some(l), _) if n.select.is_none() => one_of(l, &n.list.iter().collect::<Vec<_>>()),
-        (op @ ("=" | "!="), Some(l), Some(r)) => {
-            let equal = one_of(l, &[r]).or_else(|| one_of(r, &[l])).unwrap_or_else(|| Condition::same((read(l), column(l)), (read(r), column(r))));
-            Some(if op == "=" { equal } else { Condition::not(equal) })
-        }
+        ("in", Some(l), _) if n.select.is_none() => one_of(l, &n.list.iter().collect::<Vec<_>>(), own),
+        ("=", Some(l), Some(r)) => Some(equal(l, r, own)),
+        ("!=", Some(l), Some(r)) => Some(Condition::not(equal(l, r, own))),
         // Text a table that is not STRICT keeps in the column is false where it is no number, and is not 0.
         ("column", ..) if numeric(n) => column(n).map(|c| Condition::OneOf(c, vec![Literal::Boolean(true)])),
         _ => None,
     };
     known.unwrap_or(Condition::Other)
+}
+
+/// `l = r` as [`condition`] reads it, which a simple CASE's base and its WHEN compare as too.
+fn equal(l: &Node, r: &Node, own: &dyn Fn(&Node) -> Option<String>) -> Condition {
+    let truth = |n: &Node| (condition(n, own), own(n).filter(|_| n.op == "column"));
+    one_of(l, &[r], own).or_else(|| one_of(r, &[l], own)).unwrap_or_else(|| Condition::same(truth(l), truth(r)))
+}
+
+fn numeric(n: &Node) -> bool {
+    matches!(n.affinity.as_deref(), Some("integer" | "real" | "numeric"))
+}
+
+/// That the column `of` is one of these literals.
+fn one_of(of: &Node, values: &[&Node], own: &dyn Fn(&Node) -> Option<String>) -> Option<Condition> {
+    let collated = of.coll.as_deref().is_none_or(|c| ["BINARY", "NOCASE", "RTRIM"].iter().any(|own| c.eq_ignore_ascii_case(own)));
+    // SQLite reads an integer past 64 bits as a REAL, which other integers equal.
+    let integer = |text: &str| text.parse::<i64>().ok().map(|n| Literal::Number(n.to_string()));
+    // SQLite writes `in ('a')` as `= +'a'`.
+    let literals = values.iter().map(|v| v.left.as_deref().filter(|_| v.op == "pos").unwrap_or(v)).map(|v| match (v.op.as_str(), v.left.as_deref()) {
+        ("string", _) if !numeric(of) && collated => v.value.clone().map(Literal::Text),
+        ("integer", _) => integer(v.value.as_deref()?),
+        ("neg", Some(digits)) if digits.op == "integer" => integer(&format!("-{}", digits.value.as_deref()?)),
+        ("truefalse", _) => integer(if v.value.as_deref()?.eq_ignore_ascii_case("true") { "1" } else { "0" }),
+        _ => None,
+    });
+    Some(Condition::one_of(own(of).filter(|_| of.op == "column")?, literals.collect::<Option<_>>()?))
 }
 
 /// Which arguments of a call to a built-in make it NULL where they are NULL.
@@ -1932,6 +2040,18 @@ fn strict_all<'n>(n: &'n Node, extras: &Extras) -> Vec<&'n Node> {
     }
 }
 
+/// What is not NULL in a row a test is FALSE or NULL of, as one before a CASE's branch was: what `IS NULL`
+/// tests, and under OR what either side says.
+fn strict_failed<'n>(n: &'n Node, extras: &Extras) -> Vec<&'n Node> {
+    let (left, right) = (n.left.as_deref(), n.right.as_deref());
+    match (n.op.as_str(), left, right) {
+        ("isnull", Some(x), _) => answering(x, extras),
+        ("not", Some(inner), _) if inner.op == "notnull" => inner.left.as_deref().map(|x| answering(x, extras)).unwrap_or_default(),
+        ("or", Some(l), Some(r)) => [l, r].into_iter().flat_map(|x| strict_failed(x, extras)).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Whether two expressions are one column, or one expression as written ([`written`]), whose kind
 /// tells most pairs apart with neither written out.
 fn same(a: &Node, b: &Node) -> bool {
@@ -1944,9 +2064,10 @@ fn same(a: &Node, b: &Node) -> bool {
 
 /// An expression as written, as SQLite resolved it, without where it is written: two writings of
 /// it give the same text. `None` for one that holds a subquery, which may read another row each
-/// time it runs, or a COLLATE, whose collation the tree does not name.
+/// time it runs, a COLLATE, whose collation the tree does not name, or a window call, whose rows it names
+/// in part.
 fn written(n: &Node) -> Option<String> {
-    if n.select.is_some() || n.filter_where.is_some() || n.op == "collate" {
+    if n.select.is_some() || n.filter_where.is_some() || n.over || n.op == "collate" {
         return None;
     }
     let all = |nodes: &[Node]| nodes.iter().map(written).collect::<Option<Vec<_>>>().map(|w| w.join(","));
@@ -1955,8 +2076,8 @@ fn written(n: &Node) -> Option<String> {
         None => Some(String::new()),
     };
     Some(format!(
-        "{}:{}:{:?}:{}:{:?}:{:?}:{:?}:{}:{}:{}:{}({})[{}]<{}|{}>{{{}}}",
-        n.op, n.aff, n.value, n.cursor, n.column, n.name, n.coll, n.index, n.agg, n.distinct, n.over,
+        "{}:{}:{:?}:{}:{:?}:{:?}:{:?}:{}:{}:{}({})[{}]<{}|{}>{{{}}}",
+        n.op, n.aff, n.value, n.cursor, n.column, n.name, n.coll, n.index, n.agg, n.distinct,
         all(&n.args)?, all(&n.list)?, one(&n.left)?, one(&n.right)?, all(&n.order_by)?,
     ))
 }
@@ -2171,6 +2292,8 @@ impl Analyzer<'_> {
         if let Some(values) = self.selected.borrow().get(&key) {
             return values.clone();
         }
+        // What a branch of a CASE around it holds is of the row there, and the answer is kept for every reader.
+        let around = std::mem::take(&mut self.level.borrow_mut().taken);
         let mut arms: Vec<&Sel> = sel.arms().filter(|arm| arm.prior.is_none() || !matches!(arm.op.as_deref(), Some("intersect" | "except"))).collect();
         arms.reverse();
         let values = any_of(arms.into_iter().flat_map(|arm| {
@@ -2178,6 +2301,7 @@ impl Analyzer<'_> {
             inner.push(&arm.from);
             std::iter::once(arm.columns.get(i).map(|c| &c.expr)).chain(arm.rows.iter().map(|row| row.get(i))).map(|e| self.values(e?, &inner)).collect::<Vec<_>>()
         }));
+        self.level.borrow_mut().taken = around;
         self.selected.borrow_mut().insert(key, values.clone());
         values
     }
@@ -2207,17 +2331,21 @@ impl Analyzer<'_> {
                 _ => None,
             },
             "pos" | "collate" => self.values(n.left.as_deref()?, scope),
-            // `list` alternates WHEN and THEN; an odd tail is the ELSE.
-            "case" => each(&mut n.list.chunks(2).filter_map(<[Node]>::last)),
+            "case" => self.branch_values(n, scope),
             "select" => self.select_values(n.select.as_deref()?, 0, scope),
             "column" => self.column_values(n, scope),
             _ => match self.builtin_name(n)? {
-                "coalesce" | "ifnull" | "min" | "max" => each(&mut n.args.iter()),
+                "coalesce" | "ifnull" => each(&mut n.args.iter()),
+                "min" | "max" => self.aggregated(n, scope, || each(&mut n.args.iter())),
                 "nullif" | "likely" | "unlikely" | "likelihood" => each(&mut n.args.iter().take(1)),
-                "iif" | "if" => each(&mut iif_values(n.args.len()).into_iter().filter_map(|i| n.args.get(i))),
+                "iif" | "if" => self.branch_values(n, scope),
                 _ => None,
             },
         }
+    }
+
+    fn branch_values(&self, n: &Node, scope: &ScopeStack) -> Option<Vec<Literal>> {
+        any_of(branches(n).into_iter().filter_map(|(value, whens)| value.map(|value| self.branch(&whens, scope, || self.values(value, scope)))))
     }
 
     /// The values a CHECK keeps a column to, or those the subquery, the view or the WITH query it is a
@@ -2236,11 +2364,16 @@ impl Analyzer<'_> {
             None if f.recursive || f.tab_func || f.virtual_ => return None,
             None => self.listed(n.table.as_deref()?, n.column.as_deref()?)?,
         };
-        let Some(tests) = self.wheres().get(&scope[at].as_ptr()).filter(|_| self.tested.get() && self.stable_column(n, scope)) else { return Some(values) };
-        let read = |x: &Node| (x.op == "column" && x.cursor == n.cursor && x.index == n.index).then(String::new);
-        let facts: Vec<Condition> = conjuncts(Some(tests)).into_iter().filter(|t| !t.outer_on).map(|t| condition(t, &read)).collect();
+        let level = self.level.borrow();
+        let tests = self.wheres().get(&scope[at].as_ptr());
+        if !self.tested.get() || (tests.is_none() && level.taken.tests.is_empty()) || !self.stable_column(n, scope) {
+            return Some(values);
+        }
+        let read = |x: &Node| (x.op == "column" && x.cursor == n.cursor && x.index == n.index).then(|| place(n));
+        let filters = tests.into_iter().flat_map(|tests| conjuncts(Some(tests))).filter(|t| !t.outer_on).map(|t| condition(t, &read));
+        let facts: Vec<Condition> = filters.chain(level.taken.tests.iter().cloned()).collect();
         let count = values.len();
-        let passing = passing("", values, &facts);
+        let passing = passing(&place(n), values, &facts);
         self.narrowed.set(self.narrowed.get() || passing.len() < count);
         Some(passing)
     }
@@ -2541,7 +2674,9 @@ impl Analyzer<'_> {
         // its NULL (or the item's null extension) out of every returned row.
         let (narrowed, reduced, lone) = {
             let level = self.level.borrow();
-            (n.column.as_ref().is_some_and(|c| level.narrowed.contains(&(n.cursor, c.clone()))), level.reduced.contains(&n.cursor), (level.aggregating == 0 && level.lone.contains(&n.cursor)) || (level.around.contains(&n.cursor) && !level.owned.contains(&n.cursor)))
+            let taken = &level.taken;
+            let narrowed = n.column.as_ref().map(|c| (n.cursor, c.clone())).is_some_and(|column| level.narrowed.contains(&column) || taken.narrowed.contains(&column));
+            (narrowed, level.reduced.contains(&n.cursor) || taken.reduced.contains(&n.cursor), (level.aggregating == 0 && level.lone.contains(&n.cursor)) || (level.around.contains(&n.cursor) && !level.owned.contains(&n.cursor)))
         };
         for (at, froms) in scope.iter().enumerate().rev() {
             if let Some(f) = froms.iter().find(|f| f.cursor == n.cursor) {
@@ -2636,12 +2771,27 @@ impl Analyzer<'_> {
         if let Some(ty) = self.built_text(n, scope) {
             return Fact { ty, non_null: self.built_non_null(n, scope) };
         }
+        if matches!(self.builtin_name(n), Some("iif" | "if")) {
+            // A test writes its JSON whichever branch it takes ([`Self::refuse_unwritten`]).
+            for test in n.args.chunks_exact(2) {
+                let _ = self.type_of(&test[0], scope);
+            }
+            return self.taken(n, scope);
+        }
         let args: Vec<Fact> = n.args.iter().map(|a| self.type_of(a, scope)).collect();
         let fact = self.function(n, &args, scope);
         // A call NULL for a NULL argument ([`NULL_STRICT`]) is NULL where that argument may be,
         // whatever the function's own row says of it.
         let nullable_strict = strict_args(n, &self.extras).iter().any(|i| args.get(*i).is_some_and(|a| !a.non_null));
         Fact { non_null: fact.non_null && !nullable_strict, ..fact }
+    }
+
+    /// What a CASE or an `iif` picks from its branches, each read in the rows that take it: NULL where one
+    /// may be, or where no test holds and there is no ELSE ([`Analyzer::exhausted`]).
+    fn taken(&self, n: &Node, scope: &ScopeStack) -> Fact {
+        let results: Vec<Option<(&Node, Fact)>> = branches(n).into_iter().map(|(value, whens)| value.map(|value| (value, self.branch(&whens, scope, || self.type_of(value, scope))))).collect();
+        let values: Vec<(&Node, &Fact)> = results.iter().flatten().map(|(e, f)| (*e, f)).collect();
+        Fact { ty: values_type(&values, &|e| self.typing(e)), non_null: values.iter().all(|(_, f)| f.non_null) && (values.len() == results.len() || self.exhausted(n, scope)) }
     }
 
     /// Each value a JSON function writes into a document, as core's table of JSON writers reads it
@@ -2711,11 +2861,11 @@ impl Analyzer<'_> {
     /// columns, nor an arm's around this one there.
     fn tested_here(&self, n: &Node) -> bool {
         let level = self.level.borrow();
-        if level.tested.is_empty() {
+        if level.tested.is_empty() && level.taken.tested.is_empty() {
             return false;
         }
         let unseen = cursors(n).unwrap_or_default().iter().any(|c| (level.aggregating == 0 && level.lone.contains(c)) || (level.around.contains(c) && !level.owned.contains(c)));
-        !unseen && written(n).is_some_and(|w| level.tested.contains(&w))
+        !unseen && written(n).is_some_and(|w| level.tested.contains(&w) || level.taken.tested.contains(&w))
     }
 
     fn type_here(&self, n: &Node, scope: &ScopeStack) -> Fact {
@@ -2778,17 +2928,7 @@ impl Analyzer<'_> {
                 Fact::new(n.affinity.as_deref().unwrap_or("none"), l.non_null)
             }
             "collate" => arg(&n.left),
-            "case" => {
-                // `list` alternates WHEN and THEN; an odd tail is the ELSE.
-                let results: Vec<(&Node, Fact)> = n.list.chunks(2).filter_map(|pair| if pair.len() == 2 { Some((&pair[1], self.type_of(&pair[1], scope))) } else { None }).collect();
-                let otherwise = if n.list.len() % 2 == 1 { n.list.last().map(|e| (e, self.type_of(e, scope))) } else { None };
-                let mut all: Vec<&(&Node, Fact)> = results.iter().collect();
-                if let Some(o) = &otherwise {
-                    all.push(o);
-                }
-                let values: Vec<(&Node, &Fact)> = all.iter().map(|(e, f)| (*e, f)).collect();
-                Fact { ty: values_type(&values, &|e| self.typing(e)), non_null: otherwise.is_some() && all.iter().all(|(_, f)| f.non_null) }
-            }
+            "case" => self.taken(n, scope),
             "select" => {
                 // A scalar subquery: its first column, NULL when it finds no row, unless it always
                 // finds exactly one (an ungrouped aggregate: `(SELECT count(*) FROM t)`). Its
@@ -2883,13 +3023,6 @@ impl Analyzer<'_> {
             // json_group_array(…) …), '[]')` is the array.
             "coalesce" | "ifnull" => Fact { ty: values_type(&n.args.iter().zip(reached(&handed(n, args, &|e| self.typing(e)))).collect::<Vec<_>>(), &|e| self.typing(e)), non_null: args.iter().any(|a| a.non_null) },
             "nullif" => Fact { ty: handed(n, args, &|e| self.typing(e)).into_iter().next().map_or(Ty::Unknown, |f| f.ty), non_null: false },
-            // `iif(c1, v1, c2, v2, …, else)`: NULL where no condition holds and there is no ELSE,
-            // an even count of arguments.
-            "iif" | "if" => {
-                let values = iif_values(args.len());
-                let arms: Vec<(&Node, &Fact)> = values.iter().filter_map(|i| Some((n.args.get(*i)?, args.get(*i)?))).collect();
-                Fact { ty: values_type(&arms, &|e| self.typing(e)), non_null: args.len() >= 3 && args.len() % 2 == 1 && arms.iter().all(|(_, a)| a.non_null) }
-            }
             "min" | "max" => Fact { ty: values_type(&n.args.iter().zip(args).collect::<Vec<_>>(), &|e| self.typing(e)), non_null: all_non_null },
             // `abs` of the least integer is an error, not NULL. It converts no value to a number
             // first: text gives a REAL (`abs('-5')` is 5.0), and an INTEGER stays one, as it may
@@ -3151,7 +3284,14 @@ impl Analyzer<'_> {
         let value = |x: &Node| {
             let f = self.json_fact(x, scope);
             let nullable = nullable_in_json(&f);
-            match self.values(x, scope) {
+            let taken = !self.level.borrow().taken.tests.is_empty();
+            let left = taken.then(|| {
+                let around = self.tested.replace(true);
+                let left = self.values(x, scope);
+                self.tested.set(around);
+                left
+            });
+            match told(self.values(x, scope), left.flatten()) {
                 Some(values) => {
                     let nullable = nullable || values.is_empty();
                     (Ty::Constant { of: Box::new(f.ty), values }, nullable)
@@ -3251,15 +3391,14 @@ impl Analyzer<'_> {
                 let first = n.args.first().into_iter();
                 let non_null = || self.type_of(n, scope).non_null;
                 match name {
-                    "coalesce" | "ifnull" => self.json_arms(n.args.iter(), true, scope).map(|f| JsonFact { non_null: f.non_null, ..f }).unwrap_or_else(plain),
-                    "nullif" => self.json_arms(first, false, scope).map(|f| JsonFact { non_null: false, ..f }).unwrap_or_else(plain),
-                    "likely" | "unlikely" | "likelihood" => self.json_arms(first, false, scope).unwrap_or_else(plain),
+                    "coalesce" | "ifnull" => self.json_arms(whole(n.args.iter()), true, scope).map(|f| JsonFact { non_null: f.non_null, ..f }).unwrap_or_else(plain),
+                    "nullif" => self.json_arms(whole(first), false, scope).map(|f| JsonFact { non_null: false, ..f }).unwrap_or_else(plain),
+                    "likely" | "unlikely" | "likelihood" => self.json_arms(whole(first), false, scope).unwrap_or_else(plain),
                     "iif" | "if" => {
-                        let arms = iif_values(n.args.len()).into_iter().filter_map(|i| n.args.get(i));
-                        self.json_arms(arms, false, scope).map(|f| JsonFact { non_null: non_null(), ..f }).unwrap_or_else(plain)
+                        self.json_arms(branches(n), false, scope).map(|f| JsonFact { non_null: non_null(), ..f }).unwrap_or_else(plain)
                     }
                     // The aggregate hands back one of its values.
-                    "min" | "max" if n.args.len() == 1 && !n.window => self.json_arms(first, false, scope).map(|f| JsonFact { non_null: non_null(), ..f }).unwrap_or_else(plain),
+                    "min" | "max" if n.args.len() == 1 && !n.window => self.aggregated(n, scope, || self.json_arms(whole(first), false, scope)).map(|f| JsonFact { non_null: non_null(), ..f }).unwrap_or_else(plain),
                     _ if is_json_result(name) => JsonFact { ty: Ty::Json { schema: None }, non_null: non_null(), carry: Carry::Yes },
                     // `max(a, b)` and `lag(x)` hand back one of their arguments: `max` kept the
                     // subtype on 3.53.4 and `lag` dropped it.
@@ -3274,14 +3413,10 @@ impl Analyzer<'_> {
             // `json()`, it nests as the JSON it is on every SQLite.
             "select" => if self.carry(n, scope) == Carry::No { plain() } else { any },
             "collate" | "pos" => n.left.as_deref().map_or(any, |l| self.json_fact(l, scope)),
-            "case" => {
-                let results = n.list.chunks(2).filter_map(|pair| if pair.len() == 2 { Some(&pair[1]) } else { None });
-                let otherwise = if n.list.len() % 2 == 1 { n.list.last() } else { None };
-                match self.json_arms(results.chain(otherwise), false, scope) {
-                    Some(f) => JsonFact { non_null: self.type_of(n, scope).non_null, ..f },
-                    None => plain(),
-                }
-            }
+            "case" => match self.json_arms(branches(n), false, scope) {
+                Some(f) => JsonFact { non_null: self.type_of(n, scope).non_null, ..f },
+                None => plain(),
+            },
             // `cast(json_array(1) as text)` kept the subtype on 3.53.4 ([`Analyzer::carry`]).
             "cast" | "column" => if self.carry(n, scope) == Carry::No { plain() } else { any },
             _ => plain(),
@@ -3291,10 +3426,10 @@ impl Analyzer<'_> {
     /// A value that is one of `arms`, NULL arms aside: `None` where none carries the subtype, so
     /// the value is the plain one its type says. `coalesce`: an arm after one that is never NULL
     /// is never reached.
-    fn json_arms<'n>(&self, arms: impl Iterator<Item = &'n Node>, coalesce: bool, scope: &ScopeStack) -> Option<JsonFact> {
+    fn json_arms(&self, arms: Vec<Branch>, coalesce: bool, scope: &ScopeStack) -> Option<JsonFact> {
         let mut facts: Vec<JsonFact> = Vec::new();
-        for arm in arms.filter(|a| a.op != "null") {
-            let f = self.json_fact(arm, scope);
+        for (arm, whens) in arms.into_iter().filter_map(|(arm, whens)| Some((arm.filter(|a| a.op != "null")?, whens))) {
+            let f = self.branch(&whens, scope, || self.json_fact(arm, scope));
             let last = coalesce && f.non_null;
             facts.push(f);
             if last {
@@ -3432,7 +3567,7 @@ impl Analyzer<'_> {
         // arguments reads its group's rows, which the FILTER never tested: `json(json_group_array(v))`
         // inside `json_group_array(…) filter (where v is not null) over ()` holds the group's NULLs.
         let filter = n.filter_where.as_deref().filter(|_| aggregate || !n.args.iter().any(holds_aggregate));
-        if !aggregate && filter.is_none() {
+        if !aggregate && !n.over && filter.is_none() {
             return f();
         }
         let owned = n.owner.filter(|_| aggregate).and_then(|id| self.groups.get(&id)).map(|g| g.cursors.clone());
@@ -3448,6 +3583,9 @@ impl Analyzer<'_> {
         let outer = self.level.borrow().clone();
         {
             let mut level = self.level.borrow_mut();
+            // It reads other rows than the one a CASE around it tested: a bare column beside an aggregate is
+            // one row's of the group.
+            level.taken = Taken::default();
             level.aggregating += u32::from(aggregate);
             level.owned.extend(owned.into_iter().flatten());
             level.narrowed.extend(narrowed);
@@ -3456,6 +3594,52 @@ impl Analyzer<'_> {
         }
         let out = f();
         self.level.replace(outer);
+        out
+    }
+
+    /// Whether a CASE or an `iif` with no ELSE always takes a branch: its tests name every value a CHECK
+    /// lists for a column that is never NULL.
+    fn exhausted(&self, n: &Node, scope: &ScopeStack) -> bool {
+        let Some((None, whens)) = branches(n).pop() else { return false };
+        let columns = whens.iter().flat_map(|when| match when.base {
+            Some(base) => vec![Some(base)],
+            None => vec![when.test.left.as_deref(), when.test.right.as_deref()],
+        });
+        columns.flatten().filter(|x| x.op == "column").any(|column| {
+            let read = |x: &Node| (x.op == "column" && x.cursor == column.cursor && x.index == column.index).then(|| place(column));
+            let around = self.tested.replace(false);
+            let values = self.stable_column(column, scope).then(|| self.column_values(column, scope)).flatten();
+            self.tested.set(around);
+            values.is_some_and(|values| excluded(&place(column), &values, &whens.iter().map(|when| when.condition(&read)).collect::<Vec<_>>())) && self.type_of(column, scope).non_null
+        })
+    }
+
+    /// `f` in a branch of a CASE or an `iif` that `whens` say which rows take, `scope` ending in the FROM
+    /// items of the arm it stands in.
+    fn branch<T>(&self, whens: &[When], scope: &ScopeStack, f: impl FnOnce() -> T) -> T {
+        if whens.is_empty() || self.level.borrow().taken.tests.len() + whens.len() > MAX_WHENS {
+            return f();
+        }
+        let mut taken = self.level.borrow().taken.clone();
+        for when in whens {
+            for x in when.strict(self.extras) {
+                if x.op == "column" {
+                    taken.reduced.insert(x.cursor);
+                    // The row a RETURNING reads holds each value in a register of its own.
+                    taken.narrowed.extend(x.column.clone().filter(|_| x.register || self.stable(x, scope)).map(|c| (x.cursor, c)));
+                } else if cursors(x).is_some_and(|read| !read.is_empty()) && self.stable(x, scope) {
+                    taken.tested.extend(written(x));
+                }
+            }
+            taken.tests.push(when.condition(&|n| (n.op == "column").then(|| place(n))));
+        }
+        if let Some(from) = scope.last() {
+            let terms: Vec<&Node> = self.wheres().get(&from.as_ptr()).into_iter().flat_map(|tests| conjuncts(Some(tests))).filter(|t| !t.outer_on).collect();
+            taken.narrowed.extend(checked_items(from, &terms, whens, &self.tree.tables, self.extras));
+        }
+        let outer = std::mem::replace(&mut self.level.borrow_mut().taken, taken);
+        let out = f();
+        self.level.borrow_mut().taken = outer;
         out
     }
 
@@ -3603,7 +3787,7 @@ impl Analyzer<'_> {
             None => {
                 let terms = conjuncts(dml.where_.as_ref());
                 let tested = terms.iter().flat_map(|t| strict_all(t, self.extras)).filter(|x| x.op == "column").filter_map(|x| x.column.clone());
-                let held = self.tree.tables.get(&dml.table).map(|info| checked(&terms, info, self.extras, &|_| true, false));
+                let held = self.tree.tables.get(&dml.table).map(|info| checked(&terms, &[], info, self.extras, &|_| true, false));
                 tested.chain(held.into_iter().flatten()).collect()
             }
         };
@@ -4988,6 +5172,11 @@ fn column_of(n: &Node) -> Option<&Node> {
 /// A string literal's text.
 fn literal_text(n: &Node) -> Option<&str> {
     if n.op == "string" { n.value.as_deref() } else { None }
+}
+
+/// Values no test tells apart, as branches.
+fn whole<'n>(values: impl Iterator<Item = &'n Node>) -> Vec<Branch<'n>> {
+    values.map(|value| (Some(value), Vec::new())).collect()
 }
 
 /// The arguments of `iif(c1, v1, c2, v2, …, else)` that are its values: each one after a
@@ -9214,6 +9403,8 @@ mod tests {
             "select json_object('i', (select json_object('c', avatar) from users limit 1)) as d from users",
             "select json_object('a', s.x) as d from (select json_array(avatar) as x from users) s",
             "select json_object('w', json_group_array(avatar) over ()) as d from users",
+            "select iif(length(json_array(avatar)), 1, 0) as n from users",
+            "select json_object('o', iif(length(json_array(avatar)), json_array(1), json_object('b', name))) as d from users",
             "select json_object('o', coalesce(json_extract(doc, '$.x'), json_array(avatar))) as d from users"] {
             let a = analyze_ddl(sql, &json_ddl(), &Extras::default()).analysis;
             assert_eq!(a.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), [reylo_engine_core::schema::UNWRITTEN], "{sql}");

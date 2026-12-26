@@ -1,0 +1,1 @@
+select case when kind = 'comment' then json_object('kind', kind) else json_object('kind', kind, 'followed', followed) end as event, case when mood = 'glad' then json_object('mood', mood) else json_object('mood', mood) end as mood from activity

@@ -1,0 +1,1 @@
+select case when not (paid_at is null) then json_object('at', paid_at) end as negated, case when paid_at is null or note is null then 'missing' else paid_at || note end as both, case when paid_at is null and note is null then null else json_object('at', paid_at, 'note', note) end as either from invoices

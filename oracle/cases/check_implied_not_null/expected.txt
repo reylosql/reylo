@@ -11,7 +11,7 @@ left_join_on.sql: many () -> { name: text(¬NUL)? }
 left_join_where.sql: many () -> { name: text(¬NUL) }
 members_active.sql: many () -> { note: text(¬NUL), reason: text(¬NUL)? }
 members_active_true.sql: many () -> { note: text(¬NUL) }
-members_badge.sql: many () -> { badge: text(¬NUL)? }
+members_badge.sql: many () -> { badge: text(¬NUL) }
 members_deleted.sql: many () -> { deleted_by: text(¬NUL) }
 members_deleted_since.sql: many (since: timestamptz) -> { deleted_by: text(¬NUL) }
 members_inactive.sql: many () -> { note: text(¬NUL)?, reason: text(¬NUL) }

@@ -1,0 +1,1 @@
+select case when count(*) > 1 then jsonb_build_object('status', status, 'n', count(*)) when max(paid_at) is not null then jsonb_build_object('last', max(paid_at)) else jsonb_build_object('status', status, 'last', max(paid_at)) end as at from invoices group by status

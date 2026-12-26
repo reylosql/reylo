@@ -1,0 +1,1 @@
+select case when v is not null then v else 0 end as again, case when k = 'x' then k else 'y' end as word from (select case when random() > 0 then id end as v, case when random() > 0 then 'x' else 'z' end as k from invoices)

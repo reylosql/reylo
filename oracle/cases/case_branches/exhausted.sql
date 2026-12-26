@@ -1,0 +1,1 @@
+select case kind when 'comment' then 1 when 'follow' then 2 end as n, case when kind = 'comment' then jsonb_build_object('kind', kind) when kind = 'follow' then jsonb_build_object('kind', kind, 'followed', followed) end as event, case when kind in ('comment', 'follow') then 'x' end as listed from activity

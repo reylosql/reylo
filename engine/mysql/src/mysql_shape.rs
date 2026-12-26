@@ -54,6 +54,11 @@ pub struct Plan {
     /// group holds a row ([`crate::mysql_nulls::grouped_aggregate`]), each with the aggregate: the
     /// server flags it nullable all the same ([`Plan::asking`]).
     pub aggregates: Vec<((usize, usize), Expr)>,
+    /// The probes whose values stand in a branch of a CASE or an IF, by place, whose WHERE is what holds of a
+    /// row that takes it ([`crate::mysql_branches`]), each with the same one without it, for where the server
+    /// takes it in neither form: a test may read a query around it, by a name the wider form reads as two
+    /// columns.
+    pub plain: Vec<(usize, Probe)>,
     /// The leaves found never NULL, whatever the server flags them.
     pub never_null: HashSet<(usize, usize)>,
     /// The leaves that are a call as NULL as its argument ([`crate::mysql_nulls::followed`]), each
@@ -131,12 +136,12 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     // A probe of a statement read materialized is read so too ([`crate::mysql_derived`]).
     let hint = if crate::mysql_derived::is_materialized(q) { crate::mysql_derived::hint() } else { String::new() };
     let has_rows = crate::mysql_nulls::input(select).rows;
-    let top = Level { ctx: 0, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone() };
+    let top = Level { ctx: 0, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone(), given: Vec::new() };
     // A statement that groups or aggregates keeps every expression of its select list outside an
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), follows: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), aggregated: HashSet::new(), nulled_rows: Vec::new(), position: Position::Column, apart, in_tuple: false, in_choice: false, place: 0 };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), follows: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), aggregated: HashSet::new(), nulled_rows: Vec::new(), branches: crate::mysql_branches::MAX, position: Position::Column, apart, in_tuple: false, in_choice: false, place: 0 };
     b.over_no_rows(0, q);
     let mut columns = Vec::new();
     for (place, item) in select.projection.iter().enumerate() {
@@ -167,21 +172,24 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
         }
     }
     let sources = b.sources_kept(&columns);
-    let after = |d: &Draft| {
+    let after = |d: &Draft, given: bool| {
         let group = b.groups.get(&d.ctx).filter(|_| d.grouped).map_or(&[][..], Vec::as_slice);
-        format!("{}{}", group_text(group), window_text(&d.windows, &d.items))
+        let given = crate::mysql_branches::all(d.given.iter().cloned()).filter(|_| given && !d.from.is_empty());
+        format!("{}{}{}", given.map(|given| format!(" WHERE {given}")).unwrap_or_default(), group_text(group), window_text(&d.windows, &d.items))
     };
-    let wider = |d: &Draft, from: &[TableWithJoins]| match &d.wrap {
-        Some(w) => wrapped_text(w, &hint, &d.items, from, &after(d)),
-        None => text(&d.with, &hint, &d.items, from, &after(d)),
+    let wider = |d: &Draft, from: &[TableWithJoins], given: bool| match &d.wrap {
+        Some(w) => wrapped_text(w, &hint, &d.items, from, &after(d, given)),
+        None => text(&d.with, &hint, &d.items, from, &after(d, given)),
     };
-    let mut probes: Vec<Probe> = b.drafts.iter().map(|d| Probe { sql: text(&d.with, &hint, &d.items, &d.from, &after(d)), wider: d.wider.as_ref().map(|f| wider(d, f)) }).collect();
+    let probe = |d: &Draft, given: bool| Probe { sql: text(&d.with, &hint, &d.items, &d.from, &after(d, given)), wider: d.wider.as_ref().map(|f| wider(d, f, given)) };
+    let mut probes: Vec<Probe> = b.drafts.iter().map(|d| probe(d, true)).collect();
     probes.extend(sources.iter().map(|(d, _)| Probe { sql: text("", &hint, &d.items, &d.from, ""), wider: d.wider.as_ref().map(|f| text("", &hint, &d.items, f, "")) }));
     let shared = b.drafts.iter().enumerate().filter(|(_, d)| d.shared).map(|(i, _)| i).collect();
+    let plain = b.drafts.iter().enumerate().filter(|(_, d)| !d.given.is_empty()).map(|(i, d)| (i, probe(d, false))).collect();
     b.wanted.sort_unstable();
     b.wanted.dedup();
     let sources = sources.into_iter().map(|(_, tables)| tables).collect();
-    Some(Plan { columns, probes, shared, booleans: b.booleans, either: b.either, digits: b.digits, aggregates: b.aggregates, never_null: HashSet::new(), follows: b.follows, wanted: b.wanted, members: b.members, member_items: b.member_items, sources })
+    Some(Plan { columns, probes, shared, booleans: b.booleans, either: b.either, digits: b.digits, aggregates: b.aggregates, plain, never_null: HashSet::new(), follows: b.follows, wanted: b.wanted, members: b.members, member_items: b.member_items, sources })
 }
 
 /// The GROUP BY the probe of a query's own expressions outside an aggregate's arguments carries:
@@ -554,6 +562,8 @@ struct Level {
     with: Option<ast::With>,
     /// The query's WINDOW clause, which an OVER clause of its own SELECT names windows of.
     windows: Vec<ast::NamedWindowDefinition>,
+    /// What holds of its row in each branch of a CASE or an IF the walk stands in.
+    given: Vec<Expr>,
 }
 
 struct Builder<'a> {
@@ -622,6 +632,8 @@ struct Builder<'a> {
     /// column of one ([`Builder::reads_rows_there`]) may be NULL there, whatever its probe says, even
     /// where the subquery itself returns a row.
     nulled_rows: Vec<usize>,
+    /// How many more branches of a CASE or an IF are read by a probe of their own.
+    branches: usize,
     /// What reads the value now walked.
     position: Position,
     /// Whether each select item has probes of its own ([`plan_apart`]), and the place of the one now
@@ -689,6 +701,8 @@ struct Draft {
     /// Where the wider form reads this `FROM` in a LATERAL derived table of its own
     /// ([`wrapped_text`]), so that what is around it is a query around it again.
     wrap: Option<Wrap>,
+    /// What holds of the row its values are read from ([`Level::given`]).
+    given: Vec<Expr>,
     /// Whether the probe carries its query's GROUP BY ([`Builder::groups`]).
     grouped: bool,
     /// Whether its values are aggregates a window call reads of the grouped rows ([`Builder::item`]).
@@ -976,6 +990,9 @@ impl Builder<'_> {
                         };
                         // A window's argument reads the grouped rows, super-aggregate rows and all.
                         let window = usize::from(f.over.is_some());
+                        // Nor does an aggregate read the one row a CASE around it tested.
+                        let top = self.stack.len() - 1;
+                        let given = std::mem::take(&mut self.stack[top].given);
                         self.in_aggregate += 1;
                         self.in_window += window;
                         let position = std::mem::replace(&mut self.position, Position::Document);
@@ -983,6 +1000,7 @@ impl Builder<'_> {
                         self.position = position;
                         self.in_aggregate -= 1;
                         self.in_window -= window;
+                        self.stack[top].given = given;
                         if keyed {
                             Shape::Record { values: Box::new(items), non_null: has_a_row, skips_nulls: false }
                         } else {
@@ -1087,7 +1105,7 @@ impl Builder<'_> {
                 if reads_no_table(&select.from) && select.having.is_none() && (self.rollups.contains(&around) || self.folded.contains(&around)) && self.reads_grouped_rows() {
                     self.folded.insert(self.next_ctx);
                 }
-                self.stack.push(Level { ctx: self.next_ctx, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone() });
+                self.stack.push(Level { ctx: self.next_ctx, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone(), given: Vec::new() });
                 // The subquery's select list is outside its own aggregates, wherever it stands.
                 let in_aggregate = std::mem::take(&mut self.in_aggregate);
                 let in_window = std::mem::take(&mut self.in_window);
@@ -1302,12 +1320,15 @@ impl Builder<'_> {
     /// as JSON then, which a document holds as it is. NULL where a branch is NULL or no `ELSE` is.
     /// `None` where a branch builds none, with nothing drafted: one of another type makes the whole
     /// that type (a text makes it a string inside a document), and one of JSON the build cannot
-    /// explain may be any. Which branch it takes is never read off its condition.
+    /// explain may be any. Which branch it takes is never read off its condition, but what holds of a row
+    /// that takes one is.
     fn choice(&mut self, e: &Expr) -> Option<Shape> {
-        let (branches, or_null) = branches(e)?;
+        let branches = crate::mysql_branches::branches(e).filter(|_| may_choose(e))?;
+        let (null, built): (Vec<_>, Vec<_>) = branches.into_iter().partition(|branch| branch.value.is_none_or(is_null));
+        let or_null = !null.is_empty();
         let reads = self.branches_read(e);
         let around = std::mem::replace(&mut self.in_choice, true);
-        let arms = self.attempt(|b| branches.iter().map(|v| Some(b.walk_as(v, reads)).filter(builds)).collect::<Option<Vec<_>>>());
+        let arms = self.attempt(|b| built.into_iter().map(|branch| branch.value.map(|value| b.within(branch.given, |b| b.walk_as(value, reads))).filter(builds)).collect::<Option<Vec<_>>>());
         self.in_choice = around;
         let mut arms = arms?;
         let shape = if arms.len() == 1 { arms.remove(0) } else { Shape::Choice { arms, first: false } };
@@ -1352,6 +1373,17 @@ impl Builder<'_> {
         });
         self.in_choice = around;
         shape
+    }
+
+    /// `walk` where each of `given` is TRUE of the row the walk reads.
+    fn within<T>(&mut self, given: Vec<Expr>, walk: impl FnOnce(&mut Self) -> T) -> T {
+        let top = self.stack.len() - 1;
+        let around = self.stack[top].given.len();
+        self.stack[top].given.extend(given.into_iter().filter(|_| self.branches > 0));
+        self.branches = self.branches.saturating_sub(1);
+        let found = walk(self);
+        self.stack[top].given.truncate(around);
+        found
     }
 
     /// Walk a value that the function writing it reads as `reads`.
@@ -1439,11 +1471,13 @@ impl Builder<'_> {
             }
             ctx = self.next_ctx;
         }
-        let probe = match self.drafts.iter().position(|d| d.ctx == ctx && d.grouped == grouped && d.windowed == windowed && d.in_tuple == self.in_tuple && d.in_choice == self.in_choice && (!self.apart || d.place == self.place)) {
+        let given = Some(&self.stack[self.stack.len() - 1].given).filter(|_| crate::mysql_branches::reads_one_row(&e)).cloned().unwrap_or_default();
+        let probe = match self.drafts.iter().position(|d| d.given == given && d.ctx == ctx && d.grouped == grouped && d.windowed == windowed && d.in_tuple == self.in_tuple && d.in_choice == self.in_choice && (!self.apart || d.place == self.place)) {
             Some(i) => i,
             None => {
                 let i = self.draft()?;
                 (self.drafts[i].ctx, self.drafts[i].grouped, self.drafts[i].windowed) = (ctx, grouped, windowed);
+                self.drafts[i].given = given;
                 i
             }
         };
@@ -1574,7 +1608,7 @@ impl Builder<'_> {
         };
         let wider = wider.filter(|w| w.len() != from.len());
         let wrap = wrap.filter(|_| wider.is_some());
-        Some(Draft { ctx, with, from, windows, wider, wrap, grouped: false, windowed: false, in_tuple: self.in_tuple, in_choice: self.in_choice, place: self.place, shared: false, items: Vec::new() })
+        Some(Draft { ctx, with, from, windows, wider, wrap, given: Vec::new(), grouped: false, windowed: false, in_tuple: self.in_tuple, in_choice: self.in_choice, place: self.place, shared: false, items: Vec::new() })
     }
 }
 
@@ -1613,7 +1647,7 @@ fn leaves(shape: &Shape, out: &mut HashSet<(usize, usize)>) {
         }
         Shape::Record { values, .. } => leaves(values, out),
         Shape::RowOrValue { value, .. } => leaves(value, out),
-        Shape::Merge { left, right } => {
+        Shape::Merge { left, right } | Shape::NullWith { shape: left, column: right } => {
             leaves(left, out);
             leaves(right, out);
         }
@@ -1670,27 +1704,11 @@ fn builds(shape: &Shape) -> bool {
     }
 }
 
-/// A `CASE`'s or an `IF`'s values that are not NULL, where each may build JSON by what it is
-/// ([`may_build`]), and whether it may take NULL: a value of NULL, or none it takes where no
-/// `WHEN` holds, as no `ELSE` is `ELSE NULL`. Whether each builds is the walk's to find.
-fn branches(e: &Expr) -> Option<(Vec<&Expr>, bool)> {
-    let (values, mut or_null) = match e {
-        Expr::Case { conditions, else_result, .. } => (conditions.iter().map(|w| &w.result).chain(else_result.as_deref()).collect::<Vec<_>>(), else_result.is_none()),
-        Expr::Function(f) if name(f) == "if" => match args(f)?.as_slice() {
-            [_, then, otherwise] => (vec![*then, *otherwise], false),
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let mut built = Vec::with_capacity(values.len());
-    for value in values {
-        match value {
-            v if is_null(v) => or_null = true,
-            v if may_build(v) => built.push(v),
-            _ => return None,
-        }
-    }
-    (!built.is_empty()).then_some((built, or_null))
+/// Whether each value of a `CASE` or an `IF` that is not NULL may build JSON by what it is ([`may_build`]),
+/// and there is one. Whether each does is the walk's to find.
+fn may_choose(e: &Expr) -> bool {
+    let values: Vec<&Expr> = crate::mysql_branches::gives(e).into_iter().flatten().flatten().filter(|value| !is_null(value)).collect();
+    !values.is_empty() && values.into_iter().all(may_build)
 }
 
 /// Whether the walk may find that an expression builds JSON, by its outermost call alone, or the one
@@ -1733,10 +1751,10 @@ fn core(e: &Expr) -> Option<Core> {
             "json_object" | "json_arrayagg" | "json_objectagg" => Some(Core::Constructor),
             "json_array" => Some(Core::Tuple),
             "coalesce" | "ifnull" => args(f).and_then(|a| a.into_iter().find(|a| !is_null(a))).and_then(core),
-            "if" => branches(e).map(|_| Core::Choice),
+            "if" => may_choose(e).then_some(Core::Choice),
             _ => None,
         },
-        Expr::Case { .. } => branches(e).map(|_| Core::Choice),
+        Expr::Case { .. } => may_choose(e).then_some(Core::Choice),
         Expr::Cast { expr, data_type: DataType::JSON, .. } => core(expr),
         Expr::Subquery(q) => single_projection(q).and_then(core),
         _ => None,
@@ -2444,11 +2462,11 @@ mod tests {
         let planned = |sql: &str| plan(&query(sql), &Columns::new());
         let first = |sql: &str| planned(sql).columns.into_iter().next().map(|(_, s)| s);
         let probes = |sql: &str| planned(sql).probes.into_iter().map(|p| p.sql).collect::<Vec<_>>();
-        let object = |key: &str, index: usize| Shape::Object { fields: vec![(key.to_string(), Shape::Column { probe: 0, index })], non_null: true, skips_nulls: false };
-        // Each branch's values, in one probe; never NULL where every branch is a constructor.
+        let object = |key: &str, probe: usize| Shape::Object { fields: vec![(key.to_string(), Shape::Column { probe, index: 0 })], non_null: true, skips_nulls: false };
+        // Each branch's values, in a probe of the rows that take it; never NULL where every branch is a constructor.
         let both = "select case when u.id > 1 then json_object('a', u.id) else json_object('b', u.name) end as o from users u";
         assert_eq!(first(both), Some(Shape::Choice { arms: vec![object("a", 0), object("b", 1)], first: false }));
-        assert_eq!(probes(both), ["SELECT u.id, u.name FROM users u"]);
+        assert_eq!(probes(both), ["SELECT u.id FROM users u WHERE u.id > 1", "SELECT u.name FROM users u"]);
         assert!(matches!(first("select if(u.id > 1, json_object('a', u.id), json_array(u.name)) as o from users u"), Some(Shape::Choice { arms, first: false }) if matches!(arms[1], Shape::Tuple { .. })));
         // NULL where a branch is NULL or no ELSE is; with one branch, that branch, nullable.
         assert!(matches!(first("select case when u.id > 1 then json_object('a', u.id) when u.id > 0 then json_array() end as o from users u"), Some(Shape::Nullable(inner)) if matches!(*inner, Shape::Choice { .. })));
@@ -2469,7 +2487,7 @@ mod tests {
         assert!(matches!(first("select cast(if(u.id > 1, json_object('a', u.id), json_array()) as json) as o from users u"), Some(Shape::Choice { .. })));
         // Each branch reads its own truth values, as a constructor alone does.
         let split = planned("select if(u.id > 1, json_object('t', u.id = 1), json_object('t', u.id = 2, 'm', max(u.n))) as o from users u group by u.id");
-        assert_eq!((split.booleans, split.either), (vec![(0, 0)], vec![(0, 1)]));
+        assert_eq!((split.booleans, split.either), (vec![(0, 0)], vec![(1, 0)]));
         // A branch of anything else leaves the whole one value: text, which makes it a string inside a
         // document, JSON the build cannot explain (JSON's null among it), a guard of another type, a
         // placeholder, and a function of a schema's. The select list's one is planned no more than
@@ -2495,7 +2513,7 @@ mod tests {
         assert!(scalar.columns.is_empty() && scalar.wanted.is_empty(), "{scalar:?}");
         // A branch's values have a probe of their own, which the server's refusal of one costs no
         // other value of the select list.
-        assert_eq!(probes("select json_object('a', u.name, 'd', if(u.id > 1, json_object('g', u.id), json_object())) as o from users u"), ["SELECT u.name FROM users u", "SELECT u.id FROM users u"]);
+        assert_eq!(probes("select json_object('a', u.name, 'd', if(u.id > 1, json_object('g', u.id), json_object())) as o from users u"), ["SELECT u.name FROM users u", "SELECT u.id FROM users u WHERE u.id > 1"]);
     }
 
     #[test]
@@ -2584,7 +2602,7 @@ mod tests {
         }
         // One a kept choice reads is a member like any other.
         let kept = plan(&query("select case when u.n > 0 then json_object('t', u.doc->>'$.kind') else json_object('x', u.doc->'$.plan') end as o from users u"), &Columns::new());
-        assert_eq!(kept.members.iter().map(|(leaf, m)| (*leaf, m.keys.join("/"), m.text)).collect::<Vec<_>>(), [((0, 0), "kind".into(), true), ((0, 1), "plan".into(), false)]);
+        assert_eq!(kept.members.iter().map(|(leaf, m)| (*leaf, m.keys.join("/"), m.text)).collect::<Vec<_>>(), [((0, 0), "kind".into(), true), ((1, 0), "plan".into(), false)]);
     }
 
     #[test]
@@ -2614,13 +2632,13 @@ mod tests {
     #[test]
     fn a_chain_of_choices_as_deep_as_the_parser_takes_is_planned() {
         // Each level walks its values once and asks of its branches by what they are alone, so a chain
-        // at the depth the parser takes is planned at once, every branch in one probe.
+        // at the depth the parser takes is planned at once, only so many branches in probes of their own.
         let ifnulls = (0..150).fold("(select json_object('a', u.id) from users u limit 1)".to_string(), |s, i| format!("ifnull({s}, if(u.n > {i}, json_object('b', u.n), null))"));
         let cases = (0..150).fold("json_array()".to_string(), |s, i| format!("case when u.id = {i} then json_object('k', u.n) else {s} end"));
         for sql in [format!("select {ifnulls} as o from users u"), format!("select {cases} as o from users u")] {
             let p = crate::stack::run(|| plan(&query(&sql), &Columns::new()));
             assert!(matches!(p.columns[..], [(0, Shape::Choice { .. })]), "{:?}", p.columns.first());
-            assert!(p.probes.len() <= 2, "{:?}", p.probes.len());
+            assert!(p.probes.len() <= crate::mysql_branches::MAX + 2, "{:?}", p.probes.len());
         }
     }
 

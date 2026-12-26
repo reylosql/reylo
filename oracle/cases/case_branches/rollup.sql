@@ -1,0 +1,1 @@
+select case when status is null then jsonb_build_object('at', paid_at) when status = 'paid' then jsonb_build_object('at', paid_at) else jsonb_build_object('status', status) end as at, case when status = 'paid' then paid_at else now() end as plain from invoices group by rollup (status, paid_at)

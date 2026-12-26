@@ -1,0 +1,1 @@
+select case kind when 'comment' then 1 end as one, case mood when 'glad' then 1 when 'sad' then 2 end as may_be_null, case when kind = 'comment' then body when kind = 'follow' then body end as body, case when kind = 'comment' and body = 'x' then 1 when kind = 'follow' then 2 end as both from activity

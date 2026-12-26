@@ -1,0 +1,1 @@
+select o.total, json_arrayagg(case when i.id is not null then json_object('id', i.id, 'due_on', i.due_on) end) as invoices, sum(case when i.status = 'paid' then o.total else 0 end) as paid from orders o left join invoices i on i.id = o.invoice_id group by o.total

@@ -31,4 +31,4 @@ through_derived.sql: many () -> { doc: jsonb [string] | { n: int32 } }
 through_with.sql: many () -> { doc: jsonb [string] | { n: int32 } }
 two_objects.sql: many () -> { doc: jsonb { id: int32, ok: boolean? } | { tag: string, note: string? } }
 typed_null_branch.sql: many () -> { doc: jsonb [string, int64?] | { n: int32 }? }
-whole_row_outer.sql: many () -> { doc: jsonb { id: int32, item_id: int32, label: string, size: int32? } | { item: int32 }? }
+whole_row_outer.sql: many () -> { doc: jsonb { id: int32, item_id: int32, label: string, size: int32? } | { item: int32 } }

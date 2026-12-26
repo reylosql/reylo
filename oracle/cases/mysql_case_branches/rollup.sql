@@ -1,0 +1,1 @@
+select case when status is null then json_object('at', paid_at) when status = 'paid' then json_object('at', paid_at) else json_object('status', status) end as at, case when status = 'paid' then paid_at else now() end as plain, if(status is null, 'all', status) as status from invoices group by status, paid_at with rollup

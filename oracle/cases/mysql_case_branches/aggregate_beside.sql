@@ -1,0 +1,1 @@
+select case when paid_at is not null then json_object('at', paid_at, 'n', count(*), 'notes', json_arrayagg(note)) else json_object('n', count(*)) end as at, if(paid_at is not null, max(note), 'none') as note from invoices group by paid_at

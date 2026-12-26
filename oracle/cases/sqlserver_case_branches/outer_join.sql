@@ -1,0 +1,1 @@
+select case when i.id is not null then i.due_on else '2020-01-01' end as due, case when i.paid_on is not null then i.paid_on else '2020-01-01' end as paid, case when i.status = 'paid' then i.paid_on else '2020-01-01' end as checked from orders o left join invoices i on i.id = o.invoice_id

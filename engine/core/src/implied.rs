@@ -46,6 +46,20 @@ impl Condition {
         }
     }
 
+    /// The condition is FALSE or NULL, as each WHEN before the branch a CASE takes was: it is not TRUE,
+    /// which a NOT, NULL where the condition is, does not say.
+    pub fn untrue(of: Condition) -> Condition {
+        match of {
+            All(of) => Condition::any(of.into_iter().map(Condition::untrue).collect()),
+            Any(of) => All(of.into_iter().map(Condition::untrue).collect()),
+            Null(_) => Condition::not(of),
+            Not(of) if matches!(*of, Null(_)) => *of,
+            Other => Other,
+            // An AND of one is TRUE or not, and never a test of its column for NULL.
+            of => Not(Box::new(All(vec![of]))),
+        }
+    }
+
     /// The column holds a value, as a test that keeps no row where it is NULL says.
     pub fn holds(column: impl Into<String>) -> Condition {
         Condition::not(Null(column.into()))
@@ -252,13 +266,24 @@ pub fn listed<'c>(checks: &'c [Condition], takes: impl Fn(&str, &[Literal]) -> b
 /// TRUE: all but those one of them is FALSE of. Where that leaves none, no row passed the facts, and
 /// `values` stay as they are.
 pub fn passing(column: &str, values: Vec<Literal>, facts: &[Condition]) -> Vec<Literal> {
-    let facts = tests(facts);
-    let passes = |value: &Literal| {
-        let is = OneOf(column.into(), vec![value.clone()]);
-        !facts.iter().any(|fact| fact.known(&[&is], None) == Some(false))
-    };
-    let kept: Vec<Literal> = values.iter().filter(|v| passes(v)).cloned().collect();
+    let kept: Vec<Literal> = left(column, &values, facts).cloned().collect();
     if kept.is_empty() { values } else { kept }
+}
+
+/// Whether a column that holds one of `values`, or NULL, is NULL in each row of which every one of `facts`
+/// is TRUE, since each value is one they are FALSE of: the row a CASE whose WHENs name them all has no
+/// branch for.
+pub fn excluded(column: &str, values: &[Literal], facts: &[Condition]) -> bool {
+    !values.is_empty() && left(column, values, facts).next().is_none()
+}
+
+/// The ones of `values` a row of which every one of `facts` is TRUE may hold in the column.
+fn left<'v>(column: &'v str, values: &'v [Literal], facts: &'v [Condition]) -> impl Iterator<Item = &'v Literal> {
+    let facts = tests(facts);
+    values.iter().filter(move |value| {
+        let is = OneOf(column.into(), vec![(*value).clone()]);
+        !facts.iter().any(|fact| fact.known(&[&is], None) == Some(false))
+    })
 }
 
 /// Each of `facts`, and each side of an AND as a test of its own.
@@ -299,6 +324,14 @@ mod tests {
         assert_eq!(kept(&[is("kind", &["b", "a", "z"])]), text(&["a", "b"]));
         assert_eq!(kept(&[Condition::not(is("kind", &["b"]))]), text(&["a", "c"]));
         assert_eq!(kept(&[All(vec![Condition::not(is("kind", &["b"])), Condition::not(is("kind", &["c"]))])]), text(&["a"]));
+        // A test that was not TRUE leaves the rest, as a NOT does, and NULL with them.
+        assert_eq!(kept(&[Condition::untrue(is("kind", &["b"]))]), text(&["a", "c"]));
+        assert_eq!(kept(&[Condition::untrue(Condition::not(is("kind", &["b"])))]), text(&["b"]));
+        assert_eq!(kept(&[Condition::untrue(Any(vec![is("kind", &["b"]), is("name", &["x"]), is("kind", &["c"])]))]), text(&["a"]));
+        assert_eq!(kept(&[Condition::untrue(All(vec![is("kind", &["b"]), is("name", &["x"])]))]), text(&["a", "b", "c"]));
+        let each = |values: &[&str]| excluded("kind", &text(&["a", "b", "c"]), &values.iter().map(|v| Condition::untrue(is("kind", &[v]))).collect::<Vec<_>>());
+        assert!(each(&["a", "b", "c"]) && !each(&["a", "b"]));
+        assert_eq!([null("kind"), Condition::holds("kind")].map(Condition::untrue), [Condition::holds("kind"), null("kind")]);
         // An OR one side of which another column may pass, and a test of another column.
         assert_eq!(kept(&[Any(vec![is("kind", &["a"]), is("name", &["x"])])]), text(&["a", "b", "c"]));
         assert_eq!(kept(&[is("name", &["a"]), Other]), text(&["a", "b", "c"]));

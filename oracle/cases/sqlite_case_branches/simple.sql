@@ -1,0 +1,1 @@
+select case kind when 'comment' then json_object('kind', kind, 'body', body, 'followed', followed) when 'follow' then json_object('kind', kind, 'body', body, 'followed', followed) end as event from activity

@@ -4381,6 +4381,7 @@ enum ValueType {
 
 fn value_type(value: &protobuf::Node, catalog: &Catalog, type_of: &dyn Fn(&protobuf::Node) -> Option<u32>) -> ValueType {
     match value.node.as_ref() {
+        _ if infer::is_untyped_null(value) => ValueType::Adapts,
         Some(NodeEnum::ColumnRef(_)) | Some(NodeEnum::SubLink(_)) => type_of(value).map_or(ValueType::Unnamed, ValueType::Is),
         Some(NodeEnum::AConst(c)) => match &c.val {
             Some(protobuf::a_const::Val::Ival(_)) => ValueType::Is(oid::INT4),

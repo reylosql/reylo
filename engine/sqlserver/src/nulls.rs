@@ -13,7 +13,8 @@
 //! - `count` and `count_big`, the ranking functions, `concat`, `isnumeric`, the clock and `newid`
 //!   are never NULL, and so is a scalar subquery of one count that returns one row, which one whose
 //!   count is a query's around it does not ([`crate::levels`]); `isnull(a, b)` is not where either is not, `coalesce(…)` where one argument is
-//!   not, `iif(c, a, b)` and a `case` with an `else` where every result is not;
+//!   not, `iif(c, a, b)` and a `case` with an `else` where every result is not in the rows that take its
+//!   branch ([`crate::branches`]);
 //! - a cast, arithmetic and a string function that is NULL only on a NULL argument (`upper`,
 //!   `substring`, `dateadd`, …) are not where their arguments are not. SQL Server raises an error,
 //!   not a NULL, on a division by zero or an overflow under `ANSI_WARNINGS` and `ARITHABORT`, which
@@ -33,6 +34,7 @@
 //! A HAVING's count of `x` above zero is not taken to make `x` non-null in another aggregate:
 //! SQL Server may evaluate an expression of a derived table again for each place that reads it.
 
+use crate::branches::{branches, When};
 use crate::cardinality::{column_of, lookup_of, same_name, Keys};
 use crate::grouping::Grouping;
 use crate::levels::{Level, Levels};
@@ -139,9 +141,9 @@ pub(crate) fn parse_ref(text: &str) -> Expr {
 
 /// Which result columns are never NULL by the rules, by position among `count` columns; none where
 /// the statement is not one the rules read, or its list is not the result's.
-pub fn never_null(statement: Option<&Statement>, plan: &Plan, probed: Option<&[bool]>, count: usize, levels: &Levels) -> Vec<bool> {
+pub(crate) fn never_null(statement: Option<&Statement>, plan: &Plan, probed: Option<&[bool]>, keys: Option<&Keys>, count: usize, levels: &Levels) -> Vec<bool> {
     let none = vec![false; count];
-    let Some((_, s)) = statement.and_then(lone_select) else { return none };
+    let Some((read, (_, s))) = statement.and_then(|statement| Some((statement, lone_select(statement)?))) else { return none };
     if s.projection.len() != count {
         return none;
     }
@@ -153,10 +155,12 @@ pub fn never_null(statement: Option<&Statement>, plan: &Plan, probed: Option<&[b
     if let Some(probed) = probed.filter(|p| p.len() == plan.refs.len()) {
         known.extend(plan.refs.iter().zip(probed).filter(|(_, nullable)| !**nullable).map(|(r, _)| r.clone()));
     }
+    let checked = keys.map(|keys| crate::implied::Checked::of(read, &plan.refs, keys));
+    let held = |whens: &[When]| checked.as_ref().map(|checked| checked.held(whens)).unwrap_or_default();
     s.projection
         .iter()
         .map(|item| match item_expr(item) {
-            Some(e) if g != Grouping::Sets => never_null_by(e, nonempty, levels, &mut |r| known.contains(&r.to_string())),
+            Some(e) if g != Grouping::Sets => never_null_in(e, &mut Reads { nonempty, levels, column: &mut |r| known.contains(&r.to_string()), held: &held, given: HashSet::new() }),
             Some(e) => never_null_by(e, nonempty, levels, &mut |_| false),
             None => false,
         })
@@ -363,7 +367,7 @@ pub(crate) fn name_of(f: &Function) -> String {
     }
 }
 
-fn args(f: &Function) -> Vec<&Expr> {
+pub(crate) fn args(f: &Function) -> Vec<&Expr> {
     match &f.args {
         FunctionArguments::List(list) => list
             .args
@@ -382,28 +386,54 @@ fn args(f: &Function) -> Vec<&Expr> {
 /// one, and `levels` whose each subquery's aggregates are. Every argument a rule reads is asked,
 /// even past one that decides it, so that a probe's plan sees every column.
 fn never_null_by(e: &Expr, nonempty: bool, levels: &Levels, column: &mut dyn FnMut(&Expr) -> bool) -> bool {
+    never_null_in(e, &mut Reads { nonempty, levels, column, held: &|_| HashSet::new(), given: HashSet::new() })
+}
+
+/// What [`never_null_by`] reads an expression by.
+struct Reads<'r> {
+    nonempty: bool,
+    levels: &'r Levels<'r>,
+    column: &'r mut dyn FnMut(&Expr) -> bool,
+    /// The columns a CHECK holds to a value where the conditions of a branch say which rows take it, each
+    /// as the statement writes it.
+    held: &'r dyn Fn(&[When]) -> HashSet<String>,
+    /// Those in the branches the expression stands in, beside the ones their conditions keep no NULL of.
+    given: HashSet<String>,
+}
+
+fn never_null_in(e: &Expr, reads: &mut Reads) -> bool {
+    if let Some(branches) = branches(e) {
+        let each: Vec<bool> = branches.into_iter().map(|(value, whens)| {
+            let mut strict = Vec::new();
+            whens.iter().for_each(|when| when.filtered(&mut strict));
+            let around = reads.given.clone();
+            reads.given.extend(strict.into_iter().map(Expr::to_string).chain((reads.held)(&whens)));
+            let never = never_null_in(value, reads);
+            reads.given = around;
+            never
+        }).collect();
+        return each.iter().all(|never| *never);
+    }
     match e {
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => column(e),
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+            let known = (reads.column)(e);
+            known || (!reads.given.is_empty() && reads.given.contains(&e.to_string()))
+        }
         Expr::Value(v) => !matches!(v.value, Value::Null),
-        Expr::Nested(inner) => never_null_by(inner, nonempty, levels, column),
-        Expr::UnaryOp { op: UnaryOperator::Minus | UnaryOperator::Plus | UnaryOperator::BitwiseNot, expr } => never_null_by(expr, nonempty, levels, column),
+        Expr::Nested(inner) => never_null_in(inner, reads),
+        Expr::UnaryOp { op: UnaryOperator::Minus | UnaryOperator::Plus | UnaryOperator::BitwiseNot, expr } => never_null_in(expr, reads),
         Expr::BinaryOp { left, op, right } if matches!(op, BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Modulo | BinaryOperator::StringConcat | BinaryOperator::BitwiseAnd | BinaryOperator::BitwiseOr | BinaryOperator::BitwiseXor) => {
-            let (l, r) = (never_null_by(left, nonempty, levels, column), never_null_by(right, nonempty, levels, column));
+            let (l, r) = (never_null_in(left, reads), never_null_in(right, reads));
             l && r
         }
-        Expr::Cast { kind: CastKind::Cast, expr, .. } => never_null_by(expr, nonempty, levels, column),
+        Expr::Cast { kind: CastKind::Cast, expr, .. } => never_null_in(expr, reads),
         Expr::Convert { is_try: false, expr, styles, .. } => {
-            let operand = never_null_by(expr, nonempty, levels, column);
-            let styles: Vec<bool> = styles.iter().map(|s| never_null_by(s, nonempty, levels, column)).collect();
+            let operand = never_null_in(expr, reads);
+            let styles: Vec<bool> = styles.iter().map(|s| never_null_in(s, reads)).collect();
             operand && styles.iter().all(|s| *s)
         }
-        Expr::Case { conditions, else_result: Some(otherwise), .. } => {
-            let results: Vec<bool> = conditions.iter().map(|c| never_null_by(&c.result, nonempty, levels, column)).collect();
-            let otherwise = never_null_by(otherwise, nonempty, levels, column);
-            otherwise && results.iter().all(|r| *r)
-        }
-        Expr::Function(f) => function(f, nonempty, levels, column),
-        Expr::Subquery(q) => one_count(q, levels),
+        Expr::Function(f) => function(f, reads),
+        Expr::Subquery(q) => one_count(q, reads.levels),
         _ => false,
     }
 }
@@ -419,7 +449,17 @@ fn one_count(q: &Query, levels: &Levels) -> bool {
     count && q.for_clause.is_none() && crate::cardinality::on_face(q, s, levels) == Cardinality::One
 }
 
-fn function(f: &Function, nonempty: bool, levels: &Levels, column: &mut dyn FnMut(&Expr) -> bool) -> bool {
+fn function(f: &Function, reads: &mut Reads) -> bool {
+    // A window reads other rows than the one a branch around it tested.
+    let given = if f.over.is_some() { std::mem::take(&mut reads.given) } else { HashSet::new() };
+    let never = called(f, reads);
+    if f.over.is_some() {
+        reads.given = given;
+    }
+    never
+}
+
+fn called(f: &Function, reads: &mut Reads) -> bool {
     let name = name_of(f);
     let name = name.as_str();
     if f.filter.is_some() {
@@ -431,16 +471,12 @@ fn function(f: &Function, nonempty: bool, levels: &Levels, column: &mut dyn FnMu
     if RANKING.contains(&name) {
         return f.over.is_some();
     }
-    let args = args(f);
-    let mut each = |from: usize| -> Vec<bool> { args.iter().skip(from).map(|a| never_null_by(a, nonempty, levels, column)).collect() };
+    let (args, nonempty) = (args(f), reads.nonempty);
+    let mut each = |from: usize| -> Vec<bool> { args.iter().skip(from).map(|a| never_null_in(a, reads)).collect() };
     match name {
         "isnull" | "coalesce" => {
             let each = each(0);
             each.iter().any(|a| *a)
-        }
-        "iif" if args.len() == 3 => {
-            let each = each(1);
-            each.iter().all(|a| *a)
         }
         _ if STRICT.contains(&name) && f.over.is_none() => {
             let each = each(0);
@@ -486,9 +522,9 @@ mod tests {
         assert!(probe.starts_with("SELECT p.name, c.at, c.title FROM parent"), "{probe}");
         assert!(probe.ends_with("WHERE p.id > @p_1") && !probe.contains("GROUP") && !probe.contains("TOP") && !probe.contains("ORDER"), "{probe}");
         // p.name is not NULL, c.at and c.title are; count(*) never is.
-        assert_eq!(never_null(Some(&s), &plan, Some(&[false, true, true]), 4, &Levels::text()), [true, true, false, true]);
+        assert_eq!(never_null(Some(&s), &plan, Some(&[false, true, true]), None, 4, &Levels::text()), [true, true, false, true]);
         // With no probe answered, only what needs no column holds.
-        assert_eq!(never_null(Some(&s), &plan, None, 4, &Levels::text()), [false, true, false, false]);
+        assert_eq!(never_null(Some(&s), &plan, None, None, 4, &Levels::text()), [false, true, false, false]);
     }
 
     #[test]
@@ -528,10 +564,10 @@ mod tests {
             // same FROM.
             let Some((_, select)) = lone_select(&s) else { panic!("{sql}") };
             let count = select.projection.len();
-            let without = never_null(Some(&s), &plan, None, count, &text);
+            let without = never_null(Some(&s), &plan, None, None, count, &text);
             for mask in 0..1u32 << plan.refs.len() {
                 let probed: Vec<bool> = (0..plan.refs.len()).map(|i| mask & 1 << i != 0).collect();
-                let with = never_null(Some(&s), &plan, Some(&probed), count, &text);
+                let with = never_null(Some(&s), &plan, Some(&probed), None, count, &text);
                 for (i, item) in select.projection.iter().enumerate() {
                     if !matches!(item_expr(item), Some(Expr::Identifier(_) | Expr::CompoundIdentifier(_))) {
                         assert_eq!(with[i], without[i], "{sql}: column {i}, the probe answering {probed:?}");
@@ -549,19 +585,19 @@ mod tests {
     fn a_where_conjunct_keeps_no_null_of_its_column() {
         let s = parse("select c.title + N'!' as t, c.at as a from parent p left join child c on c.parent_id = p.id where c.title like @p_1 and (c.at is not null or p.id = 1)");
         let plan = plan(&s, &Levels::text());
-        assert_eq!(never_null(Some(&s), &plan, Some(&[true, true]), 2, &Levels::text()), [true, false]);
+        assert_eq!(never_null(Some(&s), &plan, Some(&[true, true]), None, 2, &Levels::text()), [true, false]);
     }
 
     #[test]
     fn an_aggregate_reads_a_row_of_a_plain_group_and_of_a_frame_with_the_current_row() {
         let plain = parse("select max(n) as m, sum(n) over (partition by g) as w, sum(n) over (order by g rows between 1 following and 2 following) as f from t group by g, n");
         let plan_plain = plan(&plain, &Levels::text());
-        assert_eq!(never_null(Some(&plain), &plan_plain, Some(&[false]), 3, &Levels::text()), [true, true, false]);
+        assert_eq!(never_null(Some(&plain), &plan_plain, Some(&[false]), None, 3, &Levels::text()), [true, true, false]);
         let total = parse("select max(n) as m from t");
-        assert_eq!(never_null(Some(&total), &plan(&total, &Levels::text()), Some(&[false]), 1, &Levels::text()), [false]);
+        assert_eq!(never_null(Some(&total), &plan(&total, &Levels::text()), Some(&[false]), None, 1, &Levels::text()), [false]);
         let rollup = parse("select g, count(*) as c, max(n) as m from t where g = 1 group by rollup(g)");
         assert!(plan(&rollup, &Levels::text()).probe.is_none());
-        assert_eq!(never_null(Some(&rollup), &plan(&rollup, &Levels::text()), None, 3, &Levels::text()), [false, true, false]);
+        assert_eq!(never_null(Some(&rollup), &plan(&rollup, &Levels::text()), None, None, 3, &Levels::text()), [false, true, false]);
     }
 
     /// Which columns of `sql` the rules call never NULL, its probe describing the columns `nullable`
@@ -572,7 +608,7 @@ mod tests {
         let plan = plan(&s, &text);
         let probed: Vec<bool> = plan.refs.iter().map(|r| nullable.contains(&r.as_str())).collect();
         let Some((_, select)) = lone_select(&s) else { panic!("{sql}") };
-        never_null(Some(&s), &plan, Some(&probed), select.projection.len(), &text)
+        never_null(Some(&s), &plan, Some(&probed), None, select.projection.len(), &text)
     }
 
     #[test]
@@ -671,17 +707,17 @@ mod tests {
     fn a_count_subquery_is_one_row_where_the_count_is_its_own() {
         let s = parse("select c.id, (select count(*) from orders o where o.customer_id = c.id) as a, (select count(c.id) from orders o where o.customer_id = c.id) as b, (select count(o.id) from orders o where o.customer_id = c.id) as d, (select count(amount) from orders where customer_id = c.id) as e from customers c group by c.id");
         let text = Levels::text();
-        assert_eq!(never_null(Some(&s), &plan(&s, &text), Some(&[false]), 5, &text)[1..], [true, false, true, false]);
+        assert_eq!(never_null(Some(&s), &plan(&s, &text), Some(&[false]), None, 5, &text)[1..], [true, false, true, false]);
         // The server refuses `count(amount)` in its subquery's WHERE: it counts the subquery's rows.
         let server = Levels::new(Some(&s), |asked| Some(asked.contains("WHERE count(amount) IS NULL")));
-        assert_eq!(never_null(Some(&s), &plan(&s, &server), Some(&[false]), 5, &server)[1..], [true, false, true, true]);
+        assert_eq!(never_null(Some(&s), &plan(&s, &server), Some(&[false]), None, 5, &server)[1..], [true, false, true, true]);
     }
 
     #[test]
     fn a_literal_and_the_functions_that_need_no_column() {
         let s = parse("select 1 + 2 as a, null as b, newid() as c, concat(null, null) as d, row_number() over (order by (select 1)) as e, iif(1 = 1, 'a', null) as f, try_cast('x' as int) as g");
         assert!(plan(&s, &Levels::text()).probe.is_none());
-        assert_eq!(never_null(Some(&s), &plan(&s, &Levels::text()), None, 7, &Levels::text()), [true, false, true, true, true, false, false]);
+        assert_eq!(never_null(Some(&s), &plan(&s, &Levels::text()), None, None, 7, &Levels::text()), [true, false, true, true, true, false, false]);
     }
 
     /// Which columns of an OUTPUT are never NULL, of a write to `orgs (id int, name, note, tag, qty int,

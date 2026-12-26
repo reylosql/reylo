@@ -1,0 +1,1 @@
+select case when status = 'paid' then paid_at else due_on end as at, case when status = 'paid' then jsonb_build_object('at', paid_at, 'note', note) else jsonb_build_object('note', note) end as built from invoices
