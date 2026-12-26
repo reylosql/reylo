@@ -1,12 +1,16 @@
 {
   "name": "@reylosql/better-auth",
-  "version": "0.13.0",
+  "version": "0.0.0",
   "private": true,
-  "description": "Better Auth on Reylo: one database handle, and the auth tables in schema.sql.",
+  "description": "Run Better Auth on your Reylo connection.",
   "license": "MIT",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "build": "node build.ts"
   },
   "dependencies": {
     "@better-auth/kysely-adapter": "^1.7.32",

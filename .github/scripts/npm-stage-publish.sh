@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Stage one built package directory on npm: `npm stage publish` through OIDC trusted publishing.
 #
-# CI can only STAGE. The trusted publisher on reylo and on each @reylosql/engine-<platform> is stage-only, so a
+# CI can only STAGE. The trusted publisher on reylo, on @reylosql/better-auth and on each @reylosql/engine-<platform> is stage-only, so a
 # version reaches the registry only once a maintainer approves it with 2FA — a proof of presence that
 # no token, and no stolen push credential, can supply.
 #

@@ -15,6 +15,14 @@ test("the section goes first, and is written again in place", () => {
   expect(first).toMatch(/^-- better-auth: .*\none;\n-- better-auth: end\n\ncreate table a/);
   expect(section(`create extension citext;\n\n${first}`, "two;")).toBe(`create extension citext;\n\n${first.replace("one;", "two;")}`);
   expect(section(first, "one;")).toBe(first);
+  // As a version whose first line reads otherwise wrote it.
+  expect(section(first.replace(/written by.*/, "by an older version"), "one;")).toBe(first);
+});
+
+test("a table the file makes itself is never made twice", () => {
+  const made = 'create table "user" (id text);\ncreate table if not exists public.session (id text);\ncreate table users_seen (id int);\n';
+  expect(() => section(made, 'create table "user" (\n);\n\ncreate table "session" (\n);\n\ncreate table "account" (\n);')).toThrow("already makes user, session, which");
+  expect(() => section("create table `user` (id int);", "create table `user` (\n);")).toThrow("already makes user, which");
 });
 
 test("a plugin's tables join the section, and what the app wrote around it stays", async () => {

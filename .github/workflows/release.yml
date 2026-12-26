@@ -6,7 +6,7 @@ on:
   #
   # Everything the release needs is given at dispatch: the commit is the one dispatched, the version comes from its `package.json` (every package moves at reylo's version, which `scripts/build.ts` enforces), and the release notes are the required `notes` input. A run's inputs are fixed for its whole life, so the notes survive the approval wait and any re-run of a job.
   #
-  # One run builds the `reylo` binary on each platform of npm/platforms.json (`build`, a job per platform on a runner of its architecture), and installs each through every channel that does without npm (binaries.yml calls channels.yml), then two release jobs. `stage` puts the nine versions in npm's staged queue: the eight platform packages `@reylosql/engine-<platform>`, each holding its platform's binary, then reylo, which names them as optional dependencies at its own version. `finish` is a job on the `release-approval` environment, whose required reviewer is a maintainer: GitHub holds the run there, with no runner, for up to 30 days. The npm approval is the gate; the environment approval only resumes the run, and `finish` checks the registry before it tags or releases anything. The GitHub release carries the same eight binaries as assets, and the docs site's playground engine (`playground`), which no commit holds; `finish` then publishes the Homebrew formula, the Scoop manifest and the container image from those assets, and `crates` the Rust crates, on crates.io. `stager`, run by a maintainer with one authenticator code, does both, approving on npm and then resuming the run.
+  # One run builds the `reylo` binary on each platform of npm/platforms.json (`build`, a job per platform on a runner of its architecture), and installs each through every channel that does without npm (binaries.yml calls channels.yml), then two release jobs. `stage` puts the ten versions in npm's staged queue: the eight platform packages `@reylosql/engine-<platform>`, each holding its platform's binary, then reylo, which names them as optional dependencies at its own version, then `@reylosql/better-auth`, whose peer reylo is. `finish` is a job on the `release-approval` environment, whose required reviewer is a maintainer: GitHub holds the run there, with no runner, for up to 30 days. The npm approval is the gate; the environment approval only resumes the run, and `finish` checks the registry before it tags or releases anything. The GitHub release carries the same eight binaries as assets, and the docs site's playground engine (`playground`), which no commit holds; `finish` then publishes the Homebrew formula, the Scoop manifest and the container image from those assets, and `crates` the Rust crates, on crates.io. `stager`, run by a maintainer with one authenticator code, does both, approving on npm and then resuming the run.
   #
   # Only `finish` can create a tag. The "Release tags" ruleset refuses tag creation, moves and deletions to everyone, admins and workflow tokens included, except deploy keys; the one deploy key is the `RELEASE_TAG_KEY` secret on `release-approval`, so a tag exists only after a maintainer approved the run.
   #
@@ -87,7 +87,7 @@ jobs:
     permissions:
       contents: read
 
-  # Each platform's binary, built on a runner of its own architecture from the dispatched commit, then installed from the nine packages and run on its own platform (binaries.yml). Each is an artifact of this run, `engine-<platform>`, which `stage` packages and `finish` attaches to the GitHub release; the workflow's `matrix` names the platforms.
+  # Each platform's binary, built on a runner of its own architecture from the dispatched commit, then installed from the ten packages and run on its own platform (binaries.yml). Each is an artifact of this run, `engine-<platform>`, which `stage` packages and `finish` attaches to the GitHub release; the workflow's `matrix` names the platforms.
   build:
     needs: preflight
     uses: ./.github/workflows/binaries.yml
@@ -195,20 +195,23 @@ jobs:
       # The docs site's toolchain, which builds reylo play's page into the reylo package.
       - run: nub install --frozen-lockfile
         working-directory: site
+      # What @reylosql/better-auth is type-checked against and built with.
+      - run: nub install --frozen-lockfile
+        working-directory: better-auth
       # Every platform's binary, each in binaries/engine-<platform>/ as `build` uploaded it.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: engine-*
           path: binaries
-      # dist/reylo and dist/engine-<platform> for each of the eight; the build refuses a binary built for another platform than its package's, and one whose version, where this runner can run it, is not reylo's
+      # dist/reylo, dist/better-auth and dist/engine-<platform> for each of the eight; the build refuses a binary built for another platform than its package's, and one whose version, where this runner can run it, is not reylo's
       - run: nub scripts/build.ts --binaries binaries
 
       - name: Resolve the version
         id: version
         run: echo "version=$(nub --node -p "require('./dist/reylo/package.json').version")" >> "$GITHUB_OUTPUT"
 
-      # This job cannot publish. Every trusted publisher is stage-only, so all it can do is put a version in npm's staged queue, where it is not installable and its number is reserved; a maintainer then approves it with 2FA. A credential that reaches this workflow can therefore fill a queue and nothing else. The platform packages go first and reylo last, so that a failure part-way leaves reylo unstaged rather than staged beside a platform package it names that is not; the approval takes them oldest first, in the same order.
-      - name: Stage the platform packages and reylo on npm
+      # This job cannot publish. Every trusted publisher is stage-only, so all it can do is put a version in npm's staged queue, where it is not installable and its number is reserved; a maintainer then approves it with 2FA. A credential that reaches this workflow can therefore fill a queue and nothing else. The platform packages go before reylo, so that a failure part-way leaves reylo unstaged rather than staged beside a platform package it names that is not, and @reylosql/better-auth, which needs reylo, goes last; the approval takes them oldest first, in the same order.
+      - name: Stage every package on npm
         env:
           VERSION: ${{ steps.version.outputs.version }}
         # npm refuses a prerelease without a dist-tag, and one under `latest` would reach every `npm install reylo`, so a prerelease goes under its first identifier (0.8.0-beta.1 under `beta`) and a release under `latest`, npm's default
@@ -218,7 +221,9 @@ jobs:
           for platform in $(jq -r '.[].platform' npm/platforms.json); do
             bash .github/scripts/npm-stage-publish.sh "dist/engine-$platform" --provenance --access public ${tag[@]+"${tag[@]}"}
           done
-          bash .github/scripts/npm-stage-publish.sh dist/reylo --provenance --access public ${tag[@]+"${tag[@]}"}
+          for name in reylo better-auth; do
+            bash .github/scripts/npm-stage-publish.sh "dist/$name" --provenance --access public ${tag[@]+"${tag[@]}"}
+          done
 
       - name: Check whether npm serves every version
         id: served
@@ -226,7 +231,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           served=true
-          for name in $(jq -r '.[].platform | "@reylosql%2fengine-\(.)"' npm/platforms.json) reylo; do
+          for name in $(jq -r '.[].platform | "@reylosql%2fengine-\(.)"' npm/platforms.json) reylo @reylosql%2fbetter-auth; do
             curl -sf "https://registry.npmjs.org/$name/$VERSION" > /dev/null || served=false
           done
           echo "served=$served" >> "$GITHUB_OUTPUT"
@@ -243,16 +248,16 @@ jobs:
           {
             echo "## Staged on npm, waiting for approval"
             echo
-            for name in $(jq -r '.[].platform | "@reylosql/engine-\(.)"' npm/platforms.json) reylo; do echo "- \`$name@$VERSION\`"; done
+            for name in $(jq -r '.[].platform | "@reylosql/engine-\(.)"' npm/platforms.json) reylo @reylosql/better-auth; do echo "- \`$name@$VERSION\`"; done
             echo
             echo 'No version is installable until a maintainer approves it with 2FA. This run is now held on the `release-approval` environment, with no runner, for up to 30 days. It resumes when that deployment is approved, and `finish` then waits for npm to serve every version before it tags and releases.'
             echo
             echo '```'
-            echo "stager   # in your own terminal: a, Enter, then ONE authenticator code approves the nine versions and resumes this run"
+            echo "stager   # in your own terminal: a, Enter, then ONE authenticator code approves the ten versions and resumes this run"
             echo "stager reject 'reylo@$VERSION' '@reylosql/*@$VERSION'    # drop the staged versions and fail this run"
             echo '```'
             echo
-            echo "Without stager: read the stage ids with \`npm stage list reylo\` and \`npm stage list @reylosql/engine-<platform>\` for each of the eight platforms, then approve each with \`npm stage approve <id>\`, platform packages first; \`pnpm stage approve\` takes them in one interactive picker under a single one-time password, as does the Staged Packages tab on npmjs.com. Then approve the pending \`release-approval\` deployment on $RUN_URL."
+            echo "Without stager: read the stage ids with \`npm stage list <package>\` for each of them, then approve each with \`npm stage approve <id>\`, in the order above; \`pnpm stage approve\` takes them in one interactive picker under a single one-time password, as does the Staged Packages tab on npmjs.com. Then approve the pending \`release-approval\` deployment on $RUN_URL."
             echo
             echo "## Release notes"
             echo
@@ -296,6 +301,7 @@ jobs:
             wait_for "@reylosql/engine-$platform@$VERSION" "https://registry.npmjs.org/@reylosql%2fengine-$platform/$VERSION"
           done
           wait_for "reylo@$VERSION" "https://registry.npmjs.org/reylo/$VERSION"
+          wait_for "@reylosql/better-auth@$VERSION" "https://registry.npmjs.org/@reylosql%2fbetter-auth/$VERSION"
 
       # the public repository answers `git ls-remote` without a credential, so none is kept on disk
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

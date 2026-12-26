@@ -1,9 +1,9 @@
 // Better Auth's own adapter tests on a Reylo handle, and an empty database of a test's own.
 import { authFlowTestSuite, caseInsensitiveTestSuite, joinsTestSuite, normalTestSuite, numberIdTestSuite, testAdapter, transactionsTestSuite, uuidTestSuite } from "@better-auth/test-utils/adapter";
-import { getMigrations } from "better-auth/db/migration";
-import { Kysely } from "kysely";
-import { dialectOn, targetOf, type Handle } from "../src/dialect.ts";
+import { defineQuery } from "reylo";
+import { targetOf, type Handle } from "../src/dialect.ts";
 import { reyloAdapter } from "../src/index.ts";
+import { tables } from "../src/schema.ts";
 
 const PG = process.env.REYLO_TEST_PG!, MYSQL = process.env.REYLO_TEST_MYSQL!, SQLSERVER = process.env.REYLO_TEST_SQLSERVER!;
 for (const name of ["REYLO_TEST_PG", "REYLO_TEST_MYSQL", "REYLO_TEST_SQLSERVER"]) if (!process.env[name]) throw new Error(`${name} names no server (AGENTS.md, "Test databases")`);
@@ -44,9 +44,9 @@ export async function suites(name: string, open: () => Promise<Handle> | Handle,
     prefixTests: name,
     async runMigrations(options) {
       db = await open();
+      // The tables as `npx auth generate` writes them to schema.sql.
       const target = targetOf(db);
-      const { runMigrations } = await getMigrations(Object.assign(options, { database: { db: new Kysely<any>({ dialect: dialectOn(target, db) }), type: target.type } }));
-      await runMigrations();
+      for (const sql of (await tables(options, target)).split(/;$/m)) if (sql.trim()) await db.run(defineQuery({ dialect: target.database, sql, params: [], cardinality: "none" } as any));
     },
     // MySQL's default collation takes an upper case letter for a lower case one, so Better Auth's own tests of its adapter leave this one out there too.
     tests: [normalTestSuite(), transactionsTestSuite(), authFlowTestSuite(), numberIdTestSuite(), joinsTestSuite(), uuidTestSuite(), caseInsensitiveTestSuite(targetOf(db).database === "mysql" ? { disableTests: { "findOne - eq with mode sensitive (default) should not match different case": true } } : {})],

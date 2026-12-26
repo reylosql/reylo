@@ -7,8 +7,10 @@ import { getMigrations } from "better-auth/db/migration";
 import { Kysely } from "kysely";
 import { dialectEmpty, type Target } from "./dialect.ts";
 
-const START = "-- better-auth: written by `npx auth generate`, which replaces everything down to the next line like this";
+const START = "-- better-auth: written by `npx auth generate`, which replaces everything down to the end line";
 const END = "-- better-auth: end";
+/** The section in a file, whatever an earlier version wrote on its first line. */
+const SECTION = /^-- better-auth: (?!end$)[^]*?^-- better-auth: end$/m;
 
 /** What `npx auth generate` writes to `file`: all it holds, with the section up to date, or nothing where it is already. */
 export async function schemaFile(file: string, auth: BetterAuthOptions, target: Pick<Target, "database" | "type">) {
@@ -52,7 +54,10 @@ function lines(statement: string): string {
 /** `file` with its section holding `sql`. A new one goes first: it needs none of the app's tables, and they refer to its users. */
 export function section(file: string, sql: string): string {
   const own = `${START}\n${sql}\n${END}`;
-  const from = file.indexOf(START), to = file.indexOf(END, from);
-  if (from < 0 || to < 0) return `${own}\n${file.trim() && `\n${file.trimStart()}`}`;
-  return file.slice(0, from) + own + file.slice(to + END.length);
+  if (SECTION.test(file)) return file.replace(SECTION, () => own);
+  // A table the file has already, as `reylo migrate init` writes one from a database, would be made twice.
+  const made = (text: string) => [...text.matchAll(/^\s*create table (?:if not exists )?(?:[\w"`[\]]+\.)?["`[]?(\w+)/gim)].map(([, name]) => name!);
+  const theirs = new Set(made(file)), twice = made(sql).filter((name) => theirs.has(name));
+  if (twice.length) throw new Error(`The schema file already makes ${twice.join(", ")}, which Better Auth keeps in a section of its own: remove ${twice.length > 1 ? "them" : "it"} from the file, then run npx auth generate again.`);
+  return `${own}\n${file.trim() && `\n${file.trimStart()}`}`;
 }

@@ -1,5 +1,5 @@
 // Installs reylo as a project does, from the packages a run built, on the platform it runs on, and
-// checks that the engine installed for that platform types and runs a query: the nine packages
+// checks that the engine installed for that platform types and runs a query: the ten packages
 // published to a registry of the check's own (Verdaccio, holding nothing else), `npm install reylo`
 // in a fresh project, which must bring this platform's engine package alone, `reylo analyze` on a
 // SQLite query through the `reylo` command npm installed, a program run under the reylo/register
@@ -76,9 +76,9 @@ try {
   const npmrc = join(root, ".npmrc");
   writeFileSync(npmrc, `registry=${registry}\n//127.0.0.1:${PORT}/:_authToken=${token}\n`);
 
-  step("The nine packages, published to it");
+  step("The ten packages, published to it");
   const tarballs = readdirSync(packs).filter((f) => f.endsWith(".tgz")).sort();
-  if (tarballs.length !== 9) throw new Error(`${packs} holds ${tarballs.length} packages, not reylo and its eight engines: ${tarballs.join(", ")}`);
+  if (tarballs.length !== 10) throw new Error(`${packs} holds ${tarballs.length} packages, not reylo, its eight engines and @reylosql/better-auth: ${tarballs.join(", ")}`);
   const version = tarballs.find((f) => f.startsWith("reylo-"))!.replace(/^reylo-/, "").replace(/\.tgz$/, "");
   // npm refuses a prerelease without a dist-tag, so one goes under its first identifier, as the release stages it (0.8.0-beta.1 under beta).
   const tag = version.includes("-") ? ["--tag", version.slice(version.indexOf("-") + 1).split(".")[0]!] : [];
