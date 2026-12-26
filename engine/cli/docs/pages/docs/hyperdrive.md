@@ -2,18 +2,18 @@
 
 > How to use Reylo with Postgres or MySQL in a Cloudflare Worker through Hyperdrive. The drivers that work, the database the type check reads, and how soon a schema change shows.
 
-Reylo runs in a Worker on Postgres and MySQL through Hyperdrive, Cloudflare's connection pool. Everything on the [Postgres](https://reylo.dev/docs/postgres) and [MySQL](https://reylo.dev/docs/mysql) pages holds through it. Set up the Vite plugin as on [Cloudflare D1](https://reylo.dev/docs/d1#setup).
+Query Postgres and MySQL from a Worker through Hyperdrive, Cloudflare's connection pool. Everything on the [Postgres](https://reylo.dev/docs/postgres) and [MySQL](https://reylo.dev/docs/mysql) pages applies. Set up the Vite plugin as on [Cloudflare D1](https://reylo.dev/docs/d1#setup).
 
 | | |
 | --- | --- |
-| Postgres | `pg`, postgres.js or Drizzle Postgres, with the binding's connection string, and Drizzle over `pg` |
-| MySQL | `mysql2` or `mariadb`, with the binding's `host`, `port`, `user`, `password` and `database` |
+| Postgres | `pg`, postgres.js, or Drizzle Postgres, with the binding's connection string. Drizzle over `pg` works too |
+| MySQL | `mysql2` or `mariadb`, with the binding's `host`, `port`, `user`, `password`, and `database` |
 | The type check reads | Your development database, through [`direct_url`](https://reylo.dev/docs/configuration#direct_url), never Hyperdrive |
-| Node's APIs | `pg`, postgres.js, Drizzle Postgres, `mysql2` and `mariadb` need a compatibility date from 2026-08-04 on, or the `nodejs_compat` flag |
+| Node's APIs | Needed by `pg`, postgres.js, Drizzle Postgres, `mysql2`, and `mariadb`. Set a compatibility date of 2026-08-04 or later, or the `nodejs_compat` flag |
 
 ## Postgres
 
-Connect with the binding's connection string and close the client with `ctx.waitUntil()`:
+Connect with the binding's connection string. Close the client with `ctx.waitUntil()`:
 
 **pg**:
 
@@ -52,7 +52,7 @@ export default {
 
 ## MySQL
 
-Hyperdrive refuses prepared statements. Use the dedicated Hyperdrive entry points for [`mysql2`](https://reylo.dev/docs/mysql#mysql2) and [`mariadb`](https://reylo.dev/docs/mysql#mariadb), which write values directly into the statement:
+Hyperdrive refuses prepared statements. Use the Hyperdrive entry points for [`mysql2`](https://reylo.dev/docs/mysql#mysql2) and [`mariadb`](https://reylo.dev/docs/mysql#mariadb). They write values into the statement itself:
 
 **mysql2**:
 

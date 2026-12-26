@@ -2,7 +2,7 @@
 
 > Use Reylo with Cloudflare Durable Objects SQLite. Covers the Vite plugin, local schema setup, synchronous queries, embedded migrations, tests and blocked functions.
 
-A Durable Object's database is SQLite, so everything on the [SQLite](https://reylo.dev/docs/sqlite) page applies (for shared databases, see [Cloudflare D1](https://reylo.dev/docs/d1)).
+A Durable Object's database is SQLite, so everything on the [SQLite](https://reylo.dev/docs/sqlite) page applies. For shared databases, see [Cloudflare D1](https://reylo.dev/docs/d1).
 
 | | |
 | --- | --- |
@@ -38,8 +38,8 @@ export default defineConfig({
 
 Two notes on the setup:
 
-- Import each `.sql` file by a relative path. A path through an alias, such as a tsconfig `paths` entry, reaches the Cloudflare plugin's text rule before Reylo.
-- A Worker that only uses Durable Objects needs no `nodejs_compat` flag.
+- Import each `.sql` file by a relative path. Don't use an alias, such as a tsconfig `paths` entry. The Cloudflare plugin's text rule would load the file before Reylo.
+- A Worker that only uses Durable Objects doesn't need the `nodejs_compat` flag.
 
 ## Local database
 
@@ -59,12 +59,12 @@ reylo migrate dev
 
 About that file:
 
-- Set it in `.reylo.yaml`, not in `.env`: Wrangler loads `.env` into the Worker as secrets.
-- An object whose tables match D1's can run D1's migrations. An object with tables of its own goes in a folder [with its own `.reylo.yaml`](https://reylo.dev/docs/configuration#multiple-databases), which names a SQLite file made from that object's schema.
+- Set it in `.reylo.yaml`, not in `.env`. Wrangler loads `.env` into the Worker as secrets.
+- If an object's tables match D1's, it can run D1's migrations. If it has tables of its own, put it in a folder [with its own `.reylo.yaml`](https://reylo.dev/docs/configuration#multiple-databases). Point that file at a SQLite file made from the object's schema.
 
 ## Queries
 
-Pass the object's `ctx.storage`. Calls are synchronous, so there is no promise to await:
+Pass the object's `ctx.storage`. Calls are synchronous, so there's no promise to await:
 
 `worker.ts`:
 
@@ -105,12 +105,12 @@ insert into users (name) values (:name)
 
 On a Durable Object:
 
-- Each object is a database of its own: before its tables exist, a query fails with the database's own error.
-- The storage rounds an integer past 2^53, so Reylo throws rather than return one, even from a `BIGINT` column. A whole number from 2^53 to 2^63 in a column with no type throws too, since it may be such an integer. It can't bind a `bigint` parameter past 2^53 either. Reylo rejects one unless it's written to a `BIGINT` column.
+- Each object is its own database. Until its tables exist, queries fail with the database's own error.
+- The storage rounds integers past 2^53, so Reylo throws instead, even for a `BIGINT` column. In a column with no type, a whole number from 2^53 to 2^63 throws too, since it may be a rounded one. The storage can't bind a `bigint` parameter past 2^53 either. Reylo rejects one unless it's written to a `BIGINT` column.
 
 **Blocked functions**
 
-Durable Objects block some of SQLite's functions, such as `json_pretty` and `power`. The type check also runs each query on Cloudflare's SQLite, so a blocked function is a type error.
+Durable Objects block some of SQLite's functions, such as `json_pretty` and `power`. The type check also runs each query on Cloudflare's SQLite, so calling a blocked function is a type error.
 
 The check runs when your `package.json` has `wrangler` and its config has a SQLite-backed Durable Object:
 
@@ -144,10 +144,10 @@ export class Board extends DurableObject {
 
 How the migrations reach the object:
 
-- Reylo's bundler plugin bundles your locked migrations, in the lock's order. A bundle that never calls `migrate` leaves them out.
-- Where `reylo migrate deploy` would refuse your files, `migrate` throws the same refusal and runs nothing. A migration the lock doesn't list yet is one such case.
-- Each object runs the ones it hasn't run when it starts, each in a transaction. It records them in `__reylo_migrations`, so a deploy reaches every object the next time it runs.
-- An object that ran an edited migration or split from the bundle's history throws and runs nothing. On a rollback, where newer migrations ran after the bundle's, `migrate` warns and runs nothing instead of throwing. Queries on the older code that read what those migrations changed fail when they run.
+- Reylo's bundler plugin bundles your locked migrations, in the lock's order. If the bundle never calls `migrate`, they're left out.
+- If `reylo migrate deploy` would refuse your files, `migrate` throws the same refusal and runs nothing. An example is a migration the lock doesn't list yet.
+- When an object starts, it runs the migrations it hasn't run, each in a transaction. It records them in `__reylo_migrations`. So a deploy reaches each object the next time it runs.
+- If an object ran an edited migration, or split from the bundle's history, `migrate` throws and runs nothing. After a rollback, where the object ran newer migrations than the bundle has, `migrate` warns and runs nothing. Queries in the older code fail if they read what those migrations changed.
 
 A bundle holds one project's migrations. For an object in a folder [of its own](https://reylo.dev/docs/durable-objects#local-database), name that folder:
 
@@ -161,7 +161,7 @@ export default defineConfig({
 
 Two objects with different migrations need a Worker each.
 
-Durable Objects keep foreign keys enabled during migrations. When `reylo migrate new` rebuilds a table, it rebuilds the tables that reference it too. A hand-written table rebuild that drops a referenced table fails and rolls back, or cascades deletes and nulls under `on delete cascade` / `on delete set null`.
+Durable Objects keep foreign keys on during migrations. When `reylo migrate new` rebuilds a table, it also rebuilds the tables that reference it. A hand-written rebuild that drops a referenced table fails and rolls back. Under `on delete cascade` or `on delete set null`, it cascades the deletes or nulls instead.
 
 ## Tests
 
@@ -182,7 +182,7 @@ export default defineConfig({
 });
 ```
 
-Wrangler makes every imported `.sql` file a text module. The Vitest plugin applies that rule before any Vite plugin runs. List Wrangler's other text types so that `.sql` is left to Reylo:
+Wrangler turns every imported `.sql` file into a text module. The Vitest plugin applies that rule before any Vite plugin runs. To leave `.sql` to Reylo, list only Wrangler's other text types:
 
 `wrangler.jsonc`:
 
@@ -196,4 +196,4 @@ Wrangler makes every imported `.sql` file a text module. The Vitest plugin appli
 
 ## Without Vite
 
-Wrangler's own bundler takes no plugins: build with esbuild and Reylo's esbuild plugin, as on [Cloudflare D1](https://reylo.dev/docs/d1#without-vite). The esbuild plugin puts your migrations in the bundle too.
+Wrangler's own bundler takes no plugins. Build with esbuild and Reylo's esbuild plugin, as on [Cloudflare D1](https://reylo.dev/docs/d1#without-vite). The esbuild plugin puts your migrations in the bundle too.

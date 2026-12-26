@@ -2,7 +2,7 @@
 
 > Databases supported by Reylo, with per-dialect references for types, nullability, drivers, and edge cases on Postgres, MySQL, SQLite, ClickHouse, and SQL Server.
 
-Reylo infers query types directly from your live database across five SQL dialects. Pick a database below for supported versions and dialect rules:
+Reylo infers query types from your live database, on five SQL dialects. Pick yours for supported versions and dialect rules:
 
   - **[Postgres](https://reylo.dev/docs/postgres)**: Postgres 14 to 19, enums, domains, ranges, JSON Schema, pgvector, and 10+ drivers.
   - **[MySQL](https://reylo.dev/docs/mysql)**: MySQL 8.0 and 8.4+, MariaDB, strict SQL modes, JSON constructors, and mysql2 or PlanetScale.

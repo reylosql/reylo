@@ -3,14 +3,14 @@ title: PlanetScale
 description: How to use Reylo with PlanetScale. The drivers that run your queries, the local MySQL server the type check reads, keeping its schema in step, Insights, and PlanetScale Postgres.
 ---
 
-A PlanetScale MySQL database is MySQL, so everything on the [MySQL](/docs/mysql) page holds for it.
+A PlanetScale MySQL database is MySQL, so everything on the [MySQL](/docs/mysql) page applies.
 
 | | |
 | --- | --- |
-| Dialect | MySQL, served through Vitess; a [PlanetScale Postgres](#planetscale-postgres) database is Postgres |
+| Dialect | MySQL, served through Vitess. A [PlanetScale Postgres](#planetscale-postgres) database is Postgres |
 | What the type check reads | A MySQL 8.0.38 or later server with your schema, such as a local one |
 | Drivers | `@planetscale/database` 1.20.2 or later (not 2.0), `mysql2`, and Drizzle |
-| Schema | The migrations you deploy to PlanetScale, applied to that server too |
+| Schema | The migrations you deploy to PlanetScale. Apply them to that server too |
 | Monitoring | Insights shows the `.sql` file each query came from |
 
 <PageSchema>
@@ -27,7 +27,7 @@ create table users (
 
 ## Drivers
 
-PlanetScale takes queries over HTTP with its own driver, or over a connection with `mysql2`. Drizzle over either works too.
+Query PlanetScale over HTTP with its own driver, or over a connection with `mysql2`. Drizzle works over either.
 
 ### `@planetscale/database`
 
@@ -53,7 +53,7 @@ About the driver:
 
 - Use 1.20.2 or later. Earlier 1.x releases quote `bigint` parameters, so MySQL compares them as floats. Values from 2^53 up can then match adjacent rows.
 - Version 2.0 isn't supported, since it can't bind parameters.
-- The driver sends each query over HTTP, so it runs where there are no TCP sockets, as in [Cloudflare Workers](/docs/d1#setup).
+- The driver sends each query over HTTP, so it works without TCP sockets, as in [Cloudflare Workers](/docs/d1#setup).
 - It rounds a `FLOAT` to its shorter text, such as `1.1`. The `mysql2` driver returns its [exact value](/docs/mysql#decimals).
 
 ### `mysql2`
@@ -75,7 +75,7 @@ from users
 where id = :id
 ```
 
-PlanetScale's connection string for Node ends with an `ssl` setting, which `mysql2` reads to check the server's certificate:
+PlanetScale's connection string for Node ends with an `ssl` setting. With it, `mysql2` checks the server's certificate:
 
 ```sh title=".env"
 DATABASE_URL=mysql://…/app?ssl={"rejectUnauthorized":true}
@@ -104,7 +104,7 @@ from users
 where id = :id
 ```
 
-Write MySQL's own `ssl-mode` in the connection string, which sqlx and Reylo both read, and turn on sqlx's `tls-rustls` feature:
+Write MySQL's own `ssl-mode` in the connection string. Both sqlx and Reylo read it. Turn on sqlx's `tls-rustls` feature:
 
 ```sh title=".env"
 DATABASE_URL=mysql://…/app?ssl-mode=VERIFY_IDENTITY
@@ -149,12 +149,12 @@ direct_url: mysql://root@127.0.0.1:3306/app
 
 Why a local server:
 
-- Set it in `.reylo.yaml`, so that `DATABASE_URL` stays your app's PlanetScale connection string. Without it, the type check reads `DATABASE_URL`.
+- Set it in `.reylo.yaml`, so `DATABASE_URL` stays your app's PlanetScale connection string. Without it, the type check reads `DATABASE_URL`.
 - Your queries still run on PlanetScale, through the client you pass to `reylo()`.
 
 ## Schema
 
-Apply each migration you deploy to PlanetScale to the local server too, with the same tool:
+Apply each migration to the local server too, with the same tool you use for PlanetScale:
 
 ```sh title="Terminal"
 for file in migrations/*.sql; do
@@ -166,11 +166,11 @@ With other tools:
 
 - With Prisma or Drizzle Kit, run its [migrate command](/docs/deployment#schema) against the local server.
 - In CI, [start MySQL as a service](/docs/deployment#mysql) and apply the same migrations before the type check.
-- A host that builds before it migrates, such as Vercel, needs [a MySQL server of its own](/docs/deployment#build-before-migrate) for the build.
+- If your host builds before it migrates, as Vercel does, the build needs [a MySQL server of its own](/docs/deployment#build-before-migrate).
 
 ## Insights
 
-Each query Reylo sends ends with a [sqlcommenter](/docs/configuration#sqlcommenter) comment that names its file. PlanetScale's Insights reads it as the query's `file` tag:
+Reylo ends each query with a [sqlcommenter](/docs/configuration#sqlcommenter) comment that names its file. PlanetScale's Insights shows it as the query's `file` tag:
 
 ```sql title="What Reylo sends for queries/get_user.sql, by default"
 select id, name, email from users where id = ? /*file='queries%2Fget_user.sql'*/
@@ -178,7 +178,7 @@ select id, name, email from users where id = ? /*file='queries%2Fget_user.sql'*/
 
 ## PlanetScale Postgres
 
-A PlanetScale Postgres database is Postgres. Point `direct_url` at its direct connection on port 5432. PgBouncer on port 6432 can fail to describe a query, and [migrations](/docs/migrate/postgres) refuse it:
+A PlanetScale Postgres database is Postgres. Use its direct connection, on port 5432, as `direct_url`. PgBouncer, on port 6432, can fail to describe a query, and [migrations](/docs/migrate/postgres) refuse it:
 
 ```sh title=".env"
 # pgbouncer, for your app

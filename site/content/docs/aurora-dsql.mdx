@@ -3,14 +3,14 @@ title: Aurora DSQL
 description: Use Reylo with Amazon Aurora DSQL. Covers IAM login tokens, typing queries against a cluster, pg with a token for each connection, and migrations under DSQL's limits.
 ---
 
-Aurora DSQL is a Postgres 16, so the [Postgres](/docs/postgres) page holds for its queries.
+Aurora DSQL is Postgres 16, so everything on the [Postgres](/docs/postgres) page applies to its queries.
 
 | | |
 | --- | --- |
 | Dialect | Postgres |
 | The type check reads | The cluster's endpoint, signed in as `admin` with your AWS credentials |
 | Queries run on | `pg`, or any [Postgres driver](/docs/postgres#drivers), with an IAM token for each connection |
-| Migrations | One DDL statement per file, asynchronous index builds and constraint validation, a shadow cluster for each check |
+| Migrations | One DDL statement per file, asynchronous index builds and constraint validation, and a shadow cluster for each check |
 | Not supported | Enums, extensions, arrays in columns, `serial`, row-level security, partitions, `truncate`, event triggers |
 
 <PageSchema>
@@ -35,10 +35,10 @@ DATABASE_URL=postgres://abc123.dsql.us-east-1.on.aws/postgres
 
 What Reylo does with it:
 
-- It signs a login token for each connection, with the AWS credentials of your environment, profile or SSO session.
-- It signs in as `admin` unless the URL names another role. Another role signs with `DbConnect`, so its IAM policy needs that action.
-- It checks the cluster's certificate, since DSQL takes TLS only.
-- A password in the URL is a token you generated, and Reylo sends it as it is.
+- It signs a login token for each connection, with the AWS credentials of your environment, profile, or SSO session.
+- It signs in as `admin` unless the URL names another role. Any other role signs with `DbConnect`, so its IAM policy needs that action.
+- It checks the cluster's certificate. DSQL only takes TLS.
+- If the URL has a password, Reylo sends it as it is. Use a token you generated.
 
 To use a profile, set `AWS_PROFILE`:
 
@@ -46,11 +46,11 @@ To use a profile, set `AWS_PROFILE`:
 AWS_PROFILE=dev reylo analyze queries
 ```
 
-Reylo reads SSO and assumed-role profiles through the AWS CLI, so install it for those.
+Reylo reads SSO and assumed-role profiles through the AWS CLI. Install it to use those.
 
 ## Running queries
 
-Pass a `pg` pool whose password is a function. Each new connection then signs a fresh token:
+Pass a `pg` pool whose password is a function, so each new connection signs a fresh token:
 
 ```ts tab="main.ts"
 import { DsqlSigner } from "@aws-sdk/dsql-signer";
@@ -78,11 +78,11 @@ from users
 where id = :id
 ```
 
-DSQL closes a connection after an hour, and a pool opens another with a new token.
+DSQL closes a connection after an hour. The pool then opens another with a new token.
 
 ## Transactions
 
-DSQL's transactions are optimistic. A transaction that conflicts with another fails at its `commit`, with SQLSTATE `40001`. Retry it:
+DSQL's transactions are optimistic. If two conflict, one fails at its `commit` with SQLSTATE `40001`. Retry it:
 
 ```ts tab="main.ts"
 for (let attempt = 1; ; attempt++) {
@@ -95,20 +95,20 @@ for (let attempt = 1; ; attempt++) {
 }
 ```
 
-A transaction changes 3,000 rows at most. Split a larger write into batches.
+A transaction can change at most 3,000 rows. Split a larger write into batches.
 
-Nested transactions and `tx.try()` work as on Postgres. A [migration](#migrations) can't use savepoints, since Reylo manages its transactions.
+Nested transactions and `tx.try()` work as on Postgres. A [migration](#migrations) can't use savepoints, because Reylo manages its transactions.
 
 ## Migrations
 
-On a DSQL endpoint, Reylo Migrate works within its rules:
+On a DSQL endpoint, Reylo Migrate follows its rules:
 
-- Each file holds one DDL statement, since DSQL runs one in a transaction, with no row changed beside it. `reylo migrate new` writes a file for each.
-- An index is built with `create index async`. Each deploy waits for the build before it goes on, and a failed build fails the migration.
-- On an existing table, Reylo adds a check or foreign key with `not valid`, then runs `alter table async … validate constraint` in a separate migration unless the schema specifies `not valid`. If an existing row violates the constraint, the validation fails. The constraint still applies to new writes.
-- A column added with a default is added bare, and its default set after. The rows already in the table keep null, and the migration says so.
-- A changed trigger is replaced in place. Some changes take several files, such as renaming a trigger or changing its function with it. Until the last file runs, a write may get neither the old behavior nor the new. A comment in the first file names the table.
-- One run uses a database at a time. Each command that changes the schema or its history writes a row in `__reylo_migrations_lock` and deletes it when the run ends. A second run started meanwhile is refused without waiting.
+- **One DDL statement per file.** DSQL runs one in a transaction, with no row changed beside it. The `reylo migrate new` command writes a file for each.
+- **Indexes** are built with `create index async`. Each deploy waits for the build before it goes on. A failed build fails the migration.
+- **Checks and foreign keys** on an existing table are added with `not valid`. A separate migration then runs `alter table async … validate constraint`, unless the schema specifies `not valid`. If an existing row violates the constraint, the validation fails. The constraint still applies to new writes.
+- **A column with a default** is added bare, and its default set after. Rows already in the table keep null, and the migration says so.
+- **A changed trigger** is replaced in place. Some changes take several files, such as renaming a trigger, or changing its function with it. Until the last file runs, a write may get neither the old behavior nor the new. A comment in the first file names the table.
+- **One run uses a database at a time.** Each command that changes the schema or its history writes a row in `__reylo_migrations_lock`, and deletes it when the run ends. A second run started meanwhile is refused at once.
 
 Write an index this way in `schema.sql` too:
 
@@ -122,7 +122,7 @@ create table posts (
 create index async posts_author_idx on posts (author_id);
 ```
 
-A `schema.sql` or a migration that holds what DSQL doesn't run is refused before anything changes:
+If a `schema.sql` or a migration holds something DSQL doesn't run, Reylo refuses it before anything changes:
 
 ```terminal
 $ reylo migrate new add_events
@@ -149,32 +149,32 @@ $ reylo migrate deploy
 Nothing was changed.
 ```
 
-A killed run, such as a crash, a Ctrl-C or a cancelled CI job, leaves its row behind. There is no automatic timeout, so a slow run can never overlap the next. Once nothing else is running, free the database with [`reylo migrate release`](/docs/migrate/cli#release):
+A killed run, such as a crash, a Ctrl-C, or a cancelled CI job, leaves its row behind. There's no automatic timeout, so a slow run can never overlap the next. Once nothing else is running, free the database with [`reylo migrate release`](/docs/migrate/cli#release):
 
 ```terminal
 $ reylo migrate release
 ✓ Released this database from the run started at 2026-12-07 10:42:13 UTC on ci-runner-7 (process 4121)
 ```
 
-Reylo leaves `__reylo_migrations_lock` out alongside the migration history table.
+Reylo leaves `__reylo_migrations_lock` out of your schema, along with the migration history table.
 
 ## Shadow clusters
 
-A DSQL cluster holds one database, so each [shadow database](/docs/migrate/cli#configuration) is a cluster of its own. Reylo makes it in your cluster's region, tags it `reylo=shadow`, and deletes it when the command ends. It also creates your cluster's roles on the shadow before migrations run.
+A DSQL cluster holds one database, so each [shadow database](/docs/migrate/cli#configuration) is a cluster of its own. Reylo creates it in your cluster's region, tags it `reylo=shadow`, and deletes it when the command ends. It also creates your cluster's roles on it before migrations run.
 
-What that needs:
+What shadow clusters need:
 
-- Your AWS role may create, read, tag and delete clusters: `dsql:CreateCluster`, `dsql:GetCluster`, `dsql:TagResource` and `dsql:DeleteCluster`.
-- Each command makes two or three, and builds each `async` index in each. So `reylo migrate new` and `dev` take about two minutes, where Postgres takes seconds.
-- Clusters count against your region's quota, 20 by default.
+- **Permissions.** Your AWS role needs `dsql:CreateCluster`, `dsql:GetCluster`, `dsql:TagResource`, and `dsql:DeleteCluster`.
+- **Time.** Each command makes two or three clusters, and builds each `async` index in each. So `reylo migrate new` and `dev` take about two minutes. On Postgres, they take seconds.
+- **Quota.** Clusters count against your region's quota, 20 by default.
 
-Deploys and status checks make no shadow, so a deploy role needs `dsql:DbConnectAdmin` alone ([IAM policies](#iam-policies)).
+Deploys and status checks make no shadow. A deploy role only needs `dsql:DbConnectAdmin` ([IAM policies](#iam-policies)).
 
-Introspection writes the schema only as Reylo's own SQL, checked on a shadow cluster. It can't fall back on `pg_dump`, which DSQL refuses.
+Introspection writes the schema as Reylo's own SQL, checked on a shadow cluster. It can't fall back on `pg_dump`, which DSQL refuses.
 
 ## IAM policies
 
-Two identities touch a cluster, each with its own policy. Replace the placeholders with your region, account and cluster:
+Two identities use a cluster, each with its own policy. Replace the placeholders with your region, account, and cluster:
 
 ```json tab="Deploy"
 {
@@ -202,18 +202,18 @@ Two identities touch a cluster, each with its own policy. Replace the placeholde
 }
 ```
 
-Deploy is for a pipeline, which runs `reylo migrate deploy` and `status`. Application is for the role your code runs as, which signs in as a database role.
+Use the deploy policy for a pipeline that runs `reylo migrate deploy` and `status`. Use the application policy for the role your code runs as. It signs in as a database role.
 
 ## Database roles
 
-Each IAM role of an application maps to a database role, which an administrator makes outside the migrations:
+Each IAM role of an application maps to a database role. An administrator creates it, outside the migrations:
 
 ```sql
 create role app_read with login;
 aws iam grant app_read to 'arn:aws:iam::<account-id>:role/<application-role>';
 ```
 
-Its grants go in a migration, as on any Postgres. Each shadow cluster is given your cluster's roles before the migrations run:
+Its grants go in a migration, as on any Postgres. Each shadow cluster gets your cluster's roles before the migrations run:
 
 ```sql title="20261207120000_app_read.sql"
 grant select on users to app_read;
@@ -221,16 +221,16 @@ grant select on users to app_read;
 
 ## Limits
 
-DSQL refuses these, and so does Reylo Migrate, before any change:
+DSQL refuses these. So does Reylo Migrate, before any change:
 
 | Refused | Write instead |
 | --- | --- |
 | `serial`, `bigserial` | `bigint generated by default as identity (cache 1)` |
 | A sequence without `cache` | `cache 1`, or `cache 65536` and more |
 | `create index`, `concurrently` | `create index async` |
-| `add column` with a default, `not null`, a key or a check | `add column` bare, then `set default` in a file of its own |
+| `add column` with a default, `not null`, a key, or a check | `add column` bare, then `set default` in a file of its own |
 | `add constraint … foreign key` or `check` | Add it `not valid`, then `alter table async … validate constraint` |
-| `alter column … type` | A new column, the values copied over, the old one dropped |
+| `alter column … type` | A new column. Copy the values over, then drop the old one |
 | Arrays, ranges, geometric types, `money`, `xml`, `tsvector` | `jsonb`, or a table of its own |
 | `create type`: enums, composites, ranges | A domain, or a check |
 | A trigger on `truncate` | A trigger on `delete` |
@@ -238,8 +238,8 @@ DSQL refuses these, and so does Reylo Migrate, before any change:
 
 These work as on Postgres:
 
-- Views, domains and sequences
+- Views, domains, and sequences
 - SQL and PL/pgSQL functions and procedures
 - Triggers on tables and views
 - Identity columns and stored generated columns
-- Unique, partial and expression indexes, built `async`
+- Unique, partial, and expression indexes, built `async`
