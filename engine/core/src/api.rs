@@ -307,8 +307,8 @@ impl Column {
         Column { name: name.into(), ty, identity: None, nullable, comment: None, delimiter: None, described: None, whole: None }
     }
 
-    /// The column as the format writes it: a field of the result's record. An enum the database names is
-    /// one type in every statement, so it has every label here, whichever a test left out.
+    /// The column as the format writes it: a field of the result's record. An enum type is one
+    /// type in every statement, by its label, so it has every value here, whichever a test left out.
     pub fn descriptor(&self) -> types::Field {
         let ty = self.whole.as_ref().filter(|whole| whole.label.is_some() && whole.list().is_some()).unwrap_or(&self.ty);
         types::Field { comment: self.comment.clone(), ..types::Field::new(self.name.clone(), ty.clone(), self.nullable) }

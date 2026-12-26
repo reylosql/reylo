@@ -405,6 +405,9 @@ pub const RELATION_COLUMNS_QUERY: RelationQuery = RelationQuery::new(concat!(
 ///   or a domain over a row type. `scalars`: every type of a user's that is no row and no array (the
 ///   third column): a base type, an enum, a range, a multirange, or a domain over one of them. A
 ///   call of one argument over a row may read a column of it (`ParseFuncOrColumn`).
+/// - `enums`: every enum (the third column) no cast is from and no argument of a user's overload takes, by
+///   its own type, a domain over it or a pseudo-type: an operator over a value of one, or a cast of it, is a
+///   built-in one.
 /// - `column`: a function name (the second column) that some row type, a table's, a view's or a
 ///   composite type's, has an attribute of, or that names an OUT, INOUT or TABLE parameter of some
 ///   function, a column of the rows it returns: such a call over such a row is that column.
@@ -545,6 +548,9 @@ pub const TRUST_QUERY: &str = "WITH RECURSIVE \
     UNION ALL SELECT 'scalars', NULL, ARRAY(SELECT t.oid::pg_catalog.int8 FROM pg_catalog.pg_type t WHERE t.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid \
     AND t.typcategory OPERATOR(pg_catalog.<>) 'A'::pg_catalog.\"char\" AND (t.typtype OPERATOR(pg_catalog.=) ANY ('{b,e,r,m}'::pg_catalog.\"char\"[]) OR EXISTS (SELECT 1 FROM bases x \
     JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) x.b WHERE x.t OPERATOR(pg_catalog.=) t.oid AND b.typtype OPERATOR(pg_catalog.<>) 'c'::pg_catalog.\"char\")) ORDER BY t.oid), NULL, NULL \
+    UNION ALL SELECT 'enums', NULL, ARRAY(SELECT e.oid::pg_catalog.int8 FROM pg_catalog.pg_type e WHERE e.typtype OPERATOR(pg_catalog.=) 'e'::pg_catalog.\"char\" \
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_cast c WHERE c.castsource OPERATOR(pg_catalog.=) e.oid) \
+    AND NOT EXISTS (SELECT 1 FROM targets g WHERE g.b OPERATOR(pg_catalog.=) e.oid OR g.u OPERATOR(pg_catalog.=) ANY ('{2776,5079,3500}'::pg_catalog.oid[]) OR g.u OPERATOR(pg_catalog.=) ANY (SELECT p.u FROM pseudo p)) ORDER BY e.oid), NULL, NULL \
     UNION ALL SELECT 'column', a.attname::pg_catalog.text, NULL, NULL, NULL FROM pg_catalog.pg_attribute a \
     WHERE a.attnum OPERATOR(pg_catalog.>) '0'::pg_catalog.int2 AND NOT a.attisdropped AND a.attname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[]) \
     AND EXISTS (SELECT 1 FROM pg_catalog.pg_type t WHERE t.typrelid OPERATOR(pg_catalog.=) a.attrelid) GROUP BY a.attname \

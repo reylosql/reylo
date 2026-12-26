@@ -1,5 +1,7 @@
--- An ENUM's labels are the values its column keeps to, but for the empty string a session that isn't strict
--- stores for any other. Its comparisons take one label for another only by their case and trailing spaces.
+-- An ENUM holds one of its labels, or the empty string a session that isn't strict stores for any other. So a
+-- test that no empty string passes, an `=` or an IN, leaves the labels it names, and any other leaves the column
+-- whole and an expression over it text. Its comparisons take one label for another only by their case and
+-- trailing spaces.
 create table invoices (
   id int primary key,
   st enum('void', 'open', 'paid') not null,
@@ -14,3 +16,7 @@ insert into visits values (1, 1, 'left'), (2, null, 'right'), (3, 3, 'right');
 create view open_invoices as select id, st from invoices where st = 'open';
 create table cased (id int primary key, st enum('Open', 'Paid') not null, bin enum('open', 'OPEN', 'paid') collate utf8mb4_bin not null, near enum('é', 'x', 'y') not null, lang enum('ch', 'h', 'x') collate utf8mb4_lithuanian_ci not null);
 insert into cased values (1, 'Open', 'open', 'é', 'ch'), (2, 'Paid', 'OPEN', 'x', 'h'), (3, 'Open', 'paid', 'y', 'x');
+-- One row of each label, and one that holds none.
+create table loose (id int primary key, st enum('void', 'open', 'paid') not null);
+insert into loose values (1, 'void'), (2, 'open'), (3, 'paid');
+insert ignore into loose values (4, 'gone');

@@ -1,0 +1,1 @@
+select case st when 'void' then 1 when 'open' then 2 when 'paid' then 3 end as n, case st when 'void' then json_object('kind', st) when 'open' then json_object('kind', st, 'n', 2) when 'paid' then json_object('kind', st, 'n', 3) end as built from loose

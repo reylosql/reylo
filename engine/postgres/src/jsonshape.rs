@@ -1099,8 +1099,8 @@ impl Builder<'_> {
     }
 
     /// A CASE of `branches` that builds `shape`, NULL where it takes a NULL one: one written so, or its
-    /// missing `ELSE`, which is `ELSE NULL`. No row takes that where the `WHEN`s name every value a CHECK
-    /// lists for a column, but one the column is NULL in.
+    /// missing `ELSE`, which is `ELSE NULL`. No row takes that where the `WHEN`s name every value a column
+    /// keeps to ([`crate::implied::listed`]), but one the column is NULL in.
     fn or_null(&mut self, shape: Shape, branches: &[crate::branches::Branch]) -> Shape {
         if branches.iter().any(|branch| branch.value.is_some_and(is_null_const)) {
             return force_nullable(shape);
