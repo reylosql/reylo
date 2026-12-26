@@ -36,8 +36,35 @@ limit_one_offset.sql: at_most_one () -> { id: UInt64, name: String(UTF-8, ill-fo
 limit_subquery.sql: many () -> { id: UInt64 }
 limit_ties.sql: many () -> { id: UInt64 }
 limit_two.sql: many () -> { id: UInt64 }
-no_table.sql: many (n: UInt8) -> { one: UInt8, next: UInt16 }
+no_table.sql: one (n: UInt8) -> { one: UInt8, next: UInt16 }
+no_table_aggregate.sql: at_most_one (n: UInt8) -> { n: UInt64 }
+no_table_array_join.sql: many () -> { n: UInt8 }
+no_table_array_join_alias.sql: many () -> { next: UInt16, each: UInt8 }
+no_table_array_join_clause.sql: many () -> { x: UInt8 }
+no_table_array_join_with.sql: many () -> { next: UInt16 }
+no_table_cube.sql: many () -> { one: UInt8 }
+no_table_except.sql: many (n: UInt8) -> { n: UInt8 }
+no_table_filled.sql: many () -> { n: UInt8 }
+no_table_function.sql: many () -> { n: UInt8 }
+no_table_function_plain.sql: one (n: UInt8) -> { n: UInt16 }
+no_table_group.sql: many () -> { one: UInt8 }
+no_table_group_sets.sql: many () -> { one: UInt8 }
+no_table_having.sql: at_most_one (n: UInt8) -> { one: UInt8 }
+no_table_intersect.sql: many (n: UInt8) -> { n: UInt8 }
+no_table_joined.sql: many () -> { n: UInt8 }
+no_table_limit_given.sql: at_most_one (count: UInt64) -> { one: UInt8 }
+no_table_limit_zero.sql: at_most_one () -> { one: UInt8 }
+no_table_named.sql: one (label: String(UTF-8, ill-formed)) -> { dummy: UInt8, label: String(UTF-8, ill-formed) }
+no_table_offset.sql: at_most_one (skip: UInt64) -> { one: UInt8 }
+no_table_qualify.sql: at_most_one (n: UInt8) -> { one: UInt8 }
+no_table_scalar.sql: one () -> { oldest: UInt8?, later: UInt8 }
+no_table_setting.sql: at_most_one () -> { one: UInt8 }
+no_table_setting_offset.sql: many () -> { one: UInt8 }
+no_table_totals.sql: many () -> {  } !! reylo10: WITH TOTALS returns its totals beside the rows, and a typed result is its rows alone: write WITH ROLLUP, whose totals are rows, or select the totals in a statement of their own.
+no_table_union.sql: many () -> { n: UInt8 }
+no_table_where.sql: at_most_one (n: UInt8) -> { one: UInt8 }
+no_table_where_array_join.sql: many () -> { one: UInt8 }
 one_value.sql: one () -> { sum(balance): Decimal(39,4) } value
 subquery_condition.sql: many (p: UInt8) -> { a: Float64? }
-unused_cte_settings.sql: many () -> { n: UInt8 }
+unused_cte_settings.sql: one () -> { n: UInt8 }
 window_condition.sql: one () -> { a: UInt64 }

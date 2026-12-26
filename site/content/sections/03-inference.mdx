@@ -753,7 +753,7 @@ A unique index on an expression gives `many`.
 </Dialect>
 <Dialect value="ClickHouse">
 
-No match is a key: ClickHouse enforces no unique key, and a table's primary key is the order its rows are stored in. Only a `LIMIT 1` or an aggregate with no `GROUP BY` bounds a result ([Cardinality](/docs/clickhouse#cardinality)).
+No match is a key: ClickHouse enforces no unique key, and a table's primary key is the order its rows are stored in. Only a `LIMIT 1`, an aggregate with no `GROUP BY` or a query with no `FROM` bounds a result ([Cardinality](/docs/clickhouse#cardinality)).
 
 </Dialect>
 <Dialect value="SQL Server">

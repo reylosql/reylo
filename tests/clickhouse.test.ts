@@ -461,10 +461,12 @@ test("ClickHouse: a session's setting that adds to a describe or filters a resul
     const plain = types((await declarations(project(db.url), shapes))["shapes.sql"]!).row;
     assert.match(plain, /^\{ t: .+; arr: .+; n: .+ \}$/);
     assert.equal(types((await declarations(project(`${db.url}?ch_describe_include_subcolumns=1`), shapes))["shapes.sql"]!).row, plain);
-    // A filter every result passes may drop the one row an aggregate returns.
-    const counted = { "count.sql": "SELECT count() AS n FROM users" };
-    assert.equal(returns((await declarations(project(db.url), counted))["count.sql"]!), "one");
-    assert.equal(returns((await declarations(project(`${db.url}?ch_additional_result_filter=1`), counted))["count.sql"]!), "maybeOne");
+    // A filter every result passes may drop the one row an aggregate returns, or a query with no FROM.
+    const single = { "count.sql": "SELECT count() AS n FROM users", "next.sql": "SELECT {n:UInt8} + 1 AS next" };
+    for (const [url, rows] of [[db.url, "one"], [`${db.url}?ch_additional_result_filter=1`, "maybeOne"]] as const) {
+      const found = await declarations(project(url), single);
+      assert.deepEqual(Object.keys(single).map((name) => returns(found[name]!)), [rows, rows]);
+    }
   } finally {
     await db.drop();
   }
@@ -635,7 +637,7 @@ test("ClickHouse: a select is typed from the server's own description, nullabili
     assert.deepEqual(await on(db.client).run((await built(root, "by_day", files["by_day.sql"])), { zone: "Asia/Tokyo" }), [{ day: "2026-01-02", n: 1n }, { day: "2026-01-03", n: 1n }]);
     assert.equal(await on(db.client).run((await built(root, "more", files["more.sql"])), { more: 5 }), 7n);
     assert.deepEqual(await on(db.client).run((await built(root, "either", files["either.sql"])), {}), [{ v: "ada" }, { v: "bob" }]);
-    assert.deepEqual(await on(db.client).run((await built(root, "variant", files["variant.sql"])), {}), [{ list: [1, 2], named: { n: 1, s: null }, pair: [1, "a"], pairs: [{ key: "k", value: 1 }], listed: ["x"], small: 1 }]);
+    assert.deepEqual(await on(db.client).run((await built(root, "variant", files["variant.sql"])), {}), { list: [1, 2], named: { n: 1, s: null }, pair: [1, "a"], pairs: [{ key: "k", value: 1 }], listed: ["x"], small: 1 });
     const found = await built(root, "found", files["found.sql"]);
     assert.deepEqual(await on(db.client).run(found, { ids: [2n, 5n], other: 1 }), [{ id: 1n, found: 0, either: 1 }, { id: 2n, found: 1, either: 0 }]);
     const shown = await built(root, "shown", files["shown.sql"]);
@@ -651,7 +653,7 @@ test("ClickHouse: a select is typed from the server's own description, nullabili
     assert.doesNotMatch(out["user.sql"]!, /~standard/);
     // A wide whole number goes in as a number or a BigInt, and an array's element as null where its type says so.
     const wide = await built(root, "wide", "SELECT {ids:Array(Nullable(UInt8))} AS ids, {wide:UInt128} AS wide, {count:UInt64} AS count");
-    assert.deepEqual(await on(db.client).run(wide, { ids: [1, null], wide: 2n ** 100n, count: 3 }), [{ ids: [1, null], wide: 2n ** 100n, count: 3n }]);
+    assert.deepEqual(await on(db.client).run(wide, { ids: [1, null], wide: 2n ** 100n, count: 3 }), { ids: [1, null], wide: 2n ** 100n, count: 3n });
     // The web client reads the same bytes.
     const web = driver("@clickhouse/client-web").createClient({ url: db.address });
     try {
@@ -718,9 +720,9 @@ test("ClickHouse: a column a scalar subquery gives is typed nullable, and comes 
     const out = await declarations(root, { "first.sql": sql });
     assert.equal(types(out["first.sql"]!).row, "{ first: string | null; next: bigint | null }");
     const first = await built(root, "first", sql);
-    assert.deepEqual(await on(db.client).run(first, {}), [{ first: "ada", next: 11n }]);
+    assert.deepEqual(await on(db.client).run(first, {}), { first: "ada", next: 11n });
     await db.client.command({ query: "TRUNCATE TABLE users" });
-    assert.deepEqual(await on(db.client).run(first, {}), [{ first: null, next: 11n }]);
+    assert.deepEqual(await on(db.client).run(first, {}), { first: null, next: 11n });
   } finally {
     await db.drop();
   }
@@ -1039,7 +1041,7 @@ test("ClickHouse: a write returns no rows, and is checked against its table", { 
     // A parameter written with a cast after its name is sent as ClickHouse's own, `{name:Type}`.
     const cast = await built(root, "cast", "SELECT :n::UInt8 + 1 AS next, :s::Nullable(String) AS s");
     assert.equal(cast.sql, "SELECT {n:UInt8}::UInt8 + 1 AS next, {s:Nullable(String)}::Nullable(String) AS s");
-    assert.deepEqual(await on(db.client).run(cast, { n: 1, s: null }), [{ next: 2, s: null }]);
+    assert.deepEqual(await on(db.client).run(cast, { n: 1, s: null }), { next: 2, s: null });
     const add = await built(root, "add", files["add.sql"]);
     // The module sends its statement with the comment naming its file, which an INSERT's rows must not run into.
     // A parameter that takes NULL may be left out, and is NULL then.

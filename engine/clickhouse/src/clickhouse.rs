@@ -1000,13 +1000,15 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     } else if proven.one && defaults {
         (Cardinality::One, None)
     } else if proven.one {
-        (Cardinality::AtMostOne, Some("a setting of the session (empty_result_for_aggregation_by_empty_set, limit, offset or additional_result_filter) may drop the aggregate's one row"))
+        (Cardinality::AtMostOne, Some("a setting of the session (empty_result_for_aggregation_by_empty_set, limit, offset or additional_result_filter) may drop the one row"))
     } else if proven.aggregate {
         (Cardinality::AtMostOne, Some("an aggregate with no GROUP BY has one row, which the statement's HAVING, QUALIFY, OFFSET or LIMIT may drop"))
+    } else if proven.tableless {
+        (Cardinality::AtMostOne, Some("a query with no FROM has one row, which the statement's WHERE, HAVING, QUALIFY, OFFSET or LIMIT may drop"))
     } else if proven.at_most_one {
         (Cardinality::AtMostOne, Some("its LIMIT of 1 bounds the rows, and nothing says one is there"))
     } else {
-        (Cardinality::Many, Some("ClickHouse enforces no unique key, so only a LIMIT of 1 or an aggregate with no GROUP BY bounds a result"))
+        (Cardinality::Many, Some("ClickHouse enforces no unique key, so only a LIMIT of 1, an aggregate with no GROUP BY or a query with no FROM bounds a result"))
     };
     typed.columns = columns;
     typed.cardinality = cardinality;
