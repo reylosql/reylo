@@ -2,7 +2,7 @@
 
 > Compare Reylo with Prisma Client and Prisma Migrate, then adopt Reylo alongside Prisma or move your queries and migrations incrementally.
 
-Prisma 7 generates a client from `schema.prisma`, while [Reylo](https://reylo.dev/) skips codegen and types `.sql` files directly. See [all comparisons](https://reylo.dev/docs/compare):
+Prisma 7 generates a client from `schema.prisma`. [Reylo](https://reylo.dev/) types `.sql` files directly, with no codegen. See [all comparisons](https://reylo.dev/docs/compare):
 
 | Capability | Reylo | Prisma 7 |
 | --- | --- | --- |
@@ -14,7 +14,7 @@ Prisma 7 generates a client from `schema.prisma`, while [Reylo](https://reylo.de
 
 ## Migrating from Prisma
 
-Run a database driver alongside Prisma Client to migrate to [Reylo](https://reylo.dev/) without a full rewrite. Follow these steps in order:
+Run a database driver beside Prisma Client, and move to [Reylo](https://reylo.dev/) without a full rewrite. Follow these steps in order:
 
 1. **Install Reylo alongside Prisma Client.** Open a native driver pool against the same `DATABASE_URL` ([Setup](https://reylo.dev/docs/prisma#setup)).
 2. **Move Prisma-only schema rules into SQL.** Retype `timestamp(3)` columns and add SQL defaults and triggers before converting writes ([Schema](https://reylo.dev/docs/prisma#schema)).
@@ -77,7 +77,7 @@ If you convert queries with a coding agent, install Reylo's skills:
 npx skills add https://github.com/reylosql/reylo/tree/release --skill reylo --skill reylo-migrate
 ```
 
-With `pg`, attach an `error` listener to the pool. Prisma's adapter attached one for you, and without it Node exits when an idle connection drops:
+With `pg`, attach an `error` listener to the pool. Prisma's adapter attached one for you. Without it, Node exits when an idle connection drops:
 
 `db.ts`:
 
@@ -93,15 +93,15 @@ pool.on("error", (err) => {
 export const db = reylo(pool);
 ```
 
-Give any folder skipped by `tsconfig.json` its own `tsconfig` so its `.sql` imports are type-checked.
+If `tsconfig.json` skips a folder, give the folder its own `tsconfig`, so its `.sql` imports are type-checked.
 
 ## Queries
 
-Each Prisma Client call becomes a `.sql` file that runs in one round trip. Reylo infers its parameters, columns and cardinality from your live database.
+Each Prisma Client call becomes a `.sql` file that runs in one round trip. Reylo infers its parameters, columns, and cardinality from your live database.
 
 ### Single rows and cardinality
 
-Reylo infers each statement's [cardinality](https://reylo.dev/docs?example=unique-keys#inference) from primary keys, unique constraints and `returning` clauses:
+Reylo infers each statement's [cardinality](https://reylo.dev/docs?example=unique-keys#inference) from primary keys, unique constraints, and `returning` clauses:
 
 | Prisma Client | SQL | Reylo `.run()` |
 | --- | --- | --- |
@@ -214,7 +214,7 @@ Cast `count(*)` to `::int` for a `number` instead of a `bigint`. For a display `
 
 ### Dynamic filters and text search
 
-Pass optional `where` filters as one typed JSON parameter ([Dynamic filtering](https://reylo.dev/docs/typescript/dynamic-queries)). Unlike Prisma's `startsWith`, Postgres's `starts_with()` treats `_` and `%` literally instead of as wildcards:
+Pass optional `where` filters as one typed JSON parameter ([Dynamic filtering](https://reylo.dev/docs/typescript/dynamic-queries)). Postgres's `starts_with()` takes `_` and `%` literally. In Prisma's `startsWith`, they're wildcards:
 
 **Prisma**:
 
@@ -324,7 +324,7 @@ Queries on your `pg` pool run outside Prisma's `$transaction`, so convert every 
 
 ## Schema
 
-Prisma Client enforces four behaviors in JavaScript that Postgres never sees. Move each one into SQL before converting writes that depend on it:
+Prisma Client does four things in JavaScript that Postgres never sees. Move each one into SQL before you convert writes that depend on it:
 
 | Prisma Client | In `schema.sql` |
 | --- | --- |
@@ -370,12 +370,12 @@ alter table users alter column "createdAt" set default current_timestamp;
 alter table users alter column "updatedAt" type timestamp with time zone;
 ```
 
-Details of this migration:
+About this migration:
 
 - **In UTC, no value moves and no row is rewritten.** Postgres converts `timestamp` in the session zone, which matches the UTC values Prisma wrote.
 - **Use plain `timestamptz`.** Using `timestamptz(3)` forces a full table rewrite.
 - **Alter one table per migration.** Altering several tables in one transaction holds locks across all of them and can deadlock live writes.
-- **Indexes on the column rebuild under a lock.** Setting `set maintenance_work_mem = '256MB'` beforehand speeds up index rebuilds on large tables.
+- **Indexes on the column rebuild under a lock.** To speed that up on a large table, run `set maintenance_work_mem = '256MB'` first.
 
 ### Update triggers
 
@@ -406,7 +406,7 @@ if current_setting('app.keep_updated_at', true) = 'on' then return new; end if;
 
 ### Text arrays
 
-Prisma Client treats `String[]` as non-null and throws on `NULL` elements, while Postgres allows both. If only one query reads the column, `coalesce(tags, '{}')` avoids backfilling the whole table.
+Prisma Client treats `String[]` as non-null, and throws on a `NULL` element. Postgres allows both. If only one query reads the column, `coalesce(tags, '{}')` avoids backfilling the whole table.
 
 To enforce non-null arrays in Postgres, create an empty data migration for the backfill first:
 
@@ -439,7 +439,7 @@ create table users (
 );
 ```
 
-Reylo Migrate splits the migration in two so neither blocks writes while validating rows:
+Reylo Migrate splits the migration in two, so neither blocks writes while it validates rows:
 
 ```terminal
 $ reylo migrate new tags_not_null
@@ -465,20 +465,20 @@ $ reylo migrate init
 $ reylo migrate history push --url $PROD_URL
 ```
 
-Run `history push` on staging and every other database too. It refuses any database whose schema differs from `init.sql` and skips `_prisma_migrations` automatically.
+Run `history push` on staging and every other database too. It refuses any database whose schema differs from `init.sql`, and leaves out `_prisma_migrations`.
 
 Then retire Prisma Migrate:
 
 - **Delete `prisma/migrations`** and remove `prisma migrate` from CI and deploy scripts.
-- **Keep `schema.prisma` in step** while Prisma Client still runs by running `prisma db pull` and `prisma generate` after migrations.
+- **Keep `schema.prisma` in step** while Prisma Client still runs. After each migration, run `prisma db pull` and `prisma generate`.
 - **Drop `_prisma_migrations`** on each database once nothing reads it (`drop table if exists _prisma_migrations;`).
 
 ### Keeping Prisma Migrate
 
 Keep `schema.prisma` and run `prisma migrate deploy` anywhere a workflow runs `reylo migrate deploy`:
 
-- **Declare schema fixes in `schema.prisma`.** Use `@db.Timestamptz` for timestamps and `@default(dbgenerated("(gen_random_uuid())::text"))` for generated ids, written as Postgres prints it so drift checks pass.
-- **Write triggers, checks and `set time zone 'UTC';` by hand** with `prisma migrate dev --create-only`.
+- **Declare schema fixes in `schema.prisma`.** Use `@db.Timestamptz` for timestamps, and `@default(dbgenerated("(gen_random_uuid())::text"))` for generated IDs. Write that default as Postgres prints it, so drift checks pass.
+- **Write triggers, checks, and `set time zone 'UTC';` by hand** with `prisma migrate dev --create-only`.
 
 Add a CI check so new `DateTime` fields don't slip in without `@db.Timestamptz`:
 
@@ -491,7 +491,7 @@ Add a CI check so new `DateTime` fields don't slip in without `@db.Timestamptz`:
 
 Every environment that type-checks or builds needs a migrated database.
 
-In [CI](https://reylo.dev/docs/deployment), start Postgres and apply migrations before running `tsc --noEmit --runExternalCode`. On build-before-deploy hosts like [Vercel](https://reylo.dev/docs/vercel), run the build inside a dry run of the deploy:
+In [CI](https://reylo.dev/docs/deployment), start Postgres and apply migrations before you run `tsc --noEmit --runExternalCode`. On a host that builds before it deploys, like [Vercel](https://reylo.dev/docs/vercel), run the build inside a dry run of the deploy:
 
 `package.json`:
 
@@ -511,17 +511,17 @@ Both the type check and Reylo Migrate read [`direct_url`](https://reylo.dev/docs
 direct_url: ${DATABASE_URL_UNPOOLED}
 ```
 
-With Prisma Migrate on a [build-before-migrate host](https://reylo.dev/docs/deployment#build-before-migrate), migrate a temporary database and point `direct_url` at it. Because built queries keep the types they compiled against, add new columns before dropping or retyping old ones. On Postgres, a retyped column triggers a `REYLO_COLUMN_RETYPED` warning and sets `changed` on [`reylo:query`](https://reylo.dev/docs/typescript/observability#schema-drift).
+With Prisma Migrate on a [build-before-migrate host](https://reylo.dev/docs/deployment#build-before-migrate), migrate a temporary database and point `direct_url` at it. A built query keeps the types it was compiled with, so add new columns before you drop or retype old ones. On Postgres, a retyped column triggers a `REYLO_COLUMN_RETYPED` warning, and sets `changed` on [`reylo:query`](https://reylo.dev/docs/typescript/observability#schema-drift).
 
 ## Subtle differences
 
-TypeScript can't catch these runtime differences, so audit converted code for each one:
+These differences appear only at run time, so TypeScript can't catch them. Check converted code for each:
 
 | Pattern | What to watch for |
 | --- | --- |
-| Comparing timestamps as strings | Reylo returns 6-digit UTC strings, while `toISOString()` writes 3 digits and misorders against them. Compare `Date.parse()` or sort in SQL |
+| Comparing timestamps as strings | Reylo returns UTC strings with 6 digits. JavaScript's `toISOString()` writes 3, so the two don't sort correctly together. Compare `Date.parse()` or sort in SQL |
 | Passing timestamps through `Date` | Postgres keeps microseconds, so rounding through `Date` breaks `> :since` cursors. Pass back the string `.run()` returned |
-| Timestamps inside JSON | A `timestamptz` inside `jsonb_build_object()` uses the session offset, while columns end in `"Z"`. Compare `Date.parse()` or sort in SQL |
-| Sorting an enum column | An enum sorts by declaration order, while `::text` sorts alphabetically. Keep or add `::text` intentionally |
+| Timestamps inside JSON | A `timestamptz` inside `jsonb_build_object()` uses the session offset. Columns end in `"Z"`. Compare `Date.parse()` or sort in SQL |
+| Sorting an enum column | An enum sorts by declaration order. With `::text`, it sorts alphabetically. Keep or add `::text` intentionally |
 | Truthy check on array results | Writing `if (!rows)` on `Row[]` compiles and is always false. Check `rows.length === 0` or enable `no-unnecessary-condition` |
-| Catching database errors | Prisma throws `PrismaClientKnownRequestError` with codes like `"P2002"`, while `.run()` throws the driver's own error (such as `"23505"` on `pg`). Checks for `PrismaClientKnownRequestError` or `"P2002"` stop matching; inspect the driver error directly or use [`.try()`](https://reylo.dev/docs/typescript/api#try) for uniform error fields |
+| Catching database errors | Prisma throws `PrismaClientKnownRequestError` with codes like `"P2002"`. Reylo's `.run()` throws the driver's own error (such as `"23505"` on `pg`). So checks for `PrismaClientKnownRequestError` or `"P2002"` stop matching. Check the driver's error directly, or use [`.try()`](https://reylo.dev/docs/typescript/api#try) for uniform error fields |

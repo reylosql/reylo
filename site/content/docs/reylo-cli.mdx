@@ -34,11 +34,11 @@ mise use -g reylo
 docker run --rm -v "$PWD:/work" ghcr.io/reylosql/reylo migrate status
 ```
 
-Pin a specific release in `mise.toml`, with `REYLO_VERSION` on the install scripts, or via a Docker image tag. Run `reylo --help` or `reylo <command> --help` for the full flag list.
+To pin a release, set it in `mise.toml`, set `REYLO_VERSION` for the install scripts, or use a Docker image tag. For every flag, run `reylo --help` or `reylo <command> --help`.
 
 ## `reylo run`
 
-Runs SQL on your database as written, outside any migration history. It executes inline statements first, then each `--file`, in order:
+Runs SQL on your database as written, outside any migration history. It runs inline statements first, then each `--file`, in order:
 
 ```terminal
 $ reylo run 'alter table users add column bio text'
@@ -75,11 +75,11 @@ $ reylo run --format jsonl 'select id, email, bio from users'
 
 Each value is the database's own text, so numbers are strings and binary data is hex after `\x`. A `NULL` is `null`.
 
-On a missing SQLite file, `reylo run` refuses rather than creating an empty database. It also refuses SQLite scripts with embedded NUL bytes or unbound parameters before running any statement.
+If a SQLite file is missing, `reylo run` refuses, and doesn't create an empty database. It also refuses a SQLite script with a NUL byte or an unbound parameter, before it runs any statement.
 
 ## `reylo play`
 
-Serves a local query editor that analyzes queries against your database at every keystroke without running them. Unlike builds, it never falls back to `reylo/.cache/` when the database is unreachable.
+Serves a local query editor. It analyzes each query on your database as you type, without running it. If the database is unreachable, it doesn't fall back to `reylo/.cache/` the way a build does.
 
 Pass `--port` to change the default port 4983, or `--no-open` for scripts and agents reading its JSON API:
 
@@ -113,7 +113,7 @@ Each field of the result:
 | `$schema` | The format's version, as the URL of its JSON Schema |
 | `dialect` | The database, and its server's version |
 | `sql` | The statement as the database runs it, with native placeholders |
-| `binds` | Parameter name for each `?` in `sql`; present only when a MySQL or SQLite parameter repeats |
+| `binds` | Parameter name for each `?` in `sql`. Present only when a MySQL or SQLite parameter repeats |
 | `kind` | What the statement does: `select`, `insert`, `update`, `delete`, `merge`, or `other` |
 | `comment` | The comment before the statement |
 | `params` | Each parameter's name and [type](/docs/typedefs) |
@@ -163,7 +163,7 @@ A statement the database refuses prints its error on stderr, and the command exi
 {{$ reylo analyze queries/broken.sql > /dev/null}}
 ```
 
-If Reylo cannot reach the database or read the input, it exits with 2.
+If Reylo can't reach the database or read the input, it exits with 2.
 
 Unindexed filters, joins, and foreign key checks print a warning on stderr without changing stdout or the exit code:
 
@@ -173,7 +173,7 @@ Unindexed filters, joins, and foreign key checks print a warning on stderr witho
 
 ### CLI piping
 
-For lightweight scripts that only need queries, pipe `reylo analyze` into your command. When reading several files, each line is one JSON descriptor with `file` set:
+If a script only needs queries, pipe `reylo analyze` into it. With several files, each line is one JSON descriptor with `file` set:
 
 ```sh
 reylo analyze 'queries/**/*.sql' | python3 scripts/codegen.py
@@ -203,14 +203,14 @@ How `analyze()` behaves:
 
 - **Configuration.** Reads `direct_url` from `.reylo.yaml` or `DATABASE_URL`, along with `allow_untyped_params`. Pass `url` to override it.
 - **Live connections.** Calls with the same URL share one connection, and each call reads the current schema afresh.
-- **Diagnostics.** A refused statement returns empty `result.columns` and reports errors in `diagnostics`. Each entry holds `message`, `start`, and `end`, with database `code` when present. The promise rejects only when Reylo cannot connect or analyze.
+- **Diagnostics.** A refused statement returns empty `result.columns` and reports errors in `diagnostics`. Each entry holds `message`, `start`, and `end`, and the database's `code` if there is one. The promise rejects only when Reylo can't connect or analyze.
 - **Bundle size.** Apps that never import `analyze()` bundle none of it.
 
 ## `reylo agent`
 
-Reads bundled docs and agent skills offline for the installed `reylo` version.
+Reads the docs and agent skills bundled with your `reylo` version, offline.
 
-No network request is made. List the bundled docs, or pass `--list` or `--toc` for the table of contents alone:
+List the docs, or pass `--list` or `--toc` for the table of contents alone:
 
 ```sh
 reylo agent docs
@@ -224,7 +224,7 @@ reylo agent docs --page /docs/postgres
 reylo agent docs --page migrate/usage
 ```
 
-The `--page` flag also accepts `.md` paths and full `reylo.dev` URLs like `https://reylo.dev/docs/postgres`. Any `#fragment` is stripped.
+The `--page` flag also takes `.md` paths and full `reylo.dev` URLs, like `https://reylo.dev/docs/postgres`. It ignores any `#fragment`.
 
 List the bundled skills and reference files, or pass `--list` or `--toc` for the list alone:
 
@@ -269,7 +269,7 @@ The `reylo/` prefix is optional for references (`reylo agent skill references/ru
 
 ## More commands
 
-Dedicated pages cover the rest of the `reylo` CLI:
+The other commands have their own pages:
 
 | Command | Purpose |
 | --- | --- |

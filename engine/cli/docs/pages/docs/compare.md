@@ -2,7 +2,7 @@
 
 > How Reylo compares with Prisma, Drizzle, Kysely, TypeORM, sqlc, sqlx, PgTyped, Prisma TypedSQL, SafeQL, TypeSQL, Atlas, Flyway, and Liquibase.
 
-Every mark comes from real runs; hover a mark or row name for details:
+Every mark comes from a real run. Hover over a mark or a row name for details.
 
   - **[Drizzle](https://reylo.dev/docs/drizzle)**: Live database SQL inference vs Drizzle's TypeScript schema, sharing connections, and migrating.
   - **[Prisma](https://reylo.dev/docs/prisma)**: Zero-codegen SQL files vs Prisma Client, nested JSON fetching, and moving off Prisma Migrate.
@@ -51,7 +51,7 @@ SQL-first tools infer types from `.sql` files or tagged templates using codegen,
 
 ## Migration tools
 
-Declarative schema diffing and migration safety compared across [Reylo Migrate](https://reylo.dev/docs/migrate) and other migration tools:
+How [Reylo Migrate](https://reylo.dev/docs/migrate) and other migration tools compare on schema diffing and migration safety:
 
 | | Reylo Migrate | [Prisma 7](https://www.prisma.io/orm) | [Prisma 8](https://docs.prisma.io/docs/orm/v8) | [Atlas Pro](https://atlasgo.io) | [Drizzle Kit](https://orm.drizzle.team/docs/kit-overview) | [Flyway](https://github.com/flyway/flyway) | [pg-delta](https://github.com/supabase/pg-toolbelt/tree/main/packages/pg-delta) | [Liquibase](https://www.liquibase.com) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |

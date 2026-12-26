@@ -6,7 +6,7 @@ Reylo's type check and build read your schema from a live database. Pick a frame
 
 ## Frameworks and runtimes
 
-Guides for wiring Reylo's build plugin into your app runtime:
+How to set up Reylo's build plugin in your framework or runtime:
 
   - **[Next.js](https://reylo.dev/docs/nextjs)**: App Router config wrapper, server-only SQL imports, and build-time type checking.
   - **[Cloudflare Hyperdrive](https://reylo.dev/docs/hyperdrive)**: Pooled Postgres and MySQL connections inside Cloudflare Workers.
@@ -63,7 +63,7 @@ jobs:
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
 ```
 
-Then apply your schema, and run the type check, the build and your tests:
+Then apply your schema, and run the type check, the build, and your tests:
 
 **TypeScript**, `.github/workflows/ci.yml`:
 
@@ -188,7 +188,7 @@ jobs:
 
 ## SQLite
 
-SQLite needs no service: build the database file in a step.
+SQLite needs no service. Build the database file in a step:
 
 `.github/workflows/ci.yml`:
 
@@ -220,7 +220,7 @@ steps:
   - run: npm run build
 ```
 
-The type check reads the local SQLite file named by [`direct_url`](https://reylo.dev/docs/d1#local-database), so CI needs no Cloudflare account (the same workflow applies to [Durable Objects](https://reylo.dev/docs/durable-objects)).
+The type check reads the local SQLite file named by [`direct_url`](https://reylo.dev/docs/d1#local-database), so CI needs no Cloudflare account. The same workflow applies to [Durable Objects](https://reylo.dev/docs/durable-objects).
 
 ## Build-before-migrate hosts
 
@@ -231,7 +231,7 @@ reylo migrate deploy --dry-run -- next build
 reylo migrate deploy
 ```
 
-The dry run replays your database's migrations and the pending ones into a shadow database, which is dropped when the build exits. A deploy the dry run refuses fails the build before it starts. Where your database's role can't create databases, set [`shadow_url`](https://reylo.dev/docs/configuration#shadow_url).
+The dry run replays your database's migrations and the pending ones into a shadow database, which is dropped when the build exits. If the dry run refuses the deploy, the build fails before it starts. If your database's role can't create databases, set [`shadow_url`](https://reylo.dev/docs/configuration#shadow_url).
 
 With another migration tool, build against a database of your own:
 
@@ -241,37 +241,37 @@ With another migration tool, build against a database of your own:
 4. Drop it.
 5. Migrate your deployment's own database.
 
-[Vercel](https://reylo.dev/docs/vercel), [Render](https://reylo.dev/docs/render), [Railway](https://reylo.dev/docs/railway) and [Fly.io](https://reylo.dev/docs/fly) all build first.
+[Vercel](https://reylo.dev/docs/vercel), [Render](https://reylo.dev/docs/render), [Railway](https://reylo.dev/docs/railway), and [Fly.io](https://reylo.dev/docs/fly) all build first.
 
 Pages the build prerenders still query production, before it's migrated. Render a page that reads a new column on each request.
 
 ## Offline builds and cache
 
-Reylo caches each query's database analysis in `reylo/.cache/`, never rows or query results. Offline, Reylo checks exact SQL against that cache and warns you, but it cannot tell if your schema changed:
+Reylo caches its analysis of each query in `reylo/.cache/`, never rows or query results. Offline, it looks up your exact SQL there. It can't tell if your schema changed, so it warns you:
 
 ```text
 reylo: cannot connect to the database at localhost:5432/app (DATABASE_URL in .env): connection refused; building from reylo/.cache/, analyzed 2026-11-07
 ```
 
-Suppose `select email from users` is cached while `email` is `NOT NULL`, and a later migration allows `NULL`. A live check catches that change, while an offline build of the same SQL still compiles with non-nullable types. Offline fallback also appears in query hovers.
+Suppose `select email from users` is cached while `email` is `NOT NULL`, and a later migration allows `NULL`. A live check catches that change. An offline build of the same SQL still compiles, with non-nullable types. Query hovers show the offline fallback too.
 
-Reylo chooses cache entries from your resolved URL (`direct_url` precedes `DATABASE_URL` and `.env`):
+Which entries Reylo reads depends on your URL (`direct_url` comes before `DATABASE_URL` and `.env`):
 
-- **Exact entry match:** Reylo matches offline reads on SQL text and dialect, plus the engine fingerprint and format. If no entry matches, the build fails.
-- **Reachable database:** Reylo reuses a cached analysis when the live schema fingerprint matches, including after a reverted migration. Otherwise Reylo re-analyzes. Rejected SQL, bad config, or login errors fail instead of falling back.
-- **No URL set:** Reylo reads the newest compatible entry per statement, which may come from different databases.
-- **Unreachable server:** When a server URL is unreachable, Reylo reads only entries cached for that same database.
-- **Missing SQLite file:** If a SQLite file is missing, Reylo checks its entry first, then the newest compatible entry from another path. Passing `--url` to the CLI disables cross-path fallback.
+- **Exact entry match:** Offline, an entry must match the SQL text, the dialect, the engine's fingerprint, and the format. If none does, the build fails.
+- **Reachable database:** Reylo reuses a cached analysis if the live schema's fingerprint matches, even after a reverted migration. If not, it analyzes the query again. Rejected SQL, a bad config, or a login error fails the build, with no fallback to the cache.
+- **No URL set:** Reylo reads the newest compatible entry for each statement, so entries may come from different databases.
+- **Unreachable server:** If a server's URL is unreachable, Reylo reads only the entries cached for that same database.
+- **Missing SQLite file:** Reylo tries that file's entry first, then the newest compatible entry from another path. If you pass `--url` to the CLI, it doesn't try other paths.
 
-Fresh hosts have no git-ignored `reylo/.cache/`, so [run the build on a deploy dry run](https://reylo.dev/docs/deployment#build-before-migrate) instead.
+A fresh host has no `reylo/.cache/`, since git ignores it. There, [run the build on a deploy dry run](https://reylo.dev/docs/deployment#build-before-migrate) instead.
 
-To validate migrations in [CI](https://reylo.dev/docs/deployment#github-actions), point the job at a migrated database. Export `REYLO_REQUIRE_LIVE=1` to fail when Reylo cannot check the database:
+To check migrations in [CI](https://reylo.dev/docs/deployment#github-actions), point the job at a migrated database. Export `REYLO_REQUIRE_LIVE=1` to fail when Reylo can't check the database:
 
 ```sh
 REYLO_REQUIRE_LIVE=1 tsc --noEmit --runExternalCode
 ```
 
-Export this variable in the process environment instead of `.env` or `.reylo.yaml`. Only 0 and 1 are valid, with 0 as the default. It covers TypeScript checks and builds, Rust macros and build scripts, and both generators. You can still keep `reylo/.cache/` across runs when the schema matches.
+Set it in the process environment, not in `.env` or `.reylo.yaml`. Only 0 and 1 are valid. The default is 0. It covers TypeScript checks and builds, Rust macros and build scripts, and both generators. You can still keep `reylo/.cache/` across runs when the schema matches.
 
 Running `reylo analyze` checks `.sql` files (or `--sql` and stdin) against a live database.
 

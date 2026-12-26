@@ -37,9 +37,9 @@ const db = await connect(`tenants/${id}.db`);
 const ran = await migrate(db); // [] once the file is current
 ```
 
-Each file tracks its own history and updates on demand:
+Each file keeps its own history, and updates when you call `migrate(db)`:
 
-- **Per-file history:** Each database records applied migrations in `__reylo_migrations` and runs only pending ones. A migration commits with its history row, so a failure leaves the file unchanged and retries on the next open.
+- **Per-file history:** Each database records the migrations it ran in `__reylo_migrations`, and runs only pending ones. A migration commits with its history row. If one fails, it rolls back, and the next open tries it again. Any that ran before it stay applied.
 - **One schema, many files:** Write and lock migrations against a single development file with `reylo migrate new` and `reylo migrate dev` ([Reylo Migrate](/docs/migrate)).
-- **No CLI binary at run time:** The preview [programmatic API](/docs/migrate/sqlite#programmatic-api) runs in WebAssembly on Node, Bun, and Deno. Reylo's [bundler plugins](/docs/migrate/sqlite#bundler-integration) embed locked migrations in your bundle, while unbundled apps read `reylo/` from disk.
-- **Cloudflare Durable Objects:** Giving each tenant a Durable Object follows the same pattern. Call `migrate(ctx.storage)` in the constructor ([Durable Objects](/docs/durable-objects#migrations)).
+- **No CLI binary at run time:** The preview [programmatic API](/docs/migrate/sqlite#programmatic-api) runs in WebAssembly on Node, Bun, and Deno. Reylo's [bundler plugins](/docs/migrate/sqlite#bundler-integration) embed your locked migrations in the bundle. Unbundled apps read `reylo/` from disk.
+- **Cloudflare Durable Objects:** A Durable Object for each tenant works the same way. Call `migrate(ctx.storage)` in the constructor ([Durable Objects](/docs/durable-objects#migrations)).

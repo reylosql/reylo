@@ -2,7 +2,7 @@
 
 > Compare Reylo with Drizzle ORM and Drizzle Kit, then adopt Reylo incrementally on your existing Drizzle connection or move migrations to Reylo Migrate.
 
-Drizzle types queries from a TypeScript schema, while [Reylo](https://reylo.dev/) infers types from your live database. See [all comparisons](https://reylo.dev/docs/compare):
+Drizzle types queries from a TypeScript schema. [Reylo](https://reylo.dev/) infers types from your live database. See [all comparisons](https://reylo.dev/docs/compare):
 
 | Capability | Reylo | Drizzle |
 | --- | --- | --- |
@@ -14,7 +14,7 @@ Drizzle types queries from a TypeScript schema, while [Reylo](https://reylo.dev/
 
 ## Migrating from Drizzle
 
-Wrap your Drizzle `db`, `tx`, or nested savepoint with `reylo()` to migrate incrementally without replacing your database client. Follow these steps in order:
+Wrap your Drizzle `db`, `tx`, or nested savepoint with `reylo()`, and move your queries over as you go. You keep your database client. Follow these steps in order:
 
 1. **Install Reylo alongside Drizzle.** Keep your existing Drizzle `db` connection and driver ([Setup](https://reylo.dev/docs/drizzle#setup)).
 2. **Convert queries into `.sql` files incrementally.** Wrap `db` or `tx` with `reylo()` so Drizzle and Reylo queries share transactions ([Queries](https://reylo.dev/docs/drizzle#queries)).
@@ -126,7 +126,7 @@ If you convert queries with a coding agent, install Reylo's skills:
 npx skills add https://github.com/reylosql/reylo/tree/release --skill reylo --skill reylo-migrate
 ```
 
-Import the `reylo()` of the driver under Drizzle, such as `reylo/adapters/pg` for `drizzle-orm/node-postgres`. Reylo runs on Drizzle connections across Postgres, MySQL and SQLite:
+Import the `reylo()` for the driver under Drizzle, such as `reylo/adapters/pg` for `drizzle-orm/node-postgres`. Reylo runs on Drizzle connections to Postgres, MySQL, and SQLite:
 
 | Database | Supported Drizzle drivers | Transactions |
 | --- | --- | --- |
@@ -159,15 +159,15 @@ values (:id, :email)
 returning id, email, active
 ```
 
-Give any folder skipped by `tsconfig.json` its own `tsconfig` so its `.sql` imports are type-checked.
+If `tsconfig.json` skips a folder, give the folder its own `tsconfig`, so its `.sql` imports are type-checked.
 
 ## Queries
 
-Each Drizzle query becomes a `.sql` file whose parameters, columns and cardinality Reylo infers from your live database. The examples below use Postgres; SQLite differences are under [SQLite](https://reylo.dev/docs/drizzle#sqlite).
+Each Drizzle query becomes a `.sql` file. Reylo infers its parameters, columns, and cardinality from your live database. The examples below use Postgres. SQLite's differences are under [SQLite](https://reylo.dev/docs/drizzle#sqlite).
 
 ### Single rows and cardinality
 
-Drizzle returns arrays from `select()` and `.returning()`, and `T | undefined` from `findFirst()`. Reylo infers each statement's [cardinality](https://reylo.dev/docs?example=unique-keys#inference) directly:
+Drizzle returns arrays from `select()` and `.returning()`, and `T | undefined` from `findFirst()`. Reylo infers each statement's [cardinality](https://reylo.dev/docs?example=unique-keys#inference):
 
 **Drizzle**:
 
@@ -201,7 +201,7 @@ where id = :id
 } | null
 ```
 
-How each statement's return shape maps from Drizzle to Reylo:
+What each statement returns in Drizzle and in Reylo:
 
 | Statement | Drizzle | Reylo `.run()` |
 | --- | --- | --- |
@@ -210,7 +210,7 @@ How each statement's return shape maps from Drizzle to Reylo:
 | `insert … values (…) returning`, or `on conflict do update returning` | `Row[]` | `Row` |
 | `insert … on conflict do nothing returning` | `Row[]` | `Row \| null` |
 | `update` or `delete` by key with `returning` | `Row[]` | `Row \| null` |
-| Multi-row `select`, `update` or `delete` with `returning` | `Row[]` | `Row[]` |
+| Multi-row `select`, `update`, or `delete` with `returning` | `Row[]` | `Row[]` |
 | Write without `returning` | Driver result | `void` |
 
 ### Nested relations
@@ -258,7 +258,7 @@ where u.id = :id
 } | null
 ```
 
-For a non-null parent object like `with: { author: true }`, use an inner `join` with `jsonb_build_object()`. A scalar subquery infers as nullable because Reylo doesn't read foreign keys for nullability.
+For a non-null parent object like `with: { author: true }`, use an inner `join` with `jsonb_build_object()`. A scalar subquery is typed as nullable, because Reylo doesn't read foreign keys for nullability.
 
 ### Counts and aggregates
 
@@ -345,7 +345,7 @@ SQLite reads every row for this query, so add optional filters there with `.exte
 
 ### Upserts and bulk inserts
 
-Single-row `on conflict do update returning` infers as `Row`, while `on conflict do nothing returning` infers as `Row | null`:
+A single-row `on conflict do update returning` is typed as `Row`. With `on conflict do nothing returning`, it's `Row | null`:
 
 Postgres:
 
@@ -395,7 +395,7 @@ returning id
 { id: Id<string, "public.posts.id"> }[]
 ```
 
-MySQL unpacks [bulk inserts](https://reylo.dev/docs?example=bulk-inserts#inference) with `json_table()` and SQLite uses `json_each()`.
+On MySQL, unpack [bulk inserts](https://reylo.dev/docs?example=bulk-inserts#inference) with `json_table()`. On SQLite, use `json_each()`.
 
 ### Quick reference
 
@@ -431,7 +431,7 @@ Move each client-side rule into SQL before removing the Drizzle writes that hand
 
 ### Defaults, checks and foreign keys
 
-Postgres `pgEnum()` columns already infer as string unions. Add SQL defaults, `CHECK` constraints and foreign keys in `schema.sql` for what Drizzle enforced only in TypeScript:
+Postgres `pgEnum()` columns already infer as string unions. Add SQL defaults, `CHECK` constraints, and foreign keys in `schema.sql` for what Drizzle enforced only in TypeScript:
 
 `reylo/schema.sql`:
 
@@ -458,10 +458,10 @@ create table comments (
 How Reylo infers each rule:
 
 - **JSON schemas.** Reylo reads five [JSON Schema validators](https://reylo.dev/docs/postgres#json). Without one, `check (jsonb_typeof(settings) = 'object')` narrows the column to `Record<string, Json> | null`.
-- **Text enums.** A `CHECK` types the column as the string union, and so is a parameter you write to it or compare with it by `=`.
+- **Text enums.** A `CHECK` types the column as the string union. A parameter you write to it, or compare with it by `=`, gets the same type.
 - **Branded columns.** Branded `$type<UserId>()` columns infer as `string`, even for Postgres domains. Cast `row.id as UserId` when passing a value back into Drizzle.
 
-Reylo Migrate splits new constraints into two migrations so neither blocks writes while validating rows:
+Reylo Migrate splits new constraints across two migrations, so neither blocks writes while it validates rows:
 
 ```terminal
 $ reylo migrate new database_rules
@@ -475,7 +475,7 @@ $ reylo migrate new database_rules
 
 ### Timestamps
 
-Drizzle's default `timestamp()` creates a column without a time zone. Outside UTC, `defaultNow()` writes server-local time while JavaScript writes UTC, mixing two zones in one column.
+Drizzle's default `timestamp()` creates a column without a time zone. Outside UTC, `defaultNow()` writes the server's local time, but JavaScript writes UTC. One column then mixes two zones.
 
 Reylo returns `timestamp` without a zone, such as `"2026-12-01T00:39:52.181000"`, which `new Date()` parses in the local zone. Retype each `timestamp` column to `timestamptz` so Reylo returns UTC strings ending in `"Z"`:
 
@@ -496,7 +496,7 @@ Generate the migration with `--blocking`, since changing a column's type rewrite
 $ reylo migrate new users_timestamptz --blocking
 ```
 
-Check your server's `TimeZone` before running this migration. On a UTC server existing rows agree; outside UTC, audit rows from `defaultNow()` versus JavaScript first.
+Check your server's `TimeZone` before you run this migration. On a UTC server, existing rows agree. Outside UTC, first work out which rows came from `defaultNow()` and which from JavaScript.
 
 ### Update triggers
 
@@ -521,7 +521,7 @@ Explicit updates to `"updatedAt"` keep the value they pass. Always return `new`,
 
 ### SQLite
 
-On SQLite, Drizzle decodes booleans, timestamps and JSON in JavaScript over plain columns:
+On SQLite, Drizzle decodes booleans, timestamps, and JSON in JavaScript over plain columns:
 
 | Drizzle (`sqliteTable`) | Reylo infers | In SQL |
 | --- | --- | --- |
@@ -537,7 +537,7 @@ On SQLite, Drizzle decodes booleans, timestamps and JSON in JavaScript over plai
 | `numeric()`, `numeric({ mode: "number" })` | `number \| string` | SQLite has no decimal type (`NUMERIC` stores `"12.50"` as `12.5`). Store exact amounts as integers of the smallest unit ([Decimals](https://reylo.dev/docs/sqlite#decimals)) |
 | `blob({ mode: "json" })`, and `blob()` from Drizzle 1.0 | `Uint8Array \| null` | Drizzle stores JSON text bytes in a `BLOB`. Select `cast(settings as text)` for a `string`, then call `JSON.parse()` in TypeScript |
 
-When you change declared column types or add defaults in SQLite, Reylo Migrate writes the table-rebuild migration automatically.
+If you change a column's declared type or add a default on SQLite, Reylo Migrate writes the table rebuild.
 
 ## Migrations
 
@@ -555,7 +555,7 @@ $ reylo migrate init
 $ reylo migrate history push --url $PROD_URL
 ```
 
-Run `history push` on staging and every other database too. It refuses a database whose schema differs from `init.sql` and skips `drizzle.__drizzle_migrations` on Postgres and `__drizzle_migrations` on SQLite automatically.
+Run `history push` on staging and every other database too. It refuses a database whose schema differs from `init.sql`. It leaves out Drizzle's history table, which is `drizzle.__drizzle_migrations` on Postgres and `__drizzle_migrations` on SQLite.
 
 **Starting without a migrated development database**
 
@@ -569,7 +569,7 @@ $ reylo migrate dev
 $ reylo migrate history push --url $PROD_URL
 ```
 
-Running `drizzle-kit export` includes only what `schema.ts` declares. Triggers, functions and `--custom` migrations are captured only by `reylo migrate init` against a migrated database.
+The export includes only what `schema.ts` declares. To capture triggers, functions, and `--custom` migrations, run `reylo migrate init` on a migrated database.
 
 To keep `schema.ts` as your schema source, point [`migrate.schema`](https://reylo.dev/docs/configuration#migrateschema) at `drizzle-kit export` instead of keeping `reylo/schema.sql`:
 
@@ -580,11 +580,11 @@ migrate:
   schema: $(npx drizzle-kit export)
 ```
 
-Reylo treats the output of `migrate.schema` as your whole desired schema, so anything missing is planned as a drop.
+The output of `migrate.schema` is your whole schema, so anything missing from it is planned as a drop.
 
 **Keeping triggers, functions, or other --custom SQL**
 
-Running `drizzle-kit export` prints only what `schema.ts` declares. Triggers, functions, and FTS5 tables from Drizzle Kit `--custom` migrations aren't in its output. Because they're missing, `reylo migrate new` plans to drop them. Keep their definitions in a SQL file and add it as a second substitution:
+The output of `drizzle-kit export` is only what `schema.ts` declares. Triggers, functions, and FTS5 tables from Drizzle Kit's `--custom` migrations aren't in it, so `reylo migrate new` plans to drop them. Keep their definitions in a SQL file, and add it as a second substitution:
 
 `.reylo.yaml`:
 
@@ -595,9 +595,9 @@ migrate:
     $(cat reylo/custom.sql)
 ```
 
-Keep them as separate `$(…)` commands so a failed export stops the run.
+Keep them as separate `$(…)` commands, so a failed export stops the run.
 
-Before deploying new constraints, dry-run the deploy against production to catch rows that break them:
+Before you deploy a new constraint, dry-run the deploy on production to catch rows that break it:
 
 ```terminal
 $ reylo migrate deploy --dry-run --url $PROD_URL -- tsc --noEmit --runExternalCode
@@ -618,13 +618,13 @@ $ reylo migrate deploy --dry-run --url $PROD_URL -- tsc --noEmit --runExternalCo
     reylo migrate deploy --dry-run
 ```
 
-Keep three things in mind while Drizzle still reads any table:
+While Drizzle still reads any table:
 
-- **Edit `schema.ts` by hand.** Don't run `drizzle-kit pull` against a Reylo-migrated schema. It drops TypeScript annotations, turns timestamps into strings and can emit invalid defaults or `CHECK` constraints.
-- **Keep column types in step.** After changing `timestamp` to `timestamptz`, update `schema.ts` to `timestamp({ withTimezone: true })` so Drizzle doesn't read values off by the session offset.
-- **Exclude `__reylo_migrations` from `drizzle-kit push`.** Add `tablesFilter: ["!__reylo_migrations"]` to `drizzle.config.ts` if anything still runs `drizzle-kit push`, or it will try to drop Reylo's history table.
+- **Edit `schema.ts` by hand.** Don't run `drizzle-kit pull` against a Reylo-migrated schema. It drops TypeScript annotations, turns timestamps into strings, and can emit invalid defaults or `CHECK` constraints.
+- **Keep column types in step.** After changing `timestamp` to `timestamptz`, update `schema.ts` to `timestamp({ withTimezone: true })`, or Drizzle reads values off by the session offset.
+- **Exclude `__reylo_migrations` from `drizzle-kit push`.** If anything still runs `drizzle-kit push`, add `tablesFilter: ["!__reylo_migrations"]` to `drizzle.config.ts`. Without it, the push tries to drop Reylo's history table.
 
-Once nothing uses Drizzle Kit, delete its migration folder and drop its history table. On Postgres, drop the table and `drizzle` schema together so an empty schema isn't flagged as drift:
+Once nothing uses Drizzle Kit, delete its migration folder and drop its history table. On Postgres, drop the table and `drizzle` schema together, so an empty schema isn't flagged as drift:
 
 **Postgres**:
 
@@ -643,10 +643,10 @@ drop table if exists __drizzle_migrations;
 
 Keep `schema.ts` and run `npx drizzle-kit migrate` anywhere a workflow runs `reylo migrate deploy`:
 
-- **Keep `pgEnum()` and `check()` in `schema.ts`.** Reylo reads constraints from the database catalog regardless of which tool created them.
+- **Keep `pgEnum()` and `check()` in `schema.ts`.** Reylo reads constraints from the database catalog whichever tool created them.
 - **Declare SQLite `STRICT` tables in custom SQL.** Drizzle's SQLite table builder has no `strict` option.
 
-Write triggers, functions and other custom SQL in an empty Drizzle Kit migration:
+Write triggers, functions, and other custom SQL in an empty Drizzle Kit migration:
 
 ```sh
 npx drizzle-kit generate --custom --name set_updated_at
@@ -656,7 +656,7 @@ npx drizzle-kit generate --custom --name set_updated_at
 
 Every environment that type-checks or builds needs a migrated database.
 
-In [CI](https://reylo.dev/docs/deployment), start your database and apply migrations before running `tsc --noEmit --runExternalCode`. On build-before-deploy hosts like [Vercel](https://reylo.dev/docs/vercel), run the build inside a dry run of the deploy:
+In [CI](https://reylo.dev/docs/deployment), start your database and apply migrations before you run `tsc --noEmit --runExternalCode`. On a host that builds before it deploys, like [Vercel](https://reylo.dev/docs/vercel), run the build inside a dry run of the deploy:
 
 `package.json`:
 
@@ -676,17 +676,17 @@ Both the type check and Reylo Migrate read [`direct_url`](https://reylo.dev/docs
 direct_url: ${DATABASE_URL_UNPOOLED}
 ```
 
-With Drizzle Kit on a [build-before-migrate host](https://reylo.dev/docs/deployment#build-before-migrate), migrate a temporary database and point `direct_url` at it. Because built queries keep the types they compiled against, add new columns before dropping or retyping old ones. On Postgres, a retyped column triggers a `REYLO_COLUMN_RETYPED` warning and sets `changed` on [`reylo:query`](https://reylo.dev/docs/typescript/observability#schema-drift).
+With Drizzle Kit on a [build-before-migrate host](https://reylo.dev/docs/deployment#build-before-migrate), migrate a temporary database and point `direct_url` at it. A built query keeps the types it was compiled with, so add new columns before you drop or retype old ones. On Postgres, a retyped column triggers a `REYLO_COLUMN_RETYPED` warning, and sets `changed` on [`reylo:query`](https://reylo.dev/docs/typescript/observability#schema-drift).
 
 ## Subtle differences
 
-TypeScript can't catch these runtime differences, so audit converted code for each one:
+These differences appear only at run time, so TypeScript can't catch them. Check converted code for each:
 
 | Pattern | What to watch for |
 | --- | --- |
-| Missing row check | Drizzle's `findFirst()` returns `undefined`, while Reylo returns `null`. Writing `if (user === undefined)` compiles and never runs; check `if (!user)` or `if (user === null)` |
-| 64-bit integers and `count(*)` | Drizzle returns `number`, while Reylo returns `bigint`, which throws in `JSON.stringify()`. Cast to `::int`, `::float8` or `::text` in SQL |
-| String timestamps | For `timestamp({ mode: "string" })`, Drizzle returns `"2026-11-30 12:00:00"`, while Reylo returns `"2026-11-30T12:00:00.000000"`. Avoid raw string comparison against old values |
-| Timestamps inside JSON | A `timestamptz` inside `jsonb_build_object()` uses the session offset (`-08:00`), while columns end in `"Z"`. Compare `Date.parse()` or sort in SQL |
+| Missing row check | Drizzle's `findFirst()` returns `undefined`. Reylo returns `null`. An `if (user === undefined)` compiles, but its body never runs. Check `if (!user)` or `if (user === null)` |
+| 64-bit integers and `count(*)` | Drizzle returns `number`. Reylo returns `bigint`, which throws in `JSON.stringify()`. Cast to `::int`, `::float8`, or `::text` in SQL |
+| String timestamps | For `timestamp({ mode: "string" })`, Drizzle returns `"2026-11-30 12:00:00"`. Reylo returns `"2026-11-30T12:00:00.000000"`. Don't compare the raw strings with old values |
+| Timestamps inside JSON | A `timestamptz` inside `jsonb_build_object()` uses the session offset (`-08:00`). Columns end in `"Z"`. Compare `Date.parse()` or sort in SQL |
 | SQLite Unix seconds | For `integer({ mode: "timestamp" })`, Reylo returns Unix seconds, so `new Date(n)` gives 1970. Multiply by `1000` or format with `strftime()` |
-| Catching database errors | Drizzle wraps failures in `DrizzleQueryError` with the driver error as `cause`, while `.run()` throws the driver's error unchanged (for example, `ERR_SQLITE_ERROR` and `errcode: 2067` on `node:sqlite`). Checks for `instanceof DrizzleQueryError` or `error.cause` stop matching; inspect the driver error directly or use [`.try()`](https://reylo.dev/docs/typescript/api#try), which returns `{ error }` with uniform fields and the driver error as `cause` |
+| Catching database errors | Drizzle wraps failures in `DrizzleQueryError`, with the driver's error as `cause`. Reylo's `.run()` throws the driver's error unchanged (for example, `ERR_SQLITE_ERROR` and `errcode: 2067` on `node:sqlite`). So checks for `instanceof DrizzleQueryError` or `error.cause` stop matching. Check the driver's error directly, or use [`.try()`](https://reylo.dev/docs/typescript/api#try). It returns `{ error }` with uniform fields, and the driver's error as `cause` |
