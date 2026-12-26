@@ -9,7 +9,8 @@
    - code at 13px on 22px lines, so every line lands on a whole pixel;
    - one border colour, controls transparent on whatever they sit on, a 6% tint
      on hover, 120ms transitions.
-   On a narrow screen the panes stack and the page scrolls. */
+   On a narrow screen the panes stack and the page scrolls.
+   The page is `dk-plain-code` too: the panes are the frames, so Darjeeling puts none on a block. */
 #nd-page.play {
   --play-pad: 20px;
   --play-head: 48px;

@@ -13,6 +13,8 @@ import { DialectSwitch } from './dialect-tabs';
  * block and a statement; lib/remark-mapper.ts fills it with a panel per dialect, the rows read off
  * the statement's captured module, which follow the page's dialect and language choices. Where the
  * docs show one language (lib/languages.ts), its panels show alone, with no language switch.
+ * A card is the frame of the code in it, so its class is `dk-plain-code` too, which keeps
+ * Darjeeling's own frame off each block.
  */
 
 const ONE_LANGUAGE = LANGUAGES.length === 1;
@@ -20,7 +22,7 @@ const ONE_LANGUAGE = LANGUAGES.length === 1;
 /** The card. `layout` is `side` (the parameters and the result beside the query) or `rows` (under it). */
 export function InferenceCard({ layout = 'side', children }: { layout?: 'side' | 'rows'; children: ReactNode }) {
   return (
-    <div className="reylo-inference-card" data-layout={layout}>
+    <div className="reylo-inference-card dk-plain-code" data-layout={layout}>
       <div className="reylo-inference-card-scroll">{children}</div>
     </div>
   );
@@ -33,7 +35,7 @@ export function QueryCard({ children }: { children: ReactNode }) {
 
 /** A wide side-by-side comparison card: full-width SQL query on top, two neutral return-type panes (`SQLx` and `Reylo`) underneath. */
 export function CompareCard({ children }: { children: ReactNode }) {
-  return <div className="reylo-compare-card">{children}</div>;
+  return <div className="reylo-compare-card dk-plain-code">{children}</div>;
 }
 
 /** The full-width SQL band at the top of `<CompareCard>`. */

@@ -712,7 +712,7 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
   const hasRust = SHOW_RUST && (data.examples.some((e) => e.result.rust !== undefined) || shown.rust !== undefined);
 
   return (
-    <div id="nd-page" className="play">
+    <div id="nd-page" className="play dk-plain-code">
       {schemaEditable && <script dangerouslySetInnerHTML={{ __html: schemaLinkScript }} />}
       <header className="play-bar">
         <a href={home} className="play-brand" aria-label="Reylo">
