@@ -8,21 +8,26 @@ import { PGlite } from "@electric-sql/pglite";
 import { createClient } from "@libsql/client";
 import { betterAuth, type BetterAuthOptions } from "better-auth";
 import { drizzle } from "drizzle-orm/node-postgres";
+import knex from "knex";
+import { createPool as createMariadbPool } from "mariadb";
 import { createPool } from "mysql2/promise";
+import { createPool as createOlderPool } from "mysql2-3.15/promise";
 import pg from "pg";
 import postgres from "postgres";
 import { defineQuery } from "reylo";
 import { reylo as onClickhouse } from "reylo/adapters/clickhouse";
 import { reylo as onD1 } from "reylo/adapters/d1";
 import { reylo as onDurableObject } from "reylo/adapters/durable-objects";
+import { reylo as onKnex } from "reylo/adapters/knex";
 import { reylo as onLibsql } from "reylo/adapters/libsql";
+import { reylo as onMariadb } from "reylo/adapters/mariadb";
 import { reylo as onMysql2 } from "reylo/adapters/mysql2";
 import { reylo as onNode } from "reylo/adapters/node-sqlite";
 import { reylo as onPg } from "reylo/adapters/pg";
 import { reylo as onPglite } from "reylo/adapters/pglite";
 import { reylo as onPostgres } from "reylo/adapters/postgres";
 import { afterEach, describe, expect, test } from "vitest";
-import { targetOf, type Handle } from "../src/dialect.ts";
+import { dialectOn, targetOf, type Handle } from "../src/dialect.ts";
 import { reyloAdapter } from "../src/index.ts";
 import { tables } from "../src/schema.ts";
 import { mysqlDatabase, pgDatabase } from "./shared.ts";
@@ -66,6 +71,12 @@ const CLIENTS: Record<string, () => Promise<{ db: Handle; exec: (sql: string) =>
   },
   async mysql2() {
     const pool = createPool({ uri: await mysqlDatabase("ba_flow_mysql2"), connectionLimit: 4, multipleStatements: true });
+    closing.push(() => pool.end());
+    return { db: onMysql2(pool), exec: (sql) => pool.query(sql) };
+  },
+  // It binds every number as a DOUBLE, and counts the rows an update changed.
+  async "mysql2 3.15, without FOUND_ROWS"() {
+    const pool = createOlderPool({ uri: await mysqlDatabase("ba_flow_older"), connectionLimit: 4, multipleStatements: true, flags: ["-FOUND_ROWS"] });
     closing.push(() => pool.end());
     return { db: onMysql2(pool), exec: (sql) => pool.query(sql) };
   },
@@ -123,6 +134,18 @@ describe.each(Object.keys(CLIENTS))("%s", (name) => {
     expect(await users(db)).toBe(targetOf(db).transacts ? 0 : 1);
   });
 
+  test("finds the row an update leaves as it was, and none where nothing matches", { timeout: 60_000 }, async () => {
+    const { db, exec } = await CLIENTS[name]!();
+    await exec(await tables(options, targetOf(db)));
+    const { adapter } = await betterAuth({ ...options, database: reyloAdapter(db) }).$context;
+    const { id } = await adapter.create<{ id: string }>({ model: "user", data: { name: "a", email: "a@example.com", emailVerified: false, createdAt: new Date(), updatedAt: new Date() } });
+    const where = [{ field: "id", value: id }], update = { name: "a" };
+    expect(await adapter.update({ model: "user", where, update })).toMatchObject({ id });
+    expect(await adapter.updateMany({ model: "user", where, update })).toBe(1);
+    expect(await adapter.updateMany({ model: "user", where: [{ field: "id", value: "none" }], update })).toBe(0);
+    expect(await adapter.deleteMany({ model: "user", where })).toBe(1);
+  });
+
   test("counts requests in the database, and gives an integer as a number", { timeout: 60_000 }, async () => {
     const { db, exec } = await CLIENTS[name]!();
     const counting = { ...options, rateLimit: { enabled: true, storage: "database", window: 60, max: 3 }, user: { additionalFields: { visits: { type: "number", bigint: true, required: false, input: false, defaultValue: 2 ** 40 } } } } satisfies BetterAuthOptions;
@@ -160,24 +183,88 @@ describe("a hook that queries the app's own tables", () => {
   });
 });
 
-// Better Auth on the pool itself, as an app has it before it moves to the adapter.
-describe.each(["local", "Z", "+09:00", "-03:30"])("a mysql2 pool whose timezone is %s", (timezone) => {
+describe("dates Better Auth wrote on the app's own client, before the app moved to the adapter", () => {
   const TZ = process.env.TZ;
   afterEach(() => void (TZ === undefined ? delete process.env.TZ : (process.env.TZ = TZ)));
-  test("reads the dates Better Auth wrote on the pool, and writes the ones it reads there", { timeout: 60_000 }, async () => {
+
+  // Each driver writes a Date in the zone of its own settings, the process's by default.
+  test.each([undefined, "local", "Z", "+09:00", "-03:30"])("a mysql2 pool whose timezone is %s", { timeout: 60_000 }, async (timezone) => {
     process.env.TZ = "America/New_York";
-    const pool = createPool({ uri: await mysqlDatabase("ba_zone"), timezone, multipleStatements: true });
+    const uri = await mysqlDatabase("ba_zone");
+    const pool = createPool({ uri, multipleStatements: true, ...(timezone && { timezone }) });
     closing.push(() => pool.end());
-    const db = onMysql2(pool);
-    await pool.query(await tables(options, targetOf(db)));
-    const [before, after] = [betterAuth({ ...options, database: pool }), betterAuth({ ...options, database: reyloAdapter(db) })];
-    for (const [writes, reads] of [[before, after], [after, before]] as const) {
-      const { user } = await writes.api.signUpEmail(person(writes === before ? "a@example.com" : "b@example.com"));
-      const found: any = await (await reads.$context).internalAdapter.findUserById(user.id);
-      expect(found.createdAt).toEqual(user.createdAt);
-      expect(Math.abs(+found.createdAt - Date.now())).toBeLessThan(60_000);
+    await pool.query(await tables(options, targetOf(onMysql2(pool))));
+    const connection = { host: new URL(uri).hostname, port: +new URL(uri).port, user: "root", database: "ba_zone", ...(timezone && { timezone }) };
+    const query = knex({ client: "mysql2", connection });
+    closing.push(() => query.destroy());
+    const own = betterAuth({ ...options, database: pool });
+    const { user: before } = await own.api.signUpEmail(person("a@example.com"));
+    const handles: Handle[] = [onMysql2(pool), onKnex(query)];
+    if (!timezone) {
+      const mariadb = createMariadbPool(`${uri.replace("mysql:", "mariadb:")}?allowPublicKeyRetrieval=true`);
+      closing.push(() => mariadb.end());
+      handles.push(onMariadb(mariadb));
+    }
+    for (const [i, db] of handles.entries()) {
+      const moved = betterAuth({ ...options, database: reyloAdapter(db) });
+      const read = async (auth: typeof own, id: string) => ((await (await auth.$context).internalAdapter.findUserById(id)) as any).createdAt;
+      expect(await read(moved as never, before.id)).toEqual(before.createdAt);
+      const { user: after } = await moved.api.signUpEmail(person(`b${i}@example.com`));
+      expect(await read(own, after.id)).toEqual(after.createdAt);
+      expect(Math.abs(+after.createdAt - Date.now())).toBeLessThan(60_000);
     }
   });
+
+  test("a Postgres column with no time zone is refused unless the process is in UTC", { timeout: 60_000 }, async () => {
+    const pool = new pg.Pool({ connectionString: await pgDatabase("ba_timestamp") });
+    closing.push(() => pool.end());
+    await pool.query((await tables(options, targetOf(onPg(pool)))).replaceAll("timestamptz", "timestamp"));
+    const auth = betterAuth({ ...options, database: reyloAdapter(onPg(pool)) });
+    const { adapter } = await auth.$context;
+    const at = new Date("2026-03-08T07:30:00.123Z");
+    const create = (email: string) => adapter.create<{ createdAt: Date }>({ model: "user", data: { name: "a", email, emailVerified: false, createdAt: at, updatedAt: at } });
+    process.env.TZ = "Asia/Tokyo";
+    await expect(create("a@example.com")).rejects.toThrow('"createdAt" has no time zone');
+    process.env.TZ = "UTC";
+    expect((await create("b@example.com")).createdAt).toEqual(at);
+  });
+});
+
+test("a list is stored as one, on a driver that writes documents itself", { timeout: 60_000 }, async () => {
+  const listed = { ...options, user: { additionalFields: { tags: { type: "string[]", required: false }, sizes: { type: "number[]", required: false } } } } satisfies BetterAuthOptions;
+  for (const name of ["postgres.js", "pg", "pglite"]) {
+    const { db, exec } = await CLIENTS[name]!();
+    await exec(await tables(listed, targetOf(db)));
+    const { adapter } = await betterAuth({ ...listed, database: reyloAdapter(db) }).$context;
+    const user = await adapter.create({ model: "user", data: { name: "a", email: "a@example.com", emailVerified: false, tags: ["x", "y"], sizes: [1, 2], createdAt: new Date(), updatedAt: new Date() } });
+    expect(user).toMatchObject({ tags: ["x", "y"], sizes: [1, 2] });
+    expect(await db.run(define(db, `select tags->>1 as tag, jsonb_typeof(sizes) as sizes from "user"`))).toEqual({ tag: "y", sizes: "array" });
+  }
+});
+
+test("a transaction SQLite undoes by itself stays undone, and its error is the one thrown", async () => {
+  const { db, exec } = await CLIENTS["node:sqlite"]!();
+  await exec(`${await tables(options, targetOf(db))}; create trigger full before insert on "session" begin select raise(rollback, 'disk is full'); end`);
+  const { adapter } = await betterAuth({ ...options, database: reyloAdapter(db) }).$context;
+  const now = new Date();
+  const user = (trx: Pick<typeof adapter, "create">, email: string) => trx.create<{ id: string }>({ model: "user", data: { name: "a", email, emailVerified: false, createdAt: now, updatedAt: now } });
+  const session = (trx: Pick<typeof adapter, "create">, userId: string) => trx.create({ model: "session", data: { userId, token: "t", expiresAt: now, createdAt: now, updatedAt: now } });
+  await expect(adapter.transaction(async (trx) => session(trx, (await user(trx, "a@example.com")).id))).rejects.toThrow("disk is full");
+  await expect(adapter.transaction(async (trx) => {
+    await session(trx, (await user(trx, "b@example.com")).id).catch(() => {});
+    await user(trx, "c@example.com");
+  })).rejects.toThrow("SQLite rolled this transaction back");
+  await expect(adapter.transaction(async (trx) => void (await session(trx, (await user(trx, "d@example.com")).id).catch(() => {})))).rejects.toThrow("SQLite rolled this transaction back");
+  expect(await users(db)).toBe(0);
+  await adapter.transaction((trx) => user(trx, "e@example.com"));
+  expect(await users(db)).toBe(1);
+});
+
+test("a statement waits its turn only on a connection that answers at once", async () => {
+  const turns = async (db: Handle) => dialectOn(targetOf(db), db).createAdapter().supportsMultipleConnections;
+  expect(await turns((await CLIENTS["node:sqlite"]!()).db)).toBe(false);
+  expect(await turns((await CLIENTS.libsql!()).db)).toBe(true);
+  expect(await turns(onD1({ prepare() {}, batch() {}, exec() {} } as never))).toBe(true);
 });
 
 test("refuses what it can't run on", () => {
