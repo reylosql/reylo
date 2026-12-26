@@ -83,6 +83,19 @@ func TestPgx(t *testing.T) {
 	if err != nil || w.Profile.Role != pgdb.UserWithPostsRoleAdmin || len(w.Posts) != 1 || w.Posts[0].PublishedAt == nil {
 		t.Fatalf("with posts %+v %v", w, err)
 	}
+	// A parameter compared with a column of its name takes the column's type, so a value read goes
+	// back in, alone or in a list.
+	posts, err := pgdb.PostsByStatusQuery{Status: pgdb.PostsByStatusStatusPublished}.Run(ctx, pool)
+	if err != nil || len(posts) != 1 {
+		t.Fatalf("posts by status %v %v", posts, err)
+	}
+	if again, err := (pgdb.PostsByStatusQuery{Status: posts[0].Status}).Run(ctx, pool); err != nil || len(again) != 1 {
+		t.Fatalf("posts by a status read %v %v", again, err)
+	}
+	in, err := pgdb.PostsInStatusQuery{Status: []pgdb.PostsInStatusStatus{pgdb.PostsInStatusStatusDraft, pgdb.PostsInStatusStatusPublished}}.Run(ctx, pool)
+	if err != nil || len(in) != 1 || in[0].Status != pgdb.PostsInStatusStatusPublished {
+		t.Fatalf("posts in statuses %v %v", in, err)
+	}
 	// A key a document leaves out where its value is null is nil, and left out again when written.
 	for i, want := range []string{`{"name":"Ada","bio":"hi","latest":{"title":"P1"}}`, `{"name":"Bob"}`} {
 		p, err := pgdb.UserProfileQuery{ID: ids[i].ID}.Run(ctx, pool)

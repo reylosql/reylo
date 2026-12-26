@@ -75,6 +75,15 @@ func Run(t *testing.T, driver string) {
 	if err != nil || len(list) != 2 {
 		t.Fatalf("list %v %v", list, err)
 	}
+	// A parameter compared with a column of its name takes the column's type, so a value read goes
+	// back in.
+	admins, err := sqlitedb.UsersByRoleQuery{Role: sqlitedb.UsersByRoleRoleAdmin}.Run(ctx, db)
+	if err != nil || len(admins) != 1 {
+		t.Fatalf("admins %v %v", admins, err)
+	}
+	if again, err := (sqlitedb.UsersByRoleQuery{Role: admins[0].Role}).Run(ctx, db); err != nil || len(again) != 1 {
+		t.Fatalf("users by a role read %v %v", again, err)
+	}
 	c, err := sqlitedb.CountUsersQuery{}.Run(ctx, db)
 	if err != nil || c.N != 2 {
 		t.Fatalf("count %v %v", c, err)

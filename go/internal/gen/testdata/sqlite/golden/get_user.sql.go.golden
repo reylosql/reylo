@@ -19,17 +19,25 @@ type GetUserQuery struct {
 
 // GetUserRow is one row of GetUserQuery.
 type GetUserRow struct {
-	ID        int64    `json:"id"`
-	Email     string   `json:"email"`
-	Name      string   `json:"name"`
-	Bio       *string  `json:"bio"`
-	Role      string   `json:"role"`
-	Score     *float64 `json:"score"`
-	Active    int64    `json:"active"`
-	Avatar    []byte   `json:"avatar"`
-	CreatedAt string   `json:"created_at"`
-	Prefs     *string  `json:"prefs"`
+	ID        int64       `json:"id"`
+	Email     string      `json:"email"`
+	Name      string      `json:"name"`
+	Bio       *string     `json:"bio"`
+	Role      GetUserRole `json:"role"`
+	Score     *float64    `json:"score"`
+	Active    int64       `json:"active"`
+	Avatar    []byte      `json:"avatar"`
+	CreatedAt string      `json:"created_at"`
+	Prefs     *string     `json:"prefs"`
 }
+
+// GetUserRole is one of the values its column allows.
+type GetUserRole string
+
+const (
+	GetUserRoleAdmin  GetUserRole = "admin"
+	GetUserRoleMember GetUserRole = "member"
+)
 
 // Run runs the statement and returns its row, or nil when it finds none.
 func (q GetUserQuery) Run(ctx context.Context, db DBTX) (*GetUserRow, error) {

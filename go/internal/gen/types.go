@@ -2,6 +2,7 @@ package gen
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -75,6 +76,14 @@ type mapper struct {
 	pkg   *pkg
 	file  *file
 	query string // the statement's Go name, which names its nested types
+	lists []list // the types of the values its parameters, columns and fields allow
+}
+
+// list is the type of the values one name of a statement allows, before a number told it from
+// another list of that name.
+type list struct {
+	name, goName string
+	values       []string // sorted
 }
 
 // place is where a type stands: its name, how an error names it, and whether it is a parameter's
@@ -540,7 +549,8 @@ func (m *mapper) fresh(name string) string {
 // enumType is the Go type of an enum: a Postgres enum type, declared once per package in reylo.go and
 // named after it, or the values one column allows (a MySQL ENUM, a CHECK's list, a constant),
 // declared beside its statement and named after the statement and the column, which no other
-// statement's names or the package's own code can take.
+// statement's names or the package's own code can take. A parameter and a column of one name with
+// the same values share the type, so a value read goes back in as it is.
 func (m *mapper) enumType(t *Type, name string) (string, error) {
 	if m.pkg.target == pgx && t.Label != "" {
 		label := strings.TrimPrefix(t.Label, "public.")
@@ -557,9 +567,20 @@ func (m *mapper) enumType(t *Type, name string) (string, error) {
 		m.pkg.enums[goName] = &enum{name: goName, label: t.Label, values: t.Values}
 		return goName, nil
 	}
-	goName := m.fresh(m.query + nameSuffix(name))
-	m.file.decls = append(m.file.decls, enumDecl(&enum{name: goName, values: t.Values}))
-	return goName, nil
+	l := list{name: m.query + nameSuffix(name)}
+	for _, v := range t.Values {
+		l.values = append(l.values, v.Value)
+	}
+	slices.Sort(l.values)
+	for _, other := range m.lists {
+		if other.name == l.name && slices.Equal(other.values, l.values) {
+			return other.goName, nil
+		}
+	}
+	l.goName = m.fresh(l.name)
+	m.lists = append(m.lists, l)
+	m.file.decls = append(m.file.decls, enumDecl(&enum{name: l.goName, values: t.Values}))
+	return l.goName, nil
 }
 
 func enumDecl(e *enum) string {
