@@ -99,7 +99,7 @@ func singular(s string) string {
 	switch {
 	case strings.HasSuffix(l, "series"), strings.HasSuffix(l, "species"):
 		return s
-	case strings.HasSuffix(l, "uses") && !strings.HasSuffix(l, "auses") && !strings.HasSuffix(l, "ouses") && len(l) > 4:
+	case strings.HasSuffix(l, "statuses"):
 		return s[:len(s)-2]
 	case strings.HasSuffix(l, "ies") && len(l) > 4:
 		return s[:len(s)-3] + "y"
