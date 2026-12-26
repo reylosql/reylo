@@ -19,21 +19,19 @@ function tableOf(node: any): string {
   return node.kind === "TableNode" ? node.table.identifier.name : tableOf(node.into ?? node.table ?? node.from?.froms[0] ?? node.node);
 }
 
+/** How many parameters an expression binds. */
+const bound = (node: any): number => (!node || typeof node !== "object" ? 0 : node.kind === "ValueNode" ? +!node.immediate : node.kind === "PrimitiveValueListNode" ? node.values.length : Object.values(node).reduce<number>((n, child) => n + bound(child), 0));
+
 /** The places among a write's parameters of the JSON documents it stores. */
 export function documents(query: any, fields: Fields): number[] {
-  const own = fields.get(tableOf(query));
-  const stored: [string, any][] =
-    query.kind === "InsertQueryNode"
-      ? (query.values?.values ?? []).flatMap((row: any) => row.values.map((value: unknown, i: number) => [query.columns[i].column.name, row.kind === "PrimitiveValueListNode" ? { kind: "ValueNode" } : value]))
-      : (query.updates ?? []).map((u: any) => [u.column.column?.name, u.value]);
+  const own = fields.get(tableOf(query)), found: number[] = [];
   let place = 0;
-  const found: number[] = [];
-  for (const [name, value] of stored) {
-    // Past a value that is no parameter, the places are no longer known.
-    if (value.kind !== "ValueNode" || value.immediate) break;
-    if (own?.get(name) === "json") found.push(place);
-    place++;
-  }
+  const store = (column: string | undefined, value: any) => {
+    if (own?.get(column!) === "json" && (value.kind === "PrimitiveValueListNode" || value.kind === "ValueNode") && !value.immediate) found.push(place);
+    place += value.kind === "PrimitiveValueListNode" ? 1 : bound(value);
+  };
+  for (const row of query.values?.values ?? []) row.values.forEach((value: any, i: number) => store(query.columns[i].column.name, row.kind === "PrimitiveValueListNode" ? row : value));
+  for (const { column, value } of query.updates ?? []) store(column.column?.name, value);
   return found;
 }
 
@@ -45,12 +43,17 @@ export function zoneOf(client: any): string {
   return zone === "local" || /^[+-]\d\d:\d\d$/.test(zone) ? zone : "Z";
 }
 
-/** `rows` with each date read. A joined table's columns are under names Better Auth gives them. */
+/** `rows` as Better Auth reads them: a date as a Date, and an integer past 32 bits as a number. A joined table's columns are under names Better Auth gives them. */
 export function read(rows: any[], query: unknown, fields: Fields, zone: string): any[] {
   if (!rows.length) return rows;
   const own = fields.get(tableOf(query));
-  const dates = Object.keys(rows[0]).filter((name) => own?.get(name) === "date" || [...fields].some(([table, columns]) => name.startsWith(`_joined_${table}_`) && columns.get(name.slice(table.length + 9)) === "date"));
-  for (const row of dates.length ? rows : []) for (const name of dates) if (typeof row[name] === "string") row[name] = dateOf(row[name], zone);
+  const dates = new Set(Object.keys(rows[0]).filter((name) => own?.get(name) === "date" || [...fields].some(([table, columns]) => name.startsWith(`_joined_${table}_`) && columns.get(name.slice(table.length + 9)) === "date")));
+  for (const row of rows) {
+    for (const [name, value] of Object.entries(row)) {
+      if (typeof value === "string" && dates.has(name)) row[name] = dateOf(value, zone);
+      else if (typeof value === "bigint") row[name] = Number.isSafeInteger(Number(value)) ? Number(value) : String(value);
+    }
+  }
   return rows;
 }
 

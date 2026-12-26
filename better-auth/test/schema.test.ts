@@ -48,3 +48,9 @@ test.each([POSTGRES, { database: "sqlite", type: "sqlite" }, { database: "sqlser
   expect(keys).toContain('"invitation" ("inviterId")');
   for (const key of keys) expect(sql.split("create index").filter((s) => s.includes(` on ${key};`))).toHaveLength(1);
 });
+
+test("a default that holds a semicolon stays in its statement", async () => {
+  const sql = await tables({ user: { additionalFields: { motto: { type: "string", defaultValue: "one; two" } } } }, POSTGRES);
+  expect(sql.match(/^create table/gm)).toHaveLength(4);
+  for (const statement of sql.split("\n\n")) expect(statement).toMatch(/^create (?:table|index) [^]*;$/);
+});

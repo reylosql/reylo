@@ -122,6 +122,20 @@ describe.each(Object.keys(CLIENTS))("%s", (name) => {
     await expect(auth.api.signUpEmail(person("a@example.com"))).rejects.toThrow();
     expect(await users(db)).toBe(targetOf(db).transacts ? 0 : 1);
   });
+
+  test("counts requests in the database, and gives an integer as a number", { timeout: 60_000 }, async () => {
+    const { db, exec } = await CLIENTS[name]!();
+    const counting = { ...options, rateLimit: { enabled: true, storage: "database", window: 60, max: 3 }, user: { additionalFields: { visits: { type: "number", bigint: true, required: false, input: false, defaultValue: 2 ** 40 } } } } satisfies BetterAuthOptions;
+    await exec(await tables(counting, targetOf(db)));
+    const auth = betterAuth({ ...counting, database: reyloAdapter(db) });
+    const { user } = await auth.api.signUpEmail(person("a@example.com"));
+    expect(user.visits).toBe(2 ** 40);
+    const found: any = await (await auth.$context).internalAdapter.findUserById(user.id);
+    expect(found.visits).toBe(2 ** 40);
+    const statuses = [];
+    for (let i = 0; i < 5; i++) statuses.push((await auth.handler(new Request("http://localhost/api/auth/get-session", { headers: { "x-forwarded-for": "203.0.113.7" } }))).status);
+    expect(statuses).toEqual([200, 200, 200, 429, 429]);
+  });
 });
 
 describe("a hook that queries the app's own tables", () => {

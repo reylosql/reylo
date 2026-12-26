@@ -1,5 +1,4 @@
 // The tables Better Auth needs, as a section of schema.sql that `npx auth generate` writes again.
-import { readFile } from "node:fs/promises";
 import type { BetterAuthOptions } from "better-auth";
 import { initGetModelName } from "better-auth/adapters";
 import { getAuthTables } from "better-auth/db";
@@ -14,7 +13,12 @@ const SECTION = /^-- better-auth: (?!end$)[^]*?^-- better-auth: end$/m;
 
 /** What `npx auth generate` writes to `file`: all it holds, with the section up to date, or nothing where it is already. */
 export async function schemaFile(file: string, auth: BetterAuthOptions, target: Pick<Target, "database" | "type">) {
-  const before = await readFile(file, "utf8").catch(() => "");
+  // Asked of the runtime, since a bundler for an edge runtime refuses to see it imported.
+  const { readFile } = process.getBuiltinModule("node:fs/promises");
+  const before = await readFile(file, "utf8").catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+    return "";
+  });
   const after = section(before, await tables(auth, target));
   return { path: file, code: after === before ? "" : after, overwrite: before !== "" };
 }
@@ -23,7 +27,8 @@ export async function schemaFile(file: string, auth: BetterAuthOptions, target: 
 export async function tables(auth: BetterAuthOptions, { database, type }: Pick<Target, "database" | "type">): Promise<string> {
   const { compileMigrations } = await getMigrations({ ...auth, database: { db: new Kysely<any>({ dialect: dialectEmpty(database) }), type } });
   // MySQL indexes every foreign key itself.
-  return [...(await compileMigrations()).split(/;\s*/).filter(Boolean).map(lines), ...(database === "mysql" ? [] : unindexed(auth))].join("\n\n");
+  const statements = (await compileMigrations()).replace(/;$/, "").split(";\n\n").filter(Boolean);
+  return [...statements.map(lines), ...(database === "mysql" ? [] : unindexed(auth))].join("\n\n");
 }
 
 /** An index for each foreign key a plugin declares without one, named as Better Auth names its own: deleting a user would read the whole table, and `reylo migrate new` refuses it. */
