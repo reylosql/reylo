@@ -29,16 +29,23 @@ type JSONValuesRow struct {
 	Label json.RawMessage `json:"label"`
 }
 
+// JSONValuesT is one of the values its column allows.
+type JSONValuesT string
+
+const (
+	JSONValuesTAda JSONValuesT = "Ada"
+)
+
 // JSONValuesDoc is the object in the column doc.
 type JSONValuesDoc struct {
 	N      JSONFloat      `json:"n"`
 	I      JSONFloat      `json:"i"`
-	F      JSONFloat      `json:"f"`
+	F      float64        `json:"f"`
 	B      JSONBytes      `json:"b"`
 	Iv     string         `json:"iv"`
 	IP     string         `json:"ip"`
 	Amount pgtype.Numeric `json:"amount"`
-	T      string         `json:"t"`
+	T      JSONValuesT    `json:"t"`
 }
 
 // Run runs the statement and returns its row, or nil when it finds none.
