@@ -3992,7 +3992,9 @@ impl Analyzer<'_> {
     /// Notes what the column a parameter is compared with gives it, the parameter bare or under the unary
     /// plus SQLite writes `id IN (:p)` as. Its identity, where they are compared as equal or not (`id = :p`,
     /// `:p = id`, `id != :p` and each parameter of `id IN (:p, :q)`; NOT IN is one of these under a NOT); and
-    /// by any comparison, the strings its CHECKs list, where they are compared byte by byte.
+    /// by those, IS and a CASE's WHEN, the strings its CHECKs list, where they are compared byte by byte. By
+    /// order it gives neither: every string has a place before or after a listed one, as the `''` a first
+    /// page starts after does.
     fn note_compared(&self, n: &Node, scope: &ScopeStack) {
         let param = |v: &Node| -> Option<*const Node> {
             let v = if v.op == "pos" { v.left.as_deref()? } else { v };
@@ -4012,7 +4014,7 @@ impl Analyzer<'_> {
             }
         };
         match (n.op.as_str(), n.left.as_deref(), n.right.as_deref()) {
-            (op @ ("=" | "!=" | "<" | "<=" | ">" | ">=" | "is" | "is not"), Some(left), Some(right)) => {
+            (op @ ("=" | "!=" | "is" | "is not"), Some(left), Some(right)) => {
                 // Row values compare element by element.
                 let rows = left.op == "vector" && right.op == "vector";
                 let equal = !rows && matches!(op, "=" | "!=");
@@ -4022,13 +4024,11 @@ impl Analyzer<'_> {
                     note(right, left, equal);
                 }
             }
-            ("in" | "between", Some(left), _) if n.select.is_none() => {
+            ("in", Some(left), _) if n.select.is_none() => {
                 for value in &n.list {
-                    note(left, value, n.op == "in");
+                    note(left, value, true);
                 }
-                if n.op == "in" {
-                    taken(left, &|| self.read_stored(&|| any_of(n.list.iter().map(|value| self.values(value, scope)))));
-                }
+                taken(left, &|| self.read_stored(&|| any_of(n.list.iter().map(|value| self.values(value, scope)))));
             }
             ("in", Some(left), _) => taken(left, &|| self.read_stored(&|| self.select_values(n.select.as_deref()?, 0, scope))),
             // `case status when :s then …`: `list` alternates WHEN and THEN, before an odd ELSE.
@@ -7087,13 +7087,13 @@ mod tests {
         .map(String::from);
         // How many of each parameter's values the statement compares it with.
         let taken = |sql: &str| analyze_ddl(sql, &ddl, &Extras::default()).analysis.params.iter().map(|p| p.compared.as_ref().map_or(0, Vec::len)).collect::<Vec<_>>();
-        for test in ["status = :s", ":s = status", "status != :s", "status is :s", "status is not :s", "status > :s", "status in (:s)", "status not in (:s, 'open')", "status between :s and 'x'", "case status when :s then 1 end", "(id, status) > (1, :s)", "coalesce(was, status) = :s", "(select max(status) from orders) = :s", "id in (select id from v where s = :s)", "exists (select 1 from loose l where l.id = orders.id and orders.status = :s)", ":s in (status, was)", ":s in (select status from orders)", "coalesce(was, 'open') = :s", ":s in (status, 'open')", "case when note is null then status else was end = :s", "nullif(status, 'open') = :s"] {
+        for test in ["status = :s", ":s = status", "status != :s", "status is :s", "status is not :s", "status in (:s)", "status not in (:s, 'open')", "case status when :s then 1 end", "(id, status) = (1, :s)", "coalesce(was, status) = :s", "(select max(status) from orders) = :s", "id in (select id from v where s = :s)", "exists (select 1 from loose l where l.id = orders.id and orders.status = :s)", ":s in (status, was)", ":s in (select status from orders)", "coalesce(was, 'open') = :s", ":s in (status, 'open')", "case when note is null then status else was end = :s", "nullif(status, 'open') = :s"] {
             assert_eq!(taken(&format!("select id from orders where {test}")), [2], "{test}");
         }
         assert_eq!(taken("with a as (select s from v union all select was from orders) select s from a where s = :s"), [2]);
         assert_eq!(taken("update orders set note = 'x' where status = :s"), [2]);
         assert_eq!(taken("delete from orders where status in (:a, :b)"), [2, 2]);
-        for test in ["status = cast(:s as text)", "cast(status as text) = :s", "status = :s collate nocase", "status like :s", "status = :s || ''", "status || '' = :s", "status = coalesce(:s, status)", "n = :s", "note = :s", "case when n = 1 then 'a' else 'b' end = :s", "nullif(:s, status) = 'x'", "coalesce(was, 'none') = :s", ":s in (status, note)", "case when note = 'x' collate nocase then status else was end = :s"] {
+        for test in ["status > :s", "status between :s and 'x'", "(id, status) > (1, :s)", "status > :s or (status = :s and id > 1)", "status = cast(:s as text)", "cast(status as text) = :s", "status = :s collate nocase", "status like :s", "status = :s || ''", "status || '' = :s", "status = coalesce(:s, status)", "n = :s", "note = :s", "case when n = 1 then 'a' else 'b' end = :s", "nullif(:s, status) = 'x'", "coalesce(was, 'none') = :s", ":s in (status, note)", "case when note = 'x' collate nocase then status else was end = :s"] {
             assert_eq!(taken(&format!("select id from orders where {test}")), [0], "{test}");
         }
         assert_eq!((taken("select id from loose where a = :s"), taken("select id from loose where b = :s")), (vec![0], vec![0]));

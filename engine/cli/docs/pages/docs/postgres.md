@@ -512,9 +512,10 @@ Inside JSON, a `numeric` keeps its exact digits as a string, or uses your [`deci
 | A 64-bit integer past 2^53 | an error naming its column, since `JSON.parse` rounds it |
 | An integer past 2^53 in a column a JSON Schema `CHECK` holds | the same error; read its digits with `payload ->> 'big'` |
 | A number past 2^53 where such an integer may stand too, as in two members of a `oneOf` | the same error, since it may be that integer rounded |
-| A 64-bit integer beside a float, or a `numeric` read as a number | an error naming its column for magnitudes from 2^53 through 2^63, either sign, since it may be that integer rounded; cast to text to read it exactly |
-| Every `numeric` in an object union where any key pairs a `numeric` with an integer, a float, or (under a `decimal` codec) plain text | a JavaScript `number` for finite values (may round), or `"NaN"`, `"Infinity"`, or `"-Infinity"` for non-finite values, including `numeric`s under unshared keys; cast them to text to keep exact digits (formatted text like `uuid`, dates, or email does not trigger this) |
-| A number past 2^53 in untyped JSON, or where a JSON Schema says `"number"` | rounded by `JSON.parse` |
+| A 64-bit integer beside a float | an error naming its column for magnitudes from 2^53 through 2^63, either sign, since it may be that integer rounded; cast to text to read it exactly |
+| A number that shares a key with a `numeric`, as `'value', 5` in one branch of a `case` and `'value', price` in another | its digits too: `5` is `"5"` |
+| A `numeric` that shares a key with untyped JSON, or under a `decimal` codec with another object's plain text | a number, or an error naming its column where that wouldn't keep its digits; cast it to text to read it exactly |
+| A number with more digits than JavaScript keeps, in untyped JSON such as `to_jsonb(price)`, or where a JSON Schema says `"number"` | rounded by `JSON.parse`; cast it to text to read every digit |
 | `timestamptz` | the session's time zone, not UTC |
 | `bytea` | its text in `bytea_output`, hex by default (octal escapes under `escape`) |
 | `oid` | text |
@@ -828,9 +829,9 @@ An enum is typed as the union of its labels. So is a `text` column whose `CHECK`
 
 An integer column limited by `check (rating in (1, 2, 3))` is a union of those numbers in a result. A parameter written to it is still a `number`.
 
-A `where` like `kind = 'click'` narrows a checked column to the values it keeps. An enum column keeps all its labels. So does a value inside JSON your query builds, unless a `case` branch leaves only one.
+A `where` like `kind = 'click'` narrows an enum or a checked column to the values it keeps. A value inside JSON your query builds keeps them all, unless a `case` branch leaves only one.
 
-A parameter compared with a checked column takes its values too, as in `kind = :kind`, `kind in (:a, :b)`, or `kind = any(:kinds)`. If you also use the parameter for something else in the query, or cast it as `:kind::text`, it takes any string.
+A parameter compared with a checked column takes its values too, as in `kind = :kind`, `kind in (:a, :b)`, or `kind = any(:kinds)`. If you also use the parameter for something else in the query, compare it by order (`kind > :kind`), or cast it as `:kind::text`, it takes any string.
 
 - `'{admin,member}'::user_role[]` → `[ "admin", "member" ]`
 
@@ -976,7 +977,7 @@ Each column can be null unless Reylo can tell it [never is](https://reylo.dev/do
 - **Casting a timestamp to `time` or `timetz`** can return null. An infinite timestamp has no time of day.
 - **Computed fields on a left join.** Testing `p.f` in `where` when `p` has no column `f` calls the function `f(p)`. A function can still return a value for a missing row, so the joined table's columns stay nullable.
 - **Check constraints.** A column is non-null wherever a check would fail if it were null. With `check (kind <> 'service' or name is not null)`, `name` is non-null under `where kind = 'service'`. The same goes for `check ((kind = 'service') = (name is not null))`, and for `check (kind = 'circle' and radius is not null or kind = 'square' and side is not null)`. Write the kind as a literal, since Reylo doesn't know a parameter's value. A check still marked `not valid` doesn't count.
-- **Case branches.** A branch reads its columns as `where` would on its `when`, once every earlier `when` failed. After `when note is null`, `note` is non-null in the `else`. A `case` with no `else` is non-null when its `when`s name every value a check lists for a `not null` column.
+- **Case branches.** A branch reads its columns as `where` would on its `when`, once every earlier `when` failed. After `when note is null`, `note` is non-null in the `else`. A `case` with no `else` is non-null when its `when`s name every value of a `not null` enum or checked column.
 - **Your own operators, casts and functions** tell Reylo nothing, and neither do an extension's. Their results may be null. To say a value is never null, write `coalesce(x, …)` or `where x is not null`.
 
 ## Cardinality
@@ -1026,7 +1027,7 @@ A parameter accepts the same values `.run()` returns for its type. You can pass 
 | `bytea` | `Uint8Array` |
 | An array | an array of its element's parameter type, without `null` |
 | An enum | the union of its labels |
-| `text`, `varchar` a `CHECK` limits to a list | the union of the list, written into the column or compared with it with no cast |
+| `text`, `varchar` a `CHECK` limits to a list | the union of the list, written into the column or compared with it by `=`, `<>`, or `in`, with no cast |
 | pgvector's `vector`, `halfvec` | `number[]` |
 | `hstore` | an object whose values are strings or `null` |
 | A row value, a geometric type, a range | the object `.run()` returns for it |

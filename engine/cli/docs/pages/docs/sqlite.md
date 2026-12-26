@@ -188,7 +188,7 @@ void
 { role: "admin" | "member" }[]
 ```
 
-A parameter compared with it takes one of its values too. Cast it as `:role::text`, or also use it for something else in the query, and it takes any string:
+A parameter compared with it takes one of its values too. Cast it as `:role::text`, compare it by order (`role > :role`), or also use it for something else in the query, and it takes any string:
 
 ```sql
 -- Schema
@@ -768,7 +768,7 @@ A parameter accepts the same values `.run()` returns for its type. You can pass 
 | A `BIGINT`, `INT8` or `UNSIGNED BIG INT` column | `number` or `bigint` |
 | `REAL` | `number` |
 | `TEXT` | `string` |
-| A `TEXT` column a `CHECK` limits to a list | the union of the list, written into the column or compared with it with no cast |
+| A `TEXT` column a `CHECK` limits to a list | the union of the list, written into the column or compared with it by `=`, `<>`, or `in`, with no cast |
 | `BLOB` | `Uint8Array` |
 | `NUMERIC`, a `BOOLEAN` or `DATE` column's included | `number`, `string` or `boolean` |
 | A typed JSON parameter | what its schema admits |

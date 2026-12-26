@@ -19,9 +19,9 @@
 //! The type the server describes the column as narrows to them, or keeps every value where one is no
 //! value it holds unchanged ([`reylo_engine_core::literal::narrow`]).
 //!
-//! A parameter compared with a column whose CHECKs list its values takes those values ([`params`]), as
-//! the server gives one compared with an enum's column the enum's type: by whichever operator the two
-//! types share, wherever in the statement the comparison stands, and wherever the column is read from.
+//! A parameter compared by `=` or `<>` with a column whose CHECKs list its values takes those values
+//! ([`params`]), as the server gives one compared with an enum's column the enum's type: in whichever form
+//! the comparison is written, wherever in the statement it stands, and wherever the column is read from.
 
 use crate::cardinality::conjuncts_of;
 use crate::implied::FIRST_USER_OID;
@@ -541,9 +541,9 @@ impl<'q> Reader<'q, '_> {
         let Some(query) = within.last() else { return };
         let mut pending = vec![node];
         while let Some(node) = pending.pop() {
-            for (value, beside, operators, each) in comparisons(node) {
+            for (value, beside, operator, each) in comparisons(node) {
                 let Some(N::ParamRef(p)) = beside.node.as_ref() else { continue };
-                if let Some(values) = self.taken(value, p.number, &operators, each, within) {
+                if let Some(values) = self.taken(value, p.number, operator, each, within) {
                     found.note(p.number, values);
                 }
             }
@@ -557,8 +557,8 @@ impl<'q> Reader<'q, '_> {
     }
 
     /// The strings the parameter `number` takes beside `value`, or, with `each`, every element of the array it
-    /// is does, where `value` is a listed column and the operators are the built-in ones.
-    fn taken(&self, value: &'q Node, number: i32, operators: &[&str], each: bool, within: &[Rc<Query<'q>>]) -> Values {
+    /// is does, where `value` is a listed column and the operator is the built-in one.
+    fn taken(&self, value: &'q Node, number: i32, operator: &str, each: bool, within: &[Rc<Query<'q>>]) -> Values {
         let trust = self.relations.reads.trust;
         let Operand::Param(Some(ty)) = trust.param(number) else { return None };
         let ty = if each { crate::pgtypes::builtin_element_of(ty)? } else { ty };
@@ -571,8 +571,8 @@ impl<'q> Reader<'q, '_> {
             _ => self.expr(value, read)?,
         };
         let column = known.ty.filter(|column| known.source == Source::Listed && strings(*column) && strings(ty))?;
-        let builtin = |operator: &&str| trust.resolves(Kind::Infix, operator, &[Operand::Is(column), Operand::Param(Some(ty))]).is_some();
-        operators.iter().all(builtin).then_some(known.values)
+        trust.resolves(Kind::Infix, operator, &[Operand::Is(column), Operand::Param(Some(ty))])?;
+        Some(known.values)
     }
 
     fn expr(&self, node: &'q Node, query: &Query<'q>) -> Option<Known> {
@@ -674,16 +674,17 @@ impl<'q> Reader<'q, '_> {
     }
 }
 
-/// Each comparison an expression makes, both ways round: a value, what stands beside it, the operators
-/// that compare the two, and whether they compare each element of it. They are those every type with an
-/// order has, `=` and `<` among them, in each form the grammar writes them.
-fn comparisons(node: &Node) -> Vec<(&Node, &Node, Vec<&str>, bool)> {
+/// Each test of an expression for one value or another, both ways round: a value, what stands beside it,
+/// the operator that compares the two, and whether it compares each element of it, in each form the
+/// grammar writes them. A comparison by order is none: every string has a place before or after a listed
+/// one, as the `''` a first page starts after does.
+fn comparisons(node: &Node) -> Vec<(&Node, &Node, &str, bool)> {
     let written = |name: &[Node]| -> Option<&'static str> {
         let [name] = name else { return None };
         let Some(N::String(name)) = name.node.as_ref() else { return None };
-        ["=", "<>", "<", "<=", ">", ">="].into_iter().find(|operator| *operator == name.sval)
+        ["=", "<>"].into_iter().find(|operator| *operator == name.sval)
     };
-    let both = |left, right, operator| [(left, right, vec![operator], false), (right, left, vec![operator], false)];
+    let both = |left, right, operator| [(left, right, operator, false), (right, left, operator, false)];
     match node.node.as_ref() {
         Some(N::AExpr(e)) => {
             let (Some(left), Some(right)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) else { return Vec::new() };
@@ -692,32 +693,31 @@ fn comparisons(node: &Node) -> Vec<(&Node, &Node, Vec<&str>, bool)> {
                 _ => &[],
             };
             match (AExprKind::try_from(e.kind), written(&e.name)) {
-                // Rows compared by an order compare their fields by it, as `=` does (`row_comparisons`).
+                // Rows compare their fields by the operator between them (`row_comparisons`).
                 (Ok(AExprKind::AexprOp), Some(operator)) => match (left.node.as_ref(), right.node.as_ref()) {
                     (Some(N::RowExpr(left)), Some(N::RowExpr(right))) if left.args.len() == right.args.len() => left.args.iter().zip(&right.args).flat_map(|(left, right)| both(left, right, operator)).collect(),
                     _ => both(left, right, operator).into(),
                 },
                 (Ok(AExprKind::AexprDistinct | AExprKind::AexprNotDistinct), Some(operator)) => both(left, right, operator).into(),
                 // It hands back its first operand, which is another use of a parameter there.
-                (Ok(AExprKind::AexprNullif), Some(operator)) => vec![(left, right, vec![operator], false)],
-                (Ok(AExprKind::AexprOpAny | AExprKind::AexprOpAll), Some(operator)) => vec![(left, right, vec![operator], true)],
+                (Ok(AExprKind::AexprNullif), Some(operator)) => vec![(left, right, operator, false)],
+                (Ok(AExprKind::AexprOpAny | AExprKind::AexprOpAll), Some(operator)) => vec![(left, right, operator, true)],
                 // One item's collation is every item's, but a column's, which is compared alone.
                 (Ok(AExprKind::AexprIn), Some(operator)) if items.len() == 1 || items.iter().all(|item| matches!(item.node, Some(N::ParamRef(_) | N::AConst(_) | N::ColumnRef(_)))) => {
-                    items.iter().map(|item| (left, item, vec![operator], false)).chain([(right, left, vec![operator], false)]).collect()
+                    items.iter().map(|item| (left, item, operator, false)).chain([(right, left, operator, false)]).collect()
                 }
-                (Ok(AExprKind::AexprBetween | AExprKind::AexprNotBetween | AExprKind::AexprBetweenSym | AExprKind::AexprNotBetweenSym), _) => items.iter().map(|item| (left, item, vec![">=", "<="], false)).collect(),
                 _ => Vec::new(),
             }
         }
         // `:s in (select …)` writes no operator.
         Some(N::SubLink(link)) if link.sub_link_type == SubLinkType::AnySublink as i32 || link.sub_link_type == SubLinkType::AllSublink as i32 => {
             let operator = if link.oper_name.is_empty() { Some("=") } else { written(&link.oper_name) };
-            link.testexpr.as_deref().zip(operator).map(|(test, operator)| (node, test, vec![operator], false)).into_iter().collect()
+            link.testexpr.as_deref().zip(operator).map(|(test, operator)| (node, test, operator, false)).into_iter().collect()
         }
         Some(N::CaseExpr(c)) => {
             let Some(value) = c.arg.as_deref() else { return Vec::new() };
             c.args.iter().filter_map(|arm| match arm.node.as_ref()? {
-                N::CaseWhen(when) => Some((value, when.expr.as_deref()?, vec!["="], false)),
+                N::CaseWhen(when) => Some((value, when.expr.as_deref()?, "=", false)),
                 _ => None,
             }).collect()
         }
@@ -900,7 +900,7 @@ mod tests {
         let one = |number: i32, values: &[&str]| vec![(number, v(values).unwrap())];
         let (status, note) = (["'draft'", "'live'"], ["'live'", "'gone'"]);
         for test in [
-            "status = $1", "$1 = o.status", "status <> $1", "status < $1", "status is distinct from $1", "status in ('live', $1)", "status between $1 and 'x'", "(id, status) > (1, $1)", "(id, status) = (1, $1)",
+            "status = $1", "$1 = o.status", "status <> $1", "status is distinct from $1", "status in ('live', $1)", "(id, status) = (1, $1)",
             "not (status = $1 or tier = 'free')", "case status when $1 then true end", "nullif(status, $1) is null", "status = $1 or $1 = status", "(select status from orgs limit 1) = $1", "coalesce(status, null) = $1",
             "exists (select from notes n where n.org_id = o.id and o.status = $1)", "id in (select id from feed where status = $1)", "exists (select from notes n join feed f on f.status = $1)", "id = (select count(*) filter (where status = $1) from orgs)",
             "$1 in (status, status)", "$1 in (select status from orgs)", "$1 = any (select status from feed)", "coalesce(status, 'live') = $1", "nullif(status, 'live') = $1", "$1 in (status, 'live')",
@@ -920,8 +920,9 @@ mod tests {
             assert_eq!(taken(sql), one(1, &status), "{sql}");
         }
         assert_eq!(taken("select n.id from notes n where exists (select from orgs o where o.id = n.org_id and n.status = $1)"), one(1, &note));
-        // One use that is no such comparison, or one with a column of another list, and it takes any string.
+        // One use that is no such comparison, as `<` is none, or one with a column of another list, and it takes any string.
         for test in [
+            "status < $1", "status between $1 and 'x'", "(id, status) > (1, $1)", "status > $1 or (status = $1 and id > 1)",
             "status = $1::text", "status = $1 or $1 = 'all'", "status = $1 or $1 is null", "status = $1 or tier = $1", "status = $1 or id::text = $1", "status like $1", "status = $1 || ''", "status = coalesce($1, status)", "status::text = $1", "status = $1 collate \"C\"", "status collate \"C\" = $1",
             "case when id = 1 then 'a' else 'b' end = $1", "code = $1", "status = any(array[$1])", "exists (select from (select 'x' as status) n where status = $1)", "status operator(app.=) $1",
             "nullif($1, status) = 'x'", "coalesce(status, 'none') = $1", "$1 in (status, tier || '')", "status in ($1, 'x' collate \"C\")", "coalesce(nullif(status, tier), status) = $1", "status in ($1, lower('X'))",
