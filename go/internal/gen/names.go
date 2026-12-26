@@ -92,10 +92,15 @@ func unexported(s string) string {
 	return string(rs)
 }
 
-// singular names one element of a list: posts is post, addresses is address, entries is entry.
+// singular names one element of a list: posts is post, addresses is address, entries is entry,
+// statuses is status. A word that is its own plural, series or species, stays as written.
 func singular(s string) string {
 	l := strings.ToLower(s)
 	switch {
+	case strings.HasSuffix(l, "series"), strings.HasSuffix(l, "species"):
+		return s
+	case strings.HasSuffix(l, "uses") && !strings.HasSuffix(l, "auses") && !strings.HasSuffix(l, "ouses") && len(l) > 4:
+		return s[:len(s)-2]
 	case strings.HasSuffix(l, "ies") && len(l) > 4:
 		return s[:len(s)-3] + "y"
 	case strings.HasSuffix(l, "sses"), strings.HasSuffix(l, "xes"), strings.HasSuffix(l, "ches"), strings.HasSuffix(l, "shes"), strings.HasSuffix(l, "zes"):

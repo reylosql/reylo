@@ -92,8 +92,9 @@ func TestPgx(t *testing.T) {
 	if again, err := (pgdb.PostsByStatusQuery{Status: posts[0].Status}).Run(ctx, pool); err != nil || len(again) != 1 {
 		t.Fatalf("posts by a status read %v %v", again, err)
 	}
-	in, err := pgdb.PostsInStatusQuery{Status: []pgdb.PostsInStatusStatus{pgdb.PostsInStatusStatusDraft, pgdb.PostsInStatusStatusPublished}}.Run(ctx, pool)
-	if err != nil || len(in) != 1 || in[0].Status != pgdb.PostsInStatusStatusPublished {
+	published := pgdb.PostsInStatusesStatusPublished
+	in, err := pgdb.PostsInStatusesQuery{Statuses: []pgdb.PostsInStatusesStatus{pgdb.PostsInStatusesStatusDraft, published}}.Run(ctx, pool)
+	if err != nil || len(in) != 1 || in[0].Status != published {
 		t.Fatalf("posts in statuses %v %v", in, err)
 	}
 	// A key a document leaves out where its value is null is nil, and left out again when written.
