@@ -94,7 +94,7 @@ createPool({ uri: process.env.DATABASE_URL!, timezone: "Z" })
 
 ## Schema `schema.sql`
 
-Add the tables your database lacks to [`schema.sql`](https://reylo.dev/docs/migrate):
+Add Better Auth's tables to [`schema.sql`](https://reylo.dev/docs/migrate):
 
 ```sh
 npx auth@latest generate
