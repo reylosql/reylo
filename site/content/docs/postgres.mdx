@@ -846,7 +846,7 @@ An integer column limited by `check (rating in (1, 2, 3))` is a union of those n
 
 A `where` like `kind = 'click'` narrows an enum or a checked column to the values it keeps. A value inside JSON your query builds keeps them all, unless a `case` branch leaves only one.
 
-A parameter compared with a checked column takes its values too, as in `kind = :kind`, `kind in (:a, :b)`, or `kind = any(:kinds)`. If you also use the parameter for something else in the query, or cast it as `:kind::text`, it takes any string.
+A parameter compared with a checked column takes its values too, as in `kind = :kind`, `kind in (:a, :b)`, or `kind = any(:kinds)`. If you also use the parameter for something else in the query, compare it by order (`kind > :kind`), or cast it as `:kind::text`, it takes any string.
 
 <Pairs>
 

@@ -188,7 +188,7 @@ void
 { role: "admin" | "member" }[]
 ```
 
-A parameter compared with it takes one of its values too. Cast it as `:role::text`, or also use it for something else in the query, and it takes any string:
+A parameter compared with it takes one of its values too. Cast it as `:role::text`, compare it by order (`role > :role`), or also use it for something else in the query, and it takes any string:
 
 ```sql
 -- Schema

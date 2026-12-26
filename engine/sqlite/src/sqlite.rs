@@ -3992,7 +3992,9 @@ impl Analyzer<'_> {
     /// Notes what the column a parameter is compared with gives it, the parameter bare or under the unary
     /// plus SQLite writes `id IN (:p)` as. Its identity, where they are compared as equal or not (`id = :p`,
     /// `:p = id`, `id != :p` and each parameter of `id IN (:p, :q)`; NOT IN is one of these under a NOT); and
-    /// by any comparison, the strings its CHECKs list, where they are compared byte by byte.
+    /// by those, IS and a CASE's WHEN, the strings its CHECKs list, where they are compared byte by byte. By
+    /// order it gives neither: every string has a place before or after a listed one, as the `''` a first
+    /// page starts after does.
     fn note_compared(&self, n: &Node, scope: &ScopeStack) {
         let param = |v: &Node| -> Option<*const Node> {
             let v = if v.op == "pos" { v.left.as_deref()? } else { v };
@@ -4012,7 +4014,7 @@ impl Analyzer<'_> {
             }
         };
         match (n.op.as_str(), n.left.as_deref(), n.right.as_deref()) {
-            (op @ ("=" | "!=" | "<" | "<=" | ">" | ">=" | "is" | "is not"), Some(left), Some(right)) => {
+            (op @ ("=" | "!=" | "is" | "is not"), Some(left), Some(right)) => {
                 // Row values compare element by element.
                 let rows = left.op == "vector" && right.op == "vector";
                 let equal = !rows && matches!(op, "=" | "!=");
@@ -4022,13 +4024,11 @@ impl Analyzer<'_> {
                     note(right, left, equal);
                 }
             }
-            ("in" | "between", Some(left), _) if n.select.is_none() => {
+            ("in", Some(left), _) if n.select.is_none() => {
                 for value in &n.list {
-                    note(left, value, n.op == "in");
+                    note(left, value, true);
                 }
-                if n.op == "in" {
-                    taken(left, &|| self.read_stored(&|| any_of(n.list.iter().map(|value| self.values(value, scope)))));
-                }
+                taken(left, &|| self.read_stored(&|| any_of(n.list.iter().map(|value| self.values(value, scope)))));
             }
             ("in", Some(left), _) => taken(left, &|| self.read_stored(&|| self.select_values(n.select.as_deref()?, 0, scope))),
             // `case status when :s then …`: `list` alternates WHEN and THEN, before an odd ELSE.

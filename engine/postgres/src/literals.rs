@@ -541,9 +541,9 @@ impl<'q> Reader<'q, '_> {
         let Some(query) = within.last() else { return };
         let mut pending = vec![node];
         while let Some(node) = pending.pop() {
-            for (value, beside, operators, each) in comparisons(node) {
+            for (value, beside, operator, each) in comparisons(node) {
                 let Some(N::ParamRef(p)) = beside.node.as_ref() else { continue };
-                if let Some(values) = self.taken(value, p.number, &operators, each, within) {
+                if let Some(values) = self.taken(value, p.number, operator, each, within) {
                     found.note(p.number, values);
                 }
             }
@@ -557,8 +557,8 @@ impl<'q> Reader<'q, '_> {
     }
 
     /// The strings the parameter `number` takes beside `value`, or, with `each`, every element of the array it
-    /// is does, where `value` is a listed column and the operators are the built-in ones.
-    fn taken(&self, value: &'q Node, number: i32, operators: &[&str], each: bool, within: &[Rc<Query<'q>>]) -> Values {
+    /// is does, where `value` is a listed column and the operator is the built-in one.
+    fn taken(&self, value: &'q Node, number: i32, operator: &str, each: bool, within: &[Rc<Query<'q>>]) -> Values {
         let trust = self.relations.reads.trust;
         let Operand::Param(Some(ty)) = trust.param(number) else { return None };
         let ty = if each { crate::pgtypes::builtin_element_of(ty)? } else { ty };
@@ -571,8 +571,8 @@ impl<'q> Reader<'q, '_> {
             _ => self.expr(value, read)?,
         };
         let column = known.ty.filter(|column| known.source == Source::Listed && strings(*column) && strings(ty))?;
-        let builtin = |operator: &&str| trust.resolves(Kind::Infix, operator, &[Operand::Is(column), Operand::Param(Some(ty))]).is_some();
-        operators.iter().all(builtin).then_some(known.values)
+        trust.resolves(Kind::Infix, operator, &[Operand::Is(column), Operand::Param(Some(ty))])?;
+        Some(known.values)
     }
 
     fn expr(&self, node: &'q Node, query: &Query<'q>) -> Option<Known> {
@@ -674,16 +674,17 @@ impl<'q> Reader<'q, '_> {
     }
 }
 
-/// Each comparison an expression makes, both ways round: a value, what stands beside it, the operators
-/// that compare the two, and whether they compare each element of it. They are those every type with an
-/// order has, `=` and `<` among them, in each form the grammar writes them.
-fn comparisons(node: &Node) -> Vec<(&Node, &Node, Vec<&str>, bool)> {
+/// Each test of an expression for one value or another, both ways round: a value, what stands beside it,
+/// the operator that compares the two, and whether it compares each element of it, in each form the
+/// grammar writes them. A comparison by order is none: every string has a place before or after a listed
+/// one, as the `''` a first page starts after does.
+fn comparisons(node: &Node) -> Vec<(&Node, &Node, &str, bool)> {
     let written = |name: &[Node]| -> Option<&'static str> {
         let [name] = name else { return None };
         let Some(N::String(name)) = name.node.as_ref() else { return None };
-        ["=", "<>", "<", "<=", ">", ">="].into_iter().find(|operator| *operator == name.sval)
+        ["=", "<>"].into_iter().find(|operator| *operator == name.sval)
     };
-    let both = |left, right, operator| [(left, right, vec![operator], false), (right, left, vec![operator], false)];
+    let both = |left, right, operator| [(left, right, operator, false), (right, left, operator, false)];
     match node.node.as_ref() {
         Some(N::AExpr(e)) => {
             let (Some(left), Some(right)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) else { return Vec::new() };
@@ -692,32 +693,31 @@ fn comparisons(node: &Node) -> Vec<(&Node, &Node, Vec<&str>, bool)> {
                 _ => &[],
             };
             match (AExprKind::try_from(e.kind), written(&e.name)) {
-                // Rows compared by an order compare their fields by it, as `=` does (`row_comparisons`).
+                // Rows compare their fields by the operator between them (`row_comparisons`).
                 (Ok(AExprKind::AexprOp), Some(operator)) => match (left.node.as_ref(), right.node.as_ref()) {
                     (Some(N::RowExpr(left)), Some(N::RowExpr(right))) if left.args.len() == right.args.len() => left.args.iter().zip(&right.args).flat_map(|(left, right)| both(left, right, operator)).collect(),
                     _ => both(left, right, operator).into(),
                 },
                 (Ok(AExprKind::AexprDistinct | AExprKind::AexprNotDistinct), Some(operator)) => both(left, right, operator).into(),
                 // It hands back its first operand, which is another use of a parameter there.
-                (Ok(AExprKind::AexprNullif), Some(operator)) => vec![(left, right, vec![operator], false)],
-                (Ok(AExprKind::AexprOpAny | AExprKind::AexprOpAll), Some(operator)) => vec![(left, right, vec![operator], true)],
+                (Ok(AExprKind::AexprNullif), Some(operator)) => vec![(left, right, operator, false)],
+                (Ok(AExprKind::AexprOpAny | AExprKind::AexprOpAll), Some(operator)) => vec![(left, right, operator, true)],
                 // One item's collation is every item's, but a column's, which is compared alone.
                 (Ok(AExprKind::AexprIn), Some(operator)) if items.len() == 1 || items.iter().all(|item| matches!(item.node, Some(N::ParamRef(_) | N::AConst(_) | N::ColumnRef(_)))) => {
-                    items.iter().map(|item| (left, item, vec![operator], false)).chain([(right, left, vec![operator], false)]).collect()
+                    items.iter().map(|item| (left, item, operator, false)).chain([(right, left, operator, false)]).collect()
                 }
-                (Ok(AExprKind::AexprBetween | AExprKind::AexprNotBetween | AExprKind::AexprBetweenSym | AExprKind::AexprNotBetweenSym), _) => items.iter().map(|item| (left, item, vec![">=", "<="], false)).collect(),
                 _ => Vec::new(),
             }
         }
         // `:s in (select …)` writes no operator.
         Some(N::SubLink(link)) if link.sub_link_type == SubLinkType::AnySublink as i32 || link.sub_link_type == SubLinkType::AllSublink as i32 => {
             let operator = if link.oper_name.is_empty() { Some("=") } else { written(&link.oper_name) };
-            link.testexpr.as_deref().zip(operator).map(|(test, operator)| (node, test, vec![operator], false)).into_iter().collect()
+            link.testexpr.as_deref().zip(operator).map(|(test, operator)| (node, test, operator, false)).into_iter().collect()
         }
         Some(N::CaseExpr(c)) => {
             let Some(value) = c.arg.as_deref() else { return Vec::new() };
             c.args.iter().filter_map(|arm| match arm.node.as_ref()? {
-                N::CaseWhen(when) => Some((value, when.expr.as_deref()?, vec!["="], false)),
+                N::CaseWhen(when) => Some((value, when.expr.as_deref()?, "=", false)),
                 _ => None,
             }).collect()
         }

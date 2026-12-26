@@ -396,7 +396,7 @@ What changes inside JSON:
 
 **Values inside a document**
 
-Inside JSON, a `DECIMAL` keeps its exact digits as a string, or uses your [`decimal` codec](https://reylo.dev/docs/configuration#jscodecs). An object union reads every `DECIMAL` or none, returning `number` for all of them if any key conflicts. A conflict is another number, or plain text under a `decimal` codec; cast them to text. A `BIGINT` past 2^53 throws an error naming its column, since `JSON.parse` rounds it. So does an integer in a column a JSON Schema `CHECK` holds. Read its digits with `payload ->> '$.big'`. Where either shares a place with another number, as in two members of a `oneOf`, magnitudes of 2^53–2^63 throw, or 2^53–2^64 for a `BIGINT UNSIGNED` or a schema's integer; cast to text. Numbers past 2^53 are rounded in untyped JSON, and where a JSON Schema says `"number"`. A `DATETIME` is MySQL's text, and a boolean may be `true` or `1`.
+Inside JSON, a `DECIMAL` keeps its exact digits as a string, or uses your [`decimal` codec](https://reylo.dev/docs/configuration#jscodecs). A number that shares a key with one, as in two branches of a `CASE`, is its digits too: `5` is `"5"`. A `DECIMAL` that shares a key with untyped JSON, or under a `decimal` codec with another object's plain text, is a number. It throws an error naming its column where that wouldn't keep its digits; cast it to text. A `BIGINT` past 2^53 throws an error naming its column, since `JSON.parse` rounds it. So does an integer in a column a JSON Schema `CHECK` holds. Read its digits with `payload ->> '$.big'`. Where either shares a place with a `DOUBLE`, as in two members of a `oneOf`, magnitudes of 2^53–2^63 throw, or 2^53–2^64 for a `BIGINT UNSIGNED` or a schema's integer; cast to text. Numbers with more digits than JavaScript keeps are rounded in untyped JSON, and where a JSON Schema says `"number"`; cast them to text. A `DATETIME` is MySQL's text, and a boolean may be `true` or `1`.
 
 - `json_object('n', CAST(1.50 AS DECIMAL(10,2)))` → `{ n: "1.50" }`
 - `json_object('n', CAST(9007199254740993 AS SIGNED))` → `throws TypeError`
@@ -571,6 +571,8 @@ MySQL validates every schema as draft 4, whatever its `$schema` says. So `const`
 An `ENUM` is the union of its labels, and a `SET` a JavaScript `Set` of them. A `varchar` column limited by `check (status in ('open', 'paid'))` stays a `string`, since MySQL lets `'OPEN'` past that check. Declare it `enum('open', 'paid')` to get the union.
 
 An integer column limited by `check (rating in (1, 2, 3))` is a union of those numbers in a result, but a `tinyint(1)` stays a `boolean`. A parameter written to it is still a `number`.
+
+Testing an `ENUM` with `=` or `in` narrows it to the labels you name, in a `where` or a `case` branch. A test like `role <> 'guest'` doesn't, since a stored `''` passes it.
 
 MySQL keeps a `SET`'s members once each, in the order the column declares them. A parameter written to a `SET` column, or compared with one, takes a `Set` too, or an array under [`js.codecs`](https://reylo.dev/docs/configuration#jscodecs). To send a `Set` as JSON, spread it into an array first, since JSON has no sets.
 

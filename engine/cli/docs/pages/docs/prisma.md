@@ -2,9 +2,9 @@
 
 > Compare Reylo with Prisma Client and Prisma Migrate, then adopt Reylo alongside Prisma or move your queries and migrations incrementally.
 
-Prisma generates a client from `schema.prisma`, while [Reylo](https://reylo.dev/) skips codegen and types `.sql` files directly. See [all comparisons](https://reylo.dev/docs/compare):
+Prisma 7 generates a client from `schema.prisma`, while [Reylo](https://reylo.dev/) skips codegen and types `.sql` files directly. See [all comparisons](https://reylo.dev/docs/compare):
 
-| Capability | Reylo | Prisma |
+| Capability | Reylo | Prisma 7 |
 | --- | --- | --- |
 | Schema & codegen | Plain SQL + zero codegen (TypeScript 7.1 content mapper) | `schema.prisma` + `prisma generate` after schema edits |
 | Query surface | Full SQL dialect (CTEs, window functions, `LATERAL`, `CHECK` enums, `RETURNING`) | Client query API; raw `$queryRaw` loses inference, TypedSQL requires separate codegen |

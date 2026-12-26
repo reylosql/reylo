@@ -406,7 +406,7 @@ A cast to `nullable(type)` makes the parameter that type or `null`. Read it into
 
 **Written to a nullable column**
 
-A parameter written directly into a nullable column in an `insert` or `update` accepts `null` with no cast:
+A parameter written directly into a nullable column in an `insert`, `update` or `merge` accepts `null` with no cast:
 
 Any other cast sets the parameter's whole type, so `@email::nvarchar(255)` never accepts `null`. Null tests, `isnull`, and `coalesce` don't make a parameter nullable.
 
