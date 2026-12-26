@@ -89,11 +89,11 @@ const queries: Record<string, Entry> = {
   "parameter-nullability:eq-key": `${users}.find({ select: { name: true }, where: { id: $1 } })`,
   "parameter-nullability:eq-nullable": `${users}.find({ select: { id: true }, where: { nickname: $1 } })`,
 
-  // Rows nested in a row are a relation the `find` loads.
-  "json-shapes:object": { code: `${posts}.find({ relations: { author: true }, select: { author: { id: true, name: true } } })`, pick: "author" },
-  "json-shapes:aggregate": { code: `${users}.find({ relations: { posts: true }, select: { posts: { id: true, title: true } } })`, pick: "posts" },
-  "json-shapes:grouped-aggregate": raw,
-  "json-shapes:correlated-rows": raw,
+  // Rows nested in a row are a relation the `find` loads. `find` types every column of a relation whatever it selects, so each takes the whole relation, an empty array where there are no rows.
+  "json-shapes:object": { code: `${posts}.find({ relations: { author: true } })`, pick: "author" },
+  "json-shapes:aggregate": { code: `${users}.find({ relations: { posts: true } })`, pick: "posts" },
+  "json-shapes:grouped-aggregate": { code: `${users}.find({ relations: { posts: true }, where: { posts: { id: Not(IsNull()) } } })`, paths: { name: "name", v: "posts" } },
+  "json-shapes:correlated-rows": { code: `${users}.find({ relations: { posts: true } })`, paths: { name: "name", v: "posts" }, neverNull: ["v"] },
 
   "json-schema:column": `ds.getRepository(Event).find({ select: { payload: true } })`,
   "json-schema:parameter": `ds.getRepository(Event).insert({ id: $1, payload: $2 })`,
@@ -160,7 +160,7 @@ export const typeorm = ormTool({
     writeFileSync(join(dir, "entities.ts"), entities(db));
     gitInit(dir);
     const prelude = [
-      `import { DataSource, Like, MoreThan } from "typeorm";`,
+      `import { DataSource, IsNull, Like, MoreThan, Not } from "typeorm";`,
       `import { User, Post${db === "postgres" ? ", Event, Ticket" : ""} } from "./entities";`,
       `declare const ds: DataSource;`,
     ].join("\n");
