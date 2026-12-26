@@ -34,9 +34,10 @@ use std::collections::HashMap;
 /// and the third, each column's type (a domain's by its base type), where the host gave it. A
 /// relation that is missing is one whose columns are not known. Then the CHECKs of the seventh,
 /// which every row a scan of the relation reads passed ([`crate::implied`]): those that test a column
-/// for NULL, and those that list a column's values.
+/// for NULL, and those that list a column's values. Last, the labels of each enum a column is of, by its
+/// type ([`Columns::with_labels`]).
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Columns(HashMap<String, Vec<String>>, HashMap<String, Vec<Option<u32>>>, HashMap<String, Vec<String>>, HashMap<String, Vec<String>>);
+pub struct Columns(HashMap<String, Vec<String>>, HashMap<String, Vec<Option<u32>>>, HashMap<String, Vec<String>>, HashMap<String, Vec<String>>, HashMap<u32, Vec<String>>);
 
 impl Columns {
     pub fn from_rows(rows: &[Vec<Value>]) -> Columns {
@@ -49,7 +50,19 @@ impl Columns {
             let checks: Vec<String> = crate::host::as_strings(row.get(6)?)?.into_iter().filter(|check| test(check)).collect();
             (!checks.is_empty()).then_some((crate::host::as_str(row.first()?)?.to_string(), checks))
         };
-        Columns(rows.iter().filter_map(named).collect(), rows.iter().filter_map(typed).collect(), rows.iter().filter_map(|row| checked(row, &|check| check.contains(" NULL"))).collect(), rows.iter().filter_map(|row| checked(row, &|check| check.split(" = ").skip(1).any(|value| value.starts_with("ANY (") || value.starts_with(|c: char| c == '\'' || c.is_ascii_digit())))).collect())
+        Columns(rows.iter().filter_map(named).collect(), rows.iter().filter_map(typed).collect(), rows.iter().filter_map(|row| checked(row, &|check| check.contains(" NULL"))).collect(), rows.iter().filter_map(|row| checked(row, &|check| check.split(" = ").skip(1).any(|value| value.starts_with("ANY (") || value.starts_with(|c: char| c == '\'' || c.is_ascii_digit())))).collect(), HashMap::new())
+    }
+
+    /// These, with the labels `labels` gives for each type a column is of that is an enum.
+    pub(crate) fn with_labels(mut self, labels: impl Fn(u32) -> Option<Vec<String>>) -> Columns {
+        let types: std::collections::HashSet<u32> = self.1.values().flatten().flatten().copied().filter(|ty| *ty >= crate::implied::FIRST_USER_OID).collect();
+        self.4 = types.into_iter().filter_map(|ty| Some((ty, labels(ty)?))).collect();
+        self
+    }
+
+    /// The labels of the enum a column of this type holds one of.
+    pub(crate) fn labels(&self, ty: u32) -> Option<&[String]> {
+        self.4.get(&ty).map(Vec::as_slice)
     }
 
     /// Whether a CHECK of a relation may hold a column to a value.
@@ -63,12 +76,12 @@ impl Columns {
         self.2.get(relation).map_or(&[], Vec::as_slice)
     }
 
-    /// Whether a CHECK of a relation may list a column's values.
+    /// Whether a CHECK of a relation, or the enum it is of, may list a column's values.
     pub(crate) fn lists(&self) -> bool {
-        !self.3.is_empty()
+        !self.3.is_empty() || !self.4.is_empty()
     }
 
-    /// And those that list a column's values.
+    /// The CHECKs of `relation` that list a column's values.
     pub(crate) fn listing(&self, relation: &str) -> &[String] {
         self.3.get(relation).map_or(&[], Vec::as_slice)
     }
@@ -107,7 +120,7 @@ impl Columns {
 
 impl<R: Into<String>, C: Into<String>> FromIterator<(R, Vec<C>)> for Columns {
     fn from_iter<I: IntoIterator<Item = (R, Vec<C>)>>(iter: I) -> Self {
-        Columns(iter.into_iter().map(|(r, c)| (r.into(), c.into_iter().map(Into::into).collect())).collect(), HashMap::new(), HashMap::new(), HashMap::new())
+        Columns(iter.into_iter().map(|(r, c)| (r.into(), c.into_iter().map(Into::into).collect())).collect(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
     }
 }
 

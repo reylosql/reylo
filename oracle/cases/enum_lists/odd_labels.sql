@@ -1,0 +1,1 @@
+select case o when '(a)' then jsonb_build_object('o', o) when ' b' then jsonb_build_object('o', o, 'n', 1) when 'it''s' then jsonb_build_object('o', o, 'n', 2) else jsonb_build_object('o', o, 'n', 3) end as built, o from odds where o <> 'it''s'

@@ -837,7 +837,7 @@ pub fn shaped(sql: &str, host: &Host) -> Lazy<Result<ShapedStatement, DbError>> 
         let trust = session.statement_trust(host, sql, parsed.as_ref());
         let relations = relations_of(parsed.as_ref());
         let described = engine.described(sql, parsed.as_ref(), &relations, trust.as_ref(), &[]);
-        let columns = columns_where(true, sql, host);
+        let columns = columns_where(true, sql, host).map(|columns| engine.labelled(columns));
         engine.prewarm_shapes(sql, trust.as_ref(), columns.as_ref());
         let (Some(described), Some(trust), Some(columns)) = (described, trust, columns) else { return None };
         let (raw, described) = match described {
@@ -961,18 +961,6 @@ fn catalog_here(host: &Host, functions: &[String], relations: &[String], session
     catalog.views = views;
     trusted(&mut catalog, trust);
     Some(catalog)
-}
-
-/// The columns of the relations `sql` reads, for a statement with a scalar subquery, where an
-/// aggregate is the subquery's own only if a column it reads is one of the subquery's FROM
-/// ([`crate::levels`]), for one with a subscript, which reads JSON only on a `jsonb` column
-/// ([`infer::subscripts`]), and for one over a relation a CHECK of which [`crate::implied`] reads;
-/// no columns for any other statement. `sql` is in the server's `$n` form. For the main statement
-/// this is the question the row-count proof asks of the same relations, so it costs no query of
-/// its own.
-fn level_columns(sql: &str, host: &Host) -> Lazy<Columns> {
-    let columns = columns_where(true, sql, host)?;
-    Some(if columns.checked() || columns.lists() || reads_by_columns(sql) { columns } else { Columns::default() })
 }
 
 /// Whether the text of a statement alone says that how it is read turns on its relations' columns.
@@ -1436,7 +1424,7 @@ impl<'a> Engine<'a> {
             Some((_, relations, functions)) => view_rows_of(functions, relations).map(Some),
             None => None,
         };
-        self.prewarm_shapes(&rewritten.sql, trust.as_ref(), catalog_rows.as_ref().map(|rows| Columns::from_rows(&rows.columns)).as_ref());
+        self.prewarm_shapes(&rewritten.sql, trust.as_ref(), catalog_rows.as_ref().map(|rows| self.labelled(Columns::from_rows(&rows.columns))).as_ref());
         // The unique indexes of every table an `ON CONFLICT (…)` names its arbiter's columns for.
         let conflicts = conflict_targets(&rewritten.sql);
         let arbiters = if conflicts.is_empty() {
@@ -1465,6 +1453,7 @@ impl<'a> Engine<'a> {
         if let Some(rows) = view_rows {
             merge_keys(&mut catalog, build_catalog(operators, rows));
         }
+        catalog.columns = self.labelled(std::mem::take(&mut catalog.columns));
         let mut catalog = Catalog::of(catalog);
         *self.belied.borrow_mut() = crate::bodies::belied_labels(&mut catalog, self.host)?;
         self.definitions.borrow_mut().clone_from(&view_definitions);
@@ -1505,9 +1494,7 @@ impl<'a> Engine<'a> {
         // a WITH query or a derived table, and the fields of the rows it reads whole.
         let (shaped, places) = self.shaped_columns(&rewritten.sql, &described.columns, &trust, &catalog.columns, &raw.params)?;
         // The values each column holds, where they are all known ([`crate::literals`]).
-        let mut tested = self.values(&rewritten.sql, &trust, &catalog.columns, true)?;
-        let mut whole = if tested.as_ref().is_some_and(|(_, narrowed)| *narrowed) { self.values(&rewritten.sql, &trust, &catalog.columns, false)? } else { None };
-        let held = Held::read(described.columns.len(), |by_tests| if by_tests { tested.take() } else { whole.take() });
+        let held = Held::read(described.columns.len(), |tested| self.values(&rewritten.sql, &trust, &catalog.columns, tested));
         let registry = self.registry.borrow();
         let mut unresolved = Vec::new();
         let mut columns = Vec::with_capacity(described.columns.len());
@@ -1520,7 +1507,7 @@ impl<'a> Engine<'a> {
                 }
                 None => {
                     let ty = column_type(col, &registry);
-                    (held.narrow(position, &ty).filter(|_| holds_constants(col)).unwrap_or((ty, None)), col.nullable)
+                    (held.narrow(position, &ty).filter(|_| holds_constants(col, &registry)).unwrap_or((ty, None)), col.nullable)
                 }
             };
             let comment = comments.columns.get(position).cloned().flatten();
@@ -2351,28 +2338,12 @@ impl<'a> Engine<'a> {
     }
 
     /// The values each result column of `sql` holds ([`crate::literals::columns`]).
-    fn values(&self, sql: &str, trust: &Trust, columns: &Columns, tested: bool) -> Lazy<Option<(Vec<Option<Vec<Literal>>>, bool)>> {
+    fn values(&self, sql: &str, trust: &Trust, columns: &Columns, tested: bool) -> Option<(Vec<Option<Vec<Literal>>>, bool)> {
         let written = match self.written_rows.borrow().as_ref().filter(|rows| !rows.targets.is_empty()) {
             Some(rows) => self.oids_by_name.borrow().iter().filter(|(_, oid)| rows.targets.contains_key(oid)).map(|(name, _)| name.clone()).collect(),
             None => HashSet::new(),
         };
-        loop {
-            // An enum none of the statement's own columns is of, whose labels are read here first.
-            let unread = RefCell::new(Vec::new());
-            let labels = |oid: u32| match self.registry.borrow().get(oid) {
-                Some(ty) => (ty.kind == crate::pgtypes::TypeKind::Enum).then(|| ty.labels.clone()),
-                None => {
-                    unread.borrow_mut().push(oid);
-                    None
-                }
-            };
-            let values = crate::literals::columns(sql, crate::literals::Reads { columns, views: &self.definitions.borrow(), written: &written, trust, labels: &labels, tested });
-            let unread = unread.into_inner();
-            if unread.is_empty() {
-                return Some(values);
-            }
-            self.types(&unread)?;
-        }
+        crate::literals::columns(sql, crate::literals::Reads { columns, views: &self.definitions.borrow(), written: &written, trust, tested })
     }
 
     /// The JSON shapes `sql`'s own constructors build, with the describes of the probes they read
@@ -2441,10 +2412,10 @@ impl<'a> Engine<'a> {
                     Vec::new()
                 }
             };
-            let read = |tested: bool| Some(self.values(text, trust, columns, tested)?.map(|(values, _)| values).filter(|v| v.len() == d.columns.len()).unwrap_or_default());
-            let mut values = read(false)?;
+            let read = |tested: bool| self.values(text, trust, columns, tested).map(|(values, _)| values).filter(|v| v.len() == d.columns.len()).unwrap_or_default();
+            let mut values = read(false);
             if given {
-                values = values.into_iter().zip(read(true)?).map(|(whole, left)| told(whole, left)).collect();
+                values = values.into_iter().zip(read(true)).map(|(whole, left)| told(whole, left)).collect();
             }
             outcomes.push(Some(jsonshape::Outcome { columns: d.columns, outer_join, present, built, values }));
         }
@@ -2744,6 +2715,25 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// The columns of the relations `sql` reads, for a statement with a scalar subquery, where an
+    /// aggregate is the subquery's own only if a column it reads is one of the subquery's FROM
+    /// ([`crate::levels`]), for one with a subscript, which reads JSON only on a `jsonb` column
+    /// ([`infer::subscripts`]), and for one over a relation [`crate::implied`] knows a CHECK or a list of
+    /// values of; no columns for any other statement. `sql` is in the server's `$n` form. For the main
+    /// statement this is the question the row-count proof asks of the same relations, so it costs no
+    /// query of its own.
+    fn level_columns(&self, sql: &str) -> Lazy<Columns> {
+        let columns = self.labelled(columns_where(true, sql, self.host)?);
+        Some(if columns.checked() || columns.lists() || reads_by_columns(sql) { columns } else { Columns::default() })
+    }
+
+    /// `columns` with the labels of each enum one is of, whose type was read with its relation
+    /// ([`Engine::prefetch`]).
+    fn labelled(&self, columns: Columns) -> Columns {
+        let registry = self.registry.borrow();
+        columns.with_labels(|ty| registry.get(ty).filter(|ty| ty.kind == crate::pgtypes::TypeKind::Enum).map(|ty| ty.labels.clone()))
+    }
+
     /// Ask for the describe of every probe settling `sql` may read, its own and theirs in turn,
     /// once the casts a probe is pinned with are known: the statements its FROM items run, its
     /// leaf probe, its set operation's arms. Each probe settles the next only once described, so
@@ -2760,7 +2750,7 @@ impl<'a> Engine<'a> {
         // The columns a leaf plan reads are a catalog query, answered in a later round when not
         // yet asked; the leaves wait for it where the plan needs them, and go on without them where
         // only a CHECK might, as they would where the relations hold none.
-        let Some(columns) = level_columns(sql, self.host).or_else(|| (!reads_by_columns(sql)).then(Columns::default)) else { return };
+        let Some(columns) = self.level_columns(sql).or_else(|| (!reads_by_columns(sql)).then(Columns::default)) else { return };
         let plan = infer::plan(sql, Dialect::Postgres, trust, &columns);
         if let Some(set) = &plan.set_op {
             self.prewarm_probe(&set.left, trust);
@@ -2811,7 +2801,7 @@ impl<'a> Engine<'a> {
         }
         // The columns that say whose an aggregate in a scalar subquery is, which `refine` reads:
         // no probe waits on them.
-        let columns = level_columns(sql, self.host).unwrap_or_default();
+        let columns = self.level_columns(sql).unwrap_or_default();
         if let Some(trust) = trust {
             let plan = infer::plan(sql, Dialect::Postgres, trust, &columns);
             if let Some(set) = &plan.set_op {
@@ -3815,7 +3805,7 @@ impl<'a> Engine<'a> {
         if infer::plan(&query.sql, Dialect::Postgres, trust, &Columns::default()).head.iter().flatten().all(|e| infer::resolve(e, None).non_null) {
             return Some(Vec::new());
         }
-        let columns = level_columns(&query.sql, self.host)?;
+        let columns = self.level_columns(&query.sql)?;
         let plan = infer::plan(&query.sql, Dialect::Postgres, trust, &columns);
         let Some(leaves) = plan.leaves.as_ref().filter(|_| plan.set_op.is_none() && !plan.star && plan.reads_leaves()) else { return Some(Vec::new()) };
         let plain = plan.plain_leaves.as_ref().map(|plain| around.with(plain));
@@ -3847,7 +3837,7 @@ impl<'a> Engine<'a> {
                 col.distinct_items |= distinct;
             }
         }
-        let columns = level_columns(sql, self.host)?;
+        let columns = self.level_columns(sql)?;
         let plan = infer::plan(sql, Dialect::Postgres, trust, &columns);
         // Per column: whether it is non-null, and what the statement says of an array's elements.
         let mut reads: Vec<Option<infer::JsonRead>> = Vec::new();
@@ -4668,10 +4658,10 @@ pub(crate) fn column_type(col: &DescribedColumn, registry: &TypeRegistry) -> Typ
 }
 
 /// Whether a column holds the constants the statement writes there as it writes them, and so narrows to
-/// them ([`crate::literals`]): a built-in type does, and a user's type reads each with an input function
-/// of its own.
-pub(crate) fn holds_constants(col: &DescribedColumn) -> bool {
-    col.type_oid < FIRST_NORMAL_OID && !col.whole_row
+/// them ([`crate::literals`]): a built-in type does, and an enum, whose constants are its labels. Any other
+/// type of a user's reads each with an input function of its own.
+pub(crate) fn holds_constants(col: &DescribedColumn, registry: &TypeRegistry) -> bool {
+    !col.whole_row && (col.type_oid < FIRST_NORMAL_OID || registry.get(col.type_oid).is_some_and(|ty| ty.kind == crate::pgtypes::TypeKind::Enum))
 }
 
 /// `ty` as the values `document` admits, when it is a JSON value a CHECK holds to a JSON Schema

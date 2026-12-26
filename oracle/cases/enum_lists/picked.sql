@@ -1,0 +1,1 @@
+select coalesce(cn, 'open') as checked, coalesce(en, 'open') as labelled, coalesce(case when cs = 'open' then cs end, 'paid') as checked_two, coalesce(case when es = 'open' then es end, 'paid') as labelled_two, greatest(es, en) as latest, nullif(es, 'void') as set from invoices

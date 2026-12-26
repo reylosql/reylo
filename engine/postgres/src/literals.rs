@@ -24,6 +24,7 @@
 //! types share, wherever in the statement the comparison stands, and wherever the column is read from.
 
 use crate::cardinality::conjuncts_of;
+use crate::implied::FIRST_USER_OID;
 use crate::infer::Trust;
 use crate::levels::{items, Columns, Level, Withs};
 use crate::pgtypes::oid;
@@ -42,6 +43,7 @@ type Values = Option<Vec<Literal>>;
 struct Known {
     values: Vec<Literal>,
     /// Its type: none for a string constant or a NULL written with none, which what stands beside it types.
+    /// One of the database's own is an enum, whose labels are the only values of such a type known.
     ty: Option<u32>,
     /// Whether it is a constant or a table's column, or made of those alone by what gives one value
     /// wherever it is computed: Postgres may compute an expression of a subquery again after the WHERE
@@ -55,8 +57,7 @@ struct Known {
 enum Source {
     /// The statement writes each, as a constant or a NULL.
     Written,
-    /// A table's CHECKs list them for a column, passed on as they are; each constant beside it is one of
-    /// them.
+    /// A table's column keeps to them, passed on as they are; each constant beside it is one of them.
     Listed,
     /// Anything else, which may be of another type than the column, or compared by another collation.
     Other,
@@ -88,8 +89,9 @@ impl Known {
             of.source = if every.iter().flatten().flatten().all(|value| listed.contains(value)) { Source::Listed } else { Source::Other };
         }
         of.values = any_of(every)?;
-        // A string constant beside a value of another type is read as one of that type.
-        let read = of.ty.is_some_and(|ty| !strings(ty)) && of.values.iter().any(|value| matches!(value, Literal::Text(_)));
+        // A string constant beside a value of another type is read as one of that type, and beside an
+        // enum's as the label it is.
+        let read = of.ty.is_some_and(|ty| !strings(ty) && ty < FIRST_USER_OID) && of.values.iter().any(|value| matches!(value, Literal::Text(_)));
         (!read).then_some(of)
     }
 }
@@ -120,8 +122,6 @@ pub(crate) struct Reads<'c> {
     /// The relations the statement writes and may return rows of that they do not hold.
     pub written: &'c HashSet<String>,
     pub trust: &'c Trust,
-    /// The labels of an enum type, by its oid.
-    pub labels: &'c dyn Fn(u32) -> Option<Vec<String>>,
     /// Whether a WHERE leaves out the values it is FALSE of.
     pub tested: bool,
 }
@@ -138,7 +138,7 @@ pub(crate) fn columns(sql: &str, reads: Reads) -> Option<(Vec<Values>, bool)> {
 /// and every such column lists the same. One of an array's elements is, where it is compared with each
 /// (`= any(:list)`).
 pub(crate) fn params(sql: &str, columns: &Columns, views: &HashMap<String, String>, trust: &Trust) -> HashMap<i32, Vec<Literal>> {
-    let reads = Reads { columns, views, written: &HashSet::new(), trust, labels: &|_| None, tested: false };
+    let reads = Reads { columns, views, written: &HashSet::new(), trust, tested: false };
     let relations = Relations { reads, views: RefCell::default(), tables: RefCell::default(), narrowed: Cell::new(false) };
     let mut compared = Compared::default();
     let Ok(parsed) = crate::stack::view(sql) else { return HashMap::new() };
@@ -224,7 +224,7 @@ impl Relations<'_> {
         read
     }
 
-    /// The values of the column at `position` of the table `relation`, by its CHECKs.
+    /// The values the column at `position` of the table `relation` keeps to.
     fn table(&self, relation: &str, position: usize) -> Values {
         let mut tables = self.tables.borrow_mut();
         if !tables.contains_key(relation) {
@@ -463,18 +463,11 @@ impl<'q> Reader<'q, '_> {
 
     /// What a column of an item of the FROM holds in the rows the query's tests leave.
     fn shown(&self, query: &Query<'q>, item: usize, at: usize) -> Option<Known> {
-        let Reads { columns, views, written, trust, labels, tested } = self.relations.reads;
+        let Reads { columns, views, written, trust, tested } = self.relations.reads;
         let known = match (query.items.get(item)?.node.as_ref()?, query.level.relation_at(item)) {
             (N::RangeVar(_), Some(relation)) if written.contains(relation) => return None,
             (N::RangeVar(_), Some(relation)) if views.contains_key(relation) => self.relations.view(relation)?.get(at)?.clone()?,
-            (N::RangeVar(_), Some(relation)) => {
-                let ty = columns.type_at(relation, at)?;
-                let (values, source) = match self.relations.table(relation, at) {
-                    Some(values) => (values, Source::Listed),
-                    None => (labels(ty)?.into_iter().map(Literal::Text).collect(), Source::Other),
-                };
-                Known { values, ty: Some(ty), stable: true, source }
-            }
+            (N::RangeVar(_), Some(relation)) => Known { values: self.relations.table(relation, at)?, ty: Some(columns.type_at(relation, at)?), stable: true, source: Source::Listed },
             (N::RangeVar(table), None) => {
                 let (select, scope) = self.with_query(&query.scope, &table.relname)?;
                 self.column(select, &scope, at)?
@@ -615,7 +608,7 @@ impl<'q> Reader<'q, '_> {
                     // user may have made another: a double to a `numeric` rounds, `0.30000000000000004` to 0.3.
                     let keeps = match common(ty, target) {
                         Some(_) => ty != oid::FLOAT8 || target == oid::FLOAT8,
-                        None => strings(target) && ty >= crate::implied::FIRST_USER_OID,
+                        None => strings(target) && ty >= FIRST_USER_OID,
                     };
                     trust.resolves(Kind::Cast, name, &[Operand::Is(ty)]).filter(|_| keeps)?;
                 }
@@ -819,7 +812,7 @@ mod tests {
     use super::*;
 
     fn columns(sql: &str) -> Option<Vec<Values>> {
-        super::columns(sql, Reads { columns: &Columns::default(), views: &HashMap::new(), written: &HashSet::new(), trust: &Trust::default(), labels: &|_| None, tested: true }).map(|(columns, _)| columns)
+        super::columns(sql, Reads { columns: &Columns::default(), views: &HashMap::new(), written: &HashSet::new(), trust: &Trust::default(), tested: true }).map(|(columns, _)| columns)
     }
 
     fn shown(sql: &str) -> Vec<Option<Vec<String>>> {
@@ -890,8 +883,9 @@ mod tests {
     /// What a statement's columns hold over [`catalog`].
     fn held(sql: &str) -> Vec<Option<Vec<String>>> {
         let (columns, views) = catalog();
+        let columns = columns.with_labels(|ty| (ty == 16700).then(|| vec!["low".into(), "high".into()]));
         let trust = Trust::default();
-        written(super::columns(sql, Reads { columns: &columns, views: &views, written: &HashSet::from(["ruled".to_string()]), trust: &trust, labels: &|oid| (oid == 16700).then(|| vec!["low".into(), "high".into()]), tested: true }).expect("columns").0)
+        written(super::columns(sql, Reads { columns: &columns, views: &views, written: &HashSet::from(["ruled".to_string()]), trust: &trust, tested: true }).expect("columns").0)
     }
 
     #[test]

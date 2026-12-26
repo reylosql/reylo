@@ -6,9 +6,10 @@
 //!   full, as the tree is read under its `sql_mode` ([`crate::mysql::analyze`] reads none otherwise): a
 //!   quoted string, a number, `TRUE` and `FALSE`, which MySQL holds as 1 and 0, and a number's negation.
 //!   A string with an introducer (`_latin1'a'`) or of the national set (`N'a'`) is the set's, and none.
-//! - A table's column of whole numbers is each its CHECKs list ([`crate::implied::listed`]), but those the
-//!   WHERE is FALSE of, or what holds in the branch of a `CASE` or an `IF` it is read in. A CHECK compares strings under the column's collation, which takes `'LIVE'` for
-//!   `'live'` or `'live '` for it, so it lists none of a string column's.
+//! - A table's column of whole numbers is each its CHECKs list, and an ENUM each of its labels
+//!   ([`crate::implied::listed`]), but those the WHERE is FALSE of, or what holds in the branch of a `CASE`
+//!   or an `IF` it is read in. A CHECK compares strings under the column's collation, which takes `'LIVE'`
+//!   for `'live'` or `'live '` for it, so it lists none of a string column's.
 //! - A column of a derived table, a WITH query or a view is what that query gives it.
 //! - A `CASE`, an `IF`, a `COALESCE`, `GREATEST`, `LEAST`, `NULLIF`, `MIN`, `MAX` and a scalar subquery is
 //!   one of the values it picks from, a `UNION`'s column either arm's, an `INTERSECT`'s or an `EXCEPT`'s
@@ -29,7 +30,7 @@ pub(crate) type Values = Option<Vec<Literal>>;
 /// A query's columns, each by its name in lower case, none for an expression the server names.
 pub(crate) type Columns = Vec<(String, Values)>;
 
-/// The values a table's CHECKs list for its columns, each by its name in lower case.
+/// The values a table's columns keep to, each by its name in lower case.
 pub(crate) type Listed = Vec<(String, Vec<Literal>)>;
 
 /// What a query's values are read by: the catalog, whether a WHERE leaves out the values it is FALSE of,

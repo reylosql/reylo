@@ -86,7 +86,7 @@ export type Analysis = {
   /** `bind_length`: the SQL Server declaration's length where a wider parameter could change the result type. */
   params: { name: string; type: EngineType; identity?: string; nullable?: boolean; optional?: boolean; comment?: string; schema?: import("./engine-type.ts").JsonSchema; cast?: string; bind_length?: number; delimiter?: string; members?: { written: string; schema?: import("./engine-type.ts").JsonSchema }[] }[];
   /** `described`: a ClickHouse column's type as the server names it, which the run time holds each result's against (src/drivers-clickhouse.ts). */
-  columns: { name: string; type: EngineType; identity?: string; nullable?: boolean; comment?: string; delimiter?: string; described?: string }[];
+  columns: { name: string; type: EngineType; identity?: string; nullable?: boolean; comment?: string; delimiter?: string; described?: string; whole?: EngineType }[];
   cardinality: "one" | "at_most_one" | "many" | "none";
   /** What running the statement may do, an upper bound (spec/index.ts, `Capabilities`); absent where nothing is said. */
   capabilities?: import("../spec/index.ts").Capabilities;

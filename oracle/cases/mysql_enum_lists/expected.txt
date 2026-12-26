@@ -1,0 +1,12 @@
+case_value.sql: many () -> { one: enum('open')?, filled: varchar('void' | 'open' | 'paid'), other: varchar('void' | 'open' | 'paid' | 'none'), kept: char('void' | 'open' | 'paid')?, latest: char('void' | 'open' | 'paid'), top: varchar('void' | 'open' | 'paid') }
+derived.sql: many () -> { st: enum('paid'), again: enum('open' | 'paid'), viewed: enum('open')? }
+grouped.sql: many () -> { st: enum('open' | 'paid'), n: bigint, every: json ({ kind: 'open' } | { kind: 'void' | 'open' | 'paid', at: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)? })[] }
+outer_join.sql: many () -> { side: enum('left' | 'right')?, built: json { side: 'left' } | { side: 'right', n: 1 }? }
+tag.sql: many () -> { built: json { kind: 'open', due: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/) } | { kind: 'paid', paid_at: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)? } | { kind: 'void' }?, numbered: json { kind: 2, due: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/) } | { kind: 3, paid_at: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)? } | { kind: 1 }? }
+tag_else.sql: many () -> { built: json { kind: 'open' } | { kind: 'paid', at: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)? } | { kind: 'void', was: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/) }, chosen: json { kind: 'open' } | { other: 'void' | 'open' | 'paid' } }
+unions.sql: many () -> { st: enum('open' | 'left' | 'right') }
+where_cased.sql: many () -> { st: enum('Open'), bin: enum('open' | 'OPEN'), near: enum('é' | 'x'), lang: enum('ch' | 'h' | 'x') }
+where_empty.sql: many () -> { st: enum('void' | 'open' | 'paid') }
+where_equal.sql: many () -> { st: enum('paid'), en: enum('open' | 'paid'), num: int(3) }
+where_not.sql: many () -> { st: enum('open' | 'paid'), built: json { kind: 'void' | 'open' | 'paid' } }
+where_number.sql: many () -> { st: enum('void' | 'open' | 'paid') }

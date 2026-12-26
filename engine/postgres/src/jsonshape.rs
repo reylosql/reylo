@@ -2582,7 +2582,7 @@ impl ResolveCtx<'_> {
     /// holds.
     fn column(&self, col: &DescribedColumn, values: Option<&[Literal]>) -> Type {
         let ty = crate::postgres::column_type(col, self.registry);
-        let held = values.filter(|_| self.document && crate::postgres::holds_constants(col));
+        let held = values.filter(|_| self.document && crate::postgres::holds_constants(col, self.registry));
         held.and_then(|values| reylo_engine_core::literal::narrow_inside(&ty, values)).unwrap_or(ty)
     }
 

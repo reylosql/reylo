@@ -27,7 +27,8 @@ export function descriptor(sql: string, dialect: Database, version: string, a: A
     result: {
       kind: "table",
       cardinality: a.cardinality,
-      columns: a.columns.map((c) => ({ name: c.name, type: c.type, ...(c.nullable && { nullable: true }), ...(c.comment !== undefined && { comment: c.comment }) })),
+      // An enum the database names has every label, whichever a test left out (`Column::descriptor`).
+      columns: a.columns.map((c) => ({ name: c.name, type: c.whole?.kind === "enum" && c.whole.label !== undefined ? c.whole : c.type, ...(c.nullable && { nullable: true }), ...(c.comment !== undefined && { comment: c.comment }) })),
       ...(a.cardinality === "many" && a.unique?.length && { unique: a.unique }),
       ...(a.cardinality === "many" && a.order?.length && { order: a.order }),
     },

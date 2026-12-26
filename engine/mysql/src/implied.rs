@@ -80,22 +80,26 @@ fn compares(column: &crate::mysql_tables::Column) -> Option<Compares> {
     (!zero_date && !column.is_virtual()).then_some(compares)
 }
 
-/// The whole numbers the CHECKs of `table` list for each of its columns, by its name in lower case. A
-/// client reads a TINYINT(1) as a truth value, whatever numbers it holds.
+/// The values each column of `table` keeps to, by its name in lower case: the whole numbers its CHECKs list,
+/// and an ENUM's labels, but for the empty string a session that isn't strict stores for any other. A client
+/// reads a TINYINT(1) as a truth value, whatever numbers it holds.
 pub(crate) fn listed(table: &crate::mysql_tables::Table) -> Option<Vec<(String, Vec<Literal>)>> {
     let columns: Vec<&str> = table.columns.iter().filter(|column| column.column_type != "tinyint(1)" && compares(column) == Some(Compares::Integers)).map(|column| column.name.as_str()).collect();
-    if table.checks.is_empty() || columns.is_empty() {
-        return None;
-    }
     let own = |e: &Expr| column(e)?.pop().filter(|name| columns.contains(&name.as_str())).map(|name| (name, Compares::Integers));
-    let checks: Vec<Condition> = table.checks.iter().filter_map(|text| catalog_expr(text)).map(|check| condition(&check, &own)).collect();
-    Some(rules::listed(&checks, |_, _| true).into_iter().map(|(column, values)| (column.to_string(), values)).collect())
+    let checks: Vec<Condition> = table.checks.iter().filter(|_| !columns.is_empty()).filter_map(|text| catalog_expr(text)).map(|check| condition(&check, &own)).collect();
+    let labels = table.columns.iter().filter(|column| crate::mysql_tables::data_type(&column.column_type) == "enum" && compares(column) == Some(Compares::Strings)).filter_map(|column| {
+        let labels = crate::mysql_types::labels(&column.column_type)?;
+        Some((column.name.clone(), labels.into_iter().map(Literal::Text).collect()))
+    });
+    let listed: Vec<_> = rules::listed(&checks, |_, _| true).into_iter().map(|(column, values)| (column.to_string(), values)).chain(labels).collect();
+    (!listed.is_empty()).then_some(listed)
 }
 
-/// Which of `values`, a column's of whole numbers, a row that passed each of `filters` may hold in it, where
+/// Which of `values`, a column's ([`listed`]), a row that passed each of `filters` may hold in it, where
 /// `reads` tells the column from another ([`rules::passing`]).
 pub(crate) fn passing<'e>(values: Vec<Literal>, filters: impl IntoIterator<Item = &'e Expr>, reads: &dyn Fn(&Expr) -> bool) -> Vec<Literal> {
-    let own = |e: &Expr| reads(e).then(|| (String::new(), Compares::Integers));
+    let compares = if matches!(values.first(), Some(Literal::Text(_))) { Compares::Strings } else { Compares::Integers };
+    let own = |e: &Expr| reads(e).then(|| (String::new(), compares));
     let facts: Vec<Condition> = filters.into_iter().map(|filter| condition(filter, &own)).collect();
     rules::passing("", values, &facts)
 }

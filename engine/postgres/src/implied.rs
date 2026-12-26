@@ -212,13 +212,17 @@ fn check(text: &str, conditions: &Conditions) -> Option<Condition> {
     Some(conditions.read(select.where_clause.as_deref()?))
 }
 
-/// The values the CHECKs of `relation` list for each of its columns that holds a `text`, a `varchar` or a
-/// whole number, by its name. A `char` pads what it lists.
+/// The values each column of `relation` keeps to, by its name: those the CHECKs list for one that holds a
+/// `text`, a `varchar` or a whole number, and the labels of the enum one is of. A `char` pads what it lists.
 pub(crate) fn listed(columns: &Columns, relation: &str, trust: &Trust) -> Vec<(String, Vec<Literal>)> {
     let ty = |column: &str| columns.type_of(relation, column).filter(|ty| matches!(*ty, oid::TEXT | oid::VARCHAR | oid::INT2 | oid::INT4 | oid::INT8));
     let stored = Conditions { trust, column: &|node| typed(node, &ty, &bare) };
     let checks: Vec<Condition> = columns.listing(relation).iter().filter_map(|text| check(text, &stored)).collect();
-    rules::listed(&checks, |_, _| true).into_iter().map(|(column, values)| (column.to_string(), values)).collect()
+    let labels = columns.of(relation).into_iter().flatten().enumerate().filter_map(|(at, column)| {
+        let labels = columns.labels(columns.type_at(relation, at)?)?;
+        Some((column.clone(), labels.iter().cloned().map(Literal::Text).collect()))
+    });
+    rules::listed(&checks, |_, _| true).into_iter().map(|(column, values)| (column.to_string(), values)).chain(labels).collect()
 }
 
 /// Which of `values`, a column's of type `ty`, a row that passed every one of `tests` may hold in it,
@@ -233,8 +237,8 @@ pub(crate) fn passing(values: Vec<Literal>, tests: &[&Node], ty: u32, trust: &Tr
     rules::passing("", values, &facts)
 }
 
-/// The column, as `tests` write it, whose every value its CHECKs list is one they are FALSE of, so that it
-/// is NULL in a row each is TRUE of.
+/// The column, as `tests` write it, whose every value ([`listed`]) is one they are FALSE of, so that it is
+/// NULL in a row each is TRUE of.
 pub(crate) fn exhausted<'t>(level: &Level, columns: &Columns, trust: &Trust, tests: &[&'t Node]) -> Option<&'t Node> {
     fn compared_in<'t>(test: &'t Node, out: &mut Vec<&'t Node>) {
         match test.node.as_ref() {

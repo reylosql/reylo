@@ -6,7 +6,7 @@
 //! module says what they are as values of the type the server describes the column as, or that
 //! one of them is no value it holds unchanged, which leaves the type as it was.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crate::types::{DecimalType, EnumType, IntegerType, Kind, SizeUnit, StringType, Type};
 
@@ -171,9 +171,11 @@ pub fn narrow(ty: &Type, literals: &[Literal]) -> Option<Type> {
         return None;
     }
     let label = if known.is_some() { ty.label.clone() } else { None };
-    // A value the enum already lists keeps its name.
-    let named: HashMap<&str, _> = known.into_iter().flatten().map(|k| (k.value.as_str(), k)).collect();
-    let values = values.into_iter().map(|v: String| named.get(v.as_str()).map_or_else(|| v.clone().into(), |k| (*k).clone())).collect();
+    let values = match known {
+        // An enum's own values keep its order, and each the name it has there.
+        Some(known) => known.iter().filter(|k| seen.contains(&k.value)).cloned().collect(),
+        None => values.into_iter().map(Into::into).collect(),
+    };
     Some(Type { kind: EnumType { ty: Box::new(base.clone()), values }.into_kind(), label, comment: ty.comment.clone().filter(|_| known.is_some()), title: ty.title.clone().filter(|_| known.is_some()), ext: ty.ext.clone().filter(|_| known.is_some()) })
 }
 

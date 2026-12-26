@@ -1,0 +1,1 @@
+select ds, case ds::st when 'open' then jsonb_build_object('kind', ds) when 'paid' then jsonb_build_object('kind', ds, 'at', paid_at) end as built, case ds::st when 'open' then 1 when 'paid' then 2 when 'void' then 3 end as every from invoices

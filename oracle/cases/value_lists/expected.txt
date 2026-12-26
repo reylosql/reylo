@@ -12,7 +12,7 @@ distinct_on.sql: many () -> { live: int2(0 | 1), status: text(¬NUL, 'draft' | '
 double_rounded.sql: one () -> { n: numeric, t: text(¬NUL) }
 enum_text.sql: many () -> { level: public.level('low' | 'high'), t: text(¬NUL, 'low' | 'high'), c: text(¬NUL, 'low' | 'high' | 'none') }
 enum_text_only.sql: many () -> { j: text(¬NUL), t: text(¬NUL, 'low' | 'high'), status: text(¬NUL, 'open') }
-enum_text_where.sql: many () -> { level: public.level('low' | 'high'), t: text(¬NUL, 'high') }
+enum_text_where.sql: many () -> { level: public.level('high'), t: text(¬NUL, 'high') }
 for_update.sql: many () -> { status: text(¬NUL, 'live') }
 generated.sql: many () -> { n: int4(1), twice: int4(2 | 4)? }
 greatest_least.sql: many () -> { g: text(¬NUL, 'draft' | 'live' | 'gone' | 'aaa'), l: int4(0 | 1) }
