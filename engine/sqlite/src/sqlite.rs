@@ -7087,13 +7087,13 @@ mod tests {
         .map(String::from);
         // How many of each parameter's values the statement compares it with.
         let taken = |sql: &str| analyze_ddl(sql, &ddl, &Extras::default()).analysis.params.iter().map(|p| p.compared.as_ref().map_or(0, Vec::len)).collect::<Vec<_>>();
-        for test in ["status = :s", ":s = status", "status != :s", "status is :s", "status is not :s", "status > :s", "status in (:s)", "status not in (:s, 'open')", "status between :s and 'x'", "case status when :s then 1 end", "(id, status) > (1, :s)", "coalesce(was, status) = :s", "(select max(status) from orders) = :s", "id in (select id from v where s = :s)", "exists (select 1 from loose l where l.id = orders.id and orders.status = :s)", ":s in (status, was)", ":s in (select status from orders)", "coalesce(was, 'open') = :s", ":s in (status, 'open')", "case when note is null then status else was end = :s", "nullif(status, 'open') = :s"] {
+        for test in ["status = :s", ":s = status", "status != :s", "status is :s", "status is not :s", "status in (:s)", "status not in (:s, 'open')", "case status when :s then 1 end", "(id, status) = (1, :s)", "coalesce(was, status) = :s", "(select max(status) from orders) = :s", "id in (select id from v where s = :s)", "exists (select 1 from loose l where l.id = orders.id and orders.status = :s)", ":s in (status, was)", ":s in (select status from orders)", "coalesce(was, 'open') = :s", ":s in (status, 'open')", "case when note is null then status else was end = :s", "nullif(status, 'open') = :s"] {
             assert_eq!(taken(&format!("select id from orders where {test}")), [2], "{test}");
         }
         assert_eq!(taken("with a as (select s from v union all select was from orders) select s from a where s = :s"), [2]);
         assert_eq!(taken("update orders set note = 'x' where status = :s"), [2]);
         assert_eq!(taken("delete from orders where status in (:a, :b)"), [2, 2]);
-        for test in ["status = cast(:s as text)", "cast(status as text) = :s", "status = :s collate nocase", "status like :s", "status = :s || ''", "status || '' = :s", "status = coalesce(:s, status)", "n = :s", "note = :s", "case when n = 1 then 'a' else 'b' end = :s", "nullif(:s, status) = 'x'", "coalesce(was, 'none') = :s", ":s in (status, note)", "case when note = 'x' collate nocase then status else was end = :s"] {
+        for test in ["status > :s", "status between :s and 'x'", "(id, status) > (1, :s)", "status > :s or (status = :s and id > 1)", "status = cast(:s as text)", "cast(status as text) = :s", "status = :s collate nocase", "status like :s", "status = :s || ''", "status || '' = :s", "status = coalesce(:s, status)", "n = :s", "note = :s", "case when n = 1 then 'a' else 'b' end = :s", "nullif(:s, status) = 'x'", "coalesce(was, 'none') = :s", ":s in (status, note)", "case when note = 'x' collate nocase then status else was end = :s"] {
             assert_eq!(taken(&format!("select id from orders where {test}")), [0], "{test}");
         }
         assert_eq!((taken("select id from loose where a = :s"), taken("select id from loose where b = :s")), (vec![0], vec![0]));

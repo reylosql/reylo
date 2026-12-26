@@ -900,7 +900,7 @@ mod tests {
         let one = |number: i32, values: &[&str]| vec![(number, v(values).unwrap())];
         let (status, note) = (["'draft'", "'live'"], ["'live'", "'gone'"]);
         for test in [
-            "status = $1", "$1 = o.status", "status <> $1", "status < $1", "status is distinct from $1", "status in ('live', $1)", "status between $1 and 'x'", "(id, status) > (1, $1)", "(id, status) = (1, $1)",
+            "status = $1", "$1 = o.status", "status <> $1", "status is distinct from $1", "status in ('live', $1)", "(id, status) = (1, $1)",
             "not (status = $1 or tier = 'free')", "case status when $1 then true end", "nullif(status, $1) is null", "status = $1 or $1 = status", "(select status from orgs limit 1) = $1", "coalesce(status, null) = $1",
             "exists (select from notes n where n.org_id = o.id and o.status = $1)", "id in (select id from feed where status = $1)", "exists (select from notes n join feed f on f.status = $1)", "id = (select count(*) filter (where status = $1) from orgs)",
             "$1 in (status, status)", "$1 in (select status from orgs)", "$1 = any (select status from feed)", "coalesce(status, 'live') = $1", "nullif(status, 'live') = $1", "$1 in (status, 'live')",
@@ -920,8 +920,9 @@ mod tests {
             assert_eq!(taken(sql), one(1, &status), "{sql}");
         }
         assert_eq!(taken("select n.id from notes n where exists (select from orgs o where o.id = n.org_id and n.status = $1)"), one(1, &note));
-        // One use that is no such comparison, or one with a column of another list, and it takes any string.
+        // One use that is no such comparison, as `<` is none, or one with a column of another list, and it takes any string.
         for test in [
+            "status < $1", "status between $1 and 'x'", "(id, status) > (1, $1)", "status > $1 or (status = $1 and id > 1)",
             "status = $1::text", "status = $1 or $1 = 'all'", "status = $1 or $1 is null", "status = $1 or tier = $1", "status = $1 or id::text = $1", "status like $1", "status = $1 || ''", "status = coalesce($1, status)", "status::text = $1", "status = $1 collate \"C\"", "status collate \"C\" = $1",
             "case when id = 1 then 'a' else 'b' end = $1", "code = $1", "status = any(array[$1])", "exists (select from (select 'x' as status) n where status = $1)", "status operator(app.=) $1",
             "nullif($1, status) = 'x'", "coalesce(status, 'none') = $1", "$1 in (status, tier || '')", "status in ($1, 'x' collate \"C\")", "coalesce(nullif(status, tier), status) = $1", "status in ($1, lower('X'))",
