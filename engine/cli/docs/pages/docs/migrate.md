@@ -2,7 +2,7 @@
 
 > Put your schema in schema.sql, and Reylo Migrate writes, checks, and runs each migration on Postgres, MySQL, SQLite, and SQL Server (in preview).
 
-Model your schema in `schema.sql`, write each change into a migration with `reylo migrate new`, and run it with `reylo migrate dev`:
+Model your schema in `schema.sql`. Write each change into a migration with `reylo migrate new`, then run it with `reylo migrate dev`:
 
 ## Basic usage
 
@@ -51,7 +51,7 @@ $ reylo migrate init
   └── reylo.lock          the order the migrations run in
 ```
 
-Commit the `reylo` directory to version control (change the path with [`dir`](https://reylo.dev/docs/configuration#dir) in `.reylo.yaml`).
+Commit the `reylo` directory to version control. To move it, set [`dir`](https://reylo.dev/docs/configuration#dir) in `.reylo.yaml`.
 
 Edit `schema.sql`:
 
@@ -74,7 +74,7 @@ $ reylo migrate new add_bio
   + added column users.bio
 ```
 
-The generated migration is plain SQL. Edit it directly to add data migrations:
+The migration is plain SQL. Edit it to add data changes:
 
 `20261104140347_add_bio.sql`:
 

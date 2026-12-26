@@ -27,7 +27,7 @@ Hover any mark or row name for details (see [Comparisons](https://reylo.dev/docs
 
 ## Comparison guides
 
-Side-by-side differences and migration steps from existing ORMs and SQL toolkits:
+How each tool differs, and how to move from it:
 
   - **[Drizzle](https://reylo.dev/docs/drizzle)**: Compare Reylo Migrate against Drizzle Kit and move your schema and queries incrementally.
   - **[Prisma](https://reylo.dev/docs/prisma)**: Compare Reylo Migrate against Prisma Migrate and adopt Reylo alongside Prisma Client.

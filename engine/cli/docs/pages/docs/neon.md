@@ -2,15 +2,15 @@
 
 > Use Reylo with Neon. Covers direct vs pooled connection strings, Neon's serverless HTTP and WebSocket drivers, pg and postgres.js, and database branches.
 
-Neon is Postgres, so everything on the [Postgres](https://reylo.dev/docs/postgres) page holds for it.
+Neon is Postgres, so everything on the [Postgres](https://reylo.dev/docs/postgres) page applies.
 
 | | |
 | --- | --- |
 | Dialect | Postgres |
 | The type check reads | The direct connection string, through [`direct_url`](https://reylo.dev/docs/configuration#direct_url) |
-| Queries run on | `@neondatabase/serverless`, `pg`, postgres.js or Drizzle Postgres, through the pooled connection string |
+| Queries run on | `@neondatabase/serverless`, `pg`, postgres.js, or Drizzle Postgres, through the pooled connection string |
 | Transactions | On a `Pool`'s client over a WebSocket, not on `neon()` over HTTP |
-| Branches | Each has connection strings of its own, to type against its schema |
+| Branches | Each has its own connection strings, so you can type against its schema |
 | Edge runtimes | Neon's driver, on [Next.js](https://reylo.dev/docs/nextjs)'s edge runtime and in [Cloudflare Workers](https://reylo.dev/docs/d1#setup) |
 
 ```sql
@@ -44,13 +44,13 @@ direct_url: ${DATABASE_URL_UNPOOLED}
 
 Why the direct connection:
 
-- Neon's pooler is PgBouncer in transaction mode. Your app's queries can go through it. The type check can fail there, and [migrations](https://reylo.dev/docs/migrate) refuse it, since the pooler shares sessions between clients.
-- Without this line, Reylo reads `DATABASE_URL` and nothing else. Neon's Vercel integration names the direct string `DATABASE_URL_UNPOOLED`.
-- The type check takes the string as Neon writes it, [TLS settings](https://reylo.dev/docs/configuration#direct_url) included.
+- Neon's pooler is PgBouncer in transaction mode, which shares sessions between clients. It's fine for your app's queries. The type check can fail there, and [migrations](https://reylo.dev/docs/migrate) refuse it.
+- Without this line, Reylo reads only `DATABASE_URL`. Neon's Vercel integration names the direct string `DATABASE_URL_UNPOOLED`.
+- Paste the string as Neon writes it, [TLS settings](https://reylo.dev/docs/configuration#direct_url) included.
 
 ## Serverless driver
 
-Pass `neon()` from `@neondatabase/serverless`, which sends each query over HTTP:
+To send each query over HTTP, pass `neon()` from `@neondatabase/serverless`:
 
 `main.ts`:
 
@@ -76,11 +76,11 @@ from users
 where id = :id
 ```
 
-Reylo also takes a `Pool` or `Client` from the same package, which connect over a WebSocket. Pass those to `reylo/adapters/pg`.
+A `Pool` or `Client` from the same package connects over a WebSocket. Pass those to `reylo/adapters/pg`.
 
 ## Transactions
 
-A transaction needs a connection, which a `Pool` holds:
+Transactions need a connection, so pass a `Pool`:
 
 `main.ts`:
 
@@ -125,7 +125,7 @@ const [ada, grace] = await db.batch([
 
 ## TCP drivers
 
-Over TCP, use the pooled connection string. Make a `pg` pool, a postgres.js client or a Drizzle Postgres pool, or in Rust an sqlx pool:
+Over TCP, use the pooled connection string. Make a `pg` pool, a postgres.js client, or a Drizzle Postgres pool, or in Rust an sqlx pool:
 
 **pg**:
 
@@ -189,7 +189,7 @@ Neon's CLI prints a branch's direct connection string:
 neon connection-string my-branch
 ```
 
-To type against your own branch, set it in `.env.local`, which Reylo reads before `.env`:
+To type against your own branch, set it in `.env.local`. Reylo reads it before `.env`:
 
 `.env.local`:
 
@@ -197,7 +197,7 @@ To type against your own branch, set it in `.env.local`, which Reylo reads befor
 DATABASE_URL_UNPOOLED=postgresql://…@ep-mine.us-east-2.aws.neon.tech/neondb
 ```
 
-A branch starts with its parent's schema, so run your migrations on it before the type check reads it.
+A branch starts with its parent's schema. Run your migrations on it before the type check.
 
 ## Pull requests
 
@@ -248,12 +248,12 @@ jobs:
 
 What the action gives you:
 
-- The action's `db_url` is the branch's direct connection string, and `db_url_pooled` its pooled one.
-- Neon's Vercel integration can also create a branch for each preview deployment, with its own `DATABASE_URL_UNPOOLED`. It starts with its parent's schema, so [run the build on a dry run of the deploy](https://reylo.dev/docs/deployment#build-before-migrate).
+- The action's `db_url` is the branch's direct connection string. Its `db_url_pooled` is the pooled one.
+- Neon's Vercel integration can also create a branch for each preview deployment, with its own `DATABASE_URL_UNPOOLED`. The branch starts with its parent's schema, so [run the build on a dry run of the deploy](https://reylo.dev/docs/deployment#build-before-migrate).
 
 ## Edge runtimes
 
-Neon's driver connects over HTTP and WebSockets, so it runs where TCP doesn't, such as a Cloudflare Worker:
+Neon's driver connects over HTTP and WebSockets. Use it where TCP doesn't work, such as in a Cloudflare Worker:
 
 `worker.ts`:
 
@@ -272,6 +272,6 @@ export default {
 
 In a Worker:
 
-- No `nodejs_compat` flag is needed, only the [Vite plugin](https://reylo.dev/docs/d1#setup) to load `.sql` files.
-- Use it the same way on [Next.js](https://reylo.dev/docs/nextjs)'s edge runtime.
-- In an edge runtime, connect, use and close a `Pool` or `Client` within one request.
+- You don't need the `nodejs_compat` flag, only the [Vite plugin](https://reylo.dev/docs/d1#setup) to load `.sql` files.
+- Neon's driver works the same way on [Next.js](https://reylo.dev/docs/nextjs)'s edge runtime.
+- In an edge runtime, connect, use, and close a `Pool` or `Client` within one request.

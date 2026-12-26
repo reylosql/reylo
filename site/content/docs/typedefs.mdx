@@ -1,6 +1,6 @@
 ---
 title: Reylo Type Defs
-description: A format for types, which says what values a column, a parameter or a field can hold.
+description: A format for types, which says what values a column, a parameter, or a field can hold.
 ---
 
 Reylo Type Defs is Reylo's internal draft format for the parameter and column types it [analyzes](/docs#inference).
@@ -23,14 +23,14 @@ Five rules hold for every type:
 - **Values inside a type are strings**, in the kind's canonical text. So a 64-bit bound or a date survives any encoding. Counts, such as `bits`, and code points are integers.
 - **A flag appears only when it's true.** Its absence means false.
 - **A label is the database's name** for the type, where it has one. It never changes what the type means.
-- **A comment** is the source's documentation of a named type. **A title** is a short name for a reader, as in JSON Schema. The label is the database's name for the type. Neither says anything of the values.
+- **A comment** is the source's documentation of a named type. **A title** is a short name for a reader, as in JSON Schema. Neither says anything about the values.
 - **Tool metadata goes in `ext`.** Any type or field may carry an `ext` object keyed by tool namespace, as in `{ "ext": { "heyapi": { … } } }`. It never changes which values the type holds, and readers ignore unknown namespaces.
 
 ## Slots
 
 Where a value stands, with whether it may be null.
 
-A slot is a column, a parameter, a field, or an element, key or value of a collection. It holds a `type`, and `nullable` where the value may be null. Nullability is on the slot, never in the type, since an outer join makes any column nullable.
+A slot is a column, a parameter, a field, or an element, key, or value of a collection. It holds a `type`, and `nullable` where the value may be null. Nullability is on the slot, never in the type, since an outer join makes any column nullable.
 
 ```jsonc
 // A string that may be null
@@ -96,7 +96,7 @@ A comparison's result is one on every database, though MySQL and SQLite deliver 
 
 A whole number.
 
-When `bits` is set, its range is two's complement unless `unsigned`. Without `bits`, the integer has no size bound, though Reylo's engine always writes `bits`. A bound is always inclusive, since `x > 0` is `x >= 1`.
+When `bits` is set, the range is two's complement, or unsigned with `unsigned`. Without `bits`, the integer has no size bound. Reylo's engine always writes `bits`. A bound is always inclusive, since `x > 0` is `x >= 1`.
 
 <TypeDef holds={["-2147483648", "0", "2147483647"]} types={{"postgres": ["smallint", "integer", "bigint", "oid"], "mysql": ["tinyint", "smallint", "mediumint", "int", "bigint", "year", "boolean"], "sqlite": ["integer"], "clickhouse": ["Int8", "Int16", "Int32", "Int64", "Int128", "Int256", "UInt8", "UInt16", "UInt32", "UInt64", "UInt128", "UInt256"], "sqlserver": ["tinyint", "smallint", "int", "bigint"]}}>
 
@@ -160,7 +160,13 @@ Its `precision` counts its digits, and its scale the digits after the point. A d
 
 ### `string`
 
-With no `encoding`, it's any valid Unicode text. An `encoding` names its character set, from a [fixed list](#specification). With `ill_formed`, a value may be any sequence of that set's code units. A `code_points` field narrows the characters further. Its size counts code points unless its `unit` says otherwise. A `pattern` is a Unicode-mode `/u` [ECMAScript](https://tc39.es/ecma262/#sec-regexp-regular-expression-objects) regular expression, matching JSON Schema's `pattern`. It matches anywhere in the value unless anchored with `^` and `$`. A `format` names what the text is meant to be, by JSON Schema's format names or a source's own. It says nothing of the values, so a rule every value keeps is a `pattern`.
+With no `encoding`, it's any valid Unicode text. Its fields:
+
+- **An `encoding`** names its character set, from a [fixed list](#specification). With `ill_formed`, a value may be any sequence of that set's code units.
+- **A `code_points` field** narrows the characters further.
+- **A `size`** counts code points, unless its `unit` says otherwise.
+- **A `pattern`** is an [ECMAScript](https://tc39.es/ecma262/#sec-regexp-regular-expression-objects) regular expression in Unicode mode (`/u`), as in JSON Schema. It matches anywhere in the value, unless anchored with `^` and `$`.
+- **A `format`** names what the text is meant to be, by JSON Schema's format names or a source's own. It says nothing about the values. Use a `pattern` for a rule every value keeps.
 
 <TypeDef holds={["\"ada@example.com\"", "\"happy\"", "\"\""]} types={{"postgres": ["text", "varchar", "char", "name"], "mysql": ["char", "varchar", "tinytext", "text", "mediumtext", "longtext"], "sqlite": ["text"], "clickhouse": ["String", "FixedString", "IPv4", "IPv6"], "sqlserver": ["char", "varchar", "text", "nchar", "nvarchar", "ntext"]}}>
 
@@ -212,7 +218,7 @@ A value's length is stated where the type fixes one.
 
 A 128-bit identifier.
 
-It holds any 128 bits, written in [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562)'s text form. Its `versions` say every value has one of those versions. A `uuidv7()` or `gen_random_uuid()` call in the statement sets it. So does a `CHECK` that holds `uuid_extract_version` to one version. A column with a `default uuidv7()` has none, since an insert may write any UUID.
+It holds any 128 bits, written in [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562)'s text form. If it has `versions`, every value has one of them. A `uuidv7()` or `gen_random_uuid()` call in the statement sets them. So does a `CHECK` that holds `uuid_extract_version` to one version. A column with a `default uuidv7()` has none, since an insert may write any UUID.
 
 <TypeDef holds={["019a6b2c-3d4e-7f80-9a1b-2c3d4e5f6071"]} types={{"postgres": ["uuid"], "clickhouse": ["UUID"], "sqlserver": ["uniqueidentifier"]}}>
 
@@ -299,7 +305,7 @@ Its bounds are [ISO 8601](https://en.wikipedia.org/wiki/ISO_8601) text, with a s
 
 A time of day.
 
-Its optional `tick` is its smallest step, in seconds; leaving it out means any step. Reylo's engine always writes `tick`. It holds 24:00:00 only where its bounds say so, and keeps a UTC offset where `offset` says so.
+Its optional `tick` is its smallest step, in seconds. Leaving it out means any step. Reylo's engine always writes `tick`. A time holds 24:00:00 only where its bounds say so, and keeps a UTC offset where `offset` says so.
 
 <TypeDef holds={["09:30:00", "24:00:00"]} types={{"postgres": ["time", "timetz"], "sqlserver": ["time"]}}>
 
@@ -332,7 +338,7 @@ With no zone, it can't be read as an instant. Leaving `tick` out allows any step
 
 A point on the timeline.
 
-It's the moment alone, as [Temporal](https://tc39.es/proposal-temporal/docs/instant.html)'s `Instant` is, written in UTC however a session prints it. Its bounds are in UTC. Leaving `tick` out allows any step, though Reylo's engine always writes it.
+It's the moment alone, as [Temporal](https://tc39.es/proposal-temporal/docs/instant.html)'s `Instant` is, written in UTC however a session prints it. Its bounds are in UTC. Leaving `tick` out allows any step. Reylo's engine always writes it.
 
 <TypeDef holds={["2026-11-04T17:30:00.123456Z"]} types={{"postgres": ["timestamptz"], "mysql": ["timestamp"], "clickhouse": ["DateTime", "DateTime64"]}}>
 
@@ -368,7 +374,7 @@ Each value keeps its zone, a region or a UTC offset, as [Temporal](https://tc39.
 
 A length of time.
 
-Its parts are months, days and a time, each signed on its own. So 1 month and 30 days are two values. Its optional `max` is an [ISO 8601](https://en.wikipedia.org/wiki/ISO_8601) duration of each part's largest magnitude. Leaving `max` out allows any part, though Reylo's engine always writes it.
+Its parts are months, days, and a time, each signed on its own. So 1 month and 30 days are two values. Its optional `max` is an [ISO 8601](https://en.wikipedia.org/wiki/ISO_8601) duration of each part's largest magnitude. Leaving `max` out allows any part. Reylo's engine always writes it.
 
 <TypeDef holds={["P1M3D", "PT1H30M", "P-2D"]} types={{"postgres": ["interval"], "mysql": ["time"]}}>
 
@@ -425,7 +431,14 @@ Its `elements` are always there. Its `optional_elements` may be missing from the
 
 Named fields, in order.
 
-Each field is a slot with a `name`, or an [ECMAScript](https://tc39.es/ecma262/#sec-regexp-regular-expression-objects) `pattern` matching keys, as JSON Schema's `patternProperties` does. A named field may be `optional` with a `default`. A `read_only` field appears only when read, and a `write_only` field only when written. Never set both on one field. Pattern fields come after named fields, are never optional, and have no default. Keys no field names and no pattern matches go to `extra`, if present. Any field may also carry a `title` or `ext`.
+Each field is a slot, with either a `name` or a `pattern`:
+
+- **A `name`** is one key. A named field may be `optional` with a `default`.
+- **A `pattern`** matches keys. It's an [ECMAScript](https://tc39.es/ecma262/#sec-regexp-regular-expression-objects) pattern, as in JSON Schema's `patternProperties`. Pattern fields come after named fields, are never optional, and have no default.
+- **Direction.** A `read_only` field appears only when read, and a `write_only` field only when written. Never set both on one field.
+- **Notes.** Any field may have a `title` or `ext`.
+
+Keys that no field names and no pattern matches go to `extra`, if present.
 
 <TypeDef holds={["{ \"x\": 1, \"y\": 2 }"]} types={{"postgres": ["a composite type", "point", "line", "box", "path", "circle"], "clickhouse": ["a Tuple with names"]}}>
 
@@ -500,7 +513,7 @@ The key is a slot, as the value is, and the `size` counts the keys. A map whose 
 
 Rows of columns.
 
-It's what a statement returns. Its `cardinality` is `one`, `at_most_one`, `many` or `none`. Each column is a field, never optional. Where there may be many rows, `unique` lists the sets of columns no two rows share. The `order` field lists the columns the rows are sorted on.
+It's what a statement returns. Its `cardinality` is `one`, `at_most_one`, `many`, or `none`. Each column is a field, never optional. Where there may be many rows, `unique` lists the sets of columns no two rows share. The `order` field lists the columns the rows are sorted on.
 
 <TypeDef holds={["[{ \"id\": 1 }, { \"id\": 2 }]"]} types={{"postgres": ["a statement's result"], "mysql": ["a statement's result"], "sqlite": ["a statement's result"], "clickhouse": ["a statement's result"], "sqlserver": ["a statement's result"]}}>
 
@@ -632,7 +645,14 @@ Every value carries its tag beside the value, even where the value is null. Unli
 
 A reference to a named type.
 
-Its `ref` is `#/types/<name>`, pointing into the document's top-level `types` object beside `params` and `result`. A name is letters, digits, `.`, `-` and `_`, so it needs no JSON Pointer escaping. Using a `ref` lets a type hold itself, such as a comment holding its replies. Every `ref` must target an entry in `types`, and no named type may be `null` or `never`. A type cannot cycle back to itself through refs, unions, and intersections alone. Where subtypes extend their own union, put the shared fields in a separate struct that each subtype extends. Reylo's engine doesn't emit refs yet.
+Its `ref` is `#/types/<name>`. It points into the document's top-level `types` object, beside `params` and `result`. Rules for refs:
+
+- **Names** are letters, digits, `.`, `-`, and `_`, so they need no JSON Pointer escaping.
+- **Targets.** Every `ref` must point at an entry in `types`. No named type may be `null` or `never`.
+- **Recursion.** A type can hold itself through a `ref`, such as a comment that holds its replies. It can't cycle back to itself through refs, unions, and intersections alone.
+- **Subtypes.** Where subtypes extend their own union, put the shared fields in a separate struct that each subtype extends.
+
+Reylo's engine doesn't emit refs yet.
 
 <TypeDef holds={["{ \"body\": \"hi\", \"replies\": [] }"]} types={{}}>
 
@@ -690,7 +710,7 @@ Non-overlapping ranges, in order.
 
 An [OGC simple feature](https://www.ogc.org/standards/sfa/).
 
-It may name its model, its spatial reference, its subtype and its coordinates.
+It may name its model, its spatial reference, its subtype, and its coordinates.
 
 <TypeDef holds={["SRID=4326;POINT(-71.06 42.36)"]} types={{"postgres": ["geometry", "geography"], "mysql": ["geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geometrycollection"]}}>
 
@@ -739,7 +759,11 @@ It stands in a nullable slot, for a value a statement always writes as null.
 
 Holds no value.
 
-It stands only in a non-nullable slot, matching JSON Schema's `false` for an impossible field or an always-empty array. A slot that holds only null uses [`null`](#null) instead. It cannot appear in `types`, unions, or intersections. Enum and literal base types forbid it, as do range and multirange subtypes. Neither struct `extra`, tuple `rest`, nor a defaulted field may hold it.
+It stands only in a non-nullable slot, as JSON Schema's `false` does for an impossible field or an always-empty array. A slot that holds only null uses [`null`](#null) instead. It can't be:
+
+- in `types`, a union, or an intersection
+- the base type of an enum or a literal, or the subtype of a range or a multirange
+- in a struct's `extra`, a tuple's `rest`, or a field with a default
 
 <TypeDef types={{}}>
 
@@ -795,7 +819,7 @@ Every kind outside [`json`](#json) has a canonical JSON representation, read wit
 }
 ```
 
-Unlike a [`json`](#json) value, a reader uses the value's type to interpret each JSON value:
+A reader needs the value's type to interpret its JSON, unlike with a [`json`](#json) value:
 
 | Kind | JSON representation |
 | --- | --- |

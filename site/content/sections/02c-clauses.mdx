@@ -2,7 +2,7 @@
 title: "Dynamic queries"
 ---
 
-Filter, sort, and page a list query dynamically with `.extend()`, or count its rows with `count()`. Values bind as parameters, and the database uses your indexes:
+Filter, sort, and page a list query at run time with `.extend()`. Count its rows with `count()`. Values are bound as parameters, and the database uses your indexes:
 
 ```ts twoslash tab="main.ts" dialect="postgres"
 // @hover: rows $title
@@ -31,7 +31,7 @@ from posts
 where user_id = :user_id
 ```
 
-Calling `.extend()` returns a new query and leaves the original unchanged. That query keeps the same `$`-prefixed columns, so `posts.$title` works too.
+Calling `.extend()` returns a new query. The original is unchanged. The new query has the same `$`-prefixed columns, so `posts.$title` works too.
 
 <Accordions>
 <Accordion title="Generated SQL" id="dynamic-queries-sql">
@@ -46,12 +46,17 @@ where user_id = $1
 ) reylo_query where (reylo_query."title" ilike $2) and (reylo_query."published_at" is not null) order by reylo_query."published_at" desc nulls last limit $3 offset $4
 ```
 
-Postgres, MySQL, and SQLite merge the wrapper into plain statements so the planner uses your indexes. Turso's own engine doesn't merge it yet ([tursodatabase/turso#1534](https://github.com/tursodatabase/turso/issues/1534)), so an `.extend()` query reads every row there. If the statement groups or aggregates rows, or uses `DISTINCT` or window functions, outer filters may run afterward. With `count()`, Reylo selects `count(*)` over the same wrapper.
+How the database runs it:
+
+- **Plain statements.** Postgres, MySQL, and SQLite merge the wrapper into your statement, so the planner uses your indexes.
+- **Grouped statements.** With grouping, aggregates, `DISTINCT`, or window functions, your filters may run last.
+- **Turso's own engine.** It doesn't merge the wrapper yet ([tursodatabase/turso#1534](https://github.com/tursodatabase/turso/issues/1534)). An `.extend()` query reads every row there.
+- **Row counts.** With `count()`, Reylo selects `count(*)` over the same wrapper.
 
 </Accordion>
 </Accordions>
 
-In runtimes without a bundler, import the clause helpers from `"reylo/clauses"` to avoid loading the rest of `reylo`:
+Without a bundler, import the helpers from `"reylo/clauses"`. This avoids loading the rest of `reylo`:
 
 ```ts
 import { where, orderBy, limit, offset, sql, count } from "reylo/clauses";
@@ -59,7 +64,7 @@ import { where, orderBy, limit, offset, sql, count } from "reylo/clauses";
 
 ## Filters
 
-Write filters in your database's SQL with the `where` tag, using `$`-prefixed columns on the query. Each `$` column becomes a quoted identifier, and other values bind as parameters:
+Write filters in your database's SQL with the `where` tag. Use the query's `$`-prefixed columns, which become quoted identifiers. Other values are bound as parameters:
 
 ```ts twoslash dialect="postgres"
 // @hover: rows
@@ -76,7 +81,7 @@ if (since !== undefined) {
 const rows = await db.run(posts, { user_id: 3 });
 ```
 
-Multiple `where` filters join with `and`, each wrapped in parentheses so an `or` keeps its precedence. Values you interpolate must be bindable data:
+Multiple `where` filters are joined with `and`. Each is wrapped in parentheses, so an `or` inside one is safe. Interpolated values must be bindable data:
 
 | Allowed | Refused |
 | --- | --- |
@@ -84,7 +89,7 @@ Multiple `where` filters join with `and`, each wrapped in parentheses so an `or`
 | Values of a [`js.codecs`](/docs/configuration#jscodecs) type (such as `Temporal.Instant`, `Decimal`, `Float32Array`, or `Address4`) on Postgres and MySQL, when the query uses a codec | Codec values on SQLite, on queries with no codec column or parameter, or types the dialect lacks (`Temporal.Instant`, `Temporal.PlainTime`, and IP addresses on MySQL) |
 | Arrays of those values on Postgres (for `= any(${ids}::int[])` or `= any(${days}::date[])`) | Other objects, including plain objects, `Date`, and other class instances (bind `JSON.stringify(value)`, `date.toISOString()`, or `decimal.toString()` and cast where needed) |
 
-Match how the column stores dates: SQLite's `datetime()` writes `YYYY-MM-DD HH:MM:SS`, not ISO `T`.
+Match the format your column stores dates in. SQLite's `datetime()` writes `YYYY-MM-DD HH:MM:SS`, without the ISO `T`.
 
 Use the `sql` tag for reusable or dynamic fragments. Nesting a `sql` fragment inside `where` or `orderBy` inlines its SQL:
 
@@ -103,7 +108,7 @@ const rows = await db.run(posts, { user_id: 3 });
 
 ## Sorting
 
-Write sorts in your database's `ORDER BY` syntax with the `orderBy` tag. Multiple `orderBy` sorts apply in the order given:
+Write sorts in your database's `ORDER BY` syntax with the `orderBy` tag. Multiple sorts apply in order:
 
 ```ts twoslash dialect="postgres"
 // @hover: rows
@@ -117,7 +122,7 @@ const posts = userPosts.extend(
 const rows = await db.run(posts, { user_id: 3 });
 ```
 
-For user-chosen sorts, pick from a fixed map of `sql` fragments instead of interpolating raw strings. Columns come only from the query itself, so a request cannot pick an arbitrary column:
+For user-chosen sorts, pick from a fixed map of `sql` fragments. Don't interpolate raw strings. Columns only come from the query itself, so a request can't pick an arbitrary one:
 
 ```ts twoslash dialect="postgres"
 // @hover: rows
@@ -135,7 +140,7 @@ const posts = userPosts.extend(orderBy`${sorts[input.sort ?? "newest"]}`);
 const rows = await db.run(posts, { user_id: 3 });
 ```
 
-Passing a bound value as a whole sort key, like `` orderBy`${input.sort} desc` ``, throws because every row would sort identically. Values inside a sort expression, like `` orderBy`abs(${userPosts.$id} - ${target})` ``, are allowed.
+A bound value can't be the whole sort key. Passing `` orderBy`${input.sort} desc` `` throws, because every row would sort the same. Values inside an expression are fine, as in `` orderBy`abs(${userPosts.$id} - ${target})` ``.
 
 ## Pagination
 
@@ -156,9 +161,9 @@ const page = userPosts.extend(
 const rows = await db.run(page, { user_id: 3 });
 ```
 
-Both `limit()` and `offset()` take whole numbers of 0 or more. Pass each at most once, after filters and sorts. Calling `offset()` without `limit()` returns every remaining row.
+Both take whole numbers, 0 or more. Pass each at most once, after filters and sorts. Without a `limit()`, an `offset()` returns every remaining row.
 
-For cursor pagination, filter past the last returned key and sort on that column. An index on it serves each page without scanning and discarding earlier rows:
+For cursor pagination, filter past the last key you returned and sort on that column. With an index on it, no page scans and discards earlier rows:
 
 ```ts twoslash dialect="postgres"
 // @hover: rows
@@ -177,7 +182,7 @@ const rows = await db.run(next, { user_id: 3 });
 
 ## Row counts
 
-Wrap a query in `count()` to count the rows your filters keep. Running it gives a `number`:
+To count the rows your filters keep, wrap the query in `count()`. Running it returns a `number`:
 
 ```ts twoslash dialect="postgres"
 // @hover: total
@@ -195,17 +200,17 @@ const total = await db.run(count(posts), { user_id: 3 });
 //    ^?
 ```
 
-Any `orderBy` sort is dropped when counting, since order never changes a count. Counting a query with `limit()` or `offset()` throws. A count query has no `$` columns and cannot be extended further.
+Sorts are dropped, since order never changes a count. Counting a query with `limit()` or `offset()` throws. A count query has no `$` columns, and can't be extended further.
 
 ## Query rules [#dynamic-queries-rules]
 
-A query using `.extend()` clauses or `count()` must follow these rules:
+Rules for queries that use `.extend()` or `count()`:
 
 - **List queries only.** The statement must return a list of rows (`many`). Single-row queries, write statements, and row-locking clauses like `for update` are refused.
 - **No outer `order by` or `limit`.** Leave sorting and pagination out of the `.sql` file. Inner `order by` or `limit` clauses inside a CTE are allowed.
 - **Unique named columns.** Every selected column must have a unique name, checked case-insensitively on MySQL and SQLite. Unnamed single-column expressions need an `as` alias.
-- **Matching query columns.** Columns in a filter or sort must belong to that query. Passing another query's column that this one lacks is a type error.
-- **Clause order.** Pass filters and sorts in any order before `limit()` or `offset()`. Call `count(query)` without `limit()` or `offset()`; a count query takes no further `.extend()` calls.
+- **Matching query columns.** Filters and sorts can only use that query's columns. Passing another query's column that this one lacks is a type error.
+- **Clause order.** Pass filters and sorts first, in any order, then `limit()` or `offset()`. Call `count()` without either, after any `.extend()` calls.
 - **Values outside quotes.** Interpolating inside a string, quoted name, or comment throws. Write `` like ${`%${q}%`} ``, never `like '%${q}%'`. Fragments with an unclosed string, quoted name, or comment throw too.
-- **SQLite and volatile columns.** SQLite merges the wrapper into the statement, so a column calling `random()` recomputes when filtered or sorted. Filtering `r > 0` on `random() as r` can still return rows below 0.
-- **Postgres, MySQL, and SQLite.** ClickHouse and SQL Server are not supported.
+- **SQLite and volatile columns.** SQLite recomputes a column that calls `random()` when you filter or sort on it. With `random() as r`, filtering on `r > 0` can still return rows below 0.
+- **Postgres, MySQL, and SQLite only.** ClickHouse and SQL Server aren't supported.

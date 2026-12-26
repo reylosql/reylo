@@ -50,34 +50,34 @@ name = "sql"
 language-servers = ["reylo"]
 ```
 
-The VS Code and Zed extensions run your workspace's `node_modules/.bin/reylo` first, falling back to `reylo` on your `PATH`. In VS Code, set `reylo.path` to use another binary, or run **Reylo: Restart the language server**.
+The VS Code and Zed extensions run your workspace's `node_modules/.bin/reylo`, or else the `reylo` on your `PATH`. In VS Code, set `reylo.path` to use another binary, and run **Reylo: Restart the language server** to restart it.
 
-Each file resolves its project and database from its own directory, just like `reylo analyze`. When a SQL edit resolves a different project root or database URL, `reylo lsp` discards the previous database's schema, diagnostics, and inferred types even if the new database is unreachable.
+Each file finds its project and database from its own directory, as with `reylo analyze`. If a SQL edit leads to another project root or database URL, `reylo lsp` drops the previous database's schema, diagnostics, and inferred types, even if it can't reach the new one.
 
 ## Features
 
-What `reylo lsp` provides as you edit a `.sql` file.
+What you get as you edit a `.sql` file.
 
 ### Live diagnostics
 
-Syntax errors update on every edit from the dialect's grammar. Database errors appear from your live database after a 250 ms pause; hover any squiggle to read the SQLSTATE error:
+Syntax errors update on every edit, from the dialect's grammar. Your live database's own errors appear after a 250 ms pause. Hover over a squiggle to read the SQLSTATE error:
 
 <img className="dk-shot not-prose" src="/demo/lsp-diagnostics.webp" width={1180} height={600} alt="VS Code showing a red squiggle under u.emial with a hover popup reading column u.emial does not exist reylo(42703)" loading="lazy" />
 
-Run [`reylo lint`](https://reylo.dev/docs/linting) with `--watch` to see the same errors in your terminal or CI loop.
+To see the same errors in your terminal, run [`reylo lint`](https://reylo.dev/docs/linting) with `--watch`.
 
 ### Inferred types on hover
 
-Hover any column to see its database type and nullability, or hover a table name to inspect its declared columns:
+Hover over a column to see its database type and nullability, or over a table name to see its declared columns:
 
   <img className="dk-shot" src="/demo/lsp-hover-column.webp" width={1120} height={580} alt="VS Code hovering p.published_at to show posts.published_at timestamptz? and In this result: published_at: timestamptz?" loading="lazy" />
   <img className="dk-shot" src="/demo/lsp-hover-table.webp" width={1120} height={840} alt="VS Code hovering users to show the declared columns of the users table" loading="lazy" />
 
-Hovering `select` also shows the query's cardinality alongside its parameters and result columns.
+Hover over `select` to see the query's cardinality, parameters, and result columns.
 
 ### Schema completion
 
-Type a table alias or column prefix to complete table and column names with their live database types:
+Type a table alias or a column prefix to complete table and column names, with their types from the live database:
 
 <img className="dk-shot not-prose" src="/demo/lsp-completion.webp" width={1120} height={580} alt="VS Code completion popup after typing u. listing bio, created_at, email, id, and name with users.bio text?" loading="lazy" />
 
@@ -87,7 +87,7 @@ Jump from any table or column to its `create table` in `reylo/`. Go to definitio
 
 <img className="dk-shot not-prose" src="/demo/lsp-definition.webp" width={1360} height={880} alt="VS Code cursor landed on create table posts in schema.sql after jumping from a SQL query" loading="lazy" />
 
-Analysis and schema reads run off the editor's message loop, so a locked table or unreachable server doesn't block edits. Each uses two workers, and each project's jobs stay in order.
+A locked table or an unreachable server doesn't block your edits. Analysis and schema reads run off the editor's message loop, on two workers each. Each project's jobs stay in order.
 
 ## Files without a database
 

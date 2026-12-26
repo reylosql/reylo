@@ -2,7 +2,7 @@
 title: "Primitives"
 ---
 
-Reylo decodes values itself so every driver agrees: 64-bit integers are `bigint` and decimals are strings. Instants decode as UTC ISO 8601 strings instead of `Date`, or override with [`js.codecs`](/docs/configuration#jscodecs):
+Reylo decodes values itself, so types are the same with every driver. 64-bit integers are `bigint`. Decimals are strings. Instants are UTC strings in ISO 8601 format, never a `Date`. Override decimals and instants with [`js.codecs`](/docs/configuration#jscodecs):
 
 <LanguageSwitch />
 
@@ -195,7 +195,7 @@ Reylo decodes values itself so every driver agrees: 64-bit integers are `bigint`
 </LanguagePanel>
 <LanguagePanel value="Rust">
 
-The Rust crate has no ClickHouse support yet: sqlx has no ClickHouse driver.
+The Rust crate doesn't support ClickHouse yet, because sqlx has no ClickHouse driver.
 
 </LanguagePanel>
 </LanguagePanels>
@@ -225,7 +225,7 @@ The Rust crate has no ClickHouse support yet: sqlx has no ClickHouse driver.
 </LanguagePanel>
 <LanguagePanel value="Rust">
 
-The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver.
+The Rust crate doesn't support SQL Server yet, because sqlx has no SQL Server driver.
 
 </LanguagePanel>
 </LanguagePanels>

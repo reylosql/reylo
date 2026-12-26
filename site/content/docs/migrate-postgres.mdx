@@ -3,16 +3,16 @@ title: Postgres
 description: SQL-first Postgres migrations with concurrent indexes, strict checks, RLS policies, triggers, views, partitions, and shadow-DB dry runs.
 ---
 
-[Reylo Migrate](/docs/migrate) is a standalone native CLI that diffs your Postgres `schema.sql` into plain SQL migrations, with no Node or TypeScript required:
+[Reylo Migrate](/docs/migrate) is a standalone CLI. It diffs your Postgres `schema.sql` into plain SQL migrations, with no Node or TypeScript:
 
 <MigrationsDiagram />
 
-What it handles for Postgres (see the [tool comparison](/docs/migrate/compare)):
+What it does on Postgres (see the [tool comparison](/docs/migrate/compare)):
 
-- **Concurrent indexes and non-blocking constraints.** Generates `CREATE INDEX CONCURRENTLY` and splits `NOT VALID` constraints across files. Deploy locks cap at 500 ms with automatic retries.
-- **Strict checks and live-row dry runs.** Prepends non-blocking pre-checks to catch bad rows before DDL runs. Dry runs check live rows and print copyable `SELECT` queries for violations.
+- **Concurrent indexes and non-blocking constraints.** Builds indexes with `CREATE INDEX CONCURRENTLY`. Adds a `CHECK` or foreign key as `NOT VALID` in one file, and validates it in the next. A deploy waits 500 ms for a lock, then retries.
+- **Strict checks and live-row dry runs.** Finds rows that break a new `CHECK` or `NOT NULL` before the DDL runs, without blocking writes. Dry runs check live rows too, and print a `SELECT` that lists the bad ones.
 - **RLS, triggers, and views.** Diffs RLS policies, triggers, views, materialized views, functions, partitions, enums, domains, exclusion constraints, and extensions.
-- **Explicit drops, renames, and drift checks.** Refuses silent drops and lossy casts until named with `--drop` or `--rename`. Shadow checks catch schema drift before deploy.
+- **Explicit drops, renames, and drift checks.** Refuses a drop or a lossy cast until you name it with `--drop` or `--rename`. Catches schema drift before a deploy.
 
 Supported setups:
 
@@ -23,7 +23,7 @@ Supported setups:
 | Connection | Direct Postgres URL in `DATABASE_URL` or [`direct_url`](/docs/configuration#direct_url), never a transaction pooler |
 | Shadow databases | `CREATE DATABASE` on your server (cached up to 32), or [`shadow_url`](/docs/configuration#shadow_url) |
 | Hosted platforms | [Supabase](/docs/supabase), [Neon](/docs/neon), [Prisma Postgres](/docs/prisma-postgres), [Aurora DSQL](/docs/aurora-dsql), Azure, and Timescale Cloud |
-| Programmatic API | Optional in-process WebAssembly `migrate(client)` for JS/TS (`pg` or postgres.js 4+), or CLI-backed `migrate()` |
+| Programmatic API | Optional. Call `migrate(client)` to run inside your JS/TS app through WebAssembly (`pg` or postgres.js 4+), or `migrate()` to run the CLI |
 | Query typing | Optional TypeScript type inference for `.sql` queries ([Postgres queries](/docs/postgres)) |
 
 ## Quick start
@@ -51,7 +51,7 @@ scoop install reylo
 npm install --global reylo
 ```
 
-Point `DATABASE_URL` at your development Postgres database, then initialize migrations from it:
+Point `DATABASE_URL` at your development database, then start your migrations from it:
 
 ```terminal
 $ export DATABASE_URL=postgres://localhost:5432/app
@@ -64,7 +64,7 @@ $ reylo migrate init
   └── reylo.lock          the order the migrations run in
 ```
 
-Pass `--schema` to read specific schemas. Commit the `reylo/` directory to version control, or change its path with [`dir`](/docs/configuration#dir).
+To read only some schemas, pass `--schema`. Commit the `reylo/` directory to version control. To move it, set [`dir`](/docs/configuration#dir).
 
 Edit `reylo/schema.sql`:
 
@@ -85,7 +85,7 @@ $ reylo migrate new add_bio
   + column users.bio
 ```
 
-Edit the generated SQL directly whenever you need data backfills:
+The generated migration is plain SQL. Edit it if you need a backfill:
 
 ```sql title="reylo/migrations/20261104140347_add_bio.sql"
 alter table users add column bio text;
@@ -100,7 +100,7 @@ Applying to postgres://localhost:5432/app
 ✓ Wrote reylo/reylo.lock
 ```
 
-Commit the migration with `reylo.lock` and deploy to production (see [workflows](/docs/migrate/usage) and the [CLI reference](/docs/migrate/cli)):
+Commit the migration with `reylo.lock`, then deploy to production ([workflows](/docs/migrate/usage), [CLI reference](/docs/migrate/cli)):
 
 ```terminal
 $ reylo migrate deploy
@@ -111,11 +111,11 @@ Applying to postgres://db.example.com/app
 
 ## Non-blocking migrations [preview]
 
-Reylo Migrate writes Postgres migrations to avoid long locks on live tables.
+Reylo Migrate writes migrations that avoid long locks on live tables.
 
 ### Concurrent indexes
 
-Adding an index to an existing table builds it with `concurrently`, without blocking writes:
+A new index on an existing table builds with `concurrently`, without blocking writes:
 
 ```sql title="reylo/schema.sql"
 create table orders (
@@ -141,17 +141,20 @@ Reylo writes the concurrent build into its own migration file:
 create index concurrently orders_email on orders (email);
 ```
 
-Changing an existing index, primary key, or unique constraint builds the replacement beside the old one first. Once the new index is ready, Reylo swaps it into place and drops the old one. Some changes must drop the old index first, such as a partial index over a column changing type. If that index is unique (including primary keys and unique constraints), Reylo rebuilds it in the same transaction, along with any index built between the drop and the rebuild. Those builds block writes and require `--blocking`; other non-unique indexes rebuild with `concurrently` in the next file.
+When you change an index, a primary key, or a unique constraint, Reylo builds the replacement beside the old one. Once it's ready, Reylo swaps it in and drops the old one. Some changes must drop the old index first, such as a partial index over a column whose type changes. Then:
+
+- **A unique index**, a primary key, or a unique constraint is rebuilt in the same transaction, along with any index built between the drop and the rebuild. These builds block writes, so they need `--blocking`.
+- **Any other index** is rebuilt with `concurrently` in the next file.
 
 If a deploy is killed during a concurrent build or drop, Postgres keeps running it in the background:
 
-- **Still running:** The next `reylo migrate deploy` waits behind the session's lock, then records the migration and continues. A role's `lock_timeout` or `statement_timeout` stops the wait and names the process. Running `--dry-run` reports the index and process with a `pg_cancel_backend()` query to stop it.
-- **Finished:** Once Postgres completes the build or drop, the next deploy records the migration without running it again and continues.
-- **Failed or cancelled:** An unfinished build leaves the index invalid, so the next deploy drops it and builds it again. An unfinished drop is finished and recorded.
+- **Still running:** The next `reylo migrate deploy` waits for it, records the migration, and continues. If your role's `lock_timeout` or `statement_timeout` ends the wait, the error names the process. A `--dry-run` reports the index and the process, with a `pg_cancel_backend()` query to stop it.
+- **Finished:** The next deploy records the migration without running it again, and continues.
+- **Failed or cancelled:** An unfinished build leaves the index invalid. The next deploy drops it and builds it again. An unfinished drop is finished and recorded.
 
 ### Strict checks and split constraints [#strict-checks]
 
-Adding a `CHECK` constraint with a plain `alter table` scans every row under `ACCESS EXCLUSIVE`, blocking reads and writes. Adding it `not valid` skips that scan, but Postgres still checks it on every later `update`, even one that touches another column:
+A plain `alter table` that adds a `CHECK` constraint scans every row under `ACCESS EXCLUSIVE`, which blocks reads and writes. Adding it `not valid` skips that scan. But Postgres still checks it on every later `update`, even one that touches another column:
 
 ```sql title="NOT VALID check on products (price >= 0, with row (1, 'Free sample', 0))"
 -- NOT VALID skips existing rows during ALTER TABLE
@@ -167,7 +170,7 @@ alter table products validate constraint products_price_positive;
 -- ERROR:  check constraint "products_price_positive" of relation "products" is violated by some row
 ```
 
-Tightening an existing check is worse, because file 1 drops the old validated check before validation fails. Reylo splits `CHECK`, `FOREIGN KEY`, and `SET NOT NULL` changes across two files. For `CHECK` and `SET NOT NULL`, it also prepends a non-blocking row check. Tightening `price numeric not null check (price >= 0)` to `check (price > 0)` writes two migrations:
+Reylo splits `CHECK`, `FOREIGN KEY`, and `SET NOT NULL` changes across two files. When you tighten a check, file 1 drops the old one before file 2 can fail. For `CHECK` and `SET NOT NULL`, file 1 checks your rows first, without blocking writes. Tightening `price numeric not null check (price >= 0)` to `check (price > 0)` writes two migrations:
 
 ```terminal
 $ reylo migrate new tighten_price
@@ -176,7 +179,7 @@ $ reylo migrate new tighten_price
   ~ changed constraint products_price_check on products
 ```
 
-File 1 checks existing rows without blocking writes before touching the constraint, and file 2 validates it:
+File 1 checks existing rows before it touches the constraint, without blocking writes. File 2 validates it:
 
 ```sql title="20261208204530_tighten_price.sql" tab="File 1"
 do $$
@@ -194,7 +197,7 @@ alter table products add constraint products_price_check check (price > 0) not v
 alter table products validate constraint products_price_check;
 ```
 
-With a `price = 0` row in the table, `reylo migrate deploy` fails on file 1 before altering the table, keeping the existing check and printing a query to list violating rows:
+If a row has `price = 0`, `reylo migrate deploy` fails on file 1 before altering the table. The existing check stays, and the error gives a query that lists the bad rows:
 
 ```terminal
 $ reylo migrate deploy
@@ -214,12 +217,12 @@ Running `reylo migrate deploy --dry-run` catches the same row before anything ru
 
 <Details summary="Why two migration files" id="why-two-files">
 
-- **Separate transactions release the exclusive lock first:** Each migration file runs in one transaction, and Postgres keeps every lock until commit. Putting both statements in one file would hold file 1's `ACCESS EXCLUSIVE` lock across the scan. Splitting lets file 2 validate under `SHARE UPDATE EXCLUSIVE` without blocking writes. On 3-million-row tables, split files blocked writes for 0 ms versus up to a second for single-file changes.
-- **File 2 is still needed after the row check:** A concurrent write between the `select` and `add … not valid` can slip past the pre-check. Until `validate constraint` finishes, Postgres marks the constraint unproven, so a later `set not null` cannot skip its scan.
+- **Two transactions release the exclusive lock sooner:** Each file runs in one transaction, and Postgres keeps every lock until commit. In a single file, the `ACCESS EXCLUSIVE` lock would last through the scan. In its own file, the scan runs under `SHARE UPDATE EXCLUSIVE`, which doesn't block writes. On tables of 3 million rows, a single file blocked writes for up to a second. Two files blocked them for 0 ms.
+- **File 2 is still needed after the row check:** A write between the `select` and `add … not valid` can slip past the check. Until `validate constraint` finishes, Postgres marks the constraint unproven, so a later `set not null` can't skip its scan.
 
 </Details>
 
-Strict checks also cover `SET NOT NULL`, which Reylo splits through a `not valid` check on `col is distinct from null`. To skip the extra read on a large table you've already checked, pass `--no-strict-checks` or set [`migrate.strict_checks: false`](/docs/configuration#migratestrict_checks):
+Strict checks also cover `SET NOT NULL`. Reylo splits it through a `not valid` check on `col is distinct from null`. If you've already checked a large table, skip the extra read with `--no-strict-checks`, or set [`migrate.strict_checks: false`](/docs/configuration#migratestrict_checks):
 
 ```terminal
 $ reylo migrate new tighten_price --no-strict-checks
@@ -230,27 +233,27 @@ $ reylo migrate new tighten_price --no-strict-checks
 » Backfill existing rows before add constraint … not valid. Postgres checks it on every row update, even of other columns, and keeps it if validation fails.
 ```
 
-Reylo skips the pre-check automatically in three cases:
+Reylo skips the pre-check on its own in three cases:
 
-- **Same-file schema changes:** The file adds, renames, or retypes the column. Reylo also skips when the file changes a referenced function, type, or extension.
+- **Same-file schema changes:** The file adds, renames, or retypes the column, or changes a function, type, or extension the check references.
 - **Forced row-level security:** The table uses `FORCE ROW LEVEL SECURITY`, which could hide violating rows from the `select`.
 - **Volatile or sequence calls:** The check expression calls a volatile function or a sequence function.
 
-For live JSON Schema or union checks, widen the check first and deploy readers accepting both shapes. Switch writers, backfill old rows, and tighten the check in a later migration. Exclusion constraints block writes while scanning existing rows, so `new` requires `--blocking`.
+To change a JSON Schema or union check on live data, widen it first, and deploy readers that accept both shapes. Then switch writers, backfill old rows, and tighten the check in a later migration. An exclusion constraint blocks writes while it scans existing rows, so `new` requires `--blocking`.
 
 ### Lock timeouts and retries
 
-During `deploy`, every migration runs with `set local lock_timeout = '500ms'`. If a table lock is busy, the statement gives up quickly instead of queuing application queries behind a long transaction.
+Every migration that `deploy` runs in a transaction uses `set local lock_timeout = '500ms'`. If a table's lock is busy, the statement gives up quickly, so your app's queries don't queue behind it.
 
-Reylo rolls back the transaction, backs off, and retries up to 10 times. If every attempt times out, the error lists the oldest open transactions from `pg_stat_activity`. Set your own `set local lock_timeout` inside a migration to wait longer.
+Reylo then rolls back, waits, and tries again, up to 10 tries in all. If every try times out, the error lists the oldest open transactions from `pg_stat_activity`. To wait longer, put your own `set local lock_timeout` in the migration.
 
 ### Enum values
 
-Postgres cannot use a new enum label in the transaction that ran `alter type … add value`. If a change adds and uses a label, Reylo splits `alter type … add value` into its own migration first. Removing or reordering enum labels recreates the type and converts its columns.
+Postgres can't use a new enum label in the transaction that added it. If your change adds a label and uses it, Reylo puts `alter type … add value` in its own migration first. Removing or reordering labels recreates the type and converts its columns.
 
 ### Table rewrites and lossy types
 
-A column change that rewrites a Postgres table blocks reads and writes for the full copy. Reylo refuses table rewrites until you pass `--blocking`:
+Some column changes rewrite the whole table, which blocks reads and writes until the copy is done. Reylo refuses them until you pass `--blocking`:
 
 ```sql title="reylo/schema.sql"
 create table payments (
@@ -299,11 +302,11 @@ $ reylo migrate new dates_only
 Nothing was changed.
 ```
 
-Type changes with no Postgres cast, like `integer` to `interval`, are refused because values would convert through text. Converting between enum types still converts by label.
+A type change with no Postgres cast, like `integer` to `interval`, is refused, because its values would convert through text. One enum type to another still converts by label.
 
 ### Partitioned table rebuilds
 
-Postgres cannot convert a plain table into a partitioned table in place. The same applies to making a partitioned table plain or changing its partition key:
+Postgres can't make a partitioned table plain in place, or change its partition key. It can't partition a plain table in place either:
 
 ```sql title="reylo/schema.sql"
 create table users (id integer primary key, name text); -- [!code --]
@@ -312,7 +315,7 @@ create table users_p0 partition of users for values with (modulus 2, remainder 0
 create table users_p1 partition of users for values with (modulus 2, remainder 1); -- [!code ++]
 ```
 
-Reylo refuses the migration and prints the exact SQL to keep existing rows:
+Reylo refuses the migration, and prints the SQL that keeps your rows:
 
 ```terminal
 $ reylo migrate new partition_users
@@ -336,15 +339,15 @@ Generate the file with `--drop users`, then paste those lines around the generat
 
 ### Planner statistics
 
-Changing a column's type drops its Postgres planner statistics. Until autovacuum analyzes the table again, the query planner has to guess row counts for conditions on that column.
+Changing a column's type drops its planner statistics. Until autovacuum analyzes the table again, Postgres has to guess row counts for conditions on that column.
 
-After any migration that changes a column's type, `reylo migrate deploy` automatically runs `analyze <table> (<columns>)`. That refreshes planner statistics immediately without blocking reads or writes.
+So after any migration that changes a column's type, `reylo migrate deploy` runs `analyze <table> (<columns>)`. That refreshes the statistics at once, without blocking reads or writes.
 
 ### Concurrent deploys and rollbacks
 
-Two `deploy` runs targeting the same Postgres database serialize with a session advisory lock. Reylo polls `pg_try_advisory_lock` outside a transaction so concurrent index builds never deadlock against waiting sessions.
+Two deploys to the same database take turns, through a session advisory lock. Reylo polls `pg_try_advisory_lock` outside a transaction, so a waiting deploy never deadlocks a concurrent index build.
 
-Deploys are rollback-safe. If an older release starts against a database that already ran newer migrations, `deploy` warns and runs nothing:
+If an older release starts on a database that already ran newer migrations, `deploy` warns and runs nothing:
 
 ```terminal
 $ reylo migrate deploy
@@ -355,7 +358,7 @@ Edited migrations and split histories are still refused, and `reylo migrate stat
 
 ## Schema <code className="dk-aside">schema.sql</code> [#schema-schemasql]
 
-Declare your Postgres database in plain SQL. Reylo Migrate diffs and migrates these Postgres object kinds:
+Declare your database in plain SQL. Reylo Migrate diffs and migrates:
 
 | Category | Objects |
 | --- | --- |
@@ -370,7 +373,7 @@ Declare your Postgres database in plain SQL. Reylo Migrate diffs and migrates th
 
 ### Enums and domains
 
-Declare Postgres enums and domains in `schema.sql` alongside composite types, ranges, and collations:
+Declare enums, domains, composite types, ranges, and collations:
 
 ```sql
 create type mood as enum ('sad', 'ok', 'happy');
@@ -379,7 +382,7 @@ create domain email as text check (value like '%@%');
 
 ### Generated and identity columns [#generated-columns]
 
-Declare `generated always as identity` and `generated always as (…) stored` columns in `schema.sql`:
+Declare identity columns and stored generated columns:
 
 ```sql
 create table line_items (
@@ -390,7 +393,7 @@ create table line_items (
 );
 ```
 
-Adding an identity to an existing column starts its sequence past existing rows. Where no index already leads with that column, finding the highest value reads every row under a lock. Reylo Migrate asks for `--blocking` then.
+An identity added to an existing column starts past the existing rows. If no index leads with that column, finding the highest value reads every row under a lock, so Reylo Migrate asks for `--blocking`.
 
 ### Exclusion constraints
 
@@ -408,7 +411,7 @@ create table bookings (
 
 ### Partial and expression indexes [#partial-indexes]
 
-Every index tracks `where` predicates, functional expressions, and `include` columns:
+Reylo tracks each index's `where` predicate, expressions, and `include` columns:
 
 ```sql
 create index users_unverified on users (created_at) where verified_at is null;
@@ -417,7 +420,7 @@ create unique index users_email_lower on users (lower(email));
 
 ### Materialized views
 
-Define materialized views alongside their unique indexes:
+Declare a materialized view with its unique indexes:
 
 ```sql
 create materialized view room_totals as
@@ -427,7 +430,7 @@ create unique index room_totals_room on room_totals (room);
 
 ### Functions and triggers
 
-Declare SQL and PL/pgSQL functions, procedures, and custom aggregates alongside table and event triggers:
+Declare SQL and PL/pgSQL functions, procedures, custom aggregates, and table and event triggers:
 
 ```sql
 create function touch() returns trigger language plpgsql as $$
@@ -439,7 +442,7 @@ create trigger users_touch before update on users
 
 ### Partitioned tables
 
-Declare `hash`, `range`, or `list` partitioned tables and their child partitions in SQL:
+Declare a `hash`, `range`, or `list` partitioned table with its partitions:
 
 ```sql
 create table events (
@@ -452,11 +455,11 @@ create table events_2026 partition of events
   for values from ('2026-01-01') to ('2027-01-01');
 ```
 
-Reylo tracks attached partition indexes and partition-level trigger overrides alongside the parent table.
+Reylo also tracks attached partition indexes, and each partition's trigger overrides.
 
 ### Row level security
 
-Enable row level security and declare policies right beside your tables:
+Enable row level security and declare policies beside your tables:
 
 ```sql
 alter table documents enable row level security;
@@ -464,14 +467,14 @@ create policy documents_own on documents
   using (owner_id = current_setting('app.user_id')::integer);
 ```
 
-Editing a policy in `schema.sql` writes a migration to replace it:
+Edit a policy in `schema.sql`:
 
 ```sql title="reylo/schema.sql"
 create policy docs_read on docs for select to reader using (owner_name = current_user); -- [!code --]
 create policy docs_read on docs for select to reader, writer using (owner_name = current_user or body is null); -- [!code ++]
 ```
 
-Reylo emits the `drop policy` and `create policy` statements together:
+Reylo writes a migration that drops the policy and creates it again:
 
 ```sql title="reylo/migrations/20261106120000_writers_read.sql"
 drop policy docs_read on docs;
@@ -480,7 +483,7 @@ create policy docs_read on docs for select to reader, writer using (owner_name =
 
 ### Grants and comments
 
-Track object privileges, default privileges, and `comment on` descriptions:
+Declare grants, default privileges, and comments:
 
 ```sql
 grant select on room_totals to reporting;
@@ -488,7 +491,7 @@ alter default privileges in schema public grant select on tables to reporting;
 comment on column users.verified_at is 'When they confirmed their email';
 ```
 
-Roles belong to the Postgres server, so neither `schema.sql` nor a migration can create one. Create each role your grants name on a new server before deploying:
+Roles belong to the server. Neither `schema.sql` nor a migration can create one. On a new server, create each role your grants name before you deploy:
 
 ```sql
 create role reporting nologin;
@@ -496,14 +499,14 @@ create role reporting nologin;
 
 ### Extensions and publications
 
-Manage extensions and logical replication publications in `schema.sql`:
+Declare extensions and logical replication publications:
 
 ```sql
 create extension pg_trgm;
 create publication app_changes for table users, orders;
 ```
 
-A few Postgres kinds are compared by name only or skipped, so write their changes by hand:
+Some objects are compared by name only, or not at all. Write their changes by hand:
 
 | Handling | Postgres objects |
 | --- | --- |
@@ -512,7 +515,7 @@ A few Postgres kinds are compared by name only or skipped, so write their change
 
 ## Shadow databases and configuration
 
-Reylo Migrate verifies migrations on throwaway Postgres shadow databases before touching production.
+Reylo Migrate tests migrations on throwaway shadow databases before they reach production.
 
 ### Preflight dry runs
 
@@ -535,9 +538,9 @@ $ reylo migrate deploy --dry-run --url $PROD_URL
     reylo migrate deploy --dry-run
 ```
 
-A dry run checks live rows against every new constraint and prints a `select` query for any violating rows. When an earlier data migration writes rows that a later constraint checks, the dry run warns instead. A migration that blocks writes while reading every row fails the dry run unless it includes [`-- blocks writes:`](/docs/migrate/usage#table-rewrites).
+A dry run checks live rows against every new constraint, and prints a `select` that lists the ones that break it. If an earlier migration writes rows that a later constraint checks, the dry run warns instead. It fails on a migration that blocks writes while reading every row, unless the migration has a [`-- blocks writes:`](/docs/migrate/usage#table-rewrites) comment.
 
-Type-check and build your app against the post-deploy shadow schema by passing a command after `--`:
+To type-check or build your app against the schema the deploy leaves, put the command after `--`:
 
 ```sh
 reylo migrate deploy --dry-run -- next build
@@ -545,27 +548,27 @@ reylo migrate deploy --dry-run -- next build
 
 ### Shadow databases
 
-Commands that diff or test schemas create throwaway databases with `create database`, so your role needs `CREATEDB`. Running `reylo migrate deploy`, `reylo migrate status`, or `reylo db wipe` uses no shadow database.
+Commands that diff or test a schema create throwaway databases with `create database`, so your role needs `CREATEDB`. Running `reylo migrate deploy`, `reylo migrate status`, or `reylo db wipe` creates none.
 
-Reylo caches up to 32 shadow databases on the server so later runs replay only new migrations. If your role cannot create databases, point [`shadow_url`](/docs/configuration#shadow_url) at a Postgres server of the same version:
+Reylo keeps up to 32 of them on the server, so later runs replay only new migrations. If your role can't create databases, point [`shadow_url`](/docs/configuration#shadow_url) at a Postgres server of the same version:
 
 ```yaml title=".reylo.yaml"
 # a local Postgres 18 server for a hosted Postgres 18 database
 shadow_url: postgres://localhost:5433/postgres
 ```
 
-Every command refuses statements that escape a shadow database. That covers roles, databases, and tablespaces as well as server settings.
+Every command refuses statements that reach past a shadow database. Those change a role, a database, a tablespace, or a server setting.
 
-Because Reylo does not inspect `do` blocks, shadows run them on your server unless `shadow_url` points elsewhere.
+Reylo doesn't look inside `do` blocks. Shadows run them on your server, unless `shadow_url` points elsewhere.
 
 ### Hosted Postgres
 
-Reylo Migrate accounts for the differences across hosted Postgres providers:
+What to know about each host:
 
-- **[Supabase](/docs/supabase):** Excludes Supabase's built-in platform objects while tracking your `auth.users` foreign keys and `supabase_realtime` publication changes. Connect via the direct connection or session pooler on port 5432, never the transaction pooler on port 6543. Creating `pg_cron` requires the direct connection so the shadow can use `contrib_regression` briefly.
-- **[Neon](/docs/neon):** Neon roles include `CREATEDB` for shadow databases. Point `direct_url` at `DATABASE_URL_UNPOOLED` instead of a `-pooler` host.
-- **[Prisma Postgres](/docs/prisma-postgres):** Leaves the platform's `prisma_postgres` extension alone, and its role can create shadow databases. Point `direct_url` at `db.prisma.io` instead of `pooled.db.prisma.io`.
-- **[Aurora DSQL](/docs/aurora-dsql#shadow-clusters):** Creates temporary shadow clusters in your region, splits DDL into one statement per file, and builds indexes with `create index async`.
+- **[Supabase](/docs/supabase):** Reylo leaves out Supabase's own objects. It tracks your foreign keys to `auth.users` and your changes to the `supabase_realtime` publication. Connect directly or through the session pooler on port 5432, never the transaction pooler on port 6543. To create `pg_cron`, connect directly, so the shadow can be named `contrib_regression` briefly.
+- **[Neon](/docs/neon):** Neon's roles have `CREATEDB` for shadow databases. Point `direct_url` at `DATABASE_URL_UNPOOLED`, not a `-pooler` host.
+- **[Prisma Postgres](/docs/prisma-postgres):** Its role can create shadow databases. Reylo leaves the platform's `prisma_postgres` extension alone. Point `direct_url` at `db.prisma.io`, not `pooled.db.prisma.io`.
+- **[Aurora DSQL](/docs/aurora-dsql#shadow-clusters):** Reylo creates temporary shadow clusters in your region, writes one DDL statement per file, and builds indexes with `create index async`.
 - **Azure Database for PostgreSQL:** List each extension your migrations create in the server's `azure.extensions` parameter.
 - **Timescale Cloud:** Refuses `create database`, so point `shadow_url` at a `timescale/timescaledb-ha` server.
 
@@ -587,10 +590,10 @@ migrate:
   strict_checks: false
 ```
 
-How these Postgres settings behave:
+What each one does:
 
-- **[`migrate.schema`](/docs/configuration#migrateschema):** Reads desired SQL from a command in memory instead of `reylo/schema.sql`. Running `deploy` never invokes the command, while `deploy --dry-run` does.
-- **[`migrate.exclude`](/docs/configuration#migrateexclude):** Skips external objects matching `*` and `?` globs. Exclude a partitioned table together with its partitions.
+- **[`migrate.schema`](/docs/configuration#migrateschema):** A command that prints your schema, read in memory instead of `reylo/schema.sql`. A `deploy` never runs it. A `deploy --dry-run` does.
+- **[`migrate.exclude`](/docs/configuration#migrateexclude):** Objects to leave alone. Names can use `*` and `?`. Exclude a partitioned table together with its partitions.
 - **[`migrate.strict_checks`](/docs/configuration#migratestrict_checks):** Defaults to `true`. Override it per command with `--no-strict-checks` or `--strict-checks`.
 
 Postgres supports seven keys under `migrate.exclude`:
@@ -607,7 +610,7 @@ Postgres supports seven keys under `migrate.exclude`:
 
 ## Programmatic API [preview]
 
-Run pending Postgres migrations from application code at startup with `migrate()`.
+Run pending migrations from your app's code as it starts, with `migrate()`.
 
 ### In-process client deploys
 
@@ -630,18 +633,18 @@ const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
 await migrate(pool);
 ```
 
-The same deploy engine runs in WebAssembly across Node, Bun, and Deno. Your deployment needs no native CLI binary.
+The same deploy engine runs in WebAssembly on Node, Bun, and Deno. You don't need the CLI in production.
 
-What to know when passing a Postgres client:
+How it runs on a Postgres client:
 
-- **Direct connection required:** A deploy holds a session advisory lock, so connect directly instead of through a transaction pooler. Neon `-pooler`, Supabase port 6543, Prisma Postgres `pooled.db.prisma.io`, PlanetScale port 6432, and Xata `-pooler` are refused before connecting. A run through any other transaction pooler that keeps its lock fails at the end and names the `pg_terminate_backend` query to clear it.
-- **Bundled migrations:** Reylo bundles migrations with Vite, Rollup, and Rolldown. Plugins for esbuild, Bun, Next.js `withReylo`, and `reylo/webpack` on webpack or Rspack bundle them too.
-- **Client limits:** Pass a standard `pg` client, never `pg-native`, and a postgres.js client without `transform.column` or `transform.row`.
-- **Rollback-safe startup:** Concurrent app instances take turns behind the advisory lock. An older release warns and runs nothing if newer migrations already ran.
+- **Direct connection:** A deploy holds a session advisory lock, so connect directly, not through a transaction pooler. Neon `-pooler`, Supabase port 6543, Prisma Postgres `pooled.db.prisma.io`, PlanetScale port 6432, and Xata `-pooler` are refused before connecting. If any other transaction pooler keeps the lock, the run fails at the end, and names the `pg_terminate_backend` query that clears it.
+- **Bundled migrations:** Reylo's plugins for Vite, Rollup, Rolldown, esbuild, Bun, Next.js (`withReylo`), and webpack or Rspack (`reylo/webpack`) bundle your migrations.
+- **Client limits:** Don't pass `pg-native`, or a postgres.js client with `transform.column` or `transform.row`.
+- **Startup:** Instances that start together take turns behind the lock. If newer migrations already ran, an older release warns and runs nothing.
 
 ### CLI-backed deploys
 
-Call `migrate()` or `migrate({ url })` to invoke the `reylo` CLI against `direct_url` or another Postgres URL:
+To run the `reylo` CLI on `direct_url`, call `migrate()`. For another Postgres URL, call `migrate({ url })`:
 
 ```ts title="server.ts"
 import { migrate } from "reylo";
@@ -653,9 +656,9 @@ const ran = await migrate();
 await migrate({ url: process.env.PRODUCTION_URL });
 ```
 
-Both forms resolve to the names of the migrations applied and reject with any deploy refusal.
+Both resolve to the names of the migrations they applied. If the deploy is refused, they reject.
 
-Keep `reylo/` (or [`dir`](/docs/configuration#dir)) beside your app along with `reylo` and its `@reylosql/engine-<platform>` package. Set `REYLO_CONFIG` or `REYLO_ENGINE_PATH` to locate `.reylo.yaml` or the `reylo` executable elsewhere:
+Keep `reylo/` (or your [`dir`](/docs/configuration#dir)) beside your app, with `reylo` and its `@reylosql/engine-<platform>` package. If `.reylo.yaml` or the `reylo` executable is elsewhere, set `REYLO_CONFIG` or `REYLO_ENGINE_PATH`:
 
 ```sh
 REYLO_CONFIG=/srv/app/.reylo.yaml       # project file; dir resolves relative to it

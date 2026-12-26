@@ -1,6 +1,6 @@
 # Kubernetes
 
-> How to run Reylo Migrate on Kubernetes. An image of your migrations, run as a Job before each rollout with Helm, Argo CD or Flux, or in each pod as it starts.
+> How to run Reylo Migrate on Kubernetes. An image of your migrations, run as a Job before each rollout with Helm, Argo CD, or Flux, or in each pod as it starts.
 
 Build an image of your migrations from Reylo's:
 

@@ -1,6 +1,6 @@
 # Reylo Type Defs (preview)
 
-> A format for types, which says what values a column, a parameter or a field can hold.
+> A format for types, which says what values a column, a parameter, or a field can hold.
 
 Reylo Type Defs is Reylo's internal draft format for the parameter and column types it [analyzes](https://reylo.dev/docs#inference).
 
@@ -22,14 +22,14 @@ Five rules hold for every type:
 - **Values inside a type are strings**, in the kind's canonical text. So a 64-bit bound or a date survives any encoding. Counts, such as `bits`, and code points are integers.
 - **A flag appears only when it's true.** Its absence means false.
 - **A label is the database's name** for the type, where it has one. It never changes what the type means.
-- **A comment** is the source's documentation of a named type. **A title** is a short name for a reader, as in JSON Schema. The label is the database's name for the type. Neither says anything of the values.
+- **A comment** is the source's documentation of a named type. **A title** is a short name for a reader, as in JSON Schema. Neither says anything about the values.
 - **Tool metadata goes in `ext`.** Any type or field may carry an `ext` object keyed by tool namespace, as in `{ "ext": { "heyapi": { … } } }`. It never changes which values the type holds, and readers ignore unknown namespaces.
 
 ## Slots
 
 Where a value stands, with whether it may be null.
 
-A slot is a column, a parameter, a field, or an element, key or value of a collection. It holds a `type`, and `nullable` where the value may be null. Nullability is on the slot, never in the type, since an outer join makes any column nullable.
+A slot is a column, a parameter, a field, or an element, key, or value of a collection. It holds a `type`, and `nullable` where the value may be null. Nullability is on the slot, never in the type, since an outer join makes any column nullable.
 
 ```jsonc
 // A string that may be null
@@ -99,7 +99,7 @@ Databases:
 
 A whole number.
 
-When `bits` is set, its range is two's complement unless `unsigned`. Without `bits`, the integer has no size bound, though Reylo's engine always writes `bits`. A bound is always inclusive, since `x > 0` is `x >= 1`.
+When `bits` is set, the range is two's complement, or unsigned with `unsigned`. Without `bits`, the integer has no size bound. Reylo's engine always writes `bits`. A bound is always inclusive, since `x > 0` is `x >= 1`.
 
 ```jsonc
 // Any whole number, with no size bound
@@ -180,7 +180,13 @@ Databases:
 
 ### `string`
 
-With no `encoding`, it's any valid Unicode text. An `encoding` names its character set, from a [fixed list](https://reylo.dev/docs/typedefs#specification). With `ill_formed`, a value may be any sequence of that set's code units. A `code_points` field narrows the characters further. Its size counts code points unless its `unit` says otherwise. A `pattern` is a Unicode-mode `/u` [ECMAScript](https://tc39.es/ecma262/#sec-regexp-regular-expression-objects) regular expression, matching JSON Schema's `pattern`. It matches anywhere in the value unless anchored with `^` and `$`. A `format` names what the text is meant to be, by JSON Schema's format names or a source's own. It says nothing of the values, so a rule every value keeps is a `pattern`.
+With no `encoding`, it's any valid Unicode text. Its fields:
+
+- **An `encoding`** names its character set, from a [fixed list](https://reylo.dev/docs/typedefs#specification). With `ill_formed`, a value may be any sequence of that set's code units.
+- **A `code_points` field** narrows the characters further.
+- **A `size`** counts code points, unless its `unit` says otherwise.
+- **A `pattern`** is an [ECMAScript](https://tc39.es/ecma262/#sec-regexp-regular-expression-objects) regular expression in Unicode mode (`/u`), as in JSON Schema. It matches anywhere in the value, unless anchored with `^` and `$`.
+- **A `format`** names what the text is meant to be, by JSON Schema's format names or a source's own. It says nothing about the values. Use a `pattern` for a rule every value keeps.
 
 ```jsonc
 // At most 255 code points
@@ -243,7 +249,7 @@ Databases:
 
 A 128-bit identifier.
 
-It holds any 128 bits, written in [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562)'s text form. Its `versions` say every value has one of those versions. A `uuidv7()` or `gen_random_uuid()` call in the statement sets it. So does a `CHECK` that holds `uuid_extract_version` to one version. A column with a `default uuidv7()` has none, since an insert may write any UUID.
+It holds any 128 bits, written in [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562)'s text form. If it has `versions`, every value has one of them. A `uuidv7()` or `gen_random_uuid()` call in the statement sets them. So does a `CHECK` that holds `uuid_extract_version` to one version. A column with a `default uuidv7()` has none, since an insert may write any UUID.
 
 ```jsonc
 // Any 128 bits
@@ -348,7 +354,7 @@ Databases:
 
 A time of day.
 
-Its optional `tick` is its smallest step, in seconds; leaving it out means any step. Reylo's engine always writes `tick`. It holds 24:00:00 only where its bounds say so, and keeps a UTC offset where `offset` says so.
+Its optional `tick` is its smallest step, in seconds. Leaving it out means any step. Reylo's engine always writes `tick`. A time holds 24:00:00 only where its bounds say so, and keeps a UTC offset where `offset` says so.
 
 ```jsonc
 // To the microsecond, up to 24:00:00
@@ -388,7 +394,7 @@ Databases:
 
 A point on the timeline.
 
-It's the moment alone, as [Temporal](https://tc39.es/proposal-temporal/docs/instant.html)'s `Instant` is, written in UTC however a session prints it. Its bounds are in UTC. Leaving `tick` out allows any step, though Reylo's engine always writes it.
+It's the moment alone, as [Temporal](https://tc39.es/proposal-temporal/docs/instant.html)'s `Instant` is, written in UTC however a session prints it. Its bounds are in UTC. Leaving `tick` out allows any step. Reylo's engine always writes it.
 
 ```jsonc
 // Any instant, with no step bound
@@ -430,7 +436,7 @@ Databases:
 
 A length of time.
 
-Its parts are months, days and a time, each signed on its own. So 1 month and 30 days are two values. Its optional `max` is an [ISO 8601](https://en.wikipedia.org/wiki/ISO_8601) duration of each part's largest magnitude. Leaving `max` out allows any part, though Reylo's engine always writes it.
+Its parts are months, days, and a time, each signed on its own. So 1 month and 30 days are two values. Its optional `max` is an [ISO 8601](https://en.wikipedia.org/wiki/ISO_8601) duration of each part's largest magnitude. Leaving `max` out allows any part. Reylo's engine always writes it.
 
 ```jsonc
 // Months, days and a time to the microsecond
@@ -496,7 +502,14 @@ Databases:
 
 Named fields, in order.
 
-Each field is a slot with a `name`, or an [ECMAScript](https://tc39.es/ecma262/#sec-regexp-regular-expression-objects) `pattern` matching keys, as JSON Schema's `patternProperties` does. A named field may be `optional` with a `default`. A `read_only` field appears only when read, and a `write_only` field only when written. Never set both on one field. Pattern fields come after named fields, are never optional, and have no default. Keys no field names and no pattern matches go to `extra`, if present. Any field may also carry a `title` or `ext`.
+Each field is a slot, with either a `name` or a `pattern`:
+
+- **A `name`** is one key. A named field may be `optional` with a `default`.
+- **A `pattern`** matches keys. It's an [ECMAScript](https://tc39.es/ecma262/#sec-regexp-regular-expression-objects) pattern, as in JSON Schema's `patternProperties`. Pattern fields come after named fields, are never optional, and have no default.
+- **Direction.** A `read_only` field appears only when read, and a `write_only` field only when written. Never set both on one field.
+- **Notes.** Any field may have a `title` or `ext`.
+
+Keys that no field names and no pattern matches go to `extra`, if present.
 
 ```jsonc
 // A point
@@ -576,7 +589,7 @@ Databases:
 
 Rows of columns.
 
-It's what a statement returns. Its `cardinality` is `one`, `at_most_one`, `many` or `none`. Each column is a field, never optional. Where there may be many rows, `unique` lists the sets of columns no two rows share. The `order` field lists the columns the rows are sorted on.
+It's what a statement returns. Its `cardinality` is `one`, `at_most_one`, `many`, or `none`. Each column is a field, never optional. Where there may be many rows, `unique` lists the sets of columns no two rows share. The `order` field lists the columns the rows are sorted on.
 
 ```jsonc
 // Rows, unique by id, newest first
@@ -718,7 +731,14 @@ Holds: `{ "tag": "num", "value": 1 }`
 
 A reference to a named type.
 
-Its `ref` is `#/types/<name>`, pointing into the document's top-level `types` object beside `params` and `result`. A name is letters, digits, `.`, `-` and `_`, so it needs no JSON Pointer escaping. Using a `ref` lets a type hold itself, such as a comment holding its replies. Every `ref` must target an entry in `types`, and no named type may be `null` or `never`. A type cannot cycle back to itself through refs, unions, and intersections alone. Where subtypes extend their own union, put the shared fields in a separate struct that each subtype extends. Reylo's engine doesn't emit refs yet.
+Its `ref` is `#/types/<name>`. It points into the document's top-level `types` object, beside `params` and `result`. Rules for refs:
+
+- **Names** are letters, digits, `.`, `-`, and `_`, so they need no JSON Pointer escaping.
+- **Targets.** Every `ref` must point at an entry in `types`. No named type may be `null` or `never`.
+- **Recursion.** A type can hold itself through a `ref`, such as a comment that holds its replies. It can't cycle back to itself through refs, unions, and intersections alone.
+- **Subtypes.** Where subtypes extend their own union, put the shared fields in a separate struct that each subtype extends.
+
+Reylo's engine doesn't emit refs yet.
 
 ```jsonc
 // A reference to a named type
@@ -778,7 +798,7 @@ Databases:
 
 An [OGC simple feature](https://www.ogc.org/standards/sfa/).
 
-It may name its model, its spatial reference, its subtype and its coordinates.
+It may name its model, its spatial reference, its subtype, and its coordinates.
 
 ```jsonc
 // A point in WGS 84, with X and Y
@@ -837,7 +857,11 @@ Databases:
 
 Holds no value.
 
-It stands only in a non-nullable slot, matching JSON Schema's `false` for an impossible field or an always-empty array. A slot that holds only null uses [`null`](https://reylo.dev/docs/typedefs#null) instead. It cannot appear in `types`, unions, or intersections. Enum and literal base types forbid it, as do range and multirange subtypes. Neither struct `extra`, tuple `rest`, nor a defaulted field may hold it.
+It stands only in a non-nullable slot, as JSON Schema's `false` does for an impossible field or an always-empty array. A slot that holds only null uses [`null`](https://reylo.dev/docs/typedefs#null) instead. It can't be:
+
+- in `types`, a union, or an intersection
+- the base type of an enum or a literal, or the subtype of a range or a multirange
+- in a struct's `extra`, a tuple's `rest`, or a field with a default
 
 ```jsonc
 // An empty type
@@ -892,7 +916,7 @@ Every kind outside [`json`](https://reylo.dev/docs/typedefs#json) has a canonica
 }
 ```
 
-Unlike a [`json`](https://reylo.dev/docs/typedefs#json) value, a reader uses the value's type to interpret each JSON value:
+A reader needs the value's type to interpret its JSON, unlike with a [`json`](https://reylo.dev/docs/typedefs#json) value:
 
 | Kind | JSON representation |
 | --- | --- |

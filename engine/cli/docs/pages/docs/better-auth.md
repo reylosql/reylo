@@ -84,7 +84,7 @@ export const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL
 
 Any Reylo driver works on Postgres, MySQL, SQLite, and SQL Server.
 
-In a new app on `mysql2`, set the pool's time zone to UTC, so that dates read the same on every machine:
+In a new app on `mysql2`, store dates in UTC:
 
 `db.ts`:
 

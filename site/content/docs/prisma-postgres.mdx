@@ -3,7 +3,7 @@ title: Prisma Postgres
 description: Use Reylo with Prisma Postgres. Covers direct and pooled connection strings, pg and postgres.js, Reylo Migrate, shadow databases, and roles and grants.
 ---
 
-Prisma Postgres is Postgres, so everything on the [Postgres](/docs/postgres) page holds for it. If you're moving from Prisma ORM, see [Migrating from Prisma](/docs/prisma).
+Prisma Postgres is Postgres, so everything on the [Postgres](/docs/postgres) page applies. Moving from Prisma ORM? See [Migrating from Prisma](/docs/prisma).
 
 | | |
 | --- | --- |
@@ -44,11 +44,11 @@ direct_url: ${DIRECT_URL}
 
 Why the direct connection:
 
-- The pooled host runs [PgBouncer in transaction mode](https://www.prisma.io/docs/postgres/database/connection-pooling). Your app's queries can use it, while [migrations](#migrations) refuse it, since it shares sessions between clients.
-- Without `direct_url`, Reylo reads `DATABASE_URL` alone.
-- Both hosts require TLS. The type check uses Prisma's connection string as written, [TLS settings](/docs/configuration#direct_url) included.
+- The pooled host runs [PgBouncer in transaction mode](https://www.prisma.io/docs/postgres/database/connection-pooling), which shares sessions between clients. It's fine for your app's queries, but [migrations](#migrations) refuse it.
+- Without `direct_url`, Reylo reads only `DATABASE_URL`.
+- Both hosts require TLS. Paste Prisma's connection string as written, [TLS settings](/docs/configuration#direct_url) included.
 
-To try Reylo on a temporary database, create one from your terminal. The command prints the direct connection string:
+To try Reylo on a temporary database, create one from your terminal. This prints the direct connection string:
 
 ```sh title="Terminal"
 npx create-db@latest
@@ -85,8 +85,8 @@ where id = :id
 
 Through the pooled host:
 
-- Queries run on both drivers with their default settings, including prepared statements.
-- With `sslmode=require`, `pg` 8 prints a warning about future SSL mode changes. Use `sslmode=verify-full` to keep today's behavior.
+- Both drivers work with their default settings, including prepared statements.
+- With `sslmode=require`, `pg` 8 prints a warning about future SSL mode changes. To keep today's behavior, use `sslmode=verify-full`.
 
 ## Migrations
 
@@ -98,14 +98,15 @@ reylo migrate init
 
 Migrations on Prisma Postgres:
 
-- Both `reylo migrate` and `migrate(client)` refuse `pooled.db.prisma.io` before running and point to `db.prisma.io`. From code, pass a `pg` pool or postgres.js client on the direct host ([Programmatic API](/docs/migrate/postgres#programmatic-api)).
-- Reylo Migrate leaves Prisma Postgres's built-in `prisma_postgres` extension to the platform. Running `reylo migrate init` omits it, migrations never drop it, and `shadow_url` works against another Postgres server. A project an earlier `reylo migrate init` started has `create extension if not exists prisma_postgres with schema public;` in `schema.sql` and in its `init.sql`. Delete the line from `schema.sql`, and keep its shadow databases on Prisma Postgres, where `init.sql` still runs.
-- Your role can create databases, so [shadow databases](/docs/migrate/postgres#shadow-databases) run on the same server with no `shadow_url`. Reylo caches shadows beside your database as `reylo_cache_…`.
+- Both `reylo migrate` and `migrate(client)` refuse `pooled.db.prisma.io` before running, and point to `db.prisma.io`. From code, pass a `pg` pool or postgres.js client on the direct host ([Programmatic API](/docs/migrate/postgres#programmatic-api)).
+- Reylo Migrate leaves Prisma Postgres's built-in `prisma_postgres` extension to the platform. Running `reylo migrate init` omits it, and migrations never drop it. Your `shadow_url` can point at another Postgres server.
+- In a project started by an earlier `reylo migrate init`, `schema.sql` and `init.sql` have `create extension if not exists prisma_postgres with schema public;`. Delete the line from `schema.sql`. Keep that project's shadow databases on Prisma Postgres, where `init.sql` still runs.
+- Your role can create databases, so [shadow databases](/docs/migrate/postgres#shadow-databases) run on the same server, with no `shadow_url`. Reylo caches them beside your database as `reylo_cache_…`.
 
 ## Roles and grants
 
 Prisma Postgres refuses `create role`, `grant`, and `revoke`:
 
 - Running `create role` fails with `"restricted superuser cannot create roles"`.
-- Running `grant` or `revoke` fails with `"restricted superuser cannot grant or revoke privileges"`. A grant in `schema.sql` fails `reylo migrate new` on the shadow database, and one in a migration fails when it runs.
+- Running `grant` or `revoke` fails with `"restricted superuser cannot grant or revoke privileges"`. In `schema.sql`, a grant fails `reylo migrate new` on the shadow database. In a migration, it fails when the migration runs.
 - Leave roles and grants out of `schema.sql` and migrations. Row level security policies work as on any Postgres.

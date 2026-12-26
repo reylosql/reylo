@@ -2,7 +2,7 @@
 
 > SQL-to-TypeScript and Rust primitive type mappings across Postgres, MySQL, SQLite, ClickHouse, and SQL Server.
 
-Reylo decodes values itself so every driver agrees: 64-bit integers are `bigint` and decimals are strings. Instants decode as UTC ISO 8601 strings instead of `Date`, or override with [`js.codecs`](https://reylo.dev/docs/configuration#jscodecs):
+Reylo decodes values itself, so types are the same with every driver. 64-bit integers are `bigint`. Decimals are strings. Instants are UTC strings in ISO 8601 format, never a `Date`. Override decimals and instants with [`js.codecs`](https://reylo.dev/docs/configuration#jscodecs):
 
 **Postgres**
 
@@ -172,7 +172,7 @@ Reylo decodes values itself so every driver agrees: 64-bit integers are `bigint`
 
 **Rust**
 
-The Rust crate has no ClickHouse support yet: sqlx has no ClickHouse driver.
+The Rust crate doesn't support ClickHouse yet, because sqlx has no ClickHouse driver.
 
 **SQL Server**
 
@@ -196,6 +196,6 @@ The Rust crate has no ClickHouse support yet: sqlx has no ClickHouse driver.
 
 **Rust**
 
-The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver.
+The Rust crate doesn't support SQL Server yet, because sqlx has no SQL Server driver.
 
 Each database's page has every rule and edge case: [Postgres](https://reylo.dev/docs/postgres#data-types), [MySQL](https://reylo.dev/docs/mysql#data-types), [SQLite](https://reylo.dev/docs/sqlite#data-types), [ClickHouse](https://reylo.dev/docs/clickhouse#data-types), and [SQL Server](https://reylo.dev/docs/sqlserver#data-types).

@@ -3312,7 +3312,7 @@ html .dk-shell-bp #nd-page .prose pre {
   background: radial-gradient(ellipse 56% 88% at 50% 0%, color-mix(in oklab, var(--dk-accent) 12%, transparent), transparent 72%);
 }
 
-/* Obsidian dark styling for Reylo inference cards, keeping inner code blocks frameless */
+/* Obsidian dark styling for Reylo inference cards. */
 .dark #nd-docs-layout[data-dk-topbar] #nd-page .reylo-inference-card {
   background: var(--reylo-plate);
   border-color: var(--color-fd-border);
@@ -3325,12 +3325,6 @@ html .dk-shell-bp #nd-page .prose pre {
 
 .dark #nd-docs-layout[data-dk-topbar] #nd-page .reylo-inference-languages {
   background: var(--reylo-plate-sub);
-}
-
-.dark #nd-docs-layout[data-dk-topbar] #nd-page .reylo-inference-card figure.shiki {
-  border: 0;
-  box-shadow: none;
-  background: transparent;
 }
 
 /* IBM Plex Sans optical alignment on Darjeeling's MinimalFooter */
@@ -3360,20 +3354,6 @@ html:not(.dark) pre code span[style*='--shiki-light:#E36209'] {
 }
 
 /* ── Reylo-specific drafting-frame integration over Darjeeling's default ── */
-
-/* Nested figures inside Reylo's own framed widgets and /play stay flat without duplicate ticks. */
-#nd-page.play figure.shiki::before,
-#nd-page .reylo-inference-card figure.shiki::before,
-#nd-page .reylo-compare-card figure.shiki::before {
-  display: none;
-}
-
-#nd-page .reylo-inference-card figure.shiki,
-#nd-page .reylo-compare-card figure.shiki {
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-}
 
 /* Reylo-only code-tab scroll chevron fade and completion/demo frames. */
 #nd-page .dk-code-tabs:has(> [role='tablist']:not(:has(.dk-variant-switch)))::after {
