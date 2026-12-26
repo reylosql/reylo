@@ -5,7 +5,7 @@
 //! Every row a scan of a table reads passed the CHECKs [`crate::cardinality::COLUMNS_QUERY`] lists.
 //! One reader takes a CHECK or an index's predicate, as the server prints it, and the top-level tests
 //! of the WHERE and of a join's ON to the same [`Condition`]: `=`, `<>`, IN and NOT IN over a column and
-//! literals, IS [NOT] NULL, a `boolean` column, IS TRUE and IS FALSE, and AND, OR and NOT.
+//! literals, IS [NOT] NULL, a `boolean` column, IS [NOT] TRUE and IS FALSE, and AND, OR and NOT.
 //! A literal reads only where every session reads it alike: a string beside a string or an enum, an
 //! integer, a boolean. A date turns on `DateStyle`, and `uuid` spells one value two ways.
 
@@ -55,6 +55,7 @@ impl Conditions<'_> {
                 match BoolTestType::try_from(t.booltesttype).ok()? {
                     BoolTestType::IsTrue => Condition::All(vec![of]),
                     BoolTestType::IsFalse => Condition::All(vec![Condition::not(of)]),
+                    BoolTestType::IsNotTrue => Condition::untrue(of),
                     _ => return None,
                 }
             }
@@ -232,6 +233,40 @@ pub(crate) fn passing(values: Vec<Literal>, tests: &[&Node], ty: u32, trust: &Tr
     rules::passing("", values, &facts)
 }
 
+/// The column, as `tests` write it, whose every value its CHECKs list is one they are FALSE of, so that it
+/// is NULL in a row each is TRUE of.
+pub(crate) fn exhausted<'t>(level: &Level, columns: &Columns, trust: &Trust, tests: &[&'t Node]) -> Option<&'t Node> {
+    fn compared_in<'t>(test: &'t Node, out: &mut Vec<&'t Node>) {
+        match test.node.as_ref() {
+            Some(NodeEnum::BooleanTest(t)) => t.arg.iter().for_each(|of| compared_in(of, out)),
+            Some(NodeEnum::BoolExpr(b)) => b.args.iter().for_each(|of| compared_in(of, out)),
+            Some(NodeEnum::AExpr(e)) => out.extend([&e.lexpr, &e.rexpr].into_iter().flatten().map(|side| compared(side)).filter(|side| matches!(side.node, Some(NodeEnum::ColumnRef(_))))),
+            _ => {}
+        }
+    }
+    let place = |node: &Node| {
+        let Some(NodeEnum::ColumnRef(c)) = node.node.as_ref() else { return None };
+        let names: Vec<&str> = c.fields.iter().map(|f| match f.node.as_ref() {
+            Some(NodeEnum::String(s)) => Some(s.sval.as_str()),
+            _ => None,
+        }).collect::<Option<_>>()?;
+        let (column, qualifier) = names.split_last()?;
+        level.place_of(qualifier, column)
+    };
+    let mut read = Vec::new();
+    tests.iter().for_each(|test| compared_in(test, &mut read));
+    let mut seen = Vec::new();
+    read.into_iter().find(|node| {
+        let Some(at @ (item, position)) = place(node).filter(|at| !seen.contains(at)) else { return false };
+        seen.push(at);
+        let Some((relation, ty)) = level.relation_at(item).and_then(|relation| Some((relation, columns.type_at(relation, position)?))) else { return false };
+        let name = columns.of(relation).and_then(|names| names.get(position));
+        let Some((_, values)) = listed(columns, relation, trust).into_iter().find(|(column, _)| Some(column) == name) else { return false };
+        let tested = Conditions { trust, column: &|node| typed(node, &|_| Some(ty), &|_| place(compared(node)) == Some(at)).map(|(_, ty)| (String::new(), ty)) };
+        rules::excluded("", &values, &tests.iter().map(|test| tested.read(test)).collect::<Vec<_>>())
+    })
+}
+
 /// The columns the CHECKs of each table of a FROM hold to a value in the rows `tests` keep, each
 /// by the name its table goes by and its own. `tests` are the top-level conjuncts of the WHERE and
 /// of the ON of each inner join no outer join nulls a side of, and `strict` the columns, as written,
@@ -386,6 +421,8 @@ mod tests {
         assert_eq!(held("SELECT note FROM shapes WHERE tier = 'gold'"), [true]);
         assert_eq!(held("SELECT note FROM shapes WHERE tier IN ('gold', 'silver')"), [true]);
         assert_eq!(held("SELECT note FROM shapes WHERE tier IN ('gold', 'tin')"), [false]);
+        // A test that was FALSE or NULL, as one before a CASE's branch was.
+        assert_eq!(held("SELECT deleted_by FROM members WHERE (deleted_at IS NULL) IS NOT TRUE"), [true]);
         // A cast that cuts each element, and a list of none, which a row of NULLs passes.
         assert_eq!(held("SELECT note FROM shapes WHERE tier = ANY (ARRAY['gold', 'silver']::varchar(4)[])"), [false]);
         assert_eq!(held("SELECT m.nick FROM orgs o LEFT JOIN members m ON m.id = o.id WHERE m.note <> ALL (ARRAY[]::text[])"), [false]);

@@ -1,0 +1,1 @@
+select case when not (note is null) then note else 'none' end as negated, case when note is null or paid_on is null then 'missing' else note end as either, case when note is null and paid_on is null then 'missing' else note end as neither, case when note > 'a' then note when note <= 'a' then note else 'none' end as compared from invoices

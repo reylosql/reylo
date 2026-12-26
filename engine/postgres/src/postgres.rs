@@ -21,7 +21,7 @@ use crate::lex::{self, Lexed, Rewritten, Target};
 use crate::pgtypes::{not_null_rows, TypeRegistry, RELATION_TYPES_QUERY, TYPE_QUERY};
 use crate::returning::{self, Rows};
 use crate::types::{Cardinality, CheckFacts, DescribedColumn, DescribedStatement, Kind as TyKind, NonFinite, StatementKind, Type};
-use reylo_engine_core::literal::{Held, Literal};
+use reylo_engine_core::literal::{told, Held, Literal};
 use syntax::postgres::protobuf::node::Node as NodeEnum;
 use reylo_engine_core::kept::kept;
 use serde_json::{json, Value};
@@ -972,7 +972,7 @@ fn catalog_here(host: &Host, functions: &[String], relations: &[String], session
 /// its own.
 fn level_columns(sql: &str, host: &Host) -> Lazy<Columns> {
     let columns = columns_where(true, sql, host)?;
-    Some(if columns.checked() || reads_by_columns(sql) { columns } else { Columns::default() })
+    Some(if columns.checked() || columns.lists() || reads_by_columns(sql) { columns } else { Columns::default() })
 }
 
 /// Whether the text of a statement alone says that how it is read turns on its relations' columns.
@@ -2386,18 +2386,25 @@ impl<'a> Engine<'a> {
         let queries = plan.statements().filter(|p| !self.probed.borrow().contains(&p.sql)).count();
         self.limits.set(Limits { probes: limits.probes + QUERY_PROBES * queries, calls: limits.calls + QUERY_PROBE_CALLS * queries });
         let mut described = Vec::with_capacity(plan.probes.len());
-        for (probe, &held) in plan.probes.iter().zip(&plan.held) {
+        // Whether each was described by what holds in a branch of a CASE.
+        let mut given = Vec::with_capacity(plan.probes.len());
+        for ((probe, plain), &held) in plan.probes.iter().zip(&plan.plain).zip(&plan.held) {
             // A bare name read as an item's whole row may be a column of a FROM around it, which the narrow probe leaves out: such a probe is read over every FROM around it.
             let around_first = probe.wider.is_some() && infer::whole_row_names(&probe.sql).is_none_or(|names| !names.is_empty());
-            let mut one = match (&probe.wider, around_first) {
-                (Some(wider), true) => (wider.as_str(), self.draft(wider, trust, held)),
-                _ => (probe.sql.as_str(), self.draft(&probe.sql, trust, held)),
-            };
-            if let (Some(None), Some(wider), false) = (&one.1, &probe.wider, around_first) {
-                one = (wider.as_str(), self.draft(wider, trust, held));
+            fn forms(probe: &jsonshape::Probe, wide: bool) -> impl Iterator<Item = &str> {
+                Some(probe.sql.as_str()).filter(|_| !wide).into_iter().chain(probe.wider.as_deref())
+            }
+            let mut one = ("", Some(None));
+            let mut holds = false;
+            for (branch, sql) in forms(probe, around_first).map(|sql| (plain.is_some(), sql)).chain(plain.iter().flat_map(|plain| forms(plain, around_first)).map(|sql| (false, sql))) {
+                (holds, one) = (branch, (sql, self.draft(sql, trust, held)));
+                if !matches!(one.1, Some(None)) {
+                    break;
+                }
             }
             pending |= one.1.is_none();
             described.push(one);
+            given.push(holds);
         }
         // A whole row an outer join may null is read again with the row there, over the same
         // `FROM` its probe was described over, for the fields an object that exists holds: after
@@ -2418,7 +2425,7 @@ impl<'a> Engine<'a> {
             });
         }
         let mut outcomes: Vec<Option<jsonshape::Outcome>> = Vec::with_capacity(plan.probes.len());
-        for ((text, one), present) in described.into_iter().zip(present) {
+        for (((text, one), present), given) in described.into_iter().zip(present).zip(given) {
             let Some(Some(d)) = one else {
                 outcomes.push(None);
                 continue;
@@ -2434,8 +2441,11 @@ impl<'a> Engine<'a> {
                     Vec::new()
                 }
             };
-            // A document keeps each list whole, whatever its query's WHERE leaves of it.
-            let values = self.values(text, trust, columns, false)?.map(|(values, _)| values).filter(|v| v.len() == d.columns.len()).unwrap_or_default();
+            let read = |tested: bool| Some(self.values(text, trust, columns, tested)?.map(|(values, _)| values).filter(|v| v.len() == d.columns.len()).unwrap_or_default());
+            let mut values = read(false)?;
+            if given {
+                values = values.into_iter().zip(read(true)?).map(|(whole, left)| told(whole, left)).collect();
+            }
             outcomes.push(Some(jsonshape::Outcome { columns: d.columns, outer_join, present, built, values }));
         }
         if pending {
@@ -2758,6 +2768,7 @@ impl<'a> Engine<'a> {
         }
         if let (Some(leaves), true) = (&plan.leaves, plan.reads_leaves()) {
             self.prewarm_probe(leaves, trust);
+            plan.given.iter().for_each(|given| self.prewarm_probe(&given.probe, trust));
         }
     }
 
@@ -2809,6 +2820,7 @@ impl<'a> Engine<'a> {
             }
             if let (Some(leaves), true) = (&plan.leaves, plan.reads_leaves()) {
                 self.prewarm(leaves);
+                plan.given.iter().for_each(|given| self.prewarm(&given.probe));
             }
         }
         let (Some(raw), Some(trust), Some(())) = (raw, trust, prefetched) else { return None };
@@ -2957,7 +2969,7 @@ impl<'a> Engine<'a> {
         // An expression of the list reads a column written a value as that value: its leaf is
         // non-null, and the expression is read again over the leaves.
         let Some(probe) = found.plan.leaves.as_ref().filter(|_| found.plan.reads_leaves() && written.contains(&true)) else { return Some(()) };
-        let Some(mut leaves) = self.leaf_columns(probe, found.plan.plain_leaves.as_deref(), &found.plan.operands, trust)? else { return Some(()) };
+        let Some(mut leaves) = self.leaf_columns(probe, found.plan.plain_leaves.as_deref(), &found.plan.operands, &found.plan.given, trust)? else { return Some(()) };
         if leaves.len() != written.len() {
             return Some(());
         }
@@ -3807,7 +3819,8 @@ impl<'a> Engine<'a> {
         let plan = infer::plan(&query.sql, Dialect::Postgres, trust, &columns);
         let Some(leaves) = plan.leaves.as_ref().filter(|_| plan.set_op.is_none() && !plan.star && plan.reads_leaves()) else { return Some(Vec::new()) };
         let plain = plan.plain_leaves.as_ref().map(|plain| around.with(plain));
-        let Some(described) = self.leaf_columns(&around.with(leaves), plain.as_deref(), &plan.operands, trust)? else { return Some(Vec::new()) };
+        let given: Vec<infer::Given> = plan.given.iter().map(|given| infer::Given { probe: around.with(&given.probe), leaves: given.leaves.clone() }).collect();
+        let Some(described) = self.leaf_columns(&around.with(leaves), plain.as_deref(), &plan.operands, &given, trust)? else { return Some(Vec::new()) };
         Some(plan.head.iter().map(|claim| claim.as_ref().is_some_and(|e| infer::resolve(e, Some(&described)).non_null)).collect())
     }
 
@@ -3881,7 +3894,7 @@ impl<'a> Engine<'a> {
                     return Some(());
                 }
                 let leaves = match &plan.leaves {
-                    Some(probe) if plan.reads_leaves() => self.leaf_columns(probe, plan.plain_leaves.as_deref(), &plan.operands, trust)?,
+                    Some(probe) if plan.reads_leaves() => self.leaf_columns(probe, plan.plain_leaves.as_deref(), &plan.operands, &plan.given, trust)?,
                     _ => None,
                 };
                 // The types the rules name are read before they are asked which are arrays: one
@@ -4012,21 +4025,43 @@ impl<'a> Engine<'a> {
 
     /// The columns of a plan's leaf probe, or of the probe with its cast operands written as NULL
     /// where the server describes no statement that selects them ([`infer::Plan::plain_leaves`]),
-    /// those operands then of no type.
-    fn leaf_columns(&self, probe: &str, plain: Option<&str>, operands: &[usize], trust: &Trust) -> Lazy<Option<Vec<DescribedColumn>>> {
-        match (self.draft(probe, trust, false)?, plain) {
-            (Some(described), _) => Some(Some(described.columns)),
-            (None, Some(plain)) => Some(self.draft(plain, trust, false)?.map(|d| {
-                let mut columns = d.columns;
+    /// those operands then of no type. A leaf a branch of a CASE reads is never NULL where it is not in
+    /// the rows that take the branch ([`infer::Plan::given`]).
+    fn leaf_columns(&self, probe: &str, plain: Option<&str>, operands: &[usize], given: &[infer::Given], trust: &Trust) -> Lazy<Option<Vec<DescribedColumn>>> {
+        let mut columns = match (self.draft(probe, trust, false)?, plain) {
+            (Some(described), _) => described.columns,
+            (None, Some(plain)) => {
+                let Some(described) = self.draft(plain, trust, false)? else { return Some(None) };
+                let mut columns = described.columns;
                 for at in operands {
                     if let Some(column) = columns.get_mut(*at) {
                         column.type_oid = crate::pgtypes::oid::UNKNOWN;
                     }
                 }
                 columns
-            })),
-            (None, None) => Some(None),
+            }
+            (None, None) => return Some(None),
+        };
+        // Each is a query of its own, allowed what one is ([`Engine::shapes`]).
+        let limits = self.limits.get();
+        let given: Vec<&infer::Given> = given.iter().filter(|given| given.leaves.iter().any(|&at| columns.get(at).is_some_and(|column| column.nullable))).collect();
+        let queries = given.iter().filter(|given| !self.probed.borrow().contains(&given.probe)).count();
+        self.limits.set(Limits { probes: limits.probes + QUERY_PROBES * queries, calls: limits.calls + QUERY_PROBE_CALLS * queries });
+        let mut pending = false;
+        for given in given {
+            match self.draft(&given.probe, trust, false) {
+                Some(Some(read)) if read.columns.len() == given.leaves.len() => {
+                    for (&at, read) in given.leaves.iter().zip(&read.columns) {
+                        if let Some(column) = columns.get_mut(at) {
+                            column.nullable &= read.nullable;
+                        }
+                    }
+                }
+                Some(_) => {}
+                None => pending = true,
+            }
         }
+        (!pending).then_some(Some(columns))
     }
 
     /// Describe a statement the main one holds, or one that selects a column of it, the way the main

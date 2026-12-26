@@ -8,7 +8,7 @@
 //! - A table's column is each value its CHECKs list ([`crate::implied::listed`]), or each label of the enum
 //!   it is of, which a cast to `text` writes as it is; and a column of a view, a WITH query or a derived
 //!   table is what that query gives it. The WHERE of the query that reads it leaves out those it is FALSE
-//!   of ([`reylo_engine_core::implied::passing`]).
+//!   of ([`reylo_engine_core::implied::passing`]), and so does the WHEN of a `case` around it.
 //! - A `case`, a `coalesce`, `greatest`, `least`, `nullif`, `min`, `max` and a scalar subquery is one of
 //!   the values it picks from, a set operation's column either arm's, a `values` list's each row's, and a
 //!   cast to a built-in type without a modifier what it casts, where it keeps that as written.
@@ -198,7 +198,7 @@ impl Relations<'_> {
         let parsed = crate::stack::view(sql).ok()?;
         let [stmt] = parsed.protobuf.stmts.as_slice() else { return None };
         let top = stmt.stmt.as_deref()?.node.as_ref()?;
-        let reader = Reader { relations: self, queries: RefCell::default(), scopes: RefCell::default(), known: RefCell::default() };
+        let reader = self.reader();
         if let N::SelectStmt(s) = top {
             let scope = Rc::new(Scope::default());
             return (0..reader.width(s, &scope)?).map(|at| Some(reader.column(s, &scope, at))).collect();
@@ -234,14 +234,18 @@ impl Relations<'_> {
         tables[relation].iter().find(|(column, _)| column == name).map(|(_, values)| values.clone())
     }
 
+    fn reader<'q>(&self) -> Reader<'q, '_> {
+        Reader { relations: self, queries: RefCell::default(), scopes: RefCell::default(), known: RefCell::default(), given: RefCell::default() }
+    }
+
     /// Finds the parameters a statement compares with a listed column ([`Reader::compare`]), standing where
     /// the queries `around` it, the innermost last, may be read.
     fn compare<'q>(&self, top: &'q N, scope: &Rc<Scope<'q>>, around: &[Rc<Query<'q>>], found: &mut Compared) {
         if let N::SelectStmt(s) = top {
-            return Reader { relations: self, queries: RefCell::default(), scopes: RefCell::default(), known: RefCell::default() }.compare(s, scope, around, found);
+            return self.reader().compare(s, scope, around, found);
         }
         let Some((_, from, with)) = crate::jsonshape::top_context(top) else { return };
-        let reader = Reader { relations: self, queries: RefCell::default(), scopes: RefCell::default(), known: RefCell::default() };
+        let reader = self.reader();
         // What a write returns may be a row a trigger or a rule made, so its RETURNING compares nothing.
         let (mut read, mut sources): (Vec<&Node>, Vec<&Node>) = (Vec::new(), from.iter().collect());
         match top {
@@ -385,6 +389,8 @@ struct Reader<'q, 'r> {
     /// Each query's columns read so far, `None` while one is being read, as a recursive query's is where
     /// it reads itself.
     known: RefCell<HashMap<(*const SelectStmt, usize), Option<Known>>>,
+    /// What holds in each branch of a `case` the reader stands in, and which query's row it tests.
+    given: RefCell<Vec<(*const Query<'q>, Node)>>,
 }
 
 impl<'q> Reader<'q, '_> {
@@ -478,7 +484,9 @@ impl<'q> Reader<'q, '_> {
         };
         let Some(ty) = known.ty.filter(|_| tested && known.stable) else { return Some(known) };
         let count = known.values.len();
-        let values = crate::implied::passing(known.values, &query.tests, ty, trust, &|node| query.place(node) == Some((item, at)));
+        let given = self.given.borrow();
+        let tests: Vec<&Node> = query.tests.iter().copied().chain(given.iter().filter(|(of, _)| std::ptr::eq(*of, query)).map(|(_, test)| test)).collect();
+        let values = crate::implied::passing(known.values, &tests, ty, trust, &|node| query.place(node) == Some((item, at)));
         self.relations.narrowed.set(self.relations.narrowed.get() || values.len() < count);
         Some(Known { values, ..known })
     }
@@ -618,11 +626,17 @@ impl<'q> Reader<'q, '_> {
             // A comparison under a collation of the database's own may take two strings for one.
             N::CollateClause(c) if trust.deterministic_only || matches!(crate::infer::builtin_name(&c.collname).as_deref(), Some("C" | "POSIX")) => Some(Known { source: Source::Other, ..self.expr(c.arg.as_deref()?, query)? }),
             N::CaseExpr(c) => {
-                let results = c.args.iter().map(|arm| match arm.node.as_ref()? {
-                    N::CaseWhen(when) => self.expr(when.result.as_deref()?, query),
-                    _ => None,
+                let branches = crate::branches::branches(c)?;
+                let given = crate::branches::given(&branches, |_| true);
+                let results = branches.iter().zip(given).filter_map(|(branch, given)| {
+                    let value = branch.value?;
+                    let around = self.given.borrow().len();
+                    self.given.borrow_mut().extend(given.into_iter().map(|test| (std::ptr::from_ref(query), test)));
+                    let known = self.expr(value, query);
+                    self.given.borrow_mut().truncate(around);
+                    Some(known)
                 });
-                Some(Known { stable: false, ..Known::any(results.chain(c.defresult.as_deref().map(|otherwise| self.expr(otherwise, query))))? })
+                Some(Known { stable: false, ..Known::any(results)? })
             }
             N::CoalesceExpr(c) => any(&c.args),
             N::List(items) => any(&items.items),
@@ -650,7 +664,11 @@ impl<'q> Reader<'q, '_> {
                 if !matches!(name.as_str(), "min" | "max") {
                     return None;
                 }
-                let known = self.expr(arg, query)?;
+                // It reads other rows than the one a `case` around it tested.
+                let given = self.given.take();
+                let known = self.expr(arg, query);
+                self.given.replace(given);
+                let known = known?;
                 trust.resolves(Kind::Function, &name, &[Operand::Is(known.ty.unwrap_or(oid::TEXT))])?;
                 Some(Known { stable: false, ..known })
             }

@@ -8,6 +8,7 @@
 //! with an integer or a `bit`. SQL Server reads a date by the session's DATEFORMAT, and converts an
 //! integer beside a `real` to one, which holds fewer digits.
 
+use crate::branches::When;
 use crate::cardinality::{column_of, same_name, Column, Keys, Lookup};
 use crate::nulls::{filtered, item_expr, lone_select, parse_ref, strip};
 use reylo_engine_core::implied::{self as rules, held, implied, Condition};
@@ -149,18 +150,39 @@ fn read<'r>(statement: &'r Statement, keys: &'r Keys) -> Vec<Read<'r>> {
     out
 }
 
-/// The columns of a lone SELECT's list and those its expressions read (`refs`), each as the
-/// statement writes it, that the CHECKs of the table each is of hold to a value in every row the
-/// SELECT returns.
-pub(crate) fn columns(statement: &Statement, refs: &[String], keys: &Keys) -> HashSet<String> {
-    let mut out = HashSet::new();
-    let Some((_, s)) = lone_select(statement) else { return out };
-    let named: Vec<Expr> = s.projection.iter().filter_map(item_expr).map(|e| strip(e).clone()).chain(refs.iter().map(|r| parse_ref(r))).collect();
-    for table in read(statement, keys) {
-        let held = held(&table.checks, &table.facts, table.outer);
-        out.extend(named.iter().filter(|e| table.own(e).is_some_and(|(name, _)| held.contains(&name))).map(|e| e.to_string()));
+/// The columns of a lone SELECT's list and those its expressions read, each as the statement writes it, and
+/// the tables with a CHECK they are of.
+pub(crate) struct Checked<'r> {
+    tables: Vec<Read<'r>>,
+    named: Vec<Expr>,
+}
+
+impl<'r> Checked<'r> {
+    pub(crate) fn of(statement: &'r Statement, refs: &[String], keys: &'r Keys) -> Checked<'r> {
+        let listed = lone_select(statement).into_iter().flat_map(|(_, s)| s.projection.iter().filter_map(item_expr)).map(|e| strip(e).clone());
+        Checked { tables: read(statement, keys), named: listed.chain(refs.iter().map(|r| parse_ref(r))).collect() }
     }
-    out
+
+    /// The ones a CHECK holds to a value in every row the SELECT returns, of those that take a branch of a
+    /// `case` or an `iif` by `whens`.
+    pub(crate) fn held(&self, whens: &[When]) -> HashSet<String> {
+        self.tables.iter().flat_map(|table| {
+            let own = |e: &Expr| table.own(e);
+            let taken = whens.iter().flat_map(|when| {
+                let condition = match when.base {
+                    Some(base) => equal(base, when.test, &own).unwrap_or(Condition::Other),
+                    None => condition(when.test, &own),
+                };
+                let mut strict = Vec::new();
+                when.filtered(&mut strict);
+                let holds: Vec<Condition> = strict.into_iter().filter_map(own).map(|(name, _)| Condition::holds(name)).collect();
+                std::iter::once(if when.holds { condition } else { Condition::untrue(condition) }).chain(holds)
+            });
+            let facts: Vec<Condition> = table.facts.iter().cloned().chain(taken).collect();
+            let held = held(&table.checks, &facts, table.outer);
+            self.named.iter().filter(|e| table.own(e).is_some_and(|(name, _)| held.contains(&name))).map(|e| e.to_string()).collect::<Vec<_>>()
+        }).collect()
+    }
 }
 
 /// The whole numbers the CHECKs of the tables a lone SELECT reads list for each of their columns its
@@ -189,23 +211,28 @@ pub(crate) fn listed(statement: &Statement, keys: &Keys, tested: bool) -> (HashM
 /// A CHECK or a WHERE as a condition of the table's row, whose columns `own` names.
 fn condition(e: &Expr, own: &dyn Fn(&Expr) -> Option<(String, Compares)>) -> Condition {
     let read = |e: &Expr| condition(e, own);
-    let one_of = |of: &Expr, values: &[Expr]| {
-        let (name, compares) = own(of)?;
-        Some(Condition::one_of(name, values.iter().map(|v| literal(v, compares)).collect::<Option<_>>()?))
-    };
-    let equal = |l: &Expr, r: &Expr| one_of(l, std::slice::from_ref(r)).or_else(|| one_of(r, std::slice::from_ref(l)));
     let known = match strip(e) {
         Expr::BinaryOp { left, op: BinaryOperator::And, right } => Some(Condition::All(vec![read(left), read(right)])),
         Expr::BinaryOp { left, op: BinaryOperator::Or, right } => Some(Condition::any(vec![read(left), read(right)])),
         Expr::UnaryOp { op: UnaryOperator::Not, expr } => Some(Condition::not(read(expr))),
         Expr::IsNull(of) => own(of).map(|(name, _)| Condition::Null(name)),
         Expr::IsNotNull(of) => own(of).map(|(name, _)| Condition::holds(name)),
-        Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => equal(left, right),
-        Expr::BinaryOp { left, op: BinaryOperator::NotEq, right } => equal(left, right).map(Condition::not),
-        Expr::InList { expr, list, negated } => one_of(expr, list).map(|of| if *negated { Condition::not(of) } else { of }),
+        Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => equal(left, right, own),
+        Expr::BinaryOp { left, op: BinaryOperator::NotEq, right } => equal(left, right, own).map(Condition::not),
+        Expr::InList { expr, list, negated } => one_of(expr, list, own).map(|of| if *negated { Condition::not(of) } else { of }),
         _ => None,
     };
     known.unwrap_or(Condition::Other)
+}
+
+/// `l = r` as [`condition`] reads it, which a simple `case` compares its operand with a value as too.
+fn equal(l: &Expr, r: &Expr, own: &dyn Fn(&Expr) -> Option<(String, Compares)>) -> Option<Condition> {
+    one_of(l, std::slice::from_ref(r), own).or_else(|| one_of(r, std::slice::from_ref(l), own))
+}
+
+fn one_of(of: &Expr, values: &[Expr], own: &dyn Fn(&Expr) -> Option<(String, Compares)>) -> Option<Condition> {
+    let (name, compares) = own(of)?;
+    Some(Condition::one_of(name, values.iter().map(|v| literal(v, compares)).collect::<Option<_>>()?))
 }
 
 /// A literal as a column that `compares` so reads it: a string is ASCII, the same characters in
@@ -253,7 +280,7 @@ mod tests {
     }
 
     fn held(sql: &str, keys: &Keys) -> Vec<String> {
-        let mut held: Vec<String> = columns(&parse(sql), &[], keys).into_iter().collect();
+        let mut held: Vec<String> = Checked::of(&parse(sql), &[], keys).held(&[]).into_iter().collect();
         held.sort();
         held
     }
@@ -297,7 +324,7 @@ mod tests {
             assert_eq!(held("select name from wines where kind = 'vine'", &answered(&["([kind]='wine' OR [name] IS NOT NULL)"], &[("kind", &kind), ("name", "nvarchar")])), held_by, "{collation}");
         }
         // A column an expression reads, where the rules read it; a table with no CHECK.
-        assert!(columns(&parse("select upper(name) as shout from tokens where kind = 'service'"), &["name".to_string()], &tokens).contains("name"));
+        assert!(Checked::of(&parse("select upper(name) as shout from tokens where kind = 'service'"), &["name".to_string()], &tokens).held(&[]).contains("name"));
         assert!(held("select name from tokens where kind = 'service'", &answered(&[], &[])).is_empty());
     }
 

@@ -1,0 +1,1 @@
+select status, case when note is not null then json_object('doc', max(json_object('note', note)), 'low', min(json_array(note)), 'last', max(id)) else json_object('last', 0) end as nested from invoices group by status

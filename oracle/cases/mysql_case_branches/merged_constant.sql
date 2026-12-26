@@ -1,0 +1,1 @@
+select o.id, case when d.m is not null then d.m else 0 end as again, case when d.m is not null then json_object('m', d.m) end as built from orders o left join (select id, 1 + 1 as m from invoices) d on d.id = o.invoice_id

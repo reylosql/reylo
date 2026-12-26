@@ -1,0 +1,1 @@
+select case kind when 'comment' then jsonb_build_object('kind', kind, 'body', body, 'followed', followed) when 'follow' then jsonb_build_object('kind', kind, 'body', body, 'followed', followed) end as event from activity

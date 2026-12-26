@@ -13,6 +13,7 @@
 
 pub mod api;
 pub mod batch;
+mod branches;
 pub mod capabilities;
 pub mod cardinality;
 pub mod grouping;

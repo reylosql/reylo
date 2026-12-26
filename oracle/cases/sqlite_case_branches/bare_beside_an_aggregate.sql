@@ -1,0 +1,1 @@
+select case when paid_at is not null then json_object('at', paid_at, 'all', json_group_array(paid_at), 'last', max(note)) else json_object('n', count(*)) end as at, case when status = 'paid' then min(status) else 'none' end as least from invoices
