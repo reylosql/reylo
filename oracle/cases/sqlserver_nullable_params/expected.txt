@@ -7,8 +7,8 @@ insert_select.sql: none (team_id: int, name: nvarchar(≤40 units, UTF-16, ill-f
 insert_select_from.sql: none (name: nvarchar(≤40 units, UTF-16, ill-formed), note: nvarchar(≤40 units, UTF-16, ill-formed)?, team: nvarchar(≤40 units, UTF-16, ill-formed)) -> {  }
 merge.sql: none (id: int, note: nvarchar(≤40 units, UTF-16, ill-formed)?, name: nvarchar(≤40 units, UTF-16, ill-formed), team_id: int, new_name: nvarchar(≤40 units, UTF-16, ill-formed), new_note: nvarchar(≤40 units, UTF-16, ill-formed)?, new_rank: int?) -> {  }
 update_alias_hides_a_table.sql: none (note: nvarchar(≤40 units, UTF-16, ill-formed)?, team: nvarchar(≤40 units, UTF-16, ill-formed)) -> {  }
-update_alias_of_a_table.sql: none (note: nvarchar(≤40 units, UTF-16, ill-formed), name: nvarchar(≤40 units, UTF-16, ill-formed)) -> {  }
 update_joined.sql: none (note: nvarchar(≤40 units, UTF-16, ill-formed)?, rank: int?, team: nvarchar(≤40 units, UTF-16, ill-formed)) -> {  }
 update_joined_nested.sql: none (rank: int?, id: int) -> {  }
+update_joined_not_null.sql: none (note: nvarchar(≤40 units, UTF-16, ill-formed), name: nvarchar(≤40 units, UTF-16, ill-formed)) -> {  }
 update_joined_unaliased.sql: none (note: nvarchar(≤40 units, UTF-16, ill-formed)?, name: nvarchar(≤40 units, UTF-16, ill-formed), team: nvarchar(≤40 units, UTF-16, ill-formed)) -> {  }
 update_with.sql: none (note: nvarchar(≤40 units, UTF-16, ill-formed)?) -> {  }
