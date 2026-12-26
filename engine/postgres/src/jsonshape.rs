@@ -2265,6 +2265,7 @@ fn filled(shape: &Shape, value: &Node, default: &Node) -> Option<Shape> {
             Some(Shape::Array { items: items.clone(), non_null: true, distinct: *distinct && !casts, skips_nulls: *skips_nulls })
         }
         Shape::Stripped(inner) => filled(inner, value, default).map(|full| Shape::Stripped(Box::new(full))),
+        Shape::NullWith { shape, .. } => filled(shape, value, default),
         _ => None,
     }
 }
