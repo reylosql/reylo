@@ -1,6 +1,6 @@
 // reylo/adapters/pg: node-postgres, and the pools and clients of its shape, Neon's and
 // @vercel/postgres's.
-import { adapt, under, type Kind } from "../adapter.ts";
+import { adapt, holding, under, type Kind } from "../adapter.ts";
 import type { AsyncTransaction, Drizzle } from "../adapter-types.ts";
 import { isPgPool, pg as driver } from "../drivers-postgres.ts";
 import type { AnyClient } from "../definition.ts";
@@ -22,6 +22,7 @@ const kind: Kind = {
   ...postgres,
   driver,
   pool: isPgPool,
+  lent: holding,
   within,
   settled: (c) =>
     c.readyForQuery !== false || !c.getTransactionStatus

@@ -14,7 +14,7 @@ import { reylo as reyloSqlite, type Transaction as SqliteTransaction } from "../
 import { reylo as reyloPg, type Client as PgClient, type Transaction as PgTransaction } from "../src/adapters/pg.ts";
 import { defineQuery, TransactionError, type PostgresQueryError, type Query, type QueryColumns, type SqliteQueryError } from "../src/index.ts";
 import type { Dialect } from "../src/definition.ts";
-import { driver, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, sqliteWasm, DRIVERS } from "./helpers.ts";
+import { driver, mysqlDatabase, mysqlLive, PG, pgLive, postgresDatabase, sqliteWasm, DRIVERS } from "./helpers.ts";
 
 // What every adapter's transaction() holds, on the real driver and a live database, each row read
 // from outside on a connection of its own: a commit keeps the writes and nothing else does, a
@@ -403,6 +403,31 @@ each("on one connection, a call made while a transaction is open waits for it, a
   });
 }, (c) => !c.sync);
 
+each("a connection the app gives back with a transaction still running on it is lent again once that has ended, so that the next request's writes are no part of it", async ({ reylo, held, q, rows }) => {
+  if (typeof held === "string") return;
+  let left!: Promise<unknown>;
+  const first = held(async (own) => {
+    await new Promise<void>((written) => {
+      left = reylo(own).transaction(async (tx: any) => {
+        await tx.run(q.add, { id: 1, name: "undone" }).finally(written);
+        await sleep(30);
+        await tx.run(q.add, { id: 2, name: "undone" });
+        throw boom;
+      });
+      left.catch(() => {});
+    });
+  });
+  await sleep(10);
+  await held(async (_, say) => { await say("insert into t (id, name) values (3, 'kept')"); });
+  await assert.rejects(left);
+  await first;
+  assert.deepEqual(await rows(), ["kept"]);
+  // Its connections are as they were.
+  await Promise.all([4, 5].map((id) => held((own) => reylo(own).transaction((tx: any) => tx.run(q.add, { id, name: `n${id}` })))));
+  assert.deepEqual(await rows(), ["kept", "n4", "n5"]);
+  // A SQLite client and PGlite are one connection, never lent. pg-promise and Drizzle's own client run a transaction of theirs, and keep the release from the connection they lend.
+}, (c) => c.dialect !== "sqlite" && !["PGlite", "pg-promise", "Drizzle Postgres"].includes(c.name));
+
 each("on one connection, statements started before a transaction are no part of it", async ({ reylo, held, q, rows }) => {
   if (typeof held === "string") return;
   await held(async (own) => {
@@ -483,6 +508,118 @@ test("pg: once the app has rolled back, a call that waited and the rest of a nes
       next.release();
       assert.equal((await pool.query("select count(*)::int as n from t")).rows[0].n, 0);
     }
+  } finally {
+    await pool.end();
+    await db.drop();
+  }
+});
+
+/** Each way an app gives a connection back to its pool, but for the two that go past the connection: the function pg hands a connect() callback, and releaseConnection() on mysql2's callback pool. */
+const GIVEN_BACK: { name: string; subpath: string; dialect: "postgres" | "mysql"; make(url: string): any; take(pool: any): Promise<any>; ways: Record<string, (c: any, pool: any) => unknown> }[] = [
+  { name: "pg", subpath: "pg", dialect: "postgres", make: (connectionString) => new (driver("pg").Pool)({ connectionString, max: 1 }), take: (p) => p.connect(), ways: { "release()": (c) => c.release(), "release() twice": (c) => (c.release(), c.release()) } },
+  { name: "postgres.js", subpath: "postgres", dialect: "postgres", make: (url) => driver("postgres")(url, { max: 1 }), take: (p) => p.reserve(), ways: { "release()": (c) => c.release() } },
+  { name: "mysql2", subpath: "mysql2", dialect: "mysql", make: (uri) => driver("mysql2/promise").createPool({ uri, connectionLimit: 1 }), take: (p) => p.getConnection(), ways: { "release()": (c) => c.release(), "releaseConnection()": (c, p) => p.releaseConnection(c) } },
+  { name: "mysql2's callback API", subpath: "mysql2", dialect: "mysql", make: (uri) => driver("mysql2").createPool({ uri, connectionLimit: 1 }), take: (p) => new Promise((resolve, reject) => p.getConnection((e: unknown, c: any) => (e ? reject(e) : resolve(c)))), ways: { "release()": (c) => c.release() } },
+  { name: "mariadb", subpath: "mariadb", dialect: "mysql", make: (url) => driver("mariadb").createPool(url.replace("mysql:", "mariadb:") + "?connectionLimit=1"), take: (p) => p.getConnection(), ways: { "release()": (c) => c.release(), "end()": (c) => c.end(), "close()": (c) => c.close() } },
+  { name: "mariadb's callback API", subpath: "mariadb", dialect: "mysql", make: (url) => driver("mariadb/callback").createPool(url.replace("mysql:", "mariadb:") + "?connectionLimit=1"), take: (p) => new Promise((resolve, reject) => p.getConnection((e: unknown, c: any) => (e ? reject(e) : resolve(c)))), ways: { "release(callback)": (c) => new Promise<void>((resolve) => c.release(resolve)) } },
+];
+for (const { name, subpath, dialect, make, take, ways } of GIVEN_BACK) {
+  test(`${name}: however the app gives a connection back, a request that waited for it and one that comes after have it once the calls on it have ended`, { skip: dialect === "mysql" ? mysqlLive : pgLive }, async () => {
+    const db = await (dialect === "mysql" ? mysqlDatabase : postgresDatabase)(`reylo_adapters_given_${subpath}${name.length}`, SCHEMA);
+    const { reylo } = await import(`../src/adapters/${subpath}.ts`), { add, get } = queries(dialect), pool = make(db.url);
+    try {
+      for (const [way, give] of Object.entries(ways)) for (const waits of [true, false]) {
+        const events: string[] = [], own = await take(pool), on = reylo(own);
+        const calls = [
+          on.transaction(async (tx: any) => { await tx.run(get, { id: 1 }); await sleep(15); await tx.run(get, { id: 1 }); }).then(() => events.push("transaction")),
+          on.run(get, { id: 1 }).then(() => events.push("query")),
+        ];
+        const next = () => take(pool).then((c) => (events.push("lent"), c));
+        const waited = waits ? next() : undefined;
+        await sleep(5);
+        // Awaited, it waits for none of them.
+        await give(own, pool);
+        assert.deepEqual(events, [], way);
+        const second = await (waited ?? next());
+        await reylo(second).run(get, { id: 1 });
+        await Promise.all(calls);
+        await second.release();
+        assert.deepEqual(events, ["transaction", "query", "lent"], `${way}${waits ? ", with a request waiting" : ""}`);
+      }
+      // One the transaction's own callback awaits gives the connection back once that has committed.
+      const own = await take(pool);
+      await reylo(own).transaction(async (tx: any) => { await tx.run(add, { id: 1, name: "a" }); await Object.values(ways)[0]!(own, pool); await tx.run(add, { id: 2, name: "b" }); });
+      const last = await take(pool);
+      assert.equal((await reylo(last).run(get, { id: 2 }))?.name, "b");
+      await last.release();
+    } finally {
+      await pool.end?.();
+      await db.drop();
+    }
+  });
+}
+
+test("pg: release(true) closes a client at once, whatever runs on it, and an adapter kept on a client runs on each of its checkouts", { skip: pgLive }, async () => {
+  const pool = new (driver("pg").Pool)({ connectionString: PG, max: 1 }), kept = new WeakMap<object, any>();
+  const only = defineQuery<{}, { n: number }, "one", Dialect>({ dialect: "postgres", source: "one.sql", sql: "select 1 as n", params: [], columns: [["n", "int"]], cardinality: "one", readOnly: true } as never);
+  // pg says a client is new before it has a release().
+  pool.on("connect", (client: any) => kept.set(client, reyloPg(client)));
+  try {
+    for (const close of [false, false, true, false]) {
+      const client = await pool.connect(), on = kept.get(client);
+      assert.deepEqual(await on.run(only), { n: 1 });
+      const work = on.transaction(async (tx: any) => { await tx.run(only); await sleep(10); await tx.run(only); });
+      const ended = close ? assert.rejects(work) : work;
+      await sleep(3);
+      client.release(close);
+      await ended;
+    }
+  } finally {
+    await pool.end();
+  }
+});
+
+test("pg: a connection lost, or closed by a second release(true), while its release waits for a call ends that call alone", { skip: pgLive }, async () => {
+  const pool = new (driver("pg").Pool)({ connectionString: PG, max: 1 }), outside = driver("postgres")(PG, { max: 1 });
+  const pid = defineQuery<{}, { pid: number }, "one", "postgres">({ dialect: "postgres", source: "pid.sql", sql: "select pg_backend_pid() as pid", params: [], columns: [["pid", "int"]], cardinality: "one", readOnly: true } as never);
+  try {
+    for (const end of [(_: any, id: number) => outside`select pg_terminate_backend(${id})`, (c: any) => c.release(true)]) {
+      const own = await pool.connect(), on = reyloPg(own), { pid: id } = await on.run(pid);
+      const left = assert.rejects(on.transaction(async (tx: any) => { await tx.run(pid); await sleep(40); await tx.run(pid); }));
+      await sleep(5);
+      own.release();
+      await end(own, id);
+      await left;
+      // An error nobody listens for, and a rejection nobody handles, would each have ended the process by now.
+      const next = await pool.connect();
+      assert.notEqual((await reyloPg(next).run(pid)).pid, id);
+      next.release();
+    }
+  } finally {
+    await pool.end();
+    await outside.end();
+  }
+});
+
+test("pg: the catalog query of a call nobody awaited is none of the next request's", { skip: pgLive }, async () => {
+  const db = await postgresDatabase("reylo_adapters_late_catalog", SCHEMA);
+  const pool = new (driver("pg").Pool)({ connectionString: db.url, max: 1 });
+  try {
+    await pool.query("insert into t values (1, 'a')");
+    // Its column is a row, whose fields' types Reylo asks the catalog for once the answer names it.
+    const whole = defineQuery<{}, { t: unknown }, "one", Dialect>({ dialect: "postgres", source: "whole.sql", sql: "select t from t", params: [], cardinality: "one", readOnly: true } as never);
+    const own = await pool.connect(), call = reyloPg(own).run(whole as never);
+    own.release();
+    const next = await pool.connect();
+    try {
+      await next.query("begin");
+      // Postgres takes this before a transaction's first query alone.
+      await next.query("set transaction isolation level serializable");
+      await next.query("commit");
+    } finally {
+      next.release();
+    }
+    assert.deepEqual(await call, { t: { id: 1, name: "a" } });
   } finally {
     await pool.end();
     await db.drop();
