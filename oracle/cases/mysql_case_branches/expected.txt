@@ -26,4 +26,5 @@ tests_an_aggregate.sql: many () -> { at: json { status: string, n: int64 } | { l
 tuples.sql: many () -> { pair: json [string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/), string?]?, at: json { at: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/) }? }
 volatile_column.sql: many () -> { again: bigint?, iffed: bigint? }
 volatile_test.sql: many () -> { at: json { at: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/) }?, maybe: datetime? }
+window_of_other_rows.sql: many () -> { id: int, other_order: varchar?, other_rows: varchar? }
 window_reads_others.sql: many () -> { at: json { before: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, all: (string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?)[], own: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)? }?, first: datetime?, most: varchar? }

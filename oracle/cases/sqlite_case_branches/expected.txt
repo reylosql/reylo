@@ -3,7 +3,9 @@ checked.sql: many () -> { at: string(UTF-8, ill-formed), built: json { at: strin
 checked_else.sql: many () -> { built: json { due: string } | { at: string? }, at: string(UTF-8, ill-formed)? }
 coalesced.sql: many () -> { at: json { at: string }?, pair: json [string, string?]? }
 derived.sql: many () -> { at: json { at: string, due: string }?, kind: json { kind: 'x' }? }
+document_of_another_row.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'open' | 'paid' | 'void'), nested: json { doc: { note: string? }, low: [string?], last: int64 } | { last: 0 } }
 exhausted.sql: many () -> { n: int64(1 | 2), event: json { kind: 'comment' } | { kind: 'follow', followed: int64 }, listed: string(UTF-8, ill-formed, 'x'), nested: json { event: { body: string } | { followed: int64 } } }
+exhausted_nested.sql: many () -> { id: INTEGER, nested: json { event: ({ body: string } | { followed: int64 })? }, guarded: json { event: { body: string } | { followed: int64 } }? }
 exhausted_outer.sql: many () -> { n: int64(1 | 2)? }
 full_join.sql: many () -> { pair: json { invoice: int64?, order: int64, total: int64 } | { invoice: int64?, order: int64? } }
 grouped.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'open' | 'paid' | 'void'), at: json { n: int64, all: string?[] } | { at: string?, status: 'paid' } | { status: 'open' | 'paid' | 'void' } }
@@ -30,5 +32,6 @@ subquery_test.sql: many () -> { at: json { at: string }?, again: int64? }
 volatile_column.sql: many () -> { again: int64?, word: string(UTF-8, ill-formed, 'x' | 'z' | 'y') }
 volatile_test.sql: many () -> { at: json { at: string }?, maybe: string(UTF-8, ill-formed)? }
 window_of_a_list.sql: many () -> { least: string(UTF-8, ill-formed, 'open' | 'paid' | 'void' | 'none'), built: json { least: 'open' | 'paid' | 'void', own: 'paid' }? }
+window_of_other_rows.sql: many () -> { id: INTEGER, other_order: string(UTF-8, ill-formed)?, other_rows: string(UTF-8, ill-formed)?, nested: json { n: 0 } | { n: string? } }
 window_reads_others.sql: many () -> { at: json { before: string?, all: any, own: string }?, first: string(UTF-8, ill-formed)?, before: string(UTF-8, ill-formed)? }
 with_query.sql: many () -> { at: json { status: 'paid', at: string? }? }

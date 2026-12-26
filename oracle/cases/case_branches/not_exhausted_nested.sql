@@ -1,0 +1,1 @@
+select jsonb_build_object('uncovered', case status when 'open' then jsonb_build_object('a', id) when 'paid' then jsonb_build_object('b', id) end, 'written', case status when 'open' then jsonb_build_object('a', id) when 'paid' then null when 'void' then jsonb_build_object('b', id) end) as nested from invoices

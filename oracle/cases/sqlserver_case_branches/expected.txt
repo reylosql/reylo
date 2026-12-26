@@ -11,4 +11,5 @@ plain.sql: many () -> { at: date, later: date, iffed: date }
 sets.sql: many () -> { status: varchar(≤10 bytes, windows-1252), at: date? }
 volatile_column.sql: many () -> { again: int }
 volatile_joined.sql: many () -> { again: int }
+window_of_other_rows.sql: many () -> { id: int, other_order: varchar(≤20 bytes, windows-1252)?, other_rows: varchar(≤20 bytes, windows-1252)? }
 windows.sql: many () -> { most: varchar(≤20 bytes, windows-1252)?, before: varchar(≤20 bytes, windows-1252)? }

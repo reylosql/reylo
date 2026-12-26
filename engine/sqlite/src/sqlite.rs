@@ -2064,9 +2064,10 @@ fn same(a: &Node, b: &Node) -> bool {
 
 /// An expression as written, as SQLite resolved it, without where it is written: two writings of
 /// it give the same text. `None` for one that holds a subquery, which may read another row each
-/// time it runs, or a COLLATE, whose collation the tree does not name.
+/// time it runs, a COLLATE, whose collation the tree does not name, or a window call, whose rows it names
+/// in part.
 fn written(n: &Node) -> Option<String> {
-    if n.select.is_some() || n.filter_where.is_some() || n.op == "collate" {
+    if n.select.is_some() || n.filter_where.is_some() || n.over || n.op == "collate" {
         return None;
     }
     let all = |nodes: &[Node]| nodes.iter().map(written).collect::<Option<Vec<_>>>().map(|w| w.join(","));
@@ -2075,8 +2076,8 @@ fn written(n: &Node) -> Option<String> {
         None => Some(String::new()),
     };
     Some(format!(
-        "{}:{}:{:?}:{}:{:?}:{:?}:{:?}:{}:{}:{}:{}({})[{}]<{}|{}>{{{}}}",
-        n.op, n.aff, n.value, n.cursor, n.column, n.name, n.coll, n.index, n.agg, n.distinct, n.over,
+        "{}:{}:{:?}:{}:{:?}:{:?}:{:?}:{}:{}:{}({})[{}]<{}|{}>{{{}}}",
+        n.op, n.aff, n.value, n.cursor, n.column, n.name, n.coll, n.index, n.agg, n.distinct,
         all(&n.args)?, all(&n.list)?, one(&n.left)?, one(&n.right)?, all(&n.order_by)?,
     ))
 }
@@ -2771,6 +2772,10 @@ impl Analyzer<'_> {
             return Fact { ty, non_null: self.built_non_null(n, scope) };
         }
         if matches!(self.builtin_name(n), Some("iif" | "if")) {
+            // A test writes its JSON whichever branch it takes ([`Self::refuse_unwritten`]).
+            for test in n.args.chunks_exact(2) {
+                let _ = self.type_of(&test[0], scope);
+            }
             return self.taken(n, scope);
         }
         let args: Vec<Fact> = n.args.iter().map(|a| self.type_of(a, scope)).collect();
@@ -3393,7 +3398,7 @@ impl Analyzer<'_> {
                         self.json_arms(branches(n), false, scope).map(|f| JsonFact { non_null: non_null(), ..f }).unwrap_or_else(plain)
                     }
                     // The aggregate hands back one of its values.
-                    "min" | "max" if n.args.len() == 1 && !n.window => self.json_arms(whole(first), false, scope).map(|f| JsonFact { non_null: non_null(), ..f }).unwrap_or_else(plain),
+                    "min" | "max" if n.args.len() == 1 && !n.window => self.aggregated(n, scope, || self.json_arms(whole(first), false, scope)).map(|f| JsonFact { non_null: non_null(), ..f }).unwrap_or_else(plain),
                     _ if is_json_result(name) => JsonFact { ty: Ty::Json { schema: None }, non_null: non_null(), carry: Carry::Yes },
                     // `max(a, b)` and `lag(x)` hand back one of their arguments: `max` kept the
                     // subtype on 3.53.4 and `lag` dropped it.
@@ -9398,6 +9403,8 @@ mod tests {
             "select json_object('i', (select json_object('c', avatar) from users limit 1)) as d from users",
             "select json_object('a', s.x) as d from (select json_array(avatar) as x from users) s",
             "select json_object('w', json_group_array(avatar) over ()) as d from users",
+            "select iif(length(json_array(avatar)), 1, 0) as n from users",
+            "select json_object('o', iif(length(json_array(avatar)), json_array(1), json_object('b', name))) as d from users",
             "select json_object('o', coalesce(json_extract(doc, '$.x'), json_array(avatar))) as d from users"] {
             let a = analyze_ddl(sql, &json_ddl(), &Extras::default()).analysis;
             assert_eq!(a.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), [reylo_engine_core::schema::UNWRITTEN], "{sql}");

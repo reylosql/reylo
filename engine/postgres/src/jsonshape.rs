@@ -528,7 +528,7 @@ pub fn oids(shape: &Shape, probes: &[Option<Outcome>], param_oids: &[u32], out: 
         Shape::Array { items, .. } | Shape::Record { values: items, .. } => oids(items, probes, param_oids, out),
         Shape::Tuple { items, .. } | Shape::Choice { arms: items, .. } => items.iter().for_each(|s| oids(s, probes, param_oids, out)),
         Shape::Nullable(inner) | Shape::Without { object: inner, .. } | Shape::Stripped(inner) => oids(inner, probes, param_oids, out),
-        Shape::Merge { left, right } => {
+        Shape::Merge { left, right } | Shape::NullWith { shape: left, column: right } => {
             oids(left, probes, param_oids, out);
             oids(right, probes, param_oids, out);
         }
@@ -1005,11 +1005,8 @@ impl Builder<'_> {
             // it may take a NULL one.
             Some(NodeEnum::CaseExpr(c)) => {
                 let mark = self.mark();
-                match crate::branches::branches(c).filter(|_| case_builds(c, self.edited)).and_then(|branches| self.alternatives(&branches)) {
-                    Some((arms, or_null)) => {
-                        let shape = one_of(arms, false);
-                        if or_null { force_nullable(shape) } else { shape }
-                    }
+                match crate::branches::branches(c).filter(|_| case_builds(c, self.edited)).and_then(|branches| Some((self.alternatives(&branches)?, branches))) {
+                    Some((arms, branches)) => self.or_null(one_of(arms, false), &branches),
                     None => {
                         self.rewind(mark);
                         self.leaf(expr)
@@ -1091,16 +1088,35 @@ impl Builder<'_> {
     }
 
     /// What each of a CASE's branches that is not NULL builds, each walked once, where every one is a
-    /// value a choice may take ([`alternative`]), and whether it may take a NULL one: a branch of NULL, or
-    /// none it takes where no `WHEN` holds, as no `ELSE` is `ELSE NULL`. `None` where one is no such value,
-    /// and the caller undoes what the walks drafted.
-    fn alternatives(&mut self, branches: &[crate::branches::Branch]) -> Option<(Vec<Shape>, bool)> {
+    /// value a choice may take ([`alternative`]). `None` where one is no such value, and the caller undoes
+    /// what the walks drafted.
+    fn alternatives(&mut self, branches: &[crate::branches::Branch]) -> Option<Vec<Shape>> {
         // A test that aggregates, or reads a window, is none a probe's WHERE takes.
         let depth = self.stack.len() - 1;
         let given = crate::branches::given(branches, |test| crate::infer::reads_one_row(test, self.trust) && !self.renamed_in_probe(test, depth));
-        let (null, built): (Vec<_>, Vec<_>) = branches.iter().zip(given).partition(|(branch, _)| branch.value.is_none_or(is_null_const));
-        let arms = built.into_iter().map(|(branch, given)| Some(self.branch(branch.value?, given)).filter(alternative));
-        Some((arms.collect::<Option<_>>()?, !null.is_empty()))
+        let built = branches.iter().zip(given).filter_map(|(branch, given)| Some((branch.value.filter(|value| !is_null_const(value))?, given)));
+        built.map(|(value, given)| Some(self.branch(value, given)).filter(alternative)).collect()
+    }
+
+    /// A CASE of `branches` that builds `shape`, NULL where it takes a NULL one: one written so, or its
+    /// missing `ELSE`, which is `ELSE NULL`. No row takes that where the `WHEN`s name every value a CHECK
+    /// lists for a column, but one the column is NULL in.
+    fn or_null(&mut self, shape: Shape, branches: &[crate::branches::Branch]) -> Shape {
+        if branches.iter().any(|branch| branch.value.is_some_and(is_null_const)) {
+            return force_nullable(shape);
+        }
+        if branches.last().is_none_or(|branch| branch.value.is_some()) {
+            return shape;
+        }
+        let failed: Vec<&Node> = branches.iter().filter_map(|branch| branch.failed.as_ref()).collect();
+        let exhausted = self.stack.last().filter(|_| self.columns.lists()).and_then(|frame| {
+            let level = Level::of(&frame.from, self.withs.last().unwrap_or(&Withs::default()), self.columns);
+            crate::implied::exhausted(&level, self.columns, self.trust, &failed)
+        });
+        match exhausted {
+            Some(column) => Shape::NullWith { shape: Box::new(shape), column: Box::new(self.leaf(column)) },
+            None => force_nullable(shape),
+        }
     }
 
     /// What a branch of a CASE builds, where each of `given` is TRUE of the row.
@@ -2014,7 +2030,7 @@ fn builds_object(shape: &Shape) -> bool {
     match shape {
         Shape::Object { fields, .. } => fields.iter().all(|(key, _)| as_written(key)),
         Shape::Row { .. } | Shape::RowOrValue { .. } | Shape::Merge { .. } | Shape::Without { .. } => true,
-        Shape::Nullable(inner) => builds_object(inner),
+        Shape::Nullable(inner) | Shape::NullWith { shape: inner, .. } => builds_object(inner),
         _ => false,
     }
 }
@@ -2258,7 +2274,7 @@ fn filled(shape: &Shape, value: &Node, default: &Node) -> Option<Shape> {
 fn one_value(shape: &Shape) -> bool {
     match shape {
         Shape::Column { .. } | Shape::Unknown => true,
-        Shape::Nullable(inner) => one_value(inner),
+        Shape::Nullable(inner) | Shape::NullWith { shape: inner, .. } => one_value(inner),
         _ => false,
     }
 }
@@ -2293,6 +2309,7 @@ fn force_nullable(shape: Shape) -> Shape {
         Shape::Tuple { items, skips_nulls, .. } => Shape::Tuple { items, non_null: false, skips_nulls },
         Shape::Stripped(inner) => Shape::Stripped(Box::new(force_nullable(*inner))),
         Shape::Unknown | Shape::Nullable(_) => shape,
+        Shape::NullWith { shape, .. } => force_nullable(*shape),
         // A column, a whole row or a parameter says nothing of the row it is read from.
         other => Shape::Nullable(Box::new(other)),
     }
@@ -2452,9 +2469,9 @@ fn deparse_select(version: i32, select: &SelectStmt) -> Option<String> {
     crate::stack::deparse(&result).ok()
 }
 
-/// A probe's select list, condition and GROUP BY with every placeholder in them written as NULL.
-/// A probe binds nothing, so a placeholder in its condition is NULL there: a test that is strict
-/// in a column stays strict (`u.id = NULL`), which is all the probe reads of it, and a condition
+/// A probe's select list, condition and GROUP BY with every placeholder in them written as a NULL of no
+/// type ([`without_placeholders`]). A probe binds nothing, so a placeholder in its condition is NULL there:
+/// a test that is strict in a column stays strict (`u.id = NULL`), which is all the probe reads of it, and a condition
 /// the server cannot type proves nothing, the probe failing to describe. Its FROM items and WITH
 /// queries keep their placeholders, which the describe pins to the types the statement's own
 /// describe gave them: an item that reads one is then the very text the statement's own read of
@@ -2503,14 +2520,16 @@ pub(crate) fn reads_named<S: AsRef<str>>(tree: &impl serde::Serialize, names: &[
     serde_json::to_value(tree).is_ok_and(|v| hunt(&v, names))
 }
 
-/// `sql` with every `$n` outside strings, quoted identifiers and comments written as `NULL`.
+/// `sql` with every `$n` outside strings, quoted identifiers and comments written as `NULL::unknown`:
+/// the server reads it as a bare `NULL`, and no rule here as one the statement writes. A `CASE` whose other
+/// branch is NULL is NULL for a column its first is, and one whose other branch is a placeholder is not.
 pub(crate) fn without_placeholders(sql: &str) -> String {
     let Ok(lexed) = crate::lex::lex(sql, crate::dialect::Dialect::Postgres) else { return sql.to_string() };
     let mut out = String::with_capacity(sql.len());
     let mut at = 0;
     for p in &lexed.placeholders {
         out.push_str(&sql[at..p.start]);
-        out.push_str("NULL");
+        out.push_str("NULL::unknown");
         at = p.end;
     }
     out.push_str(&sql[at..]);
@@ -2540,7 +2559,7 @@ impl ResolveCtx<'_> {
     /// The probe's column a `RowOrValue`'s value reads.
     fn whole_value(&self, value: &Shape) -> Option<&DescribedColumn> {
         match value {
-            Shape::Nullable(inner) => self.whole_value(inner),
+            Shape::Nullable(inner) | Shape::NullWith { shape: inner, .. } => self.whole_value(inner),
             Shape::Column { probe, index } => self.probes.get(*probe)?.as_ref()?.columns.get(*index),
             _ => None,
         }
@@ -2783,6 +2802,10 @@ impl ResolveCtx<'_> {
             // A placeholder carries the type the statement's own describe gave it; whether it
             // arrived null is the caller's business, so the field stays nullable.
             Shape::Nullable(inner) => (self.node(inner, path, unresolved).0, false),
+            Shape::NullWith { shape, column } => {
+                let (ty, non_null) = self.node(shape, path, unresolved);
+                (ty, non_null && self.node(column, path, &mut Vec::new()).1)
+            }
             // One of several values, each as the JSON it holds: a CASE's is NULL where the branch it
             // takes is, and a `coalesce`'s only where every value is, none read past the first that
             // never is.
@@ -3122,7 +3145,7 @@ fn builds(shape: &Shape) -> bool {
     match shape {
         Shape::Object { .. } | Shape::Array { .. } | Shape::Record { .. } | Shape::Tuple { .. } | Shape::Merge { .. } | Shape::Without { .. } => true,
         Shape::Choice { arms, .. } => arms.iter().all(builds),
-        Shape::Nullable(inner) | Shape::Stripped(inner) => builds(inner),
+        Shape::Nullable(inner) | Shape::NullWith { shape: inner, .. } | Shape::Stripped(inner) => builds(inner),
         _ => false,
     }
 }
@@ -3133,7 +3156,7 @@ fn alternative(shape: &Shape) -> bool {
     match shape {
         Shape::Row { .. } | Shape::RowOrValue { row: Some(_), .. } => true,
         Shape::Choice { arms, .. } => arms.iter().all(alternative),
-        Shape::Nullable(inner) | Shape::Stripped(inner) => alternative(inner),
+        Shape::Nullable(inner) | Shape::NullWith { shape: inner, .. } | Shape::Stripped(inner) => alternative(inner),
         shape => builds(shape),
     }
 }
@@ -4021,7 +4044,7 @@ mod tests {
     #[test]
     fn an_aggregates_filter_filters_the_probe_of_what_it_aggregates() {
         let p = shapes("SELECT u.id, json_agg(json_build_object('id', p.id, 'title', p.title)) FILTER (WHERE p.id IS NOT NULL) AS posts FROM users u LEFT JOIN posts p ON p.author_id = u.id WHERE u.org = $1 GROUP BY u.id");
-        assert_eq!(p.probes[0].sql, "SELECT p.id AS a0, p.title AS a1 FROM users u LEFT JOIN posts p ON p.author_id = u.id WHERE u.org = NULL AND p.id IS NOT NULL");
+        assert_eq!(p.probes[0].sql, "SELECT p.id AS a0, p.title AS a1 FROM users u LEFT JOIN posts p ON p.author_id = u.id WHERE u.org = NULL::unknown AND p.id IS NOT NULL");
         // Without a FILTER the aggregate reads the statement's own context.
         let q = shapes("SELECT json_agg(p.title) AS t FROM posts p WHERE p.score > 0");
         assert_eq!(q.probes[0].sql, "SELECT p.title AS a0 FROM posts p WHERE p.score > 0");
@@ -4033,7 +4056,7 @@ mod tests {
         assert_eq!(p.probes[0].sql, "WITH recent AS (SELECT id, body FROM comments) SELECT r.body AS a0 FROM recent r");
         // Its placeholders stay, for the describe to pin; the probe's own condition reads NULL.
         let q = shapes("WITH input AS (SELECT $1::uuid AS id) SELECT jsonb_build_object('b', c.body) AS x FROM comments c, input i WHERE c.id = i.id AND c.at > $2");
-        assert_eq!(q.probes[0].sql, "WITH input AS (SELECT $1::uuid AS id) SELECT c.body AS a0 FROM comments c, input i WHERE c.id = i.id AND c.at > NULL");
+        assert_eq!(q.probes[0].sql, "WITH input AS (SELECT $1::uuid AS id) SELECT c.body AS a0 FROM comments c, input i WHERE c.id = i.id AND c.at > NULL::unknown");
         // A probe that reads none of them goes without, and so binds nothing.
         let r = shapes("WITH input AS (SELECT $1::uuid AS id) SELECT (SELECT json_agg(json_build_object('b', c.body)) FROM comments c) AS x FROM input i");
         assert_eq!(r.probes[0].sql, "SELECT c.body AS a0 FROM comments c");
@@ -4048,7 +4071,7 @@ mod tests {
     fn a_derived_table_keeps_its_placeholders_in_a_probe() {
         // Written NULL, the CASE would read as one whose other branch is NULL, of the object's shape.
         let p = shapes("SELECT json_build_object('k', x.o) AS o FROM (SELECT CASE WHEN a > 100 THEN jsonb_build_object('a', a) ELSE $1::jsonb END AS o FROM t) x WHERE x.o IS DISTINCT FROM $2");
-        assert_eq!(p.probes[0].sql, "SELECT x.o AS a0 FROM (SELECT CASE WHEN a > 100 THEN jsonb_build_object('a', a) ELSE $1::jsonb END AS o FROM t) x WHERE x.o IS DISTINCT FROM NULL");
+        assert_eq!(p.probes[0].sql, "SELECT x.o AS a0 FROM (SELECT CASE WHEN a > 100 THEN jsonb_build_object('a', a) ELSE $1::jsonb END AS o FROM t) x WHERE x.o IS DISTINCT FROM NULL::unknown");
         // So does a join's condition, which is part of the FROM.
         let q = shapes("SELECT json_build_object('a', u.id) AS o FROM users u JOIN posts p ON p.author_id = u.id AND p.score > $1");
         assert_eq!(q.probes[0].sql, "SELECT u.id AS a0 FROM users u JOIN posts p ON p.author_id = u.id AND p.score > $1");

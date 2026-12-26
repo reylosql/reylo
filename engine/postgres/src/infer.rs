@@ -5425,7 +5425,7 @@ impl Reader<'_> {
             return None;
         }
         let casts = conversion_casts(self.trust)?;
-        let untyped = |node: &Node| matches!(&node.node, Some(NodeEnum::AConst(c)) if c.isnull) || self.fixed(node) == Some(Operand::Unknown);
+        let untyped = |node: &Node| is_untyped_null(node) || self.fixed(node) == Some(Operand::Unknown);
         let roles = nodes.iter().enumerate().map(|(at, node)| if untyped(node) { Role::Apart } else { role(at) }).collect();
         let fixed = nodes.iter().map(|node| match self.fixed(node) {
             Some(Operand::Param(ty)) => ty,
@@ -5490,7 +5490,7 @@ impl Reader<'_> {
 /// An operand's type as the server reads it, where the SQL alone says it ([`Reader::fixed`]).
 pub(crate) fn fixed_operand(node: &Node, trust: &Trust) -> Option<Operand> {
     match node.node.as_ref()? {
-        NodeEnum::AConst(c) if c.isnull => Some(Operand::Opaque),
+        _ if is_untyped_null(node) => Some(Operand::Opaque),
         NodeEnum::AConst(c) => Some(match c.val.as_ref() {
             Some(protobuf::a_const::Val::Sval(_)) => Operand::Unknown,
             Some(protobuf::a_const::Val::Ival(_)) => Operand::Is(oid::INT4),
@@ -5630,6 +5630,12 @@ impl StrictCall {
 /// beside `=`.
 pub(crate) fn is_null_constant(node: &Node) -> bool {
     matches!(node.node.as_ref(), Some(NodeEnum::AConst(c)) if c.isnull)
+}
+
+/// Whether a node is a NULL of no type: one as written, or what a probe writes for a placeholder
+/// ([`crate::jsonshape::without_placeholders`]).
+pub(crate) fn is_untyped_null(node: &Node) -> bool {
+    is_null_constant(node) || matches!(node.node.as_ref(), Some(NodeEnum::TypeCast(t)) if t.arg.as_deref().is_some_and(is_null_constant) && t.type_name.as_ref().is_some_and(|ty| ty.array_bounds.is_empty() && builtin_name(&ty.names).as_deref() == Some("unknown")))
 }
 
 /// Whether a statement compares a value with a bare NULL by `=` anywhere (`x = NULL`, `NULL = x`).
@@ -7507,7 +7513,7 @@ mod tests {
     #[test]
     fn a_where_narrows_a_leaf_through_its_probe() {
         let p = pg("SELECT lower(nickname) FROM users WHERE nickname IS NOT NULL AND id = $1");
-        assert_eq!(p.leaves.as_deref(), Some("SELECT nickname AS a0 FROM users WHERE nickname IS NOT NULL AND id = NULL"));
+        assert_eq!(p.leaves.as_deref(), Some("SELECT nickname AS a0 FROM users WHERE nickname IS NOT NULL AND id = NULL::unknown"));
     }
 
     #[test]
@@ -8168,8 +8174,8 @@ mod tests {
         // On SQLite a leaf carries its described type through a function the host registered.
         let host = Trust { total: [("reylo_html".to_string(), oid::TEXT)].into_iter().collect(), ..Default::default() };
         let h = plan("SELECT id, reylo_html(title) AS title_html FROM todos WHERE owner_id = ?1 ORDER BY title", Dialect::Sqlite, &host);
-        // The probe filters by the WHERE, a placeholder there written as NULL.
-        assert_eq!(h.leaves.as_deref(), Some("SELECT title AS a0 FROM todos WHERE owner_id = NULL"));
+        // The probe filters by the WHERE, a placeholder there written as a NULL of no type.
+        assert_eq!(h.leaves.as_deref(), Some("SELECT title AS a0 FROM todos WHERE owner_id = NULL::unknown"));
         assert_eq!(resolve(h.head[1].as_ref().unwrap(), Some(&[col(false, oid::TEXT)])), Fact { non_null: true, type_oid: Some(oid::TEXT) });
         // RETURNING reads the written relation.
         let r = pg("UPDATE todos SET done = true WHERE id = $1 RETURNING title || '!' AS shout");
@@ -8369,7 +8375,7 @@ mod tests {
         let p = pg("SELECT u AS whole, u.name FROM users u WHERE u.id = $1");
         assert_eq!(p.head[0], Some(Expr::Row(0, "users".to_string())));
         assert_eq!(p.head[1], None);
-        assert_eq!(p.leaves.as_deref(), Some("SELECT u AS a0 FROM users u WHERE u.id = NULL"));
+        assert_eq!(p.leaves.as_deref(), Some("SELECT u AS a0 FROM users u WHERE u.id = NULL::unknown"));
         // The probe says whether it was the row after all: a column named like the alias is not,
         // whatever its type is named.
         let row = DescribedColumn { name: "whole".into(), type_oid: 16500, typmod: -1, type_name: "users".into(), nullable: true, nullable_items: None, distinct_items: false, nested: None, values: None, document: None, document_unsure: false, non_finite: Default::default(), facts: Default::default(), whole_row: false, own_row: true };

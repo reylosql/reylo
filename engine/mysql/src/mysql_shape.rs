@@ -1647,7 +1647,7 @@ fn leaves(shape: &Shape, out: &mut HashSet<(usize, usize)>) {
         }
         Shape::Record { values, .. } => leaves(values, out),
         Shape::RowOrValue { value, .. } => leaves(value, out),
-        Shape::Merge { left, right } => {
+        Shape::Merge { left, right } | Shape::NullWith { shape: left, column: right } => {
             leaves(left, out);
             leaves(right, out);
         }
