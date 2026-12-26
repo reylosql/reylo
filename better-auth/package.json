@@ -5,7 +5,9 @@
   "description": "Better Auth on Reylo: one database handle, and the auth tables in schema.sql.",
   "license": "MIT",
   "type": "module",
-  "exports": { ".": "./src/index.ts" },
+  "exports": {
+    ".": "./src/index.ts"
+  },
   "dependencies": {
     "@better-auth/kysely-adapter": "^1.7.32",
     "kysely": "^0.29.0"
@@ -15,13 +17,16 @@
     "reylo": "*"
   },
   "devDependencies": {
-    "@better-auth/core": "1.7.32",
+    "@better-auth/sso": "1.7.32",
     "@better-auth/test-utils": "1.7.32",
     "@electric-sql/pglite": "^0.5.8",
     "@libsql/client": "^0.18.0",
     "auth": "1.7.32",
     "better-auth": "1.7.32",
     "better-sqlite3": "^13.0.3",
+    "drizzle-orm": "1.0.0-rc.6",
+    "mariadb": "^3.5.6",
+    "mssql": "^12.7.14",
     "mysql2": "^3.25.0",
     "pg": "^8.23.0",
     "postgres": "^4.2.0",

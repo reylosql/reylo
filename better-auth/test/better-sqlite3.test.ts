@@ -1,5 +1,5 @@
 import Database from "better-sqlite3";
 import { reylo } from "reylo/adapters/better-sqlite3";
-import { onReylo } from "./shared.ts";
+import { suites } from "./shared.ts";
 
-await onReylo({ name: "better-sqlite3", open: () => reylo(new Database(":memory:")) });
+await suites("better-sqlite3", () => reylo(new Database(":memory:")));

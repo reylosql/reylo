@@ -1,63 +1,96 @@
-// Kysely's dialects over a Reylo handle.
-import { MysqlAdapter, MysqlIntrospector, MysqlQueryCompiler, PostgresAdapter, PostgresIntrospector, PostgresQueryCompiler, SqliteAdapter, SqliteIntrospector, SqliteQueryCompiler, type CompiledQuery, type DatabaseConnection, type Dialect, type Driver, type QueryResult } from "kysely";
+// Kysely's dialects over a Reylo handle: Kysely writes each of Better Auth's statements, and the
+// handle runs it on whichever driver it has.
+import { MssqlAdapter, MssqlIntrospector, MssqlQueryCompiler, MysqlAdapter, MysqlIntrospector, MysqlQueryCompiler, PostgresAdapter, PostgresIntrospector, PostgresQueryCompiler, SqliteAdapter, SqliteIntrospector, SqliteQueryCompiler, type CompiledQuery, type DatabaseConnection, type Dialect, type Driver, type QueryResult } from "kysely";
 import { defineQuery } from "reylo";
-import { documents, read, written, type Fields } from "./fields.ts";
+import { documents, read, written, zoneOf, type Fields } from "./fields.ts";
 
 /** What a `reylo()` returns, on any driver. */
 export type Handle = { run(query: any, params?: any): any; transaction?(f: (tx: any) => any): any };
 type Runner = Pick<Handle, "run">;
-type Name = "postgres" | "mysql" | "sqlite";
 
-/** The driver a handle runs on: `run` where it answers through a promise, `sync` alone where it answers at once. */
-const driverOf = (db: Handle) => (db as { "~driver"?: { dialect: string; run?: unknown; sync?: unknown } })["~driver"];
+/** What a handle keeps for this package: its driver's adapter and its client (reylo's src/adapter.ts). */
+type On = readonly [kind: { driver: { dialect: string; run?: unknown }; begin?: unknown; say?: (client: any, sql: string) => unknown }, client: any];
 
-/** The database of the handle's driver. */
-export function dialectOf(db: Handle): Name {
-  const dialect = driverOf(db)?.dialect;
-  if (dialect && dialect in dialects) return dialect as Name;
-  throw new TypeError(dialect ? `Better Auth has no ${dialect} database: pass a reylo() on Postgres, MySQL or SQLite.` : "This takes a Reylo handle, as reylo(pool) returns.");
+/** SQL Server's compiler, with its placeholders under the names Reylo binds. */
+class SqlserverQueryCompiler extends MssqlQueryCompiler {
+  protected override getCurrentParameterPlaceholder(): string {
+    return `@p_${this.numParameters}`;
+  }
 }
 
-const none = { rows: [] };
+/** Each database by Reylo's name: Better Auth's name for it, and Kysely's parts. */
+const DATABASES = {
+  postgres: { type: "postgres", createAdapter: () => new PostgresAdapter(), createQueryCompiler: () => new PostgresQueryCompiler(), createIntrospector: (db) => new PostgresIntrospector(db) },
+  mysql: { type: "mysql", createAdapter: () => new MysqlAdapter(), createQueryCompiler: () => new MysqlQueryCompiler(), createIntrospector: (db) => new MysqlIntrospector(db) },
+  sqlite: { type: "sqlite", createAdapter: () => new SqliteAdapter(), createQueryCompiler: () => new SqliteQueryCompiler(), createIntrospector: (db) => new SqliteIntrospector(db) },
+  sqlserver: { type: "mssql", createAdapter: () => new MssqlAdapter(), createQueryCompiler: () => new SqlserverQueryCompiler(), createIntrospector: (db) => new MssqlIntrospector(db) },
+} satisfies Record<string, Omit<Dialect, "createDriver"> & { type: "postgres" | "mysql" | "sqlite" | "mssql" }>;
+export type Database = keyof typeof DATABASES;
+
+/** The database a handle runs on, and what its driver can do. */
+export type Target = {
+  readonly database: Database;
+  readonly type: (typeof DATABASES)[Database]["type"];
+  /** Whether a transaction can stay open while Better Auth works: not over HTTP (D1, `neon()`), nor in a Durable Object, whose transactions take no promise. */
+  readonly transacts: boolean;
+  /** A statement of a transaction's own, on a client that answers at once. Reylo's transactions take no promise there, so these are opened in SQL. */
+  readonly say?: ((sql: string) => unknown) | undefined;
+  /** The time zone a date's text is in, which only MySQL's leaves out. */
+  readonly zone: string;
+};
+
+export function targetOf(db: Handle): Target {
+  const on = (db as { "~on"?: On } | undefined)?.["~on"];
+  if (!on) throw new TypeError("reyloAdapter() takes what reylo() returns: reyloAdapter(reylo(pool)).");
+  const [{ driver, begin, say }, client] = on, database = driver.dialect as Database;
+  if (!DATABASES[database]) throw new TypeError(`Better Auth does not run on ${driver.dialect}: pass a reylo() on Postgres, MySQL, SQLite or SQL Server.`);
+  return { database, type: DATABASES[database].type, transacts: !!(driver.run ? begin : say), say: say && ((sql) => say(client, sql)), zone: database === "mysql" ? zoneOf(client) : "Z" };
+}
+
+/** Kysely's dialect on `db`. `held` says that `db` is a transaction already, so that one opened inside it is part of it. */
+export const dialectOn = (target: Target, db: Handle, fields: Fields = new Map(), held = false): Dialect => ({ ...DATABASES[target.database], createDriver: () => new ReyloDriver(target, db, fields, held) });
+
+/** Kysely's dialect on an empty database, for the statements that would fill it. */
+export const dialectEmpty = (database: Database): Dialect => ({ ...DATABASES[database], createDriver: () => new Empty() });
+
 const ROLLBACK = Symbol();
 
 class Connection implements DatabaseConnection {
   /** The handle, or its transaction while one is open. */
   on: Runner;
-  readonly dialect: Name;
-  readonly fields: Fields;
+  end?: { commit(): unknown; rollback(): unknown } | undefined;
+  readonly driver: ReyloDriver;
   readonly release: () => void;
-  end?: { commit(): void; rollback(): void; readonly done: Promise<unknown> } | undefined;
 
-  constructor(on: Runner, dialect: Name, fields: Fields, release: () => void) {
-    this.on = on;
-    this.dialect = dialect;
-    this.fields = fields;
+  constructor(driver: ReyloDriver, release: () => void) {
+    this.driver = driver;
+    this.on = driver.db;
     this.release = release;
   }
 
-  async send(on: Runner, sql: string, values: readonly unknown[] = [], cardinality: "many" | "none" = "many", json: readonly number[] = []): Promise<any[]> {
-    const params = values.map((_, i) => `p${i + 1}`);
-    const inputs = Object.fromEntries(json.map((i) => [params[i], { type: { kind: "json" } }]));
-    // Better Auth hands Postgres an array as its JSON text, which it writes for node-postgres.
-    const value = (v: unknown, i: number) => (json.includes(i) && typeof v === "string" ? JSON.parse(v) : written(v, this.dialect));
-    return (await on.run(defineQuery({ dialect: this.dialect, sql, params, inputs, cardinality } as any), Object.fromEntries(values.map((v, i) => [params[i], value(v, i)])))) ?? [];
-  }
-
   async executeQuery<R>({ sql, parameters, query }: CompiledQuery): Promise<QueryResult<R>> {
-    const writes = query.kind === "InsertQueryNode" || query.kind === "UpdateQueryNode" || query.kind === "DeleteQueryNode";
-    // Elsewhere a document is text to the database, and Better Auth writes it as that.
-    const json = writes && this.dialect === "postgres" ? documents(query, this.fields) : [];
-    if (!writes || (query as { returning?: unknown }).returning) return { rows: read(await this.send(this.on, sql, parameters, writes || /^\s*(?:select|with|pragma)\b/i.test(sql) ? "many" : "none", json), query, this.fields) };
+    const { driver } = this, { database } = driver.target;
+    const kind = query.kind, writes = kind === "InsertQueryNode" || kind === "UpdateQueryNode" || kind === "DeleteQueryNode";
+    // Postgres alone tells a document from its text, which is what Better Auth writes elsewhere.
+    const json = writes && database === "postgres" ? documents(query, driver.fields) : [];
+    const { returning, output } = query as { returning?: unknown; output?: unknown };
+    if (!writes || returning || output) {
+      const rows = await driver.send(this.on, sql, parameters, writes || /^\s*(?:select|with|pragma)\b/i.test(sql) ? "many" : "none", json);
+      return { rows: read(rows, query, driver.fields, driver.target.zone) };
+    }
     // Reylo answers with rows, and Better Auth counts the ones a write reached.
-    if (this.dialect !== "mysql") return { rows: [], numAffectedRows: BigInt((await this.send(this.on, `${sql} returning 1 as n`, parameters, "many", json)).length) };
+    if (database !== "mysql") {
+      const counted = { postgres: `with "written" as (${sql} returning 1) select count(*)::int as "n" from "written"`, sqlite: `${sql} returning 1 as "n"`, sqlserver: `${sql}; select @@rowcount as "n"` }[database];
+      const rows = await driver.send(this.on, counted, parameters, "many", json);
+      return { rows: [], numAffectedRows: BigInt(database === "sqlite" ? rows.length : rows[0].n) };
+    }
     const counted = async (on: Runner) => {
-      await this.send(on, sql, parameters, "none");
-      const [{ n, id }] = await this.send(on, "select row_count() as n, last_insert_id() as id");
+      await driver.send(on, sql, parameters, "none");
+      const [{ n, id }] = await driver.send(on, "select row_count() as n, last_insert_id() as id");
       return { rows: [], numAffectedRows: BigInt(n), insertId: BigInt(id) };
     };
     // Both on one connection, which a pool gives for a transaction alone.
-    return this.end ? counted(this.on) : (this.on as Required<Handle>).transaction(counted);
+    return this.end || driver.held ? counted(this.on) : driver.db.transaction!(counted);
   }
 
   // biome-ignore lint: Kysely asks for a generator.
@@ -67,18 +100,28 @@ class Connection implements DatabaseConnection {
 }
 
 class ReyloDriver implements Driver {
-  readonly #db: Handle;
-  readonly #dialect: Name;
-  readonly #fields: Fields;
-  /** Whether `db` answers at once, on the app's one connection. Its own transactions take no promise, so these are opened in SQL, one at a time. */
-  readonly #sync: boolean;
+  readonly target: Target;
+  readonly db: Handle;
+  readonly fields: Fields;
+  readonly held: boolean;
+  /** The last to ask for the one connection of a client that answers at once. */
   #last: Promise<void> = Promise.resolve();
 
-  constructor(db: Handle, dialect: Name, fields: Fields) {
-    this.#db = db;
-    this.#dialect = dialect;
-    this.#fields = fields;
-    this.#sync = !driverOf(db)?.run;
+  constructor(target: Target, db: Handle, fields: Fields, held: boolean) {
+    this.target = target;
+    this.db = db;
+    this.fields = fields;
+    this.held = held;
+  }
+
+  /** A statement's rows, on the handle or a transaction of it. `json` holds the places of the documents among its values. */
+  async send(on: Runner, sql: string, values: readonly unknown[] = [], cardinality: "many" | "none" = "many", json: readonly number[] = []): Promise<any[]> {
+    const { database: dialect, zone } = this.target;
+    const params = values.map((_, i) => `p${i + 1}`);
+    const inputs = Object.fromEntries(json.map((i) => [params[i], { type: { kind: "json" } }]));
+    // Better Auth hands Postgres an array as its JSON text, which it writes for node-postgres.
+    const value = (v: unknown, i: number) => (json.includes(i) && typeof v === "string" ? JSON.parse(v) : written(v, dialect, zone));
+    return (await on.run(defineQuery({ dialect, sql, params, inputs, cardinality } as any), Object.fromEntries(values.map((v, i) => [params[i], value(v, i)])))) ?? [];
   }
 
   async init() {}
@@ -86,12 +129,12 @@ class ReyloDriver implements Driver {
 
   async acquireConnection() {
     let release = () => {};
-    if (this.#sync) {
+    if (this.target.say) {
       const before = this.#last;
       this.#last = new Promise((resolve) => (release = resolve));
       await before;
     }
-    return new Connection(this.#db, this.#dialect, this.#fields, release);
+    return new Connection(this, release);
   }
 
   async releaseConnection(c: DatabaseConnection) {
@@ -99,18 +142,23 @@ class ReyloDriver implements Driver {
   }
 
   async beginTransaction(connection: DatabaseConnection) {
-    const c = connection as Connection;
-    if (this.#sync) {
-      await c.send(this.#db, "begin immediate", [], "none");
-      const say = (sql: string) => void (c.end = { ...c.end!, done: c.send(this.#db, sql, [], "none") });
-      c.end = { commit: () => say("commit"), rollback: () => say("rollback"), done: Promise.resolve() };
+    const c = connection as Connection, { say } = this.target;
+    if (this.held) return;
+    if (say) {
+      say("begin immediate");
+      c.end = { commit: () => say("commit"), rollback: () => say("rollback") };
       return;
     }
     await new Promise<void>((began, failed) => {
-      const done: Promise<unknown> = this.#db.transaction!((tx) => {
+      const done: Promise<unknown> = this.db.transaction!((tx) => {
         c.on = tx;
-        return new Promise<void>((commit, reject) => {
-          c.end = { commit, rollback: () => reject(ROLLBACK), get done() { return done; } };
+        return new Promise((commit, undo) => {
+          c.end = {
+            commit: () => (commit(undefined), done),
+            rollback: () => (undo(ROLLBACK), done.catch((error) => {
+              if (error !== ROLLBACK) throw error;
+            })),
+          };
           began();
         });
       });
@@ -118,32 +166,25 @@ class ReyloDriver implements Driver {
     });
   }
 
-  async commitTransaction(connection: DatabaseConnection) {
-    const c = connection as Connection, end = c.end!;
-    end.commit();
-    await c.end!.done;
-    this.#ended(c);
+  commitTransaction(c: DatabaseConnection) {
+    return this.#end(c as Connection, "commit");
   }
 
-  async rollbackTransaction(connection: DatabaseConnection) {
-    const c = connection as Connection;
-    // A commit that failed has ended it already.
-    if (!c.end) return;
-    c.end.rollback();
-    const { done } = c.end;
-    this.#ended(c);
-    await done.catch((error) => {
-      if (error !== ROLLBACK) throw error;
-    });
+  rollbackTransaction(c: DatabaseConnection) {
+    return this.#end(c as Connection, "rollback");
   }
 
-  #ended(c: Connection) {
-    c.on = this.#db;
+  /** Ends the transaction, unless a commit that failed has ended it already. */
+  async #end(c: Connection, how: "commit" | "rollback") {
+    const { end } = c;
+    // SQLite keeps a transaction whose commit failed.
+    if (how === "rollback" || !this.target.say) c.end = undefined;
+    await end?.[how]();
     c.end = undefined;
+    c.on = this.db;
   }
 }
 
-/** A connection to an empty database, for the statements that would fill it. */
 class Empty implements Driver {
   async init() {}
   async destroy() {}
@@ -152,20 +193,8 @@ class Empty implements Driver {
   async rollbackTransaction() {}
   async releaseConnection() {}
   async acquireConnection(): Promise<DatabaseConnection> {
-    // An empty Postgres database has its public schema.
-    return { executeQuery: async ({ sql }: CompiledQuery) => (/^select "nspname" from "pg_catalog"\."pg_namespace"/.test(sql) ? { rows: [{ nspname: "public" }] } : none), async *streamQuery() {} } as unknown as DatabaseConnection;
+    // An empty Postgres database has its public schema, and an empty SQL Server one has dbo.
+    const schema = (sql: string) => (/"pg_namespace"/.test(sql) ? [{ nspname: "public" }] : /schema_name\(\)/i.test(sql) ? [{ schema: "dbo" }] : []);
+    return { executeQuery: async ({ sql }: CompiledQuery) => ({ rows: schema(sql) }), async *streamQuery() {} } as unknown as DatabaseConnection;
   }
 }
-
-type Parts = Omit<Dialect, "createDriver">;
-const of = (name: Name, parts: Parts) => ({
-  type: name,
-  over: (db: Handle, fields: Fields = new Map()): Dialect => ({ ...parts, createDriver: () => new ReyloDriver(db, name, fields) }),
-  empty: (): Dialect => ({ ...parts, createDriver: () => new Empty() }),
-});
-
-export const dialects = {
-  postgres: of("postgres", { createAdapter: () => new PostgresAdapter(), createQueryCompiler: () => new PostgresQueryCompiler(), createIntrospector: (db) => new PostgresIntrospector(db) }),
-  mysql: of("mysql", { createAdapter: () => new MysqlAdapter(), createQueryCompiler: () => new MysqlQueryCompiler(), createIntrospector: (db) => new MysqlIntrospector(db) }),
-  sqlite: of("sqlite", { createAdapter: () => new SqliteAdapter(), createQueryCompiler: () => new SqliteQueryCompiler(), createIntrospector: (db) => new SqliteIntrospector(db) }),
-};

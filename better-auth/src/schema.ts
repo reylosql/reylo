@@ -1,25 +1,32 @@
 // The tables Better Auth needs, as a section of schema.sql that `npx auth generate` writes again.
+import { readFile } from "node:fs/promises";
 import type { BetterAuthOptions } from "better-auth";
-import { initGetModelName } from "@better-auth/core/db/adapter";
+import { initGetModelName } from "better-auth/adapters";
 import { getAuthTables } from "better-auth/db";
 import { getMigrations } from "better-auth/db/migration";
 import { Kysely } from "kysely";
-import { dialects } from "./dialect.ts";
+import { dialectEmpty, type Target } from "./dialect.ts";
 
 const START = "-- better-auth: written by `npx auth generate`, which replaces everything down to the next line like this";
 const END = "-- better-auth: end";
 
+/** What `npx auth generate` writes to `file`: all it holds, with the section up to date, or nothing where it is already. */
+export async function schemaFile(file: string, auth: BetterAuthOptions, target: Pick<Target, "database" | "type">) {
+  const before = await readFile(file, "utf8").catch(() => "");
+  const after = section(before, await tables(auth, target));
+  return { path: file, code: after === before ? "" : after, overwrite: before !== "" };
+}
+
 /** Every table of the auth config and its plugins, as Better Auth itself declares them: what it would run on an empty database. */
-export async function tables(auth: BetterAuthOptions, dialect: keyof typeof dialects, usePlural = false): Promise<string> {
-  const { type, empty } = dialects[dialect];
-  const { compileMigrations } = await getMigrations({ ...auth, database: { db: new Kysely<any>({ dialect: empty() }), type } });
+export async function tables(auth: BetterAuthOptions, { database, type }: Pick<Target, "database" | "type">): Promise<string> {
+  const { compileMigrations } = await getMigrations({ ...auth, database: { db: new Kysely<any>({ dialect: dialectEmpty(database) }), type } });
   // MySQL indexes every foreign key itself.
-  return [...(await compileMigrations()).split(/;\s*/).filter(Boolean).map(lines), ...(dialect === "mysql" ? [] : unindexed(auth, usePlural))].join("\n\n");
+  return [...(await compileMigrations()).split(/;\s*/).filter(Boolean).map(lines), ...(database === "mysql" ? [] : unindexed(auth))].join("\n\n");
 }
 
 /** An index for each foreign key a plugin declares without one, named as Better Auth names its own: deleting a user would read the whole table, and `reylo migrate new` refuses it. */
-function unindexed(auth: BetterAuthOptions, usePlural: boolean): string[] {
-  const schema = getAuthTables(auth), nameOf = initGetModelName({ usePlural, schema });
+function unindexed(auth: BetterAuthOptions): string[] {
+  const schema = getAuthTables(auth), nameOf = initGetModelName({ usePlural: false, schema });
   return Object.entries(schema).flatMap(([key, { fields, indexes = [] }]) =>
     Object.entries(fields)
       .filter(([name, field]) => field.references && !field.index && !field.unique && !indexes.some((index) => index.fields[0] === name))

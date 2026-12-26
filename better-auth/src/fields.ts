@@ -1,15 +1,15 @@
 // Better Auth takes and gives a date as a Date, and a JSON document as its value or, for
 // node-postgres, its text. Reylo takes a date's text and a document's value, on every driver. Which
 // columns hold either is in Better Auth's own tables.
-import { initGetModelName } from "@better-auth/core/db/adapter";
 import type { BetterAuthOptions } from "better-auth";
+import { initGetModelName } from "better-auth/adapters";
 import { getAuthTables } from "better-auth/db";
 
 /** Each table's columns by the type Better Auth gives them, under the names the database has for both. */
 export type Fields = ReadonlyMap<string, ReadonlyMap<string, unknown>>;
 
-export function fieldsOf(auth: BetterAuthOptions, usePlural = false): Fields {
-  const schema = getAuthTables(auth), nameOf = initGetModelName({ usePlural, schema });
+export function fieldsOf(auth: BetterAuthOptions): Fields {
+  const schema = getAuthTables(auth), nameOf = initGetModelName({ usePlural: false, schema });
   return new Map(Object.keys(schema).map((key) => [nameOf(key).split(".").at(-1)!, new Map(Object.entries(schema[key]!.fields).map(([name, field]) => [field.fieldName ?? name, field.type]))]));
 }
 
@@ -37,14 +37,33 @@ export function documents(query: any, fields: Fields): number[] {
   return found;
 }
 
-/** `rows` with each date read. A joined table's columns are under names Better Auth gives them. MySQL's text has no zone, and holds UTC as `written` wrote it. */
-export function read(rows: any[], query: unknown, fields: Fields): any[] {
+/** The zone mysql2 writes and reads a Date in: its `timezone`, the app's own by default. Every other driver's text is written in UTC. */
+export function zoneOf(client: any): string {
+  // A promise wrapper holds its pool or its connection, and a pool the settings of its connections.
+  const { config } = client.pool ?? client.connection ?? client;
+  const zone = (config?.connectionConfig ?? config)?.timezone;
+  return zone === "local" || /^[+-]\d\d:\d\d$/.test(zone) ? zone : "Z";
+}
+
+/** `rows` with each date read. A joined table's columns are under names Better Auth gives them. */
+export function read(rows: any[], query: unknown, fields: Fields, zone: string): any[] {
   if (!rows.length) return rows;
   const own = fields.get(tableOf(query));
   const dates = Object.keys(rows[0]).filter((name) => own?.get(name) === "date" || [...fields].some(([table, columns]) => name.startsWith(`_joined_${table}_`) && columns.get(name.slice(table.length + 9)) === "date"));
-  for (const row of dates.length ? rows : []) for (const name of dates) if (typeof row[name] === "string") row[name] = new Date(/(?:Z|[+-]\d\d(?::?\d\d)?)$/.test(row[name]) ? row[name] : `${row[name]}Z`);
+  for (const row of dates.length ? rows : []) for (const name of dates) if (typeof row[name] === "string") row[name] = dateOf(row[name], zone);
   return rows;
 }
 
-/** A Date as the database takes its text, in UTC. */
-export const written = (v: unknown, dialect: string): unknown => (!(v instanceof Date) ? v : dialect === "mysql" ? v.toISOString().slice(0, -1).replace("T", " ") : v.toISOString());
+/** A date from its text, in `zone` where it names none. */
+function dateOf(text: string, zone: string): Date {
+  const iso = text.replace(" ", "T");
+  return new Date(/T.*(?:Z|[+-]\d\d(?::?\d\d)?)$/.test(iso) || zone === "local" ? iso : `${iso}${iso.includes("T") ? zone : ""}`);
+}
+
+/** A Date as the database takes its text. MySQL's names no zone, so it is written in `zone`. */
+export function written(v: unknown, database: string, zone: string): unknown {
+  if (!(v instanceof Date)) return v;
+  if (database !== "mysql") return v.toISOString();
+  const minutes = zone === "local" ? -v.getTimezoneOffset() : zone === "Z" ? 0 : +`${zone[0]}1` * (+zone.slice(1, 3) * 60 + +zone.slice(4));
+  return new Date(+v + minutes * 60_000).toISOString().slice(0, -1).replace("T", " ");
+}

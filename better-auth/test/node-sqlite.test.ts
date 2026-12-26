@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
 import { reylo } from "reylo/adapters/node-sqlite";
-import { onReylo } from "./shared.ts";
+import { suites } from "./shared.ts";
 
-await onReylo({ name: "node:sqlite", open: () => reylo(new DatabaseSync(":memory:")) });
+await suites("node:sqlite", () => reylo(new DatabaseSync(":memory:")));

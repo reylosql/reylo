@@ -330,7 +330,8 @@ function methods(kind: Kind, level: Level): any {
     );
   const transaction = <T>(f: (tx: any) => Promise<T>, trying?: Options): Promise<T> => kept(inTurn(level, true, () => open(kind, level, f, !!trying), trying?.signal, !trying || !!level.parent));
   return {
-    "~driver": driver,
+    // What @reylosql/better-auth runs on.
+    "~on": [kind, level.client],
     run: (query: unknown, params?: unknown, options?: Options) => run(query, params, options),
     async try(query: unknown, params?: unknown, options?: Options) {
       try {
@@ -530,7 +531,7 @@ function syncMethods(kind: SyncKind, client: Client, level: SyncLevel): any {
       }
     });
   return {
-    "~driver": driver,
+    "~on": [kind, client],
     run,
     try(query: unknown, params?: unknown) {
       try {

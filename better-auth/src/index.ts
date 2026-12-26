@@ -1,21 +1,18 @@
-// @reylosql/better-auth: Better Auth on the app's Reylo handle. Better Auth writes its own
-// statements, through Kysely; this sends them through `db`, on whichever driver that is, and keeps
-// the tables they need in schema.sql.
-import { readFile } from "node:fs/promises";
+// @reylosql/better-auth: Better Auth on the app's Reylo handle. Better Auth's own Kysely adapter
+// writes its statements; this runs them through `db`, on whichever driver that is, and keeps the
+// tables they need in schema.sql.
 import { kyselyAdapter } from "@better-auth/kysely-adapter";
-import type { BetterAuthOptions } from "better-auth";
+import type { BetterAuthOptions, DBAdapter } from "better-auth";
 import { Kysely } from "kysely";
-import { dialectOf, dialects, type Handle } from "./dialect.ts";
+import { dialectOn, targetOf, type Handle } from "./dialect.ts";
 import { fieldsOf } from "./fields.ts";
-import { section, tables } from "./schema.ts";
 
 export type { Handle } from "./dialect.ts";
 
 export type Options = {
-  /** Where `npx auth generate` keeps the tables, unless it is given `--output`. `reylo/schema.sql` by default. */
-  readonly schema?: string;
-  /** Names each table in the plural. */
-  readonly usePlural?: boolean;
+  /** The file `npx auth generate` keeps the tables in, unless it is given `--output`: `reylo/schema.sql` by default. */
+  readonly schema?: string | undefined;
+  /** Logs what Better Auth asks of the adapter. */
   readonly debugLogs?: NonNullable<Parameters<typeof kyselyAdapter>[1]>["debugLogs"];
 };
 
@@ -26,18 +23,22 @@ export type Options = {
  * export const auth = betterAuth({ database: reyloAdapter(db) });
  * ```
  */
-export function reyloAdapter(db: Handle, { schema = "reylo/schema.sql", ...options }: Options = {}) {
-  const dialect = dialectOf(db), { type } = dialects[dialect];
-  return (auth: BetterAuthOptions) => {
-    const kysely = new Kysely<any>({ dialect: dialects[dialect].over(db, fieldsOf(auth, options.usePlural)) });
+export function reyloAdapter(db: Handle, { schema = "reylo/schema.sql", debugLogs }: Options = {}): (auth: BetterAuthOptions) => DBAdapter<BetterAuthOptions> {
+  const target = targetOf(db), { type, transacts } = target;
+  return (auth) => {
+    const fields = fieldsOf(auth);
+    const on = (db: Handle, held: boolean) => kyselyAdapter(new Kysely<any>({ dialect: dialectOn(target, db, fields, held) }), { debugLogs, type, transaction: transacts && !held })(auth);
     // Better Auth looks an adapter up by the object itself, so it is added to and never copied.
-    return Object.assign(kyselyAdapter(kysely, { ...options, type, transaction: !!db.transaction })(auth), {
+    const adapter = Object.assign(on(db, false), {
       id: "reylo",
+      // Loaded where it is asked for, so that an app's bundle holds none of it.
       async createSchema(auth: BetterAuthOptions, file = schema) {
-        const before = await readFile(file, "utf8").catch(() => "");
-        const after = section(before, await tables(auth, dialect, options.usePlural));
-        return { path: file, code: after === before ? "" : after, overwrite: before !== "" };
+        return (await import("./schema.ts")).schemaFile(file, auth, target);
       },
     });
+    // Better Auth's work runs inside Reylo's own callback, so that a query a hook makes on `db`,
+    // where that is the one connection the transaction holds, is refused rather than left waiting.
+    if (transacts && !target.say) adapter.transaction = (work) => db.transaction!((tx) => work(on(tx, true)));
+    return adapter;
   };
 }
