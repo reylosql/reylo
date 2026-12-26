@@ -3,16 +3,16 @@ title: SQLite
 description: SQL-first SQLite migrations with foreign-key-safe 12-step table rebuilds, STRICT and WITHOUT ROWID tables, FTS5, in-memory shadows, Turso, D1, and Durable Objects.
 ---
 
-[Reylo Migrate](/docs/migrate) is a standalone native CLI that diffs your SQLite `schema.sql` into plain SQL migrations, with no Node or TypeScript required:
+[Reylo Migrate](/docs/migrate) is a standalone CLI. It diffs your SQLite `schema.sql` into plain SQL migrations, with no Node or TypeScript:
 
 <MigrationsDiagram />
 
-What it handles for SQLite (see the [tool comparison](/docs/migrate/compare)):
+What it does on SQLite (see the [tool comparison](/docs/migrate/compare)):
 
-- **Foreign-key-safe 12-step table rebuilds.** Rebuilds tables while keeping `rowid`, `sqlite_sequence`, and triggers intact. Dependent indexes, views, and referencing child tables rebuild together even with `foreign_keys = ON`.
-- **Triggers, views, and FTS5.** Tracks `STRICT` and `WITHOUT ROWID` tables alongside generated columns and partial or expression indexes. Diffs triggers, views, and FTS4/FTS5 virtual tables. Deploys lock upfront with `BEGIN IMMEDIATE`.
-- **In-memory shadows and drift checks.** Runs shadow checks in memory with no extra server required. Catches schema drift, refuses silent drops, and reports dropped-row counts before deploy.
-- **Local files, Turso, and Cloudflare.** Migrates local SQLite files, Turso Cloud, and Cloudflare D1 from the same schema. Also supports self-migrating Cloudflare Durable Objects via WebAssembly.
+- **Foreign-key-safe table rebuilds.** Keeps a table's `rowid`, `sqlite_sequence`, and triggers. Rebuilds its indexes, its views, and the tables that reference it too, even with `foreign_keys = ON`.
+- **Triggers, views, and FTS5.** Diffs triggers, views, and FTS4 and FTS5 virtual tables. Also tracks `STRICT` and `WITHOUT ROWID` tables, generated columns, and partial or expression indexes. Deploys take the lock first, with `BEGIN IMMEDIATE`.
+- **In-memory shadows and drift checks.** Runs shadow checks in memory, with no extra server. Catches schema drift, refuses a drop you haven't named, and counts the rows a deploy would drop.
+- **Local files, Turso, and Cloudflare.** Migrates local files, Turso Cloud, and Cloudflare D1 from the same schema. Durable Objects migrate themselves, from their constructor.
 
 Supported setups:
 
@@ -21,9 +21,9 @@ Supported setups:
 | Install | Standalone native binary (Homebrew, curl, PowerShell, Scoop, or npm) |
 | SQLite engine | Bundled SQLite 3.54; libSQL for Turso Cloud, and Turso's own engine |
 | Connection | A `sqlite:./app.db` URL in `DATABASE_URL` or [`direct_url`](/docs/configuration#direct_url), or `libsql://…` for Turso Cloud |
-| Shadow databases | In memory, needing no extra servers or permissions |
+| Shadow databases | In memory, with no extra server or permissions |
 | Hosted and edge | Turso Cloud, Cloudflare D1, and Cloudflare Durable Objects |
-| Programmatic API | Optional in-process WebAssembly `migrate(db)` for JS/TS (`better-sqlite3`, `node:sqlite`, `bun:sqlite`, `@tursodatabase/database`), plus `migrate(ctx.storage)` on Durable Objects |
+| Programmatic API | Optional. Call `migrate(db)` to run inside your JS/TS app through WebAssembly (`better-sqlite3`, `node:sqlite`, `bun:sqlite`, `@tursodatabase/database`), or `migrate(ctx.storage)` on Durable Objects |
 | Query typing | Optional TypeScript type inference from `.sql` files ([SQLite queries](/docs/sqlite)) |
 
 ## Quick start
@@ -58,7 +58,7 @@ Point `DATABASE_URL` or [`direct_url`](/docs/configuration#direct_url) at your l
 direct_url: sqlite:./app.db
 ```
 
-Initialize migrations from your database:
+Start your migrations from your database:
 
 ```terminal
 $ reylo migrate init
@@ -89,7 +89,7 @@ $ reylo migrate new add_bio
   + column users.bio
 ```
 
-Inspect or edit the plain SQL file directly:
+The file is plain SQL. Edit it if you need to:
 
 ```sql title="reylo/migrations/20261104140347_add_bio.sql"
 alter table users add column bio text;
@@ -115,11 +115,11 @@ Applying to sqlite:./prod.db
 
 ## Table rebuilds
 
-SQLite's `ALTER TABLE` supports only adding simple columns, dropping unreferenced columns, and renaming columns. For every other change, Reylo Migrate writes the table rebuild for you.
+SQLite's `ALTER TABLE` can only rename a table, rename a column, add a simple column, or drop an unreferenced one. For every other change to a table, Reylo Migrate writes a table rebuild.
 
 ### Automatic rebuilds
 
-These changes trigger a table rebuild on SQLite:
+These changes rebuild the table:
 
 - Adding or changing `CHECK`, `UNIQUE`, and `FOREIGN KEY` constraints
 - Changing a table's `PRIMARY KEY`
@@ -143,7 +143,7 @@ create table orders (
 create index orders_total_idx on orders (total_cents);
 ```
 
-Reylo Migrate generates the full rebuild and recreates every dependent index, trigger, and view:
+Reylo Migrate writes the whole rebuild, and recreates every index, trigger, and view that depends on the table:
 
 ```sql title="reylo/migrations/20261104150000_strict_orders.sql"
 create table new_orders (
@@ -156,9 +156,9 @@ alter table new_orders rename to orders;
 create index orders_total_idx on orders (total_cents);
 ```
 
-Rebuilds also preserve hidden `rowid` values on tables without an `INTEGER PRIMARY KEY`. On `AUTOINCREMENT` tables, Reylo copies the table's `sqlite_sequence` counter so IDs never repeat.
+A rebuild keeps the hidden `rowid` values of a table without an `INTEGER PRIMARY KEY`. On an `AUTOINCREMENT` table, it copies the `sqlite_sequence` counter, so IDs never repeat.
 
-SQLite 3.54 and later refuse in-place changes to `rowid`, `_rowid_`, or `oid` columns. No setting allows them, so an older history holding one fails when Reylo replays it on a shadow database. To squash that history, move `reylo/` aside and re-initialize from a database at the current schema:
+SQLite 3.54 and later refuse to change a `rowid`, `_rowid_`, or `oid` column in place. No setting allows it, so an older history with such a change fails when Reylo replays it on a shadow database. To squash that history, move `reylo/` aside and start again from a database at the current schema:
 
 ```bash
 # move reylo/ aside first; init refuses while schema.sql, migrations, or reylo.lock exist
@@ -169,24 +169,24 @@ reylo migrate init --url <url>
 reylo migrate history push --url <other-url>
 ```
 
-The `init` command writes `schema.sql`, `init.sql`, and `reylo.lock` from the schema alone. It also records `init.sql` on that database. Put any seed rows a fresh install needs in a migration of their own. A deployed database may run it at the next deploy, so skip existing rows. For example, `insert or ignore` skips a row whose unique key is taken.
+The `init` command writes `schema.sql`, `init.sql`, and `reylo.lock` from the schema alone, and records `init.sql` on that database. Put seed rows a fresh install needs in their own migration. A deployed database may run it at the next deploy, so skip existing rows. For example, `insert or ignore` skips a row whose unique key is taken.
 
-The same history reset applies if an older migration contains an embedded NUL byte or an unbound parameter.
+Reset the history the same way if an older migration contains a NUL byte or an unbound parameter.
 
-- **Pending migrations and schema SQL.** Reylo refuses embedded NUL bytes and unbound SQLite parameters before applying migrations or checking `schema.sql`. This applies to CLI commands, app clients, and Durable Objects. Write literal values or explicit `NULL` instead.
-- **Already-applied migrations.** Do not edit or rerun an applied migration in place. Replaying it fails, so inspect affected rows and restore from backup first if needed. Then use the `init` and `history push` steps above to reset the history. If the live schema is empty, `init` writes no `init.sql`, so run `history push` on that source database too. Keep pending files and seed rows separately, since `init` records only the schema and repairs no data.
-- **Durable Objects.** CLI `init` and `history push` do not apply to Durable Objects, and `migrate()` skips already-applied matching rows. Keep `reylo.lock`, file names, and order when editing the SQL for new or lagging objects. Refresh checksums on a new disposable file:
+- **Pending migrations and schema SQL.** Reylo refuses NUL bytes and unbound SQLite parameters before it applies a migration or checks `schema.sql`. That goes for the CLI, app clients, and Durable Objects. Write literal values or `NULL` instead.
+- **Already-applied migrations.** Don't edit or rerun one in place. Replaying it fails. Inspect the affected rows, and restore from a backup first if you need to. Then reset the history with the `init` and `history push` steps above. If the live schema is empty, `init` writes no `init.sql`, so run `history push` on that source database too. Keep pending files and seed rows separately. The `init` command records only the schema, and repairs no data.
+- **Durable Objects.** The CLI's `init` and `history push` don't work on a Durable Object, and `migrate()` skips a migration the object already ran, if its history row matches. Edit the SQL for new or lagging objects, but keep `reylo.lock`, the file names, and their order. Refresh the checksums on a new, throwaway file:
 
   ```bash
   reylo migrate dev \
     --url sqlite:./fresh-recovery.db
   ```
 
-  Commit the files and lock, then rebuild. Only already-applied objects need history reconciliation. Verify the schema and repair data separately first, then update `__reylo_migrations` once before `migrate()` inside `ctx.storage.transactionSync`. Check that `__reylo_migrations` exists, bind values, and replace `sql` only when `name` and the old `sql` both match. Never blindly overwrite history or rerun the applied statement.
+  Commit the files and the lock, then rebuild. Only objects that already applied the migration need their history fixed. Verify the schema and repair the data first. Then update `__reylo_migrations` once, before `migrate()`, inside `ctx.storage.transactionSync`. Check that `__reylo_migrations` exists, bind values, and replace `sql` only where `name` and the old `sql` both match. Never overwrite history without that check, and never rerun the applied statement.
 
 ### Foreign keys and referencing tables
 
-Dropping a referenced table while `PRAGMA foreign_keys = ON` deletes its rows and fires cascading actions. To keep those rows, Reylo rebuilds referencing tables alongside the rebuilt parent.
+With `PRAGMA foreign_keys = ON`, dropping a referenced table deletes its rows and fires cascading actions. To keep your rows, Reylo rebuilds the referencing tables together with the parent.
 
 Add a `CHECK` constraint to a parent table referenced with `ON DELETE CASCADE`:
 
@@ -217,11 +217,11 @@ alter table new_users rename to users;
 alter table new_posts rename to posts;
 ```
 
-This order keeps every row even where `PRAGMA foreign_keys = ON` cannot be disabled, such as Cloudflare Durable Objects. When rebuilt tables reference each other in a cycle, Reylo adds `pragma defer_foreign_keys = on;` so checks wait for commit. It does the same when a table you remove still references a rebuilt one with a key that would block the drop, and drops both together.
+This order keeps every row, even where `PRAGMA foreign_keys = ON` can't be turned off, as on Cloudflare Durable Objects. If rebuilt tables reference each other in a cycle, Reylo adds `pragma defer_foreign_keys = on;`, so checks wait for the commit. It does the same if a table you remove still references a rebuilt one with a key that would block the drop. It then drops both together.
 
 ### Lossy type changes
 
-SQLite's flexible typing keeps most column type changes lossless. Only changing `TEXT`, `BLOB`, or untyped columns to a numeric type loses values.
+Most column type changes lose nothing on SQLite. Only changing a `TEXT`, `BLOB`, or untyped column to a numeric type loses values.
 
 Changing `users.code` from `text` to `integer` is refused until you confirm with `--drop`:
 
@@ -234,11 +234,11 @@ $ reylo migrate new numeric_code
 Nothing was changed.
 ```
 
-Column drops, table drops, and ambiguous renames follow the standard [`--drop`](/docs/migrate/usage#drops) and [`--rename`](/docs/migrate/usage#column-renames) flags. SQLite never asks for `--blocking`.
+Column drops, table drops, and ambiguous renames take the usual [`--drop`](/docs/migrate/usage#drops) and [`--rename`](/docs/migrate/usage#column-renames) flags. SQLite never asks for `--blocking`.
 
 ## Schema <code className="dk-aside">schema.sql</code> [#schema-schemasql]
 
-Model your entire SQLite database in `reylo/schema.sql`. Reylo Migrate compares and migrates:
+Declare your whole database in `reylo/schema.sql`. Reylo Migrate compares and migrates:
 
 - Tables, columns, and primary keys
 - Column and table constraints including `UNIQUE`, `CHECK`, and `FOREIGN KEY`
@@ -266,11 +266,11 @@ create table settings (
 ) strict, without rowid;
 ```
 
-Toggling `STRICT` or `WITHOUT ROWID` on an existing table triggers a table rebuild.
+Changing `STRICT` or `WITHOUT ROWID` on an existing table rebuilds it.
 
 ### Generated columns and indexes
 
-Use `VIRTUAL` and `STORED` generated columns beside partial and expression indexes:
+Declare generated columns, `VIRTUAL` or `STORED`, and partial and expression indexes:
 
 ```sql title="reylo/schema.sql"
 create table line_items (
@@ -284,11 +284,11 @@ create unique index users_email_lower on users (lower(email));
 create index users_admins on users (id) where role = 'admin';
 ```
 
-Table rebuilds skip generated columns in `insert … select` statements, letting SQLite recompute every value.
+A table rebuild leaves generated columns out of its `insert … select`. SQLite computes them again.
 
 ### Views, triggers, and virtual tables
 
-Declare views, triggers, and full-text virtual tables alongside your base tables:
+Declare views, triggers, and full-text virtual tables beside your tables:
 
 ```sql title="reylo/schema.sql"
 create table notes (
@@ -310,13 +310,13 @@ create trigger notes_ai after insert on notes begin
 end;
 ```
 
-External-content FTS4 and FTS5 tables (`content='notes'`) recreate without dropping source rows. Reylo appends `insert into notes_fts (notes_fts) values ('rebuild');` when creating or changing the index. It also appends that statement when a rebuild of `notes` changes indexed columns or keys.
+Recreating an external-content FTS4 or FTS5 table (`content='notes'`) drops no source rows. When Reylo creates or changes the index, it adds `insert into notes_fts (notes_fts) values ('rebuild');`. It adds the same statement when a rebuild of `notes` changes indexed columns or keys.
 
-Standalone virtual tables and contentless FTS tables (`content=''`) hold their own data. Changing one drops and recreates it, so Reylo refuses until you pass `--drop`. Internal shadow tables like `notes_fts_data` and `notes_fts_idx` are ignored automatically.
+Standalone virtual tables and contentless FTS tables (`content=''`) hold their own data. Changing one drops and recreates it, so Reylo refuses until you pass `--drop`. Reylo ignores internal shadow tables, like `notes_fts_data` and `notes_fts_idx`.
 
 ### Ignored tables
 
-Reylo Migrate ignores internal and platform-managed tables in every comparison, diff, and wipe:
+Reylo Migrate ignores these in every comparison, diff, and wipe:
 
 | Tool or platform | Ignored objects |
 | --- | --- |
@@ -326,24 +326,24 @@ Reylo Migrate ignores internal and platform-managed tables in every comparison, 
 | Turso engine and libSQL | `__turso_internal_*` tables, `using backing_btree` indexes, and libSQL vector shadow tables |
 | Wrangler and other tools | `d1_migrations`, custom `migrations_table` tables, and other migration tools' history tables |
 
-Add custom ignored tables under [`migrate.exclude`](/docs/configuration#migrateexclude) in `.reylo.yaml`.
+To ignore other tables, list them under [`migrate.exclude`](/docs/configuration#migrateexclude) in `.reylo.yaml`.
 
 ## Transactions, locking, and shadows
 
-SQLite migrations run inside write transactions and test pending changes against in-memory shadow databases.
+Migrations run in write transactions. Reylo tests pending changes on in-memory shadow databases.
 
 ### Write locking and foreign keys
 
-Each SQLite migration applies atomically with its `__reylo_migrations` history row:
+Each migration applies together with its `__reylo_migrations` history row, or not at all:
 
 - **Write locking.** Every transaction opens with `BEGIN IMMEDIATE` and retries on `SQLITE_BUSY` for up to ten minutes.
-- **Foreign key checks.** Standard runs turn `PRAGMA foreign_keys` off outside the transaction, verify rows with `PRAGMA foreign_key_check` before commit, and restore the prior setting afterward.
-- **Atomic rollbacks.** Any failing statement or foreign key violation rolls back both the schema change and its history row.
-- **Concurrent runs.** CLI runs on one machine coordinate with a lock file. Concurrent app starts re-check `__reylo_migrations` under the write lock so each migration runs once.
+- **Foreign key checks.** A standard run turns `PRAGMA foreign_keys` off outside the transaction. It checks rows with `PRAGMA foreign_key_check` before the commit, then restores your setting.
+- **Atomic rollbacks.** A failing statement or a foreign key violation rolls back both the schema change and its history row.
+- **Concurrent runs.** CLI runs on one machine take turns through a lock file. Apps that start together check `__reylo_migrations` again under the write lock, so each migration runs once.
 
 ### In-memory shadow databases
 
-Commands like `reylo migrate new`, `reylo migrate dev`, and `reylo migrate deploy --dry-run` open shadow databases in memory. They need no extra server, no disk cleanup, and no extra database permissions.
+Commands like `reylo migrate new`, `reylo migrate dev`, and `reylo migrate deploy --dry-run` open shadow databases in memory. They need no extra server, cleanup, or permissions.
 
 Run `--dry-run` in CI before deploying:
 
@@ -355,15 +355,15 @@ $ reylo migrate deploy --dry-run --url sqlite:./prod.db
     · 20261104140347_add_bio.sql
 ```
 
-A dry run verifies schema drift against the replayed history and checks `reylo/schema.sql` and `reylo.lock`. It also counts live rows in any table or column a pending migration drops.
+A dry run compares your database's schema with its replayed history, and checks `reylo/schema.sql` and `reylo.lock`. It also counts the live rows in any table or column a pending migration drops.
 
-Pass a build or type-check command after `--` to check code against the post-migration schema:
+To check your code against the schema the deploy leaves, put a build or type-check command after `--`:
 
 ```sh
 reylo migrate deploy --dry-run -- next build
 ```
 
-Reylo copies the post-migration in-memory shadow to a temporary file for your command, then removes it.
+Reylo copies the in-memory shadow, with the migrations applied, to a temporary file for your command, then removes it.
 
 ### Rollback-safe deploys
 
@@ -374,18 +374,18 @@ $ reylo migrate deploy
 ! This database ran a migration these files don't have (20261201110000_add_bio.sql), so nothing will run
 ```
 
-This lets older application releases start during a rollback without failing startup. A split history or an edited migration is still refused.
+So an older release still starts during a rollback. A split history or an edited migration is still refused.
 
 ### SQLite configuration
 
-Use [`migrate.schema`](/docs/configuration#migrateschema) in `.reylo.yaml` to read your SQLite schema from a command instead of `reylo/schema.sql`:
+To read your schema from a command instead of `reylo/schema.sql`, set [`migrate.schema`](/docs/configuration#migrateschema) in `.reylo.yaml`:
 
 ```yaml title=".reylo.yaml"
 migrate:
   schema: $(cat schema/tables.sql schema/views.sql)
 ```
 
-Use [`migrate.exclude`](/docs/configuration#migrateexclude) to omit unmanaged tables or views from every comparison and wipe:
+To leave tables or views out of every comparison and wipe, list them under [`migrate.exclude`](/docs/configuration#migrateexclude):
 
 ```yaml title=".reylo.yaml"
 migrate:
@@ -393,15 +393,15 @@ migrate:
     tables: [sync_state, cache_*]
 ```
 
-Only `tables` is valid under `migrate.exclude` on SQLite. It matches tables, views, and virtual shadow tables. Listing `triggers` is refused because table rebuilds drop and recreate triggers, so Reylo must track every trigger.
+On SQLite, `migrate.exclude` only takes `tables`. It matches tables, views, and virtual shadow tables. Listing `triggers` is refused. Table rebuilds drop and recreate triggers, so Reylo must track every one.
 
 ## Programmatic API [preview]
 
-Run locked migrations straight from your TypeScript code at app startup.
+Run your locked migrations from your TypeScript code as your app starts.
 
 ### In-process WebAssembly deploys
 
-Pass your app's SQLite connection to `migrate(db)` to run `reylo migrate deploy` in-process via WebAssembly:
+Pass your app's connection to `migrate(db)` to run the deploy inside your app, through WebAssembly:
 
 ```ts tab="better-sqlite3"
 import Database from "better-sqlite3";
@@ -435,11 +435,11 @@ const db = await connect("app.db");
 const ran = await migrate(db);
 ```
 
-It runs on Node, Bun, and Deno without the `reylo` CLI binary. It also supports `@tursodatabase/database/compat` and resolves to the applied migration names.
+It runs on Node, Bun, and Deno, without the `reylo` binary. It also takes `@tursodatabase/database/compat`. It resolves to the names of the migrations it applied.
 
 ### Bundler integration
 
-Reylo's bundler plugins embed your locked migrations directly into your app bundle when you call `migrate(db)` or `migrate(ctx.storage)`:
+When you call `migrate(db)` or `migrate(ctx.storage)`, Reylo's bundler plugins embed your locked migrations in your app's bundle:
 
 ```ts title="vite.config.ts"
 import { defineConfig } from "vite";
@@ -450,7 +450,7 @@ export default defineConfig({
 });
 ```
 
-Every supported bundler embeds migrations through its Reylo plugin:
+Each supported bundler has a Reylo plugin:
 
 | Bundler | Plugin |
 | --- | --- |
@@ -466,7 +466,7 @@ Unbundled apps read `reylo/` from disk at startup.
 
 ### CLI-backed deploys
 
-Call `migrate()` or `migrate({ url })` to run the `reylo` CLI binary directly:
+To run the `reylo` CLI instead, call `migrate()` or `migrate({ url })`:
 
 ```ts title="deploy.ts"
 import { migrate } from "reylo";
@@ -478,11 +478,11 @@ await migrate();
 await migrate({ url: process.env.TURSO_DATABASE_URL });
 ```
 
-CLI-backed calls read `reylo/` from disk and require `reylo` and its platform binary package beside your app.
+These read `reylo/` from disk. They need `reylo` and its platform's binary package beside your app.
 
 ## Turso, D1, and Durable Objects
 
-Reylo Migrate works across Cloudflare Durable Objects, Cloudflare D1, and Turso.
+Reylo Migrate also works on Cloudflare Durable Objects, Cloudflare D1, and Turso.
 
 ### Cloudflare Durable Objects
 
@@ -500,7 +500,7 @@ export class Board extends DurableObject {
 }
 ```
 
-The [Durable Objects](/docs/durable-objects#migrations) overload runs synchronously and returns the applied migration names. Reylo's Vite and esbuild plugins bundle your locked migrations automatically. Generated rebuilds rebuild referencing tables together.
+On [Durable Objects](/docs/durable-objects#migrations), it runs synchronously and returns the names of the migrations it applied. Reylo's Vite and esbuild plugins bundle your locked migrations. Rebuilding a table also rebuilds the tables that reference it.
 
 ### Cloudflare D1
 
@@ -521,7 +521,7 @@ Apply them with Wrangler:
 wrangler d1 migrations apply DB --remote
 ```
 
-Reylo ignores `d1_migrations` and `_cf_*` tables when comparing schemas. Existing D1 databases need `init.sql` recorded in `d1_migrations` before the first [Wrangler deploy](/docs/d1#migrations).
+Reylo ignores the `d1_migrations` and `_cf_*` tables when it compares schemas. On an existing D1 database, record `init.sql` in `d1_migrations` before the first [Wrangler deploy](/docs/d1#migrations).
 
 ### Turso Cloud and Turso's engine
 
@@ -531,6 +531,6 @@ Deploy directly to Turso Cloud over its `libsql://` URL:
 npx reylo migrate deploy --url "libsql://app-acme.turso.io?authToken=$TURSO_AUTH_TOKEN"
 ```
 
-Turso Cloud and projects using libSQL-only SQL run in-memory shadows on libSQL's own engine. That includes vector indexes and `alter table … alter column`.
+On Turso Cloud, or with libSQL-only SQL, shadows run in memory on libSQL's own engine. That SQL includes vector indexes and `alter table … alter column`.
 
-Projects using `@tursodatabase/database` and `using fts` indexes run shadows through your installed [Turso engine](/docs/turso#migrations). Deploy them at startup with `await migrate(db)`.
+With `@tursodatabase/database` and `using fts` indexes, shadows run on the [Turso engine](/docs/turso#migrations) you installed. Deploy as your app starts, with `await migrate(db)`.

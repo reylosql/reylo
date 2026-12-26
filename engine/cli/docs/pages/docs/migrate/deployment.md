@@ -2,7 +2,7 @@
 
 > Deploy Reylo Migrate on Vercel, Render, Kubernetes, Railway, Fly.io, and managed database platforms.
 
-Run `reylo migrate deploy` in your host's pre-deploy or release hook before new application instances take traffic ([deploying workflow](https://reylo.dev/docs/migrate/usage#deploying)).
+Run `reylo migrate deploy` in your host's pre-deploy or release hook, before new instances take traffic ([deploying workflow](https://reylo.dev/docs/migrate/usage#deploying)).
 
 ## Hosting platforms
 
@@ -16,7 +16,7 @@ Pick your hosting platform for its release hook, build setup, and container imag
 
 ## Database platforms
 
-These managed databases have platform-specific migration connections, shadow setups, or embedded runners:
+These managed databases have their own connection, shadow setup, or embedded runner:
 
   - **[Aurora DSQL](https://reylo.dev/docs/aurora-dsql#migrations)** (preview): Ephemeral shadow clusters, IAM auth tokens, and releasing interrupted runs.
   - **[Prisma Postgres](https://reylo.dev/docs/prisma-postgres#migrations)**: Direct connection strings, shadow databases, and platform-owned schemas.
@@ -27,7 +27,7 @@ These managed databases have platform-specific migration connections, shadow set
 
 ## General deploy sequence
 
-On any other host, test on a shadow in CI before deploying and verify afterward:
+On any other host, test on a shadow database in CI, deploy, then check the result:
 
 ```sh
 # in CI, before deploying

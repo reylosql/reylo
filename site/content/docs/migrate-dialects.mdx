@@ -15,22 +15,22 @@ description: Databases supported by Reylo Migrate, with dedicated guides for Pos
 
 Diff Postgres objects in `schema.sql` and run non-blocking migrations in production ([Postgres guide](/docs/migrate/postgres)):
 
-- **Non-blocking DDL:** Builds indexes with `concurrently` and splits new constraints into `not valid` plus `validate`.
-- **Full object coverage:** Tracks custom types, materialized views, and partitions. Diffs triggers, RLS policies, and grants too.
-- **Safe deploys:** Refreshes planner statistics on retyped columns and serializes deploys with advisory locks.
+- **Non-blocking DDL:** Builds indexes with `concurrently`. Splits a new constraint into `not valid`, then `validate`.
+- **Full object coverage:** Custom types, materialized views, partitions, triggers, RLS policies, and grants.
+- **Safe deploys:** Refreshes planner statistics on retyped columns. An advisory lock makes deploys take turns.
 
 ## MySQL
 
-Catch write-blocking table copies early and keep implicit-commit DDL safe on deploy ([MySQL guide](/docs/migrate/mysql)):
+Catch table copies that block writes before you deploy them ([MySQL guide](/docs/migrate/mysql)):
 
-- **Copy and lock guards:** Probes `LOCK=NONE` and `LOCK=SHARED` on a shadow database and requires `--blocking` for table copies.
-- **Full object coverage:** Tracks table options, `CHECK` constraints, and generated columns. Diffs triggers, routines, and scheduled events too.
-- **Safe deploys:** Runs `ALTER TABLE` in strict mode and swaps triggers under `LOCK TABLES`.
+- **Copy and lock guards:** Tries `LOCK=NONE` and `LOCK=SHARED` on a shadow database. A table copy that blocks writes needs `--blocking`.
+- **Full object coverage:** Table options, `CHECK` constraints, generated columns, triggers, routines, and scheduled events.
+- **Safe deploys:** Runs `ALTER TABLE` in strict mode. Swaps triggers under `LOCK TABLES`.
 
 ## SQLite
 
-Generate foreign-key-safe table rebuilds and test changes against in-memory shadow databases ([SQLite guide](/docs/migrate/sqlite)):
+Rebuild tables safely with foreign keys on, and test changes in memory ([SQLite guide](/docs/migrate/sqlite)):
 
-- **Safe table rebuilds:** Rebuilds tables and referencing tables together while keeping rows, `rowid`, and dependent objects intact.
-- **SQLite-native DDL:** Tracks `STRICT` and `WITHOUT ROWID` tables alongside generated columns, partial indexes, and FTS5 virtual tables.
-- **In-process and edge deploys:** Uses `BEGIN IMMEDIATE` write locking and embeds via WebAssembly for local files, Turso, and Durable Objects.
+- **Safe table rebuilds:** Rebuilds a table together with the tables that reference it. Rows, `rowid`, and dependent objects stay intact.
+- **SQLite-native DDL:** Tracks `STRICT` and `WITHOUT ROWID` tables, generated columns, partial indexes, and FTS5 virtual tables.
+- **In-process and edge deploys:** Locks with `BEGIN IMMEDIATE`. Runs inside your app, on local files, Turso, and Durable Objects.
