@@ -8,8 +8,8 @@ import { documents, driverZone, read, refuseZoneless, written, type Fields } fro
 export type Handle = { run(query: any, params?: any): any; transaction?(f: (tx: any) => any): any };
 type Runner = Pick<Handle, "run">;
 
-/** What a handle keeps for this package: its driver's adapter and its client (reylo's src/adapter.ts). */
-type On = readonly [kind: { driver: { dialect: string; label: string; run?: unknown }; begin?: unknown; say?: (client: any, sql: string) => unknown }, client: any];
+/** What a handle keeps for this package: its driver's adapter (reylo's src/adapter.ts). */
+type On = { readonly driver: { readonly dialect: string; readonly label: string }; readonly begin?: unknown };
 
 /** SQL Server's compiler, with its placeholders under the names Reylo binds. */
 class SqlserverQueryCompiler extends MssqlQueryCompiler {
@@ -18,7 +18,7 @@ class SqlserverQueryCompiler extends MssqlQueryCompiler {
   }
 }
 
-/** Kysely runs one statement at a time on SQLite, for a client with one connection that answers at once. Any other client, over HTTP or with an order of its own, needs no turn: on a Worker, a request that ends while it holds one would keep every later request waiting. */
+/** Kysely gives SQLite's statements one turn each, for a connection a transaction may hold. Reylo keeps that order itself where a client needs one, and on a Worker a request that ends while it holds the turn would keep every later one waiting. */
 class SqliteClientAdapter extends SqliteAdapter {
   override get supportsMultipleConnections(): boolean {
     return true;
@@ -29,7 +29,7 @@ class SqliteClientAdapter extends SqliteAdapter {
 const DATABASES = {
   postgres: { type: "postgres", createAdapter: () => new PostgresAdapter(), createQueryCompiler: () => new PostgresQueryCompiler(), createIntrospector: (db) => new PostgresIntrospector(db) },
   mysql: { type: "mysql", createAdapter: () => new MysqlAdapter(), createQueryCompiler: () => new MysqlQueryCompiler(), createIntrospector: (db) => new MysqlIntrospector(db) },
-  sqlite: { type: "sqlite", createAdapter: () => new SqliteAdapter(), createQueryCompiler: () => new SqliteQueryCompiler(), createIntrospector: (db) => new SqliteIntrospector(db) },
+  sqlite: { type: "sqlite", createAdapter: () => new SqliteClientAdapter(), createQueryCompiler: () => new SqliteQueryCompiler(), createIntrospector: (db) => new SqliteIntrospector(db) },
   sqlserver: { type: "mssql", createAdapter: () => new MssqlAdapter(), createQueryCompiler: () => new SqlserverQueryCompiler(), createIntrospector: (db) => new MssqlIntrospector(db) },
 } satisfies Record<string, Omit<Dialect, "createDriver"> & { type: "postgres" | "mysql" | "sqlite" | "mssql" }>;
 export type Database = keyof typeof DATABASES;
@@ -38,10 +38,12 @@ export type Database = keyof typeof DATABASES;
 export type Target = {
   readonly database: Database;
   readonly type: (typeof DATABASES)[Database]["type"];
-  /** Whether a transaction can stay open while Better Auth works: not over HTTP (D1, `neon()`), nor in a Durable Object, whose transactions take no promise. */
+  /**
+   * Whether a transaction can stay open while Better Auth works: not over HTTP (D1, `neon()`), nor on a
+   * SQLite client that answers at once. That one has one connection and can keep nothing waiting, so
+   * what the app writes meanwhile, for any other request, would be undone with a sign-up that fails.
+   */
   readonly transacts: boolean;
-  /** A statement of a transaction's own, on a client that answers at once. Reylo's transactions take no promise there, so these are opened in SQL. */
-  readonly say?: ((sql: string) => unknown) | undefined;
   /** Whether Better Auth may have run on the driver's client itself and left dates in the zone the driver writes one in. */
   readonly mysql2: boolean;
   /** The time zone of a date whose text names none, once it is known. */
@@ -51,40 +53,23 @@ export type Target = {
 export function targetOf(db: Handle): Target {
   const on = (db as { "~on"?: On } | undefined)?.["~on"];
   if (!on) throw new TypeError(typeof db?.run === "function" ? "This reylo is older than @reylosql/better-auth needs: install the same version of both." : "reyloAdapter() takes what reylo() returns: reyloAdapter(reylo(pool)).");
-  const [{ driver, begin, say }, client] = on, database = driver.dialect as Database;
+  const { driver, begin } = on, database = driver.dialect as Database;
   if (!DATABASES[database]) throw new TypeError(`Better Auth does not run on ${driver.dialect}: pass a reylo() on Postgres, MySQL, SQLite or SQL Server.`);
-  return { database, type: DATABASES[database].type, transacts: !!(driver.run ? begin : say), say: say && ((sql) => say(client, sql)), mysql2: driver.label.includes("mysql2") };
+  return { database, type: DATABASES[database].type, transacts: !!begin, mysql2: driver.label.includes("mysql2") };
 }
 
 /** Kysely's dialect on `db`. `held` says that `db` is a transaction already, so that one opened inside it is part of it. */
-export const dialectOn = (target: Target, db: Handle, fields: Fields = new Map(), held = false): Dialect => ({
-  ...DATABASES[target.database],
-  ...(target.database === "sqlite" && !target.say && { createAdapter: () => new SqliteClientAdapter() }),
-  createDriver: () => new ReyloDriver(target, db, fields, held),
-});
+export const dialectOn = (target: Target, db: Handle, fields: Fields = new Map(), held = false): Dialect => ({ ...DATABASES[target.database], createDriver: () => new ReyloDriver(target, db, fields, held) });
 
 /** Each placeholder's place in a statement Kysely wrote, past its names and its strings, for a driver that writes the values into the text. */
 const marksOf = (sql: string) => [...sql.matchAll(/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|(\?|\$\d+|@p_\d+)/g)].flatMap((m) => (m[1] ? [[m.index, m.index + m[0].length] as const] : []));
 
 const ROLLBACK = Symbol();
 
-/** Whether SQLite has undone the transaction by itself, as on a full disk: it then takes a `begin`, which it refuses inside one. */
-function undone(say: (sql: string) => unknown): boolean {
-  try {
-    say("begin");
-    say("rollback");
-  } catch (error) {
-    return !/within a transaction/.test((error as Error)?.message);
-  }
-  return true;
-}
-
 class Connection implements DatabaseConnection {
   /** The handle, or its transaction while one is open. */
   on: Runner;
   end?: { commit(): unknown; rollback(): unknown } | undefined;
-  /** The error SQLite undid the transaction with. */
-  lost?: { readonly cause: unknown } | undefined;
   readonly driver: ReyloDriver;
   /** The last statement on the connection: MySQL's takes two, which another would come between. */
   last: Promise<unknown> = Promise.resolve();
@@ -95,19 +80,11 @@ class Connection implements DatabaseConnection {
   }
 
   async executeQuery<R>(compiled: CompiledQuery): Promise<QueryResult<R>> {
-    const { say } = this.driver.target;
-    // Outside the transaction, what follows would commit by itself.
-    if (this.lost) throw new Error("SQLite rolled this transaction back when a statement in it failed.", this.lost);
-    try {
-      if (this.driver.target.database !== "mysql" || !(this.end || this.driver.held)) return await this.#run(compiled);
-      // One transaction is one connection, which each Connection on a held handle shares.
-      const connection = this.driver.held ? this.driver : this, turn = connection.last.then(() => this.#run(compiled));
-      connection.last = turn.catch(() => {});
-      return await turn;
-    } catch (error) {
-      if (say && this.end && undone(say)) this.lost = { cause: error };
-      throw error;
-    }
+    if (this.driver.target.database !== "mysql" || !(this.end || this.driver.held)) return this.#run(compiled);
+    // One transaction is one connection, which each Connection on a held handle shares.
+    const connection = this.driver.held ? this.driver : this, turn = connection.last.then(() => this.#run(compiled));
+    connection.last = turn.catch(() => {});
+    return turn;
   }
 
   async #run({ sql, parameters, query }: CompiledQuery): Promise<QueryResult<any>> {
@@ -191,13 +168,8 @@ class ReyloDriver implements Driver {
   async releaseConnection() {}
 
   async beginTransaction(connection: DatabaseConnection) {
-    const c = connection as Connection, { say } = this.target;
+    const c = connection as Connection;
     if (this.held) return;
-    if (say) {
-      say("begin immediate");
-      c.end = { commit: () => say("commit"), rollback: () => say("rollback") };
-      return;
-    }
     await new Promise<void>((began, failed) => {
       const done: Promise<unknown> = this.db.transaction!((tx) => {
         c.on = tx;
@@ -223,18 +195,11 @@ class ReyloDriver implements Driver {
     return this.#end(c as Connection, "rollback");
   }
 
-  /** Ends the transaction, unless a commit that failed or SQLite itself has ended it already. */
+  /** Ends the transaction, unless a commit that failed has ended it already. */
   async #end(c: Connection, how: "commit" | "rollback") {
-    const { end, lost } = c, { say } = this.target;
-    if (how === "commit" && lost) throw new Error("SQLite rolled this transaction back when a statement in it failed.", lost);
-    try {
-      if (!say) c.end = undefined;
-      if (!lost) await end?.[how]();
-    } catch (error) {
-      if (say && how === "commit" && undone(say)) c.lost = { cause: error };
-      throw error;
-    }
-    c.end = c.lost = undefined;
+    const { end } = c;
+    c.end = undefined;
+    await end?.[how]();
     c.on = this.db;
   }
 }

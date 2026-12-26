@@ -116,6 +116,8 @@ create table projects (
   "ownerId" text not null references "user" (id) on delete cascade,
   name text not null
 );
+
+create index on projects ("ownerId");
 ```
 
 Write the migration and run it:
@@ -240,5 +242,6 @@ NODE_OPTIONS="--import reylo/register" npx auth@latest generate
 
 Better Auth signs a user up in one transaction. These drivers can't hold one open, so a sign-up that fails part-way can leave its user behind:
 
+- Synchronous SQLite drivers, such as `better-sqlite3` and `node:sqlite`
 - Cloudflare D1 and Durable Objects
 - Neon's `neon()` function

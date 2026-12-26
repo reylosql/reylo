@@ -101,7 +101,6 @@ const CLIENTS: Record<string, () => Promise<{ db: Handle; exec: (sql: string) =>
     const client = createClient({ url: `file:${join(mkdtempSync(join(tmpdir(), "ba-flow-")), "a.db")}` });
     return { db: onLibsql(client), exec: (sql) => client.executeMultiple(sql) };
   },
-  // Neither keeps a transaction open between statements.
   async "a Durable Object"() {
     const file = new DatabaseSync(":memory:");
     const storage = {
@@ -298,46 +297,29 @@ test("a list is stored as one, on a driver that writes documents itself", { time
   }
 });
 
-test("a transaction SQLite undoes by itself stays undone, and its error is the one thrown", async () => {
+test("a sign-up that fails takes nothing of another request's with it, on a connection both share", async () => {
   const { db, exec } = await CLIENTS["node:sqlite"]!();
-  await exec(`${await schemaOf(options, db)}; create trigger full before insert on "session" begin select raise(rollback, 'disk is full'); end`);
-  const { adapter } = await betterAuth({ ...options, database: reyloAdapter(db) }).$context;
-  const now = new Date();
-  const user = (trx: Pick<typeof adapter, "create">, email: string) => trx.create<{ id: string }>({ model: "user", data: { name: "a", email, emailVerified: false, createdAt: now, updatedAt: now } });
-  const session = (trx: Pick<typeof adapter, "create">, userId: string) => trx.create({ model: "session", data: { userId, token: "t", expiresAt: now, createdAt: now, updatedAt: now } });
-  await expect(adapter.transaction(async (trx) => session(trx, (await user(trx, "a@example.com")).id))).rejects.toThrow("disk is full");
-  await expect(adapter.transaction(async (trx) => {
-    await session(trx, (await user(trx, "b@example.com")).id).catch(() => {});
-    await user(trx, "c@example.com");
-  })).rejects.toThrow("SQLite rolled this transaction back");
-  await expect(adapter.transaction(async (trx) => void (await session(trx, (await user(trx, "d@example.com")).id).catch(() => {})))).rejects.toThrow("SQLite rolled this transaction back");
-  expect(await users(db)).toBe(0);
-  await adapter.transaction((trx) => user(trx, "e@example.com"));
-  expect(await users(db)).toBe(1);
+  await exec(`${await schemaOf(options, db)} create table orders (id integer primary key)`);
+  const order = define(db, "insert into orders (id) values (1)", [], "none");
+  // Another request's write, while the sign-up is part-way.
+  const before = async () => {
+    db.run(order);
+    throw new Error("no account");
+  };
+  const auth = betterAuth({ ...options, database: reyloAdapter(db), databaseHooks: { account: { create: { before } } } });
+  await expect(auth.api.signUpEmail(person("a@example.com"))).rejects.toThrow();
+  expect(db.run(define(db, "select count(*) as n from orders"))).toEqual({ n: 1 });
 });
 
-test("a commit SQLite fails and undoes keeps its error", async () => {
-  const file = new DatabaseSync(":memory:"), exec = file.exec.bind(file);
-  file.exec(await schemaOf(options, onNode(file)));
-  const { adapter } = await betterAuth({ ...options, database: reyloAdapter(onNode(file)) }).$context;
-  file.exec = (sql) => (sql === "commit" ? (exec("rollback"), (() => { throw new Error("disk I/O error"); })()) : exec(sql));
-  const user = { model: "user", data: { name: "a", email: "a@example.com", emailVerified: false, createdAt: new Date(), updatedAt: new Date() } };
-  await expect(adapter.transaction((trx) => trx.create(user))).rejects.toThrow("disk I/O error");
-  file.exec = exec;
-  await adapter.transaction((trx) => trx.create(user));
-  expect(await users(onNode(file))).toBe(1);
-});
-
-test("a statement waits its turn only on a connection that answers at once", async () => {
-  const turns = async (db: Handle) => dialectOn(targetOf(db), db).createAdapter().supportsMultipleConnections;
-  expect(await turns((await CLIENTS["node:sqlite"]!()).db)).toBe(false);
-  expect(await turns((await CLIENTS.libsql!()).db)).toBe(true);
-  expect(await turns(onD1({ prepare() {}, batch() {}, exec() {} } as never))).toBe(true);
+test("no statement on SQLite waits for one of another request's", async () => {
+  for (const db of [(await CLIENTS["node:sqlite"]!()).db, (await CLIENTS.libsql!()).db, onD1({ prepare() {}, batch() {}, exec() {} } as never)]) {
+    expect(dialectOn(targetOf(db), db).createAdapter().supportsMultipleConnections).toBe(true);
+  }
 });
 
 test("refuses what it can't run on", () => {
   expect(() => reyloAdapter(new pg.Pool() as never)).toThrow("reyloAdapter() takes what reylo() returns");
   expect(() => reyloAdapter({ run() {} })).toThrow("install the same version of both");
   expect(() => reyloAdapter(onClickhouse({ query() {}, command() {}, insert() {}, exec() {} } as never) as never)).toThrow("Better Auth does not run on clickhouse");
-  expect(targetOf(onD1({ prepare() {}, batch() {}, exec() {} } as never)).transacts).toBe(false);
+  for (const db of [onD1({ prepare() {}, batch() {}, exec() {} } as never), onNode(new DatabaseSync(":memory:"))]) expect(targetOf(db).transacts).toBe(false);
 });

@@ -107,7 +107,7 @@ test("reads which tables the file makes as Postgres does", async () => {
 
 test("refuses a file it can't add to, saying what to do", async () => {
   const core = await all();
-  await expect(generated({}, core, "")).rejects.toThrow("has user.name, which the database lacks");
+  await expect(generated({}, core, "")).rejects.toThrow("has user.id, which the database lacks");
   await expect(generated({}, undefined, "create table orders (id int)")).rejects.toThrow("reylo migrate init");
   expect(await generated({}, undefined, "")).toContain('create table "user"');
   await expect(generated({}, Uint8Array.of(0x2d, 0x2d, 0xe9, 0x0a), "")).rejects.toThrow("is not UTF-8");
@@ -124,6 +124,17 @@ test("refuses a table the file and the database disagree on", async () => {
   const misleading = `${core}create table handles (username text); -- username\ncomment on table "user" is 'username';\n`;
   await expect(generated(named, misleading, withNames)).rejects.toThrow("The database has user.username, which");
   expect((await generated(named, misleading, `${core}create table handles (username text);`)).match(/^alter table .*$/gm)).toEqual(['alter table "user" add column "username" text;', 'alter table "user" add column "displayUsername" text;']);
+});
+
+test("tells a column from the words around it", async () => {
+  const core = await all(), texts = { user: { additionalFields: { text: { type: "string", required: false }, key: { type: "string", required: false } } } };
+  expect((await generated(texts, core, core)).match(/^alter table .*$/gm)).toEqual(['alter table "user" add column "text" text;', 'alter table "user" add column "key" text;']);
+  // Better Auth adds the primary key of itself, beside the fields it names.
+  await expect(generated({}, core.replace(/(create table "user" \()\n {2}"id"[^\n]*/, "$1"), core)).rejects.toThrow("The database has user.id, which");
+});
+
+test("refuses tables in a schema of their own, which Better Auth can't read back", async () => {
+  await expect(generated({ user: { modelName: "auth.user" } }, "create schema auth;\n", "")).rejects.toThrow("can't find auth.user in the database");
 });
 
 test("a table of the same name in another schema is another table", async () => {

@@ -40,16 +40,13 @@ export async function schemaFile(file: string, auth: BetterAuthOptions, target: 
 
   const statements = bare(before, database).split(/;|^\s*go\s*$/im), made = new Set<string>();
   for (const [table, columns] of every.tables) {
+    if (table.includes(".")) throw said(`Better Auth looks for a table by its name alone, so it can't find ${table} in the database to tell what it lacks. Keep its tables in the database's default schema, or write them to ${file} by hand.`);
     const own = statements.filter((sql) => names(sql, table, schema, database));
     if (!own.some((sql) => /^\s*create\b/i.test(sql))) continue;
     made.add(table);
-    if (table.includes(".")) {
-      console.warn(`Better Auth looks for a table by its name alone, so what ${table} lacks can't be told: add what a plugin needs of it to ${file} by hand.`);
-      continue;
-    }
-    const missing = now.created.has(table) ? undefined : (now.tables.get(table) ?? []);
-    for (const column of columns) {
-      const inFile = own.some((sql) => new RegExp(String.raw`(?<![\w"\`[])${name(column, database)}(?!\w)`).test(sql)), inDatabase = !!missing && !missing.includes(column);
+    const declared = own.flatMap(declarations), missing = now.created.has(table) ? undefined : (now.tables.get(table) ?? []);
+    for (const column of ["id", ...columns]) {
+      const inFile = declared.some((sql) => new RegExp(`^${name(column, database)}(?!\\w)`).test(sql)), inDatabase = !!missing && !missing.includes(column);
       if (inFile && !inDatabase) throw said(`${file} has ${table}.${column}, which the database lacks. Bring the database up to it (reylo migrate new, then reylo migrate dev), then generate again.`);
       if (inDatabase && !inFile) throw said(`The database has ${table}.${column}, which ${file} lacks. Bring the two together (reylo migrate dev puts the database back to its migrations), then generate again.`);
     }
@@ -57,7 +54,7 @@ export async function schemaFile(file: string, auth: BetterAuthOptions, target: 
 
   const tables = every.statements.filter(({ table }) => !made.has(table)).map(({ sql }) => sql);
   // An index already in the file waits for the database to have it.
-  const rest = now.statements.filter(({ sql, table }) => made.has(table) && !table.includes(".") && !before.replaceAll("\r\n", "\n").includes(sql)).map(({ sql }) => sql);
+  const rest = now.statements.filter(({ sql, table }) => made.has(table) && !before.replaceAll("\r\n", "\n").includes(sql)).map(({ sql }) => sql);
   // The app's tables refer to Better Auth's users, so those go before them, and what adds to the file's own tables after.
   const first = !made.has(auth.user?.modelName ?? "user");
   const code = added(first ? added(before, tables, target, true) : before, first ? rest : [...tables, ...rest], target, false);
@@ -77,7 +74,7 @@ async function changes(auth: BetterAuthOptions, { type }: Target, dialect: Diale
   for (const { table, fields } of [...toBeCreated, ...toBeAdded]) {
     for (const [column, field] of Object.entries(fields)) {
       if (!field.references || field.index || field.unique) continue;
-      const { sql } = kysely.schema.createIndex(`${table.split(".").at(-1)}_${column}_idx`).on(table).column(column).compile();
+      const { sql } = kysely.schema.createIndex(`${table}_${column}_idx`).on(table).column(column).compile();
       if (!all.some((s) => s.startsWith("create ") && s.endsWith(sql.slice(sql.indexOf(" on "))))) all.push(sql);
     }
   }
@@ -113,9 +110,29 @@ const name = (name: string, database: Target["database"]) => (database !== "post
 
 /** Whether the statement creates the table or alters it, in the database's own schema. */
 function names(sql: string, table: string, schema: string, database: Target["database"]): boolean {
-  const [own, within = schema] = table.split(".").reverse() as [string, string?], quoted = String.raw`["\`[]?[\w-]+["\`\]]?\s*\.\s*`;
-  const qualified = String.raw`(?:(?:${quoted})?${name(within, database)}\s*\.\s*)${table.includes(".") ? "" : "?"}`;
-  return new RegExp(String.raw`^\s*(?i:create\s+(?:(?!temp)\w+\s+)?table\s+(?:if\s+not\s+exists\s+)?|alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?)${qualified}${name(own, database)}(?![\w"\`\]])(?!\s*\.)`).test(sql);
+  const catalog = String.raw`["\`[]?[\w-]+["\`\]]?\s*\.\s*`;
+  return new RegExp(String.raw`^\s*(?i:create\s+(?:(?!temp)\w+\s+)?table\s+(?:if\s+not\s+exists\s+)?|alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?)(?:(?:${catalog})?${name(schema, database)}\s*\.\s*)?${name(table, database)}(?![\w"\`\]])(?!\s*\.)`).test(sql);
+}
+
+/** What a `create table` declares, each column and constraint, and what an `alter table` adds. */
+function declarations(sql: string): string[] {
+  const table = /^\s*create\b[^(]*\(/i.exec(sql);
+  if (table) return items(sql, table[0].length);
+  const add = /\sadd\s/i.exec(sql);
+  return add ? items(sql, add.index).map((item) => item.replace(/^add\s+/i, "").replace(/^column\s+/i, "").replace(/^if\s+not\s+exists\s+/i, "")) : [];
+}
+
+/** What the commas part, from `start` to the bracket that closes the one before it, or to the end. */
+function items(sql: string, start: number): string[] {
+  const found = [""];
+  let depth = 0;
+  for (const part of sql.slice(start).split(/([(),])/)) {
+    if (part === "(") depth++;
+    else if (part === ")" && !depth--) break;
+    if (part === "," && !depth) found.push("");
+    else found[found.length - 1] += part;
+  }
+  return found.map((item) => item.trim());
 }
 
 /** An error the command prints as its message alone. */
@@ -123,14 +140,6 @@ const said = (message: string) => Object.assign(new Error(message), { stack: `Er
 
 /** A `create table` as Kysely writes it, with each column on its own line. */
 function lines(statement: string): string {
-  const [, head, body, tail] = /^(create table [^(]*\()([^]*)(\)[^)]*)$/.exec(statement) ?? [];
-  if (!body) return statement;
-  const columns = [""];
-  let depth = 0;
-  for (const part of body.split(/([(),])/)) {
-    depth += part === "(" ? 1 : part === ")" ? -1 : 0;
-    if (part === "," && !depth) columns.push("");
-    else columns[columns.length - 1] += part;
-  }
-  return `${head}\n${columns.map((column) => `  ${column.trim()}`).join(",\n")}\n${tail}`;
+  const head = /^create table [^(]*\(/.exec(statement)?.[0];
+  return head ? `${head}\n${items(statement, head.length).map((column) => `  ${column}`).join(",\n")}\n)` : statement;
 }

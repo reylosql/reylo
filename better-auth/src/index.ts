@@ -38,7 +38,7 @@ export function reyloAdapter(db: Handle, { schema = "reylo/schema.sql", debugLog
     });
     // Better Auth's work runs inside Reylo's own callback, so that a query a hook makes on `db`,
     // where that is the one connection the transaction holds, is refused rather than left waiting.
-    if (transacts && !target.say) adapter.transaction = (work) => db.transaction!((tx) => work(on(tx, true)));
+    if (transacts) adapter.transaction = (work) => db.transaction!((tx) => work(on(tx, true)));
     return adapter;
   };
 }
