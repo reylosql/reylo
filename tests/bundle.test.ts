@@ -84,7 +84,7 @@ const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "mysql2-hyperdrive": [22500, 9900],
   "neon": [16500, 7400],
   "node-sqlite": [19000, 8300],
-  "pg": [20700, 9100],
+  "pg": [21500, 9300],
   "pg-promise": [17000, 7700],
   "pglite": [16900, 7700],
   "planetscale": [19800, 8800],

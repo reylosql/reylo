@@ -163,10 +163,10 @@ async function inTurn<T>(level: Level, alone: boolean, run: () => Promise<T>, si
   try {
     alive(level);
     if (signal?.aborted) throw signal.reason;
-    if (queue.undone !== undone) throw queue.undone;
     const app = level.app ?? (before.length && inside ? level : undefined);
     // Nothing is awaited between the last look and the statement: sent after the app's rollback, it would commit by itself.
     for (let answer; app && (answer = app.settled?.()); ) if (!(await answer)) break;
+    if (queue.undone !== undone) throw queue.undone;
     if (app && !app.within!()) throw new TransactionError("This was not sent: the transaction it was called in ended before its turn came. Await each call before the transaction ends.");
     queue.inside = inside;
     return await run();
@@ -316,6 +316,12 @@ async function fail(kind: Kind, level: Level, error: unknown): Promise<void> {
   while (lost === 2 && (at = at.parent!).parent);
   // The outermost's own connection may be in a transaction the app opened, lost with it.
   if (!at.parent) await refuseWaiting(kind, at, error, true);
+}
+
+/** The driver saw the app's transaction end. Calls already waiting on the connection belong to it, even if the app starts another before they run. */
+export function appEnded(client: Client): void {
+  const queue = queues.get(client);
+  if (queue?.calls.size) queue.undone = new TransactionError("This call waited past the end of its transaction.");
 }
 
 /** Refuses the calls waiting on the app's connection behind a statement that failed in a transaction, which the app may roll back before their turn comes; and wherever its error undid the whole of any transaction. */

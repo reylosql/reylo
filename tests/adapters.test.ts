@@ -457,35 +457,113 @@ test("Knex: a call whose transaction rolled back while its connection was asked 
 test("pg: once the app has rolled back, a call that waited and the rest of a nested transaction are refused, and write nothing", { skip: pgLive }, async () => {
   const db = await postgresDatabase("reylo_adapters_outlived", SCHEMA);
   const pool = new (driver("pg").Pool)({ connectionString: db.url, max: 1 });
+  const borrow = lent(() => pool.connect(), (c, sql) => c.query(sql));
   try {
-    const { reylo } = await import("../src/adapters/pg.ts");
     const { add } = queries("postgres"), values = (id: number) => ({ id, name: `n${id}` });
-    for (const when of [() => Promise.reject(boom), () => sleep(0).then(() => Promise.reject(boom))]) {
-      const own = await pool.connect(), on = reylo(own);
-      await own.query("begin");
-      const calls = [
-        on.try(add, values(1)),
-        on.run(add, values(2)),
-        on.transaction(async (tx) => {
-          for (const id of [3, 4, 5]) await tx.run(add, values(id));
-        }),
-      ];
-      const settled = Promise.allSettled(calls);
-      await assert.rejects(Promise.all([...calls, when()]), boom);
-      await own.query("rollback");
-      own.release();
-      // Another request's transaction on the same connection.
-      const next = await pool.connect();
-      await next.query("begin");
-      await reylo(next).run(add, values(9));
-      await settled;
-      await next.query("rollback");
-      next.release();
+    // Roll back behind the try(), a nested insert or the last insert before RELEASE SAVEPOINT.
+    // The callback can also resume after the app has begun another transaction on the same connection.
+    for (const [stop, pause] of [[1, false], [3, false], [5, false], [1, true], [3, true], [5, true]] as const) {
+      const fail = Promise.withResolvers<never>(), resume = Promise.withResolvers<void>();
+      let settled!: Promise<PromiseSettledResult<unknown>[]>;
+      const another: Parameters<Held>[0] = async (next, say) => {
+        await say("begin");
+        resume.resolve();
+        await reyloPg(next).run(add, values(9));
+        const results = await settled;
+        for (const result of results.slice(stop === 1 ? 1 : 2)) {
+          assert.equal(result.status, "rejected");
+          assert.ok(result.reason instanceof TransactionError, String(result.reason));
+        }
+        assert.deepEqual((await next.query("select id from t")).rows, [{ id: 9 }]);
+        await say("rollback");
+      };
+      await borrow(async (own, say) => {
+        const on = reyloPg(own);
+        await say("begin");
+        const calls = [
+          on.try(add, values(1)),
+          on.run(add, values(2)),
+          on.transaction(async (tx) => {
+            for (const id of [3, 4, 5]) {
+              const sent = tx.run(add, values(id));
+              if (id === stop) fail.reject(boom);
+              await sent;
+              if (id === stop && pause) await resume.promise;
+            }
+          }),
+          on.run(add, values(6)),
+        ];
+        settled = Promise.allSettled(calls);
+        if (stop === 1) fail.reject(boom);
+        try {
+          await assert.rejects(Promise.race([Promise.all(calls), fail.promise]), boom);
+          await say("rollback");
+          if (pause) await another(own, say);
+        } finally {
+          resume.resolve();
+        }
+      });
+      if (!pause) await borrow(another);
       assert.equal((await pool.query("select count(*)::int as n from t")).rows[0].n, 0);
     }
+    // A savepoint can succeed even though pg reported no transaction when the call started.
+    // The app's rollback follows the savepoint, before the callback's first insert.
+    await borrow(async (own, say) => {
+      const begun = say("begin");
+      const refused = assert.rejects(reyloPg(own).transaction((tx) => tx.run(add, values(1))), TransactionError);
+      await begun;
+      await say("rollback");
+      await refused;
+      assert.deepEqual((await own.query("select id from t")).rows, []);
+    });
+    // A call queued behind that callback belongs to the old transaction too.
+    await borrow(async (own, say) => {
+      const entered = Promise.withResolvers<boolean>(), resume = Promise.withResolvers<void>();
+      const begun = say("begin");
+      const on = reyloPg(own);
+      const refused = assert.rejects(on.transaction(async (tx) => {
+        entered.resolve(true);
+        await resume.promise;
+        await tx.run(add, values(1));
+      }), TransactionError);
+      const waiting = assert.rejects(on.run(add, values(2)), TransactionError);
+      try {
+        await begun;
+        assert.ok(await Promise.race([entered.promise, refused]), "callback never ran");
+        await say("rollback");
+        await say("begin");
+      } finally {
+        resume.resolve();
+      }
+      await Promise.all([on.run(add, values(9)), refused, waiting]);
+      assert.deepEqual((await own.query("select id from t")).rows, [{ id: 9 }]);
+      await say("rollback");
+    });
   } finally {
     await pool.end();
     await db.drop();
+  }
+});
+
+test("pg: an adapter made when the pool connects works on each checkout", { skip: pgLive }, async () => {
+  const own = await named("pg").open();
+  const { only } = queries("postgres");
+  let on!: ReturnType<typeof reyloPg>;
+  own.client.on("connect", (c: PgClient) => (on = reyloPg(c)));
+  try {
+    assert.ok(typeof own.held === "function");
+    await own.held(async (_, say) => {
+      await say("insert into t values (1, 'a')");
+      assert.deepEqual(await on.run(only), { id: 1 });
+      assert.deepEqual(await on.try(only), { value: { id: 1 } });
+    });
+    await own.held(async () => {
+      // A transaction Reylo opened ends before the next call, without refusing it.
+      const first = on.transaction((tx) => tx.run(only));
+      assert.deepEqual(await Promise.all([first, on.run(only)]), [{ id: 1 }, { id: 1 }]);
+    });
+  } finally {
+    await own.close();
   }
 });
 
@@ -639,12 +717,17 @@ test("pg: a commit Postgres answers with a rollback is an error, where the app's
   try {
     let client: any;
     own.client.on("acquire", (got: any) => (client = got));
-    const error = await failed(() => reylo(own.client).transaction(async (tx: any) => {
-      await tx.run(q.add, { id: 1, name: "a" });
-      await client.query("select 1 / 0").catch(() => {});
-    }));
-    assert.ok(error instanceof TransactionError);
-    assert.match(error.message, /rolled this transaction back, since a statement in it had failed/);
+    const check = async (on: PgClient) => {
+      const error = await failed(() => reylo(on).transaction(async (tx: any) => {
+        await tx.run(q.add, { id: 1, name: "a" });
+        await client.query("select 1 / 0").catch(() => {});
+      }));
+      assert.ok(error instanceof TransactionError);
+      assert.match(error.message, /rolled this transaction back, since a statement in it had failed/);
+    };
+    await check(own.client);
+    assert.ok(typeof own.held === "function");
+    await own.held(check);
     assert.deepEqual(await own.rows(), []);
   } finally {
     await own.close();

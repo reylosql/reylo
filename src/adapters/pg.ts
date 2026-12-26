@@ -1,8 +1,8 @@
 // reylo/adapters/pg: node-postgres, and the pools and clients of its shape, Neon's and
 // @vercel/postgres's.
-import { adapt, under, type Kind } from "../adapter.ts";
+import { adapt, appEnded, TransactionError, under, type Kind } from "../adapter.ts";
 import type { AsyncTransaction, Drizzle } from "../adapter-types.ts";
-import { isPgPool, pg as driver } from "../drivers-postgres.ts";
+import { idle, isPgPool, pg as driver } from "../drivers-postgres.ts";
 import type { AnyClient } from "../definition.ts";
 import { begin, beginOrNest, nest, postgres } from "../postgres-kind.ts";
 import type { Streams } from "../stream.ts";
@@ -11,43 +11,89 @@ import { streamPg } from "../stream-pg.ts";
 /** A `pg` Pool or Client, a client the pool lent, or one of its shape: Neon's and `@vercel/postgres`'s. */
 export type Client = { query(text: string, values?: any[]): PromiseLike<{ rows: unknown[] }>; connect(...args: any[]): unknown; on(...args: any[]): unknown; begin?: never };
 
-const say = (c: AnyClient) => (sql: string) => c.query(sql);
 const ignore = () => {};
 /** Whether the client says it is in no transaction (pg 8.18 and later), which it knows once the server has answered all it was sent. */
 const outsideOne = (c: AnyClient) => !c.pipeline && c.readyForQuery === true && c.getTransactionStatus?.() === "I";
 
-const within = (c: AnyClient) => ["T", "E"].includes(c.getTransactionStatus?.());
+const within = (c: AnyClient) => !c._ended && ["T", "E"].includes(c.getTransactionStatus?.());
+const busy = (c: AnyClient) => !c._ended && c.getTransactionStatus && c.readyForQuery === false;
 
-const kind: Kind = {
+// A new BEGIN can have answered by the time a waiting call resumes. Postgres reports the
+// return to idle in between, even if the app never gave the connection back to the pool.
+type Active = { ended: boolean };
+const transactions = new WeakMap<AnyClient, Active>();
+function transaction(c: AnyClient, app: boolean): Active {
+  const known = transactions.get(c);
+  if (known) return known;
+  const connection = c.connection, current = { ended: false };
+  const answered = ({ status }: { status: string }) => {
+    if (status !== "I") return;
+    current.ended = true;
+    if (app) appEnded(c);
+    transactions.delete(c);
+    connection.off?.("readyForQuery", answered);
+  };
+  connection?.on?.("readyForQuery", answered);
+  transactions.set(c, current);
+  return current;
+}
+
+const pool: Kind = {
   ...postgres,
   driver,
   pool: isPgPool,
-  within,
-  settled: (c) =>
-    c.readyForQuery !== false || !c.getTransactionStatus
-      ? undefined
-      : new Promise((resolve) => {
-          const answered = () => {
-            c.off("drain", answered).off("end", answered);
-            resolve(within(c));
-          };
-          c.on("drain", answered).on("end", answered);
-        }),
-  async begin(c, f, gone, trying) {
-    if (!isPgPool(c)) return !outsideOne(c) ? beginOrNest(say(c), () => f(c), gone, trying) : trying ? f(c) : begin(say(c), () => f(c), gone);
+  async begin(c, f, gone) {
     const own = await c.connect();
     let broken = false;
     // A client whose connection ends while the pool lends it says so in an event, which ends the process where nothing listens.
     own.on?.("error", ignore);
     try {
-      return await begin(say(own), () => f(own), gone, () => (broken = true));
+      return await begin((sql) => own.query(sql), () => f(own), gone, () => (broken = true));
     } finally {
       own.off?.("error", ignore);
       own.release(broken);
     }
   },
-  nest: (c, f, gone) => nest(say(c), () => f(c), gone),
+  nest: (c, f, gone) => nest((sql) => c.query(sql), () => f(c), gone),
 };
+
+/** The app holds this connection. Its rollback can run between the SAVEPOINT and the first statement, or before the last savepoint is released. */
+function held(c: AnyClient): Kind {
+  let open: Active | undefined;
+  const send = async (command: string | (() => Promise<unknown[]>)) => {
+    while (open && !open.ended && busy(c)) await idle(c);
+    if (open && (open.ended || (c.getTransactionStatus && !within(c)))) {
+      // A failed commit can itself have rolled back the transaction. Keep its error.
+      if (command === "rollback") return;
+      throw new TransactionError("The transaction on this connection has ended.");
+    }
+    if (typeof command !== "string") return command();
+    const result = await c.query(command);
+    // A successful SAVEPOINT tells us the app opened the transaction, even if BEGIN was pending.
+    open ??= transaction(c, command !== "begin");
+    return result;
+  };
+  return {
+    ...postgres,
+    driver: { ...driver, run: (client, q, bound) => send(() => driver.run!(client, q, bound)) },
+    within: () => {
+      if (!within(c)) return false;
+      transaction(c, true);
+      return true;
+    },
+    settled: () => busy(c) ? idle(c).then(() => within(c)) : undefined,
+    async begin(_, f, gone, trying) {
+      const work = () => f(c);
+      try {
+        if (!outsideOne(c)) return await beginOrNest(send, work, gone, trying);
+        return await (trying ? work() : begin(send, work, gone));
+      } finally {
+        open = undefined;
+      }
+    },
+    nest: (_, f, gone) => nest(send, () => f(c), gone),
+  };
+}
 
 /** Reylo on a `pg` Pool or Client, or on Neon's or `@vercel/postgres`'s. */
 export interface Reylo extends AsyncTransaction<"postgres">, Streams {}
@@ -63,5 +109,5 @@ export type Transaction = AsyncTransaction<"postgres">;
  */
 export function reylo(client: Client | Drizzle<Client, "postgres">): Reylo {
   const c = under(client);
-  return { ...adapt(kind, c), stream: streamPg(c) };
+  return { ...adapt(c && isPgPool(c) ? pool : held(c), c), stream: streamPg(c) };
 }
