@@ -51,7 +51,7 @@ export type Statement<D extends Dialect = any> = {
   /** The columns' readers and row builder, where only the client can say them (src/postgres-rare.ts). */
   readonly live?: Live | undefined;
   /** What the database is asked before the statement runs (a money parameter's locale), by a statement of one value, on the client `key`. */
-  readonly before?: ((ask: (sql: string) => Promise<unknown>, key: object) => Promise<void>) | undefined;
+  readonly before?: ((ask: (sql: string) => Promise<unknown>, key: object) => Promise<void> | undefined) | undefined;
   /** The statement clauses were first given to, and every clause this one holds, which a later `.extend()` adds to (src/clauses-core.ts). */
   readonly composed?: { readonly base: Statement; readonly clauses: readonly import("./clauses-core.ts").Clause[] } | undefined;
   /** `js.codecs` at run time, for a value a clause binds (src/codecs.ts). */
