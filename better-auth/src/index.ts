@@ -1,6 +1,6 @@
 // @reylosql/better-auth: Better Auth on the app's Reylo handle. Better Auth's own Kysely adapter
-// writes its statements; this runs them through `db`, on whichever driver that is, and keeps the
-// tables they need in schema.sql.
+// writes its statements; this runs them through `db`, on whichever driver that is, and adds the
+// tables they need to schema.sql.
 import { kyselyAdapter } from "@better-auth/kysely-adapter";
 import type { BetterAuthOptions, DBAdapter } from "better-auth";
 import { Kysely } from "kysely";
@@ -10,7 +10,7 @@ import { fieldsOf } from "./fields.ts";
 export type { Handle } from "./dialect.ts";
 
 export type Options = {
-  /** The file `npx auth generate` keeps the tables in, unless it is given `--output`: `reylo/schema.sql` by default. */
+  /** The file `npx auth generate` adds the tables to, unless it is given `--output`: `reylo/schema.sql` by default. */
   readonly schema?: string | undefined;
   /** Logs what Better Auth asks of the adapter. */
   readonly debugLogs?: NonNullable<Parameters<typeof kyselyAdapter>[1]>["debugLogs"];
@@ -33,7 +33,7 @@ export function reyloAdapter(db: Handle, { schema = "reylo/schema.sql", debugLog
       id: "reylo",
       // Loaded where it is asked for, so that an app's bundle holds none of it.
       async createSchema(auth: BetterAuthOptions, file = schema) {
-        return (await import("./schema.ts")).schemaFile(file, auth, target);
+        return (await import("./schema.ts")).schemaFile(file, auth, target, db);
       },
     });
     // Better Auth's work runs inside Reylo's own callback, so that a query a hook makes on `db`,

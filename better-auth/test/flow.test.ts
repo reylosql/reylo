@@ -32,8 +32,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import { dialectOn, targetOf, type Handle } from "../src/dialect.ts";
 import { driverZone } from "../src/fields.ts";
 import { reyloAdapter } from "../src/index.ts";
-import { tables } from "../src/schema.ts";
-import { mysqlDatabase, pgDatabase } from "./shared.ts";
+import { mysqlDatabase, pgDatabase, schemaOf } from "./shared.ts";
 
 const options = { emailAndPassword: { enabled: true }, secret: "0123456789abcdefghijklmnopqrstuvwxyzABCD", baseURL: "http://localhost", rateLimit: { enabled: false }, logger: { disabled: true } } satisfies BetterAuthOptions;
 const person = (email: string) => ({ body: { name: email, email, password: "password1234" } });
@@ -122,7 +121,7 @@ const CLIENTS: Record<string, () => Promise<{ db: Handle; exec: (sql: string) =>
 describe.each(Object.keys(CLIENTS))("%s", (name) => {
   test("signs people up side by side, beside the app's own queries", { timeout: 60_000 }, async () => {
     const { db, exec } = await CLIENTS[name]!();
-    await exec(await tables(options, targetOf(db)));
+    await exec(await schemaOf(options, db));
     const auth = betterAuth({ ...options, database: reyloAdapter(db) });
     const emails = Array.from({ length: 20 }, (_, i) => `p${i}@example.com`);
     const signUp = (email: string) => auth.api.signUpEmail(person(email));
@@ -141,7 +140,7 @@ describe.each(Object.keys(CLIENTS))("%s", (name) => {
 
   test("keeps nothing of a sign-up that failed part-way", { timeout: 60_000 }, async () => {
     const { db, exec } = await CLIENTS[name]!();
-    await exec(await tables(options, targetOf(db)));
+    await exec(await schemaOf(options, db));
     const fails = { account: { create: { before: async () => { throw new Error("no account"); } } } };
     const auth = betterAuth({ ...options, database: reyloAdapter(db), databaseHooks: fails });
     await expect(auth.api.signUpEmail(person("a@example.com"))).rejects.toThrow();
@@ -150,7 +149,7 @@ describe.each(Object.keys(CLIENTS))("%s", (name) => {
 
   test("finds the row an update leaves as it was, and none where nothing matches", { timeout: 60_000 }, async () => {
     const { db, exec } = await CLIENTS[name]!();
-    await exec(await tables(options, targetOf(db)));
+    await exec(await schemaOf(options, db));
     const { adapter } = await betterAuth({ ...options, database: reyloAdapter(db) }).$context;
     const { id } = await adapter.create<{ id: string }>({ model: "user", data: { name: "a", email: "a@example.com", emailVerified: false, createdAt: new Date(), updatedAt: new Date() } });
     const where = [{ field: "id", value: id }], update = { name: "a" };
@@ -163,7 +162,7 @@ describe.each(Object.keys(CLIENTS))("%s", (name) => {
   test("refuses an update of a row another request deleted since the transaction read it", { timeout: 60_000 }, async ({ skip }) => {
     if (!/^(?:pg$|postgres\.js|drizzle|mysql2|mariadb)/.test(name)) skip();
     const { db, exec } = await CLIENTS[name]!();
-    await exec(await tables(options, targetOf(db)));
+    await exec(await schemaOf(options, db));
     const { adapter } = await betterAuth({ ...options, database: reyloAdapter(db) }).$context;
     const { id } = await adapter.create<{ id: string }>({ model: "user", data: { name: "a", email: "a@example.com", emailVerified: false, createdAt: new Date(), updatedAt: new Date() } });
     const where = [{ field: "id", value: id }];
@@ -178,7 +177,7 @@ describe.each(Object.keys(CLIENTS))("%s", (name) => {
   test("counts requests in the database, and gives an integer as a number", { timeout: 60_000 }, async () => {
     const { db, exec } = await CLIENTS[name]!();
     const counting = { ...options, rateLimit: { enabled: true, storage: "database", window: 60, max: 3 }, user: { additionalFields: { visits: { type: "number", bigint: true, required: false, input: false, defaultValue: 2 ** 40 } } } } satisfies BetterAuthOptions;
-    await exec(await tables(counting, targetOf(db)));
+    await exec(await schemaOf(counting, db));
     const auth = betterAuth({ ...counting, database: reyloAdapter(db) });
     const { user } = await auth.api.signUpEmail(person("a@example.com"));
     expect(user.visits).toBe(2 ** 40);
@@ -193,7 +192,7 @@ describe.each(Object.keys(CLIENTS))("%s", (name) => {
 describe("a hook that queries the app's own tables", () => {
   const hooked = async (name: string, when: "before" | "after") => {
     const { db, exec } = await CLIENTS[name]!();
-    await exec(`${await tables(options, targetOf(db))}; create table seen (email text)`);
+    await exec(`${await schemaOf(options, db)}; create table seen (email text)`);
     const seen = define(db, "insert into seen (email) values ($1)", ["email"], "none");
     const databaseHooks = { user: { create: { [when]: async (user: { email: string }) => void (await db.run(seen, { email: user.email })) } } };
     const auth = betterAuth({ ...options, database: reyloAdapter(db), databaseHooks });
@@ -222,7 +221,7 @@ describe("dates Better Auth wrote on the app's own client, before the app moved 
     const uri = await mysqlDatabase("ba_zone");
     const pool = createPool({ uri, multipleStatements: true, ...(timezone && { timezone }) });
     closing.push(() => pool.end());
-    await pool.query(await tables(options, targetOf(onMysql2(pool))));
+    await pool.query(await schemaOf(options, onMysql2(pool)));
     const connection = { host: new URL(uri).hostname, port: +new URL(uri).port, user: "root", database: "ba_zone", ...(timezone && { timezone }) };
     const query = knex({ client: "mysql2", connection });
     closing.push(() => query.destroy());
@@ -243,7 +242,7 @@ describe("dates Better Auth wrote on the app's own client, before the app moved 
     const pool = new pg.Pool({ connectionString: await pgDatabase("ba_timestamp") });
     closing.push(() => pool.end());
     const dated = { ...options, user: { additionalFields: { birthday: { type: "date", required: false } } } } satisfies BetterAuthOptions;
-    const sql = await tables(dated, targetOf(onPg(pool)));
+    const sql = await schemaOf(dated, onPg(pool));
     const at = new Date("2026-03-08T07:30:00.123Z"), birthday = new Date("2000-05-01");
     const create = async (email: string) => (await betterAuth({ ...dated, database: reyloAdapter(onPg(pool)) }).$context).adapter.create<{ createdAt: Date; birthday: Date }>({ model: "user", data: { name: "a", email, emailVerified: false, createdAt: at, updatedAt: at, birthday } });
     await pool.query(sql.replaceAll("timestamptz", "timestamp"));
@@ -271,7 +270,7 @@ test("a list is stored as one, on a driver that writes documents itself", { time
   const listed = { ...options, user: { additionalFields: { tags: { type: "string[]", required: false }, sizes: { type: "number[]", required: false } } } } satisfies BetterAuthOptions;
   for (const name of ["postgres.js", "pg", "pglite"]) {
     const { db, exec } = await CLIENTS[name]!();
-    await exec(await tables(listed, targetOf(db)));
+    await exec(await schemaOf(listed, db));
     const { adapter } = await betterAuth({ ...listed, database: reyloAdapter(db) }).$context;
     const user = await adapter.create({ model: "user", data: { name: "a", email: "a@example.com", emailVerified: false, tags: ["x", "y"], sizes: [1, 2], createdAt: new Date(), updatedAt: new Date() } });
     expect(user).toMatchObject({ tags: ["x", "y"], sizes: [1, 2] });
@@ -281,7 +280,7 @@ test("a list is stored as one, on a driver that writes documents itself", { time
 
 test("a transaction SQLite undoes by itself stays undone, and its error is the one thrown", async () => {
   const { db, exec } = await CLIENTS["node:sqlite"]!();
-  await exec(`${await tables(options, targetOf(db))}; create trigger full before insert on "session" begin select raise(rollback, 'disk is full'); end`);
+  await exec(`${await schemaOf(options, db)}; create trigger full before insert on "session" begin select raise(rollback, 'disk is full'); end`);
   const { adapter } = await betterAuth({ ...options, database: reyloAdapter(db) }).$context;
   const now = new Date();
   const user = (trx: Pick<typeof adapter, "create">, email: string) => trx.create<{ id: string }>({ model: "user", data: { name: "a", email, emailVerified: false, createdAt: now, updatedAt: now } });
@@ -299,7 +298,7 @@ test("a transaction SQLite undoes by itself stays undone, and its error is the o
 
 test("a commit SQLite fails and undoes keeps its error", async () => {
   const file = new DatabaseSync(":memory:"), exec = file.exec.bind(file);
-  file.exec(await tables(options, targetOf(onNode(file))));
+  file.exec(await schemaOf(options, onNode(file)));
   const { adapter } = await betterAuth({ ...options, database: reyloAdapter(onNode(file)) }).$context;
   file.exec = (sql) => (sql === "commit" ? (exec("rollback"), (() => { throw new Error("disk I/O error"); })()) : exec(sql));
   const user = { model: "user", data: { name: "a", email: "a@example.com", emailVerified: false, createdAt: new Date(), updatedAt: new Date() } };

@@ -1,106 +1,64 @@
-// The section of schema.sql that `npx auth generate` keeps.
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+// What `npx auth generate` adds to schema.sql.
+import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { sso } from "@better-auth/sso";
-import { organization } from "better-auth/plugins";
+import { PGlite } from "@electric-sql/pglite";
+import { organization, username } from "better-auth/plugins";
+import { reylo as onNode } from "reylo/adapters/node-sqlite";
+import { reylo as onPglite } from "reylo/adapters/pglite";
 import { expect, test } from "vitest";
-import { schemaFile, section, tables } from "../src/schema.ts";
+import { targetOf } from "../src/dialect.ts";
+import { added, lacking, schemaFile } from "../src/schema.ts";
 
-const POSTGRES = { database: "postgres", type: "postgres" } as const;
+const SQL = ["create table a (id int)", "create index on a (id)"], HEAD = "-- Better Auth, from `npx auth generate`";
+const POSTGRES = { database: "postgres" } as const, SQLSERVER = { database: "sqlserver" } as const;
 
-test("the section goes first, and is written again in place", () => {
-  const app = 'create table a (id text references "user");\n';
-  const first = section(app, "one;");
-  expect(first).toMatch(/^-- better-auth: .*\none;\n-- better-auth: end\n\ncreate table a/);
-  expect(section(`create extension citext;\n\n${first}`, "two;")).toBe(`create extension citext;\n\n${first.replace("one;", "two;")}`);
-  expect(section(first, "one;")).toBe(first);
-  // As a version whose first line reads otherwise wrote it.
-  expect(section(first.replace(/written by.*/, "by an older version"), "one;")).toBe(first);
+test("the app's own SQL stays as it was", () => {
+  expect(added("", SQL, POSTGRES, true)).toBe(`${HEAD}\n${SQL[0]};\n\n${SQL[1]};\n`);
+  expect(added("-- mine\ncreate table b (id int);\n", SQL, POSTGRES, true)).toBe(`${HEAD}\n${SQL[0]};\n\n${SQL[1]};\n\n-- mine\ncreate table b (id int);\n`);
+  expect(added("create table b (id int);\n-- last\n", SQL, POSTGRES, false)).toBe(`create table b (id int);\n-- last\n\n${HEAD}\n${SQL[0]};\n\n${SQL[1]};\n`);
 });
 
-// As `reylo migrate init` writes the tables of an app that has run Better Auth's own adapter.
-const EXISTING = `create table account (
-  id text not null,
-  "accountId" text not null, -- the provider's, as (text, always)
-  "providerId" text not null,
-  "userId" text not null,
-  "accessToken" text,
-  "refreshToken" text,
-  "idToken" text,
-  "accessTokenExpiresAt" timestamp with time zone,
-  "refreshTokenExpiresAt" timestamp with time zone,
-  scope text default 'a,b (c)',
-  password text,
-  "createdAt" timestamp with time zone default CURRENT_TIMESTAMP not null,
-  "updatedAt" timestamp with time zone not null,
-  constraint account_pkey primary key (id)
-);
-
-create table public.session (id text not null, "expiresAt" timestamptz not null, token text not null, "createdAt" timestamptz not null, "updatedAt" timestamptz not null, "ipAddress" text, "userId" text not null);
-
-alter table session add column "userAgent" text;
-
-create table "user" (id text not null, name text not null, email text not null, "emailVerified" boolean not null, image text, "createdAt" timestamptz not null, "updatedAt" timestamptz not null, plan text not null);
-
-create table if not exists verification (id text not null, identifier text not null, value text not null, "expiresAt" timestamptz not null, "createdAt" timestamptz not null, "updatedAt" timestamptz not null);
-
-alter table account add constraint "account_userId_fkey" foreign key ("userId") references "user"(id) on delete cascade;
-
-create index "account_userId_idx" on account using btree ("userId");
-
-create index sessions_by_user on public.session using btree ("userId");
-
-create index "verification_identifier_idx" on verification using btree (identifier);
-`;
-
-test("tables the app keeps itself stay its own, and a plugin adds only what they lack", async () => {
-  const file = join(await mkdtemp(join(tmpdir(), "ba-existing-")), "schema.sql");
-  await writeFile(file, EXISTING);
-  expect((await schemaFile(file, {}, POSTGRES)).code).toBe("");
-  const { code } = await schemaFile(file, { plugins: [organization()] }, POSTGRES);
-  const [own, added] = code.split(/^-- better-auth: written.*\n/m);
-  expect(own).toBe(`${EXISTING}\n`);
-  expect(added!.match(/^alter table [^]*?;$/gm)).toEqual(['alter table "session" add column "activeOrganizationId" text;']);
-  expect(added!.match(/^create table "(\w+)"/gm)).toHaveLength(3);
-  expect(added).not.toMatch(/index "(?:session|account|verification)_/);
-  await writeFile(file, code);
-  expect((await schemaFile(file, { plugins: [organization()] }, POSTGRES)).code).toBe("");
+test("a last statement with no semicolon is ended before the next begins", () => {
+  expect(added("create table b (id int)\n", SQL, POSTGRES, false)).toMatch(/^create table b \(id int\)\n;\n\n-- Better Auth/);
+  expect(added("create table b (id int) -- mine\n", SQL, POSTGRES, false)).toMatch(/^create table b \(id int\) -- mine\n;\n\n-- Better Auth/);
+  expect(added("create table b (id int); -- mine\n", SQL, POSTGRES, false)).toMatch(/ -- mine\n\n-- Better Auth/);
 });
 
-test.each([["mysql", "mysql", "`user`"], ["sqlserver", "mssql", "[dbo].[user]"]] as const)("a column a plugin adds to the app's own table: %s", async (database, type, table) => {
-  const file = join(await mkdtemp(join(tmpdir(), "ba-existing-")), "schema.sql");
-  await writeFile(file, `create table ${table} (id varchar(36) not null, name varchar(255) not null, email varchar(255) not null, ${database === "mysql" ? "`emailVerified`" : "[emailVerified]"} smallint not null, image text, createdAt datetime not null, updatedAt datetime not null);\n`);
-  const { code } = await schemaFile(file, { user: { additionalFields: { plan: { type: "string", required: false } } } }, { database, type });
-  expect(code.match(/^alter table .*$/gm)).toEqual([expect.stringMatching(database === "mysql" ? /^alter table `user` add column `plan` / : /^alter table "user" add "plan" /)]);
+test("on SQL Server each part is a batch of its own", () => {
+  const trigger = "create trigger t on orders after insert as select 1\n";
+  expect(added(trigger, SQL, SQLSERVER, false)).toMatch(/^create trigger t on orders after insert as select 1\n;\nGO\n\n-- Better Auth/);
+  expect(added(`create schema app;\nGO\n`, SQL, SQLSERVER, true)).toMatch(/\(id\);\nGO\n\ncreate schema app;\nGO\n$/);
 });
 
-test("a plugin's tables join the section, and what the app wrote around it stays", async () => {
+test("a file's line endings and byte order mark stay", () => {
+  const out = added("\uFEFFcreate table b (id int);\r\n", SQL, POSTGRES, true);
+  expect(out.startsWith(`\uFEFF${HEAD}\r\n`)).toBe(true);
+  expect(out.lastIndexOf("\uFEFF")).toBe(0);
+  expect(out.replaceAll("\r\n", "")).not.toContain("\n");
+});
+
+test("the tables an app has already are left alone, and a plugin adds what they lack", async () => {
   const file = join(await mkdtemp(join(tmpdir(), "ba-schema-")), "schema.sql");
-  const write = async (auth: object) => {
-    const { code, path, overwrite } = await schemaFile(file, auth, POSTGRES);
-    if (code) await writeFile(path, code);
-    return { code, overwrite };
-  };
-  expect((await write({})).overwrite).toBe(false);
-  await writeFile(file, `create extension citext;\n\n${await readFile(file, "utf8")}\ncreate table projects (id int);\n`);
-  expect((await write({})).code).toBe("");
-  expect((await write({ plugins: [organization()] })).overwrite).toBe(true);
-  const text = await readFile(file, "utf8");
-  expect(text).toMatch(/^create extension citext;\n\n-- better-auth: [^]*create table "invitation"[^]*-- better-auth: end\n\ncreate table projects \(id int\);\n$/);
-  expect(text.match(/create table "user"/g)).toHaveLength(1);
+  const lite = new PGlite(), db = onPglite(lite), target = targetOf(db);
+  // Made by hand, in the app's own order, with a column of its own.
+  const own = `create table "user" (plan text not null, id text primary key, name text not null, email text not null unique, "emailVerified" boolean not null, image text, "createdAt" timestamptz not null, "updatedAt" timestamptz not null);\n`;
+  await writeFile(file, own);
+  await lite.exec(own);
+  const { code, path, overwrite } = await schemaFile(file, { plugins: [username()] }, target, db);
+  expect({ path, overwrite }).toEqual({ path: file, overwrite: true });
+  expect(code.startsWith(own)).toBe(true);
+  expect(code.match(/^alter table .*$/gm)).toEqual(['alter table "user" add column "username" text;', 'alter table "user" add column "displayUsername" text;']);
+  expect(code).toMatch(/create unique index "\w+" on "user" \("username"\);/);
+  await lite.exec(code.slice(own.length));
+  expect((await lacking({ plugins: [username()] }, target, db)).statements).toEqual([]);
 });
 
-test.each([POSTGRES, { database: "sqlite", type: "sqlite" }, { database: "sqlserver", type: "mssql" }] as const)("every foreign key has one index: $database", async (target) => {
-  const sql = await tables({ plugins: [organization({ teams: { enabled: true } }), sso()] }, target);
-  const keys = [...sql.matchAll(/create table "(\w+)" \(\n([^;]*)\);/g)].flatMap(([, table, body]) => [...body!.matchAll(/^ {2}"(\w+)" .* references /gm)].map(([, column]) => `"${table}" ("${column}")`));
-  expect(keys).toContain('"ssoProvider" ("userId")');
-  expect(keys).toContain('"invitation" ("inviterId")');
-  for (const key of keys) expect(sql.split("create index").filter((s) => s.includes(` on ${key};`))).toHaveLength(1);
-});
-
-test("a default that holds a semicolon stays in its statement", async () => {
-  const sql = await tables({ user: { additionalFields: { motto: { type: "string", defaultValue: "one; two" } } } }, POSTGRES);
-  expect(sql.match(/^create table/gm)).toHaveLength(4);
-  for (const statement of sql.split("\n\n")) expect(statement).toMatch(/^create (?:table|index) [^]*;$/);
+test.each([["postgres", () => onPglite(new PGlite())], ["sqlite", () => onNode(new DatabaseSync(":memory:"))]] as const)("every foreign key has one index: %s", async (_, open) => {
+  const db = open(), { statements } = await lacking({ plugins: [organization({ teams: { enabled: true } }), sso()] }, targetOf(db), db);
+  const keys = statements.flatMap((s) => [...s.matchAll(/^ {2}"(\w+)" .* references /gm)].map(([, column]) => `"${/^create table "(\w+)"/.exec(s)![1]}" ("${column}")`));
+  expect(keys).toEqual(expect.arrayContaining(['"ssoProvider" ("userId")', '"invitation" ("inviterId")']));
+  for (const key of keys) expect(statements.filter((s) => s.startsWith("create index") && s.endsWith(` on ${key}`))).toHaveLength(1);
 });

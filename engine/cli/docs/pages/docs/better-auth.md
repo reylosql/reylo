@@ -94,18 +94,18 @@ createPool({ uri: process.env.DATABASE_URL!, timezone: "Z" })
 
 ## Schema `schema.sql`
 
-Write Better Auth's tables into [`schema.sql`](https://reylo.dev/docs/migrate):
+Add the tables your database lacks to [`schema.sql`](https://reylo.dev/docs/migrate):
 
 ```sh
 npx auth@latest generate
 ```
 
-They go in a section of their own, and the rest of the file stays as it is:
+Your own tables stay as they are:
 
 `reylo/schema.sql`:
 
 ```sql
--- better-auth: written by `npx auth generate`, which replaces everything down to the end line
+-- Better Auth, from `npx auth generate`
 create table "user" (
   "id" text not null primary key,
   "name" text not null,
@@ -113,7 +113,6 @@ create table "user" (
   ...
 );
 ...
--- better-auth: end
 
 create table projects (
   id uuid primary key default gen_random_uuid(),
@@ -122,7 +121,7 @@ create table projects (
 );
 ```
 
-If the file already has some of these tables, only what they lack is added. Write the migration and run it:
+Write the migration and run it:
 
 ```sh
 reylo migrate new add_auth

@@ -63,9 +63,6 @@ export const dialectOn = (target: Target, db: Handle, fields: Fields = new Map()
   createDriver: () => new ReyloDriver(target, db, fields, held),
 });
 
-/** Kysely's dialect on an empty database, for the statements that would fill it. */
-export const dialectEmpty = (database: Database): Dialect => ({ ...DATABASES[database], createDriver: () => new Empty() });
-
 /** Each placeholder's place in a statement Kysely wrote, past its names and its strings, for a driver that writes the values into the text. */
 const marksOf = (sql: string) => [...sql.matchAll(/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|(\?|\$\d+|@p_\d+)/g)].flatMap((m) => (m[1] ? [[m.index, m.index + m[0].length] as const] : []));
 
@@ -232,19 +229,5 @@ class ReyloDriver implements Driver {
     }
     c.end = c.lost = undefined;
     c.on = this.db;
-  }
-}
-
-class Empty implements Driver {
-  async init() {}
-  async destroy() {}
-  async beginTransaction() {}
-  async commitTransaction() {}
-  async rollbackTransaction() {}
-  async releaseConnection() {}
-  async acquireConnection(): Promise<DatabaseConnection> {
-    // An empty Postgres database has its public schema, and an empty SQL Server one has dbo.
-    const schema = (sql: string) => (/"pg_namespace"/.test(sql) ? [{ nspname: "public" }] : /schema_name\(\)/i.test(sql) ? [{ schema: "dbo" }] : []);
-    return { executeQuery: async ({ sql }: CompiledQuery) => ({ rows: schema(sql) }), async *streamQuery() {} } as unknown as DatabaseConnection;
   }
 }

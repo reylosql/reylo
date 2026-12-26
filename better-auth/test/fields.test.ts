@@ -1,10 +1,9 @@
 // Where a write's documents are among its parameters.
-import { Kysely, sql } from "kysely";
+import { DummyDriver, Kysely, PostgresAdapter, PostgresIntrospector, PostgresQueryCompiler, sql } from "kysely";
 import { expect, test } from "vitest";
-import { dialectEmpty } from "../src/dialect.ts";
 import { documents } from "../src/fields.ts";
 
-const db = new Kysely<any>({ dialect: dialectEmpty("postgres") });
+const db = new Kysely<any>({ dialect: { createAdapter: () => new PostgresAdapter(), createDriver: () => new DummyDriver(), createIntrospector: (db) => new PostgresIntrospector(db), createQueryCompiler: () => new PostgresQueryCompiler() } });
 const fields = new Map([["t", new Map([["doc", "json"], ["n", "number"]])]]);
 const at = (query: { compile(): { query: unknown; parameters: readonly unknown[] } }) => {
   const { query: node, parameters } = query.compile();
