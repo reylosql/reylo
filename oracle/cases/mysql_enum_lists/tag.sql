@@ -1,0 +1,1 @@
+select case st when 'open' then json_object('kind', st, 'due', due_on) when 'paid' then json_object('kind', st, 'paid_at', paid_at) when 'void' then json_object('kind', st) end as built, case num when 2 then json_object('kind', num, 'due', due_on) when 3 then json_object('kind', num, 'paid_at', paid_at) when 1 then json_object('kind', num) end as numbered from invoices

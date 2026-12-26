@@ -16,8 +16,8 @@
 //! So a call still reads as the built-in where its operands are of built-in types the build can
 //! name and either a built-in overload takes exactly those types and no overload of a user does,
 //! or no overload of a user is among the candidates at all. Anything else proves nothing: an
-//! operand whose type the build cannot name, one of a type a user defined (a `vector` or `citext`
-//! column, whose operator is the extension's), and a call that may reach a user's overload through
+//! operand whose type the build cannot name, one of a type a user defined other than an enum (a
+//! `vector` or `citext` column, whose operator is the extension's), and a call that may reach a user's overload through
 //! an implicit cast with no exact built-in to stop it. A parameter is read both ways, untyped and
 //! of the type its describe gave it, since only its first read in the statement is untyped. The
 //! ranking of candidates is never read: where a user's overload is among them, it may be the one.
@@ -26,9 +26,10 @@
 //! says which built-in types a user's overload's argument converts from (with the server's own
 //! rules: a domain by its base type, an array by its elements), and which types a user's implicit
 //! cast function converts to a built-in type, which a candidate over built-in types would then
-//! call. A user's type among them (a composite, an enum, an extension's `geometry`) is no operand
+//! call. A user's type among them (a composite, an extension's `geometry`) is no operand
 //! the resolution reads as a built-in's, but any operand whose type the build cannot name may be
-//! of it.
+//! of it. An enum is one, of an operator, where no user's overload takes it and no cast converts it,
+//! so that the built-ins over every enum are all it reaches.
 
 use crate::host::{as_str, as_u32};
 use serde_json::Value;
@@ -137,6 +138,8 @@ pub struct Overloads {
     rows: Option<HashSet<u32>>,
     /// The types of a user's that are no row and no array.
     scalars: HashSet<u32>,
+    /// The enums no user's overload takes and no cast converts, whose operators and casts are the built-in ones.
+    enums: HashSet<u32>,
     /// The names the rules read that some row type has an attribute of: a table's, a view's or a
     /// composite type's column, a catalog's included, and a function's OUT, INOUT or TABLE
     /// parameter, a column of the rows it returns.
@@ -227,6 +230,7 @@ impl Overloads {
                     "version" => out.server_version = name.and_then(|s| s.parse().ok()),
                     "rows" => out.rows = oids(row.get(2)).map(|o| o.into_iter().collect()),
                     "scalars" => out.scalars.extend(oids(row.get(2)).unwrap_or_default()),
+                    "enums" => out.enums.extend(oids(row.get(2)).unwrap_or_default()),
                     "column" => out.attributes.extend(name.map(str::to_string)),
                     "type" => {
                         if let Some(name) = name {
@@ -280,9 +284,18 @@ impl Overloads {
             let (target, sources) = self.casts.get(name)?;
             return match operands {
                 [Operand::Unknown] => Some(Some(*target)),
-                [Operand::Is(t)] if *t < FIRST_USER_OID && !RECORD_TYPES.contains(t) && !sources.contains(t) => Some(Some(*target)),
+                [Operand::Is(t)] if self.enums.contains(t) || *t < FIRST_USER_OID && !RECORD_TYPES.contains(t) && !sources.contains(t) => Some(Some(*target)),
                 _ => None,
             };
+        }
+        // An operator over an enum no overload of a user's takes is a built-in. A function may take one as an
+        // element of a variadic argument.
+        let of = operands.iter().filter(|_| kind != Kind::Function).find_map(|o| match o {
+            Operand::Is(t) if self.enums.contains(t) => Some(*t),
+            _ => None,
+        });
+        if of.is_some_and(|of| operands.iter().all(|o| *o == Operand::Unknown || *o == Operand::Is(of))) {
+            return Some(None);
         }
         if operands.iter().any(|o| match o {
             Operand::Opaque | Operand::Param(_) => true,
@@ -593,6 +606,31 @@ mod tests {
         assert_eq!(c.resolve(Kind::Infix, "=", &[Operand::Is(oid::TEXT), Operand::Is(oid::TEXT)]), Some(Some(oid::BOOL)));
         assert_eq!(c.resolve(Kind::Infix, "=", &[Operand::Is(oid::TEXT), Operand::Unknown]), Some(Some(oid::BOOL)));
         assert_eq!(c.resolve(Kind::Infix, "=", &[Operand::Unknown, Operand::Is(oid::TEXT)]), Some(Some(oid::BOOL)));
+    }
+
+    #[test]
+    fn an_enum_no_user_overload_takes_reaches_a_built_in() {
+        const STATUS: u32 = 20300;
+        const LOUD: u32 = 20400;
+        // A user's `=` takes `loud`, which the catalog leaves out.
+        let c = catalog(vec![
+            user("b", "=", &[LOUD, oid::TEXT]),
+            vec![json!("opaque f"), json!("max"), Value::Null, json!(1), json!(0)],
+            vec![json!("cast from"), json!("text"), json!([]), json!(oid::TEXT), Value::Null],
+            vec![json!("enums"), Value::Null, json!([STATUS]), Value::Null, Value::Null],
+        ])
+        .0;
+        for beside in [Operand::Unknown, Operand::Is(STATUS), Operand::Param(Some(STATUS))] {
+            assert_eq!(c.resolve(Kind::Infix, "=", &[Operand::Is(STATUS), beside]), Some(None));
+            assert_eq!(c.resolve(Kind::Infix, "=", &[Operand::Is(LOUD), beside]), None);
+        }
+        // A user's function may take it as an element of a variadic argument.
+        assert_eq!(c.resolve(Kind::Function, "max", &[Operand::Is(STATUS)]), None);
+        assert_eq!(c.resolve(Kind::Cast, "text", &[Operand::Is(STATUS)]), Some(Some(oid::TEXT)));
+        // Beside a value of another type, a cast of a user's may be what makes it one of the enum.
+        for beside in [Operand::Is(oid::TEXT), Operand::Is(LOUD), Operand::Opaque] {
+            assert_eq!(c.resolve(Kind::Infix, "=", &[Operand::Is(STATUS), beside]), None);
+        }
     }
 
     #[test]

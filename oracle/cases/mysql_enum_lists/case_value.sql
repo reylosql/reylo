@@ -1,0 +1,1 @@
+select case when st = 'open' then st end as one, coalesce(en, 'open') as filled, coalesce(en, 'none') as other, nullif(st, 'void') as kept, max(st) over () as latest, greatest(st, 'open') as top from invoices

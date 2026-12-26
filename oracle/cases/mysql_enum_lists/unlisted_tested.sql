@@ -1,0 +1,1 @@
+select case when st = 'open' then json_object('kind', st) when st in ('paid') then json_object('kind', st, 'n', 1) else json_object('other', st) end as built, case when st = 'open' then st end as one, if(st <> 'void', json_object('left', st), json_object('kind', st)) as chosen from loose

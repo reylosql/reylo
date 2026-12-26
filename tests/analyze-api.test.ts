@@ -87,14 +87,16 @@ test("analyze rejects a URL of no database it reads, and a database it cannot re
 });
 
 test("analyze reads Postgres, its server's version, comments and the server's own error codes", { skip: pgLive }, async () => {
-  const db = await postgresDatabase("reylo_analyze_api", "create table users (id int8 primary key, email varchar(255) not null, bio text); comment on column users.bio is 'Shown on the profile page'");
+  const db = await postgresDatabase("reylo_analyze_api", "create type role as enum ('admin', 'member'); create table users (id int8 primary key, email varchar(255) not null, bio text, role role); comment on column users.bio is 'Shown on the profile page'");
   try {
     const [user, missing] = await same(db.url, ["select id, email, bio from users where id = :id", "select emial from users"]);
     const [{ server_version }] = await db.sql`show server_version`;
     assert.deepEqual(user!.dialect, { name: "postgres", version: server_version.split(" ")[0] });
     assert.equal(user!.sql, "select id, email, bio from users where id = $1");
+    // An enum type is the same in every descriptor, whichever labels the statement leaves.
+    const [listed, admins] = await same(db.url, ["select id, email from users order by id", "select role from users where role = 'admin'"]);
+    assert.deepEqual(admins!.result.columns[0]!.type, { kind: "enum", type: { kind: "string" }, values: [{ value: "admin" }, { value: "member" }], label: "public.role" });
     // Rows that can be many say which columns identify them.
-    const [listed] = await same(db.url, ["select id, email from users order by id"]);
     assert.deepEqual([listed!.result.cardinality, listed!.result.unique], ["many", [["id"]]]);
     assert.deepEqual(user!.result.columns.map((c) => [c.name, c.type.kind, c.nullable ?? false, c.comment]), [["id", "integer", false, undefined], ["email", "string", false, undefined], ["bio", "string", true, "Shown on the profile page"]]);
     assert.deepEqual(missing!.diagnostics.map((d) => [d.code, "select emial from users".slice(d.start, d.end)]), [["42703", "emial"]]);

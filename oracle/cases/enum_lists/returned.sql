@@ -1,0 +1,1 @@
+update invoices set es = 'paid', cs = 'paid' where es = 'open' and cs = 'open' returning cs, es, case es when 'open' then jsonb_build_object('kind', es) else jsonb_build_object('kind', es, 'at', paid_at) end as built

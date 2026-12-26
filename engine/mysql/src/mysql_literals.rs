@@ -7,8 +7,11 @@
 //!   quoted string, a number, `TRUE` and `FALSE`, which MySQL holds as 1 and 0, and a number's negation.
 //!   A string with an introducer (`_latin1'a'`) or of the national set (`N'a'`) is the set's, and none.
 //! - A table's column of whole numbers is each its CHECKs list ([`crate::implied::listed`]), but those the
-//!   WHERE is FALSE of, or what holds in the branch of a `CASE` or an `IF` it is read in. A CHECK compares strings under the column's collation, which takes `'LIVE'` for
-//!   `'live'` or `'live '` for it, so it lists none of a string column's.
+//!   WHERE is FALSE of, or what holds in the branch of a `CASE` or an `IF` it is read in. A CHECK compares
+//!   strings under the column's collation, which takes `'LIVE'` for `'live'` or `'live '` for it, so it lists
+//!   none of a string column's.
+//! - An ENUM's column is each label such a test leaves, where it is one a row that holds none of the labels
+//!   fails ([`crate::implied::UNLISTED`]).
 //! - A column of a derived table, a WITH query or a view is what that query gives it.
 //! - A `CASE`, an `IF`, a `COALESCE`, `GREATEST`, `LEAST`, `NULLIF`, `MIN`, `MAX` and a scalar subquery is
 //!   one of the values it picks from, a `UNION`'s column either arm's, an `INTERSECT`'s or an `EXCEPT`'s
@@ -29,7 +32,7 @@ pub(crate) type Values = Option<Vec<Literal>>;
 /// A query's columns, each by its name in lower case, none for an expression the server names.
 pub(crate) type Columns = Vec<(String, Values)>;
 
-/// The values a table's CHECKs list for its columns, each by its name in lower case.
+/// The values a table's columns keep to, each by its name in lower case.
 pub(crate) type Listed = Vec<(String, Vec<Literal>)>;
 
 /// What a query's values are read by: the catalog, whether a WHERE leaves out the values it is FALSE of,
@@ -43,6 +46,10 @@ struct Catalog<'k> {
 /// Each result column's values, in order, and whether a WHERE, where they are `tested`, left one out;
 /// `None` where the engine cannot name every column.
 pub(crate) fn columns(q: &Query, keys: &Keys, tested: bool) -> Option<(Vec<Values>, bool)> {
+    // A WITH query of a set operation's operand hides one of its name in the operands after it.
+    if crate::mysql_derived::with_outlives_operand(q) {
+        return None;
+    }
     let catalog = Catalog { keys, tested, narrowed: Cell::new(false) };
     let columns = finding(|| query(q, &[], false, &catalog))?.into_iter().map(|(_, values)| values).collect();
     Some((columns, catalog.narrowed.get()))
@@ -192,14 +199,12 @@ impl Reads<'_, '_> {
                 let table = self.catalog.keys.table(table)?;
                 let listed = found_at(|found| &mut found.listed, std::ptr::from_ref(table) as usize, &[], false, true, || crate::implied::listed(table))?;
                 let (_, values) = listed.into_iter().find(|(name, _)| name == column)?;
-                if !self.catalog.tested {
-                    return Some(values);
-                }
                 let count = values.len();
                 let given = self.given.borrow();
-                let passing = crate::implied::passing(values, self.select.selection.iter().chain(given.iter()), &|e| matches!(self.from.place_expr(e), Some(Placed::Item(j, name)) if j == i && name == column));
-                self.catalog.narrowed.set(self.catalog.narrowed.get() || passing.len() < count);
-                return Some(passing);
+                let tests = self.select.selection.iter().chain(given.iter()).filter(|_| self.catalog.tested);
+                let left = crate::implied::passing(values, tests, &|e| matches!(self.from.place_expr(e), Some(Placed::Item(j, name)) if j == i && name == column));
+                self.catalog.narrowed.set(self.catalog.narrowed.get() || left.len() < count);
+                return Some(left).filter(|left| !left.iter().any(|value| matches!(value, Literal::Text(text) if text == crate::implied::UNLISTED)));
             }
             Source::Query(q, ctes, enclosed) => (query(q, ctes, *enclosed, self.catalog)?, item.columns.as_slice()),
             Source::Lateral(q, ctes) => (query(q, ctes, true, self.catalog)?, &[][..]),

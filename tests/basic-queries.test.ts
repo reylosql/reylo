@@ -269,7 +269,7 @@ const BASICS: Basic[] = [
     value: [{ id: 10, status: "paid" }],
     on: {
       postgres: "select id, status from orders where status = 'paid'",
-      mysql: { sql: "select id, status from orders where status = 'paid'", row: `{ id: number; status: "open" | "paid" }`, because: "an enum column keeps each of its labels" },
+      mysql: "select id, status from orders where status = 'paid'",
       sqlite: "select id, status from orders where status = 'paid'",
       sqlserver: { sql: "select id, status from orders where status = 'paid'", row: "{ id: number; status: string }", because: "SQL Server's check lets 'open ' in" },
       clickhouse: { sql: "select id, status from orders where status = 'paid'", row: `{ id: number; status: "open" | "paid" }`, because: "an enum column keeps each of its labels" },

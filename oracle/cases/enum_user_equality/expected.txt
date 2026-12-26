@@ -1,0 +1,2 @@
+compared_as_text.sql: many () -> { l: public.loud('Hi' | 'Yo'), built: jsonb { l: 'Hi' | 'Yo' } | { l: 'Hi' | 'Yo', n: 1 } }
+label.sql: many () -> { l: public.loud('Hi' | 'Yo') }

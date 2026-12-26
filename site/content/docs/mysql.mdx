@@ -525,6 +525,8 @@ An `ENUM` is the union of its labels, and a `SET` a JavaScript `Set` of them. A 
 
 An integer column limited by `check (rating in (1, 2, 3))` is a union of those numbers in a result, but a `tinyint(1)` stays a `boolean`. A parameter written to it is still a `number`.
 
+Testing an `ENUM` with `=` or `in` narrows it to the labels you name, in a `where` or a `case` branch. A test like `role <> 'guest'` doesn't, since a stored `''` passes it.
+
 MySQL keeps a `SET`'s members once each, in the order the column declares them. A parameter written to a `SET` column, or compared with one, takes a `Set` too, or an array under [`js.codecs`](/docs/configuration#jscodecs). To send a `Set` as JSON, spread it into an array first, since JSON has no sets.
 
 <Pairs>

@@ -1099,8 +1099,8 @@ impl Builder<'_> {
     }
 
     /// A CASE of `branches` that builds `shape`, NULL where it takes a NULL one: one written so, or its
-    /// missing `ELSE`, which is `ELSE NULL`. No row takes that where the `WHEN`s name every value a CHECK
-    /// lists for a column, but one the column is NULL in.
+    /// missing `ELSE`, which is `ELSE NULL`. No row takes that where the `WHEN`s name every value a column
+    /// keeps to ([`crate::implied::listed`]), but one the column is NULL in.
     fn or_null(&mut self, shape: Shape, branches: &[crate::branches::Branch]) -> Shape {
         if branches.iter().any(|branch| branch.value.is_some_and(is_null_const)) {
             return force_nullable(shape);
@@ -2582,7 +2582,7 @@ impl ResolveCtx<'_> {
     /// holds.
     fn column(&self, col: &DescribedColumn, values: Option<&[Literal]>) -> Type {
         let ty = crate::postgres::column_type(col, self.registry);
-        let held = values.filter(|_| self.document && crate::postgres::holds_constants(col));
+        let held = values.filter(|_| self.document && crate::postgres::holds_constants(col, self.registry));
         held.and_then(|values| reylo_engine_core::literal::narrow_inside(&ty, values)).unwrap_or(ty)
     }
 

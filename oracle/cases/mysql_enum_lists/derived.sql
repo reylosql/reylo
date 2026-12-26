@@ -1,0 +1,1 @@
+with paid as (select id, st from invoices where st = 'paid') select p.st, x.st as again, o.st as viewed from paid p join (select id, st from invoices where st in ('paid', 'open')) x on x.id = p.id left join open_invoices o on o.id = p.id

@@ -1,0 +1,1 @@
+select case when i.st = 'open' then json_object('kind', i.st) when i.st in ('paid') then json_object('kind', i.st, 'at', paid_at) else json_object('kind', i.st, 'was', due_on) end as built, if(i.st = 'open', json_object('kind', i.st), json_object('other', i.st)) as chosen from invoices i
