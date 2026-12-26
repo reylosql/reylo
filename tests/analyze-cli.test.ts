@@ -391,7 +391,7 @@ test("Postgres: an enum the database names has every label in a descriptor, whic
   const own = await postgresDatabase("reylo_analyze_enum", "create type stage as enum ('open', 'paid', 'void'); create table invoices (id int4 primary key, stage stage not null, note text not null check (note in ('a', 'b', 'c')))");
   try {
     const root = project({});
-    const sql = "select stage, note, case when stage = 'open' then jsonb_build_object('stage', stage) end as built from invoices where stage = 'paid' and note = 'a' and stage = :stage";
+    const sql = "select stage, note, jsonb_build_object('kind', stage) as whole, case when stage <> 'open' and stage <> 'void' then jsonb_build_object('kind', stage) end as built from invoices where stage = 'paid' and note = 'a' and stage = :stage";
     const { lines, stderr } = analyzeIn(root, ["--url", own.url, "--sql", sql]);
     const [line] = lines as [Line];
     const named = { kind: "enum", type: { kind: "string" }, values: ["open", "paid", "void"].map((value) => ({ value })), label: "public.stage" };
@@ -400,7 +400,8 @@ test("Postgres: an enum the database names has every label in a descriptor, whic
     assert.equal(line.result.columns[1]!.type.kind, "literal");
     const typed = spawnSync(nativeBinary(), ["analyze", "--url", own.url, "--format", "typescript", "--sql", sql], { cwd: root, env: inherited(), encoding: "utf8" });
     assert.match(typed.stdout, /stage: "paid"/, typed.stderr);
-    assert.match(typed.stdout, /built: \{ stage: "open" \} \| null/);
+    assert.match(typed.stdout, /whole: \{ kind: "open" \| "paid" \| "void" \};/);
+    assert.match(typed.stdout, /built: \{ kind: "paid" \} \| null/);
   } finally {
     await own.drop();
   }
