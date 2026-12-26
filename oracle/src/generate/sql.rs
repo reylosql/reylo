@@ -521,7 +521,9 @@ fn functions(dialect: Dialect) -> &'static [F] {
             F(Float, &[Float, Float], "({0} / {1})"),
             F(Float, &[Float], "sqrt({0})"),
             F(Float, &[Float], "ln({0})"),
-            F(Float, &[Float, Float], "power({0}, {1})"),
+            // No function here makes an infinity of a finite number, as `power(0.0, -2.5)` does:
+            // arithmetic on one can give a NaN, which SQLite returns as NULL (a documented limit).
+            F(Float, &[Float], "power({0}, 0.5)"),
             F(Float, &[Float, Int], "round({0}, {1})"),
             F(Float, &[Int], "CAST({0} AS REAL)"),
             F(Float, &[Text], "julianday({0})"),
@@ -1952,6 +1954,32 @@ mod tests {
             let schema = g.schema();
             let s = g.statement(&schema);
             assert!(s.starts_with("SELECT"), "{s}");
+        }
+    }
+
+    #[test]
+    fn no_sqlite_function_makes_an_infinity_of_finite_numbers() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let edge = format!("{:e}", crate::seed::SQLITE_REAL_EDGE);
+        let values = |sort: &Sort| match sort {
+            Int => vec!["0", "1", "-1", "9223372036854775807"],
+            Dec | Float => vec!["0.0", "1.5", "-2.5", edge.as_str()],
+            Bool => vec!["0", "1"],
+            Date | Stamp => vec!["'2024-01-02'"],
+            Json => vec!["'[1]'"],
+            Bytes => vec!["X'01'"],
+            _ => vec!["'1'"],
+        };
+        for F(_, sorts, text) in functions(Dialect::Sqlite) {
+            let mut calls: Vec<Vec<String>> = vec![Vec::new()];
+            for sort in *sorts {
+                calls = calls.iter().flat_map(|call| values(sort).into_iter().map(|v| [call.as_slice(), &[v.to_string()]].concat())).collect();
+            }
+            for call in calls {
+                let sql = format!("SELECT {}", fill(text, &call));
+                let given: rusqlite::types::Value = db.query_row(&sql, [], |r| r.get(0)).unwrap_or_else(|e| panic!("{sql}: {e}"));
+                assert!(!matches!(given, rusqlite::types::Value::Real(x) if x.is_infinite()), "{sql}");
+            }
         }
     }
 
