@@ -21,6 +21,7 @@ use crate::dialect::Dialect;
 use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, MysqlText, Style, Target};
 use crate::types::{Cardinality, Field, Kind as TyKind, Slot, StatementKind, TupleType, Type};
+use reylo_engine_core::literal::Held;
 use serde_json::Value;
 use syntax::mysql::ast::{self, Expr, FunctionArg, FunctionArgExpr, GroupByExpr, LimitClause, Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins};
 use std::collections::{HashMap, HashSet};
@@ -602,8 +603,11 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         Some(Statement::Query(q)) => crate::mysql_labels::columns(q, &raw, Views::asked(host, read.as_ref())?.as_ref(), host)?,
         _ => Vec::new(),
     };
-    // The constants each column holds, where the query writes nothing else into it.
-    let literals = parsed.as_ref().and_then(crate::mysql_literals::columns).filter(|l| l.len() == raw.columns.len()).unwrap_or_default();
+    // The values each column holds, where they are all known.
+    let held = match &parsed {
+        Some(Statement::Query(q)) => Held::read(raw.columns.len(), |tested| crate::mysql_literals::columns(q, keys.as_ref().unwrap_or(&Keys::default()), tested)),
+        _ => Held::default(),
+    };
     let columns = raw
         .columns
         .iter()
@@ -642,12 +646,9 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             let told = declared.filter(|declared| matches!((&ty.kind, &declared.kind), (TyKind::Geometry(_), TyKind::Geometry(_))) || ty.label == declared.label && matches!(ty.label.as_deref(), Some("enum" | "set")));
             let ty = traced_labels.get(position).cloned().flatten().or(told).unwrap_or(ty);
             let ty = if bits.contains(&position) { Type::unknown() } else { ty };
-            let ty = match literals.get(position) {
-                Some(Some(written)) => reylo_engine_core::literal::narrow(&ty, written).unwrap_or(ty),
-                _ => ty,
-            };
-            let identity = origin.filter(|_| bare.get(position) == Some(&true)).and_then(|(table, column)| crate::mysql_ids::key(table, column)).filter(|(_, family)| family.holds(&ty)).map(|(key, _)| key);
-            Column { identity, comment: origin.and_then(|(_, column)| column.comment()), ..Column::new(c.name.clone(), ty, !not_null) }
+            let (ty, whole) = held.narrow(position, &ty).unwrap_or((ty, None));
+            let identity = origin.filter(|_| bare.get(position) == Some(&true)).and_then(|(table, column)| crate::mysql_ids::key(table, column)).filter(|(_, family)| family.holds(ty.base())).map(|(key, _)| key);
+            Column { identity, whole, comment: origin.and_then(|(_, column)| column.comment()), ..Column::new(c.name.clone(), ty, !not_null) }
         })
         .collect();
     // A parameter MySQL types from a NULL beside it has NULL's type, a binary string, which says
@@ -694,7 +695,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 _ => ty,
             };
             let ty = if index.is_some_and(|i| by_null.contains(&i)) { Type::unknown() } else { ty };
-            let identity = typed.identities.get(name).filter(|(_, family)| family.holds(&ty)).map(|(key, _)| key.clone());
+            let identity = typed.identities.get(name).filter(|(_, family)| family.holds(ty.base())).map(|(key, _)| key.clone());
             Param { identity, nullable: nullable.contains(name), comment: typed.comments.get(name).cloned(), ..Param::new(name.clone(), ty) }
         })
         .collect();
@@ -1152,12 +1153,24 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
     // What may reach each leaf: a placeholder in a document is the value it is given too. It is read
     // off the text the server prepared, whose tables a placeholder may reach a leaf through.
     let flows: Vec<Vec<u8>> = texts.iter().zip(&outcomes).map(|(sql, outcome)| outcome.as_ref().map(|d| probe_flow(sql, d, dialect)).unwrap_or_default()).collect();
+    // The values each leaf holds, where they are all known, by its place in its probe's text.
+    let values: Vec<Vec<crate::mysql_literals::Values>> = if plan.columns.is_empty() {
+        Vec::new()
+    } else {
+        let keys = Keys { rebound: crate::mysql_derived::rebound(q), ..catalog(host, q)? };
+        let of = |sql: &str| match parse(dialect, sql).ok()?.pop()? {
+            // A document keeps each list whole, whatever its query's WHERE leaves of it.
+            Statement::Query(probe) => crate::mysql_literals::columns(&probe, &keys, false).map(|(values, _)| values),
+            _ => None,
+        };
+        texts.iter().map(|sql| of(sql).unwrap_or_default()).collect()
+    };
     // Each projection item's shape, in the column the item is.
     let widths = widths(q);
     let mut targets: Vec<Option<(Type, bool)>> = vec![None; widths.len()];
     for (target, shape) in &plan.columns {
         if let Some(slot) = targets.get_mut(*target) {
-            *slot = Some(resolve(shape, &outcomes, &plan, &flows, &documents, views, false));
+            *slot = Some(resolve(shape, &outcomes, &plan, &values, &flows, &documents, views, false));
         }
     }
     // Each select item that reads a member of a JSON column: what the column's CHECK holds there.
@@ -3434,21 +3447,21 @@ fn param_type(code: u32, charset: u32) -> Type {
 /// stored under its definition ([`stored_column`]) takes its narrowing, its `TEXT`'s capacity
 /// counted in code points, since the probe's origin may be a derived column's own name; text
 /// MySQL writes into a document as its bytes is marked so ([`crate::mysql_types::in_encoding`]).
-/// `inside` says the shape stands inside a document, where a JSON value that is JSON's null is a null.
+/// `values` are what each leaf holds, by its probe and its place there. `inside` says the shape stands inside a document, where a JSON value that is JSON's null is a null.
 #[allow(clippy::too_many_arguments)]
-fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysql_shape::Plan, flows: &[Vec<u8>], documents: &[Vec<Option<Value>>], views: &Views, inside: bool) -> (Type, bool) {
+fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysql_shape::Plan, values: &[Vec<crate::mysql_literals::Values>], flows: &[Vec<u8>], documents: &[Vec<Option<Value>>], views: &Views, inside: bool) -> (Type, bool) {
     // A value inside the document, in its slot: nullable where it may be NULL.
     let child = |s: &Shape| {
-        let (ty, non_null) = resolve(s, outcomes, plan, flows, documents, views, true);
+        let (ty, non_null) = resolve(s, outcomes, plan, values, flows, documents, views, true);
         Slot::new(ty, !non_null)
     };
     // The server's flag, or what the statement's groups say of an aggregate, or the flag of the
     // argument a call is as NULL as.
     let argument = |leaf: (usize, usize)| plan.follows.iter().find(|(call, _)| *call == leaf).and_then(|(_, (probe, index))| outcomes.get(*probe)?.as_ref()?.columns.get(*index));
     let flagged = |c: &crate::api::MysqlColumn| c.flags & 1 != 0 || matches!(shape, Shape::Column { probe, index } if plan.never_null.contains(&(*probe, *index)) || argument((*probe, *index)).is_some_and(|c| c.flags & 1 != 0));
-    // A value inside the document, narrowed to the constants the statement writes there.
-    let constant = |ty: Type, probe: usize, index: usize| match plan.constants.get(probe).and_then(|items| items.get(index)?.as_deref()) {
-        Some(written) if inside => reylo_engine_core::literal::narrow_inside(&ty, written).unwrap_or(ty),
+    // A value inside the document, narrowed to the ones its expression holds.
+    let narrowed = |ty: Type, probe: usize, index: usize| match values.get(probe).and_then(|items| items.get(index)?.as_deref()) {
+        Some(held) if inside => reylo_engine_core::literal::narrow_inside(&ty, held).unwrap_or(ty),
         _ => ty,
     };
     match shape {
@@ -3467,7 +3480,7 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
         // An object of any keys: a struct of no fields beside them, each value in one slot.
         Shape::Record { values, non_null, .. } => (crate::shape::record(child(values)), *non_null),
         Shape::Column { probe, index } => match outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index)) {
-            Some(c) if plan.booleans.contains(&(*probe, *index)) => (constant(Type::boolean(), *probe, *index), flagged(c)),
+            Some(c) if plan.booleans.contains(&(*probe, *index)) => (narrowed(Type::boolean(), *probe, *index), flagged(c)),
             // A BIT's digits, written as a BIT's bytes ([`BIT_DIGITS`]).
             Some(c) if c.r#type == 16 && plan.digits.contains(&(*probe, *index)) => (Type::unknown(), flagged(c)),
             // A truth value is an integer to the server, so no other type is in doubt.
@@ -3506,7 +3519,7 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
                     (Type::union(vec![Type::boolean(), ty]), non_null)
                 } else {
                     // Last, over all the value may be: a `true` that may be written as 1 is no constant.
-                    (constant(ty, *probe, *index), non_null)
+                    (narrowed(ty, *probe, *index), non_null)
                 }
             }
             None => (Type::unknown(), false),
@@ -3517,7 +3530,7 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
         Shape::Guarded { shape, probe, index, parsed } => {
             let column = outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index));
             let placed = flows.get(*probe).and_then(|f| f.get(*index)).is_none_or(|reached| reached & (ANY | PLACEHOLDERS) != 0);
-            let (ty, non_null) = resolve(shape, outcomes, plan, flows, documents, views, inside);
+            let (ty, non_null) = resolve(shape, outcomes, plan, values, flows, documents, views, inside);
             match column {
                 Some(_) if placed => (Type::unknown(), false),
                 Some(c) if c.r#type == 245 => (ty, non_null),
@@ -3530,14 +3543,14 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
             }
         }
         // A value the query may hand back NULL whatever its probe says ([`crate::mysql_shape`]).
-        Shape::Nullable(inner) => (resolve(inner, outcomes, plan, flows, documents, views, inside).0, false),
+        Shape::Nullable(inner) => (resolve(inner, outcomes, plan, values, flows, documents, views, inside).0, false),
         // One of several values the statement builds: a `CASE`'s is NULL where the branch it takes
         // is, and a `coalesce`'s only where every value it may take is.
         Shape::Choice { arms, first } => {
             let mut members = Vec::with_capacity(arms.len());
             let mut non_null = !*first;
             for arm in arms {
-                let (ty, arm_non_null) = resolve(arm, outcomes, plan, flows, documents, views, inside);
+                let (ty, arm_non_null) = resolve(arm, outcomes, plan, values, flows, documents, views, inside);
                 members.push(ty);
                 if *first {
                     non_null |= arm_non_null;
@@ -3933,6 +3946,11 @@ fn catalog(host: &Host, q: &Query) -> Lazy<Keys> {
 }
 
 impl Keys {
+    /// What the catalog says of a table, by its name as the statement writes it.
+    pub(crate) fn table(&self, table: &str) -> Option<&crate::mysql_tables::Table> {
+        self.tables.get(table)
+    }
+
     /// The columns of each unique key of a table.
     pub(crate) fn keys(&self, table: &str) -> &[Vec<String>] {
         self.tables.get(table).map(|table| table.unique.as_slice()).unwrap_or_default()
@@ -4461,7 +4479,7 @@ pub(crate) fn aggregate_where(e: &Expr, counts: &mut dyn FnMut(&ast::Function) -
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     #[test]
     fn a_null_value_is_written_as_text_for_the_second_prepare() {
@@ -4543,7 +4561,7 @@ mod tests {
     use serde_json::json;
 
     /// The keys of tables, each asked by its own name.
-    fn keys_over(tables: &[Document]) -> Keys {
+    pub(crate) fn keys_over(tables: &[Document]) -> Keys {
         Keys { tables: fixture::tables(&tables.iter().map(Document::name).collect::<Vec<_>>(), tables, false), ..Keys::default() }
     }
 

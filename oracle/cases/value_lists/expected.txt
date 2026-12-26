@@ -1,0 +1,67 @@
+bool_case.sql: many () -> { t: bool, y: bool(true)? }
+case_mixed.sql: many () -> { s: text(¬NUL, 'draft' | 'live' | 'gone' | 'other') }
+cast_text.sql: many () -> { t: text(¬NUL, 'free' | 'paid')?, l: int8(0 | 1), s: text(¬NUL) }
+coalesce_default.sql: many () -> { id: int4, note: text(¬NUL, 'live' | 'gone' | 'none') }
+collated.sql: many () -> { mark: text(¬NUL) }
+collated_union.sql: many () -> { mark: text(¬NUL) }
+computed.sql: many () -> { u: text(¬NUL), n: int4 }
+constant_collated.sql: many () -> { k: text(¬NUL) }
+delete_returning.sql: many () -> { status: text(¬NUL, 'draft' | 'live' | 'gone'), live: int2(0 | 1) }
+derived_renamed.sql: many () -> { a: text(¬NUL, 'draft' | 'live' | 'gone'), b: int2(0 | 1) }
+distinct_on.sql: many () -> { live: int2(0 | 1), status: text(¬NUL, 'draft' | 'live') } key (live) sorted (live nulls last) ordered
+double_rounded.sql: one () -> { n: numeric, t: text(¬NUL) }
+enum_text.sql: many () -> { level: public.level('low' | 'high'), t: text(¬NUL, 'low' | 'high'), c: text(¬NUL, 'low' | 'high' | 'none') }
+enum_text_only.sql: many () -> { j: text(¬NUL), t: text(¬NUL, 'low' | 'high'), status: text(¬NUL, 'open') }
+enum_text_where.sql: many () -> { level: public.level('low' | 'high'), t: text(¬NUL, 'high') }
+for_update.sql: many () -> { status: text(¬NUL, 'live') }
+generated.sql: many () -> { n: int4(1), twice: int4(2 | 4)? }
+greatest_least.sql: many () -> { g: text(¬NUL, 'draft' | 'live' | 'gone' | 'aaa'), l: int4(0 | 1) }
+grouping.sql: many () -> { status: text(¬NUL, 'draft' | 'live' | 'gone')?, live: int2(1)?, n: int8 }
+insert_returning.sql: one (id: int4) -> { status: text(¬NUL, 'draft' | 'live' | 'gone'), live: int2(0 | 1), tier: varchar(¬NUL, 'free' | 'paid' | 'none') }
+intersect.sql: many () -> { status: text(¬NUL, 'draft' | 'live' | 'gone') } key (status)
+intersect_loose.sql: many () -> { k: text(¬NUL) } key (k)
+intersect_padded.sql: many () -> { k: bpchar(¬NUL) } key (k)
+json.sql: many () -> { doc: jsonb { status: 'draft' | 'live' | 'gone', live: 0 | 1, note: 'free' | 'paid' | 'none' } }
+json_agg.sql: one () -> { items: jsonb ({ kind: 'org' | 'note', status: ('draft' | 'live' | 'gone')? })[]? }
+lateral.sql: many () -> { s: text(¬NUL, 'draft' | 'live' | 'gone') }
+min_max.sql: one () -> { first: text(¬NUL, 'draft' | 'live' | 'gone')?, live: int2(0 | 1)? }
+min_max_by_group.sql: many () -> { live: int2(0 | 1), s: text(¬NUL, 'draft' | 'live' | 'gone') } key (live)
+nullif_double.sql: one () -> { n: numeric?, b: int8? }
+nullif_null.sql: one () -> { v: text(¬NUL), doc: jsonb { v: string } }
+nullif_one.sql: many () -> { s: text(¬NUL, 'draft' | 'live' | 'gone')? }
+nullif_sampled.sql: many () -> { s: text(¬NUL, 'draft' | 'live' | 'gone' | 'none') }
+number_forms.sql: many () -> { vote: int2(-1 | 0 | 1), big: int8(1 | 2), one: int4(1), kind: text(¬NUL, 'post'), named: text(¬NUL, 'post' | 'none') }
+number_negative.sql: many () -> { vote: int2(0 | 1) }
+number_wide.sql: many () -> { n: int4(1) }
+numbers_written.sql: many () -> { n: int4(7 | 8 | 0) }
+padded.sql: many () -> { code: bpchar(=3, ¬NUL), t: text(¬NUL), z: bpchar(¬NUL) }
+recursive.sql: many () -> { n: int4, status: text(¬NUL) }
+ruled_returning.sql: many (id: int4) -> { status: text(¬NUL)?, s: text(¬NUL)? }
+sampled_twice.sql: many () -> { s: text(¬NUL, 'draft' | 'live' | 'gone') }
+scalar_subquery.sql: many () -> { id: int4, s: text(¬NUL, 'draft' | 'live' | 'gone')? } key (id)
+text_array_test.sql: many () -> { status: text(¬NUL, 'live' | 'gone') }
+union.sql: many () -> { kind: text(¬NUL, 'org' | 'note'), status: text(¬NUL, 'draft' | 'live' | 'gone')? }
+union_in_with.sql: many () -> { kind: text(¬NUL, 'org' | 'note'), status: text(¬NUL, 'draft' | 'live' | 'gone')?, id: int4 }
+untyped_cast.sql: many () -> { a: text(¬NUL)?, b: text(¬NUL), c: text(¬NUL)? }
+untyped_date.sql: one () -> { d: text(¬NUL)? }
+untyped_except.sql: at_most_one () -> { k: char(¬NUL) }
+untyped_nullif.sql: many () -> { k: char(¬NUL)? }
+update_moves.sql: many () -> { status: text(¬NUL, 'draft' | 'live' | 'gone'), s: text(¬NUL, 'draft' | 'live' | 'gone' | 'x') }
+values_rows.sql: many () -> { kind: text(¬NUL, 'a' | 'b'), n: int4(1 | 2) }
+varchar_nullable.sql: many () -> { tier: varchar(≤9, ¬NUL, 'free' | 'paid')?, t: varchar(¬NUL, 'free' | 'paid' | 'none') }
+view_kept.sql: many () -> { status: text(¬NUL, 'draft' | 'live' | 'gone'), live: int2(1) }
+view_union.sql: many () -> { kind: text(¬NUL, 'org'), status: text(¬NUL, 'draft' | 'live' | 'gone')? }
+volatile_case.sql: many () -> { k: text(¬NUL, 'a' | 'b') }
+where_before_max.sql: one () -> { s: text(¬NUL, 'live')? }
+where_equal.sql: many () -> { id: int4, status: text(¬NUL, 'live') } key (id)
+where_in.sql: many () -> { status: text(¬NUL, 'live' | 'gone'), live: int2(1) }
+where_none.sql: many () -> { status: text(¬NUL, 'draft' | 'live' | 'gone') }
+where_not.sql: many () -> { status: text(¬NUL, 'live' | 'gone') }
+where_or.sql: many () -> { status: text(¬NUL, 'draft' | 'live' | 'gone'), live: int2(0 | 1) }
+where_other_table.sql: many () -> { status: text(¬NUL, 'draft' | 'live' | 'gone'), note: text(¬NUL, 'live') }
+where_outer_null.sql: many () -> { id: int4, status: text(¬NUL, 'live' | 'gone')? }
+where_over_with.sql: many () -> { kind: text(¬NUL, 'note'), status: text(¬NUL, 'live') }
+where_param.sql: many (status: text(¬NUL, 'draft' | 'live' | 'gone')) -> { status: text(¬NUL, 'draft' | 'live' | 'gone') }
+whole_number.sql: many () -> { live: int2(0 | 1), l: int4(0 | 1 | 2) }
+with_star.sql: many () -> { status: text(¬NUL, 'draft' | 'live' | 'gone'), live: int2(0 | 1) }
+write_in_with.sql: many () -> { status: text(¬NUL, 'draft' | 'live' | 'gone'), live: int2 }

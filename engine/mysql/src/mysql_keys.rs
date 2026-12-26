@@ -131,7 +131,7 @@ impl Held {
     }
 }
 
-enum Source<'a> {
+pub(crate) enum Source<'a> {
     /// A table, by the name the statement gives it.
     Table(String),
     /// A derived table, a WITH query or a view, with the WITH queries its statement sees, and
@@ -143,18 +143,18 @@ enum Source<'a> {
     Other,
 }
 
-struct Item<'a> {
+pub(crate) struct Item<'a> {
     /// The name its columns go by, as written.
     alias: String,
-    source: Source<'a>,
+    pub(crate) source: Source<'a>,
     /// Whether an outer join can null-extend it.
     nullable: bool,
     /// Whether its alias renames its columns where the proof cannot follow: a table's or a LATERAL
     /// derived table's.
-    renamed: bool,
+    pub(crate) renamed: bool,
     /// The names a derived table's, a WITH query's or a view's columns go by, by position, where a
     /// column list renames them.
-    columns: Vec<String>,
+    pub(crate) columns: Vec<String>,
 }
 
 struct Conjunct<'a> {
@@ -200,21 +200,21 @@ struct Joined {
 }
 
 /// Where a column reference points.
-enum Placed {
+pub(crate) enum Placed {
     Item(usize, String),
     /// A column of an enclosing query.
     Outside,
     Unknown,
 }
 
-struct From<'a> {
-    items: Vec<Item<'a>>,
+pub(crate) struct From<'a> {
+    pub(crate) items: Vec<Item<'a>>,
     conjuncts: Vec<Conjunct<'a>>,
     /// The columns USING and NATURAL joins merge, a join's after those of the joins inside it.
     merges: Vec<Merged>,
     /// Whether a NATURAL join merges columns the proof cannot name, so that any bare name may be one.
     natural: bool,
-    refused: Option<&'static str>,
+    pub(crate) refused: Option<&'static str>,
     /// Whether the SELECT sees the FROM items of an enclosing query, as a LATERAL derived table's
     /// does and every query inside one: there a qualifier that matches one of its own items only in
     /// another case is, on a server that keeps case, an enclosing item's spelled the same.
@@ -230,7 +230,7 @@ struct From<'a> {
 }
 
 impl<'a> From<'a> {
-    fn read(s: &'a Select, ctes: &[Cte<'a>], enclosed: bool, folds: bool, keys: &'a Keys) -> From<'a> {
+    pub(crate) fn read(s: &'a Select, ctes: &[Cte<'a>], enclosed: bool, folds: bool, keys: &'a Keys) -> From<'a> {
         let mut from = From { items: Vec::new(), conjuncts: Vec::new(), merges: Vec::new(), natural: false, refused: None, enclosed, folds, keys, ctes: ctes.to_vec() };
         for twj in &s.from {
             from.flatten(twj, ctes, false);
@@ -360,7 +360,7 @@ impl<'a> From<'a> {
     }
 
     /// Whether a join merges columns, which a `*` then lists first.
-    fn merges_any(&self) -> bool {
+    pub(crate) fn merges_any(&self) -> bool {
         self.natural || !self.merges.is_empty()
     }
 
@@ -449,7 +449,7 @@ impl<'a> From<'a> {
     }
 
     /// The columns a `*` reads of item `i`: a table's but its INVISIBLE ones.
-    fn star(&self, i: usize) -> Option<Vec<String>> {
+    pub(crate) fn star(&self, i: usize) -> Option<Vec<String>> {
         match &self.items[i].source {
             Source::Table(t) if !self.items[i].renamed => self.keys.star(t),
             _ => self.columns(i),
@@ -457,7 +457,7 @@ impl<'a> From<'a> {
     }
 
     /// The item a qualifier names ([`crate::mysql_names::item`]).
-    fn named(&self, qualifier: &str) -> Option<usize> {
+    pub(crate) fn named(&self, qualifier: &str) -> Option<usize> {
         crate::mysql_names::item(self.items.iter().map(|it| it.alias.as_str()), qualifier)
     }
 
@@ -512,7 +512,7 @@ impl<'a> From<'a> {
         }
     }
 
-    fn place_expr(&self, e: &Expr) -> Option<Placed> {
+    pub(crate) fn place_expr(&self, e: &Expr) -> Option<Placed> {
         match e {
             _ if is_variable(e) => None,
             // A system variable (`@@version`, `@@session.sql_mode`) is no item's, though one may have
@@ -1585,7 +1585,7 @@ pub(crate) fn at_most_one(q: &Query, keys: &Keys) -> Result<(), String> {
 
 /// Runs `read`, whose every reading of a query is kept to its end ([`Found`]). What it finds is of its
 /// own catalog, so a run inside another keeps its own.
-fn finding<T>(read: impl FnOnce() -> T) -> T {
+pub(crate) fn finding<T>(read: impl FnOnce() -> T) -> T {
     struct Outer(Option<Found>);
     impl Drop for Outer {
         fn drop(&mut self) {
@@ -1603,19 +1603,23 @@ fn finding<T>(read: impl FnOnce() -> T) -> T {
 /// time, the work would double with each level of nesting. Every query asked about lives as long
 /// as the call: in the statement's tree, or among the views of [`Keys`].
 #[derive(Default)]
-struct Found {
+pub(crate) struct Found {
     at_most_one: HashMap<Asked, Result<(), String>>,
     keys: HashMap<Asked, Vec<Key>>,
     /// [`body_columns`] of a set operation, by its place.
     columns: HashMap<Asked, Option<Vec<(String, Held)>>>,
     /// [`From::merging`] of a join, by the place of its USING or NATURAL.
     merges: HashMap<Asked, Option<Vec<Merging>>>,
+    /// The values each column of a query holds ([`crate::mysql_literals`]).
+    pub(crate) values: HashMap<Asked, Option<crate::mysql_literals::Columns>>,
+    /// The values the CHECKs of a table list for its columns, by its place among the catalog's.
+    pub(crate) listed: HashMap<Asked, Option<crate::mysql_literals::Listed>>,
 }
 
 /// A query, by its place, whether it sees an enclosing query's FROM items, whether the server folds
 /// its comparisons ([`From::folds`]), and the WITH queries it sees, each by its name, its body's
 /// place, how many before it its body sees, and its column list.
-type Asked = (usize, bool, bool, Vec<(String, Option<usize>, usize, Vec<String>)>);
+pub(crate) type Asked = (usize, bool, bool, Vec<(String, Option<usize>, usize, Vec<String>)>);
 
 thread_local! {
     static FOUND: RefCell<Option<Found>> = const { RefCell::new(None) };
@@ -1634,7 +1638,7 @@ fn found<T: Clone>(table: fn(&mut Found) -> &mut HashMap<Asked, T>, q: &Query, o
 }
 
 /// [`found`], of what lives at `place` in the statement's tree or a view's.
-fn found_at<T: Clone>(table: fn(&mut Found) -> &mut HashMap<Asked, T>, place: usize, outer: &[Cte], enclosed: bool, folds: bool, find: impl FnOnce() -> T) -> T {
+pub(crate) fn found_at<T: Clone>(table: fn(&mut Found) -> &mut HashMap<Asked, T>, place: usize, outer: &[Cte], enclosed: bool, folds: bool, find: impl FnOnce() -> T) -> T {
     let running = FOUND.with(|found| found.borrow().is_some());
     if !running {
         return find();

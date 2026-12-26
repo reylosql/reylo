@@ -21,7 +21,7 @@ use crate::lex::{self, Lexed, Rewritten, Target};
 use crate::pgtypes::{not_null_rows, TypeRegistry, RELATION_TYPES_QUERY, TYPE_QUERY};
 use crate::returning::{self, Rows};
 use crate::types::{Cardinality, CheckFacts, DescribedColumn, DescribedStatement, Kind as TyKind, NonFinite, StatementKind, Type};
-use reylo_engine_core::literal::{narrow, Literal};
+use reylo_engine_core::literal::{Held, Literal};
 use syntax::postgres::protobuf::node::Node as NodeEnum;
 use reylo_engine_core::kept::kept;
 use serde_json::{json, Value};
@@ -1242,6 +1242,8 @@ struct Engine<'a> {
     /// view's columns, so they are settled from this statement instead. Not a materialized
     /// view's: its rows are those the statement returned at its last REFRESH.
     views: RefCell<HashMap<u32, String>>,
+    /// Those of the views the statement reads, and of the ones those read, by the name each goes by there.
+    definitions: RefCell<HashMap<String, String>>,
     /// The WITH queries being settled, outermost first: the statement text of each, the output
     /// positions taken as nullable for a read from inside itself, and whether such a read happened.
     with_stack: RefCell<Vec<(String, HashSet<usize>, bool)>>,
@@ -1349,7 +1351,7 @@ struct Nullable {
 
 impl<'a> Engine<'a> {
     fn new(host: &'a Host<'a>, session: &'a Session) -> Engine<'a> {
-        Engine { host, session, identities: RefCell::new(HashMap::new()), registry: RefCell::new(TypeRegistry::with_builtins()), relations: RefCell::new(HashMap::new()), columns_by_name: RefCell::new(HashMap::new()), oids_by_name: RefCell::new(HashMap::new()), stored: RefCell::new(HashSet::new()), column_types: RefCell::new(HashMap::new()), written_facts: RefCell::new(HashMap::new()), views: RefCell::new(HashMap::new()), with_stack: RefCell::new(Vec::new()), probed: RefCell::new(HashSet::new()), prewarmed: RefCell::new(HashSet::new()), probing: RefCell::new(Vec::new()), probe_calls: Cell::new(0), settled: RefCell::new(HashMap::new()), assumptions: Cell::new(0), casts: RefCell::new(Vec::new()), pinned: Cell::new(false), written: RefCell::new(HashMap::new()), written_values: RefCell::new(HashMap::new()), comments: RefCell::new(Comments::default()), limits: Cell::new(Limits { probes: MAX_PROBES, calls: MAX_PROBE_CALLS }), written_rows: RefCell::new(None), edited: Cell::new(false), column_oids: RefCell::new(Vec::new()), belied: RefCell::new(Vec::new()) }
+        Engine { host, session, identities: RefCell::new(HashMap::new()), registry: RefCell::new(TypeRegistry::with_builtins()), relations: RefCell::new(HashMap::new()), columns_by_name: RefCell::new(HashMap::new()), oids_by_name: RefCell::new(HashMap::new()), stored: RefCell::new(HashSet::new()), column_types: RefCell::new(HashMap::new()), written_facts: RefCell::new(HashMap::new()), views: RefCell::new(HashMap::new()), definitions: RefCell::new(HashMap::new()), with_stack: RefCell::new(Vec::new()), probed: RefCell::new(HashSet::new()), prewarmed: RefCell::new(HashSet::new()), probing: RefCell::new(Vec::new()), probe_calls: Cell::new(0), settled: RefCell::new(HashMap::new()), assumptions: Cell::new(0), casts: RefCell::new(Vec::new()), pinned: Cell::new(false), written: RefCell::new(HashMap::new()), written_values: RefCell::new(HashMap::new()), comments: RefCell::new(Comments::default()), limits: Cell::new(Limits { probes: MAX_PROBES, calls: MAX_PROBE_CALLS }), written_rows: RefCell::new(None), edited: Cell::new(false), column_oids: RefCell::new(Vec::new()), belied: RefCell::new(Vec::new()) }
     }
 
     fn run(&self, sql: &str, lexed: &Lexed, marked: &[String]) -> Lazy<Analysis> {
@@ -1465,6 +1467,7 @@ impl<'a> Engine<'a> {
         }
         let mut catalog = Catalog::of(catalog);
         *self.belied.borrow_mut() = crate::bodies::belied_labels(&mut catalog, self.host)?;
+        self.definitions.borrow_mut().clone_from(&view_definitions);
         catalog.views = view_definitions;
         catalog.not_null = self.not_null_columns();
         catalog.param_types = raw.params.clone();
@@ -1501,25 +1504,28 @@ impl<'a> Engine<'a> {
         // What the statement builds: the JSON its constructors build, the JSON it reads straight from
         // a WITH query or a derived table, and the fields of the rows it reads whole.
         let (shaped, places) = self.shaped_columns(&rewritten.sql, &described.columns, &trust, &catalog.columns, &raw.params)?;
+        // The values each column holds, where they are all known ([`crate::literals`]).
+        let mut tested = self.values(&rewritten.sql, &trust, &catalog.columns, true)?;
+        let mut whole = if tested.as_ref().is_some_and(|(_, narrowed)| *narrowed) { self.values(&rewritten.sql, &trust, &catalog.columns, false)? } else { None };
+        let held = Held::read(described.columns.len(), |by_tests| if by_tests { tested.take() } else { whole.take() });
         let registry = self.registry.borrow();
         let mut unresolved = Vec::new();
         let mut columns = Vec::with_capacity(described.columns.len());
         let comments = self.comments.borrow();
-        // The constants each column holds, where the statement writes them ([`crate::literals`]).
-        let literals = crate::literals::columns(&rewritten.sql).filter(|l| l.len() == described.columns.len()).unwrap_or_default();
         for (position, (col, shaped)) in described.columns.iter().zip(shaped).enumerate() {
-            let (ty, nullable) = match shaped {
+            let ((ty, whole), nullable) = match shaped {
                 Some(shaped) => {
                     unresolved.extend(shaped.unresolved.iter().map(|p| format!("{}: {p}", col.name)));
-                    (shaped.ty, shaped.nullable)
+                    ((shaped.ty, None), shaped.nullable)
                 }
                 None => {
-                    (column_type(col, &registry, literals.get(position).and_then(Option::as_deref), narrow), col.nullable)
+                    let ty = column_type(col, &registry);
+                    (held.narrow(position, &ty).filter(|_| holds_constants(col)).unwrap_or((ty, None)), col.nullable)
                 }
             };
             let comment = comments.columns.get(position).cloned().flatten();
             let delimiter = registry.delimiter(col.type_oid);
-            columns.push(Column { name: col.name.clone(), ty, nullable, comment, delimiter, described: None, identity: None });
+            columns.push(Column { name: col.name.clone(), ty, nullable, comment, delimiter, described: None, identity: None, whole });
         }
         // Each parameter's columns by its number, gathered once: those it is written to, and those
         // it is written to whole and bare.
@@ -1533,6 +1539,11 @@ impl<'a> Engine<'a> {
             out
         };
         let (written_to, bare_written_to) = (by_number(&written), by_number(&bare_written));
+        // The values of the listed column each is compared with, where the statement uses it for nothing else.
+        let mut compared = match raw.params.iter().any(|&oid| registry.holds_strings(oid)) && catalog.columns.lists() {
+            true => crate::literals::params(&rewritten.sql, &catalog.columns, &catalog.views, &trust),
+            false => HashMap::new(),
+        };
         let bare_numbers: HashSet<i32> = parsed.as_ref().map(|p| p.bare.iter().map(|(n, _, _)| *n).collect()).unwrap_or_default();
         let params = lexed
             .params
@@ -1583,7 +1594,7 @@ impl<'a> Engine<'a> {
                 let mut noted = written_to[i].iter().map(|(rel, att)| comments.written.get(&(*rel, *att)));
                 let first = noted.next().flatten();
                 let comment = first.filter(|c| noted.all(|other| other == Some(*c))).cloned();
-                Param { nullable, comment, delimiter: registry.delimiter(o), ..Param::new(name.clone(), facts.apply(with_document(with_values(ty, values.as_deref(), registry.holds_strings(o)), document.as_ref()))) }
+                Param { nullable, comment, delimiter: registry.delimiter(o), compared: compared.remove(&(i as i32 + 1)), ..Param::new(name.clone(), facts.apply(with_document(with_values(ty, values.as_deref(), registry.holds_strings(o)), document.as_ref()))) }
             })
             .collect();
 
@@ -1982,27 +1993,13 @@ impl<'a> Engine<'a> {
         }
         // Each parameter's appearances in the tree the walk reads, which repeats one a row
         // comparison compares more than once (`row_comparisons`), so that every one is a use.
-        let mut counts = vec![0usize; uses.len()];
-        let mut pending = Vec::new();
-        if uses.iter().any(|keys| !keys.is_empty()) {
-            pending.push(tree.json().ok()?);
-        }
-        while let Some(value) = pending.pop() {
-            match value {
-                Value::Object(map) => {
-                    let number = map.get("ParamRef").and_then(|p| p.get("number")).and_then(Value::as_u64);
-                    if let Some(count) = number.and_then(|n| usize::try_from(n).ok()?.checked_sub(1)).and_then(|i| counts.get_mut(i)) {
-                        *count += 1;
-                    }
-                    pending.extend(map.values());
-                }
-                Value::Array(items) => pending.extend(items),
-                _ => {}
-            }
-        }
-        for ((param, keys), count) in analysis.params.iter_mut().zip(uses).zip(counts) {
+        let counts = match uses.iter().any(|keys| !keys.is_empty()) {
+            true => crate::literals::appearances(tree.json().ok()?),
+            false => HashMap::new(),
+        };
+        for ((param, keys), number) in analysis.params.iter_mut().zip(uses).zip(1..) {
             if let Some(first) = keys.first() {
-                if keys.iter().all(|key| key == first) && count == keys.len() {
+                if keys.iter().all(|key| key == first) && counts.get(&number) == Some(&keys.len()) {
                     param.identity = Some(first.to_string());
                 }
             }
@@ -2353,6 +2350,31 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// The values each result column of `sql` holds ([`crate::literals::columns`]).
+    fn values(&self, sql: &str, trust: &Trust, columns: &Columns, tested: bool) -> Lazy<Option<(Vec<Option<Vec<Literal>>>, bool)>> {
+        let written = match self.written_rows.borrow().as_ref().filter(|rows| !rows.targets.is_empty()) {
+            Some(rows) => self.oids_by_name.borrow().iter().filter(|(_, oid)| rows.targets.contains_key(oid)).map(|(name, _)| name.clone()).collect(),
+            None => HashSet::new(),
+        };
+        loop {
+            // An enum none of the statement's own columns is of, whose labels are read here first.
+            let unread = RefCell::new(Vec::new());
+            let labels = |oid: u32| match self.registry.borrow().get(oid) {
+                Some(ty) => (ty.kind == crate::pgtypes::TypeKind::Enum).then(|| ty.labels.clone()),
+                None => {
+                    unread.borrow_mut().push(oid);
+                    None
+                }
+            };
+            let values = crate::literals::columns(sql, crate::literals::Reads { columns, views: &self.definitions.borrow(), written: &written, trust, labels: &labels, tested });
+            let unread = unread.into_inner();
+            if unread.is_empty() {
+                return Some(values);
+            }
+            self.types(&unread)?;
+        }
+    }
+
     /// The JSON shapes `sql`'s own constructors build, with the describes of the probes they read
     /// and the JSON each probe column reads from a WITH query or a derived table ([`Engine::built`]).
     fn shapes(&self, sql: &str, trust: &Trust, columns: &Columns, params: &[u32], depth: usize) -> Lazy<(jsonshape::Plan, Vec<Option<jsonshape::Outcome>>)> {
@@ -2412,8 +2434,9 @@ impl<'a> Engine<'a> {
                     Vec::new()
                 }
             };
-            let constants = crate::literals::columns(text).filter(|c| c.len() == d.columns.len()).unwrap_or_default();
-            outcomes.push(Some(jsonshape::Outcome { columns: d.columns, outer_join, present, built, constants }));
+            // A document keeps each list whole, whatever its query's WHERE leaves of it.
+            let values = self.values(text, trust, columns, false)?.map(|(values, _)| values).filter(|v| v.len() == d.columns.len()).unwrap_or_default();
+            outcomes.push(Some(jsonshape::Outcome { columns: d.columns, outer_join, present, built, values }));
         }
         if pending {
             return None;
@@ -4601,18 +4624,19 @@ struct ItemColumn {
 
 /// A described column as a type, a result column's or a probe's: what the catalog says of it, with
 /// what its statement's analysis says of an array it builds (`array[x, null]` holds a NULL element)
-/// and of the values, the document and the non-finite values a CHECK keeps it to or out of, and
-/// `narrow`ed to the `constants` the statement writes there ([`crate::literals`]). A built-in type
-/// holds a constant as written; a user's type reads it with an input function of its own.
-pub(crate) fn column_type(col: &DescribedColumn, registry: &TypeRegistry, constants: Option<&[Literal]>, narrow: fn(&Type, &[Literal]) -> Option<Type>) -> Type {
+/// and of the values, the document and the non-finite values a CHECK keeps it to or out of.
+pub(crate) fn column_type(col: &DescribedColumn, registry: &TypeRegistry) -> Type {
     let ty = if col.whole_row { registry.render_row(col.type_oid) } else { nest(col, registry) };
     // A built array of arrays carries its elements' nullability at its innermost level ([`nest`]).
     let items = if col.nested.is_some() { None } else { col.nullable_items };
-    let ty = col.facts.apply(col.non_finite.apply(with_document(with_values(with_distinct(with_items(ty, items), col.distinct_items), col.values.as_deref(), registry.holds_strings(col.type_oid)), col.document.as_ref())));
-    match constants {
-        Some(constants) if col.type_oid < FIRST_NORMAL_OID && !col.whole_row => narrow(&ty, constants).unwrap_or(ty),
-        _ => ty,
-    }
+    col.facts.apply(col.non_finite.apply(with_document(with_values(with_distinct(with_items(ty, items), col.distinct_items), col.values.as_deref(), registry.holds_strings(col.type_oid)), col.document.as_ref())))
+}
+
+/// Whether a column holds the constants the statement writes there as it writes them, and so narrows to
+/// them ([`crate::literals`]): a built-in type does, and a user's type reads each with an input function
+/// of its own.
+pub(crate) fn holds_constants(col: &DescribedColumn) -> bool {
+    col.type_oid < FIRST_NORMAL_OID && !col.whole_row
 }
 
 /// `ty` as the values `document` admits, when it is a JSON value a CHECK holds to a JSON Schema
@@ -5668,6 +5692,7 @@ fn sorted(mut names: Vec<String>) -> Vec<String> {
 /// knows of functions, added to `into`: those of the tables a view reads and the functions it
 /// calls.
 fn merge_keys(into: &mut Facts, from: Facts) {
+    into.columns.merge(from.columns);
     for (rel, keys) in from.unique_keys {
         into.unique_keys.entry(rel).or_insert(keys);
     }
@@ -6454,7 +6479,7 @@ fn total_order(sql: &str, parsed: Option<&Parsed>, cardinality: &Cardinality, co
 
 /// Whether values of `ty` have no collation: a number, a truth value, bytes, a UUID or a time.
 fn uncollated(ty: &Type) -> bool {
-    matches!(ty.kind, TyKind::Boolean(_) | TyKind::Integer(_) | TyKind::Float(_) | TyKind::Decimal(_) | TyKind::Bytes(_) | TyKind::Uuid(_) | TyKind::Date(_) | TyKind::Time(_) | TyKind::DateTime(_) | TyKind::Instant(_) | TyKind::Duration(_))
+    matches!(ty.base().kind, TyKind::Boolean(_) | TyKind::Integer(_) | TyKind::Float(_) | TyKind::Decimal(_) | TyKind::Bytes(_) | TyKind::Uuid(_) | TyKind::Date(_) | TyKind::Time(_) | TyKind::DateTime(_) | TyKind::Instant(_) | TyKind::Duration(_))
 }
 
 #[cfg(test)]

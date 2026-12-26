@@ -1,6 +1,7 @@
 //! The columns a table's CHECKs hold to a value in the rows a statement reads: the rule every
 //! database shares. And the lists a CHECK keeps a column to ([`Condition::lists`]), and whether a
-//! statement's rows are all ones a partial unique index holds ([`implied`]).
+//! statement's rows are all ones a partial unique index holds ([`implied`]), and which values of a
+//! column's list they may hold ([`passing`]).
 //!
 //! A row passes a CHECK that is TRUE or NULL. So a column holds a value in every row for which the
 //! CHECK would be FALSE were it NULL: `name`, by `check (kind <> 'service' or name is not null)`,
@@ -9,7 +10,7 @@
 //! column each, and [`held`] supposes each column NULL in turn. Nothing here evaluates an
 //! expression: whatever else a CHECK holds is [`Condition::Other`], which is never known.
 
-use crate::literal::Literal;
+use crate::literal::{canonical_number, Literal};
 
 /// A CHECK, a partial index's WHERE, or a test a statement makes of a row, as far as it tests one
 /// column at a time.
@@ -142,15 +143,14 @@ impl Condition {
         }
     }
 
-    /// The lists the condition keeps a column to, of a CHECK whose columns an engine names one of
-    /// alone: a test of the column, each of an AND, or one beside its own `is null` under an OR, which
-    /// only lets NULL through as well.
-    pub fn lists(&self) -> Vec<&[Literal]> {
+    /// The lists the condition keeps a column to, each with the column's name: a test of the column,
+    /// each of an AND, or one beside its own `is null` under an OR, which only lets NULL through as well.
+    pub fn lists(&self) -> Vec<(&str, &[Literal])> {
         match self {
-            OneOf(_, values) => vec![values],
+            OneOf(column, values) => vec![(column, values)],
             All(of) => of.iter().flat_map(Condition::lists).collect(),
             Any(of) => match of.as_slice() {
-                [Null(_), list] | [list, Null(_)] => list.lists(),
+                [Null(null), list] | [list, Null(null)] => list.lists().into_iter().filter(|(column, _)| column == null).collect(),
                 _ => Vec::new(),
             },
             _ => Vec::new(),
@@ -169,10 +169,14 @@ impl Condition {
     }
 }
 
-/// Whether every value a literal stands for is one another does: the same literal, or a number of a
-/// truth value's.
+/// Whether every value a literal stands for is one another does: the same string or number, however the
+/// number is written, or a number of a truth value's.
 fn within(a: &Literal, b: &Literal) -> bool {
-    a == b || matches!((a, b), (Literal::Number(n), Literal::Boolean(truth)) if (n != "0") == *truth)
+    match (a, b) {
+        (Literal::Number(a), Literal::Number(b)) => same(a, b) == Some(true),
+        (Literal::Number(n), Literal::Boolean(truth)) => same(n, "0").is_some_and(|zero| zero != *truth),
+        _ => a == b,
+    }
 }
 
 /// Whether two literals are two values of a column that compares with both: numbers that differ, or
@@ -180,16 +184,29 @@ fn within(a: &Literal, b: &Literal) -> bool {
 /// a padding collation ignore. An engine reads a string only beside a column whose collation takes
 /// no other two for one, as one of a language's own may (Lithuanian `ch` and `c`, Latin `i` and `j`).
 fn differ(a: &Literal, b: &Literal) -> bool {
-    let folded = |text: &str| {
-        text.bytes().all(|b| (b' '..=b'~').contains(&b)).then(|| text.trim_end_matches(' ').to_ascii_lowercase())
-    };
+    let printable = |text: &str| text.bytes().all(|b| (b' '..=b'~').contains(&b));
     match (a, b) {
-        (Literal::Text(a), Literal::Text(b)) => folded(a).zip(folded(b)).is_some_and(|(a, b)| a != b),
-        (Literal::Number(a), Literal::Number(b)) => a != b,
+        (Literal::Text(a), Literal::Text(b)) => !a.trim_end_matches(' ').eq_ignore_ascii_case(b.trim_end_matches(' ')) && printable(a) && printable(b),
+        (Literal::Number(a), Literal::Number(b)) => same(a, b) == Some(false),
         (Literal::Boolean(a), Literal::Boolean(b)) => a != b,
-        (Literal::Number(n), Literal::Boolean(truth)) | (Literal::Boolean(truth), Literal::Number(n)) => (n != "0") != *truth,
+        (Literal::Number(n), Literal::Boolean(truth)) | (Literal::Boolean(truth), Literal::Number(n)) => same(n, "0").is_some_and(|zero| zero == *truth),
         _ => false,
     }
+}
+
+/// Whether two numbers are one, where their digits say: a fraction or an exponent may be a double's,
+/// which past fifteen digits is the number nearest them.
+fn same(a: &str, b: &str) -> Option<bool> {
+    // A whole number as a server prints it, of which another text is another.
+    let whole = |n: &str| {
+        let digits = n.strip_prefix('-').unwrap_or(n);
+        (digits.bytes().all(|b| b.is_ascii_digit()) && !digits.is_empty() && !digits.starts_with('0')) || n == "0"
+    };
+    if a == b || whole(a) && whole(b) {
+        return Some(a == b);
+    }
+    let exact = |n: &str| canonical_number(n).filter(|canonical| whole(n) || !n.contains(['.', 'e', 'E']) || canonical.trim_start_matches('-').replace('.', "").trim_matches('0').len() <= 15);
+    Some(exact(a)? == exact(b)?)
 }
 
 /// The columns a table's CHECKs hold to a value in each of its rows of which every one of `facts`,
@@ -216,6 +233,32 @@ pub fn held(checks: &[Condition], facts: &[Condition], outer: bool) -> Vec<Strin
 /// the tests they passed imply it.
 pub fn implied(condition: &Condition, facts: &[Condition]) -> bool {
     condition.known(&tests(facts), None) == Some(true)
+}
+
+/// The values the CHECKs of a table list for each of its columns, each value in every list of its
+/// column that `takes`: a list the engine says is one of values the column holds as they are written.
+pub fn listed<'c>(checks: &'c [Condition], takes: impl Fn(&str, &[Literal]) -> bool) -> Vec<(&'c str, Vec<Literal>)> {
+    let mut out: Vec<(&str, Vec<Literal>)> = Vec::new();
+    for (column, values) in checks.iter().flat_map(Condition::lists).filter(|(column, values)| takes(column, values)) {
+        match out.iter_mut().find(|(known, _)| *known == column) {
+            Some((_, kept)) => kept.retain(|v| values.contains(v)),
+            None => out.push((column, values.to_vec())),
+        }
+    }
+    out
+}
+
+/// Which of `values`, the ones a column holds, it may hold in a row of which every one of `facts` is
+/// TRUE: all but those one of them is FALSE of. Where that leaves none, no row passed the facts, and
+/// `values` stay as they are.
+pub fn passing(column: &str, values: Vec<Literal>, facts: &[Condition]) -> Vec<Literal> {
+    let facts = tests(facts);
+    let passes = |value: &Literal| {
+        let is = OneOf(column.into(), vec![value.clone()]);
+        !facts.iter().any(|fact| fact.known(&[&is], None) == Some(false))
+    };
+    let kept: Vec<Literal> = values.iter().filter(|v| passes(v)).cloned().collect();
+    if kept.is_empty() { values } else { kept }
 }
 
 /// Each of `facts`, and each side of an AND as a test of its own.
@@ -247,6 +290,27 @@ mod tests {
 
     fn null(column: &str) -> Condition {
         Null(column.into())
+    }
+
+    #[test]
+    fn a_test_leaves_the_values_it_is_not_false_of() {
+        let kept = |facts: &[Condition]| passing("kind", text(&["a", "b", "c"]), facts);
+        assert_eq!(kept(&[is("kind", &["a"])]), text(&["a"]));
+        assert_eq!(kept(&[is("kind", &["b", "a", "z"])]), text(&["a", "b"]));
+        assert_eq!(kept(&[Condition::not(is("kind", &["b"]))]), text(&["a", "c"]));
+        assert_eq!(kept(&[All(vec![Condition::not(is("kind", &["b"])), Condition::not(is("kind", &["c"]))])]), text(&["a"]));
+        // An OR one side of which another column may pass, and a test of another column.
+        assert_eq!(kept(&[Any(vec![is("kind", &["a"]), is("name", &["x"])])]), text(&["a", "b", "c"]));
+        assert_eq!(kept(&[is("name", &["a"]), Other]), text(&["a", "b", "c"]));
+        // Another case of a listed string may be the string, and a test no value passes says nothing.
+        assert_eq!(kept(&[is("kind", &["A"])]), text(&["a"]));
+        assert_eq!(kept(&[is("kind", &["z"])]), text(&["a", "b", "c"]));
+        let flags = |facts: &[Condition]| passing("on", vec![Literal::Number("0".into()), Literal::Number("1".into())], facts);
+        assert_eq!(flags(&[OneOf("on".into(), vec![Literal::Number("1".into())])]), [Literal::Number("1".into())]);
+        // One number written two ways, and one whose digits do not say.
+        let numbers = |values: &[&str]| values.iter().map(|v| Literal::Number(v.to_string())).collect::<Vec<_>>();
+        assert_eq!(passing("n", numbers(&["-0", "007", "0x10", "8"]), &[OneOf("n".into(), numbers(&["0", "7"]))]), numbers(&["-0", "007", "0x10"]));
+        assert_eq!(passing("n", numbers(&["1.00000000000000001", "9007199254740993.0", "2.50", "3e0", "4"]), &[OneOf("n".into(), numbers(&["1", "9007199254740992", "2.5", "3"]))]), numbers(&["1.00000000000000001", "9007199254740993.0", "2.50", "3e0"]));
     }
 
     #[test]
@@ -380,9 +444,14 @@ mod tests {
     #[test]
     fn a_check_keeps_a_column_to_each_list_it_tests() {
         let status = is("status", &["open", "paid"]);
-        assert_eq!(status.lists(), [text(&["open", "paid"])]);
-        assert_eq!(Any(vec![null("status"), status.clone()]).lists(), [text(&["open", "paid"])]);
-        assert_eq!(All(vec![status.clone(), Other, is("status", &["paid"])]).lists(), [text(&["open", "paid"]), text(&["paid"])]);
+        let lists = |of: &Condition| of.lists().into_iter().map(|(column, values)| (column.to_string(), values.to_vec())).collect::<Vec<_>>();
+        let status_of = |values: &[&str]| ("status".to_string(), text(values));
+        assert_eq!(lists(&status), [status_of(&["open", "paid"])]);
+        assert_eq!(lists(&Any(vec![null("status"), status.clone()])), [status_of(&["open", "paid"])]);
+        assert_eq!(lists(&All(vec![status.clone(), Other, is("status", &["paid"])])), [status_of(&["open", "paid"]), status_of(&["paid"])]);
+        // Each value a column's every list holds, and none of a list beside another column's NULL.
+        assert_eq!(listed(&[All(vec![status.clone(), is("kind", &["a"])]), is("status", &["paid", "gone"])], |_, _| true), [("status", text(&["paid"])), ("kind", text(&["a"]))]);
+        assert!(Any(vec![null("kind"), status.clone()]).lists().is_empty());
         for loose in [Any(vec![status.clone(), Other]), Condition::not(status.clone()), Condition::same((status, None), (Condition::holds("name"), None))] {
             assert!(loose.lists().is_empty(), "{loose:?}");
         }
@@ -397,6 +466,6 @@ mod tests {
         let arms = [null("kind"), is("kind", &["a"]), is("tier", &["x"]), is("kind", &["b"])];
         assert_eq!(arms.clone().into_iter().reduce(|left, arm| Condition::any(vec![left, arm])), Some(list.clone()));
         assert_eq!(arms.into_iter().rev().reduce(|right, arm| Condition::any(vec![arm, right])), Some(list));
-        assert_eq!(Condition::any(vec![null("kind"), Condition::any(vec![is("kind", &["a"]), is("kind", &["b"])])]).lists(), [text(&["a", "b"])]);
+        assert_eq!(Condition::any(vec![null("kind"), Condition::any(vec![is("kind", &["a"]), is("kind", &["b"])])]).lists(), [("kind", &text(&["a", "b"])[..])]);
     }
 }

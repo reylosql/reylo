@@ -1,0 +1,43 @@
+case_mixed.sql: many () -> { s: varchar(≤9 bytes, windows-1252) }
+coalesce_default.sql: many () -> { id: int, note: varchar(≤9 bytes, windows-1252) }
+computed.sql: many () -> { u: varchar(≤9 bytes, windows-1252), n: int }
+cte_any_case.sql: many () -> { kind: varchar(≤3 bytes, windows-1252), k: varchar(≤3 bytes, windows-1252) }
+derived_renamed.sql: many () -> { a: varchar(≤9 bytes, windows-1252), b: int }
+except_padded.sql: many () -> { k: nvarchar(≤5 units, UTF-16, ill-formed, 'a' | 'other') }
+for_json.sql: many () -> {  } !! reylo10: SQL Server sends a top-level FOR JSON's or FOR XML's text in pieces, which drivers join differently: select it as a column instead, as in select (select … for json path) as doc.
+iif.sql: many () -> { s: varchar(≤3 bytes, windows-1252, 'on' | 'off'), c: varchar(≤1 bytes, windows-1252)? }
+intersect_padded.sql: many () -> { k: nvarchar(≤4 units, UTF-16, ill-formed, 'a' | 'none') }
+isnull_constant.sql: one () -> { k: varchar(≤3 bytes, windows-1252) }
+isnull_cuts.sql: many () -> { k: varchar(≤3 bytes, windows-1252) }
+joined_lines.sql: many () -> { k: varchar(≤14 bytes, windows-1252) }
+json_subquery.sql: many () -> { id: int, notes: json ({ id: int32, kind: 'note', s?: string })[]? }
+lookup.sql: at_most_one (id: int) -> { status: varchar(≤9 bytes, windows-1252), live: int(1 | 0), flag: bit }
+lookup_where.sql: at_most_one (id: int) -> { live: int(1), l: int(1 | 2) }
+min_max.sql: one () -> { first: varchar(≤9 bytes, windows-1252)?, live: int? }
+min_max_by_group.sql: many () -> { live: int, s: varchar(≤9 bytes, windows-1252) }
+nullif_one.sql: many () -> { s: varchar(≤9 bytes, windows-1252)? }
+number_forms.sql: many () -> { vote: smallint(1 | 0 | -1), big: bigint(2 | 1), one: int(1), kind: varchar(≤9 bytes, windows-1252), named: varchar(≤9 bytes, windows-1252) }
+number_negative.sql: many () -> { vote: smallint(1 | 0) }
+output.sql: one (id: int) -> { did: varchar(≤4 bytes, windows-1252, 'made'), live: int }
+recursive.sql: many () -> { n: int?, k: varchar(≤1 bytes, windows-1252)? }
+scalar_subquery.sql: many () -> { id: int, s: varchar(≤9 bytes, windows-1252)? }
+unicode.sql: one () -> { a: nvarchar(≤1 units, UTF-16, ill-formed, 'é'), b: varchar(≤1 bytes, windows-1252), c: varchar(≤5 bytes, windows-1252, 'plain') }
+union.sql: many () -> { kind: varchar(≤4 bytes, windows-1252, 'org' | 'note'), status: varchar(≤9 bytes, windows-1252)? }
+union_in_with.sql: many () -> { kind: varchar(≤4 bytes, windows-1252, 'org' | 'note'), status: varchar(≤9 bytes, windows-1252)?, id: int }
+values_rows.sql: many () -> { kind: varchar(≤3 bytes, windows-1252, 'a' | 'bcd'), n: int(1 | 2) }
+view_kept.sql: many () -> { status: varchar(≤9 bytes, windows-1252), live: int }
+view_union.sql: many () -> { kind: varchar(≤4 bytes, windows-1252), status: varchar(≤9 bytes, windows-1252)? }
+volatile_case.sql: many () -> { k: varchar(≤1 bytes, windows-1252, 'a' | 'b') }
+where_before_max.sql: one () -> { s: varchar(≤9 bytes, windows-1252)? }
+where_equal.sql: many () -> { id: int, status: varchar(≤9 bytes, windows-1252) }
+where_in.sql: many () -> { status: varchar(≤9 bytes, windows-1252), live: int(1) }
+where_none.sql: many () -> { status: varchar(≤9 bytes, windows-1252) }
+where_not.sql: many () -> { status: varchar(≤9 bytes, windows-1252) }
+where_or.sql: many () -> { status: varchar(≤9 bytes, windows-1252), live: int(1 | 0) }
+where_other_table.sql: many () -> { status: varchar(≤9 bytes, windows-1252), note: varchar(≤9 bytes, windows-1252) }
+where_outer_null.sql: many () -> { id: int, status: varchar(≤9 bytes, windows-1252)? }
+where_over_with.sql: many () -> { kind: varchar(≤4 bytes, windows-1252, 'org' | 'note'), status: varchar(≤9 bytes, windows-1252) }
+where_param.sql: many (status: varchar(≤9 bytes, windows-1252)) -> { status: varchar(≤9 bytes, windows-1252) }
+whole_number.sql: many () -> { live: int, l: int }
+with_forward.sql: many () -> { kind: varchar(≤9 bytes, windows-1252)? }
+with_star.sql: many () -> { status: varchar(≤9 bytes, windows-1252), live: int }

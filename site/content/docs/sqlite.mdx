@@ -175,6 +175,43 @@ from members
 
 </InferenceCard>
 
+A parameter compared with it takes one of its values too. Cast it as `:role::text`, or also use it for something else in the query, and it takes any string:
+
+<InferenceCard>
+
+```sql schema dialect="sqlite"
+create table members (
+  id integer primary key,
+  role text not null check (role in ('admin', 'member'))
+) strict;
+```
+
+```sql file="lite_types_check_param.sql" dialect="sqlite"
+select role
+from members
+where role <> :role
+```
+
+</InferenceCard>
+
+An `integer` column limited to a list is a union of its numbers in a result. A parameter written to it is still a `number`.
+
+<InferenceCard>
+
+```sql schema dialect="sqlite"
+create table tools (
+  id integer primary key,
+  enabled integer not null check (enabled in (0, 1))
+) strict;
+```
+
+```sql file="lite_types_check_int.sql" dialect="sqlite"
+select id, enabled
+from tools
+```
+
+</InferenceCard>
+
 **`typeof()` checks**
 
 SQLite enforces a `CHECK` on `typeof()`. It gives one type to a column declared `NUMERIC`, `UUID`, `DATE`, or any other name SQLite has no type for:
@@ -715,7 +752,7 @@ A parameter accepts the same values `.run()` returns for its type. You can pass 
 | A `BIGINT`, `INT8` or `UNSIGNED BIG INT` column | `number` or `bigint` |
 | `REAL` | `number` |
 | `TEXT` | `string` |
-| A `TEXT` column a `CHECK` limits to a list | the union of the list, written into the column with no cast |
+| A `TEXT` column a `CHECK` limits to a list | the union of the list, written into the column or compared with it with no cast |
 | `BLOB` | `Uint8Array` |
 | `NUMERIC`, a `BOOLEAN` or `DATE` column's included | `number`, `string` or `boolean` |
 | A typed JSON parameter | what its schema admits |

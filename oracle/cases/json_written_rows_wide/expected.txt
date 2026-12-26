@@ -12,7 +12,7 @@ tt_json_expr.sql: at_most_one () -> { doc: jsonb { x: string?, u: string?, a: st
 tt_json_fields.sql: at_most_one () -> { doc: jsonb { tag: string?, qty: int64?, score: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, tags: string?[]? } }
 tt_json_shared_leaf.sql: at_most_one () -> { x: text(¬NUL)?, doc: jsonb { x: string? } }
 tt_json_whole.sql: at_most_one () -> { doc: jsonb { row: { id: int32?, tag: string?, qty: int64?, score: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, tags: string?[]? }, j: { id: int32?, tag: string?, qty: int64?, score: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, tags: string?[]? }, r: any } }
-tt_merge.sql: many () -> { doc: jsonb { tag: string?, sid: int32, tags: string?[]? } }
+tt_merge.sql: many () -> { doc: jsonb { tag: string?, sid: 8 | 1, tags: string?[]? } }
 tt_shared_other.sql: at_most_one () -> { u: text(¬NUL)?, doc: jsonb { x: string? } }
 tt_update.sql: many () -> { doc: jsonb { tag: string?, old: { id: int32?, tag: string?, qty: int64?, score: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, tags: string?[]? }, new: { id: int32?, tag: string?, qty: int64?, score: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, tags: string?[]? }, ot: string?, nt: string? } }
 tt_whole_main.sql: at_most_one () -> { row: public.tt{ id: int4?, tag: text(¬NUL)?, qty: int8?, score: numeric?, tags: text(¬NUL)?[]? } }

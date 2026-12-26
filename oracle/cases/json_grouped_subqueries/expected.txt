@@ -47,12 +47,12 @@ nested_agg_mid.sql: one () -> { j: jsonb { m: int64?, k: 1 }? }
 nested_inner_own.sql: one () -> { j: jsonb { t: string, c: int64, m: { x: int32, a: int64[] }? }? }
 nested_mid_level.sql: one () -> { j: jsonb { t: string, m: int64, a: int64[] }? }
 nested_outermost_agg.sql: many () -> { j: jsonb { t: string, m: int64? }? }
-no_from_grouped_top.sql: many () -> { id: int8, j: jsonb { m: int32, s: number(decimal) | 'NaN' | 'Infinity' | '-Infinity', a: int64[] } } key (id)
-no_from_own.sql: many () -> { j: jsonb { m: int32, c: int64, a: 2[] } }
+no_from_grouped_top.sql: many () -> { id: int8, j: jsonb { m: 3, s: number(decimal) | 'NaN' | 'Infinity' | '-Infinity', a: int64[] } } key (id)
+no_from_own.sql: many () -> { j: jsonb { m: 1, c: int64, a: 2[] } }
 null_funcs_grouped_sub.sql: one () -> { j: jsonb { ni: int32?, y: int32?, m: string?, c: int64, z: int32? }? }
 order_outer.sql: many () -> { j: jsonb { t: string, s: string? }? }
 outer_col_in_inner_agg.sql: many () -> { j: jsonb { m: int64, a: int64[], c: int64 }? }
-own_empty_set.sql: one () -> { j: jsonb { a: int32[]? } }
+own_empty_set.sql: one () -> { j: jsonb { a: 1[]? } }
 own_rollup.sql: one () -> { j: jsonb? }
 own_rollup_empty.sql: one () -> { j: jsonb? }
 returning_sub.sql: many () -> { j: jsonb { c: int64, m: int32, a: string[] }? }

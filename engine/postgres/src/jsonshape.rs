@@ -118,9 +118,9 @@ pub struct Outcome {
     /// Per column, the JSON a WITH query or a derived table builds in it, for one the probe reads
     /// straight from such an item: it stands for the column's type. Empty where there is none.
     pub built: Vec<Option<Built>>,
-    /// Per column, the constants the probe writes there and nothing else ([`crate::literals`]).
+    /// Per column, the values it holds, where they are all known ([`crate::literals`]).
     /// Empty where it says none.
-    pub constants: Vec<Option<Vec<Literal>>>,
+    pub values: Vec<Option<Vec<Literal>>>,
 }
 
 /// The JSON a column read from a WITH query or a derived table holds, as that item's own
@@ -2546,10 +2546,12 @@ impl ResolveCtx<'_> {
         col.type_oid == oid::RECORD || self.registry.get(self.registry.resolve_domain(col.type_oid)).is_some_and(|t| t.kind == crate::pgtypes::TypeKind::Composite)
     }
 
-    /// A probe's column as a type, as a result column gets one, a document's narrowed to the
-    /// constants the probe writes there.
-    fn column(&self, col: &DescribedColumn, constants: Option<&[Literal]>) -> Type {
-        crate::postgres::column_type(col, self.registry, constants.filter(|_| self.document), reylo_engine_core::literal::narrow_inside)
+    /// A probe's column as a type, as a result column gets one, a document's narrowed to the values it
+    /// holds.
+    fn column(&self, col: &DescribedColumn, values: Option<&[Literal]>) -> Type {
+        let ty = crate::postgres::column_type(col, self.registry);
+        let held = values.filter(|_| self.document && crate::postgres::holds_constants(col));
+        held.and_then(|values| reylo_engine_core::literal::narrow_inside(&ty, values)).unwrap_or(ty)
     }
 
     /// The fields of the object an edit or an operand of one is, with whether the value can never be
@@ -2660,7 +2662,7 @@ impl ResolveCtx<'_> {
                 };
                 (shifting_array(len, one), *non_null)
             }
-            Shape::Column { probe, index } => match self.probes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| Some((o.columns.get(*index)?, o.built.get(*index).and_then(Option::as_ref), o.constants.get(*index).and_then(Option::as_deref)))) {
+            Shape::Column { probe, index } => match self.probes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| Some((o.columns.get(*index)?, o.built.get(*index).and_then(Option::as_ref), o.values.get(*index).and_then(Option::as_deref)))) {
                 // JSON a WITH query or a derived table builds, NULL where the item's row has it so
                 // or a join here nulls the item. A path the item could not type goes under this
                 // one, a path inside its array (`[].tags`) as this module writes its own.
@@ -2674,8 +2676,8 @@ impl ResolveCtx<'_> {
                 }
                 // A json or jsonb value may be JSON's null (`'null'::jsonb`), which a document holds
                 // as a null, whatever the column's NOT NULL says; at the top it is the column's value.
-                Some((col, None, constants)) if col.type_oid != oid::UNKNOWN => {
-                    let ty = self.column(col, constants);
+                Some((col, None, values)) if col.type_oid != oid::UNKNOWN => {
+                    let ty = self.column(col, values);
                     let json_null = self.document && !path.is_empty() && may_be_json_null(&ty);
                     // A NULL the statement tests is not one is NULL all the same, in no row.
                     let non_null = !col.nullable && !json_null && !always_null(&ty);
@@ -2703,7 +2705,7 @@ impl ResolveCtx<'_> {
                                 unresolved.push(display_path(&join(path, &col.name)));
                                 Type::unknown()
                             } else {
-                                self.column(col, None)
+                                self.column(col, outcome.values.get(i).and_then(Option::as_deref))
                             };
                             // A field is as the read with the row there has it: the outer join that
                             // nulls the object nulls none of a row that exists. In a document, a json
@@ -3738,7 +3740,7 @@ mod tests {
     fn a_scalar_subquery_that_may_find_no_row_is_nullable_whatever_its_value() {
         let registry = TypeRegistry::with_builtins();
         let found = vec![column("a0", oid::TEXT, "text", false)];
-        let resolved = |sql: &str| resolve(&shapes(sql).columns[0].1, &[Some(Outcome { columns: found.clone(), outer_join: false, present: None, built: Vec::new(), constants: Vec::new() })], &registry, &[]);
+        let resolved = |sql: &str| resolve(&shapes(sql).columns[0].1, &[Some(Outcome { columns: found.clone(), outer_join: false, present: None, built: Vec::new(), values: Vec::new() })], &registry, &[]);
         // Whether the column is nullable, and whether the first field of the object it is.
         let whole = |sql: &str| !resolved(sql).non_null;
         let field = |sql: &str| match content(resolved(sql).ty).kind {
@@ -4205,7 +4207,7 @@ mod tests {
             outer_join: false,
             present: None,
             built: Vec::new(),
-            constants: Vec::new(),
+            values: Vec::new(),
         };
         let r = resolve(&p.columns[0].1, &[Some(outcome)], &registry, &[]);
         assert!(r.non_null);
@@ -4216,7 +4218,7 @@ mod tests {
     #[test]
     fn a_choice_resolves_to_one_of_its_values() {
         let registry = TypeRegistry::with_builtins();
-        let outcome = |columns| Some(Outcome { columns, outer_join: false, present: None, built: Vec::new(), constants: Vec::new() });
+        let outcome = |columns| Some(Outcome { columns, outer_join: false, present: None, built: Vec::new(), values: Vec::new() });
         let resolved = |sql: &str, outcomes: &[Option<Outcome>]| resolve(&shapes(sql).columns[0].1, outcomes, &registry, &[]);
         let users = || outcome(vec![column("a0", oid::INT8, "int8", false), column("a1", oid::TEXT, "text", true)]);
         // A CASE is NULL only where a branch it may take is.
@@ -4252,7 +4254,7 @@ mod tests {
     #[test]
     fn a_renamed_row_takes_its_types_names_or_none() {
         let registry = TypeRegistry::with_builtins();
-        let outcome = |columns: Vec<DescribedColumn>| Some(Outcome { columns, outer_join: false, present: None, built: Vec::new(), constants: Vec::new() });
+        let outcome = |columns: Vec<DescribedColumn>| Some(Outcome { columns, outer_join: false, present: None, built: Vec::new(), values: Vec::new() });
         let shape = Shape::RowOrValue { row: Some(0), value: Box::new(Shape::Nullable(Box::new(Shape::Column { probe: 1, index: 0 }))) };
         let row = || outcome(vec![column("a", oid::INT8, "int8", false), column("name", oid::TEXT, "text", false)]);
         // A `record` takes the names its columns go by.
@@ -4275,7 +4277,7 @@ mod tests {
             outer_join: false,
             present: None,
             built: Vec::new(),
-            constants: Vec::new(),
+            values: Vec::new(),
         };
         let r = resolve(&p.columns[0].1, &[Some(outcome)], &registry, &[]);
         assert_eq!(r.unresolved, vec!["n"]);
@@ -4294,7 +4296,7 @@ mod tests {
             outer_join: false,
             present: None,
             built: Vec::new(),
-            constants: Vec::new(),
+            values: Vec::new(),
         };
         let r = resolve(&p.columns[0].1, &[Some(outcome)], &registry, &[]);
         assert!(r.unresolved.is_empty());
@@ -4306,19 +4308,19 @@ mod tests {
         let registry = TypeRegistry::with_builtins();
         let p = shapes("SELECT to_jsonb(u) AS author FROM users u");
         let columns = vec![column("id", oid::UUID, "uuid", false), column("name", oid::TEXT, "text", true)];
-        let r = resolve(&p.columns[0].1, &[Some(Outcome { columns: columns.clone(), outer_join: false, present: None, built: Vec::new(), constants: Vec::new() })], &registry, &[]);
+        let r = resolve(&p.columns[0].1, &[Some(Outcome { columns: columns.clone(), outer_join: false, present: None, built: Vec::new(), values: Vec::new() })], &registry, &[]);
         assert!(r.non_null);
         assert_eq!(r.ty.short(), "json { id: uuid, name: text(¬NUL)? }");
         // An outer join in the probe's own analysis is what can null the whole row, unless a
         // column it proved non-null says the row is there (an unmatched row is every column NULL).
-        let r = resolve(&p.columns[0].1, &[Some(Outcome { columns: columns.clone(), outer_join: true, present: None, built: Vec::new(), constants: Vec::new() })], &registry, &[]);
+        let r = resolve(&p.columns[0].1, &[Some(Outcome { columns: columns.clone(), outer_join: true, present: None, built: Vec::new(), values: Vec::new() })], &registry, &[]);
         assert!(r.non_null);
         let nullable: Vec<_> = columns.into_iter().map(|c| DescribedColumn { nullable: true, ..c }).collect();
-        let r = resolve(&p.columns[0].1, &[Some(Outcome { columns: nullable.clone(), outer_join: true, present: None, built: Vec::new(), constants: Vec::new() })], &registry, &[]);
+        let r = resolve(&p.columns[0].1, &[Some(Outcome { columns: nullable.clone(), outer_join: true, present: None, built: Vec::new(), values: Vec::new() })], &registry, &[]);
         assert!(!r.non_null);
         assert_eq!(r.ty.short(), "json { id: uuid?, name: text(¬NUL)? }");
         // The read with the row there gives the fields of an object that exists their own.
-        let r = resolve(&p.columns[0].1, &[Some(Outcome { columns: nullable, outer_join: true, present: Some(vec![false, true]), built: Vec::new(), constants: Vec::new() })], &registry, &[]);
+        let r = resolve(&p.columns[0].1, &[Some(Outcome { columns: nullable, outer_join: true, present: Some(vec![false, true]), built: Vec::new(), values: Vec::new() })], &registry, &[]);
         assert!(!r.non_null);
         assert_eq!(r.ty.short(), "json { id: uuid, name: text(¬NUL)? }");
     }
@@ -4416,7 +4418,7 @@ mod tests {
         use crate::types::StructType;
         let registry = TypeRegistry::with_builtins();
         let p = shapes("SELECT jsonb_object_agg(u.id, u.doc) AS t, jsonb_object_agg(u.id, u.name) AS n FROM users u GROUP BY u.email");
-        let outcome = Outcome { columns: vec![column("a0", oid::JSONB, "jsonb", false), column("a1", oid::TEXT, "text", false)], outer_join: false, present: None, built: vec![None, None], constants: Vec::new() };
+        let outcome = Outcome { columns: vec![column("a0", oid::JSONB, "jsonb", false), column("a1", oid::TEXT, "text", false)], outer_join: false, present: None, built: vec![None, None], values: Vec::new() };
         let extra = |shape: &Shape| {
             let r = resolve(shape, &[Some(outcome.clone())], &registry, &[]);
             assert!(r.non_null);
@@ -4436,7 +4438,7 @@ mod tests {
         let registry = TypeRegistry::with_builtins();
         let p = shapes("SELECT JSON_ARRAYAGG(u.name) AS n, jsonb_agg_strict(u.doc) AS d, JSON_ARRAYAGG(u.name NULL ON NULL) AS w FROM users u GROUP BY u.email");
         assert_eq!(p.probes.len(), 1, "{:?}", p.probes);
-        let outcome = Outcome { columns: vec![column("a0", oid::TEXT, "text", true), column("a1", oid::JSONB, "jsonb", true), column("a2", oid::TEXT, "text", true)], outer_join: false, present: None, built: vec![None, None, None], constants: Vec::new() };
+        let outcome = Outcome { columns: vec![column("a0", oid::TEXT, "text", true), column("a1", oid::JSONB, "jsonb", true), column("a2", oid::TEXT, "text", true)], outer_join: false, present: None, built: vec![None, None, None], values: Vec::new() };
         let element = |shape: &Shape| {
             let r = resolve(shape, &[Some(outcome.clone())], &registry, &[]);
             assert!(r.non_null);
@@ -4459,7 +4461,7 @@ mod tests {
         let p = shapes("SELECT jsonb_build_object('posts', ps.posts) AS author FROM ps");
         let item = Type::json_of(Slot::non_null(Type::array(Slot::non_null(Type::structure(vec![Field::new("tags", Type::unknown(), true)])))));
         let built = Built { ty: item, non_null: true, unresolved: vec!["[].tags".into(), "[]".into(), WHOLE.into()] };
-        let outcome = Outcome { columns: vec![column("a0", oid::JSONB, "jsonb", false)], outer_join: false, present: None, built: vec![Some(built)], constants: Vec::new() };
+        let outcome = Outcome { columns: vec![column("a0", oid::JSONB, "jsonb", false)], outer_join: false, present: None, built: vec![Some(built)], values: Vec::new() };
         let r = resolve(&p.columns[0].1, &[Some(outcome)], &registry, &[]);
         assert_eq!(r.unresolved, vec!["posts[].tags", "posts[]", "posts"]);
     }
@@ -4625,7 +4627,7 @@ mod tests {
     fn an_edited_object_holds_the_keys_its_operator_leaves() {
         use crate::types::StructType;
         let registry = TypeRegistry::with_builtins();
-        let outcome = |columns: Vec<DescribedColumn>, outer_join: bool| Some(Outcome { columns, outer_join, present: None, built: Vec::new(), constants: Vec::new() });
+        let outcome = |columns: Vec<DescribedColumn>, outer_join: bool| Some(Outcome { columns, outer_join, present: None, built: Vec::new(), values: Vec::new() });
         let row = |nullable: bool| outcome(vec![column("id", oid::INT8, "int8", nullable), column("name", oid::TEXT, "text", true), column("doc", oid::INT4, "int4", nullable)], nullable);
         let values = || outcome(vec![column("a0", oid::BOOL, "bool", true), column("a1", oid::INT4, "int4", false)], false);
         // The right operand's value wins where both have a key, nullable or not, and the key taken
@@ -4728,7 +4730,7 @@ mod tests {
     #[test]
     fn a_key_a_null_value_leaves_out_is_optional() {
         let registry = TypeRegistry::with_builtins();
-        let outcome = |columns: Vec<DescribedColumn>| Some(Outcome { columns, outer_join: false, present: None, built: Vec::new(), constants: Vec::new() });
+        let outcome = |columns: Vec<DescribedColumn>| Some(Outcome { columns, outer_join: false, present: None, built: Vec::new(), values: Vec::new() });
         let read = |sql: &str, columns: Vec<DescribedColumn>| {
             let r = resolve(&edited(sql).columns[0].1, &[outcome(columns)], &registry, &[]);
             (r.ty.short(), r.non_null)
@@ -4760,7 +4762,7 @@ mod tests {
         let written = |sql: &str, nulls: &[bool]| {
             let columns = nulls.iter().enumerate().map(|(i, null)| column(&format!("a{i}"), oid::TEXT, "text", *null)).collect();
             let constants = nulls.iter().map(|null| null.then(Vec::new)).collect();
-            let ty = resolve(&edited(sql).columns[0].1, &[Some(Outcome { columns, outer_join: false, present: None, built: Vec::new(), constants })], &registry, &[]).ty;
+            let ty = resolve(&edited(sql).columns[0].1, &[Some(Outcome { columns, outer_join: false, present: None, built: Vec::new(), values: constants })], &registry, &[]).ty;
             ty.check().unwrap();
             ty.short()
         };

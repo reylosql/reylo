@@ -11,8 +11,8 @@ use crate::host::{Host, Lazy};
 use crate::mysql::catalog_expr;
 use crate::mysql_names::Reads;
 use crate::mysql_nulls::{column, declared, flatten, from_names, merged, names_one, nulled, strict_in, strip};
-use reylo_engine_core::implied::{held, Condition};
-use reylo_engine_core::literal::{canonical_number, Literal};
+use reylo_engine_core::implied::{self as rules, held, Condition};
+use reylo_engine_core::literal::{canonical_number, negative, Literal};
 use std::collections::HashMap;
 use syntax::mysql::ast::{self, BinaryOperator, Expr, Query, SetExpr, TableFactor, UnaryOperator, Value};
 
@@ -78,6 +78,26 @@ fn compares(column: &crate::mysql_tables::Column) -> Option<Compares> {
     };
     let zero_date = matches!(data_type.as_str(), "date" | "datetime") && !column.nullable;
     (!zero_date && !column.is_virtual()).then_some(compares)
+}
+
+/// The whole numbers the CHECKs of `table` list for each of its columns, by its name in lower case. A
+/// client reads a TINYINT(1) as a truth value, whatever numbers it holds.
+pub(crate) fn listed(table: &crate::mysql_tables::Table) -> Option<Vec<(String, Vec<Literal>)>> {
+    let columns: Vec<&str> = table.columns.iter().filter(|column| column.column_type != "tinyint(1)" && compares(column) == Some(Compares::Integers)).map(|column| column.name.as_str()).collect();
+    if table.checks.is_empty() || columns.is_empty() {
+        return None;
+    }
+    let own = |e: &Expr| column(e)?.pop().filter(|name| columns.contains(&name.as_str())).map(|name| (name, Compares::Integers));
+    let checks: Vec<Condition> = table.checks.iter().filter_map(|text| catalog_expr(text)).map(|check| condition(&check, &own)).collect();
+    Some(rules::listed(&checks, |_, _| true).into_iter().map(|(column, values)| (column.to_string(), values)).collect())
+}
+
+/// Which of `values`, a column's of whole numbers, a row that passed `filter` may hold in it, where
+/// `reads` tells the column from another ([`rules::passing`]).
+pub(crate) fn passing(values: Vec<Literal>, filter: Option<&Expr>, reads: &dyn Fn(&Expr) -> bool) -> Vec<Literal> {
+    let own = |e: &Expr| reads(e).then(|| (String::new(), Compares::Integers));
+    let facts: Vec<Condition> = filter.into_iter().map(|filter| condition(filter, &own)).collect();
+    rules::passing("", values, &facts)
 }
 
 /// Whether a collation takes two printable ASCII strings for one only by their case or the spaces
@@ -149,6 +169,7 @@ fn condition(e: &Expr, own: &dyn Fn(&Expr) -> Option<(String, Compares)>) -> Con
 fn literal(e: &Expr, compares: Compares) -> Option<Literal> {
     match (strip(e), compares) {
         (Expr::Prefixed { prefix, value }, Compares::Strings) if ["_utf8mb4", "_utf8mb3", "_utf8", "_latin1", "_ascii"].iter().any(|set| prefix.value.eq_ignore_ascii_case(set)) => literal(value, compares),
+        (Expr::UnaryOp { op: UnaryOperator::Minus, expr }, Compares::Integers) => negative(literal(expr, compares)?),
         (Expr::Value(v), _) => match (&v.value, compares) {
             (Value::SingleQuotedString(s), Compares::Strings) if s.is_ascii() && !s.contains('\\') => Some(Literal::Text(s.clone())),
             (Value::Number(n, _), Compares::Integers) if n.bytes().all(|b| b.is_ascii_digit()) => canonical_number(n).map(Literal::Number),

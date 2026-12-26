@@ -6,16 +6,67 @@
 //! module says what they are as values of the type the server describes the column as, or that
 //! one of them is no value it holds unchanged, which leaves the type as it was.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::types::{DecimalType, EnumType, IntegerType, Kind, SizeUnit, StringType, Type};
 
 /// A constant as the statement writes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Literal {
     /// A string, as its quotes and escapes give it.
     Text(String),
     /// A number in decimal, with a sign, a fraction or an exponent where it has them (`-1.50`, `1e2`).
     Number(String),
     Boolean(bool),
+}
+
+/// The values an expression holds that is one of several, each with its own: every value of any, once,
+/// or `None` where one's are not all known.
+pub fn any_of(each: impl IntoIterator<Item = Option<Vec<Literal>>>) -> Option<Vec<Literal>> {
+    // A statement a program writes may list thousands.
+    let (mut out, mut known) = (Vec::new(), HashSet::new());
+    for values in each {
+        out.extend(values?.into_iter().filter(|value| known.insert(value.clone())));
+    }
+    Some(out)
+}
+
+/// A whole number's negation.
+pub fn negative(number: Literal) -> Option<Literal> {
+    let Literal::Number(n) = number else { return None };
+    canonical_number(&n.strip_prefix('-').map_or_else(|| format!("-{n}"), str::to_string)).map(Literal::Number)
+}
+
+/// Whether two lists hold the same values, in any order.
+pub fn same_values(a: &[Literal], b: &[Literal]) -> bool {
+    a == b || a.iter().collect::<HashSet<_>>() == b.iter().collect()
+}
+
+/// What each of a statement's result columns holds, in order: the values it is one of, NULL aside, where
+/// they are all known. A test of the statement's own may leave out some that another statement reads of
+/// the same column, and `whole` is then what each holds whatever the tests.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Held {
+    values: Vec<Option<Vec<Literal>>>,
+    whole: Option<Vec<Option<Vec<Literal>>>>,
+}
+
+impl Held {
+    /// What `read` gives, told whether to heed the tests, where it knows every column's place among
+    /// `count`; it says whether one left out a value.
+    pub fn read(count: usize, mut read: impl FnMut(bool) -> Option<(Vec<Option<Vec<Literal>>>, bool)>) -> Held {
+        let Some((values, narrowed)) = read(true).filter(|(values, _)| values.len() == count) else { return Held::default() };
+        Held { values, whole: if narrowed { read(false).map(|(whole, _)| whole) } else { None } }
+    }
+
+    /// The type of column `at`, which its server describes as `ty`, narrowed to the values it holds, where
+    /// it narrows; and, where a test left out some, its type with every one ([`crate::api::Column::whole`]).
+    pub fn narrow(&self, at: usize, ty: &Type) -> Option<(Type, Option<Type>)> {
+        let held = |columns: &[Option<Vec<Literal>>]| narrow(ty, columns.get(at)?.as_deref()?);
+        let narrowed = held(&self.values)?;
+        let whole = self.whole.as_deref().map(|whole| held(whole).unwrap_or_else(|| ty.clone())).filter(|whole| *whole != narrowed);
+        Some((narrowed, whole))
+    }
 }
 
 /// The longest canonical text a literal is written in: past it (`1e99999`, which a decimal holds),
@@ -77,7 +128,7 @@ pub fn narrow(ty: &Type, literals: &[Literal]) -> Option<Type> {
         Kind::Enum(e) | Kind::Literal(e) => (&*e.ty, Some(&e.values)),
         _ => (ty, None),
     };
-    let mut values: Vec<String> = Vec::new();
+    let (mut values, mut seen) = (Vec::new(), HashSet::new());
     for l in literals {
         let value = match (&base.kind, l) {
             (Kind::String(t), Literal::Text(s)) if fits_text(s, t) => s.clone(),
@@ -104,14 +155,17 @@ pub fn narrow(ty: &Type, literals: &[Literal]) -> Option<Type> {
         if !base.holds(&value) || known.is_some_and(|known| !known.iter().any(|k| k.value == value)) {
             return None;
         }
-        push(&mut values, value);
+        if seen.insert(value.clone()) {
+            values.push(value);
+        }
     }
     if matches!(base.kind, Kind::Boolean(_)) && values.len() > 1 {
         return None;
     }
     let label = if known.is_some() { ty.label.clone() } else { None };
     // A value the enum already lists keeps its name.
-    let values = values.into_iter().map(|v| known.and_then(|known| known.iter().find(|k| k.value == v)).cloned().unwrap_or_else(|| v.into())).collect();
+    let named: HashMap<&str, _> = known.into_iter().flatten().map(|k| (k.value.as_str(), k)).collect();
+    let values = values.into_iter().map(|v: String| named.get(v.as_str()).map_or_else(|| v.clone().into(), |k| (*k).clone())).collect();
     Some(Type { kind: EnumType { ty: Box::new(base.clone()), values }.into_kind(), label, comment: ty.comment.clone().filter(|_| known.is_some()), title: ty.title.clone().filter(|_| known.is_some()), ext: ty.ext.clone().filter(|_| known.is_some()) })
 }
 
@@ -157,6 +211,8 @@ fn fits_text(s: &str, t: &StringType) -> bool {
         (Some(SizeUnit::Byte | SizeUnit::CodeUnit), Some("UTF-8")) => s.len(),
         (Some(SizeUnit::CodeUnit), Some("UTF-16")) => s.encode_utf16().count(),
         (Some(SizeUnit::Byte), Some("UTF-16")) => s.encode_utf16().count() * 2,
+        // Every other character set writes the characters it is known to hold ([`encodes`]) in a byte each.
+        (Some(SizeUnit::Byte), Some(e)) if s.is_ascii() && !e.starts_with("UTF-") => s.len(),
         _ => return false,
     } as u64;
     size.max.is_none_or(|m| length <= m) && size.min.is_none_or(|m| length >= m)
@@ -172,12 +228,6 @@ fn encodes(encoding: &str, c: char) -> bool {
         "US-ASCII" => c.is_ascii(),
         "ISO-8859-1" => (c as u32) <= 0xFF,
         _ => c.is_ascii_alphanumeric() || " !\"#%&'()*+,-./:;<=>?_".contains(c),
-    }
-}
-
-fn push(values: &mut Vec<String>, value: String) {
-    if !values.contains(&value) {
-        values.push(value);
     }
 }
 
@@ -234,6 +284,17 @@ mod tests {
     }
 
     #[test]
+    fn a_column_keeps_its_whole_list_beside_what_a_test_leaves() {
+        let text = |values: &[&str]| Some(values.iter().map(|v| Literal::Text(v.to_string())).collect::<Vec<_>>());
+        let read = |tested: bool| Some((vec![text(if tested { &["live"] } else { &["draft", "live"] }), text(&["org"]), None], true));
+        let held = Held::read(3, read);
+        let short = |at: usize| held.narrow(at, &Type::string().named("text")).map(|(ty, whole)| (ty.short(), whole.map(|whole| whole.short())));
+        assert_eq!(short(0), Some(("text('live')".to_string(), Some("text('draft' | 'live')".to_string()))));
+        assert_eq!((short(1), short(2)), (Some(("text('org')".to_string(), None)), None));
+        assert_eq!(Held::read(2, read), Held::default());
+    }
+
+    #[test]
     fn a_type_narrows_to_the_constants_it_holds_unchanged() {
         let int4 = Type::new(Kind::Integer(IntegerType { bits: Some(32), ..IntegerType::default() })).named("int4");
         assert_eq!(narrow(&int4, &[number("1"), number("2"), number("1")]).unwrap().short(), "int4(1 | 2)");
@@ -279,6 +340,8 @@ mod tests {
         assert_eq!((narrow(&latin1("ISO-8859-1"), &[Literal::Text("café".into())]).is_some(), narrow(&latin1("ISO-8859-1"), &[Literal::Text("🙂".into())])), (true, None));
         assert_eq!((narrow(&latin1("windows-1252"), &[Literal::Text("a b-c".into())]).is_some(), narrow(&latin1("windows-1252"), &[Literal::Text("café".into())])), (true, None));
         assert_eq!(narrow(&latin1("SEN_850200_B"), &[Literal::Text("a[1]".into())]), None);
+        let bytes = |max: u64| Type::new(Kind::String(StringType { encoding: Some("windows-1252".into()), size: Some(Size { max: Some(max), unit: Some(SizeUnit::Byte), ..Size::default() }), ..StringType::default() }));
+        assert_eq!((narrow(&bytes(4), &[Literal::Text("note".into())]).is_some(), narrow(&bytes(3), &[Literal::Text("note".into())])), (true, None));
         // An enum's labels narrow to those written, under the enum's own name, and a string of
         // none of them is no value of it.
         let mood = Type::string_of(vec!["happy".into(), "sad".into()]).named("public.mood");

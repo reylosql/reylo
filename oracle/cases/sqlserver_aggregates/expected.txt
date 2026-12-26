@@ -11,8 +11,8 @@ having_count_reversed.sql: at_most_one () -> { units: bigint, top_price: decimal
 having_not_proven.sql: at_most_one () -> { a: decimal(38,2)? }
 having_rollup.sql: many () -> { customer_id: int?, total: decimal(38,2)? }
 having_volatile.sql: at_most_one () -> { total: decimal(38,2)?, highest: decimal(12,2)? }
-no_from.sql: one () -> { one: int, two: int, letters: varchar(≤8000 bytes, windows-1252) }
-no_from_where.sql: one () -> { one: int? }
+no_from.sql: one () -> { one: int(1), two: int, letters: varchar(≤8000 bytes, windows-1252) }
+no_from_where.sql: one () -> { one: int(1)? }
 ordered_string_agg.sql: many () -> { customer_id: int, statuses: varchar(≤8000 bytes, windows-1252) }
 rollup.sql: many () -> { customer_id: int?, status: varchar(≤10 bytes, windows-1252)?, total: decimal(38,2)? }
 string_agg.sql: many () -> { customer_id: int, statuses: varchar(≤8000 bytes, windows-1252) }
