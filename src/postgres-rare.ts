@@ -55,11 +55,15 @@ export const wholeArrayWriter = (element: EngineType, delim?: string): Write => 
 
 const moneyLocales = /* @__PURE__ */ new WeakSet<object>();
 /** The check that a session writes a money in the C locale's form, before a statement with a money parameter runs: once per client. */
-export const moneyCheck = (name: string): NonNullable<Statement["before"]> => async (ask, client) => {
+export const moneyCheck = (name: string): NonNullable<Statement["before"]> => (ask, client) => {
   // Effect's client is wrapped anew for each run, and names the one it stands for.
   const effect = (client as Partial<EffectSql>)[EFFECT_SQL];
   const key = effect?.dialect === "postgres" ? effect.key : client;
-  if (moneyLocales.has(key)) return;
+  // On a cache hit even awaiting an already settled promise would let the app roll back first.
+  if (!moneyLocales.has(key)) return checkMoney(ask, key, name);
+};
+
+async function checkMoney(ask: (sql: string) => Promise<unknown>, key: object, name: string): Promise<void> {
   let written: unknown;
   try {
     written = await ask("select 1234.50::numeric::money::text as m");
@@ -69,4 +73,4 @@ export const moneyCheck = (name: string): NonNullable<Statement["before"]> => as
   }
   if (written !== "$1,234.50") throw new ParameterError(`Parameter "${name}" is a Postgres money, which Postgres reads in the session's lc_monetary, and this session writes 1234.50 as ${JSON.stringify(written)}, not the C locale's "$1,234.50", so it could store the parameter as another amount. Set lc_monetary = 'C' on the session, the role or the database, or cast the parameter to numeric in the statement (:${name}::numeric).`);
   moneyLocales.add(key);
-};
+}

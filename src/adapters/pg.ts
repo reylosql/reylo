@@ -1,6 +1,6 @@
 // reylo/adapters/pg: node-postgres, and the pools and clients of its shape, Neon's and
 // @vercel/postgres's.
-import { adapt, appEnded, TransactionError, under, type Kind } from "../adapter.ts";
+import { adapt, appEnded, holding, TransactionError, under, type Kind } from "../adapter.ts";
 import type { AsyncTransaction, Drizzle } from "../adapter-types.ts";
 import { idle, isPgPool, pg as driver } from "../drivers-postgres.ts";
 import type { AnyClient } from "../definition.ts";
@@ -16,7 +16,7 @@ const ignore = () => {};
 const outsideOne = (c: AnyClient) => !c.pipeline && c.readyForQuery === true && c.getTransactionStatus?.() === "I";
 
 const within = (c: AnyClient) => !c._ended && ["T", "E"].includes(c.getTransactionStatus?.());
-const busy = (c: AnyClient) => !c._ended && c.getTransactionStatus && c.readyForQuery === false;
+const busy = (c: AnyClient) => !c._ended && c.readyForQuery === false;
 
 // A new BEGIN can have answered by the time a waiting call resumes. Postgres reports the
 // return to idle in between, even if the app never gave the connection back to the pool.
@@ -60,14 +60,15 @@ const pool: Kind = {
 /** The app holds this connection. Its rollback can run between the SAVEPOINT and the first statement, or before the last savepoint is released. */
 function held(c: AnyClient): Kind {
   let open: Active | undefined;
-  const send = async (command: string | (() => Promise<unknown[]>)) => {
-    while (open && !open.ended && busy(c)) await idle(c);
-    if (open && (open.ended || (c.getTransactionStatus && !within(c)))) {
-      // A failed commit can itself have rolled back the transaction. Keep its error.
-      if (command === "rollback") return;
-      throw new TransactionError("The transaction on this connection has ended.");
-    }
-    if (typeof command !== "string") return command();
+  const ready = (active = open) => {
+    if (!active) return;
+    if (!active.ended && busy(c)) return idle(c);
+    if (active.ended || (c.getTransactionStatus && !within(c))) throw new TransactionError("The transaction on this connection has ended.");
+  };
+  const send = async (command: string) => {
+    // A failed commit can itself have rolled back the transaction. Keep its error.
+    if (command === "rollback" && open?.ended) return;
+    for (let wait; (wait = ready()); ) await wait;
     const result = await c.query(command);
     // A successful SAVEPOINT tells us the app opened the transaction, even if BEGIN was pending.
     open ??= transaction(c, command !== "begin");
@@ -75,13 +76,24 @@ function held(c: AnyClient): Kind {
   };
   return {
     ...postgres,
-    driver: { ...driver, run: (client, q, bound) => send(() => driver.run!(client, q, bound)) },
+    driver,
+    lent: holding,
+    // The app may roll back while the statement's money parameter checks the locale.
+    guard: (waiting) => {
+      if (open || !waiting) return ready;
+      let active = transactions.get(c);
+      // On older clients, or with BEGIN still pending, the locale query can be the first
+      // time we learn that the app opened a transaction.
+      if (!active && !outsideOne(c)) c.connection?.once?.("readyForQuery", ({ status }: { status: string }) => {
+        if (status === "T") active = transaction(c, true);
+      });
+      return () => ready(active);
+    },
     within: () => {
       if (!within(c)) return false;
       transaction(c, true);
       return true;
     },
-    settled: () => busy(c) ? idle(c).then(() => within(c)) : undefined,
     async begin(_, f, gone, trying) {
       const work = () => f(c);
       try {

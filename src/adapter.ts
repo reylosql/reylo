@@ -8,8 +8,8 @@
 // started at once undoes the other's work, nor that of a statement started beside them. On a
 // connection the app holds, a statement goes to the driver the moment it is called, unless it waits
 // for a transaction of Reylo's: held back any longer, it could follow a rollback of the app's own,
-// and commit by itself. A pool runs each statement on whichever connection is free, and has no order
-// to keep.
+// and commit by itself. The app's release() of a connection waits for every call made before it. A
+// pool runs each statement on whichever connection is free, and has no order to keep.
 import { checkedOut } from "./cancel.ts";
 import type { AbortSignal, AnyClient } from "./definition.ts";
 import { MODULE } from "./query-internals.ts";
@@ -35,7 +35,9 @@ export type Kind = {
   /** Whether each statement runs on a connection of its own. */
   readonly pool?: (c: Client) => boolean;
   /** What stands for the connection of `c`, where the app may hold more than one object for it. */
-  readonly connection?: (c: Client) => object;
+  readonly connection?: (c: Client) => Client;
+  /** Has the app's release() of a connection wait for the calls on it, where a pool lends it on (`holding`). */
+  readonly lent?: (connection: Client, queue: Queue) => void;
   /** A transaction on `c`, and one inside another on its connection `c`. */
   readonly begin?: Around;
   readonly nest?: Around;
@@ -47,8 +49,8 @@ export type Kind = {
   readonly serial?: (c: Client, q: Statement, bound: Bound) => boolean;
   /** Whether the client says it is in a transaction, one the app or its driver opened. */
   readonly within?: (c: Client) => boolean;
-  /** While the client has yet to answer something it was sent, the app's own rollback maybe, what `within` says once it has. */
-  readonly settled?: (c: Client) => Promise<boolean> | undefined;
+  /** Remembers the transaction before a statement's own checks. While the client has yet to answer something it was sent, the app's rollback maybe, wait and check again. */
+  readonly guard?: (waiting: boolean) => () => Promise<void> | undefined;
   /** What a failed statement on `c` ended, on any other database. */
   readonly lost?: (c: Client, error: any) => Lost | Promise<Lost>;
   /** Where the error alone says that it undid the whole of any transaction its statement was in, as a deadlock's does, the refusal of the statements that were waiting behind it. */
@@ -61,6 +63,9 @@ type Queue = {
   /** The last of them that runs alone, kept until every call that waited for it has begun, and how many wait. */
   last?: Promise<void> | undefined;
   waiting: number;
+  /** Has the app's release() of the connection wait for them (`Kind.lent`), as `given` does. */
+  readonly lent?: (() => void) | undefined;
+  given?: unknown;
   /** Whether the connection was in a transaction of the app's as the last of the calls began: the client's own word holds one of Reylo's too. */
   inside?: boolean | undefined;
   /** The last refusal of the calls that were waiting, where the app may have opened the transaction itself. */
@@ -74,9 +79,9 @@ type Level = {
   caller?: Level | undefined;
   /** The order of its calls; none where each runs on a connection the client picks. */
   readonly queue?: Queue | undefined;
-  /** Whether the app's own connection says it is in a transaction (`Kind.within`), and whether it will (`Kind.settled`). */
+  /** Whether the app's own connection says it is in a transaction (`Kind.within`), once any earlier statements have run. */
   readonly within?: (() => boolean) | undefined;
-  readonly settled?: (() => Promise<boolean> | undefined) | undefined;
+  readonly guard?: Kind["guard"];
   /** The level of the app's own connection, where the app had opened a transaction on it before this one. */
   readonly app?: Level | undefined;
   /** A transaction's calls that have not settled. */
@@ -88,11 +93,47 @@ type Level = {
 
 /** The queue of each connection an app holds, so that two adapters over one share it. */
 const queues = /* @__PURE__ */ new WeakMap<object, Queue>();
-const queueOf = (connection: object): Queue => {
+const queueOf = (connection: Client, lent: Kind["lent"]): Queue => {
   let queue = queues.get(connection);
-  if (!queue) queues.set(connection, (queue = { calls: new Set(), waiting: 0 }));
+  if (!queue) queues.set(connection, (queue = { calls: new Set(), waiting: 0, lent: lent && (() => lent(connection, queue!)) }));
   return queue;
 };
+
+/**
+ * Has the app's own release() of the connection `c` wait for the calls made on it. The pool lends it
+ * on at once, and most drivers take what is still sent on it, so that the rest of a transaction
+ * would run among the next request's statements: its end would undo that request's writes, or its
+ * writes be committed with them.
+ */
+export function holding(c: Client, queue: Queue): void {
+  const { release } = c;
+  if (!release || release === queue.given) return;
+  // On a connection of mariadb's pool, end() and close() are its release() too.
+  const swap = (from: unknown, to: unknown) => ["release", "end", "close"].forEach((name) => c[name] === from && Reflect.set(c, name, to));
+  const ignore = () => {};
+  let held: object | undefined;
+  const given = (...args: unknown[]) => {
+    const give = () => {
+      held = undefined;
+      c.off?.("error", ignore);
+      swap(given, release);
+      return release.apply(c, args);
+    };
+    // pg's release(true) closes the connection, and mariadb's callback API passes a function.
+    if (!queue.calls.size || (args[0] && typeof args[0] !== "function")) return give();
+    if (!held) {
+      const mine = (held = {});
+      // pg's pool listens for a lost connection only once it has it back, and one nobody listens for ends the process.
+      c.on?.("error", ignore);
+      void Promise.all(queue.calls).then(() => held === mine && give());
+    }
+    // An app that awaits it, or its callback, waits for none of them: one may never end, or be the caller itself.
+    return Promise.resolve().then(args.pop() as (() => void) | undefined);
+  };
+  swap(release, given);
+  // As the connection gives it back: a proxy may bind it.
+  queue.given = c.release;
+}
 
 /** The transaction whose callback is running, where the runtime can say (Node, Bun, a Worker with nodejs_compat, and Vercel's Edge runtime, which has the class as a global). */
 type Storage = { run<T>(level: Level, f: () => T): T; getStore(): Level | undefined };
@@ -117,6 +158,7 @@ export function alive(level: Pick<Level, "ended" | "dead">): void {
 }
 
 const INSIDE = "This call was made inside a transaction on its own connection. Make it on the tx that transaction's callback is given.";
+const pastEnd = () => new TransactionError("This call waited past the end of its transaction.");
 
 /** Whether a call on `queue` made while `own` runs would wait for `own` itself, or for the one it was opened in. */
 const waitsForItself = (own: Level | undefined, queue: Queue): boolean =>
@@ -137,6 +179,7 @@ async function inTurn<T>(level: Level, alone: boolean, run: () => Promise<T>, si
   const { undone } = queue, inside = (!before.length || queue.inside) && within?.();
   let end!: () => void;
   const mine = new Promise<void>((resolve) => (end = resolve));
+  queue.lent?.();
   queue.calls.add(mine);
   if (alone) queue.last = mine;
   // A call made as those that waited are about to begin waits too, or it would overtake them.
@@ -162,12 +205,13 @@ async function inTurn<T>(level: Level, alone: boolean, run: () => Promise<T>, si
   }
   try {
     alive(level);
-    if (signal?.aborted) throw signal.reason;
     const app = level.app ?? (before.length && inside ? level : undefined);
     // Nothing is awaited between the last look and the statement: sent after the app's rollback, it would commit by itself.
-    for (let answer; app && (answer = app.settled?.()); ) if (!(await answer)) break;
+    const ready = app?.guard?.(true);
+    for (let wait; (wait = ready?.()); ) await wait;
+    if (signal?.aborted) throw signal.reason;
     if (queue.undone !== undone) throw queue.undone;
-    if (app && !app.within!()) throw new TransactionError("This was not sent: the transaction it was called in ended before its turn came. Await each call before the transaction ends.");
+    if (app && !app.within!()) throw pastEnd();
     queue.inside = inside;
     return await run();
   } finally {
@@ -221,21 +265,6 @@ export function check(d: Driver, client: any): void {
 /** What a statement of Reylo's own returns on `client`, one value. */
 const asked = (d: Driver, client: Client) => (text: string) => d.run!(client, { dialect: d.dialect, sql: text, bare: 1, params: [], row: (v) => v[0] }, { text, values: [], marks: undefined }).then((rows) => rows[0]);
 
-/** A statement's rows on `client`. `sent` is called once it may have reached the database. */
-async function send(d: Driver, client: Client, q: Statement, bound: Bound, sent: () => void): Promise<unknown[]> {
-  const { signal } = bound;
-  if (signal?.aborted) throw signal.reason;
-  if (q.before) await q.before(asked(d, client), client);
-  if (signal?.aborted) throw signal.reason;
-  sent();
-  try {
-    return await d.run!(client, q, bound);
-  } catch (error) {
-    // A statement its driver cancelled fails with the signal's reason; any other error is its own.
-    throw bound.taken && signal!.aborted && cancelled(error, signal!) ? signal!.reason : error;
-  }
-}
-
 /** Whether `error` is the cancellation's own: the signal's reason, an AbortError, or Postgres's query_canceled, itself or as what a driver's error wraps. */
 function cancelled(error: any, signal: AbortSignal): boolean {
   for (let depth = 0; error && depth < 4; depth++, error = error.cause ?? error.sourceError) if (error === signal.reason || error.name === "AbortError" || error.code === "57014") return true;
@@ -251,7 +280,7 @@ export function under(client: any): Client {
 /** The methods of every adapter whose client answers through a promise. `batch` runs bound queries as one batch of the driver's own, which waits its turn on the connection as a transaction does. */
 export function adapt(kind: Kind, client: Client, batch?: (queries: any) => Promise<unknown[]>): any {
   check(kind.driver, client);
-  const level: Level = { client, busy: new Set(), queue: kind.begin && !kind.pool?.(client) ? queueOf(kind.connection?.(client) ?? client) : undefined, within: kind.within && (() => kind.within!(client)), settled: kind.settled && (() => kind.settled!(client)) };
+  const level: Level = { client, busy: new Set(), queue: kind.begin && !kind.pool?.(client) ? queueOf(kind.connection?.(client) ?? client, kind.lent) : undefined, within: kind.within && (() => kind.within!(client)), guard: kind.guard };
   return { ...methods(kind, level), ...(batch && { batch: (queries: unknown) => inTurn(level, true, () => batch(queries)) }) };
 }
 
@@ -277,8 +306,17 @@ function methods(kind: Kind, level: Level): any {
           return materialize(q, await inTurn(level, (level.parent ? !kind.pipelines : !!kind.serial?.(level.client, q, bound)) || !!q.before, async () => {
             let sent = false;
             try {
-              return await send(driver, level.client, q, bound, () => (sent = true));
+              if (signal?.aborted) throw signal.reason;
+              const { client } = level;
+              const before = q.before?.(asked(driver, client), client), ready = kind.guard?.(!!before);
+              if (before) await before;
+              for (let wait; (wait = ready?.()); ) await wait;
+              if (signal?.aborted) throw signal.reason;
+              sent = true;
+              return await driver.run!(client, q, bound);
             } catch (error) {
+              // A statement its driver cancelled fails with the signal's reason; any other error is its own.
+              if (bound.taken && signal!.aborted && cancelled(error, signal!)) error = signal!.reason;
               // Reylo's own refusals are TypeErrors, of a value before it is sent or of a row the statement has returned.
               if (level.parent && sent && (!(error instanceof TypeError) || error === signal?.reason)) await fail(kind, level, error);
               else if (!level.parent) await refuseWaiting(kind, level, error, trying);
@@ -321,7 +359,7 @@ async function fail(kind: Kind, level: Level, error: unknown): Promise<void> {
 /** The driver saw the app's transaction end. Calls already waiting on the connection belong to it, even if the app starts another before they run. */
 export function appEnded(client: Client): void {
   const queue = queues.get(client);
-  if (queue?.calls.size) queue.undone = new TransactionError("This call waited past the end of its transaction.");
+  if (queue?.calls.size) queue.undone = pastEnd();
 }
 
 /** Refuses the calls waiting on the app's connection behind a statement that failed in a transaction, which the app may roll back before their turn comes; and wherever its error undid the whole of any transaction. */
