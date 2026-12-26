@@ -32,7 +32,7 @@ test("adds the tables before the app's own, then a plugin's after them", { timeo
   // Before the database has them, a second run would write them again.
   const again = spawnSync(process.execPath, [cli, "generate", "--yes"], { cwd: app, env: env({ ORGANIZATIONS: "1" }), encoding: "utf8" });
   expect(again.status).not.toBe(0);
-  expect(again.stderr).toContain("has more of user than the database does");
+  expect(again.stderr).toContain("has user.name, which the database lacks");
   expect(again.stderr).not.toContain("    at ");
   expect(readFileSync(file, "utf8")).toBe(first);
 

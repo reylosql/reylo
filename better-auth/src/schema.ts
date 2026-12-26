@@ -1,7 +1,9 @@
 // What `npx auth generate` adds to schema.sql: each of Better Auth's tables the file doesn't make, and
-// what the ones it makes lack in the database, which Better Auth finds by reading it. The file is
-// searched for the tables it makes and never rewritten: what it holds is the app's, and stays as it is.
+// the columns the ones it makes lack in the database, which Better Auth finds by reading it. The file
+// is searched for what it makes and never rewritten: what it holds is the app's, and stays as it is.
+// Where it and the database disagree about a table, neither says what is missing, so that is refused.
 import type { BetterAuthOptions } from "better-auth";
+import { getMssqlSchema, getPostgresSchema } from "@better-auth/kysely-adapter";
 import { getMigrations } from "better-auth/db/migration";
 import { DummyDriver, Kysely, type Dialect } from "kysely";
 import { dialectOn, type Handle, type Target } from "./dialect.ts";
@@ -23,21 +25,39 @@ export async function schemaFile(file: string, auth: BetterAuthOptions, target: 
     throw said(`${file} is not UTF-8, and would not be written back as it is: save it as UTF-8, then generate again.`);
   }
 
-  const dialect = dialectOn(target, db);
-  const [every, now] = await Promise.all([changes({ ...auth, logger: { disabled: true } }, target, { ...dialect, createDriver: () => new DummyDriver() }), changes(auth, target, dialect)]);
-  if (!bytes) {
-    const others = (await new Kysely<any>({ dialect }).introspection.getTables()).filter(({ name }) => !every.created.has(name));
-    if (others.length) throw said(`${file} does not exist, and the database has tables of its own, such as ${others[0]!.name}. Write the file from the database first (reylo migrate init), or name it: reyloAdapter(db, { schema: "…" }).`);
+  const dialect = dialectOn(target, db), kysely = new Kysely<any>({ dialect }), { database } = target;
+  // One after the other, since a client may hold one connection.
+  const every = await changes({ ...auth, logger: { disabled: true } }, target, { ...dialect, createDriver: () => new DummyDriver() });
+  const now = await changes(auth, target, dialect);
+  const schema = database === "postgres" ? await getPostgresSchema(kysely) : database === "sqlserver" ? await getMssqlSchema(kysely) : "main";
+  const there = (await kysely.introspection.getTables()).filter((table) => !table.schema || database === "mysql" || table.schema === schema).map(({ name }) => name);
+  const other = there.find((name) => !every.tables.has(name));
+  if (!bytes && other) throw said(`${file} does not exist, and the database has tables of its own, such as ${other}. Write the file from the database first (reylo migrate init), or make it, empty, to have Better Auth's tables alone in it.`);
+  for (const table of now.created) {
+    const cased = database !== "postgres" && there.find((name) => name !== table && name.toLowerCase() === table.toLowerCase());
+    if (cased) throw said(`The database has the table ${cased}, where Better Auth looks for ${table}. Name it to Better Auth as the database does: modelName: "${cased}".`);
   }
-  const text = before.replaceAll("\r\n", "\n").replace(/\/\*[^]*?\*\/|--.*$/gm, "");
-  // A table the database has is the file's in whichever schema the file puts it.
-  const made = new Set([...every.created].filter((table) => makes(text, table, !now.created.has(table))));
-  const behind = [...made].find((table) => now.created.has(table)) ?? now.statements.find(({ sql, table }) => made.has(table) && text.includes(sql))?.table;
-  if (behind?.includes(".")) throw said(`Better Auth can't read ${behind} back from the database, where it looks for a table by its name alone. Add what a plugin needs of it to ${file} by hand.`);
-  if (behind) throw said(`${file} has more of ${behind} than the database does. Bring the database up to it (reylo migrate new, then reylo migrate dev), then generate again.`);
+
+  const statements = bare(before, database).split(/;|^\s*go\s*$/im), made = new Set<string>();
+  for (const [table, columns] of every.tables) {
+    const own = statements.filter((sql) => names(sql, table, schema, database));
+    if (!own.some((sql) => /^\s*create\b/i.test(sql))) continue;
+    made.add(table);
+    if (table.includes(".")) {
+      console.warn(`Better Auth looks for a table by its name alone, so what ${table} lacks can't be told: add what a plugin needs of it to ${file} by hand.`);
+      continue;
+    }
+    const missing = now.created.has(table) ? undefined : (now.tables.get(table) ?? []);
+    for (const column of columns) {
+      const inFile = own.some((sql) => new RegExp(String.raw`(?<![\w"\`[])${name(column, database)}(?!\w)`).test(sql)), inDatabase = !!missing && !missing.includes(column);
+      if (inFile && !inDatabase) throw said(`${file} has ${table}.${column}, which the database lacks. Bring the database up to it (reylo migrate new, then reylo migrate dev), then generate again.`);
+      if (inDatabase && !inFile) throw said(`The database has ${table}.${column}, which ${file} lacks. Bring the two together (reylo migrate dev puts the database back to its migrations), then generate again.`);
+    }
+  }
 
   const tables = every.statements.filter(({ table }) => !made.has(table)).map(({ sql }) => sql);
-  const rest = now.statements.filter(({ table }) => made.has(table)).map(({ sql }) => sql);
+  // An index already in the file waits for the database to have it.
+  const rest = now.statements.filter(({ sql, table }) => made.has(table) && !table.includes(".") && !before.replaceAll("\r\n", "\n").includes(sql)).map(({ sql }) => sql);
   // The app's tables refer to Better Auth's users, so those go before them, and what adds to the file's own tables after.
   const first = !made.has(auth.user?.modelName ?? "user");
   const code = added(first ? added(before, tables, target, true) : before, first ? rest : [...tables, ...rest], target, false);
@@ -46,11 +66,12 @@ export async function schemaFile(file: string, auth: BetterAuthOptions, target: 
 
 type Change = { readonly sql: string; readonly table: string };
 
-/** The statements that would bring the dialect's database up to the auth config and its plugins, each with its table, and the tables they create. */
-async function changes(auth: BetterAuthOptions, { type }: Target, dialect: Dialect): Promise<{ statements: Change[]; created: Set<string> }> {
+/** The statements that would bring the dialect's database up to the auth config and its plugins, each with its table; the columns they add, by table; and the tables they create. */
+async function changes(auth: BetterAuthOptions, { type }: Target, dialect: Dialect): Promise<{ statements: Change[]; tables: Map<string, string[]>; created: Set<string> }> {
   const kysely = new Kysely<any>({ dialect });
-  const { compileMigrations, toBeCreated, toBeAdded, unsafeChanges, schemaProblems } = await getMigrations({ ...auth, database: { db: kysely, type } }, { throwOnUnsafe: false });
-  for (const problem of [...unsafeChanges, ...schemaProblems]) console.warn(problem);
+  // It refuses a change that would fill a populated table with values nobody chose.
+  const { compileMigrations, toBeCreated, toBeAdded, schemaProblems } = await getMigrations({ ...auth, database: { db: kysely, type } });
+  for (const problem of schemaProblems) console.warn(problem);
   const all = (await compileMigrations()).replace(/;$/, "").split(";\n\n").filter(Boolean).map(lines);
   // A foreign key a plugin declares with no index: deleting a user would read the whole table, and `reylo migrate new` refuses it. Named as Better Auth names its own.
   for (const { table, fields } of [...toBeCreated, ...toBeAdded]) {
@@ -61,7 +82,9 @@ async function changes(auth: BetterAuthOptions, { type }: Target, dialect: Diale
     }
   }
   const tableOf = (sql: string) => /^(?:create table|alter table|create (?:unique )?index \S+ on) (\S+)/.exec(sql)![1]!.replace(/["`[\]]/g, "");
-  return { statements: all.map((sql) => ({ sql, table: tableOf(sql) })), created: new Set(toBeCreated.map(({ table }) => table)) };
+  const tables = new Map<string, string[]>();
+  for (const { table, fields } of [...toBeCreated, ...toBeAdded]) tables.set(table, [...(tables.get(table) ?? []), ...Object.keys(fields)]);
+  return { statements: all.map((sql) => ({ sql, table: tableOf(sql) })), tables, created: new Set(toBeCreated.map(({ table }) => table)) };
 }
 
 /** What would bring the database up to the auth config. */
@@ -78,16 +101,21 @@ export function added(file: string, statements: string[], { database }: Pick<Tar
   if (!own.trim()) return `${file}${sql}${eol}`;
   if (first) return `${bom}${sql}${lined(`${batch}\n\n`)}${own}`;
   // A last statement may stand with no semicolon, which one after it needs.
-  const ended = /(?:;|(?:^|\n)\s*go)$/i.test(own.replace(/\/\*[^]*?\*\/|--.*$/gm, "").trimEnd());
+  const ended = /(?:;|(?:^|\n)\s*go)$/i.test(bare(own, database).trimEnd());
   return `${file}${own.endsWith("\n") ? "" : eol}${lined(`${ended ? "" : ";\n"}${batch && "GO\n"}\n`)}${sql}${eol}`;
 }
 
-/** Whether the SQL creates the table, in the schema an unqualified name means or in any. An unquoted name is one in any case. */
-function makes(sql: string, table: string, anywhere: boolean): boolean {
-  const name = (name: string) => String.raw`(?:["\`[]${name}["\`\]]|(?i:${name}))`;
-  const [own, schema] = table.split(".").reverse() as [string, string?];
-  const within = schema ? String.raw`${name(schema)}\s*\.\s*` : String.raw`(?:${anywhere ? String.raw`["\`[]?\w+["\`\]]?` : name("(?:public|dbo)")}\s*\.\s*)?`;
-  return new RegExp(String.raw`\b(?i:create\s+(?:\w+\s+)?table\s+(?:if\s+not\s+exists\s+)?)${within}${name(own)}\s*\(`).test(sql);
+/** SQL without its comments and what its strings hold. */
+const bare = (sql: string, database: Target["database"]) => sql.replace(database === "mysql" ? /'(?:[^'\\]|''|\\[^])*'|\/\*[^]*?\*\/|(?:--|#).*$/gm : /'(?:[^']|'')*'|\/\*[^]*?\*\/|--.*$/gm, (text) => (text.startsWith("'") ? "''" : ""));
+
+/** A name as SQL writes it. Postgres takes a quoted one as it is and any other in lower case, and the other databases take both in any case. */
+const name = (name: string, database: Target["database"]) => (database !== "postgres" ? String.raw`["\`[]?(?i:${name})["\`\]]?` : name === name.toLowerCase() ? String.raw`(?:"${name}"|(?i:${name}))` : `"${name}"`);
+
+/** Whether the statement creates the table or alters it, in the database's own schema. */
+function names(sql: string, table: string, schema: string, database: Target["database"]): boolean {
+  const [own, within = schema] = table.split(".").reverse() as [string, string?], quoted = String.raw`["\`[]?[\w-]+["\`\]]?\s*\.\s*`;
+  const qualified = String.raw`(?:(?:${quoted})?${name(within, database)}\s*\.\s*)${table.includes(".") ? "" : "?"}`;
+  return new RegExp(String.raw`^\s*(?i:create\s+(?:(?!temp)\w+\s+)?table\s+(?:if\s+not\s+exists\s+)?|alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?)${qualified}${name(own, database)}(?![\w"\`\]])(?!\s*\.)`).test(sql);
 }
 
 /** An error the command prints as its message alone. */

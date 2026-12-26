@@ -107,10 +107,45 @@ test("reads which tables the file makes as Postgres does", async () => {
 
 test("refuses a file it can't add to, saying what to do", async () => {
   const core = await all();
-  await expect(generated({}, core, "")).rejects.toThrow("has more of user than the database does");
+  await expect(generated({}, core, "")).rejects.toThrow("has user.name, which the database lacks");
   await expect(generated({}, undefined, "create table orders (id int)")).rejects.toThrow("reylo migrate init");
   expect(await generated({}, undefined, "")).toContain('create table "user"');
   await expect(generated({}, Uint8Array.of(0x2d, 0x2d, 0xe9, 0x0a), "")).rejects.toThrow("is not UTF-8");
+});
+
+test("refuses a table the file and the database disagree on", async () => {
+  const core = await all(), named = { plugins: [username()] }, withNames = await all(named);
+  // The database is on another branch: its column would be left out of the file without a word.
+  await expect(generated(named, core, withNames)).rejects.toThrow("The database has user.username, which");
+  await expect(generated({ plugins: [organization()] }, core, await all({ plugins: [organization()] }))).rejects.toThrow("The database has session.activeOrganizationId, which");
+  // The file has a column moved into its table by hand, and no migration has run.
+  await expect(generated(named, withNames, core)).rejects.toThrow("has user.username, which the database lacks");
+  // Another table's column, a comment and a string are not the user's.
+  const misleading = `${core}create table handles (username text); -- username\ncomment on table "user" is 'username';\n`;
+  await expect(generated(named, misleading, withNames)).rejects.toThrow("The database has user.username, which");
+  expect((await generated(named, misleading, `${core}create table handles (username text);`)).match(/^alter table .*$/gm)).toEqual(['alter table "user" add column "username" text;', 'alter table "user" add column "displayUsername" text;']);
+});
+
+test("a table of the same name in another schema is another table", async () => {
+  const core = await all(), billing = "create schema billing;\ncreate table billing.account (id int);\n";
+  expect((await generated({}, billing, `${core}${billing}`)).match(/^create table "\w+" \($/gm)).toHaveLength(4);
+});
+
+test("reads strings and comments as what they are", async () => {
+  const core = await all(), wild = `create table files (type text default 'image/*', note text default 'it''s; create table account (');\n`;
+  expect(await generated({}, `${wild}${core}`, `${wild}${core}`)).toBe("");
+});
+
+test("a table SQLite has in another case is named", async () => {
+  const file = join(await mkdtemp(join(tmpdir(), "ba-schema-")), "schema.sql"), sqlite = new DatabaseSync(":memory:"), db = onNode(sqlite);
+  await writeFile(file, "create table User (id text primary key);\n");
+  sqlite.exec("create table User (id text primary key)");
+  await expect(schemaFile(file, {}, targetOf(db), db)).rejects.toThrow('modelName: "User"');
+});
+
+test("a column that would fill the app's rows with values nobody chose stops the run", async () => {
+  const core = await all(), row = `${core}insert into "user" values ('1', 'a', 'a@example.com', true, null);`;
+  await expect(generated({ user: { additionalFields: { plan: { type: "string" } } } }, core, row)).rejects.toThrow("plan");
 });
 
 test.each([["postgres", () => onPglite(new PGlite())], ["sqlite", () => onNode(new DatabaseSync(":memory:"))]] as const)("every foreign key has one index: %s", async (_, open) => {
