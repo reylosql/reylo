@@ -52,6 +52,8 @@ html:not(.dark) #nd-page.play {
   display: flex;
   align-items: center;
   gap: 21px;
+  /* Never shrunk by types taller than the window, which would move the whole page up. */
+  flex: none;
   height: var(--play-head);
   padding: 0 var(--play-pad);
   border-bottom: 1px solid var(--color-fd-border);
@@ -456,7 +458,10 @@ html:not(.dark) #nd-page.play .play-theme-dark {
   background: var(--color-fd-secondary);
 }
 
+/* The first type's label is in the pane's head, so its code starts where the query's does: 10px under
+   the label's line, which ends 14px above the head's foot. */
 #nd-page.play .play-types {
+  margin-top: -4px;
   padding: 0 var(--play-pad) 24px;
 }
 
@@ -465,10 +470,6 @@ html:not(.dark) #nd-page.play .play-theme-dark {
 #nd-page.play .play-row .play-label {
   display: block;
   padding-top: 20px;
-}
-
-#nd-page.play .play-row:first-child .play-label {
-  padding-top: 0;
 }
 
 #nd-page.play .play-row figure.shiki {
@@ -489,6 +490,10 @@ html:not(.dark) #nd-page.play .play-theme-dark {
   padding-top: 10px;
   font: var(--dk-code-size) / var(--play-code-lh) var(--font-code);
   color: var(--color-fd-muted-foreground);
+}
+
+#nd-page.play .play-row:first-child > .play-none {
+  padding-top: 0;
 }
 
 #nd-page.play .play-types figure.shiki {
@@ -757,6 +762,10 @@ html[data-play-schema] #nd-page.play .play-types[data-built] .play-row::after {
   padding-top: 10px;
   font: var(--dk-code-size) / var(--play-code-lh) var(--font-code);
   color: var(--color-fd-muted-foreground);
+}
+
+html[data-play-schema] #nd-page.play .play-types[data-built] .play-row:first-child::after {
+  padding-top: 0;
 }
 
 /* The editor: CodeMirror in the place of the block's <pre>, the same font, size, padding and hanging indent. */

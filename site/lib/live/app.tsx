@@ -710,6 +710,8 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
   const hasJson = data.examples.some((e) => e.result.descriptor !== undefined) || shown.descriptor !== undefined;
   // The Rust view where the docs show Rust and the answers carry Rust types (a release's engine from before it does not).
   const hasRust = SHOW_RUST && (data.examples.some((e) => e.result.rust !== undefined) || shown.rust !== undefined);
+  // Why the statement has no Rust types, which the Rust view shows in place of its Params and Returns.
+  const rustError = view === 'rust' && !blank && shown.rust && 'error' in shown.rust ? shown.rust.error : undefined;
 
   return (
     <div id="nd-page" className="play dk-plain-code">
@@ -782,7 +784,8 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
         </section>
         <aside className="play-pane play-side" aria-label="Inferred types">
           <div className="play-pane-head play-types-head">
-            {!hasJson && <span className="play-label">Types</span>}
+            {/* The first type's label, on the line of the query's, so both panes' code starts at one height. */}
+            {view !== 'json' && !rustError && <span className="play-label">Params</span>}
             <span className="play-grow" />
             {hasJson && <div className="play-tabs" role="group" aria-label="Types as">
               <button type="button" className="play-tab" aria-pressed={view === 'ts'} onClick={() => showAs('ts')}>
@@ -802,7 +805,6 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
             {view === 'ts' ? (
               <>
                 <div className="play-row">
-                  <span className="play-label">Params</span>
                   {blank ? <p className="play-none">—</p> : shown.params === undefined ? <Code key={`p${marks.n}`} lines={voidLines} marks={marks.params} /> : params ? <Code key={`p${marks.n}`} lines={params} marks={marks.params} /> : <p className="play-none">…</p>}
                 </div>
                 <div className="play-row">
@@ -811,15 +813,14 @@ export function PlayApp({ data, connect, theme, labels, home, github, api, about
                 </div>
               </>
             ) : view === 'rust' ? (
-              shown.rust && 'error' in shown.rust && !blank ? (
+              rustError ? (
                 <div className="play-row">
                   {/* Why `#[reylo::sql]` types none of it, as the attribute says it, its code in backticks. */}
-                  <p className="play-rust-error">{shown.rust.error.split('`').map((part, i) => (i % 2 ? <code key={i}>{part}</code> : part))}</p>
+                  <p className="play-rust-error">{rustError.split('`').map((part, i) => (i % 2 ? <code key={i}>{part}</code> : part))}</p>
                 </div>
               ) : (
                 <>
                   <div className="play-row">
-                    <span className="play-label">Params</span>
                     {blank ? <p className="play-none">—</p> : rust ? <Code key={`rp${marks.n}`} lines={rustLines(rust.params)} marks={marks.rustParams} /> : <p className="play-none">…</p>}
                   </div>
                   <div className="play-row">
