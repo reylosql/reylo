@@ -756,6 +756,14 @@ export function remarkMapper() {
       const meta = hoverMeta(pageSchema(b.dialect), b.node.value);
       if (meta) b.node.meta = `${b.node.meta ?? ''} ${meta}`.trim();
     }
+    const rustTables = (node: MdNode) => {
+      if (node.type === 'code' && node.lang === 'rust') {
+        const meta = hoverMeta(pageSchema('postgres'), node.value ?? '');
+        if (meta) node.meta = `${node.meta ?? ''} ${meta}`.trim();
+      }
+      node.children?.forEach(rustTables);
+    };
+    rustTables(tree);
     showNative(blocks);
   };
 }
