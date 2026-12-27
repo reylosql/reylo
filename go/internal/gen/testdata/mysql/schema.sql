@@ -29,3 +29,8 @@ create table posts (
   body text not null,
   foreign key (user_id) references users (id)
 );
+create table events (
+  id bigint unsigned auto_increment primary key,
+  payload json not null,
+  check (json_schema_valid('{"type":"object","properties":{"v":{"enum":[1,2]}},"required":["v"],"additionalProperties":false}', payload))
+);
