@@ -5410,7 +5410,8 @@ fn a_project_with_pg_cron_replays_in_shadows() {
         assert_eq!(m.dev().await, 0, "{}", m.peek());
         forget(&m.url).await;
 
-        // So does a push, which still makes and drops one the project adds to its tables.
+        // So does a push. One the project adds to its tables is made and dropped where a push has something
+        // else to change: alone it is no change the comparison sees.
         let Some(mut u) = P::pg_cron().await else { return };
         u.schema("create extension pg_cron; create table runs (id int);");
         assert_eq!(u.db_push().await, 0, "{}", u.peek());
