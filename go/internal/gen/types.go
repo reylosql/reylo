@@ -56,6 +56,26 @@ func (p *pkg) declare(name, by string) error {
 	return nil
 }
 
+// reserveEnums keeps the Go name of each enum type slots hold, which enumType declares.
+func (p *pkg) reserveEnums(slots []Slot) {
+	for _, s := range slots {
+		t := s.Type
+		if t == nil {
+			continue
+		}
+		if p.target == pgx && t.Kind == "enum" && t.Label != "" && p.names[enumName(t)] == "" {
+			p.names[enumName(t)] = "the enum " + t.Label
+		}
+		p.reserveEnums(t.Fields)
+		if t.Element != nil {
+			p.reserveEnums([]Slot{*t.Element})
+		}
+	}
+}
+
+// enumName is the Go name of an enum type, its database name's.
+func enumName(t *Type) string { return exported(strings.TrimPrefix(t.Label, "public.")) }
+
 type enum struct {
 	name   string
 	label  string // the database's name for it, empty for a column's own list
@@ -553,8 +573,7 @@ func (m *mapper) fresh(name string) string {
 // the same values share the type, so a value read goes back in as it is.
 func (m *mapper) enumType(t *Type, name string) (string, error) {
 	if m.pkg.target == pgx && t.Label != "" {
-		label := strings.TrimPrefix(t.Label, "public.")
-		goName := exported(label)
+		goName := enumName(t)
 		if e, ok := m.pkg.enums[goName]; ok {
 			if e.label != t.Label {
 				return "", fmt.Errorf("the enums %s and %s are both the Go type %s", e.label, t.Label, goName)
@@ -579,11 +598,12 @@ func (m *mapper) enumType(t *Type, name string) (string, error) {
 	}
 	l.goName = m.fresh(l.name)
 	m.lists = append(m.lists, l)
-	m.file.decls = append(m.file.decls, enumDecl(&enum{name: l.goName, values: t.Values}))
+	m.file.decls = append(m.file.decls, enumDecl(&enum{name: l.goName, values: t.Values}, m.pkg.names, m.file.source))
 	return l.goName, nil
 }
 
-func enumDecl(e *enum) string {
+// enumDecl declares an enum's type and its constants, each a name by takes in names, the package's.
+func enumDecl(e *enum, names map[string]string, by string) string {
 	var b strings.Builder
 	if e.label != "" {
 		fmt.Fprintf(&b, "// %s is the database enum %s.\n", e.name, e.label)
@@ -591,16 +611,15 @@ func enumDecl(e *enum) string {
 		fmt.Fprintf(&b, "// %s is one of the values its column allows.\n", e.name)
 	}
 	fmt.Fprintf(&b, "type %s string\n\nconst (\n", e.name)
-	used := map[string]bool{}
 	for _, v := range e.values {
 		c := e.name + nameSuffix(v.Value)
 		if v.Value == "" {
 			c = e.name + "Empty"
 		}
-		for used[c] {
+		for names[c] != "" {
 			c += "_"
 		}
-		used[c] = true
+		names[c] = by
 		fmt.Fprintf(&b, "\t%s %s = %q\n", c, e.name, v.Value)
 	}
 	b.WriteString(")\n")

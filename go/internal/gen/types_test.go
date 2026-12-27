@@ -10,7 +10,7 @@ import (
 )
 
 func TestEnumSuffixes(t *testing.T) {
-	decl := enumDecl(&enum{name: "Color", values: []EnumValue{{Value: "青"}, {Value: "X青"}}})
+	decl := enumDecl(&enum{name: "Color", values: []EnumValue{{Value: "青"}, {Value: "X青"}}}, map[string]string{}, "q.sql")
 	for _, want := range []string{`Color青 Color = "青"`, `ColorX青 Color = "X青"`} {
 		if !strings.Contains(decl, want) {
 			t.Errorf("missing %s in:\n%s", want, decl)
@@ -220,6 +220,9 @@ func TestSchemaType(t *testing.T) {
 		{pgx, `{"type": "object", "additionalProperties": {"type": ["string", "null"]}}`, "map[string]*string"},
 		{pgx, `{"type": "object", "properties": {"id": {"type": "integer", "format": "int32"}}, "required": ["id"], "additionalProperties": false}`, "QC"},
 		{pgx, `{"$comment": "pg type ltree2"}`, "json.RawMessage"},
+		// A CHECK's numbers, listed with no type, which a document may write 1.0 for 1.
+		{pgx, `{"enum": [1, 2]}`, "json.Number"},
+		{pgx, `{"enum": [1, 2.5]}`, "JSONFloat"},
 		// What a CHECK's schema may admit: an integer of no stated range (1.0, or past 64 bits), text
 		// beside a number that is no float's NaN, and keys an object doesn't name.
 		{sqlLib, `{"type": "integer"}`, "json.Number"},

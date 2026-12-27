@@ -21,7 +21,7 @@ func mysqlRun(t *testing.T, dsn string) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	for _, s := range []string{"set foreign_key_checks=0", "truncate posts", "truncate users", "set foreign_key_checks=1"} {
+	for _, s := range []string{"set foreign_key_checks=0", "truncate posts", "truncate users", "truncate events", "set foreign_key_checks=1"} {
 		if _, err := db.ExecContext(ctx, s); err != nil {
 			t.Fatal(err)
 		}
@@ -89,6 +89,13 @@ func mysqlRun(t *testing.T, dsn string) {
 	if err != nil || j.Doc.Balance != "12.50" || *j.Doc.Tags != "a,c" || j.Doc.Avatar == nil || *j.Doc.Score != 1.5 || j.Doc.Wake == nil || j.Doc.Created == "" {
 		b, _ := json.Marshal(j)
 		t.Fatalf("json values %s %v", b, err)
+	}
+	// A number a CHECK lists may be written 1.0 for 1.
+	if n, err := (mysqldb.InsertEventQuery{Payload: json.RawMessage(`{"v": 1.0}`)}).Run(ctx, db); err != nil || n != 1 {
+		t.Fatalf("insert event: %d %v", n, err)
+	}
+	if e, err := (mysqldb.EventPayloadQuery{ID: 1}).Run(ctx, db); err != nil || e == nil || e.Payload.V != "1.0" {
+		t.Fatalf("event %+v %v", e, err)
 	}
 	// A date given in a zone east of UTC is its own day, not UTC's.
 	if _, err := db.ExecContext(ctx, `update users set born = '1990-05-01' where email = 'b@x'`); err != nil {

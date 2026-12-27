@@ -437,7 +437,7 @@ func emitPgxPackage(p *pkg) ([]byte, error) {
 	}
 	b.WriteString(")\n\n" + pgxBase)
 	for _, e := range sortedEnums(p) {
-		b.WriteString("\n" + enumDecl(e))
+		b.WriteString("\n" + enumDecl(e, p.names, "reylo.go"))
 	}
 	for _, name := range names {
 		b.WriteString("\n" + helpers[name].src)

@@ -75,6 +75,10 @@ func schemaMembers(raw json.RawMessage) (members []schemaMember, null bool) {
 		if kind := n.str("type"); kind == "number" || kind == "integer" && n.str("format") != "" {
 			return append(members, schemaMember{kind: kind, keywords: n}), null
 		}
+		if kind := numberKind(kept); kind != "" && n["type"] == nil {
+			// A CHECK's numbers, listed with no type: any number, since a document may write 1.0 for 1.
+			return append(members, schemaMember{kind: kind}), null
+		}
 		return append(members, schemaMember{values: kept}), null
 	}
 	var kinds []string
@@ -96,6 +100,21 @@ func schemaMembers(raw json.RawMessage) (members []schemaMember, null bool) {
 		}
 	}
 	return members, null
+}
+
+// numberKind is the kind of a list's values where each is a number, or "".
+func numberKind(values []any) string {
+	kind := "integer"
+	for _, v := range values {
+		n, ok := v.(json.Number)
+		if !ok {
+			return ""
+		}
+		if _, err := n.Int64(); err != nil {
+			kind = "number"
+		}
+	}
+	return kind
 }
 
 // admitsNull says whether a JSON value raw describes may be null; with no schema, it may.
