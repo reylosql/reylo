@@ -353,16 +353,18 @@ enum Use {
 struct Place {
     name: String,
     path: String,
+    /// Whether `name` is singular already, as in a list of lists, whose name is made so once.
+    one: bool,
 }
 
 impl Place {
     fn new(label: &str) -> Place {
-        Place { name: label.into(), path: label.into() }
+        Place { name: label.into(), path: label.into(), one: false }
     }
 
     /// One element of the list that stands here.
     fn element(&self) -> Place {
-        Place { name: names::singular(&self.name), path: self.path.clone() }
+        Place { name: if self.one { self.name.clone() } else { names::singular(&self.name) }, path: self.path.clone(), one: true }
     }
 
     /// One element of the JSON list that stands here.
@@ -372,7 +374,7 @@ impl Place {
 
     /// The value of `key` in the object that stands here.
     fn inside(&self, key: &str) -> Place {
-        Place { name: format!("{}_{key}", self.name), path: format!("{}_{key}", self.path) }
+        Place { name: format!("{}_{key}", self.name), path: format!("{}_{key}", self.path), one: false }
     }
 }
 
@@ -2787,6 +2789,8 @@ mod tests {
         // A list of values.
         let statuses = list(Type::string_of(vec!["draft".into(), "published".into()]));
         assert_eq!(named(&[("statuses", statuses)]).0, strings(&["Vec<Status>"]));
+        // A list of lists, whose name is made singular once.
+        assert_eq!(named(&[("aliases", documents(json!({ "type": "array", "items": post() })))]).0, strings(&["Json<Vec<Vec<Alias>>>"]));
         // A name that is its own plural.
         assert_eq!(named(&[("data", documents(post()))]).0, strings(&["Json<Vec<Data>>"]));
         // Where another item has the singular, the element keeps its longer name, and the other its own.
@@ -2803,7 +2807,7 @@ mod tests {
         assert_eq!(named(&[("post", document(post())), ("post_object", document(post())), ("posts", documents(post()))]).0, strings(&["Json<Post>", "Json<PostObject>", "Json<Vec<PostsItem>>"]));
         assert_eq!(named(&[("post", record(&["a"])), ("post_record", record(&["b"])), ("posts", list(record(&["c"])))]).0, strings(&["Post", "PostRecord", "Vec<Posts>"]));
         // A singular that would hide one of the prelude's names.
-        for (list, item) in [("options", "OptionsItem"), ("results", "ResultsItem"), ("strings", "StringsItem"), ("boxes", "BoxesItem"), ("rows", "RowsItem")] {
+        for (list, item) in [("options", "OptionsItem"), ("results", "ResultsItem"), ("strings", "StringsItem"), ("boxes", "BoxesItem"), ("futures", "FuturesItem"), ("rows", "RowsItem")] {
             assert_eq!(named(&[(list, documents(post()))]).0, vec![format!("Json<Vec<{item}>>")]);
         }
     }

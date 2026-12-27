@@ -113,10 +113,22 @@ type place struct {
 	where  string
 	param  bool
 	inJSON bool
+	one    bool // whether name is singular already, as in a list of lists, whose name is made so once
 }
 
 func (p place) inside(name, where string) place {
 	return place{name: name, where: where, param: p.param, inJSON: p.inJSON}
+}
+
+// element is where one of the values of the list or the map at p stands; each says which, in an error.
+func (p place) element(each string) place {
+	name := p.name
+	if !p.one {
+		name = singular(name)
+	}
+	e := p.inside(name, each+" of "+p.where)
+	e.one = true
+	return e
 }
 
 // slotType is the Go type of a parameter, a column or a field: a pointer where it may be null or
@@ -223,7 +235,7 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 			// A slice bound as a parameter holds no nulls.
 			el.Nullable = false
 		}
-		inner, err := m.slotType(el, at.inside(singular(at.name), "each element of "+at.where))
+		inner, err := m.slotType(el, at.element("each element"))
 		if err != nil {
 			return "", err
 		}
