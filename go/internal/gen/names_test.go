@@ -18,8 +18,13 @@ func TestNames(t *testing.T) {
 			t.Errorf("unexported(%q) = %q, want %q", in, got, want)
 		}
 	}
-	for in, want := range map[string]string{"posts": "post", "addresses": "address", "entries": "entry", "status": "status", "boxes": "box", "data": "data",
-		"statuses": "status", "job_statuses": "job_status", "coupon_uses": "coupon_use", "warehouses": "warehouse", "species": "species", "time_series": "time_series"} {
+	// The Rust generator's singular test holds the same words.
+	for in, want := range map[string]string{
+		"users": "user", "posts": "post", "entries": "entry", "addresses": "address", "boxes": "box", "batches": "batch", "rows": "row", "coupon_uses": "coupon_use",
+		"warehouses": "warehouse", "statuses": "status", "job_statuses": "job_status", "aliases": "alias", "bonuses": "bonus", "quizzes": "quiz", "movies": "movie",
+		"cookies": "cookie", "caches": "cache", "sizes": "size", "prizes": "prize", "buzzes": "buzz", "status": "status", "class": "class", "analysis": "analysis",
+		"data": "data", "ids": "ids", "news": "news", "species": "species", "time_series": "time_series", "Movies": "Movie", "s": "s", "ies": "ies", "és": "és",
+	} {
 		if got := singular(in); got != want {
 			t.Errorf("singular(%q) = %q, want %q", in, got, want)
 		}
