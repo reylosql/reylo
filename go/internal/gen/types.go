@@ -56,6 +56,26 @@ func (p *pkg) declare(name, by string) error {
 	return nil
 }
 
+// reserveEnums keeps the Go name of each enum type slots hold, which enumType declares.
+func (p *pkg) reserveEnums(slots []Slot) {
+	for _, s := range slots {
+		t := s.Type
+		if t == nil {
+			continue
+		}
+		if p.target == pgx && t.Kind == "enum" && t.Label != "" && p.names[enumName(t)] == "" {
+			p.names[enumName(t)] = "the enum " + t.Label
+		}
+		p.reserveEnums(t.Fields)
+		if t.Element != nil {
+			p.reserveEnums([]Slot{*t.Element})
+		}
+	}
+}
+
+// enumName is the Go name of an enum type, its database name's.
+func enumName(t *Type) string { return exported(strings.TrimPrefix(t.Label, "public.")) }
+
 type enum struct {
 	name   string
 	label  string // the database's name for it, empty for a column's own list
@@ -574,8 +594,7 @@ func (m *mapper) fresh(name string) string {
 // the same values share the type, so a value read goes back in as it is.
 func (m *mapper) enumType(t *Type, name string) (string, error) {
 	if m.pkg.target == pgx && t.Label != "" {
-		label := strings.TrimPrefix(t.Label, "public.")
-		goName := exported(label)
+		goName := enumName(t)
 		if e, ok := m.pkg.enums[goName]; ok {
 			if e.label != t.Label {
 				return "", fmt.Errorf("the enums %s and %s are both the Go type %s", e.label, t.Label, goName)
