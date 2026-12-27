@@ -13858,7 +13858,8 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
             let mut joined = kept.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n\n");
             // What the project made on a platform's tables (Supabase's `auth.users`, `storage.objects`),
             // which no schema dumped holds: its triggers, whose function is no platform's, and its
-            // policies, which pg_dump writes only with their table.
+            // policies, which pg_dump writes only with their table, but for those on an extension's table,
+            // which the extension makes (pg_cron's on `cron.job`).
             let list = named_schemas.iter().map(|s| crate::db::literal(s)).collect::<Vec<_>>().join(", ");
             let tool_trigger = crate::catalog::pg_tool_trigger("t");
             let extra = db
@@ -13871,10 +13872,11 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
                       (select string_agg(case when r = 0 then 'public' else quote_ident(pg_get_userbyid(r)) end, ', ' order by 1) from unnest(p.polroles) r),
                       coalesce(' USING (' || pg_get_expr(p.polqual, p.polrelid) || ')', ''), coalesce(' WITH CHECK (' || pg_get_expr(p.polwithcheck, p.polrelid) || ')', ''))
                     from pg_policy p join pg_class c on c.oid = p.polrelid join pg_namespace n on n.oid = c.relnamespace
-                    where n.nspname not in ({list}) and not {}",
+                    where n.nspname not in ({list}) and not {} and {}",
                     crate::catalog::project_relation("c", "n"),
                     crate::catalog::not_platform("f.proowner"),
-                    crate::catalog::project_relation("c", "n")
+                    crate::catalog::project_relation("c", "n"),
+                    crate::catalog::not_extension("pg_class", "c")
                 ))
                 .await?;
             if !extra.is_empty() {

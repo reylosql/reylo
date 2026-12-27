@@ -5112,6 +5112,7 @@ on!(
     the_platforms_objects_are_in_every_shadow_as_a_role_of_its_own,
     a_run_never_makes_a_role,
     a_projects_extension_in_pg_catalog_is_written,
+    what_hangs_on_an_extensions_table_is_the_extensions,
     a_hypertable_is_said_to_be_unread,
     a_dump_makes_a_schema_its_extensions_share_once,
     init_introspect_and_new_need_no_pg_dump,
@@ -5363,6 +5364,69 @@ fn a_project_with_pg_cron_replays_in_shadows() {
         assert_eq!(e.dry_run().await, 0, "{}", e.peek());
         assert_has!(e.output(), r"Tested 1 pending migration:");
         forget(&e.url).await;
+
+        // The policies pg_cron makes on its tables are its own, which Postgres doesn't record. Made by a
+        // superuser the project's role can't act as, as a host makes it, no shadow has it: init leaves
+        // them out, and no plan makes or drops them.
+        let policies = async |p: &P| p.rows("select string_agg(polname::text, ' ' order by polname) as p from pg_policy").await[0].text("p").to_string();
+        let own = "cron_job_policy cron_job_run_details_policy";
+        let written = |p: &P, name: &str| {
+            let file = p.files().into_iter().find(|f| f.ends_with(&format!("_{name}.sql"))).unwrap();
+            std::fs::read_to_string(p.dir.join("migrations").join(file)).unwrap()
+        };
+        let Some(mut h) = P::pg_cron().await else { return };
+        h.exec("do $$ begin create role madv_hosted login createdb; exception when duplicate_object or unique_violation then null; end $$").await;
+        h.exec(&format!("create extension pg_cron; alter database {} owner to madv_hosted", h.name)).await;
+        h.url = as_role(&h.url, "madv_hosted");
+        h.exec("create table runs (id int)").await;
+        assert_eq!(h.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", h.peek());
+        let schema = std::fs::read_to_string(h.dir.join("schema.sql")).unwrap();
+        assert!(!schema.contains("cron"), "{schema}");
+        h.schema(&format!("{schema}\ncreate table teams (id int);"));
+        assert_eq!(h.run(async |o, log| reylo_migrate::create(o, "teams", &Default::default(), log).await).await, 0, "{}", h.peek());
+        assert_eq!(h.dev().await, 0, "{}", h.peek());
+        assert_eq!(h.dry_run().await, 0, "{}", h.peek());
+        assert_eq!(h.migrate().await, 0, "{}", h.peek());
+        assert_eq!(h.status().await, 0, "{}", h.peek());
+        h.schema(&format!("{schema}\ncreate table teams (id int); create table tags (id int);"));
+        assert_eq!(h.db_push().await, 0, "{}", h.peek());
+        assert_eq!(policies(&h).await, own);
+        forget(&h.url).await;
+
+        // A migration that adds it makes them with it, beside one the project adds to its tables, and one
+        // that drops it drops them all with it.
+        let Some(mut m) = P::pg_cron().await else { return };
+        m.schema("create table runs (id int);");
+        assert_eq!(m.run(async |o, log| reylo_migrate::create(o, "runs", &Default::default(), log).await).await, 0, "{}", m.peek());
+        m.schema("create extension pg_cron; create policy mine on cron.job using (true); create table runs (id int);");
+        assert_eq!(m.run(async |o, log| reylo_migrate::create(o, "cron", &Default::default(), log).await).await, 0, "{}", m.peek());
+        assert!(written(&m, "cron").contains("create extension") && written(&m, "cron").contains("create policy mine") && !written(&m, "cron").contains("cron_job"), "{}", written(&m, "cron"));
+        assert_eq!(m.dev().await, 0, "{}", m.peek());
+        assert_eq!(m.status().await, 0, "{}", m.peek());
+        assert_eq!(policies(&m).await, format!("{own} mine"));
+        m.schema("create table runs (id int);");
+        assert_eq!(m.run(async |o, log| reylo_migrate::create(o, "no_cron", &Default::default(), log).await).await, 0, "{}", m.peek());
+        assert!(written(&m, "no_cron").contains("drop extension pg_cron") && !written(&m, "no_cron").contains("policy"), "{}", written(&m, "no_cron"));
+        assert_eq!(m.dev().await, 0, "{}", m.peek());
+        forget(&m.url).await;
+
+        // So does a push, which still makes and drops one the project adds to its tables.
+        let Some(mut u) = P::pg_cron().await else { return };
+        u.schema("create extension pg_cron; create table runs (id int);");
+        assert_eq!(u.db_push().await, 0, "{}", u.peek());
+        assert_eq!(policies(&u).await, own);
+        u.schema("create extension pg_cron; create table runs (id int, at int); create policy mine on cron.job using (true);");
+        assert_eq!(u.db_push().await, 0, "{}", u.peek());
+        assert_eq!(policies(&u).await, format!("{own} mine"));
+        u.schema("create extension pg_cron; create table runs (id int, at int, until int);");
+        assert_eq!(u.db_push().await, 0, "{}", u.peek());
+        assert_eq!(policies(&u).await, own);
+        // A shadows' server without pg_cron: the push leaves the target's as it is.
+        let bare = std::env::var("REYLO_TEST_PG").unwrap();
+        u.schema("create table runs (id int, at int, until int); create table tags (id int);");
+        assert_eq!(u.run(async |o, log| reylo_migrate::db_push(&Options { shadow_url: Some(bare.clone()), ..o.clone() }, false, &Default::default(), log).await).await, 0, "{}", u.peek());
+        assert_eq!(policies(&u).await, own);
+        forget(&u.url).await;
 
         // On another database of the server, pg_cron refuses the target, and so each shadow refuses it too.
         let Some(mut o) = P::pg_cron().await else { return };
@@ -10618,6 +10682,45 @@ mod adversarial {
         let mut db = Db::connect(&admin, &p.dir).await.unwrap();
         let _ = db.exec(&format!("drop database if exists {empty} with (force)")).await;
         db.close().await;
+    }
+
+    /// Postgres records an extension's table as the extension's member, and nothing that hangs on it: its
+    /// policies, triggers, rules, indexes and constraints, and the comments on them. An extension here is
+    /// given such a table, which no shadow's has, made by a superuser out of reach as a host makes
+    /// pg_cron's. None of it is the project's: init writes none, in the dump it takes as no shadow makes
+    /// the table, and no command reports any.
+    pub async fn what_hangs_on_an_extensions_table_is_the_extensions(mut p: P) {
+        p.changes_server().await;
+        p.exec("do $$ begin create role madv_ext login createdb; exception when duplicate_object or unique_violation then null; end $$").await;
+        p.exec(&format!("alter database {} owner to madv_ext", p.name)).await;
+        p.exec(
+            "create extension fuzzystrmatch; create schema held; grant usage on schema held to public;
+            create function held.touch() returns trigger language plpgsql as $$ begin return new; end $$;
+            create table held.jobs (id int primary key, owner text not null default current_user, parent int constraint jobs_parent references held.jobs, constraint jobs_positive check (id > 0));
+            create index jobs_owner on held.jobs (owner);
+            alter table held.jobs enable row level security; create policy jobs_policy on held.jobs using (owner = current_user);
+            create trigger jobs_touch before insert on held.jobs for each row execute function held.touch();
+            create rule jobs_rule as on delete to held.jobs do also nothing;
+            comment on table held.jobs is 'the extension''s'; comment on column held.jobs.owner is 'the extension''s'; comment on index held.jobs_owner is 'the extension''s';
+            comment on constraint jobs_positive on held.jobs is 'the extension''s'; comment on policy jobs_policy on held.jobs is 'the extension''s';
+            comment on trigger jobs_touch on held.jobs is 'the extension''s'; comment on rule jobs_rule on held.jobs is 'the extension''s';
+            alter extension fuzzystrmatch add schema held; alter extension fuzzystrmatch add function held.touch(); alter extension fuzzystrmatch add table held.jobs",
+        )
+        .await;
+        p.url = as_role(&p.url, "madv_ext");
+        p.exec("create table users (id int primary key)").await;
+        assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", p.peek());
+        let schema = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
+        assert!(schema.contains("fuzzystrmatch") && !schema.contains("held"), "{schema}");
+        p.strict = true;
+        assert_eq!(p.status().await, 0, "{}", p.peek());
+        p.schema(&format!("{schema}\ncreate table teams (id int primary key);\n"));
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "teams", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.status().await, 0, "{}", p.peek());
+        let said = p.output();
+        assert!(!said.contains("held"), "{said}");
     }
 
     /// As Supabase makes a project: its extensions in `extensions`, a schema of the project's role,

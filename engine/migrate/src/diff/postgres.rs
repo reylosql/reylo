@@ -1711,19 +1711,36 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         });
     }
 
+    // A policy on an extension's table goes with the extension, and one the extension's script made
+    // (pg_cron's on `cron.job`) is made with it too. Postgres records the table alone as its member, so a
+    // script's policy is told by a member made after it in the same transaction, which a project's own
+    // policy there has none of. One a script ends on is read as the project's, and a plan that makes both
+    // fails, where the other way round it would leave out the project's and say nothing. One on the table
+    // of an extension that isn't the project's is that extension's.
+    let script_made = if db.is_dsql() {
+        "false" // It has no extensions.
+    } else {
+        "exists (select 1 from pg_depend t join pg_depend m on m.refclassid = t.refclassid and m.refobjid = t.refobjid and m.deptype = 'e'
+                where t.classid = 'pg_class'::regclass and t.objid = c.oid and t.deptype = 'e' and m.xmin = p.xmin and m.cmin::text::bigint > p.cmin::text::bigint)"
+    };
     for r in db
         .rows(&format!(
-            "select p.oid, format('%I', p.polname) as name, format('%I.%I', n.nspname, c.relname) as rel, c.oid as reloid, p.polcmd as cmd, p.polpermissive as permissive,
+            "select p.oid, format('%I', p.polname) as name, format('%I.%I', n.nspname, c.relname) as rel, c.oid as reloid, p.polcmd as cmd, p.polpermissive as permissive, not {} as extensions, {script_made} as script_made,
               (select string_agg(case when r = 0 then 'public' else quote_ident(pg_get_userbyid(r)) end, ', ' order by 1) from unnest(p.polroles) r) as roles,
               pg_get_expr(p.polqual, p.polrelid) as qual, pg_get_expr(p.polwithcheck, p.polrelid) as check
             from pg_policy p join pg_class c on c.oid = p.polrelid join pg_namespace n on n.oid = c.relnamespace where {ns} and {kept_rel}",
+            not_extension("pg_class", "c")
         ))
         .await?
     {
+        let extension = ids.members.get(&("pg_class".to_string(), oid(&r, "reloid"))).cloned();
+        if r.flag("extensions") && extension.is_none() {
+            continue;
+        }
         let (rel, name) = (r.text("rel"), r.text("name"));
         let id = format!("policy {rel}.{name}");
         ids.policies.insert(oid(&r, "oid"), id.clone());
-        let table = relations.get(&oid(&r, "reloid")).map(|(t, _)| t.clone());
+        let owner = extension.or_else(|| relations.get(&oid(&r, "reloid")).map(|(t, _)| t.clone()));
         let cmd = match r.text("cmd") {
             "r" => "select",
             "a" => "insert",
@@ -1741,7 +1758,8 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         s.add(Object {
             id,
             kind: Some(Kind::Policy),
-            owner: table,
+            owner,
+            inline: r.flag("script_made"),
             create: vec![format!("create policy {name} on {rel} {def}")],
             drop: vec![format!("drop policy {name} on {rel}")],
             def,
