@@ -1067,17 +1067,17 @@ where u.id = :id
 Option<{
     id: i32,
     name: String,
-    posts: Json<Vec<PostsItem>>,      // ✅ nested structs, non-null
+    posts: Json<Vec<Post>>,           // ✅ nested structs, non-null
 }>
 
-struct PostsItem {
+struct Post {
     id: i32,
     title: String,
     published: bool,
-    comments: Vec<PostsItemCommentsItem>,
+    comments: Vec<PostComment>,
 }
 
-struct PostsItemCommentsItem {
+struct PostComment {
     id: i32,
     body: String,
 }
@@ -1090,8 +1090,8 @@ struct PostsItemCommentsItem {
 Generated JSON columns wrap their structs in `sqlx::types::Json<T>`, which Reylo re-exports. Read fields and methods through `Deref`, or unwrap ownership with `.0`:
 
 ```rust
-// @type user.posts = sqlx::types::Json<Vec<PostsItem>>
-// @type post.comments = Vec<PostsItemCommentsItem>
+// @type user.posts = sqlx::types::Json<Vec<Post>>
+// @type post.comments = Vec<PostComment>
 let user = get_user_posts::Query { id: 1 }.run(&pool).await?;
 if let Some(user) = user {
     println!("{} ({} posts)", user.name, user.posts.len());
@@ -1215,10 +1215,10 @@ $1: serde_json::Value                // ❌ untyped JSON parameter
 
 ```rust
 struct Params {
-    users: Json<Vec<UsersItem>>,     // ✅ typed JSON parameter
+    users: Json<Vec<User>>,          // ✅ typed JSON parameter
 }
 
-struct UsersItem {
+struct User {
     name: String,
     email: String,
 }

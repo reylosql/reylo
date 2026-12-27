@@ -251,3 +251,13 @@ func TestSchemaType(t *testing.T) {
 		t.Errorf("scan: got %q, want %q", got, want)
 	}
 }
+
+// A list of lists makes its name singular once: aliases holds Alias, never Alia.
+func TestListOfLists(t *testing.T) {
+	m := &mapper{pkg: newPkg("db", pgx), file: newFile("q.sql"), query: "Q"}
+	schema := `{"type":"array","items":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer","format":"int32"}},"required":["id"],"additionalProperties":false}}}`
+	got, err := m.goType(&Type{Kind: "json", Schema: []byte(schema)}, place{name: "aliases", where: `column "aliases"`})
+	if err != nil || !strings.HasSuffix(got, "[][]QAlias") {
+		t.Errorf("got %q, %v", got, err)
+	}
+}
