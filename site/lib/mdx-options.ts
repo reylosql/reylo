@@ -31,7 +31,7 @@ export async function mdxOptions(environment: Environment) {
   const themes = { light: await theme('github-light', terminalColors.light), dark: await theme('github-dark', terminalColors.dark) };
   const { tableHovers } = await import('./table-hovers.ts');
   const { rustHovers } = await import('./rust-hovers.ts');
-  const options = await docsMdxOptions(environment, { remarkPlugins: [remarkAlerts, remarkTypedefs, remarkMapper, remarkLanguageTabs], twoslash: reyloTwoslash(), langs: ['shellscript', 'sql', terminal], themes, transformers: [tableHovers, rustHovers] });
+  const options = await docsMdxOptions(environment, { remarkPlugins: [remarkAlerts, remarkTypedefs, remarkMapper, remarkLanguageTabs], twoslash: reyloTwoslash(), langs: ['shellscript', 'sql', terminal], themes, transformers: [rustHovers, tableHovers] });
   // A heading's `[preview]` tag comes off before Darjeeling's remarkHeading gives the heading its id.
   // Its chip goes on between Darjeeling's rehypeSections, which reads each heading's section Markdown
   // from the source, and its rehypeToc, which copies each heading into the table of contents.
