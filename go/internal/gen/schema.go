@@ -301,22 +301,13 @@ func (m *mapper) valuesType(values []any, at place) (string, error) {
 }
 
 // schemaObject is the Go type of an object: a struct of the keys it names, each one it may leave
-// out or that may be null a pointer, where it holds no other key; a map of its other keys' values,
-// where it names none; and raw JSON for one that names keys and holds others, as a CHECK's schema
-// may, whose others a struct would drop.
+// out or that may be null a pointer, with any other keys it admits in a map beside them, so that a
+// value read and written back loses none; or a map alone, where it names no key.
 func (m *mapper) schemaObject(n schemaNode, at place) (string, error) {
 	keys := orderedKeys(n["properties"])
-	if len(keys) > 0 && strings.TrimSpace(string(n["additionalProperties"])) != "false" {
-		m.file.imports["encoding/json"] = true
-		return "json.RawMessage", nil
-	}
+	others := schemaSlot("additional_property", n["additionalProperties"], nil, false)
 	if len(keys) == 0 {
-		value := n["additionalProperties"]
-		if t := strings.TrimSpace(string(value)); t == "" || t == "true" || t == "false" {
-			m.file.imports["encoding/json"] = true
-			return "map[string]json.RawMessage", nil
-		}
-		v, err := m.slotType(schemaSlot("", value, nil, false), at.inside(singular(at.name), "each value of "+at.where))
+		v, err := m.slotType(others, at.inside(singular(at.name), "each value of "+at.where))
 		if err != nil {
 			return "", err
 		}
@@ -334,7 +325,10 @@ func (m *mapper) schemaObject(n schemaNode, at place) (string, error) {
 	for _, k := range keys {
 		fields = append(fields, schemaSlot(k, properties[k], needed, true))
 	}
-	return m.structType(fields, at)
+	if strings.TrimSpace(string(n["additionalProperties"])) == "false" {
+		return m.structType(fields, nil, at)
+	}
+	return m.structType(fields, &others, at)
 }
 
 // schemaSlot is a value a JSON Schema describes as a slot: a JSON value of that schema, null where
