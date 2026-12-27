@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 mod platform;
 
 // Internal to the CLI, like the generator itself.
-pub use crate::cache::{cacheable, forget_entry, matching, needs_recheck, newest_entry, read_entry, write_entry};
+pub use crate::cache::{cacheable, forget_entry, matching, needs_recheck, newest_entry, rank, read_entry, write_entry};
 
 /// The first line of every file the generator writes, which it looks for before it writes over one.
 const MARK: &str = "// Written by `reylo generate:rust-sqlx`";
