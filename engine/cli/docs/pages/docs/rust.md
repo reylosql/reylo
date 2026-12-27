@@ -436,6 +436,8 @@ let row = author_json::Query { id: 1 }.run(&pool).await?.expect("ada");
 let author = row.author.0;
 ```
 
+In a list, the struct for one element takes the singular name, so `posts` holds `Post` structs. If the query already has another `Post`, the element is named after the list instead, as `PostsItem`.
+
 A JSON column with a JSON Schema `CHECK` is typed by what the schema admits, in sqlx's `Json` too:
 
 - An object becomes a struct of its properties. Optional properties use `Option`, and unnamed keys collect into `additional_properties`.
