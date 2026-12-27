@@ -187,6 +187,15 @@ fn pg_not_history_of(c: &str, listed: bool) -> String {
     )
 }
 
+/// Whether what hangs on the `pg_class` row `c` (a policy, a trigger, a rule, an index, a constraint,
+/// and the comments on them) is compared: `c` is no history table ([`pg_not_history`]) and
+/// is no extension's. Postgres records an extension's table as the extension's member but nothing that
+/// hangs on it, so only the table tells that pg_cron's policies on `cron.job` are pg_cron's, as
+/// pg_dump has them.
+pub(crate) fn pg_compared_table(c: &str) -> String {
+    format!("({} and {})", pg_not_history(c), not_extension("pg_class", c))
+}
+
 /// Whether the `pg_class` row `c` is a table another tool defines as it makes it, which no name
 /// alone tells apart from an application's: Neon's `health_check` in `public`, where Neon's
 /// `neon_migration` schema is beside it.
@@ -1695,10 +1704,9 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
             left join pg_class c on c.oid = co.conrelid left join pg_namespace n on n.oid = c.relnamespace
             left join pg_type t on t.oid = co.contypid left join pg_namespace tn on tn.oid = t.typnamespace
             where co.contype <> 'n' and {} and (c.oid is null or {})
-              and not exists (select 1 from pg_depend e where e.classid = 'pg_class'::regclass and e.objid = co.conrelid and e.deptype = 'e')
               and {} and {}",
             pg_user_ns("coalesce(n.nspname, tn.nspname)"),
-            pg_not_history("c"),
+            pg_compared_table("c"),
             format!("(case when c.oid is not null then {} else {} end)", project_relation("c", "n"), not_platform("t.typowner")),
             not_extension("pg_constraint", "co")
         ))?
@@ -1714,11 +1722,10 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
               (select string_agg(a.attnum || '=' || a.attstattarget, ',' order by a.attnum) from pg_attribute a where a.attrelid = i.indexrelid and coalesce(a.attstattarget, -1) >= 0) as stattargets,
               (select format('%I.%I', pn.nspname, pc.relname) from pg_inherits h join pg_class pc on pc.oid = h.inhparent join pg_namespace pn on pn.oid = pc.relnamespace where h.inhrelid = i.indexrelid) as parent
             from pg_index i join pg_class c on c.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace join pg_class t on t.oid = i.indrelid
-            where {ns} and {} and {} and {}
-              and not exists (select 1 from pg_depend e where e.classid = 'pg_class'::regclass and e.objid = t.oid and e.deptype = 'e')",
+            where {ns} and {} and {} and {}",
             not_extension("pg_class", "c"),
             project_relation("t", "n"),
-            pg_not_history("t")
+            pg_compared_table("t")
         ))?
     {
         // A partitioned table's index is valid once every partition has an index attached to it, so
@@ -1820,10 +1827,9 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
         .rows(format!(
             "select pg_get_triggerdef(tg.oid, false) as def, tg.tgenabled as enabled
             from pg_trigger tg join pg_class c on c.oid = tg.tgrelid join pg_namespace n on n.oid = c.relnamespace join pg_proc f on f.oid = tg.tgfoid
-            where not tg.tgisinternal and {ns} and {} and {} and {} and not {}",
-            not_extension("pg_class", "c"),
+            where not tg.tgisinternal and {ns} and {} and {} and not {}",
             not_platform("f.proowner"),
-            pg_not_history("c"),
+            pg_compared_table("c"),
             pg_tool_trigger("tg")
         ))?
     {
@@ -1836,10 +1842,8 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
             "select format('%I.%I', n.nspname, c.relname) as rel, p.polname as name, p.polcmd as cmd, p.polpermissive as permissive,
               (select string_agg(case when r = 0 then 'PUBLIC' else pg_get_userbyid(r) end, ',' order by 1) from unnest(p.polroles) r) as roles,
               pg_get_expr(p.polqual, p.polrelid) as qual, pg_get_expr(p.polwithcheck, p.polrelid) as check
-            from pg_policy p join pg_class c on c.oid = p.polrelid join pg_namespace n on n.oid = c.relnamespace where {ns} and {} and {}",
-            pg_not_history("c"),
-            // One on an extension's table is the extension's, as pg_dump has it (pg_cron's on `cron.job`).
-            not_extension("pg_class", "c")
+            from pg_policy p join pg_class c on c.oid = p.polrelid join pg_namespace n on n.oid = c.relnamespace where {ns} and {}",
+            pg_compared_table("c")
         ))?
     {
         lines.push(format!(
@@ -1860,15 +1864,14 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
             from pg_aggregate a join pg_proc p on p.oid = a.aggfnoid join pg_namespace n on n.oid = p.pronamespace
             where {ns} and {} and {}
             union all select 'rule ' || pg_get_ruledef(r.oid, false) || case r.ev_enabled when 'O' then '' else ' enabled=' || r.ev_enabled::text end from pg_rewrite r join pg_class c on c.oid = r.ev_class join pg_namespace n on n.oid = c.relnamespace
-            where r.rulename <> '_RETURN' and {ns} and {} and {} and {} and {}
+            where r.rulename <> '_RETURN' and {ns} and {} and {} and {}
             union all select 'statistics ' || pg_get_statisticsobjdef(s.oid) from pg_statistic_ext s join pg_namespace n on n.oid = s.stxnamespace where {ns} and {kept_s} and {}",
             aggregate_options("p"),
             not_extension("pg_proc", "p"),
             not_platform("p.proowner"),
             project_relation("c", "n"),
-            not_extension("pg_class", "c"),
             not_extension("pg_rewrite", "r"),
-            pg_not_history("c"),
+            pg_compared_table("c"),
             format!("({} or {})", not_platform("s.stxowner"), not_platform_schema("n"))
         ))?
     {
@@ -1888,7 +1891,7 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
             union all select 'type ' || format('%I.%I', n.nspname, t.typname), {}, obj_description(t.oid, 'pg_type'), {}
             from pg_type t join pg_namespace n on n.oid = t.typnamespace where (t.typtype in ('e', 'd', 'r', 'b') or exists (select 1 from pg_class ct where ct.oid = t.typrelid and ct.relkind = 'c')) and t.typelem = 0 and {ns} and {} and {}
             union all select 'index ' || format('%I.%I', n.nspname, c.relname), null, obj_description(c.oid, 'pg_class'), null
-            from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('i', 'I') and {ns} and {} and {} and {}
+            from pg_index i join pg_class c on c.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace join pg_class t on t.oid = i.indrelid where {ns} and {} and {} and {}
             union all select 'constraint ' || format('%I', co.conname) || ' on ' || case when cc.oid is not null then format('%I.%I', cn.nspname, cc.relname) else format('%I.%I', tn.nspname, ct.typname) end, null, obj_description(co.oid, 'pg_constraint'), null
             from pg_constraint co left join pg_class cc on cc.oid = co.conrelid left join pg_namespace cn on cn.oid = cc.relnamespace
               left join pg_type ct on ct.oid = co.contypid left join pg_namespace tn on tn.oid = ct.typnamespace
@@ -1898,7 +1901,7 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
             union all select 'trigger ' || format('%I', tg.tgname) || ' on ' || format('%I.%I', n.nspname, c.relname), null, obj_description(tg.oid, 'pg_trigger'), null
             from pg_trigger tg join pg_class c on c.oid = tg.tgrelid join pg_namespace n on n.oid = c.relnamespace where not tg.tgisinternal and {ns} and {} and not {}
             union all select 'policy ' || format('%I', po.polname) || ' on ' || format('%I.%I', n.nspname, c.relname), null, obj_description(po.oid, 'pg_policy'), null
-            from pg_policy po join pg_class c on c.oid = po.polrelid join pg_namespace n on n.oid = c.relnamespace where {ns} and {} and {}
+            from pg_policy po join pg_class c on c.oid = po.polrelid join pg_namespace n on n.oid = c.relnamespace where {ns} and {}
             union all select 'collation ' || format('%I.%I', n.nspname, co.collname), null, obj_description(co.oid, 'pg_collation'), null
             from pg_collation co join pg_namespace n on n.oid = co.collnamespace where {ns} and {}
             union all select 'publication ' || format('%I', pb.pubname), null, obj_description(pb.oid, 'pg_publication'), null from pg_publication pb where not {tool_publication_pb}
@@ -1924,16 +1927,15 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
             not_extension("pg_type", "t"),
             not_platform("t.typowner"),
             not_extension("pg_class", "c"),
-            project_relation("c", "n"),
-            pg_not_history("c"),
+            project_relation("t", "n"),
+            pg_compared_table("t"),
             pg_user_ns("coalesce(cn.nspname, tn.nspname)"),
-            pg_not_history("cc"),
-            pg_not_history("c"),
+            pg_compared_table("cc"),
+            pg_compared_table("c"),
             pg_tool_trigger("tg"),
-            pg_not_history("c"),
-            not_extension("pg_class", "c"),
+            pg_compared_table("c"),
             not_extension("pg_collation", "co"),
-            pg_not_history("c"),
+            pg_compared_table("c"),
             not_extension("pg_event_trigger", "et"),
             acl("w.fdwacl", "w.fdwowner", 'F'),
             not_extension("pg_foreign_data_wrapper", "w"),
