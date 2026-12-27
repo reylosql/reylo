@@ -10,7 +10,7 @@ use crate::typescript::{
     analysis_with_bases, cardinality_type, export_name, full_doc_comment, full_module_types, items, js_string,
     leading_comment, reylo_import, standard_query, statement_after, strip_comments, without_mark, TypeOptions, RESERVED, UNTYPED,
 };
-use reylo_build::generate::{cacheable, forget_entry, matching, needs_recheck, newest_entry, read_entry, write_entry};
+use reylo_build::generate::{cacheable, forget_entry, matching, needs_recheck, newest_entry, rank, read_entry, write_entry};
 use reylo_engine::project::{self, Project};
 use reylo_engine::{Failure, Program};
 use reylo_engine_core::dialect::Dialect;
@@ -647,17 +647,10 @@ fn statement_key(dialect: Dialect, sql: &str) -> String {
 
 fn offline_any_dialect(cache_dir: &Path, sql: &str) -> Option<(Dialect, Value)> {
     let queries_dir = cache_dir.join("queries");
-    let mut best: Option<(f64, Dialect, Value)> = None;
-    for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql, Dialect::Clickhouse, Dialect::Sqlserver] {
-        let key = statement_key(dialect, sql);
-        if let Some(entry) = newest_entry(&queries_dir, &key) {
-            let at = entry["at"].as_f64().unwrap_or(f64::NEG_INFINITY);
-            if best.as_ref().is_none_or(|(b, _, _)| at > *b) {
-                best = Some((at, dialect, entry));
-            }
-        }
-    }
-    best.map(|(_, d, v)| (d, v))
+    [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql, Dialect::Clickhouse, Dialect::Sqlserver]
+        .into_iter()
+        .filter_map(|dialect| Some((dialect, newest_entry(&queries_dir, &statement_key(dialect, sql))?)))
+        .max_by_key(|(_, entry)| rank(entry))
 }
 
 fn cache_server_id(dialect: Dialect, url: &str, base: &Path) -> String {

@@ -233,26 +233,24 @@ export class Session {
 
   /**
    * The statement's entry for a session that cannot reach its database, or has no URL: its own
-   * server's, else the newest from any other where `others` allows. A URL that names a server and
-   * fails reads that server's entry alone, since another's says nothing of the database the URL
-   * asks for, and a mistyped host would otherwise build from whichever database was analyzed
-   * last. A database that is a file has no server to mistake: its project built elsewhere, as in
-   * a container, names the same file at another path; but a file the caller named (`--url`) is the
-   * one it asked for, so a typo in it reads no other database's entry.
+   * server's, else the best of any other's where `others` allows (`byRank`). A URL that names a
+   * server and fails reads that server's entry alone, since another's says nothing of the database
+   * the URL asks for, and a mistyped host would otherwise build from whichever database was
+   * analyzed last. A database that is a file has no server to mistake: its project built elsewhere,
+   * as in a container, names the same file at another path; but a file the caller named (`--url`)
+   * is the one it asked for, so a typo in it reads no other database's entry.
    */
   #offlineEntry(sql: string, others = !this.project.url || (this.project.dialect === "sqlite" && this.#given === undefined)): { file: string; entry: Entry } | undefined {
     const own = this.entryFile(sql);
     const entry = readEntry(own);
     if (entry) return { file: own, entry };
     if (!others) return undefined;
-    // Newest by the time the entry records, since a copy (`cp -r`, `fs.cpSync`, a CI artifact) may
-    // reset the file's.
-    let newest: { file: string; entry: Entry } | undefined;
+    let best: { file: string; entry: Entry } | undefined;
     for (const file of this.#entries(this.#statementKey(sql))) {
       const other = readEntry(file);
-      if (other && (!newest || (other.at ?? -Infinity) > (newest.entry.at ?? -Infinity))) newest = { file, entry: other };
+      if (other && (!best || byRank(other, best.entry) > 0)) best = { file, entry: other };
     }
-    return newest;
+    return best;
   }
 
   /** The file names `reylo/.cache/queries` holds of a statement, by its key. */
@@ -294,12 +292,11 @@ export class Session {
     return best;
   }
 
-  /** A per-build database has a new URL each time. Keep the last few. */
+  /** A per-build database has a new URL each time. Keep the last few, and let go of errors first, so that databases without the tables never evict the analysis an offline build reads. */
   #prune(files: Set<string>, written: string): void {
     if (files.size <= ENTRIES_KEPT) return;
     const others = [...files].filter((f) => f !== written);
-    const at = (file: string) => readEntry(file)?.at ?? -Infinity;
-    const oldest = others.map((file) => [at(file), file] as const).sort((a, b) => a[0] - b[0]);
+    const oldest = others.map((file) => [readEntry(file), file] as const).sort((a, b) => byRank(a[0], b[0]));
     for (const [, file] of oldest.slice(0, others.length - ENTRIES_KEPT + 1)) {
       try {
         rmSync(file, { force: true });
@@ -884,6 +881,18 @@ function listed(pair: string): string {
 /** Whether an analysis may stand in `reylo/.cache/`: none of its diagnostics carries an error no analysis is kept with (src/server-errors.ts). */
 function keptAnalysis(dialect: Dialect, analysis: Analysis): boolean {
   return analysis.diagnostics.every((d) => d.server_code === undefined || keptError(dialect, d.server_code, d.message));
+}
+
+/**
+ * Orders two entries by how well each answers with no database to hold it to, best last: one that
+ * types the statement over an error, which may be only a database without the project's tables, then
+ * the newest (`rank` in rust/reylo-build/src/cache.rs, which shares the cache). A Postgres session's
+ * DateStyle is no error to a Rust build. An entry's own time is read, since a copy (`cp -r`,
+ * `fs.cpSync`, a CI artifact) may reset the file's.
+ */
+function byRank(a: Entry | undefined, b: Entry | undefined): number {
+  const typed = (entry: Entry | undefined) => (entry === undefined ? -1 : Number(entry.analysis.diagnostics.every((d) => d.code === DIAGNOSTIC.dateStyle)));
+  return typed(a) - typed(b) || (a?.at ?? 0) - (b?.at ?? 0);
 }
 
 function valid(entry: Entry): boolean {

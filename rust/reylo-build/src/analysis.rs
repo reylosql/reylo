@@ -16,7 +16,7 @@
 //! the module still builds, for a crate's check.
 #![cfg_attr(not(any(feature = "postgres", feature = "mysql", feature = "sqlite")), allow(dead_code, unused_imports, unreachable_code))]
 
-use crate::cache::{cacheable, forget_entry, matching, newest_entry, read_entry, write_entry, ENTRY_VERSION};
+use crate::cache::{cacheable, fails, forget_entry, matching, newest_entry, rank, read_entry, write_entry, ENTRY_VERSION};
 use crate::Dialect;
 use reylo_engine::{AnswerCache, Schema};
 use serde_json::{json, Value};
@@ -177,11 +177,9 @@ pub fn analyze(dir: &Path, sql: &str) -> Result<(Dialect, Value), String> {
 /// database `url` names in place of the project's, whose own is then never read:
 /// `reylo generate:rust-sqlx --url`.
 pub fn analyze_on(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), String> {
-    #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
     let (dialect, mut analysis) = recorded(dir, cwd, sql, url)?;
-    #[cfg(feature = "postgres")]
     if let Some(diagnostics) = analysis["diagnostics"].as_array_mut() {
-        diagnostics.retain(|d| d["code"].as_u64() != Some(reylo_engine::postgres::DATE_STYLE.into()));
+        diagnostics.retain(fails);
     }
     Ok((dialect, analysis))
 }
@@ -196,15 +194,11 @@ fn recorded(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Result<(Dia
         }
         // No URL, or an offline build: whichever database the cache holds an analysis of the
         // statement for, since the database a build elsewhere names (CI's, a container's) is never
-        // the one the entries were recorded on.
-        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
-            let Some(key) = statement_key(dialect, sql) else { continue };
-            if let Some(entry) = newest_entry(&queries, &key) {
-                unverified(&located, &located.source, &entry);
-                return Ok((dialect, entry["analysis"].clone()));
-            }
-        }
-        return Err(located.missing);
+        // the one the entries were recorded on. The first database's that types it, else the first's.
+        let found = [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql].into_iter().filter_map(|dialect| Some((dialect, newest_entry(&queries, &statement_key(dialect, sql)?)?)));
+        let Some((dialect, mut entry)) = found.min_by_key(|(_, entry)| !rank(entry).0) else { return Err(located.missing) };
+        unverified(&located, &located.source, &entry);
+        return Ok((dialect, entry["analysis"].take()));
     };
     let dialect = Dialect::of(&url)?;
     let analysis = match dialect {
@@ -884,6 +878,24 @@ mod tests {
         assert_eq!(offline_entry(&queries, "s", "db.internal:5432/shop", false).unwrap()["analysis"]["of"], "db.internal:5432/shop");
         assert_eq!(newest_entry(&queries, "s").unwrap()["analysis"]["of"], "other.internal:5432/shop");
         std::fs::remove_dir_all(&queries).unwrap();
+    }
+
+    #[test]
+    #[cfg(all(feature = "postgres", feature = "sqlite"))]
+    fn a_build_with_no_url_reads_the_first_database_that_types_the_statement() {
+        let dir = std::env::temp_dir().join(format!("reylo-build-dialects-{}", std::process::id()));
+        let queries = dir.join("reylo/.cache/queries");
+        std::fs::create_dir_all(&queries).unwrap();
+        let sql = "select id from users";
+        let write = |dialect: super::Dialect, diagnostics: serde_json::Value| std::fs::write(queries.join(format!("{}-a.json", super::statement_key(dialect, sql).unwrap())), json!({"version": ENTRY_VERSION, "dialect": dialect.name(), "schema": "a", "at": 1, "analysis": {"diagnostics": diagnostics}}).to_string()).unwrap();
+        let answers = || super::recorded(&dir, &dir, sql, None).unwrap().0;
+        write(super::Dialect::Postgres, json!([{"message": "no", "start": 0, "length": 1, "code": 6}]));
+        assert!(answers() == super::Dialect::Postgres);
+        write(super::Dialect::Sqlite, json!([]));
+        assert!(answers() == super::Dialect::Sqlite);
+        write(super::Dialect::Postgres, json!([]));
+        assert!(answers() == super::Dialect::Postgres);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
