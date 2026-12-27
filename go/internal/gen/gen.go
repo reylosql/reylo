@@ -134,8 +134,8 @@ func Generate(t target, pkgName string, files []string, descs []Descriptor) (map
 	p := newPkg(pkgName, t)
 	outs := map[string][]byte{}
 	var errs []error
-	// Every statement's own names first, so that a type nested in one statement's row gives way to
-	// another statement's Query or Row rather than taking its name.
+	// Every statement's own names first, then the database's enums, so that a type nested in one
+	// statement's row, or a constant of its values, gives way to them rather than taking their names.
 	var queries []query
 	for i, path := range files {
 		d := descs[i]
@@ -152,6 +152,12 @@ func Generate(t target, pkgName string, files []string, descs []Descriptor) (map
 			continue
 		}
 		queries = append(queries, q)
+	}
+	for _, q := range queries {
+		p.reserveEnums(q.desc.Params)
+		if q.desc.Result != nil {
+			p.reserveEnums(q.desc.Result.Columns)
+		}
 	}
 	for _, q := range queries {
 		src, err := emitQuery(p, q)

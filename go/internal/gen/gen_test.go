@@ -149,6 +149,31 @@ func TestConstantNames(t *testing.T) {
 	}
 }
 
+// TestEnumTypeNames keeps an enum type's name for it, whatever a statement read before it nests.
+func TestEnumTypeNames(t *testing.T) {
+	of := &Type{Kind: "string"}
+	doc := func(name, schema string) Slot {
+		return Slot{Name: name, Type: &Type{Kind: "json", Schema: json.RawMessage(schema)}}
+	}
+	columns := []Slot{
+		doc("status", `{"enum":["ok","error"]}`),
+		doc("kind", `{"type":"object","properties":{"id":{"type":"string"}},"additionalProperties":false}`),
+		{Name: "failure", Type: &Type{Kind: "enum", Label: "public.job_status_error", Of: of, Values: []EnumValue{{Value: "disk"}}}},
+		{Name: "sort", Type: &Type{Kind: "enum", Label: "public.job_kind", Of: of, Values: []EnumValue{{Value: "cron"}}}},
+	}
+	d := Descriptor{Dialect: Dialect{Name: "postgres"}, Result: &Table{Cardinality: "one", Columns: columns}}
+	files, err := Generate(pgx, "db", []string{"job.sql"}, []Descriptor{d})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := strings.Join(strings.Fields(string(files["job.sql.go"])+string(files["reylo.go"])), " ")
+	for _, want := range []string{`JobStatusError_ JobStatus = "error"`, "type JobKind2 struct", "type JobStatusError string", "type JobKind string"} {
+		if !strings.Contains(src, want) {
+			t.Errorf("no %s in:\n%s", want, files["job.sql.go"])
+		}
+	}
+}
+
 // TestTargets refuses a database a generator doesn't write for, naming the one that does.
 func TestTargets(t *testing.T) {
 	for _, c := range []struct {
