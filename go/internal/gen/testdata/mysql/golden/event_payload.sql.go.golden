@@ -50,6 +50,7 @@ func (o EventPayloadLabels) MarshalJSON() ([]byte, error) {
 type EventPayloadPayload struct {
 	Kind   EventPayloadKind    `json:"kind"`
 	X      *json.Number        `json:"x,omitzero"`
+	V      *json.Number        `json:"v,omitzero"`
 	Labels *EventPayloadLabels `json:"labels,omitzero"`
 	// AdditionalProperties holds the keys the fields above don't name.
 	AdditionalProperties map[string]json.RawMessage `json:"-"`
@@ -59,6 +60,7 @@ func (o *EventPayloadPayload) UnmarshalJSON(b []byte) error {
 	return reyloReadObject(b, &o.AdditionalProperties, map[string]any{
 		"kind":   &o.Kind,
 		"x":      &o.X,
+		"v":      &o.V,
 		"labels": &o.Labels,
 	})
 }

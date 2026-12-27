@@ -92,7 +92,7 @@ func mysqlRun(t *testing.T, dsn string) {
 	}
 	// An object whose CHECK admits keys it doesn't name keeps them beside its fields, KIND apart from
 	// kind, and a value read and written back is the same document.
-	doc := json.RawMessage(`{"kind": "key", "KIND": "other", "x": 7, "at": {"y": [1, null]}, "labels": {"env": "prod", "team": "a"}}`)
+	doc := json.RawMessage(`{"kind": "key", "KIND": "other", "x": 7, "v": 1.0, "at": {"y": [1, null]}, "labels": {"env": "prod", "team": "a"}}`)
 	for id := uint64(1); id <= 2; id++ {
 		if n, err := (mysqldb.InsertEventQuery{Payload: doc}).Run(ctx, db); err != nil || n != 1 {
 			t.Fatalf("insert event: %d %v", n, err)
@@ -101,7 +101,7 @@ func mysqlRun(t *testing.T, dsn string) {
 		if err != nil || e == nil {
 			t.Fatalf("event %d: %v", id, err)
 		}
-		if o := e.Payload.AdditionalProperties; e.Payload.Kind != mysqldb.EventPayloadKindKey || e.Payload.X.String() != "7" || len(o) != 2 || string(o["KIND"]) != `"other"` || e.Payload.Labels.Env != "prod" || len(e.Payload.Labels.AdditionalProperties) != 1 || e.Payload.Labels.AdditionalProperties["team"] != "a" {
+		if o := e.Payload.AdditionalProperties; e.Payload.Kind != mysqldb.EventPayloadKindKey || e.Payload.X.String() != "7" || e.Payload.V.String() != "1.0" || len(o) != 2 || string(o["KIND"]) != `"other"` || e.Payload.Labels.Env != "prod" || len(e.Payload.Labels.AdditionalProperties) != 1 || e.Payload.Labels.AdditionalProperties["team"] != "a" {
 			t.Fatalf("event %d read as %+v", id, e.Payload)
 		}
 		if doc, err = json.Marshal(e.Payload); err != nil {

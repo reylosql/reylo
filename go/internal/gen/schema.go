@@ -75,6 +75,10 @@ func schemaMembers(raw json.RawMessage) (members []schemaMember, null bool) {
 		if kind := n.str("type"); kind == "number" || kind == "integer" && n.str("format") != "" {
 			return append(members, schemaMember{kind: kind, keywords: n}), null
 		}
+		if kind := numberKind(kept); kind != "" && n["type"] == nil {
+			// A CHECK's numbers, listed with no type: any number, since a document may write 1.0 for 1.
+			return append(members, schemaMember{kind: kind}), null
+		}
 		return append(members, schemaMember{values: kept}), null
 	}
 	var kinds []string
@@ -96,6 +100,21 @@ func schemaMembers(raw json.RawMessage) (members []schemaMember, null bool) {
 		}
 	}
 	return members, null
+}
+
+// numberKind is the kind of a list's values where each is a number, or "".
+func numberKind(values []any) string {
+	kind := "integer"
+	for _, v := range values {
+		n, ok := v.(json.Number)
+		if !ok {
+			return ""
+		}
+		if _, err := n.Int64(); err != nil {
+			kind = "number"
+		}
+	}
+	return kind
 }
 
 // admitsNull says whether a JSON value raw describes may be null; with no schema, it may.
@@ -302,7 +321,8 @@ func (m *mapper) valuesType(values []any, at place) (string, error) {
 
 // schemaObject is the Go type of an object: a struct of the keys it names, each one it may leave
 // out or that may be null a pointer, with any other keys it admits in a map beside them, so that a
-// value read and written back loses none; or a map alone, where it names no key.
+// value read and written back loses none; a map alone, where it names no key; or raw JSON, where it
+// admits others and Go has no field for one it names.
 func (m *mapper) schemaObject(n schemaNode, at place) (string, error) {
 	keys := orderedKeys(n["properties"])
 	others := schemaSlot("additional_property", n["additionalProperties"], nil, false)
@@ -312,6 +332,11 @@ func (m *mapper) schemaObject(n schemaNode, at place) (string, error) {
 			return "", err
 		}
 		return "map[string]" + v, nil
+	}
+	open := strings.TrimSpace(string(n["additionalProperties"])) != "false"
+	if open && !fieldPerKey(keys) {
+		m.file.imports["encoding/json"] = true
+		return "json.RawMessage", nil
 	}
 	var properties map[string]json.RawMessage
 	_ = json.Unmarshal(n["properties"], &properties)
@@ -325,10 +350,24 @@ func (m *mapper) schemaObject(n schemaNode, at place) (string, error) {
 	for _, k := range keys {
 		fields = append(fields, schemaSlot(k, properties[k], needed, true))
 	}
-	if strings.TrimSpace(string(n["additionalProperties"])) == "false" {
-		return m.structType(fields, nil, at)
+	if open {
+		return m.structType(fields, &others, at)
 	}
-	return m.structType(fields, &others, at)
+	return m.structType(fields, nil, at)
+}
+
+// fieldPerKey says whether a struct that reads and writes its own JSON has a field for each of keys:
+// one of its own, whose tag encoding/json reads.
+func fieldPerKey(keys []string) bool {
+	taken := map[string]bool{"UnmarshalJSON": true, "MarshalJSON": true}
+	for _, k := range keys {
+		field := exported(k)
+		if _, err := jsonTag(k, ""); err != nil || taken[field] {
+			return false
+		}
+		taken[field] = true
+	}
+	return true
 }
 
 // schemaSlot is a value a JSON Schema describes as a slot: a JSON value of that schema, null where

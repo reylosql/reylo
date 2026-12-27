@@ -10,7 +10,7 @@ import (
 )
 
 func TestEnumSuffixes(t *testing.T) {
-	decl := enumDecl(&enum{name: "Color", values: []EnumValue{{Value: "青"}, {Value: "X青"}}})
+	decl := enumDecl(&enum{name: "Color", values: []EnumValue{{Value: "青"}, {Value: "X青"}}}, map[string]string{}, "q.sql")
 	for _, want := range []string{`Color青 Color = "青"`, `ColorX青 Color = "X青"`} {
 		if !strings.Contains(decl, want) {
 			t.Errorf("missing %s in:\n%s", want, decl)
@@ -224,6 +224,12 @@ func TestSchemaType(t *testing.T) {
 		// (1.0, or past 64 bits), and text beside a number that is no float's NaN.
 		{pgx, `{"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": true}`, "QC"},
 		{pgx, `{"type": "object", "additionalProperties": true}`, "map[string]json.RawMessage"},
+		{pgx, `{"enum": [1, 2]}`, "json.Number"},
+		{pgx, `{"enum": [1, 2.5]}`, "JSONFloat"},
+		// Keys Go has no field for: two that are one name, one no tag holds, and a method's name.
+		{pgx, `{"type": "object", "properties": {"type": {}, "@type": {}}, "additionalProperties": true}`, "json.RawMessage"},
+		{pgx, `{"type": "object", "properties": {"👍": {}}, "additionalProperties": true}`, "json.RawMessage"},
+		{pgx, `{"type": "object", "properties": {"marshal_json": {}}, "additionalProperties": true}`, "json.RawMessage"},
 		{sqlLib, `{"type": "integer"}`, "json.Number"},
 		{sqlLib, `{"type": "integer", "minimum": 1}`, "json.Number"},
 		{pgx, `{"anyOf": [{"type": "number", "format": "double"}, {"enum": ["auto"]}]}`, "json.RawMessage"},

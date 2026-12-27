@@ -46,7 +46,7 @@ Beside each `get_user.sql`, a `get_user.sql.go` with:
 
 And one `reylo.go` per package: `DBTX`, the enums the package's statements use, and what their code shares.
 
-When a normalized field name isn't exported, Reylo prefixes `X`, turning `姓名` into `X姓名`. The `json` tags on result columns, nested JSON fields and `row`/`rows` members keep the original keys, including a literal `-`. Generation stops if two names give the same Go field or if `encoding/json` can't represent a key in a tag, as with an empty key or one containing a comma, quote, backslash or backtick. Alias the affected column or rename the key.
+When a normalized field name isn't exported, Reylo prefixes `X`, turning `姓名` into `X姓名`. The `json` tags on result columns, nested JSON fields and `row`/`rows` members keep the original keys, including a literal `-`. Generation stops if two names give the same Go field or if `encoding/json` can't represent a key in a tag, as with an empty key or one containing a comma, quote, backslash or backtick. Alias the affected column or rename the key. An object whose JSON Schema allows other keys is `json.RawMessage` there instead.
 
 A package is written whole, so a path to one `.sql` file writes its whole directory. A search with `/...` passes over the project's `reylo/` directory, whose schema and migrations are no queries. A `.sql.go` whose `.sql` file is gone is removed on the next run, and `reylo.go` once they all are. A file of either name that `reylo generate` didn't write is never replaced.
 
@@ -84,6 +84,7 @@ Inside a JSON document, a value uses the JSON representation its database writes
 - **Decimals on `database/sql`** and numbers that may be an integer or a float use `json.Number`. For example, a SQLite `INTEGER` column may hold a `REAL`.
 - **Floats that may be NaN or infinite** use `JSONFloat`, which reads and writes Postgres's `"NaN"` and `"Infinity"`.
 - **Postgres `bytea`** uses `JSONBytes`, which reads and writes its `\x` hex.
+- **Keys that may be absent or null** are nil for both, and are written back as null.
 - **Enums**, including Postgres enum columns, use a `string` type declared beside the statement. Each type is named after its key, such as `UserWithPostsRole`.
 
 Both `::row(…)` and `::rows(…)` parameters bind as JSON with these types. A nil value sends NULL when nullable, or omits a `?` key for its default. On MySQL, `go-sql` stops at those keys since omitting them needs per-call SQL.

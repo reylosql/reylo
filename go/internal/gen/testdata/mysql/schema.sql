@@ -32,5 +32,5 @@ create table posts (
 create table events (
   id bigint unsigned auto_increment primary key,
   payload json not null,
-  check (json_schema_valid('{"type":"object","properties":{"kind":{"enum":["click","key"]},"x":{"type":"integer"},"labels":{"type":"object","properties":{"env":{"type":"string"}},"required":["env"],"additionalProperties":{"type":"string"}}},"required":["kind"]}', payload))
+  check (json_schema_valid('{"type":"object","properties":{"kind":{"enum":["click","key"]},"x":{"type":"integer"},"v":{"enum":[1,2]},"labels":{"type":"object","properties":{"env":{"type":"string"}},"required":["env"],"additionalProperties":{"type":"string"}}},"required":["kind"]}', payload))
 );

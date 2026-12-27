@@ -148,6 +148,29 @@ func TestOtherKeys(t *testing.T) {
 	}
 }
 
+// TestConstantNames gives an enum's constant and a nested type that would share a name one each,
+// whichever is declared first.
+func TestConstantNames(t *testing.T) {
+	status, failure := `"status":{"enum":["ok","error"]}`, `"status_error":{"type":"object","properties":{"code":{"type":"string"}},"additionalProperties":false}`
+	for properties, want := range map[string][]string{
+		status + "," + failure: {`RStatusError RStatus = "error"`, "type RStatusError2 struct"},
+		failure + "," + status: {"type RStatusError struct", `RStatusError_ RStatus = "error"`},
+	} {
+		d := Descriptor{Result: &Table{Cardinality: "one", Columns: []Slot{{Name: "doc", Type: &Type{Kind: "json", Schema: json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{` + properties + `}}`)}}}}}
+		d.Dialect.Name = "postgres"
+		files, err := Generate(pgx, "db", []string{"r.sql"}, []Descriptor{d})
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := strings.Join(strings.Fields(string(files["r.sql.go"])), " ")
+		for _, w := range want {
+			if !strings.Contains(src, w) {
+				t.Errorf("no %s in:\n%s", w, files["r.sql.go"])
+			}
+		}
+	}
+}
+
 // TestTargets refuses a database a generator doesn't write for, naming the one that does.
 func TestTargets(t *testing.T) {
 	for _, c := range []struct {
