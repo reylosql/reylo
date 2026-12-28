@@ -10800,6 +10800,10 @@ mod adversarial {
             assert_eq!(reset(&mut a).await, 0, "{}", a.peek());
             assert!(a.peek().contains("pgmq.q_orders (1 row)"), "{}", a.peek());
             assert_eq!(a.status().await, 0, "{}", a.peek());
+            // A schema.sql with more of its own there than the migrations make isn't certified by one.
+            a.schema(&format!("{schema}\ncreate table pgmq.mine (id int primary key);"));
+            assert_eq!(reset(&mut a).await, 0, "{}", a.peek());
+            assert_has!(a.output(), r"ahead of the migrations");
             assert_eq!(tables(&a).await, "");
 
             // Where the files don't make the extension, a reset leaves it, with a queue it keeps as its own.
@@ -10822,8 +10826,16 @@ mod adversarial {
             // The project's own table there, and a queue its schema.sql makes, are made, compared, changed
             // and dropped as any other, beside the app's queue, and what a push made is recorded in place.
             let mut c = with_extension().await;
-            c.schema("create extension pgmq; create table pgmq.mine (id int primary key);");
+            c.schema("create extension pgmq; create table pgmq.mine (id int primary key); create publication changes for table pgmq.mine;");
             assert_eq!(create(&mut c, "mine", &[]).await, 0, "{}", c.peek());
+            assert_eq!(c.dev().await, 0, "{}", c.peek());
+            // One the files make reads alike with a replay and without: listed by a publication, or gone.
+            assert_eq!(c.status().await, 0, "{}", c.peek());
+            assert_eq!(c.migrate().await, 0, "{}", c.peek());
+            c.exec("drop table pgmq.mine").await;
+            assert_eq!(c.dev().await, 1, "{}", c.peek());
+            assert_has!(c.output(), r"mine");
+            c.exec("create table pgmq.mine (id int primary key); alter publication changes add table pgmq.mine").await;
             assert_eq!(c.dev().await, 0, "{}", c.peek());
             c.exec("select pgmq.create('orders')").await;
             c.exec("alter table pgmq.mine add column by_hand int").await;
@@ -10837,7 +10849,7 @@ mod adversarial {
             assert_has!(c.output(), r"twice");
             std::fs::remove_file(c.dir.join("migrations/20991231000000_twice.sql")).unwrap();
             c.exec("drop table pgmq.twice").await;
-            c.schema("create extension pgmq; create table pgmq.mine (id int primary key, note text); select pgmq.create('filed'); create table tags (id int primary key);");
+            c.schema("create extension pgmq; create table pgmq.mine (id int primary key, note text); create publication changes for table pgmq.mine; select pgmq.create('filed'); create table tags (id int primary key);");
             assert_eq!(c.db_push().await, 0, "{}", c.peek());
             c.exec("insert into tags values (1); insert into pgmq.mine values (1, 'kept')").await;
             assert_eq!(create(&mut c, "more", &[]).await, 0, "{}", c.peek());
@@ -10845,7 +10857,7 @@ mod adversarial {
             assert_eq!(c.rows("select concat((select count(*) from tags), (select count(*) from pgmq.mine where note = 'kept')) as n").await[0].text("n"), "11");
             // One registered as the extension's is no table of the files' either.
             assert_eq!(tables(&c).await, if registers { "mine,q_orders" } else { "mine,q_filed,q_orders" });
-            c.schema("create extension pgmq; create table tags (id int primary key);");
+            c.schema("create extension pgmq; create publication changes; create table tags (id int primary key);");
             let dropped: &[&str] = if registers { &["pgmq.mine"] } else { &["pgmq.mine", "pgmq.q_filed"] };
             assert_eq!(create(&mut c, "gone", dropped).await, 0, "{}", c.peek());
             assert_eq!(c.dev().await, 0, "{}", c.peek());

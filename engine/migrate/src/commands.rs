@@ -990,7 +990,7 @@ async fn stored_catalog(db: &mut Db, name: &str) -> Result<Option<Vec<String>>, 
 
 /// The live schema's fingerprint, stored on `name`'s row with the lines it is of.
 async fn store_fingerprint(db: &mut Db, name: &str) -> Result<(), Error> {
-    let lines = crate::catalog::observed(db).await?;
+    let lines = lines_a_deploy_reads(db).await?;
     let value = fingerprint_of(db, &lines).await?;
     set_fingerprint(db, name, &value).await?;
     store_catalog(db, name, &lines, None).await
@@ -1001,10 +1001,6 @@ async fn store_fingerprint(db: &mut Db, name: &str) -> Result<(), Error> {
 /// change what the catalog reads as. A database whose fingerprint equals the one its last run stored
 /// has not been changed since, its comments aside.
 async fn fingerprint_of(db: &mut Db, lines: &[String]) -> Result<String, Error> {
-    // The extensions' schemas as they are now: this run may have made one.
-    let tables = crate::exclude::extension_tables();
-    leave_extension_tables(db).await?;
-    crate::exclude::leave_out(crate::exclude::ExtensionTables { schemas: crate::exclude::extension_tables().schemas, ..tables });
     // The server's major version: a minor release fixes bugs and leaves the catalog's text alone, so
     // that an upgrade a managed host makes on its own leaves the fingerprint comparable.
     let version = match db.dialect() {
@@ -4281,6 +4277,11 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     // reads the schema it tries the pending migrations against.
     let compare = opts.drift_check;
     let live: Vec<String> = if compare || server.is_some() { crate::catalog::observed(db).await?.into_iter().filter(|l| !leftovers.iter().any(|x| l.starts_with(&x.line))).collect() } else { vec![] };
+    // What its last run's fingerprint is held against, which leaves out tables this command compares.
+    let fingerprinted_now: Vec<String> = match crate::exclude::extension_tables().made.is_empty() {
+        true => live.clone(),
+        false => lines_a_deploy_reads(db).await?.into_iter().filter(|l| !leftovers.iter().any(|x| l.starts_with(&x.line))).collect(),
+    };
     let stored = applied.last().and_then(|r| r.fingerprint.clone()).filter(|_| compare);
     // A run cut off after a migration committed, before it read the schema the migration left: one
     // that left the schema as it is goes on.
@@ -4303,7 +4304,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         Some(_) if resumed.is_some() => Some(true),
         Some(_) if unread => Some(false),
         Some(stored) => {
-            let now = fingerprint_of(db, &live).await?;
+            let now = fingerprint_of(db, &fingerprinted_now).await?;
             // Only a fingerprint read the same way says anything: the reader and the server's version.
             let how = |f: &str| f.rsplit_once(':').map(|(how, _)| how.to_string());
             (how(&stored) == how(&now)).then_some(stored == now)
@@ -4315,7 +4316,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     // a build would fail on its index or make a second one, and a drop on the index it took away.
     let finished = match (unchanged, applied.last()) {
         (Some(false), Some(last)) if d == Dialect::Postgres && history.iter().any(|r| !r.applied) => match stored_catalog(db, &last.name).await? {
-            Some(stored) => finished_on_server(db, &history, &files, &live, Some(&stored)).await?,
+            Some(stored) => finished_on_server(db, &history, &files, &fingerprinted_now, Some(&stored)).await?,
             None => vec![],
         },
         (Some(true), _) if d == Dialect::Postgres && history.iter().any(|r| !r.applied) => finished_on_server(db, &history, &files, &live, None).await?,
@@ -4390,7 +4391,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
             if let Some(last) = applied.last() {
                 if let Some(stored) = stored_catalog(db, &last.name).await? {
                     let names = |lines: Vec<String>| lines.into_iter().filter(|l| l.starts_with(crate::catalog::LOCAL_NOT_NULL)).collect::<Vec<_>>();
-                    let (before, now) = (names(stored), names(fingerprinted(&live, d)));
+                    let (before, now) = (names(stored), names(fingerprinted(&fingerprinted_now, d)));
                     if before != now {
                         name_drift = Some(changed_lines(&before, &now, d));
                     }
@@ -5463,10 +5464,25 @@ type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T,
 /// one with no replay of the files, which leaves out every table there. Whether there is any.
 fn leave_extension_tables(db: &mut Db) -> Boxed<'_, bool> {
     Box::pin(async move {
-        let schemas = crate::catalog::pg_extension_schemas(db).await?;
+        let schemas = crate::catalog::pg_extension_schemas(db, true).await?;
         let any = !schemas.is_empty();
         crate::exclude::leave_out(crate::exclude::ExtensionTables { schemas, ..Default::default() });
         Ok(any)
+    })
+}
+
+/// The database's lines as every command fingerprints them, a deploy among them, which replays nothing:
+/// without the tables the project's files make in an extension's schema, which this command may compare,
+/// and does again after. The schemas are the database's as it is now: the run may have made an extension.
+fn lines_a_deploy_reads(db: &mut Db) -> Boxed<'_, Vec<String>> {
+    Box::pin(async move {
+        let tables = crate::exclude::extension_tables();
+        let lines = match leave_extension_tables(db).await {
+            Ok(_) => crate::catalog::observed(db).await,
+            Err(e) => Err(e),
+        };
+        crate::exclude::leave_out(tables);
+        lines
     })
 }
 
@@ -5527,7 +5543,7 @@ fn keep_tables_in_use(db: &mut Db) -> Boxed<'_, ()> {
         let kept = loop {
             let before = tables.made.len();
             match left_out_uses(db).await {
-                Ok(uses) => tables.made.extend(uses.iter().filter_map(|(_, used)| used.strip_prefix("table ").or_else(|| used.strip_prefix("sequence "))).map(String::from)),
+                Ok(uses) => tables.made.extend(uses.iter().filter_map(|(_, used)| ["table ", "sequence ", "type "].iter().find_map(|kind| used.strip_prefix(kind))).map(|name| name.trim_end_matches("[]").to_string())),
                 Err(e) => break Err(e),
             }
             crate::exclude::leave_out(tables.clone());
@@ -5538,6 +5554,16 @@ fn keep_tables_in_use(db: &mut Db) -> Boxed<'_, ()> {
         db.exec("reset search_path").await?;
         kept
     })
+}
+
+/// Says that `tables` in extensions' schemas are left out of the SQL a database is written out as, since
+/// one the project made there by hand can't be told from the extension's.
+#[cfg(feature = "cli")]
+fn left_out_tables_note(tables: usize, opts: &Options, log: Log<'_>) {
+    if tables > 0 {
+        let (tables, one) = if tables == 1 { ("a table", "it") } else { ("tables", "one") };
+        log(&note(format!("Left out {tables} in an extension's schema ({}), as the extension's data: to keep {one}, create it in {}", and_list(&crate::exclude::extension_tables().schemas), opts.schema_shown())));
+    }
 }
 
 /// What an init leaves out of extensions' schemas, and how many tables that is.
@@ -5559,6 +5585,12 @@ async fn open(opts: &Options, log: Log<'_>) -> Result<Result<(Db, Server, usize)
         db.close().await;
         return Err(e);
     }
+    open_on(db, opts, log).await
+}
+
+/// [`open`], with nothing left out of an extension's schema.
+#[cfg(feature = "cli")]
+async fn open_on(mut db: Db, opts: &Options, log: Log<'_>) -> Result<Result<(Db, Server, usize), i32>, Error> {
     match out_of_reach(&mut db, &opts.url).await {
         Ok(problems) if problems.is_empty() => Ok(Ok(with_shadows(db, opts).await?)),
         Ok(problems) => {
@@ -10098,7 +10130,7 @@ async fn history_push_locked(db: &mut Db, server: &mut Server, opts: &Options, i
         note_api_began(db, on, &began_extensions.unwrap_or_default()).await?;
     }
     // The schema it records, which running nothing leaves as it is, on the last row.
-    let lines = crate::catalog::observed(db).await?;
+    let lines = lines_a_deploy_reads(db).await?;
     let value = fingerprint_of(db, &lines).await?;
     // The rows that stay as they are, with the time each ran: the history's start, as far as it
     // agrees with what is recorded, in its order. The rest is written again, in order, after them.
@@ -10599,12 +10631,11 @@ pub async fn db_reset(opts: &Options, in_ci: bool, log: Log<'_>) -> Result<i32, 
     if in_ci {
         return Ok(refused_in_ci("reylo db reset", log));
     }
-    let (mut db, mut server, swept) = match open(opts, log).await? {
+    // A reset empties the database, of what an extension made as the app ran too, and says so.
+    let (mut db, mut server, swept) = match open_on(Db::open(opts).await?, opts, log).await? {
         Ok(opened) => opened,
         Err(code) => return Ok(code),
     };
-    // A reset empties the database, of what an extension made as the app ran too, and says so.
-    crate::exclude::leave_out(Default::default());
     swept_note(&server, swept, log);
     let result = reset_on(&mut db, &mut server, opts, log).await;
     db.close().await;
@@ -10682,19 +10713,18 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
     // The extensions the project's files create go too: they create them again.
     let left = if d == Dialect::Postgres { left_extensions(server, opts) } else { vec![] };
     let mut then: Vec<String> = left.iter().map(|x| format!("drop extension if exists {}", crate::db::ident(x))).collect();
-    // With the schema its control file names, which Postgres keeps when it goes, and what it holds as its
-    // own there that has rows (a queue before pgmq 1.6, pg_cron's jobs), which the plan can't say.
+    // With the schema its control file names, which Postgres keeps when it goes. The tables it took as its
+    // own as it made them (a queue before pgmq 1.6) go with it, which the plan can't say.
     let mut lost: Vec<String> = Vec::new();
     if d == Dialect::Postgres && !db.is_dsql() {
         for r in db.rows(&crate::catalog::pg_going_with(&left)).await? {
             match r.text("kind") {
                 "schema" => then.push(format!("drop schema if exists {}", r.text("name"))),
                 _ => {
-                    let rows = db.rows(&format!("select count(*) as n from {}", r.text("name"))).await?.first().and_then(|n| n.text("n").parse().ok()).unwrap_or(0);
-                    if rows > 0 {
-                        counts.insert(format!("table {}", r.text("name")), rows);
-                        lost.push(format!("table {}", r.text("name")));
+                    if let Some(n) = db.rows(&format!("select count(*) as n from {}", r.text("name"))).await.ok().and_then(|n| n.first()?.text("n").parse().ok()) {
+                        counts.insert(format!("table {}", r.text("name")), n);
                     }
+                    lost.push(format!("table {}", r.text("name")));
                 }
             }
         }
@@ -14249,10 +14279,7 @@ async fn init_in(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<i32
     log(&entry(branch(false), &dir_name, ""));
     log(&entry(&format!("│   {}", branch(true)), INIT, "same schema, recorded as run here"));
     log(&entry(branch(true), &file_name(&opts.lock), "the order the migrations run in"));
-    if extension_tables > 0 {
-        let (tables, them) = if extension_tables == 1 { ("a table", "it") } else { ("tables", "one") };
-        log(&note(format!("Left out {tables} in an extension's schema ({}), as the extension's data: to keep {them}, create it in {}", and_list(&crate::exclude::extension_tables().schemas), opts.schema_shown())));
-    }
+    left_out_tables_note(extension_tables, opts, log);
     // The schema the project file declares wasn't read: a project adopting a database often
     // declares more than it has yet.
     if opts.declared.is_some() {
@@ -14325,6 +14352,7 @@ pub async fn db_introspect(opts: &Options, schemas: &[String], log: Log<'_>) -> 
     let result = async {
         leave_tables_no_file_makes(&mut db, opts).await?;
         keep_tables_in_use(&mut db).await?;
+        left_out_tables_note(crate::catalog::pg_tables_left_out(&mut db).await?, opts, &mut *log);
         let new = new_database(&mut db).await?;
         if !holds_sql(&catalog(&mut db).await?, &new) {
             return Ok(Ok(String::new()));
@@ -14810,10 +14838,13 @@ async fn dev_locked(db: &mut Db, server: &mut Server, opts: &Options, heading: &
 async fn dev_without_shadows(db: &mut Db, opts: &Options, files: &[Migration], applied: &[&HistoryRow], schema_sql: Option<&str>, live: &[String], heading: &str, log: Log<'_>) -> Result<Option<i32>, Error> {
     let d = db.dialect();
     let Some(stored) = applied.last().and_then(|r| r.fingerprint.clone()) else { return Ok(None) };
-    // The fingerprint says nothing of the project's tables in an extension's schema, which db push may
-    // have made for a migration that is pending now.
-    if !crate::catalog::in_extension_schemas(live).is_empty() {
-        return Ok(None);
+    // The fingerprint says nothing of the project's tables in an extension's schema, which may be gone,
+    // or here before a migration that makes them, as db push made them.
+    for schema in crate::catalog::pg_extension_schemas(db, false).await? {
+        let table = Regex::new(&format!(r"(?i)\btable\s+(if\s+(not\s+)?exists\s+)?{}\.", regex::escape(&schema))).expect("a valid pattern");
+        if files.iter().map(|f| f.sql.as_str()).chain(schema_sql).any(|sql| table.is_match(sql)) {
+            return Ok(None);
+        }
     }
     let pending: Vec<&Migration> = files.iter().filter(|f| !applied.iter().any(|r| r.name == f.name)).collect();
     // Check which names the pending migrations request against what was pushed.
@@ -14866,7 +14897,12 @@ async fn replayed_fingerprint(shadows: &mut Shadows<'_>, db: &mut Db, files: &[M
     let ran: Vec<&Migration> = history.iter().filter(|r| r.applied).filter_map(|r| files.iter().find(|f| f.name == r.name)).collect();
     let lane = shadows.lane();
     shadows.push(lane, ran.iter().map(|m| Step::of(m)));
-    if let Ok(Ok(mut lines)) = shadows.observed(lane).await {
+    // As [`lines_a_deploy_reads`] reads them.
+    let tables = crate::exclude::extension_tables();
+    leave_extension_tables(db).await?;
+    let observed = shadows.observed(lane).await;
+    crate::exclude::leave_out(tables);
+    if let Ok(Ok(mut lines)) = observed {
         let replay = local_names(&lines);
         // Two pushes can add a column and rename it before a single migration adds
         // it under its final name. Keep this database's spelling for automatic names,
