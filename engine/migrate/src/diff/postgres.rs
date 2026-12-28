@@ -346,8 +346,9 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         .rows(&format!(
             "select x.oid, format('%I', x.extname) as name, format('%I', n.nspname) as schema,
               nullif(obj_description(x.oid, 'pg_extension'), (select a.comment from pg_available_extensions a where a.name = x.extname)) as comment,
-              (select a.comment from pg_available_extensions a where a.name = x.extname) as made_with
+              (select a.comment from pg_available_extensions a where a.name = x.extname) as made_with, {} as named
             from pg_extension x join pg_namespace n on n.oid = x.extnamespace where x.extname <> 'plpgsql' and {}",
+            crate::catalog::pg_names_its_schema("x", "n"),
             project_extension("x", "n")
         ))
         .await?
@@ -372,7 +373,9 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             id,
             kind: Some(Kind::Extension),
             def: r.text("schema").to_string(),
-            create: vec![format!("create extension if not exists {} with schema {}", r.text("name"), r.text("schema"))],
+            // The schema its control file names is made with it, where a platform's (Supabase's `pgmq`) is
+            // in no plan, and named here would have to exist.
+            create: vec![format!("create extension if not exists {}{}", r.text("name"), if r.flag("named") { String::new() } else { format!(" with schema {}", r.text("schema")) })],
             drop: vec![format!("drop extension {}", r.text("name"))],
             change: Change::Alter { blocks: false },
             ..Object::default()
@@ -559,6 +562,9 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         }
     }
 
+    let extensions_own = if platform.is_none() { crate::catalog::pg_extension_tables(db).await? } else { BTreeSet::new() };
+    let at_run_time = |name: &str| extensions_own.contains(name).then(|| super::EXTENSIONS.to_string());
+
     // Sequences not owned by an identity column; the column a sequence is owned by is an object
     // of its own, made after the column.
     for r in db
@@ -600,6 +606,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             def: options.clone(),
             create: vec![format!("create sequence {name} {options}")],
             drop: vec![format!("drop sequence {name}")],
+            extra: at_run_time(&name).into_iter().collect(),
             change: Change::Alter { blocks: false },
             ..Object::default()
         });
@@ -1312,6 +1319,7 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         // Its columns and constraints are carried, not compared: each is compared as itself.
         if object_kind == Kind::Table {
             extra.extend(table_columns.drain(..));
+            extra.extend(at_run_time(&name).filter(|_| kind != "f"));
             extra.extend(constraint_lines.remove(&rel).unwrap_or_default());
         }
         // A table's own properties change in place, and so does a composite type's order of
@@ -1760,6 +1768,9 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             kind: Some(Kind::Policy),
             owner,
             inline: r.flag("script_made"),
+            // The comparison never reads one on an extension's table, so a plan can't tell that the
+            // project took it out of its files.
+            extra: r.flag("extensions").then(|| super::ENVIRONMENTS.to_string()).into_iter().collect(),
             create: vec![format!("create policy {name} on {rel} {def}")],
             drop: vec![format!("drop policy {name} on {rel}")],
             def,

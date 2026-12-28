@@ -661,7 +661,7 @@ async fn history_table(db: &mut Db) -> Result<String, Error> {
 
 /// Which `pg_class` row `c` in schema `n` is a history table of Reylo's: in a schema of its own, not
 /// a session's temporary one.
-fn history_tables(c: &str, n: &str) -> String {
+pub(crate) fn history_tables(c: &str, n: &str) -> String {
     format!("{c}.relname = '{HISTORY_TABLE}' and {c}.relkind in ('r', 'p') and {n}.nspname not like 'pg\\_temp%'")
 }
 
@@ -9915,7 +9915,7 @@ async fn history_push_locked(db: &mut Db, server: &mut Server, opts: &Options, i
         let lane = shadows.lane();
         shadows.push(lane, order[..k].iter().map(Step::of));
         let mut sql = None;
-        let mut detail = changed_lines(&lines, &live, d);
+        let mut detail = changed_lines(&lines, &crate::catalog::comparable(&live, &lines).0, d);
         if let Ok(Ok(())) = shadows.open(lane).await {
             // The portable catalogs can agree while a name this prefix specified differs.
             if d == Dialect::Postgres && crate::catalog::same_schema(&live, &lines) {
@@ -13147,12 +13147,13 @@ async fn referenced_schemas(db: &mut Db, named: &[String]) -> Result<Vec<String>
 
 /// `live` as a shadow that ran SQL written from it reads, where the SQL makes all of it: without the
 /// lines the environment gives a shadow as it is made and `made` lacks, which the SQL leaves to it
-/// (the privileges on what an extension made). Default privileges, partitions, comments and the
-/// rest stay, for the SQL to make.
+/// (the privileges on what an extension made), and the tables an extension made at run time. Default
+/// privileges, partitions, comments and the rest stay, for the SQL to make.
 #[cfg(feature = "cli")]
 fn as_made(live: &[String], made: &[String]) -> Vec<String> {
     use crate::catalog::EXTENSION_GRANT;
-    live.iter().filter(|l| !l.starts_with(EXTENSION_GRANT) || made.contains(l)).cloned().collect()
+    let live: Vec<String> = live.iter().filter(|l| !l.starts_with(EXTENSION_GRANT) || made.contains(l)).cloned().collect();
+    crate::catalog::without_extension_tables(&live, made)
 }
 
 /// The refusal of an init whose --schema (`schemas`) leaves out schemas of the project's (`left`):
@@ -13606,6 +13607,8 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
             for r in &history {
                 args.push(format!("--exclude-table={}", r.text("p")));
             }
+            // And the tables an extension made at run time (pgmq's queues).
+            args.extend(crate::catalog::pg_extension_tables(db).await?.iter().map(|name| format!("--exclude-table={name}")));
             // Every schema of the project's, unless --schema names some.
             let mut named_schemas: Vec<String> = if schemas.is_empty() { crate::catalog::user_schemas(db).await? } else { schemas.to_vec() };
             if named_schemas.is_empty() {
@@ -13859,20 +13862,20 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
             // What the project made on a platform's tables (Supabase's `auth.users`, `storage.objects`),
             // which no schema dumped holds: its triggers, whose function is no platform's, and its
             // policies, which pg_dump writes only with their table, but for those on an extension's table,
-            // which the extension makes (pg_cron's on `cron.job`).
+            // which the extension makes (pg_cron's on `cron.job`), or on one in its own schema.
             let list = named_schemas.iter().map(|s| crate::db::literal(s)).collect::<Vec<_>>().join(", ");
-            let tool_trigger = crate::catalog::pg_tool_trigger("t");
+            let (tool_trigger, own) = (crate::catalog::pg_tool_trigger("t"), crate::catalog::pg_extension_schemas());
             let extra = db
                 .rows(&format!(
                     "select pg_get_triggerdef(t.oid) || ';' as s from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace join pg_proc f on f.oid = t.tgfoid
-                    where not t.tgisinternal and t.tgparentid = 0 and n.nspname not in ({list}) and not {} and {} and not {tool_trigger}
+                    where not t.tgisinternal and t.tgparentid = 0 and n.nspname not in ({list}) and not {} and {} and not {tool_trigger} and n.oid <> all ({own})
                     union all
                     select format('CREATE POLICY %I ON %I.%I AS %s FOR %s TO %s%s%s;', p.polname, n.nspname, c.relname, case when p.polpermissive then 'PERMISSIVE' else 'RESTRICTIVE' end,
                       case p.polcmd when 'r' then 'SELECT' when 'a' then 'INSERT' when 'w' then 'UPDATE' when 'd' then 'DELETE' else 'ALL' end,
                       (select string_agg(case when r = 0 then 'public' else quote_ident(pg_get_userbyid(r)) end, ', ' order by 1) from unnest(p.polroles) r),
                       coalesce(' USING (' || pg_get_expr(p.polqual, p.polrelid) || ')', ''), coalesce(' WITH CHECK (' || pg_get_expr(p.polwithcheck, p.polrelid) || ')', ''))
                     from pg_policy p join pg_class c on c.oid = p.polrelid join pg_namespace n on n.oid = c.relnamespace
-                    where n.nspname not in ({list}) and not {} and {}",
+                    where n.nspname not in ({list}) and not {} and {} and n.oid <> all ({own})",
                     crate::catalog::project_relation("c", "n"),
                     crate::catalog::not_platform("f.proowner"),
                     crate::catalog::project_relation("c", "n"),
