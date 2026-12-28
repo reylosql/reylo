@@ -406,22 +406,25 @@ each("on one connection, a call made while a transaction is open waits for it, a
 
 each("a connection the app gives back with a transaction still running on it is lent again once that has ended, so that the next request's writes are no part of it", async ({ reylo, held, q, rows }) => {
   if (typeof held === "string") return;
+  const written = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
   let left!: Promise<unknown>;
-  const first = held(async (own) => {
-    await new Promise<void>((written) => {
+  try {
+    await held(async (own) => {
       left = reylo(own).transaction(async (tx: any) => {
-        await tx.run(q.add, { id: 1, name: "undone" }).finally(written);
-        await sleep(30);
+        await tx.run(q.add, { id: 1, name: "undone" });
+        written.resolve();
+        await resume.promise;
         await tx.run(q.add, { id: 2, name: "undone" });
         throw boom;
       });
-      left.catch(() => {});
+      await Promise.race([written.promise, left]);
     });
-  });
-  await sleep(10);
-  await held(async (_, say) => { await say("insert into t (id, name) values (3, 'kept')"); });
+    // Each pool has two connections. The next request can finish while the first is still open.
+    await held(async (_, say) => { await say("insert into t (id, name) values (3, 'kept')"); });
+  } finally {
+    resume.resolve();
+  }
   await assert.rejects(left);
-  await first;
   assert.deepEqual(await rows(), ["kept"]);
   // Its connections are as they were.
   await Promise.all([4, 5].map((id) => held((own) => reylo(own).transaction((tx: any) => tx.run(q.add, { id, name: `n${id}` })))));
