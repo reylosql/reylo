@@ -953,20 +953,24 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
     let default_schema = session.query("select current_schema()::text").await?.into_iter().next().and_then(|r| text_nonempty(&r, 0));
     let version_num: i64 = session.query("select current_setting('server_version_num')::int4").await?.into_iter().next().map(|r| int(&r, 0)).unwrap_or(0);
 
+    let prisma = reylo_engine_core::history::pg_prisma_table("c");
+
     // User schemas (excluding pg_* and information_schema and known migration tool schemas).
     let schema_rows = session
-        .query(
-            "select nspname::text from pg_catalog.pg_namespace \
+        .query(&format!(
+            "select nspname::text from pg_catalog.pg_namespace n \
              where nspname not like 'pg!_%' escape '!' and nspname <> 'information_schema' \
              and nspname not in ('drizzle', 'atlas_schema_revisions') \
-             order by nspname",
-        )
+             and not (nspname = 'prisma' and exists (select 1 from pg_catalog.pg_class c where c.relnamespace = n.oid and {prisma}) \
+              and not exists (select 1 from pg_catalog.pg_class c where c.relnamespace = n.oid and c.relkind in ('r', 'p', 'v', 'm', 'f') and not {prisma})) \
+             order by nspname"
+        ))
         .await?;
     let schemas: Vec<String> = schema_rows.into_iter().filter_map(|r| text_nonempty(&r, 0)).collect();
 
     // Tables, views, materialized views and foreign tables (excluding extension-owned objects).
     let table_rows = session
-        .query(
+        .query(&format!(
             "select c.oid::int8, n.nspname::text, c.relname::text, c.relkind::text, \
              pg_catalog.obj_description(c.oid, 'pg_class'), c.relrowsecurity, \
              (select pn.nspname::text from pg_catalog.pg_inherits inh \
@@ -982,8 +986,9 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
              and n.nspname not like 'pg!_%' escape '!' and n.nspname <> 'information_schema' \
              and n.nspname not in ('drizzle', 'atlas_schema_revisions') \
              and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_class'::regclass and d.objid = c.oid and d.deptype = 'e') \
-             order by n.nspname, c.relname",
-        )
+             and not {prisma} \
+             order by n.nspname, c.relname"
+        ))
         .await?;
 
     struct PgTableMeta {

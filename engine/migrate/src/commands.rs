@@ -10688,6 +10688,10 @@ async fn reset_on(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>
     Ok(0)
 }
 
+/// A migration that makes Prisma 8's own tables.
+#[cfg(feature = "cli")]
+static MAKES_PRISMA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bcreate\s+table\s+(if\s+not\s+exists\s+)?"?prisma"?\."?signatures\b"#).expect("a valid pattern"));
+
 /// Takes the database to what an empty shadow holds, and forgets its history: in the same transaction
 /// where the database has transactional DDL, and on MySQL, which commits each statement, the history
 /// first, so that a reset cut off leaves migrations to run again, never ones recorded over nothing.
@@ -10736,6 +10740,15 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
                     lost.push(format!("table {}", r.text("name")));
                 }
             }
+        }
+    }
+    // Prisma 8's own tables stay through a reset, but where the project's migrations make them, as
+    // `init` wrote them before it left them out: the migrations make them again.
+    if d == Dialect::Postgres && opts.migrations()?.0.iter().any(|f| MAKES_PRISMA.is_match(&f.sql)) {
+        let own = db.rows(&format!("select format('table prisma.%I', c.relname) as name from pg_class c where {} order by 1", reylo_engine_core::history::pg_prisma_table("c"))).await?;
+        if !own.is_empty() {
+            then.push("drop schema prisma cascade".to_string());
+            lost.extend(own.iter().map(|r| r.text("name").to_string()));
         }
     }
     // And Supabase's own it began with go back to how it began, for the migrations that use them:

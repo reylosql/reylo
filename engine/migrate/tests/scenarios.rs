@@ -15571,6 +15571,82 @@ async fn init_leaves_out_other_tools_objects_on_postgres() {
     forget(&url).await;
 }
 
+/// Prisma 8's own tables, as 8.0.1 makes them.
+const PRISMA_8: &str = "create schema prisma;
+    create table prisma.config (id boolean default true not null, policies jsonb default '{}'::jsonb not null, constraint config_single_row check (id), constraint config_pkey primary key (id));
+    create table prisma.contract (core_hash text not null, created_at timestamptz default now() not null, contract_json jsonb not null, constraint contract_pkey primary key (core_hash));
+    create table prisma.ledger (id bigserial not null, created_at timestamptz default now() not null, space text not null, migration_name text not null, migration_hash text not null, origin_core_hash text, origin_profile_hash text, destination_core_hash text not null, destination_profile_hash text, operations jsonb not null, constraint ledger_pkey primary key (id));
+    create table prisma.signatures (space text not null, core_hash text not null, profile_hash text not null, invariants text[] default '{}'::text[] not null, signed_at timestamptz default now() not null, constraint signatures_pkey primary key (space));";
+
+/// Prisma 8's schema is left out whole, and through its dump; one the project keeps tables of its own
+/// in is the project's, but for Prisma's tables; and tables of an application's by the same names are its own.
+#[tokio::test(flavor = "current_thread")]
+async fn init_leaves_out_prisma_8s_tables() {
+    let gone = r"(?i)schema prisma\b|prisma\.(config|contract|ledger|signatures)";
+    let signed = "select * from prisma.signatures";
+    let sign = format!("{PRISMA_8} insert into prisma.signatures (space, core_hash, profile_hash) values ('app', 'a', 'b');");
+    let app = "create table users (id integer primary key);";
+    let Some(p) = P::new(Dialect::Postgres).await else { return };
+    let mut p = leaves_out_other_tools_objects(p, &sign, app, gone, &["users"], signed).await;
+    // A push and a reset keep them, whatever a release of Prisma's adds to one.
+    p.exec("alter table prisma.signatures add column signed_by text").await;
+    p.schema(&format!("{app} create table posts (id integer primary key);"));
+    assert_eq!(p.db_push().await, 0, "{}", p.peek());
+    assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+    assert_eq!(p.rows(signed).await.len(), 1);
+    // Beside a table of the project's, the schema is the project's.
+    let p = P::new(Dialect::Postgres).await.unwrap();
+    leaves_out_other_tools_objects(p, &format!("{sign} create table prisma.accounts (id integer primary key);"), app, r"(?i)prisma\.(config|contract|ledger|signatures)", &["users", "prisma.accounts"], signed).await;
+    let mut p = P::new(Dialect::Postgres).await.unwrap();
+    p.exec("create schema prisma; create table prisma.config (id integer primary key, policies text); create table prisma.contract (id integer primary key, signed_on date); create table prisma.signatures (id integer primary key, core_hash bytea)").await;
+    assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", p.peek());
+    let schema = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
+    for own in ["create schema prisma", "prisma.config", "prisma.contract", "prisma.signatures"] {
+        assert!(schema.contains(own), "{own}: {schema}");
+    }
+    // pg_dump's schema leaves them out too.
+    let mut p = P::new(Dialect::Postgres).await.unwrap();
+    with_no_shadows(&mut p).await;
+    p.exec(&format!("{app}{PRISMA_8}")).await;
+    let text = introspect(&p.opts()).await;
+    assert!(text.contains("CREATE TABLE public.users") && !has(&text, gone), "{text}");
+}
+
+/// A project `init` wrote before it left Prisma 8's tables out has them in schema.sql and in its first
+/// migration. Nothing reports, drops or refuses them, and a reset makes them again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_project_whose_migrations_make_prisma_8s_tables_goes_on() {
+    let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+    let app = "create table users (id integer primary key);";
+    p.exec(&format!("{PRISMA_8} insert into prisma.signatures (space, core_hash, profile_hash) values ('app', 'a', 'b'); {app}")).await;
+    p.schema(&format!("{PRISMA_8} {app}"));
+    p.file("init.sql", &format!("{PRISMA_8} {app}"));
+    assert_eq!(p.history_push().await, 0, "{}", p.peek());
+    for round in ["", "create table posts (id integer primary key);"] {
+        p.schema(&format!("{PRISMA_8} {app} {round}"));
+        if !round.is_empty() {
+            assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "posts", &Default::default(), log).await).await, 0, "{}", p.peek());
+            let made = std::fs::read_to_string(p.dir.join("migrations").join(p.files().into_iter().find(|f| f.ends_with("_posts.sql")).unwrap())).unwrap();
+            assert!(!made.contains("prisma"), "{made}");
+        }
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.status().await, 0, "{}", p.peek());
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select * from prisma.signatures").await.len(), 1, "{}", p.peek());
+    }
+    p.output();
+    assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"prisma\.signatures");
+    assert!(p.rows("select * from prisma.signatures").await.is_empty());
+    assert_eq!(p.status().await, 0, "{}", p.peek());
+    // One that takes them out of schema.sql, as they no longer belong there, drops nothing.
+    p.schema(&format!("{app} create table posts (id integer primary key);"));
+    assert_eq!(p.db_push().await, 0, "{}", p.peek());
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_eq!(p.rows("select 1 from pg_tables where schemaname = 'prisma'").await.len(), 4);
+}
+
 /// On MySQL: the tables PlanetScale's Vitess keeps after a schema change, in its current and older
 /// forms, gh-ost's changelog, checkpoint and cut-over sentry, and pt-online-schema-change's and LHM's
 /// triggers on the table they copied. Each copy itself, a table named like another copy, a trigger

@@ -309,12 +309,14 @@ pub(crate) fn pg_compared_table(c: &str) -> String {
 
 /// Whether the `pg_class` row `c` is a table another tool defines as it makes it, which no name
 /// alone tells apart from an application's: Neon's `health_check` in `public`, where Neon's
-/// `neon_migration` schema is beside it.
+/// `neon_migration` schema is beside it, and Prisma 8's in `prisma`
+/// ([`reylo_engine_core::history::pg_prisma_table`]).
 fn pg_tool_table(c: &str) -> String {
     let columns = format!("(select string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ', ' order by a.attnum) from pg_attribute a where a.attrelid = {c}.oid and a.attnum > 0 and not a.attisdropped)");
     format!(
-        "({c}.relkind = 'r' and {c}.relname = 'health_check' and {columns} = 'id integer, updated_at timestamp with time zone' and exists (select 1 from pg_namespace tpn where tpn.oid = {c}.relnamespace and tpn.nspname = 'public')
-          and exists (select 1 from pg_class tm join pg_namespace tmn on tmn.oid = tm.relnamespace where tmn.nspname = 'neon_migration' and tm.relname = 'migration_id'))"
+        "({} or {c}.relkind = 'r' and {c}.relname = 'health_check' and {columns} = 'id integer, updated_at timestamp with time zone' and exists (select 1 from pg_namespace tpn where tpn.oid = {c}.relnamespace and tpn.nspname = 'public')
+          and exists (select 1 from pg_class tm join pg_namespace tmn on tmn.oid = tm.relnamespace where tmn.nspname = 'neon_migration' and tm.relname = 'migration_id'))",
+        reylo_engine_core::history::pg_prisma_table(c)
     )
 }
 

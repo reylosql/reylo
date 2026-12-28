@@ -66,6 +66,23 @@ pub fn is_history(name: &str) -> bool {
     tables().any(|t| t.eq_ignore_ascii_case(name))
 }
 
+/// The tables Prisma 8 keeps on Postgres, in a schema of its own, `prisma`. An application may give a
+/// table any of these names, in a schema it calls so too, so each is known by its schema, its name and
+/// columns only Prisma's has, which stay where a release of Prisma's adds another.
+const PRISMA_TABLES: &[(&str, &str)] = &[
+    ("config", "'id boolean', 'policies jsonb'"),
+    ("contract", "'core_hash text', 'contract_json jsonb'"),
+    ("ledger", "'migration_hash text', 'destination_core_hash text'"),
+    ("signatures", "'core_hash text', 'profile_hash text'"),
+];
+
+/// Whether the `pg_class` row `c` is one of Prisma 8's own tables, as a condition in Postgres's SQL.
+pub fn pg_prisma_table(c: &str) -> String {
+    let columns = format!("(select array_agg(pa.attname || ' ' || pg_catalog.format_type(pa.atttypid, pa.atttypmod)) from pg_catalog.pg_attribute pa where pa.attrelid = {c}.oid and pa.attnum > 0 and not pa.attisdropped)");
+    let tables = PRISMA_TABLES.iter().map(|(name, own)| format!("{c}.relname = '{name}' and {columns} @> array[{own}]")).collect::<Vec<_>>().join(" or ");
+    format!("({c}.relkind = 'r' and exists (select 1 from pg_catalog.pg_namespace pn where pn.oid = {c}.relnamespace and pn.nspname = 'prisma') and ({tables}))")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
