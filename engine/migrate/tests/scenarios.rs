@@ -10861,6 +10861,17 @@ mod adversarial {
             assert_eq!(c.dev().await, 0, "{}", c.peek());
             assert_eq!(tables(&c).await, "q_orders");
 
+            // One the files make by calling the extension is missed when it is gone, too.
+            if !registers {
+                let mut e = with_extension().await;
+                e.file("20260101000000_called.sql", "create extension pgmq; select pgmq.create('called');");
+                e.schema("create extension pgmq; select pgmq.create('called');");
+                assert_eq!(e.dev().await, 0, "{}", e.peek());
+                e.exec("drop table pgmq.q_called").await;
+                assert_eq!(e.dev().await, 1, "{}", e.peek());
+                assert_has!(e.output(), r"q_called");
+            }
+
             // A queue a view reads is written, with the view, and no other.
             let mut d = with_extension().await;
             d.exec("create extension pgmq").await;

@@ -193,11 +193,21 @@ fn pg_table_of_its_own(c: &str) -> String {
     format!("({c}.relkind in ('r', 'p') and not exists (select 1 from pg_inherits ei join pg_class ep on ep.oid = ei.inhparent where ei.inhrelid = {c}.oid and ep.relnamespace <> {c}.relnamespace) or {c}.relkind = 'S' and not exists (select 1 from pg_depend ed where ed.classid = 'pg_class'::regclass and ed.objid = {c}.oid and ed.refclassid = 'pg_class'::regclass and ed.deptype in ('a', 'i')))")
 }
 
-/// The schemas extensions made for themselves, each as `format('%I')`, and where `holding`, those alone
-/// that hold a table made since: each is an extension's member (pg_cron's `cron`), or the one its
-/// control file names, which Postgres makes with it and records as nobody's (pgmq's `pgmq`). One the
-/// project gave an extension (`with schema extensions`) is neither, and `public` never is.
-pub(crate) async fn pg_extension_schemas(db: &mut Db, holding: bool) -> Result<Vec<String>, Error> {
+/// Which of the schemas extensions made for themselves [`pg_extension_schemas`] gives.
+#[derive(Clone, Copy)]
+pub(crate) enum Holding {
+    Anything,
+    /// A table made since the extension.
+    Tables,
+    /// A routine that makes tables, as `pgmq.create` does.
+    Makers,
+}
+
+/// The schemas extensions made for themselves, each as `format('%I')`: each is an extension's member
+/// (pg_cron's `cron`), or the one its control file names, which Postgres makes with it and records as
+/// nobody's (pgmq's `pgmq`). One the project gave an extension (`with schema extensions`) is neither,
+/// and `public` never is.
+pub(crate) async fn pg_extension_schemas(db: &mut Db, holding: Holding) -> Result<Vec<String>, Error> {
     if db.dialect() != Dialect::Postgres || db.is_dsql() {
         return Ok(vec![]);
     }
@@ -206,7 +216,11 @@ pub(crate) async fn pg_extension_schemas(db: &mut Db, holding: bool) -> Result<V
             "select format('%I', n.nspname) as name from pg_namespace n where {} and n.nspname <> 'public' and {}
               and (not {} or exists (select 1 from pg_extension x where x.extnamespace = n.oid and {})) order by 1",
             user_ns(),
-            if holding { format!("exists (select 1 from pg_class c where c.relnamespace = n.oid and {} and not {})", pg_table_of_its_own("c"), pg_made_by_script("c")) } else { "true".into() },
+            match holding {
+                Holding::Anything => "true".to_string(),
+                Holding::Tables => format!("exists (select 1 from pg_class c where c.relnamespace = n.oid and {} and not {})", pg_table_of_its_own("c"), pg_made_by_script("c")),
+                Holding::Makers => r"exists (select 1 from pg_proc p where p.pronamespace = n.oid and p.prosrc ~* '\mcreate\s+(unlogged\s+)?table\M')".to_string(),
+            },
             not_extension("pg_namespace", "n"),
             pg_names_its_schema("x", "n")
         ))

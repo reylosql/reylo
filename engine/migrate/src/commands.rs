@@ -5464,7 +5464,7 @@ type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T,
 /// one with no replay of the files, which leaves out every table there. Whether there is any.
 fn leave_extension_tables(db: &mut Db) -> Boxed<'_, bool> {
     Box::pin(async move {
-        let schemas = crate::catalog::pg_extension_schemas(db, true).await?;
+        let schemas = crate::catalog::pg_extension_schemas(db, crate::catalog::Holding::Tables).await?;
         let any = !schemas.is_empty();
         crate::exclude::leave_out(crate::exclude::ExtensionTables { schemas, ..Default::default() });
         Ok(any)
@@ -5487,8 +5487,9 @@ fn lines_a_deploy_reads(db: &mut Db) -> Boxed<'_, Vec<String>> {
 }
 
 /// [`leave_extension_tables`] for a command that compares with the project's files: a table is the
-/// project's where a replay of the migrations, of what this database ran, or of schema.sql makes it. A
-/// replay that fails makes none, and the command itself then says why it fails.
+/// project's where a replay of the migrations, of what this database ran, or of schema.sql makes it.
+/// Where there are files and none replays, nothing tells the project's tables from the extension's, and
+/// none is left out.
 #[cfg(feature = "cli")]
 fn leave_tables_no_file_makes<'a>(db: &'a mut Db, opts: &'a Options) -> Boxed<'a, ()> {
     Box::pin(async move {
@@ -5498,6 +5499,11 @@ fn leave_tables_no_file_makes<'a>(db: &'a mut Db, opts: &'a Options) -> Boxed<'a
         let (files, _) = opts.migrations()?;
         let schema_sql = opts.schema_text()?;
         let ran: Vec<HistoryRow> = if has_history(db).await? { read_history(db).await?.into_iter().filter(|r| r.applied).collect() } else { vec![] };
+        if files.is_empty() && ran.is_empty() && schema_sql.is_none() {
+            return Ok(());
+        }
+        let mut tables = crate::exclude::extension_tables();
+        crate::exclude::leave_out(Default::default());
         // Nothing reaches a shadow that a command would refuse to replay.
         let mut replays: Vec<Vec<Step>> = Vec::new();
         if replay_problems(opts, &files, schema_sql.as_deref(), db.scripts()).is_empty() {
@@ -5512,20 +5518,21 @@ fn leave_tables_no_file_makes<'a>(db: &'a mut Db, opts: &'a Options) -> Boxed<'a
             return Ok(());
         }
         let Ok(mut server) = shadow_server(db, opts).await else { return Ok(()) };
-        let mut tables = crate::exclude::extension_tables();
         let texts: Vec<&str> = files.iter().map(|f| f.sql.as_str()).chain(ran.iter().map(|r| r.sql.as_str())).chain(schema_sql.as_deref()).collect();
         let mut shadows = Shadows::new(&mut server, &opts.url, &opts.root, &opts.cache, &texts).await;
         for steps in replays {
             let lane = shadows.lane();
             shadows.push(lane, steps);
             if let Ok(Ok(())) = shadows.open(lane).await {
+                tables.replayed = true;
                 tables.made.extend(crate::catalog::pg_tables_in(shadows.db(lane), &tables.schemas).await.unwrap_or_default());
             }
         }
         shadows.finish().await;
         server.close().await;
-        tables.replayed = true;
-        crate::exclude::leave_out(tables);
+        if tables.replayed {
+            crate::exclude::leave_out(tables);
+        }
         Ok(())
     })
 }
@@ -14841,11 +14848,15 @@ async fn dev_without_shadows(db: &mut Db, opts: &Options, files: &[Migration], a
     let d = db.dialect();
     let Some(stored) = applied.last().and_then(|r| r.fingerprint.clone()) else { return Ok(None) };
     // The fingerprint says nothing of the project's tables in an extension's schema, which may be gone,
-    // or here before a migration that makes them, as db push made them.
-    for schema in crate::catalog::pg_extension_schemas(db, false).await? {
-        let table = Regex::new(&format!(r#"(?i)\btable\s+(if\s+(not\s+)?exists\s+)?"?{}"?\."#, regex::escape(schema.trim_matches('"')))).expect("a valid pattern");
-        if files.iter().map(|f| f.sql.as_str()).chain(schema_sql).any(|sql| table.is_match(sql)) {
-            return Ok(None);
+    // or here before a migration that makes them, as db push made them: where the files name one, or
+    // call the extension where its routines make them, the shadows settle it.
+    use crate::catalog::Holding;
+    for (holding, before) in [(Holding::Anything, r"\btable\s+(if\s+(not\s+)?exists\s+)?"), (Holding::Makers, "")] {
+        for schema in crate::catalog::pg_extension_schemas(db, holding).await? {
+            let named = Regex::new(&format!(r#"(?i){before}"?\b{}"?\."#, regex::escape(schema.trim_matches('"')))).expect("a valid pattern");
+            if files.iter().map(|f| f.sql.as_str()).chain(schema_sql).any(|sql| named.is_match(sql)) {
+                return Ok(None);
+            }
         }
     }
     let pending: Vec<&Migration> = files.iter().filter(|f| !applied.iter().any(|r| r.name == f.name)).collect();
