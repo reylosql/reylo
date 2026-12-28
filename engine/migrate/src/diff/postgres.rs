@@ -562,7 +562,10 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         }
     }
 
-    let extensions_own = if platform.is_none() { crate::catalog::pg_extension_tables(db).await? } else { BTreeSet::new() };
+    let mut extensions_own: BTreeSet<String> = BTreeSet::new();
+    if platform.is_none() && !db.is_dsql() {
+        extensions_own.extend(db.rows(&crate::catalog::pg_extension_tables()).await?.iter().map(|r| r.text("name").to_string()));
+    }
     let at_run_time = |name: &str| extensions_own.contains(name).then(|| super::EXTENSIONS.to_string());
 
     // Sequences not owned by an identity column; the column a sequence is owned by is an object

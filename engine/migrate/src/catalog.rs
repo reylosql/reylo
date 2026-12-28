@@ -790,13 +790,14 @@ fn grants_comparable(a: &[String], b: &[String]) -> (Vec<String>, Vec<String>) {
     (keep(a), keep(b))
 }
 
-/// The lines only in `a`, and those only in `b`.
+/// The lines only in `a`, and those only in `b`, but for [`EXTENSION_TABLE`]'s, which name no object.
 pub fn difference(a: &[String], b: &[String]) -> (Vec<String>, Vec<String>) {
     let (a, b) = grants_comparable(a, b);
     let (a, b) = (&a[..], &b[..]);
     let sa: BTreeSet<&String> = a.iter().collect();
     let sb: BTreeSet<&String> = b.iter().collect();
-    (a.iter().filter(|l| !sb.contains(l)).cloned().collect(), b.iter().filter(|l| !sa.contains(l)).cloned().collect())
+    let only = |lines: &[String], other: &BTreeSet<&String>| lines.iter().filter(|l| !other.contains(l) && !l.starts_with(EXTENSION_TABLE)).cloned().collect();
+    (only(a, &sb), only(b, &sa))
 }
 
 pub fn same(a: &[String], b: &[String]) -> bool {
@@ -1104,34 +1105,16 @@ pub(crate) fn pg_extension_schemas() -> String {
     )
 }
 
-/// The tables and sequences in a schema an extension made for itself, but its members and those a
-/// migration this database ran creates: what the extension's functions make as they run, which Postgres
-/// records as nobody's (pgmq's queues). One the project made there otherwise can't be told from them.
-pub(crate) async fn pg_extension_tables(db: &mut Db) -> Result<BTreeSet<String>, Error> {
-    if db.dialect() != Dialect::Postgres || db.is_dsql() {
-        return Ok(BTreeSet::new());
-    }
-    in_flights(db, &[], &[], usize::MAX, pg_extension_tables_in).await
-}
-
-/// [`pg_extension_tables`], over a catalog's reads.
-fn pg_extension_tables_in(reads: &mut Reads) -> Result<BTreeSet<String>, Error> {
-    let tables = |created: &str| {
-        format!(
-            "select format('%I.%I', n.nspname, c.relname) as name from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'p', 'S') and n.oid = any ({}) and {}{created}",
-            pg_extension_schemas(),
-            not_extension("pg_class", "c")
-        )
-    };
-    let mut found = reads.rows(tables(""))?;
-    let history = reads.rows(format!("select format('%I.%I', n.nspname, c.relname) as t from pg_class c join pg_namespace n on n.oid = c.relnamespace where {}", crate::commands::history_tables("c", "n")))?;
-    if let (false, Some(history)) = (found.is_empty(), history.first()) {
-        found = reads.rows(tables(&format!(
-            r#" and not exists (select 1 from {} h where h.sql ~* ('\mcreate\s+(unlogged\s+)?(table|sequence)\s+(if\s+not\s+exists\s+)?([^\s(]*\.)?"?' || regexp_replace(c.relname, '(\W)', '\\\1', 'g') || '"?([^\w$]|$)'))"#,
-            history.text("t")
-        )))?;
-    }
-    Ok(found.iter().map(|r| r.text("name").to_string()).collect())
+/// The tables and sequences in a schema an extension made for itself, but its members: what the
+/// extension's functions make as they run, which Postgres records as nobody's (pgmq's queues), or what the
+/// project made there, which only its files can tell.
+pub(crate) fn pg_extension_tables() -> String {
+    format!(
+        "select format('%I.%I', n.nspname, c.relname) as name, case c.relkind when 'S' then 'sequence' else 'table' end as kind
+        from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'p', 'S') and n.oid = any ({}) and {} order by 2 desc, 1",
+        pg_extension_schemas(),
+        not_extension("pg_class", "c")
+    )
 }
 
 /// Whether the control file of the extension `x` (a `pg_extension` row) names the schema `n` it is in.
@@ -1585,7 +1568,7 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
         lines.push(format!("extension {} schema={}", r.text("name"), r.text("schema")));
     }
     if !dsql {
-        lines.extend(pg_extension_tables_in(reads)?.iter().map(|name| format!("{EXTENSION_TABLE}{name}")));
+        lines.extend(reads.rows(pg_extension_tables())?.iter().map(|r| format!("{EXTENSION_TABLE}{}", r.text("name"))));
     }
 
     // Relations: tables, partitioned tables, views, materialized views, foreign tables, composite types.

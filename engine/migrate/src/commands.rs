@@ -661,7 +661,7 @@ async fn history_table(db: &mut Db) -> Result<String, Error> {
 
 /// Which `pg_class` row `c` in schema `n` is a history table of Reylo's: in a schema of its own, not
 /// a session's temporary one.
-pub(crate) fn history_tables(c: &str, n: &str) -> String {
+fn history_tables(c: &str, n: &str) -> String {
     format!("{c}.relname = '{HISTORY_TABLE}' and {c}.relkind in ('r', 'p') and {n}.nspname not like 'pg\\_temp%'")
 }
 
@@ -10566,6 +10566,18 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
     // The extensions the project's files create go too: they create them again.
     let left = if d == Dialect::Postgres { left_extensions(server, opts) } else { vec![] };
     let mut then: Vec<String> = left.iter().map(|x| format!("drop extension if exists {}", crate::db::ident(x))).collect();
+    // What an extension made at run time, which the plan leaves (pgmq's queues), goes before them, and
+    // the schema its control file names, which Postgres keeps, after.
+    if d == Dialect::Postgres && !db.is_dsql() {
+        let made = db.rows(&crate::catalog::pg_extension_tables()).await?;
+        then.splice(0..0, made.iter().map(|r| format!("drop {} if exists {} cascade", r.text("kind"), r.text("name"))));
+        let names = left.iter().map(|x| crate::db::literal(&x.to_lowercase())).collect::<Vec<_>>().join(", ");
+        let named = format!(
+            "select format('%I', n.nspname) as name from pg_extension x join pg_namespace n on n.oid = x.extnamespace where lower(x.extname) = any (array[{names}]::text[]) and n.nspname not in ('public', 'pg_catalog') and {}",
+            crate::catalog::pg_names_its_schema("x", "n")
+        );
+        then.extend(db.rows(&named).await?.iter().map(|r| format!("drop schema if exists {}", r.text("name"))));
+    }
     // And Supabase's own it began with go back to how it began, for the migrations that use them:
     // one a migration moved, back to `extensions`.
     for e in server.began_extensions().iter().filter(|e| !left.contains(e)) {
@@ -13608,7 +13620,7 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
                 args.push(format!("--exclude-table={}", r.text("p")));
             }
             // And the tables an extension made at run time (pgmq's queues).
-            args.extend(crate::catalog::pg_extension_tables(db).await?.iter().map(|name| format!("--exclude-table={name}")));
+            args.extend(db.rows(&crate::catalog::pg_extension_tables()).await?.iter().map(|r| format!("--exclude-table={}", r.text("name"))));
             // Every schema of the project's, unless --schema names some.
             let mut named_schemas: Vec<String> = if schemas.is_empty() { crate::catalog::user_schemas(db).await? } else { schemas.to_vec() };
             if named_schemas.is_empty() {

@@ -10764,7 +10764,9 @@ mod adversarial {
             assert_eq!(p.dev().await, 0, "{}", p.peek());
             let schema = format!("{schema}\ncreate table teams (id int primary key);");
             p.schema(&schema);
+            p.output();
             assert_eq!(create(&mut p, "teams", &[]).await, 0, "{}", p.peek());
+            assert!(!p.peek().contains("pgmq") && !p.peek().contains("extension"), "{}", p.peek());
             assert_eq!(p.dry_run().await, 0, "{}", p.peek());
             assert_eq!(p.migrate().await, 0, "{}", p.peek());
             assert_eq!(p.status().await, 0, "{}", p.peek());
@@ -10775,6 +10777,11 @@ mod adversarial {
             p.schema("create table users (id int primary key); create table teams (id int primary key); create table tags (id int primary key, name text);");
             assert_eq!(p.db_push().await, 0, "{}", p.peek());
             kept(&p).await;
+            // A reset, which empties the database, drops them, with the extension its files make.
+            p.schema(&schema);
+            assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+            assert_eq!(p.status().await, 0, "{}", p.peek());
+            assert!(p.rows("select 1 from pg_class where relname like 'q\\_%'").await.is_empty());
 
             // The project's own table there is made, compared, changed and dropped as any other.
             let mut own = P::new(Dialect::Postgres).await.unwrap();
@@ -10785,7 +10792,7 @@ mod adversarial {
             own.exec("select pgmq.create('orders')").await;
             assert_eq!(own.status().await, 0, "{}", own.peek());
             own.exec("alter table pgmq.mine add column by_hand int").await;
-            assert_eq!(own.status().await, 1, "{}", own.peek());
+            assert_eq!(own.dry_run().await, 1, "{}", own.peek());
             assert_has!(own.output(), r"by_hand");
             own.exec("alter table pgmq.mine drop column by_hand").await;
             // A queue schema.sql makes is made beside the app's, whose columns it has: never the app's renamed.
@@ -10793,7 +10800,9 @@ mod adversarial {
             assert_eq!(own.db_push().await, 0, "{}", own.peek());
             assert_eq!(own.rows("select 1 from pg_attribute where attrelid = 'pgmq.mine'::regclass and attname = 'note'").await.len(), 1);
             own.schema("create extension pgmq;");
+            own.output();
             assert_eq!(create(&mut own, "gone", &["pgmq.mine"]).await, 0, "{}", own.peek());
+            assert!(!own.peek().contains("extension"), "{}", own.peek());
             assert_eq!(own.dev().await, 0, "{}", own.peek());
             assert_eq!(own.rows("select string_agg(relname, ',' order by relname) as t from pg_class where relnamespace = 'pgmq'::regnamespace and relkind = 'r'").await[0].text("t"), "q_filed,q_orders");
             own.exec(&format!("copy (select 1) to program 'cat > /dev/null; rm -r {dir}'")).await;
