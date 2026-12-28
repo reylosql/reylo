@@ -150,9 +150,9 @@ pub const PG_TOOL_TABLES: &[&str] = &[
 
 /// Whether the `pg_class` row `c` is another tool's table: one of [`PG_TOOL_TABLES`], one defined as
 /// its tool makes it ([`pg_tool_table`]), or, where `listed`, one the project's
-/// `migrate.exclude.tables` names. Each is told by its name or definition alone, never by what refers
-/// to it, so that whether a table is the project's never changes with a publication or a view that
-/// names it.
+/// `migrate.exclude.tables` names or an extension made as the app ran ([`pg_extension_table`]). Each is
+/// told by its name or definition alone, never by what refers to it, so that whether a table is the
+/// project's never changes with a publication or a view that names it.
 fn pg_tool_relation(c: &str, listed: bool) -> String {
     let tools = PG_TOOL_TABLES.iter().map(|t| format!("'{t}'")).collect::<Vec<_>>().join(", ");
     if !listed {
@@ -164,7 +164,106 @@ fn pg_tool_relation(c: &str, listed: bool) -> String {
     // a reset drops it, with every partition. A composite type shares the relations' names, and is none.
     let named = |oid: &str| crate::exclude::pg_named("tables", &format!("(select trn.nspname || '.' || trc.relname from pg_class trc join pg_namespace trn on trn.oid = trc.relnamespace where trc.oid = {oid})"));
     let (own, root) = (named(&format!("{c}.oid")), named(&format!("coalesce(pg_partition_root({c}.oid), {c}.oid)")));
-    format!("(lower({c}.relname) in ({tools}) or {} or {c}.relkind <> 'c' and ({own} or {root}))", pg_tool_table(c))
+    format!("(lower({c}.relname) in ({tools}) or {} or {c}.relkind <> 'c' and ({own} or {root}) or {})", pg_tool_table(c), pg_extension_table(c))
+}
+
+/// Whether the `pg_class` row `c` is a table, or a sequence no column owns, that the command leaves out
+/// of an extension's schema ([`crate::exclude::ExtensionTables`]).
+pub(crate) fn pg_extension_table(c: &str) -> String {
+    let tables = crate::exclude::extension_tables();
+    if tables.schemas.is_empty() {
+        return "false".into();
+    }
+    format!(
+        "({} and (select format('%I', en.nspname) = any ({}) and format('%I.%I', en.nspname, {c}.relname) <> all ({}) from pg_namespace en where en.oid = {c}.relnamespace){})",
+        pg_table_of_its_own(c),
+        names(tables.schemas.iter()),
+        names(tables.made.iter()),
+        if tables.replayed { String::new() } else { format!(" and {}", not_extension("pg_class", c)) }
+    )
+}
+
+fn names<'a>(names: impl Iterator<Item = &'a String>) -> String {
+    format!("array[{}]::text[]", names.map(|n| literal(n)).collect::<Vec<_>>().join(", "))
+}
+
+/// Whether the `pg_class` row `c` is a table, or a sequence that comes with none.
+fn pg_table_of_its_own(c: &str) -> String {
+    format!("({c}.relkind in ('r', 'p') or {c}.relkind = 'S' and not exists (select 1 from pg_depend ed where ed.classid = 'pg_class'::regclass and ed.objid = {c}.oid and ed.refclassid = 'pg_class'::regclass and ed.deptype in ('a', 'i')))")
+}
+
+/// The schemas extensions made for themselves that hold a table made since: each is an extension's
+/// member (pg_cron's `cron`), or the one its control file names, which Postgres makes with it and
+/// records as nobody's (pgmq's `pgmq`). One the project gave an extension (`with schema extensions`)
+/// is neither, and `public` never is. The table is no extension's, or one the extension took as its
+/// own when it made it (a queue before pgmq 1.6): its script makes its routines with its own tables,
+/// in one transaction. Each name is as `format('%I')` writes it.
+pub(crate) async fn pg_extension_schemas(db: &mut Db) -> Result<Vec<String>, Error> {
+    if db.dialect() != Dialect::Postgres || db.is_dsql() {
+        return Ok(vec![]);
+    }
+    let rows = db
+        .rows(&format!(
+            "select format('%I', n.nspname) as name from pg_namespace n where {} and n.nspname <> 'public'
+              and exists (select 1 from pg_class c where c.relnamespace = n.oid and {} and not exists (
+                select 1 from pg_depend t join pg_depend r on r.refclassid = t.refclassid and r.refobjid = t.refobjid and r.deptype = 'e' and r.classid = 'pg_proc'::regclass and r.xmin = t.xmin
+                where t.classid = 'pg_class'::regclass and t.objid = c.oid and t.deptype = 'e'))
+              and (not {} or exists (select 1 from pg_extension x where x.extnamespace = n.oid and {})) order by 1",
+            user_ns(),
+            pg_table_of_its_own("c"),
+            not_extension("pg_namespace", "n"),
+            pg_names_its_schema("x", "n")
+        ))
+        .await?;
+    Ok(rows.iter().map(|r| r.text("name").to_string()).collect())
+}
+
+/// Whether the control file of the extension `x` (a `pg_extension` row) names the schema `n` it is in.
+pub(crate) fn pg_names_its_schema(x: &str, n: &str) -> String {
+    format!("(not {x}.extrelocatable and exists (select 1 from pg_available_extension_versions v where v.name = {x}.extname and v.schema = {n}.nspname))")
+}
+
+/// The tables and sequences a replay holds in `schemas`, each as `format('%I.%I')`.
+#[cfg(feature = "cli")]
+pub(crate) async fn pg_tables_in(db: &mut Db, schemas: &[String]) -> Result<Vec<String>, Error> {
+    let rows = db.rows(&format!("select format('%I.%I', n.nspname, c.relname) as name from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'p', 'S') and format('%I', n.nspname) = any ({})", names(schemas.iter()))).await?;
+    Ok(rows.iter().map(|r| r.text("name").to_string()).collect())
+}
+
+/// How many tables the command leaves out of extensions' schemas.
+#[cfg(feature = "cli")]
+pub(crate) async fn pg_tables_left_out(db: &mut Db) -> Result<usize, Error> {
+    if crate::exclude::extension_tables().schemas.is_empty() {
+        return Ok(0);
+    }
+    let rows = db.rows(&format!("select count(*) as n from pg_class c where c.relkind in ('r', 'p') and {}", pg_extension_table("c"))).await?;
+    Ok(rows.first().and_then(|r| r.text("n").parse().ok()).unwrap_or(0))
+}
+
+/// What goes with `extensions` (each in lowercase) in schemas they made for themselves: the schema a
+/// control file names, the project's to drop, and each table an extension holds as its own there.
+#[cfg(feature = "cli")]
+pub(crate) fn pg_going_with(extensions: &[String]) -> String {
+    let goes = format!("lower(x.extname) = any ({})", names(extensions.iter()));
+    format!(
+        "select 'table' as kind, format('%I.%I', n.nspname, c.relname) as name from pg_depend e join pg_extension x on x.oid = e.refobjid join pg_class c on c.oid = e.objid join pg_namespace n on n.oid = c.relnamespace
+           where e.classid = 'pg_class'::regclass and e.refclassid = 'pg_extension'::regclass and e.deptype = 'e' and c.relkind in ('r', 'p') and n.nspname <> 'public' and {goes}
+             and (not {} or n.oid = x.extnamespace and {named})
+         union all select 'schema', format('%I', n.nspname) from pg_extension x join pg_namespace n on n.oid = x.extnamespace
+           where {goes} and n.nspname not in ('public', 'pg_catalog') and {named} and {}
+         order by 1, 2",
+        not_extension("pg_namespace", "n"),
+        not_platform_schema("n"),
+        named = pg_names_its_schema("x", "n")
+    )
+}
+
+/// The tables and sequences the lines hold in a schema an extension made for itself, which a run that
+/// replays the files reads where they make them, and one that doesn't never reads.
+pub(crate) fn in_extension_schemas(lines: &[String]) -> Vec<String> {
+    let schemas: Vec<String> = crate::exclude::extension_tables().schemas.iter().map(|s| format!("{s}.")).collect();
+    let names = lines.iter().filter_map(|l| l.strip_prefix("table ").or_else(|| l.strip_prefix("sequence "))).map(name_at);
+    names.filter(|name| schemas.iter().any(|s| name.starts_with(s.as_str()))).map(String::from).collect()
 }
 
 /// Whether the `pg_class` row `c` is no history table, no table of another tool's
@@ -644,37 +743,25 @@ fn of_table(line: &str, name: &str) -> bool {
         // A MySQL partition's own options, and its subpartitions': `partition options
         // <table>.<partition> …` and `subpartition options <table>.<partition>.<subpartition> …`.
         "partition" | "subpartition" => rest.strip_prefix("options ").is_some_and(|on| name_at(on).strip_prefix(name).is_some_and(|tail| tail.is_empty() || tail.starts_with('.'))),
-        "table" | "sequence" | "policy" | "replica" | "owner" => first == name,
+        "table" | "sequence" | "policy" | "replica" => first == name,
         "column" | "not-null" => column,
-        // An identity column's sequence is named by its column: `grant sequence of identity <table>.<column> …`.
-        "grant" | "comment" => first == name || column || rest.strip_prefix("sequence of identity ").is_some_and(|on| within(name_at(on))),
+        // A sequence by its own name (`grant sequence <name> …`), or an identity column's by the column's
+        // (`grant sequence of identity <table>.<column> …`, `identity sequence <table>.<column> …`).
+        "grant" | "comment" | "owner" | "identity" => {
+            let sequence = rest.strip_prefix("sequence of identity ").or_else(|| rest.strip_prefix("sequence ")).map(name_at);
+            first == name || column || sequence.is_some_and(|on| on == name || within(on))
+        }
+        "statistics" => after_word(rest, " FROM ").is_some_and(|on| name_at(on) == name),
         "index" | "trigger" => after_word(rest, " ON ").is_some_and(|on| name_at(on.strip_prefix("ONLY ").unwrap_or(on)) == name),
         "rule" => after_word(rest, " TO ").is_some_and(|on| name_at(on) == name),
         _ => false,
     }
 }
 
-/// `live` without the tables and sequences an extension may have made at run time
-/// ([`pg_extension_tables`]) that `reference` lacks: they are data (pgmq's queues). One `reference` has
-/// is compared as any table. Only the live database's lines say which they are, so they are never compared.
-pub(crate) fn without_extension_tables(live: &[String], reference: &[String]) -> Vec<String> {
-    let marked = |l: &&String| l.starts_with(EXTENSION_TABLE);
-    if !live.iter().chain(reference).any(|l| marked(&l)) {
-        return live.to_vec();
-    }
-    let theirs: BTreeSet<&str> = reference.iter().filter_map(|l| l.strip_prefix("table ").or_else(|| l.strip_prefix("sequence "))).map(name_at).collect();
-    let extra: BTreeSet<String> = live.iter().filter_map(|l| l.strip_prefix(EXTENSION_TABLE)).filter(|name| !theirs.contains(name)).map(String::from).collect();
-    let mut out: Vec<String> = live.iter().filter(|l| !marked(l) && !of_any(l, &extra)).chain(reference.iter().filter(marked)).cloned().collect();
-    out.sort();
-    out
-}
-
 /// `live` without the partitions (and inheriting children) of a table `reference` has too that
 /// `reference` lacks: children made at run time (pg_partman's, TimescaleDB's chunks) are data, not
-/// schema, as are the tables an extension makes in its own schema ([`without_extension_tables`]). A
-/// child `reference` has is compared as any table, missing or changed.
+/// schema. A child `reference` has is compared as any table, missing or changed.
 pub fn without_extra_children(live: &[String], reference: &[String]) -> Vec<String> {
-    let live = without_extension_tables(live, reference);
     // A default privilege the reference doesn't have is the environment's (a platform sets its own
     // as it makes a database), as Reylo copies it into every shadow: only one a migration made and
     // the live database lacks is a difference.
@@ -711,13 +798,13 @@ pub fn without_extra_children(live: &[String], reference: &[String]) -> Vec<Stri
     live.iter().filter(|l| !extra.iter().any(|name| of_table(l, name))).cloned().collect()
 }
 
-/// `lines` without any partition, inheriting child or table an extension may have made at run time, which
-/// the fingerprint leaves out: one may have been made at run time, as data, and only a replay can tell.
-/// Default privileges are left out of it too, and so are the privileges on what an extension made: one
-/// may be the environment's, which only a replay against the migrations can tell.
+/// `lines` without any partition, inheriting child or table in an extension's own schema, which the
+/// fingerprint leaves out: one may have been made at run time, as data, and only a replay can tell. Default privileges are left out of
+/// it too, and so are the privileges on what an extension made: one may be the environment's,
+/// which only a replay against the migrations can tell.
 pub fn without_children(lines: &[String]) -> Vec<String> {
-    let kids: Vec<String> = children(lines).into_iter().map(|(name, _)| name).chain(lines.iter().filter_map(|l| l.strip_prefix(EXTENSION_TABLE)).map(String::from)).collect();
-    lines.iter().filter(|l| !l.starts_with(DEFAULT_PRIVILEGES) && !l.starts_with(EXTENSION_GRANT) && !l.starts_with(EXTENSION_TABLE) && !kids.iter().any(|name| of_table(l, name))).cloned().collect()
+    let kids: Vec<String> = children(lines).into_iter().map(|(name, _)| name).chain(in_extension_schemas(lines)).collect();
+    lines.iter().filter(|l| !l.starts_with(DEFAULT_PRIVILEGES) && !l.starts_with(EXTENSION_GRANT) && !kids.iter().any(|name| of_table(l, name))).cloned().collect()
 }
 
 /// The form of every name Postgres 18 gives a not null it makes, as a pattern: its table's name and
@@ -746,8 +833,6 @@ pub(crate) fn made_not_null(name: &str) -> bool {
 pub(crate) const DEFAULT_PRIVILEGES: &str = "default privileges ";
 /// How a line of the privileges on what an extension made begins.
 pub(crate) const EXTENSION_GRANT: &str = "extension grant ";
-/// How the line that names a table an extension may have made at run time begins ([`pg_extension_tables`]).
-const EXTENSION_TABLE: &str = "extension table ";
 
 /// `lines` without comments. A migration writes a comment, and two replays compare theirs, but a
 /// live database's is never compared: one added in a dashboard changes nothing the app runs on, so
@@ -790,14 +875,13 @@ fn grants_comparable(a: &[String], b: &[String]) -> (Vec<String>, Vec<String>) {
     (keep(a), keep(b))
 }
 
-/// The lines only in `a`, and those only in `b`, but for [`EXTENSION_TABLE`]'s, which name no object.
+/// The lines only in `a`, and those only in `b`.
 pub fn difference(a: &[String], b: &[String]) -> (Vec<String>, Vec<String>) {
     let (a, b) = grants_comparable(a, b);
     let (a, b) = (&a[..], &b[..]);
     let sa: BTreeSet<&String> = a.iter().collect();
     let sb: BTreeSet<&String> = b.iter().collect();
-    let only = |lines: &[String], other: &BTreeSet<&String>| lines.iter().filter(|l| !other.contains(l) && !l.starts_with(EXTENSION_TABLE)).cloned().collect();
-    (only(a, &sb), only(b, &sa))
+    (a.iter().filter(|l| !sb.contains(l)).cloned().collect(), b.iter().filter(|l| !sa.contains(l)).cloned().collect())
 }
 
 pub fn same(a: &[String], b: &[String]) -> bool {
@@ -1090,36 +1174,6 @@ pub(crate) fn not_extension(catalog: &str, alias: &str) -> String {
         _ => String::new(),
     };
     format!("not exists (select 1 from pg_depend e where e.classid = '{catalog}'::regclass and e.objid = {alias}.oid and e.deptype = 'e'){tool}")
-}
-
-/// The schemas extensions made for themselves, as an array of their oids, read once for each statement:
-/// an extension's member (pg_cron's `cron`), or the one its control file names, which Postgres makes with
-/// it and records as nobody's (pgmq's `pgmq`). One the project gave an extension (`with schema
-/// extensions`) is neither, and `public` never is.
-pub(crate) fn pg_extension_schemas() -> String {
-    format!(
-        "array(select xn.oid from pg_namespace xn where {} and xn.nspname <> 'public' and (not {} or exists (select 1 from pg_extension x where x.extnamespace = xn.oid and {})))",
-        pg_user_ns("xn.nspname"),
-        not_extension("pg_namespace", "xn"),
-        pg_names_its_schema("x", "xn")
-    )
-}
-
-/// The tables and sequences in a schema an extension made for itself, but its members: what the
-/// extension's functions make as they run, which Postgres records as nobody's (pgmq's queues), or what the
-/// project made there, which only its files can tell.
-pub(crate) fn pg_extension_tables() -> String {
-    format!(
-        "select format('%I.%I', n.nspname, c.relname) as name, case c.relkind when 'S' then 'sequence' else 'table' end as kind
-        from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'p', 'S') and n.oid = any ({}) and {} order by 2 desc, 1",
-        pg_extension_schemas(),
-        not_extension("pg_class", "c")
-    )
-}
-
-/// Whether the control file of the extension `x` (a `pg_extension` row) names the schema `n` it is in.
-pub(crate) fn pg_names_its_schema(x: &str, n: &str) -> String {
-    format!("(not {x}.extrelocatable and exists (select 1 from pg_available_extension_versions v where v.name = {x}.extname and v.schema = {n}.nspname))")
 }
 
 /// What an extension made that has privileges (its routines, relations, schemas, types,
@@ -1566,9 +1620,6 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
         ))?
     {
         lines.push(format!("extension {} schema={}", r.text("name"), r.text("schema")));
-    }
-    if !dsql {
-        lines.extend(reads.rows(pg_extension_tables())?.iter().map(|r| format!("{EXTENSION_TABLE}{}", r.text("name"))));
     }
 
     // Relations: tables, partitioned tables, views, materialized views, foreign tables, composite types.
@@ -2158,7 +2209,8 @@ fn postgres_lines(reads: &mut Reads, version: i64, dsql: bool) -> Result<Vec<Str
               where d.deptype = 'x' and d.refclassid = 'pg_extension'::regclass
             union all select 'identity sequence ' || format('%I.%I.%I', n.nspname, tc.relname, a.attname) || ' ' || case sc.relpersistence when 'u' then 'unlogged' else 'logged' end
             from pg_depend sd join pg_class sc on sc.oid = sd.objid join pg_class tc on tc.oid = sd.refobjid join pg_namespace n on n.oid = tc.relnamespace join pg_attribute a on a.attrelid = tc.oid and a.attnum = sd.refobjsubid
-              where sd.classid = 'pg_class'::regclass and sd.refclassid = 'pg_class'::regclass and sd.deptype = 'i' and sc.relkind = 'S' and sc.relpersistence <> tc.relpersistence and {ns}"
+              where sd.classid = 'pg_class'::regclass and sd.refclassid = 'pg_class'::regclass and sd.deptype = 'i' and sc.relkind = 'S' and sc.relpersistence <> tc.relpersistence and {ns} and {}",
+            pg_not_history("tc")
         ))?
     {
         lines.push(r.text("line").to_string());
@@ -3290,34 +3342,6 @@ mod tests {
         let reference = vec!["table public.a".to_string(), "table public.b".into()];
         let live = [reference.clone(), vec!["table public.c inherits public.a, public.b".into(), "column public.c.x integer".into()]].concat();
         assert_eq!(without_extra_children(&live, &reference), reference);
-    }
-
-    #[test]
-    fn a_table_made_in_an_extensions_own_schema_is_data() {
-        let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let files = lines(&["column pgmq.mine.id integer", "extension pgmq schema=pgmq", "table pgmq.mine"]);
-        // Only the live database says which tables an extension may have made.
-        let live = lines(&[
-            "column pgmq.mine.id bigint",
-            "column pgmq.q_orders.id bigint",
-            "extension pgmq schema=pgmq",
-            "extension table pgmq.numbers",
-            "extension table pgmq.q_orders",
-            "grant sequence of identity pgmq.q_orders.id pg_monitor:SELECT",
-            "index CREATE INDEX mine_idx ON pgmq.q_orders USING btree (id)",
-            "policy pgmq.q_orders mine ALL",
-            "sequence pgmq.numbers as bigint",
-            "table pgmq.mine",
-            "table pgmq.q_orders row level security",
-            "table pgmq2.users",
-        ]);
-        let kept = lines(&["column pgmq.mine.id bigint", "extension pgmq schema=pgmq", "table pgmq.mine", "table pgmq2.users"]);
-        assert_eq!(without_extra_children(&live, &files), kept);
-        assert_eq!(without_children(&live), kept);
-        // One the files make is compared, whoever made it here, and missed where it is gone.
-        let made = |l: &str| lines(&["extension table pgmq.mine", l]);
-        assert!(same_schema(&made("table pgmq.mine"), &lines(&["table pgmq.mine"])) && same_schema(&lines(&["table pgmq.mine"]), &made("table pgmq.mine")));
-        assert!(!same_schema(&made("table pgmq.mine unlogged"), &lines(&["table pgmq.mine"])) && !same_schema(&[], &made("table pgmq.mine")));
     }
 
     #[test]

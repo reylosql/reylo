@@ -5,15 +5,44 @@
 
 use crate::Dialect;
 use reylo_engine_core::config::Exclude;
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 tokio::task_local! {
     static CURRENT: Arc<Exclude>;
+    static EXTENSION_TABLES: RefCell<ExtensionTables>;
 }
 
 /// Runs `f` with `exclude` as what every read leaves out.
 pub async fn scope<F: std::future::Future>(exclude: Exclude, f: F) -> F::Output {
-    CURRENT.scope(Arc::new(exclude), f).await
+    CURRENT.scope(Arc::new(exclude), EXTENSION_TABLES.scope(RefCell::default(), f)).await
+}
+
+/// What the running command leaves out of schemas extensions made for themselves: every table and
+/// sequence there but those the project's files make. An extension's functions make tables as the app
+/// runs (pgmq's queues), which Postgres records as nobody's, and they are data. Each command settles
+/// it once, as it opens its database, for its target and shadows alike; one that settles none reads
+/// them as any table.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ExtensionTables {
+    /// The schemas, where the target holds such a table, each as `format('%I')`.
+    pub(crate) schemas: Vec<String>,
+    /// The tables and sequences there that the project's files make, each as `format('%I.%I')`.
+    pub(crate) made: BTreeSet<String>,
+    /// Whether `made` is what a replay holds, an extension's own tables among them: one the extension
+    /// keeps as its own and no replay makes (a queue before pgmq 1.6) is then left out too.
+    pub(crate) replayed: bool,
+}
+
+/// What the running command leaves out of extensions' schemas.
+pub(crate) fn extension_tables() -> ExtensionTables {
+    EXTENSION_TABLES.try_with(|t| t.borrow().clone()).unwrap_or_default()
+}
+
+/// Settles it, from here to the end of the [`scope`].
+pub(crate) fn leave_out(tables: ExtensionTables) {
+    let _ = EXTENSION_TABLES.try_with(|t| *t.borrow_mut() = tables);
 }
 
 /// What the running command leaves out: none outside a [`scope`].

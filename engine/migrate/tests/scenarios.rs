@@ -5411,8 +5411,8 @@ fn a_project_with_pg_cron_replays_in_shadows() {
         assert_eq!(m.dev().await, 0, "{}", m.peek());
         forget(&m.url).await;
 
-        // So does a push. One the project adds to its tables is made where a push has something else to
-        // change: alone it is no change the comparison sees, so a push leaves one the files no longer have.
+        // So does a push. One the project adds to its tables is made and dropped where a push has something
+        // else to change: alone it is no change the comparison sees.
         let Some(mut u) = P::pg_cron().await else { return };
         u.schema("create extension pg_cron; create table runs (id int);");
         assert_eq!(u.db_push().await, 0, "{}", u.peek());
@@ -5422,12 +5422,12 @@ fn a_project_with_pg_cron_replays_in_shadows() {
         assert_eq!(policies(&u).await, format!("{own} mine"));
         u.schema("create extension pg_cron; create table runs (id int, at int, until int);");
         assert_eq!(u.db_push().await, 0, "{}", u.peek());
-        assert_eq!(policies(&u).await, format!("{own} mine"));
+        assert_eq!(policies(&u).await, own);
         // A shadows' server without pg_cron: the push leaves the target's as it is.
         let bare = std::env::var("REYLO_TEST_PG").unwrap();
         u.schema("create table runs (id int, at int, until int); create table tags (id int);");
         assert_eq!(u.run(async |o, log| reylo_migrate::db_push(&Options { shadow_url: Some(bare.clone()), ..o.clone() }, false, &Default::default(), log).await).await, 0, "{}", u.peek());
-        assert_eq!(policies(&u).await, format!("{own} mine"));
+        assert_eq!(policies(&u).await, own);
         forget(&u.url).await;
 
         // On another database of the server, pg_cron refuses the target, and so each shadow refuses it too.
@@ -10727,85 +10727,141 @@ mod adversarial {
 
     /// pgmq makes each queue's tables as the app runs, in the schema its control file names, which
     /// Postgres records as nobody's, or before pgmq 1.6 as the extension's; another extension's script
-    /// makes the schema itself, a member. Queues are data: no command writes, reports or drops one, or a
-    /// policy or an index on it, where no file names it. A table the project declares there is its own.
-    /// The extension is pgmq in small, from files the server writes for Postgres 18 to find.
+    /// makes the schema itself, a member. Queues are data: no command but a reset or a wipe writes,
+    /// reports or drops one, or a policy or an index on it, where no file makes it. A table the files make
+    /// there is the project's. The extension is pgmq in small, from files the server writes for Postgres
+    /// 18 to find.
     pub async fn what_an_extension_makes_in_its_own_schema_is_data(p: P) {
         if p.rows("select 1 where current_setting('server_version_num')::int >= 180000").await.is_empty() {
             return;
         }
         let create = async |p: &mut P, name: &str, drop: &[&str]| {
             let choices = reylo_migrate::Choices { drop: drop.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+            p.output();
             p.run(async |o, log| reylo_migrate::create(o, name, &choices, log).await).await
         };
+        let reset = async |p: &mut P| {
+            p.output();
+            p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await
+        };
+        let tables = async |p: &P| p.rows("select coalesce(string_agg(relname, ',' order by relname), '') as t from pg_class where relnamespace = to_regnamespace('pgmq') and relkind = 'r'").await[0].text("t").to_string();
         for (named, registers) in [(true, false), (true, true), (false, false)] {
-            let mut p = P::new(Dialect::Postgres).await.unwrap();
-            let dir = format!("/tmp/{}", p.name);
+            let dir = format!("/tmp/{}_{named}_{registers}", p.name);
+            let with_extension = async || {
+                let q = P::new(Dialect::Postgres).await.unwrap();
+                q.exec(&format!("alter database {} set extension_control_path = '{dir}:$system'", q.name)).await;
+                q
+            };
             let (control, schema) = if named { ("schema = pgmq", "") } else { ("", "create schema pgmq; ") };
             let register = if registers { "execute format('alter extension pgmq add table pgmq.%I', 'q_' || n); " } else { "" };
             p.exec(&format!(
                 "copy (select unnest(array['default_version = 1', 'relocatable = false', '{control}'])) to program 'mkdir -p {dir}/extension && cat > {dir}/extension/pgmq.control';
-                copy (select $x${schema}create function pgmq.create(n text) returns void language plpgsql as $f$ begin execute format('create table pgmq.%I (id bigint generated always as identity primary key, body jsonb)', 'q_' || n); {register}end $f$;$x$) to program 'cat > {dir}/extension/pgmq--1.sql';
-                alter database {} set extension_control_path = '{dir}:$system'",
-                p.name
+                copy (select $x${schema}create function pgmq.create(n text) returns void language plpgsql as $f$ begin execute format('create table pgmq.%I (id bigint generated always as identity primary key, body jsonb)', 'q_' || n); {register}end $f$;$x$) to program 'cat > {dir}/extension/pgmq--1.sql'"
             ))
             .await;
-            let kept = async |p: &P| {
-                let rows = p.rows("select concat((select count(*) from pgmq.q_orders), (select count(*) from pgmq.q_late), (select count(*) from pg_policy where polname = 'mine'), (select count(*) from pg_class where relname = 'mine_idx')) as k").await;
+
+            // A database with a queue, adopted, then given another as the app runs.
+            let mut a = with_extension().await;
+            let kept = async |a: &P| {
+                let rows = a.rows("select concat((select count(*) from pgmq.q_orders), (select count(*) from pgmq.q_late), (select count(*) from pg_policy where polname = 'mine'), (select count(*) from pg_class where relname = 'mine_idx')) as k").await;
                 assert_eq!(rows[0].text("k"), "1011", "{named} {registers}");
             };
-            p.exec("create extension pgmq; create table users (id int primary key); select pgmq.create('orders'); insert into pgmq.q_orders (body) values ('{}');
+            a.exec("create extension pgmq; create table users (id int primary key); select pgmq.create('orders'); insert into pgmq.q_orders (body) values ('{}');
                 alter table pgmq.q_orders enable row level security; create policy mine on pgmq.q_orders using (true); create index mine_idx on pgmq.q_orders (body)").await;
-            assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", p.peek());
-            let schema = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
+            assert_eq!(a.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", a.peek());
+            assert_eq!(a.output().contains("Left out a table in an extension's schema (pgmq)"), !registers);
+            let schema = std::fs::read_to_string(a.dir.join("schema.sql")).unwrap();
             assert!(schema.contains("create extension") && !schema.contains("q_orders"), "{schema}");
-            p.exec("select pgmq.create('late')").await;
-            assert_eq!(p.status().await, 0, "{}", p.peek());
-            assert_eq!(p.dev().await, 0, "{}", p.peek());
+            a.exec("select pgmq.create('late')").await;
+            assert_eq!(a.status().await, 0, "{}", a.peek());
+            assert_eq!(a.dev().await, 0, "{}", a.peek());
             let schema = format!("{schema}\ncreate table teams (id int primary key);");
-            p.schema(&schema);
-            p.output();
-            assert_eq!(create(&mut p, "teams", &[]).await, 0, "{}", p.peek());
-            assert!(!p.peek().contains("pgmq") && !p.peek().contains("extension"), "{}", p.peek());
-            assert_eq!(p.dry_run().await, 0, "{}", p.peek());
-            assert_eq!(p.migrate().await, 0, "{}", p.peek());
-            assert_eq!(p.status().await, 0, "{}", p.peek());
-            p.schema(&format!("{schema}\ncreate table tags (id int primary key);"));
-            assert_eq!(p.db_push().await, 0, "{}", p.peek());
-            kept(&p).await;
-            // So does one whose schema.sql leaves the extension out.
-            p.schema("create table users (id int primary key); create table teams (id int primary key); create table tags (id int primary key, name text);");
-            assert_eq!(p.db_push().await, 0, "{}", p.peek());
-            kept(&p).await;
-            // A reset, which empties the database, drops them, with the extension its files make.
-            p.schema(&schema);
-            assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
-            assert_eq!(p.status().await, 0, "{}", p.peek());
-            assert!(p.rows("select 1 from pg_class where relname like 'q\\_%'").await.is_empty());
+            a.schema(&schema);
+            assert_eq!(create(&mut a, "teams", &[]).await, 0, "{}", a.peek());
+            assert!(!a.peek().contains("pgmq"), "{}", a.peek());
+            assert_eq!(a.dev().await, 0, "{}", a.peek());
+            assert_eq!(a.dry_run().await, 0, "{}", a.peek());
+            assert_eq!(a.migrate().await, 0, "{}", a.peek());
+            assert_eq!(a.status().await, 0, "{}", a.peek());
+            a.schema(&format!("{schema}\ncreate table tags (id int primary key);"));
+            assert_eq!(a.db_push().await, 0, "{}", a.peek());
+            kept(&a).await;
+            // So does a project whose files leave the extension out.
+            a.schema("create table users (id int primary key); create table teams (id int primary key); create table tags (id int primary key, name text);");
+            assert_eq!(a.db_push().await, 0, "{}", a.peek());
+            kept(&a).await;
+            // Another change made by hand is reported alone.
+            a.schema(&schema);
+            a.exec("alter table users add column by_hand int").await;
+            a.output();
+            assert_eq!(a.dry_run().await, 1);
+            assert!(a.peek().contains("by_hand") && !a.peek().contains("pgmq"), "{}", a.peek());
+            // A reset drops them, with the extension its files make, and says each with its rows.
+            assert_eq!(reset(&mut a).await, 0, "{}", a.peek());
+            assert!(a.peek().contains("pgmq.q_orders (1 row)"), "{}", a.peek());
+            assert_eq!(a.status().await, 0, "{}", a.peek());
+            assert_eq!(tables(&a).await, "");
 
-            // The project's own table there is made, compared, changed and dropped as any other.
-            let mut own = P::new(Dialect::Postgres).await.unwrap();
-            own.exec(&format!("alter database {} set extension_control_path = '{dir}:$system'", own.name)).await;
-            own.schema("create extension pgmq; create table pgmq.mine (id int primary key);");
-            assert_eq!(create(&mut own, "mine", &[]).await, 0, "{}", own.peek());
-            assert_eq!(own.dev().await, 0, "{}", own.peek());
-            own.exec("select pgmq.create('orders')").await;
-            assert_eq!(own.status().await, 0, "{}", own.peek());
-            own.exec("alter table pgmq.mine add column by_hand int").await;
-            assert_eq!(own.dry_run().await, 1, "{}", own.peek());
-            assert_has!(own.output(), r"by_hand");
-            own.exec("alter table pgmq.mine drop column by_hand").await;
-            // A queue schema.sql makes is made beside the app's, whose columns it has: never the app's renamed.
-            own.schema("create extension pgmq; create table pgmq.mine (id int primary key, note text); select pgmq.create('filed');");
-            assert_eq!(own.db_push().await, 0, "{}", own.peek());
-            assert_eq!(own.rows("select 1 from pg_attribute where attrelid = 'pgmq.mine'::regclass and attname = 'note'").await.len(), 1);
-            own.schema("create extension pgmq;");
-            own.output();
-            assert_eq!(create(&mut own, "gone", &["pgmq.mine"]).await, 0, "{}", own.peek());
-            assert!(!own.peek().contains("extension"), "{}", own.peek());
-            assert_eq!(own.dev().await, 0, "{}", own.peek());
-            assert_eq!(own.rows("select string_agg(relname, ',' order by relname) as t from pg_class where relnamespace = 'pgmq'::regnamespace and relkind = 'r'").await[0].text("t"), "q_filed,q_orders");
-            own.exec(&format!("copy (select 1) to program 'cat > /dev/null; rm -r {dir}'")).await;
+            // Where the files don't make the extension, a reset leaves it, with a queue it keeps as its own.
+            // A wipe empties each table a reset would drop.
+            let mut b = with_extension().await;
+            b.exec("create extension pgmq").await;
+            b.schema("create table users (id int primary key);");
+            assert_eq!(create(&mut b, "users", &[]).await, 0, "{}", b.peek());
+            assert_eq!(b.dev().await, 0, "{}", b.peek());
+            b.exec("select pgmq.create('orders'); insert into pgmq.q_orders (body) values ('{}'), ('{}')").await;
+            b.output();
+            assert_eq!(b.run(async |o, log| reylo_migrate::db_wipe(o, false, log).await).await, 0, "{}", b.peek());
+            assert_has!(b.output(), if registers { r"every row of 1 table on .*none had rows" } else { r"every row of 2 tables on .*1 had rows" });
+            assert_eq!(b.rows("select count(*) as n from pgmq.q_orders").await[0].text("n"), if registers { "2" } else { "0" });
+            b.exec("insert into pgmq.q_orders (body) values ('{}')").await;
+            assert_eq!(reset(&mut b).await, 0, "{}", b.peek());
+            assert_eq!(b.peek().contains("pgmq.q_orders (1 row)"), !registers, "{}", b.peek());
+            assert_eq!(tables(&b).await, if registers { "q_orders" } else { "" });
+
+            // The project's own table there, and a queue its schema.sql makes, are made, compared, changed
+            // and dropped as any other, beside the app's queue, and what a push made is recorded in place.
+            let mut c = with_extension().await;
+            c.schema("create extension pgmq; create table pgmq.mine (id int primary key);");
+            assert_eq!(create(&mut c, "mine", &[]).await, 0, "{}", c.peek());
+            assert_eq!(c.dev().await, 0, "{}", c.peek());
+            c.exec("select pgmq.create('orders')").await;
+            c.exec("alter table pgmq.mine add column by_hand int").await;
+            c.output();
+            assert_eq!(c.dry_run().await, 1);
+            assert!(c.peek().contains("by_hand") && !c.peek().contains("q_orders"), "{}", c.peek());
+            c.exec("alter table pgmq.mine drop column by_hand; create table pgmq.twice (id int primary key)").await;
+            c.file("20991231000000_twice.sql", "create table pgmq.twice (id int primary key);");
+            c.output();
+            assert_eq!(c.dry_run().await, 1);
+            assert_has!(c.output(), r"twice");
+            std::fs::remove_file(c.dir.join("migrations/20991231000000_twice.sql")).unwrap();
+            c.exec("drop table pgmq.twice").await;
+            c.schema("create extension pgmq; create table pgmq.mine (id int primary key, note text); select pgmq.create('filed'); create table tags (id int primary key);");
+            assert_eq!(c.db_push().await, 0, "{}", c.peek());
+            c.exec("insert into tags values (1); insert into pgmq.mine values (1, 'kept')").await;
+            assert_eq!(create(&mut c, "more", &[]).await, 0, "{}", c.peek());
+            assert_eq!(c.dev().await, 0, "{}", c.peek());
+            assert_eq!(c.rows("select concat((select count(*) from tags), (select count(*) from pgmq.mine where note = 'kept')) as n").await[0].text("n"), "11");
+            // One registered as the extension's is no table of the files' either.
+            assert_eq!(tables(&c).await, if registers { "mine,q_orders" } else { "mine,q_filed,q_orders" });
+            c.schema("create extension pgmq; create table tags (id int primary key);");
+            let dropped: &[&str] = if registers { &["pgmq.mine"] } else { &["pgmq.mine", "pgmq.q_filed"] };
+            assert_eq!(create(&mut c, "gone", dropped).await, 0, "{}", c.peek());
+            assert_eq!(c.dev().await, 0, "{}", c.peek());
+            assert_eq!(tables(&c).await, "q_orders");
+
+            // A queue a view reads is written, with the view, and no other.
+            let mut d = with_extension().await;
+            d.exec("create extension pgmq").await;
+            if !registers {
+                d.exec("select pgmq.create('orders'); select pgmq.create('late'); create view depth as select count(*) as n from pgmq.q_orders").await;
+                assert_eq!(d.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", d.peek());
+                let schema = std::fs::read_to_string(d.dir.join("schema.sql")).unwrap();
+                assert!(schema.contains("q_orders") && !schema.contains("q_late"), "{schema}");
+                assert_eq!(d.status().await, 0, "{}", d.peek());
+            }
+            p.exec(&format!("copy (select 1) to program 'cat > /dev/null; rm -r {dir}'")).await;
         }
     }
 

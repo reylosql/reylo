@@ -562,12 +562,6 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         }
     }
 
-    let mut extensions_own: BTreeSet<String> = BTreeSet::new();
-    if platform.is_none() && !db.is_dsql() {
-        extensions_own.extend(db.rows(&crate::catalog::pg_extension_tables()).await?.iter().map(|r| r.text("name").to_string()));
-    }
-    let at_run_time = |name: &str| extensions_own.contains(name).then(|| super::EXTENSIONS.to_string());
-
     // Sequences not owned by an identity column; the column a sequence is owned by is an object
     // of its own, made after the column.
     for r in db
@@ -609,7 +603,6 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             def: options.clone(),
             create: vec![format!("create sequence {name} {options}")],
             drop: vec![format!("drop sequence {name}")],
-            extra: at_run_time(&name).into_iter().collect(),
             change: Change::Alter { blocks: false },
             ..Object::default()
         });
@@ -1322,7 +1315,6 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         // Its columns and constraints are carried, not compared: each is compared as itself.
         if object_kind == Kind::Table {
             extra.extend(table_columns.drain(..));
-            extra.extend(at_run_time(&name).filter(|_| kind != "f"));
             extra.extend(constraint_lines.remove(&rel).unwrap_or_default());
         }
         // A table's own properties change in place, and so does a composite type's order of
@@ -1771,9 +1763,6 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             kind: Some(Kind::Policy),
             owner,
             inline: r.flag("script_made"),
-            // The comparison never reads one on an extension's table, so a plan can't tell that the
-            // project took it out of its files.
-            extra: r.flag("extensions").then(|| super::ENVIRONMENTS.to_string()).into_iter().collect(),
             create: vec![format!("create policy {name} on {rel} {def}")],
             drop: vec![format!("drop policy {name} on {rel}")],
             def,

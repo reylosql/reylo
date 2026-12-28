@@ -75,10 +75,6 @@ pub enum Kind {
 /// it leaves where the target doesn't name it.
 pub const ENVIRONMENTS: &str = "may be the environment's";
 
-/// An `extra` line of a table or a sequence an extension may have made at run time
-/// ([`crate::catalog::pg_extension_tables`]), which is data where the files don't make it.
-pub const EXTENSIONS: &str = "may be made at run time by an extension";
-
 /// An `extra` line of a revoke of what an object is given as it is made (by its owner's default
 /// privileges), which stands for nothing on an object already there: made and dropped only with
 /// its owner. Its `after` names what gives the privilege.
@@ -808,13 +804,6 @@ fn parent_of(o: &Object) -> Option<String> {
 pub fn comparable(current: &mut Schema, target: &mut Schema) {
     without_extra_children(target, current);
     without_extra_children(current, target);
-    // One another object uses, as a view that reads a queue does, is named by that object's SQL.
-    let tables = extension_tables(target, current);
-    let links = Links::of(target);
-    let theirs: BTreeSet<&str> = tables.iter().flat_map(|id| links.with_owned(id)).collect();
-    let used = |id: &str| links.with_owned(id).iter().any(|o| links.dependents.get(o).into_iter().flatten().any(|d| !theirs.contains(d)));
-    let unused: Vec<String> = tables.iter().filter(|id| !used(id)).cloned().collect();
-    without(target, &unused);
     let validity = |def: &str| def.split_once(postgres::PARTITIONED_INVALID).map_or(def.len(), |(head, _)| head.len());
     for (id, theirs) in target.objects.iter_mut().filter(|(_, o)| o.kind == Some(Kind::Index)) {
         let Some(ours) = current.objects.get(id) else { continue };
@@ -866,22 +855,12 @@ pub fn without_extra_children(schema: &mut Schema, reference: &Schema) {
         }
         extra.extend(more);
     }
-    without(schema, &extra);
-}
-
-/// The tables and sequences of `live` an extension may have made ([`EXTENSIONS`]) that `reference` lacks.
-fn extension_tables(live: &Schema, reference: &Schema) -> Vec<String> {
-    live.objects.values().filter(|o| o.extra.iter().any(|l| l == EXTENSIONS) && !reference.objects.contains_key(&o.id)).map(|o| o.id.clone()).collect()
-}
-
-/// Takes the objects `ids` names out of `schema`, with what they own.
-fn without(schema: &mut Schema, ids: &[String]) {
-    if ids.is_empty() {
+    if extra.is_empty() {
         return;
     }
     let gone: Vec<String> = {
         let links = Links::of(schema);
-        ids.iter().flat_map(|id| links.with_owned(id)).map(String::from).collect()
+        extra.iter().flat_map(|id| links.with_owned(id)).map(String::from).collect()
     };
     for o in gone {
         schema.objects.remove(&o);
@@ -923,11 +902,6 @@ pub fn table_renames(from: &Schema, to: &Schema, stated: &[(String, String)], dr
     }
     let stays: Vec<String> = from.objects.values().filter(|o| o.kind == Some(Kind::Table) && to.objects.contains_key(&o.id)).map(|o| o.id.clone()).collect();
     let mut out: Vec<(String, String, bool)> = stated.iter().filter(|(o, n)| gone.contains(o) && come.contains(n)).map(|(o, n)| (o.clone(), n.clone(), true)).collect();
-    // Every queue of pgmq's has the same columns: one the app made is never guessed to be a new one's old name.
-    if from.live {
-        let made = extension_tables(from, to);
-        gone.retain(|id| !made.contains(id));
-    }
     let bare = |id: &str| table_parts(id).pop().unwrap_or_default();
     let (links_from, links_to) = (Links::of(from), Links::of(to));
     let shape = |links: &Links, id: &str, swaps: &[(String, String)]| -> (String, Vec<(String, String)>) {
@@ -1310,10 +1284,8 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
     left.extend(from.objects.values().filter(|o| from.live && o.id.starts_with("default privileges ") && !to.objects.contains_key(&o.id)).map(|o| o.id.clone()));
     // So is a privilege on what an extension made that the target doesn't name: an extension the
     // environment provides is copied into a shadow as it is made, with none of the privileges the
-    // environment has granted or revoked on it since. And so is a policy on an extension's table.
+    // environment has granted or revoked on it since.
     left.extend(from.objects.values().filter(|o| from.live && o.extra.iter().any(|l| l == ENVIRONMENTS) && !to.objects.contains_key(&o.id)).map(|o| o.id.clone()));
-    // A table an extension made at run time is data too (pgmq's queues).
-    left.extend(extension_tables(from, to).iter().filter(|_| from.live).flat_map(|id| links_from.with_owned(id)).map(String::from));
     // So is an extension of the live database the target doesn't have (one a platform installs, as
     // Supabase's `pgcrypto`), with what belongs to it (pg_cron's policies) and the schema it is in where
     // the target lacks that too: a plan from a live database never drops one. A migration that means to
