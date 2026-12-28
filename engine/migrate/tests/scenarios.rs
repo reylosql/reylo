@@ -10786,10 +10786,6 @@ mod adversarial {
             a.schema(&format!("{schema}\ncreate table tags (id int primary key);"));
             assert_eq!(a.db_push().await, 0, "{}", a.peek());
             kept(&a).await;
-            // So does a project whose files leave the extension out.
-            a.schema("create table users (id int primary key); create table teams (id int primary key); create table tags (id int primary key, name text);");
-            assert_eq!(a.db_push().await, 0, "{}", a.peek());
-            kept(&a).await;
             // Another change made by hand is reported alone.
             a.schema(&schema);
             a.exec("alter table users add column by_hand int").await;
@@ -10806,14 +10802,18 @@ mod adversarial {
             assert_has!(a.output(), r"ahead of the migrations");
             assert_eq!(tables(&a).await, "");
 
-            // Where the files don't make the extension, a reset leaves it, with a queue it keeps as its own.
-            // A wipe empties each table a reset would drop.
+            // Where the files don't make the extension, a push leaves its queues too, and a reset leaves it,
+            // with a queue it keeps as its own. A wipe empties each table a reset would drop.
             let mut b = with_extension().await;
             b.exec("create extension pgmq").await;
             b.schema("create table users (id int primary key);");
             assert_eq!(create(&mut b, "users", &[]).await, 0, "{}", b.peek());
             assert_eq!(b.dev().await, 0, "{}", b.peek());
             b.exec("select pgmq.create('orders'); insert into pgmq.q_orders (body) values ('{}'), ('{}')").await;
+            b.schema("create table users (id int primary key, name text);");
+            assert_eq!(b.db_push().await, 0, "{}", b.peek());
+            assert_eq!(b.rows("select count(*) as n from pgmq.q_orders").await[0].text("n"), "2");
+            b.schema("create table users (id int primary key);");
             b.output();
             assert_eq!(b.run(async |o, log| reylo_migrate::db_wipe(o, false, log).await).await, 0, "{}", b.peek());
             assert_has!(b.output(), if registers { r"every row of 1 table on .*none had rows" } else { r"every row of 2 tables on .*1 had rows" });
