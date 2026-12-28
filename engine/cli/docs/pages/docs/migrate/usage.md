@@ -253,7 +253,7 @@ $ reylo migrate history push --url $PROD_URL
 
 Reylo leaves the old tool's history table out of both files and every comparison. Drop it once nothing reads it:
 
-**Prisma Migrate**:
+**Prisma 7**:
 
 ```sql
 drop table if exists _prisma_migrations;
