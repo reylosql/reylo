@@ -489,6 +489,8 @@ fn selected_features(features: &[&str]) -> Features {
         mac_address: has("mac_address"),
         bit_vec: has("bit-vec"),
         sqlx_0_8: has("sqlx_0_8"),
+        // The files `reylo generate:rust-sqlx` and a build script write run on sqlx.
+        drivers: crate::Drivers::Sqlx,
         decimals: if has("rust_decimal") {
             Some(Decimals::RustDecimal)
         } else if has("bigdecimal") {

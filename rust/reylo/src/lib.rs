@@ -21,12 +21,18 @@ pub mod migrate;
 pub use reylo_macros::migrate;
 
 mod enums;
+#[cfg(any(feature = "sqlx_0_9", feature = "sqlx_0_8"))]
 mod exact;
+#[cfg(any(feature = "sqlx_0_9", feature = "sqlx_0_8"))]
 mod structured;
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", any(feature = "sqlx_0_9", feature = "sqlx_0_8")))]
 mod pg_binary;
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", any(feature = "sqlx_0_9", feature = "sqlx_0_8")))]
 mod pg_codecs;
+#[cfg(feature = "tokio_postgres_0_7")]
+mod tokio_pg;
+#[cfg(all(feature = "sqlx_0_9", feature = "tokio_postgres_0_7"))]
+mod drivers;
 #[cfg(feature = "mysql")]
 mod mysql_types;
 #[cfg(all(feature = "postgres", feature = "pgvector"))]
@@ -36,12 +42,27 @@ mod network;
 #[cfg(feature = "jiff")]
 mod jiff_codec;
 pub use enums::{Covers, Enum, EnumId, HasLabel, HasLabels, Label, Labels, UnexpectedRow};
+#[cfg(any(feature = "sqlx_0_9", feature = "sqlx_0_8"))]
 pub use exact::Exact;
+#[cfg(feature = "tokio_postgres_0_7")]
+pub use tokio_pg::{Connection, Error, Prepared};
+/// tokio-postgres, and the macros whose queries run on it: `reylo::tokio_postgres::query!` and
+/// `#[reylo::tokio_postgres::sql]`, as `reylo::query!` and `#[reylo::sql]` run on sqlx.
+#[cfg(feature = "tokio_postgres_0_7")]
+pub mod tokio_postgres {
+    #[cfg(feature = "macros")]
+    pub use reylo_macros::{query_tokio_postgres as query, sql_tokio_postgres as sql};
+    pub use ::tokio_postgres::*;
+}
 
 #[cfg(all(feature = "sqlx_0_9", feature = "sqlx_0_8"))]
 compile_error!("reylo's sqlx_0_9 and sqlx_0_8 features are both on: turn on the one of the sqlx the crate runs on, with `default-features = false` for sqlx_0_8");
-#[cfg(not(any(feature = "sqlx_0_9", feature = "sqlx_0_8")))]
-compile_error!("reylo needs the feature of the sqlx the crate runs on: sqlx_0_9 (a default feature) or sqlx_0_8");
+#[cfg(not(any(feature = "sqlx_0_9", feature = "sqlx_0_8", feature = "tokio_postgres_0_7")))]
+compile_error!("reylo needs the feature of the driver the crate runs on: sqlx_0_9 (a default feature), sqlx_0_8 or tokio_postgres_0_7");
+#[cfg(all(feature = "sqlx_0_8", feature = "tokio_postgres_0_7"))]
+compile_error!("reylo's tokio_postgres_0_7 feature runs beside sqlx 0.9 alone: turn sqlx_0_8 off");
+#[cfg(all(feature = "migrate", not(any(feature = "sqlx_0_9", feature = "sqlx_0_8"))))]
+compile_error!("reylo::migrate!() runs on sqlx: turn the migrate feature off, or a sqlx feature on");
 #[cfg(all(feature = "sqlx_0_8", feature = "sqlite"))]
 compile_error!("reylo's sqlite feature runs on sqlx 0.9 alone: sqlx 0.8's SQLite links libsqlite3-sys 0.30, and the macro's SQLite client a newer one, which Cargo cannot build beside it");
 
@@ -53,8 +74,9 @@ pub use sqlx;
 #[cfg(all(feature = "sqlx_0_8", not(feature = "sqlx_0_9")))]
 pub use sqlx08 as sqlx;
 
-#[doc(hidden)]
-pub mod __private {
+/// sqlx's half of what the expansion names, which `__private` re-exports.
+#[cfg(any(feature = "sqlx_0_9", feature = "sqlx_0_8"))]
+mod on_sqlx {
     use crate::sqlx;
     use futures_util::TryStreamExt;
 
@@ -118,72 +140,6 @@ pub mod __private {
         row.try_get(index)
     }
 
-    /// Whether a value of the enum of `a_type` and `a_labels` casts into the enum of `b_type` and
-    /// `b_labels`, in a constant: a Postgres enum type's into the same type with the same values in
-    /// the same order, and a list's (no type) into any enum that has each of its values.
-    pub const fn casts_into(a_type: &str, a_labels: &[&str], b_type: &str, b_labels: &[&str]) -> bool {
-        if !a_type.is_empty() {
-            return same_enum(a_type, a_labels, b_type, b_labels);
-        }
-        let mut i = 0;
-        while i < a_labels.len() {
-            let mut j = 0;
-            while j < b_labels.len() && !same_str(a_labels[i], b_labels[j]) {
-                j += 1;
-            }
-            if j == b_labels.len() {
-                return false;
-            }
-            i += 1;
-        }
-        true
-    }
-
-    /// FNV-1a over a value's text and a zero byte: the value as a type, `reylo::Label`. A module written
-    /// since 0.14 holds the number, as `reylo-build` computes it.
-    pub const fn label_hash(label: &str) -> u64 {
-        let bytes = label.as_bytes();
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut i = 0;
-        while i <= bytes.len() {
-            hash ^= if i < bytes.len() { bytes[i] as u64 } else { 0 };
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-            i += 1;
-        }
-        hash
-    }
-
-    /// Whether two enums are the same database enum, in a constant: the same type, and the same
-    /// values in the same order.
-    const fn same_enum(a_type: &str, a_labels: &[&str], b_type: &str, b_labels: &[&str]) -> bool {
-        if !same_str(a_type, b_type) || a_labels.len() != b_labels.len() {
-            return false;
-        }
-        let mut i = 0;
-        while i < a_labels.len() {
-            if !same_str(a_labels[i], b_labels[i]) {
-                return false;
-            }
-            i += 1;
-        }
-        true
-    }
-
-    const fn same_str(a: &str, b: &str) -> bool {
-        let (a, b) = (a.as_bytes(), b.as_bytes());
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut i = 0;
-        while i < a.len() {
-            if a[i] != b[i] {
-                return false;
-            }
-            i += 1;
-        }
-        true
-    }
-
     /// A column's value as one of an enum's variants, or the error that names the column and the
     /// value, which is no value of the enum.
     pub fn from_label<T: crate::Enum>(label: &str, column: &str) -> sqlx::Result<T> {
@@ -194,7 +150,7 @@ pub mod __private {
     }
 
     #[cfg(feature = "uuid")]
-    pub use ::uuid::Uuid;
+    use ::uuid::Uuid;
 
     /// What a column that holds a UUID is read as before it is one ([`uuid`]).
     #[cfg(feature = "uuid")]
@@ -288,6 +244,90 @@ pub mod __private {
     /// The statement's rows, each decoded as it arrives.
     pub fn rows<'e, R: Send + 'e, T: Send + 'e>(rows: BoxStream<'e, sqlx::Result<R>>, decode: fn(&R) -> sqlx::Result<T>) -> BoxStream<'e, sqlx::Result<T>> {
         Box::pin(rows.and_then(move |row| std::future::ready(decode(&row))))
+    }
+}
+
+#[doc(hidden)]
+pub mod __private {
+    #[cfg(any(feature = "sqlx_0_9", feature = "sqlx_0_8"))]
+    pub use crate::on_sqlx::*;
+    /// tokio-postgres's half of what the expansion names.
+    #[cfg(feature = "tokio_postgres_0_7")]
+    pub mod tokio {
+        pub use crate::tokio_pg::{affected, at_most_one, exactly_one, get, many, stream, unknown_array, Arg, Array, JsonArg, Label};
+        pub use ::tokio_postgres::types::{Json, Type};
+        pub use futures_core::stream::BoxStream;
+        pub use ::tokio_postgres::Row;
+    }
+    #[cfg(feature = "uuid")]
+    pub use ::uuid::Uuid;
+    #[cfg(all(feature = "sqlx_0_9", feature = "tokio_postgres_0_7"))]
+    pub use crate::drivers::{OnSqlx, OnTokioPostgres, Run};
+
+    /// Whether a value of the enum of `a_type` and `a_labels` casts into the enum of `b_type` and
+    /// `b_labels`, in a constant: a Postgres enum type's into the same type with the same values in
+    /// the same order, and a list's (no type) into any enum that has each of its values.
+    pub const fn casts_into(a_type: &str, a_labels: &[&str], b_type: &str, b_labels: &[&str]) -> bool {
+        if !a_type.is_empty() {
+            return same_enum(a_type, a_labels, b_type, b_labels);
+        }
+        let mut i = 0;
+        while i < a_labels.len() {
+            let mut j = 0;
+            while j < b_labels.len() && !same_str(a_labels[i], b_labels[j]) {
+                j += 1;
+            }
+            if j == b_labels.len() {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// FNV-1a over a value's text and a zero byte: the value as a type, `reylo::Label`. A module written
+    /// since 0.14 holds the number, as `reylo-build` computes it.
+    pub const fn label_hash(label: &str) -> u64 {
+        let bytes = label.as_bytes();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut i = 0;
+        while i <= bytes.len() {
+            hash ^= if i < bytes.len() { bytes[i] as u64 } else { 0 };
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+            i += 1;
+        }
+        hash
+    }
+
+    /// Whether two enums are the same database enum, in a constant: the same type, and the same
+    /// values in the same order.
+    const fn same_enum(a_type: &str, a_labels: &[&str], b_type: &str, b_labels: &[&str]) -> bool {
+        if !same_str(a_type, b_type) || a_labels.len() != b_labels.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < a_labels.len() {
+            if !same_str(a_labels[i], b_labels[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    const fn same_str(a: &str, b: &str) -> bool {
+        let (a, b) = (a.as_bytes(), b.as_bytes());
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < a.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 
     /// Whether two texts are the same, in a constant: a module `reylo generate:rust-sqlx` wrote

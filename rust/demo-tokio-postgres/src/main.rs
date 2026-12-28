@@ -1,0 +1,302 @@
+//! Queries on tokio-postgres, against a live Postgres loaded with schema.sql: each type and row count
+//! the slice covers, on a client, a transaction and a pool's client, then what reaches the server in
+//! which order when queries are polled together. With the `both` feature, the same queries on sqlx too.
+//!
+//! `DATABASE_URL=… cargo run -p demo-tokio-postgres --features live`
+
+#[cfg(not(feature = "both"))]
+use reylo::tokio_postgres::{query, sql};
+#[cfg(feature = "both")]
+use reylo::{query, sql};
+
+#[cfg(not(feature = "both"))]
+use futures_util::TryStreamExt;
+use futures_util::{FutureExt, poll};
+use std::pin::pin;
+use std::time::Duration;
+use tokio_postgres::{Client, NoTls};
+
+#[sql("select small, big, ratio, single, live, name, code, fixed, note, raw, token, mood, moods, kind, status, tags, counts, contact, contacts, doc, plain, json_build_object('id', id, 'mood', mood) as built from things where id = :id")]
+mod get_thing {}
+
+#[sql("select id from things where mood = :mood and kind is not distinct from :kind and mood = any(:moods) and status = :status and name = any(:names) and doc @> :doc and token = :token and code = :code and fixed = :fixed")]
+mod find_things {}
+
+#[sql("select id, mood from things order by id")]
+mod list_things {}
+
+#[sql("select count(*) as n from things")]
+mod count_things {}
+
+#[sql("update things set note = :note, contact = :contact where id = :id")]
+mod set_note {}
+
+#[sql("select body from note where id = :id")]
+mod read_note {}
+
+/// The crate's own types for a field and a parameter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Feeling {
+    Ok,
+    Sad,
+}
+#[sql("select id, mood from things where mood = :mood")]
+mod own_types {
+    pub struct Row {
+        pub mood: crate::Feeling,
+    }
+    pub struct Params {
+        pub mood: crate::Feeling,
+    }
+}
+
+type Failure = Box<dyn std::error::Error>;
+
+fn url() -> String {
+    std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo's database")
+}
+
+async fn connect(url: &str) -> Result<Client, tokio_postgres::Error> {
+    let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
+    tokio::spawn(connection);
+    Ok(client)
+}
+
+/// As the role row-level security holds to its tenant.
+async fn connect_app() -> Result<Client, Failure> {
+    let mut config: tokio_postgres::Config = url().parse()?;
+    config.user("demo_app");
+    let (client, connection) = config.connect(NoTls).await?;
+    tokio::spawn(connection);
+    Ok(client)
+}
+
+/// Generic over what it is given, as a crate's own function is.
+async fn thing<C: tokio_postgres::GenericClient + Sync>(db: &C, id: i32) -> Result<Option<get_thing::Row>, reylo::Error> {
+    get_thing::Query { id }.run(db).await
+}
+
+async fn types(client: &mut Client) -> Result<(), Failure> {
+    let row = thing(&*client, 1).await?.expect("the row");
+    assert_eq!((row.small, row.big, row.ratio, row.single, row.live), (2, 9007199254740993, 1.5, 0.25, true));
+    assert_eq!((&*row.name, &*row.code, &*row.fixed, row.note.as_deref(), &*row.raw), ("ada", "a1", "ab  ", None, &[0u8, 255][..]));
+    assert_eq!((row.token.as_u128(), row.mood, row.kind), (1, get_thing::Mood::Ok, Some(get_thing::ResourceKind::BOOK)));
+    assert_eq!((row.moods, row.status), (vec![Some(get_thing::Mood::Ok), Some(get_thing::Mood::Sad)], get_thing::Status::Draft));
+    assert_eq!((row.tags, row.counts), (vec![Some("x".to_string()), None], vec![Some(1), Some(2)]));
+    assert_eq!((&*row.contact, row.contacts), ("a@x", vec![Some("a@x".to_string()), Some("b@y".to_string())]));
+    assert_eq!((row.doc, row.plain), (serde_json::json!({"n": 1}), serde_json::json!([1])));
+    assert_eq!(row.built.0.id, 1);
+
+    let found = find_things::Query {
+        mood: find_things::Mood::Ok,
+        kind: find_things::ResourceKind::BOOK,
+        moods: vec![find_things::Mood::Ok, find_things::Mood::Sad],
+        status: find_things::Status::Draft,
+        names: vec!["ada".into(), "zed".into()],
+        doc: serde_json::json!({"n": 1}),
+        token: uuid::Uuid::from_u128(1),
+        code: "a1",
+        fixed: "ab",
+    };
+    assert_eq!(found.run(&*client).await?.iter().map(|r| r.id).collect::<Vec<_>>(), [1]);
+    assert_eq!(own_types::Query { mood: Feeling::Sad }.run(&*client).await?.iter().map(|r| (r.id, r.mood)).collect::<Vec<_>>(), [(2, Feeling::Sad)]);
+
+    // Each row count: none or one, one, many, many as a stream, and what a write changed.
+    assert!(thing(&*client, 9).await?.is_none());
+    assert_eq!(count_things::Query.run(&*client).await?.n, 2);
+    assert_eq!(list_things::Query.run(&*client).await?.len(), 2);
+    // `.stream()` stays on sqlx where both drivers are on.
+    #[cfg(not(feature = "both"))]
+    assert_eq!(list_things::Query.stream(&*client).try_collect::<Vec<_>>().await?.len(), 2);
+    let id = 2;
+    assert_eq!(query!("select name from things where id = :id").run(&*client).await?.map(|r| r.name).as_deref(), Some("bob"));
+    assert_eq!(query!("select id from things where tags = $1", vec!["x".to_string()]).run(&*client).await?.len(), 0);
+
+    // On a transaction, rolled back.
+    let tx = client.transaction().await?;
+    assert_eq!(set_note::Query { note: Some("new"), contact: "c@x", id: 1 }.run(&tx).await?, 1);
+    assert_eq!(thing(&tx, 1).await?.and_then(|r| r.note).as_deref(), Some("new"));
+    tx.rollback().await?;
+    assert_eq!(thing(&*client, 1).await?.and_then(|r| r.note), None);
+    // The domain's check is the database's, and its error the driver's.
+    let refused = set_note::Query { note: None, contact: "nobody", id: 1 }.run(&*client).await.unwrap_err();
+    assert!(matches!(&refused, reylo::Error::Postgres(e) if e.code() == Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION)), "{refused}");
+    println!("types and row counts: ok");
+    Ok(())
+}
+
+async fn pool() -> Result<(), Failure> {
+    let mut config = deadpool_postgres::Config::new();
+    config.url = Some(url());
+    let pool = config.create_pool(Some(deadpool_postgres::Runtime::Tokio1), NoTls)?;
+    let mut client = pool.get().await?;
+    assert_eq!(count_things::Query.run(&**client).await?.n, 2);
+    let tx = client.transaction().await?;
+    assert_eq!(count_things::Query.run(&*tx).await?.n, 2);
+    tx.commit().await?;
+    // The pool's own statement cache, for a query whose statement is worth keeping.
+    let statement = client.prepare_cached(count_things::SQL).await?;
+    assert_eq!(count_things::Query.run(&reylo::Prepared::new(&**client, &statement)).await?.n, 2);
+    println!("deadpool-postgres: ok");
+    Ok(())
+}
+
+/// What reaches the server in which order when a query is polled between a `begin` and a `commit`.
+async fn order() -> Result<(), Failure> {
+    let set = |tenant: i32| format!("begin; set local app.tenant = '{tenant}'");
+
+    // Reylo's, with nothing prepared, on a connection's first use: sent between them.
+    let client = connect_app().await?;
+    let begin = set(7);
+    let query = read_note::Query { id: 1 };
+    let (begun, note, done) = tokio::join!(client.batch_execute(&begin), query.run(&client), client.batch_execute("commit"));
+    begun?;
+    done?;
+    assert_eq!(note?.expect("tenant 7 sees its note").body, "seven's");
+    println!("join!, Reylo's .run(): tenant 7 reads its own note");
+
+    // The plain driver, given the statement's text: it prepares first, and the values go after the
+    // commit, where no tenant is set.
+    let (begun, note, done) = tokio::join!(client.batch_execute(&begin), client.query_opt(read_note::SQL, &[&1i32]), client.batch_execute("commit"));
+    begun?;
+    done?;
+    assert!(note?.is_none(), "it ran inside the transaction");
+    println!("join!, client.query_opt(text): ran after the commit, with no tenant, and found nothing");
+
+    // Two tenants' reads queued on one connection: the late one runs in the other's transaction.
+    let other = set(8);
+    let (_, note, _, _, _) = tokio::join!(
+        client.batch_execute(&begin),
+        async {
+            // Tenant 7 asks for note 2, which is tenant 8's.
+            client.query_opt(read_note::SQL, &[&2i32]).await
+        },
+        client.batch_execute("commit"),
+        client.batch_execute(&other),
+        async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            client.batch_execute("commit").await
+        },
+    );
+    assert_eq!(note?.expect("the late read").get::<_, &str>(0), "eight's");
+    println!("join!, client.query_opt(text), two tenants queued: tenant 7's read returned tenant 8's note");
+    let stolen = read_note::Query { id: 2 };
+    let (_, note, _, _, _) = tokio::join!(
+        client.batch_execute(&begin),
+        stolen.run(&client),
+        client.batch_execute("commit"),
+        client.batch_execute(&other),
+        async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            client.batch_execute("commit").await
+        },
+    );
+    assert!(note?.is_none());
+    println!("join!, Reylo's .run(), two tenants queued: tenant 7's read found nothing");
+
+    // Sent whole on the first poll: polled once, then left alone while a commit is sent after it.
+    let query = read_note::Query { id: 1 };
+    let mut begun = pin!(client.batch_execute(&begin));
+    assert!(poll!(begun.as_mut()).is_pending());
+    let mut read = pin!(query.run(&client));
+    assert!(poll!(read.as_mut()).is_pending());
+    client.batch_execute("commit").await?;
+    begun.await?;
+    assert_eq!(read.await?.expect("sent before the commit").body, "seven's");
+    println!("polled once, then a commit awaited: still inside the transaction");
+    Ok(())
+}
+
+/// What goes wrong when it is used carelessly, each shown rather than told.
+async fn careless() -> Result<(), Failure> {
+    // A setup whose text does not parse never begins a transaction, and the write after it is kept.
+    let client = connect_app().await?;
+    let line = "written with no transaction".to_string();
+    let write = query!("insert into audit values (0, $1)", &line);
+    let (begun, wrote, rolled) = tokio::join!(client.batch_execute("begin; set local app.tenant = "), write.run(&client), client.batch_execute("rollback"));
+    assert!(begun.is_err());
+    assert_eq!(wrote?, 1);
+    rolled?;
+    assert_eq!(client.query_one("select count(*) from audit", &[]).await?.get::<_, i64>(0), 1);
+    println!("careless: a begin that fails to parse leaves the write outside any transaction, kept though a rollback followed");
+
+    // A setup that fails as it runs does begin one, and the query is refused.
+    let query = read_note::Query { id: 1 };
+    let (begun, note, _) = tokio::join!(client.batch_execute("begin; select 1 / 0"), query.run(&client), client.batch_execute("commit"));
+    assert!(begun.is_err());
+    let refused = note.unwrap_err();
+    assert!(matches!(&refused, reylo::Error::Postgres(e) if e.code() == Some(&tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION)), "{refused}");
+    println!("careless: a begin whose setup fails as it runs has the query refused");
+
+    // A commit of a transaction a statement failed in rolls it back, and reports no error.
+    let (_, failed, committed) = tokio::join!(client.batch_execute("begin"), client.batch_execute("select 1 / 0"), client.batch_execute("commit"));
+    assert!(failed.is_err() && committed.is_ok());
+    println!("careless: the commit of a failed transaction rolls back and returns Ok");
+
+    // Another task on the same client lands inside the transaction.
+    let begin = "begin; set local app.tenant = '7'";
+    let (_, other, _) = tokio::join!(client.batch_execute(begin), async { read_note::Query { id: 1 }.run(&client).await }, client.batch_execute("commit"));
+    assert!(other?.is_some());
+    println!("careless: a query another task runs on the shared client reads as the transaction's tenant");
+
+    // A dropped write has still been sent.
+    let line = "dropped".to_string();
+    let _ = query!("insert into audit values (0, $1)", &line).run(&client).now_or_never();
+    assert_eq!(client.query_one("select count(*) from audit where line = 'dropped'", &[]).await?.get::<_, i64>(0), 1);
+    println!("careless: a write dropped after its first poll is still done");
+    Ok(())
+}
+
+/// Many rows with an enum column, on a connection that has not looked the enum up: the driver waits
+/// for the lookup's answer behind rows it does not read (rust-postgres/rust-postgres#1420).
+async fn enum_rows() -> Result<(), Failure> {
+    for rows in [10i32, 100, 1_000, 10_000] {
+        let client = connect(&url()).await?;
+        let query = query!("select mood, repeat('x', 100) as pad from things, generate_series(1, $1::int) where things.id = 1", rows);
+        let read = tokio::time::timeout(Duration::from_secs(5), query.run(&client)).await;
+        println!("an enum column and {rows} rows of 100 bytes, first use on a connection: {}", match read { Ok(r) => format!("{} rows", r?.len()), Err(_) => "HANGS".into() });
+        let client = connect(&url()).await?;
+        count_moods(&client).await?;
+        let query = query!("select mood, repeat('x', 100) as pad from things, generate_series(1, $1::int) where things.id = 1", rows);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), query.run(&client)).await??.len(), rows as usize);
+    }
+    println!("the same once one small read has looked the enum up: every row, at each size");
+    Ok(())
+}
+
+async fn count_moods(client: &Client) -> Result<(), reylo::Error> {
+    list_things::Query.run(client).await.map(drop)
+}
+
+/// The same queries on sqlx, in the crate that has both drivers on.
+#[cfg(feature = "both")]
+async fn both() -> Result<(), Failure> {
+    async fn count<'e, E: sqlx::PgExecutor<'e>>(db: E) -> sqlx::Result<i64> {
+        Ok(count_things::Query.run(db).await?.n)
+    }
+    let pool = sqlx::PgPool::connect(&url()).await?;
+    assert_eq!(get_thing::Query { id: 1 }.run(&pool).await?.expect("the row").built.0.id, 1);
+    assert_eq!(count(&pool).await?, 2);
+    let mut tx = pool.begin().await?;
+    assert_eq!(count(&mut *tx).await?, 2);
+    assert_eq!(set_note::Query { note: None, contact: "a@x", id: 1 }.run(&mut *tx).await?, 1);
+    let id = 2;
+    assert_eq!(query!("select name from things where id = :id").run(&mut *tx).await?.map(|r| r.name).as_deref(), Some("bob"));
+    tx.rollback().await?;
+    // A type outside tokio-postgres's slice, which sqlx still reads.
+    assert_eq!(query!("select token::text as token, box(point(0,0), point(1,1)) as b from things where id = :id").run(&pool).await?.map(|r| r.token.is_empty()), Some(false));
+    println!("both drivers on: each query ran on a sqlx pool and transaction, and on tokio-postgres");
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Failure> {
+    let mut client = connect(&url()).await?;
+    types(&mut client).await?;
+    pool().await?;
+    order().await?;
+    careless().await?;
+    #[cfg(feature = "both")]
+    both().await?;
+    enum_rows().await
+}
