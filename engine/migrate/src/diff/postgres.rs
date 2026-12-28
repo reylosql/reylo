@@ -346,8 +346,9 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         .rows(&format!(
             "select x.oid, format('%I', x.extname) as name, format('%I', n.nspname) as schema,
               nullif(obj_description(x.oid, 'pg_extension'), (select a.comment from pg_available_extensions a where a.name = x.extname)) as comment,
-              (select a.comment from pg_available_extensions a where a.name = x.extname) as made_with
+              (select a.comment from pg_available_extensions a where a.name = x.extname) as made_with, {} as named
             from pg_extension x join pg_namespace n on n.oid = x.extnamespace where x.extname <> 'plpgsql' and {}",
+            crate::catalog::pg_names_its_schema("x", "n"),
             project_extension("x", "n")
         ))
         .await?
@@ -372,7 +373,9 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             id,
             kind: Some(Kind::Extension),
             def: r.text("schema").to_string(),
-            create: vec![format!("create extension if not exists {} with schema {}", r.text("name"), r.text("schema"))],
+            // The schema its control file names is made with it, where a platform's (Supabase's `pgmq`) is
+            // in no plan, and named here would have to exist.
+            create: vec![format!("create extension if not exists {}{}", r.text("name"), if r.flag("named") { String::new() } else { format!(" with schema {}", r.text("schema")) })],
             drop: vec![format!("drop extension {}", r.text("name"))],
             change: Change::Alter { blocks: false },
             ..Object::default()

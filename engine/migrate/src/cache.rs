@@ -84,7 +84,7 @@ pub(crate) fn hex(h: &[u8]) -> String {
 /// reader reads, or how it writes a line, changes, so that a release that leaves the reading alone
 /// leaves every stored fingerprint comparable. A test holds each edit to the reader's code to that
 /// choice.
-const READER: u32 = 28;
+const READER: u32 = 29;
 
 /// The catalog reader's part of a fingerprint.
 pub(crate) fn reader_id() -> String {
@@ -251,7 +251,8 @@ impl Cache {
     }
 
     fn lines_file(&self, key: &Hash) -> PathBuf {
-        let k = Sha256::new().part(key).part(b"lines").finish();
+        // Read with what the command leaves out of extensions' schemas, which no snapshot turns on.
+        let k = Sha256::new().part(key).part(b"lines").part(format!("{:?}", crate::exclude::extension_tables()).as_bytes()).finish();
         self.dir.join("lines").join(format!("{}.json", hex(&k[..20])))
     }
 
@@ -889,7 +890,7 @@ mod tests {
     }
 
     /// The digest of the catalog reader's code when `READER` was last set.
-    const READER_CODE: &str = "d4cbc13908e3";
+    const READER_CODE: &str = "79fb0f773be9";
 
     #[test]
     fn the_catalog_reader_keeps_its_version() {
