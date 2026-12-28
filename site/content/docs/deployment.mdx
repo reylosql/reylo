@@ -119,7 +119,14 @@ steps:
   - run: npm run typecheck
 ```
 
-```yaml title=".github/workflows/ci.yml" tab="Prisma"
+```yaml title=".github/workflows/ci.yml" tab="Prisma 8"
+steps:
+  # ...
+  - run: npx prisma db migrate
+  - run: npm run typecheck
+```
+
+```yaml title=".github/workflows/ci.yml" tab="Prisma 7"
 steps:
   # ...
   - run: npx prisma migrate deploy
