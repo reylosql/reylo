@@ -5498,16 +5498,17 @@ fn leave_tables_no_file_makes<'a>(db: &'a mut Db, opts: &'a Options) -> Boxed<'a
         let (files, _) = opts.migrations()?;
         let schema_sql = opts.schema_text()?;
         let ran: Vec<HistoryRow> = if has_history(db).await? { read_history(db).await?.into_iter().filter(|r| r.applied).collect() } else { vec![] };
-        let replays: Vec<Vec<Step>> = [
-            run_order(opts, &files).iter().map(Step::of).collect(),
-            ran.iter().map(|r| Step::migration(&r.name, &r.sql)).collect(),
-            schema_sql.iter().map(|sql| Step::script(&opts.schema_shown(), sql)).collect(),
-        ]
-        .into_iter()
-        .filter(|steps: &Vec<Step>| !steps.is_empty())
-        .collect();
-        // Nothing reaches a shadow that the command would refuse to replay.
-        if replays.is_empty() || !replay_problems(opts, &files, schema_sql.as_deref(), db.scripts()).is_empty() || !history_replay_problems(&ran, &[], db.scripts()).is_empty() {
+        // Nothing reaches a shadow that a command would refuse to replay.
+        let mut replays: Vec<Vec<Step>> = Vec::new();
+        if replay_problems(opts, &files, schema_sql.as_deref(), db.scripts()).is_empty() {
+            replays.push(run_order(opts, &files).iter().map(Step::of).collect());
+            replays.push(schema_sql.iter().map(|sql| Step::script(&opts.schema_shown(), sql)).collect());
+        }
+        if history_replay_problems(&ran, &[], db.scripts()).is_empty() {
+            replays.push(ran.iter().map(|r| Step::migration(&r.name, &r.sql)).collect());
+        }
+        replays.retain(|steps| !steps.is_empty());
+        if replays.is_empty() {
             return Ok(());
         }
         let Ok(mut server) = shadow_server(db, opts).await else { return Ok(()) };
@@ -6125,11 +6126,12 @@ enum Attempt {
 }
 
 async fn deploy_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Error> {
-    leave_extension_tables(db).await?;
     checking_drift(opts, async { with_lock!(db, opts, log, |held| deploy_locked(db, opts, log, &held)) }).await
 }
 
 async fn deploy_locked(db: &mut Db, opts: &Options, log: Log<'_>, held: &Held) -> Result<i32, Error> {
+    // Once the lock is held: the run it waited for may have made the extension.
+    leave_extension_tables(db).await?;
     // A SQLite database no lock of the run's holds (an app's own connection) takes the database's
     // write lock for the check instead. Elsewhere it would only stop the app's writes for the check's
     // length: the command line's file lock holds its runs apart, and a libSQL server's write lock,
@@ -14841,7 +14843,7 @@ async fn dev_without_shadows(db: &mut Db, opts: &Options, files: &[Migration], a
     // The fingerprint says nothing of the project's tables in an extension's schema, which may be gone,
     // or here before a migration that makes them, as db push made them.
     for schema in crate::catalog::pg_extension_schemas(db, false).await? {
-        let table = Regex::new(&format!(r"(?i)\btable\s+(if\s+(not\s+)?exists\s+)?{}\.", regex::escape(&schema))).expect("a valid pattern");
+        let table = Regex::new(&format!(r#"(?i)\btable\s+(if\s+(not\s+)?exists\s+)?"?{}"?\."#, regex::escape(schema.trim_matches('"')))).expect("a valid pattern");
         if files.iter().map(|f| f.sql.as_str()).chain(schema_sql).any(|sql| table.is_match(sql)) {
             return Ok(None);
         }

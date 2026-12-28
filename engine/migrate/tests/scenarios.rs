@@ -10771,7 +10771,7 @@ mod adversarial {
             assert_eq!(a.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", a.peek());
             assert_eq!(a.output().contains("Left out a table in an extension's schema (pgmq)"), !registers);
             let schema = std::fs::read_to_string(a.dir.join("schema.sql")).unwrap();
-            assert!(schema.contains("create extension") && !schema.contains("q_orders"), "{schema}");
+            assert!(schema.to_lowercase().contains("create extension") && !schema.contains("q_orders"), "{schema}");
             a.exec("select pgmq.create('late')").await;
             assert_eq!(a.status().await, 0, "{}", a.peek());
             assert_eq!(a.dev().await, 0, "{}", a.peek());
@@ -10842,23 +10842,21 @@ mod adversarial {
             c.output();
             assert_eq!(c.dry_run().await, 1);
             assert!(c.peek().contains("by_hand") && !c.peek().contains("q_orders"), "{}", c.peek());
+            // One here before the migration that makes it is told from the app's by that migration.
             c.exec("alter table pgmq.mine drop column by_hand; create table pgmq.twice (id int primary key)").await;
             c.file("20991231000000_twice.sql", "create table pgmq.twice (id int primary key);");
-            c.output();
-            assert_eq!(c.dry_run().await, 1);
-            assert_has!(c.output(), r"twice");
-            std::fs::remove_file(c.dir.join("migrations/20991231000000_twice.sql")).unwrap();
-            c.exec("drop table pgmq.twice").await;
-            c.schema("create extension pgmq; create table pgmq.mine (id int primary key, note text); create publication changes for table pgmq.mine; select pgmq.create('filed'); create table tags (id int primary key);");
+            assert_eq!(c.dev().await, 0, "{}", c.peek());
+            assert_has!(c.output(), r"twice\.sql  recorded: already in place");
+            c.schema("create extension pgmq; create table pgmq.twice (id int primary key); create table pgmq.mine (id int primary key, note text); create publication changes for table pgmq.mine; select pgmq.create('filed'); create table tags (id int primary key);");
             assert_eq!(c.db_push().await, 0, "{}", c.peek());
             c.exec("insert into tags values (1); insert into pgmq.mine values (1, 'kept')").await;
             assert_eq!(create(&mut c, "more", &[]).await, 0, "{}", c.peek());
             assert_eq!(c.dev().await, 0, "{}", c.peek());
             assert_eq!(c.rows("select concat((select count(*) from tags), (select count(*) from pgmq.mine where note = 'kept')) as n").await[0].text("n"), "11");
             // One registered as the extension's is no table of the files' either.
-            assert_eq!(tables(&c).await, if registers { "mine,q_orders" } else { "mine,q_filed,q_orders" });
+            assert_eq!(tables(&c).await, if registers { "mine,q_orders,twice" } else { "mine,q_filed,q_orders,twice" });
             c.schema("create extension pgmq; create publication changes; create table tags (id int primary key);");
-            let dropped: &[&str] = if registers { &["pgmq.mine"] } else { &["pgmq.mine", "pgmq.q_filed"] };
+            let dropped: &[&str] = if registers { &["pgmq.mine", "pgmq.twice"] } else { &["pgmq.mine", "pgmq.twice", "pgmq.q_filed"] };
             assert_eq!(create(&mut c, "gone", dropped).await, 0, "{}", c.peek());
             assert_eq!(c.dev().await, 0, "{}", c.peek());
             assert_eq!(tables(&c).await, "q_orders");

@@ -187,9 +187,10 @@ fn names<'a>(names: impl Iterator<Item = &'a String>) -> String {
     format!("array[{}]::text[]", names.map(|n| literal(n)).collect::<Vec<_>>().join(", "))
 }
 
-/// Whether the `pg_class` row `c` is a table, or a sequence that comes with none.
+/// Whether the `pg_class` row `c` is a table with no parent in another schema (TimescaleDB's chunks go
+/// with the project's own table, wherever it keeps them), or a sequence that comes with none.
 fn pg_table_of_its_own(c: &str) -> String {
-    format!("({c}.relkind in ('r', 'p') or {c}.relkind = 'S' and not exists (select 1 from pg_depend ed where ed.classid = 'pg_class'::regclass and ed.objid = {c}.oid and ed.refclassid = 'pg_class'::regclass and ed.deptype in ('a', 'i')))")
+    format!("({c}.relkind in ('r', 'p') and not exists (select 1 from pg_inherits ei join pg_class ep on ep.oid = ei.inhparent where ei.inhrelid = {c}.oid and ep.relnamespace <> {c}.relnamespace) or {c}.relkind = 'S' and not exists (select 1 from pg_depend ed where ed.classid = 'pg_class'::regclass and ed.objid = {c}.oid and ed.refclassid = 'pg_class'::regclass and ed.deptype in ('a', 'i')))")
 }
 
 /// The schemas extensions made for themselves, each as `format('%I')`, and where `holding`, those alone
@@ -213,12 +214,12 @@ pub(crate) async fn pg_extension_schemas(db: &mut Db, holding: bool) -> Result<V
     Ok(rows.iter().map(|r| r.text("name").to_string()).collect())
 }
 
-/// Whether the `pg_class` row `c` is an extension's member its script made, with its routines, in one
-/// transaction. One without is a table the extension took as its own as it made it (a queue before
-/// pgmq 1.6).
+/// Whether the `pg_class` row `c` is an extension's member its script made: before a routine of its, in
+/// one transaction. Another member is a table the extension took as its own as it made it (a queue
+/// before pgmq 1.6).
 fn pg_made_by_script(c: &str) -> String {
     format!(
-        "exists (select 1 from pg_depend t join pg_depend r on r.refclassid = t.refclassid and r.refobjid = t.refobjid and r.deptype = 'e' and r.classid = 'pg_proc'::regclass and r.xmin = t.xmin
+        "exists (select 1 from pg_depend t join pg_depend r on r.refclassid = t.refclassid and r.refobjid = t.refobjid and r.deptype = 'e' and r.classid = 'pg_proc'::regclass and r.xmin = t.xmin and r.cmin::text::bigint > t.cmin::text::bigint
            where t.classid = 'pg_class'::regclass and t.objid = {c}.oid and t.deptype = 'e')"
     )
 }
