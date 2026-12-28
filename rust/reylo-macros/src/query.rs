@@ -1,7 +1,7 @@
 //! What `reylo::query!`, `#[reylo::sql]` and `#[reylo::reflect]` expand to: a statement's analysis,
 //! from the project's database or its cache, as the items of `reylo-build`.
 
-use reylo_build::{Dates, Decimals, Dialect, Drivers, Networks, Options, Overrides, Partial, PartialField, RowOverride};
+use reylo_build::{Dates, Decimals, Dialect, Driver, Networks, Options, Overrides, Partial, PartialField, RowOverride};
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -9,7 +9,7 @@ use quote::{format_ident, quote};
 use syn::ext::IdentExt;
 use syn::{Item, ItemEnum, ItemMod, LitStr, UseTree};
 
-pub(crate) fn inline(input: TokenStream, drivers: Drivers) -> TokenStream {
+pub(crate) fn inline(input: TokenStream, driver: Driver) -> TokenStream {
     use syn::parse::{Parse, Parser};
     let parse = |input: syn::parse::ParseStream| {
         let sql: LitStr = input.parse()?;
@@ -18,7 +18,7 @@ pub(crate) fn inline(input: TokenStream, drivers: Drivers) -> TokenStream {
         }
         let args = input.parse_terminated(syn::Expr::parse, syn::Token![,])?;
         let (dialect, analysis) = analyze(&sql, &sql.value())?;
-        options(drivers).expression(dialect, &analysis, sql.span(), &args, query_inputs(sql.span()))
+        options(driver).expression(dialect, &analysis, sql.span(), &args, query_inputs(sql.span()))
     };
     parse.parse(input).unwrap_or_else(|e| {
         let error = e.to_compile_error();
@@ -26,13 +26,13 @@ pub(crate) fn inline(input: TokenStream, drivers: Drivers) -> TokenStream {
     }).into()
 }
 
-pub(crate) fn module(attr: TokenStream, item: TokenStream, drivers: Drivers) -> TokenStream {
+pub(crate) fn module(attr: TokenStream, item: TokenStream, driver: Driver) -> TokenStream {
     let sql = syn::parse_macro_input!(attr as LitStr);
     let module = syn::parse_macro_input!(item as ItemMod);
-    expand(&sql, module, drivers).into()
+    expand(&sql, module, driver).into()
 }
 
-fn expand(sql: &LitStr, module: ItemMod, drivers: Drivers) -> TokenStream2 {
+fn expand(sql: &LitStr, module: ItemMod, driver: Driver) -> TokenStream2 {
     let ItemMod { attrs, vis, ident, content, .. } = module;
     let Some((_, mut own)) = content else {
         return syn::Error::new(ident.span(), format!("write the module with braces, `mod {ident} {{}}`: the query's types go inside it")).to_compile_error();
@@ -46,7 +46,7 @@ fn expand(sql: &LitStr, module: ItemMod, drivers: Drivers) -> TokenStream2 {
     };
     // Where the statement cannot be typed, its error stands at the statement, and empty stand-ins
     // for the two structs keep the crate's own items in the module from adding errors of their own.
-    let body = items(sql, &overrides, drivers).unwrap_or_else(|e| {
+    let body = items(sql, &overrides, driver).unwrap_or_else(|e| {
         let error = e.to_compile_error();
         let stand_ins = reylo_build::stand_ins(&overrides);
         quote!(#error #stand_ins)
@@ -172,10 +172,10 @@ fn item_name(item: &Item) -> Option<String> {
     Some(ident.unraw().to_string())
 }
 
-fn items(sql: &LitStr, overrides: &Overrides, drivers: Drivers) -> syn::Result<TokenStream2> {
+fn items(sql: &LitStr, overrides: &Overrides, driver: Driver) -> syn::Result<TokenStream2> {
     let span = sql.span();
     let (dialect, analysis) = analyze(sql, &sql.value())?;
-    Ok(options(drivers).module(dialect, &analysis, span, overrides, false)?.tokens)
+    Ok(options(driver).module(dialect, &analysis, span, overrides, false)?.tokens)
 }
 
 /// The analysis of `text`, which the literal `at` holds: the engine's diagnostics as errors at the
@@ -214,17 +214,8 @@ fn refused<'a>(sql: &LitStr, diagnostics: impl Iterator<Item = (&'a str, usize)>
     error
 }
 
-/// The drivers `reylo::query!` and `#[reylo::sql]` run on, by reylo's features.
-pub(crate) fn drivers() -> Drivers {
-    match (cfg!(feature = "sqlx"), cfg!(feature = "tokio_postgres")) {
-        (false, true) => Drivers::TokioPostgres,
-        (true, true) => Drivers::Both,
-        (_, false) => Drivers::Sqlx,
-    }
-}
-
 /// The crates the expansion may name, as `reylo`'s features of the same names turn them on.
-fn options(drivers: Drivers) -> reylo_build::Features {
+fn options(driver: Driver) -> reylo_build::Features {
     let options = Options {
         dates: if cfg!(feature = "chrono") {
             Some(Dates::Chrono)
@@ -246,7 +237,7 @@ fn options(drivers: Drivers) -> reylo_build::Features {
         mac_address: cfg!(feature = "mac_address"),
         bit_vec: cfg!(feature = "bit-vec"),
         sqlx_0_8: cfg!(feature = "sqlx_0_8"),
-        drivers,
+        driver,
         decimals: if cfg!(feature = "rust_decimal") {
             Some(Decimals::RustDecimal)
         } else if cfg!(feature = "bigdecimal") {
@@ -389,7 +380,8 @@ fn expand_enum(at: &LitStr, mut item: ItemEnum) -> syn::Result<TokenStream2> {
 
     let ident = &item.ident;
     let trait_impl = reylo_build::enum_impl(ident, &type_name, &values);
-    let sqlx = if !drivers().sqlx() {
+    // A query on tokio-postgres reads and binds any `reylo::Enum`.
+    let sqlx = if !cfg!(feature = "sqlx") {
         quote!()
     } else if is_type {
         reylo_build::postgres_impls(ident, &type_name)

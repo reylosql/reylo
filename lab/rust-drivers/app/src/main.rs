@@ -1,14 +1,14 @@
 //! Each query once, on the driver whose feature is on.
 mod queries;
 use queries::*;
-#[cfg(feature = "sqlx")]
+#[cfg(feature = "on_sqlx")]
 use reylo::sql;
-#[cfg(not(feature = "sqlx"))]
+#[cfg(not(feature = "on_sqlx"))]
 use reylo::tokio_postgres::sql;
 
-#[cfg(feature = "sqlx")]
+#[cfg(feature = "on_sqlx")]
 type Db = sqlx::PgPool;
-#[cfg(not(feature = "sqlx"))]
+#[cfg(not(feature = "on_sqlx"))]
 type Db = tokio_postgres::Client;
 
 async fn each(db: &Db) -> Result<(), Box<dyn std::error::Error>> {
@@ -55,15 +55,15 @@ async fn each(db: &Db) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[tokio_rt::main]
+#[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let url = std::env::var("DATABASE_URL")?;
-    #[cfg(feature = "sqlx")]
+    #[cfg(feature = "on_sqlx")]
     let db = sqlx::PgPool::connect(&url).await?;
-    #[cfg(not(feature = "sqlx"))]
+    #[cfg(not(feature = "on_sqlx"))]
     let db = {
         let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
-        tokio_rt::spawn(connection);
+        tokio::spawn(connection);
         client
     };
     each(&db).await?;

@@ -21,7 +21,7 @@ fi
 
 if [ "${1:-builds}" = builds ]; then
   # What the queries' own analysis costs is the same on each driver, so it is read from the cache.
-  for driver in sqlx tokio both; do
+  for driver in ${DRIVERS:-on_sqlx on_tokio both}; do
     cargo build -q -p app --features "$driver"
     target/debug/app
   done
@@ -31,7 +31,7 @@ if [ "${1:-builds}" = builds ]; then
   since() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.2f", b - a }'; }
   median() { sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}'; }
   printf 'driver\tbuild\tseconds, median\truns\n'
-  for driver in sqlx tokio both; do
+  for driver in ${DRIVERS:-on_sqlx on_tokio both}; do
     clean=() edits=() checks=()
     export CARGO_TARGET_DIR="$PWD/target/app-$driver"
     for _ in 1 2 3; do

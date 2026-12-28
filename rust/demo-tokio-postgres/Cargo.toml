@@ -7,7 +7,7 @@ publish = false
 # Its statements are typed against the demo's database as it compiles, as demo-reylo's are.
 [features]
 live = []
-# sqlx on beside tokio-postgres, so that each query runs on whichever it is given.
+# sqlx on beside tokio-postgres, for queries written with its macros.
 both = ["reylo/sqlx_0_9", "dep:sqlx"]
 
 [[bin]]

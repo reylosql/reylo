@@ -60,8 +60,8 @@ default = ["sqlx_0_9", "postgres", "macros", "migrate"]
 # The sqlx the queries run on, one of the two: its 0.9 releases, or its 0.8 releases.
 sqlx_0_9 = ["dep:sqlx", "reylo-macros?/sqlx"]
 sqlx_0_8 = ["dep:sqlx08", "reylo-macros?/sqlx", "reylo-macros?/sqlx_0_8"]
-# tokio-postgres 0.7, for Postgres alone: in place of sqlx, or beside it, where a query runs on
-# whichever it is given.
+# tokio-postgres 0.7, for Postgres alone: in place of sqlx, or beside it, since its queries are written
+# with macros of its own, `reylo::tokio_postgres::query!` and `#[reylo::tokio_postgres::sql]`.
 tokio_postgres_0_7 = ["dep:tokio-postgres", "reylo-macros?/tokio_postgres"]
 # `reylo::query!`, `#[reylo::sql]` and `#[reylo::reflect]`, which type a statement as the crate
 # compiles: each database's feature builds its engine and client into them.

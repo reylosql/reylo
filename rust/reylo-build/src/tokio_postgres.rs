@@ -4,7 +4,6 @@
 //! (`reylo::__private::tokio`), so no enum or struct needs an impl of its own.
 
 use crate::types::{Leaf, Shape, Types};
-use crate::Drivers;
 use proc_macro2::{Ident, Literal, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use reylo_engine_core::types::{Kind, Type};
@@ -81,18 +80,17 @@ impl Types {
 impl Shape {
     /// The type the driver decodes a column of this shape into, and `v`, a value of it, as the
     /// field's own.
-    pub(crate) fn tokio_read(&self, v: TokenStream2, drivers: Drivers) -> (TokenStream2, TokenStream2) {
+    pub(crate) fn tokio_read(&self, v: TokenStream2) -> (TokenStream2, TokenStream2) {
         match self {
             Shape::Leaf { ty, enumeration: Some(_), .. } => (quote!(::reylo::__private::tokio::Label<#ty>), quote!(#v.0)),
-            Shape::Leaf { leaf: Leaf::Json(Some(inner)), .. } => (quote!(::reylo::__private::tokio::Json<#inner>), if drivers.sqlx() { quote!(::reylo::sqlx::types::Json(#v.0)) } else { v }),
             Shape::Leaf { ty, .. } => (ty.clone(), v),
             Shape::Option(s) => {
-                let (ty, inner) = s.tokio_read(quote!(v), drivers);
+                let (ty, inner) = s.tokio_read(quote!(v));
                 let same = inner.to_string() == "v";
                 (quote!(::core::option::Option<#ty>), if same { v } else { quote!(#v.map(|v| #inner)) })
             }
             Shape::Vec(s) => {
-                let (ty, inner) = s.tokio_read(quote!(v), drivers);
+                let (ty, inner) = s.tokio_read(quote!(v));
                 let same = inner.to_string() == "v";
                 (quote!(::reylo::__private::tokio::Array<#ty>), if same { quote!(#v.0) } else { quote!(#v.0.into_iter().map(|v| #inner).collect::<::std::vec::Vec<_>>()) })
             }
@@ -163,7 +161,7 @@ pub(crate) fn items(cardinality: Option<&str>, reads: &[TokenStream2], values: &
 }
 
 impl Items {
-    /// `.run()` and `.stream()` for a crate whose queries run on tokio-postgres alone.
+    /// `.run()` and `.stream()`.
     pub(crate) fn methods(&self, out: &TokenStream2, expression: bool, borrows: bool) -> TokenStream2 {
         let (run, args) = (&self.run, &self.args);
         let receiver = if expression { quote!(self) } else { quote!(&self) };
@@ -196,45 +194,49 @@ impl Items {
     }
 }
 
-/// `.run()` for a crate with both drivers on: the one trait each driver's half implements, and the
-/// method that picks the one its argument belongs to. `sqlx` is sqlx's body over `db`, and `tokio` is
-/// none where the statement holds a type tokio-postgres's queries don't take.
-pub(crate) fn both(out: &TokenStream2, expression: bool, borrows: bool, sqlx: &TokenStream2, tokio: Option<&Items>) -> (TokenStream2, TokenStream2) {
-    let (a, params) = if borrows { (quote!('a,), quote!(Params<'a>)) } else { (quote!(), quote!(Params)) };
-    // An inline query is run once and moves its values; a module's runs as often as it is asked.
-    let (s, this) = if expression { (quote!(), quote!(#params)) } else { (quote!('s,), quote!(&'s #params)) };
-    let on_tokio = tokio.map(|items| {
-        let run = &items.run;
-        quote! {
-            impl<#s #a 'c, C: ::reylo::Connection> ::reylo::__private::Run<&'c C, ::reylo::__private::OnTokioPostgres> for #this {
-                type Output = #out;
-                type Error = ::reylo::Error;
-                async fn run(self, db: &'c C) -> ::core::result::Result<#out, ::reylo::Error> {
-                    #run
-                }
-            }
+#[cfg(test)]
+mod tests {
+    use crate::{Dialect, Driver, Options};
+    use proc_macro2::Span;
+    use serde_json::{json, Value};
+
+    fn module(dialect: Dialect, column: Value, param: Value) -> syn::Result<String> {
+        let analysis = json!({ "columns": [{ "name": "c", "type": column, "nullable": true }], "cardinality": "at_most_one", "params": [{ "name": "p", "type": param }], "rewritten": { "sql": "select 1", "order": ["p"] } });
+        let options = Options { driver: Driver::TokioPostgres, uuid: true, ..Options::default() };
+        crate::items(dialect, options, &analysis, Span::call_site()).map(|t| t.to_string().replace(' ', ""))
+    }
+
+    fn text() -> Value {
+        json!({ "kind": "string", "label": "text" })
+    }
+
+    /// Each parameter is declared as its own type, and one whose id no other database has is left to
+    /// the server, so that nothing is looked up before the query is sent.
+    #[test]
+    fn a_parameter_is_declared_without_asking_the_database() {
+        let mood = json!({ "kind": "enum", "label": "public.mood", "type": text(), "values": [{ "value": "ok" }, { "value": "sad" }] });
+        let status = json!({ "kind": "enum", "type": text(), "values": [{ "value": "draft" }, { "value": "live" }] });
+        let array = |label: &str, element: &Value| json!({ "kind": "array", "label": label, "element": { "type": element } });
+        for (param, declared) in [
+            (json!({ "kind": "integer", "bits": 32, "label": "int4" }), "(&self.pas&(dyn::reylo::tokio_postgres::types::ToSql+::core::marker::Sync),::reylo::__private::tokio::Type::INT4)"),
+            (json!({ "kind": "string", "label": "varchar" }), "::reylo::__private::tokio::Type::VARCHAR)"),
+            (array("_text", &text()), "::reylo::__private::tokio::Type::TEXT_ARRAY)"),
+            (mood.clone(), "let__arg_0=::reylo::__private::tokio::Label(*&self.p);"),
+            (mood.clone(), "::reylo::__private::tokio::Type::UNKNOWN)"),
+            (array("public._mood", &mood), "::reylo::__private::tokio::unknown_array())"),
+            (status, "::reylo::__private::tokio::Type::TEXT)"),
+        ] {
+            let module = module(Dialect::Postgres, text(), param).unwrap();
+            assert!(module.contains(declared), "{declared} in {module}");
+            assert!(!module.contains("::reylo::sqlx"), "{module}");
         }
-    });
-    let impls = quote! {
-        impl<#s #a 'c, E: ::reylo::sqlx::Executor<'c, Database = ::reylo::sqlx::Postgres>> ::reylo::__private::Run<E, ::reylo::__private::OnSqlx<'c>> for #this {
-            type Output = #out;
-            type Error = ::reylo::sqlx::Error;
-            async fn run(self, db: E) -> ::core::result::Result<#out, ::reylo::sqlx::Error> {
-                #sqlx
-            }
-        }
-        #on_tokio
-    };
-    let (receiver, this) = if expression { (quote!(self), quote!(Self)) } else { (quote!(&'s self), quote!(&'s Self)) };
-    let run = quote! {
-        /// Runs the statement on what it is given: a sqlx pool, connection or transaction, or a
-        /// `&tokio_postgres::Client` or `&Transaction`.
-        pub async fn run<#s D, Via>(#receiver, db: D) -> ::core::result::Result<#out, <#this as ::reylo::__private::Run<D, Via>>::Error>
-        where
-            #this: ::reylo::__private::Run<D, Via, Output = #out>,
-        {
-            ::reylo::__private::Run::run(self, db).await
-        }
-    };
-    (impls, run)
+    }
+
+    #[test]
+    fn a_type_it_does_not_run_is_refused_by_name() {
+        let instant = json!({ "kind": "instant", "label": "timestamptz" });
+        assert!(module(Dialect::Postgres, instant.clone(), text()).unwrap_err().to_string().starts_with("c is timestamptz, which Reylo doesn't run on tokio-postgres yet"));
+        assert!(module(Dialect::Postgres, text(), instant).unwrap_err().to_string().starts_with(":p is timestamptz"));
+        assert!(module(Dialect::Mysql, text(), text()).unwrap_err().to_string().contains("run on sqlx"));
+    }
 }

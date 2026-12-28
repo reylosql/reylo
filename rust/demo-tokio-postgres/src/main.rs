@@ -4,14 +4,8 @@
 //!
 //! `DATABASE_URL=… cargo run -p demo-tokio-postgres --features live`
 
-#[cfg(not(feature = "both"))]
+use futures_util::{FutureExt, TryStreamExt, poll};
 use reylo::tokio_postgres::{query, sql};
-#[cfg(feature = "both")]
-use reylo::{query, sql};
-
-#[cfg(not(feature = "both"))]
-use futures_util::TryStreamExt;
-use futures_util::{FutureExt, poll};
 use std::pin::pin;
 use std::time::Duration;
 use tokio_postgres::{Client, NoTls};
@@ -77,7 +71,7 @@ async fn thing<C: tokio_postgres::GenericClient + Sync>(db: &C, id: i32) -> Resu
 }
 
 async fn types(client: &mut Client) -> Result<(), Failure> {
-    let row = thing(&*client, 1).await?.expect("the row");
+    let row = thing(client, 1).await?.expect("the row");
     assert_eq!((row.small, row.big, row.ratio, row.single, row.live), (2, 9007199254740993, 1.5, 0.25, true));
     assert_eq!((&*row.name, &*row.code, &*row.fixed, row.note.as_deref(), &*row.raw), ("ada", "a1", "ab  ", None, &[0u8, 255][..]));
     assert_eq!((row.token.as_u128(), row.mood, row.kind), (1, get_thing::Mood::Ok, Some(get_thing::ResourceKind::BOOK)));
@@ -98,28 +92,26 @@ async fn types(client: &mut Client) -> Result<(), Failure> {
         code: "a1",
         fixed: "ab",
     };
-    assert_eq!(found.run(&*client).await?.iter().map(|r| r.id).collect::<Vec<_>>(), [1]);
-    assert_eq!(own_types::Query { mood: Feeling::Sad }.run(&*client).await?.iter().map(|r| (r.id, r.mood)).collect::<Vec<_>>(), [(2, Feeling::Sad)]);
+    assert_eq!(found.run(client).await?.iter().map(|r| r.id).collect::<Vec<_>>(), [1]);
+    assert_eq!(own_types::Query { mood: Feeling::Sad }.run(client).await?.iter().map(|r| (r.id, r.mood)).collect::<Vec<_>>(), [(2, Feeling::Sad)]);
 
     // Each row count: none or one, one, many, many as a stream, and what a write changed.
-    assert!(thing(&*client, 9).await?.is_none());
-    assert_eq!(count_things::Query.run(&*client).await?.n, 2);
-    assert_eq!(list_things::Query.run(&*client).await?.len(), 2);
-    // `.stream()` stays on sqlx where both drivers are on.
-    #[cfg(not(feature = "both"))]
-    assert_eq!(list_things::Query.stream(&*client).try_collect::<Vec<_>>().await?.len(), 2);
+    assert!(thing(client, 9).await?.is_none());
+    assert_eq!(count_things::Query.run(client).await?.n, 2);
+    assert_eq!(list_things::Query.run(client).await?.len(), 2);
+    assert_eq!(list_things::Query.stream(client).try_collect::<Vec<_>>().await?.len(), 2);
     let id = 2;
-    assert_eq!(query!("select name from things where id = :id").run(&*client).await?.map(|r| r.name).as_deref(), Some("bob"));
-    assert_eq!(query!("select id from things where tags = $1", vec!["x".to_string()]).run(&*client).await?.len(), 0);
+    assert_eq!(query!("select name from things where id = :id").run(client).await?.map(|r| r.name).as_deref(), Some("bob"));
+    assert_eq!(query!("select id from things where tags = $1", vec!["x".to_string()]).run(client).await?.len(), 0);
 
     // On a transaction, rolled back.
     let tx = client.transaction().await?;
     assert_eq!(set_note::Query { note: Some("new"), contact: "c@x", id: 1 }.run(&tx).await?, 1);
     assert_eq!(thing(&tx, 1).await?.and_then(|r| r.note).as_deref(), Some("new"));
     tx.rollback().await?;
-    assert_eq!(thing(&*client, 1).await?.and_then(|r| r.note), None);
+    assert_eq!(thing(client, 1).await?.and_then(|r| r.note), None);
     // The domain's check is the database's, and its error the driver's.
-    let refused = set_note::Query { note: None, contact: "nobody", id: 1 }.run(&*client).await.unwrap_err();
+    let refused = set_note::Query { note: None, contact: "nobody", id: 1 }.run(client).await.unwrap_err();
     assert!(matches!(&refused, reylo::Error::Postgres(e) if e.code() == Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION)), "{refused}");
     println!("types and row counts: ok");
     Ok(())
@@ -154,6 +146,25 @@ async fn order() -> Result<(), Failure> {
     done?;
     assert_eq!(note?.expect("tenant 7 sees its note").body, "seven's");
     println!("join!, Reylo's .run(): tenant 7 reads its own note");
+
+    // The tenant as a parameter, and `begin` alone, which no text of the caller's can keep from
+    // parsing: a setup that fails, fails inside the transaction, and the read after it is refused.
+    let read = |tenant: &'static str| {
+        let client = &client;
+        async move {
+            let set = query!("select set_config('app.tenant', $1, true) as set", tenant);
+            let note = read_note::Query { id: 1 };
+            let (begun, set, note, done) = tokio::join!(client.batch_execute("begin"), set.run(client), note.run(client), client.batch_execute("commit"));
+            begun?;
+            set?;
+            done?;
+            Ok::<_, reylo::Error>(note?.map(|n| n.body))
+        }
+    };
+    assert_eq!(read("7").await?.as_deref(), Some("seven's"));
+    assert_eq!(read("8").await?, None);
+    assert!(read("'; drop table note").await.is_err());
+    println!("join!, begin, set_config, the read, commit: each tenant reads its own, and a bad tenant is an error");
 
     // The plain driver, given the statement's text: it prepares first, and the values go after the
     // commit, where no tenant is set.
@@ -268,24 +279,20 @@ async fn count_moods(client: &Client) -> Result<(), reylo::Error> {
     list_things::Query.run(client).await.map(drop)
 }
 
-/// The same queries on sqlx, in the crate that has both drivers on.
+/// The crate's other queries, on sqlx: each is written with its own driver's macros, so having both on
+/// changes neither.
 #[cfg(feature = "both")]
 async fn both() -> Result<(), Failure> {
-    async fn count<'e, E: sqlx::PgExecutor<'e>>(db: E) -> sqlx::Result<i64> {
-        Ok(count_things::Query.run(db).await?.n)
-    }
+    use reylo::Enum;
+    #[reylo::sql("select mood, at::text as at, json_build_object('id', id) as built from things where id = :id")]
+    mod on_sqlx {}
     let pool = sqlx::PgPool::connect(&url()).await?;
-    assert_eq!(get_thing::Query { id: 1 }.run(&pool).await?.expect("the row").built.0.id, 1);
-    assert_eq!(count(&pool).await?, 2);
-    let mut tx = pool.begin().await?;
-    assert_eq!(count(&mut *tx).await?, 2);
-    assert_eq!(set_note::Query { note: None, contact: "a@x", id: 1 }.run(&mut *tx).await?, 1);
-    let id = 2;
-    assert_eq!(query!("select name from things where id = :id").run(&mut *tx).await?.map(|r| r.name).as_deref(), Some("bob"));
-    tx.rollback().await?;
-    // A type outside tokio-postgres's slice, which sqlx still reads.
-    assert_eq!(query!("select token::text as token, box(point(0,0), point(1,1)) as b from things where id = :id").run(&pool).await?.map(|r| r.token.is_empty()), Some(false));
-    println!("both drivers on: each query ran on a sqlx pool and transaction, and on tokio-postgres");
+    let row = on_sqlx::Query { id: 1 }.run(&pool).await?.expect("the row");
+    let _: sqlx::types::Json<on_sqlx::Built> = row.built;
+    assert_eq!(reylo::query!("select count(*) as n from things").run(&pool).await?.n, 2);
+    // A value of one driver's enum is the other's, through the type both name.
+    assert_eq!(list_things::Query.run(&connect(&url()).await?).await?[0].mood.cast::<on_sqlx::Mood>(), row.mood);
+    println!("both drivers on: each query ran on its own");
     Ok(())
 }
 

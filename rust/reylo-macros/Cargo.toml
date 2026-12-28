@@ -39,7 +39,7 @@ ipnet = []
 mac_address = []
 bit-vec = []
 sqlx_0_8 = []
-# The drivers the expansion runs a query on: sqlx where neither is on.
+# The drivers: `#[reylo::reflect]` writes sqlx's impls where it is on, and tokio-postgres has macros of its own.
 sqlx = []
 tokio_postgres = []
 

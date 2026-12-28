@@ -16,7 +16,7 @@
 //! ([`Types::finish`]).
 
 use crate::names;
-use crate::{Dates, Decimals, Dialect, Features, Networks, Options};
+use crate::{Dates, Decimals, Dialect, Driver, Features, Networks, Options};
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use reylo_engine_core::types::{Kind, Type};
@@ -1084,7 +1084,7 @@ impl Types {
                     self.shared_enums.push(SharedEnum { qualified: name.clone(), schema: module, name: base, tokens: postgres_enum_tokens(&shared_name, &name, &values) });
                 }
             }
-            None if !self.options.drivers.sqlx() => self.items.push(enum_tokens(&ident, &name, &values, quote!())),
+            None if self.options.driver == Driver::TokioPostgres => self.items.push(enum_tokens(&ident, &name, &values, quote!())),
             None => self.items.push(postgres_enum_tokens(&ident, &name, &values)),
         }
         let reference = EnumRef { ident, labels: values };
@@ -1733,7 +1733,7 @@ impl Types {
             None => None,
         };
         Ok(match ty {
-            Some(ty) if !self.options.drivers.sqlx() => (quote!(::reylo::tokio_postgres::types::Json<#ty>), Leaf::Json(Some(ty))),
+            Some(ty) if self.options.driver == Driver::TokioPostgres => (quote!(::reylo::tokio_postgres::types::Json<#ty>), Leaf::Json(Some(ty))),
             Some(ty) => (quote!(::reylo::sqlx::types::Json<#ty>), Leaf::Json(Some(ty))),
             None => (quote!(::reylo::serde_json::Value), Leaf::Json(None)),
         })
@@ -1916,7 +1916,7 @@ impl Types {
     }
 
     fn uuid(&self, label: &str) -> syn::Result<TokenStream2> {
-        if self.options.uuid && !self.options.drivers.sqlx() {
+        if self.options.uuid && self.options.driver == Driver::TokioPostgres {
             Ok(quote!(::reylo::__private::Uuid))
         } else if self.options.uuid {
             Ok(quote!(::reylo::sqlx::types::Uuid))
@@ -3008,6 +3008,7 @@ mod tests {
             mac_address: true,
             bit_vec: true,
             sqlx_0_8: false,
+            driver: Driver::Sqlx,
         };
         let normal = |t: TokenStream2| t.to_string().replace(' ', "");
 
@@ -3181,6 +3182,7 @@ mod tests {
             mac_address: true,
             bit_vec: true,
             sqlx_0_8: false,
+            driver: Driver::Sqlx,
         };
         let normal = |t: TokenStream2| t.to_string().replace(' ', "");
 

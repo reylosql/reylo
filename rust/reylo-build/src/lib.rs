@@ -120,25 +120,14 @@ pub enum Networks {
     IpNet,
 }
 
-/// The drivers the items run a query on. MySQL's and SQLite's run on sqlx whichever is on.
+/// The driver the items run a query on, which the macro's path names.
 #[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Drivers {
+pub enum Driver {
     #[default]
     Sqlx,
+    /// Postgres alone.
     TokioPostgres,
-    /// Whichever `.run()` is given.
-    Both,
-}
-
-impl Drivers {
-    pub fn sqlx(self) -> bool {
-        self != Drivers::TokioPostgres
-    }
-
-    pub fn tokio_postgres(self) -> bool {
-        self != Drivers::Sqlx
-    }
 }
 
 /// The crates the generated items may name beside sqlx, each enabled in `reylo` by the feature of
@@ -157,7 +146,7 @@ pub struct Options {
     /// Whether the crate runs on `reylo`'s `sqlx_0_8` feature (sqlx 0.8), where MySQL's `0xf2`
     /// `VECTOR` column type is rejected before any decoder runs.
     pub sqlx_0_8: bool,
-    pub drivers: Drivers,
+    pub driver: Driver,
 }
 
 /// What the query's module, as the crate wrote it, holds in place of the generated items.
@@ -348,12 +337,10 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         Dialect::Sqlite => (quote!(::reylo::sqlx::Sqlite), quote!(::reylo::sqlx::sqlite::SqliteRow)),
         Dialect::Mysql => (quote!(::reylo::sqlx::MySql), quote!(::reylo::sqlx::mysql::MySqlRow)),
     };
-    if dialect != Dialect::Postgres && !options.drivers.sqlx() {
-        return Err(syn::Error::new(span, "tokio-postgres runs Postgres's queries alone: turn on reylo's sqlx_0_9 feature for this database's"));
+    let on_tokio = options.driver == Driver::TokioPostgres;
+    if on_tokio && dialect != Dialect::Postgres {
+        return Err(syn::Error::new(span, "reylo::tokio_postgres runs Postgres's queries alone: use reylo::query! or #[reylo::sql], which run on sqlx"));
     }
-    // Whether the statement runs on tokio-postgres: an error where no other driver is on, and where
-    // sqlx is, a query that runs on sqlx alone.
-    let mut on_tokio = dialect == Dialect::Postgres && options.drivers.tokio_postgres();
     let mut tokio_reads = Vec::new();
     let mut fields = Vec::new();
     let mut gets = Vec::new();
@@ -361,10 +348,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     for (i, column) in columns.iter().enumerate() {
         let field = field_ident(&column.name, span)?;
         if on_tokio && types.tokio_type(column.whole.as_ref().unwrap_or(&column.ty)).is_none() {
-            if !options.drivers.sqlx() {
-                return Err(types.no_tokio(&column.ty, &column.name));
-            }
-            on_tokio = false;
+            return Err(types.no_tokio(&column.ty, &column.name));
         }
         // An enum is named after its column, so it lists what the column holds in every query, not what
         // this one's WHERE leaves of it.
@@ -389,11 +373,12 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         let holds_uuid = shape.holds_uuid(&column.ty);
         // A field the crate declares may be the UUID such a column holds, which the field's type
         // says, so the trait reads the column itself.
-        let by_field = (whole_row || own.is_some()) && holds_uuid && options.uuid && options.drivers.sqlx();
-        on_tokio &= !by_field;
-        let (tokio_ty, tokio_value) = shape.tokio_read(quote!(v), options.drivers);
-        let shape_ty = shape.ty();
-        tokio_reads.push(quote!(let #local: #shape_ty = { let v = ::reylo::__private::tokio::get::<#tokio_ty>(row, #index)?; #tokio_value };));
+        let by_field = (whole_row || own.is_some()) && holds_uuid && options.uuid && !on_tokio;
+        if on_tokio {
+            let (read_ty, value) = shape.tokio_read(quote!(v));
+            let ty = shape.ty();
+            tokio_reads.push(quote!(let #local: #ty = { let v = ::reylo::__private::tokio::get::<#read_ty>(row, #index)?; #value };));
+        }
         let mut convert = |at: Span| {
             let ident = format_ident!("__ReyloColumn{}", i, span = at);
             if by_field {
@@ -471,10 +456,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         };
         let declared_as = types.tokio_type(&param.ty);
         if on_tokio && declared_as.is_none() {
-            if !options.drivers.sqlx() {
-                return Err(types.no_tokio(&param.ty, &format!(":{}", param.name)));
-            }
-            on_tokio = false;
+            return Err(types.no_tokio(&param.ty, &format!(":{}", param.name)));
         }
         let (shape, borrowed) = types.param(&param.ty, param.nullable, &param.name)?;
         if expression && matches!(shape.innermost().1, types::Leaf::Structured { .. } | types::Leaf::Composite) {
@@ -512,9 +494,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                         let index = declared_count;
                         declared_count += 1;
                         let text = types.takes_label(&param.ty);
-                        // sqlx's Json is no value of tokio-postgres's.
-                        on_tokio &= !options.drivers.sqlx() || !matches!(shape.innermost().1, types::Leaf::Json(_));
-                        let (item, codec) = declared_param(index, param, &shape, borrowed, text, options.drivers);
+                        let (item, codec) = declared_param(index, param, &shape, borrowed, text, options.driver);
                         if let Some(codec) = codec {
                             vector_binds = true;
                             halfvec_binds |= codec == types::Codec::HalfVector;
@@ -608,15 +588,17 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             .collect();
         tokio_postgres::items(cardinality, &tokio_reads, &values, &order)
     });
-    let decode = (!columns.is_empty() && options.drivers.sqlx()).then(|| {
-        quote! {
+    let decode = if let Some(items) = &on_tokio {
+        Some(items.decode.clone())
+    } else {
+        (!columns.is_empty()).then(|| quote! {
             #[allow(clippy::useless_conversion)]
             fn __reylo_decode(row: &#db_row) -> ::core::result::Result<Row, ::reylo::sqlx::Error> {
                 #(#gets)*
                 ::core::result::Result::Ok(Row { #(#values,)* })
             }
-        }
-    });
+        })
+    };
 
     let row = match (&overrides.row, columns.is_empty()) {
         (_, true) | (Some(RowOverride::Whole), _) => quote!(),
@@ -653,26 +635,18 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     let vector_binds = vector_binds.then(|| vector_bind_items(halfvec_binds));
     let vector_wire = finished.vector_wire.then(|| vector_wire_items(finished.halfvec_wire));
     let declared_items = (!declared.is_empty()).then(declared_items);
-    let tokio_decode = on_tokio.as_ref().map(|items| &items.decode);
-    let (impls, methods) = match (options.drivers, &on_tokio) {
-        (Drivers::TokioPostgres, Some(items)) => (quote!(), items.methods(&out, expression, borrows)),
-        (Drivers::Both, items) if dialect == Dialect::Postgres => {
-            let (impls, method) = tokio_postgres::both(&out, expression, borrows, &run, items.as_ref());
-            (impls, quote!(#method #stream))
-        }
-        _ => (
-            quote!(),
-            quote! {
-                /// Runs the statement on a pool, a connection or a transaction.
-                pub async fn run<'e, E>(#receiver, db: E) -> ::reylo::sqlx::Result<#out>
-                where
-                    E: ::reylo::sqlx::Executor<'e, Database = #db>,
-                {
-                    #run
-                }
-                #stream
-            },
-        ),
+    let methods = match &on_tokio {
+        Some(items) => items.methods(&out, expression, borrows),
+        None => quote! {
+            /// Runs the statement on a pool, a connection or a transaction.
+            pub async fn run<'e, E>(#receiver, db: E) -> ::reylo::sqlx::Result<#out>
+            where
+                E: ::reylo::sqlx::Executor<'e, Database = #db>,
+            {
+                #run
+            }
+            #stream
+        },
     };
     let tokens = quote! {
         #(#nested)*
@@ -691,8 +665,6 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         pub use Params as Query;
         #row
         #decode
-        #tokio_decode
-        #impls
         impl #lifetime Params #lifetime {
             #methods
         }
@@ -1001,7 +973,7 @@ fn column_refusal(column: &Column, ty: &TokenStream, uuid: Option<&str>) -> Toke
 /// JSON takes any value serde writes, as sqlx's `Json`; a cidr converts into its network type
 /// and is declared a cidr; a vector or a halfvec goes through reylo's codec. With the codec the
 /// parameter's kind takes, for `vector_bind_items`.
-fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: bool, text: bool, drivers: Drivers) -> (TokenStream, Option<types::Codec>) {
+fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: bool, text: bool, driver: Driver) -> (TokenStream, Option<types::Codec>) {
     let ident = format_ident!("__ReyloParam{}", index);
     let (ty, leaf) = shape.innermost();
     let ty = if borrowed { quote!(::std::string::String) } else { ty.clone() };
@@ -1036,7 +1008,10 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             (accepts, Some(*codec), body)
         }
         types::Leaf::Json(_) => {
-            let json = if drivers.sqlx() { quote!(::reylo::sqlx::types::Json) } else { quote!(::reylo::tokio_postgres::types::Json) };
+            let json = match driver {
+                Driver::Sqlx => quote!(::reylo::sqlx::types::Json),
+                Driver::TokioPostgres => quote!(::reylo::tokio_postgres::types::Json),
+            };
             let body = quote! {
                 impl<T: ::core::clone::Clone + ::reylo::serde::Serialize> #ident for T {
                     type Bound = #json<T>;

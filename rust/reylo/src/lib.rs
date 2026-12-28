@@ -11,7 +11,9 @@
 //! `#[reylo::reflect("…")]` makes one of the crate's own enums one too.
 
 #[cfg(feature = "macros")]
-pub use reylo_macros::{query, reflect, sql};
+pub use reylo_macros::reflect;
+#[cfg(all(feature = "macros", any(feature = "sqlx_0_9", feature = "sqlx_0_8")))]
+pub use reylo_macros::{query, sql};
 
 #[cfg(feature = "migrate")]
 pub mod migrate;
@@ -31,8 +33,6 @@ mod pg_binary;
 mod pg_codecs;
 #[cfg(feature = "tokio_postgres_0_7")]
 mod tokio_pg;
-#[cfg(all(feature = "sqlx_0_9", feature = "tokio_postgres_0_7"))]
-mod drivers;
 #[cfg(feature = "mysql")]
 mod mysql_types;
 #[cfg(all(feature = "postgres", feature = "pgvector"))]
@@ -59,8 +59,6 @@ pub mod tokio_postgres {
 compile_error!("reylo's sqlx_0_9 and sqlx_0_8 features are both on: turn on the one of the sqlx the crate runs on, with `default-features = false` for sqlx_0_8");
 #[cfg(not(any(feature = "sqlx_0_9", feature = "sqlx_0_8", feature = "tokio_postgres_0_7")))]
 compile_error!("reylo needs the feature of the driver the crate runs on: sqlx_0_9 (a default feature), sqlx_0_8 or tokio_postgres_0_7");
-#[cfg(all(feature = "sqlx_0_8", feature = "tokio_postgres_0_7"))]
-compile_error!("reylo's tokio_postgres_0_7 feature runs beside sqlx 0.9 alone: turn sqlx_0_8 off");
 #[cfg(all(feature = "migrate", not(any(feature = "sqlx_0_9", feature = "sqlx_0_8"))))]
 compile_error!("reylo::migrate!() runs on sqlx: turn the migrate feature off, or a sqlx feature on");
 #[cfg(all(feature = "sqlx_0_8", feature = "sqlite"))]
@@ -261,8 +259,6 @@ pub mod __private {
     }
     #[cfg(feature = "uuid")]
     pub use ::uuid::Uuid;
-    #[cfg(all(feature = "sqlx_0_9", feature = "tokio_postgres_0_7"))]
-    pub use crate::drivers::{OnSqlx, OnTokioPostgres, Run};
 
     /// Whether a value of the enum of `a_type` and `a_labels` casts into the enum of `b_type` and
     /// `b_labels`, in a constant: a Postgres enum type's into the same type with the same values in

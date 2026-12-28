@@ -16,6 +16,9 @@ use std::time::Duration;
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, NoTls, RowStream, Statement};
 
+#[sql("select set_config('app.tenant', :tenant, true) as tenant")]
+mod set_tenant {}
+
 async fn connect(url: &str) -> Result<Client, tokio_postgres::Error> {
     let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
     tokio::spawn(connection);
@@ -70,6 +73,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let query = read_note::Query { id: 7 };
             let (begun, row, done) = tokio::join!(client.batch_execute(begin), query.run(&client), client.batch_execute("commit"));
             begun?;
+            done?;
+            assert!(row?.is_some());
+        }));
+        report("Reylo on tokio-postgres", "tenant read, the tenant a parameter, pipelined", name, timed!(runs(ms), {
+            let (set, query) = (set_tenant::Query { tenant: "7" }, read_note::Query { id: 7 });
+            let (begun, set, row, done) = tokio::join!(client.batch_execute("begin"), set.run(&client), query.run(&client), client.batch_execute("commit"));
+            begun?;
+            set?;
             done?;
             assert!(row?.is_some());
         }));

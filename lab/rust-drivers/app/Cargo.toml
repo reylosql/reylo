@@ -6,14 +6,14 @@ edition = "2024"
 publish = false
 
 [features]
-sqlx = ["reylo/sqlx_0_9", "dep:sqlx"]
-tokio = ["reylo/tokio_postgres_0_7", "dep:tokio-postgres"]
-# The queries run on sqlx, in a build another crate turned tokio-postgres on in.
-both = ["sqlx", "reylo/tokio_postgres_0_7"]
+on_sqlx = ["reylo/sqlx_0_9", "dep:sqlx"]
+on_tokio = ["reylo/tokio_postgres_0_7", "dep:tokio-postgres"]
+# sqlx's queries, in a build another crate turned tokio-postgres on in.
+both = ["on_sqlx", "reylo/tokio_postgres_0_7"]
 
 [dependencies]
 reylo = { path = "../../../rust/reylo", default-features = false, features = ["macros", "postgres"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "json"], optional = true }
 tokio-postgres = { version = "0.7.19", optional = true }
 serde_json = "1"
-tokio-rt = { package = "tokio", version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
