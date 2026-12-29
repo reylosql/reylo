@@ -36,6 +36,8 @@ const NESTED_RUNS: usize = 2;
 /// How many commands may be inside one another, whatever their projects: a script that copies its
 /// project, or several projects that use one another, never repeat one often enough to be told by it.
 const NESTED_COMMANDS: usize = 4;
+/// Why a command isn't run inside [`NESTED_COMMANDS`] others, after its name in a message (`TOO_DEEP` in src/project.ts).
+const TOO_DEEP: &str = "which would run inside four other commands that each use Reylo, the most it allows. Inside them, pass --url to each reylo command";
 
 /// Why the command of `key` in the project file `file` isn't run again inside itself, after its name
 /// in a message (`startsItself` in src/project.ts, for `direct_url`). It is read from a run further
@@ -637,8 +639,11 @@ impl Project {
         let file = self.real_file();
         let this = format!("{key} {}", file.display());
         let mut running: Vec<&str> = self.env.get(RUNNING).map(|r| r.lines().collect()).unwrap_or_default();
-        if running.len() >= NESTED_COMMANDS || running.iter().filter(|r| **r == this).count() >= NESTED_RUNS {
+        if running.iter().filter(|r| **r == this).count() >= NESTED_RUNS {
             return Err(starts_itself(key, &file));
+        }
+        if running.len() >= NESTED_COMMANDS {
+            return Err(TOO_DEEP.into());
         }
         running.push(&this);
         env.insert(RUNNING.into(), running.join("\n"));
@@ -1147,7 +1152,7 @@ mod tests {
         // Each a project of its own, as copies of one are.
         let copies: Vec<String> = (0..NESTED_COMMANDS).map(|n| format!("direct_url /copy-{n}/.reylo.yaml")).collect();
         assert!(inside(&copies[1..], false).command_env("direct_url").is_ok());
-        assert_eq!(inside(&copies, false).command_env("direct_url").unwrap_err(), starts_itself("direct_url", &file));
+        assert_eq!(inside(&copies, false).command_env("direct_url").unwrap_err(), TOO_DEEP);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

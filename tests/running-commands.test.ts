@@ -142,6 +142,11 @@ test("a command that copies its project and uses Reylo there ends", async () => 
   assert.match(typeCheck.result.error!, /"direct_url" runs `node db\.mjs`, which exited with code 1/);
   assert.deepEqual(typeCheck.runs, [4]);
   assert.deepEqual(fresh(() => reylo(["analyze", "user.sql"])).runs, [4]);
+  // At the limit, whichever command is next is refused, and not said to start itself.
+  const commands = [1, 2, 3, 4].map((n) => `direct_url ${join(root, String(n), ".reylo.yaml")}`).join("\n");
+  const said = '.reylo.yaml: "direct_url" runs `node db.mjs`, which would run inside four other commands that each use Reylo, the most it allows. Inside them, pass --url to each reylo command.';
+  assert.equal(resolveProject(await engine("postgres"), root, { ...ENV, [RUNNING]: commands }).error, said);
+  assert.equal(reylo(["analyze", "user.sql"], { [RUNNING]: commands }).stderr, `reylo analyze: ${said}\n`);
 });
 
 test("a migrate.schema command that reads the schema through Reylo is refused", () => {
@@ -154,10 +159,11 @@ test("a migrate.schema command that reads the schema through Reylo is refused", 
 });
 
 test("a generator that runs reylo generate is refused", () => {
-  const { fresh, reylo } = project({ ".reylo.yaml": "direct_url: sqlite:app.db\ngenerators:\n  all: [node, all.mjs]\n", "all.mjs": `reylo(["generate"]);\n` });
+  const { fresh, reylo } = project({ ".reylo.yaml": "direct_url: sqlite:app.db\ngenerators:\n  all: [node, all.mjs, --token, \"${TOKEN}\"]\n", ".env": "TOKEN=t0k\n", "all.mjs": `reylo(["generate"]);\n` });
   const { result, runs } = fresh(() => reylo(["generate"]));
   assert.notEqual(result.status, 0);
-  assert.ok(result.stderr.includes("all: runs `node all.mjs`, which runs reylo generate on its own project, "), result.stderr);
+  assert.ok(result.stderr.includes("all: runs a command which runs reylo generate on its own project, "), result.stderr);
+  assert.ok(!result.stderr.includes("t0k"), result.stderr);
   assert.deepEqual(runs, [2]);
 });
 

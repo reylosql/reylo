@@ -360,6 +360,8 @@ const RUNNING = "REYLO_RUNNING_COMMANDS";
 const NESTED_RUNS = 2;
 /** How many commands may be inside one another, whatever their projects: a script that copies its project, or several projects that use one another, never repeat one often enough to be told by it. */
 const NESTED_COMMANDS = 4;
+/** Why a command isn't run inside `NESTED_COMMANDS` others, after its name in a message (`TOO_DEEP` in engine/native/src/project.rs). */
+const TOO_DEEP = "which would run inside four other commands that each use Reylo, the most it allows. Inside them, pass --url to each reylo command";
 
 /** Why `direct_url`'s command in the project file `file` isn't run again inside itself, after its name in a message (`starts_itself` in engine/native/src/project.rs). It is read from a run further out, whose directory may be another, so it names the file whole. */
 function startsItself(file: string): string {
@@ -587,7 +589,8 @@ function commandOutput(command: string, file: string, cwd: string, env: Record<s
   const above = running(env);
   const own = `direct_url ${realFile(file)}`;
   const itself = startsItself(realFile(file));
-  if (above.length >= NESTED_COMMANDS || above.filter((c) => c === own).length >= NESTED_RUNS) return { error: itself };
+  if (above.filter((c) => c === own).length >= NESTED_RUNS) return { error: itself };
+  if (above.length >= NESTED_COMMANDS) return { error: TOO_DEEP };
   // On Windows, which has no sh, in Reylo's own shell, which reads it as `sh -c` does elsewhere,
   // as the engine runs every other `$(…)` of the file (engine/native/src/shell.rs).
   const shell = process.platform === "win32" ? windowsShell() : undefined;
