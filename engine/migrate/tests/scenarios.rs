@@ -16497,32 +16497,34 @@ async fn a_project_0_11_scoped_to_its_schemas_deploys_owning_the_whole_database(
 /// files on one session (`db reset` here) as on `migrate dev`'s file a session: `search_path` on
 /// Postgres, as pg_dump's output empties it, and `foreign_key_checks` on MySQL, as mysqldump's
 /// turns it off. A `set` still holds for the rest of its own file.
-#[tokio::test(flavor = "current_thread")]
-async fn a_setting_one_migration_changes_is_the_sessions_own_again_for_the_next() {
-    for d in [Dialect::Postgres, Dialect::Mysql] {
-        let Some(mut p) = P::new(d).await else { continue };
-        let url = p.url.clone();
-        p.linear();
-        // MySQL commits each DDL statement on its own, so a table is a file of its own there.
-        let (setting, files): (&str, &[&str]) = match d {
-            // The role too, which `pg_settings` leaves out: set to the user the run is already, so it
-            // needs no role of its own (a run that makes one is refused elsewhere) and reads `none` unset.
-            Dialect::Postgres => ("search_path and role", &["create table inside (v text);\ncreate table seen (v text);", "select pg_catalog.set_config('search_path', '', false);\nselect pg_catalog.set_config('role', current_user, false);\ninsert into public.inside select current_setting('search_path') || ' as ' || current_setting('role');", "insert into seen select current_setting('search_path') || ' as ' || current_setting('role');"]),
-            _ => ("foreign_key_checks", &["create table inside (v text);", "create table seen (v text);", "set session foreign_key_checks = 0;\ninsert into inside select @@session.foreign_key_checks;", "insert into seen select @@session.foreign_key_checks;"]),
-        };
-        p.schema("create table inside (v text);\ncreate table seen (v text);");
-        for (k, sql) in files.iter().enumerate() {
-            p.file(&format!("2026120100000{k}_step.sql"), sql);
-            assert_eq!(p.dev().await, 0, "{}", p.peek());
+#[test]
+fn a_setting_one_migration_changes_is_the_sessions_own_again_for_the_next() {
+    on_a_main_threads_stack(|| async {
+        for d in [Dialect::Postgres, Dialect::Mysql] {
+            let Some(mut p) = P::new(d).await else { continue };
+            let url = p.url.clone();
+            p.linear();
+            // MySQL commits each DDL statement on its own, so a table is a file of its own there.
+            let (setting, files): (&str, &[&str]) = match d {
+                // The role too, which `pg_settings` leaves out: set to the user the run is already, so it
+                // needs no role of its own (a run that makes one is refused elsewhere) and reads `none` unset.
+                Dialect::Postgres => ("search_path and role", &["create table inside (v text);\ncreate table seen (v text);", "select pg_catalog.set_config('search_path', '', false);\nselect pg_catalog.set_config('role', current_user, false);\ninsert into public.inside select current_setting('search_path') || ' as ' || current_setting('role');", "insert into seen select current_setting('search_path') || ' as ' || current_setting('role');"]),
+                _ => ("foreign_key_checks", &["create table inside (v text);", "create table seen (v text);", "set session foreign_key_checks = 0;\ninsert into inside select @@session.foreign_key_checks;", "insert into seen select @@session.foreign_key_checks;"]),
+            };
+            p.schema("create table inside (v text);\ncreate table seen (v text);");
+            for (k, sql) in files.iter().enumerate() {
+                p.file(&format!("2026120100000{k}_step.sql"), sql);
+                assert_eq!(p.dev().await, 0, "{}", p.peek());
+            }
+            let own = p.rows("select v from seen").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
+            assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+            let inside = p.rows("select v from inside").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
+            let seen = p.rows("select v from seen").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
+            // The reset ran both files on one session: the second saw the session's own setting, as dev's did.
+            assert_eq!(seen, own, "{setting} after the first file, in a reset");
+            assert_ne!(inside, own, "the {setting} the first file set holds for the rest of it");
+            assert_eq!(p.status().await, 0, "{}", p.peek());
+            forget(&url).await;
         }
-        let own = p.rows("select v from seen").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
-        assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
-        let inside = p.rows("select v from inside").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
-        let seen = p.rows("select v from seen").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
-        // The reset ran both files on one session: the second saw the session's own setting, as dev's did.
-        assert_eq!(seen, own, "{setting} after the first file, in a reset");
-        assert_ne!(inside, own, "the {setting} the first file set holds for the rest of it");
-        assert_eq!(p.status().await, 0, "{}", p.peek());
-        forget(&url).await;
-    }
+    });
 }
