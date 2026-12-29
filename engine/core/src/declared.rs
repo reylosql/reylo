@@ -14,7 +14,6 @@ use crate::api::Column;
 use crate::dialect::Dialect;
 use crate::types::{ArrayType, Coordinates, GeometrySubtype, Kind, Size, SizeUnit, Slot, Type};
 
-
 /// The most values an enum with no name of its own lists; one with more reads as its base type.
 const MAX_VALUES: usize = 6;
 
