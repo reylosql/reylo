@@ -10663,6 +10663,7 @@ async fn reset_on(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>
     let mut problems = file_problems(opts, &files, &strays, opts.schema_text()?.as_deref(), db.scripts());
     problems.extend(unreadable_grants(db, opts, &files, opts.schema_text()?.as_deref()).await?);
     problems.extend(missing_dir(opts, &read_history(db).await?));
+    problems.extend(makes_excluded(db, &run_order(opts, &files)).await?);
     if problems.is_empty() {
         problems.extend(dev_lock_notes(opts, &files, &[]).err());
     }
@@ -10692,6 +10693,73 @@ async fn reset_on(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>
         log(&format!("{} Rebuilt from {ran} migration{}", paint("green", "✓"), if ran == 1 { "" } else { "s" }));
     }
     Ok(0)
+}
+
+/// The refusal of a reset where one of `files`, the migrations it runs again, makes an object that is
+/// there and that `migrate.exclude` leaves out, which a reset never drops.
+#[cfg(feature = "cli")]
+fn makes_excluded<'a>(db: &'a mut Db, files: &'a [Migration]) -> Boxed<'a, Option<Problem>> {
+    Box::pin(async move {
+        if crate::exclude::current().is_empty() {
+            return Ok(None);
+        }
+        let d = db.dialect();
+        let ours = crate::exclude::with_prisma(true, crate::diff::read(db)).await?;
+        // What can't be read is left for the run to meet.
+        let Ok(all) = crate::exclude::scope(Default::default(), crate::exclude::with_prisma(true, crate::diff::read(db))).await else { return Ok(None) };
+        let excluded: Vec<&str> = all.objects.keys().filter(|id| !ours.objects.contains_key(*id)).map(String::as_str).collect();
+        let schema = if d == Dialect::Postgres { db.rows("select coalesce(current_schema(), '') as s").await?.first().map(|r| r.text("s").to_string()) } else { None };
+        let made = made_again(files, &excluded, &schema.unwrap_or_default(), d);
+        Ok((!made.is_empty()).then(|| {
+            Problem::new("makes-excluded", "The migrations make what migrate.exclude leaves out")
+                .lines(made)
+                .note("A reset never drops these, so the migrations would fail once everything else was dropped.")
+                .fix("Take them out of migrate.exclude in .reylo.yaml, or drop them yourself, then reset again", &["reylo db reset"])
+        }))
+    })
+}
+
+/// Each object among `there`, a schema's ids, that a statement of `files` makes, as a line. Only what is
+/// sure to fail where the object is there: not one made only where it isn't (`if not exists`, `or
+/// replace`, in a `do` block), nor after a statement that may drop or rename it, nor a sequence, which
+/// goes with a table that owns it, nor a Postgres function with arguments, which may be an overload. On
+/// Postgres an unqualified name is in `schema`, until its file sets another.
+#[cfg(feature = "cli")]
+fn made_again(files: &[Migration], there: &[&str], schema: &str, d: Dialect) -> Vec<String> {
+    static CREATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^create (?:(?:unlogged|materialized|recursive|foreign|virtual|algorithm = \w+|definer = \S+(?: @ ?\S+)?|sql security \w+) )*(schema|table|view|type|domain|function|procedure|publication|event trigger|event) (\S+(?: \( \))?)").expect("a valid pattern"));
+    static FREES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(drop|rename|set\W+schema)\b").expect("a valid pattern"));
+    // Kinds that share their names go by one of them.
+    let key = |kind: &str, name: &str| format!("{} {name}", match kind { "view" => "table", "domain" => "type", "procedure" if d == Dialect::Postgres => "function", _ => kind });
+    let there: Vec<String> = there.iter().filter_map(|id| id.split_once(' ')).map(|(kind, name)| key(kind, &name.replace('"', ""))).collect();
+    let words = |text: &str| text.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).map(String::from).collect::<BTreeSet<_>>();
+    let (mut out, mut freed) = (Vec::new(), BTreeSet::new());
+    for f in files {
+        // Each file starts on the session's own path.
+        let mut schema = schema;
+        for s in split_statements(&f.sql, d) {
+            // Each token as the server keeps a name, a space in it told from the space between two.
+            let as_kept = |t: &crate::sql::Token| {
+                let text = t.text.replace(' ', "\0");
+                if d == Dialect::Mysql || d == Dialect::Postgres && t.kind == crate::sql::TokenKind::Quoted { text } else { text.to_lowercase() }
+            };
+            let text = s.tokens.iter().map(as_kept).collect::<Vec<_>>().join(" ").replace(" . ", ".").replace(['"', '`', '[', ']'], "");
+            if let Some(c) = CREATE.captures(&text) {
+                let (kind, name) = (c[1].to_lowercase(), c[2].replace(" ( )", if d == Dialect::Postgres { "()" } else { "" }));
+                let made = [name.clone(), format!("{schema}.{name}")].into_iter().find(|n| there.contains(&key(&kind, n)));
+                out.extend(made.filter(|n| !n.split('.').any(|part| part != schema && words(part).is_subset(&freed))).map(|n| format!("  {} makes {kind} {n}", f.name)));
+            } else if !text.starts_with("create ") && text.contains("search_path") || text.starts_with("set ") && text.contains("schema") {
+                schema = "";
+            }
+            if FREES.is_match(&text) {
+                // One that writes its own statements may drop any object.
+                if text.contains("execute") {
+                    return out;
+                }
+                freed.append(&mut words(&text));
+            }
+        }
+    }
+    out
 }
 
 /// Takes the database to what an empty shadow holds, and forgets its history: in the same transaction
@@ -17671,6 +17739,48 @@ mod tests {
     fn the_schemas_a_file_creates_are_read_from_its_code() {
         let sql = "-- create schema a;\ncomment on table t is 'create schema b'; create schema C; create schema if not exists \"D\"; do $$ begin create schema e; end $$;";
         assert_eq!(schemas_in(sql), ["c", "D", "e"]);
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn what_a_migration_makes_again_is_read_from_its_statements() {
+        let made = |sql: &str, there: &[&str], d: Dialect| {
+            let file = |(k, sql): (usize, &str)| Migration { name: k.to_string(), time: String::new(), path: PathBuf::new(), sql: sql.into() };
+            made_again(&sql.split("|").enumerate().map(file).collect::<Vec<_>>(), there, "public", d)
+        };
+        let there = ["schema audit", "table audit.log", "table public.audit_log", "view public.\"V\"", "sequence public.s", "function public.f()", "function public.g(integer)", "type audit.kind", "publication p", "event trigger e"];
+        let pg = |sql: &str| made(sql, &there, Dialect::Postgres);
+        assert_eq!(
+            pg("create schema audit; create table Audit.\"log\" (id int);|create unlogged table audit_log (id int); create materialized view \"V\" as select 1; create procedure f() language sql as 'select 1'; create type audit.kind as enum ('a'); create publication p; create event trigger e on ddl_command_end execute function g()"),
+            ["  0 makes schema audit", "  0 makes table audit.log", "  1 makes table public.audit_log", "  1 makes view public.V", "  1 makes procedure public.f()", "  1 makes type audit.kind", "  1 makes publication p", "  1 makes event trigger e"]
+        );
+        for sql in [
+            "create schema if not exists audit; create table if not exists audit.log (id int); create or replace function f() returns int language sql as 'select 1'",
+            "create table v (id int); create table f (id int); create temp table audit_log (id int); create table app.audit_log (id int); create table \"audit_log x\" (id int)",
+            "set search_path = app; create table audit_log (id int)",
+            "set local schema 'app'; create table audit_log (id int)",
+            "create sequence s; create function f(a int) returns int language sql as 'select 1'; create function g(a text) returns int language sql as 'select 1'",
+            "-- create schema audit;\ndo $$ begin create schema audit; end $$; select 'create schema audit'",
+            "drop schema if exists audit cascade; create schema audit; create table audit.log (id int)",
+            "drop function f; create function f() returns int language sql as 'select 1'",
+            "alter table audit_log rename to old|create table audit_log (id int)",
+            "do $$ begin drop table audit_log; end $$|create table audit_log (id int)",
+            "do $$ begin execute 'drop table audit' || '_log'; end $$|create table audit_log (id int)",
+        ] {
+            assert!(pg(sql).is_empty(), "{sql}");
+        }
+        let mysql = |sql: &str| made(sql, &["table audit_log", "view v", "function f", "event e"], Dialect::Mysql);
+        assert_eq!(
+            mysql("create table `audit_log` (id int)|create algorithm=undefined definer=`root`@`%` sql security definer view v as select 1|create definer=root@localhost function f() returns int return 1|create event e on schedule every 1 day do select 1"),
+            ["  0 makes table audit_log", "  1 makes view v", "  2 makes function f", "  3 makes event e"]
+        );
+        assert!(mysql("create procedure f() select 1|create table Audit_Log (id int)|create trigger t before insert on users for each row insert into audit_log values (1)").is_empty());
+        // A path is its own function's or file's alone.
+        assert_eq!(pg("create or replace function h() returns int language sql set search_path = '' as 'select 1'; create type audit.kind as enum ('a'); create table audit_log (id int)"), ["  0 makes type audit.kind", "  0 makes table public.audit_log"]);
+        assert_eq!(pg("set search_path = app; create table audit_log (id int)|create table audit_log (id int)"), ["  1 makes table public.audit_log"]);
+        // What drops something else frees nothing.
+        assert_eq!(pg("drop table changelog; drop table audit_log_old|create table audit_log (id int)"), ["  1 makes table public.audit_log"]);
+        assert_eq!(made("create virtual table [Docs] using fts5(body)", &["table docs"], Dialect::Sqlite), ["  0 makes table docs"]);
     }
 
     #[test]

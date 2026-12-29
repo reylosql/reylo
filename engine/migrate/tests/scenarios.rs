@@ -669,6 +669,7 @@ for_each_dialect!(
     lock_writes_the_lock_from_what_a_database_ran,
     db_reset_rebuilds_a_database_from_its_migrations,
     db_reset_refuses_what_dev_refuses_before_it_drops_anything,
+    a_reset_refuses_a_migration_that_makes_what_is_excluded,
     db_push_refuses_a_schema_that_declares_nothing,
     a_merge_conflict_left_in_a_file_is_refused,
     new_without_schema_sql_writes_what_the_database_has,
@@ -1163,6 +1164,46 @@ async fn db_reset_refuses_what_dev_refuses_before_it_drops_anything(mut p: P) {
     assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
     assert!(p.rows("select name from users").await.is_empty());
     assert_eq!(p.history().await, ["20261027100000_users.sql"]);
+}
+
+/// A migration makes a table the project then lists under `migrate.exclude`, which a reset keeps and
+/// the migration can't make again: refused with nothing dropped, until the table is gone or off the
+/// list, or the migration makes it only where it isn't there.
+async fn a_reset_refuses_a_migration_that_makes_what_is_excluded(mut p: P) {
+    if p.d == Dialect::Sqlserver {
+        return;
+    }
+    let int = p.t.int;
+    let excluded = reylo_engine_core::config::Exclude { tables: vec![if p.d == Dialect::Postgres { "public.audit_log" } else { "audit_log" }.into()], ..Default::default() };
+    let (users, audit) = (format!("create table users (id {int});"), format!("create table audit_log (id {int});"));
+    let write = |p: &P, users: &str, audit: &str| {
+        p.schema(&format!("{users}\n{audit}"));
+        p.file("20261027100000_users.sql", users);
+        p.file("20261027110000_audit_log.sql", audit);
+    };
+    write(&p, &users, &audit);
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    for list in [&excluded, &Default::default()] {
+        p.exec("insert into users (id) values (1)").await;
+        p.exclude = excluded.clone();
+        p.output();
+        assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 1, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"The migrations make what migrate\.exclude leaves out\n  20261027110000_audit_log\.sql makes table (public\.)?audit_log\n");
+        assert_has!(&out, r"Nothing was changed\.");
+        assert_eq!((p.rows("select id from users").await.len(), p.history().await.len()), (1, 2));
+        if !list.is_empty() {
+            p.exec("drop table audit_log").await;
+        }
+        p.exclude = list.clone();
+        assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+        assert!(p.rows("select id from users").await.is_empty());
+    }
+    write(&p, &users, &audit.replace("create table", "create table if not exists"));
+    p.exec("insert into audit_log (id) values (1)").await;
+    p.exclude = excluded;
+    assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+    assert_eq!(p.rows("select id from audit_log").await.len(), 1);
 }
 
 async fn db_push_refuses_a_schema_that_declares_nothing(mut p: P) {
@@ -15722,6 +15763,43 @@ fn a_reset_makes_a_projects_own_table_in_prisma_again() {
     });
 }
 
+/// A reset refuses where a migration makes a schema or a function the project excludes, Prisma 8's
+/// schema as `init` once wrote it among them, beside a trigger it excludes on a table that goes. One
+/// that drops its own first makes it again, and so does one that makes an extension in such a schema.
+#[test]
+fn a_reset_refuses_an_excluded_schema_or_function_a_migration_makes() {
+    on_a_main_threads_stack(|| async {
+        let audit = "create schema audit; create table audit.log (id integer primary key);";
+        for (schema, sql, refusal) in [
+            ("audit", audit, Some("schema audit\\n  init\\.sql makes table audit\\.log")),
+            ("audit", &format!("drop schema if exists audit cascade; {audit}"), None),
+            ("kv", "create schema if not exists kv; create extension hstore schema kv;", None),
+            ("prisma", PRISMA_8, Some("schema prisma")),
+            ("none", "create function f() returns integer language sql as 'select 1';", Some("function public\\.f\\(\\)")),
+        ] {
+            let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+            let sql = format!("create table users (id integer primary key); {sql}");
+            p.schema(&sql);
+            p.file("init.sql", &sql);
+            assert_eq!(p.dev().await, 0, "{}", p.peek());
+            p.exec("insert into users values (1); create function stamp() returns trigger language plpgsql as 'begin return new; end'; create trigger stamp before insert on users for each row execute function stamp()").await;
+            p.exclude = reylo_engine_core::config::Exclude { schemas: names(&[schema]), functions: names(&["public.f", "public.stamp"]), triggers: names(&["public.users.stamp"]), ..Default::default() };
+            p.output();
+            let code = p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await;
+            let rows = p.rows("select * from users").await.len();
+            let Some(refusal) = refusal else {
+                assert_eq!((code, rows), (0, 0), "{}", p.peek());
+                continue;
+            };
+            assert_eq!((code, rows), (1, 1), "{}", p.peek());
+            assert_has!(p.output(), &format!(r"leaves out\n  init\.sql makes {refusal}\n"));
+            p.exclude = Default::default();
+            assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+            assert_eq!(p.status().await, 0, "{}", p.peek());
+        }
+    });
+}
+
 /// On MySQL: the tables PlanetScale's Vitess keeps after a schema change, in its current and older
 /// forms, gh-ost's changelog, checkpoint and cut-over sentry, and pt-online-schema-change's and LHM's
 /// triggers on the table they copied. Each copy itself, a table named like another copy, a trigger
@@ -16419,32 +16497,34 @@ async fn a_project_0_11_scoped_to_its_schemas_deploys_owning_the_whole_database(
 /// files on one session (`db reset` here) as on `migrate dev`'s file a session: `search_path` on
 /// Postgres, as pg_dump's output empties it, and `foreign_key_checks` on MySQL, as mysqldump's
 /// turns it off. A `set` still holds for the rest of its own file.
-#[tokio::test(flavor = "current_thread")]
-async fn a_setting_one_migration_changes_is_the_sessions_own_again_for_the_next() {
-    for d in [Dialect::Postgres, Dialect::Mysql] {
-        let Some(mut p) = P::new(d).await else { continue };
-        let url = p.url.clone();
-        p.linear();
-        // MySQL commits each DDL statement on its own, so a table is a file of its own there.
-        let (setting, files): (&str, &[&str]) = match d {
-            // The role too, which `pg_settings` leaves out: set to the user the run is already, so it
-            // needs no role of its own (a run that makes one is refused elsewhere) and reads `none` unset.
-            Dialect::Postgres => ("search_path and role", &["create table inside (v text);\ncreate table seen (v text);", "select pg_catalog.set_config('search_path', '', false);\nselect pg_catalog.set_config('role', current_user, false);\ninsert into public.inside select current_setting('search_path') || ' as ' || current_setting('role');", "insert into seen select current_setting('search_path') || ' as ' || current_setting('role');"]),
-            _ => ("foreign_key_checks", &["create table inside (v text);", "create table seen (v text);", "set session foreign_key_checks = 0;\ninsert into inside select @@session.foreign_key_checks;", "insert into seen select @@session.foreign_key_checks;"]),
-        };
-        p.schema("create table inside (v text);\ncreate table seen (v text);");
-        for (k, sql) in files.iter().enumerate() {
-            p.file(&format!("2026120100000{k}_step.sql"), sql);
-            assert_eq!(p.dev().await, 0, "{}", p.peek());
+#[test]
+fn a_setting_one_migration_changes_is_the_sessions_own_again_for_the_next() {
+    on_a_main_threads_stack(|| async {
+        for d in [Dialect::Postgres, Dialect::Mysql] {
+            let Some(mut p) = P::new(d).await else { continue };
+            let url = p.url.clone();
+            p.linear();
+            // MySQL commits each DDL statement on its own, so a table is a file of its own there.
+            let (setting, files): (&str, &[&str]) = match d {
+                // The role too, which `pg_settings` leaves out: set to the user the run is already, so it
+                // needs no role of its own (a run that makes one is refused elsewhere) and reads `none` unset.
+                Dialect::Postgres => ("search_path and role", &["create table inside (v text);\ncreate table seen (v text);", "select pg_catalog.set_config('search_path', '', false);\nselect pg_catalog.set_config('role', current_user, false);\ninsert into public.inside select current_setting('search_path') || ' as ' || current_setting('role');", "insert into seen select current_setting('search_path') || ' as ' || current_setting('role');"]),
+                _ => ("foreign_key_checks", &["create table inside (v text);", "create table seen (v text);", "set session foreign_key_checks = 0;\ninsert into inside select @@session.foreign_key_checks;", "insert into seen select @@session.foreign_key_checks;"]),
+            };
+            p.schema("create table inside (v text);\ncreate table seen (v text);");
+            for (k, sql) in files.iter().enumerate() {
+                p.file(&format!("2026120100000{k}_step.sql"), sql);
+                assert_eq!(p.dev().await, 0, "{}", p.peek());
+            }
+            let own = p.rows("select v from seen").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
+            assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+            let inside = p.rows("select v from inside").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
+            let seen = p.rows("select v from seen").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
+            // The reset ran both files on one session: the second saw the session's own setting, as dev's did.
+            assert_eq!(seen, own, "{setting} after the first file, in a reset");
+            assert_ne!(inside, own, "the {setting} the first file set holds for the rest of it");
+            assert_eq!(p.status().await, 0, "{}", p.peek());
+            forget(&url).await;
         }
-        let own = p.rows("select v from seen").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
-        assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
-        let inside = p.rows("select v from inside").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
-        let seen = p.rows("select v from seen").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
-        // The reset ran both files on one session: the second saw the session's own setting, as dev's did.
-        assert_eq!(seen, own, "{setting} after the first file, in a reset");
-        assert_ne!(inside, own, "the {setting} the first file set holds for the rest of it");
-        assert_eq!(p.status().await, 0, "{}", p.peek());
-        forget(&url).await;
-    }
+    });
 }
