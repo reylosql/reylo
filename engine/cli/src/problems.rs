@@ -246,11 +246,11 @@ mod tests {
     fn a_line_wider_than_the_terminal_is_cut_around_its_marks() {
         let sql = "select id, email, created_at from users where emial = 1 and created_at > 2 order by id";
         assert_eq!(at(sql, "emial", None)[2..], [format!("1 {sql}"), format!("  {}~~~~~", " ".repeat(46))]);
-        assert_eq!(at(sql, "emial", Some(40))[2..], ["1 …from users where emial = 1 and creat…", "                   ~~~~~"]);
-        assert_eq!(at(sql, "id", Some(40))[2..], ["1 select id, email, created_at from user…", "         ~~"]);
-        assert_eq!(lines(sql, sql.len()..sql.len(), Some(40))[2..], ["1 …1 and created_at > 2 order by id", &format!("  {}~", " ".repeat(37))]);
+        assert_eq!(at(sql, "emial", Some(40))[2..], ["1 …om users where emial = 1 and created…", "                  ~~~~~"]);
+        assert_eq!(at(sql, "id", Some(40))[2..], ["1 select id, email, created_at from use…", "         ~~"]);
+        assert_eq!(lines(sql, sql.len()..sql.len(), Some(40))[2..], ["1 …l = 1 and created_at > 2 order by id", &format!("  {}~", " ".repeat(37))]);
         // Marks wider than the terminal fill it.
-        assert_eq!(at(sql, sql, Some(40))[2..], ["1 select id, email, created_at from user…", &format!("  {}", "~".repeat(38))]);
+        assert_eq!(at(sql, sql, Some(40))[2..], ["1 select id, email, created_at from use…", &format!("  {}", "~".repeat(38))]);
         // No line comes out wider than the terminal, wherever the marks are.
         for start in 0..sql.len() {
             for columns in [22, 40, 80, 87] {

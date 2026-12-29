@@ -237,7 +237,7 @@ Everything `reylo` prints for a person follows one set of marks and one layout. 
 | ↓ | green | pulled |
 | · | dim | a pending migration's row, and the separator before a timing |
 
-A problem in a `.sql` file takes none of these marks. `reylo lint`, `reylo analyze` and a generator that `.reylo.yaml` configures print it as `tsc` prints an error, in its layout and its colours, through `engine/cli/src/problems.rs`: the place, `error` or `warning`, the message with the database's code, a blank line, then the SQL with its line numbers and `~` under the place. A blank line sets each problem apart, a file's come in the order of its lines, and `reylo lint` ends with `tsc`'s count:
+A problem in a `.sql` file takes none of these marks. `reylo lint`, `reylo analyze` and a generator that `.reylo.yaml` configures print it as `tsc` prints an error, in its layout and its colours, through `engine/cli/src/problems.rs`: the place, `error` or `warning`, the message as the type check words it, a blank line, then the SQL with its line numbers and `~` under the place. A blank line sets each problem apart, a file's come in the order of its lines, and `reylo lint` ends with `tsc`'s count:
 
 ```
 ✓ queries/get_user.sql

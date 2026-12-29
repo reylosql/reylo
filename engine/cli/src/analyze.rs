@@ -23,8 +23,8 @@ pub const USAGE: &str = "Usage: reylo analyze <file.sql | directory | 'glob' | -
 Prints what Reylo infers for each statement, as JSON by default, with the file
 it was read from when there are several. In a terminal each object takes one
 line where it fits; otherwise each statement takes one line. Each diagnostic
-also goes to standard error, as file:line:column and the message, with a caret
-under its place.
+also goes to standard error, laid out as tsc prints an error: its place and
+message, then the numbered line of SQL with ~ under the place.
 
 A directory is searched for .sql files, skipping node_modules, dist, build, out,
 target, coverage, hidden directories and what git ignores (unless git ignores

@@ -188,6 +188,8 @@ test("lint prints a statement it can't plan with its diagnostic, and exits 1 for
   const run = lint(root, ["q"]);
   assert.equal(run.status, 1, run.err);
   assert.equal(run.out, ["q/broken.sql:1:8 - error: no such column: nope", "", "1 select nope from calls", "         ~~~~", "", PASSED, "Found 1 error in q/broken.sql:1", ""].join("\n"));
+  // A file two paths name is checked and counted once.
+  assert.equal(lint(root, ["q", "q/broken.sql", "./q/broken.sql"]).out, run.out);
 });
 
 test("lint prints each error as reylo analyze writes it, the untyped parameters the project refuses included", () => {

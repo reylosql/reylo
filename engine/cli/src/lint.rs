@@ -68,10 +68,11 @@ pub fn run(args: &[String]) -> i32 {
     if watch && crate::ci(std::env::var_os("CI").as_deref()) {
         return fail("CI is set, and --watch runs until stopped; run reylo lint without it");
     }
-    let target = match Target::read("lint", None, &paths, url.clone()) {
+    let mut target = match Target::read("lint", None, &paths, url.clone()) {
         Ok(target) => target,
         Err(message) => return fail(&message),
     };
+    each_once(&mut target.inputs);
     let mut dialects: Vec<Dialect> = Vec::new();
     for dialect in target.databases.iter().map(|d| d.dialect) {
         if !dialects.contains(&dialect) {
@@ -182,6 +183,13 @@ async fn lint_all(target: &Target, sessions: &mut Sessions, watching: bool, repo
     Ok(0)
 }
 
+/// Leaves out a file that a path before named too, as a directory and a file in it do: the run
+/// counts files.
+fn each_once(inputs: &mut Vec<Input>) {
+    let mut seen = std::collections::HashSet::new();
+    inputs.retain(|input| input.path.as_ref().is_none_or(|path| seen.insert(path.clone())));
+}
+
 /// The line of a file whose statement has nothing to report. A statement of no file, as standard
 /// input's, has nothing to name, and the last line covers it.
 fn passed(input: &Input, report: &mut Report) {
@@ -260,6 +268,7 @@ async fn watch_all(mut target: Target, paths: &[String], url: Option<String>) ->
                 Err(message) => unread.push(message),
             }
         }
+        each_once(&mut inputs);
         // Otherwise only a file in a directory no statement was read from before, as a new
         // package's, has its project read.
         let mut read = if fresh { Target::new(url.clone(), cwd.clone()) } else { target.emptied() };
