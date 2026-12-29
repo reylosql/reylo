@@ -11,3 +11,4 @@ create table audit (id int primary key, action audit_action not null);
 create table profiles (username varchar(20) not null, display varchar(50) not null);
 create table items (id int primary key, quantity int not null, price numeric not null);
 create table hosts (id int primary key, addr inet not null, net cidr not null);
+create table spans (opens text not null check (opens ~ '^a'), closes text not null check (closes ~ '^z'));
