@@ -123,6 +123,12 @@ try {
   const ran = run(process.execPath, ["--import", "reylo/register", "main.ts"], { cwd: project, env }).trim();
   console.log(ran);
   if (ran !== `{"id":1,"name":"ada"}`) throw new Error(`the preload's run printed ${ran}`);
+  // A CommonJS program, beside the kind of hook tsx registers: on Node 24.0.0 (with-node.sh) it loads only because src/register.ts keeps it with Node's CommonJS loader.
+  writeFileSync(join(project, "hooks.mjs"), `import { register } from "node:module";\nregister("data:text/javascript,export const load = (url, context, next) => next(url, context)");\n`);
+  writeFileSync(join(project, "main.cjs"), `const { inspect } = require("node:util");\nconsole.log(inspect(require.cache[__filename] === module), typeof require("./user.sql").default);\n`);
+  const commonjs = run(process.execPath, ["--import", "./hooks.mjs", "--import", "reylo/register", "main.cjs"], { cwd: project, env }).trim();
+  console.log(commonjs);
+  if (commonjs !== "true object") throw new Error(`the preload's CommonJS run printed ${commonjs}`);
   if (!existsSync(join(project, "reylo", ".cache"))) throw new Error("the preload's build step wrote no reylo/.cache/");
 
   step("Postgres statements nested to the engine's bound");

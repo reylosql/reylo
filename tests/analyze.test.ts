@@ -315,6 +315,32 @@ test("a statement keeps the entries of a few databases, and the newest of them",
   assert.equal(readdirSync(join(root, "reylo", ".cache", "queries")).length, 4);
 });
 
+test("errors from databases without a statement's tables neither answer a build with no URL nor evict the analysis that does", async () => {
+  const { root, env } = project();
+  const typed = await analyze(root, env, SELECT);
+  assert.ok(typed.ok);
+  for (let i = 0; i < 6; i++) {
+    const db = new DatabaseSync(join(root, `empty${i}.db`));
+    db.exec(`create table t${i} (id integer)`);
+    db.close();
+    const refused = await analyze(root, { DATABASE_URL: `file:./empty${i}.db` }, SELECT);
+    assert.ok(refused.ok && refused.source === "database");
+    assert.match(refused.analysis.diagnostics[0]!.message, /no such table: users/);
+  }
+  assert.equal(readdirSync(join(root, "reylo", ".cache", "queries")).length, 4);
+  const offline = await analyze(root, {}, SELECT);
+  assert.ok(offline.ok);
+  assert.deepEqual([offline.entry, offline.analysis], [typed.entry, typed.analysis]);
+  // Refused by its own database too, the statement has no analysis left, whatever that database gave before.
+  const db = new DatabaseSync(join(root, "app.db"));
+  db.exec("drop table users");
+  db.close();
+  await analyze(root, env, SELECT);
+  const broken = await analyze(root, {}, SELECT);
+  assert.ok(broken.ok);
+  assert.match(broken.analysis.diagnostics[0]!.message, /no such table: users/);
+});
+
 test("writers adding different URLs to a shared cache prune the same statement together", async () => {
   const { root, env } = project();
   assert.ok((await analyze(root, env, SELECT)).ok);

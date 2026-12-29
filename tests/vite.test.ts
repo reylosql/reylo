@@ -175,9 +175,10 @@ function besideEnv(t: TestContext, place: "app" | "root") {
   const env = join(place === "app" ? app : root, ".env.local");
   const project = { app, env, duringEmit: undefined as (() => unknown) | undefined };
   t.mock.method(Session, "for", async () => ({
-    project: { watched: [env], dialect: "postgres" },
+    project: { root: app, watched: [env], dialect: "postgres" },
     analyze: async () => ({ ok: true, entry: join(app, "package.json"), analysis: { diagnostics: [], params: [], columns: [] } }),
     lex: () => ({ params: [] }),
+    keptModule: () => ({ keep() {} }),
     emit: async () => {
       const code = `export default ${JSON.stringify(existsSync(env) ? readFileSync(env, "utf8") : "absent")}`;
       const run = project.duringEmit;

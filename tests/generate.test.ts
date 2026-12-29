@@ -257,6 +257,54 @@ test("reylo generate:typescript writes and maintains reylo/.cache/ for offline r
   assert.equal(existsSync(join(root, "after.ts")), false);
 });
 
+test("in the cache Rust and TypeScript share, an offline build reads the database that typed a query, never a newer error from one without its tables", async () => {
+  const root = project({ "Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\n', "q/get_user.sql": "select id, name from users where id = :id\n" }, { sqlite: SQLITE, env: "" });
+  for (const name of ["empty", "test"]) {
+    const db = new DatabaseSync(join(root, `${name}.db`));
+    db.exec("create table other (id integer)");
+    db.close();
+  }
+  const generate = (generator: string, env: Record<string, string>) => reylo(root, [`generate:${generator}`, "q", "--out", generator === "typescript" ? "out.ts" : "out.rs"], { ...ENV, ...env });
+  const refused = (r: ReturnType<typeof reylo>) => {
+    assert.equal(r.status, 1);
+    assert.match(r.err, /no such table: users/);
+  };
+  const offline = { REYLO_OFFLINE: "1", DATABASE_URL: "file:./empty.db" };
+  // An error alone is the answer.
+  refused(generate("rust-sqlx", { DATABASE_URL: "file:./empty.db" }));
+  refused(generate("rust-sqlx", offline));
+  refused(generate("typescript", {}));
+  const typed = () => {
+    const rust = generate("rust-sqlx", offline);
+    assert.equal(rust.status, 0, rust.err);
+    const typescript = generate("typescript", {});
+    assert.equal(typescript.status, 0, typescript.err);
+  };
+  assert.equal(generate("rust-sqlx", { DATABASE_URL: "file:./app.db" }).status, 0);
+  typed();
+  // A newer error, from a Rust build and then from the type check.
+  refused(generate("rust-sqlx", { DATABASE_URL: "file:./test.db" }));
+  typed();
+  const db = new DatabaseSync(join(root, "test.db"));
+  db.exec("create table another (id integer)");
+  db.close();
+  const session = await Session.open(root, { DATABASE_URL: "file:./test.db" });
+  try {
+    const outcome = await session.analyze(readFileSync(join(root, "q/get_user.sql"), "utf8"));
+    assert.ok(outcome.ok && outcome.source === "database" && outcome.analysis.diagnostics.length === 1);
+  } finally {
+    await session.close();
+  }
+  typed();
+  // Refused by the database that typed it, the query is broken, and no older analysis hides it.
+  const app = new DatabaseSync(join(root, "app.db"));
+  app.exec("drop table users");
+  app.close();
+  refused(generate("rust-sqlx", { DATABASE_URL: "file:./app.db" }));
+  refused(generate("rust-sqlx", offline));
+  refused(generate("typescript", {}));
+});
+
 test("each .sql file's project is its own directory's, in reylo generate:rust-sqlx and reylo generate:typescript, and a folder's own project file is read", () => {
   // A crate (and a package) whose own database types id as an integer, holding a Go module whose .env names one that types it as text.
   const root = project({ "Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\n', "q/get_user.sql": "select id from users where id = :id\n", "svc/go.mod": "module example.com/svc\n", "svc/.env": "DATABASE_URL=file:./svc.db\n", "svc/q/get_svc_user.sql": "select id from users where id = :id\n" }, { sqlite: "create table users (id integer primary key)" });

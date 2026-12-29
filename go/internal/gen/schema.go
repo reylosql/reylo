@@ -269,7 +269,7 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 			m.file.imports["encoding/json"] = true
 			return "[]json.RawMessage", nil
 		}
-		el, err := m.slotType(schemaSlot("", items, nil, false), at.inside(singular(at.name), "each element of "+at.where))
+		el, err := m.slotType(schemaSlot("", items, nil, false), at.element("each element"))
 		if err != nil {
 			return "", err
 		}
@@ -327,7 +327,7 @@ func (m *mapper) schemaObject(n schemaNode, at place) (string, error) {
 	keys := orderedKeys(n["properties"])
 	others := schemaSlot("additional_property", n["additionalProperties"], nil, false)
 	if len(keys) == 0 {
-		v, err := m.slotType(others, at.inside(singular(at.name), "each value of "+at.where))
+		v, err := m.slotType(others, at.element("each value"))
 		if err != nil {
 			return "", err
 		}

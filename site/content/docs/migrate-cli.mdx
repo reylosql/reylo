@@ -88,7 +88,8 @@ It leaves out its own history table, and those of other migration tools:
 
 | Tool | Table |
 | --- | --- |
-| Prisma Migrate | `_prisma_migrations` |
+| Prisma 8 | `config`, `contract`, `ledger`, and `signatures`, in its `prisma` schema on Postgres |
+| Prisma 7 | `_prisma_migrations` |
 | Drizzle Kit | `__drizzle_migrations`, in its `drizzle` schema on Postgres |
 | Knex | `knex_migrations`, `knex_migrations_lock` |
 | Kysely | `kysely_migration`, `kysely_migration_lock` |
@@ -791,6 +792,8 @@ Resetting postgres://localhost:5432/app
   ✓ 20261104140347_add_bio.sql  applied · 4 ms
 ✓ Rebuilt from 2 migrations
 ```
+
+Objects under [`migrate.exclude`](/docs/configuration#migrateexclude) stay too. A reset can't rerun a plain `create` for one of them. Take the object off the list first, or drop it yourself. Either way, you lose its rows.
 
 ### `wipe`
 

@@ -327,8 +327,9 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
 
     for r in db
         .rows(&format!(
-            "select n.oid, format('%I', n.nspname) as name, {} as acl from pg_namespace n where {ns} and {} and {} and {}",
+            "select n.oid, format('%I', n.nspname) as name, {} as acl, exists (select 1 from pg_class c where c.relnamespace = n.oid and {}) as prisma from pg_namespace n where {ns} and {} and {} and {}",
             acl("n.nspacl", 'n', "n.nspowner"),
+            crate::exclude::pg_prisma_table("c"),
             not_extension("pg_namespace", "n"),
             not_platform_schema("n"),
             pg_not_history_schema("n")
@@ -337,8 +338,9 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
     {
         let id = format!("schema {}", r.text("name"));
         ids.namespaces.insert(oid(&r, "oid"), id.clone());
-        let create = if r.text("name") == "public" { "create schema if not exists public".to_string() } else { format!("create schema {}", r.text("name")) };
-        s.add(Object { id: id.clone(), kind: Some(Kind::Schema), def: String::new(), create: vec![create], drop: vec![format!("drop schema {}", r.text("name"))], ..Object::default() });
+        // It stays where Prisma 8's own tables are in it.
+        let drop = if r.flag("prisma") { vec![] } else { vec![format!("drop schema {}", r.text("name"))] };
+        s.add(Object { id: id.clone(), kind: Some(Kind::Schema), def: String::new(), create: vec![create_schema(r.text("name"))], drop, ..Object::default() });
         grants(&mut s, r.text("acl"), r.text("name"), &id, "schema");
     }
 
@@ -346,8 +348,9 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         .rows(&format!(
             "select x.oid, format('%I', x.extname) as name, format('%I', n.nspname) as schema,
               nullif(obj_description(x.oid, 'pg_extension'), (select a.comment from pg_available_extensions a where a.name = x.extname)) as comment,
-              (select a.comment from pg_available_extensions a where a.name = x.extname) as made_with
+              (select a.comment from pg_available_extensions a where a.name = x.extname) as made_with, {} as named
             from pg_extension x join pg_namespace n on n.oid = x.extnamespace where x.extname <> 'plpgsql' and {}",
+            crate::catalog::pg_names_its_schema("x", "n"),
             project_extension("x", "n")
         ))
         .await?
@@ -372,7 +375,9 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
             id,
             kind: Some(Kind::Extension),
             def: r.text("schema").to_string(),
-            create: vec![format!("create extension if not exists {} with schema {}", r.text("name"), r.text("schema"))],
+            // The schema its control file names is made with it, where a platform's (Supabase's `pgmq`) is
+            // in no plan, and named here would have to exist.
+            create: vec![format!("create extension if not exists {}{}", r.text("name"), if r.flag("named") { String::new() } else { format!(" with schema {}", r.text("schema")) })],
             drop: vec![format!("drop extension {}", r.text("name"))],
             change: Change::Alter { blocks: false },
             ..Object::default()
@@ -1711,19 +1716,36 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         });
     }
 
+    // A policy on an extension's table goes with the extension, and one the extension's script made
+    // (pg_cron's on `cron.job`) is made with it too. Postgres records the table alone as its member, so a
+    // script's policy is told by a member made after it in the same transaction, which a project's own
+    // policy there has none of. One a script ends on is read as the project's, and a plan that makes both
+    // fails, where the other way round it would leave out the project's and say nothing. One on the table
+    // of an extension that isn't the project's is that extension's.
+    let script_made = if db.is_dsql() {
+        "false" // It has no extensions.
+    } else {
+        "exists (select 1 from pg_depend t join pg_depend m on m.refclassid = t.refclassid and m.refobjid = t.refobjid and m.deptype = 'e'
+                where t.classid = 'pg_class'::regclass and t.objid = c.oid and t.deptype = 'e' and m.xmin = p.xmin and m.cmin::text::bigint > p.cmin::text::bigint)"
+    };
     for r in db
         .rows(&format!(
-            "select p.oid, format('%I', p.polname) as name, format('%I.%I', n.nspname, c.relname) as rel, c.oid as reloid, p.polcmd as cmd, p.polpermissive as permissive,
+            "select p.oid, format('%I', p.polname) as name, format('%I.%I', n.nspname, c.relname) as rel, c.oid as reloid, p.polcmd as cmd, p.polpermissive as permissive, not {} as extensions, {script_made} as script_made,
               (select string_agg(case when r = 0 then 'public' else quote_ident(pg_get_userbyid(r)) end, ', ' order by 1) from unnest(p.polroles) r) as roles,
               pg_get_expr(p.polqual, p.polrelid) as qual, pg_get_expr(p.polwithcheck, p.polrelid) as check
             from pg_policy p join pg_class c on c.oid = p.polrelid join pg_namespace n on n.oid = c.relnamespace where {ns} and {kept_rel}",
+            not_extension("pg_class", "c")
         ))
         .await?
     {
+        let extension = ids.members.get(&("pg_class".to_string(), oid(&r, "reloid"))).cloned();
+        if r.flag("extensions") && extension.is_none() {
+            continue;
+        }
         let (rel, name) = (r.text("rel"), r.text("name"));
         let id = format!("policy {rel}.{name}");
         ids.policies.insert(oid(&r, "oid"), id.clone());
-        let table = relations.get(&oid(&r, "reloid")).map(|(t, _)| t.clone());
+        let owner = extension.or_else(|| relations.get(&oid(&r, "reloid")).map(|(t, _)| t.clone()));
         let cmd = match r.text("cmd") {
             "r" => "select",
             "a" => "insert",
@@ -1741,7 +1763,8 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
         s.add(Object {
             id,
             kind: Some(Kind::Policy),
-            owner: table,
+            owner,
+            inline: r.flag("script_made"),
             create: vec![format!("create policy {name} on {rel} {def}")],
             drop: vec![format!("drop policy {name} on {rel}")],
             def,
@@ -3336,13 +3359,19 @@ pub async fn inherited_renames(db: &mut Db, target: &BTreeMap<String, BTreeSet<S
     Ok(out)
 }
 
+/// Makes the schema `name`, passing over `public` and `prisma`, which a database may have already:
+/// Prisma 8 makes the second for its own tables.
+fn create_schema(name: &str) -> String {
+    format!("create schema {}{name}", if matches!(name, "public" | "prisma") { "if not exists " } else { "" })
+}
+
 /// The statements that move the tables `moved` names, its new schemas first: run on the database
 /// `from` was read from, ahead of the plan read from it afterwards, which opens with them.
 pub fn moves(from: &Schema, to: &Schema) -> Vec<String> {
     let mut out = Vec::new();
     for (old, new) in moved(from, to) {
         let Some((schema, _)) = split_name(&new) else { continue };
-        let create = format!("create schema {schema}");
+        let create = create_schema(schema);
         if !from.objects.contains_key(&format!("schema {schema}")) && !out.contains(&create) {
             out.push(create);
         }

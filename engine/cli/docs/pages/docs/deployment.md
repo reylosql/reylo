@@ -120,7 +120,16 @@ steps:
   - run: npm run typecheck
 ```
 
-**Prisma**, `.github/workflows/ci.yml`:
+**Prisma 8**, `.github/workflows/ci.yml`:
+
+```yaml
+steps:
+  # ...
+  - run: npx prisma db migrate
+  - run: npm run typecheck
+```
+
+**Prisma 7**, `.github/workflows/ci.yml`:
 
 ```yaml
 steps:
@@ -259,7 +268,7 @@ Which entries Reylo reads depends on your URL (`direct_url` comes before `DATABA
 
 - **Exact entry match:** Offline, an entry must match the SQL text, the dialect, the engine's fingerprint, and the format. If none does, the build fails.
 - **Reachable database:** Reylo reuses a cached analysis if the live schema's fingerprint matches, even after a reverted migration. If not, it analyzes the query again. Rejected SQL, a bad config, or a login error fails the build, with no fallback to the cache.
-- **No URL set:** Reylo reads the newest compatible entry for each statement, so entries may come from different databases.
+- **No URL set:** Reylo reads the newest compatible entry for each statement, so entries may come from different databases. A cached error counts only if no database accepted the statement.
 - **Unreachable server:** If a server's URL is unreachable, Reylo reads only the entries cached for that same database.
 - **Missing SQLite file:** Reylo tries that file's entry first, then the newest compatible entry from another path. If you pass `--url` to the CLI, it doesn't try other paths.
 

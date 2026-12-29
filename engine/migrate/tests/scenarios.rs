@@ -669,6 +669,7 @@ for_each_dialect!(
     lock_writes_the_lock_from_what_a_database_ran,
     db_reset_rebuilds_a_database_from_its_migrations,
     db_reset_refuses_what_dev_refuses_before_it_drops_anything,
+    a_reset_refuses_a_migration_that_makes_what_is_excluded,
     db_push_refuses_a_schema_that_declares_nothing,
     a_merge_conflict_left_in_a_file_is_refused,
     new_without_schema_sql_writes_what_the_database_has,
@@ -1163,6 +1164,46 @@ async fn db_reset_refuses_what_dev_refuses_before_it_drops_anything(mut p: P) {
     assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
     assert!(p.rows("select name from users").await.is_empty());
     assert_eq!(p.history().await, ["20261027100000_users.sql"]);
+}
+
+/// A migration makes a table the project then lists under `migrate.exclude`, which a reset keeps and
+/// the migration can't make again: refused with nothing dropped, until the table is gone or off the
+/// list, or the migration makes it only where it isn't there.
+async fn a_reset_refuses_a_migration_that_makes_what_is_excluded(mut p: P) {
+    if p.d == Dialect::Sqlserver {
+        return;
+    }
+    let int = p.t.int;
+    let excluded = reylo_engine_core::config::Exclude { tables: vec![if p.d == Dialect::Postgres { "public.audit_log" } else { "audit_log" }.into()], ..Default::default() };
+    let (users, audit) = (format!("create table users (id {int});"), format!("create table audit_log (id {int});"));
+    let write = |p: &P, users: &str, audit: &str| {
+        p.schema(&format!("{users}\n{audit}"));
+        p.file("20261027100000_users.sql", users);
+        p.file("20261027110000_audit_log.sql", audit);
+    };
+    write(&p, &users, &audit);
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    for list in [&excluded, &Default::default()] {
+        p.exec("insert into users (id) values (1)").await;
+        p.exclude = excluded.clone();
+        p.output();
+        assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 1, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, r"The migrations make what migrate\.exclude leaves out\n  20261027110000_audit_log\.sql makes table (public\.)?audit_log\n");
+        assert_has!(&out, r"Nothing was changed\.");
+        assert_eq!((p.rows("select id from users").await.len(), p.history().await.len()), (1, 2));
+        if !list.is_empty() {
+            p.exec("drop table audit_log").await;
+        }
+        p.exclude = list.clone();
+        assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+        assert!(p.rows("select id from users").await.is_empty());
+    }
+    write(&p, &users, &audit.replace("create table", "create table if not exists"));
+    p.exec("insert into audit_log (id) values (1)").await;
+    p.exclude = excluded;
+    assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+    assert_eq!(p.rows("select id from audit_log").await.len(), 1);
 }
 
 async fn db_push_refuses_a_schema_that_declares_nothing(mut p: P) {
@@ -5112,6 +5153,8 @@ on!(
     the_platforms_objects_are_in_every_shadow_as_a_role_of_its_own,
     a_run_never_makes_a_role,
     a_projects_extension_in_pg_catalog_is_written,
+    what_hangs_on_an_extensions_table_is_the_extensions,
+    what_an_extension_makes_in_its_own_schema_is_data,
     a_hypertable_is_said_to_be_unread,
     a_dump_makes_a_schema_its_extensions_share_once,
     init_introspect_and_new_need_no_pg_dump,
@@ -5363,6 +5406,70 @@ fn a_project_with_pg_cron_replays_in_shadows() {
         assert_eq!(e.dry_run().await, 0, "{}", e.peek());
         assert_has!(e.output(), r"Tested 1 pending migration:");
         forget(&e.url).await;
+
+        // The policies pg_cron makes on its tables are its own, which Postgres doesn't record. Made by a
+        // superuser the project's role can't act as, as a host makes it, no shadow has it: init leaves
+        // them out, and no plan makes or drops them.
+        let policies = async |p: &P| p.rows("select string_agg(polname::text, ' ' order by polname) as p from pg_policy").await[0].text("p").to_string();
+        let own = "cron_job_policy cron_job_run_details_policy";
+        let written = |p: &P, name: &str| {
+            let file = p.files().into_iter().find(|f| f.ends_with(&format!("_{name}.sql"))).unwrap();
+            std::fs::read_to_string(p.dir.join("migrations").join(file)).unwrap()
+        };
+        let Some(mut h) = P::pg_cron().await else { return };
+        h.exec("do $$ begin create role madv_hosted login createdb; exception when duplicate_object or unique_violation then null; end $$").await;
+        h.exec(&format!("create extension pg_cron; alter database {} owner to madv_hosted", h.name)).await;
+        h.url = as_role(&h.url, "madv_hosted");
+        h.exec("create table runs (id int)").await;
+        assert_eq!(h.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", h.peek());
+        let schema = std::fs::read_to_string(h.dir.join("schema.sql")).unwrap();
+        assert!(!schema.contains("cron"), "{schema}");
+        h.schema(&format!("{schema}\ncreate table teams (id int);"));
+        assert_eq!(h.run(async |o, log| reylo_migrate::create(o, "teams", &Default::default(), log).await).await, 0, "{}", h.peek());
+        assert_eq!(h.dev().await, 0, "{}", h.peek());
+        assert_eq!(h.dry_run().await, 0, "{}", h.peek());
+        assert_eq!(h.migrate().await, 0, "{}", h.peek());
+        assert_eq!(h.status().await, 0, "{}", h.peek());
+        h.schema(&format!("{schema}\ncreate table teams (id int); create table tags (id int);"));
+        assert_eq!(h.db_push().await, 0, "{}", h.peek());
+        assert_eq!(policies(&h).await, own);
+        forget(&h.url).await;
+
+        // A migration that adds it makes them with it, beside one the project adds to its tables, and one
+        // that drops it drops them all with it.
+        let Some(mut m) = P::pg_cron().await else { return };
+        m.schema("create table runs (id int);");
+        assert_eq!(m.run(async |o, log| reylo_migrate::create(o, "runs", &Default::default(), log).await).await, 0, "{}", m.peek());
+        m.schema("create extension pg_cron; create policy mine on cron.job using (true); create table runs (id int);");
+        assert_eq!(m.run(async |o, log| reylo_migrate::create(o, "cron", &Default::default(), log).await).await, 0, "{}", m.peek());
+        assert!(written(&m, "cron").contains("create extension") && written(&m, "cron").contains("create policy mine") && !written(&m, "cron").contains("cron_job"), "{}", written(&m, "cron"));
+        assert_eq!(m.dev().await, 0, "{}", m.peek());
+        assert_eq!(m.status().await, 0, "{}", m.peek());
+        assert_eq!(policies(&m).await, format!("{own} mine"));
+        m.schema("create table runs (id int);");
+        assert_eq!(m.run(async |o, log| reylo_migrate::create(o, "no_cron", &Default::default(), log).await).await, 0, "{}", m.peek());
+        assert!(written(&m, "no_cron").contains("drop extension pg_cron") && !written(&m, "no_cron").contains("policy"), "{}", written(&m, "no_cron"));
+        assert_eq!(m.dev().await, 0, "{}", m.peek());
+        forget(&m.url).await;
+
+        // So does a push. One the project adds to its tables is made and dropped where a push has something
+        // else to change: alone it is no change the comparison sees.
+        let Some(mut u) = P::pg_cron().await else { return };
+        u.schema("create extension pg_cron; create table runs (id int);");
+        assert_eq!(u.db_push().await, 0, "{}", u.peek());
+        assert_eq!(policies(&u).await, own);
+        u.schema("create extension pg_cron; create table runs (id int, at int); create policy mine on cron.job using (true);");
+        assert_eq!(u.db_push().await, 0, "{}", u.peek());
+        assert_eq!(policies(&u).await, format!("{own} mine"));
+        u.schema("create extension pg_cron; create table runs (id int, at int, until int);");
+        assert_eq!(u.db_push().await, 0, "{}", u.peek());
+        assert_eq!(policies(&u).await, own);
+        // A shadows' server without pg_cron: the push leaves the target's as it is.
+        let bare = std::env::var("REYLO_TEST_PG").unwrap();
+        u.schema("create table runs (id int, at int, until int); create table tags (id int);");
+        assert_eq!(u.run(async |o, log| reylo_migrate::db_push(&Options { shadow_url: Some(bare.clone()), ..o.clone() }, false, &Default::default(), log).await).await, 0, "{}", u.peek());
+        assert_eq!(policies(&u).await, own);
+        forget(&u.url).await;
 
         // On another database of the server, pg_cron refuses the target, and so each shadow refuses it too.
         let Some(mut o) = P::pg_cron().await else { return };
@@ -10620,6 +10727,206 @@ mod adversarial {
         db.close().await;
     }
 
+    /// Postgres records an extension's table as the extension's member, and nothing that hangs on it: its
+    /// policies, triggers, rules, indexes and constraints, and the comments on them. An extension here is
+    /// given such a table, which no shadow's has, made by a superuser out of reach as a host makes
+    /// pg_cron's. None of it is the project's: init writes none, in the dump it takes as no shadow makes
+    /// the table, and no command reports any.
+    pub async fn what_hangs_on_an_extensions_table_is_the_extensions(mut p: P) {
+        p.changes_server().await;
+        p.exec("do $$ begin create role madv_ext login createdb; exception when duplicate_object or unique_violation then null; end $$").await;
+        p.exec(&format!("alter database {} owner to madv_ext", p.name)).await;
+        p.exec(
+            "create extension fuzzystrmatch; create schema held; grant usage on schema held to public;
+            create function held.touch() returns trigger language plpgsql as $$ begin return new; end $$;
+            create table held.jobs (id int primary key, owner text not null default current_user, parent int constraint jobs_parent references held.jobs, constraint jobs_positive check (id > 0));
+            create index jobs_owner on held.jobs (owner);
+            alter table held.jobs enable row level security; create policy jobs_policy on held.jobs using (owner = current_user);
+            create trigger jobs_touch before insert on held.jobs for each row execute function held.touch();
+            create rule jobs_rule as on delete to held.jobs do also nothing;
+            comment on table held.jobs is 'the extension''s'; comment on column held.jobs.owner is 'the extension''s'; comment on index held.jobs_owner is 'the extension''s';
+            comment on constraint jobs_positive on held.jobs is 'the extension''s'; comment on policy jobs_policy on held.jobs is 'the extension''s';
+            comment on trigger jobs_touch on held.jobs is 'the extension''s'; comment on rule jobs_rule on held.jobs is 'the extension''s';
+            alter extension fuzzystrmatch add schema held; alter extension fuzzystrmatch add function held.touch(); alter extension fuzzystrmatch add table held.jobs",
+        )
+        .await;
+        p.url = as_role(&p.url, "madv_ext");
+        p.exec("create table users (id int primary key)").await;
+        assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", p.peek());
+        let schema = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
+        assert!(schema.contains("fuzzystrmatch") && !schema.contains("held"), "{schema}");
+        p.strict = true;
+        assert_eq!(p.status().await, 0, "{}", p.peek());
+        p.schema(&format!("{schema}\ncreate table teams (id int primary key);\n"));
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "teams", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.status().await, 0, "{}", p.peek());
+        let said = p.output();
+        assert!(!said.contains("held"), "{said}");
+    }
+
+    /// pgmq makes each queue's tables as the app runs, in the schema its control file names, which
+    /// Postgres records as nobody's, or before pgmq 1.6 as the extension's; another extension's script
+    /// makes the schema itself, a member. Queues are data: no command but a reset or a wipe writes,
+    /// reports or drops one, or a policy or an index on it, where no file makes it. A table the files make
+    /// there is the project's. The extension is pgmq in small, from files the server writes for Postgres
+    /// 18 to find.
+    pub async fn what_an_extension_makes_in_its_own_schema_is_data(p: P) {
+        if p.rows("select 1 where current_setting('server_version_num')::int >= 180000").await.is_empty() {
+            return;
+        }
+        let create = async |p: &mut P, name: &str, drop: &[&str]| {
+            let choices = reylo_migrate::Choices { drop: drop.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+            p.output();
+            p.run(async |o, log| reylo_migrate::create(o, name, &choices, log).await).await
+        };
+        let reset = async |p: &mut P| {
+            p.output();
+            p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await
+        };
+        let tables = async |p: &P| p.rows("select coalesce(string_agg(relname, ',' order by relname), '') as t from pg_class where relnamespace = to_regnamespace('pgmq') and relkind = 'r'").await[0].text("t").to_string();
+        for (named, registers) in [(true, false), (true, true), (false, false)] {
+            let dir = format!("/tmp/{}_{named}_{registers}", p.name);
+            let with_extension = async || {
+                let q = P::new(Dialect::Postgres).await.unwrap();
+                q.exec(&format!("alter database {} set extension_control_path = '{dir}:$system'", q.name)).await;
+                q
+            };
+            let (control, schema) = if named { ("schema = pgmq", "") } else { ("", "create schema pgmq; ") };
+            let register = if registers { "execute format('alter extension pgmq add table pgmq.%I', 'q_' || n); " } else { "" };
+            p.exec(&format!(
+                "copy (select unnest(array['default_version = 1', 'relocatable = false', '{control}'])) to program 'mkdir -p {dir}/extension && cat > {dir}/extension/pgmq.control';
+                copy (select $x${schema}create function pgmq.create(n text) returns void language plpgsql as $f$ begin execute format('create table pgmq.%I (id bigint generated always as identity primary key, body jsonb)', 'q_' || n); {register}end $f$;$x$) to program 'cat > {dir}/extension/pgmq--1.sql'"
+            ))
+            .await;
+
+            // A database with a queue, adopted, then given another as the app runs.
+            let mut a = with_extension().await;
+            let kept = async |a: &P| {
+                let rows = a.rows("select concat((select count(*) from pgmq.q_orders), (select count(*) from pgmq.q_late), (select count(*) from pg_policy where polname = 'mine'), (select count(*) from pg_class where relname = 'mine_idx')) as k").await;
+                assert_eq!(rows[0].text("k"), "1011", "{named} {registers}");
+            };
+            a.exec("create extension pgmq; create table users (id int primary key); select pgmq.create('orders'); insert into pgmq.q_orders (body) values ('{}');
+                alter table pgmq.q_orders enable row level security; create policy mine on pgmq.q_orders using (true); create index mine_idx on pgmq.q_orders (body)").await;
+            assert_eq!(a.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", a.peek());
+            assert_eq!(a.output().contains("Left out a table in an extension's schema (pgmq)"), !registers);
+            let schema = std::fs::read_to_string(a.dir.join("schema.sql")).unwrap();
+            assert!(schema.to_lowercase().contains("create extension") && !schema.contains("q_orders"), "{schema}");
+            a.exec("select pgmq.create('late')").await;
+            assert_eq!(a.status().await, 0, "{}", a.peek());
+            assert_eq!(a.dev().await, 0, "{}", a.peek());
+            let schema = format!("{schema}\ncreate table teams (id int primary key);");
+            a.schema(&schema);
+            assert_eq!(create(&mut a, "teams", &[]).await, 0, "{}", a.peek());
+            assert!(!a.peek().contains("pgmq"), "{}", a.peek());
+            assert_eq!(a.dev().await, 0, "{}", a.peek());
+            assert_eq!(a.dry_run().await, 0, "{}", a.peek());
+            assert_eq!(a.migrate().await, 0, "{}", a.peek());
+            assert_eq!(a.status().await, 0, "{}", a.peek());
+            a.schema(&format!("{schema}\ncreate table tags (id int primary key);"));
+            assert_eq!(a.db_push().await, 0, "{}", a.peek());
+            kept(&a).await;
+            // Another change made by hand is reported alone.
+            a.schema(&schema);
+            a.exec("alter table users add column by_hand int").await;
+            a.output();
+            assert_eq!(a.dry_run().await, 1);
+            assert!(a.peek().contains("by_hand") && !a.peek().contains("pgmq"), "{}", a.peek());
+            // A reset drops them, with the extension its files make, and says each with its rows.
+            assert_eq!(reset(&mut a).await, 0, "{}", a.peek());
+            assert!(a.peek().contains("pgmq.q_orders (1 row)"), "{}", a.peek());
+            assert_eq!(a.status().await, 0, "{}", a.peek());
+            // A schema.sql with more of its own there than the migrations make isn't certified by one.
+            a.schema(&format!("{schema}\ncreate table pgmq.mine (id int primary key);"));
+            assert_eq!(reset(&mut a).await, 0, "{}", a.peek());
+            assert_has!(a.output(), r"ahead of the migrations");
+            assert_eq!(tables(&a).await, "");
+
+            // Where the files don't make the extension, a push leaves its queues too, and a reset leaves it,
+            // with a queue it keeps as its own. A wipe empties each table a reset would drop.
+            let mut b = with_extension().await;
+            b.exec("create extension pgmq").await;
+            b.schema("create table users (id int primary key);");
+            assert_eq!(create(&mut b, "users", &[]).await, 0, "{}", b.peek());
+            assert_eq!(b.dev().await, 0, "{}", b.peek());
+            b.exec("select pgmq.create('orders'); insert into pgmq.q_orders (body) values ('{}'), ('{}')").await;
+            b.schema("create table users (id int primary key, name text);");
+            assert_eq!(b.db_push().await, 0, "{}", b.peek());
+            assert_eq!(b.rows("select count(*) as n from pgmq.q_orders").await[0].text("n"), "2");
+            b.schema("create table users (id int primary key);");
+            b.output();
+            assert_eq!(b.run(async |o, log| reylo_migrate::db_wipe(o, false, log).await).await, 0, "{}", b.peek());
+            assert_has!(b.output(), if registers { r"every row of 1 table on .*none had rows" } else { r"every row of 2 tables on .*1 had rows" });
+            assert_eq!(b.rows("select count(*) as n from pgmq.q_orders").await[0].text("n"), if registers { "2" } else { "0" });
+            b.exec("insert into pgmq.q_orders (body) values ('{}')").await;
+            assert_eq!(reset(&mut b).await, 0, "{}", b.peek());
+            assert_eq!(b.peek().contains("pgmq.q_orders (1 row)"), !registers, "{}", b.peek());
+            assert_eq!(tables(&b).await, if registers { "q_orders" } else { "" });
+
+            // The project's own table there, and a queue its schema.sql makes, are made, compared, changed
+            // and dropped as any other, beside the app's queue, and what a push made is recorded in place.
+            let mut c = with_extension().await;
+            c.schema("create extension pgmq; create table pgmq.mine (id int primary key); create publication changes for table pgmq.mine;");
+            assert_eq!(create(&mut c, "mine", &[]).await, 0, "{}", c.peek());
+            assert_eq!(c.dev().await, 0, "{}", c.peek());
+            // One the files make reads alike with a replay and without: listed by a publication, or gone.
+            assert_eq!(c.status().await, 0, "{}", c.peek());
+            assert_eq!(c.migrate().await, 0, "{}", c.peek());
+            c.exec("drop table pgmq.mine").await;
+            assert_eq!(c.dev().await, 1, "{}", c.peek());
+            assert_has!(c.output(), r"mine");
+            c.exec("create table pgmq.mine (id int primary key); alter publication changes add table pgmq.mine").await;
+            assert_eq!(c.dev().await, 0, "{}", c.peek());
+            c.exec("select pgmq.create('orders')").await;
+            c.exec("alter table pgmq.mine add column by_hand int").await;
+            c.output();
+            assert_eq!(c.dry_run().await, 1);
+            assert!(c.peek().contains("by_hand") && !c.peek().contains("q_orders"), "{}", c.peek());
+            // One here before the migration that makes it is told from the app's by that migration.
+            c.exec("alter table pgmq.mine drop column by_hand; create table pgmq.twice (id int primary key)").await;
+            c.file("20991231000000_twice.sql", "create table pgmq.twice (id int primary key);");
+            assert_eq!(c.dev().await, 0, "{}", c.peek());
+            assert_has!(c.output(), r"twice\.sql  recorded: already in place");
+            c.schema("create extension pgmq; create table pgmq.twice (id int primary key); create table pgmq.mine (id int primary key, note text); create publication changes for table pgmq.mine; select pgmq.create('filed'); create table tags (id int primary key);");
+            assert_eq!(c.db_push().await, 0, "{}", c.peek());
+            c.exec("insert into tags values (1); insert into pgmq.mine values (1, 'kept')").await;
+            assert_eq!(create(&mut c, "more", &[]).await, 0, "{}", c.peek());
+            assert_eq!(c.dev().await, 0, "{}", c.peek());
+            assert_eq!(c.rows("select concat((select count(*) from tags), (select count(*) from pgmq.mine where note = 'kept')) as n").await[0].text("n"), "11");
+            // One registered as the extension's is no table of the files' either.
+            assert_eq!(tables(&c).await, if registers { "mine,q_orders,twice" } else { "mine,q_filed,q_orders,twice" });
+            c.schema("create extension pgmq; create publication changes; create table tags (id int primary key);");
+            let dropped: &[&str] = if registers { &["pgmq.mine", "pgmq.twice"] } else { &["pgmq.mine", "pgmq.twice", "pgmq.q_filed"] };
+            assert_eq!(create(&mut c, "gone", dropped).await, 0, "{}", c.peek());
+            assert_eq!(c.dev().await, 0, "{}", c.peek());
+            assert_eq!(tables(&c).await, "q_orders");
+
+            // One the files make by calling the extension is missed when it is gone, too.
+            if !registers {
+                let mut e = with_extension().await;
+                e.file("20260101000000_called.sql", "create extension pgmq; select pgmq.create('called');");
+                e.schema("create extension pgmq; select pgmq.create('called');");
+                assert_eq!(e.dev().await, 0, "{}", e.peek());
+                e.exec("drop table pgmq.q_called").await;
+                assert_eq!(e.dev().await, 1, "{}", e.peek());
+                assert_has!(e.output(), r"q_called");
+            }
+
+            // A queue a view reads is written, with the view, and no other.
+            let mut d = with_extension().await;
+            d.exec("create extension pgmq").await;
+            if !registers {
+                d.exec("select pgmq.create('orders'); select pgmq.create('late'); create view depth as select count(*) as n from pgmq.q_orders").await;
+                assert_eq!(d.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", d.peek());
+                let schema = std::fs::read_to_string(d.dir.join("schema.sql")).unwrap();
+                assert!(schema.contains("q_orders") && !schema.contains("q_late"), "{schema}");
+                assert_eq!(d.status().await, 0, "{}", d.peek());
+            }
+            p.exec(&format!("copy (select 1) to program 'cat > /dev/null; rm -r {dir}'")).await;
+        }
+    }
+
     /// As Supabase makes a project: its extensions in `extensions`, a schema of the project's role,
     /// owned by a role the shadows don't give them (Supabase makes the one its role creates its
     /// administrator's). An extension in a schema of the project's is the project's, whoever owns it:
@@ -15305,6 +15612,194 @@ async fn init_leaves_out_other_tools_objects_on_postgres() {
     forget(&url).await;
 }
 
+/// Prisma 8's own tables, as 8.0.1 makes them.
+const PRISMA_8: &str = "create schema prisma;
+    create table prisma.config (id boolean default true not null, policies jsonb default '{}'::jsonb not null, constraint config_single_row check (id), constraint config_pkey primary key (id));
+    create table prisma.contract (core_hash text not null, created_at timestamptz default now() not null, contract_json jsonb not null, constraint contract_pkey primary key (core_hash));
+    create table prisma.ledger (id bigserial not null, created_at timestamptz default now() not null, space text not null, migration_name text not null, migration_hash text not null, origin_core_hash text, origin_profile_hash text, destination_core_hash text not null, destination_profile_hash text, operations jsonb not null, constraint ledger_pkey primary key (id));
+    create table prisma.signatures (space text not null, core_hash text not null, profile_hash text not null, invariants text[] default '{}'::text[] not null, signed_at timestamptz default now() not null, constraint signatures_pkey primary key (space));";
+
+/// Prisma 8's schema is left out whole, and through its dump; one the project keeps tables of its own
+/// in is the project's, but for Prisma's tables; and tables of an application's by the same names are its own.
+#[test]
+fn init_leaves_out_prisma_8s_tables() {
+    on_a_main_threads_stack(|| async {
+        let gone = r"(?i)schema prisma\b|prisma\.(config|contract|ledger|signatures)";
+        let signed = "select * from prisma.signatures";
+        let sign = format!("{PRISMA_8} insert into prisma.signatures (space, core_hash, profile_hash) values ('app', 'a', 'b');");
+        let app = r#"create table users (id integer primary key); create schema "Prisma"; create table "Prisma"."Signatures" (id integer primary key);"#;
+        let Some(p) = P::new(Dialect::Postgres).await else { return };
+        let mut p = leaves_out_other_tools_objects(p, &sign, app, gone, &["users"], signed).await;
+        // A push and a reset keep them, whatever a release of Prisma's adds to one.
+        p.exec("alter table prisma.signatures add column signed_by text").await;
+        p.schema(&format!("{app} create table posts (id integer primary key);"));
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+        assert_eq!(p.rows(signed).await.len(), 1);
+        // Beside a table of the project's, the schema is the project's.
+        let p = P::new(Dialect::Postgres).await.unwrap();
+        leaves_out_other_tools_objects(p, &format!("{sign} create table prisma.accounts (id integer primary key);"), app, r"(?i)prisma\.(config|contract|ledger|signatures)", &["users", "prisma.accounts"], signed).await;
+        let mut p = P::new(Dialect::Postgres).await.unwrap();
+        p.exec("create schema prisma; create table prisma.config (id integer primary key, policies text); create table prisma.contract (id integer primary key, signed_on date); create table prisma.ledger (); create table prisma.signatures (id integer primary key, core_hash bytea)").await;
+        assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", p.peek());
+        let schema = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
+        for own in ["create schema if not exists prisma", "prisma.config", "prisma.contract", "prisma.ledger", "prisma.signatures"] {
+            assert!(schema.contains(own), "{own}: {schema}");
+        }
+        // pg_dump's schema leaves them out too.
+        let mut p = P::new(Dialect::Postgres).await.unwrap();
+        with_no_shadows(&mut p).await;
+        p.exec(&format!("{app}{PRISMA_8}")).await;
+        let text = introspect(&p.opts()).await;
+        assert!(text.contains("CREATE TABLE public.users") && !has(&text, gone), "{text}");
+    });
+}
+
+/// A project `init` wrote before it left Prisma 8's tables out has them in schema.sql and in its first
+/// migration. Nothing reports, drops or refuses them, and a reset makes them again.
+#[test]
+fn a_project_whose_migrations_make_prisma_8s_tables_goes_on() {
+    on_a_main_threads_stack(|| async {
+        let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+        let app = "create table users (id integer primary key);";
+        p.exec(&format!("{PRISMA_8} insert into prisma.signatures (space, core_hash, profile_hash) values ('app', 'a', 'b'); {app}")).await;
+        p.schema(&format!("{PRISMA_8} {app}"));
+        p.file("init.sql", &format!("{PRISMA_8} {app}"));
+        assert_eq!(p.history_push().await, 0, "{}", p.peek());
+        for round in ["", "create table posts (id integer primary key);"] {
+            p.schema(&format!("{PRISMA_8} {app} {round}"));
+            if !round.is_empty() {
+                assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "posts", &Default::default(), log).await).await, 0, "{}", p.peek());
+                let made = std::fs::read_to_string(p.dir.join("migrations").join(p.files().into_iter().find(|f| f.ends_with("_posts.sql")).unwrap())).unwrap();
+                assert!(!made.contains("prisma"), "{made}");
+            }
+            assert_eq!(p.dev().await, 0, "{}", p.peek());
+            assert_eq!(p.migrate().await, 0, "{}", p.peek());
+            assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+            assert_eq!(p.status().await, 0, "{}", p.peek());
+            assert_eq!(p.db_push().await, 0, "{}", p.peek());
+            assert_eq!(p.rows("select * from prisma.signatures").await.len(), 1, "{}", p.peek());
+        }
+        p.output();
+        assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"Dropped [^\n]*prisma\.signatures \(1 row\)");
+        assert!(p.rows("select * from prisma.signatures").await.is_empty());
+        assert_eq!(p.status().await, 0, "{}", p.peek());
+        // One that takes them out of schema.sql, as they no longer belong there, drops nothing.
+        p.schema(&format!("{app} create table posts (id integer primary key);"));
+        assert_eq!(p.db_push().await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select 1 from pg_tables where schemaname = 'prisma'").await.len(), 4);
+        // Nor does a reset where `migrate.exclude` names any of them, or a table beside them: it stops
+        // before it drops the rest, whose migrations couldn't make their schema again.
+        for (name, more) in [("prisma.*", "select 1"), ("prisma.config", "select 1"), ("prisma.notes", "create table prisma.notes (id integer primary key)")] {
+            p.exec(more).await;
+            p.exclude = reylo_engine_core::config::Exclude { tables: vec![name.into()], ..Default::default() };
+            let tables = "select 1 from pg_tables where schemaname in ('prisma', 'public')";
+            let before = p.rows(tables).await.len();
+            assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 1, "{}", p.peek());
+            assert_eq!(p.rows(tables).await.len(), before, "{}", p.peek());
+        }
+    });
+}
+
+/// A project's own table in `prisma`, the first and the last, comes and goes beside Prisma 8's. A reset
+/// drops both, with the schema its migrations then make.
+#[test]
+fn a_projects_own_table_comes_and_goes_beside_prisma_8s() {
+    on_a_main_threads_stack(|| async {
+        let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+        let app = "create table users (id integer primary key);";
+        p.exec(&format!("{app}{PRISMA_8} insert into prisma.signatures (space, core_hash, profile_hash) values ('app', 'a', 'b');")).await;
+        assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", p.peek());
+        let own = format!("{app} create schema prisma; create table prisma.accounts (id integer primary key);");
+        let pushes: [(&str, &[&str], usize); 3] = [(&own, &[], 5), (app, &["prisma.accounts"], 4), (&own, &[], 5)];
+        for (schema, drop, tables) in pushes {
+            p.schema(schema);
+            assert_eq!(p.db_push_with(&push(drop, &[], false)).await, 0, "{}", p.peek());
+            assert_eq!(p.rows("select 1 from pg_tables where schemaname = 'prisma'").await.len(), tables);
+        }
+        // schema.sql makes their schema and no migration does yet, so a reset leaves Prisma's.
+        assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 1, "{}", p.peek());
+        p.exec("drop table prisma.accounts").await;
+        assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select * from prisma.signatures").await.len(), 1);
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "accounts", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.status().await, 0, "{}", p.peek());
+        assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"Dropped [^\n]*prisma\.signatures \(1 row\)");
+        assert_eq!(p.status().await, 0, "{}", p.peek());
+    });
+}
+
+/// A reset makes a project's own table in `prisma` again, beside Prisma 8's that `init` once wrote and
+/// alone, and a migration drops it and leaves Prisma's.
+#[test]
+fn a_reset_makes_a_projects_own_table_in_prisma_again() {
+    on_a_main_threads_stack(|| async {
+        for made in [&format!("{PRISMA_8} create view ledgers as select id from prisma.ledger;"), "create schema prisma;"] {
+            let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+            let sql = format!("{made} create table users (id integer primary key);");
+            let own = format!("{sql} create table prisma.accounts (id integer primary key);");
+            p.schema(&own);
+            p.file("init.sql", &own);
+            for _ in 0..2 {
+                assert_eq!(p.dev().await, 0, "{}", p.peek());
+                p.exec("insert into prisma.accounts values (1)").await;
+                assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+                assert_eq!(p.status().await, 0, "{}", p.peek());
+                assert!(p.rows("select * from prisma.accounts").await.is_empty());
+            }
+            let tables = p.rows("select 1 from pg_tables where schemaname = 'prisma'").await.len();
+            p.schema(&sql);
+            let drop = reylo_migrate::Choices { drop: vec!["prisma.accounts".into()], ..Default::default() };
+            assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tidy", &drop, log).await).await, 0, "{}", p.peek());
+            assert_eq!(p.dev().await, 0, "{}", p.peek());
+            assert_eq!(p.status().await, 0, "{}", p.peek());
+            assert_eq!(p.rows("select 1 from pg_tables where schemaname = 'prisma'").await.len(), tables - 1);
+        }
+    });
+}
+
+/// A reset refuses where a migration makes a schema or a function the project excludes, Prisma 8's
+/// schema as `init` once wrote it among them, beside a trigger it excludes on a table that goes. One
+/// that drops its own first makes it again, and so does one that makes an extension in such a schema.
+#[test]
+fn a_reset_refuses_an_excluded_schema_or_function_a_migration_makes() {
+    on_a_main_threads_stack(|| async {
+        let audit = "create schema audit; create table audit.log (id integer primary key);";
+        for (schema, sql, refusal) in [
+            ("audit", audit, Some("schema audit\\n  init\\.sql makes table audit\\.log")),
+            ("audit", &format!("drop schema if exists audit cascade; {audit}"), None),
+            ("kv", "create schema if not exists kv; create extension hstore schema kv;", None),
+            ("prisma", PRISMA_8, Some("schema prisma")),
+            ("none", "create function f() returns integer language sql as 'select 1';", Some("function public\\.f\\(\\)")),
+        ] {
+            let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+            let sql = format!("create table users (id integer primary key); {sql}");
+            p.schema(&sql);
+            p.file("init.sql", &sql);
+            assert_eq!(p.dev().await, 0, "{}", p.peek());
+            p.exec("insert into users values (1); create function stamp() returns trigger language plpgsql as 'begin return new; end'; create trigger stamp before insert on users for each row execute function stamp()").await;
+            p.exclude = reylo_engine_core::config::Exclude { schemas: names(&[schema]), functions: names(&["public.f", "public.stamp"]), triggers: names(&["public.users.stamp"]), ..Default::default() };
+            p.output();
+            let code = p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await;
+            let rows = p.rows("select * from users").await.len();
+            let Some(refusal) = refusal else {
+                assert_eq!((code, rows), (0, 0), "{}", p.peek());
+                continue;
+            };
+            assert_eq!((code, rows), (1, 1), "{}", p.peek());
+            assert_has!(p.output(), &format!(r"leaves out\n  init\.sql makes {refusal}\n"));
+            p.exclude = Default::default();
+            assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+            assert_eq!(p.status().await, 0, "{}", p.peek());
+        }
+    });
+}
+
 /// On MySQL: the tables PlanetScale's Vitess keeps after a schema change, in its current and older
 /// forms, gh-ost's changelog, checkpoint and cut-over sentry, and pt-online-schema-change's and LHM's
 /// triggers on the table they copied. Each copy itself, a table named like another copy, a trigger
@@ -16002,32 +16497,34 @@ async fn a_project_0_11_scoped_to_its_schemas_deploys_owning_the_whole_database(
 /// files on one session (`db reset` here) as on `migrate dev`'s file a session: `search_path` on
 /// Postgres, as pg_dump's output empties it, and `foreign_key_checks` on MySQL, as mysqldump's
 /// turns it off. A `set` still holds for the rest of its own file.
-#[tokio::test(flavor = "current_thread")]
-async fn a_setting_one_migration_changes_is_the_sessions_own_again_for_the_next() {
-    for d in [Dialect::Postgres, Dialect::Mysql] {
-        let Some(mut p) = P::new(d).await else { continue };
-        let url = p.url.clone();
-        p.linear();
-        // MySQL commits each DDL statement on its own, so a table is a file of its own there.
-        let (setting, files): (&str, &[&str]) = match d {
-            // The role too, which `pg_settings` leaves out: set to the user the run is already, so it
-            // needs no role of its own (a run that makes one is refused elsewhere) and reads `none` unset.
-            Dialect::Postgres => ("search_path and role", &["create table inside (v text);\ncreate table seen (v text);", "select pg_catalog.set_config('search_path', '', false);\nselect pg_catalog.set_config('role', current_user, false);\ninsert into public.inside select current_setting('search_path') || ' as ' || current_setting('role');", "insert into seen select current_setting('search_path') || ' as ' || current_setting('role');"]),
-            _ => ("foreign_key_checks", &["create table inside (v text);", "create table seen (v text);", "set session foreign_key_checks = 0;\ninsert into inside select @@session.foreign_key_checks;", "insert into seen select @@session.foreign_key_checks;"]),
-        };
-        p.schema("create table inside (v text);\ncreate table seen (v text);");
-        for (k, sql) in files.iter().enumerate() {
-            p.file(&format!("2026120100000{k}_step.sql"), sql);
-            assert_eq!(p.dev().await, 0, "{}", p.peek());
+#[test]
+fn a_setting_one_migration_changes_is_the_sessions_own_again_for_the_next() {
+    on_a_main_threads_stack(|| async {
+        for d in [Dialect::Postgres, Dialect::Mysql] {
+            let Some(mut p) = P::new(d).await else { continue };
+            let url = p.url.clone();
+            p.linear();
+            // MySQL commits each DDL statement on its own, so a table is a file of its own there.
+            let (setting, files): (&str, &[&str]) = match d {
+                // The role too, which `pg_settings` leaves out: set to the user the run is already, so it
+                // needs no role of its own (a run that makes one is refused elsewhere) and reads `none` unset.
+                Dialect::Postgres => ("search_path and role", &["create table inside (v text);\ncreate table seen (v text);", "select pg_catalog.set_config('search_path', '', false);\nselect pg_catalog.set_config('role', current_user, false);\ninsert into public.inside select current_setting('search_path') || ' as ' || current_setting('role');", "insert into seen select current_setting('search_path') || ' as ' || current_setting('role');"]),
+                _ => ("foreign_key_checks", &["create table inside (v text);", "create table seen (v text);", "set session foreign_key_checks = 0;\ninsert into inside select @@session.foreign_key_checks;", "insert into seen select @@session.foreign_key_checks;"]),
+            };
+            p.schema("create table inside (v text);\ncreate table seen (v text);");
+            for (k, sql) in files.iter().enumerate() {
+                p.file(&format!("2026120100000{k}_step.sql"), sql);
+                assert_eq!(p.dev().await, 0, "{}", p.peek());
+            }
+            let own = p.rows("select v from seen").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
+            assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+            let inside = p.rows("select v from inside").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
+            let seen = p.rows("select v from seen").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
+            // The reset ran both files on one session: the second saw the session's own setting, as dev's did.
+            assert_eq!(seen, own, "{setting} after the first file, in a reset");
+            assert_ne!(inside, own, "the {setting} the first file set holds for the rest of it");
+            assert_eq!(p.status().await, 0, "{}", p.peek());
+            forget(&url).await;
         }
-        let own = p.rows("select v from seen").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
-        assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
-        let inside = p.rows("select v from inside").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
-        let seen = p.rows("select v from seen").await.iter().map(|r| r.text("v").to_string()).collect::<Vec<_>>();
-        // The reset ran both files on one session: the second saw the session's own setting, as dev's did.
-        assert_eq!(seen, own, "{setting} after the first file, in a reset");
-        assert_ne!(inside, own, "the {setting} the first file set holds for the rest of it");
-        assert_eq!(p.status().await, 0, "{}", p.peek());
-        forget(&url).await;
-    }
+    });
 }

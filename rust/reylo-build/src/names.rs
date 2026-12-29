@@ -34,20 +34,51 @@ pub fn type_name(name: &str) -> String {
     pascal(name).unwrap_or_else(|| spelled_out(name))
 }
 
-/// One element of a plural parameter name: `users` is `user`, `entries` is `entry`, `addresses` is
-/// `address`; names ending in `ss`, `us` or `is` (`status`), and short names (`ids`), stay as written.
+/// How many letters a plural drops where its ending alone doesn't tell: `movies` is `movie`, not
+/// `movy`. The Go generator holds the same words (go/internal/gen/names.go).
+const PLURALS: &[(&str, usize)] = &[
+    ("movies", 1),
+    ("cookies", 1),
+    ("calories", 1),
+    ("caches", 1),
+    ("statuses", 2),
+    ("aliases", 2),
+    ("bonuses", 2),
+    ("quizzes", 3),
+    ("series", 0),
+    ("species", 0),
+    ("news", 0),
+];
+
+/// One element of a list's name, as the Go generator's `singular` has it: `users` is `user`,
+/// `entries` is `entry`, `addresses` is `address`, `sizes` is `size`; names ending in `ss`, `us` or
+/// `is` (`status`), short names (`ids`) and words that are their own plural (`series`) stay as
+/// written.
 pub fn singular(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
-    if lower.ends_with("ies") && lower.len() > 4 {
+    let ends = |ending: &str| lower.ends_with(ending);
+    let drop = if let Some((_, drop)) = PLURALS.iter().find(|(word, _)| ends(word)) {
+        *drop
+    } else if ends("ies") && lower.len() > 4 {
         return format!("{}y", &name[..name.len() - 3]);
-    }
-    if ["sses", "xes", "ches", "shes", "zes"].iter().any(|s| lower.ends_with(s)) {
-        return name[..name.len() - 2].to_string();
-    }
-    if lower.ends_with('s') && !lower.ends_with("ss") && !lower.ends_with("us") && !lower.ends_with("is") && lower.len() > 3 {
-        return name[..name.len() - 1].to_string();
-    }
-    name.to_string()
+    } else if ["sses", "xes", "ches", "shes", "zzes"].iter().any(|e| ends(e)) {
+        2
+    } else if ends("s") && !ends("ss") && !ends("us") && !ends("is") && lower.len() > 3 {
+        1
+    } else {
+        0
+    };
+    name[..name.len() - drop].to_string()
+}
+
+/// Whether Rust's prelude gives every module a type or a trait of this name, which an item beside
+/// the crate's own code would hide.
+pub fn in_prelude(name: &str) -> bool {
+    [
+        "AsMut", "AsRef", "AsyncFn", "AsyncFnMut", "AsyncFnOnce", "Box", "Clone", "Copy", "Default", "DoubleEndedIterator", "Drop", "Eq", "ExactSizeIterator", "Extend", "Fn", "FnMut", "FnOnce", "From", "FromIterator", "Future",
+        "Into", "IntoFuture", "IntoIterator", "Iterator", "Option", "Ord", "PartialEq", "PartialOrd", "Result", "Send", "Sized", "String", "Sync", "ToOwned", "ToString", "TryFrom", "TryInto", "Unpin", "Vec",
+    ]
+    .contains(&name)
 }
 
 /// `name` in PascalCase, where it is a Rust name that way: ASCII letters and digits in words that
@@ -112,17 +143,15 @@ mod tests {
 
     #[test]
     fn singular_names_one_element_of_a_list() {
-        assert_eq!(singular("users"), "user");
-        assert_eq!(singular("events"), "event");
-        assert_eq!(singular("entries"), "entry");
-        assert_eq!(singular("addresses"), "address");
-        assert_eq!(singular("boxes"), "box");
-        assert_eq!(singular("batches"), "batch");
-        assert_eq!(singular("rows"), "row");
-        assert_eq!(singular("status"), "status");
-        assert_eq!(singular("class"), "class");
-        assert_eq!(singular("analysis"), "analysis");
-        assert_eq!(singular("ids"), "ids");
+        // The Go generator's TestNames holds the same words.
+        for (list, one) in [
+            ("users", "user"), ("posts", "post"), ("entries", "entry"), ("addresses", "address"), ("boxes", "box"), ("batches", "batch"), ("rows", "row"), ("coupon_uses", "coupon_use"),
+            ("warehouses", "warehouse"), ("statuses", "status"), ("job_statuses", "job_status"), ("aliases", "alias"), ("bonuses", "bonus"), ("quizzes", "quiz"), ("movies", "movie"),
+            ("cookies", "cookie"), ("caches", "cache"), ("sizes", "size"), ("prizes", "prize"), ("buzzes", "buzz"), ("status", "status"), ("class", "class"), ("analysis", "analysis"),
+            ("data", "data"), ("ids", "ids"), ("news", "news"), ("species", "species"), ("time_series", "time_series"), ("Movies", "Movie"), ("s", "s"), ("ies", "ies"), ("\u{e9}s", "\u{e9}s"),
+        ] {
+            assert_eq!(singular(list), one, "{list}");
+        }
     }
 
     #[test]

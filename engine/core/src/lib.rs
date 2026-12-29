@@ -15,6 +15,7 @@ pub mod api;
 pub mod comment;
 pub mod config;
 pub mod database;
+pub mod declared;
 pub mod dialect;
 pub mod errors;
 pub mod fingerprint;

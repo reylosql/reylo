@@ -1287,10 +1287,11 @@ pub fn plan_with(from: &Schema, to: &Schema, alterer: &dyn Alterer, renames_stat
     // environment has granted or revoked on it since.
     left.extend(from.objects.values().filter(|o| from.live && o.extra.iter().any(|l| l == ENVIRONMENTS) && !to.objects.contains_key(&o.id)).map(|o| o.id.clone()));
     // So is an extension of the live database the target doesn't have (one a platform installs, as
-    // Supabase's `pgcrypto`), with the schema it is in where the target lacks that too: a plan from a
-    // live database never drops one. A migration that means to says so itself.
+    // Supabase's `pgcrypto`), with what belongs to it (pg_cron's policies) and the schema it is in where
+    // the target lacks that too: a plan from a live database never drops one. A migration that means to
+    // says so itself.
     for o in from.objects.values().filter(|o| from.live && o.kind == Some(Kind::Extension) && !to.objects.contains_key(&o.id)) {
-        left.insert(o.id.clone());
+        left.extend(links_from.with_owned(&o.id).into_iter().map(String::from));
         let schema = format!("schema {}", o.def);
         if from.objects.contains_key(&schema) && !to.objects.contains_key(&schema) {
             left.extend(links_from.with_owned(&schema).into_iter().map(String::from));

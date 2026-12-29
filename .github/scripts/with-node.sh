@@ -2,13 +2,13 @@
 # Runs a command with Node 24 on PATH inside a Linux image that may ship none (AlmaLinux 8, Amazon
 # Linux 2023), as binaries.yml's install check runs in each: where the image has no `node`, Node's
 # own build for its CPU, fetched from nodejs.org at the version below and checked against the
-# release's SHA256SUMS.
+# release's SHA256SUMS. It is the oldest Node reylo's package.json allows, which no other check runs.
 #
 #   .github/scripts/with-node.sh <command> [args…]
 set -eu
 
 if ! command -v node > /dev/null; then
-  version=24.22.2
+  version=24.0.0
   case "$(uname -m)" in
     x86_64) arch=x64 ;;
     aarch64) arch=arm64 ;;

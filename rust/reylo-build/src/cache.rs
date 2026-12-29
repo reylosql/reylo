@@ -67,8 +67,28 @@ fn entries(dir: &Path, statement: &str) -> impl Iterator<Item = PathBuf> {
     listing(dir).statements.get(statement).cloned().unwrap_or_default().into_iter()
 }
 
+/// A Postgres session's DateStyle, the one error a Rust build leaves out (`analyze_on`).
+#[cfg(feature = "postgres")]
+const DATE_STYLE: Option<u64> = Some(reylo_engine::postgres::DATE_STYLE as u64);
+#[cfg(not(feature = "postgres"))]
+const DATE_STYLE: Option<u64> = None;
+
+/// Whether a diagnostic fails the build.
+pub(crate) fn fails(diagnostic: &Value) -> bool {
+    diagnostic["code"].as_u64().is_none_or(|code| Some(code) != DATE_STYLE)
+}
+
+/// How well an entry answers with no database to hold it to, best last: one that types the
+/// statement over an error, which may be only a database without the project's tables, then the
+/// newest (`byRank` in src/analyze.ts).
+pub fn rank(entry: &Value) -> (bool, Option<u64>) {
+    (!entry["analysis"]["diagnostics"].as_array().is_some_and(|ds| ds.iter().any(fails)), entry["at"].as_u64())
+}
+
+/// The entry a build reads where no URL names a database: the newest that types the statement, else
+/// the newest error.
 pub fn newest_entry(queries: &Path, statement: &str) -> Option<Value> {
-    entries(queries, statement).filter_map(|p| read_entry(&p)).max_by_key(|e| e["at"].as_u64())
+    entries(queries, statement).filter_map(|p| read_entry(&p)).max_by_key(rank)
 }
 
 /// A TTL hit can answer from the current entry, but cannot change the offline choice.
@@ -195,13 +215,14 @@ fn publish(file: &Path, observed: Option<&Value>, next: Option<Value>) {
         let _ = fs::remove_file(tmp);
         return;
     }
-    // Older build scripts did not bound the set. Trim it on replacements too.
+    // Older build scripts did not bound the set. Trim it on replacements too, errors first, so that
+    // builds on databases without the tables never evict the analysis an offline build reads.
     let files = index.statements.entry(statement.to_owned()).or_default();
     if !files.iter().any(|p| p == file) {
         files.push(file.to_owned());
     }
     if files.len() > ENTRIES_KEPT {
-        let mut oldest = files.iter().filter(|p| p.as_path() != file).map(|p| (read_entry(p).and_then(|e| e["at"].as_u64()), p.clone())).collect::<Vec<_>>();
+        let mut oldest = files.iter().filter(|p| p.as_path() != file).map(|p| (read_entry(p).as_ref().map(rank), p.clone())).collect::<Vec<_>>();
         oldest.sort();
         for (_, path) in oldest.iter().take(oldest.len() - ENTRIES_KEPT + 1) {
             if fs::remove_file(path).is_ok() {
@@ -254,6 +275,38 @@ mod tests {
         assert_eq!(fs::read_dir(&queries).unwrap().count(), ENTRIES_KEPT);
         assert_eq!(read_entry(&existing).unwrap()["previous"]["schema"], "d");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_error_answers_only_where_no_database_typed_the_statement() {
+        let queries = std::env::temp_dir().join(format!("reylo-cached-errors-{}", std::process::id()));
+        fs::create_dir_all(&queries).unwrap();
+        let error = |code: u64| json!([{"message": "relation \"users\" does not exist", "start": 0, "length": 1, "code": code, "server_code": "42P01"}]);
+        let write = |server: &str, at: u64, diagnostics: Value| fs::write(queries.join(format!("s-{server}.json")), json!({"version": ENTRY_VERSION, "dialect": "postgres", "schema": server, "at": at, "analysis": {"diagnostics": diagnostics}}).to_string()).unwrap();
+        let answers = || newest_entry(&queries, "s").unwrap()["schema"].as_str().unwrap().to_string();
+        write("empty", 1, error(6));
+        assert_eq!(answers(), "empty");
+        write("dev", 2, json!([]));
+        assert_eq!(answers(), "dev");
+        write("empty", 3, error(6));
+        assert_eq!(answers(), "dev");
+        // The dev database refuses it now, so its own older analysis is gone.
+        write("dev", 4, error(6));
+        assert_eq!(answers(), "dev");
+        #[cfg(feature = "postgres")]
+        {
+            write("dev", 4, error(reylo_engine::postgres::DATE_STYLE.into()));
+            write("empty", 5, error(6));
+            assert_eq!(answers(), "dev");
+        }
+        // Nor do errors evict it.
+        write("dev", 4, json!([]));
+        for i in 0..6 {
+            write_entry(&queries.join(format!("s-{i}.json")), None, Dialect::Postgres, "none", &json!({"diagnostics": error(6)}));
+        }
+        assert_eq!(fs::read_dir(&queries).unwrap().count(), ENTRIES_KEPT);
+        assert_eq!(answers(), "dev");
+        fs::remove_dir_all(queries).unwrap();
     }
 
     #[test]

@@ -990,7 +990,7 @@ async fn stored_catalog(db: &mut Db, name: &str) -> Result<Option<Vec<String>>, 
 
 /// The live schema's fingerprint, stored on `name`'s row with the lines it is of.
 async fn store_fingerprint(db: &mut Db, name: &str) -> Result<(), Error> {
-    let lines = crate::catalog::observed(db).await?;
+    let lines = lines_a_deploy_reads(db).await?;
     let value = fingerprint_of(db, &lines).await?;
     set_fingerprint(db, name, &value).await?;
     store_catalog(db, name, &lines, None).await
@@ -4277,6 +4277,11 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     // reads the schema it tries the pending migrations against.
     let compare = opts.drift_check;
     let live: Vec<String> = if compare || server.is_some() { crate::catalog::observed(db).await?.into_iter().filter(|l| !leftovers.iter().any(|x| l.starts_with(&x.line))).collect() } else { vec![] };
+    // What its last run's fingerprint is held against, which leaves out tables this command compares.
+    let fingerprinted_now: Vec<String> = match crate::exclude::extension_tables().made.is_empty() {
+        true => live.clone(),
+        false => lines_a_deploy_reads(db).await?.into_iter().filter(|l| !leftovers.iter().any(|x| l.starts_with(&x.line))).collect(),
+    };
     let stored = applied.last().and_then(|r| r.fingerprint.clone()).filter(|_| compare);
     // A run cut off after a migration committed, before it read the schema the migration left: one
     // that left the schema as it is goes on.
@@ -4299,7 +4304,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
         Some(_) if resumed.is_some() => Some(true),
         Some(_) if unread => Some(false),
         Some(stored) => {
-            let now = fingerprint_of(db, &live).await?;
+            let now = fingerprint_of(db, &fingerprinted_now).await?;
             // Only a fingerprint read the same way says anything: the reader and the server's version.
             let how = |f: &str| f.rsplit_once(':').map(|(how, _)| how.to_string());
             (how(&stored) == how(&now)).then_some(stored == now)
@@ -4311,7 +4316,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
     // a build would fail on its index or make a second one, and a drop on the index it took away.
     let finished = match (unchanged, applied.last()) {
         (Some(false), Some(last)) if d == Dialect::Postgres && history.iter().any(|r| !r.applied) => match stored_catalog(db, &last.name).await? {
-            Some(stored) => finished_on_server(db, &history, &files, &live, Some(&stored)).await?,
+            Some(stored) => finished_on_server(db, &history, &files, &fingerprinted_now, Some(&stored)).await?,
             None => vec![],
         },
         (Some(true), _) if d == Dialect::Postgres && history.iter().any(|r| !r.applied) => finished_on_server(db, &history, &files, &live, None).await?,
@@ -4386,7 +4391,7 @@ pub async fn check(db: &mut Db, server: Option<&mut Server>, opts: &Options) -> 
             if let Some(last) = applied.last() {
                 if let Some(stored) = stored_catalog(db, &last.name).await? {
                     let names = |lines: Vec<String>| lines.into_iter().filter(|l| l.starts_with(crate::catalog::LOCAL_NOT_NULL)).collect::<Vec<_>>();
-                    let (before, now) = (names(stored), names(fingerprinted(&live, d)));
+                    let (before, now) = (names(stored), names(fingerprinted(&fingerprinted_now, d)));
                     if before != now {
                         name_drift = Some(changed_lines(&before, &now, d));
                     }
@@ -5122,16 +5127,19 @@ fn created_extensions(opts: &Options) -> Vec<String> {
 
 /// The schemas the project's own files create.
 fn created_schemas(opts: &Options) -> Vec<String> {
-    static SCHEMA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bcreate\s+schema\s+(?:if\s+not\s+exists\s+)?"?([A-Za-z0-9_$-]+)"?"#).expect("a valid pattern"));
     let mut texts = vec![opts.schema_text().ok().flatten().unwrap_or_default()];
     texts.extend(opts.migrations().map(|(files, _)| files.into_iter().map(|f| f.sql).collect::<Vec<_>>()).unwrap_or_default());
-    texts
-        .iter()
-        .flat_map(|t| {
-            let uncommented = crate::sql::tokenize(t, Dialect::Postgres).iter().map(|token| token.text.clone()).collect::<Vec<_>>().join(" ");
-            SCHEMA.captures_iter(&uncommented).map(|c| c[1].to_string()).filter(|s| !s.eq_ignore_ascii_case("authorization")).collect::<Vec<_>>()
-        })
-        .collect()
+    texts.iter().flat_map(|t| schemas_in(t)).collect()
+}
+
+/// The schemas `sql` creates, in a `do` block's body too, each by the name Postgres gives it: in
+/// lowercase unless quoted.
+fn schemas_in(sql: &str) -> Vec<String> {
+    static SCHEMA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bcreate\s+schema\s+(?:if\s+not\s+exists\s+)?(?:"([^"]+)"|([A-Za-z0-9_$-]+))"#).expect("a valid pattern"));
+    let mut tokens = crate::sql::tokenize(sql, Dialect::Postgres);
+    tokens.retain(|t| t.kind != crate::sql::TokenKind::Str || t.text.starts_with('$'));
+    let code = tokens.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
+    SCHEMA.captures_iter(&code).map(|c| c.get(1).map_or_else(|| c[2].to_lowercase(), |quoted| quoted.as_str().to_string())).filter(|s| s != "authorization").collect()
 }
 
 /// Whether the project's own files create the platform's publication, as those of a project begun
@@ -5451,11 +5459,149 @@ pub(crate) fn extensions_in(text: &str) -> Vec<String> {
     EXTENSION.captures_iter(&uncommented).map(|c| c[1].to_lowercase()).collect()
 }
 
+/// A future on the heap, made in a call of its own, so that no caller's frame holds it: a debug build's
+/// would.
+type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, Error>> + Send + 'a>>;
+
+/// Settles what the command leaves out of extensions' schemas ([`crate::exclude::ExtensionTables`]) for
+/// one with no replay of the files, which leaves out every table there. Whether there is any.
+fn leave_extension_tables(db: &mut Db) -> Boxed<'_, bool> {
+    Box::pin(async move {
+        let schemas = crate::catalog::pg_extension_schemas(db, crate::catalog::Holding::Tables).await?;
+        let any = !schemas.is_empty();
+        crate::exclude::leave_out(crate::exclude::ExtensionTables { schemas, ..Default::default() });
+        Ok(any)
+    })
+}
+
+/// The database's lines as every command fingerprints them, a deploy among them, which replays nothing:
+/// without the tables the project's files make in an extension's schema, which this command may compare,
+/// and does again after. The schemas are the database's as it is now: the run may have made an extension.
+fn lines_a_deploy_reads(db: &mut Db) -> Boxed<'_, Vec<String>> {
+    Box::pin(async move {
+        let tables = crate::exclude::extension_tables();
+        let lines = match leave_extension_tables(db).await {
+            Ok(_) => crate::catalog::observed(db).await,
+            Err(e) => Err(e),
+        };
+        crate::exclude::leave_out(tables);
+        lines
+    })
+}
+
+/// [`leave_extension_tables`] for a command that compares with the project's files: a table is the
+/// project's where a replay of the migrations, of what this database ran, or of schema.sql makes it.
+/// Where there are files and none replays, nothing tells the project's tables from the extension's, and
+/// none is left out.
+#[cfg(feature = "cli")]
+fn leave_tables_no_file_makes<'a>(db: &'a mut Db, opts: &'a Options) -> Boxed<'a, ()> {
+    Box::pin(async move {
+        if !leave_extension_tables(db).await? {
+            return Ok(());
+        }
+        let (files, _) = opts.migrations()?;
+        let schema_sql = opts.schema_text()?;
+        let ran: Vec<HistoryRow> = if has_history(db).await? { read_history(db).await?.into_iter().filter(|r| r.applied).collect() } else { vec![] };
+        if files.is_empty() && ran.is_empty() && schema_sql.is_none() {
+            return Ok(());
+        }
+        let mut tables = crate::exclude::extension_tables();
+        crate::exclude::leave_out(Default::default());
+        // Nothing reaches a shadow that a command would refuse to replay.
+        let mut replays: Vec<Vec<Step>> = Vec::new();
+        if replay_problems(opts, &files, schema_sql.as_deref(), db.scripts()).is_empty() {
+            replays.push(run_order(opts, &files).iter().map(Step::of).collect());
+            replays.push(schema_sql.iter().map(|sql| Step::script(&opts.schema_shown(), sql)).collect());
+        }
+        if history_replay_problems(&ran, &[], db.scripts()).is_empty() {
+            replays.push(ran.iter().map(|r| Step::migration(&r.name, &r.sql)).collect());
+        }
+        replays.retain(|steps| !steps.is_empty());
+        if replays.is_empty() {
+            return Ok(());
+        }
+        let Ok(mut server) = shadow_server(db, opts).await else { return Ok(()) };
+        let texts: Vec<&str> = files.iter().map(|f| f.sql.as_str()).chain(ran.iter().map(|r| r.sql.as_str())).chain(schema_sql.as_deref()).collect();
+        let mut shadows = Shadows::new(&mut server, &opts.url, &opts.root, &opts.cache, &texts).await;
+        for steps in replays {
+            let lane = shadows.lane();
+            shadows.push(lane, steps);
+            if let Ok(Ok(())) = shadows.open(lane).await {
+                tables.replayed = true;
+                tables.made.extend(crate::catalog::pg_tables_in(shadows.db(lane), &tables.schemas).await.unwrap_or_default());
+            }
+        }
+        shadows.finish().await;
+        server.close().await;
+        if tables.replayed {
+            crate::exclude::leave_out(tables);
+        }
+        Ok(())
+    })
+}
+
+/// Keeps the tables of extensions' schemas that the project's own objects use, where the database is
+/// written out as SQL: a view that reads a queue names it, and the SQL that makes the view needs it.
+#[cfg(feature = "cli")]
+fn keep_tables_in_use(db: &mut Db) -> Boxed<'_, ()> {
+    Box::pin(async move {
+        let mut tables = crate::exclude::extension_tables();
+        if tables.schemas.is_empty() {
+            return Ok(());
+        }
+        db.exec("set search_path = ''").await?;
+        // A table one of those uses in turn is kept too.
+        let kept = loop {
+            let before = tables.made.len();
+            match left_out_uses(db).await {
+                Ok(uses) => tables.made.extend(uses.iter().filter_map(|(_, used)| ["table ", "sequence ", "type "].iter().find_map(|kind| used.strip_prefix(kind))).map(|name| name.trim_end_matches("[]").to_string())),
+                Err(e) => break Err(e),
+            }
+            crate::exclude::leave_out(tables.clone());
+            if tables.made.len() == before {
+                break Ok(());
+            }
+        };
+        db.exec("reset search_path").await?;
+        kept
+    })
+}
+
+/// Says that `tables` in extensions' schemas are left out of the SQL a database is written out as, since
+/// one the project made there by hand can't be told from the extension's.
+#[cfg(feature = "cli")]
+fn left_out_tables_note(tables: usize, opts: &Options, log: Log<'_>) {
+    if tables > 0 {
+        let (tables, one) = if tables == 1 { ("a table", "it") } else { ("tables", "one") };
+        log(&note(format!("Left out {tables} in an extension's schema ({}), as the extension's data: to keep {one}, create it in {}", and_list(&crate::exclude::extension_tables().schemas), opts.schema_shown())));
+    }
+}
+
+/// What an init leaves out of extensions' schemas, and how many tables that is.
+#[cfg(feature = "cli")]
+fn leave_tables_not_in_use(db: &mut Db) -> Boxed<'_, usize> {
+    Box::pin(async move {
+        leave_extension_tables(db).await?;
+        keep_tables_in_use(db).await?;
+        crate::catalog::pg_tables_left_out(db).await
+    })
+}
+
 /// The target and its shadows' server, or the refusal of a target whose relations of the project's
 /// are out of the role's reach ([`out_of_reach`]), as the code to exit with.
 #[cfg(feature = "cli")]
 async fn open(opts: &Options, log: Log<'_>) -> Result<Result<(Db, Server, usize), i32>, Error> {
     let mut db = Db::open(opts).await?;
+    if let Err(e) = leave_tables_no_file_makes(&mut db, opts).await {
+        db.close().await;
+        return Err(e);
+    }
+    open_on(db, opts, log).await
+}
+
+/// [`open`], with nothing left out of an extension's schema.
+#[cfg(feature = "cli")]
+async fn open_on(mut db: Db, opts: &Options, log: Log<'_>) -> Result<Result<(Db, Server, usize), i32>, Error> {
     match out_of_reach(&mut db, &opts.url).await {
         Ok(problems) if problems.is_empty() => Ok(Ok(with_shadows(db, opts).await?)),
         Ok(problems) => {
@@ -5477,6 +5623,23 @@ async fn open(opts: &Options, log: Log<'_>) -> Result<Result<(Db, Server, usize)
 /// object is none of the project's). init.sql makes none of what it uses, so it couldn't make them.
 #[cfg(feature = "cli")]
 async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
+    let uses = left_out_uses(db).await?;
+    if uses.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut problem = Problem::new("uses-left-out", "This database uses objects Reylo leaves out");
+    for (what, used) in &uses {
+        problem = problem.note(format!("{what} uses {used}"));
+    }
+    Ok(vec![problem
+        .note("Reylo leaves out other tools' objects and what migrate.exclude in .reylo.yaml names, so init.sql can't create what uses them.")
+        .fix("Drop or change each, then start again", &["reylo migrate init"])])
+}
+
+/// Each object of the project's that uses one every comparison leaves out, with what it uses, as the
+/// server describes them.
+#[cfg(feature = "cli")]
+async fn left_out_uses(db: &mut Db) -> Result<Vec<(String, String)>, Error> {
     let uses: Vec<(String, String)> = match db.dialect() {
         Dialect::Postgres => {
             let version: i64 = db.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
@@ -5585,16 +5748,7 @@ async fn uses_left_out(db: &mut Db) -> Result<Vec<Problem>, Error> {
         }
         Dialect::Sqlite | Dialect::Sqlserver => vec![],
     };
-    if uses.is_empty() {
-        return Ok(vec![]);
-    }
-    let mut problem = Problem::new("uses-left-out", "This database uses objects Reylo leaves out");
-    for (what, used) in &uses {
-        problem = problem.note(format!("{what} uses {used}"));
-    }
-    Ok(vec![problem
-        .note("Reylo leaves out other tools' objects and what migrate.exclude in .reylo.yaml names, so init.sql can't create what uses them.")
-        .fix("Drop or change each, then start again", &["reylo migrate init"])])
+    Ok(uses)
 }
 
 /// The refusal of the relations in a schema of the project's that a superuser the connected role may
@@ -5986,6 +6140,8 @@ async fn deploy_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
 }
 
 async fn deploy_locked(db: &mut Db, opts: &Options, log: Log<'_>, held: &Held) -> Result<i32, Error> {
+    // Once the lock is held: the run it waited for may have made the extension.
+    leave_extension_tables(db).await?;
     // A SQLite database no lock of the run's holds (an app's own connection) takes the database's
     // write lock for the check instead. Elsewhere it would only stop the app's writes for the check's
     // length: the command line's file lock holds its runs apart, and a libSQL server's write lock,
@@ -9441,7 +9597,8 @@ async fn reach(db: &mut Db, tables: &[(String, Option<Vec<String>>)], changes_ro
 
 /// `reylo db wipe`: deletes every row of the project's tables, and nothing else: the schema and
 /// the history stay, and identities and sequences start again. The tables are those the comparison
-/// reads, so a platform's own (Supabase's auth.users) keep theirs.
+/// reads, so a platform's own (Supabase's auth.users) keep theirs, and those an extension made as the
+/// app ran are among them: a queue stays, without its messages.
 #[cfg(feature = "cli")]
 pub async fn db_wipe(opts: &Options, in_ci: bool, log: Log<'_>) -> Result<i32, Error> {
     if in_ci {
@@ -9985,7 +10142,7 @@ async fn history_push_locked(db: &mut Db, server: &mut Server, opts: &Options, i
         note_api_began(db, on, &began_extensions.unwrap_or_default()).await?;
     }
     // The schema it records, which running nothing leaves as it is, on the last row.
-    let lines = crate::catalog::observed(db).await?;
+    let lines = lines_a_deploy_reads(db).await?;
     let value = fingerprint_of(db, &lines).await?;
     // The rows that stay as they are, with the time each ran: the history's start, as far as it
     // agrees with what is recorded, in its order. The rest is written again, in order, after them.
@@ -10174,6 +10331,7 @@ pub async fn status(opts: &Options, log: Log<'_>) -> Result<i32, Error> {
 
 async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Error> {
     let d = db.dialect();
+    leave_extension_tables(db).await?;
     let (files, strays) = opts.migrations()?;
     let schema_sql = opts.schema_text()?;
     // A row marked started on MySQL while another run holds the migration lock may be a deploy's
@@ -10485,7 +10643,8 @@ pub async fn db_reset(opts: &Options, in_ci: bool, log: Log<'_>) -> Result<i32, 
     if in_ci {
         return Ok(refused_in_ci("reylo db reset", log));
     }
-    let (mut db, mut server, swept) = match open(opts, log).await? {
+    // A reset empties the database, of what an extension made as the app ran too, and says so.
+    let (mut db, mut server, swept) = match open_on(Db::open(opts).await?, opts, log).await? {
         Ok(opened) => opened,
         Err(code) => return Ok(code),
     };
@@ -10504,6 +10663,7 @@ async fn reset_on(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>
     let mut problems = file_problems(opts, &files, &strays, opts.schema_text()?.as_deref(), db.scripts());
     problems.extend(unreadable_grants(db, opts, &files, opts.schema_text()?.as_deref()).await?);
     problems.extend(missing_dir(opts, &read_history(db).await?));
+    problems.extend(makes_excluded(db, &run_order(opts, &files)).await?);
     if problems.is_empty() {
         problems.extend(dev_lock_notes(opts, &files, &[]).err());
     }
@@ -10513,9 +10673,12 @@ async fn reset_on(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>
     // Emptied, a file Turso's engine wrote holds none of its tables until the migrations make the
     // tables again, each with its sequence.
     let turso = crate::catalog::holds_turso_tables(db).await?;
+    // Prisma 8's own tables stay, unless a migration makes their schema, as `init` wrote it before it
+    // left them out: they go with it, or it couldn't be made again.
+    let prisma = files.iter().any(|f| schemas_in(&f.sql).iter().any(|schema| schema == "prisma"));
     // Held across both, so that no run starts on the database emptied, before its migrations run again.
     let rebuilt = with_lock!(db, opts, log, |_held| async {
-        match emptied(db, server, opts, log).await? {
+        match crate::exclude::with_prisma(prisma, emptied(db, server, opts, log)).await? {
             0 => dev_locked(db, server, opts, "", log).await,
             code => Ok(code),
         }
@@ -10530,6 +10693,73 @@ async fn reset_on(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>
         log(&format!("{} Rebuilt from {ran} migration{}", paint("green", "✓"), if ran == 1 { "" } else { "s" }));
     }
     Ok(0)
+}
+
+/// The refusal of a reset where one of `files`, the migrations it runs again, makes an object that is
+/// there and that `migrate.exclude` leaves out, which a reset never drops.
+#[cfg(feature = "cli")]
+fn makes_excluded<'a>(db: &'a mut Db, files: &'a [Migration]) -> Boxed<'a, Option<Problem>> {
+    Box::pin(async move {
+        if crate::exclude::current().is_empty() {
+            return Ok(None);
+        }
+        let d = db.dialect();
+        let ours = crate::exclude::with_prisma(true, crate::diff::read(db)).await?;
+        // What can't be read is left for the run to meet.
+        let Ok(all) = crate::exclude::scope(Default::default(), crate::exclude::with_prisma(true, crate::diff::read(db))).await else { return Ok(None) };
+        let excluded: Vec<&str> = all.objects.keys().filter(|id| !ours.objects.contains_key(*id)).map(String::as_str).collect();
+        let schema = if d == Dialect::Postgres { db.rows("select coalesce(current_schema(), '') as s").await?.first().map(|r| r.text("s").to_string()) } else { None };
+        let made = made_again(files, &excluded, &schema.unwrap_or_default(), d);
+        Ok((!made.is_empty()).then(|| {
+            Problem::new("makes-excluded", "The migrations make what migrate.exclude leaves out")
+                .lines(made)
+                .note("A reset never drops these, so the migrations would fail once everything else was dropped.")
+                .fix("Take them out of migrate.exclude in .reylo.yaml, or drop them yourself, then reset again", &["reylo db reset"])
+        }))
+    })
+}
+
+/// Each object among `there`, a schema's ids, that a statement of `files` makes, as a line. Only what is
+/// sure to fail where the object is there: not one made only where it isn't (`if not exists`, `or
+/// replace`, in a `do` block), nor after a statement that may drop or rename it, nor a sequence, which
+/// goes with a table that owns it, nor a Postgres function with arguments, which may be an overload. On
+/// Postgres an unqualified name is in `schema`, until its file sets another.
+#[cfg(feature = "cli")]
+fn made_again(files: &[Migration], there: &[&str], schema: &str, d: Dialect) -> Vec<String> {
+    static CREATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^create (?:(?:unlogged|materialized|recursive|foreign|virtual|algorithm = \w+|definer = \S+(?: @ ?\S+)?|sql security \w+) )*(schema|table|view|type|domain|function|procedure|publication|event trigger|event) (\S+(?: \( \))?)").expect("a valid pattern"));
+    static FREES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(drop|rename|set\W+schema)\b").expect("a valid pattern"));
+    // Kinds that share their names go by one of them.
+    let key = |kind: &str, name: &str| format!("{} {name}", match kind { "view" => "table", "domain" => "type", "procedure" if d == Dialect::Postgres => "function", _ => kind });
+    let there: Vec<String> = there.iter().filter_map(|id| id.split_once(' ')).map(|(kind, name)| key(kind, &name.replace('"', ""))).collect();
+    let words = |text: &str| text.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).map(String::from).collect::<BTreeSet<_>>();
+    let (mut out, mut freed) = (Vec::new(), BTreeSet::new());
+    for f in files {
+        // Each file starts on the session's own path.
+        let mut schema = schema;
+        for s in split_statements(&f.sql, d) {
+            // Each token as the server keeps a name, a space in it told from the space between two.
+            let as_kept = |t: &crate::sql::Token| {
+                let text = t.text.replace(' ', "\0");
+                if d == Dialect::Mysql || d == Dialect::Postgres && t.kind == crate::sql::TokenKind::Quoted { text } else { text.to_lowercase() }
+            };
+            let text = s.tokens.iter().map(as_kept).collect::<Vec<_>>().join(" ").replace(" . ", ".").replace(['"', '`', '[', ']'], "");
+            if let Some(c) = CREATE.captures(&text) {
+                let (kind, name) = (c[1].to_lowercase(), c[2].replace(" ( )", if d == Dialect::Postgres { "()" } else { "" }));
+                let made = [name.clone(), format!("{schema}.{name}")].into_iter().find(|n| there.contains(&key(&kind, n)));
+                out.extend(made.filter(|n| !n.split('.').any(|part| part != schema && words(part).is_subset(&freed))).map(|n| format!("  {} makes {kind} {n}", f.name)));
+            } else if !text.starts_with("create ") && text.contains("search_path") || text.starts_with("set ") && text.contains("schema") {
+                schema = "";
+            }
+            if FREES.is_match(&text) {
+                // One that writes its own statements may drop any object.
+                if text.contains("execute") {
+                    return out;
+                }
+                freed.append(&mut words(&text));
+            }
+        }
+    }
+    out
 }
 
 /// Takes the database to what an empty shadow holds, and forgets its history: in the same transaction
@@ -10561,11 +10791,27 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
             .fix("Move them to a schema no migration makes, list it under migrate.exclude.schemas, then reset again", &["reylo db reset"]);
         return Ok(refuse(&[problem], log));
     }
-    let counts = table_rows(db).await?;
+    let mut counts = table_rows(db).await?;
     let d = db.dialect();
     // The extensions the project's files create go too: they create them again.
     let left = if d == Dialect::Postgres { left_extensions(server, opts) } else { vec![] };
     let mut then: Vec<String> = left.iter().map(|x| format!("drop extension if exists {}", crate::db::ident(x))).collect();
+    // With the schema its control file names, which Postgres keeps when it goes. The tables it took as its
+    // own as it made them (a queue before pgmq 1.6) go with it, which the plan can't say.
+    let mut lost: Vec<String> = Vec::new();
+    if d == Dialect::Postgres && !db.is_dsql() {
+        for r in db.rows(&crate::catalog::pg_going_with(&left)).await? {
+            match r.text("kind") {
+                "schema" => then.push(format!("drop schema if exists {}", r.text("name"))),
+                _ => {
+                    if let Some(n) = db.rows(&format!("select count(*) as n from {}", r.text("name"))).await.ok().and_then(|n| n.first()?.text("n").parse().ok()) {
+                        counts.insert(format!("table {}", r.text("name")), n);
+                    }
+                    lost.push(format!("table {}", r.text("name")));
+                }
+            }
+        }
+    }
     // And Supabase's own it began with go back to how it began, for the migrations that use them:
     // one a migration moved, back to `extensions`.
     for e in server.began_extensions().iter().filter(|e| !left.contains(e)) {
@@ -10596,8 +10842,9 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
             print_problems(&[problem.note(format!("{}, so the reset stopped partway, and the migration history is empty.", commits_each_statement_note(db))).fix("Run every migration again", &["reylo migrate dev"])], log);
             return Ok(1);
         }
-        Ok((_, plan)) => {
+        Ok((_, mut plan)) => {
             log(&format!("Resetting {}", shown_url(&opts.url)));
+            plan.losses.extend(lost);
             let dropped = dropped_items(&plan, &counts);
             match (dropped, had_history) {
                 (Some(dropped), true) => log(&format!("  {} {dropped} and cleared the migration history", paint("yellow", "!"))),
@@ -10801,6 +11048,8 @@ async fn as_its_migrations_leave_it(opts: &Options, files: &[Migration]) -> Resu
     let mut db = Db::open(opts).await?;
     let result = async {
         let d = db.dialect();
+        leave_tables_no_file_makes(&mut db, opts).await?;
+        keep_tables_in_use(&mut db).await?;
         let history = if has_history(&mut db).await? { read_history(&mut db).await? } else { vec![] };
         let mut problems = applied_unlike(opts, &history, files, d);
         let pending: Vec<&str> = files.iter().filter(|f| !history.iter().any(|r| r.applied && r.name == f.name)).map(|f| f.name.as_str()).collect();
@@ -10928,6 +11177,8 @@ fn passing_over_existing(sql: &str, d: Dialect) -> String {
 async fn ran_as_written(opts: &Options, files: &[Migration]) -> Result<Vec<Problem>, Error> {
     let mut db = Db::open(opts).await?;
     let result = async {
+        // For the draft that follows too.
+        leave_tables_no_file_makes(&mut db, opts).await?;
         let history = if has_history(&mut db).await? { read_history(&mut db).await? } else { vec![] };
         Ok(applied_unlike(opts, &history, files, db.dialect()))
     }
@@ -13858,23 +14109,25 @@ async fn dump_from(db: &mut Db, opts: &Options, schemas: &[String]) -> Result<St
             let mut joined = kept.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n\n");
             // What the project made on a platform's tables (Supabase's `auth.users`, `storage.objects`),
             // which no schema dumped holds: its triggers, whose function is no platform's, and its
-            // policies, which pg_dump writes only with their table.
+            // policies, which pg_dump writes only with their table, but for those on an extension's table,
+            // which the extension makes (pg_cron's on `cron.job`).
             let list = named_schemas.iter().map(|s| crate::db::literal(s)).collect::<Vec<_>>().join(", ");
-            let tool_trigger = crate::catalog::pg_tool_trigger("t");
+            let (tool_trigger, kept) = (crate::catalog::pg_tool_trigger("t"), crate::catalog::pg_not_history("c"));
             let extra = db
                 .rows(&format!(
                     "select pg_get_triggerdef(t.oid) || ';' as s from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace join pg_proc f on f.oid = t.tgfoid
-                    where not t.tgisinternal and t.tgparentid = 0 and n.nspname not in ({list}) and not {} and {} and not {tool_trigger}
+                    where not t.tgisinternal and t.tgparentid = 0 and n.nspname not in ({list}) and not {} and {} and not {tool_trigger} and {kept}
                     union all
                     select format('CREATE POLICY %I ON %I.%I AS %s FOR %s TO %s%s%s;', p.polname, n.nspname, c.relname, case when p.polpermissive then 'PERMISSIVE' else 'RESTRICTIVE' end,
                       case p.polcmd when 'r' then 'SELECT' when 'a' then 'INSERT' when 'w' then 'UPDATE' when 'd' then 'DELETE' else 'ALL' end,
                       (select string_agg(case when r = 0 then 'public' else quote_ident(pg_get_userbyid(r)) end, ', ' order by 1) from unnest(p.polroles) r),
                       coalesce(' USING (' || pg_get_expr(p.polqual, p.polrelid) || ')', ''), coalesce(' WITH CHECK (' || pg_get_expr(p.polwithcheck, p.polrelid) || ')', ''))
                     from pg_policy p join pg_class c on c.oid = p.polrelid join pg_namespace n on n.oid = c.relnamespace
-                    where n.nspname not in ({list}) and not {}",
+                    where n.nspname not in ({list}) and not {} and {} and {kept}",
                     crate::catalog::project_relation("c", "n"),
                     crate::catalog::not_platform("f.proowner"),
-                    crate::catalog::project_relation("c", "n")
+                    crate::catalog::project_relation("c", "n"),
+                    crate::catalog::not_extension("pg_class", "c")
                 ))
                 .await?;
             if !extra.is_empty() {
@@ -13998,6 +14251,7 @@ async fn init_in(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<i32
     let mut db = Db::open(opts).await?;
     // Relations of the project's a superuser out of the role's reach owns are its to give first: no
     // file the role runs makes them as they are here.
+    let kept = leave_tables_not_in_use(&mut db).await;
     let problems = out_of_reach(&mut db, &opts.url).await;
     let uses = uses_left_out(&mut db).await;
     let lines = catalog(&mut db).await;
@@ -14006,6 +14260,7 @@ async fn init_in(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<i32
     let new = new_database(&mut db).await;
     let realtime = platform_publication_of_all_tables(&mut db).await;
     db.close().await;
+    let extension_tables = kept?;
     let mut problems = problems?;
     problems.extend(uses?);
     let mut roles = roles?;
@@ -14107,6 +14362,7 @@ async fn init_in(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<i32
     log(&entry(branch(false), &dir_name, ""));
     log(&entry(&format!("│   {}", branch(true)), INIT, "same schema, recorded as run here"));
     log(&entry(branch(true), &file_name(&opts.lock), "the order the migrations run in"));
+    left_out_tables_note(extension_tables, opts, log);
     // The schema the project file declares wasn't read: a project adopting a database often
     // declares more than it has yet.
     if opts.declared.is_some() {
@@ -14177,6 +14433,9 @@ pub async fn db_introspect(opts: &Options, schemas: &[String], log: Log<'_>) -> 
     let d = db.dialect();
     let mut dumped = Vec::new();
     let result = async {
+        leave_tables_no_file_makes(&mut db, opts).await?;
+        keep_tables_in_use(&mut db).await?;
+        left_out_tables_note(crate::catalog::pg_tables_left_out(&mut db).await?, opts, &mut *log);
         let new = new_database(&mut db).await?;
         if !holds_sql(&catalog(&mut db).await?, &new) {
             return Ok(Ok(String::new()));
@@ -14662,6 +14921,18 @@ async fn dev_locked(db: &mut Db, server: &mut Server, opts: &Options, heading: &
 async fn dev_without_shadows(db: &mut Db, opts: &Options, files: &[Migration], applied: &[&HistoryRow], schema_sql: Option<&str>, live: &[String], heading: &str, log: Log<'_>) -> Result<Option<i32>, Error> {
     let d = db.dialect();
     let Some(stored) = applied.last().and_then(|r| r.fingerprint.clone()) else { return Ok(None) };
+    // The fingerprint says nothing of the project's tables in an extension's schema, which may be gone,
+    // or here before a migration that makes them, as db push made them: where the files name one, or
+    // call the extension where its routines make them, the shadows settle it.
+    use crate::catalog::Holding;
+    for (holding, before) in [(Holding::Anything, r"\btable\s+(if\s+(not\s+)?exists\s+)?"), (Holding::Makers, "")] {
+        for schema in crate::catalog::pg_extension_schemas(db, holding).await? {
+            let named = Regex::new(&format!(r#"(?i){before}"?\b{}"?\."#, regex::escape(schema.trim_matches('"')))).expect("a valid pattern");
+            if files.iter().map(|f| f.sql.as_str()).chain(schema_sql).any(|sql| named.is_match(sql)) {
+                return Ok(None);
+            }
+        }
+    }
     let pending: Vec<&Migration> = files.iter().filter(|f| !applied.iter().any(|r| r.name == f.name)).collect();
     // Check which names the pending migrations request against what was pushed.
     if d == Dialect::Postgres && pending.iter().any(|m| mentions_not_null_name(&m.sql)) {
@@ -14713,7 +14984,12 @@ async fn replayed_fingerprint(shadows: &mut Shadows<'_>, db: &mut Db, files: &[M
     let ran: Vec<&Migration> = history.iter().filter(|r| r.applied).filter_map(|r| files.iter().find(|f| f.name == r.name)).collect();
     let lane = shadows.lane();
     shadows.push(lane, ran.iter().map(|m| Step::of(m)));
-    if let Ok(Ok(mut lines)) = shadows.observed(lane).await {
+    // As [`lines_a_deploy_reads`] reads them.
+    let tables = crate::exclude::extension_tables();
+    leave_extension_tables(db).await?;
+    let observed = shadows.observed(lane).await;
+    crate::exclude::leave_out(tables);
+    if let Ok(Ok(mut lines)) = observed {
         let replay = local_names(&lines);
         // Two pushes can add a column and rename it before a single migration adds
         // it under its final name. Keep this database's spelling for automatic names,
@@ -17457,6 +17733,54 @@ mod tests {
         let after = lines(&["table archive.orders", "column archive.orders.status text default 'archived'::text"]);
         let steps = Steps { dialect: Dialect::Postgres, before: &before, moved: Some(&moved), renamed: None, columns: None, after: &after };
         assert_eq!(summary_lines(&steps, &[], &[], &[]), ["  ~ moved table orders → archive.orders", "  ~ changed column archive.orders.status"]);
+    }
+
+    #[test]
+    fn the_schemas_a_file_creates_are_read_from_its_code() {
+        let sql = "-- create schema a;\ncomment on table t is 'create schema b'; create schema C; create schema if not exists \"D\"; do $$ begin create schema e; end $$;";
+        assert_eq!(schemas_in(sql), ["c", "D", "e"]);
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn what_a_migration_makes_again_is_read_from_its_statements() {
+        let made = |sql: &str, there: &[&str], d: Dialect| {
+            let file = |(k, sql): (usize, &str)| Migration { name: k.to_string(), time: String::new(), path: PathBuf::new(), sql: sql.into() };
+            made_again(&sql.split("|").enumerate().map(file).collect::<Vec<_>>(), there, "public", d)
+        };
+        let there = ["schema audit", "table audit.log", "table public.audit_log", "view public.\"V\"", "sequence public.s", "function public.f()", "function public.g(integer)", "type audit.kind", "publication p", "event trigger e"];
+        let pg = |sql: &str| made(sql, &there, Dialect::Postgres);
+        assert_eq!(
+            pg("create schema audit; create table Audit.\"log\" (id int);|create unlogged table audit_log (id int); create materialized view \"V\" as select 1; create procedure f() language sql as 'select 1'; create type audit.kind as enum ('a'); create publication p; create event trigger e on ddl_command_end execute function g()"),
+            ["  0 makes schema audit", "  0 makes table audit.log", "  1 makes table public.audit_log", "  1 makes view public.V", "  1 makes procedure public.f()", "  1 makes type audit.kind", "  1 makes publication p", "  1 makes event trigger e"]
+        );
+        for sql in [
+            "create schema if not exists audit; create table if not exists audit.log (id int); create or replace function f() returns int language sql as 'select 1'",
+            "create table v (id int); create table f (id int); create temp table audit_log (id int); create table app.audit_log (id int); create table \"audit_log x\" (id int)",
+            "set search_path = app; create table audit_log (id int)",
+            "set local schema 'app'; create table audit_log (id int)",
+            "create sequence s; create function f(a int) returns int language sql as 'select 1'; create function g(a text) returns int language sql as 'select 1'",
+            "-- create schema audit;\ndo $$ begin create schema audit; end $$; select 'create schema audit'",
+            "drop schema if exists audit cascade; create schema audit; create table audit.log (id int)",
+            "drop function f; create function f() returns int language sql as 'select 1'",
+            "alter table audit_log rename to old|create table audit_log (id int)",
+            "do $$ begin drop table audit_log; end $$|create table audit_log (id int)",
+            "do $$ begin execute 'drop table audit' || '_log'; end $$|create table audit_log (id int)",
+        ] {
+            assert!(pg(sql).is_empty(), "{sql}");
+        }
+        let mysql = |sql: &str| made(sql, &["table audit_log", "view v", "function f", "event e"], Dialect::Mysql);
+        assert_eq!(
+            mysql("create table `audit_log` (id int)|create algorithm=undefined definer=`root`@`%` sql security definer view v as select 1|create definer=root@localhost function f() returns int return 1|create event e on schedule every 1 day do select 1"),
+            ["  0 makes table audit_log", "  1 makes view v", "  2 makes function f", "  3 makes event e"]
+        );
+        assert!(mysql("create procedure f() select 1|create table Audit_Log (id int)|create trigger t before insert on users for each row insert into audit_log values (1)").is_empty());
+        // A path is its own function's or file's alone.
+        assert_eq!(pg("create or replace function h() returns int language sql set search_path = '' as 'select 1'; create type audit.kind as enum ('a'); create table audit_log (id int)"), ["  0 makes type audit.kind", "  0 makes table public.audit_log"]);
+        assert_eq!(pg("set search_path = app; create table audit_log (id int)|create table audit_log (id int)"), ["  1 makes table public.audit_log"]);
+        // What drops something else frees nothing.
+        assert_eq!(pg("drop table changelog; drop table audit_log_old|create table audit_log (id int)"), ["  1 makes table public.audit_log"]);
+        assert_eq!(made("create virtual table [Docs] using fts5(body)", &["table docs"], Dialect::Sqlite), ["  0 makes table docs"]);
     }
 
     #[test]

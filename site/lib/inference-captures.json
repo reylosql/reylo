@@ -187,7 +187,7 @@
         },
         "rust": {
           "params": "Query { id: &'a str }",
-          "returns": "Option<{\n    id: String,\n    name: Option<String>,\n    posts: Json<Vec<PostsItem>>,\n}>\n\npub struct PostsItem {\n    pub id: String,\n    pub title: String,\n}"
+          "returns": "Option<{\n    id: String,\n    name: Option<String>,\n    posts: Json<Vec<Post>>,\n}>\n\npub struct Post {\n    pub id: String,\n    pub title: String,\n}"
         }
       }
     },
@@ -290,7 +290,7 @@
           }
         },
         "rust": {
-          "params": "Query { users: Json<Vec<UsersItem>> }\n\npub struct UsersItem {\n    pub name: String,\n    pub email: String,\n    pub posts: Vec<UsersItemPostsItem>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}\n\npub struct UsersItemPostsItem {\n    pub title: String,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
+          "params": "Query { users: Json<Vec<User>> }\n\npub struct User {\n    pub name: String,\n    pub email: String,\n    pub posts: Vec<UserPost>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}\n\npub struct UserPost {\n    pub title: String,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "u64"
         }
       }
@@ -345,7 +345,7 @@
           }
         },
         "rust": {
-          "params": "Query { users: Json<Vec<UsersItem>> }\n\npub struct UsersItem {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
+          "params": "Query { users: Json<Vec<User>> }\n\npub struct User {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "Vec<{ id: i32 }>"
         }
       }
@@ -471,7 +471,7 @@
         },
         "rust": {
           "params": "Query { limit: i32 }",
-          "returns": "{\n    user_count: i32,\n    post_count: i32,\n    recent_posts: Json<Vec<RecentPostsItem>>,\n}\n\npub struct RecentPostsItem {\n    pub id: i32,\n    pub title: String,\n}"
+          "returns": "{\n    user_count: i32,\n    post_count: i32,\n    recent_posts: Json<Vec<RecentPost>>,\n}\n\npub struct RecentPost {\n    pub id: i32,\n    pub title: String,\n}"
         }
       }
     },
@@ -700,7 +700,7 @@
           }
         },
         "rust": {
-          "params": "Query { posts: Json<Vec<PostsItem>> }\n\npub struct PostsItem {\n    pub authorId: String,\n    pub title: String,\n}",
+          "params": "Query { posts: Json<Vec<Post>> }\n\npub struct Post {\n    pub authorId: String,\n    pub title: String,\n}",
           "returns": "Vec<{ id: uuid::Uuid }>"
         }
       }
@@ -954,7 +954,7 @@
         },
         "rust": {
           "params": "Query { id: &'a str }",
-          "returns": "Option<{\n    id: String,\n    name: Option<String>,\n    posts: Json<Vec<PostsItem>>,\n}>\n\npub struct PostsItem {\n    pub id: String,\n    pub title: String,\n    pub createdAt: String,\n}"
+          "returns": "Option<{\n    id: String,\n    name: Option<String>,\n    posts: Json<Vec<Post>>,\n}>\n\npub struct Post {\n    pub id: String,\n    pub title: String,\n    pub createdAt: String,\n}"
         }
       }
     },
@@ -2042,7 +2042,7 @@
         },
         "rust": {
           "params": "Query { since: jiff::Timestamp }",
-          "returns": "Vec<{ name: String, posts: Json<Vec<PostsItem>> }>\n\npub struct PostsItem {\n    pub id: i32,\n    pub title: String,\n}"
+          "returns": "Vec<{ name: String, posts: Json<Vec<Post>> }>\n\npub struct Post {\n    pub id: i32,\n    pub title: String,\n}"
         }
       }
     },
@@ -3408,7 +3408,7 @@
           }
         },
         "rust": {
-          "params": "Query { order: Json<Order> }\n\npub struct Order {\n    pub customer: String,\n    pub items: Vec<OrderItemsItem>,\n    pub shipping: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}\n\npub struct OrderItemsItem {\n    pub sku: String,\n    pub qty: i64,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
+          "params": "Query { order: Json<Order> }\n\npub struct Order {\n    pub customer: String,\n    pub items: Vec<OrderItem>,\n    pub shipping: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}\n\npub struct OrderItem {\n    pub sku: String,\n    pub qty: i64,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "u64"
         }
       }
@@ -4067,7 +4067,7 @@
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{ id: i32, posts: Json<Vec<PostsItem>> }>\n\npub struct PostsItem {\n    pub id: i32,\n    pub title: String,\n}"
+          "returns": "Vec<{ id: i32, posts: Json<Vec<Post>> }>\n\npub struct Post {\n    pub id: i32,\n    pub title: String,\n}"
         }
       }
     },
@@ -4181,7 +4181,7 @@
         },
         "rust": {
           "params": "Query { id: i32 }",
-          "returns": "Option<{\n    id: i32,\n    name: String,\n    posts: Vec<Posts>,\n    latest_post: Option<Posts>,\n}>\n\npub struct Posts {\n    pub id: i32,\n    pub title: String,\n}"
+          "returns": "Option<{\n    id: i32,\n    name: String,\n    posts: Vec<Post>,\n    latest_post: Option<Post>,\n}>\n\npub struct Post {\n    pub id: i32,\n    pub title: String,\n}"
         }
       }
     },
@@ -4433,7 +4433,7 @@
           }
         },
         "rust": {
-          "params": "Query { users: Json<Vec<UsersItem>> }\n\npub struct UsersItem {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
+          "params": "Query { users: Json<Vec<User>> }\n\npub struct User {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "u64"
         }
       }
@@ -4505,7 +4505,7 @@
         },
         "rust": {
           "params": "Query { limit: i32 }",
-          "returns": "{\n    user_count: i64,\n    post_count: i64,\n    recent_posts: Json<Vec<RecentPostsItem>>,\n}\n\npub struct RecentPostsItem {\n    pub id: i32,\n    pub title: String,\n}"
+          "returns": "{\n    user_count: i64,\n    post_count: i64,\n    recent_posts: Json<Vec<RecentPost>>,\n}\n\npub struct RecentPost {\n    pub id: i32,\n    pub title: String,\n}"
         }
       }
     },
@@ -5119,7 +5119,7 @@
         },
         "rust": {
           "params": "Query { since: jiff::civil::DateTime }",
-          "returns": "Vec<{ name: String, posts: Json<Vec<PostsItem>> }>\n\npub struct PostsItem {\n    pub id: i32,\n    pub title: String,\n}"
+          "returns": "Vec<{ name: String, posts: Json<Vec<Post>> }>\n\npub struct Post {\n    pub id: i32,\n    pub title: String,\n}"
         }
       }
     },
@@ -5436,7 +5436,7 @@
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{\n    status: Status,\n    customers: Json<Vec<CustomersItem>>,\n    plans: Json<Vec<String>>,\n}>\n\npub enum Status {\n    Open,\n    Shipped,\n}\n\npub struct CustomersItem {\n    pub name: String,\n    pub plan: String,\n}"
+          "returns": "Vec<{\n    status: Status,\n    customers: Json<Vec<Customer>>,\n    plans: Json<Vec<String>>,\n}>\n\npub enum Status {\n    Open,\n    Shipped,\n}\n\npub struct Customer {\n    pub name: String,\n    pub plan: String,\n}"
         }
       }
     },
@@ -6022,7 +6022,7 @@
           }
         },
         "rust": {
-          "params": "Query { order: Json<Order> }\n\npub struct Order {\n    pub customer: String,\n    pub items: Vec<OrderItemsItem>,\n    pub shipping: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}\n\npub struct OrderItemsItem {\n    pub sku: String,\n    pub qty: i64,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
+          "params": "Query { order: Json<Order> }\n\npub struct Order {\n    pub customer: String,\n    pub items: Vec<OrderItem>,\n    pub shipping: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}\n\npub struct OrderItem {\n    pub sku: String,\n    pub qty: i64,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "u64"
         }
       }
@@ -6391,7 +6391,7 @@
         },
         "rust": {
           "params": "Query { id: i32 }",
-          "returns": "Option<{\n    id: i32,\n    name: String,\n    posts: Json<Vec<PostsItem>>,\n    latest_post: Option<Json<LatestPost>>,\n}>\n\npub struct PostsItem {\n    pub id: i32,\n    pub title: String,\n}\n\npub struct LatestPost {\n    pub id: i32,\n    pub title: String,\n}"
+          "returns": "Option<{\n    id: i32,\n    name: String,\n    posts: Json<Vec<Post>>,\n    latest_post: Option<Json<LatestPost>>,\n}>\n\npub struct Post {\n    pub id: i32,\n    pub title: String,\n}\n\npub struct LatestPost {\n    pub id: i32,\n    pub title: String,\n}"
         }
       }
     },
@@ -6627,7 +6627,7 @@
           }
         },
         "rust": {
-          "params": "Query { users: Json<Vec<UsersItem>> }\n\npub struct UsersItem {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
+          "params": "Query { users: Json<Vec<User>> }\n\npub struct User {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "Vec<{ id: i64 }>"
         }
       }
@@ -6694,7 +6694,7 @@
         },
         "rust": {
           "params": "Query { limit: i64 }",
-          "returns": "{\n    user_count: i64,\n    post_count: i64,\n    recent_posts: Json<Vec<RecentPostsItem>>,\n}\n\npub struct RecentPostsItem {\n    pub id: i64,\n    pub title: String,\n}"
+          "returns": "{\n    user_count: i64,\n    post_count: i64,\n    recent_posts: Json<Vec<RecentPost>>,\n}\n\npub struct RecentPost {\n    pub id: i64,\n    pub title: String,\n}"
         }
       }
     },
@@ -7114,7 +7114,7 @@
         },
         "rust": {
           "params": "Query { since: &'a str }",
-          "returns": "Vec<{ name: String, posts: Json<Vec<PostsItem>> }>\n\npub struct PostsItem {\n    pub id: i64,\n    pub title: String,\n}"
+          "returns": "Vec<{ name: String, posts: Json<Vec<Post>> }>\n\npub struct Post {\n    pub id: i64,\n    pub title: String,\n}"
         }
       }
     },
@@ -8105,7 +8105,7 @@
           }
         },
         "rust": {
-          "params": "Query { order: Json<Order> }\n\npub struct Order {\n    pub customer: String,\n    pub items: Vec<OrderItemsItem>,\n    pub shipping: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}\n\npub struct OrderItemsItem {\n    pub sku: String,\n    pub qty: i64,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
+          "params": "Query { order: Json<Order> }\n\npub struct Order {\n    pub customer: String,\n    pub items: Vec<OrderItem>,\n    pub shipping: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}\n\npub struct OrderItem {\n    pub sku: String,\n    pub qty: i64,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "u64"
         }
       }
@@ -8505,7 +8505,7 @@
         },
         "rust": {
           "params": "Query { id: i64 }",
-          "returns": "Option<{\n    id: i64,\n    name: String,\n    posts: Json<Vec<PostsItem>>,\n    latest_post: Option<Json<LatestPost>>,\n}>\n\npub struct PostsItem {\n    pub id: i64,\n    pub title: String,\n}\n\npub struct LatestPost {\n    pub id: i64,\n    pub title: String,\n}"
+          "returns": "Option<{\n    id: i64,\n    name: String,\n    posts: Json<Vec<Post>>,\n    latest_post: Option<Json<LatestPost>>,\n}>\n\npub struct Post {\n    pub id: i64,\n    pub title: String,\n}\n\npub struct LatestPost {\n    pub id: i64,\n    pub title: String,\n}"
         }
       }
     },

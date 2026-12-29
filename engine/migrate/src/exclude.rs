@@ -5,15 +5,57 @@
 
 use crate::Dialect;
 use reylo_engine_core::config::Exclude;
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 tokio::task_local! {
     static CURRENT: Arc<Exclude>;
+    static EXTENSION_TABLES: RefCell<ExtensionTables>;
+    static PRISMA: bool;
 }
 
 /// Runs `f` with `exclude` as what every read leaves out.
 pub async fn scope<F: std::future::Future>(exclude: Exclude, f: F) -> F::Output {
-    CURRENT.scope(Arc::new(exclude), f).await
+    CURRENT.scope(Arc::new(exclude), EXTENSION_TABLES.scope(RefCell::default(), f)).await
+}
+
+/// What the running command leaves out of schemas extensions made for themselves: every table and
+/// sequence there but those the project's files make. An extension's functions make tables as the app
+/// runs (pgmq's queues), which Postgres records as nobody's, and they are data. Each command settles
+/// it once, as it opens its database, for its target and shadows alike; one that settles none reads
+/// them as any table.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ExtensionTables {
+    /// The schemas, where the target holds such a table, each as `format('%I')`.
+    pub(crate) schemas: Vec<String>,
+    /// The tables and sequences there that the project's files make, each as `format('%I.%I')`.
+    pub(crate) made: BTreeSet<String>,
+    /// Whether `made` is what a replay holds, an extension's own tables among them: one the extension
+    /// keeps as its own and no replay makes (a queue before pgmq 1.6) is then left out too.
+    pub(crate) replayed: bool,
+}
+
+/// What the running command leaves out of extensions' schemas.
+pub(crate) fn extension_tables() -> ExtensionTables {
+    EXTENSION_TABLES.try_with(|t| t.borrow().clone()).unwrap_or_default()
+}
+
+/// Settles it, from here to the end of the [`scope`].
+pub(crate) fn leave_out(tables: ExtensionTables) {
+    let _ = EXTENSION_TABLES.try_with(|t| *t.borrow_mut() = tables);
+}
+
+/// Runs `f` with Prisma 8's own tables read as the project's, where `read`.
+#[cfg(feature = "cli")]
+pub(crate) async fn with_prisma<F: std::future::Future>(read: bool, f: F) -> F::Output {
+    PRISMA.scope(read, f).await
+}
+
+/// Whether the `pg_class` row `c` is one of Prisma 8's own tables, which every read leaves out but
+/// one [`with_prisma`].
+pub(crate) fn pg_prisma_table(c: &str) -> String {
+    if PRISMA.try_with(|read| *read).unwrap_or(false) { "false".into() } else { reylo_engine_core::history::pg_prisma_table(c) }
 }
 
 /// What the running command leaves out: none outside a [`scope`].
@@ -137,7 +179,8 @@ pub(crate) fn named(name: &str, patterns: &[String]) -> String {
     format!("({})", alternatives.join(" or "))
 }
 
-/// The keys each dialect has objects for, and a refusal of a list it has none of.
+/// The keys each dialect has objects for, and a refusal of a list it has none of, or of a Postgres
+/// name that can match nothing.
 pub fn check(exclude: &Exclude, dialect: Dialect) -> Result<(), String> {
     let has: &[&str] = match dialect {
         Dialect::Postgres => &["schemas", "tables", "triggers", "functions", "procedures", "publications", "event_triggers"],
@@ -163,6 +206,15 @@ pub fn check(exclude: &Exclude, dialect: Dialect) -> Result<(), String> {
                 Dialect::Sqlserver => "SQL Server",
             };
             return Err(format!("migrate.exclude.{key} names {}, which {name} has none of", key.replace('_', " ")));
+        }
+        // What Postgres's names are matched with. A wildcard may stand for it.
+        let (needs, written) = match key {
+            "tables" | "functions" | "procedures" if dialect == Dialect::Postgres => ("schema", "public."),
+            "triggers" if dialect == Dialect::Postgres => ("schema and table", "public.<table>."),
+            _ => continue,
+        };
+        if let Some(short) = list.iter().find(|n| !n.trim().is_empty() && !n.contains(['*', '?']) && n.matches('.').count() < written.matches('.').count()) {
+            return Err(format!("migrate.exclude.{key} names {short}, which matches nothing without its {needs}: write {written}{}", short.rsplit('.').next().unwrap_or(short)));
         }
     }
     Ok(())
@@ -207,6 +259,29 @@ mod tests {
         assert_eq!(check(&exclude, Dialect::Sqlite).unwrap_err(), "migrate.exclude.schemas names schemas, which SQLite has none of");
         assert!(check(&Exclude { events: vec!["e".into()], ..Exclude::default() }, Dialect::Postgres).is_err());
         assert!(check(&Exclude { triggers: vec!["t".into()], ..Exclude::default() }, Dialect::Sqlite).is_err());
+    }
+
+    #[test]
+    fn a_postgres_name_that_can_match_nothing_is_refused() {
+        let names = |key: &str, names: &[&str]| -> Exclude { serde_json::from_value(serde_json::json!({ key: names })).unwrap() };
+        for (key, name, says) in [
+            ("tables", "legacy", "schema: write public.legacy"),
+            ("functions", "stamp", "schema: write public.stamp"),
+            ("procedures", "sync", "schema: write public.sync"),
+            ("triggers", "notify", "schema and table: write public.<table>.notify"),
+            ("triggers", "orders.notify", "schema and table: write public.<table>.notify"),
+        ] {
+            assert_eq!(check(&names(key, &["public.a.b", name]), Dialect::Postgres).unwrap_err(), format!("migrate.exclude.{key} names {name}, which matches nothing without its {says}"));
+            assert!(check(&names(key, &[name]), Dialect::Mysql).is_ok());
+        }
+        for key in ["tables", "functions", "procedures", "triggers"] {
+            assert!(check(&names(key, &["public.orders.a", "etl_*", "lega?y", "*", ""]), Dialect::Postgres).is_ok());
+        }
+        assert!(check(&names("tables", &["public.legacy"]), Dialect::Postgres).is_ok());
+        for key in ["schemas", "publications", "event_triggers"] {
+            assert!(check(&names(key, &["legacy"]), Dialect::Postgres).is_ok());
+        }
+        assert!(check(&names("tables", &["legacy"]), Dialect::Sqlite).is_ok());
     }
 
     #[tokio::test]

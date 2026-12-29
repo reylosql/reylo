@@ -441,7 +441,7 @@ migrate:
     triggers: [public.orders.audit_*]
 ```
 
-On Postgres, include the schema in the names of tables, triggers, and routines. Schemas, publications, and event triggers are just the name. On MySQL and SQLite, everything is just the name. Partitions go with their partitioned table. A key your database doesn't have is an error:
+On Postgres, include the schema in the names of tables, triggers, and routines. A plain name without one is an error. Schemas, publications, and event triggers are just the name. On MySQL and SQLite, everything is just the name. Partitions go with their partitioned table. A key your database doesn't have is an error:
 
 | Key | Postgres | MySQL | SQLite |
 | --- | --- | --- | --- |
