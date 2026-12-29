@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 )
 
 const eventPayloadSQL = `select payload from events where id = ?`
@@ -80,6 +81,8 @@ func (q EventPayloadQuery) Run(ctx context.Context, db DBTX) (*EventPayloadRow, 
 }
 
 func scanEventPayloadRow(rows *sql.Rows) (r EventPayloadRow, err error) {
-	err = rows.Scan(reyloScanInto(&r.Payload, reyloParseJSON[EventPayloadPayload]))
+	if err = rows.Scan(reyloScanInto(&r.Payload, reyloParseJSON[EventPayloadPayload])); err != nil {
+		err = fmt.Errorf("event_payload.sql: %w", err)
+	}
 	return
 }

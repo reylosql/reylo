@@ -5,6 +5,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"iter"
 )
 
@@ -50,6 +51,8 @@ func (q InsertProfilesQuery) All(ctx context.Context, db DBTX) iter.Seq2[InsertP
 }
 
 func scanInsertProfilesRow(rows *sql.Rows) (r InsertProfilesRow, err error) {
-	err = rows.Scan(&r.X姓名, &r.X, reyloScanInto(&r.Profile, reyloParseJSON[InsertProfilesProfile2]))
+	if err = rows.Scan(&r.X姓名, &r.X, reyloScanInto(&r.Profile, reyloParseJSON[InsertProfilesProfile2])); err != nil {
+		err = fmt.Errorf("insert_profiles.sql: %w", err)
+	}
 	return
 }

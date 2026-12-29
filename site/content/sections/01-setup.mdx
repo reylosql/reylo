@@ -293,6 +293,7 @@ If your config has `{ test: /\.sql$/, use: "reylo/webpack" }`, replace it with `
 
 - **TypeScript.** Compile with `swc-loader` or `babel-loader`. TypeScript 7 has no JavaScript API for `ts-loader`.
 - **External `reylo`.** If your config keeps `reylo` external, migrations load from `reylo/` at run time. Ship that directory.
+- **SQL as text.** An `asset/source` rule for every `.sql` file fails the build. Match it with `resourceQuery: /raw/` instead, and import `./query.sql?raw`.
 - **Build inputs.** Write project files and environment values before bundling. Changes during an `emit` hook can leave the output on an older SQL schema.
 
 Complete project: [`examples/webpack`](https://github.com/reylosql/reylo/tree/release/examples/webpack).
@@ -316,6 +317,7 @@ export default {
 If your config has `{ test: /\.sql$/, use: "reylo/webpack" }`, replace it with `rule()`. Keeping both runs the loader twice and fails the build.
 
 - **External `reylo`.** If your config keeps `reylo` external, migrations load from `reylo/` at run time. Ship that directory.
+- **SQL as text.** An `asset/source` rule for every `.sql` file fails the build. Match it with `resourceQuery: /raw/` instead, and import `./query.sql?raw`.
 - **Build inputs.** Write project files and environment values before bundling. Changes during an `emit` hook can leave the output on an older SQL schema.
 
 Complete project: [`examples/rspack`](https://github.com/reylosql/reylo/tree/release/examples/rspack).
