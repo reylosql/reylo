@@ -149,10 +149,10 @@ func Run(t *testing.T, driver string) {
 	if err != nil || len(bulk) != 2 {
 		t.Fatalf("insert rows: %v %v", bulk, err)
 	}
-	for i, want := range [][]byte{bulkAvatar, nil} {
+	for email, want := range map[string][]byte{"c@x": bulkAvatar, "d@x": nil} {
 		var avatar []byte
-		if err := db.QueryRowContext(ctx, "select avatar from users where id = ?", bulk[i].ID).Scan(&avatar); err != nil || !bytes.Equal(avatar, want) || (avatar == nil) != (want == nil) {
-			t.Fatalf("the avatar of row %d was written as %x %v, want %x", i, avatar, err, want)
+		if err := db.QueryRowContext(ctx, "select avatar from users where email = ?", email).Scan(&avatar); err != nil || !bytes.Equal(avatar, want) || (avatar == nil) != (want == nil) {
+			t.Fatalf("%s's avatar was written as %x %v, want %x", email, avatar, err, want)
 		}
 	}
 	if _, err := (sqlitedb.InsertUserQuery{Email: "a@x", Name: "dup", Role: "admin"}).Run(ctx, db); err == nil {
