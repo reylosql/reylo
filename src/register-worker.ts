@@ -10,11 +10,14 @@ import { tooling } from "./tooling-loader.ts";
 
 type Request = { path: string; source: string; requireLive: string | undefined; port: MessagePort; done: Int32Array };
 
+// The environment as it was when this thread started, the same object for every file (src/loader.ts, `stillResolved`).
+const started = { ...process.env };
+
 parentPort!.on("message", async ({ path, source, requireLive, port, done }: Request) => {
   let reply: { code: string } | { error: string };
   try {
     // The worker's environment was copied at startup, before the caller may have required live analysis.
-    const env = requireLive === process.env.REYLO_REQUIRE_LIVE ? process.env : { ...process.env, REYLO_REQUIRE_LIVE: requireLive };
+    const env = requireLive === started.REYLO_REQUIRE_LIVE ? started : { ...started, REYLO_REQUIRE_LIVE: requireLive };
     reply = { code: (await (await tooling(dirname(path))).sqlModule(path, source, env)).code };
   } catch (e) {
     reply = { error: (e as Error).message };

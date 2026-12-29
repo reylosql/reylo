@@ -7,7 +7,6 @@
 // emitter.
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
-import { isMainThread } from "node:worker_threads";
 import { Session } from "./analyze.ts";
 import { libraryProblem, ownershipCandidates, refusalOf, sourceName } from "./project.ts";
 import { analysisWithBases } from "./engine-type.ts";
@@ -45,19 +44,23 @@ export async function sqlModule(path: string, sql: string, env?: NodeJS.ProcessE
 
 /** What a directory's `.sql` files resolved to: the session of their project, the files that decided it, each with its version, whether those changed as they were read, and the files a bundler watches. */
 type Resolved = { env: NodeJS.ProcessEnv; observed: BuildInputs; moved: boolean; session: Session; files: string[] };
+/** By the directory, and the working directory, from which a relative `REYLO_CONFIG` is read. */
 const resolved = new Map<string, Resolved>();
+const resolvedKey = (from: string) => `${from}\0${process.cwd()}`;
 
 /**
  * What the directory last resolved to, while every file that decided it is as it was, those that
- * weren't there included. Not where something else decides it too: the main thread's `process.env`,
- * which the program may change; with no URL, the entries of `reylo/.cache/`; and where a build must
- * read the database, the build, whose session is its own.
+ * weren't there included. Not where something else decides it too: `process.env` itself, which a
+ * program may change; with no URL, the entries of `reylo/.cache/`; a `direct_url` command run again
+ * since, which may have printed another URL; and where a build must read the database, the build,
+ * whose session is its own.
  */
 function stillResolved(from: string, env: NodeJS.ProcessEnv): Resolved | undefined {
-  const known = resolved.get(from);
-  if (!known || known.env !== env || (isMainThread && env === process.env)) return undefined;
-  const { url, requireLive } = known.session.project;
-  return url && !requireLive && Session.opened().includes(known.session) && current(known.observed) ? known : undefined;
+  const known = resolved.get(resolvedKey(from));
+  if (!known || known.env !== env || env === process.env) return undefined;
+  const { session, observed } = known;
+  const { url, requireLive } = session.project;
+  return url && !requireLive && !session.urlAsked && Session.opened().includes(session) && current(observed) ? known : undefined;
 }
 
 async function resolveFrom(from: string, env: NodeJS.ProcessEnv): Promise<Resolved> {
@@ -85,9 +88,9 @@ export async function bundledModule(path: string, sql: string, build?: object, e
     } catch (error) {
       result = { error: error as Error };
     }
-    const inputs = watchInputs(found.files, observed);
+    const inputs = watchInputs(found.files);
     if (!found.moved && await currentBatch(observed)) {
-      if (!("error" in result)) resolved.set(from, found);
+      if (!("error" in result)) resolved.set(resolvedKey(from), found);
       if (!accept(build, observed)) return { error: new Error(`${path}: project or package inputs changed during the build; try again.`), ...inputs };
       return { ...result, ...inputs };
     }
@@ -123,11 +126,10 @@ function watchedFiles(session: Session, from: string, env: NodeJS.ProcessEnv): s
   return [...new Set([...session.project.watched, ...ownershipCandidates(from, env)])];
 }
 
-/** The files there now, and those that aren't, as their versions say where they were observed. */
-function watchInputs(files: string[], observed: BuildInputs = new Map()): ModuleWatches {
+function watchInputs(files: string[]): ModuleWatches {
   const watched: string[] = [];
   const missing: string[] = [];
-  for (const file of files) ((observed.has(file) ? observed.get(file) !== undefined : existsSync(file)) ? watched : missing).push(file);
+  for (const file of files) (existsSync(file) ? watched : missing).push(file);
   return { watched, missing };
 }
 

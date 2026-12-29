@@ -57,6 +57,25 @@ test("a module is kept until what it is written from changes", async () => {
   assert.doesNotMatch(await build(), /kept/);
 });
 
+test("a relative REYLO_CONFIG names the file of the working directory at each build", async () => {
+  const { root, path } = project();
+  mkdirSync(join(root, "plain"));
+  writeFileSync(join(root, "named.yaml"), "direct_url: file:./app.db\n");
+  writeFileSync(join(root, "plain", "named.yaml"), "direct_url: file:../app.db\nsqlcommenter: false\n");
+  const env = { REYLO_CONFIG: "named.yaml" }, cwd = process.cwd();
+  const build = async (from: string) => {
+    process.chdir(from);
+    return (await sqlModule(path, readFileSync(path, "utf8"), env)).code;
+  };
+  try {
+    const first = await build(root);
+    assert.notEqual(await build(join(root, "plain")), first);
+    assert.equal(await build(root), first);
+  } finally {
+    process.chdir(cwd);
+  }
+});
+
 test("a file that decides a directory's project is read by the next build there", async () => {
   const { root, build } = project();
   assert.match(await build(), /queries\/user\.sql/);

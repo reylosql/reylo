@@ -118,6 +118,8 @@ export class Session {
   #io: Promise<Io> | undefined;
   /** The URL the connection opens: the project's, until a command in `direct_url` gives a fresh one. */
   #url: string | undefined;
+  /** Whether a refused login had `direct_url`'s command run again, whose output the project resolves with from then on. */
+  urlAsked = false;
   #busy = 0;
   #live: Promise<void> | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
@@ -794,6 +796,7 @@ export class Session {
    */
   #freshUrl(e: unknown): string | undefined {
     if (!refusedLogin(e)) return undefined;
+    this.urlAsked = true;
     const fresh = this.project.refreshUrl?.();
     if (fresh === undefined || fresh === this.#url) return undefined;
     this.#url = fresh;

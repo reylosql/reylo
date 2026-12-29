@@ -56,6 +56,8 @@ export function engine(dialect: Dialect): Promise<Engine> {
   let loading = engines.get(key);
   if (!loading) {
     loading = (async () => {
+      // Read before the child starts, so that a file replaced meanwhile never names the modules of the one it ran.
+      const file = statSync(binary, { throwIfNoEntry: false });
       // The child that answers this database's requests that need no database, the ping first.
       const core = new Channel(binary, dialect);
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -72,7 +74,7 @@ export function engine(dialect: Dialect): Promise<Engine> {
         throw refuse(`reylo ${REYLO_VERSION} runs with its engine at ${REYLO_VERSION}, and ${binary} is ${ping.version}: install reylo again, point REYLO_ENGINE_PATH at the engine of reylo ${REYLO_VERSION}, or in a checkout of reylo's repository build it with cargo build --release -p reylo-cli`);
       }
       if (ping.database !== dialect) throw refuse(`${binary} serves ${ping.database ?? "no one database"}'s engine when asked for ${dialect}'s`);
-      return new Engine(binary, dialect, ping.fingerprint, ping.cache, core);
+      return new Engine(binary, dialect, ping.fingerprint, ping.cache, `${REYLO_VERSION} ${file?.size} ${file?.mtimeMs}`, core);
     })();
     // A failure is not kept: the binary may be installed or rebuilt while the process runs.
     loading.catch(() => engines.delete(key));
@@ -260,14 +262,13 @@ export class Engine extends EngineCore {
   #core: Channel;
   readonly #kept = new Map<string, Response>();
 
-  constructor(binary: string, dialect: Dialect, fingerprint: string, cache: string, core: Channel) {
+  constructor(binary: string, dialect: Dialect, fingerprint: string, cache: string, program: string, core: Channel) {
     super((request) => callSync(binary, dialect, request));
     this.binary = binary;
     this.dialect = dialect;
     this.fingerprint = fingerprint;
     this.cache = cache;
-    const { size, mtimeMs } = statSync(binary);
-    this.program = `${REYLO_VERSION} ${size} ${mtimeMs}`;
+    this.program = program;
     this.#core = core;
   }
 
