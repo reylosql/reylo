@@ -523,18 +523,6 @@ func reyloWriteObject[V any](fields any, rest map[string]V) ([]byte, error) {
 	return json.Marshal(object)
 }
 `},
-	"reyloMySQLVectorArg": {imports: []string{"encoding/binary", "math"}, src: `// reyloMySQLVectorArg binds MySQL's VECTOR as its bytes, each float32 little-endian, or NULL for nil.
-func reyloMySQLVectorArg(v []float32) any {
-	if v == nil {
-		return nil
-	}
-	b := make([]byte, 0, 4*len(v))
-	for _, f := range v {
-		b = binary.LittleEndian.AppendUint32(b, math.Float32bits(f))
-	}
-	return b
-}
-`},
 	"reyloParseMySQLVector": {imports: []string{"encoding/binary", "fmt", "math"}, src: `// reyloParseMySQLVector reads MySQL's VECTOR, whose bytes are each float32 little-endian.
 func reyloParseMySQLVector(src any) ([]float32, error) {
 	b, ok := src.([]byte)
@@ -839,10 +827,15 @@ func reyloReadVector(format int16, src []byte, dst *[]float32) error {
 	return nil
 }
 `},
-	"reyloWriteVector": {imports: []string{"strconv"}, src: `// reyloWriteVector writes pgvector's vector or halfvec, or a null for nil.
+	"reyloWriteVector": {needs: []string{"reyloVectorText"}, src: `// reyloWriteVector writes pgvector's vector or halfvec, or a null for nil.
 func reyloWriteVector(v []float32) (*string, error) {
+	return reyloVectorText(v), nil
+}
+`},
+	"reyloVectorText": {imports: []string{"strconv"}, src: `// reyloVectorText writes a vector as the text of its numbers, [1,2.5], or a null for nil.
+func reyloVectorText(v []float32) *string {
 	if v == nil {
-		return nil, nil
+		return nil
 	}
 	b := []byte{'['}
 	for i, f := range v {
@@ -852,7 +845,7 @@ func reyloWriteVector(v []float32) (*string, error) {
 		b = strconv.AppendFloat(b, float64(f), 'g', -1, 32)
 	}
 	s := string(append(b, ']'))
-	return &s, nil
+	return &s
 }
 `},
 	"JSONDecimal": {imports: []string{"encoding/json"}, src: `// JSONDecimal is the digits of a numeric inside a JSON document: a number there, or the text "NaN",

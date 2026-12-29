@@ -479,7 +479,7 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 	case isSet(t):
 		return use("reyloSetArg", field)
 	case isVector(t):
-		return use("reyloMySQLVectorArg", field)
+		return use("reyloVectorText", field)
 	}
 	return field
 }

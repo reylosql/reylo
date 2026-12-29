@@ -596,6 +596,22 @@ func reyloTextOf[T any](name string) func(T) (*string, error) {
 	}
 }
 
+// reyloVectorText writes a vector as the text of its numbers, [1,2.5], or a null for nil.
+func reyloVectorText(v []float32) *string {
+	if v == nil {
+		return nil
+	}
+	b := []byte{'['}
+	for i, f := range v {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = strconv.AppendFloat(b, float64(f), 'g', -1, 32)
+	}
+	s := string(append(b, ']'))
+	return &s
+}
+
 // reyloWriteComposite writes a value of a generated composite type.
 func reyloWriteComposite[T interface{ reyloWrite() (*string, error) }](v T) (*string, error) {
 	return v.reyloWrite()
@@ -651,16 +667,5 @@ func reyloWriteRecord(fields ...func() (*string, error)) (*string, error) {
 
 // reyloWriteVector writes pgvector's vector or halfvec, or a null for nil.
 func reyloWriteVector(v []float32) (*string, error) {
-	if v == nil {
-		return nil, nil
-	}
-	b := []byte{'['}
-	for i, f := range v {
-		if i > 0 {
-			b = append(b, ',')
-		}
-		b = strconv.AppendFloat(b, float64(f), 'g', -1, 32)
-	}
-	s := string(append(b, ']'))
-	return &s, nil
+	return reyloVectorText(v), nil
 }

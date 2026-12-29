@@ -236,7 +236,10 @@ func orders(t *testing.T, ctx context.Context, db *sql.DB) {
 // what they are declared still.
 func checkedDates(t *testing.T, ctx context.Context, db *sql.DB) {
 	token := uuid.New()
-	if _, err := db.ExecContext(ctx, "delete from visits; insert into visits (day, token) values ('2026-01-02', ?), ('2026-12-29', null)", token[:]); err != nil {
+	if _, err := db.ExecContext(ctx, "delete from visits"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "insert into visits (day, token) values ('2026-01-02', ?), ('2026-12-29', null)", token[:]); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := sqlitedb.VisitDatesQuery{}.Run(ctx, db)
