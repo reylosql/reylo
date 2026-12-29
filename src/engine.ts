@@ -13,6 +13,7 @@
 // which is where the Bun plugin asks the engine, so the child is never referenced again; a
 // timer is held and let go alike in every runtime.
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import { hostUrl, type HostUrl } from "./host-url.ts";
 import { NotMysql, Unreachable } from "./connection.ts";
@@ -253,6 +254,8 @@ export class Engine extends EngineCore {
    * (engine/native's `Program::fingerprint`).
    */
   readonly cache: string;
+  /** What names the modules this `reylo` emits: its version, and the size and time of its file, which a rebuild of one version changes. */
+  readonly program: string;
   /** The child that answers this database's requests that need no database, started again where it stopped. */
   #core: Channel;
   readonly #kept = new Map<string, Response>();
@@ -263,6 +266,8 @@ export class Engine extends EngineCore {
     this.dialect = dialect;
     this.fingerprint = fingerprint;
     this.cache = cache;
+    const { size, mtimeMs } = statSync(binary);
+    this.program = `${REYLO_VERSION} ${size} ${mtimeMs}`;
     this.#core = core;
   }
 
