@@ -1,9 +1,13 @@
 # Written by run.sh: the statements copied from ../internal/gen/testdata, the code generated for
 # them, the launcher, and SQLite's database.
 /pgdb/
+/pgcodecs/
 /mysqldb/
+/mysqlcodecs/
 /sqlitedb/
+/sqlitecodecs/
 /mssqldb/
+/mssqlcodecs/
 /.bin/
 /e2e.sqlite
 /setup.env

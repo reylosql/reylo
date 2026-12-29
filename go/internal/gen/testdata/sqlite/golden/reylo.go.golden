@@ -221,10 +221,11 @@ func reyloSQLiteUUID(src any) (uuid.UUID, error) {
 		// uuid.Parse takes any two characters for the braces.
 		err = fmt.Errorf("reylo: %q is no UUID", s)
 	}
-	if err != nil {
-		return uuid.UUID{}, err
+	var u uuid.UUID
+	if err == nil {
+		err = u.UnmarshalText([]byte(s))
 	}
-	return uuid.Parse(s)
+	return u, err
 }
 
 // reyloScanFunc is a column's destination in a row's Scan that reads the driver's value itself.

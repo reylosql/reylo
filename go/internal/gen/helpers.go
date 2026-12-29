@@ -106,6 +106,18 @@ func reyloSQLiteTime(src any) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("reylo: a column declared a date holds %v, a %T: cast it in the statement to what it holds", src, src)
 }
 `},
+	"reyloSQLiteCivilDate": {imports: []string{civilPath}, needs: []string{"reyloSQLiteTime"}, src: `// reyloSQLiteCivilDate reads a column declared a date.
+func reyloSQLiteCivilDate(src any) (civil.Date, error) {
+	t, err := reyloSQLiteTime(src)
+	return civil.DateOf(t), err
+}
+`},
+	"reyloSQLiteCivilDateTime": {imports: []string{civilPath}, needs: []string{"reyloSQLiteTime"}, src: `// reyloSQLiteCivilDateTime reads a column declared a date and a time with no zone, as its text writes it.
+func reyloSQLiteCivilDateTime(src any) (civil.DateTime, error) {
+	t, err := reyloSQLiteTime(src)
+	return civil.DateTimeOf(t), err
+}
+`},
 	"reyloSQLiteStored": {imports: []string{"fmt"}, src: `// reyloSQLiteStored reads a column declared an integer or a real, which can hold text or bytes too.
 // database/sql would parse those by Go's own rules, 0x1p+4 as 16.
 func reyloSQLiteStored[T int64 | float64](src any) (T, error) {
@@ -138,10 +150,11 @@ func reyloSQLiteUUID(src any) (uuid.UUID, error) {
 		// uuid.Parse takes any two characters for the braces.
 		err = fmt.Errorf("reylo: %q is no UUID", s)
 	}
-	if err != nil {
-		return uuid.UUID{}, err
+	var u uuid.UUID
+	if err == nil {
+		err = u.UnmarshalText([]byte(s))
 	}
-	return uuid.Parse(s)
+	return u, err
 }
 `},
 	"reyloSQLiteBlob": {imports: []string{"fmt"}, src: `// reyloSQLiteBlob copies the driver's bytes. A zero-length BLOB can come as a nil
@@ -207,6 +220,80 @@ func reyloWallClockArg[T time.Time | *time.Time](v T) any {
 		t = *v
 	}
 	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+}
+`},
+	"reyloParseClock": {imports: []string{"time"}, needs: []string{"reyloText"}, src: `// reyloParseClock reads a time of day as its text: go-mssqldb gives it as a time.Time.
+func reyloParseClock(src any) (string, error) {
+	if t, ok := src.(time.Time); ok {
+		return t.Format("15:04:05.9999999"), nil
+	}
+	return reyloText(src)
+}
+`},
+	"reyloParseCivilTime": {imports: []string{civilPath}, needs: []string{"reyloParseClock"}, src: `// reyloParseCivilTime reads a time of day.
+func reyloParseCivilTime(src any) (civil.Time, error) {
+	s, err := reyloParseClock(src)
+	if err != nil {
+		return civil.Time{}, err
+	}
+	return civil.ParseTime(s)
+}
+`},
+	"reyloParseCivilDateTime": {imports: []string{civilPath}, needs: []string{"reyloParseWallClock"}, src: `// reyloParseCivilDateTime reads a date and a time with no zone: MySQL's driver gives its text, or a
+// time.Time where its DSN sets parseTime.
+func reyloParseCivilDateTime(src any) (civil.DateTime, error) {
+	t, err := reyloParseWallClock(src)
+	return civil.DateTimeOf(t), err
+}
+`},
+	"reyloCivilArg": {imports: []string{civilPath, "database/sql/driver", "fmt", "time"}, src: `// reyloCivilArg binds a date or a time with no zone as its wall clock in UTC, as go-mssqldb takes it, or
+// nil for a nil pointer. One that no calendar holds, as the zero date, is an error: In would move it to
+// another.
+func reyloCivilArg[T civil.Date | civil.Time | civil.DateTime](v *T) any {
+	if v == nil {
+		return nil
+	}
+	at := civil.DateTime{Date: civil.Date{Year: 1, Month: 1, Day: 1}}
+	switch v := any(*v).(type) {
+	case civil.Date:
+		at.Date = v
+	case civil.Time:
+		at.Time = v
+	case civil.DateTime:
+		at = v
+	}
+	if !at.IsValid() {
+		return reyloRefused{fmt.Errorf("reylo: %v is no %T", *v, *v)}
+	}
+	return at.In(time.UTC)
+}
+
+// reyloRefused is a parameter the statement isn't run with.
+type reyloRefused struct{ err error }
+
+func (r reyloRefused) Value() (driver.Value, error) { return nil, r.err }
+`},
+	"reyloParseInterval": {imports: []string{"fmt", "math", pgtypePath, "time"}, src: `// reyloParseInterval reads an interval as a time.Duration. One with months or days, whose length varies,
+// and one too long for it are errors.
+func reyloParseInterval(src any) (time.Duration, error) {
+	var v pgtype.Interval
+	if err := v.Scan(src); err != nil {
+		return 0, err
+	}
+	const most = math.MaxInt64 / int64(time.Microsecond)
+	if v.Months != 0 || v.Days != 0 || v.Microseconds > most || v.Microseconds < -most {
+		return 0, fmt.Errorf("reylo: a time.Duration can't hold the interval %v", src)
+	}
+	return time.Duration(v.Microseconds) * time.Microsecond, nil
+}
+`},
+	"reyloDecimalText": {imports: []string{"github.com/shopspring/decimal"}, src: `// reyloDecimalText is a decimal's exact text, or nil for a nil pointer.
+func reyloDecimalText(v *decimal.Decimal) *string {
+	if v == nil {
+		return nil
+	}
+	s := v.String()
+	return &s
 }
 `},
 	"reyloParseMySQLTime": {imports: []string{"fmt", "strconv", "strings", "time"}, needs: []string{"reyloText"}, src: `// reyloParseMySQLTime reads MySQL's TIME, [-]H:MM:SS[.ffffff], which may pass 24 hours or be negative.
@@ -418,27 +505,29 @@ func reyloSetArg[S ~[]E, E ~string](v S) any {
 	return strings.Join(parts, ",")
 }
 `},
-	"reyloParseSQLServerUUID": {imports: []string{"fmt", "github.com/google/uuid"}, src: `// reyloParseSQLServerUUID reads a UUID: SQL Server's driver gives a uniqueidentifier's 16 bytes in SQL Server's
+	"reyloParseSQLServerUUID": {imports: []string{"fmt", googleUUID}, src: `// reyloParseSQLServerUUID reads a UUID: SQL Server's driver gives a uniqueidentifier's 16 bytes in SQL Server's
 // order, its first three groups little-endian, as it does unless its DSN sets guid conversion.
 func reyloParseSQLServerUUID(src any) (uuid.UUID, error) {
+	var u uuid.UUID
 	switch v := src.(type) {
 	case []byte:
 		if len(v) == 16 {
-			var u uuid.UUID
 			copy(u[:], v)
 			u[0], u[1], u[2], u[3] = u[3], u[2], u[1], u[0]
 			u[4], u[5] = u[5], u[4]
 			u[6], u[7] = u[7], u[6]
 			return u, nil
 		}
-		return uuid.ParseBytes(v)
+		err := u.UnmarshalText(v)
+		return u, err
 	case string:
-		return uuid.Parse(v)
+		err := u.UnmarshalText([]byte(v))
+		return u, err
 	}
-	return uuid.UUID{}, fmt.Errorf("reylo: the driver gave %T where a UUID was expected", src)
+	return u, fmt.Errorf("reylo: the driver gave %T where a UUID was expected", src)
 }
 `},
-	"reyloUUIDArg": {imports: []string{"github.com/google/uuid"}, src: `// reyloUUIDArg binds a UUID as its text, which SQL Server reads into a uniqueidentifier, or nil for a nil
+	"reyloUUIDArg": {imports: []string{googleUUID}, src: `// reyloUUIDArg binds a UUID as its text, which SQL Server reads into a uniqueidentifier, or nil for a nil
 // pointer, which go-mssqldb binds as no type at all.
 func reyloUUIDArg[T uuid.UUID | *uuid.UUID](v T) any {
 	switch v := any(v).(type) {
@@ -541,7 +630,7 @@ func reyloVarChar(n int, v *string) reyloParam {
 func reyloDateTime(typ string, v any) reyloParam {
 	t, ok := v.(time.Time)
 	if !ok {
-		return reyloParam{typ, nil}
+		return reyloParam{typ, v}
 	}
 	held := false
 	switch {
@@ -681,6 +770,10 @@ func usedHelpers(p *pkg) ([]string, map[string]bool, error) {
 	for name := range used {
 		names = append(names, name)
 		for _, imp := range helpers[name].imports {
+			if imp == googleUUID {
+				// Each package's UUID is a uuid.UUID, with the methods the helpers call.
+				imp, _ = splitType(p.codec(&Type{Kind: "uuid"}))
+			}
 			imports[imp] = true
 		}
 	}

@@ -12,9 +12,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+	stduuid "uuid"
 
+	"cloud.google.com/go/civil"
 	"github.com/google/uuid"
 
+	"github.com/reylosql/reylo/go/e2e/sqlitecodecs"
 	"github.com/reylosql/reylo/go/e2e/sqlitedb"
 )
 
@@ -67,6 +70,7 @@ func Run(t *testing.T, driver string) {
 		}
 	})
 	t.Run("ordinary table", func(t *testing.T) { orders(t, ctx, db) })
+	t.Run("chosen types", func(t *testing.T) { codedOrders(t, ctx, db) })
 	profiles, err := sqlitedb.InsertProfilesQuery{Profiles: []sqlitedb.InsertProfilesProfile{{X姓名: "Han", X: "dash"}}}.Run(ctx, db)
 	if err != nil || len(profiles) != 1 {
 		t.Fatalf("insert profiles: %v %v", profiles, err)
@@ -224,5 +228,28 @@ func orders(t *testing.T, ctx context.Context, db *sql.DB) {
 		if rows, err := (sqlitedb.PaidOrdersQuery{Paid: true, Code: "A1", Since: "2026-01-01"}).Run(ctx, db); err != nil || len(rows) != 1 || !rows[0].Latest.Equal(at) {
 			t.Fatalf("the latest of the times the driver wrote, %v: %v %v", at, rows, err)
 		}
+	}
+}
+
+// codedOrders reads the same table as the Go types codecs.yaml names.
+func codedOrders(t *testing.T, ctx context.Context, db *sql.DB) {
+	id, shipped := stduuid.New(), "2026-01-02 03:04:05.5"
+	o, err := sqlitecodecs.InsertOrderQuery{Code: "C", Ref: id.String(), PlacedOn: "2026-01-02", ShippedAt: &shipped}.Run(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	date := civil.Date{Year: 2026, Month: 1, Day: 2}
+	r, err := sqlitecodecs.GetOrderQuery{ID: o.ID}.Run(ctx, db)
+	if err != nil || r.Ref != id || r.PlacedOn != date || *r.ShippedAt != (civil.DateTime{Date: date, Time: civil.Time{Hour: 3, Minute: 4, Second: 5, Nanosecond: 5e8}}) || r.UpdatedAt != nil {
+		t.Fatalf("order %+v %v", r, err)
+	}
+	if rows, err := (sqlitecodecs.PaidOrdersQuery{Code: "C", Since: date.String()}).Run(ctx, db); err != nil || len(rows) != 1 || rows[0].Latest != date {
+		t.Fatalf("paid orders %v %v", rows, err)
+	}
+	if _, err := db.ExecContext(ctx, "update orders set placed_on = 'someday' where id = ?", o.ID); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (sqlitecodecs.GetOrderQuery{ID: o.ID}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), `"placed_on"`) {
+		t.Errorf("a date that is none: %+v %v", r, err)
 	}
 }

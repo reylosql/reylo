@@ -15,14 +15,43 @@ import (
 
 var update = flag.Bool("update", false, "rewrite the golden files from the generator's output")
 
+// readCodecs reads the go.codecs of a project file that holds nothing else, a family on each line.
+func readCodecs(t *testing.T, path string) (c Codecs) {
+	t.Helper()
+	text, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	families := map[string]string{}
+	for _, line := range strings.Split(string(text), "\n") {
+		if family, typ, ok := strings.Cut(strings.TrimSpace(line), ": "); ok {
+			families[family] = typ
+		}
+	}
+	b, err := json.Marshal(families)
+	if err == nil {
+		err = json.Unmarshal(b, &c)
+	}
+	if err != nil || c == (Codecs{}) {
+		t.Fatalf("%s: %v %v", path, c, err)
+	}
+	return c
+}
+
 // TestGolden writes each sample package from the descriptors the engine printed for its statements
-// (on its schema.sql), and compares every file with its golden copy.
+// (on its schema.sql), and compares every file with its golden copy. The invoice and order statements
+// are written again with the Go types codecs.yaml names.
 func TestGolden(t *testing.T) {
 	for _, c := range []struct {
 		dir    string
 		target target
-	}{{"postgres", pgx}, {"mysql", sqlLib}, {"sqlite", sqlLib}, {"sqlserver", sqlLib}} {
-		t.Run(c.dir, func(t *testing.T) {
+		coded  bool
+	}{{"postgres", pgx, false}, {"mysql", sqlLib, false}, {"sqlite", sqlLib, false}, {"sqlserver", sqlLib, false}, {"postgres", pgx, true}, {"mysql", sqlLib, true}, {"sqlite", sqlLib, true}, {"sqlserver", sqlLib, true}} {
+		name, codecs := c.dir, Codecs{}
+		if c.coded {
+			name, codecs = c.dir+"-codecs", readCodecs(t, filepath.Join("testdata", c.dir, "codecs.yaml"))
+		}
+		t.Run(name, func(t *testing.T) {
 			dir := filepath.Join("testdata", c.dir)
 			out, err := os.ReadFile(filepath.Join(dir, "descriptors.jsonl"))
 			if err != nil {
@@ -40,14 +69,20 @@ func TestGolden(t *testing.T) {
 			}
 			sort.Strings(files)
 			var ds []Descriptor
+			if c.coded {
+				files = slices.DeleteFunc(files, func(f string) bool { return !strings.Contains(f, "invoice") && !strings.Contains(f, "order") })
+			}
 			for _, f := range files {
 				ds = append(ds, descs[f])
 			}
-			outs, err := Generate(c.target, "db", files, ds)
+			outs, err := Generate(c.target, codecs, "db", files, ds)
 			if err != nil {
 				t.Fatal(err)
 			}
 			golden := filepath.Join(dir, "golden")
+			if c.coded {
+				golden += "-codecs"
+			}
 			if *update {
 				os.RemoveAll(golden)
 				if err := os.MkdirAll(golden, 0o755); err != nil {
@@ -136,7 +171,7 @@ func TestJSONFields(t *testing.T) {
 				"input":  {Params: []Slot{{Name: "profile", Type: &Type{Kind: "struct", Fields: fields}}}, Result: &Table{Cardinality: "none"}},
 			} {
 				d.Dialect.Name = dialect
-				_, err := Generate(target, "db", []string{"r.sql"}, []Descriptor{d})
+				_, err := Generate(target, Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
 				want := "encoding/json"
 				if key == "X姓名" {
 					want = "both the Go field X姓名"
@@ -155,7 +190,7 @@ func TestOptionalKeys(t *testing.T) {
 	schema := json.RawMessage(`{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"raw":{},"nick":{"type":["string","null"]}}}`)
 	d := Descriptor{Result: &Table{Cardinality: "one", Columns: []Slot{{Name: "doc", Type: &Type{Kind: "json", Schema: schema}}}}}
 	d.Dialect.Name = "postgres"
-	files, err := Generate(pgx, "db", []string{"r.sql"}, []Descriptor{d})
+	files, err := Generate(pgx, Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +215,7 @@ func TestConstantNames(t *testing.T) {
 	} {
 		d := Descriptor{Result: &Table{Cardinality: "one", Columns: []Slot{{Name: "doc", Type: &Type{Kind: "json", Schema: json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{` + properties + `}}`)}}}}}
 		d.Dialect.Name = "postgres"
-		files, err := Generate(pgx, "db", []string{"r.sql"}, []Descriptor{d})
+		files, err := Generate(pgx, Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -206,7 +241,7 @@ func TestEnumTypeNames(t *testing.T) {
 		{Name: "sort", Type: &Type{Kind: "enum", Label: "public.job_kind", Of: of, Values: []EnumValue{{Value: "cron"}}}},
 	}
 	d := Descriptor{Dialect: Dialect{Name: "postgres"}, Result: &Table{Cardinality: "one", Columns: columns}}
-	files, err := Generate(pgx, "db", []string{"job.sql"}, []Descriptor{d})
+	files, err := Generate(pgx, Codecs{}, "db", []string{"job.sql"}, []Descriptor{d})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +298,7 @@ func TestMethodNames(t *testing.T) {
 		if c.card != "none" {
 			d.Result.Columns = []Slot{{Name: "x", Type: text}}
 		}
-		_, err := Generate(c.target, "db", []string{"r.sql"}, []Descriptor{d})
+		_, err := Generate(c.target, Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
 		if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
 			t.Errorf("%s :%s on %s: got %v, want %q", c.target, c.param, c.card, err, c.want)
 		}

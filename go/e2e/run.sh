@@ -12,7 +12,7 @@ if [ "${REYLO_GO_E2E_ALL:-}" = 1 ]; then
 fi
 # The checkout's own engine, as the loader's tests run it, where one is built and none is named.
 if [ -z "${REYLO_ENGINE_PATH:-}" ] && [ -x ../../target/release/reylo ]; then export REYLO_ENGINE_PATH="$PWD/../../target/release/reylo"; fi
-rm -rf pgdb mysqldb sqlitedb mssqldb
+rm -rf sqlitecodecs pgdb pgcodecs mysqldb mysqlcodecs sqlitedb mssqldb mssqlcodecs
 (cd .. && go build -o e2e/.bin/reylo ./cmd/reylo)
 go run ./setup > setup.env
 set -a; . ./setup.env; set +a
@@ -21,13 +21,20 @@ gen() { # gen <generator> <dir> <testdata dialect> <url>
   for f in ../internal/gen/testdata/"$3"/*.sql; do [ "$(basename "$f")" = schema.sql ] || cp "$f" "$2/"; done
   .bin/reylo generate "$1" "./$2" --url "$4"
 }
+coded() { # coded <generator> <dir> <testdata dialect> <url>: the invoice and order statements, with the Go types codecs.yaml names
+  rm -rf "$2" && mkdir -p "$2"
+  cp $(ls ../internal/gen/testdata/"$3"/*.sql | grep -E 'invoice|order') "$2/"
+  cp ../internal/gen/testdata/"$3"/codecs.yaml "$2/.reylo.yaml"
+  .bin/reylo generate "$1" "./$2" --url "$4"
+}
 gen go-sql sqlitedb sqlite "$SQLITE_URL"
+coded go-sql sqlitecodecs sqlite "$SQLITE_URL"
 skip=()
-if [ -n "${PG_URL:-}" ]; then gen go-pgx pgdb postgres "$PG_URL"; else skip+=(./pgcheck); fi
-if [ -n "${MYSQL_URL:-}" ]; then gen go-sql mysqldb mysql "$MYSQL_URL"; else skip+=(./mysqlcheck); fi
-if [ -n "${SQLSERVER_URL:-}" ]; then gen go-sql mssqldb sqlserver "$SQLSERVER_URL"; else skip+=(./mssqlcheck); fi
-packages=(./sqlitedb ./moderncsql ./mattnsql ./ncrucessql)
-for d in pgdb mysqldb mssqldb; do [ -d "$d" ] && packages+=("./$d"); done
+if [ -n "${PG_URL:-}" ]; then gen go-pgx pgdb postgres "$PG_URL"; coded go-pgx pgcodecs postgres "$PG_URL"; else skip+=(./pgcheck); fi
+if [ -n "${MYSQL_URL:-}" ]; then gen go-sql mysqldb mysql "$MYSQL_URL"; coded go-sql mysqlcodecs mysql "$MYSQL_URL"; else skip+=(./mysqlcheck); fi
+if [ -n "${SQLSERVER_URL:-}" ]; then gen go-sql mssqldb sqlserver "$SQLSERVER_URL"; coded go-sql mssqlcodecs sqlserver "$SQLSERVER_URL"; else skip+=(./mssqlcheck); fi
+packages=(./sqlitedb ./sqlitecodecs ./moderncsql ./mattnsql ./ncrucessql)
+for d in pgdb pgcodecs mysqldb mysqlcodecs mssqldb mssqlcodecs; do [ -d "$d" ] && packages+=("./$d"); done
 for p in ./pgcheck ./mysqlcheck ./mssqlcheck; do
   [ -d "$p" ] || continue
   [[ " ${skip[*]:-} " == *" $p "* ]] && echo "run.sh: skipped $p, its URL is unset" || packages+=("$p")

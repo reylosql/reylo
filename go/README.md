@@ -68,6 +68,8 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 | `numeric`, `decimal`, `money` (SQL Server) | `pgtype.Numeric` on pgx, the exact text as a `string` on `database/sql` |
 | `interval` (Postgres) | `pgtype.Interval` |
 | `time` (MySQL) | `time.Duration` |
+| `time` (Postgres) | `pgtype.Time` |
+| `time` (SQL Server) | its text as a `string` |
 | `inet`, `cidr` (Postgres) | `netip.Prefix` |
 | an enum, a `CHECK` that lists values | a `string` type with a constant per value: a Postgres enum type's is declared once per package, a column's or JSON field's beside its statement |
 | `set` (MySQL) | a slice of a `string` type with a constant per member |
@@ -95,6 +97,32 @@ A parameter for a date or a UUID needs a cast to what the column holds, since SQ
 ```sql
 select id from orders where placed_on >= cast(:since as text)
 ```
+
+### Choosing a type
+
+Under `go.codecs` in the project file, a family of values takes another Go type, named by its import path as `go doc` takes it:
+
+```yaml title=".reylo.yaml"
+go:
+  codecs:
+    decimal: github.com/shopspring/decimal.Decimal
+    uuid: uuid.UUID # the standard library's, with go 1.27 in go.mod
+```
+
+| Family | Instead of | Takes |
+| --- | --- | --- |
+| `decimal` | `pgtype.Numeric`, `string` | `github.com/shopspring/decimal.Decimal`, `string` |
+| `uuid` | `github.com/google/uuid.UUID` | `uuid.UUID`, `github.com/gofrs/uuid/v5.UUID` |
+| `date` | `time.Time` | `cloud.google.com/go/civil.Date`, `github.com/jackc/pgx/v5/pgtype.Date` |
+| `time` | `pgtype.Time`, `string` | `cloud.google.com/go/civil.Time` |
+| `datetime` | `time.Time` | `cloud.google.com/go/civil.DateTime`, `github.com/jackc/pgx/v5/pgtype.Timestamp` |
+| `instant` | `time.Time` | `github.com/jackc/pgx/v5/pgtype.Timestamptz` |
+| `duration` | `pgtype.Interval` | `time.Duration` |
+| `inet` | `net/netip.Prefix` | `net/netip.Addr` |
+
+A value the type can't hold is an error that names its column: a `NaN` in a `decimal.Decimal`, an interval of a month or a day in a `time.Duration`, an address with a network's prefix length in a `netip.Addr`. The `pgtype` types hold `infinity`, and only `go-pgx` takes them. Inside JSON, decimals and UUIDs take the type too, and other values keep theirs. On SQLite, a date column that isn't in a `STRICT` table and a `UUID` one take theirs.
+
+### Inside JSON
 
 Inside a JSON document, a value uses the JSON representation its database writes:
 

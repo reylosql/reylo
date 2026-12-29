@@ -181,13 +181,7 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 	}
 	for _, mm := range members {
 		if mm.kind == "number" && mm.keywords.str("format") == "decimal" {
-			if m.pkg.target == pgx {
-				// Exact, and it reads Postgres's "NaN" and infinities too.
-				m.file.imports["github.com/jackc/pgx/v5/pgtype"] = true
-				return "pgtype.Numeric", nil
-			}
-			m.file.imports["encoding/json"] = true
-			return "json.Number", nil
+			return m.jsonDecimal(), nil
 		}
 	}
 	if len(members) == 2 {
@@ -251,8 +245,7 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 			m.file.imports["time"] = true
 			return "time.Time", nil
 		case "uuid":
-			m.file.imports["github.com/google/uuid"] = true
-			return "uuid.UUID", nil
+			return m.file.named(m.pkg.codec(&Type{Kind: "uuid"})), nil
 		case "bytea":
 			// Postgres writes a bytea as its text in bytea_output, and reads one back from it.
 			m.pkg.uses["JSONBytes"] = true

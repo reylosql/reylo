@@ -19,3 +19,18 @@ create table posts (
   score real,
   published_at timestamptz
 );
+create table invoices (
+  id uuid primary key,
+  total numeric(20, 2) not null,
+  discount numeric,
+  parts numeric[] not null default '{}',
+  due date not null,
+  paid date,
+  sent_at timestamp not null,
+  seen_at timestamptz not null,
+  opens time,
+  term interval not null,
+  grace interval,
+  ip inet not null,
+  net cidr
+);
