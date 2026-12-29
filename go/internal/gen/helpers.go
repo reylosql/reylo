@@ -75,6 +75,56 @@ func reyloScanOrNil[T any](dst *T, read func(any) (T, error)) sql.Scanner {
 	})
 }
 `},
+	"reyloSQLiteTime": {imports: []string{"fmt", "strings", "time"}, src: `// reyloSQLiteTime reads a column declared a date or a time: the time.Time the driver makes of its text,
+// or the text, as of a max(), in UTC where it has no offset. SQLite holds the column to neither. A number is an error,
+// since it may count seconds, milliseconds or days, and so is the zero time, which mattn/go-sqlite3
+// also gives for text it can't read.
+func reyloSQLiteTime(src any) (time.Time, error) {
+	switch v := src.(type) {
+	case time.Time:
+		if v.IsZero() {
+			return v, fmt.Errorf("reylo: the driver gave the zero time, which may be text it can't read as a date: cast the column to blob in the statement to see it")
+		}
+		return v, nil
+	case string:
+		// The fourth is how modernc.org/sqlite writes a time.Time, with the monotonic clock's reading after it.
+		s, _, _ := strings.Cut(v, " m=")
+		for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999999Z07:00", "2006-01-02 15:04:05.999999999", "2006-01-02 15:04:05.999999999 -0700 MST", "2006-01-02T15:04:05.999999999", "2006-01-02", "2006-01-02 15:04", "2006-01-02T15:04"} {
+			if t, err := time.Parse(layout, s); err == nil {
+				return t, nil
+			}
+		}
+		return time.Time{}, fmt.Errorf("reylo: can't read %q as a date", v)
+	}
+	return time.Time{}, fmt.Errorf("reylo: a column declared a date holds %v, a %T: cast it in the statement to what it holds", src, src)
+}
+`},
+	"reyloSQLiteBool": {imports: []string{"fmt"}, src: `// reyloSQLiteBool reads a column declared BOOLEAN, which SQLite stores as an integer: any but 0 is true,
+// though mattn/go-sqlite3 gives false for one below it.
+func reyloSQLiteBool(src any) (bool, error) {
+	switch v := src.(type) {
+	case bool:
+		return v, nil
+	case int64:
+		return v != 0, nil
+	}
+	return false, fmt.Errorf("reylo: the driver gave %T where a BOOLEAN was expected", src)
+}
+`},
+	"reyloSQLiteUUID": {imports: []string{"fmt", "github.com/google/uuid"}, src: `// reyloSQLiteUUID reads a column declared UUID, which holds its text or its 16 bytes.
+func reyloSQLiteUUID(src any) (uuid.UUID, error) {
+	switch v := src.(type) {
+	case []byte:
+		if len(v) == 16 {
+			return uuid.UUID(v), nil
+		}
+		return uuid.ParseBytes(v)
+	case string:
+		return uuid.Parse(v)
+	}
+	return uuid.UUID{}, fmt.Errorf("reylo: the driver gave %T where a UUID was expected", src)
+}
+`},
 	"reyloSQLiteBlob": {imports: []string{"fmt"}, src: `// reyloSQLiteBlob copies the driver's bytes. A zero-length BLOB can come as a nil
 // []byte, distinct from the untyped nil of SQL NULL.
 func reyloSQLiteBlob(src any) ([]byte, error) {

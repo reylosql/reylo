@@ -75,6 +75,27 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 | JSON the statement builds, or a JSON column with a JSON Schema `CHECK` | the Go type of its schema, read with `encoding/json`: a struct per object that holds no keys but those it names |
 | JSON with no schema, and every JSON parameter | `json.RawMessage` |
 
+Outside a `STRICT` table, a SQLite column is read as the type it's declared:
+
+| Declared type | Go |
+| --- | --- |
+| `INTEGER`, `BIGINT`, and any other with `INT` in its name | `int64` |
+| `TEXT`, `VARCHAR`, and any other with `CHAR`, `CLOB`, or `TEXT` | `string` |
+| `REAL`, `FLOAT`, `DOUBLE` | `float64` |
+| `BLOB` | `[]byte` |
+| `BOOLEAN`, `BOOL` | `bool`, false for 0 |
+| `DATE`, `DATETIME`, `TIMESTAMP`, `TIMESTAMPTZ` | `time.Time`, in UTC where the text has no offset |
+| `UUID` | `uuid.UUID`, from its text or its 16 bytes |
+| `NUMERIC`, `DECIMAL`, `JSON`, and any other name | an error that asks for a cast, such as `cast(price as real)` |
+
+A value the type can't hold is an error that names the column. A `check` on `typeof(…)` gives a column the type it names, as `string` for `'text'`.
+
+A parameter for a date or a UUID needs a cast to what the column holds, since SQLite compares its text as written and each driver writes a `time.Time` its own way:
+
+```sql
+select id from orders where placed_on >= cast(:since as text)
+```
+
 Inside a JSON document, a value uses the JSON representation its database writes:
 
 - **Postgres `timestamptz`** uses `JSONTime`, which embeds `time.Time` and writes the instant back in UTC. It reads every instant Postgres writes, including offsets with seconds. BC dates and years past 9999 decode too; `infinity` and `-infinity` fail as in a column.
@@ -96,6 +117,9 @@ pgx reads an array of an enum type, a composite type, a bit string, a geometric 
 
 - MySQL's `TIMESTAMP` comes back in the session's time zone, and go-sql-driver/mysql reads a time in its `loc`: set both to UTC (`loc=UTC&time_zone=%27%2B00%3A00%27` in the DSN; `loc` is UTC by default) for the `time.Time` to be the instant the column holds.
 - MySQL writes a `FLOAT` with six significant digits on its text protocol, which go-sql-driver/mysql uses for a statement with no parameters.
+- For a SQLite date column that holds numbers, use `cast(placed_on as integer)`. mattn/go-sqlite3 and ncruces/go-sqlite3 otherwise read any number as a time, so a year or a compact date such as `20260102` comes back as a wrong date.
+- Leave mattn/go-sqlite3's `_loc` and modernc.org/sqlite's `_timezone` unset, so that a SQLite date with no offset is read in UTC.
+- mattn/go-sqlite3 reads a negative number in a `BOOLEAN` column as false.
 - SQLite drivers can return `time.Time` even for `cast(day as text)`. The read fails rather than guessing the original text. To read the bytes, use `select cast(day as blob) as day from visits`.
 - A `uniqueidentifier` is read in SQL Server's byte order, go-mssqldb's default: leave its `guid conversion` option off.
 - On SQL Server, a statement with parameters runs through `sp_executesql`, which declares each one as the type Reylo inferred. A lookup by a `varchar` key then uses its index. Text past ASCII still goes as `nvarchar`. A wrapper that logs queries sees the call, which names the `.sql` file, and finds the statement in its first argument.
