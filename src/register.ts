@@ -39,8 +39,10 @@ if (!(workerData as { reyloWorker?: boolean } | null)?.reyloWorker) {
         if (!noSource || (context.format ?? "commonjs") !== "commonjs" || !url.startsWith("file:")) throw e;
         loaded = { format: "commonjs", source: readFileSync(fileURLToPath(url)) };
       }
-      // A Buffer is the file as Node read it. Another hook's own source stays as that hook gave it.
-      return loaded.format === "commonjs" && Buffer.isBuffer(loaded.source) ? { ...loaded, format: "commonjs-sync" } : loaded;
+      // A Buffer is the file as Node read it. Another hook's own source stays as that hook gave it,
+      // and a file under `require` is with the CommonJS loader already, which knows no such name.
+      const moved = loaded.format === "commonjs" && Buffer.isBuffer(loaded.source) && [...context.conditions].includes("import");
+      return moved ? { ...loaded, format: "commonjs-sync" } : loaded;
     };
     registerHooks({
       load(url, context, nextLoad) {
