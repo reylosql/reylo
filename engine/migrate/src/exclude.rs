@@ -179,7 +179,8 @@ pub(crate) fn named(name: &str, patterns: &[String]) -> String {
     format!("({})", alternatives.join(" or "))
 }
 
-/// The keys each dialect has objects for, and a refusal of a list it has none of.
+/// The keys each dialect has objects for, and a refusal of a list it has none of, or of a Postgres
+/// name that can match nothing.
 pub fn check(exclude: &Exclude, dialect: Dialect) -> Result<(), String> {
     let has: &[&str] = match dialect {
         Dialect::Postgres => &["schemas", "tables", "triggers", "functions", "procedures", "publications", "event_triggers"],
@@ -205,6 +206,15 @@ pub fn check(exclude: &Exclude, dialect: Dialect) -> Result<(), String> {
                 Dialect::Sqlserver => "SQL Server",
             };
             return Err(format!("migrate.exclude.{key} names {}, which {name} has none of", key.replace('_', " ")));
+        }
+        // What Postgres's names are matched with. A wildcard may stand for it.
+        let (needs, written) = match key {
+            "tables" | "functions" | "procedures" if dialect == Dialect::Postgres => ("schema", "public."),
+            "triggers" if dialect == Dialect::Postgres => ("schema and table", "public.<table>."),
+            _ => continue,
+        };
+        if let Some(short) = list.iter().find(|n| !n.trim().is_empty() && !n.contains(['*', '?']) && n.matches('.').count() < written.matches('.').count()) {
+            return Err(format!("migrate.exclude.{key} names {short}, which matches nothing without its {needs}: write {written}{}", short.rsplit('.').next().unwrap_or(short)));
         }
     }
     Ok(())
@@ -249,6 +259,29 @@ mod tests {
         assert_eq!(check(&exclude, Dialect::Sqlite).unwrap_err(), "migrate.exclude.schemas names schemas, which SQLite has none of");
         assert!(check(&Exclude { events: vec!["e".into()], ..Exclude::default() }, Dialect::Postgres).is_err());
         assert!(check(&Exclude { triggers: vec!["t".into()], ..Exclude::default() }, Dialect::Sqlite).is_err());
+    }
+
+    #[test]
+    fn a_postgres_name_that_can_match_nothing_is_refused() {
+        let names = |key: &str, names: &[&str]| -> Exclude { serde_json::from_value(serde_json::json!({ key: names })).unwrap() };
+        for (key, name, says) in [
+            ("tables", "legacy", "schema: write public.legacy"),
+            ("functions", "stamp", "schema: write public.stamp"),
+            ("procedures", "sync", "schema: write public.sync"),
+            ("triggers", "notify", "schema and table: write public.<table>.notify"),
+            ("triggers", "orders.notify", "schema and table: write public.<table>.notify"),
+        ] {
+            assert_eq!(check(&names(key, &["public.a.b", name]), Dialect::Postgres).unwrap_err(), format!("migrate.exclude.{key} names {name}, which matches nothing without its {says}"));
+            assert!(check(&names(key, &[name]), Dialect::Mysql).is_ok());
+        }
+        for key in ["tables", "functions", "procedures", "triggers"] {
+            assert!(check(&names(key, &["public.orders.a", "etl_*", "lega?y", "*", ""]), Dialect::Postgres).is_ok());
+        }
+        assert!(check(&names("tables", &["public.legacy"]), Dialect::Postgres).is_ok());
+        for key in ["schemas", "publications", "event_triggers"] {
+            assert!(check(&names(key, &["legacy"]), Dialect::Postgres).is_ok());
+        }
+        assert!(check(&names("tables", &["legacy"]), Dialect::Sqlite).is_ok());
     }
 
     #[tokio::test]
