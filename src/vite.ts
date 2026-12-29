@@ -8,6 +8,11 @@
 // reached `load`, and `.run` was undefined on the string it gave (examples/cloudflare-workers).
 //
 // Both hooks carry a filter, so a host that reads one (Vite from 6.3, Rollup from 4.38, Rolldown) calls them only for a `.sql` id, and Rolldown makes no call into JavaScript for any other module. Each handler checks the id again for an older host, which calls it for every module.
+//
+// `load` says its module is JavaScript (`moduleType: "js"`): Rolldown, and so Vite 8, otherwise takes a
+// module's type from its file's extension, and a host that maps `.sql` to text (`moduleTypes`, tsdown's
+// `loader`, Alchemy's default for every bundle) exported the generated code as a string. Vite and Rollup
+// ignore the field.
 import { existsSync, mkdtempSync, realpathSync, rmSync, stat, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -22,6 +27,9 @@ type VitestContext = {
   defineCacheKeyGenerator?(generate: (module: { id: string }) => false | undefined): void;
   experimental_defineCacheKeyGenerator?(generate: (module: { id: string }) => false | undefined): void;
 };
+
+/** What `load` answers with. Every module it makes states its type, or the host picks one from the file's extension. */
+type Loaded = { code: string; map: null; moduleType: "js" };
 
 /** Whether `id` is a module the plugin makes: a `.sql` file's, or reylo's placeholder, filled with the project's migrations. A Vite id may carry a query (`?v=…`), which no file's path holds. */
 function makes(id: string): boolean {
@@ -308,7 +316,7 @@ export default function reylo(options?: PluginOptions) {
     },
     load: {
       filter: { id: /\.sql$|embedded-migrations\.[jt]s(?:\?.*)?$/ },
-      async handler(this: { addWatchFile(id: string): void; warn(message: string): void; meta?: { watchMode: boolean; rolldownVersion?: string } }, id: string) {
+      async handler(this: { addWatchFile(id: string): void; warn(message: string): void; meta?: { watchMode: boolean; rolldownVersion?: string } }, id: string): Promise<Loaded | null> {
         if (!makes(id)) return null;
         // reylo's placeholder takes the project's migrations, for `migrate`.
         if (!id.endsWith(".sql")) {
@@ -321,7 +329,7 @@ export default function reylo(options?: PluginOptions) {
             listers.set(key, (listers.get(key) ?? new Set()).add(id.replace(/\?.*$/, "")));
           }
           if (error !== undefined) throw new Error(`reylo: ${error}`);
-          return { code, map: null };
+          return { code, map: null, moduleType: "js" };
         }
         if (!dev && this.meta) start(this);
         const compilation = dev ? undefined : build;
@@ -381,7 +389,7 @@ export default function reylo(options?: PluginOptions) {
         } else if (!dev) for (const file of missing) this.addWatchFile(file);
         if ("error" in result) throw result.error;
         this.addWatchFile(result.entry);
-        return { code: result.code, map: null };
+        return { code: result.code, map: null, moduleType: "js" };
       },
     },
     // Rollup gives each transform dependency its own watcher. A single shared watcher can miss

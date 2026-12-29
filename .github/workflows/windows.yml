@@ -92,6 +92,8 @@ jobs:
           & "$bin\mysql.exe" --user=root --host=127.0.0.1 --port=23306 -e "select version(), @@named_pipe, @@socket; create database reylo_windows; create table reylo_windows.users (id int primary key, name text not null)"
       - run: nub install --frozen-lockfile
         working-directory: lab/jest
+      - run: nub install --frozen-lockfile
+        working-directory: lab/bundlers
       # The Jest lab reaches the package through a link into this checkout, a native one, which Git's
       # bash makes only when asked, and the engine through REYLO_ENGINE_PATH.
       - name: Link the lab the tests load
