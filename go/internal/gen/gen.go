@@ -16,6 +16,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -315,9 +316,17 @@ func pathIdentity() (func(string) string, error) {
 		cwd = pwd
 	}
 	return func(path string) string {
-		if !filepath.IsAbs(path) {
-			return filepath.Join(cwd, path)
+		// Windows doesn't use PWD. Let the OS resolve paths rooted on the current drive.
+		if runtime.GOOS == "windows" {
+			if abs, err := filepath.Abs(path); err == nil {
+				return abs
+			}
+			return filepath.Clean(path)
 		}
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(cwd, path)
+		}
+		// A relative path can lead back through PWD too, as in ../current/db.
 		if pwd != cwd {
 			if rel, err := filepath.Rel(pwd, path); err == nil && filepath.IsLocal(rel) {
 				return filepath.Join(cwd, rel)
