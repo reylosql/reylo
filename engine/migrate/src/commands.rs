@@ -10733,22 +10733,22 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
         for r in db.rows(&crate::catalog::pg_going_with(&left)).await? {
             match r.text("kind") {
                 "schema" => then.push(format!("drop schema if exists {}", r.text("name"))),
-                _ => {
-                    if let Some(n) = db.rows(&format!("select count(*) as n from {}", r.text("name"))).await.ok().and_then(|n| n.first()?.text("n").parse().ok()) {
-                        counts.insert(format!("table {}", r.text("name")), n);
-                    }
-                    lost.push(format!("table {}", r.text("name")));
-                }
+                _ => lost.push(r.text("name").to_string()),
             }
         }
     }
     // Prisma 8's own tables stay through a reset, but where the project's migrations make them, as
     // `init` wrote them before it left them out: the migrations make them again.
     if d == Dialect::Postgres && opts.migrations()?.0.iter().any(|f| MAKES_PRISMA.is_match(&f.sql)) {
-        let own = db.rows(&format!("select format('table prisma.%I', c.relname) as name from pg_class c where {} order by 1", reylo_engine_core::history::pg_prisma_table("c"))).await?;
+        let own = db.rows(&format!("select format('prisma.%I', c.relname) as name from pg_class c where {} order by 1", reylo_engine_core::history::pg_prisma_table("c"))).await?;
         if !own.is_empty() {
             then.push("drop schema prisma cascade".to_string());
             lost.extend(own.iter().map(|r| r.text("name").to_string()));
+        }
+    }
+    for table in &lost {
+        if let Some(n) = db.rows(&format!("select count(*) as n from {table}")).await.ok().and_then(|n| n.first()?.text("n").parse().ok()) {
+            counts.insert(format!("table {table}"), n);
         }
     }
     // And Supabase's own it began with go back to how it began, for the migrations that use them:
@@ -10783,7 +10783,7 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
         }
         Ok((_, mut plan)) => {
             log(&format!("Resetting {}", shown_url(&opts.url)));
-            plan.losses.extend(lost);
+            plan.losses.extend(lost.iter().map(|table| format!("table {table}")));
             let dropped = dropped_items(&plan, &counts);
             match (dropped, had_history) {
                 (Some(dropped), true) => log(&format!("  {} {dropped} and cleared the migration history", paint("yellow", "!"))),

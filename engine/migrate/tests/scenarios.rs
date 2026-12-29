@@ -15637,7 +15637,7 @@ async fn a_project_whose_migrations_make_prisma_8s_tables_goes_on() {
     }
     p.output();
     assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
-    assert_has!(p.output(), r"prisma\.signatures");
+    assert_has!(p.output(), r"Dropped [^\n]*prisma\.signatures \(1 row\)");
     assert!(p.rows("select * from prisma.signatures").await.is_empty());
     assert_eq!(p.status().await, 0, "{}", p.peek());
     // One that takes them out of schema.sql, as they no longer belong there, drops nothing.
