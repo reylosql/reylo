@@ -148,6 +148,29 @@ func TestRowParameterBytesMember(t *testing.T) {
 	}
 }
 
+// TestRowParameterSetMember types a MySQL SET member as a slice of its labels, whose check is written
+// once however often a statement uses them, and one whose labels aren't known as its text.
+func TestRowParameterSetMember(t *testing.T) {
+	set := func(values ...EnumValue) *Type {
+		return &Type{Kind: "array", Label: "set", Distinct: true, Element: &Slot{Type: &Type{Kind: "enum", Of: &Type{Kind: "string"}, Values: values}}}
+	}
+	p := newPkg("db", sqlLib)
+	p.dialect = "mysql"
+	m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+	at := place{name: "posts", where: "parameter :posts", param: true}
+	labels := []EnumValue{{Value: "a"}, {Value: "it's"}}
+	row := &Type{Kind: "array", Element: &Slot{Type: &Type{Kind: "struct", Fields: []Slot{{Name: "tags", Type: set(labels...)}, {Name: "tag", Type: set(labels...), Nullable: true}, {Name: "old", Type: set()}}}}}
+	if _, err := m.goType(row, at); err != nil {
+		t.Fatal(err)
+	}
+	src := strings.Join(m.file.decls, "\n") + labelChecks(p)
+	for want, n := range map[string]int{"Tags JSONSet[QTag] ": 1, "Tag *JSONSet[QTag] ": 1, "Old string ": 1, "known() bool": 1, `case "a", "it's":`: 1, "type QTag string": 1} {
+		if strings.Count(src, want) != n {
+			t.Errorf("%q is there %d times, not %d:\n%s", want, strings.Count(src, want), n, src)
+		}
+	}
+}
+
 // TestRowParameterBitMember types a MySQL row parameter's BIT member as the integer its bits
 // make, which MySQL reads into the BIT from JSON, a BIT(1) as a truth value; a BIT a document holds
 // is the base64 text MySQL writes there.

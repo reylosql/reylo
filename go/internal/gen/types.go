@@ -3,8 +3,10 @@ package gen
 import (
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -25,16 +27,17 @@ type pkg struct {
 	target  target
 	codecs  Codecs
 	dialect string
-	enums   map[string]*enum  // by Go name
-	uses    map[string]bool   // helpers reylo.go declares, by name
-	shapes  map[string]string // the first type declared of each shape a name takes (share)
-	first   map[string]string // each type that is another's alias, and that other
-	names   map[string]string // each name the package declares, and what declares it
+	enums   map[string]*enum       // by Go name
+	uses    map[string]bool        // helpers reylo.go declares, by name
+	shapes  map[string]string      // the first type declared of each shape a name takes (share)
+	first   map[string]string      // each type that is another's alias, and that other
+	labels  map[string][]EnumValue // each type whose values a JSONSet checks, by Go name
+	names   map[string]string      // each name the package declares, and what declares it
 }
 
 // newPkg is a package with reylo.go's own names taken, every helper's among them, used or not.
 func newPkg(name string, t target) *pkg {
-	p := &pkg{name: name, target: t, enums: map[string]*enum{}, uses: map[string]bool{}, shapes: map[string]string{}, first: map[string]string{}, names: map[string]string{}}
+	p := &pkg{name: name, target: t, enums: map[string]*enum{}, uses: map[string]bool{}, shapes: map[string]string{}, first: map[string]string{}, labels: map[string][]EnumValue{}, names: map[string]string{}}
 	shared := []string{"DBTX", "reyloAtMostOne", "reyloEach"}
 	if t == pgx {
 		shared = append(shared, "Queued", "ErrNotRun")
@@ -77,12 +80,15 @@ func (p *pkg) share(name, shape, goName string) string {
 // canonical is a type as every statement of the package writes it, its own name for a shared type
 // replaced with the first's.
 func (p *pkg) canonical(typ string) string {
-	i := strings.LastIndexAny(typ, "*]") + 1
-	if first, ok := p.first[typ[i:]]; ok {
-		return typ[:i] + first
-	}
-	return typ
+	return goIdentifier.ReplaceAllStringFunc(typ, func(name string) string {
+		if first, ok := p.first[name]; ok {
+			return first
+		}
+		return name
+	})
 }
+
+var goIdentifier = regexp.MustCompile(`[\pL_][\pL\pN_]*`)
 
 // reserveEnums keeps the Go name of each enum type slots hold, which enumType declares.
 func (p *pkg) reserveEnums(slots []Slot) {
@@ -199,6 +205,17 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		// document holds for other bytes.
 		m.pkg.uses["JSONBytesHex"] = true
 		return "JSONBytes", nil
+	}
+	if at.param && at.inJSON && isSet(t) && t.Element != nil && t.Element.Type != nil && len(t.Element.Type.Values) > 0 {
+		// A SET's labels, as a column's are read, each checked: a statement that reads them drops one it
+		// doesn't know with a warning alone, and takes a number for the labels its bits pick.
+		label, err := m.enumType(t.Element.Type, singular(at.name))
+		if err != nil {
+			return "", err
+		}
+		m.pkg.labels[m.pkg.canonical(label)] = t.Element.Type.Values
+		m.pkg.uses["JSONSet"] = true
+		return "JSONSet[" + label + "]", nil
 	}
 	if at.inJSON {
 		if g, ok := m.inDocument(t); ok {
@@ -671,6 +688,15 @@ func (m *mapper) enumType(t *Type, name string) (string, error) {
 	return l.goName, nil
 }
 
+// quotedValues is an enum's values as Go strings, joined by commas.
+func quotedValues(values []EnumValue) string {
+	quoted := make([]string, len(values))
+	for i, v := range values {
+		quoted[i] = strconv.Quote(v.Value)
+	}
+	return strings.Join(quoted, ", ")
+}
+
 // enumDecl declares an enum's type and its constants, each a name by takes in names, the package's.
 func enumDecl(e *enum, names map[string]string, by string) string {
 	var b strings.Builder
@@ -696,6 +722,16 @@ func enumDecl(e *enum, names map[string]string, by string) string {
 		fmt.Fprintf(&b, "\t%s %s = %q\n", c, e.name, v.Value)
 	}
 	b.WriteString(")\n")
+	return b.String()
+}
+
+// labelChecks declares, for each type whose values a JSONSet checks, the method it asks: here, since a
+// type two statements share takes a method once.
+func labelChecks(p *pkg) string {
+	var b strings.Builder
+	for _, name := range slices.Sorted(maps.Keys(p.labels)) {
+		fmt.Fprintf(&b, "\nfunc (label %s) known() bool {\n\tswitch label {\n\tcase %s:\n\t\treturn true\n\t}\n\treturn false\n}\n", name, quotedValues(p.labels[name]))
+	}
 	return b.String()
 }
 

@@ -114,5 +114,6 @@ func emitSQLPackage(p *pkg) ([]byte, error) {
 	for _, name := range names {
 		b.WriteString("\n" + helpers[name].src)
 	}
+	b.WriteString(labelChecks(p))
 	return gofmt("reylo.go", b.String())
 }

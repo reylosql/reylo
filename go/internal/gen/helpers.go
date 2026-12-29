@@ -518,6 +518,38 @@ func reyloWriteObject[V any](fields any, rest map[string]V) ([]byte, error) {
 	return json.Marshal(object)
 }
 `},
+	"JSONSet": {imports: []string{"encoding/json", "fmt", "strings"}, src: `// JSONSet is a MySQL SET in a ::row(…) or ::rows(…) member: its labels, which MySQL reads joined by commas.
+// One the SET doesn't have is an error.
+type JSONSet[E interface {
+	~string
+	known() bool
+}] []E
+
+func (s *JSONSet[E]) UnmarshalJSON(data []byte) error {
+	var joined string
+	if err := json.Unmarshal(data, &joined); err != nil {
+		return err
+	}
+	*s = JSONSet[E]{}
+	for _, label := range strings.Split(joined, ",") {
+		if label != "" {
+			*s = append(*s, E(label))
+		}
+	}
+	return nil
+}
+
+func (s JSONSet[E]) MarshalJSON() ([]byte, error) {
+	labels := make([]string, len(s))
+	for i, label := range s {
+		if !label.known() {
+			return nil, fmt.Errorf("reylo: the SET has no label %q", label)
+		}
+		labels[i] = string(label)
+	}
+	return json.Marshal(strings.Join(labels, ","))
+}
+`},
 	"JSONTime": {imports: []string{"encoding/json", "fmt", "regexp", "strconv", "strings", "time"}, src: jsonTimeHelper},
 	"reyloOrEmpty": {src: `// reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
 func reyloOrEmpty[S ~[]E, E any](s S) S {
