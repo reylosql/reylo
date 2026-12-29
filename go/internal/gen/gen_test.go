@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -74,6 +75,49 @@ func TestGolden(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAnalysisPaths(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwd := filepath.Join(root, "app")
+	inside := filepath.Join(cwd, "db", "get.sql")
+	writeFile(t, inside, "select 1")
+	t.Chdir(cwd)
+	pwd := cwd
+	if runtime.GOOS != "windows" {
+		pwd = filepath.Join(root, "current")
+		if err := os.Symlink(cwd, pwd); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PWD", pwd)
+	}
+	// The same package named relatively, physically or through PWD reaches the engine once.
+	dirs, err := inputs([]string{"db", inside, filepath.Join(pwd, "db"), filepath.Join("..", filepath.Base(pwd), "db")})
+	if err != nil || len(dirs) != 1 {
+		t.Fatalf("one package named four ways: got %d, %v", len(dirs), err)
+	}
+	outside := filepath.Join("..", "db", "get.sql")
+	if runtime.GOOS == "windows" {
+		// Rooted on the current drive without naming it.
+		outside = strings.TrimPrefix(filepath.Join(root, "db", "get.sql"), filepath.VolumeName(root))
+	}
+	// The engine names files under the working directory relatively, and others absolutely.
+	files := []string{inside, outside}
+	out := fmt.Appendf(nil, "{\"file\":%q,\"sql\":\"select 2\"}\n{\"file\":%q,\"sql\":\"select 1\"}\n",
+		filepath.Join(root, "db", "get.sql"), filepath.Join("db", "get.sql"))
+	descs, err := parse(out, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if descs[inside].SQL != "select 1" || descs[outside].SQL != "select 2" {
+		t.Fatalf("wrong statement for %v: %v", files, descs)
+	}
+	if _, err := parse(out, append(files, "missing.sql")); err == nil || !strings.Contains(err.Error(), "missing.sql") {
+		t.Fatalf("missing statement: %v", err)
 	}
 }
 
