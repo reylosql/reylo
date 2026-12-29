@@ -102,7 +102,8 @@ Inside a JSON document, a value uses the JSON representation its database writes
 - **SQL Server `datetimeoffset`** uses `time.Time`, decoded from RFC 3339 text.
 - **Dates, times and timestamps without a zone** stay `string` because their text has no offset. Postgres `timestamp`, SQL Server `datetime2` and MySQL `DATETIME` or `TIMESTAMP` all fall here.
 - **Intervals and network addresses** stay `string`.
-- **Decimals on `database/sql`** and numbers that may be an integer or a float use `json.Number`. For example, a SQLite `INTEGER` column may hold a `REAL`.
+- **Decimals on `database/sql`** and numbers that may be an integer or a float use `json.Number`. For example, a SQLite `BIGINT` column may hold a `REAL`.
+- **SQLite's `DATE`, `DATETIME`, `TIMESTAMP`, `BOOLEAN`, `UUID`, and `NUMERIC` columns** use `json.RawMessage`, since each may hold a number or text. Cast one in the statement to give it a type, as `cast(placed_on as text)` for a `string`.
 - **Floats that may be NaN or infinite** use `JSONFloat`, which reads and writes Postgres's `"NaN"` and `"Infinity"`.
 - **Postgres `bytea`** uses `JSONBytes`, which reads and writes its `\x` hex.
 - **Enums**, including Postgres enum columns, use a `string` type declared beside the statement. Each type is named after its key, such as `UserWithPostsRole`.
