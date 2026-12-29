@@ -300,6 +300,7 @@ About its SQL:
 
 - The type check can read a file with a full-text index, though SQLite can't make one.
 - A full-text index can go in `schema.sql` and in migrations. Reylo Migrate then runs on your file, and on its shadow databases, through your project's `@tursodatabase/database`. It loads that package in the Node that runs `npx reylo`, or else `node` on your `PATH`.
+- In a Go, Rust or Python project, Reylo Migrate runs the Turso version in your `go.mod`, `Cargo.lock`, `uv.lock` or `poetry.lock`. It downloads the shared library Turso publishes for that version once, and checks it against Go's checksum database. Turso's library has full-text search after 0.9.0-pre.9. There's none for Alpine or for Windows on Arm.
 - On Turso's engine, `uuid4()` and `uuid7()` return a `Uint8Array`. On Turso Cloud, they return a string. With both drivers in your `package.json`, they're `unknown`. For a string on Turso's engine, call `uuid4_str()` or `uuid7_str()`.
 - A time from a time function, such as `time_now()`, is a `Uint8Array`. A duration is a number of nanoseconds.
 - For a pattern it can't compile, `regexp` returns `NULL` on Turso's engine. So a match there is `boolean | null`.

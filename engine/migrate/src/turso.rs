@@ -4,11 +4,16 @@
 //! `sqlite_schema`, and the internal `using backing_btree` index beside it, are SQL SQLite can't
 //! parse, so SQLite refuses the whole file, and only Turso's engine keeps the index's own storage.
 //!
-//! So a project whose SQL holds such an index, or whose file does, reaches its file through its own
-//! `@tursodatabase/database`, the release the app runs, which a JavaScript runtime hosts ([`Host`]):
-//! nothing else writes it. Its shadow databases are files on the same engine, through the same
+//! So a project whose SQL holds such an index, or whose file does, reaches its file through the
+//! release of Turso's engine the app runs ([`Host`]): a JavaScript project's own
+//! `@tursodatabase/database`, which a JavaScript runtime hosts, or for a Go, Rust or Python project
+//! the shared library Turso publishes of the release its lockfile names ([`library`]). Nothing else
+//! writes it. Its shadow databases are files on the same engine, through the same
 //! (`Server::Sqlite`'s `turso`), so that what Turso's engine takes or refuses, and how it keeps its
 //! own SQL, holds in a shadow as it does in the file.
+
+mod api;
+mod library;
 
 use crate::db::{Answer, Row, Session, Table};
 use crate::sql::{split_statements, Statement, TokenKind};
@@ -24,7 +29,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 const METHODS: &[&str] = &["fts", "toy_vector_sparse_ivf"];
 
 /// Whether the SQLite file at `path` holds Turso's own SQL, which SQLite refuses it for, is in
-/// Turso's MVCC journal, or a runtime already hosts it for this command.
+/// Turso's MVCC journal, or this command already has it open on Turso's engine.
 pub fn holds_own_sql(path: &str) -> bool {
     if hosted(path).is_some() {
         return true;
@@ -173,53 +178,110 @@ const SCRIPT: &str = r#"
 /// The mark before each answer on the runtime's output, which nothing else it prints begins with.
 const MARK: &str = "\u{1e}reylo ";
 
-/// A file on Turso's engine, reached through the project's own `@tursodatabase/database`, which a
-/// JavaScript runtime hosts: the one that ran the `reylo` command, which npm's `reylo` names in
-/// `REYLO_NODE`, else `node` on the `PATH`. Turso's engine opens it with its index methods and what
-/// else the file needs, and its shadows with the same, so that a migration uses no feature the app
-/// doesn't open the file with. Turso's engine locks its file to one process, so every
-/// connection a command opens to one file shares one runtime, which closes the file and stops with
-/// the last of them.
+/// A file on Turso's engine, at the release the project runs. Turso's engine opens it with its index
+/// methods and what else the file needs, and its shadows with the same, so that a migration uses no
+/// feature the app doesn't open the file with. It locks its file to one process and one opening, so
+/// every connection a command opens to one file shares one engine, which closes the file with the
+/// last of them.
 pub struct Host {
-    runtime: Arc<tokio::sync::Mutex<Runtime>>,
+    engine: Arc<tokio::sync::Mutex<Engine>>,
     root: std::path::PathBuf,
     /// The features Turso's engine opened the file with, which its shadows open with too.
     experimental: Vec<String>,
 }
 
-struct Runtime {
+struct Engine {
     experimental: Vec<String>,
+    through: Through,
+}
+
+enum Through {
+    /// The project's own `@tursodatabase/database`, in the JavaScript runtime that ran the `reylo`
+    /// command, which npm's `reylo` names in `REYLO_NODE`, else `node` on the `PATH`.
+    Node(Runtime),
+    /// The shared library Turso publishes of the release the project's lockfile names.
+    Library(api::Turso, api::Connection),
+}
+
+struct Runtime {
     input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
     child: Child,
     next: u64,
 }
 
-/// The runtime hosting each file's engine, by its path, while a connection holds it.
-static RUNTIMES: LazyLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<Runtime>>>>> = LazyLock::new(Default::default);
+/// The engine each file is open on, by its path, while a connection holds it.
+static OPEN: LazyLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<Engine>>>>> = LazyLock::new(Default::default);
 
 fn key(path: &str) -> String {
     std::fs::canonicalize(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned())
 }
 
-/// The runtime already hosting `path` for this command.
-fn hosted(path: &str) -> Option<Arc<tokio::sync::Mutex<Runtime>>> {
-    RUNTIMES.lock().unwrap().get(&key(path)).and_then(Weak::upgrade)
+/// The engine `path` is already open on for this command.
+fn hosted(path: &str) -> Option<Arc<tokio::sync::Mutex<Engine>>> {
+    OPEN.lock().unwrap().get(&key(path)).and_then(Weak::upgrade)
+}
+
+/// Whether `@tursodatabase/database` is installed at or above `root`, in `node_modules` or by Yarn's
+/// Plug'n'Play, which writes the packages it installed into `.pnp.cjs`.
+fn installed(root: &Path) -> bool {
+    root.ancestors().any(|d| d.join("node_modules/@tursodatabase/database").exists() || std::fs::read_to_string(d.join(".pnp.cjs")).is_ok_and(|p| p.contains("\"@tursodatabase/database\"")))
+}
+
+/// The feature Turso's engine names as it refuses to open a file without it.
+fn feature_needed(refusal: &str) -> Option<String> {
+    let (before, _) = refusal.split_once(" feature is not enabled")?;
+    before.rsplit(' ').next().map(String::from)
 }
 
 impl Host {
-    /// Opens `path` through the `@tursodatabase/database` the project at `root` resolves, with the
-    /// features of Turso's engine in `experimental`, else those the file needs.
+    /// Opens `path` on the release of Turso's engine the project at `root` runs, with the features in
+    /// `experimental`, else those the file needs.
     pub async fn open(path: &str, root: &Path, experimental: Option<&[String]>) -> Result<Host, Error> {
-        if let Some(runtime) = hosted(path) {
-            let experimental = runtime.lock().await.experimental.clone();
-            return Ok(Host { runtime, root: root.to_path_buf(), experimental });
+        if let Some(engine) = hosted(path) {
+            let experimental = engine.lock().await.experimental.clone();
+            return Ok(Host { engine, root: root.to_path_buf(), experimental });
         }
+        let locked = if installed(root) { None } else { library::locked(root).map_err(|e| Error::new(format!("{}. {e}", needs_turso(path))))? };
+        let engine = match locked {
+            Some(locked) => Engine::load(path, &locked, experimental)?,
+            None => Engine::start(path, root, experimental).await?,
+        };
+        let experimental = engine.experimental.clone();
+        let engine = Arc::new(tokio::sync::Mutex::new(engine));
+        OPEN.lock().unwrap().insert(key(path), Arc::downgrade(&engine));
+        Ok(Host { engine, root: root.to_path_buf(), experimental })
+    }
+}
+
+impl Engine {
+    /// The library of the release `locked` names, with `path` open on it.
+    fn load(path: &str, locked: &library::Locked, wanted: Option<&[String]>) -> Result<Engine, Error> {
+        let refused = |why: String| Error::new(format!("{}. {why}", needs_turso(path)));
+        let turso = api::Turso::load(locked).map_err(refused)?;
+        // A file in the MVCC journal may hold no such index, and a shadow is opened as its file was.
+        if !turso.full_text && wanted.is_none() && !mvcc(path) {
+            return Err(refused(format!("Turso built its library of {}, the release {} locks, without full-text search: lock a later release", locked.version, locked.lockfile.display())));
+        }
+        let mut experimental = wanted.map_or_else(|| vec!["index_method".to_string()], <[String]>::to_vec);
+        loop {
+            match api::Connection::open(turso, path, &experimental) {
+                Ok(connection) => return Ok(Engine { experimental, through: Through::Library(turso, connection) }),
+                Err(e) => match feature_needed(&e).filter(|f| wanted.is_none() && !experimental.contains(f)) {
+                    Some(feature) => experimental.push(feature),
+                    None => return Err(refused(format!("Turso {} couldn't open the file: {e}", locked.version))),
+                },
+            }
+        }
+    }
+
+    /// The project's own `@tursodatabase/database`, with `path` open on it.
+    async fn start(path: &str, root: &Path, experimental: Option<&[String]>) -> Result<Engine, Error> {
         let program = std::env::var_os("REYLO_NODE").unwrap_or_else(|| "node".into());
         let refused = |why: &str| Error::new(format!("{}. Reylo Migrate runs that engine through the project's @tursodatabase/database, and {why}", needs_turso(path)));
         // Where the runtime or the package is missing outside a JavaScript project, the advice to
         // install either fits nothing: the refusal states the limit instead.
-        let missing = |advice: String| if javascript_project(root) { refused(&advice) } else { Error::new(format!("{}. Reylo Migrate runs that engine only through Node and the project's @tursodatabase/database.\n  To deploy to a Turso Cloud URL, which needs no engine here:\n    reylo migrate deploy --url <url>", needs_turso(path))) };
+        let missing = |advice: String| if javascript_project(root) { refused(&advice) } else { Error::new(format!("{}. Reylo Migrate runs the release of it the project locks, and found none in a go.mod, Cargo.lock, uv.lock or poetry.lock, nor an installed @tursodatabase/database.\n  To deploy to a Turso Cloud URL, which needs no engine here:\n    reylo migrate deploy --url <url>", needs_turso(path))) };
         let mut child = Command::new(&program)
             .args(["-e", SCRIPT, "--"])
             .arg(root)
@@ -233,34 +295,71 @@ impl Host {
             .map_err(|e| missing(format!("{} couldn't start to host it ({e}): install Node, or run the command through npm's reylo", program.to_string_lossy())))?;
         let input = child.stdin.take();
         let output = BufReader::new(child.stdout.take().expect("a piped stdout"));
-        let mut runtime = Runtime { experimental: vec![], input, output, child, next: 1 };
-        match runtime.answer(0).await {
-            Ok(ready) if ready.get("ready").is_some() => runtime.experimental = serde_json::from_value(ready["experimental"].clone()).unwrap_or_default(),
+        let mut runtime = Runtime { input, output, child, next: 1 };
+        let experimental = match runtime.answer(0).await {
+            Ok(ready) if ready.get("ready").is_some() => serde_json::from_value(ready["experimental"].clone()).unwrap_or_default(),
             Ok(_) => return Err(refused("the runtime answered nothing")),
             Err((e, true)) => return Err(missing(format!("the project has none ({e}): install @tursodatabase/database in the project"))),
             Err((e, false)) => return Err(refused(&format!("it couldn't open the file: {e}"))),
-        }
-        let experimental = runtime.experimental.clone();
-        let runtime = Arc::new(tokio::sync::Mutex::new(runtime));
-        RUNTIMES.lock().unwrap().insert(key(path), Arc::downgrade(&runtime));
-        Ok(Host { runtime, root: root.to_path_buf(), experimental })
+        };
+        Ok(Engine { experimental, through: Through::Node(runtime) })
     }
 
-    async fn call(&self, mut request: serde_json::Value) -> Result<serde_json::Value, Error> {
-        let mut runtime = self.runtime.lock().await;
-        let id = runtime.next;
-        runtime.next += 1;
-        request["id"] = id.into();
-        let mut line = request.to_string();
-        line.push('\n');
-        let input = runtime.input.as_mut().ok_or_else(|| Error::new("Turso's JavaScript runtime stopped".into()))?;
-        input.write_all(line.as_bytes()).await.map_err(|e| Error::new(e.to_string()))?;
-        input.flush().await.map_err(|e| Error::new(e.to_string()))?;
-        runtime.answer(id).await.map_err(|(e, _)| e)
+    /// Runs every statement of `sql`.
+    async fn exec(&mut self, sql: &str) -> Result<(), Error> {
+        match &mut self.through {
+            Through::Node(runtime) => runtime.call(serde_json::json!({ "op": "exec", "sql": sql })).await.map(|_| ()),
+            Through::Library(_, connection) => connection.execute(sql).map_err(Error::new),
+        }
+    }
+
+    /// Runs one statement with its parameters bound.
+    async fn run(&mut self, sql: &str, params: &[&str]) -> Result<(), Error> {
+        match &mut self.through {
+            Through::Node(runtime) => runtime.call(serde_json::json!({ "op": "run", "sql": sql, "params": params })).await.map(|_| ()),
+            Through::Library(_, connection) => connection.run(sql, params).map_err(Error::new),
+        }
+    }
+
+    /// The columns and rows one statement returns.
+    async fn rows(&mut self, sql: &str) -> Result<(Vec<String>, Vec<Vec<Option<String>>>), Error> {
+        match &mut self.through {
+            Through::Node(runtime) => {
+                let answer = runtime.call(serde_json::json!({ "op": "rows", "sql": sql })).await?;
+                let read = |e: serde_json::Error| Error::new(e.to_string());
+                Ok((serde_json::from_value(answer["columns"].clone()).map_err(read)?, serde_json::from_value(answer["rows"].clone()).map_err(read)?))
+            }
+            Through::Library(_, connection) => connection.query(sql).map_err(Error::new),
+        }
+    }
+
+    /// Whether Turso's engine takes these statements on an empty database of its own, which every
+    /// feature is on for, so that only what it can't read refuses them.
+    async fn probe(&mut self, sql: [&str; 2]) -> Result<(), Error> {
+        match &mut self.through {
+            Through::Node(runtime) => runtime.call(serde_json::json!({ "op": "probe", "sql": sql })).await.map(|_| ()),
+            Through::Library(turso, _) => {
+                let features = self.experimental.iter().map(String::as_str).chain(["views", "strict", "generated_columns", "without_rowid", "custom_types"]).map(String::from).collect::<Vec<_>>();
+                let mut probe = api::Connection::open(*turso, ":memory:", &features).map_err(Error::new)?;
+                sql.iter().try_for_each(|sql| probe.execute(sql)).map_err(Error::new)
+            }
+        }
     }
 }
 
 impl Runtime {
+    async fn call(&mut self, mut request: serde_json::Value) -> Result<serde_json::Value, Error> {
+        let id = self.next;
+        self.next += 1;
+        request["id"] = id.into();
+        let mut line = request.to_string();
+        line.push('\n');
+        let input = self.input.as_mut().ok_or_else(|| Error::new("Turso's JavaScript runtime stopped".into()))?;
+        input.write_all(line.as_bytes()).await.map_err(|e| Error::new(e.to_string()))?;
+        input.flush().await.map_err(|e| Error::new(e.to_string()))?;
+        self.answer(id).await.map_err(|(e, _)| e)
+    }
+
     /// The answer to request `id`: the next marked line of the runtime's output, whose number must be
     /// `id`. An error it gives is one, with whether the project has no `@tursodatabase/database`.
     /// Anything else the runtime prints goes on to stderr.
@@ -327,22 +426,23 @@ impl Session for Host {
             // access method is made again, its method's name quoted or not, but Turso's own storage's;
             // an index's table is matched in any case, as Turso's engine writes it lowercase where
             // SQLite made it.
+            let mut engine = self.engine.lock().await;
             if !sql.to_ascii_lowercase().contains("alter") {
-                return self.call(serde_json::json!({ "op": "exec", "sql": sql })).await.map(|_| ());
+                return engine.exec(sql).await;
             }
             for statement in split_statements(sql, Dialect::Sqlite) {
-                self.call(serde_json::json!({ "op": "exec", "sql": statement.text })).await?;
+                engine.exec(&statement.text).await?;
                 if !statement.tokens.first().is_some_and(|x| x.upper() == "ALTER") {
                     continue;
                 }
-                let pairs = self.call(serde_json::json!({ "op": "rows", "sql": "select t.sql as t, i.sql as i from sqlite_schema i join sqlite_schema t on t.type = 'table' and t.name = i.tbl_name collate nocase where i.type = 'index' and i.sql like '%using%'" })).await?;
-                for pair in pairs["rows"].as_array().into_iter().flatten() {
-                    let (Some(table), Some(index)) = (pair[0].as_str(), pair[1].as_str()) else { continue };
+                let (_, pairs) = engine.rows("select t.sql as t, i.sql as i from sqlite_schema i join sqlite_schema t on t.type = 'table' and t.name = i.tbl_name collate nocase where i.type = 'index' and i.sql like '%using%'").await?;
+                for pair in &pairs {
+                    let [Some(table), Some(index)] = &pair[..] else { continue };
                     // An index of an access method, known by its own `using` clause, but Turso's own storage's.
                     if !split_statements(index, Dialect::Sqlite).first().and_then(method_index).is_some_and(|m| m != "backing_btree") {
                         continue;
                     }
-                    if let Err(e) = self.call(serde_json::json!({ "op": "probe", "sql": [table, index] })).await {
+                    if let Err(e) = engine.probe([table, index]).await {
                         return Err(Error::new(format!("{} would leave a file Turso can't open again, since it can't read the full-text index back: {}: drop the index before the change, and create it again after", statement.text, e.message)));
                     }
                 }
@@ -352,14 +452,12 @@ impl Session for Host {
     }
 
     fn exec_with<'a>(&'a mut self, sql: &'a str, params: &'a [&'a str]) -> Answer<'a, ()> {
-        Box::pin(async move { self.call(serde_json::json!({ "op": "run", "sql": sql, "params": params })).await.map(|_| ()) })
+        Box::pin(async move { self.engine.lock().await.run(sql, params).await })
     }
 
     fn table<'a>(&'a mut self, sql: &'a str, keep: usize) -> Answer<'a, Option<Table>> {
         Box::pin(async move {
-            let answer = self.call(serde_json::json!({ "op": "rows", "sql": sql })).await?;
-            let columns: Vec<String> = serde_json::from_value(answer["columns"].clone()).map_err(|e| Error::new(e.to_string()))?;
-            let mut rows: Vec<Vec<Option<String>>> = serde_json::from_value(answer["rows"].clone()).map_err(|e| Error::new(e.to_string()))?;
+            let (columns, mut rows) = self.engine.lock().await.rows(sql).await?;
             let total = rows.len();
             rows.truncate(keep);
             Ok(Some(Table { columns, rows, total }))

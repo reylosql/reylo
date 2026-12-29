@@ -175,8 +175,8 @@ test("reylo migrate says what reaches Turso's engine, and advises no install, in
   writeFileSync(join(root, "reylo", "schema.sql"), "create table docs (id integer primary key, body text);\ncreate index docs_fts on docs using fts (body);\n");
   const dev = reylo(root, ["migrate", "new", "search"]);
   assert.notEqual(dev.status, 0);
-  assert.match(dev.out, /the project's SQL needs Turso's own engine, since it holds a full-text or vector index\. Reylo Migrate runs that engine only through Node and the project's @tursodatabase\/database\.\n  To deploy to a Turso Cloud URL, which needs no engine here:\n    reylo migrate deploy --url <url>/);
-  assert.doesNotMatch(dev.out, /install/);
+  assert.match(dev.out, /the project's SQL needs Turso's own engine, since it holds a full-text or vector index\. Reylo Migrate runs the release of it the project locks, and found none in a go\.mod, Cargo\.lock, uv\.lock or poetry\.lock, nor an installed @tursodatabase\/database\.\n  To deploy to a Turso Cloud URL, which needs no engine here:\n    reylo migrate deploy --url <url>/);
+  assert.doesNotMatch(dev.out, /: install/);
 
   // A file Turso's engine made says what in it needs the engine.
   rmSync(join(root, "dev.db"));
@@ -186,8 +186,7 @@ test("reylo migrate says what reaches Turso's engine, and advises no install, in
   await made.close();
   const status = reylo(root, ["migrate", "status"]);
   assert.notEqual(status.status, 0);
-  assert.match(status.out, /dev\.db needs Turso's own engine, since it's in Turso's MVCC journal\. Reylo Migrate runs that engine only through Node/);
-
+  assert.match(status.out, /dev\.db needs Turso's own engine, since it's in Turso's MVCC journal\. Reylo Migrate runs the release of it the project locks, and found none/);
 });
 
 test("reylo migrate reaches Turso's engine through an installed package where the project has no package.json", async () => {
@@ -197,4 +196,55 @@ test("reylo migrate reaches Turso's engine through an installed package where th
   await made.close();
   ok(reylo(root, ["migrate", "init"]));
   ok(reylo(root, ["migrate", "status"]));
+});
+
+// A Go project, which holds no JavaScript: Turso's engine is the shared library its go.mod requires.
+function goProject(prefix: string, version: string) {
+  const root = project(prefix, false, false);
+  writeFileSync(join(root, "go.mod"), `module app\n\ngo 1.24\n\nrequire turso.tech/database/tursogo ${version}\n\nrequire github.com/tursodatabase/turso-go-platform-libs ${version} // indirect\n`);
+  return root;
+}
+
+test("reylo migrate runs Turso's engine from the library a Go project locks", async () => {
+  const root = goProject("reylo-migrate-turso-go-", "v0.9.0-pre.9");
+  const made = await connect(join(root, "dev.db"));
+  await made.exec("pragma journal_mode = 'mvcc'");
+  await made.exec("create table docs (id integer primary key, body text not null, raw blob); insert into docs (body, raw) values ('kiwi venture', x'00ff')");
+  await made.close();
+  ok(reylo(root, ["migrate", "init"]));
+  writeFileSync(join(root, "reylo", "schema.sql"), "create table docs (id integer primary key, body text not null, raw blob, title text);\ncreate table notes (id integer primary key, doc_id integer references docs (id));\ncreate index notes_doc on notes (doc_id);\n");
+  ok(reylo(root, ["migrate", "new", "notes"]));
+  ok(reylo(root, ["migrate", "dev"]));
+  ok(reylo(root, ["migrate", "status"]));
+  const ran = reylo(root, ["run", "--format", "json", "select id, body, raw, title, 1.5 as real from docs"]);
+  ok(ran);
+  assert.match(ran.out, /kiwi venture/);
+  assert.match(ran.out, /00ff/);
+  // A migration that fails leaves the file as it was.
+  writeFileSync(join(root, "reylo", "migrations", "20991231000000_broken.sql"), "create table half (id integer primary key);\ninsert into nowhere values (1);\n");
+  const broken = reylo(root, ["migrate", "dev"]);
+  assert.notEqual(broken.status, 0);
+  assert.match(broken.out, /no such table: nowhere/);
+  rmSync(join(root, "reylo", "migrations", "20991231000000_broken.sql"));
+  ok(reylo(root, ["migrate", "status"]));
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("reylo migrate refuses a full-text index where Turso built the locked library without it, and a release with no library", () => {
+  for (const [version, why] of [
+    ["v0.9.0-pre.9", /Turso built its library of 0\.9\.0-pre\.9, the release .*go\.mod locks, without full-text search: lock a later release/],
+    ["v0.9.0-pre.10", /Turso's library v0\.9\.0-pre\.10 couldn't be fetched/],
+    ["v0.7.2", /go\.mod locks Turso 0\.7\.2, older than the 0\.8\.0 Reylo Migrate reads/],
+  ] as const) {
+    const root = goProject("reylo-migrate-turso-go-fts-", version);
+    const plain = new DatabaseSync(join(root, "dev.db"));
+    plain.exec("create table docs (id integer primary key, body text)");
+    plain.close();
+    ok(reylo(root, ["migrate", "init"]));
+    writeFileSync(join(root, "reylo", "schema.sql"), "create table docs (id integer primary key, body text);\ncreate index docs_fts on docs using fts (body);\n");
+    const refused = reylo(root, ["migrate", "new", "search"]);
+    assert.notEqual(refused.status, 0);
+    assert.match(refused.out, why);
+    rmSync(root, { recursive: true, force: true });
+  }
 });
