@@ -129,7 +129,7 @@
       }
     },
     {
-      "src": "^/docs/(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|prisma-postgres|d1|turso|hyperdrive|aurora-dsql|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|sqlx|linting|codegen|database-per-tenant|lsp|typedefs|protocol|migrate)/?$",
+      "src": "^/docs/(typescript|rust|go|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|prisma-postgres|d1|turso|hyperdrive|aurora-dsql|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|sqlx|linting|codegen|database-per-tenant|lsp|typedefs|protocol|migrate)/?$",
       "has": [
         {
           "type": "header",
@@ -274,7 +274,7 @@
       }
     },
     {
-      "src": "^/(configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs)(?:/|/index\\.html)$",
+      "src": "^/(go|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs)(?:/|/index\\.html)$",
       "status": 308,
       "headers": {
         "Location": "/docs/$1"
@@ -379,7 +379,7 @@
       }
     },
     {
-      "src": "^/(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate)\\.md/$",
+      "src": "^/(typescript|rust|go|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate)\\.md/$",
       "status": 308,
       "headers": {
         "Location": "/docs/$1.md"
@@ -387,6 +387,11 @@
     }
   ],
   "redirects": [
+    {
+      "source": "/go",
+      "destination": "/docs/go",
+      "permanent": true
+    },
     {
       "source": "/inference",
       "destination": "/docs#inference",
@@ -578,7 +583,7 @@
       "permanent": true
     },
     {
-      "source": "/:page(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate).md",
+      "source": "/:page(typescript|rust|go|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|d1|turso|hyperdrive|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|typedefs|migrate).md",
       "destination": "/docs/:page.md",
       "permanent": true
     },
@@ -683,7 +688,7 @@
       ]
     },
     {
-      "source": "/docs/:page(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|prisma-postgres|d1|turso|hyperdrive|aurora-dsql|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|sqlx|linting|codegen|database-per-tenant|lsp|typedefs|protocol|migrate)",
+      "source": "/docs/:page(typescript|rust|go|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|prisma-postgres|d1|turso|hyperdrive|aurora-dsql|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|sqlx|linting|codegen|database-per-tenant|lsp|typedefs|protocol|migrate)",
       "headers": [
         {
           "key": "Vary",
@@ -692,7 +697,7 @@
       ]
     },
     {
-      "source": "/docs/:page(typescript|rust|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|prisma-postgres|d1|turso|hyperdrive|aurora-dsql|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|sqlx|linting|codegen|database-per-tenant|lsp|typedefs|protocol|migrate)/",
+      "source": "/docs/:page(typescript|rust|go|configuration|compare|dialects|postgres|mysql|sqlite|clickhouse|sqlserver|neon|supabase|durable-objects|planetscale|prisma-postgres|d1|turso|hyperdrive|aurora-dsql|vercel|render|kubernetes|railway|fly|nextjs|deployment|prisma|drizzle|sqlx|linting|codegen|database-per-tenant|lsp|typedefs|protocol|migrate)/",
       "headers": [
         {
           "key": "Vary",
