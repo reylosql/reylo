@@ -583,17 +583,24 @@ function windowsShell(): { binary: string } | { error: string } {
   }
 }
 
-/** A line that opens with an error's name, a program's before it or not: `TypeError [ERR_X]: …`, `ENOENT: …`, `psql:a.sql:1: ERROR: …`. One that says only that another command failed names no reason. */
-const ERROR_LINE = /^(?:\S+: )?(?:[\w.$]*(?:[Ee]rror|Exception)|E[A-Z]+)(?: \[\w+\])?: (?!Command |.* exit )/;
+/** A line that opens with an error's name, a program's before it or not: `TypeError [ERR_X]: …`, `ENOENT: …`, `psql:a.sql:1: ERROR: …`. */
+const ERROR_LINE = /^(?:\S+: )?(?:[\w.$]*(?:[Ee]rror|Exception)|E[A-Z]+)(?: \[\w+\])?: (.*)/;
 
 /**
  * Why a command failed, off its stderr: the first line that names an error, since a crash in Node,
- * Bun or Python opens with where it happened, else the first line. At most 300 characters, as a
- * command can print a password. `command_error` in engine/native/src/project.rs reads the same.
+ * Bun or Python opens with where it happened, else the first line. One that says only that a
+ * command of its own failed gives way to what that command printed: the line after it where the
+ * script read that command's stderr, else the first. At most 300 characters, as a command can print
+ * a password. `command_error` in engine/native/src/project.rs reads the same.
  */
 function commandError(stderr: string): string | undefined {
   const lines = stderr.split(/\r?\n/).filter((line) => line.trim());
-  const said = (lines.find((line) => ERROR_LINE.test(line)) ?? lines[0])?.trim().slice(0, 300).replace(/\.$/, "");
+  const errors = lines.flatMap((line, i) => {
+    const said = ERROR_LINE.exec(line)?.[1];
+    return said === undefined ? [] : [{ line, after: lines[i + 1] ?? "", command: /^Command | exit /.test(said) }];
+  });
+  const why = errors.find((e) => !e.command)?.line ?? (errors[0] && /^\S/.test(errors[0].after) ? errors[0].after : lines[0]);
+  const said = why?.trim().slice(0, 300).replace(/\.$/, "");
   return said?.includes('Unknown file extension ".sql"') ? `${said}. Add --import reylo/register to the command` : said;
 }
 

@@ -714,27 +714,32 @@ fn env_hint(root: &Path, package: &Path, file: &Path, env_files: &[PathBuf], nam
 }
 
 /// Why a command failed, off its stderr: the first line that names an error, since a crash in Node,
-/// Bun or Python opens with where it happened, else the first line. At most 300 characters, as a
-/// command can print a password. `commandError` in src/project.ts reads the same.
+/// Bun or Python opens with where it happened, else the first line. One that says only that a
+/// command of its own failed gives way to what that command printed: the line after it where the
+/// script read that command's stderr, else the first. At most 300 characters, as a command can print
+/// a password. `commandError` in src/project.ts reads the same.
 pub(crate) fn command_error(stderr: &str) -> Option<String> {
-    let lines = || stderr.lines().filter(|l| !l.trim().is_empty());
-    let line: String = lines().find(|l| names_error(l)).or_else(|| lines().next())?.trim().chars().take(300).collect();
+    let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+    let after = lines.iter().position(|l| error_said(l).is_some()).map_or(0, |at| at + 1);
+    let why = lines.iter().find(|l| error_said(l).is_some_and(|said| !said.starts_with("Command ") && !said.contains(" exit ")));
+    let why = why.or_else(|| lines.get(after).filter(|l| !l.starts_with(char::is_whitespace))).or(lines.first())?;
+    let line: String = why.trim().chars().take(300).collect();
     let said = line.strip_suffix('.').unwrap_or(&line);
     let hint = if said.contains("Unknown file extension \".sql\"") { ". Add --import reylo/register to the command" } else { "" };
     Some(format!("{said}{hint}"))
 }
 
-/// Whether a line opens with an error's name, a program's before it or not: `TypeError [ERR_X]: …`,
-/// `ENOENT: …`, `psql:a.sql:1: ERROR: …`. One that says only that another command failed names no reason.
-fn names_error(line: &str) -> bool {
-    let error = |line: &str| {
-        let Some((name, said)) = line.split_once(": ") else { return false };
+/// What a line says after an error's name, a program's before it or not, where it opens with one:
+/// `TypeError [ERR_X]: …`, `ENOENT: …`, `psql:a.sql:1: ERROR: …`.
+fn error_said(line: &str) -> Option<&str> {
+    fn error(line: &str) -> Option<&str> {
+        let (name, said) = line.split_once(": ")?;
         let name = name.split_once(" [").map_or(name, |(name, _)| name);
         let code = name.len() > 1 && name.starts_with('E') && name.chars().all(|c| c.is_ascii_uppercase());
         let named = ["Error", "error", "Exception"].iter().any(|e| name.ends_with(e)) && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'));
-        (code || named) && !said.starts_with("Command ") && !said.contains(" exit ")
-    };
-    error(line) || line.split_once(": ").is_some_and(|(program, rest)| !program.contains(char::is_whitespace) && error(rest))
+        (code || named).then_some(said)
+    }
+    error(line).or_else(|| line.split_once(": ").filter(|(program, _)| !program.contains(char::is_whitespace)).and_then(|(_, rest)| error(rest)))
 }
 
 /// Runs a `$(command)` of the project file in `cwd` with `env` alone and its standard input empty:

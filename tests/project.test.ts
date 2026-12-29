@@ -461,6 +461,10 @@ const CRASHES: Record<string, [stderr: string, said: string]> = {
     `Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\nnode:internal/errors:999\n  const err = new Error(message);\n              ^\n\nError: Command failed: docker compose up\n    at genericNodeError (node:internal/errors:999:15)\n`,
     "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
   ],
+  "Node, where it read the stderr of a command it ran": [
+    `node:internal/errors:999\n  const err = new Error(message);\n              ^\n\nError: Command failed: cat seed.sql\ncat: seed.sql: No such file or directory\n\n    at genericNodeError (node:internal/errors:999:15)\n`,
+    "cat: seed.sql: No such file or directory",
+  ],
   "Bun": [`3 | throw new TypeError("a: b")\n          ^\nTypeError: a: b\n      at /app/db.ts:3:11\n\nBun v1.4.3 (macOS arm64)\n`, "TypeError: a: b"],
   "Bun, from the system": [`1 | readFileSync("seed.sql")\n    ^\nENOENT: no such file or directory, open 'seed.sql'\n    path: "seed.sql",\n`, "ENOENT: no such file or directory, open 'seed.sql'"],
   "Bun, where a command it ran failed": [`cat: seed.sql: No such file or directory\n1 | await $\`cat seed.sql\`\n           ^\nShellError: Failed with exit code 1\n`, "cat: seed.sql: No such file or directory"],
