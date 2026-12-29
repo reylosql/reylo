@@ -206,13 +206,16 @@ func orders(t *testing.T, ctx context.Context, db *sql.DB) {
 	}
 	// A time.Time the driver wrote its own way reads back, through an aggregate too, which has no
 	// declared type for the driver to go by.
-	if _, err := db.ExecContext(ctx, "update orders set placed_on = ?, shipped_at = ?, updated_at = ? where id = ?", at, at, at, a.ID); err != nil {
-		t.Fatal(err)
-	}
-	if r, err := (sqlitedb.GetOrderQuery{ID: a.ID}).Run(ctx, db); err != nil || !r.PlacedOn.Equal(at) || !r.ShippedAt.Equal(at) || !r.UpdatedAt.Equal(at) {
-		t.Fatalf("a time the driver wrote %+v %v", r, err)
-	}
-	if rows, err := (sqlitedb.PaidOrdersQuery{Paid: true, Code: "A1", Since: "2026-01-01"}).Run(ctx, db); err != nil || len(rows) != 1 || !rows[0].Latest.Equal(at) {
-		t.Fatalf("the latest of the times the driver wrote %v %v", rows, err)
+	for _, zone := range []*time.Location{time.UTC, time.FixedZone("", 2*3600), time.FixedZone("CET", 3600)} {
+		at := at.In(zone)
+		if _, err := db.ExecContext(ctx, "update orders set placed_on = ?, shipped_at = ?, updated_at = ? where id = ?", at, at, at, a.ID); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := (sqlitedb.GetOrderQuery{ID: a.ID}).Run(ctx, db); err != nil || !r.PlacedOn.Equal(at) || !r.ShippedAt.Equal(at) || !r.UpdatedAt.Equal(at) {
+			t.Fatalf("a time the driver wrote, %v: %+v %v", at, r, err)
+		}
+		if rows, err := (sqlitedb.PaidOrdersQuery{Paid: true, Code: "A1", Since: "2026-01-01"}).Run(ctx, db); err != nil || len(rows) != 1 || !rows[0].Latest.Equal(at) {
+			t.Fatalf("the latest of the times the driver wrote, %v: %v %v", at, rows, err)
+		}
 	}
 }

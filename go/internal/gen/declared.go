@@ -105,7 +105,10 @@ func sqliteAffinity(declared string) string {
 // what one of its name does, the likelier first.
 func undecided(t *Type, at place) error {
 	written := at.name
-	if at.param {
+	switch {
+	case at.param && strings.Trim(at.name, "0123456789") == "":
+		written = "?" + at.name
+	case at.param:
 		written = ":" + at.name
 	}
 	cast := func(to, when string) string { return fmt.Sprintf("cast(%s as %s)%s", written, to, when) }

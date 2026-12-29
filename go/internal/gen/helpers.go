@@ -92,11 +92,13 @@ func reyloSQLiteTime(src any) (time.Time, error) {
 				return t, nil
 			}
 		}
-		// How modernc.org/sqlite writes a time.Time: its String, which ends in the monotonic clock's
-		// reading where it has one.
+		// How modernc.org/sqlite writes a time.Time: its String, whose zone is its offset again where it
+		// has no name, and which ends in the monotonic clock's reading where it has one.
 		if s, clock, _ := strings.Cut(v, " m="); strings.Trim(clock, "+-.0123456789") == "" {
-			if t, err := time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", s); err == nil {
-				return t, nil
+			for _, layout := range []string{"2006-01-02 15:04:05.999999999 -0700 MST", "2006-01-02 15:04:05.999999999 -0700 -0700"} {
+				if t, err := time.Parse(layout, s); err == nil {
+					return t, nil
+				}
 			}
 		}
 		return time.Time{}, fmt.Errorf("reylo: can't read %q as a date", v)

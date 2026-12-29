@@ -265,6 +265,9 @@ func TestListOfLists(t *testing.T) {
 // A SQLite column that isn't STRICT has the type its declaration means, or an error that names the
 // casts to what it may hold.
 func TestDeclaredTypes(t *testing.T) {
+	if err := undecided(&Type{Kind: "union", Label: "date"}, place{name: "1", where: "parameter :1", param: true}); !strings.Contains(err.Error(), "as cast(?1 as text)") {
+		t.Error(err)
+	}
 	loose := func(label string) *Type {
 		return &Type{Kind: "union", Label: label}
 	}
