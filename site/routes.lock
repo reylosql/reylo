@@ -94,6 +94,7 @@
 /docs/typedefs
 /docs/typescript
 /docs/typescript/api
+/docs/typescript/codegen
 /docs/typescript/dynamic-queries
 /docs/typescript/inference
 /docs/typescript/observability

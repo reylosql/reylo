@@ -144,7 +144,7 @@
       }
     },
     {
-      "src": "^/docs/typescript/(api|primitives|inference|dynamic-queries|observability)/?$",
+      "src": "^/docs/typescript/(api|primitives|inference|dynamic-queries|codegen|observability)/?$",
       "has": [
         {
           "type": "header",
@@ -706,7 +706,7 @@
       ]
     },
     {
-      "source": "/docs/typescript/:sub(api|primitives|inference|dynamic-queries|observability)",
+      "source": "/docs/typescript/:sub(api|primitives|inference|dynamic-queries|codegen|observability)",
       "headers": [
         {
           "key": "Vary",
@@ -715,7 +715,7 @@
       ]
     },
     {
-      "source": "/docs/typescript/:sub(api|primitives|inference|dynamic-queries|observability)/",
+      "source": "/docs/typescript/:sub(api|primitives|inference|dynamic-queries|codegen|observability)/",
       "headers": [
         {
           "key": "Vary",

@@ -340,8 +340,19 @@ const TYPESCRIPT_MOVED: Record<string, string> = {
   "observability": "/docs/typescript/observability",
   "tracing": "/docs/typescript/observability#tracing",
   "schema-drift": "/docs/typescript/observability#schema-drift",
-  "codegen": "/docs/codegen",
+  "codegen": "/docs/typescript/codegen",
 };
 
 /** On /docs/typescript: a link to a section that moved goes to its subpage; Setup anchors stay. */
 export const typescriptMovedAnchorsScript = subpageMovedScript(TYPESCRIPT_MOVED);
+
+/** Where a link to TypeScript's part of /docs/codegen goes, now that it is a page of its own. A frozen list, as `MOVED` is. */
+const CODEGEN_MOVED: Record<string, string> = {
+  "typescript-codegen": "/docs/typescript/codegen",
+  "types": "/docs/typescript/codegen#types",
+  "names": "/docs/typescript/codegen#names",
+  "ci": "/docs/typescript/codegen#ci",
+};
+
+/** On /docs/codegen: a link to a section that moved goes to its page; any other stays. */
+export const codegenMovedAnchorsScript = subpageMovedScript(CODEGEN_MOVED);

@@ -104,6 +104,7 @@ const typescriptItems: PageListEntry[] = [
   { title: 'Primitives', href: '/docs/typescript/primitives' },
   { title: 'Inference', href: '/docs/typescript/inference' },
   { title: 'Dynamic queries', href: '/docs/typescript/dynamic-queries', badge: 'Preview' },
+  { title: 'Codegen', href: '/docs/typescript/codegen' },
   { title: 'Observability', href: '/docs/typescript/observability' },
 ];
 
