@@ -936,7 +936,7 @@ test("MySQL: each type's value goes back in as a member as `.run()` returned it,
   // VECTOR came with MySQL 9.
   const [{ v }] = (await own.rows("select version() as v")) as [{ v: string }];
   const values: Record<string, string> = {
-    "tinyint(1)": "1", int: "3", bigint: "9007199254740993", double: "2.25", "decimal(30,10)": "'12345678901234567890.0123456789'", "varchar(8)": "'a,b'", "varbinary(8)": "0x00ff10", blob: "0x00ff", "bit(12)": "b'101010101010'",
+    "tinyint(1)": "1", int: "3", bigint: "9007199254740993", double: "2.25", "decimal(30,10)": "'12345678901234567890.0123456789'", "varchar(8)": "'a,b'", "varbinary(8)": "0x00ff10", "varchar(6) character set binary": "0x00ffaa", blob: "0x00ff", "bit(12)": "b'101010101010'",
     date: "'2026-02-03'", "datetime(6)": "'2026-02-03 04:05:06.123456'", "time(6)": "'-26:04:05.5'", "enum('x','y')": "'y'", "set('a','b','c')": "'c,a'", json: `'{"a": 1}'`, point: "st_srid(point(1,2),4326)", geometry: "point(1,2)",
     ...(Number.parseInt(v) >= 9 ? { "vector(3)": "to_vector('[0.1,1.5,-2]')" } : {}),
   };
@@ -963,7 +963,17 @@ test("MySQL: each type's value goes back in as a member as `.run()` returned it,
     await on(own.db).run(upsert, { r: [given(1, 7), { ...given(2, 2), bits: null, at: null, tags: null, ...(vec ? { emb: null } : {}) }] });
     const kept = await own.rows(`select id, hex(bits) as bits, st_astext(at) as at, cast(tags as char) as tags${vec ? ", vector_to_string(emb) as emb" : ""} from kept order by id`);
     assert.deepEqual(kept, [{ id: 1, bits: "AA7", at: "POINT(7 2)", tags: "b", ...(vec ? { emb: "[7.00000e+00,5.00000e-01,-1.00000e+00]" } : {}) }, { id: 2, bits: null, at: null, tags: null, ...(vec ? { emb: null } : {}) }]);
-    // A label the SET doesn't list, which JSON_TABLE leaves out with no error, is refused.
+    // A vector longer than its member stores no row, whatever its place, its write's mode and the language that sent it: the statement refuses what TypeScript's own check would.
+    if (vec) {
+      await own.db.query("create table long_ones (id int primary key, emb vector(3))");
+      const rows = [{ id: 1, emb: [1, 2, 3] }, { id: 2, emb: [4, 5, 6, 7] }];
+      for (const [name, how, value] of [["rows", "rows", rows], ["row", "row", rows[1]]] as const) {
+        const { sql } = await built(root, own.url, `long_${name}`, `insert ignore into long_ones :r::${how}(id int not null, emb vector(3))`);
+        await assert.rejects(own.db.execute(sql, [JSON.stringify(value)]), /longer than vector\(3\)/);
+        assert.deepEqual(await own.rows("select id from long_ones"), [], how);
+      }
+    }
+    // A label the SET doesn't list is refused: MySQL leaves it out, and only a strict insert says so.
     const insert = await built(root, own.url, "labels", "select r.s from :r::rows(s set('a','b')) as r");
     assert.deepEqual(plain(await on(own.db).run(insert, { r: [{ s: "b,a" }, { s: new Set() }] })), [{ s: "a,b" }, { s: "" }]);
     await assert.rejects(async () => on(own.db).run(insert, { r: [{ s: new Set(["a", "z"]) }] }), /row 1: "s" is set\('a','b'\), whose labels don't include "z"/);

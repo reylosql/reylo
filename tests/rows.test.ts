@@ -289,7 +289,7 @@ test("a MySQL VECTOR member takes an array of finite numbers no longer than its 
   assert.equal(renderParamType(itemsOf.type, "mysql", false, itemsOf.members), `readonly { emb: number[]; tags?: Set<"a" | "b"> | null }[]`);
   assert.equal(prepareRows("items", items, [{ emb: [1, 2.5], tags: new Set(["b", "a"]) }, { emb: [1, 2, 3], tags: "" }], "mysql", false).value, `[{"emb":[1,2.5],"tags":"b,a"},{"emb":[1,2,3],"tags":""}]`);
   // Past the column's length MySQL stores an empty vector under INSERT IGNORE, and it reads a SET's number as the labels its bits pick.
-  for (const [row, refusal] of [[{ emb: [1, 2, 3, 4] }, /"emb" is vector\(3\), at most 3 floats; got 4/], [{ emb: [1, null] }, /"emb" element 2 is vector\(3\), a finite number; got null/], [{ emb: [NaN] }, /a finite number; got NaN/], [{ emb: [1], tags: "3" }, /"tags" is set\('a','b'\), whose labels don't include "3"/], [{ emb: [1], tags: ["a"] }, /a Set of its labels; got an array/]] as const) {
+  for (const [row, refusal] of [[{ emb: [1, 2, 3, 4] }, /"emb" is vector\(3\), at most 3 floats; got 4/], [{ emb: [1, null] }, /"emb" element 2 is vector\(3\), a finite number; got null/], [{ emb: [NaN] }, /a finite number; got NaN/], [{ emb: [1], tags: "3" }, /"tags" is set\('a','b'\), whose labels don't include "3"/], [{ emb: [1], tags: new Set(["A"]) }, /whose labels don't include "A"/], [{ emb: [1], tags: ["a"] }, /a Set of its labels; got an array/]] as const) {
     assert.throws(() => prepareRows("items", items, [row], "mysql", false), refusal);
   }
 });

@@ -1409,25 +1409,26 @@ fn binary(m: &Member, dialect: Dialect) -> bool {
         Dialect::Sqlite => m.schema.is_none() && affinity(&m.ty) == "BLOB",
         Dialect::Sqlserver => false,
         Dialect::Clickhouse => false,
-        Dialect::Mysql => {
-            let t = m.ty.to_ascii_lowercase();
-            ["binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob"].iter().any(|b| t == *b || t.starts_with(&format!("{b}(")))
-        }
+        Dialect::Mysql => matches!(mysql_type(&m.ty).split('(').next(), Some("binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob")),
     }
 }
 
 /// How a MySQL `VECTOR` or geometry member is read, since JSON_TABLE has no column that holds either:
-/// the column type it is read as and the SQL before and after that column. A vector is the JSON
-/// array of its floats, and a geometry its bytes in hexadecimal, as binary data is.
-fn carried(m: &Member, dialect: Dialect, server: &Server) -> Option<(&'static str, &'static str, &'static str)> {
+/// the type of its JSON_TABLE's column, and the SQL that reads the member from `column`. A geometry is
+/// its bytes in hexadecimal, as binary data is. A vector is the JSON array of its floats, and one
+/// longer than the member's type goes to TO_VECTOR as text it refuses in every mode: MySQL stores a
+/// vector longer than its column as an empty one where a write is not strict, as under IGNORE.
+fn carried(m: &Member, dialect: Dialect, server: &Server, column: &str) -> Option<(&'static str, String)> {
     if dialect != Dialect::Mysql || m.schema.is_some() || server.mariadb {
         return None;
     }
-    match mysql_type(&m.ty).as_str() {
-        "geometry" | "point" | "linestring" | "polygon" | "multipoint" | "multilinestring" | "multipolygon" | "geomcollection" => Some(("longtext", "UNHEX(", ")")),
-        t if t == "vector" || t.starts_with("vector(") && t.ends_with(')') => Some(("json", "TO_VECTOR(CAST(", " AS CHAR))")),
-        _ => None,
+    let ty = mysql_type(&m.ty);
+    if matches!(ty.as_str(), "geometry" | "point" | "linestring" | "polygon" | "multipoint" | "multilinestring" | "multipolygon" | "geomcollection") {
+        return Some(("longtext", format!("UNHEX({column})")));
     }
+    // A VECTOR with no length holds 2048 floats.
+    let floats: u32 = if ty == "vector" { 2048 } else { ty.strip_prefix("vector(")?.strip_suffix(')')?.parse().ok()? };
+    Some(("json", format!("TO_VECTOR(IF(JSON_LENGTH({column}) > {floats}, 'longer than vector({floats})', CAST({column} AS CHAR)))")))
 }
 
 /// A MySQL `BIT` member's width: `bit` is one bit, `bit(n)` is `n` (`mysql_type`).
@@ -1737,7 +1738,7 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                         json_type(m, dialect)
                     } else if binary(m, dialect) {
                         "longtext".to_string()
-                    } else if let Some((ty, ..)) = carried(m, dialect, server) {
+                    } else if let Some((ty, _)) = carried(m, dialect, server, "") {
                         ty.to_string()
                     } else if let Some((charset, collation)) = own(m).filter(|_| read) {
                         format!("{} CHARACTER SET {charset} COLLATE {collation}", m.ty)
@@ -1798,7 +1799,7 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                         Some(_) => format!("`reylo.j`.{}", q(&in_bytes(k))),
                         None => format!("`reylo.j`.{}{collate}", q(&m.name)),
                     };
-                    let read = carried(m, dialect, server).map_or_else(|| column.clone(), |(_, before, after)| format!("{before}{column}{after}"));
+                    let read = carried(m, dialect, server, &column).map_or(column, |(_, read)| read);
                     w.member(k, &format!("{read} AS {}", q(&m.name)));
                 }
                 w.push(" FROM ");
@@ -1819,9 +1820,9 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                     if k > 0 {
                         w.push(", ");
                     }
-                    let read = match (own(m), carried(m, dialect, server)) {
+                    let read = match (own(m), carried(m, dialect, server, &format!("`reylo.j`.{}", q(&m.name)))) {
                         (Some((_, collation)), _) => format!("`reylo.j`.{} COLLATE {collation}", q(&m.name)),
-                        (None, Some((_, before, after))) => format!("{before}`reylo.j`.{}{after}", q(&m.name)),
+                        (None, Some((_, read))) => read,
                         (None, None) if whole_bytes(m).is_some() => format!("`reylo.j`.{}", q(&in_bytes(k))),
                         (None, None) => value(m, "`reylo.j`"),
                     };
@@ -2132,7 +2133,10 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                     Some(schema) => Type::json_schema_of(crate::schema_type::type_schema(&input_view(schema), &crate::schema_type::REYLO)),
                     // Binary data, whatever the reader's unhex() is typed: SQLite's analysis types
                     // no such call.
-                    None if binary(m, dialect) => Type::bytes().named(m.ty.split('(').next().unwrap_or(&m.ty).trim()),
+                    None if binary(m, dialect) => {
+                        let ty = if dialect == Dialect::Mysql { mysql_type(&m.ty) } else { m.ty.clone() };
+                        Type::bytes().named(ty.split('(').next().unwrap_or(&ty).trim())
+                    }
                     None => declared(&m.ty).or_else(|| probe.columns.get(k).map(|c| c.ty.clone())).unwrap_or_else(Type::unknown),
                 },
                 nullable: !m.not_null,
@@ -2651,6 +2655,13 @@ fn mysql_type(written: &str) -> String {
     if t == "bool" || t == "boolean" {
         return "tinyint(1)".into();
     }
+    // Text of the binary character set is bytes: MySQL makes such a column of the binary type.
+    if let Some(text) = [" character set binary", " charset binary", " byte"].iter().find_map(|set| t.strip_suffix(set)) {
+        let bytes = [("varchar", "varbinary"), ("char", "binary"), ("tinytext", "tinyblob"), ("mediumtext", "mediumblob"), ("longtext", "longblob"), ("text", "blob")];
+        if let Some((from, to)) = bytes.iter().find(|(from, _)| text == *from || text.strip_prefix(from).is_some_and(|rest| rest.starts_with('('))) {
+            t = format!("{to}{}", &text[from.len()..]);
+        }
+    }
     if t.starts_with("dec") && !t.starts_with("decimal") {
         t = format!("decimal{}", &t[3..]);
     }
@@ -3093,12 +3104,18 @@ mod tests {
         let sql = "insert into t :p::rows(v vector(3), g point) on duplicate key update v = p.v";
         assert_eq!(
             expand(sql, find(sql, Dialect::Mysql, &mysql_8()).unwrap(), Dialect::Mysql, &mysql_8()).sql,
-            "insert into t (`v`, `g`) SELECT `p`.`v`, `p`.`g` FROM (SELECT `reylo.j`.`reylo.n`, TO_VECTOR(CAST(`reylo.j`.`v` AS CHAR)) AS `v`, UNHEX(`reylo.j`.`g`) AS `g` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `v` json PATH '$.\"v\"' ERROR ON ERROR, `g` longtext PATH '$.\"g\"' ERROR ON ERROR)) AS `reylo.j`) AS `p` ORDER BY `p`.`reylo.n` on duplicate key update v = p.v"
+            "insert into t (`v`, `g`) SELECT `p`.`v`, `p`.`g` FROM (SELECT `reylo.j`.`reylo.n`, TO_VECTOR(IF(JSON_LENGTH(`reylo.j`.`v`) > 3, 'longer than vector(3)', CAST(`reylo.j`.`v` AS CHAR))) AS `v`, UNHEX(`reylo.j`.`g`) AS `g` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `v` json PATH '$.\"v\"' ERROR ON ERROR, `g` longtext PATH '$.\"g\"' ERROR ON ERROR)) AS `reylo.j`) AS `p` ORDER BY `p`.`reylo.n` on duplicate key update v = p.v"
+        );
+        // Text of the binary character set is binary data.
+        let sql = "select r.b from :p::rows(b varchar(20) character set binary) as r";
+        assert_eq!(
+            expand(sql, find(sql, Dialect::Mysql, &mysql_8()).unwrap(), Dialect::Mysql, &mysql_8()).sql,
+            "select r.b from (SELECT UNHEX(`reylo.j`.`b`) AS `b` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`b` longtext PATH '$.\"b\"' ERROR ON ERROR)) AS `reylo.j`) AS r"
         );
         let sql = "select r.v from :p::rows(v vector, g geometry) as r";
         assert_eq!(
             expand(sql, find(sql, Dialect::Mysql, &mysql_8()).unwrap(), Dialect::Mysql, &mysql_8()).sql,
-            "select r.v from (SELECT TO_VECTOR(CAST(`reylo.j`.`v` AS CHAR)) AS `v`, UNHEX(`reylo.j`.`g`) AS `g` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`v` json PATH '$.\"v\"' ERROR ON ERROR, `g` longtext PATH '$.\"g\"' ERROR ON ERROR)) AS `reylo.j`) AS r"
+            "select r.v from (SELECT TO_VECTOR(IF(JSON_LENGTH(`reylo.j`.`v`) > 2048, 'longer than vector(2048)', CAST(`reylo.j`.`v` AS CHAR))) AS `v`, UNHEX(`reylo.j`.`g`) AS `g` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`v` json PATH '$.\"v\"' ERROR ON ERROR, `g` longtext PATH '$.\"g\"' ERROR ON ERROR)) AS `reylo.j`) AS r"
         );
         // A binary member is decoded in the list the insert writes, so ON DUPLICATE KEY UPDATE sees
         // its text, as it always has.
@@ -3202,6 +3219,13 @@ mod tests {
         assert_eq!(mysql_type("bit"), "bit(1)");
         assert_eq!(mysql_type("BIT (8)"), "bit(8)");
         assert_eq!(mysql_type("GeometryCollection"), "geomcollection");
+        for (written, bytes) in [("varchar(20) CHARACTER SET binary", "varbinary(20)"), ("char(3) charset binary", "binary(3)"), ("char (3) byte", "binary(3)"), ("text character set binary", "blob"), ("longtext character set binary", "longblob")] {
+            assert_eq!(mysql_type(written), bytes, "{written}");
+        }
+        // An ENUM of it keeps its labels, and a binary collation leaves text text.
+        for written in ["enum('a','b') character set binary", "varchar(20) binary", "varchar(20) character set latin1"] {
+            assert_eq!(mysql_type(written), written);
+        }
         assert_eq!(mysql_type("numeric"), "decimal(10,0)");
         assert_eq!(mysql_type("DECIMAL( 12 , 2 )"), "decimal(12,2)");
         assert_eq!(mysql_type("dec(5)"), "decimal(5,0)");

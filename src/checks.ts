@@ -53,7 +53,7 @@ export const checkLabel: Check = (type, written, v, _, fail) => {
   return fail(`is the enum ${label ?? written}, one of ${labels.map((l) => JSON.stringify(l)).join(", ")}; got ${describe(v)}.`);
 };
 
-/** A SET, as `.run()` returns one, or its labels joined by commas, written as that text. Each is one of the SET's: MySQL's JSON_TABLE leaves out any other with no error. */
+/** A SET, as `.run()` returns one, or its labels joined by commas, written as that text. Each is one of the SET's: MySQL leaves out any other, and only a strict insert says so. */
 export const checkSet: Check = (type, written, v, _, fail) => {
   const element = (type as EngineType & { kind: "array" }).element.type;
   const labels = element.kind === "enum" ? element.values.map((l) => l.value) : undefined;
@@ -401,7 +401,7 @@ export const checkAny: Check = (type, written, v, dialect, fail) => {
       if (dialect === "postgres" && ["lseg", "polygon"].includes(kind)) return postgresLiteral(type, v, (message) => fail(`is ${message}`));
       if (!kind.endsWith("[]")) break;
       if (!Array.isArray(v)) return fail(`is ${written}, an array; got ${describe(v)}.`);
-      // MySQL stores a vector past its column's length as an empty one under INSERT IGNORE.
+      // The statement refuses a longer one too (engine/core/src/structured.rs, `carried`), naming no member.
       if (dialect === "mysql" && bareName(type) === "vector" && v.length > (lengthOf(written) ?? 2048)) return fail(`is ${written}, at most ${lengthOf(written) ?? 2048} floats; got ${v.length}.`);
       const element = elementOf(written), inner = type.element.type;
       // A level of a Postgres array is told from one element as a parameter tells it (src/values.ts).
