@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -40,6 +41,8 @@ func (q JSONValuesQuery) Run(ctx context.Context, db DBTX) (JSONValuesRow, error
 }
 
 func scanJSONValuesRow(rows *sql.Rows) (r JSONValuesRow, err error) {
-	err = rows.Scan(reyloScanOrNil(&r.Doc, reyloParseJSON[[]JSONValuesDoc]))
+	if err = rows.Scan(reyloScanOrNil(&r.Doc, reyloParseJSON[[]JSONValuesDoc])); err != nil {
+		err = fmt.Errorf("json_values.sql: %w", err)
+	}
 	return
 }
