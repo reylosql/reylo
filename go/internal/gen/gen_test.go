@@ -84,15 +84,22 @@ func TestAnalysisPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Chdir(cwd)
+	pwd := cwd
 	if runtime.GOOS != "windows" {
-		link := filepath.Join(t.TempDir(), "app")
-		if err := os.Symlink(cwd, link); err != nil {
+		pwd = filepath.Join(t.TempDir(), "app")
+		if err := os.Symlink(cwd, pwd); err != nil {
 			t.Fatal(err)
 		}
-		t.Setenv("PWD", link)
+		t.Setenv("PWD", pwd)
 	}
 	inside := filepath.Join(cwd, "db", "get.sql")
 	outside := filepath.Join("..", "db", "get.sql")
+	// The same package named relatively, physically or through PWD reaches the engine once.
+	writeFile(t, inside, "select 1")
+	dirs, err := inputs([]string{"db", inside, filepath.Join(pwd, "db")})
+	if err != nil || len(dirs) != 1 {
+		t.Fatalf("one package named three ways: got %d, %v", len(dirs), err)
+	}
 	// The engine names files under the working directory relatively, and others absolutely.
 	files := []string{inside, outside}
 	out := fmt.Appendf(nil, "{\"file\":%q,\"sql\":\"select 2\"}\n{\"file\":%q,\"sql\":\"select 1\"}\n",
