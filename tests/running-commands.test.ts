@@ -197,7 +197,7 @@ test("under the preload, a direct_url script that runs an imported query ends by
   const never = project({ ".reylo.yaml": `direct_url: "sqlite:$(${PRELOADED})"\n`, "db.mjs": `${TABLE}${run}console.log("dev.db");\n` });
   const { result, runs } = never.fresh(() => main(never.root));
   assert.equal(result.status, 1);
-  assert.ok(result.stderr.includes(`Error: ${join(never.root, "user.sql")}: ${refused(never.root, PRELOADED)}\n`), result.stderr);
+  assert.ok(result.stderr.includes(`Error: ${join(never.root, "user.sql")}: ${refused(never.root, PRELOADED)}`), result.stderr);
   assert.deepEqual(runs, [2]);
 });
 
