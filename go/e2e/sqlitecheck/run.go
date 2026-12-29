@@ -1,6 +1,7 @@
 package sqlitecheck
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -143,10 +144,16 @@ func Run(t *testing.T, driver string) {
 		t.Fatalf("profile %s %v", j, err)
 	}
 	// A rows parameter binds as the JSON SQLite's json_each reads.
-	bulkBio := "bulk"
-	bulk, err := sqlitedb.InsertUsersRowsQuery{Users: []sqlitedb.InsertUsersRowsUser{{Email: "c@x", Name: "Cy", Bio: &bulkBio}, {Email: "d@x", Name: "Di"}}}.Run(ctx, db)
+	bulkBio, bulkAvatar := "bulk", sqlitedb.JSONBytes{0, 0xff, 0xaa}
+	bulk, err := sqlitedb.InsertUsersRowsQuery{Users: []sqlitedb.InsertUsersRowsUser{{Email: "c@x", Name: "Cy", Bio: &bulkBio, Avatar: &bulkAvatar}, {Email: "d@x", Name: "Di"}}}.Run(ctx, db)
 	if err != nil || len(bulk) != 2 {
 		t.Fatalf("insert rows: %v %v", bulk, err)
+	}
+	for i, want := range [][]byte{bulkAvatar, nil} {
+		var avatar []byte
+		if err := db.QueryRowContext(ctx, "select avatar from users where id = ?", bulk[i].ID).Scan(&avatar); err != nil || !bytes.Equal(avatar, want) || (avatar == nil) != (want == nil) {
+			t.Fatalf("the avatar of row %d was written as %x %v, want %x", i, avatar, err, want)
+		}
 	}
 	if _, err := (sqlitedb.InsertUserQuery{Email: "a@x", Name: "dup", Role: "admin"}).Run(ctx, db); err == nil {
 		t.Fatal("a duplicate email inserted")

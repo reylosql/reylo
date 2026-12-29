@@ -367,6 +367,23 @@ func (b JSONBytes) MarshalJSON() ([]byte, error) {
 	return json.Marshal("\\x" + hex.EncodeToString(b))
 }
 `},
+	"JSONBytesHex": {imports: []string{"encoding/hex", "encoding/json"}, src: `// JSONBytes is the bytes of a ::row(…) or ::rows(…) member: their hex, which the statement decodes.
+type JSONBytes []byte
+
+func (b *JSONBytes) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	v, err := hex.DecodeString(s)
+	*b = v
+	return err
+}
+
+func (b JSONBytes) MarshalJSON() ([]byte, error) {
+	return json.Marshal(hex.EncodeToString(b))
+}
+`},
 	"JSONTime": {imports: []string{"encoding/json", "fmt", "regexp", "strconv", "strings", "time"}, src: jsonTimeHelper},
 	"reyloOrEmpty": {src: `// reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
 func reyloOrEmpty[S ~[]E, E any](s S) S {

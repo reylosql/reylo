@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -99,6 +100,23 @@ func reyloEach[T any](ctx context.Context, db DBTX, query string, args []any, sc
 			yield(zero, err)
 		}
 	}
+}
+
+// JSONBytes is the bytes of a ::row(…) or ::rows(…) member: their hex, which the statement decodes.
+type JSONBytes []byte
+
+func (b *JSONBytes) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	v, err := hex.DecodeString(s)
+	*b = v
+	return err
+}
+
+func (b JSONBytes) MarshalJSON() ([]byte, error) {
+	return json.Marshal(hex.EncodeToString(b))
 }
 
 // reyloJSONArg binds a value as its JSON text, nil as JSON's null.
