@@ -5,6 +5,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"uuid"
 
 	"cloud.google.com/go/civil"
@@ -52,6 +53,8 @@ func (q GetInvoiceQuery) Run(ctx context.Context, db DBTX) (*GetInvoiceRow, erro
 }
 
 func scanGetInvoiceRow(rows *sql.Rows) (r GetInvoiceRow, err error) {
-	err = rows.Scan(reyloScanInto(&r.ID, reyloParseSQLServerUUID), &r.Total, &r.Discount, &r.Due, &r.Paid, reyloScanInto(&r.SentAt, reyloParseCivilDateTime), reyloScanIntoNull(&r.OpenedAt, reyloParseCivilDateTime), reyloScanInto(&r.Opens, reyloParseCivilTime), reyloScanIntoNull(&r.Closes, reyloParseCivilTime), reyloScanOrNil(&r.Doc, reyloParseJSON[*GetInvoiceDoc]))
+	if err = rows.Scan(reyloScanInto(&r.ID, reyloParseSQLServerUUID), &r.Total, &r.Discount, &r.Due, &r.Paid, reyloScanInto(&r.SentAt, reyloParseCivilDateTime), reyloScanIntoNull(&r.OpenedAt, reyloParseCivilDateTime), reyloScanInto(&r.Opens, reyloParseCivilTime), reyloScanIntoNull(&r.Closes, reyloParseCivilTime), reyloScanOrNil(&r.Doc, reyloParseJSON[*GetInvoiceDoc])); err != nil {
+		err = fmt.Errorf("get_invoice.sql: %w", err)
+	}
 	return
 }
