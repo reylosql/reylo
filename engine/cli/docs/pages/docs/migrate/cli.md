@@ -776,7 +776,7 @@ Resetting postgres://localhost:5432/app
 ✓ Rebuilt from 2 migrations
 ```
 
-Objects under [`migrate.exclude`](https://reylo.dev/docs/configuration#migrateexclude) stay too. If one of your migrations creates one, it refuses and drops nothing.
+Objects under [`migrate.exclude`](https://reylo.dev/docs/configuration#migrateexclude) stay too. A reset can't rerun a migration that creates one. Take the object off the list first, or drop it yourself.
 
 ### `wipe`
 

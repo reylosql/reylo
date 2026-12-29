@@ -10723,9 +10723,9 @@ fn makes_excluded<'a>(db: &'a mut Db, files: &'a [Migration]) -> Boxed<'a, Optio
 /// sure to fail where the object is there: not one made only where it isn't (`if not exists`, `or
 /// replace`, in a `do` block), nor after a statement that may drop or rename it, nor a sequence, which
 /// goes with a table that owns it, nor a Postgres function with arguments, which may be an overload. On
-/// Postgres an unqualified name is in `schema`, until a file sets another.
+/// Postgres an unqualified name is in `schema`, until its file sets another.
 #[cfg(feature = "cli")]
-fn made_again(files: &[Migration], there: &[&str], mut schema: &str, d: Dialect) -> Vec<String> {
+fn made_again(files: &[Migration], there: &[&str], schema: &str, d: Dialect) -> Vec<String> {
     static CREATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^create (?:(?:unlogged|materialized|recursive|foreign|virtual|algorithm = \w+|definer = \S+(?: @ ?\S+)?|sql security \w+) )*(schema|table|view|type|domain|function|procedure|publication|event trigger|event) (\S+(?: \( \))?)").expect("a valid pattern"));
     static FREES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(drop|rename|set\W+schema)\b").expect("a valid pattern"));
     // Kinds that share their names go by one of them.
@@ -10733,27 +10733,30 @@ fn made_again(files: &[Migration], there: &[&str], mut schema: &str, d: Dialect)
     let there: Vec<String> = there.iter().filter_map(|id| id.split_once(' ')).map(|(kind, name)| key(kind, &name.replace('"', ""))).collect();
     let words = |text: &str| text.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).map(String::from).collect::<BTreeSet<_>>();
     let (mut out, mut freed) = (Vec::new(), BTreeSet::new());
-    for (f, s) in files.iter().flat_map(|f| split_statements(&f.sql, d).into_iter().map(move |s| (f, s))) {
-        // Each token as the server keeps a name, a space in it told from the space between two.
-        let as_kept = |t: &crate::sql::Token| {
-            let text = t.text.replace(' ', "\0");
-            if d == Dialect::Mysql || d == Dialect::Postgres && t.kind == crate::sql::TokenKind::Quoted { text } else { text.to_lowercase() }
-        };
-        let text = s.tokens.iter().map(as_kept).collect::<Vec<_>>().join(" ").replace(" . ", ".").replace(['"', '`', '[', ']'], "");
-        if text.contains("search_path") || text.starts_with("set ") && text.contains("schema") {
-            schema = "";
-        }
-        if let Some(c) = CREATE.captures(&text) {
-            let (kind, name) = (c[1].to_lowercase(), c[2].replace(" ( )", if d == Dialect::Postgres { "()" } else { "" }));
-            let made = [name.clone(), format!("{schema}.{name}")].into_iter().find(|n| there.contains(&key(&kind, n)));
-            out.extend(made.filter(|n| !n.split('.').any(|part| part != schema && words(part).is_subset(&freed))).map(|n| format!("  {} makes {kind} {n}", f.name)));
-        }
-        if FREES.is_match(&text) {
-            // One that writes its own statements may drop any object.
-            if text.contains("execute") {
-                break;
+    for f in files {
+        // Each file starts on the session's own path.
+        let mut schema = schema;
+        for s in split_statements(&f.sql, d) {
+            // Each token as the server keeps a name, a space in it told from the space between two.
+            let as_kept = |t: &crate::sql::Token| {
+                let text = t.text.replace(' ', "\0");
+                if d == Dialect::Mysql || d == Dialect::Postgres && t.kind == crate::sql::TokenKind::Quoted { text } else { text.to_lowercase() }
+            };
+            let text = s.tokens.iter().map(as_kept).collect::<Vec<_>>().join(" ").replace(" . ", ".").replace(['"', '`', '[', ']'], "");
+            if let Some(c) = CREATE.captures(&text) {
+                let (kind, name) = (c[1].to_lowercase(), c[2].replace(" ( )", if d == Dialect::Postgres { "()" } else { "" }));
+                let made = [name.clone(), format!("{schema}.{name}")].into_iter().find(|n| there.contains(&key(&kind, n)));
+                out.extend(made.filter(|n| !n.split('.').any(|part| part != schema && words(part).is_subset(&freed))).map(|n| format!("  {} makes {kind} {n}", f.name)));
+            } else if !text.starts_with("create ") && text.contains("search_path") || text.starts_with("set ") && text.contains("schema") {
+                schema = "";
             }
-            freed.append(&mut words(&text));
+            if FREES.is_match(&text) {
+                // One that writes its own statements may drop any object.
+                if text.contains("execute") {
+                    return out;
+                }
+                freed.append(&mut words(&text));
+            }
         }
     }
     out
@@ -17738,6 +17741,7 @@ mod tests {
         assert_eq!(schemas_in(sql), ["c", "D", "e"]);
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn what_a_migration_makes_again_is_read_from_its_statements() {
         let made = |sql: &str, there: &[&str], d: Dialect| {
@@ -17771,6 +17775,9 @@ mod tests {
             ["  0 makes table audit_log", "  1 makes view v", "  2 makes function f", "  3 makes event e"]
         );
         assert!(mysql("create procedure f() select 1|create table Audit_Log (id int)|create trigger t before insert on users for each row insert into audit_log values (1)").is_empty());
+        // A path is its own function's or file's alone.
+        assert_eq!(pg("create or replace function h() returns int language sql set search_path = '' as 'select 1'; create type audit.kind as enum ('a'); create table audit_log (id int)"), ["  0 makes type audit.kind", "  0 makes table public.audit_log"]);
+        assert_eq!(pg("set search_path = app; create table audit_log (id int)|create table audit_log (id int)"), ["  1 makes table public.audit_log"]);
         // What drops something else frees nothing.
         assert_eq!(pg("drop table changelog; drop table audit_log_old|create table audit_log (id int)"), ["  1 makes table public.audit_log"]);
         assert_eq!(made("create virtual table [Docs] using fts5(body)", &["table docs"], Dialect::Sqlite), ["  0 makes table docs"]);
