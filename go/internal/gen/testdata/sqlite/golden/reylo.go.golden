@@ -126,6 +126,16 @@ func reyloParseJSON[T any](src any) (T, error) {
 	return v, err
 }
 
+// reyloSQLiteBlob copies the driver's bytes. A zero-length BLOB can come as a nil
+// []byte, distinct from the untyped nil of SQL NULL.
+func reyloSQLiteBlob(src any) ([]byte, error) {
+	b, ok := src.([]byte)
+	if !ok {
+		return nil, fmt.Errorf("reylo: the driver gave %T where a BLOB was expected", src)
+	}
+	return append([]byte{}, b...), nil
+}
+
 // reyloScanFunc is a column's destination in a row's Scan that reads the driver's value itself.
 type reyloScanFunc func(src any) error
 
@@ -136,6 +146,24 @@ func reyloScanInto[T any](dst *T, read func(any) (T, error)) sql.Scanner {
 	return reyloScanFunc(func(src any) error {
 		if src == nil {
 			return fmt.Errorf("reylo: NULL read into %T, a column inferred never to be NULL", *dst)
+		}
+		v, err := read(src)
+		if err != nil {
+			return err
+		}
+		*dst = v
+		return nil
+	})
+}
+
+// reyloScanOrNil fills a field whose nil is the null, a slice or raw JSON, through a reader of the
+// driver's value.
+func reyloScanOrNil[T any](dst *T, read func(any) (T, error)) sql.Scanner {
+	return reyloScanFunc(func(src any) error {
+		if src == nil {
+			var zero T
+			*dst = zero
+			return nil
 		}
 		v, err := read(src)
 		if err != nil {

@@ -75,6 +75,16 @@ func reyloScanOrNil[T any](dst *T, read func(any) (T, error)) sql.Scanner {
 	})
 }
 `},
+	"reyloSQLiteBlob": {imports: []string{"fmt"}, src: `// reyloSQLiteBlob copies the driver's bytes. A zero-length BLOB can come as a nil
+// []byte, distinct from the untyped nil of SQL NULL.
+func reyloSQLiteBlob(src any) ([]byte, error) {
+	b, ok := src.([]byte)
+	if !ok {
+		return nil, fmt.Errorf("reylo: the driver gave %T where a BLOB was expected", src)
+	}
+	return append([]byte{}, b...), nil
+}
+`},
 	"reyloText": {imports: []string{"fmt"}, src: `// reyloText is the text a driver gives a value as.
 func reyloText(src any) (string, error) {
 	switch v := src.(type) {
