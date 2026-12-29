@@ -730,6 +730,19 @@ fn qualified(alias: &str, column: &str) -> String {
     if alias.is_empty() { column.to_string() } else { format!("{alias}.{column}") }
 }
 
+/// An operand of a SQLite AND, written so that no release drops the other one. The parser drops what
+/// stands beside an operand it reads as false: a written `0`, and from 3.52 a written value's
+/// `IS NULL`. Where that names an aggregate's only outer column, or on libSQL's 3.47 is itself an
+/// aggregate, the aggregate belongs to another query on one release than on the next, and the
+/// statement returns other rows. No release drops anything beside a comparison.
+fn kept(operand: String) -> String {
+    let read_as_false = match operand.strip_suffix(" IS NULL") {
+        Some(value) => value.parse::<f64>().is_ok() || value.strip_prefix('X').unwrap_or(value).strip_prefix('\'').and_then(|v| v.strip_suffix('\'')).is_some_and(|v| !v.contains('\'')),
+        None => operand == "0",
+    };
+    if read_as_false { format!("({operand}) = 1") } else { operand }
+}
+
 /// Fills `{0}`, `{1}`… of a template.
 fn fill(template: &str, args: &[String]) -> String {
     let mut out = template.to_string();
@@ -1026,7 +1039,10 @@ impl<'d> Gen<'d> {
                 let a = self.expr(s, cx, depth + 1);
                 if self.d.chance(50) { format!("{a} IS NULL") } else { format!("{a} IS NOT NULL") }
             }
-            2 => format!("({} AND {})", self.condition(cx, depth + 1), self.condition(cx, depth + 1)),
+            2 => {
+                let (l, r) = (self.condition(cx, depth + 1), self.condition(cx, depth + 1));
+                if self.dialect == Dialect::Sqlite { format!("({} AND {})", kept(l), kept(r)) } else { format!("({l} AND {r})") }
+            }
             3 => format!("({} OR {})", self.condition(cx, depth + 1), self.condition(cx, depth + 1)),
             4 => format!("NOT ({})", self.condition(cx, depth + 1)),
             5 => {
@@ -1980,6 +1996,37 @@ mod tests {
                 let given: rusqlite::types::Value = db.query_row(&sql, [], |r| r.get(0)).unwrap_or_else(|e| panic!("{sql}: {e}"));
                 assert!(!matches!(given, rusqlite::types::Value::Real(x) if x.is_infinite()), "{sql}");
             }
+        }
+    }
+
+    #[test]
+    fn a_sqlite_and_keeps_both_operands_on_every_release() {
+        use crate::seed::SqliteDb;
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
+        let libsql = crate::libsql::Connection::open(std::path::Path::new(":memory:")).unwrap();
+        // Each statement's rows on SQLite, then on libSQL.
+        let read = |sql: String| {
+            [&sqlite as &dyn SqliteDb, &libsql].map(|db| {
+                let mut rows = Vec::new();
+                db.each_row(&sql, &[], &mut |row| rows.push(row.to_vec())).unwrap_or_else(|e| panic!("{sql}: {e}"));
+                rows
+            })
+        };
+        for db in [&sqlite as &dyn SqliteDb, &libsql] {
+            db.run_batch("CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1), (2); CREATE TABLE e (a INTEGER)").unwrap();
+        }
+        let outer = |operand: &str| read(format!("SELECT (SELECT count(t.a AND {operand}) FROM (SELECT 1)) FROM t"));
+        let aggregate = |operand: &str| read(format!("SELECT count(*) AND {operand} FROM e"));
+        for operand in ["0", "7 IS NULL", "-2.5 IS NULL", "'' IS NULL", "'b,c' IS NULL", "X'0102' IS NULL"] {
+            let [a, b] = if operand == "0" { aggregate(operand) } else { outer(operand) };
+            assert_ne!(a, b, "{operand}: both releases read it alike, so it needs no other form");
+            let written = kept(operand.to_string());
+            for [a, b] in [outer(&written), aggregate(&written)] {
+                assert_eq!((a.len(), &a), (1, &b), "{written}");
+            }
+        }
+        for operand in ["1", "NULL IS NULL", "a1.c0 IS NULL", "'a' IS NOT NULL", "('a' || 'b') IS NULL", "'a' = 'b' IS NULL"] {
+            assert_eq!(kept(operand.to_string()), operand);
         }
     }
 
