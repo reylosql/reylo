@@ -5,6 +5,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -69,6 +70,8 @@ func (q JSONValuesQuery) Queue(b *pgx.Batch) *Queued[*JSONValuesRow] {
 }
 
 func scanJSONValuesRow(row pgx.CollectableRow) (r JSONValuesRow, err error) {
-	err = row.Scan(reyloScanInto(&r.Doc, reyloParseJSON[JSONValuesDoc]), &r.Name, &r.Label)
+	if err = row.Scan(reyloScanInto(&r.Doc, reyloParseJSON[JSONValuesDoc]), &r.Name, &r.Label); err != nil {
+		err = fmt.Errorf("json_values.sql: %w", err)
+	}
 	return
 }

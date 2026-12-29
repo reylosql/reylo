@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -168,5 +169,12 @@ func TestPgx(t *testing.T) {
 		if u, err := (pgdb.GetUserQuery{ID: more[i].ID}).Run(ctx, pool); err != nil || u == nil || !u.CreatedAt.Equal(want) {
 			t.Fatalf("user %d's created_at %v %v, want %v", i, u, err, want)
 		}
+	}
+	// A value the row's type can't hold is an error that names the statement and the column.
+	if _, err := pool.Exec(ctx, "update users set created_at = 'infinity' where id = $1", more[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (pgdb.GetUserQuery{ID: more[0].ID}).Run(ctx, pool); err == nil || !strings.HasPrefix(err.Error(), "get_user.sql: ") || !strings.Contains(err.Error(), "created_at") {
+		t.Fatalf("an infinite created_at %v", err)
 	}
 }

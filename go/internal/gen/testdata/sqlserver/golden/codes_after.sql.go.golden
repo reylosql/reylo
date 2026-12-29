@@ -5,6 +5,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"iter"
 	"time"
 )
@@ -37,6 +38,8 @@ func (q CodesAfterQuery) All(ctx context.Context, db DBTX) iter.Seq2[CodesAfterR
 }
 
 func scanCodesAfterRow(rows *sql.Rows) (r CodesAfterRow, err error) {
-	err = rows.Scan(&r.ID, reyloScanInto(&r.At, reyloParseWallClock))
+	if err = rows.Scan(&r.ID, reyloScanInto(&r.At, reyloParseWallClock)); err != nil {
+		err = fmt.Errorf("codes_after.sql: %w", err)
+	}
 	return
 }
