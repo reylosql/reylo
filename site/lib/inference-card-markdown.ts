@@ -1,7 +1,6 @@
 import { toAgentMarkdown } from 'darjeeling/remark-sections';
-import { compactRustTypes, hashOf, INFERENCE_CARD, nativeText, readInferenceCaptures, readModules, type Dialect, type InferenceCaptures, type Modules } from './remark-mapper.ts';
+import { compactRustTypes, DIALECT_NAME, hashOf, INFERENCE_CARD, nativeText, readInferenceCaptures, readModules, type Dialect, type InferenceCaptures, type Modules } from './remark-mapper.ts';
 import { stripRustHoverDirectives } from './rust-hovers.ts';
-import { DIALECTS } from './dialects.ts';
 import { readQueryModule } from '../../src/query-module.ts';
 import { formatType, resultType } from '../../src/type-format.ts';
 import { NO_PARAMS } from '../../src/query-module.ts';
@@ -19,7 +18,7 @@ const COMPARE_PANE = /<CompareCardPane\b([^>]*)>([\s\S]*?)<\/CompareCardPane>/g;
 const CARD_ROW = /<InferenceCardRow\b([^>]*)>([\s\S]*?)<\/InferenceCardRow>/g;
 const FENCE = /^```sql([^\n]*)\n([\s\S]*?)\n```$/gm;
 const metaOf = (meta: string, name: string) => new RegExp(`(?:^|\\s)${name}="([^"]*)"`).exec(meta)?.[1];
-const ALL = DIALECTS.map((d) => d.toLowerCase() as Dialect);
+const ALL = Object.keys(DIALECT_NAME) as Dialect[];
 
 /** A card's source as Markdown with its types, or the source as it is where a module is missing. */
 function cardMarkdown(attrs: string, body: string, modules: Modules, captures: InferenceCaptures): string {
@@ -27,7 +26,7 @@ function cardMarkdown(attrs: string, body: string, modules: Modules, captures: I
   const schemas = new Map<string, string>();
   const statements = new Map<Dialect, { name: string; text: string }>();
   for (const [, meta = '', text = ''] of body.matchAll(FENCE)) {
-    const dialect = metaOf(meta, 'dialect') ?? 'all';
+    const dialect = metaOf(meta, 'dialect') ?? 'postgres'; // the page's own default (lib/remark-mapper.ts)
     const dialects = dialect === 'all' ? ALL : (dialect.split(',').map((d) => d.trim()) as Dialect[]);
     if (/(?:^|\s)schema(?:\s|$)/.test(meta)) for (const d of dialects) schemas.set(d, text);
     else {
@@ -36,8 +35,7 @@ function cardMarkdown(attrs: string, body: string, modules: Modules, captures: I
       if (name) for (const d of dialects) statements.set(d, { name, text: d === 'sqlserver' && dialects.length > 1 ? nativeText(text) : text });
     }
   }
-  const name = (d: Dialect) => DIALECTS.find((n) => n.toLowerCase() === d)!;
-  const label = (dialects: Dialect[]) => dialects.map(name).join(', ').replace(/, ([^,]+)$/, ' and $1');
+  const label = (dialects: Dialect[]) => dialects.map((d) => DIALECT_NAME[d]).join(', ').replace(/, ([^,]+)$/, ' and $1');
   // Each dialect's schema, then its query with its types; dialects that read the same share one.
   const shown = ALL.filter((d) => statements.has(d));
   const parts: { dialects: Dialect[]; text: string }[] = [];
@@ -77,7 +75,7 @@ function cardMarkdown(attrs: string, body: string, modules: Modules, captures: I
   }
   const withSchema = shown.filter((d) => schemas.has(d));
   const oneSchema = new Set(withSchema.map((d) => schemas.get(d))).size === 1;
-  const schemaText = withSchema.map((d) => `\`\`\`sql\n-- Schema${oneSchema && withSchema.length === shown.length ? '' : ` (${name(d)})`}\n${schemas.get(d)}\n\`\`\``).slice(0, oneSchema ? 1 : undefined);
+  const schemaText = withSchema.map((d) => `\`\`\`sql\n-- Schema${oneSchema && withSchema.length === shown.length ? '' : ` (${DIALECT_NAME[d]})`}\n${schemas.get(d)}\n\`\`\``).slice(0, oneSchema ? 1 : undefined);
   const omitDialectHeading = (parts.length === 1 && parts[0]!.dialects.length === ALL.length) || (fixedLang !== undefined && shown.length === 1);
   const typed = parts.map((p) => (omitDialectHeading ? p.text : `${label(p.dialects)}:\n\n${p.text}`));
   return [...schemaText, ...typed].join('\n\n');
