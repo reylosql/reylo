@@ -5,6 +5,8 @@ priv const SCHEMA: str = r#"create table customers (id integer primary key, emai
 create table orders (id integer primary key, customer_id integer not null references customers (id), total real not null, paid integer not null default 0, placed_at text not null default current_timestamp);
 insert into customers (email, name, tier) values ('ada@example.com', 'Ada', 'pro'), ('bob@example.com', 'Bob', 'free');
 insert into orders (customer_id, total, paid) values (1, 19.5, 1), (1, 4.25, 0);
+create table visits (id integer primary key, at datetime not null default current_timestamp, day date, seen timestamptz);
+insert into visits values (1, '2026-01-02 03:04:05', '2026-01-02', '2026-01-02T03:04:05Z'), (2, 1767323045, null, null);
 "#
 
 test "SQLite queries read and write" {
@@ -28,6 +30,12 @@ test "SQLite queries read and write" {
         assert shop.queries.set_tier(tier: ada.tier, id: 2)? == 1
         let added = try { shop.queries.add_orders(orders: [.{ customer_id: 2, total: 1.5, paid: .None }, .{ customer_id: 2, total: 2.5, paid: .Some(1) }])? }
         assert added == .Ok(2)
+        // A column declared a date reads as one, and a number in it is refused.
+        let .Some(visit) = shop.queries.get_visit(id: 1)? else { assert false; return }
+        assert "${visit.at}" == "2026-01-02T03:04:05"
+        assert visit.day == .Some(std.time.parse_date("2026-01-02")?)
+        assert visit.seen == .Some(std.time.parse_rfc3339("2026-01-02T03:04:05Z")?)
+        assert (try { shop.queries.get_visit(id: 2)? }) is .Err(.Decode)
         let .Some(full) = shop.queries.order_with_customer(id: 1)? else { assert false; return }
         assert full.customer.name == "Ada"
         assert full.customer.tier == .Pro

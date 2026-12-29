@@ -72,6 +72,9 @@ pub struct ProjectSettings<M: Default + PartialEq> {
     /// How the importer represents values in JavaScript and TypeScript.
     #[serde(default, skip_serializing_if = "Js::is_empty")]
     pub js: Js,
+    /// How `reylo generate:blood` represents values in Blood.
+    #[serde(default, skip_serializing_if = "Blood::is_empty")]
+    pub blood: Blood,
     /// Reylo Migrate's settings.
     #[serde(default, skip_serializing_if = "is_default")]
     pub migrate: M,
@@ -336,6 +339,72 @@ impl Codecs {
     fn is_empty(&self) -> bool {
         *self == Codecs::default()
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Blood {
+    #[serde(default, skip_serializing_if = "BloodCodecs::is_empty")]
+    pub codecs: BloodCodecs,
+}
+
+impl Blood {
+    pub fn is_empty(&self) -> bool {
+        self.codecs.is_empty()
+    }
+}
+
+/// The Blood type of each family of values, named as Blood names it. `str` is the text the database
+/// writes, which holds the values the other type refuses: an infinite date, `24:00:00`, a NaN.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BloodCodecs {
+    /// Postgres's `numeric`. Unset, `decimal.Decimal` where the column's precision fits its 28
+    /// digits and `str` where it does not; set to it, every `numeric`, refusing a longer value.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub decimal: Option<BloodDecimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub date: Option<BloodDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub time: Option<BloodTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub datetime: Option<BloodDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub instant: Option<BloodInstant>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub uuid: Option<BloodUuid>,
+    /// JSON whose shape Reylo does not know. A known shape is a struct either way.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub json: Option<BloodJson>,
+}
+
+impl BloodCodecs {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A family's two types: Blood's own, by its name, and `str`.
+macro_rules! blood_codec {
+    ($($name:ident = $ty:literal),* $(,)?) => {$(
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+        pub enum $name {
+            #[serde(rename = $ty)]
+            Typed,
+            #[serde(rename = "str")]
+            Text,
+        }
+    )*};
+}
+
+blood_codec! {
+    BloodDecimal = "decimal.Decimal",
+    BloodDate = "std.time.Date",
+    BloodTime = "std.time.TimeOfDay",
+    BloodDateTime = "std.time.DateTime",
+    BloodInstant = "std.time.Timestamp",
+    BloodUuid = "std.Uuid",
+    BloodJson = "std.json.Value",
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -1108,6 +1177,11 @@ mod tests {
         );
         // A default spelled out is a setting like any other; an empty section reads back as none.
         assert_eq!(serde_json::to_value(parse("js:\n  codecs:\n    set: Set\n    bytes: Uint8Array\n").unwrap()).unwrap(), serde_json::json!({ "js": { "codecs": { "set": "Set", "bytes": "Uint8Array" } } }));
+        let blood = parse("blood:\n  codecs:\n    decimal: decimal.Decimal\n    instant: str\n").unwrap();
+        assert_eq!(serde_json::to_value(&blood).unwrap(), serde_json::json!({ "blood": { "codecs": { "decimal": "decimal.Decimal", "instant": "str" } } }));
+        for refused in ["blood:\n  codecs:\n    decimal: f64\n", "blood:\n  codecs:\n    bytes: str\n", "blood:\n  codec: {}\n"] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
         assert_eq!(serde_json::to_value(parse("js:\n  codecs: {}\n").unwrap()).unwrap(), serde_json::json!({}));
         // The drivers a query's module held were named there once.
         assert_eq!(parse("js:\n  drivers: [d1, node:sqlite]\n").unwrap_err().message, "unknown field `drivers`: a query runs on the adapter its app imports, such as reylo/adapters/pg, so a bundle holds that driver's code alone; delete it");

@@ -1,0 +1,40 @@
+namespace codecs.tests
+
+priv struct NoDatabase { say: str }
+
+priv fn url() -> str needs { std.sys.Env } fails { NoDatabase } {
+    let .Some(url) = std.sys.Env.var("CODECS_URL") else { fail NoDatabase { say: "set CODECS_URL, as run.sh does" } }
+    url
+}
+
+test "text holds what Blood's own types refuse" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("truncate readings")?
+            let id = "0190d8c4-5b1c-7c3e-9b1a-1d2e3f405060"
+            let given = codecs.queries.AddReadingParams {
+                id: id.clone(), day: "infinity", clock: "24:00:00", civil: "12026-01-02 03:04:05", at: "-infinity",
+                total: decimal.Decimal.parse_exact("12345678901234567890.123456")?, price: .None,
+                meta: r#"{"n": 12345678901234567890.5}"#, embedding: [1.0, -0.5, 0.25],
+            }
+            assert codecs.queries.add_reading(given)? == 1
+            let .Some(row) = codecs.queries.find_reading(id: id)? else { assert false; return }
+            assert row.id == id
+            assert row.day == "infinity"
+            assert row.clock == "24:00:00"
+            assert row.civil == "12026-01-02 03:04:05"
+            assert row.at == "-infinity"
+            assert row.total.to_str() == "12345678901234567890.123456"
+            assert row.price is .None
+            assert row.meta == r#"{"n": 12345678901234567890.5}"#
+            assert row.embedding == given.embedding
+            // A decimal longer than Blood's 28 digits is refused, never rounded.
+            sql.exec_script("update readings set total = 1234567890123456789012345678901234567890")?
+            assert (try { codecs.queries.find_reading(id: id)? }) is .Err(.Decode)
+            sql.exec_script("update readings set total = 'NaN'")?
+            assert (try { codecs.queries.find_reading(id: id)? }) is .Err(.Decode)
+        }
+    }
+}

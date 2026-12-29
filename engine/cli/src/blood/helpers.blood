@@ -48,34 +48,53 @@ priv fn reylo_time(v: sql.Val) -> std.time.TimeOfDay fails { sql.Error } {
 /// Postgres separates a timestamp's date and time with a space.
 priv fn reylo_datetime(v: sql.Val) -> std.time.DateTime fails { sql.Error } {
     let s = reylo_text(v)?
-    if s.len() < 19 { fail sql.Error.Decode }
+    if s.len() < 19 || !(s[10..11] == " " || s[10..11] == "T") { fail sql.Error.Decode }
     let date = try { std.time.parse_date(s[0..10])? } catch { std.Malformed { .. } => fail sql.Error.Decode }
     std.time.DateTime { date, time: reylo_clock(s[11..s.len()])? }
 }
 
-/// Postgres writes an offset as `+00`, `+05:30` or, before standard time, `-07:52:58`.
+/// Postgres writes an offset as `+00`, `+05:30` or, before standard time, `-07:52:58`. SQLite's
+/// own functions write none, for UTC.
 priv fn reylo_timestamp(v: sql.Val) -> std.time.Timestamp fails { sql.Error } {
     let s = reylo_text(v)?
     let b: [u8] = s
     let n = b.len()
-    if n < 22 { fail sql.Error.Decode }
-    let cut = n
-    for i in 19..n { if b[i] == '+' || b[i] == '-' { cut = i } }
-    if cut == n { fail sql.Error.Decode }
+    if n < 19 || !(b[10] == ' ' || b[10] == 'T') { fail sql.Error.Decode }
+    let cut = if b[n - 1] == 'Z' { n - 1 } else { n }
+    for i in 19..cut { if b[i] == '+' || b[i] == '-' { cut = i } }
     let offset: i64 = 0
-    let unit: i64 = 3600
-    let zone = s[cut + 1..n].clone()
-    for part in zone.split(":") {
-        let v = try { std.num.parse_i64(part)? } catch { _ => fail sql.Error.Decode }
-        offset += v * unit
-        unit = unit / 60
+    if cut < n && b[cut] != 'Z' {
+        let zone = s[cut + 1..n].clone()
+        let unit: i64 = 3600
+        for part in zone.split(":") {
+            let v = try { std.num.parse_i64(part)? } catch { _ => fail sql.Error.Decode }
+            offset += v * unit
+            unit = unit / 60
+        }
+        if b[cut] == '-' { offset = 0 - offset }
     }
-    if b[cut] == '-' { offset = 0 - offset }
     try {
         let local = std.time.parse_rfc3339("${s[0..10]}T${s[11..cut]}Z")?
         std.time.Timestamp { ns: local.ns.checked_sub(offset * 1000000000)? }
     } catch { _ => fail sql.Error.Decode }
 }
+
+/// A pgvector value, as `[1,2.5]`.
+priv fn reylo_vector(v: sql.Val) -> Vec<f32> fails { sql.Error } {
+    let s = reylo_text(v)?
+    let n = s.len()
+    if n < 2 || s[0..1] != "[" || s[n - 1..n] != "]" { fail sql.Error.Decode }
+    let inner = s[1..n - 1].clone()
+    let out: Vec<f32> = []
+    if inner == "" { return out }
+    for part in inner.split(",") {
+        let f = try { std.num.parse_f64(part)? } catch { _ => fail sql.Error.Decode }
+        out.push(f.to_f32())
+    }
+    out
+}
+
+priv fn reylo_vector_text(v: Vec<f32>) -> str { "[${std.text.join(["$f" for f in v], ",")}]" }
 
 /// The elements of a one-dimensional Postgres array, each null or its text.
 priv fn reylo_elements(v: sql.Val) -> Vec<sql.Val> fails { sql.Error } {

@@ -1,0 +1,10 @@
+# Every family as the text the database writes, but for decimals, which are all one type.
+blood:
+  codecs:
+    decimal: decimal.Decimal
+    date: str
+    time: str
+    datetime: str
+    instant: str
+    uuid: str
+    json: str

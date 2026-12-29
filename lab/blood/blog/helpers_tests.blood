@@ -9,6 +9,10 @@ test "timestamps read as Postgres writes them" {
     assert ns("1969-12-31 16:00:00-08") == 0
     assert ns("1969-12-31 16:07:02-07:52:58") == 0
     assert ns("infinity") == -1
+    // SQLite's own functions write UTC with no offset, and a number is no timestamp.
+    assert ns("1970-01-01 00:00:01") == 1000000000
+    assert ns("1970-01-01T00:00:01.5Z") == 1500000000
+    assert ns("1767323045") == -1
 }
 
 test "dates and times" {

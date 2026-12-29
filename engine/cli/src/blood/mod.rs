@@ -13,6 +13,7 @@ use crate::generate::{self, Runner};
 use crate::ts_module::place;
 use crate::ts_packages::{normalize_path, relative_posix};
 use crate::typescript::{export_name, items, leading_comment};
+use reylo_engine_core::config::BloodCodecs;
 use reylo_engine_core::dialect::Dialect;
 use reylo_migrate::commands::paint;
 use serde_json::Value;
@@ -157,6 +158,7 @@ async fn module(inputs: &[String], base: &Path, url: Option<String>, namespace: 
             if !refused.is_empty() {
                 return Err(refused);
             }
+            module.codecs = project.config.blood.codecs;
             let about = leading_comment(&sql, dialect).prose;
             module.query(dialect, name, &relative_posix(&project.root, file), &about, &analysis).map_err(|why| vec![format!("{shown}: {why}")])
         })
@@ -179,6 +181,8 @@ struct Module {
     defined: BTreeMap<String, String>,
     /// The types the query being written defines, in order.
     own: Vec<String>,
+    /// The types that query's project picks, `blood.codecs` in its project file.
+    codecs: BloodCodecs,
 }
 
 impl Module {
