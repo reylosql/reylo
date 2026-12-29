@@ -119,7 +119,7 @@ const reyloItems: PageListItem[] = [
   ...(SHOW_GO ? [{ title: 'Usage with Go', href: '/docs/go', badge: 'Preview' }] : []),
   { title: 'LSP', href: '/docs/lsp' },
   { title: 'Linting', href: '/docs/linting' },
-  { title: 'Codegen', href: '/docs/codegen' },
+  { title: 'Generators', href: '/docs/codegen' },
   { title: 'CLI', href: '/docs/reylo/cli' },
   { title: 'Configuration', href: '/docs/configuration', chip: '.reylo.yaml' },
   {
