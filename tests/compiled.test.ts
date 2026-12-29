@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import { sqlModule } from "../src/loader.ts";
 import { defineQuery } from "../src/index.ts";
 import { nativeBinary } from "../src/native.ts";
+import { queryModuleAt } from "../src/query-module.ts";
 import { declarations, driver, DRIVERS, handWritten, pgLive, mysqlLive, MODULE, plain, postgresDatabase, closeSessions, mysqlAccount, mysqlDatabase, ROOT } from "./helpers.ts";
 import { on, type AnyQuery } from "./run.ts";
 
@@ -1263,6 +1264,38 @@ function tscProject(setup: string | undefined, files: Record<string, string>, ur
   };
   return { root, db, tsc };
 }
+
+test("a module that names Temporal's types brings the lib that declares them, but in a project that may declare its own, and says where each copy of its row type starts", { skip: pgLive }, async () => {
+  const at = "at: Temporal.Instant", half = "v: Float16Array";
+  for (const row of [`{ ${at} }`, `{ ${half} }`, `{ ${at}; ${half} }`, "{ id: number }"]) {
+    for (const ownTemporal of [false, true]) {
+      const { text, rows } = queryModuleAt({ fileName: "q.sql", params: "{ id: number }", row, cardinality: "one", dialect: "postgres", queryError: "QueryError", doc: "", ownTemporal });
+      assert.deepEqual(rows.map((start) => text.startsWith(row, start)), [true, true], row);
+      assert.equal(text.includes("esnext.temporal"), row.includes(at) && !ownTemporal);
+      assert.equal(text.includes("es2025.float16"), row.includes(half));
+    }
+  }
+  const { url, drop } = await postgresDatabase("reylo_libs", "create table events (id int primary key, at timestamptz not null)");
+  try {
+    const { root, tsc } = tscProject(undefined, {
+      ".reylo.yaml": "js:\n  codecs:\n    instant: Temporal.Instant\n",
+      "get_event.sql": "select at from events where id = :id\n",
+      "main.ts": `import { type Row } from "./get_event.sql";\ndeclare const row: Row;\nexport const wrong: number = row.at;\n`,
+    }, url);
+    const config = JSON.parse(readFileSync(join(root, "tsconfig.json"), "utf8"));
+    writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ ...config, compilerOptions: { ...config.compilerOptions, lib: ["es2024"] } }));
+    assert.deepEqual(tsc(), ["main.ts(3,14): error TS2322: Type 'Instant' is not assignable to type 'number'."]);
+    // One with temporal-spec installed, whose global types would clash with the lib's, takes its own.
+    mkdirSync(join(root, "node_modules", "temporal-spec"));
+    writeFileSync(join(root, "node_modules", "temporal-spec", "package.json"), JSON.stringify({ name: "temporal-spec", version: "1.0.1" }));
+    writeFileSync(join(root, "own.ts"), "export {};\ndeclare global { namespace Temporal { class Instant { own: true } } }\n");
+    writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ ...config, include: ["main.ts", "own.ts"], compilerOptions: { ...config.compilerOptions, lib: ["es2024"] } }));
+    assert.deepEqual(tsc(), ["main.ts(3,14): error TS2322: Type 'Instant' is not assignable to type 'number'."]);
+  } finally {
+    await closeSessions();
+    await drop();
+  }
+});
 
 test("SQLite: an error in a .sql file leaves the project's type errors in tsc's output", () => {
   const files = {

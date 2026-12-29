@@ -327,6 +327,10 @@ pub struct Codecs {
     /// An instant: Postgres's `timestamptz`.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub instant: Option<InstantCodec>,
+    /// A date and time of day with its offset: SQL Server's `datetimeoffset`. A
+    /// `Temporal.ZonedDateTime` has that offset as its time zone.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub zoned_datetime: Option<ZonedDateTimeCodec>,
     /// A duration: Postgres's `interval`, MySQL's `TIME`. A
     /// `Temporal.Duration` refuses one whose parts differ in sign, which it cannot hold.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
@@ -343,7 +347,8 @@ pub struct Codecs {
     /// `GeoJSON` is a GeoJSON geometry, with its SRID as an `srid` member.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub geometry: Option<GeometryCodec>,
-    /// A network address: Postgres's `inet` and `cidr`. `ip-address` is that library's
+    /// A network address: Postgres's `inet` and `cidr`, and ClickHouse's `IPv4` and `IPv6`, its
+    /// text by default. `ip-address` is that library's
     /// `Address4` or `Address6`, from the app's own install.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub inet: Option<InetCodec>,
@@ -409,6 +414,14 @@ pub enum InstantCodec {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum ZonedDateTimeCodec {
+    #[serde(rename = "string")]
+    String,
+    #[serde(rename = "Temporal.ZonedDateTime")]
+    Temporal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum DurationCodec {
     #[serde(rename = "string")]
     String,
@@ -424,6 +437,7 @@ pub enum SetCodec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum VectorCodec {
+    Array,
     TypedArray,
 }
 
@@ -435,6 +449,8 @@ pub enum GeometryCodec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum InetCodec {
+    #[serde(rename = "string")]
+    String,
     #[serde(rename = "ip-address")]
     IpAddress,
 }
@@ -1204,8 +1220,11 @@ mod tests {
         let p = parse("js:\n  codecs:\n    vector: TypedArray\n    geometry: GeoJSON\n    inet: ip-address\n").unwrap();
         assert_eq!((p.js.codecs.vector, p.js.codecs.geometry, p.js.codecs.inet), (Some(VectorCodec::TypedArray), Some(GeometryCodec::GeoJson), Some(InetCodec::IpAddress)));
         assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({ "js": { "codecs": { "vector": "TypedArray", "geometry": "GeoJSON", "inet": "ip-address" } } }));
+        // Every family names its default too, but a geometry, whose default is its database's own encoding.
+        let p = parse("js:\n  codecs:\n    vector: Array\n    inet: string\n    zoned_datetime: Temporal.ZonedDateTime\n").unwrap();
+        assert_eq!((p.js.codecs.vector, p.js.codecs.inet, p.js.codecs.zoned_datetime), (Some(VectorCodec::Array), Some(InetCodec::String), Some(ZonedDateTimeCodec::Temporal)));
         let e = parse("js:\n  codecs:\n    vector: Float32Array\n").unwrap_err();
-        assert!(e.message.contains("unknown variant `Float32Array`, expected `TypedArray`"), "{}", e.message);
+        assert!(e.message.contains("unknown variant `Float32Array`, expected `Array` or `TypedArray`"), "{}", e.message);
         let e = parse("js:\n  codecs:\n    decimal: Decimal\n").unwrap_err();
         assert!(e.message.contains("unknown variant `Decimal`, expected one of `string`, `number`, `decimal.js`, `bignumber.js`, `big.js`"), "{}", e.message);
         let e = parse("js:\n  codecs:\n    instant: Date\n").unwrap_err();
