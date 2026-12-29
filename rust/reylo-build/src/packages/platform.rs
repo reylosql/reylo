@@ -7,7 +7,7 @@ use syn::{Expr, Lit};
 
 /// Only the direct dependencies, from Cargo's own feature resolver. A fresh project may
 /// not have a lockfile or the sources yet; then use the declarations and rustc's cfgs.
-pub(super) fn resolved(own: &serde_json::Value, edges: &str) -> Option<crate::Features> {
+pub(super) fn resolved(own: &serde_json::Value, edges: &str) -> Option<crate::Enabled> {
     let manifest = own["manifest_path"].as_str()?;
     // A workspace root's manifest alone selects the default members, not necessarily the root.
     let package = own["id"].as_str()?;
@@ -20,9 +20,9 @@ pub(super) fn resolved(own: &serde_json::Value, edges: &str) -> Option<crate::Fe
     }
     let text = std::str::from_utf8(&output.stdout).ok()?;
     // A resolved graph can legitimately have no reylo on this platform.
-    let Some(dep) = text.lines().skip(1).find(|s| s.starts_with("reylo v")) else { return Some(crate::Features::default()) };
+    let Some(dep) = text.lines().skip(1).find(|s| s.starts_with("reylo v")) else { return Some(crate::Enabled::default()) };
     let (_, features) = dep.rsplit_once('|')?;
-    Some(super::selected_features(&features.split(',').collect::<Vec<_>>()))
+    Some(crate::Enabled::named(&features.split(',').collect::<Vec<_>>()))
 }
 
 // Without a frozen graph, the host is a safe default only if Cargo has no config
@@ -35,7 +35,7 @@ fn has_config() -> bool {
     })
 }
 
-pub(super) struct Target {
+pub(crate) struct Target {
     triple: String,
     // None in a build script: Cargo already supplies the target's cfgs, including rustflags.
     cfg: Option<Vec<String>>,

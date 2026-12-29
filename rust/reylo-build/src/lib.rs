@@ -29,6 +29,11 @@ mod names;
 mod types;
 #[cfg(feature = "analyze")]
 mod cache;
+/// The crates a package's own manifest turns on. A macro needs less of it than the generator does.
+#[cfg(feature = "analyze")]
+#[cfg_attr(not(feature = "generate"), allow(dead_code))]
+#[doc(hidden)]
+pub mod packages;
 
 /// A statement's analysis, from the project's database or `reylo/.cache/`.
 #[cfg(feature = "analyze")]
@@ -203,12 +208,90 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
     Features::from(options).module(dialect, analysis, span, overrides, shared)
 }
 
-/// A crate's resolved Cargo features.
+/// The crates a module uses, one for each family of values.
 #[doc(hidden)]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Features {
     pub options: Options,
     pub jiff: bool,
+}
+
+/// Every crate `reylo`'s features turn on. Several may hold one family, since Cargo merges the features
+/// every crate in a build asks for: [`Enabled::features`] picks between them.
+#[doc(hidden)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Enabled(u16);
+
+impl Enabled {
+    const NAMES: [&'static str; 12] = ["jiff", "chrono", "time", "uuid", "rust_decimal", "bigdecimal", "pgvector", "ipnetwork", "ipnet", "mac_address", "bit-vec", "sqlx_0_8"];
+
+    /// The crates of the features `on`; any other feature names none.
+    pub fn named(on: &[&str]) -> Enabled {
+        Enabled(Self::NAMES.iter().enumerate().filter(|(_, name)| on.contains(name)).fold(0, |bits, (i, _)| bits | 1 << i))
+    }
+
+    fn has(self, name: &str) -> bool {
+        Self::NAMES.iter().position(|n| *n == name).is_some_and(|i| self.0 & 1 << i != 0)
+    }
+
+    #[cfg(feature = "analyze")]
+    fn or(self, other: Enabled) -> Enabled {
+        Enabled(self.0 | other.0)
+    }
+
+    /// The crates that hold one kind of value, the one a module prefers first, as sqlx's own macros
+    /// prefer `rust_decimal` and `ipnetwork`.
+    const DATES: &'static [&'static str] = &["jiff", "chrono", "time"];
+    const DECIMALS: &'static [&'static str] = &["rust_decimal", "bigdecimal"];
+    const NETWORKS: &'static [&'static str] = &["ipnetwork", "ipnet"];
+    const FAMILIES: [&'static [&'static str]; 3] = [Self::DATES, Self::DECIMALS, Self::NETWORKS];
+
+    fn first(self, family: &[&'static str]) -> Option<&'static str> {
+        family.iter().copied().find(|name| self.has(name))
+    }
+
+    /// Whether two crates of one family are on, one of which another crate in the build may have turned on.
+    pub fn ambiguous(self) -> bool {
+        Self::FAMILIES.iter().any(|family| family.iter().filter(|name| self.has(name)).count() > 1)
+    }
+
+    /// These without the families whose crate would be another with some of `possible` on too.
+    #[cfg(feature = "analyze")]
+    pub(crate) fn settled(self, possible: Enabled) -> Enabled {
+        let possible = self.or(possible);
+        let unsettled: Vec<&str> = Self::FAMILIES.iter().filter(|family| self.first(family) != possible.first(family)).flat_map(|family| family.iter().copied()).collect();
+        Enabled(self.0 & !Enabled::named(&unsettled).0)
+    }
+
+    /// These, with `other`'s crates for each family none of these holds.
+    #[cfg(feature = "analyze")]
+    pub(crate) fn filled(self, other: Enabled) -> Enabled {
+        let missing: Vec<&str> = Self::FAMILIES.iter().filter(|family| self.first(family).is_none()).flat_map(|family| family.iter().copied()).collect();
+        self.or(Enabled(other.0 & Enabled::named(&missing).0))
+    }
+
+    /// The crate a module uses for each kind of value, of those on in the build: the first the crate
+    /// itself turns on, `own`, so that its types stay the same whatever else is built with it, else the
+    /// first that is on.
+    pub fn features(self, own: Enabled) -> Features {
+        let pick = |family: &[&'static str]| own.first(family).filter(|name| self.has(name)).or_else(|| self.first(family));
+        let dates = pick(Self::DATES);
+        let options = Options {
+            dates: match dates {
+                Some("chrono") => Some(Dates::Chrono),
+                Some("time") => Some(Dates::Time),
+                _ => None,
+            },
+            uuid: self.has("uuid"),
+            decimals: pick(Self::DECIMALS).map(|name| if name == "bigdecimal" { Decimals::BigDecimal } else { Decimals::RustDecimal }),
+            pgvector: self.has("pgvector"),
+            networks: pick(Self::NETWORKS).map(|name| if name == "ipnet" { Networks::IpNet } else { Networks::IpNetwork }),
+            mac_address: self.has("mac_address"),
+            bit_vec: self.has("bit-vec"),
+            sqlx_0_8: self.has("sqlx_0_8"),
+        };
+        Features { options, jiff: dates == Some("jiff") }
+    }
 }
 
 impl From<Options> for Features {
@@ -544,11 +627,16 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         }
     };
     let decode = (!columns.is_empty()).then(|| {
+        let names = columns.iter().map(|c| &c.name);
+        // sqlx names a column it can't read by its place in the row.
         quote! {
             #[allow(clippy::useless_conversion)]
             fn __reylo_decode(row: &#db_row) -> ::core::result::Result<Row, ::reylo::sqlx::Error> {
-                #(#gets)*
-                ::core::result::Result::Ok(Row { #(#values,)* })
+                let read = || -> ::core::result::Result<Row, ::reylo::sqlx::Error> {
+                    #(#gets)*
+                    ::core::result::Result::Ok(Row { #(#values,)* })
+                };
+                read().map_err(|error| ::reylo::__private::named(error, &[#(#names),*]))
             }
         }
     });

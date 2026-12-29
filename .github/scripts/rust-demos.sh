@@ -75,6 +75,18 @@ fi
 grep -q 'does not exist (42P01)' "${RUNNER_TEMP:-/tmp}/empty.log" || { cat "${RUNNER_TEMP:-/tmp}/empty.log"; exit 1; }
 # Its refusals are cached too, newer than the analyses, which an offline build still reads.
 REYLO_OFFLINE=1 DATABASE_URL="$server/rust_demo_empty" REYLO_ANALYSIS_KEY=offline demo_fresh false
+# Its types are its own manifest's, chrono's, where another crate in the build turns on jiff too, and an
+# edit to that manifest or its workspace's expands the macros again.
+demo_beside_jiff() {
+  DATABASE_URL="$server/rust_demo" cargo build -q -p demo-reylo --features live,reylo/jiff --message-format=json |
+    jq -es --argjson fresh "$1" '[.[] | select(.reason == "compiler-artifact" and .target.name == "demo-reylo") | .fresh] == [$fresh]'
+}
+demo_beside_jiff false
+demo_beside_jiff true
+for manifest in rust/demo-reylo/Cargo.toml Cargo.toml; do
+  touch "$manifest"
+  demo_beside_jiff false
+done
 echo '::endgroup::'
 echo '::group::demo-docs, the docs site'"'"'s snippets'
 DATABASE_URL="$server/rust_docs" MIGRATE_URL="$server/rust_docs_migrate" cargo run -q -p demo-docs --features live
