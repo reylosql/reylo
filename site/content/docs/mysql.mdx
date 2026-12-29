@@ -566,7 +566,7 @@ Under `INSERT IGNORE`, or outside strict mode, MySQL stores `''` in an `ENUM` fo
 
 ### Vectors
 
-A `VECTOR`, new in MySQL 9, comes back as a `number[]` of 32-bit floats. A vector parameter takes a `number[]`, and rejects `NaN` and infinities before the query runs.
+A `VECTOR`, new in MySQL 9, comes back as a `number[]` of 32-bit floats. A vector parameter takes a `number[]`, and rejects `NaN` and infinities before the query runs. For a bulk insert, write the member as `vector(1536)` in [`::rows(…)`](/docs/typescript/inference#structured-parameters).
 
 <Pairs>
 

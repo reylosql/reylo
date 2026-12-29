@@ -373,6 +373,7 @@ fn own_check(p: &mut Pieces<'_>, t: &Value, dialect: Dialect) -> Option<String> 
     let name = match kind(t) {
         "json" => "checkJson",
         "enum" if kind(&t["type"]) == "string" => "checkLabel",
+        "array" if dialect == Dialect::Mysql && is_mysql_set(t) => "checkSet",
         "array" => {
             let element = &t["element"]["type"];
             if dialect != Dialect::Postgres || !column_kind(t, dialect).ends_with("[]") || holds_whole_arrays(t) || matches!(kind(element), "json" | "array") {
@@ -382,6 +383,8 @@ fn own_check(p: &mut Pieces<'_>, t: &Value, dialect: Dialect) -> Option<String> 
             return Some(p.call("checkArray", &[check]));
         }
         "uuid" => "checkUuid",
+        // A Postgres inet or cidr, an IPv4 or an IPv6 address, is its text.
+        "union" if dialect == Dialect::Postgres && column_kind(t, dialect) == "text" => "checkPlain",
         "enum" | "literal" | "union" | "struct" | "range" | "multirange" | "map" | "unknown" | "never" => return None,
         "integer" if dialect == Dialect::Sqlite || !t["bits"].is_null() => "checkInteger",
         _ => match column_kind(t, dialect).as_str() {
@@ -391,7 +394,8 @@ fn own_check(p: &mut Pieces<'_>, t: &Value, dialect: Dialect) -> Option<String> 
             "text" if kind(t) == "string" => "checkText",
             "timestamptz" => "checkInstant",
             "timestamp" | "date" => "checkDate",
-            "bytes" => "checkBytes",
+            // A MySQL geometry is its bytes.
+            "bytes" | "geometry" => "checkBytes",
             "interval" => "checkInterval",
             "vector" | "hstore" => return None,
             _ => "checkPlain",
