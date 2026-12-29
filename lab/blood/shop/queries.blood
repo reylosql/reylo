@@ -72,7 +72,7 @@ priv fn AddOrdersOrdersItem.json(v: AddOrdersOrdersItem) -> str {
 }
 
 pub struct AddOrdersParams {
-    pub orders: Vec<AddOrdersOrdersItem>,
+    pub orders: [AddOrdersOrdersItem],
 }
 
 /// `queries/add_orders.sql`
@@ -109,6 +109,33 @@ impl sql.Row for GetCustomerRow {
 /// `queries/get_customer.sql`
 pub fn get_customer(p: GetCustomerParams) -> Option<GetCustomerRow> needs { sql.Db } fails { sql.Error } {
     sql.frag("select id, email, name, tier, avatar from customers where id = ?").prepare()?.query_opt<GetCustomerRow>([sql.int(p.id)])?
+}
+
+pub struct GetVisitParams {
+    pub id: i64,
+}
+
+@derive(Eq, Show)
+pub struct GetVisitRow {
+    pub at: std.time.DateTime,
+    pub day: Option<std.time.Date>,
+    pub seen: Option<std.time.Timestamp>,
+}
+
+impl sql.Row for GetVisitRow {
+    fn columns() -> Vec<str> { ["at", "day", "seen"] }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+        GetVisitRow {
+            at: reylo_datetime(r.vals[reylo_at(r, map, 0)?])?,
+            day: reylo_opt(r.vals[reylo_at(r, map, 1)?], reylo_date)?,
+            seen: reylo_opt(r.vals[reylo_at(r, map, 2)?], reylo_timestamp)?,
+        }
+    }
+}
+
+/// `queries/get_visit.sql`
+pub fn get_visit(p: GetVisitParams) -> Option<GetVisitRow> needs { sql.Db } fails { sql.Error } {
+    sql.frag("select at, day, seen from visits where id = ?").prepare()?.query_opt<GetVisitRow>([sql.int(p.id)])?
 }
 
 pub struct MarkPaidParams {
@@ -189,7 +216,7 @@ where o.id = ?"#).prepare()?.query_opt<OrderWithCustomerRow>([sql.int(p.id)])?
 }
 
 pub struct SearchCustomersParams {
-    pub term: str,
+    pub term: view str,
 }
 
 @derive(Eq, Show)
@@ -210,7 +237,7 @@ impl sql.Row for SearchCustomersRow {
 
 /// `queries/search_customers.sql`
 pub fn search_customers(p: SearchCustomersParams) -> Vec<SearchCustomersRow> needs { sql.Db } fails { sql.Error } {
-    sql.frag("select id, name from customers where name like ? or email like ? order by id").prepare()?.query_as<SearchCustomersRow>([sql.text(p.term), sql.text(p.term)])?
+    sql.frag("select id, name from customers where name like ? or email like ? order by id").prepare()?.query_as<SearchCustomersRow>([sql.text(p.term.to_owned()), sql.text(p.term.to_owned())])?
 }
 
 pub struct SetTierParams {
@@ -229,6 +256,12 @@ priv fn reylo_at(r: sql.Record, map: [u32], slot: u64) -> u64 fails { sql.Error 
     map[slot].to_u64()
 }
 
+/// A nullable value, read by `read` unless it is null.
+priv fn reylo_opt<T>(v: sql.Val, read: sql.Val -> T fails E) -> Option<T> fails E {
+    if v is .Null { return .None }
+    .Some(read(v)?)
+}
+
 /// The text of a value the driver hands over as Postgres writes it.
 priv fn reylo_text(v: sql.Val) -> str fails { sql.Error } {
     let .Some(s) = v.as_str() else { fail sql.Error.Decode }
@@ -238,6 +271,49 @@ priv fn reylo_text(v: sql.Val) -> str fails { sql.Error } {
 priv fn reylo_json<T: std.Json>(v: sql.Val) -> T fails { sql.Error } {
     let s = reylo_text(v)?
     try { std.json.decode<T>(s)? } catch { std.json.Bad { .. } => fail sql.Error.Decode }
+}
+
+priv fn reylo_date(v: sql.Val) -> std.time.Date fails { sql.Error } {
+    let s = reylo_text(v)?
+    try { std.time.parse_date(s)? } catch { std.Malformed { .. } => fail sql.Error.Decode }
+}
+
+priv fn reylo_clock(s: str) -> std.time.TimeOfDay fails { sql.Error } {
+    try { std.time.utc(std.time.parse_rfc3339("1970-01-01T${s}Z")?).time } catch { std.Malformed { .. } => fail sql.Error.Decode }
+}
+
+/// Postgres separates a timestamp's date and time with a space.
+priv fn reylo_datetime(v: sql.Val) -> std.time.DateTime fails { sql.Error } {
+    let s = reylo_text(v)?
+    if s.len() < 19 || !(s[10..11] == " " || s[10..11] == "T") { fail sql.Error.Decode }
+    let date = try { std.time.parse_date(s[0..10])? } catch { std.Malformed { .. } => fail sql.Error.Decode }
+    std.time.DateTime { date, time: reylo_clock(s[11..s.len()])? }
+}
+
+/// Postgres writes an offset as `+00`, `+05:30` or, before standard time, `-07:52:58`. SQLite's
+/// own functions write none, for UTC.
+priv fn reylo_timestamp(v: sql.Val) -> std.time.Timestamp fails { sql.Error } {
+    let s = reylo_text(v)?
+    let b: [u8] = s
+    let n = b.len()
+    if n < 19 || !(b[10] == ' ' || b[10] == 'T') { fail sql.Error.Decode }
+    let cut = if b[n - 1] == 'Z' { n - 1 } else { n }
+    for i in 19..cut { if b[i] == '+' || b[i] == '-' { cut = i } }
+    let offset: i64 = 0
+    if cut < n && b[cut] != 'Z' {
+        let zone = s[cut + 1..n].clone()
+        let unit: i64 = 3600
+        for part in zone.split(":") {
+            let v = try { std.num.parse_i64(part)? } catch { _ => fail sql.Error.Decode }
+            offset += v * unit
+            unit = unit / 60
+        }
+        if b[cut] == '-' { offset = 0 - offset }
+    }
+    try {
+        let local = std.time.parse_rfc3339("${s[0..10]}T${s[11..cut]}Z")?
+        std.time.Timestamp { ns: local.ns.checked_sub(offset * 1000000000)? }
+    } catch { _ => fail sql.Error.Decode }
 }
 
 /// A JSON object of the members given, each a key and its JSON, or nothing where it is left out.

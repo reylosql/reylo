@@ -111,6 +111,10 @@ test "a list of rows goes in with one statement" {
             assert blob.price is .Some(p) && p.to_str() == "19.90"
             assert blob.at == at
             assert blob.meta == meta
+            // A list passed is borrowed, so it can be passed again.
+            let many: Vec<blog.queries.InsertUsersUsersItem> = [.{ email: "many3@example.com", name: "Three", bio: .None, role: .None }]
+            assert blog.queries.insert_users(users: many)?.len() == 1
+            assert (try { blog.queries.insert_users(users: many)? }) is .Err(.UniqueViolation)
         }
     }
 }

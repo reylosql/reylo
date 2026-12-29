@@ -32,11 +32,13 @@ pub(super) struct Ty {
     element: Option<Read>,
     /// Its JSON as a `::rows` member.
     json: Option<String>,
+    /// An enum the module defines, which copies.
+    copy: bool,
 }
 
 impl Ty {
     fn new(blood: &str, read: Read, bind: &str) -> Self {
-        Ty { blood: blood.into(), read, bind: bind.into(), text: None, element: None, json: None }
+        Ty { blood: blood.into(), read, bind: bind.into(), text: None, element: None, json: None, copy: false }
     }
 
     /// A type Postgres is sent as text, with no type of its own, so that the server infers the
@@ -83,12 +85,40 @@ impl Ty {
         }
     }
 
-    pub(super) fn bind(&self, of: &Value, value: &str) -> String {
+    /// A parameter's field, and the `sql.Val` of it at `value`. What isn't copied is borrowed, so
+    /// that a caller keeps the text or the list it passes, and is copied once here, since the
+    /// checker takes a driver's result to hold what its values were made of.
+    pub(super) fn param(&self, of: &Value, value: &str) -> (String, String) {
+        let bind = |value: &str| self.bind.replace('@', value);
+        let text = self.blood == "str";
+        let bytes = self.blood == "Vec<u8>";
         if of["nullable"] == true && self.blood != "sql.Val" {
-            format!("match {value} {{ .Some(v) => {}, .None => sql.null() }}", self.bind.replace('@', "v"))
-        } else {
-            self.bind.replace('@', value)
+            let name = if self.copies() { format!("Option<{}>", self.blood) } else { format!("view Option<{}>", self.blood) };
+            let some = bind(if text || bytes { "v.clone()" } else { "v" });
+            return (name, format!("match {value} {{ .Some(v) => {some}, .None => sql.null() }}"));
         }
+        if self.copies() {
+            return (self.blood.clone(), bind(value));
+        }
+        if text {
+            return ("view str".into(), bind(&format!("{value}.to_owned()")));
+        }
+        if bytes {
+            return ("[u8]".into(), bind(&format!("{value}.to_vec()")));
+        }
+        if self.blood == "sql.Val" {
+            return ("view sql.Val".into(), format!("{value}.to_owned()"));
+        }
+        // A list as a slice, which a literal fills too; JSON's own encoder takes none.
+        let list = self.blood.strip_prefix("Vec<").and_then(|t| t.strip_suffix('>')).filter(|_| !matches!(self.read, Read::By("reylo_json")));
+        (list.map_or_else(|| format!("view {}", self.blood), |item| format!("[{item}]")), bind(value))
+    }
+
+    /// Whether Blood copies a value of it rather than moves it.
+    fn copies(&self) -> bool {
+        self.copy
+            || matches!(self.blood.as_str(), "bool" | "i16" | "i32" | "i64" | "u32" | "f32" | "f64" | "decimal.Decimal" | "std.Uuid")
+            || self.blood.starts_with("std.time.")
     }
 }
 
@@ -300,7 +330,7 @@ impl Module {
             }
             _ => return Err(format!("another query has a different {name}: alias this column, or rename the parameter, as `status as order_status`")),
         }
-        Ok(Ty::text(&name, Read::FromVal, "@.label()", Read::FromVal))
+        Ok(Ty { copy: true, ..Ty::text(&name, Read::FromVal, "@.label()", Read::FromVal) })
     }
 
     /// The Blood type of the JSON a schema describes, whose structs and enums are the query's own.
@@ -396,10 +426,25 @@ mod tests {
 
     #[test]
     fn postgres_infers_a_parameter_s_type_from_its_text_unless_it_is_the_drivers_own() {
-        let bind = |t: Value| postgres(&t, &BloodCodecs::default()).bind(&json!({}), "p.n");
+        let bind = |t: Value| postgres(&t, &BloodCodecs::default()).param(&json!({}), "p.n").1;
         assert_eq!(bind(json!({"kind": "integer", "bits": 32})), "sql.text(\"${p.n}\")");
         assert_eq!(bind(json!({"kind": "integer", "bits": 64})), "sql.int(p.n)");
         assert_eq!(bind(json!({"kind": "uuid"})), "sql.text(p.n.text())");
+    }
+
+    #[test]
+    fn a_parameter_borrows_what_does_not_copy() {
+        let mut module = Module::default();
+        let mut of = |t: Value, nullable: bool| module.ty(Dialect::Postgres, &t, "Own", "own").unwrap().param(&json!({ "nullable": nullable }), "p.x");
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let text = json!({"kind": "string", "label": "text"});
+        assert_eq!(of(text.clone(), false), pair("view str", "sql.text(p.x.to_owned())"));
+        assert_eq!(of(text, true), pair("view Option<str>", "match p.x { .Some(v) => sql.text(v.clone()), .None => sql.null() }"));
+        assert_eq!(of(json!({"kind": "bytes", "label": "bytea"}), false), pair("[u8]", "sql.bytes(p.x.to_vec().view_of())"));
+        assert_eq!(of(json!({"kind": "array", "label": "_int4", "element": {"type": {"kind": "integer", "bits": 32}}}), false).0, "[i32]");
+        assert_eq!(of(json!({"kind": "json"}), false), pair("view std.json.Value", "sql.text(std.json.encode(p.x))"));
+        assert_eq!(of(json!({"kind": "uuid"}), true).0, "Option<std.Uuid>");
+        assert_eq!(of(checked(&["a"]), false).0, "Own");
     }
 
     #[test]

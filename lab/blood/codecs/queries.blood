@@ -1,0 +1,108 @@
+// Written by `reylo generate:blood`.
+namespace codecs.queries
+
+pub struct AddReadingParams {
+    pub id: view str,
+    pub day: view str,
+    pub clock: view str,
+    pub civil: view str,
+    pub at: view str,
+    pub total: decimal.Decimal,
+    pub price: Option<decimal.Decimal>,
+    pub meta: view str,
+    pub embedding: [f32],
+}
+
+/// `queries/add_reading.sql`
+pub fn add_reading(p: AddReadingParams) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.frag(r#"insert into readings values ($1, $2, $3, $4, $5, $6, $7, $8, $9)"#).prepare()?.exec([
+        sql.text(p.id.to_owned()),
+        sql.text(p.day.to_owned()),
+        sql.text(p.clock.to_owned()),
+        sql.text(p.civil.to_owned()),
+        sql.text(p.at.to_owned()),
+        sql.text(p.total.to_str()),
+        match p.price { .Some(v) => sql.text(v.to_str()), .None => sql.null() },
+        sql.text(p.meta.to_owned()),
+        sql.text(reylo_vector_text(p.embedding)),
+    ])?
+}
+
+pub struct FindReadingParams {
+    pub id: view str,
+}
+
+@derive(Eq, Show)
+pub struct FindReadingRow {
+    pub id: str,
+    pub day: str,
+    pub clock: str,
+    pub civil: str,
+    pub at: str,
+    pub total: decimal.Decimal,
+    pub price: Option<decimal.Decimal>,
+    pub meta: str,
+    pub embedding: Vec<f32>,
+}
+
+impl sql.Row for FindReadingRow {
+    fn columns() -> Vec<str> { ["id", "day", "clock", "civil", "at", "total", "price", "meta", "embedding"] }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+        FindReadingRow {
+            id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
+            day: sql.FromVal.from_val(r.vals[reylo_at(r, map, 1)?])?,
+            clock: sql.FromVal.from_val(r.vals[reylo_at(r, map, 2)?])?,
+            civil: sql.FromVal.from_val(r.vals[reylo_at(r, map, 3)?])?,
+            at: sql.FromVal.from_val(r.vals[reylo_at(r, map, 4)?])?,
+            total: reylo_decimal(r.vals[reylo_at(r, map, 5)?])?,
+            price: reylo_opt(r.vals[reylo_at(r, map, 6)?], reylo_decimal)?,
+            meta: sql.FromVal.from_val(r.vals[reylo_at(r, map, 7)?])?,
+            embedding: reylo_vector(r.vals[reylo_at(r, map, 8)?])?,
+        }
+    }
+}
+
+/// `queries/find_reading.sql`
+pub fn find_reading(p: FindReadingParams) -> Option<FindReadingRow> needs { sql.Db } fails { sql.Error } {
+    sql.frag(r#"select id, day, clock, civil, at, total, price, meta, embedding from readings where id = $1"#).prepare()?.query_opt<FindReadingRow>([sql.text(p.id.to_owned())])?
+}
+
+/// Where the row's column for `slot` sits, checked against the row.
+priv fn reylo_at(r: sql.Record, map: [u32], slot: u64) -> u64 fails { sql.Error } {
+    if slot >= map.len() || map[slot].to_u64() >= r.vals.len() { fail sql.Error.Decode }
+    map[slot].to_u64()
+}
+
+/// A nullable value, read by `read` unless it is null.
+priv fn reylo_opt<T>(v: sql.Val, read: sql.Val -> T fails E) -> Option<T> fails E {
+    if v is .Null { return .None }
+    .Some(read(v)?)
+}
+
+/// The text of a value the driver hands over as Postgres writes it.
+priv fn reylo_text(v: sql.Val) -> str fails { sql.Error } {
+    let .Some(s) = v.as_str() else { fail sql.Error.Decode }
+    s.to_owned()
+}
+
+priv fn reylo_decimal(v: sql.Val) -> decimal.Decimal fails { sql.Error } {
+    let s = reylo_text(v)?
+    try { decimal.Decimal.parse_exact(s)? } catch { _ => fail sql.Error.Decode }
+}
+
+/// A pgvector value, as `[1,2.5]`.
+priv fn reylo_vector(v: sql.Val) -> Vec<f32> fails { sql.Error } {
+    let s = reylo_text(v)?
+    let n = s.len()
+    if n < 2 || s[0..1] != "[" || s[n - 1..n] != "]" { fail sql.Error.Decode }
+    let inner = s[1..n - 1].clone()
+    let out: Vec<f32> = []
+    if inner == "" { return out }
+    for part in inner.split(",") {
+        let f = try { std.num.parse_f64(part)? } catch { _ => fail sql.Error.Decode }
+        out.push(f.to_f32())
+    }
+    out
+}
+
+priv fn reylo_vector_text(v: [f32]) -> str { "[${std.text.join(["$f" for f in v], ",")}]" }

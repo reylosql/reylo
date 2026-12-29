@@ -94,7 +94,7 @@ priv fn reylo_vector(v: sql.Val) -> Vec<f32> fails { sql.Error } {
     out
 }
 
-priv fn reylo_vector_text(v: Vec<f32>) -> str { "[${std.text.join(["$f" for f in v], ",")}]" }
+priv fn reylo_vector_text(v: [f32]) -> str { "[${std.text.join(["$f" for f in v], ",")}]" }
 
 /// The elements of a one-dimensional Postgres array, each null or its text.
 priv fn reylo_elements(v: sql.Val) -> Vec<sql.Val> fails { sql.Error } {

@@ -67,18 +67,18 @@ pub struct AddSampleParams {
     pub real4: f32,
     pub real8: f64,
     pub flag: bool,
-    pub raw: Vec<u8>,
+    pub raw: [u8],
     pub price: decimal.Decimal,
     pub day: std.time.Date,
     pub clock: std.time.TimeOfDay,
     pub civil: std.time.DateTime,
     pub at: std.time.Timestamp,
-    pub roles: Vec<Option<UserRole>>,
-    pub counts: Vec<Option<i32>>,
-    pub span: str,
-    pub note: Option<str>,
-    pub settings: std.json.Value,
-    pub r#test: str,
+    pub roles: [Option<UserRole>],
+    pub counts: [Option<i32>],
+    pub span: view str,
+    pub note: view Option<str>,
+    pub settings: view std.json.Value,
+    pub r#test: view str,
 }
 
 /// `queries/add_sample.sql`
@@ -90,7 +90,7 @@ pub fn add_sample(p: AddSampleParams) -> i64 needs { sql.Db } fails { sql.Error 
         sql.text("${p.real4}"),
         sql.real(p.real8),
         sql.bool(p.flag),
-        sql.bytes(p.raw.view_of()),
+        sql.bytes(p.raw.to_vec().view_of()),
         sql.text(p.price.to_str()),
         sql.text(std.time.format_date(p.day)),
         sql.text("${p.clock}"),
@@ -98,17 +98,17 @@ pub fn add_sample(p: AddSampleParams) -> i64 needs { sql.Db } fails { sql.Error 
         sql.text(std.time.format_rfc3339(p.at)),
         sql.text(reylo_array_text([match e { .Some(v) => Option.Some(v.label()), .None => .None } for e in p.roles])),
         sql.text(reylo_array_text([match e { .Some(v) => Option.Some("${v}"), .None => .None } for e in p.counts])),
-        sql.text(p.span),
-        match p.note { .Some(v) => sql.text(v), .None => sql.null() },
+        sql.text(p.span.to_owned()),
+        match p.note { .Some(v) => sql.text(v.clone()), .None => sql.null() },
         sql.text(std.json.encode(p.settings)),
-        sql.text(p.r#test),
+        sql.text(p.r#test.to_owned()),
     ])?
 }
 
 pub struct AddUserParams {
-    pub email: str,
-    pub name: str,
-    pub bio: Option<str>,
+    pub email: view str,
+    pub name: view str,
+    pub bio: view Option<str>,
 }
 
 @derive(Eq, Show)
@@ -131,7 +131,7 @@ impl sql.Row for AddUserRow {
 pub fn add_user(p: AddUserParams) -> AddUserRow needs { sql.Db } fails { sql.Error } {
     sql.frag(r#"insert into users (email, name, bio)
 values ($1, $2, $3)
-returning id, created_at"#).prepare()?.returning_one<AddUserRow>([sql.text(p.email), sql.text(p.name), match p.bio { .Some(v) => sql.text(v), .None => sql.null() }])?
+returning id, created_at"#).prepare()?.returning_one<AddUserRow>([sql.text(p.email.to_owned()), sql.text(p.name.to_owned()), match p.bio { .Some(v) => sql.text(v.clone()), .None => sql.null() }])?
 }
 
 pub struct AuthorKeyParams {
@@ -338,7 +338,7 @@ priv fn InsertBlobsBlobsItem.json(v: InsertBlobsBlobsItem) -> str {
 }
 
 pub struct InsertBlobsParams {
-    pub blobs: Vec<InsertBlobsBlobsItem>,
+    pub blobs: [InsertBlobsBlobsItem],
 }
 
 /// `queries/insert_blobs.sql`
@@ -364,7 +364,7 @@ priv fn InsertUsersUsersItem.json(v: InsertUsersUsersItem) -> str {
 }
 
 pub struct InsertUsersParams {
-    pub users: Vec<InsertUsersUsersItem>,
+    pub users: [InsertUsersUsersItem],
 }
 
 @derive(Eq, Show)
@@ -482,7 +482,7 @@ pub fn set_status(p: SetStatusParams) -> i64 needs { sql.Db } fails { sql.Error 
 }
 
 pub struct UserWithPostsParams {
-    pub email: str,
+    pub email: view str,
 }
 
 @derive(Copy, std.Json, Eq, Show)
@@ -529,7 +529,7 @@ pub fn user_with_posts(p: UserWithPostsParams) -> Option<UserWithPostsRow> needs
   coalesce((select json_agg(json_build_object('id', p.id, 'title', p.title, 'published_at', p.published_at) order by p.id)
             from posts p where p.user_id = u.id), '[]') as posts
 from users u
-where u.email = $1"#).prepare()?.query_opt<UserWithPostsRow>([sql.text(p.email)])?
+where u.email = $1"#).prepare()?.query_opt<UserWithPostsRow>([sql.text(p.email.to_owned())])?
 }
 
 /// Where the row's column for `slot` sits, checked against the row.
@@ -582,29 +582,31 @@ priv fn reylo_time(v: sql.Val) -> std.time.TimeOfDay fails { sql.Error } {
 /// Postgres separates a timestamp's date and time with a space.
 priv fn reylo_datetime(v: sql.Val) -> std.time.DateTime fails { sql.Error } {
     let s = reylo_text(v)?
-    if s.len() < 19 { fail sql.Error.Decode }
+    if s.len() < 19 || !(s[10..11] == " " || s[10..11] == "T") { fail sql.Error.Decode }
     let date = try { std.time.parse_date(s[0..10])? } catch { std.Malformed { .. } => fail sql.Error.Decode }
     std.time.DateTime { date, time: reylo_clock(s[11..s.len()])? }
 }
 
-/// Postgres writes an offset as `+00`, `+05:30` or, before standard time, `-07:52:58`.
+/// Postgres writes an offset as `+00`, `+05:30` or, before standard time, `-07:52:58`. SQLite's
+/// own functions write none, for UTC.
 priv fn reylo_timestamp(v: sql.Val) -> std.time.Timestamp fails { sql.Error } {
     let s = reylo_text(v)?
     let b: [u8] = s
     let n = b.len()
-    if n < 22 { fail sql.Error.Decode }
-    let cut = n
-    for i in 19..n { if b[i] == '+' || b[i] == '-' { cut = i } }
-    if cut == n { fail sql.Error.Decode }
+    if n < 19 || !(b[10] == ' ' || b[10] == 'T') { fail sql.Error.Decode }
+    let cut = if b[n - 1] == 'Z' { n - 1 } else { n }
+    for i in 19..cut { if b[i] == '+' || b[i] == '-' { cut = i } }
     let offset: i64 = 0
-    let unit: i64 = 3600
-    let zone = s[cut + 1..n].clone()
-    for part in zone.split(":") {
-        let v = try { std.num.parse_i64(part)? } catch { _ => fail sql.Error.Decode }
-        offset += v * unit
-        unit = unit / 60
+    if cut < n && b[cut] != 'Z' {
+        let zone = s[cut + 1..n].clone()
+        let unit: i64 = 3600
+        for part in zone.split(":") {
+            let v = try { std.num.parse_i64(part)? } catch { _ => fail sql.Error.Decode }
+            offset += v * unit
+            unit = unit / 60
+        }
+        if b[cut] == '-' { offset = 0 - offset }
     }
-    if b[cut] == '-' { offset = 0 - offset }
     try {
         let local = std.time.parse_rfc3339("${s[0..10]}T${s[11..cut]}Z")?
         std.time.Timestamp { ns: local.ns.checked_sub(offset * 1000000000)? }

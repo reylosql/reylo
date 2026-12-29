@@ -15,7 +15,7 @@ test "text holds what Blood's own types refuse" {
             sql.exec_script("truncate readings")?
             let id = "0190d8c4-5b1c-7c3e-9b1a-1d2e3f405060"
             let given = codecs.queries.AddReadingParams {
-                id: id.clone(), day: "infinity", clock: "24:00:00", civil: "12026-01-02 03:04:05", at: "-infinity",
+                id, day: "infinity", clock: "24:00:00", civil: "12026-01-02 03:04:05", at: "-infinity",
                 total: decimal.Decimal.parse_exact("12345678901234567890.123456")?, price: .None,
                 meta: r#"{"n": 12345678901234567890.5}"#, embedding: [1.0, -0.5, 0.25],
             }

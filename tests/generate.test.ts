@@ -790,8 +790,8 @@ test("reylo generate:blood writes a function for each query, over Blood's sql pa
   assert.equal(text.match(/pub enum Kind \{/g)?.length, 1);
   assert.match(text, /\/\/\/ A user, by id\.\n\/\/\/\n\/\/\/ `db\/get_user\.sql`\npub fn get_user\(p: GetUserParams\) -> Option<GetUserRow> needs \{ sql\.Db \} fails \{ sql\.Error \} \{/);
   // SQLite's `?` is bound once for each place it is written.
-  assert.match(text, /pub fn find_users\(p: FindUsersParams\) -> Vec<FindUsersRow>[^]*?query_as<FindUsersRow>\(\[sql\.text\(p\.term\), sql\.text\(p\.term\)\]\)\?/);
-  assert.match(text, /pub fn rename\(p: RenameParams\) -> i64 [^]*?\.exec\(\[sql\.text\(p\.name\), sql\.int\(p\.id\)\]\)\?/);
+  assert.match(text, /pub fn find_users\(p: FindUsersParams\) -> Vec<FindUsersRow>[^]*?query_as<FindUsersRow>\(\[sql\.text\(p\.term\.to_owned\(\)\), sql\.text\(p\.term\.to_owned\(\)\)\]\)\?/);
+  assert.match(text, /pub fn rename\(p: RenameParams\) -> i64 [^]*?\.exec\(\[sql\.text\(p\.name\.to_owned\(\)\), sql\.int\(p\.id\)\]\)\?/);
   assert.match(text, /pub fn add\(p: AddParams\) -> AddRow [^]*?returning_one<AddRow>/);
   assert.match(text, /priv fn reylo_at\(/);
   assert.doesNotMatch(text, /reylo_timestamp/);
@@ -803,6 +803,19 @@ test("reylo generate:blood writes a function for each query, over Blood's sql pa
   assert.equal(stale.status, 1);
   assert.match(stale.err, /db\/queries\.blood: missing or out of date/);
   assert.equal(readFileSync(join(root, "db", "queries.blood"), "utf8"), text);
+
+  // `blood.codecs` in the project file picks a family's type, and a file written before is out of date.
+  assert.equal(reylo(root, args).status, 0);
+  writeFileSync(join(root, "db", "when.sql"), "select date('now') as day, json('1') as any_json from users");
+  writeFileSync(join(root, ".reylo.yaml"), "blood:\n  codecs:\n    json: str\n");
+  assert.equal(reylo(root, [...args, "--check"]).status, 1);
+  assert.equal(reylo(root, args).status, 0);
+  assert.match(readFileSync(join(root, "db", "queries.blood"), "utf8"), /pub any_json: (Option<)?str>?,/);
+  writeFileSync(join(root, ".reylo.yaml"), "blood:\n  codecs:\n    decimal: f64\n");
+  const unknown = reylo(root, args);
+  assert.notEqual(unknown.status, 0);
+  assert.match(unknown.err, /decimal/);
+  rmSync(join(root, ".reylo.yaml"));
 
   // A file it did not write is left alone, and a file outside a package needs a namespace.
   writeFileSync(join(root, "db", "queries.blood"), "namespace app.queries\n");

@@ -212,8 +212,9 @@ impl Module {
             let raw = param["name"].as_str().unwrap_or_default();
             let id = field(raw).ok_or_else(|| format!("name the parameter {raw:?} with letters, digits and _"))?;
             let ty = self.param(dialect, param, &format!("{title}{}", pascal(raw).unwrap_or_default()))?;
-            fields.push(format!("{}    pub {id}: {},\n", comment(param), ty.name(param)));
-            binds.insert(raw, ty.bind(param, &format!("p.{id}")));
+            let (spelled, bind) = ty.param(param, &format!("p.{id}"));
+            fields.push(format!("{}    pub {id}: {spelled},\n", comment(param)));
+            binds.insert(raw, bind);
         }
         let takes = if fields.is_empty() {
             String::new()
