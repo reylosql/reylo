@@ -205,11 +205,11 @@ function realOr(path: string): string {
 }
 
 /**
- * A `.sql` file's path from the root of its own project (the project file's directory, else its
- * package's), written with `/`: the query's `source`, and the file its sqlcommenter comment names.
+ * A `.sql` file's path from the root of its own project (`projectRoot`), written with `/`: the
+ * query's `source`, and the file its sqlcommenter comment names.
  */
-export function sourceName(path: string, env: Record<string, string | undefined> = process.env): string {
-  return relative(projectRoot(dirname(path), env), path).split(sep).join("/");
+export function sourceName(path: string, root: string): string {
+  return relative(root, path).split(sep).join("/");
 }
 
 /** The project file for a directory: `REYLO_CONFIG`, or `.reylo.yaml` (else `.reylo.yml`) in its project's directory (`projectDir`), as the engine finds it (`find` in engine/native/src/project.rs). */

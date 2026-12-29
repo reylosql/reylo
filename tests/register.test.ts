@@ -47,3 +47,17 @@ test("the preload rechecks REYLO_REQUIRE_LIVE after the worker starts", () => {
   assert.equal(strict.status, 1, strict.stderr);
   assert.match(strict.stderr, /again\.sql: REYLO_REQUIRE_LIVE=1: No database URL/);
 });
+
+test("CommonJS loads under the preload as it does without it, beside an asynchronous hook too", () => {
+  const root = project();
+  mkdirSync(join(root, "node_modules", "package"));
+  writeFileSync(join(root, "node_modules", "package", "index.js"), `const { inspect } = require("node:util");\nexports.cached = inspect(require.cache[__filename] === module);\n`);
+  writeFileSync(join(root, "user.cjs"), `exports.user = typeof require("./user.sql").default;\n`);
+  writeFileSync(join(root, "main.mjs"), `import { cached } from "package";\nimport { user } from "./user.cjs";\nconsole.log(cached, user);\n`);
+  // tsx registers its hooks this way on the releases src/register.ts names, where Node takes CommonJS from its own loader.
+  writeFileSync(join(root, "hooks.mjs"), `import { register } from "node:module";\nregister("data:text/javascript,export const load = (url, context, next) => next(url, context)");\n`);
+  for (const beside of [[], ["--import", "./hooks.mjs"]]) {
+    const r = spawnSync(process.execPath, [...beside, "--import", pathToFileURL(REGISTER).href, "main.mjs"], { cwd: root, encoding: "utf8", env: { ...ENV, DATABASE_URL: "file:./app.db" } });
+    assert.equal(r.stdout, "true object\n", r.stderr);
+  }
+});

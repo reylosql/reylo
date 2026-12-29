@@ -1614,7 +1614,8 @@ impl Type {
 // ---------------------------------------------------------------------------------------------
 
 impl Type {
-    /// The type in one short line, as the oracle's `expected.txt` and the engines' tests print it:
+    /// The type in one short line, as the oracle's `expected.txt` and the engines' tests print it (a
+    /// message to a user names it by [`crate::declared::ty`]):
     /// its name (else its kind), then what narrows it in parentheses: an enum's values
     /// (`varchar('a' | 'b')`, `int4(1)`), a size (`varchar(≤255)`, `bytes(=6)`), a decimal's
     /// precision and scale (`numeric(10,2)`), a number's bounds (`int16(0..2155)`, `numeric(>0..<1)`)

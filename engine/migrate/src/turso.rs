@@ -145,7 +145,9 @@ const SCRIPT: &str = r#"
       } else if (r.op === "probe") {
         // Whether Turso's engine takes these statements on an empty database of its own, which every
         // feature is on for, so that only what it can't read refuses them.
-        const probe = await connect(":memory:", { experimental: [...new Set([...experimental, "views", "strict", "generated_columns", "without_rowid", "custom_types"])] });
+        // Custom types are none of 0.9's, which refuses to open with their flag.
+        const features = [...new Set([...experimental, "views", "strict", "generated_columns", "without_rowid"])];
+        const probe = await connect(":memory:", { experimental: [...features, "custom_types"] }).catch(() => connect(":memory:", { experimental: features }));
         try {
           for (const sql of r.sql) await probe.exec(sql);
           send({ id: r.id });

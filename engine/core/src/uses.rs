@@ -24,6 +24,7 @@
 
 use crate::analysis::{bare, diag};
 use crate::api::{Analysis, Describe, Diagnostic, Param};
+use crate::declared;
 use crate::dialect::Dialect;
 use crate::host::{Host, Lazy};
 use crate::lex::{Lexed, Style};
@@ -273,7 +274,12 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
             let (ty, p) = (&here.ty, &lexed.placeholders[*k]);
             let written = &sql[p.start..p.end];
             let at = if i == 0 { "its first use" } else { "an earlier use" };
-            differ.push(diag(format!("The parameter {written} is {} here and {} at {at}: {}.", ty.short(), there.short(), fix(written, ty, there, dialect)), p.start, p.end - p.start, CODE));
+            let differs = match (declared::ty(dialect, ty), declared::ty(dialect, there)) {
+                // Two types of one name differ in what a CHECK allows, as a pattern.
+                (here, there) if here == there => format!("takes other {here} values here than at {at}"),
+                (here, there) => format!("is {here} here and {there} at {at}"),
+            };
+            differ.push(diag(format!("The parameter {written} {differs}: {}.", fix(written, ty, there, dialect)), p.start, p.end - p.start, CODE));
             continue;
         };
         // The parameter is bound once, as the type the database reads the statement with, and a
@@ -287,7 +293,7 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         let Some(ty) = ty else {
             let p = &lexed.placeholders[*nk];
             let written = &sql[p.start..p.end];
-            differ.push(diag(format!("The parameter {written} is {} here, and the statement binds it as {}: {}.", narrowest.ty.short(), bound.short(), fix(written, &narrowest.ty, &bound, dialect)), p.start, p.end - p.start, CODE));
+            differ.push(diag(format!("The parameter {written} is {} here, and the statement binds it as {}: {}.", declared::ty(dialect, &narrowest.ty), declared::ty(dialect, &bound), fix(written, &narrowest.ty, &bound, dialect)), p.start, p.end - p.start, CODE));
             continue;
         };
         // A typed JSON parameter's schema and whether it may be left out are the caller's to meet,

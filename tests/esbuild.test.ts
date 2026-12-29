@@ -288,9 +288,10 @@ function unclaimed(t: TestContext, stage: "analysis" | "emission", during: (shar
     during(shared);
   };
   const sessions = t.mock.method(Session, "for", async () => ({
-    project: { watched: [], dialect: "postgres" },
+    project: { root: shared, watched: [], dialect: "postgres" },
     analyze: async () => { at("analysis"); return { ok: true, entry: "entry", analysis: { diagnostics: [], params: [], columns: [] } }; },
     lex: () => ({ params: [] }),
+    keptModule: () => ({ keep() {} }),
     emit: async () => { at("emission"); return { libraries: [], code: "code" }; },
   })).mock;
   return { shared, sessions };
@@ -329,13 +330,14 @@ test("a selector changing on both attempts is refused instead of emitting stale 
   writeFileSync(rootEnv, "DATABASE_URL=postgres://h/root\n");
   let attempt = 0;
   t.mock.method(Session, "for", async () => ({
-    project: { watched: [existsSync(manifest) ? join(shared, ".env") : rootEnv], dialect: "postgres" },
+    project: { root: shared, watched: [existsSync(manifest) ? join(shared, ".env") : rootEnv], dialect: "postgres" },
     analyze: () => {
       if (attempt++ === 0) writeFileSync(manifest, "module example.com/shared\n");
       else rmSync(manifest);
       return { ok: true, entry: "entry", analysis: { diagnostics: [], params: [], columns: [] } };
     },
     lex: () => ({ params: [] }),
+    keptModule: () => ({ keep() {} }),
     emit: async () => ({ libraries: [], code: "stale" }),
   }));
   try {
