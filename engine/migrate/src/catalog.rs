@@ -438,12 +438,10 @@ pub(crate) fn pg_tool_event_trigger(et: &str) -> String {
 /// Whether the schema `n` (a `pg_namespace` row) is no history table's own: one, `public` aside,
 /// that holds a history table or another tool's ([`pg_not_history`]) and nothing else of its own (Drizzle Kit's `drizzle`, Atlas's
 /// `atlas_schema_revisions`) is left out with it. What comes with another object (a table's row type,
-/// index or sequence) or an extension made is not the schema's own. `prisma` is left out empty too:
-/// Prisma 8 makes it only where it's missing, and so does a plan, which never drops it, so whether a
-/// database has it says nothing of the project.
+/// index or sequence) or an extension made is not the schema's own.
 pub(crate) fn pg_not_history_schema(n: &str) -> String {
     format!(
-        "not ({n}.nspname <> 'public' and ({n}.nspname = 'prisma' or exists (select 1 from pg_class hc where hc.relnamespace = {n}.oid and hc.relkind = 'r' and not {kept}))
+        "not ({n}.nspname <> 'public' and exists (select 1 from pg_class hc where hc.relnamespace = {n}.oid and hc.relkind = 'r' and not {kept})
           and not exists (select 1 from pg_depend hd where hd.refclassid = 'pg_namespace'::regclass and hd.refobjid = {n}.oid and hd.deptype = 'n'
             and not exists (select 1 from pg_depend ho where ho.classid = hd.classid and ho.objid = hd.objid and ho.deptype in ('e', 'a', 'i'))
             and not (hd.classid = 'pg_class'::regclass and hd.objid in (select hc.oid from pg_class hc where not {kept}))
@@ -460,7 +458,7 @@ pub(crate) fn pg_not_history_schema(n: &str) -> String {
 /// every comparison leaves out: a reset would drop each as one of the project's, which Postgres refuses while it holds
 /// them, and the migrations make it again, which it refuses while it stands. Reylo's own history is
 /// none of them: a reset drops it with its schema, and the migrations make it again. Nor are Prisma 8's
-/// tables where the reset drops them (`prisma`).
+/// tables where the reset drops them too (`prisma`).
 #[cfg(feature = "cli")]
 pub(crate) async fn pg_schemas_holding_left_out(db: &mut Db, prisma: bool) -> Result<Vec<String>, Error> {
     if db.dialect() != Dialect::Postgres {

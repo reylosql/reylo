@@ -10748,14 +10748,9 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
             }
         }
     }
-    // No plan drops the schema `prisma`, so it goes here where the project's files make it, unless
-    // Prisma's tables stay in it.
     if remade {
-        then.push(format!("drop table {}", prisma.join(", ")));
-        lost.extend(prisma.iter().cloned());
-    }
-    if remade || d == Dialect::Postgres && prisma.is_empty() && created_schemas(opts).iter().any(|schema| schema == "prisma") {
         then.push("drop schema if exists prisma".to_string());
+        lost.extend(prisma.iter().cloned());
     }
     for table in &lost {
         if let Some(n) = db.rows(&format!("select count(*) as n from {table}")).await.ok().and_then(|n| n.first()?.text("n").parse().ok()) {
@@ -10776,6 +10771,10 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
     if has_history(db).await? {
         let live = catalog(db).await?;
         forget = forgetting(db, None, &live, &lines).await?;
+    }
+    // Before the plan, which drops their schema where it holds the project's own too.
+    if remade {
+        forget.push(format!("drop table {}", prisma.join(", ")));
     }
     if commits_each_statement(db) {
         for statement in forget.drain(..) {
