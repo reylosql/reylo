@@ -149,7 +149,7 @@ func (f JSONFloat) MarshalJSON() ([]byte, error) {
 func reyloDateTime(typ string, v any) reyloParam {
 	t, ok := v.(time.Time)
 	if !ok {
-		return reyloParam{typ, nil}
+		return reyloParam{typ, v}
 	}
 	held := false
 	switch {
@@ -222,6 +222,14 @@ func reyloNVarChar(n int, v *string) reyloParam {
 	return reyloSized("nvarchar", n, length, *v)
 }
 
+// reyloParseClock reads a time of day as its text: go-mssqldb gives it as a time.Time.
+func reyloParseClock(src any) (string, error) {
+	if t, ok := src.(time.Time); ok {
+		return t.Format("15:04:05.9999999"), nil
+	}
+	return reyloText(src)
+}
+
 // reyloParseJSON reads a JSON document into the type the statement's analysis gave it.
 func reyloParseJSON[T any](src any) (T, error) {
 	var v T
@@ -236,21 +244,23 @@ func reyloParseJSON[T any](src any) (T, error) {
 // reyloParseSQLServerUUID reads a UUID: SQL Server's driver gives a uniqueidentifier's 16 bytes in SQL Server's
 // order, its first three groups little-endian, as it does unless its DSN sets guid conversion.
 func reyloParseSQLServerUUID(src any) (uuid.UUID, error) {
+	var u uuid.UUID
 	switch v := src.(type) {
 	case []byte:
 		if len(v) == 16 {
-			var u uuid.UUID
 			copy(u[:], v)
 			u[0], u[1], u[2], u[3] = u[3], u[2], u[1], u[0]
 			u[4], u[5] = u[5], u[4]
 			u[6], u[7] = u[7], u[6]
 			return u, nil
 		}
-		return uuid.ParseBytes(v)
+		err := u.UnmarshalText(v)
+		return u, err
 	case string:
-		return uuid.Parse(v)
+		err := u.UnmarshalText([]byte(v))
+		return u, err
 	}
-	return uuid.UUID{}, fmt.Errorf("reylo: the driver gave %T where a UUID was expected", src)
+	return u, fmt.Errorf("reylo: the driver gave %T where a UUID was expected", src)
 }
 
 // reyloParseTime reads an instant: the driver's time.Time, or its text, which MySQL's driver gives unless
