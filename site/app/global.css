@@ -3381,3 +3381,9 @@ html:not(.dark) pre code span[style*='--shiki-light:#E36209'] {
 .ml-bar svg.ml-term-icon {
   translate: 0 -1.125px;
 }
+
+/* A tab is two columns wide, as a code line's hanging indent is. At the browser's four, the first tab of
+   a Go block lost two columns to that indent, so its levels were uneven. */
+#nd-page pre {
+  tab-size: 2;
+}
