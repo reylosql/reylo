@@ -26,6 +26,28 @@ const DEFAULT_ENV_FILES: &[&str] = &[".env.local", ".env"];
 /// How long a `$(command)` in `direct_url` may run, as the type check allows it: a password
 /// manager's prompt is answered in that time.
 const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// The variable a command of the project file runs with, which names that command and each it runs
+/// inside, a line each: its key, a space and its project file. (`RUNNING` in src/project.ts.)
+const RUNNING: &str = "REYLO_RUNNING_COMMANDS";
+/// How many runs of a command may be inside one another. Its script may run Reylo on the project
+/// once more, whose own run of the script finds the database made and ends; a third would be one of
+/// a script that never does.
+const NESTED_RUNS: usize = 2;
+/// How many commands may be inside one another, whatever their projects: a script that copies its
+/// project, or several projects that use one another, never repeat one often enough to be told by it.
+const NESTED_COMMANDS: usize = 4;
+
+/// Why the command of `key` in the project file `file` isn't run again inside itself, after its name
+/// in a message (`startsItself` in src/project.ts, for `direct_url`). It is read from a run further
+/// out, whose directory may be another, so it names the file whole.
+fn starts_itself(key: &str, file: &Path) -> String {
+    let file = file.display();
+    match key {
+        "direct_url" => format!("which uses Reylo on its own project, {file}, and so starts itself again without end. Inside it, pass --url to each reylo command, and run or build no query from a .sql file"),
+        "migrate.schema" => format!("which runs a reylo command that reads migrate.schema in {file}, and so starts itself again without end. Print the schema without one"),
+        _ => format!("which runs reylo generate on its own project, {file}, and so starts itself again without end. Name the generators it needs with -g"),
+    }
+}
 
 /// The byte offset of a top-level `types:` key, the section removed on 2026-10-20.
 fn types_key(text: &str) -> Option<usize> {
@@ -519,9 +541,11 @@ impl Project {
             match part {
                 Part::Text(_) => url.push_str(texts[k].as_deref().unwrap_or_default()),
                 Part::Command(c) => {
-                    let value = self.command_output(c).map_err(|why| {
+                    let value = self.command_output("direct_url", c).map_err(|why| {
                         // Neither the command nor its stderr belongs in Cargo's diagnostics.
-                        if cargo_build(&self.env) {
+                        if cargo_build(&self.env) && why == starts_itself("direct_url", &self.real_file()) {
+                            format!("{}: \"direct_url\" runs a command {why}.", self.shown_file())
+                        } else if cargo_build(&self.env) {
                             format!("{}: a command in direct_url failed. Run it separately to see the error.", self.shown_file())
                         } else {
                             format!("{}: \"direct_url\" runs `{c}`, {why}.", self.shown_file())
@@ -559,7 +583,7 @@ impl Project {
         for (k, part) in parts.iter().enumerate() {
             match part {
                 Part::Text(_) => sql.push_str(texts[k].as_deref().unwrap_or_default()),
-                Part::Command(c) => sql.push_str(&self.command_output(c).map_err(|why| format!("{}: \"migrate.schema\" runs `{c}`, {why}.", self.shown_file()))?),
+                Part::Command(c) => sql.push_str(&self.command_output("migrate.schema", c).map_err(|why| format!("{}: \"migrate.schema\" runs `{c}`, {why}.", self.shown_file()))?),
             }
         }
         // A schema of no SQL would have every table dropped, as a variable set empty makes one.
@@ -598,11 +622,40 @@ impl Project {
         env
     }
 
-    fn command_output(&self, command: &str) -> Result<String, String> {
-        let env = self.resolved_env();
+    /// The project file in its directory as the system spells it, which names the project however it
+    /// was reached. A project file that is a link is its own directory's, not the file's it leads to.
+    fn real_file(&self) -> PathBuf {
+        let name = self.file.as_deref().and_then(Path::file_name).unwrap_or_default();
+        reylo_engine_core::url::real_dir(&self.root).join(name)
+    }
+
+    /// The environment the command of `key` runs in, [`Project::resolved_env`] with the command named
+    /// in [`RUNNING`], or why it isn't run: it runs inside itself already, [`NESTED_RUNS`] deep, or
+    /// inside [`NESTED_COMMANDS`] others.
+    pub fn command_env(&self, key: &str) -> Result<HashMap<String, String>, String> {
+        let mut env = self.resolved_env();
+        let file = self.real_file();
+        let this = format!("{key} {}", file.display());
+        let mut running: Vec<&str> = self.env.get(RUNNING).map(|r| r.lines().collect()).unwrap_or_default();
+        if running.len() >= NESTED_COMMANDS || running.iter().filter(|r| **r == this).count() >= NESTED_RUNS {
+            return Err(starts_itself(key, &file));
+        }
+        running.push(&this);
+        env.insert(RUNNING.into(), running.join("\n"));
+        Ok(env)
+    }
+
+    fn command_output(&self, key: &str, command: &str) -> Result<String, String> {
+        let env = self.command_env(key)?;
         let (ended, stdout, stderr) = run_command(command, &self.root, &env)?;
         if let Some(how) = ended {
-            let said = String::from_utf8_lossy(&stderr).lines().map(str::trim).find(|l| !l.is_empty()).map(|l| format!(": {}", l.chars().take(300).collect::<String>())).unwrap_or_default();
+            let stderr = String::from_utf8_lossy(&stderr);
+            // The refusal of a run inside this one, whole, rather than the start of what each run between says of it.
+            let itself = starts_itself(key, &self.real_file());
+            if stderr.contains(&itself) {
+                return Err(itself);
+            }
+            let said = stderr.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| format!(": {}", l.chars().take(300).collect::<String>())).unwrap_or_default();
             return Err(format!("which {how}{said}"));
         }
         let value = String::from_utf8_lossy(&stdout).trim_end_matches(['\r', '\n']).to_string();
@@ -1068,6 +1121,33 @@ mod tests {
         // A fallback in the schema's SQL may span its lines.
         let p = read("migrate:\n  schema: |\n    ${UNSET_SCHEMA_X:-\n    create table t (id int);\n    create table u (id int);\n    }\n");
         assert_eq!(p.migrate_schema().unwrap().as_deref(), Some("\ncreate table t (id int);\ncreate table u (id int);\n\n"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_command_runs_twice_inside_itself_at_most() {
+        let dir = std::env::temp_dir().join(format!("reylo-running-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".reylo.yaml"), "direct_url: postgres://u:$(secret-command)@h/app\nmigrate:\n  schema: $(print-schema)\n").unwrap();
+        let inside = |commands: &[String], build: bool| {
+            let mut env = HashMap::from([(RUNNING.to_string(), commands.join("\n"))]);
+            env.extend(build.then(|| ("OUT_DIR".to_string(), "out".to_string())));
+            Project::resolve(&dir, env).unwrap()
+        };
+        let file = reylo_engine_core::url::real_dir(&dir).join(".reylo.yaml");
+        let (url, schema) = (format!("direct_url {}", file.display()), format!("migrate.schema {}", file.display()));
+        // A run of another key's command, or another project's, is no run of this one.
+        let others = [url.clone(), schema.clone(), "direct_url /other/.reylo.yaml".to_string()];
+        assert_eq!(inside(&others, false).command_env("direct_url").unwrap()[RUNNING], [&others[..], std::slice::from_ref(&url)].concat().join("\n"));
+        let twice = [url.clone(), url.clone()];
+        assert_eq!(inside(&twice, false).type_check_url().unwrap_err(), format!(".reylo.yaml: \"direct_url\" runs `secret-command`, {}.", starts_itself("direct_url", &file)));
+        // Cargo keeps its diagnostics, so the command stays out of them.
+        assert_eq!(inside(&twice, true).type_check_url().unwrap_err(), format!(".reylo.yaml: \"direct_url\" runs a command {}.", starts_itself("direct_url", &file)));
+        assert_eq!(inside(&[schema.clone(), schema], false).migrate_schema().unwrap_err(), format!(".reylo.yaml: \"migrate.schema\" runs `print-schema`, {}.", starts_itself("migrate.schema", &file)));
+        // Each a project of its own, as copies of one are.
+        let copies: Vec<String> = (0..NESTED_COMMANDS).map(|n| format!("direct_url /copy-{n}/.reylo.yaml")).collect();
+        assert!(inside(&copies[1..], false).command_env("direct_url").is_ok());
+        assert_eq!(inside(&copies, false).command_env("direct_url").unwrap_err(), starts_itself("direct_url", &file));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
