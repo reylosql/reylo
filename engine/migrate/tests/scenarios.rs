@@ -15669,10 +15669,11 @@ fn a_projects_own_table_comes_and_goes_beside_prisma_8s() {
     on_a_main_threads_stack(|| async {
         let Some(mut p) = P::new(Dialect::Postgres).await else { return };
         let app = "create table users (id integer primary key);";
-        p.exec(&format!("{app}{PRISMA_8}")).await;
+        p.exec(&format!("{app}{PRISMA_8} insert into prisma.signatures (space, core_hash, profile_hash) values ('app', 'a', 'b');")).await;
         assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", p.peek());
         let own = format!("{app} create schema prisma; create table prisma.accounts (id integer primary key);");
-        for (schema, drop, tables) in [(&own[..], &[][..], 5), (app, &["prisma.accounts"], 4), (&own[..], &[], 5)] {
+        let pushes: [(&str, &[&str], usize); 3] = [(&own, &[], 5), (app, &["prisma.accounts"], 4), (&own, &[], 5)];
+        for (schema, drop, tables) in pushes {
             p.schema(schema);
             assert_eq!(p.db_push_with(&push(drop, &[], false)).await, 0, "{}", p.peek());
             assert_eq!(p.rows("select 1 from pg_tables where schemaname = 'prisma'").await.len(), tables);
@@ -15683,7 +15684,7 @@ fn a_projects_own_table_comes_and_goes_beside_prisma_8s() {
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
         assert_eq!(p.status().await, 0, "{}", p.peek());
         assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
-        assert_has!(p.output(), r"Dropped [^\n]*prisma\.signatures");
+        assert_has!(p.output(), r"Dropped [^\n]*prisma\.signatures \(1 row\)");
         assert_eq!(p.status().await, 0, "{}", p.peek());
     });
 }
