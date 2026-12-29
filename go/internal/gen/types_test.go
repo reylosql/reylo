@@ -430,3 +430,73 @@ func TestDeclaredTypes(t *testing.T) {
 		}
 	}
 }
+
+// TestCompositeTypes declares a composite whose every field may be null once for the package, named after
+// it, and any other after its statement, shared where two statements know the same of it.
+func TestCompositeTypes(t *testing.T) {
+	text := &Type{Kind: "string"}
+	row := func(label string, nullable bool, names ...string) *Type {
+		c := &Type{Kind: "struct", Label: label}
+		for _, n := range names {
+			c.Fields = append(c.Fields, Slot{Name: n, Type: text, Nullable: nullable})
+		}
+		return c
+	}
+	p := newPkg("db", pgx)
+	p.dialect = "postgres"
+	for _, c := range []struct {
+		query string
+		typ   *Type
+		want  string
+	}{
+		{"Q", row("public.address", true, "street", "zip"), "Address"},
+		{"R", row("public.address", true, "street", "zip"), "Address"},
+		{"Q", row("public.users", false, "id"), "QC"},
+		{"R", row("public.users", false, "id"), "RC"},
+		{"Q", row("crm.address", true, "street"), "CrmAddress"},
+		{"Q", row("public.crm_address", true, "street"), "the composites crm.address and public.crm_address are both the Go type CrmAddress"},
+		{"Q", row("public.pair", true, "a b", "a_b"), `column "c" has the fields "a b" and "a_b", which are both the Go field AB`},
+		{"Q", row("public.keys", true, "a,b"), `column "c": encoding/json cannot represent "a,b"`},
+		{"S", &Type{Kind: "array", Element: &Slot{Type: row("public.address", true, "street", "zip"), Nullable: true}}, "[]*Address"},
+	} {
+		m := &mapper{pkg: p, file: newFile("q.sql"), query: c.query}
+		got, err := m.goType(c.typ, place{name: "c", where: `column "c"`})
+		if err != nil {
+			got = err.Error()
+		}
+		if !strings.HasPrefix(got, c.want) {
+			t.Errorf("%s: got %q, want %q", c.typ.Label, got, c.want)
+		}
+	}
+	if len(p.composites) != 2 || p.canonical("RC") != "QC" {
+		t.Errorf("declared %v, and RC is %s", p.composites, p.canonical("RC"))
+	}
+}
+
+// TestVectors reads a vector as floats on each database that has one, and binds MySQL's as the text its
+// statement's to_vector takes.
+func TestVectors(t *testing.T) {
+	vector := &Type{Kind: "array", Label: "vector", Element: &Slot{Type: &Type{Kind: "float", MantissaBits: 23}}}
+	for _, c := range []struct {
+		target             target
+		dialect, read, arg string
+	}{
+		{pgx, "postgres", "reyloScanAs(&r.C, reyloReadVector)", "reyloArg(reyloOrEmpty(q.C), reyloWriteVector)"},
+		{sqlLib, "mysql", "reyloScanInto(&r.C, reyloParseMySQLVector)", "reyloVectorText(reyloOrEmpty(q.C))"},
+	} {
+		p := newPkg("db", c.target)
+		p.dialect = c.dialect
+		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+		typ, err := m.goType(vector, place{name: "c", where: `column "c"`})
+		if err != nil || typ != "[]float32" {
+			t.Fatalf("%s: %q %v", c.dialect, typ, err)
+		}
+		slot := Slot{Name: "c", Type: vector}
+		if read := m.scan(column{field: "C", typ: typ, slot: slot}); read != c.read {
+			t.Errorf("%s reads with %s, want %s", c.dialect, read, c.read)
+		}
+		if arg := m.bind(slot, typ, "q.C"); arg != c.arg {
+			t.Errorf("%s binds %s, want %s", c.dialect, arg, c.arg)
+		}
+	}
+}
