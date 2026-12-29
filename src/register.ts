@@ -35,13 +35,12 @@ if (!(workerData as { reyloWorker?: boolean } | null)?.reyloWorker) {
       try {
         loaded = nextLoad(url, context);
       } catch (e) {
-        const noSource = (e as NodeJS.ErrnoException).code === "ERR_INVALID_RETURN_PROPERTY_VALUE" && (context.format ?? "commonjs") === "commonjs";
-        if (!noSource || !url.startsWith("file:")) throw e;
+        const noSource = /"source" from the "load" hook but got (null|undefined)\.$/.test((e as Error).message);
+        if (!noSource || (context.format ?? "commonjs") !== "commonjs" || !url.startsWith("file:")) throw e;
         loaded = { format: "commonjs", source: readFileSync(fileURLToPath(url)) };
       }
-      // A file `require` loads is with the CommonJS loader already.
-      const imported = [...context.conditions].includes("import");
-      return imported && /^commonjs(-typescript)?$/.test(loaded.format ?? "") ? { ...loaded, format: "commonjs-sync" } : loaded;
+      // A Buffer is the file as Node read it. Another hook's own source stays as that hook gave it.
+      return loaded.format === "commonjs" && Buffer.isBuffer(loaded.source) ? { ...loaded, format: "commonjs-sync" } : loaded;
     };
     registerHooks({
       load(url, context, nextLoad) {
