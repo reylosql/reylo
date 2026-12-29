@@ -237,12 +237,37 @@ Everything `reylo` prints for a person follows one set of marks and one layout. 
 | ↓ | green | pulled |
 | · | dim | a pending migration's row, and the separator before a timing |
 
+A problem in a `.sql` file takes none of these marks. `reylo lint`, `reylo analyze` and a generator that `.reylo.yaml` configures print it as `tsc` prints an error, in its layout and its colours, through `engine/cli/src/problems.rs`: the place, `error` or `warning`, the message as the type check words it, a blank line, then the SQL with its line numbers and `~` under the place. A blank line sets each problem apart, a file's come in the order of its lines, and `reylo lint` ends with `tsc`'s count:
+
+```
+✓ queries/get_user.sql
+
+queries/order_summary.sql:5:3 - error: column u.emial does not exist (42703)
+
+5   u.emial as customer_email,
+    ~~~~~~~
+
+queries/orders_by_status.sql:1:38 - warning: Postgres reads every row of orders: no index serves its filter status = :status
+
+1 select id, user_id, total_cents from orders where status = :status
+                                       ~~~~~~
+
+Found 1 error and 1 warning in 2 files.
+
+Errors  Warnings  Files
+     1            queries/order_summary.sql:5
+               1  queries/orders_by_status.sql:1
+```
+
+On a terminal, a line wider than it is cut around the marks, with `…`, except on Windows, where its width isn't read. A pipe or a file gets the whole line.
+
 - A command never sits inside a sentence. It goes on its own line, cyan, two spaces in from a lead that names the act and ends in a colon, dim, so the command stands out. In `engine/migrate/src/commands.rs`, `then` and `steps` write this layout, as a refusal's `fix` does.
 - A suggested command carries `--url <url>` where `--url` named the database it runs on, so that run as printed it reaches that database and not the project's. After a development command (`migrate dev`, `migrate new`, `db push`, `db reset`, `db wipe`), whose database is the development database, every suggested command carries it. After any other, the commands that run on that database (`migrate deploy`, `status`, `history`, `init`, `lock`, `db introspect`, `run`) carry it, the development commands never do, and `fix_in_development` and `steps_in_development` leave it off a fix meant for a development database. A lock refusal reads the same in the bundler plugin and the Rust build, whose copies `engine/migrate/tests/lock-refusal-cases.json` holds to the command line's.
 - A note's leads offer the next step for when the reader is ready, in the form "To run them in development:", since nothing needs fixing. A refusal's or a risk's leads say what to do, in the imperative.
 - Leads that offer alternatives are parallel, as "To run them in development:" and "To run them in production:" are, and none starts with "Or".
-- Every line opens with a capitalized word, never a digit, a path, a command or a migration's name, and says what it means at a glance: as short as it can be without losing a fact, and never a phrase the reader has to work out ("The schema is ahead of the migrations", not "Changes in reylo/schema.sql that no migration makes yet"). A count or a name goes later in the line: "This database hasn't run 2 migrations". A row of a list, as a migration's in its table or a passing file's in `reylo lint`, opens with its name, which is the row.
+- Every line opens with a capitalized word, never a digit, a path, a command or a migration's name, and says what it means at a glance: as short as it can be without losing a fact, and never a phrase the reader has to work out ("The schema is ahead of the migrations", not "Changes in reylo/schema.sql that no migration makes yet"). A count or a name goes later in the line: "This database hasn't run 2 migrations". A row of a list, as a migration's in its table or a passing file's in `reylo lint`, opens with its name, which is the row, and a problem in a `.sql` file with its place.
 - What a written migration does is listed under its `✓ Wrote` lines, one line each, opening with a lowercase verb after its mark: the objects it changes (`+ added column users.bio`, `- dropped table tags`, `~ changed view recent`, `~ renamed column posts.title → heading`), then its risks (`! drops column users.nick and its data`, `! rewrites users, copying every row while it blocks reads and writes to it`, `! assumes column posts.title was renamed heading, keeping its rows`), each naming the object it is about.
 - Colour never carries a meaning alone, so the text reads the same where colour is off: a pipe, a file, `NO_COLOR`. Dim is for what a reader may skip.
+- Colour is decided for each stream by itself, since either may go to a file while the other is read. `paint` is for a command's own lines, wherever they go, and `Stream::Stderr.paint` for what goes to stderr beside them.
 - A SQL comment a plan carries is shown as the migration file has it, under a `!`.
 - A usage error is one line on stderr, `reylo <group>: <message>`, as other command-line tools print theirs.

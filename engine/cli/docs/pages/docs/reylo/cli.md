@@ -234,9 +234,10 @@ A statement the database refuses prints its error on stderr, and the command exi
 
 ```terminal
 $ reylo analyze queries/broken.sql > /dev/null
-queries/broken.sql:4:7: column u.emial does not exist (42703)
-  where u.emial = :email
-        ^^^^^^^
+queries/broken.sql:4:7 - error: column u.emial does not exist (42703)
+
+4 where u.emial = :email
+        ~~~~~~~
 ```
 
 If Reylo can't reach the database or read the input, it exits with 2.
@@ -245,9 +246,10 @@ Unindexed filters, joins, and foreign key checks print a warning on stderr witho
 
 ```terminal
 $ reylo analyze q > types.json
-q/by_name.sql:1:16: warning: SQLite reads every row of users: no index serves its filter on name
-  select id from users where name = :name
-                 ^^^^^
+q/by_name.sql:1:16 - warning: SQLite reads every row of users: no index serves its filter on name
+
+1 select id from users where name = :name
+                 ~~~~~
 ```
 
 ### CLI piping
