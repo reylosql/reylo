@@ -471,6 +471,53 @@ func (b JSONBytes) MarshalJSON() ([]byte, error) {
 	return json.Marshal(hex.EncodeToString(b))
 }
 `},
+	"reyloReadObject": {imports: []string{"encoding/json", "fmt"}, src: `// reyloReadObject reads each key of a JSON object into the field it names, and any other into rest.
+func reyloReadObject[V any](b []byte, rest *map[string]V, fields map[string]any) error {
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(b, &object); err != nil {
+		return err
+	}
+	others := map[string]V{}
+	for key, value := range object {
+		var other V
+		field, named := fields[key]
+		if !named {
+			field = &other
+		}
+		if err := json.Unmarshal(value, field); err != nil {
+			return fmt.Errorf("key %q: %w", key, err)
+		}
+		if !named {
+			others[key] = other
+		}
+	}
+	*rest = others
+	return nil
+}
+`},
+	"reyloWriteObject": {imports: []string{"encoding/json", "fmt"}, src: `// reyloWriteObject writes a struct's fields and the keys of rest as one JSON object.
+func reyloWriteObject[V any](fields any, rest map[string]V) ([]byte, error) {
+	b, err := json.Marshal(fields)
+	if err != nil || len(rest) == 0 {
+		return b, err
+	}
+	object := map[string]any{}
+	for key, value := range rest {
+		object[key] = value
+	}
+	var named map[string]json.RawMessage
+	if err := json.Unmarshal(b, &named); err != nil {
+		return nil, err
+	}
+	for key, value := range named {
+		if _, both := rest[key]; both {
+			return nil, fmt.Errorf("reylo: AdditionalProperties holds the key %q, which has a field of its own", key)
+		}
+		object[key] = value
+	}
+	return json.Marshal(object)
+}
+`},
 	"JSONTime": {imports: []string{"encoding/json", "fmt", "regexp", "strconv", "strings", "time"}, src: jsonTimeHelper},
 	"reyloOrEmpty": {src: `// reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
 func reyloOrEmpty[S ~[]E, E any](s S) S {

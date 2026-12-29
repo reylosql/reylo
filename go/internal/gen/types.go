@@ -243,7 +243,7 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		// A row parameter's fields travel as JSON, which the statement reads back into its columns.
 		inner := at
 		inner.inJSON = inner.inJSON || at.param
-		return m.structType(t.Fields, inner)
+		return m.structType(t.Fields, nil, inner)
 	case "json":
 		if t.Schema == nil || at.param {
 			m.file.imports["encoding/json"] = true
@@ -502,8 +502,9 @@ func jsonTag(key, option string) (string, error) {
 }
 
 // structType declares a struct for an object inside JSON or a row of a rows parameter, named after
-// the statement and the field that holds it.
-func (m *mapper) structType(fields []Slot, at place) (string, error) {
+// the statement and the field that holds it. An object that admits keys no field names, each a value
+// of others, keeps them in a map.
+func (m *mapper) structType(fields []Slot, others *Slot, at place) (string, error) {
 	goName := m.fresh(m.query + nameSuffix(at.name))
 	var b strings.Builder
 	fmt.Fprintf(&b, "// %s is %s.\ntype %s struct {\n", goName, describe(at.where), goName)
@@ -551,7 +552,27 @@ func (m *mapper) structType(fields []Slot, at place) (string, error) {
 		}
 		fmt.Fprintf(&b, "\t%s %s %s\n", field, ft, tag)
 	}
-	b.WriteString("}\n")
+	if others == nil {
+		b.WriteString("}\n")
+		m.file.decls = append(m.file.decls, b.String())
+		return goName, nil
+	}
+	vt, err := m.slotType(*others, at.inside(others.Name, "each other key of "+at.where))
+	if err != nil {
+		return "", err
+	}
+	rest := "AdditionalProperties"
+	for seen[rest] != "" {
+		rest += "_"
+	}
+	fmt.Fprintf(&b, "\t// %s holds the keys the fields above don't name.\n\t%s map[string]%s `json:\"-\"`\n}\n", rest, rest, vt)
+	// encoding/json alone drops such a key, or, matching names in any case, reads it into a field.
+	fmt.Fprintf(&b, "\nfunc (o *%s) UnmarshalJSON(b []byte) error {\n\treturn reyloReadObject(b, &o.%s, map[string]any{\n", goName, rest)
+	for _, f := range fields {
+		fmt.Fprintf(&b, "\t\t%q: &o.%s,\n", f.Name, exported(f.Name))
+	}
+	fmt.Fprintf(&b, "\t})\n}\n\nfunc (o %s) MarshalJSON() ([]byte, error) {\n\ttype fields %s\n\treturn reyloWriteObject(fields(o), o.%s)\n}\n", goName, goName, rest)
+	m.pkg.uses["reyloReadObject"], m.pkg.uses["reyloWriteObject"] = true, true
 	m.file.decls = append(m.file.decls, b.String())
 	return goName, nil
 }

@@ -21,9 +21,54 @@ type EventPayloadRow struct {
 	Payload EventPayloadPayload `json:"payload"`
 }
 
+// EventPayloadKind is one of the values its column allows.
+type EventPayloadKind string
+
+const (
+	EventPayloadKindClick EventPayloadKind = "click"
+	EventPayloadKindKey   EventPayloadKind = "key"
+)
+
+// EventPayloadLabels is the object in the column payload's key labels.
+type EventPayloadLabels struct {
+	Env string `json:"env"`
+	// AdditionalProperties holds the keys the fields above don't name.
+	AdditionalProperties map[string]string `json:"-"`
+}
+
+func (o *EventPayloadLabels) UnmarshalJSON(b []byte) error {
+	return reyloReadObject(b, &o.AdditionalProperties, map[string]any{
+		"env": &o.Env,
+	})
+}
+
+func (o EventPayloadLabels) MarshalJSON() ([]byte, error) {
+	type fields EventPayloadLabels
+	return reyloWriteObject(fields(o), o.AdditionalProperties)
+}
+
 // EventPayloadPayload is the object in the column payload.
 type EventPayloadPayload struct {
-	V json.Number `json:"v"`
+	Kind   EventPayloadKind    `json:"kind"`
+	X      *json.Number        `json:"x,omitzero"`
+	V      *json.Number        `json:"v,omitzero"`
+	Labels *EventPayloadLabels `json:"labels,omitzero"`
+	// AdditionalProperties holds the keys the fields above don't name.
+	AdditionalProperties map[string]json.RawMessage `json:"-"`
+}
+
+func (o *EventPayloadPayload) UnmarshalJSON(b []byte) error {
+	return reyloReadObject(b, &o.AdditionalProperties, map[string]any{
+		"kind":   &o.Kind,
+		"x":      &o.X,
+		"v":      &o.V,
+		"labels": &o.Labels,
+	})
+}
+
+func (o EventPayloadPayload) MarshalJSON() ([]byte, error) {
+	type fields EventPayloadPayload
+	return reyloWriteObject(fields(o), o.AdditionalProperties)
 }
 
 // Run runs the statement and returns its row, or nil when it finds none.

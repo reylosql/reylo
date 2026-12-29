@@ -46,7 +46,7 @@ Beside each `get_user.sql`, a `get_user.sql.go` with:
 
 And one `reylo.go` per package: `DBTX`, the enums the package's statements use, and what their code shares.
 
-When a normalized field name isn't exported, Reylo prefixes `X`, turning `姓名` into `X姓名`. The `json` tags on result columns, nested JSON fields and `row`/`rows` members keep the original keys, including a literal `-`. Generation stops if two names give the same Go field or if `encoding/json` can't represent a key in a tag, as with an empty key or one containing a comma, quote, backslash or backtick. Alias the affected column or rename the key.
+When a normalized field name isn't exported, Reylo prefixes `X`, turning `姓名` into `X姓名`. The `json` tags on result columns, nested JSON fields and `row`/`rows` members keep the original keys, including a literal `-`. Generation stops if two names give the same Go field or if `encoding/json` can't represent a key in a tag, as with an empty key or one containing a comma, quote, backslash or backtick. Alias the affected column or rename the key. An object whose JSON Schema allows other keys is `json.RawMessage` there instead.
 
 A package is written whole, so a path to one `.sql` file writes its whole directory. A search with `/...` passes over the project's `reylo/` directory, whose schema and migrations are no queries. A `.sql.go` whose `.sql` file is gone is removed on the next run, and `reylo.go` once they all are. A file of either name that `reylo generate` didn't write is never replaced.
 
@@ -74,7 +74,7 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 | an enum, a `CHECK` that lists values | a `string` type with a constant per value: a Postgres enum type's is declared once per package, a column's or JSON field's beside its statement |
 | `set` (MySQL) | a slice of a `string` type with a constant per member |
 | an array (Postgres) | a slice; a column's elements are pointers where they may be null |
-| JSON the statement builds, or a JSON column with a JSON Schema `CHECK` | the Go type of its schema, read with `encoding/json`: a struct per object that holds no keys but those it names |
+| JSON the statement builds, or a JSON column with a JSON Schema `CHECK` | the Go type of its schema, read with `encoding/json`: a struct per object, with any keys its schema allows but doesn't name in an `AdditionalProperties` map |
 | JSON with no schema, and every JSON parameter | `json.RawMessage` |
 
 Outside a `STRICT` table, a SQLite column is read as the type it's declared:
@@ -135,6 +135,7 @@ Inside a JSON document, a value uses the JSON representation its database writes
 - **Floats that may be NaN or infinite** use `JSONFloat`, which reads and writes Postgres's `"NaN"` and `"Infinity"`.
 - **Postgres `bytea`** uses `JSONBytes`, which reads and writes its `\x` hex.
 - **Binary members of `::row(…)` and `::rows(…)`** on MySQL and SQLite use `JSONBytes` too. A `[]byte` can be assigned to one directly.
+- **Keys that may be absent or null** are nil for both, and are written back as null.
 - **Enums**, including Postgres enum columns, use a `string` type declared beside the statement. Each type is named after its key, such as `UserWithPostsRole`.
 
 Both `::row(…)` and `::rows(…)` parameters bind as JSON with these types. A nil value sends NULL when nullable, or omits a `?` key for its default. On MySQL, `go-sql` stops at those keys since omitting them needs per-call SQL.

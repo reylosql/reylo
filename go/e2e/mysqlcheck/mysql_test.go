@@ -91,12 +91,27 @@ func mysqlRun(t *testing.T, dsn string) {
 		b, _ := json.Marshal(j)
 		t.Fatalf("json values %s %v", b, err)
 	}
-	// A number a CHECK lists may be written 1.0 for 1.
-	if n, err := (mysqldb.InsertEventQuery{Payload: json.RawMessage(`{"v": 1.0}`)}).Run(ctx, db); err != nil || n != 1 {
-		t.Fatalf("insert event: %d %v", n, err)
+	// An object whose CHECK admits keys it doesn't name keeps them beside its fields, KIND apart from
+	// kind, and a value read and written back is the same document.
+	doc := json.RawMessage(`{"kind": "key", "KIND": "other", "x": 7, "v": 1.0, "at": {"y": [1, null]}, "labels": {"env": "prod", "team": "a"}}`)
+	for id := uint64(1); id <= 2; id++ {
+		if n, err := (mysqldb.InsertEventQuery{Payload: doc}).Run(ctx, db); err != nil || n != 1 {
+			t.Fatalf("insert event: %d %v", n, err)
+		}
+		e, err := mysqldb.EventPayloadQuery{ID: id}.Run(ctx, db)
+		if err != nil || e == nil {
+			t.Fatalf("event %d: %v", id, err)
+		}
+		if o := e.Payload.AdditionalProperties; e.Payload.Kind != mysqldb.EventPayloadKindKey || e.Payload.X.String() != "7" || e.Payload.V.String() != "1.0" || len(o) != 2 || string(o["KIND"]) != `"other"` || e.Payload.Labels.Env != "prod" || len(e.Payload.Labels.AdditionalProperties) != 1 || e.Payload.Labels.AdditionalProperties["team"] != "a" {
+			t.Fatalf("event %d read as %+v", id, e.Payload)
+		}
+		if doc, err = json.Marshal(e.Payload); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if e, err := (mysqldb.EventPayloadQuery{ID: 1}).Run(ctx, db); err != nil || e == nil || e.Payload.V != "1.0" {
-		t.Fatalf("event %+v %v", e, err)
+	var same bool
+	if err := db.QueryRowContext(ctx, "select a.payload = b.payload from events a, events b where a.id = 1 and b.id = 2").Scan(&same); err != nil || !same {
+		t.Fatalf("written back as %s (%v)", doc, err)
 	}
 	// A date given in a zone east of UTC is its own day, not UTC's.
 	if _, err := db.ExecContext(ctx, `update users set born = '1990-05-01' where email = 'b@x'`); err != nil {

@@ -238,15 +238,19 @@ func TestSchemaType(t *testing.T) {
 		{pgx, `{"type": "object", "additionalProperties": {"type": ["string", "null"]}}`, "map[string]*string"},
 		{pgx, `{"type": "object", "properties": {"id": {"type": "integer", "format": "int32"}}, "required": ["id"], "additionalProperties": false}`, "QC"},
 		{pgx, `{"$comment": "pg type ltree2"}`, "json.RawMessage"},
-		// A CHECK's numbers, listed with no type, which a document may write 1.0 for 1.
+		// What a CHECK's schema may admit: keys an object doesn't name, an integer of no stated range
+		// (1.0, or past 64 bits), and text beside a number that is no float's NaN.
+		{pgx, `{"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": true}`, "QC"},
+		{pgx, `{"type": "object", "additionalProperties": true}`, "map[string]json.RawMessage"},
 		{pgx, `{"enum": [1, 2]}`, "json.Number"},
 		{pgx, `{"enum": [1, 2.5]}`, "JSONFloat"},
-		// What a CHECK's schema may admit: an integer of no stated range (1.0, or past 64 bits), text
-		// beside a number that is no float's NaN, and keys an object doesn't name.
+		// Keys Go has no field for: two that are one name, one no tag holds, and a method's name.
+		{pgx, `{"type": "object", "properties": {"type": {}, "@type": {}}, "additionalProperties": true}`, "json.RawMessage"},
+		{pgx, `{"type": "object", "properties": {"👍": {}}, "additionalProperties": true}`, "json.RawMessage"},
+		{pgx, `{"type": "object", "properties": {"marshal_json": {}}, "additionalProperties": true}`, "json.RawMessage"},
 		{sqlLib, `{"type": "integer"}`, "json.Number"},
 		{sqlLib, `{"type": "integer", "minimum": 1}`, "json.Number"},
 		{pgx, `{"anyOf": [{"type": "number", "format": "double"}, {"enum": ["auto"]}]}`, "json.RawMessage"},
-		{pgx, `{"type": "object", "properties": {"a": {"type": "string"}}}`, "json.RawMessage"},
 	} {
 		p := newPkg("db", c.target)
 		p.dialect = "postgres"
