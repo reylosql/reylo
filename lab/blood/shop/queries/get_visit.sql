@@ -1,1 +1,1 @@
-select at, day, seen from visits where id = :id
+select at, day, seen, checked from visits where id = :id

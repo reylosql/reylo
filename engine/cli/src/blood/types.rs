@@ -189,6 +189,12 @@ fn sqlite(t: &Value, codecs: &BloodCodecs) -> Ty {
     let text = || Ty::new("str", Read::FromVal, "sql.text(@)").with_json("std.json.encode(@)");
     let blob = || Ty::new("Vec<u8>", Read::FromVal, "sql.bytes(@.view_of())");
     let boolean = || Ty::new("bool", Read::FromVal, "sql.bool(@)").with_json("std.json.encode(@)");
+    // A column declared a date or a time is read from the text SQLite's date functions write, as
+    // Reylo for Rust reads one, and refuses a number, which counts seconds, milliseconds or days. A
+    // `check (typeof(…) = 'text')` makes it a string of that declared name.
+    if let ("string" | "union", Some(name)) = (kind(t), t["label"].as_str().and_then(sqlite_date)) {
+        return dated(name, codecs).unwrap_or_else(self::text);
+    }
     match kind(t) {
         "boolean" => boolean(),
         "integer" => integer(),
@@ -197,9 +203,6 @@ fn sqlite(t: &Value, codecs: &BloodCodecs) -> Ty {
         "bytes" => blob(),
         "union" => match t["label"].as_str().map(str::to_ascii_uppercase).as_deref() {
             Some("BOOL" | "BOOLEAN") => boolean(),
-            // A column declared a date or a time is read from the text SQLite's date functions write, as
-            // Reylo for Rust reads one, and refuses a number, which counts seconds, milliseconds or days.
-            Some(d) if sqlite_date(d).is_some() => sqlite_date(d).and_then(|name| dated(name, codecs)).unwrap_or_else(text),
             Some(d) if d.contains("INT") => integer(),
             Some(d) if ["CHAR", "CLOB", "TEXT"].iter().any(|n| d.contains(n)) => text(),
             Some(d) if d.contains("BLOB") => blob(),
@@ -228,27 +231,30 @@ impl Module {
 
     pub(super) fn param(&mut self, dialect: Dialect, param: &Value, own: &str) -> Result<Ty, String> {
         if !items(&param["members"]).is_empty() {
-            return self.structured(dialect, &param["type"], own);
+            return self.structured(dialect, param, own);
         }
-        // SQLite compares a date as the text a row holds, whose form only the application knows.
-        if dialect == Dialect::Sqlite && param["type"]["label"].as_str().is_some_and(|d| sqlite_date(d).is_some()) {
-            return Ok(if kind(&param["type"]) == "string" { text() } else { Ty::val() });
+        // SQLite keeps and compares a date as the text it is given, whose form only the application knows.
+        if dialect == Dialect::Sqlite && physical(&param["type"])["label"].as_str().is_some_and(|d| sqlite_date(d).is_some()) {
+            return Ok(if kind(physical(&param["type"])) == "string" { text() } else { Ty::val() });
         }
         self.ty(dialect, &param["type"], own, param["name"].as_str().unwrap_or_default())
     }
 
     /// A `::row(…)` or a `::rows(…)`: a struct of its members, bound as the JSON the statement reads
     /// them from. A member written `name?` is left out where it is `.None`, for the column's default.
-    fn structured(&mut self, dialect: Dialect, t: &Value, own: &str) -> Result<Ty, String> {
+    fn structured(&mut self, dialect: Dialect, param: &Value, own: &str) -> Result<Ty, String> {
+        let t = &param["type"];
         let many = kind(t) == "array";
         let row = if many { &t["element"]["type"] } else { t };
         let name = if many { format!("{own}Item") } else { own.to_string() };
         let mut fields = String::new();
         let mut members = String::new();
-        for member in items(&row["fields"]) {
+        for (i, member) in items(&row["fields"]).iter().enumerate() {
             let raw = member["name"].as_str().unwrap_or_default();
             let id = field(raw).ok_or_else(|| format!("the member {raw:?} makes no field's name: name it with letters, digits and _"))?;
-            let ty = self.ty(dialect, &member["type"], &format!("{name}{}", pascal(raw).unwrap_or_default()), raw)?;
+            // The member's type carries its affinity, NUMERIC for a date, and `written` the name it was given.
+            let date = dialect == Dialect::Sqlite && param["members"][i]["written"].as_str().is_some_and(|d| sqlite_date(d).is_some());
+            let ty = if date { text() } else { self.ty(dialect, &member["type"], &format!("{name}{}", pascal(raw).unwrap_or_default()), raw)? };
             let json = ty.json.clone().ok_or_else(|| format!("{raw}: no Blood value for its type in ::rows"))?;
             let (optional, nullable) = (member["optional"] == true, member["nullable"] == true);
             let value = format!("v.{id}");
@@ -491,6 +497,16 @@ mod tests {
             assert_eq!(sqlite(&json!({"kind": "union", "label": declared}), &BloodCodecs::default()).blood, blood, "{declared}");
         }
         assert_eq!(sqlite(&json!({"kind": "union", "label": "DATE"}), &text).blood, "str");
+        // `check (typeof(day) = 'text')` leaves the column a string of the name it was declared.
+        assert_eq!(sqlite(&json!({"kind": "string", "label": "date"}), &BloodCodecs::default()).blood, "std.time.Date");
+        assert_eq!(sqlite(&json!({"kind": "string", "label": "TEXT"}), &BloodCodecs::default()).blood, "str");
+        // Sent, alone or in a row, a SQLite date is the text its column holds.
+        let mut sent = Module::default();
+        let day = json!({"kind": "string", "label": "date"});
+        assert_eq!(sent.param(Dialect::Sqlite, &json!({"name": "day", "type": day}), "Day").unwrap().blood, "str");
+        let rows = json!({"name": "visits", "members": [{"written": "date"}], "type": {"kind": "array", "element": {"type": {"kind": "struct", "fields": [{"name": "day", "type": {"kind": "union", "label": "NUMERIC"}}]}}}});
+        sent.param(Dialect::Sqlite, &rows, "AddVisits").unwrap();
+        assert!(sent.defined["AddVisitsItem"].contains("pub day: str,"));
         let mut module = Module { codecs: BloodCodecs { json: Some(BloodJson::Text), ..Default::default() }, ..Default::default() };
         assert_eq!(module.ty(Dialect::Postgres, &json!({"kind": "json"}), "Meta", "meta").unwrap().blood, "str");
         assert_eq!(module.ty(Dialect::Postgres, &json!({"kind": "json", "schema": {"type": "array", "items": {"type": "boolean"}}}), "Flags", "flags").unwrap().blood, "Vec<bool>");
