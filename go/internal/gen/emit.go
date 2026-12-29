@@ -341,12 +341,25 @@ func (m *mapper) reader(t *Type, goType string) string {
 		return ""
 	case t.Kind == "json" && strings.TrimPrefix(goType, "*") != "json.RawMessage":
 		return "reyloParseJSON"
+	case t.Kind == "duration" && m.pkg.target == pgx && m.pkg.codec(t) == "time.Duration":
+		// pgx would read a month as 30 days.
+		return "reyloParseInterval"
 	case m.pkg.target == pgx:
 		return ""
+	}
+	switch m.pkg.codec(t) {
+	case civilPath + ".Date":
+		return ""
+	case civilPath + ".DateTime":
+		return "reyloParseCivilDateTime"
+	case civilPath + ".Time":
+		return "reyloParseCivilTime"
 	}
 	switch t.Kind {
 	case "date", "datetime":
 		return "reyloParseWallClock"
+	case "time":
+		return "reyloParseClock"
 	case "instant", "zoned_datetime":
 		// MySQL's driver gives text unless the DSN asks for parseTime.
 		return "reyloParseTime"
@@ -392,6 +405,16 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 	}
 	if m.pkg.target == pgx {
 		return field
+	}
+	if strings.HasPrefix(m.pkg.codec(t), civilPath+".") {
+		if m.pkg.dialect == "mysql" {
+			// Its text, which the value gives itself.
+			return field
+		}
+		if !strings.HasPrefix(goType, "*") {
+			field = "&" + field
+		}
+		return use("reyloCivilArg", field)
 	}
 	switch {
 	case (t.Kind == "date" || t.Kind == "datetime") && m.pkg.dialect == "mysql":

@@ -94,7 +94,7 @@ func Main(name string, args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
-	written, failedDirs := 0, 0
+	proj, written, failedDirs := newProjects(), 0, 0
 	for _, d := range dirs {
 		// A directory whose .sql files are all gone keeps nothing this generator wrote for them.
 		outs := map[string][]byte{}
@@ -104,7 +104,11 @@ func Main(name string, args []string, stdout, stderr io.Writer) int {
 			for _, f := range d.files {
 				ds = append(ds, descs[f])
 			}
-			if outs, err = Generate(t, d.name, d.files, ds); err == nil {
+			var codecs Codecs
+			if codecs, err = proj.codecs(d.path); err == nil {
+				outs, err = Generate(t, codecs, d.name, d.files, ds)
+			}
+			if err == nil {
 				err = foreign(d.path, outs)
 			}
 		}
@@ -130,9 +134,14 @@ func Main(name string, args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// Generate writes one package's files from its statements' descriptors, keyed by file name.
-func Generate(t target, pkgName string, files []string, descs []Descriptor) (map[string][]byte, error) {
+// Generate writes one package's files from its statements' descriptors, keyed by file name, with the
+// Go types its project's file names.
+func Generate(t target, codecs Codecs, pkgName string, files []string, descs []Descriptor) (map[string][]byte, error) {
+	if err := codecs.check(t); err != nil {
+		return nil, err
+	}
 	p := newPkg(pkgName, t)
+	p.codecs = codecs
 	outs := map[string][]byte{}
 	var errs []error
 	// Every statement's own names first, then the database's enums, so that a type nested in one

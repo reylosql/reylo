@@ -34,3 +34,13 @@ create table events (
   payload json not null,
   check (json_schema_valid('{"type":"object","properties":{"v":{"enum":[1,2]}},"required":["v"],"additionalProperties":false}', payload))
 );
+create table invoices (
+  id bigint primary key,
+  total decimal(20, 2) not null,
+  discount decimal(20, 2),
+  due date not null,
+  paid date,
+  sent_at datetime(6) not null,
+  opened_at datetime(6),
+  seen_at timestamp(6) not null
+);

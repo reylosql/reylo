@@ -22,6 +22,7 @@ const (
 type pkg struct {
 	name    string
 	target  target
+	codecs  Codecs
 	dialect string
 	enums   map[string]*enum  // by Go name
 	uses    map[string]bool   // helpers reylo.go declares, by name
@@ -37,7 +38,7 @@ func newPkg(name string, t target) *pkg {
 	} else {
 		shared = append(shared, "ErrTooManyRows", "reyloExactlyOne", "reyloCollect", "reyloCloseRows")
 	}
-	shared = append(shared, "reyloJSONValue", "reyloParam")
+	shared = append(shared, "reyloJSONValue", "reyloParam", "reyloRefused")
 	for h := range helpers {
 		shared = append(shared, h)
 	}
@@ -169,10 +170,8 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	} else if why := m.unread(t, at); why != "" {
 		return "", fmt.Errorf("%s is %s: cast it to text in the statement", at.where, why)
 	}
-	if m.pkg.target == pgx && (t.Label == "inet" || t.Label == "cidr") {
-		// An address and its prefix length, IPv4 or IPv6: pgx's own choice for both.
-		m.file.imports["net/netip"] = true
-		return "netip.Prefix", nil
+	if c := m.pkg.codec(t); c != "" {
+		return m.file.named(c), nil
 	}
 	switch t.Kind {
 	case "boolean":
@@ -209,12 +208,6 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		return "string", nil
 	case "bytes":
 		return "[]byte", nil
-	case "uuid":
-		m.file.imports["github.com/google/uuid"] = true
-		return "uuid.UUID", nil
-	case "instant", "zoned_datetime", "date", "datetime":
-		m.file.imports["time"] = true
-		return "time.Time", nil
 	case "enum":
 		if t.Of != nil && t.Of.Kind != "string" {
 			// Constants of a number or a boolean, `select 1 as one`: the value is its kind's, which no
@@ -253,22 +246,6 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		inner := at
 		inner.inJSON = true
 		return m.schemaType(t.Schema, inner)
-	case "decimal":
-		if m.pkg.target == pgx {
-			// Exact, with infinity and NaN.
-			m.file.imports["github.com/jackc/pgx/v5/pgtype"] = true
-			return "pgtype.Numeric", nil
-		}
-		// Exact: the number as the database writes it, which it reads back the same way.
-		return "string", nil
-	case "duration":
-		if m.pkg.target == pgx {
-			// Exact: months, days and microseconds apart, since a month has no fixed length.
-			m.file.imports["github.com/jackc/pgx/v5/pgtype"] = true
-			return "pgtype.Interval", nil
-		}
-		m.file.imports["time"] = true
-		return "time.Duration", nil
 	case "unknown":
 		if at.param {
 			break
@@ -360,9 +337,8 @@ func (m *mapper) inDocument(t *Type) (string, bool) {
 	case "string":
 		switch {
 		case t.Kind == "uuid":
-			// A UUID's text, which uuid.UUID reads.
-			m.file.imports["github.com/google/uuid"] = true
-			return "uuid.UUID", true
+			// A UUID's text, which each package's UUID reads.
+			return m.file.named(m.pkg.codec(t)), true
 		case t.Kind == "bytes" && postgres:
 			// Postgres writes a bytea as \x and its hex, and reads one back from that text.
 			m.pkg.uses["JSONBytes"] = true
@@ -379,13 +355,8 @@ func (m *mapper) inDocument(t *Type) (string, bool) {
 			// Postgres writes NaN and the infinities as text, and SQLite an infinity as a number past float64.
 			m.pkg.uses["JSONFloat"] = true
 			return "JSONFloat", true
-		case t.Kind == "decimal" && postgres:
-			// Exact, and it reads Postgres's "NaN" and infinities too.
-			m.file.imports["github.com/jackc/pgx/v5/pgtype"] = true
-			return "pgtype.Numeric", true
 		case t.Kind == "decimal":
-			m.file.imports["encoding/json"] = true
-			return "json.Number", true
+			return m.jsonDecimal(), true
 		}
 		return "", false
 	case "boolean":
@@ -401,6 +372,15 @@ func (m *mapper) inDocument(t *Type) (string, bool) {
 	// A union, a tuple and the like, which Go has no type for: any JSON.
 	m.file.imports["encoding/json"] = true
 	return "json.RawMessage", true
+}
+
+// jsonDecimal is the Go type of a decimal inside a document, a JSON number there: the project's own
+// where it reads one, as pgx's does Postgres's "NaN" and infinities too, else the number as written.
+func (m *mapper) jsonDecimal() string {
+	if c := m.pkg.codec(&Type{Kind: "decimal"}); c != "string" {
+		return m.file.named(c)
+	}
+	return m.file.named("encoding/json.Number")
 }
 
 // unread says why a driver can't read or bind a value of t outside a JSON document, where the
@@ -423,6 +403,9 @@ func (m *mapper) unread(t *Type, at place) string {
 	case t.Kind == "array" && t.Element != nil && t.Element.Type != nil && t.Element.Type.Kind == "json":
 		// pgx reads each element with its own JSON codec, which gives a text element its raw JSON.
 		return "an array of JSON documents (aggregate them into one with json_agg)"
+	case t.Kind == "array" && t.Element != nil && t.Element.Type != nil && t.Element.Type.Kind == "duration" && m.pkg.codec(t.Element.Type) == "time.Duration":
+		// pgx reads each element itself, a month as 30 days.
+		return "an array of intervals, which go.codecs.duration's time.Duration can't check"
 	case t.Kind == "struct" && !at.param:
 		// A composite value, which pgx reads only into a type the program registers.
 		return "the composite " + label
