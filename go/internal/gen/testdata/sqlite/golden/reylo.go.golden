@@ -156,6 +156,22 @@ func reyloScanInto[T any](dst *T, read func(any) (T, error)) sql.Scanner {
 	})
 }
 
+// reyloScanIntoNull fills a pointer field, nil for a null, through a reader of the driver's value.
+func reyloScanIntoNull[T any](dst **T, read func(any) (T, error)) sql.Scanner {
+	return reyloScanFunc(func(src any) error {
+		if src == nil {
+			*dst = nil
+			return nil
+		}
+		v, err := read(src)
+		if err != nil {
+			return err
+		}
+		*dst = &v
+		return nil
+	})
+}
+
 // reyloScanOrNil fills a field whose nil is the null, a slice or raw JSON, through a reader of the
 // driver's value.
 func reyloScanOrNil[T any](dst *T, read func(any) (T, error)) sql.Scanner {

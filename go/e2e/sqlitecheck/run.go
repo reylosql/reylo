@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/reylosql/reylo/go/e2e/sqlitedb"
 )
@@ -25,6 +27,41 @@ func Run(t *testing.T, driver string) {
 	if _, err := db.ExecContext(ctx, string(schema)); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("date as text", func(t *testing.T) {
+		if _, err := db.ExecContext(ctx, "insert into visits default values"); err != nil {
+			t.Fatal(err)
+		}
+		if rows, err := (sqlitedb.VisitDaysQuery{}).Run(ctx, db); err != nil || len(rows) != 1 || rows[0].Day != nil {
+			t.Fatalf("NULL day: %v %v", rows, err)
+		}
+		if rows, err := (sqlitedb.VisitTextQuery{}).Run(ctx, db); err != nil || len(rows) != 1 || rows[0].Day != nil {
+			t.Fatalf("NULL bytes: %v %v", rows, err)
+		}
+		for _, day := range []string{"not-a-date", "2026-01-02", "2026-01-02T03:04:05Z", ""} {
+			if _, err := db.ExecContext(ctx, "update visits set day = ?", day); err != nil {
+				t.Fatal(err)
+			}
+			// Some drivers turn even an invalid date into a time.Time. The union drops
+			// the declared type from the analysis, but the driver still sees it.
+			var raw any
+			if err := db.QueryRowContext(ctx, "select day from visits").Scan(&raw); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := (sqlitedb.VisitDaysQuery{}).Run(ctx, db)
+			if _, converted := raw.(time.Time); converted {
+				if err == nil || !strings.Contains(err.Error(), "visit_days.sql") || !strings.Contains(err.Error(), `"day"`) || !strings.Contains(err.Error(), "time.Time") {
+					t.Fatalf("driver converted %q to %v: %v", day, raw, err)
+				}
+			} else if err != nil || len(rows) != 1 || rows[0].Day == nil || *rows[0].Day != day {
+				t.Fatalf("stored %q: %v %v", day, rows, err)
+			}
+			// Even a cast to text can come back as a time.Time for RFC 3339 text.
+			text, err := (sqlitedb.VisitTextQuery{}).Run(ctx, db)
+			if err != nil || len(text) != 1 || text[0].Day == nil || string(text[0].Day) != day {
+				t.Fatalf("cast %q: %v %v", day, text, err)
+			}
+		}
+	})
 	profiles, err := sqlitedb.InsertProfilesQuery{Profiles: []sqlitedb.InsertProfilesProfile{{X姓名: "Han", X: "dash"}}}.Run(ctx, db)
 	if err != nil || len(profiles) != 1 {
 		t.Fatalf("insert profiles: %v %v", profiles, err)
