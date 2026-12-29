@@ -312,6 +312,9 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		// A value whose type the analysis can't infer: whatever the driver gives.
 		return "any", nil
 	}
+	if m.pkg.dialect == "sqlite" && t.Kind == "union" {
+		return "", undecided(t, at)
+	}
 	label := t.Label
 	if label == "" {
 		label = t.Kind

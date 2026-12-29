@@ -32,6 +32,7 @@ export default function reylo(options?: PluginOptions) {
       let used = false;
       build.onLoad({ filter: /\.sql$/ }, async ({ path }) => {
         used = true;
+        if (!build.onEnd) return { contents: await (await tooling(dirname(path))).runtimeModule(path, readSqlFile(path)), loader: "js" };
         const result = await (await tooling(dirname(path))).bundledModule(path, readSqlFile(path), compilation);
         if ("error" in result) throw result.error;
         return { contents: result.code, loader: "js" };
