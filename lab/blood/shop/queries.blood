@@ -80,6 +80,29 @@ pub fn add_orders(p: AddOrdersParams) -> i64 needs { sql.Db } fails { sql.Error 
     sql.frag(r#"insert into orders ("customer_id", "total", "paid") SELECT "reylo.e".value ->> '$."customer_id"', "reylo.e".value ->> '$."total"', CASE WHEN json_type("reylo.e".value, '$."paid"') IS NOT NULL THEN "reylo.e".value ->> '$."paid"' ELSE (0) END FROM json_each(?) AS "reylo.e" WHERE true ORDER BY "reylo.e".key"#).prepare()?.exec([sql.text(reylo_list([e.json() for e in p.orders]))])?
 }
 
+pub struct AddVisitsVisitsItem {
+    pub at: str,
+    pub day: Option<str>,
+    pub checked: str,
+}
+
+priv fn AddVisitsVisitsItem.json(v: AddVisitsVisitsItem) -> str {
+    reylo_object([
+        ("at", Option.Some(std.json.encode(v.at.clone()))),
+        ("day", match v.day { .Some(x) => Option.Some(std.json.encode(x.clone())), .None => .None }),
+        ("checked", Option.Some(std.json.encode(v.checked.clone()))),
+    ])
+}
+
+pub struct AddVisitsParams {
+    pub visits: [AddVisitsVisitsItem],
+}
+
+/// `queries/add_visits.sql`
+pub fn add_visits(p: AddVisitsParams) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.frag(r#"insert into visits ("at", "day", "checked") SELECT "reylo.e".value ->> '$."at"', "reylo.e".value ->> '$."day"', "reylo.e".value ->> '$."checked"' FROM json_each(?) AS "reylo.e" WHERE true ORDER BY "reylo.e".key"#).prepare()?.exec([sql.text(reylo_list([e.json() for e in p.visits]))])?
+}
+
 pub struct GetCustomerParams {
     pub id: i64,
 }
@@ -120,22 +143,24 @@ pub struct GetVisitRow {
     pub at: std.time.DateTime,
     pub day: Option<std.time.Date>,
     pub seen: Option<std.time.Timestamp>,
+    pub checked: std.time.Date,
 }
 
 impl sql.Row for GetVisitRow {
-    fn columns() -> Vec<str> { ["at", "day", "seen"] }
+    fn columns() -> Vec<str> { ["at", "day", "seen", "checked"] }
     fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
         GetVisitRow {
             at: reylo_datetime(r.vals[reylo_at(r, map, 0)?])?,
             day: reylo_opt(r.vals[reylo_at(r, map, 1)?], reylo_date)?,
             seen: reylo_opt(r.vals[reylo_at(r, map, 2)?], reylo_timestamp)?,
+            checked: reylo_date(r.vals[reylo_at(r, map, 3)?])?,
         }
     }
 }
 
 /// `queries/get_visit.sql`
 pub fn get_visit(p: GetVisitParams) -> Option<GetVisitRow> needs { sql.Db } fails { sql.Error } {
-    sql.frag("select at, day, seen from visits where id = ?").prepare()?.query_opt<GetVisitRow>([sql.int(p.id)])?
+    sql.frag("select at, day, seen, checked from visits where id = ?").prepare()?.query_opt<GetVisitRow>([sql.int(p.id)])?
 }
 
 pub struct MarkPaidParams {
@@ -248,6 +273,29 @@ pub struct SetTierParams {
 /// `queries/set_tier.sql`
 pub fn set_tier(p: SetTierParams) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.frag("update customers set tier = ? where id = ?").prepare()?.exec([sql.text(p.tier.label()), sql.int(p.id)])?
+}
+
+pub struct VisitsOnParams {
+    pub day: view str,
+}
+
+@derive(Eq, Show)
+pub struct VisitsOnRow {
+    pub id: i64,
+}
+
+impl sql.Row for VisitsOnRow {
+    fn columns() -> Vec<str> { ["id"] }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+        VisitsOnRow {
+            id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
+        }
+    }
+}
+
+/// `queries/visits_on.sql`
+pub fn visits_on(p: VisitsOnParams) -> Vec<VisitsOnRow> needs { sql.Db } fails { sql.Error } {
+    sql.frag("select id from visits where checked = ?").prepare()?.query_as<VisitsOnRow>([sql.text(p.day.to_owned())])?
 }
 
 /// Where the row's column for `slot` sits, checked against the row.
