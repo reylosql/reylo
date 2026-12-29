@@ -23,38 +23,37 @@ function project() {
   return { root, run, path, env, build: async () => (await sqlModule(path, readFileSync(path, "utf8"), env)).code };
 }
 
-test("a module is kept until what it is written from changes", async () => {
+test("a module is kept until what it is written from changes", async (t) => {
   const { root, run, path, env, build } = project();
-  const written = await build();
+  const emit = t.mock.method(Session.prototype, "emit").mock;
+  // The module, and whether the engine wrote it anew.
+  const built = async () => {
+    const before = emit.callCount();
+    const code = await build();
+    return { code, anew: emit.callCount() > before };
+  };
+  const { code } = await built();
+  assert.deepEqual(await built(), { code, anew: false });
+
   const modules = join(root, "reylo", ".cache", "modules");
   const [name, ...others] = readdirSync(modules);
   assert.deepEqual(others, []);
   const file = join(modules, name!);
-  // A mark in the kept text shows where a build gives it.
-  const mark = () => {
-    const kept = JSON.parse(readFileSync(file, "utf8"));
-    writeFileSync(file, JSON.stringify({ ...kept, code: `${kept.code}// kept` }));
-  };
-  mark();
-  assert.equal(await build(), `${written}// kept`);
-
-  for (const damaged of ["", "{", "null", "{}", JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), code: 1 })]) {
+  const kept = JSON.parse(readFileSync(file, "utf8"));
+  for (const damaged of ["", "{", "null", "{}", JSON.stringify({ ...kept, code: `${kept.code} ` }), JSON.stringify({ ...kept, libraries: [null] })]) {
     writeFileSync(file, damaged);
-    assert.equal(await build(), written, damaged);
+    assert.deepEqual(await built(), { code, anew: true }, damaged);
+    assert.deepEqual(await built(), { code, anew: false }, damaged);
   }
 
-  mark();
   writeFileSync(path, "select name from users where id = :id");
-  assert.doesNotMatch(await build(), /kept/);
-
-  mark();
+  assert.equal((await built()).anew, true);
   run("drop table users; create table users (id integer primary key, name text) strict");
   await (await Session.for(join(root, "queries"), env)).recheck();
-  assert.doesNotMatch(await build(), /kept/);
-
-  mark();
+  assert.equal((await built()).anew, true);
   writeFileSync(join(root, ".reylo.yaml"), "sqlcommenter: false\n");
-  assert.doesNotMatch(await build(), /kept/);
+  assert.equal((await built()).anew, true);
+  assert.equal((await built()).anew, false);
 });
 
 test("a relative REYLO_CONFIG names the file of the working directory at each build", async () => {

@@ -55,8 +55,8 @@ const resolvedKey = (from: string) => `${from}\0${process.cwd()}`;
  * since, which may have printed another URL; and where a build must read the database, the build,
  * whose session is its own.
  */
-function stillResolved(from: string, env: NodeJS.ProcessEnv): Resolved | undefined {
-  const known = resolved.get(resolvedKey(from));
+function stillResolved(key: string, env: NodeJS.ProcessEnv): Resolved | undefined {
+  const known = resolved.get(key);
   if (!known || known.env !== env || env === process.env) return undefined;
   const { session, observed } = known;
   const { url, requireLive } = session.project;
@@ -80,7 +80,8 @@ async function resolveFrom(from: string, env: NodeJS.ProcessEnv): Promise<Resolv
 export async function bundledModule(path: string, sql: string, build?: object, env = buildEnvironment(build)): Promise<SqlModule | (ModuleWatches & { error: Error })> {
   const from = dirname(path);
   for (let attempt = 0; ; attempt++) {
-    const found = stillResolved(from, env) ?? (await resolveFrom(from, env));
+    const key = resolvedKey(from);
+    const found = stillResolved(key, env) ?? (await resolveFrom(from, env));
     const { observed, session } = found;
     let result: { code: string; entry: string } | { error: Error };
     try {
@@ -90,7 +91,7 @@ export async function bundledModule(path: string, sql: string, build?: object, e
     }
     const inputs = watchInputs(found.files);
     if (!found.moved && await currentBatch(observed)) {
-      if (!("error" in result)) resolved.set(resolvedKey(from), found);
+      if (!("error" in result) && key === resolvedKey(from)) resolved.set(key, found);
       if (!accept(build, observed)) return { error: new Error(`${path}: project or package inputs changed during the build; try again.`), ...inputs };
       return { ...result, ...inputs };
     }

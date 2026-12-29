@@ -227,11 +227,13 @@ export class Session {
    */
   keptModule(input: { source: string }): { module?: EmittedModule; keep(module: EmittedModule): void } {
     const file = join(this.project.cache, "modules", `${sha256(input.source).slice(0, 32)}.json`);
-    const from = sha256(JSON.stringify([this.#emitter, input]));
-    const keep = ({ code, libraries }: EmittedModule) => void writeCache(this.project.cache, file, JSON.stringify({ from, code, libraries }) + "\n");
+    const from = JSON.stringify([this.#emitter, input]);
+    // One checksum of the input and the module, so that a damaged file is no more a match than another input's.
+    const sum = ({ code, libraries }: EmittedModule) => sha256(JSON.stringify([from, code, libraries]));
+    const keep = (module: EmittedModule) => void writeCache(this.project.cache, file, JSON.stringify({ sum: sum(module), code: module.code, libraries: module.libraries }) + "\n");
     try {
-      const kept = JSON.parse(readFileSync(file, "utf8")) as EmittedModule & { from: string };
-      if (kept.from === from && typeof kept.code === "string" && Array.isArray(kept.libraries)) return { module: kept, keep };
+      const kept = JSON.parse(readFileSync(file, "utf8")) as EmittedModule & { sum: string };
+      if (kept.sum === sum(kept)) return { module: kept, keep };
     } catch {}
     return { keep };
   }
