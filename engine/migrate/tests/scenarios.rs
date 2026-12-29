@@ -1086,12 +1086,12 @@ fn a_heading_names_a_database_whose_name_holds_an_at() {
         for d in [Dialect::Postgres, Dialect::Mysql] {
             let Some(mut p) = P::new(d).await else { continue };
             let (own, name) = (p.url.clone(), format!("{}@pr-1", p.name));
-            let q = if d == Dialect::Postgres { '"' } else { '`' };
+            let (q, template) = if d == Dialect::Postgres { ('"', " template template0") } else { ('`', "") };
             let mut admin = Db::connect(&own, &p.dir).await.unwrap();
-            admin.exec(&format!("create database {q}{name}{q}")).await.unwrap();
+            admin.exec(&format!("create database {q}{name}{q}{template}")).await.unwrap();
             p.url = with_database(&own, &name);
             p.file("20261027100000_a.sql", "create table a (id int);");
-            let on = format!("{}@pr-1", reylo_migrate::db::connected_url(&own));
+            let on = with_database(&reylo_migrate::db::connected_url(&own), &name);
             assert_eq!(p.migrate().await, 0, "{}", p.peek());
             assert!(p.output().contains(&format!("Applying to {on}\n")), "{on}: {}", p.peek());
             p.status().await;
