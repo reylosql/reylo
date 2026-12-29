@@ -339,9 +339,28 @@ func generated(path string) bool {
 	return strings.HasPrefix(line, header)
 }
 
-// parse reads the engine's output, one descriptor per line, naming the file of each. A run of one
-// file prints no file name, so it is that one.
+// parse keys each descriptor by the path requested: the engine prints paths under the working
+// directory relatively and others absolutely. A run of one file prints no file name.
 func parse(out []byte, files []string) (map[string]Descriptor, error) {
+	// Getwd can return a symlink from PWD, whose parent need not be where the engine reads
+	// "..". Resolve just the working directory, not links in the paths the engine was given.
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	if physical, err := filepath.EvalSymlinks(cwd); err == nil {
+		cwd = physical
+	}
+	absolute := func(path string) string {
+		if filepath.IsAbs(path) {
+			return filepath.Clean(path)
+		}
+		return filepath.Join(cwd, path)
+	}
+	requested := make(map[string]string, len(files))
+	for _, f := range files {
+		requested[absolute(f)] = f
+	}
 	descs := map[string]Descriptor{}
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	sc.Buffer(make([]byte, 1<<20), 1<<30)
@@ -357,7 +376,11 @@ func parse(out []byte, files []string) (map[string]Descriptor, error) {
 		if d.File == "" && len(files) == 1 {
 			d.File = files[0]
 		}
-		descs[filepath.Clean(d.File)] = d
+		f, ok := requested[absolute(d.File)]
+		if !ok {
+			return nil, fmt.Errorf("the engine printed an unexpected file: %s", d.File)
+		}
+		descs[f] = d
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
