@@ -318,7 +318,7 @@ func (m *mapper) scan(c column) string {
 	}
 	m.pkg.uses[reader] = true
 	parse := reader
-	if reader == "reyloParseJSON" || reader == "reyloParseSet" {
+	if reader == "reyloParseJSON" || reader == "reyloParseSet" || reader == "reyloSQLiteStored" {
 		parse = fmt.Sprintf("%s[%s]", reader, base)
 	}
 	switch {
@@ -360,6 +360,20 @@ func (m *mapper) reader(t *Type, goType string) string {
 		return "reyloText"
 	case m.pkg.dialect == "sqlite" && t.Kind == "bytes":
 		return "reyloSQLiteBlob"
+	case m.pkg.dialect == "sqlite" && (t.Kind == "date" || t.Kind == "datetime" || t.Kind == "instant"):
+		switch m.pkg.codec(t) {
+		case civilPath + ".Date":
+			return "reyloSQLiteCivilDate"
+		case civilPath + ".DateTime":
+			return "reyloSQLiteCivilDateTime"
+		}
+		return "reyloSQLiteTime"
+	case t.declared && t.Kind == "boolean":
+		return "reyloSQLiteBool"
+	case t.declared && (t.Kind == "integer" || t.Kind == "float"):
+		return "reyloSQLiteStored"
+	case m.pkg.dialect == "sqlite" && t.Kind == "uuid":
+		return "reyloSQLiteUUID"
 	}
 	switch m.pkg.codec(t) {
 	case civilPath + ".Date":

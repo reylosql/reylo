@@ -39,14 +39,14 @@ func readCodecs(t *testing.T, path string) (c Codecs) {
 }
 
 // TestGolden writes each sample package from the descriptors the engine printed for its statements
-// (on its schema.sql), and compares every file with its golden copy. The invoice statements are written
-// again with the Go types codecs.yaml names.
+// (on its schema.sql), and compares every file with its golden copy. The invoice and order statements
+// are written again with the Go types codecs.yaml names.
 func TestGolden(t *testing.T) {
 	for _, c := range []struct {
 		dir    string
 		target target
 		coded  bool
-	}{{"postgres", pgx, false}, {"mysql", sqlLib, false}, {"sqlite", sqlLib, false}, {"sqlserver", sqlLib, false}, {"postgres", pgx, true}, {"mysql", sqlLib, true}, {"sqlserver", sqlLib, true}} {
+	}{{"postgres", pgx, false}, {"mysql", sqlLib, false}, {"sqlite", sqlLib, false}, {"sqlserver", sqlLib, false}, {"postgres", pgx, true}, {"mysql", sqlLib, true}, {"sqlite", sqlLib, true}, {"sqlserver", sqlLib, true}} {
 		name, codecs := c.dir, Codecs{}
 		if c.coded {
 			name, codecs = c.dir+"-codecs", readCodecs(t, filepath.Join("testdata", c.dir, "codecs.yaml"))
@@ -70,7 +70,7 @@ func TestGolden(t *testing.T) {
 			sort.Strings(files)
 			var ds []Descriptor
 			if c.coded {
-				files = slices.DeleteFunc(files, func(f string) bool { return !strings.Contains(f, "invoice") })
+				files = slices.DeleteFunc(files, func(f string) bool { return !strings.Contains(f, "invoice") && !strings.Contains(f, "order") })
 			}
 			for _, f := range files {
 				ds = append(ds, descs[f])

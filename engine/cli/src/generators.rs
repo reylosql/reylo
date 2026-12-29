@@ -394,7 +394,10 @@ async fn run_all(project: &Project, cwd: &Path, env: &HashMap<String, String>, u
                 .or_else(|| target.command.first().map(String::as_str))
                 .unwrap_or("generator")
         });
-        match invoke_generator(label, target.command, target.work_dir, &project.root, &child_env, &params) {
+        // A configured generator that runs `reylo generate` would run itself. Its command stays out of
+        // the refusal, since an argument may hold a variable's value, such as a token.
+        let env = target.name.map_or_else(|| Ok(child_env.clone()), |name| project.command_env(&format!("generators.{name}")).map_err(|why| format!("runs a command {why}")));
+        match env.and_then(|env| invoke_generator(label, target.command, target.work_dir, &project.root, &env, &params)) {
             Ok(result) => {
                 for warning in &result.warnings {
                     match target.name {

@@ -8,7 +8,8 @@
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { Session } from "./analyze.ts";
-import { libraryProblem, ownershipCandidates, refusalOf, sourceName } from "./project.ts";
+import { commandModule } from "./command-module.ts";
+import { insideCommand, libraryProblem, ownershipCandidates, refusalOf, sourceName } from "./project.ts";
 import { analysisWithBases } from "./engine-type.ts";
 import type { Codecs, Library } from "./codecs.ts";
 import type { Dialect } from "./definition.ts";
@@ -40,6 +41,18 @@ export async function sqlModule(path: string, sql: string, env?: NodeJS.ProcessE
   const result = await bundledModule(path, sql, undefined, env);
   if ("error" in result) throw result.error;
   return result;
+}
+
+/**
+ * The text of the statement's module for a program that loads its `.sql` files as it runs (the
+ * preload, Bun's runtime plugin). Inside a command of the file's own project, a file that can't be
+ * typed loads all the same, and its query throws why when it is run (src/command-module.ts).
+ */
+export async function runtimeModule(path: string, sql: string, env: NodeJS.ProcessEnv = process.env): Promise<string> {
+  const result = await bundledModule(path, sql, undefined, env);
+  if (!("error" in result)) return result.code;
+  if (insideCommand(dirname(path), env)) return commandModule(sql, result.error.message);
+  throw result.error;
 }
 
 /** What a directory's `.sql` files resolved to: the session of their project, the files that decided it, each with its version, whether those changed as they were read, and the files a bundler watches. */

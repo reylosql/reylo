@@ -156,6 +156,12 @@ func Generate(t target, codecs Codecs, pkgName string, files []string, descs []D
 		if p.dialect == "" {
 			p.dialect = d.Dialect.Name
 		}
+		if p.dialect == "sqlite" {
+			readDeclared(d.Params, true)
+			if d.Result != nil {
+				readDeclared(d.Result.Columns, false)
+			}
+		}
 		q := query{source: filepath.Base(path), name: exported(strings.TrimSuffix(filepath.Base(path), ".sql")), desc: d}
 		if err := q.declare(p); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", path, err))

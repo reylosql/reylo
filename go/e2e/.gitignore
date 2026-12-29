@@ -5,6 +5,7 @@
 /mysqldb/
 /mysqlcodecs/
 /sqlitedb/
+/sqlitecodecs/
 /mssqldb/
 /mssqlcodecs/
 /.bin/

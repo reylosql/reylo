@@ -61,6 +61,8 @@ type Type struct {
 	// A JSON value's: the JSON Schema every value satisfies, of a document a statement builds the
 	// JSON its database writes there. Without one, any JSON.
 	Schema json.RawMessage `json:"schema"`
+	// Whether the type is a SQLite column's declaration's (readDeclared), to which no value is held.
+	declared bool
 }
 
 // Size is how many elements, characters or bytes a value holds: exactly Exact, or at most Max, where known.
