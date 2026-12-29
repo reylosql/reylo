@@ -5132,11 +5132,14 @@ fn created_schemas(opts: &Options) -> Vec<String> {
     texts.iter().flat_map(|t| schemas_in(t)).collect()
 }
 
-/// The schemas `sql` creates, each by the name Postgres gives it: in lowercase unless quoted.
+/// The schemas `sql` creates, in a `do` block's body too, each by the name Postgres gives it: in
+/// lowercase unless quoted.
 fn schemas_in(sql: &str) -> Vec<String> {
     static SCHEMA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bcreate\s+schema\s+(?:if\s+not\s+exists\s+)?(?:"([^"]+)"|([A-Za-z0-9_$-]+))"#).expect("a valid pattern"));
-    let uncommented = crate::sql::tokenize(sql, Dialect::Postgres).iter().map(|token| token.text.clone()).collect::<Vec<_>>().join(" ");
-    SCHEMA.captures_iter(&uncommented).map(|c| c.get(1).map_or_else(|| c[2].to_lowercase(), |quoted| quoted.as_str().to_string())).filter(|s| s != "authorization").collect()
+    let mut tokens = crate::sql::tokenize(sql, Dialect::Postgres);
+    tokens.retain(|t| t.kind != crate::sql::TokenKind::Str || t.text.starts_with('$'));
+    let code = tokens.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
+    SCHEMA.captures_iter(&code).map(|c| c.get(1).map_or_else(|| c[2].to_lowercase(), |quoted| quoted.as_str().to_string())).filter(|s| s != "authorization").collect()
 }
 
 /// Whether the project's own files create the platform's publication, as those of a project begun
@@ -17662,6 +17665,12 @@ mod tests {
         let after = lines(&["table archive.orders", "column archive.orders.status text default 'archived'::text"]);
         let steps = Steps { dialect: Dialect::Postgres, before: &before, moved: Some(&moved), renamed: None, columns: None, after: &after };
         assert_eq!(summary_lines(&steps, &[], &[], &[]), ["  ~ moved table orders → archive.orders", "  ~ changed column archive.orders.status"]);
+    }
+
+    #[test]
+    fn the_schemas_a_file_creates_are_read_from_its_code() {
+        let sql = "-- create schema a;\ncomment on table t is 'create schema b'; create schema C; create schema if not exists \"D\"; do $$ begin create schema e; end $$;";
+        assert_eq!(schemas_in(sql), ["c", "D", "e"]);
     }
 
     #[test]
