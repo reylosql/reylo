@@ -362,10 +362,12 @@ const NESTED_RUNS = 2;
 const NESTED_COMMANDS = 4;
 /** Why a command isn't run inside `NESTED_COMMANDS` others, after its name in a message (`TOO_DEEP` in engine/native/src/project.rs). */
 const TOO_DEEP = "which would run inside four other commands that each use Reylo, the most it allows. Inside them, pass --url to each reylo command";
+/** What `startsItself`'s reason holds (`ENDLESS` in engine/native/src/project.rs). */
+const ENDLESS = "and so starts itself again without end";
 
 /** Why `direct_url`'s command in the project file `file` isn't run again inside itself, after its name in a message (`starts_itself` in engine/native/src/project.rs). It is read from a run further out, whose directory may be another, so it names the file whole. */
 function startsItself(file: string): string {
-  return `which uses Reylo on its own project, ${file}, and so starts itself again without end. Inside it, pass --url to each reylo command, and run or build no query from a .sql file`;
+  return `which uses Reylo on its own project, ${file}, ${ENDLESS}. Inside it, pass --url to each reylo command, and run or build no query from a .sql file`;
 }
 
 /** A project file in its directory as the system spells it, which names the project however it was reached (`real_file` in engine/native/src/project.rs). A project file that is a link is its own directory's, not the file's it leads to. */
@@ -597,13 +599,15 @@ function commandOutput(command: string, file: string, cwd: string, env: Record<s
   if (shell && "error" in shell) return { error: `which could not start: ${shell.error}` };
   const options: SpawnSyncOptionsWithStringEncoding = { cwd, env: { ...env, [RUNNING]: [...above, own].join("\n") }, encoding: "utf8", timeout: COMMAND_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"], windowsHide: true };
   const run = shell ? spawnSync(shell.binary, ["shell", "-c", command], options) : spawnSync(command, { ...options, shell: true });
-  const said = run.stderr?.split(/\r?\n/).map((line) => line.trim()).find(Boolean)?.slice(0, 300);
+  // Another command's refusal, from a run inside this one, is given whole, for the run outside to know its own by.
+  const lines = run.stderr?.split(/\r?\n/).map((line) => line.trim()) ?? [];
+  const said = lines.find((line) => line.includes(ENDLESS) || line.includes(TOO_DEEP))?.replace(/\.$/, "") ?? lines.find(Boolean)?.slice(0, 300);
   let outcome: { value: string } | { error: string };
   if (run.error) {
     const timedOut = (run.error as NodeJS.ErrnoException).code === "ETIMEDOUT";
     outcome = { error: timedOut ? `which did not finish within ${COMMAND_TIMEOUT_MS / 1000} s` : `which could not start: ${run.error.message}` };
   } else if (run.status !== 0 && run.stderr.includes(itself)) {
-    // The refusal of a run inside this one, whole, rather than the start of what each run between says of it.
+    // This command's own refusal, from a run inside it, stands for what each run between says of it.
     outcome = { error: itself };
   } else if (run.status !== 0) {
     outcome = { error: `which ${run.status === null ? `ended on ${run.signal}` : `exited with code ${run.status}`}${said ? `: ${said}` : ""}` };

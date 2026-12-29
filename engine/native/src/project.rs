@@ -38,6 +38,8 @@ const NESTED_RUNS: usize = 2;
 const NESTED_COMMANDS: usize = 4;
 /// Why a command isn't run inside [`NESTED_COMMANDS`] others, after its name in a message (`TOO_DEEP` in src/project.ts).
 const TOO_DEEP: &str = "which would run inside four other commands that each use Reylo, the most it allows. Inside them, pass --url to each reylo command";
+/// What each of [`starts_itself`]'s reasons holds (`ENDLESS` in src/project.ts).
+const ENDLESS: &str = "and so starts itself again without end";
 
 /// Why the command of `key` in the project file `file` isn't run again inside itself, after its name
 /// in a message (`startsItself` in src/project.ts, for `direct_url`). It is read from a run further
@@ -45,9 +47,9 @@ const TOO_DEEP: &str = "which would run inside four other commands that each use
 fn starts_itself(key: &str, file: &Path) -> String {
     let file = file.display();
     match key {
-        "direct_url" => format!("which uses Reylo on its own project, {file}, and so starts itself again without end. Inside it, pass --url to each reylo command, and run or build no query from a .sql file"),
-        "migrate.schema" => format!("which runs a reylo command that reads migrate.schema in {file}, and so starts itself again without end. Print the schema without one"),
-        _ => format!("which runs reylo generate on its own project, {file}, and so starts itself again without end. Name the generators it needs with -g"),
+        "direct_url" => format!("which uses Reylo on its own project, {file}, {ENDLESS}. Inside it, pass --url to each reylo command, and run or build no query from a .sql file"),
+        "migrate.schema" => format!("which runs a reylo command that reads migrate.schema in {file}, {ENDLESS}. Print the schema without one"),
+        _ => format!("which runs reylo generate on its own project, {file}, {ENDLESS}. Name the generators it needs with -g"),
     }
 }
 
@@ -655,12 +657,15 @@ impl Project {
         let (ended, stdout, stderr) = run_command(command, &self.root, &env)?;
         if let Some(how) = ended {
             let stderr = String::from_utf8_lossy(&stderr);
-            // The refusal of a run inside this one, whole, rather than the start of what each run between says of it.
+            // This command's own refusal, from a run inside it, stands for what each run between says of it.
             let itself = starts_itself(key, &self.real_file());
             if stderr.contains(&itself) {
                 return Err(itself);
             }
-            let said = stderr.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| format!(": {}", l.chars().take(300).collect::<String>())).unwrap_or_default();
+            // Any other command's refusal is given whole, for the run outside this one to know its own by.
+            let lines = || stderr.lines().map(str::trim);
+            let refusal = lines().find(|l| l.contains(ENDLESS) || l.contains(TOO_DEEP)).map(|l| l.strip_suffix('.').unwrap_or(l).to_string());
+            let said = refusal.or_else(|| lines().find(|l| !l.is_empty()).map(|l| l.chars().take(300).collect())).map(|l| format!(": {l}")).unwrap_or_default();
             return Err(format!("which {how}{said}"));
         }
         let value = String::from_utf8_lossy(&stdout).trim_end_matches(['\r', '\n']).to_string();

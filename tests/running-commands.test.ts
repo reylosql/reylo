@@ -34,7 +34,8 @@ db.exec("create table if not exists users (id integer primary key, name text not
 
 /** A project of `files`, each script among them counting its runs, whose `node_modules` holds this checkout. */
 function project(files: Record<string, string>) {
-  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "reylo-running-")));
+  // Longer than what a message gives of a command's own error, which a refusal inside it is never cut to.
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), `reylo-running-${"long-".repeat(20)}`)));
   for (const [name, text] of Object.entries({ "package.json": `{ "type": "module" }`, "user.sql": "select id, name from users where id = :id", ...files })) {
     mkdirSync(dirname(join(root, name)), { recursive: true });
     writeFileSync(join(root, name), name.endsWith(".mjs") ? COUNTED + text : text);
@@ -122,12 +123,12 @@ test("the project that starts itself is the one named, where another's command r
     "other/user.sql": "select id from users",
     "other/db.mjs": `reylo(["analyze", "user.sql"]);\nconsole.log("../app.db");\n`,
   });
-  const said = `.reylo.yaml: "direct_url" runs \`node db.mjs\`, which exited with code 1: reylo analyze: ${refused(join(root, "other"), "node db.mjs")}`.slice(0, 200);
+  const said = `.reylo.yaml: "direct_url" runs \`node db.mjs\`, which exited with code 1: reylo analyze: ${refused(join(root, "other"), "node db.mjs")}`;
   const resolved = await resolve(root);
   const typeCheck = fresh(resolved);
-  assert.equal(typeCheck.result.error!.slice(0, 200), said);
+  assert.equal(typeCheck.result.error, said);
   const binary = fresh(() => reylo(["analyze", "user.sql"]));
-  assert.equal(binary.result.stderr.slice(0, `reylo analyze: `.length + 200), `reylo analyze: ${said}`);
+  assert.equal(binary.result.stderr, `reylo analyze: ${said}\n`);
   assert.deepEqual([typeCheck.runs, binary.runs], [[1, 2], [1, 2]]);
 });
 
@@ -139,7 +140,7 @@ test("a command that copies its project and uses Reylo there ends", async () => 
   });
   const resolved = await resolve(root);
   const typeCheck = fresh(resolved);
-  assert.match(typeCheck.result.error!, /"direct_url" runs `node db\.mjs`, which exited with code 1/);
+  assert.match(typeCheck.result.error!, /which exited with code 1: .*which would run inside four other commands that each use Reylo, the most it allows\./);
   assert.deepEqual(typeCheck.runs, [4]);
   assert.deepEqual(fresh(() => reylo(["analyze", "user.sql"])).runs, [4]);
   // At the limit, whichever command is next is refused, and not said to start itself.
