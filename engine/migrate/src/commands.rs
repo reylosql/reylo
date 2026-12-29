@@ -5127,16 +5127,16 @@ fn created_extensions(opts: &Options) -> Vec<String> {
 
 /// The schemas the project's own files create.
 fn created_schemas(opts: &Options) -> Vec<String> {
-    static SCHEMA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bcreate\s+schema\s+(?:if\s+not\s+exists\s+)?"?([A-Za-z0-9_$-]+)"?"#).expect("a valid pattern"));
     let mut texts = vec![opts.schema_text().ok().flatten().unwrap_or_default()];
     texts.extend(opts.migrations().map(|(files, _)| files.into_iter().map(|f| f.sql).collect::<Vec<_>>()).unwrap_or_default());
-    texts
-        .iter()
-        .flat_map(|t| {
-            let uncommented = crate::sql::tokenize(t, Dialect::Postgres).iter().map(|token| token.text.clone()).collect::<Vec<_>>().join(" ");
-            SCHEMA.captures_iter(&uncommented).map(|c| c[1].to_string()).filter(|s| !s.eq_ignore_ascii_case("authorization")).collect::<Vec<_>>()
-        })
-        .collect()
+    texts.iter().flat_map(|t| schemas_in(t)).collect()
+}
+
+/// The schemas `sql` creates, each by the name Postgres gives it: in lowercase unless quoted.
+fn schemas_in(sql: &str) -> Vec<String> {
+    static SCHEMA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bcreate\s+schema\s+(?:if\s+not\s+exists\s+)?(?:"([^"]+)"|([A-Za-z0-9_$-]+))"#).expect("a valid pattern"));
+    let uncommented = crate::sql::tokenize(sql, Dialect::Postgres).iter().map(|token| token.text.clone()).collect::<Vec<_>>().join(" ");
+    SCHEMA.captures_iter(&uncommented).map(|c| c.get(1).map_or_else(|| c[2].to_lowercase(), |quoted| quoted.as_str().to_string())).filter(|s| s != "authorization").collect()
 }
 
 /// Whether the project's own files create the platform's publication, as those of a project begun
@@ -10669,9 +10669,9 @@ async fn reset_on(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>
     // Emptied, a file Turso's engine wrote holds none of its tables until the migrations make the
     // tables again, each with its sequence.
     let turso = crate::catalog::holds_turso_tables(db).await?;
-    // Prisma 8's own tables stay, unless the project's files make their schema, as `init` wrote it
-    // before it left them out: they go with it, or it couldn't be made again.
-    let prisma = created_schemas(opts).iter().any(|schema| schema == "prisma");
+    // Prisma 8's own tables stay, unless a migration makes their schema, as `init` wrote it before it
+    // left them out: they go with it, or it couldn't be made again.
+    let prisma = files.iter().any(|f| schemas_in(&f.sql).iter().any(|schema| schema == "prisma"));
     // Held across both, so that no run starts on the database emptied, before its migrations run again.
     let rebuilt = with_lock!(db, opts, log, |_held| async {
         match crate::exclude::with_prisma(prisma, emptied(db, server, opts, log)).await? {

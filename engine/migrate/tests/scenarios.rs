@@ -15678,7 +15678,11 @@ fn a_projects_own_table_comes_and_goes_beside_prisma_8s() {
             assert_eq!(p.db_push_with(&push(drop, &[], false)).await, 0, "{}", p.peek());
             assert_eq!(p.rows("select 1 from pg_tables where schemaname = 'prisma'").await.len(), tables);
         }
+        // schema.sql makes their schema and no migration does yet, so a reset leaves Prisma's.
+        assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 1, "{}", p.peek());
         p.exec("drop table prisma.accounts").await;
+        assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select * from prisma.signatures").await.len(), 1);
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "accounts", &Default::default(), log).await).await, 0, "{}", p.peek());
         assert_eq!(p.dev().await, 0, "{}", p.peek());
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
