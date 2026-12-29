@@ -435,26 +435,13 @@ $ reylo migrate init
 $ reylo migrate history push --url $PROD_URL
 ```
 
-Run `history push` on staging and every other database too. It refuses any database whose schema differs from `init.sql`, and leaves out `_prisma_migrations`.
+Run `history push` on staging and every other database too. It refuses any database whose schema differs from `init.sql`, and leaves out Prisma's own tables.
 
 Then retire Prisma Migrate:
 
 - **Delete `prisma/migrations`** (`migrations` on Prisma 8), and remove Prisma's migrate command from CI and deploy scripts.
 - **Keep `schema.prisma` in step** while Prisma Client still runs. After each migration, run `prisma db pull` and `prisma generate`. On Prisma 8, edit `contract.prisma`, then run `prisma contract emit` and `prisma db sign`.
-- **Drop `_prisma_migrations`** on each database once nothing reads it (`drop table if exists _prisma_migrations;`).
-
-Prisma 8 keeps its own tables in a `prisma` schema, which `reylo migrate init` writes into `schema.sql`. Once nothing reads them, delete that schema from the file and generate the migration that drops it:
-
-```terminal
-$ reylo migrate new drop_prisma --drop prisma.config,prisma.contract,prisma.ledger,prisma.signatures
-✓ Wrote reylo/migrations/20261228172655_drop_prisma.sql
-  - dropped schema prisma
-  - dropped sequence prisma.ledger_id_seq
-  - dropped table prisma.config
-  - dropped table prisma.contract
-  - dropped table prisma.ledger
-  - dropped table prisma.signatures
-```
+- **Drop Prisma's own tables** on each database once nothing reads them ([Moving from another tool](/docs/migrate/usage#moving-from-another-tool)).
 
 ### Keeping Prisma Migrate
 
