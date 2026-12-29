@@ -70,7 +70,7 @@ features = [
 
 If a statement reads a type whose feature is off, it fails to compile, and the error says which feature to turn on. A Postgres multirange column or parameter fails to compile too. Cast it with `::text`, or read it as `array(select unnest(col))`. Reylo's crates need Rust 1.94 or later, the oldest sqlx 0.9 builds on.
 
-If several date features are on, macros and codegen pick `jiff` first, then `chrono`, then `time`. To name a type like `jiff::Timestamp` or `uuid::Uuid` yourself, add its crate:
+If your crate's `Cargo.toml` turns on several date features, macros and codegen pick `jiff` first, then `chrono`, then `time`. Other crates in the workspace don't change that, unless your crate has an optional feature that turns on another one. To name a type like `jiff::Timestamp` or `uuid::Uuid` yourself, add its crate:
 
 ```sh
 cargo add jiff@1 uuid@1
