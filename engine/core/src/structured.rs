@@ -2689,8 +2689,8 @@ fn mysql_type(written: &str) -> String {
             t = time.to_string();
         }
     }
-    if t == "char" {
-        t = "char(1)".into();
+    if t == "char" || t == "binary" {
+        t.push_str("(1)");
     }
     if t == "bit" {
         t = "bit(1)".into();
@@ -3219,7 +3219,7 @@ mod tests {
         assert_eq!(mysql_type("bit"), "bit(1)");
         assert_eq!(mysql_type("BIT (8)"), "bit(8)");
         assert_eq!(mysql_type("GeometryCollection"), "geomcollection");
-        for (written, bytes) in [("varchar(20) CHARACTER SET binary", "varbinary(20)"), ("char(3) charset binary", "binary(3)"), ("char (3) byte", "binary(3)"), ("text character set binary", "blob"), ("longtext character set binary", "longblob")] {
+        for (written, bytes) in [("varchar(20) CHARACTER SET binary", "varbinary(20)"), ("char(3) charset binary", "binary(3)"), ("char (3) byte", "binary(3)"), ("char character set binary", "binary(1)"), ("BINARY", "binary(1)"), ("text character set binary", "blob"), ("longtext character set binary", "longblob")] {
             assert_eq!(mysql_type(written), bytes, "{written}");
         }
         // An ENUM of it keeps its labels, and a binary collation leaves text text.
