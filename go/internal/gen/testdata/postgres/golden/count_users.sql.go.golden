@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -39,6 +40,8 @@ func (q CountUsersQuery) Queue(b *pgx.Batch) *Queued[CountUsersRow] {
 }
 
 func scanCountUsersRow(row pgx.CollectableRow) (r CountUsersRow, err error) {
-	err = row.Scan(&r.Total)
+	if err = row.Scan(&r.Total); err != nil {
+		err = fmt.Errorf("count_users.sql: %w", err)
+	}
 	return
 }

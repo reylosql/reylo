@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -51,6 +52,8 @@ func (q GetUserQuery) Queue(b *pgx.Batch) *Queued[*GetUserRow] {
 }
 
 func scanGetUserRow(row pgx.CollectableRow) (r GetUserRow, err error) {
-	err = row.Scan(&r.ID, &r.Email, &r.Name, &r.Bio, &r.Role, &r.CreatedAt)
+	if err = row.Scan(&r.ID, &r.Email, &r.Name, &r.Bio, &r.Role, &r.CreatedAt); err != nil {
+		err = fmt.Errorf("get_user.sql: %w", err)
+	}
 	return
 }
