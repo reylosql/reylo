@@ -5,6 +5,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"iter"
 	"time"
 )
@@ -36,6 +37,8 @@ func (q UsersBornQuery) All(ctx context.Context, db DBTX) iter.Seq2[UsersBornRow
 }
 
 func scanUsersBornRow(rows *sql.Rows) (r UsersBornRow, err error) {
-	err = rows.Scan(&r.ID)
+	if err = rows.Scan(&r.ID); err != nil {
+		err = fmt.Errorf("users_born.sql: %w", err)
+	}
 	return
 }
