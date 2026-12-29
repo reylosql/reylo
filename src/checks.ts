@@ -4,7 +4,7 @@
 // ones its members' types need and an app's bundle holds no other: the engine writes the choice
 // into the module (engine/cli/src/ts_pieces.rs), and `checkFor` and `castCheckFor` make it for a
 // query defined by hand. `checkAny` takes any type, the rare ones with it.
-import { asList, holdsWholeArrays, isMysqlBits, isMysqlSet, type EngineType, type JsonSchema } from "./engine-type.ts";
+import { asList, bareName, holdsWholeArrays, isMysqlBits, isMysqlSet, type EngineType, type JsonSchema } from "./engine-type.ts";
 import { formats } from "./json-formats.ts";
 import { validate, withDefaults, type Format } from "./json-schema.ts";
 import { bitsInteger, columnKind, delimiterOf, describe, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, wideInteger, writeJson, zoned } from "./values.ts";
@@ -401,6 +401,8 @@ export const checkAny: Check = (type, written, v, dialect, fail) => {
       if (dialect === "postgres" && ["lseg", "polygon"].includes(kind)) return postgresLiteral(type, v, (message) => fail(`is ${message}`));
       if (!kind.endsWith("[]")) break;
       if (!Array.isArray(v)) return fail(`is ${written}, an array; got ${describe(v)}.`);
+      // MySQL stores a vector past its column's length as an empty one under INSERT IGNORE.
+      if (dialect === "mysql" && bareName(type) === "vector" && v.length > (lengthOf(written) ?? 2048)) return fail(`is ${written}, at most ${lengthOf(written) ?? 2048} floats; got ${v.length}.`);
       const element = elementOf(written), inner = type.element.type;
       // A level of a Postgres array is told from one element as a parameter tells it (src/values.ts).
       const each = columnKind(inner, dialect);

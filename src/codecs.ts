@@ -499,7 +499,7 @@ function mysqlTime(v: { sign: number; years: number; months: number; weeks: numb
   return `${v.sign < 0 ? "-" : ""}${Math.floor(seconds / 3600)}:${pad(Math.floor(seconds / 60) % 60)}:${pad(seconds % 60)}${fraction && `.${fraction}`}`;
 }
 
-/** A number's digits with no exponent, which ClickHouse's decimals don't read: `1e-7` is `0.0000001`. */
+/** A number's digits with no exponent, which Reylo's check of a ClickHouse decimal refuses: `1e-7` is `0.0000001`. */
 function digitsOf(n: number): string {
   const text = String(n);
   const m = /^(-?)(\d)(?:\.(\d+))?e([+-]\d+)$/.exec(text);

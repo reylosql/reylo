@@ -162,6 +162,10 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		}
 		return "uint64", nil
 	}
+	if at.param && at.inJSON && m.pkg.dialect == "mysql" && t.Kind == "geometry" {
+		// The statement reads its bytes in hexadecimal, and other text there as NULL.
+		return "", fmt.Errorf("%s is a MySQL geometry, which has no Go type: declare it as text and read it with st_geomfromtext in the statement", at.where)
+	}
 	if at.inJSON {
 		if g, ok := m.inDocument(t); ok {
 			return g, nil

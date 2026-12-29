@@ -221,7 +221,7 @@ test("a codec parameter takes its codec's type alone, bound as the text or bytes
   // A SET's array binds as the Set the run time writes as MySQL's text.
   assert.deepEqual(encodeCodec("set:array", ["a", "c"], "tags", "mysql"), new Set(["a", "c"]));
   assert.equal(encodeCodec("decimal:number", 19.5, "price", "postgres"), "19.5");
-  // A number written with an exponent, which ClickHouse's decimals don't read, is its digits.
+  // A number JavaScript writes with an exponent goes as its digits.
   for (const [n, digits] of [[1e-7, "0.0000001"], [-1.25e-9, "-0.00000000125"], [1e21, "1000000000000000000000"], [1.5e22, "15000000000000000000000"]] as const) assert.equal(encodeCodec("decimal:number", n, "price", "clickhouse"), digits);
   // A Postgres numeric holds NaN and the infinities; a MySQL DECIMAL none, and MySQL reads the text NaN as 0.
   assert.equal(encodeCodec("decimal:number", NaN, "price", "postgres"), "NaN");

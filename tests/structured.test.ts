@@ -951,8 +951,19 @@ test("MySQL: each type's value goes back in as a member as `.run()` returned it,
       assert.deepEqual({ config, stored: await own.rows(`select ${text} from target`) }, { config, stored: Array(4).fill(source) });
       await own.db.query("delete from target");
     }
-    // A label the SET doesn't list, which JSON_TABLE leaves out with no error, and a vector's null are refused.
     const root = memberProject("", "mysql2");
+    // ON DUPLICATE KEY UPDATE reads each member as its column does, and a member left out or null is NULL.
+    const vec = Number.parseInt(v) >= 9;
+    await own.db.query(`create table kept (id int primary key, bits bit(12), at point, tags set('a','b')${vec ? ", emb vector(3)" : ""})`);
+    const columns = `id int not null, bits bit(12), at point, tags set('a','b')${vec ? ", emb vector(3)" : ""}`;
+    const upsert = await built(root, own.url, "upsert", `insert into kept :r::rows(${columns}) as n on duplicate key update bits = n.bits, at = n.at, tags = n.tags${vec ? ", emb = n.emb" : ""}`);
+    const point = (x: number) => { const bytes = new Uint8Array(25), at = new DataView(bytes.buffer); bytes[4] = 1; bytes[5] = 1; at.setFloat64(9, x, true); at.setFloat64(17, 2, true); return bytes; };
+    const given = (id: number, x: number) => ({ id, bits: Uint8Array.of(0x0a, 0xa0 + x), at: point(x), tags: new Set(["b"]), ...(vec ? { emb: [x, 0.5, -1] } : {}) });
+    await on(own.db).run(upsert, { r: [given(1, 1), given(2, 2)] });
+    await on(own.db).run(upsert, { r: [given(1, 7), { ...given(2, 2), bits: null, at: null, tags: null, ...(vec ? { emb: null } : {}) }] });
+    const kept = await own.rows(`select id, hex(bits) as bits, st_astext(at) as at, cast(tags as char) as tags${vec ? ", vector_to_string(emb) as emb" : ""} from kept order by id`);
+    assert.deepEqual(kept, [{ id: 1, bits: "AA7", at: "POINT(7 2)", tags: "b", ...(vec ? { emb: "[7.00000e+00,5.00000e-01,-1.00000e+00]" } : {}) }, { id: 2, bits: null, at: null, tags: null, ...(vec ? { emb: null } : {}) }]);
+    // A label the SET doesn't list, which JSON_TABLE leaves out with no error, is refused.
     const insert = await built(root, own.url, "labels", "select r.s from :r::rows(s set('a','b')) as r");
     assert.deepEqual(plain(await on(own.db).run(insert, { r: [{ s: "b,a" }, { s: new Set() }] })), [{ s: "a,b" }, { s: "" }]);
     await assert.rejects(async () => on(own.db).run(insert, { r: [{ s: new Set(["a", "z"]) }] }), /row 1: "s" is set\('a','b'\), whose labels don't include "z"/);

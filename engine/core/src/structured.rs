@@ -1423,9 +1423,9 @@ fn carried(m: &Member, dialect: Dialect, server: &Server) -> Option<(&'static st
     if dialect != Dialect::Mysql || m.schema.is_some() || server.mariadb {
         return None;
     }
-    match mysql_type(&m.ty).split(['(', ' ']).next()? {
-        "vector" => Some(("json", "TO_VECTOR(CAST(", " AS CHAR))")),
-        "geometry" | "point" | "linestring" | "polygon" | "multipoint" | "multilinestring" | "multipolygon" | "geometrycollection" | "geomcollection" => Some(("longtext", "UNHEX(", ")")),
+    match mysql_type(&m.ty).as_str() {
+        "geometry" | "point" | "linestring" | "polygon" | "multipoint" | "multilinestring" | "multipolygon" | "geomcollection" => Some(("longtext", "UNHEX(", ")")),
+        t if t == "vector" || t.starts_with("vector(") && t.ends_with(')') => Some(("json", "TO_VECTOR(CAST(", " AS CHAR))")),
         _ => None,
     }
 }
@@ -2643,7 +2643,7 @@ fn modifiers(written: &str) -> String {
 fn mysql_type(written: &str) -> String {
     let mut t: String = written.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
     t = t.replace(" (", "(").replace("( ", "(").replace(" )", ")").replace(", ", ",").replace(" ,", ",");
-    for (from, to) in [("character varying", "varchar"), ("char varying", "varchar"), ("double precision", "double"), ("character", "char"), ("integer", "int"), ("numeric", "decimal"), ("fixed", "decimal")] {
+    for (from, to) in [("character varying", "varchar"), ("char varying", "varchar"), ("double precision", "double"), ("character", "char"), ("integer", "int"), ("numeric", "decimal"), ("fixed", "decimal"), ("geometrycollection", "geomcollection")] {
         if t.starts_with(from) {
             t = format!("{to}{}", &t[from.len()..]);
         }
@@ -3201,6 +3201,7 @@ mod tests {
         assert_eq!(mysql_type("tinyint(1)"), "tinyint(1)");
         assert_eq!(mysql_type("bit"), "bit(1)");
         assert_eq!(mysql_type("BIT (8)"), "bit(8)");
+        assert_eq!(mysql_type("GeometryCollection"), "geomcollection");
         assert_eq!(mysql_type("numeric"), "decimal(10,0)");
         assert_eq!(mysql_type("DECIMAL( 12 , 2 )"), "decimal(12,2)");
         assert_eq!(mysql_type("dec(5)"), "decimal(5,0)");
