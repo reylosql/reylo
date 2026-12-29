@@ -1078,6 +1078,31 @@ async fn status_shows_what_ran_what_is_pending_and_what_changed(mut p: P) {
     assert_eq!(p.history().await, ["20261027100000_a.sql", "20261027110000_b.sql"]);
 }
 
+/// A database's name may hold an `@`, which a URL's path takes unescaped: once connected, the heading
+/// names the server and the database the run is on, and never what follows the `@` as its host.
+#[test]
+fn a_heading_names_a_database_whose_name_holds_an_at() {
+    on_a_main_threads_stack(|| async {
+        for d in [Dialect::Postgres, Dialect::Mysql] {
+            let Some(mut p) = P::new(d).await else { continue };
+            let (own, name) = (p.url.clone(), format!("{}@pr-1", p.name));
+            let (q, template) = if d == Dialect::Postgres { ('"', " template template0") } else { ('`', "") };
+            let mut admin = Db::connect(&own, &p.dir).await.unwrap();
+            admin.exec(&format!("create database {q}{name}{q}{template}")).await.unwrap();
+            p.url = with_database(&own, &name);
+            p.file("20261027100000_a.sql", "create table a (id int);");
+            let on = with_database(&reylo_migrate::db::connected_url(&own), &name);
+            assert_eq!(p.migrate().await, 0, "{}", p.peek());
+            assert!(p.output().contains(&format!("Applying to {on}\n")), "{on}: {}", p.peek());
+            p.status().await;
+            assert!(p.output().contains(&format!("Migrations on {on}\n")), "{on}: {}", p.peek());
+            forget(&p.url).await;
+            admin.exec(&format!("drop database {q}{name}{q}")).await.unwrap();
+            admin.close().await;
+        }
+    });
+}
+
 async fn lock_writes_the_lock_from_what_a_database_ran(mut p: P) {
     let int = p.t.int;
     p.linear();
@@ -2188,7 +2213,7 @@ async fn a_hotfix_that_cannot_move_ahead_is_undone_then_deployed(mut p: P) {
     }
     // The lead names this database, which a command without --url may not reach, as every command
     // shows one: with no credential or option, which a log keeps.
-    assert!(out.contains(&format!("Undo it on {} ", reylo_migrate::db::shown_url(&p.url))) || out.contains(&format!("Undo it on {},", reylo_migrate::db::shown_url(&p.url))), "{out}");
+    assert!(out.contains(&format!("Undo it on {} ", reylo_migrate::db::connected_url(&p.url))) || out.contains(&format!("Undo it on {},", reylo_migrate::db::connected_url(&p.url))), "{out}");
     assert_eq!(p.locked(), [a, t, wider]);
     assert_eq!(p.history().await, [a]);
     assert_eq!(p.dry_run().await, 1);

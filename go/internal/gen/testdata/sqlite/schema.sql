@@ -2,6 +2,10 @@ create table profiles (
   "姓名" text not null,
   "-" text not null
 ) strict;
+create table visits (
+  id integer primary key,
+  day date check (day is null or typeof(day) = 'text')
+);
 create table users (
   id integer primary key,
   email text not null unique,

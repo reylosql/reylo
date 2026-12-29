@@ -354,6 +354,10 @@ func (m *mapper) reader(t *Type, goType string) string {
 		return "reyloParseInterval"
 	case m.pkg.target == pgx:
 		return ""
+	case m.pkg.dialect == "sqlite" && t.Kind == "string":
+		// A driver may parse a DATE as time.Time, even the zero time on a parse
+		// failure. Scan into *string would format it as if it were the stored text.
+		return "reyloText"
 	case m.pkg.dialect == "sqlite" && t.Kind == "bytes":
 		return "reyloSQLiteBlob"
 	}
