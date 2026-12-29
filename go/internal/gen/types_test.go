@@ -261,3 +261,38 @@ func TestListOfLists(t *testing.T) {
 		t.Errorf("got %q, %v", got, err)
 	}
 }
+
+// Two statements whose JSON or whose values are the same, under one name, share a type, each under its
+// own statement's name; another shape, or another name, is another type.
+func TestSharedTypes(t *testing.T) {
+	settings := func(themes string) *Type {
+		return &Type{Kind: "json", Schema: []byte(`{"type":"object","properties":{"theme":{"enum":[` + themes + `]},"n":{"type":"integer"}},"required":["theme"],"additionalProperties":false}`)}
+	}
+	statement := func(name string, param string, themes string) Descriptor {
+		return Descriptor{Dialect: Dialect{Name: "postgres"}, SQL: "select 1", Params: []Slot{{Name: param, Type: settings(themes)}}}
+	}
+	names := []string{"a.sql", "b.sql", "c.sql", "d.sql", "e.sql"}
+	outs, err := Generate(pgx, "db", names, []Descriptor{
+		statement("a", "settings", `"light","dark"`), statement("b", "settings", `"dark","light"`), statement("c", "settings", `"light"`), statement("d", "prefs", `"light","dark"`),
+		{Dialect: Dialect{Name: "postgres"}, SQL: "select 1", Params: []Slot{{Name: "ids", Type: &Type{Kind: "json", Schema: []byte(`{"type":"array","items":{"type":"integer"}}`)}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, wants := range map[string][]string{
+		"a.sql.go": {"type ASettings struct", "type ATheme string", `"encoding/json"`},
+		"b.sql.go": {"type BSettings = ASettings", "type BTheme = ATheme", "Settings BSettings", `BThemeDark  BTheme = "dark"`},
+		"c.sql.go": {"type CSettings struct", "type CTheme string"},
+		"d.sql.go": {"type DPrefs struct", "type DTheme = ATheme"},
+		"e.sql.go": {"IDs []int64", "reyloJSONArg(reyloOrEmpty(q.IDs))"},
+	} {
+		for _, want := range wants {
+			if !strings.Contains(string(outs[name]), want) {
+				t.Errorf("%s has no %s:\n%s", name, want, outs[name])
+			}
+		}
+	}
+	if strings.Contains(string(outs["b.sql.go"]), `"encoding/json"`) {
+		t.Errorf("b.sql.go imports what only its alias's fields need:\n%s", outs["b.sql.go"])
+	}
+}

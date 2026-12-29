@@ -24,7 +24,8 @@ type InsertUserRow struct {
 }
 
 // InsertUserRole is one of the values its column allows.
-type InsertUserRole string
+// It is the same type as GetUserRole.
+type InsertUserRole = GetUserRole
 
 const (
 	InsertUserRoleAdmin  InsertUserRole = "admin"

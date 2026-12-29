@@ -221,6 +221,10 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 		return "bool", nil
 	case "integer":
 		t := schemaInteger(mm.keywords)
+		if t == "json.Number" && at.written {
+			// A list of ids, or one number: any int64 is one. An object's field has the type a row's has.
+			t = "int64"
+		}
 		if t == "json.Number" {
 			m.file.imports["encoding/json"] = true
 		}

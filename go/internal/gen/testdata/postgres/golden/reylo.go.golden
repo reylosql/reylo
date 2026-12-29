@@ -252,14 +252,6 @@ func reyloParseJSON[T any](src any) (T, error) {
 	return v, err
 }
 
-// reyloRawArg binds a JSON document that takes no SQL NULL as its text: JSON's null for nil.
-func reyloRawArg(v json.RawMessage) any {
-	if v == nil {
-		return "null"
-	}
-	return string(v)
-}
-
 // reyloScanFunc is a column's destination in a row's Scan that reads the driver's value itself.
 type reyloScanFunc func(src any) error
 

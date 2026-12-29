@@ -2,6 +2,7 @@ package gen
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -25,12 +26,14 @@ type pkg struct {
 	dialect string
 	enums   map[string]*enum  // by Go name
 	uses    map[string]bool   // helpers reylo.go declares, by name
+	shapes  map[string]string // the first type declared of each shape a name takes (share)
+	first   map[string]string // each type that is another's alias, and that other
 	names   map[string]string // each name the package declares, and what declares it
 }
 
 // newPkg is a package with reylo.go's own names taken, every helper's among them, used or not.
 func newPkg(name string, t target) *pkg {
-	p := &pkg{name: name, target: t, enums: map[string]*enum{}, uses: map[string]bool{}, names: map[string]string{}}
+	p := &pkg{name: name, target: t, enums: map[string]*enum{}, uses: map[string]bool{}, shapes: map[string]string{}, first: map[string]string{}, names: map[string]string{}}
 	shared := []string{"DBTX", "reyloAtMostOne", "reyloEach"}
 	if t == pgx {
 		shared = append(shared, "Queued", "ErrNotRun")
@@ -56,6 +59,30 @@ func (p *pkg) declare(name, by string) error {
 	return nil
 }
 
+// share says which type of the package goName, the type of a value called name, is the same as: an
+// earlier one of that name and shape, or "" where goName is the first. The two are then one Go type, so
+// that what one statement reads goes into another as it is, while each keeps the name of its own
+// statement, which no other statement's coming or going changes.
+func (p *pkg) share(name, shape, goName string) string {
+	key := name + "\x00" + shape
+	if first, ok := p.shapes[key]; ok {
+		p.first[goName] = first
+		return first
+	}
+	p.shapes[key] = goName
+	return ""
+}
+
+// canonical is a type as every statement of the package writes it, its own name for a shared type
+// replaced with the first's.
+func (p *pkg) canonical(typ string) string {
+	i := strings.LastIndexAny(typ, "*]") + 1
+	if first, ok := p.first[typ[i:]]; ok {
+		return typ[:i] + first
+	}
+	return typ
+}
+
 // reserveEnums keeps the Go name of each enum type slots hold, which enumType declares.
 func (p *pkg) reserveEnums(slots []Slot) {
 	for _, s := range slots {
@@ -79,6 +106,7 @@ func enumName(t *Type) string { return exported(strings.TrimPrefix(t.Label, "pub
 type enum struct {
 	name   string
 	label  string // the database's name for it, empty for a column's own list
+	first  string // the type it is the same as, an earlier statement's, or empty
 	values []EnumValue
 }
 
@@ -113,7 +141,10 @@ type place struct {
 	where  string
 	param  bool
 	inJSON bool
-	one    bool // whether name is singular already, as in a list of lists, whose name is made so once
+	// written is whether the value is a JSON parameter's, or an element of its list, which the
+	// program alone writes.
+	written bool
+	one     bool // whether name is singular already, as in a list of lists, whose name is made so once
 }
 
 func (p place) inside(name, where string) place {
@@ -127,7 +158,7 @@ func (p place) element(each string) place {
 		name = singular(name)
 	}
 	e := p.inside(name, each+" of "+p.where)
-	e.one = true
+	e.one, e.written = true, p.written
 	return e
 }
 
@@ -139,7 +170,7 @@ func (m *mapper) slotType(s Slot, at place) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	nullable := s.Nullable || s.Optional || s.Type != nil && s.Type.Kind == "json" && !at.param && admitsNull(s.Type.Schema)
+	nullable := s.Nullable || s.Optional || s.Type != nil && s.Type.Kind == "json" && admitsNull(s.Type.Schema)
 	if nullable && !strings.HasPrefix(t, "[]") && t != "json.RawMessage" && t != "any" {
 		return "*" + t, nil
 	}
@@ -246,12 +277,13 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		inner.inJSON = inner.inJSON || at.param
 		return m.structType(t.Fields, inner)
 	case "json":
-		if t.Schema == nil || at.param {
+		if t.Schema == nil {
 			m.file.imports["encoding/json"] = true
 			return "json.RawMessage", nil
 		}
+		// A parameter has the type a column of its schema does, so that a value read goes back in.
 		inner := at
-		inner.inJSON = true
+		inner.inJSON, inner.written, inner.param = true, at.written || at.param, false
 		return m.schemaType(t.Schema, inner)
 	case "decimal":
 		if m.pkg.target == pgx {
@@ -513,7 +545,11 @@ func jsonTag(key, option string) (string, error) {
 // the statement and the field that holds it.
 func (m *mapper) structType(fields []Slot, at place) (string, error) {
 	goName := m.fresh(m.query + nameSuffix(at.name))
-	var b strings.Builder
+	// What the fields' types import, which an alias of another struct doesn't.
+	imports := m.file.imports
+	m.file.imports = map[string]bool{}
+	defer func() { m.file.imports = imports }()
+	var b, shape strings.Builder
 	fmt.Fprintf(&b, "// %s is %s.\ntype %s struct {\n", goName, describe(at.where), goName)
 	seen := map[string]string{}
 	for _, f := range fields {
@@ -558,9 +594,16 @@ func (m *mapper) structType(fields []Slot, at place) (string, error) {
 			b.WriteString(comment(f.Comment, "\t"))
 		}
 		fmt.Fprintf(&b, "\t%s %s %s\n", field, ft, tag)
+		fmt.Fprintf(&shape, "%s %s %s\n", field, m.pkg.canonical(ft), tag)
 	}
 	b.WriteString("}\n")
-	m.file.decls = append(m.file.decls, b.String())
+	decl := b.String()
+	if first := m.pkg.share(at.name, shape.String(), goName); first != "" {
+		decl = fmt.Sprintf("// %s is %s, the same type as %s.\ntype %[1]s = %[3]s\n", goName, describe(at.where), first)
+	} else {
+		maps.Copy(imports, m.file.imports)
+	}
+	m.file.decls = append(m.file.decls, decl)
 	return goName, nil
 }
 
@@ -610,7 +653,8 @@ func (m *mapper) enumType(t *Type, name string) (string, error) {
 	}
 	l.goName = m.fresh(l.name)
 	m.lists = append(m.lists, l)
-	m.file.decls = append(m.file.decls, enumDecl(&enum{name: l.goName, values: t.Values}, m.pkg.names, m.file.source))
+	first := m.pkg.share(name, strings.Join(l.values, "\x00"), l.goName)
+	m.file.decls = append(m.file.decls, enumDecl(&enum{name: l.goName, first: first, values: t.Values}, m.pkg.names, m.file.source))
 	return l.goName, nil
 }
 
@@ -622,7 +666,11 @@ func enumDecl(e *enum, names map[string]string, by string) string {
 	} else {
 		fmt.Fprintf(&b, "// %s is one of the values its column allows.\n", e.name)
 	}
-	fmt.Fprintf(&b, "type %s string\n\nconst (\n", e.name)
+	if e.first != "" {
+		fmt.Fprintf(&b, "// It is the same type as %s.\ntype %s = %s\n\nconst (\n", e.first, e.name, e.first)
+	} else {
+		fmt.Fprintf(&b, "type %s string\n\nconst (\n", e.name)
+	}
 	for _, v := range e.values {
 		c := e.name + nameSuffix(v.Value)
 		if v.Value == "" {
