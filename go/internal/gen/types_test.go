@@ -261,3 +261,47 @@ func TestListOfLists(t *testing.T) {
 		t.Errorf("got %q, %v", got, err)
 	}
 }
+
+func TestCodecTypes(t *testing.T) {
+	c := Codecs{Decimal: shopspring, UUID: "github.com/gofrs/uuid/v5.UUID", Duration: "time.Duration", Inet: "net/netip.Addr"}
+	array := func(of *Type) *Type { return &Type{Kind: "array", Element: &Slot{Type: of}} }
+	for _, test := range []struct {
+		typ         *Type
+		named, bare string // with those types, and with none
+		imported    string // by the first
+	}{
+		{&Type{Kind: "decimal", Label: "numeric"}, "decimal.Decimal", "pgtype.Numeric", "github.com/shopspring/decimal"},
+		{array(&Type{Kind: "decimal", Label: "numeric"}), "[]decimal.Decimal", "[]pgtype.Numeric", "github.com/shopspring/decimal"},
+		{&Type{Kind: "uuid", Label: "uuid"}, "uuid.UUID", "uuid.UUID", "github.com/gofrs/uuid/v5"},
+		{&Type{Kind: "duration", Label: "interval"}, "time.Duration", "pgtype.Interval", "time"},
+		{array(&Type{Kind: "duration", Label: "interval"}), "", "[]pgtype.Interval", ""},
+		{&Type{Kind: "union", Label: "inet"}, "netip.Addr", "netip.Prefix", "net/netip"},
+		{&Type{Kind: "union", Label: "cidr"}, "netip.Prefix", "netip.Prefix", "net/netip"},
+		{&Type{Kind: "time", Label: "time"}, "pgtype.Time", "pgtype.Time", pgtypePath},
+		{&Type{Kind: "time", Label: "timetz", Offset: true}, "", "", ""},
+		{&Type{Kind: "json", Schema: []byte(`{"type":"number","format":"decimal"}`)}, "decimal.Decimal", "pgtype.Numeric", "github.com/shopspring/decimal"},
+		{&Type{Kind: "json", Schema: []byte(`{"type":"string","format":"uuid"}`)}, "uuid.UUID", "uuid.UUID", "github.com/gofrs/uuid/v5"},
+	} {
+		for want, codecs := range map[string]Codecs{test.named: c, test.bare: {}} {
+			p := newPkg("db", pgx)
+			p.dialect, p.codecs = "postgres", codecs
+			m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+			got, err := m.goType(test.typ, place{name: "x", where: `column "x"`})
+			if got != want || (err != nil) != (want == "") {
+				t.Errorf("%s %s: got %q, %v, want %q", test.typ.Kind, test.typ.Label, got, err, want)
+			}
+			if codecs != (Codecs{}) && test.imported != "" && !m.file.imports[test.imported] {
+				t.Errorf("%s: imports %v, not %s", test.named, m.file.imports, test.imported)
+			}
+			if test.named == test.bare {
+				break
+			}
+		}
+	}
+	if err := (Codecs{Instant: pgtypePath + ".Timestamptz"}).check(sqlLib); err == nil || !strings.Contains(err.Error(), "go.codecs.instant") {
+		t.Errorf("pgx's own type on database/sql: %v", err)
+	}
+	if err := c.check(sqlLib); err != nil {
+		t.Error(err)
+	}
+}
