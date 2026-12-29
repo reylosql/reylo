@@ -354,6 +354,8 @@ func (m *mapper) reader(t *Type, goType string) string {
 		return "reyloParseInterval"
 	case m.pkg.target == pgx:
 		return ""
+	case m.pkg.dialect == "sqlite" && t.Kind == "bytes":
+		return "reyloSQLiteBlob"
 	}
 	switch m.pkg.codec(t) {
 	case civilPath + ".Date":
