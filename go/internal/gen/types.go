@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -169,10 +170,15 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		return "JSONBytes", nil
 	}
 	if at.param && at.inJSON && isSet(t) && t.Element != nil && t.Element.Type != nil && len(t.Element.Type.Values) > 0 {
-		// A SET's labels, as a column's are read. JSON_TABLE drops one it doesn't know with a warning alone.
+		// A SET's labels, as a column's are read, each checked: a statement that reads them drops one it
+		// doesn't know with a warning alone, and takes a number for the labels its bits pick.
 		label, err := m.enumType(t.Element.Type, singular(at.name))
 		if err != nil {
 			return "", err
+		}
+		known := fmt.Sprintf("func (label %s) known() bool {\n\tswitch label {\n\tcase %s:\n\t\treturn true\n\t}\n\treturn false\n}\n", label, quotedValues(t.Element.Type.Values))
+		if !slices.Contains(m.file.decls, known) {
+			m.file.decls = append(m.file.decls, known)
 		}
 		m.pkg.uses["JSONSet"] = true
 		return "JSONSet[" + label + "]", nil
@@ -630,6 +636,15 @@ func (m *mapper) enumType(t *Type, name string) (string, error) {
 	m.lists = append(m.lists, l)
 	m.file.decls = append(m.file.decls, enumDecl(&enum{name: l.goName, values: t.Values}, m.pkg.names, m.file.source))
 	return l.goName, nil
+}
+
+// quotedValues is an enum's values as Go strings, joined by commas.
+func quotedValues(values []EnumValue) string {
+	quoted := make([]string, len(values))
+	for i, v := range values {
+		quoted[i] = strconv.Quote(v.Value)
+	}
+	return strings.Join(quoted, ", ")
 }
 
 // enumDecl declares an enum's type and its constants, each a name by takes in names, the package's.

@@ -384,8 +384,12 @@ func (b JSONBytes) MarshalJSON() ([]byte, error) {
 	return json.Marshal(hex.EncodeToString(b))
 }
 `},
-	"JSONSet": {imports: []string{"encoding/json", "strings"}, src: `// JSONSet is a MySQL SET in a ::row(…) or ::rows(…) member: its labels, which MySQL reads joined by commas.
-type JSONSet[E ~string] []E
+	"JSONSet": {imports: []string{"encoding/json", "fmt", "strings"}, src: `// JSONSet is a MySQL SET in a ::row(…) or ::rows(…) member: its labels, which MySQL reads joined by commas.
+// One the SET doesn't have is an error.
+type JSONSet[E interface {
+	~string
+	known() bool
+}] []E
 
 func (s *JSONSet[E]) UnmarshalJSON(data []byte) error {
 	var joined string
@@ -404,6 +408,9 @@ func (s *JSONSet[E]) UnmarshalJSON(data []byte) error {
 func (s JSONSet[E]) MarshalJSON() ([]byte, error) {
 	labels := make([]string, len(s))
 	for i, label := range s {
+		if !label.known() {
+			return nil, fmt.Errorf("reylo: the SET has no label %q", label)
+		}
 		labels[i] = string(label)
 	}
 	return json.Marshal(strings.Join(labels, ","))
