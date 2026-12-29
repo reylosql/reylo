@@ -52,7 +52,7 @@ pub struct AddSampleParams {
     pub r#test: str,
 }
 
-/// `blog/queries/add_sample.sql`
+/// `queries/add_sample.sql`
 pub fn add_sample(p: AddSampleParams) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.frag(r#"insert into samples values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)"#).prepare()?.exec([
         sql.text(p.id.text()),
@@ -98,7 +98,7 @@ impl sql.Row for AddUserRow {
     }
 }
 
-/// `blog/queries/add_user.sql`
+/// `queries/add_user.sql`
 pub fn add_user(p: AddUserParams) -> AddUserRow needs { sql.Db } fails { sql.Error } {
     sql.frag(r#"insert into users (email, name, bio)
 values ($1, $2, $3)
@@ -127,7 +127,7 @@ impl sql.Row for AuthorKeyRow {
     }
 }
 
-/// `blog/queries/author_key.sql`
+/// `queries/author_key.sql`
 pub fn author_key(p: AuthorKeyParams) -> Option<AuthorKeyRow> needs { sql.Db } fails { sql.Error } {
     sql.frag(r#"select u.id, n.author_id,
   (select json_agg(x.note) from archive.notes x where x.author_id = n.author_id) as notes
@@ -154,7 +154,7 @@ impl sql.Row for CountRoleRow {
     }
 }
 
-/// `blog/queries/count_role.sql`
+/// `queries/count_role.sql`
 pub fn count_role(p: CountRoleParams) -> CountRoleRow needs { sql.Db } fails { sql.Error } {
     sql.frag(r#"select count(*) as total from users where role = $1"#).prepare()?.query_one<CountRoleRow>([sql.text(p.role.label())])?
 }
@@ -216,7 +216,7 @@ impl sql.Row for GetSampleRow {
 
 /// Every column type the generator maps, and the first letters of `test`.
 ///
-/// `blog/queries/get_sample.sql`
+/// `queries/get_sample.sql`
 pub fn get_sample(p: GetSampleParams) -> Option<GetSampleRow> needs { sql.Db } fails { sql.Error } {
     sql.frag(r#"-- Every column type the generator maps, and the first letters of `test`.
 select *, left(test, $1) as start from samples where id = $2"#).prepare()?.query_opt<GetSampleRow>([sql.text("${p.letters}"), sql.text(p.id.text())])?
@@ -250,7 +250,7 @@ impl sql.Row for GetUserRow {
     }
 }
 
-/// `blog/queries/get_user.sql`
+/// `queries/get_user.sql`
 pub fn get_user(p: GetUserParams) -> Option<GetUserRow> needs { sql.Db } fails { sql.Error } {
     sql.frag(r#"select id, email, name, bio, role, created_at
 from users
@@ -283,7 +283,7 @@ impl sql.Row for InvoiceRow {
 
 /// The exact amount, including fractional trailing zeros.
 ///
-/// `blog/queries/invoice.sql`
+/// `queries/invoice.sql`
 pub fn invoice(p: InvoiceParams) -> Option<InvoiceRow> needs { sql.Db } fails { sql.Error } {
     sql.frag(r#"-- The exact amount, including fractional trailing zeros.
 
@@ -349,7 +349,7 @@ impl sql.Row for PostsByUserRow {
     }
 }
 
-/// `blog/queries/posts_by_user.sql`
+/// `queries/posts_by_user.sql`
 pub fn posts_by_user(p: PostsByUserParams) -> Vec<PostsByUserRow> needs { sql.Db } fails { sql.Error } {
     sql.frag(r#"select p.id, p.user_id, p.title, p.status, p.tags, u.name as author
 from posts p
@@ -362,7 +362,7 @@ pub struct PublishPostParams {
     pub id: i64,
 }
 
-/// `blog/queries/publish_post.sql`
+/// `queries/publish_post.sql`
 pub fn publish_post(p: PublishPostParams) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.frag(r#"update posts set status = 'published', published_at = now()
 where id = $1"#).prepare()?.exec([sql.int(p.id)])?
@@ -409,7 +409,7 @@ impl sql.Row for UserWithPostsRow {
     }
 }
 
-/// `blog/queries/user_with_posts.sql`
+/// `queries/user_with_posts.sql`
 pub fn user_with_posts(p: UserWithPostsParams) -> Option<UserWithPostsRow> needs { sql.Db } fails { sql.Error } {
     sql.frag(r#"select u.id,
   json_build_object('name', u.name, 'role', u.role) as profile,

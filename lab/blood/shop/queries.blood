@@ -22,7 +22,7 @@ impl sql.Row for AddOrderRow {
     }
 }
 
-/// `shop/queries/add_order.sql`
+/// `queries/add_order.sql`
 pub fn add_order(p: AddOrderParams) -> AddOrderRow needs { sql.Db } fails { sql.Error } {
     sql.frag("insert into orders (customer_id, total) values (?, ?) returning id, placed_at").prepare()?.returning_one<AddOrderRow>([sql.int(p.customer_id), sql.real(p.total)])?
 }
@@ -82,7 +82,7 @@ impl sql.Row for GetCustomerRow {
     }
 }
 
-/// `shop/queries/get_customer.sql`
+/// `queries/get_customer.sql`
 pub fn get_customer(p: GetCustomerParams) -> Option<GetCustomerRow> needs { sql.Db } fails { sql.Error } {
     sql.frag("select id, email, name, tier, avatar from customers where id = ?").prepare()?.query_opt<GetCustomerRow>([sql.int(p.id)])?
 }
@@ -91,7 +91,7 @@ pub struct MarkPaidParams {
     pub id: i64,
 }
 
-/// `shop/queries/mark_paid.sql`
+/// `queries/mark_paid.sql`
 pub fn mark_paid(p: MarkPaidParams) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.frag("update orders set paid = 1 where id = ?").prepare()?.exec([sql.int(p.id)])?
 }
@@ -114,7 +114,7 @@ impl sql.Row for OrderTotalsRow {
     }
 }
 
-/// `shop/queries/order_totals.sql`
+/// `queries/order_totals.sql`
 pub fn order_totals() -> Vec<OrderTotalsRow> needs { sql.Db } fails { sql.Error } {
     sql.frag(r#"select c.name, count(o.id) as orders, sum(o.total) as total
 from customers c left join orders o on o.customer_id = c.id
@@ -157,7 +157,7 @@ impl sql.Row for OrderWithCustomerRow {
     }
 }
 
-/// `shop/queries/order_with_customer.sql`
+/// `queries/order_with_customer.sql`
 pub fn order_with_customer(p: OrderWithCustomerParams) -> Option<OrderWithCustomerRow> needs { sql.Db } fails { sql.Error } {
     sql.frag(r#"select o.id, o.total, json_object('id', c.id, 'name', c.name, 'tier', c.tier) as customer
 from orders o join customers c on c.id = o.customer_id
@@ -184,7 +184,7 @@ impl sql.Row for SearchCustomersRow {
     }
 }
 
-/// `shop/queries/search_customers.sql`
+/// `queries/search_customers.sql`
 pub fn search_customers(p: SearchCustomersParams) -> Vec<SearchCustomersRow> needs { sql.Db } fails { sql.Error } {
     sql.frag("select id, name from customers where name like ? or email like ? order by id").prepare()?.query_as<SearchCustomersRow>([sql.text(p.term), sql.text(p.term)])?
 }
