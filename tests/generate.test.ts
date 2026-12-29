@@ -785,7 +785,9 @@ test("reylo generate:blood writes a function for each query, over Blood's sql pa
   assert.equal(run.status, 0, run.err);
   const text = readFileSync(join(root, "db", "queries.blood"), "utf8");
   assert.match(text, /^\/\/ Written by `reylo generate:blood`\.\nnamespace app\.queries\n/);
-  assert.match(text, /pub struct GetUserRow \{\n    pub id: i64,\n    pub name: str,\n    pub bio: Option<str>,\n    pub kind: GetUserKind,\n\}/);
+  assert.match(text, /pub struct GetUserRow \{\n    pub id: i64,\n    pub name: str,\n    pub bio: Option<str>,\n    pub kind: Kind,\n\}/);
+  // One enum for a column's values, whichever queries have it.
+  assert.equal(text.match(/pub enum Kind \{/g)?.length, 1);
   assert.match(text, /\/\/\/ A user, by id\.\n\/\/\/\n\/\/\/ `db\/get_user\.sql`\npub fn get_user\(p: GetUserParams\) -> Option<GetUserRow> needs \{ sql\.Db \} fails \{ sql\.Error \} \{/);
   // SQLite's `?` is bound once for each place it is written.
   assert.match(text, /pub fn find_users\(p: FindUsersParams\) -> Vec<FindUsersRow>[^]*?query_as<FindUsersRow>\(\[sql\.text\(p\.term\), sql\.text\(p\.term\)\]\)\?/);

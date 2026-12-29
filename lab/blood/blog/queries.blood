@@ -1,6 +1,35 @@
 // Written by `reylo generate:blood`.
 namespace blog.queries
 
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Draft,
+    Published,
+}
+
+/// The value as the database has it.
+pub fn Status.label(v: Status) -> str {
+    match v {
+        .Draft => "draft",
+        .Published => "published",
+    }
+}
+
+impl sql.FromVal for Status {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        let .Some(s) = v.as_str() else { fail sql.Error.Decode }
+        match s {
+            "draft" => .Draft,
+            "published" => .Published,
+            _ => fail sql.Error.Decode,
+        }
+    }
+}
+
+impl sql.ToVal for Status {
+    fn to_val(v: Self) -> sql.Val fails { sql.Error } { sql.text(v.label()) }
+}
+
 /// Postgres's enum `public.user_role`.
 @derive(Copy, Eq, Show)
 pub enum UserRole {
@@ -159,6 +188,37 @@ pub fn count_role(p: CountRoleParams) -> CountRoleRow needs { sql.Db } fails { s
     sql.frag(r#"select count(*) as total from users where role = $1"#).prepare()?.query_one<CountRoleRow>([sql.text(p.role.label())])?
 }
 
+pub struct GetBlobParams {
+    pub id: i64,
+}
+
+@derive(Eq, Show)
+pub struct GetBlobRow {
+    pub raw: Vec<u8>,
+    pub tags: Vec<Option<str>>,
+    pub price: Option<decimal.Decimal>,
+    pub at: std.time.Timestamp,
+    pub meta: std.json.Value,
+}
+
+impl sql.Row for GetBlobRow {
+    fn columns() -> Vec<str> { ["raw", "tags", "price", "at", "meta"] }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+        GetBlobRow {
+            raw: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
+            tags: [sql.FromVal.from_val(e)? for e in reylo_elements(r.vals[reylo_at(r, map, 1)?])?],
+            price: reylo_opt(r.vals[reylo_at(r, map, 2)?], reylo_decimal)?,
+            at: reylo_timestamp(r.vals[reylo_at(r, map, 3)?])?,
+            meta: reylo_json(r.vals[reylo_at(r, map, 4)?])?,
+        }
+    }
+}
+
+/// `queries/get_blob.sql`
+pub fn get_blob(p: GetBlobParams) -> Option<GetBlobRow> needs { sql.Db } fails { sql.Error } {
+    sql.frag(r#"select raw, tags, price, at, meta from blobs where id = $1"#).prepare()?.query_opt<GetBlobRow>([sql.int(p.id)])?
+}
+
 pub struct GetSampleParams {
     pub letters: i32,
     pub id: std.Uuid,
@@ -257,6 +317,77 @@ from users
 where id = $1"#).prepare()?.query_opt<GetUserRow>([sql.int(p.id)])?
 }
 
+pub struct InsertBlobsBlobsItem {
+    pub id: i64,
+    pub raw: Vec<u8>,
+    pub tags: Vec<Option<str>>,
+    pub price: Option<decimal.Decimal>,
+    pub at: std.time.Timestamp,
+    pub meta: std.json.Value,
+}
+
+priv fn InsertBlobsBlobsItem.json(v: InsertBlobsBlobsItem) -> str {
+    reylo_object([
+        ("id", Option.Some(std.json.encode("${v.id}"))),
+        ("raw", Option.Some(std.json.encode(reylo_hex(v.raw)))),
+        ("tags", Option.Some(std.json.encode(reylo_array_text([match e { .Some(v) => Option.Some(v.clone()), .None => .None } for e in v.tags])))),
+        ("price", match v.price { .Some(x) => Option.Some(std.json.encode(x.to_str())), .None => .None }),
+        ("at", Option.Some(std.json.encode(std.time.format_rfc3339(v.at)))),
+        ("meta", Option.Some(std.json.encode(v.meta))),
+    ])
+}
+
+pub struct InsertBlobsParams {
+    pub blobs: Vec<InsertBlobsBlobsItem>,
+}
+
+/// `queries/insert_blobs.sql`
+pub fn insert_blobs(p: InsertBlobsParams) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.frag(r#"insert into blobs ("id", "raw", "tags", "price", "at", "meta") SELECT "blobs"."id", "blobs"."raw", "blobs"."tags", "blobs"."price", "blobs"."at", "blobs"."meta" FROM ROWS FROM (json_to_recordset($1::json) AS ("id" bigint, "raw" bytea, "tags" text[], "price" numeric(10,2), "at" timestamptz, "meta" jsonb)) WITH ORDINALITY AS "blobs"("id", "raw", "tags", "price", "at", "meta", "reylo.n") ORDER BY "blobs"."reylo.n""#).prepare()?.exec([sql.text(reylo_list([e.json() for e in p.blobs]))])?
+}
+
+pub struct InsertUsersUsersItem {
+    pub email: str,
+    pub name: str,
+    pub bio: Option<str>,
+    /// `.None` leaves the column's default.
+    pub role: Option<UserRole>,
+}
+
+priv fn InsertUsersUsersItem.json(v: InsertUsersUsersItem) -> str {
+    reylo_object([
+        ("email", Option.Some(std.json.encode(v.email.clone()))),
+        ("name", Option.Some(std.json.encode(v.name.clone()))),
+        ("bio", match v.bio { .Some(x) => Option.Some(std.json.encode(x.clone())), .None => .None }),
+        ("role", match v.role { .Some(x) => Option.Some(std.json.encode(x.label())), .None => .None }),
+    ])
+}
+
+pub struct InsertUsersParams {
+    pub users: Vec<InsertUsersUsersItem>,
+}
+
+@derive(Eq, Show)
+pub struct InsertUsersRow {
+    pub id: i64,
+    pub role: UserRole,
+}
+
+impl sql.Row for InsertUsersRow {
+    fn columns() -> Vec<str> { ["id", "role"] }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+        InsertUsersRow {
+            id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
+            role: sql.FromVal.from_val(r.vals[reylo_at(r, map, 1)?])?,
+        }
+    }
+}
+
+/// `queries/insert_users.sql`
+pub fn insert_users(p: InsertUsersParams) -> Vec<InsertUsersRow> needs { sql.Db } fails { sql.Error } {
+    sql.frag(r#"insert into users ("email", "name", "bio", "role") SELECT "users"."email", "users"."name", "users"."bio", CASE WHEN ("reylo.e"."reylo.v" -> 'role') IS NOT NULL THEN "users"."role" ELSE ('member'::user_role)::user_role END FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS "reylo.e"("reylo.v", "reylo.n"), jsonb_to_record("reylo.e"."reylo.v") AS "users"("email" text, "name" text, "bio" text, "role" user_role) ORDER BY "reylo.e"."reylo.n" returning id, role"#).prepare()?.returning_all<InsertUsersRow>([sql.text(reylo_list([e.json() for e in p.users]))])?
+}
+
 pub struct InvoiceParams {
     pub id: i64,
 }
@@ -296,41 +427,13 @@ pub struct PostsByUserParams {
     pub user_id: i64,
 }
 
-@derive(Copy, Eq, Show)
-pub enum PostsByUserStatus {
-    Draft,
-    Published,
-}
-
-/// The value as the database has it.
-pub fn PostsByUserStatus.label(v: PostsByUserStatus) -> str {
-    match v {
-        .Draft => "draft",
-        .Published => "published",
-    }
-}
-
-impl sql.FromVal for PostsByUserStatus {
-    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
-        let .Some(s) = v.as_str() else { fail sql.Error.Decode }
-        match s {
-            "draft" => .Draft,
-            "published" => .Published,
-            _ => fail sql.Error.Decode,
-        }
-    }
-}
-
-impl sql.ToVal for PostsByUserStatus {
-    fn to_val(v: Self) -> sql.Val fails { sql.Error } { sql.text(v.label()) }
-}
-
 @derive(Eq, Show)
 pub struct PostsByUserRow {
     pub id: i64,
     pub user_id: i64,
+    /// What the reader sees first.
     pub title: str,
-    pub status: PostsByUserStatus,
+    pub status: Status,
     pub tags: Vec<Option<str>>,
     pub author: str,
 }
@@ -368,6 +471,16 @@ pub fn publish_post(p: PublishPostParams) -> i64 needs { sql.Db } fails { sql.Er
 where id = $1"#).prepare()?.exec([sql.int(p.id)])?
 }
 
+pub struct SetStatusParams {
+    pub status: Status,
+    pub id: i64,
+}
+
+/// `queries/set_status.sql`
+pub fn set_status(p: SetStatusParams) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.frag(r#"update posts set status = $1 where id = $2"#).prepare()?.exec([sql.text(p.status.label()), sql.int(p.id)])?
+}
+
 pub struct UserWithPostsParams {
     pub email: str,
 }
@@ -385,7 +498,7 @@ pub struct UserWithPostsProfile {
 }
 
 @derive(std.Json, Eq, Show)
-pub struct UserWithPostsPost {
+pub struct UserWithPostsPostsItem {
     pub id: i64,
     pub title: str,
     pub published_at: Option<str>,
@@ -395,7 +508,7 @@ pub struct UserWithPostsPost {
 pub struct UserWithPostsRow {
     pub id: i64,
     pub profile: UserWithPostsProfile,
-    pub posts: Vec<UserWithPostsPost>,
+    pub posts: Vec<UserWithPostsPostsItem>,
 }
 
 impl sql.Row for UserWithPostsRow {
@@ -560,3 +673,35 @@ priv fn reylo_array_text(items: Vec<Option<str>>) -> str {
     out.push("}")
     out
 }
+
+/// A JSON object of the members given, each a key and its JSON, or nothing where it is left out.
+priv fn reylo_object(members: Vec<(str, Option<str>)>) -> str {
+    let out = "{"
+    let first = true
+    for member in members {
+        if member.1 is .Some(json) {
+            if !first { out.push(",") }
+            first = false
+            out.push(std.json.encode(member.0))
+            out.push(":")
+            out.push(json)
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn reylo_list(items: Vec<str>) -> str {
+    let out = "["
+    let first = true
+    for item in items {
+        if !first { out.push(",") }
+        first = false
+        out.push(item)
+    }
+    out.push("]")
+    out
+}
+
+/// A bytea as Postgres reads one from text.
+priv fn reylo_hex(bytes: Vec<u8>) -> str { "\\x${std.enc.hex_str(bytes.view_of())}" }

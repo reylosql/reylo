@@ -17,3 +17,5 @@ create table samples (
   raw bytea not null, price numeric(10, 2) not null, day date not null, clock time not null, civil timestamp not null, at timestamptz not null,
   roles user_role[] not null, counts integer[] not null, span interval not null, note text,
   settings jsonb not null check (jsonb_typeof(settings) = 'object'), test text not null);
+comment on column posts.title is 'What the reader sees first.';
+create table blobs (id bigint primary key, raw bytea not null, tags text[] not null, price numeric(10, 2), at timestamptz not null, meta jsonb not null);

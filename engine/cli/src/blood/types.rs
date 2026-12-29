@@ -22,20 +22,34 @@ pub(super) struct Ty {
     read: Read,
     /// The `sql.Val` of a value, `@` standing for it.
     bind: String,
-    /// Its text and its reader as an element of a Postgres array, where it can be one.
-    element: Option<(String, Read)>,
+    /// Its text as Postgres reads it, which an array's element and a `::rows` member are sent as.
+    text: Option<String>,
+    /// Its reader as an element of a Postgres array.
+    element: Option<Read>,
+    /// Its JSON as a `::rows` member.
+    json: Option<String>,
 }
 
 impl Ty {
     fn new(blood: &str, read: Read, bind: &str) -> Self {
-        Ty { blood: blood.into(), read, bind: bind.into(), element: None }
+        Ty { blood: blood.into(), read, bind: bind.into(), text: None, element: None, json: None }
     }
 
     /// A type Postgres is sent as text, with no type of its own, so that the server infers the
     /// parameter's as it did when Reylo analyzed the statement: `sql.int` says bigint, and
     /// `left(name, $1)` takes only an integer.
     fn text(blood: &str, read: Read, text: &str, element: Read) -> Self {
-        Ty { blood: blood.into(), read, bind: format!("sql.text({text})"), element: Some((text.into(), element)) }
+        Ty::new(blood, read, &format!("sql.text({text})")).with_text(text, element)
+    }
+
+    /// Inside JSON each value is a string of the same text, which `jsonb_to_record` reads by the
+    /// column's own input function, so that a NaN or a long numeric arrives whole.
+    fn with_text(self, text: &str, element: Read) -> Self {
+        Ty { json: Some(format!("std.json.encode({text})")), text: Some(text.into()), element: Some(element), ..self }
+    }
+
+    fn with_json(self, json: &str) -> Self {
+        Ty { json: Some(json.into()), ..self }
     }
 
     /// Any value, as the driver has it.
@@ -57,7 +71,7 @@ impl Ty {
             Read::By(helper) if nullable => format!("reylo_opt({value}, {helper})?"),
             Read::By(helper) => format!("{helper}({value})?"),
             Read::Elements { element, nullable: holes } => {
-                let one = Ty { read: element.element.as_ref().expect("checked where it is made").1.clone(), ..(**element).clone() };
+                let one = Ty { read: element.element.clone().expect("checked where it is made"), ..(**element).clone() };
                 let one = one.read(&serde_json::json!({ "nullable": holes }), "e");
                 let list = format!("[{one} for e in reylo_elements({value})?]");
                 if nullable { format!("if {value} is .Null {{ .None }} else {{ .Some({list}) }}") } else { list }
@@ -86,16 +100,16 @@ fn postgres(t: &Value) -> Ty {
     let t = physical(t);
     let label = t["label"].as_str().unwrap_or_default();
     match kind(t) {
-        "boolean" => Ty { element: Some(("\"${@}\"".into(), Read::By("reylo_bool"))), ..Ty::new("bool", Read::FromVal, "sql.bool(@)") },
+        "boolean" => Ty::new("bool", Read::FromVal, "sql.bool(@)").with_text("\"${@}\"", Read::By("reylo_bool")),
         "integer" => match (t["bits"].as_u64(), t["unsigned"] == true) {
             (Some(16), false) => Ty::text("i16", Read::FromVal, "\"${@}\"", Read::By("reylo_int")),
             (Some(32), false) => Ty::text("i32", Read::FromVal, "\"${@}\"", Read::By("reylo_int")),
             (Some(32), true) => Ty::text("u32", Read::FromVal, "\"${@}\"", Read::By("reylo_int")),
-            _ => Ty { element: Some(("\"${@}\"".into(), Read::By("reylo_int"))), ..Ty::new("i64", Read::FromVal, "sql.int(@)") },
+            _ => Ty::new("i64", Read::FromVal, "sql.int(@)").with_text("\"${@}\"", Read::By("reylo_int")),
         },
         "float" if t["mantissa_bits"].as_u64().is_some_and(|bits| bits <= 23) => Ty::text("f32", Read::FromVal, "\"${@}\"", Read::By("reylo_float")),
-        "float" => Ty { element: Some(("\"${@}\"".into(), Read::By("reylo_float"))), ..Ty::new("f64", Read::FromVal, "sql.real(@)") },
-        "bytes" if label == "bytea" => Ty::new("Vec<u8>", Read::FromVal, "sql.bytes(@.view_of())"),
+        "float" => Ty::new("f64", Read::FromVal, "sql.real(@)").with_text("\"${@}\"", Read::By("reylo_float")),
+        "bytes" if label == "bytea" => Ty::new("Vec<u8>", Read::FromVal, "sql.bytes(@.view_of())").with_json("std.json.encode(reylo_hex(@))"),
         "uuid" => Ty::text("std.Uuid", Read::By("reylo_uuid"), "@.text()", Read::By("reylo_uuid")),
         "date" => Ty::text("std.time.Date", Read::By("reylo_date"), "std.time.format_date(@)", Read::By("reylo_date")),
         "time" if t["offset"] != true => Ty::text("std.time.TimeOfDay", Read::By("reylo_time"), "\"${@}\"", Read::By("reylo_time")),
@@ -107,7 +121,7 @@ fn postgres(t: &Value) -> Ty {
             Ty::text("decimal.Decimal", Read::By("reylo_decimal"), "@.to_str()", Read::By("reylo_decimal"))
         }
         // The driver hands every other type over as the text Postgres writes.
-        _ => Ty { element: Some(("@.clone()".into(), Read::FromVal)), ..Ty::new("str", Read::FromVal, "sql.text(@)") },
+        _ => Ty::new("str", Read::FromVal, "sql.text(@)").with_text("@.clone()", Read::FromVal),
     }
 }
 
@@ -115,11 +129,11 @@ fn postgres(t: &Value) -> Ty {
 /// value of another type, which fails to read as this one rather than reading as something else.
 fn sqlite(t: &Value) -> Ty {
     let t = physical(t);
-    let integer = || Ty::new("i64", Read::FromVal, "sql.int(@)");
-    let real = || Ty::new("f64", Read::FromVal, "sql.real(@)");
-    let text = || Ty::new("str", Read::FromVal, "sql.text(@)");
+    let integer = || Ty::new("i64", Read::FromVal, "sql.int(@)").with_json("std.json.encode(@)");
+    let real = || Ty::new("f64", Read::FromVal, "sql.real(@)").with_json("std.json.encode(@)");
+    let text = || Ty::new("str", Read::FromVal, "sql.text(@)").with_json("std.json.encode(@)");
     let blob = || Ty::new("Vec<u8>", Read::FromVal, "sql.bytes(@.view_of())");
-    let boolean = || Ty::new("bool", Read::FromVal, "sql.bool(@)");
+    let boolean = || Ty::new("bool", Read::FromVal, "sql.bool(@)").with_json("std.json.encode(@)");
     match kind(t) {
         "boolean" => boolean(),
         "integer" => integer(),
@@ -140,48 +154,86 @@ fn sqlite(t: &Value) -> Ty {
 
 impl Module {
     pub(super) fn column(&mut self, dialect: Dialect, column: &Value, own: &str) -> Result<Ty, String> {
-        self.ty(dialect, &column["type"], own)
+        self.ty(dialect, &column["type"], own, column["name"].as_str().unwrap_or_default())
     }
 
     pub(super) fn param(&mut self, dialect: Dialect, param: &Value, own: &str) -> Result<Ty, String> {
-        self.ty(dialect, &param["type"], own)
+        if !items(&param["members"]).is_empty() {
+            return self.structured(dialect, &param["type"], own);
+        }
+        self.ty(dialect, &param["type"], own, param["name"].as_str().unwrap_or_default())
     }
 
-    fn ty(&mut self, dialect: Dialect, t: &Value, own: &str) -> Result<Ty, String> {
+    /// A `::row(…)` or a `::rows(…)`: a struct of its members, bound as the JSON the statement reads
+    /// them from. A member written `name?` is left out where it is `.None`, for the column's default.
+    fn structured(&mut self, dialect: Dialect, t: &Value, own: &str) -> Result<Ty, String> {
+        let many = kind(t) == "array";
+        let row = if many { &t["element"]["type"] } else { t };
+        let name = if many { format!("{own}Item") } else { own.to_string() };
+        let mut fields = String::new();
+        let mut members = String::new();
+        for member in items(&row["fields"]) {
+            let raw = member["name"].as_str().unwrap_or_default();
+            let id = field(raw).ok_or_else(|| format!("the member {raw:?} makes no field's name: name it with letters, digits and _"))?;
+            let ty = self.ty(dialect, &member["type"], &format!("{name}{}", pascal(raw).unwrap_or_default()), raw)?;
+            let json = ty.json.clone().ok_or_else(|| format!("{raw}: no Blood value for its type in ::rows"))?;
+            let (optional, nullable) = (member["optional"] == true, member["nullable"] == true);
+            let value = format!("v.{id}");
+            let (spelled, sent) = if optional || nullable {
+                let none = if optional { ".None" } else { ".Some(\"null\")" };
+                (format!("Option<{}>", ty.blood), format!("match {value} {{ .Some(x) => Option.Some({}), .None => {none} }}", json.replace('@', "x")))
+            } else {
+                (ty.blood.clone(), format!("Option.Some({})", json.replace('@', &value)))
+            };
+            if optional && !nullable {
+                fields.push_str("    /// `.None` leaves the column's default.\n");
+            }
+            fields.push_str(&format!("    pub {id}: {spelled},\n"));
+            members.push_str(&format!("        ({}, {sent}),\n", literal(raw)));
+        }
+        self.define(&name, format!("pub struct {name} {{\n{fields}}}\n\npriv fn {name}.json(v: {name}) -> str {{\n    reylo_object([\n{members}    ])\n}}\n"))?;
+        Ok(if many {
+            Ty::new(&format!("Vec<{name}>"), Read::FromVal, "sql.text(reylo_list([e.json() for e in @]))")
+        } else {
+            Ty::new(&name, Read::FromVal, "sql.text(@.json())")
+        })
+    }
+
+    fn ty(&mut self, dialect: Dialect, t: &Value, own: &str, column: &str) -> Result<Ty, String> {
         let pg = dialect == Dialect::Postgres;
         Ok(match kind(t) {
-            "enum" if kind(&t["type"]) == "string" => self.enumeration(t, own)?,
+            "enum" if kind(&t["type"]) == "string" => self.enumeration(t, column)?,
             "json" => {
                 let name = self.json(own, &t["schema"])?;
-                Ty::new(&name, Read::By("reylo_json"), "sql.text(std.json.encode(@))")
+                Ty::new(&name, Read::By("reylo_json"), "sql.text(std.json.encode(@))").with_json("std.json.encode(@)")
             }
             // An extension's type can be described as a list and written as something else, as pgvector's is.
             "array" if pg && t["label"].as_str().is_some_and(|l| l.rsplit('.').next().is_some_and(|n| n.starts_with('_'))) => {
                 let nullable = t["element"]["nullable"] == true;
-                let element = self.ty(dialect, &t["element"]["type"], &format!("{own}Item"))?;
-                let Some((text, _)) = &element.element else { return Ok(postgres(&Value::Null)) };
+                let element = self.ty(dialect, &t["element"]["type"], &format!("{own}Item"), column)?;
+                let Some(text) = &element.text else { return Err("no Blood type for its elements: build a list with json_agg".into()) };
                 let one = if nullable { format!("match e {{ .Some(v) => Option.Some({}), .None => .None }}", text.replace('@', "v")) } else { format!("Option.Some({})", text.replace('@', "e")) };
-                Ty {
-                    blood: format!("Vec<{}>", element.name(&t["element"])),
-                    bind: format!("sql.text(reylo_array_text([{one} for e in @]))"),
-                    read: Read::Elements { element: Box::new(element), nullable },
-                    element: None,
-                }
+                let list = format!("reylo_array_text([{one} for e in @])");
+                let name = format!("Vec<{}>", element.name(&t["element"]));
+                let json = format!("std.json.encode({list})");
+                Ty::new(&name, Read::Elements { element: Box::new(element), nullable }, &format!("sql.text({list})")).with_json(&json)
+            }
+            // Postgres writes a row as `(1,"a, b")`, which is no value of any field's type.
+            "struct" | "opaque" if pg && (kind(t) == "struct" || t["label"] == "record") => {
+                return Err("a row has no Blood type: build it with json_build_object".into());
             }
             _ if pg => postgres(t),
             _ => sqlite(t),
         })
     }
 
-    /// An enum of text: a Postgres enum type's one Blood type for every query, or the values a CHECK
-    /// lists, this query's own.
-    fn enumeration(&mut self, t: &Value, own: &str) -> Result<Ty, String> {
+    /// An enum of text, one for every query that has it, so that a value one reads another takes: a
+    /// Postgres enum type under its own name, and the values a CHECK lists under the column's.
+    fn enumeration(&mut self, t: &Value, column: &str) -> Result<Ty, String> {
         let labels: Vec<&str> = items(&t["values"]).iter().filter_map(|v| v["value"].as_str()).collect();
-        let label = t["label"].as_str();
-        let name = match label {
-            Some(l) => pascal(l.rsplit('.').next().unwrap_or(l)).unwrap_or_else(|| own.to_string()),
-            None => own.to_string(),
-        };
+        let label = t["label"].as_str().filter(|l| l.contains('.'));
+        let name = label.map_or(column, |l| l.rsplit('.').next().unwrap_or(l));
+        let name = pascal(name).ok_or_else(|| format!("the values of {name:?} make no type's name: alias the column"))?;
         let variants = variants(&labels);
         let list = variants.iter().map(|v| format!("    {v},\n")).collect::<String>();
         let reads = labels.iter().zip(&variants).map(|(l, v)| format!("            {} => .{v},\n", literal(l))).collect::<String>();
@@ -190,13 +242,13 @@ impl Module {
         let definition = format!(
             "{from}@derive(Copy, Eq, Show)\npub enum {name} {{\n{list}}}\n\n/// The value as the database has it.\npub fn {name}.label(v: {name}) -> str {{\n    match v {{\n{writes}    }}\n}}\n\nimpl sql.FromVal for {name} {{\n    fn from_val(v: sql.Val) -> Self fails {{ sql.Error }} {{\n        let .Some(s) = v.as_str() else {{ fail sql.Error.Decode }}\n        match s {{\n{reads}            _ => fail sql.Error.Decode,\n        }}\n    }}\n}}\n\nimpl sql.ToVal for {name} {{\n    fn to_val(v: Self) -> sql.Val fails {{ sql.Error }} {{ sql.text(v.label()) }}\n}}\n"
         );
-        if label.is_none() {
-            self.define(&name, definition)?;
-        } else if self.shared.get(&name).is_some_and(|other| *other != definition) || (!self.shared.contains_key(&name) && self.defined.contains_key(&name)) {
-            return Err(format!("two types would be named {name}: rename one of the files, or cast one to text"));
-        } else {
-            self.defined.insert(name.clone(), definition.clone());
-            self.shared.insert(name.clone(), definition);
+        match self.shared.get(&name) {
+            Some(same) if *same == definition => {}
+            None if !self.defined.contains_key(&name) => {
+                self.defined.insert(name.clone(), definition.clone());
+                self.shared.insert(name.clone(), definition);
+            }
+            _ => return Err(format!("another query has a different {name}: alias this column, or rename the parameter, as `status as order_status`")),
         }
         Ok(Ty::text(&name, Read::FromVal, "@.label()", Read::FromVal))
     }
@@ -231,8 +283,7 @@ impl Module {
                 name.into()
             }
             "array" if schema["items"].is_object() => {
-                let one = name.strip_suffix('s').map_or_else(|| format!("{name}Item"), str::to_string);
-                format!("Vec<{}>", self.json(&one, &schema["items"])?)
+                format!("Vec<{}>", self.json(&format!("{name}Item"), &schema["items"])?)
             }
             "integer" if schema["format"] == "int32" => "i32".into(),
             "integer" if schema["format"] == "int64" => "i64".into(),
@@ -326,10 +377,47 @@ mod tests {
     #[test]
     fn an_array_s_null_is_none_and_never_reaches_the_element_s_reader() {
         let array = |nullable: bool| json!({"kind": "array", "label": "_int4", "element": {"type": {"kind": "integer", "bits": 32}, "nullable": nullable}});
-        let ty = |t: Value| Module::default().ty(Dialect::Postgres, &t, "Counts").unwrap();
+        let ty = |t: Value| Module::default().ty(Dialect::Postgres, &t, "Counts", "counts").unwrap();
         assert_eq!(ty(array(true)).blood, "Vec<Option<i32>>");
         assert_eq!(ty(array(true)).read(&json!({}), "v"), "[reylo_opt(e, reylo_int)? for e in reylo_elements(v)?]");
         assert_eq!(ty(array(false)).read(&json!({}), "v"), "[reylo_int(e)? for e in reylo_elements(v)?]");
+    }
+
+    fn checked(values: &[&str]) -> Value {
+        json!({"kind": "enum", "type": {"kind": "string", "label": "text"}, "values": values.iter().map(|v| json!({"value": v})).collect::<Vec<_>>()})
+    }
+
+    #[test]
+    fn a_column_s_values_are_one_enum_and_two_columns_of_one_name_are_told_apart_by_an_alias() {
+        let mut module = Module::default();
+        let mut of = |own: &str, values: &[&str]| module.ty(Dialect::Postgres, &checked(values), own, "status").map(|ty| ty.blood);
+        assert_eq!(of("GetPostStatus", &["draft", "published"]).unwrap(), "Status");
+        assert_eq!(of("SetStatusStatus", &["draft", "published"]).unwrap(), "Status");
+        assert!(of("GetOrderStatus", &["paid", "due"]).unwrap_err().contains("status as order_status"));
+        assert_eq!(module.shared.len(), 1);
+    }
+
+    #[test]
+    fn a_row_inside_a_column_is_refused_with_what_to_write() {
+        for t in [
+            json!({"kind": "struct", "fields": [], "label": "public.pair"}),
+            json!({"kind": "opaque", "label": "record"}),
+            json!({"kind": "array", "label": "_record", "element": {"type": {"kind": "opaque", "label": "record"}}}),
+        ] {
+            let refused = Module::default().ty(Dialect::Postgres, &t, "FeedPairs", "pairs").map(|ty| ty.blood);
+            assert!(refused.unwrap_err().contains("json_build_object"), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_rows_is_a_struct_whose_optional_member_can_be_left_out() {
+        let mut module = Module::default();
+        let member = |name: &str, optional: bool, nullable: bool| json!({"name": name, "type": {"kind": "string", "label": "text"}, "optional": optional, "nullable": nullable});
+        let param = json!({"name": "users", "members": [{"written": "text"}], "type": {"kind": "array", "element": {"type": {"kind": "struct", "fields": [member("email", false, false), member("bio", false, true), member("role", true, false)]}}}});
+        assert_eq!(module.param(Dialect::Postgres, &param, "AddUsers").unwrap().blood, "Vec<AddUsersItem>");
+        let item = &module.defined["AddUsersItem"];
+        assert!(item.contains("    pub email: str,\n    pub bio: Option<str>,\n    /// `.None` leaves the column's default.\n    pub role: Option<str>,\n"), "{item}");
+        assert!(item.contains(".None => .Some(\"null\")") && item.contains(".None => .None"), "{item}");
     }
 
     #[test]

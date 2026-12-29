@@ -25,6 +25,9 @@ test "SQLite queries read and write" {
         let totals = shop.queries.order_totals()?
         assert totals.len() == 2
         assert totals[0].total == .Some(23.75)
+        assert shop.queries.set_tier(tier: ada.tier, id: 2)? == 1
+        let added = try { shop.queries.add_orders(orders: [.{ customer_id: 2, total: 1.5, paid: .None }, .{ customer_id: 2, total: 2.5, paid: .Some(1) }])? }
+        assert added == .Ok(2)
         let .Some(full) = shop.queries.order_with_customer(id: 1)? else { assert false; return }
         assert full.customer.name == "Ada"
         assert full.customer.tier == .Pro

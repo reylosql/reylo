@@ -208,7 +208,7 @@ impl Module {
             let raw = param["name"].as_str().unwrap_or_default();
             let id = field(raw).ok_or_else(|| format!("name the parameter {raw:?} with letters, digits and _"))?;
             let ty = self.param(dialect, param, &format!("{title}{}", pascal(raw).unwrap_or_default()))?;
-            fields.push(format!("    pub {id}: {},\n", ty.name(param)));
+            fields.push(format!("{}    pub {id}: {},\n", comment(param), ty.name(param)));
             binds.insert(raw, ty.bind(param, &format!("p.{id}")));
         }
         let takes = if fields.is_empty() {
@@ -270,7 +270,7 @@ impl Module {
                 return Err(format!("two columns are named {raw}: alias one"));
             }
             let ty = self.column(dialect, column, &format!("{title}{}", pascal(raw).unwrap_or_default()))?;
-            fields.push_str(&format!("    pub {id}: {},\n", ty.name(column)));
+            fields.push_str(&format!("{}    pub {id}: {},\n", comment(column), ty.name(column)));
             reads.push_str(&format!("            {id}: {},\n", ty.read(column, &format!("r.vals[reylo_at(r, map, {slot})?]"))));
             names.push(literal(raw));
         }
@@ -288,6 +288,11 @@ impl Module {
         let helpers = helpers(&body);
         format!("{MARK}namespace {namespace}\n\n{}\n", format!("{body}{helpers}").trim_end())
     }
+}
+
+/// The comment the database keeps on a column, as its field's.
+fn comment(of: &Value) -> String {
+    of["comment"].as_str().into_iter().flat_map(str::lines).map(|line| format!("{}\n", format!("    /// {line}").trim_end())).collect()
 }
 
 /// The helpers `body` calls, and those they call, in the order `helpers.blood` has them.

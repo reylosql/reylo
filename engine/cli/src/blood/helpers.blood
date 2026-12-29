@@ -151,3 +151,35 @@ priv fn reylo_array_text(items: Vec<Option<str>>) -> str {
     out.push("}")
     out
 }
+
+/// A JSON object of the members given, each a key and its JSON, or nothing where it is left out.
+priv fn reylo_object(members: Vec<(str, Option<str>)>) -> str {
+    let out = "{"
+    let first = true
+    for member in members {
+        if member.1 is .Some(json) {
+            if !first { out.push(",") }
+            first = false
+            out.push(std.json.encode(member.0))
+            out.push(":")
+            out.push(json)
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn reylo_list(items: Vec<str>) -> str {
+    let out = "["
+    let first = true
+    for item in items {
+        if !first { out.push(",") }
+        first = false
+        out.push(item)
+    }
+    out.push("]")
+    out
+}
+
+/// A bytea as Postgres reads one from text.
+priv fn reylo_hex(bytes: Vec<u8>) -> str { "\\x${std.enc.hex_str(bytes.view_of())}" }

@@ -1,6 +1,35 @@
 // Written by `reylo generate:blood`.
 namespace shop.queries
 
+@derive(Copy, Eq, Show)
+pub enum Tier {
+    Free,
+    Pro,
+}
+
+/// The value as the database has it.
+pub fn Tier.label(v: Tier) -> str {
+    match v {
+        .Free => "free",
+        .Pro => "pro",
+    }
+}
+
+impl sql.FromVal for Tier {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        let .Some(s) = v.as_str() else { fail sql.Error.Decode }
+        match s {
+            "free" => .Free,
+            "pro" => .Pro,
+            _ => fail sql.Error.Decode,
+        }
+    }
+}
+
+impl sql.ToVal for Tier {
+    fn to_val(v: Self) -> sql.Val fails { sql.Error } { sql.text(v.label()) }
+}
+
 pub struct AddOrderParams {
     pub customer_id: i64,
     pub total: f64,
@@ -27,37 +56,32 @@ pub fn add_order(p: AddOrderParams) -> AddOrderRow needs { sql.Db } fails { sql.
     sql.frag("insert into orders (customer_id, total) values (?, ?) returning id, placed_at").prepare()?.returning_one<AddOrderRow>([sql.int(p.customer_id), sql.real(p.total)])?
 }
 
+pub struct AddOrdersOrdersItem {
+    pub customer_id: i64,
+    pub total: f64,
+    /// `.None` leaves the column's default.
+    pub paid: Option<i64>,
+}
+
+priv fn AddOrdersOrdersItem.json(v: AddOrdersOrdersItem) -> str {
+    reylo_object([
+        ("customer_id", Option.Some(std.json.encode(v.customer_id))),
+        ("total", Option.Some(std.json.encode(v.total))),
+        ("paid", match v.paid { .Some(x) => Option.Some(std.json.encode(x)), .None => .None }),
+    ])
+}
+
+pub struct AddOrdersParams {
+    pub orders: Vec<AddOrdersOrdersItem>,
+}
+
+/// `queries/add_orders.sql`
+pub fn add_orders(p: AddOrdersParams) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.frag(r#"insert into orders ("customer_id", "total", "paid") SELECT "reylo.e".value ->> '$."customer_id"', "reylo.e".value ->> '$."total"', CASE WHEN json_type("reylo.e".value, '$."paid"') IS NOT NULL THEN "reylo.e".value ->> '$."paid"' ELSE (0) END FROM json_each(?) AS "reylo.e" WHERE true ORDER BY "reylo.e".key"#).prepare()?.exec([sql.text(reylo_list([e.json() for e in p.orders]))])?
+}
+
 pub struct GetCustomerParams {
     pub id: i64,
-}
-
-@derive(Copy, Eq, Show)
-pub enum GetCustomerTier {
-    Free,
-    Pro,
-}
-
-/// The value as the database has it.
-pub fn GetCustomerTier.label(v: GetCustomerTier) -> str {
-    match v {
-        .Free => "free",
-        .Pro => "pro",
-    }
-}
-
-impl sql.FromVal for GetCustomerTier {
-    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
-        let .Some(s) = v.as_str() else { fail sql.Error.Decode }
-        match s {
-            "free" => .Free,
-            "pro" => .Pro,
-            _ => fail sql.Error.Decode,
-        }
-    }
-}
-
-impl sql.ToVal for GetCustomerTier {
-    fn to_val(v: Self) -> sql.Val fails { sql.Error } { sql.text(v.label()) }
 }
 
 @derive(Eq, Show)
@@ -65,7 +89,7 @@ pub struct GetCustomerRow {
     pub id: i64,
     pub email: str,
     pub name: str,
-    pub tier: GetCustomerTier,
+    pub tier: Tier,
     pub avatar: Option<Vec<u8>>,
 }
 
@@ -189,6 +213,16 @@ pub fn search_customers(p: SearchCustomersParams) -> Vec<SearchCustomersRow> nee
     sql.frag("select id, name from customers where name like ? or email like ? order by id").prepare()?.query_as<SearchCustomersRow>([sql.text(p.term), sql.text(p.term)])?
 }
 
+pub struct SetTierParams {
+    pub tier: Tier,
+    pub id: i64,
+}
+
+/// `queries/set_tier.sql`
+pub fn set_tier(p: SetTierParams) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.frag("update customers set tier = ? where id = ?").prepare()?.exec([sql.text(p.tier.label()), sql.int(p.id)])?
+}
+
 /// Where the row's column for `slot` sits, checked against the row.
 priv fn reylo_at(r: sql.Record, map: [u32], slot: u64) -> u64 fails { sql.Error } {
     if slot >= map.len() || map[slot].to_u64() >= r.vals.len() { fail sql.Error.Decode }
@@ -204,4 +238,33 @@ priv fn reylo_text(v: sql.Val) -> str fails { sql.Error } {
 priv fn reylo_json<T: std.Json>(v: sql.Val) -> T fails { sql.Error } {
     let s = reylo_text(v)?
     try { std.json.decode<T>(s)? } catch { std.json.Bad { .. } => fail sql.Error.Decode }
+}
+
+/// A JSON object of the members given, each a key and its JSON, or nothing where it is left out.
+priv fn reylo_object(members: Vec<(str, Option<str>)>) -> str {
+    let out = "{"
+    let first = true
+    for member in members {
+        if member.1 is .Some(json) {
+            if !first { out.push(",") }
+            first = false
+            out.push(std.json.encode(member.0))
+            out.push(":")
+            out.push(json)
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn reylo_list(items: Vec<str>) -> str {
+    let out = "["
+    let first = true
+    for item in items {
+        if !first { out.push(",") }
+        first = false
+        out.push(item)
+    }
+    out.push("]")
+    out
 }
