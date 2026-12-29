@@ -168,6 +168,15 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		m.pkg.uses["JSONBytesHex"] = true
 		return "JSONBytes", nil
 	}
+	if at.param && at.inJSON && isSet(t) && t.Element != nil && t.Element.Type != nil && len(t.Element.Type.Values) > 0 {
+		// A SET's labels, as a column's are read. JSON_TABLE drops one it doesn't know with a warning alone.
+		label, err := m.enumType(t.Element.Type, singular(at.name))
+		if err != nil {
+			return "", err
+		}
+		m.pkg.uses["JSONSet"] = true
+		return "JSONSet[" + label + "]", nil
+	}
 	if at.inJSON {
 		if g, ok := m.inDocument(t); ok {
 			return g, nil

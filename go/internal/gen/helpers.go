@@ -384,6 +384,31 @@ func (b JSONBytes) MarshalJSON() ([]byte, error) {
 	return json.Marshal(hex.EncodeToString(b))
 }
 `},
+	"JSONSet": {imports: []string{"encoding/json", "strings"}, src: `// JSONSet is a MySQL SET in a ::row(…) or ::rows(…) member: its labels, which MySQL reads joined by commas.
+type JSONSet[E ~string] []E
+
+func (s *JSONSet[E]) UnmarshalJSON(data []byte) error {
+	var joined string
+	if err := json.Unmarshal(data, &joined); err != nil {
+		return err
+	}
+	*s = JSONSet[E]{}
+	for _, label := range strings.Split(joined, ",") {
+		if label != "" {
+			*s = append(*s, E(label))
+		}
+	}
+	return nil
+}
+
+func (s JSONSet[E]) MarshalJSON() ([]byte, error) {
+	labels := make([]string, len(s))
+	for i, label := range s {
+		labels[i] = string(label)
+	}
+	return json.Marshal(strings.Join(labels, ","))
+}
+`},
 	"JSONTime": {imports: []string{"encoding/json", "fmt", "regexp", "strconv", "strings", "time"}, src: jsonTimeHelper},
 	"reyloOrEmpty": {src: `// reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
 func reyloOrEmpty[S ~[]E, E any](s S) S {
