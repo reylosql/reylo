@@ -12,6 +12,62 @@ use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+/// One of the two streams a command writes to. Each is coloured, and its long lines cut, for the
+/// terminal it goes to itself, since either may go to a file while the other is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stream {
+    Stdout,
+    Stderr,
+}
+
+static STDOUT_COLOR: AtomicBool = AtomicBool::new(false);
+static STDERR_COLOR: AtomicBool = AtomicBool::new(false);
+
+impl Stream {
+    fn colored(self) -> &'static AtomicBool {
+        match self {
+            Stream::Stdout => &STDOUT_COLOR,
+            Stream::Stderr => &STDERR_COLOR,
+        }
+    }
+
+    /// Whether what goes to the stream carries ANSI colours: the command line turns it on for a terminal.
+    pub fn set_color(self, on: bool) {
+        self.colored().store(on, Ordering::Relaxed);
+    }
+
+    pub fn color(self) -> bool {
+        self.colored().load(Ordering::Relaxed)
+    }
+
+    /// Text in a terminal style ([`crate::commands::styled`]), or as it is where colour is off.
+    pub fn paint(self, style: &str, text: &str) -> String {
+        if self.color() {
+            crate::commands::styled(style, text)
+        } else {
+            text.to_string()
+        }
+    }
+
+    /// The width in columns of the terminal the stream goes to; none where it goes to no terminal,
+    /// or to one whose width can't be read.
+    pub fn columns(self) -> Option<usize> {
+        #[cfg(unix)]
+        {
+            let stream = match self {
+                Stream::Stdout => libc::STDOUT_FILENO,
+                Stream::Stderr => libc::STDERR_FILENO,
+            };
+            let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+            // SAFETY: TIOCGWINSZ writes a `winsize` into the one it is given, and nothing else.
+            if unsafe { libc::ioctl(stream, libc::TIOCGWINSZ, &mut size) } == 0 && size.ws_col > 0 {
+                return Some(size.ws_col as usize);
+            }
+        }
+        None
+    }
+}
+
 static SPIN: AtomicBool = AtomicBool::new(false);
 static LINE: Mutex<Line> = Mutex::new(Line { text: None, drawn: false, frame: 0 });
 
@@ -90,9 +146,9 @@ fn draw() {
     let mut l = line();
     let Some(text) = &l.text else { return };
     let frame = FRAMES[l.frame % FRAMES.len()];
-    let shown = fitted(text, width().saturating_sub(3));
+    let shown = fitted(text, Stream::Stderr.columns().unwrap_or(80).saturating_sub(3));
     let mut err = std::io::stderr().lock();
-    let _ = write!(err, "\r\x1b[2K{} {shown}", crate::commands::paint("cyan", &frame.to_string()));
+    let _ = write!(err, "\r\x1b[2K{} {shown}", Stream::Stderr.paint("cyan", &frame.to_string()));
     let _ = err.flush();
     l.frame += 1;
     l.drawn = true;
@@ -163,19 +219,6 @@ fn cells(c: char) -> usize {
     }
 }
 
-/// The terminal's width in columns, from stderr's terminal; 80 where it can't be read.
-fn width() -> usize {
-    #[cfg(unix)]
-    {
-        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-        // SAFETY: TIOCGWINSZ writes a `winsize` into the one it is given, and nothing else.
-        if unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut size) } == 0 && size.ws_col > 0 {
-            return size.ws_col as usize;
-        }
-    }
-    80
-}
-
 /// What a token of SQL is, for its colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Token {
@@ -202,10 +245,10 @@ impl Token {
     }
 }
 
-/// `sql`, as `dialect` reads it, with ANSI colours on its tokens where lines carry colours
-/// ([`crate::commands::set_color`]); else `sql` itself.
+/// `sql`, as `dialect` reads it, with ANSI colours on its tokens where standard output, which it is
+/// written to, carries colours; else `sql` itself.
 pub fn highlight(sql: &str, dialect: Dialect) -> String {
-    if !crate::commands::color() {
+    if !Stream::Stdout.color() {
         return sql.to_string();
     }
     colored(sql, dialect)

@@ -8,6 +8,7 @@ use crate::lock;
 #[cfg(feature = "cli")]
 use crate::replay::{Shadows, Step};
 use crate::sql::{atomicity_problem, changes_data, runs_alone, split_statements, unreplayable};
+use crate::terminal::Stream;
 use crate::{time, Dialect, Error};
 
 /// The time of day, as a watching command heads each run with it.
@@ -429,9 +430,8 @@ const INIT: &str = "init.sql";
 /// run time's reader (src/embedded-module.ts) is held to it by tests/migration-text-cases.json.
 static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{14})_([a-z0-9_]+)\.sql$").expect("a valid pattern"));
 
-static COLOR: AtomicBool = AtomicBool::new(false);
-
-/// Whether lines carry ANSI colors: the command line turns it on for a terminal.
+/// Whether the command's lines go to standard error ([`lines_on_stderr`]).
+static LINES_ON_STDERR: AtomicBool = AtomicBool::new(false);
 /// Whether the command runs with `--json`: each refusal it prints is kept for the JSON it ends with.
 static JSON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static REPORTED: std::sync::Mutex<Vec<Problem>> = std::sync::Mutex::new(Vec::new());
@@ -461,21 +461,40 @@ fn set_result(value: serde_json::Value) {
     }
 }
 
+/// Turns colour on or off on both streams.
 pub fn set_color(on: bool) {
-    COLOR.store(on, Ordering::Relaxed);
+    Stream::Stdout.set_color(on);
+    Stream::Stderr.set_color(on);
 }
 
-/// Whether lines carry ANSI colors.
-pub fn color() -> bool {
-    COLOR.load(Ordering::Relaxed)
+/// Says that the command's lines go to standard error, since its standard output is its result
+/// alone: they are painted for the stream they are written to.
+pub fn lines_on_stderr() {
+    LINES_ON_STDERR.store(true, Ordering::Relaxed);
 }
 
-/// Text in a terminal style, or as it is where colour is off. What each mark and colour means is in
-/// AGENTS.md, under Terminal output.
-pub fn paint(style: &str, text: &str) -> String {
-    if !COLOR.load(Ordering::Relaxed) {
-        return text.to_string();
+/// The stream the command's lines go to.
+fn log_stream() -> Stream {
+    if LINES_ON_STDERR.load(Ordering::Relaxed) {
+        Stream::Stderr
+    } else {
+        Stream::Stdout
     }
+}
+
+/// Whether the command's lines carry ANSI colors.
+pub fn color() -> bool {
+    log_stream().color()
+}
+
+/// Text in a terminal style for the command's lines, or as it is where they carry no colour. What
+/// goes to standard error beside them is painted with [`Stream::paint`].
+pub fn paint(style: &str, text: &str) -> String {
+    log_stream().paint(style, text)
+}
+
+/// Text in a terminal style. What each mark and colour means is in AGENTS.md, under Terminal output.
+pub fn styled(style: &str, text: &str) -> String {
     let code = match style {
         "red" => "31",
         "green" => "32",
@@ -484,6 +503,12 @@ pub fn paint(style: &str, text: &str) -> String {
         "cyan" => "36",
         "bold red" => "1;31",
         "bold" => "1",
+        // A problem in a statement is painted in the colours tsc prints its errors in.
+        "bright red" => "91",
+        "bright yellow" => "93",
+        "bright cyan" => "96",
+        "gray" => "90",
+        "inverse" => "7",
         // A diff's words removed and added within a line: light text on a dark red or green.
         "removed" => "38;5;217;48;5;52",
         "added" => "38;5;157;48;5;22",

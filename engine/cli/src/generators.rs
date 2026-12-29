@@ -7,7 +7,8 @@
 //! driver `bind` metadata on every query), writes its own files directly, and replies with one
 //! JSON-RPC 2.0 response line.
 
-use crate::analyze::{check, failed_at, reported, Session};
+use crate::analyze::{check, failed_at, Session};
+use crate::problems;
 use reylo_engine::project::{self, Project};
 use reylo_engine_core::config::BUILTIN_GENERATORS;
 use reylo_engine::schema::{self, SchemaDescriptor};
@@ -16,6 +17,7 @@ use reylo_engine_core::api::Analysis;
 use reylo_engine_core::dialect::Dialect;
 use reylo_engine_core::types::{DialectVersion, Kind, StatementDescriptor};
 use reylo_migrate::commands::paint;
+use reylo_migrate::terminal::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -259,7 +261,7 @@ fn run_builtin(target: &Target<'_>, url: Option<&str>, project_file: Option<&Pat
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {
-            eprintln!("{} {}: cannot find the reylo binary to run: {e}", paint("bold red", "✗"), target.name.unwrap_or("generator"));
+            eprintln!("{} {}: cannot find the reylo binary to run: {e}", Stream::Stderr.paint("bold red", "✗"), target.name.unwrap_or("generator"));
             return 1;
         }
     };
@@ -278,7 +280,7 @@ fn run_builtin(target: &Target<'_>, url: Option<&str>, project_file: Option<&Pat
     match command.status() {
         Ok(status) => status.code().unwrap_or(1),
         Err(e) => {
-            eprintln!("{} {}: cannot run {}: {e}", paint("bold red", "✗"), target.name.unwrap_or("generator"), target.command[1]);
+            eprintln!("{} {}: cannot run {}: {e}", Stream::Stderr.paint("bold red", "✗"), target.name.unwrap_or("generator"), target.command[1]);
             1
         }
     }
@@ -398,8 +400,8 @@ async fn run_all(project: &Project, cwd: &Path, env: &HashMap<String, String>, u
             Ok(result) => {
                 for warning in &result.warnings {
                     match target.name {
-                        Some(name) => eprintln!("{} {name}: {warning}", paint("yellow", "!")),
-                        None => eprintln!("{} {warning}", paint("yellow", "!")),
+                        Some(name) => eprintln!("{} {name}: {warning}", Stream::Stderr.paint("yellow", "!")),
+                        None => eprintln!("{} {warning}", Stream::Stderr.paint("yellow", "!")),
                     }
                 }
                 if result.files.is_empty() {
@@ -417,8 +419,8 @@ async fn run_all(project: &Project, cwd: &Path, env: &HashMap<String, String>, u
             }
             Err(message) => {
                 match target.name {
-                    Some(name) => eprintln!("{} {name}: {message}", paint("bold red", "✗")),
-                    None => eprintln!("{} {message}", paint("bold red", "✗")),
+                    Some(name) => eprintln!("{} {name}: {message}", Stream::Stderr.paint("bold red", "✗")),
+                    None => eprintln!("{} {message}", Stream::Stderr.paint("bold red", "✗")),
                 }
                 failed = true;
             }
@@ -466,7 +468,7 @@ fn locate(project: &Project, cwd: &Path, env: &HashMap<String, String>, url: Opt
         Ok(list) => list,
         Err(errors) => {
             for line in errors {
-                eprintln!("{} {line}", paint("bold red", "✗"));
+                eprintln!("{} {line}", Stream::Stderr.paint("bold red", "✗"));
             }
             return Err(1);
         }
@@ -505,12 +507,13 @@ async fn prepare(project: &Project, dialect: Dialect, url: &str, given: bool, ba
     let mut queries = Vec::with_capacity(sql_paths.len());
     let mut referenced_domains: BTreeMap<String, String> = BTreeMap::new();
     let mut has_errors = false;
+    let mut reported = problems::Report::new(Stream::Stderr);
     for path in sql_paths {
         let rel = shown(&project.root, path);
         let raw = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) => {
-                eprintln!("{} cannot read {rel}: {e}", paint("bold red", "✗"));
+                reported.line(&format!("{} cannot read {rel}: {e}", Stream::Stderr.paint("bold red", "✗")));
                 has_errors = true;
                 continue;
             }
@@ -524,9 +527,7 @@ async fn prepare(project: &Project, dialect: Dialect, url: &str, given: bool, ba
             }
         };
         if !descriptor.diagnostics.is_empty() {
-            for line in reported(Some(&rel), &raw, &descriptor.diagnostics) {
-                eprintln!("{line}");
-            }
+            reported.problems(Some(&rel), &raw, problems::errors(&raw, &descriptor.diagnostics));
             has_errors = true;
             continue;
         }
@@ -534,7 +535,7 @@ async fn prepare(project: &Project, dialect: Dialect, url: &str, given: bool, ba
             continue;
         };
         if has_dynamic_mysql_rows_insert(dialect, &analysis) {
-            eprintln!("{} {rel}: MySQL ::row/::rows insert with optional columns rewrites its SQL per call and cannot be emitted as one static query for custom generators", paint("bold red", "✗"));
+            reported.line(&format!("{} {rel}: MySQL ::row/::rows insert with optional columns rewrites its SQL per call and cannot be emitted as one static query for custom generators", Stream::Stderr.paint("bold red", "✗")));
             has_errors = true;
             continue;
         }
@@ -544,7 +545,7 @@ async fn prepare(project: &Project, dialect: Dialect, url: &str, given: bool, ba
         let (text, bind) = match build_query_text_and_bind(dialect, &analysis, &descriptor) {
             Ok(pair) => pair,
             Err(message) => {
-                eprintln!("{} {rel}: {message}", paint("bold red", "✗"));
+                reported.line(&format!("{} {rel}: {message}", Stream::Stderr.paint("bold red", "✗")));
                 has_errors = true;
                 continue;
             }
@@ -554,7 +555,7 @@ async fn prepare(project: &Project, dialect: Dialect, url: &str, given: bool, ba
     }
     if has_errors {
         if !scoped {
-            eprintln!("hint: pass paths or a glob to scope queries, as `reylo generate 'src/queries/**/*.sql'`");
+            reported.line("hint: pass paths or a glob to scope queries, as `reylo generate 'src/queries/**/*.sql'`");
         }
         return Err(1);
     }

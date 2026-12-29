@@ -3,12 +3,13 @@
 //! of each statement and of the foreign keys' checks its writes run ([`reylo_engine::scans`]), with
 //! an exit of 1 when there is one, for CI; and with `--watch`, again on each save.
 
-use crate::analyze::{failed, reported, Input, Sessions, Target, Window};
+use crate::analyze::{failed, Input, Sessions, Target, Window};
+use crate::problems::{errors, Problem, Report};
 use reylo_engine::Failure;
-use reylo_engine_core::api::utf16_offset;
 use reylo_engine_core::dialect::Dialect;
-use reylo_engine_core::types::{Diagnostic, DialectVersion};
+use reylo_engine_core::types::DialectVersion;
 use reylo_migrate::commands::{clock, paint};
+use reylo_migrate::terminal::Stream;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -98,7 +99,7 @@ pub fn run(args: &[String]) -> i32 {
         });
     }
     runtime.block_on(async {
-        match lint_all(&target, &mut Sessions::default(), false, &mut |line: String| println!("{line}")).await {
+        match lint_all(&target, &mut Sessions::default(), false, &mut Report::new(Stream::Stdout)).await {
             Ok(code) => code,
             Err(message) => fail(&message),
         }
@@ -116,15 +117,15 @@ fn unplanned(dialect: Dialect) -> Option<&'static str> {
     }
 }
 
-/// Checks every statement, writing each line to `out` as it is found, and returns the exit code;
-/// or a failure no later statement can be read past, which exits with 2, after the lines of the
+/// Checks every statement, reporting each one as it is checked, and returns the exit code; or a
+/// failure no later statement can be read past, which exits with 2, after the lines of the
 /// statements before it.
-async fn lint_all(target: &Target, sessions: &mut Sessions, watching: bool, out: &mut dyn FnMut(String)) -> Result<i32, String> {
+async fn lint_all(target: &Target, sessions: &mut Sessions, watching: bool, report: &mut Report) -> Result<i32, String> {
     let total = target.inputs.len();
     // Whether every statement was read with a database whose plans are read, which a run with no
     // errors says it checked the indexes of.
     let every_plan = target.inputs.iter().all(|input| unplanned(target.database(input).dialect).is_none());
-    let (mut scanning, mut erring, mut partial) = (0, 0, 0);
+    let mut partial = 0;
     let mut window = Window::default();
     for (at, input) in target.inputs.iter().enumerate() {
         let database = target.database(input);
@@ -142,12 +143,11 @@ async fn lint_all(target: &Target, sessions: &mut Sessions, watching: bool, out:
         let (descriptor, analysis) = window.check(session, target, at, &version).await.map_err(|failure| failed(input, &failure))?;
         // A statement the database refuses has no plan to read.
         if !descriptor.diagnostics.is_empty() {
-            erring += 1;
-            reported(input.file.as_deref(), &input.sql, &descriptor.diagnostics).into_iter().for_each(&mut *out);
+            report.problems(input.file.as_deref(), &input.sql, errors(&input.sql, &descriptor.diagnostics));
             continue;
         }
         let Some(analysis) = analysis.filter(|_| plans) else {
-            passed(input, out);
+            passed(input, report);
             continue;
         };
         // A plan stopped at another session's lock on a table the statement names checked nothing:
@@ -155,52 +155,38 @@ async fn lint_all(target: &Target, sessions: &mut Sessions, watching: bool, out:
         let planned = match window.scans(session, &input.sql, &analysis).await {
             Ok(planned) => planned,
             Err(Failure::Locked(message) | Failure::Error(message)) => {
-                erring += 1;
-                reported(input.file.as_deref(), &input.sql, &[Diagnostic { message, start: 0, end: utf16_offset(&input.sql, input.sql.len()), code: None }]).into_iter().for_each(&mut *out);
+                report.problems(input.file.as_deref(), &input.sql, vec![Problem { place: 0..input.sql.len(), message, warning: false }]);
                 continue;
             }
             Err(failure) => return Err(failed(input, &failure)),
         };
-        if !planned.scans.is_empty() {
-            scanning += 1;
-        } else if planned.unchecked.is_none() {
-            passed(input, out);
+        if planned.scans.is_empty() && planned.unchecked.is_none() {
+            passed(input, report);
         }
-        crate::scans::reported(dialect, input.file.as_deref(), &input.sql, &planned.scans, false).into_iter().for_each(&mut *out);
+        report.problems(input.file.as_deref(), &input.sql, crate::scans::problems(dialect, &input.sql, &planned.scans));
         if let Some(why) = planned.unchecked {
             partial += 1;
-            out(paint("dim", &format!("» {} stopped planning {} {why}", dialect.title(), input.file.as_deref().unwrap_or("the statement"))));
+            report.line(&paint("dim", &format!("» {} stopped planning {} {why}", dialect.title(), input.file.as_deref().unwrap_or("the statement"))));
         }
     }
-    let statements = |n: usize| if n == 1 { "1 statement".to_string() } else { format!("{n} statements") };
-    if scanning + erring > 0 {
-        out(String::new());
-    }
-    if erring > 0 {
-        out(format!("{} Errors in {erring} of {}", paint("red", "✗"), statements(total)));
-    }
-    if scanning > 0 {
-        let read = if scanning == 1 { "reads" } else { "read" };
-        out(format!("{} Missing indexes: {scanning} of {} {read} every row of a table", paint("red", "✗"), statements(total)));
+    if report.any() {
+        report.end(&report.found());
+        return Ok(1);
     }
     // A statement MySQL planned only in part is no statement every filter of which an index serves.
     let checked = if every_plan { total - partial } else { total };
-    if scanning + erring == 0 && checked > 0 {
-        // The last line is set off from the files' own, where there are any.
-        if target.inputs.iter().any(|input| input.file.is_some()) {
-            out(String::new());
-        }
+    if checked > 0 {
         let of = if every_plan { "No errors or missing indexes in" } else { "No errors in" };
-        out(format!("{} {of} {}", paint("green", "✓"), statements(checked)));
+        report.end(&[format!("{} {of} {checked} statement{}", paint("green", "✓"), if checked == 1 { "" } else { "s" })]);
     }
-    Ok(i32::from(scanning + erring > 0))
+    Ok(0)
 }
 
 /// The line of a file whose statement has nothing to report. A statement of no file, as standard
 /// input's, has nothing to name, and the last line covers it.
-fn passed(input: &Input, out: &mut dyn FnMut(String)) {
+fn passed(input: &Input, report: &mut Report) {
     if let Some(file) = &input.file {
-        out(format!("{} {}", paint("green", "✓"), paint("dim", file)));
+        report.line(&format!("{} {}", paint("green", "✓"), paint("dim", file)));
     }
 }
 
@@ -231,14 +217,15 @@ async fn watch_all(mut target: Target, paths: &[String], url: Option<String>) ->
     let (mut before, mut project) = (stamps(&files), stamps(&tracked));
     loop {
         println!();
-        println!("{}", paint("dim", &clock()));
+        let mut report = Report::new(Stream::Stdout);
+        report.line(&paint("dim", &clock()));
         for message in unreadable.iter().chain(&unread) {
-            println!("{} {message}", paint("red", "✗"));
+            report.line(&format!("{} {message}", paint("red", "✗")));
         }
         if unreadable.is_none() && !target.inputs.is_empty() {
             sessions.forget();
-            if let Err(message) = lint_all(&target, &mut sessions, true, &mut |line: String| println!("{line}")).await {
-                println!("{} {message}", paint("red", "✗"));
+            if let Err(message) = lint_all(&target, &mut sessions, true, &mut report).await {
+                report.line(&format!("{} {message}", paint("red", "✗")));
                 sessions = Sessions::default();
             }
         }

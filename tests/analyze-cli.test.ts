@@ -70,7 +70,7 @@ test("analyze prints each .sql file's descriptor under a directory, and exits 1 
   assert.deepEqual(broken.diagnostics.map((d) => [d.message, "select nope from users\n".slice(d.start, d.end)]), [["no such column: nope", "nope"]]);
 });
 
-test("analyze prints one line of JSON per statement by default where its output is no terminal, and each diagnostic on standard error under a caret", () => {
+test("analyze prints one line of JSON per statement by default where its output is no terminal, and each diagnostic on standard error as tsc prints one", () => {
   const root = project({ "q/a.sql": "-- Names, by id.\nselect name from users where id = :id\n", "q/b.sql": "select id,\n  nope from users\n" });
   const run = spawnSync(nativeBinary(), ["analyze", "q"], { cwd: root, env: inherited(), encoding: "utf8" });
   assert.equal(run.status, 1, run.stderr);
@@ -80,7 +80,7 @@ test("analyze prints one line of JSON per statement by default where its output 
   assert.deepEqual(lines.slice(0, 2).map((l) => JSON.parse(l) as Line).map((l) => [l.file, l.diagnostics.length]), [["q/a.sql", 0], ["q/b.sql", 1]]);
   // The same lines as --format json prints, which hold to the schema.
   assert.equal(spawnSync(nativeBinary(), ["analyze", "--format=json", "q"], { cwd: root, env: inherited(), encoding: "utf8" }).stdout, run.stdout);
-  assert.equal(run.stderr, "q/b.sql:2:3: no such column: nope\n    nope from users\n    ^^^^\n");
+  assert.equal(run.stderr, "q/b.sql:2:3 - error: no such column: nope\n\n2   nope from users\n    ~~~~\n");
   const toml = spawnSync(nativeBinary(), ["analyze", "--format", "toml", "--sql", "select 1"], { cwd: root, env: inherited(), encoding: "utf8" });
   assert.equal(toml.status, 2);
   assert.match(toml.stderr, /^reylo analyze: --format takes json, yaml, typescript or rust, not toml\n/);
@@ -181,7 +181,7 @@ test("analyze reads a file saved with a byte order mark as the statement after i
   assert.equal(marked.comment, "Every user.");
   const misspelled = analyzeIn(root, ["q/misspelled.sql"]);
   assert.equal(misspelled.status, 1);
-  assert.equal(misspelled.stderr, "q/misspelled.sql:1:8: no such column: nope\n  select nope from users\n         ^^^^\n");
+  assert.equal(misspelled.stderr, "q/misspelled.sql:1:8 - error: no such column: nope\n\n1 select nope from users\n         ~~~~\n");
 });
 
 test("analyze refuses a file that holds no statement, only comments and semicolons, as it refuses one of several", () => {
@@ -190,7 +190,7 @@ test("analyze refuses a file that holds no statement, only comments and semicolo
   assert.equal(status, 1);
   const none = "A typed .sql file holds one statement and this one holds none: it is empty, or only comments and semicolons.";
   assert.deepEqual(lines.map((l) => [l.file, l.diagnostics.map((d) => d.message), l.result.columns.length]), [["q/empty.sql", [none], 0], ["q/later.sql", [none], 0], ["q/one.sql", [], 1], ["q/semicolons.sql", [none], 0]]);
-  assert.match(stderr, new RegExp(`^q/empty\\.sql:1:1: ${none.replaceAll(".", "\\.")}\n`));
+  assert.match(stderr, new RegExp(`^q/empty\\.sql:1:1 - error: ${none.replaceAll(".", "\\.")}\n`));
 });
 
 test("analyze reads a workspace package's file with that package's project, as the type check does, from the workspace's root", () => {
@@ -246,7 +246,7 @@ test("analyze names each statement's file only when it reads several", () => {
   const yaml = spawnSync(nativeBinary(), ["analyze", "--format", "yaml", "q/b.sql"], { cwd: root, env: inherited(), encoding: "utf8" });
   assert.ok(yaml.stdout.startsWith(`$schema: ${SCHEMA}\n`), yaml.stdout);
   // A diagnostic on standard error names its file either way.
-  assert.ok(yaml.stderr.startsWith("q/b.sql:1:8: no such column: nope\n"), yaml.stderr);
+  assert.ok(yaml.stderr.startsWith("q/b.sql:1:8 - error: no such column: nope\n"), yaml.stderr);
   // Several, by a directory, a glob or a list, each name theirs.
   assert.deepEqual(analyzeIn(root, ["q"]).lines.map((l) => l.file), ["q/a.sql", "q/b.sql"]);
   assert.deepEqual(analyzeIn(root, ["*/*.sql"]).lines.map((l) => l.file).sort(), ["one/c.sql", "q/a.sql", "q/b.sql"]);
@@ -310,7 +310,7 @@ test("analyze warns on standard error of a table a statement reads whole where a
   const run = spawnSync(nativeBinary(), ["analyze", "q"], { cwd: root, env: inherited(), encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
   assert.equal(run.stdout.split("\n").filter(Boolean).length, 2);
-  assert.equal(run.stderr, ["q/by_name.sql:1:16: warning: SQLite reads every row of users: no index serves its filter on name", "  select id from users where name = :name", "                 ^^^^^", ""].join("\n"));
+  assert.equal(run.stderr, ["q/by_name.sql:1:16 - warning: SQLite reads every row of users: no index serves its filter on name", "", "1 select id from users where name = :name", "                 ~~~~~", ""].join("\n"));
 });
 
 test("analyze reads a relative SQLite path in --url from the working directory, and the project's from its root", () => {

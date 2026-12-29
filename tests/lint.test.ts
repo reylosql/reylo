@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -24,6 +24,30 @@ const QUERIES = {
 
 /** The lines of the sample's four queries where each passes, in the order they are read. */
 const PASSED = "✓ q/calls_by_status.sql\n✓ q/recent_calls.sql\n✓ q/workspace_calls.sql\n✓ q/workspaces.sql\n";
+
+/** What lint prints of the sample where no index serves `calls.status` or `workspaces.name`, on `database`, which words each filter as given. */
+const MISSING = (database: string, status: string, name: string) => [
+  `q/calls_by_status.sql:1:20 - warning: ${database} reads every row of calls: no index serves its filter ${status}`,
+  "",
+  "1 select id, at from calls where status = :status",
+  "                     ~~~~~",
+  "",
+  "✓ q/recent_calls.sql",
+  "",
+  `q/workspace_calls.sql:2:6 - warning: ${database} reads every row of workspaces: no index serves its filter ${name}`,
+  "",
+  "2 from workspaces w",
+  "       ~~~~~~~~~~",
+  "",
+  "✓ q/workspaces.sql",
+  "",
+  "Found 2 warnings in 2 files.",
+  "",
+  "Warnings  Files",
+  "       1  q/calls_by_status.sql:1",
+  "       1  q/workspace_calls.sql:2",
+  "",
+].join("\n");
 
 /** A package with the sample's queries, whose `.env` names `url`, or with none a SQLite file made from `schema`. */
 function project(url: string | undefined, schema?: string): string {
@@ -51,22 +75,7 @@ test("lint reports each table a statement reads whole to filter or join, and pas
   const root = project(undefined, "create table workspaces (id integer primary key, name text not null) strict; create table calls (id integer primary key, workspace_id integer not null references workspaces, status text not null, at text not null) strict; create index calls_workspace_id_at on calls (workspace_id, at);");
   const found = lint(root, ["q"]);
   assert.equal(found.status, 1, found.err);
-  assert.equal(
-    found.out,
-    [
-      "q/calls_by_status.sql:1:20: SQLite reads every row of calls: no index serves its filter on status",
-      "  select id, at from calls where status = :status",
-      "                     ^^^^^",
-      "✓ q/recent_calls.sql",
-      "q/workspace_calls.sql:2:6: SQLite reads every row of workspaces: no index serves its filter on name",
-      "  from workspaces w",
-      "       ^^^^^^^^^^",
-      "✓ q/workspaces.sql",
-      "",
-      "✗ Missing indexes: 2 of 4 statements read every row of a table",
-      "",
-    ].join("\n"),
-  );
+  assert.equal(found.out, MISSING("SQLite", "on status", "on name"));
   const db = new DatabaseSync(join(root, "app.db"));
   db.exec("create index calls_status on calls (status); create index workspaces_name on workspaces (name)");
   db.close();
@@ -178,7 +187,7 @@ test("lint prints a statement it can't plan with its diagnostic, and exits 1 for
   writeFileSync(join(root, "q/broken.sql"), "select nope from calls\n");
   const run = lint(root, ["q"]);
   assert.equal(run.status, 1, run.err);
-  assert.equal(run.out, ["q/broken.sql:1:8: no such column: nope", "  select nope from calls", "         ^^^^", PASSED, "✗ Errors in 1 of 5 statements", ""].join("\n"));
+  assert.equal(run.out, ["q/broken.sql:1:8 - error: no such column: nope", "", "1 select nope from calls", "         ~~~~", "", PASSED, "Found 1 error in q/broken.sql:1", ""].join("\n"));
 });
 
 test("lint prints each error as reylo analyze writes it, the untyped parameters the project refuses included", () => {
@@ -188,10 +197,72 @@ test("lint prints each error as reylo analyze writes it, the untyped parameters 
   writeFileSync(join(root, "bad/untyped.sql"), "select :value as value\n");
   const analyzed = spawnSync(nativeBinary(), ["analyze", "bad"], { cwd: root, env: inherited(), encoding: "utf8" });
   assert.equal(analyzed.status, 1, analyzed.stderr);
-  assert.match(analyzed.stderr, /^bad\/untyped\.sql:1:8: Nothing in the statement gives the parameter :value a type/m);
+  assert.match(analyzed.stderr, /^bad\/untyped\.sql:1:8 - error: Nothing in the statement gives the parameter :value a type/m);
   const run = lint(root, ["bad"]);
   assert.equal(run.status, 1, run.err);
-  assert.equal(run.out, `${analyzed.stderr}\n✗ Errors in 2 of 2 statements\n`);
+  assert.equal(run.out, `${analyzed.stderr}\nFound 2 errors in 2 files.\n\nErrors  Files\n     1  bad/broken.sql:3\n     1  bad/untyped.sql:1\n`);
+});
+
+test("lint prints a file's problems in the order of its lines, whatever order the plan reads its tables in", () => {
+  const root = project(undefined, "create table orders (id integer primary key, status text not null) strict; create table items (id integer primary key, sku text not null) strict;");
+  writeFileSync(join(root, "both.sql"), "select o.id,\n  (select count(*) from items i where i.sku = :sku) as n\nfrom orders o\nwhere o.status = :status\n");
+  assert.equal(
+    lint(root, ["both.sql"]).out,
+    [
+      "both.sql:2:25 - warning: SQLite reads every row of items: no index serves its filter on sku",
+      "",
+      "2   (select count(*) from items i where i.sku = :sku) as n",
+      "                          ~~~~~",
+      "",
+      "both.sql:3:6 - warning: SQLite reads every row of orders: no index serves its filter on status",
+      "",
+      "3 from orders o",
+      "       ~~~~~~",
+      "",
+      "Found 2 warnings in the same file, starting at: both.sql:2",
+      "",
+    ].join("\n"),
+  );
+});
+
+/** What a shell command prints on a terminal `columns` wide, each colour's escape written as its number, as `<31>`. */
+function onTerminal(cwd: string, command: string, columns: number): string {
+  const { NO_COLOR: _, ...env } = { ...inherited(), REYLO: nativeBinary() } as Record<string, string | undefined>;
+  const shell = `stty cols ${columns}; ${command}`;
+  // script(1) runs the command on a pseudo-terminal: BSD's takes the command after the file, util-linux's with -c.
+  const run = spawnSync("script", process.platform === "darwin" ? ["-q", "/dev/null", "sh", "-c", shell] : ["-qec", shell, "/dev/null"], { cwd, env, encoding: "utf8" });
+  return run.stdout.replace(/^\^D[\b]*/, "").replaceAll("\r\n", "\n").replace(/\x1b\[(\d+)m/g, "<$1>");
+}
+
+test("a problem has tsc's colours on a terminal, with a long line cut around its marks, and neither on a stream that goes elsewhere", { skip: process.platform === "win32" && "Windows has no script(1) to give the run a terminal" }, () => {
+  const root = project(undefined, "create table calls (id integer primary key, status text not null) strict");
+  mkdirSync(join(root, "t"));
+  writeFileSync(join(root, "t/long.sql"), "select id, status from calls where id > 10 and nope = 1 order by id, status limit 100\n");
+  writeFileSync(join(root, "t/status.sql"), "select id from calls where status = :status\n");
+  const problems = [
+    "<96>t/long.sql<0>:<93>1<0>:<93>48<0> - <91>error<0><90>: <0>no such column: nope",
+    "",
+    "<7>1<0> …m calls where id > 10 and nope = 1 order by id, status l…",
+    `<7> <0> <91>${" ".repeat(27)}~~~~<0>`,
+    "",
+    "<96>t/status.sql<0>:<93>1<0>:<93>16<0> - <93>warning<0><90>: <0>SQLite reads every row of calls: no index serves its filter on status",
+    "",
+    "<7>1<0> select id from calls where status = :status",
+    `<7> <0> <93>${" ".repeat(15)}~~~~~<0>`,
+    "",
+  ].join("\n");
+  const total = "\nFound 1 error and 1 warning in 2 files.\n\nErrors  Warnings  Files\n     1            t/long.sql<90>:1<0>\n               1  t/status.sql<90>:1<0>\n";
+  assert.equal(onTerminal(root, '"$REYLO" lint t', 60), problems + total);
+  const plain = (text: string) => text.replace(/<\d+>/g, "");
+  assert.equal(onTerminal(root, 'NO_COLOR=1 "$REYLO" lint t', 60), plain(problems + total));
+  // Standard error on the terminal, and standard output in a file.
+  assert.equal(onTerminal(root, '"$REYLO" analyze t > out.jsonl', 60), problems);
+  assert.equal(readFileSync(join(root, "out.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line).file).join(), "t/long.sql,t/status.sql");
+  // And the other way round, where the file gets the whole line.
+  onTerminal(root, '"$REYLO" analyze t 2> err.txt', 60);
+  const written = readFileSync(join(root, "err.txt"), "utf8");
+  assert.equal(written, spawnSync(nativeBinary(), ["analyze", "t"], { cwd: root, env: inherited(), encoding: "utf8" }).stderr);
+  assert.match(written, /^1 select id, status from calls where id > 10 and nope = 1 order by id, status limit 100$/m);
 });
 
 test("lint plans each SQLite statement as it would alone, past a PRAGMA before it that would turn its foreign key's action off", () => {
@@ -200,24 +271,25 @@ test("lint plans each SQLite statement as it would alone, past a PRAGMA before i
   writeFileSync(join(root, "p/a_off.sql"), "pragma foreign_keys = off\n");
   writeFileSync(join(root, "p/b_remove.sql"), "delete from workspaces where id = :id\n");
   const alone = lint(root, ["p/b_remove.sql"]);
-  const scan = alone.out.slice(0, alone.out.indexOf("\n\n"));
+  const scan = alone.out.slice(0, alone.out.indexOf("\n\nFound"));
   assert.match(scan, /SQLite reads every row of calls: no index serves its foreign key to workspaces on workspace_id/);
   const run = lint(root, ["p"]);
   assert.equal(run.status, 1, run.err);
-  assert.equal(run.out, `✓ p/a_off.sql\n${scan}\n\n✗ Missing indexes: 1 of 2 statements reads every row of a table\n`);
+  assert.equal(run.out, `✓ p/a_off.sql\n\n${scan}\n\nFound 1 warning in p/b_remove.sql:1\n`);
   const analyzed = spawnSync(nativeBinary(), ["analyze", "p"], { cwd: root, env: inherited(), encoding: "utf8" });
   assert.equal(analyzed.status, 0, analyzed.stderr);
   assert.equal(analyzed.stderr, spawnSync(nativeBinary(), ["analyze", "p/b_remove.sql"], { cwd: root, env: inherited(), encoding: "utf8" }).stderr);
-  assert.match(analyzed.stderr, /warning: SQLite reads every row of calls/);
+  assert.match(analyzed.stderr, / - warning: SQLite reads every row of calls/);
 });
 
 /** The lines `reylo lint` prints for a delete from users that reads every row of children to check children's foreign key, on `database`. */
 const KEY_CHECK = (database: string) => [
-  `q/delete_user.sql:1:13: ${database} reads every row of children: no index serves its foreign key to users on user_id`,
-  "  delete from users where id = :id",
-  "              ^^^^^",
+  `q/delete_user.sql:1:13 - warning: ${database} reads every row of children: no index serves its foreign key to users on user_id`,
   "",
-  "✗ Missing indexes: 1 of 1 statement reads every row of a table",
+  "1 delete from users where id = :id",
+  "              ~~~~~",
+  "",
+  "Found 1 warning in q/delete_user.sql:1",
   "",
 ].join("\n");
 
@@ -248,7 +320,7 @@ test("lint --watch reads the database afresh on each save", async () => {
     }
   };
   try {
-    await until(/✗ Missing indexes: 1 of 1 statement reads every row of a table\n/);
+    await until(/Found 1 warning in s\/by_status\.sql:1\n/);
     const db = new DatabaseSync(join(root, "app.db"));
     db.exec("create index calls_status on calls (status)");
     db.close();
@@ -271,7 +343,7 @@ test("lint --watch checks every statement again on each save, under the time it 
     }
   };
   try {
-    await until(/✗ Errors in 1 of 5 statements\n/);
+    await until(/Found 1 error in q\/broken\.sql:1\n/);
     writeFileSync(join(root, "q/broken.sql"), "select id from calls\n");
     await until(/✓ No errors or missing indexes in 5 statements\n$/);
   } finally {
@@ -283,12 +355,15 @@ test("lint --watch checks every statement again on each save, under the time it 
       "Watching q (checks on save, Ctrl-C to stop)",
       "",
       "<time>",
-      "q/broken.sql:1:8: no such column: nope",
-      "  select nope from calls",
-      "         ^^^^",
+      "",
+      "q/broken.sql:1:8 - error: no such column: nope",
+      "",
+      "1 select nope from calls",
+      "         ~~~~",
+      "",
       ...PASSED.trimEnd().split("\n"),
       "",
-      "✗ Errors in 1 of 5 statements",
+      "Found 1 error in q/broken.sql:1",
       "",
       "<time>",
       "✓ q/broken.sql",
@@ -317,7 +392,7 @@ test("lint --watch reads the project again when an env file it reads changes", a
     }
   };
   try {
-    await until(/✗ Errors in 1 of 1 statement\n/);
+    await until(/Found 1 error in w\/broken\.sql:1\n/);
     writeFileSync(join(root, ".env"), "DATABASE_URL=file:./other.db\n");
     await until(/✓ No errors or missing indexes in 1 statement\n$/);
   } finally {
@@ -345,14 +420,14 @@ test("lint --watch keeps checking the files it names after one of them is delete
   writeFileSync(join(root, "w/b.sql"), "select id from calls\n");
   const run = watching(root, ["w/a.sql", "w/b.sql"]);
   try {
-    await run.until(/✗ Errors in 1 of 2 statements\n/);
+    await run.until(/Found 1 error in w\/a\.sql:1\n/);
     rmSync(join(root, "w/a.sql"));
     await run.until(/✗ w\/a\.sql does not exist\n✓ w\/b\.sql\n\n✓ No errors or missing indexes in 1 statement\n$/);
     writeFileSync(join(root, "w/b.sql"), "select id, nope from calls\n");
-    await run.until(/✗ w\/a\.sql does not exist\nw\/b\.sql:1:12: no such column: nope\n[^]*✗ Errors in 1 of 1 statement\n$/);
+    await run.until(/✗ w\/a\.sql does not exist\n\nw\/b\.sql:1:12 - error: no such column: nope\n[^]*Found 1 error in w\/b\.sql:1\n$/);
     // A save of an env file reads the project again, and still checks the file that's left.
     writeFileSync(join(root, ".env"), "DATABASE_URL=file:./app.db\n# saved again\n");
-    await run.until(/✗ Errors in 1 of 1 statement\n\n\d\d:\d\d:\d\d( UTC)?\n✗ w\/a\.sql does not exist\nw\/b\.sql:1:12: [^]*✗ Errors in 1 of 1 statement\n$/);
+    await run.until(/Found 1 error in w\/b\.sql:1\n\n\d\d:\d\d:\d\d( UTC)?\n✗ w\/a\.sql does not exist\n\nw\/b\.sql:1:12 - error: [^]*Found 1 error in w\/b\.sql:1\n$/);
   } finally {
     run.child.kill();
   }
@@ -418,7 +493,7 @@ test("lint checks ClickHouse's statements for errors only", { skip: clickhouseLi
     writeFileSync(join(root, "q/broken.sql"), "select nope from calls\n");
     const broken = lint(root, ["q"]);
     assert.equal(broken.status, 1, broken.err);
-    assert.match(broken.out, /^q\/broken\.sql:1:\d+: .*nope[^]*\n✓ q\/by_status\.sql\n\n✗ Errors in 1 of 2 statements\n$/);
+    assert.match(broken.out, /^q\/broken\.sql:1:\d+ - error: .*nope[^]*\n\n✓ q\/by_status\.sql\n\nFound 1 error in q\/broken\.sql:1\n$/);
   } finally {
     await own.drop();
   }
@@ -450,7 +525,7 @@ test("Postgres: lint --watch forgets shared answers between passes, including fo
     await until(/✓ No errors or missing indexes in 2 statements/);
     await own.sql.unsafe("alter table items rename id to item_id");
     writeFileSync(join(root, "b.sql"), "select item_id from items");
-    await until(/a\.sql:1:8:[^\n]*id[\s\S]*✓ b\.sql\n\n✗ Errors in 1 of 2 statements/);
+    await until(/a\.sql:1:8 - error: [^\n]*id[\s\S]*\n\n✓ b\.sql\n\nFound 1 error in a\.sql:1\n/);
   } finally {
     child.kill();
     await own.drop();
@@ -477,26 +552,11 @@ test("lint reads Postgres's plan for any values of the parameters, and writes ea
     const root = project(own.url);
     const found = lint(root, ["q"]);
     assert.equal(found.status, 1, found.err);
-    assert.equal(
-      found.out,
-      [
-        "q/calls_by_status.sql:1:20: Postgres reads every row of calls: no index serves its filter status = :status",
-        "  select id, at from calls where status = :status",
-        "                     ^^^^^",
-        "✓ q/recent_calls.sql",
-        "q/workspace_calls.sql:2:6: Postgres reads every row of workspaces: no index serves its filter name = :workspace",
-        "  from workspaces w",
-        "       ^^^^^^^^^^",
-        "✓ q/workspaces.sql",
-        "",
-        "✗ Missing indexes: 2 of 4 statements read every row of a table",
-        "",
-      ].join("\n"),
-    );
+    assert.equal(found.out, MISSING("Postgres", "status = :status", "name = :workspace"));
     // A join to a side another condition narrows, with nothing to look the joined rows up by.
     const join = spawnSync(nativeBinary(), ["lint", "-"], { cwd: root, env: inherited(), input: "select c.id from workspaces w join calls c on c.status = w.name where w.id = :id\n", encoding: "utf8" });
     assert.equal(join.status, 1, join.stderr);
-    assert.match(join.stdout, /^<statement>:1:\d+: Postgres reads every row of calls: no index serves its (join on c\.status = w\.name|filter status = w\.name)\n/);
+    assert.match(join.stdout, /^<statement>:1:\d+ - warning: Postgres reads every row of calls: no index serves its (join on c\.status = w\.name|filter status = w\.name)\n/);
     await own.sql.unsafe("create index on calls (status); create unique index on workspaces (name)").simple();
     const clean = lint(root, ["q"]);
     assert.equal(clean.status, 0, clean.out);
@@ -536,8 +596,8 @@ test("lint plans no MySQL statement whose plan would take a lock or set a variab
     const found = lint(root, ["q"]);
     assert.equal(found.status, 1, found.err);
     assert.ok(found.out.startsWith("» MySQL stopped planning q/claim.sql before it began: planning runs some of its calls, which would leave a lock or a variable on the session or reach past the database\n"), found.out);
-    assert.ok(found.out.includes("q/pending.sql:1:16: MySQL reads every row of calls: no index serves its filter on status\n"), found.out);
-    assert.ok(found.out.endsWith("✗ Missing indexes: 1 of 2 statements reads every row of a table\n"), found.out);
+    assert.ok(found.out.includes("\n\nq/pending.sql:1:16 - warning: MySQL reads every row of calls: no index serves its filter on status\n"), found.out);
+    assert.ok(found.out.endsWith("\n\nFound 1 warning in q/pending.sql:1\n"), found.out);
   } finally {
     await own.drop();
   }
@@ -549,22 +609,7 @@ test("lint reads MySQL's plan, and reports a full scan only where no index MySQL
     const root = project(own.url);
     const found = lint(root, ["q"]);
     assert.equal(found.status, 1, found.err);
-    assert.equal(
-      found.out,
-      [
-        "q/calls_by_status.sql:1:20: MySQL reads every row of calls: no index serves its filter on status",
-        "  select id, at from calls where status = :status",
-        "                     ^^^^^",
-        "✓ q/recent_calls.sql",
-        "q/workspace_calls.sql:2:6: MySQL reads every row of workspaces: no index serves its filter on name",
-        "  from workspaces w",
-        "       ^^^^^^^^^^",
-        "✓ q/workspaces.sql",
-        "",
-        "✗ Missing indexes: 2 of 4 statements read every row of a table",
-        "",
-      ].join("\n"),
-    );
+    assert.equal(found.out, MISSING("MySQL", "on status", "on name"));
   } finally {
     await own.drop();
   }
