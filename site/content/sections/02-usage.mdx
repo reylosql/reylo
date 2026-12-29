@@ -421,6 +421,68 @@ const user = await getUser.run(db, { id: 1 });
 
 SQL Server support is in preview ([SQL Server](/docs/sqlserver#driver)).
 
+### Affected rows [#affected-rows]
+
+A write returns only what its query asks for, never a row count. To see whether it matched a row, return its key:
+
+<InferenceCard>
+
+```sql file="retitle_post.sql" dialect="postgres"
+update posts set title = :title where id = :id
+returning id
+```
+
+```sql file="retitle_post.sql" dialect="sqlite"
+update posts set title = :title where id = :id
+returning id
+```
+
+```sql file="retitle_post.sql" dialect="sqlserver"
+update posts set title = @title
+output inserted.id
+where id = @id
+```
+
+</InferenceCard>
+
+To count many rows, count them in the query:
+
+<InferenceCard>
+
+```sql file="unpublish_posts.sql" dialect="postgres"
+with unpublished as (
+  update posts set published_at = null where user_id = :user_id
+  returning id
+)
+select count(*) from unpublished
+```
+
+```sql file="unpublish_posts.sql" dialect="sqlite"
+-- SQLite allows no write inside a with, so read the array's length
+update posts set published_at = null where user_id = :user_id
+returning id
+```
+
+```sql file="unpublish_posts.sql" dialect="sqlserver"
+update posts set published_at = null where user_id = @user_id;
+
+select rowcount_big()
+```
+
+</InferenceCard>
+
+MySQL has no `returning`. Run this straight after the write, in the same [transaction](#transactions):
+
+<InferenceCard>
+
+```sql file="count_affected_rows.sql" dialect="mysql"
+select row_count()
+```
+
+</InferenceCard>
+
+With `mysql2`, an update counts every row it matched, including rows it left unchanged.
+
 ### Transactions
 
 Pass a transaction's client to `.run()`, as you pass the client:
