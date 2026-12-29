@@ -16,7 +16,7 @@ if (!(workerData as { reyloWorker?: boolean } | null)?.reyloWorker) {
     Bun.plugin({
       name: "reylo-sql",
       setup(build) {
-        build.onLoad({ filter: /\.sql$/ }, (args) => ({ loader: "js", contents: sqlModuleSync(args.path) }));
+        build.onLoad({ filter: /\.sql$/ }, (args) => ({ loader: "js", contents: sqlModuleSync(args.path, true) }));
       },
     });
   } else {
@@ -47,7 +47,7 @@ if (!(workerData as { reyloWorker?: boolean } | null)?.reyloWorker) {
     registerHooks({
       load(url, context, nextLoad) {
         if (!url.endsWith(".sql")) return takesCommonJS ? keepCommonJS(url, context, nextLoad) : nextLoad(url, context);
-        return { format: "module", source: sqlModuleSync(fileURLToPath(url)), shortCircuit: true };
+        return { format: "module", source: sqlModuleSync(fileURLToPath(url), true), shortCircuit: true };
       },
     });
   }
