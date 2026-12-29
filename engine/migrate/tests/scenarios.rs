@@ -15649,13 +15649,15 @@ fn a_project_whose_migrations_make_prisma_8s_tables_goes_on() {
         assert_eq!(p.db_push().await, 0, "{}", p.peek());
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
         assert_eq!(p.rows("select 1 from pg_tables where schemaname = 'prisma'").await.len(), 4);
-        // A reset drops none of them that `migrate.exclude` names.
-        p.exec("create table prisma.notes (id integer primary key)").await;
-        for (schemas, tables) in [(vec![], vec!["prisma.notes"]), (vec![], vec!["prisma.*"]), (vec!["prisma"], vec![])] {
-            let named = |names: Vec<&str>| names.into_iter().map(String::from).collect();
-            p.exclude = reylo_engine_core::config::Exclude { schemas: named(schemas), tables: named(tables), ..Default::default() };
-            assert_ne!(p.run(async |o, log| Ok(reylo_migrate::db_reset(o, false, log).await.unwrap_or(1))).await, 0, "{}", p.peek());
-            assert_eq!(p.rows("select 1 from pg_tables where schemaname = 'prisma'").await.len(), 5, "{}", p.peek());
+        // Nor does a reset where `migrate.exclude` names any of them, or a table beside them: it stops
+        // before it drops the rest, whose migrations couldn't make their schema again.
+        for (name, more) in [("prisma.*", "select 1"), ("prisma.config", "select 1"), ("prisma.notes", "create table prisma.notes (id integer primary key)")] {
+            p.exec(more).await;
+            p.exclude = reylo_engine_core::config::Exclude { tables: vec![name.into()], ..Default::default() };
+            let tables = "select 1 from pg_tables where schemaname in ('prisma', 'public')";
+            let before = p.rows(tables).await.len();
+            assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 1, "{}", p.peek());
+            assert_eq!(p.rows(tables).await.len(), before, "{}", p.peek());
         }
     });
 }

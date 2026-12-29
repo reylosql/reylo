@@ -10715,14 +10715,20 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
     let d = db.dialect();
     // Prisma 8's own tables stay through a reset, but where the project's migrations make them, as
     // `init` wrote them before it left them out: the migrations make them again.
-    let mut prisma: Vec<String> = Vec::new();
+    let (mut prisma, mut excluded): (Vec<String>, bool) = (Vec::new(), false);
     if d == Dialect::Postgres {
         let (own, named) = (reylo_engine_core::history::pg_prisma_table("c"), crate::exclude::pg_named("tables", "n.nspname || '.' || c.relname"));
-        let rows = db.rows(&format!("select format('prisma.%I', c.relname) as name from pg_class c join pg_namespace n on n.oid = c.relnamespace where {} and {own} and not {named} order by 1", crate::catalog::user_ns())).await?;
-        prisma.extend(rows.iter().map(|r| r.text("name").to_string()));
+        for r in db.rows(&format!("select format('prisma.%I', c.relname) as name, {named} as excluded from pg_class c join pg_namespace n on n.oid = c.relnamespace where {} and {own} order by 1", crate::catalog::user_ns())).await? {
+            prisma.push(r.text("name").to_string());
+            excluded |= r.flag("excluded");
+        }
     }
-    let remade = !prisma.is_empty() && opts.migrations()?.0.iter().any(|f| MAKES_PRISMA.is_match(&uncommented(&f.sql)));
-    let shared = crate::catalog::pg_schemas_holding_left_out(db, remade).await?;
+    let remade = !prisma.is_empty() && !excluded && opts.migrations()?.0.iter().any(|f| MAKES_PRISMA.is_match(&uncommented(&f.sql)));
+    let mut shared = crate::catalog::pg_schemas_holding_left_out(db, remade).await?;
+    // Where they stay, so does their schema, which a migration that makes it can't make again.
+    if !remade && !prisma.is_empty() && !shared.iter().any(|s| s == "prisma") && created_schemas(opts).iter().any(|s| s.eq_ignore_ascii_case("prisma")) {
+        shared.push("prisma".to_string());
+    }
     if !shared.is_empty() {
         let mut problem = Problem::new("reset-shared-schema", "This database's schemas hold objects Reylo leaves out");
         for schema in &shared {
