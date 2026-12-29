@@ -327,8 +327,9 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
 
     for r in db
         .rows(&format!(
-            "select n.oid, format('%I', n.nspname) as name, {} as acl from pg_namespace n where {ns} and {} and {} and {}",
+            "select n.oid, format('%I', n.nspname) as name, {} as acl, exists (select 1 from pg_class c where c.relnamespace = n.oid and {}) as prisma from pg_namespace n where {ns} and {} and {} and {}",
             acl("n.nspacl", 'n', "n.nspowner"),
+            crate::exclude::pg_prisma_table("c"),
             not_extension("pg_namespace", "n"),
             not_platform_schema("n"),
             pg_not_history_schema("n")
@@ -337,8 +338,9 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
     {
         let id = format!("schema {}", r.text("name"));
         ids.namespaces.insert(oid(&r, "oid"), id.clone());
-        let create = if r.text("name") == "public" { "create schema if not exists public".to_string() } else { format!("create schema {}", r.text("name")) };
-        s.add(Object { id: id.clone(), kind: Some(Kind::Schema), def: String::new(), create: vec![create], drop: vec![format!("drop schema {}", r.text("name"))], ..Object::default() });
+        // It stays where Prisma 8's own tables are in it.
+        let drop = if r.flag("prisma") { vec![] } else { vec![format!("drop schema {}", r.text("name"))] };
+        s.add(Object { id: id.clone(), kind: Some(Kind::Schema), def: String::new(), create: vec![create_schema(r.text("name"))], drop, ..Object::default() });
         grants(&mut s, r.text("acl"), r.text("name"), &id, "schema");
     }
 
@@ -3357,13 +3359,19 @@ pub async fn inherited_renames(db: &mut Db, target: &BTreeMap<String, BTreeSet<S
     Ok(out)
 }
 
+/// Makes the schema `name`, passing over `public` and `prisma`, which a database may have already:
+/// Prisma 8 makes the second for its own tables.
+fn create_schema(name: &str) -> String {
+    format!("create schema {}{name}", if matches!(name, "public" | "prisma") { "if not exists " } else { "" })
+}
+
 /// The statements that move the tables `moved` names, its new schemas first: run on the database
 /// `from` was read from, ahead of the plan read from it afterwards, which opens with them.
 pub fn moves(from: &Schema, to: &Schema) -> Vec<String> {
     let mut out = Vec::new();
     for (old, new) in moved(from, to) {
         let Some((schema, _)) = split_name(&new) else { continue };
-        let create = format!("create schema {schema}");
+        let create = create_schema(schema);
         if !from.objects.contains_key(&format!("schema {schema}")) && !out.contains(&create) {
             out.push(create);
         }

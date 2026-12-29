@@ -310,13 +310,13 @@ pub(crate) fn pg_compared_table(c: &str) -> String {
 /// Whether the `pg_class` row `c` is a table another tool defines as it makes it, which no name
 /// alone tells apart from an application's: Neon's `health_check` in `public`, where Neon's
 /// `neon_migration` schema is beside it, and Prisma 8's in `prisma`
-/// ([`reylo_engine_core::history::pg_prisma_table`]).
+/// ([`crate::exclude::pg_prisma_table`]).
 fn pg_tool_table(c: &str) -> String {
     let columns = format!("(select string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ', ' order by a.attnum) from pg_attribute a where a.attrelid = {c}.oid and a.attnum > 0 and not a.attisdropped)");
     format!(
         "({} or {c}.relkind = 'r' and {c}.relname = 'health_check' and {columns} = 'id integer, updated_at timestamp with time zone' and exists (select 1 from pg_namespace tpn where tpn.oid = {c}.relnamespace and tpn.nspname = 'public')
           and exists (select 1 from pg_class tm join pg_namespace tmn on tmn.oid = tm.relnamespace where tmn.nspname = 'neon_migration' and tm.relname = 'migration_id'))",
-        reylo_engine_core::history::pg_prisma_table(c)
+        crate::exclude::pg_prisma_table(c)
     )
 }
 
@@ -457,10 +457,9 @@ pub(crate) fn pg_not_history_schema(n: &str) -> String {
 /// The schemas of the project's, but `public` and a platform's, that hold a relation or a routine
 /// every comparison leaves out: a reset would drop each as one of the project's, which Postgres refuses while it holds
 /// them, and the migrations make it again, which it refuses while it stands. Reylo's own history is
-/// none of them: a reset drops it with its schema, and the migrations make it again. Nor are Prisma 8's
-/// tables where the reset drops them too (`prisma`).
+/// none of them: a reset drops it with its schema, and the migrations make it again.
 #[cfg(feature = "cli")]
-pub(crate) async fn pg_schemas_holding_left_out(db: &mut Db, prisma: bool) -> Result<Vec<String>, Error> {
+pub(crate) async fn pg_schemas_holding_left_out(db: &mut Db) -> Result<Vec<String>, Error> {
     if db.dialect() != Dialect::Postgres {
         return Ok(Vec::new());
     }
@@ -468,7 +467,7 @@ pub(crate) async fn pg_schemas_holding_left_out(db: &mut Db, prisma: bool) -> Re
     let rows = db
         .rows(&format!(
             "select format('%I', n.nspname) as name from pg_namespace n where {user_ns} and n.nspname <> 'public' and {} and {} and {}
-              and (exists (select 1 from pg_class lc where lc.relnamespace = n.oid and lc.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and not {} and not (lc.relname = '{HISTORY_TABLE}' and lc.relkind in ('r', 'p')) and not ({prisma} and (lc.relkind = 'S' or {})))
+              and (exists (select 1 from pg_class lc where lc.relnamespace = n.oid and lc.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and not {} and not (lc.relname = '{HISTORY_TABLE}' and lc.relkind in ('r', 'p')))
                 or exists (select 1 from pg_proc lp where lp.pronamespace = n.oid and {} and not exists (select 1 from pg_depend le where le.classid = 'pg_proc'::regclass and le.objid = lp.oid and le.deptype = 'e')))
             order by 1",
             not_extension("pg_namespace", "n"),
@@ -476,7 +475,6 @@ pub(crate) async fn pg_schemas_holding_left_out(db: &mut Db, prisma: bool) -> Re
             not_platform_schema("n"),
             pg_not_history_schema("n"),
             pg_not_history("lc"),
-            reylo_engine_core::history::pg_prisma_table("lc"),
             pg_tool_function("lp")
         ))
         .await?;

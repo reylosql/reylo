@@ -12,6 +12,7 @@ use std::sync::Arc;
 tokio::task_local! {
     static CURRENT: Arc<Exclude>;
     static EXTENSION_TABLES: RefCell<ExtensionTables>;
+    static PRISMA: bool;
 }
 
 /// Runs `f` with `exclude` as what every read leaves out.
@@ -43,6 +44,18 @@ pub(crate) fn extension_tables() -> ExtensionTables {
 /// Settles it, from here to the end of the [`scope`].
 pub(crate) fn leave_out(tables: ExtensionTables) {
     let _ = EXTENSION_TABLES.try_with(|t| *t.borrow_mut() = tables);
+}
+
+/// Runs `f` with Prisma 8's own tables read as the project's, where `read`.
+#[cfg(feature = "cli")]
+pub(crate) async fn with_prisma<F: std::future::Future>(read: bool, f: F) -> F::Output {
+    PRISMA.scope(read, f).await
+}
+
+/// Whether the `pg_class` row `c` is one of Prisma 8's own tables, which every read leaves out but
+/// one [`with_prisma`].
+pub(crate) fn pg_prisma_table(c: &str) -> String {
+    if PRISMA.try_with(|read| *read).unwrap_or(false) { "false".into() } else { reylo_engine_core::history::pg_prisma_table(c) }
 }
 
 /// What the running command leaves out: none outside a [`scope`].

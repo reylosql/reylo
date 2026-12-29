@@ -15586,7 +15586,7 @@ fn init_leaves_out_prisma_8s_tables() {
         let gone = r"(?i)schema prisma\b|prisma\.(config|contract|ledger|signatures)";
         let signed = "select * from prisma.signatures";
         let sign = format!("{PRISMA_8} insert into prisma.signatures (space, core_hash, profile_hash) values ('app', 'a', 'b');");
-        let app = "create table users (id integer primary key);";
+        let app = r#"create table users (id integer primary key); create schema "Prisma"; create table "Prisma"."Signatures" (id integer primary key);"#;
         let Some(p) = P::new(Dialect::Postgres).await else { return };
         let mut p = leaves_out_other_tools_objects(p, &sign, app, gone, &["users"], signed).await;
         // A push and a reset keep them, whatever a release of Prisma's adds to one.
@@ -15602,7 +15602,7 @@ fn init_leaves_out_prisma_8s_tables() {
         p.exec("create schema prisma; create table prisma.config (id integer primary key, policies text); create table prisma.contract (id integer primary key, signed_on date); create table prisma.ledger (); create table prisma.signatures (id integer primary key, core_hash bytea)").await;
         assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", p.peek());
         let schema = std::fs::read_to_string(p.dir.join("schema.sql")).unwrap();
-        for own in ["create schema prisma", "prisma.config", "prisma.contract", "prisma.ledger", "prisma.signatures"] {
+        for own in ["create schema if not exists prisma", "prisma.config", "prisma.contract", "prisma.ledger", "prisma.signatures"] {
             assert!(schema.contains(own), "{own}: {schema}");
         }
         // pg_dump's schema leaves them out too.
@@ -15662,16 +15662,43 @@ fn a_project_whose_migrations_make_prisma_8s_tables_goes_on() {
     });
 }
 
-/// A reset makes again a project's own table in `prisma`, beside Prisma 8's that `init` once wrote and
-/// alone.
+/// A project's own table in `prisma`, the first and the last, comes and goes beside Prisma 8's. A reset
+/// drops both, with the schema its migrations then make.
+#[test]
+fn a_projects_own_table_comes_and_goes_beside_prisma_8s() {
+    on_a_main_threads_stack(|| async {
+        let Some(mut p) = P::new(Dialect::Postgres).await else { return };
+        let app = "create table users (id integer primary key);";
+        p.exec(&format!("{app}{PRISMA_8}")).await;
+        assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", p.peek());
+        let own = format!("{app} create schema prisma; create table prisma.accounts (id integer primary key);");
+        for (schema, tables) in [(&own[..], 5), (app, 4), (&own[..], 5)] {
+            p.schema(schema);
+            assert_eq!(p.db_push_with(&push(&["prisma.accounts"], &[], false)).await, 0, "{}", p.peek());
+            assert_eq!(p.rows("select 1 from pg_tables where schemaname = 'prisma'").await.len(), tables);
+        }
+        p.exec("drop table prisma.accounts").await;
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "accounts", &Default::default(), log).await).await, 0, "{}", p.peek());
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.status().await, 0, "{}", p.peek());
+        assert_eq!(p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await, 0, "{}", p.peek());
+        assert_has!(p.output(), r"Dropped [^\n]*prisma\.signatures");
+        assert_eq!(p.status().await, 0, "{}", p.peek());
+    });
+}
+
+/// A reset makes a project's own table in `prisma` again, beside Prisma 8's that `init` once wrote and
+/// alone, and a migration drops it and leaves Prisma's.
 #[test]
 fn a_reset_makes_a_projects_own_table_in_prisma_again() {
     on_a_main_threads_stack(|| async {
-        for made in [PRISMA_8, "create schema prisma;"] {
+        for made in [&format!("{PRISMA_8} create view ledgers as select id from prisma.ledger;"), "create schema prisma;"] {
             let Some(mut p) = P::new(Dialect::Postgres).await else { return };
-            let sql = format!("{made} create table prisma.accounts (id integer primary key); create table users (id integer primary key);");
-            p.schema(&sql);
-            p.file("init.sql", &sql);
+            let sql = format!("{made} create table users (id integer primary key);");
+            let own = format!("{sql} create table prisma.accounts (id integer primary key);");
+            p.schema(&own);
+            p.file("init.sql", &own);
             for _ in 0..2 {
                 assert_eq!(p.dev().await, 0, "{}", p.peek());
                 p.exec("insert into prisma.accounts values (1)").await;
@@ -15679,6 +15706,13 @@ fn a_reset_makes_a_projects_own_table_in_prisma_again() {
                 assert_eq!(p.status().await, 0, "{}", p.peek());
                 assert!(p.rows("select * from prisma.accounts").await.is_empty());
             }
+            let tables = p.rows("select 1 from pg_tables where schemaname = 'prisma'").await.len();
+            p.schema(&sql);
+            let drop = reylo_migrate::Choices { drop: vec!["prisma.accounts".into()], ..Default::default() };
+            assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "tidy", &drop, log).await).await, 0, "{}", p.peek());
+            assert_eq!(p.dev().await, 0, "{}", p.peek());
+            assert_eq!(p.status().await, 0, "{}", p.peek());
+            assert_eq!(p.rows("select 1 from pg_tables where schemaname = 'prisma'").await.len(), tables - 1);
         }
     });
 }
