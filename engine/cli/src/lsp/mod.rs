@@ -4,7 +4,6 @@
 //!
 //! Everything that can wait runs off the message loop: finding a project (its URL may run a command), analyzing a statement, and reading the schema. Analyses and schema reads have separate pools, each serving projects in turn.
 
-mod declared;
 pub(crate) mod reading;
 mod schedule;
 
@@ -13,6 +12,7 @@ use reading::{catalog_key, created_tables, for_grammar, items, key, output_colum
 use reylo_engine::project::{self, Project};
 use reylo_engine::Failure;
 use reylo_engine_core::api::Analysis;
+use reylo_engine_core::declared;
 use reylo_engine_core::dialect::Dialect as Engine;
 use reylo_engine_core::types::Type;
 use reylo_migrate::db::Db;
@@ -121,6 +121,17 @@ const DIALECTS: [(&str, Dialect); 5] = [("postgres", Dialect::Postgres), ("mysql
 
 fn dialect_named(name: &str) -> Option<Dialect> {
     DIALECTS.iter().find(|(n, _)| *n == name).map(|(_, d)| *d)
+}
+
+/// The engine's name for a dialect.
+fn engine(dialect: Dialect) -> Engine {
+    match dialect {
+        Dialect::Postgres => Engine::Postgres,
+        Dialect::Mysql => Engine::Mysql,
+        Dialect::Sqlite => Engine::Sqlite,
+        Dialect::ClickHouse => Engine::Clickhouse,
+        Dialect::SqlServer => Engine::Sqlserver,
+    }
 }
 
 /// One message of the protocol: `Content-Length` and any other headers, a blank line, then JSON. Text that isn't JSON comes back as `Err`; a stream that can't be framed ends the server.
@@ -1803,8 +1814,8 @@ fn source_markdown(place: &Place, names: &Scopes, at: usize, source: &Source) ->
 /// What hover says of the token at `at` of the statement `stmt`.
 fn describe(place: &Place, analysis: Option<&Analysis>, stmt: &[Tok<'_>], names: &Scopes, at: usize) -> Option<String> {
     let t = stmt[at];
-    let field = |name: &str, ty: &Type, nullable: bool| format!("{name}: {}", declared::slot(place.dialect, ty, nullable));
-    let output_field = |c: &reylo_engine_core::api::Column| format!("{}: {}", c.name, declared::column(place.dialect, c));
+    let field = |name: &str, ty: &Type, nullable: bool| format!("{name}: {}", declared::slot(engine(place.dialect), ty, nullable));
+    let output_field = |c: &reylo_engine_core::api::Column| format!("{}: {}", c.name, declared::column(engine(place.dialect), c));
     if t.class == Class::Variable {
         let bare = t.text.trim_start_matches([':', '$', '@', '?']);
         let p = analysis?.params.iter().find(|p| p.name == bare)?;
