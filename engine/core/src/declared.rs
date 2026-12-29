@@ -123,7 +123,9 @@ impl Renderer {
             Kind::String(t) => {
                 // A length counts code points; one in bytes is a length only where the type is declared in bytes, as ClickHouse's FixedString and SQL Server's varchar are, or names the type, as MySQL's TEXT capacities do.
                 let length = t.size.as_ref().filter(|s| s.unit != Some(SizeUnit::Byte) || matches!(self.dialect, Dialect::Clickhouse | Dialect::Sqlserver) || (self.dialect == Dialect::Mysql && label == Some("text")));
-                self.sized(name(), label, length)
+                // SQL Server's varchar in a code page the format can't name has neither, whatever its length.
+                let known = self.dialect != Dialect::Sqlserver || t.encoding.is_some();
+                self.sized(name(), label.filter(|_| known), length)
             }
             Kind::Bytes(b) => self.sized(name(), label, b.size.as_ref()),
             Kind::Time(t) => self.fraction(name(), label, t.tick.as_deref()),
@@ -321,8 +323,8 @@ impl Renderer {
         };
         match size.and_then(|s| s.exact.or(s.max)) {
             Some(n) if takes => format!("{name}({n})"),
-            // SQL Server's `max`, which sets no bound. A varchar has none either where its code page is one the format leaves out.
-            None if self.dialect == Dialect::Sqlserver && matches!(label, "nvarchar" | "varbinary") => format!("{name}(max)"),
+            // SQL Server's `max`, which sets no bound.
+            None if self.dialect == Dialect::Sqlserver && matches!(label, "varchar" | "nvarchar" | "varbinary") => format!("{name}(max)"),
             _ => name,
         }
     }
@@ -574,7 +576,10 @@ mod tests {
         let utf16 = |size: Option<Size>| text(StringType { encoding: Some("UTF-16".into()), ill_formed: true, size, ..StringType::default() }).named("nvarchar");
         assert_eq!(ms(&utf16(Some(Size { unit: Some(SizeUnit::CodeUnit), max: Some(20), ..Size::default() }))), "nvarchar(20)");
         assert_eq!(ms(&utf16(None)), "nvarchar(max)");
-        assert_eq!(ms(&text(StringType { encoding: Some("windows-1252".into()), size: Some(Size::bytes_at_most(10)), ..StringType::default() }).named("varchar")), "varchar(10)");
+        let varchar = |encoding: Option<&str>, size: Option<Size>| ms(&text(StringType { encoding: encoding.map(Into::into), size, ..StringType::default() }).named("varchar"));
+        assert_eq!(varchar(Some("windows-1252"), Some(Size::bytes_at_most(10))), "varchar(10)");
+        assert_eq!(varchar(Some("windows-1252"), None), "varchar(max)");
+        assert_eq!(varchar(None, None), "varchar");
         assert_eq!(ms(&Type::decimal(DecimalType { precision: Some(10), min_scale: Some(2), max_scale: Some(2), ..DecimalType::default() }).named("decimal")), "decimal(10, 2)");
         let at = |tick: &str| Type::new(Kind::DateTime(crate::types::DateTimeType { tick: Some(tick.into()), ..Default::default() })).named("datetime2");
         assert_eq!((ms(&at("1/10000000")), ms(&at("1"))), ("datetime2(7)".to_string(), "datetime2(0)".to_string()));
