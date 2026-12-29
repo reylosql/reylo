@@ -890,12 +890,12 @@ mod tests {
     }
 
     /// The digest of the catalog reader's code when `READER` was last set.
-    const READER_CODE: &str = "793ea2703d7f";
+    const READER_CODE: &str = "e040a9998924";
 
     #[test]
     fn the_catalog_reader_keeps_its_version() {
         assert_eq!(
-            code_digest(include_str!("catalog.rs")),
+            code_digest(&format!("{}\n{}", reylo_engine_core::history::pg_prisma_table("c"), include_str!("catalog.rs"))),
             READER_CODE,
             "catalog.rs's code changed. Where what it reads or how it writes a line changed, raise READER too, so that no fingerprint the old code stored is compared with one the new code reads; where it didn't, set READER_CODE alone, and stored fingerprints stay comparable"
         );

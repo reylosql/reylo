@@ -438,10 +438,12 @@ pub(crate) fn pg_tool_event_trigger(et: &str) -> String {
 /// Whether the schema `n` (a `pg_namespace` row) is no history table's own: one, `public` aside,
 /// that holds a history table or another tool's ([`pg_not_history`]) and nothing else of its own (Drizzle Kit's `drizzle`, Atlas's
 /// `atlas_schema_revisions`) is left out with it. What comes with another object (a table's row type,
-/// index or sequence) or an extension made is not the schema's own.
+/// index or sequence) or an extension made is not the schema's own. `prisma` is left out empty too:
+/// Prisma 8 makes it only where it's missing, and so does a plan, which never drops it, so whether a
+/// database has it says nothing of the project.
 pub(crate) fn pg_not_history_schema(n: &str) -> String {
     format!(
-        "not ({n}.nspname <> 'public' and exists (select 1 from pg_class hc where hc.relnamespace = {n}.oid and hc.relkind = 'r' and not {kept})
+        "not ({n}.nspname <> 'public' and ({n}.nspname = 'prisma' or exists (select 1 from pg_class hc where hc.relnamespace = {n}.oid and hc.relkind = 'r' and not {kept}))
           and not exists (select 1 from pg_depend hd where hd.refclassid = 'pg_namespace'::regclass and hd.refobjid = {n}.oid and hd.deptype = 'n'
             and not exists (select 1 from pg_depend ho where ho.classid = hd.classid and ho.objid = hd.objid and ho.deptype in ('e', 'a', 'i'))
             and not (hd.classid = 'pg_class'::regclass and hd.objid in (select hc.oid from pg_class hc where not {kept}))
@@ -457,9 +459,10 @@ pub(crate) fn pg_not_history_schema(n: &str) -> String {
 /// The schemas of the project's, but `public` and a platform's, that hold a relation or a routine
 /// every comparison leaves out: a reset would drop each as one of the project's, which Postgres refuses while it holds
 /// them, and the migrations make it again, which it refuses while it stands. Reylo's own history is
-/// none of them: a reset drops it with its schema, and the migrations make it again.
+/// none of them: a reset drops it with its schema, and the migrations make it again. Nor are Prisma 8's
+/// tables where the reset drops them (`prisma`).
 #[cfg(feature = "cli")]
-pub(crate) async fn pg_schemas_holding_left_out(db: &mut Db) -> Result<Vec<String>, Error> {
+pub(crate) async fn pg_schemas_holding_left_out(db: &mut Db, prisma: bool) -> Result<Vec<String>, Error> {
     if db.dialect() != Dialect::Postgres {
         return Ok(Vec::new());
     }
@@ -467,7 +470,7 @@ pub(crate) async fn pg_schemas_holding_left_out(db: &mut Db) -> Result<Vec<Strin
     let rows = db
         .rows(&format!(
             "select format('%I', n.nspname) as name from pg_namespace n where {user_ns} and n.nspname <> 'public' and {} and {} and {}
-              and (exists (select 1 from pg_class lc where lc.relnamespace = n.oid and lc.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and not {} and not (lc.relname = '{HISTORY_TABLE}' and lc.relkind in ('r', 'p')))
+              and (exists (select 1 from pg_class lc where lc.relnamespace = n.oid and lc.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and not {} and not (lc.relname = '{HISTORY_TABLE}' and lc.relkind in ('r', 'p')) and not ({prisma} and (lc.relkind = 'S' or {})))
                 or exists (select 1 from pg_proc lp where lp.pronamespace = n.oid and {} and not exists (select 1 from pg_depend le where le.classid = 'pg_proc'::regclass and le.objid = lp.oid and le.deptype = 'e')))
             order by 1",
             not_extension("pg_namespace", "n"),
@@ -475,6 +478,7 @@ pub(crate) async fn pg_schemas_holding_left_out(db: &mut Db) -> Result<Vec<Strin
             not_platform_schema("n"),
             pg_not_history_schema("n"),
             pg_not_history("lc"),
+            reylo_engine_core::history::pg_prisma_table("lc"),
             pg_tool_function("lp")
         ))
         .await?;

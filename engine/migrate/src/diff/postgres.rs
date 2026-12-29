@@ -337,8 +337,11 @@ async fn read_objects(db: &mut Db, platform: Option<&[String]>) -> Result<Schema
     {
         let id = format!("schema {}", r.text("name"));
         ids.namespaces.insert(oid(&r, "oid"), id.clone());
-        let create = if r.text("name") == "public" { "create schema if not exists public".to_string() } else { format!("create schema {}", r.text("name")) };
-        s.add(Object { id: id.clone(), kind: Some(Kind::Schema), def: String::new(), create: vec![create], drop: vec![format!("drop schema {}", r.text("name"))], ..Object::default() });
+        let name = r.text("name");
+        let create = if matches!(name, "public" | "prisma") { format!("create schema if not exists {name}") } else { format!("create schema {name}") };
+        // Prisma 8's tables may be in `prisma`, on a database this plan has yet to run on ([`crate::catalog::pg_not_history_schema`]).
+        let drop = if name == "prisma" { vec![] } else { vec![format!("drop schema {name}")] };
+        s.add(Object { id: id.clone(), kind: Some(Kind::Schema), def: String::new(), create: vec![create], drop, ..Object::default() });
         grants(&mut s, r.text("acl"), r.text("name"), &id, "schema");
     }
 

@@ -5125,6 +5125,11 @@ fn created_extensions(opts: &Options) -> Vec<String> {
     texts.iter().flat_map(|t| extensions_in(t)).filter(|e| !crate::catalog::PLATFORM_OWN_EXTENSIONS.iter().any(|p| p.eq_ignore_ascii_case(e))).collect()
 }
 
+/// `sql` without its comments.
+fn uncommented(sql: &str) -> String {
+    crate::sql::tokenize(sql, Dialect::Postgres).iter().map(|token| token.text.clone()).collect::<Vec<_>>().join(" ")
+}
+
 /// The schemas the project's own files create.
 fn created_schemas(opts: &Options) -> Vec<String> {
     static SCHEMA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bcreate\s+schema\s+(?:if\s+not\s+exists\s+)?"?([A-Za-z0-9_$-]+)"?"#).expect("a valid pattern"));
@@ -5132,10 +5137,7 @@ fn created_schemas(opts: &Options) -> Vec<String> {
     texts.extend(opts.migrations().map(|(files, _)| files.into_iter().map(|f| f.sql).collect::<Vec<_>>()).unwrap_or_default());
     texts
         .iter()
-        .flat_map(|t| {
-            let uncommented = crate::sql::tokenize(t, Dialect::Postgres).iter().map(|token| token.text.clone()).collect::<Vec<_>>().join(" ");
-            SCHEMA.captures_iter(&uncommented).map(|c| c[1].to_string()).filter(|s| !s.eq_ignore_ascii_case("authorization")).collect::<Vec<_>>()
-        })
+        .flat_map(|t| SCHEMA.captures_iter(&uncommented(t)).map(|c| c[1].to_string()).filter(|s| !s.eq_ignore_ascii_case("authorization")).collect::<Vec<_>>())
         .collect()
 }
 
@@ -10690,7 +10692,7 @@ async fn reset_on(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>
 
 /// A migration that makes Prisma 8's own tables.
 #[cfg(feature = "cli")]
-static MAKES_PRISMA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bcreate\s+table\s+(if\s+not\s+exists\s+)?"?prisma"?\."?signatures\b"#).expect("a valid pattern"));
+static MAKES_PRISMA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bcreate\s+table\s+(if\s+not\s+exists\s+)?"?prisma"?\s*\.\s*"?signatures\b"#).expect("a valid pattern"));
 
 /// Takes the database to what an empty shadow holds, and forgets its history: in the same transaction
 /// where the database has transactional DDL, and on MySQL, which commits each statement, the history
@@ -10710,7 +10712,17 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
     .await;
     shadows.finish().await;
     let (lines, target) = empty?;
-    let shared = crate::catalog::pg_schemas_holding_left_out(db).await?;
+    let d = db.dialect();
+    // Prisma 8's own tables stay through a reset, but where the project's migrations make them, as
+    // `init` wrote them before it left them out: the migrations make them again.
+    let mut prisma: Vec<String> = Vec::new();
+    if d == Dialect::Postgres {
+        let (own, named) = (reylo_engine_core::history::pg_prisma_table("c"), crate::exclude::pg_named("tables", "n.nspname || '.' || c.relname"));
+        let rows = db.rows(&format!("select format('prisma.%I', c.relname) as name from pg_class c join pg_namespace n on n.oid = c.relnamespace where {} and {own} and not {named} order by 1", crate::catalog::user_ns())).await?;
+        prisma.extend(rows.iter().map(|r| r.text("name").to_string()));
+    }
+    let remade = !prisma.is_empty() && opts.migrations()?.0.iter().any(|f| MAKES_PRISMA.is_match(&uncommented(&f.sql)));
+    let shared = crate::catalog::pg_schemas_holding_left_out(db, remade).await?;
     if !shared.is_empty() {
         let mut problem = Problem::new("reset-shared-schema", "This database's schemas hold objects Reylo leaves out");
         for schema in &shared {
@@ -10722,7 +10734,6 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
         return Ok(refuse(&[problem], log));
     }
     let mut counts = table_rows(db).await?;
-    let d = db.dialect();
     // The extensions the project's files create go too: they create them again.
     let left = if d == Dialect::Postgres { left_extensions(server, opts) } else { vec![] };
     let mut then: Vec<String> = left.iter().map(|x| format!("drop extension if exists {}", crate::db::ident(x))).collect();
@@ -10737,14 +10748,14 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
             }
         }
     }
-    // Prisma 8's own tables stay through a reset, but where the project's migrations make them, as
-    // `init` wrote them before it left them out: the migrations make them again.
-    if d == Dialect::Postgres && opts.migrations()?.0.iter().any(|f| MAKES_PRISMA.is_match(&f.sql)) {
-        let own = db.rows(&format!("select format('prisma.%I', c.relname) as name from pg_class c where {} order by 1", reylo_engine_core::history::pg_prisma_table("c"))).await?;
-        if !own.is_empty() {
-            then.push("drop schema prisma cascade".to_string());
-            lost.extend(own.iter().map(|r| r.text("name").to_string()));
-        }
+    // No plan drops the schema `prisma`, so it goes here where the project's files make it, unless
+    // Prisma's tables stay in it.
+    if remade {
+        then.push(format!("drop table {}", prisma.join(", ")));
+        lost.extend(prisma.iter().cloned());
+    }
+    if remade || d == Dialect::Postgres && prisma.is_empty() && created_schemas(opts).iter().any(|schema| schema == "prisma") {
+        then.push("drop schema if exists prisma".to_string());
     }
     for table in &lost {
         if let Some(n) = db.rows(&format!("select count(*) as n from {table}")).await.ok().and_then(|n| n.first()?.text("n").parse().ok()) {
