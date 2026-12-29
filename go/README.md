@@ -84,7 +84,7 @@ Outside a `STRICT` table, a SQLite column is read as the type it's declared:
 | `REAL`, `FLOAT`, `DOUBLE` | `float64` |
 | `BLOB` | `[]byte` |
 | `BOOLEAN`, `BOOL` | `bool`, false for 0 |
-| `DATE`, `DATETIME`, `TIMESTAMP`, `TIMESTAMPTZ` | `time.Time`, in UTC where the text has no offset |
+| `DATE`, `DATETIME`, `TIMESTAMP`, `TIMESTAMPTZ` | `time.Time`, to the nanosecond, in UTC where the text has no offset |
 | `UUID` | `uuid.UUID`, from its text or its 16 bytes |
 | `NUMERIC`, `DECIMAL`, `JSON`, and any other name | an error that asks for a cast, such as `cast(price as real)` |
 
@@ -119,7 +119,7 @@ pgx reads an array of an enum type, a composite type, a bit string, a geometric 
 - MySQL writes a `FLOAT` with six significant digits on its text protocol, which go-sql-driver/mysql uses for a statement with no parameters.
 - For a SQLite date column that holds numbers, use `cast(placed_on as integer)`. mattn/go-sqlite3 and ncruces/go-sqlite3 otherwise read any number as a time, so a year or a compact date such as `20260102` comes back as a wrong date.
 - Leave mattn/go-sqlite3's `_loc` and modernc.org/sqlite's `_timezone` unset, so that a SQLite date with no offset is read in UTC.
-- mattn/go-sqlite3 reads a negative number in a `BOOLEAN` column as false.
+- mattn/go-sqlite3 up to v1.14.55 reads a negative number in a `BOOLEAN` column as false.
 - SQLite drivers can return `time.Time` even for `cast(day as text)`. The read fails rather than guessing the original text. To read the bytes, use `select cast(day as blob) as day from visits`.
 - A `uniqueidentifier` is read in SQL Server's byte order, go-mssqldb's default: leave its `guid conversion` option off.
 - On SQL Server, a statement with parameters runs through `sp_executesql`, which declares each one as the type Reylo inferred. A lookup by a `varchar` key then uses its index. Text past ASCII still goes as `nvarchar`. A wrapper that logs queries sees the call, which names the `.sql` file, and finds the statement in its first argument.

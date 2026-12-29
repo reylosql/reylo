@@ -115,7 +115,7 @@ func reyloSQLiteStored[T int64 | float64](src any) (T, error) {
 }
 `},
 	"reyloSQLiteBool": {imports: []string{"fmt"}, src: `// reyloSQLiteBool reads a column declared BOOLEAN, which SQLite stores as an integer: any but 0 is true,
-// though mattn/go-sqlite3 gives false for one below it.
+// though mattn/go-sqlite3 up to v1.14.55 gives false for one below it.
 func reyloSQLiteBool(src any) (bool, error) {
 	switch v := src.(type) {
 	case bool:
