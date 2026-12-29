@@ -7,9 +7,10 @@
 export function commandModule(raw: string, message: string): string {
   // What an app's modules do with a query as they load runs nothing: a clause names a column, `$` and
   // its name, `.extend()` gives a query again, and `.bindParams()` one with its parameters. `then` is
-  // read off whatever is awaited.
+  // read off whatever is awaited. Node shows the line that throws, so the message has a line of its own.
   return `const raw = ${JSON.stringify(raw)};
-const refuse = () => { throw new Error(${JSON.stringify(message)}); };
+const message = ${JSON.stringify(message)};
+const refuse = () => { throw new Error(message); };
 const query = new Proxy({ raw, then: undefined, extend: () => query, bindParams: (params = {}) => ({ query, params }) }, {
   get: (own, name) => name in own ? own[name] : typeof name === "string" && name[0] === "$" ? { [Symbol.for("reylo.column")]: name.slice(1) } : refuse(),
   has: refuse,

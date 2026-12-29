@@ -145,7 +145,7 @@ test("a command that copies its project and uses Reylo there ends", async () => 
   assert.deepEqual(fresh(() => reylo(["analyze", "user.sql"])).runs, [4]);
   // At the limit, whichever command is next is refused, and not said to start itself.
   const commands = [1, 2, 3, 4].map((n) => `direct_url ${join(root, String(n), ".reylo.yaml")}`).join("\n");
-  const said = '.reylo.yaml: "direct_url" runs `node db.mjs`, which would run inside four other commands that each use Reylo, the most it allows. Inside them, pass --url to each reylo command.';
+  const said = '.reylo.yaml: "direct_url" runs `node db.mjs`, which would run inside four other commands that each use Reylo, the most it allows. Nest fewer of them.';
   assert.equal(resolveProject(await engine("postgres"), root, { ...ENV, [RUNNING]: commands }).error, said);
   assert.equal(reylo(["analyze", "user.sql"], { [RUNNING]: commands }).stderr, `reylo analyze: ${said}\n`);
 });

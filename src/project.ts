@@ -361,7 +361,7 @@ const NESTED_RUNS = 2;
 /** How many commands may be inside one another, whatever their projects: a script that copies its project, or several projects that use one another, never repeat one often enough to be told by it. */
 const NESTED_COMMANDS = 4;
 /** Why a command isn't run inside `NESTED_COMMANDS` others, after its name in a message (`TOO_DEEP` in engine/native/src/project.rs). */
-const TOO_DEEP = "which would run inside four other commands that each use Reylo, the most it allows. Inside them, pass --url to each reylo command";
+const TOO_DEEP = "which would run inside four other commands that each use Reylo, the most it allows. Nest fewer of them";
 /** What `startsItself`'s reason holds (`ENDLESS` in engine/native/src/project.rs). */
 const ENDLESS = "and so starts itself again without end";
 

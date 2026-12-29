@@ -37,7 +37,7 @@ const NESTED_RUNS: usize = 2;
 /// project, or several projects that use one another, never repeat one often enough to be told by it.
 const NESTED_COMMANDS: usize = 4;
 /// Why a command isn't run inside [`NESTED_COMMANDS`] others, after its name in a message (`TOO_DEEP` in src/project.ts).
-const TOO_DEEP: &str = "which would run inside four other commands that each use Reylo, the most it allows. Inside them, pass --url to each reylo command";
+const TOO_DEEP: &str = "which would run inside four other commands that each use Reylo, the most it allows. Nest fewer of them";
 /// What each of [`starts_itself`]'s reasons holds (`ENDLESS` in src/project.ts).
 const ENDLESS: &str = "and so starts itself again without end";
 
