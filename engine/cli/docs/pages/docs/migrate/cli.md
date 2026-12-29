@@ -776,6 +776,8 @@ Resetting postgres://localhost:5432/app
 ✓ Rebuilt from 2 migrations
 ```
 
+Objects under [`migrate.exclude`](https://reylo.dev/docs/configuration#migrateexclude) stay too. If one of your migrations creates one, it refuses and drops nothing.
+
 ### `wipe`
 
 Deletes every row, keeping the schema and the history.
