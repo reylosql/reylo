@@ -69,6 +69,7 @@ func Run(t *testing.T, driver string) {
 			}
 		}
 	})
+	t.Run("checked dates", func(t *testing.T) { checkedDates(t, ctx, db) })
 	t.Run("ordinary table", func(t *testing.T) { orders(t, ctx, db) })
 	t.Run("chosen types", func(t *testing.T) { codedOrders(t, ctx, db) })
 	profiles, err := sqlitedb.InsertProfilesQuery{Profiles: []sqlitedb.InsertProfilesProfile{{X姓名: "Han", X: "dash"}}}.Run(ctx, db)
@@ -228,6 +229,25 @@ func orders(t *testing.T, ctx context.Context, db *sql.DB) {
 		if rows, err := (sqlitedb.PaidOrdersQuery{Paid: true, Code: "A1", Since: "2026-01-01"}).Run(ctx, db); err != nil || len(rows) != 1 || !rows[0].Latest.Equal(at) {
 			t.Fatalf("the latest of the times the driver wrote, %v: %v %v", at, rows, err)
 		}
+	}
+}
+
+// checkedDates checks columns a CHECK keeps to one kind of value: a date in text and a UUID in bytes are
+// what they are declared still.
+func checkedDates(t *testing.T, ctx context.Context, db *sql.DB) {
+	token := uuid.New()
+	if _, err := db.ExecContext(ctx, "delete from visits; insert into visits (day, token) values ('2026-01-02', ?), ('2026-12-29', null)", token[:]); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := sqlitedb.VisitDatesQuery{}.Run(ctx, db)
+	if err != nil || len(rows) != 2 || !rows[0].Day.Equal(time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)) || *rows[0].Token != token || rows[1].Token != nil || !rows[0].Latest.Equal(time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("visits %+v %v", rows, err)
+	}
+	if _, err := db.ExecContext(ctx, "update visits set day = 'someday'"); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := (sqlitedb.VisitDatesQuery{}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "visit_dates.sql: ") {
+		t.Errorf("a day that is none: %+v %v", rows, err)
 	}
 }
 

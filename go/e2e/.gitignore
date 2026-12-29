@@ -2,6 +2,7 @@
 # them, the launcher, and SQLite's database.
 /pgdb/
 /pgcodecs/
+/pgexact/
 /mysqldb/
 /mysqlcodecs/
 /sqlitedb/

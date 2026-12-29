@@ -18,6 +18,7 @@ import (
 
 	"github.com/reylosql/reylo/go/e2e/pgcodecs"
 	"github.com/reylosql/reylo/go/e2e/pgdb"
+	"github.com/reylosql/reylo/go/e2e/pgexact"
 )
 
 func connect(t *testing.T) *pgx.Conn {
@@ -128,4 +129,48 @@ func TestCodecs(t *testing.T) {
 	if _, err := bad.Run(ctx, conn); err == nil {
 		t.Error("30 February was written")
 	}
+}
+
+// TestExactTypes writes and reads the same table as the types exact.yaml names, which hold every value
+// Postgres does: an infinite date, a NaN, and a decimal's trailing zeros.
+func TestExactTypes(t *testing.T) {
+	ctx, conn := t.Context(), connect(t)
+	at := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	nan, infinite := "NaN", pgtype.Date{InfinityModifier: pgtype.NegativeInfinity, Valid: true}
+	q := pgexact.InsertInvoiceQuery{
+		ID: guuid.New(), Total: "1.50", Discount: &nan, Parts: []string{"0.10", "-Infinity"}, Due: pgtype.Date{InfinityModifier: pgtype.Infinity, Valid: true}, Paid: &infinite,
+		SentAt: pgtype.Timestamp{InfinityModifier: pgtype.Infinity, Valid: true}, SeenAt: at, Term: pgtype.Interval{Months: 1, Valid: true}, IP: netip.MustParsePrefix("10.0.0.0/8"),
+	}
+	if _, err := q.Run(ctx, conn); err != nil {
+		t.Fatal(err)
+	}
+	r, err := pgexact.GetInvoiceQuery{ID: q.ID}.Run(ctx, conn)
+	if err != nil || r.Total != "1.50" || *r.Discount != nan || len(r.Parts) != 2 || *r.Parts[0] != "0.10" || *r.Parts[1] != "-Infinity" || r.Due != q.Due || *r.Paid != infinite || r.SentAt != q.SentAt || !r.SeenAt.Equal(at) || r.Term != q.Term || r.IP != q.IP {
+		t.Fatalf("read %+v %v", r, err)
+	}
+	if r.Doc.Total != "1.50" || *r.Doc.Discount != "NaN" {
+		t.Fatalf("document %+v", r.Doc)
+	}
+	// And a member of a row that travels as JSON, its NaN too.
+	member := pgexact.InsertInvoicesInvoice{ID: guuid.New(), Total: "-0.10", Discount: ptr(pgexact.JSONDecimal("NaN")), Due: "2026-12-29", SentAt: "2026-12-29T12:00:00", SeenAt: pgexact.JSONTime{Time: at}, Term: "1 day", IP: "10.0.0.1"}
+	if _, err := (pgexact.InsertInvoicesQuery{Invoices: []pgexact.InsertInvoicesInvoice{member}}).Run(ctx, conn); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (pgexact.GetInvoiceQuery{ID: member.ID}).Run(ctx, conn); err != nil || r.Total != "-0.10" || *r.Discount != nan {
+		t.Fatalf("a row's decimals %+v %v", r, err)
+	}
+}
+
+// TestExactComposite writes and reads those types inside a composite, a NaN and an infinity among them.
+func TestExactComposite(t *testing.T) {
+	customers(t, func(t *testing.T, conn *pgx.Conn) {
+		ctx, nan := t.Context(), "NaN"
+		home := pgexact.Address{Balance: &nan, Since: &pgtype.Date{InfinityModifier: pgtype.Infinity, Valid: true}, Stay: &pgtype.Interval{Months: -1, Days: 2, Valid: true}}
+		if _, err := (pgexact.InsertCustomerQuery{ID: 1, Home: home, Moods: []pgexact.Mood{}, Embedding: []float32{1, 2, 3}}).Run(ctx, conn); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := (pgexact.GetCustomerQuery{ID: 1}).Run(ctx, conn); err != nil || *r.Home.Balance != nan || *r.Home.Since != *home.Since || *r.Home.Stay != *home.Stay {
+			t.Fatalf("read %+v %v", r, err)
+		}
+	})
 }

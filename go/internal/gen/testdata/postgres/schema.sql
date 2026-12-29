@@ -34,3 +34,33 @@ create table invoices (
   ip inet not null,
   net cidr
 );
+create extension vector;
+create type mood as enum ('sad', 'ok, "fine"', 'NULL');
+create type geo as (lat double precision, lng double precision);
+create type address as (
+  street text,
+  zip varchar(10),
+  moods mood[],
+  at geo,
+  seen timestamptz,
+  since date,
+  balance numeric,
+  photo bytea,
+  meta jsonb,
+  ref uuid,
+  stay interval,
+  ip inet,
+  visits int[]
+);
+create table customers (
+  id bigint primary key,
+  home address not null,
+  other address,
+  past address[] not null default '{}',
+  moods mood[] not null,
+  wishes mood[],
+  embedding vector(3) not null,
+  half halfvec(3),
+  docs jsonb[] not null default '{}',
+  stays interval[] not null default '{}'
+);

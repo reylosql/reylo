@@ -23,28 +23,30 @@ const (
 // pkg is what one package's files share: the target, the database enums declared once in reylo.go,
 // the helpers its statements use there, and every name the package declares.
 type pkg struct {
-	name    string
-	target  target
-	codecs  Codecs
-	dialect string
-	enums   map[string]*enum       // by Go name
-	uses    map[string]bool        // helpers reylo.go declares, by name
-	shapes  map[string]string      // the first type declared of each shape a name takes (share)
-	first   map[string]string      // each type that is another's alias, and that other
-	labels  map[string][]EnumValue // each type whose values a JSONSet checks, by Go name
-	names   map[string]string      // each name the package declares, and what declares it
+	name       string
+	target     target
+	codecs     Codecs
+	dialect    string
+	enums      map[string]*enum       // by Go name
+	uses       map[string]bool        // helpers reylo.go declares, by name
+	shapes     map[string]string      // the first type declared of each shape a name takes (share)
+	first      map[string]string      // each type that is another's alias, and that other
+	labels     map[string][]EnumValue // each type whose values a JSONSet checks, by Go name
+	composites map[string]*composite  // by Go name
+	imports    map[string]bool        // what the types reylo.go declares import
+	names      map[string]string      // each name the package declares, and what declares it
 }
 
 // newPkg is a package with reylo.go's own names taken, every helper's among them, used or not.
 func newPkg(name string, t target) *pkg {
-	p := &pkg{name: name, target: t, enums: map[string]*enum{}, uses: map[string]bool{}, shapes: map[string]string{}, first: map[string]string{}, labels: map[string][]EnumValue{}, names: map[string]string{}}
+	p := &pkg{name: name, target: t, enums: map[string]*enum{}, uses: map[string]bool{}, shapes: map[string]string{}, first: map[string]string{}, labels: map[string][]EnumValue{}, composites: map[string]*composite{}, imports: map[string]bool{}, names: map[string]string{}}
 	shared := []string{"DBTX", "reyloAtMostOne", "reyloEach"}
 	if t == pgx {
 		shared = append(shared, "Queued", "ErrNotRun")
 	} else {
 		shared = append(shared, "ErrTooManyRows", "reyloExactlyOne", "reyloCollect", "reyloCloseRows")
 	}
-	shared = append(shared, "reyloJSONValue", "reyloParam", "reyloRefused")
+	shared = append(shared, "reyloJSONValue", "reyloParam", "reyloRefused", "reyloMaps", "reyloUnwritten", "reyloDurationOf")
 	for h := range helpers {
 		shared = append(shared, h)
 	}
@@ -90,25 +92,31 @@ func (p *pkg) canonical(typ string) string {
 
 var goIdentifier = regexp.MustCompile(`[\pL_][\pL\pN_]*`)
 
-// reserveEnums keeps the Go name of each enum type slots hold, which enumType declares.
-func (p *pkg) reserveEnums(slots []Slot) {
+// reserveNames keeps the Go name of each enum and composite type slots hold, which enumType and
+// compositeType declare.
+func (p *pkg) reserveNames(slots []Slot) {
 	for _, s := range slots {
 		t := s.Type
 		if t == nil {
 			continue
 		}
-		if p.target == pgx && t.Kind == "enum" && t.Label != "" && p.names[enumName(t)] == "" {
-			p.names[enumName(t)] = "the enum " + t.Label
+		if p.target == pgx && t.Label != "" && p.names[typeName(t)] == "" {
+			switch {
+			case t.Kind == "enum":
+				p.names[typeName(t)] = "the enum " + t.Label
+			case isComposite(t) && !slices.ContainsFunc(t.Fields, func(f Slot) bool { return !f.Nullable }):
+				p.names[typeName(t)] = "the composite " + t.Label
+			}
 		}
-		p.reserveEnums(t.Fields)
+		p.reserveNames(t.Fields)
 		if t.Element != nil {
-			p.reserveEnums([]Slot{*t.Element})
+			p.reserveNames([]Slot{*t.Element})
 		}
 	}
 }
 
-// enumName is the Go name of an enum type, its database name's.
-func enumName(t *Type) string { return exported(strings.TrimPrefix(t.Label, "public.")) }
+// typeName is the Go name of an enum or a composite type, its database name's.
+func typeName(t *Type) string { return exported(strings.TrimPrefix(t.Label, "public.")) }
 
 type enum struct {
 	name   string
@@ -221,11 +229,18 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		if g, ok := m.inDocument(t); ok {
 			return g, nil
 		}
-	} else if why := m.unread(t, at); why != "" {
-		return "", fmt.Errorf("%s is %s: cast it to text in the statement", at.where, why)
+	} else if m.pkg.target == pgx && postgresText(t) && t.Kind != "integer" && t.Label != "inet" && t.Label != "cidr" && !isVector(t) {
+		// pgx has no codec for most of these, or one that fills its own types alone.
+		return "", fmt.Errorf("%s is %s: cast it to text in the statement", at.where, t.Label)
 	}
 	if c := m.pkg.codec(t); c != "" {
 		return m.file.named(c), nil
+	}
+	if !at.inJSON && isVector(t) && (m.pkg.target == pgx || m.pkg.dialect == "mysql") {
+		return "[]float32", nil
+	}
+	if !at.inJSON && m.pkg.target == pgx && isComposite(t) {
+		return m.compositeType(t, at)
 	}
 	switch t.Kind {
 	case "boolean":
@@ -438,37 +453,12 @@ func (m *mapper) jsonDecimal() string {
 	if c := m.pkg.codec(&Type{Kind: "decimal"}); c != "string" {
 		return m.file.named(c)
 	}
+	if m.pkg.target == pgx {
+		// Postgres writes NaN and the infinities there as text.
+		m.pkg.uses["JSONDecimal"] = true
+		return "JSONDecimal"
+	}
 	return m.file.named("encoding/json.Number")
-}
-
-// unread says why a driver can't read or bind a value of t outside a JSON document, where the
-// generator would otherwise write a Go type the driver refuses at run time, or "" where it can.
-func (m *mapper) unread(t *Type, at place) string {
-	if m.pkg.target != pgx {
-		return ""
-	}
-	label := t.Label
-	switch {
-	case (label == "inet" || label == "cidr"):
-		return ""
-	case postgresText(t) && t.Kind != "integer":
-		// pgx has no codec for most of these, or one that fills its own types alone.
-		return label
-	case t.Kind == "array" && t.Element != nil && t.Element.Type != nil && t.Element.Type.Kind == "enum" && t.Element.Type.Label != "":
-		// An array of an enum type, which pgx doesn't know until the program registers it; an
-		// array of text a CHECK narrows is no such type.
-		return "an array of the enum " + t.Element.Type.Label
-	case t.Kind == "array" && t.Element != nil && t.Element.Type != nil && t.Element.Type.Kind == "json":
-		// pgx reads each element with its own JSON codec, which gives a text element its raw JSON.
-		return "an array of JSON documents (aggregate them into one with json_agg)"
-	case t.Kind == "array" && t.Element != nil && t.Element.Type != nil && t.Element.Type.Kind == "duration" && m.pkg.codec(t.Element.Type) == "time.Duration":
-		// pgx reads each element itself, a month as 30 days.
-		return "an array of intervals, which go.codecs.duration's time.Duration can't check"
-	case t.Kind == "struct" && !at.param:
-		// A composite value, which pgx reads only into a type the program registers.
-		return "the composite " + label
-	}
-	return ""
 }
 
 // valueKind is the type a value of t has: an enum's own kind where its values are a number, a
@@ -658,7 +648,7 @@ func (m *mapper) fresh(name string) string {
 // the same values share the type, so a value read goes back in as it is.
 func (m *mapper) enumType(t *Type, name string) (string, error) {
 	if m.pkg.target == pgx && t.Label != "" {
-		goName := enumName(t)
+		goName := typeName(t)
 		if e, ok := m.pkg.enums[goName]; ok {
 			if e.label != t.Label {
 				return "", fmt.Errorf("the enums %s and %s are both the Go type %s", e.label, t.Label, goName)

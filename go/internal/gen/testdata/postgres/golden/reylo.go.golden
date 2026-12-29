@@ -6,19 +6,25 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
 	"math"
+	"net/netip"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // DBTX is what this package's statements run on: *pgxpool.Pool, *pgx.Conn and pgx.Tx all have
@@ -86,6 +92,15 @@ func reyloEach[T any](ctx context.Context, db DBTX, sql string, args []any, scan
 	}
 }
 
+// Mood is the database enum public.mood.
+type Mood string
+
+const (
+	MoodSad    Mood = "sad"
+	MoodOkFine Mood = "ok, \"fine\""
+	MoodNull   Mood = "NULL"
+)
+
 // UserRole is the database enum public.user_role.
 type UserRole string
 
@@ -93,6 +108,79 @@ const (
 	UserRoleAdmin  UserRole = "admin"
 	UserRoleMember UserRole = "member"
 )
+
+// Address is the composite public.address.
+type Address struct {
+	Street  *string          `json:"street"`
+	Zip     *string          `json:"zip"`
+	Moods   []*Mood          `json:"moods"`
+	At      *Geo             `json:"at"`
+	Seen    *time.Time       `json:"seen"`
+	Since   *time.Time       `json:"since"`
+	Balance *pgtype.Numeric  `json:"balance"`
+	Photo   []byte           `json:"photo"`
+	Meta    json.RawMessage  `json:"meta"`
+	Ref     *uuid.UUID       `json:"ref"`
+	Stay    *pgtype.Interval `json:"stay"`
+	IP      *netip.Prefix    `json:"ip"`
+	Visits  []*int32         `json:"visits"`
+}
+
+func (v *Address) reyloRead(format int16, src []byte) error {
+	return reyloReadRecord(format, src,
+		reyloField("street", &v.Street, reyloAs[*string]("text")),
+		reyloField("zip", &v.Zip, reyloAs[*string]("text")),
+		reyloField("moods", &v.Moods, reyloAs[[]*Mood]("_text")),
+		reyloField("at", &v.At, reyloOrNil(reyloReadComposite[Geo])),
+		reyloField("seen", &v.Seen, reyloAs[*time.Time]("timestamptz")),
+		reyloField("since", &v.Since, reyloAs[*time.Time]("date")),
+		reyloField("balance", &v.Balance, reyloAs[*pgtype.Numeric]("numeric")),
+		reyloField("photo", &v.Photo, reyloAs[[]byte]("bytea")),
+		reyloField("meta", &v.Meta, reyloReadJSON[json.RawMessage]),
+		reyloField("ref", &v.Ref, reyloAs[*uuid.UUID]("uuid")),
+		reyloField("stay", &v.Stay, reyloAs[*pgtype.Interval]("interval")),
+		reyloField("ip", &v.IP, reyloAs[*netip.Prefix]("inet")),
+		reyloField("visits", &v.Visits, reyloAs[[]*int32]("_int4")),
+	)
+}
+
+func (v Address) reyloWrite() (*string, error) {
+	return reyloWriteRecord(
+		reyloPart("street", v.Street, reyloTextOf[*string]("text")),
+		reyloPart("zip", v.Zip, reyloTextOf[*string]("text")),
+		reyloPart("moods", v.Moods, reyloTextOf[[]*Mood]("_text")),
+		reyloPart("at", v.At, reyloOrNull(reyloWriteComposite[Geo])),
+		reyloPart("seen", v.Seen, reyloTextOf[*time.Time]("timestamptz")),
+		reyloPart("since", v.Since, reyloTextOf[*time.Time]("date")),
+		reyloPart("balance", v.Balance, reyloTextOf[*pgtype.Numeric]("numeric")),
+		reyloPart("photo", v.Photo, reyloTextOf[[]byte]("bytea")),
+		reyloPart("meta", v.Meta, reyloWriteJSON[json.RawMessage]),
+		reyloPart("ref", v.Ref, reyloTextOf[*uuid.UUID]("uuid")),
+		reyloPart("stay", v.Stay, reyloTextOf[*pgtype.Interval]("interval")),
+		reyloPart("ip", v.IP, reyloTextOf[*netip.Prefix]("inet")),
+		reyloPart("visits", v.Visits, reyloTextOf[[]*int32]("_int4")),
+	)
+}
+
+// Geo is the composite public.geo.
+type Geo struct {
+	Lat *float64 `json:"lat"`
+	Lng *float64 `json:"lng"`
+}
+
+func (v *Geo) reyloRead(format int16, src []byte) error {
+	return reyloReadRecord(format, src,
+		reyloField("lat", &v.Lat, reyloAs[*float64]("float8")),
+		reyloField("lng", &v.Lng, reyloAs[*float64]("float8")),
+	)
+}
+
+func (v Geo) reyloWrite() (*string, error) {
+	return reyloWriteRecord(
+		reyloPart("lat", v.Lat, reyloTextOf[*float64]("float8")),
+		reyloPart("lng", v.Lng, reyloTextOf[*float64]("float8")),
+	)
+}
 
 // JSONBytes is a bytea inside a JSON document Postgres builds or reads: its text in the
 // session's bytea_output, \x and its hex by default, or octal escapes, which Postgres reads back.
@@ -223,6 +311,44 @@ func (t JSONTime) MarshalJSON() ([]byte, error) {
 	return json.Marshal(fmt.Sprintf("%04d-%s%s", year, u.Format("01-02T15:04:05.999999-07:00"), bc))
 }
 
+// reyloArg binds a value of such a type as its text. A *string is sent as it is, whatever the type: pgx
+// reads any other value's text and writes it again in a form of its own.
+func reyloArg[T any](v T, write func(T) (*string, error)) any {
+	s, err := write(v)
+	if err != nil {
+		return reyloUnwritten{err}
+	}
+	return s
+}
+
+// reyloUnwritten is a parameter that couldn't be written, which fails the statement.
+type reyloUnwritten struct{ err error }
+
+func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
+
+// reyloMaps are pgx's own types, by name. A map serves one use at a time.
+var reyloMaps = sync.Pool{New: func() any { return pgtype.NewMap() }}
+
+// reyloAs reads a value of a type pgx knows by name.
+func reyloAs[T any](name string) func(int16, []byte, *T) error {
+	return func(format int16, src []byte, dst *T) error {
+		m := reyloMaps.Get().(*pgtype.Map)
+		defer reyloMaps.Put(m)
+		t, _ := m.TypeForName(name)
+		return m.Scan(t.OID, format, src, dst)
+	}
+}
+
+// reyloField reads a composite's field into dst.
+func reyloField[T any](name string, dst *T, read func(int16, []byte, *T) error) func(int16, []byte) error {
+	return func(format int16, src []byte) error {
+		if err := read(format, src, dst); err != nil {
+			return fmt.Errorf("field %s: %w", name, err)
+		}
+		return nil
+	}
+}
+
 // reyloJSONArg binds a value as its JSON text, nil as JSON's null.
 func reyloJSONArg(v any) driver.Valuer { return reyloJSONValue{v} }
 
@@ -241,6 +367,28 @@ func reyloOrEmpty[S ~[]E, E any](s S) S {
 	return s
 }
 
+// reyloOrNil reads a value that may be null into a pointer, nil for the null.
+func reyloOrNil[T any](read func(int16, []byte, *T) error) func(int16, []byte, **T) error {
+	return func(format int16, src []byte, dst **T) error {
+		if src == nil {
+			*dst = nil
+			return nil
+		}
+		*dst = new(T)
+		return read(format, src, *dst)
+	}
+}
+
+// reyloOrNull writes the value a pointer holds, or a null for a nil one.
+func reyloOrNull[T any](write func(T) (*string, error)) func(*T) (*string, error) {
+	return func(v *T) (*string, error) {
+		if v == nil {
+			return nil, nil
+		}
+		return write(*v)
+	}
+}
+
 // reyloParseJSON reads a JSON document into the type the statement's analysis gave it.
 func reyloParseJSON[T any](src any) (T, error) {
 	var v T
@@ -250,6 +398,156 @@ func reyloParseJSON[T any](src any) (T, error) {
 	}
 	err = json.Unmarshal([]byte(s), &v)
 	return v, err
+}
+
+// reyloPart writes a composite's field from v.
+func reyloPart[T any](name string, v T, write func(T) (*string, error)) func() (*string, error) {
+	return func() (*string, error) {
+		s, err := write(v)
+		if err != nil {
+			return nil, fmt.Errorf("field %s: %w", name, err)
+		}
+		return s, nil
+	}
+}
+
+// reyloReadComposite reads a value of a generated composite type.
+func reyloReadComposite[T any, P interface {
+	*T
+	reyloRead(format int16, src []byte) error
+}](format int16, src []byte, dst *T) error {
+	return P(dst).reyloRead(format, src)
+}
+
+// reyloReadJSON reads a JSON document, nil for a null.
+func reyloReadJSON[T any](format int16, src []byte, dst *T) error {
+	var v T
+	if src != nil {
+		if format == pgtype.BinaryFormatCode && len(src) > 0 && src[0] == 1 {
+			// A jsonb's version, before its text.
+			src = src[1:]
+		}
+		if err := json.Unmarshal(src, &v); err != nil {
+			return err
+		}
+	}
+	*dst = v
+	return nil
+}
+
+// reyloReadList reads an array, each element through read.
+func reyloReadList[T any](read func(int16, []byte, *T) error) func(int16, []byte, *[]T) error {
+	return func(format int16, src []byte, dst *[]T) error {
+		*dst = nil
+		if src == nil {
+			return nil
+		}
+		// Each element as Postgres sends it: its text, or its bytes.
+		var elements [][]byte
+		if format == pgtype.BinaryFormatCode {
+			if err := reyloAs[[][]byte]("_bytea")(format, src, &elements); err != nil {
+				return err
+			}
+		} else {
+			var texts []*string
+			if err := reyloAs[[]*string]("_text")(format, src, &texts); err != nil {
+				return err
+			}
+			elements = make([][]byte, len(texts))
+			for i, s := range texts {
+				if s != nil {
+					elements[i] = []byte(*s)
+				}
+			}
+		}
+		list := make([]T, len(elements))
+		for i, element := range elements {
+			if err := read(format, element, &list[i]); err != nil {
+				return fmt.Errorf("element %d: %w", i+1, err)
+			}
+		}
+		*dst = list
+		return nil
+	}
+}
+
+// reyloReadRecord reads a composite value, each field of it in turn.
+func reyloReadRecord(format int16, src []byte, fields ...func(int16, []byte) error) error {
+	if src == nil {
+		return errors.New("reylo: NULL read into a composite inferred never to be NULL")
+	}
+	var record interface {
+		Next() bool
+		Bytes() []byte
+		Err() error
+	}
+	if format == pgtype.BinaryFormatCode {
+		record = pgtype.NewCompositeBinaryScanner(nil, src)
+	} else {
+		record = pgtype.NewCompositeTextScanner(nil, src)
+	}
+	n := 0
+	for ; record.Next(); n++ {
+		if n < len(fields) {
+			if err := fields[n](format, record.Bytes()); err != nil {
+				return err
+			}
+		}
+	}
+	if err := record.Err(); err != nil {
+		return err
+	}
+	if n != len(fields) {
+		return fmt.Errorf("reylo: a composite value has %d fields, where %d were expected: run reylo generate again", n, len(fields))
+	}
+	return nil
+}
+
+// reyloReadVector reads pgvector's vector or halfvec, nil for a null.
+func reyloReadVector(format int16, src []byte, dst *[]float32) error {
+	*dst = nil
+	if src == nil {
+		return nil
+	}
+	if format == pgtype.BinaryFormatCode {
+		// Its number of floats and two bytes unused, then each float32 big-endian.
+		if len(src) < 4 || len(src) != 4+4*int(binary.BigEndian.Uint16(src)) {
+			return fmt.Errorf("reylo: can't read %d bytes as a vector", len(src))
+		}
+		v := make([]float32, binary.BigEndian.Uint16(src))
+		for i := range v {
+			v[i] = math.Float32frombits(binary.BigEndian.Uint32(src[4+4*i:]))
+		}
+		*dst = v
+		return nil
+	}
+	texts := strings.Split(strings.Trim(string(src), "[]"), ",")
+	v := make([]float32, len(texts))
+	for i, s := range texts {
+		f, err := strconv.ParseFloat(s, 32)
+		if err != nil {
+			return fmt.Errorf("reylo: can't read %q as a vector", src)
+		}
+		v[i] = float32(f)
+	}
+	*dst = v
+	return nil
+}
+
+// reyloScanAs fills a field of a type pgx knows only once the program registers it, which arrives as text
+// until then and in its binary form after.
+func reyloScanAs[T any](dst *T, read func(format int16, src []byte, dst *T) error) sql.Scanner {
+	return reyloScanFunc(func(src any) error {
+		switch v := src.(type) {
+		case nil:
+			return read(pgtype.TextFormatCode, nil, dst)
+		case string:
+			return read(pgtype.TextFormatCode, []byte(v), dst)
+		case []byte:
+			return read(pgtype.BinaryFormatCode, v, dst)
+		}
+		return fmt.Errorf("reylo: pgx gave %T where a value's own text or bytes were expected", src)
+	})
 }
 
 // reyloScanFunc is a column's destination in a row's Scan that reads the driver's value itself.
@@ -281,4 +579,88 @@ func reyloText(src any) (string, error) {
 		return v, nil
 	}
 	return "", fmt.Errorf("reylo: the driver gave %T where text was expected", src)
+}
+
+// reyloTextOf writes a value of a type pgx knows by name as its text, nil for a null.
+func reyloTextOf[T any](name string) func(T) (*string, error) {
+	return func(v T) (*string, error) {
+		m := reyloMaps.Get().(*pgtype.Map)
+		defer reyloMaps.Put(m)
+		t, _ := m.TypeForName(name)
+		b, err := m.Encode(t.OID, pgtype.TextFormatCode, v, []byte{})
+		if err != nil || b == nil {
+			return nil, err
+		}
+		s := string(b)
+		return &s, nil
+	}
+}
+
+// reyloWriteComposite writes a value of a generated composite type.
+func reyloWriteComposite[T interface{ reyloWrite() (*string, error) }](v T) (*string, error) {
+	return v.reyloWrite()
+}
+
+// reyloWriteJSON writes a JSON document, or a null for nil.
+func reyloWriteJSON[T any](v T) (*string, error) {
+	if rv := reflect.ValueOf(v); !rv.IsValid() || (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Slice || rv.Kind() == reflect.Map) && rv.IsNil() {
+		return nil, nil
+	}
+	b, err := json.Marshal(v)
+	s := string(b)
+	return &s, err
+}
+
+// reyloWriteList writes an array, each element through write, or a null for a nil slice.
+func reyloWriteList[T any](write func(T) (*string, error)) func([]T) (*string, error) {
+	return func(list []T) (*string, error) {
+		if list == nil {
+			return nil, nil
+		}
+		texts := make([]*string, len(list))
+		for i, v := range list {
+			s, err := write(v)
+			if err != nil {
+				return nil, fmt.Errorf("element %d: %w", i+1, err)
+			}
+			texts[i] = s
+		}
+		return reyloTextOf[[]*string]("_text")(texts)
+	}
+}
+
+// reyloWriteRecord writes a composite value from the text of each of its fields.
+func reyloWriteRecord(fields ...func() (*string, error)) (*string, error) {
+	m := reyloMaps.Get().(*pgtype.Map)
+	defer reyloMaps.Put(m)
+	record := pgtype.NewCompositeTextBuilder(m, nil)
+	for _, field := range fields {
+		s, err := field()
+		if err != nil {
+			return nil, err
+		}
+		record.AppendValue(pgtype.TextOID, s)
+	}
+	b, err := record.Finish()
+	if err != nil {
+		return nil, err
+	}
+	s := string(b)
+	return &s, nil
+}
+
+// reyloWriteVector writes pgvector's vector or halfvec, or a null for nil.
+func reyloWriteVector(v []float32) (*string, error) {
+	if v == nil {
+		return nil, nil
+	}
+	b := []byte{'['}
+	for i, f := range v {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = strconv.AppendFloat(b, float64(f), 'g', -1, 32)
+	}
+	s := string(append(b, ']'))
+	return &s, nil
 }

@@ -93,7 +93,7 @@ func (f *file) named(codec string) string {
 		return name
 	}
 	f.imports[from] = true
-	return packageOfImport(from) + "." + name
+	return path.Base(from) + "." + name
 }
 
 // splitType is a type's import path, "" for one Go declares itself, and its name.
@@ -103,14 +103,4 @@ func splitType(codec string) (from, name string) {
 		return "", codec
 	}
 	return codec[:i], codec[i+1:]
-}
-
-// packageOfImport is the name of the package at an import path: its last element that isn't a major
-// version.
-func packageOfImport(from string) string {
-	base := path.Base(from)
-	if len(base) > 1 && base[0] == 'v' && strings.Trim(base[1:], "0123456789") == "" {
-		return path.Base(path.Dir(from))
-	}
-	return base
 }

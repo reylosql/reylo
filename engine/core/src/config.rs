@@ -495,7 +495,7 @@ macro_rules! go_codec {
 
 go_codec! {
     GoDecimal { Pgtype = "github.com/jackc/pgx/v5/pgtype.Numeric", String = "string", Shopspring = "github.com/shopspring/decimal.Decimal" }
-    GoUuid { Google = "github.com/google/uuid.UUID", Std = "uuid.UUID", Gofrs = "github.com/gofrs/uuid/v5.UUID" }
+    GoUuid { Google = "github.com/google/uuid.UUID", Std = "uuid.UUID" }
     GoDate { Time = "time.Time", Civil = "cloud.google.com/go/civil.Date", Pgtype = "github.com/jackc/pgx/v5/pgtype.Date" }
     GoTime { Pgtype = "github.com/jackc/pgx/v5/pgtype.Time", String = "string", Civil = "cloud.google.com/go/civil.Time" }
     GoDateTime { Time = "time.Time", Civil = "cloud.google.com/go/civil.DateTime", Pgtype = "github.com/jackc/pgx/v5/pgtype.Timestamp" }

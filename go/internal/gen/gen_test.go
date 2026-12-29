@@ -39,17 +39,21 @@ func readCodecs(t *testing.T, path string) (c Codecs) {
 }
 
 // TestGolden writes each sample package from the descriptors the engine printed for its statements
-// (on its schema.sql), and compares every file with its golden copy. The invoice and order statements
-// are written again with the Go types codecs.yaml names.
+// (on its schema.sql), and compares every file with its golden copy. The invoice, order and customer statements
+// are written again with the Go types
+// codecs.yaml names, and Postgres's with those exact.yaml does.
 func TestGolden(t *testing.T) {
 	for _, c := range []struct {
 		dir    string
 		target target
-		coded  bool
-	}{{"postgres", pgx, false}, {"mysql", sqlLib, false}, {"sqlite", sqlLib, false}, {"sqlserver", sqlLib, false}, {"postgres", pgx, true}, {"mysql", sqlLib, true}, {"sqlite", sqlLib, true}, {"sqlserver", sqlLib, true}} {
+		coded  string // the project file whose types it takes, or none
+	}{
+		{"postgres", pgx, ""}, {"mysql", sqlLib, ""}, {"sqlite", sqlLib, ""}, {"sqlserver", sqlLib, ""},
+		{"postgres", pgx, "codecs"}, {"postgres", pgx, "exact"}, {"mysql", sqlLib, "codecs"}, {"sqlite", sqlLib, "codecs"}, {"sqlserver", sqlLib, "codecs"},
+	} {
 		name, codecs := c.dir, Codecs{}
-		if c.coded {
-			name, codecs = c.dir+"-codecs", readCodecs(t, filepath.Join("testdata", c.dir, "codecs.yaml"))
+		if c.coded != "" {
+			name, codecs = c.dir+"-"+c.coded, readCodecs(t, filepath.Join("testdata", c.dir, c.coded+".yaml"))
 		}
 		t.Run(name, func(t *testing.T) {
 			dir := filepath.Join("testdata", c.dir)
@@ -69,8 +73,10 @@ func TestGolden(t *testing.T) {
 			}
 			sort.Strings(files)
 			var ds []Descriptor
-			if c.coded {
-				files = slices.DeleteFunc(files, func(f string) bool { return !strings.Contains(f, "invoice") && !strings.Contains(f, "order") })
+			if c.coded != "" {
+				files = slices.DeleteFunc(files, func(f string) bool {
+					return !strings.Contains(f, "invoice") && !strings.Contains(f, "order") && !strings.Contains(f, "customer")
+				})
 			}
 			for _, f := range files {
 				ds = append(ds, descs[f])
@@ -80,8 +86,8 @@ func TestGolden(t *testing.T) {
 				t.Fatal(err)
 			}
 			golden := filepath.Join(dir, "golden")
-			if c.coded {
-				golden += "-codecs"
+			if c.coded != "" {
+				golden += "-" + c.coded
 			}
 			if *update {
 				os.RemoveAll(golden)

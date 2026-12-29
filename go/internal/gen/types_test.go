@@ -93,7 +93,7 @@ func TestInDocument(t *testing.T) {
 		{sqlLib, "mysql", &Type{Kind: "enum", Of: &Type{Kind: "boolean"}, Values: []EnumValue{{Value: "true"}}}, true, "bool"},
 		{sqlLib, "mysql", &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}, true, "string"},
 		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "enum", Of: &Type{Kind: "string"}, Values: []EnumValue{{Value: "a"}}})}, false, "[]QC"},
-		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "json"})}, false, "column \"c\" is an array of JSON documents"},
+		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "json"})}, false, "[]json.RawMessage"},
 		{sqlLib, "mysql", &Type{Kind: "instant"}, true, "string"},
 		{pgx, "postgres", &Type{Kind: "date"}, true, "string"},
 		{pgx, "postgres", &Type{Kind: "struct", Label: "inet"}, true, "string"},
@@ -102,8 +102,8 @@ func TestInDocument(t *testing.T) {
 		{pgx, "postgres", &Type{Kind: "integer", Bits: 32, Label: "oid"}, false, "int32"},
 		{pgx, "postgres", &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}, false, "column \"c\" is bit"},
 		{pgx, "postgres", &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}, true, "string"},
-		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "enum", Label: "public.role"})}, false, "column \"c\" is an array of the enum public.role"},
-		{pgx, "postgres", &Type{Kind: "struct", Label: "public.point", Fields: []Slot{{Name: "x", Type: &Type{Kind: "integer", Bits: 32}}}}, false, "column \"c\" is the composite public.point"},
+		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "enum", Label: "public.role"})}, false, "[]Role"},
+		{pgx, "postgres", &Type{Kind: "struct", Label: "public.point", Fields: []Slot{{Name: "x", Type: &Type{Kind: "integer", Bits: 32}}}}, false, "QC"},
 		{pgx, "postgres", &Type{Kind: "struct", Label: "public.point", Fields: []Slot{{Name: "x", Type: &Type{Kind: "integer", Bits: 32}}}}, true, "QC"},
 		{sqlLib, "mysql", &Type{Kind: "array", Label: "set", Distinct: true, Element: element(&Type{Kind: "enum"})}, true, "string"},
 		{pgx, "postgres", &Type{Kind: "array", Distinct: true, Element: element(&Type{Kind: "enum", Of: &Type{Kind: "string"}, Values: []EnumValue{{Value: "a"}}})}, true, "[]QC"},
@@ -308,7 +308,7 @@ func TestListOfLists(t *testing.T) {
 }
 
 func TestCodecTypes(t *testing.T) {
-	c := Codecs{Decimal: shopspring, UUID: "github.com/gofrs/uuid/v5.UUID", Duration: "time.Duration", Inet: "net/netip.Addr"}
+	c := Codecs{Decimal: shopspring, UUID: "uuid.UUID", Duration: "time.Duration", Inet: "net/netip.Addr"}
 	array := func(of *Type) *Type { return &Type{Kind: "array", Element: &Slot{Type: of}} }
 	for _, test := range []struct {
 		typ         *Type
@@ -317,15 +317,15 @@ func TestCodecTypes(t *testing.T) {
 	}{
 		{&Type{Kind: "decimal", Label: "numeric"}, "decimal.Decimal", "pgtype.Numeric", "github.com/shopspring/decimal"},
 		{array(&Type{Kind: "decimal", Label: "numeric"}), "[]decimal.Decimal", "[]pgtype.Numeric", "github.com/shopspring/decimal"},
-		{&Type{Kind: "uuid", Label: "uuid"}, "uuid.UUID", "uuid.UUID", "github.com/gofrs/uuid/v5"},
+		{&Type{Kind: "uuid", Label: "uuid"}, "uuid.UUID", "uuid.UUID", "uuid"},
 		{&Type{Kind: "duration", Label: "interval"}, "time.Duration", "pgtype.Interval", "time"},
-		{array(&Type{Kind: "duration", Label: "interval"}), "", "[]pgtype.Interval", ""},
+		{array(&Type{Kind: "duration", Label: "interval"}), "[]time.Duration", "[]pgtype.Interval", "time"},
 		{&Type{Kind: "union", Label: "inet"}, "netip.Addr", "netip.Prefix", "net/netip"},
 		{&Type{Kind: "union", Label: "cidr"}, "netip.Prefix", "netip.Prefix", "net/netip"},
 		{&Type{Kind: "time", Label: "time"}, "pgtype.Time", "pgtype.Time", pgtypePath},
 		{&Type{Kind: "time", Label: "timetz", Offset: true}, "", "", ""},
 		{&Type{Kind: "json", Schema: []byte(`{"type":"number","format":"decimal"}`)}, "decimal.Decimal", "pgtype.Numeric", "github.com/shopspring/decimal"},
-		{&Type{Kind: "json", Schema: []byte(`{"type":"string","format":"uuid"}`)}, "uuid.UUID", "uuid.UUID", "github.com/gofrs/uuid/v5"},
+		{&Type{Kind: "json", Schema: []byte(`{"type":"string","format":"uuid"}`)}, "uuid.UUID", "uuid.UUID", "uuid"},
 	} {
 		for want, codecs := range map[string]Codecs{test.named: c, test.bare: {}} {
 			p := newPkg("db", pgx)
@@ -408,7 +408,7 @@ func TestDeclaredTypes(t *testing.T) {
 		{loose("TIME"), "as cast(x as text), or cast(x as integer) for Unix time", ""}, {loose("json"), "as cast(x as text), or cast(x as real) for a number", ""},
 		{loose("decimal(10,2)"), "is declared decimal(10,2), which can hold an integer, a real, text or bytes: cast it in the statement to the one it holds, as cast(x as real), or cast(x as integer) for whole numbers", ""},
 		{loose("numeric"), "or cast(x as text) for a date or other text", ""}, {loose(""), "is one of several types, by its value", ""},
-		{loose("bytea"), "as cast(x as blob)", ""}, {&Type{Kind: "string", Label: "date"}, "string", "string"}, {&Type{Kind: "string", Label: "uuid"}, "string", "string"}, {&Type{Kind: "string", Label: "TEXT"}, "string", "string"},
+		{loose("bytea"), "as cast(x as blob)", ""}, {&Type{Kind: "string", Label: "date"}, "time.Time", "string"}, {&Type{Kind: "string", Label: "uuid"}, "uuid.UUID", "string"}, {&Type{Kind: "bytes", Label: "uuid"}, "uuid.UUID", "[]byte"}, {&Type{Kind: "string", Label: "TEXT"}, "string", "string"},
 	} {
 		for param, want := range map[bool]string{false: c.column, true: c.param} {
 			slots := []Slot{{Name: "x", Type: c.typ}}

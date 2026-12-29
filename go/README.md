@@ -90,7 +90,7 @@ Outside a `STRICT` table, a SQLite column is read as the type it's declared:
 | `UUID` | `uuid.UUID`, from its text or its 16 bytes |
 | `NUMERIC`, `DECIMAL`, `JSON`, and any other name | an error that asks for a cast, such as `cast(price as real)` |
 
-A value the type can't hold is an error that names the column. A `check` on `typeof(…)` gives a column the type it names, as `string` for `'text'`.
+A value the type can't hold is an error that names the column. A `check` on `typeof(…)` settles a column whose declaration doesn't, as `check (typeof(price) = 'integer')` does for a `NUMERIC` one.
 
 A parameter for a date or a UUID needs a cast to what the column holds, since SQLite compares its text as written and each driver writes a `time.Time` its own way:
 
@@ -112,7 +112,7 @@ go:
 | Family | Instead of | Takes |
 | --- | --- | --- |
 | `decimal` | `pgtype.Numeric`, `string` | `github.com/shopspring/decimal.Decimal`, `string` |
-| `uuid` | `github.com/google/uuid.UUID` | `uuid.UUID`, `github.com/gofrs/uuid/v5.UUID` |
+| `uuid` | `github.com/google/uuid.UUID` | `uuid.UUID` |
 | `date` | `time.Time` | `cloud.google.com/go/civil.Date`, `github.com/jackc/pgx/v5/pgtype.Date` |
 | `time` | `pgtype.Time`, `string` | `cloud.google.com/go/civil.Time` |
 | `datetime` | `time.Time` | `cloud.google.com/go/civil.DateTime`, `github.com/jackc/pgx/v5/pgtype.Timestamp` |

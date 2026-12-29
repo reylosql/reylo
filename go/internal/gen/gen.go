@@ -170,9 +170,9 @@ func Generate(t target, codecs Codecs, pkgName string, files []string, descs []D
 		queries = append(queries, q)
 	}
 	for _, q := range queries {
-		p.reserveEnums(q.desc.Params)
+		p.reserveNames(q.desc.Params)
 		if q.desc.Result != nil {
-			p.reserveEnums(q.desc.Result.Columns)
+			p.reserveNames(q.desc.Result.Columns)
 		}
 	}
 	for _, q := range queries {

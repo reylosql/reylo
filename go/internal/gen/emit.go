@@ -3,6 +3,8 @@ package gen
 import (
 	"fmt"
 	"go/format"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -312,6 +314,10 @@ func (m *mapper) scanRow(q query, from string, targets []string) string {
 func (m *mapper) scan(c column) string {
 	dst := "&r." + c.field
 	base := strings.TrimPrefix(c.typ, "*")
+	if m.wired(c.slot.Type) {
+		m.pkg.uses["reyloScanAs"] = true
+		return fmt.Sprintf("reyloScanAs(%s, %s)", dst, m.readAs(c.slot.Type, c.typ))
+	}
 	reader := m.reader(c.slot.Type, base)
 	if reader == "" {
 		return dst
@@ -349,7 +355,7 @@ func (m *mapper) reader(t *Type, goType string) string {
 		return ""
 	case t.Kind == "json" && strings.TrimPrefix(goType, "*") != "json.RawMessage":
 		return "reyloParseJSON"
-	case t.Kind == "duration" && m.pkg.target == pgx && m.pkg.codec(t) == "time.Duration":
+	case m.checkedDuration(t):
 		// pgx would read a month as 30 days.
 		return "reyloParseInterval"
 	case m.pkg.target == pgx:
@@ -398,8 +404,11 @@ func (m *mapper) reader(t *Type, goType string) string {
 	case "json":
 		return "reyloParseRaw"
 	}
-	if isSet(t) {
+	switch {
+	case isSet(t):
 		return "reyloParseSet"
+	case isVector(t):
+		return "reyloParseMySQLVector"
 	}
 	return ""
 }
@@ -419,6 +428,10 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 	}
 	if strings.HasPrefix(goType, "[]") && !nullable {
 		field = use("reyloOrEmpty", field)
+	}
+	if m.wired(t) {
+		m.pkg.uses["reyloArg"] = true
+		return fmt.Sprintf("reyloArg(%s, %s)", field, m.writeAs(t, goType))
 	}
 	switch {
 	case t.Kind == "json" && strings.TrimPrefix(goType, "*") != "json.RawMessage" && nullable:
@@ -465,6 +478,8 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 		return use("reyloUUIDArg", field)
 	case isSet(t):
 		return use("reyloSetArg", field)
+	case isVector(t):
+		return use("reyloMySQLVectorArg", field)
 	}
 	return field
 }
@@ -485,6 +500,7 @@ func emitPgxPackage(p *pkg) ([]byte, error) {
 	for _, imp := range []string{"context", "errors", "iter", "github.com/jackc/pgx/v5", "github.com/jackc/pgx/v5/pgconn"} {
 		imports[imp] = true
 	}
+	maps.Copy(imports, p.imports)
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %s. DO NOT EDIT.\n\npackage %s\n\nimport (\n", header, p.target, p.name)
 	for _, imp := range sortedImports(imports) {
@@ -493,6 +509,9 @@ func emitPgxPackage(p *pkg) ([]byte, error) {
 	b.WriteString(")\n\n" + pgxBase)
 	for _, e := range sortedEnums(p) {
 		b.WriteString("\n" + enumDecl(e, p.names, "reylo.go"))
+	}
+	for _, name := range slices.Sorted(maps.Keys(p.composites)) {
+		b.WriteString("\n" + p.composites[name].decl)
 	}
 	for _, name := range names {
 		b.WriteString("\n" + helpers[name].src)
