@@ -1703,7 +1703,7 @@ impl Types {
                 let is_bit1 = matches!(&t.kind, Kind::Array(a) if name == "bit" && a.size.as_ref().and_then(|s| s.exact) == Some(1));
                 let needs = matches!(
                     &t.kind,
-                    Kind::Boolean(_) | Kind::Bytes(_) | Kind::Float(_) | Kind::Decimal(_) | Kind::Date(_) | Kind::DateTime(_) | Kind::Instant(_) | Kind::Duration(_)
+                    Kind::Boolean(_) | Kind::Bytes(_) | Kind::Geometry(_) | Kind::Float(_) | Kind::Decimal(_) | Kind::Date(_) | Kind::DateTime(_) | Kind::Instant(_) | Kind::Duration(_)
                 ) || (matches!(&t.kind, Kind::Integer(_)) && name == "tinyint(1)")
                     || is_bit1;
                 needs.then_some("::reylo::__private::mysql_wire")
@@ -3089,6 +3089,8 @@ mod tests {
             Field { optional: true, ..Field::new("note", Type::string().named("varchar"), true) },
             Field::new("raw", Type::bytes().named("blob"), false),
             Field::new("at", Type::new(Kind::Instant(Default::default())).named("timestamp"), false),
+            Field::new("spot", Type::new(Kind::Geometry(Default::default())).named("point"), false),
+            Field::new("tags", Type::new(Kind::Array(reylo_engine_core::types::ArrayType { distinct: true, ..reylo_engine_core::types::ArrayType::of(Slot::non_null(Type::string_of(vec!["a".into()]))) })).named("set"), false),
         ]);
         let mut types = Types::new(Dialect::Mysql, on, BTreeMap::new(), Span::call_site(), false);
         let (shape, _) = types.param(&mysql_ok, false, "user").unwrap();
@@ -3098,6 +3100,9 @@ mod tests {
         assert!(all.contains("#[serde(rename=\"note\")]pubnote:::core::option::Option<::std::string::String>"), "{all}");
         assert!(all.contains("#[serde(rename=\"raw\",serialize_with=\"::reylo::__private::mysql_wire\")]pubraw:::std::vec::Vec<u8>"), "{all}");
         assert!(all.contains("#[serde(rename=\"at\",serialize_with=\"::reylo::__private::mysql_wire\")]pubat:::reylo::sqlx::types::chrono::DateTime<::reylo::sqlx::types::chrono::Utc>"), "{all}");
+        // A geometry is its bytes, in hexadecimal as binary data is, and a SET its labels as text.
+        assert!(all.contains("#[serde(rename=\"spot\",serialize_with=\"::reylo::__private::mysql_wire\")]pubspot:::std::vec::Vec<u8>"), "{all}");
+        assert!(all.contains("#[serde(rename=\"tags\")]pubtags:::std::string::String"), "{all}");
 
         let mysql_opt = Type::array(Slot::non_null(Type::structure(vec![
             Field { optional: true, ..Field::new("status", Type::string().named("varchar"), false) },
