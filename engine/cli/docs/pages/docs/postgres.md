@@ -412,7 +412,7 @@ Inside JSON, a `numeric` keeps its exact digits as a string, or uses your [`deci
 | Value | Inside JSON |
 | --- | --- |
 | A 64-bit integer past 2^53 | an error naming its column, since `JSON.parse` rounds it |
-| A number in untyped JSON past 2^53 | rounded by `JSON.parse` |
+| A number with more digits than JavaScript keeps, in untyped JSON such as `to_jsonb(price)` | rounded by `JSON.parse`; cast it to text to read every digit |
 | `timestamptz` | the session's time zone, not UTC |
 | `bytea` | its text in `bytea_output`, hex by default (octal escapes under `escape`) |
 | `oid` | text |
@@ -457,11 +457,20 @@ A 4D point drops its M coordinate, and `ST_AsGeoJSON` with 17 digits keeps full 
 
 Inside built JSON, an aggregate can sit beside the statement's columns wherever its `GROUP BY` allows. A `group by 1` or by a select-list name gives such an object `Json` values.
 
+Postgres:
+
 ```sql
 select jsonb_build_object('name', u.name, 'orders', count(o.id)) as summary
 from users u
 left join orders o on o.user_id = u.id
 group by u.id
+```
+
+```ts
+// Params
+void
+// Returns
+{ summary: { name: string; orders: number } }[]
 ```
 
 **Aggregates over no rows**
@@ -491,10 +500,26 @@ Postgres 16+ `JSON_OBJECTAGG(tag : cost)` and `json[b]_object_agg_{strict,unique
 
 A JSON Schema `CHECK`'s type reaches the column wherever you use it as it is. That includes views, subqueries, built JSON, whole rows and parameters written to it.
 
+Postgres:
+
 ```sql
 insert into events (kind, payload)
 values (:kind, :payload)
 returning id
+```
+
+```ts
+// Params
+{
+  kind: "click" | "key";
+  payload: {
+    x?: number | bigint;
+    y?: number | bigint;
+    code?: string;
+  };
+}
+// Returns
+{ id: Id<bigint, "public.events.id"> }
 ```
 
 **Keys read from the column**
@@ -502,6 +527,7 @@ returning id
 A key read with `->` or `->>` and a literal key is typed by the schema. It's non-null where the schema requires the key:
 
 ```sql
+-- Schema
 create extension if not exists pg_jsonschema;
 
 create table events (
@@ -517,18 +543,36 @@ create table events (
 );
 ```
 
+Postgres:
+
 ```sql
 select payload ->> 'kind' as kind, payload -> 'x' as x
 from events
+```
+
+```ts
+// Params
+void
+// Returns
+{ kind: "click" | "key"; x: number | null }[]
 ```
 
 **Where it doesn't**
 
 Most other uses are typed `Json`, such as another expression on the column or a column under a `union`.
 
+Postgres:
+
 ```sql
 select payload || '{"seen": true}' as merged, to_jsonb(kind) as k
 from events
+```
+
+```ts
+// Params
+void
+// Returns
+{ merged: Json; k: Json }[]
 ```
 
 **Changing a JSON Schema check**
@@ -555,6 +599,8 @@ The inferred types stay the same. Switching an existing column to a domain rewri
 
 JSON built in a `with` query or subquery keeps its type when selected, nested, or defaulted with `coalesce(…, '[]')`. Through a `union`, or a `*` over a join that merges columns with `using`, it becomes `Json`.
 
+Postgres:
+
 ```sql
 with totals as (
   select user_id, jsonb_agg(total) as totals
@@ -566,15 +612,31 @@ from users u
 join totals t on t.user_id = u.id
 ```
 
+```ts
+// Params
+void
+// Returns
+{ name: string; totals: string[] }[]
+```
+
 **Through a `case`**
 
 A `case` whose one branch builds JSON and whose other branches are `null` keeps that branch's type, and is nullable.
+
+Postgres:
 
 ```sql
 select case when total > 100
   then jsonb_build_object('id', id)
 end as big_order
 from orders
+```
+
+```ts
+// Params
+void
+// Returns
+{ big_order: { id: number } | null }[]
 ```
 
 Reylo reads these JSON Schema validators, each by the keywords and draft it enforces:
@@ -903,19 +965,41 @@ A parameter accepts `null` in two places. Such a parameter is optional in `.run(
 
 A cast to `nullable(type)` makes the parameter that type or `null`.
 
+Postgres:
+
 ```sql
 select id, name
 from users
 where role = coalesce(:role::nullable(user_role), role)
 ```
 
+```ts
+// Params
+{ role?: "admin" | "member" | null }
+// Returns
+{ id: Id<number, "public.users.id">; name: string }[]
+```
+
 **Written to a nullable column**
 
 Written directly into a column that accepts `NULL`, with no cast. A column accepts it unless it's `NOT NULL`, its domain is `not null`, or a `check (… is not null)` covers it. It also refuses `NULL` when passing `NULL` makes a `NOT NULL` generated column `NULL`, like `nu + 1`.
 
+Postgres:
+
 ```sql
 insert into orders (user_id, total, ships_on)
 values (:user_id, :total, :ships_on)
+```
+
+```ts
+// Params
+{
+  user_id: Id<number, "public.users.id">;
+  total: string;
+  ships_on?: string | null;
+}
+// Returns
+void
 ```
 
 Any other cast sets the parameter's whole type, so `:email::text` never accepts `null`. Neither `coalesce` nor a null test makes a parameter nullable. A `nullable(…)` parameter written to a column that refuses `null` is an error.
@@ -1355,6 +1439,8 @@ Each of these is one statement in place of code around one.
 
 To write each column only where it's still null, use `coalesce` in one statement. Two callers can't overwrite each other, and `returning` says what the row holds now:
 
+Postgres:
+
 ```sql
 update orders
 set ships_on = coalesce(ships_on, :ships_on::date),
@@ -1363,9 +1449,26 @@ where id = :id and (ships_on is null or receipt is null)
 returning id, ships_on, receipt
 ```
 
+```ts
+// Params
+{
+  ships_on: string;
+  receipt: Uint8Array;
+  id: Id<number | bigint | string, "public.orders.id">;
+}
+// Returns
+{
+  id: Id<bigint, "public.orders.id">;
+  ships_on: string;
+  receipt: Uint8Array;
+} | null
+```
+
 ### Buckets with no gaps
 
 To count by day with a row for each empty day, join a `generate_series` to the counts:
+
+Postgres:
 
 ```sql
 select
@@ -1380,6 +1483,13 @@ left join orders o
   on o.placed_at >= day and o.placed_at < day + '1 day'
 group by day
 order by day
+```
+
+```ts
+// Params
+{ from: string; to: string }
+// Returns
+{ day: string; orders: number }[]
 ```
 
 ### An enum's labels as a type

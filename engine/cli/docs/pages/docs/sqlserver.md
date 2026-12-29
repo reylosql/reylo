@@ -276,9 +276,38 @@ A parameter accepts `null` in two places. Such a parameter is optional in `.run(
 
 A cast to `nullable(type)` makes the parameter that type or `null`. Read it into a variable to filter only when a value is given:
 
+SQL Server:
+
+```sql
+declare @e nvarchar(255) = @email::nullable(nvarchar(255));
+
+select id, name from users where @e is null or email = @e
+```
+
+```ts
+// Params
+{ email?: string | null }
+// Returns
+{ id: number; name: string }[]
+```
+
 **Written to a nullable column**
 
 A parameter written directly into a nullable column in an `insert` or `update` accepts `null` with no cast:
+
+SQL Server:
+
+```sql
+insert into orders (user_id, total, ships_on)
+values (@user_id, @total, @ships_on)
+```
+
+```ts
+// Params
+{ user_id: number; total: string; ships_on?: string | null }
+// Returns
+void
+```
 
 Any other cast sets the parameter's whole type, so `@email::nvarchar(255)` never accepts `null`. Null tests, `isnull`, and `coalesce` don't make a parameter nullable.
 

@@ -108,6 +108,21 @@ where name like concat('%', :q::text, '%')
 { id: number; name: string }[]
 ```
 
+SQL Server:
+
+```sql
+select id, name
+from users
+where name like concat('%', @q::text, '%')
+```
+
+```ts
+// Params
+{ q: string }
+// Returns
+{ id: number; name: string }[]
+```
+
 Where nothing gives a parameter a type:
 
 **When a parameter's type cannot be inferred**
@@ -215,7 +230,7 @@ Syntax and compiled SQL vary by database:
 | Database | Syntax | Compiled SQL |
 | --- | --- | --- |
 | Postgres | `:p::json('{…}')`, `:p::jsonb('{…}')` | `$1::json`, `$1::jsonb` |
-| MySQL, MariaDB | `:p::json('{…}')` | `cast(? as json)` (MySQL), `JSON_COMPACT(?)` (MariaDB) |
+| MySQL | `:p::json('{…}')` | `cast(? as json)` |
 | SQLite | `:p::json('{…}')` | `?` |
 | SQL Server | `@p::json('{…}')` | `CAST(@p_1 AS nvarchar(max))` |
 | ClickHouse | Not supported | Use typed parameters like `{p:String}` |
