@@ -30,11 +30,8 @@ type InsertProfilesProfile struct {
 	X   string `json:"-,"`
 }
 
-// InsertProfilesProfile2 is the object in the column profile.
-type InsertProfilesProfile2 struct {
-	X姓名 string `json:"姓名"`
-	X   string `json:"-,"`
-}
+// InsertProfilesProfile2 is the object in the column profile, the same type as InsertProfilesProfile.
+type InsertProfilesProfile2 = InsertProfilesProfile
 
 // Run runs the statement and returns every row.
 func (q InsertProfilesQuery) Run(ctx context.Context, db DBTX) ([]InsertProfilesRow, error) {

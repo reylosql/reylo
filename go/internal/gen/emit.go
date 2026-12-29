@@ -421,6 +421,10 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 		field = use("reyloOrEmpty", field)
 	}
 	switch {
+	case t.Kind == "json" && strings.TrimPrefix(goType, "*") != "json.RawMessage" && nullable:
+		return use("reyloJSONOrNull", field)
+	case t.Kind == "json" && strings.TrimPrefix(goType, "*") != "json.RawMessage":
+		return use("reyloJSONArg", field)
 	case t.Kind == "json" && nullable:
 		return use("reyloRawOrNull", field)
 	case t.Kind == "json":

@@ -211,7 +211,7 @@ func TestOtherKeys(t *testing.T) {
 	schema := json.RawMessage(`{"type":"object","additionalProperties":{"type":"object","properties":{"at":{"type":"string"}},"required":["at"],"additionalProperties":false},"required":["id"],"properties":{"id":{"type":"string"},"additional_properties":{"type":"boolean"}}}`)
 	d := Descriptor{Result: &Table{Cardinality: "one", Columns: []Slot{{Name: "doc", Type: &Type{Kind: "json", Schema: schema}}}}}
 	d.Dialect.Name = "postgres"
-	files, err := Generate(pgx, "db", []string{"r.sql"}, []Descriptor{d})
+	files, err := Generate(pgx, Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
 	if err != nil {
 		t.Fatal(err)
 	}
