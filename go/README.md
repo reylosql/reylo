@@ -106,6 +106,7 @@ Inside a JSON document, a value uses the JSON representation its database writes
 - **SQLite's `DATE`, `DATETIME`, `TIMESTAMP`, `BOOLEAN`, `UUID`, and `NUMERIC` columns** use `json.RawMessage`, since each may hold a number or text. Cast one in the statement to give it a type, as `cast(placed_on as text)` for a `string`.
 - **Floats that may be NaN or infinite** use `JSONFloat`, which reads and writes Postgres's `"NaN"` and `"Infinity"`.
 - **Postgres `bytea`** uses `JSONBytes`, which reads and writes its `\x` hex.
+- **Binary members of `::row(…)` and `::rows(…)`** on MySQL and SQLite use `JSONBytes` too. A `[]byte` can be assigned to one directly.
 - **Enums**, including Postgres enum columns, use a `string` type declared beside the statement. Each type is named after its key, such as `UserWithPostsRole`.
 
 Both `::row(…)` and `::rows(…)` parameters bind as JSON with these types. A nil value sends NULL when nullable, or omits a `?` key for its default. On MySQL, `go-sql` stops at those keys since omitting them needs per-call SQL.

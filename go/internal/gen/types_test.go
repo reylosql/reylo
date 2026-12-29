@@ -130,6 +130,24 @@ func TestInDocument(t *testing.T) {
 	}
 }
 
+// TestRowParameterBytesMember types a row parameter's binary member as bytes that write the text its
+// statement decodes: hex on MySQL and SQLite, bytea's own on Postgres.
+func TestRowParameterBytesMember(t *testing.T) {
+	for _, c := range []struct {
+		target        target
+		dialect, uses string
+	}{{sqlLib, "mysql", "JSONBytesHex"}, {sqlLib, "sqlite", "JSONBytesHex"}, {pgx, "postgres", "JSONBytes"}} {
+		p := newPkg("db", c.target)
+		p.dialect = c.dialect
+		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+		at := place{name: "files", where: "parameter :files", param: true}
+		row := &Type{Kind: "array", Element: &Slot{Type: &Type{Kind: "struct", Fields: []Slot{{Name: "body", Type: &Type{Kind: "bytes"}}, {Name: "note", Type: &Type{Kind: "bytes"}, Nullable: true}}}}}
+		if _, err := m.goType(row, at); err != nil || !p.uses[c.uses] || !strings.Contains(m.file.decls[0], "Body JSONBytes") || !strings.Contains(m.file.decls[0], "Note *JSONBytes") {
+			t.Errorf("%s: %v %v\n%s", c.dialect, err, p.uses, m.file.decls)
+		}
+	}
+}
+
 // TestRowParameterBitMember types a MySQL row parameter's BIT member as the integer its bits
 // make, which MySQL reads into the BIT from JSON, a BIT(1) as a truth value; a BIT a document holds
 // is the base64 text MySQL writes there.

@@ -9,7 +9,7 @@ import (
 	"iter"
 )
 
-const insertUsersRowsSQL = `insert into users ("email", "name", "bio") SELECT "reylo.e".value ->> '$."email"', "reylo.e".value ->> '$."name"', "reylo.e".value ->> '$."bio"' FROM json_each(?) AS "reylo.e" WHERE true ORDER BY "reylo.e".key returning id`
+const insertUsersRowsSQL = `insert into users ("email", "name", "bio", "avatar") SELECT "reylo.e".value ->> '$."email"', "reylo.e".value ->> '$."name"', "reylo.e".value ->> '$."bio"', unhex("reylo.e".value ->> '$."avatar"') FROM json_each(?) AS "reylo.e" WHERE true ORDER BY "reylo.e".key returning id`
 
 // InsertUsersRowsQuery is the statement in insert_users_rows.sql, with its parameters.
 type InsertUsersRowsQuery struct {
@@ -23,9 +23,10 @@ type InsertUsersRowsRow struct {
 
 // InsertUsersRowsUser is each element of the parameter :users.
 type InsertUsersRowsUser struct {
-	Email string  `json:"email"`
-	Name  string  `json:"name"`
-	Bio   *string `json:"bio"`
+	Email  string     `json:"email"`
+	Name   string     `json:"name"`
+	Bio    *string    `json:"bio"`
+	Avatar *JSONBytes `json:"avatar"`
 }
 
 // Run runs the statement and returns every row.

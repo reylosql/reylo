@@ -1,6 +1,7 @@
 package mysqlcheck
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -106,9 +107,15 @@ func mysqlRun(t *testing.T, dsn string) {
 		t.Fatalf("born %v %v", born, err)
 	}
 	// A rows parameter binds as the JSON MySQL's JSON_TABLE reads.
-	bulkBio := "bulk"
-	if n, err := (mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: "c@x", Name: "Cy", Bio: &bulkBio}, {Email: "d@x", Name: "Di"}}}).Run(ctx, db); err != nil || n != 2 {
+	bulkBio, bulkAvatar := "bulk", mysqldb.JSONBytes{0, 0xff, 0xaa}
+	if n, err := (mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: "c@x", Name: "Cy", Bio: &bulkBio, Avatar: &bulkAvatar}, {Email: "d@x", Name: "Di"}}}).Run(ctx, db); err != nil || n != 2 {
 		t.Fatalf("insert rows: %d %v", n, err)
+	}
+	for email, want := range map[string][]byte{"c@x": bulkAvatar, "d@x": nil} {
+		var avatar []byte
+		if err := db.QueryRowContext(ctx, "select avatar from users where email = ?", email).Scan(&avatar); err != nil || !bytes.Equal(avatar, want) || (avatar == nil) != (want == nil) {
+			t.Fatalf("%s's avatar was written as %x %v, want %x", email, avatar, err, want)
+		}
 	}
 	if n, err := (mysqldb.InsertUsersRowsQuery{}).Run(ctx, db); err != nil || n != 0 {
 		t.Fatalf("insert no rows: %d %v", n, err)
