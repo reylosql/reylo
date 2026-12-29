@@ -732,15 +732,17 @@ fn qualified(alias: &str, column: &str) -> String {
 
 /// An operand of a SQLite AND, written so that no release drops the other one. The parser drops what
 /// stands beside an operand it reads as false: a written `0`, and from 3.52 a written value's
-/// `IS NULL`. Where that names an aggregate's only outer column, or on libSQL's 3.47 is itself an
-/// aggregate, the aggregate belongs to another query on one release than on the next, and the
-/// statement returns other rows. No release drops anything beside a comparison.
+/// `IS NULL`, whatever test for NULL is made of that in turn. Where that names an aggregate's only
+/// outer column, or before 3.50 is itself an aggregate, the aggregate belongs to another query on one
+/// release than on the next, and the statement returns other rows. No release drops anything beside
+/// a comparison, so a written value and its tests for NULL are compared with 1.
 fn kept(operand: String) -> String {
-    let read_as_false = match operand.strip_suffix(" IS NULL") {
-        Some(value) => value.parse::<f64>().is_ok() || value.strip_prefix('X').unwrap_or(value).strip_prefix('\'').and_then(|v| v.strip_suffix('\'')).is_some_and(|v| !v.contains('\'')),
-        None => operand == "0",
-    };
-    if read_as_false { format!("({operand}) = 1") } else { operand }
+    let mut value = operand.as_str();
+    while let Some(tested) = value.strip_suffix(" IS NULL").or_else(|| value.strip_suffix(" IS NOT NULL")) {
+        value = tested;
+    }
+    let quoted = value.strip_prefix('X').unwrap_or(value).strip_prefix('\'').and_then(|v| v.strip_suffix('\''));
+    if value.parse::<f64>().is_ok() || quoted.is_some_and(|v| !v.contains('\'')) { format!("({operand}) = 1") } else { operand }
 }
 
 /// Fills `{0}`, `{1}`… of a template.
@@ -2017,7 +2019,7 @@ mod tests {
         }
         let outer = |operand: &str| read(format!("SELECT (SELECT count(t.a AND {operand}) FROM (SELECT 1)) FROM t"));
         let aggregate = |operand: &str| read(format!("SELECT count(*) AND {operand} FROM e"));
-        for operand in ["0", "7 IS NULL", "-2.5 IS NULL", "'' IS NULL", "'b,c' IS NULL", "X'0102' IS NULL"] {
+        for operand in ["0", "7 IS NULL", "-2.5 IS NULL", "'' IS NULL", "'b,c' IS NULL", "X'0102' IS NULL", "7 IS NULL IS NULL", "'a' IS NOT NULL IS NULL"] {
             let [a, b] = if operand == "0" { aggregate(operand) } else { outer(operand) };
             assert_ne!(a, b, "{operand}: both releases read it alike, so it needs no other form");
             let written = kept(operand.to_string());
@@ -2025,7 +2027,7 @@ mod tests {
                 assert_eq!((a.len(), &a), (1, &b), "{written}");
             }
         }
-        for operand in ["1", "NULL IS NULL", "a1.c0 IS NULL", "'a' IS NOT NULL", "('a' || 'b') IS NULL", "'a' = 'b' IS NULL"] {
+        for operand in ["NULL IS NULL", "a1.c0 IS NULL", "a1.c0 IS NOT NULL IS NULL", "('a' || 'b') IS NULL", "'a' = 'b' IS NULL"] {
             assert_eq!(kept(operand.to_string()), operand);
         }
     }
