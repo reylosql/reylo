@@ -15672,9 +15672,9 @@ fn a_projects_own_table_comes_and_goes_beside_prisma_8s() {
         p.exec(&format!("{app}{PRISMA_8}")).await;
         assert_eq!(p.run(async |o, log| reylo_migrate::init(o, &[], log).await).await, 0, "{}", p.peek());
         let own = format!("{app} create schema prisma; create table prisma.accounts (id integer primary key);");
-        for (schema, tables) in [(&own[..], 5), (app, 4), (&own[..], 5)] {
+        for (schema, drop, tables) in [(&own[..], &[][..], 5), (app, &["prisma.accounts"], 4), (&own[..], &[], 5)] {
             p.schema(schema);
-            assert_eq!(p.db_push_with(&push(&["prisma.accounts"], &[], false)).await, 0, "{}", p.peek());
+            assert_eq!(p.db_push_with(&push(drop, &[], false)).await, 0, "{}", p.peek());
             assert_eq!(p.rows("select 1 from pg_tables where schemaname = 'prisma'").await.len(), tables);
         }
         p.exec("drop table prisma.accounts").await;
