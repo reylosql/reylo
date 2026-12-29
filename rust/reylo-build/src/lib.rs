@@ -239,6 +239,11 @@ impl Enabled {
         Enabled(self.0 | other.0)
     }
 
+    #[cfg(feature = "analyze")]
+    fn and(self, other: Enabled) -> Enabled {
+        Enabled(self.0 & other.0)
+    }
+
     /// The crates that hold one kind of value, the one a module prefers first, as sqlx's own macros
     /// prefer `rust_decimal` and `ipnetwork`.
     const DATES: &'static [&'static str] = &["jiff", "chrono", "time"];

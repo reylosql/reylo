@@ -193,29 +193,45 @@ fn package_in<'m>(metadata: &'m Value, manifest: &Path) -> Option<&'m Value> {
 /// How long a manifest's features are kept: rust-analyzer's macro server outlives an edit to one.
 const OWN_TTL: Duration = Duration::from_secs(10);
 
+/// The crates a manifest turns on in `reylo`, and those it may: through one of the package's own
+/// features, whose state no macro is told, or for some build targets.
+#[derive(Clone, Copy, Default)]
+struct Asked {
+    known: Enabled,
+    possible: Enabled,
+}
+
+impl Asked {
+    /// The crates turned on, without a family whose crate one of those it may turn on would change: one
+    /// the build has `on`, since what no crate in the build turned on, this one didn't.
+    fn settled(self, on: Enabled) -> Enabled {
+        self.known.settled(self.possible.and(on))
+    }
+}
+
 /// What a package's own manifest says of the crates its macros use.
 #[derive(Clone, Default)]
 pub struct Own {
-    normal: Enabled,
-    development: Enabled,
+    normal: Asked,
+    development: Asked,
     /// The manifests that say so, the package's and its workspace's, for Cargo to watch: it doesn't count
     /// the features a package asks of a dependency among the package's own inputs.
     pub manifests: Vec<PathBuf>,
 }
 
 impl Own {
-    /// The crates the manifest turns on for the code in `file`. A family is left out where the manifest
-    /// alone doesn't settle its crate: one of the package's own features, whose state no macro is told, or
-    /// its build target would change it.
-    pub fn features(&self, package: &Path, file: Option<&Path>) -> Enabled {
+    /// The crates the manifest turns on for the code in `file`, in a build that has `on`. A family is left
+    /// out where the manifest alone doesn't settle its crate ([`Asked::settled`]).
+    pub fn features(&self, package: &Path, file: Option<&Path>, on: Enabled) -> Enabled {
+        let (normal, development) = (self.normal.settled(on), self.development.settled(on));
         let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let file = file.map(real).and_then(|f| f.strip_prefix(real(package)).ok()?.iter().next()?.to_str().map(String::from));
         match file.as_deref() {
-            Some("tests" | "benches" | "examples") => self.development,
+            Some("tests" | "benches" | "examples") => development,
             // Built with the build-dependencies' features, which are read for no statement here.
             Some("build.rs") => Enabled::default(),
             // A unit test in src/ may name a crate only the dev-dependencies turn on.
-            _ => self.normal.filled(self.development),
+            _ => normal.filled(development),
         }
     }
 }
@@ -236,20 +252,20 @@ pub fn own(package: &Path) -> Own {
 
 fn read_own(manifest: &Path) -> Option<Own> {
     let metadata = cargo_metadata(manifest)?;
-    let (normal, development) = settled_features(package_in(&metadata, manifest)?);
+    let (normal, development) = asked_features(package_in(&metadata, manifest)?);
     let root = metadata["workspace_root"].as_str().map(|root| Path::new(root).join("Cargo.toml"));
     let mut manifests = vec![manifest.to_path_buf()];
     manifests.extend(root.filter(|root| root.canonicalize().ok() != manifest.canonicalize().ok()));
     Some(Own { normal, development, manifests })
 }
 
-fn settled_features(own: &Value) -> (Enabled, Enabled) {
+fn asked_features(own: &Value) -> (Asked, Asked) {
     let reylo: Vec<&Value> = own["dependencies"].as_array().into_iter().flatten().filter(|d| d["name"] == "reylo" && d["kind"] != "build").collect();
     let forwarded = forwarded_features(own, &reylo);
     // Without the platform, which cargo would have to be asked for beside the build it is running.
     let (normal, development) = declared_features(own, false, reylo, None);
-    let settle = |target: TargetFeatures| target.known.settled(target.possible.unwrap_or_default().or(forwarded));
-    (settle(normal), settle(development))
+    let asked = |target: TargetFeatures| Asked { known: target.known, possible: target.possible.unwrap_or_default().or(forwarded) };
+    (asked(normal), asked(development))
 }
 
 /// `cargo metadata` of the workspace `manifest` is in, without its dependencies' own: the cargo
@@ -275,9 +291,10 @@ mod tests {
 
     /// What a macro in `file` uses in a crate whose manifest is `own`, in a build whose crates turn on `build`.
     fn used_in(file: &str, own: &serde_json::Value, build: &[&str]) -> Features {
-        let (normal, development) = settled_features(own);
+        let (normal, development) = asked_features(own);
         let own = Own { normal, development, manifests: Vec::new() };
-        Enabled::named(build).features(own.features(Path::new("/app"), Some(&Path::new("/app").join(file))))
+        let on = Enabled::named(build);
+        on.features(own.features(Path::new("/app"), Some(&Path::new("/app").join(file)), on))
     }
 
     fn used(own: &serde_json::Value, build: &[&str]) -> Features {
@@ -303,7 +320,7 @@ mod tests {
         // A crate that turns on none of a family takes what the build has, as before.
         assert!(used(&package(&["postgres"], none), ALL).jiff);
         // No manifest to read, as outside Cargo.
-        assert!(Enabled::named(ALL).features(Own::default().features(Path::new("/app"), None)).jiff);
+        assert!(Enabled::named(ALL).features(Own::default().features(Path::new("/app"), None, Enabled::named(ALL))).jiff);
         // One crate of each family is nothing to settle, so no manifest is read.
         assert!(Enabled::named(ALL).ambiguous() && !Enabled::named(&["jiff", "bigdecimal", "ipnet", "uuid"]).ambiguous());
     }
@@ -314,6 +331,10 @@ mod tests {
         let optional = package(&["chrono"], serde_json::json!({ "jiff": ["reylo/jiff"] }));
         assert!(used(&optional, &["jiff", "chrono"]).jiff);
         assert_eq!(used(&optional, &["chrono"]).options.dates, Some(Dates::Chrono));
+        // One no crate in the build turned on is off, so it unsettles nothing.
+        let modern = package(&["time"], serde_json::json!({ "modern": ["reylo/jiff"] }));
+        assert_eq!(used(&modern, &["time", "chrono"]).options.dates, Some(Dates::Time));
+        assert!(used(&modern, ALL).jiff);
         // One that could not change the crate used leaves it settled, and so does a default one.
         assert!(used(&package(&["jiff"], serde_json::json!({ "legacy": ["reylo/chrono"] })), ALL).jiff);
         assert_eq!(used(&package(&["postgres"], serde_json::json!({ "default": ["db"], "db": ["reylo/chrono"] })), ALL).options.dates, Some(Dates::Chrono));

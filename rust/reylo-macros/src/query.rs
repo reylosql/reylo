@@ -240,7 +240,7 @@ fn features(span: proc_macro2::Span) -> Features {
     let on = enabled();
     let Some(own) = own() else { return on.features(on) };
     let krate = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default();
-    on.features(own.features(std::path::Path::new(&krate), span.unwrap().local_file().as_deref()))
+    on.features(own.features(std::path::Path::new(&krate), span.unwrap().local_file().as_deref(), on))
 }
 
 pub(crate) fn reflect(attr: TokenStream, item: TokenStream) -> TokenStream {
