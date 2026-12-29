@@ -107,6 +107,7 @@ export class Session {
   /** The engine of the project's database, or why there is none, which an analysis reports. */
   #engine!: Engine | MissingEngine;
   #engineFingerprint!: string;
+  #emitter!: string;
   readonly #idle: number;
   /** Where the project was resolved from, the directory of the file it was resolved for, and with what environment, for `#reread`. */
   readonly #dir: string;
@@ -117,6 +118,8 @@ export class Session {
   #io: Promise<Io> | undefined;
   /** The URL the connection opens: the project's, until a command in `direct_url` gives a fresh one. */
   #url: string | undefined;
+  /** Whether a refused login had `direct_url`'s command run again, whose output the project resolves with from then on. */
+  urlAsked = false;
   #busy = 0;
   #live: Promise<void> | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
@@ -145,6 +148,7 @@ export class Session {
     this.project = project;
     this.#url = project.url;
     this.#engineFingerprint = engine instanceof MissingEngine ? "unknown" : engine.cache;
+    this.#emitter = engine instanceof MissingEngine ? "unknown" : engine.program;
   }
 
   /**
@@ -214,6 +218,24 @@ export class Session {
   async emit(input: object, computeMarks = false): Promise<EmittedModule> {
     if (this.#engine instanceof MissingEngine) throw this.#engine;
     return this.#engine.emit(input, computeMarks);
+  }
+
+  /**
+   * The module `reylo/.cache/modules/` keeps of the file `input` names, where the same `reylo` wrote it
+   * from the same `input`, and what keeps another in its place. The input is all a module is written
+   * from, so a new analysis, statement or setting is another input, and nothing else outdates one.
+   */
+  keptModule(input: { source: string }): { module?: EmittedModule; keep(module: EmittedModule): void } {
+    const file = join(this.project.cache, "modules", `${sha256(input.source).slice(0, 32)}.json`);
+    const from = JSON.stringify([this.#emitter, input]);
+    // One checksum of the input and the module, so that a damaged file is no more a match than another input's.
+    const sum = ({ code, libraries }: EmittedModule) => sha256(JSON.stringify([from, code, libraries]));
+    const keep = (module: EmittedModule) => void writeCache(this.project.cache, file, JSON.stringify({ sum: sum(module), code: module.code, libraries: module.libraries }) + "\n");
+    try {
+      const kept = JSON.parse(readFileSync(file, "utf8")) as EmittedModule & { sum: string };
+      if (kept.sum === sum(kept)) return { module: kept, keep };
+    } catch {}
+    return { keep };
   }
 
   /**
@@ -776,6 +798,7 @@ export class Session {
    */
   #freshUrl(e: unknown): string | undefined {
     if (!refusedLogin(e)) return undefined;
+    this.urlAsked = true;
     const fresh = this.project.refreshUrl?.();
     if (fresh === undefined || fresh === this.#url) return undefined;
     this.#url = fresh;
