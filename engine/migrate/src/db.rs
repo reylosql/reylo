@@ -1586,11 +1586,26 @@ pub fn with_database(url: &str, name: &str) -> String {
 /// host and port, the database, and the settings of its query that say where a connection goes
 /// (`host`, `hostaddr`, `port`, `dbname`, `database`, `user` and `options`, by which a server or a
 /// pooler may send one URL somewhere another of the same host and database isn't), as written; no
-/// password, token or other setting. Whatever is before the last `@` ahead of the query is taken for
-/// the login, or where none stands there, the first one after it, as a password holding a `?` would
-/// leave it: hiding too much shows no secret, and a login that may hold a password's `/` or `?` shows
-/// no user. A SQLite file's URL holds none, and is shown whole: an `@` in it is part of the file's name.
+/// password, token or other setting. A SQLite file's URL holds none, and is shown whole: an `@` in it
+/// is part of the file's name.
+///
+/// It is for a URL no connection has been opened through, which may be mistyped: whatever is before the
+/// last `@` ahead of the query is taken for the login, or where none stands there, the first one after
+/// it, as a password holding a `?` would leave it: hiding too much shows no secret, and a login that may
+/// hold a password's `/` or `?` shows no user. Where an `@` past the first `/` may be the password's or
+/// the database's, it shows nothing past the scheme. [`connected_url`] shows a URL that connected.
 pub fn shown_url(url: &str) -> String {
+    heading_url(url, false)
+}
+
+/// [`shown_url`] of a URL a connection has been opened through, which leaves no doubt of its parts: the
+/// server its driver read took the login its driver read ([`host_start`]), so an `@` past those is the
+/// database's.
+pub fn connected_url(url: &str) -> String {
+    heading_url(url, true)
+}
+
+fn heading_url(url: &str, connected: bool) -> String {
     const ROUTING: [&str; 7] = ["host", "hostaddr", "port", "dbname", "database", "user", "options"];
     // A SQL Server connection, in either spelling, as the engine shows it.
     if matches!(crate::Dialect::of_url(url), Ok(crate::Dialect::Sqlserver)) {
@@ -1605,10 +1620,18 @@ pub fn shown_url(url: &str) -> String {
     // An `@` past a `?` but before the query's first setting ends a login whose password holds the
     // `?`, and shows nothing past its scheme.
     let first_setting = rest.get(before_query.len() + 1..).map(|q| &q[..q.find(['=', '&']).unwrap_or(q.len())]);
-    if first_setting.is_some_and(|s| s.contains('@')) {
+    if !connected && first_setting.is_some_and(|s| s.contains('@')) {
         return format!("{scheme}://…");
     }
     let (user, rest) = match before_query.rfind('@') {
+        _ if connected => {
+            let start = host_start(rest);
+            let user = rest[..start.saturating_sub(1)].split(':').next().unwrap_or_default();
+            (if user.contains('#') { "" } else { user }, &rest[start..])
+        }
+        // A `/` ahead of the last `@` is a password's only where what stands before it is no host and
+        // port. Anything else may be a host, and the `@` its database's.
+        Some(at) if rest[..at].split_once('/').is_some_and(|(authority, _)| authority.contains('@') || !looks_like_login(authority)) => return format!("{scheme}://…"),
         Some(at) => {
             let login = &rest[..at];
             let user = login.split(':').next().unwrap_or_default();
@@ -3771,6 +3794,21 @@ mod url_tests {
         assert_eq!(shown_url("postgres://admin:20261209?Zq@host/app"), "postgres://…");
         assert_eq!(shown_url("postgres://u:x@LongSecretTail?z@host/app"), "postgres://…");
         assert_eq!(shown_url("sqlserver://h:1433;database=app;user=a@b;password=S3cret"), "sqlserver://…");
+        // An @ past the first / may be a database's or a password's until the URL has connected.
+        for (url, connected) in [
+            ("postgres://app:pw@localhost:57433/shop@pr-1", "postgres://app@localhost:57433/shop@pr-1"),
+            ("mysql://app:pw@localhost:57434/billing@pr-1", "mysql://app@localhost:57434/billing@pr-1"),
+            ("postgres://localhost:57434/shop@pr-1", "postgres://localhost:57434/shop@pr-1"),
+            ("postgres://localhost/shop@pr-1?options=a@b", "postgres://localhost/shop@pr-1?options=a@b"),
+        ] {
+            assert_eq!((shown_url(url).split_once("://").unwrap().1, connected_url(url).as_str()), ("…", connected));
+        }
+        assert_eq!(shown_url("postgres://u:x@Long/Secret@host/app"), "postgres://…");
+        // Any other URL is shown alike before and after.
+        for url in ["postgres://app:pw@localhost:57434/shop%40pr-1", "postgres://u:p@ss@host/app", "postgres://u@/app?host=/var/run/postgresql&port=5433", "postgres://host/db?user=me@tenant&password=S3cret", "postgres://[::1]:5432/app?application_name=ci@main", "mysql://h/app#frag?database=x", "sqlite://team@prod.db", "Server=h;Password=S3cret"] {
+            assert_eq!(connected_url(url), shown_url(url));
+        }
+        assert_eq!(connected_url("postgres://app:pw@localhost:57434/shop%40pr-1"), "postgres://app@localhost:57434/shop%40pr-1");
         // An ADO.NET connection string shows its server, database and user, and no password.
         assert_eq!(shown_url("Server=tcp:h,1433;Initial Catalog=app;User ID=sa;Password=S3cret;Encrypt=true"), "Server=h,1433;Database=app;User ID=sa");
         assert_eq!(shown_url("Server=h;Password=S3cret;Bogus=1"), "Server=h");
