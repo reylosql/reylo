@@ -18,7 +18,7 @@ func readDeclared(slots []Slot, param bool) {
 			continue
 		}
 		if d := declaredType(t, param); d != nil {
-			d.Label = t.Label
+			d.Label, d.declared = t.Label, true
 			slots[i].Type = d
 			continue
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -177,15 +178,21 @@ func orders(t *testing.T, ctx context.Context, db *sql.DB) {
 	if rows, err := (sqlitedb.PaidOrdersQuery{Paid: true, Code: "A1", Since: "2026-01-01"}).Run(ctx, db); err != nil || len(rows) != 1 || !rows[0].Latest.Equal(at.Truncate(24*time.Hour)) {
 		t.Fatalf("paid orders %v %v", rows, err)
 	}
-	// A UUID may be stored as its bytes, and a truth value as any number but 0.
-	if _, err := db.ExecContext(ctx, "update orders set ref = ?, gift = 2 where id = ?", id[:], a.ID); err != nil {
-		t.Fatal(err)
-	}
-	if r, err := (sqlitedb.GetOrderQuery{ID: a.ID}).Run(ctx, db); err != nil || r.Ref != id || !*r.Gift {
-		t.Fatalf("a UUID's bytes %+v %v", r, err)
+	// A UUID may be stored as its bytes or in braces, a truth value as any number above 0, and a real
+	// may be infinite.
+	for _, ref := range []any{id[:], "{" + id.String() + "}"} {
+		if _, err := db.ExecContext(ctx, "update orders set ref = ?, gift = 2, total = 9e999 where id = ?", ref, a.ID); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := (sqlitedb.GetOrderQuery{ID: a.ID}).Run(ctx, db); err != nil || r.Ref != id || !*r.Gift || !math.IsInf(r.Total, 1) {
+			t.Fatalf("ref %v: %+v %v", ref, r, err)
+		}
 	}
 	// A value of another kind is an error that names the column.
-	for _, set := range []string{"quantity = 'many'", "quantity = 1.5", "total = 'free'", "paid = 'perhaps'", "label = 'text'", "ref = 'no-uuid'", "ref = 7", "placed_on = 'someday'", "placed_on = ''", "shipped_at = 'later'", "updated_at = 1767323045"} {
+	for _, set := range []string{
+		"quantity = 'many'", "quantity = 1.5", "quantity = x'3432'", "total = 'free'", "total = '0x1p+4'", "total = 'NaN'", "total = x'31'", "paid = 'perhaps'", "label = 'text'",
+		"ref = 'no-uuid'", "ref = 7", "ref = 'x" + id.String() + "y'", "placed_on = 'someday'", "placed_on = ''", "shipped_at = 'later'", "updated_at = 1767323045", "updated_at = '2026-01-02 m=later'",
+	} {
 		if _, err := db.ExecContext(ctx, "update orders set quantity = 1, total = 1, paid = 1, label = x'00', ref = ?, placed_on = '2026-01-02', shipped_at = null, updated_at = null where id = ?", id.String(), a.ID); err != nil {
 			t.Fatal(err)
 		}

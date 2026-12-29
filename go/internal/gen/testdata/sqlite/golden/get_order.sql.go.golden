@@ -47,7 +47,7 @@ func (q GetOrderQuery) Run(ctx context.Context, db DBTX) (*GetOrderRow, error) {
 }
 
 func scanGetOrderRow(rows *sql.Rows) (r GetOrderRow, err error) {
-	if err = rows.Scan(&r.ID, &r.UserID, reyloScanInto(&r.Code, reyloText), &r.Quantity, &r.Total, reyloScanInto(&r.Paid, reyloSQLiteBool), reyloScanIntoNull(&r.Gift, reyloSQLiteBool), reyloScanOrNil(&r.Label, reyloSQLiteBlob), reyloScanInto(&r.Ref, reyloSQLiteUUID), reyloScanInto(&r.PlacedOn, reyloSQLiteTime), reyloScanIntoNull(&r.ShippedAt, reyloSQLiteTime), reyloScanIntoNull(&r.UpdatedAt, reyloSQLiteTime), &r.Price); err != nil {
+	if err = rows.Scan(&r.ID, reyloScanInto(&r.UserID, reyloSQLiteStored[int64]), reyloScanInto(&r.Code, reyloText), reyloScanIntoNull(&r.Quantity, reyloSQLiteStored[int64]), reyloScanInto(&r.Total, reyloSQLiteStored[float64]), reyloScanInto(&r.Paid, reyloSQLiteBool), reyloScanIntoNull(&r.Gift, reyloSQLiteBool), reyloScanOrNil(&r.Label, reyloSQLiteBlob), reyloScanInto(&r.Ref, reyloSQLiteUUID), reyloScanInto(&r.PlacedOn, reyloSQLiteTime), reyloScanIntoNull(&r.ShippedAt, reyloSQLiteTime), reyloScanIntoNull(&r.UpdatedAt, reyloSQLiteTime), &r.Price); err != nil {
 		err = fmt.Errorf("get_order.sql: %w", err)
 	}
 	return

@@ -87,16 +87,31 @@ func reyloSQLiteTime(src any) (time.Time, error) {
 		}
 		return v, nil
 	case string:
-		// The fourth is how modernc.org/sqlite writes a time.Time, with the monotonic clock's reading after it.
-		s, _, _ := strings.Cut(v, " m=")
-		for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999999Z07:00", "2006-01-02 15:04:05.999999999", "2006-01-02 15:04:05.999999999 -0700 MST", "2006-01-02T15:04:05.999999999", "2006-01-02", "2006-01-02 15:04", "2006-01-02T15:04"} {
-			if t, err := time.Parse(layout, s); err == nil {
+		for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999999Z07:00", "2006-01-02 15:04:05.999999999", "2006-01-02T15:04:05.999999999", "2006-01-02", "2006-01-02 15:04", "2006-01-02T15:04"} {
+			if t, err := time.Parse(layout, v); err == nil {
+				return t, nil
+			}
+		}
+		// How modernc.org/sqlite writes a time.Time: its String, which ends in the monotonic clock's
+		// reading where it has one.
+		if s, clock, _ := strings.Cut(v, " m="); strings.Trim(clock, "+-.0123456789") == "" {
+			if t, err := time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", s); err == nil {
 				return t, nil
 			}
 		}
 		return time.Time{}, fmt.Errorf("reylo: can't read %q as a date", v)
 	}
 	return time.Time{}, fmt.Errorf("reylo: a column declared a date holds %v, a %T: cast it in the statement to what it holds", src, src)
+}
+`},
+	"reyloSQLiteStored": {imports: []string{"fmt"}, src: `// reyloSQLiteStored reads a column declared an integer or a real, which can hold text or bytes too.
+// database/sql would parse those by Go's own rules, 0x1p+4 as 16.
+func reyloSQLiteStored[T int64 | float64](src any) (T, error) {
+	v, ok := src.(T)
+	if !ok {
+		return v, fmt.Errorf("reylo: the column holds %v, a %T where %T was expected", src, src, v)
+	}
+	return v, nil
 }
 `},
 	"reyloSQLiteBool": {imports: []string{"fmt"}, src: `// reyloSQLiteBool reads a column declared BOOLEAN, which SQLite stores as an integer: any but 0 is true,
@@ -111,18 +126,20 @@ func reyloSQLiteBool(src any) (bool, error) {
 	return false, fmt.Errorf("reylo: the driver gave %T where a BOOLEAN was expected", src)
 }
 `},
-	"reyloSQLiteUUID": {imports: []string{"fmt", "github.com/google/uuid"}, src: `// reyloSQLiteUUID reads a column declared UUID, which holds its text or its 16 bytes.
+	"reyloSQLiteUUID": {imports: []string{"fmt", "github.com/google/uuid"}, needs: []string{"reyloText"}, src: `// reyloSQLiteUUID reads a column declared UUID, which holds its text or its 16 bytes.
 func reyloSQLiteUUID(src any) (uuid.UUID, error) {
-	switch v := src.(type) {
-	case []byte:
-		if len(v) == 16 {
-			return uuid.UUID(v), nil
-		}
-		return uuid.ParseBytes(v)
-	case string:
-		return uuid.Parse(v)
+	if b, ok := src.([]byte); ok && len(b) == 16 {
+		return uuid.UUID(b), nil
 	}
-	return uuid.UUID{}, fmt.Errorf("reylo: the driver gave %T where a UUID was expected", src)
+	s, err := reyloText(src)
+	if err == nil && len(s) == 38 && (s[0] != '{' || s[37] != '}') {
+		// uuid.Parse takes any two characters for the braces.
+		err = fmt.Errorf("reylo: %q is no UUID", s)
+	}
+	if err != nil {
+		return uuid.UUID{}, err
+	}
+	return uuid.Parse(s)
 }
 `},
 	"reyloSQLiteBlob": {imports: []string{"fmt"}, src: `// reyloSQLiteBlob copies the driver's bytes. A zero-length BLOB can come as a nil

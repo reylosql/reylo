@@ -80,7 +80,7 @@ Outside a `STRICT` table, a SQLite column is read as the type it's declared:
 | Declared type | Go |
 | --- | --- |
 | `INTEGER`, `BIGINT`, and any other with `INT` in its name | `int64` |
-| `TEXT`, `VARCHAR`, and any other with `CHAR`, `CLOB`, or `TEXT` | `string` |
+| `TEXT`, `VARCHAR`, and any other with `CHAR`, `CLOB`, or `TEXT` | `string`, of the bytes themselves where a row holds a `BLOB` |
 | `REAL`, `FLOAT`, `DOUBLE` | `float64` |
 | `BLOB` | `[]byte` |
 | `BOOLEAN`, `BOOL` | `bool`, false for 0 |
