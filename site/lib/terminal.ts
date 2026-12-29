@@ -6,6 +6,7 @@ import type { LanguageRegistration } from 'shiki';
  * comment; every other line is what the command printed, coloured as `reylo` paints it in a
  * terminal (engine/migrate/src/commands.rs): its marks (✓ green, ↺ and ! yellow, a » note dim whole, ✗ and its
  * heading red), the dim headings and timings, the statements `db push` ran and the commands a refusal names;
+ * a problem in a `.sql` file (engine/cli/src/problems.rs);
  * and, for other tools' output shown beside it, Next.js's ⨯ and a TypeScript error line.
  * From a `Usage:` line on, it is help, as `reylo migrate --help` paints it (engine/cli/src/main.rs):
  * bold headings, commands, flags and the dim values they take.
@@ -40,6 +41,18 @@ export const terminal: LanguageRegistration = {
     // Other tools' output, as their terminals paint it: Next.js's ⨯ red, and a TypeScript error's file cyan, its `error` red and its code dim.
     { match: '^(\\s*)(⨯)', captures: { 2: { name: 'keyword.error' } } },
     { match: '^(\\S+\\(\\d+,\\d+\\))(: )(error)( TS\\d+)(:)', captures: { 1: { name: 'reylo.cli.command' }, 3: { name: 'keyword.error' }, 4: { name: 'comment.timing' } } },
+    // A problem in a `.sql` file, as `tsc` paints an error, with its SQL's line numbers dim.
+    ...(['error', 'warning'] as const).map((kind) => {
+      const color = kind === 'error' ? 'keyword.error' : 'reylo.cli.warn';
+      return {
+        begin: `^(\\S+):(\\d+):(\\d+) - (${kind})(:)`,
+        beginCaptures: { 1: { name: 'reylo.cli.command' }, 2: { name: 'reylo.cli.warn' }, 3: { name: 'reylo.cli.warn' }, 4: { name: color }, 5: { name: 'comment.timing' } },
+        end: '^(?=[✓✗»$]|Found \\d|\\S+:\\d+:\\d+ - )',
+        patterns: [{ match: '^\\s*(\\d+|\\.\\.\\.)(?= |$)', name: 'comment.line-number' }, { match: '^\\s+(~+)$', name: color }],
+      };
+    }),
+    // The count a run of `reylo lint` ends with: each file's first line is dim.
+    { match: '(?<=\\.sql)(:\\d+)$', name: 'comment.timing' },
     { match: '^(Applying to|Pushing|Pulling from|Watching) .*$', name: 'comment.heading' },
     { match: '^(Nothing was (applied|changed)|No migration was written)\\.$', name: 'comment.outcome' },
     { match: '^Not run on this database.*$', name: 'comment.outcome' },

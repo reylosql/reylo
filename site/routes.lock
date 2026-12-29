@@ -60,6 +60,7 @@
 /docs/durable-objects
 /docs/faq
 /docs/fly
+/docs/go
 /docs/hyperdrive
 /docs/inference
 /docs/kubernetes
@@ -106,6 +107,7 @@
 /durable-objects
 /faq
 /fly
+/go
 /hosted
 /hyperdrive
 /index.md

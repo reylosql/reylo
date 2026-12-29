@@ -5,6 +5,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"fmt"
 )
 
 const userWithPostsSQL = `select u.id, json_object('name', u.name, 'posts', (select json_arrayagg(json_object('id', p.id, 'title', p.title)) from posts p where p.user_id = u.id)) as profile
@@ -44,6 +45,8 @@ func (q UserWithPostsQuery) Run(ctx context.Context, db DBTX) (*UserWithPostsRow
 }
 
 func scanUserWithPostsRow(rows *sql.Rows) (r UserWithPostsRow, err error) {
-	err = rows.Scan(&r.ID, reyloScanInto(&r.Profile, reyloParseJSON[UserWithPostsProfile]))
+	if err = rows.Scan(&r.ID, reyloScanInto(&r.Profile, reyloParseJSON[UserWithPostsProfile])); err != nil {
+		err = fmt.Errorf("user_with_posts.sql: %w", err)
+	}
 	return
 }

@@ -3,11 +3,12 @@
 //! setting, a file or a connection), which the command line prints.
 
 use crate::catalog::{catalog, difference, HISTORY_TABLE, RUN_TABLE};
-use crate::db::{shown_url, Breach, Breaks, Db, Ran, Scripts, Server};
+use crate::db::{connected_url, Breach, Breaks, Db, Ran, Scripts, Server};
 use crate::lock;
 #[cfg(feature = "cli")]
 use crate::replay::{Shadows, Step};
 use crate::sql::{atomicity_problem, changes_data, runs_alone, split_statements, unreplayable};
+use crate::terminal::Stream;
 use crate::{time, Dialect, Error};
 
 /// The time of day, as a watching command heads each run with it.
@@ -429,9 +430,8 @@ const INIT: &str = "init.sql";
 /// run time's reader (src/embedded-module.ts) is held to it by tests/migration-text-cases.json.
 static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{14})_([a-z0-9_]+)\.sql$").expect("a valid pattern"));
 
-static COLOR: AtomicBool = AtomicBool::new(false);
-
-/// Whether lines carry ANSI colors: the command line turns it on for a terminal.
+/// Whether the command's lines go to standard error ([`lines_on_stderr`]).
+static LINES_ON_STDERR: AtomicBool = AtomicBool::new(false);
 /// Whether the command runs with `--json`: each refusal it prints is kept for the JSON it ends with.
 static JSON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static REPORTED: std::sync::Mutex<Vec<Problem>> = std::sync::Mutex::new(Vec::new());
@@ -461,21 +461,40 @@ fn set_result(value: serde_json::Value) {
     }
 }
 
+/// Turns colour on or off on both streams.
 pub fn set_color(on: bool) {
-    COLOR.store(on, Ordering::Relaxed);
+    Stream::Stdout.set_color(on);
+    Stream::Stderr.set_color(on);
 }
 
-/// Whether lines carry ANSI colors.
-pub fn color() -> bool {
-    COLOR.load(Ordering::Relaxed)
+/// Says that the command's lines go to standard error, since its standard output is its result
+/// alone: they are painted for the stream they are written to.
+pub fn lines_on_stderr() {
+    LINES_ON_STDERR.store(true, Ordering::Relaxed);
 }
 
-/// Text in a terminal style, or as it is where colour is off. What each mark and colour means is in
-/// AGENTS.md, under Terminal output.
-pub fn paint(style: &str, text: &str) -> String {
-    if !COLOR.load(Ordering::Relaxed) {
-        return text.to_string();
+/// The stream the command's lines go to.
+fn log_stream() -> Stream {
+    if LINES_ON_STDERR.load(Ordering::Relaxed) {
+        Stream::Stderr
+    } else {
+        Stream::Stdout
     }
+}
+
+/// Whether the command's lines carry ANSI colors.
+pub fn color() -> bool {
+    log_stream().color()
+}
+
+/// Text in a terminal style for the command's lines, or as it is where they carry no colour. What
+/// goes to standard error beside them is painted with [`Stream::paint`].
+pub fn paint(style: &str, text: &str) -> String {
+    log_stream().paint(style, text)
+}
+
+/// Text in a terminal style. What each mark and colour means is in AGENTS.md, under Terminal output.
+pub fn styled(style: &str, text: &str) -> String {
     let code = match style {
         "red" => "31",
         "green" => "32",
@@ -484,6 +503,12 @@ pub fn paint(style: &str, text: &str) -> String {
         "cyan" => "36",
         "bold red" => "1;31",
         "bold" => "1",
+        // A problem in a statement is painted in the colours tsc prints its errors in.
+        "bright red" => "91",
+        "bright yellow" => "93",
+        "bright cyan" => "96",
+        "gray" => "90",
+        "inverse" => "7",
         // A diff's words removed and added within a line: light text on a dark red or green.
         "removed" => "38;5;217;48;5;52",
         "added" => "38;5;157;48;5;22",
@@ -5029,7 +5054,7 @@ async fn behind_problem(shadows: &mut Shadows<'_>, target: &mut Db, url: &str, r
     let writes = writes_rows(&it.sql, target.dialect());
     let problem = if writes.is_empty() || ahead.is_empty() { problem } else { problem.note(format!("The undo reverts only the schema: if {} also ran here, undo what {} wrote first, or deploy writes it again.", and_list(&writes), if writes.len() == 1 { "it" } else { "they" })) };
     let order = if ahead.is_empty() { it.name.clone() } else { format!("{names} first, and then {}", it.name) };
-    let on = shown_url(url);
+    let on = connected_url(url);
     let deploy = "reylo migrate deploy --url <url>";
     let d = target.dialect();
     match undo {
@@ -6223,7 +6248,7 @@ async fn deploy_once(db: &mut Db, opts: &Options, log: Log<'_>, applied: &mut Ve
     // A run cut off before it stored its fingerprint, with the schema as it left it: this one stores it.
     let mut runs = Runs { unread: plan.resumed.clone(), applied: Some(read), reads: opts.drift_check, ..Runs::new() };
     let started: Vec<&str> = history.iter().filter(|r| !r.applied).map(|r| r.name.as_str()).collect();
-    let mut rows = Rows::new(format!("Applying to {}", shown_url(&opts.url)), plan.pending.iter().map(|m| m.name.as_str()));
+    let mut rows = Rows::new(format!("Applying to {}", connected_url(&opts.url)), plan.pending.iter().map(|m| m.name.as_str()));
     let d = db.dialect();
     let mut code = 0;
     #[cfg(feature = "cli")]
@@ -9617,7 +9642,7 @@ pub async fn db_wipe(opts: &Options, in_ci: bool, log: Log<'_>) -> Result<i32, E
         0 => " (none had rows)".to_string(),
         n => format!(" ({n} had rows)"),
     };
-    log(&format!("{} Deleted every row of {} table{} on {}{had}", paint("green", "✓"), tables, if tables == 1 { "" } else { "s" }, shown_url(&opts.url)));
+    log(&format!("{} Deleted every row of {} table{} on {}{had}", paint("green", "✓"), tables, if tables == 1 { "" } else { "s" }, connected_url(&opts.url)));
     log(&note("The schema and migration history stay"));
     Ok(0)
 }
@@ -10174,7 +10199,7 @@ async fn history_push_locked(db: &mut Db, server: &mut Server, opts: &Options, i
     }
     let added: Vec<&Migration> = recorded.iter().filter(|f| !before.iter().any(|r| r.applied && r.name == f.name && same_statements(&r.sql, &f.sql, d))).collect();
     let taken: Vec<&HistoryRow> = before.iter().filter(|r| !recorded.iter().any(|f| f.name == r.name && same_statements(&r.sql, &f.sql, d))).collect();
-    let mut rows = Rows::new(format!("Recording on {}", shown_url(&opts.url)), added.iter().map(|f| f.name.as_str()).chain(taken.iter().map(|r| r.name.as_str())));
+    let mut rows = Rows::new(format!("Recording on {}", connected_url(&opts.url)), added.iter().map(|f| f.name.as_str()).chain(taken.iter().map(|r| r.name.as_str())));
     for f in &added {
         let data = data_statements(&f.sql, d);
         if data.is_empty() {
@@ -10240,7 +10265,7 @@ pub async fn history_pull(opts: &Options, log: Log<'_>) -> Result<i32, Error> {
     }
     let (files, _) = opts.migrations()?;
     let ran: Vec<&HistoryRow> = history.iter().filter(|r| r.applied).collect();
-    let mut rows = Rows::new(format!("Pulling from {}", shown_url(&opts.url)), ran.iter().map(|r| r.name.as_str()));
+    let mut rows = Rows::new(format!("Pulling from {}", connected_url(&opts.url)), ran.iter().map(|r| r.name.as_str()));
     for r in &ran {
         let path = opts.dir.join(&r.name);
         let what = match files.iter().find(|f| f.name == r.name) {
@@ -10344,7 +10369,7 @@ async fn status_on(db: &mut Db, opts: &Options, log: Log<'_>) -> Result<i32, Err
     let order = run_order(opts, &files);
     let pending: Vec<&Migration> = order.iter().filter(|f| !history.iter().any(|r| r.name == f.name)).collect();
     let names: Vec<&str> = history.iter().map(|r| r.name.as_str()).chain(pending.iter().map(|f| f.name.as_str())).collect();
-    let mut rows = Rows::new(format!("Migrations on {}", shown_url(&opts.url)), names.iter().copied());
+    let mut rows = Rows::new(format!("Migrations on {}", connected_url(&opts.url)), names.iter().copied());
     // The same, for --json: each migration's state, and when it was applied.
     let mut listed: Vec<serde_json::Value> = Vec::new();
     // Whether a migration this database ran no longer agrees with its file, or was cut off.
@@ -10843,7 +10868,7 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
             return Ok(1);
         }
         Ok((_, mut plan)) => {
-            log(&format!("Resetting {}", shown_url(&opts.url)));
+            log(&format!("Resetting {}", connected_url(&opts.url)));
             plan.losses.extend(lost);
             let dropped = dropped_items(&plan, &counts);
             match (dropped, had_history) {
@@ -14247,7 +14272,7 @@ async fn init_in(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<i32
     // An empty database has no history to start: the first migration is `new`'s. The lock starts
     // empty, holding the checksum of the empty schema.sql the no migrations reach, so the project
     // keeps linear history from its first migration.
-    let spinning = crate::terminal::spinner(format!("Introspecting {}", shown_url(&opts.url)));
+    let spinning = crate::terminal::spinner(format!("Introspecting {}", crate::db::shown_url(&opts.url)));
     let mut db = Db::open(opts).await?;
     // Relations of the project's a superuser out of the role's reach owns are its to give first: no
     // file the role runs makes them as they are here.
@@ -14354,7 +14379,7 @@ async fn init_in(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<i32
         }
         Err(e) => return Err(e),
     };
-    log(&format!("{} Initialized {home} from {}", paint("green", "✓"), shown_url(&opts.url)));
+    log(&format!("{} Initialized {home} from {}", paint("green", "✓"), connected_url(&opts.url)));
     log(&format!("  {home}"));
     if opts.declared.is_none() {
         log(&entry(branch(false), &file_name(&opts.schema), "this database's schema"));
@@ -14428,7 +14453,7 @@ async fn named_roles(db: &mut Db) -> Result<Vec<String>, Error> {
 #[cfg(feature = "cli")]
 pub async fn db_introspect(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<Result<String, i32>, Error> {
     there(opts)?;
-    let spinning = crate::terminal::spinner(format!("Introspecting {}", shown_url(&opts.url)));
+    let spinning = crate::terminal::spinner(format!("Introspecting {}", crate::db::shown_url(&opts.url)));
     let mut db = Db::open(opts).await?;
     let d = db.dialect();
     let mut dumped = Vec::new();
@@ -14655,7 +14680,7 @@ pub async fn dev(opts: &Options, in_ci: bool, log: Log<'_>) -> Result<i32, Error
         Ok(opened) => opened,
         Err(code) => return Ok(code),
     };
-    let result = dev_on(&mut db, &mut server, swept, opts, &format!("Applying to {}", shown_url(&opts.url)), log).await;
+    let result = dev_on(&mut db, &mut server, swept, opts, &format!("Applying to {}", connected_url(&opts.url)), log).await;
     db.close().await;
     server.close().await;
     result
@@ -16197,7 +16222,7 @@ async fn db_push_in_shadows(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Optio
             }
             Ok(Ok(done)) => done,
         };
-        log(&format!("Pushing {} to {}", opts.schema_shown(), shown_url(&opts.url)));
+        log(&format!("Pushing {} to {}", opts.schema_shown(), connected_url(&opts.url)));
         for statement in renames.iter().chain(&plan.statements) {
             statement_row(statement, log);
         }

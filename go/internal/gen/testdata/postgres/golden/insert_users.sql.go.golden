@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"fmt"
 	"iter"
 
 	"github.com/jackc/pgx/v5"
@@ -59,6 +60,8 @@ func (q InsertUsersQuery) Queue(b *pgx.Batch) *Queued[[]InsertUsersRow] {
 }
 
 func scanInsertUsersRow(row pgx.CollectableRow) (r InsertUsersRow, err error) {
-	err = row.Scan(&r.ID)
+	if err = row.Scan(&r.ID); err != nil {
+		err = fmt.Errorf("insert_users.sql: %w", err)
+	}
 	return
 }

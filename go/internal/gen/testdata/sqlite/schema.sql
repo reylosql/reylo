@@ -2,6 +2,10 @@ create table profiles (
   "姓名" text not null,
   "-" text not null
 ) strict;
+create table visits (
+  id integer primary key,
+  day date check (day is null or typeof(day) = 'text')
+);
 create table users (
   id integer primary key,
   email text not null unique,
@@ -20,3 +24,19 @@ create table posts (
   title text not null,
   body text not null
 ) strict;
+-- Not STRICT, as most tables are: a declared type says what a column is meant to hold.
+create table orders (
+  id integer primary key,
+  user_id bigint not null,
+  code varchar(20) not null,
+  quantity int,
+  total double not null,
+  paid boolean not null default false,
+  gift bool,
+  label blob,
+  ref uuid not null,
+  placed_on date not null,
+  shipped_at datetime,
+  updated_at timestamptz,
+  price numeric
+);

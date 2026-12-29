@@ -16,7 +16,7 @@ pub struct Exact<T>(pub T);
 
 // The readers the date and time decoders share, which only `chrono` and `time` call.
 #[cfg(feature = "postgres")]
-#[cfg_attr(not(any(feature = "chrono", feature = "time")), allow(dead_code, unused_macros, unused_imports))]
+#[cfg_attr(not(any(feature = "chrono", feature = "_time")), allow(dead_code, unused_macros, unused_imports))]
 mod postgres {
     use super::Exact;
     use crate::sqlx::error::BoxDynError;
@@ -193,7 +193,7 @@ pub(crate) mod chrono {
     exact!(PgTimeTz<NaiveTime, FixedOffset>, |value| decode_timetz(value.as_bytes()?)?);
 }
 
-#[cfg(all(feature = "postgres", feature = "time"))]
+#[cfg(all(feature = "postgres", feature = "_time"))]
 pub(crate) mod time {
     use super::postgres::{days, days_bytes, exact, micros, micros_bytes, out_of_range, text, time_of_day, time_of_day_bytes, timetz_bytes};
     use super::Exact;
@@ -389,8 +389,8 @@ mod mysql {
 /// is text in a form SQLite's own date functions read: `2026-10-20`, a space or a `T`, `12:00`, `:00`,
 /// a fraction, and `Z` or an offset. Anything else is an error, where sqlx's decoders read a number as
 /// seconds, and each crate's parser takes forms the others refuse (chrono, `24-10-20` as the year 24).
-#[cfg(all(feature = "sqlite", any(feature = "chrono", feature = "time", feature = "uuid")))]
-#[cfg_attr(not(any(feature = "chrono", feature = "time")), allow(dead_code, unused_macros))]
+#[cfg(all(feature = "sqlite", any(feature = "chrono", feature = "_time", feature = "uuid")))]
+#[cfg_attr(not(any(feature = "chrono", feature = "_time")), allow(dead_code, unused_macros))]
 mod sqlite {
     use super::Exact;
     use crate::sqlx::error::BoxDynError;
@@ -521,7 +521,7 @@ mod sqlite {
         exact!(NaiveDate, NaiveTime, NaiveDateTime, DateTime<Utc>);
     }
 
-    #[cfg(feature = "time")]
+    #[cfg(feature = "_time")]
     mod time {
         use super::*;
         use ::time::{Date, Duration, Month, OffsetDateTime, PrimitiveDateTime, Time};

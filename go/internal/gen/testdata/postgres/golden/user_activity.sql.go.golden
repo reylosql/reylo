@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"fmt"
 	"iter"
 
 	"github.com/jackc/pgx/v5"
@@ -49,6 +50,8 @@ func (q UserActivityQuery) Queue(b *pgx.Batch) *Queued[[]UserActivityRow] {
 }
 
 func scanUserActivityRow(row pgx.CollectableRow) (r UserActivityRow, err error) {
-	err = row.Scan(&r.ID, &r.Title)
+	if err = row.Scan(&r.ID, &r.Title); err != nil {
+		err = fmt.Errorf("user_activity.sql: %w", err)
+	}
 	return
 }

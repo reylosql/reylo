@@ -236,7 +236,7 @@ func pgxBody(m *mapper, q query, card, sqlConst string, args []string, cols []co
 				targets = append(targets, m.scan(c))
 			}
 		}
-		fmt.Fprintf(&b, "func %s(row pgx.CollectableRow) (r %s, err error) {\n\terr = row.Scan(%s)\n\treturn\n}\n", scan, rowName, strings.Join(targets, ", "))
+		b.WriteString(m.scanRow(q, "row pgx.CollectableRow", targets))
 	}
 	return b.String(), nil
 }
@@ -294,9 +294,17 @@ func sqlBody(m *mapper, q query, card, sqlConst string, args []string, cols []co
 			}
 			targets = append(targets, m.scan(c))
 		}
-		fmt.Fprintf(&b, "func %s(rows *sql.Rows) (r %s, err error) {\n\terr = rows.Scan(%s)\n\treturn\n}\n", scan, rowName, strings.Join(targets, ", "))
+		b.WriteString(m.scanRow(q, "rows *sql.Rows", targets))
 	}
 	return b.String(), nil
+}
+
+// scanRow writes the function that reads a row, given as the parameter from, into targets. A value that
+// can't be read is an error that names the statement's file, beside the column the driver names.
+func (m *mapper) scanRow(q query, from string, targets []string) string {
+	m.file.imports["fmt"] = true
+	rowName, rows := q.name+"Row", strings.Fields(from)[0]
+	return fmt.Sprintf("func scan%s(%s) (r %s, err error) {\n\tif err = %s.Scan(%s); err != nil {\n\t\terr = fmt.Errorf(%s, err)\n\t}\n\treturn\n}\n", rowName, from, rowName, rows, strings.Join(targets, ", "), strconv.Quote(strings.ReplaceAll(q.source, "%", "%%")+": %w"))
 }
 
 // scan is what a row's Scan fills for a column: the row's field where the driver's value converts
@@ -310,7 +318,7 @@ func (m *mapper) scan(c column) string {
 	}
 	m.pkg.uses[reader] = true
 	parse := reader
-	if reader == "reyloParseJSON" || reader == "reyloParseSet" {
+	if reader == "reyloParseJSON" || reader == "reyloParseSet" || reader == "reyloSQLiteStored" {
 		parse = fmt.Sprintf("%s[%s]", reader, base)
 	}
 	switch {
@@ -343,6 +351,20 @@ func (m *mapper) reader(t *Type, goType string) string {
 		return "reyloParseJSON"
 	case m.pkg.target == pgx:
 		return ""
+	case m.pkg.dialect == "sqlite" && t.Kind == "string":
+		// A driver may parse a DATE as time.Time, even the zero time on a parse
+		// failure. Scan into *string would format it as if it were the stored text.
+		return "reyloText"
+	case m.pkg.dialect == "sqlite" && t.Kind == "bytes":
+		return "reyloSQLiteBlob"
+	case m.pkg.dialect == "sqlite" && (t.Kind == "date" || t.Kind == "datetime" || t.Kind == "instant"):
+		return "reyloSQLiteTime"
+	case t.declared && t.Kind == "boolean":
+		return "reyloSQLiteBool"
+	case t.declared && (t.Kind == "integer" || t.Kind == "float"):
+		return "reyloSQLiteStored"
+	case m.pkg.dialect == "sqlite" && t.Kind == "uuid":
+		return "reyloSQLiteUUID"
 	}
 	switch t.Kind {
 	case "date", "datetime":

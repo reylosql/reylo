@@ -8,14 +8,22 @@ Run `reylo lint` to check every `.sql` statement against your dev database, for 
 ```terminal
 $ reylo lint queries
 ✓ queries/get_user.sql
-queries/latest-posts.sql:5:3: column u.emial does not exist (42703)
-    u.emial
-    ^^^^^^^
-queries/post.sql:3:25: operator does not exist: text = integer (42883)
-  join users u on u.email = p.author_id
-                          ^
 
-✗ Errors in 2 of 3 statements
+queries/latest-posts.sql:5:3 - error: column u.emial does not exist (42703)
+
+5   u.emial
+    ~~~~~~~
+
+queries/post.sql:3:25 - error: operator does not exist: text = integer (42883)
+
+3 join users u on u.email = p.author_id
+                          ~
+
+Found 2 errors in 2 files.
+
+Errors  Files
+     1  queries/latest-posts.sql:5
+     1  queries/post.sql:3
 ```
 
 ## Missing indexes
@@ -24,16 +32,25 @@ Reylo also plans each statement with `EXPLAIN` to catch unindexed filters and jo
 
 ```terminal
 $ reylo lint q
-q/calls_by_status.sql:1:20: Postgres reads every row of calls: no index serves its filter status = :status
-  select id, at from calls where status = :status
-                     ^^^^^
+q/calls_by_status.sql:1:20 - warning: Postgres reads every row of calls: no index serves its filter status = :status
+
+1 select id, at from calls where status = :status
+                     ~~~~~
+
 ✓ q/recent_calls.sql
-q/workspace_calls.sql:2:6: Postgres reads every row of workspaces: no index serves its filter name = :workspace
-  from workspaces w
-       ^^^^^^^^^^
+
+q/workspace_calls.sql:2:6 - warning: Postgres reads every row of workspaces: no index serves its filter name = :workspace
+
+2 from workspaces w
+       ~~~~~~~~~~
+
 ✓ q/workspaces.sql
 
-✗ Missing indexes: 2 of 4 statements read every row of a table
+Found 2 warnings in 2 files.
+
+Warnings  Files
+       1  q/calls_by_status.sql:1
+       1  q/workspace_calls.sql:2
 ```
 
 After adding indexes on `calls (status)` and `workspaces (name)`:
@@ -52,11 +69,12 @@ On Postgres and SQLite, Reylo also flags writes whose foreign key check scans ev
 
 ```terminal
 $ reylo lint q
-q/delete_user.sql:1:13: Postgres reads every row of children: no index serves its foreign key to users on user_id
-  delete from users where id = :id
-              ^^^^^
+q/delete_user.sql:1:13 - warning: Postgres reads every row of children: no index serves its foreign key to users on user_id
 
-✗ Missing indexes: 1 of 1 statement reads every row of a table
+1 delete from users where id = :id
+              ~~~~~
+
+Found 1 warning in q/delete_user.sql:1
 ```
 
 Missing-index warnings also appear when you hover in your editor, and in generated TypeScript doc comments. They don't fail the type check. If a table is locked for more than a second, both leave the warning out.
@@ -69,16 +87,19 @@ Pass `--watch` to check again whenever a `.sql` file is saved, added, or removed
 $ reylo lint queries --watch
 Watching queries (checks on save, Ctrl-C to stop)
 
-06:39:15
+22:37:53
 ✓ queries/get_user.sql
-queries/latest-posts.sql:5:3: column u.emial does not exist (42703)
-    u.emial
-    ^^^^^^^
+
+queries/latest-posts.sql:5:3 - error: column u.emial does not exist (42703)
+
+5   u.emial
+    ~~~~~~~
+
 ✓ queries/post.sql
 
-✗ Errors in 1 of 3 statements
+Found 1 error in queries/latest-posts.sql:5
 
-06:39:19
+22:37:58
 ✓ queries/get_user.sql
 ✓ queries/latest-posts.sql
 ✓ queries/post.sql

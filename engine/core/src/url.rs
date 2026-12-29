@@ -65,7 +65,7 @@ fn name_in(url: &str, root: &Path, textual: bool) -> Result<String, String> {
 
 /// A directory as the system spells it, as Node's `realpathSync.native` writes it: on Windows without
 /// the `\\?\` that `canonicalize` puts before a path. As given where the system cannot say.
-fn real_dir(dir: &Path) -> PathBuf {
+pub fn real_dir(dir: &Path) -> PathBuf {
     let Ok(real) = std::fs::canonicalize(dir) else { return dir.to_path_buf() };
     let text = real.to_string_lossy();
     match (text.strip_prefix(r"\\?\UNC\"), text.strip_prefix(r"\\?\")) {

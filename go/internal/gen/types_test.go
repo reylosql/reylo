@@ -131,6 +131,24 @@ func TestInDocument(t *testing.T) {
 	}
 }
 
+// TestRowParameterBytesMember types a row parameter's binary member as bytes that write the text its
+// statement decodes: hex on MySQL and SQLite, bytea's own on Postgres.
+func TestRowParameterBytesMember(t *testing.T) {
+	for _, c := range []struct {
+		target        target
+		dialect, uses string
+	}{{sqlLib, "mysql", "JSONBytesHex"}, {sqlLib, "sqlite", "JSONBytesHex"}, {pgx, "postgres", "JSONBytes"}} {
+		p := newPkg("db", c.target)
+		p.dialect = c.dialect
+		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+		at := place{name: "files", where: "parameter :files", param: true}
+		row := &Type{Kind: "array", Element: &Slot{Type: &Type{Kind: "struct", Fields: []Slot{{Name: "body", Type: &Type{Kind: "bytes"}}, {Name: "note", Type: &Type{Kind: "bytes"}, Nullable: true}}}}}
+		if _, err := m.goType(row, at); err != nil || !p.uses[c.uses] || !strings.Contains(m.file.decls[0], "Body JSONBytes") || !strings.Contains(m.file.decls[0], "Note *JSONBytes") {
+			t.Errorf("%s: %v %v\n%s", c.dialect, err, p.uses, m.file.decls)
+		}
+	}
+}
+
 // TestRowParameterBitMember types a MySQL row parameter's BIT member as the integer its bits
 // make, which MySQL reads into the BIT from JSON, a BIT(1) as a truth value; a BIT a document holds
 // is the base64 text MySQL writes there.
@@ -260,5 +278,50 @@ func TestListOfLists(t *testing.T) {
 	got, err := m.goType(&Type{Kind: "json", Schema: []byte(schema)}, place{name: "aliases", where: `column "aliases"`})
 	if err != nil || !strings.HasSuffix(got, "[][]QAlias") {
 		t.Errorf("got %q, %v", got, err)
+	}
+}
+
+// A SQLite column that isn't STRICT has the type its declaration means, or an error that names the
+// casts to what it may hold.
+func TestDeclaredTypes(t *testing.T) {
+	if err := undecided(&Type{Kind: "union", Label: "date"}, place{name: "1", where: "parameter :1", param: true}); !strings.Contains(err.Error(), "as cast(?1 as text)") {
+		t.Error(err)
+	}
+	loose := func(label string) *Type {
+		return &Type{Kind: "union", Label: label}
+	}
+	for _, c := range []struct {
+		typ           *Type
+		column, param string
+	}{
+		{loose("INTEGER"), "int64", "int64"}, {loose("unsigned big int"), "int64", "int64"}, {loose("tinyint(1)"), "int64", "int64"},
+		{loose("TEXT"), "string", "string"}, {loose("varchar(20)"), "string", "string"}, {loose("clob"), "string", "string"},
+		{loose("BLOB"), "[]byte", "[]byte"}, {loose("REAL"), "float64", "float64"}, {loose("double precision"), "float64", "float64"}, {loose("float"), "float64", "float64"},
+		{loose("BOOLEAN"), "bool", "bool"}, {loose("bool"), "bool", "bool"},
+		{loose("DATE"), "time.Time", "as cast(:x as text), or cast(:x as integer) for Unix time"}, {loose("datetime"), "time.Time", ":x is declared datetime"},
+		{loose("timestamp (3)"), "time.Time", ""}, {loose("timestamp with time zone"), "time.Time", ""}, {loose("uuid"), "uuid.UUID", "or cast(:x as blob) for its 16 bytes"},
+		{loose("TIME"), "as cast(x as text), or cast(x as integer) for Unix time", ""}, {loose("json"), "as cast(x as text), or cast(x as real) for a number", ""},
+		{loose("decimal(10,2)"), "is declared decimal(10,2), which can hold an integer, a real, text or bytes: cast it in the statement to the one it holds, as cast(x as real), or cast(x as integer) for whole numbers", ""},
+		{loose("numeric"), "or cast(x as text) for a date or other text", ""}, {loose(""), "is one of several types, by its value", ""},
+		{loose("bytea"), "as cast(x as blob)", ""}, {&Type{Kind: "string", Label: "date"}, "string", "string"}, {&Type{Kind: "string", Label: "uuid"}, "string", "string"}, {&Type{Kind: "string", Label: "TEXT"}, "string", "string"},
+	} {
+		for param, want := range map[bool]string{false: c.column, true: c.param} {
+			slots := []Slot{{Name: "x", Type: c.typ}}
+			readDeclared(slots, param)
+			p := newPkg("db", sqlLib)
+			p.dialect = "sqlite"
+			m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+			at := place{name: "x", where: `column "x"`, param: param}
+			if param {
+				at.where = "parameter :x"
+			}
+			got, err := m.goType(slots[0].Type, at)
+			if err != nil {
+				got = err.Error()
+			}
+			if err == nil && got != want || err != nil && !strings.Contains(got, want) {
+				t.Errorf("%s %s, parameter %v: %s, want %s", c.typ.Kind, c.typ.Label, param, got, want)
+			}
+		}
 	}
 }
