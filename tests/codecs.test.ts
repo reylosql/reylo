@@ -221,6 +221,8 @@ test("a codec parameter takes its codec's type alone, bound as the text or bytes
   // A SET's array binds as the Set the run time writes as MySQL's text.
   assert.deepEqual(encodeCodec("set:array", ["a", "c"], "tags", "mysql"), new Set(["a", "c"]));
   assert.equal(encodeCodec("decimal:number", 19.5, "price", "postgres"), "19.5");
+  // A number written with an exponent, which ClickHouse's decimals don't read, is its digits.
+  for (const [n, digits] of [[1e-7, "0.0000001"], [-1.25e-9, "-0.00000000125"], [1e21, "1000000000000000000000"], [1.5e22, "15000000000000000000000"]] as const) assert.equal(encodeCodec("decimal:number", n, "price", "clickhouse"), digits);
   // A Postgres numeric holds NaN and the infinities; a MySQL DECIMAL none, and MySQL reads the text NaN as 0.
   assert.equal(encodeCodec("decimal:number", NaN, "price", "postgres"), "NaN");
   for (const v of [NaN, Infinity, -Infinity]) assert.throws(() => encodeCodec("decimal:number", v, "price", "mysql"), new RegExp(`^TypeError: Parameter "price" is ${v}, which MySQL holds no value for\\.$`));
@@ -257,6 +259,9 @@ test("a codec parameter takes its codec's type alone, bound as the text or bytes
   refused("datetime", Temporal.PlainDateTime.from("2026-10-20T10:00:00.0000001"), /past the microsecond, which MySQL would round/, "mysql");
   refused("duration", Temporal.Duration.from("PT0.0000005S"), /a Temporal\.Duration past the microsecond/);
   assert.equal(encodeCodec("time", Temporal.PlainTime.from("10:00:00.123456"), "t", "postgres"), "10:00:00.123456");
+  // SQL Server keeps 100 nanoseconds, and would cut what is past them.
+  assert.equal(encodeCodec("datetime", Temporal.PlainDateTime.from("2026-10-20T10:00:00.1234567"), "at", "sqlserver"), "2026-10-20T10:00:00.1234567");
+  assert.throws(() => encodeCodec("time", Temporal.PlainTime.from("10:00:00.123456789"), "t", "sqlserver"), /^TypeError: Parameter "t" holds 10:00:00\.123456789, a Temporal\.PlainTime past 100 nanoseconds, which SQL Server would cut\. Round it first/);
 });
 
 test("a value whose class is a codec's type names its codec, and binds as a parameter of it on each database with a column of it", async () => {
@@ -435,9 +440,11 @@ test("a decimal library's class is a decimal's type at every position outside JS
   for (const [library, , type] of LIBRARIES) {
     const codecs: Codecs = { decimal: library };
     for (const [t, dialect] of [[pg("numeric"), "postgres"], [my("decimal"), "mysql"]] as const) assert.equal(leafCodec(t, dialect, codecs), `decimal:${library}`);
-    assert.equal(renderType(pg("numeric"), "postgres", codecs), `import("${library}").${type}`);
-    assert.equal(renderParamType(pg("numeric"), "postgres", false, undefined, codecs), `import("${library}").${type}`);
-    assert.equal(renderType(array(pg("numeric")), "postgres", codecs), `(import("${library}").${type} | null)[]`);
+    // bignumber.js's declarations export its class by name in only some versions and module formats.
+    const written = library === "bignumber.js" ? `import("reylo/module").Instance<typeof import("bignumber.js")>` : `import("${library}").${type}`;
+    assert.equal(renderType(pg("numeric"), "postgres", codecs), written);
+    assert.equal(renderParamType(pg("numeric"), "postgres", false, undefined, codecs), written);
+    assert.equal(renderType(array(pg("numeric")), "postgres", codecs), `(${written} | null)[]`);
     assert.deepEqual([...planLibraries({ array: { fields: { n: `decimal:${library}`, at: "instant" } } })], [library]);
   }
 });
@@ -517,7 +524,7 @@ test("run gives a decimal library's values and binds them back, on a real driver
 });
 
 test("a project whose js.codecs.decimal names a library types each decimal as its class and imports it into each module that holds one", { skip: pgLive }, async () => {
-  const own = await postgresDatabase("reylo_decimal_libs", "create table items (id int8 primary key, price numeric(30,10) not null, name text not null, fee money not null); insert into items values (1, 12345678901234567890.0123456789, 'a', 1234.5);");
+  const own = await postgresDatabase("reylo_decimal_libs", "create table items (id int8 primary key, price numeric(30,10) not null, name text not null, fee money not null); comment on column items.name is 'Not import(\"decimal.js\")'; insert into items values (1, 12345678901234567890.0123456789, 'a', 1234.5);");
   const root = (library: string, install: string[]) => {
     const dir = mkdtempSync(join(tmpdir(), "reylo-decimal-libs-"));
     writeFileSync(join(dir, "package.json"), "{}");
@@ -575,7 +582,11 @@ test("a project whose js.codecs.decimal names a library types each decimal as it
       ["big.js", ["big.js"], "js.codecs.decimal is big.js in the project file, which ships no types of its own: install @types/big.js beside it (npm install --save-dev @types/big.js)."],
     ] as const) {
       const bare = root(library, [...install]);
-      const got = (await transform(bare, { "get.sql": get }))["get.sql"]!.diagnostics;
+      // A column's comment that names the library's type asks for no install.
+      const { "get.sql": priced, "names.sql": named } = await transform(bare, { "get.sql": get, "names.sql": "select name from items" });
+      assert.match(named!.text, /Not import\("decimal\.js"\)/);
+      assert.deepEqual(named!.diagnostics, []);
+      const got = priced!.diagnostics;
       assert.deepEqual(got.map((d) => [d.messageText, d.code]), [[message, 11]]);
       await assert.rejects(sqlModule(join(bare, "get.sql"), get), (e: Error) => e.message === `${join(bare, "get.sql")}: ${message}`);
     }
@@ -912,6 +923,9 @@ test("ClickHouse: a decimal, a date and an instant take their codecs, declared, 
     await on(own.client).run(insert, { id: 2, price: 0.5, day: Temporal.PlainDate.from("2026-12-08"), at: Temporal.Instant.from("2026-12-08T10:00:00.5Z") });
     const stored = await (await own.client.query({ query: "SELECT toString(price) AS price, toString(day) AS day, toString(at) AS at FROM events WHERE id = 2", format: "JSONEachRow" })).json();
     assert.deepEqual(stored, [{ price: "0.5", day: "2026-12-08", at: "2026-12-08 10:00:00.500" }]);
+    // A small number goes in as it comes back.
+    const { query: small } = await codecModule(dir, "small", "SELECT {n:Decimal(38, 10)} AS n");
+    assert.deepEqual(await on(own.client).run(small, { n: 1e-7 }), { n: 1e-7 });
   } finally {
     for (const session of Session.opened()) await session.close();
     await own.drop();
