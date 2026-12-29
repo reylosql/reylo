@@ -228,6 +228,15 @@ fn installed(root: &Path) -> bool {
     root.ancestors().any(|d| d.join("node_modules/@tursodatabase/database").exists() || std::fs::read_to_string(d.join(".pnp.cjs")).is_ok_and(|p| p.contains("\"@tursodatabase/database\"")))
 }
 
+/// A refusal of Turso's library, with what to do where it is of a full-text index: Turso built its
+/// library without one up to 0.9.0-pre.9.
+fn unbuilt(refusal: String) -> String {
+    if refusal.contains("unknown module name") && refusal.contains("fts") {
+        return format!("{refusal}: Turso builds full-text search into its library only after 0.9.0-pre.9, so lock a later release");
+    }
+    refusal
+}
+
 /// The feature Turso's engine names as it refuses to open a file without it.
 fn feature_needed(refusal: &str) -> Option<String> {
     let (before, _) = refusal.split_once(" feature is not enabled")?;
@@ -259,17 +268,13 @@ impl Engine {
     fn load(path: &str, locked: &library::Locked, wanted: Option<&[String]>) -> Result<Engine, Error> {
         let refused = |why: String| Error::new(format!("{}. {why}", needs_turso(path)));
         let turso = api::Turso::load(locked).map_err(refused)?;
-        // A file in the MVCC journal may hold no such index, and a shadow is opened as its file was.
-        if !turso.full_text && wanted.is_none() && !mvcc(path) {
-            return Err(refused(format!("Turso built its library of {}, the release {} locks, without full-text search: lock a later release", locked.version, locked.lockfile.display())));
-        }
         let mut experimental = wanted.map_or_else(|| vec!["index_method".to_string()], <[String]>::to_vec);
         loop {
             match api::Connection::open(turso, path, &experimental) {
                 Ok(connection) => return Ok(Engine { experimental, through: Through::Library(turso, connection) }),
                 Err(e) => match feature_needed(&e).filter(|f| wanted.is_none() && !experimental.contains(f)) {
                     Some(feature) => experimental.push(feature),
-                    None => return Err(refused(format!("Turso {} couldn't open the file: {e}", locked.version))),
+                    None => return Err(refused(format!("Turso {} couldn't open the file: {}", locked.version, unbuilt(e)))),
                 },
             }
         }
@@ -309,7 +314,7 @@ impl Engine {
     async fn exec(&mut self, sql: &str) -> Result<(), Error> {
         match &mut self.through {
             Through::Node(runtime) => runtime.call(serde_json::json!({ "op": "exec", "sql": sql })).await.map(|_| ()),
-            Through::Library(_, connection) => connection.execute(sql).map_err(Error::new),
+            Through::Library(_, connection) => connection.execute(sql).map_err(|e| Error::new(unbuilt(e))),
         }
     }
 
@@ -339,8 +344,13 @@ impl Engine {
         match &mut self.through {
             Through::Node(runtime) => runtime.call(serde_json::json!({ "op": "probe", "sql": sql })).await.map(|_| ()),
             Through::Library(turso, _) => {
-                let features = self.experimental.iter().map(String::as_str).chain(["views", "strict", "generated_columns", "without_rowid", "custom_types"]).map(String::from).collect::<Vec<_>>();
-                let mut probe = api::Connection::open(*turso, ":memory:", &features).map_err(Error::new)?;
+                let mut features: Vec<String> = self.experimental.iter().map(String::as_str).chain(["views", "strict", "generated_columns", "without_rowid", "custom_types"]).map(String::from).collect();
+                // Custom types are none of 0.9's, which refuses to open with their flag.
+                let mut probe = api::Connection::open(*turso, ":memory:", &features).or_else(|_| {
+                    features.pop();
+                    api::Connection::open(*turso, ":memory:", &features)
+                });
+                let probe = probe.as_mut().map_err(|e| Error::new(e.clone()))?;
                 sql.iter().try_for_each(|sql| probe.execute(sql)).map_err(Error::new)
             }
         }

@@ -232,8 +232,8 @@ test("reylo migrate runs Turso's engine from the library a Go project locks", as
 
 test("reylo migrate refuses a full-text index where Turso built the locked library without it, and a release with no library", () => {
   for (const [version, why] of [
-    ["v0.9.0-pre.9", /Turso built its library of 0\.9\.0-pre\.9, the release .*go\.mod locks, without full-text search: lock a later release/],
-    ["v0.9.0-pre.10", /Turso's library v0\.9\.0-pre\.10 couldn't be fetched/],
+    ["v0.9.0-pre.9", /unknown module name.*fts.*: Turso builds full-text search into its library only after 0\.9\.0-pre\.9, so lock a later release/],
+    ["v0.9.0-pre.10", /go\.mod locks Turso 0\.9\.0-pre\.10, and Turso has published no library of that release: lock another/],
     ["v0.7.2", /go\.mod locks Turso 0\.7\.2, older than the 0\.8\.0 Reylo Migrate reads/],
   ] as const) {
     const root = goProject("reylo-migrate-turso-go-fts-", version);

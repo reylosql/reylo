@@ -64,14 +64,33 @@ pub fn locked(root: &Path) -> Result<Option<Locked>, String> {
 type Versions = fn(&str) -> Vec<String>;
 const LOCKFILES: [(&str, Versions); 4] = [("go.mod", go_mod), ("Cargo.lock", cargo_lock), ("uv.lock", python_lock), ("poetry.lock", python_lock)];
 
-/// `go.mod` requires the library's module itself, beside the driver that loads it.
+/// `go.mod` requires the library's module itself, beside the driver that loads it, unless a `replace`
+/// names another release of it. One replaced by another module, or a directory, has no release to match.
 fn go_mod(text: &str) -> Vec<String> {
-    text.lines()
-        .filter_map(|line| {
-            let mut words = line.trim().trim_start_matches("require ").split_whitespace();
-            (words.next() == Some(MODULE)).then(|| words.next()?.strip_prefix('v').map(String::from)).flatten()
-        })
-        .collect()
+    let (mut required, mut replaced) = (Vec::new(), None);
+    let mut block = "";
+    for line in text.lines() {
+        let words: Vec<&str> = line.split("//").next().unwrap_or_default().split_whitespace().collect();
+        let (directive, rest) = match &words[..] {
+            [directive, "("] => {
+                block = *directive;
+                continue;
+            }
+            [")"] => {
+                block = "";
+                continue;
+            }
+            rest if !block.is_empty() => (block, rest),
+            [directive, rest @ ..] => (*directive, rest),
+            [] => continue,
+        };
+        match (directive, rest) {
+            ("require", [MODULE, version, ..]) => required.push(*version),
+            ("replace", [MODULE, "=>", to @ ..] | [MODULE, _, "=>", to @ ..]) => replaced = Some(if let [MODULE, version] = to { vec![*version] } else { vec![] }),
+            _ => {}
+        }
+    }
+    replaced.unwrap_or(required).into_iter().filter_map(|v| v.strip_prefix('v').map(String::from)).collect()
 }
 
 /// The `turso` crate, taken from a registry or git: one taken by path has no release to match.
@@ -102,22 +121,32 @@ pub fn provide(locked: &Locked) -> Result<PathBuf, String> {
         return Ok(path);
     }
     let version = format!("v{}", locked.version);
-    let sums = fetch(&format!("https://sum.golang.org/lookup/{MODULE}@{version}")).map_err(|e| format!("Turso's library {version} couldn't be fetched: {e}"))?;
+    let sums = fetch(&format!("https://sum.golang.org/lookup/{MODULE}@{version}"))?.ok_or_else(|| format!("{} locks Turso {}, and Turso has published no library of that release: lock another", locked.lockfile.display(), locked.version))?;
     let expected = recorded(&String::from_utf8_lossy(&sums), &version).ok_or_else(|| format!("Go's checksum database has no hash of Turso's library {version}"))?;
     eprintln!("reylo: {} locks Turso {}: downloading its library once, into {}", locked.lockfile.display(), locked.version, dir.display());
-    let archive = fetch(&format!("https://proxy.golang.org/{MODULE}/@v/{version}.zip"))?;
+    let archive = fetch(&format!("https://proxy.golang.org/{MODULE}/@v/{version}.zip"))?.ok_or_else(|| format!("Go's module proxy has no Turso library {version}"))?;
     let bytes = checked(&archive, &format!("{MODULE}@{version}/{library}"), &expected)?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
     // Written beside its place, then moved there, so that a run cut off leaves no half a library.
     let partial = path.with_extension(format!("{}.partial", std::process::id()));
     std::fs::write(&partial, bytes).map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
-    std::fs::rename(&partial, &path).map_err(|e| format!("cannot move {} into place: {e}", partial.display()))?;
+    if let Err(e) = std::fs::rename(&partial, &path) {
+        let _ = std::fs::remove_file(&partial);
+        // Another run put it there first, and has it loaded, where Windows lets none replace it.
+        if !path.is_file() {
+            return Err(format!("cannot move {} into place: {e}", partial.display()));
+        }
+    }
     Ok(path)
 }
 
-fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    let mut response = ureq::get(url).call().map_err(|e| format!("cannot fetch {url}: {e}"))?;
-    response.body_mut().with_config().limit(512 * 1024 * 1024).read_to_vec().map_err(|e| format!("cannot fetch {url}: {e}"))
+/// What `url` holds, or none where its server has no such thing.
+fn fetch(url: &str) -> Result<Option<Vec<u8>>, String> {
+    match ureq::get(url).call() {
+        Ok(mut response) => response.body_mut().with_config().limit(512 * 1024 * 1024).read_to_vec().map(Some).map_err(|e| format!("cannot fetch {url}: {e}")),
+        Err(ureq::Error::StatusCode(404 | 410)) => Ok(None),
+        Err(e) => Err(format!("cannot fetch {url}: {e}")),
+    }
 }
 
 /// The hash the checksum database's record gives the module's archive at `version`.
@@ -177,7 +206,9 @@ mod tests {
     fn each_language_s_lockfile_names_the_release_of_the_engine() {
         let cases = [
             ("go.mod", "module app\n\nrequire turso.tech/database/tursogo v0.9.0-pre.9\n\nrequire (\n\tgithub.com/ebitengine/purego v0.9.1 // indirect\n\tgithub.com/tursodatabase/turso-go-platform-libs v0.9.0-pre.9 // indirect\n)\n"),
-            ("go.mod", "module app\n\nrequire github.com/tursodatabase/turso-go-platform-libs v0.9.0-pre.9\n"),
+            ("go.mod", "module app\n\nrequire github.com/tursodatabase/turso-go-platform-libs v0.9.0-pre.9\n\nexclude (\n\tgithub.com/tursodatabase/turso-go-platform-libs v0.9.0-pre.1\n)\n"),
+            ("go.mod", "require github.com/tursodatabase/turso-go-platform-libs v0.8.4 // indirect\nreplace github.com/tursodatabase/turso-go-platform-libs => github.com/tursodatabase/turso-go-platform-libs v0.9.0-pre.9\n"),
+            ("go.mod", "require github.com/tursodatabase/turso-go-platform-libs v0.8.4\nreplace (\n\tgithub.com/tursodatabase/turso-go-platform-libs v0.8.4 => github.com/tursodatabase/turso-go-platform-libs v0.9.0-pre.9\n)\n"),
             ("Cargo.lock", "version = 4\n\n[[package]]\nname = \"turso_core\"\nversion = \"0.1.0\"\nsource = \"x\"\n\n[[package]]\nname = \"turso\"\nversion = \"0.9.0-pre.9\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"),
             ("uv.lock", "version = 1\n\n[[package]]\nname = \"pyturso\"\nversion = \"0.9.0rc9\"\nsource = { registry = \"https://pypi.org/simple\" }\n"),
             ("poetry.lock", "[[package]]\nname = \"pyturso\"\nversion = \"0.9.0rc9\"\ndescription = \"\"\n"),
@@ -195,7 +226,8 @@ mod tests {
         let d = dir("nearest");
         let go = |v: &str| format!("module app\nrequire {MODULE} {v}\n");
         std::fs::write(d.join("go.mod"), go("v0.8.3")).unwrap();
-        // The crate by path, and a version that would be a path, lock nothing.
+        // The crate by path, a module replaced by a directory, and a version that would be a path lock nothing.
+        assert_eq!(go_mod(&format!("require {MODULE} v0.8.4\nreplace {MODULE} => ../libs\n")), Vec::<String>::new());
         std::fs::write(d.join("app/Cargo.lock"), "[[package]]\nname = \"turso\"\nversion = \"0.8.4\"\n").unwrap();
         std::fs::write(d.join("app/go.mod"), go("v../../0.8.4")).unwrap();
         assert_eq!(locked(&d.join("app/src")).unwrap().unwrap().version, "0.8.3");

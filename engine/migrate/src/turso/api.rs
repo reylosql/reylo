@@ -1,6 +1,8 @@
 //! The binding to Turso's C API (`sdk-kit/turso.h`), as the library of a release exports it.
 
 use super::library::{self, Locked};
+use crate::sql::split_statements;
+use crate::Dialect;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::PathBuf;
@@ -41,7 +43,6 @@ struct Api {
     database_connect: unsafe extern "C" fn(*const c_void, *mut *mut c_void, Error) -> i32,
     database_deinit: unsafe extern "C" fn(*const c_void),
     connection_prepare_single: unsafe extern "C" fn(*const c_void, *const c_char, *mut *mut c_void, Error) -> i32,
-    connection_prepare_first: unsafe extern "C" fn(*const c_void, *const c_char, *mut *mut c_void, *mut usize, Error) -> i32,
     connection_close: unsafe extern "C" fn(*const c_void, Error) -> i32,
     connection_deinit: unsafe extern "C" fn(*const c_void),
     statement_step: unsafe extern "C" fn(*const c_void, Error) -> i32,
@@ -73,7 +74,6 @@ impl Api {
             database_connect: f!("database_connect"),
             database_deinit: f!("database_deinit"),
             connection_prepare_single: f!("connection_prepare_single"),
-            connection_prepare_first: f!("connection_prepare_first"),
             connection_close: f!("connection_close"),
             connection_deinit: f!("connection_deinit"),
             statement_step: f!("statement_step"),
@@ -108,8 +108,6 @@ impl Api {
 #[derive(Clone, Copy)]
 pub struct Turso {
     api: &'static Api,
-    /// Whether it was built with full-text search, which only later releases of the library have.
-    pub full_text: bool,
 }
 
 /// Each release this process loaded, by its library's path, and keeps loaded until it ends.
@@ -129,8 +127,7 @@ impl Turso {
         // SAFETY: the library Turso published for this release, checked as it was fetched; its
         // initializers run as any library's do. It is never unloaded.
         let library: &'static libloading::Library = Box::leak(Box::new(unsafe { libloading::Library::new(&path) }.map_err(|e| format!("cannot load {}: {e}", path.display()))?));
-        let mut turso = Turso { api: Box::leak(Box::new(Api::load(library)?)), full_text: false };
-        turso.full_text = Connection::open(turso, ":memory:", &["index_method".into()])?.execute("create table t (a text); create index i on t using fts (a)").is_ok();
+        let turso = Turso { api: Box::leak(Box::new(Api::load(library)?)) };
         loaded.insert(path, turso);
         Ok(turso)
     }
@@ -287,32 +284,13 @@ impl Connection {
         Ok(Statement { api, handle })
     }
 
-    /// Runs every statement in `sql`, each to its end, as SQLite's `exec` does.
+    /// Runs every statement in `sql`, each to its end. They are split first, since Turso's engine
+    /// reads all the text it is given for each one.
     pub fn execute(&mut self, sql: &str) -> Result<(), String> {
-        let api = self.api;
-        let mut rest = sql;
-        loop {
-            let text = c_string(rest)?;
-            let mut handle = std::ptr::null_mut();
-            let mut tail = 0usize;
-            let mut error = std::ptr::null();
-            // SAFETY: a live connection, and the text for the call.
-            let status = unsafe { (api.connection_prepare_first)(self.connection, text.as_ptr(), &mut handle, &mut tail, &mut error) };
-            if status != OK {
-                return Err(api.error(status, error));
-            }
-            if handle.is_null() {
-                return Ok(());
-            }
-            let mut statement = Statement { api, handle };
-            while statement.step()? {}
-            drop(statement);
-            // The tail is a byte offset into what was given; one past nothing ends the text.
-            match rest.get(tail..) {
-                Some(next) if tail > 0 && !next.trim().is_empty() => rest = next,
-                _ => return Ok(()),
-            }
+        for statement in split_statements(sql, Dialect::Sqlite) {
+            self.run(&statement.text, &[])?;
         }
+        Ok(())
     }
 
     /// Runs one statement with its parameters bound as text, in order.
