@@ -71,6 +71,14 @@ func Run(t *testing.T, driver string) {
 		j, _ := json.Marshal(gb)
 		t.Fatalf("b: %s %v", j, err)
 	}
+	// An empty BLOB is a value, not the NULL the same column just held.
+	if _, err := db.ExecContext(ctx, "update users set avatar = x'' where id = ?", b.ID); err != nil {
+		t.Fatal(err)
+	}
+	gb, err = sqlitedb.GetUserQuery{ID: b.ID}.Run(ctx, db)
+	if err != nil || gb == nil || gb.Avatar == nil || len(gb.Avatar) != 0 {
+		t.Fatalf("empty avatar: %#v %v", gb, err)
+	}
 	list, err := sqlitedb.ListUsersQuery{}.Run(ctx, db)
 	if err != nil || len(list) != 2 {
 		t.Fatalf("list %v %v", list, err)

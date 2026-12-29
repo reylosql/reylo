@@ -351,6 +351,8 @@ func (m *mapper) reader(t *Type, goType string) string {
 		return "reyloParseJSON"
 	case m.pkg.target == pgx:
 		return ""
+	case m.pkg.dialect == "sqlite" && t.Kind == "bytes":
+		return "reyloSQLiteBlob"
 	}
 	switch t.Kind {
 	case "date", "datetime":
