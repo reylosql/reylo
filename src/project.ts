@@ -103,8 +103,8 @@ export const PROJECT_FILE = ".reylo.yaml";
 export const PROJECT_FILES = [PROJECT_FILE, ".reylo.yml"] as const;
 const DEFAULT_ENV_FILES = [".env.local", ".env"];
 
-/** The files that make a directory a project's root: a JavaScript package's, a Rust crate's or a Go module's. The engine (`MANIFESTS` in engine/native/src/project.rs) and the Go module's search (`manifests` in go/internal/gen/project.go) keep the same list, and all three are held to engine/native/src/project-cases.json. */
-export const MANIFESTS = ["package.json", "Cargo.toml", "go.mod"] as const;
+/** The files that make a directory a project's root: a JavaScript package's, a Rust crate's, a Go module's or a Blood package's. The engine (`MANIFESTS` in engine/native/src/project.rs) and the Go module's search (`manifests` in go/internal/gen/project.go) keep the same list, and all three are held to engine/native/src/project-cases.json. */
+export const MANIFESTS = ["package.json", "Cargo.toml", "go.mod", "package.blood"] as const;
 
 /** Whether `dir` holds one of `MANIFESTS`. */
 export function isPackage(dir: string): boolean {

@@ -33,7 +33,8 @@ mod lsp;
 mod matched;
 mod run_output;
 mod scans;
-mod ts_generate;
+mod blood;
+mod generate;
 mod ts_module;
 mod ts_packages;
 mod ts_pieces;
@@ -41,7 +42,6 @@ mod typescript;
 mod yaml;
 
 use reylo_engine::project::{self, Project};
-use reylo_engine_core::config::BUILTIN_GENERATORS;
 use reylo_migrate::Options;
 use std::collections::HashMap;
 use std::io::IsTerminal;
@@ -71,6 +71,11 @@ Commands:
   generate:rust-sqlx       Write queries into one Rust file for sqlx
     --out <file>           The .rs file to write
     --url <url>            Use this database instead of the project's
+  generate:blood           Write queries into one Blood module
+    --out <file>           The .blood file to write
+    --namespace <name>     Its namespace, the package's and file's by default
+    --url <url>            Use this database instead of the project's
+    --check                Fail if the file is out of date, writing nothing
   lsp                      Serve the language server for .sql files
     --dialect <name>       The dialect of files whose project names no database
     --allow-url-command    Run a $(command) in direct_url
@@ -107,14 +112,15 @@ With no -g flag, `reylo generate` runs every generator declared under
 `-- <command> [<args>...]` to run one command directly with no .reylo.yaml
 required (using DATABASE_URL or --url).
 
-A command `reylo generate:typescript ...` or `reylo generate:rust-sqlx ...` runs
-that built-in generator in its turn, with this reylo, from the project's
-directory, reading the paths in its own arguments. Every other command receives
-a one-shot NDJSON JSON-RPC 2.0 `generate` request on stdin carrying `schema` and
-analyzed `queries` (with exact-token `text` parts and `bind` order), writes its
-own files, and replies with one JSON-RPC response line on stdout. Positional
-paths or globs scope the `queries` array to matching .sql files and set
-`scoped: true`. Exits with 1 when any statement or generator fails.";
+A command `reylo generate:typescript ...`, `reylo generate:rust-sqlx ...` or
+`reylo generate:blood ...` runs that built-in generator in its turn, with this
+reylo, from the project's directory, reading the paths in its own arguments.
+Every other command receives a one-shot NDJSON JSON-RPC 2.0 `generate` request
+on stdin carrying `schema` and analyzed `queries` (with exact-token `text` parts
+and `bind` order), writes its own files, and replies with one JSON-RPC response
+line on stdout. Positional paths or globs scope the `queries` array to matching
+.sql files and set `scoped: true`. Exits with 1 when any statement or generator
+fails.";
 
 pub(crate) const RUST_SQLX_USAGE: &str = "Usage: reylo generate:rust-sqlx [<file.sql | directory | 'glob'> ...]
                       --out <file.rs> [--url <url>]
@@ -755,7 +761,7 @@ fn generate_command(args: &[String]) -> i32 {
             }
             url = Some(u.to_string());
         } else if arg == "--out" || arg == "-o" || arg.starts_with("--out=") {
-            eprintln!("reylo generate: --out is a flag of reylo generate:typescript and reylo generate:rust-sqlx; a configured generator's options go in its command in .reylo.yaml (reylo generate --help)");
+            eprintln!("reylo generate: --out is a flag of {}; a configured generator's options go in its command in .reylo.yaml (reylo generate --help)", generators::builtins("and"));
             return 2;
         } else if arg.starts_with('-') {
             eprintln!("reylo generate: unknown option {arg} (reylo generate --help)");
@@ -792,11 +798,11 @@ fn generate_command(args: &[String]) -> i32 {
 pub(crate) fn builtin_command(name: &str, args: &[String]) -> i32 {
     let command = format!("reylo generate:{name}");
     let usage = match name {
-        "typescript" => ts_generate::USAGE,
+        "typescript" => generate::USAGE,
         "rust-sqlx" => RUST_SQLX_USAGE,
+        "blood" => blood::USAGE,
         _ => {
-            let known: Vec<String> = BUILTIN_GENERATORS.iter().map(|b| format!("reylo generate:{b}")).collect();
-            eprintln!("reylo: unknown command {command}: the built-in generators are {}", known.join(" and "));
+            eprintln!("reylo: unknown command {command}: the built-in generators are {}", generators::builtins("and"));
             return 2;
         }
     };
@@ -807,15 +813,23 @@ pub(crate) fn builtin_command(name: &str, args: &[String]) -> i32 {
     let mut paths: Vec<String> = Vec::new();
     let mut out: Option<String> = None;
     let mut url: Option<String> = None;
+    let mut namespace: Option<String> = None;
+    let mut check = false;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let (flag, inline) = match arg.split_once('=') {
             Some((flag @ ("--out" | "--url"), value)) => (flag, Some(value.to_string())),
+            Some((flag @ "--namespace", value)) if name == "blood" => (flag, Some(value.to_string())),
             _ => (arg.as_str(), None),
         };
         let slot = match flag {
             "--out" | "-o" => &mut out,
             "--url" => &mut url,
+            "--namespace" if name == "blood" => &mut namespace,
+            "--check" if name == "blood" => {
+                check = true;
+                continue;
+            }
             _ if arg.starts_with('-') => {
                 eprintln!("{command}: unknown option {arg} ({command} --help)");
                 return 2;
@@ -828,14 +842,21 @@ pub(crate) fn builtin_command(name: &str, args: &[String]) -> i32 {
         match inline.or_else(|| rest.next().cloned()) {
             Some(value) if !value.is_empty() && !value.starts_with('-') => *slot = Some(value),
             _ => {
-                let what = if flag == "--url" { "a database URL" } else { "a file" };
+                let what = match flag {
+                    "--url" => "a database URL",
+                    "--namespace" => "a Blood namespace",
+                    _ => "a file",
+                };
                 eprintln!("{command}: {flag} takes {what} ({command} --help)");
                 return 2;
             }
         }
     }
     if name == "typescript" {
-        return ts_generate::run(&paths, out.as_deref(), url.as_deref());
+        return generate::run_typescript(&paths, out.as_deref(), url.as_deref());
+    }
+    if name == "blood" {
+        return blood::run(&paths, out.as_deref(), url.as_deref(), namespace.as_deref(), check);
     }
     let Some(out_file) = out else {
         eprintln!("{command}: name the file to write with --out, as --out src/queries.rs ({command} --help)");
@@ -1117,7 +1138,7 @@ mod tests {
 
     #[test]
     fn every_help_fits_80_columns() {
-        for help in [USAGE, GENERATE_USAGE, RUST_SQLX_USAGE, crate::ts_generate::USAGE, RUN_USAGE, MIGRATE_USAGE, DB_USAGE, crate::analyze::USAGE, crate::lint::USAGE, crate::lsp::USAGE, crate::agent::USAGE, crate::agent::DOCS_USAGE, crate::agent::SKILL_USAGE] {
+        for help in [USAGE, GENERATE_USAGE, RUST_SQLX_USAGE, crate::generate::USAGE, crate::blood::USAGE, RUN_USAGE, MIGRATE_USAGE, DB_USAGE, crate::analyze::USAGE, crate::lint::USAGE, crate::lsp::USAGE, crate::agent::USAGE, crate::agent::DOCS_USAGE, crate::agent::SKILL_USAGE] {
             for line in help.lines() {
                 assert!(line.chars().count() <= 80, "{line:?} is wider than 80 columns, which breaks mid-word in an 80-column terminal");
             }

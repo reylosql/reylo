@@ -1,4 +1,4 @@
-// `reylo generate:typescript` (engine/cli/src/ts_generate.rs): every .sql file the paths name as
+// `reylo generate:typescript` (engine/cli/src/generate.rs): every .sql file the paths name as
 // one TypeScript module, which type-checks with no content mapper and runs with no build step of Reylo's.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -18,10 +18,11 @@ const CLI = join(ROOT, "src", "cli.ts");
 const TSC = join(ROOT, "node_modules", "typescript", "bin", "tsc");
 const ENV = { PATH: process.env.PATH, ...(process.env.REYLO_ENGINE_PATH ? { REYLO_ENGINE_PATH: process.env.REYLO_ENGINE_PATH } : {}) };
 
-/** A package that reaches reylo through its node_modules, with `files` written in it and, where `sqlite` is given, a SQLite database its `.env` names, made by that script. */
+/** A package, of npm and of Blood, that reaches reylo through its node_modules, with `files` written in it and, where `sqlite` is given, a SQLite database its `.env` names, made by that script. */
 function project(files: Record<string, string>, options: { sqlite?: string; env?: string; drivers?: string[] } = {}): string {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-generate-")));
   writeFileSync(join(root, "package.json"), `{ "type": "module" }`);
+  writeFileSync(join(root, "package.blood"), `Package {\n    name: "app"\n}\n`);
   mkdirSync(join(root, "node_modules"));
   symlinkSync(ROOT, join(root, "node_modules", "reylo"));
   for (const driver of options.drivers ?? []) symlinkSync(join(DRIVERS, driver), join(root, "node_modules", driver));
@@ -535,9 +536,9 @@ test("reylo generate:typescript omits EXPLAIN scan notes while keeping them in t
   assert.match(offlineText, /Statement nests past the analysis depth limit\./);
 });
 
-const GENERATORS = [["generate:typescript", "src/queries.ts"], ["generate:rust-sqlx", "src/queries.rs"]] as const;
+const GENERATORS = [["generate:typescript", "src/queries.ts"], ["generate:rust-sqlx", "src/queries.rs"], ["generate:blood", "src/queries.blood"]] as const;
 
-test("both generators require a live database only when requested", () => {
+test("every built-in generator requires a live database only when requested", () => {
   const root = project({ "src/q.sql": "select id from users" }, { sqlite: SQLITE });
   const strict = { ...ENV, REYLO_REQUIRE_LIVE: "1" };
   for (const [command, out] of GENERATORS) {
@@ -615,6 +616,7 @@ test("the type check and the generators open the SQLite file the app opens, wher
     db.close();
   }
   writeFileSync(join(real, "package.json"), "{}");
+  writeFileSync(join(real, "package.blood"), `Package { name: "proj" }\n`);
   writeFileSync(join(real, "src", "q.sql"), "select * from places\n");
   // Two absolute paths, whose `..` is as each URL below writes it.
   const beside = join(base, "a", "shared.db");
@@ -767,5 +769,47 @@ test("a generators: entry whose command is a built-in runs it beside the other g
   writeFileSync(join(root, ".reylo.yaml"), "generators:\n  ts: [reylo, generate:typescipt, q, --out, queries.ts]\n");
   const typo = reylo(root, ["generate"]);
   assert.equal(typo.status, 2);
-  assert.match(typo.err, /generator `ts` runs `reylo generate:typescipt`, which is no generator: a generator that runs reylo runs reylo generate:typescript or reylo generate:rust-sqlx/);
+  assert.match(typo.err, /generator `ts` runs `reylo generate:typescipt`, which is no generator: a generator that runs reylo runs reylo generate:typescript, reylo generate:rust-sqlx or reylo generate:blood/);
+});
+
+test("reylo generate:blood writes a function for each query, over Blood's sql package", () => {
+  const files = {
+    "db/get_user.sql": "-- A user, by id.\nselect id, name, bio, kind from users where id = :id\n",
+    "db/find-users.sql": "select id from users where name = :term or bio = :term",
+    "db/rename.sql": "update users set name = :name where id = :id",
+    "db/add.sql": "insert into users (name, kind) values (:name, :kind) returning id",
+  };
+  const root = project(files, { sqlite: "create table users (id integer primary key, name text not null, bio text, kind text not null default 'free' check (kind in ('free', 'pro')))" });
+  const args = ["generate:blood", "db", "--out", "db/queries.blood"];
+  const run = reylo(root, args);
+  assert.equal(run.status, 0, run.err);
+  const text = readFileSync(join(root, "db", "queries.blood"), "utf8");
+  assert.match(text, /^\/\/ Written by `reylo generate:blood`\.\nnamespace app\.queries\n/);
+  assert.match(text, /pub struct GetUserRow \{\n    pub id: i64,\n    pub name: str,\n    pub bio: Option<str>,\n    pub kind: GetUserKind,\n\}/);
+  assert.match(text, /\/\/\/ A user, by id\.\n\/\/\/\n\/\/\/ `db\/get_user\.sql`\npub fn get_user\(p: GetUserParams\) -> Option<GetUserRow> needs \{ sql\.Db \} fails \{ sql\.Error \} \{/);
+  // SQLite's `?` is bound once for each place it is written.
+  assert.match(text, /pub fn find_users\(p: FindUsersParams\) -> Vec<FindUsersRow>[^]*?query_as<FindUsersRow>\(\[sql\.text\(p\.term\), sql\.text\(p\.term\)\]\)\?/);
+  assert.match(text, /pub fn rename\(p: RenameParams\) -> i64 [^]*?\.exec\(\[sql\.text\(p\.name\), sql\.int\(p\.id\)\]\)\?/);
+  assert.match(text, /pub fn add\(p: AddParams\) -> AddRow [^]*?returning_one<AddRow>/);
+  assert.match(text, /priv fn reylo_at\(/);
+  assert.doesNotMatch(text, /reylo_timestamp/);
+
+  // --check compares, and writes nothing.
+  assert.equal(reylo(root, [...args, "--check"]).status, 0);
+  writeFileSync(join(root, "db", "rename.sql"), "update users set name = :name");
+  const stale = reylo(root, [...args, "--check"]);
+  assert.equal(stale.status, 1);
+  assert.match(stale.err, /db\/queries\.blood: missing or out of date/);
+  assert.equal(readFileSync(join(root, "db", "queries.blood"), "utf8"), text);
+
+  // A file it did not write is left alone, and a file outside a package needs a namespace.
+  writeFileSync(join(root, "db", "queries.blood"), "namespace app.queries\n");
+  assert.match(reylo(root, args).err, /did not write this file/);
+  rmSync(join(root, "package.blood"));
+  const unnamed = reylo(root, args);
+  assert.equal(unnamed.status, 2);
+  assert.match(unnamed.err, /--namespace/);
+  const named = reylo(root, ["generate:blood", "db", "--out", "db/other.blood", "--namespace=shop.db"]);
+  assert.equal(named.status, 0, named.err);
+  assert.match(readFileSync(join(root, "db", "other.blood"), "utf8"), /\nnamespace shop\.db\n/);
 });

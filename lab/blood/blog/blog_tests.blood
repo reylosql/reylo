@@ -1,0 +1,80 @@
+namespace blog.tests
+
+// The queries of `queries/`, as `reylo generate:blood` writes them, on a live Postgres.
+priv fn url() -> str needs { std.sys.Env } { std.sys.Env.var("BLOG_URL") ?? "postgres://postgres@127.0.0.1:57310/blog" }
+
+test "a row is one, maybe one, or many, as its statement returns" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("truncate users, posts restart identity")?
+            let made = blog.queries.add_user(email: "ada@example.com", name: "Ada \"$1\" \\ é", bio: .None)?
+            assert made.id == 1
+            let .Some(user) = blog.queries.get_user(id: made.id)? else { assert false; return }
+            assert user.name == "Ada \"$1\" \\ é"
+            assert user.bio is .None
+            assert user.role == .Member
+            assert user.created_at == made.created_at
+            assert blog.queries.get_user(id: 99)? is .None
+            assert blog.queries.count_role(role: .Member)?.total == 1
+            assert blog.queries.count_role(role: .Admin)?.total == 0
+            sql.exec_script("insert into posts (user_id, title, status, tags) values (1, 'One', 'draft', array['a', null, 'b,c']), (1, 'Two', 'published', '{}')")?
+            let posts = blog.queries.posts_by_user(user_id: 1)?
+            assert posts.len() == 2
+            assert posts[0].status == .Draft
+            assert posts[0].tags == [.Some("a"), .None, .Some("b,c")]
+            assert posts[1].tags.len() == 0
+            assert blog.queries.publish_post(id: 1)? == 1
+            assert blog.queries.publish_post(id: 99)? == 0
+            // The JSON a statement builds is a struct.
+            let .Some(full) = blog.queries.user_with_posts(email: "ada@example.com")? else { assert false; return }
+            assert full.profile.role == .Member
+            assert full.posts.len() == 2
+            assert full.posts[1].title == "Two"
+            assert full.posts[0].published_at is .Some
+            assert full.posts[1].published_at is .None
+            let .Some(key) = blog.queries.author_key(author_id: 23)? else { assert false; return }
+            assert key.notes == .Some([.None])
+        }
+    }
+}
+
+test "every type reads back as it was written" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("truncate samples")?
+            let id = std.Uuid.parse("0190d8c4-5b1c-7c3e-9b1a-1d2e3f405060")?
+            let given = blog.queries.AddSampleParams {
+                id, small: -3, medium: 2147483647, real4: 0.1, real8: 0.1, flag: true, raw: [0u8, 255u8, 10u8],
+                price: decimal.Decimal.parse_exact("1234.50")?, day: std.time.parse_date("2026-12-29")?,
+                clock: std.time.utc(std.time.Timestamp { ns: 3661000001000 }).time, civil: std.time.utc(std.time.Timestamp { ns: 1000001000 }),
+                at: std.time.parse_rfc3339("2026-12-29T18:31:26.222959Z")?, roles: [.Some(.Admin), .None, .Some(.Member)],
+                counts: [.Some(1), .None], span: "1 day 02:00:00", note: .None,
+                settings: std.json.decode<std.json.Value>(r#"{"theme": "dark"}"#)?, r#test: "élan",
+            }
+            assert blog.queries.add_sample(given)? == 1
+            let .Some(row) = blog.queries.get_sample(id: id, letters: 2)? else { assert false; return }
+            assert row.id == id
+            assert row.small == -3
+            assert row.medium == 2147483647
+            assert row.real4 == given.real4
+            assert row.real8 == 0.1
+            assert row.flag
+            assert row.raw == given.raw
+            assert row.price.to_str() == "1234.50"
+            assert row.day == given.day
+            assert "${row.clock}" == "01:01:01.000001"
+            assert row.civil == given.civil
+            assert row.at == given.at
+            assert row.roles == given.roles
+            assert row.counts == given.counts
+            assert row.span == "1 day 02:00:00"
+            assert row.settings == given.settings
+            assert row.r#test == "élan"
+            assert row.start == "él"
+        }
+    }
+}

@@ -1,0 +1,153 @@
+/// Where the row's column for `slot` sits, checked against the row.
+priv fn reylo_at(r: sql.Record, map: [u32], slot: u64) -> u64 fails { sql.Error } {
+    if slot >= map.len() || map[slot].to_u64() >= r.vals.len() { fail sql.Error.Decode }
+    map[slot].to_u64()
+}
+
+/// A nullable value, read by `read` unless it is null.
+priv fn reylo_opt<T>(v: sql.Val, read: sql.Val -> T fails E) -> Option<T> fails E {
+    if v is .Null { return .None }
+    .Some(read(v)?)
+}
+
+/// The text of a value the driver hands over as Postgres writes it.
+priv fn reylo_text(v: sql.Val) -> str fails { sql.Error } {
+    let .Some(s) = v.as_str() else { fail sql.Error.Decode }
+    s.to_owned()
+}
+
+priv fn reylo_json<T: std.Json>(v: sql.Val) -> T fails { sql.Error } {
+    let s = reylo_text(v)?
+    try { std.json.decode<T>(s)? } catch { std.json.Bad { .. } => fail sql.Error.Decode }
+}
+
+priv fn reylo_uuid(v: sql.Val) -> std.Uuid fails { sql.Error } {
+    let s = reylo_text(v)?
+    try { std.Uuid.parse(s)? } catch { std.Malformed { .. } => fail sql.Error.Decode }
+}
+
+priv fn reylo_decimal(v: sql.Val) -> decimal.Decimal fails { sql.Error } {
+    let s = reylo_text(v)?
+    try { decimal.Decimal.parse_exact(s)? } catch { _ => fail sql.Error.Decode }
+}
+
+priv fn reylo_date(v: sql.Val) -> std.time.Date fails { sql.Error } {
+    let s = reylo_text(v)?
+    try { std.time.parse_date(s)? } catch { std.Malformed { .. } => fail sql.Error.Decode }
+}
+
+priv fn reylo_clock(s: str) -> std.time.TimeOfDay fails { sql.Error } {
+    try { std.time.utc(std.time.parse_rfc3339("1970-01-01T${s}Z")?).time } catch { std.Malformed { .. } => fail sql.Error.Decode }
+}
+
+priv fn reylo_time(v: sql.Val) -> std.time.TimeOfDay fails { sql.Error } {
+    let s = reylo_text(v)?
+    reylo_clock(s)?
+}
+
+/// Postgres separates a timestamp's date and time with a space.
+priv fn reylo_datetime(v: sql.Val) -> std.time.DateTime fails { sql.Error } {
+    let s = reylo_text(v)?
+    if s.len() < 19 { fail sql.Error.Decode }
+    let date = try { std.time.parse_date(s[0..10])? } catch { std.Malformed { .. } => fail sql.Error.Decode }
+    std.time.DateTime { date, time: reylo_clock(s[11..s.len()])? }
+}
+
+/// Postgres writes an offset as `+00`, `+05:30` or, before standard time, `-07:52:58`.
+priv fn reylo_timestamp(v: sql.Val) -> std.time.Timestamp fails { sql.Error } {
+    let s = reylo_text(v)?
+    let b: [u8] = s
+    let n = b.len()
+    if n < 22 { fail sql.Error.Decode }
+    let cut = n
+    for i in 19..n { if b[i] == '+' || b[i] == '-' { cut = i } }
+    if cut == n { fail sql.Error.Decode }
+    let offset: i64 = 0
+    let unit: i64 = 3600
+    let zone = s[cut + 1..n].clone()
+    for part in zone.split(":") {
+        let v = try { std.num.parse_i64(part)? } catch { _ => fail sql.Error.Decode }
+        offset += v * unit
+        unit = unit / 60
+    }
+    if b[cut] == '-' { offset = 0 - offset }
+    try {
+        let local = std.time.parse_rfc3339("${s[0..10]}T${s[11..cut]}Z")?
+        std.time.Timestamp { ns: local.ns.checked_sub(offset * 1000000000)? }
+    } catch { _ => fail sql.Error.Decode }
+}
+
+/// The elements of a one-dimensional Postgres array, each null or its text.
+priv fn reylo_elements(v: sql.Val) -> Vec<sql.Val> fails { sql.Error } {
+    let s = reylo_text(v)?
+    let b: [u8] = s
+    let n = b.len()
+    let out: Vec<sql.Val> = []
+    if n < 2 || b[0] != '{' || b[n - 1] != '}' { fail sql.Error.Decode }
+    if n == 2 { return out }
+    let i: u64 = 1
+    while i < n {
+        let item: Vec<u8> = []
+        let quoted = b[i] == '"'
+        if quoted {
+            i += 1
+            while i < n && b[i] != '"' {
+                if b[i] == '\\' { i += 1 }
+                if i >= n { fail sql.Error.Decode }
+                item.push(b[i])
+                i += 1
+            }
+            i += 1
+        } else {
+            if b[i] == '{' { fail sql.Error.Decode }
+            while i < n - 1 && b[i] != ',' {
+                item.push(b[i])
+                i += 1
+            }
+        }
+        if i >= n || (b[i] != ',' && i != n - 1) { fail sql.Error.Decode }
+        let text = try { std.bytes.to_str(item.view_of())? } catch { std.Malformed { .. } => fail sql.Error.Decode }
+        out.push(if !quoted && text == "NULL" { .Null } else { .Text(text) })
+        i += 1
+    }
+    out
+}
+
+/// An integer inside a Postgres array, which arrives as text.
+priv fn reylo_int<T: sql.FromVal>(v: sql.Val) -> T fails { sql.Error } {
+    let s = reylo_text(v)?
+    let i = try { std.num.parse_i64(s)? } catch { _ => fail sql.Error.Decode }
+    sql.FromVal.from_val(sql.int(i))?
+}
+
+/// Postgres writes `NaN` and `Infinity` in an array as it does alone.
+priv fn reylo_float<T: sql.FromVal>(v: sql.Val) -> T fails { sql.Error } {
+    let s = reylo_text(v)?
+    let f = try { std.num.parse_f64(s)? } catch { _ => fail sql.Error.Decode }
+    sql.FromVal.from_val(sql.real(f))?
+}
+
+priv fn reylo_bool(v: sql.Val) -> bool fails { sql.Error } {
+    let s = reylo_text(v)?
+    match s { "t" => true, "f" => false, _ => fail sql.Error.Decode }
+}
+
+/// Postgres reads a quoted element back exactly, whatever it holds.
+priv fn reylo_array_text(items: Vec<Option<str>>) -> str {
+    let out = "{"
+    let first = true
+    for item in items {
+        if !first { out.push(",") }
+        first = false
+        match item {
+            .None => out.push("NULL"),
+            .Some(s) => {
+                out.push("\"")
+                out.push(s.replace("\\", "\\\\").replace("\"", "\\\""))
+                out.push("\"")
+            }
+        }
+    }
+    out.push("}")
+    out
+}

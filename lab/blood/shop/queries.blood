@@ -1,0 +1,207 @@
+// Written by `reylo generate:blood`.
+namespace shop.queries
+
+pub struct AddOrderParams {
+    pub customer_id: i64,
+    pub total: f64,
+}
+
+@derive(Eq, Show)
+pub struct AddOrderRow {
+    pub id: i64,
+    pub placed_at: str,
+}
+
+impl sql.Row for AddOrderRow {
+    fn columns() -> Vec<str> { ["id", "placed_at"] }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+        AddOrderRow {
+            id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
+            placed_at: sql.FromVal.from_val(r.vals[reylo_at(r, map, 1)?])?,
+        }
+    }
+}
+
+/// `shop/queries/add_order.sql`
+pub fn add_order(p: AddOrderParams) -> AddOrderRow needs { sql.Db } fails { sql.Error } {
+    sql.frag("insert into orders (customer_id, total) values (?, ?) returning id, placed_at").prepare()?.returning_one<AddOrderRow>([sql.int(p.customer_id), sql.real(p.total)])?
+}
+
+pub struct GetCustomerParams {
+    pub id: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum GetCustomerTier {
+    Free,
+    Pro,
+}
+
+/// The value as the database has it.
+pub fn GetCustomerTier.label(v: GetCustomerTier) -> str {
+    match v {
+        .Free => "free",
+        .Pro => "pro",
+    }
+}
+
+impl sql.FromVal for GetCustomerTier {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        let .Some(s) = v.as_str() else { fail sql.Error.Decode }
+        match s {
+            "free" => .Free,
+            "pro" => .Pro,
+            _ => fail sql.Error.Decode,
+        }
+    }
+}
+
+impl sql.ToVal for GetCustomerTier {
+    fn to_val(v: Self) -> sql.Val fails { sql.Error } { sql.text(v.label()) }
+}
+
+@derive(Eq, Show)
+pub struct GetCustomerRow {
+    pub id: i64,
+    pub email: str,
+    pub name: str,
+    pub tier: GetCustomerTier,
+    pub avatar: Option<Vec<u8>>,
+}
+
+impl sql.Row for GetCustomerRow {
+    fn columns() -> Vec<str> { ["id", "email", "name", "tier", "avatar"] }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+        GetCustomerRow {
+            id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
+            email: sql.FromVal.from_val(r.vals[reylo_at(r, map, 1)?])?,
+            name: sql.FromVal.from_val(r.vals[reylo_at(r, map, 2)?])?,
+            tier: sql.FromVal.from_val(r.vals[reylo_at(r, map, 3)?])?,
+            avatar: sql.FromVal.from_val(r.vals[reylo_at(r, map, 4)?])?,
+        }
+    }
+}
+
+/// `shop/queries/get_customer.sql`
+pub fn get_customer(p: GetCustomerParams) -> Option<GetCustomerRow> needs { sql.Db } fails { sql.Error } {
+    sql.frag("select id, email, name, tier, avatar from customers where id = ?").prepare()?.query_opt<GetCustomerRow>([sql.int(p.id)])?
+}
+
+pub struct MarkPaidParams {
+    pub id: i64,
+}
+
+/// `shop/queries/mark_paid.sql`
+pub fn mark_paid(p: MarkPaidParams) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.frag("update orders set paid = 1 where id = ?").prepare()?.exec([sql.int(p.id)])?
+}
+
+@derive(Eq, Show)
+pub struct OrderTotalsRow {
+    pub name: str,
+    pub orders: i64,
+    pub total: Option<f64>,
+}
+
+impl sql.Row for OrderTotalsRow {
+    fn columns() -> Vec<str> { ["name", "orders", "total"] }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+        OrderTotalsRow {
+            name: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
+            orders: sql.FromVal.from_val(r.vals[reylo_at(r, map, 1)?])?,
+            total: sql.FromVal.from_val(r.vals[reylo_at(r, map, 2)?])?,
+        }
+    }
+}
+
+/// `shop/queries/order_totals.sql`
+pub fn order_totals() -> Vec<OrderTotalsRow> needs { sql.Db } fails { sql.Error } {
+    sql.frag(r#"select c.name, count(o.id) as orders, sum(o.total) as total
+from customers c left join orders o on o.customer_id = c.id
+group by c.id
+order by c.id"#).prepare()?.query_as<OrderTotalsRow>([])?
+}
+
+pub struct OrderWithCustomerParams {
+    pub id: i64,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum OrderWithCustomerCustomerTier {
+    @std.Json(rename: "free") Free,
+    @std.Json(rename: "pro") Pro,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OrderWithCustomerCustomer {
+    pub id: i64,
+    pub name: str,
+    pub tier: OrderWithCustomerCustomerTier,
+}
+
+@derive(Eq, Show)
+pub struct OrderWithCustomerRow {
+    pub id: i64,
+    pub total: f64,
+    pub customer: OrderWithCustomerCustomer,
+}
+
+impl sql.Row for OrderWithCustomerRow {
+    fn columns() -> Vec<str> { ["id", "total", "customer"] }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+        OrderWithCustomerRow {
+            id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
+            total: sql.FromVal.from_val(r.vals[reylo_at(r, map, 1)?])?,
+            customer: reylo_json(r.vals[reylo_at(r, map, 2)?])?,
+        }
+    }
+}
+
+/// `shop/queries/order_with_customer.sql`
+pub fn order_with_customer(p: OrderWithCustomerParams) -> Option<OrderWithCustomerRow> needs { sql.Db } fails { sql.Error } {
+    sql.frag(r#"select o.id, o.total, json_object('id', c.id, 'name', c.name, 'tier', c.tier) as customer
+from orders o join customers c on c.id = o.customer_id
+where o.id = ?"#).prepare()?.query_opt<OrderWithCustomerRow>([sql.int(p.id)])?
+}
+
+pub struct SearchCustomersParams {
+    pub term: str,
+}
+
+@derive(Eq, Show)
+pub struct SearchCustomersRow {
+    pub id: i64,
+    pub name: str,
+}
+
+impl sql.Row for SearchCustomersRow {
+    fn columns() -> Vec<str> { ["id", "name"] }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+        SearchCustomersRow {
+            id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
+            name: sql.FromVal.from_val(r.vals[reylo_at(r, map, 1)?])?,
+        }
+    }
+}
+
+/// `shop/queries/search_customers.sql`
+pub fn search_customers(p: SearchCustomersParams) -> Vec<SearchCustomersRow> needs { sql.Db } fails { sql.Error } {
+    sql.frag("select id, name from customers where name like ? or email like ? order by id").prepare()?.query_as<SearchCustomersRow>([sql.text(p.term), sql.text(p.term)])?
+}
+
+/// Where the row's column for `slot` sits, checked against the row.
+priv fn reylo_at(r: sql.Record, map: [u32], slot: u64) -> u64 fails { sql.Error } {
+    if slot >= map.len() || map[slot].to_u64() >= r.vals.len() { fail sql.Error.Decode }
+    map[slot].to_u64()
+}
+
+/// The text of a value the driver hands over as Postgres writes it.
+priv fn reylo_text(v: sql.Val) -> str fails { sql.Error } {
+    let .Some(s) = v.as_str() else { fail sql.Error.Decode }
+    s.to_owned()
+}
+
+priv fn reylo_json<T: std.Json>(v: sql.Val) -> T fails { sql.Error } {
+    let s = reylo_text(v)?
+    try { std.json.decode<T>(s)? } catch { std.json.Bad { .. } => fail sql.Error.Decode }
+}

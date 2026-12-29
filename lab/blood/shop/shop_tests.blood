@@ -1,0 +1,32 @@
+namespace shop.tests
+
+// The queries of `queries/`, as `reylo generate:blood` writes them, on Blood's own SQLite.
+priv const SCHEMA: str = r#"create table customers (id integer primary key, email text not null unique, name text not null, tier text not null default 'free' check (tier in ('free', 'pro')), avatar blob, prefs text);
+create table orders (id integer primary key, customer_id integer not null references customers (id), total real not null, paid integer not null default 0, placed_at text not null default current_timestamp);
+insert into customers (email, name, tier) values ('ada@example.com', 'Ada', 'pro'), ('bob@example.com', 'Bob', 'free');
+insert into orders (customer_id, total, paid) values (1, 19.5, 1), (1, 4.25, 0);
+"#
+
+test "SQLite queries read and write" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script(SCHEMA)?
+        let .Some(ada) = shop.queries.get_customer(id: 1)? else { assert false; return }
+        assert ada.email == "ada@example.com"
+        assert ada.tier == .Pro
+        assert ada.avatar is .None
+        assert shop.queries.get_customer(id: 9)? is .None
+        let order = shop.queries.add_order(customer_id: 2, total: 3.5)?
+        assert order.id == 3
+        assert shop.queries.mark_paid(id: order.id)? == 1
+        // A parameter written twice is bound twice.
+        let found = shop.queries.search_customers(term: "%bob%")?
+        assert found.len() == 1
+        assert found[0].name == "Bob"
+        let totals = shop.queries.order_totals()?
+        assert totals.len() == 2
+        assert totals[0].total == .Some(23.75)
+        let .Some(full) = shop.queries.order_with_customer(id: 1)? else { assert false; return }
+        assert full.customer.name == "Ada"
+        assert full.customer.tier == .Pro
+    }
+}

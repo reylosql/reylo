@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 
 /// The built-in generators, each the command `reylo generate:<name>`, which a `generators:` entry runs
 /// when its command is `[reylo, generate:<name>, ...]`.
-pub const BUILTIN_GENERATORS: &[&str] = &["typescript", "rust-sqlx"];
+pub const BUILTIN_GENERATORS: &[&str] = &["typescript", "rust-sqlx", "blood"];
 
 pub type Project = ProjectSettings<Migrate>;
 
