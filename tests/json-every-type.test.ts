@@ -175,10 +175,10 @@ const POSTGRES: Cases = {
 /** Values a statement computes. */
 const POSTGRES_COMPUTED: Readonly<Record<string, string>> = {
   more: `"int" > 1`, missing: `"int" is null`, among: `"int" in (1, 42)`, liked: `"text" like 'A%'`, there: "exists (select 1 from every y where y.n = every.n)", never: `not ("int" = 1)`,
-  half: `"int" / 2.0`, tripled: "big * 3", rooted: `sqrt(abs("int"))`, rounded: "round(numeric, 1)", widened: `"int"::bigint`, digits: "big::text", cents: "(numeric * 100)::int", year: "extract(year from date)",
+  half: `"int" / 2.0`, tripled: "big * 3", rooted: `sqrt(abs("int"))`, rounded: "round(numeric, 1)", widened: `"int"::bigint`, digits: "big::text", cents: "(1.5 * small)::int", year: "extract(year from date)",
   long: `length("text")`, loud: `upper("text")`, both_: `"text" || varchar`, filled: `coalesce("int", 0)`, filled_text: `coalesce("text", 'none')`, positive_: `nullif("int", 0)`, highest: `greatest("int", small)`,
   yesterday: "date - 1", later: `timestamptz + interval '1 day'`, day: "date_trunc('day', timestamptz)", wall: "timestamptz at time zone 'UTC'", gap: "timestamptz - timestamptz", days: "date - date",
-  sized: `case when "int" > 1 then 'big' else 'small' end`, counted: "(select count(*) from every)", one_: "1", text_: "'x'::text", yes: "true", half_: "1.5", none: "null::int", pair: `array["int", small]`, listed: `(select array_agg(x.n order by x.n) from every x)`, raw: "decode('00ff', 'hex')", key: "uuid::text::uuid", low: "lower(ints4)", from_json: "jsonb -> 'a'", from_text: "jsonb ->> 'a'",
+  sized: `case when "int" > 1 then 'big' else 'small' end`, counted: "(select count(*) from every)", all_: "count(*) over ()", most: `max("int") over ()`, nth: "row_number() over (order by n)", one_: "1", text_: "'x'::text", yes: "true", half_: "1.5", none: "null::int", pair: `array["int", small]`, listed: `(select array_agg(x.n order by x.n) from every x)`, raw: "decode('00ff', 'hex')", key: "uuid::text::uuid", low: "lower(ints4)", from_json: "jsonb -> 'a'", from_text: "jsonb ->> 'a'",
 };
 
 test("Postgres: every type on its docs page is inside JSON what it is as a column, its value and its inferred type, on postgres.js and pg", { skip: pgLive, timeout: 120_000 }, async () => {
@@ -281,7 +281,7 @@ const MYSQL: Cases = {
 };
 
 /** Values a statement computes, each by the row of the docs page it stands for. */
-const MYSQL_COMPUTED: Readonly<Record<string, string>> = { more: "num > 1", missing: "num is null", among: "num in (1, 42)", between_: "num between 1 and 50", liked: "vc like 'a%'", there: "exists (select 1 from every y where y.n = every.n)", never: "not (num = 1)", both_: "num > 1 and big > 1", yes: "true", either_: "if(num > 1, num = 42, false)", holds: "json_contains(doc_any, '1')", valid: "is_uuid(vc)", most: "max(num) over ()", kept: "coalesce(num, 0)",  ratio: "price / 3", doubled: "num * 2", year_: "year(day)", least_: "least(num, 5)", later: "greatest(at3, at0)", month_: "month(day)", picked: "case when n > 0 then tags end", shown_: "coalesce(vc, 'none')", now_: "timestamp('2026-10-20 10:00:00.5')" };
+const MYSQL_COMPUTED: Readonly<Record<string, string>> = { more: "num > 1", missing: "num is null", among: "num in (1, 42)", between_: "num between 1 and 50", liked: "vc like 'a%'", there: "exists (select 1 from every y where y.n = every.n)", never: "not (num = 1)", both_: "num > 1 and big > 1", yes: "true", either_: "if(num > 1, num = 42, false)", holds: "json_contains(doc_any, '1')", valid: "is_uuid(vc)", most: "max(num) over ()", all_: "count(*) over ()", kept: "coalesce(num, 0)",  ratio: "price / 3", doubled: "num * 2", year_: "year(day)", least_: "least(num, 5)", later: "greatest(at3, at0)", month_: "month(day)", picked: "case when n > 0 then tags end", shown_: "coalesce(vc, 'none')", now_: "timestamp('2026-10-20 10:00:00.5')" };
 
 test("MySQL: every type on its docs page is inside JSON what it is as a column, its value and its inferred type, on mysql2 and mariadb", { skip: mysqlLive, timeout: 120_000 }, async () => {
   covers("mysql", MYSQL);
@@ -416,7 +416,7 @@ const SQLSERVER: Cases = {
 /** Values a statement computes, but a decimal's, which no driver reads exactly. */
 const SQLSERVER_COMPUTED: Readonly<Record<string, string>> = {
   more: "cast(iif(num > 1, 1, 0) as bit)", twice: "num * 2", widened: "cast(num as bigint)", halved: "dbl / 2", long: "len(vc)", loud: "upper(nvc)", both_: "concat(vc, nvc)", filled: "isnull(num, 0)", filled_text: "coalesce(vc, 'none')", none: "nullif(num, 42)",
-  yesterday: "dateadd(day, -1, day)", days: "datediff(day, day, wall)", year: "year(day)", sized: "case when num > 1 then 'big' else 'small' end", counted: "(select count(*) from every)", counted_big: "(select count_big(*) from every)", one_: "1", text_: "'x'", digits: "cast(big as varchar(20))", moved: "switchoffset(at, '+00:00')",
+  tomorrow: "dateadd(day, 1, day)", days: "datediff(day, day, wall)", year: "year(day)", sized: "case when num > 1 then 'big' else 'small' end", counted: "(select count(*) from every)", counted_big: "(select count_big(*) from every)", one_: "1", text_: "'x'", digits: "cast(big as varchar(20))", moved: "switchoffset(at, '+00:00')",
 };
 
 test("SQL Server: every type on its docs page is inside JSON what it is as a column, its value and its inferred type", { skip: sqlserverLive, timeout: 120_000 }, async () => {
