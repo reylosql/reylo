@@ -1178,8 +1178,8 @@ const LAX: &str = "lax_integer";
 /// 64-bit column's `int8`, it never holds a REAL, and a parameter beside one is an INTEGER's.
 const WIDE: &str = "wide_integer";
 
-/// A value inside a document that a column of it gives as a truth value ([`Analyzer::truth`]), one SQLite
-/// computes or a column declared BOOLEAN holds: SQLite writes it there as 1 or 0.
+/// A truth value SQLite computes, inside a document ([`Analyzer::truth`]): it writes one there as 1 or 0. One
+/// a column declared BOOLEAN holds is a `bool`, as a result column that reads it is.
 const TRUTH: &str = "truth";
 
 /// A value of an INTEGER column outside a STRICT table, or of one of its subqueries' or views', as
@@ -1385,7 +1385,7 @@ fn textual(t: &Ty) -> Ty {
 fn one_integer(types: &[&Ty]) -> Option<Ty> {
     let of = |name: &str| Some(Ty::Scalar { name: name.into() });
     let any = |name: &str| types.iter().any(|t| scalar_name(t) == Some(name));
-    if !types.iter().all(|t| is_integral(t) || scalar_name(t) == Some(LAX)) {
+    if !types.iter().all(|t| is_integral(t) || matches!(scalar_name(t), Some(LAX | TRUTH))) {
         return None;
     }
     if any("int8") { of("int8") } else if any(LAX) { of(LAX) } else { of(WIDE) }
@@ -1415,6 +1415,8 @@ fn widen(a: &Ty, b: &Ty, loosely: bool) -> Option<Ty> {
         }
         (Ty::Constant { of, .. }, other) | (other, Ty::Constant { of, .. }) => widen(of, other, loosely),
         (Ty::Scalar { .. }, Ty::Scalar { .. }) if loosely => one_integer(&[a, b]),
+        // Two of different names, or one of them of none, hold what their storage classes do.
+        (Ty::Declared { .. }, Ty::Declared { .. } | Ty::Scalar { .. }) | (Ty::Scalar { .. }, Ty::Declared { .. }) if loosely => widen(&undeclared(a), &undeclared(b), loosely),
         (Ty::Object { fields: f }, Ty::Object { fields: g }) if f.len() == g.len() => {
             // A key that holds one constant in the one and another in the other tells them apart, so a field
             // that may be null in the one alone keeps them so.
@@ -1507,7 +1509,7 @@ const PLAIN: &[&str] = &[
 /// refuses: SQLite reads it as JSONB. A value of no known storage class may be any JSON.
 fn in_json(t: &Ty) -> Ty {
     match scalar_name(t) {
-        Some("integer" | "int8" | WIDE | "real" | "text" | "numeric" | "blob" | LAX | "number") => undeclared(t),
+        Some("integer" | "int8" | WIDE | "real" | "text" | "numeric" | "blob" | LAX | "number") => t.clone(),
         _ => Ty::Unknown,
     }
 }
@@ -3365,7 +3367,8 @@ impl Analyzer<'_> {
     fn json_fact_here(&self, n: &Node, scope: &ScopeStack) -> JsonFact {
         let plain = || {
             let f = self.type_of(n, scope);
-            let ty = if self.truth(n, scope, true) { Ty::Scalar { name: TRUTH.into() } } else { in_json(&f.ty) };
+            let named = |name: &str| Ty::Scalar { name: name.into() };
+            let ty = if self.truth(n, scope, false) { named(TRUTH) } else if self.truth(n, scope, true) { named("bool") } else { in_json(&f.ty) };
             JsonFact { ty, non_null: f.non_null, carry: Carry::No }
         };
         let any = JsonFact { ty: Ty::Unknown, non_null: false, carry: Carry::Maybe };
@@ -9139,6 +9142,53 @@ mod tests {
 
     fn json_typed(sql: &str) -> String {
         shown(&analyze_ddl(sql, &json_ddl(), &Extras::default()).analysis)
+    }
+
+    #[test]
+    fn a_value_inside_a_document_has_the_type_its_column_has() {
+        let ddl = vec![
+            "create table t (id integer primary key, n integer, big bigint, wide unsigned big int, score real, name text, price decimal(10, 2), any numeric, done boolean, ok bool, day date, key uuid, at timestamptz)".to_string(),
+            "create table s (id integer primary key, n integer, r real, name text) strict".to_string(),
+            "create view v as select done, day, id > 1 as many from t".to_string(),
+        ];
+        // What a client tells a type by: its declared name, or its storage class where it has none. A blob
+        // is left out of the classes a column may hold, since no document holds one.
+        fn told(t: &Type) -> String {
+            match &t.kind {
+                Kind::Enum(e) | Kind::Literal(e) => told(&e.ty),
+                Kind::Union(u) => {
+                    let held: Vec<&Type> = u.members.iter().filter(|m| !matches!(m.kind, Kind::Bytes(_))).collect();
+                    match (held.as_slice(), t.label.as_deref()) {
+                        ([one], _) => told(one),
+                        (_, Some(name)) if is_boolean_declared(name) => "boolean".into(),
+                        (_, name) => name.unwrap_or("number").to_ascii_lowercase(),
+                    }
+                }
+                Kind::Integer(_) => "integer".into(),
+                Kind::Float(_) => "real".into(),
+                kind => kind.name().into(),
+            }
+        }
+        for (from, values) in [
+            ("t", &["id", "n", "big", "wide", "score", "name", "price", "any", "done", "ok", "day", "key", "at", "id > 1", "not done", "name like 'a%'", "exists (select 1)", "true", "coalesce(done, ok)", "coalesce(id > 1, false)", "case when n > 0 then done end", "iif(n > 0, id > 1, false)", "(select done from t limit 1)", "id + 1", "score * 2", "max(id, 2)", "coalesce(day, 'x')", "id || 'x'", "coalesce(done, 'x')"][..]),
+            ("s", &["id", "n", "r", "name", "n = 1"][..]),
+            ("v", &["done", "day", "many"][..]),
+            ("(select done, day, key, id > 1 as many from t) d", &["done", "day", "key", "many"][..]),
+            ("t group by done", &["done", "count(*)", "count(*) > 1", "sum(n)", "min(day)"][..]),
+        ] {
+            for value in values {
+                let r = analyze_ddl(&format!("select {value} as plain, json_object('v', {value}) as doc, json_array({value}) as list from {from}"), &ddl, &Extras::default());
+                assert!(r.analysis.diagnostics.is_empty(), "{value}: {:?}", r.analysis.diagnostics);
+                let [plain, doc, list] = [0, 1, 2].map(|i| &r.analysis.columns[i].ty);
+                let Kind::Json(crate::types::JsonType { content: Some(doc), .. }) = &doc.kind else { panic!("{value}: {doc:?}") };
+                let Kind::Json(crate::types::JsonType { content: Some(list), .. }) = &list.kind else { panic!("{value}: {list:?}") };
+                let (Kind::Struct(object), Kind::Tuple(array)) = (&doc.ty.kind, &list.ty.kind) else { panic!("{value}: {doc:?}, {list:?}") };
+                assert_eq!([told(&object.fields[0].ty), told(&array.elements[0].ty)], [told(plain), told(plain)], "{value} of {from}");
+            }
+        }
+        // Two types at one place are what their storage classes are.
+        let r = analyze_ddl("select case when n > 0 then json_object('v', id > 1) else json_object('v', n) end as truth, case when n > 0 then json_object('v', day) else json_object('v', key) end as names from t", &ddl, &Extras::default());
+        assert_eq!(shown(&r.analysis), "truth: { v: number | null }; names: unknown");
     }
 
     #[test]

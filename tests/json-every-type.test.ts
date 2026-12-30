@@ -65,7 +65,9 @@ async function built(root: string, name: string, sql: string): Promise<AnyQuery>
 
 /** The fields of an object type as `renderType` writes one, each by its name, `| null` and `?` aside. */
 function fieldsOf(type: string): Record<string, string> {
-  const inner = unionMembers(type).find((member) => member.startsWith("{ "))!.slice(2, -2), fields: Record<string, string> = {};
+  const object = unionMembers(type).find((member) => member.startsWith("{ "));
+  assert.ok(object !== undefined, `the type of a built object, and not ${type}`);
+  const inner = object.slice(2, -2), fields: Record<string, string> = {};
   let depth = 0, quote = false, start = 0;
   const cut = (end: number) => {
     const [, name, of] = /^("(?:[^"\\]|\\.)*"|[\w$]+)\??: ([\s\S]*)$/.exec(inner.slice(start, end))!;
@@ -204,6 +206,163 @@ test("Postgres: every type on its docs page is inside JSON what it is as a colum
     }
   } finally {
     await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+/** The two statements every database's test holds the rows of a table to: `of` gives the object of the names, and `list` an array of a value. */
+type Builders = { readonly object: (of?: (name: string) => string) => string; readonly array: (value: string) => string; readonly aggregate: (value: string) => string };
+
+/** The places a document of MySQL's and SQLite's functions holds each name of the table `every` at: whole, nested, in an array, an aggregate's, through a view, a WITH query and a branch. */
+const placesOf = (names: readonly string[], { object, array, aggregate }: Builders): Record<string, Statement> => {
+  const list = names.join(", ");
+  return {
+    built: { sql: `select ${list}, ${object()} as doc, ${array(object())} as docs from every order by n\n`, places: { object: field("doc"), array: { type: (row) => fieldsOf(row.docs!.slice(1, -1)), value: (row) => row.docs[0] } } },
+    aggregated: { sql: `select ${list}, (select ${aggregate(object((name) => `x.${name}`))} from every x where x.n = e.n) as docs from every e order by n\n`, places: { aggregate: item("docs") } },
+    viewed: { sql: `select ${list}, ${object()} as doc from seen order by n\n`, places: { view: field("doc") } },
+    through: { sql: `with c as (select * from every) select ${list}, ${object()} as doc from c order by n\n`, places: { with: field("doc") } },
+  };
+};
+
+const MYSQL: Cases = {
+  "`TINYINT`, `SMALLINT`, `MEDIUMINT`, `INT`, `YEAR`": { tiny: ["tinyint", "1", "-128"], small: ["smallint", "1", "-32768"], medium: ["mediumint", "1", "0"], num: ["int", "42", "0"], yr: ["year", "2026", "1901"] },
+  "`BIGINT`, `BIGINT UNSIGNED`, `COUNT(*)`": { big: ["bigint", "9007199254740993", "-1"], ubig: ["bigint unsigned", "18446744073709551615", "0"] },
+  "`BOOLEAN` (a `TINYINT(1)`), `BIT(1)`": { flag: ["boolean", "true", "false"], bit1: ["bit(1)", "b'1'", "b'0'"] },
+  "A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `EXISTS`, `NOT`, `AND`, `OR`": { compared: ["boolean as (num > 1)"], nulled: ["boolean as (num is null)"] },
+  "`DECIMAL`, `SUM(…)`, `AVG(…)`, `/`": { price: ["decimal(20,2)", "12.50", "123456789012345678.90"] },
+  "`FLOAT`, `DOUBLE`": { single: ["float", "1.5", "0"], dbl: ["double", "0.1", "-1e300"] },
+  "`CHAR`, `VARCHAR`, `TEXT`": { ch: ["char(5)", "'ab'", "'NaN'"], vc: ["varchar(20)", "'a\"b'", "''"], txt: ["text", "'é'", "'Infinity'"] },
+  "`ENUM`": { kind: ["enum('a','b')", "'a'", "'b'"] },
+  "`SET`": { tags: ["set('x','y','z')", "'z,x'", "''"] },
+  "`DATE`": { day: ["date", "'2026-10-20'", "'1000-01-01'"] },
+  "`DATETIME`, `TIMESTAMP`": { at0: ["datetime", "'2026-10-20 10:00:00'", "'9999-12-31 23:59:59'"], at3: ["datetime(3)", "'2026-10-20 10:00:00.120'", "'2026-10-20 10:00:00'"], at6: ["datetime(6)", "'2026-10-20 10:00:00.123456'", "'2026-10-20 10:00:00'"], stamped: ["timestamp(3) null", "'2026-10-20 10:00:00.120'", "'2026-10-20 10:00:00'"] },
+  "`TIME`": { took: ["time", "'10:00:00'", "'-838:59:59'"], took2: ["time(2)", "'10:00:00.25'", "'00:00:00'"] },
+  "`JSON`": { doc_any: ["json", "'{\"a\": 1}'", "'[]'"] },
+  "`JSON` a JSON Schema `CHECK` holds": {},
+  "`json_object(…)`, `json_array(…)`, `json_arrayagg(…)`, `json_objectagg(…)`": {},
+  "`BINARY`, `VARBINARY`, `BLOB`, `BIT` wider than 1": { bin: ["binary(4)", "'ab'", "x'00000000'"], vbin: ["varbinary(20)", "x'00ff'", "''"], blb: ["blob", "repeat(x'00ff10', 100)", "'x'"], bits: ["bit(12)", "b'101010101010'", "b'0'"] },
+  "`GEOMETRY`": { spot: ["point srid 4326", "st_srid(point(1, 2), 4326)", "st_srid(point(0.1, 0.2), 4326)"], flat: ["geometry", "point(1, 2)", "st_geomfromtext('LINESTRING(0 0,1 1)')"] },
+  "`VECTOR`": { vec: ["vector(3)", "to_vector('[1,2.5,-3]')", "to_vector('[0,0,1]')"] },
+};
+
+/** Values a statement computes, each by the row of the docs page it stands for. */
+const MYSQL_COMPUTED: Readonly<Record<string, string>> = { more: "num > 1", missing: "num is null", among: "num in (1, 42)", between_: "num between 1 and 50", liked: "vc like 'a%'", there: "exists (select 1 from every y where y.n = every.n)", never: "not (num = 1)", both_: "num > 1 and big > 1", yes: "true", either_: "if(num > 1, num = 42, false)", ratio: "price / 3", doubled: "num * 2", year_: "year(day)", least_: "least(num, 5)", later: "greatest(at3, at0)", shown_: "coalesce(vc, 'none')", now_: "timestamp('2026-10-20 10:00:00.5')" };
+
+test("MySQL: every type on its docs page is inside JSON what it is as a column, its value and its inferred type, on mysql2 and mariadb", { skip: mysqlLive, timeout: 120_000 }, async () => {
+  covers("mysql", MYSQL);
+  const own = await mysqlDatabase("reylo_json_every_type");
+  const [[{ version }]] = await own.db.query("select version() as version");
+  const columns = Object.assign({}, ...Object.values(MYSQL)) as Record<string, readonly [string, ...string[]]>;
+  // A VECTOR is new in MySQL 9.
+  const names = Object.keys(columns).filter((name) => name !== "vec" || parseInt(version) >= 9);
+  const u = new URL(own.url);
+  const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  try {
+    const stored = names.filter((name) => columns[name]!.length > 1);
+    await own.db.query(`create table every (n int primary key, ${names.map((name) => `${name} ${columns[name]![0]}`).join(", ")})`);
+    for (const i of [1, 2]) await own.db.query(`insert into every (n, ${stored.join(", ")}) values (${i}, ${stored.map((name) => columns[name]![i]).join(", ")})`);
+    await own.db.query("insert into every (n) values (3)");
+    await own.db.query("create view seen as select * from every");
+    const object = (of = (name: string) => name) => `json_object(${names.map((name) => `'${name}', ${of(name)}`).join(", ")})`;
+    const computed = Object.entries(MYSQL_COMPUTED), each = computed.map(([name, value]) => `${value} as ${name}`).join(", "), values = `json_object(${computed.map(([name, value]) => `'${name}', ${value}`).join(", ")})`;
+    const drawn = "MySQL writes a geometry inside JSON as GeoJSON, and a column with no codec is its bytes.";
+    const unplaced = "MySQL's GeoJSON names no SRID, and neither does the column's type.";
+    for (const coded of [false, true]) {
+      const root = project(own.url, "mysql2", coded), clients = [own.db, mariadb];
+      const differs: Differs = coded ? { flat: unplaced } : { spot: drawn, flat: drawn };
+      const held = await compare(root, names, placesOf(names, { object, array: (value) => `json_array(${value})`, aggregate: (value) => `json_arrayagg(${value})` }), differs, clients);
+      assert.deepEqual([...held].sort(), Object.keys(differs).sort());
+      await compare(root, Object.keys(MYSQL_COMPUTED), {
+        computed: { sql: `select ${each}, ${values} as doc from every order by n\n`, places: { object: field("doc") } },
+        // Beside an aggregate MySQL reads a value from a temporary table, and writes a truth value as its integer.
+        grouped: { sql: `select ${each}, json_object('doc', ${values}, 'rows', count(*)) as docs from every group by n order by n\n`, places: { grouped: { type: (row) => fieldsOf(fieldsOf(row.docs!).doc!), value: (row) => row.docs.doc } } },
+      }, {}, clients);
+    }
+  } finally {
+    await mariadb.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+const SQLITE: Cases = {
+  "`INTEGER`, `INT`, and any other type with `INT` in its name": { whole: ["integer", "42", "0"], tiny: ["tinyint", "1", "-1"] },
+  "`BIGINT`, `INT8`, `UNSIGNED BIG INT`": { big: ["bigint", "9007199254740993", "-1"], i8: ["int8", "1", "-9223372036854775808"], wide: ["unsigned big int", "7", "0"] },
+  "`REAL`, `FLOAT`, `DOUBLE`": { score: ["real", "1.5", "-1e300"], dbl: ["double", "0.1", "0.0"] },
+  "`TEXT`, `VARCHAR`, and any type with `CHAR`, `CLOB`, or `TEXT`": { txt: ["text", "'Ada'", "''"], vc: ["varchar(20)", "'a\"b'", "'NaN'"] },
+  "`BLOB`": {},
+  "`BOOLEAN`, `BOOL`": { done: ["boolean", "1", "0"], ok: ["bool", "true", "false"] },
+  "A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `GLOB`, `EXISTS`, `NOT`, `AND`, `OR`": {},
+  "`NUMERIC`, `DECIMAL`, `DATE`, `DATETIME`, and any other name": { price: ["decimal(10,2)", "12.5", "3"], day: ["date", "'2026-10-20'", "'x'"], at: ["datetime", "'2026-10-20 10:00:00'", "1"], key: ["uuid", "'0190f7a0-1111-7222-8333-444455556666'", "'x'"] },
+  "No type, or `ANY` in a `STRICT` table": { bare: ["", "1", "'x'"] },
+  "`count(*)`, `length(…)`": {},
+  "`json_object(…)`, `json_group_array(…)`": {},
+  "`json_extract(…)`, `->`, `->>`": {},
+};
+
+const SQLITE_COMPUTED: Readonly<Record<string, string>> = { more: "whole > 1", missing: "whole is null", among: "whole in (1, 42)", between_: "whole between 1 and 50", liked: "txt like 'A%'", matched: "txt glob 'A*'", there: "exists (select 1 from every y where y.n = every.n)", never: "not (whole = 1)", both_: "whole > 1 and big > 1", yes: "true", either_: "iif(whole > 1, whole = 42, false)", passed: "coalesce(done, ok)", long: "length(txt)", sum_: "whole + 1", half: "score / 2", found: "json_extract('{\"a\": 1}', '$.a')" };
+
+test("SQLite: every type on its docs page is inside JSON what it is as a column, its value and its inferred type", async () => {
+  covers("sqlite", SQLITE);
+  const columns = Object.assign({}, ...Object.values(SQLITE)) as Record<string, readonly [string, string, string]>;
+  const names = Object.keys(columns), root = project("file:./app.db", "", false), db = new DatabaseSync(join(root, "app.db"));
+  try {
+    db.exec(`create table every (n integer primary key, ${names.map((name) => `${name} ${columns[name]![0]}`).join(", ")});
+      insert into every values ${[1, 2].map((i) => `(${i}, ${names.map((name) => columns[name]![i]).join(", ")})`).join(", ")}, (3${", null".repeat(names.length)});
+      create view seen as select * from every;
+      create table strictly (n integer primary key, a integer, b int, c real, d text, e any) strict;
+      insert into strictly values (1, 42, 1, 1.5, 'x', 1), (2, 0, -1, 0.1, '', 'y'), (3, null, null, null, null, null)`);
+    const object = (of = (name: string) => name) => `json_object(${names.map((name) => `'${name}', ${of(name)}`).join(", ")})`;
+    const computed = Object.entries(SQLITE_COMPUTED), of = (list: readonly string[]) => `json_object(${list.map((name) => `'${name}', ${name}`).join(", ")})`;
+    // An `any` value is of no known type in either, which each names its own way.
+    const any = "a column of no known type is `unknown`, and a value inside JSON of none is `Json`, each of which holds the same values.";
+    const united = { sql: `select ${names.join(", ")}, ${object()} as doc from every where n < 2 union all select ${names.join(", ")}, ${object()} from every where n >= 2\n`, places: { union: field("doc") } };
+    await compare(root, names, { ...placesOf(names, { object, array: (value) => `json_array(${value})`, aggregate: (value) => `json_group_array(${value})` }), united }, { bare: any }, [db], true);
+    await compare(root, ["a", "b", "c", "d", "e"], { strict: { sql: `select a, b, c, d, e, ${of(["a", "b", "c", "d", "e"])} as doc from strictly order by n\n`, places: { strict: field("doc") } } }, { e: any }, [db], true);
+    await compare(root, Object.keys(SQLITE_COMPUTED), {
+      computed: { sql: `select ${computed.map(([name, value]) => `${value} as ${name}`).join(", ")}, json_object(${computed.map(([name, value]) => `'${name}', ${value}`).join(", ")}) as doc from every order by n\n`, places: { object: field("doc") } },
+      counted: { sql: `select ${computed.map(([name, value]) => `${value} as ${name}`).join(", ")}, json_object('doc', json_object(${computed.map(([name, value]) => `'${name}', ${value}`).join(", ")}), 'rows', count(*)) as docs from every group by n order by n\n`, places: { grouped: { type: (row) => fieldsOf(fieldsOf(row.docs!).doc!), value: (row) => row.docs.doc } } },
+    }, { found: any }, [db], true);
+  } finally {
+    await closeSessions();
+    db.close();
+  }
+});
+
+const SQLSERVER: Cases = {
+  "`tinyint`, `smallint`, `int`, `count(*)`": { tiny: ["tinyint", "1", "255"], small: ["smallint", "1", "-32768"], num: ["int", "42", "0"] },
+  "`bigint`, `count_big(*)`": { big: ["bigint", "9007199254740993", "-1"] },
+  "`bit`": { flag: ["bit", "1", "0"] },
+  "`decimal`, `numeric`, `money`, `smallmoney`": { price: ["decimal(20,2)", "12.50", "123456789012345678.90"], paid: ["money", "1.5", "-1234.5678"], coin: ["smallmoney", "1.5", "0"] },
+  "`float`, `real`": { dbl: ["float", "0.1", "-1e300"], single: ["real", "1.5", "0"] },
+  "`char`, `varchar`, `nchar`, `nvarchar`, `text`, `ntext`, `xml`": { ch: ["char(5)", "'ab'", "'NaN'"], vc: ["varchar(20)", "'a\"b'", "''"], nch: ["nchar(3)", "N'é'", "N'x'"], nvc: ["nvarchar(20)", "N'é'", "N''"], markup: ["xml", "'<a/>'", "'<b>1</b>'"] },
+  "`binary`, `varbinary`, `image`, `rowversion`": { bin: ["binary(4)", "0x00ff10", "0x"], vbin: ["varbinary(max)", "0x00ff", "0x"], ver: ["rowversion"] },
+  "`uniqueidentifier`": { id: ["uniqueidentifier", "'6F9619FF-8B86-D011-B42D-00C04FC964FF'", "'00000000-0000-0000-0000-000000000000'"] },
+  "`date`": { day: ["date", "'2026-10-20'", "'0001-01-01'"] },
+  "`time`": { clock: ["time", "'10:00:00.1234567'", "'00:00:00'"], clock3: ["time(3)", "'10:00:00.120'", "'00:00:00'"], clock0: ["time(0)", "'10:00:00'", "'00:00:00'"] },
+  "`datetime2`, `datetime`, `smalldatetime`": { wall: ["datetime2", "'2026-10-20T10:00:00.1234567'", "'2026-10-20T10:00:00'"], wall3: ["datetime2(3)", "'2026-10-20T10:00:00.120'", "'2026-10-20T10:00:00'"], wall0: ["datetime2(0)", "'2026-10-20T10:00:00'", "'2026-10-20T10:00:00'"], old: ["datetime", "'2026-10-20T10:00:00.123'", "'1753-01-01'"], short: ["smalldatetime", "'2026-10-20T10:00:00'", "'2079-06-06T23:59:00'"] },
+  "`datetimeoffset`": { at: ["datetimeoffset", "'2026-10-20T10:00:00.1234567+05:30'", "'2026-10-20T10:00:00+00:00'"], at0: ["datetimeoffset(0)", "'2026-10-20T10:00:00-07:00'", "'2026-10-20T10:00:00+00:00'"] },
+  "`for json` subquery": {},
+};
+
+test("SQL Server: every type on its docs page is inside JSON what it is as a column, its value and its inferred type", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  covers("sqlserver", SQLSERVER);
+  const columns = Object.assign({}, ...Object.values(SQLSERVER)) as Record<string, readonly [string, ...string[]]>;
+  const names = Object.keys(columns), stored = names.filter((name) => columns[name]!.length > 1), list = names.join(", ");
+  const own = await sqlserverDatabase("reylo_json_every_type", `
+    create table every (n int primary key, ${names.map((name) => `${name} ${columns[name]![0]}${columns[name]!.length > 1 ? " null" : ""}`).join(", ")});
+    insert into every (n, ${stored.join(", ")}) values ${[1, 2].map((i) => `(${i}, ${stored.map((name) => columns[name]![i]).join(", ")})`).join(", ")};
+    insert into every (n) values (3)
+    go
+    create view seen as select * from every`);
+  const rows = (options: string, from = "every", of = `x.${names.join(", x.")}`) => `(select ${of} from ${from} x where x.n = e.n for json path, include_null_values${options})`;
+  const statements: Record<string, Statement> = {
+    built: { sql: `select ${list}, ${rows(", without_array_wrapper")} as doc, ${rows("")} as docs, ${rows("", "seen")} as viewed from every e order by n\n`, places: { object: field("doc"), array: item("docs"), view: item("viewed") } },
+  };
+  try {
+    for (const coded of [false, true]) await compare(project(own.url, "mssql", coded), names, statements, {}, [own.pool]);
+  } finally {
     await closeSessions();
     await own.drop();
   }

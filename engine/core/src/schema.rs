@@ -291,8 +291,10 @@ fn in_document(ty: &Type, dialect: Dialect) -> Inside {
             // Any other integer is SQLite's own INTEGER, of up to 64 bits as well, and no client's
             // 64-bit integer by its type's name.
             Kind::Integer(_) if !sqlite_int8_declared(builtin_name(ty)) => Written(json!({"type": "integer", "format": "sqlite-integer"})),
+            // A truth value it computes is 1 or 0.
+            Kind::Boolean(_) => Written(json!({"type": "integer", "format": "sqlite-integer"})),
             Kind::Bytes(_) => Refused("SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB".into()),
-            Kind::Integer(_) | Kind::Boolean(_) | Kind::String(_) | Kind::Null | Kind::Never | Kind::Unknown => Parts,
+            Kind::Integer(_) | Kind::String(_) | Kind::Null | Kind::Never | Kind::Unknown => Parts,
             Kind::Enum(_) | Kind::Literal(_) | Kind::Array(_) | Kind::Tuple(_) | Kind::Struct(_) | Kind::Json(_) | Kind::Table(_) | Kind::Union(_) | Kind::Intersection(_) | Kind::TaggedUnion(_) => Parts,
             _ => Written(json!({})),
         },
@@ -594,8 +596,10 @@ impl Type {
                         base = base["anyOf"][at].take();
                     }
                 }
+                let truth = matches!(e.ty.kind, Kind::Boolean(_));
                 let as_json = |v: &str| match kind(&base).as_deref() {
                     Some("boolean") => Value::Bool(v == "true"),
+                    Some("integer") if truth => json!(i32::from(v == "true")),
                     Some("integer" | "number") => read(v).unwrap_or_else(|| v.into()),
                     _ => v.into(),
                 };
