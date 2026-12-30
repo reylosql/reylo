@@ -526,7 +526,7 @@ test("Postgres: a required JSON array member can be empty or contain nulls and n
   const own = await postgresDatabase("reylo_docs", "create table archive (docs jsonb[] not null, copies json[])");
   const root = project("postgres");
   try {
-    const insert = await built(root, own.url, "insert_docs", "insert into archive :items::rows(docs jsonb[] not null, copies json[])");
+    const insert = await built(root, own.url, "insert_docs", "insert into archive :items::rows(docs jsonb[] not null, copies json array)");
     const docs = [{ a: [1] }, [1, 2], null, false];
     await on(own.sql).run(insert, { items: [{ docs, copies: docs }, { docs: [] }] });
     const rows = await own.sql`select to_jsonb(docs) as docs, to_jsonb(copies) as copies, docs[3] is null as missing from archive order by cardinality(docs)`;
