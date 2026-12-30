@@ -558,6 +558,14 @@ func alike(a, b reflect.Value, how loose) error {
 				return differ()
 			}
 			return nil
+		case json.Number:
+			// SQLite writes an infinity in JSON as 9.0e+999.
+			y := b.Interface().(json.Number)
+			f, _ := x.Float64()
+			if g, _ := y.Float64(); x != y && !(math.IsInf(f, 0) && f == g) {
+				return differ()
+			}
+			return nil
 		case interface{ Cmp(decimal.Decimal) int }:
 			if x.Cmp(b.Interface().(decimal.Decimal)) != 0 {
 				return differ()
