@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -938,6 +939,31 @@ func reyloByName(columns, names []string, targets []any, skip any) ([]any, error
 	return placed, nil
 }
 
+// reyloCutText is a time's text with the digits of a second past the ones its type keeps cut off, which a database
+// would round, to a later day at the end of one.
+func reyloCutText(text string, digits int) string {
+	if rest, ok := strings.CutSuffix(text, " us"); ok {
+		// An interval, whose time is in microseconds.
+		at := strings.LastIndexByte(rest, ' ') + 1
+		if us, err := strconv.ParseInt(rest[at:], 10, 64); err == nil {
+			return fmt.Sprintf("%s%+d us", rest[:at], us-us%int64(math.Pow10(6-digits)))
+		}
+	}
+	point := strings.IndexByte(text, '.')
+	if point < 0 {
+		return text
+	}
+	end := point + 1
+	for end < len(text) && text[end] >= '0' && text[end] <= '9' {
+		end++
+	}
+	keep := min(point+1+digits, end)
+	if digits == 0 {
+		keep = point
+	}
+	return text[:keep] + text[end:]
+}
+
 // reyloDay is the day of a date the driver gives, at midnight in UTC. The driver may give it at midnight in
 // another zone, or an hour to either side of it where daylight saving skips that midnight.
 func reyloDay(t time.Time) time.Time {
@@ -1150,6 +1176,56 @@ func reyloJSONOrNull(v any) any {
 	return reyloJSONArg(v)
 }
 
+// reyloKeeps is why a decimal type with up to whole digits before the point and scale after it doesn't keep a number.
+// Text that is none, as NaN is, is the database's to judge.
+func reyloKeeps(text string, whole, scale int) error {
+	// Postgres reads 1_000 and 0x1F too, and SQL Server's money $1,000.
+	number, exponent := strings.Map(func(c rune) rune {
+		if c == '_' || c == ',' || unicode.Is(unicode.Sc, c) {
+			return -1
+		}
+		return c
+	}, strings.TrimSpace(text)), 0
+	if number != "" && (number[0] == '+' || number[0] == '-') {
+		number = number[1:]
+	}
+	if len(number) > 1 && number[0] == '0' && strings.ContainsRune("xXoObB", rune(number[1])) {
+		n, ok := new(big.Int).SetString(number, 0)
+		if !ok {
+			return nil
+		}
+		number = n.String()
+	}
+	if at := strings.IndexAny(number, "eE"); at >= 0 {
+		var err error
+		if exponent, err = strconv.Atoi(number[at+1:]); err != nil {
+			return nil
+		}
+		number = number[:at]
+	}
+	before, after, _ := strings.Cut(number, ".")
+	digits := before + after
+	if strings.Trim(digits, "0123456789") != "" {
+		return nil
+	}
+	significant := strings.TrimLeft(digits, "0")
+	point := len(before) + exponent - (len(digits) - len(significant))
+	if significant = strings.TrimRight(significant, "0"); significant == "" {
+		return nil
+	}
+	switch after := len(significant) - point; {
+	case after > scale && scale < 0:
+		return fmt.Errorf("it is no multiple of 1e%d, as its type's numbers are", -scale)
+	case after > scale:
+		return fmt.Errorf("it has %d digits after the point, and its type keeps %d", after, scale)
+	case point > whole && whole < 0:
+		return fmt.Errorf("it is not under 1e%d, as its type's numbers are", whole)
+	case point > whole:
+		return fmt.Errorf("it has %d digits before the point, and its type takes %d", point, whole)
+	}
+	return nil
+}
+
 // reyloLabel is an ENUM's label. MySQL reads a number that is no label as the label at its place, so one the
 // ENUM doesn't have is an error.
 func reyloLabel[E interface {
@@ -1243,23 +1319,25 @@ func reyloListOf[T any](list *[]T) []T {
 	return *list
 }
 
-// reyloMicros cuts a time to the microsecond, the finest MySQL holds, which rounds a finer one:
-// 23:59:59.999999999 up to the next day. The driver writes it in the zone its DSN names, UTC by default.
-func reyloMicros[T time.Time | *time.Time](v T) any {
-	switch v := any(v).(type) {
-	case time.Time:
-		return v.Truncate(time.Microsecond)
-	case *time.Time:
-		if v != nil {
-			return v.Truncate(time.Microsecond)
-		}
+var reyloMySQLDecimalForm = regexp.MustCompile("^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?$")
+
+// reyloMySQLDecimal is a decimal's text as it is sent, or an error where it is none: MySQL would read the number that
+// other text begins with, 1,234.56 as 1.
+func reyloMySQLDecimal(v *string) any {
+	if v == nil {
+		return nil
 	}
-	return nil
+	// Without the spaces around it, of which MySQL knows only some.
+	text := strings.TrimSpace(*v)
+	if !reyloMySQLDecimalForm.MatchString(text) {
+		return reyloUnwritten{fmt.Errorf("%q is no number", *v)}
+	}
+	return text
 }
 
-// reyloMySQLTimeArg writes a duration as MySQL's TIME, [-]H:MM:SS.ffffff, cut to the microsecond,
-// the finest MySQL holds, or nil for a nil pointer.
-func reyloMySQLTimeArg[T time.Duration | *time.Duration](v T) any {
+// reyloMySQLTimeArg writes a duration as MySQL's TIME, [-]H:MM:SS.ffffff, cut to digits of a second, 6 where its
+// type keeps no fewer, or nil for a nil pointer.
+func reyloMySQLTimeArg[T time.Duration | *time.Duration](digits int, v T) any {
 	var d time.Duration
 	switch v := any(v).(type) {
 	case time.Duration:
@@ -1274,8 +1352,17 @@ func reyloMySQLTimeArg[T time.Duration | *time.Duration](v T) any {
 	if d < 0 {
 		sign, d = "-", -d
 	}
-	d = d.Truncate(time.Microsecond)
+	d = d.Truncate(time.Duration(math.Pow10(9 - digits)))
 	return fmt.Sprintf("%s%d:%02d:%02d.%06d", sign, d/time.Hour, d/time.Minute%60, d/time.Second%60, d%time.Second/time.Microsecond)
+}
+
+// reyloMySQLWithin is a decimal's text as it is sent, or an error where the type written for it would round it.
+func reyloMySQLWithin(whole, scale int, v *string) any {
+	sent := reyloMySQLDecimal(v)
+	if text, ok := sent.(string); ok {
+		return reyloValueWithin(whole, scale, &text)
+	}
+	return sent
 }
 
 // reyloNamed is a parameter's value as it is sent, or an error that names the parameter.
@@ -1576,6 +1663,21 @@ func reyloText(src any) (string, error) {
 	return "", fmt.Errorf("reylo: the driver gave %T where text was expected", src)
 }
 
+// reyloTimeArg cuts a time to digits of a second, 6 where its type keeps no fewer, since MySQL rounds a finer one:
+// 23:59:59.999999999 up to the next day. The driver writes it in the zone its DSN names, UTC by default.
+func reyloTimeArg[T time.Time | *time.Time](digits int, v T) any {
+	keep := time.Duration(math.Pow10(9 - digits))
+	switch v := any(v).(type) {
+	case time.Time:
+		return v.Truncate(keep)
+	case *time.Time:
+		if v != nil {
+			return v.Truncate(keep)
+		}
+	}
+	return nil
+}
+
 // reyloUnwritten is a parameter that couldn't be written, or a member of one, which fails the statement.
 type reyloUnwritten struct{ err error }
 
@@ -1583,6 +1685,45 @@ func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
 
 // GoString is how pgx names the value beside its error.
 func (u reyloUnwritten) GoString() string { return "a value" }
+
+// reyloValueCut is the text of MySQL's date and time as it is sent, cut to the digits of a second that its type keeps.
+// Their point follows six numbers, or one or two of eleven digits or more, since MySQL takes a point between any two.
+func reyloValueCut(digits int, v *string) any {
+	if v == nil {
+		return nil
+	}
+	numbers, count, within := 0, 0, false
+	for i, c := range *v {
+		if c == '.' && (numbers >= 6 || numbers <= 2 && count >= 11) {
+			fraction := reyloCutText((*v)[i:], digits)
+			if digits == 0 {
+				// A point, since MySQL reads no offset right after eleven digits or more.
+				fraction = ".0" + fraction
+			}
+			return (*v)[:i] + fraction
+		}
+		digit := c >= '0' && c <= '9'
+		if digit {
+			count++
+			if !within {
+				numbers++
+			}
+		}
+		within = digit
+	}
+	return *v
+}
+
+// reyloValueWithin is a decimal's text as it is sent, or an error where the type written for it would round it.
+func reyloValueWithin(whole, scale int, v *string) any {
+	if v == nil {
+		return nil
+	}
+	if err := reyloKeeps(*v, whole, scale); err != nil {
+		return reyloUnwritten{err}
+	}
+	return *v
+}
 
 // reyloWriteObject writes a struct's fields and the keys of rest as one JSON object.
 func reyloWriteObject[V any](fields any, rest map[string]V) ([]byte, error) {

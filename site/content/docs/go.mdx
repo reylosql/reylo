@@ -293,6 +293,14 @@ type InsertUsersUser struct {
 
 Each field has the type a parameter of its own would, so values read from one query go straight into another's rows. On MySQL, a `DATETIME` or `TIMESTAMP` field is a `string`; [choose](#choosing-types) `civil.DateTime` to change that.
 
+The type you write for a field limits its value. A number finer than `total decimal(12, 2)` is an error:
+
+```
+insert_invoices.sql: parameter :invoices: row 1: member total: it has 3 digits after the point, and its type keeps 2
+```
+
+A time finer than `sent_at datetime(3)` is cut to it, never rounded up. On MySQL and SQL Server, casts such as `:total::decimal(12, 2)` do the same.
+
 For a parameter that takes no null:
 
 - **A `nil` slice** is sent as an empty array. JSON whose schema takes `null` is the exception: `nil` is that `null` there.
@@ -757,6 +765,8 @@ A `STRICT` table's columns follow the table above. In any other table, the decla
 | `NUMERIC`, `DECIMAL`, `JSON`, or any other name | Cast it in SQL, such as `cast(price as real)` |
 
 Reading a value that doesn't fit its column's type returns an error.
+
+A number that may be an integer or a float, such as `sum(price)`, is a `json.Number`. So is a parameter written `:price::numeric`, where any other text is an error.
 
 SQLite compares dates and UUIDs as they're stored, so cast those parameters to what the column holds:
 

@@ -45,7 +45,7 @@ const (
 
 // Run runs the statement and returns every row.
 func (q UsersByRoleQuery) Run(ctx context.Context, db DBTX) ([]UsersByRoleRow, error) {
-	rows, err := db.QueryContext(ctx, usersByRoleSQL, reyloNamed("users_by_role.sql: parameter :role", reyloLabel(q.Role)), reyloMicros(q.Since))
+	rows, err := db.QueryContext(ctx, usersByRoleSQL, reyloNamed("users_by_role.sql: parameter :role", reyloLabel(q.Role)), reyloTimeArg(6, q.Since))
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +54,7 @@ func (q UsersByRoleQuery) Run(ctx context.Context, db DBTX) ([]UsersByRoleRow, e
 
 // All runs the statement and yields its rows as they arrive.
 func (q UsersByRoleQuery) All(ctx context.Context, db DBTX) iter.Seq2[UsersByRoleRow, error] {
-	return reyloEach(ctx, db, usersByRoleSQL, []any{reyloNamed("users_by_role.sql: parameter :role", reyloLabel(q.Role)), reyloMicros(q.Since)}, scanUsersByRoleRow)
+	return reyloEach(ctx, db, usersByRoleSQL, []any{reyloNamed("users_by_role.sql: parameter :role", reyloLabel(q.Role)), reyloTimeArg(6, q.Since)}, scanUsersByRoleRow)
 }
 
 func scanUsersByRoleRow(rows *sql.Rows) (r UsersByRoleRow, err error) {

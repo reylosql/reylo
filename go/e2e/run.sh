@@ -19,16 +19,14 @@ rm -rf alone matrixdb sqlitecodecs pgdb pgcodecs pgexact gisdb mysqldb mysqlcode
 go run ./setup > setup.env
 set -a; . ./setup.env; set +a
 if [ "${REYLO_GO_E2E_ALL:-}" = 1 ] && [ -z "${PG_GIS_URL:-}" ]; then echo "run.sh: the Postgres server has no PostGIS" >&2; exit 1; fi
-gen() { # gen <generator> <dir> <testdata dialect> <url>
+gen() { # gen <generator> <dir> <testdata dialect> <url> [<project file>]
   rm -rf "$2" && mkdir -p "$2"
   for f in ../internal/gen/testdata/"$3"/*.sql; do [ "$(basename "$f")" = schema.sql ] || cp "$f" "$2/"; done
+  [ -z "${5:-}" ] || cp ../internal/gen/testdata/"$3"/"$5" "$2/.reylo.yaml"
   .bin/reylo generate "$1" "./$2" --url "$4"
 }
-coded() { # coded <generator> <dir> <testdata dialect> <url> [<file>]: the invoice, order and customer statements, with the Go types codecs.yaml names, or another file
-  rm -rf "$2" && mkdir -p "$2"
-  cp $(ls ../internal/gen/testdata/"$3"/*.sql | grep -E 'invoice|order|customer') "$2/"
-  cp ../internal/gen/testdata/"$3"/"${5:-codecs.yaml}" "$2/.reylo.yaml"
-  .bin/reylo generate "$1" "./$2" --url "$4"
+coded() { # coded <generator> <dir> <testdata dialect> <url> [<file>]: gen, with the Go types codecs.yaml names, or another file
+  gen "$1" "$2" "$3" "$4" "${5:-codecs.yaml}"
 }
 alone() { # alone <generator> <testdata dialect> <url>: each statement in a package of its own, which must build with no other's help
   for f in ../internal/gen/testdata/"$2"/*.sql; do

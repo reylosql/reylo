@@ -27,11 +27,11 @@ type InsertInvoicesInvoice struct {
 func (r InsertInvoicesInvoice) reyloMembers() []reyloMember {
 	return []reyloMember{
 		{name: "id", value: r.ID},
-		{name: "total", value: r.Total},
-		{name: "discount", value: r.Discount, null: true},
+		{name: "total", value: reyloMySQLWithin(18, 2, &r.Total)},
+		{name: "discount", value: reyloMySQLWithin(18, 2, r.Discount), null: true},
 		{name: "due", value: reyloDayText(r.Due)},
-		{name: "sent_at", value: r.SentAt},
-		{name: "seen_at", value: r.SeenAt},
+		{name: "sent_at", value: reyloValueCut(6, &r.SentAt)},
+		{name: "seen_at", value: reyloValueCut(6, &r.SeenAt)},
 	}
 }
 

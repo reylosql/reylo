@@ -33,7 +33,7 @@ type InsertCodeRow struct {
 
 // Run runs the statement and returns its one row.
 func (q InsertCodeQuery) Run(ctx context.Context, db DBTX) (InsertCodeRow, error) {
-	rows, err := db.QueryContext(ctx, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2, @p_3 = @p_3, @p_4 = @p_4, @p_5 = @p_5, @p_6 = @p_6, @p_7 = @p_7, @p_8 = @p_8, @p_9 = @p_9", reyloDeclared(insertCodeSQL, reyloVarChar(10, &q.Code), reyloVarChar(4, q.Tag), reyloVarChar(40, q.Place), reyloVarChar(8000, q.Body), reyloDateTime("date", reyloWallClockArg(q.Born)), reyloDateTime("datetime", reyloWallClockArg(q.At)), reyloDateTime("smalldatetime", reyloWallClockArg(q.Minute)), reyloVarBinary(4, q.Hash), reyloVarBinary(0, q.Blob))...)
+	rows, err := db.QueryContext(ctx, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2, @p_3 = @p_3, @p_4 = @p_4, @p_5 = @p_5, @p_6 = @p_6, @p_7 = @p_7, @p_8 = @p_8, @p_9 = @p_9", reyloDeclared(insertCodeSQL, reyloVarChar(10, &q.Code), reyloVarChar(4, q.Tag), reyloVarChar(40, q.Place), reyloVarChar(8000, q.Body), reyloDateTime("date", reyloNamed("insert_code.sql: parameter :born", reyloYears(reyloWallClockArg(q.Born)))), reyloDateTime("datetime", reyloNamed("insert_code.sql: parameter :at", reyloYears(reyloWallClockArg(q.At)))), reyloDateTime("smalldatetime", reyloNamed("insert_code.sql: parameter :minute", reyloYears(reyloWallClockArg(q.Minute)))), reyloVarBinary(4, q.Hash), reyloVarBinary(0, q.Blob))...)
 	if err != nil {
 		return InsertCodeRow{}, err
 	}

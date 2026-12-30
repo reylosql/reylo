@@ -39,7 +39,7 @@ func readCodecs(t *testing.T, path string) (c Codecs) {
 }
 
 // TestGolden writes each sample package from the descriptors the engine printed for its statements
-// (on its schema.sql), and compares every file with its golden copy. The invoice, order and customer statements are
+// (on its schema.sql), and compares every file with its golden copy. The statements with a codec's types are
 // written again with the Go types codecs.yaml names, and Postgres's with those exact.yaml does.
 func TestGolden(t *testing.T) {
 	for _, c := range []struct {
@@ -74,7 +74,7 @@ func TestGolden(t *testing.T) {
 			var ds []Descriptor
 			if c.coded != "" {
 				files = slices.DeleteFunc(files, func(f string) bool {
-					return !strings.Contains(f, "invoice") && !strings.Contains(f, "order") && !strings.Contains(f, "customer")
+					return !slices.ContainsFunc([]string{"invoice", "order", "customer", "cast_limits", "insert_members"}, func(part string) bool { return strings.Contains(f, part) })
 				})
 			}
 			for _, f := range files {

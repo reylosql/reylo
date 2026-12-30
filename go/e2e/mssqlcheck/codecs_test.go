@@ -2,6 +2,7 @@ package mssqlcheck
 
 import (
 	"database/sql"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -125,6 +126,65 @@ func TestCodecs(t *testing.T) {
 		bad.ID, bad.Due = uuid.New(), due
 		if _, err := bad.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "is no civil.Date") {
 			t.Errorf("%v: %v", due, err)
+		}
+	}
+}
+
+// TestCastLimits gives a cast values one unit past what its type keeps: a time is cut and never rounded up, on the
+// last instant of a day, and a number is refused.
+func TestCastLimits(t *testing.T) {
+	ctx, db := t.Context(), open(t)
+	last := time.Date(2026, 12, 31, 23, 59, 59, 999999999, time.UTC)
+	q := mssqldb.CastLimitsQuery{Total: "9999.990", At: last, Legacy: last, Minute: last, Opens: "23:59:59.9999999", Price: "-1.20640"}
+	r, err := q.Run(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(r)
+	if want := `{"total":"9999.99","at":"2026-12-31T23:59:59.999Z","legacy":"2026-12-31T23:59:59.997Z","minute":"2026-12-31T23:59:00Z","opens":"23:59:59","price":"-1.2064"}`; string(b) != want {
+		t.Errorf("read %s, not %s", b, want)
+	}
+	// A datetime's ticks are 1/300 of a second, .0033333 and .0066667, which are .003 and .007 to the millisecond.
+	for given, want := range map[int]int{2999999: 0, 3e6: 3e6, 3333300: 3e6, 6e6: 3e6, 6666600: 3e6, 6666700: 7e6, 7e6: 7e6, 999999999: 997e6} {
+		q.Legacy = time.Date(2026, 12, 31, 23, 59, 59, given, time.UTC)
+		if r, err := q.Run(ctx, db); err != nil || !r.Legacy.Equal(time.Date(2026, 12, 31, 23, 59, 59, want, time.UTC)) {
+			t.Errorf("a datetime of %d nanoseconds: %+v %v", given, r, err)
+		}
+	}
+	for total, want := range map[string]string{"1.235": "it has 3 digits after the point, and its type keeps 2", "-1e4": "it has 5 digits before the point, and its type takes 4"} {
+		q.Total = total
+		if _, err := q.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "cast_limits.sql: parameter :total: "+want) {
+			t.Errorf("%s: %v", total, err)
+		}
+	}
+	// The driver would send the last instant of 9999, or the first of year 1.
+	for _, given := range []time.Time{time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(0, 12, 31, 0, 0, 0, 0, time.UTC)} {
+		past := q
+		past.Total, past.At = "1", given
+		if _, err := past.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "cast_limits.sql: parameter :at: the year of ") {
+			t.Errorf("%v: %v", given, err)
+		}
+	}
+	q.Total = "1"
+	for _, price := range []string{"1.20646", "$1,000.55555"} {
+		q.Price = price
+		if _, err := q.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "parameter :price: it has 5 digits after the point, and its type keeps 4") {
+			t.Errorf("a money of %s: %v", price, err)
+		}
+	}
+	coded := mssqlcodecs.CastLimitsQuery{Total: decimal.RequireFromString("9999.99"), At: civil.DateTimeOf(last), Legacy: civil.DateTimeOf(last), Minute: civil.DateTimeOf(last), Opens: civil.TimeOf(last), Price: decimal.RequireFromString("-1.2064")}
+	cr, err := coded.Run(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := json.Marshal(cr); string(b) != `{"total":"9999.99","at":"2026-12-31T23:59:59.999000000","legacy":"2026-12-31T23:59:59.997000000","minute":"2026-12-31T23:59:00","opens":"23:59:59","price":"-1.2064"}` {
+		t.Errorf("under the codecs, read %s", b)
+	}
+	for _, bad := range []func(*mssqlcodecs.CastLimitsQuery){func(q *mssqlcodecs.CastLimitsQuery) { q.Total = decimal.RequireFromString("10000") }, func(q *mssqlcodecs.CastLimitsQuery) { q.Price = decimal.RequireFromString("0.00001") }} {
+		q := coded
+		bad(&q)
+		if _, err := q.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "the point, and its type") {
+			t.Errorf("under the codecs: %v", err)
 		}
 	}
 }

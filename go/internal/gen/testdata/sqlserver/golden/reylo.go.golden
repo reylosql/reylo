@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -965,16 +966,14 @@ func reyloDateTime(typ string, v any) reyloParam {
 		return reyloParam{typ, v}
 	}
 	held := false
-	switch {
-	case t.Year() > 9999:
-		// go-mssqldb sends the last instant of 9999 for it.
-	case typ == "date":
+	switch typ {
+	case "date":
 		held = t.Equal(t.Truncate(24 * time.Hour))
-	case typ == "datetime":
+	case "datetime":
 		// Its ticks are 1/300 of a second, which go-mssqldb reads to the millisecond: .000, .003 and .007.
 		tick := t.Nanosecond() / 1e6 % 10
 		held = t.Year() >= 1753 && t.Nanosecond()%1e6 == 0 && (tick == 0 || tick == 3 || tick == 7)
-	case typ == "smalldatetime":
+	case "smalldatetime":
 		held = t.Year() >= 1900 && t.Before(time.Date(2079, 6, 7, 0, 0, 0, 0, time.UTC)) && t.Equal(t.Truncate(time.Minute))
 	}
 	if !held {
@@ -1062,6 +1061,56 @@ func reyloJSONArg(v any) any {
 	return string(b)
 }
 
+// reyloKeeps is why a decimal type with up to whole digits before the point and scale after it doesn't keep a number.
+// Text that is none, as NaN is, is the database's to judge.
+func reyloKeeps(text string, whole, scale int) error {
+	// Postgres reads 1_000 and 0x1F too, and SQL Server's money $1,000.
+	number, exponent := strings.Map(func(c rune) rune {
+		if c == '_' || c == ',' || unicode.Is(unicode.Sc, c) {
+			return -1
+		}
+		return c
+	}, strings.TrimSpace(text)), 0
+	if number != "" && (number[0] == '+' || number[0] == '-') {
+		number = number[1:]
+	}
+	if len(number) > 1 && number[0] == '0' && strings.ContainsRune("xXoObB", rune(number[1])) {
+		n, ok := new(big.Int).SetString(number, 0)
+		if !ok {
+			return nil
+		}
+		number = n.String()
+	}
+	if at := strings.IndexAny(number, "eE"); at >= 0 {
+		var err error
+		if exponent, err = strconv.Atoi(number[at+1:]); err != nil {
+			return nil
+		}
+		number = number[:at]
+	}
+	before, after, _ := strings.Cut(number, ".")
+	digits := before + after
+	if strings.Trim(digits, "0123456789") != "" {
+		return nil
+	}
+	significant := strings.TrimLeft(digits, "0")
+	point := len(before) + exponent - (len(digits) - len(significant))
+	if significant = strings.TrimRight(significant, "0"); significant == "" {
+		return nil
+	}
+	switch after := len(significant) - point; {
+	case after > scale && scale < 0:
+		return fmt.Errorf("it is no multiple of 1e%d, as its type's numbers are", -scale)
+	case after > scale:
+		return fmt.Errorf("it has %d digits after the point, and its type keeps %d", after, scale)
+	case point > whole && whole < 0:
+		return fmt.Errorf("it is not under 1e%d, as its type's numbers are", whole)
+	case point > whole:
+		return fmt.Errorf("it has %d digits before the point, and its type takes %d", point, whole)
+	}
+	return nil
+}
+
 // reyloKeptTime declares a time as the type the statement gives it, which a result takes or arithmetic needs, with a
 // finer one cut to the digits of a second it has.
 func reyloKeptTime(typ string, digits int, v any) reyloParam {
@@ -1081,10 +1130,15 @@ func reyloKeptTime(typ string, digits int, v any) reyloParam {
 		case "smalldatetime":
 			v = t.Truncate(time.Minute)
 		case "datetime":
-			// Its ticks are 1/300 of a second, to the millisecond: .000, .003 and .007.
-			t = t.Truncate(time.Millisecond)
-			past := [10]time.Duration{0, 1, 2, 0, 1, 2, 3, 0, 1, 2}[t.Nanosecond()/1e6%10]
-			v = t.Add(-past * time.Millisecond)
+			// Its ticks are 1/300 of a second: .000, .003 and .007 to the millisecond, and .0066667 is the last too.
+			past, tick := time.Duration(t.Nanosecond()%1e7), time.Duration(0)
+			switch {
+			case past >= 6666700:
+				tick = 7 * time.Millisecond
+			case past >= 3*time.Millisecond:
+				tick = 3 * time.Millisecond
+			}
+			v = t.Add(tick - past)
 		default:
 			v = t.Truncate(time.Duration(math.Pow10(9 - digits)))
 		}
@@ -1333,6 +1387,17 @@ func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
 // GoString is how pgx names the value beside its error.
 func (u reyloUnwritten) GoString() string { return "a value" }
 
+// reyloValueWithin is a decimal's text as it is sent, or an error where the type written for it would round it.
+func reyloValueWithin(whole, scale int, v *string) any {
+	if v == nil {
+		return nil
+	}
+	if err := reyloKeeps(*v, whole, scale); err != nil {
+		return reyloUnwritten{err}
+	}
+	return *v
+}
+
 // reyloVarBinary declares bytes of a column that holds up to n.
 func reyloVarBinary(n int, v []byte) reyloParam { return reyloSized("varbinary", n, len(v), v) }
 
@@ -1368,4 +1433,17 @@ func reyloWallClockArg[T time.Time | *time.Time](v T) any {
 		t = *v
 	}
 	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+}
+
+// reyloYears is a time as SQL Server takes it, or an error for a year it doesn't have, there or in UTC: go-mssqldb
+// would send the first or the last instant it does.
+func reyloYears(v any) any {
+	t, ok := v.(time.Time)
+	if p, _ := v.(*time.Time); p != nil {
+		t, ok = *p, true
+	}
+	if ok && (min(t.Year(), t.UTC().Year()) < 1 || max(t.Year(), t.UTC().Year()) > 9999) {
+		return reyloUnwritten{fmt.Errorf("the year of %v is not from 1 to 9999, as SQL Server's are", t)}
+	}
+	return v
 }
