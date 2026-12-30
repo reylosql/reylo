@@ -85,10 +85,11 @@ test("Postgres: a date or a timestamptz outside 0000–9999 comes back in ISO 86
     await own.sql.unsafe("set time zone 'XXX-30'");
     const posixFour = await on(own.sql).run(fourDigits);
     assert.deepEqual(posixFour.o, { at: "2026-01-02T06:00:00+30:00", lmt: "1850-01-02T06:00:00+30:00" });
-    // A range and a multirange inside a document are their text.
+    // A range and a multirange inside a document are the objects a column of each is.
     const ranges = await built("ranges", "select jsonb_build_object('r', r) as o, json_build_array(r, int4multirange(int4range(1, 3), int4range(5, 7))) as a from e order by id");
     const rangeRows = await on(own.sql).run(ranges);
-    assert.deepEqual(rangeRows.map((row: { a: unknown }) => row.a), [['["0002-06-01 BC",12345-01-01)', "{[1,3),[5,7)}"], ["empty", "{[1,3),[5,7)}"]]);
+    const spans = [{ lower: 1, upper: 3, bounds: "[)" }, { lower: 5, upper: 7, bounds: "[)" }];
+    assert.deepEqual(rangeRows.map((row: { a: unknown }) => row.a), [[{ lower: "-000001-06-01", upper: "+012345-01-01", bounds: "[)" }, spans], [{ empty: true }, spans]]);
     const back = { d: rows[0].d, at: rows[0].at };
     assert.deepEqual(await on(own.sql).run(param, back), [{ id: 1 }]);
   } finally {

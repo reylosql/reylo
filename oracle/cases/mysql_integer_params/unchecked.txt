@@ -1,0 +1,1 @@
+written.sql: Incorrect integer value: '{"a": 1}' for column 'flag' at row 1 (1366)

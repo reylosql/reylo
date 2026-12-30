@@ -60,7 +60,7 @@ use crate::api::{Analysis, Describe, Diagnostic, Scope};
 use crate::dialect::Dialect;
 use crate::host::{as_bool, as_str, Host, Lazy};
 use crate::lex;
-use crate::types::{Field, Kind, Slot, Type};
+use crate::types::{Field, IntegerType, Kind, Slot, Type};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -454,6 +454,21 @@ fn in_limit(sql: &str, start: usize, opaque: &[(usize, usize)]) -> bool {
 fn integer_type(written: &str) -> bool {
     let base = written.split('(').next().unwrap_or(written).trim_end_matches(" unsigned");
     matches!(base, "int" | "int2" | "int4" | "int8" | "integer" | "bigint" | "smallint" | "tinyint" | "mediumint" | "signed" | "unsigned")
+}
+
+/// The integer a type as written names, by MySQL's name for it, `int4` and its like included.
+fn written_integer(written: &str) -> Option<Type> {
+    let base = written.split('(').next().unwrap_or(written).trim_end();
+    let unsigned = base == "unsigned" || base.ends_with(" unsigned");
+    let (bits, name) = match base.trim_end_matches(" unsigned") {
+        "tinyint" => (8, "tinyint"),
+        "smallint" | "int2" => (16, "smallint"),
+        "mediumint" => (24, "mediumint"),
+        "int" | "int4" | "integer" => (32, "int"),
+        "bigint" | "int8" | "signed" | "unsigned" => (64, "bigint"),
+        _ => return None,
+    };
+    Some(Type::new(Kind::Integer(IntegerType { bits: Some(bits), unsigned, ..IntegerType::default() })).named(name))
 }
 
 /// Whether a type as written, without its modifiers, is one MySQL keeps as text: a string type,
@@ -2138,6 +2153,11 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                 let base = cast.written.split('(').next().unwrap_or(&cast.written);
                 if dialect == Dialect::Mysql && cast.around.is_none() && mysql_text(base) && p.ty.is_unknown() {
                     p.ty = Type::string();
+                }
+                // MySQL's CAST has a signed and an unsigned integer alone, each a BIGINT to its prepare,
+                // where the cast says how wide one it takes, whatever column it is compared with.
+                if let Some(integer) = written_integer(&cast.written).filter(|_| dialect == Dialect::Mysql) {
+                    p.ty = integer;
                 }
                 // SQLite's `json(?)` takes JSON text, and the parameter is a JSON value, written
                 // as its text as every MySQL and SQLite JSON parameter is.

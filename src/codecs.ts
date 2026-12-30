@@ -5,7 +5,8 @@
 // ClickHouse tuple's elements, by name or by place, and a map's pairs, a tagged union's value, a
 // structured parameter's members. A ClickHouse Variant takes a codec only where every member is of
 // its family, since its decoded value no longer says which member it is. Inside a JSON document a
-// decimal, and a date's or a time's text, takes the codec a column of its type does, by the `format`
+// decimal, a date's or a time's text, and text of a type whose column is read as another value (bytes, a
+// vector, a range, a network address, a money) take the codec a column of the type does, by the `format`
 // its schema gives it (`textCodec`; src/values.ts, `numbersInJson`); any other value keeps the type
 // JSON gives it. Every codec is exact or
 // refuses a value it cannot hold: a number refuses a decimal a double does not hold, and a Temporal
@@ -31,7 +32,7 @@ import { bareName, namedFields, type EngineType } from "./engine-type.ts";
 import { fromHex, fromWkb, toHex, toWkb, type Geometry } from "./geojson.ts";
 import { arrayWriter, writeDate, writeInterval } from "./postgres-values.ts";
 import type { Write } from "./statement.ts";
-import { columnKind, DecodeError, describe, duration, elementKind, isoYear, ParameterError, sameDecimal, vectorText, type Dialect, type JsonText } from "./values.ts";
+import { bytesOf, columnKind, DecodeError, describe, duration, elementKind, isoYear, ParameterError, sameDecimal, vectorText, type Dialect, type JsonColumn, type JsonText } from "./values.ts";
 
 /** The `js.codecs` section as the engine parses it (engine/core/src/codecs.rs). */
 export type Codecs = {
@@ -214,13 +215,44 @@ export function leafCodec(t: EngineType, dialect: Dialect, codecs: Codecs): Code
  * type the format names: a database's own type (engine/core/src/schema.rs, `own_text`), or the one
  * JSON Schema's name or the OpenAPI registry's means. A `date-time` keeps an offset, as SQL Server's
  * datetimeoffset does, and is an instant on any other database. A time with an offset, `time` or
- * `postgres-timetz`, is of no family. Undefined where the project leaves the family a string.
+ * `postgres-timetz`, is of no family. Undefined where the project leaves the family a string. Text of a
+ * type whose column gives another value is read as the column's is, whatever the project says.
  */
-export function textCodec(format: unknown, dialect: Dialect, codecs: Codecs): JsonText | undefined {
+export function textCodec(format: unknown, dialect: Dialect, codecs: Codecs): JsonText | JsonColumn | undefined {
+  const type = typeof format === "string" ? columnOf(format, dialect) : undefined;
+  if (type !== undefined) {
+    const column = columnKind(type, dialect), codec = planOf(type, dialect, codecs);
+    return column === "text" && codec === undefined ? undefined : { column, ...(codec === undefined ? {} : { codec }) };
+  }
   const named = typeof format === "string" && Object.hasOwn(FORMATS, format) ? FORMATS[format]! : undefined;
   const f = format === "date-time" && dialect === "sqlserver" ? "zoned_datetime" : named;
   return f !== undefined && codecs[f] !== undefined && codecs[f] !== "string" ? f : undefined;
 }
+/**
+ * The type of the column whose text a format names, where the column's reader or a codec gives another
+ * value: Postgres's text of it, and the base64 MySQL and SQL Server write inside a document for bytes. A
+ * range of a type the database created has a format that says nothing of its bounds, and is its text.
+ */
+function columnOf(format: string, dialect: Dialect): EngineType | undefined {
+  if (dialect === "sqlserver") return format === "byte" ? { kind: "bytes" } : undefined;
+  if (dialect === "mysql") {
+    if (format === "mysql-bit" || format === "mysql-bit(1)") return { kind: "array", label: "bit", element: { type: { kind: "boolean" } }, ...(format === "mysql-bit" ? {} : { size: { exact: 1 } }) };
+    return /^mysql-(?:(?:var)?binary|(?:tiny|medium|long)?blob)$/.test(format) ? { kind: "bytes" } : undefined;
+  }
+  if (dialect !== "postgres") return undefined;
+  if (format === "bytea") return { kind: "bytes" };
+  const name = format.startsWith("postgres-") ? format.slice("postgres-".length) : "";
+  if (name === "money") return { kind: "opaque", label: name };
+  if (name === "inet" || name === "cidr") return CLASS_TYPES["inet:ip-address"]!.postgres;
+  if (name === "vector" || name === "halfvec") return CLASS_TYPES[name === "vector" ? "vector:float32" : "vector:float16"]!.postgres;
+  const range = /^(int4|int8|num|ts|tstz|date)(multi)?range$/.exec(name);
+  if (range === null) return undefined;
+  const subtype = SUBTYPES[range[1] as keyof typeof SUBTYPES];
+  return range[2] === undefined ? { kind: "range", label: name, subtype } : { kind: "multirange", label: name, subtype };
+}
+/** The type of each built-in range's bounds, by its name's start. */
+const SUBTYPES: Readonly<Record<"int4" | "int8" | "num" | "ts" | "tstz" | "date", EngineType>> = { int4: { kind: "integer", bits: 32 }, int8: { kind: "integer", bits: 64 }, num: { kind: "decimal" }, ts: { kind: "datetime" }, tstz: { kind: "instant" }, date: { kind: "date" } };
+
 /** Whether a format is one of a date's, a time's or a duration's text (`textCodec`). */
 export const isMoment = (format: string): boolean => Object.hasOwn(FORMATS, format);
 const FORMATS: Readonly<Record<string, JsonText>> = {
@@ -514,27 +546,27 @@ function vectorClass(codec: Codec, name: string, what: "Column" | "Parameter"): 
  * plan reaches into is copied, never changed: a Standard Query's `decode` is handed a driver's own
  * rows, which it gives back as they came.
  */
-export function decodePlan(plan: Plan, v: unknown, column: string, libraries?: Libraries): unknown {
+export function decodePlan(plan: Plan, v: unknown, column: string, libraries?: Libraries, inside?: string): unknown {
   if (v === null || v === undefined) return v;
-  if (typeof plan === "string") return decodeCodec(plan, v, column, libraries);
+  if (typeof plan === "string") return decodeCodec(plan, v, column, libraries, inside);
   if ("geometry" in plan) return decodeGeometry(plan, v, column);
   if ("array" in plan) {
     // An element may be an array itself, in a Postgres array of any depth.
-    const element = (e: unknown): unknown => (Array.isArray(e) && !nestsArray(plan.array) ? e.map(element) : decodePlan(plan.array, e, column, libraries));
+    const element = (e: unknown): unknown => (Array.isArray(e) && !nestsArray(plan.array) ? e.map(element) : decodePlan(plan.array, e, column, libraries, inside));
     return Array.isArray(v) ? v.map(element) : v;
   }
-  if ("elements" in plan) return Array.isArray(v) ? v.map((e, i) => (plan.elements[i] == null ? e : decodePlan(plan.elements[i], e, column, libraries))) : v;
+  if ("elements" in plan) return Array.isArray(v) ? v.map((e, i) => (plan.elements[i] == null ? e : decodePlan(plan.elements[i], e, column, libraries, inside))) : v;
   if (typeof v !== "object") return v;
   if ("fields" in plan) {
     // A spread copies a field named `__proto__` as the own property it is, which an assignment then
     // reaches; a field the object lacks is left out, though `in` finds `__proto__` on every object.
     const o = { ...(v as Record<string, unknown>) };
-    for (const [name, p] of Object.entries(plan.fields)) if (Object.hasOwn(o, name)) o[name] = decodePlan(p, o[name], column, libraries);
+    for (const [name, p] of Object.entries(plan.fields)) if (Object.hasOwn(o, name)) o[name] = decodePlan(p, o[name], column, libraries, inside);
     return o;
   }
   const u = v as { tag?: unknown; value: unknown };
   const p = typeof u.tag === "string" ? plan.tags[u.tag] : undefined;
-  return p === undefined ? u : { ...u, value: decodePlan(p, u.value, column, libraries) };
+  return p === undefined ? u : { ...u, value: decodePlan(p, u.value, column, libraries, inside) };
 }
 
 const tag = (v: unknown) => Object.prototype.toString.call(v);
@@ -617,7 +649,8 @@ export function encodeCodec(codec: Codec, v: unknown, name: string, dialect: Dia
     }
     case "bytes:string": {
       if (typeof v !== "string" || !/^[A-Za-z0-9+/]*={0,2}$/.test(v) || v.length % 4 === 1) throw refuse("binary data as its base64");
-      return fromBase64(v);
+      // A copy, since a Buffer may share its memory with others, which a driver may bind.
+      return new Uint8Array(bytesOf(v, "base64"));
     }
     default: {
       const cls = TEMPORAL[codec]!;
@@ -812,13 +845,13 @@ export function encodePlan(plan: Plan, v: unknown, name: string, dialect: Dialec
   return p === undefined ? u : { ...u, value: encodePlan(p, u.value, name, dialect, libraries) };
 }
 
-// Base64 through the runtime's own: Uint8Array's toBase64 and fromBase64 where it has them (Node
-// 25 and later, Bun), Buffer where it is Node 24, and btoa and atob, which every runtime has.
-type B64 = { prototype: { toBase64?: (this: Uint8Array) => string }; fromBase64?: (s: string) => Uint8Array };
+// Base64 through the runtime's own: Uint8Array's toBase64 where it has it (Node 25 and later,
+// Bun), Buffer where it is Node 24, and btoa, which every runtime has.
+type B64 = { prototype: { toBase64?: (this: Uint8Array) => string } };
 type BufferClass = { from(data: Uint8Array | string, encoding?: string): Uint8Array & { toString(encoding: string): string } };
 const U8 = Uint8Array as unknown as B64;
 const NodeBuffer = /* @__PURE__ */ (() => (globalThis as { Buffer?: BufferClass }).Buffer)();
-const g = globalThis as unknown as { btoa(s: string): string; atob(s: string): string };
+const g = globalThis as unknown as { btoa(s: string): string };
 
 function base64(bytes: Uint8Array): string {
   if (U8.prototype.toBase64) return U8.prototype.toBase64.call(bytes);
@@ -826,10 +859,4 @@ function base64(bytes: Uint8Array): string {
   let s = "";
   for (const b of bytes) s += String.fromCharCode(b);
   return g.btoa(s);
-}
-
-function fromBase64(text: string): Uint8Array {
-  if (U8.fromBase64) return U8.fromBase64(text);
-  if (NodeBuffer) return new Uint8Array(NodeBuffer.from(text, "base64"));
-  return Uint8Array.from(g.atob(text), (c) => c.charCodeAt(0));
 }

@@ -21,7 +21,7 @@ default = ["cli"]
 # writes a migration from a change to schema.sql, over Postgres's parser. Without it, deploy and
 # status run on a database a host connects (`db::Session`), as a Rust app's `reylo::migrate!()` does,
 # and nothing else is built, nor serde_json's `preserve_order`, which would order every map of the app.
-cli = ["dep:reylo-engine", "dep:rusqlite", "dep:tokio-postgres", "dep:mysql_async", "dep:tiberius", "dep:ureq", "dep:futures-util", "tokio/process", "tokio/io-util", "tokio/sync", "tokio/signal", "tokio/macros", "serde_json/preserve_order"]
+cli = ["dep:reylo-engine", "dep:rusqlite", "dep:tokio-postgres", "dep:mysql_async", "dep:tiberius", "dep:ureq", "dep:libloading", "dep:flate2", "dep:base64", "dep:futures-util", "tokio/process", "tokio/io-util", "tokio/sync", "tokio/signal", "tokio/macros", "serde_json/preserve_order"]
 
 [dependencies]
 # Each dialect's lexical rules (`lexical`), which the statement splitter and the highlighter read.
@@ -49,6 +49,11 @@ tiberius = { workspace = true, features = ["tds73", "rustls"], optional = true }
 
 # A libSQL server's database (Turso's) over HTTP, as `@libsql/client` reaches it.
 ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
+# Turso's engine as the shared library Turso publishes, a Go module: loaded at run time, once its
+# archive has the hash Go's checksum database recorded (src/turso/library.rs).
+libloading = { version = "0.8", optional = true }
+flate2 = { version = "1", optional = true }
+base64 = { version = "0.22", optional = true }
 
 [build-dependencies]
 cc = "1"

@@ -2,7 +2,7 @@
 // that a module imports the ones its statement uses (src/module.ts). What tedious gives of a date
 // or a time, and takes for one, is its driver's to say (src/drivers-sqlserver.ts).
 import type { Read, Write } from "./statement.ts";
-import { DecodeError, describe, writeJson } from "./values.ts";
+import { bytesOf, DecodeError, describe, writeJson } from "./values.ts";
 import { refuse } from "./writers.ts";
 
 /** A `bigint` as a BigInt, from its digits. */
@@ -13,6 +13,9 @@ export const readDecimal: Read = (v, name) => {
   if (typeof v === "string") return v;
   throw new DecodeError(`Column "${name}" is a SQL Server decimal, which tedious gave as ${describe(v)}: Reylo returns its exact text, which tedious gives with the pool's options.decimalAsString set to true.`);
 };
+
+/** The bytes a document holds as SQL Server writes them there, in base64. */
+export const readWrittenBytes: Read = (v) => bytesOf(v, "base64");
 
 /** A document from its text: one the statement built with `for json`, or a `json` column. */
 export const readDocument: Read = (v) => (typeof v === "string" ? JSON.parse(v) : v);

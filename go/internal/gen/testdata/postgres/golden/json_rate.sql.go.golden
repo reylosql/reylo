@@ -30,7 +30,7 @@ type JSONRateP struct {
 
 // Run runs the statement and returns its one row.
 func (q JSONRateQuery) Run(ctx context.Context, db DBTX) (JSONRateRow, error) {
-	rows, err := db.Query(ctx, jsonRateSQL, reyloJSONArg(q.P))
+	rows, err := db.Query(ctx, jsonRateSQL, reyloNamed("json_rate.sql: parameter :p", reyloJSONArg(q.P)))
 	if err != nil {
 		return JSONRateRow{}, err
 	}
@@ -41,7 +41,7 @@ func (q JSONRateQuery) Run(ctx context.Context, db DBTX) (JSONRateRow, error) {
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q JSONRateQuery) Queue(b *pgx.Batch) *Queued[JSONRateRow] {
 	r := new(Queued[JSONRateRow])
-	b.Queue(jsonRateSQL, reyloJSONArg(q.P)).Query(func(rows pgx.Rows) error {
+	b.Queue(jsonRateSQL, reyloNamed("json_rate.sql: parameter :p", reyloJSONArg(q.P))).Query(func(rows pgx.Rows) error {
 		r.value, r.err = pgx.CollectExactlyOneRow(rows, scanJSONRateRow)
 		r.done = true
 		return r.err

@@ -4,7 +4,7 @@
 // digits, src/drivers-mysql.ts); a reader takes each driver's form of the value, and the raw one a
 // Standard Query's driver hands over.
 import type { Read, Write } from "./statement.ts";
-import { bigInteger, bitsInteger, DecodeError, float32s, truth, vectorText, writeJson } from "./values.ts";
+import { bigInteger, bitsInteger, bytesOf, DecodeError, float32s, truth, vectorText, writeJson } from "./values.ts";
 import { refuse, writeBytes } from "./writers.ts";
 
 /** A BIGINT as a BigInt, from its digits or the driver's own. */
@@ -21,6 +21,15 @@ export const readDocument: Read = (v, _, parsed) => (typeof v === "string" && !p
 
 /** Binary data. Bun.sql reads a BIT(1) as a truth value, whatever type the statement gives it. */
 export const readBytes: Read = (v) => (typeof v === "boolean" ? Uint8Array.of(+v) : v);
+
+/** The bytes a document holds as MySQL writes them there, by their protocol type and in base64, `base64:type15:AQI=`. Text of no such form is an argument of another type that `coalesce` picked, whose bytes a column gives. */
+export const readWrittenBytes: Read = (v) => {
+  const type = /^base64:type\d+:/.exec(v);
+  return type ? bytesOf(v.slice(type[0].length), "base64") : bytesOf(v, "utf8");
+};
+
+/** The truth value a document holds of a BIT(1), in the same form. */
+export const readWrittenBit: Read = (v, name) => (readWrittenBytes(v, name) as Uint8Array)[0] !== 0;
 
 /** A SET as a Set of its members. */
 export const readSet: Read = (v) => (typeof v === "string" ? new Set(v === "" ? [] : v.split(",")) : Array.isArray(v) ? new Set(v) : v);
@@ -46,9 +55,11 @@ export const writeValue: Write = (v, name) => (typeof v === "number" && !Number.
 /**
  * A whole number of an integer parameter, as a BigInt: mysql2 binds a number as a DOUBLE, which
  * MySQL refuses for a LIMIT, and once a statement has run with one in an integer's place reads
- * later digits through it, rounding a BIGINT past 2^53. A fraction stays the DOUBLE it is.
+ * later digits through it, rounding a BIGINT past 2^53. So is a string of digits, which an adapter that
+ * writes values into the statement would quote: a LIMIT refuses one, and arithmetic reads it as a
+ * DOUBLE. A fraction stays the DOUBLE it is.
  */
-export const writeInteger: Write = (v, name, bound) => (Number.isInteger(v) ? BigInt(v) : writeValue(v, name, bound));
+export const writeInteger: Write = (v, name, bound) => (/^-?\d+$/.test(v as string) ? BigInt(v as string) : writeValue(v, name, bound));
 
 /** A JSON value as its text. One the statement takes no NULL for is given null here, which is JSON's null. */
 export const writeDocument: Write = (v, name) => (v === undefined ? refuse(name, "is missing, and the statement takes no null for it.") : (writeJson(v, "mysql", (why) => refuse(name, why)) ?? null));

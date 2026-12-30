@@ -5,7 +5,7 @@ import type { Inputs, QueryDefinition } from "./definition.ts";
 import { bareName } from "./engine-type.ts";
 import { readExactJson } from "./pieces.ts";
 import { resolved, wrapped } from "./resolve.ts";
-import { readBigInteger, readDecimal, readDocument, writeDocument, writeNumber, writeWhole } from "./sqlserver-values.ts";
+import { readBigInteger, readDecimal, readDocument, readWrittenBytes, writeDocument, writeNumber, writeWhole } from "./sqlserver-values.ts";
 import type { Read, Statement, Write } from "./statement.ts";
 import type { Kind } from "./values.ts";
 import { writeBytes, writeInstant, writeWallClock } from "./writers.ts";
@@ -77,7 +77,7 @@ export function resolveSqlserver(q: Module): Statement<"sqlserver"> {
   const { order = q.params } = q;
   return {
     ...resolved(q, { writerOf, json: writeDocument }),
-    read: q.columns?.map(([, kind], i) => wrapped(q, i, READERS[kind], readExactJson)),
+    read: q.columns?.map(([, kind], i) => wrapped(q, i, READERS[kind], readExactJson, (kind) => (kind === "bytes" ? readWrittenBytes : undefined))),
     declare: order.map((name) => q.inputs?.[name] && declared(q.inputs[name]!)),
   };
 }

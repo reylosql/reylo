@@ -7,6 +7,7 @@
 //! place — never a binary inside `node_modules/`. npm's `reylo` command pins its own version, and
 //! says so to the binary it runs.
 
+use reylo_engine::cache::{self, is_version};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -182,18 +183,6 @@ fn locked_js(dir: &Path) -> Result<Option<(PathBuf, String)>, String> {
     Ok(None)
 }
 
-/// Whether `version` is a version as Cargo writes one: three numbers between dots, then a
-/// pre-release or build part of letters, digits, `.`, `-` and `+`. So it is one name in a directory
-/// and one segment of a URL, never a path.
-fn is_version(version: &str) -> bool {
-    let (core, rest) = match version.find(['-', '+']) {
-        Some(at) => version.split_at(at),
-        None => (version, ""),
-    };
-    let parts: Vec<&str> = core.split('.').collect();
-    parts.len() == 3 && parts.iter().all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) && rest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
-}
-
 /// A version's numbers, to order versions by; a pre-release's suffix ranks it with its release.
 fn numbers(version: &str) -> Vec<u64> {
     version.split(['.', '-', '+']).map_while(|part| part.parse().ok()).collect()
@@ -202,7 +191,7 @@ fn numbers(version: &str) -> Vec<u64> {
 /// The binary of `version` for this platform: from the cache, else fetched from the release.
 fn binary(version: &str, lock: &Path) -> Result<PathBuf, String> {
     let platform = PLATFORM.ok_or("Reylo's releases have no binary for this platform")?;
-    let dir = cache()?.join("versions").join(version);
+    let dir = cache::dir()?.join("versions").join(version);
     let path = dir.join(EXE);
     if path.is_file() {
         return Ok(path);
@@ -246,20 +235,6 @@ fn binary(version: &str, lock: &Path) -> Result<PathBuf, String> {
     }
     std::fs::rename(&partial, &path).map_err(|e| format!("cannot move {} into place: {e}", partial.display()))?;
     Ok(path)
-}
-
-/// The user's cache directory for Reylo: `~/Library/Caches/reylo` on macOS, `%LOCALAPPDATA%\reylo`
-/// on Windows, else `$XDG_CACHE_HOME/reylo` or `~/.cache/reylo`.
-fn cache() -> Result<PathBuf, String> {
-    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let base = if cfg!(target_os = "macos") {
-        var("HOME").map(|h| h.join("Library/Caches"))
-    } else if cfg!(windows) {
-        var("LOCALAPPDATA")
-    } else {
-        var("XDG_CACHE_HOME").or_else(|| var("HOME").map(|h| h.join(".cache")))
-    };
-    Ok(base.ok_or("no cache directory: HOME is not set")?.join("reylo"))
 }
 
 fn fetch(url: &str) -> Result<Vec<u8>, String> {

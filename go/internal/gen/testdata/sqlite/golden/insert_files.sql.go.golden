@@ -30,7 +30,7 @@ func (r InsertFilesFile) reyloMembers() []reyloMember {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertFilesQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	res, err := db.ExecContext(ctx, insertFilesSQL, reyloRowsArg("insert_files.sql: parameter :files", reyloOrEmpty(q.Files), false))
+	res, err := db.ExecContext(ctx, insertFilesSQL, reyloNamed("insert_files.sql: parameter :files", reyloRowsArg(reyloOrEmpty(q.Files), false)))
 	if err != nil {
 		return 0, err
 	}

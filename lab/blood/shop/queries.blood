@@ -2,7 +2,7 @@
 namespace shop.queries
 
 /// A result that isn't what its query was generated for, as after the database changed, or a value a
-/// list of rows can't send. It shows as `queries/invoice.sql: day can't hold infinity`.
+/// parameter can't send. It shows as `queries/invoice.sql: day can't hold infinity`.
 @derive(Eq)
 pub struct Unreadable {
     pub query: str,
@@ -106,6 +106,23 @@ pub fn add_events(p: AddEventsParams) -> i64 needs { sql.Db } fails { sql.Error,
     sql.frag(r#"insert into events ("payload") SELECT nullif("reylo.e".value -> '$."payload"', 'null') FROM json_each(?) AS "reylo.e" WHERE true ORDER BY "reylo.e".key"#).prepare()?.exec([sql.text(reylo_list([e.json()? for e in p.events]))])?
 }
 
+pub struct AddFileParams {
+    pub id: i64,
+    pub raw: [u8],
+    pub price: view sql.Val,
+    pub weight: Option<f64>,
+}
+
+/// `queries/add_file.sql`
+pub fn add_file(p: AddFileParams) -> i64 needs { sql.Db } fails { sql.Error, Unreadable } {
+    sql.frag("insert into files (id, raw, price, weight) values (?, ?, ?, ?)").prepare()?.exec([
+        sql.int(p.id),
+        sql.bytes(p.raw.to_vec().view_of()),
+        reylo_val(p.price.to_owned(), "queries/add_file.sql", "price")?,
+        match p.weight { .Some(v) => sql.real(reylo_real(v, "queries/add_file.sql", "weight")?), .None => sql.null() },
+    ])?
+}
+
 pub struct AddFilesFilesItem {
     pub id: i64,
     pub raw: Vec<u8>,
@@ -156,7 +173,7 @@ impl ReyloRow for AddOrderRow {
 
 /// `queries/add_order.sql`
 pub fn add_order(p: AddOrderParams) -> AddOrderRow needs { sql.Db } fails { sql.Error, Unreadable } {
-    reylo_one("queries/add_order.sql", reylo_rows(.Returning, "insert into orders (customer_id, total) values (?, ?) returning id, placed_at", [sql.int(p.customer_id), sql.real(p.total)])?)?
+    reylo_one("queries/add_order.sql", reylo_rows(.Returning, "insert into orders (customer_id, total) values (?, ?) returning id, placed_at", [sql.int(p.customer_id), sql.real(reylo_real(p.total, "queries/add_order.sql", "total")?)])?)?
 }
 
 pub struct AddOrdersOrdersItem {
@@ -701,10 +718,19 @@ priv fn reylo_sent_json<T: std.Json + std.Eq>(v: T, query: str, column: str) -> 
     fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold NaN or an infinity, which JSON has no form for" }
 }
 
-/// JSON has no infinity, and SQLite reads one from a number past the largest. A NaN would be a null,
-/// which a statement may skip the row for.
-priv fn reylo_real_json(x: f64, query: str, column: str) -> str fails { Unreadable } {
-    if x != x { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold NaN" } }
+priv fn reylo_real(x: f64, query: str, column: str) -> f64 fails { Unreadable } {
+    if x != x { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold NaN, which SQLite keeps as NULL" } }
+    x
+}
+
+priv fn reylo_val(move v: sql.Val, query: str, column: str) -> sql.Val fails { Unreadable } {
+    if v is .Real(x) { let _ = reylo_real(x, query, column)? }
+    v
+}
+
+/// JSON has no infinity, and SQLite reads one from a number past the largest.
+priv fn reylo_real_json(given: f64, query: str, column: str) -> str fails { Unreadable } {
+    let x = reylo_real(given, query, column)?
     if x > std.f64.MAX { return "9e999" }
     if x < -std.f64.MAX { return "-9e999" }
     std.json.encode(x)

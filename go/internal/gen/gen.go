@@ -101,13 +101,18 @@ func Main(name string, args []string, stdout, stderr io.Writer) int {
 		outs := map[string][]byte{}
 		var err error
 		if len(d.files) > 0 {
+			var project resolved
+			project, err = proj.project(d.path)
 			var ds []Descriptor
 			for _, f := range d.files {
-				ds = append(ds, descs[f])
+				desc := descs[f]
+				if err == nil {
+					desc.tag, err = project.tag(f)
+				}
+				ds = append(ds, desc)
 			}
-			var codecs Codecs
-			if codecs, err = proj.codecs(d.path); err == nil {
-				outs, err = Generate(t, codecs, d.name, d.files, ds)
+			if err == nil {
+				outs, err = Generate(t, project.codecs, d.name, d.files, ds)
 			}
 			if err == nil {
 				err = foreign(d.path, outs)

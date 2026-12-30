@@ -1,0 +1,1 @@
+select json_object('l', lag(mask) over (order by id), 'm', max(enabled) over (), 'n', nullif(coalesce(mask, mask), 5), 'i', if(id = 1, mask, any_value(mask)), 'c', case when id = 1 then enabled else greatest(enabled, enabled) end, 'b', if(id = 1, mask, mask), 'x', nullif(mask, coalesce(mask, 5))) as o from flags group by id, mask, enabled

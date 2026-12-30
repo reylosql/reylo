@@ -1,0 +1,6 @@
+# What the generated Go refuses of mysql's types: the codecs, the type, the value (* where no code is written for
+# the type) and the places, with the modes where only some refuse it. Every other value comes back exactly.
+defaults | point | * | row(write) rows(write)
+defaults | vector | * | json
+library | point | * | row(write) rows(write)
+library | vector | * | json

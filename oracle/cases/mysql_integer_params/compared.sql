@@ -1,0 +1,1 @@
+select id from counts where tiny = :tiny and tiny_un = :tiny_un and small = :small and small_un = :small_un and medium = :medium and medium_un = :medium_un and whole = :whole and big = :big and big_un = :big_un and flag = :flag
