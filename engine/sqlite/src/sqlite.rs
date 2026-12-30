@@ -2900,8 +2900,13 @@ impl Analyzer<'_> {
             }
             "=" | "!=" | "<" | "<=" | ">" | ">=" | "and" | "or" | "in" | "between" | "&" | "|" | "<<" | ">>" => {
                 let (l, r) = (arg(&n.left), arg(&n.right));
-                let list_non_null = n.list.iter().all(|x| self.type_of(x, scope).non_null);
-                let right_non_null = if n.right.is_some() { r.non_null } else { list_non_null && n.select.is_none() };
+                // `x IN (SELECT …)` is NULL only for a NULL `x` or beside a NULL the subquery returns, and
+                // false over no rows.
+                let right_non_null = match n.select.as_deref() {
+                    Some(sub) => self.select_column(sub, 0, scope).non_null,
+                    None if n.right.is_some() => r.non_null,
+                    None => n.list.iter().all(|x| self.type_of(x, scope).non_null),
+                };
                 Fact::new("integer", l.non_null && right_non_null)
             }
             "is" | "is not" | "isnull" | "notnull" | "exists" => Fact::new("integer", true),

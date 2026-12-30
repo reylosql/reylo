@@ -1,0 +1,1 @@
+select json_build_object('has', exists (select 1 from posts where author_id = p.id and title = $1), 'in', id in (select author_id from posts where title = $1)) as j, json_agg(json_build_object('has', exists (select 1 from posts where author_id = p.id and title = $1))) over () as l from people p

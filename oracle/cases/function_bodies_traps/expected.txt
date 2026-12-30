@@ -13,8 +13,8 @@ nested_from_distinct.sql: many () -> { v: int8? } key (v)
 nested_group.sql: many () -> { n: int8 }
 nested_pin.sql: many () -> { id: int8 } key (id)
 one_field_composite.sql: one () -> { j: jsonb { v: { a: int32? }? } }
-one_output_out.sql: many (p: int8) -> { doc: jsonb? }
-one_output_row.sql: many (p: int8) -> { doc: jsonb? }
+one_output_out.sql: many (p: int8) -> { doc: jsonb { id: int64?, post_id: int64?, body: string?, note: string? }? }
+one_output_row.sql: many (p: int8) -> { doc: jsonb { id: int64?, post_id: int64?, body: string?, note: string? }? }
 one_output_row_star.sql: many (p: int8) -> { doc: jsonb { id: int64?, post_id: int64?, body: string?, note: string? } }
 order_by_position.sql: many () -> { id: int8 } key (id)
 path_of_a_caller.sql: many () -> { b: text(¬NUL)? }
@@ -37,8 +37,8 @@ values_column.sql: many () -> { open: bool? }
 whole_row_derived.sql: many () -> { v: bool? }
 whole_row_inner_alias.sql: many () -> { v: bool? }
 whole_row_lateral_alias.sql: many () -> { v: bool? }
-whole_row_listed.sql: many (p: int8) -> { doc: jsonb? }
-whole_row_out.sql: one (x: int8) -> { doc: jsonb? }
+whole_row_listed.sql: many (p: int8) -> { doc: jsonb string? }
+whole_row_out.sql: one (x: int8) -> { doc: jsonb int64? }
 whole_row_renamed.sql: many () -> { v: bool? }
 whole_row_stored.sql: many () -> { v: bool }
 whole_row_table.sql: one (p: int8) -> { doc: jsonb string?[] }

@@ -34,7 +34,7 @@ right_on_outer.sql: many () -> { j: jsonb { x: string? } }
 scalar_in_agg.sql: many () -> { j: jsonb { xs: ({ x: any, e: any })[]? } }
 scalar_in_agg_direct.sql: many () -> { j: jsonb { xs: ({ e: int32, y: { x: any } })[]? } }
 srf_unknown_owner.sql: many () -> { j: jsonb { xs: string?[]?, y: string? } }
-sublink_testexpr.sql: many () -> { j: jsonb { x: string?, b: any } }
+sublink_testexpr.sql: many () -> { j: jsonb { x: string?, b: boolean? } }
 to_jsonb_outer_row.sql: many () -> { j: jsonb { q: { id: int32?, a: string?, b: string? }? } }
 to_jsonb_outer_row_tested.sql: many () -> { j: jsonb { q: { id: int32, a: string?, b: string }? } }
 to_jsonb_outer_row_where.sql: many () -> { j: jsonb { q: { id: int32, a: string, b: string }? } }

@@ -1131,6 +1131,11 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
         Some(found) => not_null.extend(found),
         None => pending = true,
     }
+    // An `x IN (SELECT …)` whose `x` and whose subquery's values are never NULL.
+    match compared_flags(q, count, views, host, dialect, depth) {
+        Some(found) => not_null.extend(found),
+        None => pending = true,
+    }
     // The outer columns' flags without the subquery items' pessimism, by projection position.
     match outer_flags(q, host) {
         Some(found) => not_null.extend(found),
@@ -1278,6 +1283,56 @@ fn branch_flags(q: &Query, definitions: &crate::mysql_nulls::Views, host: &Host)
             at += 1;
         }
         found.extend(never_null.then_some(*i));
+    }
+    (!pending).then_some(found)
+}
+
+/// The columns of `q` that are `x IN (SELECT …)`, or `x op ANY` or `ALL (SELECT …)`, under a NOT or not, and
+/// never NULL, by position. MySQL flags every one as nullable. It is true or false over no rows, and NULL only
+/// where a comparison of `x` with a value of the subquery is: what a query of that comparison over `q`'s rows
+/// and the subquery's says. Over an INTERSECT or an EXCEPT, it is NULL beside a NULL of any of its
+/// SELECTs, which the values they leave don't show.
+fn compared_flags(q: &Query, count: Option<usize>, views: &Views, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Vec<usize>> {
+    const ARM: &str = "reylo_arm";
+    fn compared(e: &Expr) -> Option<(&Expr, ast::BinaryOperator, &Query)> {
+        match e {
+            Expr::Nested(e) | Expr::UnaryOp { op: ast::UnaryOperator::Not, expr: e } => compared(e),
+            Expr::InSubquery { expr, subquery, .. } => Some((expr, ast::BinaryOperator::Eq, subquery)),
+            Expr::AnyOp { left, compare_op, right, .. } | Expr::AllOp { left, compare_op, right } => match right.as_ref() {
+                Expr::Subquery(subquery) => Some((left, compare_op.clone(), subquery)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn united(body: &SetExpr) -> bool {
+        match body {
+            SetExpr::SetOperation { left, op, right, .. } => *op == ast::SetOperator::Union && united(left) && united(right),
+            SetExpr::Query(q) => united(&q.body),
+            _ => true,
+        }
+    }
+    let SetExpr::Select(select) = q.body.as_ref() else { return Some(Vec::new()) };
+    let widths = widths(q);
+    if depth >= MAX_DERIVED_DEPTH || crate::mysql_nulls::rolls_up(&select.group_by) || widths.len() != select.projection.len() {
+        return Some(Vec::new());
+    }
+    let places = crate::analysis::places(&widths, count?);
+    let mut pending = false;
+    let mut found = Vec::new();
+    for (item, place) in select.projection.iter().zip(places) {
+        let Some((x, op, subquery)) = item_expr(item).and_then(compared).filter(|(x, _, subquery)| crate::mysql_branches::reads_one_row(x) && united(&subquery.body)) else { continue };
+        let value = Expr::CompoundIdentifier(vec![ast::Ident::new(ARM), ast::Ident::new("value")]);
+        let comparison = Expr::BinaryOp { left: Box::new(Expr::Nested(Box::new(x.clone()))), op, right: Box::new(value) };
+        let mut probe = crate::mysql_branches::reading(q, [&comparison], &[]);
+        let SetExpr::Select(select) = probe.body.as_mut() else { continue };
+        let alias = ast::TableAlias { explicit: true, name: ast::Ident::new(ARM), columns: vec![ast::TableAliasColumnDef::from_name("value")], at: None };
+        let relation = TableFactor::Derived { lateral: true, subquery: Box::new(subquery.clone()), alias: Some(alias), sample: None };
+        select.from.push(TableWithJoins { relation, joins: Vec::new() });
+        match prove(&probe, None, views, host, dialect, depth + 1) {
+            Some(proven) => found.extend(place.map(|place| place.start).filter(|_| proven.never_null(&proven.columns).first().is_some_and(|(never, _)| *never))),
+            None => pending = true,
+        }
     }
     (!pending).then_some(found)
 }

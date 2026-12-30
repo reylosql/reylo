@@ -1,4 +1,4 @@
-bare_alias.sql: many (p: int8) -> { doc: jsonb }
+bare_alias.sql: many (p: int8) -> { doc: jsonb string }
 built_in_series.sql: many () -> { doc: jsonb int32? }
 from_a_subquery.sql: many () -> { doc: jsonb string? }
 grouped.sql: many () -> { doc: jsonb string?, n: int8 }

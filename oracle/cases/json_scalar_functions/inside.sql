@@ -1,0 +1,1 @@
+select json_build_object('a', to_json(tags), 'n', to_jsonb(note), 'd', to_jsonb(doc)) as j, json_build_array(to_json(scores), to_json(id)) as l, coalesce(to_json(scores), '[]') as c, json_agg(to_json(tags)) over () as g from things

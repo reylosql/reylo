@@ -20,7 +20,7 @@ params.sql: many (1: text(¬NUL), 2: int4, 3: text(¬NUL)) -> { o: json { id: in
 returning.sql: many () -> { o: jsonb { id: int64, body?: string, member?: int64 }, a: json { member?: int64, title: string, body?: string } }
 strip.sql: many () -> { o: jsonb { id: int64, bio?: string, in: { score?: int32, doc?: any, in: { bio?: string } } }, j: json { id: int64, bio?: string, doc?: any } }
 strip_aggregate.sql: many () -> { id: int8, posts: jsonb ({ title?: string, body?: string })[], bodies: jsonb ({ body?: string })[], plain: jsonb string?[] } key (id)
-strip_arrays.sql: many () -> { o: jsonb { items: [string?, { bio?: string }, null], tags?: any, docs: [any] }, a: json [string?, { bio?: string }] }
+strip_arrays.sql: many () -> { o: jsonb { items: [string?, { bio?: string }, null], tags?: string?[], docs: [any] }, a: json [string?, { bio?: string }] }
 strip_case.sql: many () -> { o: jsonb { bio?: string }?, a: json { bio?: string }? }
 strip_case_alike.sql: many () -> { o: jsonb { bio?: string } | { bio: string }, a: jsonb ({ a?: string } | { b?: int32 })[] }
 strip_checked.sql: many () -> { o: jsonb { profile: any }, kept: jsonb { profile: { nick: string?, *: any } }, inner: jsonb { stripped: any } }

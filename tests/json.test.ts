@@ -310,18 +310,18 @@ test("Postgres: a numeric inside JSON is its exact digits, a string, as a numeri
     insert into prices values (1, 1.23456789012345678901, 12.5), (2, 'NaN', null)`;
   const own = await postgresDatabase("reylo_json_decimals", setup);
   const root = project(own.url, "pg");
-  const doc = `select id, amount, json_build_object('amount', amount, 'total', total) as doc, jsonb_build_object('amounts', array[amount]) as b from prices order by id\n`;
+  const doc = `select id, amount, json_build_object('amount', amount, 'total', total) as doc, jsonb_build_object('amounts', array[amount]) as b, to_jsonb(array[amount]) as list, to_json(amount) as alone from prices order by id\n`;
   const pg = driver("pg");
   const client = new pg.Client({ connectionString: own.url });
   await client.connect();
   try {
     const declared = await declarations(root, { "doc.sql": doc });
-    assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ["export type Row = { id: Id<number, \"public.prices.id\">; amount: string; doc: { amount: string; total: string | null }; b: { amounts: string[] } };"]);
+    assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ["export type Row = { id: Id<number, \"public.prices.id\">; amount: string; doc: { amount: string; total: string | null }; b: { amounts: string[] }; list: string[]; alone: number | \"NaN\" | \"Infinity\" | \"-Infinity\" };"]);
     await closeSessions();
     const read = await built(root, "doc", doc);
     const expected = [
-      { id: 1, amount: "1.23456789012345678901", doc: { amount: "1.23456789012345678901", total: "12.50000000000000000000" }, b: { amounts: ["1.23456789012345678901"] } },
-      { id: 2, amount: "NaN", doc: { amount: "NaN", total: null }, b: { amounts: ["NaN"] } },
+      { id: 1, amount: "1.23456789012345678901", doc: { amount: "1.23456789012345678901", total: "12.50000000000000000000" }, b: { amounts: ["1.23456789012345678901"] }, list: ["1.23456789012345678901"], alone: 1.2345678901234568 },
+      { id: 2, amount: "NaN", doc: { amount: "NaN", total: null }, b: { amounts: ["NaN"] }, list: ["NaN"], alone: "NaN" },
     ];
     for (const db of [own.sql, client]) assert.deepEqual(((await on(db).run(read)) as object[]).map((row) => ({ ...row })), expected);
   } finally {

@@ -1,0 +1,1 @@
+select to_json(id) as i, to_jsonb(big) as b, to_json(title) as t, to_json(note) as n, to_jsonb(mood) as m, to_json(at) as at, to_jsonb(price) as p, to_json(ok) as ok, to_json(doc) as d, to_jsonb(raw) as r, to_json(null::int) as z from things

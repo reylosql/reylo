@@ -1,0 +1,1 @@
+select not (id in (select author_id from posts)) as a, id in (select author_id from posts) and name > '' as b, coalesce(team_id in (select id from posts), false) as c, case when id in (select author_id from posts) then 1 else 2 end as d from people
