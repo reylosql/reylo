@@ -202,3 +202,18 @@ codecs! {
         dates: RustDates { Jiff = "jiff", Chrono = "chrono", Time = "time" },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::KINDS;
+
+    /// The standard every language is held to names each kind this table does, in its order.
+    #[test]
+    fn the_standard_lists_every_kind() {
+        let standard = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../LANGUAGES.md")).unwrap();
+        let (_, section) = standard.split_once("\n## Kinds of value\n").unwrap();
+        let section = section.split("\n## ").next().unwrap();
+        let listed: Vec<&str> = section.lines().filter_map(|line| line.strip_prefix("| `")?.split_once('`').map(|(key, _)| key)).collect();
+        assert_eq!(listed, KINDS);
+    }
+}
