@@ -2659,7 +2659,7 @@ mod tests {
         probe("select (with r as (select id from posts) select count(id) from r) as n", &format!("{posts}SELECT count(id) FROM r"), None);
         probe("select (with r as (select id from posts) select count(id) from r) as n from users u", &format!("{posts}SELECT count(id) FROM r"), Some(&format!("SELECT reylo_probe.* FROM users u, LATERAL ({posts}SELECT count(id) AS a0 FROM r) AS reylo_probe")));
         probe("with o as (select 1 as a) select (with r as (select id from posts) select count(id) from r, o) as n", "WITH o AS (SELECT 1 AS a), r AS (SELECT id FROM posts) SELECT count(id) FROM r, o", None);
-        probe("select (with a as (select id from posts) select (with b as (select id from a) select count(id) from b)) as n", "WITH a AS (SELECT id FROM posts), b AS (SELECT id FROM a) SELECT count(id) FROM b", None);
+        probe("select (with a as (select id from posts) select json_object('n', (with b as (select id from a) select count(id) from b))) as o", "WITH a AS (SELECT id FROM posts), b AS (SELECT id FROM a) SELECT count(id) FROM b", None);
         probe("select (with r as (select id from posts) select count(id) from (select id from r) d) as n", &format!("{posts}SELECT count(id) FROM (SELECT id FROM r) d"), None);
         // Sibling subqueries each carry their own.
         assert_eq!(

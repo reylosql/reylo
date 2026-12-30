@@ -193,7 +193,7 @@ test("Postgres: every type on its docs page is inside JSON what it is as a colum
       whole: { sql: `select ${list}, to_jsonb(e) as doc, row_to_json(e) as docj, (select jsonb_agg(x) from every x where x.n = e.n) as docs, (select jsonb_agg(to_jsonb(x)) from seen x where x.n = e.n) as viewed from every e order by n\n`, places: { to_jsonb: field("doc"), row_to_json: field("docj"), jsonb_agg: item("docs"), view: item("viewed") } },
       lone: { sql: `select ${list}, ${names.map((name) => `to_json("${name}") as "${name} alone"`).join(", ")} from every order by n\n`, places: { to_json: { type: (row) => Object.fromEntries(names.map((name) => [name, row[`${name} alone`]!])), value: (row) => Object.fromEntries(names.map((name) => [name, row[`${name} alone`]])) } } },
       fetched: { sql: `select ${names.map((name) => `${fetch(name)} as "${name}"`).join(", ")}, ${(object("json", fetch) as string[]).map((part, i) => `${part} as doc${i}`).join(", ")} from every e order by n\n`, places: { subquery: halves("doc") } },
-      through: { sql: `with c as (select * from every union all select * from every where false) select ${list}, ${(object("json", (name) => `case when n > 0 then "${name}" end`) as string[]).map((part, i) => `${part} as doc${i}`).join(", ")} from c order by n\n`, places: { case: halves("doc") } },
+      through: { sql: `with c as (select * from every union all select * from every where false) select ${list}, ${(object("json", (name) => `case when n > 0 then "${name}" else "${name}" end`) as string[]).map((part, i) => `${part} as doc${i}`).join(", ")} from c order by n\n`, places: { case: halves("doc") } },
     };
     // A zone whose offset of 1880 has seconds, which Postgres writes inside a document.
     for (const run of [(sql: string) => client.query(sql), (sql: string) => own.sql.unsafe(sql)]) await run("set timezone = 'America/Los_Angeles'");
@@ -274,11 +274,16 @@ test("MySQL: every type on its docs page is inside JSON what it is as a column, 
     const computed = Object.entries(MYSQL_COMPUTED), each = computed.map(([name, value]) => `${value} as ${name}`).join(", "), values = `json_object(${computed.map(([name, value]) => `'${name}', ${value}`).join(", ")})`;
     const drawn = "MySQL writes a geometry inside JSON as GeoJSON, and a column with no codec is its bytes.";
     const unplaced = "MySQL's GeoJSON names no SRID, and neither does the column's type.";
+    const untyped = "MySQL hands on a copy of a BIT as its bytes or its digits, so a column of one is `unknown`, and a value inside JSON `Json`.";
     for (const coded of [false, true]) {
       const root = project(own.url, "mysql2", coded), clients = [own.db, mariadb];
       const differs: Differs = coded ? { flat: unplaced } : { spot: drawn, flat: drawn };
-      const held = await compare(root, names, placesOf(names, { object, array: (value) => `json_array(${value})`, aggregate: (value) => `json_arrayagg(${value})` }), differs, clients);
+      const { fetched, ...places } = placesOf(names, { object, array: (value) => `json_array(${value})`, aggregate: (value) => `json_arrayagg(${value})` });
+      const held = await compare(root, names, places, differs, clients);
       assert.deepEqual([...held].sort(), Object.keys(differs).sort());
+      // A subquery's geometry has no declared SRID, and a BIT it hands on is untyped in either.
+      const spot = coded ? unplaced : drawn, copied: Differs = { spot, flat: spot, bit1: untyped, bits: untyped };
+      assert.deepEqual([...await compare(root, names, { fetched: fetched! }, copied, clients)].sort(), Object.keys(copied).sort());
       await compare(root, Object.keys(MYSQL_COMPUTED), {
         computed: { sql: `select ${each}, ${values} as doc from every order by n\n`, places: { object: field("doc") } },
         // Beside an aggregate MySQL reads a value from a temporary table, and writes a truth value as its integer.
