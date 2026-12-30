@@ -515,14 +515,20 @@ fn sized_within(a: &Param, b: &Param) -> bool {
 
 /// Whether SQLite stores every value of `a` where it stores `b`'s, whatever each is declared: a DATE
 /// and a DATETIME both hold any value a NUMERIC column does, and one a CHECK keeps to a single kind of
-/// value holds what a column of that kind does. A type under no name is a value the statement computes:
-/// a cast to NUMERIC keeps an INTEGER and a REAL as they are, and a column that holds a REAL among
-/// others takes one as it is. Elsewhere a name decides what a value becomes, as
+/// value holds what a column of that kind does. Elsewhere a name decides what a value becomes, as
 /// Postgres's `cidr` drops the host bits an `inet` keeps.
+///
+/// So is a number, where either type is one the statement computes, under no name, and `b` holds each
+/// kind of number `a` does: a cast to NUMERIC beside a REAL or a NUMERIC column. Text isn't, since a
+/// NUMERIC column makes a number of its digits.
 fn one_storage(a: &Type, b: &Type, dialect: Dialect) -> bool {
-    let holds = |b: &Type| matches!(&b.kind, Kind::Union(any) if a.members().iter().all(|kept| any.members.iter().any(|m| m.kind == kept.kind)));
-    let stored = matches!(a.kind, Kind::Union(_)) || of_numeric_affinity(a) || b.label.is_none();
-    dialect == Dialect::Sqlite && (stored && a.kind == b.kind || (stored || a.label.is_none()) && holds(b))
+    let Kind::Union(any) = &b.kind else {
+        return dialect == Dialect::Sqlite && a.kind == b.kind && (matches!(a.kind, Kind::Union(_)) || of_numeric_affinity(a));
+    };
+    let holds = |kind: &Kind| any.members.iter().any(|m| m.kind == *kind);
+    let stored = (matches!(a.kind, Kind::Union(_)) || of_numeric_affinity(a)) && (a.kind == b.kind || holds(&a.kind));
+    let number = (a.label.is_none() || b.label.is_none()) && a.members().iter().all(|m| matches!(m.kind, Kind::Integer(_) | Kind::Float(_)) && holds(&m.kind));
+    dialect == Dialect::Sqlite && (stored || number)
 }
 
 /// Whether a SQLite type is a value of a column of NUMERIC affinity, which stores any kind of value:
@@ -684,6 +690,9 @@ mod tests {
         let stores = |a: &Type, b: &Type| one_storage(a, b, Dialect::Sqlite);
         assert!(stores(&real, &cast) && stores(&real, &column) && stores(&cast, &column));
         assert!(!stores(&cast, &real) && !stores(&column, &real) && !stores(&column, &cast));
+        // A code of digits is no number: read as a NUMERIC column's, it would lose its leading zeros.
+        let code = Type::union(vec![Type::string(), Type::bytes()]).named("TEXT");
+        assert!(!stores(&code, &column) && !stores(&Type::string(), &column));
         // Never in place of a wider one a use is cast to.
         let cast = Param { cast: Some("decimal(14,4)".into()), ..Param::new("v", decimal(14, 4)) };
         assert!(!sized_within(&Param::new("v", decimal(12, 2)), &cast) && sized_within(&cast, &Param::new("v", plain)));
