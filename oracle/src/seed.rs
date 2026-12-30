@@ -225,7 +225,8 @@ struct Column {
     /// `format_type` of the column's type, the cast a literal is written with: it carries the
     /// schema of a type outside `search_path`.
     ty: String,
-    /// The base type's `typcategory`, `typtype` and `typname`, the element type's for an array.
+    /// The base type's `typcategory`, `typtype` and `typname`, the element type's for an array or
+    /// a domain over one.
     category: String,
     kind: String,
     base: String,
@@ -244,7 +245,8 @@ const TABLES_QUERY: &str = "SELECT c.oid::regclass::text, a.attname::text, pg_ca
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
     JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
     JOIN pg_type t ON t.oid = a.atttypid \
-    JOIN pg_type bt ON bt.oid = CASE WHEN t.typcategory = 'A' THEN t.typelem WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END \
+    JOIN pg_type d ON d.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END \
+    JOIN pg_type bt ON bt.oid = CASE WHEN d.typcategory = 'A' THEN d.typelem ELSE d.oid END \
     WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_' \
     ORDER BY c.oid, a.attnum";
 
@@ -254,7 +256,8 @@ const TABLES_QUERY: &str = "SELECT c.oid::regclass::text, a.attname::text, pg_ca
 const TYPE_QUERY: &str = "SELECT pg_catalog.format_type(t.oid, -1), bt.typcategory::text, bt.typtype::text, bt.typname::text, t.typcategory = 'A', bt.typdelim::text, \
     coalesce((SELECT array_agg(e.enumlabel::text ORDER BY e.enumsortorder) FROM pg_enum e WHERE e.enumtypid = bt.oid), '{}') \
     FROM pg_type t \
-    JOIN pg_type bt ON bt.oid = CASE WHEN t.typcategory = 'A' THEN t.typelem WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END \
+    JOIN pg_type d ON d.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END \
+    JOIN pg_type bt ON bt.oid = CASE WHEN d.typcategory = 'A' THEN d.typelem ELSE d.oid END \
     WHERE t.oid = $1";
 
 async fn tables(client: &Client) -> Result<Vec<Table>, String> {
