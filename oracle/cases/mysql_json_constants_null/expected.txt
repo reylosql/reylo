@@ -10,5 +10,5 @@ rollup.sql: many () -> { doc: json { kind: varchar(≤20)?, none: null?, n: bigi
 same_keys.sql: many () -> { doc: json { id: int, last4: varchar(≤20)? }, first: json { n: varchar(≤20)? }, nested: json { kind: varchar(≤20), of: (varchar(≤20)?) } }
 scalar_case.sql: many () -> { doc: json { never: null?, some: int | bigint?, state: varchar('on')?, first: int | bigint?, if: int | bigint? } }
 three_kinds.sql: many () -> { method: json { kind: varchar('card'), last4: varchar(≤20)? } | { kind: varchar('bank' | 'cash'), last4: null? } }
-through_with.sql: many () -> { method: json? }
+through_with.sql: many () -> { method: json { kind: varchar('card'), last4: varchar(≤20)? } | { kind: varchar('bank'), last4: null? } }
 tuple.sql: many () -> { pair: json (bigint(1), null?), list: json (null?, int), lone: json (null?) }

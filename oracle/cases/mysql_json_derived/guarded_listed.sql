@@ -1,0 +1,1 @@
+with t(user_id, by_title) as (select user_id, json_objectagg(title, score) from posts group by user_id) select u.id, coalesce(t.by_title, json_object()) as totals, json_object('totals', coalesce(t.by_title, json_object())) as inside from users u left join t on t.user_id = u.id

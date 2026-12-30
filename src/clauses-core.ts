@@ -9,6 +9,7 @@
 // Each clause carries its own `assemble`, so an app that imports no clause bundles no SQL writer.
 import * as mysql from "./mysql-values.ts";
 import { writeFloat } from "./postgres-values.ts";
+import { FRAGMENT, pieceOf, type Pieces } from "./piece.ts";
 import { CLAUSE, isClause, MODULE } from "./query-internals.ts";
 import { query as queryOf, type Query } from "./query.ts";
 import * as sqlite from "./sqlite-values.ts";
@@ -20,8 +21,6 @@ import { ParameterError } from "./values.ts";
 // takes them too.
 /** The key of a column's name. */
 export const COLUMN: unique symbol = Symbol.for("reylo.column");
-/** The key of a fragment's text and values. */
-export const FRAGMENT: unique symbol = Symbol.for("reylo.fragment");
 
 /**
  * A column of a query's rows, the query's `$` and the column's name, which a fragment writes as the column's name.
@@ -146,7 +145,6 @@ export function count<Params, Row, D extends "postgres" | "mysql" | "sqlite", E>
 }
 
 const isColumn = (v: unknown): v is Column => v !== null && typeof v === "object" && COLUMN in v;
-const isFragment = (v: unknown): v is Fragment => v !== null && typeof v === "object" && FRAGMENT in v;
 
 // What comes in order: a filter and a sort read the same rows whichever comes first, a page takes
 // them sorted and filtered, and a count counts them.
@@ -267,14 +265,14 @@ function assemble(q: Statement, given: readonly Clause[]): Statement {
   };
   // A fragment's SQL: its text as written, a column as its name, a nested fragment as its own SQL,
   // and any other value bound. A value left undefined is the app's to leave out with its clause.
-  const write = (fragment: Fragment, stage: string): string => {
-    const { strings, values } = fragment[FRAGMENT];
+  const write = ({ strings, args }: Pieces, stage: string): string => {
     let out = strings[0] ?? "";
-    values.forEach((v, i) => {
+    args.forEach((v, i) => {
+      const piece = pieceOf(v);
       if (isColumn(v)) {
         if (!names.has(v[COLUMN])) reject(`A ${stage} names the column "${v[COLUMN]}", which this query doesn't return: it returns ${[...names].map((n) => `"${n}"`).join(", ")}.`);
         out += `reylo_query.${quote(v[COLUMN])}`;
-      } else if (isFragment(v)) out += closed(write(v, stage), stage);
+      } else if (piece) out += closed(write(piece, stage), stage);
       else if (v === undefined) reject(`A ${stage} binds undefined at its value ${i + 1}: give the clause only where its value is defined.`);
       // A clause or a query is no value: a condition or a sort nests as a sql fragment, and a subquery is SQL the fragment writes.
       else if (isClause(v)) reject(`A ${stage} holds a clause at its value ${i + 1}: nest a condition or a sort as a sql fragment, sql\`…\`, rather than as a where or an orderBy.`);
@@ -297,7 +295,7 @@ function assemble(q: Statement, given: readonly Clause[]): Statement {
     });
     return out;
   };
-  const own = (fragment: Fragment, stage: string) => closed(write(fragment, stage), stage);
+  const own = (fragment: Fragment, stage: string) => closed(write(pieceOf(fragment)!, stage), stage);
   const filters = clauses.filter((c) => fragmentStage(c, counting) === "where").map((c) => `(${own(c[CLAUSE].fragment!, "filter")})`);
   if (filters.length) text += ` where ${filters.join(" and ")}`;
   // A sort leaves the count of the rows as it is, so a count takes none. A value that is a whole

@@ -1,2 +1,2 @@
 many.sql: many (items: ({ name?: varchar(≤4, ¬NUL)?, cost: numeric(10,2) })[]) -> { cost: numeric(10,2), name: varchar(≤4, ¬NUL)? }
-one.sql: one (item: { cost: numeric(10,2), name?: varchar(≤4, ¬NUL)? }) -> { cost: numeric(10,2), name: varchar(≤4, ¬NUL)?, doc: jsonb { cost: number(decimal) | 'NaN', name: string? } }
+one.sql: one (item: { cost: numeric(10,2), name?: varchar(≤4, ¬NUL)? }) -> { cost: numeric(10,2), name: varchar(≤4, ¬NUL)?, doc: jsonb { cost: numeric(10,2), name: varchar(≤4, ¬NUL)? } }

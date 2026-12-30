@@ -35,7 +35,7 @@ To use Reylo in Rust, you'll need:
   - **MySQL** 8.0.38 or later
   - **SQLite**
 
-ClickHouse and SQL Server work from TypeScript only, since sqlx has no driver for either.
+SQL Server and ClickHouse aren't supported in Rust yet.
 
 ### Install
 
@@ -293,7 +293,7 @@ A parameter can't be a Postgres row value, such as `:user::users`, since Postgre
 select input.owner from :input::row(owner users) as input
 ```
 
-A member holds only what its type does. A decimal finer than `numeric(12,2)` is an error, and a time finer than `timestamptz(3)` is cut.
+A member holds only what its type does. A decimal finer than `numeric(12,2)` or a text longer than `varchar(40)` is an error, and a time finer than `timestamptz(3)` is cut.
 
 ### Results
 
@@ -486,6 +486,31 @@ A JSON column with a JSON Schema `CHECK` is typed by what the schema admits, in 
 
 Any other JSON is a `serde_json::Value`, whose decimals `serde_json` rounds to an `f64`.
 
+### JSON parameters
+
+A JSON Schema in a parameter's cast types it. Before sending anything, `.run()` checks the value against it and fills in its defaults:
+
+```rust
+use sqlx::types::Json;
+
+#[reylo::sqlx::sql(r#"
+    insert into clicks (point) values (:point::jsonb('{
+      "type": "object",
+      "properties": {
+        "x": { "type": "integer", "minimum": 0 },
+        "y": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["x", "y"],
+      "additionalProperties": false
+    }'))
+"#)]
+pub mod record_click {}
+
+let point = Json(record_click::Point { x: -1, y: 20 });
+record_click::Query { point }.run(&pool).await?;
+// error: the parameter point at /x must be at least 0
+```
+
 ### Errors
 
 A mistake in a statement or its parameters fails to compile, where it is.
@@ -677,8 +702,8 @@ What Reylo for Rust can't do yet, and what to do instead:
 | A Postgres multirange column or parameter. sqlx can't prepare one | Cast it with `::text`, or read it as `array(select unnest(col))` |
 | A Postgres array of two or more dimensions. Setting `allow_nested_arrays` doesn't change this | Read it as JSON with `to_jsonb(col)` |
 | A `NULL` inside an array parameter | Take the rows in a `::rows(…)` |
+| The `\|\|` operator on MySQL. It's `OR` to the server, and joins strings on sqlx's connections | Write `or` or `concat(a, b)` |
 | A JSON key that's missing and one that's `null` are both `None` | Read the column as text |
-| A JSON parameter isn't checked against the JSON Schema in its cast | Add a `CHECK` to the column |
 | A decimal inside JSON that would be a `serde_json::Value`, as when it shares a key with a float or text | Cast it to text inside the JSON |
 
 Some values have no Rust equivalent. Reading one is an error that names the column, and a cast in the statement reads it:

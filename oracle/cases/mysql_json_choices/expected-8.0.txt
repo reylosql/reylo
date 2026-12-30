@@ -1,3 +1,6 @@
-coalesce_text_after.sql: many () -> { doc: varchar, inside: json { k: any } }
+coalesce_text_after.sql: many () -> { doc: varchar, inside: json { k: json? } }
+guard_inside.sql: many () -> { doc: json { d: varchar? } }
+nested_text.sql: many () -> { doc: json { d: varchar? } }
 text_branch.sql: many () -> { doc: varchar? }
+text_branch_inside.sql: many () -> { doc: json { child: varchar? } }
 top_guard.sql: many () -> { doc: varchar }
