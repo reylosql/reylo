@@ -47,6 +47,12 @@ export const writeHstore: Write = (v, name) => (typeof v === "object" ? hstoreTe
 /** A money's decimal text. Postgres rounds one past the cents it holds without an error. */
 export const writeMoney: Write = (v, name) => (typeof v === "string" && /^-?\d+(?:\.\d{1,2}0*)?$/.test(v) ? v : refuse(name, `is a Postgres money, which holds cents: pass its decimal text, with two digits after the point at most (1234.56); got ${describe(v)}.`));
 
+/** The client a statement is bound for, by which what its database said is kept: Effect's is wrapped anew for each run, and names the one it stands for. */
+export const clientOf = (client: object): object => {
+  const effect = (client as Partial<EffectSql>)[EFFECT_SQL];
+  return effect?.dialect === "postgres" ? effect.key : client;
+};
+
 /** A value of a row type, a range or a geometric type, as Postgres's literal of it. */
 export const literalWriter = (type: EngineType): Write => (v, name) => postgresLiteral(type, v, (why) => refuse(name, `is ${why}`));
 
@@ -56,9 +62,7 @@ export const wholeArrayWriter = (element: EngineType, delim?: string): Write => 
 const moneyLocales = /* @__PURE__ */ new WeakSet<object>();
 /** The check that a session writes a money in the C locale's form, before a statement with a money parameter runs: once per client. */
 export const moneyCheck = (name: string): NonNullable<Statement["before"]> => (ask, client) => {
-  // Effect's client is wrapped anew for each run, and names the one it stands for.
-  const effect = (client as Partial<EffectSql>)[EFFECT_SQL];
-  const key = effect?.dialect === "postgres" ? effect.key : client;
+  const key = clientOf(client);
   // On a cache hit even awaiting an already settled promise would let the app roll back first.
   if (!moneyLocales.has(key)) return checkMoney(ask, key, name);
 };

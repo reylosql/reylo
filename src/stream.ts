@@ -71,10 +71,10 @@ export const streaming = (driver: Driver, client: AnyClient, lend: (q: Statement
     // An abort gives the connection back at once, though the loop's own code may be anywhere.
     const abort = () => void (on && !asking && close());
     try {
-      const bound = encode(q, params);
+      const bound = encode(q, params, client);
       on = await lend(q, signal);
       signal?.addEventListener("abort", abort, { once: true });
-      await q.before?.(async (text) => (await ask(text)).rows[0]![0], client);
+      await q.before?.(async (text) => (await ask(text)).rows[0]![0], client, bound);
       await ask("begin read only");
       await ask(`declare reylo no scroll cursor for ${sent(q, bound.text)}`, bound.values);
       for (let size = pageSize ?? 128; ; ) {

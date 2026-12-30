@@ -410,7 +410,7 @@ fn sqlite_declared_kind(declared: &str) -> String {
 
 const GEOMETRIC: [&str; 7] = ["point", "line", "lseg", "box", "path", "polygon", "circle"];
 
-fn geometric(t: &Value) -> Option<&str> {
+pub(crate) fn geometric(t: &Value) -> Option<&str> {
     label(t).filter(|l| GEOMETRIC.contains(l))
 }
 

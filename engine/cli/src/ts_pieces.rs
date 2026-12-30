@@ -8,7 +8,7 @@ use crate::ts_module::{
     compiled_text, element_kind, json_plan_codecs, literal, module_codecs, module_inputs, module_libraries, module_non_finite, plan_holds_decimal, row_source,
     whole_array_kind, ModuleInput,
 };
-use crate::typescript::{bare_name, column_kind, holds_whole_arrays, is_mysql_set, is_row_kind, is_true, items, js_string, kind};
+use crate::typescript::{bare_name, column_kind, geometric, holds_whole_arrays, is_mysql_set, is_row_kind, is_true, items, js_string, kind, label};
 use reylo_engine_core::api::utf16_offset;
 use reylo_engine_core::dialect::Dialect;
 use serde_json::{json, Value};
@@ -251,7 +251,7 @@ fn writer(p: &mut Pieces<'_>, dialect: Dialect, input: &Value) -> Option<String>
         return json_writer(p, dialect);
     }
     match dialect {
-        Dialect::Postgres => postgres_writer(p, t, k, input.get("delimiter")),
+        Dialect::Postgres => ordered(p, t, |p, source| postgres_writer(p, t, source, k, input.get("delimiter"))),
         Dialect::Mysql => Some(mysql_writer(p, t, k)),
         Dialect::Sqlite => Some(p.name(match k {
             "bytes" => "writeBytes",
@@ -272,26 +272,31 @@ fn writer(p: &mut Pieces<'_>, dialect: Dialect, input: &Value) -> Option<String>
     }
 }
 
-fn postgres_writer(p: &mut Pieces<'_>, t: &Value, k: &str, delimiter: Option<&Value>) -> Option<String> {
+/// The writer of a parameter's type `t`, which the module writes as `source` (`ordered`).
+fn postgres_writer(p: &mut Pieces<'_>, t: &Value, source: String, k: &str, delimiter: Option<&Value>) -> Option<String> {
     if kind(t) != "array" || !k.ends_with("[]") {
-        return postgres_scalar_writer(p, t, k);
+        return postgres_scalar_writer(p, t, source, k);
     }
     let delim = string_or_none(delimiter);
+    let named = holds_row(t);
+    let element = |of: &str, inner: &Value| if named { format!("{of}.element.type") } else { literal(inner) };
     if holds_whole_arrays(t) {
-        return Some(p.call("wholeArrayWriter", &[literal(&t["element"]["type"]), delim]));
+        return Some(p.call("wholeArrayWriter", &[element(&source, &t["element"]["type"]), delim]));
     }
     let mut inner = t;
+    let mut at = source.clone();
     let mut rest = k;
-    while let Some(element) = rest.strip_suffix("[]") {
-        rest = element;
+    while let Some(shorter) = rest.strip_suffix("[]") {
+        rest = shorter;
         if kind(inner) == "array" {
             inner = &inner["element"]["type"];
+            at = element(&at, inner);
         }
     }
     if kind(inner) == "never" {
-        return Some(p.call("literalWriter", &[literal(t)]));
+        return Some(p.call("literalWriter", &[source]));
     }
-    let scalar = postgres_scalar_writer(p, inner, rest);
+    let scalar = postgres_scalar_writer(p, inner, at, rest);
     // An element that is a JavaScript array itself is told from a level of the array by its kind.
     let own = matches!(rest, "json" | "vector" | "lseg" | "polygon") || rest.starts_with("multirange:");
     let element = if own { js_string(rest) } else { NONE.into() };
@@ -299,7 +304,7 @@ fn postgres_writer(p: &mut Pieces<'_>, t: &Value, k: &str, delimiter: Option<&Va
     Some(p.call("arrayWriter", &[or_none(scalar), delim, element]))
 }
 
-fn postgres_scalar_writer(p: &mut Pieces<'_>, t: &Value, k: &str) -> Option<String> {
+fn postgres_scalar_writer(p: &mut Pieces<'_>, t: &Value, source: String, k: &str) -> Option<String> {
     if kind(t) == "json" {
         return Some(p.name("writeJsonText"));
     }
@@ -313,7 +318,7 @@ fn postgres_scalar_writer(p: &mut Pieces<'_>, t: &Value, k: &str) -> Option<Stri
         "interval" => p.name("writeInterval"),
         "decimal" if kind(t) == "decimal" && !(is_true(&t["nan"]) && is_true(&t["infinity"])) => p.call("numericWriter", &[is_true(&t["nan"]).to_string()]),
         "float" | "unknown" => p.name("writeFloat"),
-        _ if is_rare_kind(k) => p.call("literalWriter", &[literal(t)]),
+        _ if is_rare_kind(k) => p.call("literalWriter", &[source]),
         _ => return None,
     })
 }
@@ -457,7 +462,8 @@ fn param(p: &mut Pieces<'_>, m: &ModuleInput<'_>, name: &str, input: Option<&Val
     if let Some(members) = input.get("members") {
         let json = if m.dialect == Dialect::Postgres { or_none(json_writer(p, m.dialect)) } else { NONE.into() };
         let checks = member_checks(p, t, members, m.dialect);
-        write = Some(p.call("rowsWriter", &[dialect.clone(), literal(t), literal(members), checks, json, or_none(structured)]));
+        let rows = |p: &mut Pieces<'_>, t: String| p.call("rowsWriter", &[dialect.clone(), t, literal(members), checks, json, or_none(structured)]);
+        write = if m.dialect == Dialect::Postgres { ordered(p, t, |p, t| Some(rows(p, t))) } else { Some(rows(p, literal(t))) };
     } else {
         write = writer(p, m.dialect, input);
         if let Some(cast) = input.get("cast").and_then(Value::as_str) {
@@ -489,6 +495,26 @@ fn holds_money(t: &Value) -> bool {
         "struct" => items(&t["fields"]).iter().any(|f| holds_money(&f["type"])),
         _ => false,
     }
+}
+
+/// Whether a value of `t` holds a Postgres row value, whose text names no field.
+fn holds_row(t: &Value) -> bool {
+    match kind(t) {
+        "struct" => geometric(t).is_none() && (label(t).is_some() || items(&t["fields"]).iter().any(|f| holds_row(&f["type"]))),
+        "array" => holds_row(&t["element"]["type"]),
+        "range" | "multirange" => holds_row(&t["subtype"]),
+        _ => false,
+    }
+}
+
+/// The writer `make` gives of a Postgres parameter's type `t` as the module writes it: its literal,
+/// or `type` where it holds a row value, whose fields the live database orders (src/row-order.ts, `orderedWriter`).
+fn ordered<'a>(p: &mut Pieces<'a>, t: &Value, make: impl FnOnce(&mut Pieces<'a>, String) -> Option<String>) -> Option<String> {
+    if !holds_row(t) {
+        return make(p, literal(t));
+    }
+    let write = make(p, "type".into())?;
+    Some(p.call("orderedWriter", &[literal(t), format!("(type) => {write}")]))
 }
 
 /// A SQL Server placeholder's declaration (src/drivers-sqlserver.ts, `Declared`), from the type the analysis deduced for it.
@@ -620,7 +646,10 @@ pub(crate) fn module_statement(m: &ModuleInput<'_>, sql: &str, prefix: &str, mul
         p.call("liveRows", &[literal(&Value::Array(of)), nested.into(), around])
     });
     let money = inputs.iter().find(|(_, input)| dialect == Dialect::Postgres && holds_money(&input["type"]));
-    let before = money.map(|(name, _)| p.call("moneyCheck", &[js_string(name)]));
+    let mut before = money.map(|(name, _)| p.call("moneyCheck", &[js_string(name)]));
+    if dialect == Dialect::Postgres && inputs.values().any(|input| holds_row(&input["type"])) {
+        before = Some(p.call("rowOrder", &before.into_iter().collect::<Vec<_>>()));
+    }
     let coded = !codecs.is_empty() || inputs.values().any(|i| i.get("codec").is_some()) || plans.iter().any(|plan| {
         let mut of = Vec::new();
         json_plan_codecs(plan, &mut of);

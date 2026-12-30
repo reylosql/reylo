@@ -22,6 +22,9 @@ function arrays({ rows, ...rest }: Answer, types: Types) {
   };
 }
 
+/** The answer of a Postgres with no row type of a parameter's name, where `text` asks how it orders one's fields (src/row-order.ts): the parameter goes in the order its query was built in. */
+export const noRowTypes = (text: string): Answer | undefined => (text.startsWith("with recursive t(oid)") ? { rows: [{ types: "[]" }] } : undefined);
+
 /**
  * pg's Pool, told by its connect() and its Client: `query` gets each statement's text and values,
  * and answers `{ rows }`, whose values go out as pg's do in the mode the query asks for.
