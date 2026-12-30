@@ -12,7 +12,7 @@ grouped.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'open' | 'paid' | 'voi
 guard.sql: many () -> { note: TEXT(UTF-8, ill-formed), doc: json { note: string }, ok: int64(1) }
 guard_else.sql: many () -> { note: TEXT(UTF-8, ill-formed)? }
 guard_later.sql: many () -> { note: TEXT(UTF-8, ill-formed)? }
-guard_rows.sql: many (r: ({ id: int64, note?: string(UTF-8, ill-formed)? })[]) -> { id: int64, note: string(UTF-8, ill-formed)?, doc: json { id: int64, note: string? } }
+guard_rows.sql: many (r: ({ id: int64, note?: string(UTF-8, ill-formed)? })[]) -> { id: int64, note: string(UTF-8, ill-formed)?, doc: json { id: sqlite-integer, note: string? } }
 guard_simple.sql: many () -> { note: TEXT(UTF-8, ill-formed)? }
 in_an_aggregate.sql: many () -> { total: INTEGER, invoices: json ({ id: sqlite-integer, due_on: string }?)[], paid: int64? }
 kinds_left.sql: many () -> { event: json { kind: 'comment' } | { kind: 'follow', followed: sqlite-integer? }, mood: json { mood: 'glad' } | { mood: 'sad'? } }
