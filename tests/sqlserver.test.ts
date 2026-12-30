@@ -440,6 +440,12 @@ test("SQL Server: a finer time keeps its parameter's type where a wider one woul
       const mixed = await built(root, `mixed_${column}`, `select coalesce(${column}, :v) as v from times where ${column} < :after`);
       assert.equal(((await on(db.pool).run(mixed, { v: finer[column], after: { at: "12:00:00.1239", stamp: "2026-01-02T12:00:00.1239", legacy: "2026-01-02T12:00:00.004", minute: "2026-01-02T12:00:45" }[column] })) as unknown[]).length, 1, `${column}, compared beside it`);
     }
+    // A comparison with no space before the parameter, under a hint, and a variable's value are its own uses.
+    const glued = await built(root, "glued", "select id from times where legacy<:v option (recompile)");
+    assert.deepEqual(plain(await on(db.pool).run(glued, { v: "2026-01-02T12:00:00.004" })), [{ id: 1 }]);
+    const set = await built(root, "set", "declare @d smalldatetime; set @d = :v; select convert(char(16), @d, 120) as at");
+    assert.deepEqual(plain(await on(db.pool).run(set, { v: "2026-01-02T12:00:45" })), { at: "2026-01-02 12:01" });
+    await assert.rejects(async () => on(db.pool).run(await built(root, "long", "select coalesce(legacy, :v) as v from times"), { v: "2026-01-02T12:00:00.1234567891" }), /is not its text/);
     for (const column of ["legacy", "minute"] as const) {
       const since = await built(root, `since_${column}`, `select id from times where ${column} > :v - 1`);
       assert.deepEqual(plain(await on(db.pool).run(since, { v: { legacy: "2026-01-03T12:00:00.001", minute: "2026-01-03T11:59:45" }[column] })), [{ id: 1 }], `${column}, in arithmetic`);

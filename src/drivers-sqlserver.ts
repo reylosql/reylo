@@ -244,7 +244,7 @@ function timed(d: Declared | undefined, v: unknown): readonly [Declared | undefi
   if (type === "smalldatetime" ? !part && !/:\d\d:(?!00)/.test(v) : legacy ? /^(\d\d?|\d\d[37])?$/.test(part) : part.length <= scale!) return [d, v];
   if (!held) return [[type.replace(/^(small)?datetime$/, "datetime2"), 7], v];
   // tedious cuts a smalldatetime to its minute itself.
-  return [d, v.replace(/\.\d+/, legacy ? `.${part.slice(0, 2)}${"0003333777"[+part[2]!]}` : `.${part.slice(0, scale) || 0}`)];
+  return [d, v.replace(/\.\d{1,9}(?!\d)/, legacy ? `.${part.slice(0, 2)}${"0003333777"[+part[2]!]}` : `.${part.slice(0, scale) || 0}`)];
 }
 
 /**

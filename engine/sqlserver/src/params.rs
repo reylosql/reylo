@@ -8,7 +8,7 @@ use crate::api::Scope;
 use crate::host::{as_str, Host, Lazy};
 use reylo_engine_core::host::as_bool;
 use serde_json::{json, Value};
-use sqlparser::ast::{Assignment, AssignmentTarget, DeclareAssignment, Expr, MergeAction, MergeInsertExpr, MergeInsertKind, MergeUpdateExpr, MergeUpdateKind, ObjectName, ObjectNamePart, Select, SelectItem, SetExpr, Statement, TableFactor, TableObject, UpdateTableFromKind, Visit, Visitor};
+use sqlparser::ast::{Assignment, AssignmentTarget, DeclareAssignment, Expr, MergeAction, MergeInsertExpr, MergeInsertKind, MergeUpdateExpr, MergeUpdateKind, ObjectName, ObjectNamePart, Select, SelectItem, Set, SetExpr, Statement, TableFactor, TableObject, UpdateTableFromKind, Visit, Visitor};
 use sqlparser::tokenizer::Location;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
@@ -354,6 +354,7 @@ pub fn standing_alone(statements: &[Statement], rewritten: &crate::lex::Rewritte
                     }
                 }
                 Statement::Execute { name: Some(_), parameters, .. } => parameters.iter().for_each(|value| self.mark(value)),
+                Statement::Set(Set::SingleAssignment { values, .. }) => values.iter().for_each(|value| self.mark(value)),
                 Statement::Merge(m) => {
                     for clause in &m.clauses {
                         match &clause.action {
@@ -367,7 +368,7 @@ pub fn standing_alone(statements: &[Statement], rewritten: &crate::lex::Rewritte
             }
             // The values an INSERT … SELECT writes.
             if let Statement::Insert(i) = s {
-                if let Some(SetExpr::Select(select)) = i.source.as_deref().map(|q| q.body.as_ref()) {
+                if let Some(SetExpr::Select(select)) = i.source.as_deref().map(|q| unwrapped(&q.body)) {
                     for item in &select.projection {
                         if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } = item {
                             self.mark(e);
@@ -384,6 +385,12 @@ pub fn standing_alone(statements: &[Statement], rewritten: &crate::lex::Rewritte
                 if let SelectItem::UnnamedExpr(Expr::BinaryOp { op: Eq, left, .. }) = item {
                     if let Expr::Value(v) = left.as_ref() {
                         self.aliases.insert(v.span.start);
+                    }
+                }
+                // SELECT @d = expr gives the variable its value.
+                if let SelectItem::ExprWithAlias { expr, alias } = item {
+                    if alias.quote_style.is_none() && alias.value.starts_with('@') {
+                        self.mark(expr);
                     }
                 }
             }
@@ -510,6 +517,9 @@ mod tests {
         assert_eq!(alone("insert into t (at, n) values (:a, coalesce(:b, 1))"), "a");
         assert_eq!(alone("insert into t (at) select :a where not exists (select 1 from t where at = :b)"), "a b");
         assert_eq!(alone("update t set at = :a, n = :b + 1 output inserted.at where at < :c"), "a c");
+        assert_eq!(alone("declare @d datetime = :a; set @d = :b; select @d = :c; select @d = :d + 1; insert into t (at) (select :e)"), "a b c e");
+        // With no space before it, and under a hint.
+        assert_eq!(alone("select id from t where at<:a and at>=:b and at<>:c and at=:d option (recompile, maxdop 1)"), "a b c d");
         assert_eq!(alone("select id from t where :a in (select at from u) and :b > all (select at from u)"), "a b");
         assert_eq!(alone("merge t using u on t.id = u.id and t.at = :a when matched then update set at = :b, n = :c + 1 when not matched then insert (id, at) values (1, :d);"), "a b d");
     }
