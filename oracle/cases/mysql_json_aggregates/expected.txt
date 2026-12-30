@@ -2,7 +2,7 @@ arrayagg_over_groups.sql: many () -> { o: json decimal[] }
 beside_columns.sql: many () -> { store: int, total: decimal, o: json { total: decimal, ids: int[] } }
 beside_wildcard.sql: many () -> { id: int, name: varchar(≤20), o: json { total: decimal, paid: decimal? } }
 bits.sql: many () -> { o: json { b: json?, any: bigint } }
-derived.sql: many () -> { o: json? }
+derived.sql: many () -> { o: json { total: decimal } }
 distinct_argument.sql: many () -> { o: json { kinds: decimal, paid: decimal? } }
 expression_argument.sql: many () -> { o: json { value: decimal, next: bigint? } }
 grouped.sql: many () -> { o: json { total: decimal, mean: decimal, low: datetime, high: double, paid: decimal?, n: bigint } }
@@ -21,8 +21,8 @@ rollup.sql: many () -> { o: json { store: int?, total: decimal? } }
 scalar_subquery.sql: many () -> { id: int, o: json { total: decimal? } }
 scalar_subquery_grouped.sql: many () -> { id: int, o: json { total: decimal? }? }
 ungrouped.sql: one () -> { o: json { total: decimal? } }
-union_arms.sql: many () -> { o: json? }
+union_arms.sql: many () -> { o: json { total: decimal } | { total: decimal? }? }
 volatile_view.sql: many () -> { o: json { paid: decimal? } }
 where_tested.sql: many () -> { o: json { paid: decimal } }
 window.sql: many () -> { o: json { running: decimal?, own: decimal } }
-with_left_joined.sql: many () -> { id: int, o: json? }
+with_left_joined.sql: many () -> { id: int, o: json { total: decimal }? }

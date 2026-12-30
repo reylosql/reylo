@@ -1,0 +1,17 @@
+namespace codecs.queries
+
+// The private helper the generated module holds a date's or a time's text with, on what Postgres writes and on other forms.
+priv fn held(s: str, dated: bool, timed: bool, zoned: bool, digits: u64) -> str { try { reylo_moment_text(s, dated, timed, zoned, digits, "q", "c")? } catch { Unreadable { why, .. } => why } }
+
+test "a date and a time are sent as Postgres writes them" {
+    for s in ["2026-02-03 04:05:06+05:30", "0044-03-15 09:58:28+05:53:28 BC", "-infinity", "12026-01-02 03:04:05+00", "2026-02-03T04:05:06Z", "2026-02-03", "2026-02-03 04:05:06 America/New_York"] { assert held(s, true, true, true, 3) == s }
+    for s in ["24:00:00", "10:00:00.5", "04:05"] { assert held(s, false, true, false, 3) == s }
+    for s in ["24:00:00-15:59", "10:00:00.5+0530"] { assert held(s, false, true, true, 3) == s }
+    for s in ["0044-03-15 BC", "infinity", "5874897-12-31"] { assert held(s, true, false, false, 0) == s }
+    assert held("2026-02-03 04:05:06.9999-08 BC", true, true, true, 3) == "2026-02-03 04:05:06.999-08 BC"
+    assert held("23:59:59.9999", false, true, false, 0) == "23:59:59"
+    // Postgres would drop a date's clock and a zone, and round what it reads another way.
+    assert held("2026-02-03 04:05", true, false, false, 0) == "can't hold 2026-02-03 04:05: write it as 2026-12-31"
+    for s in ["2026-02-03 04:05:06Z", "2026-02-03 04:05:06+05:30", "2026-02-03 04:05:06 UTC", "20260203T040506.9999", "日本", ""] { assert held(s, true, true, false, 6) == "can't hold $s: write it as 2026-12-31 23:59:59" }
+    assert held("040506.9999+05:30", false, true, true, 0) == "can't hold 040506.9999+05:30: write it as 23:59:59+02"
+}

@@ -206,10 +206,15 @@ fn joined(a: &Type, b: &Type) -> Option<Type> {
 }
 
 /// The one of two documents that holds every value of the other, where each place the two differ in
-/// is always null in the other, or lists fewer values there.
+/// is always null in the other, lists fewer values there, or is an empty list or object beside a list or a map.
 fn wider(a: &Type, b: &Type) -> Option<Type> {
     fn holds(ty: &Type, other: &Type) -> bool {
-        matches!(other.kind, Kind::Null) || joined(ty, other).is_some_and(|both| both == *ty) || (!ty.inner().is_empty() && around(ty) == around(other) && ty.inner().into_iter().zip(other.inner()).all(|(ty, other)| holds(ty, other)))
+        let emptied = match (&ty.kind, &other.kind) {
+            (Kind::Array(a), Kind::Tuple(t)) => a.size.is_none() && t.elements.is_empty() && t.optional_elements.is_empty() && t.rest.is_none(),
+            (Kind::Map(m), Kind::Struct(s)) => m.size.is_none() && s.fields.is_empty() && s.patterns.is_empty() && s.extra.is_none(),
+            _ => false,
+        };
+        matches!(other.kind, Kind::Null) || (emptied && ty.label.is_none() && other.label.is_none()) || joined(ty, other).is_some_and(|both| both == *ty) || (!ty.inner().is_empty() && around(ty) == around(other) && ty.inner().into_iter().zip(other.inner()).all(|(ty, other)| holds(ty, other)))
     }
     [(a, b), (b, a)].into_iter().find(|(ty, other)| holds(ty, other)).map(|(ty, _)| ty.clone())
 }

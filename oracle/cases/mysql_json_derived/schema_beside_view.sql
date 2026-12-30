@@ -1,0 +1,1 @@
+select u.id, (select json_object('payload', e.payload, 'who', v.doc, 'label', l.label) from events e left join profiles v on v.user_id = e.user_id left join labels l on l.id = e.id + 5 where e.user_id >= u.id order by e.id desc limit 1) as doc from users u

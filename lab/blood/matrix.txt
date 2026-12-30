@@ -1,279 +1,279 @@
-postgres default bit: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default boolean: bool; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres default box: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
-postgres default bytea: Vec<u8>; of 4, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
-postgres default char: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres default char_internal: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres default cidr: str; of 4, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
-postgres default circle: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default citext: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default date: std.time.Date; of 9, write 5, null 5, rows 5, null_row 5, find 5, document 5, read 5
-postgres default datemultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default daterange: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
-postgres default float4: f32; of 8, write 8, null 8, rows 8, null_row 8, find 8, document 8, read 8
-postgres default float8: f64; of 8, write 8, null 8, rows 8, null_row 8, find 8, document 8, read 8
-postgres default geography: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default geometry: str, document gives std.json.Value; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
-postgres default halfvec: Vec<f32>; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres default hstore: str, document gives std.json.Value; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default humour: Mood; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
-postgres default ident: std.Uuid; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default inet: str; of 7, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
-postgres default int2: i16; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres default int4: i32; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres default int4multirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default int4range: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres default int8: i64; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres default int8multirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default int8range: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default interval: str; of 11, write 11, null 11, rows 11, null_row 11, find 11, document 11, read 11
-postgres default json: std.json.Value; of 6, write 5, null 5, rows 4, null_row 4, document 5, read 5
-postgres default jsonb: std.json.Value; of 5, write 5, null 5, rows 4, null_row 4, find 5, document 5, read 5
-postgres default jsonpath: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
-postgres default line: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default lseg: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default macaddr8: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default macaddr: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default money: decimal.Decimal; of 5, write 5, null 5, rows 5, null_row 5, find 5, document 5, read 5
-postgres default mood: Mood; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
-postgres default name: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default numeric: decimal.Decimal; of 12, write 5, null 5, rows 5, null_row 5, find 5, document 5, read 5
-postgres default numeric_fraction: decimal.Decimal; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres default numeric_hundreds: decimal.Decimal; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres default numeric_scaled: decimal.Decimal; of 4, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
-postgres default nummultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default numrange: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres default oid: u32; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres default path: str; of 2, write 2, null 2, rows 2, null_row 2, document 2, read 2
-postgres default pg_lsn: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default point: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
-postgres default polygon: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
-postgres default price: decimal.Decimal; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default sparsevec: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default stamp: std.time.Timestamp; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default text: str; of 10, write 10, null 10, rows 10, null_row 10, find 10, document 10, read 10
-postgres default time: std.time.TimeOfDay; of 5, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
-postgres default time_zoned: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
-postgres default timestamp: std.time.DateTime; of 7, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
-postgres default timestamp_zoned: std.time.Timestamp; of 12, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
-postgres default tsmultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default tsquery: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default tsrange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default tstzmultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default tstzrange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default tsvector: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default uuid: std.Uuid; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
-postgres default varbit: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres default varchar: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres default vector: Vec<f32>; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
-postgres default xid8: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres default xml: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
-postgres own bit: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own boolean: bool; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres own box: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
-postgres own bytea: Vec<u8>; of 4, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
-postgres own char: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres own char_internal: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres own cidr: trie.IpNet, find takes std.sys.IpAddr; of 4, write 4, null 4, rows 4, null_row 4, document 4, read 4
-postgres own circle: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own citext: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own date: std.time.Date; of 9, write 5, null 5, rows 5, null_row 5, find 5, document 5, read 5
-postgres own datemultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own daterange: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
-postgres own float4: f32; of 8, write 8, null 8, rows 8, null_row 8, find 8, document 8, read 8
-postgres own float8: f64; of 8, write 8, null 8, rows 8, null_row 8, find 8, document 8, read 8
-postgres own geography: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own geometry: str, document gives std.json.Value; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
-postgres own halfvec: Vec<f32>; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres own hstore: str, document gives std.json.Value; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own humour: Mood; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
-postgres own ident: std.Uuid; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own inet: std.sys.IpAddr; of 7, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
-postgres own int2: i16; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres own int4: i32; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres own int4multirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own int4range: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres own int8: i64; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres own int8multirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own int8range: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own interval: std.time.Duration; of 11, write 5, null 5, rows 5, null_row 5, find 5, document 5, read 5
-postgres own json: std.json.Value; of 6, write 5, null 5, rows 4, null_row 4, document 5, read 5
-postgres own jsonb: std.json.Value; of 5, write 5, null 5, rows 4, null_row 4, find 5, document 5, read 5
-postgres own jsonpath: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
-postgres own line: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own lseg: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own macaddr8: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own macaddr: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own money: decimal.Decimal; of 5, write 5, null 5, rows 5, null_row 5, find 5, document 5, read 5
-postgres own mood: Mood; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
-postgres own name: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own numeric: decimal.Decimal; of 12, write 5, null 5, rows 5, null_row 5, find 5, document 5, read 5
-postgres own numeric_fraction: decimal.Decimal; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres own numeric_hundreds: decimal.Decimal; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres own numeric_scaled: decimal.Decimal; of 4, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
-postgres own nummultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own numrange: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres own oid: u32; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres own path: str; of 2, write 2, null 2, rows 2, null_row 2, document 2, read 2
-postgres own pg_lsn: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own point: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
-postgres own polygon: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
-postgres own price: decimal.Decimal; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own sparsevec: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own stamp: std.time.Timestamp; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own text: str; of 10, write 10, null 10, rows 10, null_row 10, find 10, document 10, read 10
-postgres own time: std.time.TimeOfDay; of 5, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
-postgres own time_zoned: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
-postgres own timestamp: std.time.DateTime; of 7, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
-postgres own timestamp_zoned: std.time.Timestamp; of 12, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
-postgres own tsmultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own tsquery: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own tsrange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own tstzmultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own tstzrange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own tsvector: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own uuid: std.Uuid; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
-postgres own varbit: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres own varchar: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres own vector: Vec<f32>; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
-postgres own xid8: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres own xml: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
-postgres text bit: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text boolean: bool; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres text box: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
-postgres text bytea: Vec<u8>; of 4, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
-postgres text char: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres text char_internal: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres text cidr: str; of 4, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
-postgres text circle: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text citext: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text date: str; of 9, write 9, null 9, rows 9, null_row 9, find 9, document 9, read 9
-postgres text datemultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text daterange: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
-postgres text float4: f32; of 8, write 8, null 8, rows 8, null_row 8, find 8, document 8, read 8
-postgres text float8: f64; of 8, write 8, null 8, rows 8, null_row 8, find 8, document 8, read 8
-postgres text geography: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text geometry: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
-postgres text halfvec: Vec<f32>; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres text hstore: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text humour: Mood; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
-postgres text ident: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text inet: str; of 7, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
-postgres text int2: i16; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres text int4: i32; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres text int4multirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text int4range: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres text int8: i64; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres text int8multirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text int8range: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text interval: str; of 11, write 11, null 11, rows 11, null_row 11, find 11, document 11, read 11
-postgres text json: str; of 6, write 6, null 6, rows 4, null_row 4, document 5, read 6
-postgres text jsonb: str; of 5, write 5, null 5, rows 4, null_row 4, find 5, document 5, read 5
-postgres text jsonpath: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
-postgres text line: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text lseg: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text macaddr8: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text macaddr: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text money: str; of 5, write 5, null 5, rows 5, null_row 5, find 5, document 5, read 5
-postgres text mood: Mood; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
-postgres text name: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text numeric: str; of 12, write 12, null 12, rows 12, null_row 12, find 12, document 12, read 12
-postgres text numeric_fraction: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres text numeric_hundreds: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres text numeric_scaled: str; of 4, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
-postgres text nummultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text numrange: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres text oid: u32; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres text path: str; of 2, write 2, null 2, rows 2, null_row 2, document 2, read 2
-postgres text pg_lsn: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text point: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
-postgres text polygon: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
-postgres text price: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text sparsevec: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text stamp: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text text: str; of 10, write 10, null 10, rows 10, null_row 10, find 10, document 10, read 10
-postgres text time: str; of 5, write 5, null 5, rows 5, null_row 5, find 5, document 5, read 5
-postgres text time_zoned: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
-postgres text timestamp: str; of 7, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
-postgres text timestamp_zoned: str; of 12, write 12, null 12, rows 12, null_row 12, find 12, document 12, read 12
-postgres text tsmultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text tsquery: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text tsrange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text tstzmultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text tstzrange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text tsvector: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text uuid: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
-postgres text varbit: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres text varchar: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-postgres text vector: Vec<f32>; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
-postgres text xid8: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
-postgres text xml: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
-sqlite default bigint: i64; of 26, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
-sqlite default blob: Vec<u8>; of 26, write 3, null 3, rows 3, null_row 3, find 3, read 3
-sqlite default boolean: bool; of 26, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-sqlite default date: std.time.Date, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 2, read 0
-sqlite default datetime: std.time.DateTime, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 1, read 0
-sqlite default decimal: sql.Val; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
-sqlite default integer: i64; of 26, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
-sqlite default json: sql.Val; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
-sqlite default numeric: sql.Val; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
-sqlite default real: f64; of 26, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
-sqlite default strict_any: sql.Val, document gives std.json.Value; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
-sqlite default strict_blob: Vec<u8>; of 3, write 3, null 3, rows 3, null_row 3, find 3, read 3
-sqlite default strict_integer: i64; of 4, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
-sqlite default strict_real: f64; of 7, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
-sqlite default strict_text: str; of 23, write 23, null 23, rows 23, null_row 23, find 23, document 23, read 23
-sqlite default text: str; of 26, write 23, null 23, rows 23, null_row 23, find 23, document 23, read 23
-sqlite default time: std.time.TimeOfDay, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 1, read 0
-sqlite default timestamp: std.time.DateTime, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 1, read 0
-sqlite default timestamp_zoned: std.time.Timestamp, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 3, read 0
-sqlite default untyped: sql.Val, document gives std.json.Value; of 26, write 26, null 26, document 23, read 26
-sqlite default uuid: std.Uuid, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 1, read 0
-sqlite default varchar: str; of 26, write 23, null 23, rows 23, null_row 23, find 23, document 23, read 23
-sqlite own bigint: i64; of 26, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
-sqlite own blob: Vec<u8>; of 26, write 3, null 3, rows 3, null_row 3, find 3, read 3
-sqlite own boolean: bool; of 26, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-sqlite own date: std.time.Date, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 2, read 0
-sqlite own datetime: std.time.DateTime, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 1, read 0
-sqlite own decimal: sql.Val; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
-sqlite own integer: i64; of 26, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
-sqlite own json: sql.Val; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
-sqlite own numeric: sql.Val; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
-sqlite own real: f64; of 26, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
-sqlite own strict_any: sql.Val, document gives std.json.Value; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
-sqlite own strict_blob: Vec<u8>; of 3, write 3, null 3, rows 3, null_row 3, find 3, read 3
-sqlite own strict_integer: i64; of 4, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
-sqlite own strict_real: f64; of 7, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
-sqlite own strict_text: str; of 23, write 23, null 23, rows 23, null_row 23, find 23, document 23, read 23
-sqlite own text: str; of 26, write 23, null 23, rows 23, null_row 23, find 23, document 23, read 23
-sqlite own time: std.time.TimeOfDay, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 1, read 0
-sqlite own timestamp: std.time.DateTime, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 1, read 0
-sqlite own timestamp_zoned: std.time.Timestamp, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 3, read 0
-sqlite own untyped: sql.Val, document gives std.json.Value; of 26, write 26, null 26, document 23, read 26
-sqlite own uuid: std.Uuid, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 1, read 0
-sqlite own varchar: str; of 26, write 23, null 23, rows 23, null_row 23, find 23, document 23, read 23
-sqlite text bigint: i64; of 26, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
-sqlite text blob: Vec<u8>; of 26, write 3, null 3, rows 3, null_row 3, find 3, read 3
-sqlite text boolean: bool; of 26, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
-sqlite text date: str, write takes view sql.Val, find takes view sql.Val; of 26, rows 16, null_row 16, document 16, read 16
-sqlite text datetime: str, write takes view sql.Val, find takes view sql.Val; of 26, rows 16, null_row 16, document 16, read 16
-sqlite text decimal: sql.Val; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
-sqlite text integer: i64; of 26, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
-sqlite text json: sql.Val; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
-sqlite text numeric: sql.Val; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
-sqlite text real: f64; of 26, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
-sqlite text strict_any: sql.Val, document gives str; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
-sqlite text strict_blob: Vec<u8>; of 3, write 3, null 3, rows 3, null_row 3, find 3, read 3
-sqlite text strict_integer: i64; of 4, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
-sqlite text strict_real: f64; of 7, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
-sqlite text strict_text: str; of 23, write 23, null 23, rows 23, null_row 23, find 23, document 23, read 23
-sqlite text text: str; of 26, write 23, null 23, rows 23, null_row 23, find 23, document 23, read 23
-sqlite text time: str, write takes view sql.Val, find takes view sql.Val; of 26, rows 16, null_row 16, document 16, read 16
-sqlite text timestamp: str, write takes view sql.Val, find takes view sql.Val; of 26, rows 16, null_row 16, document 16, read 16
-sqlite text timestamp_zoned: str, write takes view sql.Val, find takes view sql.Val; of 26, rows 16, null_row 16, document 16, read 16
-sqlite text untyped: sql.Val, document gives str; of 26, write 26, null 26, document 23, read 26
-sqlite text uuid: str, write takes view sql.Val, find takes view sql.Val; of 26, rows 16, null_row 16, document 16, read 16
-sqlite text varchar: str; of 26, write 23, null 23, rows 23, null_row 23, find 23, document 23, read 23
+postgres default bit: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default boolean: bool; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres default box: str; of 1, write 1, null 1, rows 1, null_row 1, cast 1, document 1, read 1
+postgres default bytea: Vec<u8>; of 4, write 4, null 4, rows 4, null_row 4, find 4, cast 4, document 4, read 4
+postgres default char: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres default char_internal: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres default cidr: str; of 4, write 4, null 4, rows 4, null_row 4, find 4, cast 4, document 4, read 4
+postgres default circle: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default citext: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default date: std.time.Date; of 9, write 5, null 5, rows 5, null_row 5, find 5, cast 5, document 5, read 5
+postgres default datemultirange: Vec<Range<std.time.Date>>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default daterange: Range<std.time.Date>; of 3, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres default float4: f32; of 8, write 8, null 8, rows 8, null_row 8, find 8, cast 8, document 8, read 8
+postgres default float8: f64; of 8, write 8, null 8, rows 8, null_row 8, find 8, cast 8, document 8, read 8
+postgres default geography: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default geometry: str, document gives std.json.Value; of 3, write 3, null 3, rows 3, null_row 3, find 3, cast 3, document 3, read 3
+postgres default halfvec: Vec<f32>; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres default hstore: str, document gives std.json.Value; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default humour: Mood; of 1, write 1, null 1, rows 1, null_row 1, cast 1, document 1, read 1
+postgres default ident: std.Uuid; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default inet: str; of 7, write 7, null 7, rows 7, null_row 7, find 7, cast 7, document 7, read 7
+postgres default int2: i16; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres default int4: i32; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres default int4multirange: Vec<Range<i32>>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default int4range: Range<i32>; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres default int8: i64; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres default int8multirange: Vec<Range<i64>>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default int8range: Range<i64>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default interval: str; of 11, write 11, null 11, rows 11, null_row 11, find 11, cast 11, document 11, read 11
+postgres default json: std.json.Value; of 6, write 5, null 5, rows 4, null_row 4, cast 5, document 5, read 5
+postgres default jsonb: std.json.Value; of 5, write 5, null 5, rows 4, null_row 4, find 5, cast 5, document 5, read 5
+postgres default jsonpath: str; of 1, write 1, null 1, rows 1, null_row 1, cast 1, document 1, read 1
+postgres default line: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default lseg: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default macaddr8: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default macaddr: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default money: decimal.Decimal; of 5, write 5, null 5, rows 5, null_row 5, find 5, cast 5, document 5, read 5
+postgres default mood: Mood; of 3, write 3, null 3, rows 3, null_row 3, find 3, cast 3, document 3, read 3
+postgres default name: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default numeric: decimal.Decimal; of 12, write 5, null 5, rows 5, null_row 5, find 5, cast 5, document 5, read 5
+postgres default numeric_fraction: decimal.Decimal; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres default numeric_hundreds: decimal.Decimal; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres default numeric_scaled: decimal.Decimal; of 4, write 3, null 3, rows 3, null_row 3, find 3, cast 3, document 3, read 3
+postgres default nummultirange: Vec<Range<decimal.Decimal>>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default numrange: Range<decimal.Decimal>; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres default oid: u32; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres default path: str; of 2, write 2, null 2, rows 2, null_row 2, cast 2, document 2, read 2
+postgres default pg_lsn: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default point: str; of 1, write 1, null 1, rows 1, null_row 1, cast 1, document 1, read 1
+postgres default polygon: str; of 1, write 1, null 1, rows 1, null_row 1, cast 1, document 1, read 1
+postgres default price: decimal.Decimal; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default sparsevec: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default stamp: std.time.Timestamp; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default text: str; of 10, write 10, null 10, rows 10, null_row 10, find 10, cast 10, document 10, read 10
+postgres default time: std.time.TimeOfDay; of 6, write 5, null 5, rows 5, null_row 5, find 5, cast 5, document 5, read 5
+postgres default time_zoned: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, cast 3, document 3, read 3
+postgres default timestamp: std.time.DateTime; of 7, write 4, null 4, rows 4, null_row 4, find 4, cast 4, document 4, read 4
+postgres default timestamp_zoned: std.time.Timestamp; of 12, write 7, null 7, rows 7, null_row 7, find 7, cast 7, document 7, read 7
+postgres default tsmultirange: Vec<Range<std.time.DateTime>>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default tsquery: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default tsrange: Range<std.time.DateTime>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default tstzmultirange: Vec<Range<std.time.Timestamp>>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default tstzrange: Range<std.time.Timestamp>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default tsvector: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default uuid: std.Uuid; of 3, write 3, null 3, rows 3, null_row 3, find 3, cast 3, document 3, read 3
+postgres default varbit: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres default varchar: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres default vector: Vec<f32>; of 3, write 3, null 3, rows 3, null_row 3, find 3, cast 3, document 3, read 3
+postgres default xid8: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres default xml: str; of 1, write 1, null 1, rows 1, null_row 1, cast 1, document 1, read 1
+postgres own bit: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own boolean: bool; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres own box: str; of 1, write 1, null 1, rows 1, null_row 1, cast 1, document 1, read 1
+postgres own bytea: Vec<u8>; of 4, write 4, null 4, rows 4, null_row 4, find 4, cast 4, document 4, read 4
+postgres own char: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres own char_internal: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres own cidr: trie.IpNet, find takes std.sys.IpAddr; of 4, write 4, null 4, rows 4, null_row 4, cast 4, document 4, read 4
+postgres own circle: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own citext: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own date: std.time.Date; of 9, write 5, null 5, rows 5, null_row 5, find 5, cast 5, document 5, read 5
+postgres own datemultirange: Vec<Range<std.time.Date>>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own daterange: Range<std.time.Date>; of 3, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres own float4: f32; of 8, write 8, null 8, rows 8, null_row 8, find 8, cast 8, document 8, read 8
+postgres own float8: f64; of 8, write 8, null 8, rows 8, null_row 8, find 8, cast 8, document 8, read 8
+postgres own geography: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own geometry: str, document gives std.json.Value; of 3, write 3, null 3, rows 3, null_row 3, find 3, cast 3, document 3, read 3
+postgres own halfvec: Vec<f32>; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres own hstore: str, document gives std.json.Value; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own humour: Mood; of 1, write 1, null 1, rows 1, null_row 1, cast 1, document 1, read 1
+postgres own ident: std.Uuid; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own inet: std.sys.IpAddr; of 7, write 4, null 4, rows 4, null_row 4, find 4, cast 4, document 4, read 4
+postgres own int2: i16; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres own int4: i32; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres own int4multirange: Vec<Range<i32>>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own int4range: Range<i32>; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres own int8: i64; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres own int8multirange: Vec<Range<i64>>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own int8range: Range<i64>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own interval: std.time.Duration; of 11, write 5, null 5, rows 5, null_row 5, find 5, cast 5, document 5, read 5
+postgres own json: std.json.Value; of 6, write 5, null 5, rows 4, null_row 4, cast 5, document 5, read 5
+postgres own jsonb: std.json.Value; of 5, write 5, null 5, rows 4, null_row 4, find 5, cast 5, document 5, read 5
+postgres own jsonpath: str; of 1, write 1, null 1, rows 1, null_row 1, cast 1, document 1, read 1
+postgres own line: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own lseg: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own macaddr8: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own macaddr: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own money: decimal.Decimal; of 5, write 5, null 5, rows 5, null_row 5, find 5, cast 5, document 5, read 5
+postgres own mood: Mood; of 3, write 3, null 3, rows 3, null_row 3, find 3, cast 3, document 3, read 3
+postgres own name: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own numeric: decimal.Decimal; of 12, write 5, null 5, rows 5, null_row 5, find 5, cast 5, document 5, read 5
+postgres own numeric_fraction: decimal.Decimal; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres own numeric_hundreds: decimal.Decimal; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres own numeric_scaled: decimal.Decimal; of 4, write 3, null 3, rows 3, null_row 3, find 3, cast 3, document 3, read 3
+postgres own nummultirange: Vec<Range<decimal.Decimal>>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own numrange: Range<decimal.Decimal>; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres own oid: u32; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres own path: str; of 2, write 2, null 2, rows 2, null_row 2, cast 2, document 2, read 2
+postgres own pg_lsn: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own point: str; of 1, write 1, null 1, rows 1, null_row 1, cast 1, document 1, read 1
+postgres own polygon: str; of 1, write 1, null 1, rows 1, null_row 1, cast 1, document 1, read 1
+postgres own price: decimal.Decimal; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own sparsevec: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own stamp: std.time.Timestamp; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own text: str; of 10, write 10, null 10, rows 10, null_row 10, find 10, cast 10, document 10, read 10
+postgres own time: std.time.TimeOfDay; of 6, write 5, null 5, rows 5, null_row 5, find 5, cast 5, document 5, read 5
+postgres own time_zoned: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, cast 3, document 3, read 3
+postgres own timestamp: std.time.DateTime; of 7, write 4, null 4, rows 4, null_row 4, find 4, cast 4, document 4, read 4
+postgres own timestamp_zoned: std.time.Timestamp; of 12, write 7, null 7, rows 7, null_row 7, find 7, cast 7, document 7, read 7
+postgres own tsmultirange: Vec<Range<std.time.DateTime>>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own tsquery: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own tsrange: Range<std.time.DateTime>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own tstzmultirange: Vec<Range<std.time.Timestamp>>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own tstzrange: Range<std.time.Timestamp>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own tsvector: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own uuid: std.Uuid; of 3, write 3, null 3, rows 3, null_row 3, find 3, cast 3, document 3, read 3
+postgres own varbit: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres own varchar: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres own vector: Vec<f32>; of 3, write 3, null 3, rows 3, null_row 3, find 3, cast 3, document 3, read 3
+postgres own xid8: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres own xml: str; of 1, write 1, null 1, rows 1, null_row 1, cast 1, document 1, read 1
+postgres text bit: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text boolean: bool; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres text box: str; of 1, write 1, null 1, rows 1, null_row 1, cast 1, document 1, read 1
+postgres text bytea: Vec<u8>; of 4, write 4, null 4, rows 4, null_row 4, find 4, cast 4, document 4, read 4
+postgres text char: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres text char_internal: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres text cidr: str; of 4, write 4, null 4, rows 4, null_row 4, find 4, cast 4, document 4, read 4
+postgres text circle: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text citext: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text date: str; of 9, write 9, null 9, rows 9, null_row 9, find 9, cast 9, document 9, read 9
+postgres text datemultirange: Vec<Range<str>>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text daterange: Range<str>; of 3, write 3, null 3, rows 3, null_row 3, find 3, cast 3, document 3, read 3
+postgres text float4: f32; of 8, write 8, null 8, rows 8, null_row 8, find 8, cast 8, document 8, read 8
+postgres text float8: f64; of 8, write 8, null 8, rows 8, null_row 8, find 8, cast 8, document 8, read 8
+postgres text geography: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text geometry: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, cast 3, document 3, read 3
+postgres text halfvec: Vec<f32>; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres text hstore: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text humour: Mood; of 1, write 1, null 1, rows 1, null_row 1, cast 1, document 1, read 1
+postgres text ident: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text inet: str; of 7, write 7, null 7, rows 7, null_row 7, find 7, cast 7, document 7, read 7
+postgres text int2: i16; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres text int4: i32; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres text int4multirange: Vec<Range<i32>>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text int4range: Range<i32>; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres text int8: i64; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres text int8multirange: Vec<Range<i64>>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text int8range: Range<i64>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text interval: str; of 11, write 11, null 11, rows 11, null_row 11, find 11, cast 11, document 11, read 11
+postgres text json: str; of 6, write 6, null 6, rows 4, null_row 4, cast 6, document 5, read 6
+postgres text jsonb: str; of 5, write 5, null 5, rows 4, null_row 4, find 5, cast 5, document 5, read 5
+postgres text jsonpath: str; of 1, write 1, null 1, rows 1, null_row 1, cast 1, document 1, read 1
+postgres text line: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text lseg: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text macaddr8: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text macaddr: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text money: str; of 5, write 5, null 5, rows 5, null_row 5, find 5, cast 5, document 5, read 5
+postgres text mood: Mood; of 3, write 3, null 3, rows 3, null_row 3, find 3, cast 3, document 3, read 3
+postgres text name: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text numeric: str; of 12, write 12, null 12, rows 12, null_row 12, find 12, cast 12, document 12, read 12
+postgres text numeric_fraction: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres text numeric_hundreds: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres text numeric_scaled: str; of 4, write 4, null 4, rows 4, null_row 4, find 4, cast 4, document 4, read 4
+postgres text nummultirange: Vec<Range<str>>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text numrange: Range<str>; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres text oid: u32; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres text path: str; of 2, write 2, null 2, rows 2, null_row 2, cast 2, document 2, read 2
+postgres text pg_lsn: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text point: str; of 1, write 1, null 1, rows 1, null_row 1, cast 1, document 1, read 1
+postgres text polygon: str; of 1, write 1, null 1, rows 1, null_row 1, cast 1, document 1, read 1
+postgres text price: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text sparsevec: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text stamp: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text text: str; of 10, write 10, null 10, rows 10, null_row 10, find 10, cast 10, document 10, read 10
+postgres text time: str; of 6, write 6, null 6, rows 6, null_row 6, find 6, cast 6, document 6, read 6
+postgres text time_zoned: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, cast 3, document 3, read 3
+postgres text timestamp: str; of 7, write 7, null 7, rows 7, null_row 7, find 7, cast 7, document 7, read 7
+postgres text timestamp_zoned: str; of 12, write 12, null 12, rows 12, null_row 12, find 12, cast 12, document 12, read 12
+postgres text tsmultirange: Vec<Range<str>>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text tsquery: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text tsrange: Range<str>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text tstzmultirange: Vec<Range<str>>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text tstzrange: Range<str>; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text tsvector: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text uuid: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, cast 3, document 3, read 3
+postgres text varbit: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres text varchar: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, cast 2, document 2, read 2
+postgres text vector: Vec<f32>; of 3, write 3, null 3, rows 3, null_row 3, find 3, cast 3, document 3, read 3
+postgres text xid8: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, cast 1, document 1, read 1
+postgres text xml: str; of 1, write 1, null 1, rows 1, null_row 1, cast 1, document 1, read 1
+sqlite default bigint: i64; of 27, write 4, null 4, rows 4, null_row 4, find 4, cast 4, document 4, read 4
+sqlite default blob: Vec<u8>; of 27, write 3, null 3, rows 3, null_row 3, find 3, cast 3, read 3
+sqlite default boolean: bool; of 27, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+sqlite default date: std.time.Date, write takes view sql.Val, rows takes str, find takes view sql.Val, cast takes view str; of 27, document 2, read 0
+sqlite default datetime: std.time.DateTime, write takes view sql.Val, rows takes str, find takes view sql.Val, cast takes view str; of 27, document 1, read 0
+sqlite default decimal: sql.Val; of 27, write 27, null 27, rows 24, null_row 24, find 27, cast 7, document 24, read 27
+sqlite default integer: i64; of 27, write 4, null 4, rows 4, null_row 4, find 4, cast 4, document 4, read 4
+sqlite default json: sql.Val; of 27, write 27, null 27, rows 24, null_row 24, find 27, document 24, read 27
+sqlite default numeric: sql.Val; of 27, write 27, null 27, rows 24, null_row 24, find 27, cast 7, document 24, read 27
+sqlite default real: f64; of 27, write 7, null 7, rows 7, null_row 7, find 7, cast 7, document 7, read 7
+sqlite default strict_any: sql.Val, document gives std.json.Value; of 27, write 27, null 27, rows 24, null_row 24, find 27, document 24, read 27
+sqlite default strict_blob: Vec<u8>; of 3, write 3, null 3, rows 3, null_row 3, find 3, cast 3, read 3
+sqlite default strict_integer: i64; of 4, write 4, null 4, rows 4, null_row 4, find 4, cast 4, document 4, read 4
+sqlite default strict_real: f64; of 7, write 7, null 7, rows 7, null_row 7, find 7, cast 7, document 7, read 7
+sqlite default strict_text: str; of 24, write 24, null 24, rows 24, null_row 24, find 24, cast 24, document 24, read 24
+sqlite default text: str; of 27, write 24, null 24, rows 24, null_row 24, find 24, cast 24, document 24, read 24
+sqlite default time: std.time.TimeOfDay, write takes view sql.Val, rows takes str, find takes view sql.Val, cast takes view str; of 27, document 2, read 0
+sqlite default timestamp: std.time.DateTime, write takes view sql.Val, rows takes str, find takes view sql.Val, cast takes view str; of 27, document 1, read 0
+sqlite default timestamp_zoned: std.time.Timestamp, write takes view sql.Val, rows takes str, find takes view sql.Val, cast takes view str; of 27, document 3, read 0
+sqlite default untyped: sql.Val, document gives std.json.Value; of 27, write 27, null 27, document 24, read 27
+sqlite default uuid: std.Uuid, write takes view sql.Val, rows takes str, find takes view sql.Val, cast takes view str; of 27, document 1, read 0
+sqlite default varchar: str; of 27, write 24, null 24, rows 24, null_row 24, find 24, cast 24, document 24, read 24
+sqlite own bigint: i64; of 27, write 4, null 4, rows 4, null_row 4, find 4, cast 4, document 4, read 4
+sqlite own blob: Vec<u8>; of 27, write 3, null 3, rows 3, null_row 3, find 3, cast 3, read 3
+sqlite own boolean: bool; of 27, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+sqlite own date: std.time.Date, write takes view sql.Val, rows takes str, find takes view sql.Val, cast takes view str; of 27, document 2, read 0
+sqlite own datetime: std.time.DateTime, write takes view sql.Val, rows takes str, find takes view sql.Val, cast takes view str; of 27, document 1, read 0
+sqlite own decimal: sql.Val; of 27, write 27, null 27, rows 24, null_row 24, find 27, cast 7, document 24, read 27
+sqlite own integer: i64; of 27, write 4, null 4, rows 4, null_row 4, find 4, cast 4, document 4, read 4
+sqlite own json: sql.Val; of 27, write 27, null 27, rows 24, null_row 24, find 27, document 24, read 27
+sqlite own numeric: sql.Val; of 27, write 27, null 27, rows 24, null_row 24, find 27, cast 7, document 24, read 27
+sqlite own real: f64; of 27, write 7, null 7, rows 7, null_row 7, find 7, cast 7, document 7, read 7
+sqlite own strict_any: sql.Val, document gives std.json.Value; of 27, write 27, null 27, rows 24, null_row 24, find 27, document 24, read 27
+sqlite own strict_blob: Vec<u8>; of 3, write 3, null 3, rows 3, null_row 3, find 3, cast 3, read 3
+sqlite own strict_integer: i64; of 4, write 4, null 4, rows 4, null_row 4, find 4, cast 4, document 4, read 4
+sqlite own strict_real: f64; of 7, write 7, null 7, rows 7, null_row 7, find 7, cast 7, document 7, read 7
+sqlite own strict_text: str; of 24, write 24, null 24, rows 24, null_row 24, find 24, cast 24, document 24, read 24
+sqlite own text: str; of 27, write 24, null 24, rows 24, null_row 24, find 24, cast 24, document 24, read 24
+sqlite own time: std.time.TimeOfDay, write takes view sql.Val, rows takes str, find takes view sql.Val, cast takes view str; of 27, document 2, read 0
+sqlite own timestamp: std.time.DateTime, write takes view sql.Val, rows takes str, find takes view sql.Val, cast takes view str; of 27, document 1, read 0
+sqlite own timestamp_zoned: std.time.Timestamp, write takes view sql.Val, rows takes str, find takes view sql.Val, cast takes view str; of 27, document 3, read 0
+sqlite own untyped: sql.Val, document gives std.json.Value; of 27, write 27, null 27, document 24, read 27
+sqlite own uuid: std.Uuid, write takes view sql.Val, rows takes str, find takes view sql.Val, cast takes view str; of 27, document 1, read 0
+sqlite own varchar: str; of 27, write 24, null 24, rows 24, null_row 24, find 24, cast 24, document 24, read 24
+sqlite text bigint: i64; of 27, write 4, null 4, rows 4, null_row 4, find 4, cast 4, document 4, read 4
+sqlite text blob: Vec<u8>; of 27, write 3, null 3, rows 3, null_row 3, find 3, cast 3, read 3
+sqlite text boolean: bool; of 27, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+sqlite text date: str, write takes view sql.Val, find takes view sql.Val; of 27, rows 17, null_row 17, cast 17, document 17, read 17
+sqlite text datetime: str, write takes view sql.Val, find takes view sql.Val; of 27, rows 17, null_row 17, cast 17, document 17, read 17
+sqlite text decimal: sql.Val; of 27, write 27, null 27, rows 24, null_row 24, find 27, cast 7, document 24, read 27
+sqlite text integer: i64; of 27, write 4, null 4, rows 4, null_row 4, find 4, cast 4, document 4, read 4
+sqlite text json: sql.Val; of 27, write 27, null 27, rows 24, null_row 24, find 27, document 24, read 27
+sqlite text numeric: sql.Val; of 27, write 27, null 27, rows 24, null_row 24, find 27, cast 7, document 24, read 27
+sqlite text real: f64; of 27, write 7, null 7, rows 7, null_row 7, find 7, cast 7, document 7, read 7
+sqlite text strict_any: sql.Val, document gives str; of 27, write 27, null 27, rows 24, null_row 24, find 27, document 24, read 27
+sqlite text strict_blob: Vec<u8>; of 3, write 3, null 3, rows 3, null_row 3, find 3, cast 3, read 3
+sqlite text strict_integer: i64; of 4, write 4, null 4, rows 4, null_row 4, find 4, cast 4, document 4, read 4
+sqlite text strict_real: f64; of 7, write 7, null 7, rows 7, null_row 7, find 7, cast 7, document 7, read 7
+sqlite text strict_text: str; of 24, write 24, null 24, rows 24, null_row 24, find 24, cast 24, document 24, read 24
+sqlite text text: str; of 27, write 24, null 24, rows 24, null_row 24, find 24, cast 24, document 24, read 24
+sqlite text time: str, write takes view sql.Val, find takes view sql.Val; of 27, rows 17, null_row 17, cast 17, document 17, read 17
+sqlite text timestamp: str, write takes view sql.Val, find takes view sql.Val; of 27, rows 17, null_row 17, cast 17, document 17, read 17
+sqlite text timestamp_zoned: str, write takes view sql.Val, find takes view sql.Val; of 27, rows 17, null_row 17, cast 17, document 17, read 17
+sqlite text untyped: sql.Val, document gives str; of 27, write 27, null 27, document 24, read 27
+sqlite text uuid: str, write takes view sql.Val, find takes view sql.Val; of 27, rows 17, null_row 17, cast 17, document 17, read 17
+sqlite text varchar: str; of 27, write 24, null 24, rows 24, null_row 24, find 24, cast 24, document 24, read 24
 
 postgres default date "-infinity": document: doc.v can't hold -infinity
 postgres default date "-infinity": read: v can't hold -infinity
@@ -283,6 +283,8 @@ postgres default date "4713-01-01 BC": document: doc.v can't hold 4713-01-01 BC
 postgres default date "4713-01-01 BC": read: v can't hold 4713-01-01 BC
 postgres default date "infinity": document: doc.v can't hold infinity
 postgres default date "infinity": read: v can't hold infinity
+postgres default daterange "[2026-01-01,infinity]": document: doc.v can't hold [2026-01-01,infinity]
+postgres default daterange "[2026-01-01,infinity]": read: v can't hold [2026-01-01,infinity]
 postgres default json "\"\\ud800\"": document: doc can't hold the 44 bytes it has
 postgres default json "\"\\ud800\"": read: v can't hold "\ud800"
 postgres default json "null": null_row: v can't be JSON's null, which a row would store as NULL
@@ -305,7 +307,7 @@ postgres default numeric "NaN": document: doc.v can't hold NaN
 postgres default numeric "NaN": read: v can't hold NaN
 postgres default numeric_scaled "NaN": document: doc.v can't hold NaN
 postgres default numeric_scaled "NaN": read: v can't hold NaN
-postgres default pair "(1,\"a, b\")": no code: find.sql: a row has no Blood type: build it with json_build_object; read.sql: a row has no Blood type: build it with json_build_object; rows.sql: a row has no Blood type: build it with json_build_object; write.sql: refused by the engine
+postgres default pair "(1,\"a, b\")": no code: cast.sql: refused by the engine; find.sql: Postgres sends a row without its fields' names: write it as JSON, as to_json(v), which has them; read.sql: Postgres sends a row without its fields' names: write it as JSON, as to_json(v), which has them; write.sql: refused by the engine
 postgres default time "24:00:00": document: doc.v can't hold 24:00:00
 postgres default time "24:00:00": read: v can't hold 24:00:00
 postgres default timestamp "-infinity": document: doc.v can't hold -infinity
@@ -332,6 +334,8 @@ postgres own date "4713-01-01 BC": document: doc.v can't hold 4713-01-01 BC
 postgres own date "4713-01-01 BC": read: v can't hold 4713-01-01 BC
 postgres own date "infinity": document: doc.v can't hold infinity
 postgres own date "infinity": read: v can't hold infinity
+postgres own daterange "[2026-01-01,infinity]": document: doc.v can't hold [2026-01-01,infinity]
+postgres own daterange "[2026-01-01,infinity]": read: v can't hold [2026-01-01,infinity]
 postgres own inet "0.0.0.0/0": document: doc.v can't hold 0.0.0.0/0
 postgres own inet "0.0.0.0/0": read: v can't hold 0.0.0.0/0
 postgres own inet "10.1.2.3/16": document: doc.v can't hold 10.1.2.3/16
@@ -372,7 +376,7 @@ postgres own numeric "NaN": document: doc.v can't hold NaN
 postgres own numeric "NaN": read: v can't hold NaN
 postgres own numeric_scaled "NaN": document: doc.v can't hold NaN
 postgres own numeric_scaled "NaN": read: v can't hold NaN
-postgres own pair "(1,\"a, b\")": no code: find.sql: a row has no Blood type: build it with json_build_object; read.sql: a row has no Blood type: build it with json_build_object; rows.sql: a row has no Blood type: build it with json_build_object; write.sql: refused by the engine
+postgres own pair "(1,\"a, b\")": no code: cast.sql: refused by the engine; find.sql: Postgres sends a row without its fields' names: write it as JSON, as to_json(v), which has them; read.sql: Postgres sends a row without its fields' names: write it as JSON, as to_json(v), which has them; write.sql: refused by the engine
 postgres own time "24:00:00": document: doc.v can't hold 24:00:00
 postgres own time "24:00:00": read: v can't hold 24:00:00
 postgres own timestamp "-infinity": document: doc.v can't hold -infinity
@@ -398,13 +402,15 @@ postgres text json "null": null_row: v can't be JSON's null, which a row would s
 postgres text json "null": rows: v can't be JSON's null, which a row would store as NULL
 postgres text jsonb "null": null_row: v can't be JSON's null, which a row would store as NULL
 postgres text jsonb "null": rows: v can't be JSON's null, which a row would store as NULL
-postgres text pair "(1,\"a, b\")": no code: find.sql: a row has no Blood type: build it with json_build_object; read.sql: a row has no Blood type: build it with json_build_object; rows.sql: a row has no Blood type: build it with json_build_object; write.sql: refused by the engine
+postgres text pair "(1,\"a, b\")": no code: cast.sql: refused by the engine; find.sql: Postgres sends a row without its fields' names: write it as JSON, as to_json(v), which has them; read.sql: Postgres sends a row without its fields' names: write it as JSON, as to_json(v), which has them; write.sql: refused by the engine
 sqlite default bigint "''": document: doc.v can't hold 
 sqlite default bigint "''": read: v can't hold 
 sqlite default bigint "'1.50'": document: doc.v can't hold 1.5
 sqlite default bigint "'1.50'": read: v can't hold 1.5
 sqlite default bigint "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite default bigint "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default bigint "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite default bigint "'10:05:20'": read: v can't hold 10:05:20
 sqlite default bigint "'12026-01-02'": document: doc.v can't hold 12026-01-02
 sqlite default bigint "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite default bigint "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
@@ -446,6 +452,7 @@ sqlite default bigint "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold 
 sqlite default blob "''": read: v can't hold 
 sqlite default blob "'1.50'": read: v can't hold 1.50
 sqlite default blob "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default blob "'10:05:20'": read: v can't hold 10:05:20
 sqlite default blob "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite default blob "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
 sqlite default blob "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
@@ -472,6 +479,8 @@ sqlite default boolean "'1.50'": document: doc.v can't hold 1.5
 sqlite default boolean "'1.50'": read: v can't hold 1.5
 sqlite default boolean "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite default boolean "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default boolean "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite default boolean "'10:05:20'": read: v can't hold 10:05:20
 sqlite default boolean "'12026-01-02'": document: doc.v can't hold 12026-01-02
 sqlite default boolean "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite default boolean "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
@@ -520,6 +529,8 @@ sqlite default date "'1.50'": document: doc.v can't hold 1.5
 sqlite default date "'1.50'": read: v can't hold 1.5
 sqlite default date "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite default date "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default date "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite default date "'10:05:20'": read: v can't hold 10:05:20
 sqlite default date "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
 sqlite default date "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
 sqlite default date "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
@@ -568,6 +579,8 @@ sqlite default datetime "'1.50'": document: doc.v can't hold 1.5
 sqlite default datetime "'1.50'": read: v can't hold 1.5
 sqlite default datetime "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite default datetime "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default datetime "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite default datetime "'10:05:20'": read: v can't hold 10:05:20
 sqlite default datetime "'12026-01-02'": document: doc.v can't hold 12026-01-02
 sqlite default datetime "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite default datetime "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
@@ -612,12 +625,32 @@ sqlite default datetime "x'00ff10'": document: Error.Syntax { at: 0 }
 sqlite default datetime "x'00ff10'": read: v can't hold the 3 bytes it has
 sqlite default datetime "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
 sqlite default datetime "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default decimal "''": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default decimal "'10:00:00.5'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default decimal "'10:05:20'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default decimal "'12026-01-02'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default decimal "'2026-02-03 04:05:06'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default decimal "'2026-02-03 04:05:06+0530'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default decimal "'2026-02-03 04:05:06+05:30'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default decimal "'2026-02-03 04:05:06.1234567891Z'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default decimal "'2026-02-03'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default decimal "'2026-02-03T04:05:06.123456789Z'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default decimal "'2026-13-01'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default decimal "'2026年01月02日'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default decimal "'24:00:00'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default decimal "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default decimal "'abc'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default decimal "'true'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default decimal "'{\"a\": 1}'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default decimal "x''": cast: v takes a number: write sql.int(5) or sql.real(1.5)
 sqlite default decimal "x''": document: Error.Syntax { at: 0 }
 sqlite default decimal "x''": null_row: v can't hold bytes, which a row has no form for
 sqlite default decimal "x''": rows: v can't hold bytes, which a row has no form for
+sqlite default decimal "x'00ff10'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
 sqlite default decimal "x'00ff10'": document: Error.Syntax { at: 0 }
 sqlite default decimal "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
 sqlite default decimal "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite default decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
 sqlite default decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
 sqlite default decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
 sqlite default decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
@@ -627,6 +660,8 @@ sqlite default integer "'1.50'": document: doc.v can't hold 1.5
 sqlite default integer "'1.50'": read: v can't hold 1.5
 sqlite default integer "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite default integer "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default integer "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite default integer "'10:05:20'": read: v can't hold 10:05:20
 sqlite default integer "'12026-01-02'": document: doc.v can't hold 12026-01-02
 sqlite default integer "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite default integer "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
@@ -674,12 +709,32 @@ sqlite default json "x'00ff10'": rows: v can't hold bytes, which a row has no fo
 sqlite default json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
 sqlite default json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
 sqlite default json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite default numeric "''": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default numeric "'10:00:00.5'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default numeric "'10:05:20'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default numeric "'12026-01-02'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default numeric "'2026-02-03 04:05:06'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default numeric "'2026-02-03 04:05:06+0530'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default numeric "'2026-02-03 04:05:06+05:30'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default numeric "'2026-02-03 04:05:06.1234567891Z'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default numeric "'2026-02-03'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default numeric "'2026-02-03T04:05:06.123456789Z'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default numeric "'2026-13-01'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default numeric "'2026年01月02日'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default numeric "'24:00:00'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default numeric "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default numeric "'abc'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default numeric "'true'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default numeric "'{\"a\": 1}'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite default numeric "x''": cast: v takes a number: write sql.int(5) or sql.real(1.5)
 sqlite default numeric "x''": document: Error.Syntax { at: 0 }
 sqlite default numeric "x''": null_row: v can't hold bytes, which a row has no form for
 sqlite default numeric "x''": rows: v can't hold bytes, which a row has no form for
+sqlite default numeric "x'00ff10'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
 sqlite default numeric "x'00ff10'": document: Error.Syntax { at: 0 }
 sqlite default numeric "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
 sqlite default numeric "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite default numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
 sqlite default numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
 sqlite default numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
 sqlite default numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
@@ -687,6 +742,8 @@ sqlite default real "''": document: doc.v can't hold
 sqlite default real "''": read: v can't hold 
 sqlite default real "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite default real "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default real "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite default real "'10:05:20'": read: v can't hold 10:05:20
 sqlite default real "'12026-01-02'": document: doc.v can't hold 12026-01-02
 sqlite default real "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite default real "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
@@ -792,6 +849,8 @@ sqlite default timestamp "'1.50'": document: doc.v can't hold 1.5
 sqlite default timestamp "'1.50'": read: v can't hold 1.5
 sqlite default timestamp "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite default timestamp "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default timestamp "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite default timestamp "'10:05:20'": read: v can't hold 10:05:20
 sqlite default timestamp "'12026-01-02'": document: doc.v can't hold 12026-01-02
 sqlite default timestamp "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite default timestamp "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
@@ -842,6 +901,8 @@ sqlite default timestamp_zoned "'1.50'": document: doc.v can't hold 1.5
 sqlite default timestamp_zoned "'1.50'": read: v can't hold 1.5
 sqlite default timestamp_zoned "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite default timestamp_zoned "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default timestamp_zoned "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite default timestamp_zoned "'10:05:20'": read: v can't hold 10:05:20
 sqlite default timestamp_zoned "'12026-01-02'": document: doc.v can't hold 12026-01-02
 sqlite default timestamp_zoned "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite default timestamp_zoned "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
@@ -891,6 +952,8 @@ sqlite default uuid "'1.50'": document: doc.v can't hold 1.5
 sqlite default uuid "'1.50'": read: v can't hold 1.5
 sqlite default uuid "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite default uuid "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default uuid "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite default uuid "'10:05:20'": read: v can't hold 10:05:20
 sqlite default uuid "'12026-01-02'": document: doc.v can't hold 12026-01-02
 sqlite default uuid "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite default uuid "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
@@ -946,6 +1009,8 @@ sqlite own bigint "'1.50'": document: doc.v can't hold 1.5
 sqlite own bigint "'1.50'": read: v can't hold 1.5
 sqlite own bigint "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite own bigint "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own bigint "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite own bigint "'10:05:20'": read: v can't hold 10:05:20
 sqlite own bigint "'12026-01-02'": document: doc.v can't hold 12026-01-02
 sqlite own bigint "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite own bigint "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
@@ -987,6 +1052,7 @@ sqlite own bigint "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 
 sqlite own blob "''": read: v can't hold 
 sqlite own blob "'1.50'": read: v can't hold 1.50
 sqlite own blob "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own blob "'10:05:20'": read: v can't hold 10:05:20
 sqlite own blob "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite own blob "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
 sqlite own blob "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
@@ -1013,6 +1079,8 @@ sqlite own boolean "'1.50'": document: doc.v can't hold 1.5
 sqlite own boolean "'1.50'": read: v can't hold 1.5
 sqlite own boolean "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite own boolean "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own boolean "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite own boolean "'10:05:20'": read: v can't hold 10:05:20
 sqlite own boolean "'12026-01-02'": document: doc.v can't hold 12026-01-02
 sqlite own boolean "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite own boolean "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
@@ -1061,6 +1129,8 @@ sqlite own date "'1.50'": document: doc.v can't hold 1.5
 sqlite own date "'1.50'": read: v can't hold 1.5
 sqlite own date "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite own date "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own date "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite own date "'10:05:20'": read: v can't hold 10:05:20
 sqlite own date "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
 sqlite own date "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
 sqlite own date "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
@@ -1109,6 +1179,8 @@ sqlite own datetime "'1.50'": document: doc.v can't hold 1.5
 sqlite own datetime "'1.50'": read: v can't hold 1.5
 sqlite own datetime "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite own datetime "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own datetime "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite own datetime "'10:05:20'": read: v can't hold 10:05:20
 sqlite own datetime "'12026-01-02'": document: doc.v can't hold 12026-01-02
 sqlite own datetime "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite own datetime "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
@@ -1153,12 +1225,32 @@ sqlite own datetime "x'00ff10'": document: Error.Syntax { at: 0 }
 sqlite own datetime "x'00ff10'": read: v can't hold the 3 bytes it has
 sqlite own datetime "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
 sqlite own datetime "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own decimal "''": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own decimal "'10:00:00.5'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own decimal "'10:05:20'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own decimal "'12026-01-02'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own decimal "'2026-02-03 04:05:06'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own decimal "'2026-02-03 04:05:06+0530'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own decimal "'2026-02-03 04:05:06+05:30'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own decimal "'2026-02-03 04:05:06.1234567891Z'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own decimal "'2026-02-03'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own decimal "'2026-02-03T04:05:06.123456789Z'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own decimal "'2026-13-01'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own decimal "'2026年01月02日'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own decimal "'24:00:00'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own decimal "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own decimal "'abc'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own decimal "'true'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own decimal "'{\"a\": 1}'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own decimal "x''": cast: v takes a number: write sql.int(5) or sql.real(1.5)
 sqlite own decimal "x''": document: Error.Syntax { at: 0 }
 sqlite own decimal "x''": null_row: v can't hold bytes, which a row has no form for
 sqlite own decimal "x''": rows: v can't hold bytes, which a row has no form for
+sqlite own decimal "x'00ff10'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
 sqlite own decimal "x'00ff10'": document: Error.Syntax { at: 0 }
 sqlite own decimal "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
 sqlite own decimal "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite own decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
 sqlite own decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
 sqlite own decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
 sqlite own decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
@@ -1168,6 +1260,8 @@ sqlite own integer "'1.50'": document: doc.v can't hold 1.5
 sqlite own integer "'1.50'": read: v can't hold 1.5
 sqlite own integer "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite own integer "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own integer "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite own integer "'10:05:20'": read: v can't hold 10:05:20
 sqlite own integer "'12026-01-02'": document: doc.v can't hold 12026-01-02
 sqlite own integer "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite own integer "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
@@ -1215,12 +1309,32 @@ sqlite own json "x'00ff10'": rows: v can't hold bytes, which a row has no form f
 sqlite own json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
 sqlite own json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
 sqlite own json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite own numeric "''": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own numeric "'10:00:00.5'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own numeric "'10:05:20'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own numeric "'12026-01-02'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own numeric "'2026-02-03 04:05:06'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own numeric "'2026-02-03 04:05:06+0530'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own numeric "'2026-02-03 04:05:06+05:30'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own numeric "'2026-02-03 04:05:06.1234567891Z'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own numeric "'2026-02-03'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own numeric "'2026-02-03T04:05:06.123456789Z'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own numeric "'2026-13-01'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own numeric "'2026年01月02日'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own numeric "'24:00:00'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own numeric "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own numeric "'abc'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own numeric "'true'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own numeric "'{\"a\": 1}'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite own numeric "x''": cast: v takes a number: write sql.int(5) or sql.real(1.5)
 sqlite own numeric "x''": document: Error.Syntax { at: 0 }
 sqlite own numeric "x''": null_row: v can't hold bytes, which a row has no form for
 sqlite own numeric "x''": rows: v can't hold bytes, which a row has no form for
+sqlite own numeric "x'00ff10'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
 sqlite own numeric "x'00ff10'": document: Error.Syntax { at: 0 }
 sqlite own numeric "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
 sqlite own numeric "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite own numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
 sqlite own numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
 sqlite own numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
 sqlite own numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
@@ -1228,6 +1342,8 @@ sqlite own real "''": document: doc.v can't hold
 sqlite own real "''": read: v can't hold 
 sqlite own real "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite own real "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own real "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite own real "'10:05:20'": read: v can't hold 10:05:20
 sqlite own real "'12026-01-02'": document: doc.v can't hold 12026-01-02
 sqlite own real "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite own real "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
@@ -1333,6 +1449,8 @@ sqlite own timestamp "'1.50'": document: doc.v can't hold 1.5
 sqlite own timestamp "'1.50'": read: v can't hold 1.5
 sqlite own timestamp "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite own timestamp "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own timestamp "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite own timestamp "'10:05:20'": read: v can't hold 10:05:20
 sqlite own timestamp "'12026-01-02'": document: doc.v can't hold 12026-01-02
 sqlite own timestamp "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite own timestamp "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
@@ -1383,6 +1501,8 @@ sqlite own timestamp_zoned "'1.50'": document: doc.v can't hold 1.5
 sqlite own timestamp_zoned "'1.50'": read: v can't hold 1.5
 sqlite own timestamp_zoned "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite own timestamp_zoned "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own timestamp_zoned "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite own timestamp_zoned "'10:05:20'": read: v can't hold 10:05:20
 sqlite own timestamp_zoned "'12026-01-02'": document: doc.v can't hold 12026-01-02
 sqlite own timestamp_zoned "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite own timestamp_zoned "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
@@ -1432,6 +1552,8 @@ sqlite own uuid "'1.50'": document: doc.v can't hold 1.5
 sqlite own uuid "'1.50'": read: v can't hold 1.5
 sqlite own uuid "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite own uuid "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own uuid "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite own uuid "'10:05:20'": read: v can't hold 10:05:20
 sqlite own uuid "'12026-01-02'": document: doc.v can't hold 12026-01-02
 sqlite own uuid "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite own uuid "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
@@ -1487,6 +1609,8 @@ sqlite text bigint "'1.50'": document: doc.v can't hold 1.5
 sqlite text bigint "'1.50'": read: v can't hold 1.5
 sqlite text bigint "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite text bigint "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite text bigint "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite text bigint "'10:05:20'": read: v can't hold 10:05:20
 sqlite text bigint "'12026-01-02'": document: doc.v can't hold 12026-01-02
 sqlite text bigint "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite text bigint "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
@@ -1528,6 +1652,7 @@ sqlite text bigint "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the
 sqlite text blob "''": read: v can't hold 
 sqlite text blob "'1.50'": read: v can't hold 1.50
 sqlite text blob "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite text blob "'10:05:20'": read: v can't hold 10:05:20
 sqlite text blob "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite text blob "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
 sqlite text blob "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
@@ -1554,6 +1679,8 @@ sqlite text boolean "'1.50'": document: doc.v can't hold 1.5
 sqlite text boolean "'1.50'": read: v can't hold 1.5
 sqlite text boolean "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite text boolean "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite text boolean "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite text boolean "'10:05:20'": read: v can't hold 10:05:20
 sqlite text boolean "'12026-01-02'": document: doc.v can't hold 12026-01-02
 sqlite text boolean "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite text boolean "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
@@ -1636,12 +1763,32 @@ sqlite text datetime "x'00ff10'": document: Error.Syntax { at: 0 }
 sqlite text datetime "x'00ff10'": read: v can't hold the 3 bytes it has
 sqlite text datetime "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
 sqlite text datetime "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text decimal "''": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text decimal "'10:00:00.5'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text decimal "'10:05:20'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text decimal "'12026-01-02'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text decimal "'2026-02-03 04:05:06'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text decimal "'2026-02-03 04:05:06+0530'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text decimal "'2026-02-03 04:05:06+05:30'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text decimal "'2026-02-03 04:05:06.1234567891Z'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text decimal "'2026-02-03'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text decimal "'2026-02-03T04:05:06.123456789Z'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text decimal "'2026-13-01'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text decimal "'2026年01月02日'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text decimal "'24:00:00'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text decimal "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text decimal "'abc'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text decimal "'true'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text decimal "'{\"a\": 1}'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text decimal "x''": cast: v takes a number: write sql.int(5) or sql.real(1.5)
 sqlite text decimal "x''": document: Error.Syntax { at: 0 }
 sqlite text decimal "x''": null_row: v can't hold bytes, which a row has no form for
 sqlite text decimal "x''": rows: v can't hold bytes, which a row has no form for
+sqlite text decimal "x'00ff10'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
 sqlite text decimal "x'00ff10'": document: Error.Syntax { at: 0 }
 sqlite text decimal "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
 sqlite text decimal "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite text decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
 sqlite text decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
 sqlite text decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
 sqlite text decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
@@ -1651,6 +1798,8 @@ sqlite text integer "'1.50'": document: doc.v can't hold 1.5
 sqlite text integer "'1.50'": read: v can't hold 1.5
 sqlite text integer "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite text integer "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite text integer "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite text integer "'10:05:20'": read: v can't hold 10:05:20
 sqlite text integer "'12026-01-02'": document: doc.v can't hold 12026-01-02
 sqlite text integer "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite text integer "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
@@ -1698,12 +1847,32 @@ sqlite text json "x'00ff10'": rows: v can't hold bytes, which a row has no form 
 sqlite text json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
 sqlite text json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
 sqlite text json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite text numeric "''": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text numeric "'10:00:00.5'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text numeric "'10:05:20'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text numeric "'12026-01-02'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text numeric "'2026-02-03 04:05:06'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text numeric "'2026-02-03 04:05:06+0530'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text numeric "'2026-02-03 04:05:06+05:30'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text numeric "'2026-02-03 04:05:06.1234567891Z'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text numeric "'2026-02-03'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text numeric "'2026-02-03T04:05:06.123456789Z'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text numeric "'2026-13-01'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text numeric "'2026年01月02日'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text numeric "'24:00:00'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text numeric "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text numeric "'abc'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text numeric "'true'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text numeric "'{\"a\": 1}'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
+sqlite text numeric "x''": cast: v takes a number: write sql.int(5) or sql.real(1.5)
 sqlite text numeric "x''": document: Error.Syntax { at: 0 }
 sqlite text numeric "x''": null_row: v can't hold bytes, which a row has no form for
 sqlite text numeric "x''": rows: v can't hold bytes, which a row has no form for
+sqlite text numeric "x'00ff10'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
 sqlite text numeric "x'00ff10'": document: Error.Syntax { at: 0 }
 sqlite text numeric "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
 sqlite text numeric "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite text numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": cast: v takes a number: write sql.int(5) or sql.real(1.5)
 sqlite text numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
 sqlite text numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
 sqlite text numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
@@ -1711,6 +1880,8 @@ sqlite text real "''": document: doc.v can't hold
 sqlite text real "''": read: v can't hold 
 sqlite text real "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
 sqlite text real "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite text real "'10:05:20'": document: doc.v can't hold 10:05:20
+sqlite text real "'10:05:20'": read: v can't hold 10:05:20
 sqlite text real "'12026-01-02'": document: doc.v can't hold 12026-01-02
 sqlite text real "'12026-01-02'": read: v can't hold 12026-01-02
 sqlite text real "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
@@ -1854,6 +2025,7 @@ sqlite default date "'12026-01-02'": read as 12026-01-02
 sqlite default date "'2026-02-03'": read as 2026-02-03
 sqlite default datetime "'2026-02-03 04:05:06'": read as 2026-02-03T04:05:06
 sqlite default time "'10:00:00.5'": read as 10:00:00.5
+sqlite default time "'10:05:20'": read as 10:05:20
 sqlite default timestamp "'2026-02-03 04:05:06'": read as 2026-02-03T04:05:06
 sqlite default timestamp_zoned "'2026-02-03 04:05:06'": read as Timestamp { ns: 1770091506000000000 }
 sqlite default timestamp_zoned "'2026-02-03 04:05:06+05:30'": read as Timestamp { ns: 1770071706000000000 }
@@ -1864,6 +2036,7 @@ sqlite own date "'12026-01-02'": read as 12026-01-02
 sqlite own date "'2026-02-03'": read as 2026-02-03
 sqlite own datetime "'2026-02-03 04:05:06'": read as 2026-02-03T04:05:06
 sqlite own time "'10:00:00.5'": read as 10:00:00.5
+sqlite own time "'10:05:20'": read as 10:05:20
 sqlite own timestamp "'2026-02-03 04:05:06'": read as 2026-02-03T04:05:06
 sqlite own timestamp_zoned "'2026-02-03 04:05:06'": read as Timestamp { ns: 1770091506000000000 }
 sqlite own timestamp_zoned "'2026-02-03 04:05:06+05:30'": read as Timestamp { ns: 1770071706000000000 }

@@ -1,0 +1,1 @@
+select u.id, coalesce(c.last, json_object('kind', 'none')) as last from users u left join (select user_id, json_object('kind', 'some', 'n', count(*)) as last from posts group by user_id) c on c.user_id = u.id

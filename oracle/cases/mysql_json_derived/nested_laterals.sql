@@ -1,0 +1,1 @@
+select u.id, a.x from users u left join lateral (select json_object('b', b.y) as x from (select 1 as one) o left join lateral (select json_object('c', c.z) as y from (select 1 as one) o left join lateral (select json_object('n', count(*), 'top', max(p.score)) as z from posts p where p.user_id = u.id) c on true) b on true) a on true
