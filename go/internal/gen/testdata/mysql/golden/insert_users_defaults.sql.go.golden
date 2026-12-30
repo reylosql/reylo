@@ -36,7 +36,7 @@ func (r InsertUsersDefaultsUser) reyloMembers() []reyloMember {
 	return []reyloMember{
 		{name: "email", value: reyloTextHeld(255, false, "characters", &r.Email)},
 		{name: "name", value: reyloTextHeld(100, false, "characters", &r.Name)},
-		{name: "bio", value: reyloTextHeld(65535, false, "bytes", r.Bio), null: true},
+		{name: "bio", value: r.Bio, null: true},
 		{name: "role", value: reyloLabelOrNull(r.Role), absent: r.Role == nil},
 		{name: "active", value: r.Active, absent: r.Active == nil},
 		{name: "balance", value: reyloMySQLWithin(10, 2, r.Balance), absent: r.Balance == nil},

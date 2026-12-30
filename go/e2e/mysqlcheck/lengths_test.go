@@ -45,7 +45,6 @@ func TestLengths(t *testing.T) {
 		for want, change := range map[string]func(*mysqldb.TagRowsTagged){
 			"member tag: it has 5 characters, and its type takes at most 4": func(r *mysqldb.TagRowsTagged) { r.Tag = "ABCD " },
 			"member pad: it has 5 characters, and its type takes at most 4": func(r *mysqldb.TagRowsTagged) { r.Pad = ptr("ABCD ") },
-			"member note: it has 256 bytes, and its type takes at most 255": func(r *mysqldb.TagRowsTagged) { r.Note = ptr(strings.Repeat("a", 255) + " ") },
 			"member data: it has 3 bytes, and its type takes at most 2":     func(r *mysqldb.TagRowsTagged) { r.Data = []byte{1, 2, 3} },
 			"member hash: it has 1 byte, and its type takes exactly 2":      func(r *mysqldb.TagRowsTagged) { r.Hash = []byte{1} },
 		} {

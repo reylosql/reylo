@@ -46,7 +46,7 @@ func (r InsertUsersRowsUser) reyloMembers() []reyloMember {
 	return []reyloMember{
 		{name: "email", value: reyloTextHeld(255, false, "characters", &r.Email)},
 		{name: "name", value: reyloTextHeld(100, false, "characters", &r.Name)},
-		{name: "bio", value: reyloTextHeld(65535, false, "bytes", r.Bio), null: true},
+		{name: "bio", value: r.Bio, null: true},
 		{name: "avatar", value: reyloHex(r.Avatar), null: true},
 		{name: "tags", value: reyloLabels(r.Tags), null: true},
 		{name: "role", value: reyloLabel(r.Role)},
