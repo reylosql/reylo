@@ -1,0 +1,73 @@
+namespace blog.tests
+
+// What a database holds that the generated types don't: each is refused, never read as another value.
+test "a row is read by its columns' names, whatever order the table has them in" {
+    provide { std.sys.Host } {
+        let base = url()?
+        for (schema, columns, given) in [
+            ("moved", "id integer primary key, family text not null, given text not null", "given"),
+            ("widened", "family text not null, extra text, given text not null, id integer primary key", "given"),
+            ("renamed", "id integer primary key, family text not null, nickname text not null", "nickname"),
+        ] {
+            let at = "${base}?options=-csearch_path%3D${schema}"
+            let pool = sql.pg.Pool.open_url(at)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                sql.exec_script("drop schema if exists ${schema} cascade; create schema ${schema}; create table people (${columns}); insert into people (id, ${given}, family) values (2, 'C', 'D')")?
+                let people = try { blog.queries.list_people()? }
+                if schema == "renamed" { assert people is .Err(.Decode) } else { assert people == .Ok([.{ id: 2, given: "C", family: "D" }]) }
+            }
+        }
+    }
+}
+
+test "a table changed under a prepared statement is read anew, or refused" {
+    provide { std.sys.Host } {
+        let at = "${url()?}?options=-csearch_path%3Dchanged"
+        let pool = sql.pg.Pool.open_url(at)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("drop schema if exists changed cascade; create schema changed; create table people (id integer primary key, given text not null, family text not null); insert into people values (2, 'C', 'D')")?
+            assert blog.queries.list_people()?[0].given == "C"
+            sql.exec_script("alter table people rename given to x; alter table people rename family to given; alter table people rename x to family")?
+            // Postgres refuses the plan it had, once, and the driver prepares the statement again.
+            assert (try { blog.queries.list_people()? }) is .Err
+            let after = blog.queries.list_people()?
+            assert after == [.{ id: 2, given: "D", family: "C" }]
+        }
+    }
+}
+
+test "a date or a number the type can't hold is refused" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("""
+                delete from invoices where id >= 100;
+                insert into invoices values
+                    (100, 1, null, '9999-12-31'), (101, 1, null, 'infinity'), (102, 1, null, '-infinity'),
+                    (103, 1, null, '12026-01-01'), (104, 1, null, '0044-03-15 BC'), (105, 1, 'NaN', '2026-01-01');
+            """)?
+            let .Some(last) = blog.queries.invoice(id: 100)? else { assert false; return }
+            assert std.time.format_date(last.day) == "9999-12-31"
+            for id in [101i64, 102i64, 103i64, 104i64, 105i64] {
+                assert (try { blog.queries.invoice(id: id)? }) is .Err(.Decode)
+            }
+        }
+    }
+}
+
+test "a label added to an enum since is refused, in a column and in JSON" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("alter type user_role add value if not exists 'owner'")?
+            sql.exec_script("delete from users where email = 'owner@example.com'; insert into users (email, name, role) values ('owner@example.com', 'Owner', 'owner')")?
+            let id = sql"select id from users where email = 'owner@example.com'".scalar<i64>()?
+            assert (try { blog.queries.get_user(id: id)? }) is .Err(.Decode)
+            assert (try { blog.queries.user_with_posts(email: "owner@example.com")? }) is .Err(.Decode)
+        }
+    }
+}

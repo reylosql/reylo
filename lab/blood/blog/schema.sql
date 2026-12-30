@@ -19,3 +19,5 @@ create table samples (
   settings jsonb not null check (jsonb_typeof(settings) = 'object'), test text not null);
 comment on column posts.title is 'What the reader sees first.';
 create table blobs (id bigint primary key, raw bytea not null, tags text[] not null, price numeric(10, 2), at timestamptz not null, meta jsonb not null);
+create table people (id integer primary key, given text not null, family text not null);
+insert into people values (1, 'A', 'B');

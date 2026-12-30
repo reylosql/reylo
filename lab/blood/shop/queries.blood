@@ -163,6 +163,29 @@ pub fn get_visit(p: GetVisitParams) -> Option<GetVisitRow> needs { sql.Db } fail
     sql.frag("select at, day, seen, checked from visits where id = ?").prepare()?.query_opt<GetVisitRow>([sql.int(p.id)])?
 }
 
+@derive(Eq, Show)
+pub struct ListPeopleRow {
+    pub id: i64,
+    pub given: str,
+    pub family: str,
+}
+
+impl sql.Row for ListPeopleRow {
+    fn columns() -> Vec<str> { ["id", "given", "family"] }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+        ListPeopleRow {
+            id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
+            given: sql.FromVal.from_val(r.vals[reylo_at(r, map, 1)?])?,
+            family: sql.FromVal.from_val(r.vals[reylo_at(r, map, 2)?])?,
+        }
+    }
+}
+
+/// `queries/list_people.sql`
+pub fn list_people() -> Vec<ListPeopleRow> needs { sql.Db } fails { sql.Error } {
+    sql.frag("select * from people").prepare()?.query_as<ListPeopleRow>([])?
+}
+
 pub struct MarkPaidParams {
     pub id: i64,
 }

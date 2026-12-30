@@ -47,3 +47,19 @@ test "SQLite queries read and write" {
         assert full.customer.tier == .Pro
     }
 }
+
+test "a row is read by its columns' names, whatever order the table has them in" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let expected: Vec<shop.queries.ListPeopleRow> = [.{ id: 1, given: "A", family: "B" }]
+        for table in [
+            "id integer primary key, given text not null, family text not null",
+            "id integer primary key, family text not null, given text not null",
+            "family text not null, extra text, given text not null, id integer primary key",
+        ] {
+            sql.exec_script("drop table if exists people; create table people (${table}); insert into people (id, given, family) values (1, 'A', 'B')")?
+            assert shop.queries.list_people()? == expected
+        }
+        sql.exec_script("drop table people; create table people (id integer primary key, nickname text not null, family text not null); insert into people values (1, 'C', 'B')")?
+        assert (try { shop.queries.list_people()? }) is .Err(.Decode)
+    }
+}
