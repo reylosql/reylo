@@ -98,7 +98,8 @@ export function replicated(client: AnyClient, primary: Methods, replicas: readon
       if (method === "try" && REFUSED.has(codeOf(result.error))) throw result.error;
       return result;
     };
-    const r = query?.readOnly === true ? pick() : undefined;
+    // One already aborted asks no server anything.
+    const r = query?.readOnly === true && !options?.signal?.aborted ? pick() : undefined;
     if (!r) return here();
     try {
       if (stale) return await read(r.methods);
@@ -158,7 +159,7 @@ export function replicated(client: AnyClient, primary: Methods, replicas: readon
   };
   /** A statement written in place says nothing of whether it writes, so its rows come from the primary. */
   const stream = async function* (query: any, ...rest: unknown[]) {
-    const c = query?.readOnly === true ? await ready() : undefined;
+    const signal = (rest[1] as { signal?: AbortSignal } | undefined)?.signal, c = query?.readOnly === true && !signal?.aborted ? await ready(signal) : undefined;
     let done = false;
     try {
       yield* (c ? c.methods : primary)["stream"](query, ...rest);

@@ -379,7 +379,7 @@ function open(...args: any[]): Database {
     const pool = createPool(all) as unknown as AnyClient;
     // The first that keeps a character of another charset from being read as a quote, and that checks a certificate's name.
     if (!("maxAllowedPacket" in pool["pool"].config.connectionConfig)) throw new TypeError("reylo/mysql runs on mysql2 3.27 or later, and this project gives it an earlier one.");
-    patient(pool);
+    const asking = patient(pool);
     if (logger) listenTo(pool, logger);
     letGo(pool, own.idleTimeout ?? IDLE_SECONDS * 1000);
     const connect: Connect = () => createConnection(Object.fromEntries(Object.entries(all).filter(([key]) => !POOL.includes(key)))) as never;
@@ -395,6 +395,7 @@ function open(...args: any[]): Database {
     };
     return {
       client: pool,
+      asking,
       server,
       kind,
       async lease() {
@@ -404,7 +405,7 @@ function open(...args: any[]): Database {
       methods: { ...steady(adapt(kind, pool)), stream: streamMysql(lent, written, server) },
     };
   };
-  const { client: pool, server, kind, methods: primary } = client(url);
+  const { client: pool, asking, server, kind, methods: primary } = client(url);
   const standbys = (replicas ?? []).map((at) => {
     if (!at) throw new TypeError("new Database() was given a replica with no URL. Is its environment variable set?");
     return client(at);
@@ -425,7 +426,8 @@ function open(...args: any[]): Database {
     ending?.catch(() => {}) ??
     (ending = held(() => [
       (async () => {
-        while (out.size) await Promise.all(out);
+        const busy = () => [...out, ...asking, ...standbys.flatMap((r) => [...r.asking])];
+        for (let all = busy(); all.length; all = busy()) await Promise.all(all);
         await Promise.all([pool["end"](), ...standbys.map((r) => r.client["end"]())]);
       })(),
     ]));

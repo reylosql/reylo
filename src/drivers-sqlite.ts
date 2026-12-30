@@ -74,6 +74,9 @@ export function placedValues(values: readonly unknown[]): readonly unknown[] {
   });
 }
 
+/** Whether a kept statement is of the database as it was before the app closed it and opened it again, as node:sqlite's open() does. It ran nothing. */
+export const finalized = (error: unknown): boolean => /\bfinalized\b/i.test((error as Error | undefined)?.message ?? "");
+
 /** better-sqlite3, node:sqlite, bun:sqlite, and the Database of libsql and of Turso's compat module, which have better-sqlite3's API. */
 export const syncSqlite: Driver<"sqlite"> = {
   dialect: "sqlite",
@@ -86,7 +89,8 @@ export const syncSqlite: Driver<"sqlite"> = {
     const values = placedValues(bound.values), text = sent(q, bound.text);
     const of = kept[q.bigints ?? 0];
     let statements = of.get(c);
-    let prepared = statements?.get(text);
+    const known = statements?.get(text);
+    let prepared = known;
     if (!prepared) {
       // An object only for a read, which can run again (below), with no column named __proto__, whose value better-sqlite3's objects lose.
       prepared = prepare(c, q, text, !turso && q.count && q.readOnly && q.row && moves(q) && !columnNames(q).includes("__proto__"));
@@ -116,6 +120,10 @@ export const syncSqlite: Driver<"sqlite"> = {
       const exact = q.bigints === 1 || typeof st.setReadBigInts === "function";
       if (!Array.isArray(rows)) throw new TypeError("This database answers through a promise, and this reylo() takes one that answers at once: import the one for its driver.");
       return read(q, rows, names, exact);
+    } catch (error) {
+      if (!known || !finalized(error)) throw error;
+      statements!.clear();
+      return syncSqlite.sync!(c, q, bound);
     } finally {
       if (turso) st.close?.();
     }

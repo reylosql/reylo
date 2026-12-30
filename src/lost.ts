@@ -41,10 +41,21 @@ export function steady<M extends { run: any; try: any }>(methods: M): M {
 
 /** As the module loads: a test that puts its own clock in place later stops no connection. */
 const later = setTimeout;
-/** Has a pool of mysql2's wait for a server that is full, as postgres.js does, for as long as it waits for one to answer. mysql2 fails the statement at once. */
-export function patient(pool: AnyClient): void {
+/** Has a pool of mysql2's wait for a server that is full, as postgres.js does, for as long as it waits for one to answer. mysql2 fails the statement at once. Gives those still waiting for a connection, which closing the pool has to wait for: mysql2 has not heard of them. */
+export function patient(pool: AnyClient): Set<Promise<unknown>> {
   const core = pool["pool"], ask = core.getConnection.bind(core), limit = core.config.connectionConfig.connectTimeout;
-  core.getConnection = (done: (error: any, connection?: unknown) => void) => {
+  const asking = new Set<Promise<unknown>>();
+  core.getConnection = (answered: (error: any, connection?: unknown) => void) => {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    asking.add(promise);
+    const done = (error: any, connection?: unknown) => {
+      try {
+        answered(error, connection);
+      } finally {
+        asking.delete(promise);
+        resolve();
+      }
+    };
     const from = performance.now();
     const attempt = (n: number): void =>
       ask((error: any, connection: unknown) => {
@@ -55,4 +66,5 @@ export function patient(pool: AnyClient): void {
     // mysql2 reads Date.now() as it makes a connection, which Next.js refuses in a page it prerenders: one is made after this tick, when that is over.
     core._freeConnections?.length ? attempt(0) : later(attempt, 0, 0);
   };
+  return asking;
 }

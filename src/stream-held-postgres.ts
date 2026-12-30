@@ -4,10 +4,11 @@ import { named, statementOf } from "./adapter.ts";
 import { fromTexts, jsFields, jsTexts, postgresJs } from "./drivers-postgres.ts";
 import type { AnyClient } from "./definition.ts";
 import { textOf } from "./postgres-values.ts";
+import { either } from "./cancel.ts";
 import { cuttable, lendTurn, type Call, type Scope } from "./scope.ts";
 import { encode, sent } from "./statement.ts";
 import { pageOf, streams } from "./stream.ts";
-import { outOfTurn } from "./turn-postgres.ts";
+import { outOfTurn, signalOf } from "./turn-postgres.ts";
 
 const keepText = (x: string) => x;
 let cursors = 0;
@@ -18,8 +19,10 @@ let cursors = 0;
  * connection's cursor has the connection until it ends.
  */
 export const streamWithin = (c: AnyClient, call: Call, scope: Scope, nested: boolean) => (query: any, params?: any, options: { pageSize?: number; signal?: any } = {}): AsyncGenerator<any, void, undefined> => {
-  const piece = typeof query?.cursor === "function", { pageSize: asked, signal } = (piece ? params : options) ?? {}, pageSize = pageOf(asked) ?? 128;
+  const piece = typeof query?.cursor === "function", { pageSize: asked, signal: by } = (piece ? params : options) ?? {}, signal = piece ? either(by, signalOf(query)) : by, pageSize = pageOf(asked) ?? 128;
   const own = typeof c.savepoint !== "function";
+  /** A page of a cursor of Reylo's, its rows as the statement asked for them. */
+  const asRows = (page: AnyClient) => (query.isRaw === "values" ? page["values"]() : query.isRaw ? page["raw"]() : page);
   type Source = { readonly query: AnyClient; page(raw: any, from: AnyClient, load: (text: string) => Promise<any>): Promise<Iterable<unknown>> | Iterable<unknown> };
   async function* pages({ query, page }: Source, end: () => Promise<unknown>): AsyncGenerator<any, void, undefined> {
     // Of the connection itself: this stream has the turn it runs in.
@@ -31,7 +34,7 @@ export const streamWithin = (c: AnyClient, call: Call, scope: Scope, nested: boo
         await call(async () => await signalled(c`declare ${c.unsafe(name)} no scroll cursor for ${query}`), false, signal);
         declared = true;
         for (;;) {
-          const fetched = c.unsafe(`fetch ${pageSize} from ${name}`), raw = await call(async () => await signalled(piece ? fetched : fetched.values().parsers(() => keepText).transform(false)), false, signal);
+          const fetched = c.unsafe(`fetch ${pageSize} from ${name}`), raw = await call(async () => await signalled(piece ? asRows(fetched) : fetched.values().parsers(() => keepText).transform(false)), false, signal);
           yield* await page(raw, fetched, (text) => call(() => load(text)));
           if (raw.length < pageSize) return;
         }
@@ -41,29 +44,24 @@ export const streamWithin = (c: AnyClient, call: Call, scope: Scope, nested: boo
       }
     }
     const lent = own ? await lendTurn(call, scope)(signal, end) : undefined, free = lent ? () => {} : scope.take({ end });
-    let failed: unknown;
+    let failed: unknown, over: unknown;
+    const finish = () => (over ??= (free(), lent?.give(true, failed)));
     try {
-      const cursor = signalled(query).cursor(pageSize)[Symbol.asyncIterator]();
-      try {
-        for (;;) {
-          const next = async () => await cursor.next(), { done, value } = await (lent ? next() : call(next, false, signal));
-          if (done) return;
-          yield* await page(value, query, (text) => (lent ? load(text) : call(() => load(text))));
-        }
-      } finally {
-        cursor.return();
-      }
+      yield* paged(signalled(query).cursor(pageSize), signal, (next) => (lent ? next() : call(next, false, signal)), (raw) => page(raw, query, (text) => (lent ? load(text) : call(() => load(text)))), (reason) => ((failed = reason), finish()));
     } catch (error) {
       throw (failed = error);
     } finally {
-      free();
-      await lent?.give(true, failed);
+      await finish();
     }
   }
   return cuttable(async function* (end) {
     if (signal?.aborted) throw signal.reason;
     try {
-      if (piece) return yield* pages({ query: outOfTurn(query), page: (raw) => raw }, end);
+      if (piece) {
+        // It runs here whichever client wrote it: on another's connection it would be no part of the transaction.
+        if (query.strings.length) query.handler = c.unsafe("").handler;
+        return yield* pages({ query: outOfTurn(query), page: (raw) => raw }, end);
+      }
       const q = statementOf(query, postgresJs) as any;
       streams(q);
       // A cursor there lets nothing else run, the catalog's queries neither.
@@ -86,12 +84,34 @@ export const streamWithin = (c: AnyClient, call: Call, scope: Scope, nested: boo
   });
 };
 
+/** A cursor of postgres.js's own, a page at a time. An abort ends it at once, though the loop may be between two rows and never ask for the next. */
+async function* paged(pages: any, signal: any, ask: (next: () => Promise<any>) => Promise<any>, page: (raw: any) => Promise<Iterable<unknown>> | Iterable<unknown>, ended: (reason: unknown) => unknown = () => {}): AsyncGenerator<any, void, undefined> {
+  const cursor = pages[Symbol.asyncIterator]();
+  const abort = () => void (cursor.return(), ended(signal.reason));
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    for (;;) {
+      const { done, value } = await ask(async () => await cursor.next());
+      if (done) return;
+      for (const row of await page(value)) {
+        if (signal?.aborted) throw signal.reason;
+        yield row;
+      }
+      if (signal?.aborted) throw signal.reason;
+    }
+  } finally {
+    signal?.removeEventListener("abort", abort);
+    cursor.return();
+  }
+}
+
 /** The rows of a statement written in place. */
 export async function* rows(statement: any, { pageSize = 128, signal }: { pageSize?: number; signal?: any } = {}): AsyncGenerator<any, void, undefined> {
   pageOf(pageSize);
+  signal = either(signal, signalOf(statement));
   if (signal?.aborted) throw signal.reason;
   try {
-    for await (const page of (signal ? statement.signal(signal) : statement).cursor(pageSize)) yield* page;
+    yield* paged((signal ? statement.signal(signal) : statement).cursor(pageSize), signal, (next) => next(), (raw) => raw);
   } catch (error) {
     throw signal?.aborted ? signal.reason : error;
   }

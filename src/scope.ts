@@ -132,7 +132,7 @@ export function cuttable(make: (end: () => Promise<unknown>) => AsyncGenerator<a
 }
 
 /** A connection for a stream, how it is given back, with the error the stream ended with where it did, and how a statement on it is stopped, where closing the connection is no way to. */
-export type Lend = (signal: AbortSignal | undefined, end: () => Promise<unknown>) => Promise<{ readonly on: AnyClient; give(done: boolean, error?: unknown): unknown; readonly halt?: Halt | undefined }>;
+export type Lend = (signal: AbortSignal | undefined, end: () => Promise<unknown>) => Promise<{ readonly on: AnyClient; give(done: boolean, error?: unknown): unknown; /** Has what is asked from now on wait for the stream's end, where it was refused. */ free?(): void; readonly halt?: Halt | undefined }>;
 
 /** The connection of a transaction, or one the app holds, as a stream's until it ends. */
 export const lendTurn = (call: Call, scope: Scope, halt?: Halt): Lend => async (signal, end) => {
@@ -146,6 +146,7 @@ export const lendTurn = (call: Call, scope: Scope, halt?: Halt): Lend => async (
     return {
       on,
       halt,
+      free,
       async give(_, error) {
         free();
         error === undefined ? over.resolve() : over.reject(error);

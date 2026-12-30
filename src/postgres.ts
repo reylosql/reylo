@@ -276,5 +276,24 @@ type Open = {
  */
 export const Database: Open = /* @__PURE__ */ Object.assign(function Database(...args: any[]) { return open(...args); }, postgres) as never;
 
+/**
+ * What `DATABASE_URL` leaves out, as the type check has it (engine/native/src/postgres.rs), so that
+ * the app reaches the server its queries were typed on: postgres.js takes each from PGHOST, PGPORT
+ * and the rest where they are set.
+ */
+function unnamed(url: string): postgres.Options<any> {
+  const [, login = "", hosts = "", database, query] = /^\w+:\/\/(?:([^/?]*)@)?([^/?]*)(?:\/([^?]*))?(?:\?(.*))?$/.exec(url) ?? [], asked = new URLSearchParams(query);
+  const { env } = process, user = login.split(":", 1)[0] || asked.get("user") ? undefined : (env["USER"] ?? env["USERNAME"]);
+  return {
+    ...(!hosts && !asked.get("host") && { host: "localhost" }),
+    ...(!/:\d+(?:,|$)/.test(hosts) && !asked.get("port") && { port: 5432 }),
+    ...(user && { user }),
+    ...(!database && !asked.get("dbname") && env["PGDATABASE"] && { database: user ?? decodeURIComponent(login.split(":", 1)[0] || asked.get("user")!) }),
+  };
+}
+
 /** The database `DATABASE_URL` names. */
-export const sql: Database = /* @__PURE__ */ lazy(() => open(databaseUrl("reylo/postgres")));
+export const sql: Database = /* @__PURE__ */ lazy(() => {
+  const url = databaseUrl("reylo/postgres");
+  return open(url, unnamed(url));
+});

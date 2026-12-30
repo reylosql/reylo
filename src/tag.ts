@@ -67,6 +67,8 @@ export class Pending<T> extends Piece implements PromiseLike<T> {
     void this.#begin();
     return this;
   }
+  /** How it was asked to run. */
+  static how = (statement: Pending<unknown>): How => statement.#how;
   /** Whether it has been sent. */
   static ran = (statement: Pending<unknown>): boolean => statement.#result !== undefined;
   get [Symbol.toStringTag](): string {
@@ -203,7 +205,8 @@ export function callable<T extends object>(client: T, tag: (...args: any[]) => u
       const kept = bound.get(key);
       if (kept?.from === value) return kept.to;
       // A function of a driver's may hold others, as postgres.js's typed() holds the app's own types.
-      const to = Object.assign(through(key, value.bind(client)), value);
+      // What ends a scope is found by its symbol, and Node 24 takes no bound function there.
+      const to = Object.assign(through(key, typeof key === "symbol" ? (...args: any[]) => value.apply(client, args) : value.bind(client)), value);
       bound.set(key, { from: value, to });
       return to;
     },

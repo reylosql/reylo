@@ -1,12 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { connect, createServer, type AddressInfo } from "node:net";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { TransactionError } from "../src/index.ts";
 import { DatabaseSync as Sqlite } from "../src/sqlite.ts";
 import { Database as Mysql } from "../src/mysql.ts";
 import { Database as Postgres } from "../src/postgres.ts";
-import { mysqlDatabase, mysqlLive, pgLive, postgresDatabase } from "./helpers.ts";
+import { mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
 
 // What a transaction, a stream and a reserved connection of Reylo's own drivers do beside one
 // another on one connection, and where the app leaves one open.
@@ -42,6 +45,62 @@ for (const { name, skip, open } of databases) {
         await beside;
       });
       assert.deepEqual(await ids(sql), [1, 2]);
+    }
+  });
+
+  on("a stream in a transaction is of that transaction, whichever client wrote its statement", async (sql) => {
+    const holders = [(f: any) => sql.transaction(f), async (f: any) => { using r = await sql.reserve(); await r.transaction(f); }];
+    for (const holder of holders) {
+      await assert.rejects(holder(async (tx: any) => {
+        await tx`insert into t values (1, 'here')`;
+        const seen = [];
+        for await (const row of tx.stream(sql`select id from t`)) seen.push(row.id);
+        assert.deepEqual(seen, [1]);
+        // A cursor of Reylo's own, on a reserved connection, takes no write.
+        if (pg && holder === holders[0]) for await (const _ of tx.stream(sql`insert into t values (2, 'too') returning id`));
+        throw new Error("undone");
+      }), /undone/);
+      assert.deepEqual(await ids(sql), []);
+    }
+  }, { ...one, ...(pg ? { max: 2 } : { connectionLimit: 2 }) });
+
+  on("a stream keeps what its statement asked for", async (sql) => {
+    await many(sql);
+    const text = () => sql`select id, name from t order by id`;
+    for (const holder of [(f: any) => f(sql), (f: any) => sql.transaction(f), async (f: any) => { using r = await sql.reserve(); await f(r); }, async (f: any) => { using r = await sql.reserve(); await r.transaction(f); }]) await holder(async (c: any) => {
+      let first: any;
+      for await (const row of c.stream(c === sql ? text().values() : c`select id, name from t order by id`.values())) first ??= row;
+      assert.deepEqual(first, [1000, "a"]);
+      await assert.rejects(async () => { for await (const _ of c.stream(c`select id from t`.signal(AbortSignal.abort()))); }, (error: any) => error.name === "AbortError" || error.code === "57014");
+      if (pg) return;
+      const stopped = new AbortController();
+      await assert.rejects(async () => { for await (const _ of c.stream(c`select id from t`.signal(stopped.signal))) stopped.abort(); }, { name: "AbortError" });
+    }).catch((error: any) => { if (!pg || error.code !== "25P02") throw error; });
+  });
+
+  on("a stream aborted between two of its rows gives its connection back then", async (sql) => {
+    await many(sql);
+    const stop = new AbortController(), rows = sql.stream(sql`select id from t order by id`, { signal: stop.signal })[Symbol.asyncIterator]();
+    assert.equal((await rows.next()).value.id, 1000);
+    stop.abort();
+    assert.equal((await Promise.race([sql`select 1 as one`, sleep(3000, [{ one: "still held" }])]))[0].one, 1);
+    await assert.rejects(rows.next(), { name: "AbortError" });
+    // As on a connection the app holds.
+    using r = await sql.reserve();
+    const again = new AbortController(), held = r.stream(r`select id from t order by id`, { signal: again.signal })[Symbol.asyncIterator]();
+    await held.next();
+    again.abort();
+    assert.equal((await Promise.race([r`select 1 as one`, sleep(3000, [{ one: "still held" }])]))[0].one, 1);
+    await assert.rejects(held.next(), { name: "AbortError" });
+  }, one);
+
+  on("closing waits for what was asked before it, on a pool that has yet to connect", async (_, url) => {
+    const make = (): any => (pg ? new Postgres(url) : new Mysql(url));
+    for (const ask of [(sql: any) => sql`select 1 as one`, ...(pg ? [] : [(sql: any) => sql.query("select 1 as one").then(([rows]: any) => rows)])]) {
+      const sql = make(), asked = ask(sql).then((r: any) => r);
+      const closed = sql.close();
+      assert.equal((await asked)[0].one, 1);
+      await closed;
     }
   });
 
@@ -373,4 +432,41 @@ test("sqlite: what a statement undid whole, or left open, is not committed", () 
   const rows = sql.transaction((tx: any) => tx.stream(tx.fragment`select id from t`));
   assert.throws(() => [...rows], /has ended/);
   assert.deepEqual(ids(), [1, 8]);
+});
+
+test("sqlite: a read-only transaction stays one when an earlier one is ended again", () => {
+  const sql: any = new Sqlite(":memory:");
+  sql.exec(SCHEMA);
+  const first = sql.transaction({ readOnly: true });
+  first.commit();
+  const second = sql.transaction({ readOnly: true });
+  for (const end of ["commit", "rollback"]) assert.throws(() => first[end](), /ended/);
+  assert.throws(() => second`insert into t values (1, 'a')`, /readonly/);
+  second.rollback();
+  sql`insert into t values (1, 'a')`;
+});
+
+test("sqlite: a database closed and opened again runs what it ran before", async () => {
+  const { reylo } = await import("../src/adapters/node-sqlite.ts"), { defineQuery } = await import("../src/index.ts"), { DatabaseSync } = await import("node:sqlite");
+  const q: any = defineQuery({ dialect: "sqlite", source: "one.sql", sql: "select 1 as one", params: [], marks: [], columns: [["one", "int"]], readOnly: true } as never), sql: any = new Sqlite(":memory:"), own: any = new DatabaseSync(":memory:"), db: any = reylo(own);
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual([sql`select 1 as one`[0].one, sql.run(q)[0].one, db.run(q)[0].one], [1, 1, 1]);
+    for (const c of [sql, own]) c.close(), c.open();
+  }
+  // What ends a scope is no bound function, which `using` refuses on Node 24.
+  assert.doesNotMatch(sql[Symbol.dispose].name, /^bound /);
+  { using scoped: any = sql; assert.equal(scoped.isOpen, true); }
+  assert.equal(sql.isOpen, false);
+});
+
+test("postgres: DATABASE_URL alone names the ready-made client's server", { skip: pgLive }, async () => {
+  const db = await postgresDatabase(`held${n++}`, SCHEMA), url = new URL(db.url), file = pathToFileURL(join(ROOT, "src", "postgres.ts")).href;
+  try {
+    const ask = (DATABASE_URL: string, env: Record<string, string>) => spawnSync(process.execPath, ["--input-type=module", "-e", `const { sql } = await import(${JSON.stringify(file)}); const { host, port, user, database } = sql.options; console.log(JSON.stringify([host[0], port[0], user, database])); await sql.close();`], { encoding: "utf8", env: { ...process.env, ...env, DATABASE_URL } }).stdout.trim();
+    const wrong = { PGHOST: "elsewhere.example", PGPORT: "1", PGUSER: "nobody", PGDATABASE: "other", USER: "me" };
+    for (const [at, named] of [["postgres://h.example", ["h.example", 5432, "me", "me"]], ["postgres://ann@h.example/app", ["h.example", 5432, "ann", "app"]], ["postgres://ann@h.example:6000", ["h.example", 6000, "ann", "ann"]], ["postgres:///app?user=ann", ["localhost", 5432, "ann", "app"]], ["postgres://ann:pw@[::1]/app", ["::1", 5432, "ann", "app"]], ["postgres://h.example/app?port=6001&user=ann", ["h.example", 6001, "ann", "app"]]] as const) assert.deepEqual(JSON.parse(ask(at, wrong)), named, at);
+    assert.ok(url.port);
+  } finally {
+    await db.drop();
+  }
 });

@@ -9,7 +9,7 @@ import { adaptSync, named, statementOf, type SyncKind } from "./adapter.ts";
 import type { SyncTransaction } from "./adapter-types.ts";
 import type { ParamsArg, Query } from "./query.ts";
 import { encode } from "./statement.ts";
-import { iterateSqlite, placedValues, syncSqlite as driver } from "./drivers-sqlite.ts";
+import { finalized, iterateSqlite, placedValues, syncSqlite as driver } from "./drivers-sqlite.ts";
 import { checkUrl, databaseUrl, lazy } from "./lazy.ts";
 import { readSqliteError as readError } from "./query-error.ts";
 import { loggerOf, timed, type Log, type Logger } from "./log.ts";
@@ -115,6 +115,16 @@ function sendText(c: Native, text: string, values: readonly unknown[]): Result {
     statements.set(text, known);
   }
   const bound = raw(values);
+  try {
+    return ran(c, statements, text, known, bound);
+  } catch (error) {
+    if (!finalized(error)) throw error;
+    statements.clear();
+    return ran(c, statements, text, prepared(c, text), bound);
+  }
+}
+
+function ran(c: Native, statements: Map<string, ReturnType<typeof prepared>>, text: string, known: ReturnType<typeof prepared>, bound: any[]): Result {
   if (!known[2]) {
     const { changes, lastInsertRowid } = known[0].run(...bound);
     return result([], known[0], Number(changes), exact(lastInsertRowid) as number);
@@ -219,15 +229,16 @@ const kind: SyncKind = /* @__PURE__ */ (() => ({
         const options = checked(args.find((arg) => typeof arg === "object" && arg !== null) ?? {}, nested, ["readOnly"]);
         if (f) return methods.transaction(!options.readOnly ? f : (tx: unknown) => { const back = readOnly(); try { return f(tx); } finally { back(); } }, options);
         const { tx, ended, commit, rollback } = hold(options);
-        const back = options.readOnly ? readOnly() : () => {};
+        let back = options.readOnly ? readOnly() : () => {};
         // Writes are let through again only once the transaction that takes none is over.
-      const after = (end: () => void) => () => {
-        try {
-          end();
-        } finally {
-          if (ended()) back();
-        }
-      };
+        const after = (end: () => void) => () => {
+          try {
+            end();
+          } finally {
+            // Once: a call after the end fails, and another transaction that takes none may be open by then.
+            if (ended()) back(), (back = () => {});
+          }
+        };
         const more = { commit: after(commit), rollback: after(rollback), [Symbol.dispose]: () => void (ended() || after(rollback)()) };
         for (const key of Reflect.ownKeys(more)) Object.defineProperty(tx, key, { value: more[key as keyof typeof more], configurable: true });
         return tx;
