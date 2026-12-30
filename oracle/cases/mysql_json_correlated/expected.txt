@@ -7,5 +7,7 @@ lateral_inner_derived.sql: many () -> { id: int, comments: json? }
 lateral_top_grouped.sql: many () -> { id: int, comments: json ({ id: int, body: varchar(≤40) })[] }
 nested_subqueries.sql: many () -> { id: int, posts: json ({ title: varchar(≤20), comments: ({ body: varchar(≤40) })[] })[] }
 object_limit_one.sql: many () -> { id: int, latest: json { id: int, body: varchar(≤40) }? }
+total_around.sql: many () -> { id: int, doc: json { name: varchar(≤20)?, left: datetime?, comments: bigint, last: datetime? } }
+total_over_none.sql: many () -> { id: int, doc: json { at: datetime?, n: bigint }, one: json { at: datetime?, id: int }? }
 two_levels.sql: many () -> { id: int, comments: json ({ id: int, body: varchar(≤40) })[] }
 with_correlated.sql: many () -> { id: int, comments: json ({ id: int, body: varchar(≤40) })[] }

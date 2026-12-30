@@ -82,7 +82,7 @@ rollup_no_agg_top.sql: many () -> { o: json { t: varchar(≤20)?, u: varchar? }?
 rollup_objectagg_outer.sql: many () -> { id: int | bigint?, o: json { o: map(string => int?) }? }
 rollup_outer_row.sql: many () -> { id: int | bigint?, o: json { k: int?, c: bigint?, a: int?[] }? }
 rollup_outer_row_expr.sql: many () -> { id: int | bigint?, o: json { k: json?, c: json? }? }
-rollup_outer_row_ungrouped.sql: many () -> { id: int | bigint?, o: json { k: json?, c: json? }? }
+rollup_outer_row_ungrouped.sql: many () -> { id: int | bigint?, o: json { k: int?, c: bigint? }? }
 rollup_sub.sql: one () -> { o: json { t: varchar(≤20)?, c: bigint?, a: int[]? }? }
 rollup_sub_no_agg.sql: one () -> { o: json { t: varchar(≤20)? }? }
 rollup_three_levels.sql: many () -> { id: int | bigint?, o: json { k: int?, x: int?, c: bigint?, a: int?[] }? }
