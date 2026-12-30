@@ -1,33 +1,33 @@
-array_whole.sql: many () -> { states: public.st('void' | 'open' | 'paid')?[], built: jsonb { states: (('void' | 'open' | 'paid')?)[] } }
-arrays.sql: many () -> { states: public.st('void' | 'open' | 'paid')?[], built: jsonb { states: (('void' | 'open' | 'paid')?)[] }?, state: public.st('void' | 'open' | 'paid') }
+array_whole.sql: many () -> { states: public.st('void' | 'open' | 'paid')?[], built: jsonb { states: public.st('void' | 'open' | 'paid')?[] } }
+arrays.sql: many () -> { states: public.st('void' | 'open' | 'paid')?[], built: jsonb { states: public.st('void' | 'open' | 'paid')?[] }?, state: public.st('void' | 'open' | 'paid') }
 case_value.sql: many () -> { checked: text(¬NUL, 'open')?, labelled: public.st('open')?, mixed: public.st('open' | 'paid') }
 cast_shown.sql: many () -> { shown: text(¬NUL, 'void' | 'open'), one: text(¬NUL, 'open')? }
-cast_test.sql: many () -> { es: public.st('void' | 'open' | 'paid'), built: jsonb { kind: 'void' | 'open' | 'paid' } | { kind: 'void' | 'open' | 'paid', at: postgres-timestamptz? } }
+cast_test.sql: many () -> { es: public.st('void' | 'open' | 'paid'), built: jsonb { kind: public.st('void' | 'open' | 'paid') } | { kind: public.st('void' | 'open' | 'paid'), at: timestamptz? } }
 deleted.sql: many () -> { es: public.st('void' | 'open' | 'paid') }
 derived.sql: many () -> { cs: text(¬NUL, 'paid'), es: public.st('paid'), again: public.st('open' | 'paid') }
-domain.sql: many () -> { ds: public.st('void' | 'open' | 'paid'), built: jsonb { kind: 'void' | 'open' | 'paid' } | { kind: 'void' | 'open' | 'paid', at: postgres-timestamptz? }?, every: int4(1 | 2 | 3)? }
+domain.sql: many () -> { ds: public.st('void' | 'open' | 'paid'), built: jsonb { kind: public.st('void' | 'open' | 'paid') } | { kind: public.st('void' | 'open' | 'paid'), at: timestamptz? }?, every: int4(1 | 2 | 3)? }
 domain_where.sql: many () -> { ds: public.st('void' | 'open' | 'paid'), shown: text(¬NUL, 'void' | 'open' | 'paid') }
-exhausted.sql: many () -> { checked: int4(1 | 2 | 3), labelled: int4(1 | 2 | 3), checked_inside: jsonb { n: [1 | 2 | 3] }, labelled_inside: jsonb { n: [1 | 2 | 3] } }
-exhausted_by_order.sql: many () -> { ordered: int4(1 | 2)?, ranged: jsonb { kind: 'void' | 'open' | 'paid' } | { late: 'void' | 'open' | 'paid' } }
-exhausted_nullable.sql: many () -> { checked: int4(1 | 2 | 3)?, labelled: int4(1 | 2 | 3)?, built: jsonb { kind: 'open' } | { kind: 'paid' } | { kind: 'void' }? }
-exhausted_outer.sql: many () -> { checked: int4(1 | 2)?, labelled: int4(1 | 2)?, built: jsonb { side: 'left' } | { side: 'right' }? }
+exhausted.sql: many () -> { checked: int4(1 | 2 | 3), labelled: int4(1 | 2 | 3), checked_inside: jsonb { n: (int4(1 | 2 | 3)) }, labelled_inside: jsonb { n: (int4(1 | 2 | 3)) } }
+exhausted_by_order.sql: many () -> { ordered: int4(1 | 2)?, ranged: jsonb { kind: public.st('void' | 'open' | 'paid') } | { late: public.st('void' | 'open' | 'paid') } }
+exhausted_nullable.sql: many () -> { checked: int4(1 | 2 | 3)?, labelled: int4(1 | 2 | 3)?, built: jsonb { kind: public.st('open') } | { kind: public.st('paid') } | { kind: public.st('void') }? }
+exhausted_outer.sql: many () -> { checked: int4(1 | 2)?, labelled: int4(1 | 2)?, built: jsonb { side: public.side('left') } | { side: public.side('right') }? }
 grouped.sql: many () -> { es: public.st('open' | 'paid'), last: public.st('open'), n: int8 } key (es)
 inserted.sql: one () -> { cs: text(¬NUL, 'left' | 'right'), es: public.side('left' | 'right') }
 not_exhausted.sql: many () -> { checked: int4(1 | 2)?, labelled: int4(1 | 2)? }
-odd_labels.sql: many () -> { built: jsonb { o: '(a)' | ' b' | 'c\d' | 'it''s' } | { o: '(a)' | ' b' | 'c\d' | 'it''s', n: 1 | 2 | 3 }, o: public.odd('(a)' | ' b' | 'c\\d') }
+odd_labels.sql: many () -> { built: jsonb { o: public.odd('(a)' | ' b' | 'c\\d' | 'it''s') } | { o: public.odd('(a)' | ' b' | 'c\\d' | 'it''s'), n: int4(1 | 2 | 3) }, o: public.odd('(a)' | ' b' | 'c\\d') }
 other_table.sql: many () -> { es: public.st('void' | 'open' | 'paid'), side: public.side('left') }
-parameter.sql: many (1: public.st('void' | 'open' | 'paid')) -> { es: public.st('void' | 'open' | 'paid'), built: jsonb { kind: 'void' | 'open' | 'paid' } | { kind: 'void' | 'open' | 'paid', n: 1 } }
+parameter.sql: many (1: public.st('void' | 'open' | 'paid')) -> { es: public.st('void' | 'open' | 'paid'), built: jsonb { kind: public.st('void' | 'open' | 'paid') } | { kind: public.st('void' | 'open' | 'paid'), n: int4(1) } }
 picked.sql: many () -> { checked: text(¬NUL, 'void' | 'open' | 'paid'), labelled: public.st('void' | 'open' | 'paid'), checked_two: text(¬NUL, 'open' | 'paid'), labelled_two: public.st('open' | 'paid'), latest: public.st('void' | 'open' | 'paid'), set: public.st('void' | 'open' | 'paid')? }
-returned.sql: many () -> { cs: text(¬NUL, 'void' | 'open' | 'paid'), es: public.st('void' | 'open' | 'paid'), built: jsonb { kind: 'open' } | { kind: 'void' | 'open' | 'paid', at: postgres-timestamptz? } }
-tag.sql: many () -> { checked: jsonb { kind: 'open', due: postgres-date } | { kind: 'paid', paid_at: postgres-timestamptz? } | { kind: 'void' }, labelled: jsonb { kind: 'open', due: postgres-date } | { kind: 'paid', paid_at: postgres-timestamptz? } | { kind: 'void' } }
-tag_aggregated.sql: one () -> { checked: jsonb ({ kind: 'open' } | { kind: 'paid', at: postgres-timestamptz? } | { kind: 'void', id: int32 })[]?, labelled: jsonb ({ kind: 'open' } | { kind: 'paid', at: postgres-timestamptz? } | { kind: 'void', id: int32 })[]? }
-tag_else.sql: many () -> { checked: json { kind: 'open' } | { kind: 'paid', at: postgres-timestamptz? } | { kind: 'void', was: postgres-date }, labelled: json { kind: 'open' } | { kind: 'paid', at: postgres-timestamptz? } | { kind: 'void', was: postgres-date } }
-tag_row.sql: many () -> { checked: jsonb { id: int32, cs: 'paid', es: 'void' | 'open' | 'paid' }?, labelled: jsonb { id: int32, cs: 'void' | 'open' | 'paid', es: 'paid' }? }
-tag_searched.sql: many () -> { checked: jsonb { kind: 'open' } | { kind: 'void' | 'open' | 'paid', at: postgres-timestamptz? }, labelled: jsonb { kind: 'open' } | { kind: 'void' | 'open' | 'paid', at: postgres-timestamptz? } }
-tag_text.sql: many () -> { checked: jsonb { kind: 'open' } | { other: 'void' | 'open' | 'paid' }, labelled: jsonb { kind: 'open' } | { other: 'void' | 'open' | 'paid' } }
+returned.sql: many () -> { cs: text(¬NUL, 'void' | 'open' | 'paid'), es: public.st('void' | 'open' | 'paid'), built: jsonb { kind: public.st('open') } | { kind: public.st('void' | 'open' | 'paid'), at: timestamptz? } }
+tag.sql: many () -> { checked: jsonb { kind: text(¬NUL, 'open'), due: date } | { kind: text(¬NUL, 'paid'), paid_at: timestamptz? } | { kind: text(¬NUL, 'void') }, labelled: jsonb { kind: public.st('open'), due: date } | { kind: public.st('paid'), paid_at: timestamptz? } | { kind: public.st('void') } }
+tag_aggregated.sql: one () -> { checked: jsonb ({ kind: text(¬NUL, 'open') } | { kind: text(¬NUL, 'paid'), at: timestamptz? } | { kind: text(¬NUL, 'void'), id: int4 })[]?, labelled: jsonb ({ kind: public.st('open') } | { kind: public.st('paid'), at: timestamptz? } | { kind: public.st('void'), id: int4 })[]? }
+tag_else.sql: many () -> { checked: json { kind: text(¬NUL, 'open') } | { kind: text(¬NUL, 'paid'), at: timestamptz? } | { kind: text(¬NUL, 'void'), was: date }, labelled: json { kind: public.st('open') } | { kind: public.st('paid'), at: timestamptz? } | { kind: public.st('void'), was: date } }
+tag_row.sql: many () -> { checked: jsonb { id: int4, cs: text(¬NUL, 'paid'), es: public.st('void' | 'open' | 'paid') }?, labelled: jsonb { id: int4, cs: text(¬NUL, 'void' | 'open' | 'paid'), es: public.st('paid') }? }
+tag_searched.sql: many () -> { checked: jsonb { kind: text(¬NUL, 'open') } | { kind: text(¬NUL, 'void' | 'paid'), at: timestamptz? }, labelled: jsonb { kind: public.st('open') } | { kind: public.st('void' | 'open' | 'paid'), at: timestamptz? } }
+tag_text.sql: many () -> { checked: jsonb { kind: text(¬NUL, 'open') } | { other: text(¬NUL, 'void' | 'paid') }, labelled: jsonb { kind: text(¬NUL, 'open') } | { other: text(¬NUL, 'void' | 'paid') } }
 unions.sql: many () -> { cs: text(¬NUL, 'open' | 'void'), es: public.st('void' | 'open' | 'paid') }
 view_kept.sql: many () -> { cs: text(¬NUL, 'open'), es: public.st('open') }
 where_equal.sql: many () -> { cs: text(¬NUL, 'paid'), es: public.st('paid') }
 where_in.sql: many () -> { cs: text(¬NUL, 'open' | 'paid'), es: public.st('open' | 'paid'), cn: text(¬NUL, 'open' | 'paid'), en: public.st('open' | 'paid') }
-where_json.sql: many () -> { checked: jsonb { kind: 'void' | 'open' | 'paid' }, labelled: jsonb { kind: 'void' | 'open' | 'paid' }, every: jsonb ('void' | 'open' | 'paid')[] }
+where_json.sql: many () -> { checked: jsonb { kind: text(¬NUL, 'open') }, labelled: jsonb { kind: public.st('open') }, every: jsonb public.st('open')[] }
 where_ordered.sql: many () -> { es: public.st('void' | 'open' | 'paid'), en: public.st('void' | 'open' | 'paid') }

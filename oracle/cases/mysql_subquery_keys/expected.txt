@@ -75,15 +75,15 @@ union_geometry.sql: many () -> { g: geometry }
 union_text.sql: at_most_one (k: varchar) -> { k: varchar }
 union_widened.sql: at_most_one (id: bigint) -> { id: bigint }
 union_widened_computed.sql: many (id: bigint) -> { id: bigint }
-view.sql: at_most_one (id: bigint) -> { id: bigint, title: text }
-view_column_list.sql: at_most_one (id: bigint) -> { post_id: bigint, headline: text }
+view.sql: at_most_one (id: bigint) -> { id: bigint, title: text(≤65535 bytes, UTF-8) }
+view_column_list.sql: at_most_one (id: bigint) -> { post_id: bigint, headline: text(≤65535 bytes, UTF-8) }
 view_group_by.sql: at_most_one (a: bigint) -> { author_id: bigint, n: bigint }
-view_join.sql: at_most_one (id: bigint) -> { id: bigint, title: text, name: varchar }
-view_join_many.sql: many (id: bigint) -> { id: bigint, tag: varchar }
+view_join.sql: at_most_one (id: bigint) -> { id: bigint, title: text(≤65535 bytes, UTF-8), name: varchar(≤200) }
+view_join_many.sql: many (id: bigint) -> { id: bigint, tag: varchar(≤100) }
 view_merged.sql: at_most_one (id: bigint) -> { id: bigint, title: text }
-view_of_view.sql: at_most_one (id: bigint) -> { id: bigint, title: text }
-view_swapped_columns.sql: many (id: text) -> { title: bigint, id: text }
-view_swapped_key.sql: at_most_one (id: bigint) -> { title: bigint, id: text }
+view_of_view.sql: at_most_one (id: bigint) -> { id: bigint, title: text(≤65535 bytes, UTF-8) }
+view_swapped_columns.sql: many (id: text) -> { title: bigint, id: text(≤65535 bytes, UTF-8) }
+view_swapped_key.sql: at_most_one (id: bigint) -> { title: bigint, id: text(≤65535 bytes, UTF-8) }
 view_temptable.sql: at_most_one (id: bigint) -> { id: bigint, title: text(≤65535) }
 window_inside.sql: at_most_one (id: bigint) -> { id: bigint, rn: bigint }
 with_column_list.sql: at_most_one (id: bigint) -> { pid: bigint, t: text(≤65535) }

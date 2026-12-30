@@ -34,7 +34,7 @@ func TestCodecs(t *testing.T) {
 			t.Fatalf("insert %d %v", n, err)
 		}
 		r, err := mysqlcodecs.GetInvoiceQuery{ID: 1}.Run(ctx, db)
-		if err != nil || r == nil || !r.Total.Equal(full.Total) || !r.Discount.Equal(discount) || r.Due != date || *r.Paid != date || r.SentAt != at || *r.OpenedAt != at || !r.Doc.Total.Equal(full.Total) || !r.Doc.Discount.Equal(discount) || r.Doc.Due != "2026-12-29" {
+		if err != nil || r == nil || !r.Total.Equal(full.Total) || !r.Discount.Equal(discount) || r.Due != date || *r.Paid != date || r.SentAt != at || *r.OpenedAt != at || !r.Doc.Total.Equal(full.Total) || !r.Doc.Discount.Equal(discount) || r.Doc.Due != date {
 			t.Fatalf("read %+v %v", r, err)
 		}
 		if _, err := (mysqlcodecs.InsertInvoiceQuery{ID: 2, Total: r.Doc.Total, Due: r.Due, SentAt: r.SentAt, SeenAt: at}).Run(ctx, db); err != nil {

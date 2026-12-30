@@ -104,7 +104,7 @@ func TestCodecs(t *testing.T) {
 	if err != nil || r == nil || r.ID != full.ID || !r.Total.Equal(full.Total) || !r.Discount.Equal(discount) || r.Due != date || *r.Paid != date || r.SentAt != full.SentAt || *r.OpenedAt != opened || r.Opens != noon || *r.Closes != closes {
 		t.Fatalf("read %+v %v", r, err)
 	}
-	if d := r.Doc; d.ID != full.ID || !d.Total.Equal(full.Total) || !d.Discount.Equal(discount) || d.Due != "2026-12-29" {
+	if d := r.Doc; d.ID != full.ID || !d.Total.Equal(full.Total) || !d.Discount.Equal(discount) || d.Due != date {
 		t.Fatalf("document %+v", d)
 	}
 	// The UUID is the one SQL Server writes as text.

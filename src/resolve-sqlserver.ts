@@ -3,9 +3,9 @@
 import type { Declared } from "./drivers-sqlserver.ts";
 import type { Inputs, QueryDefinition } from "./definition.ts";
 import { bareName, secondDigits } from "./engine-type.ts";
-import { readExactJson } from "./pieces.ts";
+import { readExactJson, type WrittenRead } from "./pieces.ts";
 import { resolved, wrapped } from "./resolve.ts";
-import { readBigInteger, readDecimal, readDocument, readWrittenBytes, writeDocument, writeNumber, writeWhole } from "./sqlserver-values.ts";
+import { readBigInteger, readDecimal, readDocument, readWrittenBytes, readWrittenTime, writeDocument, writeNumber, writeWhole } from "./sqlserver-values.ts";
 import type { Read, Statement, Write } from "./statement.ts";
 import type { Kind } from "./values.ts";
 import { writeBytes, writeInstant, writeWallClock } from "./writers.ts";
@@ -13,6 +13,9 @@ import { writeBytes, writeInstant, writeWallClock } from "./writers.ts";
 type Module = QueryDefinition<"sqlserver">;
 
 const READERS: Readonly<Record<Kind, Read>> = { int8: readBigInteger, decimal: readDecimal, json: readDocument };
+
+/** What each kind's value inside a document is read by. */
+const INSIDE: Readonly<Record<Kind, WrittenRead>> = { bytes: readWrittenBytes, timestamp: readWrittenTime, timestamptz: readWrittenTime, time: readWrittenTime };
 
 function writerOf({ type, kind }: Inputs[string]): Write | undefined {
   if (type.kind === "json") return writeDocument;
@@ -80,7 +83,7 @@ export function resolveSqlserver(q: Module): Statement<"sqlserver"> {
   const { order = q.params } = q;
   return {
     ...resolved(q, { writerOf, json: writeDocument }),
-    read: q.columns?.map(([, kind], i) => wrapped(q, i, READERS[kind], readExactJson, (kind) => (kind === "bytes" ? readWrittenBytes : undefined))),
+    read: q.columns?.map(([, kind], i) => wrapped(q, i, READERS[kind], readExactJson, (kind) => INSIDE[kind])),
     declare: order.map((name) => q.inputs?.[name] && declared(q.inputs[name]!)),
   };
 }

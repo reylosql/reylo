@@ -18,7 +18,7 @@ insert_two_rows.sql: none (a: varchar(≤20), b: varchar(≤20), n: int) -> {  }
 insert_values.sql: none (body: varchar(≤20), author: varchar(≤20)?, score: int) -> {  }
 integer_columns.sql: many () -> { tiny: tinyint?, small: smallint?, medium: mediumint?, whole: int?, big: bigint?, utiny: tinyint?, usmall: smallint?, umedium: mediumint?, uwhole: int?, ubig: bigint?, flag: tinyint(1), y: year(0..2155)? }
 json_column.sql: many () -> { doc: json?, a: json?, a_text: text?, e: json?, kind: varchar? }
-literals.sql: one () -> { i: bigint | int, n: decimal(1.5), f: double(1000), s: varchar('x'), nothing: unknown?, t: boolean(true), h: varbinary, b: varbinary, d: date, tm: time, ts: datetime, huge: bigint(9223372036854775808), huger: decimal(18446744073709551616) }
+literals.sql: one () -> { i: bigint(1), n: decimal(1.5), f: double(1000), s: varchar('x'), nothing: unknown?, t: boolean(true), h: varbinary, b: varbinary, d: date, tm: time, ts: datetime, huge: bigint(9223372036854775808), huger: decimal(18446744073709551616) }
 param_abs.sql: one (n: double, m: decimal, o: double, p: double, q: double, r: bigint, t: double, u: decimal) -> { a: bigint | double | decimal?, r: bigint | double | decimal?, f: bigint | double | decimal?, c: bigint | double | decimal?, s: bigint?, md: bigint | double | decimal?, pw: bigint | double | decimal?, tr: bigint | double | decimal? }
 param_aggregate.sql: one (n: bigint, m: varchar, c: varchar, a: double, d: date) -> { s: bigint | double | decimal?, m: varchar?, c: bigint, a: bigint | double | decimal?, d: string | date | datetime | time? }
 param_bare.sql: one (x: varchar) -> { x: varchar? }
@@ -45,8 +45,8 @@ param_group_by_alias.sql: many (n: bigint) -> { bucket: bigint | double | decima
 param_if.sql: many (a: bigint) -> { picked: bigint | double | decimal? }
 param_in.sql: many (a: int, b: int) -> { id: int }
 param_in_insert_select.sql: none (suffix: varchar, fallback: bigint, bump: bigint) -> {  }
-param_in_json.sql: one (n: bigint, s: varchar, h: bigint) -> { o: json { n: (int64 | number(double) | number(decimal))?, s: string?, half: (int64 | number(double) | number(decimal))? } }
-param_in_json_array.sql: one (a: varchar, b: bigint) -> { a: json [string?, (int64 | number(double) | number(decimal))?] }
+param_in_json.sql: one (n: bigint, s: varchar, h: bigint) -> { o: json { n: bigint | double | decimal?, s: varchar?, half: bigint | double | decimal? } }
+param_in_json_array.sql: one (a: varchar, b: bigint) -> { a: json (varchar?, bigint | double | decimal?) }
 param_in_where_arithmetic.sql: many (n: bigint, m: bigint) -> { id: int, whole: int }
 param_integer.sql: many (n: int) -> { id: int }
 param_integer_types.sql: many (a: tinyint, b: smallint, c: mediumint, d: bigint, e: int, f: bigint, g: tinyint(1), h: year) -> { id: int }

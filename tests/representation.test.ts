@@ -674,7 +674,7 @@ from users u where u.id = :id::int`,
     }
     assert.deepEqual(types, {
       profile: "profile: { user: { id: number; name: string }; posts: { id: number; title: string }[] }",
-      values: "o: { big: bigint | null; score: number | null; flag: number | string; more: number; pair: [string, number | null]; doc: string | null }; doc: string | null; glued: string",
+      values: "o: { big: bigint | null; score: number | null; flag: boolean; more: boolean; pair: [string, number | null]; doc: string | null }; doc: string | null; glued: string",
       rounded: "o: { big: number | null }",
     });
   } finally {
@@ -686,8 +686,8 @@ from users u where u.id = :id::int`,
   const ann = { profile: { user: { id: 1, name: "ann" }, posts: [{ id: 10, title: "hello" }, { id: 11, title: "world" }] } };
   const bob = { profile: { user: { id: 2, name: "bob" }, posts: [] } };
   const rows = [
-    { o: { big: 9007199254740991n, score: 1.5, flag: 1, more: 0, pair: ["ann", 1.5], doc: "[1]" }, doc: "[1]", glued: '{"n":"ann"}' },
-    { o: { big: null, score: null, flag: 0, more: 1, pair: ["bob", null], doc: null }, doc: null, glued: '{"n":"bob"}' },
+    { o: { big: 9007199254740991n, score: 1.5, flag: true, more: false, pair: ["ann", 1.5], doc: "[1]" }, doc: "[1]", glued: '{"n":"ann"}' },
+    { o: { big: null, score: null, flag: false, more: true, pair: ["bob", null], doc: null }, doc: null, glued: '{"n":"bob"}' },
   ];
   const check = async (label: string, run: (q: any, params?: object) => unknown) => {
     assert.deepEqual(plain(await run(profile, { id: 1 })), ann, `${label}: the profile`);

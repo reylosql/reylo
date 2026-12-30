@@ -234,7 +234,8 @@ macro_rules! type_columns {
     composite_fields!("(SELECT ds.description FROM pg_catalog.pg_description ds WHERE ds.objoid OPERATOR(pg_catalog.=) t.typrelid \
       AND ds.classoid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid AND ds.objsubid OPERATOR(pg_catalog.=) a.attnum::pg_catalog.int4)"), ", \
     (t.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND EXISTS (SELECT 1 FROM pg_catalog.pg_cast c WHERE c.castsource OPERATOR(pg_catalog.=) t.oid \
-      AND c.casttarget OPERATOR(pg_catalog.=) ANY ('{114,3802}'::pg_catalog.oid[]))), \
+      AND c.casttarget OPERATOR(pg_catalog.=) '114'::pg_catalog.oid AND c.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\") \
+      AND t.typtype OPERATOR(pg_catalog.<>) 'c'::pg_catalog.\"char\"), \
     t.typinput::pg_catalog.oid OPERATOR(pg_catalog.=) ", array_in!())
     };
 }
@@ -632,16 +633,11 @@ impl TypeRegistry {
             if ty.label.as_ref().is_some_and(|l| cast.contains(l)) && !matches!(ty.kind, Kind::Geometry(_) | Kind::Map(_)) {
                 return Type::unknown();
             }
-            let slot = |s: Slot| Slot { ty: walk(s.ty, cast), ..s };
-            let kind = match ty.kind {
-                Kind::Array(a) => Kind::Array(crate::types::ArrayType { element: Box::new(slot(*a.element)), ..a }),
-                Kind::Tuple(t) => Kind::Tuple(crate::types::TupleType { elements: t.elements.into_iter().map(slot).collect(), ..t }),
-                Kind::Struct(s) => Kind::Struct(crate::types::StructType { fields: s.fields.into_iter().map(|f| Field { ty: walk(f.ty, cast), ..f }).collect(), patterns: s.patterns.into_iter().map(|p| crate::types::PatternField { ty: walk(p.ty, cast), ..p }).collect(), extra: s.extra.map(|e| Box::new(slot(*e))) }),
-                Kind::Json(crate::types::JsonType { content: Some(c), schema }) => Kind::Json(crate::types::JsonType { content: Some(Box::new(slot(*c))), schema }),
-                Kind::Union(u) => Kind::Union(crate::types::UnionType { members: u.members.into_iter().map(|m| walk(m, cast)).collect() }),
-                other => other,
-            };
-            Type { kind, ..ty }
+            // A list's type and a range's bounds are written as the value itself is.
+            if matches!(ty.kind, Kind::Enum(_) | Kind::Literal(_) | Kind::Range(_) | Kind::Multirange(_)) {
+                return ty;
+            }
+            ty.map_slots(&|s| Slot { ty: walk(s.ty, cast), ..s })
         }
         walk(ty, &cast)
     }

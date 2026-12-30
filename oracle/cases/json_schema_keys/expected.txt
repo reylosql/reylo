@@ -1,7 +1,7 @@
 arrow.sql: many () -> { name: jsonb string, kind: jsonb 'a' | 'b', size: jsonb integer?, tags: jsonb string[]?, owner: jsonb { id: integer, email?: string, *: any } }
 cast.sql: many () -> { size: int4?, owner_id: int4, name: text(¬NUL) }
 chain.sql: many () -> { owner_id: jsonb integer, email: text(¬NUL)?, note: text(¬NUL)?, note_json: jsonb string? }
-constructor.sql: many () -> { o: jsonb { name: string, owner_id: integer, note: string? } }
+constructor.sql: many () -> { o: jsonb { name: jsonb string, owner_id: jsonb integer, note: jsonb string? } }
 derived.sql: many () -> { name: text(¬NUL), owner_id: jsonb integer }
 json_column.sql: many () -> { title: json string, title_text: text(¬NUL), other: json? }
 not_literal.sql: many (key: text(¬NUL)) -> { v: jsonb?, w: text(¬NUL)? }

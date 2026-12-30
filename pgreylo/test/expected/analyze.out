@@ -62,41 +62,61 @@ SELECT reylo.analyze('insert into lt_users (id, name) values (:id, :name) return
 SELECT jsonb_pretty(c -> 'type') AS posts
 FROM jsonb_array_elements(reylo.analyze('select u.id, coalesce((select json_agg(json_build_object(''id'', p.id, ''title'', p.title, ''body'', p.body)) from lt_posts p where p.author_id = u.id), ''[]'') as posts from lt_users u') -> 'columns') c
 WHERE c ->> 'name' = 'posts';
-                               posts                               
--------------------------------------------------------------------
- {                                                                +
-     "kind": "json",                                              +
-     "label": "json",                                             +
-     "schema": {                                                  +
-         "type": "array",                                         +
-         "items": {                                               +
-             "type": "object",                                    +
-             "required": [                                        +
-                 "id",                                            +
-                 "title",                                         +
-                 "body"                                           +
-             ],                                                   +
-             "properties": {                                      +
-                 "id": {                                          +
-                     "type": "integer",                           +
-                     "format": "int32",                           +
-                     "maximum": 2147483647,                       +
-                     "minimum": -2147483648                       +
-                 },                                               +
-                 "body": {                                        +
-                     "type": [                                    +
-                         "string",                                +
-                         "null"                                   +
-                     ]                                            +
-                 },                                               +
-                 "title": {                                       +
-                     "type": "string"                             +
-                 }                                                +
-             },                                                   +
-             "additionalProperties": false                        +
-         },                                                       +
-         "$schema": "https://json-schema.org/draft/2020-12/schema"+
-     }                                                            +
+                        posts                        
+-----------------------------------------------------
+ {                                                  +
+     "kind": "json_encoded",                        +
+     "label": "json",                               +
+     "value": {                                     +
+         "type": {                                  +
+             "kind": "array",                       +
+             "element": {                           +
+                 "type": {                          +
+                     "kind": "struct",              +
+                     "fields": [                    +
+                         {                          +
+                             "name": "id",          +
+                             "type": {              +
+                                 "bits": 32,        +
+                                 "kind": "integer", +
+                                 "label": "int4"    +
+                             }                      +
+                         },                         +
+                         {                          +
+                             "name": "title",       +
+                             "type": {              +
+                                 "kind": "string",  +
+                                 "size": {          +
+                                     "max": 80      +
+                                 },                 +
+                                 "label": "varchar",+
+                                 "code_points": [   +
+                                     [              +
+                                         1,         +
+                                         1114111    +
+                                     ]              +
+                                 ]                  +
+                             }                      +
+                         },                         +
+                         {                          +
+                             "name": "body",        +
+                             "type": {              +
+                                 "kind": "string",  +
+                                 "label": "text",   +
+                                 "code_points": [   +
+                                     [              +
+                                         1,         +
+                                         1114111    +
+                                     ]              +
+                                 ]                  +
+                             },                     +
+                             "nullable": true       +
+                         }                          +
+                     ]                              +
+                 }                                  +
+             }                                      +
+         }                                          +
+     }                                              +
  }
 (1 row)
 

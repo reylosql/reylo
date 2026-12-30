@@ -21,13 +21,13 @@ insert_returning.sql: one (id: int4) -> { status: text(¬NUL, 'draft' | 'live' |
 intersect.sql: many () -> { status: text(¬NUL, 'draft' | 'live' | 'gone') } key (status)
 intersect_loose.sql: many () -> { k: text(¬NUL) } key (k)
 intersect_padded.sql: many () -> { k: bpchar(¬NUL) } key (k)
-json.sql: many () -> { doc: jsonb { status: 'draft' | 'live' | 'gone', live: 0 | 1, note: 'free' | 'paid' | 'none' } }
-json_agg.sql: one () -> { items: jsonb ({ kind: 'org' | 'note', status: ('draft' | 'live' | 'gone')? })[]? }
+json.sql: many () -> { doc: jsonb { status: text(¬NUL, 'live'), live: int2(0 | 1), note: varchar(¬NUL, 'free' | 'paid' | 'none') } }
+json_agg.sql: one () -> { items: jsonb ({ kind: text(¬NUL, 'org' | 'note'), status: text(¬NUL, 'draft' | 'live' | 'gone')? })[]? }
 lateral.sql: many () -> { s: text(¬NUL, 'draft' | 'live' | 'gone') }
 min_max.sql: one () -> { first: text(¬NUL, 'draft' | 'live' | 'gone')?, live: int2(0 | 1)? }
 min_max_by_group.sql: many () -> { live: int2(0 | 1), s: text(¬NUL, 'draft' | 'live' | 'gone') } key (live)
 nullif_double.sql: one () -> { n: numeric?, b: int8? }
-nullif_null.sql: one () -> { v: text(¬NUL), doc: jsonb { v: string } }
+nullif_null.sql: one () -> { v: text(¬NUL), doc: jsonb { v: text(¬NUL) } }
 nullif_one.sql: many () -> { s: text(¬NUL, 'draft' | 'live' | 'gone')? }
 nullif_sampled.sql: many () -> { s: text(¬NUL, 'draft' | 'live' | 'gone' | 'none') }
 number_forms.sql: many () -> { vote: int2(-1 | 0 | 1), big: int8(1 | 2), one: int4(1), kind: text(¬NUL, 'post'), named: text(¬NUL, 'post' | 'none') }

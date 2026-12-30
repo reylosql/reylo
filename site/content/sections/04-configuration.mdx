@@ -225,7 +225,7 @@ allow_untyped_params: true
 
 ## `allow_nested_arrays`
 
-By default, Postgres arrays are typed as one-dimensional, because Postgres doesn't track array dimensions. To allow nested arrays in columns and parameters, set this to `true`. Arrays are then typed as `NestedArray<T>`, at any depth. JSON arrays stay `Json[]`:
+By default, Postgres arrays are typed as one-dimensional, because Postgres doesn't track array dimensions. To allow nested arrays in columns, parameters, and JSON your query builds, set this to `true`. Arrays are then typed as `NestedArray<T>`, at any depth. JSON arrays stay `Json[]`:
 
 ```yaml title=".reylo.yaml"
 # the default is false
@@ -359,7 +359,7 @@ Codecs reject values their type can't hold. The error names the column:
 
 Parameters take the codec's type too. A time finer than the database keeps, such as `Temporal.Now.instant()`, is cut to its precision. Codecs also apply to nested values, such as array elements or a row value's fields.
 
-Inside JSON your query builds, every codec but `set` and `geometry` applies. To keep one field a string, cast it to text:
+Codecs apply inside JSON your query builds too. To keep one field a string, cast it to text:
 
 ```sql title="post_dates.sql"
 select jsonb_build_object(

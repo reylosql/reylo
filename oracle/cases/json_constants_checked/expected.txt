@@ -1,5 +1,5 @@
-bounded.sql: many () -> { doc: jsonb { n: int16 } | { n: 0 }, codes: jsonb { c: string } | { c: 'longer' }, fixed: jsonb { c: string } | { c: 'ab' }, names: jsonb { c: string } }
-domain_pattern.sql: many () -> { doc: jsonb { s: string(/^[a-z]+$/) } | { s: 'N/A' } }
-listed.sql: many () -> { doc: jsonb { s: 'on' | 'off' | 'n/a' }, moods: jsonb { m: 'happy' | 'sad' } | { m: 'none' } }
-pattern.sql: many () -> { doc: jsonb { s: string(/^[a-z]+$/) } | { s: 'N/A' } }
-pattern_first.sql: many () -> { doc: jsonb { s: '', l: ['-'] } | { s: string(/^[a-z]+$/), l: [string(/^[a-z]+$/)] } }
+bounded.sql: many () -> { doc: jsonb { n: int2(1..) } | { n: int4(0) }, codes: jsonb { c: varchar(≤4, ¬NUL) } | { c: text(¬NUL, 'longer') }, fixed: jsonb { c: bpchar(=3, ¬NUL) } | { c: text(¬NUL, 'ab') }, names: jsonb { c: name(¬NUL) } }
+domain_pattern.sql: many () -> { doc: jsonb { s: text(¬NUL, /^[a-z]+$/) } | { s: text(¬NUL, 'N/A') } }
+listed.sql: many () -> { doc: jsonb { s: text(¬NUL, 'on' | 'off' | 'n/a') }, moods: jsonb { m: public.mood('happy' | 'sad') } | { m: text(¬NUL, 'none') } }
+pattern.sql: many () -> { doc: jsonb { s: text(¬NUL, /^[a-z]+$/) } | { s: text(¬NUL, 'N/A') } }
+pattern_first.sql: many () -> { doc: jsonb { s: text(¬NUL, ''), l: (text(¬NUL, '-')) } | { s: text(¬NUL, /^[a-z]+$/), l: (text(¬NUL, /^[a-z]+$/)) } }

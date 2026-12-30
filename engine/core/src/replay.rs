@@ -791,7 +791,7 @@ mod tests {
     use crate::api::Diagnostic;
     use crate::dialect::Dialect;
     use crate::host::{Host, Lazy};
-    use crate::types::{Slot, Type};
+    use crate::types::{Kind, Slot, Type};
     use serde_json::json;
 
     /// A database that asks, in one round, for the statement's describe and the server's version,
@@ -898,18 +898,18 @@ mod tests {
 
     #[test]
     fn a_round_and_its_finish_run_on_the_engine_s_stack_whatever_thread_replays_them() {
-        // A Windows main thread's stack: a host may replay from one. Writing the document as JSON
-        // Schema walks it as deep as it nests, as the engine's passes over the statement do.
+        // A Windows main thread's stack: a host may replay from one. The check of what the document
+        // holds walks it as deep as it nests, as the engine's passes over the statement do.
         let analysis = std::thread::scope(|s| {
             let small = std::thread::Builder::new().stack_size(1 << 20);
             small.spawn_scoped(s, || run::<Deep, _>("select j from deep", &mut Counting::default(), &mut AnswerCache::default()).unwrap()).unwrap().join().unwrap()
         });
         // The host's own walks over it are the host's to give room, as `reylo` does for every command.
         let depth = crate::stack::host(move || {
-            let mut at = analysis.columns[0].ty.schema().expect("the document is written as JSON Schema");
+            let mut at = &crate::shape::content(analysis.columns[0].ty.clone());
             let mut depth = 0;
-            while let Some(inner) = at.get_mut("properties").and_then(|p| p.get_mut("a")).map(Value::take) {
-                (at, depth) = (inner, depth + 1);
+            while let Kind::Struct(object) = &at.kind {
+                (at, depth) = (&object.fields[0].ty, depth + 1);
             }
             depth
         });

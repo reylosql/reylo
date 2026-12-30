@@ -32,11 +32,29 @@ Where vendors' tables for a name differ, it stands for the widest of them, so a 
 
 ## JSON
 
-A `json` value is JSON, parsed directly without a separate type-driven decoder. Its `schema` describes the value as an embedded JSON Schema (with `$schema` naming its draft); with no `schema`, any JSON is allowed. Every other kind uses the format's own types instead. For a document a statement builds, `schema` describes the exact JSON the database produces: a Postgres `timestamptz` is a string in the session's offset, a MySQL `DATETIME` is a string with a space, and binary data is its text in the session's `bytea_output` on Postgres (`\x` hex by default) and `base64:type15:…` on MySQL. For a column a JSON Schema `CHECK` holds, `schema` describes the values that schema admits.
+Two kinds are JSON. A `json` value is JSON the statement didn't write value by value: a stored column's, a parameter's, a constant's, a part read out of another, a document whose parts the source can't follow, or one of several values where the source can't follow each. It says nothing of how exact a number in it is, which a reader parses as JSON. Its `schema` is an embedded JSON Schema, with `$schema` naming its draft, that every value satisfies, as a column's `CHECK` holds it to; with no `schema`, any JSON is allowed.
+
+A `json_encoded` value is a document the statement builds out of SQL values. Its `value` is what was written into it, in the format's own types, so a value inside has the type the same expression has as a column. For `json_agg(json_build_object('id', id, 'at', at))`:
+
+```json
+{ "kind": "json_encoded", "label": "json", "value": { "type": { "kind": "array", "element": { "type": { "kind": "struct", "fields": [
+  { "name": "id", "type": { "kind": "integer", "bits": 64, "label": "int8" } },
+  { "name": "at", "type": { "kind": "instant", "tick": "1/1000000", "infinity": true, "label": "timestamptz" } }
+] } } } } }
+```
+
+- **Objects and lists.** An object is a `struct`, and one whose keys the statement doesn't name is a `map` whose key is a `string`. A list is an `array`, and one whose positions each have a type of their own is a `tuple`. An empty list is an `array` of `never`. A struct names each key once, with the type of the last value written under it. Where that value may be left out, or another may stand under a key the statement doesn't name, the object is a `json` with no `schema`.
+- **JSON inside it.** JSON the statement didn't write value by value is a `json` with its own `schema`, and so is a value of no known type, or one the database writes through a cast of the type's own to JSON, with none. A document inside a document is what was written into it, in place, so no `json_encoded` stands inside another. Text that holds JSON is a `string`.
+- **Enums.** An enum the schema names, as Postgres's `create type` does, lists every one of its labels wherever a document holds one, so that a generator declares one type for the name. Where the statement leaves a single label, the value is a `literal` under the enum's `label`, which declares no type of its own.
+- **Null and missing.** `nullable` inside it is JSON's `null`, and `optional` is a key that may be missing. SQL's NULL is written as JSON's `null`, so a document inside a document is `nullable` where it may be either, and a `json` is `nullable` unless its `schema` refuses null. The SQL NULL of the whole document is the `nullable` of the slot it stands in.
+- **Its spelling is the reader's to know.** The type never says how a value is written as JSON. Postgres writes a `bytea` in hex and MySQL a `BLOB` in base64, and MySQL may write a truth value as `1`. The descriptor's `dialect`, the kind and its `label` say which spellings to expect, and a reader takes each one its database may use ([the table of them](#what-a-database-writes-inside-json)).
+- **Unions.** A union with a `label` is one type of the database's, read as a column of that type is. One with none is several types, and JSON doesn't say which of them a value came from. So a reader never picks a member: it reads each key, position and item by every type a member may hold there. JSON itself tells text, a number, a truth value, an object and a list apart, but for a spelling two members share: text may be a number that isn't finite (`"NaN"`), and a MySQL or SQLite `1` a truth value. Numbers of several kinds are read as the kind that holds them all, as a `decimal` holds an `integer`. Text of several types, and numbers no one kind holds, are returned as JSON has them, and a number a reader can't keep exactly is refused. So where a `json` with no `schema` may stand, the value is any JSON, and the members beside it say that a number there may be one of theirs.
+
+A reader with no use for the types inside parses the document as any JSON.
 
 ## Rules
 
-1. **A consumer reads `kind`, the fields its kind requires (a float's widths, an enum's `type` and `values`, a literal's `type` and `value`, a table's `cardinality` and `columns`, a `ref`'s `ref`), its optional bounds (an integer's `bits`, a time's `tick`, a duration's `max`), and the widening fields, and may ignore the rest.** When a source states no bound, it leaves that field out, which reads as unbounded: an integer of any size, a time of any step, or a duration of any part. That is enough to pick a representation that holds every value it can receive. A field widens the type, narrows it, or describes it without changing which values it holds, as `title`, `comment`, `format`, and `ext` do (a reader ignores any unknown namespace inside `ext`). Each does so on its own, so any combination is valid, and a string's `size` is read with its `unit`, which says what it counts. A flag is a boolean written only when true: its default is false. A field that narrows or describes may come in a minor version, since a consumer that ignores it stays sound, while a new widening field means a new major version. The widening fields are a closed list:
+1. **A consumer reads `kind`, the fields its kind requires (a float's widths, an enum's `type` and `values`, a literal's `type` and `value`, a table's `cardinality` and `columns`, a `json_encoded`'s `value`, a `ref`'s `ref`), its optional bounds (an integer's `bits`, a time's `tick`, a duration's `max`), and the widening fields, and may ignore the rest.** When a source states no bound, it leaves that field out, which reads as unbounded: an integer of any size, a time of any step, or a duration of any part. That is enough to pick a representation that holds every value it can receive. A field widens the type, narrows it, or describes it without changing which values it holds, as `title`, `comment`, `format`, and `ext` do (a reader ignores any unknown namespace inside `ext`). Each does so on its own, so any combination is valid, and a string's `size` is read with its `unit`, which says what it counts. A flag is a boolean written only when true: its default is false. A field that narrows or describes may come in a minor version, since a consumer that ignores it stays sound, while a new widening field means a new major version. The widening fields are a closed list:
      - `nullable` on a slot, and `optional` on a field and a parameter;
      - a tuple's `optional_elements` and `rest`;
      - `unsigned` on an integer;
@@ -54,11 +72,11 @@ A `json` value is JSON, parsed directly without a separate type-driven decoder. 
 
 3. **A value is what the type denotes, never its encoding.** A decimal is a number, so `1.5` and `1.50` are one value; a `timestamptz` is one instant however a session prints it; a duration is its months, days and time, so `1 mon` and `30 days` are two values though Postgres finds them equal; an array is its elements, wherever its index starts. Two values are equal, for `distinct` and a table's `unique`, as the database's own equality finds them, and its `order` is the database's own sort, under the column's collation: two strings a collation finds equal may be different text, and the format names no collation. The format says nothing about how a value is encoded, in JSON or by a driver or wire protocol, and leaves decoding to whoever reads it.
 
-4. **One spelling per meaning.** A modifier goes in the type's fields, the database's name for it in `label`, and nullability on the slot. Defaults are omitted, and so is any bound other fields imply. A whole number of no stated width or precision is an `integer` without `bits`, never a `decimal` of scale 0. A fixed list of two or more values of one kind is one `enum` over its type, and a single value is a `literal`; a list whose values are of several types is a union of one enum or literal per type. A value that is always null is the `null` kind in a nullable slot, and an empty type that holds no value is the `never` kind in a non-nullable slot. Unions and intersections are flat, of two or more members, none of them `null` or `never`; an intersection one struct can express is written as that struct. A `ref` member counts as written, so a union may reference a union and an intersection may reference structs. A union lists its members in the source's order, which is the order a reader tries them in, so a value two members match belongs to the first. A database's union still lists members in the order `Type` lists the kinds, and members of one kind in the order the database declares them (an object type before its subtypes; an `inet`'s IPv4 struct before its IPv6 one).
+4. **One spelling per meaning.** A modifier goes in the type's fields, the database's name for it in `label`, and nullability on the slot. Defaults are omitted, and so is any bound other fields imply. A whole number of no stated width or precision is an `integer` without `bits`, never a `decimal` of scale 0. A fixed list of two or more values of one kind is one `enum` over its type, and a single value is a `literal`; a list whose values are of several types is a union of one enum or literal per type. A value that is always null is the `null` kind in a nullable slot, and an empty type that holds no value is the `never` kind in a non-nullable slot. Unions and intersections are flat, of two or more members, none of them `null` or `never`; an intersection one struct can express is written as that struct. A `ref` member counts as written, so a union may reference a union and an intersection may reference structs. A union lists its members in the source's order, which is the order a reader tries them in, so a value two members match belongs to the first, but inside a `json_encoded`, where a reader never picks one ([JSON](#json)). A database's union still lists members in the order `Type` lists the kinds, and members of one kind in the order the database declares them (an object type before its subtypes; an `inet`'s IPv4 struct before its IPv6 one).
 
 5. **Values inside the format are strings** in the kind's canonical text, so a 64-bit bound or a date survives any serialization; counts (`bits`, a size, a precision or scale), versions and code points are integers. A boolean's text is `true` or `false`, a number's is decimal with no exponent and no zero it needs not (`1.5`, `-0.25`), and bytes' is base64 (RFC 4648, padded). Dates and times are ISO 8601, with a sign and more than four digits where a year needs them (`-4713-11-24`, `+5874897-12-31`), which RFC 3339 cannot write. Durations are ISO 8601 durations, with a sign on each part where the parts' signs differ, as Postgres writes them (`P1M-1D`).
 
-6. **A consumer that meets an unknown kind** reads it as `opaque`, and reads an unknown value of a known field the same way, unless the field takes any name, as `label`, `media_type` and `format` do: there it ignores a name it does not know. It ignores a field it does not know, which narrows the type or describes it and never widens it, since a widening field comes with a new major version.
+6. **A consumer that meets an unknown kind** reads it as `opaque`, under its `label` or the kind's own name, or refuses it by name, as a code generator may, and does the same with an unknown value of a known field, unless the field takes any name, as `label`, `media_type` and `format` do: there it ignores a name it does not know. It ignores a field it does not know, which narrows the type or describes it and never widens it, since a widening field comes with a new major version.
 
 7. **Validity rules**, for what no shape can rule out, each a check a validator runs:
      - a side of a range takes one of `min` and `exclusive_min` (or `max` and `exclusive_max`), and a minimum is at most its maximum (bounds, sizes, scales);
@@ -69,6 +87,7 @@ A `json` value is JSON, parsed directly without a separate type-driven decoder. 
      - the `null` kind stands only in a nullable slot, and the `never` kind only in a non-nullable slot; neither appears in `types`, a union, an intersection, or a range's subtype, and `never` never stands in a struct's `extra`, a tuple's `rest`, or a field with a `default`;
      - a struct with `extra` has a field, since one with none is a map; a struct lists its named fields before its pattern fields;
      - a tuple has an element or an optional one;
+     - no `json_encoded` stands in a parameter, or anywhere inside another's `value`, through a `ref` or not; its `value` is never a `json` alone, which is that `json`; and inside one no struct names a key twice, no slot is `unknown`, a slot whose `json` admits null is nullable, and a union has one `json` with no `schema` at most;
      - a table of capabilities names each table it lists;
      - a read of capabilities names its table, and a condition of one has `param` or `value` only beside `column`, never both, and `column` only beside `op`;
      - a table's columns are never optional, and `unique` and `order` appear only where its cardinality is `many`, each naming its columns, and `order` each once;
@@ -77,7 +96,7 @@ A `json` value is JSON, parsed directly without a separate type-driven decoder. 
      - a `ref` names a type in the document's `types`, and no type stands for itself through refs, union members, and intersection members alone, since a reader expanding it would loop without reaching a value's structure;
      - a duration's `max` writes each part above zero, with no leading zero, and its minutes and seconds below 60, and a duration with a `max` has a `tick` exactly when that `max` has a time part.
 
-8. **Versions are semantic once numbered.** Reylo Type Defs is an internal draft, independent of Reylo's package release version. While it stays a draft, fields may change in place between releases, and descriptors name `https://reylo.dev/typedefs/preview.json` in `$schema`. If numbered versions are published later at `https://reylo.dev/typedefs/<version>.json`, each descriptor names its version there. For numbered versions, a patch changes no descriptor; a minor may add a kind or a narrowing or descriptive field that older consumers stay sound ignoring (rules 1 and 6); a major may change anything.
+8. **Versions are semantic once numbered.** Reylo Type Defs is an internal draft, independent of Reylo's package release version. While it stays a draft, fields may change in place between releases, and descriptors name `https://reylo.dev/typedefs/preview.json` in `$schema`. If numbered versions are published later at `https://reylo.dev/typedefs/<version>.json`, each descriptor names its version there. For numbered versions, a patch changes no descriptor; a minor may add a kind or a narrowing or descriptive field that older consumers stay sound ignoring (rules 1 and 6), so one that refuses a kind it doesn't know may refuse a descriptor of a newer minor; a major may change anything.
 
 ## Facts about each database
 
@@ -86,8 +105,6 @@ What an implementation needs, and the format does not state on every node.
 What a SQLite column that is not STRICT holds, by its declared type's affinity: an `INTEGER` or `NUMERIC` column any of an integer, a float, a string and bytes; a `REAL` column a float, a string or bytes; a `TEXT` column a string or bytes. A column with no declared type is `unknown`. A STRICT column holds its declared type alone.
 
 Which types hold infinities and NaN: Postgres's floats (both), `numeric` (NaN, and with no size the infinities), `date`, `timestamp`, `timestamptz` and, from version 17, `interval`; SQLite's `REAL` holds the infinities and stores a NaN as NULL. MySQL has none, refusing NaN and the infinities even in `FLOAT` and `DOUBLE`.
-
-What a database writes inside a JSON document it builds is what that document's `schema` describes, so no list of it is kept here: each database's page of the docs (reylo.dev/postgres, /mysql, /sqlite, /sqlserver) states what its writer changes in a value, and a statement whose document would hold a value the writer keeps no JSON for (a SQLite blob, which it reads as JSONB; MySQL text in a UTF-16 or UTF-32 character set, which it writes as its bytes) is refused rather than described.
 
 Bounds no field states:
   - offsets: Postgres's run to ±15:59:59, SQL Server's to ±14:00;
@@ -99,3 +116,45 @@ Each Postgres, MySQL and SQLite type as the engine writes it is on that database
   - Oracle: `NUMBER` is a decimal of precision 40 below 10^126 in magnitude, `NUMBER(5,-2)` one of scale -2, rounding to hundreds, and `INTEGER` one of scale at most 0; `VARCHAR2(20 CHAR)`, which stores `''` as null, is text of 1 to 20 code points, and `NVARCHAR2` counts UTF-16 units; `RAW(n)` is bytes; `DATE` is a `datetime`, `TIMESTAMP WITH LOCAL TIME ZONE` an `instant`, and `TIMESTAMP WITH TIME ZONE` a `zoned_datetime`, each value's zone a region or an offset; `INTERVAL YEAR TO MONTH` is a duration of months alone (`P1199M`) and `INTERVAL DAY TO SECOND` one of time alone (`PT2399H59M59.999999S`), a day being 24 hours; a `BFILE` is a struct, `{ directory, file }`; an object type with subtypes is a union of the structs of each; a nested table is a `table`; and `ANYDATA` is opaque.
   - DuckDB: `HUGEINT` is a 128-bit integer and `UHUGEINT` an unsigned one; a `LIST` and an `ARRAY` are arrays whose elements may be NULL; a `STRUCT` is a struct whose fields may each be NULL, and one whose fields have no names a tuple of its values in order, each of which may be NULL too; a `MAP` is a map; and a `UNION` is a tagged union whose every alternative may hold NULL.
   - Elsewhere: `DECFLOAT(34)`, IEEE's decimal128, is a decimal of precision 34 and scale -6111 to 6176 with the infinities and NaN; Vertica's `TINYINT` is 64 bits; ClickHouse's `BFloat16` is a float of widths 8 and 7, and its `String` ill-formed UTF-8 text, as is the text of a Postgres `SQL_ASCII` database and Firebird's `NONE`; Firebird's `WITH TIME ZONE` types are `zoned_datetime`; Cassandra's `timeuuid` is a UUID of version 1; MariaDB's `UUID` is a UUID; and Teradata's `PERIOD` is a range.
+
+### What a database writes inside JSON
+
+What each database writes for a value inside a document it builds, by the type written there. A struct is an object, and an array or a tuple an array. An enum's or a literal's value is written as a value of its type. An empty cell is a type the database doesn't have, or never writes there.
+
+| Inside a document | Postgres | MySQL | SQLite | SQL Server |
+| --- | --- | --- | --- | --- |
+| `boolean` | `true` | `true`, `1` | `1` | `true` |
+| `integer` | `42` | `42` | `42` | `42` |
+| `integer` labelled `oid` | `"7"` | | | |
+| `decimal` | `1.50`, `"NaN"`, `"Infinity"` | `1.50` | | `1.50` |
+| `float` | `1.5`, `"NaN"`, `"Infinity"` | `1.5` | `1.5` | `1.500000000000000e+000` |
+| `string` | `"Ada"` | `"Ada"` | `"Ada"` | `"Ada"` |
+| `uuid` | `"0190f7a0-1111-7222-8333-444455556666"` | | | `"0190F7A0-1111-7222-8333-444455556666"` |
+| `bytes` | `"\\x0102"` | `"base64:type15:AQI="` | | `"AQI="` |
+| `bytes` labelled `macaddr` | `"08:00:2b:01:02:03"` | | | |
+| `date` | `"2026-10-20"`, `"0044-03-15 BC"`, `"infinity"` | `"2026-10-20"` | | `"2026-10-20"` |
+| `time` | `"10:00:00"`, `"10:00:00.5"` | | | `"10:00:00"`, `"10:00:00.1234567"` |
+| `time` with an `offset` | `"10:00:00+02"`, `"10:00:00-03:30"` | | | |
+| `datetime` | `"2026-10-20T10:00:00.5"` | `"2026-10-20 10:00:00.500000"` | | `"2026-10-20T10:00:00.1234567"` |
+| `instant` | `"2026-10-20T06:00:00.5-04:00"` | `"2026-10-20 10:00:00.500000"` | | |
+| `zoned_datetime` | | | | `"2026-10-20T10:00:00-07:00"`, `"2026-10-20T10:00:00Z"` |
+| `duration` | `"1 day 02:03:04"` | `"-30:00:00.250000"` | | |
+| `array` labelled `bit` | `"101"` | `"base64:type16:Cqo="` | | |
+| `array` labelled `set` | | `"x,z"` | | |
+| `array` labelled `vector` | `"[1,2.5,-3]"` | | | |
+| `struct` labelled `point`, or another geometric type | `"(1,2)"` | | | |
+| `union` labelled `inet` or `cidr` | `"10.0.0.1/8"` | | | |
+| `range` | `"[1,5)"` | | | |
+| `multirange` | `"{[1,3),[5,7)}"` | | | |
+| `geometry` | `{"type": "Point", "coordinates": [1, 2]}` | `{"type": "Point", "coordinates": [1.0, 2.0]}` | | |
+| `map` labelled `hstore` | `{"a": "1", "b": null}` | | | |
+| `xml` | `"<a/>"` | | | `"<a/>"` |
+| `opaque` | `"a.b"` | | | |
+
+What a cell can't show:
+  - Postgres writes some text as the session's settings say: a `bytea` in octal escapes under `bytea_output = 'escape'`, an interval in its `intervalstyle`, `money` in its `lc_monetary`, and the dates inside a range in its `DateStyle`. A date or a timestamp of its own is always in ISO 8601's form, a `timestamptz` in the session's time zone, whose offset may have seconds (`-04:56:02`). A `geography` is its hex EWKB, as text.
+  - MySQL writes six digits of a second's fraction, whatever the type's `tick`, and a `TIMESTAMP` in the session's time zone, which it doesn't name. A truth value is `1` where the server reads it from a temporary table. Its base64 is broken into lines, after the value's protocol type. Where `coalesce` picks an argument that isn't binary beside one that is, MySQL 8.4 writes that argument's own text.
+  - SQLite writes an infinity as a number too large for a double, such as `9e999`, and a value of a column that isn't STRICT as whichever of its types it is.
+  - SQL Server leaves out a fraction of zero, and writes an offset of zero as `Z`.
+
+A statement whose document would hold a value its database keeps no JSON for is refused rather than described: a SQLite blob, which SQLite reads as JSONB; MySQL text in a UTF-16 or UTF-32 character set, which MySQL writes as its bytes; a PostGIS curve or polyhedral surface, which has no GeoJSON; and a SQL Server `hierarchyid`, `geometry` or `geography`. MySQL itself refuses a `VECTOR` there. A SQLite column that is not STRICT may hold blobs beside its own type's values: inside a document its type leaves out `bytes`, and the statement is refused only where a value is never anything else.

@@ -1,11 +1,11 @@
-aggregates.sql: one () -> { a: json?, b: jsonb?, n: json int64, i: json int32[]? }
+aggregates.sql: one () -> { a: json?, b: jsonb?, n: json int8, i: json int4[]? }
 arrays.sql: many () -> { a: json, b: jsonb, c: json, d: json?, e: jsonb, f: json, g: json }
-grouped.sql: many () -> { a: json?, m: json int32? }
-grouped_items.sql: many () -> { a: json?, j: json { v: int32?[]?, n: int32?[][]?, t: string?[]? }?, b: json?, s: json { s: int32?[]? }? }
+grouped.sql: many () -> { a: json?, m: json int4? }
+grouped_items.sql: many () -> { a: json?, j: json { v: int4?[]?, n: int4?[][]?, t: text(¬NUL)?[]? }?, b: json?, s: json { s: int4?[]? }? }
 inserted_items.sql: one () -> { o: json, n: json, t: json? }
-inside.sql: many () -> { j: json { a: any, n: string?, d: any }, l: json [any, int32], c: json, g: json any[] }
-params.sql: many (1: int4, 2: text(¬NUL)[]) -> { a: json, b: json string?[] }
-returned_items.sql: many () -> { u: json, t: json { t: string?[] } }
-rows.sql: many () -> { t: json { id: int32, note: string? }, s: json { id: int32, note: string? }, r: json { id: int32, note: string? } }
-scalars.sql: many () -> { i: json int32, b: jsonb int64, t: json string, n: json string?, m: jsonb 'low' | 'high', at: json postgres-timestamptz, p: jsonb number(decimal) | 'NaN' | 'Infinity' | '-Infinity', ok: json boolean?, d: json, r: jsonb?, z: json null? }
+inside.sql: many () -> { j: json { a: json?, n: text(¬NUL)?, d: jsonb? }, l: json (json?, int4), c: json, g: json json?[] }
+params.sql: many (1: int4, 2: text(¬NUL)[]) -> { a: json, b: json text(¬NUL)?[] }
+returned_items.sql: many () -> { u: json, t: json { t: text(¬NUL)?[] } }
+rows.sql: many () -> { t: json { id: int4, note: text(¬NUL)? }, s: json { id: int4, note: text(¬NUL)? }, r: json { id: int4, note: text(¬NUL)? } }
+scalars.sql: many () -> { i: json int4, b: jsonb int8, t: json text(¬NUL), n: json text(¬NUL)?, m: jsonb public.mood('low' | 'high'), at: json timestamptz, p: jsonb numeric, ok: json bool?, d: json, r: jsonb?, z: json null?? }
 set_items.sql: many () -> { a: json, n: int4? }

@@ -15,6 +15,9 @@ async fn inline(pool: &sqlx::PgPool) -> sqlx::Result<()> {
     let user = reylo::query!("select name, mood, jsonb_build_object('id', id) as profile from users where id = $1", id).run(pool).await?.expect("ada");
     let profile_id: i32 = user.profile.0.id;
     assert_eq!((user.name.as_str(), profile_id), ("ada", id));
+    // What returns nothing is nothing inside JSON too.
+    let told = reylo::query!("select json_build_object('told', pg_notify('users', 'ada')) as d").run(pool).await?;
+    let _ = told.d.0.told;
     // A forwarded literal captures at its caller, not the local in the forwarding macro.
     macro_rules! lookup {
         ($sql:literal) => {{
@@ -755,7 +758,9 @@ async fn main() -> Result<(), sqlx::Error> {
             let card = echo_contacts::Cards { id: Some(7), holder: Some(contact.clone()) };
             let input = echo_contacts::Input { contact: Some(contact.clone()), contacts: Some(vec![Some(contact)]), card: Some(card) };
             let echoed = echo_contacts::Query { input }.run(&mut *tx).await?;
-            let echoed = [serde_json::to_value(&echoed.contact), serde_json::to_value(&echoed.contacts), serde_json::to_value(&echoed.card)].map(|doc| doc.expect("JSON"));
+            // A row value inside JSON is the struct its column is; `to_jsonb` of an array is JSON of no known depth.
+            let (contact, contacts, card): (Option<echo_contacts::Contacts>, _, Option<echo_contacts::Cards>) = (echoed.contact.map(|c| c.0), echoed.contacts, echoed.card.map(|c| c.0));
+            let echoed = [serde_json::to_value(contact), serde_json::to_value(contacts), serde_json::to_value(card)].map(|doc| doc.expect("JSON"));
             assert_eq!(echoed, [ada.clone(), serde_json::json!([ada]), serde_json::json!({ "id": 7, "holder": ada })]);
             tx.rollback().await?;
         }

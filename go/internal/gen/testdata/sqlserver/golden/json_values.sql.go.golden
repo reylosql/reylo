@@ -5,7 +5,6 @@ package db
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -24,12 +23,22 @@ type JSONValuesRow struct {
 
 // JSONValuesDoc is each element of the column doc.
 type JSONValuesDoc struct {
-	Balance json.Number  `json:"balance"`
-	Wallet  *json.Number `json:"wallet,omitzero"`
-	Score   *float64     `json:"score,omitzero"`
-	Avatar  *string      `json:"avatar,omitzero"`
-	SeenAt  *time.Time   `json:"seen_at,omitzero"`
+	Balance string     `json:"balance"`
+	Wallet  *string    `json:"wallet,omitzero"`
+	Score   *float64   `json:"score,omitzero"`
+	Avatar  []byte     `json:"avatar,omitzero"`
+	SeenAt  *time.Time `json:"seen_at,omitzero"`
 }
+
+var jsonValuesDocKeys = []reyloJSONKey[JSONValuesDoc]{
+	reyloKeyOf("balance", func(v *JSONValuesDoc) *string { return &v.Balance }, reyloJSONDigits, false),
+	reyloKeyOf("wallet", func(v *JSONValuesDoc) **string { return &v.Wallet }, reyloJSONOrNil(reyloJSONDigits), true),
+	reyloKeyOf("score", func(v *JSONValuesDoc) **float64 { return &v.Score }, reyloJSONOrNil(reyloJSON[float64]), true),
+	reyloKeyOf("avatar", func(v *JSONValuesDoc) *[]byte { return &v.Avatar }, reyloJSON[[]byte], true),
+	reyloKeyOf("seen_at", func(v *JSONValuesDoc) **time.Time { return &v.SeenAt }, reyloJSONOrNil(reyloOfText(reyloParseTime)), true),
+}
+
+func (v *JSONValuesDoc) reyloKeys(b []byte) error { return reyloReadKeys(v, b, jsonValuesDocKeys) }
 
 // Run runs the statement and returns its one row.
 func (q JSONValuesQuery) Run(ctx context.Context, db DBTX) (JSONValuesRow, error) {
@@ -41,7 +50,7 @@ func (q JSONValuesQuery) Run(ctx context.Context, db DBTX) (JSONValuesRow, error
 }
 
 func scanJSONValuesRow(rows *sql.Rows) (r JSONValuesRow, err error) {
-	if err = rows.Scan(reyloScanOrNil(&r.Doc, reyloParseJSON[[]JSONValuesDoc])); err != nil {
+	if err = rows.Scan(reyloScanDocument(&r.Doc, reyloJSONOrZero(reyloJSONList((*JSONValuesDoc).reyloKeys)))); err != nil {
 		err = fmt.Errorf("json_values.sql: %w", err)
 	}
 	return

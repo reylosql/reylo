@@ -5,6 +5,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -28,25 +29,36 @@ type UserWithPostsRow struct {
 	Posts   []UserWithPostsPost  `json:"posts"`
 }
 
-// UserWithPostsRole is one of the values its column allows.
-type UserWithPostsRole string
-
-const (
-	UserWithPostsRoleAdmin  UserWithPostsRole = "admin"
-	UserWithPostsRoleMember UserWithPostsRole = "member"
-)
-
 // UserWithPostsProfile is the object in the column profile.
 type UserWithPostsProfile struct {
-	Name string            `json:"name"`
-	Role UserWithPostsRole `json:"role"`
+	Name string   `json:"name"`
+	Role UserRole `json:"role"`
+}
+
+var userWithPostsProfileKeys = []reyloJSONKey[UserWithPostsProfile]{
+	reyloKeyOf("name", func(v *UserWithPostsProfile) *string { return &v.Name }, reyloJSON[string], false),
+	reyloKeyOf("role", func(v *UserWithPostsProfile) *UserRole { return &v.Role }, reyloJSON[UserRole], false),
+}
+
+func (v *UserWithPostsProfile) reyloKeys(b []byte) error {
+	return reyloReadKeys(v, b, userWithPostsProfileKeys)
 }
 
 // UserWithPostsPost is each element of the column posts.
 type UserWithPostsPost struct {
-	ID          int64     `json:"id"`
-	Title       string    `json:"title"`
-	PublishedAt *JSONTime `json:"published_at"`
+	ID          int64      `json:"id"`
+	Title       string     `json:"title"`
+	PublishedAt *time.Time `json:"published_at"`
+}
+
+var userWithPostsPostKeys = []reyloJSONKey[UserWithPostsPost]{
+	reyloKeyOf("id", func(v *UserWithPostsPost) *int64 { return &v.ID }, reyloJSON[int64], false),
+	reyloKeyOf("title", func(v *UserWithPostsPost) *string { return &v.Title }, reyloJSON[string], false),
+	reyloKeyOf("published_at", func(v *UserWithPostsPost) **time.Time { return &v.PublishedAt }, reyloJSONOrNil(reyloInJSON(reyloSpaced(reyloAs[time.Time]("timestamptz")))), false),
+}
+
+func (v *UserWithPostsPost) reyloKeys(b []byte) error {
+	return reyloReadKeys(v, b, userWithPostsPostKeys)
 }
 
 // Run runs the statement and returns its row, or nil when it finds none.
@@ -71,7 +83,7 @@ func (q UserWithPostsQuery) Queue(b *pgx.Batch) *Queued[*UserWithPostsRow] {
 }
 
 func scanUserWithPostsRow(row pgx.CollectableRow) (r UserWithPostsRow, err error) {
-	if err = row.Scan(&r.ID, reyloScanInto(&r.Profile, reyloParseJSON[UserWithPostsProfile]), reyloScanInto(&r.Posts, reyloParseJSON[[]UserWithPostsPost])); err != nil {
+	if err = row.Scan(&r.ID, reyloScanAs(&r.Profile, reyloReadDocument((*UserWithPostsProfile).reyloKeys)), reyloScanAs(&r.Posts, reyloReadDocument(reyloJSONList((*UserWithPostsPost).reyloKeys)))); err != nil {
 		err = fmt.Errorf("user_with_posts.sql: %w", err)
 	}
 	return

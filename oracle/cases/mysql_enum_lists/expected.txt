@@ -1,16 +1,19 @@
 case_value.sql: many () -> { one: enum('open')?, filled: varchar, other: varchar, kept: char?, latest: char, top: varchar }
 derived.sql: many () -> { st: enum('paid'), again: enum('open' | 'paid'), viewed: enum('open')? }
-grouped.sql: many () -> { st: enum('void' | 'open' | 'paid'), n: bigint, every: json ({ kind: 'open' } | { kind: string, at: mysql-datetime? })[] }
-outer_join.sql: many () -> { side: enum('left' | 'right')?, built: json { side: 'left' } | { side: 'right', n: 1 }? }
-tag.sql: many () -> { built: json { kind: 'open', due: mysql-date } | { kind: 'paid', paid_at: mysql-datetime? } | { kind: 'void' }?, numbered: json { kind: 2, due: mysql-date } | { kind: 3, paid_at: mysql-datetime? } | { kind: 1 }? }
-tag_else.sql: many () -> { built: json { kind: 'open' } | { kind: 'paid', at: mysql-datetime? } | { kind: string, was: mysql-date }, chosen: json { kind: 'open' } | { other: string } }
+grouped.sql: many () -> { st: enum('void' | 'open' | 'paid'), n: bigint, every: json ({ kind: enum('open') } | { kind: enum('void' | 'open' | 'paid'), at: datetime? })[] }
+json_where.sql: many () -> { st: enum('open' | 'paid'), en: enum('void'), doc: json { st: enum('open' | 'paid'), en: enum('void'), other: char? } }
+json_where_not.sql: many () -> { st: enum('void' | 'open' | 'paid'), c: varchar, doc: json { st: enum('void' | 'open' | 'paid'), c: varchar, v: int } }
+json_where_same_name.sql: many () -> { id: int, bare: json ({ order: enum('open' | 'shipped' | 'void'), sku: varchar? })[]?, named: json ({ order: enum('void'), sku: varchar? })[]?, own: json ({ order: enum('open' | 'shipped' | 'void'), mine: enum('open') })[]? }
+outer_join.sql: many () -> { side: enum('left' | 'right')?, built: json { side: enum('left') } | { side: enum('right'), n: bigint(1) }? }
+tag.sql: many () -> { built: json { kind: enum('open'), due: date } | { kind: enum('paid'), paid_at: datetime? } | { kind: enum('void') }?, numbered: json { kind: int(2), due: date } | { kind: int(3), paid_at: datetime? } | { kind: int(1) }? }
+tag_else.sql: many () -> { built: json { kind: enum('open') } | { kind: enum('paid'), at: datetime? } | { kind: enum('void' | 'open' | 'paid'), was: date }, chosen: json { kind: enum('open') } | { other: enum('void' | 'open' | 'paid') } }
 unions.sql: many () -> { st: enum('void' | 'open' | 'paid' | 'left' | 'right') }
-unlisted_every.sql: many () -> { n: bigint | int?, built: json { kind: 'void' } | { kind: 'open' | 'paid', n: 2 | 3 }? }
-unlisted_expressions.sql: many () -> { filled: varchar, kept: char?, built: json { st: string? }, latest: char, mixed: varchar }
-unlisted_tested.sql: many () -> { built: json { kind: 'open' } | { kind: 'paid', n: 1 } | { other: string }, one: enum('open')?, chosen: json { left: string } | { kind: 'void' } }
-unlisted_where.sql: many () -> { st: enum('open' | 'paid'), shown: varchar('open' | 'paid' | 'none'), built: json { st: string } }
+unlisted_every.sql: many () -> { n: bigint(1 | 2 | 3)?, built: json { kind: enum('void') } | { kind: enum('open' | 'paid'), n: bigint(2 | 3) }? }
+unlisted_expressions.sql: many () -> { filled: varchar, kept: char?, built: json { st: enum('void' | 'open' | 'paid') }, latest: char, mixed: varchar }
+unlisted_tested.sql: many () -> { built: json { kind: enum('open') } | { kind: enum('paid'), n: bigint(1) } | { other: enum('void' | 'open' | 'paid') }, one: enum('open')?, chosen: json { left: enum('void' | 'open' | 'paid') } | { kind: enum('void') } }
+unlisted_where.sql: many () -> { st: enum('open' | 'paid'), shown: varchar('open' | 'paid' | 'none'), built: json { st: enum('open' | 'paid') } }
 where_cased.sql: many () -> { st: enum('Open'), bin: enum('open' | 'OPEN'), near: enum('é' | 'x'), lang: enum('ch' | 'h' | 'x') }
 where_empty.sql: many () -> { st: enum('void' | 'open' | 'paid') }
 where_equal.sql: many () -> { st: enum('paid'), en: enum('open' | 'paid'), num: int(3) }
-where_not.sql: many () -> { st: enum('void' | 'open' | 'paid'), built: json { kind: string } }
+where_not.sql: many () -> { st: enum('void' | 'open' | 'paid'), built: json { kind: enum('void' | 'open' | 'paid') } }
 where_number.sql: many () -> { st: enum('void' | 'open' | 'paid') }

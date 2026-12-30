@@ -1,0 +1,1 @@
+select (select x.big from users x where x.id = u.id union select x.big from users x where x.id = u.id) as big, json_object('big', (select x.big from users x where x.id = u.id union select x.big from users x where x.id = u.id), 'mixed', (select x.score from users x where x.id = u.id union all select 1 limit 1)) as o from users u

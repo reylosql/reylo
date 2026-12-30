@@ -108,6 +108,23 @@ fn reader(p: &mut Pieces<'_>, m: &ModuleInput<'_>, column: &Value, plan: &Value)
     }
 }
 
+/// The reader of a Postgres scalar's text; none where the text is the value.
+fn scalar_reader(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "bool" => "readBool",
+        "int" | "float" => "readNumber",
+        "int8" => "readInt8",
+        "date" => "readDate",
+        "timestamp" => "readTimestamp",
+        "timestamptz" => "readTimestamptz",
+        "interval" => "readInterval",
+        "json" => "readJson",
+        "bytes" => "readBytes",
+        "vector" => "readVector",
+        _ => return None,
+    })
+}
+
 fn postgres_reader(p: &mut Pieces<'_>, m: &ModuleInput<'_>, k: &str, delimiter: Option<&Value>, plan: &Value) -> Option<String> {
     let exact = reads_exactly(k, plan);
     let element = element_kind(k);
@@ -120,17 +137,7 @@ fn postgres_reader(p: &mut Pieces<'_>, m: &ModuleInput<'_>, k: &str, delimiter: 
     }
     let scalar = match element {
         "json" if exact => Some("readExactJson"),
-        "bool" => Some("readBool"),
-        "int" | "float" => Some("readNumber"),
-        "int8" => Some("readInt8"),
-        "date" => Some("readDate"),
-        "timestamp" => Some("readTimestamp"),
-        "timestamptz" => Some("readTimestamptz"),
-        "interval" => Some("readInterval"),
-        "json" => Some("readJson"),
-        "bytes" => Some("readBytes"),
-        "vector" => Some("readVector"),
-        _ => None,
+        element => scalar_reader(element),
     }
     .map(|name| p.name(name));
     if element == k {
@@ -155,10 +162,15 @@ fn inside(p: &mut Pieces<'_>, dialect: Dialect, kind: &str) -> Option<String> {
     match (dialect, kind) {
         (Dialect::Mysql, "bytes") => Some(p.name("mysqlReadWrittenBytes")),
         (Dialect::Mysql, "bool") => Some(p.name("mysqlReadWrittenBit")),
+        (Dialect::Mysql, "timestamp") => Some(p.name("mysqlReadWrittenTimestamp")),
+        (Dialect::Mysql, "time") => Some(p.name("mysqlReadWrittenTime")),
+        (Dialect::Mysql, "set") => Some(p.name("mysqlReadSet")),
+        (Dialect::Mysql, "enum") => Some(p.name("mysqlReadLabel")),
+        (Dialect::Sqlite, "bool") => Some(p.name("sqliteReadTruth")),
         (Dialect::Sqlserver, "bytes") => Some(p.name("mssqlReadWrittenBytes")),
-        (Dialect::Postgres, "bytes") => Some(p.name("readBytes")),
-        (Dialect::Postgres, "vector") => Some(p.name("readVector")),
+        (Dialect::Sqlserver, "timestamp" | "timestamptz" | "time") => Some(p.name("mssqlReadWrittenTime")),
         (Dialect::Postgres, kind) if is_rare_kind(kind) => Some(p.call("kindReader", &[js_string(kind)])),
+        (Dialect::Postgres, kind) => scalar_reader(kind).map(|name| p.name(name)),
         _ => None,
     }
 }

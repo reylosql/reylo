@@ -32,14 +32,14 @@ value_current_user.sql: one () -> { current_user: varchar? } value
 value_expression.sql: many () -> { id + 1: bigint } value
 value_first_arm.sql: many () -> { 1: bigint } value
 value_json.sql: at_most_one () -> { json_object('id', id): json? } value
-value_literal.sql: one () -> { 1: bigint | int } value
-value_nested_arm.sql: many () -> { 1: bigint | int } value
+value_literal.sql: one () -> { 1: bigint(1) } value
+value_nested_arm.sql: many () -> { 1: bigint(1 | 2) } value
 value_nullable_at_most_one.sql: at_most_one () -> { lower(email): varchar? } value
 value_qualified_variable.sql: one () -> { @@session.sql_mode: varchar? } value
 value_string.sql: one () -> { x: varchar('x') } value
 value_subquery.sql: one () -> { (select count(*) from users): bigint? } value
 value_utc_date.sql: one () -> { utc_date: date } value
 value_utc_timestamp.sql: one () -> { utc_timestamp: datetime } value
-value_values.sql: many () -> { column_0: bigint | int } value
+value_values.sql: many () -> { column_0: bigint(1 | 2) } value
 value_variable.sql: one () -> { @@sql_mode: varchar? } value
 value_with_query.sql: at_most_one () -> { c + 1: bigint } value

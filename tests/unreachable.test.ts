@@ -11,7 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { nativeBinary } from "../src/native.ts";
-import { mysqlDatabase, mysqlLive, pgLive, postgresDatabase, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
+import { mysqlAccount, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, sqlserverDatabase, sqlserverLive } from "./helpers.ts";
 
 type Run = { status: number | null; out: string };
 
@@ -248,8 +248,12 @@ test("a dry run that loses this database while it reads its rows is a 2, never a
 
 test("a generator that loses the database as it reads the schema is a 2, unless its cache answers", { skip: pgLive || mysqlLive }, async () => {
   const [pg, mysql] = [await postgresDatabase("unreachable_schema"), await mysqlDatabase("unreachable_schema")];
+  let account: Awaited<ReturnType<typeof mysqlAccount>> | undefined;
   try {
-    for (const [url, at] of [[pg.url, "pg_class"], [mysql.url, "information_schema"]] as const) {
+    // An analysis is kept only where the schema held still while it ran, and an account that reaches every database sees other tests' change.
+    const name = new URL(mysql.url).pathname.slice(1);
+    account = await mysqlAccount(mysql.db, `unreachable_${process.pid}`, [name]);
+    for (const [url, at] of [[pg.url, "pg_class"], [account.url(name), "information_schema"]] as const) {
       let down = false;
       const cut = await cutting(url, at, () => down);
       for (const generator of [["generate:typescript", "src", "--out", "src/queries.ts"], ["generate:rust-sqlx", "src", "--out", "src/queries.rs"]]) {
@@ -267,6 +271,7 @@ test("a generator that loses the database as it reads the schema is a 2, unless 
       }
     }
   } finally {
+    await account?.drop();
     await Promise.all([pg.drop(), mysql.drop()]);
   }
 });

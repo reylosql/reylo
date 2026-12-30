@@ -1,0 +1,1 @@
+select json_array((select x.big from users x where x.id = u.id), (select x.seen from users x where x.id = u.id)) as a, (select json_arrayagg((select x.score from users x where x.id = p.user_id)) from posts p) as l, json_objectagg(u.name, (select x.ubig from users x where x.id = u.id)) as m from users u group by u.id

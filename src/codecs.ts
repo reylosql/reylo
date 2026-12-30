@@ -4,11 +4,10 @@
 // Reylo decodes itself: a row's columns, an array's elements, a Postgres row value's fields, a
 // ClickHouse tuple's elements, by name or by place, and a map's pairs, a tagged union's value, a
 // structured parameter's members. A ClickHouse Variant takes a codec only where every member is of
-// its family, since its decoded value no longer says which member it is. Inside a JSON document a
-// decimal, a date's or a time's text, and text of a type whose column is read as another value (bytes, a
-// vector, a range, a network address, a money) take the codec a column of the type does, by the `format`
-// its schema gives it (`textCodec`; src/values.ts, `numbersInJson`); any other value keeps the type
-// JSON gives it. Every codec is exact or
+// its family, since its decoded value no longer says which member it is. Inside a document a statement
+// builds, a value takes the codec a column of its type does (src/render.ts, `described`), and inside
+// any other JSON a decimal, a date or a time does, by the `format` its schema gives it (`textCodec`).
+// Every codec is exact or
 // refuses a value it cannot hold: a number refuses a decimal a double does not hold, and a Temporal
 // class refuses what no Temporal value is (`infinity`, MySQL's zero date, Postgres's `24:00:00`, an
 // interval whose parts differ in sign). A 64-bit integer has no codec: a bigint is its one exact
@@ -29,10 +28,10 @@
 // This module runs in every generated module's process, so it names no Node type, and it reaches
 // Temporal through `globalThis`, where a runtime that has none (Cloudflare Workers) is told so.
 import { bareName, namedFields, type EngineType } from "./engine-type.ts";
-import { fromHex, fromWkb, toHex, toWkb, type Geometry } from "./geojson.ts";
+import { fromGeoJson, fromHex, fromWkb, toHex, toWkb, type Geometry } from "./geojson.ts";
 import { arrayWriter, writeDate, writeInterval } from "./postgres-values.ts";
 import type { Write } from "./statement.ts";
-import { bytesOf, columnKind, DecodeError, describe, duration, elementKind, isoYear, ParameterError, sameDecimal, vectorText, type Dialect, type JsonColumn, type JsonText } from "./values.ts";
+import { bytesOf, columnKind, DecodeError, describe, duration, elementKind, isoYear, ParameterError, sameDecimal, vectorText, type Dialect, type JsonText } from "./values.ts";
 
 /** The `js.codecs` section as the engine parses it (engine/core/src/codecs.rs). */
 export type Codecs = {
@@ -210,68 +209,23 @@ export function leafCodec(t: EngineType, dialect: Dialect, codecs: Codecs): Code
   }
 }
 
+/** The codecs that give a Temporal value, each of which reads its type's text wherever it stands. */
+export const TEMPORAL_CODECS: ReadonlySet<string> = /* @__PURE__ */ new Set(["date", "time", "datetime", "instant", "zoned_datetime", "duration"]);
+
 /**
- * The codec of text inside a JSON document whose schema gives it `format`, that of a column of the
- * type the format names: a database's own type (engine/core/src/schema.rs, `own_text`), or the one
- * JSON Schema's name or the OpenAPI registry's means. A `date-time` keeps an offset, as SQL Server's
- * datetimeoffset does, and is an instant on any other database. A time with an offset, `time` or
- * `postgres-timetz`, is of no family. Undefined where the project leaves the family a string. Text of a
- * type whose column gives another value is read as the column's is, whatever the project says.
+ * The codec of text a JSON Schema of the project's own gives a `format`: a date's or a time's, by JSON
+ * Schema's name for it or the OpenAPI registry's. A `date-time` keeps an offset, as SQL Server's
+ * datetimeoffset does, and is an instant on any other database. Undefined where the project leaves the family a string.
  */
-export function textCodec(format: unknown, dialect: Dialect, codecs: Codecs): JsonText | JsonColumn | undefined {
-  const type = typeof format === "string" ? columnOf(format, dialect) : undefined;
-  if (type !== undefined) {
-    const column = columnKind(type, dialect), codec = planOf(type, dialect, codecs);
-    return column === "text" && codec === undefined ? undefined : { column, ...(codec === undefined ? {} : { codec }) };
-  }
-  const named = typeof format === "string" && Object.hasOwn(FORMATS, format) ? FORMATS[format]! : undefined;
-  const f = format === "date-time" && dialect === "sqlserver" ? "zoned_datetime" : named;
+export function textCodec(format: unknown, dialect: Dialect, codecs: Codecs): JsonText | undefined {
+  const named = typeof format === "string" && isMoment(format) ? FORMATS[format]! : undefined;
+  const f = named === "instant" && dialect === "sqlserver" ? "zoned_datetime" : named;
   return f !== undefined && codecs[f] !== undefined && codecs[f] !== "string" ? f : undefined;
 }
-/**
- * The type of the column whose text a format names, where the column's reader or a codec gives another
- * value: Postgres's text of it, and the base64 MySQL and SQL Server write inside a document for bytes. A
- * range of a type the database created has a format that says nothing of its bounds, and is its text.
- */
-function columnOf(format: string, dialect: Dialect): EngineType | undefined {
-  if (dialect === "sqlserver") return format === "byte" ? { kind: "bytes" } : undefined;
-  if (dialect === "mysql") {
-    if (format === "mysql-bit" || format === "mysql-bit(1)") return { kind: "array", label: "bit", element: { type: { kind: "boolean" } }, ...(format === "mysql-bit" ? {} : { size: { exact: 1 } }) };
-    return /^mysql-(?:(?:var)?binary|(?:tiny|medium|long)?blob)$/.test(format) ? { kind: "bytes" } : undefined;
-  }
-  if (dialect !== "postgres") return undefined;
-  if (format === "bytea") return { kind: "bytes" };
-  const name = format.startsWith("postgres-") ? format.slice("postgres-".length) : "";
-  if (name === "money") return { kind: "opaque", label: name };
-  if (name === "inet" || name === "cidr") return CLASS_TYPES["inet:ip-address"]!.postgres;
-  if (name === "vector" || name === "halfvec") return CLASS_TYPES[name === "vector" ? "vector:float32" : "vector:float16"]!.postgres;
-  const range = /^(int4|int8|num|ts|tstz|date)(multi)?range$/.exec(name);
-  if (range === null) return undefined;
-  const subtype = SUBTYPES[range[1] as keyof typeof SUBTYPES];
-  return range[2] === undefined ? { kind: "range", label: name, subtype } : { kind: "multirange", label: name, subtype };
-}
-/** The type of each built-in range's bounds, by its name's start. */
-const SUBTYPES: Readonly<Record<"int4" | "int8" | "num" | "ts" | "tstz" | "date", EngineType>> = { int4: { kind: "integer", bits: 32 }, int8: { kind: "integer", bits: 64 }, num: { kind: "decimal" }, ts: { kind: "datetime" }, tstz: { kind: "instant" }, date: { kind: "date" } };
 
 /** Whether a format is one of a date's, a time's or a duration's text (`textCodec`). */
 export const isMoment = (format: string): boolean => Object.hasOwn(FORMATS, format);
-const FORMATS: Readonly<Record<string, JsonText>> = {
-  "date-time": "instant",
-  "date-time-local": "datetime",
-  date: "date",
-  "time-local": "time",
-  duration: "duration",
-  "postgres-timestamptz": "instant",
-  "postgres-timestamp": "datetime",
-  "postgres-date": "date",
-  "postgres-time": "time",
-  "postgres-interval": "duration",
-  // A TIMESTAMP is the session's wall-clock time, and a TIME runs past a day, as a column's do.
-  "mysql-timestamp": "datetime",
-  "mysql-datetime": "datetime",
-  "mysql-date": "date",
-  "mysql-time": "duration",
-};
+const FORMATS: Readonly<Record<string, JsonText>> = { "date-time": "instant", "date-time-local": "datetime", date: "date", "time-local": "time", duration: "duration" };
 
 /**
  * Where the codecs of a value of type `t` stand, following the parts of it Reylo decodes itself
@@ -549,7 +503,7 @@ function vectorClass(codec: Codec, name: string, what: "Column" | "Parameter"): 
 export function decodePlan(plan: Plan, v: unknown, column: string, libraries?: Libraries, inside?: string): unknown {
   if (v === null || v === undefined) return v;
   if (typeof plan === "string") return decodeCodec(plan, v, column, libraries, inside);
-  if ("geometry" in plan) return decodeGeometry(plan, v, column);
+  if ("geometry" in plan) return decodeGeometry(plan, v, column, inside);
   if ("array" in plan) {
     // An element may be an array itself, in a Postgres array of any depth.
     const element = (e: unknown): unknown => (Array.isArray(e) && !nestsArray(plan.array) ? e.map(element) : decodePlan(plan.array, e, column, libraries, inside));
@@ -674,10 +628,11 @@ export function encodeCodec(codec: Codec, v: unknown, name: string, dialect: Dia
 
 /**
  * A geometry as GeoJSON with its SRID, from what its database wrote: PostGIS's hex EWKB, or MySQL's
- * SRID and WKB.
+ * SRID and WKB, or the GeoJSON either writes `inside` a JSON value.
  */
-function decodeGeometry(plan: { geometry: GeometryFormat; srid: number }, v: unknown, column: string): unknown {
-  const refuse = (why: string) => new DecodeError(`Column "${column}" holds ${why} (js.codecs.geometry is GeoJSON in the project file). Cast it to text in the statement (ST_AsText(${column})) to read it as it is.`);
+function decodeGeometry(plan: { geometry: GeometryFormat; srid: number }, v: unknown, column: string, inside?: string): unknown {
+  const refuse = (why: string) =>
+    new DecodeError(`Column "${column}" holds${inside === undefined ? "" : `, inside its JSON${inside},`} ${why} (js.codecs.geometry is GeoJSON in the project file). ${inside === undefined ? `Cast it to text in the statement (ST_AsText(${column}))` : "Write it into the document as text (ST_AsText)"} to read it as it is.`);
   let bytes: Uint8Array;
   let srid = plan.srid;
   if (typeof v === "string") bytes = fromHex(v, refuse);
@@ -688,7 +643,7 @@ function decodeGeometry(plan: { geometry: GeometryFormat; srid: number }, v: unk
       srid = new DataView(v.buffer, v.byteOffset, 4).getUint32(0, true);
       bytes = v.subarray(4);
     }
-  } else return v;
+  } else return inside === undefined || v === null || typeof v !== "object" ? v : fromGeoJson(v, srid, refuse);
   const read = fromWkb(bytes, srid, refuse);
   return { ...read.geometry, srid: read.srid };
 }
