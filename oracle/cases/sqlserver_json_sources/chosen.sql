@@ -1,0 +1,1 @@
+select (select coalesce(json_query(o.meta), N'[]') as filled, case when o.id > 1 then json_query(o.meta) end as chosen, iif(o.id > 1, (select o.total as total for json path), null) as text, coalesce((select o.total as total for json path), '[]') as filled_text for json path, without_array_wrapper) as doc from orders o

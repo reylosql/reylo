@@ -1574,7 +1574,7 @@ impl Type {
         match &self.kind {
             Kind::JsonEncoded(_) => return Some("a document inside a document is its own value, in place"),
             Kind::Unknown => return Some("inside a document, a value of no known type is a json"),
-            Kind::Union(u) if self.label.is_none() && u.members.iter().any(Type::is_any_json) => return Some("inside a document, a union with a json of no schema is that json"),
+            Kind::Union(u) if self.label.is_none() && u.members.iter().filter(|m| m.is_any_json()).count() > 1 => return Some("inside a document, a union has one json with no schema at most"),
             Kind::Struct(s) if s.fields.iter().enumerate().any(|(i, f)| s.fields[..i].iter().any(|before| before.name == f.name)) => return Some("inside a document, a struct names each key once"),
             _ => {}
         }

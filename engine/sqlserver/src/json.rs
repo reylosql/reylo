@@ -13,8 +13,10 @@
 //! - Inside it, a column that is itself a `for json` subquery, a `json_object` or `json_array`, or
 //!   `json_query(…)` or `json_modify(…)`, is written as the JSON it holds; any other text as a string.
 //!   A column of a view, a derived table or a WITH query that is one of these is JSON as well, by any
-//!   name and through any number of them, and the text of a table's column never is. So a `(max)` text
-//!   the server traces to no table's column is left untyped ([`Json::Value`]).
+//!   name and through any number of them, and the text of a table's column never is. So text of a
+//!   document's own type that the server traces to no table's column is left untyped ([`Json::Value`]).
+//!   A document is `nvarchar(max)`, or `nvarchar(4000)` where `json_query` reads one from shorter text,
+//!   and what an expression makes of one is JSON by that type and by what reads it ([`passed_on`]).
 //! - `for json auto` is read as `path` where its `FROM` is one table and no name has a dot; with
 //!   joins it nests each joined table's rows, which is left untyped.
 //! - `json_object('k': v, …)` writes a NULL value as `null`, unless `absent on null` leaves its
@@ -42,9 +44,9 @@ pub enum Json {
     /// `json_array(…)`: these values, in order, a NULL one left out where `skips_nulls`.
     Tuple { items: Vec<Json>, skips_nulls: bool, nullable: bool },
     /// A SQL value written as JSON: column `index` of probe `probe`, which may be NULL whatever the
-    /// probe says where `nullable`. `column` is the one of the probe whose text it passes on, itself
-    /// where it is a column: a document, where that column is one.
-    Value { probe: usize, index: usize, column: Option<usize>, nullable: bool },
+    /// probe says where `nullable`. `columns` are those of the probe whose text it may pass on, itself
+    /// where it is a column: a document, where one of them is.
+    Value { probe: usize, index: usize, columns: Vec<usize>, nullable: bool },
     /// The NULL the statement writes there.
     Null,
     /// JSON nothing types, as `json_query` of a text column.
@@ -194,17 +196,21 @@ impl Builder<'_> {
         let values = &mut self.probes[at].1;
         values.push(e.clone());
         let index = values.len() - 1;
-        let inner = innermost(e);
-        let column = is_column(inner).then(|| {
-            if inner != e {
-                values.push(inner.clone());
-            }
-            values.len() - 1
-        });
+        let mut passed = Vec::new();
+        passed_on(e, false, &mut passed);
+        let columns = passed
+            .into_iter()
+            .map(|column| {
+                if column != e {
+                    values.push(column.clone());
+                }
+                values.len() - 1
+            })
+            .collect();
         // Outer scopes expose their input rows: an aggregate here can belong to
         // any of them. A grouping set can also supply a NULL in place of a column
         // of those rows, so, as in nulls::plan, don't narrow by that probe.
-        Json::Value { probe: at, index, column, nullable: level.outer.iter().any(|s| s.sets) }
+        Json::Value { probe: at, index, columns, nullable: level.outer.iter().any(|s| s.sets) }
     }
 
     /// The JSON `e` builds, read at `level`; at the top, `None` where it builds none, or none a
@@ -231,8 +237,10 @@ impl Builder<'_> {
                 let SetExpr::Select(select) = q.body.as_ref() else { return None };
                 let [item] = select.projection.as_slice() else { return None };
                 let (item, mut nested) = (item_expr(item)?, level.nested(select));
+                let mut columns = Vec::new();
                 let shape = match self.shape(item, &mut nested, top) {
-                    None if !top && is_column(innermost(item)) => self.value(item, &mut nested),
+                    None if !top && passed_on(item, false, &mut columns) => Json::Any { nullable: true },
+                    None if !columns.is_empty() => self.value(item, &mut nested),
                     shape => shape?,
                 };
                 Some(set_nullable_owned(shape, true))
@@ -316,18 +324,13 @@ impl Builder<'_> {
         }
     }
 
-    /// A value inside a document: the JSON it holds, or the SQL value written as JSON. A document
-    /// something passes on ([`passed_on`]) is JSON or its text, by its type and by what reads it.
+    /// A value inside a document: the JSON it holds, or the SQL value written as JSON.
     fn embedded(&mut self, e: &Expr, level: &mut Level) -> Json {
-        for (i, inner) in std::iter::successors(Some(e), |e| passed_on(e)).enumerate() {
-            match self.shape(inner, level, false) {
-                Some(shape) if i == 0 => return shape,
-                Some(Json::Text { .. }) => return Json::Text { nullable: true },
-                Some(_) => return Json::Any { nullable: true },
-                None => {}
-            }
+        match self.shape(e, level, false) {
+            Some(shape) => shape,
+            None if passed_on(e, false, &mut Vec::new()) => Json::Any { nullable: true },
+            None => self.value(e, level),
         }
-        self.value(e, level)
     }
 
     /// The value of an aggregate is an input row's, before GROUP BY. Keep it apart even
@@ -394,34 +397,44 @@ fn insert(keys: &mut Vec<Key>, path: &[String], value: Json, absent_on_null: boo
     }
 }
 
-/// The argument whose value an expression is, or may be.
-fn passed_on(e: &Expr) -> Option<&Expr> {
+/// Whether a value may be a document one of the expressions in it builds, which it passes on: as JSON
+/// or as its text, by the document's type and by what reads it. `columns` gains each column it passes on,
+/// which may be a document too. What `chosen` one of several (a CASE, `iif`, `coalesce`) is the text of an
+/// `nvarchar(max)` document, as every one is but `json_query`'s of shorter text.
+fn passed_on<'e>(e: &'e Expr, chosen: bool, columns: &mut Vec<&'e Expr>) -> bool {
+    let mut any = |inner: &mut dyn Iterator<Item = &'e Expr>, chosen: bool| inner.fold(false, |found, e| passed_on(e, chosen, columns) || found);
     match e {
-        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } | Expr::Convert { expr: inner, .. } | Expr::Collate { expr: inner, .. } => Some(inner),
-        Expr::Function(f) if matches!(crate::nulls::name_of(f).as_str(), "isnull" | "nullif" | "first_value" | "last_value" | "lag" | "lead") => match &f.args {
-            FunctionArguments::List(list) => arg(list.args.first()?),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// What is left of an expression past everything that passes it on.
-fn innermost(e: &Expr) -> &Expr {
-    std::iter::successors(Some(e), |e| passed_on(e)).last().unwrap_or(e)
-}
-
-fn is_column(e: &Expr) -> bool {
-    match e {
-        Expr::Identifier(name) => !crate::reads::variable(name),
-        Expr::CompoundIdentifier(_) => true,
+        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } | Expr::Convert { expr: inner, .. } | Expr::Collate { expr: inner, .. } => any(&mut std::iter::once(inner.as_ref()), chosen),
+        Expr::Case { conditions, else_result, .. } => any(&mut conditions.iter().map(|c| &c.result).chain(else_result.as_deref()), true),
+        Expr::Subquery(q) => is_for_json(q) && !unwrapped(q) && !chosen,
+        Expr::Function(f) => {
+            let FunctionArguments::List(list) = &f.args else { return false };
+            let mut args = list.args.iter().filter_map(arg);
+            match crate::nulls::name_of(f).as_str() {
+                "json_query" => true,
+                "json_modify" | "json_object" | "json_array" | "json_objectagg" | "json_arrayagg" => !chosen,
+                "isnull" | "nullif" | "first_value" | "last_value" | "lag" | "lead" => any(&mut args.take(1), chosen),
+                "coalesce" => any(&mut args, true),
+                "iif" => any(&mut args.skip(1), true),
+                _ => false,
+            }
+        }
+        Expr::Identifier(name) => {
+            columns.extend((!crate::reads::variable(name)).then_some(e));
+            false
+        }
+        Expr::CompoundIdentifier(_) => {
+            columns.push(e);
+            false
+        }
         _ => false,
     }
 }
 
-/// Whether a column may be a document: text of any length the server traces to no table's column.
+/// Whether a column may be a document: text of a document's type, `nvarchar(max)` or `nvarchar(4000)`,
+/// which the server traces to no table's column.
 fn may_be_json(c: &Described1) -> bool {
-    !c.stored && c.ty.max_length == -1 && matches!(crate::types::of(&c.ty).kind, Kind::String(_))
+    !c.stored && matches!(c.ty.max_length, -1 | 8000) && c.ty.name.starts_with("nvarchar")
 }
 
 fn is_for_json(q: &Query) -> bool {
@@ -542,7 +555,7 @@ pub(crate) fn resolve(shape: &Json, probes: &[Probe]) -> (Type, bool) {
             let slots = elements.into_iter().map(|(ty, null)| Slot::new(ty, null && !skips_nulls)).collect();
             (Kind::Tuple(TupleType { elements: slots, optional_elements: Vec::new(), rest: None }).into(), *nullable)
         }
-        Json::Value { probe, column: Some(column), .. } if probes.get(*probe).and_then(|probe| probe.columns.as_ref()?.get(*column)).is_some_and(may_be_json) => (Type::json(), true),
+        Json::Value { probe, columns, .. } if columns.iter().any(|&at| probes.get(*probe).and_then(|probe| probe.columns.as_ref()?.get(at)).is_some_and(may_be_json)) => (Type::json(), true),
         Json::Value { probe, index, nullable, .. } => match probes.get(*probe).and_then(|probe| Some((probe.columns.as_ref()?.get(*index)?, probe.values.get(*index).and_then(Option::as_deref)))) {
             Some((c, values)) => {
                 let ty = crate::types::of(&c.ty);
@@ -610,7 +623,12 @@ mod tests {
         assert_eq!((probes, ty.as_str()), (vec!["SELECT isnull(CAST(y.doc AS NVARCHAR(MAX)), '[]') AS [v0], y.doc AS [v1] FROM y".to_string()], "json"));
         assert_ne!(typed("select json_object('v': isnull(y.doc, '')) as d from y", vec![text(-1, false), text(-1, true)]).1, "json");
         assert_ne!(typed("select json_object('v': concat(y.doc, '')) as d from y", vec![text(-1, false)]).1, "json");
-        // A document something else passes on is JSON or its text.
+        assert_eq!(typed(doc, vec![text(8000, false)]).1, "json");
+        assert_eq!(typed("select json_object('v': coalesce(y.a, y.b)) as d from y", vec![text(-1, true), text(-1, true), text(8000, false)]).1, "json");
+        // A document something else passes on is JSON or its text, and one a CASE picks its text, but for
+        // `json_query`'s.
+        assert_eq!(typed("select json_object('v': coalesce(json_query(y.doc), N'[]')) as d from y", Vec::new()).1, "json");
+        assert_ne!(typed("select json_object('v': case when y.id > 1 then json_object('a': 1) end) as d from y", vec![text(-1, false)]).1, "json");
         assert_eq!(typed("select json_object('v': cast(json_query(y.doc) as nvarchar(max))) as d from y", Vec::new()).1, "json");
         assert_eq!(typed("select json_object('v': (select z.doc from z where z.id = y.id)) as d from y", vec![text(-1, false)]).1, "json");
     }

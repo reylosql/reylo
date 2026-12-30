@@ -105,19 +105,23 @@ pub fn settled(ty: Type) -> Type {
 /// A slot inside a document ([`settled`]), which may be null where its type holds null itself.
 fn settled_inside(slot: Slot) -> Slot {
     let ty = spelled(slot.ty.map_slots(&settled_inside));
-    let null = matches!(ty.kind, Kind::Null) || ty.is_any_json() || ty.schema().is_some_and(|schema| crate::schema_type::admits(&schema, &serde_json::Value::Null));
+    let null = matches!(ty.kind, Kind::Null) || ty.members().iter().any(Type::is_any_json) || ty.schema().is_some_and(|schema| crate::schema_type::admits(&schema, &serde_json::Value::Null));
     Slot { nullable: slot.nullable || null, ty }
 }
 
-/// A type inside a document, those inside it spelled already: one of no known type is any JSON, and
-/// so is a union with any JSON in it; of what a column gives as text and Postgres writes otherwise, a
+/// A type inside a document, those inside it spelled already: one of no known type is any JSON, which a
+/// union names once beside what else may stand there; of what a column gives as text and Postgres writes otherwise, a
 /// row whose fields no one knows is an object of any keys and a catalog's vector or `anyarray` its list,
 /// as any JSON; an array of no positions is a list; and text names no encoding JSON's
 /// own text doesn't have, as the text a statement was refused for does.
 fn spelled(ty: Type) -> Type {
     match ty.kind {
         Kind::Unknown => Type::json(),
-        Kind::Union(union) if ty.label.is_none() => if union.members.iter().any(Type::is_any_json) { Type::json() } else { Type::union(union.members) },
+        Kind::Union(union) if ty.label.is_none() => {
+            let (any, mut members): (Vec<Type>, Vec<Type>) = union.members.into_iter().partition(Type::is_any_json);
+            members.extend((!any.is_empty()).then(Type::json));
+            Type::union(members)
+        }
         Kind::Opaque if ty.label.as_deref() == Some("record") => record(Slot::nullable(Type::json())),
         Kind::Opaque if matches!(ty.label.as_deref(), Some("int2vector" | "oidvector" | "anyarray")) => Type::json(),
         Kind::Struct(of) => last_of_each_name(of).map_or_else(Type::json, |of| Type { kind: Kind::Struct(of), ..ty }),
@@ -293,7 +297,11 @@ mod tests {
         let Kind::JsonEncoded(of) = &document.kind else { panic!("{document:?}") };
         let Kind::Struct(of) = &of.value.ty.kind else { panic!("{document:?}") };
         let told: Vec<(&str, bool, bool)> = of.fields.iter().map(|f| (f.name.as_str(), f.nullable, f.ty.is_any_json())).collect();
-        assert_eq!(told, [("lost", true, true), ("stored", false, false), ("null", true, false), ("either", true, true), ("one", false, false)]);
+        assert_eq!(told, [("lost", true, true), ("stored", false, false), ("null", true, false), ("either", true, false), ("one", false, false)]);
+        // JSON of no schema stands once in a union, beside what else the value may be.
+        let beside = built(Type::union(vec![Type::json().named("jsonb"), Type::integer(64), Type::unknown()]));
+        assert_eq!(beside.short(), "jsonb int64 | json?");
+        beside.check().unwrap();
         // Any depth, an array of documents among them, and nothing outside one.
         assert_eq!(settled(Type::array(Slot::non_null(Type::json_of(Slot::non_null(value))))).inner()[0], &Type { label: None, ..document.clone() });
         assert_eq!(settled(Type::unknown()), Type::unknown());
