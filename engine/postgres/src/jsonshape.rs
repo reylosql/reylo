@@ -2840,13 +2840,11 @@ fn always_null(ty: &Type) -> bool {
 /// value of its type may be whatever leaves a null out (`ABSENT ON NULL` returning `json` keeps a
 /// JSON `null`). One that is always null is never there.
 fn leave_out(ty: &mut Type) {
-    // JSON the statement did not build, or a value of no known type, as one a user's cast writes.
-    let may_hold_null = |ty: &Type| ty.is_unknown() || may_be_json_null(ty);
     if let Kind::Map(map) = &mut ty.kind {
         if always_null(&map.value.ty) {
             *ty = Type::structure(Vec::new());
         } else {
-            map.value.nullable &= may_hold_null(&map.value.ty);
+            map.value.nullable &= may_be_json_null(&map.value.ty);
         }
         return;
     }
@@ -2857,7 +2855,7 @@ fn leave_out(ty: &mut Type) {
         record.fields.retain(|field| !always_null(&field.ty));
     }
     for field in &mut record.fields {
-        let null = may_hold_null(&field.ty);
+        let null = may_be_json_null(&field.ty);
         field.optional |= field.nullable || null;
         field.nullable = null;
     }

@@ -480,7 +480,7 @@ func postgresText(t *Type) bool {
 	case "struct", "union":
 		return postgresStructures[t.Label]
 	case "geometry":
-		return bare != "geometry"
+		return bare == "geography"
 	}
 	return t.Kind == "opaque"
 }

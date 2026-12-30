@@ -916,6 +916,7 @@ pub fn shaped(sql: &str, host: &Host) -> Lazy<Result<ShapedStatement, DbError>> 
         };
         let trust = Trust { param_types: raw.params.clone(), ..trust };
         let (columns, _) = engine.shaped_columns(sql, &described.columns, &trust, &columns, &raw.params)?;
+        let columns: Vec<Option<Shaped>> = columns.into_iter().map(|c| c.map(|c| Shaped { ty: reylo_engine_core::shape::settled(c.ty), ..c })).collect();
         let names: Vec<String> = columns.iter().flatten().flat_map(|c| c.ty.names()).collect();
         let domains = engine.registry.borrow().domain_bases(&names);
         Some(Ok(ShapedStatement { columns, domains }))

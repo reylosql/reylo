@@ -1,0 +1,1 @@
+select jsonb_agg(case when kind = 'a' then jsonb_build_object('kind', 'a', 'data', jsonb_build_array(payload)) else jsonb_build_object('kind', 'b', 'data', jsonb_build_array(extra)) end) as docs from event
