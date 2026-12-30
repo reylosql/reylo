@@ -173,7 +173,7 @@ const POSTGRES: Cases = {
 };
 
 /** Values a statement computes over a window. */
-const WINDOWS: Readonly<Record<string, string>> = { n: "n", many: "count(*) over ()", last_: "max(n) over ()", prior_: "lag(n) over (order by n)", place_: "row_number() over (order by n)", next_: "sum(n) over (order by n rows between 1 following and 1 following)" };
+const WINDOWS: Readonly<Record<string, string>> = { kept: "coalesce(n, 0)", many: "count(*) over ()", last_: "max(n) over ()", prior_: "lag(n) over (order by n)", place_: "row_number() over (order by n)", next_: "sum(n) over (order by n rows between 1 following and 1 following)" };
 const windows = (make: string) => ({ windowed: { sql: `select ${Object.entries(WINDOWS).map(([name, value]) => `${value} as ${name}`).join(", ")}, ${make}(${Object.entries(WINDOWS).map(([name, value]) => `'${name}', ${value}`).join(", ")}) as doc from every order by n\n`, places: { object: field("doc") } } });
 
 /** Values a statement computes. */

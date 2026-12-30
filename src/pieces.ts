@@ -9,7 +9,7 @@ import { cloneJson, validate, withDefaults, type describes, type Format } from "
 import type { Check } from "./checks.ts";
 import { prepareRows, rowsOf, variant, type Members, type Structured } from "./rows.ts";
 import { required, type Read, type Write } from "./statement.ts";
-import { exactJson, exactly, needsReading, numbersInJson, ParameterError, type JsonLeaf, type JsonNumbers, type Kind, type LeafReader } from "./values.ts";
+import { DecodeError, exactJson, exactly, needsReading, numbersInJson, ParameterError, type JsonLeaf, type JsonNumbers, type Kind, type LeafReader } from "./values.ts";
 
 /** A document from its text with its numbers' texts, where it holds a decimal. `parsed` says the driver read it itself. */
 export const readExactJson = (v: any, _?: string, parsed?: boolean, holder?: object, key?: string | number): unknown => (typeof v === "string" && !parsed ? exactJson(v, holder, key) : v);
@@ -44,8 +44,17 @@ export type WrittenRead = (written: any, column: string, digits?: any) => unknow
 export const columnNumbersReader = (read: Read, plan: JsonNumbers, readers: Readonly<Record<Kind, WrittenRead | undefined>>, libraries?: Libraries, matches?: Matches): Read =>
   planned(read, plan, matches, (at) => {
     if (typeof at === "string") return coded(libraries)(at);
-    const own = readers[at.column] ?? ((v) => v), { codec, digits } = at;
-    return codec === undefined ? (written, column) => own(written, column, digits) : (written, column, where = "") => decodePlan(codec, own(written, column, digits), column, libraries, where);
+    const reader = readers[at.column] ?? ((v) => v), { codec, digits } = at;
+    const own: LeafReader = (written, column, where) => {
+      try {
+        return reader(written, column, digits);
+      } catch (e) {
+        // What a column's reader says to write of the column is of the whole document here.
+        if (!where) throw e;
+        throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, ${JSON.stringify(written)}, which its type does not hold. To read it, cast it to text inside the JSON.`);
+      }
+    };
+    return codec === undefined ? own : (written, column, where = "") => decodePlan(codec, own(written, column, where), column, libraries, where);
   });
 
 /** A column's value as `js.codecs` gives its family. */
