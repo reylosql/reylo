@@ -150,6 +150,8 @@ pub enum Rule {
     Fits(Limit),
     /// A Postgres array, whose lists each have one length in a dimension.
     Array,
+    /// A MySQL float or decimal, whose digits go as text: of a JSON number, MySQL may read the double beside it.
+    Digits,
     /// The JSON Schema its column list writes.
     Schema(&'static crate::json_schema::JsonSchema),
 }
@@ -212,6 +214,11 @@ pub fn held_rows<T: Serialize + ?Sized>(name: &str, many: bool, names: &Names, m
                     Rule::Array => {
                         let Some(value) = row.get(*member) else { continue };
                         even_json(value).map_err(|why| format!("the member {member}: {why}"))?;
+                    }
+                    Rule::Digits => {
+                        if let Some(number) = value.filter(|value| value.starts_with(|c: char| c == '-' || c.is_ascii_digit())) {
+                            changed.push((i, member, RawValue::from_string(format!("\"{number}\"")).map_err(json)?));
+                        }
                     }
                     Rule::Schema(schema) => {
                         // One that is null is SQL's NULL.
@@ -1178,17 +1185,16 @@ impl Wire<MysqlWire> for Vec<u8> {
     }
 }
 
+/// A float goes as text: MySQL's JSON reader takes a number of 16 digits for a double beside it, where `json_table`
+/// reads the same digits in a string as the nearest one.
 impl Wire<MysqlWire> for f32 {
     fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let v = *self;
         if !v.is_finite() {
             return Err(serde::ser::Error::custom(format!("{v} is no MySQL float: MySQL holds finite floats alone")));
         }
-        if v == 0.0 && v.is_sign_negative() {
-            serialize_raw("-0e0", serializer)
-        } else {
-            serializer.serialize_f32(v)
-        }
+        // Its own shortest digits, read as a double, are past the largest float: `3.4028235e38`.
+        serializer.collect_str(&format_args!("{:e}", f64::from(v)))
     }
 }
 
@@ -1198,11 +1204,7 @@ impl Wire<MysqlWire> for f64 {
         if !v.is_finite() {
             return Err(serde::ser::Error::custom(format!("{v} is no MySQL double: MySQL holds finite floats alone")));
         }
-        if v == 0.0 && v.is_sign_negative() {
-            serialize_raw("-0e0", serializer)
-        } else {
-            serializer.serialize_f64(v)
-        }
+        serializer.collect_str(&format_args!("{v:e}"))
     }
 }
 
@@ -1386,8 +1388,8 @@ mod tests {
 
     #[test]
     fn mysql_wire_formats_bare_hex_and_rejects_non_finite_floats() {
-        assert_eq!(serde_json::to_string(&MysqlFloat { bytes: vec![0xde, 0xad], x: -0.0, flag: true }).unwrap(), r#"{"bytes":"dead","x":-0e0,"flag":1}"#);
-        assert_eq!(serde_json::to_string(&MysqlFloat { bytes: vec![], x: 1.5, flag: false }).unwrap(), r#"{"bytes":"","x":1.5,"flag":0}"#);
+        assert_eq!(serde_json::to_string(&MysqlFloat { bytes: vec![0xde, 0xad], x: -0.0, flag: true }).unwrap(), r#"{"bytes":"dead","x":"-0e0","flag":1}"#);
+        assert_eq!(serde_json::to_string(&MysqlFloat { bytes: vec![], x: 1.5, flag: false }).unwrap(), r#"{"bytes":"","x":"1.5e0","flag":0}"#);
         assert!(serde_json::to_string(&MysqlFloat { bytes: vec![], x: f64::NAN, flag: false }).is_err());
         assert!(serde_json::to_string(&MysqlFloat { bytes: vec![], x: f64::INFINITY, flag: false }).is_err());
     }
@@ -1402,6 +1404,14 @@ mod tests {
         assert_eq!(sent(serde_json::json!([row("1.505", "00:00")])).unwrap_err(), "the parameter orders: the member price keeps 2 digits after the point, so 1.505 would be rounded");
         let one = held_rows("order", false, &Names::Any, &rules, &row("1", "23:59:59.9996")).0;
         assert_eq!(one.unwrap(), r#"{"at":"23:59:59.999","price":"1"}"#);
+    }
+
+    #[test]
+    fn a_crates_own_number_goes_to_mysql_as_its_digits() {
+        let rules = [("d", Rule::Digits), ("d", Rule::Fits(Limit::Digits { precision: 20, scale: 18 }))];
+        let sent = |rows: serde_json::Value| held_rows("rows", true, &Names::Any, &rules, &rows).0;
+        assert_eq!(sent(serde_json::json!([{ "d": 0.9073038322028689, "n": 0.1 }, { "d": "0.5", "n": 1 }, { "d": null }])).unwrap(), r#"[{"d":"0.9073038322028689","n":0.1},{"d":"0.5","n":1},{"d":null}]"#);
+        assert!(sent(serde_json::json!([{ "d": 1234.5 }])).unwrap_err().contains("too large"));
     }
 
     #[test]

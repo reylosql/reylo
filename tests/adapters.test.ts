@@ -917,7 +917,7 @@ each("try() on a connection in a transaction of the app's own leaves that transa
   });
 });
 
-each("a connection in a transaction of the app's own gets one inside it, which the app's rollback undoes", async ({ reylo, held, client, q, rows, dialect }) => {
+each("a connection in a transaction of the app's own gets one inside it, which the app's rollback undoes", async ({ reylo, held, client, q, rows, sync }) => {
   if (typeof held === "string") return;
   await held(async (own, say) => {
     const db = reylo(own), outside = own !== client;
@@ -931,7 +931,7 @@ each("a connection in a transaction of the app's own gets one inside it, which t
     assert.deepEqual(await rows(), [], "the app's rollback undoes everything since its begin");
     // The same in a commit, and with one inside the one inside it.
     await say("begin");
-    await (dialect === "sqlite" && !(db.run(q.get, { id: 1 }) instanceof Promise)
+    await (sync
       ? db.transaction((tx: any) => tx.transaction((deep: any) => deep.run(q.add, { id: 4, name: "d" })))
       : db.transaction(async (tx: any) => void (await tx.transaction((deep: any) => deep.run(q.add, { id: 4, name: "d" })))));
     await say("commit");

@@ -20,7 +20,7 @@ use crate::{Dates, Decimals, Dialect, Features, Networks, Options};
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use reylo_engine_core::config::{RustCodecs, RustDates};
-use reylo_engine_core::types::{BytesType, Kind, Slot, StringType, StructType, Type};
+use reylo_engine_core::types::{BytesType, IntegerType, Kind, Slot, StringType, StructType, Type};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -363,6 +363,16 @@ impl Shape {
             }
         }
     }
+}
+
+/// The narrowest integer that holds every one of `integers`, each its bits and whether it is unsigned: one of 64
+/// bits at most.
+fn holding(integers: impl Iterator<Item = (u32, bool)> + Clone) -> Option<IntegerType> {
+    let unsigned = integers.clone().all(|(_, unsigned)| unsigned);
+    // An unsigned one beside a signed one needs a bit for the sign.
+    let bits = integers.map(|(bits, un)| if un && !unsigned { bits + 1 } else { bits }).max()?;
+    let bits = [8, 16, 32, 64].into_iter().find(|width| bits <= *width)?;
+    Some(IntegerType { bits: Some(bits), unsigned, ..IntegerType::default() })
 }
 
 /// Whether MySQL cuts a value of `t` to what the cast `written` holds: a text or bytes only where it writes a
@@ -1208,7 +1218,14 @@ impl Types {
                 self.serialize = false;
                 (quote!(::reylo::sqlx::mysql::types::MySqlTime), Leaf::Plain)
             }
-            // MySQL's `:n + 1` is a BIGINT, a DOUBLE or a DECIMAL by what is bound.
+            // MySQL sends `max(id)` as an INT or a BIGINT, by how it ran the statement, and an unsigned one's BIGINT
+            // may be signed.
+            Kind::Union(u) if u.members.iter().all(|m| matches!(m.base().kind, Kind::Integer(_))) => {
+                let integers = u.members.iter().filter_map(|m| if let Kind::Integer(i) = &m.base().kind { Some((i.bits.unwrap_or(64), i.unsigned)) } else { None });
+                let Some(holds) = holding(integers) else { return Err(self.unsupported(label, t, "cast it in the statement, as `cast(x as signed)`")) };
+                (self.mysql(&Kind::Integer(holds).into(), place)?.0, Leaf::Exact)
+            }
+            // Its `:n + 1` is a BIGINT, a DOUBLE or a DECIMAL by what is bound.
             Kind::Union(_) => return Err(syn::Error::new(self.span, format!("{label} is one of several types, by what is bound: cast the expression in the statement, as `cast(:n + 1 as signed)`"))),
             Kind::Unknown => return Err(self.any_value(label)),
             _ => return Err(self.unsupported(label, t, "")),
@@ -2034,6 +2051,9 @@ impl Types {
             let array = self.based(&f.ty);
             if own && self.dialect == Dialect::Postgres && self.plain_array(&array) && matches!(&array.kind, Kind::Array(a) if !matches!(self.based(&a.element.ty).kind, Kind::Json(_) | Kind::JsonEncoded(_))) {
                 rules.push(quote!((#key, ::reylo::__private::Rule::Array)));
+            }
+            if own && self.dialect == Dialect::Mysql && matches!(array.kind, Kind::Float(_) | Kind::Decimal(_)) {
+                rules.push(quote!((#key, ::reylo::__private::Rule::Digits)));
             }
             if let Some(limit) = self.own_limit(&f.ty).filter(|_| own) {
                 rules.push(quote!((#key, ::reylo::__private::Rule::Fits(#limit))));
@@ -3132,6 +3152,18 @@ mod tests {
         assert!(cidr.1.unwrap().1.contains("PgCidr") && cidr.2.unwrap().1.contains("PgCidr"));
         // A name the analysis maps to no base is its own, never its name without a schema.
         assert!(typed(BTreeMap::new(), net().named("public.inet")).0.unwrap_err().contains("no Rust type for public.inet"));
+    }
+
+    #[test]
+    fn a_mysql_integer_of_two_widths_is_the_wider() {
+        let of = |bits: u32, unsigned: bool, name: &str| if unsigned { Type::unsigned(bits) } else { Type::integer(bits) }.named(name);
+        let (int, bigint) = (of(32, false, "int"), of(64, false, "bigint"));
+        let read = |a: &Type, b: Type| column(Dialect::Mysql, Type::union(vec![a.clone(), b])).map(|(ty, _)| ty);
+        let (uint, ubigint) = (of(32, true, "int unsigned"), of(64, true, "bigint unsigned"));
+        assert_eq!([read(&int, bigint.clone()), read(&bigint, int.clone()), read(&int, of(8, false, "tinyint(1)")), read(&int, of(16, true, "year"))].map(Result::unwrap), ["i64", "i64", "i32", "i32"]);
+        assert_eq!([read(&uint, ubigint.clone()), read(&uint, bigint.clone()), read(&uint, int.clone())].map(Result::unwrap), ["u64", "i64", "i64"]);
+        // No integer of 64 bits holds both of these, and none a float.
+        assert!(read(&bigint, ubigint).is_err() && read(&int, Type::double().named("double")).unwrap_err().contains("is one of several types"));
     }
 
     #[test]
