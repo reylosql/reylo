@@ -457,7 +457,7 @@ test("Postgres: JSON alternatives that hold their numbers under different keys e
     assert.deepEqual(types(declared["deep.sql"]!).slice(-1), ["export type Row = { doc: ({ extra: { due: string } } | { extra: { recommended: string } })[] };"]);
     assert.deepEqual(types(declared["shared.sql"]!).slice(-1), ["export type Row = { doc: { price: string }[] };"]);
     assert.deepEqual(types(declared["kinds.sql"]!).slice(-1), ["export type Row = { doc: ([bigint] | { val: bigint | null; cost: string } | { ok: bigint })[] };"]);
-    assert.deepEqual(types(declared["kindsDecimal.sql"]!).slice(-1), ["export type Row = { doc: ({ cost: string } | [string])[] };"]);
+    assert.deepEqual(types(declared["kindsDecimal.sql"]!).slice(-1), ["export type Row = { doc: ([string] | { cost: string })[] };"]);
     await closeSessions();
     const read = Object.fromEntries(await Promise.all(Object.entries(statements).map(async ([file, sql]) => [file, await built(root, file.replace(".sql", ""), sql)] as const)));
     for (const db of [own.sql, client]) {
