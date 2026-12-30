@@ -25,24 +25,26 @@ export type HomeRust = { params?: Line[]; returns: Line[] } | { error: string };
 /** A statement's parameters and result, as the docs' inference cards show them: `params` is undefined for none, `returns` is `void` for no rows; `rust` is the same in Rust. `tables` holds the declaration of each table it names. */
 export type HomeVariant = { file: string; sql: Line[]; tables: Record<string, Line[]>; params?: Line[]; returns: Line[]; rust?: HomeRust };
 export type HomeExample = { id: string; title: string; lede: string; variants: Partial<Record<Dialect, HomeVariant>> };
+type HeroCode = { sql: Line[]; ts: Line[]; rs: Line[] };
 export type HomeData = {
   examples: HomeExample[];
   /**
    * The intro's get_author.sql, its main.ts and the type of `author`; and its main.rs, and the members the editor offers after `author.` on its last line, `at` characters in.
-   * `rowRs` is that main.rs with its result left an `Option` and no `author.` after it, its type then `heroRsType`'s.
-   * `heroRs` is the homepage's main.rs, which reads get_author.sql through the build script's `queries` module as main.ts imports it, and `heroRsType` the type of its `author`, the Row's fields those same members.
+   * `rowRs` is that main.rs with its result left an `Option` and no `author.` after it.
+   * `heroRs` is the agent beat's main.rs, which reads get_author.sql through the build script's `queries` module as main.ts imports it.
    */
-  intro: { sql: Line[]; tables: Record<string, Line[]>; ts: Line[]; type: Line[]; rs: Line[]; completion: { items: [name: string, type: string][]; at: number }; heroRs: Line[]; heroRsType: Line[]; rowRs: Line[] };
+  intro: { sql: Line[]; tables: Record<string, Line[]>; ts: Line[]; type: Line[]; rs: Line[]; completion: { items: [name: string, type: string][]; at: number }; heroRs: Line[]; rowRs: Line[] };
+  /**
+   * The hero's code: the intro's get_author.sql; the two lines of its main.ts that import and call
+   * it, the client left out; and the same statement in `reylo::query!`, which rust/demo-docs
+   * compiles. `narrow` breaks each at one more place, so that a phone shows it at a size to read.
+   * `type` and `rsType` are the type of `author` in each language.
+   */
+  hero: { wide: HeroCode; narrow: HeroCode; type: Line[]; rsType: Line[] };
   /** The intro's statement with `u.email` added to its select list, and the TS + Rust types then, `email` beside `name`: the first line of each as it was and as it is, then each type whole. */
   edit: { before: Line; after: Line; rest: Line[]; type: Line[]; added: number; rsType: Line[]; rsAdded: number };
   /** The editor section's misspelled statement (content/sections/01-setup.mdx), and the error the content mapper gives it (lib/sql-errors.json). */
   error: { file: string; sql: Line[]; line: number; start: number; end: number; message: string; source: string };
-  /**
-   * Beat 01's Reylo Engine overview snippet: the Inference section's unique-key lookup on Postgres
-   * (`unique-keys`), tokenized as a compact 3-line preview for both TypeScript and Rust using the
-   * exact captured return types from `sql-modules.json` and `inference-captures.json`.
-   */
-  overview: { ts: Line[]; rs: Line[] };
   /** One main.ts per driver, from the Usage section's driver tabs (content/sections/02-usage.mdx). */
   drivers: { name: string; dialect: Dialect; ts: Line[] }[];
 };
@@ -238,6 +240,29 @@ export async function buildHomeData(site = process.cwd(), modules: Modules = rea
   const rowRs = rs.replace(/\.expect\("[^"]*"\);\n\s*author\.$/, ';');
   if (rowRs === rs) throw new Error(`lib/home-examples.ts: ${INTRO}'s main.rs no longer ends in \`.expect(…);\` and \`author.\`; update the homepage's Rust row.`);
 
+  // The hero's code. main.ts's lines are the ones that name the imported query, so a change to how the
+  // docs call it reaches the hero with no edit here.
+  const heroSql = intro.node.value.replace(/^(?:--[^\n]*\n)+/, '').replace(/\n$/, '');
+  const calls = ts.split('\n').filter((l) => /\bgetAuthor\b/.test(l));
+  if (calls.length !== 2) throw new Error(`lib/home-examples.ts: ${INTRO}'s main.ts names getAuthor on ${calls.length} lines, not on an import and a call; update the homepage's hero.`);
+  const heroTs = calls.join('\n\n');
+  const breakAt = (code: string, at: RegExp, to: string) => {
+    const broken = code.replace(at, to);
+    if (broken === code) throw new Error(`lib/home-examples.ts: the hero's code has nothing to break at ${at} for a phone; update the homepage's hero.`);
+    return broken;
+  };
+  const heroCode = (sql: string, tsCode: string): HeroCode => ({
+    sql: statement(sql, pageTables.postgres ?? new Map<string, string>()).sql,
+    ts: lines(tsCode, 'ts'),
+    rs: lines(`let author = reylo::query!("\n${sql.replace(/^/gm, '    ')}\n", id = 1).run(&pool).await?;`, 'rust'),
+  });
+  const hero = {
+    wide: heroCode(heroSql, heroTs),
+    narrow: heroCode(breakAt(heroSql, /^(select u\.id, u\.name,) /, '$1\n  '), breakAt(heroTs, /^(const author =) /m, '$1\n  ')),
+    type: lines(`const author: ${formatType(resultType(row, cardinality), 44)}`, 'ts'),
+    rsType: lines(heroRsType, 'rust'),
+  };
+
   // The edit an agent makes: `u.email` added to the select list, and the type it then gives in
   // TypeScript and Rust, from the schema's note on the column (`email text unique -- email: string | null`).
   const introSql = intro.node.value.replace(/^(?:--[^\n]*\n)+/, '').replace(/\n$/, '');
@@ -279,38 +304,9 @@ export async function buildHomeData(site = process.cwd(), modules: Modules = rea
     return { name, dialect, ts: lines(code, 'ts') };
   });
 
-  // Beat 01's Reylo Engine overview card preview: the Inference section's unique-key lookup on
-  // Postgres, rendered as a 3-line preview for TypeScript and Rust from its real captured types.
-  const lookup = examples.find((e) => e.id === 'unique-keys')?.variants.postgres;
-  const lookupRust = lookup?.rust && !('error' in lookup.rust) ? lookup.rust : undefined;
-  if (!lookup || !lookupRust) throw new Error(`lib/home-examples.ts: no Postgres types for the unique-keys card in ${SECTION}; run \`nub run capture\` in site/.`);
-  const text = (code: Line[]) => code.map((line) => line.map(([t]) => t).join('')).join('\n');
-  const rowFields = /^Option<\{ (.*) \}>$/.exec(text(lookupRust.returns))?.[1];
-  if (!rowFields) throw new Error(`lib/home-examples.ts: the unique-keys card's Rust result is no longer \`Option<{ … }>\`; update the homepage's card.`);
-  if (!/\{ email: &'a str \}/.test(text(lookupRust.params ?? []))) throw new Error(`lib/home-examples.ts: the unique-keys card's Rust parameter is no longer \`email: &str\`; update the homepage's card.`);
-  const module = lookup.file.replace(/\.sql$/, '');
-  const overview = {
-    ts: lines(
-      [
-        `import getUser from "./${lookup.file}";`,
-        'const user = await getUser.run(db, { email });',
-        `// ^? ${text(lookup.returns)}`,
-      ].join('\n'),
-      'ts',
-    ),
-    rs: lines(
-      [
-        `let user = ${module}::Query { email }`,
-        '    .run(&pool).await?;',
-        `// ^? Option<{ ${rowFields} }>`,
-      ].join('\n'),
-      'rust',
-    ),
-  };
-
   const data: HomeData = {
     examples,
-    overview,
+    hero,
     edit,
     error,
     drivers,
@@ -322,7 +318,6 @@ export async function buildHomeData(site = process.cwd(), modules: Modules = rea
       rs: lines(rs, 'rust'),
       completion,
       heroRs: lines(heroRs, 'rust'),
-      heroRsType: lines(heroRsType, 'rust'),
       rowRs: lines(rowRs, 'rust'),
     },
   };
