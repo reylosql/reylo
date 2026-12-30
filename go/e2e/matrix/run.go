@@ -194,7 +194,11 @@ func (d *Dialect) check(t *testing.T, conn Conn, mode string, e Entry, r *result
 		}
 		v := row.FieldByName("V")
 		if p.Write == "" {
-			if err := d.document(ctx, conn, c, p, id, v); err != nil {
+			check := func() error { return d.document(ctx, conn, c, p, id, v) }
+			if p.Want == "" {
+				check = func() error { return nulls(row) }
+			}
+			if err := check(); err != nil {
 				wrong("%v", err)
 				continue
 			}
@@ -222,7 +226,7 @@ func (d *Dialect) check(t *testing.T, conn Conn, mode string, e Entry, r *result
 		}
 		n, err := run(ctx, e.Write, conn.DB, func(q reflect.Value) error { return give(q, id, v, row) })
 		if errors.Is(err, errNull) {
-			// The value holds a null where a parameter's type has none.
+			wrong("it holds a null, which its parameter takes none of")
 			continue
 		}
 		if errors.As(err, new(typeError)) {
@@ -424,6 +428,39 @@ func put(dst, v reflect.Value) error {
 		dst.Set(v.Convert(dst.Type()))
 	default:
 		return typeError{v.Type(), dst.Type()}
+	}
+	return nil
+}
+
+// nulls says how a row's lists differ from x and a null, in v, and from a null and x, in w: of one dimension, or both
+// in v as two.
+func nulls(row reflect.Value) error {
+	var elements []reflect.Value
+	for _, name := range []string{"V", "W"} {
+		list := reflect.Indirect(row.FieldByName(name))
+		if list.IsValid() && list.Kind() == reflect.Struct {
+			if dims := list.FieldByName("Dims"); dims.Len() != 2 {
+				return fmt.Errorf("%v has not two dimensions", list)
+			}
+			list = list.FieldByName("Elements")
+		}
+		if list.IsValid() && list.Kind() == reflect.Slice {
+			for i := range list.Len() {
+				elements = append(elements, list.Index(i))
+			}
+		}
+	}
+	null := func(v reflect.Value) bool {
+		return (v.Kind() == reflect.Pointer || v.Kind() == reflect.Slice || v.Kind() == reflect.Map) && v.IsNil()
+	}
+	x := row.FieldByName("X")
+	if len(elements) != 4 || !null(elements[1]) || !null(elements[2]) {
+		return fmt.Errorf("read %v, not %v, two nulls and it again", elements, x)
+	}
+	for _, e := range []reflect.Value{elements[0], elements[3]} {
+		if one, x := fmt.Sprintf("%+v", reflect.Indirect(e)), fmt.Sprintf("%+v", reflect.Indirect(x)); null(e) || one != x {
+			return fmt.Errorf("read %s, not %s", one, x)
+		}
 	}
 	return nil
 }

@@ -46,7 +46,7 @@ func newPkg(name string, t target) *pkg {
 	} else {
 		shared = append(shared, "ErrTooManyRows", "reyloExactlyOne", "reyloCollect", "reyloCloseRows")
 	}
-	shared = append(shared, "reyloParam", "reyloMaps", "reyloUnwritten", "reyloComposites", "reyloComposite", "reyloRow", "reyloDatabase", "reyloType", "reyloAt", "reyloColumn", "reyloTypesSQL", "reyloReader", "reyloKey", "reyloAsk", "reyloBuilt", "reyloMember", "reyloObject", "reyloObjects", "reyloNewDocument", "reyloInvalid", "reyloMoneyText", "reyloCents", "reyloClockForm")
+	shared = append(shared, "reyloParam", "reyloMaps", "reyloUnwritten", "reyloComposites", "reyloComposite", "reyloDatabase", "reyloType", "reyloAt", "reyloColumn", "reyloTypesSQL", "reyloReader", "reyloKey", "reyloAsk", "reyloBuilt", "reyloMember", "reyloObject", "reyloObjects", "reyloNewDocument", "reyloInvalid", "reyloMoneyText", "reyloCents", "reyloClockForm")
 	for h := range helpers {
 		shared = append(shared, h)
 	}

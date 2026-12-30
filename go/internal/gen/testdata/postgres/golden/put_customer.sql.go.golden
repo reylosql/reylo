@@ -9,16 +9,27 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-const putCustomerSQL = `insert into customers select ($1::customers).*`
+const putCustomerSQL = `insert into customers select (input.customer).* from (SELECT "reylo.r"."customer" FROM json_to_record(CASE WHEN TRUE THEN $1::json ELSE to_json(ROW(((NULL::customers)."id"), (((NULL::customers)."home")."street"), (((NULL::customers)."home")."zip"), (((NULL::customers)."home")."moods"), ((((NULL::customers)."home")."at")."lat"), ((((NULL::customers)."home")."at")."lng"), (((NULL::customers)."home")."seen"), (((NULL::customers)."home")."since"), (((NULL::customers)."home")."balance"), (((NULL::customers)."home")."photo"), (((NULL::customers)."home")."meta"), (((NULL::customers)."home")."notes"), (((NULL::customers)."home")."ref"), (((NULL::customers)."home")."stay"), (((NULL::customers)."home")."ip"), (((NULL::customers)."home")."visits"), (((NULL::customers)."home")."mac"), (((NULL::customers)."home")."checked"), ((NULL::customers)."other"), ((NULL::customers)."past"), ((NULL::customers)."moods"), ((NULL::customers)."wishes"), ((NULL::customers)."embedding"), ((NULL::customers)."half"), ((NULL::customers)."docs"), ((NULL::customers)."stays"), ((NULL::customers)."mac"), ((NULL::customers)."macs"), ((NULL::customers)."emails"))) END) AS "reylo.r"("customer" customers) WHERE ROW("reylo.r"."customer") IS NOT NULL) AS input`
 
 // PutCustomerQuery is the statement in put_customer.sql, with its parameters.
 type PutCustomerQuery struct {
-	Customer Customers
+	Input PutCustomerInput
+}
+
+// PutCustomerInput is the object in the parameter :input.
+type PutCustomerInput struct {
+	Customer Customers `json:"customer"`
+}
+
+func (r PutCustomerInput) reyloMembers() []reyloMember {
+	return []reyloMember{
+		{name: "customer", value: reyloObjectOf[Customers](r.Customer)},
+	}
 }
 
 // Run runs the statement and returns the number of rows it changed.
 func (q PutCustomerQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	tag, err := db.Exec(ctx, putCustomerSQL, reyloRows{"public.customers"}, reyloRow{"put_customer.sql: parameter :customer", reyloArg(q.Customer, reyloWriteComposite[Customers]), []string{"public.customers"}})
+	tag, err := db.Exec(ctx, putCustomerSQL, reyloNamed("put_customer.sql: parameter :input", reyloRowArg(&q.Input)))
 	if err != nil {
 		return 0, err
 	}
@@ -29,7 +40,7 @@ func (q PutCustomerQuery) Run(ctx context.Context, db DBTX) (int64, error) {
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q PutCustomerQuery) Queue(b *pgx.Batch) *Queued[int64] {
 	r := new(Queued[int64])
-	b.Queue(putCustomerSQL, reyloRows{"public.customers"}, reyloRow{"put_customer.sql: parameter :customer", reyloArg(q.Customer, reyloWriteComposite[Customers]), []string{"public.customers"}}).Exec(func(tag pgconn.CommandTag) error {
+	b.Queue(putCustomerSQL, reyloNamed("put_customer.sql: parameter :input", reyloRowArg(&q.Input))).Exec(func(tag pgconn.CommandTag) error {
 		r.value, r.done = tag.RowsAffected(), true
 		return nil
 	})

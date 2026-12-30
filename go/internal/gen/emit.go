@@ -144,7 +144,7 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 	if p.target == pgx {
 		// What asks the connection something before the statement runs on it.
 		asks := ""
-		if rows := compositesIn(slices.Concat(q.desc.Params, slots)...); len(rows) > 0 {
+		if rows := compositesIn(slots...); len(rows) > 0 {
 			asks = "reyloRows{" + quoted(rows) + "}"
 		}
 		if slices.ContainsFunc(q.desc.Params, p.holdsMoney) {
@@ -479,10 +479,6 @@ func (m *mapper) named(s Slot, goType, field, arg string) string {
 	if v := valid(goType, field); v != "" {
 		m.pkg.uses["reyloNotNull"] = true
 		arg = fmt.Sprintf("reyloNotNull(%s, %s)", v, arg)
-	}
-	if labels := compositesIn(s); m.pkg.target == pgx && len(labels) > 0 {
-		// Told which composite types it holds, whose fields the database is asked for before it is sent.
-		return fmt.Sprintf("reyloRow{%s, %s, []string{%s}}", where, arg, quoted(labels))
 	}
 	if writer, _, ok := strings.Cut(arg, "("); ok && refuses(writer) {
 		m.pkg.uses["reyloNamed"] = true

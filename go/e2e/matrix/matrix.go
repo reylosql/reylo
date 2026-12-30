@@ -21,7 +21,7 @@ type Case struct {
 }
 
 // Place is a place a value can be: a statement that returns it as v, and one that stores the v it is given, or
-// none for a JSON document.
+// none for a JSON document and for lists that hold a null, which no parameter takes.
 type Place struct {
 	Name, Read, Write string
 	Want              string // the column of in_ that Read returns, or the document
@@ -103,6 +103,16 @@ func plainRow(_ Case, v string, null bool) string {
 }
 
 func written(_ Case, v string) string { return v }
+
+// quoted is a value's text as Postgres's SQL has it.
+func quoted(c Case, v string) string {
+	v = "'" + strings.ReplaceAll(v, "'", "''") + "'"
+	if c.Type == "money" {
+		// Its text is read in the session's lc_monetary.
+		v += "::numeric"
+	}
+	return v + "::" + c.Type
+}
 
 const (
 	shopspring = "github.com/shopspring/decimal.Decimal"
@@ -218,19 +228,14 @@ create extension if not exists citext;
 		{"exact", map[string]string{"decimal": "string", "date": pgtype + "Date", "datetime": pgtype + "Timestamp"}, ""},
 		{"nested", nil, "allow_nested_arrays: true\n"},
 	},
-	Literal: func(c Case, v string) string {
-		v = "'" + strings.ReplaceAll(v, "'", "''") + "'"
-		if c.Type == "money" {
-			// Its text is read in the session's lc_monetary.
-			v += "::numeric"
-		}
-		return v + "::" + c.Type
-	},
+	Literal: quoted,
 	Columns: func(c Case) string {
 		return fmt.Sprintf(", a %s[] not null, d %[1]s[] not null, c r_%s not null, ca r_%[2]s[] not null", c.Type, c.Name)
 	},
 	Row: func(c Case, v string, null bool) string {
-		return fmt.Sprintf("%s, array[%s,%[2]s]::%s[], array[array[%[2]s,%[2]s],array[%[2]s,null]]::%[3]s[], row(%[2]s, array[%[2]s,null]::%[3]s[], null)::r_%s, array[row(%[2]s, null, 1)::r_%[4]s, null]::r_%[4]s[]", plainRow(c, v, null), v, c.Type, c.Name)
+		// Beside its first value, so that an order changed is seen.
+		first := quoted(c, c.Values[0])
+		return fmt.Sprintf("%s, array[%s,%s]::%s[], array[array[%[2]s,%[3]s],array[%[3]s,%[2]s]]::%[4]s[], row(%[2]s, array[%[2]s,null]::%[4]s[], null)::r_%s, array[row(%[2]s, null, 1), row(%[3]s, array[null,%[2]s]::%[4]s[], 2)]::r_%[5]s[]", plainRow(c, v, null), v, first, c.Type, c.Name)
 	},
 	Text: func(_ Case, column string) string { return "(" + column + ")::text" },
 	Places: func(c Case) []Place {
@@ -243,11 +248,13 @@ create extension if not exists citext;
 			{"nullable", read("w"), fmt.Sprintf("insert into out_%s (id, v) values (:id, :v)", n), "w", "out_" + n + ".v", ""},
 			{"array", read("a"), fmt.Sprintf("insert into out_%s (id, a) values (:id, :v)", n), "a", "out_" + n + ".a", ""},
 			{"dimensions", read("d"), fmt.Sprintf("insert into out_%s (id, d) values (:id, :v)", n), "d", "out_" + n + ".d", "nested"},
-			{"built", read("array[array[v,v],array[v,null]]"), fmt.Sprintf("insert into out_%s (id, d) values (:id, :v)", n), "d", "out_" + n + ".d", "nested"},
+			{"built", read("array[a, array[a[2], a[1]]]"), fmt.Sprintf("insert into out_%s (id, d) values (:id, :v)", n), "d", "out_" + n + ".d", "nested"},
+			{"nulls", fmt.Sprintf("select id, v as x, array[v,null] as v, array[null,v] as w from in_%s where id = :id", n), "", "", "", ""},
+			{"nulldimensions", fmt.Sprintf("select id, v as x, array[array[v,null],array[null,v]] as v, null as w from in_%s where id = :id", n), "", "", "", "nested"},
 			{"empty", read("a[9:9]"), fmt.Sprintf("insert into out_%s (id, a) values (:id, :v)", n), "a[9:9]", "out_" + n + ".a", ""},
 			{"rowscomposites", read("ca"), fmt.Sprintf("insert into out_%s (id, ca) select p.id, p.v from :p::rows(id int not null, v r_%[1]s[]) p", n), "ca", "out_" + n + ".ca", ""},
-			{"composite", read("c"), fmt.Sprintf("insert into out_%s (id, c) values (:id, :v)", n), "c", "out_" + n + ".c", ""},
-			{"composites", read("ca"), fmt.Sprintf("insert into out_%s (id, ca) values (:id, :v)", n), "ca", "out_" + n + ".ca", ""},
+			{"composite", read("c"), fmt.Sprintf("insert into out_%s (id, c) select p.id, p.v from :p::row(id int not null, v r_%[1]s) p", n), "c", "out_" + n + ".c", ""},
+			{"composites", read("ca"), fmt.Sprintf("insert into out_%s (id, ca) select p.id, p.v from :p::row(id int not null, v r_%[1]s[]) p", n), "ca", "out_" + n + ".ca", ""},
 			{"row", read("v"), fmt.Sprintf("insert into nn_%s (id, v) select :id::int, p.v from :p::row(v %s not null) p", n, c.Type), "v", "nn_" + n + ".v", ""},
 			{"rows", fmt.Sprintf("select id, w as v, a from %s where id = :id", in), fmt.Sprintf("insert into out_%s (id, v, a) select p.id, p.v, p.a from :p::rows(id int not null, v %s, a %[2]s[]) p", n, c.Type), "row(w, a)", "out_" + n + ".row(v, a)", ""},
 			{"json", read("json_build_object('x', v, 'y', a, 'n', null::int)"), "", "json_build_object('x', v, 'y', a, 'n', null::int)", "", ""},

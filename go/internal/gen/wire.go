@@ -77,7 +77,7 @@ func isVector(t *Type) bool {
 	if t.Kind != "array" {
 		return false
 	}
-	_, bare := unqualified(t.Label)
+	bare := unqualified(t.Label)
 	domain := listDomain(t) && bare != "sparsevec" && t.Element.Type.Kind == "float" && t.Element.Type.MantissaBits <= 23
 	return bare == "vector" || bare == "halfvec" || domain
 }
@@ -85,8 +85,8 @@ func isVector(t *Type) bool {
 // listDomain says whether t is a domain whose values are lists that hold no null, by its label: an array's own
 // starts with an underscore.
 func listDomain(t *Type) bool {
-	schema, bare := unqualified(t.Label)
-	return t.Kind == "array" && schema != "" && !strings.HasPrefix(bare, "_") && t.Element != nil && !t.Element.Nullable && t.Element.Type != nil
+	bare := unqualified(t.Label)
+	return t.Kind == "array" && bare != t.Label && !strings.HasPrefix(bare, "_") && t.Element != nil && !t.Element.Nullable && t.Element.Type != nil
 }
 
 // either is what t may be, as a parameter of its own that is a domain over a vector, or a bit string, of no size, or
@@ -137,18 +137,12 @@ func compositeIn(t *Type) *Type {
 	return t
 }
 
-// compositesIn are the labels of the composite types slots hold, a row parameter's members among them,
-// sorted. One inside another isn't among them.
+// compositesIn are the labels of the composite types slots hold, sorted. One inside another isn't among them.
 func compositesIn(slots ...Slot) []string {
 	var labels []string
 	for _, s := range slots {
-		switch t := compositeIn(s.Type); {
-		case t != nil:
+		if t := compositeIn(s.Type); t != nil {
 			labels = append(labels, t.Label)
-		case s.Type != nil && s.Type.Kind == "struct":
-			labels = append(labels, compositesIn(s.Type.Fields...)...)
-		case s.Type != nil && s.Type.Kind == "array" && s.Type.Element != nil:
-			labels = append(labels, compositesIn(*s.Type.Element)...)
 		}
 	}
 	slices.Sort(labels)
@@ -158,11 +152,10 @@ func compositesIn(slots ...Slot) []string {
 // rowTypes declares what reylo.go knows of each composite type the package uses.
 func rowTypes(p *pkg) string {
 	var b strings.Builder
-	b.WriteString("// reyloComposites are the composite types this package uses, as the database it was generated on has\n// them: each one's schema and name, its fields in order, and those that hold another.\nvar reyloComposites = map[string]reyloComposite{\n")
+	b.WriteString("// reyloComposites are the composite types this package uses, as the database it was generated on has\n// them: each one's name, its fields in order, and those that hold another.\nvar reyloComposites = map[string]reyloComposite{\n")
 	for _, name := range slices.Sorted(maps.Keys(p.composites)) {
 		c := p.composites[name]
-		schema, bare := unqualified(c.label)
-		fmt.Fprintf(&b, "\t%q: {%q, %q, []string{", c.label, schema, bare)
+		fmt.Fprintf(&b, "\t%q: {%q, []string{", c.label, unqualified(c.label))
 		for i, f := range c.fields {
 			if i > 0 {
 				b.WriteString(", ")
@@ -187,20 +180,19 @@ func rowTypes(p *pkg) string {
 	return b.String()
 }
 
-var qualified = regexp.MustCompile(`^(?:"((?:[^"]|"")*)"|([^."]*))\.(?:"((?:[^"]|"")*)"|(.*))$`)
+var qualified = regexp.MustCompile(`^(?:"(?:[^"]|"")*"|[^."]*)\.(?:"((?:[^"]|"")*)"|(.*))$`)
 
-// unqualified is a type's schema and its name as the catalog has them, from its label, which quotes one
-// that needs it.
-func unqualified(label string) (schema, name string) {
+// unqualified is a type's name as the catalog has it, from its label, which quotes one that needs it.
+func unqualified(label string) string {
 	m := qualified.FindStringSubmatch(label)
 	if m == nil {
-		return "", label
+		return label
 	}
-	return strings.ReplaceAll(m[1], `""`, `"`) + m[2], strings.ReplaceAll(m[3], `""`, `"`) + m[4]
+	return strings.ReplaceAll(m[1], `""`, `"`) + m[2]
 }
 
 // compositeType declares a struct for a composite type or a table's row in reylo.go, named after it as an
-// enum is, with the methods that read and write it. Every field of one may be null: a value of a table's
+// enum is, with the method that reads it. Every field of one may be null: a value of a table's
 // row type that is in no table keeps to none of its constraints.
 func (m *mapper) compositeType(t *Type, at place) (string, error) {
 	if t.Label == "record" {
@@ -220,7 +212,7 @@ func (m *mapper) compositeType(t *Type, at place) (string, error) {
 	defer func() { m.file.imports = imports }()
 	// A field is the same type in a parameter as in a column, so that a value read goes back in.
 	at.param, at.member = false, false
-	var fields, read, write strings.Builder
+	var fields, read strings.Builder
 	seen := map[string]string{}
 	c := &composite{label: t.Label, inner: map[string]string{}}
 	for _, f := range t.Fields {
@@ -251,12 +243,11 @@ func (m *mapper) compositeType(t *Type, at place) (string, error) {
 		}
 		fmt.Fprintf(&fields, "\t%s %s %s\n", field, ft, tag)
 		fmt.Fprintf(&read, "\t\treyloField(%q, &v.%s, %s),\n", f.Name, field, m.readAs(f.Type, ft, fmt.Sprintf("at.field(%q)", f.Name)))
-		fmt.Fprintf(&write, "\t\treyloPart(%q, v.%s, %s),\n", f.Name, field, m.writeAs(f.Type, ft))
 	}
-	for _, h := range []string{"reyloReadRecord", "reyloWriteRecord", "reyloField", "reyloPart", "reyloRows"} {
+	for _, h := range []string{"reyloReadRecord", "reyloField", "reyloRows"} {
 		m.pkg.uses[h] = true
 	}
-	c.decl = fmt.Sprintf("// %s is the composite %[6]s.\ntype %[1]s struct {\n%[3]s}\n\nfunc (v *%[1]s) reyloRead(at reyloAt, format int16, src []byte) error {\n\treturn reyloReadRecord(%[2]q, at, format, src,\n%[4]s\t)\n}\n\nfunc (v %[1]s) reyloWrite() (*string, error) {\n\treturn reyloWriteRecord(\n%[5]s\t)\n}\n", goName, t.Label, &fields, &read, &write, oneLine(t.Label))
+	c.decl = fmt.Sprintf("// %s is the composite %[5]s.\ntype %[1]s struct {\n%[3]s}\n\nfunc (v *%[1]s) reyloRead(at reyloAt, format int16, src []byte) error {\n\treturn reyloReadRecord(%[2]q, at, format, src,\n%[4]s\t)\n}\n", goName, t.Label, &fields, &read, oneLine(t.Label))
 	m.pkg.composites[goName] = c
 	return goName, nil
 }
@@ -293,7 +284,7 @@ func (m *mapper) readAs(t *Type, typ, at string) string {
 // writeAs is the writer of a value of t from typ as the text Postgres reads, nil for a null.
 func (m *mapper) writeAs(t *Type, typ string) string {
 	return m.wire(t, typ, "", "reyloTextOf", map[string]string{
-		"null": "reyloOrNull", "geometry": "reyloWriteGeometry", "joined": "reyloWriteJoined", "array": "reyloWriteArray", "hstore": "reyloWriteHstore", "vector": "reyloWriteVector", "composite": "reyloWriteComposite", "json": "reyloWriteJSON", "interval": "reyloWriteInterval", "civil": "reyloWriteCivil", "money": "reyloWriteMoney", "range": "reyloWriteRange", "multirange": "reyloWriteMultirange", "list": "reyloWriteList",
+		"null": "reyloOrNull", "geometry": "reyloWriteGeometry", "joined": "reyloWriteJoined", "array": "reyloWriteArray", "hstore": "reyloWriteHstore", "vector": "reyloWriteVector", "json": "reyloWriteJSON", "interval": "reyloWriteInterval", "civil": "reyloWriteCivil", "money": "reyloWriteMoney", "range": "reyloWriteRange", "multirange": "reyloWriteMultirange", "list": "reyloWriteList",
 	})
 }
 

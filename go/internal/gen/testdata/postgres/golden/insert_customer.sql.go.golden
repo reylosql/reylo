@@ -14,14 +14,12 @@ import (
 )
 
 const insertCustomerSQL = `insert into customers (id, home, other, past, moods, wishes, embedding, half, docs, stays, mac, macs, emails)
-values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`
+select $1, input.home, input.other, input.past, $2, $3, $4, $5, $6, $7, $8, $9, $10
+from (SELECT "reylo.r"."home", "reylo.r"."other", "reylo.r"."past" FROM json_to_record(CASE WHEN TRUE THEN $11::json ELSE to_json(ROW(((NULL::address)."street"), ((NULL::address)."zip"), ((NULL::address)."moods"), (((NULL::address)."at")."lat"), (((NULL::address)."at")."lng"), ((NULL::address)."seen"), ((NULL::address)."since"), ((NULL::address)."balance"), ((NULL::address)."photo"), ((NULL::address)."meta"), ((NULL::address)."notes"), ((NULL::address)."ref"), ((NULL::address)."stay"), ((NULL::address)."ip"), ((NULL::address)."visits"), ((NULL::address)."mac"), ((NULL::address)."checked"))) END) AS "reylo.r"("home" address, "other" address, "past" address[]) WHERE ROW("reylo.r"."home", "reylo.r"."past") IS NOT NULL) AS input`
 
 // InsertCustomerQuery is the statement in insert_customer.sql, with its parameters.
 type InsertCustomerQuery struct {
 	ID        int64
-	Home      Address
-	Other     *Address
-	Past      []Address
 	Moods     []Mood
 	Wishes    []Mood
 	Embedding []float32
@@ -31,11 +29,27 @@ type InsertCustomerQuery struct {
 	Mac       *net.HardwareAddr
 	Macs      []net.HardwareAddr
 	Emails    []string
+	Input     InsertCustomerInput
+}
+
+// InsertCustomerInput is the object in the parameter :input.
+type InsertCustomerInput struct {
+	Home  Address   `json:"home"`
+	Other *Address  `json:"other"`
+	Past  []Address `json:"past"`
+}
+
+func (r InsertCustomerInput) reyloMembers() []reyloMember {
+	return []reyloMember{
+		{name: "home", value: reyloObjectOf[Address](r.Home)},
+		{name: "other", value: reyloObjectOrNull(reyloObjectOf[Address])(r.Other), null: true},
+		{name: "past", value: reyloObjectsOf(reyloObjectOf[Address])(reyloOrEmpty(r.Past))},
+	}
 }
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertCustomerQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	tag, err := db.Exec(ctx, insertCustomerSQL, reyloRows{"public.address"}, q.ID, reyloRow{"insert_customer.sql: parameter :home", reyloArg(q.Home, reyloWriteComposite[Address]), []string{"public.address"}}, reyloRow{"insert_customer.sql: parameter :other", reyloArg(q.Other, reyloOrNull(reyloWriteComposite[Address])), []string{"public.address"}}, reyloRow{"insert_customer.sql: parameter :past", reyloArg(reyloOrEmpty(q.Past), reyloWriteList(reyloWriteComposite[Address])), []string{"public.address"}}, reyloNamed("insert_customer.sql: parameter :moods", reyloArg(reyloOrEmpty(q.Moods), reyloWriteList(reyloTextOf[Mood]("text")))), reyloNamed("insert_customer.sql: parameter :wishes", reyloArg(q.Wishes, reyloWriteList(reyloTextOf[Mood]("text")))), reyloNamed("insert_customer.sql: parameter :embedding", reyloArg(reyloOrEmpty(q.Embedding), reyloWriteVector)), reyloNamed("insert_customer.sql: parameter :half", reyloArg(q.Half, reyloWriteVector)), reyloNamed("insert_customer.sql: parameter :docs", reyloNoNulls(slices.IndexFunc(q.Docs, func(v json.RawMessage) bool { return v == nil }), reyloArg(reyloOrEmpty(q.Docs), reyloWriteList(reyloWriteJSON[json.RawMessage])))), reyloNamed("insert_customer.sql: parameter :stays", reyloNoNulls(slices.IndexFunc(q.Stays, func(v pgtype.Interval) bool { return !v.Valid }), reyloArg(reyloOrEmpty(q.Stays), reyloWriteList(reyloWriteInterval)))), reyloNamed("insert_customer.sql: parameter :mac", reyloArg(q.Mac, reyloTextOf[*net.HardwareAddr]("macaddr"))), reyloNamed("insert_customer.sql: parameter :macs", reyloNoNulls(slices.IndexFunc(q.Macs, func(v net.HardwareAddr) bool { return v == nil }), reyloArg(q.Macs, reyloWriteList(reyloTextOf[net.HardwareAddr]("macaddr8"))))), reyloNamed("insert_customer.sql: parameter :emails", reyloArg(reyloOrEmpty(q.Emails), reyloWriteList(reyloTextOf[string]("text")))))
+	tag, err := db.Exec(ctx, insertCustomerSQL, q.ID, reyloNamed("insert_customer.sql: parameter :moods", reyloArg(reyloOrEmpty(q.Moods), reyloWriteList(reyloTextOf[Mood]("text")))), reyloNamed("insert_customer.sql: parameter :wishes", reyloArg(q.Wishes, reyloWriteList(reyloTextOf[Mood]("text")))), reyloNamed("insert_customer.sql: parameter :embedding", reyloArg(reyloOrEmpty(q.Embedding), reyloWriteVector)), reyloNamed("insert_customer.sql: parameter :half", reyloArg(q.Half, reyloWriteVector)), reyloNamed("insert_customer.sql: parameter :docs", reyloNoNulls(slices.IndexFunc(q.Docs, func(v json.RawMessage) bool { return v == nil }), reyloArg(reyloOrEmpty(q.Docs), reyloWriteList(reyloWriteJSON[json.RawMessage])))), reyloNamed("insert_customer.sql: parameter :stays", reyloNoNulls(slices.IndexFunc(q.Stays, func(v pgtype.Interval) bool { return !v.Valid }), reyloArg(reyloOrEmpty(q.Stays), reyloWriteList(reyloWriteInterval)))), reyloNamed("insert_customer.sql: parameter :mac", reyloArg(q.Mac, reyloTextOf[*net.HardwareAddr]("macaddr"))), reyloNamed("insert_customer.sql: parameter :macs", reyloNoNulls(slices.IndexFunc(q.Macs, func(v net.HardwareAddr) bool { return v == nil }), reyloArg(q.Macs, reyloWriteList(reyloTextOf[net.HardwareAddr]("macaddr8"))))), reyloNamed("insert_customer.sql: parameter :emails", reyloArg(reyloOrEmpty(q.Emails), reyloWriteList(reyloTextOf[string]("text")))), reyloNamed("insert_customer.sql: parameter :input", reyloRowArg(&q.Input)))
 	if err != nil {
 		return 0, err
 	}
@@ -46,7 +60,7 @@ func (q InsertCustomerQuery) Run(ctx context.Context, db DBTX) (int64, error) {
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q InsertCustomerQuery) Queue(b *pgx.Batch) *Queued[int64] {
 	r := new(Queued[int64])
-	b.Queue(insertCustomerSQL, reyloRows{"public.address"}, q.ID, reyloRow{"insert_customer.sql: parameter :home", reyloArg(q.Home, reyloWriteComposite[Address]), []string{"public.address"}}, reyloRow{"insert_customer.sql: parameter :other", reyloArg(q.Other, reyloOrNull(reyloWriteComposite[Address])), []string{"public.address"}}, reyloRow{"insert_customer.sql: parameter :past", reyloArg(reyloOrEmpty(q.Past), reyloWriteList(reyloWriteComposite[Address])), []string{"public.address"}}, reyloNamed("insert_customer.sql: parameter :moods", reyloArg(reyloOrEmpty(q.Moods), reyloWriteList(reyloTextOf[Mood]("text")))), reyloNamed("insert_customer.sql: parameter :wishes", reyloArg(q.Wishes, reyloWriteList(reyloTextOf[Mood]("text")))), reyloNamed("insert_customer.sql: parameter :embedding", reyloArg(reyloOrEmpty(q.Embedding), reyloWriteVector)), reyloNamed("insert_customer.sql: parameter :half", reyloArg(q.Half, reyloWriteVector)), reyloNamed("insert_customer.sql: parameter :docs", reyloNoNulls(slices.IndexFunc(q.Docs, func(v json.RawMessage) bool { return v == nil }), reyloArg(reyloOrEmpty(q.Docs), reyloWriteList(reyloWriteJSON[json.RawMessage])))), reyloNamed("insert_customer.sql: parameter :stays", reyloNoNulls(slices.IndexFunc(q.Stays, func(v pgtype.Interval) bool { return !v.Valid }), reyloArg(reyloOrEmpty(q.Stays), reyloWriteList(reyloWriteInterval)))), reyloNamed("insert_customer.sql: parameter :mac", reyloArg(q.Mac, reyloTextOf[*net.HardwareAddr]("macaddr"))), reyloNamed("insert_customer.sql: parameter :macs", reyloNoNulls(slices.IndexFunc(q.Macs, func(v net.HardwareAddr) bool { return v == nil }), reyloArg(q.Macs, reyloWriteList(reyloTextOf[net.HardwareAddr]("macaddr8"))))), reyloNamed("insert_customer.sql: parameter :emails", reyloArg(reyloOrEmpty(q.Emails), reyloWriteList(reyloTextOf[string]("text"))))).Exec(func(tag pgconn.CommandTag) error {
+	b.Queue(insertCustomerSQL, q.ID, reyloNamed("insert_customer.sql: parameter :moods", reyloArg(reyloOrEmpty(q.Moods), reyloWriteList(reyloTextOf[Mood]("text")))), reyloNamed("insert_customer.sql: parameter :wishes", reyloArg(q.Wishes, reyloWriteList(reyloTextOf[Mood]("text")))), reyloNamed("insert_customer.sql: parameter :embedding", reyloArg(reyloOrEmpty(q.Embedding), reyloWriteVector)), reyloNamed("insert_customer.sql: parameter :half", reyloArg(q.Half, reyloWriteVector)), reyloNamed("insert_customer.sql: parameter :docs", reyloNoNulls(slices.IndexFunc(q.Docs, func(v json.RawMessage) bool { return v == nil }), reyloArg(reyloOrEmpty(q.Docs), reyloWriteList(reyloWriteJSON[json.RawMessage])))), reyloNamed("insert_customer.sql: parameter :stays", reyloNoNulls(slices.IndexFunc(q.Stays, func(v pgtype.Interval) bool { return !v.Valid }), reyloArg(reyloOrEmpty(q.Stays), reyloWriteList(reyloWriteInterval)))), reyloNamed("insert_customer.sql: parameter :mac", reyloArg(q.Mac, reyloTextOf[*net.HardwareAddr]("macaddr"))), reyloNamed("insert_customer.sql: parameter :macs", reyloNoNulls(slices.IndexFunc(q.Macs, func(v net.HardwareAddr) bool { return v == nil }), reyloArg(q.Macs, reyloWriteList(reyloTextOf[net.HardwareAddr]("macaddr8"))))), reyloNamed("insert_customer.sql: parameter :emails", reyloArg(reyloOrEmpty(q.Emails), reyloWriteList(reyloTextOf[string]("text")))), reyloNamed("insert_customer.sql: parameter :input", reyloRowArg(&q.Input))).Exec(func(tag pgconn.CommandTag) error {
 		r.value, r.done = tag.RowsAffected(), true
 		return nil
 	})

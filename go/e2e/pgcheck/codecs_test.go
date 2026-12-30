@@ -276,7 +276,7 @@ func TestExactComposite(t *testing.T) {
 	customers(t, func(t *testing.T, conn *pgx.Conn) {
 		ctx, nan := t.Context(), "NaN"
 		home := pgexact.Address{Balance: &nan, Since: &pgtype.Date{InfinityModifier: pgtype.Infinity, Valid: true}, Stay: &pgtype.Interval{Months: -1, Days: 2, Valid: true}}
-		if _, err := (pgexact.InsertCustomerQuery{ID: 1, Home: home, Moods: []pgexact.Mood{}, Embedding: []float32{1, 2, 3}}).Run(ctx, conn); err != nil {
+		if _, err := (pgexact.InsertCustomerQuery{ID: 1, Input: pgexact.InsertCustomerInput{Home: home}, Moods: []pgexact.Mood{}, Embedding: []float32{1, 2, 3}}).Run(ctx, conn); err != nil {
 			t.Fatal(err)
 		}
 		if r, err := (pgexact.GetCustomerQuery{ID: 1}).Run(ctx, conn); err != nil || *r.Home.Balance != nan || *r.Home.Since != *home.Since || *r.Home.Stay != *home.Stay {
