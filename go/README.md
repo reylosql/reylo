@@ -44,15 +44,28 @@ Beside each `get_user.sql`, a `get_user.sql.go` with:
 
 - With `go-pgx`, `Queue`, which adds the statement to a `*pgx.Batch` and returns its typed result once the batch's results are closed.
 
-And one `reylo.go` per package: `DBTX`, the enums the package's statements use, and what their code shares.
+And one `reylo.go` per package: `DBTX`, the enums and composite types the package's statements use, and what their code shares.
 
-When a normalized field name isn't exported, Reylo prefixes `X`, turning `姓名` into `X姓名`. The `json` tags on result columns, nested JSON fields and `row`/`rows` members keep the original keys, including a literal `-`. Generation stops if two names give the same Go field or if `encoding/json` can't represent a key in a tag, as with an empty key or one containing a comma, quote, backslash or backtick. Alias the affected column or rename the key.
+Types with the same name and shape in two statements are aliases of one Go type, so what one reads goes into another:
 
-A package is written whole, so a path to one `.sql` file writes its whole directory. A search with `/...` passes over the project's `reylo/` directory, whose schema and migrations are no queries. A `.sql.go` whose `.sql` file is gone is removed on the next run, and `reylo.go` once they all are. A file of either name that `reylo generate` didn't write is never replaced.
+```go
+posts, err := db.ListPostsQuery{}.Run(ctx, pool)
+similar, err := db.PostsByStatusQuery{Status: posts[0].Status}.Run(ctx, pool)
+```
+
+When a normalized field name isn't exported, Reylo prefixes `X`, turning `姓名` into `X姓名`. The `json` tags on result columns, nested JSON fields and `row`/`rows` members keep the original keys, including a literal `-`. Generation stops if two names give the same Go field or if `encoding/json` can't represent a key in a tag, as with an empty key or one containing a comma, quote, backslash or backtick. Alias the affected column or rename the key. An object whose JSON Schema allows other keys is `json.RawMessage` there instead.
+
+A package is written whole, so a path to one `.sql` file writes its whole directory:
+
+- **A search with `/...`** passes over the project's `reylo/` directory, which holds its schema and migrations.
+- **A `.sql` file whose name starts with `_` or `.`** is passed over, as Go passes over such a `.go` file.
+- **A `.sql` file named for a system**, such as `maintenance_windows.sql`, is written to `maintenance_windows_.sql.go`. Go would build `maintenance_windows.sql.go` on Windows alone.
+- **A `.sql.go` whose `.sql` file is gone** is removed on the next run, and `reylo.go` once they all are.
+- **A file `reylo generate` didn't write** is never replaced.
 
 ## Types
 
-A value that may be null is a pointer; a slice or raw JSON is nil for null, and a nil slice given for a parameter that takes no null binds as an empty one. A type with no Go mapping yet stops the run and says to cast it in the statement.
+A value that may be null is a pointer; a slice or raw JSON is nil for null, and a nil slice given for a parameter that takes no null binds as an empty one. A type with no Go mapping yet stops the run and says to cast it in the statement, as `during::text`. In `go-pgx` those are a bit string, a range, a geometric type, a full-text type, `money`, and a table's whole row, which `to_jsonb(u)` gives as a struct.
 
 | Database type | Go |
 | --- | --- |
@@ -68,12 +81,23 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 | `numeric`, `decimal`, `money` (SQL Server) | `pgtype.Numeric` on pgx, the exact text as a `string` on `database/sql` |
 | `interval` (Postgres) | `pgtype.Interval` |
 | `time` (MySQL) | `time.Duration` |
+| `time` (Postgres) | `pgtype.Time` |
+| `time` (SQL Server) | its text as a `string` |
 | `inet`, `cidr` (Postgres) | `netip.Prefix` |
+| `macaddr`, `macaddr8` (Postgres) | `net.HardwareAddr` |
 | an enum, a `CHECK` that lists values | a `string` type with a constant per value: a Postgres enum type's is declared once per package, a column's or JSON field's beside its statement |
 | `set` (MySQL) | a slice of a `string` type with a constant per member |
-| an array (Postgres) | a slice; a column's elements are pointers where they may be null |
-| JSON the statement builds, or a JSON column with a JSON Schema `CHECK` | the Go type of its schema, read with `encoding/json`: a struct per object that holds no keys but those it names |
-| JSON with no schema, and every JSON parameter | `json.RawMessage` |
+| an array (Postgres) | a slice, `[]UserRole` for an enum's; a column's elements are pointers where they may be null |
+| a composite type (Postgres) | a struct named after it, once per package, whose fields are nil where they're null |
+| `vector` (pgvector, MySQL), `halfvec` | `[]float32` |
+| JSON the statement builds, a JSON column with a JSON Schema `CHECK`, or a parameter for one | the Go type of its schema, read with `encoding/json`: a struct per object, with any keys its schema allows but doesn't name in an `AdditionalProperties` map |
+| JSON with no schema | `json.RawMessage` |
+
+An array of an enum type, a composite type and a vector need no `LoadTypes` or `RegisterType` from the program, and read the same where it does register them, pgvector-go's types included.
+
+- **`select *`** is read by each column's name, so a table with its columns in another order, or with one more, reads the same.
+- **A composite's fields** are read by position, the way Postgres sends them, so keep them in one order on every database. One with another number of fields than the generated struct is an error.
+- **A Postgres array of two or more dimensions** is an error when the row is read. Use `to_jsonb(tags)` to read one as JSON.
 
 Outside a `STRICT` table, a SQLite column is read as the type it's declared:
 
@@ -88,13 +112,39 @@ Outside a `STRICT` table, a SQLite column is read as the type it's declared:
 | `UUID` | `uuid.UUID`, from its text or its 16 bytes |
 | `NUMERIC`, `DECIMAL`, `JSON`, and any other name | an error that asks for a cast, such as `cast(price as real)` |
 
-A value the type can't hold is an error that names the column. A `check` on `typeof(…)` gives a column the type it names, as `string` for `'text'`.
+A value the type can't hold is an error that names the column. A `check` on `typeof(…)` settles a column whose declaration doesn't, as `check (typeof(price) = 'integer')` does for a `NUMERIC` one.
 
 A parameter for a date or a UUID needs a cast to what the column holds, since SQLite compares its text as written and each driver writes a `time.Time` its own way:
 
 ```sql
 select id from orders where placed_on >= cast(:since as text)
 ```
+
+### Choosing a type
+
+Under `go.codecs` in the project file, a family of values takes another Go type, named by its import path as `go doc` takes it:
+
+```yaml title=".reylo.yaml"
+go:
+  codecs:
+    decimal: github.com/shopspring/decimal.Decimal
+    uuid: uuid.UUID # the standard library's, with go 1.27 in go.mod
+```
+
+| Family | Instead of | Takes |
+| --- | --- | --- |
+| `decimal` | `pgtype.Numeric`, `string` | `github.com/shopspring/decimal.Decimal`, `string` |
+| `uuid` | `github.com/google/uuid.UUID` | `uuid.UUID` |
+| `date` | `time.Time` | `cloud.google.com/go/civil.Date`, `github.com/jackc/pgx/v5/pgtype.Date` |
+| `time` | `pgtype.Time`, `string` | `cloud.google.com/go/civil.Time` |
+| `datetime` | `time.Time` | `cloud.google.com/go/civil.DateTime`, `github.com/jackc/pgx/v5/pgtype.Timestamp` |
+| `instant` | `time.Time` | `github.com/jackc/pgx/v5/pgtype.Timestamptz` |
+| `duration` | `pgtype.Interval` | `time.Duration` |
+| `inet` | `net/netip.Prefix` | `net/netip.Addr` |
+
+A value the type can't hold is an error that names its column: a `NaN` in a `decimal.Decimal`, an interval of a month or a day in a `time.Duration`, an address with a network's prefix length in a `netip.Addr`, a SQLite time at an offset in a `civil.DateTime`. The `pgtype` types hold `infinity`, and only `go-pgx` takes them. An array's elements and a composite's fields take the type too. Inside JSON, only decimals and UUIDs do, where a `string` decimal is a `JSONDecimal`, a string type that reads Postgres's `"NaN"` as well as a number. On SQLite, a date column that isn't in a `STRICT` table and a `UUID` one take theirs.
+
+### Inside JSON
 
 Inside a JSON document, a value uses the JSON representation its database writes:
 
@@ -104,14 +154,16 @@ Inside a JSON document, a value uses the JSON representation its database writes
 - **Intervals and network addresses** stay `string`.
 - **Decimals on `database/sql`** and numbers that may be an integer or a float use `json.Number`. For example, a SQLite `BIGINT` column may hold a `REAL`.
 - **SQLite's `DATE`, `DATETIME`, `TIMESTAMP`, `BOOLEAN`, `UUID`, and `NUMERIC` columns** use `json.RawMessage`, since each may hold a number or text. Cast one in the statement to give it a type, as `cast(placed_on as text)` for a `string`.
+- **A JSON Schema's `integer`** uses `JSONInt`, an `int64` that also reads `1.0`, and its `number` uses `JSONFloat`, a `float64`, which rounds one of more than about 16 digits.
 - **Floats that may be NaN or infinite** use `JSONFloat`, which reads and writes Postgres's `"NaN"` and `"Infinity"`.
 - **Postgres `bytea`** uses `JSONBytes`, which reads and writes its `\x` hex.
 - **Binary members of `::row(…)` and `::rows(…)`** on MySQL and SQLite use `JSONBytes` too. A `[]byte` can be assigned to one directly.
+- **A MySQL `set` member** of `::row(…)` and `::rows(…)` uses `JSONSet`, a slice of the column's labels. A label the column doesn't have is an error before the statement runs.
+- **A key that may be absent** is nil, and is left out again when it's written back.
+- **A key that may be absent or null** uses `JSONOptional`. Its zero value leaves the key out, `Null: true` writes a null, and `Value` points to anything else, so a partial update can keep a column or clear it.
 - **Enums**, including Postgres enum columns, use a `string` type declared beside the statement. Each type is named after its key, such as `UserWithPostsRole`.
 
 Both `::row(…)` and `::rows(…)` parameters bind as JSON with these types. A nil value sends NULL when nullable, or omits a `?` key for its default. On MySQL, `go-sql` stops at those keys since omitting them needs per-call SQL.
-
-pgx reads an array of an enum type, a composite type, a bit string, a geometric type, `money` and an array of JSON documents only once the program registers them, so `go-pgx` stops at them and says to cast them in the statement.
 
 ## Drivers
 

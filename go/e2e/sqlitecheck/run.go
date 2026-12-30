@@ -12,9 +12,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+	stduuid "uuid"
 
+	"cloud.google.com/go/civil"
 	"github.com/google/uuid"
 
+	"github.com/reylosql/reylo/go/e2e/sqlitecodecs"
 	"github.com/reylosql/reylo/go/e2e/sqlitedb"
 )
 
@@ -66,7 +69,9 @@ func Run(t *testing.T, driver string) {
 			}
 		}
 	})
+	t.Run("checked dates", func(t *testing.T) { checkedDates(t, ctx, db) })
 	t.Run("ordinary table", func(t *testing.T) { orders(t, ctx, db) })
+	t.Run("chosen types", func(t *testing.T) { codedOrders(t, ctx, db) })
 	profiles, err := sqlitedb.InsertProfilesQuery{Profiles: []sqlitedb.InsertProfilesProfile{{X姓名: "Han", X: "dash"}}}.Run(ctx, db)
 	if err != nil || len(profiles) != 1 {
 		t.Fatalf("insert profiles: %v %v", profiles, err)
@@ -158,6 +163,7 @@ func Run(t *testing.T, driver string) {
 	if _, err := (sqlitedb.InsertUserQuery{Email: "a@x", Name: "dup", Role: "admin"}).Run(ctx, db); err == nil {
 		t.Fatal("a duplicate email inserted")
 	}
+	t.Run("select all", func(t *testing.T) { selectAll(t, ctx, db) })
 }
 
 // orders checks a table that isn't STRICT, whose columns are read as the types they are declared.
@@ -224,5 +230,85 @@ func orders(t *testing.T, ctx context.Context, db *sql.DB) {
 		if rows, err := (sqlitedb.PaidOrdersQuery{Paid: true, Code: "A1", Since: "2026-01-01"}).Run(ctx, db); err != nil || len(rows) != 1 || !rows[0].Latest.Equal(at) {
 			t.Fatalf("the latest of the times the driver wrote, %v: %v %v", at, rows, err)
 		}
+	}
+}
+
+// checkedDates checks columns a CHECK keeps to one kind of value: a date in text and a UUID in bytes are
+// what they are declared still.
+func checkedDates(t *testing.T, ctx context.Context, db *sql.DB) {
+	token := uuid.New()
+	if _, err := db.ExecContext(ctx, "delete from visits"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "insert into visits (day, token) values ('2026-01-02', ?), ('2026-12-29', null)", token[:]); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := sqlitedb.VisitDatesQuery{}.Run(ctx, db)
+	if err != nil || len(rows) != 2 || !rows[0].Day.Equal(time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)) || *rows[0].Token != token || rows[1].Token != nil || !rows[0].Latest.Equal(time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("visits %+v %v", rows, err)
+	}
+	if _, err := db.ExecContext(ctx, "update visits set day = 'someday'"); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := (sqlitedb.VisitDatesQuery{}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "visit_dates.sql: ") {
+		t.Errorf("a day that is none: %+v %v", rows, err)
+	}
+}
+
+// selectAll reads a select * on a table whose columns stand in another order than the one its code was
+// generated on, with one added.
+func selectAll(t *testing.T, ctx context.Context, db *sql.DB) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var id int64
+	var email, name string
+	if err := conn.QueryRowContext(ctx, "select id, email, name from users limit 1").Scan(&id, &email, &name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, "create temp table users as select 1 as added, name, bio, role, score, active, avatar, created_at, prefs, email, id from main.users"); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.ExecContext(ctx, "drop table temp.users")
+	r, err := (sqlitedb.GetUserQuery{ID: id}).Run(ctx, conn)
+	if err != nil || r.ID != id || r.Email != email || r.Name != name {
+		t.Fatalf("read %+v %v, want %d %s %s", r, err, id, email, name)
+	}
+}
+
+// codedOrders reads the same table as the Go types codecs.yaml names.
+func codedOrders(t *testing.T, ctx context.Context, db *sql.DB) {
+	id, shipped := stduuid.New(), "2026-01-02 03:04:05.5"
+	o, err := sqlitecodecs.InsertOrderQuery{Code: "C", Ref: id.String(), PlacedOn: "2026-01-02", ShippedAt: &shipped}.Run(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	date := civil.Date{Year: 2026, Month: 1, Day: 2}
+	r, err := sqlitecodecs.GetOrderQuery{ID: o.ID}.Run(ctx, db)
+	if err != nil || r.Ref != id || r.PlacedOn != date || *r.ShippedAt != (civil.DateTime{Date: date, Time: civil.Time{Hour: 3, Minute: 4, Second: 5, Nanosecond: 5e8}}) || r.UpdatedAt != nil {
+		t.Fatalf("order %+v %v", r, err)
+	}
+	if rows, err := (sqlitecodecs.PaidOrdersQuery{Code: "C", Since: date.String()}).Run(ctx, db); err != nil || len(rows) != 1 || rows[0].Latest != date {
+		t.Fatalf("paid orders %v %v", rows, err)
+	}
+	// Neither type holds an offset, which the driver may have moved the time to: midnight at one is its date.
+	for _, c := range []struct{ placed, shipped, wrong string }{
+		{"2026-01-02 00:00:00+05:00", "2026-01-02 03:04:05Z", ""}, {"2026-01-02 19:00:00-05:00", "2026-01-02 03:04:05", `"placed_on"`}, {"2026-01-02", "2026-01-02 03:04:05+05:00", `"shipped_at"`},
+	} {
+		if _, err := db.ExecContext(ctx, "update orders set placed_on = ?, shipped_at = ? where id = ?", c.placed, c.shipped, o.ID); err != nil {
+			t.Fatal(err)
+		}
+		r, err := (sqlitecodecs.GetOrderQuery{ID: o.ID}).Run(ctx, db)
+		if c.wrong == "" && (err != nil || r.PlacedOn != date || r.ShippedAt.Time != (civil.Time{Hour: 3, Minute: 4, Second: 5})) || c.wrong != "" && (err == nil || !strings.Contains(err.Error(), c.wrong) || !strings.Contains(err.Error(), "at an offset from UTC")) {
+			t.Errorf("%+v: %+v %v", c, r, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, "update orders set placed_on = 'someday' where id = ?", o.ID); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (sqlitecodecs.GetOrderQuery{ID: o.ID}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), `"placed_on"`) {
+		t.Errorf("a date that is none: %+v %v", r, err)
 	}
 }

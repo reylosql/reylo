@@ -223,7 +223,7 @@ fn exported(profile: &str) -> Result<Credentials, String> {
     let output = std::process::Command::new("aws").args(["configure", "export-credentials", "--format", "process", "--profile", profile]).output().map_err(|e| format!("the AWS CLI could not be run to read profile {profile}: {e}"))?;
     if !output.status.success() {
         let why = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("`aws configure export-credentials --profile {profile}` failed: {}", why.lines().next().unwrap_or("no message")));
+        return Err(format!("`aws configure export-credentials --profile {profile}` failed: {}", crate::project::command_error(&why).unwrap_or_else(|| "no message".into())));
     }
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|e| format!("the AWS CLI's credentials for profile {profile} are no JSON: {e}"))?;
     let text = |key: &str| value.get(key).and_then(|v| v.as_str()).map(String::from);

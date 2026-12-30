@@ -663,9 +663,8 @@ impl Project {
                 return Err(itself);
             }
             // Any other command's refusal is given whole, for the run outside this one to know its own by.
-            let lines = || stderr.lines().map(str::trim);
-            let refusal = lines().find(|l| l.contains(ENDLESS) || l.contains(TOO_DEEP)).map(|l| l.strip_suffix('.').unwrap_or(l).to_string());
-            let said = refusal.or_else(|| lines().find(|l| !l.is_empty()).map(|l| l.chars().take(300).collect())).map(|l| format!(": {l}")).unwrap_or_default();
+            let refusal = stderr.lines().map(str::trim).find(|l| l.contains(ENDLESS) || l.contains(TOO_DEEP)).map(|l| l.strip_suffix('.').unwrap_or(l).to_string());
+            let said = refusal.or_else(|| command_error(&stderr)).map(|l| format!(": {l}")).unwrap_or_default();
             return Err(format!("which {how}{said}"));
         }
         let value = String::from_utf8_lossy(&stdout).trim_end_matches(['\r', '\n']).to_string();
@@ -712,6 +711,35 @@ fn env_hint(root: &Path, package: &Path, file: &Path, env_files: &[PathBuf], nam
     }) else { return String::new() };
     let env: Vec<String> = env_files.iter().filter(|path| path.exists()).chain([&unread]).map(|path| shown(root, path)).collect();
     format!(" To read {}, set env: [{}] in {}.", shown(cwd, &unread), env.join(", "), shown(cwd, file))
+}
+
+/// Why a command failed, off its stderr: the first line that names an error, since a crash in Node,
+/// Bun or Python opens with where it happened, else the first line. One that says only that a
+/// command of its own failed gives way to what that command printed: the line after it where the
+/// script read that command's stderr, else the first. At most 300 characters, as a command can print
+/// a password. `commandError` in src/project.ts reads the same.
+pub(crate) fn command_error(stderr: &str) -> Option<String> {
+    let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+    let after = lines.iter().position(|l| error_said(l).is_some()).map_or(0, |at| at + 1);
+    let why = lines.iter().find(|l| error_said(l).is_some_and(|said| !said.starts_with("Command ") && !said.contains(" exit ")));
+    let why = why.or_else(|| lines.get(after).filter(|l| !l.starts_with(char::is_whitespace))).or(lines.first())?;
+    let line: String = why.trim().chars().take(300).collect();
+    let said = line.strip_suffix('.').unwrap_or(&line);
+    let hint = if said.contains("Unknown file extension \".sql\"") { ". Add --import reylo/register to the command" } else { "" };
+    Some(format!("{said}{hint}"))
+}
+
+/// What a line says after an error's name, a program's before it or not, where it opens with one:
+/// `TypeError [ERR_X]: …`, `ENOENT: …`, `psql:a.sql:1: ERROR: …`.
+fn error_said(line: &str) -> Option<&str> {
+    fn error(line: &str) -> Option<&str> {
+        let (name, said) = line.split_once(": ")?;
+        let name = name.split_once(" [").map_or(name, |(name, _)| name);
+        let code = name.len() > 1 && name.starts_with('E') && name.chars().all(|c| c.is_ascii_uppercase());
+        let named = ["Error", "error", "Exception"].iter().any(|e| name.ends_with(e)) && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'));
+        (code || named).then_some(said)
+    }
+    error(line).or_else(|| line.split_once(": ").filter(|(program, _)| !program.contains(char::is_whitespace)).and_then(|(_, rest)| error(rest)))
 }
 
 /// Runs a `$(command)` of the project file in `cwd` with `env` alone and its standard input empty:
