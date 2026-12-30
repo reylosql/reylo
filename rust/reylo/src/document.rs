@@ -810,11 +810,17 @@ mod postgres {
         numbers(text)?.try_into().ok()
     }
 
+    /// The points of a path's or a polygon's text, each made by `point`.
+    fn points<P>(text: &str, point: impl Fn(f64, f64) -> P) -> Option<Vec<P>> {
+        let numbers = numbers(text).filter(|numbers| numbers.len() % 2 == 0)?;
+        Some(numbers.chunks(2).map(|pair| point(pair[0], pair[1])).collect())
+    }
+
     /// Reads the types of `$types`, which has the fields of [`crate::pg_types`]'s.
     macro_rules! pg_values {
         ($driver:ident, $($types:tt)*) => {
             mod $driver {
-                use super::{all, cents, interval, numbers, Postgres, Ranged, Text};
+                use super::{all, cents, interval, numbers, points, Postgres, Ranged, Text};
                 use std::ops::Bound;
                 use $($types)*::{PgBox, PgCircle, PgCube, PgInterval, PgLSeg, PgLine, PgMoney, PgPath, PgPoint, PgPolygon, PgRange};
                 #[cfg(any(feature = "chrono", feature = "_time"))]
@@ -875,22 +881,17 @@ mod postgres {
                     }
                 }
 
-                fn points(text: &str) -> Option<Vec<PgPoint>> {
-                    let numbers = numbers(text).filter(|numbers| numbers.len() % 2 == 0)?;
-                    Some(numbers.chunks(2).map(|point| PgPoint { x: point[0], y: point[1] }).collect())
-                }
-
                 impl Text<Postgres> for PgPath {
                     type Value = Self;
                     fn read(text: &str) -> Option<Self> {
-                        points(text).map(|points| PgPath { closed: text.starts_with('('), points })
+                        points(text, |x, y| PgPoint { x, y }).map(|points| PgPath { closed: text.starts_with('('), points })
                     }
                 }
 
                 impl Text<Postgres> for PgPolygon {
                     type Value = Self;
                     fn read(text: &str) -> Option<Self> {
-                        points(text).map(|points| PgPolygon { points })
+                        points(text, |x, y| PgPoint { x, y }).map(|points| PgPolygon { points })
                     }
                 }
 

@@ -64,28 +64,28 @@ refused | jsonb | 1e400 | number out of range at line 1 column 401 | column, arr
 refused | jsonb | 1e400 | the JSON at v: number out of range | json, jsonb
 schemaless | jsonb | 18446744073709551616 | 18446744073709551616 was stored as 18446744073709552000 | column, param, member, record_member, record, json, jsonb
 schemaless | jsonb | 18446744073709551616 | {18446744073709551616} was stored as {18446744073709552000} | array_param, array
-refused | int4range | empty | an empty range has no representation in sqlx's PgRange: read the column as text (`x::text`) to keep it | column, array, record, nested, nested_record
+refused | int4range | empty | an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, record, nested, nested_record
 refused | int4range | empty | the JSON at v holds "empty", which PgRange<i32> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | int4range | empty | the JSON at v[0][0] holds "empty", which PgRange<i32> can't: write it as text (`x::text`) to keep it | nested_json
-refused | numrange | empty | an empty range has no representation in sqlx's PgRange: read the column as text (`x::text`) to keep it | column, array, record, nested, nested_record
+refused | numrange | empty | an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, record, nested, nested_record
 refused | numrange | empty | the JSON at v holds "empty", which PgRange<BigDecimal> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | numrange | empty | the JSON at v[0][0] holds "empty", which PgRange<BigDecimal> can't: write it as text (`x::text`) to keep it | nested_json
 refused | daterange | [2026-01-01,infinity) | infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, record, nested, nested_record
 refused | daterange | [2026-01-01,infinity) | the JSON at v holds "[2026-01-01,infinity)", which PgRange<NaiveDate> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | daterange | [2026-01-01,infinity) | the JSON at v[0][0] holds "[2026-01-01,infinity)", which PgRange<NaiveDate> can't: write it as text (`x::text`) to keep it | nested_json
-refused | daterange | empty | an empty range has no representation in sqlx's PgRange: read the column as text (`x::text`) to keep it | column, array, record, nested, nested_record
+refused | daterange | empty | an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, record, nested, nested_record
 refused | daterange | empty | the JSON at v holds "empty", which PgRange<NaiveDate> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | daterange | empty | the JSON at v[0][0] holds "empty", which PgRange<NaiveDate> can't: write it as text (`x::text`) to keep it | nested_json
 refused | tsrange | [-infinity,infinity] | -infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, record, nested, nested_record
 refused | tsrange | [-infinity,infinity] | the JSON at v holds "[-infinity,infinity]", which PgRange<NaiveDateTime> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | tsrange | [-infinity,infinity] | the JSON at v[0][0] holds "[-infinity,infinity]", which PgRange<NaiveDateTime> can't: write it as text (`x::text`) to keep it | nested_json
-refused | tstzrange | empty | an empty range has no representation in sqlx's PgRange: read the column as text (`x::text`) to keep it | column, array, record, nested, nested_record
+refused | tstzrange | empty | an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, record, nested, nested_record
 refused | tstzrange | empty | the JSON at v holds "empty", which PgRange<DateTime<Utc>> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | tstzrange | empty | the JSON at v[0][0] holds "empty", which PgRange<DateTime<Utc>> can't: write it as text (`x::text`) to keep it | nested_json
 refused | timestamptz_domain | infinity | infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, record, nested, nested_record
 refused | timestamptz_domain | infinity | the JSON at v holds "infinity", which DateTime<Utc> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | timestamptz_domain | infinity | the JSON at v[0][0] holds "infinity", which DateTime<Utc> can't: write it as text (`x::text`) to keep it | nested_json
-refused | int4range_domain | empty | an empty range has no representation in sqlx's PgRange: read the column as text (`x::text`) to keep it | column, array, record, nested, nested_record
+refused | int4range_domain | empty | an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, record, nested, nested_record
 refused | int4range_domain | empty | the JSON at v holds "empty", which PgRange<i32> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | int4range_domain | empty | the JSON at v[0][0] holds "empty", which PgRange<i32> can't: write it as text (`x::text`) to keep it | nested_json
 refused | varchar_4 | ABCD  | the member v holds 4 characters, and this one has 5 | member, record_member, member_array, nested_member
