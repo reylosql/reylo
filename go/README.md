@@ -165,7 +165,7 @@ Inside a JSON document, a value uses the JSON representation its database writes
 - **Decimals on `database/sql`** and numbers that may be an integer or a float use `json.Number`. For example, a SQLite `BIGINT` column may hold a `REAL`.
 - **SQLite's `DATE`, `DATETIME`, `TIMESTAMP`, `BOOLEAN`, `UUID`, and `NUMERIC` columns** use `json.RawMessage`, since each may hold a number or text. Cast one in the statement to give it a type, as `cast(placed_on as text)` for a `string`.
 - **A JSON Schema's `integer`** uses `JSONInt`, an `int64` that also reads `1.0`, and its `number` a `float64`, which rounds one of more than about 16 digits. On SQLite, whose JSON can hold an infinity, that's `JSONFloat`.
-- **A cast's other keywords aren't checked yet**, such as `minimum`, `pattern` and `maxItems` in `:p::jsonb('{…}')`, and a `default` isn't filled in. The database checks a column's own `CHECK`.
+- **A cast's schema** in `:p::jsonb('{…}')` is checked before the statement runs, `minimum`, `pattern` and `format` included, and a `default` fills a key that's left out. The database checks a column's own `CHECK`. Go's `regexp` has no lookahead, lookbehind or backreference, so a `pattern` with one stops the generator, as `"format": "regex"` does.
 - **Floats that may be NaN or infinite** use `JSONFloat`, which reads and writes Postgres's `"NaN"` and `"Infinity"`.
 - **Postgres `bytea`** uses `JSONBytes`, which reads and writes its `\x` hex.
 - **A key that may be absent** is nil, and is left out again when it's written back.

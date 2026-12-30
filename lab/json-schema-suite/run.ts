@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { formats } from "../../src/json-formats.ts";
 import { validate } from "../../src/json-schema.ts";
 
-const COMMIT = "5571928";
+const COMMIT = "55719286c33ae0d1823bfb65fea10338a19bc37c";
 const here = dirname(fileURLToPath(import.meta.url));
 const suite = join(here, ".suite");
 if (!existsSync(join(suite, "tests"))) {
