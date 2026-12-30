@@ -1239,10 +1239,11 @@ impl Types {
 
         let type_impls = match named_sql {
             Some(sql_name) => {
+                let asked = quoted(sql_name);
                 quote! {
                     impl ::reylo::sqlx::Type<::reylo::sqlx::Postgres> for #ident {
                         fn type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
-                            ::reylo::sqlx::postgres::PgTypeInfo::with_name(#sql_name)
+                            ::reylo::sqlx::postgres::PgTypeInfo::with_name(#asked)
                         }
                         fn compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
                             ::reylo::__private::is_named(::reylo::__private::unwrap_domain(ty), #sql_name)
@@ -1250,7 +1251,7 @@ impl Types {
                     }
                     impl ::reylo::sqlx::postgres::PgHasArrayType for #ident {
                         fn array_type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
-                            ::reylo::sqlx::postgres::PgTypeInfo::array_of(#sql_name)
+                            ::reylo::sqlx::postgres::PgTypeInfo::array_of(#asked)
                         }
                         fn array_compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
                             match ::reylo::__private::unwrap_domain(ty).kind() {
@@ -1388,12 +1389,13 @@ impl Types {
         }
         let idx = self.codec_wrappers.len();
         let ident = format_ident!("__ReyloCiText{idx}");
+        let asked = quoted(sql_name);
         self.items.push(quote! {
             #[doc(hidden)]
             struct #ident(::std::string::String);
             impl ::reylo::sqlx::Type<::reylo::sqlx::Postgres> for #ident {
                 fn type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
-                    ::reylo::sqlx::postgres::PgTypeInfo::with_name(#sql_name)
+                    ::reylo::sqlx::postgres::PgTypeInfo::with_name(#asked)
                 }
                 fn compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
                     <::reylo::__private::PgCiText as ::reylo::sqlx::Type<::reylo::sqlx::Postgres>>::compatible(ty)
@@ -1401,7 +1403,7 @@ impl Types {
             }
             impl ::reylo::sqlx::postgres::PgHasArrayType for #ident {
                 fn array_type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
-                    ::reylo::sqlx::postgres::PgTypeInfo::array_of(#sql_name)
+                    ::reylo::sqlx::postgres::PgTypeInfo::array_of(#asked)
                 }
                 fn array_compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
                     <::reylo::__private::PgCiText as ::reylo::sqlx::postgres::PgHasArrayType>::array_compatible(ty)
@@ -1436,6 +1438,7 @@ impl Types {
         }
         let idx = self.codec_wrappers.len();
         let ident = format_ident!("__ReyloRange{idx}");
+        let asked = quoted(sql_name);
         let sub_ty = sub.ty();
         let (type_info, array_type_info, compatible) = if builtin {
             let range = quote!(::reylo::__private::PgRangeCodec<<#sub_ty as ::reylo::__private::ViaTime>::Time>);
@@ -1446,8 +1449,8 @@ impl Types {
             )
         } else {
             (
-                quote!(::reylo::sqlx::postgres::PgTypeInfo::with_name(#sql_name)),
-                quote!(::reylo::sqlx::postgres::PgTypeInfo::array_of(#sql_name)),
+                quote!(::reylo::sqlx::postgres::PgTypeInfo::with_name(#asked)),
+                quote!(::reylo::sqlx::postgres::PgTypeInfo::array_of(#asked)),
                 quote!(::reylo::__private::is_named(::reylo::__private::unwrap_domain(ty), #sql_name)),
             )
         };
@@ -2290,11 +2293,11 @@ pub fn postgres_enum_tokens(ident: &Ident, name: &str, values: &[String]) -> Tok
 /// sqlx's impls for the enum `ident` of the Postgres enum type `name`: decoded from its value's
 /// text, encoded as it, and the type found by its name at run time.
 pub fn postgres_impls(ident: &Ident, name: &str) -> TokenStream2 {
-    let message = format!("is no value of {name}");
+    let (message, asked) = (format!("is no value of {name}"), quoted(name));
     quote!(
         impl ::reylo::sqlx::Type<::reylo::sqlx::Postgres> for #ident {
             fn type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
-                ::reylo::sqlx::postgres::PgTypeInfo::with_name(#name)
+                ::reylo::sqlx::postgres::PgTypeInfo::with_name(#asked)
             }
             fn compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
                 ::reylo::__private::is_named(ty, #name)
@@ -2303,7 +2306,7 @@ pub fn postgres_impls(ident: &Ident, name: &str) -> TokenStream2 {
         impl ::reylo::sqlx::postgres::PgHasArrayType for #ident {
             // The array type of the enum, whatever Postgres named it, and one whose element is the enum.
             fn array_type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
-                ::reylo::sqlx::postgres::PgTypeInfo::array_of(#name)
+                ::reylo::sqlx::postgres::PgTypeInfo::array_of(#asked)
             }
             fn array_compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
                 match ty.kind() {
@@ -2377,6 +2380,14 @@ fn unquoted(part: &str) -> String {
         Some(inner) => inner.replace("\"\"", "\""),
         None => part.to_string(),
     }
+}
+
+/// A type's name as SQL takes it whatever word its schema is, each part in quotes: `user.mood` is an error,
+/// since `user` is a word SQL reserves.
+fn quoted(name: &str) -> String {
+    let (schema, short) = qualified(name);
+    let parts = [schema, short].into_iter().filter(|part| !part.is_empty());
+    parts.map(|part| format!("\"{}\"", unquoted(part).replace('"', "\"\""))).collect::<Vec<_>>().join(".")
 }
 
 /// A schema's name as a Rust module's, written raw where it is a keyword; none where it is no name.
@@ -2557,7 +2568,7 @@ mod tests {
         let shape = types.column(&point().named("public.point"), false, "c").unwrap();
         let finished = types.finish(&BTreeSet::new()).unwrap();
         assert_eq!(finished.named(shape.ty()).to_string(), "Point");
-        assert!(finished.items.iter().any(|i| i.to_string().contains("PgTypeInfo :: with_name (\"public.point\")")));
+        assert!(finished.items.iter().any(|i| i.to_string().contains(r#"PgTypeInfo :: with_name ("\"public\".\"point\"")"#)));
         assert_eq!(column(Dialect::Postgres, Type::opaque("void")), Ok(("()".into(), true)));
         let map = |label: &str| {
             use reylo_engine_core::types::{MapType, Slot};
@@ -2899,7 +2910,8 @@ mod tests {
         assert_eq!(finished.named(shape.ty()).to_string().replace(' ', ""), "::std::vec::Vec<::core::option::Option<ResourceKind>>");
         let impls = super::postgres_impls(&format_ident!("ResourceKind"), "public.\"ResourceKind\"").to_string();
         assert!(impls.contains(r#"is_named (ty , "public.\"ResourceKind\"")"#), "{impls}");
-        assert!(impls.contains(r#"array_of ("public.\"ResourceKind\"")"#), "{impls}");
+        assert!(impls.contains(r#"array_of ("\"public\".\"ResourceKind\"")"#), "{impls}");
+        assert_eq!((super::quoted("user.check"), super::quoted("s.\"a\"\"b\""), super::quoted("citext")), (r#""user"."check""#.into(), r#""s"."a""b""#.into(), r#""citext""#.into()));
         assert_eq!(super::qualified("\"a.b\".\"c\"\"d\""), ("\"a.b\"", "\"c\"\"d\""));
         assert_eq!(super::unquoted("\"c\"\"d\""), "c\"d");
     }
@@ -3290,7 +3302,7 @@ mod tests {
         let finished = types.finish(&BTreeSet::new()).unwrap();
         assert_eq!(normal(finished.named(r_shape.ty())), "::reylo::sqlx::postgres::types::PgRange<f64>");
         let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
-        assert!(all.contains("struct__ReyloRange0") && all.contains("with_name(\"public.floatrange\")"), "{all}");
+        assert!(all.contains("struct__ReyloRange0") && all.contains(r#"with_name("\"public\".\"floatrange\"")"#), "{all}");
 
         // Named composite + anonymous subquery `record` composite
         let named_comp = Type::structure(vec![
@@ -3347,7 +3359,7 @@ mod tests {
         assert!(normal(dom_shape.encode(quote!(&self.email))).contains("__ReyloCiText0("));
         let finished = types.finish(&BTreeSet::new()).unwrap();
         let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
-        assert!(all.contains("with_name(\"ext.citext\")") && all.contains("array_of(\"ext.citext\")"), "{all}");
+        assert!(all.contains(r#"with_name("\"ext\".\"citext\"")"#) && all.contains(r#"array_of("\"ext\".\"citext\"")"#), "{all}");
 
         // MySQL GEOMETRY and VECTOR (VECTOR works on sqlx 0.9, refused cleanly on sqlx 0.8)
         let mysql_vec = Type::array(Slot::non_null(Type::single())).named("vector");

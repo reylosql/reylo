@@ -18,9 +18,10 @@ insert into items values (1, '[1,2.5,-3]'), (2, '[0,0,1]');
 -- An enum type whose name is quoted mixed case, as Prisma writes every enum type.
 create type "ResourceKind" as enum ('MOVIE', 'BOOK');
 create table resources (id serial primary key, kind "ResourceKind" not null default 'BOOK');
--- Names SQL reserves, which Postgres prints in quotes.
-create type "check" as enum ('open', 'paid');
-create table "order" (id int primary key, state "check" not null);
+-- Names SQL reserves, which Postgres prints in quotes, a schema's among them.
+create schema "user";
+create type "user"."check" as enum ('open', 'paid');
+create table "order" (id int primary key, state "user"."check" not null);
 insert into "order" values (1, 'open'), (2, 'paid');
 -- Network and MAC addresses and bit strings, each sqlx's own type, and pgvector's halfvecs.
 create table hosts (id int primary key, addr inet not null, net cidr, mac macaddr not null, flags bit(3) not null, mask varbit, nets cidr[] not null default '{}');
