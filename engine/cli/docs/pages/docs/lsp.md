@@ -4,7 +4,7 @@
 
 Run `reylo lsp` in your editor for live database diagnostics, inferred types on hover, schema completion, and go-to-definition.
 
-<video className="lsp-demo not-prose" controls muted playsInline preload="none" poster="/demo/reylo-lsp-first.webp" width={1344} height={756} aria-label="reylo lint prints two database errors in a terminal; then, in an editor, hovering a table shows its schema, hovering a column shows its inferred type, and go-to-definition jumps to create table">
+<video className="lsp-demo not-prose" controls muted playsInline preload="none" poster="/demo/reylo-lsp-first.webp" width={1344} height={756} aria-label="reylo lint prints a database error in a terminal, laid out like a tsc error; then, in an editor, hovering a table shows its schema, hovering a column shows its inferred type, and go-to-definition jumps to create table">
   <source src="/demo/reylo-lsp.av1.mp4" type="video/mp4; codecs=av01.0.08M.08" />
   <source src="/demo/reylo-lsp.mp4" type="video/mp4; codecs=avc1.64002A" />
 </video>

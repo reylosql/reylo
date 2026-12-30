@@ -520,7 +520,7 @@ Inside JSON, a `numeric` keeps its exact digits as a string, or uses your [`deci
 | A 64-bit integer beside a float | an error naming its column for magnitudes from 2^53 through 2^63, either sign, since it may be that integer rounded; cast to text to read it exactly |
 | A number that shares a key with a `numeric`, as `'value', 5` in one branch of a `case` and `'value', price` in another | its digits too: `5` is `"5"` |
 | A `numeric` that shares a key with untyped JSON, or under a `decimal` codec with another object's plain text | a number, or an error naming its column where that wouldn't keep its digits; cast it to text to read it exactly |
-| A number with more digits than JavaScript keeps, in untyped JSON such as `to_jsonb(price)`, or where a JSON Schema says `"number"` | rounded by `JSON.parse`; cast it to text to read every digit |
+| A number with more digits than JavaScript keeps, in untyped JSON, alone as in `to_jsonb(price)`, or where a JSON Schema says `"number"` | rounded by `JSON.parse`; cast it to text to read every digit |
 | `timestamptz` | the session's time zone, not UTC |
 | `bytea` | its text in `bytea_output`, hex by default (octal escapes under `escape`) |
 | `oid` | text |
@@ -770,7 +770,7 @@ Most other uses are typed `Json`, such as a key given as a parameter, another ex
 Postgres:
 
 ```sql
-select payload || '{"seen": true}' as merged, to_jsonb(kind) as k
+select payload || '{"seen": true}' as merged
 from events
 ```
 
@@ -778,7 +778,7 @@ from events
 // Params
 void
 // Returns
-{ merged: Json; k: Json }[]
+{ merged: Json }[]
 ```
 
 **Changing a JSON Schema check**
