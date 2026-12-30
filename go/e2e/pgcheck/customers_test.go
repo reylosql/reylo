@@ -130,6 +130,21 @@ func TestCustomers(t *testing.T) {
 			*two.Home.Seen = two.Home.Seen.UTC()
 		}
 		same("home again", two.Home, q.Home)
+		// The same rows through a rows parameter, whose members take the same types.
+		rows := pgdb.InsertCustomersQuery{Customers: []pgdb.InsertCustomersCustomer{
+			{ID: 4, Home: q.Home, Other: q.Other, Past: q.Past, Moods: q.Moods, Wishes: q.Wishes, Embedding: q.Embedding, Half: q.Half, Stays: q.Stays, Mac: q.Mac, Macs: q.Macs, Emails: q.Emails},
+			{ID: 5, Home: q.Home, Embedding: q.Embedding},
+		}}
+		if n, err := rows.Run(ctx, conn); err != nil || n != 2 {
+			t.Fatalf("insert %d rows %v", n, err)
+		}
+		var stored int
+		if err := conn.QueryRow(ctx, "select count(*) from customers a join customers b on b.id = a.id + 3 where a.id in (1, 2) and (a.home, a.other, a.past, a.wishes, a.embedding, a.half, a.stays, a.mac, a.macs, a.emails)::text = (b.home, b.other, b.past, b.wishes, b.embedding, b.half, b.stays, b.mac, b.macs, b.emails)::text").Scan(&stored); err != nil || stored != 2 {
+			t.Fatalf("%d of 2 rows were stored alike %v", stored, err)
+		}
+		if _, err := conn.Exec(ctx, "delete from customers where id in (4, 5)"); err != nil {
+			t.Fatal(err)
+		}
 		// Each awkward text survives as a field, inside an array of composites, and in the server's eyes.
 		for i, s := range awkward {
 			one := pgdb.InsertCustomerQuery{ID: int64(10 + i), Home: pgdb.Address{Street: &s}, Past: []pgdb.Address{{Street: &s, At: &pgdb.Geo{}}}, Moods: []pgdb.Mood{}, Embedding: []float32{0, 0, 1}}

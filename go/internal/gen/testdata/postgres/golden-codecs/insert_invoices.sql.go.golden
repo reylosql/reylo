@@ -4,10 +4,14 @@ package db
 
 import (
 	"context"
+	"net/netip"
+	"time"
 	"uuid"
 
+	"cloud.google.com/go/civil"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/shopspring/decimal"
 )
 
@@ -20,19 +24,32 @@ type InsertInvoicesQuery struct {
 
 // InsertInvoicesInvoice is each element of the parameter :invoices.
 type InsertInvoicesInvoice struct {
-	ID       uuid.UUID        `json:"id"`
-	Total    decimal.Decimal  `json:"total"`
-	Discount *decimal.Decimal `json:"discount"`
-	Due      string           `json:"due"`
-	SentAt   string           `json:"sent_at"`
-	SeenAt   JSONTime         `json:"seen_at"`
-	Term     string           `json:"term"`
-	IP       string           `json:"ip"`
+	ID       uuid.UUID          `json:"id"`
+	Total    decimal.Decimal    `json:"total"`
+	Discount *decimal.Decimal   `json:"discount"`
+	Due      civil.Date         `json:"due"`
+	SentAt   civil.DateTime     `json:"sent_at"`
+	SeenAt   pgtype.Timestamptz `json:"seen_at"`
+	Term     time.Duration      `json:"term"`
+	IP       netip.Addr         `json:"ip"`
+}
+
+func (r InsertInvoicesInvoice) reyloMembers() []reyloMember {
+	return []reyloMember{
+		{name: "id", value: r.ID},
+		{name: "total", value: reyloArg(r.Total, reyloTextOf[decimal.Decimal]("numeric"))},
+		{name: "discount", value: reyloArg(r.Discount, reyloTextOf[*decimal.Decimal]("numeric")), null: true},
+		{name: "due", value: reyloArg(r.Due, reyloWriteCivil[civil.Date])},
+		{name: "sent_at", value: reyloArg(r.SentAt, reyloWriteCivil[civil.DateTime])},
+		{name: "seen_at", value: reyloArg(r.SeenAt, reyloTextOf[pgtype.Timestamptz]("timestamptz"))},
+		{name: "term", value: reyloArg(r.Term, reyloTextOf[time.Duration]("interval"))},
+		{name: "ip", value: reyloArg(r.IP, reyloTextOf[netip.Addr]("inet"))},
+	}
 }
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertInvoicesQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	tag, err := db.Exec(ctx, insertInvoicesSQL, reyloJSONArg(reyloOrEmpty(q.Invoices)))
+	tag, err := db.Exec(ctx, insertInvoicesSQL, reyloRowsOf("insert_invoices.sql: parameter :invoices", reyloOrEmpty(q.Invoices), false).arg())
 	if err != nil {
 		return 0, err
 	}
@@ -42,7 +59,7 @@ func (q InsertInvoicesQuery) Run(ctx context.Context, db DBTX) (int64, error) {
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed.
 func (q InsertInvoicesQuery) Queue(b *pgx.Batch) *Queued[int64] {
 	r := new(Queued[int64])
-	b.Queue(insertInvoicesSQL, reyloJSONArg(reyloOrEmpty(q.Invoices))).Exec(func(tag pgconn.CommandTag) error {
+	b.Queue(insertInvoicesSQL, reyloRowsOf("insert_invoices.sql: parameter :invoices", reyloOrEmpty(q.Invoices), false).arg()).Exec(func(tag pgconn.CommandTag) error {
 		r.value, r.done = tag.RowsAffected(), true
 		return nil
 	})

@@ -3,6 +3,7 @@ package pgcheck
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"net/netip"
 	"os"
@@ -95,11 +96,12 @@ func TestCodecs(t *testing.T) {
 	if r, err := (pgcodecs.GetInvoiceQuery{ID: one.ID}).Run(ctx, conn); err != nil || r.Discount != nil || len(r.Parts) != 0 || r.Paid != nil || r.Opens != nil || r.Grace != nil || r.Net != nil || r.Doc.Discount != nil {
 		t.Fatalf("nulls %+v %v", r, err)
 	}
-	// A row's members travel as JSON.
-	member := pgcodecs.InsertInvoicesInvoice{ID: uuid.New(), Total: full.Total, Discount: &discount, Due: "2026-12-29", SentAt: "2026-12-29T12:00:00", SeenAt: pgcodecs.JSONTime{Time: time.Unix(0, 0)}, Term: "1 day", IP: "10.0.0.1"}
+	// A row's members take the same types, and travel as JSON.
+	member := pgcodecs.InsertInvoicesInvoice{ID: uuid.New(), Total: r.Total, Discount: r.Discount, Due: r.Due, SentAt: r.SentAt, SeenAt: r.SeenAt, Term: r.Term, IP: r.IP}
 	if n, err := (pgcodecs.InsertInvoicesQuery{Invoices: []pgcodecs.InsertInvoicesInvoice{member}}).Run(ctx, conn); err != nil || n != 1 {
 		t.Fatalf("rows %d %v", n, err)
 	}
+	sameInvoice(t, conn, full.ID, member.ID)
 	// Each value a type can't hold is an error that names its column, never another value.
 	for _, c := range []struct{ set, column, want string }{
 		{"term = '1 mon'", "term", "can't hold the interval 1 mon"},
@@ -154,12 +156,25 @@ func TestExactTypes(t *testing.T) {
 		t.Fatalf("document %+v", r.Doc)
 	}
 	// And a member of a row that travels as JSON, its NaN too.
-	member := pgexact.InsertInvoicesInvoice{ID: guuid.New(), Total: "-0.10", Discount: ptr(pgexact.JSONDecimal("NaN")), Due: "2026-12-29", SentAt: "2026-12-29T12:00:00", SeenAt: pgexact.JSONTime{Time: at}, Term: "1 day", IP: "10.0.0.1"}
+	member := pgexact.InsertInvoicesInvoice{ID: guuid.New(), Total: r.Total, Discount: r.Discount, Due: r.Due, SentAt: r.SentAt, SeenAt: r.SeenAt, Term: r.Term, IP: r.IP}
 	if _, err := (pgexact.InsertInvoicesQuery{Invoices: []pgexact.InsertInvoicesInvoice{member}}).Run(ctx, conn); err != nil {
 		t.Fatal(err)
 	}
-	if r, err := (pgexact.GetInvoiceQuery{ID: member.ID}).Run(ctx, conn); err != nil || r.Total != "-0.10" || *r.Discount != nan {
-		t.Fatalf("a row's decimals %+v %v", r, err)
+	sameInvoice(t, conn, q.ID, member.ID)
+	// One that isn't set is a null, which the statement would leave the whole row out for.
+	member.ID, member.Term = guuid.New(), pgtype.Interval{}
+	if n, err := (pgexact.InsertInvoicesQuery{Invoices: []pgexact.InsertInvoicesInvoice{{ID: guuid.New()}, member}}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), "insert_invoices.sql: parameter :invoices: row 1: member due: null, which it takes none of") {
+		t.Fatalf("%d rows with a null, error %v", n, err)
+	}
+}
+
+// sameInvoice checks that a statement's rows parameter stored what a statement's parameters did.
+func sameInvoice(t *testing.T, conn *pgx.Conn, one, member any) {
+	t.Helper()
+	var a, b string
+	const columns = "(select row(total, discount, due, sent_at, seen_at, term, ip)::text from invoices where id = $%d)"
+	if err := conn.QueryRow(t.Context(), "select "+fmt.Sprintf(columns, 1)+", "+fmt.Sprintf(columns, 2), one, member).Scan(&a, &b); err != nil || a != b {
+		t.Fatalf("a row's members were stored as\n%s, not\n%s %v", b, a, err)
 	}
 }
 

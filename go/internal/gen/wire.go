@@ -20,7 +20,7 @@ func (m *mapper) wired(t *Type) bool {
 	if m.pkg.target != pgx || t == nil {
 		return false
 	}
-	if isVector(t) || isComposite(t) {
+	if isVector(t) || isComposite(t) || m.civil(t) || t.Kind == "duration" || t.Kind == "time" && m.pkg.codec(t) == "string" {
 		return true
 	}
 	if t.Kind != "array" || t.Element == nil || t.Element.Type == nil || postgresText(t) {
@@ -28,20 +28,18 @@ func (m *mapper) wired(t *Type) bool {
 	}
 	e := t.Element.Type
 	// An array of a type the database defines, whose label its schema qualifies, of the one built-in's
-	// pgx leaves out, or of JSON.
-	return strings.Contains(e.Label, ".") || e.Label == "macaddr8" || e.Kind == "json" || m.checkedDuration(e) || m.clock(e) || m.wired(e)
+	// pgx leaves out, or of JSON. And one of a Go type pgx doesn't know, which it can't write where it asks the
+	// server for no types, as a connection through PgBouncer has it do.
+	return strings.Contains(e.Label, ".") || e.Label == "macaddr8" || e.Kind == "json" || e.Kind == "uuid" || m.pkg.codec(e) == shopspring || m.wired(e)
 }
 
-// clock says whether t is a time read as a civil.Time or a civil.DateTime, which are finer than the
-// database's.
-func (m *mapper) clock(t *Type) bool {
-	c := m.pkg.codec(t)
-	return strings.HasPrefix(c, civilPath+".") && c != civilPath+".Date"
-}
+// civil says whether t is a date or a time read as one of package civil's: a time finer than the database's,
+// or a year before 1, written another way there.
+func (m *mapper) civil(t *Type) bool { return strings.HasPrefix(m.pkg.codec(t), civilPath+".") }
 
 // nested says whether t is an array of arrays, whose text or bytes the readers here take for one array's.
 func nested(t *Type) bool {
-	array := func(t *Type) bool { return t != nil && t.Kind == "array" && t.Element != nil && !isVector(t) }
+	array := func(t *Type) bool { return t != nil && t.Kind == "array" && t.Element != nil && !postgresText(t) }
 	return array(t) && array(t.Element.Type)
 }
 
@@ -61,12 +59,6 @@ func isVector(t *Type) bool {
 // writes as text.
 func isComposite(t *Type) bool {
 	return t.Kind == "struct" && t.Label != "" && !postgresText(t)
-}
-
-// checkedDuration says whether t is an interval read as a time.Duration, of which pgx would read a
-// month as 30 days.
-func (m *mapper) checkedDuration(t *Type) bool {
-	return t.Kind == "duration" && m.pkg.target == pgx && m.pkg.codec(t) == "time.Duration"
 }
 
 // composite is a composite type, or a table's row, declared once for the package, in reylo.go.
@@ -235,7 +227,7 @@ func unchecked(t *Type) *Type {
 // is told comes from at.
 func (m *mapper) readAs(t *Type, typ, at string) string {
 	return m.wire(t, typ, at, "reyloAs", map[string]string{
-		"null": "reyloOrNil", "vector": "reyloReadVector", "composite": "reyloReadComposite", "json": "reyloReadJSON", "duration": "reyloReadDuration", "list": "reyloReadList",
+		"null": "reyloOrNil", "vector": "reyloReadVector", "composite": "reyloReadComposite", "json": "reyloReadJSON", "duration": "reyloReadDuration", "interval": "reyloReadInterval", "clock": "reyloReadClock", "list": "reyloReadList",
 	})
 }
 
@@ -268,11 +260,17 @@ func (m *mapper) wire(t *Type, typ, at, known string, kinds map[string]string) s
 		kind = "duration"
 	case t.Kind == "duration":
 		kind = "interval"
-	case m.clock(t):
+	case m.civil(t):
 		kind = "civil"
+	case t.Kind == "time" && base == "string":
+		kind = "clock"
 	}
 	if kinds[kind] == "" {
 		m.pkg.uses[known] = true
+		if known == "reyloTextOf" && base == "string" {
+			// Its text already, whatever its type.
+			return fmt.Sprintf("%s[%s](%q)", known, typ, "text")
+		}
 		return fmt.Sprintf("%s[%s](%q)", known, typ, pgxName(t))
 	}
 	switch kind {

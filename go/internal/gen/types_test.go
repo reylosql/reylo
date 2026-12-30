@@ -131,66 +131,73 @@ func TestInDocument(t *testing.T) {
 	}
 }
 
-// TestRowParameterBytesMember types a row parameter's binary member as bytes that write the text its
-// statement decodes: hex on MySQL and SQLite, bytea's own on Postgres.
-func TestRowParameterBytesMember(t *testing.T) {
-	for _, c := range []struct {
-		target        target
-		dialect, uses string
-	}{{sqlLib, "mysql", "JSONBytesHex"}, {sqlLib, "sqlite", "JSONBytesHex"}, {pgx, "postgres", "JSONBytes"}} {
-		p := newPkg("db", c.target)
-		p.dialect = c.dialect
-		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
-		at := place{name: "files", where: "parameter :files", param: true}
-		row := &Type{Kind: "array", Element: &Slot{Type: &Type{Kind: "struct", Fields: []Slot{{Name: "body", Type: &Type{Kind: "bytes"}}, {Name: "note", Type: &Type{Kind: "bytes"}, Nullable: true}}}}}
-		if _, err := m.goType(row, at); err != nil || !p.uses[c.uses] || !strings.Contains(m.file.decls[0], "Body JSONBytes") || !strings.Contains(m.file.decls[0], "Note *JSONBytes") {
-			t.Errorf("%s: %v %v\n%s", c.dialect, err, p.uses, m.file.decls)
-		}
+// TestRowParameterMembers gives a row parameter's member the type a parameter of its own has, written as
+// the statement reads it.
+func TestRowParameterMembers(t *testing.T) {
+	size := func(n int64) *Size { return &Size{Exact: &n} }
+	bit := func(width int64) *Type {
+		return &Type{Kind: "array", Label: "bit", Size: size(width), Element: &Slot{Type: &Type{Kind: "boolean"}}}
 	}
-}
-
-// TestRowParameterSetMember types a MySQL SET member as a slice of its labels, whose check is written
-// once however often a statement uses them, and one whose labels aren't known as its text.
-func TestRowParameterSetMember(t *testing.T) {
 	set := func(values ...EnumValue) *Type {
 		return &Type{Kind: "array", Label: "set", Distinct: true, Element: &Slot{Type: &Type{Kind: "enum", Of: &Type{Kind: "string"}, Values: values}}}
+	}
+	labels := []EnumValue{{Value: "a"}, {Value: "it's"}}
+	civil := Codecs{Date: civilPath + ".Date", Datetime: civilPath + ".DateTime"}
+	for _, c := range []struct {
+		dialect string
+		codecs  Codecs
+		slot    Slot
+		want    string // the field's type, then the member
+	}{
+		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "bytes"}}, `[]byte {name: "x", value: reyloHex(reyloOrEmpty(r.X))}`},
+		{"sqlite", Codecs{}, Slot{Type: &Type{Kind: "bytes"}, Nullable: true}, `[]byte {name: "x", value: reyloHex(r.X), null: true}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "bytes"}, Nullable: true}, `[]byte {name: "x", value: reyloArg(r.X, reyloTextOf[[]byte]("bytea")), null: true}`},
+		{"mysql", Codecs{}, Slot{Type: bit(8)}, `uint64 {name: "x", value: r.X}`},
+		{"mysql", Codecs{}, Slot{Type: bit(1), Nullable: true}, `*bool {name: "x", value: r.X, null: true}`},
+		{"mysql", Codecs{}, Slot{Type: set(labels...), Nullable: true}, `[]QX {name: "x", value: reyloSetMember(r.X), null: true}`},
+		{"mysql", Codecs{}, Slot{Type: set()}, `string {name: "x", value: r.X}`},
+		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "decimal"}}, `string {name: "x", value: r.X}`},
+		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "date"}}, `time.Time {name: "x", value: reyloDayText(r.X)}`},
+		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "datetime"}}, `string {name: "x", value: r.X}`},
+		{"mysql", civil, Slot{Type: &Type{Kind: "datetime"}}, `civil.DateTime {name: "x", value: reyloCivilMicros(&r.X)}`},
+		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "duration"}, Nullable: true}, `*time.Duration {name: "x", value: reyloMySQLTimeArg(r.X), null: true}`},
+		{"sqlite", Codecs{}, Slot{Type: &Type{Kind: "float"}}, `float64 {name: "x", value: reyloSQLiteReal(&r.X)}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "date", Label: "date"}}, `time.Time {name: "x", value: reyloArg(r.X, reyloTextOf[time.Time]("date"))}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "union", Label: "inet"}, Nullable: true}, `*netip.Prefix {name: "x", value: reyloArg(r.X, reyloTextOf[*netip.Prefix]("inet")), null: true}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_text", Element: &Slot{Type: &Type{Kind: "string", Label: "text"}, Nullable: true}}, Optional: true}, `*[]string {name: "x", value: reyloArg(r.X, reyloOrNull(reyloFilled(reyloWriteList(reyloTextOf[string]("text"))))), optional: true}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "struct", Label: "public.geo", Fields: []Slot{{Name: "lat", Type: &Type{Kind: "float"}, Nullable: true}}}}, `Geo {name: "x", value: reyloArg(r.X, reyloWriteComposite[Geo]), label: "public.geo"}`},
+		// A type with no Go type of its own goes as its text.
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "range", Label: "daterange"}}, `string {name: "x", value: r.X}`},
+	} {
+		p := newPkg("db", sqlLib)
+		if c.dialect == "postgres" {
+			p = newPkg("db", pgx)
+		}
+		p.dialect, p.codecs = c.dialect, c.codecs
+		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+		c.slot.Name = "x"
+		row := &Type{Kind: "array", Element: &Slot{Type: &Type{Kind: "struct", Fields: []Slot{c.slot}}}}
+		if _, err := m.goType(row, place{name: "rows", where: "parameter :rows", param: true}); err != nil {
+			t.Errorf("%s %v: %v", c.dialect, c.slot.Type, err)
+			continue
+		}
+		src := strings.Join(m.file.decls, "\n")
+		_, field, _ := strings.Cut(src, "\tX ")
+		field, _, _ = strings.Cut(field, " `json")
+		_, member, _ := strings.Cut(src, "[]reyloMember{\n\t\t")
+		member, _, _ = strings.Cut(member, ",\n\t}\n")
+		if got := strings.TrimSpace(field) + " " + member; got != c.want {
+			t.Errorf("%s:\n got %s\nwant %s", c.dialect, got, c.want)
+		}
+		if isSet(c.slot.Type) && !p.uses["reyloSetMember"] != (labelChecks(p) == "") {
+			t.Errorf("the labels' check is\n%s", labelChecks(p))
+		}
 	}
 	p := newPkg("db", sqlLib)
 	p.dialect = "mysql"
 	m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
-	at := place{name: "posts", where: "parameter :posts", param: true}
-	labels := []EnumValue{{Value: "a"}, {Value: "it's"}}
-	row := &Type{Kind: "array", Element: &Slot{Type: &Type{Kind: "struct", Fields: []Slot{{Name: "tags", Type: set(labels...)}, {Name: "tag", Type: set(labels...), Nullable: true}, {Name: "old", Type: set()}}}}}
-	if _, err := m.goType(row, at); err != nil {
-		t.Fatal(err)
-	}
-	src := strings.Join(m.file.decls, "\n") + labelChecks(p)
-	for want, n := range map[string]int{"Tags JSONSet[QTag] ": 1, "Tag *JSONSet[QTag] ": 1, "Old string ": 1, "known() bool": 1, `case "a", "it's":`: 1, "type QTag string": 1} {
-		if strings.Count(src, want) != n {
-			t.Errorf("%q is there %d times, not %d:\n%s", want, strings.Count(src, want), n, src)
-		}
-	}
-}
-
-// TestRowParameterBitMember types a MySQL row parameter's BIT member as the integer its bits
-// make, which MySQL reads into the BIT from JSON, a BIT(1) as a truth value; a BIT a document holds
-// is the base64 text MySQL writes there.
-func TestRowParameterBitMember(t *testing.T) {
-	bit := func(width int64) *Type {
-		return &Type{Kind: "array", Label: "bit", Size: &Size{Exact: &width}, Element: &Slot{Type: &Type{Kind: "boolean"}}}
-	}
-	for _, c := range []struct {
-		typ   *Type
-		param bool
-		want  string
-	}{{bit(8), true, "uint64"}, {bit(64), true, "uint64"}, {bit(1), true, "bool"}, {bit(8), false, "string"}} {
-		p := newPkg("db", sqlLib)
-		p.dialect = "mysql"
-		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
-		got, err := m.goType(c.typ, place{name: "flags", where: `key "flags"`, param: c.param, inJSON: true})
-		if err != nil || got != c.want {
-			t.Errorf("%d bits, param %v: got %q, %v, want %q", *c.typ.Size.Exact, c.param, got, err, c.want)
-		}
+	if got, err := m.goType(bit(8), place{name: "flags", where: `key "flags"`, inJSON: true}); err != nil || got != "string" {
+		t.Errorf("a BIT a document holds, the base64 text MySQL writes there, is %q %v", got, err)
 	}
 }
 

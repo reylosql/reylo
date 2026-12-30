@@ -3,11 +3,11 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,7 +17,6 @@ import (
 	"net"
 	"net/netip"
 	"reflect"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -152,7 +151,7 @@ func (v Address) reyloWrite() (*string, error) {
 		reyloPart("moods", v.Moods, reyloWriteList(reyloTextOf[*Mood]("text"))),
 		reyloPart("at", v.At, reyloOrNull(reyloWriteComposite[Geo])),
 		reyloPart("seen", v.Seen, reyloTextOf[*pgtype.Timestamptz]("timestamptz")),
-		reyloPart("since", v.Since, reyloTextOf[*civil.Date]("date")),
+		reyloPart("since", v.Since, reyloOrNull(reyloWriteCivil[civil.Date])),
 		reyloPart("balance", v.Balance, reyloTextOf[*decimal.Decimal]("numeric")),
 		reyloPart("photo", v.Photo, reyloTextOf[[]byte]("bytea")),
 		reyloPart("meta", v.Meta, reyloWriteJSON[json.RawMessage]),
@@ -246,135 +245,6 @@ var reyloComposites = map[string]reyloComposite{
 	"public.geo":       {"public", "geo", []string{"lat", "lng"}, nil},
 }
 
-// JSONBytes is a bytea inside a JSON document Postgres builds or reads: its text in the
-// session's bytea_output, \x and its hex by default, or octal escapes, which Postgres reads back.
-type JSONBytes []byte
-
-func (b *JSONBytes) UnmarshalJSON(data []byte) error {
-	var s string
-	if err := json.Unmarshal(data, &s); err != nil {
-		return err
-	}
-	if strings.HasPrefix(s, "\\x") {
-		v, err := hex.DecodeString(s[2:])
-		*b = v
-		return err
-	}
-	// bytea_output = escape: a backslash doubled, any other byte that is no printable ASCII as
-	// three octal digits, and the rest as they are.
-	v := make([]byte, 0, len(s))
-	for i := 0; i < len(s); i++ {
-		switch {
-		case s[i] != '\\':
-			v = append(v, s[i])
-		case i+1 < len(s) && s[i+1] == '\\':
-			v = append(v, '\\')
-			i++
-		case i+3 < len(s) && s[i+1] >= '0' && s[i+1] <= '3' && s[i+2] >= '0' && s[i+2] <= '7' && s[i+3] >= '0' && s[i+3] <= '7':
-			v = append(v, (s[i+1]-'0')<<6|(s[i+2]-'0')<<3|(s[i+3]-'0'))
-			i += 3
-		default:
-			return fmt.Errorf("reylo: %q is no bytea's text", s)
-		}
-	}
-	*b = v
-	return nil
-}
-
-func (b JSONBytes) MarshalJSON() ([]byte, error) {
-	return json.Marshal("\\x" + hex.EncodeToString(b))
-}
-
-// JSONFloat is a float inside a JSON document: a number, which may be past float64's range where
-// SQLite writes an infinity, or the text "NaN", "Infinity" or "-Infinity", as Postgres writes them.
-type JSONFloat float64
-
-func (f *JSONFloat) UnmarshalJSON(b []byte) error {
-	var s string
-	if json.Unmarshal(b, &s) == nil {
-		switch s {
-		case "NaN":
-			*f = JSONFloat(math.NaN())
-		case "Infinity":
-			*f = JSONFloat(math.Inf(1))
-		case "-Infinity":
-			*f = JSONFloat(math.Inf(-1))
-		default:
-			return fmt.Errorf("reylo: %q is no float", s)
-		}
-		return nil
-	}
-	v, err := strconv.ParseFloat(string(b), 64)
-	if err != nil && !errors.Is(err, strconv.ErrRange) {
-		return err
-	}
-	*f = JSONFloat(v)
-	return nil
-}
-
-func (f JSONFloat) MarshalJSON() ([]byte, error) {
-	switch v := float64(f); {
-	case math.IsNaN(v):
-		return []byte(`"NaN"`), nil
-	case math.IsInf(v, 1):
-		return []byte(`"Infinity"`), nil
-	case math.IsInf(v, -1):
-		return []byte(`"-Infinity"`), nil
-	}
-	return json.Marshal(float64(f))
-}
-
-// JSONTime is a timestamptz inside a JSON document Postgres builds or reads. It reads every instant
-// Postgres writes there, an offset with seconds, a BC date and a year past 9999 among them, which
-// RFC 3339 doesn't hold, and writes one in UTC to the microsecond, as pgx binds a time.Time, which
-// Postgres reads back exactly. As in a column, infinity has no time.Time.
-type JSONTime struct{ time.Time }
-
-var reyloPostgresInstant = regexp.MustCompile("^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$")
-
-func (t *JSONTime) UnmarshalJSON(b []byte) error {
-	if string(b) == "null" {
-		return nil
-	}
-	var s string
-	if err := json.Unmarshal(b, &s); err != nil {
-		return err
-	}
-	m := reyloPostgresInstant.FindStringSubmatch(s)
-	if m == nil {
-		return fmt.Errorf("reylo: %q is no instant a time.Time holds", s)
-	}
-	n := func(digits string) int {
-		v, _ := strconv.Atoi(digits)
-		return v
-	}
-	// The month and the day stand after the year, whose digits vary, and the zone after the fraction.
-	date, clock, _ := strings.Cut(s, "T")
-	y := len(date) - 6
-	year := n(date[:y])
-	if m[3] != "" {
-		year = 1 - year
-	}
-	zone := clock[8+len(m[1]):]
-	hours, minutes, _ := strings.Cut(zone[1:], ":")
-	offset := (n(hours)*60+n(minutes[:2]))*60 + n(strings.TrimPrefix(m[2], ":"))
-	if zone[0] == '-' {
-		offset = -offset
-	}
-	nanos := n((strings.TrimPrefix(m[1], ".") + "000000000")[:9])
-	t.Time = time.Date(year, time.Month(n(date[y+1:y+3])), n(date[y+4:]), n(clock[:2]), n(clock[3:5]), n(clock[6:8]), nanos, time.FixedZone("", offset))
-	return nil
-}
-
-func (t JSONTime) MarshalJSON() ([]byte, error) {
-	u, bc := t.UTC().Truncate(time.Microsecond), ""
-	year := u.Year()
-	if year <= 0 {
-		year, bc = 1-year, " BC"
-	}
-	return json.Marshal(fmt.Sprintf("%04d-%s%s", year, u.Format("01-02T15:04:05.999999-07:00"), bc))
-}
-
 // reyloArg binds a value of such a type as its text. A *string is sent as it is, whatever the type: pgx
 // reads any other value's text and writes it again in a form of its own.
 func reyloArg[T any](v T, write func(T) (*string, error)) any {
@@ -384,11 +254,6 @@ func reyloArg[T any](v T, write func(T) (*string, error)) any {
 	}
 	return s
 }
-
-// reyloUnwritten is a parameter that couldn't be written, which fails the statement.
-type reyloUnwritten struct{ err error }
-
-func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
 
 // reyloMaps are pgx's own types, by name. A map serves one use at a time.
 var reyloMaps = sync.Pool{New: func() any { return pgtype.NewMap() }}
@@ -428,21 +293,103 @@ func reyloByName(columns, names []string, targets []any, skip any) ([]any, error
 	return placed, nil
 }
 
-// reyloCivilMicros cuts a time to the microsecond, the finest Postgres and MySQL hold, as their drivers
-// cut a time.Time. The database rounds a finer one: 23:59:59.999999999 up to the next day.
-func reyloCivilMicros[T civil.Time | civil.DateTime](v *T) any {
-	if v == nil {
-		return nil
+// reyloMember is a member of a row: its value as JSON writes it, and what a null there is: a null of its
+// own, the member left out for its default, or an error.
+type reyloMember struct {
+	name           string
+	value          any
+	null, optional bool
+	label          string // the composite type whose text the value is
+}
+
+// reyloDocument is a ::row(…) or ::rows(…) parameter, which the statement reads from JSON.
+type reyloDocument struct {
+	parameter string
+	rows      [][]reyloMember
+	one       bool // a ::row(…), which is an object, where a ::rows(…) is an array
+	null      bool // no document at all
+}
+
+func reyloRowsOf[T interface{ reyloMembers() []reyloMember }](parameter string, rows []T, nullable bool) reyloDocument {
+	d := reyloDocument{parameter: parameter, null: nullable && rows == nil}
+	for _, row := range rows {
+		d.rows = append(d.rows, row.reyloMembers())
 	}
-	switch v := any(*v).(type) {
-	case civil.Time:
-		v.Nanosecond -= v.Nanosecond % 1000
-		return v
-	case civil.DateTime:
-		v.Time.Nanosecond -= v.Time.Nanosecond % 1000
-		return v
+	return d
+}
+
+func reyloRowOf[T interface{ reyloMembers() []reyloMember }](parameter string, row *T) reyloDocument {
+	if row == nil {
+		return reyloDocument{null: true}
 	}
-	return nil
+	return reyloDocument{parameter: parameter, rows: [][]reyloMember{(*row).reyloMembers()}, one: true}
+}
+
+// arg is the document as it is bound.
+func (d reyloDocument) arg() any {
+	text, err := d.text(nil)
+	if err != nil {
+		return reyloUnwritten{err}
+	}
+	return text
+}
+
+// text writes the document, with the text of each composite as ordered gives it. A null where a member takes
+// none is an error: the statement would pass over the whole row.
+func (d reyloDocument) text(ordered func(label, text string) (*string, error)) (any, error) {
+	if d.null {
+		return nil, nil
+	}
+	var b bytes.Buffer
+	json := json.NewEncoder(&b)
+	json.SetEscapeHTML(false)
+	b.WriteByte('[')
+	for i, row := range d.rows {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('{')
+		comma := ""
+		for _, m := range row {
+			where := func(err error) error {
+				if len(d.rows) > 1 {
+					return fmt.Errorf("%s: row %d: member %s: %w", d.parameter, i+1, m.name, err)
+				}
+				return fmt.Errorf("%s: member %s: %w", d.parameter, m.name, err)
+			}
+			if text, ok := m.value.(*string); ok && text != nil && m.label != "" && ordered != nil {
+				inOrder, err := ordered(m.label, *text)
+				if err != nil {
+					return nil, err
+				}
+				m.value = inOrder
+			}
+			before := b.Len()
+			b.WriteString(comma)
+			if err := json.Encode(m.name); err != nil {
+				return nil, where(err)
+			}
+			b.WriteByte(':')
+			start := b.Len()
+			if err := json.Encode(m.value); err != nil {
+				return nil, where(err)
+			}
+			if string(bytes.TrimSpace(b.Bytes()[start:])) == "null" && !m.null {
+				if !m.optional {
+					return nil, where(errors.New("null, which it takes none of"))
+				}
+				b.Truncate(before)
+				continue
+			}
+			comma = ","
+		}
+		b.WriteByte('}')
+	}
+	b.WriteByte(']')
+	if d.one {
+		return string(b.Bytes()[1 : b.Len()-1]), nil
+	}
+	return b.String(), nil
 }
 
 // reyloField reads a composite's field into dst.
@@ -479,16 +426,6 @@ func (a reyloArray[T]) ScanIndex(i int) any { return &(*a.dst)[i] }
 
 func (a reyloArray[T]) ScanIndexType() any { return new(T) }
 
-// reyloJSONArg binds a value as its JSON text, nil as JSON's null.
-func reyloJSONArg(v any) driver.Valuer { return reyloJSONValue{v} }
-
-type reyloJSONValue struct{ v any }
-
-func (j reyloJSONValue) Value() (driver.Value, error) {
-	b, err := json.Marshal(j.v)
-	return string(b), err
-}
-
 // reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
 func reyloOrEmpty[S ~[]E, E any](s S) S {
 	if s == nil {
@@ -517,25 +454,6 @@ func reyloOrNull[T any](write func(T) (*string, error)) func(*T) (*string, error
 		}
 		return write(*v)
 	}
-}
-
-// reyloParseInterval reads an interval as a time.Duration. One with months or days, whose length varies,
-// and one too long for it are errors.
-func reyloParseInterval(src any) (time.Duration, error) {
-	var v pgtype.Interval
-	if err := v.Scan(src); err != nil {
-		return 0, err
-	}
-	return reyloDurationOf(v)
-}
-
-func reyloDurationOf(v pgtype.Interval) (time.Duration, error) {
-	const most = math.MaxInt64 / int64(time.Microsecond)
-	if v.Months != 0 || v.Days != 0 || v.Microseconds > most || v.Microseconds < -most {
-		text, _ := v.Value()
-		return 0, fmt.Errorf("reylo: a time.Duration can't hold the interval %v", text)
-	}
-	return time.Duration(v.Microseconds) * time.Microsecond, nil
 }
 
 // reyloParseJSON reads a JSON document into the type the statement's analysis gave it.
@@ -568,17 +486,36 @@ func reyloReadComposite[T any, P interface {
 	return func(format int16, src []byte, dst *T) error { return P(dst).reyloRead(at, format, src) }
 }
 
-// reyloReadDuration reads an interval that a time.Duration holds.
-func reyloReadDuration(format int16, src []byte, dst *time.Duration) (err error) {
+// reyloReadDuration reads an interval as a time.Duration. One with months or days, whose length varies, and
+// one too long for it are errors.
+func reyloReadDuration(format int16, src []byte, dst *time.Duration) error {
 	if src == nil {
 		return errors.New("reylo: NULL read into a time.Duration inferred never to be NULL")
 	}
 	var v pgtype.Interval
-	if err := reyloAs[pgtype.Interval]("interval")(format, src, &v); err != nil {
+	if err := reyloReadInterval(format, src, &v); err != nil {
 		return err
 	}
-	*dst, err = reyloDurationOf(v)
-	return err
+	const most = math.MaxInt64 / int64(time.Microsecond)
+	if v.Months != 0 || v.Days != 0 || v.Microseconds > most || v.Microseconds < -most {
+		text, _ := v.Value()
+		return fmt.Errorf("reylo: a time.Duration can't hold the interval %v", text)
+	}
+	*dst = time.Duration(v.Microseconds) * time.Microsecond
+	return nil
+}
+
+// reyloReadInterval reads an interval. An infinite one, whose text pgx doesn't read, has the most of each
+// part, as Postgres sends it in its binary form.
+func reyloReadInterval(format int16, src []byte, dst *pgtype.Interval) error {
+	if format == pgtype.TextFormatCode && strings.TrimPrefix(string(src), "-") == "infinity" {
+		*dst = pgtype.Interval{Months: math.MaxInt32, Days: math.MaxInt32, Microseconds: math.MaxInt64, Valid: true}
+		if src[0] == '-' {
+			*dst = pgtype.Interval{Months: math.MinInt32, Days: math.MinInt32, Microseconds: math.MinInt64, Valid: true}
+		}
+		return nil
+	}
+	return reyloAs[pgtype.Interval]("interval")(format, src, dst)
 }
 
 // reyloReadJSON reads a JSON document, nil for a null.
@@ -958,35 +895,39 @@ func reyloBuilt(label string) string {
 	return "(" + strings.Join(words, ", ") + ")"
 }
 
-// reyloRow is a parameter that is a composite or an array of them, as its text, or one written as JSON whose
-// members hold composites.
+// reyloRow is a parameter that is a composite or an array of them, as its text, or a row parameter with
+// members that are.
 type reyloRow struct {
 	parameter string
 	value     any
 	labels    []string
 }
 
-// on is the value as db reads it. A composite in JSON is read by its fields' names, whatever their order, but
-// one the type doesn't have would be dropped.
-func (r reyloRow) on(db *reyloDatabase) (value any, err error) {
-	text, ok := r.value.(*string)
-	if db == nil || ok && text == nil {
-		return r.value, nil
-	}
-	for _, label := range r.labels {
-		oid := uint32(0)
-		if ok {
-			oid, err = db.order(label)
-		} else {
-			_, err = db.find(label)
+// on is the value as db reads it.
+func (r reyloRow) on(db *reyloDatabase) (any, error) {
+	ordered := func(label, text string) (*string, error) {
+		if db == nil {
+			return &text, nil
 		}
+		oid, err := db.order(label)
 		if err != nil {
 			db.forget()
 			return nil, fmt.Errorf("%s is %s, %w", r.parameter, label, err)
 		}
-		if oid != 0 {
-			return db.ordered(label, oid, *text)
+		if oid == 0 {
+			return &text, nil
 		}
+		return db.ordered(label, oid, text)
+	}
+	switch v := r.value.(type) {
+	case *string:
+		if v != nil {
+			return ordered(r.labels[0], *v)
+		}
+	case interface {
+		text(ordered func(label, text string) (*string, error)) (any, error)
+	}:
+		return v.text(ordered)
 	}
 	return r.value, nil
 }
@@ -1127,22 +1068,6 @@ func reyloScanInto[T any](dst *T, read func(any) (T, error)) sql.Scanner {
 	})
 }
 
-// reyloScanIntoNull fills a pointer field, nil for a null, through a reader of the driver's value.
-func reyloScanIntoNull[T any](dst **T, read func(any) (T, error)) sql.Scanner {
-	return reyloScanFunc(func(src any) error {
-		if src == nil {
-			*dst = nil
-			return nil
-		}
-		v, err := read(src)
-		if err != nil {
-			return err
-		}
-		*dst = &v
-		return nil
-	})
-}
-
 // reyloText is the text a driver gives a value as.
 func reyloText(src any) (string, error) {
 	switch v := src.(type) {
@@ -1169,6 +1094,13 @@ func reyloTextOf[T any](name string) func(T) (*string, error) {
 	}
 }
 
+// reyloUnwritten is a parameter that couldn't be written, or a member of one, which fails the statement.
+type reyloUnwritten struct{ err error }
+
+func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
+
+func (u reyloUnwritten) MarshalJSON() ([]byte, error) { return nil, u.err }
+
 // reyloVectorText writes a vector as the text of its numbers, [1,2.5], or a null for nil.
 func reyloVectorText(v []float32) *string {
 	if v == nil {
@@ -1185,9 +1117,28 @@ func reyloVectorText(v []float32) *string {
 	return &s
 }
 
-// reyloWriteCivil writes a time with no zone.
-func reyloWriteCivil[T civil.Time | civil.DateTime](v T) (*string, error) {
-	s := fmt.Sprint(reyloCivilMicros(&v))
+// reyloWriteCivil writes a date or a time with no zone, cut to the microsecond, the finest Postgres holds,
+// which rounds a finer one: 23:59:59.999999999 up to the next day. Postgres writes the year 0 as 1 BC.
+func reyloWriteCivil[T civil.Date | civil.Time | civil.DateTime](v T) (*string, error) {
+	var s, bc string
+	era := func(d *civil.Date) {
+		if d.Year < 1 {
+			d.Year, bc = 1-d.Year, " BC"
+		}
+	}
+	switch v := any(v).(type) {
+	case civil.Date:
+		era(&v)
+		s = v.String()
+	case civil.Time:
+		v.Nanosecond -= v.Nanosecond % 1000
+		s = v.String()
+	case civil.DateTime:
+		era(&v.Date)
+		v.Time.Nanosecond -= v.Time.Nanosecond % 1000
+		s = fmt.Sprintf("%s %s", v.Date, v.Time)
+	}
+	s += bc
 	return &s, nil
 }
 

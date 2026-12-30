@@ -80,7 +80,7 @@ func TestRowsByName(t *testing.T) {
 			if err := tx.QueryRow(ctx, "select ((past[1]).at).lat from customers").Scan(&lat); err != nil || lat != 1.5 {
 				t.Errorf("stored %v %v", lat, err)
 			}
-			moves := []pgdb.MoveCustomersMove{{ID: 7, Home: pgdb.MoveCustomersHome{Street: ptr("Side"), Zip: ptr("1"), At: &pgdb.MoveCustomersAt{Lat: ptr(pgdb.JSONFloat(3.5))}}, Past: []pgdb.MoveCustomersPast{}}}
+			moves := []pgdb.MoveCustomersMove{{ID: 7, Home: pgdb.Address{Street: ptr("Side"), Zip: ptr("1"), At: &pgdb.Geo{Lat: ptr(3.5)}}}}
 			if changed, err := (pgdb.MoveCustomersQuery{Moves: moves}).Run(ctx, tx); err != nil || changed != 1 {
 				t.Fatal(changed, err)
 			}
@@ -255,7 +255,7 @@ func TestRowOrderMigrated(t *testing.T) {
 	// A field renamed is refused, in a composite and in a row parameter's, until it has its name again.
 	change("alter type geo rename attribute lng to lon")
 	conn = open()
-	moves := pgdb.MoveCustomersQuery{Moves: []pgdb.MoveCustomersMove{{ID: id, Home: pgdb.MoveCustomersHome{At: &pgdb.MoveCustomersAt{Lng: ptr(pgdb.JSONFloat(9))}}, Past: []pgdb.MoveCustomersPast{}}}}
+	moves := pgdb.MoveCustomersQuery{Moves: []pgdb.MoveCustomersMove{{ID: id, Home: pgdb.Address{At: &pgdb.Geo{Lng: ptr(9.0)}}}}}
 	const renamed = "where (lat, lng) were expected: run reylo generate again"
 	check("read a field renamed", row(), renamed)
 	check("read it again", row(), renamed)

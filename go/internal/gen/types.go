@@ -31,7 +31,7 @@ type pkg struct {
 	uses       map[string]bool        // helpers reylo.go declares, by name
 	shapes     map[string]string      // the first type declared of each shape a name takes (share)
 	first      map[string]string      // each type that is another's alias, and that other
-	labels     map[string][]EnumValue // each type whose values a JSONSet checks, by Go name
+	labels     map[string][]EnumValue // each type whose values a row's SET checks, by Go name
 	composites map[string]*composite  // by Go name
 	imports    map[string]bool        // what the types reylo.go declares import
 	names      map[string]string      // each name the package declares, and what declares it
@@ -46,7 +46,7 @@ func newPkg(name string, t target) *pkg {
 	} else {
 		shared = append(shared, "ErrTooManyRows", "reyloExactlyOne", "reyloCollect", "reyloCloseRows")
 	}
-	shared = append(shared, "reyloJSONValue", "reyloParam", "reyloRefused", "reyloMaps", "reyloUnwritten", "reyloDurationOf", "reyloComposites", "reyloComposite", "reyloRow", "reyloDatabase", "reyloType", "reyloAt", "reyloColumn", "reyloTypesSQL", "reyloReader", "reyloKey", "reyloAsk", "reyloBuilt")
+	shared = append(shared, "reyloParam", "reyloRefused", "reyloMaps", "reyloUnwritten", "reyloComposites", "reyloComposite", "reyloRow", "reyloDatabase", "reyloType", "reyloAt", "reyloColumn", "reyloTypesSQL", "reyloReader", "reyloKey", "reyloAsk", "reyloBuilt", "reyloMember", "reyloRowsOf", "reyloRowOf")
 	for h := range helpers {
 		shared = append(shared, h)
 	}
@@ -159,11 +159,12 @@ type place struct {
 	// written is whether the value is a JSON parameter's, or an element of its list, which the
 	// program alone writes.
 	written bool
+	member  bool // whether it is a member of a row parameter, which the statement reads from JSON
 	one     bool // whether name is singular already, as in a list of lists, whose name is made so once
 }
 
 func (p place) inside(name, where string) place {
-	return place{name: name, where: where, param: p.param, inJSON: p.inJSON}
+	return place{name: name, where: where, param: p.param, inJSON: p.inJSON, member: p.member}
 }
 
 // element is where one of the values of the list or the map at p stands; each says which, in an error.
@@ -199,37 +200,10 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	if t.Kind == "never" {
 		return "", fmt.Errorf("%s is never, which holds no value and has no Go type", at.where)
 	}
-	if at.param && at.inJSON && m.pkg.dialect == "mysql" && t.Kind == "array" && t.Label == "bit" {
-		// A row parameter's BIT member goes as the integer its bits make, which MySQL reads into
-		// the BIT from JSON, a BIT(1) as a truth value; not as the base64 text a document it
-		// builds holds.
-		if t.Size != nil && t.Size.Exact != nil && *t.Size.Exact == 1 {
-			return "bool", nil
+	if at.member {
+		if g, err := m.memberType(t, at); g != "" || err != nil {
+			return g, err
 		}
-		return "uint64", nil
-	}
-	if at.param && at.inJSON && m.pkg.dialect == "mysql" && t.Kind == "geometry" {
-		// The statement reads its bytes in hexadecimal, and other text there as NULL.
-		return "", fmt.Errorf("%s is a MySQL geometry, which has no Go type: declare it as text and read it with st_geomfromtext in the statement", at.where)
-	}
-	if at.param && at.inJSON && t.Kind == "bytes" && (m.pkg.dialect == "mysql" || m.pkg.dialect == "sqlite") {
-		// The statement reads a row parameter's binary member with unhex(), which takes the base64 a
-		// document holds for other bytes.
-		m.pkg.uses["JSONBytesHex"] = true
-		return "JSONBytes", nil
-	}
-	if at.param && at.inJSON && isSet(t) && t.Element != nil && t.Element.Type != nil && len(t.Element.Type.Values) > 0 {
-		// A SET's labels, as a column's are read, each checked: a statement that reads them drops one it
-		// doesn't know with a warning alone, and takes a number for the labels its bits pick.
-		one := at
-		one.name = singular(at.name)
-		label, err := m.enumType(t.Element.Type, one)
-		if err != nil {
-			return "", err
-		}
-		m.pkg.labels[m.pkg.canonical(label)] = t.Element.Type.Values
-		m.pkg.uses["JSONSet"] = true
-		return "JSONSet[" + label + "]", nil
 	}
 	if at.inJSON {
 		if g, ok := m.inDocument(t); ok {
@@ -237,6 +211,9 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		}
 	} else if m.pkg.target == pgx && postgresText(t) && t.Kind != "integer" && t.Label != "inet" && t.Label != "cidr" && !isVector(t) {
 		// pgx has no codec for most of these, or one that fills its own types alone.
+		if at.member {
+			return "string", nil
+		}
 		return "", fmt.Errorf("%s is %s: %s", at.where, t.Label, m.pkg.asText())
 	}
 	if c := m.pkg.codec(t); c != "" {
@@ -317,7 +294,7 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	case "struct":
 		// A row parameter's fields travel as JSON, which the statement reads back into its columns.
 		inner := at
-		inner.inJSON = inner.inJSON || at.param
+		inner.member = at.param
 		return m.structType(t.Fields, nil, inner)
 	case "json":
 		if t.Schema == nil {
@@ -339,7 +316,16 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		// A value whose type the analysis can't infer: whatever the driver gives.
 		return "any", nil
 	}
+	if at.member && m.pkg.target == pgx {
+		// Its text, which Postgres reads a member of any type from.
+		return "string", nil
+	}
 	if m.pkg.dialect == "sqlite" && t.Kind == "union" {
+		if at.member {
+			// A number or text, as the row gives it.
+			m.file.imports["encoding/json"] = true
+			return "json.RawMessage", nil
+		}
 		return "", undecided(t, at)
 	}
 	label := t.Label
@@ -347,6 +333,32 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		label = t.Kind
 	}
 	return "", fmt.Errorf("%s is %s, which has no Go type yet: %s", at.where, label, m.pkg.asText())
+}
+
+// memberType is the Go type of a row parameter's member where it isn't the one a parameter of its own
+// has, or "".
+func (m *mapper) memberType(t *Type, at place) (string, error) {
+	if m.pkg.dialect != "mysql" {
+		return "", nil
+	}
+	switch {
+	case t.Kind == "array" && t.Label == "bit":
+		// The integer its bits make, which MySQL reads into the BIT from JSON, a BIT(1) as a truth value.
+		if t.Size != nil && t.Size.Exact != nil && *t.Size.Exact == 1 {
+			return "bool", nil
+		}
+		return "uint64", nil
+	case isSet(t) && (t.Element == nil || t.Element.Type == nil || len(t.Element.Type.Values) == 0):
+		// A SET whose labels nothing says, joined by commas.
+		return "string", nil
+	case t.Kind == "geometry":
+		// The statement reads its bytes in hexadecimal, and other text there as NULL.
+		return "", fmt.Errorf("%s is a MySQL geometry, which has no Go type: declare it as text and read it with st_geomfromtext in the statement", at.where)
+	case (t.Kind == "datetime" || t.Kind == "instant") && m.pkg.codec(t) == "time.Time":
+		// MySQL's driver writes a time.Time in the zone its DSN names, which nothing here knows.
+		return "string", nil
+	}
+	return "", nil
 }
 
 // docForm is the JSON a database reads a row parameter's field from, which a statement reads its
@@ -564,7 +576,7 @@ func (m *mapper) structType(fields []Slot, others *Slot, at place) (string, erro
 	imports := m.file.imports
 	m.file.imports = map[string]bool{}
 	defer func() { m.file.imports = imports }()
-	var b, shape strings.Builder
+	var b, shape, members strings.Builder
 	fmt.Fprintf(&b, "// %s is %s.\ntype %s struct {\n", goName, describe(at.where), goName)
 	seen := map[string]string{}
 	for _, f := range fields {
@@ -615,6 +627,9 @@ func (m *mapper) structType(fields []Slot, others *Slot, at place) (string, erro
 		}
 		fmt.Fprintf(&b, "\t%s %s %s\n", field, ft, tag)
 		fmt.Fprintf(&shape, "%s %s %s\n", field, m.pkg.canonical(ft), tag)
+		if at.member {
+			fmt.Fprintf(&members, "\t\t%s,\n", m.member(f, ft, "r."+field))
+		}
 	}
 	if others != nil {
 		vt, err := m.slotType(*others, at.inside(others.Name, "each other key of "+at.where))
@@ -636,6 +651,11 @@ func (m *mapper) structType(fields []Slot, others *Slot, at place) (string, erro
 		m.pkg.uses["reyloReadObject"], m.pkg.uses["reyloWriteObject"] = true, true
 	} else {
 		b.WriteString("}\n")
+	}
+	if at.member {
+		fmt.Fprintf(&b, "\nfunc (r %s) reyloMembers() []reyloMember {\n\treturn []reyloMember{\n%s\t}\n}\n", goName, &members)
+		shape.WriteString(m.pkg.canonical(members.String()))
+		m.pkg.uses["reyloDocument"] = true
 	}
 	decl := b.String()
 	if first := m.pkg.share(at.name, shape.String(), goName); first != "" {
@@ -760,7 +780,7 @@ func enumDecl(e *enum, names map[string]string, by string) string {
 	return b.String()
 }
 
-// labelChecks declares, for each type whose values a JSONSet checks, the method it asks: here, since a
+// labelChecks declares, for each type whose values reyloSetMember checks, the method it asks: here, since a
 // type two statements share takes a method once.
 func labelChecks(p *pkg) string {
 	var b strings.Builder

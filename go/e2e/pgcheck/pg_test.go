@@ -26,7 +26,7 @@ func TestPgx(t *testing.T) {
 		t.Fatal(err)
 	}
 	bio := "hi"
-	avatar := pgdb.JSONBytes{0x00, 0xff, '\\', '0'}
+	avatar := []byte{0x00, 0xff, '\\', '0'}
 	admin := pgdb.UserRoleAdmin
 	// A timestamptz member is written in UTC, so an offset with seconds keeps its instant, and to the
 	// microsecond, as pgx binds a parameter.
@@ -35,7 +35,7 @@ func TestPgx(t *testing.T) {
 		t.Fatal(err)
 	}
 	created := time.Date(1950, 1, 1, 0, 0, 0, 123456789, monrovia)
-	ids, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "a@x", Name: "Ada", Bio: &bio, Avatar: &avatar, Role: &admin, Tags: &[]string{}, CreatedAt: &pgdb.JSONTime{Time: created}}, {Email: "b@x", Name: "Bob"}}}.Run(ctx, pool)
+	ids, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "a@x", Name: "Ada", Bio: &bio, Avatar: avatar, Role: &admin, Tags: &[]string{}, CreatedAt: &created}, {Email: "b@x", Name: "Bob"}}}.Run(ctx, pool)
 	if err != nil || len(ids) != 2 {
 		t.Fatalf("insert %v %v", ids, err)
 	}
@@ -161,7 +161,7 @@ func TestPgx(t *testing.T) {
 	}
 	// A member before the year 1 is written with BC, and one past 9999 with its five digits.
 	bc, far := time.Date(-43, 3, 15, 12, 0, 0, 0, time.UTC), time.Date(12026, 1, 1, 0, 0, 0, 0, time.UTC)
-	more, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "c@x", Name: "Cy", CreatedAt: &pgdb.JSONTime{Time: bc}}, {Email: "d@x", Name: "Di", CreatedAt: &pgdb.JSONTime{Time: far}}}}.Run(ctx, pool)
+	more, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "c@x", Name: "Cy", CreatedAt: &bc}, {Email: "d@x", Name: "Di", CreatedAt: &far}}}.Run(ctx, pool)
 	if err != nil || len(more) != 2 {
 		t.Fatalf("insert bc and far %v %v", more, err)
 	}

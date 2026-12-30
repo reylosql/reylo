@@ -334,6 +334,9 @@ var selectsAll = regexp.MustCompile(`(?im)(?:[^(/\s]|\*/)\s*\*\s*(?:\z|[,;)]|--|
 func (m *mapper) scan(c column) string {
 	dst := "&r." + c.field
 	base := strings.TrimPrefix(c.typ, "*")
+	if m.pkg.target == pgx && m.civil(c.slot.Type) {
+		return dst
+	}
 	if m.wired(c.slot.Type) {
 		m.pkg.uses["reyloScanAs"] = true
 		return fmt.Sprintf("reyloScanAs(%s, %s)", dst, m.readAs(c.slot.Type, c.typ, fmt.Sprintf("reyloColumn(row, %q)", c.slot.Name)))
@@ -379,9 +382,6 @@ func (m *mapper) reader(t *Type, goType string) string {
 		return ""
 	case t.Kind == "json" && strings.TrimPrefix(goType, "*") != "json.RawMessage":
 		return "reyloParseJSON"
-	case m.checkedDuration(t):
-		// pgx would read a month as 30 days.
-		return "reyloParseInterval"
 	case m.pkg.target == pgx:
 		return ""
 	case m.pkg.dialect == "sqlite" && t.Kind == "string":
@@ -407,11 +407,21 @@ func (m *mapper) reader(t *Type, goType string) string {
 	}
 	switch m.pkg.codec(t) {
 	case civilPath + ".Date":
+		if m.pkg.dialect == "mysql" {
+			return "reyloParseCivilDate"
+		}
 		return ""
 	case civilPath + ".DateTime":
 		return "reyloParseCivilDateTime"
 	case civilPath + ".Time":
 		return "reyloParseCivilTime"
+	}
+	switch {
+	case m.pkg.dialect == "mysql" && t.Kind == "date":
+		return "reyloParseDate"
+	case m.pkg.dialect == "mysql" && t.Kind == "datetime":
+		// In the zone the driver's DSN names, as it writes one.
+		return "reyloParseTime"
 	}
 	switch t.Kind {
 	case "date", "datetime":
@@ -467,11 +477,21 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 		return use("reyloRawOrNull", field)
 	case t.Kind == "json":
 		return use("reyloRawArg", field)
-	case structured(t) && nullable:
-		// A row parameter's fields, which the statement reads as JSON.
-		return m.row(s, use("reyloJSONOrNull", field))
 	case structured(t):
-		return m.row(s, use("reyloJSONArg", field))
+		// A row parameter's rows, which the statement reads from JSON.
+		m.pkg.uses["reyloDocument"] = true
+		where := fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name)
+		doc := fmt.Sprintf("reyloRowsOf(%q, %s, %t)", where, field, nullable)
+		if t.Kind == "struct" {
+			if !strings.HasPrefix(goType, "*") {
+				field = "&" + field
+			}
+			doc = fmt.Sprintf("reyloRowOf(%q, %s)", where, field)
+		}
+		if m.pkg.target == pgx && len(compositesIn(s)) > 0 {
+			return m.row(s, doc)
+		}
+		return doc + ".arg()"
 	}
 	if c := m.pkg.codec(t); strings.HasPrefix(c, civilPath+".") {
 		if m.pkg.dialect != "sqlserver" && c == civilPath+".Date" {
@@ -494,14 +514,11 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 		return field
 	}
 	switch {
-	case (t.Kind == "date" || t.Kind == "datetime") && m.pkg.dialect == "mysql":
-		// MySQL's driver moves a time.Time to the zone its DSN names before it writes it.
-		m.pkg.uses["reyloWallClockText"] = true
-		layout := "2006-01-02 15:04:05.999999"
-		if t.Kind == "date" {
-			layout = "2006-01-02"
-		}
-		return fmt.Sprintf("reyloWallClockText(%s, %q)", field, layout)
+	case t.Kind == "date" && m.pkg.dialect == "mysql":
+		// MySQL's driver would move it to the zone its DSN names first, and so to another day.
+		return use("reyloDayText", field)
+	case (t.Kind == "datetime" || t.Kind == "instant") && m.pkg.dialect == "mysql":
+		return use("reyloMicros", field)
 	case t.Kind == "date" || t.Kind == "datetime":
 		return use("reyloWallClockArg", field)
 	case t.Kind == "duration":
@@ -512,6 +529,89 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 		return use("reyloSetArg", field)
 	case isVector(t):
 		return use("reyloVectorText", field)
+	}
+	return field
+}
+
+// member is a member of a row parameter: its name in the JSON the statement reads the row from, its value as
+// that JSON writes it, and what a null there means.
+func (m *mapper) member(s Slot, goType, field string) string {
+	required, label := !s.Nullable && !s.Optional, ""
+	if required && strings.HasPrefix(goType, "[]") {
+		m.pkg.uses["reyloOrEmpty"] = true
+		field = "reyloOrEmpty(" + field + ")"
+	}
+	value := field
+	if m.pkg.target == pgx {
+		if c := compositeIn(s.Type); c != nil {
+			label = c.Label
+		}
+		if t := valueKind(s.Type); !plainJSON(t, strings.TrimPrefix(goType, "*")) {
+			m.pkg.uses["reyloArg"] = true
+			if strings.HasPrefix(goType, "*[]") {
+				// A list left out, which one that is empty isn't.
+				m.pkg.uses["reyloOrNull"], m.pkg.uses["reyloFilled"] = true, true
+				value = fmt.Sprintf("reyloArg(%s, reyloOrNull(reyloFilled(%s)))", field, m.writeAs(t, goType[1:]))
+			} else {
+				value = fmt.Sprintf("reyloArg(%s, %s)", field, m.writeAs(t, goType))
+			}
+		}
+	} else {
+		value = m.sqlMember(s.Type, goType, field)
+	}
+	out := fmt.Sprintf("{name: %q, value: %s", s.Name, value)
+	switch {
+	case s.Optional && !s.Nullable:
+		out += ", optional: true"
+	case !required:
+		out += ", null: true"
+	}
+	if label != "" {
+		out += fmt.Sprintf(", label: %q", label)
+	}
+	return out + "}"
+}
+
+// plainJSON says whether encoding/json writes a value of t as Postgres reads a member of its type.
+func plainJSON(t *Type, goType string) bool {
+	switch t.Kind {
+	case "integer", "boolean", "string", "enum", "uuid", "json":
+		return true
+	}
+	return goType == "string"
+}
+
+// sqlMember is a member's value on MySQL or SQLite.
+func (m *mapper) sqlMember(t *Type, goType, field string) string {
+	use := func(name string) string {
+		m.pkg.uses[name] = true
+		return name + "(" + field + ")"
+	}
+	pointer := func() {
+		if !strings.HasPrefix(goType, "*") {
+			field = "&" + field
+		}
+	}
+	t = valueKind(t)
+	base := strings.TrimPrefix(goType, "*")
+	switch {
+	case base == "string" || base == "json.RawMessage" || t.Kind == "json":
+		return field
+	case t.Kind == "bytes":
+		return use("reyloHex")
+	case isSet(t):
+		m.pkg.labels[m.pkg.canonical(strings.TrimPrefix(goType, "[]"))] = t.Element.Type.Values
+		return use("reyloSetMember")
+	case t.Kind == "duration":
+		return use("reyloMySQLTimeArg")
+	case t.Kind == "float" && m.pkg.dialect == "sqlite":
+		pointer()
+		return use("reyloSQLiteReal")
+	case base == "time.Time":
+		return use("reyloDayText")
+	case base == "civil.DateTime":
+		pointer()
+		return use("reyloCivilMicros")
 	}
 	return field
 }
