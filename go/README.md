@@ -161,6 +161,8 @@ A value in JSON the statement builds has the type it has as a column. So a `time
 
 - **A geometry** is `json.RawMessage`, since PostGIS and MySQL write it as GeoJSON.
 - **A value of several types**, as `coalesce(a, b)` can be, is what holds them all: a `string` for text of any kind, the widest integer, or `json.Number` for integers and floats. Anything else is `json.RawMessage`, and so is a list whose positions each have a type of their own.
+- **A MySQL `DATETIME` or `TIMESTAMP`** is read in UTC, since its text names no zone, where a column's is in the DSN's `loc`. The two are the same instant with `loc` at UTC, the default.
+- **A Postgres `interval`** needs the session's `intervalstyle` to be `postgres`, the default. In another style it's an error that says so.
 - **MySQL 8.4 writes no more than a day of a `TIME`**, so `-838:59:59` is `-06:59:59` there.
 - **A timestamp past the year 9999** needs pgx v5.11 there. Before it, one is an error that names its key.
 

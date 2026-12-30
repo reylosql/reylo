@@ -1231,8 +1231,11 @@ func reyloReadDuration(format int16, src []byte, dst *time.Duration) error {
 	return nil
 }
 `},
-	"reyloReadInterval": {imports: []string{"math", "strings", pgtypePath}, needs: []string{"reyloAs"}, src: `// reyloReadInterval reads an interval. An infinite one, whose text pgx doesn't read, has the most of each
-// part, as Postgres sends it in its binary form.
+	"reyloReadInterval": {imports: []string{"fmt", "math", "regexp", "strings", pgtypePath}, needs: []string{"reyloAs"}, src: `// reyloInterval is an interval's text in the style postgres.
+var reyloInterval = regexp.MustCompile("^([+-]?[0-9]+ (years?|mons?|days?)( |$))*([+-]?[0-9]+:[0-9]{2}:[0-9]{2}([.][0-9]+)?)?$")
+
+// reyloReadInterval reads an interval. An infinite one, whose text pgx doesn't read, has the most of each
+// part, as Postgres sends it in its binary form. An old pgx reads other styles' text as another interval.
 func reyloReadInterval(format int16, src []byte, dst *pgtype.Interval) error {
 	if format == pgtype.TextFormatCode && strings.TrimPrefix(string(src), "-") == "infinity" {
 		*dst = pgtype.Interval{Months: math.MaxInt32, Days: math.MaxInt32, Microseconds: math.MaxInt64, Valid: true}
@@ -1240,6 +1243,9 @@ func reyloReadInterval(format int16, src []byte, dst *pgtype.Interval) error {
 			*dst = pgtype.Interval{Months: math.MinInt32, Days: math.MinInt32, Microseconds: math.MinInt64, Valid: true}
 		}
 		return nil
+	}
+	if format == pgtype.TextFormatCode && src != nil && !reyloInterval.Match(src) {
+		return fmt.Errorf("reylo: the interval %q isn't in the style postgres, the one read as text: set the session's intervalstyle to it", src)
 	}
 	return reyloAs[pgtype.Interval]("interval")(format, src, dst)
 }

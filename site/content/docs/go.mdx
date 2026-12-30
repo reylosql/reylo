@@ -742,6 +742,7 @@ A value in JSON that your statement builds has the type it has as a column. Thes
 | Integers of several widths | the widest one's type |
 | Integers and floats together | `json.Number` |
 | Any other mix of types | `json.RawMessage` |
+| MySQL `DATETIME` or `TIMESTAMP` | `time.Time` in UTC, whatever the driver's `loc` |
 
 A `CHECK` or a cast types JSON by its [JSON Schema](#json):
 

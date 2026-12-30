@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"iter"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -564,20 +565,21 @@ func reyloIsNull(b []byte) bool { return len(b) == 0 || string(b) == "null" }
 
 var errReyloNull = errors.New("reylo: null read into a value inferred never to be null")
 
-// reyloOfBytes reads bytes in a document that MySQL builds, base64:type15:AAE=, as parse does its column's.
+// reyloCoded is how MySQL writes bytes in a document, by their type there and in base64: base64:type15:AAE=.
+var reyloCoded = regexp.MustCompile("^base64:type[0-9]+:")
+
+// reyloOfBytes reads bytes in a document that MySQL builds as parse does its column's. Text of no such form is an
+// argument of another type, which a coalesce picked, whose bytes a column has.
 func reyloOfBytes[T any](parse func(any) (T, error)) func(*T, []byte) error {
 	return func(dst *T, b []byte) error {
-		text, err := reyloJSONText(b)
+		v, err := reyloJSONText(b)
 		if err != nil {
 			return err
 		}
-		of, coded, ok := strings.Cut(strings.TrimPrefix(string(text), "base64:"), ":")
-		if !ok || !strings.HasPrefix(of, "type") {
-			return fmt.Errorf("reylo: %q is not how MySQL writes bytes", text)
-		}
-		// MySQL breaks a long one into lines.
-		v, err := base64.StdEncoding.DecodeString(coded)
-		if err != nil {
+		// Copied, since the driver writes over a document's memory. base64 of any length may hold line breaks.
+		if of := reyloCoded.Find(v); of == nil {
+			v = bytes.Clone(v)
+		} else if v, err = base64.StdEncoding.DecodeString(string(v[len(of):])); err != nil {
 			return err
 		}
 		*dst, err = parse(v)

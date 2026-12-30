@@ -350,3 +350,28 @@ func TestSessionSettings(t *testing.T) {
 		t.Fatalf("read %+v %v", r.Home, err)
 	}
 }
+
+// TestDocumentSettings reads a document under each setting that Postgres writes its values' text by: the same value,
+// or an error that names the setting.
+func TestDocumentSettings(t *testing.T) {
+	ctx, conn := t.Context(), connect(t)
+	var id int64
+	if err := conn.QueryRow(ctx, "insert into users (email, name) values ('settings@x', 'S') returning id").Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Exec(context.Background(), "delete from users where id = $1", id)
+	for _, set := range []string{"bytea_output = 'hex'", "bytea_output = 'escape'", "intervalstyle = 'postgres'", "intervalstyle = 'postgres_verbose'", "intervalstyle = 'sql_standard'", "intervalstyle = 'iso_8601'", "datestyle = 'SQL, DMY'"} {
+		if _, err := conn.Exec(ctx, "reset all; set "+set); err != nil {
+			t.Fatal(err)
+		}
+		r, err := pgdb.JSONValuesQuery{Label: `{"admin":true}`, ID: id}.Run(ctx, conn)
+		switch {
+		case strings.HasPrefix(set, "intervalstyle") && !strings.HasSuffix(set, "'postgres'"):
+			if err == nil || !strings.Contains(err.Error(), `key "iv": reylo: the interval "`) || !strings.Contains(err.Error(), "intervalstyle") {
+				t.Errorf("with %s: %v %v", set, r, err)
+			}
+		case err != nil || string(r.Doc.B) != "\x00\xff\\a" || r.Doc.Iv != (pgtype.Interval{Days: 1, Microseconds: 2 * 3600e6, Valid: true}):
+			t.Errorf("with %s: %v %v", set, r, err)
+		}
+	}
+}
