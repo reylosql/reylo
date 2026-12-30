@@ -147,7 +147,7 @@ func TestAnalysisPaths(t *testing.T) {
 	}
 	// The engine names files under the working directory relatively, and others absolutely.
 	files := []string{inside, outside}
-	out := fmt.Appendf(nil, "{\"file\":%q,\"sql\":\"select 2\"}\n{\"file\":%q,\"sql\":\"select 1\"}\n",
+	out := fmt.Appendf(nil, "{\"file\":%q,\"descriptor\":{\"sql\":\"select 2\"}}\n{\"file\":%q,\"descriptor\":{\"sql\":\"select 1\"}}\n",
 		filepath.Join(root, "db", "get.sql"), filepath.Join("db", "get.sql"))
 	descs, err := parse(out, files)
 	if err != nil {

@@ -35,6 +35,7 @@ func Run(t *testing.T, driver string) {
 	if _, err := db.ExecContext(ctx, string(schema)); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("checks", func(t *testing.T) { checks(t, ctx, db) })
 	t.Run("date as text", func(t *testing.T) {
 		if _, err := db.ExecContext(ctx, "insert into visits default values"); err != nil {
 			t.Fatal(err)
