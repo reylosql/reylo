@@ -1,6 +1,7 @@
 package gen
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -451,6 +452,7 @@ func TestCompositeTypes(t *testing.T) {
 	mood := &Type{Kind: "enum", Label: "public.mood", Of: &Type{Kind: "string"}, Values: []EnumValue{{Value: "sad"}}}
 	p := newPkg("db", pgx)
 	p.dialect = "postgres"
+	p.tables["public.contacts"] = true
 	for _, c := range []struct {
 		typ  *Type
 		want string
@@ -461,6 +463,7 @@ func TestCompositeTypes(t *testing.T) {
 		{row("crm.address", true, "street"), "CrmAddress"},
 		{row("public.crm_address", true, "street"), "the composites crm.address and public.crm_address are both the Go type CrmAddress: read each from a package of its own"},
 		{row("public.users", false, "id"), `column "c" is public.users, whose fields Postgres sends by position alone`},
+		{row("public.contacts", true, "given", "family"), `column "c" is public.contacts, whose fields Postgres sends by position alone`},
 		{row("record", true, "first", "last"), `column "c" is record, whose fields Postgres sends by position alone`},
 		{row("public.pair", true, "a b", "a_b"), `column "c" has the fields "a b" and "a_b", which are both the Go field AB`},
 		{row("public.keys", true, "a,b"), `column "c": encoding/json cannot represent "a,b"`},
@@ -599,5 +602,20 @@ func TestGoFile(t *testing.T) {
 		if got := packageName(dir); got != want {
 			t.Errorf("%s is the package %s, want %s", dir, got, want)
 		}
+	}
+}
+
+// TestTableRow refuses a table's row that may be null in every column wherever the package reads the table
+// itself, in the same statement or another.
+func TestTableRow(t *testing.T) {
+	entry := &Type{Kind: "struct", Label: "public.contacts", Fields: []Slot{{Name: "given", Type: &Type{Kind: "string", Label: "text"}, Nullable: true}}}
+	rows := Descriptor{Dialect: Dialect{Name: "postgres"}, SQL: "select (:c::contacts).given", Params: []Slot{{Name: "c", Type: entry}}, Result: &Table{Cardinality: "one", Columns: []Slot{{Name: "given", Type: entry.Fields[0].Type, Nullable: true}}}}
+	list := Descriptor{Dialect: Dialect{Name: "postgres"}, SQL: "select given from contacts", Result: &Table{Cardinality: "many", Columns: []Slot{{Name: "given", Type: entry.Fields[0].Type, Nullable: true}}}}
+	if _, err := Generate(pgx, Codecs{}, "db", []string{"given.sql"}, []Descriptor{rows}); err != nil {
+		t.Errorf("a composite no statement reads as a table: %v", err)
+	}
+	list.Capabilities.Tables = map[string]json.RawMessage{"public.contacts": json.RawMessage(`"read"`)}
+	if _, err := Generate(pgx, Codecs{}, "db", []string{"given.sql", "list.sql"}, []Descriptor{rows, list}); err == nil || !strings.Contains(err.Error(), "given.sql: parameter :c is public.contacts, whose fields Postgres sends by position alone") {
+		t.Errorf("got %v", err)
 	}
 }

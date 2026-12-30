@@ -14,6 +14,10 @@ type Descriptor struct {
 	Params      []Slot            `json:"params"`
 	Result      *Table            `json:"result"`
 	Diagnostics []json.RawMessage `json:"diagnostics"`
+	// The tables the statement reads or writes, by name.
+	Capabilities struct {
+		Tables map[string]json.RawMessage `json:"tables"`
+	} `json:"capabilities"`
 }
 
 type Dialect struct {

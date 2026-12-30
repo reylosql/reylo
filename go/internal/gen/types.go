@@ -33,13 +33,14 @@ type pkg struct {
 	first      map[string]string      // each type that is another's alias, and that other
 	labels     map[string][]EnumValue // each type whose values a JSONSet checks, by Go name
 	composites map[string]*composite  // by Go name
+	tables     map[string]bool        // each table a statement reads or writes, by its database name
 	imports    map[string]bool        // what the types reylo.go declares import
 	names      map[string]string      // each name the package declares, and what declares it
 }
 
 // newPkg is a package with reylo.go's own names taken, every helper's among them, used or not.
 func newPkg(name string, t target) *pkg {
-	p := &pkg{name: name, target: t, enums: map[string]*enum{}, uses: map[string]bool{}, shapes: map[string]string{}, first: map[string]string{}, labels: map[string][]EnumValue{}, composites: map[string]*composite{}, imports: map[string]bool{}, names: map[string]string{}}
+	p := &pkg{name: name, target: t, enums: map[string]*enum{}, uses: map[string]bool{}, shapes: map[string]string{}, first: map[string]string{}, labels: map[string][]EnumValue{}, composites: map[string]*composite{}, tables: map[string]bool{}, imports: map[string]bool{}, names: map[string]string{}}
 	shared := []string{"DBTX", "reyloAtMostOne", "reyloEach"}
 	if t == pgx {
 		shared = append(shared, "Queued", "ErrNotRun")
