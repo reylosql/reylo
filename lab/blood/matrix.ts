@@ -230,7 +230,9 @@ async function generate(database: "postgres" | "sqlite", kinds: Kind[], setting:
         await run(reylo, ["generate:blood", `queries/${kind.name}`, "--out", `k_${kind.name}.blood`, "--namespace", `${setting}.k_${kind.name}`, "--url", url], { cwd: dir });
         written.push({ ...kind });
       } catch (error) {
-        const why = (error as { stderr: string }).stderr.trim().split("\n").map((line) => line.replace(/^✗ queries\/[^/]*\//, "")).join("; ");
+        // The generator's own reason, and of the engine's, which has a place in the statement, only that it is one.
+        const lines = (error as { stderr: string }).stderr.trim().split("\n").map((line) => line.replace(/^✗ queries\/[^/]*\//, "").replace(/^(\w+\.sql):\d+:\d+: .*/, "$1: refused by the engine"));
+        const why = [...new Set(lines)].join("; ");
         for (const value of kind.values) refused.push(`${database} ${setting} ${kind.name} ${JSON.stringify(value)}: no code: ${why}`);
       }
     }
