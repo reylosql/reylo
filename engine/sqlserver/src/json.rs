@@ -64,14 +64,14 @@ pub struct Asked {
     index: usize,
 }
 
-/// A value the rules a result column is read by ([`crate::nulls`]) call never NULL where the columns they
-/// look at hold none: the ones the WHERE keeps no NULL of (`kept`), and the ones a probe says.
+/// What the rules a result column is read by ([`crate::nulls`]) say of a value they may call never NULL.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Proof {
-    value: Expr,
-    nonempty: bool,
-    kept: Vec<String>,
-    asked: Vec<(String, Asked)>,
+pub enum Proof {
+    /// It never is.
+    Never,
+    /// It never is where the columns the rules look at hold no NULL: the ones the WHERE keeps none of
+    /// (`kept`), and the ones a probe says it of. `nonempty` is whether its aggregates read a row.
+    Where { value: Expr, nonempty: bool, kept: Vec<String>, asked: Vec<(String, Asked)> },
 }
 
 /// One key of an object.
@@ -108,18 +108,26 @@ struct Scope {
 struct Level {
     scope: Scope,
     group_by: String,
-    /// A plain group holds an input row. A total or an ungrouped aggregate may have none.
-    nonempty: bool,
+    /// Whether each group holds an input row, as a plain one does. A total may have none.
+    holds_row: bool,
     /// The result expressions share a probe, and an aggregate's inputs share an ungrouped one.
     probe: Option<usize>,
     inputs: Option<usize>,
     /// The levels around this one, nearest last, whose names a correlated value may read.
     outer: Vec<Scope>,
-    /// The columns the WHERE keeps no NULL of, as it writes them.
+    /// The columns the WHERE keeps no NULL of, as it writes them, in the rows the SELECT returns, and in the
+    /// ones it reads of its own FROM.
     kept: HashSet<String>,
+    kept_rows: HashSet<String>,
 }
 
 impl Level {
+    /// Whether the aggregates `e` calls read a row, as each group of this level holds one, and none may be an
+    /// outer query's.
+    fn reads_row(&self, e: &Expr) -> bool {
+        self.holds_row && (self.outer.is_empty() || !calls_theirs(e, &self.scope.names))
+    }
+
     fn nested(&self, select: &sqlparser::ast::Select) -> Level {
         let mut outer = self.outer.clone();
         outer.push(self.scope.clone());
@@ -158,21 +166,23 @@ fn item_expr(item: &SelectItem) -> Option<&Expr> {
 fn level(select: &sqlparser::ast::Select, outer: Vec<Scope>) -> Level {
     let (from, group_by) = (&select.from, &select.group_by);
     let (grouping, holds_row) = crate::nulls::groups(select);
-    let nonempty = outer.is_empty() && holds_row;
     let sets = grouping == crate::grouping::Grouping::Sets;
-    let names = crate::levels::names(from).iter().map(|n| n.to_ascii_lowercase()).collect();
+    let names = crate::levels::names(from);
+    let theirs = |column: &Expr| matches!(column, Expr::CompoundIdentifier(parts) if parts.len() == 2 && !names.contains(&parts[0].value));
+    let kept_rows = crate::nulls::kept(select).into_iter().filter(|column| !theirs(column)).map(Expr::to_string).collect();
     let group_by = match group_by {
         GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty() => String::new(),
         g => format!(" {g}"),
     };
     let from = from.iter().map(TableWithJoins::to_string).collect::<Vec<_>>().join(", ");
-    Level { scope: Scope { from, names, sets }, group_by, outer, nonempty, probe: None, inputs: None, kept: crate::nulls::filtered_by(select, grouping) }
+    Level { scope: Scope { from, names, sets }, group_by, outer, holds_row, probe: None, inputs: None, kept: crate::nulls::filtered_by(select), kept_rows }
 }
 
-/// Whether an expression calls an aggregate, a subquery's among them.
-fn groups(expr: &Expr) -> bool {
+/// Whether an expression calls an aggregate that is not certain to be of the query whose FROM gives `names`
+/// ([`crate::levels::qualified_by`]): it may group the rows of a query around that one.
+fn calls_theirs(expr: &Expr, names: &[String]) -> bool {
     let calls = sqlparser::ast::visit_expressions(expr, |e| match e {
-        Expr::Function(f) if crate::grouping::aggregate(f) => std::ops::ControlFlow::Break(()),
+        Expr::Function(f) if crate::grouping::aggregate(f) && !crate::levels::qualified_by(f, names) => std::ops::ControlFlow::Break(()),
         _ => std::ops::ControlFlow::Continue(()),
     });
     calls.is_break()
@@ -183,25 +193,31 @@ fn groups(expr: &Expr) -> bool {
 /// APPLY exposes the enclosing rows without flattening their names into the inner FROM.
 fn probe_sql(l: &Level, values: &[Expr]) -> String {
     let own = if l.scope.from.is_empty() { String::new() } else { format!(" FROM {}{}", l.scope.from, l.group_by) };
-    let outer = l.outer.iter().rev().filter(|s| !s.from.is_empty());
-    // SQL Server refuses an aggregate on the right of APPLY that groups the left's
-    // rows (4101). Keep those projections in scalar subqueries, one per value.
-    let mut scopes = outer.clone();
-    if let Some(first) = scopes.next_back().filter(|_| values.iter().any(groups)) {
-        let scalar = |e: &Expr| scopes.clone().fold(format!("(SELECT {e}{own})"), |sql, scope| format!("(SELECT {sql} FROM {})", scope.from));
-        let items = values.iter().map(scalar).collect::<Vec<_>>().join(", ");
-        return format!("SELECT {items} FROM {}", first.from);
-    }
-    let items = values.iter().enumerate().map(|(i, e)| format!("{e} AS [v{i}]")).collect::<Vec<_>>().join(", ");
-    let mut sql = format!("SELECT {items}{own}");
-    for Scope { from, names, .. } in outer {
+    let mut outer = l.outer.iter().filter(|s| !s.from.is_empty());
+    let first = outer.next();
+    let between: Vec<&Scope> = outer.rev().collect();
+    // SQL Server refuses an aggregate on the right of APPLY that groups the left's rows (4101). A value that
+    // may call one is a scalar subquery of its own, which the server says may be NULL whatever it holds.
+    let apart: Vec<bool> = values.iter().map(|e| first.is_some() && calls_theirs(e, &l.scope.names)).collect();
+    let items: Vec<String> = values.iter().zip(&apart).enumerate().filter(|(_, (_, apart))| !**apart).map(|(i, (e, _))| format!("{e} AS [v{i}]")).collect();
+    let mut sql = format!("SELECT {}{own}", items.join(", "));
+    let applied = |Scope { from, names, .. }: &Scope, sql: &str, list: &dyn Fn(&str) -> String| {
         let mut alias = String::from("__reylo");
-        while names.contains(&alias) {
+        while names.iter().any(|name| name.eq_ignore_ascii_case(&alias)) {
             alias.push('_');
         }
-        sql = format!("SELECT [{alias}].* FROM {from} CROSS APPLY ({sql}) AS [{alias}]");
+        let apply = if items.is_empty() { String::new() } else { format!(" CROSS APPLY ({sql}) AS [{alias}]") };
+        format!("SELECT {} FROM {from}{apply}", list(&alias))
+    };
+    for scope in between.iter().copied() {
+        sql = applied(scope, &sql, &|alias| format!("[{alias}].*"));
     }
-    sql
+    let Some(first) = first else { return sql };
+    let scalar = |e: &Expr| between.iter().fold(format!("(SELECT {e}{own})"), |sql, scope| format!("(SELECT {sql} FROM {})", scope.from));
+    applied(first, &sql, &|alias| match apart.contains(&true) {
+        false => format!("[{alias}].*"),
+        true => values.iter().zip(&apart).enumerate().map(|(i, (e, apart))| if *apart { scalar(e) } else { format!("[{alias}].[v{i}]") }).collect::<Vec<_>>().join(", "),
+    })
 }
 
 impl Builder<'_> {
@@ -234,36 +250,41 @@ impl Builder<'_> {
         passed_on(e, false, &mut passed);
         // A column that a GROUP BY's own expression reads is one of the rows it groups alone.
         let columns = passed.into_iter().map(|column| if column == e { at } else if level.group_by.is_empty() { self.ask(column, level) } else { self.of_rows(level, |b, rows| b.ask(column, rows)) }).collect();
-        // Outer scopes expose their input rows: an aggregate here can belong to
-        // any of them. A grouping set can also supply a NULL in place of a column
-        // of those rows, so, as in nulls::plan, don't narrow by that probe.
-        Json::Value { at, columns, nullable: level.outer.iter().any(|s| s.sets), proof: self.proof(e, level) }
+        let proof = self.proof(e, level);
+        // Outer scopes expose their input rows, where a grouping set can supply a NULL in place of a
+        // column of those rows, so, as in nulls::plan, don't narrow by that probe.
+        Json::Value { at, columns, nullable: level.outer.iter().any(|s| s.sets) && proof != Some(Proof::Never), proof }
     }
 
     /// What may say `e` is never NULL ([`Proof`]), each column the rules need beside the WHERE's asked of the
     /// rows they read: none where no answer would have them say it, and for a column alone, whose own probe
     /// does.
     fn proof(&mut self, e: &Expr, level: &mut Level) -> Option<Proof> {
+        // Grouping sets, this query's or one's around it, null a column whatever its rows hold.
+        let sets = level.scope.sets || level.outer.iter().any(|s| s.sets);
+        let nonempty = level.reads_row(e);
+        if crate::nulls::never_null_by(e, nonempty, self.levels, &mut |column| !sets && level.kept.contains(&column.to_string())) {
+            return Some(Proof::Never);
+        }
         let (mut kept, mut needed) = (Vec::new(), Vec::new());
-        let sets = level.scope.sets;
-        let proves = crate::nulls::never_null_by(e, level.nonempty, self.levels, &mut |column| {
+        let proves = !sets && crate::nulls::never_null_by(e, nonempty, self.levels, &mut |column| {
             let text = column.to_string();
             if level.kept.contains(&text) {
                 kept.push(text);
+            } else if matches!(column, Expr::Identifier(name) if crate::reads::variable(name)) {
+                // The server says of any that it may be NULL.
+                return false;
             } else if !needed.contains(column) {
                 needed.push(column.clone());
             }
-            !sets
+            true
         });
-        if !proves || needed.first().is_some_and(|column| column == e) {
+        if !proves || needed.first() == Some(e) {
             return None;
         }
-        if crate::nulls::never_null_by(e, level.nonempty, self.levels, &mut |column| level.kept.contains(&column.to_string())) {
-            needed.clear();
-        }
-        let grouped = !level.group_by.is_empty() || groups(e);
+        let grouped = !level.group_by.is_empty() || crate::grouping::calls_aggregate(e);
         let asked = needed.into_iter().map(|column| (column.to_string(), if grouped { self.of_rows(level, |b, rows| b.ask(&column, rows)) } else { self.ask(&column, level) })).collect();
-        Some(Proof { value: e.clone(), nonempty: level.nonempty, kept, asked })
+        Some(Proof::Where { value: e.clone(), nonempty, kept, asked })
     }
 
     /// The JSON `e` builds, read at `level`; at the top, `None` where it builds none, or none a
@@ -312,7 +333,7 @@ impl Builder<'_> {
                     "json_objectagg" => {
                         let [FunctionArg::ExprNamed { arg: FunctionArgExpr::Expr(value), operator: FunctionArgOperator::Colon, .. }] = args.as_slice() else { return None };
                         let absent_on_null = clauses.iter().any(|c| matches!(c, FunctionArgumentClause::JsonNullClause(JsonNullClause::AbsentOnNull)));
-                        Some(Json::Record { values: Box::new(self.aggregate_value(value, level)), absent_on_null, nullable: !level.nonempty })
+                        Some(Json::Record { values: Box::new(self.aggregate_value(value, level)), absent_on_null, nullable: !level.reads_row(e) })
                     }
                     "json_object" => {
                         let absent = clauses.iter().any(|c| matches!(c, FunctionArgumentClause::JsonNullClause(JsonNullClause::AbsentOnNull)));
@@ -330,7 +351,7 @@ impl Builder<'_> {
                         if name == "json_arrayagg" {
                             let [item] = args.as_slice() else { return None };
                             let items = Box::new(self.aggregate_value(arg(item)?, level));
-                            return Some(Json::Array { items, nullable: !level.nonempty, skips_nulls });
+                            return Some(Json::Array { items, nullable: !level.reads_row(e), skips_nulls });
                         }
                         let items: Option<Vec<Json>> = args.iter().map(|a| arg(a).map(|v| self.embedded(v, level))).collect();
                         Some(Json::Tuple { items: items?, skips_nulls, nullable: false })
@@ -399,7 +420,7 @@ impl Builder<'_> {
 
     /// What `read` reads of `level`'s rows before its GROUP BY, in a probe of theirs.
     fn of_rows<T>(&mut self, level: &mut Level, read: impl FnOnce(&mut Self, &mut Level) -> T) -> T {
-        let mut rows = Level { probe: level.inputs, ..level.clone() };
+        let mut rows = Level { probe: level.inputs, kept: level.kept_rows.clone(), ..level.clone() };
         rows.group_by.clear();
         rows.scope.sets = false;
         let value = read(self, &mut rows);
@@ -593,9 +614,10 @@ impl Probe {
 impl Proof {
     /// Whether the rules call the value never NULL, by what the probes say of the columns it reads.
     fn holds(&self, probes: &[Probe], levels: &Levels) -> bool {
-        crate::nulls::never_null_by(&self.value, self.nonempty, levels, &mut |column| {
+        let Proof::Where { value, nonempty, kept, asked } = self else { return true };
+        crate::nulls::never_null_by(value, *nonempty, levels, &mut |column| {
             let text = column.to_string();
-            self.kept.contains(&text) || self.asked.iter().any(|(asked, at)| *asked == text && at.of(probes).is_some_and(|(column, _)| !column.nullable))
+            kept.contains(&text) || asked.iter().any(|(asked, at)| *asked == text && at.of(probes).is_some_and(|(column, _)| !column.nullable))
         })
     }
 }
@@ -749,7 +771,14 @@ mod tests {
         assert_eq!(typed(ungrouped), ("a b? c d e f g?".to_string(), 1));
         // A column inside a group's expression is asked of the rows it groups.
         let grouped = "select (select o.region, count(*) as n, sum(o.id) as total, abs(o.id) as a from orders o group by o.region, abs(o.id) for json path) as doc";
-        assert_eq!(typed(grouped), ("region? n total? a".to_string(), 2));
+        assert_eq!(typed(grouped), ("region? n total a".to_string(), 2));
+        // So is an outer query's column, but a total returns its row over none, whatever its WHERE keeps.
+        assert_eq!(typed("select (select o.id, count(*) as n, c.id, c.note as b from orders o where o.note = c.note group by o.id for json path) as doc from c").0, "id n id b");
+        for total in ["", " having count(*) = 0"] {
+            assert_eq!(typed(&format!("select (select c.note as b, count(*) as n from orders o where o.note = c.note{total} for json path) as doc from c")).0, "b? n");
+        }
+        assert_eq!(typed("select (select o.note as b, (select count(*) from t) as n from orders o where o.note > 1 for json path) as doc from c").0, "b n");
+        assert_eq!(typed("select (select o.note as b, (select max(o.id) from t) as n from orders o where o.note > 1 for json path) as doc from c").0, "b? n?");
         assert_eq!(typed("select (select o.region, count(*) as n from orders o group by o.region for json path) as doc").1, 1);
     }
 
@@ -905,5 +934,8 @@ mod tests {
         assert_eq!(p.probes, ["SELECT [__reylo_].* FROM amounts __reylo CROSS APPLY (SELECT cost AS [v0]) AS [__reylo_]"]);
         let p = planned("select (select sum(amount) as s, max(c.id) as m from orders o for json path) as doc from customers c");
         assert_eq!(p.probes, ["SELECT (SELECT sum(amount) FROM orders o), (SELECT max(c.id) FROM orders o) FROM customers c"]);
+        // One surely the subquery's own stands beside its columns, whose NULLs the server then says.
+        let p = planned("select (select o.status, count(*) as n, sum(amount) as s, max(o.id) as m from orders o where o.customer_id = c.id group by o.status for json path) as doc from customers c");
+        assert_eq!(p.probes[0], "SELECT [__reylo].[v0], [__reylo].[v1], (SELECT sum(amount) FROM orders o GROUP BY o.status), [__reylo].[v3] FROM customers c CROSS APPLY (SELECT o.status AS [v0], count(*) AS [v1], max(o.id) AS [v3] FROM orders o GROUP BY o.status) AS [__reylo]");
     }
 }

@@ -85,7 +85,7 @@ impl Level<'_> {
 /// none, but a placeholder (`$identity`) is a column; and a built-in function, its name of one
 /// part, reads what its arguments read, where a name of several parts is a user's function or a
 /// column's method, which the parser folds into the name (`c.doc.value(…)`).
-fn qualified_by(f: &Function, names: &[String]) -> bool {
+pub(crate) fn qualified_by(f: &Function, names: &[String]) -> bool {
     let mut own = true;
     let _ = sqlparser::ast::visit_expressions(f, |e| {
         own &= match e {

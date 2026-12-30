@@ -11,7 +11,8 @@
 //! ALL` makes a group of every value the table holds, the WHERE's rows or not.
 
 use crate::levels::Level;
-use sqlparser::ast::{Expr, Function, GroupByExpr, Select, SelectItem};
+use sqlparser::ast::{Expr, Function, GroupByExpr, Query, Select, SelectItem, Visit, Visitor};
+use std::ops::ControlFlow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grouping {
@@ -79,6 +80,39 @@ fn aggregates(s: &Select) -> Vec<Function> {
 pub(crate) fn aggregate(f: &Function) -> bool {
     const AGGREGATES: &[&str] = &["count", "count_big", "sum", "avg", "min", "max", "string_agg", "stdev", "stdevp", "var", "varp", "checksum_agg", "approx_count_distinct", "json_objectagg", "json_arrayagg"];
     f.over.is_none() && AGGREGATES.contains(&crate::nulls::name_of(f).as_str())
+}
+
+/// Whether an expression calls an aggregate, a subquery's among them.
+pub(crate) fn calls_aggregate(e: &Expr) -> bool {
+    sqlparser::ast::visit_expressions(e, |e| if matches!(e, Expr::Function(f) if aggregate(f)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+}
+
+/// Whether the select list may call an aggregate of the SELECT's own that [`aggregates`] leaves out: one beside
+/// a subquery in its item, or inside one and over the SELECT's own columns alone.
+pub(crate) fn hides_aggregate(s: &Select) -> bool {
+    struct Calls {
+        names: Vec<String>,
+        depth: usize,
+    }
+    impl Visitor for Calls {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.depth += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            let reads = |f: &Function| sqlparser::ast::visit_expressions(f, |e| if matches!(e, Expr::CompoundIdentifier(_)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break();
+            match e {
+                Expr::Function(f) if aggregate(f) && (self.depth == 0 || (reads(f) && crate::levels::qualified_by(f, &self.names))) => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    s.projection.iter().any(|item| item.visit(&mut Calls { names: crate::levels::names(&s.from), depth: 0 }).is_break())
 }
 
 fn has_subquery(e: &Expr) -> bool {

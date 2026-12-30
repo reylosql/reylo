@@ -92,7 +92,7 @@ pub(crate) fn item_expr(item: &SelectItem) -> Option<&Expr> {
 pub fn plan(statement: &Statement, levels: &Levels) -> Plan {
     let Some((q, s)) = lone_select(statement) else { return Plan::default() };
     let (g, nonempty) = groups(s);
-    let filtered = filtered_by(s, g);
+    let filtered = filtered_by(s);
     let mut refs: Vec<String> = Vec::new();
     let mut decides = false;
     for item in &s.projection {
@@ -150,7 +150,7 @@ pub(crate) fn never_null(statement: Option<&Statement>, plan: &Plan, probed: Opt
     let (g, nonempty) = groups(s);
     // Each column the WHERE keeps no NULL of, each a CHECK holds, and each the probe described as
     // not NULL.
-    let mut known = filtered_by(s, g);
+    let mut known = filtered_by(s);
     known.extend(plan.checked.iter().cloned());
     if let Some(probed) = probed.filter(|p| p.len() == plan.refs.len()) {
         known.extend(plan.refs.iter().zip(probed).filter(|(_, nullable)| !**nullable).map(|(r, _)| r.clone()));
@@ -219,14 +219,24 @@ pub(crate) fn written(statement: Option<&Statement>, keys: Option<&Keys>, count:
     items.into_iter().map(|item| never_null_by(item, false, levels, &mut row)).collect()
 }
 
-/// The columns a lone SELECT's WHERE keeps no NULL of in every row it returns: none where grouping
-/// sets null a grouped column in the rows that sum others up.
-pub(crate) fn filtered_by(s: &Select, g: Grouping) -> HashSet<String> {
+/// The columns a SELECT's WHERE keeps no NULL of in every row it returns: none where grouping sets null
+/// a grouped column in the rows that sum others up, nor where it may return a row though its WHERE kept
+/// none, as a total does, beside which a variable or an outer query's column stands as it is.
+pub(crate) fn filtered_by(s: &Select) -> HashSet<String> {
+    let returns_kept_rows = match groups(s) {
+        (Grouping::Plain, _) => true,
+        (Grouping::Whole, holds_a_row) => holds_a_row,
+        (Grouping::None, _) => s.having.is_none() && !crate::grouping::hides_aggregate(s),
+        (Grouping::Sets, _) => false,
+    };
+    kept(s).into_iter().filter(|_| returns_kept_rows).map(Expr::to_string).collect()
+}
+
+/// The columns a SELECT's WHERE keeps no NULL of in the rows it reads.
+pub(crate) fn kept(s: &Select) -> Vec<&Expr> {
     let mut out = Vec::new();
-    if let Some(w) = s.selection.as_ref().filter(|_| g != Grouping::Sets) {
-        filtered(w, &mut out);
-    }
-    out.into_iter().map(Expr::to_string).collect()
+    s.selection.iter().for_each(|w| filtered(w, &mut out));
+    out
 }
 
 /// The columns the WHERE's top-level conjuncts keep no NULL of: a row where one is NULL makes the
@@ -419,7 +429,8 @@ fn never_null_in(e: &Expr, reads: &mut Reads) -> bool {
             let known = (reads.column)(e);
             known || (!reads.given.is_empty() && reads.given.contains(&e.to_string()))
         }
-        Expr::Value(v) => !matches!(v.value, Value::Null),
+        // `$identity` and `$rowguid` are columns.
+        Expr::Value(v) => !matches!(v.value, Value::Null | Value::Placeholder(_)),
         Expr::Nested(inner) => never_null_in(inner, reads),
         Expr::UnaryOp { op: UnaryOperator::Minus | UnaryOperator::Plus | UnaryOperator::BitwiseNot, expr } => never_null_in(expr, reads),
         Expr::BinaryOp { left, op, right } if matches!(op, BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Modulo | BinaryOperator::StringConcat | BinaryOperator::BitwiseAnd | BinaryOperator::BitwiseOr | BinaryOperator::BitwiseXor) => {
