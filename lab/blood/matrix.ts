@@ -196,6 +196,8 @@ const sqlite: Kind[] = Object.entries({ ...SQLITE, ...STRICT }).map(([name, type
 function schemas() {
   const pg = [
     ...["vector", "postgis", "citext", "hstore"].map((name) => `create extension ${name};`),
+    // JSON's text without the spaces between its tokens, those inside a string kept.
+    String.raw`create function spaceless(document text) returns text language sql immutable return regexp_replace(document, '("(?:[^"\\]|\\.)*")|\s+', '\1', 'g');`,
     "create type mood as enum ('sad', 'so-so', 'NULL');",
     "create type pair as (a int, b text);",
     "create domain price as numeric(10,2) check (value > 0);",
@@ -261,7 +263,7 @@ function test(database: "postgres" | "sqlite", setting: Setting, kind: Kind, dir
   const none = type === "sql.Val" ? "sql.null()" : ".None";
   // Compared by the database, as text: a `json` read as a value keeps its meaning, and not its spacing.
   const loose = kind.name === "json" && setting !== "text";
-  const shown = (a: string) => (loose ? `replace(${a}::text, ' ', '')` : `${a}::text`);
+  const shown = (a: string) => (loose ? `spaceless(${a}::text)` : `${a}::text`);
   const same = (a: string, b: string) => (pg ? `${shown(a)} is not distinct from ${shown(b)}` : `typeof(${a}) = typeof(${b}) and ${a} is ${b}`);
   const say = (place: Place, outcome: string) => `std.sys.Stdio.eprintln("cell\\t${kind.name}\\t\${id}\\t${place}\\t${outcome}")`;
   const call = (place: Place, name: Statement, args: string, then: string) => {
@@ -287,8 +289,8 @@ function test(database: "postgres" | "sqlite", setting: Setting, kind: Kind, dir
   });
   if (takes("WriteParams")) {
     const list = pg ? ", vs: present(r.vs)" : "";
-    lines.push(call("write", "write", `id: ${id(`id + ${base + 1000}`)}, v: ${v}, w: ${w}${list}`, stored("write", base + 1000, "w", pg ? ` and ${same("b.vs", "array[a.v]")}` : "")));
-    lines.push(call("null", "write", `id: ${id(`id + ${base + 3000}`)}, v: ${v}, w: ${none}${pg ? ", vs: []" : ""}`, stored("null", base + 3000, "n")));
+    lines.push(call("write", "write", `id: ${id(`id + ${base + 1000}`)}, v: ${v}, w: ${w}${list}`, stored("write", base + 1000, "w", pg ? ` and cardinality(b.vs) = 1 and ${same("b.vs[1]", "a.v")}` : "")));
+    lines.push(call("null", "write", `id: ${id(`id + ${base + 3000}`)}, v: ${v}, w: ${none}${pg ? ", vs: []" : ""}`, stored("null", base + 3000, "n", pg ? " and cardinality(b.vs) = 0" : "")));
   }
   if (takes("RowsListItem")) {
     const list = lists ? ", vs: r.vs.clone()" : "";
@@ -309,7 +311,7 @@ function test(database: "postgres" | "sqlite", setting: Setting, kind: Kind, dir
                 .None => { ${say("document", "wrong\\tread as ${doc.doc.v}, and not alone")} },
             }`
     : `let json = ${again}
-            ${judge("document", `select ${pg ? "\${json}::jsonb = to_jsonb(v)" : "json(\${json}) = json(json_quote(v))"} from k_${kind.name} where id = \${${id("id")}}`).replaceAll("${r.v}", "${json}")}`;
+            ${judge("document", `select ${pg ? (kind.name === "json" ? "spaceless(\${json}) = spaceless(v::text)" : "\${json}::jsonb::text = to_jsonb(v)::text") : "json(\${json}) = json(json_quote(v))"} from k_${kind.name} where id = \${${id("id")}}`).replaceAll("${r.v}", "${json}")}`;
   const document = kind.statements.document === undefined ? "" : `\n        ${call("document", "document", `id: ${id("id")}`, `
             let .Some(doc) = done else { ${say("document", "wrong\\tno row")}; continue }
             ${compared}
