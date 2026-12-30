@@ -148,6 +148,7 @@ pub enum Driver {
 
 impl Driver {
     /// The one driver `dialect`'s statements run on, where it has one of its own.
+    #[cfg(feature = "shown")]
     pub(crate) fn of(dialect: Dialect) -> Option<Driver> {
         match dialect {
             Dialect::Sqlserver => Some(Driver::Tiberius),

@@ -620,7 +620,7 @@ fn digits(ty: &Ty, input: &mut Input<'_>) -> Read<String> {
     if scale == 0 {
         return Ok(whole);
     }
-    let digits = format!("{digits:0>1$}", scale + 1);
+    let digits = format!("{digits:0>width$}", width = scale + 1);
     let (before, after) = digits.split_at(digits.len() - scale);
     Ok(format!("{sign}{before}.{after}"))
 }
