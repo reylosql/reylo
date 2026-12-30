@@ -5,7 +5,7 @@
 //! each other.
 
 use crate::ts_module::{
-    compiled_text, element_kind, json_plan_codecs, literal, module_codecs, module_inputs, module_libraries, module_non_finite, reads_exactly, row_source,
+    compiled_text, element_kind, json_plan_codecs, plan_columns, literal, module_codecs, module_inputs, module_libraries, module_non_finite, reads_exactly, row_source,
     whole_array_kind, ModuleInput,
 };
 use crate::typescript::{bare_name, column_kind, holds_whole_arrays, is_mysql_set, is_row_kind, is_true, items, js_string, kind};
@@ -149,8 +149,22 @@ fn postgres_reader(p: &mut Pieces<'_>, m: &ModuleInput<'_>, k: &str, delimiter: 
     Some(p.call("arrayReader", &[or_none(scalar), delim, depth]))
 }
 
+/// The reader of a kind's text inside a document (src/resolve-*.ts, `inside`); none where the text is
+/// the value.
+fn inside(p: &mut Pieces<'_>, dialect: Dialect, kind: &str) -> Option<String> {
+    match (dialect, kind) {
+        (Dialect::Mysql, "bytes") => Some(p.name("mysqlReadWrittenBytes")),
+        (Dialect::Mysql, "bool") => Some(p.name("mysqlReadWrittenBit")),
+        (Dialect::Sqlserver, "bytes") => Some(p.name("mssqlReadWrittenBytes")),
+        (Dialect::Postgres, "bytes") => Some(p.name("readBytes")),
+        (Dialect::Postgres, "vector") => Some(p.name("readVector")),
+        (Dialect::Postgres, kind) if is_rare_kind(kind) => Some(p.call("kindReader", &[js_string(kind)])),
+        _ => None,
+    }
+}
+
 /// `read` with what the project's codecs and its document's numbers put around it.
-fn wrapped(p: &mut Pieces<'_>, k: &str, read: Option<String>, plan: &Value, codec: Option<&Value>, libraries: &str) -> Option<String> {
+fn wrapped(p: &mut Pieces<'_>, m: &ModuleInput<'_>, k: &str, read: Option<String>, plan: &Value, codec: Option<&Value>, libraries: &str) -> Option<String> {
     let mut read = read;
     if !plan.is_null() {
         let inner = if k == "json" && reads_exactly(k, plan) { p.name("readExactJson") } else { read.unwrap_or_else(|| "(v) => v".into()) };
@@ -158,7 +172,16 @@ fn wrapped(p: &mut Pieces<'_>, k: &str, read: Option<String>, plan: &Value, code
         json_plan_codecs(plan, &mut codecs);
         // A tuple a schema describes, beside a SQL array, is told from it by that schema.
         let matches = if holds(plan, &|key, _| key == "nested") { p.name("describes") } else { NONE.into() };
-        read = Some(if codecs.is_empty() { p.call("numbersReader", &[inner, literal(plan), matches]) } else { p.call("codedNumbersReader", &[inner, literal(plan), libraries.into(), matches]) });
+        let columns = plan_columns(plan);
+        read = Some(if !columns.is_empty() {
+            let readers: Vec<String> = columns.into_iter().filter_map(|kind| Some(format!("{}: {}", js_string(kind), inside(p, m.dialect, kind)?))).collect();
+            let readers = if readers.is_empty() { "{}".into() } else { format!("{{ {} }}", readers.join(", ")) };
+            p.call("columnNumbersReader", &[inner, literal(plan), readers, libraries.into(), matches])
+        } else if codecs.is_empty() {
+            p.call("numbersReader", &[inner, literal(plan), matches])
+        } else {
+            p.call("codedNumbersReader", &[inner, literal(plan), libraries.into(), matches])
+        });
     }
     match codec {
         Some(codec) => Some(p.call("codedReader", &[or_none(read), literal(codec), libraries.into()])),
@@ -592,7 +615,7 @@ pub(crate) fn module_statement(m: &ModuleInput<'_>, sql: &str, prefix: &str, mul
         .enumerate()
         .map(|(i, c)| {
             let own = reader(&mut p, m, c, plan(i));
-            wrapped(&mut p, &kinds[i], own, plan(i), codecs.get(&names[i]), &handed)
+            wrapped(&mut p, m, &kinds[i], own, plan(i), codecs.get(&names[i]), &handed)
         })
         .collect();
     let repeated = names.iter().enumerate().any(|(i, name)| names[..i].contains(name));
@@ -612,7 +635,7 @@ pub(crate) fn module_statement(m: &ModuleInput<'_>, sql: &str, prefix: &str, mul
                 if !is_row_kind(element_kind(&kinds[i])) || (codec.is_none() && plan(i).is_null()) {
                     return None;
                 }
-                wrapped(&mut p, &kinds[i], Some("read".into()), plan(i), codec, &handed).map(|read| format!("(read) => {read}"))
+                wrapped(&mut p, m, &kinds[i], Some("read".into()), plan(i), codec, &handed).map(|read| format!("(read) => {read}"))
             })
             .collect();
         let around = or_none(sparse(around));

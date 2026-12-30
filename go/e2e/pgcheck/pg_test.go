@@ -3,6 +3,7 @@ package pgcheck
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"strings"
@@ -10,10 +11,38 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/reylosql/reylo/go/e2e/pgdb"
 )
+
+// TestErrors is the errors a program tells apart: a row more than a statement can return, the database's own, and
+// a context's.
+func TestErrors(t *testing.T) {
+	ctx, conn := t.Context(), connect(t)
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	// A table of the same name first in the search path, with no key.
+	if _, err := tx.Exec(ctx, "create temp table users as select 1::bigint as id, 'a@b' as email, 'A' as name, null::text as bio, 'admin'::public.user_role as role, now() as created_at from generate_series(1, 2)"); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (pgdb.GetUserQuery{ID: 1}).Run(ctx, tx); !errors.Is(err, pgx.ErrTooManyRows) {
+		t.Errorf("two rows read as %+v %v", r, err)
+	}
+	var db *pgconn.PgError
+	if _, err := (pgdb.SetRoleQuery{ID: 1, Role: "owner"}).Run(ctx, conn); !errors.As(err, &db) || db.Code != "22P02" {
+		t.Errorf("an unknown role: %v", err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := (pgdb.CountUsersQuery{}).Run(canceled, conn); !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled: %v", err)
+	}
+}
 
 func TestPgx(t *testing.T) {
 	ctx := context.Background()

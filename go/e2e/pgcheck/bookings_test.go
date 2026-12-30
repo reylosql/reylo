@@ -98,7 +98,7 @@ func TestBookings(t *testing.T) {
 					t.Errorf("%q: %v", text, err)
 				}
 			}
-			for want, during := range map[string]pgtype.Range[time.Time]{"bound has no type": {Lower: at, Upper: at, Valid: true}, "isn't Valid": {Lower: at, LowerType: i, UpperType: none}, "null value in column": {}} {
+			for want, during := range map[string]pgtype.Range[time.Time]{"bound has no type": {Lower: at, Upper: at, Valid: true}, "isn't Valid": {Lower: at, LowerType: i, UpperType: none}, "parameter :during: null, which it takes none of": {}} {
 				if _, err := (pgdb.InsertCustomerBookingQuery{ID: 9, During: during, Price: r.Price}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), want) {
 					t.Errorf("%+v: %v", during, err)
 				}

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -103,7 +104,7 @@ func TestInDocument(t *testing.T) {
 		{pgx, "postgres", &Type{Kind: "struct", Label: "inet"}, false, "netip.Prefix"},
 		{pgx, "postgres", &Type{Kind: "integer", Bits: 32, Label: "oid"}, true, "string"},
 		{pgx, "postgres", &Type{Kind: "integer", Bits: 32, Label: "oid"}, false, "int32"},
-		{pgx, "postgres", &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}, false, "column \"c\" is bit"},
+		{pgx, "postgres", &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}, false, "pgtype.Bits"},
 		{pgx, "postgres", &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}, true, "string"},
 		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "enum", Label: "public.role"})}, false, "[]Role"},
 		{pgx, "postgres", &Type{Kind: "struct", Label: "public.point", Fields: []Slot{{Name: "x", Type: &Type{Kind: "integer", Bits: 32}, Nullable: true}}}, false, "Point"},
@@ -168,7 +169,9 @@ func TestRowParameterMembers(t *testing.T) {
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "date", Label: "date"}}, `time.Time {name: "x", value: reyloArg(r.X, reyloTextOf[time.Time]("date"))}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "union", Label: "inet"}, Nullable: true}, `*netip.Prefix {name: "x", value: reyloArg(r.X, reyloTextOf[*netip.Prefix]("inet")), null: true}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_text", Element: &Slot{Type: &Type{Kind: "string", Label: "text"}, Nullable: true}}, Optional: true}, `*[]string {name: "x", value: reyloFill(r.X), absent: r.X == nil}`},
-		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_box", Element: &Slot{Type: &Type{Kind: "struct", Label: "box"}, Nullable: true}}}, `[]string {name: "x", value: reyloOrEmpty(r.X)}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_box", Element: &Slot{Type: &Type{Kind: "struct", Label: "box"}, Nullable: true}}}, `[]pgtype.Box {name: "x", value: reyloNoNulls(slices.IndexFunc(r.X, func(v pgtype.Box) bool { return !v.Valid }), reyloArg(reyloOrEmpty(r.X), reyloWriteJoined(";", reyloTextOf[pgtype.Box]("box"))))}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "map", Label: "public.hstore"}, Optional: true}, `*pgtype.Hstore {name: "x", value: reyloArg(reyloFillHstore(r.X), reyloOrNull(reyloWriteHstore)), absent: r.X == nil}`},
+		{"postgres", Codecs{Nested: true}, Slot{Type: &Type{Kind: "array", Label: "_int4", Element: &Slot{Type: &Type{Kind: "integer", Bits: 32, Label: "int4"}, Nullable: true}}}, `pgtype.Array[int32] {name: "x", value: reyloArg(r.X, reyloWriteArray(reyloTextOf[int32]("int4")))}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_date", Element: &Slot{Type: &Type{Kind: "date", Label: "date"}, Nullable: true}}, Optional: true}, `*[]time.Time {name: "x", value: reyloArg(reyloFill(r.X), reyloOrNull(reyloWriteList(reyloTextOf[time.Time]("date")))), absent: r.X == nil}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "decimal", Label: "numeric"}, Optional: true}, `*pgtype.Numeric {name: "x", value: reyloArg(r.X, reyloTextOf[*pgtype.Numeric]("numeric")), absent: r.X == nil}`},
 		{"sqlite", Codecs{}, Slot{Type: &Type{Kind: "bytes"}, Optional: true}, `*[]byte {name: "x", value: reyloHex(reyloFill(r.X)), absent: r.X == nil}`},
@@ -177,7 +180,12 @@ func TestRowParameterMembers(t *testing.T) {
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "struct", Label: "public.geo", Fields: []Slot{{Name: "lat", Type: &Type{Kind: "float"}, Nullable: true}}}}, `Geo {name: "x", value: reyloObjectOf[Geo](r.X)}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "multirange", Label: "datemultirange", Subtype: &Type{Kind: "date", Label: "date"}}}, `pgtype.Multirange[pgtype.Range[time.Time]] {name: "x", value: reyloArg(reyloOrEmpty(r.X), reyloWriteMultirange(reyloTextOf[time.Time]("date")))}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "opaque", Label: "money"}, Nullable: true}, `*pgtype.Numeric {name: "x", value: reyloArg(r.X, reyloOrNull(reyloWriteMoney(reyloTextOf[pgtype.Numeric]("numeric")))), null: true}`},
-		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_jsonb", Element: &Slot{Type: &Type{Kind: "json", Label: "jsonb"}}}}, `[]json.RawMessage {name: "x", value: reyloArg(reyloOrEmpty(r.X), reyloWriteList(reyloWriteJSON[json.RawMessage]))}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_jsonb", Element: &Slot{Type: &Type{Kind: "json", Label: "jsonb"}}}}, `[]json.RawMessage {name: "x", value: reyloNoNulls(slices.IndexFunc(r.X, func(v json.RawMessage) bool { return v == nil }), reyloArg(reyloOrEmpty(r.X), reyloWriteList(reyloWriteJSON[json.RawMessage])))}`},
+		// A null in a list whose elements can't be one, as a pgtype value that isn't Valid is.
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_numeric", Element: &Slot{Type: &Type{Kind: "decimal", Label: "numeric"}}}}, `[]pgtype.Numeric {name: "x", value: reyloNoNulls(slices.IndexFunc(r.X, func(v pgtype.Numeric) bool { return !v.Valid }), reyloArg(reyloOrEmpty(r.X), reyloWriteList(reyloTextOf[pgtype.Numeric]("numeric"))))}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_bytea", Element: &Slot{Type: &Type{Kind: "bytes", Label: "bytea"}}}, Optional: true}, `*[][]byte {name: "x", value: reyloNoNulls(slices.IndexFunc(reyloListOf(r.X), func(v []byte) bool { return v == nil }), reyloArg(reyloFill(r.X), reyloOrNull(reyloWriteList(reyloTextOf[[]byte]("bytea"))))), absent: r.X == nil}`},
+		{"postgres", Codecs{Nested: true}, Slot{Type: &Type{Kind: "array", Label: "_numeric", Element: &Slot{Type: &Type{Kind: "decimal", Label: "numeric"}}}, Optional: true}, `*pgtype.Array[pgtype.Numeric] {name: "x", value: reyloNoNulls(slices.IndexFunc(reyloElementsIn(r.X), func(v pgtype.Numeric) bool { return !v.Valid }), reyloArg(r.X, reyloOrNull(reyloWriteArray(reyloTextOf[pgtype.Numeric]("numeric"))))), absent: r.X == nil}`},
+		{"postgres", Codecs{Nested: true}, Slot{Type: &Type{Kind: "array", Label: "public._geo", Element: &Slot{Type: &Type{Kind: "struct", Label: "public.geo", Fields: []Slot{{Name: "lat", Type: &Type{Kind: "float"}, Nullable: true}}}, Nullable: true}}}, `pgtype.Array[Geo] {name: "x", value: reyloObjectsIn(reyloObjectOf[Geo])(r.X)}`},
 		// A type with no Go type of its own goes as its text.
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "range", Label: "public.floatrange"}}, `string {name: "x", value: r.X}`},
 	} {
@@ -358,10 +366,15 @@ func TestCodecTypes(t *testing.T) {
 		{&Type{Kind: "time", Label: "time"}, "pgtype.Time", "pgtype.Time", pgtypePath},
 		{&Type{Kind: "time", Label: "timetz", Offset: true}, "string", "string", ""},
 		{&Type{Kind: "opaque", Label: "money"}, "decimal.Decimal", "pgtype.Numeric", "github.com/shopspring/decimal"},
-		{&Type{Kind: "opaque", Label: "public.money"}, "", "", ""},
+		{&Type{Kind: "opaque", Label: "public.money"}, "string", "string", ""},
+		{&Type{Kind: "opaque", Label: "tsvector"}, "string", "string", ""},
+		{&Type{Kind: "xml", Label: "xml"}, "string", "string", ""},
+		{&Type{Kind: "struct", Label: "circle"}, "pgtype.Circle", "pgtype.Circle", pgtypePath},
+		{&Type{Kind: "map", Label: "public.hstore"}, "pgtype.Hstore", "pgtype.Hstore", pgtypePath},
+		{&Type{Kind: "unknown"}, "any", "any", ""},
 		{&Type{Kind: "range", Label: "numrange", Subtype: &Type{Kind: "decimal", Label: "numeric"}}, "pgtype.Range[decimal.Decimal]", "pgtype.Range[pgtype.Numeric]", pgtypePath},
 		{&Type{Kind: "multirange", Label: "datemultirange", Subtype: &Type{Kind: "date", Label: "date"}}, "pgtype.Multirange[pgtype.Range[time.Time]]", "pgtype.Multirange[pgtype.Range[time.Time]]", "time"},
-		{&Type{Kind: "range", Label: "public.floatrange", Subtype: &Type{Kind: "float", MantissaBits: 52}}, "", "", ""},
+		{&Type{Kind: "range", Label: "public.floatrange", Subtype: &Type{Kind: "float", MantissaBits: 52}}, "pgtype.Range[float64]", "pgtype.Range[float64]", pgtypePath},
 		{&Type{Kind: "json", Schema: []byte(`{"type":"number","format":"decimal"}`)}, "decimal.Decimal", "pgtype.Numeric", "github.com/shopspring/decimal"},
 		{&Type{Kind: "json", Schema: []byte(`{"type":"string","format":"uuid"}`)}, "uuid.UUID", "uuid.UUID", "uuid"},
 	} {
@@ -531,7 +544,7 @@ func TestUnqualified(t *testing.T) {
 // TestSelectsAll finds each statement that may return a table's columns in the table's order.
 func TestSelectsAll(t *testing.T) {
 	for sql, want := range map[string]bool{
-		"select * from users": true, "select u.*, 1 as one from users u": true, "SELECT DISTINCT *\nFROM users": true, "insert into users (id) values (1) returning *": true,
+		"select * from users": true, "select * # all\nfrom users": true, "select u.*, 1 as one from users u": true, "SELECT DISTINCT *\nFROM users": true, "insert into users (id) values (1) returning *": true,
 		"select /* all */ * from users": true, "select * -- all\nfrom users": true, "with u as (select * from users) select id from u": true, "table users": true, "/* all */ TABLE users": true, "with c as (select 1) table users": true, "select t.id from json_table(:doc, '$[*]' columns (id int path '$.id')) t": false, "delete from users output deleted.* where id = 1": true,
 		"select * except (id) from users": true, "select x.*;": true,
 		"select count(*) as total from users": false, "select price * quantity as total from items": false, "select 2 * :n as twice": false, "/* a comment */ select id from users": false, "select count( * ) from users": false,
@@ -550,7 +563,7 @@ func TestVectors(t *testing.T) {
 		target             target
 		dialect, read, arg string
 	}{
-		{pgx, "postgres", "reyloScanAs(&r.C, reyloReadVector)", "reyloArg(reyloOrEmpty(q.C), reyloWriteVector)"},
+		{pgx, "postgres", "reyloScanAs(&r.C, reyloReadVector)", `reyloNamed("q.sql: parameter :c", reyloArg(reyloOrEmpty(q.C), reyloWriteVector))`},
 		{sqlLib, "mysql", "reyloScanInto(&r.C, reyloParseMySQLVector)", "reyloVectorText(reyloOrEmpty(q.C))"},
 	} {
 		p := newPkg("db", c.target)
@@ -646,6 +659,42 @@ func TestGoFile(t *testing.T) {
 	for dir, want := range map[string]string{"type": "queriestype", "db": "db", "2024": "queries2024"} {
 		if got := packageName(dir); got != want {
 			t.Errorf("%s is the package %s, want %s", dir, got, want)
+		}
+	}
+}
+
+// TestSentText writes a statement's text into Go as it is, but for what follows a SQLite one, which mattn/go-sqlite3
+// would run as another.
+func TestSentText(t *testing.T) {
+	for _, sql := range []string{"select 1", "select '`'", "delete from t -- old\rwhere a", "select 'a\r\nb'", "select '\ufeff\x00'", "select '\xff'"} {
+		if got, err := strconv.Unquote(goString(sql)); err != nil || got != sql {
+			t.Errorf("%q is written %s", sql, goString(sql))
+		}
+	}
+	for sql, want := range map[string]string{
+		"select 1": "select 1", "select 1;": "select 1", "select 1 ; -- all\n": "select 1 ", "select 1;/* a */ ;-- b": "select 1", "select 1 -- a;\n": "select 1 -- a;\n", "select ';--'": "select ';--'",
+		"select 'it''s;' ; -- b": "select 'it''s;' ", "select [a;--] from t;": "select [a;--] from t", "select 1; select 2": "select 1; select 2", "select 1 /* ; */": "select 1 /* ; */", "select \"a;b\", `;`; --": "select \"a;b\", `;`",
+	} {
+		if got := untailed(sql); got != want {
+			t.Errorf("%q is sent as %q, not %q", sql, got, want)
+		}
+	}
+}
+
+// TestNamesWithLineBreaks keeps a name the database or the statement gives in the comment it stands in.
+func TestNamesWithLineBreaks(t *testing.T) {
+	line := "a\nfunc init() {}\r//"
+	outs, err := Generate(pgx, Codecs{}, "db", []string{"q.sql"}, []Descriptor{{File: "q.sql", SQL: "select 1", Dialect: Dialect{Name: "postgres"}, Result: &Table{Cardinality: "one", Columns: []Slot{
+		{Name: "a", Type: &Type{Kind: "enum", Label: "public." + line, Of: &Type{Kind: "string"}, Values: []EnumValue{{Value: "x"}}}},
+		{Name: "b", Type: &Type{Kind: "struct", Label: "public.b" + line, Fields: []Slot{{Name: "x", Type: &Type{Kind: "boolean"}, Nullable: true}}}},
+		{Name: "c", Comment: line, Type: &Type{Kind: "json", Schema: []byte(`{"type":"object","properties":{"k":{"type":"string"}}}`)}},
+	}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, src := range outs {
+		if strings.Contains(string(src), "\nfunc init()") {
+			t.Errorf("%s has a name's own code in it:\n%s", name, src)
 		}
 	}
 }

@@ -147,6 +147,7 @@ How the migrations reach the object:
 - If `reylo migrate deploy` would refuse your files, `migrate` throws the same refusal and runs nothing. An example is a migration the lock doesn't list yet.
 - When an object starts, it runs the migrations it hasn't run, each in a transaction. It records them in `__reylo_migrations`. So a deploy reaches each object the next time it runs.
 - If an object ran an edited migration, or split from the bundle's history, `migrate` throws and runs nothing. After a rollback, where the object ran newer migrations than the bundle has, `migrate` warns and runs nothing. Queries in the older code fail if they read what those migrations changed.
+- An object doesn't check for the `__protected` table that [guards a database](/docs/migrate/cli#protect). A migration that drops a column always runs.
 
 A bundle holds one project's migrations. For an object in a folder [of its own](#local-database), name that folder:
 

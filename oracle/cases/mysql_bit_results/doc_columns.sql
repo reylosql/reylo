@@ -1,0 +1,1 @@
+select json_object('m', f.mask, 'e', f.enabled, 'most', max(g.mask), 'least', min(g.enabled), 's', (select h.mask from flags h where h.id = f.id), 'c', count(*)) as o from flags f join flags g on g.id >= f.id group by f.id, f.mask, f.enabled

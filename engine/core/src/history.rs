@@ -9,6 +9,11 @@ pub const HISTORY_TABLE: &str = "__reylo_migrations";
 /// as in use: one row while the run lasts, made beside [`HISTORY_TABLE`] the first time a run needs it.
 pub const RUN_TABLE: &str = "__reylo_migrations_lock";
 
+/// The table whose being there marks a database as protected: the development commands refuse it, and
+/// a deploy refuses a drop its migration doesn't state. Named for what it says rather than for Reylo,
+/// so that another tool may read it, or make it, too.
+pub const PROTECTED_TABLE: &str = "__protected";
+
 /// The history tables other migration tools keep, each left out as Reylo's own is. A project that
 /// moves to Reylo Migrate starts from its own schema, and a database that still holds its old tool's
 /// table, which that tool may go on reading until the move is done, matches the files. Each is known
@@ -56,9 +61,9 @@ pub const OTHER_HISTORY_TABLES: &[&str] = &[
     "atlas_schema_revisions",
 ];
 
-/// Every table a migration tool keeps: Reylo Migrate's own and other tools'.
+/// Every table a migration tool keeps: Reylo Migrate's own and other tools', and a protected database's mark.
 pub fn tables() -> impl Iterator<Item = &'static str> {
-    [HISTORY_TABLE, RUN_TABLE].into_iter().chain(OTHER_HISTORY_TABLES.iter().copied())
+    [HISTORY_TABLE, RUN_TABLE, PROTECTED_TABLE].into_iter().chain(OTHER_HISTORY_TABLES.iter().copied())
 }
 
 /// Whether `name` is a migration tool's table ([`tables`]), in any case.
@@ -94,9 +99,11 @@ mod tests {
     fn reylo_tables_and_others_in_any_case() {
         assert!(is_history("__reylo_migrations"));
         assert!(is_history("__reylo_migrations_lock"));
+        assert!(is_history("__protected"));
         assert!(is_history("SEQUELIZEMETA"));
         assert!(is_history("__efmigrationshistory"));
         assert!(!is_history("migrations"));
         assert!(!is_history("users"));
+        assert!(!is_history("protected"));
     }
 }

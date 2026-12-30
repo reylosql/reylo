@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -28,7 +29,7 @@ type InsertCustomerBookingQuery struct {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertCustomerBookingQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	tag, err := db.Exec(ctx, insertCustomerBookingSQL, reyloMoney{}, q.ID, reyloArg(q.During, reyloWriteRange(reyloTextOf[time.Time]("timestamptz"))), reyloArg(q.Days, reyloOrNull(reyloWriteRange(reyloTextOf[pgtype.Date]("date")))), reyloArg(reyloOrEmpty(q.Free), reyloWriteMultirange(reyloTextOf[string]("text"))), reyloArg(reyloOrEmpty(q.Seats), reyloWriteList(reyloWriteRange(reyloTextOf[int32]("int4")))), reyloArg(q.Price, reyloWriteMoney(reyloTextOf[string]("text"))), reyloArg(reyloOrEmpty(q.Extras), reyloWriteList(reyloWriteMoney(reyloTextOf[string]("text")))), reyloArg(q.Opens, reyloOrNull(reyloWriteClock(true))))
+	tag, err := db.Exec(ctx, insertCustomerBookingSQL, reyloMoney{}, q.ID, reyloNamed("insert_customer_booking.sql: parameter :during", reyloNotNull(q.During.Valid, reyloArg(q.During, reyloWriteRange(reyloTextOf[time.Time]("timestamptz"))))), reyloNamed("insert_customer_booking.sql: parameter :days", reyloArg(q.Days, reyloOrNull(reyloWriteRange(reyloTextOf[pgtype.Date]("date"))))), reyloNamed("insert_customer_booking.sql: parameter :free", reyloArg(reyloOrEmpty(q.Free), reyloWriteMultirange(reyloTextOf[string]("text")))), reyloNamed("insert_customer_booking.sql: parameter :seats", reyloNoNulls(slices.IndexFunc(q.Seats, func(v pgtype.Range[int32]) bool { return !v.Valid }), reyloArg(reyloOrEmpty(q.Seats), reyloWriteList(reyloWriteRange(reyloTextOf[int32]("int4")))))), reyloNamed("insert_customer_booking.sql: parameter :price", reyloArg(q.Price, reyloWriteMoney(reyloTextOf[string]("text")))), reyloNamed("insert_customer_booking.sql: parameter :extras", reyloArg(reyloOrEmpty(q.Extras), reyloWriteList(reyloWriteMoney(reyloTextOf[string]("text"))))), reyloNamed("insert_customer_booking.sql: parameter :opens", reyloArg(q.Opens, reyloOrNull(reyloWriteClock(true)))))
 	if err != nil {
 		return 0, err
 	}
@@ -39,7 +40,7 @@ func (q InsertCustomerBookingQuery) Run(ctx context.Context, db DBTX) (int64, er
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q InsertCustomerBookingQuery) Queue(b *pgx.Batch) *Queued[int64] {
 	r := new(Queued[int64])
-	b.Queue(insertCustomerBookingSQL, reyloMoney{}, q.ID, reyloArg(q.During, reyloWriteRange(reyloTextOf[time.Time]("timestamptz"))), reyloArg(q.Days, reyloOrNull(reyloWriteRange(reyloTextOf[pgtype.Date]("date")))), reyloArg(reyloOrEmpty(q.Free), reyloWriteMultirange(reyloTextOf[string]("text"))), reyloArg(reyloOrEmpty(q.Seats), reyloWriteList(reyloWriteRange(reyloTextOf[int32]("int4")))), reyloArg(q.Price, reyloWriteMoney(reyloTextOf[string]("text"))), reyloArg(reyloOrEmpty(q.Extras), reyloWriteList(reyloWriteMoney(reyloTextOf[string]("text")))), reyloArg(q.Opens, reyloOrNull(reyloWriteClock(true)))).Exec(func(tag pgconn.CommandTag) error {
+	b.Queue(insertCustomerBookingSQL, reyloMoney{}, q.ID, reyloNamed("insert_customer_booking.sql: parameter :during", reyloNotNull(q.During.Valid, reyloArg(q.During, reyloWriteRange(reyloTextOf[time.Time]("timestamptz"))))), reyloNamed("insert_customer_booking.sql: parameter :days", reyloArg(q.Days, reyloOrNull(reyloWriteRange(reyloTextOf[pgtype.Date]("date"))))), reyloNamed("insert_customer_booking.sql: parameter :free", reyloArg(reyloOrEmpty(q.Free), reyloWriteMultirange(reyloTextOf[string]("text")))), reyloNamed("insert_customer_booking.sql: parameter :seats", reyloNoNulls(slices.IndexFunc(q.Seats, func(v pgtype.Range[int32]) bool { return !v.Valid }), reyloArg(reyloOrEmpty(q.Seats), reyloWriteList(reyloWriteRange(reyloTextOf[int32]("int4")))))), reyloNamed("insert_customer_booking.sql: parameter :price", reyloArg(q.Price, reyloWriteMoney(reyloTextOf[string]("text")))), reyloNamed("insert_customer_booking.sql: parameter :extras", reyloArg(reyloOrEmpty(q.Extras), reyloWriteList(reyloWriteMoney(reyloTextOf[string]("text"))))), reyloNamed("insert_customer_booking.sql: parameter :opens", reyloArg(q.Opens, reyloOrNull(reyloWriteClock(true))))).Exec(func(tag pgconn.CommandTag) error {
 		r.value, r.done = tag.RowsAffected(), true
 		return nil
 	})

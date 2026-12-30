@@ -25,7 +25,7 @@ type UsersByBalanceRow struct {
 
 // Run runs the statement and returns every row.
 func (q UsersByBalanceQuery) Run(ctx context.Context, db DBTX) ([]UsersByBalanceRow, error) {
-	rows, err := db.QueryContext(ctx, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2, @p_3 = @p_3 /* users_by_balance.sql */", reyloDeclared(usersByBalanceSQL, reyloDecimal("decimal(12, 2)", 10, 2, &q.Exact), reyloDecimal("decimal(38, 19)", 19, 19, &q.Low), reyloDecimal("decimal(38, 19)", 19, 19, &q.High))...)
+	rows, err := db.QueryContext(ctx, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2, @p_3 = @p_3", reyloDeclared(usersByBalanceSQL, reyloDecimal("decimal(12, 2)", 10, 2, &q.Exact), reyloDecimal("decimal(38, 19)", 19, 19, &q.Low), reyloDecimal("decimal(38, 19)", 19, 19, &q.High))...)
 	if err != nil {
 		return nil, err
 	}
@@ -34,7 +34,7 @@ func (q UsersByBalanceQuery) Run(ctx context.Context, db DBTX) ([]UsersByBalance
 
 // All runs the statement and yields its rows as they arrive.
 func (q UsersByBalanceQuery) All(ctx context.Context, db DBTX) iter.Seq2[UsersByBalanceRow, error] {
-	return reyloEach(ctx, db, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2, @p_3 = @p_3 /* users_by_balance.sql */", reyloDeclared(usersByBalanceSQL, reyloDecimal("decimal(12, 2)", 10, 2, &q.Exact), reyloDecimal("decimal(38, 19)", 19, 19, &q.Low), reyloDecimal("decimal(38, 19)", 19, 19, &q.High)), scanUsersByBalanceRow)
+	return reyloEach(ctx, db, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2, @p_3 = @p_3", reyloDeclared(usersByBalanceSQL, reyloDecimal("decimal(12, 2)", 10, 2, &q.Exact), reyloDecimal("decimal(38, 19)", 19, 19, &q.Low), reyloDecimal("decimal(38, 19)", 19, 19, &q.High)), scanUsersByBalanceRow)
 }
 
 func scanUsersByBalanceRow(rows *sql.Rows) (r UsersByBalanceRow, err error) {

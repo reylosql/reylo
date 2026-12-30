@@ -845,13 +845,16 @@ impl Alterer for SqlserverAlterer {
     }
 
     /// A `GO` line before and after each statement that must open its batch, above the comments
-    /// that speak of it.
+    /// that speak of it, and after a column's rename, whose new name the rest of its batch can't read.
     fn finish(&self, statements: &mut Vec<String>) {
         let mut out: Vec<String> = Vec::new();
         let last = statements.iter().rposition(|s| !s.starts_with("--"));
         for (k, s) in statements.iter().enumerate() {
             if s.starts_with("--") || !opens_batch(s) {
                 out.push(s.clone());
+                if s.starts_with("exec sp_rename ") && s.ends_with(", N'COLUMN'") && last.is_some_and(|last| k < last) {
+                    out.push(GO.into());
+                }
                 continue;
             }
             let mut at = out.len();
@@ -922,6 +925,10 @@ mod tests {
         SqlserverAlterer.finish(&mut first);
         assert_eq!(first, ["create schema app", "GO", "create table app.t (id int not null)"]);
         assert_eq!(written(&first), "create schema app;\nGO\n\ncreate table app.t (id int not null);\n");
+        let rename = "exec sp_rename N't.[a]', N'b', N'COLUMN'".to_string();
+        let mut renamed = vec![rename.clone(), "alter table t add check (b > 0)".to_string(), rename.clone()];
+        SqlserverAlterer.finish(&mut renamed);
+        assert_eq!(renamed, [rename.as_str(), "GO", "alter table t add check (b > 0)", &rename]);
     }
 
     #[test]

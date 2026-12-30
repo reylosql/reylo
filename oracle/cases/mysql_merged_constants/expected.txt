@@ -25,7 +25,7 @@ merge_view.sql: many () -> { id: int | bigint, m: int | bigint? }
 nbsp_alias.sql: many () -> { id: int,  v: bigint | int? }
 nested.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 outer_column.sql: many () -> { id: int, user_id: int?, m: int? }
-parameter.sql: many (m: int32) -> { id: int, user_id: int?, m: bigint? }
+parameter.sql: many (m: bigint) -> { id: int, user_id: int?, m: bigint? }
 parenthesized.sql: many () -> { id: int, user_id: int?, m: bigint | int? }
 passed_through.sql: many () -> { id: int, user_id: int, m: text(≤65535) }
 rebound_view.sql: many () -> { id: int, x: bigint | int? }

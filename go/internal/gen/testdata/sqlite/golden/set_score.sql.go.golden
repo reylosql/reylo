@@ -16,7 +16,7 @@ type SetScoreQuery struct {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q SetScoreQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	res, err := db.ExecContext(ctx, setScoreSQL, q.Score, q.ID)
+	res, err := db.ExecContext(ctx, setScoreSQL, reyloNamed("set_score.sql: parameter :score", reyloSQLiteFloat(q.Score)), q.ID)
 	if err != nil {
 		return 0, err
 	}

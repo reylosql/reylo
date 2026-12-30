@@ -47,7 +47,7 @@ func (q GetPlaceQuery) Queue(b *pgx.Batch) *Queued[*GetPlaceRow] {
 }
 
 func scanGetPlaceRow(row pgx.CollectableRow) (r GetPlaceRow, err error) {
-	if err = reyloScanFields(row, []string{"id", "name", "spot", "area", "stops"}, &r.ID, &r.Name, reyloScanAs(&r.Spot, reyloReadGeometry), reyloScanAs(&r.Area, reyloReadGeometry), reyloScanAs(&r.Stops, reyloReadColons(reyloReadGeometry))); err != nil {
+	if err = reyloScanFields(row, []string{"id", "name", "spot", "area", "stops"}, &r.ID, &r.Name, reyloScanAs(&r.Spot, reyloReadGeometry), reyloScanAs(&r.Area, reyloReadGeometry), reyloScanAs(&r.Stops, reyloReadJoined(":", reyloReadGeometry))); err != nil {
 		err = fmt.Errorf("get_place.sql: %w", err)
 	}
 	return
