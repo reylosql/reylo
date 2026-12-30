@@ -4,8 +4,8 @@ grouped.sql: many () -> { a: bool?, count: int8 }
 grouped_total.sql: many () -> { a: bool?, count: int8 }
 inside.sql: many () -> { a: bool, b: bool, c: bool, d: int4(1 | 2) }
 json.sql: many () -> { j: json { has: boolean, none: boolean, in: boolean, edited: boolean?, ids: int32[], maybe: int32?[] } }
-json_nested.sql: many () -> { l: json ({ id: any, self: any, has: any })[]? }
-json_param.sql: many (1: text(¬NUL)) -> { j: json { has: boolean, in: boolean? }, l: json ({ has: boolean })[] }
+json_nested.sql: many () -> { l: json ({ id: int32, self: boolean, around: string, has: boolean, in: boolean? })[]?, m: json ({ id: int32, same: boolean })[]? }
+json_param.sql: many (1: text(¬NUL)) -> { j: json { has: boolean, none: boolean, both: boolean, case: 1 | 2, in: boolean?, out: boolean? }, l: json ({ has: boolean })[] }
 null_test.sql: many () -> { a: bool?, b: bool? }
 null_values.sql: many () -> { a: bool?, b: bool?, c: bool, d: bool?, e: bool }
 outer_joined.sql: many () -> { id: int4, a: bool?, b: bool? } key (id)

@@ -766,11 +766,12 @@ impl Conversion {
     }
 }
 
-/// A call [`Expr::Call`] reads: its arguments, each read once, and what holds of it where the
-/// check resolves it to the built-in.
+/// A call [`Expr::Call`] reads: its arguments, each read once, and what holds of it where every
+/// check resolves to the built-in: one, or for a list or a range each comparison it makes of them
+/// (`x IN (a, b)`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Call {
-    pub check: Check,
+    pub checks: Vec<Check>,
     pub args: Vec<Expr>,
     pub claim: Claim,
 }
@@ -870,7 +871,8 @@ impl Call {
 
     /// The fact of the call over its arguments' facts, where the check holds.
     fn over(&self, facts: &[Fact], leaves: Option<&[DescribedColumn]>) -> Option<Fact> {
-        let result = self.check.resolve(facts, leaves)?;
+        let results: Vec<Option<u32>> = self.checks.iter().map(|check| check.resolve(facts, leaves)).collect::<Option<_>>()?;
+        let result = results.first().copied().flatten();
         Some(match &self.claim {
             Claim::Every(first, ty) => {
                 let read = &facts[..first.unwrap_or(facts.len()).min(facts.len())];
@@ -3870,7 +3872,7 @@ impl Reader<'_> {
             (Dialect::Postgres, "array_remove", 2) if self.trust.builtin("array_remove") => {
                 let args = self.args(f, projection);
                 let claim = Claim::Removed(null_through_casts(&f.args[1], self.trust));
-                self.converted(Expr::Call(Box::new(Call { check: Check::builtin(), args, claim })), &f.args.iter().collect::<Vec<_>>(), |_| Role::Converted)
+                self.converted(Expr::Call(Box::new(Call { checks: vec![Check::builtin()], args, claim })), &f.args.iter().collect::<Vec<_>>(), |_| Role::Converted)
             }
             (Dialect::Postgres, "array_append" | "array_prepend", 2) if self.trust.builtin(&name) => Expr::Every(self.args(f, projection), Ty::Appends),
             (Dialect::Postgres, n, _) if POSTGRES_TOTAL.contains(&n) && self.trust.builtin(n) => {
@@ -4112,26 +4114,18 @@ impl Reader<'_> {
         for item in &list.items {
             operands.extend(self.compared(item));
         }
-        let read = Expr::Every(operands, Ty::Is(oid::BOOL));
         // Postgres converts the items to the common type of `x` and them, compared with `x` as it
         // is ([`Conversion`]); a row compares field by field.
         if rows {
-            return read;
+            return Expr::Every(operands, Ty::Is(oid::BOOL));
         }
         let nodes: Vec<&Node> = [left].into_iter().chain(&list.items).collect();
-        let read = self.converted(read, &nodes, |at| if at == 0 { Role::Beside } else { Role::Converted });
-        if !shadowed {
-            return read;
-        }
-        // The common type is that of `x` or of one of the items, so `x` is compared with a value of it.
-        let compared: Vec<Expr> = nodes.iter().map(|item| self.shadowed_comparison(&op, left, item)).collect();
-        Expr::Every([read].into_iter().chain(compared).collect(), Ty::Is(oid::BOOL))
-    }
-
-    /// `l op r` of a comparison a user also defined.
-    fn shadowed_comparison(&mut self, op: &str, l: &Node, r: &Node) -> Expr {
-        let operands = vec![self.read(l), self.read(r)];
-        self.shadowed_call(Kind::Infix, op, &[l, r], operands, Claim::Every(None, Ty::Is(oid::BOOL)))
+        let read = match shadowed {
+            // That type is `x`'s or one of the items', so `x` is compared with a value of it.
+            true => self.shadowed_comparisons((0..nodes.len()).map(|at| (if op == "=" { "=" } else { "<>" }, 0, at)), &nodes, operands),
+            false => Expr::Every(operands, Ty::Is(oid::BOOL)),
+        };
+        self.converted(read, &nodes, |at| if at == 0 { Role::Beside } else { Role::Converted })
     }
 
     /// `x BETWEEN a AND b` is `x >= a AND x <= b`, its `NOT` form `x < a OR x > b`, and the
@@ -4148,8 +4142,9 @@ impl Reader<'_> {
             }
             let inside = [protobuf::AExprKind::AexprBetween as i32, protobuf::AExprKind::AexprBetweenSym as i32].contains(&a.kind);
             let ops = if inside { [">=", "<="] } else { ["<", ">"] };
-            let compared = ops.iter().flat_map(|op| list.items.iter().map(move |bound| (op, bound))).map(|(op, bound)| self.shadowed_comparison(op, left, bound)).collect();
-            return Expr::Every(compared, Ty::Is(oid::BOOL));
+            let nodes = [left, &list.items[0], &list.items[1]];
+            let args = nodes.iter().map(|n| self.read(n)).collect();
+            return self.shadowed_comparisons(ops.into_iter().flat_map(|op| [(op, 0, 1), (op, 0, 2)]), &nodes, args);
         }
         let mut operands = self.compared(left);
         for item in &list.items {
@@ -5006,7 +5001,7 @@ pub fn scalar_subqueries(sql: &str) -> Option<Vec<Option<(String, String)>>> {
 }
 
 /// Whether a subquery is compared with a value, `x IN (SELECT …)` or `x op ANY` or `ALL (SELECT …)`.
-fn quantified(s: &protobuf::SubLink) -> bool {
+pub(crate) fn quantified(s: &protobuf::SubLink) -> bool {
     [protobuf::SubLinkType::AnySublink as i32, protobuf::SubLinkType::AllSublink as i32].contains(&s.sub_link_type)
 }
 
@@ -5634,7 +5629,17 @@ impl Reader<'_> {
     fn shadowed_call(&self, kind: Kind, name: &str, nodes: &[&Node], args: Vec<Expr>, claim: Claim) -> Expr {
         let operands = nodes.iter().enumerate().map(|(i, n)| self.fixed(n).map_or(Arg::At(i), Arg::Fixed)).collect();
         match self.trust.check(kind, name, operands) {
-            Some(check) => Expr::Call(Box::new(Call { check, args, claim })),
+            Some(check) => Expr::Call(Box::new(Call { checks: vec![check], args, claim })),
+            None => Expr::Unknown,
+        }
+    }
+
+    /// What is a boolean of the comparisons `pairs` names, each of two of `nodes` by their places, of an
+    /// operator a user also defined: non-null where every one of `args`, what the nodes give, is.
+    fn shadowed_comparisons(&self, pairs: impl Iterator<Item = (&'static str, usize, usize)>, nodes: &[&Node], args: Vec<Expr>) -> Expr {
+        let operand = |at: usize| self.fixed(nodes[at]).map_or(Arg::At(at), Arg::Fixed);
+        match pairs.map(|(op, l, r)| self.trust.check(Kind::Infix, op, vec![operand(l), operand(r)])).collect() {
+            Some(checks) => Expr::Call(Box::new(Call { checks, args, claim: Claim::Every(None, Ty::Is(oid::BOOL)) })),
             None => Expr::Unknown,
         }
     }
