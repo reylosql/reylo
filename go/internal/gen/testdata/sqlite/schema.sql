@@ -4,7 +4,8 @@ create table profiles (
 ) strict;
 create table visits (
   id integer primary key,
-  day date check (day is null or typeof(day) = 'text')
+  day date check (day is null or typeof(day) = 'text'),
+  token uuid check (token is null or typeof(token) = 'blob')
 );
 create table users (
   id integer primary key,

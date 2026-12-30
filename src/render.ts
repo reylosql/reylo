@@ -683,7 +683,8 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
     // which the parameter takes back beside an array of each row's own text.
     if (dialect === "postgres" && kind === "text" && bareName(t.element.type) === "record") return "string | string[]";
     if (kind.endsWith("[]")) {
-      const inner = inRow && t.element.type.kind !== "never" ? orNull(renderParamType(t.element.type, dialect, inRow, undefined, codecs)) : renderParamType(t.element.type, dialect, false, undefined, codecs);
+      // A MySQL VECTOR's floats are never null.
+      const inner = inRow && dialect !== "mysql" && t.element.type.kind !== "never" ? orNull(renderParamType(t.element.type, dialect, inRow, undefined, codecs)) : renderParamType(t.element.type, dialect, false, undefined, codecs);
       const element = elementKey === undefined ? inner : idType(inner, elementKey);
       if (nestsAnyDeep(t) && element !== "never") return `NestedArray<${element}>`;
       return elementKey === undefined && /[|&]/.test(element) ? `(${element})[]` : `${element}[]`;

@@ -101,8 +101,8 @@ pub(crate) fn labels(column_type: &str) -> Option<Vec<String>> {
 /// The type MySQL gives a column declared as a structured parameter's member is written, where the
 /// prepare's describe of the expansion's JSON_TABLE column says less: a BIT, of no known type where
 /// a derived table computes it ([`crate::mysql`]), a truth value (`bool`, `boolean`, `tinyint(1)`),
-/// which it describes as a TINYINT, and an ENUM, which it describes as text without its labels.
-/// None for every other type.
+/// which it describes as a TINYINT, an ENUM and a SET, which it describes as text without their
+/// labels, and a VECTOR and a geometry, which JSON_TABLE has no column of. None for every other type.
 pub(crate) fn member_type(written: &str) -> Option<Type> {
     let t: String = written.chars().filter(|c| !c.is_ascii_whitespace()).collect::<String>().to_ascii_lowercase();
     if t == "bit" {
@@ -114,19 +114,25 @@ pub(crate) fn member_type(written: &str) -> Option<Type> {
     if matches!(t.as_str(), "bool" | "boolean" | "tinyint(1)") {
         return Some(of(1, 0, 0, Some(1)));
     }
-    literal_labels(written).map(|labels| enumeration(Some(labels)))
+    if t == "vector" || t.starts_with("vector(") {
+        return Some(of(242, 0, 0, None));
+    }
+    if let Some(geometry) = spatial(&t, None) {
+        return Some(geometry);
+    }
+    literal_labels(written, "enum").map(|labels| enumeration(Some(labels))).or_else(|| literal_labels(written, "set").map(|labels| set_of(Some(labels))))
 }
 
-/// The labels of an `enum('a', 'b', …)` as a statement writes them: each a string literal with a
+/// The labels of an `enum('a', 'b', …)`, or of a `set(…)`, as a statement writes them: each a string literal with a
 /// quote doubled, its trailing spaces dropped as MySQL drops them from a label; what follows the
 /// list, as a character set does, leaves them as they are. One that holds a backslash names
 /// no label known here, since the session's escape mode decides how MySQL reads it.
-fn literal_labels(written: &str) -> Option<Vec<String>> {
+fn literal_labels(written: &str, of: &str) -> Option<Vec<String>> {
     let s = written.trim();
-    if !s.get(..4)?.eq_ignore_ascii_case("enum") {
+    if !s.get(..of.len())?.eq_ignore_ascii_case(of) {
         return None;
     }
-    let rest = s[4..].trim_start().strip_prefix('(')?;
+    let rest = s[of.len()..].trim_start().strip_prefix('(')?;
     let mut chars = rest.chars().peekable();
     let mut labels = Vec::new();
     loop {
@@ -518,8 +524,14 @@ mod tests {
         assert_eq!(member_type(r#"enum('new', 'it''s', "say ""hi""", 'gone  ')"#), Some(enumeration(Some(vec!["new".into(), "it's".into(), r#"say "hi""#.into(), "gone".into()]))));
         assert_eq!(label(member_type("ENUM('a')")), Some("enum".into()));
         assert_eq!(member_type("enum('new','done') character set utf8mb4"), Some(enumeration(Some(vec!["new".into(), "done".into()]))));
+        assert_eq!(member_type("SET('a', 'b') collate utf8mb4_bin"), Some(set_of(Some(vec!["a".into(), "b".into()]))));
+        for vector in ["vector", "VECTOR (3)"] {
+            assert_eq!(member_type(vector), Some(Type::array(Slot::non_null(Type::single())).named("vector")), "{vector}");
+        }
+        assert_eq!(member_type("Point"), spatial("point", None));
+        assert_eq!(label(member_type("geomcollection")), Some("geomcollection".into()));
         // A backslash reads one way or another as the session's escape mode says.
-        for other in ["tinyint", "tinyint(1) unsigned", "int", "varchar(8)", "enum()", "enum('a'", "set('a')", "bit(x)", r"enum('C:\temp')", r"enum('a\%b')", "日期", "e日"] {
+        for other in ["tinyint", "tinyint(1) unsigned", "int", "varchar(8)", "enum()", "enum('a'", "set()", r"set('a\b')", "bit(x)", r"enum('C:\temp')", r"enum('a\%b')", "日期", "e日"] {
             assert_eq!(member_type(other), None, "{other}");
         }
     }

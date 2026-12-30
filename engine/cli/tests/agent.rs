@@ -72,7 +72,7 @@ fn agent_docs_default_is_help_and_grouped_toc_without_page_content() {
     }
     assert!(list.contains("    /docs — Intro"));
     assert!(list.contains("    /docs/linting — Linting"));
-    assert!(list.contains("    /docs/codegen — Codegen"));
+    assert!(list.contains("    /docs/codegen — Generators"));
     assert!(list.contains("    /docs/postgres — Postgres"));
     assert!(list.contains("    /docs/migrate/cli — CLI"));
 }

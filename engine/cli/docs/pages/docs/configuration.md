@@ -397,8 +397,9 @@ Some codecs need extra setup:
 - **Decimals.** Install the library beside the `.sql` file, and use its package name. For big.js, also install `@types/big.js`. In decimal.js, arithmetic rounds to 20 significant digits unless you raise its `precision`.
 - **Temporal.** Needs a runtime with a global `Temporal`, and TypeScript's `esnext` lib.
 - **Vectors.** Typed as `Float32Array`, or `Float16Array` for a `halfvec`. A `halfvec` needs a runtime with a global `Float16Array`, and TypeScript's `es2025` lib.
-- **Geometries.** Install `@types/geojson`. The SRID is in `srid`. If a parameter has no `srid`, it takes the SRID of the table column it's written to or compared with.
+- **Geometries.** Install `@types/geojson`. The SRID is in `srid`. If a parameter has no `srid`, it takes the SRID of the table column it's written to or compared with. In `::rows(…)`, set it on each value.
 - **Network addresses.** Install ip-address. Typed as its `Address4` or `Address6`.
+- **Base64.** A [filter](https://reylo.dev/docs/typescript/dynamic-queries#filters) binds it as plain text. Decode it there: `decode(${hash}, 'base64')` on Postgres, `from_base64(${hash})` on MySQL.
 
 Typed arrays and addresses turn into objects in JSON. To send one, spread the array, or use the address's `.address`.
 
@@ -417,7 +418,7 @@ generators:
 
 How `generators` behaves:
 
-- **Built-in generators.** You can also call `reylo generate:typescript` or `reylo generate:rust-sqlx`, as in `queries: [reylo, generate:typescript, src/queries, --out, src/queries.ts]`. It runs from your project root, with the same `reylo` binary. No names are reserved.
+- **Built-in generators.** You can also call [`reylo generate:typescript`](https://reylo.dev/docs/typescript/codegen) or [`reylo generate:rust-sqlx`](https://reylo.dev/docs/rust#codegen), as in `queries: [reylo, generate:typescript, src/queries, --out, src/queries.ts]`. It runs from your project root, with the same `reylo` binary. No names are reserved.
 - **Command lists.** The list can't be empty. Arguments can use `${VAR}` and `${VAR:-fallback}`. An unset variable is an error only when that generator runs. Commands run from your project root, with the variables from your `.env` files.
 - **Execution order.** Generators run one at a time, in order of name. To run only some, name them with `-g`. Your schema and queries are analyzed once, when the first generator that isn't a built-in runs.
 - **Protocol.** Every other generator receives your database schema and analyzed queries over [JSON-RPC on stdio](https://reylo.dev/docs/codegen#custom-codegen). It writes its own files.

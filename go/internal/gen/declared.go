@@ -31,17 +31,16 @@ func readDeclared(slots []Slot, param bool) {
 	}
 }
 
-// declaredType is the type t's SQLite declaration means, or nil where t has one of its own, as a CHECK on
-// its typeof gives it, or the declaration doesn't say.
+// declaredType is the type t's SQLite declaration means, or nil where t has one of its own or the
+// declaration doesn't say.
 func declaredType(t *Type, param bool) *Type {
-	if t.Label == "" || t.Kind != "union" {
+	if t.Label == "" || t.Kind != "union" && t.Kind != "string" && t.Kind != "bytes" {
 		return nil
 	}
 	name := sqliteName(t.Label)
-	if name == "bool" || name == "boolean" {
-		return &Type{Kind: "boolean"}
-	}
 	if !param {
+		// One a CHECK on its typeof keeps to text, or a UUID's to bytes, is one still: a driver reads a
+		// date's text as a time.Time either way.
 		// A result alone: SQLite compares a parameter with what the column stores, where the same
 		// instant or UUID written another way is another value, and each driver writes a time.Time its
 		// own way.
@@ -55,6 +54,12 @@ func declaredType(t *Type, param bool) *Type {
 		case "uuid":
 			return &Type{Kind: "uuid"}
 		}
+	}
+	if t.Kind != "union" {
+		return nil
+	}
+	if name == "bool" || name == "boolean" {
+		return &Type{Kind: "boolean"}
 	}
 	switch sqliteAffinity(t.Label) {
 	case "integer":

@@ -58,6 +58,8 @@ export type ResolvedProject = {
   cache: string;
   /** Never fall back to analyses that couldn't be checked against a live database. */
   requireLive: boolean;
+  /** Whether every type is read from `reylo/.cache/` and the database never asked: `REYLO_OFFLINE` is on, whose reading leaves `url` undefined. */
+  offline: boolean;
   dialect: Dialect;
   /** Whether a parameter the statement does not type is an error rather than `unknown`: true unless the file says `allow_untyped_params: true`. */
   strictParams: boolean;
@@ -94,7 +96,7 @@ export type ResolvedProject = {
   schemaDeclared: boolean;
   /** That the file sets `url`, which Reylo does not read, and no `direct_url`: said once per project, never an error. */
   notice: string | undefined;
-  /** What the project is told when it has no connection: where to set one. */
+  /** What a statement with no analysis is told when the project has no connection: where to set one, or that the build is offline. */
   missingUrl: string;
 };
 
@@ -230,9 +232,10 @@ const CACHED_READ = 32;
 /**
  * The dialects the entries in the project's cache record (src/analyze.ts), which name the
  * database where no URL does: a build with no URL reads them. A few entries are read, which a
- * project's are all of one dialect unless its database changed.
+ * project's are all of one dialect unless its database changed. With `named`, the dialect of a URL
+ * left unread, that one alone where any entry is of it.
  */
-function cachedDialects(cache: string): Dialect[] {
+function cachedDialects(cache: string, named?: Dialect): Dialect[] {
   const dir = join(cache, "queries");
   let names: string[];
   try {
@@ -241,12 +244,13 @@ function cachedDialects(cache: string): Dialect[] {
     return [];
   }
   const found = new Set<Dialect>();
-  for (const name of names.slice(0, CACHED_READ)) {
+  for (const name of named ? names : names.slice(0, CACHED_READ)) {
     try {
       const { dialect } = JSON.parse(readFileSync(join(dir, name), "utf8")) as { dialect?: unknown };
+      if (named && dialect === named) return [named];
       if (dialect === "postgres" || dialect === "mysql" || dialect === "sqlite" || dialect === "clickhouse" || dialect === "sqlserver") found.add(dialect);
     } catch {}
-    if (found.size > 1) break;
+    if (!named && found.size > 1) break;
   }
   return [...found];
 }
@@ -583,6 +587,27 @@ function windowsShell(): { binary: string } | { error: string } {
   }
 }
 
+/** A line that opens with an error's name, a program's before it or not: `TypeError [ERR_X]: …`, `ENOENT: …`, `psql:a.sql:1: ERROR: …`. */
+const ERROR_LINE = /^(?:\S+: )?(?:[\w.$]*(?:[Ee]rror|Exception)|E[A-Z]+)(?: \[\w+\])?: (.*)/;
+
+/**
+ * Why a command failed, off its stderr: the first line that names an error, since a crash in Node,
+ * Bun or Python opens with where it happened, else the first line. One that says only that a
+ * command of its own failed gives way to what that command printed: the line after it where the
+ * script read that command's stderr, else the first. At most 300 characters, as a command can print
+ * a password. `command_error` in engine/native/src/project.rs reads the same.
+ */
+function commandError(stderr: string): string | undefined {
+  const lines = stderr.split(/\r?\n/).filter((line) => line.trim());
+  const errors = lines.flatMap((line, i) => {
+    const said = ERROR_LINE.exec(line)?.[1];
+    return said === undefined ? [] : [{ line, after: lines[i + 1] ?? "", command: /^Command | exit /.test(said) }];
+  });
+  const why = errors.find((e) => !e.command)?.line ?? (errors[0] && /^\S/.test(errors[0].after) ? errors[0].after : lines[0]);
+  const said = why?.trim().slice(0, 300).replace(/\.$/, "");
+  return said?.includes('Unknown file extension ".sql"') ? `${said}. Add --import reylo/register to the command` : said;
+}
+
 /** What a command in `direct_url` of the project file `file` prints, its trailing newlines dropped, or why it printed nothing usable. */
 function commandOutput(command: string, file: string, cwd: string, env: Record<string, string>, fresh: boolean): { value: string } | { error: string } {
   const key = `${cwd}\0${command}\0${JSON.stringify(Object.entries(env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))}`;
@@ -601,7 +626,7 @@ function commandOutput(command: string, file: string, cwd: string, env: Record<s
   const run = shell ? spawnSync(shell.binary, ["shell", "-c", command], options) : spawnSync(command, { ...options, shell: true });
   // Another command's refusal, from a run inside this one, is given whole, for the run outside to know its own by.
   const lines = run.stderr?.split(/\r?\n/).map((line) => line.trim()) ?? [];
-  const said = lines.find((line) => line.includes(ENDLESS) || line.includes(TOO_DEEP))?.replace(/\.$/, "") ?? lines.find(Boolean)?.slice(0, 300);
+  const said = lines.find((line) => line.includes(ENDLESS) || line.includes(TOO_DEEP))?.replace(/\.$/, "") ?? commandError(run.stderr ?? "");
   let outcome: { value: string } | { error: string };
   if (run.error) {
     const timedOut = (run.error as NodeJS.ErrnoException).code === "ETIMEDOUT";
@@ -623,15 +648,25 @@ function commandOutput(command: string, file: string, cwd: string, env: Record<s
 export const ANALYSIS_URL = "REYLO_ANALYSIS_URL";
 
 /**
+ * Whether `REYLO_OFFLINE` has a build read `reylo/.cache/` alone and never the database: 1, or true in
+ * any case, as a Rust build reads it (`offline` in engine/native/src/project.rs). Only the process
+ * environment sets it, never a `.env` file.
+ */
+function offlineSwitch(env: Record<string, string | undefined>): boolean {
+  return env.REYLO_OFFLINE === "1" || env.REYLO_OFFLINE?.toLowerCase() === "true";
+}
+
+/**
  * The project the directory `from` belongs to. `engine` reads the project file: any database's engine does
  * (src/engine.ts, `anyEngine`), and where reylo has none to run a project file is the project's error.
  * With `urlGiven`, a caller has named its own database, so the project's connection is left unread,
  * and neither a command in `direct_url` nor a variable it names can fail; with `url`, that database
- * is the project's, its source named in messages as `url.source` names it. The project is looked for
+ * is the project's, its source named in messages as `url.source` names it. With `live`, the caller
+ * reads the database alone and no cache, so `REYLO_OFFLINE` says nothing to it. The project is looked for
  * from `from`, the directory of the `.sql` file it is for (default `base`), and messages name its
  * files from `base`, which a caller gives as the file's package.
  */
-export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, base: string, env: Record<string, string | undefined> = process.env, options: { urlGiven?: boolean; url?: { value: string; source: string }; from?: string; inputs?: BuildInputs } = {}): ResolvedProject {
+export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, base: string, env: Record<string, string | undefined> = process.env, options: { urlGiven?: boolean; url?: { value: string; source: string }; live?: boolean; from?: string; inputs?: BuildInputs } = {}): ResolvedProject {
   const given = options.urlGiven || options.url !== undefined;
   const from = options.from ?? base;
   const file = findProjectFile(from, env);
@@ -720,14 +755,16 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, bas
   // The env files it read, and where the project file is or would go, so a .env elsewhere shows why it was not read.
   const read = envFiles.map(shown);
   const files = read.length ? `, ${read.length > 1 ? `${read.slice(0, -1).join(", ")} or ` : ""}${read.at(-1)}` : "";
-  const missingUrl = urlAlone
+  const noUrl = urlAlone
     ? `No database URL: ${shown(file!)} sets url, which Reylo does not read; set direct_url there, or DATABASE_URL in the environment${files}.${hint(["DATABASE_URL"])}`
     : `No database URL: set DATABASE_URL in the environment${files}, or "direct_url" in ${shown(file ?? join(root, PROJECT_FILE))}.${hint(["DATABASE_URL"])}`;
   // Inside `reylo migrate deploy --dry-run -- <command>`, every analysis the command runs reads the
   // shadow database it runs on, which it names in REYLO_ANALYSIS_URL. The migrations' own commands
   // never read it, so a deploy inside that command still reaches the project's database.
   const shadow = given ? undefined : env[ANALYSIS_URL] || undefined;
-  const written = given || shadow ? undefined : config.direct_url;
+  // Offline the project's own is left unread too, so that no command in it runs.
+  const offline = !given && !shadow && !options.live && offlineSwitch(env);
+  const written = given || shadow || offline ? undefined : config.direct_url;
   let refreshUrl: (() => string | undefined) | undefined;
   if (written !== undefined) {
     const missing: string[] = [];
@@ -787,7 +824,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, bas
   } else if (options.url) {
     url = options.url.value;
     urlSource = options.url.source;
-  } else if (!given) {
+  } else if (!given && !offline) {
     const hit = lookup("DATABASE_URL");
     url = hit?.value;
     if (hit) urlSource = hit.source;
@@ -809,11 +846,17 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, bas
   // No URL names the database: the entries of the cache, which a build with no URL reads
   // (src/analyze.ts), do where they are all of one dialect.
   const cache = join(resolve(root, (typeCheckReads("dir") ? config.dir : undefined) ?? "reylo"), ".cache");
-  const cached = url ? [] : cachedDialects(cache);
+  // Offline, the URL left unread names it, where its scheme takes no command to know.
+  const named = offline ? dialectOf(interpolate(config.direct_url ?? "${DATABASE_URL}", (name) => lookup(name)?.value).value) : undefined;
+  const cached = url ? [] : cachedDialects(cache, named);
   if (cached.length === 1) dialect = cached[0];
   const live = env.REYLO_REQUIRE_LIVE;
   if (live !== undefined && live !== "0" && live !== "1") error ??= "REYLO_REQUIRE_LIVE must be 0 or 1.";
-  return { file, root, package: own ?? root, cache, requireLive: live === "1", dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, brandIds: config.js?.brand_ids ?? true, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl, need };
+  if (offline && live === "1") error ??= "REYLO_REQUIRE_LIVE=1 conflicts with REYLO_OFFLINE: unset the offline switch to check the database.";
+  const missingUrl = offline
+    ? `Offline (REYLO_OFFLINE in the environment), and ${relative(root, cache).replaceAll("\\", "/")} has no analysis of this statement: build once where the database can be reached, with offline builds off`
+    : noUrl;
+  return { file, root, package: own ?? root, cache, requireLive: live === "1", offline, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, brandIds: config.js?.brand_ids ?? true, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl, need };
 }
 
 /**

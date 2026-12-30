@@ -339,25 +339,13 @@ const OFFLINE: [&str; 2] = ["REYLO_OFFLINE", "SQLX_OFFLINE"];
 #[doc(hidden)]
 pub const BUILD_ENV: [&str; 4] = ["REYLO_ANALYSIS_KEY", "REYLO_REQUIRE_LIVE", OFFLINE[0], OFFLINE[1]];
 
-/// Read the process environment alone: a project may commit sqlx's switch in its .env file,
-/// and Cargo doesn't track edits to that file for macros. The first nonempty value decides.
-fn offline_switch(env: &HashMap<String, String>) -> Option<&'static str> {
-    let name = OFFLINE.into_iter().find(|name| env.get(*name).is_some_and(|value| !value.is_empty()))?;
-    let value = &env[name];
-    (value.eq_ignore_ascii_case("true") || value == "1").then_some(name)
-}
-
 /// Where the project's analyses are read and kept, and its database: its `direct_url`, else
 /// `DATABASE_URL`, unless the caller names another.
 fn locate(project: &Arc<Project>, given: Option<&str>) -> Result<Located, String> {
-    let env = project.environment();
     // Neither an explicit URL nor a migration's shadow may read or replace the project's saved URL.
-    let overridden = given.is_some() || env.get(reylo_engine::project::ANALYSIS_URL).is_some_and(|url| !url.is_empty());
-    let offline = if overridden { None } else { offline_switch(env) };
+    let overridden = given.is_some() || project.environment().get(reylo_engine::project::ANALYSIS_URL).is_some_and(|url| !url.is_empty());
     let require_live = project.require_live()?;
-    if let Some(name) = offline.filter(|_| require_live) {
-        return Err(format!("REYLO_REQUIRE_LIVE=1 conflicts with {name}: unset the offline switch to check the database."));
-    }
+    let offline = if given.is_some() { None } else { project.offline(&OFFLINE)? };
     // The URL may run a command, so it is kept per project, for every directory of one, while its
     // files and variables say the same.
     let mut held = LOCATED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -375,7 +363,7 @@ fn locate(project: &Arc<Project>, given: Option<&str>) -> Result<Located, String
     };
     let cache = project.home()?.join(".cache");
     let missing = match offline {
-        Some(name) => format!("Offline ({name} in the environment), and {} has no analysis of this statement: build once where the database can be reached, with offline builds off", cache_shown(&project.root, &cache)),
+        Some(name) => reylo_engine::project::missing_offline(name, &cache_shown(&project.root, &cache)),
         None => project.missing_url(),
     };
     let located = Located {
@@ -870,21 +858,6 @@ mod tests {
         session(&CELL, "db", false).as_mut().unwrap().conn = Some(());
         assert!(session(&CELL, "db", false).as_ref().unwrap().conn.is_some());
         assert!(session(&CELL, "db", true).as_ref().unwrap().conn.is_none());
-    }
-
-    #[test]
-    fn offline_switches_take_the_first_nonempty_value() {
-        for (own, alias, expected) in [
-            ("TRUE", "false", Some("REYLO_OFFLINE")),
-            ("1", "", Some("REYLO_OFFLINE")),
-            ("", "True", Some("SQLX_OFFLINE")),
-            ("false", "true", None),
-            ("0", "1", None),
-            ("", "yes", None),
-        ] {
-            let env = [("REYLO_OFFLINE".into(), own.into()), ("SQLX_OFFLINE".into(), alias.into())].into();
-            assert_eq!(super::offline_switch(&env), expected, "{env:?}");
-        }
     }
 
     #[test]

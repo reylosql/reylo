@@ -21,6 +21,7 @@
     "checkLabel",
     "checkPlain",
     "checkSchema",
+    "checkSet",
     "checkText",
     "checkUuid",
     "codecRuntime",

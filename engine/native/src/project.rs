@@ -108,6 +108,12 @@ pub struct Project {
 /// command's analyses alone (`reylo_migrate::commands::ANALYSIS_URL`).
 pub const ANALYSIS_URL: &str = "REYLO_ANALYSIS_URL";
 
+/// What a build with the switch `name` on ([`Project::offline`]) says of a statement `cache` holds no analysis of.
+#[doc(hidden)]
+pub fn missing_offline(name: &str, cache: &str) -> String {
+    format!("Offline ({name} in the environment), and {cache} has no analysis of this statement: build once where the database can be reached, with offline builds off")
+}
+
 /// Whether `dir` is the home directory, `HOME` (`USERPROFILE` on Windows), as written or with its links resolved, since the working directory has them resolved.
 pub fn is_home(dir: &Path, env: &HashMap<String, String>) -> bool {
     let home = env.get(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).filter(|h| !h.is_empty()).map(PathBuf::from);
@@ -473,6 +479,35 @@ impl Project {
         }
     }
 
+    /// Which of `names`, the switches for a build that reads `reylo/.cache/` alone and never the
+    /// database, is on: the first that isn't empty decides, on where it is 1, or true in any case.
+    /// Only the process environment sets one: a project may commit sqlx's in its `.env` file, and
+    /// Cargo doesn't track edits to that file for macros. A dry run's shadow is read whatever they
+    /// say. A caller given a URL of its own never asks.
+    #[doc(hidden)]
+    pub fn offline(&self, names: &[&'static str]) -> Result<Option<&'static str>, String> {
+        let set = |name: &str| self.env.get(name).filter(|value| !value.is_empty());
+        if set(ANALYSIS_URL).is_some() {
+            return Ok(None);
+        }
+        let on = names.iter().find_map(|name| Some((*name, set(name)?))).filter(|(_, value)| *value == "1" || value.eq_ignore_ascii_case("true"));
+        match on {
+            Some((name, _)) if self.require_live()? => Err(format!("REYLO_REQUIRE_LIVE=1 conflicts with {name}: unset the offline switch to check the database.")),
+            on => Ok(on.map(|(name, _)| name)),
+        }
+    }
+
+    /// The dialect the type check's URL names, where its scheme takes no command to know, for a
+    /// build that leaves the URL unread ([`Project::offline`]).
+    #[doc(hidden)]
+    pub fn unread_dialect(&self) -> Option<Dialect> {
+        let url = match &self.config.direct_url {
+            Some(written) => self.substitute(written, &mut Vec::new(), &mut Vec::new()),
+            None => self.found("DATABASE_URL")?.0,
+        };
+        dialect_of(&url)
+    }
+
     /// Whether `direct_url` runs a command, which [`Project::type_check_url`] runs again when the
     /// database refuses the login, as a short-lived token's command must; never where an analysis reads
     /// a dry run's shadow.
@@ -693,9 +728,8 @@ impl Project {
                 return Err(itself);
             }
             // Any other command's refusal is given whole, for the run outside this one to know its own by.
-            let lines = || stderr.lines().map(str::trim);
-            let refusal = lines().find(|l| l.contains(ENDLESS) || l.contains(TOO_DEEP)).map(|l| l.strip_suffix('.').unwrap_or(l).to_string());
-            let said = refusal.or_else(|| lines().find(|l| !l.is_empty()).map(|l| l.chars().take(300).collect())).map(|l| format!(": {l}")).unwrap_or_default();
+            let refusal = stderr.lines().map(str::trim).find(|l| l.contains(ENDLESS) || l.contains(TOO_DEEP)).map(|l| l.strip_suffix('.').unwrap_or(l).to_string());
+            let said = refusal.or_else(|| command_error(&stderr)).map(|l| format!(": {l}")).unwrap_or_default();
             return Err(format!("which {how}{said}"));
         }
         let value = String::from_utf8_lossy(&stdout).trim_end_matches(['\r', '\n']).to_string();
@@ -742,6 +776,35 @@ fn env_hint(root: &Path, package: &Path, file: &Path, env_files: &[PathBuf], nam
     }) else { return String::new() };
     let env: Vec<String> = env_files.iter().filter(|path| path.exists()).chain([&unread]).map(|path| shown(root, path)).collect();
     format!(" To read {}, set env: [{}] in {}.", shown(cwd, &unread), env.join(", "), shown(cwd, file))
+}
+
+/// Why a command failed, off its stderr: the first line that names an error, since a crash in Node,
+/// Bun or Python opens with where it happened, else the first line. One that says only that a
+/// command of its own failed gives way to what that command printed: the line after it where the
+/// script read that command's stderr, else the first. At most 300 characters, as a command can print
+/// a password. `commandError` in src/project.ts reads the same.
+pub(crate) fn command_error(stderr: &str) -> Option<String> {
+    let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+    let after = lines.iter().position(|l| error_said(l).is_some()).map_or(0, |at| at + 1);
+    let why = lines.iter().find(|l| error_said(l).is_some_and(|said| !said.starts_with("Command ") && !said.contains(" exit ")));
+    let why = why.or_else(|| lines.get(after).filter(|l| !l.starts_with(char::is_whitespace))).or(lines.first())?;
+    let line: String = why.trim().chars().take(300).collect();
+    let said = line.strip_suffix('.').unwrap_or(&line);
+    let hint = if said.contains("Unknown file extension \".sql\"") { ". Add --import reylo/register to the command" } else { "" };
+    Some(format!("{said}{hint}"))
+}
+
+/// What a line says after an error's name, a program's before it or not, where it opens with one:
+/// `TypeError [ERR_X]: …`, `ENOENT: …`, `psql:a.sql:1: ERROR: …`.
+fn error_said(line: &str) -> Option<&str> {
+    fn error(line: &str) -> Option<&str> {
+        let (name, said) = line.split_once(": ")?;
+        let name = name.split_once(" [").map_or(name, |(name, _)| name);
+        let code = name.len() > 1 && name.starts_with('E') && name.chars().all(|c| c.is_ascii_uppercase());
+        let named = ["Error", "error", "Exception"].iter().any(|e| name.ends_with(e)) && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'));
+        (code || named).then_some(said)
+    }
+    error(line).or_else(|| line.split_once(": ").filter(|(program, _)| !program.contains(char::is_whitespace)).and_then(|(_, rest)| error(rest)))
 }
 
 /// Runs a `$(command)` of the project file in `cwd` with `env` alone and its standard input empty:
@@ -1188,6 +1251,35 @@ mod tests {
         let copies: Vec<String> = (0..NESTED_COMMANDS).map(|n| format!("direct_url /copy-{n}/.reylo.yaml")).collect();
         assert!(inside(&copies[1..], false).command_env("direct_url").is_ok());
         assert_eq!(inside(&copies, false).command_env("direct_url").unwrap_err(), TOO_DEEP);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_first_offline_switch_with_a_value_decides() {
+        let dir = std::env::temp_dir().join(format!("reylo-offline-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // An env file sets neither.
+        std::fs::write(dir.join(".env"), "REYLO_OFFLINE=1\nSQLX_OFFLINE=1\n").unwrap();
+        let names = ["REYLO_OFFLINE", "SQLX_OFFLINE"];
+        let offline = |own: &str, alias: &str, more: &[(&str, &str)]| {
+            let env = [("REYLO_OFFLINE", own), ("SQLX_OFFLINE", alias)].iter().chain(more).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            Project::resolve(&dir, env).unwrap().offline(&names)
+        };
+        for (own, alias, expected) in [
+            ("TRUE", "false", Some("REYLO_OFFLINE")),
+            ("1", "", Some("REYLO_OFFLINE")),
+            ("", "True", Some("SQLX_OFFLINE")),
+            ("false", "true", None),
+            ("0", "1", None),
+            ("", "yes", None),
+            ("", "", None),
+        ] {
+            assert_eq!(offline(own, alias, &[]), Ok(expected), "{own:?} {alias:?}");
+        }
+        let live = ("REYLO_REQUIRE_LIVE", "1");
+        assert!(offline("", "1", &[live]).unwrap_err().starts_with("REYLO_REQUIRE_LIVE=1 conflicts with SQLX_OFFLINE"));
+        assert_eq!(offline("0", "1", &[live]), Ok(None));
+        assert_eq!(offline("1", "", &[live, (ANALYSIS_URL, "postgres://u@prod/shadow")]), Ok(None));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

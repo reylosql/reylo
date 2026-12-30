@@ -54,9 +54,7 @@ type Family = keyof Codecs;
 export type DecimalLibrary = "decimal.js" | "bignumber.js" | "big.js";
 
 /**
- * Each decimal library's class, as its package's types export it by name (a default import is a
- * CommonJS namespace to TypeScript under `nodenext`), and the package that holds its types where
- * it ships none. The run time calls only what every version since years back has: the constructor
+ * Each decimal library's class, and the package that holds its types where it ships none. The run time calls only what every version since years back has: the constructor
  * from a string, `toFixed()`, `isFinite()` and `isZero()`.
  */
 export const DECIMAL_LIBRARIES: Readonly<Record<DecimalLibrary, { readonly type: string; readonly types?: string }>> = {
@@ -84,12 +82,21 @@ export type Plan =
 /** How a database writes a geometry, which its plan names: PostGIS hex EWKB, MySQL's SRID and WKB. */
 export type GeometryFormat = "postgres" | "mysql";
 
+/**
+ * The instances of a package's class, given the package's own type: one whose default export is the
+ * class, or that is the class itself (`export =`). bignumber.js's declarations are the one or the
+ * other by its version and the importing file's module format, and export the class by name in only
+ * some of them.
+ */
+export type Instance<M> = M extends { default: new (...args: any) => infer V } ? V : M extends new (...args: any) => infer V ? V : never;
+
 /** The TypeScript type of a value under each codec, which a parameter of it takes too; a SET's array is of its members' type (src/render.ts). */
 export const CODEC_TYPE: Readonly<Record<Codec, string>> = {
   "decimal:number": "number",
-  // Imported from the `.sql` file's own place, so it is the app's install of the library.
+  // Imported from the `.sql` file's own place, so it is the app's install of the library, by the
+  // class's name, since a default import is a CommonJS package's namespace to TypeScript under `nodenext`.
   "decimal:decimal.js": `import("decimal.js").Decimal`,
-  "decimal:bignumber.js": `import("bignumber.js").BigNumber`,
+  "decimal:bignumber.js": `import("reylo/module").Instance<typeof import("bignumber.js")>`,
   "decimal:big.js": `import("big.js").Big`,
   "bytes:string": "string",
   date: "Temporal.PlainDate",
@@ -271,12 +278,15 @@ export function planLibraries(plan: Plan, into = new Set<Library>()): Set<Librar
 type DecimalValue = { toFixed(): string; isFinite?(): boolean; isZero?(): boolean };
 /** A decimal library's class, which the module imports: decimal.js's and bignumber.js's tell their own values from others by a static check, which holds across two copies of the package. */
 export type DecimalClass = (new (text: string) => DecimalValue) & { isDecimal?(v: unknown): boolean; isBigNumber?(v: unknown): boolean };
+/** The class as a default import gives it: itself, or a module that holds it as its default, which is how TypeScript types a CommonJS package in an ES module (`"module": "nodenext"`). */
+type DecimalImport = DecimalClass | { readonly default: DecimalClass };
+const classOf = (given: DecimalImport | undefined): DecimalClass | undefined => (given as { readonly default?: DecimalClass } | undefined)?.default ?? (given as DecimalClass | undefined);
 /** ip-address's module, which the module imports whole: its two classes. */
 export type IpAddress = { Address4: new (text: string) => AddressValue; Address6: new (text: string) => AddressValue };
 /** An ip-address value: its text as given, the prefix after a slash included, and its prefix's length. */
 type AddressValue = { address: string; subnetMask: number; correctForm(): string };
 /** The classes a module's codecs build values with, which it imports from the app's install: `decimal`, the class of `js.codecs.decimal`'s library, and `inet`, ip-address's module. */
-export type Libraries = { readonly decimal?: DecimalClass; readonly inet?: IpAddress; /** The `TYPES` of the app's `mssql`, which a SQL Server module imports to bind each parameter as its type (src/drivers-sqlserver.ts). */ readonly mssql?: unknown };
+export type Libraries = { readonly decimal?: DecimalImport; readonly inet?: IpAddress; /** The `TYPES` of the app's `mssql`, which a SQL Server module imports to bind each parameter as its type (src/drivers-sqlserver.ts). */ readonly mssql?: unknown };
 
 /** A decimal library's codec's package. */
 const libraryOf = (codec: Codec) => codec.slice("decimal:".length) as DecimalLibrary;
@@ -286,7 +296,7 @@ const shown = (text: string) => (text.length > 40 ? `${text.slice(0, 20)}…${te
 
 /** The class a module's codec builds its values with, which the module was built to import. */
 function decimalClass(codec: Codec, libraries: Libraries | undefined, name: string, what: "Column" | "Parameter"): DecimalClass {
-  const cls = libraries?.decimal;
+  const cls = classOf(libraries?.decimal);
   if (cls === undefined) throw new (what === "Column" ? DecodeError : ParameterError)(`${what} "${name}" is a ${DECIMAL_LIBRARIES[libraryOf(codec)].type} by js.codecs.decimal in the project file, and this query's module imports no ${libraryOf(codec)}: build it again.`);
   return cls;
 }
@@ -489,6 +499,16 @@ function mysqlTime(v: { sign: number; years: number; months: number; weeks: numb
   return `${v.sign < 0 ? "-" : ""}${Math.floor(seconds / 3600)}:${pad(Math.floor(seconds / 60) % 60)}:${pad(seconds % 60)}${fraction && `.${fraction}`}`;
 }
 
+/** A number's digits with no exponent, which Reylo's check of a ClickHouse decimal refuses: `1e-7` is `0.0000001`. */
+function digitsOf(n: number): string {
+  const text = String(n);
+  const m = /^(-?)(\d)(?:\.(\d+))?e([+-]\d+)$/.exec(text);
+  if (m === null) return text;
+  const digits = `${m[2]}${m[3] ?? ""}`;
+  const exponent = +m[4]!;
+  return `${m[1]}${exponent < 0 ? `0.${"0".repeat(-exponent - 1)}${digits}` : digits.padEnd(exponent + 1, "0")}`;
+}
+
 /** A decimal's text, which on MySQL may be no NaN or infinity: a DECIMAL holds neither, and MySQL reads the text `NaN` as 0 with a warning. */
 function decimalText(text: string, name: string, dialect: Dialect): string {
   if (dialect === "mysql" && !/^[+-]?\d/.test(text)) throw new ParameterError(`Parameter "${name}" is ${text}, which MySQL holds no value for.`);
@@ -522,7 +542,7 @@ export function encodeCodec(codec: Codec, v: unknown, name: string, dialect: Dia
   switch (codec) {
     case "decimal:number":
       if (typeof v !== "number") throw refuse("a number");
-      return decimalText(String(v), name, dialect);
+      return decimalText(digitsOf(v), name, dialect);
     case "inet:ip-address": {
       // Its text as given, which Postgres reads with its prefix: a value of the module's copy of
       // ip-address, or another's, told by its fields.
@@ -537,7 +557,7 @@ export function encodeCodec(codec: Codec, v: unknown, name: string, dialect: Dia
     case "decimal:big.js": {
       // `toFixed()` with no digits writes every digit with no exponent, whatever the library's
       // display settings, where `toString()` writes 1e+40.
-      if (!isDecimalValue(codec, libraries?.decimal, v)) throw refuse(`a ${DECIMAL_LIBRARIES[libraryOf(codec)].type} from ${libraryOf(codec)}`);
+      if (!isDecimalValue(codec, classOf(libraries?.decimal), v)) throw refuse(`a ${DECIMAL_LIBRARIES[libraryOf(codec)].type} from ${libraryOf(codec)}`);
       return decimalText(v.toFixed(), name, dialect);
     }
     case "bytes:string": {
@@ -548,8 +568,12 @@ export function encodeCodec(codec: Codec, v: unknown, name: string, dialect: Dia
       const cls = TEMPORAL[codec]!;
       if (tag(v) !== `[object Temporal.${cls}]`) throw refuse(`a Temporal.${cls}`);
       // Postgres and MySQL keep microseconds at most, and would round what is past them.
-      if ((dialect === "postgres" || dialect === "mysql") && pastMicroseconds(codec, v)) {
+      // SQL Server keeps tenths of one, and would cut the rest.
+      if ((dialect === "postgres" || dialect === "mysql") && finerThan(codec, v, 1000)) {
         throw new ParameterError(`Parameter "${name}" holds ${String(v)}, a Temporal.${cls} past the microsecond, which ${dialect === "mysql" ? "MySQL" : "Postgres"} would round. Round it first: .round({ smallestUnit: "microsecond" }).`);
+      }
+      if (dialect === "sqlserver" && finerThan(codec, v, 100)) {
+        throw new ParameterError(`Parameter "${name}" holds ${String(v)}, a Temporal.${cls} past 100 nanoseconds, which SQL Server would cut. Round it first: .round({ smallestUnit: "microsecond" }).`);
       }
       if (codec === "duration" && dialect === "mysql") return mysqlTime(v as Parameters<typeof mysqlTime>[0], () => refuse("a Temporal.Duration a MySQL TIME holds, of days and less and within ±838:59:59"));
       const text = String(v);
@@ -604,12 +628,12 @@ function encodeGeometry(plan: { geometry: GeometryFormat; srid: number }, v: unk
   }
 }
 
-/** Whether a Temporal value of `codec` holds a part of a second finer than a microsecond. */
-function pastMicroseconds(codec: Codec, v: unknown): boolean {
+/** Whether a Temporal value of `codec` holds a part of a second finer than `tick`, in nanoseconds, a microsecond at most. */
+function finerThan(codec: Codec, v: unknown, tick: number): boolean {
   const t = v as { epochNanoseconds?: bigint; nanosecond?: number; nanoseconds?: number };
-  if (codec === "instant") return t.epochNanoseconds! % BigInt(1000) !== BigInt(0);
-  if (codec === "datetime" || codec === "time") return t.nanosecond !== 0;
-  return codec === "duration" && t.nanoseconds! % 1000 !== 0;
+  if (codec === "instant") return t.epochNanoseconds! % BigInt(tick) !== BigInt(0);
+  if (codec === "datetime" || codec === "time") return t.nanosecond! % tick !== 0;
+  return codec === "duration" && t.nanoseconds! % tick !== 0;
 }
 
 /** The writer of a value bound where no statement gives it a type: its codecs', then the one a parameter of its type has (src/resolve-postgres.ts, src/resolve-mysql.ts). */
