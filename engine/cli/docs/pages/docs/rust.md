@@ -676,7 +676,7 @@ What Reylo for Rust can't do yet, and what to do instead:
 | A `NULL` inside an array parameter | Take the rows in a `::rows(…)` |
 | A JSON key that's missing and one that's `null` are both `None` | Read the column as text |
 | A JSON parameter isn't checked against the JSON Schema in its cast | Add a `CHECK` to the column |
-| A decimal inside JSON whose shape Reylo infers | Cast it to text inside the JSON |
+| A decimal inside JSON that shares a key with a float, or with JSON of no known type | Cast it to text inside the JSON |
 
 Some values have no Rust equivalent. Reading one is an error that names the column, and a cast in the statement reads it:
 

@@ -63,15 +63,22 @@ async function built(root: string, name: string, sql: string): Promise<AnyQuery>
   return imported(out);
 }
 
-/** The fields of an object type as `renderType` writes one, each by its name, `| null` and `?` aside. */
+/** A type with the null of one that may be null last, but in one that holds any JSON or anything, which holds null too. */
+function typeOf(type: string, optional = false): string {
+  const members = unionMembers(type), some = members.filter((member) => member !== "null");
+  const null_ = (optional || some.length < members.length) && !some.includes("Json") && !some.includes("unknown");
+  return [...some, ...(null_ ? ["null"] : [])].join(" | ");
+}
+
+/** The fields of an object type as `renderType` writes one, each by its name, a key that may be missing as one that may be null. */
 function fieldsOf(type: string): Record<string, string> {
   const object = unionMembers(type).find((member) => member.startsWith("{ "));
   assert.ok(object !== undefined, `the type of a built object, and not ${type}`);
   const inner = object.slice(2, -2), fields: Record<string, string> = {};
   let depth = 0, quote = false, start = 0;
   const cut = (end: number) => {
-    const [, name, of] = /^("(?:[^"\\]|\\.)*"|[\w$]+)\??: ([\s\S]*)$/.exec(inner.slice(start, end))!;
-    fields[name!.replace(/^"|"$/g, "")] = unionMembers(of!).filter((member) => member !== "null").join(" | ");
+    const [, name, optional, of] = /^("(?:[^"\\]|\\.)*"|[\w$]+)(\??): ([\s\S]*)$/.exec(inner.slice(start, end))!;
+    fields[name!.replace(/^"|"$/g, "")] = typeOf(of!, optional === "?");
   };
   for (let i = 0; i < inner.length; i++) {
     const c = inner[i]!;
@@ -165,12 +172,23 @@ const POSTGRES: Cases = {
   "Every other type (`inet`, `tsvector`, `xml`, …)": { inet: ["inet", "'10.0.0.1/8'", "'::1'"], cidr: ["cidr", "'10.0.0.0/8'", "'::/0'"], macaddr: ["macaddr", "'08:00:2b:01:02:03'", "'00:00:00:00:00:00'"], macaddr8: ["macaddr8", "'08:00:2b:01:02:03:04:05'", "'00:00:00:00:00:00:00:00'"], tsvector: ["tsvector", "'a b:1'", "''"], tsquery: ["tsquery", "'a & b'", "'c'"], xml: ["xml", "'<a/>'", "'<b>1</b>'"], bit: ["bit(3)", "b'101'", "b'000'"], varbit: ["varbit", "b'1'", "b''"], lsn: ["pg_lsn", "'16/B374D848'", "'0/0'"], jsonpath: ["jsonpath", "'$.a'", "'$'"], xid8: ["xid8", "'7'", "'18446744073709551615'"], regclass: ["regclass", "'pg_class'", "'pg_type'"], name: ["name", "'x'", "'NaN'"], ltree: ["ltree", "'a.b'", "'NaN'"], citext: ["citext", "'Ada'", "''"], geography: ["geography", "'POINT(1 2)'", "'POINT(0 0)'"], geometry: ["geometry(Point,4326)", "'SRID=4326;POINT(1 2)'", "'SRID=4326;POINT(0.1 0.2)'"], plane: ["geometry(Point,3857)", "'SRID=3857;POINT(1 2)'", "'SRID=3857;POINT(0.1 0.2)'"], flat: ["geometry", "'POINT(1 2)'", "'LINESTRING(0 0,1 1)'"] },
 };
 
+/** Values a statement computes. */
+const POSTGRES_COMPUTED: Readonly<Record<string, string>> = {
+  more: `"int" > 1`, missing: `"int" is null`, among: `"int" in (1, 42)`, liked: `"text" like 'A%'`, there: "exists (select 1 from every y where y.n = every.n)", never: `not ("int" = 1)`,
+  half: `"int" / 2.0`, tripled: "big * 3", rooted: `sqrt(abs("int"))`, rounded: "round(numeric, 1)", widened: `"int"::bigint`, digits: "big::text", cents: "(numeric * 100)::int", year: "extract(year from date)",
+  long: `length("text")`, loud: `upper("text")`, both_: `"text" || varchar`, filled: `coalesce("int", 0)`, filled_text: `coalesce("text", 'none')`, positive_: `nullif("int", 0)`, highest: `greatest("int", small)`,
+  yesterday: "date - 1", later: `timestamptz + interval '1 day'`, day: "date_trunc('day', timestamptz)", wall: "timestamptz at time zone 'UTC'", gap: "timestamptz - timestamptz", days: "date - date",
+  sized: `case when "int" > 1 then 'big' else 'small' end`, counted: "(select count(*) from every)", one_: "1", text_: "'x'::text", yes: "true", half_: "1.5", none: "null::int", pair: `array["int", small]`, listed: `(select array_agg(x.n order by x.n) from every x)`, raw: "decode('00ff', 'hex')", key: "uuid::text::uuid", low: "lower(ints4)", from_json: "jsonb -> 'a'", from_text: "jsonb ->> 'a'",
+};
+
 test("Postgres: every type on its docs page is inside JSON what it is as a column, its value and its inferred type, on postgres.js and pg", { skip: pgLive, timeout: 120_000 }, async () => {
   covers("postgres", POSTGRES);
   const own = await postgresDatabase("reylo_json_every_type");
   const extensions = ["vector", "hstore", "ltree", "citext", "postgis"], there = new Set<string>((await own.sql`select name from pg_available_extensions`).map((r: any) => r.name));
   const needs = (type: string) => (/^(?:vector|halfvec|sparsevec)/.test(type) ? "vector" : /^geo(?:metry|graphy)/.test(type) ? "postgis" : extensions.includes(type) ? type : undefined);
   const columns = Object.assign({}, ...Object.values(POSTGRES)) as Record<string, readonly [string, ...string[]]>;
+  // CI's server has every extension, so that no type is left out there.
+  if (process.env.CI && process.platform === "linux") assert.deepEqual(extensions.filter((extension) => !there.has(extension)), []);
   const names = Object.keys(columns).filter((name) => { const extension = needs(columns[name]![0]); return extension === undefined || there.has(extension); });
   const pg = driver("pg"), client = new pg.Client({ connectionString: own.url });
   try {
@@ -181,7 +199,8 @@ test("Postgres: every type on its docs page is inside JSON what it is as a colum
     create type floats as range (subtype = float8); create type hours as range (subtype = time); create type names as range (subtype = text);
     create table every (n int not null, ${names.map((name) => `"${name}" ${columns[name]![0]}`).join(", ")});
     insert into every values ${[1, 2].map((i) => `(${i}, ${names.map((name) => columns[name]![i]).join(", ")})`).join(", ")}, (3${", null".repeat(names.length)});
-    create view seen as select * from every`);
+    create view seen as select * from every;
+    create table filled (${names.map((name) => `"${name}" ${columns[name]![0]} not null`).join(", ")})`);
     const list = names.map((name) => `"${name}"`).join(", ");
     // Postgres passes a function no more than 100 arguments.
     const object = (make: string, of = (name: string) => `"${name}"`) => { const parts = Array.from({ length: Math.ceil(names.length / 40) }, (_, i) => `jsonb_build_object(${names.slice(i * 40, (i + 1) * 40).map((name) => `'${name}', ${of(name)}`).join(", ")})`); return make === "jsonb" ? parts.join(" || ") : parts.map((part) => part.replace("jsonb_", "json_")); };
@@ -193,6 +212,7 @@ test("Postgres: every type on its docs page is inside JSON what it is as a colum
       whole: { sql: `select ${list}, to_jsonb(e) as doc, row_to_json(e) as docj, (select jsonb_agg(x) from every x where x.n = e.n) as docs, (select jsonb_agg(to_jsonb(x)) from seen x where x.n = e.n) as viewed from every e order by n\n`, places: { to_jsonb: field("doc"), row_to_json: field("docj"), jsonb_agg: item("docs"), view: item("viewed") } },
       lone: { sql: `select ${list}, ${names.map((name) => `to_json("${name}") as "${name} alone"`).join(", ")} from every order by n\n`, places: { to_json: { type: (row) => Object.fromEntries(names.map((name) => [name, row[`${name} alone`]!])), value: (row) => Object.fromEntries(names.map((name) => [name, row[`${name} alone`]])) } } },
       fetched: { sql: `select ${names.map((name) => `${fetch(name)} as "${name}"`).join(", ")}, ${(object("json", fetch) as string[]).map((part, i) => `${part} as doc${i}`).join(", ")} from every e order by n\n`, places: { subquery: halves("doc") } },
+      filled: { sql: `select ${list}, ${json.map((part, i) => `${part} as doc${i}`).join(", ")} from filled\n`, runs: false, places: { not_null: halves("doc") } },
       through: { sql: `with c as (select * from every union all select * from every where false) select ${list}, ${(object("json", (name) => `case when n > 0 then "${name}" else "${name}" end`) as string[]).map((part, i) => `${part} as doc${i}`).join(", ")} from c order by n\n`, places: { case: halves("doc") } },
     };
     // A zone whose offset of 1880 has seconds, which Postgres writes inside a document.
@@ -204,8 +224,14 @@ test("Postgres: every type on its docs page is inside JSON what it is as a colum
       const differs: Differs = coded ? {} : Object.fromEntries(["geometry", "plane", "flat"].filter((name) => names.includes(name)).map((name) => [name, rounded]));
       const { lone: alone, ...others } = statements;
       const held = await compare(project(own.url, "pg", coded), names, others, differs, [client, own.sql]);
-      await compare(project(own.url, "pg", coded), names, { lone: alone! }, { ...differs, ...Object.fromEntries(lone.map((name) => [name, arrays])) }, [client, own.sql]);
       assert.deepEqual([...held].sort(), Object.keys(differs).sort());
+      const beside: Differs = { ...differs, ...Object.fromEntries(lone.map((name) => [name, arrays])) };
+      assert.deepEqual([...await compare(project(own.url, "pg", coded), names, { lone: alone! }, beside, [client, own.sql])].sort(), Object.keys(beside).sort());
+      const computed = Object.entries(POSTGRES_COMPUTED), each = computed.map(([name, value]) => `${value} as ${name}`).join(", "), values = `jsonb_build_object(${computed.map(([name, value]) => `'${name}', ${value}`).join(", ")})`;
+      await compare(project(own.url, "pg", coded), Object.keys(POSTGRES_COMPUTED), {
+        computed: { sql: `select ${each}, ${values} as doc, (select jsonb_agg(c) from (select ${each} from every y where y.n = every.n) c) as docs from every order by n\n`, places: { object: field("doc"), aggregate: item("docs") } },
+        grouped: { sql: `select max("int") as most, sum("int") as total, sum(big) as summed, avg("int") as mean, count(*) as counted, min(date) as first, max(timestamptz) as last, bool_and(bool) as every_one, string_agg("text", ',') as joined, jsonb_build_object('most', max("int"), 'total', sum("int"), 'summed', sum(big), 'mean', avg("int"), 'counted', count(*), 'first', min(date), 'last', max(timestamptz), 'every_one', bool_and(bool), 'joined', string_agg("text", ',')) as doc from every group by n order by n\n`, places: { grouped: field("doc") } },
+      }, {}, [client, own.sql]);
     }
   } finally {
     await client.end();
@@ -217,13 +243,14 @@ test("Postgres: every type on its docs page is inside JSON what it is as a colum
 /** The two statements every database's test holds the rows of a table to: `of` gives the object of the names, and `list` an array of a value. */
 type Builders = { readonly object: (of?: (name: string) => string) => string; readonly array: (value: string) => string; readonly aggregate: (value: string) => string };
 
-/** The places a document of MySQL's and SQLite's functions holds each name of the table `every` at: whole, nested, in an array, an aggregate's, through a view and a WITH query, and a subquery's. */
+/** The places a document of MySQL's and SQLite's functions holds each name of the table `every` at, and of `filled`, whose columns are all NOT NULL: whole, nested, in an array, an aggregate's, through a view and a WITH query, and a subquery's. */
 const placesOf = (names: readonly string[], { object, array, aggregate }: Builders): Record<string, Statement> => {
   const list = names.join(", "), fetch = (name: string) => `(select x.${name} from every x where x.n = e.n)`;
   return {
     built: { sql: `select ${list}, ${object()} as doc, ${array(object())} as docs from every order by n\n`, places: { object: field("doc"), array: { type: (row) => fieldsOf(row.docs!.slice(1, -1)), value: (row) => row.docs[0] } } },
     aggregated: { sql: `select ${list}, (select ${aggregate(object((name) => `x.${name}`))} from every x where x.n = e.n) as docs from every e order by n\n`, places: { aggregate: item("docs") } },
     viewed: { sql: `select ${list}, ${object()} as doc from seen order by n\n`, places: { view: field("doc") } },
+    filled: { sql: `select ${list}, ${object()} as doc from filled\n`, runs: false, places: { not_null: field("doc") } },
     through: { sql: `with c as (select * from every) select ${list}, ${object()} as doc from c order by n\n`, places: { with: field("doc") } },
     // Each column a subquery's too, which a database may type otherwise than the column it reads.
     fetched: { sql: `select ${names.map((name) => `${fetch(name)} as ${name}`).join(", ")}, ${object(fetch)} as doc from every e order by n\n`, places: { subquery: field("doc") } },
@@ -249,7 +276,8 @@ const MYSQL: Cases = {
   "`json_object(…)`, `json_array(…)`, `json_arrayagg(…)`, `json_objectagg(…)`": {},
   "`BINARY`, `VARBINARY`, `BLOB`, `BIT` wider than 1": { bin: ["binary(4)", "'ab'", "x'00000000'"], vbin: ["varbinary(20)", "x'00ff'", "''"], blb: ["blob", "repeat(x'00ff10', 100)", "'x'"], bits: ["bit(12)", "b'101010101010'", "b'0'"] },
   "`GEOMETRY`": { spot: ["point srid 4326", "st_srid(point(1, 2), 4326)", "st_srid(point(0.1, 0.2), 4326)"], flat: ["geometry", "point(1, 2)", "st_geomfromtext('LINESTRING(0 0,1 1)')"] },
-  "`VECTOR`": { vec: ["vector(3)", "to_vector('[1,2.5,-3]')", "to_vector('[0,0,1]')"] },
+  // The server refuses one as an argument of a JSON function.
+  "`VECTOR`": {},
 };
 
 /** Values a statement computes, each by the row of the docs page it stands for. */
@@ -258,10 +286,8 @@ const MYSQL_COMPUTED: Readonly<Record<string, string>> = { more: "num > 1", miss
 test("MySQL: every type on its docs page is inside JSON what it is as a column, its value and its inferred type, on mysql2 and mariadb", { skip: mysqlLive, timeout: 120_000 }, async () => {
   covers("mysql", MYSQL);
   const own = await mysqlDatabase("reylo_json_every_type");
-  const [[{ version }]] = await own.db.query("select version() as version");
   const columns = Object.assign({}, ...Object.values(MYSQL)) as Record<string, readonly [string, ...string[]]>;
-  // A VECTOR is new in MySQL 9.
-  const names = Object.keys(columns).filter((name) => name !== "vec" || parseInt(version) >= 9);
+  const names = Object.keys(columns);
   const u = new URL(own.url);
   const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
   try {
@@ -270,6 +296,7 @@ test("MySQL: every type on its docs page is inside JSON what it is as a column, 
     for (const i of [1, 2]) await own.db.query(`insert into every (n, ${stored.join(", ")}) values (${i}, ${stored.map((name) => columns[name]![i]).join(", ")})`);
     await own.db.query("insert into every (n) values (3)");
     await own.db.query("create view seen as select * from every");
+    await own.db.query(`create table filled (${names.map((name) => `${name} ${columns[name]![0].replace(/ null$/, "")} not null`).join(", ")})`);
     const object = (of = (name: string) => name) => `json_object(${names.map((name) => `'${name}', ${of(name)}`).join(", ")})`;
     const computed = Object.entries(MYSQL_COMPUTED), each = computed.map(([name, value]) => `${value} as ${name}`).join(", "), values = `json_object(${computed.map(([name, value]) => `'${name}', ${value}`).join(", ")})`;
     const drawn = "MySQL writes a geometry inside JSON as GeoJSON, and a column with no codec is its bytes.";
@@ -300,6 +327,31 @@ test("MySQL: every type on its docs page is inside JSON what it is as a column, 
   }
 });
 
+const LINE = "linestring(point(0, 0), point(1, 1))";
+/** A call of each function the MySQL engine takes for a truth value, but those that compare two geometries. */
+const MYSQL_TESTS: Readonly<Record<string, string>> = {
+  isnull: "isnull(n)", regexp_like: "regexp_like('a', 'a')", gtid_subset: "gtid_subset('', '')", is_uuid: "is_uuid('x')",
+  json_contains: "json_contains('[1, 2]', '1')", json_contains_path: "json_contains_path('[1, 2]', 'one', '$[0]')", json_overlaps: "json_overlaps('[1, 2]', '[1]')", json_schema_valid: "json_schema_valid('{}', '[1, 2]')", json_valid: "json_valid('[1, 2]')",
+  is_ipv4: "is_ipv4('1.1.1.1')", is_ipv4_compat: "is_ipv4_compat(inet6_aton('::1.1.1.1'))", is_ipv4_mapped: "is_ipv4_mapped(inet6_aton('::ffff:1.1.1.1'))", is_ipv6: "is_ipv6('::1')",
+  st_isclosed: `st_isclosed(${LINE})`, st_isempty: "st_isempty(point(1, 1))", st_issimple: "st_issimple(point(1, 1))", st_isvalid: "st_isvalid(point(1, 1))",
+};
+
+// The oracle takes 1 for a boolean, as MySQL writes one it reads from a temporary table, so a function that only ever gives 1 or 0 passes there.
+test("MySQL: each function the engine takes for a truth value is true or false in JSON", { skip: mysqlLive }, async () => {
+  const list = /^const TESTS: &\[&str\] = &\[([^\]]*)\];$/m.exec(readFileSync(new URL("../engine/mysql/src/mysql_shape.rs", import.meta.url), "utf8"));
+  const names = [...list![1]!.matchAll(/"(\w+)"/g)].map(([, name]) => name!);
+  assert.deepEqual(Object.keys(MYSQL_TESTS).filter((name) => !names.includes(name)), []);
+  const own = await mysqlDatabase("reylo_json_tests", "create table one (n int); insert into one values (1)");
+  try {
+    const calls = names.map((name) => `'${name}', ${MYSQL_TESTS[name] ?? `${name}(${LINE}, ${LINE})`}`);
+    const [[{ doc }]] = await own.db.query(`select json_object(${calls.join(", ")}, 'sign', sign(n)) as doc from one`);
+    assert.equal(names.length, Object.keys(doc).length - 1);
+    assert.deepEqual(Object.keys(doc).filter((name) => typeof doc[name] !== "boolean"), ["sign"]);
+  } finally {
+    await own.drop();
+  }
+});
+
 const SQLITE: Cases = {
   "`INTEGER`, `INT`, and any other type with `INT` in its name": { whole: ["integer", "42", "0"], tiny: ["tinyint", "1", "-1"] },
   "`BIGINT`, `INT8`, `UNSIGNED BIG INT`": { big: ["bigint", "9007199254740993", "-1"], i8: ["int8", "1", "-9223372036854775808"], wide: ["unsigned big int", "7", "0"] },
@@ -325,6 +377,7 @@ test("SQLite: every type on its docs page is inside JSON what it is as a column,
     db.exec(`create table every (n integer primary key, ${names.map((name) => `${name} ${columns[name]![0]}`).join(", ")});
       insert into every values ${[1, 2].map((i) => `(${i}, ${names.map((name) => columns[name]![i]).join(", ")})`).join(", ")}, (3${", null".repeat(names.length)});
       create view seen as select * from every;
+      create table filled (${names.map((name) => `${name} ${columns[name]![0]} not null`).join(", ")});
       create table strictly (n integer primary key, a integer, b int, c real, d text, e any) strict;
       insert into strictly values (1, 42, 1, 1.5, 'x', 1), (2, 0, -1, 0.1, '', 'y'), (3, null, null, null, null, null)`);
     const object = (of = (name: string) => name) => `json_object(${names.map((name) => `'${name}', ${of(name)}`).join(", ")})`;
@@ -360,6 +413,12 @@ const SQLSERVER: Cases = {
   "`for json` subquery": {},
 };
 
+/** Values a statement computes, but a decimal's, which no driver reads exactly. */
+const SQLSERVER_COMPUTED: Readonly<Record<string, string>> = {
+  more: "cast(iif(num > 1, 1, 0) as bit)", twice: "num * 2", widened: "cast(num as bigint)", halved: "dbl / 2", long: "len(vc)", loud: "upper(nvc)", both_: "concat(vc, nvc)", filled: "isnull(num, 0)", filled_text: "coalesce(vc, 'none')", none: "nullif(num, 42)",
+  yesterday: "dateadd(day, -1, day)", days: "datediff(day, day, wall)", year: "year(day)", sized: "case when num > 1 then 'big' else 'small' end", counted: "(select count(*) from every)", counted_big: "(select count_big(*) from every)", one_: "1", text_: "'x'", digits: "cast(big as varchar(20))", moved: "switchoffset(at, '+00:00')",
+};
+
 test("SQL Server: every type on its docs page is inside JSON what it is as a column, its value and its inferred type", { skip: sqlserverLive, timeout: 120_000 }, async () => {
   covers("sqlserver", SQLSERVER);
   const columns = Object.assign({}, ...Object.values(SQLSERVER)) as Record<string, readonly [string, ...string[]]>;
@@ -369,7 +428,9 @@ test("SQL Server: every type on its docs page is inside JSON what it is as a col
     insert into every (n, ${stored.join(", ")}) values ${[1, 2].map((i) => `(${i}, ${stored.map((name) => columns[name]![i]).join(", ")})`).join(", ")};
     insert into every (n) values (3)
     go
-    create view seen as select * from every`, { decimalAsString: true });
+    create view seen as select * from every
+    go
+    create table filled (${names.map((name) => `${name} ${columns[name]![0]} not null`).join(", ")})`, { decimalAsString: true });
   const doc = (of: readonly string[]) => `(select ${of.map((name) => `e.${name}`).join(", ")} for json path, include_null_values, without_array_wrapper) as doc`;
   const rows = (of: readonly string[], from: string) => `(select ${of.map((name) => `x.${name}`).join(", ")} from ${from} x where x.n = e.n for json path, include_null_values)`;
   const fetch = (name: string) => `(select x.${name} from every x where x.n = e.n) as ${name}`;
@@ -383,7 +444,10 @@ test("SQL Server: every type on its docs page is inside JSON what it is as a col
     const text = (name: string) => (columns[name]![0].startsWith("datetimeoffset") ? `replace(stuff(convert(varchar(60), ${name}, 121), 11, 1, 'T'), ' ', '') as ${name}` : `convert(varchar(60), ${name}, ${columns[name]![0].includes("money") ? 2 : 0}) as ${name}`);
     for (const coded of [false, true]) {
       const root = project(own.url, "mssql", coded);
-      await compare(root, names, { typed: { ...built(names), runs: false }, fetchedTypes: { ...fetched(names), runs: false } }, {}, []);
+      const filled: Statement = { sql: `select ${list}, ${doc(names)} from filled e\n`, runs: false, places: { not_null: field("doc") } };
+      await compare(root, names, { typed: { ...built(names), runs: false }, fetchedTypes: { ...fetched(names), runs: false }, filled }, {}, []);
+      const each = Object.entries(SQLSERVER_COMPUTED).map(([name, value]) => `${value} as ${name}`).join(", ");
+      await compare(root, Object.keys(SQLSERVER_COMPUTED), { computed: { sql: `select ${each}, (select ${each} for json path, include_null_values, without_array_wrapper) as doc from every order by n\n`, places: { object: field("doc") } } }, {}, [own.pool]);
       await compare(root, exact, { built: built(exact), fetched: fetched(exact) }, {}, [own.pool]);
       if (inexact.length && !coded) await compare(root, inexact, { texts: { sql: `select ${inexact.map(text).join(", ")}, ${doc(inexact)} from every e order by n\n`, places: { object: field("doc") } } }, {}, [own.pool]);
     }

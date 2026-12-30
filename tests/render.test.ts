@@ -106,7 +106,7 @@ test("a union is either", () => {
   assert.equal(renderType(oneOf(array(decimal(9), false), { kind: "string" }), "clickhouse", { decimal: "number" }), "string[] | string");
 });
 
-test("pgvector's vector and halfvec are arrays of numbers, as columns and as parameters; inside a document their text", () => {
+test("pgvector's vector and halfvec are arrays of numbers, as columns and as parameters", () => {
   for (const name of ["vector", "halfvec"]) {
     assert.equal(renderType(pg(name), "postgres"), "number[]");
     assert.equal(renderParamType(pg(name), "postgres"), "number[]");
@@ -117,14 +117,14 @@ test("pgvector's vector and halfvec are arrays of numbers, as columns and as par
   assert.equal(renderType(pg("sparsevec"), "postgres"), "string");
 });
 
-test("an hstore is an object of nullable text, as a column, a parameter and inside a document", () => {
+test("an hstore is an object of nullable text, as a column and as a parameter, and so is what a JSON Schema says the same of", () => {
   assert.equal(renderType(pg("hstore"), "postgres"), "Record<string, string | null>");
   assert.equal(renderParamType(pg("hstore"), "postgres"), "Record<string, string | null>");
   assert.equal(renderType(array(pg("hstore")), "postgres"), "(Record<string, string | null> | null)[]");
   assert.equal(renderType(checked({ type: "array", items: { type: "object", additionalProperties: { type: ["string", "null"] } } }), "postgres"), "{ [key: string]: string | null }[]");
 });
 
-test("inside a JSON document a key that may be absent is optional, as SQL Server's for json leaves out a NULL one", () => {
+test("a key a JSON Schema does not require is optional", () => {
   const row = object({ id: int4, body: { type: "string" }, flag: { type: "boolean" } }, ["body"]);
   assert.equal(renderType(checked({ type: "array", items: row }), "sqlserver"), "{ id: number; body?: string; flag: boolean }[]");
 });

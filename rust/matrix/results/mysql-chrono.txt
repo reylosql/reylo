@@ -1,14 +1,16 @@
-334 exact, 17 refused, 0 wrong, 3 of JSON with no schema, 10 writes of a value whose read is refused
+337 exact, 13 refused, 0 wrong, 4 of JSON with no schema, 10 writes of a value whose read is refused
 
-refused | decimal_10_2 | every value | doc_v holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text` | json
-refused | decimal | every value | doc_v holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text` | json
-refused | decimal_unsigned | every value | doc_v holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text` | json
 refused | varchar_bin | every value | A column list says what each key holds: its type and `not null`. `collate` belongs to the table's definition. | member
 refused | date | '0000-00-00' | unexpected null; try decoding as an `Option` | column
+refused | date | '0000-00-00' | the JSON at v holds "0000-00-00", which NaiveDate can't: write it as text (`cast(x as char)`) to keep it | json
 refused | date | '2026-00-00' | server returned invalid date: 2026/0/0 | column
+refused | date | '2026-00-00' | the JSON at v holds "2026-00-00", which NaiveDate can't: write it as text (`cast(x as char)`) to keep it | json
 refused | datetime_6 | '0000-00-00 00:00:00' | unexpected null; try decoding as an `Option` | column
+refused | datetime_6 | '0000-00-00 00:00:00' | the JSON at v holds "0000-00-00 00:00:00.000000", which NaiveDateTime can't: write it as text (`cast(x as char)`) to keep it | json
 refused | timestamp_6 | '0000-00-00 00:00:00' | unexpected null; try decoding as an `Option` | column
+refused | timestamp_6 | '0000-00-00 00:00:00' | the JSON at v holds "0000-00-00 00:00:00.000000", which DateTime<Utc> can't: write it as text (`cast(x as char)`) to keep it | json
 refused | json | 'null' | the member v holds JSON's null, which the database reads as NULL inside rows: pass None where it may be NULL, or bind the value as a parameter of its own | member
-schemaless | json | json_object('d', cast('1.10' as decimal(10,2))) | {"d": 1.10} was stored as {"d": 1.1} | column, param, member
+schemaless | json | json_object('d', cast('1.10' as decimal(10,2))) | {"d": 1.10} was stored as {"d": 1.1} | column, param, member, json
 refused | tinyint_1 | 5 | the column holds 5, which is neither 0 nor 1: read it as a number (`x + 0`) to keep it | column
+refused | tinyint_1 | 5 | the JSON at v holds "5", which bool can't: write it as text (`cast(x as char)`) to keep it | json
 refused | float | 3.4028234663852886e38 | error returned from database: 1264 (22003): Out of range value for column 'v' at row 1 | member

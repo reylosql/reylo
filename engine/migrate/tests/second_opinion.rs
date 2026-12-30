@@ -543,15 +543,16 @@ fn first_name(line: &str) -> String {
 async fn pg_apply(db: &mut Db, target: &diff::Schema, alterer: &diff::postgres::PostgresAlterer) -> Result<(Vec<String>, Option<String>), String> {
     let current = diff::postgres::read(db).await.map_err(s)?;
     let mut moves = diff::postgres::moves(&current, target);
-    diff::postgres::style_statements(db, &mut moves, &target.verbatim).await.map_err(s)?;
+    diff::postgres::style_statements(db, &mut moves, &current, target).await.map_err(s)?;
     let mut failed = None;
     for m in &moves {
         if let Err(e) = db.exec(m).await {
             failed = Some(format!("{m}: {e}"));
         }
     }
-    let mut plan = diff::plan(&diff::postgres::read(db).await.map_err(s)?, target, alterer);
-    diff::postgres::style(db, &mut plan, &target.verbatim).await.map_err(s)?;
+    let now = diff::postgres::read(db).await.map_err(s)?;
+    let mut plan = diff::plan(&now, target, alterer);
+    diff::postgres::style(db, &mut plan, &now, target).await.map_err(s)?;
     let existing = locks::existing(db).await.map_err(s)?;
     let files = match locks::lock_safe(&plan, &existing) {
         Some(files) => locks::file_texts(&plan, &files),
@@ -607,7 +608,7 @@ async fn pg_leg_on(pg: &Pg, leg: &mut Leg, from: &mut Db, a: &str, to: &mut Db, 
     let sb = pg_second(to, &url_b, b).await?;
     leg.second_sees = lines(&pg_second(from, &url_a, a).await?, &sb);
     let mut target_schema = diff::postgres::read(to).await.map_err(s)?;
-    diff::postgres::declare(to, &mut target_schema, target).await.map_err(s)?;
+    diff::postgres::declare(to, &mut target_schema, target, None).await.map_err(s)?;
     leg.reader = reader_differences(&diff::postgres::read(from).await.map_err(s)?, &target_schema);
     let (planned, failed) = pg_apply(from, &target_schema, &pg.alterer).await?;
     leg.planned = planned;

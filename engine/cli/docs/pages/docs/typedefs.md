@@ -62,7 +62,8 @@ Every type has one of these kinds:
 | [`struct`](https://reylo.dev/docs/typedefs#struct) | Named fields |
 | [`map`](https://reylo.dev/docs/typedefs#map) | Keys to values |
 | [`table`](https://reylo.dev/docs/typedefs#table) | Rows of columns |
-| [`json`](https://reylo.dev/docs/typedefs#json) | A JSON value |
+| [`json`](https://reylo.dev/docs/typedefs#json) | JSON the statement didn't build |
+| [`json_encoded`](https://reylo.dev/docs/typedefs#json_encoded) | A JSON document the statement builds |
 | [`union`](https://reylo.dev/docs/typedefs#union) | One of several types |
 | [`intersection`](https://reylo.dev/docs/typedefs#intersection) | Values of every member at once |
 | [`tagged_union`](https://reylo.dev/docs/typedefs#tagged_union) | One of several alternatives, named by a tag |
@@ -620,40 +621,58 @@ Databases:
 
 ### `json`
 
-A [JSON](https://www.rfc-editor.org/rfc/rfc8259) value, described by [JSON Schema](https://json-schema.org) alone.
+A [JSON](https://www.rfc-editor.org/rfc/rfc8259) value the statement didn't build, such as a stored column's.
 
-Its `schema` is a JSON Schema (with `$schema` naming its draft) that every value satisfies. For a built document, it describes the exact JSON its database writes there. For a JSON column a `CHECK` holds to a JSON Schema, it describes the values that schema admits. Without `schema`, the slot holds any JSON.
+Its `schema` is a [JSON Schema](https://json-schema.org) every value satisfies, with `$schema` naming its draft. Without `schema`, the slot holds any JSON.
 
 ```jsonc
 // Any JSON value
 { "kind": "json" }
 
-// Built by Postgres json_build_object('id', id, 'title', title)
-{
-  "kind": "json",
-  "schema": {
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "type": "object",
-    "properties": {
-      "id": { "type": "integer", "format": "int64" },
-      "title": { "type": "string" }
-    },
-    "required": ["id", "title"],
-    "additionalProperties": false
-  }
-}
-
 // What a JSON Schema CHECK admits
 { "kind": "json", "schema": { "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "required": ["x"] } }
 ```
 
-Holds: `{ "id": 1, "title": "Hello" }`, `null`
+Holds: `{ "theme": "dark" }`, `null`
 
 Databases:
 
 - **Postgres:** `json`, `jsonb`
 - **MySQL:** `json`
-- **SQL Server:** `json`, a for json subquery
+- **SQL Server:** `json`
+
+### `json_encoded`
+
+A JSON document the statement builds out of SQL values.
+
+Its `value` is what was written into it. Each value inside has the type the same expression has as a column.
+
+```jsonc
+// Built by Postgres json_build_object('id', id, 'title', title)
+{
+  "kind": "json_encoded",
+  "value": {
+    "type": {
+      "kind": "struct",
+      "fields": [
+        { "name": "id", "type": { "kind": "integer", "bits": 64, "label": "int8" } },
+        { "name": "title", "type": { "kind": "string", "label": "text" } }
+      ]
+    }
+  }
+}
+```
+
+Holds: `{ "id": 1, "title": "Hello" }`
+
+Databases:
+
+- **Postgres:** `json_build_object(…)`, `jsonb_agg(…)`
+- **MySQL:** `json_object(…)`, `json_arrayagg(…)`
+- **SQLite:** `json_object(…)`, `json_group_array(…)`
+- **SQL Server:** a for json subquery
+
+The type doesn't say how a value is spelled as JSON. Each database has its own spelling, on its own page.
 
 ### `union`
 
@@ -903,7 +922,7 @@ Databases:
 
 ## Values as JSON
 
-Every kind outside [`json`](https://reylo.dev/docs/typedefs#json) has a canonical JSON representation, read with its type:
+The kinds [`json`](https://reylo.dev/docs/typedefs#json) and [`json_encoded`](https://reylo.dev/docs/typedefs#json_encoded) are JSON already. Every other kind has a canonical JSON representation, read with its type:
 
 ```jsonc
 {
@@ -971,7 +990,8 @@ export type Type =
   | OpaqueType
   | UnknownType
   | RefType
-  | NeverType;
+  | NeverType
+  | JsonEncodedType;
 
 export interface Base {
   label?: string;
@@ -1204,6 +1224,11 @@ export interface SortKey {
 export interface JsonType extends Base {
   kind: "json";
   schema?: { $schema: string; [keyword: string]: unknown; };
+}
+
+export interface JsonEncodedType extends Base {
+  kind: "json_encoded";
+  value: Slot;
 }
 
 export interface UnionType extends Base {

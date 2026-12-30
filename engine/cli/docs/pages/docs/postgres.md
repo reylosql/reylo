@@ -510,12 +510,10 @@ What changes inside JSON:
 
 **Values inside a document**
 
-Inside JSON, a value has the type its column does, with your [codecs](https://reylo.dev/docs/configuration#jscodecs) applied. So a `bytea` is a `Uint8Array`, and a range is an object of its bounds. These values differ:
+Inside JSON, a value is what its column would be, with your [codecs](https://reylo.dev/docs/configuration#jscodecs) applied. So a `timestamptz` is in UTC, and a range is an object of its bounds. These values differ:
 
 | Value | Inside JSON |
 | --- | --- |
-| A date or a time with no codec | Postgres's own text, such as `1 day 02:03:04` |
-| A `timestamptz` with no codec | the session's time zone, not UTC |
 | A date, a `bytea`, a range, or a `vector` that shares a key with other text, as in two branches of a `case` | the text Postgres writes |
 | An integer that shares a key with a `bigint` | a `bigint` too: `5` is `5n` |
 | An integer past 2^53 in a column a JSON Schema `CHECK` holds, with no `format` | an error naming its column, since `JSON.parse` rounds it; read its digits with `payload ->> 'big'` |
@@ -524,28 +522,25 @@ Inside JSON, a value has the type its column does, with your [codecs](https://re
 | A number that shares a key with a `numeric`, as `'value', 5` in one branch of a `case` and `'value', price` in another | its digits too: `5` is `"5"` |
 | A `numeric` that shares a key with untyped JSON, or under a `decimal` codec with another object's plain text | a number, or an error naming its column where that wouldn't keep its digits; cast it to text to read it exactly |
 | A number with more digits than JavaScript keeps, in untyped JSON, or where a JSON Schema says `"number"` | rounded by `JSON.parse`; cast it to text to read every digit |
-| `oid` | text |
-| `point`, `box`, `circle`, and the other geometric types | Postgres's own text, such as `"(1.5,-2)"` |
 | PostGIS `geometry` | GeoJSON, without M coordinates, rounded to 15 decimal places |
-| A range type made with `create type` | its text |
-| A non-finite float | the text `"NaN"`, `"Infinity"`, or `"-Infinity"` |
+| `-0` in a `jsonb` | `0`; a `json` keeps the sign |
 
 - `jsonb_build_object('n', 9007199254740993::bigint)` → `{ n: 9007199254740993n }`
-- `jsonb_build_object('n', 7::bigint::int)` → `{ n: 7 }`
 - `to_json(9007199254740993::bigint)` → `9007199254740993n`
 - `jsonb_build_object('n', 9007199254740993::numeric)` → `{ n: "9007199254740993" }`
 - `jsonb_build_object('n', 12.50::numeric)` → `{ n: "12.50" }`
 - `json_array(jsonb_build_object('n', 12.50::numeric), null::numeric, 2.5::numeric absent on null)` → `[{ n: "12.50" }, "2.5"]`
 - `json_array(jsonb_build_object('n', 12.50::float8), null::float8, 2.5::float8 absent on null)` → `[{ n: 12.5 }, 2.5]`
 - `json_array(jsonb_build_object('n', 9007199254740993::bigint), null::bigint, 1::bigint absent on null)` → `[{ n: 9007199254740993n }, 1n]`
-- `jsonb_build_object('at', '2026-10-20 08:00:00+00'::timestamptz)` → `{ at: "2026-10-20T01:00:00-07:00" }`
+- `jsonb_build_object('at', '2026-10-20 08:00:00+00'::timestamptz)` → `{ at: "2026-10-20T08:00:00.000000Z" }`
 - `jsonb_build_object('b', '\x0102ff'::bytea)` → `{ b: Uint8Array.of(1, 2, 255) }`
 - `jsonb_build_object('r', int4range(1, 5))` → `{ r: { lower: 1, upper: 5, bounds: "[)" } }`
 - `jsonb_build_object('m', 1234.5::money)` → `{ m: "1234.50" }`
-- `jsonb_build_object('d', '1 day 02:03:04'::interval)` → `{ d: "1 day 02:03:04" }`
-- `jsonb_build_object('d', '0002-06-01 BC'::date)` → `{ d: "0002-06-01 BC" }`
+- `jsonb_build_object('d', '1 day 02:03:04'::interval)` → `{ d: "P1DT2H3M4S" }`
+- `jsonb_build_object('d', '0002-06-01 BC'::date)` → `{ d: "-000001-06-01" }`
 - `json_build_object('u', row(1, 'Ada'))` → `{ u: { f1: 1, f2: "Ada" } }`
-- `json_build_object('o', 7::oid)` → `{ o: "7" }`
+- `jsonb_build_object('p', point(1.5, -2))` → `{ p: { x: 1.5, y: -2 } }`
+- `jsonb_build_object('x', 'NaN'::float8)` → `{ x: NaN }`
 - `json_build_object('g', 'POINT(1 2)'::geometry)` → `{ g: { type: "Point", coordinates: [1, 2] } }`
 - `json_build_object('v', '[1,2.5]'::vector)` → `{ v: [1, 2.5] }`
 
@@ -999,7 +994,7 @@ An enum is typed as the union of its labels. So is a `text` column with a `CHECK
 
 - **Integers.** With `check (rating in (1, 2, 3))`, a column is a union of those numbers in a result. A parameter written to it is still a `number`.
 
-- **Narrowing.** A `where` like `kind = 'click'` narrows an enum or a checked column to the values it keeps. Inside JSON your query builds, a value keeps them all, unless a `case` branch leaves only one.
+- **Narrowing.** A `where` like `kind = 'click'` narrows an enum or a checked column to the values it keeps. Inside JSON your query builds, an enum keeps them all, unless the `where` or a `case` branch leaves only one.
 
 - **Parameters.** A parameter compared with a checked column takes its values too, as in `kind = :kind`, `kind in (:a, :b)`, or `kind = any(:kinds)`. It takes any string if you also use it for something else in the query, compare it by order (`kind > :kind`), or cast it as `:kind::text`.
 

@@ -65,7 +65,7 @@ In TypeScript, `.run()` returns the same value for a type on every driver. The e
 | `TINYINT`, `SMALLINT`, `MEDIUMINT`, `INT`, `YEAR` | `number` | `2026` |
 | `BIGINT`, `BIGINT UNSIGNED`, `COUNT(*)` | `bigint` | `9007199254740993n` |
 | `BOOLEAN` (a `TINYINT(1)`), `BIT(1)` | `boolean` | `true` |
-| A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `EXISTS`, `NOT`, `AND`, `OR` | `boolean` | `false` |
+| A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `EXISTS`, `NOT`, `AND`, `OR`, and a test such as `json_contains(…)` | `boolean` | `false` |
 | `DECIMAL`, `SUM(…)`, `AVG(…)`, `/` | `string` | `"12.50"` |
 | `FLOAT`, `DOUBLE` | `number`, but not `NaN` or an infinity | `1.1` |
 | `CHAR`, `VARCHAR`, `TEXT` | `string` | `"Ada"` |
@@ -169,7 +169,7 @@ select id, user_id from orders where user_id = :user
 This works for single-column primary keys that are integers, `char`, or `varchar`. Boolean `tinyint(1)` keys stay plain. Each key is named `table.column` in the current database.
 
 - **Parameters.** A parameter takes the key's ID type when you write it to the column, or compare the two with `=`, `<>`, `in`, or `not in`.
-- **Where parameters stay plain.** Inside a subquery in `where`, and in the filters of an `insert … select`.
+- **Where parameters stay plain.** Inside a subquery in `where`.
 - **Joins.** Name the table in the filters of a joined `update` or `delete`, or of a join inside a `union` or a derived table, as in `p.writer = :user`. Otherwise, the parameter stays plain.
 
 Pass a plain value or an ID of the right type. Composite and alternate unique keys keep plain types. So do casts, expressions, and views. An ID widened to a plain primitive loses the distinction. To turn the check off, set [`js.brand_ids`](https://reylo.dev/docs/configuration#jsbrand_ids) to `false`.
@@ -306,7 +306,7 @@ The `||` operator joins strings instead where your `sql_mode` has `PIPES_AS_CONC
 
 **Where MySQL hides the column**
 
-A boolean column stays `boolean` through a subquery in `from` or a `with` query. It becomes a number where MySQL hides the column, such as through a view or in `max(active)`.
+A boolean column stays `boolean` through a view, a subquery in `from`, or a `with` query. It becomes a number where MySQL hides the column, such as in `max(active)`.
 
 - `TRUE + 0` → `1n`
 - `max(1 = 1)` → `1n`
@@ -407,37 +407,36 @@ What changes inside JSON:
 
 **Values inside a document**
 
-A `BIGINT`, a `DECIMAL`, binary data, a date, and a time have the type a column does, with your [codecs](https://reylo.dev/docs/configuration#jscodecs) applied. Other values can differ:
+Inside JSON, a value is what its column would be, with your [codecs](https://reylo.dev/docs/configuration#jscodecs) applied. These values differ:
 
 - **Numbers that share a key.** In two branches of a `CASE`, a number beside a `DECIMAL` is its digits too: `5` is `"5"`. Beside a `BIGINT`, an integer is a `bigint` too: `5n`.
 - **`DECIMAL` beside untyped JSON.** If it shares a key with untyped JSON, it's a number. The same goes under a `decimal` codec, beside another object's plain text. Where a number wouldn't keep its digits, Reylo throws an error naming the column. Cast it to text.
 - **Integers a JSON Schema `CHECK` holds.** One past 2^53 throws an error naming its column, since `JSON.parse` rounds it. Give it `"format": "int64"` for a `bigint`, or read its digits with `payload ->> '$.big'`.
 - **Integers beside a `DOUBLE`.** Where a `BIGINT` shares a place with a `DOUBLE`, as in two members of a `oneOf`, magnitudes of 2^53–2^63 throw. For a `BIGINT UNSIGNED` or a schema's integer, it's 2^53–2^64. Cast to text.
 - **Long numbers.** A number with more digits than JavaScript keeps is rounded in untyped JSON, and where a JSON Schema says `"number"`. Cast it to text.
-- **Dates and times.** With no codec, each is MySQL's own text. One that shares a key with other text is a string, even with a codec.
-- **Booleans.** One may be `true` or `1n`.
+- **Dates, times, and binary data beside text.** One that shares a key with other text is the text MySQL writes, even with a codec.
 
 What each returns:
 
 - `json_object('n', CAST(1.50 AS DECIMAL(10,2)))` → `{ n: "1.50" }`
 - `json_object('n', CAST(9007199254740993 AS SIGNED))` → `{ n: 9007199254740993n }`
 - `CAST('{"n": 9007199254740993}' AS JSON)` → `{ n: 9007199254740992 }`
-- `json_object('at', CAST('2026-10-20 10:00:00' AS DATETIME))` → `{ at: "2026-10-20 10:00:00.000000" }`
+- `json_object('at', CAST('2026-10-20 10:00:00' AS DATETIME))` → `{ at: "2026-10-20T10:00:00" }`
 - `json_object('hash', x'00ff')` → `{ hash: Uint8Array.of(0, 255) }`
 - `json_object('b', 1 = 1)` → `{ b: true }`
-- `json_object('b', max(1 = 1))` → `{ b: 1n }`
 
-MySQL also changes large `TIME` values, `AVG()` of exact numbers, and spatial SRIDs inside JSON:
+MySQL also changes large `TIME` values, computed decimals, and spatial SRIDs inside JSON:
 
 | Value | Inside JSON |
 | --- | --- |
 | `TIME` of 32 hours or more | hours modulo 32 before MySQL 9.5.0, including 8.0 and 8.4; use `CAST(t AS CHAR)` |
 | `AVG()` of exact values | 9 truncated fraction digits instead of the column's scale, as `/` was before 9.3.0 |
+| A computed `DECIMAL` | no padding zeros: with a `price` of 12.50, `coalesce(price, 1.555)` is `"12.50"`, and `"12.500"` as a column |
 | `GEOMETRY` | GeoJSON with no SRID before 9.5.0; from 9.5.0, a `crs` member such as `"urn:ogc:def:crs:EPSG::3857"` |
 
 What MySQL 8.4 returns for `TIME` and `AVG()`:
 
-- `json_object('t', CAST('838:59:59' AS TIME))` → `{ t: "06:59:59.000000" }`
+- `json_object('t', CAST('838:59:59' AS TIME))` → `{ t: "06:59:59" }`
 - `json_array(avg(x))` over `1, 2, 2` (column `1.6667`) → `["1.666666666"]`
 
 **UTF-16 and UTF-32 text**
@@ -722,7 +721,7 @@ limit :n
 
 ```ts
 // Params
-{ after: number; n: number }
+{ after: number; n: number | bigint | string }
 // Returns
 { name: string }[]
 ```

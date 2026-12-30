@@ -395,7 +395,7 @@ Codecs reject values their type can't hold. The error names the column:
 
 Parameters take the codec's type too. A time finer than the database keeps, such as `Temporal.Now.instant()`, is cut to its precision. Codecs also apply to nested values, such as array elements or a row value's fields.
 
-Inside JSON your query builds, every codec but `set` and `geometry` applies. To keep one field a string, cast it to text:
+Codecs apply inside JSON your query builds too. To keep one field a string, cast it to text:
 
 `post_dates.sql`:
 

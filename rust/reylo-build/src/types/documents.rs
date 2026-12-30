@@ -204,7 +204,8 @@ impl Types {
                 (false, _) => (ty, quote!()),
             };
             let attribute = self.serialize.then(|| quote!(#[serde(rename = #key #left_out)]));
-            quote!(#attribute pub #field: #ty)
+            let docs = names::docs(f.comment.as_deref());
+            quote!(#docs #attribute pub #field: #ty)
         });
         let serialize = self.serialize.then(|| quote!(#[derive(::reylo::serde::Serialize)] #[serde(crate = "::reylo::serde")]));
         let compares = self.compares.then(|| quote!(#[derive(::core::cmp::PartialEq)]));
@@ -223,6 +224,10 @@ impl Types {
     /// The struct a column of the composite type or the table's row `t` is, where every field is the
     /// same type inside a document. One that isn't leaves nothing of the attempt in the module.
     fn composite(&mut self, t: &Type, s: &StructType, idents: &[Ident], place: &Place) -> syn::Result<Option<Ident>> {
+        // A column's row has every field, where a document's may leave one out, as `json_strip_nulls` does.
+        if s.fields.iter().any(|f| f.optional) {
+            return Ok(None);
+        }
         // Any JSON holds its null itself, where a column's NULL is the row's.
         let mut s = s.clone();
         for f in &mut s.fields {
@@ -507,9 +512,11 @@ mod tests {
         // One that may be left out is an Option, whether or not it may be null too.
         let mut fields = vec![Field::new("a", Type::string(), false), Field::new("b", Type::string(), true)];
         fields.iter_mut().for_each(|f| f.optional = true);
+        fields[0].comment = Some("As the database has it.".into());
         let (_, _, items) = built(Dialect::Mysql, options.clone(), Slot::non_null(Type::structure(fields))).unwrap();
         assert!(items.contains(r#"skip_serializing_if="Option::is_none")]puba:Option<String>"#) && items.contains(r#"skip_serializing_if="Option::is_none")]pubb:Option<String>"#), "{items}");
         assert!(items.contains("Ok(Docs{a:__f_0,b:__f_1,})"), "{items}");
+        assert!(items.contains("#[doc=\"Asthedatabasehasit.\"]#[serde(rename=\"a\""), "{items}");
         let tuple = |n: u32| Type::new(Kind::Tuple(TupleType { elements: (0..n).map(|i| Slot::new(Type::integer(32), i == 1)).collect(), optional_elements: vec![], rest: None }));
         assert_eq!(value(Dialect::Sqlite, tuple(2)), pair("(i64,Option<i64>,)", "(Scalar<i64>,Maybe<Scalar<i64>>,)"));
         assert_eq!(value(Dialect::Postgres, tuple(13)), pair("Vec<Option<i32>>", "List<Maybe<Scalar<i32>>>"));
@@ -555,6 +562,17 @@ mod tests {
         for item in ["pubenumUsersStatus{", "pubenumPostsStatus{", "pubmeta:serde_json::Value", "puba:Users,", "pubb:Option<Users>,", "pubc:Posts,"] {
             assert!(items.contains(item), "{item}: {items}");
         }
+        // Tables of one name in two schemas, whose types number the names they share.
+        let (first, second) = (row("s1.things", &["new", "gone"], &[]), row("s2.things", &["draft", "live"], &[]));
+        let (_, _, items) = built(Dialect::Postgres, options, Slot::non_null(object(&[("a", first, false), ("b", second, false)]))).unwrap();
+        assert!(items.contains("pubenumThingsStatusValues{") && items.contains("pubenumThingsStatusValues2{"), "{items}");
+        // One whose nulls are stripped is no column's row, whose fields are all there.
+        let mut stripped = row("public.users", &["new", "gone"], &[]);
+        if let Kind::Struct(s) = &mut stripped.kind {
+            s.fields[1].optional = true;
+        }
+        let (ty, _, items) = built(Dialect::Postgres, options, Slot::non_null(stripped)).unwrap();
+        assert!(ty == "Json<Docs>" && items.contains("pubmeta:Option<serde_json::Value>") && !items.contains("PgBinary"), "{ty}: {items}");
         // A checked JSON column is the value alone inside a document, so its row is a struct of the document's own.
         let prefs = [("prefs", json(Some(schema.clone())), true)];
         let (users, posts) = (row("public.users", &["new", "gone"], &prefs), row("public.posts", &["draft", "live"], &prefs));

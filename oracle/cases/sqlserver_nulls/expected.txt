@@ -10,4 +10,5 @@ outer_apply.sql: many () -> { id: int, total: decimal(12,2)? }
 right_join.sql: many () -> { email: nvarchar(≤200 units, UTF-16, ill-formed)?, id: bigint }
 scalar_subquery.sql: many () -> { id: int, biggest: decimal(12,2)?, orders: int }
 strings.sql: many () -> { e: nvarchar(≤200 units, UTF-16, ill-formed), name_len: int?, excited: nvarchar(≤101 units, UTF-16, ill-formed), plus: nvarchar(≤101 units, UTF-16, ill-formed)?, head: nvarchar(≤3 units, UTF-16, ill-formed), trimmed: nvarchar(≤100 units, UTF-16, ill-formed)?, spelled: nvarchar(≤4000 units, UTF-16, ill-formed) }
+where_glued_hint.sql: many (most: money(19,4, -922337203685477.5808..922337203685477.5807)) -> { id: int, credit: money(19,4, -922337203685477.5808..922337203685477.5807) }
 where_implies.sql: many () -> { name: nvarchar(≤100 units, UTF-16, ill-formed), shipped: date }

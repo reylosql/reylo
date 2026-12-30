@@ -181,6 +181,10 @@ test("MySQL, SQLite and SQL Server: each type's reader and writer are the ones a
   await agree({ dialect: "sqlite", columns: columnsOf(["integer", "text"].map(lite)), params: [] });
   await agree({ dialect: "sqlite", columns: [], params: [], analysis: { cardinality: "none" } });
   await agree({ dialect: "sqlserver", columns: columnsOf(SQLSERVER), params: paramsOf(SQLSERVER).map((p) => ((p.type as { label?: string }).label === "nvarchar" ? { ...p, bindLength: 7 } : p)) });
+  // A time held to its type, as in a result's own expression.
+  const times = SQLSERVER.filter((t) => /time/.test((t as { label?: string }).label ?? ""));
+  assert.ok(times.length >= 3);
+  await agree({ dialect: "sqlserver", columns: columnsOf(times), params: paramsOf(times).map((p) => ({ ...p, bindLength: 3 })) });
 });
 
 test("a parameter used twice, before another of its own type, is declared and bound alike in both, on every database", async () => {
@@ -238,9 +242,11 @@ test("each union of JSON alternatives is read alike in both, key by key and posi
   // Documents of the keys and the places those unions name, each number one that a wrong reader rounds, and
   // text a vector and a range each write, and bytes.
   const numbers = ["9007199254740993", "1234567890123456.123456789012", "2", `"NaN"`, "null", `"[1,2]"`, `"AP8="`];
+  const keysOf = (of: any): string[] => (of === null || typeof of !== "object" ? [] : [...(Array.isArray(of.fields) ? of.fields.map((f: any) => f.name) : []), ...Object.keys(of.properties ?? {}), ...Object.values(of).flatMap(keysOf)]);
+  assert.ok(new Set(unions.flatMap((u) => keysOf(u.type))).size > 90);
   const documents = unions.flatMap(({ type }) => {
-    const keys = [...new Set([...JSON.stringify(type).matchAll(/"(\w+)":\{(?="|\})/g)].map((m) => m[1]!))].filter((k) => !["schema", "items", "properties", "additionalProperties"].includes(k));
-    return numbers.flatMap((n) => [`[${n}, [${n}]]`, `[[[${n}]], ["a"]]`, `{"k": ${n}}`, ...keys.flatMap((k) => [`{"${k}": ${n}}`, `[{"${k}": ${n}}, {"${k}": [${n}]}]`, `[{"${k}": {"${k}": ${n}}}]`, `[{"${k}": 2}, [2, ${n}], ${n}]`, `{"${k}": [[${n}], {"${k}": ${n}}]}`])]);
+    const keys = [...new Set(keysOf(type))];
+    return numbers.flatMap((n) => [`[${n}, [${n}]]`, `[[[${n}]], ["a"]]`, `{"k": ${n}}`, ...keys.map((key) => JSON.stringify(key)).flatMap((k) => [`{${k}: ${n}}`, `[{${k}: ${n}}, {${k}: [${n}]}]`, `[{${k}: {${k}: ${n}}}]`, `[{${k}: 2}, [2, ${n}], ${n}]`, `{${k}: [[${n}], {${k}: ${n}}]}`])]);
   });
   for (const of of alike.values()) await agree({ dialect: of[0]!.dialect, codecs: of[0]!.codecs, columns: columnsOf(of.map((u) => u.type)), params: [] }, [...new Set(documents)]);
 });

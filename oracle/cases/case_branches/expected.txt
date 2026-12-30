@@ -10,10 +10,10 @@ exhausted_nested.sql: many () -> { nested: jsonb { event: { body: text(¬NUL) } 
 exhausted_nested_outer.sql: many () -> { id: int4, nested: jsonb { event: { body: text(¬NUL) } | { followed: int4 }?, mood: { up: bool }? }, guarded: jsonb { event: { body: text(¬NUL) } | { followed: int4 } }? } key (id)
 exhausted_outer.sql: many () -> { n: int4(1 | 2)? }
 grouped_by_key.sql: many () -> { id: int4, at: timestamptz, built: jsonb { at: timestamptz, n: int8 }? } key (id)
-guard.sql: many () -> { note: text(¬NUL), doc: jsonb { note: string }, ok: bool(true) }
+guard.sql: many () -> { note: text(¬NUL), doc: jsonb { note: text(¬NUL) }, ok: bool(true) }
 guard_else.sql: many () -> { note: text(¬NUL)? }
 guard_later.sql: many () -> { note: text(¬NUL)? }
-guard_rows.sql: many (r: ({ id: int4, note?: text(¬NUL)? })[]) -> { id: int4, note: text(¬NUL)?, doc: jsonb { id: int32, note: string? } }
+guard_rows.sql: many (r: ({ id: int4, note?: text(¬NUL)? })[]) -> { id: int4, note: text(¬NUL)?, doc: jsonb { id: int4, note: text(¬NUL)? } }
 guard_simple.sql: many () -> { note: text(¬NUL)? }
 in_an_aggregate.sql: many () -> { total: int4, invoices: jsonb ({ id: int4, due_on: date }?)[], paid: int8 } key (total)
 kinds_left.sql: many () -> { event: jsonb { kind: text(¬NUL, 'comment') } | { kind: text(¬NUL, 'follow'), followed: int4? }, mood: jsonb { mood: text(¬NUL, 'glad') } | { mood: text(¬NUL, 'sad')? } }

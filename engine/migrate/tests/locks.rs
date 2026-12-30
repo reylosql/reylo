@@ -154,7 +154,7 @@ async fn postgres_locks() {
         let mut to = Db::connect(&with_database(&base, &target), &here).await.unwrap();
         to.exec(&read(&case.join("v2.sql"))).await.unwrap_or_else(|e| panic!("{name}: v2.sql: {e}"));
         let mut wanted = diff::postgres::read(&mut to).await.unwrap();
-        diff::postgres::declare(&mut to, &mut wanted, &read(&case.join("v2.sql"))).await.unwrap();
+        diff::postgres::declare(&mut to, &mut wanted, &read(&case.join("v2.sql")), None).await.unwrap();
         let writer = read(&case.join("writer.sql"));
         let mut results = Vec::new();
         for (db_name, lock_safe) in [(&safe, true), (&whole, false)] {
@@ -163,8 +163,9 @@ async fn postgres_locks() {
             from.exec(&read(&case.join("v1.sql"))).await.unwrap_or_else(|e| panic!("{name}: v1.sql: {e}"));
             from.exec(&read(&case.join("seed.sql"))).await.unwrap_or_else(|e| panic!("{name}: seed.sql: {e}"));
             from.exec("vacuum analyze").await.unwrap();
-            let mut plan = diff::plan(&diff::postgres::read(&mut from).await.unwrap(), &wanted, &alterer);
-            diff::postgres::style(&mut from, &mut plan, &wanted.verbatim).await.unwrap();
+            let now = diff::postgres::read(&mut from).await.unwrap();
+            let mut plan = diff::plan(&now, &wanted, &alterer);
+            diff::postgres::style(&mut from, &mut plan, &now, &wanted).await.unwrap();
             let existing = locks::existing(&mut from).await.unwrap();
             let files = match (lock_safe, locks::lock_safe(&plan, &existing)) {
                 (true, Some(files)) => locks::file_texts(&plan, &files),

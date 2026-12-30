@@ -330,10 +330,17 @@ test("an array member tells its levels from its elements as a parameter does, so
   const seg = [{ x: 0, y: 0 }, { x: 1, y: 1 }];
   assert.deepEqual(prepareRows("grids", gridsOf.rows, [{ history: [[[0.5]], [null]], segs: [[seg], [null]], cells: [[[1, 2]], [[3, null]]] }], "postgres", true).value, [{ history: [["[0.5]"], [null]], segs: [["[(0,0),(1,1)]"], [null]], cells: [[[1, 2]], [[3, null]]] }]);
   assert.throws(() => prepareRows("grids", gridsOf.rows, [{ history: [[["x"]]] }], "postgres", true), /"history" element 1 element 1 is halfvec, an array of finite numbers/);
+  // An empty array is one, and an array of them none Postgres has: it would store the first's.
+  assert.deepEqual(prepareRows("grids", gridsOf.rows, [{ history: [], cells: [] }], "postgres", true).value, [{ history: [], cells: [] }]);
+  assert.throws(() => prepareRows("grids", gridsOf.rows, [{ cells: [[], []] }], "postgres", true), /row 1: "cells" is an array that holds an empty one, which Postgres can't keep: element 1\.$/);
+  assert.throws(() => prepareRows("grids", gridsOf.rows, [{ history: [[[]]] }], "postgres", true), /"history" element 1 element 1 is halfvec, /);
+  assert.throws(() => prepareRows("grids", gridsOf.rows, [{ segs: [[seg], [[null], []]] }], "postgres", true), /"segs" /);
+  assert.throws(() => prepareRows("grids", gridsOf.rows, [{ cells: [[[1], []]] }], "postgres", true), /"cells" element 1 is an array that holds an empty one, .*: element 2\.$/);
   // An array of whole arrays, a domain's over `int4[]`, takes each element whole.
   const ints: EngineType = { kind: "array", label: "public._ints", element: { nullable: true, type: { kind: "array", label: "_int4", element: { nullable: true, type: pg("int4") } } } } as EngineType;
   const tagged = structured(false, [["tags", ints, "ints[]", true, true]]);
   assert.deepEqual(prepareRows("tagged", tagged.rows, [{ tags: [[1, 2], [[3]], null] }], "postgres", true).value, [{ tags: ['{"1","2"}', '{{"3"}}', null] }]);
+  assert.deepEqual(prepareRows("tagged", tagged.rows, [{ tags: [[], []] }], "postgres", true).value, [{ tags: ["{}", "{}"] }]);
   assert.throws(() => prepareRows("tagged", tagged.rows, [{ tags: [["x"]] }], "postgres", true), /"tags" element 1 element 1 /);
 });
 

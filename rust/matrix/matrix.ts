@@ -79,12 +79,12 @@ for (const [k, c] of Object.entries(cases)) {
     add("record", `select pair, (pair).v::text as text from p_${k} where id = :id::int`);
     add("record_member", `select ((input.pair).v)::text as text from :input::row(pair pair_${k} not null) as input`);
     add("member", `select v::text as text from :input::row(v ${c.type} not null)`);
-    add("json", `select jsonb_build_object('v', v) as doc, jsonb_build_object('v', v)::text as text from t_${k} where id = :id::int`);
+    for (const json of ["json", "jsonb"]) add(json, `select ${json}_build_object('v', v) as doc, ${json}_build_object('v', v)::text as text from t_${k} where id = :id::int`);
   } else {
     add("column", `select v from t_${k} where id = :id`);
     if (!c.without?.includes("param")) add("param", `insert into w_${k} (v) values (:v)`);
     if (!c.without?.includes("member")) add("member", `insert into w_${k} (v) select v from :input::row(v ${c.type} not null)`);
-    if (dialect === "mysql") add("json", `select json_object('v', v) as doc from t_${k} where id = :id`);
+    add("json", `select json_object('v', v) as doc from t_${k} where id = :id`);
   }
 }
 for (const [file, sql] of statements) writeFileSync(path.join(app, "sql", `${file}.sql`), `${sql}\n`);
@@ -133,6 +133,7 @@ for (;;) {
 const literal = (text: string) => JSON.stringify(text).replace(/\\\\|\\u([0-9a-f]{4})/g, (escape, code?: string) => (code ? `\\u{${code}}` : escape));
 const pascal = (text: string) => text.replace(/(?:^|_)(\w)/g, (_, c: string) => c.toUpperCase());
 const functions: string[] = [];
+const bound = dialect === "postgres" ? "$1" : "?";
 for (const [k, c] of Object.entries(cases)) {
   const has = (place: string) => statements.has(`${k}_${place}`);
   const at = (place: string) => `queries::${k}_${place}`;
@@ -140,7 +141,8 @@ for (const [k, c] of Object.entries(cases)) {
   const param = typeof given === "string" ? given : given[chrono ? "chrono" : "jiff"];
   const one = (place: string, params: string) => `(${at(place)}::Query { ${params} }).run(db).await`;
   // What the database has for the value, and for what each parameter makes of a Rust value `v` of it.
-  const text = dialect === "postgres" ? "v::text" : `cast(${dialect === "sqlite" ? "typeof(v) || ' ' || quote(v)" : c.text ?? "v"} as ${dialect === "mysql" ? "char" : "text"})`;
+  const textOf = (v: string) => (dialect === "postgres" ? `${v}::text` : `cast(${dialect === "sqlite" ? `typeof(${v}) || ' ' || quote(${v})` : (c.text ?? "v").replace(/\bv\b/g, () => v)} as ${dialect === "mysql" ? "char" : "text"})`);
+  const text = textOf("v");
   const stored = (done: string) => `match ${done} { Ok(_) => same(&text, sqlx::query_scalar(${literal(`select ${text} from w_${k} order by id desc limit 1`)}).fetch_one(db).await), Err(e) => Err(e.to_string()) }`;
   const input = (place: string, member: string) => one(place, `input: ${at(place)}::Input { ${member} }`);
   const pair = (v: string) => `same(&text, ${input("record_member", `pair: ${at("record_member")}::Pair${pascal(k)} { n: Some(1), v: Some(${v}) }`)}.map(|r| r.map(|r| r.text.text()).text()))`;
@@ -168,13 +170,26 @@ for (const [k, c] of Object.entries(cases)) {
     const v = place === "array" ? `let [Some(v), None] = <[_; 2]>::try_from(row.v).ok().unwrap() else { panic!("its elements") };` : "assert_eq!(row.pair.n, Some(1)); let v = row.pair.v.unwrap();";
     reads.push(`match ${one(place, "id")} { Ok(row) => { let row = row.unwrap(); ${v} let result = ${write}; ${place === "array" ? `say("array_param", result.clone()); ` : ""}say(${literal(place)}, result); } ${errors(place, place === "array" ? [to] : [])} }`);
   }
-  if (has("json")) {
-    const compared = dialect === "postgres" ? `let text = row.text.text(); let same = sqlx::query_scalar::<_, bool>("select $1::jsonb = $2::jsonb").bind(&back).bind(&text).fetch_one(db).await.unwrap();` : `let text: String = sqlx::query_scalar(${literal(`select cast(json_object('v', v) as char) from t_${k} where id = ?`)}).bind(id).fetch_one(db).await.unwrap(); let same = serde_json::from_str::<serde_json::Value>(&text).unwrap() == serde_json::from_str::<serde_json::Value>(&back).unwrap();`;
-    reads.push(`say("json", match ${one("json", "id")} { Ok(row) => { let row = row.unwrap(); let back = serde_json::to_string(&row.doc).unwrap(); ${compared} if same { Ok(()) } else { Err(format!("wrong: {text} came back as {back}")) } } Err(e) => Err(e.to_string()) });`);
+  // A value inside JSON the statement builds goes back through a parameter too, as its column's does.
+  for (const place of ["json", "jsonb"].filter(has)) {
+    const compared = dialect === "postgres"
+      ? `let text = row.text.text(); let same = sqlx::query_scalar::<_, bool>("select $1::jsonb = $2::jsonb").bind(&back).bind(&text).fetch_one(db).await.unwrap();`
+      : `let text: String = sqlx::query_scalar(${literal(`select cast(json_object('v', v) as char) from t_${k} where id = ?`)}).bind(id).fetch_one(db).await.unwrap(); let same = serde_json::from_str::<serde_json::Value>(&text).unwrap() == serde_json::from_str::<serde_json::Value>(&back).unwrap();`;
+    const { built } = c.pass ?? {};
+    const goes = writes.filter(([to]) => to !== "record_member" && !(built && to === "param")).map(([to, write]) => (built ? write.replace(member, () => built) : write));
+    const result = c.built === "text"
+      ? "same(&text, Ok(row.doc.0.v))"
+      : c.built === "geojson"
+        ? `{ let back = serde_json::to_string(&row.doc).unwrap(); ${compared} if same { Ok(()) } else { Err(format!("wrong: {text} came back as {back}")) } }`
+        : c.shown
+          ? `{ let v = row.doc.0.v; ${read} }`
+          : `{ let v = row.doc.0.v; let written: Vec<(&str, Result<(), String>)> = vec![${goes.map((write) => `("", { let v = v.clone(); ${write} })`).join(", ")}]; ${read} }`;
+    const kept = c.kept ? `let text: String = sqlx::query_scalar(${literal(`select ${textOf(c.kept.replaceAll("{json}", place))} from t_${k} where id = ${bound}`)}).bind(id).fetch_one(db).await.unwrap(); ` : "";
+    reads.push(`match ${one(place, "id")} { Ok(row) => { let row = row.unwrap(); ${kept}let result = ${result}; say(${literal(place)}, result); } ${errors(place)} }`);
   }
   functions.push(`async fn case_${k}(db: &Pool, id: Id, value: &str) {
     let say = |place: &str, result: Result<(), String>| say(${literal(k)}, value, place, result);
-    let text: String = sqlx::query_scalar(${literal(`select ${text} from t_${k} where id = ${dialect === "postgres" ? "$1" : "?"}`)}).bind(id).fetch_one(db).await.unwrap();
+    let text: String = sqlx::query_scalar(${literal(`select ${text} from t_${k} where id = ${bound}`)}).bind(id).fetch_one(db).await.unwrap();
     ${reads.join("\n    ")}
 }`);
 }
