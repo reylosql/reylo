@@ -5,9 +5,9 @@
 
 use crate::sqlx;
 use crate::__private::ArgumentBuffer;
+use crate::json::entries;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 
 /// What the type written for a value holds.
 #[doc(hidden)]
@@ -280,7 +280,7 @@ pub(crate) fn fit_json(text: &str, limit: Limit) -> Result<Cow<'_, str>, String>
             Ok(if items.iter().any(|item| matches!(item, Cow::Owned(_))) { format!("[{}]", items.join(",")).into() } else { text.into() })
         }
         (Some(b'{'), Limit::Fields(fields)) => {
-            let object: BTreeMap<String, &RawValue> = serde_json::from_str(text).map_err(read)?;
+            let object = entries(text)?;
             let mut cut = false;
             let mut members = Vec::with_capacity(object.len());
             for (name, value) in &object {

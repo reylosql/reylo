@@ -5,11 +5,10 @@
 //! `unevaluatedItems`, a schema in `unevaluatedProperties`, the dynamic keywords) before a module is written.
 
 use crate::finite::Held;
+use crate::json::{entries, Json, Object};
 use regress::Regex;
-use serde::de::{MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Serialize, Serializer};
 use serde_json::value::{to_raw_value, RawValue};
-use serde_json::{Map, Number, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -22,7 +21,7 @@ pub struct JsonSchema {
 }
 
 struct Read {
-    schema: Value,
+    schema: Json,
     rules: Rules,
 }
 
@@ -35,13 +34,13 @@ impl JsonSchema {
     /// where in the value and what is wrong there, never what it holds.
     pub(crate) fn check(&self, text: &RawValue) -> Result<Option<Box<RawValue>>, String> {
         let read = self.read.get_or_init(|| {
-            let schema: Value = serde_json::from_str(self.text).map_err(|e| format!("has a JSON Schema that is no JSON: {e}"))?;
+            let schema = serde_json::from_str(self.text).map_err(|e| e.to_string()).and_then(Json::read).map_err(|e| format!("has a JSON Schema that is no JSON: {e}"))?;
             let mut rules = Rules::default();
             rules.read(&schema)?;
             Ok(Read { schema, rules })
         });
         let Read { schema, rules } = read.as_ref().map_err(Clone::clone)?;
-        let mut value = parsed(text, 0)?;
+        let mut value = Json::read(text)?;
         let filled = rules.fill(schema, &mut value);
         rules.check(schema, &value, &At::Root, false).map_err(|failure| if failure.at.is_empty() { failure.why } else { format!("at {} {}", failure.at, failure.why) })?;
         filled.then(|| RawValue::from_string(completed(text, &value)?).map_err(|e| e.to_string())).transpose()
@@ -69,68 +68,18 @@ pub fn written<T: Serialize + ?Sized>(name: &str, value: &T) -> Checked {
     Checked(to_raw_value(&Held(value)).map_err(|e| format!("the parameter {name}: {e}")))
 }
 
-/// An object's keys and the text of each value, in order.
-struct Entries<'t>(Vec<(String, &'t RawValue)>);
-
-impl<'t> Deserialize<'t> for Entries<'t> {
-    fn deserialize<D: Deserializer<'t>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Object;
-        impl<'t> Visitor<'t> for Object {
-            type Value = Entries<'t>;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("an object")
-            }
-            fn visit_map<A: MapAccess<'t>>(self, mut map: A) -> Result<Entries<'t>, A::Error> {
-                let mut entries = Vec::new();
-                while let Some(entry) = map.next_entry()? {
-                    entries.push(entry);
-                }
-                Ok(Entries(entries))
-            }
-        }
-        deserializer.deserialize_map(Object)
-    }
-}
-
-/// The value `text` writes. A key it has twice is refused, since a database may read either one, and so is a
-/// number past an `f64`, which only a build of serde_json with `arbitrary_precision` reads.
-fn parsed(text: &RawValue, depth: usize) -> Result<Value, String> {
-    let json = |e: serde_json::Error| e.to_string();
-    if depth > 127 {
-        return Err("nests more than 127 levels".into());
-    }
-    match text.get().as_bytes().first() {
-        Some(b'{') => {
-            let mut object = Map::new();
-            for (key, value) in serde_json::from_str::<Entries>(text.get()).map_err(json)?.0 {
-                let value = parsed(value, depth + 1)?;
-                if object.contains_key(&key) {
-                    return Err(format!("has the key {key:?} twice in one object"));
-                }
-                object.insert(key, value);
-            }
-            Ok(Value::Object(object))
-        }
-        Some(b'[') => serde_json::from_str::<Vec<&RawValue>>(text.get()).map_err(json)?.into_iter().map(|item| parsed(item, depth + 1)).collect(),
-        _ => match serde_json::from_str(text.get()).map_err(json)? {
-            Value::Number(n) if n.as_f64().is_none_or(|n| !n.is_finite()) => Err(format!("holds {n}, which is too large a number to check")),
-            value => Ok(value),
-        },
-    }
-}
-
 /// `text` with what `value` has beside it, its defaults, each value it writes itself kept digit for digit.
-fn completed(text: &RawValue, value: &Value) -> Result<String, String> {
+fn completed(text: &RawValue, value: &Json) -> Result<String, String> {
     let json = |e: serde_json::Error| e.to_string();
     match value {
-        Value::Object(object) => {
-            let entries = serde_json::from_str::<Entries>(text.get()).map_err(json)?.0;
+        Json::Object(object) => {
+            let entries = entries(text.get())?;
             let member = |key: &str, value: String| Ok(format!("{}:{value}", serde_json::to_string(key).map_err(json)?));
             let own = entries.iter().map(|(key, text)| member(key, completed(text, &object[key])?));
             let added = object.iter().filter(|(key, _)| !entries.iter().any(|(own, _)| own == *key)).map(|(key, value)| member(key, value.to_string()));
             Ok(format!("{{{}}}", own.chain(added).collect::<Result<Vec<_>, String>>()?.join(",")))
         }
-        Value::Array(items) => {
+        Json::Array(items) => {
             let own: Vec<&RawValue> = serde_json::from_str(text.get()).map_err(json)?;
             let added = items[own.len()..].iter().map(|item| Ok(item.to_string()));
             Ok(format!("[{}]", own.iter().zip(items).map(|(text, item)| completed(text, item)).chain(added).collect::<Result<Vec<_>, String>>()?.join(",")))
@@ -177,10 +126,10 @@ struct Rules(HashMap<String, Regex>);
 
 impl Rules {
     /// Reads the patterns in `schema` and in every schema inside it.
-    fn read(&mut self, schema: &Value) -> Result<(), String> {
-        let Value::Object(s) = schema else { return Ok(()) };
-        let keyed = |key: &str| s.get(key).and_then(Value::as_object).into_iter().flatten();
-        for pattern in s.get("pattern").and_then(Value::as_str).into_iter().chain(keyed("patternProperties").map(|(pattern, _)| pattern.as_str())) {
+    fn read(&mut self, schema: &Json) -> Result<(), String> {
+        let Json::Object(s) = schema else { return Ok(()) };
+        let keyed = |key: &str| s.get(key).and_then(Json::as_object).into_iter().flatten();
+        for pattern in s.get("pattern").and_then(Json::as_str).into_iter().chain(keyed("patternProperties").map(|(pattern, _)| pattern.as_str())) {
             // As ECMAScript reads it with Unicode on, else without, as TypeScript does.
             let regex = Regex::with_flags(pattern, "u").or_else(|_| Regex::new(pattern)).map_err(|e| format!("has a JSON Schema whose pattern {pattern} can't be read: {e}"))?;
             self.0.insert(pattern.to_owned(), regex);
@@ -189,7 +138,7 @@ impl Rules {
             keyed(key).try_for_each(|(_, of)| self.read(of))?;
         }
         for key in ["prefixItems", "allOf", "anyOf", "oneOf"] {
-            s.get(key).and_then(Value::as_array).into_iter().flatten().try_for_each(|of| self.read(of))?;
+            s.get(key).and_then(Json::as_array).into_iter().flatten().try_for_each(|of| self.read(of))?;
         }
         ["items", "contains", "additionalProperties", "propertyNames", "not", "if", "then", "else"].into_iter().filter_map(|key| s.get(key)).try_for_each(|of| self.read(of))
     }
@@ -200,13 +149,13 @@ impl Rules {
 
     /// Fills in the `default` of each key and item `value` leaves out, wherever `schema` applies whatever the
     /// value holds, and says whether there was one. A key that is null keeps its null.
-    fn fill(&self, schema: &Value, value: &mut Value) -> bool {
-        let Value::Object(s) = schema else { return false };
-        let none = Map::new();
-        let of = |key: &str| s.get(key).and_then(Value::as_object).unwrap_or(&none);
+    fn fill(&self, schema: &Json, value: &mut Json) -> bool {
+        let Json::Object(s) = schema else { return false };
+        let none = Object::new();
+        let of = |key: &str| s.get(key).and_then(Json::as_object).unwrap_or(&none);
         let mut filled = false;
         match value {
-            Value::Object(o) => {
+            Json::Object(o) => {
                 let (properties, patterns) = (of("properties"), of("patternProperties"));
                 for (key, default) in properties.iter().filter_map(|(key, of)| Some((key, of.get("default")?))) {
                     if !o.contains_key(key) {
@@ -234,8 +183,8 @@ impl Rules {
                     }
                 }
             }
-            Value::Array(items) => {
-                let prefix = s.get("prefixItems").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+            Json::Array(items) => {
+                let prefix = s.get("prefixItems").and_then(Json::as_array).map_or(&[][..], Vec::as_slice);
                 for default in prefix.iter().skip(items.len()).map_while(|of| of.get("default")) {
                     items.push(default.clone());
                     filled = true;
@@ -248,7 +197,7 @@ impl Rules {
             }
             _ => {}
         }
-        for of in s.get("allOf").and_then(Value::as_array).into_iter().flatten() {
+        for of in s.get("allOf").and_then(Json::as_array).into_iter().flatten() {
             filled |= self.fill(of, value);
         }
         // Only the branch the value takes.
@@ -260,57 +209,57 @@ impl Rules {
         filled
     }
 
-    fn admits(&self, schema: &Value, value: &Value) -> bool {
+    fn admits(&self, schema: &Json, value: &Json) -> bool {
         self.check(schema, value, &At::Root, false).is_ok()
     }
 
     /// Checks `value`, and gives the keys it read of an object where `gather` says that a schema around this one
     /// asks for them.
-    fn check<'v>(&self, schema: &Value, value: &'v Value, at: &At, gather: bool) -> Result<Keys<'v>, Failure> {
+    fn check<'v>(&self, schema: &Json, value: &'v Json, at: &At, gather: bool) -> Result<Keys<'v>, Failure> {
         let s = match schema {
-            Value::Bool(false) => return at.fail("must not be there: no value is allowed"),
-            Value::Object(s) => s,
+            Json::Bool(false) => return at.fail("must not be there: no value is allowed"),
+            Json::Object(s) => s,
             _ => return Ok(Keys::new()),
         };
-        let number = |key: &str| s.get(key).and_then(|v| if let Value::Number(n) = v { Some(n) } else { None });
-        let count = |key: &str| s.get(key).and_then(Value::as_f64).map(|n| n as usize);
-        let list = |key: &str| s.get(key).and_then(Value::as_array).map(Vec::as_slice);
-        let none = Map::new();
-        let of = |key: &str| s.get(key).and_then(Value::as_object).unwrap_or(&none);
+        let number = |key: &str| s.get(key).and_then(Json::as_number);
+        let count = |key: &str| number(key).and_then(|n| n.text.parse::<f64>().ok()).map(|n| n as usize);
+        let list = |key: &str| s.get(key).and_then(Json::as_array).map(Vec::as_slice);
+        let none = Object::new();
+        let of = |key: &str| s.get(key).and_then(Json::as_object).unwrap_or(&none);
 
         if let Some(kinds) = s.get("type") {
             let kinds: Vec<&str> = match kinds {
-                Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).collect(),
+                Json::Array(kinds) => kinds.iter().filter_map(Json::as_str).collect(),
                 kind => kind.as_str().into_iter().collect(),
             };
             if !kinds.iter().any(|kind| is(kind, value)) {
                 return at.fail(format!("must be {}, got {}", kinds.join(" or "), kind(value)));
             }
         }
-        if let Some(values) = list("enum").filter(|values| !values.iter().any(|v| equal(v, value))) {
-            return at.fail(format!("must be one of {}", values.iter().map(Value::to_string).collect::<Vec<_>>().join(", ")));
+        if let Some(values) = list("enum").filter(|values| !values.contains(value)) {
+            return at.fail(format!("must be one of {}", values.iter().map(Json::to_string).collect::<Vec<_>>().join(", ")));
         }
-        if let Some(only) = s.get("const").filter(|only| !equal(only, value)) {
+        if let Some(only) = s.get("const").filter(|only| *only != value) {
             return at.fail(format!("must be {only}"));
         }
 
         let mut keys = Keys::new();
-        let gather = gather || s.get("unevaluatedProperties") == Some(&Value::Bool(false));
+        let gather = gather || s.get("unevaluatedProperties") == Some(&Json::Bool(false));
         match value {
-            Value::Number(n) => {
+            Json::Number(n) => {
                 let bounds = [("maximum", "at most", Ordering::Greater, false), ("exclusiveMaximum", "less than", Ordering::Greater, true), ("minimum", "at least", Ordering::Less, false), ("exclusiveMinimum", "more than", Ordering::Less, true)];
-                if let Some(of) = number("multipleOf").filter(|of| !multiple(n, of)) {
-                    return at.fail(format!("must be a multiple of {of}"));
+                if let Some(of) = number("multipleOf").filter(|of| !n.is_multiple(of)) {
+                    return at.fail(format!("must be a multiple of {}", of.text));
                 }
                 for (key, says, past, exclusive) in bounds {
                     let Some(bound) = number(key) else { continue };
-                    let order = compare(n, bound);
+                    let order = n.cmp(bound);
                     if order == past || exclusive && order == Ordering::Equal {
-                        return at.fail(format!("must be {says} {bound}"));
+                        return at.fail(format!("must be {says} {}", bound.text));
                     }
                 }
             }
-            Value::String(text) => {
+            Json::String(text) => {
                 if s.contains_key("maxLength") || s.contains_key("minLength") {
                     let length = text.chars().count();
                     if let Some(most) = count("maxLength").filter(|most| length > *most) {
@@ -320,24 +269,24 @@ impl Rules {
                         return at.fail(format!("must be at least {least} characters long"));
                     }
                 }
-                if let Some(pattern) = s.get("pattern").and_then(Value::as_str).filter(|pattern| !self.matches(pattern, text)) {
+                if let Some(pattern) = s.get("pattern").and_then(Json::as_str).filter(|pattern| !self.matches(pattern, text)) {
                     return at.fail(format!("must match the pattern {pattern}"));
                 }
-                if let Some(format) = s.get("format").and_then(Value::as_str).filter(|name| !format(name, text)) {
+                if let Some(format) = s.get("format").and_then(Json::as_str).filter(|name| !format(name, text)) {
                     return at.fail(format!("must be a {format}"));
                 }
             }
-            Value::Array(items) => {
+            Json::Array(items) => {
                 if let Some(most) = count("maxItems").filter(|most| items.len() > *most) {
                     return at.fail(format!("must have at most {most} items"));
                 }
                 if let Some(least) = count("minItems").filter(|least| items.len() < *least) {
                     return at.fail(format!("must have at least {least} items"));
                 }
-                if s.get("uniqueItems") == Some(&Value::Bool(true)) {
+                if s.get("uniqueItems") == Some(&Json::Bool(true)) {
                     let mut seen = HashMap::new();
                     for (i, item) in items.iter().enumerate() {
-                        if let Some(first) = seen.insert(canonical(item), i) {
+                        if let Some(first) = seen.insert(item, i) {
                             return at.fail(format!("must have no two equal items ({first} and {i})"));
                         }
                     }
@@ -359,14 +308,14 @@ impl Rules {
                     }
                 }
             }
-            Value::Object(o) => {
+            Json::Object(o) => {
                 if let Some(most) = count("maxProperties").filter(|most| o.len() > *most) {
                     return at.fail(format!("must have at most {most} keys"));
                 }
                 if let Some(least) = count("minProperties").filter(|least| o.len() < *least) {
                     return at.fail(format!("must have at least {least} keys"));
                 }
-                let lacks = |needs: &Value| needs.as_array().into_iter().flatten().filter_map(Value::as_str).find(|key| !o.contains_key(*key)).map(str::to_owned);
+                let lacks = |needs: &Json| needs.as_array().into_iter().flatten().filter_map(Json::as_str).find(|key| !o.contains_key(*key)).map(str::to_owned);
                 if let Some(key) = s.get("required").and_then(lacks) {
                     return at.fail(format!("must have the key {key:?}"));
                 }
@@ -388,7 +337,7 @@ impl Rules {
                         self.check(of, value, &here, false)?;
                     }
                     match s.get("additionalProperties").filter(|_| !named) {
-                        Some(Value::Bool(false)) => return here.fail("is a key the schema does not allow"),
+                        Some(Json::Bool(false)) => return here.fail("is a key the schema does not allow"),
                         Some(of) => {
                             named = true;
                             self.check(of, value, &here, false)?;
@@ -398,7 +347,7 @@ impl Rules {
                     if gather && named {
                         keys.insert(key);
                     }
-                    if s.get("propertyNames").is_some_and(|of| !self.admits(of, &Value::String(key.clone()))) {
+                    if s.get("propertyNames").is_some_and(|of| !self.admits(of, &Json::String(key.clone()))) {
                         return here.fail("is a key whose name the schema does not allow");
                     }
                 }
@@ -406,7 +355,7 @@ impl Rules {
                     keys.extend(self.check(of, value, at, gather)?);
                 }
             }
-            Value::Null | Value::Bool(_) => {}
+            Json::Null | Json::Bool(_) => {}
         }
 
         // The applicators: a schema's keys count only where the value passed it.
@@ -444,7 +393,7 @@ impl Rules {
             }
             keys.extend(read.into_iter().flatten());
         }
-        if let (Some(Value::Bool(allowed)), Value::Object(o)) = (s.get("unevaluatedProperties"), value) {
+        if let (Some(Json::Bool(allowed)), Json::Object(o)) = (s.get("unevaluatedProperties"), value) {
             if let Some(key) = o.keys().find(|key| !allowed && !keys.contains(key.as_str())) {
                 return At::Key(at, key).fail("is a key the schema does not allow");
             }
@@ -457,100 +406,28 @@ impl Rules {
     }
 }
 
-fn is(kind: &str, value: &Value) -> bool {
+fn is(kind: &str, value: &Json) -> bool {
     match kind {
-        "null" => value.is_null(),
-        "boolean" => value.is_boolean(),
-        "number" => value.is_number(),
-        "integer" => matches!(value, Value::Number(n) if whole(n).is_some() || n.as_f64().is_some_and(|n| n.fract() == 0.0)),
-        "string" => value.is_string(),
-        "array" => value.is_array(),
-        "object" => value.is_object(),
+        "null" => matches!(value, Json::Null),
+        "boolean" => matches!(value, Json::Bool(_)),
+        "number" => matches!(value, Json::Number(_)),
+        "integer" => matches!(value, Json::Number(n) if n.is_whole()),
+        "string" => matches!(value, Json::String(_)),
+        "array" => matches!(value, Json::Array(_)),
+        "object" => matches!(value, Json::Object(_)),
         _ => false,
     }
 }
 
-fn kind(value: &Value) -> &'static str {
+fn kind(value: &Json) -> &'static str {
     match value {
-        Value::Null => "null",
-        Value::Bool(_) => "a boolean",
-        Value::Number(_) if is("integer", value) => "an integer",
-        Value::Number(_) => "a number",
-        Value::String(_) => "a string",
-        Value::Array(_) => "an array",
-        Value::Object(_) => "an object",
-    }
-}
-
-/// A whole number's value, `1.0` as `1`; none for one with a fraction, or past every integer type.
-fn whole(n: &Number) -> Option<i128> {
-    n.as_i64().map(i128::from).or_else(|| n.as_u64().map(i128::from)).or_else(|| n.as_f64().filter(|n| n.fract() == 0.0 && n.abs() < 1e30).map(|n| n as i128))
-}
-
-/// Two numbers by value, exactly: a 64-bit integer beside a fraction is past 2^53 or its own `f64`.
-fn compare(a: &Number, b: &Number) -> Ordering {
-    match (whole(a), whole(b)) {
-        (Some(a), Some(b)) => a.cmp(&b),
-        _ => a.as_f64().partial_cmp(&b.as_f64()).unwrap_or(Ordering::Equal),
-    }
-}
-
-/// Whether `n` is a multiple of `of`, each read as the decimal it is written as: 0.3 is one of 0.1.
-fn multiple(n: &Number, of: &Number) -> bool {
-    // The digits, and the power of ten they are scaled by.
-    fn decimal(n: &Number) -> Option<(u128, i32)> {
-        let text = n.to_string();
-        let (digits, power) = text.trim_start_matches('-').split_once(['e', 'E']).unwrap_or((text.trim_start_matches('-'), "0"));
-        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-        Some((format!("{whole}{fraction}").parse().ok()?, power.trim_start_matches('+').parse::<i32>().ok()? - fraction.len() as i32))
-    }
-    let (Some((n, scale)), Some((of, step))) = (decimal(n), decimal(of)) else { return false };
-    if n == 0 || of == 0 {
-        return of != 0;
-    }
-    if scale >= step {
-        // Each power of ten keeps the remainder below `of`, which has 20 digits at most.
-        let mut left = n % of;
-        for _ in step..scale {
-            if left == 0 {
-                break;
-            }
-            left = left * 10 % of;
-        }
-        return left == 0;
-    }
-    let mut of = of;
-    for _ in scale..step {
-        if of > n {
-            return false;
-        }
-        let Some(next) = of.checked_mul(10) else { return false };
-        of = next;
-    }
-    n % of == 0
-}
-
-/// JSON equality: numbers by value, objects by their keys whatever the order.
-fn equal(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Number(a), Value::Number(b)) => compare(a, b).is_eq(),
-        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| equal(a, b)),
-        (Value::Object(a), Value::Object(b)) => a.len() == b.len() && a.iter().all(|(key, a)| b.get(key).is_some_and(|b| equal(a, b))),
-        _ => a == b,
-    }
-}
-
-/// A value's text, one for all that are [`equal`].
-fn canonical(value: &Value) -> String {
-    match value {
-        Value::Number(n) => whole(n).map_or_else(|| n.as_f64().unwrap_or(f64::NAN).to_string(), |n| n.to_string()),
-        Value::Array(items) => format!("[{}]", items.iter().map(canonical).collect::<Vec<_>>().join(",")),
-        Value::Object(o) => {
-            let mut keys: Vec<String> = o.iter().map(|(key, value)| format!("{key:?}:{}", canonical(value))).collect();
-            keys.sort_unstable();
-            format!("{{{}}}", keys.join(","))
-        }
-        _ => value.to_string(),
+        Json::Null => "null",
+        Json::Bool(_) => "a boolean",
+        Json::Number(_) if is("integer", value) => "an integer",
+        Json::Number(_) => "a number",
+        Json::String(_) => "a string",
+        Json::Array(_) => "an array",
+        Json::Object(_) => "an object",
     }
 }
 
@@ -772,7 +649,7 @@ fn uri(text: &str) -> bool {
 mod tests {
     use super::*;
     use crate::structured::{held_rows, Rule};
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     fn sent(schema: &'static str, value: Value) -> Result<String, String> {
         serde_json::to_string(&checked("p", &JsonSchema::new(schema), &value)).map_err(|e| e.to_string())
@@ -817,6 +694,11 @@ mod tests {
             sent(OPEN, r#"{"z":340282366920938463463374607431768211455,"in":[{"c":0.12345678901234567890123},{"b":1.50}],"pair":[1.0]}"#).unwrap(),
             r#"{"z":340282366920938463463374607431768211455,"in":[{"c":0.12345678901234567890123,"b":1},{"b":1.50}],"pair":[1.0,2],"k":"a"}"#
         );
+        // Each number is checked as it is written, past what an f64 holds.
+        for (schema, long) in [(r#"{"type":"integer"}"#, "1.00000000000000001"), (r#"{"maximum":1}"#, "1.00000000000000001"), (r#"{"multipleOf":2}"#, "18446744073709551617"), (r#"{"const":0.1}"#, "0.1000000000000000000001")] {
+            assert!(sent(schema, long).is_err(), "{long}");
+        }
+        assert_eq!(sent(r#"{"type":"integer","multipleOf":2}"#, "1e400").as_deref(), Ok("1e400"));
         // Of two equal keys, a database may read either.
         assert_eq!(sent(OPEN, r#"{"k":1,"in":[],"k":2}"#).unwrap_err(), r#"the parameter p has the key "k" twice in one object"#);
         assert!(sent(OPEN, &format!("{}{}", "[".repeat(200), "]".repeat(200))).unwrap_err().ends_with("nests more than 127 levels"));
@@ -837,6 +719,8 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap()[0]["meta"], json!({ "n": 1, "kind": "a" }));
         assert_eq!(text.matches("0.10000000000000000000000001").count(), 2, "{text}");
         assert_eq!(sent(vec![None, Some(json!({ "n": 0 }))]), Err("the parameter rows: meta of row 2 at /n must be at least 1".into()));
+        let twice = RawValue::from_string(r#"{"meta":{"n":0},"meta":{"n":1}}"#.into()).unwrap();
+        assert_eq!(held_rows("row", false, &[("meta", Rule::Schema(&META))], &twice).0, Err(r#"the parameter row: row 1 has the key "meta" twice in one object"#.into()));
         assert_eq!(held_rows("row", false, &[("meta", Rule::Schema(&META))], &json!({ "meta": { "n": 0 } })).0, Err("the parameter row: meta at /n must be at least 1".into()));
     }
 
@@ -846,12 +730,12 @@ mod tests {
     fn the_official_suite_passes() {
         let Some(suite) = std::env::var_os("REYLO_JSON_SCHEMA_SUITE") else { return };
         const REFUSED: [&str; 12] = ["$ref", "$defs", "definitions", "$dynamicRef", "$dynamicAnchor", "$recursiveRef", "$recursiveAnchor", "$anchor", "$id", "$vocabulary", "unevaluatedItems", "contentSchema"];
-        fn refused(schema: &Value) -> bool {
+        fn refused(schema: &Json) -> bool {
             match schema {
-                Value::Object(s) => s.iter().any(|(key, of)| {
-                    REFUSED.contains(&key.as_str()) || key == "unevaluatedProperties" && !of.is_boolean() || key == "$schema" && of != "https://json-schema.org/draft/2020-12/schema" || refused(of)
+                Json::Object(s) => s.iter().any(|(key, of)| {
+                    REFUSED.contains(&key.as_str()) || key == "unevaluatedProperties" && !matches!(of, Json::Bool(_)) || key == "$schema" && of.as_str() != Some("https://json-schema.org/draft/2020-12/schema") || refused(of)
                 }),
-                Value::Array(of) => of.iter().any(refused),
+                Json::Array(of) => of.iter().any(refused),
                 _ => false,
             }
         }
@@ -866,12 +750,17 @@ mod tests {
         let files = [named("", &|name| !SKIP.contains(&name)), named("optional/format", &|name| FORMATS.contains(&name)), named("optional", &|name| OPTIONAL.contains(&name))].concat();
         let (mut passed, mut failed) = (0, Vec::new());
         for file in files {
-            let groups: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-            for group in groups.iter().filter(|group| !refused(&group["schema"])) {
-                let schema = JsonSchema::new(Box::leak(group["schema"].to_string().into_boxed_str()));
-                for test in group["tests"].as_array().unwrap() {
-                    let valid = schema.check(&to_raw_value(&test["data"]).unwrap());
-                    if valid.is_ok() == (test["valid"] == true) { passed += 1 } else { failed.push(format!("{}: {}: {} ({valid:?})", file.file_stem().unwrap().to_string_lossy(), group["description"], test["description"])) }
+            let text = std::fs::read_to_string(&file).unwrap();
+            let groups = Json::read(serde_json::from_str(&text).unwrap()).unwrap();
+            for group in groups.as_array().unwrap() {
+                let of = |key| group.get(key).unwrap();
+                if refused(of("schema")) {
+                    continue;
+                }
+                let schema = JsonSchema::new(Box::leak(of("schema").to_string().into_boxed_str()));
+                for test in of("tests").as_array().unwrap() {
+                    let valid = schema.check(&RawValue::from_string(test.get("data").unwrap().to_string()).unwrap());
+                    if valid.is_ok() == (test.get("valid") == Some(&Json::Bool(true))) { passed += 1 } else { failed.push(format!("{}: {}: {} ({valid:?})", file.file_stem().unwrap().to_string_lossy(), of("description"), test.get("description").unwrap())) }
                 }
             }
         }

@@ -13,6 +13,7 @@
 
 use crate::finite::Held;
 use crate::fit::{fit_json, Limit};
+use crate::json::entries;
 use crate::sqlx;
 use crate::__private::ArgumentBuffer;
 use serde::ser::SerializeSeq;
@@ -83,7 +84,7 @@ impl Insert {
     pub fn sql(&self, sql: &str, rows: &JsonText) -> Result<String, sqlx::Error> {
         let fail = |why: String| sqlx::Error::Encode(format!("the parameter {}: {why}", self.name).into());
         let text = rows.0.as_ref().map_err(|why| sqlx::Error::Encode(why.clone().into()))?;
-        let rows = rows_of(text, self.many).map_err(|why| fail(why.to_string()))?;
+        let rows = rows_of(text, self.many).map_err(fail)?;
         let mut sql = sql.to_string();
         let Some(first) = rows.first() else { return Ok(sql) };
         // A misspelt key would leave its member out, and the column to its default.
@@ -111,12 +112,10 @@ impl Insert {
 }
 
 /// The rows of a structured parameter's text, each its members' own text.
-fn rows_of(text: &str, many: bool) -> serde_json::Result<Vec<BTreeMap<String, &RawValue>>> {
-    if many {
-        serde_json::from_str(text)
-    } else {
-        serde_json::from_str(text).map(|row| vec![row])
-    }
+fn rows_of(text: &str, many: bool) -> Result<Vec<BTreeMap<String, &RawValue>>, String> {
+    let rows: Vec<&RawValue> = if many { serde_json::from_str(text) } else { serde_json::from_str(text).map(|row| vec![row]) }.map_err(|e| e.to_string())?;
+    let members = |(i, row): (usize, &&RawValue)| entries(row.get()).map(BTreeMap::from_iter).map_err(move |why| format!("row {} {why}", i + 1));
+    rows.iter().enumerate().map(members).collect()
 }
 
 /// Writes the keys an object's struct doesn't name, `rest`, beside the fields `named`, none of which it may hold too:
@@ -164,7 +163,7 @@ pub fn held_rows<T: Serialize + ?Sized>(name: &str, many: bool, members: &[(&str
         let text = serde_json::to_string(&Held(value)).map_err(json)?;
         // Every other member goes as it was written, digit for digit.
         let mut changed: Vec<(usize, &str, Box<RawValue>)> = Vec::new();
-        let mut rows = rows_of(&text, many).map_err(json)?;
+        let mut rows = rows_of(&text, many)?;
         for (i, row) in rows.iter().enumerate() {
             for (member, rule) in members {
                 let value = row.get(*member).map(|value| value.get());

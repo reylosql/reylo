@@ -30,6 +30,7 @@ mod pg_codecs;
 #[cfg(feature = "postgres")]
 mod row_order;
 mod finite;
+mod json;
 mod json_schema;
 #[cfg(feature = "mysql")]
 mod mysql_types;
