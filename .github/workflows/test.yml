@@ -44,7 +44,7 @@ permissions:
 
 env:
   # Test and check the same drivers. The sqlx 0.8 compatibility build can't be combined with 0.9.
-  REYLO_RUST_TEST_FEATURES: reylo/mysql,reylo/sqlite,reylo/tokio_postgres_0_7,reylo/chrono,reylo/time,reylo/jiff,reylo-build/mysql,reylo-build/sqlite
+  REYLO_RUST_TEST_FEATURES: reylo/mysql,reylo/sqlite,reylo/tokio_postgres_0_7,reylo/chrono,reylo/time,reylo/jiff,reylo/tiberius_0_13,reylo/sqlserver,reylo-build/mysql,reylo-build/sqlite,reylo-build/sqlserver
 
 # A pull request's new commit cancels the run of its last one, which checked code that is gone. Main's runs
 # queue: one runs at a time, and a newer push takes the place of the one waiting, whose commit it contains, so
@@ -413,7 +413,8 @@ jobs:
       contents: read
 
   # Every kind of value, in every place a statement can hold one, through the Rust the binary above writes
-  # (rust/matrix/matrix.ts), on the oldest and the newest sqlx: each comes back exactly or is refused, as
+  # (rust/matrix/matrix.ts), on the oldest and the newest sqlx, and SQL Server's on tiberius
+  # (rust/matrix/sqlserver.ts): each comes back exactly or is refused, as
   # rust/matrix/results/ says. Every pull request runs it, since what the binary infers picks the Rust types.
   rust-values:
     if: ${{ !github.event.repository.private }}
@@ -444,10 +445,24 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 60
+      # SQL Server 2022 for Linux, on x86-64 alone. Its sa password is the run's own, never a secret kept anywhere.
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: Rx-${{ github.run_id }}-pw
+        ports:
+          - 14333:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$MSSQL_SA_PASSWORD\" -Q 'select 1' -b -o /dev/null"
+          --health-interval 3s
+          --health-timeout 10s
+          --health-retries 60
     env:
       CARGO_INCREMENTAL: "0"
       REYLO_TEST_PG: postgres://postgres@127.0.0.1:25432/postgres
       REYLO_TEST_MYSQL: mysql://root@127.0.0.1:23306
+      REYLO_TEST_SQLSERVER: sqlserver://sa:Rx-${{ github.run_id }}-pw@127.0.0.1:14333/master?encrypt=true&trustServerCertificate=true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -479,6 +494,14 @@ jobs:
         run: |
           node rust/matrix/matrix.ts postgres
           node rust/matrix/matrix.ts postgres --chrono --sqlx 0.8
+      - name: Send SQL Server's values through tiberius
+        env:
+          SQLSERVER_CONTAINER: ${{ job.services.sqlserver.id }}
+        run: |
+          printf '#!/bin/sh\nexec docker exec -i -e SQLCMDPASSWORD="Rx-%s-pw" %s /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -f 65001 "$@"\n' "$GITHUB_RUN_ID" "$SQLSERVER_CONTAINER" > "$RUNNER_TEMP/sqlcmd"
+          chmod +x "$RUNNER_TEMP/sqlcmd"
+          SQLCMD="$RUNNER_TEMP/sqlcmd" node rust/matrix/sqlserver.ts
+          SQLCMD="$RUNNER_TEMP/sqlcmd" node rust/matrix/sqlserver.ts --chrono
       - if: always()
         run: sccache --show-stats
 
@@ -932,6 +955,7 @@ jobs:
         if: matrix.part == 'crates'
         env:
           MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+          SQLSERVER_CONTAINER: ${{ job.services.sqlserver.id }}
         run: .github/scripts/rust-demos.sh
       - if: always()
         run: sccache --show-stats

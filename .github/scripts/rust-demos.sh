@@ -7,6 +7,7 @@
 #
 # REYLO_TEST_PG and REYLO_TEST_MYSQL name the servers, as for the migrations' tests. The MySQL schema
 # is loaded with the client in MYSQL_CONTAINER, the service's container, else the mysql on the PATH.
+# SQL Server's demo runs where SQLSERVER_CONTAINER names the container REYLO_TEST_SQLSERVER reaches.
 # The reylo binary is the workspace's debug build, target/debug/reylo.
 set -euo pipefail
 pg=${REYLO_TEST_PG:?REYLO_TEST_PG names the Postgres server}
@@ -123,6 +124,19 @@ DATABASE_URL="$server/rust_tokio" cargo run -q -p demo-tokio-postgres --features
 # With sqlx on too, whose queries the crate has beside these.
 DATABASE_URL="$server/rust_tokio" cargo run -q -p demo-tokio-postgres --features live,both
 echo '::endgroup::'
+if [ -n "${SQLSERVER_CONTAINER:-}" ]; then
+  echo '::group::demo-tiberius, on SQL Server'
+  sqlserver=${REYLO_TEST_SQLSERVER:?REYLO_TEST_SQLSERVER names the SQL Server server}
+  sqlcmd() {
+    docker exec -i -e SQLCMDPASSWORD="$(sed -E 's#^[a-z]+://[^:]+:([^@]+)@.*#\1#' <<<"$sqlserver")" "$SQLSERVER_CONTAINER" /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -b -I -f 65001 "$@"
+  }
+  sqlcmd -Q 'drop database if exists rust_tiberius; create database rust_tiberius'
+  sqlcmd -d rust_tiberius < rust/demo-tiberius/schema.sql > /dev/null
+  DATABASE_URL="${sqlserver/\/master/\/rust_tiberius}" cargo run -q -p demo-tiberius --features live
+  echo '::endgroup::'
+else
+  echo 'demo-tiberius was not run: SQLSERVER_CONTAINER names no SQL Server container'
+fi
 echo '::group::demo-sqlite, on SQLite'
 DATABASE_URL=sqlite:demo.db cargo run -q -p demo-sqlite --features live --bin demo-sqlite
 # Two databases in one crate: a folder's own .reylo.yaml names the one its statements are typed from.

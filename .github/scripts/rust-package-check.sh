@@ -6,7 +6,7 @@
 #    the tarballs of the others, so a crate that reads a file its package doesn't carry, or names
 #    a dependency crates.io can't resolve, fails here rather than for whoever installs it.
 # 2. New projects depend on the packed crates by version alone: queries typed as the crate builds
-#    on sqlx 0.9 and 0.8 and on tokio-postgres, then modules generated separately, with and without migrations. Each
+#    on sqlx 0.9 and 0.8 and on tokio-postgres, the run time on tiberius, then modules generated separately, with and without migrations. Each
 #    builds outside the workspace so no other member's features can affect it.
 #
 # REYLO_TEST_PG names the Postgres server, and REYLO_TEST_MYSQL the MySQL one, whose schema is loaded
@@ -499,6 +499,28 @@ if (cd "$project" && cargo tree -q --locked -e normal,build --target all --prefi
   echo 'a project on tokio-postgres builds sqlx' >&2
   exit 1
 fi
+echo '::endgroup::'
+
+# --- tiberius, for SQL Server: this job has no server, so the project has the run time and no query --
+project="$projects/fresh-tiberius"
+mkdir -p "$project/src"
+manifest fresh-tiberius '[dependencies]
+reylo = { version = "='"$version"'", default-features = false, features = ["tiberius_0_13", "sqlserver", "macros", "jiff"] }
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+tokio-util = { version = "0.7", features = ["compat"] }' > "$project/Cargo.toml"
+cat > "$project/src/main.rs" <<'EOF'
+use tokio_util::compat::Compat;
+
+fn runs_on<C: reylo::tiberius::Connection>() {}
+
+fn main() {
+    runs_on::<tiberius::Client<Compat<tokio::net::TcpStream>>>();
+    println!("a project on tiberius built Reylo from its packages");
+}
+EOF
+echo '::group::a new project on tiberius'
+(cd "$project" && cargo run -q)
 echo '::endgroup::'
 
 # --- Modules a generator wrote, with the macros off: no statement analyzed as the crate compiles ----
