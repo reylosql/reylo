@@ -46,13 +46,15 @@ func reyloQuery(ctx context.Context, db DBTX, file, query string, columns []reyl
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	rows, err := db.Query(ctx, query)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
-	read, err := reyloCHColumns(rows, columns)
-	if err != nil {
-		rows.Close()
+	read := &reyloCHRows{Rows: rows, cancel: cancel}
+	if err := read.columns(columns); err != nil {
+		read.Close()
 		return nil, fmt.Errorf("%s: %w", file, err)
 	}
 	return read, nil
@@ -124,29 +126,23 @@ func reyloCloseRows(rows driver.Rows, err *error) {
 	}
 }
 
-// reyloEach runs a statement and yields its rows as they arrive, then its error, if any. It cancels a statement whose
-// loop ends early, since closing its rows would read the rest of them.
+// reyloEach runs a statement and yields its rows as they arrive, then its error, if any.
 func reyloEach[T any](ctx context.Context, db DBTX, file, query string, columns []reyloCHColumn, params []reyloCHText, scan func(driver.Rows) (T, error)) iter.Seq2[T, error] {
 	return func(yield func(T, error) bool) {
 		var zero T
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
 		rows, err := reyloQuery(ctx, db, file, query, columns, params...)
 		if err != nil {
 			yield(zero, err)
 			return
 		}
+		defer rows.Close()
 		for rows.Next() {
 			r, err := scan(rows)
 			if !yield(r, err) || err != nil {
-				cancel()
-				rows.Close()
 				return
 			}
 		}
 		if err := rows.Err(); err != nil {
-			cancel()
-			rows.Close()
 			yield(zero, err)
 		} else if err := rows.Close(); err != nil {
 			yield(zero, err)
@@ -510,17 +506,19 @@ func clickhouseShape(s Slot) string {
 }
 
 // utcTimes says whether each DateTime64 in the type a statement writes for a parameter, {name:Type}, names UTC as its
-// zone. ClickHouse loses the sign of a time in the second before 1970, which only such a type can be given otherwise.
+// zone, wherever that text is, a comment too. ClickHouse loses the sign of a time in the second before 1970, which only
+// such a type can be given otherwise.
 func utcTimes(sql, name string) bool {
-	_, rest, ok := strings.Cut(sql, "{"+name+":")
-	written, _, _ := strings.Cut(rest, "}")
-	times := dateTimes.FindAllStringSubmatch(written, -1)
-	for _, m := range times {
-		if m[1] == "" {
-			return false
+	parts, times := strings.Split(sql, "{"+name+":"), 0
+	for _, rest := range parts[1:] {
+		written, _, _ := strings.Cut(rest, "}")
+		for _, m := range dateTimes.FindAllStringSubmatch(written, -1) {
+			if times++; m[1] == "" {
+				return false
+			}
 		}
 	}
-	return ok && len(times) > 0
+	return times > 0
 }
 
 var dateTimes = regexp.MustCompile(`(?i)datetime(?:64)?\s*(?:\(\s*\d+\s*(?:,\s*(\\?'(?:Etc/)?(?:UTC|UCT|Universal|Zulu)\\?')\s*)?\))?`)

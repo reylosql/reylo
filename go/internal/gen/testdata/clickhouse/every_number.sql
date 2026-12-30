@@ -1,1 +1,1 @@
-select number from numbers(10000000000)
+select * from ten_billion

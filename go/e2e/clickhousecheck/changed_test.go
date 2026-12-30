@@ -94,19 +94,52 @@ func TestStar(t *testing.T) {
 	}
 }
 
-// TestBreak ends a loop at its first row, which leaves a result of ten billion unread.
-func TestBreak(t *testing.T) {
+// TestEarly leaves a result of ten billion rows unread: a loop that breaks, one that panics, and a result whose column is
+// another than the code was generated for. Each frees its connection, of which there is one.
+func TestEarly(t *testing.T) {
 	for _, proto := range []string{"native", "http"} {
-		db, start := open(t, proto, nil), time.Now()
-		for r, err := range (clickhousedb.EveryNumberQuery{}).All(context.Background(), db) {
-			if err != nil || r.Number != 0 {
-				t.Error(r, err)
+		t.Run(proto, func(t *testing.T) {
+			o := dsn.ClickHouse(os.Getenv("CLICKHOUSE_URL"), map[string]string{"native": os.Getenv("REYLO_TEST_CLICKHOUSE_NATIVE")}[proto])
+			o.MaxOpenConns, o.MaxIdleConns, o.DialTimeout = 1, 1, 5*time.Second
+			db, err := clickhouse.Open(o)
+			if err != nil {
+				t.Fatal(err)
 			}
-			break
-		}
-		if took := time.Since(start); took > 5*time.Second {
-			t.Errorf("%s: it took %v to leave the loop", proto, took)
-		}
+			defer db.Close()
+			ctx := context.Background()
+			for _, q := range []string{"create or replace view ten_billion as select number from numbers(10000000000)"} {
+				if err := db.Exec(ctx, q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			start := time.Now()
+			for range 3 {
+				for r, err := range (clickhousedb.EveryNumberQuery{}).All(ctx, db) {
+					if err != nil || r.Number != 0 {
+						t.Error(r, err)
+					}
+					break
+				}
+				func() {
+					defer func() { recover() }()
+					for range (clickhousedb.EveryNumberQuery{}).All(ctx, db) {
+						panic("in a loop")
+					}
+				}()
+				if err := db.Exec(ctx, "create or replace view ten_billion as select toString(number) as number from numbers(10000000000)"); err != nil {
+					t.Fatal(err)
+				}
+				if rows, err := (clickhousedb.EveryNumberQuery{}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), `column "number" is String`) {
+					t.Errorf("%d rows, %v", len(rows), err)
+				}
+				if err := db.Exec(ctx, "create or replace view ten_billion as select number from numbers(10000000000)"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if took := time.Since(start); took > 20*time.Second {
+				t.Errorf("it took %v", took)
+			}
+		})
 	}
 }
 

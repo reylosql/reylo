@@ -63,13 +63,15 @@ func reyloQuery(ctx context.Context, db DBTX, file, query string, columns []reyl
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	rows, err := db.Query(ctx, query)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
-	read, err := reyloCHColumns(rows, columns)
-	if err != nil {
-		rows.Close()
+	read := &reyloCHRows{Rows: rows, cancel: cancel}
+	if err := read.columns(columns); err != nil {
+		read.Close()
 		return nil, fmt.Errorf("%s: %w", file, err)
 	}
 	return read, nil
@@ -141,29 +143,23 @@ func reyloCloseRows(rows driver.Rows, err *error) {
 	}
 }
 
-// reyloEach runs a statement and yields its rows as they arrive, then its error, if any. It cancels a statement whose
-// loop ends early, since closing its rows would read the rest of them.
+// reyloEach runs a statement and yields its rows as they arrive, then its error, if any.
 func reyloEach[T any](ctx context.Context, db DBTX, file, query string, columns []reyloCHColumn, params []reyloCHText, scan func(driver.Rows) (T, error)) iter.Seq2[T, error] {
 	return func(yield func(T, error) bool) {
 		var zero T
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
 		rows, err := reyloQuery(ctx, db, file, query, columns, params...)
 		if err != nil {
 			yield(zero, err)
 			return
 		}
+		defer rows.Close()
 		for rows.Next() {
 			r, err := scan(rows)
 			if !yield(r, err) || err != nil {
-				cancel()
-				rows.Close()
 				return
 			}
 		}
 		if err := rows.Err(); err != nil {
-			cancel()
-			rows.Close()
 			yield(zero, err)
 		} else if err := rows.Close(); err != nil {
 			yield(zero, err)
@@ -226,86 +222,6 @@ func reyloCHBig(bits uint, unsigned, nullable bool) func(*big.Int, bool) (string
 }
 
 func reyloCHBool(v bool, _ bool) (string, error) { return strconv.FormatBool(v), nil }
-
-// reyloCHColumn is a column's name and the shape of its type.
-type reyloCHColumn struct{ name, shape string }
-
-// reyloCHRows are rows whose Scan fills columns by their names, wherever a select * has them, and which end before those
-// that aren't the statement's: with the setting extremes on, clickhouse-go gives the least and the greatest value of each
-// column as two rows more over its native protocol (https://github.com/ClickHouse/clickhouse-go/issues/2429).
-type reyloCHRows struct {
-	driver.Rows
-	places  []int         // the place of each column read, or nil where each is in its own
-	block   reflect.Value // the driver's own field, which alone says what a row came in
-	checked uintptr
-	err     error
-}
-
-func (r *reyloCHRows) Next() bool {
-	if r.err != nil || !r.Rows.Next() {
-		return false
-	}
-	if r.block.Kind() == reflect.Pointer && r.block.Pointer() != r.checked {
-		r.checked = r.block.Pointer()
-		const extremes = 8
-		if packet := r.block.Elem().FieldByName("Packet"); packet.CanUint() && packet.Uint() == extremes {
-			r.err = errors.New("the setting extremes is on, whose rows clickhouse-go gives as the statement's own: turn it off for this query")
-			return false
-		}
-	}
-	return true
-}
-
-func (r *reyloCHRows) Err() error {
-	if r.err != nil {
-		return r.err
-	}
-	return r.Rows.Err()
-}
-
-func (r *reyloCHRows) Scan(dest ...any) error {
-	if r.places == nil {
-		return r.Rows.Scan(dest...)
-	}
-	types := r.ColumnTypes()
-	all := make([]any, len(types))
-	for i, t := range types {
-		all[i] = reflect.New(t.ScanType()).Interface()
-	}
-	for i, at := range r.places {
-		all[at] = dest[i]
-	}
-	return r.Rows.Scan(all...)
-}
-
-// reyloCHColumns holds a result's columns to those this code was generated for. clickhouse-go converts a number inside
-// another value to its field's type whatever it holds, and passes over a tuple's field it has no place for.
-func reyloCHColumns(rows driver.Rows, want []reyloCHColumn) (driver.Rows, error) {
-	names, types := rows.Columns(), rows.ColumnTypes()
-	if len(types) == 0 {
-		// A result of no rows, over HTTP.
-		return rows, nil
-	}
-	places, inPlace := make([]int, len(want)), len(names) == len(want)
-	for i, c := range want {
-		at := slices.Index(names, c.name)
-		if at < 0 {
-			return nil, fmt.Errorf("the statement returned no column %q, which it did when this code was generated: generate it again", c.name)
-		}
-		if got := reyloCHShape(types[at].DatabaseTypeName()); got != c.shape && "Nullable("+got+")" != c.shape {
-			return nil, fmt.Errorf("column %q is %s, not the %s it was when this code was generated: generate it again", c.name, types[at].DatabaseTypeName(), c.shape)
-		}
-		places[i], inPlace = at, inPlace && at == i
-	}
-	if inPlace {
-		places = nil
-	}
-	read := &reyloCHRows{Rows: rows, places: places}
-	if own := reflect.ValueOf(rows); own.Kind() == reflect.Pointer && own.Elem().Kind() == reflect.Struct {
-		read.block = own.Elem().FieldByName("block")
-	}
-	return read, nil
-}
 
 // reyloCHDate writes a date, the value's own wall clock's, or is an error for one its type doesn't hold, which
 // ClickHouse would read as another.
@@ -569,6 +485,102 @@ func reyloCHQuoted(text string, top bool) string {
 		return text
 	}
 	return "'" + text + "'"
+}
+
+// reyloCHColumn is a column's name and the shape of its type.
+type reyloCHColumn struct{ name, shape string }
+
+// reyloCHRows are rows whose Scan fills columns by their names, wherever a select * has them, and which end before those
+// that aren't the statement's: with the setting extremes on, clickhouse-go gives the least and the greatest value of each
+// column as two rows more over its native protocol (https://github.com/ClickHouse/clickhouse-go/issues/2429).
+//
+// Closed before their end, they cancel the statement, since the driver would read the rest of its rows first.
+type reyloCHRows struct {
+	driver.Rows
+	cancel  context.CancelFunc
+	ended   bool
+	places  []int         // the place of each column read, or nil where each is in its own
+	block   reflect.Value // the driver's own field, which alone says what a row came in
+	checked uintptr
+	err     error
+}
+
+func (r *reyloCHRows) Next() bool {
+	if r.err != nil || r.ended {
+		return false
+	}
+	if r.ended = !r.Rows.Next(); r.ended {
+		return false
+	}
+	if r.block.Kind() == reflect.Pointer && r.block.Pointer() != r.checked {
+		r.checked = r.block.Pointer()
+		const extremes = 8
+		if packet := r.block.Elem().FieldByName("Packet"); packet.CanUint() && packet.Uint() == extremes {
+			r.err = errors.New("the setting extremes is on, whose rows clickhouse-go gives as the statement's own: turn it off for this query")
+			return false
+		}
+	}
+	return true
+}
+
+func (r *reyloCHRows) Err() error {
+	if r.err != nil {
+		return r.err
+	}
+	return r.Rows.Err()
+}
+
+func (r *reyloCHRows) Close() error {
+	defer r.cancel()
+	if !r.ended {
+		r.cancel()
+		r.Rows.Close()
+		return nil
+	}
+	return r.Rows.Close()
+}
+
+func (r *reyloCHRows) Scan(dest ...any) error {
+	if r.places == nil {
+		return r.Rows.Scan(dest...)
+	}
+	types := r.ColumnTypes()
+	all := make([]any, len(types))
+	for i, t := range types {
+		all[i] = reflect.New(t.ScanType()).Interface()
+	}
+	for i, at := range r.places {
+		all[at] = dest[i]
+	}
+	return r.Rows.Scan(all...)
+}
+
+// columns holds a result's columns to those this code was generated for. clickhouse-go converts a number inside
+// another value to its field's type whatever it holds, and passes over a tuple's field it has no place for.
+func (r *reyloCHRows) columns(want []reyloCHColumn) error {
+	names, types := r.Columns(), r.ColumnTypes()
+	if len(types) == 0 {
+		// A result of no rows, over HTTP.
+		return nil
+	}
+	places, inPlace := make([]int, len(want)), len(names) == len(want)
+	for i, c := range want {
+		at := slices.Index(names, c.name)
+		if at < 0 {
+			return fmt.Errorf("the statement returned no column %q, which it did when this code was generated: generate it again", c.name)
+		}
+		if got := reyloCHShape(types[at].DatabaseTypeName()); got != c.shape && "Nullable("+got+")" != c.shape {
+			return fmt.Errorf("column %q is %s, not the %s it was when this code was generated: generate it again", c.name, types[at].DatabaseTypeName(), c.shape)
+		}
+		places[i], inPlace = at, inPlace && at == i
+	}
+	if !inPlace {
+		r.places = places
+	}
+	if own := reflect.ValueOf(r.Rows); own.Kind() == reflect.Pointer && own.Elem().Kind() == reflect.Struct {
+		r.block = own.Elem().FieldByName("block")
+	}
+	return nil
 }
 
 var reyloCHToken = regexp.MustCompile("\x60(?:[^\x60\\\\]|\\\\.)*\x60|'(?:[^'\\\\]|\\\\.)*'|[A-Za-z_0-9.]+|[(),=-]")

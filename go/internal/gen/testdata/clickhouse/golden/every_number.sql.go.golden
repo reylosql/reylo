@@ -10,7 +10,7 @@ import (
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 )
 
-const everyNumberSQL = `select number from numbers(10000000000)`
+const everyNumberSQL = `select * from ten_billion`
 
 // EveryNumberQuery is the statement in every_number.sql, with its parameters.
 type EveryNumberQuery struct{}

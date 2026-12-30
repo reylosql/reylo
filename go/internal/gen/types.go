@@ -46,7 +46,7 @@ func newPkg(name string, t target) *pkg {
 		shared = append(shared, "Queued", "ErrNotRun")
 	} else {
 		if t == chLib {
-			shared = append(shared, "ErrNoRows", "reyloCHEntries", "errReyloCHKeys", "reyloCHText", "reyloCHEscapes", "reyloCHToken", "reyloCHColumn", "reyloCHRows", "reyloCHUUIDRaw", "reyloCHInverses", "reyloWith", "reyloQuery", "reyloExec", "clickhouse")
+			shared = append(shared, "ErrNoRows", "reyloCHEntries", "errReyloCHKeys", "reyloCHText", "reyloCHEscapes", "reyloCHToken", "reyloCHColumn", "reyloCHUUIDRaw", "reyloCHInverses", "reyloWith", "reyloQuery", "reyloExec", "clickhouse")
 		}
 		shared = append(shared, "ErrTooManyRows", "reyloExactlyOne", "reyloCollect", "reyloCloseRows")
 	}

@@ -42,3 +42,20 @@ func TestClickHouseRefusals(t *testing.T) {
 		}
 	}
 }
+
+// TestUTCTimes reads the zone of a parameter's type wherever the statement has its text.
+func TestUTCTimes(t *testing.T) {
+	for sql, want := range map[string]bool{
+		"select {x:DateTime64(3, 'UTC')}":                                              true,
+		"select {x:Array(Nullable(DateTime64(3, 'Etc/UTC')))}, {y:DateTime64(3)}":      true,
+		"select {x:DateTime64(3)}":                                                     false,
+		"select {x:Tuple(DateTime64(3, 'UTC'), DateTime('Asia/Tokyo'))}":               false,
+		"-- as {x:DateTime64(3, 'UTC')}\nselect {x:DateTime64(3)}":                     false,
+		"select '{x:DateTime64(3, \\'UTC\\')}', {x:DateTime64(3, 'America/New_York')}": false,
+		"select {y:DateTime64(3, 'UTC')}, {x:UInt8}":                                   false,
+	} {
+		if utcTimes(sql, "x") != want {
+			t.Errorf("%s: not %t", sql, want)
+		}
+	}
+}

@@ -35,3 +35,4 @@ create table orders (
   extra Tuple(UInt8, String),
   either Variant(UInt64, String)
 ) engine = MergeTree order by (user_id, id) settings allow_experimental_variant_type = 1;
+create view ten_billion as select number from numbers(10000000000);
