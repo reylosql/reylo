@@ -378,8 +378,8 @@ func reyloParseMySQLTime(src any) (time.Duration, error) {
 	return d, nil
 }
 `},
-	"reyloMySQLTimeArg": {imports: []string{"fmt", "time"}, src: `// reyloMySQLTimeArg writes a duration as MySQL's TIME, [-]H:MM:SS.ffffff, rounded to the microsecond as
-// MySQL rounds, or nil for a nil pointer.
+	"reyloMySQLTimeArg": {imports: []string{"fmt", "time"}, src: `// reyloMySQLTimeArg writes a duration as MySQL's TIME, [-]H:MM:SS.ffffff, cut to the microsecond,
+// the finest MySQL holds, or nil for a nil pointer.
 func reyloMySQLTimeArg[T time.Duration | *time.Duration](v T) any {
 	var d time.Duration
 	switch v := any(v).(type) {
