@@ -418,7 +418,7 @@ test("Postgres: an enum the database names has every label in a descriptor, whic
     assert.equal(line.result.columns[1]!.type.kind, "literal");
     const typed = spawnSync(nativeBinary(), ["analyze", "--url", own.url, "--format", "typescript", "--sql", sql], { cwd: root, env: inherited(), encoding: "utf8" });
     assert.match(typed.stdout, /stage: "paid"/, typed.stderr);
-    assert.match(typed.stdout, /whole: \{ kind: "open" \| "paid" \| "void" \};/);
+    assert.match(typed.stdout, /whole: \{ kind: "paid" \};/);
     assert.match(typed.stdout, /built: \{ kind: "paid" \} \| null/);
   } finally {
     await own.drop();

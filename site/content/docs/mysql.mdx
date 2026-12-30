@@ -410,12 +410,13 @@ What each returns:
 
 </Pairs>
 
-MySQL also changes large `TIME` values, `AVG()` of exact numbers, and spatial SRIDs inside JSON:
+MySQL also changes large `TIME` values, computed decimals, and spatial SRIDs inside JSON:
 
 | Value | Inside JSON |
 | --- | --- |
 | `TIME` of 32 hours or more | hours modulo 32 before MySQL 9.5.0, including 8.0 and 8.4; use `CAST(t AS CHAR)` |
 | `AVG()` of exact values | 9 truncated fraction digits instead of the column's scale, as `/` was before 9.3.0 |
+| A computed `DECIMAL` | no padding zeros: with a `price` of 12.50, `coalesce(price, 1.555)` is `"12.50"`, and `"12.500"` as a column |
 | `GEOMETRY` | GeoJSON with no SRID before 9.5.0; from 9.5.0, a `crs` member such as `"urn:ogc:def:crs:EPSG::3857"` |
 
 What MySQL 8.4 returns for `TIME` and `AVG()`:

@@ -299,7 +299,7 @@ test("SQLite: a column declared a 64-bit integer is a BigInt inside JSON as outs
   try {
     const declared = await declarations(root, Object.fromEntries(Object.entries(statements).map(([name, sql]) => [`${name}.sql`, sql])));
     assert.match(row(declared["each.sql"]!), /doc: \{ id: number; n: number \| null; big: bigint \| null; wide: bigint \| null; i8: bigint \| null \} \}$/);
-    assert.equal(row(declared["all.sql"]!), "{ docs: { id: number; big: bigint | null }[]; counted: { n: number; literal: bigint; five: 5 } }");
+    assert.equal(row(declared["all.sql"]!), "{ docs: { id: number; big: bigint | null }[]; counted: { n: number; literal: 9007199254740993n; five: 5 } }");
     assert.equal(row(declared["mixed.sql"]!), `{ doc: { k: "big"; v: bigint | null } | { k: "id"; v: bigint } }`);
     await closeSessions();
     const q = Object.fromEntries(await Promise.all(Object.entries(statements).map(async ([name, sql]) => [name, await built(root, name, sql)] as const)));

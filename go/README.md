@@ -162,6 +162,7 @@ A value in JSON the statement builds has the type it has as a column. So a `time
 - **A geometry** is `json.RawMessage`, since PostGIS and MySQL write it as GeoJSON.
 - **A value of several types**, as `coalesce(a, b)` can be, is what holds them all: a `string` for text of any kind, the widest integer, or `json.Number` for integers and floats. Anything else is `json.RawMessage`, and so is a list whose positions each have a type of their own.
 - **MySQL 8.4 writes no more than a day of a `TIME`**, so `-838:59:59` is `-06:59:59` there.
+- **A timestamp past the year 9999** needs pgx v5.11 there. Before it, one is an error that names its key.
 
 `encoding/json` writes such a struct as it does any other: a `[]byte` in base64 and a `time.Time` in RFC 3339, whatever the database wrote.
 
