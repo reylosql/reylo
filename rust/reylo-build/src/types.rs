@@ -995,7 +995,9 @@ impl Types {
                 _ => return Err(self.unsupported(label, t, "")),
             },
             Kind::Float(f) => (float(f.exponent_bits, f.mantissa_bits), Leaf::Plain),
-            Kind::Decimal(_) => (self.decimal(label)?, Leaf::Plain),
+            // Read through `reylo::Exact`: one of more digits than a Decimal holds is an error, where sqlx's own
+            // decoder rounds it.
+            Kind::Decimal(_) => (self.decimal(label)?, Leaf::Exact),
             // A SET is its elements joined by commas, as MySQL sends them. Text is read through
             // `reylo::Exact`, which reads it whatever its collation, as sqlx 0.8 does not.
             Kind::String(_) => (quote!(::std::string::String), Leaf::Exact),
@@ -1636,6 +1638,10 @@ impl Types {
                 shape.ty()
             };
             let key = &f.name;
+            if !f.nullable && !f.optional && matches!(self.based(field_ty).kind, Kind::Json(_)) {
+                fields.push(self.json_field(key, &field, &ty));
+                continue;
+            }
             fields.push(self.wire_field(field_ty, key, &field, &ty, omit));
         }
         let base = names::type_name(label);
@@ -1649,6 +1655,26 @@ impl Types {
             pub struct #ident { #(#fields,)* }
         ));
         Ok(ident)
+    }
+
+    /// A JSON member declared `not null`. Every database reads JSON's own null inside the rows as SQL NULL,
+    /// which such a member can't be: a write fails on it, and a join drops its row.
+    fn json_field(&mut self, key: &str, field: &Ident, ty: &TokenStream2) -> TokenStream2 {
+        let writer = match self.codec_wrappers.get(&format!("json:{key}")) {
+            Some(writer) => writer.clone(),
+            None => {
+                let writer = format_ident!("__reylo_json_{}", self.codec_wrappers.len());
+                self.items.push(quote! {
+                    fn #writer<T: ::reylo::serde::Serialize, S: ::reylo::serde::Serializer>(value: &T, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
+                        ::reylo::__private::json_not_null(#key, value, serializer)
+                    }
+                });
+                self.codec_wrappers.insert(format!("json:{key}"), writer.clone());
+                writer
+            }
+        };
+        let path = writer.to_string();
+        quote!(#[serde(rename = #key, serialize_with = #path)] pub #field: #ty)
     }
 
     fn wire_field(&mut self, t: &Type, key: &str, field: &Ident, ty: &TokenStream2, omit: bool) -> TokenStream2 {

@@ -99,6 +99,9 @@ mod other_contacts {}
 #[reylo::sql("select to_jsonb(r.contact) as doc from :rows::rows(contact contacts) as r")]
 mod echo_contact_rows {}
 
+#[reylo::sql("select r.id, r.doc from :rows::rows(id int not null, doc jsonb not null, note jsonb) as r")]
+mod json_rows {}
+
 /// Row values written on `db`, each read back as the database names its fields.
 async fn echo_row_values<'c>(db: impl reylo::PgSession<'c>, stream: bool) -> sqlx::Result<serde_json::Value> {
     let ada = echo_contacts::Contacts { id: Some(1), given: Some("Ada".into()), family: Some("Lovelace".into()) };
@@ -648,6 +651,13 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(mixed[0].score, item.score);
     item.docs = Some(vec![Some(serde_json::json!([1, 2]))]);
     assert!(serde_json::to_string(&mixed_events::Entry { item }).unwrap_err().to_string().contains("array dimension"));
+
+    // A JSON null in a member declared `not null` is refused by the member's name: Postgres would read it as
+    // NULL, and drop the row.
+    let row = |doc| json_rows::RowInput { id: 1, doc, note: None };
+    assert_eq!(json_rows::Query { rows: vec![row(serde_json::json!([null]))] }.run(&pool).await?.len(), 1);
+    let refused = json_rows::Query { rows: vec![row(serde_json::Value::Null)] }.run(&pool).await.unwrap_err().to_string();
+    assert!(refused.contains("the member doc is not null, and holds JSON's null"), "{refused}");
 
     // Extra types inside `::rows(…)`, including a multirange bound via JSON text.
     let ex_rows = read_extra_rows::Query {

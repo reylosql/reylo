@@ -238,7 +238,7 @@ pub async fn row_order<'c, C: PgSession<'c>>(db: &mut C, null: &'static str, nam
     }
     // One it can't be written as may have been put right since, so the catalog says what it is now.
     let live = in_catalog(db.lend(), name).await?;
-    live.write_from(typed).ok_or_else(|| sqlx::Error::Encode(format!("the parameter {param} can't be written: {}", other_fields(name, typed, &live)).into()))
+    live.write_from(typed).ok_or_else(|| sqlx::Error::Encode(format!("the parameter {param} can't be written: {}", other_fields(name.trim_end_matches("[]"), typed, &live)).into()))
 }
 
 /// The type `name` as the catalog has it now.

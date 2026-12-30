@@ -60,6 +60,17 @@ where
     }
 }
 
+/// Writes the JSON member `name`, declared `not null`, and refuses JSON's own null, which the database would
+/// read as SQL NULL.
+#[doc(hidden)]
+pub fn json_not_null<T: Serialize, S: Serializer>(name: &str, value: &T, serializer: S) -> Result<S::Ok, S::Error> {
+    let text = serde_json::to_string(value).map_err(serde::ser::Error::custom)?;
+    if text == "null" {
+        return Err(serde::ser::Error::custom(format!("the member {name} is not null, and holds JSON's null, which the database reads as NULL inside rows: drop `not null` from it, or bind the value as a parameter of its own")));
+    }
+    serialize_raw(&text, serializer)
+}
+
 /// How a field of a `::row(…)` or `::rows(…)` struct is written inside the JSON parameter for a
 /// dialect `M`. Composes automatically over `Option<T>` and `Vec<T>`.
 #[doc(hidden)]
