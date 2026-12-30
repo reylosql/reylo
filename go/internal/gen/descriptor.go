@@ -120,6 +120,7 @@ type Type struct {
 	Encoding     string      `json:"encoding"` // a string's character set, where it isn't any Unicode text
 	Size         *Size       `json:"size"`     // how many elements an array holds, or characters or bytes a string or bytes do
 	Element      *Slot       `json:"element"`
+	Value        *Slot       `json:"-"`    // a map's, or what a document that a statement builds is written from
 	Of           *Type       `json:"type"` // an enum's: the kind its values are
 	Subtype      *Type       `json:"-"`    // a range's: the type of its bounds
 	Fields       []Slot      `json:"fields"`
@@ -140,12 +141,15 @@ func (t *Type) flatten() {
 		return
 	}
 	if t.Element != nil {
-		for in := t.Element.Type; t.Kind == "array" && in != nil && in.Kind == "array" && in.Label == t.Label && in.Element != nil; in = t.Element.Type {
+		for in := t.Element.Type; t.Kind == "array" && t.Label != "" && in != nil && in.Kind == "array" && in.Label == t.Label && in.Element != nil; in = t.Element.Type {
 			t.Element = in.Element
 		}
 		t.Element.Type.flatten()
 	}
 	t.Subtype.flatten()
+	if t.Value != nil {
+		t.Value.Type.flatten()
+	}
 	for _, f := range t.Fields {
 		f.Type.flatten()
 	}
@@ -191,8 +195,9 @@ type EnumValue struct {
 	Name  string `json:"name"`
 }
 
-// UnmarshalJSON reads a literal as the enum of its one value, by which every reader reads it, and the subtype
-// of a range, which is a name in a geometry.
+// UnmarshalJSON reads a literal as the enum of its one value, by which every reader reads it, and what a name
+// stands for in one kind and not in another: the subtype of a range, which is a name in a geometry, and the
+// value of a map or a document, which is a literal's text.
 func (t *Type) UnmarshalJSON(data []byte) error {
 	type plain Type
 	if err := json.Unmarshal(data, (*plain)(t)); err != nil {
@@ -202,6 +207,11 @@ func (t *Type) UnmarshalJSON(data []byte) error {
 		return json.Unmarshal(data, &struct {
 			Subtype **Type `json:"subtype"`
 		}{&t.Subtype})
+	}
+	if t.Kind == "map" || t.Kind == "json_encoded" {
+		return json.Unmarshal(data, &struct {
+			Value **Slot `json:"value"`
+		}{&t.Value})
 	}
 	if t.Kind != "literal" {
 		return nil

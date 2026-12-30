@@ -23,6 +23,11 @@ func readDeclared(slots []Slot, param bool) {
 			continue
 		}
 		readDeclared(t.Fields, param)
+		if t.Value != nil {
+			value := []Slot{*t.Value}
+			readDeclared(value, param)
+			t.Value = &value[0]
+		}
 		if t.Element != nil {
 			element := []Slot{*t.Element}
 			readDeclared(element, param)

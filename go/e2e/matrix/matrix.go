@@ -117,7 +117,7 @@ func quoted(c Case, v string) string {
 const (
 	shopspring = "github.com/shopspring/decimal.Decimal"
 	civil      = "cloud.google.com/go/civil."
-	pgtype     = "github.com/jackc/pgx/v5/pgtype."
+	pgxTypes   = "github.com/jackc/pgx/v5/pgtype."
 )
 
 var postgres = &Dialect{
@@ -224,8 +224,8 @@ create extension if not exists citext;
 	},
 	Codecs: []Codecs{
 		{Name: "defaults"},
-		{"library", map[string]string{"decimal": shopspring, "uuid": "uuid.UUID", "date": civil + "Date", "time": civil + "Time", "datetime": civil + "DateTime", "instant": pgtype + "Timestamptz", "duration": "time.Duration", "inet": "net/netip.Addr"}, ""},
-		{"exact", map[string]string{"decimal": "string", "date": pgtype + "Date", "datetime": pgtype + "Timestamp"}, ""},
+		{"library", map[string]string{"decimal": shopspring, "uuid": "uuid.UUID", "date": civil + "Date", "time": civil + "Time", "datetime": civil + "DateTime", "instant": pgxTypes + "Timestamptz", "duration": "time.Duration", "inet": "net/netip.Addr"}, ""},
+		{"exact", map[string]string{"decimal": "string", "date": pgxTypes + "Date", "datetime": pgxTypes + "Timestamp"}, ""},
 		{"nested", nil, "allow_nested_arrays: true\n"},
 	},
 	Literal: quoted,
@@ -243,6 +243,7 @@ create extension if not exists citext;
 		read := func(column string) string {
 			return fmt.Sprintf("select id, %s as v from %s where id = :id", column, in)
 		}
+		inside := func(own, document string) string { return inside(n, own, document) }
 		places := []Place{
 			{"column", read("v"), fmt.Sprintf("insert into nn_%s (id, v) values (:id, :v)", n), "v", "nn_" + n + ".v", ""},
 			{"nullable", read("w"), fmt.Sprintf("insert into out_%s (id, v) values (:id, :v)", n), "w", "out_" + n + ".v", ""},
@@ -257,8 +258,10 @@ create extension if not exists citext;
 			{"composites", read("ca"), fmt.Sprintf("insert into out_%s (id, ca) select p.id, p.v from :p::row(id int not null, v r_%[1]s[]) p", n), "ca", "out_" + n + ".ca", ""},
 			{"row", read("v"), fmt.Sprintf("insert into nn_%s (id, v) select :id::int, p.v from :p::row(v %s not null) p", n, c.Type), "v", "nn_" + n + ".v", ""},
 			{"rows", fmt.Sprintf("select id, w as v, a from %s where id = :id", in), fmt.Sprintf("insert into out_%s (id, v, a) select p.id, p.v, p.a from :p::rows(id int not null, v %s, a %[2]s[]) p", n, c.Type), "row(w, a)", "out_" + n + ".row(v, a)", ""},
-			{"json", read("json_build_object('x', v, 'y', a, 'n', null::int)"), "", "json_build_object('x', v, 'y', a, 'n', null::int)", "", ""},
-			{"jsonrow", read("to_jsonb(c)"), "", "to_jsonb(c)", "", ""},
+			{"json", inside("v as x, w as y, a as z", "json_build_object('x', v, 'y', w, 'z', a)"), "", "", "", ""},
+			{"jsonrow", inside("c as x, ca as y", "jsonb_build_object('x', c, 'y', ca)"), "", "", "", ""},
+			{"jsonvalue", inside("v as x", "to_jsonb(v)"), "", "", "", ""},
+			{"jsonlist", inside("v as x", fmt.Sprintf("(select json_agg(i.v) from %s i where i.id = %[1]s.id)", in)), "", "", "", ""},
 		}
 		if c.Kind != "geometry" && c.Kind != "unequal" {
 			places = append(places,
@@ -269,8 +272,15 @@ create extension if not exists citext;
 	},
 }
 
-// singly are the places of a database whose driver gives no arrays.
-func singly(c Case, document, as string) []Place {
+// inside reads values on their own, as x, y and z, beside a document of the same ones, which it holds under those
+// names, or which is x's alone.
+func inside(name, own, document string) string {
+	return fmt.Sprintf("select id, %s, %s as v from in_%s where id = :id", own, document, name)
+}
+
+// singly are the places of a database whose driver gives no arrays: document is an object of x and y, and list
+// is what makes a list of a column's values.
+func singly(c Case, document, list, as string) []Place {
 	n, in := c.Name, "in_"+c.Name
 	read := func(column string) string {
 		return fmt.Sprintf("select id, %s as v from %s where id = :id", column, in)
@@ -281,8 +291,9 @@ func singly(c Case, document, as string) []Place {
 		{"row", read("v"), fmt.Sprintf("insert into nn_%s (id, v) select id, v from :p::row(id int not null, v %s not null)%s", n, c.Type, as), "v", "nn_" + n + ".v", ""},
 		{"rows", read("w"), fmt.Sprintf("insert into out_%s (id, v) select id, v from :p::rows(id int not null, v %s)%s", n, c.Type, as), "w", "out_" + n + ".v", ""},
 	}
-	if document != "" {
-		places = append(places, Place{"json", read(document), "", document, "", ""})
+	places = append(places, Place{"json", inside(n, "v as x, w as y", document), "", "", "", ""})
+	if list != "" {
+		places = append(places, Place{"jsonlist", inside(n, "v as x", fmt.Sprintf("(select %s(i.v) from %s i where i.id = %[2]s.id)", list, in)), "", "", "", ""})
 	}
 	if c.Kind != "geometry" {
 		places = append(places, Place{"compared", read("v"), fmt.Sprintf("insert into nn_%s (id, v) select id, v from %s where id = :id and v = :v", n, in), "v", "nn_" + n + ".v", ""})
@@ -329,7 +340,7 @@ var mysql = &Dialect{
 		}
 		return "cast(" + column + " as char)"
 	},
-	Places: func(c Case) []Place { return singly(c, "json_object('v', v, 'w', w)", " as r") },
+	Places: func(c Case) []Place { return singly(c, "json_object('x', v, 'y', w)", "json_arrayagg", " as r") },
 }
 
 var sqlite = &Dialect{
@@ -355,7 +366,7 @@ var sqlite = &Dialect{
 	Literal: written,
 	Text:    func(_ Case, column string) string { return fmt.Sprintf("typeof(%s) || ' ' || quote(%[1]s)", column) },
 	Places: func(c Case) []Place {
-		places := singly(c, "json_object('v', v, 'w', w)", "")
+		places := singly(c, "json_object('x', v, 'y', w)", "json_group_array", "")
 		if c.Kind == "declared" {
 			// Such a parameter is given as what the column holds, by a cast to it.
 			as := map[bool]string{true: "blob", false: "text"}[c.Name == "byteuuids"]
@@ -417,7 +428,7 @@ var sqlserver = &Dialect{
 	},
 	Places: func(c Case) []Place {
 		// SQL Server takes no ::row(…) or ::rows(…).
-		places := singly(c, fmt.Sprintf("(select i.v, i.w from in_%s i where i.id = in_%[1]s.id for json path, include_null_values)", c.Name), "")
+		places := singly(c, fmt.Sprintf("(select i.v as x, i.w as y from in_%s i where i.id = in_%[1]s.id for json path, include_null_values)", c.Name), "", "")
 		return slices.DeleteFunc(places, func(p Place) bool { return p.Name == "row" || p.Name == "rows" })
 	},
 }

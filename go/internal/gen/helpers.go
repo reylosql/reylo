@@ -3,7 +3,6 @@ package gen
 import (
 	"fmt"
 	"sort"
-	"strconv"
 )
 
 // helper is a declaration reylo.go holds only where a statement of the package uses it, with the
@@ -861,45 +860,6 @@ func reyloParseDate(src any) (time.Time, error) {
 func reyloParseCivilDate(src any) (civil.Date, error) {
 	t, err := reyloParseDate(src)
 	return civil.DateOf(t), err
-}
-`},
-	"JSONBytes": {imports: []string{"encoding/hex", "encoding/json", "fmt", "strings"}, src: `// JSONBytes is a bytea inside a JSON document Postgres builds or reads: its text in the
-// session's bytea_output, \x and its hex by default, or octal escapes, which Postgres reads back.
-type JSONBytes []byte
-
-func (b *JSONBytes) UnmarshalJSON(data []byte) error {
-	var s string
-	if err := json.Unmarshal(data, &s); err != nil {
-		return err
-	}
-	if strings.HasPrefix(s, "\\x") {
-		v, err := hex.DecodeString(s[2:])
-		*b = v
-		return err
-	}
-	// bytea_output = escape: a backslash doubled, any other byte that is no printable ASCII as
-	// three octal digits, and the rest as they are.
-	v := make([]byte, 0, len(s))
-	for i := 0; i < len(s); i++ {
-		switch {
-		case s[i] != '\\':
-			v = append(v, s[i])
-		case i+1 < len(s) && s[i+1] == '\\':
-			v = append(v, '\\')
-			i++
-		case i+3 < len(s) && s[i+1] >= '0' && s[i+1] <= '3' && s[i+2] >= '0' && s[i+2] <= '7' && s[i+3] >= '0' && s[i+3] <= '7':
-			v = append(v, (s[i+1]-'0')<<6|(s[i+2]-'0')<<3|(s[i+3]-'0'))
-			i += 3
-		default:
-			return fmt.Errorf("reylo: %q is no bytea's text", s)
-		}
-	}
-	*b = v
-	return nil
-}
-
-func (b JSONBytes) MarshalJSON() ([]byte, error) {
-	return json.Marshal("\\x" + hex.EncodeToString(b))
 }
 `},
 	"reyloReadObject": {imports: []string{"encoding/json", "fmt"}, src: `// reyloReadObject reads each key of a JSON object into the field it names, and any other into rest.
@@ -1931,28 +1891,6 @@ func reyloVectorText(v []float32) *string {
 	return &s
 }
 `},
-	"JSONDecimal": {imports: []string{"encoding/json"}, src: `// JSONDecimal is the digits of a numeric inside a JSON document: a number there, or the text "NaN",
-// "Infinity" or "-Infinity", as Postgres writes them.
-type JSONDecimal string
-
-func (d *JSONDecimal) UnmarshalJSON(b []byte) error {
-	var n json.Number
-	if json.Unmarshal(b, &n) == nil {
-		*d = JSONDecimal(n)
-		return nil
-	}
-	return json.Unmarshal(b, (*string)(d))
-}
-
-func (d JSONDecimal) MarshalJSON() ([]byte, error) {
-	switch d {
-	case "NaN", "Infinity", "-Infinity":
-		return json.Marshal(string(d))
-	}
-	return json.Marshal(json.Number(d))
-}
-`},
-	"JSONTime": {imports: []string{"encoding/json", "fmt", "regexp", "strconv", "strings", "time"}, src: jsonTimeHelper},
 	"reyloOrEmpty": {src: `// reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
 func reyloOrEmpty[S ~[]E, E any](s S) S {
 	if s == nil {
@@ -2171,7 +2109,7 @@ func (n *JSONInt) UnmarshalJSON(b []byte) error {
 	return fmt.Errorf("reylo: %s is no 64-bit integer", b)
 }
 `},
-	"sqliteFloat": {imports: []string{"encoding/json", "errors", "math", "strconv"}, src: `// JSONFloat is a number inside a JSON document. SQLite writes an infinity as one past float64's range, and
+	"JSONFloat": {imports: []string{"encoding/json", "errors", "math", "strconv"}, src: `// JSONFloat is a number inside a JSON document. SQLite writes an infinity as one past float64's range, and
 // reads that back as one.
 type JSONFloat float64
 
@@ -2190,40 +2128,6 @@ func (f JSONFloat) MarshalJSON() ([]byte, error) {
 		return []byte("9e999"), nil
 	case math.IsInf(v, -1):
 		return []byte("-9e999"), nil
-	}
-	return json.Marshal(float64(f))
-}
-`},
-	"JSONFloat": {imports: []string{"encoding/json", "fmt", "math"}, src: `// JSONFloat is a float inside a JSON document: a number, or the text "NaN", "Infinity" or "-Infinity", as
-// Postgres writes them.
-type JSONFloat float64
-
-func (f *JSONFloat) UnmarshalJSON(b []byte) error {
-	var s string
-	if json.Unmarshal(b, &s) != nil {
-		return json.Unmarshal(b, (*float64)(f))
-	}
-	switch s {
-	case "NaN":
-		*f = JSONFloat(math.NaN())
-	case "Infinity":
-		*f = JSONFloat(math.Inf(1))
-	case "-Infinity":
-		*f = JSONFloat(math.Inf(-1))
-	default:
-		return fmt.Errorf("reylo: %q is no float", s)
-	}
-	return nil
-}
-
-func (f JSONFloat) MarshalJSON() ([]byte, error) {
-	switch v := float64(f); {
-	case math.IsNaN(v):
-		return json.Marshal("NaN")
-	case math.IsInf(v, 1):
-		return json.Marshal("Infinity")
-	case math.IsInf(v, -1):
-		return json.Marshal("-Infinity")
 	}
 	return json.Marshal(float64(f))
 }
@@ -2397,59 +2301,6 @@ func (at reyloAt) field(name string) reyloAt {
 		at.oid = t.Types[i]
 	}
 	return at
-}
-`
-
-// jsonTimeHelper is JSONTime's source, whose pattern is the engine's for a timestamptz's text.
-var jsonTimeHelper = `// JSONTime is a timestamptz inside a JSON document Postgres builds or reads. It reads every instant
-// Postgres writes there, an offset with seconds, a BC date and a year past 9999 among them, which
-// RFC 3339 doesn't hold, and writes one in UTC to the microsecond, as pgx binds a time.Time, which
-// Postgres reads back exactly. As in a column, infinity has no time.Time.
-type JSONTime struct{ time.Time }
-
-var reyloPostgresInstant = regexp.MustCompile(` + strconv.Quote(postgresInstantText) + `)
-
-func (t *JSONTime) UnmarshalJSON(b []byte) error {
-	if string(b) == "null" {
-		return nil
-	}
-	var s string
-	if err := json.Unmarshal(b, &s); err != nil {
-		return err
-	}
-	m := reyloPostgresInstant.FindStringSubmatch(s)
-	if m == nil {
-		return fmt.Errorf("reylo: %q is no instant a time.Time holds", s)
-	}
-	n := func(digits string) int {
-		v, _ := strconv.Atoi(digits)
-		return v
-	}
-	// The month and the day stand after the year, whose digits vary, and the zone after the fraction.
-	date, clock, _ := strings.Cut(s, "T")
-	y := len(date) - 6
-	year := n(date[:y])
-	if m[3] != "" {
-		year = 1 - year
-	}
-	zone := clock[8+len(m[1]):]
-	hours, minutes, _ := strings.Cut(zone[1:], ":")
-	offset := (n(hours)*60+n(minutes[:2]))*60 + n(strings.TrimPrefix(m[2], ":"))
-	if zone[0] == '-' {
-		offset = -offset
-	}
-	nanos := n((strings.TrimPrefix(m[1], ".") + "000000000")[:9])
-	t.Time = time.Date(year, time.Month(n(date[y+1:y+3])), n(date[y+4:]), n(clock[:2]), n(clock[3:5]), n(clock[6:8]), nanos, time.FixedZone("", offset))
-	return nil
-}
-
-func (t JSONTime) MarshalJSON() ([]byte, error) {
-	u, bc := t.UTC().Truncate(time.Microsecond), ""
-	year := u.Year()
-	if year <= 0 {
-		year, bc = 1-year, " BC"
-	}
-	return json.Marshal(fmt.Sprintf("%04d-%s%s", year, u.Format("01-02T15:04:05.999999-07:00"), bc))
 }
 `
 

@@ -107,6 +107,43 @@ func reyloEach[T any](ctx context.Context, db DBTX, query string, args []any, sc
 	}
 }
 
+// JSONFloat is a number inside a JSON document. SQLite writes an infinity as one past float64's range, and
+// reads that back as one.
+type JSONFloat float64
+
+func (f *JSONFloat) UnmarshalJSON(b []byte) error {
+	v, err := strconv.ParseFloat(string(b), 64)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return err
+	}
+	*f = JSONFloat(v)
+	return nil
+}
+
+func (f JSONFloat) MarshalJSON() ([]byte, error) {
+	switch v := float64(f); {
+	case math.IsInf(v, 1):
+		return []byte("9e999"), nil
+	case math.IsInf(v, -1):
+		return []byte("-9e999"), nil
+	}
+	return json.Marshal(float64(f))
+}
+
+// reyloDocumentOf is a document as the readers of its values take it: valid JSON, which each splits with no check of
+// its own, or nil for SQL's NULL.
+func reyloDocumentOf(b []byte) ([]byte, error) {
+	switch {
+	case b == nil:
+		return nil, nil
+	case !utf8.Valid(b):
+		return nil, errors.New("reylo: the document isn't UTF-8")
+	case !json.Valid(b):
+		return nil, errors.New("reylo: the document isn't JSON")
+	}
+	return bytes.TrimSpace(b), nil
+}
+
 // reyloJSONArg binds a value as its JSON text, nil as JSON's null.
 func reyloJSONArg(v any) any {
 	b, err := json.Marshal(v)
@@ -119,6 +156,80 @@ func reyloJSONArg(v any) any {
 	return string(b)
 }
 
+// reyloJSONEach calls each with every member of an object or element of a list, in valid JSON: a member's name as it is
+// written there, and its value.
+func reyloJSONEach(b []byte, each func(name, value []byte) error) error {
+	object, i := b[0] == '{', reyloSpace(b, 1)
+	for b[i] != '}' && b[i] != ']' {
+		var name []byte
+		if object {
+			end := reyloSkip(b, i)
+			name, i = b[i:end], reyloSpace(b, reyloSpace(b, end)+1)
+		}
+		end := reyloSkip(b, i)
+		if err := each(name, b[i:end]); err != nil {
+			return err
+		}
+		if i = reyloSpace(b, end); b[i] == ',' {
+			i = reyloSpace(b, i+1)
+		}
+	}
+	return nil
+}
+
+// reyloSpace is the place after the space at i.
+func reyloSpace(b []byte, i int) int {
+	for b[i] == ' ' || b[i] == '\n' || b[i] == '\r' || b[i] == '\t' {
+		i++
+	}
+	return i
+}
+
+// reyloSkip is the place after the value at i.
+func reyloSkip(b []byte, i int) int {
+	depth := 0
+	for ; i < len(b); i++ {
+		switch b[i] {
+		case '"':
+			for i++; b[i] != '"'; i++ {
+				if b[i] == '\\' {
+					i++
+				}
+			}
+			if depth == 0 {
+				return i + 1
+			}
+		case '{', '[':
+			depth++
+		case '}', ']':
+			if depth == 0 {
+				return i
+			}
+			if depth--; depth == 0 {
+				return i + 1
+			}
+		case ',', ' ', '\n', '\r', '\t', ':':
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return i
+}
+
+// reyloJSONReal reads a float, an infinite one from the number past a float64's range that SQLite writes.
+func reyloJSONReal[T ~float32 | ~float64](dst *T, b []byte) error {
+	if reyloIsNull(b) {
+		return errReyloNull
+	}
+	v, err := strconv.ParseFloat(string(b), 64)
+	if errors.Is(err, strconv.ErrRange) {
+		err = nil
+	}
+	*dst = T(v)
+	return err
+}
+
 // reyloNamed is a parameter's value as it is sent, or an error that names the parameter.
 func reyloNamed(parameter string, v any) any {
 	if u, ok := v.(reyloUnwritten); ok {
@@ -127,15 +238,66 @@ func reyloNamed(parameter string, v any) any {
 	return v
 }
 
-// reyloParseJSON reads a JSON document into the type the statement's analysis gave it.
-func reyloParseJSON[T any](src any) (T, error) {
-	var v T
-	s, err := reyloText(src)
-	if err != nil {
-		return v, err
+// reyloIsNull says whether b is a null.
+func reyloIsNull(b []byte) bool { return len(b) == 0 || string(b) == "null" }
+
+var errReyloNull = errors.New("reylo: null read into a value inferred never to be null")
+
+// reyloJSONKey is a key of an object that a statement builds, and what reads its value into the object's struct.
+type reyloJSONKey[T any] struct {
+	name     string
+	read     func(*T, []byte) error
+	optional bool
+}
+
+func reyloKeyOf[T, F any](name string, field func(*T) *F, read func(*F, []byte) error, optional bool) reyloJSONKey[T] {
+	return reyloJSONKey[T]{name, func(v *T, b []byte) error { return read(field(v), b) }, optional}
+}
+
+// reyloReadKeys reads an object that a statement builds. A key it has twice has its last value.
+func reyloReadKeys[T any](dst *T, b []byte, keys []reyloJSONKey[T]) error {
+	if reyloIsNull(b) {
+		return errReyloNull
 	}
-	err = json.Unmarshal([]byte(s), &v)
-	return v, err
+	if b[0] != '{' {
+		return fmt.Errorf("reylo: %.40s is no object", b)
+	}
+	// The keys read, a bit for each of the first 64: a struct of more looks for them all again.
+	next, seen, found := 0, uint64(0), make([]bool, max(0, len(keys)-64))
+	if err := reyloJSONEach(b, func(name, value []byte) error {
+		name = name[1 : len(name)-1]
+		if bytes.IndexByte(name, '\\') >= 0 {
+			var s string
+			if err := json.Unmarshal(append(append([]byte{'"'}, name...), '"'), &s); err != nil {
+				return err
+			}
+			name = []byte(s)
+		}
+		// They come in the order they're written, but a jsonb's.
+		for range keys {
+			i := next % len(keys)
+			if next = i + 1; keys[i].name == string(name) {
+				if i < 64 {
+					seen |= 1 << i
+				} else {
+					found[i-64] = true
+				}
+				if err := keys[i].read(dst, value); err != nil {
+					return fmt.Errorf("key %q: %w", name, err)
+				}
+				break
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for i, key := range keys {
+		if read := i < 64 && seen&(1<<i) != 0 || i >= 64 && found[i-64]; !read && !key.optional {
+			return fmt.Errorf("reylo: the object has no key %q", key.name)
+		}
+	}
+	return nil
 }
 
 // reyloReplaced says whether the JSON of v has another text than v: encoding/json writes U+FFFD in place of
@@ -291,6 +453,24 @@ func reyloSQLiteUUID(src any) (uuid.UUID, error) {
 	return u, err
 }
 
+// reyloScanDocument fills a field from a document that a statement builds.
+func reyloScanDocument[T any](dst *T, read func(*T, []byte) error) sql.Scanner {
+	return reyloScanFunc(func(src any) error {
+		if src == nil {
+			return read(dst, nil)
+		}
+		s, err := reyloText(src)
+		if err != nil {
+			return err
+		}
+		b, err := reyloDocumentOf([]byte(s))
+		if err != nil {
+			return err
+		}
+		return read(dst, b)
+	})
+}
+
 // reyloScanFunc is a column's destination in a row's Scan that reads the driver's value itself.
 type reyloScanFunc func(src any) error
 
@@ -363,26 +543,3 @@ func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
 
 // GoString is how pgx names the value beside its error.
 func (u reyloUnwritten) GoString() string { return "a value" }
-
-// JSONFloat is a number inside a JSON document. SQLite writes an infinity as one past float64's range, and
-// reads that back as one.
-type JSONFloat float64
-
-func (f *JSONFloat) UnmarshalJSON(b []byte) error {
-	v, err := strconv.ParseFloat(string(b), 64)
-	if err != nil && !errors.Is(err, strconv.ErrRange) {
-		return err
-	}
-	*f = JSONFloat(v)
-	return nil
-}
-
-func (f JSONFloat) MarshalJSON() ([]byte, error) {
-	switch v := float64(f); {
-	case math.IsInf(v, 1):
-		return []byte("9e999"), nil
-	case math.IsInf(v, -1):
-		return []byte("-9e999"), nil
-	}
-	return json.Marshal(float64(f))
-}
