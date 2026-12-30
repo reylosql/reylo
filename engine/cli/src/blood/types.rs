@@ -1,5 +1,5 @@
-use super::{field, literal, pascal, Module, RESERVED_TYPES};
-use crate::typescript::{delimiter_of, geometric, items, kind};
+use super::{literal, pascal, plain, titled, Module, RESERVED_TYPES};
+use crate::typescript::{bare_name, delimiter_of, geometric, items, kind};
 use reylo_engine_core::config::{BloodCodecs, BloodDate, BloodDateTime, BloodDecimal, BloodDuration, BloodInet, BloodInstant, BloodJson, BloodTime, BloodUuid};
 use reylo_engine_core::dialect::Dialect;
 use reylo_engine_core::structured::sqlite_name;
@@ -64,7 +64,7 @@ impl Ty {
 
     /// Any value, as the driver has it.
     fn val() -> Self {
-        Ty::new("sql.Val", Read::FromVal, "@.clone()").with_json("reylo_val_json(@, ~)?")
+        Ty::new("sql.Val", Read::FromVal, "reylo_val(@, ~)?").with_json("reylo_val_json(@, ~)?")
     }
 
     pub(super) fn name(&self, of: &Value) -> String {
@@ -111,7 +111,7 @@ impl Ty {
             return ("[u8]".into(), bind(&format!("{value}.to_vec()")));
         }
         if self.blood == "sql.Val" {
-            return ("view sql.Val".into(), format!("{value}.to_owned()"));
+            return ("view sql.Val".into(), bind(&format!("{value}.to_owned()")));
         }
         // A list as a slice, which a literal fills too; JSON's own encoder takes none.
         let list = self.blood.strip_prefix("Vec<").and_then(|t| t.strip_suffix('>')).filter(|_| !matches!(self.read, Read::By("reylo_json")));
@@ -132,6 +132,11 @@ fn physical(mut t: &Value) -> &Value {
         t = &t["type"];
     }
     t
+}
+
+/// The name of a Postgres enum type, `public.mood`, which a CHECK's list of values has none of.
+fn enum_type(t: &Value) -> Option<&str> {
+    t["label"].as_str().filter(|l| l.contains('.'))
 }
 
 fn postgres(t: &Value, codecs: &BloodCodecs) -> Ty {
@@ -196,7 +201,7 @@ fn dated(name: &str, codecs: &BloodCodecs) -> Option<Ty> {
 fn sqlite(t: &Value, codecs: &BloodCodecs) -> Ty {
     let t = physical(t);
     let integer = || Ty::new("i64", Read::FromVal, "sql.int(@)").with_json("std.json.encode(@)");
-    let real = || Ty::new("f64", Read::FromVal, "sql.real(@)").with_json("reylo_real_json(@, ~)?");
+    let real = || Ty::new("f64", Read::FromVal, "sql.real(reylo_real(@, ~)?)").with_json("reylo_real_json(@, ~)?");
     let text = || Ty::new("str", Read::FromVal, "sql.text(@)").with_json("std.json.encode(@)");
     // The statement reads a blob's hexadecimal out of the JSON.
     let blob = || Ty::new("Vec<u8>", Read::FromVal, "sql.bytes(@.view_of())").with_json("std.json.encode(std.enc.hex_str(@.view_of()))");
@@ -247,7 +252,9 @@ fn sqlite_date(declared: &str) -> Option<&'static str> {
 
 impl Module {
     pub(super) fn column(&mut self, dialect: Dialect, column: &Value, own: &str) -> Result<Ty, String> {
-        self.ty(dialect, &column["type"], own, column["name"].as_str().unwrap_or_default())
+        // The type every statement gives the column, whichever of its values this one's tests leave.
+        let ty = column.get("whole").unwrap_or(&column["type"]);
+        self.ty(dialect, ty, own, column["name"].as_str().unwrap_or_default())
     }
 
     pub(super) fn param(&mut self, dialect: Dialect, param: &Value, own: &str) -> Result<Ty, String> {
@@ -279,13 +286,14 @@ impl Module {
         let name = if many { format!("{own}Item") } else { own.to_string() };
         let mut fields = String::new();
         let mut members = String::new();
+        let mut seen = BTreeSet::new();
         for (i, member) in items(&row["fields"]).iter().enumerate() {
             let raw = member["name"].as_str().unwrap_or_default();
-            let id = field(raw).ok_or_else(|| format!("the member {raw:?} makes no field's name: name it with letters, digits and _"))?;
+            let (id, plain) = plain(raw, &mut seen).ok_or_else(|| format!("the member {raw:?} makes no field's name: name it with letters, digits and _"))?;
             // The member's type carries its affinity, NUMERIC for a date, and `written` the name it was given.
             let formed = dialect == Dialect::Sqlite && param["members"][i]["written"].as_str().is_some_and(sqlite_formed);
             self.written = param["members"][i].get("schema").cloned();
-            let ty = if formed { text() } else { self.ty(dialect, &member["type"], &format!("{name}{}", pascal(raw).unwrap_or_default()), raw)? };
+            let ty = if formed { text() } else { self.ty(dialect, &member["type"], &format!("{name}{}", titled(&plain)), raw)? };
             let mut json = ty.json.clone().ok_or_else(|| format!("{raw}: no Blood value for its type in ::rows"))?;
             // A document that is JSON's null would arrive as SQL's, which `.None` is for.
             if kind(&member["type"]) == "json" && (ty.blood == ANY_JSON || ty.blood == "str" || ty.blood.starts_with("Option<")) {
@@ -319,7 +327,8 @@ impl Module {
     fn ty(&mut self, dialect: Dialect, t: &Value, own: &str, column: &str) -> Result<Ty, String> {
         let pg = dialect == Dialect::Postgres;
         Ok(match kind(t) {
-            "enum" if kind(&t["type"]) == "string" => self.enumeration(t, column)?,
+            // A Postgres enum type of one label is one still, and a CHECK's one value is text.
+            "enum" | "literal" if kind(&t["type"]) == "string" && (kind(t) == "enum" || enum_type(t).is_some()) => self.enumeration(t, column)?,
             "json" => {
                 let name = match self.written.take() {
                     Some(schema) => self.held(own, &schema, true)?,
@@ -338,11 +347,11 @@ impl Module {
                 let read = if std::mem::take(&mut self.decimals) { "reylo_exact_json" } else { "reylo_json" };
                 Ty::new(&name, Read::By(read), &format!("sql.text({encoded})")).with_text(encoded, Read::By(read)).with_json(encoded)
             }
-            "array" if pg && matches!(t["label"].as_str().and_then(|l| l.rsplit('.').next()), Some("vector" | "halfvec")) => {
+            "array" if pg && matches!(bare_name(t).as_str(), "vector" | "halfvec") => {
                 Ty::text("Vec<f32>", Read::By("reylo_vector"), "reylo_vector_text(@)", Read::By("reylo_vector"))
             }
             // An extension's type can be described as a list and written as something else, as pgvector's is.
-            "array" if pg && t["label"].as_str().is_some_and(|l| l.rsplit('.').next().is_some_and(|n| n.starts_with('_'))) => {
+            "array" if pg && bare_name(t).starts_with('_') => {
                 let nullable = t["element"]["nullable"] == true;
                 let element = self.ty(dialect, &t["element"]["type"], &format!("{own}Item"), column)?;
                 let Some(text) = &element.text else { return Err("no Blood type for its elements: build a list with json_agg".into()) };
@@ -365,12 +374,14 @@ impl Module {
     }
 
     /// An enum of text, one for every query that has it, so that a value one reads another takes: a
-    /// Postgres enum type under its own name, and the values a CHECK lists under the column's.
+    /// Postgres enum type under its own name, and the values a CHECK lists under the column's, as a
+    /// type is whose name is in another alphabet.
     fn enumeration(&mut self, t: &Value, column: &str) -> Result<Ty, String> {
-        let labels: Vec<&str> = items(&t["values"]).iter().filter_map(|v| v["value"].as_str()).collect();
-        let label = t["label"].as_str().filter(|l| l.contains('.'));
-        let name = label.map_or(column, |l| l.rsplit('.').next().unwrap_or(l));
-        let mut name = pascal(name).ok_or_else(|| format!("the values of {name:?} make no type's name: alias the column"))?;
+        let values = if kind(t) == "literal" { std::slice::from_ref(t) } else { items(&t["values"]) };
+        let labels: Vec<&str> = values.iter().filter_map(|v| v["value"].as_str()).collect();
+        let label = enum_type(t);
+        let own = label.and_then(|_| pascal(&bare_name(t)));
+        let mut name = own.or_else(|| pascal(column)).ok_or_else(|| format!("the values of {column:?} make no type's name: alias the column"))?;
         // An enum type named `option` can't be renamed by an alias.
         if RESERVED_TYPES.contains(&name.as_str()) {
             name.push_str("Value");
@@ -447,9 +458,8 @@ impl Module {
         let mut fields = String::new();
         let mut seen = BTreeSet::new();
         for (key, value) in schema["properties"].as_object().into_iter().flatten() {
-            let plain: String = key.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-            let id = field(&plain).filter(|id| seen.insert(id.clone())).ok_or_else(|| format!("the JSON key {key:?} makes no field's name: name it with letters, digits and _"))?;
-            let ty = inner(self, &format!("{name}{}", pascal(&plain).unwrap_or_default()), value)?;
+            let (id, plain) = plain(key, &mut seen).ok_or_else(|| format!("the JSON key {key:?} makes no field's name: name it with letters, digits and _"))?;
+            let ty = inner(self, &format!("{name}{}", titled(&plain)), value)?;
             let required = items(&schema["required"]).iter().any(|k| k == key);
             // A key that may be left out is left out again when it is sent, and one that may be
             // null too is told apart from it.
@@ -780,6 +790,12 @@ mod tests {
         assert_eq!(module.shared.len(), 1);
         let option = json!({"kind": "enum", "type": {"kind": "string", "label": "public.option"}, "label": "public.option", "values": [{"value": "a"}]});
         assert_eq!(module.ty(Dialect::Postgres, &option, "GetPick", "pick").unwrap().blood, "OptionValue");
+        let one = |label: &str| json!({"kind": "literal", "type": {"kind": "string"}, "value": "a", "label": label});
+        let mut named = |t: Value| module.ty(Dialect::Postgres, &t, "GetRole", "role").unwrap().blood;
+        assert_eq!(named(one("public.\"UserRole\"")), "UserRole");
+        assert_eq!(named(json!({"kind": "array", "label": "public.\"_UserRole\"", "element": {"type": one("public.\"UserRole\"")}})), "Vec<UserRole>");
+        assert_eq!(named(one("public.\"日本\"")), "Role");
+        assert_eq!(named(json!({"kind": "literal", "type": {"kind": "string", "label": "text"}, "value": "a"})), "str");
     }
 
     #[test]

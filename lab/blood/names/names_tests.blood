@@ -1,0 +1,46 @@
+namespace names.tests
+
+// Queries, columns, parameters, members, keys and labels named as Blood, its packages or the module's own code are.
+priv fn url() -> str needs { std.sys.Env } { std.sys.Env.var("NAMES_URL").unwrap_or("NAMES_URL is not set, as run.sh does") }
+
+test "a name is its column's, whatever it means to Blood" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let .Some(row) = names.queries.r#type(r#self: 1)? else { assert false; return }
+            assert row.id == 1 && row.r#fn == "a" && row.r#self == .Value1 && row.r#view == .None && row.e == .Some(2)
+            // An enum named in another alphabet takes its column's name.
+            assert row.words == "b c" && row.name == .Some(.Value1) && row.sql == .Why
+            assert row.r == .Some("r") && row.map == .Some(3) && row.seen == .Some(4)
+            // Two labels that make one name are two still.
+            let found = names.queries.r#self(r#type: .TwoWords, r#fn: .None)?
+            assert [f.r#self for f in found] == [names.queries.OptionValue.TwoWords]
+            let listed = names.queries.sql(sql: [1, 2])?
+            assert [f.r#type for f in listed] == [1, 2]
+            assert [f.decimal.clone() for f in listed] == ["b c", "d"]
+            assert names.queries.std(std: "b", r: "r")?.len() == 2
+            assert names.queries.read(column: .Why)?.len() >= 2
+            assert names.queries.option(v: 2, a: .Value1)?.len() >= 1
+            let roles = names.queries.roles(role: .User, roles: [.Admin])?
+            assert roles[0].userRole == .User
+            assert roles[0].roles == [.Some(.Admin), .None]
+        }
+    }
+}
+
+test "a member or a key no alias can change is spelled as Blood can" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("delete from \"type\" where id = 3")?
+            assert names.queries.rows(rows: [.{ id: 3, r#fn: "c", r#self: .TwoWords2, r#view: .None, two_words: "e f", _2nd: .Some("g"), sql: .Why }])? == 1
+            let .Some(row) = names.queries.one(query: .Some("new"), why: 3)? else { assert false; return }
+            assert row.r == .Some("new")
+            let .Some(made) = names.queries.decimal(id: 3)? else { assert false; return }
+            assert made.doc.r#type == "c" && made.doc.two_words == "e f" && made.doc._2nd == .Some("g") && made.doc.na_ve is .None
+            assert made.doc._1.r#fn == "c"
+        }
+    }
+}

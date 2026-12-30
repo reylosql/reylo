@@ -21,7 +21,11 @@ case "${1:-}" in
     PORT="${2:?the port the cluster runs on}"
     DIR="/tmp/reylo-oracle-$PORT"
     [ -d "$DIR" ] || { echo "no cluster at $DIR"; exit 0; }
-    "$(cat "$DIR/oracle-bin")/pg_ctl" -D "$DIR" -m fast stop > /dev/null || true
+    # pg_ctl signals the process the pid file names, which is another program by now if the server died.
+    PID="$(head -n 1 "$DIR/postmaster.pid" 2> /dev/null || true)"
+    if [ -n "$PID" ] && [[ "$(ps -o args= -p "$PID" 2> /dev/null)" == *"$DIR"* ]]; then
+      "$(cat "$DIR/oracle-bin")/pg_ctl" -D "$DIR" -m fast stop > /dev/null || true
+    fi
     rm -rf "$DIR" "$DIR.log" "$DIR.initdb.log"
     ;;
   *)
