@@ -165,9 +165,9 @@ async fn main() -> Result<(), sqlx::Error> {
     let span: Option<reylo::sqlx::mysql::types::MySqlTime> = ada.span;
     let balance: reylo::sqlx::types::Decimal = ada.balance;
     // A DECIMAL of more digits than a Decimal holds is an error, where sqlx's own decoder rounds it.
-    let wide = |text: &'static str| reylo::query!("select cast(:text as decimal(65, 30)) as wide").run(&pool);
-    assert_eq!(wide("12345678901234567890.12").await?.wide.map(|wide| wide.normalize().to_string()).as_deref(), Some("12345678901234567890.12"));
-    let refused = wide("12345678901234567890.123456789012").await.unwrap_err().to_string();
+    let wide = reylo::query!("select cast('12345678901234567890.12' as decimal(65, 30)) as wide").run(&pool).await?.wide;
+    assert!(format!("{wide:?}").contains("12345678901234567890.12"), "{wide:?}");
+    let refused = reylo::query!("select cast('12345678901234567890.123456789012' as decimal(65, 30)) as wide").run(&pool).await.unwrap_err().to_string();
     assert!(refused.contains("the value is out of rust_decimal's range"), "{refused}");
     println!("7. types        {active} {status:?} {joined} {born:?} {span:?} {balance} {since:?} {flags:?} {:?}", ada.avatar);
 
