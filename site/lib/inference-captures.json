@@ -1025,18 +1025,9 @@
                           "type": "string"
                         },
                         "createdAt": {
-                          "anyOf": [
-                            {
-                              "type": "string",
-                              "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$"
-                            },
-                            {
-                              "enum": [
-                                "infinity",
-                                "-infinity"
-                              ]
-                            }
-                          ]
+                          "type": "string",
+                          "format": "postgres-timestamptz",
+                          "pattern": "^([0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?|-?infinity)$"
                         }
                       },
                       "required": [
@@ -2384,9 +2375,23 @@
       }
     },
     "pg_json_any.sql": {
-      "cef3275026b03d84": {
+      "ca2177fd6ee4b7b8": {
         "descriptor": {
-          "params": [],
+          "params": [
+            {
+              "name": "key",
+              "type": {
+                "kind": "string",
+                "code_points": [
+                  [
+                    1,
+                    1114111
+                  ]
+                ],
+                "label": "text"
+              }
+            }
+          ],
           "result": {
             "kind": "table",
             "cardinality": "many",
@@ -2397,13 +2402,21 @@
                   "kind": "json",
                   "label": "jsonb"
                 }
+              },
+              {
+                "name": "value",
+                "type": {
+                  "kind": "json",
+                  "label": "jsonb"
+                },
+                "nullable": true
               }
             ]
           }
         },
         "rust": {
-          "params": "pub struct Query;",
-          "returns": "Vec<{ merged: serde_json::Value }>"
+          "params": "Query { key: &'a str }",
+          "returns": "Vec<{\n    merged: serde_json::Value,\n    value: Option<serde_json::Value>,\n}>"
         }
       }
     },
@@ -2438,18 +2451,9 @@
                         "type": "object",
                         "properties": {
                           "last_order": {
-                            "anyOf": [
-                              {
-                                "type": "string",
-                                "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$"
-                              },
-                              {
-                                "enum": [
-                                  "infinity",
-                                  "-infinity"
-                                ]
-                              }
-                            ]
+                            "type": "string",
+                            "format": "postgres-timestamptz",
+                            "pattern": "^([0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?|-?infinity)$"
                           }
                         },
                         "required": [
@@ -2461,18 +2465,9 @@
                         "type": "object",
                         "properties": {
                           "joined": {
-                            "anyOf": [
-                              {
-                                "type": "string",
-                                "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$"
-                              },
-                              {
-                                "enum": [
-                                  "infinity",
-                                  "-infinity"
-                                ]
-                              }
-                            ]
+                            "type": "string",
+                            "format": "postgres-timestamptz",
+                            "pattern": "^([0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?|-?infinity)$"
                           }
                         },
                         "required": [
@@ -2492,6 +2487,49 @@
         "rust": {
           "params": "pub struct Query;",
           "returns": "Vec<{ name: String, activity: serde_json::Value }>"
+        }
+      }
+    },
+    "pg_json_formats.sql": {
+      "4d880190964c8a91": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "receipt",
+                "type": {
+                  "kind": "json",
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "order_id": {
+                        "type": "integer",
+                        "format": "int64"
+                      },
+                      "paid_at": {
+                        "type": "string",
+                        "format": "date-time"
+                      }
+                    },
+                    "required": [
+                      "order_id",
+                      "paid_at"
+                    ],
+                    "additionalProperties": false,
+                    "$schema": "https://json-schema.org/draft/2020-12/schema"
+                  },
+                  "label": "jsonb"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "pub struct Query;",
+          "returns": "Vec<{ receipt: Json<Receipt> }>\n\npub struct Receipt {\n    pub order_id: i64,\n    pub paid_at: String,\n}"
         }
       }
     },
@@ -3169,18 +3207,9 @@
                             "type": "string"
                           },
                           "published_at": {
-                            "anyOf": [
-                              {
-                                "type": "string",
-                                "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$"
-                              },
-                              {
-                                "enum": [
-                                  "infinity",
-                                  "-infinity"
-                                ]
-                              }
-                            ]
+                            "type": "string",
+                            "format": "postgres-timestamptz",
+                            "pattern": "^([0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?|-?infinity)$"
                           }
                         },
                         "required": [
@@ -3565,6 +3594,53 @@
         }
       }
     },
+    "retitle_post.sql": {
+      "a119226e077a85e1": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "title",
+              "type": {
+                "kind": "string",
+                "code_points": [
+                  [
+                    1,
+                    1114111
+                  ]
+                ],
+                "label": "text"
+              }
+            },
+            {
+              "name": "id",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int4"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { title: &'a str, id: i32 }",
+          "returns": "Option<{ id: i32 }>"
+        }
+      }
+    },
     "returned_values.sql": {
       "5ff6ebcd6a8e2da0": {
         "descriptor": {
@@ -3795,6 +3871,40 @@
         "rust": {
           "params": "Query { sort: &'a str }",
           "returns": "Vec<{ id: i32, name: String }>"
+        }
+      }
+    },
+    "unpublish_posts.sql": {
+      "2a7b582eabf0da9e": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "user_id",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int4"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "one",
+            "columns": [
+              {
+                "name": "count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "int8"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { user_id: i32 }",
+          "returns": "{ count: i64 }"
         }
       }
     },
@@ -4060,8 +4170,7 @@
                     "kind": "integer",
                     "bits": 32,
                     "label": "int4"
-                  },
-                  "nullable": true
+                  }
                 },
                 "label": "_int4"
               }
@@ -4344,87 +4453,6 @@
           "returns": "Vec<{\n    id: i32,\n    title: String,\n    n: i64,\n    prev_title: Option<String>,\n}>"
         }
       }
-    },
-    "retitle_post.sql": {
-      "a119226e077a85e1": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "title",
-              "type": {
-                "kind": "string",
-                "code_points": [
-                  [
-                    1,
-                    1114111
-                  ]
-                ],
-                "label": "text"
-              }
-            },
-            {
-              "name": "id",
-              "type": {
-                "kind": "integer",
-                "bits": 32,
-                "label": "int4"
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "at_most_one",
-            "columns": [
-              {
-                "name": "id",
-                "type": {
-                  "kind": "integer",
-                  "bits": 32,
-                  "label": "int4"
-                }
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { title: &'a str, id: i32 }",
-          "returns": "Option<{ id: i32 }>"
-        }
-      }
-    },
-    "unpublish_posts.sql": {
-      "2a7b582eabf0da9e": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "user_id",
-              "type": {
-                "kind": "integer",
-                "bits": 32,
-                "label": "int4"
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "one",
-            "columns": [
-              {
-                "name": "count",
-                "type": {
-                  "kind": "integer",
-                  "bits": 64,
-                  "label": "int8"
-                }
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { user_id: i32 }",
-          "returns": "{ count: i64 }"
-        }
-      }
     }
   },
   "mysql": {
@@ -4526,6 +4554,30 @@
         "rust": {
           "params": "pub struct Query;",
           "returns": "Vec<{ title: String, admin: Option<Json<Admin>> }>\n\npub struct Admin {\n    pub id: i32,\n    pub name: String,\n}"
+        }
+      }
+    },
+    "count_affected_rows.sql": {
+      "6a1af653722ffaa2": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "one",
+            "columns": [
+              {
+                "name": "row_count()",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "bigint"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "the column \"row_count()\" is no Rust name: give it one with `as`"
         }
       }
     },
@@ -5464,6 +5516,7 @@
                           },
                           "since": {
                             "type": "string",
+                            "format": "mysql-datetime",
                             "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?$"
                           }
                         },
@@ -6018,6 +6071,7 @@
                           },
                           "published_at": {
                             "type": "string",
+                            "format": "mysql-datetime",
                             "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?$"
                           }
                         },
@@ -6681,30 +6735,6 @@
           "returns": "Vec<{\n    id: i32,\n    title: String,\n    n: u64,\n    prev_title: Option<String>,\n}>"
         }
       }
-    },
-    "count_affected_rows.sql": {
-      "6a1af653722ffaa2": {
-        "descriptor": {
-          "params": [],
-          "result": {
-            "kind": "table",
-            "cardinality": "one",
-            "columns": [
-              {
-                "name": "row_count()",
-                "type": {
-                  "kind": "integer",
-                  "bits": 64,
-                  "label": "bigint"
-                }
-              }
-            ]
-          }
-        },
-        "rust": {
-          "error": "the column \"row_count()\" is no Rust name: give it one with `as`"
-        }
-      }
     }
   },
   "sqlite": {
@@ -6775,7 +6805,7 @@
                     "properties": {
                       "id": {
                         "type": "integer",
-                        "format": "int64"
+                        "format": "sqlite-integer"
                       },
                       "name": {
                         "type": "string"
@@ -7022,7 +7052,7 @@
                       "properties": {
                         "id": {
                           "type": "integer",
-                          "format": "int64"
+                          "format": "sqlite-integer"
                         },
                         "title": {
                           "type": "string"
@@ -7442,7 +7472,7 @@
                       "properties": {
                         "id": {
                           "type": "integer",
-                          "format": "int64"
+                          "format": "sqlite-integer"
                         },
                         "title": {
                           "type": "string"
@@ -7682,21 +7712,21 @@
                       },
                       "version": {
                         "type": "integer",
-                        "format": "int64",
+                        "format": "sqlite-integer",
                         "enum": [
                           2
                         ]
                       },
                       "final": {
                         "type": "integer",
-                        "format": "int64",
+                        "format": "sqlite-integer",
                         "enum": [
                           1
                         ]
                       },
                       "orders": {
                         "type": "integer",
-                        "format": "int64"
+                        "format": "sqlite-integer"
                       }
                     },
                     "required": [
@@ -8459,6 +8489,47 @@
         }
       }
     },
+    "retitle_post.sql": {
+      "a119226e077a85e1": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "title",
+              "type": {
+                "kind": "string",
+                "encoding": "UTF-8",
+                "ill_formed": true
+              }
+            },
+            {
+              "name": "id",
+              "type": {
+                "kind": "integer",
+                "bits": 64
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "INTEGER"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { title: &'a str, id: i64 }",
+          "returns": "Option<{ id: i64 }>"
+        }
+      }
+    },
     "returned_values.sql": {
       "8525b56829ebf681": {
         "descriptor": {
@@ -8619,6 +8690,39 @@
         "rust": {
           "params": "Query { sort: &'a str }",
           "returns": "Vec<{ id: i64, name: String }>"
+        }
+      }
+    },
+    "unpublish_posts.sql": {
+      "23fb8c7baf2c981f": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "user_id",
+              "type": {
+                "kind": "integer",
+                "bits": 64
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "INTEGER"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { user_id: i64 }",
+          "returns": "Vec<{ id: i64 }>"
         }
       }
     },
@@ -8808,7 +8912,7 @@
                       "properties": {
                         "id": {
                           "type": "integer",
-                          "format": "int64"
+                          "format": "sqlite-integer"
                         },
                         "title": {
                           "type": "string"
@@ -8833,7 +8937,7 @@
                     "properties": {
                       "id": {
                         "type": "integer",
-                        "format": "int64"
+                        "format": "sqlite-integer"
                       },
                       "title": {
                         "type": "string"
@@ -8905,80 +9009,6 @@
         "rust": {
           "params": "pub struct Query;",
           "returns": "Vec<{\n    id: i64,\n    title: String,\n    n: i64,\n    prev_title: Option<String>,\n}>"
-        }
-      }
-    },
-    "retitle_post.sql": {
-      "a119226e077a85e1": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "title",
-              "type": {
-                "kind": "string",
-                "encoding": "UTF-8",
-                "ill_formed": true
-              }
-            },
-            {
-              "name": "id",
-              "type": {
-                "kind": "integer",
-                "bits": 64
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "at_most_one",
-            "columns": [
-              {
-                "name": "id",
-                "type": {
-                  "kind": "integer",
-                  "bits": 64,
-                  "label": "INTEGER"
-                }
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { title: &'a str, id: i64 }",
-          "returns": "Option<{ id: i64 }>"
-        }
-      }
-    },
-    "unpublish_posts.sql": {
-      "23fb8c7baf2c981f": {
-        "descriptor": {
-          "params": [
-            {
-              "name": "user_id",
-              "type": {
-                "kind": "integer",
-                "bits": 64
-              }
-            }
-          ],
-          "result": {
-            "kind": "table",
-            "cardinality": "many",
-            "columns": [
-              {
-                "name": "id",
-                "type": {
-                  "kind": "integer",
-                  "bits": 64,
-                  "label": "INTEGER"
-                }
-              }
-            ]
-          }
-        },
-        "rust": {
-          "params": "Query { user_id: i64 }",
-          "returns": "Vec<{ id: i64 }>"
         }
       }
     }

@@ -1816,7 +1816,9 @@ impl Types {
         }
         let ty = match members.as_slice() {
             // A number that may be an integer or a float, as SQLite writes an INTEGER column's value or
-            // a sum: serde_json's Number, which holds either as it is written.
+            // a sum, or a BIGINT column's under `int64`: serde_json's Number, which holds either as it is
+            // written.
+            [SchemaMember::Kind("number", m)] if m.get("format").is_some_and(|f| f == "int64") => Some(quote!(::reylo::serde_json::Number)),
             [SchemaMember::Kind("integer", _), SchemaMember::Kind("number", _)] | [SchemaMember::Kind("number", _), SchemaMember::Kind("integer", _)] => Some(quote!(::reylo::serde_json::Number)),
             [SchemaMember::Literals(values)] => {
                 if values.iter().all(|v| v.is_string()) {

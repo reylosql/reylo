@@ -4,7 +4,7 @@ compared_params.sql: many (name: varchar, price: decimal) -> { id: int }
 derived.sql: many () -> { name: varchar(≤20), legacy: varchar(≤10)?, body: text(≤65535)?, raw: binary(=3)?, price: decimal(10,2)?, at_ms: datetime?, span_ms: time? }
 expressions.sql: many () -> { shout: varchar?, short: varchar?, either_one: varchar, loud: text?, doubled: decimal?, coarse: decimal?, tomorrow: datetime?, gap: time? }
 information_schema.sql: many () -> { TABLE_COMMENT: varchar?, CREATE_OPTIONS: varchar?, CREATE_TIME: timestamp }
-json_object.sql: many () -> { doc: json { name: string, code: string?, body: string?, raw: string(/^base64:type[0-9]+:/)?, price: number(decimal)?, at: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, stamp: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, span: string(/^-?[0-9]{2,}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)? } }
+json_object.sql: many () -> { doc: json { name: string, code: string?, body: string?, raw: mysql-binary?, price: number(decimal)?, at: mysql-datetime?, stamp: mysql-timestamp?, span: mysql-time? } }
 json_table.sql: many () -> { a: varchar?, b: decimal?, c: datetime? }
 json_wide.sql: many () -> { doc: json { u16: never?, u16le: never?, u32: never?, u2: never?, u16_note: never?, plain: string? } } !! reylo25: Column "doc": MySQL writes text in a UTF-16 or UTF-32 character set into a JSON document as its bytes, which loses every character past ASCII: convert it first, as in CONVERT(name USING utf8mb4)
 json_wide_converted.sql: many () -> { doc: json { u16: string?, labels: string?, flags: string? } }
