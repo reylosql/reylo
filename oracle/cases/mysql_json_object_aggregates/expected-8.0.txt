@@ -1,1 +1,1 @@
-text_default.sql: one () -> { text_default: varchar, json_default: json { *: number(decimal) } }
+text_default.sql: one () -> { text_default: varchar, json_default: json map(string => decimal(30,12)) }
