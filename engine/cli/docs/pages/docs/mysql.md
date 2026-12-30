@@ -807,7 +807,7 @@ MySQL has no `::` casts, so Reylo turns `:p::type` into MySQL's `CAST`. It also 
 | You write | MySQL runs |
 | --- | --- |
 | `::int`, `::bigint`, `::smallint` | `CAST(? AS SIGNED)` |
-| `::int unsigned` | `CAST(? AS UNSIGNED)` |
+| `::int unsigned` | `CAST(CAST(? AS DECIMAL(20,0)) AS UNSIGNED)` |
 | `::numeric(10,2)`, `::decimal(10,2)` | `CAST(? AS DECIMAL(10,2))` |
 | `::real`, `::float(1)` to `::float(24)` | `CAST(? AS FLOAT)` |
 | `::double precision`, `::float`, `::float(25)` to `::float(53)` | `CAST(? AS DOUBLE)` (`::float(n)` outside 1 to 53 is refused) |
