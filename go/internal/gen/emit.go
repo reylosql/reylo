@@ -598,13 +598,14 @@ func (m *mapper) objectOf(t *Type, goType string) string {
 
 // plainJSON says whether encoding/json writes a value of t as Postgres reads a member of its type: a value of
 // a kind JSON has, one that goes as its text, or a list of those. Postgres reads such a list's elements one at
-// a time, whatever its type puts between them in its own text.
+// a time, whatever its type puts between them in its own text. A list of JSON documents is none: Postgres would
+// take a document that is an array for another dimension of the list.
 func plainJSON(t *Type, goType string) bool {
 	switch t.Kind {
 	case "integer", "boolean", "string", "enum", "uuid", "json":
 		return true
 	case "array":
-		if e := t.Element; e != nil && e.Type != nil && strings.HasPrefix(goType, "[]") {
+		if e := t.Element; e != nil && e.Type != nil && e.Type.Kind != "json" && strings.HasPrefix(goType, "[]") {
 			return plainJSON(valueKind(e.Type), goType[2:])
 		}
 	}

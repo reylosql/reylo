@@ -115,6 +115,7 @@ type Address struct {
 	Balance *string           `json:"balance"`
 	Photo   []byte            `json:"photo"`
 	Meta    json.RawMessage   `json:"meta"`
+	Notes   []json.RawMessage `json:"notes"`
 	Ref     *uuid.UUID        `json:"ref"`
 	Stay    *pgtype.Interval  `json:"stay"`
 	IP      *netip.Prefix     `json:"ip"`
@@ -134,6 +135,7 @@ func (v *Address) reyloRead(at reyloAt, format int16, src []byte) error {
 		reyloField("balance", &v.Balance, reyloAs[*string]("numeric")),
 		reyloField("photo", &v.Photo, reyloAs[[]byte]("bytea")),
 		reyloField("meta", &v.Meta, reyloReadJSON[json.RawMessage]),
+		reyloField("notes", &v.Notes, reyloReadList(reyloReadJSON[json.RawMessage])),
 		reyloField("ref", &v.Ref, reyloAs[*uuid.UUID]("uuid")),
 		reyloField("stay", &v.Stay, reyloOrNil(reyloReadInterval)),
 		reyloField("ip", &v.IP, reyloAs[*netip.Prefix]("inet")),
@@ -154,6 +156,7 @@ func (v Address) reyloWrite() (*string, error) {
 		reyloPart("balance", v.Balance, reyloTextOf[*string]("text")),
 		reyloPart("photo", v.Photo, reyloTextOf[[]byte]("bytea")),
 		reyloPart("meta", v.Meta, reyloWriteJSON[json.RawMessage]),
+		reyloPart("notes", v.Notes, reyloWriteList(reyloWriteJSON[json.RawMessage])),
 		reyloPart("ref", v.Ref, reyloTextOf[*uuid.UUID]("uuid")),
 		reyloPart("stay", v.Stay, reyloOrNull(reyloWriteInterval)),
 		reyloPart("ip", v.IP, reyloTextOf[*netip.Prefix]("inet")),
@@ -174,6 +177,7 @@ func (v Address) reyloMembers() []reyloMember {
 		{name: "balance", value: v.Balance, null: true},
 		{name: "photo", value: reyloArg(v.Photo, reyloTextOf[[]byte]("bytea")), null: true},
 		{name: "meta", value: v.Meta, null: true},
+		{name: "notes", value: reyloArg(v.Notes, reyloWriteList(reyloWriteJSON[json.RawMessage])), null: true},
 		{name: "ref", value: v.Ref, null: true},
 		{name: "stay", value: reyloArg(v.Stay, reyloOrNull(reyloWriteInterval)), null: true},
 		{name: "ip", value: reyloArg(v.IP, reyloTextOf[*netip.Prefix]("inet")), null: true},
@@ -266,7 +270,7 @@ func (v Geo) reyloMembers() []reyloMember {
 // reyloComposites are the composite types this package uses, as the database it was generated on has
 // them: each one's schema and name, its fields in order, and those that hold another.
 var reyloComposites = map[string]reyloComposite{
-	"public.address":   {"public", "address", []string{"street", "zip", "moods", "at", "seen", "since", "balance", "photo", "meta", "ref", "stay", "ip", "visits", "mac", "checked"}, map[string]string{"at": "public.geo"}},
+	"public.address":   {"public", "address", []string{"street", "zip", "moods", "at", "seen", "since", "balance", "photo", "meta", "notes", "ref", "stay", "ip", "visits", "mac", "checked"}, map[string]string{"at": "public.geo"}},
 	"public.customers": {"public", "customers", []string{"id", "home", "other", "past", "moods", "wishes", "embedding", "half", "docs", "stays", "mac", "macs", "emails"}, map[string]string{"home": "public.address", "other": "public.address", "past": "public.address"}},
 	"public.geo":       {"public", "geo", []string{"lat", "lng"}, nil},
 }
@@ -423,8 +427,12 @@ func (d *reyloDocument) object(members []reyloMember) error {
 		d.WriteString(key)
 		start := d.Len()
 		err := d.value(m.value)
-		if err == nil && !m.null && string(bytes.TrimSpace(d.Bytes()[start:])) == "null" {
-			err = errors.New("null, which it takes none of")
+		if err == nil && string(bytes.TrimSpace(d.Bytes()[start:])) == "null" {
+			if !m.null {
+				err = errors.New("null, which it takes none of")
+			} else if !reyloIsNil(m.value) {
+				err = errors.New("a JSON null, which the database reads as NULL here: give nil for NULL")
+			}
 		}
 		if err != nil {
 			return fmt.Errorf("member %s: %w", m.name, err)
@@ -493,6 +501,12 @@ func (a reyloArray[T]) SetDimensions(dims []pgtype.ArrayDimension) error {
 func (a reyloArray[T]) ScanIndex(i int) any { return &(*a.dst)[i] }
 
 func (a reyloArray[T]) ScanIndexType() any { return new(T) }
+
+// reyloIsNil says whether v is a nil pointer, slice or map, or nothing at all.
+func reyloIsNil(v any) bool {
+	rv := reflect.ValueOf(v)
+	return !rv.IsValid() || (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Slice || rv.Kind() == reflect.Map) && rv.IsNil()
+}
 
 // reyloObjectOf is a composite as a row's JSON has it.
 func reyloObjectOf[T interface{ reyloMembers() []reyloMember }](v T) any {
@@ -1249,7 +1263,7 @@ func reyloWriteInterval(v pgtype.Interval) (*string, error) {
 
 // reyloWriteJSON writes a JSON document, or a null for nil.
 func reyloWriteJSON[T any](v T) (*string, error) {
-	if rv := reflect.ValueOf(v); !rv.IsValid() || (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Slice || rv.Kind() == reflect.Map) && rv.IsNil() {
+	if reyloIsNil(v) {
 		return nil, nil
 	}
 	b, err := json.Marshal(v)

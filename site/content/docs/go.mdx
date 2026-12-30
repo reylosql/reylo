@@ -118,7 +118,7 @@ Pick the generator for your database:
 
 | Generator | Databases | Runs on |
 | --- | --- | --- |
-| `go-pgx` | Postgres | pgx v5: `*pgxpool.Pool`, `*pgx.Conn`, or `pgx.Tx` |
+| `go-pgx` | Postgres | pgx v5.7 or later: `*pgxpool.Pool`, `*pgx.Conn`, or `pgx.Tx` |
 | `go-sql` | MySQL, SQLite, and SQL Server | `database/sql`: `*sql.DB`, `*sql.Tx`, or `*sql.Conn` |
 
 Put the directive in any `.go` file of the package holding your `.sql` files:

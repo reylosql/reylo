@@ -168,7 +168,7 @@ Inside a JSON document, a value uses the JSON representation its database writes
 A member of a `::row(…)` or `::rows(…)` parameter has the type a parameter of its own has, the project's `go.codecs` included, so what a statement reads goes into another's rows as it is.
 
 - **A member that may be null** is nil for NULL, and one with a `?` is left out for its column's default.
-- **A nil slice** for a member that takes no null is an empty one. Any other null there, such as an unset `pgtype.Numeric` or a JSON document that is `null`, is an error that names the row and the member, and so is text that isn't valid UTF-8.
+- **A nil slice** for a member that takes no null is an empty one. Any other null there, such as an unset `pgtype.Numeric` or a JSON document that is `null`, is an error that names the row and the member, and so is text that isn't valid UTF-8. A JSON `null` is one for a member that may be null too, since the database reads it there as NULL: give nil for that.
 - **A MySQL `datetime` or `timestamp` member** is a `string`, since only the driver knows the zone its DSN names. Set `datetime: cloud.google.com/go/civil.DateTime` to use a `civil.DateTime`.
 - **A Postgres member of a type with no Go type**, such as a range, is its text.
 

@@ -172,6 +172,7 @@ func TestRowParameterMembers(t *testing.T) {
 		{"sqlite", Codecs{}, Slot{Type: &Type{Kind: "json", Schema: []byte(`{"type":"array","items":{"type":"string"}}`)}, Optional: true}, `*[]string {name: "x", value: reyloFill(r.X), absent: r.X == nil}`},
 		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "enum", Label: "enum", Of: &Type{Kind: "string"}, Values: labels}}, `QX {name: "x", value: reyloLabel(r.X)}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "struct", Label: "public.geo", Fields: []Slot{{Name: "lat", Type: &Type{Kind: "float"}, Nullable: true}}}}, `Geo {name: "x", value: reyloObjectOf[Geo](r.X)}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_jsonb", Element: &Slot{Type: &Type{Kind: "json", Label: "jsonb"}}}}, `[]json.RawMessage {name: "x", value: reyloArg(reyloOrEmpty(r.X), reyloWriteList(reyloWriteJSON[json.RawMessage]))}`},
 		// A type with no Go type of its own goes as its text.
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "range", Label: "daterange"}}, `string {name: "x", value: r.X}`},
 	} {

@@ -481,10 +481,16 @@ func reyloInvalid(v reflect.Value) bool {
 	return false
 }
 `},
-	"reyloJSONOrNull": {imports: []string{"reflect"}, needs: []string{"reyloJSONArg"}, src: `// reyloJSONOrNull binds a value as its JSON text, or SQL NULL for a nil pointer, slice or map: an
+	"reyloIsNil": {imports: []string{"reflect"}, src: `// reyloIsNil says whether v is a nil pointer, slice or map, or nothing at all.
+func reyloIsNil(v any) bool {
+	rv := reflect.ValueOf(v)
+	return !rv.IsValid() || (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Slice || rv.Kind() == reflect.Map) && rv.IsNil()
+}
+`},
+	"reyloJSONOrNull": {needs: []string{"reyloJSONArg", "reyloIsNil"}, src: `// reyloJSONOrNull binds a value as its JSON text, or SQL NULL for a nil pointer, slice or map: an
 // untyped nil, which every driver binds as NULL.
 func reyloJSONOrNull(v any) any {
-	if rv := reflect.ValueOf(v); !rv.IsValid() || (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Slice || rv.Kind() == reflect.Map) && rv.IsNil() {
+	if reyloIsNil(v) {
 		return nil
 	}
 	return reyloJSONArg(v)
@@ -495,7 +501,7 @@ type reyloUnwritten struct{ err error }
 
 func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
 `},
-	"reyloDocument": {imports: []string{"bytes", "encoding/json", "errors", "fmt"}, needs: []string{"reyloUnwritten", "reyloReplaced"}, src: `// reyloMember is a member of a row, or a field of a composite in one, its value as JSON writes it.
+	"reyloDocument": {imports: []string{"bytes", "encoding/json", "errors", "fmt"}, needs: []string{"reyloUnwritten", "reyloReplaced", "reyloIsNil"}, src: `// reyloMember is a member of a row, or a field of a composite in one, its value as JSON writes it.
 type reyloMember struct {
 	name   string
 	value  any
@@ -578,8 +584,12 @@ func (d *reyloDocument) object(members []reyloMember) error {
 		d.WriteString(key)
 		start := d.Len()
 		err := d.value(m.value)
-		if err == nil && !m.null && string(bytes.TrimSpace(d.Bytes()[start:])) == "null" {
-			err = errors.New("null, which it takes none of")
+		if err == nil && string(bytes.TrimSpace(d.Bytes()[start:])) == "null" {
+			if !m.null {
+				err = errors.New("null, which it takes none of")
+			} else if !reyloIsNil(m.value) {
+				err = errors.New("a JSON null, which the database reads as NULL here: give nil for NULL")
+			}
 		}
 		if err != nil {
 			return fmt.Errorf("member %s: %w", m.name, err)
@@ -1160,9 +1170,9 @@ func reyloReadJSON[T any](format int16, src []byte, dst *T) error {
 	return nil
 }
 `},
-	"reyloWriteJSON": {imports: []string{"encoding/json", "reflect"}, src: `// reyloWriteJSON writes a JSON document, or a null for nil.
+	"reyloWriteJSON": {imports: []string{"encoding/json"}, needs: []string{"reyloIsNil"}, src: `// reyloWriteJSON writes a JSON document, or a null for nil.
 func reyloWriteJSON[T any](v T) (*string, error) {
-	if rv := reflect.ValueOf(v); !rv.IsValid() || (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Slice || rv.Kind() == reflect.Map) && rv.IsNil() {
+	if reyloIsNil(v) {
 		return nil, nil
 	}
 	b, err := json.Marshal(v)

@@ -79,7 +79,7 @@ func TestCustomers(t *testing.T) {
 		at := time.Date(2026, 12, 29, 10, 11, 12, 345678000, time.UTC)
 		full := pgdb.Address{
 			Street: ptr(`1 "Main", \St`), Zip: ptr("(1)"), Moods: []*pgdb.Mood{ptr(pgdb.MoodOkFine), nil, ptr(pgdb.MoodNull)}, At: &pgdb.Geo{Lat: ptr(-0.1), Lng: nil},
-			Seen: &at, Since: ptr(at.Truncate(24 * time.Hour)), Balance: numeric("-1234567890123456789.120"), Photo: []byte{0, '\\', '"', 0xff}, Meta: json.RawMessage(`{"a": "b\"\\,)"}`),
+			Seen: &at, Since: ptr(at.Truncate(24 * time.Hour)), Balance: numeric("-1234567890123456789.120"), Photo: []byte{0, '\\', '"', 0xff}, Meta: json.RawMessage(`{"a": "b\"\\,)"}`), Notes: []json.RawMessage{json.RawMessage("[1, 2]"), json.RawMessage(`["}", null]`), json.RawMessage("null"), nil},
 			Ref: ptr(guuid.New()), Stay: &pgtype.Interval{Months: 1, Days: -2, Microseconds: 3, Valid: true}, IP: ptr(netip.MustParsePrefix("10.1.2.3/8")), Visits: []*int32{ptr(int32(-1)), nil}, Mac: ptr(net.HardwareAddr{8, 0, 0x2b, 1, 2, 3}),
 		}
 		q := pgdb.InsertCustomerQuery{

@@ -220,8 +220,12 @@ func (d *reyloDocument) object(members []reyloMember) error {
 		d.WriteString(key)
 		start := d.Len()
 		err := d.value(m.value)
-		if err == nil && !m.null && string(bytes.TrimSpace(d.Bytes()[start:])) == "null" {
-			err = errors.New("null, which it takes none of")
+		if err == nil && string(bytes.TrimSpace(d.Bytes()[start:])) == "null" {
+			if !m.null {
+				err = errors.New("null, which it takes none of")
+			} else if !reyloIsNil(m.value) {
+				err = errors.New("a JSON null, which the database reads as NULL here: give nil for NULL")
+			}
 		}
 		if err != nil {
 			return fmt.Errorf("member %s: %w", m.name, err)
@@ -278,6 +282,12 @@ func reyloHex[T []byte | *[]byte](v T) any {
 		}
 	}
 	return nil
+}
+
+// reyloIsNil says whether v is a nil pointer, slice or map, or nothing at all.
+func reyloIsNil(v any) bool {
+	rv := reflect.ValueOf(v)
+	return !rv.IsValid() || (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Slice || rv.Kind() == reflect.Map) && rv.IsNil()
 }
 
 // reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.

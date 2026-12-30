@@ -180,6 +180,13 @@ func TestRowsTenant(t *testing.T) {
 	if n, err := (pgdb.MoveCustomersQuery{Moves: []pgdb.MoveCustomersMove{{ID: 7, Home: home, Past: []pgdb.Address{home}}}}).Run(ctx, tx); err != nil || n != 1 {
 		t.Fatal(n, err)
 	}
+	// A JSON null there would be read as NULL.
+	void := pgdb.Address{Meta: json.RawMessage("null")}
+	for want, move := range map[string]pgdb.MoveCustomersMove{"member home: member meta: a JSON null": {ID: 7, Home: void}, "member past: element 1: member meta: a JSON null": {ID: 7, Past: []pgdb.Address{void}}} {
+		if _, err := (pgdb.MoveCustomersQuery{Moves: []pgdb.MoveCustomersMove{move}}).Run(ctx, tx); err == nil || !strings.Contains(err.Error(), "move_customers.sql: parameter :moves: row 1: "+want) {
+			t.Errorf("%s: %v", want, err)
+		}
+	}
 	for _, at := range []string{"home", "past[1]"} {
 		var got string
 		if err := tx.QueryRow(ctx, "select row_to_json(v)::text from (select (a).street, (a).zip, ((a).at).lat, ((a).at).lng, (a).moods, (a).meta, (a).photo, (a).visits from (select "+at+" from customers) c(a)) v").Scan(&got); err != nil {
