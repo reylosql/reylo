@@ -387,7 +387,8 @@ func put(dst, v reflect.Value) error {
 	switch {
 	case v.Type().AssignableTo(dst.Type()):
 		dst.Set(v)
-	case held && v.IsNil() && pointer:
+	case held && v.IsNil() && (pointer || dst.Kind() == reflect.Slice):
+		// Nil, which a slice that takes no null stores as an empty one.
 	case held && v.IsNil():
 		return errNull
 	case held:

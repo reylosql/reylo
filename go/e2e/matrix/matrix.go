@@ -359,8 +359,12 @@ var sqlite = &Dialect{
 		if c.Kind == "declared" {
 			// Such a parameter is given as what the column holds, by a cast to it.
 			as := map[bool]string{true: "blob", false: "text"}[c.Name == "byteuuids"]
-			for i := range places {
-				places[i].Write = strings.ReplaceAll(places[i].Write, ":v", "cast(:v as "+as+")")
+			for i, p := range places {
+				given := "cast(:v as " + as + ")"
+				if p.Name == "nullable" {
+					given = ":v::nullable(" + as + ")"
+				}
+				places[i].Write = strings.ReplaceAll(p.Write, ":v", given)
 			}
 		}
 		return places
