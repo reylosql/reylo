@@ -59,6 +59,30 @@ pub(crate) fn materialized(q: &Query, views: &Views) -> Option<Query> {
     Some(copy)
 }
 
+/// Whether a query block of a query, at any depth of its FROMs, has an outer join beside a derived table, a WITH query
+/// or a view, which the server may merge onto the side the join nulls: what the hint is for.
+pub(crate) fn null_extends_merged(q: &Query, views: &Views) -> bool {
+    fn read(item: &TableWithJoins, views: &Views, found: &mut (bool, bool)) {
+        for factor in std::iter::once(&item.relation).chain(item.joins.iter().map(|j| &j.relation)) {
+            match factor {
+                TableFactor::Derived { .. } => found.1 = true,
+                TableFactor::NestedJoin { table_with_joins, .. } => read(table_with_joins, views, found),
+                TableFactor::Table { name, .. } => found.1 |= views.names(name),
+                _ => {}
+            }
+        }
+        found.0 |= item.joins.iter().any(|j| !matches!(j.join_operator, JoinOperator::Join(_) | JoinOperator::Inner(_) | JoinOperator::CrossJoin(_) | JoinOperator::StraightJoin(_)));
+    }
+    let with = q.to_string().contains("WITH ");
+    let mut any = false;
+    each_block(&mut q.clone(), &mut |select| {
+        let mut found = (false, with);
+        select.from.iter().for_each(|item| read(item, views, &mut found));
+        any |= found.0 && found.1;
+    });
+    any
+}
+
 /// Whether a query's first query block carries the hint [`materialized`] adds.
 pub fn is_materialized(q: &Query) -> bool {
     let mut body = q.body.as_ref();
@@ -692,19 +716,21 @@ fn unhidden(scope: &[Cte], own: &[Cte], text: &str) -> Option<Vec<Cte>> {
     Some(visible)
 }
 
-/// A value of a column's type, which `coalesce(column, filler)` gives the server's flag NOT NULL
-/// to: the type of the coalesce may be wider, which no flag turns on. None for a type that has no
-/// such value: JSON, whose coalesce the server flags nullable whatever its other argument, BIT,
-/// a spatial type, a vector.
+/// What a column the engine proves never NULL is written as, `{}` standing for it, for the server to flag it
+/// NOT NULL: `coalesce(column, filler)`, whose filler is a value of the column's type. The type of the coalesce
+/// may be wider, which no flag turns on. A JSON column is read as its text, since the server flags a coalesce of
+/// JSON nullable whatever its other argument. None for a type that has no such value: BIT, a spatial type, a
+/// vector.
 pub fn filler(c: &MysqlColumn) -> Option<&'static str> {
     match c.r#type {
-        0 | 1 | 2 | 3 | 8 | 9 | 13 | 246 => Some("0"),
-        4 | 5 => Some("0e0"),
-        10 | 14 => Some("DATE '2000-01-01'"),
-        7 | 12 => Some("TIMESTAMP '2000-01-01 00:00:00'"),
-        11 => Some("TIME '00:00:00'"),
-        code if crate::mysql_types::string(code) && c.charset == crate::mysql_types::BINARY => Some("X''"),
-        code if crate::mysql_types::string(code) => Some("''"),
+        0 | 1 | 2 | 3 | 8 | 9 | 13 | 246 => Some("coalesce({}, 0)"),
+        4 | 5 => Some("coalesce({}, 0e0)"),
+        10 | 14 => Some("coalesce({}, DATE '2000-01-01')"),
+        7 | 12 => Some("coalesce({}, TIMESTAMP '2000-01-01 00:00:00')"),
+        11 => Some("coalesce({}, TIME '00:00:00')"),
+        245 => Some("coalesce(concat({}, ''), '')"),
+        code if crate::mysql_types::string(code) && c.charset == crate::mysql_types::BINARY => Some("coalesce({}, X'')"),
+        code if crate::mysql_types::string(code) => Some("coalesce({}, '')"),
         _ => None,
     }
 }
@@ -720,7 +746,7 @@ pub fn wrapper(q: &Query, columns: &[(String, Option<&str>)], listed: bool) -> S
         .map(|(i, (name, filler))| {
             let read = format!("reylo_derived.reylo_{i}");
             let value = match filler {
-                Some(filler) => format!("coalesce({read}, {filler})"),
+                Some(filler) => filler.replace("{}", &read),
                 None => read,
             };
             let alias = if listed { format!("reylo_{i}") } else { format!("`{}`", name.replace('`', "``")) };
@@ -831,7 +857,7 @@ pub fn hypothesis(name: &str, columns: &[(String, Option<&str>)], anchors: &str)
         .iter()
         .enumerate()
         .map(|(i, (_, filler))| match filler {
-            Some(filler) => format!("coalesce(reylo_derived.reylo_{i}, {filler})"),
+            Some(filler) => filler.replace("{}", &format!("reylo_derived.reylo_{i}")),
             None => format!("reylo_derived.reylo_{i}"),
         })
         .collect();
@@ -848,7 +874,7 @@ pub fn read_through(name: &str, columns: &[(String, Option<&str>)]) -> String {
         .map(|(column, filler)| {
             let read = format!("{}.{}", quote(name), quote(column));
             match filler {
-                Some(filler) => format!("coalesce({read}, {filler}) AS {}", quote(column)),
+                Some(filler) => format!("{} AS {}", filler.replace("{}", &read), quote(column)),
                 None => format!("{read} AS {}", quote(column)),
             }
         })
@@ -1095,15 +1121,15 @@ mod tests {
     #[test]
     fn a_wrapper_writes_the_proven_columns_as_never_null() {
         let q = query("select id, (select count(*) from posts) as n from users");
-        let columns = [("id".to_string(), None), ("n".to_string(), Some("0"))];
+        let columns = [("id".to_string(), None), ("n".to_string(), Some("coalesce({}, 0)"))];
         assert_eq!(wrapper(&q, &columns, false), "SELECT reylo_derived.reylo_0 AS `id`, coalesce(reylo_derived.reylo_1, 0) AS `n` FROM (SELECT id, (SELECT count(*) FROM posts) AS n FROM users) AS reylo_derived (reylo_0, reylo_1)");
         assert!(wrapper(&q, &columns, true).contains("coalesce(reylo_derived.reylo_1, 0) AS reylo_1"));
         assert!(wrapper(&q, &[("a`b".to_string(), None)], false).contains("AS `a``b`"));
         let column = |r#type: u32, charset: u32| MysqlColumn { name: String::new(), r#type, flags: 0, charset, length: None, decimals: None, schema: None, org_table: None, org_name: None };
-        assert_eq!(filler(&column(8, 63)), Some("0"));
-        assert_eq!(filler(&column(253, 255)), Some("''"));
-        assert_eq!(filler(&column(252, 63)), Some("X''"));
-        assert_eq!(filler(&column(245, 63)), None);
+        assert_eq!(filler(&column(8, 63)), Some("coalesce({}, 0)"));
+        assert_eq!(filler(&column(253, 255)), Some("coalesce({}, '')"));
+        assert_eq!(filler(&column(252, 63)), Some("coalesce({}, X'')"));
+        assert_eq!(filler(&column(245, 63)), Some("coalesce(concat({}, ''), '')"));
     }
 
     #[test]
@@ -1158,7 +1184,7 @@ mod tests {
 
     #[test]
     fn a_recursive_with_query_is_read_through_its_proven_columns() {
-        let columns = [("n".to_string(), Some("0")), ("m".to_string(), None)];
+        let columns = [("n".to_string(), Some("coalesce({}, 0)")), ("m".to_string(), None)];
         assert_eq!(
             hypothesis("r", &columns, "SELECT 1, 2"),
             "`r` (`n`, `m`) AS (SELECT coalesce(reylo_derived.reylo_0, 0), reylo_derived.reylo_1 FROM (SELECT 1) AS reylo_one LEFT JOIN (SELECT 1, 2) AS reylo_derived (reylo_0, reylo_1) ON FALSE)"

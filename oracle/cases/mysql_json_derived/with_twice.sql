@@ -1,0 +1,1 @@
+with scored as (select user_id, json_object('score', score) as doc from posts), lists as (select user_id, json_arrayagg(doc) as docs from scored group by user_id) select u.id, l.docs from users u join lists l on l.user_id = u.id

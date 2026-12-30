@@ -129,18 +129,28 @@ pub fn plan_apart(q: &Query, columns: &Columns) -> Plan {
     planned(q, columns, true).unwrap_or_default()
 }
 
+/// Whether a query may aggregate with no GROUP BY, and so return its one row over no rows
+/// ([`Builder::over_no_rows`]), by the columns of the tables it reads, which `ask` gives where its text does not
+/// say whose each aggregate in it is.
+pub(crate) fn may_total(q: &Query, ask: impl FnOnce(&[String]) -> Option<Columns>) -> Option<bool> {
+    let SetExpr::Select(select) = q.body.as_ref() else { return Some(false) };
+    let may = |columns: &Columns| {
+        let mut b = Builder::over(q, select, columns, false);
+        b.over_no_rows(0, q);
+        (b.rowless.contains(&0), b.wanted)
+    };
+    Some(match may(&Columns::new()) {
+        (true, wanted) if !wanted.is_empty() => may(&ask(&wanted)?).0,
+        (may, _) => may,
+    })
+}
+
 /// A statement's plan, its select items `apart` or not.
 fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     let SetExpr::Select(select) = q.body.as_ref() else { return None };
     // A probe of a statement read materialized is read so too ([`crate::mysql_derived`]).
     let hint = if crate::mysql_derived::is_materialized(q) { crate::mysql_derived::hint() } else { String::new() };
-    let has_rows = crate::mysql_nulls::input(select).rows;
-    let top = Level { ctx: 0, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone(), tested: select.selection.clone(), given: Vec::new() };
-    // A statement that groups or aggregates keeps every expression of its select list outside an
-    // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
-    let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
-    let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), truths: Vec::new(), aggregates: Vec::new(), follows: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), split: false, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), rowless: HashSet::new(), aggregated: HashSet::new(), nulled_rows: Vec::new(), branches: crate::mysql_branches::MAX, position: Position::Column, apart, in_tuple: false, in_choice: false, place: 0 };
+    let mut b = Builder::over(q, select, columns, apart);
     b.over_no_rows(0, q);
     let mut columns = Vec::new();
     for (place, item) in select.projection.iter().enumerate() {
@@ -158,7 +168,7 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
             }
             continue;
         }
-        let kind = core(expr);
+        let kind = core(expr).or_else(|| b.guards_read(expr).then_some(Core::Choice));
         let subquery = matches!(expr, Expr::Subquery(_));
         if kind.is_none() && !subquery {
             continue;
@@ -222,11 +232,12 @@ fn names_output(item: &Expr, projection: &[SelectItem]) -> bool {
 struct Cte {
     name: String,
     columns: HashSet<String>,
+    documents: HashSet<String>,
 }
 
 /// A query's own WITH queries.
 fn with_names(q: &Query) -> Vec<Cte> {
-    q.with.iter().flat_map(|w| w.cte_tables.iter().map(|c| Cte { name: c.alias.name.value.clone(), columns: output_columns(&c.query, &c.alias.columns) })).collect()
+    q.with.iter().flat_map(|w| w.cte_tables.iter().map(|c| Cte { name: c.alias.name.value.clone(), columns: output_columns(&c.query, &c.alias.columns), documents: output_documents(&c.query, &c.alias.columns) })).collect()
 }
 
 /// The names, in lower case, of the columns of a derived table or a WITH query that are certain:
@@ -259,6 +270,37 @@ pub(crate) fn output_columns(q: &Query, list: &[ast::TableAliasColumnDef]) -> Ha
         .collect()
 }
 
+/// Of those of a query with one select list ([`output_columns`]), the ones whose item writes a document whatever
+/// it reads, so that MySQL types the column as JSON.
+fn output_documents(q: &Query, list: &[ast::TableAliasColumnDef]) -> HashSet<String> {
+    let SetExpr::Select(select) = q.body.as_ref() else { return HashSet::new() };
+    let writes = |item: &SelectItem| match item {
+        SelectItem::ExprWithAlias { expr, alias } if writes_json(expr) => Some(alias.value.to_ascii_lowercase()),
+        _ => None,
+    };
+    if list.is_empty() {
+        return select.projection.iter().filter_map(writes).collect();
+    }
+    // A wildcard moves the items after it.
+    if select.projection.len() != list.len() {
+        return HashSet::new();
+    }
+    list.iter().zip(&select.projection).filter(|(_, item)| writes(item).is_some()).map(|(c, _)| c.name.value.to_ascii_lowercase()).collect()
+}
+
+/// Whether an expression is a constructor's document, or a guard around one whose every value is JSON: with a text
+/// among them, MySQL types the whole as text.
+fn writes_json(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(inner) => writes_json(inner),
+        Expr::Subquery(q) => single_projection(q).is_some_and(writes_json),
+        Expr::Function(f) if matches!(name(f).as_str(), "coalesce" | "ifnull") => {
+            args(f).is_some_and(|args| !args.iter().all(|arg| is_null(arg)) && args.iter().all(|arg| is_null(arg) || empty_value(arg).is_some() || writes_json(arg)))
+        }
+        _ => matches!(core(e), Some(Core::Constructor | Core::Tuple)),
+    }
+}
+
 /// Where the columns of a table in a FROM are known.
 enum Source {
     /// The catalog's table of this name.
@@ -276,6 +318,8 @@ struct FromTable {
     /// Whether its rows may hold a value read of a query around the FROM's, as a derived table's or a
     /// subquery's WITH query's may.
     computed: bool,
+    /// Its columns that are documents its query writes ([`output_documents`]).
+    documents: HashSet<String>,
 }
 
 /// Whether a FROM has a column ([`Builder::holds`]).
@@ -695,7 +739,18 @@ struct Mark {
     leaves: [usize; 4],
 }
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
+    /// Where a statement's plan starts, its select items `apart` or not ([`plan_apart`]).
+    fn over(q: &Query, select: &ast::Select, columns: &'a Columns, apart: bool) -> Builder<'a> {
+        let has_rows = crate::mysql_nulls::input(select).rows;
+        let top = Level { ctx: 0, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone(), tested: select.selection.clone(), given: Vec::new() };
+        // A statement that groups or aggregates keeps every expression of its select list outside an
+        // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
+        let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
+        let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
+        Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), truths: Vec::new(), aggregates: Vec::new(), follows: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), split: false, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), rowless: HashSet::new(), aggregated: HashSet::new(), nulled_rows: Vec::new(), branches: crate::mysql_branches::MAX, position: Position::Column, apart, in_tuple: false, in_choice: false, place: 0 }
+    }
+
     /// Whether an aggregate call in the select list of a subquery over `from` is that subquery's
     /// own, for certain. An aggregate belongs to the innermost query one of the columns it reads
     /// comes from, so one over columns of an outer query alone is that query's, and the subquery
@@ -816,6 +871,7 @@ impl Builder<'_> {
                     // The statement's own WITH queries have no query around them.
                     let outermost = self.stack[0].with.as_ref().map_or(0, |w| w.cte_tables.len());
                     let mut computed = listed;
+                    let mut documents = HashSet::new();
                     let source = match (&table, &database) {
                         (Some(_), _) if listed => Source::Unknown,
                         // A table of a database the statement names, which no WITH query hides.
@@ -826,6 +882,7 @@ impl Builder<'_> {
                         (Some(t), None) => match crate::mysql_names::with_query(self.ctes.iter().map(|c| c.name.as_str()), t) {
                             crate::mysql_names::Reads::With(at) if !self.rebound.has(t) => {
                                 computed = at >= outermost;
+                                documents = self.ctes[at].documents.clone();
                                 Source::Columns(self.ctes[at].columns.clone())
                             }
                             crate::mysql_names::Reads::With(_) | crate::mysql_names::Reads::Unknown => {
@@ -837,16 +894,16 @@ impl Builder<'_> {
                         (None, _) => Source::Unknown,
                     };
                     if let Some(qualifier) = alias.as_ref().map(|a| a.name.value.clone()).or(table) {
-                        items.push(FromTable { qualifier, source, computed });
+                        items.push(FromTable { qualifier, source, computed, documents });
                     }
                 }
                 // A derived table's columns are the ones its select list names.
                 TableFactor::Derived { subquery, alias: Some(alias), .. } => {
                     let source = Source::Columns(output_columns(subquery, &alias.columns));
-                    items.push(FromTable { qualifier: alias.name.value.clone(), source, computed: !crate::mysql::uncorrelated(subquery, self.columns) });
+                    items.push(FromTable { qualifier: alias.name.value.clone(), source, computed: !crate::mysql::uncorrelated(subquery, self.columns), documents: output_documents(subquery, &alias.columns) });
                 }
                 // Over a NULL document `json_table` has no rows, so each it has is of one that is there.
-                TableFactor::JsonTable { alias: Some(alias), .. } => items.push(FromTable { qualifier: alias.name.value.clone(), source: Source::Unknown, computed: false }),
+                TableFactor::JsonTable { alias: Some(alias), .. } => items.push(FromTable { qualifier: alias.name.value.clone(), source: Source::Unknown, computed: false, documents: HashSet::new() }),
                 TableFactor::NestedJoin { table_with_joins, alias: None } => {
                     factors.push(&table_with_joins.relation);
                     factors.extend(table_with_joins.joins.iter().map(|j| &j.relation));
@@ -991,7 +1048,7 @@ impl Builder<'_> {
                         // A NULL before the first value is no value.
                         let nulls = args.iter().take_while(|a| is_null(a)).count();
                         let Some((first, rest)) = args[nulls..].split_first() else { return self.leaf(e) };
-                        let Some(kind) = core(first) else { return self.leaf(e) };
+                        let Some(kind) = core(first) else { return self.guarded_read(e, first, rest, nulls > 0).unwrap_or_else(|| self.leaf(e)) };
                         // A first value that is a constructor only for the choices in it, or after a
                         // NULL, leaves the whole one value, as any other first value does, unless it
                         // builds, and where it may be NULL, unless what follows it builds too.
@@ -1355,6 +1412,42 @@ impl Builder<'_> {
         });
         self.in_choice = around;
         shape
+    }
+
+    /// `coalesce(d.x, …)` where `x` is a document the query of a derived table or a WITH query writes, as one a
+    /// left join leaves NULL is: that document, which its own query types ([`crate::mysql_labels`]), or the first
+    /// of the values after it, each of which builds JSON.
+    fn guarded_read(&mut self, e: &Expr, first: &Expr, rest: &[&Expr], after_null: bool) -> Option<Shape> {
+        if after_null || rest.is_empty() || !self.reads_document(first) {
+            return None;
+        }
+        let split = self.branches_split(e);
+        self.attempt(|b| {
+            let shape = b.walk_split(first, split);
+            b.coalesced(&shape, rest, split)
+        })
+    }
+
+    /// Whether an expression is a guard [`Builder::guarded_read`] may read.
+    fn guards_read(&mut self, e: &Expr) -> bool {
+        match e {
+            Expr::Nested(inner) => self.guards_read(inner),
+            Expr::Function(f) if matches!(name(f).as_str(), "coalesce" | "ifnull") => args(f).is_some_and(|args| matches!(args.as_slice(), [first, _, ..] if self.reads_document(first))),
+            _ => false,
+        }
+    }
+
+    /// Whether an expression is a column of a table where the walk stands that is a document the table's query
+    /// writes ([`FromTable::documents`]).
+    fn reads_document(&mut self, e: &Expr) -> bool {
+        let tables = self.tables(&self.stack[self.stack.len() - 1].from.clone());
+        let writes = |t: &FromTable, name: &ast::Ident| t.documents.contains(&name.value.to_ascii_lowercase());
+        match e {
+            Expr::Nested(inner) => self.reads_document(inner),
+            Expr::Identifier(name) => tables.iter().any(|t| writes(t, name)),
+            Expr::CompoundIdentifier(parts) => matches!(parts.as_slice(), [of, name] if tables.iter().any(|t| t.qualifier == of.value && writes(t, name))),
+            _ => false,
+        }
     }
 
     /// `walk` where each of `given` is TRUE of the row the walk reads.
