@@ -1,18 +1,12 @@
 # What the generated Go refuses of mysql's types: the codecs, the type, the value (* where no code is written for
 # the type) and the places, with the modes where only some refuse it. Every other value comes back exactly.
-defaults | bigint | -9223372036854775808 | compared(another type)
-defaults | bigint | 9223372036854775807 | compared(another type)
 defaults | bit1 | * | compared(write)
 defaults | bit12 | * | compared(write)
 defaults | bit64 | * | compared(write)
 defaults | point | * | row(write) rows(write)
-defaults | ubigint | 18446744073709551615 | compared(another type)
 defaults | vector | * | json
-library | bigint | -9223372036854775808 | compared(another type)
-library | bigint | 9223372036854775807 | compared(another type)
 library | bit1 | * | compared(write)
 library | bit12 | * | compared(write)
 library | bit64 | * | compared(write)
 library | point | * | row(write) rows(write)
-library | ubigint | 18446744073709551615 | compared(another type)
 library | vector | * | json
