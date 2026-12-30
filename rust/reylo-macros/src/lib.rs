@@ -129,11 +129,8 @@ fn migrations() -> syn::Result<TokenStream2> {
     }
     let lock = included(home.join("reylo.lock"));
     // A schema the project file declares is held by the commands of development and CI, and a deploy
-    // runs none of its commands; one source of the schema, as every command holds it to.
-    let schema = if embedded::declares_schema(&project).map_err(|e| syn::Error::new(span, e))? {
-        if home.join("schema.sql").is_file() {
-            return Err(syn::Error::new(span, format!(".reylo.yaml sets migrate.schema, and {shown}/schema.sql is here too: the schema is declared in one place, so delete {shown}/schema.sql, or take migrate.schema out of .reylo.yaml")));
-        }
+    // runs none of its commands.
+    let schema = if embedded::declares_schema(&project, &home).map_err(|e| syn::Error::new(span, e))? {
         quote!(::core::option::Option::None)
     } else {
         included(home.join("schema.sql"))
