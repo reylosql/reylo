@@ -393,7 +393,7 @@ Codecs reject values their type can't hold. The error names the column:
 - With big.js, a `numeric` can't be `NaN` or infinite.
 - GeoJSON rejects geometries with M coordinates or curves.
 
-Parameters take the codec's type too. Codecs also apply to nested values, such as array elements or a row value's fields.
+Parameters take the codec's type too. A time finer than the database keeps, such as `Temporal.Now.instant()`, is cut to its precision. Codecs also apply to nested values, such as array elements or a row value's fields.
 
 Inside JSON your query builds, decimals, dates, and times use their codecs. To keep one field a string, cast it to text:
 
@@ -504,7 +504,7 @@ Combine hand-written and generated SQL files:
 ```yaml
 migrate:
   # a hand-written file plus one a generator writes
-  schema: $(cat schema/tables.sql schema/melange.generated.sql)
+  schema: $(cat reylo/schema.sql reylo/melange.generated.sql)
 ```
 
 Mix inline SQL with command output:
@@ -522,7 +522,7 @@ How `migrate.schema` behaves across commands:
 
 - **Schema commands.** Every command that reads `schema.sql` runs this command instead. The lockfile has a checksum of its output, to catch unmigrated changes.
 - **Deploys stay standalone.** Running `reylo migrate deploy` or bundled migrations never runs the command. Running `deploy --dry-run` does, so install what the command needs in CI.
-- **One schema source.** Don't keep a `reylo/schema.sql` too. Every command refuses to run with both. With the key set, `reylo migrate init` writes `init.sql` and the lockfile, but no `schema.sql`.
+- **No stray `schema.sql`.** Every command refuses a `reylo/schema.sql` that `migrate.schema` doesn't name. With the key set, `reylo migrate init` writes `init.sql` and the lockfile, but no `schema.sql`.
 - **Errors and empty output.** It's an error if the command fails or prints nothing. This catches tools like `prisma migrate diff` when they exit 0 with empty output.
 - **Watch mode.** With `reylo db push --watch`, the command runs again when any file changes, unless Git ignores it.
 

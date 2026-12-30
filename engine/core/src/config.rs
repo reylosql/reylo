@@ -443,7 +443,18 @@ fn error(text: &str, start: usize, message: &str) -> ConfigError {
     } else {
         crate::codecs::only(message).unwrap_or(message).to_string()
     };
-    ConfigError { message, start, end, unset: None }
+    ConfigError { message: in_yaml(message), start, end, unset: None }
+}
+
+/// The message with what the file takes in place of the Rust type serde names, which a project never
+/// sees: a struct is read from a mapping, and an enum from one of its names.
+fn in_yaml(message: String) -> String {
+    for (rust, yaml) in [(", expected struct ", "a mapping"), (", expected enum ", "a string")] {
+        if let Some((found, _)) = message.split_once(rust) {
+            return format!("{found}, expected {yaml}");
+        }
+    }
+    message
 }
 
 /// What a key that isn't text says when its value needs a variable nothing sets; the variables are
@@ -1029,6 +1040,16 @@ mod tests {
         assert_eq!((p.js.codecs.vector, p.js.codecs.inet, p.js.codecs.zoned_datetime), (Some(VectorCodec::Array), Some(InetCodec::String), Some(ZonedDateTimeCodec::Temporal)));
         let e = parse("js:\n  codecs:\n    vector: Float32Array\n").unwrap_err();
         assert!(e.message.contains("unknown variant `Float32Array`, expected `Array` or `TypedArray`"), "{}", e.message);
+        // A value of the wrong kind is told what the file takes, never the Rust type it is read as.
+        for (text, says) in [
+            ("js:\n  codecs:\n    date: 5\n", "js.codecs.date: invalid type: integer `5`, expected a string"),
+            ("go:\n  codecs:\n    uuid: [a]\n", "go.codecs.uuid: invalid type: sequence, expected a string"),
+            ("js: 5\n", "js: invalid type: integer `5`, expected a mapping"),
+            ("rust:\n  codecs: jiff\n", "rust.codecs: invalid type: string \"jiff\", expected a mapping"),
+        ] {
+            let e = parse(text).unwrap_err();
+            assert_eq!(e.message, says, "{text}");
+        }
         let e = parse("js:\n  codecs:\n    decimal: Decimal\n").unwrap_err();
         assert!(e.message.contains("unknown variant `Decimal`, expected one of `string`, `number`, `decimal.js`, `bignumber.js`, `big.js`"), "{}", e.message);
         let e = parse("js:\n  codecs:\n    instant: Date\n").unwrap_err();
@@ -1046,7 +1067,7 @@ mod tests {
 
     #[test]
     fn a_kind_a_language_has_one_type_for_is_refused_by_name() {
-        for (language, kind, says) in [("js", "uuid", "a UUID is always a `string` in TypeScript"), ("go", "geometry", "a geometry has no Go type yet"), ("go", "zoned_datetime", "is always a `time.Time` in Go"), ("rust", "bytes", "binary data is always a `Vec<u8>` in Rust")] {
+        for (language, kind, says) in [("js", "uuid", "a UUID is always a `string` in TypeScript"), ("go", "geometry", "a geometry is always its database's own bytes in Go"), ("go", "zoned_datetime", "is always a `time.Time` in Go"), ("rust", "bytes", "binary data is always a `Vec<u8>` in Rust")] {
             let text = format!("{language}:\n  codecs:\n    {kind}: string\n");
             let e = parse(&text).unwrap_err();
             assert!(e.message.contains(says) && !e.message.contains("unknown field"), "{}", e.message);

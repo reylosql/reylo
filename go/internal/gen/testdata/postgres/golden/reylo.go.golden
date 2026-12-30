@@ -479,6 +479,27 @@ func reyloByName(columns, names []string, targets []any, skip any) ([]any, error
 	return placed, nil
 }
 
+var reyloClockForm = regexp.MustCompile("^([0-9]{2}:[0-9]{2})(?:(:[0-9]{2})([.][0-9]+)?)?(Z|[+-][0-9]{2}(?::?[0-9]{2}(?::[0-9]{2})?)?)?$")
+
+// reyloClock is a time of day's text as the database is given it, with an offset or with none. Another form is
+// an error, since a database takes some for another time: it passes over an offset where it keeps none, and
+// takes 10:11.5 for minutes and seconds. The fraction is cut to digits, the most the database holds, which
+// rounds a longer one, 23:59:59.9999999 up to 24:00:00.
+func reyloClock(text string, offset bool, digits int) (string, error) {
+	m := reyloClockForm.FindStringSubmatch(text)
+	if m == nil || (m[4] != "") != offset {
+		form := "10:11:12.5"
+		if offset {
+			form += "+02:00"
+		}
+		return "", fmt.Errorf("reylo: %q is no time of day's text, as %s is", text, form)
+	}
+	if len(m[3]) > digits+1 {
+		m[3] = m[3][:digits+1]
+	}
+	return m[1] + m[2] + m[3] + m[4], nil
+}
+
 // reyloMember is a member of a row, or a field of a composite in one, its value as JSON writes it.
 type reyloMember struct {
 	name   string
@@ -663,6 +684,30 @@ func reyloJSONArg(v any) any {
 	return string(b)
 }
 
+// reyloMoney checks, before each statement that passes money, that Postgres reads it as it is written here. It
+// does so in the session's lc_monetary, where 1234.50 can be another amount.
+type reyloMoney struct{ next pgx.QueryRewriter }
+
+func (m reyloMoney) RewriteQuery(ctx context.Context, conn *pgx.Conn, sql string, args []any) (string, []any, error) {
+	if conn != nil {
+		rows, err := conn.Query(ctx, "select 1234.50::numeric::money::text")
+		if err != nil {
+			return "", nil, err
+		}
+		written, err := pgx.CollectExactlyOneRow(rows, pgx.RowTo[string])
+		if err != nil {
+			return "", nil, err
+		}
+		if written != "$1,234.50" {
+			return "", nil, fmt.Errorf("reylo: this session writes 1234.50 as %q in money, not the C locale's $1,234.50, and could store a parameter as another amount: set lc_monetary = 'C' on the session, the role or the database, or cast the parameter to numeric in the statement", written)
+		}
+	}
+	if m.next == nil {
+		return sql, args, nil
+	}
+	return m.next.RewriteQuery(ctx, conn, sql, args)
+}
+
 // reyloObjectOf is a composite as a row's JSON has it.
 func reyloObjectOf[T interface{ reyloMembers() []reyloMember }](v T) any {
 	return reyloObject(v.reyloMembers())
@@ -821,6 +866,24 @@ func reyloElements(format int16, src []byte) (elements [][]byte, err error) {
 		}
 	}
 	return elements, nil
+}
+
+// reyloMoneyText is how Postgres writes money in the C locale, and in those that write it alike, as en_US.
+// Another has another symbol, separators and number of digits, and would read as another amount.
+var reyloMoneyText = regexp.MustCompile("^(-?)[$]([0-9]{1,3}(?:,[0-9]{3})*)([.][0-9]{2})$")
+
+// reyloReadMoney reads money as a decimal, through read.
+func reyloReadMoney[T any](read func(int16, []byte, *T) error) func(int16, []byte, *T) error {
+	return func(format int16, src []byte, dst *T) error {
+		if src == nil {
+			return read(pgtype.TextFormatCode, nil, dst)
+		}
+		m := reyloMoneyText.FindStringSubmatch(string(src))
+		if m == nil {
+			return fmt.Errorf("reylo: the database wrote money as %q, which is not the C locale's form ($1,234.56): set lc_monetary = 'C' on the session, the role or the database, or cast it to numeric in the statement", src)
+		}
+		return read(pgtype.TextFormatCode, []byte(m[1]+strings.ReplaceAll(m[2], ",", "")+m[3]), dst)
+	}
 }
 
 // reyloReader reads the field of a composite that has its name.
@@ -1412,6 +1475,14 @@ func reyloWallClockArg[T time.Time | *time.Time](v T) any {
 	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
 }
 
+// reyloWriteClock writes a time of day's text.
+func reyloWriteClock(offset bool) func(string) (*string, error) {
+	return func(v string) (*string, error) {
+		s, err := reyloClock(v, offset, 6)
+		return &s, err
+	}
+}
+
 // reyloWriteComposite writes a value of a generated composite type.
 func reyloWriteComposite[T interface{ reyloWrite() (*string, error) }](v T) (*string, error) {
 	return v.reyloWrite()
@@ -1457,6 +1528,93 @@ func reyloWriteList[T any](write func(T) (*string, error)) func([]T) (*string, e
 			texts[i] = s
 		}
 		return reyloTextOf[[]*string]("_text")(texts)
+	}
+}
+
+// reyloCents is a number money holds: Postgres would round one finer than a cent, and reads no digits as 0.
+var reyloCents = regexp.MustCompile("^[+-]?(?:[0-9]+(?:[.][0-9]{0,2}0*)?|[.][0-9]{1,2}0*)$")
+
+// reyloWriteMoney writes a decimal as money, through write.
+func reyloWriteMoney[T any](write func(T) (*string, error)) func(T) (*string, error) {
+	return func(v T) (*string, error) {
+		s, err := write(v)
+		if err != nil || s == nil {
+			return s, err
+		}
+		if !reyloCents.MatchString(*s) {
+			return nil, fmt.Errorf("reylo: money can't hold %q", *s)
+		}
+		return s, nil
+	}
+}
+
+// reyloWriteMultirange writes a multirange, each bound of each range through write, or a null for nil.
+func reyloWriteMultirange[T any](write func(T) (*string, error)) func(pgtype.Multirange[pgtype.Range[T]]) (*string, error) {
+	return func(v pgtype.Multirange[pgtype.Range[T]]) (*string, error) {
+		if v == nil {
+			return nil, nil
+		}
+		texts := make([]string, len(v))
+		for i, r := range v {
+			s, err := reyloWriteRange(write)(r)
+			if err == nil && s == nil {
+				err = errors.New("reylo: a multirange holds no null range: set Valid on each")
+			}
+			if err != nil {
+				return nil, err
+			}
+			texts[i] = *s
+		}
+		s := "{" + strings.Join(texts, ",") + "}"
+		return &s, nil
+	}
+}
+
+// reyloWriteRange writes a range, each bound through write.
+func reyloWriteRange[T any](write func(T) (*string, error)) func(pgtype.Range[T]) (*string, error) {
+	bound := func(v T, kind pgtype.BoundType, open, closed string) (string, error) {
+		switch kind {
+		case pgtype.Unbounded:
+			return open, nil
+		case pgtype.Inclusive:
+			open = closed
+		case pgtype.Exclusive:
+		default:
+			return "", errors.New("reylo: a range's bound has no type: give it pgtype.Inclusive, Exclusive or Unbounded")
+		}
+		s, err := write(v)
+		if err == nil && s == nil {
+			err = errors.New("reylo: a range's bound is null: give it the type pgtype.Unbounded for none")
+		}
+		if err != nil {
+			return "", err
+		}
+		quoted := "\"" + strings.NewReplacer("\\", "\\\\", "\"", "\\\"").Replace(*s) + "\""
+		if open == "(" || open == "[" {
+			return open + quoted, nil
+		}
+		return quoted + open, nil
+	}
+	return func(v pgtype.Range[T]) (*string, error) {
+		s := "empty"
+		if !v.Valid {
+			if v.LowerType != 0 || v.UpperType != 0 {
+				return nil, errors.New("reylo: a range with bounds isn't Valid: set it, or leave the bounds out for a null")
+			}
+			return nil, nil
+		}
+		if v.LowerType != pgtype.Empty {
+			lower, err := bound(v.Lower, v.LowerType, "(", "[")
+			if err != nil {
+				return nil, err
+			}
+			upper, err := bound(v.Upper, v.UpperType, ")", "]")
+			if err != nil {
+				return nil, err
+			}
+			s = fmt.Sprintf("%s,%s", lower, upper)
+		}
+		return &s, nil
 	}
 }
 

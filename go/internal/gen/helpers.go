@@ -395,7 +395,7 @@ func reyloMySQLTimeArg[T time.Duration | *time.Duration](v T) any {
 	if d < 0 {
 		sign, d = "-", -d
 	}
-	d = d.Round(time.Microsecond)
+	d = d.Truncate(time.Microsecond)
 	return fmt.Sprintf("%s%d:%02d:%02d.%06d", sign, d/time.Hour, d/time.Minute%60, d/time.Second%60, d%time.Second/time.Microsecond)
 }
 `},
@@ -762,11 +762,16 @@ func reyloMicros[T time.Time | *time.Time](v T) any {
 	return nil
 }
 `},
-	"reyloParseDate": {imports: []string{"time"}, needs: []string{"reyloParseTime"}, src: `// reyloParseDate reads a date, at midnight in UTC. The driver may give it at midnight in another zone, or an
-// hour to either side of it where daylight saving skips that midnight.
+	"reyloDay": {imports: []string{"time"}, src: `// reyloDay is the day of a date the driver gives, at midnight in UTC. The driver may give it at midnight in
+// another zone, or an hour to either side of it where daylight saving skips that midnight.
+func reyloDay(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+12, 0, 0, 0, time.UTC).Truncate(24 * time.Hour)
+}
+`},
+	"reyloParseDate": {imports: []string{"time"}, needs: []string{"reyloParseTime", "reyloDay"}, src: `// reyloParseDate reads a date, at midnight in UTC.
 func reyloParseDate(src any) (time.Time, error) {
 	t, err := reyloParseTime(src)
-	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+12, 0, 0, 0, time.UTC).Truncate(24 * time.Hour), err
+	return reyloDay(t), err
 }
 `},
 	"reyloParseCivilDate": {imports: []string{civilPath}, needs: []string{"reyloParseDate"}, src: `// reyloParseCivilDate reads a date.
@@ -1243,6 +1248,264 @@ func reyloReadClock(format int16, src []byte, dst *string) error {
 		*dst += strings.TrimRight(fmt.Sprintf(".%06d", at%1e6), "0")
 	}
 	return nil
+}
+`},
+	"reyloClock": {imports: []string{"fmt", "regexp"}, src: `var reyloClockForm = regexp.MustCompile("^([0-9]{2}:[0-9]{2})(?:(:[0-9]{2})([.][0-9]+)?)?(Z|[+-][0-9]{2}(?::?[0-9]{2}(?::[0-9]{2})?)?)?$")
+
+// reyloClock is a time of day's text as the database is given it, with an offset or with none. Another form is
+// an error, since a database takes some for another time: it passes over an offset where it keeps none, and
+// takes 10:11.5 for minutes and seconds. The fraction is cut to digits, the most the database holds, which
+// rounds a longer one, 23:59:59.9999999 up to 24:00:00.
+func reyloClock(text string, offset bool, digits int) (string, error) {
+	m := reyloClockForm.FindStringSubmatch(text)
+	if m == nil || (m[4] != "") != offset {
+		form := "10:11:12.5"
+		if offset {
+			form += "+02:00"
+		}
+		return "", fmt.Errorf("reylo: %q is no time of day's text, as %s is", text, form)
+	}
+	if len(m[3]) > digits+1 {
+		m[3] = m[3][:digits+1]
+	}
+	return m[1] + m[2] + m[3] + m[4], nil
+}
+`},
+	"reyloWriteClock": {needs: []string{"reyloClock"}, src: `// reyloWriteClock writes a time of day's text.
+func reyloWriteClock(offset bool) func(string) (*string, error) {
+	return func(v string) (*string, error) {
+		s, err := reyloClock(v, offset, 6)
+		return &s, err
+	}
+}
+`},
+	"reyloClockArg": {needs: []string{"reyloClock", "reyloUnwritten"}, src: `// reyloClockArg binds a time of day's text for SQL Server, or nil for a nil pointer.
+func reyloClockArg(v *string) any {
+	if v == nil {
+		return nil
+	}
+	s, err := reyloClock(*v, false, 7)
+	if err != nil {
+		return reyloUnwritten{err}
+	}
+	return s
+}
+`},
+	"reyloReadMoney": {imports: []string{"fmt", "regexp", "strings", pgtypePath}, src: `// reyloMoneyText is how Postgres writes money in the C locale, and in those that write it alike, as en_US.
+// Another has another symbol, separators and number of digits, and would read as another amount.
+var reyloMoneyText = regexp.MustCompile("^(-?)[$]([0-9]{1,3}(?:,[0-9]{3})*)([.][0-9]{2})$")
+
+// reyloReadMoney reads money as a decimal, through read.
+func reyloReadMoney[T any](read func(int16, []byte, *T) error) func(int16, []byte, *T) error {
+	return func(format int16, src []byte, dst *T) error {
+		if src == nil {
+			return read(pgtype.TextFormatCode, nil, dst)
+		}
+		m := reyloMoneyText.FindStringSubmatch(string(src))
+		if m == nil {
+			return fmt.Errorf("reylo: the database wrote money as %q, which is not the C locale's form ($1,234.56): set lc_monetary = 'C' on the session, the role or the database, or cast it to numeric in the statement", src)
+		}
+		return read(pgtype.TextFormatCode, []byte(m[1]+strings.ReplaceAll(m[2], ",", "")+m[3]), dst)
+	}
+}
+`},
+	"reyloWriteMoney": {imports: []string{"fmt", "regexp"}, src: `// reyloCents is a number money holds: Postgres would round one finer than a cent, and reads no digits as 0.
+var reyloCents = regexp.MustCompile("^[+-]?(?:[0-9]+(?:[.][0-9]{0,2}0*)?|[.][0-9]{1,2}0*)$")
+
+// reyloWriteMoney writes a decimal as money, through write.
+func reyloWriteMoney[T any](write func(T) (*string, error)) func(T) (*string, error) {
+	return func(v T) (*string, error) {
+		s, err := write(v)
+		if err != nil || s == nil {
+			return s, err
+		}
+		if !reyloCents.MatchString(*s) {
+			return nil, fmt.Errorf("reylo: money can't hold %q", *s)
+		}
+		return s, nil
+	}
+}
+`},
+	"reyloReadGeometry": {imports: []string{"encoding/hex", "bytes", pgtypePath}, src: `// reyloReadGeometry reads a geometry as PostGIS sends it, its EWKB, nil for a null.
+func reyloReadGeometry(format int16, src []byte, dst *[]byte) (err error) {
+	switch {
+	case src == nil:
+		*dst = nil
+	case format == pgtype.BinaryFormatCode:
+		*dst = bytes.Clone(src)
+	default:
+		*dst, err = hex.DecodeString(string(src))
+	}
+	return err
+}
+`},
+	"reyloWriteGeometry": {imports: []string{"encoding/hex"}, src: `// reyloWriteGeometry writes a geometry's EWKB, or a null for nil.
+func reyloWriteGeometry(v []byte) (*string, error) {
+	if v == nil {
+		return nil, nil
+	}
+	s := hex.EncodeToString(v)
+	return &s, nil
+}
+`},
+	"reyloReadColons": {imports: []string{"errors", "fmt", "strings", pgtypePath}, needs: []string{"reyloReadList"}, src: `// reyloReadColons reads an array of a type whose elements' text needs no quotes, with a colon between them, as
+// PostGIS writes one.
+func reyloReadColons[T any](read func(int16, []byte, *T) error) func(int16, []byte, *[]T) error {
+	return func(format int16, src []byte, dst *[]T) error {
+		if format == pgtype.BinaryFormatCode || src == nil || string(src) == "{}" {
+			return reyloReadList(read)(format, src, dst)
+		}
+		if strings.HasPrefix(string(src), "{{") || strings.HasPrefix(string(src), "[") {
+			return errors.New("reylo: the array has two dimensions or a lower bound of its own, where its Go type has neither")
+		}
+		texts := strings.Split(strings.Trim(string(src), "{}"), ":")
+		list := make([]T, len(texts))
+		for i, text := range texts {
+			element := []byte(text)
+			if text == "NULL" {
+				element = nil
+			}
+			if err := read(format, element, &list[i]); err != nil {
+				return fmt.Errorf("element %d: %w", i+1, err)
+			}
+		}
+		*dst = list
+		return nil
+	}
+}
+`},
+	"reyloWriteColons": {imports: []string{"fmt", "strings"}, src: `// reyloWriteColons writes such an array, or a null for a nil slice.
+func reyloWriteColons[T any](write func(T) (*string, error)) func([]T) (*string, error) {
+	return func(list []T) (*string, error) {
+		if list == nil {
+			return nil, nil
+		}
+		texts := make([]string, len(list))
+		for i, v := range list {
+			text, err := write(v)
+			if err != nil {
+				return nil, fmt.Errorf("element %d: %w", i+1, err)
+			}
+			if texts[i] = "NULL"; text != nil {
+				texts[i] = *text
+			}
+		}
+		s := "{" + strings.Join(texts, ":") + "}"
+		return &s, nil
+	}
+}
+`},
+	"reyloMoney": {imports: []string{"context", "fmt", "github.com/jackc/pgx/v5"}, src: `// reyloMoney checks, before each statement that passes money, that Postgres reads it as it is written here. It
+// does so in the session's lc_monetary, where 1234.50 can be another amount.
+type reyloMoney struct{ next pgx.QueryRewriter }
+
+func (m reyloMoney) RewriteQuery(ctx context.Context, conn *pgx.Conn, sql string, args []any) (string, []any, error) {
+	if conn != nil {
+		rows, err := conn.Query(ctx, "select 1234.50::numeric::money::text")
+		if err != nil {
+			return "", nil, err
+		}
+		written, err := pgx.CollectExactlyOneRow(rows, pgx.RowTo[string])
+		if err != nil {
+			return "", nil, err
+		}
+		if written != "$1,234.50" {
+			return "", nil, fmt.Errorf("reylo: this session writes 1234.50 as %q in money, not the C locale's $1,234.50, and could store a parameter as another amount: set lc_monetary = 'C' on the session, the role or the database, or cast the parameter to numeric in the statement", written)
+		}
+	}
+	if m.next == nil {
+		return sql, args, nil
+	}
+	return m.next.RewriteQuery(ctx, conn, sql, args)
+}
+`},
+	"reyloWriteRange": {imports: []string{"errors", "fmt", "strings", pgtypePath}, src: `// reyloWriteRange writes a range, each bound through write.
+func reyloWriteRange[T any](write func(T) (*string, error)) func(pgtype.Range[T]) (*string, error) {
+	bound := func(v T, kind pgtype.BoundType, open, closed string) (string, error) {
+		switch kind {
+		case pgtype.Unbounded:
+			return open, nil
+		case pgtype.Inclusive:
+			open = closed
+		case pgtype.Exclusive:
+		default:
+			return "", errors.New("reylo: a range's bound has no type: give it pgtype.Inclusive, Exclusive or Unbounded")
+		}
+		s, err := write(v)
+		if err == nil && s == nil {
+			err = errors.New("reylo: a range's bound is null: give it the type pgtype.Unbounded for none")
+		}
+		if err != nil {
+			return "", err
+		}
+		quoted := "\"" + strings.NewReplacer("\\", "\\\\", "\"", "\\\"").Replace(*s) + "\""
+		if open == "(" || open == "[" {
+			return open + quoted, nil
+		}
+		return quoted + open, nil
+	}
+	return func(v pgtype.Range[T]) (*string, error) {
+		s := "empty"
+		if !v.Valid {
+			if v.LowerType != 0 || v.UpperType != 0 {
+				return nil, errors.New("reylo: a range with bounds isn't Valid: set it, or leave the bounds out for a null")
+			}
+			return nil, nil
+		}
+		if v.LowerType != pgtype.Empty {
+			lower, err := bound(v.Lower, v.LowerType, "(", "[")
+			if err != nil {
+				return nil, err
+			}
+			upper, err := bound(v.Upper, v.UpperType, ")", "]")
+			if err != nil {
+				return nil, err
+			}
+			s = fmt.Sprintf("%s,%s", lower, upper)
+		}
+		return &s, nil
+	}
+}
+`},
+	"reyloWriteMultirange": {imports: []string{"errors", "strings", pgtypePath}, needs: []string{"reyloWriteRange"}, src: `// reyloWriteMultirange writes a multirange, each bound of each range through write, or a null for nil.
+func reyloWriteMultirange[T any](write func(T) (*string, error)) func(pgtype.Multirange[pgtype.Range[T]]) (*string, error) {
+	return func(v pgtype.Multirange[pgtype.Range[T]]) (*string, error) {
+		if v == nil {
+			return nil, nil
+		}
+		texts := make([]string, len(v))
+		for i, r := range v {
+			s, err := reyloWriteRange(write)(r)
+			if err == nil && s == nil {
+				err = errors.New("reylo: a multirange holds no null range: set Valid on each")
+			}
+			if err != nil {
+				return nil, err
+			}
+			texts[i] = *s
+		}
+		s := "{" + strings.Join(texts, ",") + "}"
+		return &s, nil
+	}
+}
+`},
+	"reyloParseBits": {imports: []string{"fmt"}, src: `// reyloParseBits reads MySQL's BIT as the integer its bits make, from its bytes, the highest first.
+func reyloParseBits(src any) (uint64, error) {
+	b, ok := src.([]byte)
+	if !ok || len(b) > 8 {
+		return 0, fmt.Errorf("reylo: the driver gave %T where a BIT was expected", src)
+	}
+	var v uint64
+	for _, c := range b {
+		v = v<<8 | uint64(c)
+	}
+	return v, nil
+}
+`},
+	"reyloParseBit": {needs: []string{"reyloParseBits"}, src: `// reyloParseBit reads MySQL's BIT(1) as a truth value.
+func reyloParseBit(src any) (bool, error) {
+	v, err := reyloParseBits(src)
+	return v != 0, err
 }
 `},
 	"reyloWriteCivil": {imports: []string{civilPath, "fmt"}, src: `// reyloWriteCivil writes a date or a time with no zone, cut to the microsecond, the finest Postgres holds,

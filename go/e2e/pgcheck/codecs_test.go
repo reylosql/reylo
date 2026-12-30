@@ -25,8 +25,16 @@ import (
 	"github.com/reylosql/reylo/go/e2e/pgexact"
 )
 
-func connect(t *testing.T) *pgx.Conn {
-	conn, err := pgx.Connect(t.Context(), os.Getenv("PG_URL"))
+func connect(t *testing.T) *pgx.Conn { return connectIn(t, pgx.QueryExecModeCacheStatement) }
+
+func connectIn(t *testing.T, mode pgx.QueryExecMode) *pgx.Conn {
+	config, err := pgx.ParseConfig(os.Getenv("PG_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.DefaultQueryExecMode = mode
+	config.RuntimeParams["timezone"] = "UTC"
+	conn, err := pgx.ConnectConfig(t.Context(), config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,6 +111,10 @@ func TestCodecs(t *testing.T) {
 		t.Fatalf("rows %d %v", n, err)
 	}
 	sameInvoice(t, conn, full.ID, member.ID)
+	// A constant takes its type too.
+	if r, err := (pgcodecs.InvoiceRateQuery{ID: full.ID}).Run(ctx, conn); err != nil || r.Rate.String() != "0.1234567890123456789" {
+		t.Errorf("read %+v %v", r, err)
+	}
 	// Each value a type can't hold is an error that names its column, or its place alone from pgx 5.7's first
 	// releases, never another value.
 	place := regexp.MustCompile(`dest\[\d+\]: `)
@@ -158,12 +170,27 @@ func TestExactTypes(t *testing.T) {
 	if r.Doc.Total != "1.50" || *r.Doc.Discount != "NaN" {
 		t.Fatalf("document %+v", r.Doc)
 	}
+	// A time of day's text is cut to the microsecond, and one that Postgres would take for another time is refused.
+	for opens, want := range map[string]string{"23:59:59.9999999": "23:59:59.999999", "24:00:00": "24:00:00", "07:30": "07:30:00", "10:11:12+02:00": "", "10:11.5": "", "2026-12-29 10:11:12": "", "": ""} {
+		q.ID, q.Opens = guuid.New(), &opens
+		if _, err := q.Run(ctx, conn); want == "" {
+			if err == nil || !strings.Contains(err.Error(), "is no time of day's text, as 10:11:12.5 is") {
+				t.Errorf("%q: %v", opens, err)
+			}
+			continue
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if r, err := (pgexact.GetInvoiceQuery{ID: q.ID}).Run(ctx, conn); err != nil || *r.Opens != want {
+			t.Errorf("%q was read as %+v %v", opens, r, err)
+		}
+	}
 	// And a member of a row that travels as JSON, its NaN too.
 	member := pgexact.InsertInvoicesInvoice{ID: guuid.New(), Total: r.Total, Discount: r.Discount, Due: r.Due, SentAt: r.SentAt, SeenAt: r.SeenAt, Term: r.Term, IP: r.IP}
 	if _, err := (pgexact.InsertInvoicesQuery{Invoices: []pgexact.InsertInvoicesInvoice{member}}).Run(ctx, conn); err != nil {
 		t.Fatal(err)
 	}
-	sameInvoice(t, conn, q.ID, member.ID)
+	sameInvoice(t, conn, r.ID, member.ID)
 	// One that isn't set is a null, which the statement would leave the whole row out for.
 	member.ID, member.Term = guuid.New(), pgtype.Interval{}
 	if n, err := (pgexact.InsertInvoicesQuery{Invoices: []pgexact.InsertInvoicesInvoice{{ID: guuid.New()}, member}}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), "insert_invoices.sql: parameter :invoices: row 1: member due: null, which it takes none of") {

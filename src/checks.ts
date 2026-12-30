@@ -324,29 +324,28 @@ export const checkIntegerCast: Check = (_, written, v, dialect, fail) => {
 
 /**
  * A date, a time of day or both, as text MySQL's CAST reads without changing it; it turns other
- * text into NULL, an impossible date included, and rounds a fraction finer than the type keeps
- * (`::time` keeps none, and `::datetime` is written as DATETIME(6)).
+ * text into NULL, an impossible date included. A fraction finer than the type keeps is cut after
+ * (src/pieces.ts, `castWriter`).
  */
 export const checkClockCast: Check = (_, written, v, __, fail) => {
   const base = baseOf(written);
   const example = base === "date" ? `"2026-10-12"` : base === "time" ? `"19:06:48"` : `"2026-10-12 19:06:48.282"`;
   if (typeof v !== "string") return fail(`is ${written}, which takes its text (${example}), not ${describe(v)}${v instanceof Date ? ": drivers write a Date's time in different zones" : ""}.`);
   const s = v.trim();
-  const keeps = Number(/\(\s*(\d+)\s*\)/.exec(written)?.[1] ?? (base === "time" ? 0 : 6));
   const m =
     base === "time"
-      ? /^(-?)(\d{1,3}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?$/.exec(s)
-      : /^(\d{4})-(\d{2})-(\d{2})(?:(?:[T ])(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?$/.exec(s);
+      ? /^(-?)(\d{1,3}):(\d{2})(?::(\d{2})(?:\.\d+)?)?$/.exec(s)
+      : /^(\d{4})-(\d{2})-(\d{2})(?:(?:[T ])(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?)?$/.exec(s);
   const ok = (() => {
     if (!m) return false;
-    if (base === "time") return Number(m[2]) <= 838 && Number(m[3]) < 60 && Number(m[4] ?? 0) < 60 && (m[5] ?? "").length <= keeps;
+    if (base === "time") return Number(m[2]) <= 838 && Number(m[3]) < 60 && Number(m[4] ?? 0) < 60;
     const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
     const days = new Date(Date.UTC(year, month, 0)).getUTCDate();
     if (month < 1 || month > 12 || day < 1 || day > days) return false;
     if (base === "date") return m[4] === undefined;
-    return Number(m[4] ?? 0) < 24 && Number(m[5] ?? 0) < 60 && Number(m[6] ?? 0) < 60 && (m[7] ?? "").length <= keeps;
+    return Number(m[4] ?? 0) < 24 && Number(m[5] ?? 0) < 60 && Number(m[6] ?? 0) < 60;
   })();
-  if (!ok) fail(`is ${written}, as text like ${example}${keeps > 0 && base !== "date" ? ` with at most ${keeps} digits after the second's point` : base === "time" ? " with no fraction of a second" : ""}; got ${describe(v)}, which MySQL's CAST would make NULL or change.`);
+  if (!ok) fail(`is ${written}, as text like ${example}; got ${describe(v)}, which MySQL's CAST would make NULL or change.`);
 };
 
 // ---------------------------------------------------------------------------------------------
