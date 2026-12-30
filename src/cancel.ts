@@ -67,4 +67,4 @@ export function checkedOut<T>(getting: PromiseLike<T>, signal: Signal | undefine
 export const going = (query: any): PromiseLike<any> => (query.execute?.(), query);
 
 /** One signal for two, either of which may be missing. */
-export const either = (a: Signal | undefined, b: Signal | undefined): Signal | undefined => (a && b && a !== b ? (AbortSignal.any([a, b] as never[]) as unknown as Signal) : (a ?? b));
+export const either = (a: Signal | undefined, b: Signal | undefined): Signal | undefined => (a && b && a !== b ? (globalThis as unknown as { AbortSignal: { any(of: readonly Signal[]): Signal } }).AbortSignal.any([a, b]) : (a ?? b));
