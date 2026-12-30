@@ -885,6 +885,9 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 	case t.Kind == "float" && m.pkg.dialect == "sqlite":
 		pointer()
 		return use("reyloSQLiteReal")
+	case t.Kind == "float" && m.pkg.dialect == "mysql":
+		pointer()
+		return use("reyloMySQLFloat")
 	case t.number() && m.pkg.dialect == "sqlite":
 		pointer()
 		return use("reyloSQLiteNumberMember")

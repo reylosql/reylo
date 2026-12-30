@@ -1499,6 +1499,22 @@ func reyloMySQLDecimal(v *string) any {
 	return text
 }
 
+// reyloMySQLFloat is a member's float as the text of its digits, which MySQL reads exactly: it reads some of JSON's
+// numbers as the float beside theirs.
+func reyloMySQLFloat[T float32 | float64](v *T) any {
+	if v == nil {
+		return nil
+	}
+	f, bits := float64(*v), 64
+	if _, single := any(*v).(float32); single {
+		bits = 32
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return reyloUnwritten{fmt.Errorf("MySQL holds no %v", f)}
+	}
+	return strconv.FormatFloat(f, 'g', -1, bits)
+}
+
 // reyloMySQLTimeArg writes a duration as MySQL's TIME, [-]H:MM:SS.ffffff, cut to digits of a second, 6 where its
 // type keeps no fewer, or nil for a nil pointer.
 func reyloMySQLTimeArg[T time.Duration | *time.Duration](digits int, v T) any {

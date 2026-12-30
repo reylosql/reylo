@@ -1006,6 +1006,22 @@ func reyloSQLiteReal(v *float64) any {
 	return *v
 }
 `},
+	"reyloMySQLFloat": {imports: []string{"fmt", "math", "strconv"}, needs: []string{"reyloUnwritten"}, src: `// reyloMySQLFloat is a member's float as the text of its digits, which MySQL reads exactly: it reads some of JSON's
+// numbers as the float beside theirs.
+func reyloMySQLFloat[T float32 | float64](v *T) any {
+	if v == nil {
+		return nil
+	}
+	f, bits := float64(*v), 64
+	if _, single := any(*v).(float32); single {
+		bits = 32
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return reyloUnwritten{fmt.Errorf("MySQL holds no %v", f)}
+	}
+	return strconv.FormatFloat(f, 'g', -1, bits)
+}
+`},
 	"reyloFill": {src: `// reyloFill is a pointer to a list, an empty one where it points to nil, which is no null.
 func reyloFill[S ~[]E, E any](s *S) *S {
 	if s != nil && *s == nil {
