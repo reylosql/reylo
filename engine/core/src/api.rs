@@ -488,7 +488,6 @@ impl Analysis {
             self.diagnostics.push(Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: crate::schema::UNWRITTEN, server_code: None });
         }
     }
-
 }
 
 /// One round of `D`'s analysis of `sql` over `answers`, and the analysis finished ([`finish`]), on
