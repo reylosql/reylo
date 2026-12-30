@@ -1062,6 +1062,36 @@ func reyloJSONArg(v any) any {
 	return string(b)
 }
 
+// reyloKeeps is why a decimal type with up to whole digits before the point and scale after it doesn't keep a number.
+// Text that is none, as NaN is, is the database's to judge.
+func reyloKeeps(text string, whole, scale int) error {
+	number, exponent := strings.TrimSpace(text), 0
+	if at := strings.IndexAny(number, "eE"); at >= 0 {
+		var err error
+		if exponent, err = strconv.Atoi(number[at+1:]); err != nil {
+			return nil
+		}
+		number = number[:at]
+	}
+	before, after, _ := strings.Cut(strings.TrimLeft(number, "+-"), ".")
+	digits := before + after
+	if strings.Trim(digits, "0123456789") != "" {
+		return nil
+	}
+	significant := strings.TrimLeft(digits, "0")
+	point := len(before) + exponent - (len(digits) - len(significant))
+	if significant = strings.TrimRight(significant, "0"); significant == "" {
+		return nil
+	}
+	if after := len(significant) - point; after > scale {
+		return fmt.Errorf("it has %d digits after the point, and its type keeps %d", after, scale)
+	}
+	if point > whole {
+		return fmt.Errorf("it has %d digits before the point, and its type takes %d", point, whole)
+	}
+	return nil
+}
+
 // reyloKeptTime declares a time as the type the statement gives it, which a result takes or arithmetic needs, with a
 // finer one cut to the digits of a second it has.
 func reyloKeptTime(typ string, digits int, v any) reyloParam {
@@ -1332,6 +1362,20 @@ func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
 
 // GoString is how pgx names the value beside its error.
 func (u reyloUnwritten) GoString() string { return "a value" }
+
+// reyloValueWithin is a decimal's text as it is sent, or an error where the type written for it would round it.
+func reyloValueWithin(whole, scale int, v any) any {
+	text, ok := v.(string)
+	if s, is := v.(*string); is && s != nil {
+		text, ok = *s, true
+	}
+	if ok {
+		if err := reyloKeeps(text, whole, scale); err != nil {
+			return reyloUnwritten{err}
+		}
+	}
+	return v
+}
 
 // reyloVarBinary declares bytes of a column that holds up to n.
 func reyloVarBinary(n int, v []byte) reyloParam { return reyloSized("varbinary", n, len(v), v) }

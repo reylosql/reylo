@@ -135,13 +135,13 @@ func TestCodecs(t *testing.T) {
 func TestCastLimits(t *testing.T) {
 	ctx, db := t.Context(), open(t)
 	last := time.Date(2026, 12, 31, 23, 59, 59, 999999999, time.UTC)
-	q := mssqldb.CastLimitsQuery{Total: "9999.990", At: last, Legacy: last, Opens: "23:59:59.9999999"}
+	q := mssqldb.CastLimitsQuery{Total: "9999.990", At: last, Legacy: last, Minute: last, Opens: "23:59:59.9999999"}
 	r, err := q.Run(ctx, db)
 	if err != nil {
 		t.Fatal(err)
 	}
 	b, _ := json.Marshal(r)
-	if want := `{"total":"9999.99","at":"2026-12-31T23:59:59.999Z","legacy":"2026-12-31T23:59:59.997Z","opens":"23:59:59"}`; string(b) != want {
+	if want := `{"total":"9999.99","at":"2026-12-31T23:59:59.999Z","legacy":"2026-12-31T23:59:59.997Z","minute":"2026-12-31T23:59:00Z","opens":"23:59:59"}`; string(b) != want {
 		t.Errorf("read %s, not %s", b, want)
 	}
 	for total, want := range map[string]string{"1.235": "it has 3 digits after the point, and its type keeps 2", "-1e4": "it has 5 digits before the point, and its type takes 4"} {

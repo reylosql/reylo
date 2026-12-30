@@ -13,8 +13,12 @@ import (
 func (t *Type) seconds() int {
 	switch t.Kind {
 	case "time", "datetime", "instant", "zoned_datetime", "duration":
-		if t.Tick == "1" {
+		switch t.Tick {
+		case "1", "60":
 			return 0
+		case "1/300":
+			// SQL Server's datetime, which is read to the millisecond.
+			return 3
 		}
 		if zeros, ok := strings.CutPrefix(t.Tick, "1/1"); ok && strings.Trim(zeros, "0") == "" {
 			return len(zeros)
