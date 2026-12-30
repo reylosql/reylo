@@ -53,6 +53,9 @@ pub struct Plan {
     /// takes it in neither form: a test may read a query around it, by a name the wider form reads as two
     /// columns.
     pub plain: Vec<(usize, Probe)>,
+    /// Per probe of values, the WHERE of the query they stand in, which no probe asks for: it leaves out some
+    /// of the values an expression is one of.
+    pub tested: Vec<Option<Expr>>,
     /// The leaves found never NULL, whatever the server flags them.
     pub never_null: HashSet<(usize, usize)>,
     /// The leaves that are a call as NULL as its argument ([`crate::mysql_nulls::followed`]), each
@@ -130,7 +133,7 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     // A probe of a statement read materialized is read so too ([`crate::mysql_derived`]).
     let hint = if crate::mysql_derived::is_materialized(q) { crate::mysql_derived::hint() } else { String::new() };
     let has_rows = crate::mysql_nulls::input(select).rows;
-    let top = Level { ctx: 0, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone(), given: Vec::new() };
+    let top = Level { ctx: 0, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone(), tested: select.selection.clone(), given: Vec::new() };
     // A statement that groups or aggregates keeps every expression of its select list outside an
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
@@ -180,10 +183,11 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     probes.extend(sources.iter().map(|(d, _)| Probe { sql: text("", &hint, &d.items, &d.from, ""), wider: d.wider.as_ref().map(|f| text("", &hint, &d.items, f, "")) }));
     let shared = b.drafts.iter().enumerate().filter(|(_, d)| d.shared).map(|(i, _)| i).collect();
     let plain = b.drafts.iter().enumerate().filter(|(_, d)| !d.given.is_empty()).map(|(i, d)| (i, probe(d, false))).collect();
+    let tested = b.drafts.iter().map(|d| d.tested.clone()).collect();
     b.wanted.sort_unstable();
     b.wanted.dedup();
     let sources = sources.into_iter().map(|(_, tables)| tables).collect();
-    Some(Plan { columns, probes, shared, truths: b.truths, aggregates: b.aggregates, plain, never_null: HashSet::new(), follows: b.follows, wanted: b.wanted, members: b.members, member_items: b.member_items, sources })
+    Some(Plan { columns, probes, shared, truths: b.truths, aggregates: b.aggregates, plain, tested, never_null: HashSet::new(), follows: b.follows, wanted: b.wanted, members: b.members, member_items: b.member_items, sources })
 }
 
 /// The GROUP BY the probe of a query's own expressions outside an aggregate's arguments carries:
@@ -556,6 +560,8 @@ struct Level {
     with: Option<ast::With>,
     /// The query's WINDOW clause, which an OVER clause of its own SELECT names windows of.
     windows: Vec<ast::NamedWindowDefinition>,
+    /// The query's WHERE, which every row its values are read from passed.
+    tested: Option<Expr>,
     /// What holds of its row in each branch of a CASE or an IF the walk stands in.
     given: Vec<Expr>,
 }
@@ -661,6 +667,9 @@ struct Draft {
     /// Where the wider form reads this `FROM` in a LATERAL derived table of its own
     /// ([`wrapped_text`]), so that what is around it is a query around it again.
     wrap: Option<Wrap>,
+    /// The WHERE its values' rows passed ([`Level::tested`]): none where the probe reads its query in a derived
+    /// table, outside which that WHERE names other columns.
+    tested: Option<Expr>,
     /// What holds of the row its values are read from ([`Level::given`]).
     given: Vec<Expr>,
     /// Whether the probe carries its query's GROUP BY ([`Builder::groups`]).
@@ -1063,7 +1072,7 @@ impl Builder<'_> {
                 if rolls_up > 0 {
                     self.rollups.insert(self.next_ctx);
                 }
-                self.stack.push(Level { ctx: self.next_ctx, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone(), given: Vec::new() });
+                self.stack.push(Level { ctx: self.next_ctx, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone(), tested: select.selection.clone(), given: Vec::new() });
                 // The subquery's select list is outside its own aggregates, wherever it stands.
                 let in_aggregate = std::mem::take(&mut self.in_aggregate);
                 let in_window = std::mem::take(&mut self.in_window);
@@ -1533,7 +1542,7 @@ impl Builder<'_> {
     /// statement does.
     fn drafted(&self) -> Option<Draft> {
         let depth = self.stack.len() - 1;
-        let Level { ctx, from, windows, .. } = self.stack[depth].clone();
+        let Level { ctx, from, windows, tested, .. } = self.stack[depth].clone();
         // Without a WITH a query reads, the probe would fail to prepare, or read a table where
         // the query reads a WITH query of the table's name.
         let with = carried(&self.stack)?;
@@ -1577,7 +1586,7 @@ impl Builder<'_> {
         };
         let wider = wider.filter(|w| w.len() != from.len());
         let wrap = wrap.filter(|_| wider.is_some());
-        Some(Draft { ctx, with, from, windows, wider, wrap, given: Vec::new(), grouped: false, windowed: false, in_tuple: self.in_tuple, in_choice: self.in_choice, place: self.place, shared: false, items: Vec::new() })
+        Some(Draft { ctx, with, from, windows, wider, tested: tested.filter(|_| wrap.is_none()), wrap, given: Vec::new(), grouped: false, windowed: false, in_tuple: self.in_tuple, in_choice: self.in_choice, place: self.place, shared: false, items: Vec::new() })
     }
 }
 

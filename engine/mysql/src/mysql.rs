@@ -21,7 +21,7 @@ use crate::dialect::Dialect;
 use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, MysqlText, Style, Target};
 use crate::types::{Cardinality, Field, Kind as TyKind, Slot, StatementKind, TupleType, Type};
-use reylo_engine_core::literal::{told, Held};
+use reylo_engine_core::literal::Held;
 use serde_json::Value;
 use syntax::mysql::ast::{self, Expr, FunctionArg, FunctionArgExpr, GroupByExpr, LimitClause, Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins};
 use std::collections::{HashMap, HashSet};
@@ -972,8 +972,6 @@ struct Probed {
     outcomes: Vec<Option<MysqlDescribe>>,
     documents: Vec<Vec<Option<Value>>>,
     texts: Vec<String>,
-    /// Whether each was prepared by what holds in a branch of a CASE or an IF.
-    given: Vec<bool>,
 }
 
 /// Prepare a plan's probes, and whether an answer is still to come.
@@ -982,16 +980,14 @@ fn probe(plan: &crate::mysql_shape::Plan, host: &Host, dialect: &SessionDialect)
     let mut pending = false;
     for (at, probe) in plan.probes.iter().enumerate() {
         let plain = plan.plain.iter().find(|(given, _)| *given == at).map(|(_, plain)| plain);
-        let forms = [(plain.is_some(), Some(probe)), (false, plain)].into_iter().flat_map(|(given, probe)| probe.into_iter().flat_map(|probe| std::iter::once(&probe.sql).chain(&probe.wider)).map(move |sql| (given, sql)));
-        let (mut given, mut described, mut outcome) = (false, &probe.sql, None);
-        for form in forms {
-            (given, described) = form;
+        let (mut described, mut outcome) = (&probe.sql, None);
+        for form in std::iter::once(probe).chain(plain).flat_map(|probe| std::iter::once(&probe.sql).chain(&probe.wider)) {
+            described = form;
             outcome = host.describe(described);
             if !matches!(outcome, Some(Err(_))) {
                 break;
             }
         }
-        probed.given.push(given);
         pending |= outcome.is_none();
         let outcome = outcome.and_then(Result::ok);
         let documents = outcome.as_ref().map_or(Some(Vec::new()), |d| {
@@ -1107,7 +1103,7 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
         (probed, waits) = probe(&plan, host, dialect);
     }
     pending |= waits;
-    let Probed { outcomes, documents, texts, given } = probed;
+    let Probed { outcomes, documents, texts } = probed;
     // The flags of the statement with its outer joins reduced, by position.
     if let Some(reduced) = &reduced {
         match host.describe(&reduced.to_string()) {
@@ -1200,18 +1196,20 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
     // What may reach each leaf: a placeholder in a document is the value it is given too. It is read
     // off the text the server prepared, whose tables a placeholder may reach a leaf through.
     let flows: Vec<Vec<u8>> = texts.iter().zip(&outcomes).map(|(sql, outcome)| outcome.as_ref().map(|d| probe_flow(sql, d, dialect)).unwrap_or_default()).collect();
-    // The values each leaf holds, where they are all known, by its place in its probe's text.
+    // The values each leaf holds, where they are all known, by its place in its probe's text, read as a result
+    // column's are, under the WHERE of the query it stands in.
     let values: Vec<Vec<crate::mysql_literals::Values>> = if plan.columns.is_empty() {
         Vec::new()
     } else {
         let keys = Keys { rebound: crate::mysql_derived::rebound(q), ..catalog(host, q)? };
-        let of = |sql: &str, given: bool| {
-            let Statement::Query(probe) = parse(dialect, sql).ok()?.pop()? else { return None };
-            let read = |tested: bool| Some(crate::mysql_literals::columns(&probe, &keys, tested)?.0);
-            let whole = read(false)?;
-            if given { Some(whole.into_iter().zip(read(true)?).map(|(whole, left)| told(whole, left)).collect()) } else { Some(whole) }
+        let of = |at: usize, sql: &str| {
+            let Statement::Query(mut probe) = parse(dialect, sql).ok()?.pop()? else { return None };
+            if let (Some(Some(tested)), SetExpr::Select(select)) = (plan.tested.get(at), probe.body.as_mut()) {
+                select.selection = crate::mysql_branches::all(select.selection.take().into_iter().chain([tested.clone()]));
+            }
+            Some(crate::mysql_literals::columns(&probe, &keys, true)?.0)
         };
-        texts.iter().zip(given).map(|(sql, given)| of(sql, given).unwrap_or_default()).collect()
+        texts.iter().enumerate().map(|(at, sql)| of(at, sql).unwrap_or_default()).collect()
     };
     // Each projection item's shape, in the column the item is.
     let widths = widths(q);
