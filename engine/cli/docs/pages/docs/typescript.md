@@ -46,7 +46,7 @@ Set up Reylo in this project. Reylo lets TypeScript import .sql files, with type
 Each setup has a complete, working example project to copy, whose README's "How Reylo is wired in" lists every line Reylo needs. Install from npm, since the examples link local builds: https://github.com/reylosql/reylo/tree/release/examples
 
 1. Check the requirements and install Reylo, which brings its engine for the machine, and TypeScript 7.1 or later (npm install -D typescript): https://reylo.dev/docs/typescript#setup
-2. Add { "package": "reylo" } to the contentMappers of tsconfig.json, and add a typecheck script that runs tsc --noEmit --runExternalCode (after next typegen on Next.js): https://reylo.dev/docs/typescript#typescript
+2. Add { "package": "reylo" } to the contentMappers of tsconfig.json (in a monorepo, the base config every package extends, with reylo installed at the root too), and add a typecheck script that runs tsc --noEmit --runExternalCode (after next typegen on Next.js): https://reylo.dev/docs/typescript#typescript
 3. Make .sql imports load wherever the project runs code, with Node's --import or the plugin for its runtime, bundler or framework: https://reylo.dev/docs/typescript#plugins
    The example for that setup shows it end to end (node, nub, bun, vite, nextjs, esbuild, rolldown, rollup, webpack, rspack, jest or cloudflare-workers): https://github.com/reylosql/reylo/tree/release/examples/<name>
    If the project runs on anything else, Reylo has no plugin for it yet: say so, and do not write one.
@@ -93,6 +93,8 @@ When type-checking with `tsc`, you must pass the `--runExternalCode` flag. Updat
   }
 }
 ```
+
+In a monorepo, put `contentMappers` in the base config every package extends, and install `reylo` at the root too.
 
 ### Runtime / framework
 
@@ -596,4 +598,5 @@ Browse the rest of the TypeScript reference:
   - **[Primitives](https://reylo.dev/docs/typescript/primitives)**: SQL type mappings across Postgres, MySQL, SQLite, ClickHouse, and SQL Server.
   - **[Inference](https://reylo.dev/docs/typescript/inference)**: Nullability, cardinality, nested JSON shapes, and typed parameters from named binds to structured rows.
   - **[Dynamic queries](https://reylo.dev/docs/typescript/dynamic-queries)** (preview): Composable runtime filters, sorting, pagination, and row counts over imported SQL.
+  - **[Codegen](https://reylo.dev/docs/typescript/codegen)**: Every query in one generated TypeScript file, with no content mapper, bundler plugin, or TypeScript 7.1.
   - **[Observability](https://reylo.dev/docs/typescript/observability)**: Query tracing with Node.js diagnostics channels and Postgres schema drift events.

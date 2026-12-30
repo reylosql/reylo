@@ -35,6 +35,11 @@
           "file": "pages/docs/typescript/dynamic-queries.md"
         },
         {
+          "slug": "/docs/typescript/codegen",
+          "title": "Codegen",
+          "file": "pages/docs/typescript/codegen.md"
+        },
+        {
           "slug": "/docs/typescript/observability",
           "title": "Observability",
           "file": "pages/docs/typescript/observability.md"
@@ -56,7 +61,7 @@
         },
         {
           "slug": "/docs/codegen",
-          "title": "Codegen",
+          "title": "Generators",
           "file": "pages/docs/codegen.md"
         },
         {

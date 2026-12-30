@@ -489,6 +489,119 @@ const user = await getUser.run(db, { id: 1 });
 
 SQL Server support is in preview ([SQL Server](https://reylo.dev/docs/sqlserver#driver)).
 
+### Affected rows
+
+A write returns only what its query asks for, never a row count. To see whether it matched a row, return its key:
+
+Postgres:
+
+```sql
+update posts set title = :title where id = :id
+returning id
+```
+
+```ts
+// Params
+{ title: string; id: Id<number, "public.posts.id"> }
+// Returns
+{ id: Id<number, "public.posts.id"> } | null
+```
+
+SQLite:
+
+```sql
+update posts set title = :title where id = :id
+returning id
+```
+
+```ts
+// Params
+{ title: string; id: number }
+// Returns
+{ id: number } | null
+```
+
+SQL Server:
+
+```sql
+update posts set title = @title
+output inserted.id
+where id = @id
+```
+
+```ts
+// Params
+{ title: string; id: number }
+// Returns
+{ id: number } | null
+```
+
+To count many rows, count them in the query:
+
+Postgres:
+
+```sql
+with unpublished as (
+  update posts set published_at = null where user_id = :user_id
+  returning id
+)
+select count(*) from unpublished
+```
+
+```ts
+// Params
+{ user_id: number }
+// Returns
+bigint
+```
+
+SQLite:
+
+```sql
+-- SQLite allows no write inside a with, so read the array's length
+update posts set published_at = null where user_id = :user_id
+returning id
+```
+
+```ts
+// Params
+{ user_id: number }
+// Returns
+{ id: number }[]
+```
+
+SQL Server:
+
+```sql
+update posts set published_at = null where user_id = @user_id;
+
+select rowcount_big()
+```
+
+```ts
+// Params
+{ user_id: number }
+// Returns
+bigint
+```
+
+MySQL has no `returning`. Run this straight after the write, in the same [transaction](https://reylo.dev/docs/typescript/api#transactions):
+
+MySQL:
+
+```sql
+select row_count()
+```
+
+```ts
+// Params
+void
+// Returns
+bigint
+```
+
+With `mysql2`, an update counts every row it matched, including rows it left unchanged.
+
 ### Transactions
 
 Pass a transaction's client to `.run()`, as you pass the client:
