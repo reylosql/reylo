@@ -293,7 +293,9 @@ func TestTargets(t *testing.T) {
 		{sqlLib, "sqlite", ""},
 		{sqlLib, "sqlserver", ""},
 		{sqlLib, "postgres", "reylo generate go-pgx"},
-		{sqlLib, "clickhouse", "no Go generator"},
+		{sqlLib, "clickhouse", "reylo generate go-clickhouse"},
+		{chLib, "clickhouse", ""},
+		{chLib, "duckdb", "no Go generator"},
 	} {
 		err := c.target.takes(c.dialect)
 		switch {

@@ -171,6 +171,8 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 	switch p.target {
 	case pgx:
 		body, err = pgxBody(m, q, card, sqlConst, args, cols)
+	case chLib:
+		body, err = clickhouseBody(m, q, card, sqlConst, args, cols)
 	default:
 		body, err = sqlBody(m, q, card, sqlConst, args, cols)
 	}
@@ -909,10 +911,13 @@ func quoted(names []string) string {
 
 // emitPackage writes reylo.go: what every statement of the package shares.
 func emitPackage(p *pkg) ([]byte, error) {
-	if p.target == pgx {
+	switch p.target {
+	case pgx:
 		return emitPgxPackage(p)
+	case chLib:
+		return emitPackageOn(p, clickhouseBase, "context", "errors", "iter", "github.com/ClickHouse/clickhouse-go/v2/lib/driver")
 	}
-	return emitSQLPackage(p)
+	return emitPackageOn(p, sqlBase, "context", "database/sql", "errors", "iter")
 }
 
 func emitPgxPackage(p *pkg) ([]byte, error) {

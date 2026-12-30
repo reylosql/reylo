@@ -11,13 +11,14 @@ import (
 	"unicode"
 )
 
-// target is the Go database library a package's statements run on: pgx for Postgres, and the
-// standard library's database/sql for MySQL, SQLite and SQL Server.
+// target is the Go database library a package's statements run on: pgx for Postgres, clickhouse-go's own
+// interface for ClickHouse, and the standard library's database/sql for MySQL, SQLite and SQL Server.
 type target string
 
 const (
 	pgx    target = "go-pgx"
 	sqlLib target = "go-sql"
+	chLib  target = "go-clickhouse"
 )
 
 // pkg is what one package's files share: the target, the database enums declared once in reylo.go,
@@ -44,6 +45,9 @@ func newPkg(name string, t target) *pkg {
 	if t == pgx {
 		shared = append(shared, "Queued", "ErrNotRun")
 	} else {
+		if t == chLib {
+			shared = append(shared, "ErrNoRows", "reyloCHEntries", "errReyloCHKeys")
+		}
 		shared = append(shared, "ErrTooManyRows", "reyloExactlyOne", "reyloCollect", "reyloCloseRows")
 	}
 	shared = append(shared, "reyloParam", "reyloMaps", "reyloUnwritten", "reyloComposites", "reyloComposite", "reyloDatabase", "reyloType", "reyloAt", "reyloColumn", "reyloTypesSQL", "reyloReader", "reyloKey", "reyloAsk", "reyloBuilt", "reyloMember", "reyloObject", "reyloObjects", "reyloNewDocument", "reyloInvalid", "reyloMoneyText", "reyloCents", "reyloClockForm")
@@ -144,6 +148,7 @@ type mapper struct {
 	own       bool                // whether what is written is a row's member, whose type is the value's own (limits.go)
 	lists     []list              // the types of the values its parameters, columns and fields allow
 	casts     map[string][]string // the schemas the parameter being written is held to, its members' by name
+	reads     map[string]reading  // how each ClickHouse value is read, by where it stands
 }
 
 // list is the type of the values one name of a statement allows, before a number told it from
@@ -186,6 +191,9 @@ func (p place) element(each string) place {
 // left out (a key a document may lack), except a slice, raw JSON or a value of no known type, whose
 // nil is the null.
 func (m *mapper) slotType(s Slot, at place) (string, error) {
+	if m.pkg.target == chLib {
+		return m.clickhouseSlot(s, at)
+	}
 	t, err := m.goType(s.Type, at)
 	if err != nil {
 		return "", err

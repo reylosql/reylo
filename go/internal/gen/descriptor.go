@@ -160,7 +160,9 @@ type Type struct {
 	Subtype      *Type       `json:"-"`    // a range's: the type of its bounds
 	Fields       []Slot      `json:"fields"`
 	Values       []EnumValue `json:"values"`
-	Members      []*Type     `json:"members"` // a union's
+	Members      []*Type     `json:"members"`  // a union's
+	Elements     []Slot      `json:"elements"` // a tuple's, which have no names
+	Format       string      `json:"format"`   // a string's, as ipv4
 	// A JSON value's: the JSON Schema every value satisfies, of a document a statement builds the
 	// JSON its database writes there. Without one, any JSON.
 	Schema json.RawMessage `json:"schema"`

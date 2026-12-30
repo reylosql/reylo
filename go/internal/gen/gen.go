@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 
@@ -41,7 +42,7 @@ DATABASE_URL, from the environment or the .env files.
 `
 
 // Targets names the generators by the name reylo generate takes.
-var Targets = []string{string(pgx), string(sqlLib)}
+var Targets = []string{string(pgx), string(sqlLib), string(chLib)}
 
 // Main runs `reylo generate go-pgx` or `reylo generate go-sql` and returns its exit code.
 func Main(name string, args []string, stdout, stderr io.Writer) int {
@@ -514,23 +515,18 @@ func count(n int, thing string) string {
 	return fmt.Sprintf("%d %ss", n, thing)
 }
 
+// writers names the generator that writes each database's statements.
+var writers = map[string]target{"postgres": pgx, "mysql": sqlLib, "sqlite": sqlLib, "sqlserver": sqlLib, "clickhouse": chLib}
+
 // takes says why a generator writes no code for a database's statements, or nil where it does.
 func (t target) takes(dialect string) error {
-	switch t {
-	case pgx:
-		if dialect != "postgres" {
-			return fmt.Errorf("go-pgx writes Postgres's statements, and this is %s: reylo generate go-sql writes it for database/sql", dialect)
-		}
-	case sqlLib:
-		switch dialect {
-		case "mysql", "sqlite", "sqlserver":
-		case "postgres":
-			return fmt.Errorf("go-sql writes MySQL's, SQLite's and SQL Server's statements: reylo generate go-pgx writes Postgres's for pgx")
-		default:
-			return fmt.Errorf("no Go generator writes %s's statements yet", dialect)
-		}
-	default:
+	switch writer, ok := writers[dialect]; {
+	case !slices.Contains(Targets, string(t)):
 		return fmt.Errorf("no generator %s", t)
+	case !ok:
+		return fmt.Errorf("no Go generator writes %s's statements yet", dialect)
+	case writer != t:
+		return fmt.Errorf("%s doesn't write %s's statements: reylo generate %s does", t, dialect, writer)
 	}
 	return nil
 }

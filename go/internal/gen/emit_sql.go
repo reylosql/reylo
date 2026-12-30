@@ -92,20 +92,20 @@ func reyloEach[T any](ctx context.Context, db DBTX, query string, args []any, sc
 }
 `
 
-// emitSQLPackage writes reylo.go for database/sql: DBTX, the row readers, and the helpers the
-// package's statements use.
-func emitSQLPackage(p *pkg) ([]byte, error) {
+// emitPackageOn writes reylo.go for database/sql or ClickHouse: base, which is DBTX and the row readers and needs
+// needed's imports, and the helpers the package's statements use.
+func emitPackageOn(p *pkg, base string, needed ...string) ([]byte, error) {
 	names, imports, err := usedHelpers(p)
 	if err != nil {
 		return nil, err
 	}
-	for _, imp := range []string{"context", "database/sql", "errors", "iter"} {
+	for _, imp := range needed {
 		imports[imp] = true
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %s. DO NOT EDIT.\n\npackage %s\n\nimport (\n", header, p.target, p.name)
 	b.WriteString(importLines(imports))
-	b.WriteString(")\n\n" + sqlBase)
+	b.WriteString(")\n\n" + base)
 	for _, e := range sortedEnums(p) {
 		b.WriteString("\n" + enumDecl(e, p.names, "reylo.go"))
 	}
