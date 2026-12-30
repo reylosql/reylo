@@ -1802,8 +1802,7 @@ impl Types {
         }
     }
 
-    /// A JSON column: the values its JSON Schema admits, the JSON a statement built as its database
-    /// writes it or what a CHECK holds it to, else any JSON.
+    /// A JSON column: the values its JSON Schema admits, as a CHECK holds it to one, else any JSON.
     fn json_column(&mut self, j: &reylo_engine_core::types::JsonType, label: &Place) -> syn::Result<(TokenStream2, Leaf)> {
         let ty = match &j.schema {
             Some(schema) => self.schema_value(schema, label)?,

@@ -91,8 +91,8 @@ func mysqlRun(t *testing.T, dsn string) {
 		j, _ := json.Marshal(p2)
 		t.Fatalf("profile b: %s %v", j, err)
 	}
-	// Inside a document, each value has its column's type, though MySQL 8.4 writes no more than a day of a TIME
-	// there (-838:59:59 is "-06:59:59.000000").
+	// Inside a document, each value has its column's type, though MySQL before 9.5 writes a TIME's hours
+	// modulo 32 there (-838:59:59 is "-06:59:59.000000").
 	j, err := mysqldb.JSONValuesQuery{ID: list[0].ID}.Run(ctx, db)
 	if err != nil || j.Doc.Balance != "12.50" || len(j.Doc.Tags) != 2 || j.Doc.Tags[1] != mysqldb.JSONValuesTagC || !bytes.Equal(j.Doc.Avatar, []byte{0, 255}) || *j.Doc.Score != 1.5 || j.Doc.Wake == nil || !j.Doc.Created.Equal(a.CreatedAt) {
 		b, _ := json.Marshal(j)

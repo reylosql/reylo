@@ -703,7 +703,7 @@ Nullable values become pointers like `*string`. Slices, `json.RawMessage`, and `
 | `bit`, `varbit` (Postgres) | `pgtype.Bits` |
 | `hstore` (Postgres) | `pgtype.Hstore`, a `map[string]*string` |
 | Any other Postgres type, such as `tsvector` or `xml` | `string` |
-| Built JSON, or JSON with a JSON Schema `CHECK` | Generated struct, slice, map, or scalar via `encoding/json` |
+| Built JSON, or JSON with a JSON Schema `CHECK` | Generated struct, slice, map, or scalar |
 | Untyped JSON | `json.RawMessage` |
 | Uninferable column | `any`, or `json.RawMessage` inside JSON |
 
@@ -763,9 +763,12 @@ A value in JSON that your statement builds has the type it has as a column. Thes
 | Value inside JSON | Go type |
 | --- | --- |
 | PostGIS or MySQL geometry | `json.RawMessage`, its GeoJSON |
+| PostGIS `geography` | `json.RawMessage`, a string of hex EWKB |
+| `json_build_array(…)`, `json_array(…)` | `json.RawMessage` |
 | Text of several types | `string` |
-| Integers of several widths | the widest one's type |
-| Integers and floats together | `json.Number` |
+| Integers of several widths | the narrowest type that holds them all |
+| Integers and decimals together | the decimal's type |
+| Floats and any other number | `json.Number` |
 | Any other mix of types | `json.RawMessage` |
 | MySQL `DATETIME` or `TIMESTAMP` | `time.Time` in UTC, whatever the driver's `loc` |
 

@@ -587,7 +587,7 @@ The type doesn't say how a value is spelled as JSON. Each database has [its own 
 
 One of several types.
 
-A union is flat, with two or more members, in the source's order. Readers try members in that order, so a value matching two members belongs to the first. A database's union still lists members in the order of the kinds. A union of structs giving one field a different literal is a discriminated union.
+A union is flat, with two or more members, in the source's order. Readers try members in that order, so a value matching two members belongs to the first. Inside a [`json_encoded`](#json_encoded), they read a value by every member it may be instead. A database's union still lists members in the order of the kinds. A union of structs giving one field a different literal is a discriminated union.
 
 <TypeDef holds={["12", "\"abc\""]} types={{"postgres": ["inet", "cidr"], "sqlite": ["any column outside a strict table"], "clickhouse": ["Variant"]}}>
 

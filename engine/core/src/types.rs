@@ -513,7 +513,7 @@ pub struct JsonType {
 
 /// A JSON document a statement builds out of SQL values: `value` is what was written into it, each
 /// part typed by the value it was written from. How its database spells one there is a reader's to
-/// know ([`crate::schema`] has each writer's rules). A document inside a document is its own value,
+/// know (`spec/README.md` has each writer's). A document inside a document is its own value,
 /// in place, so none stands inside another.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JsonEncodedType {

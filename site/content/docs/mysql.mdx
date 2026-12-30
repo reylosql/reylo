@@ -112,7 +112,7 @@ In Rust, `#[reylo::sqlx::sql]` writes these types:
 | `JSON` | `serde_json::Value` |
 | `JSON` a JSON Schema `CHECK` holds | sqlx's `Json` of what the schema admits |
 | `json_object(…)`, `json_arrayagg(…)`, `json_objectagg(…)` | sqlx's `Json` of what it builds (`BTreeMap<String, V>` for `json_objectagg`) |
-| `json_array(…)` | `serde_json::Value`, or sqlx's `Json<Vec<serde_json::Value>>` for `json_array()`; a `DECIMAL` inside [fails to compile](/docs/rust#json) |
+| `json_array(…)` | sqlx's `Json` of a tuple, such as `Json<(i32, String)>` |
 | `BINARY`, `VARBINARY`, `BLOB` | `Vec<u8>` |
 | `BIT` wider than 1 | `u64` |
 | `GEOMETRY` | `Vec<u8>` |
@@ -364,7 +364,7 @@ What to know about built JSON:
 
 - **Nulls.** A `NULL` value is a JSON `null` under its key. MySQL has no clause to leave the key out.
 - **Duplicate keys.** Passing one to `json_object()` is a type error.
-- **Aggregates.** Inside `json_object`, put an aggregate beside the query's columns wherever its `group by` allows. With `group by u.id`, `json_object('name', u.name, 'posts', count(*))` is `{ name: string; posts: number }`.
+- **Aggregates.** Inside `json_object`, put an aggregate beside the query's columns wherever its `group by` allows. With `group by u.id`, `json_object('name', u.name, 'posts', count(*))` is `{ name: string; posts: bigint }`.
 - **Nested `JSON` columns.** One may be `null`, even when `NOT NULL`, since JSON has a `null` of its own.
 
 A schema's type carries through `json_arrayagg`:
@@ -395,7 +395,7 @@ Inside JSON, a value is what its column would be, with your [codecs](/docs/confi
 - **Integers a JSON Schema `CHECK` holds.** One past 2^53 throws an error naming its column, since `JSON.parse` rounds it. Give it `"format": "int64"` for a `bigint`, or read its digits with `payload ->> '$.big'`.
 - **Integers beside a `DOUBLE`.** Where a `BIGINT` shares a place with a `DOUBLE`, as in two members of a `oneOf`, magnitudes of 2^53–2^63 throw. For a `BIGINT UNSIGNED` or a schema's integer, it's 2^53–2^64. Cast to text.
 - **Long numbers.** A number with more digits than JavaScript keeps is rounded in untyped JSON, and where a JSON Schema says `"number"`. Cast it to text.
-- **Dates, times, and binary data beside text.** One that shares a key with other text is the text MySQL writes, even with a codec.
+- **Dates, times, sets, and binary data that share a key.** Beside other text, or a date of another precision, one is the text MySQL writes, even with a codec.
 
 What each returns:
 
@@ -893,7 +893,7 @@ const user = await db.run(getUser, { id: 1 });
 What Bun loses before Reylo sees the values:
 
 - **`DATETIME`.** Its microseconds. Before Bun 1.4.4, also all-zero fractions, and `TIME` fractions.
-- **`DECIMAL`.** Before Bun 1.4.4, one can come back as a `bigint`. Bun also parses JSON itself, so a `DECIMAL` inside JSON throws unless cast to text.
+- **`DECIMAL`.** Before Bun 1.4.4, one can come back as a `bigint`. Bun also parses JSON itself, so a `DECIMAL` or an integer past 2^53 inside JSON throws unless cast to text.
 - **`VECTOR`.** Bun 1.4 can't read one at all. Select `vector_to_string(v)` instead.
 
 ### Drizzle
@@ -976,7 +976,7 @@ What Reylo can't type on MySQL, and what to do instead:
 | Where in a query an error is. MySQL says so only for a syntax error, by the text after it | None. For any other error, the type check marks the whole query |
 | A quote (`` ` ``, `'`, or `"`) directly after a `-` or `/`, with a colon and a lowercase name in a later string or quoted name, as in ``select `price`-`discount` as `g:sale_price` from products``. The query is an error if it has a parameter. If it has none, Reylo reads the name as `g?` | Put a space around the operator: `` `price` - `discount` `` |
 | An `if` or a `case` that returns a `BIT` column is typed `unknown`. MySQL sends it as the column's bytes under a `DECIMAL` type, or as a number under a `BIT` one | Make the column a number first: `if(n > 0, enabled + 0, 0)` |
-| Any other `BIT` a query computes is typed `unknown`, in a column or inside JSON: `max(mask)`, `coalesce(mask, mask)`, a subquery's, or one a view or a `WITH` query computes. MySQL sends it as bytes or as decimal digits, depending on how it runs the query | Make the column a number first: `max(mask + 0)` |
+| Any other `BIT` a query computes is typed `unknown`, or `Json` inside JSON: `max(mask)`, `coalesce(mask, mask)`, a subquery's, or one a view or a `WITH` query computes. MySQL sends it as bytes or as decimal digits, depending on how it runs the query | Make the column a number first: `max(mask + 0)` |
 | A call of `md5`, `sha`, or `sha1` on MySQL 9.6 and later. MySQL moved them out of the server, so a component or a function of yours answers. Reylo keeps MySQL's types for it | Use `sha2`, which MySQL keeps |
 | Two tables, aliases, or `WITH` queries whose names differ only in case, such as `t A` beside `t a`. MySQL tells them apart on Linux, but not on macOS or Windows. Their columns keep MySQL's own types, and their keys don't count | Name them apart by more than case |
 | A fractional number such as `5.5`, passed to an integer parameter that's compared with a column. MySQL then reads the parameter as a `DOUBLE` in later runs of the same prepared statement, which rounds values past 2^53. A query, `update`, or `delete` can match or change the wrong row | Pass whole numbers only. For a threshold that may take a fractional value, write `> cast(:min as decimal(40, 20))` (takes a `string`) |

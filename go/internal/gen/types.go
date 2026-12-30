@@ -152,7 +152,7 @@ type list struct {
 }
 
 // place is where a type stands: its name, how an error names it, and whether it is a parameter's
-// or a value inside a JSON document, which encoding/json reads rather than the driver.
+// or a value inside a JSON document, which is read from its text rather than by the driver.
 type place struct {
 	name  string
 	where string

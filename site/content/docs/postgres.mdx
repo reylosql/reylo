@@ -347,7 +347,7 @@ const rows = await db.run(events);
 select kind, payload from events
 ```
 
-JSON your query builds is typed from what you put in it. That covers the `build_object`, `build_array`, `agg`, and `object_agg` functions, and `to_json` or `to_jsonb` of a whole row or one value. It also covers built `jsonb` objects edited with `||` or `- 'key'`:
+JSON your query builds is typed from what you put in it. That covers the `build_object`, `build_array`, `agg`, and `object_agg` functions, and `to_json` or `to_jsonb` of a whole row or one value. An array's is `Json`. It also covers built `jsonb` objects edited with `||` or `- 'key'`:
 
 ```ts twoslash tab="main.ts"
 import orderSummaries from "./pg_order_summaries.sql";
@@ -1324,7 +1324,7 @@ const user = await db.run(getUser, { id: 1 });
 
 Bun.sql prepares each statement once per connection. To keep a query with [optional filters](/docs/typescript/dynamic-queries) on its indexes, set `plan_cache_mode`.
 
-Use Bun 1.4.4 or later. Reylo decodes the bytes itself there, so each type comes back as on the other drivers. Before 1.4.4, Bun loses a timestamp's microseconds and dates before 1 AD. It fails on some arrays, such as an `int4[]` with a `NULL`. It also parses JSON itself, so a `numeric` inside JSON throws unless cast to `text`.
+Use Bun 1.4.4 or later. Reylo decodes the bytes itself there, so each type comes back as on the other drivers. Before 1.4.4, Bun loses a timestamp's microseconds and dates before 1 AD. It fails on some arrays, such as an `int4[]` with a `NULL`. It also parses JSON itself, so a `numeric` or an integer past 2^53 inside JSON throws unless cast to `text`.
 
 ### PGlite
 
