@@ -78,6 +78,9 @@ Commands:
                            Write queries into one Rust file for tokio-postgres
     --out <file>           The .rs file to write
     --url <url>            Use this database instead of the project's
+  generate:rust-tiberius   Write queries into one Rust file for tiberius
+    --out <file>           The .rs file to write
+    --url <url>            Use this database instead of the project's
   lsp                      Serve the language server for .sql files
     --dialect <name>       The dialect of files whose project names no database
     --allow-url-command    Run a $(command) in direct_url

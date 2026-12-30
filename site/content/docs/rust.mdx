@@ -1,9 +1,9 @@
 ---
 title: Usage with Rust
-description: Typed SQL in Rust. Compile-time macros infer each query's types from your live database and run it on sqlx or tokio-postgres.
+description: Typed SQL in Rust. Compile-time macros infer each query's types from your live database and run it on sqlx, tokio-postgres, or tiberius.
 ---
 
-Reylo types each SQL statement from your live database at compile time and runs it on sqlx or tokio-postgres.
+Reylo types each SQL statement from your live database at compile time and runs it on sqlx, tokio-postgres, or tiberius.
 
 ```rust tab="sqlx"
 let id: i32 = 1;
@@ -19,6 +19,13 @@ let user = reylo::tokio_postgres::query!("select name from users where id = $1",
     .await?;
 ```
 
+```rust tab="tiberius"
+let id: i32 = 1;
+let user = reylo::tiberius::query!("select name from users where id = @id", id)
+    .run(&mut client)
+    .await?;
+```
+
 To name the row type, add methods, or reuse a query, attach `#[reylo::sqlx::sql]` to a module:
 
 ```rust
@@ -29,7 +36,7 @@ pub mod get_user {}
 let user = get_user::Query { id: 1 }.run(&pool).await?;
 ```
 
-Both macros type a query the same way at compile time, and share one offline cache. Pass `.run()` your sqlx pool, connection, or transaction. You can also use their short names, `reylo::query!` and `#[reylo::sql]`. On tokio-postgres, pass a [client or transaction](#tokio-postgres).
+Both macros type a query the same way at compile time, and share one offline cache. Pass `.run()` your sqlx pool, connection, or transaction. You can also use their short names, `reylo::query!` and `#[reylo::sql]`. On tokio-postgres, pass a [client or transaction](#tokio-postgres), and on tiberius, [a client](#tiberius).
 
 If you already use sqlx's macros, [Reylo vs. sqlx](/docs/sqlx) compares the two and shows how to move.
 
@@ -37,13 +44,14 @@ If you already use sqlx's macros, [Reylo vs. sqlx](/docs/sqlx) compares the two 
 
 To use Reylo in Rust, you'll need:
 
-- **sqlx 0.9.1 or later**, with its Tokio runtime and your database's driver. Postgres and MySQL also work on sqlx 0.8. SQLite needs 0.9.1 or later. Or, on Postgres, **tokio-postgres 0.7.17 or later**.
+- **sqlx 0.9.1 or later**, with its Tokio runtime and your database's driver. Postgres and MySQL also work on sqlx 0.8. SQLite needs 0.9.1 or later. Or, on Postgres, **tokio-postgres 0.7.17 or later**. SQL Server needs **tiberius 0.13**.
 - **A running dev database.** Reylo reads your current schema from it each time the crate compiles:
   - **Postgres** 14 to 19
   - **MySQL** 8.0.38 or later
+  - **SQL Server** 2019 or later, and Azure SQL
   - **SQLite**
 
-SQL Server and ClickHouse aren't supported in Rust yet.
+ClickHouse isn't supported in Rust yet.
 
 <div className="dk-steps">
 
@@ -61,13 +69,19 @@ cargo add reylo --no-default-features --features tokio_postgres_0_7,postgres,mac
 cargo add tokio-postgres@0.7
 ```
 
+```sh tab="tiberius"
+cargo add reylo --no-default-features --features tiberius_0_13,sqlserver,macros,migrate,jiff,uuid
+cargo add tiberius@0.13 --no-default-features --features tds73,rustls
+```
+
 Reylo's features choose the driver, the database, and the Rust types the macros write:
 
 ```toml title="Cargo.toml · dependencies.reylo"
 features = [
   "sqlx_0_9",      # the default; or "sqlx_0_8"
   "tokio_postgres_0_7",  # in place of sqlx, or beside it
-  "postgres",      # the default; or "mysql" or "sqlite"
+  "tiberius_0_13",       # for SQL Server
+  "postgres",      # the default; or "mysql", "sqlite", or "sqlserver"
   "jiff",          # dates and times as jiff's types; or "chrono" or "time"
   "uuid",          # uuid as uuid::Uuid
   "rust_decimal",  # numeric as rust_decimal::Decimal; or "bigdecimal"
@@ -121,7 +135,7 @@ Reylo reads your dev database's URL from the `DATABASE_URL` environment variable
 DATABASE_URL=postgres://postgres@localhost:5432/app
 ```
 
-The URL's scheme names the database: `postgres://`, `mysql://`, or `sqlite:`. A SQLite path is relative to `.reylo.yaml`, or to the crate if there isn't one. A crate can read [several databases](/docs/configuration#multiple-databases), each from its own folder in `src/`.
+The URL's scheme names the database: `postgres://`, `mysql://`, `sqlserver://`, or `sqlite:`. A SQLite path is relative to `.reylo.yaml`, or to the crate if there isn't one. A crate can read [several databases](/docs/configuration#multiple-databases), each from its own folder in `src/`.
 
 Cargo can reuse old types after you change `DATABASE_URL`, `.env`, or `REYLO_CONFIG`. After you switch databases or change the schema by hand, clean the affected package:
 
@@ -697,6 +711,68 @@ let ran = reylo::tokio_postgres::migrate!().run(&mut client).await?;
 
 Connect directly, never through a transaction pooler ([Running migrations from code](/docs/migrate/usage#api)).
 
+## tiberius
+
+SQL Server's queries run on tiberius, with the same two macros from `reylo::tiberius`:
+
+```rust
+use reylo::tiberius::{query, sql};
+
+#[sql("select id, name, email from users where id = @id")]
+pub mod get_user {}
+
+let user = get_user::Query { id: 1 }.run(&mut client).await?;
+let posts = query!("select count(*) as n from posts").run(&mut client).await?.n;
+```
+
+Pass `.run()` a `tiberius::Client` over any stream. A pool's connection is one once it's dereferenced:
+
+```rust title="bb8-tiberius"
+let mut client = pool.get().await?;
+let user = get_user::Query { id: 1 }.run(&mut *client).await?;
+```
+
+It fails with a `reylo::tiberius::Error`, whose `SqlServer` variant holds the driver's own error.
+
+tiberius sends every string as `nvarchar`, so SQL Server scans a `varchar` column to compare it. Reylo declares each parameter as the type it inferred, so the column's index is used.
+
+### Transactions [#tiberius-transactions]
+
+tiberius has no transaction type. Begin and commit one on the client:
+
+```rust
+client.simple_query("begin transaction").await?.into_results().await?;
+rename_user::Query { id: 1, name: "Ada" }.run(&mut client).await?;
+client.simple_query("commit").await?.into_results().await?;
+```
+
+### Data types [#tiberius-types]
+
+| SQL type | Rust |
+| --- | --- |
+| `bit` | `bool` |
+| `tinyint`, `smallint`, `int`, `bigint` | `u8`, `i16`, `i32`, `i64` |
+| `real`, `float` | `f32`, `f64` |
+| `decimal`, `numeric`, `money`, `smallmoney` | `Decimal` |
+| `char`, `varchar`, `nchar`, `nvarchar`, `text`, `ntext`, `xml` | `String` |
+| `binary`, `varbinary`, `image`, `rowversion` | `Vec<u8>` |
+| `uniqueidentifier` | `Uuid` |
+| `date`, `time`, `datetime2` | `jiff::civil::Date`, `Time`, `DateTime` |
+| `datetimeoffset` | `jiff::Zoned`, in the offset it was written in |
+| A `for json` subquery | a struct, or a `Vec` of them |
+
+A `money` past 549,755,813,887 is an error, because tiberius reads it as a float. Select it with `cast(x as decimal(19, 4))`.
+
+Cast a `hierarchyid`, `geometry`, `geography`, or `sql_variant` to text in the statement.
+
+### Migrations [#tiberius-migrations]
+
+To run your migrations as the app starts, turn on Reylo's `migrate` feature and pass a client:
+
+```rust
+let ran = reylo::tiberius::migrate!().run(&mut client).await?;
+```
+
 ## Codegen
 
 To write every query's module to one file instead, run:
@@ -709,7 +785,11 @@ reylo generate:rust-sqlx --out src/queries.rs
 reylo generate:rust-tokio-postgres --out src/queries.rs
 ```
 
-For each `.sql` file of the crate, it writes what `#[reylo::sqlx::sql]` or `#[reylo::tokio_postgres::sql]` would: `Query`, `Row`, and `.run()`, in a module named after the file. It needs the [command line](#command-line) installed.
+```sh tab="tiberius"
+reylo generate:rust-tiberius --out src/queries.rs
+```
+
+For each `.sql` file of the crate, it writes what the driver's `#[sql]` macro would: `Query`, `Row`, and `.run()`, in a module named after the file. It needs the [command line](#command-line) installed.
 
 ```text
 src/
@@ -780,7 +860,7 @@ To commit nothing generated, write the modules in `build.rs` instead. Add `reylo
 ```toml title="Cargo.toml"
 [build-dependencies]
 reylo-build = "0.13"                                       # Postgres
-# reylo-build = { version = "0.13", features = ["mysql"] } # or "sqlite"
+# reylo-build = { version = "0.13", features = ["mysql"] } # or "sqlite" or "sqlserver"
 ```
 
 Then generate the queries in `build.rs`:
@@ -797,6 +877,15 @@ fn main() {
 ```rust title="build.rs" tab="tokio-postgres"
 fn main() {
     reylo_build::rust_tokio_postgres()
+        .input("src/queries")
+        .out("queries.rs")
+        .run();
+}
+```
+
+```rust title="build.rs" tab="tiberius"
+fn main() {
+    reylo_build::rust_tiberius()
         .input("src/queries")
         .out("queries.rs")
         .run();
@@ -826,7 +915,7 @@ What Reylo for Rust can't do yet, and what to do instead:
 
 | Limit | Instead |
 | --- | --- |
-| ClickHouse and SQL Server, and drivers other than sqlx | None |
+| ClickHouse, and drivers other than sqlx, tokio-postgres, and tiberius | None |
 | A Postgres multirange column or parameter. sqlx can't prepare one | Cast it with `::text`, or read it as `array(select unnest(col))` |
 | A `NULL` inside an array parameter | Take the rows in a `::rows(…)` |
 | The `\|\|` operator on MySQL. It's `OR` to the server, and joins strings on sqlx's connections | Write `or` or `concat(a, b)` |

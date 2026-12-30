@@ -332,7 +332,7 @@ impl Declared {
             (Declared::Narrow(most), Value::Text(text)) => narrow(most, text),
             (Declared::Decimal { name, whole, scale, kept: false }, Value::Decimal(digits)) => decimal(name, whole, scale, digits),
             (Declared::Decimal { name, whole, scale, kept: true }, Value::Decimal(digits)) => {
-                crate::fit::digits(&digits, whole + scale, scale as i32)?;
+                crate::fit::digits(&digits, whole + scale, scale as i32).map_err(|why| format!("it {why}"))?;
                 (name.into(), ColumnData::String(Some(digits.into())))
             }
             (Declared::Clock { name, kept }, Value::Time(mut parts)) => {
@@ -617,11 +617,49 @@ fn moment<T: Moment>(ty: ColumnType, data: &ColumnData<'static>) -> Read<Option<
     T::of(parts).map(Some).map_or_else(|| retyped(ty), Ok)
 }
 
+/// A value as text, as the command line's own client writes one for a migration's run: a `bit` as `1` or `0`,
+/// bytes in hexadecimal after `\x`, and a time as ISO 8601 writes it, with a space for its `T`.
+#[cfg(feature = "migrate")]
+pub(crate) fn text(ty: ColumnType, data: &ColumnData<'static>) -> Option<String> {
+    let digits = match data {
+        ColumnData::DateTime(_) => 3,
+        ColumnData::Time(v) => (*v)?.scale(),
+        ColumnData::DateTime2(v) => (*v)?.time().scale(),
+        ColumnData::DateTimeOffset(v) => (*v)?.datetime2().time().scale(),
+        _ => 0,
+    };
+    if let Ok(parts) = parts(ty, data) {
+        let Parts { date, clock, east } = parts?;
+        let date = date.map(|(year, month, day)| format!("{year:04}-{month:02}-{day:02}"));
+        let clock = clock.map(|(hour, minute, second, nanos)| {
+            let fraction = format!(".{:07}", nanos / 100);
+            format!("{hour:02}:{minute:02}:{second:02}{}", if digits == 0 { "" } else { &fraction[..=usize::from(digits.min(7))] })
+        });
+        let east = east.map(|east| format!("{}{:02}:{:02}", if east < 0 { '-' } else { '+' }, east.abs() / 3600, east.abs() / 60 % 60));
+        return Some([date, clock, east].into_iter().flatten().collect::<Vec<_>>().join(" "));
+    }
+    match data {
+        ColumnData::Bit(v) => v.map(|v| if v { "1".into() } else { "0".into() }),
+        ColumnData::U8(v) => v.map(|v| v.to_string()),
+        ColumnData::I16(v) => v.map(|v| v.to_string()),
+        ColumnData::I32(v) => v.map(|v| v.to_string()),
+        ColumnData::I64(v) => v.map(|v| v.to_string()),
+        ColumnData::F32(v) => v.map(|v| v.to_string()),
+        ColumnData::F64(v) => v.map(|v| v.to_string()),
+        ColumnData::Numeric(v) => v.map(|v| digits_of(v.value(), u32::from(v.scale()))),
+        ColumnData::Guid(v) => v.map(|v| v.to_string()),
+        ColumnData::Binary(v) => v.as_deref().map(reylo_migrate::db::binary_text),
+        ColumnData::String(_) | ColumnData::Xml(_) => String::read(ty, data).ok().flatten(),
+        _ => None,
+    }
+}
+
 /// A `datetimeoffset`, with the offset it was written in.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Zoned<T>(pub T);
 
+#[cfg(any(feature = "chrono", feature = "_time"))]
 macro_rules! times {
     ($($ty:ty => |$v:ident| $parts:expr),* $(,)?) => {$(
         impl TdsRead for $ty {
@@ -937,6 +975,18 @@ mod tests {
         let read = |ticks| parts(ColumnType::Datetimen, &ColumnData::DateTime(Some(tiberius::time::DateTime::new(0, ticks)))).unwrap().unwrap();
         assert_eq!((read(0).clock, read(1).clock, read(2).clock, read(3).clock), (Some((0, 0, 0, 0)), Some((0, 0, 0, 3_000_000)), Some((0, 0, 0, 7_000_000)), Some((0, 0, 0, 10_000_000))));
         assert_eq!((read(25_919_999).clock, read(0).date), (Some((23, 59, 59, 997_000_000)), Some((1900, 1, 1))));
+    }
+
+    #[cfg(feature = "migrate")]
+    #[test]
+    fn a_migration_s_run_reads_a_value_as_its_text() {
+        let stamp = DateTime2::new(Date::new(day((2026, 1, 1)).unwrap() as u32), Time::new(5, 3));
+        let read = |data| text(ColumnType::Null, &data).unwrap();
+        assert_eq!(read(ColumnData::DateTime2(Some(stamp))), "2026-01-01 00:00:00.005");
+        assert_eq!(read(ColumnData::DateTimeOffset(Some(DateTimeOffset::new(stamp, -90)))), "2025-12-31 22:30:00.005 -01:30");
+        assert_eq!((read(ColumnData::Time(Some(Time::new(3600, 0)))), read(ColumnData::Date(Some(Date::new(0))))), ("01:00:00".into(), "0001-01-01".into()));
+        assert_eq!((read(ColumnData::Bit(Some(true))), read(ColumnData::Binary(Some(vec![0, 255].into())))), ("1".into(), "\\x00ff".into()));
+        assert_eq!(text(ColumnType::Null, &ColumnData::DateTime2(None)), None);
     }
 
     #[test]

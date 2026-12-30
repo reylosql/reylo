@@ -114,6 +114,12 @@ pub mod tiberius {
     pub use crate::tds::{Connection, Error, Result};
     #[cfg(feature = "macros")]
     pub use reylo_macros::{query_tiberius as query, sql_tiberius as sql};
+    /// The project's migrations, compiled in: `reylo::tiberius::migrate!().run(&mut client)` runs `reylo
+    /// migrate deploy` from the app, and `.status(&mut client)` `reylo migrate status` ([`Migrator`]).
+    #[cfg(feature = "migrate")]
+    pub use reylo_macros::migrate_tiberius as migrate;
+    #[cfg(feature = "migrate")]
+    pub use crate::migrate::on_tiberius::Migrator;
 
     /// The types a query's fields have beside the standard library's: those of the crates reylo's features
     /// turn on.

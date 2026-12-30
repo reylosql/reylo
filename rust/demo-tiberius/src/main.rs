@@ -1,0 +1,129 @@
+//! Queries on tiberius, against a live SQL Server loaded with schema.sql.
+//!
+//! `DATABASE_URL=… cargo run -p demo-tiberius --features live`
+
+use futures_util::TryStreamExt;
+use jiff::civil::{date, time};
+use reylo::tiberius::types::Decimal;
+use reylo::tiberius::{Error, query, sql};
+use tiberius::{AuthMethod, Client, Config, EncryptionLevel};
+use tokio::net::TcpStream;
+use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+
+#[sql("select id, name, email, status, active, token, created_at from users where id = @id")]
+mod get_user {}
+
+#[sql("select id, total, fee, weight, ratio, level, rank, placed_at, legacy, minute, ships_on, opens, receipt, note, layout from orders where user_id = @user order by id")]
+mod orders_of {}
+
+#[sql("select count(*) as n, sum(total) as total from orders")]
+mod totals {}
+
+#[sql("insert into users (name, email, token, created_at) output inserted.id, inserted.created_at values (@name, @email, @token, @at)")]
+mod add_user {}
+
+#[sql("update users set name = @name where email = @email")]
+mod rename {}
+
+#[sql("select id from users where status = @status and email like @like order by id")]
+mod with_status {}
+
+#[sql("select o.id, o.total, o.placed_at, o.ships_on, o.receipt from orders o where o.placed_at = @at and o.total = @total and o.ships_on = @ships and o.opens = @opens and o.legacy = @legacy and o.receipt = @receipt and o.ratio = @ratio")]
+mod exactly {}
+
+/// The value itself, through a cast that keeps fewer digits.
+#[sql("select :at::datetime2(3) as at, :total::decimal(6,2) as total, :old::datetime as old")]
+mod kept {}
+
+#[sql("select u.id, (select o.id, o.total, o.placed_at, o.receipt, o.ships_on from orders o where o.user_id = u.id order by o.id for json path) as orders from users u where u.id = @id")]
+mod with_orders {}
+
+type Db = Client<Compat<TcpStream>>;
+
+/// The parts of `sqlserver://sa:password@host:port/database`.
+async fn connect() -> Result<Db, Box<dyn std::error::Error>> {
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo's database");
+    let (login, server) = url.split_once("://").and_then(|(_, rest)| rest.rsplit_once('@')).ok_or("a sqlserver:// URL")?;
+    let (user, password) = login.split_once(':').ok_or("a user and a password")?;
+    let (address, database) = server.split_once('/').ok_or("a database")?;
+    let (host, port) = address.split_once(':').unwrap_or((address, "1433"));
+    let mut config = Config::new();
+    config.host(host);
+    config.port(port.parse()?);
+    config.database(database.split('?').next().unwrap_or_default());
+    config.authentication(AuthMethod::sql_server(user, password));
+    config.encryption(EncryptionLevel::Required);
+    config.trust_cert();
+    let stream = TcpStream::connect(config.get_addr()).await?;
+    stream.set_nodelay(true)?;
+    Ok(Client::connect(config, stream.compat_write()).await?)
+}
+
+fn decimal(text: &str) -> Decimal {
+    text.parse().expect("a decimal")
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut client = connect().await?;
+
+    let ada = get_user::Query { id: 1 }.run(&mut client).await?.expect("ada");
+    let (id, name, email): (i32, &String, &Option<String>) = (ada.id, &ada.name, &ada.email);
+    assert_eq!((id, name.as_str(), email.as_deref(), ada.active), (1, "Ada 😀", Some("ada@example.com"), true));
+    assert!(matches!(ada.status, get_user::Status::Active));
+    assert_eq!(ada.token.map(|token| token.to_string()).as_deref(), Some("6f9619ff-8b86-d011-b42d-00c04fc964ff"));
+    assert_eq!(ada.created_at, date(2026, 10, 20).at(10, 0, 0, 123_000_000));
+    assert!(get_user::Query { id: 99 }.run(&mut client).await?.is_none());
+
+    let orders = orders_of::Query { user: 1 }.run(&mut client).await?;
+    let order = &orders[0];
+    assert_eq!((order.total, order.fee, order.weight, order.ratio, order.level, order.rank), (decimal("1234567890.12"), Some(decimal("214748.3647")), Some(1.5), Some(0.1), Some(255), Some(-32768)));
+    assert_eq!(order.placed_at.to_string(), "2026-10-20T23:30:00.5+05:30[+05:30]");
+    assert_eq!((order.legacy, order.minute), (Some(date(2026, 10, 20).at(23, 59, 59, 997_000_000)), Some(date(2026, 10, 20).at(10, 0, 0, 0))));
+    assert_eq!((order.ships_on, order.opens), (Some(date(9999, 12, 31)), Some(time(23, 59, 59, 0))));
+    assert_eq!((order.receipt.as_deref(), order.note.as_deref(), order.layout.as_deref()), (Some(&[0, 255, 16][..]), Some("a \"quote\""), Some("<a>1</a>")));
+    assert_eq!((orders.len(), orders[1].total, orders[1].fee, orders[1].placed_at.offset().seconds()), (2, decimal("0.05"), None, 0));
+
+    let sum = totals::Query.run(&mut client).await?;
+    assert_eq!((sum.n, sum.total), (2, Some(decimal("1234567890.17"))));
+
+    // Each value finds the row that holds it, whose types the parameters are declared as.
+    let same = exactly::Query {
+        at: order.placed_at.clone(), total: order.total, ships: order.ships_on.unwrap(), opens: order.opens.unwrap(), legacy: order.legacy.unwrap(), receipt: vec![0, 255, 16], ratio: 0.1,
+    };
+    assert_eq!(same.run(&mut client).await?.iter().map(|row| row.id).collect::<Vec<_>>(), [order.id]);
+    // One no order can hold finds none, and isn't rounded to one that some does.
+    let finer = exactly::Query { total: decimal("1234567890.121"), ..same };
+    assert_eq!(finer.run(&mut client).await?.len(), 0);
+
+    let kept = kept::Query { at: date(2026, 10, 20).at(23, 59, 59, 999_999_999), total: decimal("1.50"), old: date(2026, 10, 20).at(23, 59, 59, 999_999_999) }.run(&mut client).await?;
+    assert_eq!((kept.at, kept.total, kept.old), (Some(date(2026, 10, 20).at(23, 59, 59, 999_000_000)), Some(decimal("1.50")), Some(date(2026, 10, 20).at(23, 59, 59, 997_000_000))));
+    let refused = kept::Query { at: date(2026, 10, 20).at(0, 0, 0, 0), total: decimal("1.505"), old: date(2026, 10, 20).at(0, 0, 0, 0) }.run(&mut client).await.unwrap_err();
+    assert_eq!(refused.to_string(), "the parameter total: it keeps 2 digits after the point, so 1.505 would be rounded");
+
+    // Writes, in a transaction the app begins and ends.
+    client.simple_query("begin transaction").await?.into_results().await?;
+    let at = date(2026, 10, 22).at(1, 2, 3, 456_000_000);
+    let added = add_user::Query { name: "Çelik 😀", email: Some("c@example.com"), token: ada.token, at }.run(&mut client).await?;
+    assert_eq!(added.created_at, at);
+    let renamed: u64 = rename::Query { name: "C", email: "c@example.com" }.run(&mut client).await?;
+    assert_eq!((renamed, get_user::Query { id: added.id }.run(&mut client).await?.map(|user| user.name)), (1, Some("C".into())));
+    let duplicate = add_user::Query { name: "D", email: Some("ada@example.com"), token: None, at }.run(&mut client).await.unwrap_err();
+    assert!(matches!(&duplicate, Error::SqlServer(e) if e.code() == Some(2627)), "{duplicate}");
+    client.simple_query("if @@trancount > 0 rollback").await?.into_results().await?;
+    assert_eq!(get_user::Query { id: added.id }.run(&mut client).await?.map(|user| user.id), None);
+
+    let active: Vec<i32> = with_status::Query { status: with_status::Status::Active, like: "ada%" }.stream(&mut client).map_ok(|row| row.id).try_collect().await?;
+    assert_eq!(active, [1]);
+
+    let nested = with_orders::Query { id: 1 }.run(&mut client).await?.expect("ada");
+    let first = &nested.orders.as_ref().expect("orders")[0];
+    assert_eq!((first.id, first.total, first.receipt.as_deref(), first.ships_on), (order.id, order.total, Some(&[0, 255, 16][..]), order.ships_on));
+    assert_eq!(first.placed_at, order.placed_at);
+
+    let id = 2;
+    let bob = query!("select name, email from users where id = @id", id).run(&mut client).await?.expect("bob");
+    assert_eq!((bob.name.as_str(), bob.email), ("Bob", None));
+    println!("tiberius: {} orders, {name}", orders.len());
+    Ok(())
+}

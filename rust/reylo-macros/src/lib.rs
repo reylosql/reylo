@@ -107,6 +107,13 @@ pub fn migrate_tokio_postgres(input: TokenStream) -> TokenStream {
     migrations(input, quote!(::reylo::tokio_postgres::Migrator))
 }
 
+/// `reylo::migrate!()`, run on tiberius: `reylo::tiberius::migrate!().run(&mut client)`.
+#[cfg(feature = "tiberius")]
+#[proc_macro]
+pub fn migrate_tiberius(input: TokenStream) -> TokenStream {
+    migrations(input, quote!(::reylo::tiberius::Migrator))
+}
+
 /// The crate's directory, and the folder of the source file that holds the code at `span`, its links
 /// resolved: the crate's where the compiler names no file.
 fn folder(span: proc_macro2::Span) -> syn::Result<(PathBuf, PathBuf)> {

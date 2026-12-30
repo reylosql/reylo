@@ -394,18 +394,14 @@ fn expand_enum(project: &Arc<Found>, at: &LitStr, mut item: ItemEnum) -> syn::Re
 
     let ident = &item.ident;
     let trait_impl = reylo_build::enum_impl(ident, &type_name, &values);
-    // A query on tokio-postgres reads and binds any `reylo::Enum`.
-    let sqlx = if !cfg!(feature = "sqlx") {
-        quote!()
-    } else if is_type {
-        reylo_build::postgres_impls(ident, &type_name)
-    } else {
-        let db = match dialect {
-            Dialect::Postgres => quote!(Postgres),
-            Dialect::Mysql => quote!(MySql),
-            Dialect::Sqlite => quote!(Sqlite),
-        };
-        reylo_build::text_impls(ident, &db)
+    // A query on tokio-postgres or tiberius reads and binds any `reylo::Enum`.
+    let sqlx = match dialect {
+        _ if !cfg!(feature = "sqlx") => quote!(),
+        _ if is_type => reylo_build::postgres_impls(ident, &type_name),
+        Dialect::Postgres => reylo_build::text_impls(ident, &quote!(Postgres)),
+        Dialect::Mysql => reylo_build::text_impls(ident, &quote!(MySql)),
+        Dialect::Sqlite => reylo_build::text_impls(ident, &quote!(Sqlite)),
+        Dialect::Sqlserver => quote!(),
     };
     Ok(quote!(#item #trait_impl #sqlx))
 }

@@ -14,6 +14,8 @@
 
 #[cfg(feature = "_sqlx")]
 mod on_sqlx;
+#[cfg(feature = "tiberius_0_13")]
+pub(crate) mod on_tiberius;
 #[cfg(feature = "tokio_postgres_0_7")]
 pub(crate) mod on_tokio;
 
