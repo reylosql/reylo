@@ -3,6 +3,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -103,23 +104,6 @@ func reyloEach[T any](ctx context.Context, db DBTX, query string, args []any, sc
 	}
 }
 
-// JSONBytes is the bytes of a ::row(…) or ::rows(…) member: their hex, which the statement decodes.
-type JSONBytes []byte
-
-func (b *JSONBytes) UnmarshalJSON(data []byte) error {
-	var s string
-	if err := json.Unmarshal(data, &s); err != nil {
-		return err
-	}
-	v, err := hex.DecodeString(s)
-	*b = v
-	return err
-}
-
-func (b JSONBytes) MarshalJSON() ([]byte, error) {
-	return json.Marshal(hex.EncodeToString(b))
-}
-
 // reyloByName puts each name's target where its column is, and skip where a column is none of theirs. A
 // statement that selects * returns its table's columns in the table's order, which can be another on
 // another database, beside any added since this code was generated.
@@ -150,14 +134,111 @@ type reyloDiscard struct{}
 
 func (reyloDiscard) Scan(any) error { return nil }
 
-// reyloJSONArg binds a value as its JSON text, nil as JSON's null.
-func reyloJSONArg(v any) driver.Valuer { return reyloJSONValue{v} }
+// reyloMember is a member of a row: its value as JSON writes it, and what a null there is: a null of its
+// own, the member left out for its default, or an error.
+type reyloMember struct {
+	name           string
+	value          any
+	null, optional bool
+	label          string // the composite type whose text the value is
+}
 
-type reyloJSONValue struct{ v any }
+// reyloDocument is a ::row(…) or ::rows(…) parameter, which the statement reads from JSON.
+type reyloDocument struct {
+	parameter string
+	rows      [][]reyloMember
+	one       bool // a ::row(…), which is an object, where a ::rows(…) is an array
+	null      bool // no document at all
+}
 
-func (j reyloJSONValue) Value() (driver.Value, error) {
-	b, err := json.Marshal(j.v)
-	return string(b), err
+func reyloRowsOf[T interface{ reyloMembers() []reyloMember }](parameter string, rows []T, nullable bool) reyloDocument {
+	d := reyloDocument{parameter: parameter, null: nullable && rows == nil}
+	for _, row := range rows {
+		d.rows = append(d.rows, row.reyloMembers())
+	}
+	return d
+}
+
+func reyloRowOf[T interface{ reyloMembers() []reyloMember }](parameter string, row *T) reyloDocument {
+	if row == nil {
+		return reyloDocument{null: true}
+	}
+	return reyloDocument{parameter: parameter, rows: [][]reyloMember{(*row).reyloMembers()}, one: true}
+}
+
+// arg is the document as it is bound.
+func (d reyloDocument) arg() any {
+	text, err := d.text(nil)
+	if err != nil {
+		return reyloUnwritten{err}
+	}
+	return text
+}
+
+// text writes the document, with the text of each composite as ordered gives it. A null where a member takes
+// none is an error: the statement would pass over the whole row.
+func (d reyloDocument) text(ordered func(label, text string) (*string, error)) (any, error) {
+	if d.null {
+		return nil, nil
+	}
+	var b bytes.Buffer
+	json := json.NewEncoder(&b)
+	json.SetEscapeHTML(false)
+	b.WriteByte('[')
+	for i, row := range d.rows {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('{')
+		comma := ""
+		for _, m := range row {
+			where := func(err error) error {
+				if len(d.rows) > 1 {
+					return fmt.Errorf("%s: row %d: member %s: %w", d.parameter, i+1, m.name, err)
+				}
+				return fmt.Errorf("%s: member %s: %w", d.parameter, m.name, err)
+			}
+			if text, ok := m.value.(*string); ok && text != nil && m.label != "" && ordered != nil {
+				inOrder, err := ordered(m.label, *text)
+				if err != nil {
+					return nil, err
+				}
+				m.value = inOrder
+			}
+			before := b.Len()
+			b.WriteString(comma)
+			if err := json.Encode(m.name); err != nil {
+				return nil, where(err)
+			}
+			b.WriteByte(':')
+			start := b.Len()
+			if err := json.Encode(m.value); err != nil {
+				return nil, where(err)
+			}
+			if string(bytes.TrimSpace(b.Bytes()[start:])) == "null" && !m.null {
+				if !m.optional {
+					return nil, where(errors.New("null, which it takes none of"))
+				}
+				b.Truncate(before)
+				continue
+			}
+			comma = ","
+		}
+		b.WriteByte('}')
+	}
+	b.WriteByte(']')
+	if d.one {
+		return string(b.Bytes()[1 : b.Len()-1]), nil
+	}
+	return b.String(), nil
+}
+
+// reyloHex is a member's bytes in hexadecimal, which the statement decodes, or nil for a null.
+func reyloHex(v []byte) any {
+	if v == nil {
+		return nil
+	}
+	return hex.EncodeToString(v)
 }
 
 // reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
@@ -335,3 +416,10 @@ func reyloText(src any) (string, error) {
 	}
 	return "", fmt.Errorf("reylo: the driver gave %T where text was expected", src)
 }
+
+// reyloUnwritten is a parameter that couldn't be written, or a member of one, which fails the statement.
+type reyloUnwritten struct{ err error }
+
+func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
+
+func (u reyloUnwritten) MarshalJSON() ([]byte, error) { return nil, u.err }

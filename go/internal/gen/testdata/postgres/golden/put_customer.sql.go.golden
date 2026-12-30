@@ -25,7 +25,8 @@ func (q PutCustomerQuery) Run(ctx context.Context, db DBTX) (int64, error) {
 	return tag.RowsAffected(), nil
 }
 
-// Queue adds the statement to a batch. Its result is there once the batch's results are closed.
+// Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
+// the parameters as it sends the batch, so change nothing they point to before then.
 func (q PutCustomerQuery) Queue(b *pgx.Batch) *Queued[int64] {
 	r := new(Queued[int64])
 	b.Queue(putCustomerSQL, reyloRows{"public.customers"}, reyloRow{"put_customer.sql: parameter :customer", reyloArg(q.Customer, reyloWriteComposite[Customers]), []string{"public.customers"}}).Exec(func(tag pgconn.CommandTag) error {

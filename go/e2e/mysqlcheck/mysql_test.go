@@ -16,6 +16,7 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 
 	"github.com/reylosql/reylo/go/e2e/dsn"
+	"github.com/reylosql/reylo/go/e2e/mysqlcodecs"
 	"github.com/reylosql/reylo/go/e2e/mysqldb"
 )
 
@@ -126,8 +127,8 @@ func mysqlRun(t *testing.T, dsn string) {
 		t.Fatalf("born %v %v", born, err)
 	}
 	// A rows parameter binds as the JSON MySQL's JSON_TABLE reads.
-	bulkBio, bulkAvatar := "bulk", mysqldb.JSONBytes{0, 0xff, 0xaa}
-	if n, err := (mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: "c@x", Name: "Cy", Bio: &bulkBio, Avatar: &bulkAvatar}, {Email: "d@x", Name: "Di"}}}).Run(ctx, db); err != nil || n != 2 {
+	bulkBio, bulkAvatar := "bulk", []byte{0, 0xff, 0xaa}
+	if n, err := (mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: "c@x", Name: "Cy", Bio: &bulkBio, Avatar: bulkAvatar}, {Email: "d@x", Name: "Di"}}}).Run(ctx, db); err != nil || n != 2 {
 		t.Fatalf("insert rows: %d %v", n, err)
 	}
 	for email, want := range map[string][]byte{"c@x": bulkAvatar, "d@x": nil} {
@@ -137,18 +138,16 @@ func mysqlRun(t *testing.T, dsn string) {
 		}
 	}
 	// A SET member takes a slice of its labels, as a column gives them, and refuses one it doesn't have.
-	tags := func(tags ...mysqldb.InsertUsersRowsTag) *mysqldb.JSONSet[mysqldb.InsertUsersRowsTag] {
-		return ptr(mysqldb.JSONSet[mysqldb.InsertUsersRowsTag](tags))
-	}
+	type tags = []mysqldb.InsertUsersRowsTag
 	for i, c := range []struct {
-		tags *mysqldb.JSONSet[mysqldb.InsertUsersRowsTag]
+		tags tags
 		want any
-	}{{tags("c", mysqldb.InsertUsersRowsTagA), "a,c"}, {tags(), ""}, {nil, nil}, {tags("a", "z"), "z"}, {tags("1"), "1"}, {tags("a,b"), "a,b"}} {
+	}{{tags{"c", mysqldb.InsertUsersRowsTagA}, "a,c"}, {tags{}, ""}, {nil, nil}, {tags{"a", "z"}, "z"}, {tags{"1"}, "1"}, {tags{"a,b"}, "a,b"}} {
 		email := fmt.Sprintf("tags%d@x", i)
 		n, err := mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: email, Name: "T", Tags: c.tags}}}.Run(ctx, db)
 		if i > 2 {
 			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q", c.want)) {
-				t.Errorf("tags %q: %d %v", *c.tags, n, err)
+				t.Errorf("tags %q: %d %v", c.tags, n, err)
 			}
 			continue
 		}
@@ -210,3 +209,78 @@ func TestJSONInt(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+// TestZones writes a time given in another zone than the DSN's as the instant it is, in a TIMESTAMP and a
+// DATETIME, and reads each back, and a day at a midnight that zone skips.
+func TestZones(t *testing.T) {
+	ctx := t.Context()
+	at := time.Date(2026, 6, 1, 23, 30, 0, 999999999, time.FixedZone("", -4*3600))
+	for options, stored := range map[string]string{
+		"time_zone=%27%2B00:00%27":                                     "2026-06-02 03:30:00.999999",
+		"time_zone=%27%2B00:00%27&parseTime=true":                      "2026-06-02 03:30:00.999999",
+		"time_zone=%27-04:00%27&parseTime=true&loc=America%2FNew_York": "2026-06-01 23:30:00.999999",
+	} {
+		db, err := sql.Open("mysql", dsn.MySQL(os.Getenv("MYSQL_URL"), options))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if _, err := db.ExecContext(ctx, "truncate invoices"); err != nil {
+			t.Fatal(err)
+		}
+		// 7 September 2025 starts at 1:00 in Santiago.
+		one := mysqldb.InsertInvoiceQuery{ID: 1, Total: "1.50", Due: time.Date(2025, 9, 7, 23, 0, 0, 0, at.Location()), SentAt: at, SeenAt: at}
+		if _, err := one.Run(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+		r, err := mysqldb.GetInvoiceQuery{ID: 1}.Run(ctx, db)
+		if err != nil || !r.SentAt.Equal(at.Truncate(time.Microsecond)) || !r.SeenAt.Equal(at.Truncate(time.Microsecond)) || !r.Due.Equal(time.Date(2025, 9, 7, 0, 0, 0, 0, time.UTC)) {
+			t.Errorf("%s: read %+v %v", options, r, err)
+		}
+		var text string
+		if err := db.QueryRowContext(ctx, "select concat(cast(sent_at as char), ' ', cast(seen_at as char), ' ', cast(due as char)) from invoices").Scan(&text); err != nil || text != stored+" "+stored+" 2025-09-07" {
+			t.Errorf("%s: stored %s %v", options, text, err)
+		}
+		// What is read goes back in as it is.
+		again := mysqldb.InsertInvoiceQuery{ID: 2, Total: r.Total, Due: r.Due, SentAt: r.SentAt, SeenAt: r.SeenAt}
+		if _, err := again.Run(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+		var same bool
+		if err := db.QueryRowContext(ctx, "select a.sent_at = b.sent_at and a.seen_at = b.seen_at and a.due = b.due from invoices a, invoices b where a.id = 1 and b.id = 2").Scan(&same); err != nil || !same {
+			t.Errorf("%s: written back otherwise %v", options, err)
+		}
+	}
+	db, err := sql.Open("mysql", dsn.MySQL(os.Getenv("MYSQL_URL"), "parseTime=true&loc=America%2FSantiago"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if r, err := (mysqldb.GetInvoiceQuery{ID: 1}).Run(ctx, db); err != nil || r.Due.Format(time.DateOnly) != "2025-09-07" {
+		t.Errorf("a day whose midnight is skipped was read as %+v %v", r, err)
+	}
+	if r, err := (mysqlcodecs.GetInvoiceQuery{ID: 1}).Run(ctx, db); err != nil || r.Due.String() != "2025-09-07" {
+		t.Errorf("a day whose midnight is skipped was read as %+v %v", r, err)
+	}
+}
+
+// TestRowMembers writes a decimal of more digits than a float64 holds, which MySQL reads a JSON number as.
+func TestRowMembers(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("mysql", dsn.MySQL(os.Getenv("MYSQL_URL"), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, "truncate invoices"); err != nil {
+		t.Fatal(err)
+	}
+	day := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	rows := []mysqldb.InsertInvoicesInvoice{{ID: 1, Total: "123456789012345678.91", Due: day, SentAt: "2026-12-29 12:00:00", SeenAt: "2026-12-29 12:00:00.123456"}}
+	if _, err := (mysqldb.InsertInvoicesQuery{Invoices: rows}).Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (mysqldb.GetInvoiceQuery{ID: 1}).Run(ctx, db); err != nil || r.Total != rows[0].Total || !r.Due.Equal(day) || r.Discount != nil || !r.SeenAt.Equal(day.Add(12*time.Hour+123456*time.Microsecond)) {
+		t.Errorf("read %+v %v", r, err)
+	}
+}

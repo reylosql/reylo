@@ -3,6 +3,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -126,8 +127,8 @@ func reyloByName(columns, names []string, targets []any, skip any) ([]any, error
 	return placed, nil
 }
 
-// reyloCivilMicros cuts a time to the microsecond, the finest Postgres and MySQL hold, as their drivers
-// cut a time.Time. The database rounds a finer one: 23:59:59.999999999 up to the next day.
+// reyloCivilMicros cuts a time to the microsecond, the finest MySQL holds, which rounds a finer one:
+// 23:59:59.999999999 up to the next day.
 func reyloCivilMicros[T civil.Time | civil.DateTime](v *T) any {
 	if v == nil {
 		return nil
@@ -148,14 +149,103 @@ type reyloDiscard struct{}
 
 func (reyloDiscard) Scan(any) error { return nil }
 
-// reyloJSONArg binds a value as its JSON text, nil as JSON's null.
-func reyloJSONArg(v any) driver.Valuer { return reyloJSONValue{v} }
+// reyloMember is a member of a row: its value as JSON writes it, and what a null there is: a null of its
+// own, the member left out for its default, or an error.
+type reyloMember struct {
+	name           string
+	value          any
+	null, optional bool
+	label          string // the composite type whose text the value is
+}
 
-type reyloJSONValue struct{ v any }
+// reyloDocument is a ::row(…) or ::rows(…) parameter, which the statement reads from JSON.
+type reyloDocument struct {
+	parameter string
+	rows      [][]reyloMember
+	one       bool // a ::row(…), which is an object, where a ::rows(…) is an array
+	null      bool // no document at all
+}
 
-func (j reyloJSONValue) Value() (driver.Value, error) {
-	b, err := json.Marshal(j.v)
-	return string(b), err
+func reyloRowsOf[T interface{ reyloMembers() []reyloMember }](parameter string, rows []T, nullable bool) reyloDocument {
+	d := reyloDocument{parameter: parameter, null: nullable && rows == nil}
+	for _, row := range rows {
+		d.rows = append(d.rows, row.reyloMembers())
+	}
+	return d
+}
+
+func reyloRowOf[T interface{ reyloMembers() []reyloMember }](parameter string, row *T) reyloDocument {
+	if row == nil {
+		return reyloDocument{null: true}
+	}
+	return reyloDocument{parameter: parameter, rows: [][]reyloMember{(*row).reyloMembers()}, one: true}
+}
+
+// arg is the document as it is bound.
+func (d reyloDocument) arg() any {
+	text, err := d.text(nil)
+	if err != nil {
+		return reyloUnwritten{err}
+	}
+	return text
+}
+
+// text writes the document, with the text of each composite as ordered gives it. A null where a member takes
+// none is an error: the statement would pass over the whole row.
+func (d reyloDocument) text(ordered func(label, text string) (*string, error)) (any, error) {
+	if d.null {
+		return nil, nil
+	}
+	var b bytes.Buffer
+	json := json.NewEncoder(&b)
+	json.SetEscapeHTML(false)
+	b.WriteByte('[')
+	for i, row := range d.rows {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('{')
+		comma := ""
+		for _, m := range row {
+			where := func(err error) error {
+				if len(d.rows) > 1 {
+					return fmt.Errorf("%s: row %d: member %s: %w", d.parameter, i+1, m.name, err)
+				}
+				return fmt.Errorf("%s: member %s: %w", d.parameter, m.name, err)
+			}
+			if text, ok := m.value.(*string); ok && text != nil && m.label != "" && ordered != nil {
+				inOrder, err := ordered(m.label, *text)
+				if err != nil {
+					return nil, err
+				}
+				m.value = inOrder
+			}
+			before := b.Len()
+			b.WriteString(comma)
+			if err := json.Encode(m.name); err != nil {
+				return nil, where(err)
+			}
+			b.WriteByte(':')
+			start := b.Len()
+			if err := json.Encode(m.value); err != nil {
+				return nil, where(err)
+			}
+			if string(bytes.TrimSpace(b.Bytes()[start:])) == "null" && !m.null {
+				if !m.optional {
+					return nil, where(errors.New("null, which it takes none of"))
+				}
+				b.Truncate(before)
+				continue
+			}
+			comma = ","
+		}
+		b.WriteByte('}')
+	}
+	b.WriteByte(']')
+	if d.one {
+		return string(b.Bytes()[1 : b.Len()-1]), nil
+	}
+	return b.String(), nil
 }
 
 // reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
@@ -166,11 +256,24 @@ func reyloOrEmpty[S ~[]E, E any](s S) S {
 	return s
 }
 
+// reyloParseCivilDate reads a date.
+func reyloParseCivilDate(src any) (civil.Date, error) {
+	t, err := reyloParseDate(src)
+	return civil.DateOf(t), err
+}
+
 // reyloParseCivilDateTime reads a date and a time with no zone: MySQL's driver gives its text, or a
 // time.Time where its DSN sets parseTime.
 func reyloParseCivilDateTime(src any) (civil.DateTime, error) {
 	t, err := reyloParseWallClock(src)
 	return civil.DateTimeOf(t), err
+}
+
+// reyloParseDate reads a date, at midnight in UTC. The driver may give it at midnight in another zone, or an
+// hour to either side of it where daylight saving skips that midnight.
+func reyloParseDate(src any) (time.Time, error) {
+	t, err := reyloParseTime(src)
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+12, 0, 0, 0, time.UTC).Truncate(24 * time.Hour), err
 }
 
 // reyloParseJSON reads a JSON document into the type the statement's analysis gave it.
@@ -270,3 +373,10 @@ func reyloText(src any) (string, error) {
 	}
 	return "", fmt.Errorf("reylo: the driver gave %T where text was expected", src)
 }
+
+// reyloUnwritten is a parameter that couldn't be written, or a member of one, which fails the statement.
+type reyloUnwritten struct{ err error }
+
+func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
+
+func (u reyloUnwritten) MarshalJSON() ([]byte, error) { return nil, u.err }

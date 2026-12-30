@@ -219,7 +219,7 @@ func pgxBody(m *mapper, q query, card, sqlConst string, args []string, cols []co
 		return "", fmt.Errorf("the statement's cardinality %q is new to this generator", card)
 	}
 	result := map[string]string{"none": "int64", "one": rowName, "at_most_one": "*" + rowName, "many": "[]" + rowName}[card]
-	fmt.Fprintf(&b, "// Queue adds the statement to a batch. Its result is there once the batch's results are closed.\n")
+	fmt.Fprintf(&b, "// Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads\n// the parameters as it sends the batch, so change nothing they point to before then.\n")
 	fmt.Fprintf(&b, "func (q %s) Queue(b *pgx.Batch) *Queued[%s] {\n\tr := new(Queued[%s])\n", queryName, result, result)
 	switch card {
 	case "none":

@@ -1,5 +1,6 @@
 # Written by run.sh: the statements copied from ../internal/gen/testdata, the code generated for
 # them, the launcher, and SQLite's database.
+/alone/
 /pgdb/
 /pgcodecs/
 /pgexact/

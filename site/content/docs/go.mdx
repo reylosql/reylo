@@ -285,11 +285,13 @@ type InsertUsersUser struct {
 	Email  string     `json:"email"`
 	Name   string     `json:"name"`
 	Bio    *string    `json:"bio"`
-	Avatar *JSONBytes `json:"avatar"`
+	Avatar []byte     `json:"avatar"`
 	Role   *UserRole  `json:"role,omitempty"`
 	Tags   *[]string  `json:"tags,omitempty"`
 }
 ```
+
+Each field has the type a parameter of its own would, so values read from one query go straight into another's rows. On MySQL, a `DATETIME` or `TIMESTAMP` field is a `string`; [choose](#choosing-types) `civil.DateTime` to change that.
 
 Passing a `nil` slice for a non-null array or `::rows(…)` parameter binds an empty array. On MySQL, `go-sql` rejects `?` members because omitting a key requires rewriting the statement per call.
 
@@ -466,13 +468,13 @@ update customers set home = :home where id = :id
 
 You don't need to register the type with pgx. Arrays of composites and arrays of enums work too.
 
-Fields are matched by name, so they can be in another order on another database.
-
 A table's whole row works the same way. This one's struct is `Customers`:
 
 ```sql title="db/customer_row.sql"
 select c as customer from customers c where c.id = :id
 ```
+
+Fields are matched by name, so they can be in another order on another database.
 
 ### JSON
 
@@ -649,6 +651,7 @@ Nullable values become pointers like `*string`. Slices, `json.RawMessage`, and `
 | `uuid`, `uniqueidentifier` | `uuid.UUID` (`github.com/google/uuid`) |
 | Timestamp with time zone | `time.Time`; Postgres `infinity` errors when read |
 | Date or timestamp without time zone | `time.Time`, wall clock in UTC regardless of driver zone |
+| `datetime`, `timestamp` (MySQL) | `time.Time` in the driver's `loc`, UTC by default |
 | `numeric`, `decimal`, `money` (SQL Server) | `pgtype.Numeric` on `go-pgx`; exact text as `string` on `go-sql` |
 | `interval` (Postgres) | `pgtype.Interval` |
 | `time` (Postgres) | `pgtype.Time` |
@@ -659,7 +662,7 @@ Nullable values become pointers like `*string`. Slices, `json.RawMessage`, and `
 | Enum or `CHECK` value list | Named `string` type with a constant per value |
 | `set` (MySQL) | Slice of a named `string` type with a constant per member |
 | Array (Postgres) | Slice; column elements are pointers where they may be null |
-| Composite type (Postgres) | Struct named after it |
+| Composite type or a table's whole row (Postgres) | Struct named after it |
 | `vector` (pgvector, MySQL), `halfvec` | `[]float32` |
 | Built JSON, or JSON with a JSON Schema `CHECK` | Generated struct, slice, map, or scalar via `encoding/json` |
 | Untyped JSON | `json.RawMessage` |
@@ -716,7 +719,7 @@ select id from orders where placed_on >= cast(:since as text)
 
 ### Inside JSON
 
-Values inside JSON documents follow the JSON each database writes. Because `::row(…)` and `::rows(…)` parameters bind as JSON, their fields follow the same rules:
+Values inside JSON documents follow the JSON each database writes:
 
 | Value inside JSON | Go type |
 | --- | --- |
@@ -731,8 +734,6 @@ Values inside JSON documents follow the JSON each database writes. Because `::ro
 | Number that may be an integer or a float, such as a SQLite `BIGINT` column | `json.Number` |
 | Float that may be `NaN` or infinite | `JSONFloat` (in `reylo.go`, handles Postgres `"NaN"` and `"Infinity"`) |
 | Postgres `bytea` | `JSONBytes` (in `reylo.go`, decodes `\x` hex and escape text) |
-| Binary field of a `::rows(…)` parameter on MySQL or SQLite | `JSONBytes`, which takes a `[]byte` |
-| MySQL `set` field of a `::rows(…)` parameter | `JSONSet`, a slice of its labels |
 | SQLite `BOOLEAN`, date, `UUID`, or `NUMERIC` column | `json.RawMessage`; cast it in SQL for a Go type |
 | Enum (including Postgres enum columns) | Statement-local `string` type named after its key |
 
@@ -819,7 +820,7 @@ user, err := db.GetUserQuery{ID: 1}.Run(ctx, sqlDB)
 
 Driver details to keep in mind:
 
-- **MySQL timestamps:** MySQL returns `TIMESTAMP` in the session time zone, while `go-sql-driver/mysql` defaults `loc` to UTC. Set `loc=UTC&time_zone=%27%2B00%3A00%27` in your DSN so `time.Time` holds the stored instant.
+- **MySQL timestamps:** MySQL returns `TIMESTAMP` in the session time zone, while `go-sql-driver/mysql` defaults `loc` to UTC. Set `loc=UTC&time_zone=%27%2B00%3A00%27` in your DSN so `time.Time` holds the stored instant. In a `loc` with daylight saving, the driver misreads a `DATETIME` in the hour the clocks skip.
 - **MySQL `FLOAT`:** MySQL writes `FLOAT` with six significant digits on its text protocol, which `go-sql-driver/mysql` uses for statements without parameters.
 - **SQLite dates as text:** Select `cast(day as blob)` to get the stored text as `[]byte`. Some drivers turn `cast(day as text)` into a `time.Time`, and reading that row fails.
 - **SQLite dates as numbers:** Select `cast(day as integer)`. Some drivers otherwise read any number as Unix time, so `20260102` becomes a day in 1970.

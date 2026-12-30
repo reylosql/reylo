@@ -57,7 +57,8 @@ func (q GetInvoiceQuery) Run(ctx context.Context, db DBTX) (*GetInvoiceRow, erro
 	return reyloAtMostOne(rows, scanGetInvoiceRow)
 }
 
-// Queue adds the statement to a batch. Its result is there once the batch's results are closed.
+// Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
+// the parameters as it sends the batch, so change nothing they point to before then.
 func (q GetInvoiceQuery) Queue(b *pgx.Batch) *Queued[*GetInvoiceRow] {
 	r := new(Queued[*GetInvoiceRow])
 	b.Queue(getInvoiceSQL, q.ID).Query(func(rows pgx.Rows) error {

@@ -43,7 +43,7 @@ func TestCodecs(t *testing.T) {
 		if r, err := (mysqlcodecs.GetInvoiceQuery{ID: 2}).Run(ctx, db); err != nil || r.Discount != nil || r.Paid != nil || r.OpenedAt != nil || r.Doc.Discount != nil {
 			t.Fatalf("nulls %+v %v", r, err)
 		}
-		member := mysqlcodecs.InsertInvoicesInvoice{ID: 3, Total: full.Total, Due: "2026-12-29", SentAt: "2026-12-29 12:00:00", SeenAt: "2026-12-29 12:00:00"}
+		member := mysqlcodecs.InsertInvoicesInvoice{ID: 3, Total: full.Total, Due: r.Due, SentAt: r.SentAt, SeenAt: r.SeenAt}
 		if n, err := (mysqlcodecs.InsertInvoicesQuery{Invoices: []mysqlcodecs.InsertInvoicesInvoice{member}}).Run(ctx, db); err != nil || n != 1 {
 			t.Fatalf("rows %d %v", n, err)
 		}
