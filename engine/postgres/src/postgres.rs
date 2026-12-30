@@ -202,7 +202,7 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
           JOIN pg_catalog.pg_constraint k ON k.contypid OPERATOR(pg_catalog.=) y.oid AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\"), \
         pg_catalog.pg_get_expr(e.adbin, e.adrelid, true), t.routed, \
         NOT EXISTS (SELECT 1 FROM pg_catalog.regexp_matches(e.adbin::pg_catalog.text, ':(?:op)?funcid ([0-9]+)'::pg_catalog.text, 'g'::pg_catalog.text) AS m(found) \
-          JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) (m.found[1])::pg_catalog.oid AND NOT p.proisstrict) FROM tree t \
+          LEFT JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) (m.found[1])::pg_catalog.oid WHERE p.proisstrict IS NOT TRUE) FROM tree t \
         JOIN pg_catalog.pg_class f ON f.oid OPERATOR(pg_catalog.=) t.rel AND f.relkind OPERATOR(pg_catalog.<>) ALL ('{f,p}'::pg_catalog.\"char\"[]) \
         JOIN pg_catalog.pg_attribute d ON d.attrelid OPERATOR(pg_catalog.=) t.rel AND d.attnum OPERATOR(pg_catalog.>) 0 AND NOT d.attisdropped \
           AND d.attgenerated OPERATOR(pg_catalog.<>) ''::pg_catalog.\"char\" \
@@ -2203,7 +2203,7 @@ impl<'a> Engine<'a> {
             attributes.insert((relation, column), (attnum as i32, row));
         }
         for (relation, expressions) in &generated {
-            for column in refused_by_generated(expressions, trust) {
+            for column in refused_by_generated(expressions) {
                 if let Some(&(attnum, _)) = attributes.get(&(relation.as_str(), column.as_str())) {
                     refuses.insert((relation.clone(), attnum), true);
                 }
@@ -2212,7 +2212,7 @@ impl<'a> Engine<'a> {
         // The columns only a child of plain inheritance refuses null in, for the writes that reach it.
         let mut by_children: HashSet<(String, i32)> = HashSet::new();
         for (relation, expressions) in &inherited {
-            for column in refused_by_generated(expressions, trust) {
+            for column in refused_by_generated(expressions) {
                 if let Some(&(attnum, _)) = attributes.get(&(relation.as_str(), column.as_str())) {
                     by_children.insert((relation.clone(), attnum));
                 }
@@ -4940,29 +4940,28 @@ fn nullable_part(registry: &TypeRegistry, mut oid: u32, path: &[analyze::Part]) 
     registry.get(oid).is_some_and(|t| !matches!(t.kind, TypeKind::Domain | TypeKind::Other))
 }
 
-/// The columns generated columns that refuse null refuse it in, of their expressions: those an
-/// expression is NULL for wherever they are NULL ([`infer::nulls_with`]). A column it reads
-/// otherwise, as through `coalesce`, may be NULL. Where the server does not say that every function
-/// the expression runs is strict, so may one whose claim rests on a call a user's operator or
-/// function may stand in for ([`Trust::call_checked`]). No generated column reads another, which
-/// the server refuses, so none is followed through one.
-fn refused_by_generated(expressions: &HashSet<(String, bool)>, trust: &Trust) -> HashSet<String> {
+/// The columns generated columns that refuse null refuse it in, of their expressions, each with
+/// whether every function it runs is strict: those an expression is NULL for wherever they are NULL
+/// ([`infer::nulls_with`]). A column it reads otherwise, as through `coalesce`, may be NULL, and so
+/// may each one beside a function that is not strict, since one may be a cast the server runs and
+/// does not print. No generated column reads another, which the server refuses, so none is
+/// followed through one.
+fn refused_by_generated(expressions: &HashSet<(String, bool)>) -> HashSet<String> {
     use syntax::postgres::protobuf::node::Node as N;
-    let refused = |expression: &str, strict: bool| -> Vec<String> {
+    let refused = |expression: &str| -> Vec<String> {
         let Ok(parsed) = crate::stack::view(&format!("SELECT {expression}")) else { return Vec::new() };
         let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|s| s.node.as_ref()) else { return Vec::new() };
         let Some(N::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return Vec::new() };
         let Some(value) = target.val.as_deref() else { return Vec::new() };
-        infer::nulls_with(value, trust, strict)
+        infer::nulls_with(value)
             .into_iter()
-            .filter(|s| strict || !s.calls.iter().any(|c| trust.call_checked(c)) && !(trust.null_equals && s.calls.iter().any(infer::StrictCall::null_equality)))
-            .filter_map(|s| match s.column.as_slice() {
+            .filter_map(|column| match column.as_slice() {
                 [column] => Some(column.clone()),
                 _ => None,
             })
             .collect()
     };
-    expressions.iter().flat_map(|(expression, strict)| refused(expression, *strict)).collect()
+    expressions.iter().filter(|(_, strict)| *strict).flat_map(|(expression, _)| refused(expression)).collect()
 }
 
 /// Whether a CHECK on array column `column` (`VALUE` in a domain's) keeps every element non-null:

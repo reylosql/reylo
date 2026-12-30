@@ -13,3 +13,9 @@ create table people (id int primary key, first text, last text, title text, body
 create function add_lax(text, int) returns text language sql immutable as $$ select coalesce($1, '') || $2 $$;
 create operator + (leftarg = text, rightarg = int, function = add_lax);
 create table counted (id int primary key, qty int, code text, next int generated always as (qty + 1) stored not null, coded text generated always as (code + 1) stored not null);
+-- A cast may be no part of the expression the server prints: `label` is `status` alone, through a cast
+-- that gives a NULL a label, so `status` may be NULL.
+create type status as enum ('open', 'closed');
+create function status_label(status) returns text language sql immutable as $$ select case when $1 = 'open'::status then 'Open' when $1 = 'closed'::status then 'Closed' else 'Unknown' end $$;
+create cast (status as text) with function status_label(status) as assignment;
+create table tickets (id int primary key, status status, label text generated always as (status) stored not null);

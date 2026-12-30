@@ -26,5 +26,5 @@ create table cased (id int primary key, a int, b int, c int, d int, ga int gener
 -- A generated column a CHECK tests IS NOT NULL refuses NULL as a NOT NULL one does, so `a` and `b`
 -- refuse NULL; `c` reaches its column through `coalesce`, and the CHECK on `gd` tests no NULL.
 create table checked (id int primary key, a text, b int, c int, d text, ga text generated always as (upper(a)) stored, gb int generated always as (b * 2) stored, gc int generated always as (coalesce(c, 0)) stored, gd text generated always as (lower(d)) stored, check (ga is not null), constraint gb_set check (gb is not null and gb > -100), check (gc is not null), check (gd <> ''));
--- `||` takes a NULL array as an empty one, so `tags` may be NULL, and `n` beside it refuses NULL by `+`.
-create table tagged (id int primary key, tags text[], n int, size int generated always as (cardinality(tags || 'x'::text) + n) stored not null);
+-- `||` takes a NULL array as an empty one, so `tags` may be NULL.
+create table tagged (id int primary key, tags text[], size int generated always as (cardinality(tags || 'x'::text)) stored not null);

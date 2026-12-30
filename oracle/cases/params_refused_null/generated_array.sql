@@ -1,1 +1,1 @@
-insert into tagged (id, tags, n) values (:id, :tags, :n)
+insert into tagged (id, tags) values (:id, :tags)
