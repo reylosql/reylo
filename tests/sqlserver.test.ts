@@ -379,6 +379,7 @@ test("SQL Server: each parameter is bound as the server typed it, and comes back
     const tick = await built(root, "tick", "select convert(varchar(30), :a::datetime, 126) as a, convert(varchar(30), :b::datetime, 126) as b, convert(varchar(30), :c::datetime, 126) as c, convert(varchar(30), :d::datetime, 126) as d");
     const day = "2026-10-20T10:00:00";
     assert.deepEqual(plain(await on(db.pool).run(tick, { a: `${day}.0066667`, b: `${day}.0033333`, c: `${day}.99666667`, d: `${day}.0066` })), { a: `${day}.007`, b: `${day}.003`, c: `${day}.997`, d: `${day}.003` });
+    await assert.rejects(async () => on(db.pool).run(cut, { a: late, b: late, c: "2026-10-20T23:59:99.5", d: "23:59:59", e: `${late}Z` }), /Parameter "c" is a SQL Server (?:small)?datetime2?, and "2026-10-20T23:59:99\.5" is not its text/);
     const leap = await built(root, "leap", "select cast(:day as date) as day");
     assert.deepEqual(plain(await on(db.pool).run(leap, { day: "2024-02-29" })), { day: "2024-02-29" });
     // A text or binary value longer than its column is the server's to meet: no match, or error 2628 on a write

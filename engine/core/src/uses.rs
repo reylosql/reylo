@@ -518,7 +518,7 @@ fn sized_within(a: &Param, b: &Param) -> bool {
 /// value holds what a column of that kind does. Elsewhere a name decides what a value becomes, as
 /// Postgres's `cidr` drops the host bits an `inet` keeps.
 fn one_storage(a: &Type, b: &Type, dialect: Dialect) -> bool {
-    let holds = |b: &Type| matches!(&b.kind, Kind::Union(any) if any.members.iter().any(|m| m.kind == a.kind));
+    let holds = |b: &Type| matches!(&b.kind, Kind::Union(any) if a.members().iter().all(|kept| any.members.iter().any(|m| m.kind == kept.kind)));
     let stored = matches!(a.kind, Kind::Union(_)) || of_numeric_affinity(a);
     dialect == Dialect::Sqlite && stored && (a.kind == b.kind || holds(b))
 }

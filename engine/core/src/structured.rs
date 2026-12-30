@@ -60,7 +60,7 @@ use crate::api::{Analysis, Describe, Diagnostic, Scope, UpdateRead};
 use crate::dialect::Dialect;
 use crate::host::{as_bool, as_str, Host, Lazy};
 use crate::lex;
-use crate::types::{Field, IntegerType, Kind, Slot, Type};
+use crate::types::{Field, FloatType, IntegerType, Kind, Slot, Type};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -209,6 +209,13 @@ fn sqlite_cast(written: &str) -> Option<&'static str> {
         ("BLOB", base) if base != "blob" => None,
         (t, _) => Some(t),
     }
+}
+
+/// What SQLite's `CAST(… AS NUMERIC)` keeps of the value it is given: an integer or a float. Text and
+/// bytes it reads as the number they begin with, `'abc'` as 0.
+pub fn sqlite_number() -> Type {
+    let real = FloatType { exponent_bits: 11, mantissa_bits: 52, infinity: true, ..FloatType::default() };
+    Type::union(vec![Type::integer(64), Type::new(Kind::Float(real))])
 }
 
 /// The server's version, which names MariaDB, and the database's character set and collation.
@@ -2186,9 +2193,16 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                     p.ty = integer;
                 }
                 // Nor does it say what a decimal or a time is cast to, and MariaDB's says nothing.
-                let to = cast.around.as_ref().and_then(|(_, after)| after.rsplit_once(" AS ")?.1.strip_suffix(')'));
+                // A window frame's bound is the bare placeholder, of the type written.
+                let to = match &cast.around {
+                    Some((_, after)) => after.rsplit_once(" AS ").and_then(|(_, to)| to.strip_suffix(')')),
+                    None => Some(cast.written.as_str()),
+                };
                 if let Some(ty) = to.filter(|_| dialect == Dialect::Mysql).and_then(declared) {
                     p.ty = ty;
+                }
+                if dialect == Dialect::Sqlite && sqlite_cast(&cast.written) == Some("NUMERIC") {
+                    p.ty = sqlite_number();
                 }
                 // SQL Server's CAST rounds a time finer than its type, so the parameter is held to it.
                 if dialect == Dialect::Sqlserver {
@@ -2239,6 +2253,8 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                         let ty = if dialect == Dialect::Mysql { mysql_type(&m.ty) } else { m.ty.clone() };
                         Type::bytes().named(ty.split('(').next().unwrap_or(&ty).trim())
                     }
+                    // Written to its column a member is bound as it is, and read anywhere else it is cast.
+                    None if dialect == Dialect::Sqlite && f.table.is_none() && sqlite_cast(&m.ty) == Some("NUMERIC") => sqlite_number(),
                     None => declared(&m.ty).or_else(|| probe.columns.get(k).map(|c| c.ty.clone())).unwrap_or_else(Type::unknown),
                 },
                 nullable: !m.not_null,
@@ -2822,6 +2838,10 @@ pub fn mysql_type(written: &str) -> String {
                 t = format!("decimal({p},0){tail}");
             }
         }
+    }
+    // A precision of 0 is the default one.
+    if let Some(tail) = t.strip_prefix("decimal(0,0)") {
+        t = format!("decimal(10,0){tail}");
     }
     for int in ["tinyint", "smallint", "mediumint", "int", "bigint"] {
         if let Some(rest) = t.strip_prefix(&format!("{int}(")) {
@@ -3417,6 +3437,7 @@ mod tests {
         assert_eq!(mysql_type("bigint(20) unsigned"), "bigint unsigned");
         assert_eq!(mysql_type("boolean"), "tinyint(1)");
         assert_eq!(mysql_type("tinyint(1)"), "tinyint(1)");
+        assert_eq!((mysql_type("numeric(0)"), mysql_type("DECIMAL (0, 0) unsigned")), ("decimal(10,0)".into(), "decimal(10,0) unsigned".into()));
         assert_eq!(mysql_type("bit"), "bit(1)");
         assert_eq!(mysql_type("BIT (8)"), "bit(8)");
         assert_eq!(mysql_type("GeometryCollection"), "geomcollection");

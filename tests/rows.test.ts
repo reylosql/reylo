@@ -122,6 +122,8 @@ test("a member is held to its type's own limits, whatever name it is written by:
     [timed("duration", "60", "interval"), "1 day 00:01:30", "1 day 00:01:30"],
     // Digits with no colon, and a Julian day's fraction.
     [timed("datetime", "1", "timestamp(0)"), "20261020T235959.6", "20261020T235959.0"],
+    [timed("datetime", "1/1000", "timestamp(3)"), "2026-10-20t235959.9996", "2026-10-20t235959.999"],
+    [timed("time", "1/1000", "time(3)"), "23:59:9.9996", "23:59:9.999"],
     [timed("datetime", "1", "timestamp(0)"), "20261020235959.6", "20261020235959.0"],
     [timed("datetime", "1", "timestamp(0)"), "J2461334.9999999", "J2461334.9999999"],
   ] as const;

@@ -77,14 +77,14 @@ export function cutFraction(fraction: string, digits: number, legacy?: boolean):
 }
 
 /** A clock's fraction, after its seconds: those a colon stands before, or the last of 6 digits or 14 with none. */
-const CLOCK = /(:\d\d|(?:^|[T\s])(?:\d{8})?\d{6})\.(\d+)/;
+const CLOCK = /(:\d\d?|(?:^|[T\s])(?:\d{8})?\d{6})\.(\d+)/i;
 /** A length of time's, after its seconds alone, never an hour's or a day's: with a colon before them, their unit after, or in a last number of no unit. */
-const LENGTH = /(:\d\d|\d?(?=\.\d+\s*s)|(?:^|\s)[-+]?\d*(?=\.\d+\s*$))\.(\d+)/i;
+const LENGTH = /(:\d\d?|\d?(?=\.\d+\s*s)|(?:^|\s)[-+]?\d*(?=\.\d+\s*$))\.(\d+)/i;
 
 /** A time's text cut to the step its type keeps; any other type's is as it was, an interval's of minutes or longer too, which Postgres cuts itself. */
 export function cutTime(t: Type, text: string): string {
   const { tick } = t as { tick?: string }, legacy = tick === "1/300", digits = legacy ? 3 : secondDigits(t);
-  if (tick === "60" && t.kind === "datetime") return text.replace(/(:\d\d):\d\d(?:\.\d+)?/, "$1:00");
+  if (tick === "60" && t.kind === "datetime") return text.replace(/(:\d\d):[0-5]\d(?:\.\d+)?/, "$1:00");
   if (digits === undefined) return text;
   // One cut to nothing keeps its point: Postgres reads 1:30.0 as minutes and seconds, and 1:30 as hours and minutes.
   return text.replace(t.kind === "duration" ? LENGTH : CLOCK, (_, whole: string, fraction: string) => `${whole}.${cutFraction(fraction, digits, legacy)}`);
