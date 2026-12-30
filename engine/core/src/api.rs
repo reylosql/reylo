@@ -248,6 +248,9 @@ pub struct Param {
 /// A structured parameter's member as its column list writes it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Member {
+    /// The probe column's Postgres type, to compare two uses of the member.
+    #[serde(skip)]
+    pub pg_type: Option<(u32, i32)>,
     /// The type as the column list writes it (`varchar(32)`, `numeric(12,2)`), for the run time's
     /// messages and the modifiers it checks.
     pub written: String,
@@ -271,6 +274,9 @@ impl Param {
 /// A result column: the format's field of a row ([`types::Field`]) and what Reylo's run time reads beside it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Column {
+    /// The base type oid and modifier Postgres describes, for a column list's type check.
+    #[serde(skip)]
+    pub pg_type: Option<(u32, i32)>,
     /// The qualified primary key of a direct value, for TypeScript only. Not part of RTD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
@@ -304,7 +310,7 @@ pub struct Column {
 impl Column {
     /// A column of `ty`, with nothing else known of it.
     pub fn new(name: impl Into<String>, ty: Type, nullable: bool) -> Column {
-        Column { name: name.into(), ty, identity: None, nullable, comment: None, delimiter: None, described: None, whole: None }
+        Column { name: name.into(), ty, identity: None, nullable, comment: None, delimiter: None, described: None, whole: None, pg_type: None }
     }
 
     /// The column as the format writes it: a field of the result's record. An enum type is one
