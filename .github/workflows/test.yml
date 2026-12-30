@@ -579,8 +579,8 @@ jobs:
             *) echo "::error::the release v$version answered $code"; exit 1 ;;
           esac
 
-  # The code reylo generate:blood writes, on Postgres and SQLite: the packages of lab/blood, whose committed
-  # modules must be what the binary writes, then every type in every place a value can be, under each choice of
+  # The code reylo generate:blood writes, on Postgres and SQLite: the packages of lab/blood, whose modules the
+  # binary writes here, then every type in every place a value can be, under each choice of
   # blood.codecs (lab/blood/matrix.ts), a third of it through PgBouncer in transaction mode, which gives
   # each statement another connection than the last had.
   blood:
