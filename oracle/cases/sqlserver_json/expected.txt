@@ -5,7 +5,7 @@ arrayagg.sql: one () -> { present: json nvarchar(≤20 units, UTF-16, ill-formed
 arrayagg_defaults.sql: one () -> { doc: json ({ scores?: (decimal(10,2))[], docs?: json?[], objects?: ({ id: int })[], strings?: nvarchar(UTF-16, ill-formed)[] })[]? }
 arrayagg_empty.sql: one () -> { scores: json decimal(10,2)[]?, fallback: json decimal(10,2)[] }
 arrayagg_grouped.sql: many () -> { user_id: int, scores: json decimal(10,2)[], details: json ({ id: int, title: nvarchar(≤80 units, UTF-16, ill-formed) })[] }
-arrayagg_mixed.sql: many () -> { user_id: int, by_title: json map(string => decimal(10,2)), ids: json int[], summary: json { n: int? } }
+arrayagg_mixed.sql: many () -> { user_id: int, by_title: json map(string => decimal(10,2)), ids: json int[], summary: json { n: int } }
 arrayagg_nested.sql: many () -> { doc: json ({ scores?: decimal(10,2)[] })[]? }
 arrayagg_returning.sql: one () -> { scores: json decimal(10,2)[]? }
 arrayagg_scalar.sql: many () -> { id: int, doc: json { scores: decimal(10,2)[]? } }
@@ -24,9 +24,9 @@ isnull_object.sql: one (id: int) -> { o: json { id?: int } }
 json_query_path.sql: many () -> { c: json?, whole: json { id: int } }
 json_query_promoted.sql: one () -> { doc: json ({ id: int, first?: { title: nvarchar(≤80 units, UTF-16, ill-formed) } })[]? }
 nested.sql: many () -> { id: int, posts: json ({ id: int, title: nvarchar(≤80 units, UTF-16, ill-formed), body?: nvarchar(UTF-16, ill-formed), score: decimal(10,2), at: datetime2, tag?: uniqueidentifier })[]? }
-nested_coalesce.sql: one () -> { doc: json ({ id: int, posts?: nvarchar(UTF-16, ill-formed) })[]? }
+nested_coalesce.sql: one () -> { doc: json ({ id: int, posts: nvarchar(UTF-16, ill-formed) })[]? }
 nested_isnull.sql: one () -> { doc: json ({ id: int, posts: ({ id: int })[] })[]? }
-nested_isnull_constructors.sql: many () -> { doc: json { tuple: (decimal(10,2)), object: { id: int }, part: json?, text: nvarchar(UTF-16, ill-formed)? } }
+nested_isnull_constructors.sql: many () -> { doc: json { tuple: (decimal(10,2)), object: { id: int }, part: json?, text: nvarchar(UTF-16, ill-formed) } }
 nested_isnull_promoted.sql: one () -> { doc: json ({ id: int, first: { id?: int } })[]? }
 nested_isnull_unwrapped.sql: one () -> { doc: json ({ id: int, first: string })[]? }
 nested_isnull_unwrapped_empty.sql: one () -> { doc: json ({ id: int, first: string })[]? }
