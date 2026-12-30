@@ -763,7 +763,8 @@ MySQL has no `::` casts, so Reylo turns `:p::type` into MySQL's `CAST`. It also 
 | `::text`, `::varchar(20)`, `::uuid` | `?`, typed as text, since it then takes the collation of the column it meets |
 | `::date`, `::time`, `::datetime` | `CAST(? AS DATE)`, `CAST(CAST(? AS CHAR) AS TIME)`, `CAST(? AS DATETIME(6))` |
 | `::json` | `CAST(? AS JSON)` |
-| `::bytea`, `::blob` | `CAST(? AS BINARY)` |
+| `::bytea`, `::blob`, `::varbinary(16)` | `CAST(? AS BINARY)` |
+| `::binary(16)` | `CAST(? AS BINARY(16))` |
 | `::int` in `limit` or `offset` | `?`, since MySQL takes only a bare value there |
 | `::timestamptz`, `::boolean` | An error: MySQL has neither type |
 
