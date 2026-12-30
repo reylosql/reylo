@@ -366,11 +366,15 @@ async fn run_all(project: &Project, cwd: &Path, env: &HashMap<String, String>, u
     // NDJSON JSON-RPC 2.0 on stdio, with the analysis made when the first of those runs.
     let child_env = project.resolved_env();
     let root_str = project.root.to_string_lossy().into_owned();
-    let mut failed = false;
+    // The highest of the generators' codes: 2, a database that can't be reached, says more than 1.
+    let mut code = 0;
     let mut prepared: Option<Result<(DialectVersion, Vec<QueryEntry>, SchemaDescriptor), i32>> = None;
     for target in selected {
         if builtin(target.command).is_some() {
-            failed |= run_builtin(target, builtin_url, project.file.as_deref()) != 0;
+            code = code.max(match run_builtin(target, builtin_url, project.file.as_deref()) {
+                known @ (0 | 2) => known,
+                _ => 1,
+            });
             continue;
         }
         if prepared.is_none() {
@@ -425,13 +429,13 @@ async fn run_all(project: &Project, cwd: &Path, env: &HashMap<String, String>, u
                     Some(name) => eprintln!("{} {name}: {message}", Stream::Stderr.paint("bold red", "✗")),
                     None => eprintln!("{} {message}", Stream::Stderr.paint("bold red", "✗")),
                 }
-                failed = true;
+                code = code.max(1);
             }
         }
     }
     match prepared {
-        Some(Err(code)) => code,
-        _ => i32::from(failed),
+        Some(Err(failed)) => code.max(failed),
+        _ => code,
     }
 }
 

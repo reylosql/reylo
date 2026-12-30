@@ -12,7 +12,7 @@ COPY reylo/ /work/reylo/
 CMD ["migrate", "deploy"]
 ```
 
-It reads `DATABASE_URL`, and exits 1 when a migration fails. Copy `.reylo.yaml` too, if you have one.
+It reads `DATABASE_URL`. It exits 1 when a migration fails, and 2 when it can't reach your database. Copy `.reylo.yaml` too, if you have one.
 
 ## Jobs
 

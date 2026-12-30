@@ -240,7 +240,7 @@ impl Host {
             Ok(ready) if ready.get("ready").is_some() => runtime.experimental = serde_json::from_value(ready["experimental"].clone()).unwrap_or_default(),
             Ok(_) => return Err(refused("the runtime answered nothing")),
             Err((e, true)) => return Err(missing(format!("the project has none ({e}): install @tursodatabase/database in the project"))),
-            Err((e, false)) => return Err(refused(&format!("it couldn't open the file: {e}"))),
+            Err((e, false)) => return Err(refused(&format!("it couldn't open the file: {e}")).lost(true)),
         }
         let experimental = runtime.experimental.clone();
         let runtime = Arc::new(tokio::sync::Mutex::new(runtime));

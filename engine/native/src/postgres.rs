@@ -221,7 +221,7 @@ impl Driven {
     /// The schema's fingerprint, read over the session ([`schema`]).
     pub async fn schema(&self) -> Result<crate::Schema, HostError> {
         schema(&self.client).await.map_err(|e| {
-            self.met(answers::session_error(&e).unwrap_or_else(|| HostError { code: e.as_db_error().map(|d| d.code().code().to_string()), ..HostError::new(Kind::Catalog, format!("the schema fingerprint failed: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))) }))
+            self.met(answers::session_error(&e).unwrap_or_else(|| HostError { code: e.as_db_error().map(|d| d.code().code().to_string()), ..HostError::new(answers::catalog_kind(&e), format!("the schema fingerprint failed: {}", e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()))) }))
         })
     }
 

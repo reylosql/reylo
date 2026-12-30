@@ -121,6 +121,13 @@ pub enum HostErrorKind {
     Unanswered,
 }
 
+impl HostErrorKind {
+    /// Whether the connection ended before the server's answer came.
+    pub fn gone(self) -> bool {
+        matches!(self, HostErrorKind::Lost | HostErrorKind::Ended)
+    }
+}
+
 impl HostError {
     pub fn new(kind: HostErrorKind, message: impl Into<String>) -> HostError {
         HostError { kind, message: message.into(), code: None }
@@ -218,7 +225,7 @@ fn lasting<D>() -> AnswerCache<D> {
 fn failed(e: &ReplayError<HostError>, gone: bool) -> Value {
     match e {
         ReplayError::Host(e) if e.kind == HostErrorKind::Locked => json!({ "status": "locked", "message": e.message, "code": e.code }),
-        ReplayError::Host(e) if gone || matches!(e.kind, HostErrorKind::Lost | HostErrorKind::Ended) => json!({ "status": "unreachable", "message": e.message.lines().next().unwrap_or_default() }),
+        ReplayError::Host(e) if gone || e.kind.gone() => json!({ "status": "unreachable", "message": e.message.lines().next().unwrap_or_default() }),
         ReplayError::Host(e) => json!({ "status": "error", "message": e.message, "code": e.code }),
         e => json!({ "status": "error", "message": e.to_string() }),
     }
@@ -317,6 +324,14 @@ pub enum Failure {
 }
 
 impl Failure {
+    /// Whether the database gave no answer, so that a command can't tell what it would have said, and
+    /// exits with 2: it couldn't be reached, it refused the login, or it isn't the database the URL
+    /// names. That is what a failure over an open connection says; one met while opening a connection
+    /// is no answer whatever its kind, as where the server has no database of that name.
+    pub fn unreachable(&self) -> bool {
+        matches!(self, Failure::Unreachable(_) | Failure::Refused(_) | Failure::NotMysql(_))
+    }
+
     /// The failure a program's answer reports.
     #[cfg_attr(not(any(feature = "postgres", feature = "mysql", feature = "clickhouse", feature = "sqlserver")), allow(dead_code))]
     fn of(answer: &Value) -> Failure {

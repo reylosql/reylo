@@ -641,8 +641,8 @@ impl Window {
 fn checked(result: Result<Analysis, Failure>, sql: &str, version: &DialectVersion, dialect: Dialect, project: &Project) -> Result<(StatementDescriptor, Option<Analysis>), Failure> {
     match result {
         Ok(analysis) => Ok((descriptor(sql, &analysis, version.clone(), dialect, Some(project)), Some(analysis))),
-        Err(failure @ (Failure::Unreachable(_) | Failure::Refused(_) | Failure::NotMysql(_))) => Err(failure),
-        Err(Failure::Locked(message) | Failure::Error(message)) => Ok((
+        Err(failure) if failure.unreachable() => Err(failure),
+        Err(failure) => Ok((
             StatementDescriptor {
                 schema: reylo_engine_core::types::SCHEMA.to_string(),
                 dialect: version.clone(),
@@ -654,7 +654,7 @@ fn checked(result: Result<Analysis, Failure>, sql: &str, version: &DialectVersio
                 result: ResultRows::new(Cardinality::Many, Vec::new(), Vec::new(), Vec::new()),
                 types: Default::default(),
                 capabilities: None,
-                diagnostics: vec![Diagnostic { message, start: 0, end: utf16_offset(sql, sql.len()), code: None }],
+                diagnostics: vec![Diagnostic { message: failure.to_string(), start: 0, end: utf16_offset(sql, sql.len()), code: None }],
             },
             None,
         )),
