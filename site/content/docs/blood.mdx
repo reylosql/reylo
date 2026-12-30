@@ -381,7 +381,11 @@ A value its type can't hold is refused, never rounded or cut:
 
 A time finer than a microsecond is cut when it's sent to Postgres.
 
-To read arrays of arrays, set [`allow_nested_arrays`](/docs/configuration#allow_nested_arrays) to `true`. Every array is then a `Vec` of `Nested`, whose items are an `.Item` or a `.List`.
+To read arrays of arrays, set [`allow_nested_arrays`](/docs/configuration#allow_nested_arrays) to `true`. An array of integers is then this:
+
+```blood
+let cells: Vec<app.queries.Nested<i32>> = [.List([.Item(1), .Item(2)]), .List([.Item(3), .Item(4)])]
+```
 
 ### Choosing types
 
