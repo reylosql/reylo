@@ -190,6 +190,8 @@ func TestRowParameterMembers(t *testing.T) {
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "json", Schema: []byte(`{"type": "object"}`)}}, `map[string]json.RawMessage {name: "x", value: reyloOrEmptyMap(r.X)}`},
 		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "json", Schema: []byte(`{"type": "object"}`)}, Nullable: true}, `*map[string]json.RawMessage {name: "x", value: reyloFillMap(r.X), null: true}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "json", Schema: []byte(`{"type": "object"}`)}, Optional: true}, `*map[string]json.RawMessage {name: "x", value: reyloFillMap(r.X), absent: r.X == nil}`},
+		// JSON whose schema takes a null writes one, which a row refuses, since the database would read NULL.
+		{"sqlite", Codecs{}, Slot{Type: &Type{Kind: "json", Schema: []byte(`{"type": ["object", "null"]}`)}}, `*map[string]json.RawMessage {name: "x", value: r.X}`},
 		// A type with no Go type of its own goes as its text.
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "range", Label: "public.floatrange"}}, `string {name: "x", value: r.X}`},
 	} {

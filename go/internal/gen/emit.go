@@ -736,7 +736,7 @@ func (m *mapper) member(s Slot, goType, field string, composite bool) string {
 	switch {
 	case !s.Nullable && (isSlice(goType) || isMap(goType)):
 		field = m.orEmpty(goType, field)
-	case strings.HasPrefix(goType, "*"):
+	case strings.HasPrefix(goType, "*") && !(s.Type.Kind == "json" && admitsNull(s.Type.Schema)):
 		field = m.filled(goType[1:], field)
 	}
 	value := field
