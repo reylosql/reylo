@@ -301,7 +301,7 @@ function methods(kind: Kind, level: Level): any {
         const { signal } = options;
         try {
           placed(q, params, options);
-          const bound = encode(q, params, level.client);
+          const bound = encode(q, params);
           Object.assign(bound, { signal, trace });
           return materialize(q, await inTurn(level, (level.parent ? !kind.pipelines : !!kind.serial?.(level.client, q, bound)) || !!q.before, async () => {
             let sent = false;
@@ -453,7 +453,7 @@ export async function batched(d: Driver, client: Client, { statement, run, rows 
     if (!item?.query) throw new TypeError("batch() takes queries with their parameters bound, as query.bindParams(params) returns them.");
     const q = statementOf(item.query, d);
     try {
-      const values = encode(q, item.params, client);
+      const values = encode(q, item.params);
       return { ...item, q, values, statement: statement(q, values) };
     } catch (error) {
       throw named(q, error);

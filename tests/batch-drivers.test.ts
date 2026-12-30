@@ -11,8 +11,7 @@ import { reylo as neonHttp } from "../src/adapters/neon.ts";
 import { reylo as turso } from "../src/adapters/turso.ts";
 import { count, defineQuery, orderBy, where } from "../src/index.ts";
 import type { Batches } from "../src/adapter-types.ts";
-import { columnKind } from "../src/values.ts";
-import { field, lite, pg, record } from "./descriptors.ts";
+import { lite, pg } from "./descriptors.ts";
 import { driver, DRIVERS, pgLive, postgresDatabase } from "./helpers.ts";
 
 const missing = ["@libsql/client", "@tursodatabase/database", "drizzle-orm"].find((d) => !existsSync(join(DRIVERS, d)));
@@ -210,13 +209,6 @@ test("batch() on Neon's neon() function runs one transaction() in one request, a
   // The check goes before the batch, once for each client.
   assert.deepEqual(await neonHttp(sql).batch([pay.bindParams({ m: "1.00" }), pay.bindParams({ m: "2.00" })]), [{ m: "$1.00" }, { m: "$2.00" }]);
   assert.deepEqual(requests.slice(before).map((r: any) => r.query ?? r.queries.length), ["select 1234.50::numeric::money::text as m", 2]);
-  // A row value's fields go in the live type's order, asked before the batch too.
-  await sql.query("create type pair as (b text, a text)");
-  const pair = record([field("a", pg("text")), field("b", pg("text"))], "public.pair");
-  const paired = defineQuery<{ p: { a: string; b: string } }, { p: string }, "one", "postgres">({ dialect: "postgres", sql: "select to_jsonb($1::pair)::text as p", params: ["p"], cardinality: "one", inputs: { p: { type: pair, kind: columnKind(pair, "postgres"), nullable: false } }, columns: [["p", "text"]], source: "pair.sql" });
-  const asked = requests.length;
-  assert.deepEqual(await neonHttp(sql).batch([paired.bindParams({ p: { a: "A", b: "B" } }), paired.bindParams({ p: { a: "C", b: "D" } })]), [{ p: '{"a": "A", "b": "B"}' }, { p: '{"a": "C", "b": "D"}' }]);
-  assert.deepEqual(requests.slice(asked).map((r: any) => r.queries?.length ?? 1), [1, 2]);
   // Reylo reads Neon's results after the transaction committed: a value it can't read rejects saying so, and the write is kept.
   await sql.query(`alter database ${new URL(url).pathname.slice(1)} set datestyle = 'SQL, DMY'`);
   await assert.rejects(neonHttp(sql).batch([add.bindParams({ email: "e@x", born: "1999-09-09" })]), /^TypeError: The batch committed, and a result could not be read: add\.sql: The database wrote a date or a time as "09\/09\/1999"/);
