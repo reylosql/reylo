@@ -539,12 +539,89 @@ fn time(text: &str) -> bool {
     read() == Some(true)
 }
 
-/// A host name's label: letters, digits and hyphens inside, at most 63.
+/// A host name's label: letters, digits and hyphens inside, at most 63. One with `--` in its third and fourth
+/// places is an encoded name, `xn--`, which decodes to one IDNA 2008 allows.
 fn label(text: &str) -> bool {
     let plain = !text.is_empty() && text.len() <= 63 && !text.starts_with('-') && !text.ends_with('-') && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    // One with `--` in its third and fourth places is an encoded name, `xn--`, taken as it is written, where
-    // TypeScript's check decodes it.
-    plain && (text.get(2..4) != Some("--") || text[..2].eq_ignore_ascii_case("xn") && text.len() > 4)
+    plain && (text.get(2..4) != Some("--") || text[..2].eq_ignore_ascii_case("xn") && punycode(&text[4..].to_ascii_lowercase()).is_some_and(|label| unicode_label(&label)))
+}
+
+/// RFC 3492's decoding of a Punycode string, none where it is not one.
+fn punycode(text: &str) -> Option<Vec<char>> {
+    const BASE: u64 = 36;
+    let (plain, encoded) = text.rsplit_once('-').filter(|(plain, _)| !plain.is_empty()).unwrap_or(("", text));
+    if plain.is_empty() && encoded.is_empty() {
+        return None;
+    }
+    let mut out: Vec<char> = plain.chars().collect();
+    let (mut n, mut i, mut bias) = (128u64, 0u64, 72u64);
+    let mut digits = encoded.bytes().map(|b| match b {
+        b'a'..=b'z' => Some(u64::from(b - b'a')),
+        b'0'..=b'9' => Some(u64::from(b - b'0') + 26),
+        _ => None,
+    });
+    while digits.len() > 0 {
+        let (old, mut weight, mut k) = (i, 1u64, BASE);
+        loop {
+            let digit = digits.next()??;
+            i = i.checked_add(digit.checked_mul(weight)?)?;
+            let threshold = k.saturating_sub(bias).clamp(1, 26);
+            if digit < threshold {
+                break;
+            }
+            weight = weight.checked_mul(BASE - threshold)?;
+            k += BASE;
+        }
+        let points = out.len() as u64 + 1;
+        let mut delta = (i - old) / if old == 0 { 700 } else { 2 };
+        delta += delta / points;
+        bias = 0;
+        while delta > 455 {
+            delta /= BASE - 1;
+            bias += BASE;
+        }
+        bias += BASE * delta / (delta + 38);
+        n = n.checked_add(i / points)?;
+        i %= points;
+        out.insert(i as usize, char::from_u32(u32::try_from(n).ok()?)?);
+        i += 1;
+    }
+    Some(out)
+}
+
+/// Whether IDNA 2008 allows a decoded label: the contextual rules of RFC 5892's appendix A for a middle dot, a Greek
+/// keraia, a Hebrew geresh and gershayim, a Katakana middle dot, both sets of Arabic digits and the joiners, no
+/// combining mark first, and none of the characters it disallows by name. A zero width non-joiner that follows no
+/// virama is taken where it joins two letters of a joining script, short of the joining types the rule names.
+fn unicode_label(label: &[char]) -> bool {
+    const VIRAMA: [u32; 65] = [
+        0x094d, 0x09cd, 0x0a4d, 0x0acd, 0x0b4d, 0x0bcd, 0x0c4d, 0x0ccd, 0x0d3b, 0x0d3c, 0x0d4d, 0x0dca, 0x0e3a, 0x0eba, 0x0f84, 0x1039, 0x103a, 0x1714, 0x1715, 0x1734, 0x17d2, 0x1a60, 0x1b44, 0x1baa, 0x1bab, 0x1bf2, 0x1bf3, 0x2d7f, 0xa806, 0xa82c, 0xa8c4, 0xa953,
+        0xa9c0, 0xaaf6, 0xabed, 0x10a3f, 0x11046, 0x11070, 0x1107f, 0x110b9, 0x11133, 0x11134, 0x111c0, 0x11235, 0x112ea, 0x1134d, 0x11442, 0x114c2, 0x115bf, 0x1163f, 0x116b6, 0x1172b, 0x11839, 0x1193d, 0x1193e, 0x119e0, 0x11a34, 0x11a47, 0x11a99, 0x11c3f, 0x11d44, 0x11d45, 0x11d97, 0x11f41, 0x11f42,
+    ];
+    const JOINING: &str = r"[\p{Script=Arabic}\p{Script=Syriac}\p{Script=Nko}\p{Script=Mongolian}\p{Script=Mandaic}\p{Script=Manichaean}\p{Script=Adlam}\p{Script=Hanifi_Rohingya}\p{Script=Sogdian}]";
+    let is = |c: Option<&char>, class: &str| c.is_some_and(|c| Regex::with_flags(class, "u").is_ok_and(|class| class.find(c.encode_utf8(&mut [0; 4])).is_some()));
+    let virama = |c: Option<&char>| c.is_some_and(|c| VIRAMA.contains(&u32::from(*c)));
+    if label.is_empty() || is(label.first(), r"\p{M}") || label.get(2..4) == Some(&['-', '-']) {
+        return false;
+    }
+    let allowed = |(i, c): (usize, &char)| {
+        let (before, after) = (i.checked_sub(1).and_then(|i| label.get(i)), label.get(i + 1));
+        match u32::from(*c) {
+            0x0640 | 0x07fa | 0x302e | 0x302f | 0x3031..=0x3035 | 0x303b => false,
+            0x00b7 => before == Some(&'l') && after == Some(&'l'),
+            0x0375 => is(after, r"\p{Script=Greek}"),
+            0x05f3 | 0x05f4 => is(before, r"\p{Script=Hebrew}"),
+            0x30fb => label.iter().any(|c| *c != '\u{30fb}' && is(Some(c), r"[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]")),
+            0x200d => virama(before),
+            0x200c => {
+                let letter = |c: &&char| !is(Some(*c), r"\p{Mn}");
+                virama(before) || is(label[..i].iter().rev().find(letter), JOINING) && is(label[i + 1..].iter().find(letter), JOINING)
+            }
+            _ => true,
+        }
+    };
+    let has = |digits: std::ops::RangeInclusive<char>| label.iter().any(|c| digits.contains(c));
+    label.iter().enumerate().all(allowed) && !(has('\u{660}'..='\u{669}') && has('\u{6f0}'..='\u{6f9}'))
 }
 
 /// RFC 5321's mailbox, in ASCII: a dot-string or a quoted string, `@`, and a domain or an address in brackets.
@@ -703,10 +780,6 @@ mod tests {
             let groups: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
             for group in groups.iter().filter(|group| !refused(&group["schema"])) {
                 let schema = JsonSchema::new(Box::leak(group["schema"].to_string().into_boxed_str()));
-                // Encoded names, which this check doesn't decode.
-                if group["description"].as_str().is_some_and(|says| says.contains("punycode")) {
-                    continue;
-                }
                 for test in group["tests"].as_array().unwrap() {
                     let valid = schema.check(&mut test["data"].clone());
                     if valid.is_ok() == (test["valid"] == true) { passed += 1 } else { failed.push(format!("{}: {}: {} ({valid:?})", file.file_stem().unwrap().to_string_lossy(), group["description"], test["description"])) }
