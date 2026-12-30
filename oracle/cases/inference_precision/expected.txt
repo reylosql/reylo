@@ -19,7 +19,7 @@ whole_row_agg_grouped.sql: many () -> { kind: text(¬NUL, 'click' | 'key'), even
 whole_row_array_agg_built.sql: many () -> { kind: text(¬NUL, 'click' | 'key'), rows: (public.events{ id: int4?, kind: text(¬NUL)?, payload: jsonb?, note: text(¬NUL)? })[] } key (kind)
 whole_row_array_agg_in_json.sql: many () -> { kind: text(¬NUL, 'click' | 'key'), rows: jsonb { rows: (public.events{ id: int4, kind: text(¬NUL, 'click' | 'key'), payload: jsonb { x?: integer, y?: integer, code?: string, *: any }, note: text(¬NUL)? })[] } } key (kind)
 whole_row_array_agg_outer_in_json.sql: many () -> { id: int4, rows: jsonb { rows: (public.posts{ id: int4, user_id: int4?, title: text(¬NUL), published_at: timestamptz? }?)[] } } key (id)
-whole_row_beside_with.sql: many (id: int4) -> { u: public.users{ id: int4, name: text(¬NUL), email: text(¬NUL)? }, gone: jsonb record?[] }
+whole_row_beside_with.sql: many (id: int4) -> { u: public.users{ id: int4, name: text(¬NUL), email: text(¬NUL)? }, gone: jsonb map(string => json?)?[] }
 whole_row_json_derived.sql: many () -> { id: int4, post: jsonb { id: int4, title: text(¬NUL), published_at: timestamptz?, late: text(¬NUL)? }? } key (id)
 whole_row_json_full_joined.sql: many () -> { author: jsonb { id: int4, name: text(¬NUL), email: text(¬NUL)? }?, post: jsonb { id: int4, user_id: int4?, title: text(¬NUL), published_at: timestamptz? }? }
 whole_row_json_function.sql: many () -> { id: int4, step: jsonb int4? }
