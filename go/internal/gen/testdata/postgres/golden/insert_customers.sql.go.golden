@@ -53,7 +53,7 @@ func (r InsertCustomersCustomer) reyloMembers() []reyloMember {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertCustomersQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	tag, err := db.Exec(ctx, insertCustomersSQL, reyloRows{"public.address"}, reyloRow{"insert_customers.sql: parameter :customers", reyloRowsArg("insert_customers.sql: parameter :customers", reyloOrEmpty(q.Customers), false), []string{"public.address"}})
+	tag, err := db.Exec(ctx, insertCustomersSQL, reyloRowsArg("insert_customers.sql: parameter :customers", reyloOrEmpty(q.Customers), false))
 	if err != nil {
 		return 0, err
 	}
@@ -64,7 +64,7 @@ func (q InsertCustomersQuery) Run(ctx context.Context, db DBTX) (int64, error) {
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q InsertCustomersQuery) Queue(b *pgx.Batch) *Queued[int64] {
 	r := new(Queued[int64])
-	b.Queue(insertCustomersSQL, reyloRows{"public.address"}, reyloRow{"insert_customers.sql: parameter :customers", reyloRowsArg("insert_customers.sql: parameter :customers", reyloOrEmpty(q.Customers), false), []string{"public.address"}}).Exec(func(tag pgconn.CommandTag) error {
+	b.Queue(insertCustomersSQL, reyloRowsArg("insert_customers.sql: parameter :customers", reyloOrEmpty(q.Customers), false)).Exec(func(tag pgconn.CommandTag) error {
 		r.value, r.done = tag.RowsAffected(), true
 		return nil
 	})
