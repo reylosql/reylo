@@ -893,9 +893,18 @@ impl Builder<'_> {
     /// Whether `e` is a copy ([`Builder::split`]) of a value that is not one for the whole statement,
     /// which the server takes from a row, and so is NULL where it returns its one row over no rows
     /// (measured on 8.0 and 8.4, through SQL_BUFFER_RESULT).
-    fn copied_over_no_rows(&self, e: &Expr) -> bool {
+    fn copied_over_no_rows(&mut self, e: &Expr) -> bool {
         let ctx = self.stack[self.stack.len() - 1].ctx;
-        self.split && self.nulled_over_no_rows(ctx) && (crate::mysql::reads_row(e, self.columns) || crate::mysql_keys::calls_unvouched(e))
+        self.split && self.nulled_over_no_rows(ctx) && (crate::mysql_keys::calls_unvouched(e) || (crate::mysql::reads_row(e, self.columns) && !self.reads_rows_around(e)))
+    }
+
+    /// Whether each column an expression reads where the walk stands is certainly one of a query around that
+    /// one, whose row is there ([`Builder::reads_rows_there`]) though this query's own may not be.
+    fn reads_rows_around(&mut self, e: &Expr) -> bool {
+        self.nulled_rows.push(self.stack[self.stack.len() - 1].ctx);
+        let there = self.stack.len() > 1 && self.reads_rows_there(e);
+        self.nulled_rows.pop();
+        there
     }
 
     /// Whether a `CASE`, an `IF` or a `coalesce` copies its values, which a copy where it splits
@@ -1409,7 +1418,7 @@ impl Builder<'_> {
         // it that rolls up nulls its columns all the same.
         let own = self.rollups.contains(&ctx);
         let rolled = self.rolled > usize::from(own) || (own && self.reads_grouped_rows());
-        let nulled = rolled || (crate::mysql::reads_row(e, self.columns) && (self.nulled_over_no_rows(ctx) || (!self.nulled_rows.is_empty() && !self.reads_rows_there(e)))) || self.copied_over_no_rows(e);
+        let nulled = rolled || (crate::mysql::reads_row(e, self.columns) && ((self.nulled_over_no_rows(ctx) && !self.reads_rows_around(e)) || (!self.nulled_rows.is_empty() && !self.reads_rows_there(e)))) || self.copied_over_no_rows(e);
         if nulled {
             return Shape::Nullable(Box::new(Shape::Column { probe, index }));
         }
