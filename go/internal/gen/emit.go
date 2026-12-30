@@ -194,6 +194,7 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 	if p.target == chLib {
 		// What a value is read from is often left for Go to infer, and then its type isn't in the file.
 		text := strings.Join(slices.Concat(params, rowFields, f.decls, []string{body}), "")
+		maps.Copy(f.imports, f.known)
 		maps.DeleteFunc(f.imports, func(imp string, _ bool) bool { return !strings.Contains(text, path.Base(imp)+".") })
 	}
 

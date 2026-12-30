@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 # Generates Go code for each dialect's statements in ../internal/gen/testdata, on a database made
 # from its schema, and runs the checks on the drivers people use. A dialect whose URL is unset
-# (REYLO_TEST_PG, REYLO_TEST_MYSQL, REYLO_TEST_SQLSERVER) is skipped, and so is a check of it;
+# (REYLO_TEST_PG, REYLO_TEST_MYSQL, REYLO_TEST_SQLSERVER, REYLO_TEST_CLICKHOUSE) is skipped, and so is a check of it;
 # REYLO_GO_E2E_ALL=1 refuses a skip, as CI runs it. SQLite always runs. The matrix (matrix/) runs every
 # type of a dialect in every place a value can be, MySQL's on REYLO_TEST_MYSQL_9 where that is set, since
 # an older server has no VECTOR.
 set -euo pipefail
 cd "$(dirname "$0")"
 if [ "${REYLO_GO_E2E_ALL:-}" = 1 ]; then
-  for v in REYLO_TEST_PG REYLO_TEST_MYSQL REYLO_TEST_MYSQL_9 REYLO_TEST_SQLSERVER; do
+  for v in REYLO_TEST_PG REYLO_TEST_MYSQL REYLO_TEST_MYSQL_9 REYLO_TEST_SQLSERVER REYLO_TEST_CLICKHOUSE REYLO_TEST_CLICKHOUSE_NATIVE; do
     [ -n "${!v:-}" ] || { echo "run.sh: $v is unset" >&2; exit 1; }
   done
 fi
 # The checkout's own engine, as the loader's tests run it, where one is built and none is named.
 if [ -z "${REYLO_ENGINE_PATH:-}" ] && [ -x ../../target/release/reylo ]; then export REYLO_ENGINE_PATH="$PWD/../../target/release/reylo"; fi
-rm -rf alone matrixdb sqlitecodecs pgdb pgcodecs pgexact gisdb mysqldb mysqlcodecs sqlitedb mssqldb mssqlcodecs
+rm -rf alone matrixdb sqlitecodecs pgdb pgcodecs pgexact gisdb mysqldb mysqlcodecs sqlitedb mssqldb mssqlcodecs clickhousedb clickhousecodecs
 (cd .. && go build -o e2e/.bin/reylo ./cmd/reylo)
 go run ./setup > setup.env
 set -a; . ./setup.env; set +a
@@ -40,6 +40,7 @@ if [ -n "${PG_URL:-}" ]; then alone go-pgx postgres "$PG_URL"; fi
 if [ -n "${PG_GIS_URL:-}" ]; then alone go-pgx postgis "$PG_GIS_URL"; fi
 if [ -n "${MYSQL_URL:-}" ]; then alone go-sql mysql "$MYSQL_URL"; fi
 if [ -n "${SQLSERVER_URL:-}" ]; then alone go-sql sqlserver "$SQLSERVER_URL"; fi
+if [ -n "${CLICKHOUSE_URL:-}" ]; then alone go-clickhouse clickhouse "$CLICKHOUSE_URL"; fi
 gen go-sql sqlitedb sqlite "$SQLITE_URL"
 coded go-sql sqlitecodecs sqlite "$SQLITE_URL"
 skip=()
@@ -47,9 +48,10 @@ if [ -n "${PG_URL:-}" ]; then gen go-pgx pgdb postgres "$PG_URL"; coded go-pgx p
 if [ -n "${PG_GIS_URL:-}" ]; then gen go-pgx gisdb postgis "$PG_GIS_URL"; else skip+=(./gischeck); fi
 if [ -n "${MYSQL_URL:-}" ]; then gen go-sql mysqldb mysql "$MYSQL_URL"; coded go-sql mysqlcodecs mysql "$MYSQL_URL"; else skip+=(./mysqlcheck); fi
 if [ -n "${SQLSERVER_URL:-}" ]; then gen go-sql mssqldb sqlserver "$SQLSERVER_URL"; coded go-sql mssqlcodecs sqlserver "$SQLSERVER_URL"; else skip+=(./mssqlcheck); fi
+if [ -n "${CLICKHOUSE_URL:-}" ]; then gen go-clickhouse clickhousedb clickhouse "$CLICKHOUSE_URL"; coded go-clickhouse clickhousecodecs clickhouse "$CLICKHOUSE_URL"; else skip+=(./clickhousecheck); fi
 packages=(./sqlitedb ./sqlitecodecs ./moderncsql ./mattnsql ./ncrucessql)
-for d in pgdb pgcodecs pgexact gisdb mysqldb mysqlcodecs mssqldb mssqlcodecs; do [ -d "$d" ] && packages+=("./$d"); done
-for p in ./pgcheck ./gischeck ./mysqlcheck ./mssqlcheck; do
+for d in pgdb pgcodecs pgexact gisdb mysqldb mysqlcodecs mssqldb mssqlcodecs clickhousedb clickhousecodecs; do [ -d "$d" ] && packages+=("./$d"); done
+for p in ./pgcheck ./gischeck ./mysqlcheck ./mssqlcheck ./clickhousecheck; do
   [ -d "$p" ] || continue
   [[ " ${skip[*]:-} " == *" $p "* ]] && echo "run.sh: skipped $p, its URL is unset" || packages+=("$p")
 done

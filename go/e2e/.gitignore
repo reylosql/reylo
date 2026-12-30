@@ -11,6 +11,8 @@
 /sqlitecodecs/
 /mssqldb/
 /mssqlcodecs/
+/clickhousedb/
+/clickhousecodecs/
 /.bin/
 /e2e.sqlite
 /setup.env

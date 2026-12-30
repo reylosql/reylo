@@ -134,10 +134,13 @@ type enum struct {
 type file struct {
 	source  string // the .sql file's base name
 	imports map[string]bool
+	known   map[string]bool // every package a type of the statement names, whether or not the file does
 	decls   []string
 }
 
-func newFile(source string) *file { return &file{source: source, imports: map[string]bool{}} }
+func newFile(source string) *file {
+	return &file{source: source, imports: map[string]bool{}, known: map[string]bool{}}
+}
 
 // mapper writes the Go type of each slot of one statement.
 type mapper struct {

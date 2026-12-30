@@ -122,7 +122,7 @@ func (f *file) named(codec string) string {
 	if from == "" {
 		return name
 	}
-	f.imports[from] = true
+	f.imports[from], f.known[from] = true, true
 	return path.Base(from) + "." + name
 }
 
