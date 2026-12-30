@@ -54,26 +54,31 @@ export type Columns = readonly (readonly [name: string, kind: Kind, delimiter?: 
 
 /**
  * What the run time reads inside a JSON value (src/render.ts, `jsonNumbers`): where it holds an
- * integer wider than a double holds exactly, `"integer"` for a 64-bit one, `"unsigned"` for one
- * never below zero, or `"unbounded"` for one of any size, as a CHECK's JSON Schema admits; where it
+ * 64-bit integer, `"bigint"`, read as a BigInt as a column of one is; where it holds a number that
+ * may be an integer wider than a double holds exactly, which is refused, `"integer"` for one of 64
+ * bits, `"unsigned"` for one never below zero, or `"unbounded"` for one of any size, as a CHECK's
+ * JSON Schema admits; where it
  * holds a decimal, `"decimal"`, read as its exact digits as a decimal column is, or
  * the codec `js.codecs.decimal` gives one (`decimal:number`, `decimal:decimal.js`, …), and
  * `"unrounded"` where one stands beside a value those would change, a number that is refused unless
- * it is the text's every digit; for an
+ * it is the text's every digit; where it holds a date's or a time's text, the codec `js.codecs`
+ * gives a column of its type (`JsonText`); for an
  * array, `items` for its elements (`false` where they need nothing), the first of them by place in
  * `elements` where they differ, through nested arrays where `deep`, and `flat` where it is held to
  * one level; `keys` for an object's fields, `others` for every key they don't name; and `either`
- * where a place may hold values of different kinds, the readings of each (a number or text, an
+ * where a place may hold values of different kinds, the readings of each (text, a number, an
  * array, an object), the value's own kind picking them, each in turn where a wide integer is refused
  * beside a decimal read as a number. A null element or named field skips the reading that applies
  * everywhere else, and no array is held to one level in a document that one of `nested` describes.
  */
 export type JsonNumbers =
+  | "bigint"
   | "integer"
   | "unsigned"
   | "unbounded"
   | "unrounded"
   | JsonDecimal
+  | JsonText
   | { readonly items: JsonNumbers | false; readonly elements?: readonly (JsonNumbers | null)[]; readonly deep?: true; readonly flat?: true }
   | { readonly keys: readonly (readonly [key: string, at: JsonNumbers | null])[]; readonly others?: JsonNumbers }
   | { readonly either: readonly JsonNumbers[]; readonly nested?: readonly JsonSchema[] };
@@ -81,24 +86,41 @@ export type JsonNumbers =
 /** A decimal inside a JSON value: its digits, or the codec `js.codecs.decimal` gives it (src/codecs.ts). */
 export type JsonDecimal = "decimal" | `decimal:${string}`;
 
+/** Text inside a JSON value of a date's or a time's format, by the codec `js.codecs` gives a column of its type (src/codecs.ts, `textCodec`). */
+export type JsonText = "instant" | "zoned_datetime" | "datetime" | "date" | "time" | "duration";
+
 /** The text Postgres writes inside a document for a decimal's NaN and infinities, which a decimal column's text is too. */
 export const NON_FINITE_TEXT: readonly string[] = ["NaN", "Infinity", "-Infinity"];
 
 /** A plan's readings, each of one kind of value. */
 export const partsOf = (at: JsonNumbers): readonly JsonNumbers[] => (typeof at === "object" && "either" in at ? at.either : [at]);
 
+/** The kind of a value, as a plan's readings tell them apart: a number or text, an array, an object. */
+const kindOf = (v: unknown) => (v === null || typeof v !== "object" ? "leaf" : Array.isArray(v) ? "items" : "keys");
+/** Whether a reading is of values of `kind`. */
+const readsKind = (at: JsonNumbers, kind: string) => (typeof at === "string" ? kind === "leaf" : kind in at);
+
 export const isDecimal = (at: JsonNumbers | false | null | undefined): at is JsonDecimal => typeof at === "string" && (at === "decimal" || at.startsWith("decimal:"));
 
-/**
- * Whether JSON a plan reads holds a decimal, whose digits only the JSON text keeps: a query whose
- * columns' plans hold one reads its documents with `exactJson`, which keeps each number's text.
- */
-export function holdsDecimal(at: JsonNumbers | false | null): boolean {
-  if (at === null || at === false || typeof at === "string") return isDecimal(at) || at === "unrounded";
-  if ("either" in at) return at.either.some(holdsDecimal);
-  if ("items" in at) return holdsDecimal(at.items) || (at.elements ?? []).some(holdsDecimal);
-  return at.keys.some(([, inner]) => holdsDecimal(inner)) || (at.others !== undefined && holdsDecimal(at.others));
+/** Whether a plan's reading is of text, by its codec. */
+export const isText = (at: JsonNumbers | false | null | undefined): at is JsonText => typeof at === "string" && at !== "bigint" && at !== "unrounded" && !(at in WIDEST) && !isDecimal(at);
+
+/** Whether a plan holds a reading `is` picks. */
+function holdsLeaf(at: JsonNumbers | false | null | undefined, is: (at: string) => boolean): boolean {
+  if (!at) return false;
+  if (typeof at === "string") return is(at);
+  if ("either" in at) return at.either.some((inner) => holdsLeaf(inner, is));
+  if ("items" in at) return holdsLeaf(at.items, is) || (at.elements ?? []).some((inner) => holdsLeaf(inner, is));
+  return at.keys.some(([, inner]) => holdsLeaf(inner, is)) || holdsLeaf(at.others, is);
 }
+
+/**
+ * Whether the JSON inside a column of `kind` is read with its numbers' texts from the start
+ * (`exactJson`), which only the JSON text keeps: where its plan holds a decimal, and where a document
+ * inside an array or a row value holds a 64-bit integer. One that is the column's own value is read
+ * again only where such an integer is past 2^53 - 1 (`numbersInJson`, `source`), which few are.
+ */
+export const readsExactly = (kind: Kind, at: JsonNumbers | null | undefined): boolean => holdsLeaf(at, (at) => at === "unrounded" || (at === "bigint" ? kind !== "json" : isDecimal(at as JsonNumbers)));
 
 /**
  * Each array and object `exactJson` read, with the text of each number in it whose text JSON.parse
@@ -120,11 +142,17 @@ const SOURCE_TEXT = /* @__PURE__ */ (JSON.parse as (text: string, reviver: (key:
  * may change a number, a copy with each such number written as a string of its text; the two are
  * walked together. Only a query whose documents hold a decimal reads them this way. A document
  * nested deeper than the walk's stack holds, or whose copy would pass the longest string JavaScript
- * holds, is read without its texts, and a decimal in it refused.
+ * holds, is read without its texts, and a decimal in it refused. A document that is a number itself
+ * is text of the array or the row value that `holder` is, at `key`, which keeps it there.
  */
-export function exactJson(text: string): unknown {
+export function exactJson(text: string, holder?: object, key?: string | number): unknown {
   if (!SOURCE_TEXT) return JSON.parse(text);
   const v: unknown = JSON.parse(text);
+  if (typeof v === "number" && holder !== undefined) {
+    let texts = numberTexts.get(holder) ?? null;
+    if (text !== String(v)) (texts ??= Object.create(null) as Record<string, string>)[key!] = text;
+    numberTexts.set(holder, texts);
+  }
   if (v === null || typeof v !== "object") return v;
   try {
     const quoted = numbersQuoted(text);
@@ -214,17 +242,18 @@ function keepTexts(v: object, quoted: object): void {
 }
 
 /**
- * A number inside a document that the run time refuses, and where it stands, built up as the walk
- * returns: an integer JSON.parse may have rounded, a decimal whose digits were read by something
- * that kept none of its text (`exactJson`), or the text of one a number doesn't hold (`"unrounded"`).
+ * A value inside a document that the run time refuses, and where it stands, built up as the walk
+ * returns: a number JSON.parse may have rounded, by the reading `at` that refuses it, the text of a
+ * decimal a number doesn't hold (`"unrounded"`), or that of a value its codec refused, which says
+ * why itself once it knows the place.
  */
 class Refused {
   readonly value: number | string;
-  readonly decimal: boolean;
+  readonly at: JsonNumbers;
   readonly path: string[] = [];
-  constructor(value: number | string, decimal = false) {
+  constructor(value: number | string, at: JsonNumbers) {
     this.value = value;
-    this.decimal = decimal;
+    this.at = at;
   }
 }
 
@@ -235,38 +264,51 @@ class Refused {
  */
 const WIDEST = { integer: 9223372036854775808, unsigned: 18446744073709551616, unbounded: Infinity };
 
-/** How a decimal's text inside a document becomes the value its codec gives it (src/codecs.ts, `decodeCodec`). */
-export type DecimalCodec = (codec: string, text: string) => unknown;
+/** How a value's text inside a document becomes the value its codec gives it (src/codecs.ts, `decodeCodec`), an error naming `where` in the document it stands. */
+export type JsonCodec = (codec: string, text: string, where?: string) => unknown;
 
 /**
- * What a walk of one value reads by, its column, its decimals' codec and, where the plan holds
+ * What a walk of one value reads by, its column, its codecs and, where the plan holds
  * `nested`, whether a schema describes a value (src/json-schema.ts, `describes`), whether one of
  * them describes the document it is in, and whether it met an array of more dimensions than its
  * type has, which is refused once every number is read.
  */
-type Walk = { readonly column: string; readonly codec: DecimalCodec | undefined; readonly matches: ((schema: JsonSchema, v: unknown) => boolean) | undefined; nests: boolean; deeper: boolean };
+type Walk = { readonly column: string; readonly codec: JsonCodec | undefined; readonly matches: ((schema: JsonSchema, v: unknown) => boolean) | undefined; nests: boolean; deeper: boolean };
 
 /**
  * A parsed JSON value, held to its type at `at`: a Postgres array there is written with as many
  * levels as its value has, which Postgres doesn't hold to the one its type has, so one of more is
- * refused, naming `column`, as `withinDimensions` refuses a column's. So is a number past 2^53 - 1
- * where an integer stands that may be one, which JSON.parse may already have rounded to it: a column
- * of a 64-bit integer is an exact BigInt, and a number refuses such a value rather than round it. A decimal is
+ * refused, naming `column`, as `withinDimensions` refuses a column's. A 64-bit integer is an exact
+ * BigInt, as a column of one is, from its digits in `source`, the text the value was read from, where
+ * it is past 2^53 - 1, which JSON.parse may have rounded. A number of another type past it is refused
+ * where it may be such an integer. A decimal is
  * its exact digits, as the database wrote them, which `exactJson` kept, or the value `codec` gives
- * them where `js.codecs.decimal` names one; one read with no text kept (a driver that parsed the
+ * them where `js.codecs.decimal` names one, and a date's or a time's text is the value `codec` gives
+ * it. A number whose digits are needed and that was read with no text kept (by a driver that parsed the
  * document itself) is refused rather than given rounded. Else the value is the JSON the database
  * wrote, which the run time leaves as it is.
  */
-export function numbersInJson(v: unknown, at: JsonNumbers, column = "", codec?: DecimalCodec, matches?: Walk["matches"]): unknown {
+export function numbersInJson(v: unknown, at: JsonNumbers, column = "", codec?: JsonCodec, matches?: Walk["matches"], source?: string): unknown {
   const walk: Walk = { column, codec, matches, nests: false, deeper: false };
   let value: unknown;
   try {
-    value = read(v, at, walk, undefined, "");
+    // A document that is a number has a text of its own nowhere but in `source`.
+    const lone = typeof v === "number" && source !== undefined ? exactly(source) : undefined;
+    try {
+      value = lone === undefined ? read(v, at, walk, undefined, "") : read(lone[0], at, walk, lone, "0");
+    } catch (e) {
+      const again = lone === undefined && e instanceof Refused && e.at === "bigint" && source !== undefined ? exactly(source) : undefined;
+      if (again === undefined) throw e;
+      walk.deeper = false;
+      value = read(again[0], at, walk, again, "0");
+    }
   } catch (e) {
     if (!(e instanceof Refused)) throw e;
     const where = e.path.length ? ` at /${e.path.reverse().join("/")}` : "";
+    if (isDecimal(e.at) ? typeof e.value === "string" : isText(e.at)) return codec!(e.at as string, String(e.value), where);
     if (typeof e.value === "string") throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the number ${e.value}, whose digits a JavaScript number wouldn't keep. A decimal may stand there beside a value of another type, so Reylo refuses it rather than return it rounded. Write the decimal into the document as text (a cast to text) to read it exactly.`);
-    if (e.decimal) throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the decimal ${e.value}, whose digits were read as a JavaScript number before Reylo could read their text (by a driver that parses JSON itself, or a JavaScript runtime whose JSON.parse gives no source text), so it may have been another one. Write it into the document as text (a cast to text) to read it exactly.`);
+    if (e.at === "bigint" && (!Number.isInteger(e.value) || Math.abs(e.value) > WIDEST.unsigned)) throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the number ${e.value}, and its type there is a 64-bit integer. Write it into the document as text (a cast to text) to read it as it is.`);
+    if (e.at === "bigint" || isDecimal(e.at) || e.at === "unrounded") throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the ${e.at === "bigint" ? "integer" : "decimal"} ${e.at === "bigint" ? BigInt(e.value) : e.value}, whose digits were read as a JavaScript number before Reylo could read their text (by a driver that parses JSON itself, or a JavaScript runtime whose JSON.parse gives no source text), so it may have been another one. Write it into the document as text (a cast to text) to read it exactly.`);
     throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the integer ${Math.abs(e.value) < 1e21 ? BigInt(e.value) : e.value}, which is ${e.value < 0 ? "below -(2^53 - 1)" : "past 2^53 - 1"}, where JSON.parse rounds a number, so it may have been another one. Write it into the document as text, or read it out of a stored one with ->>, and pass that to BigInt().`);
   }
   if (walk.deeper) throw new DecodeError(`Column "${column}" holds, inside its JSON, a Postgres array of more than one dimension, and its type has one: Reylo types a Postgres array with one dimension, which Postgres doesn't enforce. Write to_jsonb(<the array>) into the document to read it as JSON, or set allow_nested_arrays: true in .reylo.yaml to type it at any depth.`);
@@ -274,43 +316,107 @@ export function numbersInJson(v: unknown, at: JsonNumbers, column = "", codec?: 
 }
 
 /**
- * Whether a parsed JSON value holds one `numbersInJson` would change or refuse at `at`: a number past
- * 2^53 - 1 where an integer stands, a number or text where a decimal does, or an array in an array a
- * plan holds to its levels. Few documents do, and asking costs a small part of the walk, so a reader
- * asks first (src/pieces.ts), by a function made for its plan.
+ * The value `text` holds, read with its numbers' texts as the one item of an array, in which a lone
+ * number has a text too; undefined for text that is no JSON, as a Postgres array's and a row value's.
  */
-export function needsReading(at: JsonNumbers): (v: unknown) => boolean {
-  if (typeof at === "string") return isDecimal(at) ? (v) => typeof v === "number" || typeof v === "string" : at === "unrounded" ? (v) => typeof v === "number" : isWide;
-  if ("either" in at) {
-    const each = at.either.map(needsReading);
-    return (v) => each.some((holds) => holds(v));
+function exactly(text: string): unknown[] | undefined {
+  try {
+    return exactJson(`[${text}]`) as unknown[];
+  } catch {
+    return undefined;
   }
-  const of = (inner: JsonNumbers | false | null | undefined) => (inner ? needsReading(inner) : () => false);
+}
+
+/** One step of a pass over a parsed JSON value (`needsReading`): `v`, which `holder` holds at `key`. */
+type Step = (holder: object, key: string | number, v: unknown, codec?: JsonCodec) => boolean;
+
+/**
+ * Whether a parsed JSON value holds one that `numbersInJson` alone reads at `at`: a number past
+ * 2^53 - 1 where an integer stands, a number or text where a decimal does, an array in an array a
+ * plan holds to its levels, or one it refuses. Few documents do, and asking costs a small part of the
+ * walk, so a reader asks first (src/pieces.ts), by a function made for its plan. On its way it reads
+ * each 64-bit integer and each date's and time's text, in place, which `numbersInJson` then leaves
+ * as it is. It reads none in a document whose schemas are asked which describes it (`nested`), which
+ * they are of the JSON the database wrote.
+ */
+export function needsReading(at: JsonNumbers): Step {
+  if (typeof at === "string") {
+    if (isDecimal(at)) return (_, __, v) => typeof v === "number" || typeof v === "string";
+    return at === "unrounded" ? (_, __, v) => typeof v === "number" : at === "bigint" ? readWhole : isText(at) ? readText(at) : holdsWide;
+  }
+  if ("either" in at) {
+    if (at.nested) return () => true;
+    const each = at.either.map((inner) => [inner, needsReading(inner)] as const);
+    // Each that reads a value of its kind, as the database wrote it, reads what the one before it left there.
+    return (holder, key, v, codec) => {
+      const kind = kindOf(v);
+      return each.some(([inner, step]) => readsKind(inner, kind) && step(holder, key, (holder as Record<string | number, unknown>)[key], codec));
+    };
+  }
+  const of = (inner: JsonNumbers | false | null | undefined): Step => (inner ? needsReading(inner) : () => false);
   if ("items" in at) {
     const items = of(at.items), elements = (at.elements ?? []).map(of), first = elements.length;
     const levels = at.flat === true || at.deep === true;
-    return (v) => {
+    return (_, __, v, codec) => {
       if (!Array.isArray(v)) return false;
       if (levels && v.some(Array.isArray)) return true;
-      // Most lists hold numbers, whose check an engine runs without a call.
-      if (items === isWide) for (let i = first; i < v.length; i++) { if (isWide(v[i])) return true; }
-      else if (at.items) for (let i = first; i < v.length; i++) if (items(v[i])) return true;
-      return elements.some((holds, i) => holds(v[i]));
+      // Most lists hold numbers, whose check an engine runs without a call, here and in an object.
+      if (items === holdsWide) for (let i = first; i < v.length; i++) { if (isWide(v[i])) return true; }
+      else if (items === readWhole) for (let i = first; i < v.length; i++) { const x: unknown = v[i]; if (typeof x === "number") { if (!Number.isSafeInteger(x)) return true; v[i] = BigInt(x); } }
+      else if (at.items) for (let i = first; i < v.length; i++) if (items(v, i, v[i], codec)) return true;
+      return elements.some((step, i) => step(v, i, v[i], codec));
     };
   }
   const names = at.keys.map(([key]) => key), named = new Set(names), inner = at.keys.map(([, inner]) => of(inner)), others = of(at.others);
-  return (v) => {
-    if (v === null || typeof v !== "object") return false;
+  return (_, __, v, codec) => {
+    // An array in another arm of a union has indexes, not object keys.
+    if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
     const o = v as Record<string, unknown>;
     for (let i = 0; i < names.length; i++) {
-      const x = o[names[i]!], holds = inner[i]!;
-      if (holds === isWide ? isWide(x) : holds(x)) return true;
+      const name = names[i]!, x = o[name], step = inner[i]!;
+      if (step === readWhole && name !== "__proto__") {
+        if (typeof x !== "number") continue;
+        if (!Number.isSafeInteger(x)) return true;
+        o[name] = BigInt(x);
+      } else if (step === holdsWide ? isWide(x) : step(o, name, x, codec)) return true;
     }
-    return at.others !== undefined && Object.keys(o).some((key) => !named.has(key) && others(o[key]));
+    return at.others !== undefined && Object.keys(o).some((key) => !named.has(key) && others(o, key, o[key], codec));
   };
 }
 
 const isWide = (v: unknown): boolean => typeof v === "number" && (v > Number.MAX_SAFE_INTEGER || v < -Number.MAX_SAFE_INTEGER);
+const holdsWide: Step = (_, __, v) => isWide(v);
+
+/** A 64-bit integer as a BigInt, one past 2^53 - 1 left to the text it was read from. */
+const readWhole: Step = (holder, key, v) => typeof v === "number" && (!Number.isSafeInteger(v) || !put(holder, key, BigInt(v)));
+
+/** Text as its codec gives it, one the codec refuses left to be refused with its place. */
+const readText = (at: JsonText): Step => (holder, key, v, codec) => {
+  if (typeof v !== "string" || codec === undefined) return false;
+  try {
+    return !put(holder, key, codec(at, v));
+  } catch {
+    return true;
+  }
+};
+
+/** Whether `holder[key]` could be set: not `__proto__`, an own key JSON.parse made, which an assignment would not reach. */
+function put(holder: object, key: string | number, v: unknown): boolean {
+  if (key === "__proto__") return false;
+  (holder as Record<string | number, unknown>)[key] = v;
+  return true;
+}
+
+/** The digits of an integer JSON writes as a number, one of 64 bits as `1e17` and `9007199254740993.0` write it too; undefined for any other number. */
+function wholeDigits(text: string): string | undefined {
+  if (/^-?\d+$/.test(text)) return text;
+  const m = /^(-?\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(text);
+  if (m === null) return undefined;
+  const written = `${m[1]}${m[2] ?? ""}`, kept = written.replace(/0+$/, ""), zeros = Number(m[3] ?? 0) - (m[2] ?? "").length + written.length - kept.length;
+  if (zeros < 0 || zeros > 19) return undefined;
+  const whole = `${kept}${"0".repeat(zeros)}`;
+  return BigInt.asIntN(64, BigInt(whole)) === BigInt(whole) ? whole : undefined;
+}
 
 /** Whether every digit of a decimal's text survives as a double: the number's own shortest text is the same decimal. */
 export function sameDecimal(text: string, n: number): boolean {
@@ -353,24 +459,33 @@ function holdsNested(v: unknown): boolean {
 /** The value at `at` inside a document, which `holder` holds at `key` (none at the document's root). */
 function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefined, key: string): unknown {
   if (typeof at === "object" && "either" in at) {
-    const kind = v === null || typeof v !== "object" ? "string" : Array.isArray(v) ? "items" : "keys";
+    const kind = kindOf(v);
     // Asked before a reading below turns the document's decimals into text.
     const outer = walk.nests;
     if (at.nested) walk.nests = holdsNested(v) && at.nested.some((schema) => walk.matches!(schema, v));
-    for (const inner of at.either) if (typeof inner === "string" ? kind === "string" : kind in inner) v = read(v, inner, walk, holder, key);
+    for (const inner of at.either) if (readsKind(inner, kind)) v = read(v, inner, walk, holder, key);
     walk.nests = outer;
     return v;
   }
   if (at === "integer" || at === "unsigned" || at === "unbounded") {
-    if (typeof v === "number" && Math.abs(v) > Number.MAX_SAFE_INTEGER && Math.abs(v) <= WIDEST[at]) throw new Refused(v);
+    if (typeof v === "number" && Math.abs(v) > Number.MAX_SAFE_INTEGER && Math.abs(v) <= WIDEST[at]) throw new Refused(v, at);
     return v;
+  }
+  if (at === "bigint") {
+    if (typeof v !== "number") return v;
+    if (Number.isSafeInteger(v)) return BigInt(v);
+    const texts = holder && numberTexts.get(holder);
+    const text = texts === undefined ? "" : (texts?.[key] ?? String(v));
+    const whole = wholeDigits(text);
+    if (whole === undefined) throw new Refused(v, at);
+    return BigInt(whole);
   }
   if (at === "unrounded") {
     if (typeof v !== "number") return v;
     const texts = holder === undefined ? undefined : numberTexts.get(holder);
-    if (texts === undefined) throw new Refused(v, true);
+    if (texts === undefined) throw new Refused(v, at);
     const text = texts?.[key];
-    if (text !== undefined && !sameDecimal(text, v)) throw new Refused(text);
+    if (text !== undefined && !sameDecimal(text, v)) throw new Refused(text, at);
     return v;
   }
   if (isDecimal(at)) {
@@ -379,12 +494,13 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
     let text: string;
     if (typeof v === "number") {
       const texts = holder === undefined ? undefined : numberTexts.get(holder);
-      if (texts === undefined) throw new Refused(v, true);
+      if (texts === undefined) throw new Refused(v, at);
       text = texts?.[key] ?? String(v);
     } else if (typeof v === "string" && NON_FINITE_TEXT.includes(v)) text = v;
     else return v;
-    return at !== "decimal" && walk.codec !== undefined ? walk.codec(at, text) : text;
+    return at === "decimal" ? text : coded(text, at, walk);
   }
+  if (typeof at === "string") return typeof v === "string" ? coded(v, at, walk) : v;
   if (v === null || typeof v !== "object") return v;
   if ("items" in at) {
     if (!Array.isArray(v)) return v;
@@ -429,6 +545,16 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
     for (const key of Object.keys(o)) if (!named.has(key)) each(key, at.others);
   }
   return v;
+}
+
+/** A value's text as the codec at `at` gives it, refused with its place where the codec refuses it. */
+function coded(text: string, at: JsonDecimal | JsonText, walk: Walk): unknown {
+  if (walk.codec === undefined) return text;
+  try {
+    return walk.codec(at, text);
+  } catch (e) {
+    throw e instanceof DecodeError ? new Refused(text, at) : e;
+  }
 }
 
 /** JSON text the writer puts in as it is (src/rows.ts: a 64-bit integer's digits, a float's -0 or infinity). */
@@ -853,7 +979,8 @@ export function kindType(kind: Kind): string {
 // DateStyle (ISO), IntervalStyle and bytea_output, which the drivers' own parsers read too. A date
 // or a timestamp written under another DateStyle is refused (`isoStyle`).
 
-export type Decoder = (text: string) => unknown;
+/** A value from its text, read as a column's reader reads one (src/statement.ts, `Read`); `holder`, the array or the row value it is to stand in, at `key`, which a document that is a number keeps its text by (`exactJson`). */
+export type Decoder = (text: string, name?: string, exact?: boolean, holder?: object, key?: string | number) => unknown;
 
 const identity: Decoder = (x) => x;
 /** A number from its text, and a text that writes none, or an integer a number would round, as it is. */
@@ -1310,15 +1437,16 @@ const BACKSLASH = 92;
 const QUOTE = 34;
 const LETTER_N = 78;
 
-const rowDecoders = new Map<Kind, Decoder>();
-/** A row value of `kind` from its text, as an object of its fields, each from its text as a column of its kind. */
-function rowDecoder(kind: Kind): Decoder {
-  let d = rowDecoders.get(kind);
+const rowDecoders = [/* @__PURE__ */ new Map<Kind, Decoder>(), /* @__PURE__ */ new Map<Kind, Decoder>()] as const;
+/** A row value of `kind` from its text, as an object of its fields, each from its text as a column of its kind; `exact`, whether JSON among them is read with its numbers' texts. */
+function rowDecoder(kind: Kind, exact: boolean): Decoder {
+  const known = rowDecoders[exact ? 1 : 0];
+  let d = known.get(kind);
   if (d !== undefined) return d;
   const fields = rowFields(kind);
   const count = fields.length;
   const names = fields.map(([name]) => name);
-  const decoders = fields.map(([, k, delim]) => textDecoder(k, delim));
+  const decoders = fields.map(([, k, delim]) => textDecoder(k, delim, exact));
   const plainNames = !names.includes("__proto__");
   // One pass over the text, as record_out writes it (parseRow): each field's text is cut where it stands, and copied piece by piece only where it holds an escape.
   d = (x) => {
@@ -1345,7 +1473,7 @@ function rowDecoder(kind: Kind): Decoder {
             from = i + 1;
           } else if (!quoted && (c === COMMA || c === RIGHT_PAREN)) break;
         }
-        v = decoders[f]!(text === "" ? x.slice(from, i) : text + x.slice(from, i));
+        v = decoders[f]!(text === "" ? x.slice(from, i) : text + x.slice(from, i), undefined, undefined, row, names[f]!);
         i++;
       }
       if (plainNames) row[names[f]!] = v;
@@ -1353,7 +1481,7 @@ function rowDecoder(kind: Kind): Decoder {
     }
     return row;
   };
-  rowDecoders.set(kind, d);
+  known.set(kind, d);
   return d;
 }
 
@@ -1551,7 +1679,7 @@ const RARE_STARTS: Readonly<Partial<Record<RareKind, RegExp>>> = { hstore: /^(?:
  * An element is quoted when it holds the delimiter, a brace, a quote, a backslash or white space,
  * or is empty or the word NULL; inside quotes a backslash escapes the next character.
  */
-export function parseArray(text: string, element: (text: string) => unknown, delim = ","): unknown[] {
+export function parseArray(text: string, element: Decoder, delim = ","): unknown[] {
   const n = text.length;
   let i = text[0] === "[" ? text.indexOf("=") + 1 : 0;
   const level = (): unknown[] => {
@@ -1567,12 +1695,12 @@ export function parseArray(text: string, element: (text: string) => unknown, del
           if (text[i] === "\\") (s += text.slice(from, i)), (from = ++i);
           i++;
         }
-        out.push(element(s + text.slice(from, i++)));
+        out.push(element(s + text.slice(from, i++), undefined, undefined, out, out.length));
       } else {
         const from = i;
         while (i < n && text[i] !== delim && text[i] !== "}") i++;
         const s = text.slice(from, i);
-        out.push(s === "NULL" ? null : element(s));
+        out.push(s === "NULL" ? null : element(s, undefined, undefined, out, out.length));
       }
       if (text[i++] === "}") return out;
     }
@@ -1748,8 +1876,8 @@ export function textDecoder(kind: Kind, delim = ",", exact = false): Decoder {
     const nests = wholeArrayKind(elementKind(kind)) !== undefined || elementKind(kind) === "json";
     return (x) => (!isArrayText(x) ? x : nests ? recordDepth(x, array(x)) : array(x));
   }
-  if (isRareKind(kind)) return rareDecoder(kind);
-  if (exact && kind === "json") return exactJson;
+  if (isRareKind(kind)) return rareDecoder(kind, exact);
+  if (exact && kind === "json") return (x, _, __, holder, key) => exactJson(x, holder, key);
   return allReaders[kind] ?? identity;
 }
 
@@ -1757,10 +1885,10 @@ export function textDecoder(kind: Kind, delim = ",", exact = false): Decoder {
 export const isArrayText = (x: string): boolean => (x[0] === "{" ? !/^\{"(?:[^"\\]|\\.)*":/.test(x) : x[0] === "[" && x.includes("]={"));
 
 /** The text decoder of a kind of Postgres's rarer types (`isRareKind`): a text that starts as none of the type's does is returned as it is. */
-export function rareDecoder(kind: Kind): Decoder {
+export function rareDecoder(kind: Kind, exact = false): Decoder {
   const starts = isRowKind(kind) ? /^\(/ : isRangeKind(kind) ? /^(?:[[(]|empty$)/ : isMultirangeKind(kind) ? /^\{/ : RARE_STARTS[kind as RareKind];
   const bound = isRangeKind(kind) || isMultirangeKind(kind) ? textDecoder(subtypeKind(kind)) : identity;
-  const decode: Decoder = isRowKind(kind) ? rowDecoder(kind) : isRangeKind(kind) ? (x) => parseRange(x, bound) : isMultirangeKind(kind) ? (x) => multirangeParts(x).map((r) => parseRange(r, bound)) : RARE_DECODERS[kind as RareKind];
+  const decode: Decoder = isRowKind(kind) ? rowDecoder(kind, exact) : isRangeKind(kind) ? (x) => parseRange(x, bound) : isMultirangeKind(kind) ? (x) => multirangeParts(x).map((r) => parseRange(r, bound)) : RARE_DECODERS[kind as RareKind];
   return starts ? (x) => (starts.test(x) ? decode(x) : x) : decode;
 }
 

@@ -1733,7 +1733,7 @@ pub(crate) fn schema_contradiction(schema: &Value, json: &Value, path: &str, dee
         Some("uint16") => n.as_u64().is_some_and(|v| u16::try_from(v).is_ok()),
         Some("int32") => n.as_i64().is_some_and(|v| i32::try_from(v).is_ok()),
         Some("uint32") => n.as_u64().is_some_and(|v| u32::try_from(v).is_ok()),
-        Some("int64") => n.is_i64(),
+        Some("int64" | "sqlite-integer") => n.is_i64(),
         Some("uint64") => n.is_u64(),
         _ => true,
     };
@@ -2739,8 +2739,8 @@ mod tests {
         assert_eq!(built_contradiction(&ty, &text(r#"{"id":1,"r":9.0e+999,"doc":null,"tags":["a"],"pair":[1,"a"]}"#)), None);
         assert_eq!(built_contradiction(&ty, &text(r#"{"id":1,"r":null,"doc":{"a":1},"tags":[],"pair":[1,"a"]}"#)), None);
         for (bad, why) in [
-            (r#"{"id":1.5,"r":1,"doc":1,"tags":[],"pair":[1,"a"]}"#, "holds 1.5 at .id, typed int64"),
-            (r#"{"id":"1","r":1,"doc":1,"tags":[],"pair":[1,"a"]}"#, "holds \"1\" at .id, typed int64"),
+            (r#"{"id":1.5,"r":1,"doc":1,"tags":[],"pair":[1,"a"]}"#, "holds 1.5 at .id, typed sqlite-integer"),
+            (r#"{"id":"1","r":1,"doc":1,"tags":[],"pair":[1,"a"]}"#, "holds \"1\" at .id, typed sqlite-integer"),
             (r#"{"r":1,"doc":1,"tags":[],"pair":[1,"a"]}"#, "has no key .id"),
             (r#"{"id":1,"r":1,"doc":1,"tags":[],"pair":[1,"a"],"x":1}"#, "has the key \"x\" at the top, which its type lacks"),
             (r#"{"id":null,"r":1,"doc":1,"tags":[],"pair":[1,"a"]}"#, "has a null at .id, typed non-null"),

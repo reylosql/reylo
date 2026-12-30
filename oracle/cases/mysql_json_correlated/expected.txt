@@ -1,7 +1,7 @@
 agg_limit.sql: many () -> { id: int, comments: json ({ id: int32, body: string })[] }
 agg_no_limit.sql: many () -> { id: int, comments: json ({ id: int32, body: string })[] }
 agg_uncorrelated.sql: many () -> { id: int, comments: json ({ id: int32, body: string })[] }
-derived_join_person.sql: many () -> { id: int, comments: json ({ id: int32, author: string?, deleted: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)? })[] }
+derived_join_person.sql: many () -> { id: int, comments: json ({ id: int32, author: string?, deleted: mysql-datetime? })[] }
 join_on_correlated.sql: many () -> { id: int, comments: json ({ id: int32, author: string })[] }
 lateral_inner_derived.sql: many () -> { id: int, comments: json? }
 lateral_top_grouped.sql: many () -> { id: int, comments: json ({ id: int32, body: string })[] }

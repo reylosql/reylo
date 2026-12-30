@@ -38,8 +38,8 @@ in_top_arrayagg.sql: many () -> { id: int, o: json ({ c: int64, m: int32?, a: st
 multi_rollup.sql: many () -> { id: int | bigint?, o: json { t: string?, k: int32?, a: ({ p: int32?, u: int32? }?)[]? }? }
 nested_inner_own.sql: one () -> { o: json { t: string, c: int64, o: { x: int32?, a: int32[] }? }? }
 nested_mid_level.sql: one () -> { o: json { t: string, m: any, a: int32[]? }? }
-null_funcs_grouped_sub.sql: one () -> { o: json { d: number(decimal)?, dv: number(decimal)?, md: int64?, ni: int32?, cd: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, sd: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, ia: uint64?, x: number(decimal)?, y: int32?, c: int64 }? }
-null_funcs_grouped_top.sql: many () -> { o: json { d: number(decimal)?, dv: number(decimal)?, md: int64?, ni: int32?, cd: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, sd: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, je: any, ia: uint64?, x: number(decimal)?, y: int32?, k: int32 } }
+null_funcs_grouped_sub.sql: one () -> { o: json { d: number(decimal)?, dv: number(decimal)?, md: int64?, ni: int32?, cd: mysql-date?, sd: mysql-date?, ia: uint64?, x: number(decimal)?, y: int32?, c: int64 }? }
+null_funcs_grouped_top.sql: many () -> { o: json { d: number(decimal)?, dv: number(decimal)?, md: int64?, ni: int32?, cd: mysql-date?, sd: mysql-date?, je: any, ia: uint64?, x: number(decimal)?, y: int32?, k: int32 } }
 objectagg_sub.sql: one () -> { o: json { o: { *: int32? }, n: int64 }? }
 outer_agg_in_sub.sql: many () -> { o: json? }
 outer_agg_qualified_table.sql: many () -> { o: json? }
@@ -109,9 +109,9 @@ single_row_stats.sql: one () -> { o: json { vs: number(double)?, ss: number(doub
 single_row_stats_top.sql: many () -> { o: json { vs: number(double)?, ss: number(double)?, sd: number(double)? } }
 st_collect_sub.sql: one () -> { o: json { k: string?, g: { type: string, coordinates?: any, geometries?: any, bbox?: any, crs?: any }? }? }
 st_collect_top.sql: many () -> { o: json { k: string?, x: string?, g: { type: string, coordinates?: any, geometries?: any, bbox?: any, crs?: any }? } }
-sub_every_type_grouped.sql: one () -> { o: json { id: int32, f: int8, s: number(decimal)?, r: number(double)?, b: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, se: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, at: string(/^-?[0-9]{2,}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, d: any, raw: string(/^base64:type[0-9]+:/)?, k: string?, bits: string(/^base64:type[0-9]+:/)?, y: int16?, big: int64?, tags: string?, e: string?, n: int64 }? }
-top_every_type_expr_grouped.sql: many () -> { o: json { f: boolean | int64, s: number(decimal)?, r: number(double)?, b: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, at: string(/^-?[0-9]{2,}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, d: any, k: string?, bits: (boolean | uint64)?, y: uint64?, tags: string?, n: int64 } }
-top_every_type_grouped.sql: many () -> { o: json { id: int32, f: int8, s: number(decimal)?, r: number(double)?, b: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)?, se: string(/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, at: string(/^-?[0-9]{2,}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?$/)?, d: any, raw: string(/^base64:type[0-9]+:/)?, k: string?, bits: string(/^base64:type[0-9]+:/)?, y: int16?, big: int64?, tags: string?, e: string?, n: int64 } }
+sub_every_type_grouped.sql: one () -> { o: json { id: int32, f: int8, s: number(decimal)?, r: number(double)?, b: mysql-date?, se: mysql-datetime?, at: mysql-time?, d: any, raw: mysql-varbinary?, k: string?, bits: mysql-bit?, y: int16?, big: int64?, tags: string?, e: string?, n: int64 }? }
+top_every_type_expr_grouped.sql: many () -> { o: json { f: boolean | int64, s: number(decimal)?, r: number(double)?, b: mysql-date?, at: mysql-time?, d: any, k: string?, bits: (boolean | uint64)?, y: uint64?, tags: string?, n: int64 } }
+top_every_type_grouped.sql: many () -> { o: json { id: int32, f: int8, s: number(decimal)?, r: number(double)?, b: mysql-date?, se: mysql-datetime?, at: mysql-time?, d: any, raw: mysql-varbinary?, k: string?, bits: mysql-bit?, y: int16?, big: int64?, tags: string?, e: string?, n: int64 } }
 top_group_anyvalue.sql: many () -> { o: json { x: string, n: int64 } }
 top_no_group_anyvalue.sql: one () -> { o: json { x: string?, n: int64 } }
 truth_agg_split_sub.sql: one () -> { o: json { a: any, b: any, c: any, d: any, e: any, f: any, g: any, n: any }? }

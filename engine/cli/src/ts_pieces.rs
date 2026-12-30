@@ -5,7 +5,7 @@
 //! each other.
 
 use crate::ts_module::{
-    compiled_text, element_kind, json_plan_codecs, literal, module_codecs, module_inputs, module_libraries, module_non_finite, plan_holds_decimal, row_source,
+    compiled_text, element_kind, json_plan_codecs, literal, module_codecs, module_inputs, module_libraries, module_non_finite, reads_exactly, row_source,
     whole_array_kind, ModuleInput,
 };
 use crate::typescript::{bare_name, column_kind, holds_whole_arrays, is_mysql_set, is_row_kind, is_true, items, js_string, kind};
@@ -109,7 +109,7 @@ fn reader(p: &mut Pieces<'_>, m: &ModuleInput<'_>, column: &Value, plan: &Value)
 }
 
 fn postgres_reader(p: &mut Pieces<'_>, m: &ModuleInput<'_>, k: &str, delimiter: Option<&Value>, plan: &Value) -> Option<String> {
-    let exact = plan_holds_decimal(plan);
+    let exact = reads_exactly(k, plan);
     let element = element_kind(k);
     let delim = string_or_none(delimiter);
     if is_rare_kind(element) || whole_array_kind(element).is_some() {
@@ -153,7 +153,7 @@ fn postgres_reader(p: &mut Pieces<'_>, m: &ModuleInput<'_>, k: &str, delimiter: 
 fn wrapped(p: &mut Pieces<'_>, k: &str, read: Option<String>, plan: &Value, codec: Option<&Value>, libraries: &str) -> Option<String> {
     let mut read = read;
     if !plan.is_null() {
-        let inner = if k == "json" && plan_holds_decimal(plan) { p.name("readExactJson") } else { read.unwrap_or_else(|| "(v) => v".into()) };
+        let inner = if k == "json" && reads_exactly(k, plan) { p.name("readExactJson") } else { read.unwrap_or_else(|| "(v) => v".into()) };
         let mut codecs = Vec::new();
         json_plan_codecs(plan, &mut codecs);
         // A tuple a schema describes, beside a SQL array, is told from it by that schema.
@@ -616,8 +616,10 @@ pub(crate) fn module_statement(m: &ModuleInput<'_>, sql: &str, prefix: &str, mul
             })
             .collect();
         let around = or_none(sparse(around));
+        // Which of them read the texts of their documents' numbers.
+        let exact = or_none(sparse((0..columns.len()).map(|i| (is_row_kind(element_kind(&kinds[i])) && reads_exactly(&kinds[i], plan(i))).then(|| "true".into())).collect()));
         let nested = if m.allow_nested_arrays { "true" } else if around == NONE { NONE } else { "false" };
-        p.call("liveRows", &[literal(&Value::Array(of)), nested.into(), around])
+        p.call("liveRows", &[literal(&Value::Array(of)), nested.into(), around, exact])
     });
     let money = inputs.iter().find(|(_, input)| dialect == Dialect::Postgres && holds_money(&input["type"]));
     let before = money.map(|(name, _)| p.call("moneyCheck", &[js_string(name)]));
