@@ -1,6 +1,6 @@
 Package {
     name: "codecs"
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     caps: [.Clock, .Fs, .Net, .Random, .Env, .Stdio]
     test_caps: [.Clock, .Fs, .Net, .Random, .Env, .Stdio]
     deps: [
@@ -10,8 +10,8 @@ Package {
         Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
     ]
     grants: [
-        Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
-        Grant { via: ["sql.pg", "tls"], caps: [.Fs] }
-        Grant { via: ["sql.pg", "pg", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { source: .Blood, via: ["sql.pg", "tls"], caps: [.Fs] }
+        Grant { source: .Blood, via: ["sql.pg", "pg", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

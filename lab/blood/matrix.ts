@@ -349,7 +349,7 @@ async function blooded(database: "postgres" | "sqlite", kinds: Kind[], setting: 
   const from = join(here, pg ? "codecs" : "shop");
   const manifest = readFileSync(join(from, "package.blood"), "utf8").replace(/name: "\w+"/, `name: "${setting}"`);
   // `sql.pg.PoolConfig` holds a `pg.Config`, whose package a caller names too.
-  const named = manifest.replace('        Dep { name: "sql.pg"', '        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }\n        Dep { name: "sql.pg"').replace(/        Grant \{ via: \["sql\.pg", "pg"\].*\n/, "");
+  const named = manifest.replace('        Dep { name: "sql.pg"', '        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }\n        Dep { name: "sql.pg"').replace(/        Grant \{ source: \.Blood, via: \["sql\.pg", "pg"\].*\n/, "");
   writeFileSync(join(dir, "package.blood"), pg ? named : manifest);
   cpSync(join(from, "package.lock"), join(dir, "package.lock"));
   const schema = pg ? "" : `priv const SCHEMA: str = r#"${schemas().lite}"#\n\n`;
