@@ -15,7 +15,7 @@ Turso Cloud runs libSQL, a fork of SQLite, so everything on the [SQLite](https:/
 | libSQL's own SQL | Vector columns and indexes, the vector functions, `vector_top_k`, and `alter table … alter column` ([Vectors](https://reylo.dev/docs/turso#vectors)) |
 | Extensions | The functions of the sqlean extensions Turso Cloud loads ([Extensions](https://reylo.dev/docs/turso#extensions)) |
 | Turso's own engine's SQL | Full-text search, string UUIDs, and time functions ([Turso's own engine](https://reylo.dev/docs/turso#turso-engine)) |
-| Rust | Types against the same local file. Apps on Turso's own engine, the `turso` crate, aren't supported yet. Neither is Turso Cloud, since sqlx has no libSQL client |
+| Rust | Types against the same local file. Queries don't run on Turso's own engine, the `turso` crate, or on Turso Cloud, since sqlx has no client for either. `reylo migrate` runs on both |
 
 ```sql
 create table users (
@@ -300,7 +300,7 @@ About its SQL:
 
 - The type check can read a file with a full-text index, though SQLite can't make one.
 - A full-text index can go in `schema.sql` and in migrations. Reylo Migrate then runs on your file, and on its shadow databases, through your project's `@tursodatabase/database`. It loads that package in the Node that runs `npx reylo`, or else `node` on your `PATH`.
-- In a Go, Rust or Python project, Reylo Migrate runs the Turso version in your `go.mod`, `Cargo.lock`, `uv.lock` or `poetry.lock`. It downloads the shared library Turso publishes for that version once, and checks it against Go's checksum database. Turso's library has full-text search after 0.9.0-pre.9. There's none for Alpine or for Windows on Arm.
+- Outside JavaScript, Reylo Migrate runs the library Turso publishes for your app's version. It reads that version from your `go.mod`, `Cargo.lock`, `uv.lock` or `poetry.lock`, and downloads the library once. Full-text search needs a version after 0.9.0-pre.9.
 - On Turso's engine, `uuid4()` and `uuid7()` return a `Uint8Array`. On Turso Cloud, they return a string. With both drivers in your `package.json`, they're `unknown`. For a string on Turso's engine, call `uuid4_str()` or `uuid7_str()`.
 - A time from a time function, such as `time_now()`, is a `Uint8Array`. A duration is a number of nanoseconds.
 - For a pattern it can't compile, `regexp` returns `NULL` on Turso's engine. So a match there is `boolean | null`.
