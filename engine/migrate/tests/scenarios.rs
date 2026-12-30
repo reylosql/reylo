@@ -964,6 +964,8 @@ async fn a_protected_database_sees_each_databases_own_drops(mut p: P) {
         Dialect::Sqlserver => vec![("drop table dbo.tags\ncommit".into(), "the table tags"), ("alter table audited set (system_versioning = off);\ndrop table audited_history;".into(), "the table audited_history")],
         Dialect::Sqlite => {
             let mut drops = vec![("drop table 'tags';".to_string(), "the table tags"), (format!("{rebuilt}alter table users drop column nick;"), "the column users.nick")];
+            // A copy of another table's rows, which only names this one, keeps none of its own.
+            drops.push((format!("create table _tags (id {id}, label {text});\ninsert into _tags (id, label) select id, nick as label from users where id not in (select id from tags);\ndrop table tags;\nalter table _tags rename to tags;"), "the table tags"));
             if !turso {
                 drops.push(("drop table notes;".into(), "the table notes"));
             }
