@@ -23,8 +23,11 @@ fresh() {
 }
 # The project file is watched through its text, which no file Cargo keeps for the crate may hold, as the
 # statement's is held: a search that finds neither proves nothing.
-kept() { [ -n "$(find target/debug -type f -path '*demo[-_]sqlite*' -exec grep -laF -- "$1" {} + || true)" ]; }
+kept() { [ -n "$(find target/debug "$project/incremental" -type f \( -path '*demo[-_]sqlite*' -o -path "$project/incremental/*" \) -exec grep -laF -- "$1" {} + || true)" ]; }
 unkept() {
+    # With the crate's incremental cache, which a developer's build keeps and CI's leave out.
+    cargo rustc -q --locked -p demo-sqlite --features live --bin demo-sqlite -- -C incremental="$project/incremental"
+    [ -n "$(find "$project/incremental" -type f)" ]
     kept 'from users' || { echo 'The build holds no statement, so nothing was searched' >&2; exit 1; }
     if kept private-marker; then
         echo 'The build holds the project file'"'"'s text' >&2
@@ -52,9 +55,9 @@ for source in variable dotenv; do
         echo 'The query macro included an env file' >&2
         exit 1
     fi
-    unkept
     # An option_env! watch would record the raw URL and recompile on this change.
     DATABASE_URL=sqlite:a.db?mode=ro fresh
+    unkept
 
     # Follow the documented refresh after switching the database, without editing Rust.
     select_db b

@@ -19,7 +19,7 @@ use crate::names;
 use crate::{Dates, Decimals, Dialect, Features, Networks, Options};
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
-use reylo_engine_core::config::RustCodecs;
+use reylo_engine_core::config::{RustCodecs, RustDates};
 use reylo_engine_core::types::{Kind, Type};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -781,6 +781,7 @@ impl Types {
             Kind::DateTime(_) => self.date_type(label, quote!(NaiveDateTime), quote!(PrimitiveDateTime), quote!(civil::DateTime), Leaf::Exact)?,
             Kind::Instant(_) => self.date_type(label, quote!(DateTime<::reylo::sqlx::types::chrono::Utc>), quote!(OffsetDateTime), quote!(Timestamp), Leaf::Exact)?,
             // Its months, days and microseconds, as the server sends them.
+            Kind::Duration(_) if self.jiff_is_off() => return Err(self.no_dates(label)),
             Kind::Duration(_) if self.jiff => {
                 // Two spans can be one length, written in other units, so jiff compares none with `==`.
                 self.compares = false;
@@ -914,7 +915,14 @@ impl Types {
             Kind::Integer(_) => (quote!(i64), Leaf::Plain),
             Kind::Float(_) => (quote!(f64), Leaf::Plain),
             // One declared a date, which a CHECK keeps to text, is a date still.
-            Kind::String(_) => t.label.as_deref().filter(|_| at == Use::Column).and_then(|declared| self.sqlite_date(label, declared)).unwrap_or((quote!(::std::string::String), Leaf::Plain)),
+            Kind::String(_) => match t.label.as_deref().filter(|declared| at == Use::Column && sqlite_date_types(declared).is_some()) {
+                Some(declared) => match self.sqlite_date(label, declared) {
+                    Some(date) => date,
+                    None if self.codecs.dates.is_some() => return Err(self.no_dates(label)),
+                    None => (quote!(::std::string::String), Leaf::Plain),
+                },
+                None => (quote!(::std::string::String), Leaf::Plain),
+            },
             Kind::Enum(e) | Kind::Literal(e) => self.sqlite(&e.ty, place, at)?,
             Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
             Kind::Json(j) => self.json_column(j, place)?,
@@ -1017,6 +1025,7 @@ impl Types {
             Kind::DateTime(_) => self.date_type(label, quote!(NaiveDateTime), quote!(PrimitiveDateTime), quote!(civil::DateTime), Leaf::Plain)?,
             Kind::Instant(_) => self.date_type(label, quote!(DateTime<::reylo::sqlx::types::chrono::Utc>), quote!(OffsetDateTime), quote!(Timestamp), Leaf::Plain)?,
             // A TIME is a signed duration up to 838 hours.
+            Kind::Duration(_) if self.jiff_is_off() => return Err(self.no_dates(label)),
             Kind::Duration(_) if self.jiff => via_jiff(quote!(::reylo::__private::jiff::SignedDuration)),
             Kind::Duration(_) => {
                 self.serialize = false;
@@ -1946,6 +1955,12 @@ impl Types {
         }
     }
 
+    /// Whether the project file asks for jiff's types and its feature is off: jiff alone has a type for a
+    /// duration, which any other library leaves to sqlx.
+    fn jiff_is_off(&self) -> bool {
+        self.codecs.dates == Some(RustDates::Jiff) && !self.jiff
+    }
+
     fn no_dates(&self, label: &str) -> syn::Error {
         self.off(label, "a date or time", "dates", self.codecs.dates.map(|c| c.name()), "jiff, time or chrono")
     }
@@ -2659,6 +2674,14 @@ mod tests {
         assert_eq!(column_with(Dialect::Postgres, jiff, &interval.clone().named("interval")), Ok(("::reylo::__private::jiff::Span".into(), true)));
         assert_eq!(column_with(Dialect::Mysql, jiff, &interval.clone().named("time")), Ok(("::reylo::__private::jiff::SignedDuration".into(), true)));
         assert_eq!(column_with(Dialect::Postgres, Options::default(), &interval.clone().named("interval")), Ok(("::reylo::sqlx::postgres::types::PgInterval".into(), false)));
+        // A library asked for whose feature is off is never swapped for sqlx's own type, or for text.
+        let asked = |dates| Features { codecs: RustCodecs { dates: Some(dates), ..Default::default() }, ..Options::default().into() };
+        let text = Type::string().named("DATE");
+        for (dialect, t) in [(Dialect::Postgres, interval.clone().named("interval")), (Dialect::Mysql, interval.clone().named("time")), (Dialect::Sqlite, text.clone())] {
+            assert!(column_with(dialect, asked(RustDates::Jiff), &t).unwrap_err().ends_with("enable reylo's jiff feature"), "{dialect:?}");
+        }
+        assert_eq!(column_with(Dialect::Postgres, asked(RustDates::Chrono), &interval.clone().named("interval")), Ok(("::reylo::sqlx::postgres::types::PgInterval".into(), false)));
+        assert_eq!(column_with(Dialect::Sqlite, Options::default(), &text).unwrap().0, "::std::string::String");
         for (t, compares) in [(&instant, true), (&interval.named("interval"), false)] {
             let mut types = Types::with_features(Dialect::Postgres, jiff, BTreeMap::new(), Span::call_site(), false);
             types.param(t, false, "p").unwrap();

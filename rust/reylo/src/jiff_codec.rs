@@ -149,7 +149,8 @@ impl ViaTime for SignedDuration {
     fn from_time(time: Self::Time) -> Result<SignedDuration, BoxDynError> {
         let seconds = i64::from(time.hours()) * 3600 + i64::from(time.minutes()) * 60 + i64::from(time.seconds());
         let duration = SignedDuration::new(seconds, time.microseconds() as i32 * 1000);
-        Ok(if time.is_negative() { -duration } else { duration })
+        // Not `time.is_negative()`, which sqlx answers the wrong way round before 0.9.1.
+        Ok(if time.sign().is_negative() { -duration } else { duration })
     }
 }
 

@@ -124,7 +124,7 @@ cargo clean -p my-app --release && cargo build -p my-app --release
 
 Editing `.reylo.yaml`, `reylo/schema.sql`, or `reylo/reylo.lock` recompiles a crate that uses Reylo's macros. After you create one of them, clean the package once.
 
-Cargo doesn't watch a `.reylo.yaml` with a database URL written in it, since the URL can hold a password. Read the whole URL from a variable instead:
+Cargo doesn't watch a `.reylo.yaml` with a database URL written anywhere in it, even in a comment, since the URL can hold a password. Read the whole URL from a variable instead:
 
 ```yaml title=".reylo.yaml"
 direct_url: ${DEV_DATABASE_URL}

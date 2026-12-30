@@ -1473,6 +1473,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let file = root.join(".reylo.yaml");
+        std::fs::write(root.join(".env"), "LOOSE=true\n").unwrap();
         let settings = || super::code_project(&root, &root).ok().and_then(|project| project.settings.clone());
         assert_eq!(settings(), None);
         for (text, named) in [
@@ -1481,7 +1482,18 @@ mod tests {
             ("direct_url: postgres://u:p@h/db\n", false),
             ("direct_url: postgres://u:${PASSWORD}@h/db\n", false),
             ("direct_url: ${DATABASE_URL:-postgres://u:p@h/db}\n", false),
-            ("direct_url: $(op read op://dev/url)\n", false),
+            ("direct_url: $(op read op://dev/url)\n", true),
+            ("direct_url: $(pass show db)?sslmode=require\n", false),
+            ("direct_url: Server=h;User Id=sa;Password=p\n", false),
+            // Settings read from variables, and a link in a comment.
+            ("# https://reylo.dev/docs/configuration\nallow_untyped_params: ${LOOSE}\nrust:\n  codecs:\n    dates: ${DATES:-jiff}\n", true),
+            // A URL written anywhere else in the file.
+            ("# direct_url: postgres://u:p@h/db\n", false),
+            ("direct_url: ${DATABASE_URL} # mysql://u:p@h/db\n", false),
+            ("generators:\n  docs: [tool, --url, 'Postgres://u:p@h/db']\n", false),
+            ("migrate:\n  schema: $(clickhouse-client http://u:p@h:8123)\n", false),
+            ("migrate:\n  schema: $(curl https://h/schema?token=t)\n", false),
+            ("migrate:\n  schema: $(cat schema.sql)\n", true),
             ("direct_url: ${DATABASE_URL}\nshadow_url: postgres://u:p@h/db\n", false),
             ("url: postgres://u:p@h/db\n", false),
             ("api: { key: secret }\n", false),

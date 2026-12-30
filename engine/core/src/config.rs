@@ -641,6 +641,22 @@ pub fn env_files(text: &str, environment: &HashMap<String, String>) -> Result<Op
     Ok(Some(read))
 }
 
+/// The values of the keys that take a database's URL, as the file writes them.
+#[doc(hidden)]
+pub fn written_urls(text: &str) -> Result<Vec<String>, ConfigError> {
+    #[derive(Deserialize)]
+    struct Urls {
+        url: Option<String>,
+        direct_url: Option<String>,
+        shadow_url: Option<String>,
+    }
+    if blank(text) {
+        return Ok(Vec::new());
+    }
+    let (masked, Urls { url, direct_url, shadow_url }) = Masked::parse::<Urls>(text, Variables::default())?;
+    Ok([url, direct_url, shadow_url].into_iter().flatten().map(|url| masked.written(&url)).collect())
+}
+
 /// The error for a value the file can't be read without, which needs the variables `names`.
 fn unset_error(key: &str, names: &[String], start: usize, end: usize) -> ConfigError {
     let named = names.iter().map(|n| format!("${{{n}}}")).collect::<Vec<_>>().join(", ");
