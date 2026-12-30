@@ -1,10 +1,10 @@
 // The checks of a value a structured parameter's member (`:p::rows(…)`) or a cast one (`:p::type`)
 // takes, before the statement runs: a value the database would round, truncate or read in a zone
-// nobody chose is refused, and none is changed. Each is its own export, so that a module names the
+// nobody chose is refused, and none is changed but a time finer than its type, which is cut to it. Each is its own export, so that a module names the
 // ones its members' types need and an app's bundle holds no other: the engine writes the choice
 // into the module (engine/cli/src/ts_pieces.rs), and `checkFor` and `castCheckFor` make it for a
 // query defined by hand. `checkAny` takes any type, the rare ones with it.
-import { asList, bareName, holdsWholeArrays, isMysqlBits, isMysqlSet, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
+import { asList, bareName, cutTime, holdsWholeArrays, isMysqlBits, isMysqlSet, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
 import { formats } from "./json-formats.ts";
 import { validate, withDefaults, type Format } from "./json-schema.ts";
 import { bitsInteger, columnKind, delimiterOf, describe, EMPTY_LEVEL, geometric, given, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, wideInteger, writeJson, zoned } from "./values.ts";
@@ -146,31 +146,31 @@ export const checkBytes: Check = (_, written, v, dialect, fail) => {
   return hex;
 };
 
-/** An instant: a string that names its zone, as `.run()` returns one; no Date. */
-export const checkInstant: Check = (_, written, v, dialect, fail) => {
+/** An instant: a string that names its zone, as `.run()` returns one; no Date. Finer than its type keeps, it is cut to it, as each time below is. */
+export const checkInstant: Check = (type, written, v, dialect, fail) => {
   if (v instanceof Date) return fail(`is ${written}, which takes the instant as a string that names its zone, not a Date: pass date.toISOString() ("2026-10-12T19:06:48.282Z").`);
-  if (typeof v === "string" && zoned.test(v.trim())) return dialect === "postgres" ? postgresYear(v) : v;
+  if (typeof v === "string" && zoned.test(v.trim())) return cutTime(type, dialect === "postgres" ? postgresYear(v) : v);
   return fail(`is ${written}, an instant: a string that names its zone ("2026-10-12T19:06:48.282Z", "2026-10-12 19:06:48+09"); got ${describe(v)}, which the server would read in the session's time zone.`);
 };
 
 /** A date or a timestamp with no zone, as its text. */
-export const checkDate: Check = (_, written, v, dialect, fail) => {
-  if (typeof v === "string") return dialect === "postgres" ? postgresYear(v) : v;
+export const checkDate: Check = (type, written, v, dialect, fail) => {
+  if (typeof v === "string") return cutTime(type, dialect === "postgres" ? postgresYear(v) : v);
   return fail(`is ${written}, a wall-clock reading with no zone, which takes its text ("2026-10-12 19:06:48.282", "2026-10-12"), not a Date: drivers write a Date's time in different zones.${v instanceof Date ? "" : ` Got ${describe(v)}.`}`);
 };
 
 /** An interval: `-P1D`, as `.run()` returns a negative one, in the form Postgres reads. */
-export const checkInterval: Check = (_, written, v, __, fail) => (typeof v === "string" ? postgresInterval(v) : typeof v === "number" ? v : fail(`is ${written}; got ${describe(v)}.`));
+export const checkInterval: Check = (type, written, v, _, fail) => (typeof v === "string" ? postgresInterval(cutTime(type, v)) : typeof v === "number" ? v : fail(`is ${written}; got ${describe(v)}.`));
 
 /** A type the run time has no rule for (time, inet, …), which takes the text the database reads, and a number or a truth value as JSON writes them. */
-export const checkPlain: Check = (_, written, v, __, fail) => (typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? v : fail(`is ${written}; got ${describe(v)}.`));
+export const checkPlain: Check = (type, written, v, _, fail) => (typeof v === "string" ? cutTime(type, v) : typeof v === "number" || typeof v === "boolean" ? v : fail(`is ${written}; got ${describe(v)}.`));
 
 /**
- * A decimal, as a number or as its digits. `numeric(p,s)` keeps `s` digits after the point and
- * `p` in all: a value with more decimals would be rounded, so it is refused, and so is one with
- * more digits before the point than the column holds. NaN and the infinities go where the type
- * holds them (Postgres's numeric; a sized one holds NaN alone) as the text `.run()` returns for
- * them, which numeric's input reads, since JSON has no number for one.
+ * A decimal, as a number or as its digits. One of precision p and scale s keeps `s` digits after the
+ * point and `p` in all, whatever name its type goes by, a domain's too: a value with more decimals
+ * would be rounded, so it is refused, and so is one with more digits before the point. NaN and the
+ * infinities go where the type holds them (Postgres's numeric; a sized one holds NaN alone) as the
+ * text `.run()` returns for them, which numeric's input reads, since JSON has no number for one.
  */
 export const checkDecimal: Check = (type, written, v, _, fail) => {
   const special = typeof v === "number" ? (Number.isFinite(v) ? undefined : String(v)) : typeof v === "string" && ["NaN", "Infinity", "-Infinity"].includes(v) ? v : undefined;
@@ -184,27 +184,20 @@ export const checkDecimal: Check = (type, written, v, _, fail) => {
   else if (typeof v === "string") text = v.trim();
   else if (typeof v === "bigint") text = v.toString();
   else return fail(`is ${written}, a decimal: a number or a string of its digits; got ${describe(v)}.`);
-  const m = /^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(text);
-  if (!m || (m[2] === "" && (m[3] ?? "") === "")) return fail(`is ${written}, a decimal: a number or a string of its digits; got ${describe(v)}.`);
-  const mod = /\(\s*(\d+)\s*(?:,\s*(-?\d+)\s*)?\)/.exec(written);
-  if (mod) {
-    const precision = Number(mod[1]);
-    const scale = Number(mod[2] ?? 0);
-    const exponent = Number(m[4] ?? 0);
-    let whole = (m[2] ?? "").replace(/^0+/, "");
-    let fraction = (m[3] ?? "").replace(/0+$/, "");
-    // Shift the point by the exponent.
-    if (exponent > 0) {
-      const moved = fraction.slice(0, exponent).padEnd(exponent, "0");
-      whole = (whole + moved).replace(/^0+/, "");
-      fraction = fraction.slice(exponent);
-    } else if (exponent < 0) {
-      const digits = whole.padStart(-exponent, "0");
-      fraction = (digits.slice(digits.length + exponent) + fraction).replace(/0+$/, "");
-      whole = digits.slice(0, digits.length + exponent).replace(/^0+/, "");
+  const m = /^[+-]?(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(text);
+  if (!m || !(m[1] || m[2])) return fail(`is ${written}, a decimal: a number or a string of its digits; got ${describe(v)}.`);
+  const { precision, max_scale: scale = 0 } = type as { precision?: number; max_scale?: number };
+  if (precision !== undefined) {
+    // Its digits from the first to the last that isn't zero, and how many of all of them are after the point.
+    const digits = m[1] + (m[2] ?? ""), after = (m[2] ?? "").length - Number(m[3] ?? 0);
+    let first = 0, last = digits.length;
+    while (first < last && digits[first] === "0") first++;
+    while (last > first && digits[last - 1] === "0") last--;
+    if (first < last) {
+      const whole = precision - scale, count = (n: number) => `${n} digit${n === 1 ? "" : "s"}`;
+      if (after - (digits.length - last) > scale) fail(`is ${written}, which keeps ${count(scale)} after the point, so ${text} would be rounded.`);
+      if (digits.length - first - after > whole) fail(`is ${written}, which holds at most ${count(whole)} before the point; got ${text}.`);
     }
-    if (fraction.length > scale) fail(`is ${written}, which keeps ${scale} digit${scale === 1 ? "" : "s"} after the point, so ${text} would be rounded.`);
-    if (whole.length > precision - scale) fail(`is ${written}, which holds at most ${precision - scale} digit${precision - scale === 1 ? "" : "s"} before the point; got ${text}.`);
   }
   return typeof v === "bigint" ? v.toString() : v;
 };

@@ -508,6 +508,22 @@ test("Postgres: NaN, the infinities and -0, as `.run()` returns them in a float 
   }
 });
 
+test("Postgres: a member's time is cut to its type and its decimal refused past it, a domain's as its base type's", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_member_limits", "create domain ms as timestamptz(3); create domain cents as numeric(12,2); create domain hundreds as numeric(3,-2)");
+  const root = project("postgres");
+  try {
+    const q = await built(root, own.url, "limits", "select (r.at at time zone 'UTC')::text as at, (r.ms at time zone 'UTC')::text as ms, r.clock::text as clock, r.clocks::text as clocks, r.price::text as price, r.round::text as round from :rows::rows(at timestamptz(0) not null, ms ms not null, clock time(3) not null, clocks time(1)[] not null, price cents not null, round hundreds not null) as r");
+    const row = { at: "2026-10-20T23:59:59.9996Z", ms: "2026-10-20T23:59:59.9996Z", clock: "23:59:59.9996", clocks: ["23:59:59.96"], price: "1.20", round: "99900" };
+    const run = async (changed: object) => on(own.sql).run(q, { rows: [{ ...row, ...changed }] });
+    assert.deepEqual(plain(await run({})), [{ at: "2026-10-20 23:59:59", ms: "2026-10-20 23:59:59.999", clock: "23:59:59.999", clocks: "{23:59:59.9}", price: "1.20", round: "99900" }]);
+    await assert.rejects(run({ price: "1.235" }), /"price" is cents, which keeps 2 digits after the point, so 1\.235 would be rounded/);
+    await assert.rejects(run({ round: "99901" }), /"round" is hundreds, .* so 99901 would be rounded/);
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("Postgres: an omitted numeric scale agrees with zero in a column list and at another use", { skip: pgLive }, async () => {
   const pg = await postgresDatabase("reylo_scale", "create table prices (amount numeric(12,0))");
   const root = project();

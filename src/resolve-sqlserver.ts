@@ -2,7 +2,7 @@
 // readers, writers and declarations a build step's module names outright: what `defineQuery` runs.
 import type { Declared } from "./drivers-sqlserver.ts";
 import type { Inputs, QueryDefinition } from "./definition.ts";
-import { bareName } from "./engine-type.ts";
+import { bareName, secondDigits } from "./engine-type.ts";
 import { readExactJson } from "./pieces.ts";
 import { resolved, wrapped } from "./resolve.ts";
 import { readBigInteger, readDecimal, readDocument, readWrittenBytes, writeDocument, writeNumber, writeWhole } from "./sqlserver-values.ts";
@@ -37,11 +37,11 @@ function writerOf({ type, kind }: Inputs[string]): Write | undefined {
 const page = (t: Inputs[string]["type"]): Declared[4] => (t.kind !== "string" ? undefined : t.encoding === undefined ? 2 : /^(?:windows-|IBM)/.test(t.encoding) ? t.encoding : undefined);
 
 /** A parameter's declaration, from the type the analysis deduced for it. */
-function declared({ type: t, bindLength }: Inputs[string]): Declared | undefined {
+function declared({ type: t, bindLength, cast }: Inputs[string]): Declared | undefined {
   const name = bareName(t);
-  // A time's scale, from its tick: `1/1000` is 3 digits past the second.
-  const tick = (t as { tick?: string }).tick;
-  const scale = tick === "1" ? 0 : (tick?.match(/^1\/1(0+)$/)?.[1]?.length ?? 7);
+  const scale = secondDigits(t) ?? 7;
+  // A time held to its type is marked 2, but for a cast one, which its writer has cut to it.
+  const held = bindLength === undefined || cast !== undefined ? undefined : 2;
   const size = t.kind === "string" || t.kind === "bytes" ? t.size : undefined;
   switch (name) {
     case "decimal":
@@ -52,10 +52,10 @@ function declared({ type: t, bindLength }: Inputs[string]): Declared | undefined
     case "time":
     case "datetime2":
     case "datetimeoffset":
-      return bindLength === undefined ? [name, scale] : [name, scale, undefined, 2];
+      return held ? [name, scale, undefined, held] : [name, scale];
     case "datetime":
     case "smalldatetime":
-      return bindLength === undefined ? [name] : [name, undefined, undefined, 2];
+      return held ? [name, undefined, undefined, held] : [name];
     // A name is an nvarchar, and a JSON parameter its text, which the statement reads as an nvarchar(max).
     case "sysname":
     case "nchar":

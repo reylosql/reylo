@@ -266,11 +266,11 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         // other's values have no such type, and the later of them is an error. SQLite's columns of
         // NUMERIC affinity store any kind of value, so uses beside those alone agree, whatever kind a
         // CHECK keeps each to, on what the statement reads the parameter as.
-        let fits = |a: &Type, b: &Type| within(a, b) || one_storage(a, b, dialect);
+        let fits = |a: &Param, b: &Param| within(&a.ty, &b.ty) || one_storage(&a.ty, &b.ty, dialect) || dialect == Dialect::Mysql && sized_within(a, b);
         let alike = dialect == Dialect::Sqlite && typed.iter().all(|(_, p)| p.ty.is_unknown() || of_numeric_affinity(&p.ty));
-        let narrowest = typed.iter().find(|(_, p)| alike && !p.ty.is_unknown() || typed.iter().all(|(_, other)| fits(&p.ty, &other.ty)));
+        let narrowest = typed.iter().find(|(_, p)| alike && !p.ty.is_unknown() || typed.iter().all(|(_, other)| fits(p, other)));
         let Some((nk, narrowest)) = narrowest else {
-            let (i, j) = (0..typed.len()).flat_map(|j| (0..j).map(move |i| (i, j))).find(|&(i, j)| !fits(&typed[i].1.ty, &typed[j].1.ty) && !fits(&typed[j].1.ty, &typed[i].1.ty)).expect("types that each hold another's values have a narrowest");
+            let (i, j) = (0..typed.len()).flat_map(|j| (0..j).map(move |i| (i, j))).find(|&(i, j)| !fits(&typed[i].1, &typed[j].1) && !fits(&typed[j].1, &typed[i].1)).expect("types that each hold another's values have a narrowest");
             let (there, (k, here)) = (&typed[i].1.ty, &typed[j]);
             let (ty, p) = (&here.ty, &lexed.placeholders[*k]);
             let written = &sql[p.start..p.end];
@@ -288,7 +288,7 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         // which can change what the statement does and returns. So it is that type, limited to
         // the narrowest's values. SQLite binds each value as it is, so a type of several kinds of
         // value, where one use takes a single kind, gives way to the narrowest's.
-        let wider = dialect == Dialect::Sqlite && matches!(param.ty.kind, Kind::Union(_)) && !typed.iter().all(|(_, p)| fits(&param.ty, &p.ty));
+        let wider = dialect == Dialect::Sqlite && matches!(param.ty.kind, Kind::Union(_)) && !typed.iter().all(|(_, p)| fits(param, p));
         let bound = if wider && !alike { Type { label: None, ..narrowest.ty.clone() } } else { param.ty.clone() };
         let ty = if alike { Some(bound.clone()) } else { bound_as(&narrowest.ty, &bound, dialect) };
         let Some(ty) = ty else {
@@ -496,6 +496,23 @@ fn within(a: &Type, b: &Type) -> bool {
     }
 }
 
+/// Whether every value of a decimal `a` is one of `b`'s, of as many digits on each side of the point or
+/// more, or of a time `a` one of `b`'s, of as many after its seconds: MySQL says a plain `decimal` or
+/// `datetime(6)` of a use it compares, whatever another is cast to or written to. A cast is the
+/// parameter's own type, so no use beside it takes that type's place.
+fn sized_within(a: &Param, b: &Param) -> bool {
+    if a.cast.is_none() && b.cast.is_some() {
+        return false;
+    }
+    match (&a.ty.kind, &b.ty.kind) {
+        (Kind::Decimal(d), Kind::Decimal(e)) => d.precision.zip(d.max_scale).is_some_and(|(p, s)| {
+            let holds = e.precision.is_none_or(|q| e.max_scale.is_some_and(|t| s <= t && p as i32 - s <= q as i32 - t));
+            holds && a.ty.kind == b.ty.clone().with_scale(p, s).kind
+        }),
+        _ => a.ty.second_digits().zip(b.ty.second_digits()).is_some_and(|(x, y)| x <= y && a.ty.kind == b.ty.clone().with_digits(x).kind),
+    }
+}
+
 /// Whether SQLite stores every value of `a` where it stores `b`'s, whatever each is declared: a DATE
 /// and a DATETIME both hold any value a NUMERIC column does, and one a CHECK keeps to a single kind of
 /// value holds what a column of that kind does. Elsewhere a name decides what a value becomes, as
@@ -651,6 +668,20 @@ mod tests {
         assert!(within(&int(32), &int(64)) && !within(&int(64), &int(16)));
         // An integer read as a decimal is rounded where it is written to an integer column.
         assert!(!within(&int(32), &Type::from(Kind::Decimal(Default::default()))));
+        // A decimal's digits on each side of its point, and any sized one inside one of any size.
+        let within_sized = |a: &Type, b: &Type| sized_within(&Param::new("v", a.clone()), &Param::new("v", b.clone()));
+        let decimal = |p: u32, s: i32| Type::decimal(Default::default()).with_scale(p, s);
+        let plain = Type::decimal(Default::default());
+        assert!(within_sized(&decimal(12, 2), &plain) && !within_sized(&plain, &decimal(12, 2)));
+        assert!(within_sized(&decimal(12, 2), &decimal(14, 4)) && !within_sized(&decimal(12, 2), &decimal(13, 4)) && !within_sized(&decimal(14, 4), &decimal(12, 2)));
+        // Never in place of a wider one a use is cast to.
+        let cast = Param { cast: Some("decimal(14,4)".into()), ..Param::new("v", decimal(14, 4)) };
+        assert!(!sized_within(&Param::new("v", decimal(12, 2)), &cast) && sized_within(&cast, &Param::new("v", plain)));
+        // A time's after its seconds, its latest moment cut to them, but for a step of no decimal digit.
+        let at = |tick: &str| Type::from(Kind::DateTime(crate::types::DateTimeType { tick: Some(tick.into()), bounds: crate::types::Bounds::between("0000-01-01T00:00:00", "9999-12-31T23:59:59.999999"), ..Default::default() }));
+        let span = |digits: u32| Type::from(Kind::Duration(crate::types::DurationType { max: Some("PT838H59M59S".into()), tick: None, infinity: false })).with_digits(digits);
+        assert!(within_sized(&at("1/1000000").with_digits(3), &at("1/1000000")) && !within_sized(&at("1/1000000"), &at("1/1000000").with_digits(3)));
+        assert!(within_sized(&span(0), &span(6)) && !within_sized(&span(6), &span(0)) && !within_sized(&at("1/300"), &at("1/1000000")) && !within_sized(&span(0), &at("1/1000000")));
         // An integer of no stated width holds any whole number: every width's, and none of its
         // own fits one.
         let any = Type::from(Kind::Integer(IntegerType::default()));

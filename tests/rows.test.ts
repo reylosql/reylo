@@ -29,7 +29,7 @@ const eventMembers: Parameters<typeof structured>[1] = [
   ["id", pg("int8"), "int8", false, false],
   ["ts", pg("timestamptz"), "timestamptz", false, false],
   ["status", pg("text"), "text", false, true],
-  ["amount", pg("numeric"), "numeric(12,2)", true, true],
+  ["amount", { ...pg("numeric"), precision: 12, min_scale: 2, max_scale: 2 } as EngineType, "numeric(12,2)", true, true],
   ["tags", array(pg("text")), "text[]", true, true],
   ["meta", checked({ ...meta, additionalProperties: true }), "jsonb", true, true, meta],
 ];
@@ -81,6 +81,52 @@ test("a value is checked against its column list, and written as the JSON the st
   }
   assert.throws(() => prepareRows("events", events, { id: 1 }, "postgres", true), /pass an array of objects, one per row; got an object/);
   assert.throws(() => prepareRows("user", { ...events, one: true }, [], "postgres", true), /each row is an object/);
+});
+
+test("a member is held to its type's own limits, whatever name it is written by: a finer decimal is refused, and a finer time cut", () => {
+  const numeric = (precision: number, scale: number): EngineType => ({ kind: "decimal", precision, min_scale: scale, max_scale: scale, nan: true, label: "numeric" });
+  const one = (type: EngineType, written: string, dialect: Dialect = "postgres") => (v: unknown) => {
+    const { value } = prepareRows("p", structured(true, [["v", type, written, false, false]]).rows, { v }, dialect, false);
+    return typeof value === "string" ? JSON.parse(value).v : (value as { v: unknown }).v;
+  };
+  // A domain over numeric(12,2), a scale before the point, and one past the precision.
+  const cents = one(numeric(12, 2), "cents"), hundreds = one(numeric(3, -2), "numeric(3,-2)"), small = one(numeric(3, 5), "numeric(3,5)");
+  for (const v of ["1.23", "1.2300", "-9999999999.99", 0, "0.000", "123e-2", "1.23e1", "00012.5"]) assert.equal(cents(v), v);
+  for (const v of ["1.235", 1.235, "1e-3", "123.4e-2"]) assert.throws(() => cents(v), /"v" is cents, which keeps 2 digits after the point, so .* would be rounded/);
+  for (const v of ["10000000000", 1e10, "0.1e12"]) assert.throws(() => cents(v), /"v" is cents, which holds at most 10 digits before the point; got/);
+  for (const v of ["99900", "-99900", "0", "0.00", "9.99e4"]) assert.equal(hundreds(v), v);
+  for (const v of ["99901", "1250", "0.5"]) assert.throws(() => hundreds(v), /would be rounded/);
+  assert.throws(() => hundreds("100000"), /at most 5 digits before the point/);
+  for (const v of ["0.00999", "-0.00999", "0", "0.00000"]) assert.equal(small(v), v);
+  assert.throws(() => small("0.009991"), /would be rounded/);
+  assert.throws(() => small("0.01"), /is numeric\(3,5\), which holds at most/);
+  const timed = (kind: string, tick: string, written: string) => one({ kind, tick, label: written.replace(/\(.*/, "") } as unknown as EngineType, written);
+  const to = [
+    [timed("instant", "1/1000", "timestamptz(3)"), "2026-10-20 23:59:59.9996+05:30", "2026-10-20 23:59:59.999+05:30"],
+    [timed("instant", "1", "timestamptz(0)"), "2026-10-20T23:59:59.9996Z", "2026-10-20T23:59:59.0Z"],
+    [timed("instant", "1/1000000", "timestamptz"), "2026-10-20T23:59:59.9999996Z", "2026-10-20T23:59:59.999999Z"],
+    [timed("instant", "1/1000000", "timestamptz"), "2026-10-20T23:59:59.5Z", "2026-10-20T23:59:59.5Z"],
+    [timed("datetime", "1/1000", "timestamp(3)"), "0044-03-15 23:59:59.9996 BC", "0044-03-15 23:59:59.999 BC"],
+    [timed("datetime", "1/1000", "timestamp(3)"), "infinity", "infinity"],
+    [timed("time", "1/1000", "time(3)"), "23:59:59.9996", "23:59:59.999"],
+    [timed("duration", "1/1000", "interval(3)"), "P1DT0.9996S", "P1DT0.999S"],
+    [timed("duration", "1/1000", "interval(3)"), "1 day 00:00:00.9996", "1 day 00:00:00.999"],
+    [timed("duration", "1", "interval(0)"), "PT1H-2.9S", "PT1H-2.0S"],
+    [timed("duration", "1", "interval(0)"), "@ 1 day 2.9 secs ago", "@ 1 day 2.0 secs ago"],
+    [timed("duration", "1", "interval(0)"), "2.9", "2.0"],
+    [timed("duration", "1", "interval(0)"), "1 day -2.9", "1 day -2.0"],
+    [timed("duration", "1", "interval(0)"), "1:30.9", "1:30.0"],
+    [timed("duration", "1", "interval(0)"), "PT.9S", "PT.0S"],
+    // The fraction of an hour, a minute or a day is no fraction of a second.
+    ...["PT1.5H", "PT1H30.5M", "P1.5D", "PT1.5", "P1.5", "1.5 days", "123456.5 hours", "1.5 mons"].map((v) => [timed("duration", "1", "interval(0)"), v, v] as const),
+    [timed("duration", "60", "interval"), "1 day 00:01:30", "1 day 00:01:30"],
+    // Digits with no colon, and a Julian day's fraction.
+    [timed("datetime", "1", "timestamp(0)"), "20261020T235959.6", "20261020T235959.0"],
+    [timed("datetime", "1", "timestamp(0)"), "20261020235959.6", "20261020235959.0"],
+    [timed("datetime", "1", "timestamp(0)"), "J2461334.9999999", "J2461334.9999999"],
+  ] as const;
+  for (const [cut, given, kept] of to) assert.equal(cut(given), kept);
+  assert.deepEqual(one(array({ kind: "time", tick: "1", label: "time" } as unknown as EngineType), "time(0)[]")(["23:59:59.6", null]), ["23:59:59.0", null]);
 });
 
 test("NaN, an infinity and -0, which JSON has no number for, go in where the member's type holds them, in the form its database reads", () => {

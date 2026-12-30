@@ -754,7 +754,7 @@ MySQL has no `::` casts, so Reylo turns `:p::type` into MySQL's `CAST`. It also 
 | `::real`, `::float(1)` to `::float(24)` | `CAST(? AS FLOAT)` |
 | `::double precision`, `::float`, `::float(25)` to `::float(53)` | `CAST(? AS DOUBLE)` (`::float(n)` outside 1 to 53 is refused) |
 | `::text`, `::varchar(20)`, `::uuid` | `?`, typed as text, since it then takes the collation of the column it meets |
-| `::date`, `::time`, `::datetime` | `CAST(? AS DATE)`, `CAST(? AS TIME)`, `CAST(? AS DATETIME(6))` |
+| `::date`, `::time`, `::datetime` | `CAST(? AS DATE)`, `CAST(CAST(? AS CHAR) AS TIME)`, `CAST(? AS DATETIME(6))` |
 | `::json` | `CAST(? AS JSON)` |
 | `::bytea`, `::blob` | `CAST(? AS BINARY)` |
 | `::int` in `limit` or `offset` | `?`, since MySQL takes only a bare value there |
