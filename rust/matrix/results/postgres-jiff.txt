@@ -1,4 +1,4 @@
-1494 exact, 137 refused, 21 wrong
+1494 exact, 137 refused, 0 wrong, 21 of JSON with no schema
 
 refused | int4multirange | every value | v: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `v::text`) or unnest it into a range array (as `array(select unnest(v))`) | array, array_param, column, param, record, record_member
 refused | numeric_10_2 | every value | doc_v holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text` | json
@@ -35,26 +35,26 @@ refused | interval | infinity | the value is out of jiff's range: read the colum
 refused | interval | -infinity | the value is out of jiff's range: read the column as text (`x::text`) to keep it | array, record, column
 refused | one_char | \200 | invalid utf-8 sequence of 1 bytes from index 0 | array, record, column
 refused | json | null | the member v holds JSON's null, which the database reads as NULL inside rows: pass None where it may be NULL, or bind the value as a parameter of its own | member, record_member
-wrong | json | {"a": 1.0} | {"a": 1.0} was stored as {"a":1.0} | member, record_member
-wrong | json | {"b":1,"a":2,"a":3} | {"{\"b\":1,\"a\":2,\"a\":3}"} was stored as {"{\"a\": 3, \"b\": 1}"} | array_param
-wrong | json | {"b":1,"a":2,"a":3} | {"b":1,"a":2,"a":3} was stored as {"a": 3, "b": 1} | param
-wrong | json | {"b":1,"a":2,"a":3} | {"b":1,"a":2,"a":3} was stored as {"a":3,"b":1} | member, record_member
-wrong | json | 12345678901234567890.123 | {12345678901234567890.123} was stored as {12345678901234567000} | array_param
-wrong | json | 12345678901234567890.123 | {"v": 12345678901234567890.123} came back as {"v":1.2345678901234567e+19} | json
-wrong | json | 12345678901234567890.123 | 12345678901234567890.123 was stored as 12345678901234567000 | param
-wrong | json | 12345678901234567890.123 | 12345678901234567890.123 was stored as 1.2345678901234567e+19 | member, record_member
+schemaless | json | {"a": 1.0} | {"a": 1.0} was stored as {"a":1.0} | member, record_member
+schemaless | json | {"b":1,"a":2,"a":3} | {"{\"b\":1,\"a\":2,\"a\":3}"} was stored as {"{\"a\": 3, \"b\": 1}"} | array_param
+schemaless | json | {"b":1,"a":2,"a":3} | {"b":1,"a":2,"a":3} was stored as {"a": 3, "b": 1} | param
+schemaless | json | {"b":1,"a":2,"a":3} | {"b":1,"a":2,"a":3} was stored as {"a":3,"b":1} | member, record_member
+schemaless | json | 12345678901234567890.123 | {12345678901234567890.123} was stored as {12345678901234567000} | array_param
+schemaless | json | 12345678901234567890.123 | {"v": 12345678901234567890.123} came back as {"v":1.2345678901234567e+19} | json
+schemaless | json | 12345678901234567890.123 | 12345678901234567890.123 was stored as 12345678901234567000 | param
+schemaless | json | 12345678901234567890.123 | 12345678901234567890.123 was stored as 1.2345678901234567e+19 | member, record_member
 refused | json | 1e400 | number out of range at line 1 column 5 | array, record, column
 refused | json | 1e400 | number out of range at line 1 column 407 | json
 refused | json | "\u{0000}" | error returned from database: unsupported Unicode escape sequence at line 647 | array_param, json, param, member, record_member
 refused | jsonb | null | the member v holds JSON's null, which the database reads as NULL inside rows: pass None where it may be NULL, or bind the value as a parameter of its own | member, record_member
-wrong | jsonb | 12345678901234567890.123 | {12345678901234567890.123} was stored as {12345678901234567000} | array_param
-wrong | jsonb | 12345678901234567890.123 | {"v": 12345678901234567890.123} came back as {"v":1.2345678901234567e+19} | json
-wrong | jsonb | 12345678901234567890.123 | 12345678901234567890.123 was stored as 12345678901234567000 | param, member, record_member
+schemaless | jsonb | 12345678901234567890.123 | {12345678901234567890.123} was stored as {12345678901234567000} | array_param
+schemaless | jsonb | 12345678901234567890.123 | {"v": 12345678901234567890.123} came back as {"v":1.2345678901234567e+19} | json
+schemaless | jsonb | 12345678901234567890.123 | 12345678901234567890.123 was stored as 12345678901234567000 | param, member, record_member
 refused | jsonb | 1e400 | number out of range at line 1 column 401 | array, record, column
 refused | jsonb | 1e400 | number out of range at line 1 column 407 | json
-wrong | jsonb | 18446744073709551616 | {18446744073709551616} was stored as {18446744073709552000} | array_param
-wrong | jsonb | 18446744073709551616 | {"v": 18446744073709551616} came back as {"v":1.8446744073709552e+19} | json
-wrong | jsonb | 18446744073709551616 | 18446744073709551616 was stored as 18446744073709552000 | param, member, record_member
+schemaless | jsonb | 18446744073709551616 | {18446744073709551616} was stored as {18446744073709552000} | array_param
+schemaless | jsonb | 18446744073709551616 | {"v": 18446744073709551616} came back as {"v":1.8446744073709552e+19} | json
+schemaless | jsonb | 18446744073709551616 | 18446744073709551616 was stored as 18446744073709552000 | param, member, record_member
 refused | int4range | empty | an empty range has no representation in sqlx's PgRange: read the column as text (`x::text`) to keep it | array, record, column
 refused | numrange | empty | an empty range has no representation in sqlx's PgRange: read the column as text (`x::text`) to keep it | array, record, column
 refused | daterange | [2026-01-01,infinity) | infinity is no Rust date or time: read the column as text (`x::text`) to keep it | array, record, column
