@@ -132,6 +132,25 @@ type Type struct {
 	declared bool
 }
 
+// flatten makes an array that a statement builds of arrays, as array[array[1, 2]], one of what is in those, whose
+// dimensions its values have. In Postgres the two are of one type, whose name an array of a domain over an array
+// doesn't share with the domain.
+func (t *Type) flatten() {
+	if t == nil || t.Kind == "json" {
+		return
+	}
+	if t.Element != nil {
+		for in := t.Element.Type; t.Kind == "array" && in != nil && in.Kind == "array" && in.Label == t.Label && in.Element != nil; in = t.Element.Type {
+			t.Element = in.Element
+		}
+		t.Element.Type.flatten()
+	}
+	t.Subtype.flatten()
+	for _, f := range t.Fields {
+		f.Type.flatten()
+	}
+}
+
 // Size is how many elements, characters or bytes a value holds: exactly Exact, or at most Max, where known.
 type Size struct {
 	Exact *int64 `json:"exact"`

@@ -55,6 +55,11 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 		card = q.desc.Result.Cardinality
 		slots = q.desc.Result.Columns
 	}
+	if p.codecs.Nested && p.target == pgx {
+		for _, s := range slices.Concat(slots, q.desc.Params) {
+			s.Type.flatten()
+		}
+	}
 	// The Query's methods, whose names its fields can't take.
 	methods := map[string]bool{"Run": true, "All": card == "many", "Queue": p.target == pgx}
 

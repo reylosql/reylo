@@ -1442,10 +1442,13 @@ func reyloReadGeometry(format int16, src []byte, dst *[]byte) (err error) {
 	return err
 }
 `},
-	"reyloWriteGeometry": {imports: []string{"encoding/hex"}, src: `// reyloWriteGeometry writes a geometry's EWKB, or a null for nil.
+	"reyloWriteGeometry": {imports: []string{"encoding/hex", "errors"}, src: `// reyloWriteGeometry writes a geometry's EWKB, or a null for nil.
 func reyloWriteGeometry(v []byte) (*string, error) {
-	if v == nil {
+	switch {
+	case v == nil:
 		return nil, nil
+	case len(v) == 0:
+		return nil, errors.New("reylo: a geometry of no bytes, where even an empty one's EWKB has some")
 	}
 	s := hex.EncodeToString(v)
 	return &s, nil
@@ -1628,6 +1631,10 @@ func reyloReadText(name string) func(int16, []byte, *string) error {
 				*dst = fmt.Sprintf("\\%03o", one[0])
 			}
 			return nil
+		}
+		if name == "tsvector" {
+			// pgx may write a quote in a word after a backslash, where Postgres writes the quote twice.
+			defer func() { *dst = strings.NewReplacer("\\\\", "\\\\", "\\'", "''").Replace(*dst) }()
 		}
 		if format == pgtype.TextFormatCode {
 			*dst = string(src)

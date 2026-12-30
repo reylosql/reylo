@@ -489,8 +489,11 @@ func (u reyloUnwritten) GoString() string { return "a value" }
 
 // reyloWriteGeometry writes a geometry's EWKB, or a null for nil.
 func reyloWriteGeometry(v []byte) (*string, error) {
-	if v == nil {
+	switch {
+	case v == nil:
 		return nil, nil
+	case len(v) == 0:
+		return nil, errors.New("reylo: a geometry of no bytes, where even an empty one's EWKB has some")
 	}
 	s := hex.EncodeToString(v)
 	return &s, nil
