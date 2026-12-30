@@ -1547,13 +1547,13 @@ impl Builder<'_> {
         let depth = self.stack.len() - 1;
         let inline = crate::infer::windows_inline(expr, &self.stack[depth].windows);
         let (named, expr) = (expr, inline.as_ref().unwrap_or(expr));
-        // EXISTS is true or false whatever its subquery reads, a placeholder included.
-        let told = contains_param(expr).then(|| without_exists(expr));
-        let expr = told.as_ref().unwrap_or(expr);
+        // EXISTS is true or false whatever its subquery reads: a placeholder, or a row no probe has.
+        let expr = &without_exists(expr);
         // A probe binds nothing, so an expression reading a placeholder cannot go in one, nor can one
-        // that calls a function over a window in a place none is written in. `x IN (SELECT …)` is true or
-        // false like EXISTS, or NULL.
-        if contains_param(expr) || (!self.stack[depth].windows.is_empty() && names_window(expr)) {
+        // that calls a function over a window in a place none is written in, nor one whose subquery reads
+        // a RETURNING's old or new row. `x IN (SELECT …)` is true or false like EXISTS, or NULL.
+        let unread = |rows: &Rows| qualifiers(&rows.rewrite(expr, &|name| self.no_column(name)).0).iter().any(|name| rows.whole(name).is_some());
+        if contains_param(expr) || (!self.stack[depth].windows.is_empty() && names_window(expr)) || self.rows.as_ref().is_some_and(unread) {
             return if tests_subquery(expr) { force_nullable(self.leaf(&exists_nothing())) } else { Shape::Unknown };
         }
         // An expression of a query's own outside its aggregates' arguments may aggregate, so it
@@ -3313,11 +3313,11 @@ fn exists_nothing() -> Node {
     Node { node: Some(NodeEnum::SubLink(Box::new(protobuf::SubLink { sub_link_type: protobuf::SubLinkType::ExistsSublink as i32, subselect: Some(Box::new(nothing)), location: -1, ..Default::default() }))) }
 }
 
-/// `expr` with each EXISTS that reads a placeholder reading nothing.
+/// `expr` with each EXISTS outside its other subqueries reading nothing.
 fn without_exists(expr: &Node) -> Node {
     let mut out = expr.clone();
     crate::returning::visit(&mut out, &mut |node| {
-        if matches!(node, NodeEnum::SubLink(s) if s.sub_link_type == protobuf::SubLinkType::ExistsSublink as i32 && contains_param(s)) {
+        if matches!(node, NodeEnum::SubLink(s) if s.sub_link_type == protobuf::SubLinkType::ExistsSublink as i32) {
             *node = exists_nothing().node.expect("a subquery");
         }
     });
