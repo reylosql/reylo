@@ -510,13 +510,11 @@ func TestCompositeTypes(t *testing.T) {
 	}
 }
 
-// TestUnqualified reads a composite's schema and name off its label.
+// TestUnqualified reads a composite's name off its label.
 func TestUnqualified(t *testing.T) {
-	for label, want := range map[string][2]string{
-		"public.address": {"public", "address"}, `public."Card"`: {"public", "Card"}, `"My schema"."a.b"`: {"My schema", "a.b"}, `crm."say ""hi"""`: {"crm", `say "hi"`},
-	} {
-		if schema, name := unqualified(label); [2]string{schema, name} != want {
-			t.Errorf("%s is %q in %q", label, name, schema)
+	for label, want := range map[string]string{"public.address": "address", `public."Card"`: "Card", `"My schema"."a.b"`: "a.b", `crm."say ""hi"""`: `say "hi"`} {
+		if name := unqualified(label); name != want {
+			t.Errorf("%s is %q", label, name)
 		}
 	}
 }
