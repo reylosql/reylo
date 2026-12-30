@@ -8,13 +8,14 @@ export type Pass = { param?: string | { jiff: string; chrono: string }; member?:
  * `without` the places SQLite takes the value as plain text, which says nothing of its type, and `shown` what each
  * Rust value prints where that is every place. `through` is an expression over the column `v` that Rust has a type
  * for where it has none for the column. A `schemaless` one is JSON of no known shape, whose numbers serde_json
- * reads as an `f64` and whose text it writes its own way.
+ * reads as an `f64` and whose text it writes its own way. One with `from` is read from a column of that wider type
+ * and written where the statement says `type`: `within` is what each value is there, or nothing where it is refused.
  *
  * Inside JSON the statement builds, a value is the column's, but where `built` says it is its name (`text`) or its
  * GeoJSON (`geojson`), and `kept` is SQL over the column for a value the
  * database itself writes otherwise there, `{json}` the kind of JSON.
  */
-export type Case = { type: string; values: string[]; pass?: Pass; check?: string; text?: string; without?: ("param" | "member")[]; shown?: string[]; through?: string; schemaless?: true; built?: "text" | "geojson"; kept?: string };
+export type Case = { type: string; values: string[]; pass?: Pass; check?: string; text?: string; without?: ("param" | "member")[]; shown?: string[]; through?: string; schemaless?: true; from?: string; within?: string[]; built?: "text" | "geojson"; kept?: string };
 
 const everyByte = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0")).join("");
 /** Text is borrowed in a parameter, and owned in a row. */
@@ -103,6 +104,17 @@ export const postgres: Record<string, Case> = {
   int4range_domain: { type: "slot", values: ["[1,3)", "empty"] },
   enum: { type: "mood", values: ["ok", "not ok"], pass: cast },
   text_list: { type: "text", check: "v in ('draft', 'live')", values: ["draft", "live"], pass: label },
+  numeric_6_2: { type: "numeric(6,2)", from: "numeric", values: ["1.500", "-9999.99", "1.505", "-0.001", "10000", "9999.995"], within: ["1.50", "-9999.99", "", "", "", ""] },
+  numeric_3_0: { type: "numeric(3)", from: "numeric", values: ["999", "0.5", "1000"], within: ["999", "", ""] },
+  numeric_2_4: { type: "numeric(2,4)", from: "numeric", values: ["0.0099", "0.01"], within: ["0.0099", ""] },
+  cents_domain: { type: "cents", from: "numeric", values: ["1.5", "1.505"], within: ["1.50", ""] },
+  time_0: { type: "time(0)", from: "time", values: ["23:59:59.999999", "12:34:56"], within: ["23:59:59", "12:34:56"] },
+  timetz_3: { type: "timetz(3)", from: "timetz", values: ["23:59:59.9996-15:59"], within: ["23:59:59.999-15:59"] },
+  timestamp_3: { type: "timestamp(3)", from: "timestamp", values: ["2026-12-31 23:59:59.9996", "1999-12-31 23:59:59.999999", "2026-12-31 23:59:59.5"], within: ["2026-12-31 23:59:59.999", "1999-12-31 23:59:59.999", "2026-12-31 23:59:59.5"] },
+  timestamptz_0: { type: "timestamptz(0)", from: "timestamptz", values: ["2026-12-31 23:59:59.5-05", "1969-12-31 18:59:59.999999-05"], within: ["2026-12-31 23:59:59-05", "1969-12-31 18:59:59-05"] },
+  interval_3: { type: "interval(3)", from: "interval", values: ["-1 mon -00:00:01.9996", "00:59:59.9996"], within: ["-1 mons -00:00:01.999", "00:59:59.999"] },
+  interval_minutes: { type: "interval hour to minute", from: "interval", values: ["01:59:59.9996"], within: ["01:59:00"] },
+  second_domain: { type: "second", from: "timestamptz", values: ["2026-12-31 23:59:59.5-05"], within: ["2026-12-31 23:59:59-05"] },
 };
 
 /** What the types above need beside the extensions. */
@@ -114,6 +126,8 @@ export const postgresTypes = [
   "create domain addr as inet",
   "create domain emb as vector(3)",
   "create domain slot as int4range",
+  "create domain cents as numeric(6,2)",
+  "create domain second as timestamptz(0)",
 ];
 
 const hex = "hex(v)", number = "v + 0";

@@ -1,4 +1,4 @@
-1792 exact, 150 refused, 0 wrong, 39 of JSON with no schema, 100 writes of a value whose read is refused
+1843 exact, 174 refused, 0 wrong, 39 of JSON with no schema, 100 writes of a value whose read is refused
 
 refused | int4multirange | every value | v: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `v::text`) or unnest it into a range array (as `array(select unnest(v))`) | array, array_param, column, param
 refused | int4multirange | every value | pair_int4multirange_v: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `v::text`) or unnest it into a range array (as `array(select unnest(v))`) | record, record_member
@@ -65,3 +65,11 @@ refused | timestamptz_domain | infinity | infinity is no Rust date or time: read
 refused | timestamptz_domain | infinity | the JSON at v holds "infinity", which DateTime<Utc> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | int4range_domain | empty | an empty range has no representation in sqlx's PgRange: read the column as text (`x::text`) to keep it | column, array, record
 refused | int4range_domain | empty | the JSON at v holds "empty", which PgRange<i32> can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | numeric_6_2 | 1.505 | the member v keeps 2 digits after the point, so 1.505 would be rounded | member, record_member, member_array
+refused | numeric_6_2 | -0.001 | the member v keeps 2 digits after the point, so -0.001 would be rounded | member, record_member, member_array
+refused | numeric_6_2 | 10000 | the member v holds 6 digits, 2 of them after the point, so 10000 is too large | member, record_member, member_array
+refused | numeric_6_2 | 9999.995 | the member v keeps 2 digits after the point, so 9999.995 would be rounded | member, record_member, member_array
+refused | numeric_3_0 | 0.5 | the member v keeps 0 digits after the point, so 0.5 would be rounded | member, record_member, member_array
+refused | numeric_3_0 | 1000 | the member v holds 3 digits, 0 of them after the point, so 1000 is too large | member, record_member, member_array
+refused | numeric_2_4 | 0.01 | the member v holds 2 digits, 4 of them after the point, so 0.01 is too large | member, record_member, member_array
+refused | cents_domain | 1.505 | the member v keeps 2 digits after the point, so 1.505 would be rounded | member, record_member, member_array

@@ -110,6 +110,13 @@ mod own_rows {
     }
 }
 
+#[reylo::sql("select r.total::text as total, (r.at at time zone 'utc')::text as at, (r.starts)::text as starts, r.took::text as took from :rows::rows(total numeric(6,2) not null, at timestamptz not null, starts time(3) not null, took interval not null) as r")]
+mod own_limits {
+    pub struct Params {
+        pub rows: Vec<serde_json::Value>,
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database");
@@ -661,6 +668,12 @@ async fn main() -> Result<(), sqlx::Error> {
         let error = own(row).run(&pool).await.unwrap_err().to_string();
         assert!(error.contains("the parameter rows: row 2 has no doc, which is declared `not null`"), "{error}");
     }
+    // And to the type written for each member: its times are cut where Postgres would round them up.
+    let own = |total: serde_json::Value| own_limits::Query { rows: vec![serde_json::json!({ "total": total, "at": "2026-12-31T23:59:59.9999996Z", "starts": "23:59:59.9996", "took": "PT59.9999996S" })] };
+    let limited = own(serde_json::json!(1234.5)).run(&pool).await?.remove(0);
+    assert_eq!([limited.total, limited.at, limited.starts, limited.took], ["1234.50", "2026-12-31 23:59:59.999999", "23:59:59.999", "00:00:59.999999"]);
+    let error = own(serde_json::json!("1.505")).run(&pool).await.unwrap_err().to_string();
+    assert!(error.contains("the parameter rows: the member total keeps 2 digits after the point, so 1.505 would be rounded"), "{error}");
 
     // Extra types inside `::rows(…)`, including a multirange bound via JSON text.
     let ex_rows = read_extra_rows::Query {

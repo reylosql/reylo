@@ -552,6 +552,8 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         }
         let own = params_partial.and_then(|p| p.fields.iter().find(|f| f.name == param.name));
         let this = quote!(&self.#field);
+        // What a cast MySQL makes itself holds, past which it would round the value.
+        let limit = param.cast.as_ref().filter(|_| dialect == Dialect::Mysql).and_then(|_| types.limit(&param.ty));
         let (ty, encode) = match own {
             Some(own) => {
                 let written = &own.ty;
@@ -597,7 +599,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                 // Repeated placeholders bind once per occurrence. Only sqlx 0.9 can take
                 // a reference to the field without borrowing it for the life of a stream.
                 let encode = match shape.innermost().1 {
-                    types::Leaf::Plain | types::Leaf::Json(_) if expression => match uses.get(&param.name).copied() {
+                    types::Leaf::Plain | types::Leaf::Json(_) if expression && limit.is_none() => match uses.get(&param.name).copied() {
                         Some(2..) if options.sqlx_0_8 => shape.encode(this),
                         Some(2..) => this,
                         _ => quote!(self.#field),
@@ -606,6 +608,13 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                 };
                 (shape.ty(), encode)
             }
+        };
+        let encode = match limit {
+            Some(limit) => {
+                let name = &param.name;
+                quote!(::reylo::__private::fit_param(#name, #limit, #encode))
+            }
+            None => encode,
         };
         let (attrs, vis) = field_attrs(own, param.comment.as_deref());
         param_fields.push(quote!(#attrs #vis #field: #ty));
@@ -1561,7 +1570,8 @@ mod tests {
         let analysis = serde_json::json!({ "columns": [], "params": params, "rewritten": { "sql": "select 1", "order": names } });
         let fields = written.iter().map(|(name, ty)| super::PartialField { name: name.to_string(), attrs: Vec::new(), vis: syn::parse_quote!(pub), ty: syn::parse_str(ty).unwrap() }).collect();
         let overrides = super::Overrides { params: Some(super::Partial { attrs: Vec::new(), vis: syn::parse_quote!(pub), fields, span: Span::call_site() }), ..Default::default() };
-        super::module(super::Dialect::Postgres, super::Options::default(), &analysis, Span::call_site(), &overrides, false).unwrap().tokens.to_string().replace(' ', "")
+        let options = super::Options { dates: Some(super::Dates::Chrono), decimals: Some(super::Decimals::RustDecimal), ..Default::default() };
+        super::module(super::Dialect::Postgres, options, &analysis, Span::call_site(), &overrides, false).unwrap().tokens.to_string().replace(' ', "")
     }
 
     /// A declared field is bound as the parameter's own type, which its value converts into, each
@@ -1629,6 +1639,41 @@ mod tests {
         assert!(overridden.contains("theparameter`events`isalistofrows,andtakesa`Vec`ofvaluesserdewrites,not`{Self}`"), "{overridden}");
         assert!(overridden.contains("impl<T:::reylo::serde::Serialize>__ReyloParam1forT{typeBound=::reylo::__private::JsonText;"), "{overridden}");
         assert!(overridden.contains("theparameter`one`isarow,andtakesavalueserdewrites,not`{Self}`"), "{overridden}");
+    }
+
+    /// A member's value past what its column list writes for it is refused or cut as the member is written,
+    /// and so is one MySQL casts itself.
+    #[test]
+    fn a_value_is_held_to_the_type_written_for_it() {
+        let price = serde_json::json!({ "kind": "decimal", "precision": 12, "min_scale": 2, "max_scale": 2, "label": "numeric" });
+        let at = serde_json::json!({ "kind": "instant", "tick": "1/1000", "label": "timestamptz" });
+        let line = serde_json::json!({ "kind": "struct", "label": "line_item", "fields": [{ "name": "price", "type": price, "nullable": true }] });
+        let row = serde_json::json!({ "kind": "struct", "fields": [
+            { "name": "at", "type": at },
+            { "name": "prices", "type": { "kind": "array", "element": { "type": price, "nullable": true }, "label": "_numeric" }, "nullable": true, "optional": true },
+            { "name": "line", "type": line },
+            { "name": "seen", "type": { "kind": "instant", "tick": "1/1000000", "label": "timestamptz" } }
+        ] });
+        let params = serde_json::json!([{ "name": "events", "type": { "kind": "array", "element": { "type": row } } }]);
+        let analysis = |params: &serde_json::Value| serde_json::json!({ "columns": [], "params": params, "rewritten": { "sql": "select 1", "order": [params[0]["name"]] } });
+        let options = super::Options { dates: Some(super::Dates::Chrono), decimals: Some(super::Decimals::RustDecimal), ..Default::default() };
+        let module = |dialect, params: &serde_json::Value| super::module(dialect, options, &analysis(params), Span::call_site(), &super::Overrides::default(), false).unwrap().tokens.to_string().replace(' ', "");
+        let digits = "::reylo::__private::Limit::Digits{precision:12u32,scale:2i32}";
+        let fraction = "::reylo::__private::Limit::Fraction(3u32)";
+        let written = module(super::Dialect::Postgres, &params);
+        for (key, limit) in [("at", fraction), ("prices", digits), ("price", digits)] {
+            assert!(written.contains(&format!("::reylo::__private::pg_wire(&::reylo::__private::fit_member::<_,S::Error>(\"{key}\",{limit},value)?,serializer)")), "{key}: {written}");
+        }
+        assert!(!written.contains("fit_member::<_,S::Error>(\"seen\""), "{written}");
+        let own = declared(params, &[("events", "Vec<crate::MyEvent>")]);
+        assert!(own.contains(&format!("(\"at\",::reylo::__private::Rule::Fits({fraction}))")), "{own}");
+        assert!(own.contains(&format!("(\"line\",::reylo::__private::Rule::Fits(::reylo::__private::Limit::Fields(&[(\"price\",{digits})])))")), "{own}");
+
+        let cast = serde_json::json!([{ "name": "price", "type": { "kind": "decimal", "precision": 12, "min_scale": 2, "max_scale": 2, "label": "decimal" }, "cast": "decimal(12,2)" }]);
+        assert!(module(super::Dialect::Mysql, &cast).contains(&format!(".bind(::reylo::__private::fit_param(\"price\",{digits},::core::clone::Clone::clone(&self.price)))")), "{}", module(super::Dialect::Mysql, &cast));
+        // Compared with a column of that type, a value finer than it is no mistake.
+        let compared = serde_json::json!([{ "name": "price", "type": cast[0]["type"] }]);
+        assert!(!module(super::Dialect::Mysql, &compared).contains("fit_param"));
     }
 
     /// Of the fallible conversions, a declared field takes one: a UUID from the bytes or the text that
