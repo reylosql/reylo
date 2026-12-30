@@ -126,7 +126,7 @@ const DRIVER: Record<string, RegExp> = {
 };
 /** Text only a statement of some types, or a feature an app imports, brings. */
 const PIECE: Record<string, RegExp> = {
-  "money": /not the C locale's form/, "a row value": /whose field/, "a range": /is a bound, never null/, "pgvector": /pgvector/, "a date": /DateStyle/, "the live database's catalog": /pg_catalog\.pg_attribute/,
+  "money": /not the C locale's form/, "a range": /is a bound, never null/, "pgvector": /pgvector/, "a date": /DateStyle/, "the live database's catalog": /pg_catalog\.pg_attribute/,
   "js.codecs": /Temporal/, "JSON Schema": /multipleOf/, "clauses": /reylo_query/,
 };
 const held = (text: string, parts: Record<string, RegExp>) => Object.entries(parts).flatMap(([part, marker]) => (marker.test(text) ? [part] : []));

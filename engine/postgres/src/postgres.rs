@@ -1542,7 +1542,7 @@ impl<'a> Engine<'a> {
             false => HashMap::new(),
         };
         let bare_numbers: HashSet<i32> = parsed.as_ref().map(|p| p.bare.iter().map(|(n, _, _)| *n).collect()).unwrap_or_default();
-        let params = lexed
+        let params: Vec<Param> = lexed
             .params
             .iter()
             .enumerate()
@@ -1596,7 +1596,7 @@ impl<'a> Engine<'a> {
             .collect();
         // Postgres reads a row value by its fields' order, which the database a statement runs on may have
         // otherwise than this one, so no language takes one: a member of `::row` is read by name.
-        for (param, row) in params.iter().filter_map(|p: &Param| Some((p, row_value(&p.ty)?))) {
+        for (param, row) in params.iter().filter_map(|p| Some((p, row_value(&p.ty)?))) {
             let Some(at) = lexed.placeholders.iter().find(|p| p.name == param.name) else { continue };
             let written = &sql[at.start..at.end];
             let member = if param.name.starts_with(|c: char| c.is_ascii_digit()) { "value" } else { param.name.as_str() };

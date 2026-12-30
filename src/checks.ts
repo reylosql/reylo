@@ -4,10 +4,10 @@
 // ones its members' types need and an app's bundle holds no other: the engine writes the choice
 // into the module (engine/cli/src/ts_pieces.rs), and `checkFor` and `castCheckFor` make it for a
 // query defined by hand. `checkAny` takes any type, the rare ones with it.
-import { asList, bareName, holdsWholeArrays, isMysqlBits, isMysqlSet, type EngineType, type JsonSchema } from "./engine-type.ts";
+import { asList, bareName, holdsWholeArrays, isMysqlBits, isMysqlSet, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
 import { formats } from "./json-formats.ts";
 import { validate, withDefaults, type Format } from "./json-schema.ts";
-import { bitsInteger, columnKind, delimiterOf, describe, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, wideInteger, writeJson, zoned } from "./values.ts";
+import { bitsInteger, columnKind, delimiterOf, describe, geometric, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, wideInteger, writeJson, zoned } from "./values.ts";
 
 type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse" | "sqlserver";
 type Fail = (message: string) => never;
@@ -352,26 +352,20 @@ export const checkClockCast: Check = (_, written, v, __, fail) => {
 // Any type
 
 /**
- * An element of a jsonb[] member as the JSON text the database receives, written once by Reylo's
- * writer at its index, as JSON.stringify writes it there (its toJSON() read once, with that key),
- * so that what is checked is what is bound: an element whose text is an array is refused, since
- * Postgres reads a JSON array inside a member as one more dimension of the array.
+ * A Postgres row value as a JSON object of its fields, which the statement reads by their names. A field left
+ * out, or undefined, is NULL.
  */
-function jsonElement(v: unknown, index: number, written: string, fail: Fail): Raw | null {
-  const key = String(index);
-  const of = written.replace(/\s*\[\s*\]\s*$/, "");
-  let text: string | undefined;
-  try {
-    text = writeJson({ [key]: v }, "postgres", (message) => fail(`is ${message}`));
-  } catch (e) {
-    if (e instanceof ParameterError) throw e;
-    return fail(`is ${of}, which holds a JSON value: ${thrown(e)}.`);
-  }
-  // `{}` where it writes no value at all, as for a toJSON() that returns undefined: a member holds JSON, never nothing.
-  if (text === undefined || text === "{}") return fail(`is ${of}, which holds a JSON value; got ${describe(v)}.`);
-  const element = text.slice(`{${JSON.stringify(key)}:`.length, -1);
-  if (element.startsWith("[")) fail(`is a JSON array, which an element of ${written} can't be: Postgres reads it as one more dimension of the array. Pass the array as one value of a jsonb column, or wrap it in an object.`);
-  return element === "null" ? null : new Raw(element);
+function rowValue(type: EngineType & { kind: "struct" }, v: unknown, fail: Fail): Record<string, unknown> {
+  const name = type.label ?? "a row value", fields = namedFields(type), known = new Set(fields.map((f) => f.name));
+  if (v === null || typeof v !== "object" || Array.isArray(v) || v instanceof Uint8Array) return fail(`is ${name}, an object of its fields (${[...known].join(", ")}); got ${describe(v)}.`);
+  const extra = Object.keys(v).find((key) => !known.has(key));
+  if (extra !== undefined) fail(`is ${name}, which has no field ${JSON.stringify(extra)}; its fields are ${[...known].join(", ")}.`);
+  // `fromEntries` defines each key, `__proto__` too.
+  return Object.fromEntries(fields.flatMap((f) => {
+    const field = Object.hasOwn(v, f.name) ? (v as Record<string, unknown>)[f.name] : undefined;
+    if (field === undefined ? f.type.kind !== "never" || f.optional : field === null && f.type.kind !== "never") return [];
+    return [[f.name, checkAny(f.type, bareName(f.type) || f.type.kind, field, "postgres", (message) => fail(`is ${name}, whose field ${JSON.stringify(f.name)} ${message}`))]];
+  }));
 }
 
 /**
@@ -409,6 +403,8 @@ export const checkAny: Check = (type, written, v, dialect, fail) => {
       // it holds, and goes as its text, as a parameter of its own does: Postgres reads a JSON
       // array inside a member as one more dimension.
       const whole = dialect === "postgres" && holdsWholeArrays(type);
+      // So does an array of documents, one of which may be an array itself.
+      if (dialect === "postgres" && !whole && each === "json") return postgresLiteral(type, v, (message) => fail(`is ${message}`));
       return v.map((e, i) => {
         // A MySQL VECTOR, its one array here, holds no null.
         if (e === null && inner.kind !== "never" && dialect !== "mysql") return null;
@@ -418,14 +414,13 @@ export const checkAny: Check = (type, written, v, dialect, fail) => {
           const checked = checkAny(inner, element, e, dialect, at);
           return Array.isArray(checked) && inner.kind === "array" ? wholeText(inner, checked) : checked;
         }
-        // Postgres reads a JSON array inside a member as one more dimension of the array, so a JSON element may be anything but one (`jsonElement`).
-        if (dialect === "postgres" && each === "json") return jsonElement(e, i, written, at);
         const level = dialect === "postgres" && Array.isArray(e) && isLevel(each, e);
         return checkAny(level ? type : inner, level ? written : element, e, dialect, at);
       });
     }
-    // A Postgres row value, a range and a geometric type, as the text its input reads, from its object.
+    // A Postgres range and a geometric type, as the text its input reads, from its object.
     case "struct":
+      if (dialect === "postgres" && geometric(type) === undefined) return rowValue(type, v, fail);
     case "range":
     case "multirange":
       if (dialect === "postgres") return postgresLiteral(type, v, (message) => fail(`is ${message}`));

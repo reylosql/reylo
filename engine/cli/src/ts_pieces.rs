@@ -8,7 +8,7 @@ use crate::ts_module::{
     compiled_text, element_kind, json_plan_codecs, literal, module_codecs, module_inputs, module_libraries, module_non_finite, plan_holds_decimal, row_source,
     whole_array_kind, ModuleInput,
 };
-use crate::typescript::{bare_name, column_kind, geometric, holds_whole_arrays, is_mysql_set, is_row_kind, is_true, items, js_string, kind, label};
+use crate::typescript::{bare_name, column_kind, holds_whole_arrays, is_mysql_set, is_row_kind, is_true, items, js_string, kind};
 use reylo_engine_core::api::utf16_offset;
 use reylo_engine_core::dialect::Dialect;
 use serde_json::{json, Value};
