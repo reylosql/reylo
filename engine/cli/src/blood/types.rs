@@ -64,7 +64,7 @@ impl Ty {
 
     /// Any value, as the driver has it.
     fn val() -> Self {
-        Ty::new("sql.Val", Read::FromVal, "@.clone()").with_json("reylo_val_json(@, ~)?")
+        Ty::new("sql.Val", Read::FromVal, "reylo_val(@, ~)?").with_json("reylo_val_json(@, ~)?")
     }
 
     pub(super) fn name(&self, of: &Value) -> String {
@@ -111,7 +111,7 @@ impl Ty {
             return ("[u8]".into(), bind(&format!("{value}.to_vec()")));
         }
         if self.blood == "sql.Val" {
-            return ("view sql.Val".into(), format!("{value}.to_owned()"));
+            return ("view sql.Val".into(), bind(&format!("{value}.to_owned()")));
         }
         // A list as a slice, which a literal fills too; JSON's own encoder takes none.
         let list = self.blood.strip_prefix("Vec<").and_then(|t| t.strip_suffix('>')).filter(|_| !matches!(self.read, Read::By("reylo_json")));
@@ -201,7 +201,7 @@ fn dated(name: &str, codecs: &BloodCodecs) -> Option<Ty> {
 fn sqlite(t: &Value, codecs: &BloodCodecs) -> Ty {
     let t = physical(t);
     let integer = || Ty::new("i64", Read::FromVal, "sql.int(@)").with_json("std.json.encode(@)");
-    let real = || Ty::new("f64", Read::FromVal, "sql.real(@)").with_json("reylo_real_json(@, ~)?");
+    let real = || Ty::new("f64", Read::FromVal, "sql.real(reylo_real(@, ~)?)").with_json("reylo_real_json(@, ~)?");
     let text = || Ty::new("str", Read::FromVal, "sql.text(@)").with_json("std.json.encode(@)");
     // The statement reads a blob's hexadecimal out of the JSON.
     let blob = || Ty::new("Vec<u8>", Read::FromVal, "sql.bytes(@.view_of())").with_json("std.json.encode(std.enc.hex_str(@.view_of()))");
@@ -252,7 +252,9 @@ fn sqlite_date(declared: &str) -> Option<&'static str> {
 
 impl Module {
     pub(super) fn column(&mut self, dialect: Dialect, column: &Value, own: &str) -> Result<Ty, String> {
-        self.ty(dialect, &column["type"], own, column["name"].as_str().unwrap_or_default())
+        // The type every statement gives the column, whichever of its values this one's tests leave.
+        let ty = column.get("whole").unwrap_or(&column["type"]);
+        self.ty(dialect, ty, own, column["name"].as_str().unwrap_or_default())
     }
 
     pub(super) fn param(&mut self, dialect: Dialect, param: &Value, own: &str) -> Result<Ty, String> {
@@ -372,12 +374,12 @@ impl Module {
     }
 
     /// An enum of text, one for every query that has it, so that a value one reads another takes: a
-    /// Postgres enum type under its own name, and the values a CHECK lists under the column's.
+    /// Postgres enum type under its own name, and the values a CHECK lists under the column's, as a
+    /// type is whose name is in another alphabet.
     fn enumeration(&mut self, t: &Value, column: &str) -> Result<Ty, String> {
         let values = if kind(t) == "literal" { std::slice::from_ref(t) } else { items(&t["values"]) };
         let labels: Vec<&str> = values.iter().filter_map(|v| v["value"].as_str()).collect();
         let label = enum_type(t);
-        // A type named in another alphabet takes the name of its column.
         let own = label.and_then(|_| pascal(&bare_name(t)));
         let mut name = own.or_else(|| pascal(column)).ok_or_else(|| format!("the values of {column:?} make no type's name: alias the column"))?;
         // An enum type named `option` can't be renamed by an alias.
