@@ -2580,6 +2580,7 @@ fn tokio_plain(t: &Type, name: &str) -> Option<(TokenStream2, Leaf)> {
         (Kind::Opaque, "xid8") => (quote!(u64), Leaf::Plain),
         (Kind::Opaque, "oidvector") => (quote!(::std::vec::Vec<u32>), Leaf::Codec { ty: quote!(::reylo::__private::PgIdVector), ctor: quote!(::reylo::__private::PgIdVector) }),
         (Kind::String(_), "citext") => (quote!(::std::string::String), Leaf::Plain),
+        (Kind::Opaque, "cube") => (quote!(::reylo::tokio_postgres::types::PgCube), Leaf::Plain),
         (Kind::Opaque, "ltree" | "lquery") => text(quote!(::reylo::__private::PgLtxtQuery)),
         (Kind::Map(_), "hstore") => (quote!(::std::collections::HashMap<::std::string::String, ::core::option::Option<::std::string::String>>), Leaf::Plain),
         _ => return None,
@@ -2905,7 +2906,7 @@ mod tests {
         assert_eq!(normal(finished.named(range.ty())), "::reylo::sqlx::postgres::types::PgRange<::reylo::__private::jiff::Timestamp>");
         let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
         assert!(!all.contains("with_name(") && !all.contains("array_of("), "{all}");
-        assert!(all.contains("decode_pg_range::<::reylo::__private::Jiff<::reylo::__private::jiff::Timestamp>>"), "{all}");
+        assert!(all.contains("PgRange<::reylo::__private::Jiff<::reylo::__private::jiff::Timestamp>>as::reylo::__private::PgBinary>::decode_pg_binary("), "{all}");
 
         // The public constructor still infers Options for callers passing Default::default().
         let mut none = Types::new(Dialect::Postgres, Default::default(), BTreeMap::new(), Span::call_site(), false);

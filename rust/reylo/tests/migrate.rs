@@ -362,8 +362,10 @@ mod on_tokio_postgres {
 
     /// Fails unless the client is out of any transaction and holds no lock.
     async fn free(client: &Client) {
-        let row = client.query_one("select now() = statement_timestamp() as alone, (select count(*) from pg_locks where locktype = 'advisory' and pid = pg_backend_pid()) as held", &[]).await.unwrap();
-        assert_eq!((row.get::<_, bool>("alone"), row.get::<_, i64>("held")), (true, 0));
+        // Which no transaction block runs.
+        client.batch_execute("vacuum pg_catalog.pg_am").await.unwrap();
+        let held: i64 = client.query_one("select count(*) from pg_locks where locktype = 'advisory' and pid = pg_backend_pid()", &[]).await.unwrap().get(0);
+        assert_eq!(held, 0);
     }
 
     #[tokio::test]

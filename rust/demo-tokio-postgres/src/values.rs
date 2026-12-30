@@ -28,6 +28,34 @@ mod members {}
 #[sql("select null::interval as gap, null::mailing_address as home, null::int4range as span, :home::mailing_address as sent, :gap::interval as sent_gap")]
 mod nulls {}
 
+fn parsed<T: std::str::FromStr<Err: std::fmt::Debug>>(text: &str) -> T {
+    text.parse().expect(text)
+}
+
+/// A column's value, which is an `Option` where the engine can't say a cast keeps it from NULL.
+trait Held<T> {
+    fn held(&self) -> Option<&T>;
+}
+impl<T> Held<T> for T {
+    fn held(&self) -> Option<&T> {
+        Some(self)
+    }
+}
+impl<T> Held<T> for Option<T> {
+    fn held(&self) -> Option<&T> {
+        self.as_ref()
+    }
+}
+
+fn is<T: PartialEq + std::fmt::Debug>(read: &impl Held<T>, want: &T) {
+    assert_eq!(read.held(), Some(want));
+}
+
+/// Each named column is the parameter of its name.
+macro_rules! same {
+    ($row:ident, $sent:ident; $($field:ident),*) => { $(is(&$row.$field, &$sent.$field);)* };
+}
+
 /// What the server gives for the same values, written as SQL.
 async fn said(client: &Client, values: &str) -> Result<String, tokio_postgres::Error> {
     Ok(client.query_one(&format!("select row({values})::text"), &[]).await?.get(0))
@@ -37,19 +65,19 @@ pub async fn run(client: &Client) -> Result<(), super::Failure> {
     let from = |start: i32, end: i32| PgRange { start: Included(start), end: Excluded(end) };
     let home = |street: &str| own::MailingAddress { street: Some(street.into()), zip: Some(94107), meta: Some(serde_json::json!({ "floor": 2 })), mood: Some(own::Mood::Ok), tags: Some(vec![Some("a, b".into()), None]) };
     let sent = own::Query {
-        clock: PgTimeTz { time: "12:34:56.78".parse()?, offset: chrono::FixedOffset::east_opt(7200).expect("an offset") },
+        clock: PgTimeTz { time: parsed("12:34:56.78"), offset: chrono::FixedOffset::east_opt(7200).expect("an offset") },
         gap: PgInterval { months: 14, days: -2, microseconds: 500 },
         cash: PgMoney(-1234),
         span: from(1, 5),
         spans: vec![from(1, 3), from(5, 8)],
-        days: PgRange { start: Included("2026-01-01".parse()?), end: Unbounded },
+        days: PgRange { start: Included(parsed("2026-01-01")), end: Unbounded },
         fr: PgRange { start: Excluded(1.5), end: Included(3.25) },
         frs: vec![PgRange { start: Included(-0.0), end: Excluded(1.5) }],
         places: vec![home("123 Main St")],
     };
     let row = sent.run(client).await?;
-    assert_eq!((&row.clock, &row.gap, &row.cash, &row.span, &row.spans, &row.days, &row.fr, &row.frs), (&sent.clock, &sent.gap, &sent.cash, &sent.span, &sent.spans, &sent.days, &sent.fr, &sent.frs));
-    assert_eq!(row.places, [Some(home("123 Main St"))]);
+    same!(row, sent; clock, gap, cash, span, spans, days, fr, frs);
+    is(&row.places, &vec![Some(home("123 Main St"))]);
     let want = r#"'12:34:56.78+02'::timetz, '14 mons -2 days 00:00:00.0005'::interval, '-12.34'::money, '[1,5)'::int4range, '{[1,3),[5,8)}'::int4multirange, '[2026-01-01,)'::daterange, '(1.5,3.25]'::floatrange, '{[-0,1.5)}'::floatmultirange, array[row('123 Main St', 94107, '{"floor":2}', 'ok', array['a, b', null])]::mailing_address[]"#;
     assert_eq!(row.read, said(client, want).await?);
 
@@ -66,29 +94,29 @@ pub async fn run(client: &Client) -> Result<(), super::Failure> {
         pins: vec![at(f64::INFINITY, 1.0)],
     };
     let row = sent.run(client).await?;
-    assert_eq!((&row.pin, &row.axis, &row.edge, &row.area, &row.route, &row.outline, &row.reach, &row.corners), (&sent.pin, &sent.axis, &sent.edge, &sent.area, &sent.route, &sent.outline, &sent.reach, &sent.corners));
-    assert_eq!(row.pins, [Some(at(f64::INFINITY, 1.0))]);
+    same!(row, sent; pin, axis, edge, area, route, outline, reach, corners);
+    is(&row.pins, &vec![Some(at(f64::INFINITY, 1.0))]);
     let want = "'(1.5,-0)'::point, '{1,-1,0.5}'::line, '[(0,1),(2,3)]'::lseg, '(3,4),(1,2)'::box, '[(0,0),(1,1)]'::path, '((0,0),(1,0),(0,1))'::polygon, '<(1,2),3>'::circle, '(1,2),(3,4)'::cube, array['(Infinity,1)'::point]";
     assert_eq!(row.read, said(client, want).await?);
 
     let bits = |text: &str| text.chars().map(|c| c == '1').collect::<BitVec>();
     let sent = crates::Query {
-        day: "2026-12-29".parse()?,
-        at: "23:59:59.999999".parse()?,
-        stamp: "1999-12-31T23:59:59.999999".parse()?,
-        instant: "2026-12-29T12:00:00.000001Z".parse()?,
-        price: "-1234567890.0100".parse()?,
-        prices: vec!["0.0001".parse()?, "0".parse()?, "120000".parse()?],
-        host: "10.0.0.5/8".parse()?,
-        net: "2001:db8::/32".parse()?,
-        mac: "08:00:2b:01:02:03".parse()?,
+        day: parsed("2026-12-29"),
+        at: parsed("23:59:59.999999"),
+        stamp: parsed("1999-12-31T23:59:59.999999"),
+        instant: parsed("2026-12-29T12:00:00.000001Z"),
+        price: parsed("-1234567890.0100"),
+        prices: vec![parsed("0.0001"), parsed("0"), parsed("120000")],
+        host: parsed("10.0.0.5/8"),
+        net: parsed("2001:db8::/32"),
+        mac: parsed("08:00:2b:01:02:03"),
         flags: bits("101"),
         mask: bits("1111111100"),
         emb: vec![1.0, 2.5, -3.0].into(),
         half: pgvector::HalfVector::from_f32_slice(&[1.0, 2.5, -3.0]),
     };
     let row = sent.run(client).await?;
-    assert_eq!((&row.day, &row.at, &row.stamp, &row.instant, &row.price, &row.host, &row.net, &row.mac, &row.flags, &row.mask, &row.emb, &row.half), (&sent.day, &sent.at, &sent.stamp, &sent.instant, &sent.price, &sent.host, &sent.net, &sent.mac, &sent.flags, &sent.mask, &sent.emb, &sent.half));
+    same!(row, sent; day, at, stamp, instant, price, host, net, mac, flags, mask, emb, half);
     assert_eq!(row.price.scale(), 4);
     let want = "'2026-12-29'::date, '23:59:59.999999'::time, '1999-12-31 23:59:59.999999'::timestamp, '2026-12-29 12:00:00.000001+00'::timestamptz, -1234567890.0100, array[0.0001, 0, 120000]::numeric[], '10.0.0.5/8'::inet, '2001:db8::/32'::cidr, '08:00:2b:01:02:03'::macaddr, B'101', B'1111111100'::varbit, '[1,2.5,-3]'::vector(3), '[1,2.5,-3]'::halfvec(3)";
     assert_eq!(row.read, said(client, want).await?);
@@ -117,15 +145,16 @@ pub async fn run(client: &Client) -> Result<(), super::Failure> {
         sparse: "{1:1.5,3:-2.5}/5".into(),
     };
     let row = sent.run(client).await?;
-    assert_eq!((row.id, row.rel, &row.ids, &row.nums, row.xid, row.big), (sent.id, sent.rel, &sent.ids, &sent.nums, sent.xid, sent.big));
-    assert_eq!([&row.lsn, &row.tid, &row.mac, &row.one, &row.doc, &row.jp, &row.words, &row.search, &row.path, &row.lq, &row.ltx, &row.name, &row.sparse], [&sent.lsn, &sent.tid, &sent.mac, &sent.one, &sent.doc, &sent.jp, &sent.words, &sent.search, &sent.path, &sent.lq, &sent.ltx, &sent.name, &sent.sparse]);
-    assert_eq!((row.attrs, row.names), (sent.attrs, vec![Some("Ada".into()), Some("Bob".into())]));
+    same!(row, sent; id, rel, ids, nums, xid, big);
+    same!(row, sent; lsn, tid, mac, one, doc, jp, words, search, path, lq, ltx, name, sparse);
+    same!(row, sent; attrs);
+    is(&row.names, &vec![Some("Ada".into()), Some("Bob".into())]);
     let want = r#"4294967295::oid, 'things'::regclass, '23 25'::oidvector, '1 -2'::int2vector, '7'::xid, '18446744073709551615'::xid8, '16/B374D848'::pg_lsn, '(12,34)'::tid, '08:00:2b:01:02:03:04:05'::macaddr8, 'r'::"char", '$."a"[*]'::jsonpath, '''cat'':3 ''fat'':2A,4B'::tsvector, '''a'' & !''b'''::tsquery, 'color=>"a \"b\"", size=>NULL'::hstore, 'Top.a-b.Science'::ltree, '*{,3}.Astronomy.*'::lquery, 'Science & !History'::ltxtquery, 'Ada'::citext, array['Ada', 'Bob']::citext[], '{1:1.5,3:-2.5}/5'::sparsevec(5)"#;
     assert_eq!(row.read, said(client, want).await?);
 
     // Inside a `::rows(…)` parameter, each is written as the database reads it from JSON.
     let member = members::RowInput {
-        at: "2026-12-29T12:00:00.000001Z".parse()?,
+        at: parsed("2026-12-29T12:00:00.000001Z"),
         gap: PgInterval { months: -1, days: 2, microseconds: -3 },
         span: from(1, 5),
         spans: vec![from(1, 3)],
@@ -139,7 +168,8 @@ pub async fn run(client: &Client) -> Result<(), super::Failure> {
 
     let none = nulls::Query { home: nulls::MailingAddress { street: None, zip: None, meta: None, mood: None, tags: None }, gap: PgInterval::default() }.run(client).await?;
     assert!(none.gap.is_none() && none.home.is_none() && none.span.is_none());
-    assert_eq!((none.sent.map(|home| home.zip), none.sent_gap), (Some(None), Some(PgInterval::default())));
+    is(&none.sent, &nulls::MailingAddress { street: None, zip: None, meta: None, mood: None, tags: None });
+    is(&none.sent_gap, &PgInterval::default());
 
     // What no Rust value holds is an error that names the column, and so is a value of no such type.
     for (read, why) in [
