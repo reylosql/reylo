@@ -13,6 +13,7 @@
 //! and `rest` sections, which the importer does not read, are accepted as they are, and a top-level
 //! `$schema` (the JSON Schema an editor validates the file against) is ignored.
 
+pub use crate::codecs::{BytesCodec, Codecs, DateCodec, DateTimeCodec, DecimalCodec, DurationCodec, GeometryCodec, GoCodecs, InetCodec, InstantCodec, RustCodecs, RustDates, RustDecimal, RustInet, SetCodec, TimeCodec, VectorCodec, ZonedDateTimeCodec};
 use crate::substitute;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -114,7 +115,7 @@ pub struct Variables<'a> {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Js {
-    #[serde(default, skip_serializing_if = "Codecs::is_empty")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub codecs: Codecs,
     /// Whether TypeScript distinguishes IDs by their primary key. On when absent.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
@@ -123,7 +124,7 @@ pub struct Js {
 
 impl Js {
     fn is_empty(&self) -> bool {
-        self.codecs.is_empty() && self.brand_ids.is_none()
+        is_default(&self.codecs) && self.brand_ids.is_none()
     }
 }
 
@@ -131,13 +132,13 @@ impl Js {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Go {
-    #[serde(default, skip_serializing_if = "GoCodecs::is_empty")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub codecs: GoCodecs,
 }
 
 impl Go {
     fn is_empty(&self) -> bool {
-        self.codecs.is_empty()
+        is_default(&self.codecs)
     }
 }
 
@@ -305,273 +306,6 @@ impl Exclude {
             ("events", &self.events),
         ]
     }
-}
-
-/// Each family of values and the TypeScript type `.run()` returns its values as, and takes its
-/// parameters as. A family is a kind of the type descriptor format (spec/index.ts), and a family
-/// left out keeps its default, the first value of its type here; every other value is exact, or
-/// refuses a value it cannot hold. A 64-bit integer has none: a bigint is its one exact type.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Codecs {
-    /// An exact decimal: Postgres's `numeric` and MySQL's `DECIMAL`. A `number` refuses
-    /// a value a double cannot hold; a decimal library, named by its package, is that library's
-    /// value, from the app's own install.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub decimal: Option<DecimalCodec>,
-    /// Bytes: Postgres's `bytea`, MySQL's `BINARY`, `VARBINARY` and `BLOB`, and SQLite's
-    /// `BLOB`. A `string` is their base64.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub bytes: Option<BytesCodec>,
-    /// A date: `date` and MySQL's `DATE`. SQLite has no date type, and enforces no declared
-    /// type that names one, so no SQLite column takes this codec, nor `time`'s or `datetime`'s.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub date: Option<DateCodec>,
-    /// A time of day with no zone: Postgres's `time`. One that keeps its offset (`timetz`)
-    /// keeps its text.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub time: Option<TimeCodec>,
-    /// A date and time of day as a wall clock reads, with no zone: Postgres's `timestamp`,
-    /// MySQL's `DATETIME` and `TIMESTAMP`.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub datetime: Option<DateTimeCodec>,
-    /// An instant: Postgres's `timestamptz`.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub instant: Option<InstantCodec>,
-    /// A date and time of day with its offset: SQL Server's `datetimeoffset`. A
-    /// `Temporal.ZonedDateTime` has that offset as its time zone.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub zoned_datetime: Option<ZonedDateTimeCodec>,
-    /// A duration: Postgres's `interval`, MySQL's `TIME`. A
-    /// `Temporal.Duration` refuses one whose parts differ in sign, which it cannot hold.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub duration: Option<DurationCodec>,
-    /// A set of members: MySQL's `SET`, a `Set` by default, or an `Array` of its members.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub set: Option<SetCodec>,
-    /// A vector of floats: pgvector's `vector` and `halfvec` and MySQL's `VECTOR`, an array of
-    /// numbers by default, or a `TypedArray`: a `Float32Array`, and for a `halfvec` a
-    /// `Float16Array`.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub vector: Option<VectorCodec>,
-    /// A geometry: PostGIS's `geometry` and `geography`, and MySQL's `GEOMETRY`.
-    /// `GeoJSON` is a GeoJSON geometry, with its SRID as an `srid` member.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub geometry: Option<GeometryCodec>,
-    /// A network address: Postgres's `inet` and `cidr`, and ClickHouse's `IPv4` and `IPv6`, its
-    /// text by default. `ip-address` is that library's
-    /// `Address4` or `Address6`, from the app's own install.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub inet: Option<InetCodec>,
-}
-
-impl Codecs {
-    fn is_empty(&self) -> bool {
-        *self == Codecs::default()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum DecimalCodec {
-    #[serde(rename = "string")]
-    String,
-    #[serde(rename = "number")]
-    Number,
-    #[serde(rename = "decimal.js")]
-    DecimalJs,
-    #[serde(rename = "bignumber.js")]
-    BigNumberJs,
-    #[serde(rename = "big.js")]
-    BigJs,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum BytesCodec {
-    Uint8Array,
-    #[serde(rename = "string")]
-    String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum DateCodec {
-    #[serde(rename = "string")]
-    String,
-    #[serde(rename = "Temporal.PlainDate")]
-    Temporal,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum TimeCodec {
-    #[serde(rename = "string")]
-    String,
-    #[serde(rename = "Temporal.PlainTime")]
-    Temporal,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum DateTimeCodec {
-    #[serde(rename = "string")]
-    String,
-    #[serde(rename = "Temporal.PlainDateTime")]
-    Temporal,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum InstantCodec {
-    #[serde(rename = "string")]
-    String,
-    #[serde(rename = "Temporal.Instant")]
-    Temporal,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum ZonedDateTimeCodec {
-    #[serde(rename = "string")]
-    String,
-    #[serde(rename = "Temporal.ZonedDateTime")]
-    Temporal,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum DurationCodec {
-    #[serde(rename = "string")]
-    String,
-    #[serde(rename = "Temporal.Duration")]
-    Temporal,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum SetCodec {
-    Set,
-    Array,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum VectorCodec {
-    Array,
-    TypedArray,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum GeometryCodec {
-    #[serde(rename = "GeoJSON")]
-    GeoJson,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum InetCodec {
-    #[serde(rename = "string")]
-    String,
-    #[serde(rename = "ip-address")]
-    IpAddress,
-}
-
-/// The Go type of each family of values, in results and parameters, written as its import path and
-/// its name, as `go doc` takes it: `uuid.UUID` is the standard library's, and
-/// `github.com/google/uuid.UUID` is Google's. A family left out keeps the first type listed for its
-/// database, which holds every value or the most of them; every other type is exact, or refuses a
-/// value it can't hold. pgx's own types, `pgtype`'s, are for Postgres alone.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct GoCodecs {
-    /// `numeric`, `decimal` and SQL Server's `money`: `pgtype.Numeric` on pgx, else a `string` of
-    /// the number's exact text. shopspring's has no NaN or infinity.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub decimal: Option<GoDecimal>,
-    /// `uuid` and `uniqueidentifier`. The standard library's needs Go 1.27.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub uuid: Option<GoUuid>,
-    /// A date. `pgtype.Date` holds Postgres's infinities.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub date: Option<GoDate>,
-    /// A time of day with no zone: `pgtype.Time` on pgx, else a `string` of its text. MySQL's `TIME`
-    /// is a duration.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub time: Option<GoTime>,
-    /// A date and a time of day with no zone.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub datetime: Option<GoDateTime>,
-    /// An instant.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub instant: Option<GoInstant>,
-    /// Postgres's `interval`, and MySQL's `TIME`, which is a `time.Duration` already. An interval
-    /// of months or days has no fixed length, so a `time.Duration` refuses it.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub duration: Option<GoDuration>,
-    /// Postgres's `inet`. A `netip.Addr` refuses an address with a network's prefix length. A
-    /// `cidr`, always a network, is a `netip.Prefix` either way.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub inet: Option<GoInet>,
-}
-
-impl GoCodecs {
-    fn is_empty(&self) -> bool {
-        *self == GoCodecs::default()
-    }
-}
-
-/// A family's Go types, the default first.
-macro_rules! go_codec {
-    ($($name:ident { $($variant:ident = $path:literal),* $(,)? })*) => {$(
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-        pub enum $name {
-            $(#[serde(rename = $path)] $variant,)*
-        }
-    )*};
-}
-
-go_codec! {
-    GoDecimal { Pgtype = "github.com/jackc/pgx/v5/pgtype.Numeric", String = "string", Shopspring = "github.com/shopspring/decimal.Decimal" }
-    GoUuid { Google = "github.com/google/uuid.UUID", Std = "uuid.UUID" }
-    GoDate { Time = "time.Time", Civil = "cloud.google.com/go/civil.Date", Pgtype = "github.com/jackc/pgx/v5/pgtype.Date" }
-    GoTime { Pgtype = "github.com/jackc/pgx/v5/pgtype.Time", String = "string", Civil = "cloud.google.com/go/civil.Time" }
-    GoDateTime { Time = "time.Time", Civil = "cloud.google.com/go/civil.DateTime", Pgtype = "github.com/jackc/pgx/v5/pgtype.Timestamp" }
-    GoInstant { Time = "time.Time", Pgtype = "github.com/jackc/pgx/v5/pgtype.Timestamptz" }
-    GoDuration { Pgtype = "github.com/jackc/pgx/v5/pgtype.Interval", Time = "time.Duration" }
-    GoInet { Prefix = "net/netip.Prefix", Addr = "net/netip.Addr" }
-}
-
-/// The crate whose types the Rust macros and generated modules use for each family of values that
-/// more than one crate can hold. A family left out takes the crate `reylo`'s Cargo features turn on,
-/// in their order where several are. A value here never turns a feature on: Cargo decides what is
-/// built, and Cargo merges the features of every crate in a build, so where another member of the
-/// workspace turns on a second crate, this says which one these queries use.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RustCodecs {
-    /// Dates, times and instants, and the arrays and ranges of them; and with jiff, durations.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub dates: Option<RustDates>,
-    /// An exact decimal: Postgres's `numeric` and MySQL's `DECIMAL`.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub decimal: Option<RustDecimal>,
-    /// A network address: Postgres's `inet` and `cidr`.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub inet: Option<RustInet>,
-}
-
-/// A family's crates, each named as `reylo`'s feature for it is.
-macro_rules! rust_codec {
-    ($($name:ident { $($variant:ident = $krate:literal),* $(,)? })*) => {$(
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-        pub enum $name {
-            $(#[serde(rename = $krate)] $variant,)*
-        }
-
-        impl $name {
-            pub fn name(self) -> &'static str {
-                match self {
-                    $($name::$variant => $krate,)*
-                }
-            }
-        }
-    )*};
-}
-
-rust_codec! {
-    RustDates { Jiff = "jiff", Chrono = "chrono", Time = "time" }
-    RustDecimal { RustDecimal = "rust_decimal", BigDecimal = "bigdecimal" }
-    RustInet { IpNetwork = "ipnetwork", IpNet = "ipnet" }
 }
 
 /// Why the file does not parse, at byte offsets in its text.
@@ -863,7 +597,7 @@ fn substituted(s: &str, open: char, close: char, get: &dyn Fn(&str) -> Option<St
 
 /// A key's value that isn't text, read as its type; where it is text that holds a variable, the
 /// variable's value is read as that type ([`held`]).
-fn typed<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn typed<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
     d.deserialize_any(Typed::<T> { environment_only: false, of: std::marker::PhantomData })
 }
 
@@ -1311,6 +1045,17 @@ mod tests {
     }
 
     #[test]
+    fn a_kind_a_language_has_one_type_for_is_refused_by_name_and_left_empty_is_none() {
+        for (language, kind, says) in [("js", "uuid", "a UUID is always a `string` in TypeScript"), ("go", "geometry", "a geometry has no Go type yet"), ("go", "zoned_datetime", "is always a `time.Time` in Go"), ("rust", "bytes", "binary data is always a `Vec<u8>` in Rust")] {
+            let text = format!("{language}:\n  codecs:\n    {kind}: string\n");
+            let e = parse(&text).unwrap_err();
+            assert!(e.message.contains(says) && !e.message.contains("unknown field"), "{}", e.message);
+            assert_eq!(&text[e.start..e.end], "string");
+            assert_eq!(serde_json::to_value(parse(&format!("{language}:\n  codecs:\n    {kind}:\n")).unwrap()).unwrap(), serde_json::json!({}));
+        }
+    }
+
+    #[test]
     fn go_codecs_name_a_go_type_per_family() {
         let text = "go:\n  codecs:\n    decimal: github.com/shopspring/decimal.Decimal\n    uuid: uuid.UUID\n    duration: time.Duration\n    inet: net/netip.Addr\n";
         assert_eq!(
@@ -1323,7 +1068,7 @@ mod tests {
             let e = parse(&format!("go:\n  codecs:\n    {family}: {refused}\n")).unwrap_err();
             assert!(e.message.contains(&format!("unknown variant `{refused}`, expected ")), "{}", e.message);
         }
-        assert!(parse("go:\n  codecs:\n    bytes: string\n").unwrap_err().message.contains("unknown field `bytes`"));
+        assert!(parse("go:\n  codecs:\n    bytes: string\n").unwrap_err().message.contains("binary data is always a `[]byte` in Go, so it takes no codec"));
         assert!(parse("go:\n  types: {}\n").unwrap_err().message.contains("unknown field `types`, expected `codecs`"));
     }
 
@@ -1341,8 +1086,9 @@ mod tests {
         for (text, says) in [
             ("dates: crate::Day", "unknown variant `crate::Day`, expected one of `jiff`, `chrono`, `time`"),
             ("decimal: rust_decimal::Decimal", "unknown variant `rust_decimal::Decimal`, expected `rust_decimal` or `bigdecimal`"),
-            ("uuid: crate::Key", "unknown field `uuid`, expected one of `dates`, `decimal`, `inet`"),
-            ("instant: jiff", "unknown field `instant`"),
+            ("uuid: crate::Key", "a UUID is always a `uuid::Uuid` in Rust, so it takes no codec"),
+            ("instant: jiff", "Rust takes one library for every date and time: name it as `dates`"),
+            ("interval: jiff", "unknown field `interval`"),
         ] {
             let e = parse(&format!("rust:\n  codecs:\n    {text}\n")).unwrap_err();
             assert!(e.message.contains(says), "{}", e.message);
