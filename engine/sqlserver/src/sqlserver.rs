@@ -150,6 +150,13 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let alone = std::cell::LazyCell::new(|| crate::params::standing_alone(statements.as_deref().unwrap_or_default(), &rewritten));
     let wider = wider_declarations(&deduced, |i| !widenable.contains(&rewritten.order[i]));
     let mut unchanged = !wider.is_empty();
+    // A date and time that isn't plainly free to be declared with every digit, and its statement's
+    // declarations with that one so: it is free where the server describes the same result.
+    let mut finer: Vec<(usize, String, bool)> = finer_declarations(&deduced, |i| !alone.contains(&rewritten.order[i]));
+    if !finer.is_empty() {
+        let mixed = crate::params::mixed(statements.as_deref().unwrap_or_default(), &rewritten);
+        finer.retain(|(i, ..)| !(mixed.contains(&rewritten.order[*i]) && deduced[*i].as_ref().is_some_and(|d| crate::types::base_name(&d.name) == "datetime")));
+    }
     // Compare every describe the result depends on, including the values inside a JSON
     // document: its outer column stays nvarchar(max) even when a field's type changes.
     let mut ids = crate::ids::keys(statements.as_deref(), !rewritten.order.is_empty());
@@ -160,9 +167,14 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
             None => ask(declared.clone()),
         };
         let others: Vec<_> = wider.iter().map(|d| ask(json!(d))).collect();
+        let times: Vec<_> = finer.iter().map(|(_, d, _)| ask(json!(d))).collect();
         let result = result?;
+        let same = |other: &Result<Vec<Vec<Value>>, crate::api::DbError>| matches!((&result, other), (Ok(a), Ok(b)) if a == b && a.iter().all(|r| r.get(13).is_none_or(Value::is_null)));
         for other in others {
-            unchanged &= matches!((&result, &other?), (Ok(a), Ok(b)) if a == b && a.iter().all(|r| r.get(13).is_none_or(Value::is_null)));
+            unchanged &= same(&other?);
+        }
+        for ((_, _, free), other) in finer.iter_mut().zip(times) {
+            *free &= same(&other?);
         }
         Some(result)
     };
@@ -269,7 +281,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
             let declared = deduced.get(i).and_then(Option::as_ref);
             let ty = declared.map_or_else(Type::unknown, crate::types::of);
             let bind_length = match declared.and_then(crate::types::digits) {
-                Some(digits) => Some(digits).filter(|_| !alone.contains(name)),
+                Some(digits) => Some(digits).filter(|_| !alone.contains(name) && !finer.iter().any(|(at, _, free)| *at == i && *free)),
                 None => declared.and_then(crate::types::binding).map(|(length, _)| length).filter(|_| !columns.is_empty() && !unchanged && !widenable.contains(name)),
             };
             Param { nullable: nullable.contains(name), bind_length, ..Param::new(name.clone(), ty) }
@@ -437,6 +449,26 @@ fn wider_declarations(deduced: &Deduced, may_affect_result: impl Fn(usize) -> bo
         out.extend(with("nvarchar(max)"));
     }
     out
+}
+
+/// Each date and time that may be sent with more digits than its type holds and that `asks`, by its
+/// place, with the parameters' declarations where it alone is of the type that holds every digit.
+fn finer_declarations(deduced: &Deduced, asks: impl Fn(usize) -> bool) -> Vec<(usize, String, bool)> {
+    let finest = |d: &Described| match crate::types::base_name(&d.name).as_str() {
+        "datetime" | "smalldatetime" | "datetime2" => Some("datetime2(7)"),
+        "time" => Some("time(7)"),
+        "datetimeoffset" => Some("datetimeoffset(7)"),
+        _ => None,
+    };
+    let times = deduced.iter().enumerate().filter_map(|(i, d)| Some((i, d.as_ref()?, finest(d.as_ref()?)?)));
+    times
+        .filter(|(i, d, finest)| d.name != *finest && asks(*i))
+        .filter_map(|(i, _, finest)| {
+            let mut fine = deduced.clone();
+            fine[i].as_mut()?.name = finest.into();
+            Some((i, declarations(&fine)?, true))
+        })
+        .collect()
 }
 
 fn int(v: Option<&Value>) -> i64 {

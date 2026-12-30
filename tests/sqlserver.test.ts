@@ -471,6 +471,44 @@ test("SQL Server: a finer time keeps its parameter's type where a wider one woul
   }
 });
 
+test("SQL Server: a finer time is compared as it is, and written by the column's own rounding, wherever the statement takes it from", { skip: sqlserverLive, timeout: 240_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_sqlserver_finer_times", "create table times (id int not null, at time(3) not null, stamp datetime2(3) not null, legacy datetime not null, minute smalldatetime not null)");
+  try {
+    const root = project(db.url);
+    await db.pool.request().batch("insert times values (1, '12:00:00.123', '2026-01-02T12:00:00.123', '2026-01-02T12:00:00.003', '2026-01-02T12:00:00')");
+    // Each a little after the row's, which it would be if it were cut.
+    const after = { at: "12:00:00.1234", stamp: "2026-01-02T12:00:00.1234", legacy: "2026-01-02T12:00:00.0045", minute: "2026-01-02T12:00:45" };
+    for (const [c, v] of Object.entries(after)) {
+      const rows: Record<string, string> = {
+        values: `select t.id from times t join (values (:v)) q(x) on t.${c} = q.x`,
+        with: `with q as (select :v as x) select t.id from times t join q on t.${c} = q.x`,
+        subquery: `select id from times where ${c} = (select :v)`,
+        range: `select id from times where ${c} >= :v and ${c} < dateadd(hour, 1, :v)`,
+        not_less: `select id from times where ${c} !< :v`,
+        nullif: `select id from times where nullif(${c}, :v) is null`,
+        case: `select id from times where case ${c} when :v then 1 else 0 end = 1`,
+      };
+      for (const [name, sql] of Object.entries(rows)) assert.deepEqual(plain((await on(db.pool).run(await built(root, `${name}_${c}`, sql), { v })) as object[]), [], `${c}, ${name}`);
+    }
+    // A range that starts just before the row still finds it.
+    const range = await built(root, "range", "select id from times where legacy >= :v and legacy < dateadd(hour, 1, :v)");
+    assert.deepEqual(plain((await on(db.pool).run(range, { v: "2026-01-02T12:00:00.0021" })) as object[]), [{ id: 1 }]);
+    // Beside a column's own value in a CASE, a datetime keeps its type: a datetime2 of that value isn't the column's.
+    const either = await built(root, "either", "select id from times where legacy = case when id = 0 then :v else legacy end");
+    assert.deepEqual(plain((await on(db.pool).run(either, { v: "2026-01-02T12:00:00.0045" })) as object[]), [{ id: 1 }]);
+    const union = await built(root, "union_rows", "select t.id from times t join (select legacy from times union all select :v) q on t.legacy = q.legacy");
+    assert.deepEqual(plain((await on(db.pool).run(union, { v: "2026-01-02T12:00:00.0111" })) as object[]), [{ id: 1 }]);
+    const all = await built(root, "all", "insert into times (id, at, stamp, legacy, minute) select 2, '12:00', :stamp, '2026-01-01', :minute union all select 3, '12:00', :stamp, '2026-01-01', :minute");
+    await on(db.pool).run(all, { stamp: "2026-01-02T12:00:00.0029999", minute: "2026-01-02T12:00:45" });
+    const upsert = await built(root, "upsert", "merge times as t using (values (4, :stamp, :minute)) as s (id, stamp, minute) on t.id = s.id when matched then update set stamp = s.stamp when not matched then insert (id, at, stamp, legacy, minute) values (s.id, '12:00', s.stamp, '2026-01-01', s.minute);");
+    await on(db.pool).run(upsert, { stamp: "2026-01-02T12:00:00.0029999", minute: "2026-01-02T12:00:45" });
+    const stored = (await db.pool.request().query("select convert(varchar(30), stamp, 126) as stamp, convert(char(16), minute, 120) as minute from times where id > 1")).recordset;
+    assert.deepEqual(stored.map((r: object) => ({ ...r })), Array.from({ length: 3 }, () => ({ stamp: "2026-01-02T12:00:00.003", minute: "2026-01-02 12:01" })));
+  } finally {
+    await db.drop();
+  }
+});
+
 test("SQL Server: a longer parameter cannot change the result's type, even in a batch that writes", { skip: sqlserverLive, timeout: 120_000 }, async () => {
   const db = await sqlserverDatabase("reylo_sqlserver_lengths", SCHEMA);
   try {

@@ -8,9 +8,9 @@ use crate::api::Scope;
 use crate::host::{as_str, Host, Lazy};
 use reylo_engine_core::host::as_bool;
 use serde_json::{json, Value};
-use sqlparser::ast::{Assignment, AssignmentTarget, DeclareAssignment, Expr, MergeAction, MergeInsertExpr, MergeInsertKind, MergeUpdateExpr, MergeUpdateKind, ObjectName, ObjectNamePart, Select, SelectItem, Set, SetExpr, Statement, TableFactor, TableObject, UpdateTableFromKind, Visit, Visitor};
+use sqlparser::ast::{Assignment, AssignmentTarget, DeclareAssignment, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, MergeAction, MergeInsertExpr, MergeInsertKind, MergeUpdateExpr, MergeUpdateKind, ObjectName, ObjectNamePart, Query, Select, SelectItem, Set, SetExpr, Statement, TableFactor, TableObject, UpdateTableFromKind, Visit, Visitor};
 use sqlparser::tokenizer::Location;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 /// Each column of the table `@P1` names, whether it takes NULL, and whether an INSERT with no column
@@ -423,14 +423,119 @@ pub fn standing_alone(statements: &[Statement], rewritten: &crate::lex::Rewritte
     used_only_at(&alone.locations, rewritten)
 }
 
+/// The parameters that share one type with a value that is neither a parameter nor a constant, as in
+/// `coalesce(@p, at)`, a CASE's results or a UNION's column. A `datetime2` there makes that value's
+/// `datetime` one too: a 300th of a second rounded to seven digits, no longer equal to its column.
+pub fn mixed(statements: &[Statement], rewritten: &crate::lex::Rewritten) -> HashSet<String> {
+    struct Mixed<'a> {
+        uses: HashMap<Location, &'a str>,
+        names: HashSet<String>,
+    }
+    impl Mixed<'_> {
+        /// Values of one type, None for one that isn't written there, as a wildcard's.
+        fn one_type<'e>(&mut self, values: impl Iterator<Item = Option<&'e Expr>>) {
+            let mut other = false;
+            let mut names = Vec::new();
+            for value in values {
+                let mut value = value;
+                while let Some(Expr::Nested(inner)) = value {
+                    value = Some(inner);
+                }
+                match value {
+                    Some(Expr::Value(_)) => {}
+                    Some(Expr::Identifier(i)) if self.uses.contains_key(&i.span.start) => names.push(self.uses[&i.span.start].to_string()),
+                    _ => other = true,
+                }
+            }
+            if other {
+                self.names.extend(names);
+            }
+        }
+    }
+    impl Visitor for Mixed<'_> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            let mut rows = Vec::new();
+            values_of(&q.body, &mut rows);
+            let width = rows.iter().flatten().map(Vec::len).max().unwrap_or(0);
+            if rows.len() > 1 {
+                (0..width).for_each(|at| self.one_type(rows.iter().map(|row| row.as_ref()?.get(at).copied())));
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            match e {
+                Expr::Case { conditions, else_result, .. } => self.one_type(conditions.iter().map(|when| Some(&when.result)).chain(else_result.as_deref().map(Some))),
+                Expr::Function(f) => {
+                    // An `iif`'s first argument is its condition, and a `choose`'s its index.
+                    let first = match f.name.0.last().map(|part| part.to_string().to_ascii_lowercase()).as_deref() {
+                        Some("coalesce" | "isnull" | "greatest" | "least" | "lag" | "lead") => 0,
+                        Some("iif" | "choose") => 1,
+                        _ => return ControlFlow::Continue(()),
+                    };
+                    if let FunctionArguments::List(list) = &f.args {
+                        self.one_type(list.args.iter().skip(first).map(|arg| match arg {
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) => Some(value),
+                            _ => None,
+                        }));
+                    }
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut mixed = Mixed { uses: uses(rewritten).into_iter().collect(), names: HashSet::new() };
+    for statement in statements {
+        let _ = statement.visit(&mut mixed);
+    }
+    mixed.names
+}
+
+/// Each row a query's text writes, a SELECT's columns or one of VALUES', None for one with a wildcard.
+fn values_of<'a>(body: &'a SetExpr, rows: &mut Vec<Option<Vec<&'a Expr>>>) {
+    match body {
+        SetExpr::Query(q) => values_of(&q.body, rows),
+        SetExpr::SetOperation { left, right, .. } => {
+            values_of(left, rows);
+            values_of(right, rows);
+        }
+        SetExpr::Values(v) => rows.extend(v.rows.iter().map(|row| Some(row.content.iter().collect()))),
+        SetExpr::Select(s) => rows.push(
+            s.projection
+                .iter()
+                .map(|item| match item {
+                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        _ => {}
+    }
+}
+
 /// The parameters every use of which is at one of `locations`. Each occurrence is matched by position,
-/// not by name: a batch can also declare locals like @p_01. The parser counts characters from one; the
-/// rewrite records byte offsets.
+/// not by name: a batch can also declare locals like @p_01.
 fn used_only_at(locations: &HashSet<Location>, rewritten: &crate::lex::Rewritten) -> HashSet<String> {
     let mut safe: HashSet<_> = rewritten.order.iter().cloned().collect();
+    for (at, name) in uses(rewritten) {
+        if !locations.contains(&at) {
+            safe.remove(name);
+        }
+    }
+    safe
+}
+
+/// Each use of a parameter, by its place in the rewritten text as the parser gives one. The parser
+/// counts characters from one; the rewrite records byte offsets.
+fn uses(rewritten: &crate::lex::Rewritten) -> Vec<(Location, &str)> {
     let mut at = Location::new(1, 1);
     let mut last = 0;
     let text = crate::batch::text(&rewritten.sql);
+    let mut out = Vec::with_capacity(rewritten.tokens.len());
     for token in &rewritten.tokens {
         for c in text[last..token.start].chars() {
             if c == '\n' {
@@ -440,12 +545,10 @@ fn used_only_at(locations: &HashSet<Location>, rewritten: &crate::lex::Rewritten
                 at.column += 1;
             }
         }
-        if !locations.contains(&at) {
-            safe.remove(&token.name);
-        }
+        out.push((at, token.name.as_str()));
         last = token.start;
     }
-    safe
+    out
 }
 
 /// Each assigned expression and its column name, absent for an INSERT without a column list.
@@ -522,6 +625,23 @@ mod tests {
         assert_eq!(alone("select id from t where at<:a and at>=:b and at<>:c and at=:d option (recompile, maxdop 1)"), "a b c d");
         assert_eq!(alone("select id from t where :a in (select at from u) and :b > all (select at from u)"), "a b");
         assert_eq!(alone("merge t using u on t.id = u.id and t.at = :a when matched then update set at = :b, n = :c + 1 when not matched then insert (id, at) values (1, :d);"), "a b d");
+    }
+
+    #[test]
+    fn a_parameter_that_shares_its_type_with_another_value_is_mixed() {
+        use crate::lex::{lex, rewrite, Target};
+        let names = |sql: &str| {
+            let rewritten = rewrite(sql, &lex(sql, crate::dialect::Dialect::Sqlserver).unwrap(), Target::AtNumbered);
+            let statements = crate::batch::parse(&rewritten.sql).unwrap();
+            let mut names: Vec<_> = mixed(&statements, &rewritten).into_iter().collect();
+            names.sort();
+            names.join(" ")
+        };
+        assert_eq!(names("select id from t where at = case when id = 1 then :a else (at) end and at > coalesce(:b, at) and at < iif(:c > at, :d, at)"), "a b d");
+        assert_eq!(names("select id from t where at < dateadd(hour, 1, :a) and nullif(at, :b) is null and case at when :c then 1 end = 1 and at = (:d) and at = coalesce(:e, :f, null)"), "");
+        assert_eq!(names("select id from (select id, at from t union all select :a, (:b)) q(id, at) where at = :c"), "a b");
+        assert_eq!(names("select t.id from t join (values (1, :a, at), (:b, :c, :d)) q(id, x, y) on t.at = q.x"), "d");
+        assert_eq!(names("select t.id from t join (select * from u union all select 1, :a) q on t.at = q.at"), "a");
     }
 
     #[test]
