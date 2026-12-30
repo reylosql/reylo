@@ -26,9 +26,9 @@ schema_twin_qualifier.sql: many () -> { v: int? }
 schema_twin_table.sql: many () -> { v: int? }
 schema_twin_view.sql: many () -> { v: int | bigint? }
 table_labels.sql: many () -> { bx: enum('big1' | 'big2'), sx: enum('small1' | 'small2') }
-update_alias_target.sql: none (v: int32) -> {  }
-update_nullable_cast.sql: none (v: int32?) -> {  }
-update_target.sql: none (v: int32) -> {  }
+update_alias_target.sql: none (v: bigint) -> {  }
+update_nullable_cast.sql: none (v: bigint?) -> {  }
+update_target.sql: none (v: bigint) -> {  }
 view_reads_keyless_twin.sql: many () -> { v: int | bigint? }
 view_twin_table.sql: many () -> { v: int? }
 view_twin_view_first.sql: many () -> { v: int? }

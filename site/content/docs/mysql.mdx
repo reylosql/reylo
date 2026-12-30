@@ -169,7 +169,7 @@ select id, user_id from orders where user_id = :user
 This works for single-column primary keys that are integers, `char`, or `varchar`. Boolean `tinyint(1)` keys stay plain. Each key is named `table.column` in the current database.
 
 - **Parameters.** A parameter takes the key's ID type when you write it to the column, or compare the two with `=`, `<>`, `in`, or `not in`.
-- **Where parameters stay plain.** Inside a subquery in `where`, and in the filters of an `insert … select`.
+- **Where parameters stay plain.** Inside a subquery in `where`.
 - **Joins.** Name the table in the filters of a joined `update` or `delete`, or of a join inside a `union` or a derived table, as in `p.writer = :user`. Otherwise, the parameter stays plain.
 
 Pass a plain value or an ID of the right type. Composite and alternate unique keys keep plain types. So do casts, expressions, and views. An ID widened to a plain primitive loses the distinction. To turn the check off, set [`js.brand_ids`](/docs/configuration#jsbrand_ids) to `false`.

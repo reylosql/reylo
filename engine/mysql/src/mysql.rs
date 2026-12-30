@@ -3578,15 +3578,15 @@ fn nulls_written(sql: &str, options: syntax::mysql::Options, null: &str) -> Opti
 }
 
 /// A parameter's type from the server's context guess. Every integer context comes back as
-/// LONGLONG, whatever the column's width, so an integer parameter is a plain number (the run
-/// time's parameter types widen it to the BIGINT and TINYINT(1) values a row returns). A YEAR
+/// LONGLONG, whatever the column's width, so an integer parameter is a BIGINT where no column
+/// the statement names says less ([`crate::mysql_params::declared`]). A YEAR
 /// context stays a YEAR, which reads the number 0 as 0000 and its text as 2000, so the run time
 /// binds it as a number. A BIT context comes back as BIT with the length 64, whatever the
 /// column's, and a BIT(1) column is a truth value where a row holds it, so the parameter is either.
 fn param_type(code: u32, charset: u32) -> Type {
     match code {
         13 => crate::mysql_types::of(13, 0, charset, None),
-        1 | 2 | 3 | 8 | 9 => Type::integer(32),
+        1 | 2 | 3 | 8 | 9 => crate::mysql_types::bigint(),
         16 => Type::union(vec![Type::boolean(), crate::mysql_types::bits(None)]),
         _ => crate::mysql_types::of(code, 0, charset, None),
     }
@@ -5712,7 +5712,7 @@ pub(crate) mod tests {
         let described = json!({ "columns": [{ "name": "id", "type": 3, "flags": 1 }], "params": [{ "type": 16 }, { "type": 253, "charset": 63 }, { "type": 8 }] });
         let (analysis, _) = analyzed("select id from users where bit1 = :b and raw = :r and big = :n", described, "STRICT_TRANS_TABLES");
         let types: Vec<String> = analysis.params.iter().map(|p| format!("{}={}", p.name, p.ty.short())).collect();
-        assert_eq!(types, ["b=boolean | bit(boolean[])", "r=varbinary", "n=int32"]);
+        assert_eq!(types, ["b=boolean | bit(boolean[])", "r=varbinary", "n=bigint"]);
     }
 
     #[test]

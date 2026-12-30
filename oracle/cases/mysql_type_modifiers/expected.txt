@@ -25,4 +25,4 @@ written.sql: none (id: int, name: varchar(≤20), code: char(≤5)?, price: deci
 written_cast.sql: none (id: int, name: varchar) -> {  }
 written_cast_overflow.sql: none (id: int, price: decimal) -> {  }
 written_select.sql: none (id: int, name: varchar(≤20), price: decimal(10,2)?) -> {  }
-written_update.sql: none (name: varchar(≤20), price: decimal(10,2)?, id: int32) -> {  }
+written_update.sql: none (name: varchar(≤20), price: decimal(10,2)?, id: int) -> {  }

@@ -1,5 +1,5 @@
 aggregate_flag.sql: one () -> { uuid: varchar? }
-beside_aggregate.sql: one (n: int32) -> { id: varchar?, n: bigint }
+beside_aggregate.sql: one (n: int) -> { id: varchar?, n: bigint }
 beside_window.sql: many () -> { parent: varchar?, total: decimal }
 both_ways.sql: many () -> { id: varchar? }
 by_key.sql: at_most_one (id: varchar) -> { id: varchar, n: int }
@@ -17,11 +17,11 @@ json_ids.sql: one () -> { ids: json string[]?, parents: json string?[]? }
 json_items.sql: many () -> { n: int, children: json ({ id: string, parent: string? })[]? }
 json_joined.sql: many () -> { o: json { id: string, parent: string? } }
 json_latest.sql: one () -> { o: json { id: string? } }
-json_over_no_rows.sql: one (n: int32) -> { o: json { id: string?, n: int64 } }
+json_over_no_rows.sql: one (n: int) -> { o: json { id: string?, n: int64 } }
 json_rolled_up.sql: many () -> { o: json { id: string?, n: int64? } }
 latest.sql: one () -> { id: varchar? }
 latest_grouped.sql: many () -> { n: int, id: varchar, parent: varchar? }
-param_flag.sql: many (swap: int32) -> { uuid: varchar }
+param_flag.sql: many (swap: bigint) -> { uuid: varchar }
 plain.sql: many () -> { id: varchar, swapped: varchar, kept: varchar, nested: varchar, parent: varchar? }
 rolled_up.sql: many () -> { id: varchar?, n: bigint }
 rolled_up_by_call.sql: many () -> { id: varchar?, n: bigint }

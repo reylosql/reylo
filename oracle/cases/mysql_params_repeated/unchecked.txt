@@ -1,1 +1,1 @@
-type_differs.sql: the engine refused it: reylo3: The parameter :q is varchar here and int at its first use: cast each use to one type, as in :q::varchar, or select it once in a with and read it from there.
+type_differs.sql: the engine refused it: reylo3: The parameter :q is varchar here and int at its first use: cast each use to one type, as in :q::varchar or :q::int, or select it once in a with and read it from there.
