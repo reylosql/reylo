@@ -73,7 +73,6 @@ Commands:
   generate:rust-sqlx       Write queries into one Rust file for sqlx
     --out <file>           The .rs file to write
     --url <url>            Use this database instead of the project's
-    --check                Fail if the file is out of date, writing nothing
   lsp                      Serve the language server for .sql files
     --dialect <name>       The dialect of files whose project names no database
     --allow-url-command    Run a $(command) in direct_url
