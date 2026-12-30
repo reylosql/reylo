@@ -1225,6 +1225,28 @@ test("MySQL: an insert's rows take the row alias written after the column list, 
   }
 });
 
+test("MySQL: an upsert reads a key that its rows may leave out by values(), and by the rows' name, which has NULL there, not at all", { skip: mysqlLive }, async () => {
+  const my = await mysqlDatabase("reylo_upsert_left_out");
+  const root = project("mysql2");
+  try {
+    await my.db.query("create table people (email varchar(20) primary key, role enum('admin', 'member') not null default 'member', bio varchar(20) default 'none', at datetime(6) not null default current_timestamp(6))");
+    await my.db.query("insert into people values ('a', 'admin', 'x', '2000-01-01')");
+    const list = ":p::rows(email varchar(20) not null, role? enum('admin', 'member') not null, bio varchar(20), at? datetime(6) not null)";
+    const upsert = await built(root, my.url, "upsert", `insert into people ${list} on duplicate key update role = values(role), bio = values(bio), at = values(at)`);
+    await on(my.db).run(upsert, { p: [{ email: "a" }, { email: "b" }] });
+    assert.deepEqual(await my.rows("select email, role, bio, at > '2001-01-01' as now from people order by email"), [{ email: "a", role: "member", bio: "none", now: 1 }, { email: "b", role: "member", bio: "none", now: 1 }]);
+    await assert.rejects(built(root, my.url, "read", `insert into people ${list} as n on duplicate key update role = n.role`), /A row may leave the key `role` out, and `n\.role` is NULL then, not the column's default\. Write values\(`role`\)/);
+    // A subquery reads the rows too, but for one with a table of their name, and nothing is read from a string of it.
+    await my.db.query("create table roles (code varchar(9) primary key, name varchar(9) not null)");
+    await assert.rejects(built(root, my.url, "correlated", `insert into people ${list} as n on duplicate key update role = (select r.name from roles r where r.code = n.role)`), /`n\.role` is NULL then/);
+    await assert.rejects(built(root, my.url, "string", `insert into people ${list} as n on duplicate key update role = if(people.bio = "n", n.role, 'member')`), /`n\.role` is NULL then/);
+    await built(root, my.url, "own", `insert into people ${list} as n on duplicate key update bio = (select max(n.name) from roles n)`);
+  } finally {
+    await closeSessions();
+    await my.drop();
+  }
+});
+
 test("an insert takes the table's alias before its rows, and refuses a column list of its own at the author's text", async () => {
   const root = project();
   const db = new DatabaseSync(join(root, "app.db"));

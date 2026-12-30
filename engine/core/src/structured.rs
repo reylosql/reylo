@@ -56,7 +56,7 @@
 //! a NULL through in every dialect, and hands the dialect's analysis the names of such parameters,
 //! which it takes as the ones that may be null in place of any rule of its own.
 
-use crate::api::{Analysis, Describe, Diagnostic, Scope};
+use crate::api::{Analysis, Describe, Diagnostic, Scope, UpdateRead};
 use crate::dialect::Dialect;
 use crate::host::{as_bool, as_str, Host, Lazy};
 use crate::lex;
@@ -2153,6 +2153,9 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
         d.start = start;
         d.length = end.saturating_sub(start).max(1);
     }
+    for r in &mut analysis.update_reads {
+        (r.start, r.end) = (expanded.to_author(r.start).0, expanded.to_author(r.end - 1).1);
+    }
 
     for ((f, (lowered, probe)), table) in expanded.found.iter().zip(&probed).zip(&columns) {
         if f.nullable {
@@ -2251,6 +2254,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
         // The column list against the table: only once the database took every type.
         if probe.diagnostics.is_empty() {
             analysis.diagnostics.extend(check_table(f, sql, &fields, table, &probe.domains, dialect));
+            analysis.diagnostics.extend(read_left_out(f, sql, table, &analysis.update_reads));
         }
         // The domains the members' types name, with their bases, as a parameter's own are: the run
         // time reads a member by its base (an array of a domain over an array holds whole arrays).
@@ -2704,6 +2708,31 @@ fn check_table(f: &Found, sql: &str, fields: &[Field], columns: &[TableColumn], 
         }
     }
     out
+}
+
+/// Each place where a MySQL upsert reads, by its rows' name, a member whose key a row may leave out for its
+/// column's default. The insert is written again without the member, and the rows it reads have NULL there, so
+/// `on duplicate key update role = n.role` would store that. VALUES(role) is what the insert would store.
+fn read_left_out(f: &Found, sql: &str, columns: &[TableColumn], reads: &[UpdateRead]) -> Vec<Diagnostic> {
+    let alias = alias_of(f, Dialect::Mysql);
+    let rows = alias.trim_matches(['`', '"']).to_lowercase();
+    let left_out = |column: &str| {
+        let m = f.members.iter().find(|m| m.omittable() && m.name.to_lowercase() == column.to_lowercase())?;
+        column_of(columns, &m.name, Dialect::Mysql)?.has_default.then_some(m)
+    };
+    let of_rows = reads.iter().filter(|r| f.insert && r.table.to_lowercase() == rows);
+    of_rows
+        .filter_map(|r| {
+            let m = left_out(&r.column)?;
+            Some(Diagnostic {
+                message: format!("A row may leave the key `{}` out, and `{}` is NULL then, not the column's default. Write values({}), which is the value the insert would store.", m.name, &sql[r.start..r.end], quote(&m.name, Dialect::Mysql)),
+                start: r.start,
+                length: r.end - r.start,
+                code: TABLE_CODE,
+                server_code: None,
+            })
+        })
+        .collect()
 }
 
 /// Why a member's type is not its column's, if it is not.
@@ -3221,6 +3250,27 @@ mod tests {
         assert!(expanded.sql.contains("WHEN NULLIF(`reylo.j`.`a`, 'null') IS NOT NULL AND NULLIF(`reylo.j`.`b`, 'null') IS NOT NULL THEN 1"));
     }
 
+    #[test]
+    fn a_mysql_upsert_reads_no_member_that_a_row_may_leave_out() {
+        let column = |name: &str, has_default: bool| TableColumn { name: name.into(), base: "varchar".into(), written: "varchar(9)".into(), not_null: false, has_default, generated: false, always: false, default: None, inherited: false, collation: None };
+        let columns = [column("id", false), column("role", true), column("Bio", true), column("note", false), column("état", true)];
+        let read = |sql: &str, reads: &[&str]| {
+            let at = |read: &&str| {
+                let (table, column) = read.split_once('.').unwrap();
+                let start = sql.rfind(read).unwrap();
+                UpdateRead { table: table.into(), column: column.into(), start, end: start + read.len() }
+            };
+            read_left_out(&one(sql, Dialect::Mysql), sql, &columns, &reads.iter().map(at).collect::<Vec<_>>()).iter().map(|d| sql[d.start..d.start + d.length].to_string()).collect::<Vec<_>>()
+        };
+        let list = "::rows(id int not null, role? varchar(9) not null, bio varchar(9), note varchar(9), état varchar(9))";
+        let sql = format!("insert into t :p{list} on duplicate key update role = p.role, bio = P.bio, état = p.ÉTAT, note = p.note, id = p.id");
+        assert_eq!(read(&sql, &["p.role", "P.bio", "p.ÉTAT", "p.note", "p.id"]), ["p.role", "P.bio", "p.ÉTAT"]);
+        // The rows go by the name the author gives them, and the table by its own.
+        let sql = format!("insert into t :p{list} as `n w` on duplicate key update role = n w.role, bio = t.bio, note = p.role");
+        assert_eq!(read(&sql, &["n w.role", "t.bio", "p.role"]), ["n w.role"]);
+        // A member that every row gives has its value there.
+        assert!(read("insert into t :p::rows(id int not null, role varchar(9) not null) on duplicate key update role = p.role", &["p.role"]).is_empty());
+    }
     #[test]
     fn a_mysql_insert_takes_the_row_alias_written_after_its_column_list() {
         let sql = "insert into t :p::rows(id bigint not null, x varchar(32) not null) as new on duplicate key update x = new.x";

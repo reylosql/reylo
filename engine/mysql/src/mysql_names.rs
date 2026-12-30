@@ -9,7 +9,10 @@
 //! A server that folds names folds letters past ASCII too, comparing with `utf8mb3_tolower_ci`, so
 //! `Ä` and `ä` are one name there ([`may_match`]).
 
+use crate::api::UpdateRead;
+use crate::mysql_json_collation::{alias, descendants, kind, parents, same};
 use syntax::mysql::ast::{Select, SelectItem, SelectItemQualifiedWildcardKind};
+use syntax::{NodeId, Tree};
 
 /// A table as a FROM or a column reference names it: its schema where the name gives one (`app.users`), and its own name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +173,45 @@ pub(crate) fn unquote(text: &str) -> String {
         }
     }
     text.to_string()
+}
+
+/// Each column the update of an upsert reads by a table's name ([`UpdateRead`]), in text order; none for a statement
+/// that does not read as a tree.
+pub(crate) fn update_reads(tree: &Tree) -> Vec<UpdateRead> {
+    let Some(update) = (0..tree.nodes.len() as NodeId).find(|&id| tree.errors.is_empty() && kind(tree, id) == "OnDuplicateKeyUpdate") else { return Vec::new() };
+    let parents = parents(tree);
+    let mut out = Vec::new();
+    for id in descendants(tree, update).filter(|&id| kind(tree, id) == "SimpleIdent") {
+        let Ok([table, column]) = <[String; 2]>::try_from(identifiers(tree, id)) else { continue };
+        let mut around = std::iter::successors(Some(id), |&n| parents[n as usize]).take_while(|&n| n != update);
+        if !around.any(|n| kind(tree, n) == "SelectStmt" && from_names(tree, n, &table)) {
+            let node = tree.node(id);
+            out.push(UpdateRead { table, column, start: node.start as usize, end: node.end as usize });
+        }
+    }
+    out
+}
+
+/// The parts of a dotted name, unquoted.
+fn identifiers(tree: &Tree, id: NodeId) -> Vec<String> {
+    tree.children(id).iter().filter(|&&c| kind(tree, c) == "Identifier").map(|&c| unquote(tree.slice(c))).collect()
+}
+
+/// Whether a SELECT's own FROM, not a subquery's in it, gives `name` to one of its tables.
+fn from_names(tree: &Tree, select: NodeId, name: &str) -> bool {
+    let mut stack = vec![select];
+    while let Some(n) = stack.pop() {
+        let named = match kind(tree, n) {
+            "JsonTable" => alias(tree, n),
+            "TableFactor" => alias(tree, n).or_else(|| identifiers(tree, tree.children(n).iter().copied().find(|&c| kind(tree, c) == "TableName")?).pop()),
+            _ => None,
+        };
+        if named.is_some_and(|named| same(&named, name)) {
+            return true;
+        }
+        stack.extend(tree.children(n).iter().copied().filter(|&c| kind(tree, c) != "SubSelect"));
+    }
+    false
 }
 
 /// What a table of a database the statement names is known by among the tables whose columns the
@@ -348,6 +390,31 @@ mod tests {
         assert!(same_column("État", "état") && same_column("STATE", "state"));
         // A capital sigma is `σ` wherever it stands, and a final one, `ς`, is another letter.
         assert!(same_column("ΤΎΠΟΣ", "τύποσ") && !same_column("ΤΎΠΟΣ", "τύπος"));
+    }
+
+    #[test]
+    fn an_upserts_update_reads_the_inserts_names_but_where_a_subquery_has_its_own() {
+        let read = |update: &str| {
+            let sql = format!("insert into t (role) select p.role from (select 'x' as role) as p on duplicate key update {update}");
+            let tree = syntax::mysql::parse_tree(&sql);
+            assert!(tree.errors.is_empty(), "{sql}: {:?}", tree.errors);
+            update_reads(&tree).into_iter().map(|r| (sql[r.start..r.end].to_string(), format!("{}.{}", r.table, r.column))).collect::<Vec<_>>()
+        };
+        let texts = |update: &str| read(update).into_iter().map(|(text, _)| text).collect::<Vec<_>>();
+        assert_eq!(read("role = `P` . `Role`, bio = concat(t.bio, 'p.x', role, values(role)) /* p.y */"), [("`P` . `Role`".into(), "P.Role".into()), ("t.bio".into(), "t.bio".into())]);
+        assert!(read("role = x.p.role").is_empty());
+        // A subquery reads the rows' names too.
+        assert_eq!(texts("role = (select r.name from roles r where r.code = p.role)"), ["p.role"]);
+        assert_eq!(texts("role = if(status = \"p\", p.role, json_set(p, '$.x', p.bio))"), ["p.role", "p.bio"]);
+        assert_eq!(texts("role = if((select max(p.x) from roles p) > 1, concat(\"with\", p.role), 'x')"), ["p.role"]);
+        // Its own tables' names are none of the insert's: a table's, an alias, a derived table's and a WITH query's.
+        for from in ["p", "app.p", "roles as P", "roles r join (select 1 as x) p on true", "json_table('[1]', '$[*]' columns (x int path '$')) as p"] {
+            assert!(read(&format!("role = (select max(p.x) from {from})")).is_empty(), "{from}");
+        }
+        assert!(read("role = (with p as (select 1 as x) select p.x from p where exists (select 1 from roles where code = p.x))").is_empty());
+        // An alias takes the place of the table's own name, and a derived table's own tables are its own.
+        assert_eq!(texts("role = (select max(p.x) from p as r)"), ["p.x"]);
+        assert_eq!(texts("role = (select max(p.x) from (select 1 as y from p) as r)"), ["p.x"]);
     }
 
     #[test]

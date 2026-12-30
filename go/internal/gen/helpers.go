@@ -672,6 +672,49 @@ func (d *reyloDocument) value(v any) error {
 	return reyloReplaced(d.Bytes()[start:], v)
 }
 `},
+	"reyloLeavingOut": {imports: []string{"fmt", "strings"}, needs: []string{"reyloDocument"}, src: `// reyloList is a part of an insert, from start to end, that has an entry for each member of its rows.
+type reyloList struct {
+	start, end int
+	entries    []string
+}
+
+// reyloLeavingOut is an insert without the columns its rows leave out, which take their defaults. One insert writes
+// every row, so a column left out of one is left out of all.
+func reyloLeavingOut[T interface{ reyloAbsent() []reyloMember }](parameter, sql string, lists []reyloList, rows ...T) (string, error) {
+	var first []reyloMember
+	for i, row := range rows {
+		members := row.reyloAbsent()
+		if i == 0 {
+			first = members
+		}
+		for j, m := range members {
+			if m.absent != first[j].absent {
+				here, there := "gives", "leaves it out"
+				if m.absent {
+					here, there = "leaves out", "gives it"
+				}
+				return "", fmt.Errorf("%s: row %d %s %s, and row 1 %s: MySQL writes one insert for every row, so give it in each or in none", parameter, i+1, here, m.name, there)
+			}
+		}
+	}
+	if first == nil {
+		return sql, nil
+	}
+	for _, list := range lists {
+		var kept []string
+		for j, entry := range list.entries {
+			if !first[j].absent {
+				kept = append(kept, entry)
+			}
+		}
+		if kept == nil {
+			return "", fmt.Errorf("%s: every member is left out, so the insert would name no column: give one at least", parameter)
+		}
+		sql = sql[:list.start] + strings.Join(kept, ", ") + sql[list.end:]
+	}
+	return sql, nil
+}
+`},
 	"reyloRowsArg": {imports: []string{"fmt"}, needs: []string{"reyloDocument"}, src: `// reyloRowsArg is a ::rows(…) parameter as its JSON, or nil for a null.
 func reyloRowsArg[T interface{ reyloMembers() []reyloMember }](rows []T, nullable bool) any {
 	if nullable && rows == nil {
@@ -2197,6 +2240,36 @@ func reyloDateTime(typ string, v any) reyloParam {
 		typ = "datetime2"
 	}
 	return reyloParam{typ, t}
+}
+`},
+	"reyloKeptTime": {imports: []string{"math", "strings", "time"}, needs: []string{"reyloDeclared"}, src: `// reyloKeptTime declares a time as the type the statement gives it, which a result takes or arithmetic needs, with a
+// finer one cut to the digits of a second it has.
+func reyloKeptTime(typ string, digits int, v any) reyloParam {
+	if t, ok := v.(*time.Time); ok {
+		if v = nil; t != nil {
+			v = *t
+		}
+	}
+	switch t := v.(type) {
+	case string:
+		// A time of day.
+		if whole, fraction, ok := strings.Cut(t, "."); ok && len(fraction) > digits {
+			v = strings.TrimSuffix(whole+"."+fraction[:digits], ".")
+		}
+	case time.Time:
+		switch typ {
+		case "smalldatetime":
+			v = t.Truncate(time.Minute)
+		case "datetime":
+			// Its ticks are 1/300 of a second, to the millisecond: .000, .003 and .007.
+			t = t.Truncate(time.Millisecond)
+			past := [10]time.Duration{0, 1, 2, 0, 1, 2, 3, 0, 1, 2}[t.Nanosecond()/1e6%10]
+			v = t.Add(-past * time.Millisecond)
+		default:
+			v = t.Truncate(time.Duration(math.Pow10(9 - digits)))
+		}
+	}
+	return reyloParam{typ, v}
 }
 `},
 	"JSONOptional": {imports: []string{"encoding/json"}, src: `// JSONOptional is a key a JSON object may leave out, and may hold null for. Its zero value is a key left
