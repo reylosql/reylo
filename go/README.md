@@ -158,7 +158,7 @@ select id from orders where placed_on >= cast(:since as text)
 - **A parameter is sent as text of the type written for it**, `{total:Decimal(12, 2)}`, and held to that type first, since ClickHouse wraps, cuts or misreads a value its type can't hold and reports no error. A finer time is cut, never rounded up.
 - **A column is matched by name and held to its type.** One that is another type than when the code was generated is an error, but for an enum's labels, a decimal's digits, a time's zone and `LowCardinality`.
 - **A `Map` that holds a key twice** is an error when it's read, since a Go map can't. Read it as `x::Array(Tuple(key K, value V))`.
-- **What clickhouse-go can't read whole** stops the run, and says what to write instead: a `Map` inside another value, holding a tuple or keyed by an address; a tuple with no names that holds a tuple or is in one; a `Nullable(Tuple)`; a `Variant` that may hold a list or a tuple. A `Variant` can't be a parameter: pass the type it holds, and cast it in the statement.
+- **What clickhouse-go can't read whole** stops the run, and says what to write instead: a `Map` inside another value, holding a tuple or keyed by an address; a tuple with no names that holds a tuple or an integer of more than 64 bits, or is in another tuple; a `Nullable(Tuple)`; a `Variant` that may hold a list or a tuple. A `Variant` can't be a parameter: pass the type it holds, and cast it in the statement.
 - **A `DateTime64(8)`** before 1970 or after 2922 is an error when it's read, since clickhouse-go gives another time for each. Select it as `toString(x)`.
 - **A time in the second before 1970** is an error for a parameter whose type doesn't name UTC, as `DateTime64(3, 'UTC')` does. ClickHouse would lose its sign.
 - **A query's settings** go in its context, by `clickhouse.Context(ctx, clickhouse.WithSettings(…))`.
@@ -223,7 +223,7 @@ On MySQL, every row of a call leaves out the same `?` members, since one insert 
 | MySQL | go-sql-driver/mysql v1.9 or later, with and without `parseTime` and `interpolateParams` |
 | SQLite | modernc.org/sqlite v1.38 or later, mattn/go-sqlite3, ncruces/go-sqlite3 |
 | SQL Server | microsoft/go-mssqldb v1.7.2 or later |
-| ClickHouse | ClickHouse/clickhouse-go/v2 OLDEST or later, over its native protocol or HTTP |
+| ClickHouse | ClickHouse/clickhouse-go/v2 v2.52 or later, over its native protocol or HTTP. The generated code doesn't build with an earlier one, which reads and writes some values as others |
 
 - MySQL's `TIMESTAMP` comes back in the session's time zone, and go-sql-driver/mysql reads and writes a time in its `loc`: set both to UTC (`loc=UTC&time_zone=%27%2B00%3A00%27` in the DSN; `loc` is UTC by default) for the `time.Time` to be the instant the column holds.
 - With another `loc`, set `parseTime=true` too, or a `datetime` is read as UTC and written in `loc`. The driver still reads a `datetime` in the hour that daylight saving skips there, or repeats, as another instant, which UTC has none of.

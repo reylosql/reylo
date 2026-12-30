@@ -9,7 +9,11 @@ import (
 )
 
 // clickhouseBase is what every go-clickhouse package declares: DBTX, and the readers of a statement's rows.
-const clickhouseBase = `// DBTX is what this package's statements run on: what clickhouse.Open returns has these methods.
+const clickhouseBase = `// This package needs clickhouse-go v2.52 or later, and doesn't build with an earlier one, which gives some of an enum's
+// labels and of a LowCardinality's floats as others, and before v2.48 sends text that holds a backslash as another.
+const _ = uint(clickhouse.ClientVersionMinor - 52)
+
+// DBTX is what this package's statements run on: what clickhouse.Open returns has these methods.
 type DBTX interface {
 	Exec(ctx context.Context, query string, args ...any) error
 	Query(ctx context.Context, query string, args ...any) (driver.Rows, error)
@@ -297,8 +301,8 @@ func (m *mapper) clickhouseUnnamed(t *Type, at place) (r reading, err error) {
 	}
 	var fills strings.Builder
 	for i, f := range fields {
-		if clickhouseTupled(f.Type) {
-			return r, fmt.Errorf("%s holds another tuple, and its elements have no names, so clickhouse-go loses part of it: name them in the statement, as x::Tuple(a UInt8, b Tuple(c String))", at.where)
+		if clickhouseTupled(f.Type) || f.Type.Bits > 64 && !f.Nullable {
+			return r, fmt.Errorf("%s holds another tuple, or an integer of more than 64 bits, and its elements have no names, so clickhouse-go can't read it whole: name them in the statement, as x::Tuple(a UInt8, b Int256)", at.where)
 		}
 		one := m.reads[fmt.Sprintf("%s's key %q", at.where, f.Name)]
 		m.file.imports["fmt"] = true

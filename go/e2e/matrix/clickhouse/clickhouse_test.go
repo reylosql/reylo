@@ -29,7 +29,7 @@ func TestClickHouse(t *testing.T) {
 			return matrix.Conn{
 				DB: db,
 				Text: func(ctx context.Context, sql string, _ ...any) (s *string, err error) {
-					if strings.Contains(sql, "_newyork ") {
+					if strings.Contains(sql, "_newyork ") && !strings.Contains(sql, "toTimeZone") {
 						// In whose own zone two times an hour apart have one text.
 						sql += " settings date_time_output_format = 'unix_timestamp'"
 					}

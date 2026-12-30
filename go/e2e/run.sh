@@ -75,7 +75,7 @@ if [ -d pgdb ]; then go test -race -count=1 -run TestConcurrent ./pgcheck; fi
 cp go.mod oldest.mod && cp go.sum oldest.sum
 go get -modfile=oldest.mod github.com/jackc/pgx/v5@v5.7.0 github.com/pgvector/pgvector-go@v0.2.3 \
   github.com/go-sql-driver/mysql@v1.9.0 github.com/microsoft/go-mssqldb@v1.7.2 modernc.org/sqlite@v1.38.0 \
-  github.com/ClickHouse/clickhouse-go/v2@OLDEST
+  github.com/ClickHouse/clickhouse-go/v2@v2.52.0
 older=()
 for p in "${packages[@]}"; do
   # Those of the two SQLite drivers that take minutes to compile are left out.

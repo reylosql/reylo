@@ -864,7 +864,7 @@ These fail generation:
 | A Postgres row with no declared type, such as `row(1, 'a')` | Select its fields, or cast it to a composite type |
 | Non-`SET` array columns on `go-sql` | Cast to text or JSON in SQL |
 | A ClickHouse `Map` inside another value, holding tuples, or keyed by an address | `x::Array(Tuple(key K, value V))` |
-| A ClickHouse tuple with no names that holds a tuple or is in one | Name its elements: `x::Tuple(a UInt8, b String)` |
+| A ClickHouse tuple with no names, when it holds a tuple or a 128-bit or wider integer, or is in another tuple | Name its elements: `x::Tuple(a UInt8, b String)` |
 | A `Nullable(Tuple)` column | Select its elements: `x.a` |
 | A `Variant` that may hold a list or a tuple | Select one of its types: `x.String` |
 | A `Variant` parameter | Pass the type it holds, and cast it in SQL |
@@ -880,7 +880,7 @@ Tested Go drivers by database:
 - **MySQL (`go-sql`):** `github.com/go-sql-driver/mysql` v1.9 or later, with and without `parseTime`
 - **SQLite (`go-sql`):** `modernc.org/sqlite` v1.38 or later, `github.com/mattn/go-sqlite3`, and `github.com/ncruces/go-sqlite3`
 - **SQL Server (`go-sql`):** `github.com/microsoft/go-mssqldb` v1.7.2 or later
-- **ClickHouse (`go-clickhouse`):** `github.com/ClickHouse/clickhouse-go/v2` OLDEST or later, over its native protocol or HTTP
+- **ClickHouse (`go-clickhouse`):** `github.com/ClickHouse/clickhouse-go/v2` v2.52 or later, over its native protocol or HTTP
 
 Open a pool or `*sql.DB` as usual and pass it to `.Run()`:
 
