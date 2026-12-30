@@ -353,6 +353,8 @@ let user = get_user::Query { id: 1 }.run(&mut *tx).await?;
 tx.commit().await?;
 ```
 
+A query with a Postgres composite parameter runs on a pool or a connection, not on every `sqlx::PgExecutor`. In a generic function, take an `impl reylo::PgSession<'_>` for it.
+
 ### Streams
 
 To read the rows one at a time as they arrive, call `.stream()` on a query that returns any number of them:
