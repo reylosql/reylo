@@ -585,6 +585,22 @@ test("Postgres: a member and its column agree by their base types and limits, th
   }
 });
 
+test("Postgres: a member's text is refused past its type's length, and its money past the cent, trailing spaces included, in a composite's field and an array too", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_member_lengths", "create domain tag as name; create type place as (zip varchar(4), tags tag[])");
+  const root = project("postgres");
+  try {
+    const q = await built(root, own.url, "lengths", `select r.code, r.codes, (r.at).zip, (r.at).tags::text as tags, r.tag::text as tag, r.one::text as one, r.fee::numeric::text as fee from :rows::rows(code varchar(4) not null, codes varchar(4)[] not null, at place not null, tag name not null, one "char" not null, fee money not null) as r`);
+    const row = { code: "é😀 é", codes: ["ABCD"], at: { zip: "ABCD", tags: ["a"] }, tag: "n".repeat(63), one: "a", fee: "-1234.50" };
+    const run = async (changed: object) => on(own.sql).run(q, { rows: [{ ...row, ...changed }] });
+    assert.deepEqual(plain(await run({})), [{ code: row.code, codes: row.codes, zip: "ABCD", tags: "{a}", tag: row.tag, one: "a", fee: "-1234.50" }]);
+    for (const changed of [{ code: "ABCD " }, { codes: ["ABCD "] }, { at: { zip: "ABCD ", tags: [] } }, { at: { zip: "", tags: ["n".repeat(64)] } }, { tag: "n".repeat(64) }, { one: "ab" }]) await assert.rejects(run(changed), /at most (?:4 characters; got 5|63 bytes; got 64|1 bytes; got 2)/, JSON.stringify(changed));
+    await assert.rejects(run({ fee: "19.995" }), /"fee" is money, which keeps 2 digits after the point, so 19\.995 would be rounded/);
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("Postgres: an omitted numeric scale agrees with zero in a column list and at another use", { skip: pgLive }, async () => {
   const pg = await postgresDatabase("reylo_scale", "create table prices (amount numeric(12,0))");
   const root = project();
