@@ -401,7 +401,7 @@ test("postgres: a value Reylo refuses fails its query and not the transaction th
 
 test("sqlite: DATABASE_URL names the file the type check reads, with the options SQLite takes from it", async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "reylo-own-sqlite-"))), cases = JSON.parse(readFileSync(join(ROOT, "engine", "core", "src", "sqlite-url-cases.json"), "utf8")) as { url: string; path: string | null }[];
-  const relative = cases.filter((c) => (c.path === ":memory:" || c.path?.startsWith("/app/")) && !(process.platform === "win32" && c.path!.includes("?")));
+  const relative = cases.filter((c) => (c.path === ":memory:" || c.path?.startsWith("/app/")) && !(process.platform === "win32" && (c.path!.includes("?") || c.url.includes("vfs=unix"))));
   assert.ok(relative.length > 15);
   const program = `import { readFileSync } from "node:fs"; const { DatabaseSync } = await import(${JSON.stringify(pathToFileURL(join(ROOT, "src", "sqlite.ts")).href)}); for (const url of JSON.parse(readFileSync("urls.json", "utf8"))) { const db = new DatabaseSync(url); console.log(JSON.stringify([url, db.location()])); db.close(); }`;
   const at = (args: string[], url?: string) => spawnSync(process.execPath, args, { cwd: dir, encoding: "utf8", env: { ...process.env, ...(url && { DATABASE_URL: url }) } });
