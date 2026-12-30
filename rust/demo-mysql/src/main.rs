@@ -70,7 +70,7 @@ mod insert_new_user {
 
 /// The rows bound twice, once to insert them and once to count them.
 #[reylo::sql("insert into users :users::rows(id bigint unsigned not null, name varchar(50) not null, nickname varchar(50)) on duplicate key update nickname = (select count(*) from :users::rows(id bigint unsigned not null, name varchar(50) not null, nickname varchar(50)) as n)")]
-mod count_users {
+mod insert_and_count {
     pub struct Params {
         pub users: Vec<reylo::serde_json::Value>,
     }
@@ -296,7 +296,7 @@ async fn main() -> Result<(), sqlx::Error> {
     assert!(missing.contains("the parameter user: row 1 has no name"), "{missing}");
     let misspelt = insert_new_user::Query { user: reylo::serde_json::json!({ "id": 27, "name": "own", "statsu": "gone" }) }.run(&mut *tx).await.unwrap_err().to_string();
     assert!(misspelt.contains(r#"the parameter user: row 1 has "statsu", which the column list doesn't name"#), "{misspelt}");
-    count_users::Query { users: vec![reylo::serde_json::json!({ "id": 24, "name": "own", "nickname": "o" })] }.run(&mut *tx).await?;
+    insert_and_count::Query { users: vec![reylo::serde_json::json!({ "id": 24, "name": "own", "nickname": "o" })] }.run(&mut *tx).await?;
     assert_eq!(users_from::Query { min_id: 24 }.run(&mut *tx).await?[0].nickname.as_deref(), Some("1"));
     let stored: Vec<_> = users_from::Query { min_id: 20 }.run(&mut *tx).await?.into_iter().map(|u| (u.id, u.active, u.status)).collect();
     tx.rollback().await?;
