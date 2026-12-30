@@ -208,7 +208,7 @@ postgres text varchar: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, d
 postgres text vector: Vec<f32>; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
 postgres text xid8: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
 postgres text xml: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
-sqlite default bigint: i64; of 26, write 4, null 4, rows 4, null_row 4, find 4, document 23, read 4
+sqlite default bigint: i64; of 26, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
 sqlite default blob: Vec<u8>; of 26, write 3, null 3, rows 3, null_row 3, find 3, read 3
 sqlite default boolean: bool; of 26, write 2, null 2, rows 2, null_row 2, find 2, document 23, read 2
 sqlite default date: std.time.Date, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 23, read 0
@@ -230,7 +230,7 @@ sqlite default timestamp_zoned: std.time.Timestamp, write takes view sql.Val, ro
 sqlite default untyped: sql.Val; of 26, write 26, null 26, document 23, read 26
 sqlite default uuid: std.Uuid, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 23, read 0
 sqlite default varchar: str; of 26, write 23, null 23, rows 23, null_row 23, find 23, document 23, read 23
-sqlite own bigint: i64; of 26, write 4, null 4, rows 4, null_row 4, find 4, document 23, read 4
+sqlite own bigint: i64; of 26, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
 sqlite own blob: Vec<u8>; of 26, write 3, null 3, rows 3, null_row 3, find 3, read 3
 sqlite own boolean: bool; of 26, write 2, null 2, rows 2, null_row 2, find 2, document 23, read 2
 sqlite own date: std.time.Date, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 23, read 0
@@ -252,7 +252,7 @@ sqlite own timestamp_zoned: std.time.Timestamp, write takes view sql.Val, rows t
 sqlite own untyped: sql.Val; of 26, write 26, null 26, document 23, read 26
 sqlite own uuid: std.Uuid, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 23, read 0
 sqlite own varchar: str; of 26, write 23, null 23, rows 23, null_row 23, find 23, document 23, read 23
-sqlite text bigint: i64; of 26, write 4, null 4, rows 4, null_row 4, find 4, document 23, read 4
+sqlite text bigint: i64; of 26, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
 sqlite text blob: Vec<u8>; of 26, write 3, null 3, rows 3, null_row 3, find 3, read 3
 sqlite text boolean: bool; of 26, write 2, null 2, rows 2, null_row 2, find 2, document 23, read 2
 sqlite text date: str, write takes view sql.Val, find takes view sql.Val; of 26, rows 16, null_row 16, document 23, read 16
@@ -364,24 +364,43 @@ postgres text json "null": rows: v can't be JSON's null, which a row would store
 postgres text jsonb "null": null_row: v can't be JSON's null, which a row would store as NULL
 postgres text jsonb "null": rows: v can't be JSON's null, which a row would store as NULL
 postgres text pair "(1,\"a, b\")": no code: find.sql: a row has no Blood type: build it with json_build_object; read.sql: a row has no Blood type: build it with json_build_object; rows.sql: a row has no Blood type: build it with json_build_object; write.sql: a row has no Blood type: build it with json_build_object
+sqlite default bigint "''": document: doc can't hold {"v":"","w":"","n":null}
 sqlite default bigint "''": read: v can't hold 
+sqlite default bigint "'1.50'": document: doc can't hold {"v":1.5,"w":1.5,"n":null}
 sqlite default bigint "'1.50'": read: v can't hold 1.5
+sqlite default bigint "'10:00:00.5'": document: doc can't hold the 44 bytes it has
 sqlite default bigint "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default bigint "'12026-01-02'": document: doc can't hold the 46 bytes it has
 sqlite default bigint "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default bigint "'2026-02-03 04:05:06'": document: doc can't hold the 62 bytes it has
 sqlite default bigint "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite default bigint "'2026-02-03 04:05:06+0530'": document: doc can't hold the 72 bytes it has
 sqlite default bigint "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default bigint "'2026-02-03 04:05:06+05:30'": document: doc can't hold the 74 bytes it has
 sqlite default bigint "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default bigint "'2026-02-03 04:05:06.1234567891Z'": document: doc can't hold the 86 bytes it has
 sqlite default bigint "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default bigint "'2026-02-03'": document: doc can't hold the 44 bytes it has
 sqlite default bigint "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default bigint "'2026-02-03T04:05:06.123456789Z'": document: doc can't hold the 84 bytes it has
 sqlite default bigint "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default bigint "'2026-13-01'": document: doc can't hold the 44 bytes it has
 sqlite default bigint "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default bigint "'2026年01月02日'": document: doc can't hold the 58 bytes it has
 sqlite default bigint "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default bigint "'24:00:00'": document: doc can't hold {"v":"24:00:00","w":"24:00:00","n":null}
 sqlite default bigint "'24:00:00'": read: v can't hold 24:00:00
+sqlite default bigint "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc can't hold the 96 bytes it has
 sqlite default bigint "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default bigint "'abc'": document: doc can't hold {"v":"abc","w":"abc","n":null}
 sqlite default bigint "'abc'": read: v can't hold abc
+sqlite default bigint "'true'": document: doc can't hold {"v":"true","w":"true","n":null}
 sqlite default bigint "'true'": read: v can't hold true
+sqlite default bigint "'{\"a\": 1}'": document: doc can't hold the 44 bytes it has
 sqlite default bigint "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default bigint "1.5": document: doc can't hold {"v":1.5,"w":1.5,"n":null}
 sqlite default bigint "1.5": read: v can't hold 1.5
+sqlite default bigint "1e400": document: doc can't hold {"v":9.0e+999,"w":9.0e+999,"n":null}
 sqlite default bigint "1e400": read: v can't hold inf
 sqlite default bigint "x''": document: Error.Syntax { at: 0 }
 sqlite default bigint "x''": read: v can't hold the 0 bytes it has
@@ -738,24 +757,43 @@ sqlite default varchar "x'00ff10'": document: Error.Syntax { at: 0 }
 sqlite default varchar "x'00ff10'": read: v can't hold the 3 bytes it has
 sqlite default varchar "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
 sqlite default varchar "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own bigint "''": document: doc can't hold {"v":"","w":"","n":null}
 sqlite own bigint "''": read: v can't hold 
+sqlite own bigint "'1.50'": document: doc can't hold {"v":1.5,"w":1.5,"n":null}
 sqlite own bigint "'1.50'": read: v can't hold 1.5
+sqlite own bigint "'10:00:00.5'": document: doc can't hold the 44 bytes it has
 sqlite own bigint "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own bigint "'12026-01-02'": document: doc can't hold the 46 bytes it has
 sqlite own bigint "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own bigint "'2026-02-03 04:05:06'": document: doc can't hold the 62 bytes it has
 sqlite own bigint "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite own bigint "'2026-02-03 04:05:06+0530'": document: doc can't hold the 72 bytes it has
 sqlite own bigint "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own bigint "'2026-02-03 04:05:06+05:30'": document: doc can't hold the 74 bytes it has
 sqlite own bigint "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own bigint "'2026-02-03 04:05:06.1234567891Z'": document: doc can't hold the 86 bytes it has
 sqlite own bigint "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own bigint "'2026-02-03'": document: doc can't hold the 44 bytes it has
 sqlite own bigint "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own bigint "'2026-02-03T04:05:06.123456789Z'": document: doc can't hold the 84 bytes it has
 sqlite own bigint "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own bigint "'2026-13-01'": document: doc can't hold the 44 bytes it has
 sqlite own bigint "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own bigint "'2026年01月02日'": document: doc can't hold the 58 bytes it has
 sqlite own bigint "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own bigint "'24:00:00'": document: doc can't hold {"v":"24:00:00","w":"24:00:00","n":null}
 sqlite own bigint "'24:00:00'": read: v can't hold 24:00:00
+sqlite own bigint "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc can't hold the 96 bytes it has
 sqlite own bigint "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own bigint "'abc'": document: doc can't hold {"v":"abc","w":"abc","n":null}
 sqlite own bigint "'abc'": read: v can't hold abc
+sqlite own bigint "'true'": document: doc can't hold {"v":"true","w":"true","n":null}
 sqlite own bigint "'true'": read: v can't hold true
+sqlite own bigint "'{\"a\": 1}'": document: doc can't hold the 44 bytes it has
 sqlite own bigint "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own bigint "1.5": document: doc can't hold {"v":1.5,"w":1.5,"n":null}
 sqlite own bigint "1.5": read: v can't hold 1.5
+sqlite own bigint "1e400": document: doc can't hold {"v":9.0e+999,"w":9.0e+999,"n":null}
 sqlite own bigint "1e400": read: v can't hold inf
 sqlite own bigint "x''": document: Error.Syntax { at: 0 }
 sqlite own bigint "x''": read: v can't hold the 0 bytes it has
@@ -1112,24 +1150,43 @@ sqlite own varchar "x'00ff10'": document: Error.Syntax { at: 0 }
 sqlite own varchar "x'00ff10'": read: v can't hold the 3 bytes it has
 sqlite own varchar "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
 sqlite own varchar "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text bigint "''": document: doc can't hold {"v":"","w":"","n":null}
 sqlite text bigint "''": read: v can't hold 
+sqlite text bigint "'1.50'": document: doc can't hold {"v":1.5,"w":1.5,"n":null}
 sqlite text bigint "'1.50'": read: v can't hold 1.5
+sqlite text bigint "'10:00:00.5'": document: doc can't hold the 44 bytes it has
 sqlite text bigint "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite text bigint "'12026-01-02'": document: doc can't hold the 46 bytes it has
 sqlite text bigint "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite text bigint "'2026-02-03 04:05:06'": document: doc can't hold the 62 bytes it has
 sqlite text bigint "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite text bigint "'2026-02-03 04:05:06+0530'": document: doc can't hold the 72 bytes it has
 sqlite text bigint "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite text bigint "'2026-02-03 04:05:06+05:30'": document: doc can't hold the 74 bytes it has
 sqlite text bigint "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite text bigint "'2026-02-03 04:05:06.1234567891Z'": document: doc can't hold the 86 bytes it has
 sqlite text bigint "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite text bigint "'2026-02-03'": document: doc can't hold the 44 bytes it has
 sqlite text bigint "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite text bigint "'2026-02-03T04:05:06.123456789Z'": document: doc can't hold the 84 bytes it has
 sqlite text bigint "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite text bigint "'2026-13-01'": document: doc can't hold the 44 bytes it has
 sqlite text bigint "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite text bigint "'2026年01月02日'": document: doc can't hold the 58 bytes it has
 sqlite text bigint "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite text bigint "'24:00:00'": document: doc can't hold {"v":"24:00:00","w":"24:00:00","n":null}
 sqlite text bigint "'24:00:00'": read: v can't hold 24:00:00
+sqlite text bigint "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc can't hold the 96 bytes it has
 sqlite text bigint "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite text bigint "'abc'": document: doc can't hold {"v":"abc","w":"abc","n":null}
 sqlite text bigint "'abc'": read: v can't hold abc
+sqlite text bigint "'true'": document: doc can't hold {"v":"true","w":"true","n":null}
 sqlite text bigint "'true'": read: v can't hold true
+sqlite text bigint "'{\"a\": 1}'": document: doc can't hold the 44 bytes it has
 sqlite text bigint "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite text bigint "1.5": document: doc can't hold {"v":1.5,"w":1.5,"n":null}
 sqlite text bigint "1.5": read: v can't hold 1.5
+sqlite text bigint "1e400": document: doc can't hold {"v":9.0e+999,"w":9.0e+999,"n":null}
 sqlite text bigint "1e400": read: v can't hold inf
 sqlite text bigint "x''": document: Error.Syntax { at: 0 }
 sqlite text bigint "x''": read: v can't hold the 0 bytes it has
