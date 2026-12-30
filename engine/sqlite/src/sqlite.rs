@@ -2938,7 +2938,10 @@ impl Analyzer<'_> {
             "pos" => arg(&n.left),
             "cast" => {
                 let l = arg(&n.left);
-                Fact::new(n.affinity.as_deref().unwrap_or("none"), l.non_null)
+                // One to NUMERIC, a DATE's or a BOOLEAN's too, reads text and bytes as the number they
+                // begin with, where a column of that affinity keeps what it can't convert.
+                let to = n.affinity.as_deref().map_or("none", |to| if to == "numeric" { "number" } else { to });
+                Fact::new(to, l.non_null)
             }
             "collate" => arg(&n.left),
             "case" => self.taken(n, scope),
@@ -5764,10 +5767,14 @@ fn i_of(slot: Position) -> usize {
 
 /// The type SQLite's analysis gives a column declared as a structured parameter's member is
 /// written, where its describe of the expansion says less: a BOOLEAN, which the expansion's cast
-/// gives NUMERIC affinity, named by its declaration as a column declared so is. None for every
-/// other type.
-pub(crate) fn member_type(written: &str) -> Option<Type> {
-    is_boolean_declared(written).then(|| stored("numeric").named(written.trim()))
+/// gives NUMERIC affinity, named by its declaration as a column declared so is, and one of NUMERIC
+/// affinity an insert writes straight to its column (`inserted`), which nothing casts: it is what the
+/// column stores. None for every other type.
+pub(crate) fn member_type(written: &str, inserted: bool) -> Option<Type> {
+    if is_boolean_declared(written) {
+        return Some(stored("numeric").named(written.trim()));
+    }
+    (inserted && affinity(written) == "numeric").then(|| stored("numeric").named("NUMERIC"))
 }
 
 /// Whether a column's declared type is `BOOLEAN` or `BOOL`, in any case.
@@ -7868,10 +7875,14 @@ mod tests {
 
     #[test]
     fn a_parameter_coalesce_reaches_is_of_the_type_every_other_argument_gives_it() {
-        // `:p` is bound as the NUMERIC `cast(:q as numeric)` gives it, though no NULL lets
-        // coalesce reach that far: the value it hands back may be an INTEGER.
-        let a = analyzed("select coalesce(1.5 + null, :p, cast(:q as numeric)) as c from users");
+        // `:p` is bound as the NUMERIC column `d` gives it, though no NULL lets coalesce reach that
+        // far: the value it hands back may be an INTEGER, or text.
+        let priced = vec!["create table priced (d numeric)".to_string()];
+        let a = analyze_ddl("select coalesce(1.5 + null, :p, d) as c from priced", &priced, &Extras::default()).analysis;
         assert_eq!(a.columns[0].ty.label.as_deref(), Some("NUMERIC"), "{:?}", a.columns[0].ty);
+        // A cast to NUMERIC is a number, whatever it reads, so `:p` is one beside it.
+        let a = analyzed("select coalesce(1.5 + null, :p, cast(:q as numeric)) as c from users");
+        assert_eq!(affinity_of(&a.columns[0].ty), Some("real"), "{:?}", a.columns[0].ty);
         // With no parameter, what comes after a value never NULL is never reached.
         let b = analyzed("select coalesce(1.5 + null, 2.5, cast(:q as numeric)) as c from users");
         assert_eq!(affinity_of(&b.columns[0].ty), Some("real"), "{:?}", b.columns[0].ty);
