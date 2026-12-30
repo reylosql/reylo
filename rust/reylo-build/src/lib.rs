@@ -620,7 +620,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                         let index = declared_count;
                         declared_count += 1;
                         let text = types.takes_label(&param.ty);
-                        let (item, codec) = declared_param(index, param, &shape, borrowed, text, on_tokio.then(|| types.json_writer(&param.ty)));
+                        let (item, codec) = declared_param(index, param, &shape, borrowed, text, on_tokio.then(|| types.json_writer(&param.ty)), &types.rules(&param.ty));
                         if let Some(codec) = codec {
                             vector_binds = true;
                             halfvec_binds |= codec == types::Codec::HalfVector;
@@ -1111,7 +1111,7 @@ fn column_refusal(column: &Column, ty: &TokenStream, uuid: Option<&str>) -> Toke
 /// JSON takes any value serde writes, as sqlx's `Json`; a cidr converts into its network type
 /// and is declared a cidr; a vector or a halfvec goes through reylo's codec. With the codec the
 /// parameter's kind takes, for `vector_bind_items`.
-fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: bool, text: bool, json: Option<TokenStream>) -> (TokenStream, Option<types::Codec>) {
+fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: bool, text: bool, json: Option<TokenStream>, rules: &[TokenStream]) -> (TokenStream, Option<types::Codec>) {
     let ident = format_ident!("__ReyloParam{}", index);
     let (ty, leaf) = shape.innermost();
     let ty = if borrowed { quote!(::std::string::String) } else { ty.clone() };
@@ -1129,6 +1129,7 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             None => param.ty.short(),
         },
     };
+    let name = &param.name;
     let (accepts, codec, body) = match leaf {
         types::Leaf::Via(codec) => {
             let (kind, accepts) = match codec {
@@ -1185,7 +1186,7 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
                 impl<T: ::reylo::serde::Serialize> #ident for T {
                     type Bound = ::reylo::__private::JsonText;
                     fn bound(&self) -> Self::Bound {
-                        ::reylo::__private::json_text(self)
+                        ::reylo::__private::own_rows(#name, &[#(#rules),*], self)
                     }
                 }
             };
@@ -1196,7 +1197,7 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
                 impl<T: ::reylo::serde::Serialize> #ident for ::std::vec::Vec<T> {
                     type Bound = ::reylo::__private::JsonText;
                     fn bound(&self) -> Self::Bound {
-                        ::reylo::__private::json_text(self)
+                        ::reylo::__private::own_rows(#name, &[#(#rules),*], self)
                     }
                 }
             };

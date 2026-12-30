@@ -59,6 +59,13 @@ mod insert_users {}
 #[reylo::sql("select r.days as days from :rows::rows(days set('mon', 'tue', 'wed')) as r")]
 mod set_rows {}
 
+#[reylo::sql("select r.days as days from :rows::rows(days set('mon', 'tue', 'wed')) as r")]
+mod own_shifts {
+    pub struct Params {
+        pub rows: Vec<reylo::serde_json::Value>,
+    }
+}
+
 #[reylo::sql("select id, name, nickname, active, status, joined, born, span, balance, since, flags, avatar from users where id >= :min_id order by id")]
 mod users_from {}
 
@@ -184,6 +191,8 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(days("wed,mon").run(&pool).await?.iter().map(|row| row.days.as_deref()).collect::<Vec<_>>(), [Some("mon,wed"), None]);
     let refused = days("mon,friday").run(&pool).await.unwrap_err().to_string();
     assert!(refused.contains(r#"the member days is a SET of "mon", "tue", "wed", and holds "friday""#), "{refused}");
+    let own = own_shifts::Query { rows: vec![reylo::serde_json::json!({ "days": "mon,friday" })] }.run(&pool).await.unwrap_err().to_string();
+    assert!(own.contains(r#"the member days is a SET of "mon", "tue", "wed", and holds "friday""#), "{own}");
 
     // Writes, in a transaction that is rolled back: each returns how many rows it wrote.
     let mut tx = pool.begin().await?;
