@@ -114,8 +114,11 @@ impl Insert {
 /// The rows of a structured parameter's text, each its members' own text.
 fn rows_of(text: &str, many: bool) -> Result<Vec<BTreeMap<String, &RawValue>>, String> {
     let rows: Vec<&RawValue> = if many { serde_json::from_str(text) } else { serde_json::from_str(text).map(|row| vec![row]) }.map_err(|e| e.to_string())?;
-    let members = |(i, row): (usize, &&RawValue)| entries(row.get()).map(BTreeMap::from_iter).map_err(move |why| format!("row {} {why}", i + 1));
-    rows.iter().enumerate().map(members).collect()
+    let mut read = Vec::with_capacity(rows.len());
+    for (i, row) in rows.into_iter().enumerate() {
+        read.push(entries(row.get()).map_err(|why| if many { format!("row {} {why}", i + 1) } else { why })?.into_iter().collect());
+    }
+    Ok(read)
 }
 
 /// Writes the keys an object's struct doesn't name, `rest`, beside the fields `named`, none of which it may hold too:
