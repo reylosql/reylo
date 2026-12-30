@@ -86,19 +86,21 @@ test("the renderer and the emitted module agree on integer and dimension checks 
     either({ type: "array", items: int }, { anyOf: [{ type: "array", items: int }, tuple] }),
   ].map((type, i) => ({ name: `c${i}`, type }));
   const expected = [
-    { keys: [["v", "integer"], ["id", "integer"]] },
-    { keys: [], others: "integer" },
-    { items: false, elements: ["integer", "integer"] },
-    { keys: [["v", "integer"]] },
-    { items: "integer", flat: true },
-    { keys: [], others: "integer" },
-    { items: "integer", flat: true },
+    // Beside a float under its own key or place a 64-bit integer is that number, one past 2^53 - 1 refused, and a BigInt anywhere else.
+    { keys: [["v", "integer"], ["id", "bigint"]] },
+    { keys: [["n", "integer"]], others: "bigint" },
+    { items: false, elements: ["integer", "bigint"] },
+    { keys: [["v", "bigint"]] },
+    { items: "bigint", elements: ["integer"], flat: true },
+    // Beside a smaller integer both are BigInts.
+    { keys: [], others: "bigint" },
+    { items: "bigint", flat: true },
     // The whole document tells an array of too many dimensions from the tuple that holds one.
-    { either: [{ keys: [["v", { items: "integer", flat: true }]] }], nested: [{ anyOf: [object({ v: { type: "array", items: int } }), object({ v: tuple })] }] },
-    { either: [{ items: "integer", flat: true }], nested: [{ anyOf: [{ type: "array", items: int }, { anyOf: [{ type: "array", items: int }, tuple] }] }] },
+    { either: [{ keys: [["v", { items: "bigint", flat: true }]] }], nested: [{ anyOf: [object({ v: { type: "array", items: int } }), object({ v: tuple })] }] },
+    { either: [{ items: "bigint", flat: true }], nested: [{ anyOf: [{ type: "array", items: int }, { anyOf: [{ type: "array", items: int }, tuple] }] }] },
   ];
   assert.deepEqual(columns.map(({ type }) => jsonNumbers(type) ?? null), expected);
-  assert.deepEqual(jsonNumbers(columns[0]!.type, "sqlite"), { keys: [["v", "integer"], ["id", "integer"]] });
+  assert.deepEqual(jsonNumbers(columns[0]!.type, "sqlite"), { keys: [["v", "integer"], ["id", "bigint"]] });
   const code = await codeOf({ dialect: "postgres", columns });
   assert.ok(code.includes(`read: [${expected.map((plan) => `/* @__PURE__ */ numbersReader(readJson, ${JSON.stringify(plan)}${JSON.stringify(plan).includes(`"nested"`) ? ", describes" : ""})`).join(", ")}]`), code);
 });
@@ -115,9 +117,10 @@ test("a module's plan names each decimal inside a document, read as a decimal co
   assert.match(coded.code, /^import ReyloDecimal from "decimal\.js";$/m);
   assert.match(coded.code, /codedNumbersReader\(readExactJson, \{"keys":\[\["n","decimal:decimal\.js"\]\]\}, \{ decimal: ReyloDecimal \}\)/);
   assert.deepEqual(coded.libraries, ["decimal.js"]);
-  // A document that is a lone number, alone or as a jsonb[]'s element, is that JSON number: nothing to read.
+  // A document that is a lone number is read as its own text, alone and as a jsonb[]'s element.
   const lone = { kind: "json", label: "jsonb", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", anyOf: [{ type: "number", format: "decimal" }, { enum: ["NaN", "Infinity", "-Infinity"] }] } } as EngineType;
-  for (const type of [lone, array(lone)]) assert.doesNotMatch((await emit("postgres", type)).code, /numbersReader/i);
+  assert.match((await emit("postgres", lone)).code, /numbersReader\(readExactJson, "decimal"\)/);
+  assert.match((await emit("postgres", array(lone))).code, /numbersReader\(\/\* @__PURE__ \*\/ arrayReader\(readExactJson\), \{"items":"decimal"\}\)/);
   // A SQLite decimal is a number, inside a document too.
   assert.doesNotMatch((await emit("sqlite", doc, "decimal.js")).code, /numbersReader/i);
 });

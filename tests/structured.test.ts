@@ -401,22 +401,22 @@ test("Postgres: a rows member of an array of whole arrays, or of segments and in
   try {
     // Postgres reads a JSON array inside a member as one more dimension, so a whole array goes as its text.
     await sql.unsafe(`create domain ints as int4[]; create domain spans as int4range[]; create domain bigs as int8[];
-      create table g (id int4 primary key, tags ints[], spans spans[], bigs bigs[], segs lseg[], cells int4[])`);
-    const insert = await built(root, url.href, "insert_g", "insert into g :g::rows(id int4 not null, tags ints[], spans spans[], bigs bigs[], segs lseg[], cells int4[])");
+      create table g (id int4 primary key, tags ints[], spans spans[], bigs bigs[], segs lseg[], cells int4[], docs jsonb[], raws json[])`);
+    const insert = await built(root, url.href, "insert_g", "insert into g :g::rows(id int4 not null, tags ints[], spans spans[], bigs bigs[], segs lseg[], cells int4[], docs jsonb[], raws json[])");
     const seg = [{ x: 0, y: 0 }, { x: 1, y: 1 }];
     let id = 0;
     for (const db of [sql, client]) {
       await on(db).run(insert, {
         g: [
-          { id: ++id, tags: [[1, 2], [[3]], null], spans: [[{ lower: 1, upper: 3, bounds: "[)" }, { empty: true }]], bigs: [["\u00a01\u00a0", 9007199254740993n]], segs: [[seg], [null]], cells: [[[1, 2]], [[3, null]]] },
+          { id: ++id, tags: [[1, 2], [[3]], null], spans: [[{ lower: 1, upper: 3, bounds: "[)" }, { empty: true }]], bigs: [["\u00a01\u00a0", 9007199254740993n]], segs: [[seg], [null]], cells: [[[1, 2]], [[3, null]]], docs: [[1, 2], [], { a: ["\""] }, null], raws: [[[1]], "x"] },
           { id: ++id, tags: [null, [4]], spans: null, bigs: null, segs: [seg], cells: [5] },
         ],
       });
     }
-    const text = await sql.unsafe("select id, tags::text, spans::text, bigs::text, segs::text, cells::text from g order by id");
+    const text = await sql.unsafe("select id, tags::text, spans::text, bigs::text, segs::text, cells::text, docs::text, raws::text from g order by id");
     const want = [
-      { tags: '{"{1,2}","{{3}}",NULL}', spans: '{"{\\"[1,3)\\",empty}"}', bigs: '{"{1,9007199254740993}"}', segs: '{{"[(0,0),(1,1)]"},{NULL}}', cells: "{{{1,2}},{{3,NULL}}}" },
-      { tags: '{NULL,"{4}"}', spans: null, bigs: null, segs: '{"[(0,0),(1,1)]"}', cells: "{5}" },
+      { tags: '{"{1,2}","{{3}}",NULL}', spans: '{"{\\"[1,3)\\",empty}"}', bigs: '{"{1,9007199254740993}"}', segs: '{{"[(0,0),(1,1)]"},{NULL}}', cells: "{{{1,2}},{{3,NULL}}}", docs: String.raw`{"[1, 2]",[],"{\"a\": [\"\\\"\"]}",NULL}`, raws: String.raw`{[[1]],"\"x\""}` },
+      { tags: '{NULL,"{4}"}', spans: null, bigs: null, segs: '{"[(0,0),(1,1)]"}', cells: "{5}", docs: null, raws: null },
     ];
     assert.deepEqual(plain(text), [1, 2, 3, 4].map((n) => ({ id: n, ...want[(n - 1) % 2]! })));
   } finally {
@@ -733,12 +733,10 @@ select value ->> '$.lead', value ->> '$.amount' from json_each(:rounds::json('{
     // A number past 2^53 - 1 may already be another one: 9007199254740995 is 9007199254740996 by the time `.run()` sees it.
     await assert.rejects(async () => on(db).run(q, { rounds: [{ amount: 9007199254740995 }] }), /Parameter "rounds" at \/0\/amount must be integer, and 9007199254740996 is past 2\^53 - 1, where a number stops being exact, so pass it as a BigInt/);
     assert.deepEqual(db.prepare("select cast(amount as text) as amount from rounds order by id").all().map((r) => r.amount), ["9007199254740993", "-9223372036854775808", "5"]);
-    // Inside JSON the statement builds, a 64-bit integer within 2^53 - 1 is a number, and one past it is refused rather than rounded.
+    // Inside JSON the statement builds, a BIGINT column's value is a BigInt, as it is selected as a column.
     const nested = await built(root, url, "nested_rounds", "select json_group_array(json_object('id', id, 'amount', amount)) as rounds from rounds where id in (select value from json_each(:ids::json('{\"type\": \"array\", \"items\": {\"type\": \"integer\"}}')))");
-    assert.deepEqual({ ...(await on(db).run(nested, { ids: [3] })) }, { rounds: [{ id: 3, amount: 5 }] });
-    await assert.rejects(async () => on(db).run(nested, { ids: [3, 1] }), /Column "rounds" holds, inside its JSON at \/0\/amount, the integer 9007199254740992, which is past 2\^53 - 1, where JSON\.parse rounds a number/);
-    assert.throws(() => on(db).run(nested, { ids: [2] }), /inside its JSON at \/0\/amount, the integer -9223372036854775808/);
-    // The same value selected as a column comes back exact.
+    assert.deepEqual({ ...(await on(db).run(nested, { ids: [3] })) }, { rounds: [{ id: 3, amount: 5n }] });
+    assert.deepEqual({ ...(await on(db).run(nested, { ids: [1, 2] })) }, { rounds: [{ id: 1, amount: 9007199254740993n }, { id: 2, amount: -9223372036854775808n }] });
     const flat = await built(root, url, "flat_rounds", "select amount from rounds where id = 1");
     assert.deepEqual({ ...(await on(db).run(flat)) }, { amount: 9007199254740993n });
   } finally {

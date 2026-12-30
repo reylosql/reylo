@@ -7,5 +7,5 @@ inside.sql: many () -> { j: json { a: any, n: string?, d: any }, l: json [any, i
 params.sql: many (1: int4, 2: text(¬NUL)[]) -> { a: json, b: json string?[] }
 returned_items.sql: many () -> { u: json, t: json { t: string?[] } }
 rows.sql: many () -> { t: json { id: int32, note: string? }, s: json { id: int32, note: string? }, r: json { id: int32, note: string? } }
-scalars.sql: many () -> { i: json int32, b: jsonb int64, t: json string, n: json string?, m: jsonb 'low' | 'high', at: json string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$/) | 'infinity' | '-infinity', p: jsonb number(decimal) | 'NaN' | 'Infinity' | '-Infinity', ok: json boolean?, d: json, r: jsonb?, z: json null? }
+scalars.sql: many () -> { i: json int32, b: jsonb int64, t: json string, n: json string?, m: jsonb 'low' | 'high', at: json postgres-timestamptz, p: jsonb number(decimal) | 'NaN' | 'Infinity' | '-Infinity', ok: json boolean?, d: json, r: jsonb?, z: json null? }
 set_items.sql: many () -> { a: json, n: int4? }

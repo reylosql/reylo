@@ -1106,7 +1106,9 @@ fn members(text: &Text, whole: (usize, usize)) -> Result<Vec<Member>, Descriptor
         if (head == "rows" || head == "row") && matches!(rest.get(1), Some(Token { tok: Tok::Punct('('), .. })) {
             return error("A nested row or rows member is not built yet: nested writes wait until Reylo takes multi-statement or Postgres-only forms.", type_span.0, type_span.1);
         }
-        let (ty, schema) = if (head == "json" || head == "jsonb") && rest.len() > 1 {
+        // An array of JSON is a type as any other.
+        let array = matches!(rest.get(1), Some(Token { tok: Tok::Punct('['), .. }));
+        let (ty, schema) = if (head == "json" || head == "jsonb") && rest.len() > 1 && !array {
             match (&rest.get(1).map(|t| &t.tok), rest.get(2).map(|t| &t.tok), rest.get(3).map(|t| &t.tok), rest.len()) {
                 (Some(Tok::Punct('(')), Some(Tok::Str(text)), Some(Tok::Punct(')')), 4) => match serde_json::from_str::<Value>(text) {
                     Ok(schema) if schema.get("default").is_some() => {
@@ -2995,6 +2997,9 @@ mod tests {
         let sql = "select e.id from :events::rows(id int8 not null, note text) e";
         let e = expand(sql, find(sql, Dialect::Postgres, &Server::default()).unwrap(), Dialect::Postgres, &Server::default());
         assert_eq!(e.sql, "select e.id from (SELECT \"reylo.r\".\"id\", \"reylo.r\".\"note\" FROM json_to_recordset(:events::json) AS \"reylo.r\"(\"id\" int8, \"note\" text) WHERE ROW(\"reylo.r\".\"id\") IS NOT NULL) AS e");
+        let sql = "select e.docs from :events::rows(docs jsonb[], raws json[]) e";
+        let e = expand(sql, find(sql, Dialect::Postgres, &Server::default()).unwrap(), Dialect::Postgres, &Server::default());
+        assert_eq!(e.sql, "select e.docs from json_to_recordset(:events::json) AS e(\"docs\" jsonb[], \"raws\" json[])");
         let sql = "select * from :events::rows(note text)";
         let e = expand(sql, find(sql, Dialect::Postgres, &Server::default()).unwrap(), Dialect::Postgres, &Server::default());
         assert_eq!(e.sql, "select * from json_to_recordset(:events::json) AS \"events\"(\"note\" text)");

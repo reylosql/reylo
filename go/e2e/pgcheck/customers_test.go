@@ -132,14 +132,14 @@ func TestCustomers(t *testing.T) {
 		same("home again", two.Home, q.Input.Home)
 		// The same rows through a rows parameter, whose members take the same types.
 		rows := pgdb.InsertCustomersQuery{Customers: []pgdb.InsertCustomersCustomer{
-			{ID: 4, Home: q.Input.Home, Other: q.Input.Other, Past: q.Input.Past, Moods: q.Moods, Wishes: q.Wishes, Embedding: q.Embedding, Half: q.Half, Stays: q.Stays, Mac: q.Mac, Macs: q.Macs, Emails: q.Emails},
+			{ID: 4, Home: q.Input.Home, Other: q.Input.Other, Past: q.Input.Past, Moods: q.Moods, Wishes: q.Wishes, Embedding: q.Embedding, Half: q.Half, Docs: q.Docs, Stays: q.Stays, Mac: q.Mac, Macs: q.Macs, Emails: q.Emails},
 			{ID: 5, Home: q.Input.Home, Embedding: q.Embedding},
 		}}
 		if n, err := rows.Run(ctx, conn); err != nil || n != 2 {
 			t.Fatalf("insert %d rows %v", n, err)
 		}
 		var stored int
-		if err := conn.QueryRow(ctx, "select count(*) from customers a join customers b on b.id = a.id + 3 where a.id in (1, 2) and (a.home, a.other, a.past, a.wishes, a.embedding, a.half, a.stays, a.mac, a.macs, a.emails)::text = (b.home, b.other, b.past, b.wishes, b.embedding, b.half, b.stays, b.mac, b.macs, b.emails)::text").Scan(&stored); err != nil || stored != 2 {
+		if err := conn.QueryRow(ctx, "select count(*) from customers a join customers b on b.id = a.id + 3 where a.id in (1, 2) and (a.home, a.other, a.past, a.wishes, a.embedding, a.half, a.docs, a.stays, a.mac, a.macs, a.emails)::text = (b.home, b.other, b.past, b.wishes, b.embedding, b.half, b.docs, b.stays, b.mac, b.macs, b.emails)::text").Scan(&stored); err != nil || stored != 2 {
 			t.Fatalf("%d of 2 rows were stored alike %v", stored, err)
 		}
 		if _, err := conn.Exec(ctx, "delete from customers where id in (4, 5)"); err != nil {

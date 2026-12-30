@@ -20,6 +20,7 @@ use crate::sqlite_tree::{self as tree, From, Node, Sel, TableInfo, Tree};
 use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StringType, TupleType, Type};
 use reylo_engine_core::implied::{self, excluded, held, implied, passing, Condition};
 use reylo_engine_core::literal::{any_of, narrow, narrow_inside, same_values, told, Held, Literal};
+use reylo_engine_core::schema::sqlite_int8_declared;
 
 /// What the analysis reasons in: a value's storage class by the affinity name SQLite gives it
 /// (`integer`, `real`, `text`, `blob`, `numeric`; `int8` for a value a column declared 64 bits wide
@@ -954,7 +955,8 @@ fn descriptor(ty: &Ty, declared: Option<&str>, computed: bool, exact: bool) -> T
 }
 
 /// A value inside a document SQLite built: an object's fields and an array's items, each the
-/// value SQLite wrote there, a [`LAX`] one an integer or a REAL's number. Of what a column that is
+/// value SQLite wrote there, a [`LAX`] one and a 64-bit column's an integer or a REAL's number, the
+/// second under `BIGINT`, by which a client reads it as a 64-bit integer. Of what a column that is
 /// not STRICT may keep, the blob is left out, as a value of another kind than its declared type's
 /// is inside a document; core's table of JSON writers writes the rest, and refuses a blob
 /// ([`reylo_engine_core::schema::refused`]).
@@ -975,6 +977,7 @@ fn content(ty: &Ty) -> Type {
             narrow_inside(&ty, values).unwrap_or(ty)
         }
         Ty::Scalar { name } if name == LAX => Type::union(vec![int64(), real()]).named("INTEGER"),
+        Ty::Scalar { name } if name == "int8" => Type::union(vec![int64(), real()]).named("BIGINT"),
         other => {
             let ty = descriptor(other, None, false, false);
             match ty.kind {
@@ -1016,14 +1019,14 @@ fn quote_name(name: &str) -> String {
 
 /// The type of a table column's values: its affinity, except that a column declared with no type,
 /// or `ANY` in a STRICT table, holds a value of any storage class, and that a column declared with
-/// a 64-bit integer's name ([`is_int8_declared`]) is `int8`, the type Postgres's `int8` and MySQL's
+/// a 64-bit integer's name ([`sqlite_int8_declared`]) is `int8`, the type Postgres's `int8` and MySQL's
 /// `BIGINT` are: the declared width decides, on every database (wiki/driver-decoding.md). (`ANY` in
 /// a table that is not STRICT is a declared type like any other, with NUMERIC affinity.)
 fn column_type(declared: &str, aff: &str, strict: bool) -> Ty {
     let declared = declared.trim();
     if declared.is_empty() || (strict && declared.eq_ignore_ascii_case("any")) {
         Ty::Unknown
-    } else if aff == "integer" && is_int8_declared(declared) {
+    } else if aff == "integer" && sqlite_int8_declared(declared) {
         Ty::Scalar { name: "int8".into() }
     } else if aff == "numeric" {
         Ty::Declared { name: declared.to_string(), holds: None }
@@ -1124,16 +1127,6 @@ fn first_of(mut facts: impl Iterator<Item = Fact>) -> Option<Fact> {
     }
     let types: Vec<Ty> = std::iter::once(first.ty.clone()).chain(facts.map(|f| f.ty).filter(|t| !matches!(t, Ty::Unknown))).collect();
     Some(Fact { ty: one_type(&types).unwrap_or_else(|| undeclared(&unchecked(&first.ty))), ..first })
-}
-
-/// Whether a declared type names a 64-bit integer: `BIGINT`, `INT8` or `UNSIGNED BIG INT`, the
-/// names SQLite's own documentation lists for one, in any case, with any spacing between words and
-/// a size after it ignored (`bigint(20)`, as a MySQL dump writes it). `INTEGER`, `INT` and the
-/// other integer names are SQLite's INTEGER, a `number`; so is the rowid, whatever its alias is
-/// declared, since only `INTEGER PRIMARY KEY` is one.
-fn is_int8_declared(declared: &str) -> bool {
-    let base = declared.split('(').next().unwrap_or("").split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>().join(" ");
-    matches!(base.as_str(), "bigint" | "int8" | "unsigned big int")
 }
 
 /// An affinity name as the type model; `none` is unknown.
@@ -1269,15 +1262,8 @@ fn shared_as_read(facts: &[&Fact]) -> Ty {
     if known.iter().all(|t| *t == first) {
         return first.clone();
     }
-    // A [`LAX`] beside an INTEGER may still be a REAL; beside a 64-bit column's it is a BigInt,
-    // which the run time refuses a REAL as.
-    // INTEGERs one of which the statement writes past 2^53 are read as BigInts, which hold them all.
-    if known.iter().all(|t| matches!(scalar_name(t), Some("integer" | WIDE))) {
-        return Ty::Scalar { name: WIDE.into() };
-    }
-    if known.iter().all(|t| is_integral(t) || scalar_name(t) == Some(LAX)) {
-        let wide = known.iter().any(|t| scalar_name(t) == Some("int8"));
-        return Ty::Scalar { name: if wide { "int8" } else { LAX }.into() };
+    if let Some(ty) = one_integer(&known) {
+        return ty;
     }
     if known.iter().all(|t| is_numeric(t)) {
         // A NUMERIC value is a number or the text it could not convert (a DATE's '2024-01-01'),
@@ -1387,9 +1373,22 @@ fn textual(t: &Ty) -> Ty {
     if is_built(t) { Ty::Scalar { name: "text".into() } } else { t.clone() }
 }
 
+/// The one type of several integers, which are not all alike; none where one is no integer. A [`LAX`]
+/// beside an INTEGER may still be a REAL; beside a 64-bit column's it is a BigInt, which the run time
+/// refuses a REAL as. INTEGERs one of which the statement writes past 2^53 are read as BigInts, which
+/// hold them all.
+fn one_integer(types: &[&Ty]) -> Option<Ty> {
+    let of = |name: &str| Some(Ty::Scalar { name: name.into() });
+    let any = |name: &str| types.iter().any(|t| scalar_name(t) == Some(name));
+    if !types.iter().all(|t| is_integral(t) || scalar_name(t) == Some(LAX)) {
+        return None;
+    }
+    if any("int8") { of("int8") } else if any(LAX) { of(LAX) } else { of(WIDE) }
+}
+
 /// The one type several are where they differ only in their constants, in that one holds an INTEGER
-/// where another holds a [`LAX`], or a value that may be null where another's may not, at any depth
-/// of a document: each one's constants, and the [`LAX`], which may be null.
+/// where another holds one of another width or a [`LAX`], or a value that may be null where another's may not, at any depth
+/// of a document: each one's constants, and the integer that holds both ([`one_integer`]), which may be null.
 fn widened(types: &[&Ty]) -> Option<Ty> {
     let (first, rest) = types.split_first()?;
     rest.iter().try_fold((*first).clone(), |acc, t| widen(&acc, t, true))
@@ -1410,7 +1409,7 @@ fn widen(a: &Ty, b: &Ty, loosely: bool) -> Option<Ty> {
             Some(Ty::Constant { of: x.clone(), values: v.iter().chain(more).cloned().collect() })
         }
         (Ty::Constant { of, .. }, other) | (other, Ty::Constant { of, .. }) => widen(of, other, loosely),
-        (Ty::Scalar { name: x }, Ty::Scalar { name: y }) if loosely && matches!((x.as_str(), y.as_str()), ("integer", LAX) | (LAX, "integer")) => Some(Ty::Scalar { name: LAX.into() }),
+        (Ty::Scalar { .. }, Ty::Scalar { .. }) if loosely => one_integer(&[a, b]),
         (Ty::Object { fields: f }, Ty::Object { fields: g }) if f.len() == g.len() => {
             // A key that holds one constant in the one and another in the other tells them apart, so a field
             // that may be null in the one alone keeps them so.
@@ -1503,10 +1502,7 @@ const PLAIN: &[&str] = &[
 /// refuses: SQLite reads it as JSONB. A value of no known storage class may be any JSON.
 fn in_json(t: &Ty) -> Ty {
     match scalar_name(t) {
-        // Nothing refuses a 64-bit column's REAL inside a document.
-        Some("int8") => Ty::Scalar { name: LAX.into() },
-        Some(WIDE) => Ty::Scalar { name: "integer".into() },
-        Some("integer" | "real" | "text" | "numeric" | "blob" | LAX | "number") => undeclared(t),
+        Some("integer" | "int8" | WIDE | "real" | "text" | "numeric" | "blob" | LAX | "number") => undeclared(t),
         _ => Ty::Unknown,
     }
 }
@@ -9041,8 +9037,8 @@ mod tests {
                 if fields.is_empty() { "Record<never, never>".into() } else { format!("{{ {} }}", fields.join("; ")) }
             }
             Kind::Tuple(t) => format!("[{}]", t.elements.iter().map(|e| null(ts(&e.ty, true), e.nullable)).collect::<Vec<_>>().join(", ")),
-            // Inside a document, each storage class a value may be.
-            Kind::Union(u) if in_json => {
+            // Inside a document, each storage class a value may be, a 64-bit column's the BigInt it is read as.
+            Kind::Union(u) if in_json && !t.label.as_deref().is_some_and(sqlite_int8_declared) => {
                 let mut members: Vec<String> = Vec::new();
                 for m in &u.members {
                     let shown = ts(m, true);
@@ -9055,8 +9051,8 @@ mod tests {
             Kind::Array(a) => list(null(ts(&a.element.ty, true), a.element.nullable)),
             Kind::Json(crate::types::JsonType { schema: Some(_), .. }) => schema_ts(&t.schema().unwrap_or(serde_json::Value::Bool(true))),
             _ => match (affinity_of(t).unwrap_or("?"), in_json) {
-                ("integer" | "real", _) | ("int8", true) => "number".into(),
-                ("int8", false) => "bigint".into(),
+                ("integer" | "real", _) => "number".into(),
+                ("int8", _) => "bigint".into(),
                 ("text", _) => "string".into(),
                 ("numeric", _) => "number | string".into(),
                 ("blob", false) => "Uint8Array".into(),
@@ -9080,11 +9076,11 @@ mod tests {
             Kind::Bytes(_) => Some("blob"),
             Kind::Union(_) if is_boolean_declared(name) => Some("bool"),
             Kind::Union(_) if t.label.is_none() => Some("number"),
-            Kind::Union(_) if affinity(name) == "integer" && is_int8_declared(name) => Some("int8"),
+            Kind::Union(_) if affinity(name) == "integer" && sqlite_int8_declared(name) => Some("int8"),
             Kind::Union(_) if affinity(name) == "integer" => Some("integer"),
             Kind::Union(u) if u.members.len() == 2 => Some("text"),
             Kind::Union(u) if u.members.len() == 3 => Some("real"),
-            Kind::Union(_) if affinity(name) == "integer" && is_int8_declared(name) => Some("int8"),
+            Kind::Union(_) if affinity(name) == "integer" && sqlite_int8_declared(name) => Some("int8"),
             Kind::Union(_) => Some(affinity(name)),
             _ => None,
         }
@@ -9391,13 +9387,14 @@ mod tests {
         assert_eq!(json_typed("select json_array((select name from users where id = 1)) as a, json_group_array((select name from users where id = 1)) as g, json_group_object((select name from users where id = 1), id) as o from users"), "a: [string | null]; g: (string | null)[]; o: { [key: string]: number }");
         let a = analyze_ddl(profile, &json_ddl(), &Extras::default()).analysis;
         assert_eq!((a.columns[0].ty.kind.name(), a.cardinality.as_str()), ("json", "at_most_one"));
-        // Each value as SQLite writes it there: an INTEGER, a BIGINT column's too, as a number
-        // (which the run time refuses past 2^53 - 1, where JSON.parse rounds it), a REAL, a TEXT, a NUMERIC as either, NULL as null,
+        // Each value as SQLite writes it there: an INTEGER as a number (which the run time refuses past
+        // 2^53 - 1, where JSON.parse rounds it), a BIGINT column's as the BigInt it is outside a
+        // document, a REAL, a TEXT, a NUMERIC as either, NULL as null,
         // a truth value as 1 or 0 and a BOOLEAN column as what it holds. A column of no type may
         // hold anything.
         assert_eq!(
             json_typed("select json_object('i', 1, 'id', id, 'big', github_id, 'r', score, 't', name, 'e', email, 'n', n, 'nul', null, 'cmp', id > 1, 'tru', true, 'flag', active, 'any', extra) as o from users"),
-            "o: { i: number; id: number; big: number | null; r: number | null; t: string; e: string | null; n: number | string | null; nul: null; cmp: number; tru: number; flag: number | string; any: unknown }"
+            "o: { i: number; id: number; big: bigint | null; r: number | null; t: string; e: string | null; n: number | string | null; nul: null; cmp: number; tru: number; flag: number | string; any: unknown }"
         );
         // A BLOB stays one inside a document, whether a column's, a literal's or a function's, which
         // core's table of JSON writers refuses: SQLite reads it as JSONB. Its hex() is text.

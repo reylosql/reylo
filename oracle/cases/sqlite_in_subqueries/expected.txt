@@ -1,7 +1,7 @@
 aggregated.sql: one () -> { a: boolean?, b: boolean }
 captured.sql: many () -> { a: boolean?, b: boolean, c: boolean? }
 grouped.sql: many () -> { a: boolean?, n: int64 }
-json.sql: many () -> { j: json { has: int64, none: int64, in: int64, edited: int64? } }
+json.sql: many () -> { j: json { has: sqlite-integer, none: sqlite-integer, in: sqlite-integer, edited: sqlite-integer? } }
 null_test.sql: many () -> { a: boolean?, b: boolean? }
 null_values.sql: many () -> { a: boolean?, b: boolean?, c: boolean, d: boolean? }
 outer_joined.sql: many () -> { id: INTEGER, a: boolean?, b: boolean? }

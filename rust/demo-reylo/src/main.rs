@@ -97,6 +97,9 @@ mod echo_flagged {}
 #[reylo::sql("select r.id, r.doc from :rows::rows(id int not null, doc jsonb not null, note jsonb) as r")]
 mod json_rows {}
 
+#[reylo::sql("select r.docs from :entries::rows(docs jsonb[]) as r")]
+mod echo_docs {}
+
 #[reylo::sql("select r.home from :rows::rows(home mailing_address not null) as r")]
 mod home_rows {}
 
@@ -628,6 +631,7 @@ async fn main() -> Result<(), sqlx::Error> {
     item.docs = Some(vec![Some(serde_json::json!([1, { "a": "\"\\" }])), Some(serde_json::Value::Null), None]);
     let docs = item.docs.clone();
     assert_eq!(mixed_events::Query { entries: vec![mixed_events::Entry { item }] }.run(&pool).await?[0].docs, docs);
+    assert_eq!(echo_docs::Query { entries: vec![echo_docs::Entry { docs: docs.clone() }] }.run(&pool).await?[0].docs, docs);
 
     // A composite's bit strings, each written as the type its field has.
     let bits = |text: &str| text.chars().map(|c| c == '1').collect::<sqlx::types::BitVec>();

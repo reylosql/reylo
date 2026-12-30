@@ -285,7 +285,7 @@ from orders
 where placed_at >= @since
 ```
 
-Pass a date or time in the same format. A `datetimeoffset` parameter takes its offset or `Z`, and works today. Reading `datetimeoffset` columns waits on tedious exposing the offset ([tediousjs/tedious#1840](https://github.com/tediousjs/tedious/pull/1840)). Until it ships, `.run()` throws on them.
+Pass a date or time in the same format. Comparisons keep up to seven fractional digits. SQL Server rounds a write to its column's precision. A `datetimeoffset` parameter takes its offset or `Z`, and works today. Reading `datetimeoffset` columns waits on tedious exposing the offset ([tediousjs/tedious#1840](https://github.com/tediousjs/tedious/pull/1840)). Until it ships, `.run()` throws on them.
 
 ## Nullability
 
@@ -514,7 +514,7 @@ const users = await db.run(ordersByUser);
 //           id: Id<number, "dbo.users.id">;
 //           name: string;
 //           orders: {
-//               id: number;
+//               id: bigint;
 //               total: string;
 //               ships_on?: string;
 //           }[];
@@ -542,14 +542,14 @@ How Reylo infers nested JSON shapes:
 - **A name with dots** nests its last part in objects named by the others, as in `o.total as [amount.value]`.
 - **One object** instead of an array comes from `without_array_wrapper`, if the subquery returns at most one row, as with `top 1`. A `root('name')` wraps the whole in an object with that key.
 - **Inside a document**, a nested `for json` subquery is written as the JSON it builds. So are `json_query(…)` and `isnull(…, '[]')` of one, and SQL Server 2022's `json_object` and `json_array`. Any other text is a string. So is a `without_array_wrapper` subquery there, or `isnull` of one, unless `json_query(…)` wraps it.
-- **Values in a document.** A decimal keeps its exact digits as a string, as in a column. A `bigint` is a JSON number, and a `bit` is `true` or `false`. Dates, times, and binary data are strings.
+- **Values in a document.** Decimals, 64-bit integers, dates, and times have the type a column does, with your [codecs](https://reylo.dev/docs/configuration#jscodecs) applied. A `bit` is `true` or `false`. Binary data is a base64 string.
 - **Text and numbers you write** keep their column's type, as they do outside JSON. So `'kind': 'card'` is `{ kind: string }`.
 - **A `case` or `iif`** is text, even if every branch builds JSON. At the top it's a `string`, and inside a document it's written as one.
-- **JSON array aggregates** on SQL Server 2025 and Azure SQL return parsed arrays with typed items, including built objects. A `json_arrayagg(v order by id)` call skips SQL nulls unless `null on null`, and returns `[]` if all are skipped. Over no rows, it returns `null`. A plain `select json_arrayagg(v) as xs from t` without `group by`, `having`, or `top` returns one row. Decimals keep exact digits as strings, and unsafe `bigint` values inside it throw.
+- **JSON array aggregates** on SQL Server 2025 and Azure SQL return parsed arrays with typed items, including built objects. A `json_arrayagg(v order by id)` call skips SQL nulls unless `null on null`, and returns `[]` if all are skipped. Over no rows, it returns `null`. A plain `select json_arrayagg(v) as xs from t` without `group by`, `having`, or `top` returns one row. Decimals keep exact digits as strings, and a `bigint` stays exact.
 - **Floats inside JSON** keep 16 significant digits for `float` and 8 for `real`. So `0.30000000000000004` comes back as `0.3`, and the largest `float` as `Infinity`. To write all 17 digits as text, use `convert(varchar(30), d, 3)`.
 - **Spatial and hierarchy columns** are refused inside `json_object()` and `json_array()`, naming the column that holds the document. SQL Server 2025 rejects `hierarchyid`, `geometry`, and `geography` at run time. SQL Server 2022 writes empty XML strings. Convert them with `h.ToString()` or `g.STAsText()`.
 - **SQL Server 2025's `json` type** (`json_object(… RETURNING json)` or a `json` column) writes numbers with exponents as scale-10 decimals. So `1e-7` becomes `0.0000001000`, and anything below `5e-11` becomes `0`. Unpaired surrogates are written as `U+FFFD`.
-- **SQL Server 2025's `JSON_OBJECTAGG(tag : cost)`** returns a parsed map with typed values, not raw `nvarchar`. Over no rows, it returns `null`. With `ABSENT ON NULL`, SQL nulls are left out. Decimals keep exact digits as strings, and integers past `2^53 - 1` throw.
+- **SQL Server 2025's `JSON_OBJECTAGG(tag : cost)`** returns a parsed map with typed values, not raw `nvarchar`. Over no rows, it returns `null`. With `ABSENT ON NULL`, SQL nulls are left out. Decimals keep exact digits as strings, and a `bigint` stays exact.
 - **A `json_query` path** like `json_query(doc, '$.child')` picks a nested value that may be missing. It's typed as nullable JSON, since SQL Server has no JSON Schema check to type it by.
 - **Joined tables under `for json auto`** nest by rules of their own, so the document is typed as any JSON. Over one table, it's typed as `path` is.
 

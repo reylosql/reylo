@@ -13,6 +13,7 @@ merged_accented.sql: many () -> { s: enum('on' | 'off' | 'auto' | 'manual'), Ét
 merged_column.sql: many () -> { tag: json integer?, l: json string?, r: json integer?, one: bigint | int }
 merged_left.sql: many () -> { tag: json string?, one: bigint | int }
 nested_join.sql: many () -> { doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, payload: json { type: 'click', x: number } | { type: 'key', key: string }?, kind: text? }
+one_value_twice.sql: none (doc: json, id: int32) -> {  }
 outer_joined.sql: many () -> { doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, payload: json { type: 'click', x: number } | { type: 'key', key: string }?, either_one: json }
 pairs.sql: many () -> { p: json [string, integer]? }
 refs.sql: many () -> { a: json?, b: json string? }
@@ -39,6 +40,7 @@ view_star_nested.sql: many () -> { id: int, doc: json?, other: json?, state: enu
 view_star_right.sql: many () -> { id: int, doc: json?, other: json?, state: enum('auto' | 'manual'), mode: enum('on' | 'off'), n: bigint, tid: int? }
 view_star_union.sql: many () -> { id: int | bigint, doc: json?, other: json?, state: enum('auto' | 'manual'), mode: enum('on' | 'off'), n: bigint, tid: int | bigint }
 view_two_stars.sql: many () -> { id: int, doc: json?, other: json?, state: enum('auto' | 'manual'), mode: enum('on' | 'off'), n: bigint, owner: int, mark: json boolean?, level: enum('low' | 'high'), one: bigint | int }
+wide_integers.sql: many () -> { n: json { amount: number | int64, key: integer | int64, *: any }, amount: json number | int64, key: json integer | int64 }
 windowed.sql: many () -> { doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, place: bigint, previous: json? }
 with_query.sql: many () -> { doc: json? }
 words.sql: many () -> { w: json 'it''s' | 'a\b' | 'café' | '😀'? }

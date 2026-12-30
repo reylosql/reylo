@@ -8,14 +8,14 @@ import { kindReader, literalWriter, liveColumns, liveRows, moneyCheck, vectorWri
 import { arrayReader, arrayWriter, numericWriter, writeDate, writeFloat, writeInterval, writeJsonText, writeTimestamptz } from "./postgres-values.ts";
 import { resolved, wrapped } from "./resolve.ts";
 import type { Read, Statement, Write } from "./statement.ts";
-import { allReaders, elementKind, holdsDecimal, isRareKind, isRowKind, wholeArrayKind, type Kind } from "./values.ts";
+import { allReaders, elementKind, isRareKind, isRowKind, readsExactly, wholeArrayKind, type Kind } from "./values.ts";
 import { writeBytes } from "./writers.ts";
 
 type Module = QueryDefinition<"postgres">;
 
 /** The reader of a column of `kind`, from the text the server writes; none where the text is its value. */
 function readerOf(q: Module, i: number): Read | undefined {
-  const [, kind, delim] = q.columns![i]!, plan = q.nonFinite?.[i], exact = plan ? holdsDecimal(plan) : false;
+  const [, kind, delim] = q.columns![i]!, exact = readsExactly(kind, q.nonFinite?.[i]);
   const element = elementKind(kind);
   if (isRareKind(element) || wholeArrayKind(element) !== undefined) return kindReader(kind, delim, exact, q.nestedArrays);
   const scalar = exact && element === "json" ? readExactJson : (allReaders[element] as Read | undefined);
@@ -75,7 +75,7 @@ export function resolvePostgres(q: Module): Statement<"postgres"> {
     ...statement,
     // Without a client to ask (a Standard Query), a row value's fields are in the order they were built in.
     read: columns?.map((_, i) => wrapped(q, i, readerOf(q, i), readExactJson)),
-    live: !columns ? liveColumns : columns.some(([, kind]) => isRowKind(elementKind(kind))) ? liveRows(columns, q.nestedArrays, columns.map((_, i) => (read) => wrapped(q, i, read, readExactJson)!)) : undefined,
+    live: !columns ? liveColumns : columns.some(([, kind]) => isRowKind(elementKind(kind))) ? liveRows(columns, q.nestedArrays, columns.map((_, i) => (read) => wrapped(q, i, read, readExactJson)!), columns.map(([, kind], i) => readsExactly(kind, q.nonFinite?.[i]))) : undefined,
     before: money === undefined ? undefined : moneyCheck(money),
     // A kind names no one type: any its values are read alike as stands for it.
     oids: columns?.map(([, kind]) => OIDS.get(kind)),
