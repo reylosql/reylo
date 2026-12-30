@@ -322,8 +322,8 @@ func (m *mapper) scanRow(q query, from string, cols []column, targets []string) 
 }
 
 // selectsAll matches a statement that may return every column of a table, in the table's own order: one
-// with a * nothing is multiplied by after it, but count(*)'s, or with TABLE at a line's start.
-var selectsAll = regexp.MustCompile(`(?im)(?:[^(/\s]|\*/)\s*\*\s*(?:\z|[,;)]|--|/\*|(?:from|into|where|union|except|intersect|order|limit|offset|fetch|for|group|having|window|option)\b)|^\s*table\s`)
+// with a * nothing is multiplied by after it, but count(*)'s, or with TABLE.
+var selectsAll = regexp.MustCompile(`(?im)(?:[^(/\s]|\*/)\s*\*\s*(?:\z|[,;)]|--|/\*|(?:from|into|where|union|except|intersect|order|limit|offset|fetch|for|group|having|window|option)\b)|\btable\s`)
 
 // scan is what a row's Scan fills for a column: the row's field where the driver's value converts
 // to it, else the field through one of reylo.go's readers.
@@ -434,8 +434,8 @@ func (m *mapper) reader(t *Type, goType string) string {
 }
 
 // bind is the value a parameter is bound as: the field itself where the driver takes it, else the
-// field through one of reylo.go's writers. A nil slice for a parameter that takes no null binds as
-// an empty one, and a JSON document as its text, on both targets.
+// field through one of reylo.go's writers. A nil slice for a parameter that takes no null, a
+// JSON one neither, binds as an empty one, and a JSON document as its text, on both targets.
 func (m *mapper) bind(s Slot, goType, field string) string {
 	t := valueKind(s.Type)
 	nullable := s.Nullable || s.Optional
@@ -446,7 +446,7 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 	if t == nil {
 		return field
 	}
-	if strings.HasPrefix(goType, "[]") && !nullable {
+	if strings.HasPrefix(goType, "[]") && !nullable && !(t.Kind == "json" && admitsNull(t.Schema)) {
 		field = use("reyloOrEmpty", field)
 	}
 	if m.wired(t) {

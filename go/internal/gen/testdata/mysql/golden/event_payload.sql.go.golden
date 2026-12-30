@@ -49,10 +49,12 @@ func (o EventPayloadLabels) MarshalJSON() ([]byte, error) {
 
 // EventPayloadPayload is the object in the column payload.
 type EventPayloadPayload struct {
-	Kind   EventPayloadKind    `json:"kind"`
-	X      *JSONInt            `json:"x,omitzero"`
-	V      *JSONInt            `json:"v,omitzero"`
-	Labels *EventPayloadLabels `json:"labels,omitzero"`
+	Kind   EventPayloadKind     `json:"kind"`
+	X      *JSONInt             `json:"x,omitzero"`
+	V      *JSONInt             `json:"v,omitzero"`
+	Note   JSONOptional[string] `json:"note,omitzero"`
+	Memo   JSONOptional[string] `json:"memo,omitzero"`
+	Labels *EventPayloadLabels  `json:"labels,omitzero"`
 	// AdditionalProperties holds the keys the fields above don't name.
 	AdditionalProperties map[string]json.RawMessage `json:"-"`
 }
@@ -62,6 +64,8 @@ func (o *EventPayloadPayload) UnmarshalJSON(b []byte) error {
 		"kind":   &o.Kind,
 		"x":      &o.X,
 		"v":      &o.V,
+		"note":   &o.Note,
+		"memo":   &o.Memo,
 		"labels": &o.Labels,
 	})
 }

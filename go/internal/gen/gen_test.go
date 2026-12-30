@@ -190,8 +190,8 @@ func TestJSONFields(t *testing.T) {
 	}
 }
 
-// TestOptionalKeys leaves an absent key out where a row is written back as JSON, but for one that may
-// be there and null, which a nil pointer does not tell apart.
+// TestOptionalKeys leaves an absent key out where a row is written back as JSON, and tells one that may
+// be there and null apart from it.
 func TestOptionalKeys(t *testing.T) {
 	schema := json.RawMessage(`{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"raw":{},"nick":{"type":["string","null"]}}}`)
 	d := Descriptor{Result: &Table{Cardinality: "one", Columns: []Slot{{Name: "doc", Type: &Type{Kind: "json", Schema: schema}}}}}
@@ -204,7 +204,7 @@ func TestOptionalKeys(t *testing.T) {
 	for _, f := range files {
 		all.Write(f)
 	}
-	for _, tag := range []string{`json:"id"`, `json:"name,omitzero"`, `json:"tags,omitzero"`, `json:"raw,omitzero"`, `json:"nick"`} {
+	for _, tag := range []string{`json:"id"`, `json:"name,omitzero"`, `json:"tags,omitzero"`, `json:"raw,omitzero"`, "Nick JSONOptional[string] `json:\"nick,omitzero\"`"} {
 		if !strings.Contains(all.String(), tag) {
 			t.Errorf("no %s", tag)
 		}

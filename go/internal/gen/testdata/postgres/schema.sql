@@ -67,5 +67,6 @@ create table customers (
   docs jsonb[] not null default '{}',
   stays interval[] not null default '{}',
   mac macaddr,
+  macs macaddr8[],
   emails email[] not null default '{}'
 );

@@ -1233,6 +1233,23 @@ func reyloDateTime(typ string, v any) reyloParam {
 	return reyloParam{typ, t}
 }
 `},
+	"JSONOptional": {imports: []string{"encoding/json"}, src: `// JSONOptional is a key a JSON object may leave out, and may hold null for. Its zero value is a key left
+// out, and one with a Value holds it, whatever Null says.
+type JSONOptional[T any] struct {
+	Value *T
+	Null  bool
+}
+
+func (o *JSONOptional[T]) UnmarshalJSON(b []byte) error {
+	*o = JSONOptional[T]{Null: string(b) == "null"}
+	if o.Null {
+		return nil
+	}
+	return json.Unmarshal(b, &o.Value)
+}
+
+func (o JSONOptional[T]) MarshalJSON() ([]byte, error) { return json.Marshal(o.Value) }
+`},
 	"JSONInt": {imports: []string{"encoding/json", "fmt", "strconv", "strings"}, src: `// JSONInt is an integer inside a JSON document that a JSON Schema calls one, which may be written 1.0 or
 // 1e3. One past 64 bits is an error.
 type JSONInt int64

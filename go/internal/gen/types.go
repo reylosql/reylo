@@ -584,11 +584,16 @@ func (m *mapper) structType(fields []Slot, others *Slot, at place) (string, erro
 		switch {
 		case leftOut && at.param:
 			option = "omitempty"
-		case leftOut || !at.param && f.Optional && ft == "json.RawMessage":
+		case leftOut || !at.param && f.Optional:
 			// A key a document leaves out: nil, and left out again where the row is written as JSON. An
-			// empty array there is a value, and so is a null read as any JSON, whose bytes are there. One
-			// read as a pointer is nil too, and is written as the null it may be.
+			// empty array there is a value, and so is a null read as any JSON, whose bytes are there.
 			option = "omitzero"
+			if f.Nullable && ft != "json.RawMessage" {
+				// One that may be null too says which it is: a patch clears a column by the one and keeps it by
+				// the other.
+				m.pkg.uses["JSONOptional"] = true
+				ft = "JSONOptional[" + strings.TrimPrefix(ft, "*") + "]"
+			}
 		}
 		tag, err := jsonTag(f.Name, option)
 		if err != nil {

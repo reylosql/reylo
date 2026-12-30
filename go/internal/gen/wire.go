@@ -23,8 +23,9 @@ func (m *mapper) wired(t *Type) bool {
 		return false
 	}
 	e := t.Element.Type
-	// An array of a type the database defines, whose label its schema qualifies, or of JSON.
-	return strings.Contains(e.Label, ".") || e.Kind == "json" || m.checkedDuration(e) || m.clock(e) || m.wired(e)
+	// An array of a type the database defines, whose label its schema qualifies, of the one built-in's
+	// pgx leaves out, or of JSON.
+	return strings.Contains(e.Label, ".") || e.Label == "macaddr8" || e.Kind == "json" || m.checkedDuration(e) || m.clock(e) || m.wired(e)
 }
 
 // clock says whether t is a time read as a civil.Time or a civil.DateTime, which are finer than the
@@ -73,9 +74,10 @@ type composite struct {
 // the methods that read and write it. Every field of one may be null.
 func (m *mapper) compositeType(t *Type, at place) (string, error) {
 	for _, f := range t.Fields {
-		if !f.Nullable {
-			// A table's row, by a column that takes no null. Postgres sends its fields by position alone, and
-			// a table made by migrations often has them in another order than one made by its schema's file.
+		if !f.Nullable || t.Label == "record" {
+			// A table's row, by a column that takes no null, or a row of no declared type. Postgres sends its
+			// fields by position alone, and a table made by migrations often has them in another order than one
+			// made by its schema's file.
 			return "", fmt.Errorf("%s is %s, whose fields Postgres sends by position alone, and another database may hold in another order: select them, read them by name with to_jsonb(...), or cast it to text", at.where, t.Label)
 		}
 	}

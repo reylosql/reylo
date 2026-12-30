@@ -153,6 +153,23 @@ func (n *JSONInt) UnmarshalJSON(b []byte) error {
 	return fmt.Errorf("reylo: %s is no 64-bit integer", b)
 }
 
+// JSONOptional is a key a JSON object may leave out, and may hold null for. Its zero value is a key left
+// out, and one with a Value holds it, whatever Null says.
+type JSONOptional[T any] struct {
+	Value *T
+	Null  bool
+}
+
+func (o *JSONOptional[T]) UnmarshalJSON(b []byte) error {
+	*o = JSONOptional[T]{Null: string(b) == "null"}
+	if o.Null {
+		return nil
+	}
+	return json.Unmarshal(b, &o.Value)
+}
+
+func (o JSONOptional[T]) MarshalJSON() ([]byte, error) { return json.Marshal(o.Value) }
+
 // JSONSet is a MySQL SET in a ::row(…) or ::rows(…) member: its labels, which MySQL reads joined by commas.
 // One the SET doesn't have is an error.
 type JSONSet[E interface {

@@ -461,6 +461,7 @@ func TestCompositeTypes(t *testing.T) {
 		{row("crm.address", true, "street"), "CrmAddress"},
 		{row("public.crm_address", true, "street"), "the composites crm.address and public.crm_address are both the Go type CrmAddress: read each from a package of its own"},
 		{row("public.users", false, "id"), `column "c" is public.users, whose fields Postgres sends by position alone`},
+		{row("record", true, "first", "last"), `column "c" is record, whose fields Postgres sends by position alone`},
 		{row("public.pair", true, "a b", "a_b"), `column "c" has the fields "a b" and "a_b", which are both the Go field AB`},
 		{row("public.keys", true, "a,b"), `column "c": encoding/json cannot represent "a,b"`},
 		{&Type{Kind: "struct", Label: "public.deep", Fields: []Slot{{Name: "tags", Type: list(list(text)), Nullable: true}}}, `column "c"'s field "tags" is an array of arrays`},
@@ -483,7 +484,7 @@ func TestCompositeTypes(t *testing.T) {
 func TestSelectsAll(t *testing.T) {
 	for sql, want := range map[string]bool{
 		"select * from users": true, "select u.*, 1 as one from users u": true, "SELECT DISTINCT *\nFROM users": true, "insert into users (id) values (1) returning *": true,
-		"select /* all */ * from users": true, "select * -- all\nfrom users": true, "with u as (select * from users) select id from u": true, "table users": true, "delete from users output deleted.* where id = 1": true,
+		"select /* all */ * from users": true, "select * -- all\nfrom users": true, "with u as (select * from users) select id from u": true, "table users": true, "/* all */ TABLE users": true, "with c as (select 1) table users": true, "select t.id from json_table(:doc, '$[*]' columns (id int path '$.id')) t": false, "delete from users output deleted.* where id = 1": true,
 		"select * except (id) from users": true, "select x.*;": true,
 		"select count(*) as total from users": false, "select price * quantity as total from items": false, "select 2 * :n as twice": false, "/* a comment */ select id from users": false, "select count( * ) from users": false,
 	} {

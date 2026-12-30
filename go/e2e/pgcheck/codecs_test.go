@@ -2,6 +2,7 @@ package pgcheck
 
 import (
 	"context"
+	"encoding/json"
 	"math/big"
 	"net/netip"
 	"os"
@@ -234,6 +235,57 @@ func TestWallClock(t *testing.T) {
 		var due, paid, sent string
 		if err := conn.QueryRow(ctx, "select due::text, paid::text, sent_at::text from invoices where id = $1", q.ID).Scan(&due, &paid, &sent); err != nil || due != "2026-12-29" || paid != "2026-12-31" || sent != "2026-12-29 01:02:03" {
 			t.Errorf("%v: stored %s, %s and %s %v", mode, due, paid, sent, err)
+		}
+	}
+}
+
+// TestPatch writes a partial update, whose object says for each column whether to keep it, clear it or
+// replace it, as the JSON a request sends does.
+func TestPatch(t *testing.T) {
+	ctx, conn := t.Context(), connect(t)
+	if _, err := conn.Exec(ctx, "delete from users where email = 'patch@x'"); err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	if err := conn.QueryRow(ctx, "insert into users (email, name, bio) values ('patch@x', 'Ada', 'old') returning id").Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Exec(ctx, "delete from users where email = 'patch@x'")
+	for _, c := range []struct {
+		request   string
+		name, bio any
+	}{{`{"name":"Grace"}`, "Grace", "old"}, {`{"bio":"new"}`, "Grace", "new"}, {`{"bio":null}`, "Grace", nil}, {`{}`, "Grace", nil}} {
+		var q pgdb.PatchUserQuery
+		if err := json.Unmarshal([]byte(c.request), &q.Patch); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := json.Marshal(q.Patch); err != nil || string(b) != c.request {
+			t.Errorf("%s was written as %s %v", c.request, b, err)
+		}
+		q.ID = id
+		r, err := q.Run(ctx, conn)
+		if err != nil || r == nil {
+			t.Fatalf("%s: %v %v", c.request, r, err)
+		}
+		if bio := r.Bio; r.Name != c.name || (bio == nil) != (c.bio == nil) || bio != nil && *bio != c.bio {
+			t.Errorf("%s left %+v", c.request, r)
+		}
+	}
+	// By hand: a value, and a null.
+	if r, err := (pgdb.PatchUserQuery{ID: id, Patch: pgdb.PatchUserPatch{Bio: pgdb.JSONOptional[string]{Value: ptr("by hand")}}}).Run(ctx, conn); err != nil || *r.Bio != "by hand" {
+		t.Errorf("read %+v %v", r, err)
+	}
+	if r, err := (pgdb.PatchUserQuery{ID: id, Patch: pgdb.PatchUserPatch{Bio: pgdb.JSONOptional[string]{Null: true}}}).Run(ctx, conn); err != nil || r.Bio != nil {
+		t.Errorf("read %+v %v", r, err)
+	}
+}
+
+// TestNullDocument sends a nil slice as JSON's null where the parameter's schema admits one.
+func TestNullDocument(t *testing.T) {
+	ctx, conn := t.Context(), connect(t)
+	for want, tags := range map[string][]string{"null": nil, "array": {}} {
+		if r, err := (pgdb.JSONKindQuery{Tags: tags}).Run(ctx, conn); err != nil || r.Kind != want {
+			t.Errorf("%v: %+v %v, want %s", tags, r, err, want)
 		}
 	}
 }

@@ -268,6 +268,23 @@ func (f JSONFloat) MarshalJSON() ([]byte, error) {
 	return json.Marshal(float64(f))
 }
 
+// JSONOptional is a key a JSON object may leave out, and may hold null for. Its zero value is a key left
+// out, and one with a Value holds it, whatever Null says.
+type JSONOptional[T any] struct {
+	Value *T
+	Null  bool
+}
+
+func (o *JSONOptional[T]) UnmarshalJSON(b []byte) error {
+	*o = JSONOptional[T]{Null: string(b) == "null"}
+	if o.Null {
+		return nil
+	}
+	return json.Unmarshal(b, &o.Value)
+}
+
+func (o JSONOptional[T]) MarshalJSON() ([]byte, error) { return json.Marshal(o.Value) }
+
 // JSONTime is a timestamptz inside a JSON document Postgres builds or reads. It reads every instant
 // Postgres writes there, an offset with seconds, a BC date and a year past 9999 among them, which
 // RFC 3339 doesn't hold, and writes one in UTC to the microsecond, as pgx binds a time.Time, which

@@ -21,18 +21,19 @@ type GetCustomerQuery struct {
 
 // GetCustomerRow is one row of GetCustomerQuery.
 type GetCustomerRow struct {
-	ID        int64             `json:"id"`
-	Home      Address           `json:"home"`
-	Other     *Address          `json:"other"`
-	Past      []*Address        `json:"past"`
-	Moods     []*Mood           `json:"moods"`
-	Wishes    []*Mood           `json:"wishes"`
-	Embedding []float32         `json:"embedding"`
-	Half      []float32         `json:"half"`
-	Docs      []json.RawMessage `json:"docs"`
-	Stays     []*time.Duration  `json:"stays"`
-	Mac       *net.HardwareAddr `json:"mac"`
-	Emails    []*string         `json:"emails"`
+	ID        int64               `json:"id"`
+	Home      Address             `json:"home"`
+	Other     *Address            `json:"other"`
+	Past      []*Address          `json:"past"`
+	Moods     []*Mood             `json:"moods"`
+	Wishes    []*Mood             `json:"wishes"`
+	Embedding []float32           `json:"embedding"`
+	Half      []float32           `json:"half"`
+	Docs      []json.RawMessage   `json:"docs"`
+	Stays     []*time.Duration    `json:"stays"`
+	Mac       *net.HardwareAddr   `json:"mac"`
+	Macs      []*net.HardwareAddr `json:"macs"`
+	Emails    []*string           `json:"emails"`
 }
 
 // Run runs the statement and returns its row, or nil when it finds none.
@@ -56,7 +57,7 @@ func (q GetCustomerQuery) Queue(b *pgx.Batch) *Queued[*GetCustomerRow] {
 }
 
 func scanGetCustomerRow(row pgx.CollectableRow) (r GetCustomerRow, err error) {
-	if err = reyloScanFields(row, []string{"id", "home", "other", "past", "moods", "wishes", "embedding", "half", "docs", "stays", "mac", "emails"}, &r.ID, reyloScanAs(&r.Home, reyloReadComposite[Address]), reyloScanAs(&r.Other, reyloOrNil(reyloReadComposite[Address])), reyloScanAs(&r.Past, reyloReadList(reyloOrNil(reyloReadComposite[Address]))), reyloScanAs(&r.Moods, reyloReadList(reyloAs[*Mood]("text"))), reyloScanAs(&r.Wishes, reyloReadList(reyloAs[*Mood]("text"))), reyloScanAs(&r.Embedding, reyloReadVector), reyloScanAs(&r.Half, reyloReadVector), reyloScanAs(&r.Docs, reyloReadList(reyloReadJSON[json.RawMessage])), reyloScanAs(&r.Stays, reyloReadList(reyloOrNil(reyloReadDuration))), &r.Mac, reyloScanAs(&r.Emails, reyloReadList(reyloAs[*string]("text")))); err != nil {
+	if err = reyloScanFields(row, []string{"id", "home", "other", "past", "moods", "wishes", "embedding", "half", "docs", "stays", "mac", "macs", "emails"}, &r.ID, reyloScanAs(&r.Home, reyloReadComposite[Address]), reyloScanAs(&r.Other, reyloOrNil(reyloReadComposite[Address])), reyloScanAs(&r.Past, reyloReadList(reyloOrNil(reyloReadComposite[Address]))), reyloScanAs(&r.Moods, reyloReadList(reyloAs[*Mood]("text"))), reyloScanAs(&r.Wishes, reyloReadList(reyloAs[*Mood]("text"))), reyloScanAs(&r.Embedding, reyloReadVector), reyloScanAs(&r.Half, reyloReadVector), reyloScanAs(&r.Docs, reyloReadList(reyloReadJSON[json.RawMessage])), reyloScanAs(&r.Stays, reyloReadList(reyloOrNil(reyloReadDuration))), &r.Mac, reyloScanAs(&r.Macs, reyloReadList(reyloAs[*net.HardwareAddr]("macaddr8"))), reyloScanAs(&r.Emails, reyloReadList(reyloAs[*string]("text")))); err != nil {
 		err = fmt.Errorf("get_customer.sql: %w", err)
 	}
 	return

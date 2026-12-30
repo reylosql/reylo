@@ -96,7 +96,7 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 An array of an enum type, a composite type and a vector need no `LoadTypes` or `RegisterType` from the program, and read the same where it does register them, pgvector-go's types included.
 
 - **`select *`** is read by each column's name, so a table with its columns in another order, or with one more, reads the same.
-- **A composite's fields** are read by position, the way Postgres sends them. One with another number of fields than the generated struct is an error.
+- **A composite's fields** are read by position, the way Postgres sends them, so keep them in one order on every database. One with another number of fields than the generated struct is an error.
 - **A Postgres array of two or more dimensions** is an error when the row is read. Use `to_jsonb(tags)` to read one as JSON.
 
 Outside a `STRICT` table, a SQLite column is read as the type it's declared:
@@ -159,7 +159,8 @@ Inside a JSON document, a value uses the JSON representation its database writes
 - **Postgres `bytea`** uses `JSONBytes`, which reads and writes its `\x` hex.
 - **Binary members of `::row(…)` and `::rows(…)`** on MySQL and SQLite use `JSONBytes` too. A `[]byte` can be assigned to one directly.
 - **A MySQL `set` member** of `::row(…)` and `::rows(…)` uses `JSONSet`, a slice of the column's labels. A label the column doesn't have is an error before the statement runs.
-- **Keys that may be absent or null** are nil for both, and are written back as null.
+- **A key that may be absent** is nil, and is left out again when it's written back.
+- **A key that may be absent or null** uses `JSONOptional`. Its zero value leaves the key out, `Null: true` writes a null, and `Value` points to anything else, so a partial update can keep a column or clear it.
 - **Enums**, including Postgres enum columns, use a `string` type declared beside the statement. Each type is named after its key, such as `UserWithPostsRole`.
 
 Both `::row(…)` and `::rows(…)` parameters bind as JSON with these types. A nil value sends NULL when nullable, or omits a `?` key for its default. On MySQL, `go-sql` stops at those keys since omitting them needs per-call SQL.

@@ -80,7 +80,7 @@ func TestCustomers(t *testing.T) {
 		}
 		q := pgdb.InsertCustomerQuery{
 			ID: 1, Home: full, Other: &pgdb.Address{}, Past: []pgdb.Address{full, {}, {Street: ptr("")}}, Moods: []pgdb.Mood{pgdb.MoodSad, pgdb.MoodOkFine, pgdb.MoodNull}, Wishes: []pgdb.Mood{},
-			Embedding: []float32{1.5, -0.25, 3e-5}, Half: []float32{0.5, -2, 0}, Docs: []json.RawMessage{json.RawMessage(`{"k": [1, "}"]}`), json.RawMessage(`null`), json.RawMessage(`"text"`)}, Stays: []pgtype.Interval{{Days: 1, Valid: true}}, Mac: ptr(net.HardwareAddr{1, 2, 3, 4, 5, 6}), Emails: []string{"a@b.c", `"q,"@{x}`},
+			Embedding: []float32{1.5, -0.25, 3e-5}, Half: []float32{0.5, -2, 0}, Docs: []json.RawMessage{json.RawMessage(`{"k": [1, "}"]}`), json.RawMessage(`null`), json.RawMessage(`"text"`)}, Stays: []pgtype.Interval{{Days: 1, Valid: true}}, Mac: ptr(net.HardwareAddr{1, 2, 3, 4, 5, 6}), Macs: []net.HardwareAddr{{8, 0, 0x2b, 1, 2, 3, 4, 5}}, Emails: []string{"a@b.c", `"q,"@{x}`},
 		}
 		if n, err := q.Run(ctx, conn); err != nil || n != 1 {
 			t.Fatalf("insert %d %v", n, err)
@@ -108,6 +108,7 @@ func TestCustomers(t *testing.T) {
 		same("wishes", r.Wishes, q.Wishes)
 		same("docs", r.Docs, q.Docs)
 		same("mac", r.Mac, q.Mac)
+		same("macs", r.Macs, q.Macs)
 		same("emails", r.Emails, q.Emails)
 		if !reflect.DeepEqual(r.Embedding, q.Embedding) || !reflect.DeepEqual(r.Half, q.Half) || string(r.Home.Photo) != string(full.Photo) || r.Home.At.Lng != nil || r.Other.Moods != nil || r.Wishes == nil {
 			t.Errorf("read %+v", r)
