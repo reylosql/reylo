@@ -14,7 +14,8 @@ import { reylo as reyloSqlite, type Transaction as SqliteTransaction } from "../
 import { reylo as reyloPg, type Client as PgClient, type Transaction as PgTransaction } from "../src/adapters/pg.ts";
 import { defineQuery, TransactionError, type PostgresQueryError, type Query, type QueryColumns, type SqliteQueryError } from "../src/index.ts";
 import type { Dialect } from "../src/definition.ts";
-import { pg as postgresType } from "./descriptors.ts";
+import { columnKind } from "../src/values.ts";
+import { field, pg as postgresType, record } from "./descriptors.ts";
 import { driver, mysqlDatabase, mysqlLive, PG, pgLive, postgresDatabase, sqliteWasm, DRIVERS } from "./helpers.ts";
 
 // What every adapter's transaction() holds, on the real driver and a live database, each row read
@@ -406,22 +407,25 @@ each("on one connection, a call made while a transaction is open waits for it, a
 
 each("a connection the app gives back with a transaction still running on it is lent again once that has ended, so that the next request's writes are no part of it", async ({ reylo, held, q, rows }) => {
   if (typeof held === "string") return;
+  const written = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
   let left!: Promise<unknown>;
-  const first = held(async (own) => {
-    await new Promise<void>((written) => {
+  try {
+    await held(async (own) => {
       left = reylo(own).transaction(async (tx: any) => {
-        await tx.run(q.add, { id: 1, name: "undone" }).finally(written);
-        await sleep(30);
+        await tx.run(q.add, { id: 1, name: "undone" });
+        written.resolve();
+        await resume.promise;
         await tx.run(q.add, { id: 2, name: "undone" });
         throw boom;
       });
-      left.catch(() => {});
+      await Promise.race([written.promise, left]);
     });
-  });
-  await sleep(10);
-  await held(async (_, say) => { await say("insert into t (id, name) values (3, 'kept')"); });
+    // Each pool has two connections. The next request can finish while the first is still open.
+    await held(async (_, say) => { await say("insert into t (id, name) values (3, 'kept')"); });
+  } finally {
+    resume.resolve();
+  }
   await assert.rejects(left);
-  await first;
   assert.deepEqual(await rows(), ["kept"]);
   // Its connections are as they were.
   await Promise.all([4, 5].map((id) => held((own) => reylo(own).transaction((tx: any) => tx.run(q.add, { id, name: `n${id}` })))));
@@ -618,6 +622,40 @@ test("pg: a money parameter's locale check cannot carry an insert past rollback"
   }
 });
 
+test("pg: the question a row value's fields are asked by cannot carry an insert past rollback, and a value bound twice is written in their order at both places", { skip: pgLive }, async () => {
+  const own = await named("pg").open(), type = record([field("a", postgresType("text")), field("b", postgresType("text"))], "public.pair");
+  const add = defineQuery<{ p: { a: string; b: string } }, never, "none", "postgres">({
+    dialect: "postgres", sql: "insert into t values (1, ($1::pair).a || ($2::pair).a)", params: ["p", "p"], cardinality: "none",
+    inputs: { p: { type, kind: columnKind(type, "postgres"), nullable: false } }, columns: [], source: "pair.sql",
+  });
+  try {
+    assert.ok(typeof own.held === "function");
+    await own.held(async (client, say) => {
+      await say("create type pair as (b text, a text)");
+      // As a client before pg 8.18, whose status the guard learns by asking.
+      client.getTransactionStatus = undefined;
+      const on = reyloPg(client);
+      await say("begin");
+      const refused = assert.rejects(on.run(add, { p: { a: "A", b: "B" } }), TransactionError);
+      await say("rollback");
+      await refused;
+      assert.deepEqual(await own.rows(), []);
+      // Once the order is known there is no round trip.
+      await say("begin");
+      const sent = on.run(add, { p: { a: "A", b: "B" } });
+      await say("rollback");
+      await sent;
+      assert.deepEqual(await own.rows(), []);
+      assert.deepEqual(add.params, ["p"]);
+      // The pool has asked nothing yet.
+      await reyloPg(own.client).run(add, { p: { a: "A", b: "B" } });
+      assert.deepEqual(await own.rows(), ["AA"]);
+    });
+  } finally {
+    await own.close();
+  }
+});
+
 test("pg: aborting a call while the client is busy stops the insert, not its transaction", { skip: pgLive }, async () => {
   const own = await named("pg").open(), { add } = queries("postgres");
   try {
@@ -728,17 +766,41 @@ test("pg: a connection lost, or closed by a second release(true), while its rele
   const pool = new (driver("pg").Pool)({ connectionString: PG, max: 1 }), outside = driver("postgres")(PG, { max: 1 });
   const pid = defineQuery<{}, { pid: number }, "one", "postgres">({ dialect: "postgres", source: "pid.sql", sql: "select pg_backend_pid() as pid", params: [], columns: [["pid", "int"]], cardinality: "one", readOnly: true } as never);
   try {
-    for (const end of [(_: any, id: number) => outside`select pg_terminate_backend(${id})`, (c: any) => c.release(true)]) {
-      const own = await pool.connect(), on = reyloPg(own), { pid: id } = await on.run(pid);
-      const left = assert.rejects(on.transaction(async (tx: any) => { await tx.run(pid); await sleep(40); await tx.run(pid); }));
-      await sleep(5);
-      own.release();
-      await end(own, id);
-      await left;
+    for (const terminate of [true, false]) {
+      const own = await pool.connect();
+      const entered = Promise.withResolvers<number>(), resume = Promise.withResolvers<void>();
+      const work = reyloPg(own).transaction(async (tx) => {
+        entered.resolve((await tx.run(pid)).pid);
+        await resume.promise;
+        await tx.run(pid);
+      });
+      const id = await Promise.race([entered.promise, work]).finally(() => { own.release(); });
+      // Postgres acknowledges the signal before pg sees the disconnect. Listen for end alone:
+      // an error listener here would hide a missing one on the held client.
+      const closed = new Promise<void>((resolve) => own.once("end", resolve));
+      try {
+        assert.ok(id);
+        assert.equal(pool.idleCount, 0);
+        if (terminate) {
+          assert.ok(own.listenerCount("error") > 0, "nobody listens for a lost connection while release waits");
+          const [row] = await outside`select pg_terminate_backend(${id}) as killed`;
+          assert.equal(row.killed, true);
+        } else {
+          own.release(true);
+          assert.equal(pool.totalCount, 0);
+        }
+        await closed;
+      } finally {
+        resume.resolve();
+      }
+      await assert.rejects(work);
       // An error nobody listens for, and a rejection nobody handles, would each have ended the process by now.
       const next = await pool.connect();
-      assert.notEqual((await reyloPg(next).run(pid)).pid, id);
-      next.release();
+      try {
+        assert.notEqual((await reyloPg(next).run(pid)).pid, id);
+      } finally {
+        next.release();
+      }
     }
   } finally {
     await pool.end();

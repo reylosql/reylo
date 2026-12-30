@@ -460,6 +460,8 @@ test("Postgres: reylo generate exposes enums, domains, keys, FKs, partial indexe
     create table events_2026 partition of events for values from (2026) to (2027);
     create function add_one(x int) returns int language sql as $$ select x + 1 $$;
     create procedure noop_proc() language sql as $$ select 1 $$;
+    create schema prisma; -- Prisma 8's own
+    create table prisma.signatures (space text primary key, core_hash text not null, profile_hash text not null);
     `,
   );
   try {
@@ -479,6 +481,7 @@ test("Postgres: reylo generate exposes enums, domains, keys, FKs, partial indexe
     assert.equal(payload.dialect.name, "postgres");
     assert.equal(payload.schema.default_schema, "public");
     assert.ok(payload.schema.schemas?.includes("pgboss"));
+    assert.ok(!payload.schema.schemas?.includes("prisma"));
     assert.deepEqual(
       payload.schema.tables.map((t) => `${t.schema}.${t.name}`),
       ["pgboss.jobs", "public.events", "public.events_2026", "public.posts", "public.users"],

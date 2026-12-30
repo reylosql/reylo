@@ -8,14 +8,18 @@ import type { MessagePort } from "node:worker_threads";
 import { dirname } from "node:path";
 import { tooling } from "./tooling-loader.ts";
 
-type Request = { path: string; source: string; requireLive: string | undefined; port: MessagePort; done: Int32Array };
+type Request = { path: string; source: string; running: boolean; modes: Record<string, string | undefined>; port: MessagePort; done: Int32Array };
 
-parentPort!.on("message", async ({ path, source, requireLive, port, done }: Request) => {
+// The environment as it was when this thread started, the same object for every file (src/loader.ts, `stillResolved`).
+const started = { ...process.env };
+
+parentPort!.on("message", async ({ path, source, running, modes, port, done }: Request) => {
   let reply: { code: string } | { error: string };
   try {
-    // The worker's environment was copied at startup, before the caller may have required live analysis.
-    const env = requireLive === process.env.REYLO_REQUIRE_LIVE ? process.env : { ...process.env, REYLO_REQUIRE_LIVE: requireLive };
-    reply = { code: (await (await tooling(dirname(path))).sqlModule(path, source, env)).code };
+    // The worker's environment was copied at startup, before the caller may have set or unset either switch.
+    const env = Object.entries(modes).every(([name, value]) => value === started[name]) ? started : { ...started, ...modes };
+    const { runtimeModule, sqlModule } = await tooling(dirname(path));
+    reply = { code: running ? await runtimeModule(path, source, env) : (await sqlModule(path, source, env)).code };
   } catch (e) {
     reply = { error: (e as Error).message };
   }

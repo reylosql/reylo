@@ -1,6 +1,6 @@
 agg_inner.sql: many () -> { id: int4, emails: text(¬NUL)[] } key (id)
 agg_left.sql: many () -> { id: int4, emails: text(¬NUL)?[] } key (id)
-any_param.sql: many (emails: text(¬NUL)?[]) -> { id: int4 } key (id)
+any_param.sql: many (emails: text(¬NUL)[]) -> { id: int4 } key (id)
 appended.sql: many () -> { tagged: text(¬NUL)?[]?, appended: int4?[]?, prepended: int4?[]?, doc: json { a: string?[]? }, literal: text(¬NUL)[] }
 appended_common_type.sql: many () -> { a: int8?[][], b: int8?[][] }
 columns.sql: at_most_one (id: int4) -> { tags: text(¬NUL)?[], scores: int4?[]? }

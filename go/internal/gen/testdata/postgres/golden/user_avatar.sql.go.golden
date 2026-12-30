@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -41,6 +42,8 @@ func (q UserAvatarQuery) Queue(b *pgx.Batch) *Queued[*UserAvatarRow] {
 }
 
 func scanUserAvatarRow(row pgx.CollectableRow) (r UserAvatarRow, err error) {
-	err = row.Scan(&r.Avatar)
+	if err = row.Scan(&r.Avatar); err != nil {
+		err = fmt.Errorf("user_avatar.sql: %w", err)
+	}
 	return
 }

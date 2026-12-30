@@ -60,6 +60,7 @@
 /docs/durable-objects
 /docs/faq
 /docs/fly
+/docs/go
 /docs/hyperdrive
 /docs/inference
 /docs/kubernetes
@@ -94,6 +95,7 @@
 /docs/typedefs
 /docs/typescript
 /docs/typescript/api
+/docs/typescript/codegen
 /docs/typescript/dynamic-queries
 /docs/typescript/inference
 /docs/typescript/observability
@@ -106,6 +108,7 @@
 /durable-objects
 /faq
 /fly
+/go
 /hosted
 /hyperdrive
 /index.md

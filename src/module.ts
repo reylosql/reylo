@@ -19,12 +19,10 @@ export function query<Params, Row, C extends Cardinality, D extends Dialect>(for
   return format === FORMAT ? make<Params, Row, C, D>(q, raw) : outdated(q);
 }
 
-/** For @reylosql/better-auth, whose statements are written as the app runs: `reylo` itself would load the migrations with it. */
-export { defineQuery } from "./query.ts";
-
 // On every database.
 export { castWriter, codedNumbersReader, codedReader, codedWriter, numbersReader, readExactJson, rowsWriter, schemaWriter } from "./pieces.ts";
-export { checkAny, checkArray, checkBoolean, checkBytes, checkClockCast, checkDate, checkDecimal, checkFloat, checkFormats, checkInstant, checkInteger, checkIntegerCast, checkInterval, checkJson, checkLabel, checkPlain, checkSchema, checkText, checkUuid } from "./checks.ts";
+export type { Instance } from "./codecs.ts";
+export { checkAny, checkArray, checkBoolean, checkBytes, checkClockCast, checkDate, checkDecimal, checkFloat, checkFormats, checkInstant, checkInteger, checkIntegerCast, checkInterval, checkJson, checkLabel, checkPlain, checkSchema, checkSet, checkText, checkUuid } from "./checks.ts";
 export { formats as schemaFormats } from "./json-formats.ts";
 export { describes } from "./json-schema.ts";
 export { writeBytes, writeInstant, writeNever, writeWallClock } from "./writers.ts";
@@ -34,6 +32,7 @@ export { codecRuntime } from "./codecs.ts";
 export { readBool, readBytes, readDate, readInt8, readInterval, readJson, readNumber, readTimestamp, readTimestamptz, readVector } from "./values.ts";
 export { arrayReader, arrayWriter, numericWriter, writeDate, writeFloat, writeInterval, writeJsonText, writeTimestamptz } from "./postgres-values.ts";
 export { kindReader, literalWriter, liveRows, moneyCheck, vectorWriter, wholeArrayWriter, writeHstore, writeMoney } from "./postgres-rare.ts";
+export { orderedWriter, rowOrder } from "./row-order.ts";
 
 // MySQL.
 export {

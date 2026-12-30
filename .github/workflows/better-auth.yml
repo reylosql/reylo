@@ -2,20 +2,11 @@
 
 name: better-auth
 
-# @reylosql/better-auth (better-auth/): Better Auth's own adapter tests on a Reylo handle over each driver, but the
-# one Better Auth leaves out on MySQL, then sign-ups through Better Auth itself, then the built package in an app.
-# test.yml calls it with the versions the lockfile holds. Each night it runs on the newest Better Auth, whose adapter
-# and migrations this package builds on.
+# reylo/better-auth (src/better-auth.ts) on every driver: Better Auth's own tests of an adapter, but the one Better
+# Auth leaves out on MySQL, then sign-ups through Better Auth itself (lab/better-auth). test.yml calls it.
 on:
   workflow_call:
-  schedule:
-    - cron: "47 5 * * *"
   workflow_dispatch:
-    inputs:
-      latest:
-        description: Run on the newest Better Auth, as each night does
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -80,15 +71,6 @@ jobs:
             **/package-lock.json
       - run: nub install --frozen-lockfile
       - run: nub install --frozen-lockfile
-        working-directory: better-auth
-      # Better Auth releases a few times a week, and an app may install any of them.
-      - name: Take the newest Better Auth
-        if: github.event_name == 'schedule' || inputs.latest
-        run: |
-          nub add --save-dev better-auth@latest auth@latest @better-auth/test-utils@latest @better-auth/sso@latest
-          nub add @better-auth/kysely-adapter@latest
-        working-directory: better-auth
-      - run: node node_modules/typescript/bin/tsc -p better-auth/tsconfig.json
+        working-directory: lab/better-auth
       - run: nub run test
-        working-directory: better-auth
-      - run: node better-auth/build.ts
+        working-directory: lab/better-auth

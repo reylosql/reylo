@@ -70,7 +70,15 @@ features = [
 
 If a statement reads a type whose feature is off, it fails to compile, and the error says which feature to turn on. A Postgres multirange column or parameter fails to compile too. Cast it with `::text`, or read it as `array(select unnest(col))`. Reylo's crates need Rust 1.94 or later, the oldest sqlx 0.9 builds on.
 
-If several date features are on, macros and codegen pick `jiff` first, then `chrono`, then `time`. To name a type like `jiff::Timestamp` or `uuid::Uuid` yourself, add its crate:
+If your crate's `Cargo.toml` turns on several date features, macros and codegen pick `jiff` first, then `chrono`, then `time`. Other crates in the workspace don't change that, unless your crate has an optional feature that turns on another one. To pick one yourself, set [`rust.codecs`](/docs/configuration#rustcodecs) in `.reylo.yaml`:
+
+```yaml title=".reylo.yaml"
+rust:
+  codecs:
+    dates: chrono
+```
+
+To name a type like `jiff::Timestamp` or `uuid::Uuid` yourself, add its crate:
 
 ```sh
 cargo add jiff@1 uuid@1
@@ -102,7 +110,7 @@ DATABASE_URL=postgres://postgres@localhost:5432/app
 
 The URL's scheme names the database: `postgres://`, `mysql://`, or `sqlite:`. A SQLite path is relative to `.reylo.yaml`, or to the crate if there isn't one. A crate can read [several databases](/docs/configuration#multiple-databases), each from its own folder in `src/`.
 
-Cargo can reuse old types after you change `DATABASE_URL`, `.env`, `REYLO_CONFIG`, or `direct_url` in the project file. After you switch databases, edit the project file, or change the schema by hand, clean the affected package:
+Cargo can reuse old types after you change `DATABASE_URL`, `.env`, or `REYLO_CONFIG`. After you switch databases or change the schema by hand, clean the affected package:
 
 ```sh
 cargo clean -p my-app && cargo check -p my-app
@@ -114,7 +122,13 @@ Use the same profile, target, and target directory for both commands. Match any 
 cargo clean -p my-app --release && cargo build -p my-app --release
 ```
 
-Editing `reylo/schema.sql` or `reylo/reylo.lock` recompiles a crate that uses `reylo::query!` or `#[reylo::sql]`. On its own, `#[reylo::reflect]` doesn't watch those files.
+Editing `.reylo.yaml`, `reylo/schema.sql`, or `reylo/reylo.lock` recompiles a crate that uses Reylo's macros. After you create one of them, clean the package once.
+
+Cargo doesn't watch a `.reylo.yaml` with a database URL written anywhere in it, even in a comment, since the URL can hold a password. Read the whole URL from a variable instead:
+
+```yaml title=".reylo.yaml"
+direct_url: ${DEV_DATABASE_URL}
+```
 
 Builds with Reylo 0.11.1 or earlier may have left credentials in Cargo fingerprints or incremental caches. After you upgrade, run a full `cargo clean` once for each affected build and target directory. Clear old CI build caches too. If anyone who shouldn't have the credentials could read those builds or caches, rotate the credentials.
 
@@ -277,7 +291,7 @@ What `.run()` returns follows the statement's cardinality:
 | Any number | `Vec<Row>` |
 | None: a write with no `returning` | `u64`, the number of rows it changed |
 
-Each column of `Row` has its [Rust type](/docs/typescript/primitives), in an `Option` if it may be null. The struct derives `Debug`, `Clone`, and `PartialEq`. It also derives serde's `Serialize` if every field's type has it. A second row where the cardinality allows one is an error, `reylo::UnexpectedRow`.
+Each column of `Row` has its [Rust type](/docs/typescript/primitives), in an `Option` if it may be null. The struct derives `Debug` and `Clone`. It also derives `PartialEq` and serde's `Serialize` if every field's type has them. A second row where the cardinality allows one is an error, `reylo::UnexpectedRow`.
 
 To read rows into a struct of your own, name it `Row` in the module. Each field takes its column through `Into`. An enum field uses `.cast()`, so its enum needs `#[reylo::reflect]` ([Enums](#enums)):
 
@@ -433,6 +447,8 @@ let row = author_json::Query { id: 1 }.run(&pool).await?.expect("ada");
 let author = row.author.0;
 ```
 
+In a list, the struct for one element takes the singular name, so `posts` holds `Post` structs. If the query already has another `Post`, the element is named after the list instead, as `PostsItem`.
+
 A JSON column with a JSON Schema `CHECK` is typed by what the schema admits, in sqlx's `Json` too:
 
 - An object becomes a struct of its properties. Optional properties use `Option`, and unnamed keys collect into `additional_properties`.
@@ -487,7 +503,7 @@ error[E0560]: struct `Params` has no field named `user_id`
 Offline, the macro looks up your exact SQL in the [cached analyses](/docs/deployment#offline-builds) in `reylo/.cache/`, and prints a warning. It can't tell if your schema changed. If no entry matches, it fails. Which entries it reads depends on your URL (`direct_url` comes before `DATABASE_URL` and `.env`):
 
 - **Reachable database:** The macro reuses a cached entry if the live schema's fingerprint matches, and analyzes the query again if not. Rejected SQL, a bad config, or a login error fails the build, with no fallback to the cache.
-- **No URL set:** The macro tries Postgres, then SQLite, then MySQL, and skips dialects that aren't enabled. For each statement, it reads the newest compatible entry in the first dialect that matches.
+- **No URL set:** The macro tries Postgres, then SQLite, then MySQL, and skips dialects that aren't enabled. For each statement, it reads the newest compatible entry in the first dialect that matches. A cached error counts only if no database accepted the statement.
 - **Unreachable database:** For a server's URL, the macro reads only that database's entries. If a SQLite file is missing, the macro tries that file's entry first, then the newest compatible entry.
 
 To read only `reylo/.cache/`, export `REYLO_OFFLINE=1` or `SQLX_OFFLINE=true`. It works even when `DATABASE_URL` is reachable, so a test job with an empty database compiles offline. Both accept 1 or true in any case:
@@ -586,7 +602,7 @@ Generate again in CI, against its database, and fail when the file changed:
 reylo generate:rust-sqlx --out src/queries.rs && git diff --exit-code
 ```
 
-An edited query fails to compile until the file is written again.
+An edited query fails to compile until the file is written again. After you upgrade Reylo, generate it again too. The code that reads each row is in the file, so that's how you get fixes to it.
 
 ### Build scripts
 

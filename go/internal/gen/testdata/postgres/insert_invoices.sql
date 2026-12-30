@@ -1,0 +1,1 @@
+insert into invoices :invoices::rows(id uuid not null, total numeric(20, 2) not null, discount numeric, due date not null, sent_at timestamp not null, seen_at timestamptz not null, term interval not null, ip inet not null)

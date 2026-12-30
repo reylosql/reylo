@@ -13,8 +13,6 @@
 //   It declares no `bin` and runs no install script: the binary is packed with its execute bit,
 //   which npm, pnpm and Bun keep when they unpack it, and reylo's entry points start it by its path
 //   (src/native.ts).
-// - dist/better-auth: `@reylosql/better-auth`, at reylo's version (better-auth/build.ts), where
-//   better-auth/ is installed. `--binaries`, which the release builds with, needs it.
 //
 //   nub scripts/build.ts                     this machine's engine, built here with cargo
 //   nub scripts/build.ts --binary <file>     this machine's engine, from a binary already built
@@ -249,11 +247,6 @@ for (const [p, from] of binaries) {
   for (const notice of ["NOTICE.md", "LICENSE-APACHE"]) copyFileSync(join(root, "engine", "syntax", notice), join(to, notice));
   console.log(`dist/engine-${p.platform}: package ${name}@${pkg.version}, bin/${relative(join(to, "bin"), file)} ${statSync(file).size} bytes`);
 }
-
-// The packages beside reylo that carry no engine.
-if (existsSync(join(root, "better-auth", "node_modules"))) execFileSync(process.execPath, [join(root, "better-auth", "build.ts")], { stdio: "inherit" });
-else if (args.binaries) throw new Error("better-auth/ is not installed, and --binaries builds every package: run nub install in better-auth/");
-else console.log("dist/better-auth: not built, since better-auth/ is not installed (nub install there)");
 
 // A project that links dist/reylo, as the examples do, finds this machine's engine where an install
 // puts it: npm packs no node_modules, so the link ships nowhere.

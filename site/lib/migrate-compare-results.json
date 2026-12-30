@@ -1,9 +1,9 @@
 {
-  "at": "2026-11-30",
+  "at": "2026-12-28",
   "tools": {
     "reylo": {
       "name": "Reylo Migrate",
-      "version": "0.8.2",
+      "version": "0.13.0",
       "cells": {
         "check": {
           "state": "y"
@@ -140,7 +140,7 @@
     },
     "prisma8": {
       "name": "Prisma 8",
-      "version": "8.0.0-rc.36",
+      "version": "8.0.1",
       "cells": {
         "check": {
           "state": "y"

@@ -538,7 +538,10 @@ Some objects are compared by name only, or not at all. Write their changes by ha
 | Handling | Postgres objects |
 | --- | --- |
 | Name only | Text search configurations and dictionaries, operators, operator classes, operator families, conversions, and user casts |
-| Not diffed | Security labels, text search parsers and templates, custom procedural languages, transforms, access methods, user mappings, and TimescaleDB hypertable metadata |
+| Not diffed | Security labels, text search parsers and templates, custom procedural languages, transforms, access methods, user mappings, TimescaleDB hypertable metadata, and what you add to an extension's tables, such as a policy or an index |
+| Not checked by `status` or `deploy` | Your own tables in an extension's schema, such as `pgmq`. `migrate dev` and `migrate deploy --dry-run` check them |
+
+Tables an extension creates in its own schema are left alone, like a `pgmq` queue. Reylo only diffs one that `schema.sql` or a migration creates.
 
 ## Shadow databases and configuration
 

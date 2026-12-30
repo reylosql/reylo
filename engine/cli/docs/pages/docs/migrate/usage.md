@@ -48,7 +48,7 @@ $ reylo migrate deploy --dry-run
 # when you deploy
 $ reylo migrate deploy
 
-# after: exits 1 unless the database has run every migration
+# after: exits 1 unless the database has run every migration, or 2 if it can't be reached
 $ reylo migrate status
 ```
 
@@ -70,15 +70,23 @@ $ reylo migrate deploy --dry-run -- reylo lint live/queries
     · 20261218191734_rename.sql
 ✓ Running on a temporary database with the schema this deploy leaves:
   reylo lint live/queries
-live/queries/add_user.sql:1:27: column "name" of relation "users" does not exist (42703)
-  insert into users (email, name) values (:email, :name);
-                            ^^^^
-✓ live/queries/all.sql
-live/queries/get_user.sql:1:12: column "name" does not exist (42703)
-  select id, name from users where id = :id;
-             ^^^^
+live/queries/add_user.sql:1:27 - error: column "name" of relation "users" does not exist (42703)
 
-✗ Errors in 2 of 3 statements
+1 insert into users (email, name) values (:email, :name);
+                            ~~~~
+
+✓ live/queries/all.sql
+
+live/queries/get_user.sql:1:12 - error: column "name" does not exist (42703)
+
+1 select id, name from users where id = :id;
+             ~~~~
+
+Found 2 errors in 2 files.
+
+Errors  Files
+     1  live/queries/add_user.sql:1
+     1  live/queries/get_user.sql:1
 ```
 
 It exits 1 on a broken query, including an insert that misses a newly required column. It reads the temporary database, whatever URL the checkout's `.reylo.yaml` has. To undo a deployed migration, revert `reylo/schema.sql` and write a new migration. Don't edit deployed files.
@@ -221,7 +229,7 @@ if !status.is_current() {
 
 A run holds a session, so connect this pool directly, never through a transaction pooler. Neon `-pooler`, Supabase port 6543, Prisma Postgres `pooled.db.prisma.io`, PlanetScale port 6432, and Xata `-pooler` are refused before connecting. If any other transaction pooler keeps the run's database lock, the run fails at the end, and names the `pg_terminate_backend` query that clears it.
 
-The crate compiles again when a migration, the lock, or `reylo/schema.sql` changes. Running `reylo migrate dev` adds each new migration to the lock. If you have no lock, have a build script watch the directory:
+The crate compiles again when a migration, the lock, `reylo/schema.sql`, or `.reylo.yaml` changes. Running `reylo migrate dev` adds each new migration to the lock. If you have no lock, have a build script watch the directory:
 
 `build.rs`:
 
@@ -231,7 +239,7 @@ fn main() {
 }
 ```
 
-Switching `REYLO_CONFIG`, editing the project file, or changing an environment or `.env` variable it reads doesn't recompile `reylo::migrate!()`. After you change `dir`, `migrate.exclude`, or a variable they read, clean the package with the same profile and target. Match any custom build or target directory, including `build.build-dir` or `CARGO_BUILD_BUILD_DIR`:
+Switching `REYLO_CONFIG`, or changing an environment or `.env` variable that `.reylo.yaml` reads, doesn't recompile `reylo::migrate!()`. Neither does editing a `.reylo.yaml` with a database URL written in it. After one of these changes `dir` or `migrate.exclude`, clean the package with the same profile and target. Match any custom build or target directory, including `build.build-dir` or `CARGO_BUILD_BUILD_DIR`:
 
 ```sh
 cargo clean -p my-app --release && cargo build -p my-app --release
@@ -253,7 +261,16 @@ $ reylo migrate history push --url $PROD_URL
 
 Reylo leaves the old tool's history table out of both files and every comparison. Drop it once nothing reads it:
 
-**Prisma Migrate**:
+**Prisma 8**:
+
+```sql
+drop table if exists prisma.config, prisma.contract, prisma.ledger, prisma.signatures;
+
+-- where nothing else is in the prisma schema
+drop schema if exists prisma;
+```
+
+**Prisma 7**:
 
 ```sql
 drop table if exists _prisma_migrations;

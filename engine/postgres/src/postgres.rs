@@ -1040,6 +1040,8 @@ struct Operators {
     acting_attributes: Option<Arc<HashSet<String>>>,
     aggregate_attributes: Option<HashSet<String>>,
     mutable: Arc<HashSet<String>>,
+    /// Whether an unwritten conversion may run a function that is not immutable.
+    mutable_conversions: bool,
 }
 
 /// The session's [`Operators`].
@@ -1048,16 +1050,18 @@ fn set_returning_operators(host: &Host) -> Lazy<Operators> {
     let attributes = host.rows(cardinality::ATTRIBUTE_FUNCTIONS_QUERY, vec![], Scope::Session);
     // A server that refuses the question leaves every operator mutable.
     let mutable = host.rows(cardinality::MUTABLE_OPERATORS_QUERY, vec![], Scope::Session).map(|rows| match rows {
-        Ok(rows) => rows.iter().filter_map(|r| r.first().and_then(as_str).map(String::from)).collect(),
-        Err(_) => infer::postgres_operator_names().into_iter().map(String::from).collect::<HashSet<String>>(),
+        Ok(rows) => (rows.iter().filter_map(|r| r.first().and_then(as_str).map(String::from)).collect(), rows.iter().any(|r| r.first().is_some_and(Value::is_null))),
+        Err(_) => (infer::postgres_operator_names().into_iter().map(String::from).collect::<HashSet<String>>(), true),
     });
     let attributes = attributes?.ok();
+    let (mutable, mutable_conversions) = mutable?;
     Some(Operators {
         set_returning: Arc::new(operators?.unwrap_or_default().iter().filter_map(|r| r.first().and_then(as_str).map(String::from)).collect()),
         attributes: attributes.as_deref().map(|rows| rows.iter().filter(|r| r.get(1).and_then(as_bool) == Some(true)).filter_map(|r| r.first().and_then(as_str).map(String::from)).collect()).map(Arc::new),
         acting_attributes: attributes.as_deref().map(crate::errors::acting_attributes).map(Arc::new),
         aggregate_attributes: attributes.as_deref().map(|rows| rows.iter().filter(|r| r.get(3).and_then(as_bool) != Some(false)).filter_map(|r| r.first().and_then(as_str).map(String::from)).collect()),
-        mutable: Arc::new(mutable?),
+        mutable: Arc::new(mutable),
+        mutable_conversions,
     })
 }
 
@@ -1070,7 +1074,7 @@ fn immutable(host: &Host, parsed: Option<&Parsed>, session: &Session) -> Lazy<in
     let functions = parsed.map(|p| p.functions.as_slice()).unwrap_or(&[]);
     let rows = if functions.is_empty() { Some(Ok(Vec::new())) } else { host.query_each(cardinality::FUNCTIONS_QUERY, functions.iter().map(|f| vec![json!([f])]), Scope::Statement) };
     let operators = session.operators(host)?;
-    let mut immutable = infer::Immutable { mutable_operators: operators.mutable.clone(), field_calls: operators.acting_attributes.clone(), set_returning_fields: operators.attributes.clone(), aggregate_fields: operators.aggregate_attributes.clone(), ..Default::default() };
+    let mut immutable = infer::Immutable { mutable_operators: operators.mutable.clone(), mutable_conversions: operators.mutable_conversions, field_calls: operators.acting_attributes.clone(), set_returning_fields: operators.attributes.clone(), aggregate_fields: operators.aggregate_attributes.clone(), ..Default::default() };
     for row in rows?.unwrap_or_default() {
         let Some(name) = row.first().and_then(as_str) else { continue };
         let flag = |at: usize| row.get(at).and_then(as_bool);
@@ -1587,7 +1591,7 @@ impl<'a> Engine<'a> {
                 let mut noted = written_to[i].iter().map(|(rel, att)| comments.written.get(&(*rel, *att)));
                 let first = noted.next().flatten();
                 let comment = first.filter(|c| noted.all(|other| other == Some(*c))).cloned();
-                Param { nullable, comment, delimiter: registry.delimiter(o), compared: compared.remove(&(i as i32 + 1)), ..Param::new(name.clone(), facts.apply(with_document(with_values(ty, values.as_deref(), registry.holds_strings(o)), document.as_ref()))) }
+                Param { nullable, comment, delimiter: registry.delimiter(o), compared: compared.remove(&(i as i32 + 1)), ..Param::new(name.clone(), strict_items(facts.apply(with_document(with_values(ty, values.as_deref(), registry.holds_strings(o)), document.as_ref())))) }
             })
             .collect();
 
@@ -1718,7 +1722,7 @@ impl<'a> Engine<'a> {
         }
         let registry = self.registry.borrow();
         let columns: Vec<Column> = raw.columns.iter().map(|c| Column { delimiter: registry.delimiter(c.oid), ..Column::new(c.name.clone(), registry.render(c.oid), true) }).collect();
-        let params = lexed.params.iter().zip(&raw.params).map(|(name, &o)| Param { delimiter: registry.delimiter(o), ..Param::new(name.clone(), registry.render(o)) }).collect();
+        let params = lexed.params.iter().zip(&raw.params).map(|(name, &o)| Param { delimiter: registry.delimiter(o), ..Param::new(name.clone(), strict_items(registry.render(o))) }).collect();
         // A CALL returns its OUT parameters' values as one row, and a procedure with none no row.
         let call = crate::stack::view(&rewritten.sql)
             .is_ok_and(|parsed| matches!(parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()), Some(NodeEnum::CallStmt(_))));
@@ -3162,6 +3166,7 @@ impl<'a> Engine<'a> {
             return Some(Checks::default());
         }
         let rows = by_oid(self.host, CHECKS_QUERY, pairs)?;
+        let registry = self.registry.borrow();
         let mut out = Checks::default();
         let mut schemas: HashMap<(u32, i32), Vec<(String, Validators)>> = HashMap::new();
         for row in rows.unwrap_or_default() {
@@ -3170,7 +3175,10 @@ impl<'a> Engine<'a> {
             let types = (row.get(7).and_then(as_u32), row.get(8).and_then(as_u32));
             // An element under a nondeterministic collation may equal a listed string and differ from it.
             let deterministic = row.get(9).and_then(as_bool).unwrap_or(false);
-            if let Some(values) = check_values(text, name, types, trust).or_else(|| deterministic.then(|| check_array_values(text, name, types, trust)).flatten()) {
+            // An array's list is its elements', which no test of the whole array gives: its text is `{a}`.
+            let array = types.1.and_then(|base| registry.get(base)).is_some_and(|t| t.kind == crate::pgtypes::TypeKind::Array);
+            let listed = if array { deterministic.then(|| check_array_values(text, name, types, trust)).flatten() } else { check_values(text, name, types, trust) };
+            if let Some(values) = listed {
                 // Every CHECK holds, so a value is in each one's list.
                 out.values.entry(key).and_modify(|known| known.retain(|v| values.contains(v))).or_insert(values);
             }
@@ -4501,6 +4509,17 @@ fn own_provenance(sql: &str, parsed: Option<&Parsed>, count: usize) -> Vec<bool>
     out
 }
 
+/// A parameter's type, whose array takes no null item, as every frontend types one and `.run()`
+/// checks: a NULL in `= any(:ids)` matches nothing. An array in a member of a row takes them.
+fn strict_items(mut ty: Type) -> Type {
+    let mut at = &mut ty;
+    while let TyKind::Array(a) = &mut at.kind {
+        a.element.nullable = false;
+        at = &mut a.element.ty;
+    }
+    ty
+}
+
 /// Mark the arrays of `described` whose elements a CHECK keeps non-null ([`check_items`]): a bare
 /// read of the column, by its own provenance ([`own_columns`]). After [`Engine::refine`], which
 /// says what the statement's SQL says of an array's elements, and knows nothing of a CHECK.
@@ -4705,7 +4724,7 @@ fn check_documents(text: &str, column: &str) -> Vec<(String, Vec<CheckArg>)> {
     fn uncast<'n>(node: &'n Node, through: &[&str]) -> &'n Node {
         match node.node.as_ref() {
             Some(N::TypeCast(t)) => {
-                let name = t.type_name.as_ref().and_then(|n| crate::jsonshape::last_string(&n.names)).unwrap_or_default();
+                let name = t.type_name.as_ref().and_then(crate::infer::scalar_name).unwrap_or_default();
                 match (through.contains(&name.as_str()), t.arg.as_deref()) {
                     (true, Some(arg)) => uncast(arg, through),
                     _ => node,
@@ -4898,11 +4917,12 @@ fn check_values(text: &str, column: &str, types: (Option<u32>, Option<u32>), tru
     let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
     let Some(N::ResTarget(target)) = select.target_list.first()?.node.as_ref() else { return None };
     /// A cast to a string type that keeps the value whole: one with a length (`varchar(1)`) cuts it,
-    /// so `x::varchar(1) IN ('a', 'b')` lets `'ab'` in.
+    /// so `x::varchar(1) IN ('a', 'b')` lets `'ab'` in, and one to an array reads it, so
+    /// `x::text[]::text = '{a}'` lets `'{ a }'` in.
     fn uncast(node: &syntax::postgres::protobuf::Node) -> &syntax::postgres::protobuf::Node {
         match node.node.as_ref() {
             Some(N::TypeCast(t)) => {
-                let name = t.type_name.as_ref().filter(|n| n.typmods.is_empty()).and_then(|n| crate::jsonshape::last_string(&n.names)).unwrap_or_default();
+                let name = t.type_name.as_ref().filter(|n| n.typmods.is_empty()).and_then(crate::infer::scalar_name).unwrap_or_default();
                 match (["text", "varchar"].contains(&name.as_str()), t.arg.as_deref()) {
                     (true, Some(arg)) => uncast(arg),
                     _ => node,
@@ -4913,12 +4933,15 @@ fn check_values(text: &str, column: &str, types: (Option<u32>, Option<u32>), tru
     }
     // The type a printed operand has: its outermost cast's, where it has one. The server prints a
     // type's name bare only where the name reads as that type, schema-qualified elsewhere.
+    fn named(name: Option<String>) -> Operand {
+        match name.as_deref() {
+            Some("text") => Operand::Is(crate::pgtypes::oid::TEXT),
+            Some("varchar") => Operand::Is(crate::pgtypes::oid::VARCHAR),
+            _ => Operand::Opaque,
+        }
+    }
     let cast_type = |node: &syntax::postgres::protobuf::Node| match node.node.as_ref() {
-        Some(N::TypeCast(t)) => match t.type_name.as_ref().and_then(|n| crate::infer::builtin_name(&n.names)).as_deref() {
-            Some("text") => Some(Operand::Is(crate::pgtypes::oid::TEXT)),
-            Some("varchar") => Some(Operand::Is(crate::pgtypes::oid::VARCHAR)),
-            _ => Some(Operand::Opaque),
-        },
+        Some(N::TypeCast(t)) => Some(named(t.type_name.as_ref().and_then(crate::infer::scalar_name))),
         _ => None,
     };
     // A bare column is of its type, which a domain's CHECK reads as `VALUE` of the base type.
@@ -4973,7 +4996,7 @@ fn check_values(text: &str, column: &str, types: (Option<u32>, Option<u32>), tru
                 if e.kind == AExprKind::AexprOpAny as i32 && (read.is_column)(l) {
                     // The elements are of the array's cast's type, or else of the one they share.
                     let (array, element) = match r.node.as_ref()? {
-                        N::TypeCast(t) => (t.arg.as_deref()?, Some((read.value_type)(r))),
+                        N::TypeCast(t) => (t.arg.as_deref()?, Some(named(t.type_name.as_ref().and_then(|n| crate::infer::builtin_name(&n.names))))),
                         _ => (r, None),
                     };
                     let Some(N::AArrayExpr(a)) = array.node.as_ref() else { return None };
@@ -5189,7 +5212,7 @@ pub fn check_non_finite(text: &str, column: &str, types: (Option<u32>, Option<u3
         }
     }
     fn number_type(cast: &syntax::postgres::protobuf::TypeCast) -> Option<u32> {
-        match crate::infer::builtin_name(&cast.type_name.as_ref()?.names)?.as_str() {
+        match crate::infer::scalar_name(cast.type_name.as_ref()?)?.as_str() {
             "numeric" => Some(oid::NUMERIC),
             "float8" => Some(oid::FLOAT8),
             "float4" => Some(oid::FLOAT4),
@@ -5333,7 +5356,7 @@ pub fn check_facts(text: &str, column: &str, types: (Option<u32>, Option<u32>), 
         if !name.typmods.is_empty() {
             return None;
         }
-        match crate::infer::builtin_name(&name.names)?.as_str() {
+        match crate::infer::scalar_name(name)?.as_str() {
             "numeric" => Some(oid::NUMERIC),
             "float8" => Some(oid::FLOAT8),
             "float4" => Some(oid::FLOAT4),
@@ -5440,14 +5463,14 @@ pub fn check_facts(text: &str, column: &str, types: (Option<u32>, Option<u32>), 
             return None;
         }
         match node.node.as_ref()? {
-            N::TypeCast(t) if crate::infer::builtin_name(&t.type_name.as_ref()?.names).as_deref() == Some("text") => bare(t.arg.as_deref()?).map(|_| Operand::Is(oid::TEXT)),
+            N::TypeCast(t) if crate::infer::scalar_name(t.type_name.as_ref()?).as_deref() == Some("text") => bare(t.arg.as_deref()?).map(|_| Operand::Is(oid::TEXT)),
             _ => bare(node),
         }
     };
     // A string constant and its type, a bare string's being the other operand's.
     fn string_constant(node: &Node) -> Option<(String, Operand)> {
         match node.node.as_ref()? {
-            N::TypeCast(t) if crate::infer::builtin_name(&t.type_name.as_ref()?.names).as_deref() == Some("text") => Some((string_constant(t.arg.as_deref()?)?.0, Operand::Is(oid::TEXT))),
+            N::TypeCast(t) if crate::infer::scalar_name(t.type_name.as_ref()?).as_deref() == Some("text") => Some((string_constant(t.arg.as_deref()?)?.0, Operand::Is(oid::TEXT))),
             N::AConst(c) => match c.val.as_ref()? {
                 Val::Sval(s) => Some((s.sval.clone(), Operand::Unknown)),
                 _ => None,
@@ -6790,6 +6813,8 @@ mod tests {
         assert_eq!(check_values("status IS NULL OR status = ANY (ARRAY['a'::text, 'b'::text])", "status"), list(&["a", "b"]));
         assert_eq!(check_values("status = ANY (ARRAY['a'::text, 'b'::text]) AND length(status) > 0", "status"), list(&["a", "b"]));
         assert_eq!(check_values("status = 'active'::text", "status"), list(&["active"]));
+        // A cast to an array reads the text, `{ a }` as `{a}`, so the text compared is not the column's.
+        assert_eq!(check_values("labels::text[]::text = '{a}'::text", "labels"), None);
         // A NULL in the list lets any value pass (`'z' = NULL` is NULL, and a CHECK passes on NULL).
         assert_eq!(check_values("status = ANY (ARRAY['a'::text, NULL::text])", "status"), None);
         for other in [
@@ -7222,7 +7247,7 @@ mod tests {
         };
         // Written whole and bare, by an INSERT's VALUES, the SELECT that feeds an INSERT, and an
         // UPDATE's SET: the column's modifier, an array's for its elements.
-        let modified = "name: varchar(≤20, ¬NUL), price: numeric(10,2), tags: varchar(≤8, ¬NUL)?[]";
+        let modified = "name: varchar(≤20, ¬NUL), price: numeric(10,2), tags: varchar(≤8, ¬NUL)[]";
         assert_eq!(shown("INSERT INTO items (name, price, tags) VALUES (:name, :price, :tags)", &[1043, 1700, 1015]), modified);
         assert_eq!(shown("INSERT INTO items (name, price, tags) SELECT :name, :price, :tags", &[1043, 1700, 1015]), modified);
         assert_eq!(shown("UPDATE items SET name = :name, price = :price, tags = :tags WHERE id = :id", &[1043, 1700, 1015, 23]), format!("{modified}, id: int4"));

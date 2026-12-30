@@ -10,12 +10,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"go/build"
 	"go/parser"
 	"go/token"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -93,7 +95,7 @@ func Main(name string, args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
-	written, failedDirs := 0, 0
+	proj, written, failedDirs := newProjects(), 0, 0
 	for _, d := range dirs {
 		// A directory whose .sql files are all gone keeps nothing this generator wrote for them.
 		outs := map[string][]byte{}
@@ -103,7 +105,11 @@ func Main(name string, args []string, stdout, stderr io.Writer) int {
 			for _, f := range d.files {
 				ds = append(ds, descs[f])
 			}
-			if outs, err = Generate(t, d.name, d.files, ds); err == nil {
+			var codecs Codecs
+			if codecs, err = proj.codecs(d.path); err == nil {
+				outs, err = Generate(t, codecs, d.name, d.files, ds)
+			}
+			if err == nil {
 				err = foreign(d.path, outs)
 			}
 		}
@@ -129,13 +135,18 @@ func Main(name string, args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// Generate writes one package's files from its statements' descriptors, keyed by file name.
-func Generate(t target, pkgName string, files []string, descs []Descriptor) (map[string][]byte, error) {
+// Generate writes one package's files from its statements' descriptors, keyed by file name, with the
+// Go types its project's file names.
+func Generate(t target, codecs Codecs, pkgName string, files []string, descs []Descriptor) (map[string][]byte, error) {
+	if err := codecs.check(t); err != nil {
+		return nil, err
+	}
 	p := newPkg(pkgName, t)
+	p.codecs = codecs
 	outs := map[string][]byte{}
 	var errs []error
-	// Every statement's own names first, so that a type nested in one statement's row gives way to
-	// another statement's Query or Row rather than taking its name.
+	// Every statement's own names first, then the database's enums, so that a type nested in one
+	// statement's row, or a constant of its values, gives way to them rather than taking their names.
 	var queries []query
 	for i, path := range files {
 		d := descs[i]
@@ -146,12 +157,27 @@ func Generate(t target, pkgName string, files []string, descs []Descriptor) (map
 		if p.dialect == "" {
 			p.dialect = d.Dialect.Name
 		}
+		if p.dialect == "sqlite" {
+			readDeclared(d.Params, true)
+			if d.Result != nil {
+				readDeclared(d.Result.Columns, false)
+			}
+		}
 		q := query{source: filepath.Base(path), name: exported(strings.TrimSuffix(filepath.Base(path), ".sql")), desc: d}
 		if err := q.declare(p); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", path, err))
 			continue
 		}
 		queries = append(queries, q)
+		for _, table := range d.Capabilities.Tables {
+			p.tables[table] = true
+		}
+	}
+	for _, q := range queries {
+		p.reserveNames(q.desc.Params)
+		if q.desc.Result != nil {
+			p.reserveNames(q.desc.Result.Columns)
+		}
 	}
 	for _, q := range queries {
 		src, err := emitQuery(p, q)
@@ -159,7 +185,7 @@ func Generate(t target, pkgName string, files []string, descs []Descriptor) (map
 			errs = append(errs, fmt.Errorf("%s: %w", filepath.Join(filepath.Dir(files[0]), q.source), err))
 			continue
 		}
-		outs[q.source+".go"] = src
+		outs[goFile(q.source)] = src
 	}
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)
@@ -170,6 +196,20 @@ func Generate(t target, pkgName string, files []string, descs []Descriptor) (map
 	}
 	outs["reylo.go"] = shared
 	return outs, nil
+}
+
+// goFile is the name of the file a statement's code is written to. Go takes a system's or a processor's
+// name at the end of a file's, before its first dot, for the only one to build it on, as it would
+// maintenance_windows.sql.go's, which an underscore after it prevents.
+func goFile(source string) string {
+	none := build.Context{GOOS: "none", GOARCH: "none", OpenFile: func(string) (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader("package p")), nil
+	}}
+	name := source + ".go"
+	if built, err := none.MatchFile("", name); err == nil && !built {
+		name = strings.Replace(name, ".", "_.", 1)
+	}
+	return name
 }
 
 type dir struct {
@@ -184,6 +224,10 @@ type dir struct {
 func inputs(args []string) ([]*dir, error) {
 	if len(args) == 0 {
 		args = []string{"."}
+	}
+	identity, err := pathIdentity()
+	if err != nil {
+		return nil, err
 	}
 	byPath := map[string]*dir{}
 	proj := newProjects()
@@ -201,7 +245,8 @@ func inputs(args []string) ([]*dir, error) {
 		}
 		d := &dir{path: path}
 		for _, e := range entries {
-			if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			// Go builds no file whose name starts with an underscore or a dot.
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") && !strings.HasPrefix(e.Name(), "_") && !strings.HasPrefix(e.Name(), ".") {
 				d.files = append(d.files, filepath.Join(path, e.Name()))
 			}
 		}
@@ -292,12 +337,37 @@ func inputs(args []string) ([]*dir, error) {
 	return dirs, nil
 }
 
-// identity is the directory path names, as one string however it is written.
-func identity(path string) string {
-	if abs, err := filepath.Abs(path); err == nil {
-		return abs
+// pathIdentity keys both the packages we ask for and the files the engine prints. Getwd can
+// return a link from PWD, whose parent need not be where the engine reads "..". Resolve just
+// the working directory, not links in the paths the engine was given.
+func pathIdentity() (func(string) string, error) {
+	pwd, err := os.Getwd()
+	if err != nil {
+		return nil, err
 	}
-	return filepath.Clean(path)
+	cwd, err := filepath.EvalSymlinks(pwd)
+	if err != nil {
+		cwd = pwd
+	}
+	return func(path string) string {
+		// Windows doesn't use PWD. Let the OS resolve paths rooted on the current drive.
+		if runtime.GOOS == "windows" {
+			if abs, err := filepath.Abs(path); err == nil {
+				return abs
+			}
+			return filepath.Clean(path)
+		}
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(cwd, path)
+		}
+		// A relative path can lead back through PWD too, as in ../current/db.
+		if pwd != cwd {
+			if rel, err := filepath.Rel(pwd, path); err == nil && filepath.IsLocal(rel) {
+				return filepath.Join(cwd, rel)
+			}
+		}
+		return filepath.Clean(path)
+	}, nil
 }
 
 // packageOf is the package the directory's own Go files declare, else its name as a package name.
@@ -333,9 +403,17 @@ func generated(path string) bool {
 	return strings.HasPrefix(line, header)
 }
 
-// parse reads the engine's output, one descriptor per line, naming the file of each. A run of one
-// file prints no file name, so it is that one.
+// parse keys each descriptor by the path requested: the engine prints paths under the working
+// directory relatively and others absolutely. A run of one file prints no file name.
 func parse(out []byte, files []string) (map[string]Descriptor, error) {
+	identity, err := pathIdentity()
+	if err != nil {
+		return nil, err
+	}
+	requested := make(map[string]string, len(files))
+	for _, f := range files {
+		requested[identity(f)] = f
+	}
 	descs := map[string]Descriptor{}
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	sc.Buffer(make([]byte, 1<<20), 1<<30)
@@ -351,7 +429,11 @@ func parse(out []byte, files []string) (map[string]Descriptor, error) {
 		if d.File == "" && len(files) == 1 {
 			d.File = files[0]
 		}
-		descs[filepath.Clean(d.File)] = d
+		f, ok := requested[identity(d.File)]
+		if !ok {
+			return nil, fmt.Errorf("the engine printed an unexpected file: %s", d.File)
+		}
+		descs[f] = d
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err

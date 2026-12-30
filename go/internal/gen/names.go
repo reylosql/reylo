@@ -92,18 +92,30 @@ func unexported(s string) string {
 	return string(rs)
 }
 
+// plurals holds how many letters a plural drops where its ending alone doesn't tell: movies is movie,
+// not movy. The Rust generator holds the same words (rust/reylo-build/src/names.rs).
+var plurals = []struct {
+	word string
+	drop int
+}{
+	{"movies", 1}, {"cookies", 1}, {"calories", 1}, {"caches", 1}, {"statuses", 2}, {"aliases", 2},
+	{"bonuses", 2}, {"quizzes", 3}, {"series", 0}, {"species", 0}, {"news", 0},
+}
+
 // singular names one element of a list: posts is post, addresses is address, entries is entry,
-// statuses is status. A word that is its own plural, series or species, stays as written.
+// sizes is size. A name ending in ss, us or is, a short one, and a word that is its own plural,
+// series or species, stay as written.
 func singular(s string) string {
 	l := strings.ToLower(s)
+	for _, p := range plurals {
+		if strings.HasSuffix(l, p.word) {
+			return s[:len(s)-p.drop]
+		}
+	}
 	switch {
-	case strings.HasSuffix(l, "series"), strings.HasSuffix(l, "species"):
-		return s
-	case strings.HasSuffix(l, "statuses"):
-		return s[:len(s)-2]
 	case strings.HasSuffix(l, "ies") && len(l) > 4:
 		return s[:len(s)-3] + "y"
-	case strings.HasSuffix(l, "sses"), strings.HasSuffix(l, "xes"), strings.HasSuffix(l, "ches"), strings.HasSuffix(l, "shes"), strings.HasSuffix(l, "zes"):
+	case strings.HasSuffix(l, "sses"), strings.HasSuffix(l, "xes"), strings.HasSuffix(l, "ches"), strings.HasSuffix(l, "shes"), strings.HasSuffix(l, "zzes"):
 		return s[:len(s)-2]
 	case strings.HasSuffix(l, "s") && !strings.HasSuffix(l, "ss") && !strings.HasSuffix(l, "us") && !strings.HasSuffix(l, "is") && len(l) > 3:
 		return s[:len(s)-1]
@@ -111,7 +123,7 @@ func singular(s string) string {
 	return s
 }
 
-// packageName is a directory's name as a Go package name: lowercase letters and digits.
+// packageName is a directory's name as a Go package name: lowercase letters and digits, and no keyword.
 func packageName(dir string) string {
 	var b strings.Builder
 	for _, r := range strings.ToLower(dir) {
@@ -120,7 +132,7 @@ func packageName(dir string) string {
 		}
 	}
 	name := b.String()
-	if name == "" || unicode.IsDigit([]rune(name)[0]) {
+	if name == "" || unicode.IsDigit([]rune(name)[0]) || token.IsKeyword(name) {
 		name = "queries" + name
 	}
 	return name

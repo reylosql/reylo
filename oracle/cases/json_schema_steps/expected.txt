@@ -1,4 +1,5 @@
 arrows.sql: many () -> { first_kind: text(¬NUL, 'open' | 'closed'), last_id: jsonb integer, second_kind: text(¬NUL, 'open' | 'closed')?, count: jsonb integer, last: text(¬NUL), before_last: jsonb integer | 'a' | 'b' | string?, not_index: jsonb?, zero_key: jsonb integer }
+cut_key.sql: many () -> { k: jsonb?, n: text(¬NUL)?, p: jsonb?, whole: jsonb 'open' | 'closed' }
 functions.sql: many () -> { kind: text(¬NUL, 'open' | 'closed'), last: jsonb integer | boolean, raw_kind: text(¬NUL, 'open' | 'closed'), raw_first: json string | integer, row: jsonb integer[] }
 in_constructor.sql: many () -> { o: jsonb { kind: 'open' | 'closed', cell: integer, last: string } }
 paths.sql: many () -> { kind: text(¬NUL, 'open' | 'closed'), cell: jsonb integer, flag: jsonb boolean?, minus: jsonb boolean?, first: jsonb integer, count: jsonb integer, nothing: jsonb? }

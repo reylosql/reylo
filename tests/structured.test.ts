@@ -30,6 +30,14 @@ function project(driver?: string): string {
   return root;
 }
 
+/** A project whose file is `config`, with the packages js.codecs' libraries come in beside it. */
+function memberProject(config: string, driver: string): string {
+  const root = project(driver);
+  writeFileSync(join(root, ".reylo.yaml"), config);
+  for (const name of ["decimal.js", "ip-address"]) symlinkSync(join(import.meta.dirname, "..", "node_modules", name), join(root, "node_modules", name));
+  return root;
+}
+
 /** The module a build step writes for `sql`, imported. */
 async function built(root: string, url: string, name: string, sql: string) {
   const file = join(root, `${name}.sql`);
@@ -879,6 +887,99 @@ test("MySQL: a rows read picks an ENUM's label in the database's collation", { s
   } finally {
     await closeSessions();
     await my.drop();
+  }
+});
+
+/** Every `js.codecs` family that gives a class no package has to be installed for, and the project file that sets each. */
+const CODED = "js:\n  codecs:\n    bytes: string\n    date: Temporal.PlainDate\n    time: Temporal.PlainTime\n    datetime: Temporal.PlainDateTime\n    duration: Temporal.Duration\n    set: Array\n    vector: TypedArray\n    geometry: GeoJSON\n    decimal: decimal.js\n    inet: ip-address\n";
+
+/** A row of `from` read as the project's types and written back to `into` as the members of a `row(…)` and of a `rows(…)`, each column of `types` one. */
+async function backIn(root: string, url: string, client: unknown, types: Record<string, string>) {
+  const names = Object.keys(types), list = names.join(", "), columns = names.map((name) => `${name} ${types[name]} not null`).join(", ");
+  const id = `t${names.length}_${Math.random().toString(36).slice(2, 8)}`;
+  const read = await built(root, url, `${id}_read`, `select ${list} from source`);
+  const [row] = await on(client).run(read) as object[];
+  for (const [how, value] of [["row", row], ["rows", [row]]] as const) {
+    await on(client).run(await built(root, url, `${id}_${how}`, `insert into target (${list}) select ${list} from :r::${how}(${columns}) as r`), { r: value });
+    await on(client).run(await built(root, url, `${id}_${how}_insert`, `insert into target :r::${how}(${columns})`), { r: value });
+  }
+}
+
+test("Postgres: each type's value goes back in as a member as `.run()` returned it, by default and under js.codecs", { skip: pgLive, timeout: 120_000 }, async () => {
+  const own = await postgresDatabase("reylo_member_types");
+  const [vector] = await own.sql`select 1 from pg_available_extensions where name = 'vector'`;
+  const values: Record<string, string> = {
+    bool: "true", int2: "2", int4: "3", int8: "9007199254740993", float4: "1.5", float8: "2.25", numeric: "12345678901234567890.0123", money: "1234.5", text: "'a,\"b\"'", '"char"': "'c'", uuid: "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'",
+    bytea: "'\\x00ff10'", date: "'2026-02-03'", time: "'10:00:00.123456'", timetz: "'10:00:00+02'", timestamp: "'2026-02-03 04:05:06.123456'", timestamptz: "'2026-02-03 04:05:06.123456+00'", interval: "'1 mon 2 days 03:04:05.5'",
+    inet: "'10.1.2.3/16'", cidr: "'2001:db8::/32'", macaddr: "'08:00:2b:01:02:03'", "bit(3)": "'101'", varbit: "'1'", xml: "'<a/>'", jsonb: `'{"a": 1}'`, point: "'(1,2)'", box: "'(3,4),(1,2)'", numrange: "'[1.5,2.5)'", tstzmultirange: "'{[2026-01-01 00:00+00,2026-02-01 00:00+00)}'", tsvector: "'a b'", oid: "7",
+    "inet[]": "'{10.0.0.1/8,NULL}'", "numeric[]": "'{1.5,NULL}'", "bytea[]": `'{"\\\\x00ff"}'`, "timestamptz[]": "'{2026-02-03 04:05:06+00}'", mood: "'ok'", price: "1.5", pair: `row(1.5, '2026-01-01 00:00+00', '10.0.0.1/8')`,
+    ...(vector ? { "vector(3)": "'[0.1,1.5,-2]'", "halfvec(2)": "'[0.1,2]'" } : {}),
+  };
+  const types = Object.fromEntries(Object.keys(values).map((type, i) => [`c${i}`, type]));
+  const table = (name: string) => `create table ${name} (${Object.entries(types).map(([name, type]) => `${name} ${type} not null`).join(", ")})`;
+  try {
+    await own.sql.unsafe(`${vector ? "create extension vector;" : ""} create type mood as enum ('ok', 'sad'); create domain price as numeric check (value > 0); create type pair as (n numeric, at timestamptz, ip inet); ${table("source")}; ${table("target")}; insert into source values (${Object.values(values).join(", ")})`).simple();
+    for (const config of ["", CODED]) {
+      await backIn(memberProject(config, "postgres"), own.url, own.sql, types);
+      const stored = await own.sql`select to_jsonb(t) = to_jsonb(s) as same from target t, source s`;
+      assert.deepEqual({ config, stored: plain(stored) }, { config, stored: Array(4).fill({ same: true }) });
+      await own.sql`delete from target`;
+    }
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("MySQL: each type's value goes back in as a member as `.run()` returned it, by default and under js.codecs", { skip: mysqlLive, timeout: 120_000 }, async () => {
+  const own = await mysqlDatabase("reylo_member_types");
+  // VECTOR came with MySQL 9.
+  const [{ v }] = (await own.rows("select version() as v")) as [{ v: string }];
+  const values: Record<string, string> = {
+    "tinyint(1)": "1", int: "3", bigint: "9007199254740993", double: "2.25", "decimal(30,10)": "'12345678901234567890.0123456789'", "varchar(8)": "'a,b'", "varbinary(8)": "0x00ff10", "varchar(6) character set binary": "0x00ffaa", blob: "0x00ff", "bit(12)": "b'101010101010'",
+    date: "'2026-02-03'", "datetime(6)": "'2026-02-03 04:05:06.123456'", "time(6)": "'-26:04:05.5'", "enum('x','y')": "'y'", "set('a','b','c')": "'c,a'", json: `'{"a": 1}'`, point: "st_srid(point(1,2),4326)", geometry: "point(1,2)",
+    ...(Number.parseInt(v) >= 9 ? { "vector(3)": "to_vector('[0.1,1.5,-2]')" } : {}),
+  };
+  const types = Object.fromEntries(Object.keys(values).map((type, i) => [`c${i}`, type]));
+  const table = (name: string) => `create table ${name} (${Object.entries(types).map(([name, type]) => `${name} ${type} not null`).join(", ")})`;
+  try {
+    for (const sql of [table("source"), table("target"), `insert into source values (${Object.values(values).join(", ")})`]) await own.db.query(sql);
+    const text = Object.entries(types).map(([name, type]) => (type === "json" ? `cast(${name} as char) as ${name}` : `hex(${name}) as ${name}`)).join(", ");
+    const [source] = await own.rows(`select ${text} from source`);
+    for (const config of ["", CODED]) {
+      await backIn(memberProject(config, "mysql2"), own.url, own.db, types);
+      assert.deepEqual({ config, stored: await own.rows(`select ${text} from target`) }, { config, stored: Array(4).fill(source) });
+      await own.db.query("delete from target");
+    }
+    const root = memberProject("", "mysql2");
+    // ON DUPLICATE KEY UPDATE reads each member as its column does, and a member left out or null is NULL.
+    const vec = Number.parseInt(v) >= 9;
+    await own.db.query(`create table kept (id int primary key, bits bit(12), at point, tags set('a','b'), var varbinary(8), pad binary(3), big blob, txt varchar(8) character set binary${vec ? ", emb vector(3)" : ""})`);
+    const columns = `id int not null, bits bit(12), at point, tags set('a','b'), var varbinary(8), pad binary(3), big blob, txt varchar(8) character set binary${vec ? ", emb vector(3)" : ""}`;
+    const upsert = await built(root, own.url, "upsert", `insert into kept :r::rows(${columns}) as n on duplicate key update bits = n.bits, at = n.at, tags = n.tags, var = n.var, pad = n.pad, big = n.big, txt = n.txt${vec ? ", emb = n.emb" : ""}`);
+    const point = (x: number) => { const bytes = new Uint8Array(25), at = new DataView(bytes.buffer); bytes[4] = 1; bytes[5] = 1; at.setFloat64(9, x, true); at.setFloat64(17, 2, true); return bytes; };
+    const given = (id: number, x: number) => ({ id, bits: Uint8Array.of(0x0a, 0xa0 + x), at: point(x), tags: new Set(["b"]), var: Uint8Array.of(0, 255, x), pad: Uint8Array.of(x, 0, 1), big: new Uint8Array(), txt: Uint8Array.of(0xaa), ...(vec ? { emb: [x, 0.5, -1] } : {}) });
+    await on(own.db).run(upsert, { r: [given(1, 1), given(2, 2)] });
+    await on(own.db).run(upsert, { r: [given(1, 7), { ...given(2, 2), bits: null, at: null, tags: null, var: null, pad: null, big: null, txt: null, ...(vec ? { emb: null } : {}) }] });
+    const kept = await own.rows(`select id, hex(bits) as bits, st_astext(at) as at, cast(tags as char) as tags, hex(var) as var, hex(pad) as pad, hex(big) as big, hex(txt) as txt${vec ? ", vector_to_string(emb) as emb" : ""} from kept order by id`);
+    assert.deepEqual(kept, [{ id: 1, bits: "AA7", at: "POINT(7 2)", tags: "b", var: "00FF07", pad: "070001", big: "", txt: "AA", ...(vec ? { emb: "[7.00000e+00,5.00000e-01,-1.00000e+00]" } : {}) }, { id: 2, bits: null, at: null, tags: null, var: null, pad: null, big: null, txt: null, ...(vec ? { emb: null } : {}) }]);
+    // A vector longer than its member stores no row, whatever its place, its write's mode and the language that sent it: the statement refuses what TypeScript's own check would.
+    if (vec) {
+      await own.db.query("create table long_ones (id int primary key, emb vector(3))");
+      const rows = [{ id: 1, emb: [1, 2, 3] }, { id: 2, emb: [4, 5, 6, 7] }];
+      for (const [name, how, value] of [["rows", "rows", rows], ["row", "row", rows[1]]] as const) {
+        const { sql } = await built(root, own.url, `long_${name}`, `insert ignore into long_ones :r::${how}(id int not null, emb vector(3))`);
+        await assert.rejects(own.db.execute(sql, [JSON.stringify(value)]), /longer than vector\(3\)/);
+        assert.deepEqual(await own.rows("select id from long_ones"), [], how);
+      }
+    }
+    // A label the SET doesn't list is refused: MySQL leaves it out, and only a strict insert says so.
+    const insert = await built(root, own.url, "labels", "select r.s from :r::rows(s set('a','b')) as r");
+    assert.deepEqual(plain(await on(own.db).run(insert, { r: [{ s: "b,a" }, { s: new Set() }] })), [{ s: "a,b" }, { s: "" }]);
+    await assert.rejects(async () => on(own.db).run(insert, { r: [{ s: new Set(["a", "z"]) }] }), /row 1: "s" is set\('a','b'\), whose labels don't include "z"/);
+  } finally {
+    await closeSessions();
+    await own.drop();
   }
 });
 

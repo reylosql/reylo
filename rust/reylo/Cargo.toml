@@ -69,10 +69,12 @@ migrate = ["dep:reylo-migrate", "dep:reylo-macros"]
 postgres = ["sqlx?/postgres", "sqlx08?/postgres", "reylo-macros?/postgres"]
 sqlite = ["sqlx?/sqlite", "reylo-macros?/sqlite"]
 mysql = ["sqlx?/mysql", "sqlx08?/mysql", "reylo-macros?/mysql"]
-# Jiff uses time's sqlx codecs internally, but takes precedence over chrono and time in generated code.
+# jiff takes precedence over chrono, and chrono over time, in generated code. Its values go through the
+# codecs of time's, `_time`, which it turns on without telling the macros that the crate asked for time.
 chrono = ["dep:chrono", "sqlx?/chrono", "reylo-macros?/chrono"]
-time = ["dep:time", "sqlx?/time", "reylo-macros?/time"]
-jiff = ["dep:jiff", "time", "reylo-macros?/jiff"]
+time = ["_time", "reylo-macros?/time"]
+jiff = ["dep:jiff", "_time", "reylo-macros?/jiff"]
+_time = ["dep:time", "sqlx?/time"]
 uuid = ["dep:uuid", "sqlx?/uuid", "reylo-macros?/uuid"]
 rust_decimal = ["dep:rust_decimal", "sqlx?/rust_decimal", "sqlx08?/rust_decimal", "reylo-macros?/rust_decimal"]
 bigdecimal = ["dep:bigdecimal", "sqlx?/bigdecimal", "sqlx08?/bigdecimal", "reylo-macros?/bigdecimal"]

@@ -6,12 +6,15 @@
 //   are, `<base>/<tag>/<asset>`, which stands in for them (a URL also serves `<base>/releases.json`,
 //   in the shape of GitHub's API, and a directory lists its tags as subdirectories);
 // - the checkout's own build, target/playground/postgres/, which engine/build.sh writes;
+// - site/playground-engine.json, where it names the root package.json's version: an engine built after
+//   that release, with a fix to the playground alone, as its URL and its SHA-256. A release's assets
+//   can't be replaced. The next version ends it, since the file names one;
 // - the GitHub release of the root package.json's version, whose asset reylo-playground-postgres.tar.gz
 //   release.yml attaches beside the binaries. A version with no such release (a preview of
 //   unreleased work) takes the newest release that has one, and says which.
 //
-// A release's tarball is checked against the SHA256SUMS of the same release before anything is
-// unpacked, holds only `engine.js` and `engine.core*.wasm`, and is unpacked into a directory of its
+// A release's tarball is checked against the SHA256SUMS of the same release, and a patched one against
+// its own SHA-256, before anything is unpacked. It holds only `engine.js` and `engine.core*.wasm`, and is unpacked into a directory of its
 // own first. What .playground/ holds is named in its `source` file, so a release already fetched is
 // not fetched again; a release that cannot be reached, where .playground/ already holds an engine,
 // leaves it as it is, with a warning, so the dev server starts offline.
@@ -28,6 +31,7 @@ const out = engineDir(site);
 const REPOSITORY = 'reylosql/reylo';
 const ASSET = 'reylo-playground-postgres.tar.gz';
 const SUMS = 'SHA256SUMS';
+const PATCH = path.join(site, 'playground-engine.json');
 const BUILT = path.join(root, 'target', 'playground', 'postgres');
 const FILE = /^(?:engine\.js|engine\.core\d*\.wasm)$/;
 
@@ -162,14 +166,19 @@ function standIn(base: string): Releases {
   };
 }
 
-/** The tarball's files, refused unless SHA256SUMS of the same release names its hash and it holds only the engine's files. */
-async function unpack(releases: Releases, tag: string, tarball: Uint8Array): Promise<string> {
+/** A release's files, refused unless SHA256SUMS of the same release names the tarball's hash. */
+async function unpackRelease(releases: Releases, tag: string, tarball: Uint8Array): Promise<string> {
   const sums = await releases.asset(tag, SUMS);
   if (!sums) throw new Error(`${releases.name}: ${tag} has ${ASSET} and no ${SUMS} to check it against`);
   const line = new TextDecoder().decode(sums).split('\n').map((l) => l.trim().split(/\s+\*?/)).find((parts) => parts[1] === ASSET);
   if (!line) throw new Error(`${releases.name}: ${tag}'s ${SUMS} names no ${ASSET}`);
+  return unpack(`${releases.name}: ${tag}'s ${ASSET}`, tarball, line[0]!);
+}
+
+/** The tarball's files, refused unless it has the SHA-256 `expected` and holds only the engine's files. */
+function unpack(what: string, tarball: Uint8Array, expected: string): string {
   const actual = sha256(tarball);
-  if (line[0] !== actual) throw new Error(`${releases.name}: ${tag}'s ${ASSET} has the SHA-256 ${actual}, and its ${SUMS} says ${line[0]}`);
+  if (expected !== actual) throw new Error(`${what} has the SHA-256 ${actual}, not ${expected}`);
   const temp = mkdtempSync(path.join(tmpdir(), 'reylo-playground-'));
   const archive = path.join(temp, ASSET);
   const files = path.join(temp, 'files');
@@ -177,13 +186,35 @@ async function unpack(releases: Releases, tag: string, tarball: Uint8Array): Pro
   mkdirSync(files);
   const names = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' }).split('\n').filter(Boolean).map((n) => n.replace(/^\.\//, '')).filter((n) => n !== '' && n !== '.');
   const stray = names.filter((n) => !FILE.test(n));
-  if (stray.length) throw new Error(`${releases.name}: ${tag}'s ${ASSET} holds ${stray.join(', ')}, beside the engine's files`);
+  if (stray.length) throw new Error(`${what} holds ${stray.join(', ')}, beside the engine's files`);
   execFileSync('tar', ['-xzf', archive, '-C', files]);
   for (const name of readdirSync(files)) {
-    if (!FILE.test(name) || !lstatSync(path.join(files, name)).isFile()) throw new Error(`${releases.name}: ${tag}'s ${ASSET} unpacked ${name}, which is not one of the engine's files`);
+    if (!FILE.test(name) || !lstatSync(path.join(files, name)).isFile()) throw new Error(`${what} unpacked ${name}, which is not one of the engine's files`);
   }
-  if (!holds(files)) throw new Error(`${releases.name}: ${tag}'s ${ASSET} holds no engine.js and engine.core*.wasm`);
+  if (!holds(files)) throw new Error(`${what} holds no engine.js and engine.core*.wasm`);
   return files;
+}
+
+/** The patched engine site/playground-engine.json names, where it is for `version`. */
+async function fromPatch(version: string): Promise<boolean> {
+  if (!existsSync(PATCH)) return false;
+  const patch = JSON.parse(readFileSync(PATCH, 'utf8')) as { version: string; url: string; sha256: string };
+  if (patch.version !== version) return false;
+  const source = `patch ${patch.sha256}`;
+  if (recorded() === source) {
+    console.log(`site/.playground: the playground's patched engine of v${version}, already fetched`);
+    return true;
+  }
+  const tarball = await get(patch.url);
+  if (!tarball) throw new Error(`site/playground-engine.json: ${patch.url} is not there`);
+  const files = unpack(patch.url, tarball, patch.sha256);
+  try {
+    install(files, source);
+  } finally {
+    rmSync(path.dirname(files), { recursive: true, force: true });
+  }
+  console.log(`site/.playground: the playground's patched engine of v${version}, from ${patch.url} (${Math.round(tarball.length / 1024)} KB)`);
+  return true;
 }
 
 async function fromReleases(releases: Releases, version: string): Promise<void> {
@@ -208,7 +239,7 @@ async function fromReleases(releases: Releases, version: string): Promise<void> 
     if (!tarball) throw new Error(`${releases.name}: ${tag} lists ${ASSET}, and fetching it found nothing`);
     console.warn(`site/.playground: ${wanted} has no release with the playground's engine (a preview of unreleased work), so it takes ${tag}'s, the newest release's that has one`);
   }
-  const files = await unpack(releases, tag, tarball);
+  const files = await unpackRelease(releases, tag, tarball);
   try {
     install(files, `release ${tag}`);
   } finally {
@@ -228,6 +259,7 @@ async function main(): Promise<void> {
   }
   const releases = base ? standIn(base) : github();
   try {
+    if (!base && (await fromPatch(version))) return;
     await fromReleases(releases, version);
   } catch (error) {
     if (!(error instanceof Unreachable) || !holds(out)) throw error;

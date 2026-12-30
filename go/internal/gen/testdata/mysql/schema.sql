@@ -29,3 +29,18 @@ create table posts (
   body text not null,
   foreign key (user_id) references users (id)
 );
+create table events (
+  id bigint unsigned auto_increment primary key,
+  payload json not null,
+  check (json_schema_valid('{"type":"object","properties":{"kind":{"enum":["click","key"]},"x":{"type":"integer"},"v":{"enum":[1,2]},"note":{"type":["string","null"]},"memo":{"type":["string","null"]},"labels":{"type":"object","properties":{"env":{"type":"string"}},"required":["env"],"additionalProperties":{"type":"string"}}},"required":["kind"]}', payload))
+);
+create table invoices (
+  id bigint primary key,
+  total decimal(20, 2) not null,
+  discount decimal(20, 2),
+  due date not null,
+  paid date,
+  sent_at datetime(6) not null,
+  opened_at datetime(6),
+  seen_at timestamp(6) not null
+);

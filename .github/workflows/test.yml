@@ -328,11 +328,13 @@ jobs:
       # The docs site's toolchain, which builds reylo play's page into the reylo package.
       - run: nub install --frozen-lockfile
         working-directory: site
-      # The drivers the live tests load, and the Jest and Vitest projects the transformer's tests run.
+      # The drivers the live tests load, the Jest and Vitest projects the transformer's tests run, and the bundlers the plugins' tests build with.
       - run: nub install --frozen-lockfile
         working-directory: lab/drivers
       - run: nub install --frozen-lockfile
         working-directory: lab/jest
+      - run: nub install --frozen-lockfile
+        working-directory: lab/bundlers
       # The Jest lab reaches the package through a link into this checkout, and the engine through REYLO_ENGINE_PATH; nub install replaces node_modules, so the link comes after it.
       - name: Link the lab the tests load
         run: ln -sfn ../../.. lab/jest/node_modules/reylo
@@ -390,8 +392,8 @@ jobs:
       - run: nub scripts/build.ts --binary "$REYLO_ENGINE_PATH"
       - run: node --test lab/nextjs/standalone.mjs
 
-  # @reylosql/better-auth on every driver (better-auth.yml). It needs no binary: Better Auth's statements are
-  # written while the app runs. Every pull request runs it, since the adapters in src/ are what it runs on.
+  # reylo/better-auth on every driver (better-auth.yml). It needs no binary: Better Auth's statements are written while
+  # the app runs. Every pull request runs it, since the adapters in src/ are what it runs on.
   better-auth:
     if: ${{ !github.event.repository.private }}
     uses: ./.github/workflows/better-auth.yml
@@ -1213,6 +1215,8 @@ jobs:
         working-directory: lab/drivers
       - run: nub install --frozen-lockfile
         working-directory: lab/jest
+      - run: nub install --frozen-lockfile
+        working-directory: lab/bundlers
       - name: Link the lab the tests load
         run: ln -sfn ../../.. lab/jest/node_modules/reylo
       - name: Run the loader's tests on Postgres 19, none skipped

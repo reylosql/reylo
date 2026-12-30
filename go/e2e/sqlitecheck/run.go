@@ -1,14 +1,23 @@
 package sqlitecheck
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
+	stduuid "uuid"
 
+	"cloud.google.com/go/civil"
+	"github.com/google/uuid"
+
+	"github.com/reylosql/reylo/go/e2e/sqlitecodecs"
 	"github.com/reylosql/reylo/go/e2e/sqlitedb"
 )
 
@@ -25,6 +34,44 @@ func Run(t *testing.T, driver string) {
 	if _, err := db.ExecContext(ctx, string(schema)); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("date as text", func(t *testing.T) {
+		if _, err := db.ExecContext(ctx, "insert into visits default values"); err != nil {
+			t.Fatal(err)
+		}
+		if rows, err := (sqlitedb.VisitDaysQuery{}).Run(ctx, db); err != nil || len(rows) != 1 || rows[0].Day != nil {
+			t.Fatalf("NULL day: %v %v", rows, err)
+		}
+		if rows, err := (sqlitedb.VisitTextQuery{}).Run(ctx, db); err != nil || len(rows) != 1 || rows[0].Day != nil {
+			t.Fatalf("NULL bytes: %v %v", rows, err)
+		}
+		for _, day := range []string{"not-a-date", "2026-01-02", "2026-01-02T03:04:05Z", ""} {
+			if _, err := db.ExecContext(ctx, "update visits set day = ?", day); err != nil {
+				t.Fatal(err)
+			}
+			// Some drivers turn even an invalid date into a time.Time. The union drops
+			// the declared type from the analysis, but the driver still sees it.
+			var raw any
+			if err := db.QueryRowContext(ctx, "select day from visits").Scan(&raw); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := (sqlitedb.VisitDaysQuery{}).Run(ctx, db)
+			if _, converted := raw.(time.Time); converted {
+				if err == nil || !strings.Contains(err.Error(), "visit_days.sql") || !strings.Contains(err.Error(), `"day"`) || !strings.Contains(err.Error(), "time.Time") {
+					t.Fatalf("driver converted %q to %v: %v", day, raw, err)
+				}
+			} else if err != nil || len(rows) != 1 || rows[0].Day == nil || *rows[0].Day != day {
+				t.Fatalf("stored %q: %v %v", day, rows, err)
+			}
+			// Even a cast to text can come back as a time.Time for RFC 3339 text.
+			text, err := (sqlitedb.VisitTextQuery{}).Run(ctx, db)
+			if err != nil || len(text) != 1 || text[0].Day == nil || string(text[0].Day) != day {
+				t.Fatalf("cast %q: %v %v", day, text, err)
+			}
+		}
+	})
+	t.Run("checked dates", func(t *testing.T) { checkedDates(t, ctx, db) })
+	t.Run("ordinary table", func(t *testing.T) { orders(t, ctx, db) })
+	t.Run("chosen types", func(t *testing.T) { codedOrders(t, ctx, db) })
 	profiles, err := sqlitedb.InsertProfilesQuery{Profiles: []sqlitedb.InsertProfilesProfile{{X姓名: "Han", X: "dash"}}}.Run(ctx, db)
 	if err != nil || len(profiles) != 1 {
 		t.Fatalf("insert profiles: %v %v", profiles, err)
@@ -71,6 +118,14 @@ func Run(t *testing.T, driver string) {
 		j, _ := json.Marshal(gb)
 		t.Fatalf("b: %s %v", j, err)
 	}
+	// An empty BLOB is a value, not the NULL the same column just held.
+	if _, err := db.ExecContext(ctx, "update users set avatar = x'' where id = ?", b.ID); err != nil {
+		t.Fatal(err)
+	}
+	gb, err = sqlitedb.GetUserQuery{ID: b.ID}.Run(ctx, db)
+	if err != nil || gb == nil || gb.Avatar == nil || len(gb.Avatar) != 0 {
+		t.Fatalf("empty avatar: %#v %v", gb, err)
+	}
 	list, err := sqlitedb.ListUsersQuery{}.Run(ctx, db)
 	if err != nil || len(list) != 2 {
 		t.Fatalf("list %v %v", list, err)
@@ -94,12 +149,166 @@ func Run(t *testing.T, driver string) {
 		t.Fatalf("profile %s %v", j, err)
 	}
 	// A rows parameter binds as the JSON SQLite's json_each reads.
-	bulkBio := "bulk"
-	bulk, err := sqlitedb.InsertUsersRowsQuery{Users: []sqlitedb.InsertUsersRowsUser{{Email: "c@x", Name: "Cy", Bio: &bulkBio}, {Email: "d@x", Name: "Di"}}}.Run(ctx, db)
+	bulkBio, bulkAvatar := "bulk", sqlitedb.JSONBytes{0, 0xff, 0xaa}
+	bulk, err := sqlitedb.InsertUsersRowsQuery{Users: []sqlitedb.InsertUsersRowsUser{{Email: "c@x", Name: "Cy", Bio: &bulkBio, Avatar: &bulkAvatar}, {Email: "d@x", Name: "Di"}}}.Run(ctx, db)
 	if err != nil || len(bulk) != 2 {
 		t.Fatalf("insert rows: %v %v", bulk, err)
 	}
+	for email, want := range map[string][]byte{"c@x": bulkAvatar, "d@x": nil} {
+		var avatar []byte
+		if err := db.QueryRowContext(ctx, "select avatar from users where email = ?", email).Scan(&avatar); err != nil || !bytes.Equal(avatar, want) || (avatar == nil) != (want == nil) {
+			t.Fatalf("%s's avatar was written as %x %v, want %x", email, avatar, err, want)
+		}
+	}
 	if _, err := (sqlitedb.InsertUserQuery{Email: "a@x", Name: "dup", Role: "admin"}).Run(ctx, db); err == nil {
 		t.Fatal("a duplicate email inserted")
+	}
+	t.Run("select all", func(t *testing.T) { selectAll(t, ctx, db) })
+}
+
+// orders checks a table that isn't STRICT, whose columns are read as the types they are declared.
+func orders(t *testing.T, ctx context.Context, db *sql.DB) {
+	quantity, gift, price, shipped, updated := int64(1)<<53+1, true, 12.5, "2026-01-02 03:04:05", "2026-01-02T03:04:05+02:00"
+	id := uuid.New()
+	full := sqlitedb.InsertOrderQuery{UserID: 1 << 60, Code: "A1", Quantity: &quantity, Total: 9.75, Paid: true, Gift: &gift, Label: []byte{0, 255}, Ref: id.String(), PlacedOn: "2026-01-02", ShippedAt: &shipped, UpdatedAt: &updated, Price: &price}
+	a, err := full.Run(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := sqlitedb.InsertOrderQuery{Code: "B", Ref: id.String(), PlacedOn: "2026-12-29"}.Run(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := sqlitedb.GetOrderQuery{ID: a.ID}.Run(ctx, db)
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err != nil || r.UserID != 1<<60 || r.Code != "A1" || *r.Quantity != quantity || r.Total != 9.75 || !r.Paid || !*r.Gift || string(r.Label) != "\x00\xff" || r.Ref != id || !r.PlacedOn.Equal(at.Truncate(24*time.Hour)) || !r.ShippedAt.Equal(at) || !r.UpdatedAt.Equal(at.Add(-2*time.Hour)) || *r.Price != 12.5 {
+		t.Fatalf("order %+v %v", r, err)
+	}
+	if r, err := (sqlitedb.GetOrderQuery{ID: b.ID}).Run(ctx, db); err != nil || r.Quantity != nil || r.Paid || r.Gift != nil || r.Label != nil || r.ShippedAt != nil || r.UpdatedAt != nil || r.Price != nil {
+		t.Fatalf("nulls %+v %v", r, err)
+	}
+	// An aggregate has no declared type, so the driver gives its text.
+	if rows, err := (sqlitedb.PaidOrdersQuery{Paid: true, Code: "A1", Since: "2026-01-01"}).Run(ctx, db); err != nil || len(rows) != 1 || !rows[0].Latest.Equal(at.Truncate(24*time.Hour)) {
+		t.Fatalf("paid orders %v %v", rows, err)
+	}
+	// A UUID may be stored as its bytes or in braces, a truth value as any number above 0, and a real
+	// may be infinite.
+	for _, ref := range []any{id[:], "{" + id.String() + "}"} {
+		if _, err := db.ExecContext(ctx, "update orders set ref = ?, gift = 2, total = 9e999 where id = ?", ref, a.ID); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := (sqlitedb.GetOrderQuery{ID: a.ID}).Run(ctx, db); err != nil || r.Ref != id || !*r.Gift || !math.IsInf(r.Total, 1) {
+			t.Fatalf("ref %v: %+v %v", ref, r, err)
+		}
+	}
+	// A value of another kind is an error that names the column.
+	for _, set := range []string{
+		"quantity = 'many'", "quantity = 1.5", "quantity = x'3432'", "total = 'free'", "total = '0x1p+4'", "total = 'NaN'", "total = x'31'", "paid = 'perhaps'", "label = 'text'",
+		"ref = 'no-uuid'", "ref = 7", "ref = 'x" + id.String() + "y'", "placed_on = 'someday'", "placed_on = ''", "shipped_at = 'later'", "updated_at = 1767323045", "updated_at = '2026-01-02 m=later'",
+	} {
+		if _, err := db.ExecContext(ctx, "update orders set quantity = 1, total = 1, paid = 1, label = x'00', ref = ?, placed_on = '2026-01-02', shipped_at = null, updated_at = null where id = ?", id.String(), a.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, "update orders set "+set+" where id = ?", a.ID); err != nil {
+			t.Fatal(err)
+		}
+		column, _, _ := strings.Cut(set, " ")
+		if r, err := (sqlitedb.GetOrderQuery{ID: a.ID}).Run(ctx, db); err == nil || !strings.HasPrefix(err.Error(), "get_order.sql: ") || !strings.Contains(err.Error(), `"`+column+`"`) {
+			t.Errorf("%s: read %+v, error %v", set, r, err)
+		}
+	}
+	// A time.Time the driver wrote its own way reads back, through an aggregate too, which has no
+	// declared type for the driver to go by.
+	for _, zone := range []*time.Location{time.UTC, time.FixedZone("", 2*3600), time.FixedZone("CET", 3600)} {
+		at := at.In(zone)
+		if _, err := db.ExecContext(ctx, "update orders set placed_on = ?, shipped_at = ?, updated_at = ? where id = ?", at, at, at, a.ID); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := (sqlitedb.GetOrderQuery{ID: a.ID}).Run(ctx, db); err != nil || !r.PlacedOn.Equal(at) || !r.ShippedAt.Equal(at) || !r.UpdatedAt.Equal(at) {
+			t.Fatalf("a time the driver wrote, %v: %+v %v", at, r, err)
+		}
+		if rows, err := (sqlitedb.PaidOrdersQuery{Paid: true, Code: "A1", Since: "2026-01-01"}).Run(ctx, db); err != nil || len(rows) != 1 || !rows[0].Latest.Equal(at) {
+			t.Fatalf("the latest of the times the driver wrote, %v: %v %v", at, rows, err)
+		}
+	}
+}
+
+// checkedDates checks columns a CHECK keeps to one kind of value: a date in text and a UUID in bytes are
+// what they are declared still.
+func checkedDates(t *testing.T, ctx context.Context, db *sql.DB) {
+	token := uuid.New()
+	if _, err := db.ExecContext(ctx, "delete from visits"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "insert into visits (day, token) values ('2026-01-02', ?), ('2026-12-29', null)", token[:]); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := sqlitedb.VisitDatesQuery{}.Run(ctx, db)
+	if err != nil || len(rows) != 2 || !rows[0].Day.Equal(time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)) || *rows[0].Token != token || rows[1].Token != nil || !rows[0].Latest.Equal(time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("visits %+v %v", rows, err)
+	}
+	if _, err := db.ExecContext(ctx, "update visits set day = 'someday'"); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := (sqlitedb.VisitDatesQuery{}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "visit_dates.sql: ") {
+		t.Errorf("a day that is none: %+v %v", rows, err)
+	}
+}
+
+// selectAll reads a select * on a table whose columns stand in another order than the one its code was
+// generated on, with one added.
+func selectAll(t *testing.T, ctx context.Context, db *sql.DB) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var id int64
+	var email, name string
+	if err := conn.QueryRowContext(ctx, "select id, email, name from users limit 1").Scan(&id, &email, &name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, "create temp table users as select 1 as added, name, bio, role, score, active, avatar, created_at, prefs, email, id from main.users"); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.ExecContext(ctx, "drop table temp.users")
+	r, err := (sqlitedb.GetUserQuery{ID: id}).Run(ctx, conn)
+	if err != nil || r.ID != id || r.Email != email || r.Name != name {
+		t.Fatalf("read %+v %v, want %d %s %s", r, err, id, email, name)
+	}
+}
+
+// codedOrders reads the same table as the Go types codecs.yaml names.
+func codedOrders(t *testing.T, ctx context.Context, db *sql.DB) {
+	id, shipped := stduuid.New(), "2026-01-02 03:04:05.5"
+	o, err := sqlitecodecs.InsertOrderQuery{Code: "C", Ref: id.String(), PlacedOn: "2026-01-02", ShippedAt: &shipped}.Run(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	date := civil.Date{Year: 2026, Month: 1, Day: 2}
+	r, err := sqlitecodecs.GetOrderQuery{ID: o.ID}.Run(ctx, db)
+	if err != nil || r.Ref != id || r.PlacedOn != date || *r.ShippedAt != (civil.DateTime{Date: date, Time: civil.Time{Hour: 3, Minute: 4, Second: 5, Nanosecond: 5e8}}) || r.UpdatedAt != nil {
+		t.Fatalf("order %+v %v", r, err)
+	}
+	if rows, err := (sqlitecodecs.PaidOrdersQuery{Code: "C", Since: date.String()}).Run(ctx, db); err != nil || len(rows) != 1 || rows[0].Latest != date {
+		t.Fatalf("paid orders %v %v", rows, err)
+	}
+	// Neither type holds an offset, which the driver may have moved the time to: midnight at one is its date.
+	for _, c := range []struct{ placed, shipped, wrong string }{
+		{"2026-01-02 00:00:00+05:00", "2026-01-02 03:04:05Z", ""}, {"2026-01-02 19:00:00-05:00", "2026-01-02 03:04:05", `"placed_on"`}, {"2026-01-02", "2026-01-02 03:04:05+05:00", `"shipped_at"`},
+	} {
+		if _, err := db.ExecContext(ctx, "update orders set placed_on = ?, shipped_at = ? where id = ?", c.placed, c.shipped, o.ID); err != nil {
+			t.Fatal(err)
+		}
+		r, err := (sqlitecodecs.GetOrderQuery{ID: o.ID}).Run(ctx, db)
+		if c.wrong == "" && (err != nil || r.PlacedOn != date || r.ShippedAt.Time != (civil.Time{Hour: 3, Minute: 4, Second: 5})) || c.wrong != "" && (err == nil || !strings.Contains(err.Error(), c.wrong) || !strings.Contains(err.Error(), "at an offset from UTC")) {
+			t.Errorf("%+v: %+v %v", c, r, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, "update orders set placed_on = 'someday' where id = ?", o.ID); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (sqlitecodecs.GetOrderQuery{ID: o.ID}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), `"placed_on"`) {
+		t.Errorf("a date that is none: %+v %v", r, err)
 	}
 }

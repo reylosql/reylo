@@ -85,6 +85,33 @@ impl Error {
         Error { message, code: None, fields: None }
     }
 
+    /// The error of a database that gave no answer: no connection to it could be opened (it can't be
+    /// reached, it refused the login), or the connection ended before the answer came.
+    pub fn unreachable(message: String) -> Error {
+        Error::new(message).lost(true)
+    }
+
+    /// The error, as one of a database that gave no answer where the connection is `gone`.
+    pub(crate) fn lost(self, gone: bool) -> Error {
+        if gone { Error { code: Some(UNREACHABLE.into()), ..self } } else { self }
+    }
+
+    /// Whether it is that the database gave no answer ([`Error::unreachable`]).
+    pub fn is_unreachable(&self) -> bool {
+        self.code.as_deref() == Some(UNREACHABLE)
+    }
+
+    /// The same error, said another way.
+    pub(crate) fn reworded(self, message: String) -> Error {
+        Error { message, ..self }
+    }
+
+    /// What a command this error ends exits with: 1 where the answer is no, and 2 where the database
+    /// gave none, so that a script can tell a migration that failed from a database that is down.
+    pub fn exit(&self) -> i32 {
+        if self.is_unreachable() { 2 } else { 1 }
+    }
+
     /// Whether the database gave up waiting for another session's lock: Postgres's
     /// `lock_not_available` (55P03, at `lock_timeout`), MySQL's `ER_LOCK_WAIT_TIMEOUT` (1205), or
     /// SQLite's `SQLITE_BUSY`, where another connection writes to the database past its busy timeout.
@@ -113,6 +140,9 @@ impl From<std::io::Error> for Error {
         Error::new(e.to_string())
     }
 }
+
+/// The code of an error that is a database's giving no answer ([`Error::unreachable`]).
+const UNREACHABLE: &str = "reylo-unreachable";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dialect {

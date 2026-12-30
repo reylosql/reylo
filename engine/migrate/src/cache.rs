@@ -84,7 +84,7 @@ pub(crate) fn hex(h: &[u8]) -> String {
 /// reader reads, or how it writes a line, changes, so that a release that leaves the reading alone
 /// leaves every stored fingerprint comparable. A test holds each edit to the reader's code to that
 /// choice.
-const READER: u32 = 27;
+const READER: u32 = 30;
 
 /// The catalog reader's part of a fingerprint.
 pub(crate) fn reader_id() -> String {
@@ -251,7 +251,8 @@ impl Cache {
     }
 
     fn lines_file(&self, key: &Hash) -> PathBuf {
-        let k = Sha256::new().part(key).part(b"lines").finish();
+        // Read with what the command leaves out of extensions' schemas, which no snapshot turns on.
+        let k = Sha256::new().part(key).part(b"lines").part(format!("{:?}", crate::exclude::extension_tables()).as_bytes()).finish();
         self.dir.join("lines").join(format!("{}.json", hex(&k[..20])))
     }
 
@@ -889,12 +890,12 @@ mod tests {
     }
 
     /// The digest of the catalog reader's code when `READER` was last set.
-    const READER_CODE: &str = "dbbc6b6f7039";
+    const READER_CODE: &str = "c3c6116d0790";
 
     #[test]
     fn the_catalog_reader_keeps_its_version() {
         assert_eq!(
-            code_digest(include_str!("catalog.rs")),
+            code_digest(&format!("{}\n{}", reylo_engine_core::history::pg_prisma_table("c"), include_str!("catalog.rs"))),
             READER_CODE,
             "catalog.rs's code changed. Where what it reads or how it writes a line changed, raise READER too, so that no fingerprint the old code stored is compared with one the new code reads; where it didn't, set READER_CODE alone, and stored fingerprints stay comparable"
         );

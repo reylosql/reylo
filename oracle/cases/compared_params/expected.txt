@@ -1,11 +1,11 @@
 above.sql: many (s: text(¬NUL)) -> { id: int4 } key (id) ordered
 above_enum.sql: many (s: public.stage('open' | 'paid' | 'void')) -> { id: int4 } key (id) ordered
-all_list.sql: many (list: text(¬NUL, 'open' | 'paid' | 'void')?[]) -> { id: int4 } key (id)
-all_list_enum.sql: many (list: public.stage('open' | 'paid' | 'void')?[]) -> { id: int4 } key (id)
+all_list.sql: many (list: text(¬NUL, 'open' | 'paid' | 'void')[]) -> { id: int4 } key (id)
+all_list_enum.sql: many (list: public.stage('open' | 'paid' | 'void')[]) -> { id: int4 } key (id)
 all_or_one.sql: many (s: text(¬NUL)) -> { id: int4 } key (id)
-any_list.sql: many (list: text(¬NUL, 'open' | 'paid' | 'void')?[]) -> { id: int4 } key (id)
-any_list_enum.sql: many (list: public.stage('open' | 'paid' | 'void')?[]) -> { id: int4 } key (id)
-any_text.sql: many (list: text(¬NUL)?[]) -> { id: int4 } key (id)
+any_list.sql: many (list: text(¬NUL, 'open' | 'paid' | 'void')[]) -> { id: int4 } key (id)
+any_list_enum.sql: many (list: public.stage('open' | 'paid' | 'void')[]) -> { id: int4 } key (id)
+any_text.sql: many (list: text(¬NUL)[]) -> { id: int4 } key (id)
 between.sql: many (a: text(¬NUL), b: text(¬NUL)) -> { id: int4 } key (id)
 between_enum.sql: many (a: public.stage('open' | 'paid' | 'void'), b: public.stage('open' | 'paid' | 'void')) -> { id: int4 } key (id)
 case_when.sql: many (s: text(¬NUL, 'open' | 'paid' | 'void')) -> { id: int4, rank: int4(1 | 2) } key (id)

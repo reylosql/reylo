@@ -300,7 +300,7 @@ test("reading a project's migrations runs none of its direct_url's commands", as
   assert.equal(readdirSync(root).includes("ran"), false);
 });
 
-test("a schema migrate.schema declares runs none of its commands in a bundle, and a schema.sql beside it gives migrate the error to throw", async () => {
+test("a schema migrate.schema declares runs none of its commands in a bundle, and a schema.sql it doesn't read gives migrate the error to throw", async () => {
   const root = project();
   mkdirSync(join(root, "reylo", "migrations"));
   writeFileSync(join(root, "reylo", "migrations", "init.sql"), "create table users (id integer primary key);\n");
@@ -312,9 +312,13 @@ test("a schema migrate.schema declares runs none of its commands in a bundle, an
   assert.ok(!code.includes('"schema"'), "no schema to check");
   assert.equal(readdirSync(root).includes("ran"), false);
   writeFileSync(join(root, "reylo", "schema.sql"), "create table users (id integer primary key);\n");
-  const error = ".reylo.yaml sets migrate.schema, and reylo/schema.sql is here too: the schema is declared in one place, so delete reylo/schema.sql, or take migrate.schema out of .reylo.yaml";
+  const error = ".reylo.yaml sets migrate.schema, and reylo/schema.sql is here but not in it: read it in the command too, delete it, or take migrate.schema out of .reylo.yaml";
   assert.equal((await projectMigrations(root)).error, error);
   assert.match((await embeddedModule(root)).code, new RegExp(`export const files = \\{"error":${JSON.stringify(error).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\}`));
+  // One it reads is part of the schema, which the lock's checksum is of: the file alone isn't held to it.
+  writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./dev.sqlite\nmigrate:\n  schema: $(cat reylo/auth.sql reylo/schema.sql)\n");
+  assert.deepEqual(await names(root), ["init.sql"]);
+  assert.ok(!(await embeddedModule(root)).code.includes('"schema"'), "no schema to check");
 });
 
 test("no module reads reylo's placeholder with `in`, on which webpack and Rspack fail a production build", () => {

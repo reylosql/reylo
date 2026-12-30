@@ -5,6 +5,12 @@
  */
 export const SHOW_RUST = true;
 
+/**
+ * Whether the docs show Go: its page (content/docs/go.mdx) and its sidebar entry. While it is off,
+ * the page is still built at /docs/go, unlisted (lib/rust-content.ts).
+ */
+export const SHOW_GO = false;
+
 /** Every language the docs are written for. */
 export type LanguageName = 'TypeScript' | 'Rust';
 

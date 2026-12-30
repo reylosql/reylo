@@ -43,11 +43,16 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 	if !strings.HasPrefix(goType, "*") {
 		text = "&" + field
 	}
-	if strings.TrimPrefix(goType, "*") != "string" {
+	switch {
+	case m.pkg.codec(t) == shopspring:
+		text = use("reyloDecimalText") + "(" + text + ")"
+	case strings.TrimPrefix(goType, "*") != "string":
 		text = "(*string)(" + text + ")"
 	}
 	switch t.Label {
 	case "bit", "tinyint", "smallint", "int", "bigint", "real", "float", "uniqueidentifier", "datetime2", "datetimeoffset":
+		return param(t.Label), nil
+	case "time":
 		return param(t.Label), nil
 	case "decimal", "numeric":
 		return fmt.Sprintf("%s(%q, %d, %d, %s)", use("reyloDecimal"), fmt.Sprintf("%s(%d, %d)", t.Label, t.Precision, t.Scale), t.Precision-t.Scale, t.Scale, text), nil

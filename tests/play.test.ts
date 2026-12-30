@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { request } from "node:http";
 import { join } from "node:path";
+import { snapshotEnvironment } from "../src/build-inputs.ts";
 import { startPlay } from "../src/play.ts";
 import { pgLive, postgresDatabase } from "./helpers.ts";
 
@@ -155,6 +156,17 @@ test("reylo play says, as reylo analyze does, that a project file's url alone is
   try {
     assert.match(play.label, /app\.db \(DATABASE_URL in the environment\)$/);
     assert.match(play.notice ?? "", /Reylo does not read url; set direct_url/);
+  } finally {
+    await play.close();
+  }
+});
+
+test("reylo play asks the database whatever REYLO_OFFLINE says, and finds its URL in any case where the environment does", async () => {
+  const root = project({ ".env": "DATABASE_URL=file:./other.db\n" });
+  for (const name of ["app.db", "other.db"]) new DatabaseSync(join(root, name)).close();
+  const play = await startPlay({ cwd: root, port: 0, env: snapshotEnvironment({ Database_Url: "file:./app.db", Reylo_Offline: "1" }, true) });
+  try {
+    assert.match(play.label, /app\.db \(DATABASE_URL in the environment\)$/);
   } finally {
     await play.close();
   }

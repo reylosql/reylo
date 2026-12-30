@@ -72,6 +72,12 @@ pub struct ProjectSettings<M: Default + PartialEq> {
     /// How the importer represents values in JavaScript and TypeScript.
     #[serde(default, skip_serializing_if = "Js::is_empty")]
     pub js: Js,
+    /// How `reylo generate go-pgx` and `go-sql` represent values in Go.
+    #[serde(default, skip_serializing_if = "Go::is_empty")]
+    pub go: Go,
+    /// How the Rust macros and generated modules represent values.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub rust: Rust,
     /// Reylo Migrate's settings.
     #[serde(default, skip_serializing_if = "is_default")]
     pub migrate: M,
@@ -119,6 +125,28 @@ impl Js {
     fn is_empty(&self) -> bool {
         self.codecs.is_empty() && self.brand_ids.is_none()
     }
+}
+
+/// The Go generators' settings.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Go {
+    #[serde(default, skip_serializing_if = "GoCodecs::is_empty")]
+    pub codecs: GoCodecs,
+}
+
+impl Go {
+    fn is_empty(&self) -> bool {
+        self.codecs.is_empty()
+    }
+}
+
+/// The Rust crate's settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rust {
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub codecs: RustCodecs,
 }
 
 // The CLI reads one extra key. Keep the other fields identical and deserialize them
@@ -422,6 +450,114 @@ pub enum InetCodec {
     IpAddress,
 }
 
+/// The Go type of each family of values, in results and parameters, written as its import path and
+/// its name, as `go doc` takes it: `uuid.UUID` is the standard library's, and
+/// `github.com/google/uuid.UUID` is Google's. A family left out keeps the first type listed for its
+/// database, which holds every value or the most of them; every other type is exact, or refuses a
+/// value it can't hold. pgx's own types, `pgtype`'s, are for Postgres alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoCodecs {
+    /// `numeric`, `decimal` and SQL Server's `money`: `pgtype.Numeric` on pgx, else a `string` of
+    /// the number's exact text. shopspring's has no NaN or infinity.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub decimal: Option<GoDecimal>,
+    /// `uuid` and `uniqueidentifier`. The standard library's needs Go 1.27.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub uuid: Option<GoUuid>,
+    /// A date. `pgtype.Date` holds Postgres's infinities.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub date: Option<GoDate>,
+    /// A time of day with no zone: `pgtype.Time` on pgx, else a `string` of its text. MySQL's `TIME`
+    /// is a duration.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub time: Option<GoTime>,
+    /// A date and a time of day with no zone.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub datetime: Option<GoDateTime>,
+    /// An instant.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub instant: Option<GoInstant>,
+    /// Postgres's `interval`, and MySQL's `TIME`, which is a `time.Duration` already. An interval
+    /// of months or days has no fixed length, so a `time.Duration` refuses it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub duration: Option<GoDuration>,
+    /// Postgres's `inet`. A `netip.Addr` refuses an address with a network's prefix length. A
+    /// `cidr`, always a network, is a `netip.Prefix` either way.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub inet: Option<GoInet>,
+}
+
+impl GoCodecs {
+    fn is_empty(&self) -> bool {
+        *self == GoCodecs::default()
+    }
+}
+
+/// A family's Go types, the default first.
+macro_rules! go_codec {
+    ($($name:ident { $($variant:ident = $path:literal),* $(,)? })*) => {$(
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+        pub enum $name {
+            $(#[serde(rename = $path)] $variant,)*
+        }
+    )*};
+}
+
+go_codec! {
+    GoDecimal { Pgtype = "github.com/jackc/pgx/v5/pgtype.Numeric", String = "string", Shopspring = "github.com/shopspring/decimal.Decimal" }
+    GoUuid { Google = "github.com/google/uuid.UUID", Std = "uuid.UUID" }
+    GoDate { Time = "time.Time", Civil = "cloud.google.com/go/civil.Date", Pgtype = "github.com/jackc/pgx/v5/pgtype.Date" }
+    GoTime { Pgtype = "github.com/jackc/pgx/v5/pgtype.Time", String = "string", Civil = "cloud.google.com/go/civil.Time" }
+    GoDateTime { Time = "time.Time", Civil = "cloud.google.com/go/civil.DateTime", Pgtype = "github.com/jackc/pgx/v5/pgtype.Timestamp" }
+    GoInstant { Time = "time.Time", Pgtype = "github.com/jackc/pgx/v5/pgtype.Timestamptz" }
+    GoDuration { Pgtype = "github.com/jackc/pgx/v5/pgtype.Interval", Time = "time.Duration" }
+    GoInet { Prefix = "net/netip.Prefix", Addr = "net/netip.Addr" }
+}
+
+/// The crate whose types the Rust macros and generated modules use for each family of values that
+/// more than one crate can hold. A family left out takes the crate `reylo`'s Cargo features turn on,
+/// in their order where several are. A value here never turns a feature on: Cargo decides what is
+/// built, and Cargo merges the features of every crate in a build, so where another member of the
+/// workspace turns on a second crate, this says which one these queries use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustCodecs {
+    /// Dates, times and instants, and the arrays and ranges of them; and with jiff, durations.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub dates: Option<RustDates>,
+    /// An exact decimal: Postgres's `numeric` and MySQL's `DECIMAL`.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub decimal: Option<RustDecimal>,
+    /// A network address: Postgres's `inet` and `cidr`.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub inet: Option<RustInet>,
+}
+
+/// A family's crates, each named as `reylo`'s feature for it is.
+macro_rules! rust_codec {
+    ($($name:ident { $($variant:ident = $krate:literal),* $(,)? })*) => {$(
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+        pub enum $name {
+            $(#[serde(rename = $krate)] $variant,)*
+        }
+
+        impl $name {
+            pub fn name(self) -> &'static str {
+                match self {
+                    $($name::$variant => $krate,)*
+                }
+            }
+        }
+    )*};
+}
+
+rust_codec! {
+    RustDates { Jiff = "jiff", Chrono = "chrono", Time = "time" }
+    RustDecimal { RustDecimal = "rust_decimal", BigDecimal = "bigdecimal" }
+    RustInet { IpNetwork = "ipnetwork", IpNet = "ipnet" }
+}
+
 /// Why the file does not parse, at byte offsets in its text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConfigError {
@@ -503,6 +639,22 @@ pub fn env_files(text: &str, environment: &HashMap<String, String>) -> Result<Op
         read.push(held.text);
     }
     Ok(Some(read))
+}
+
+/// The values of the keys that take a database's URL, as the file writes them.
+#[doc(hidden)]
+pub fn written_urls(text: &str) -> Result<Vec<String>, ConfigError> {
+    #[derive(Deserialize)]
+    struct Urls {
+        url: Option<String>,
+        direct_url: Option<String>,
+        shadow_url: Option<String>,
+    }
+    if blank(text) {
+        return Ok(Vec::new());
+    }
+    let (masked, Urls { url, direct_url, shadow_url }) = Masked::parse::<Urls>(text, Variables::default())?;
+    Ok([url, direct_url, shadow_url].into_iter().flatten().map(|url| masked.written(&url)).collect())
 }
 
 /// The error for a value the file can't be read without, which needs the variables `names`.
@@ -1137,6 +1289,52 @@ mod tests {
         assert!(e.message.contains("unknown field `local_datetime`"), "{}", e.message);
         let e = parse("js:\n  decode: {}\n").unwrap_err();
         assert!(e.message.contains("unknown field `decode`, expected `codecs` or `brand_ids`"), "{}", e.message);
+    }
+
+    #[test]
+    fn go_codecs_name_a_go_type_per_family() {
+        let text = "go:\n  codecs:\n    decimal: github.com/shopspring/decimal.Decimal\n    uuid: uuid.UUID\n    duration: time.Duration\n    inet: net/netip.Addr\n";
+        assert_eq!(
+            serde_json::to_value(parse(text).unwrap()).unwrap(),
+            serde_json::json!({ "go": { "codecs": { "decimal": "github.com/shopspring/decimal.Decimal", "uuid": "uuid.UUID", "duration": "time.Duration", "inet": "net/netip.Addr" } } })
+        );
+        assert_eq!(serde_json::to_value(parse("go:\n  codecs: {}\n").unwrap()).unwrap(), serde_json::json!({}));
+        // A type is one of a family's own: no other import path, and no short name, which two packages share.
+        for (family, refused) in [("decimal", "decimal.Decimal"), ("decimal", "float64"), ("uuid", "example.com/ids.ID"), ("date", "string"), ("inet", "netip.Addr")] {
+            let e = parse(&format!("go:\n  codecs:\n    {family}: {refused}\n")).unwrap_err();
+            assert!(e.message.contains(&format!("unknown variant `{refused}`, expected ")), "{}", e.message);
+        }
+        assert!(parse("go:\n  codecs:\n    bytes: string\n").unwrap_err().message.contains("unknown field `bytes`"));
+        assert!(parse("go:\n  types: {}\n").unwrap_err().message.contains("unknown field `types`, expected `codecs`"));
+    }
+
+    #[test]
+    fn rust_codecs_name_a_crate_per_family() {
+        let p = parse("rust:\n  codecs:\n    dates: chrono\n    decimal: bigdecimal\n    inet: ipnet\n").unwrap();
+        assert_eq!(p.rust.codecs, RustCodecs { dates: Some(RustDates::Chrono), decimal: Some(RustDecimal::BigDecimal), inet: Some(RustInet::IpNet) });
+        assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({ "rust": { "codecs": { "dates": "chrono", "decimal": "bigdecimal", "inet": "ipnet" } } }));
+        for (text, dates) in [("jiff", RustDates::Jiff), ("chrono", RustDates::Chrono), ("time", RustDates::Time)] {
+            assert_eq!(parse(&format!("rust:\n  codecs:\n    dates: {text}\n")).unwrap().rust.codecs.dates, Some(dates));
+        }
+        assert_eq!(parse("rust:\n  codecs: { decimal: rust_decimal, inet: ipnetwork }\n").unwrap().rust.codecs, RustCodecs { dates: None, decimal: Some(RustDecimal::RustDecimal), inet: Some(RustInet::IpNetwork) });
+        assert_eq!(serde_json::to_value(parse("rust:\n  codecs: {}\n").unwrap()).unwrap(), serde_json::json!({}));
+        // No path to a type of the project's own, and no family of another language's.
+        for (text, says) in [
+            ("dates: crate::Day", "unknown variant `crate::Day`, expected one of `jiff`, `chrono`, `time`"),
+            ("decimal: rust_decimal::Decimal", "unknown variant `rust_decimal::Decimal`, expected `rust_decimal` or `bigdecimal`"),
+            ("uuid: crate::Key", "unknown field `uuid`, expected one of `dates`, `decimal`, `inet`"),
+            ("instant: jiff", "unknown field `instant`"),
+        ] {
+            let e = parse(&format!("rust:\n  codecs:\n    {text}\n")).unwrap_err();
+            assert!(e.message.contains(says), "{}", e.message);
+        }
+        let read = |text: &str, set: &[(&str, &str)]| {
+            let set: HashMap<String, String> = set.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            read(text, Variables { environment: Some(&set), files: None })
+        };
+        let text = "rust:\n  codecs:\n    dates: ${DATES}\n";
+        assert_eq!(read(text, &[("DATES", "time")]).unwrap().rust.codecs.dates, Some(RustDates::Time));
+        assert_eq!(read(text, &[]).unwrap_err().unset.unwrap().key, "rust.codecs.dates");
     }
 
     #[test]

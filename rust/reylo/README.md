@@ -45,7 +45,7 @@ Enable optional features for the databases and types your queries use:
 | Macros | `macros` (default): `query!`, `#[sql]`, and `#[reflect]` |
 | Migrations | `migrate` (default) |
 
-When multiple date features are enabled, `jiff` takes precedence over `chrono`, then `time`. To name types like `jiff::Timestamp` directly in app code, add the dependency:
+When your crate's `Cargo.toml` enables multiple date features, `jiff` takes precedence over `chrono`, then `time`. Other crates in the workspace don't change that, unless your crate has an optional feature that enables another one. To pick a library yourself, set [`rust.codecs`](https://reylo.dev/docs/configuration#rustcodecs) in `.reylo.yaml`. To name types like `jiff::Timestamp` directly in app code, add the dependency:
 
 ```sh
 cargo add jiff@1

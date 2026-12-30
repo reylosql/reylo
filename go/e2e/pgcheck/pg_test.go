@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,7 +54,7 @@ func TestPgx(t *testing.T) {
 		t.Fatalf("insert none %v %v", none, err)
 	}
 	// Inside a document, each value is the JSON Postgres writes there.
-	j, err := pgdb.JSONValuesQuery{Label: json.RawMessage(`"{\"admin\":true}"`), ID: ids[0].ID}.Run(ctx, pool)
+	j, err := pgdb.JSONValuesQuery{Label: `{"admin":true}`, ID: ids[0].ID}.Run(ctx, pool)
 	if err != nil || !math.IsNaN(float64(j.Doc.N)) || !math.IsInf(float64(j.Doc.I), -1) || j.Doc.F != 1.5 || string(j.Doc.B) != "\x00\xff" || j.Doc.Iv != "1 day 02:00:00" || j.Doc.IP != "10.0.0.1" || j.Doc.T != "Ada" || string(j.Name) != `"Ada"` || string(j.Label) != `"{\"admin\":true}"` {
 		t.Fatalf("json values %+v %v", j, err)
 	}
@@ -96,6 +97,10 @@ func TestPgx(t *testing.T) {
 	in, err := pgdb.PostsInStatusesQuery{Statuses: []pgdb.PostsInStatusesStatus{pgdb.PostsInStatusesStatusDraft, published}}.Run(ctx, pool)
 	if err != nil || len(in) != 1 || in[0].Status != published {
 		t.Fatalf("posts in statuses %v %v", in, err)
+	}
+	// The statuses of two statements are one type.
+	if one, err := (pgdb.PostsByStatusQuery{Status: in[0].Status}).Run(ctx, pool); err != nil || len(one) != 1 {
+		t.Fatalf("posts by another statement's status %v %v", one, err)
 	}
 	// A key a document leaves out where its value is null is nil, and left out again when written.
 	for i, want := range []string{`{"name":"Ada","bio":"hi","latest":{"title":"P1"}}`, `{"name":"Bob"}`} {
@@ -164,5 +169,12 @@ func TestPgx(t *testing.T) {
 		if u, err := (pgdb.GetUserQuery{ID: more[i].ID}).Run(ctx, pool); err != nil || u == nil || !u.CreatedAt.Equal(want) {
 			t.Fatalf("user %d's created_at %v %v, want %v", i, u, err, want)
 		}
+	}
+	// A value the row's type can't hold is an error that names the statement and the column.
+	if _, err := pool.Exec(ctx, "update users set created_at = 'infinity' where id = $1", more[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (pgdb.GetUserQuery{ID: more[0].ID}).Run(ctx, pool); err == nil || !strings.HasPrefix(err.Error(), "get_user.sql: ") || !strings.Contains(err.Error(), "created_at") {
+		t.Fatalf("an infinite created_at %v", err)
 	}
 }

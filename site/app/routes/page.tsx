@@ -12,7 +12,7 @@ import { HeroActions } from '@/components/hero';
 import { migratePage } from '@/components/og-logo';
 import { loadPage } from '@/lib/content';
 import { agentPromptFiles, readAgentPrompt } from '@/lib/agent-prompt';
-import { migrateMovedAnchorsScript, typescriptMovedAnchorsScript } from '@/lib/moved-anchors';
+import { codegenMovedAnchorsScript, migrateMovedAnchorsScript, typescriptMovedAnchorsScript } from '@/lib/moved-anchors';
 import { allPageItems, breadcrumbsFor, contentSlugOf, docsTitle, docsUrl, githubUrl, introUrl, isNestedDocSlug, markdownPath, pageLinks, productOf, siteUrl, visiblePageGroups } from '@/lib/layout.shared';
 import { ogAlt, ogSize } from '@/lib/og';
 import { PAGE_SECTIONS } from '@/lib/page-sections';
@@ -187,6 +187,8 @@ function PageContent({ loaderData }: Pick<Route.ComponentProps<typeof loader>, '
           <script dangerouslySetInnerHTML={{ __html: migrateMovedAnchorsScript }} />
         ) : slug === 'typescript' ? (
           <script dangerouslySetInnerHTML={{ __html: typescriptMovedAnchorsScript }} />
+        ) : slug === 'codegen' ? (
+          <script dangerouslySetInnerHTML={{ __html: codegenMovedAnchorsScript }} />
         ) : undefined
       }
       titleAside={

@@ -12,10 +12,14 @@ import { migrationsRoot, pluginOptions, type PluginOptions } from "./plugin-opti
 
 type LoaderContext = {
   resourcePath: string;
+  /** The import's query with its `?`, empty where it has none; absent on Turbopack. */
+  resourceQuery?: string;
   /** The directory the build takes as its root, webpack's `context` (Turbopack's project root), whose project's migrations the bundle carries. */
   rootContext?: string;
   _compilation?: Compilation;
   _compiler?: Compiler;
+  /** The module the loader's result becomes, with the type the host's rules give it; absent on Turbopack. */
+  _module?: { type?: string };
   addDependency(file: string): void;
   addMissingDependency?(file: string): void;
   /** A directory whose files, added or removed, rebuild the module; absent on a host that has none. */
@@ -109,6 +113,14 @@ export default function reyloSqlLoader(this: LoaderContext, source: string, map?
       (error: Error) => done(error),
     );
     return;
+  }
+  // Every rule that matches a file applies to it, so a host's rule that types `.sql` as text or an asset
+  // would export this module's code as a string, and no build would fail on it. With a query (`?raw`) such
+  // a rule is asking for the file itself. Without one it contradicts Reylo's, and the build says so.
+  const type = this._module?.type;
+  if (type !== undefined && !type.startsWith("javascript/")) {
+    if (this.resourceQuery) return done(null, source, map);
+    return done(new Error(`reylo: this file's module type is ${JSON.stringify(type)}, so its import would not be a query. Remove the rule in module.rules that gives it that type, or exclude the file from that rule or from Reylo's.`));
   }
   // The file's own bytes, read strictly (src/sql-text.ts), rather than the host's text of it, which
   // has put U+FFFD in place of a byte that isn't UTF-8.

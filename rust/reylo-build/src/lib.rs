@@ -29,6 +29,11 @@ mod names;
 mod types;
 #[cfg(feature = "analyze")]
 mod cache;
+/// The crates a package's own manifest turns on. A macro needs less of it than the generator does.
+#[cfg(feature = "analyze")]
+#[cfg_attr(not(feature = "generate"), allow(dead_code))]
+#[doc(hidden)]
+pub mod packages;
 
 /// A statement's analysis, from the project's database or `reylo/.cache/`.
 #[cfg(feature = "analyze")]
@@ -68,6 +73,8 @@ pub use types::{enum_impl, enum_tokens, postgres_enum_tokens, postgres_impls, te
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use reylo_engine_core::api::{Column, Param};
+#[doc(hidden)]
+pub use reylo_engine_core::config::RustCodecs;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use syn::Ident;
@@ -203,17 +210,130 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
     Features::from(options).module(dialect, analysis, span, overrides, shared)
 }
 
-/// A crate's resolved Cargo features.
+/// The crates a module uses, one for each family of values.
 #[doc(hidden)]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Features {
     pub options: Options,
     pub jiff: bool,
+    /// Whether a duration is sqlx's own type though jiff is on: the crate asks for no date library, so
+    /// another crate in the build turned jiff on, and built alone its durations are sqlx's.
+    pub sqlx_durations: bool,
+    /// What the project file asks for, which an error names where its feature is off.
+    pub codecs: RustCodecs,
+}
+
+/// Whether an analysis holds a duration anywhere, the one date or time sqlx has a type of its own for.
+#[doc(hidden)]
+pub fn holds_duration(analysis: &Value) -> bool {
+    match analysis {
+        Value::Object(map) => map.get("kind").is_some_and(|kind| kind == "duration") || map.values().any(holds_duration),
+        Value::Array(items) => items.iter().any(holds_duration),
+        _ => false,
+    }
+}
+
+/// Every crate `reylo`'s features turn on. Several may hold one family, since Cargo merges the features
+/// every crate in a build asks for: [`Enabled::features`] picks between them.
+#[doc(hidden)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Enabled(u16);
+
+impl Enabled {
+    const NAMES: [&'static str; 12] = ["jiff", "chrono", "time", "uuid", "rust_decimal", "bigdecimal", "pgvector", "ipnetwork", "ipnet", "mac_address", "bit-vec", "sqlx_0_8"];
+
+    /// The crates of the features `on`; any other feature names none.
+    pub fn named(on: &[&str]) -> Enabled {
+        Enabled(Self::NAMES.iter().enumerate().filter(|(_, name)| on.contains(name)).fold(0, |bits, (i, _)| bits | 1 << i))
+    }
+
+    fn has(self, name: &str) -> bool {
+        Self::NAMES.iter().position(|n| *n == name).is_some_and(|i| self.0 & 1 << i != 0)
+    }
+
+    #[cfg(feature = "analyze")]
+    fn or(self, other: Enabled) -> Enabled {
+        Enabled(self.0 | other.0)
+    }
+
+    #[cfg(feature = "analyze")]
+    fn and(self, other: Enabled) -> Enabled {
+        Enabled(self.0 & other.0)
+    }
+
+    /// The crates that hold one kind of value, the one a module prefers first, as sqlx's own macros
+    /// prefer `rust_decimal` and `ipnetwork`.
+    const DATES: &'static [&'static str] = &["jiff", "chrono", "time"];
+    const DECIMALS: &'static [&'static str] = &["rust_decimal", "bigdecimal"];
+    const NETWORKS: &'static [&'static str] = &["ipnetwork", "ipnet"];
+    const FAMILIES: [&'static [&'static str]; 3] = [Self::DATES, Self::DECIMALS, Self::NETWORKS];
+
+    fn first(self, family: &[&'static str]) -> Option<&'static str> {
+        family.iter().copied().find(|name| self.has(name))
+    }
+
+    /// Whether the crate's own manifest says more than these do of the types a statement takes: two crates
+    /// of one family are on, or jiff is and the statement holds a `duration` ([`Features::sqlx_durations`]).
+    pub fn needs_own(self, duration: bool) -> bool {
+        self.ambiguous() || duration && self.has("jiff")
+    }
+
+    #[cfg(feature = "analyze")]
+    pub(crate) fn dates(self) -> bool {
+        self.first(Self::DATES).is_some()
+    }
+
+    /// Whether two crates of one family are on, one of which another crate in the build may have turned on.
+    pub fn ambiguous(self) -> bool {
+        Self::FAMILIES.iter().any(|family| family.iter().filter(|name| self.has(name)).count() > 1)
+    }
+
+    /// These without the families whose crate would be another with some of `possible` on too.
+    #[cfg(feature = "analyze")]
+    pub(crate) fn settled(self, possible: Enabled) -> Enabled {
+        let possible = self.or(possible);
+        let unsettled: Vec<&str> = Self::FAMILIES.iter().filter(|family| self.first(family) != possible.first(family)).flat_map(|family| family.iter().copied()).collect();
+        Enabled(self.0 & !Enabled::named(&unsettled).0)
+    }
+
+    /// These, with `other`'s crates for each family none of these holds.
+    #[cfg(feature = "analyze")]
+    pub(crate) fn filled(self, other: Enabled) -> Enabled {
+        let missing: Vec<&str> = Self::FAMILIES.iter().filter(|family| self.first(family).is_none()).flat_map(|family| family.iter().copied()).collect();
+        self.or(Enabled(other.0 & Enabled::named(&missing).0))
+    }
+
+    /// The crate a module uses for each kind of value, of those on in the build: the one the project's
+    /// `rust.codecs` names, and only that one, so that a feature left off is an error at the value rather
+    /// than another crate's type; else the first the crate itself turns on, `own`, so that its types stay
+    /// the same whatever else is built with it; else the first that is on.
+    pub fn features(self, own: Enabled, codecs: RustCodecs) -> Features {
+        let pick = |family: &[&'static str], asked: Option<&'static str>| match asked {
+            Some(name) => Some(name).filter(|name| self.has(name)),
+            None => own.first(family).filter(|name| self.has(name)).or_else(|| self.first(family)),
+        };
+        let dates = pick(Self::DATES, codecs.dates.map(|krate| krate.name()));
+        let options = Options {
+            dates: match dates {
+                Some("chrono") => Some(Dates::Chrono),
+                Some("time") => Some(Dates::Time),
+                _ => None,
+            },
+            uuid: self.has("uuid"),
+            decimals: pick(Self::DECIMALS, codecs.decimal.map(|krate| krate.name())).map(|name| if name == "bigdecimal" { Decimals::BigDecimal } else { Decimals::RustDecimal }),
+            pgvector: self.has("pgvector"),
+            networks: pick(Self::NETWORKS, codecs.inet.map(|krate| krate.name())).map(|name| if name == "ipnet" { Networks::IpNet } else { Networks::IpNetwork }),
+            mac_address: self.has("mac_address"),
+            bit_vec: self.has("bit-vec"),
+            sqlx_0_8: self.has("sqlx_0_8"),
+        };
+        Features { options, jiff: dates == Some("jiff"), sqlx_durations: false, codecs }
+    }
 }
 
 impl From<Options> for Features {
     fn from(options: Options) -> Self {
-        Features { options, jiff: false }
+        Features { options, jiff: false, sqlx_durations: false, codecs: RustCodecs::default() }
     }
 }
 
@@ -335,11 +455,12 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         let shape = types.column(column.whole.as_ref().unwrap_or(&column.ty), column.nullable, &column.name)?;
         let decode = shape.decode_ty();
         let index = proc_macro2::Literal::usize_unsuffixed(i);
+        let place = quote!(places.at(#index));
         let local = format_ident!("__reylo_{}", i);
         // A Postgres array is checked by its element, through its domains (`reylo::__private::array`).
         let get = match (dialect, shape.element_decode_ty()) {
-            (Dialect::Postgres, Some(element)) => quote!(::reylo::__private::array::<#decode, #element>(row, #index)?),
-            _ => quote!(::reylo::sqlx::Row::try_get::<#decode, _>(row, #index)?),
+            (Dialect::Postgres, Some(element)) => quote!(::reylo::__private::array::<#decode, #element>(row, #place)?),
+            _ => quote!(::reylo::sqlx::Row::try_get::<#decode, _>(row, #place)?),
         };
         let mut read = quote!(let #local = #get;);
         if !shape.decoded_as_is() {
@@ -357,8 +478,8 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         let mut convert = |at: Span| {
             let ident = format_ident!("__ReyloColumn{}", i, span = at);
             if by_field {
-                column_traits.push(column_or_uuid(&ident, column, &shape.ty(), dialect, &db_row, &index, quote!(#read ::core::result::Result::Ok(#local))));
-                let row = quote!(row);
+                column_traits.push(column_or_uuid(&ident, column, &shape.ty(), dialect, &db_row, &place, quote!(#read ::core::result::Result::Ok(#local))));
+                let row = quote!(row, &places);
                 quote_spanned!(at=> #ident::__reylo_from(#row)?)
             } else {
                 column_traits.push(column_into(&ident, column, &shape.ty(), holds_uuid));
@@ -544,11 +665,17 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         }
     };
     let decode = (!columns.is_empty()).then(|| {
+        let names = columns.iter().map(|c| &c.name);
+        // sqlx names a column it can't read by its place in the row.
         quote! {
             #[allow(clippy::useless_conversion)]
             fn __reylo_decode(row: &#db_row) -> ::core::result::Result<Row, ::reylo::sqlx::Error> {
-                #(#gets)*
-                ::core::result::Result::Ok(Row { #(#values,)* })
+                let read = || -> ::core::result::Result<Row, ::reylo::sqlx::Error> {
+                    let places = ::reylo::__private::places(row, &[#(#names),*])?;
+                    #(#gets)*
+                    ::core::result::Result::Ok(Row { #(#values,)* })
+                };
+                read().map_err(|error| ::reylo::__private::named(row, error))
             }
         }
     });
@@ -561,9 +688,11 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         }
         (None, false) => {
             let serialize = types.serialize.then(|| quote!(#[derive(::reylo::serde::Serialize)] #[serde(crate = "::reylo::serde")]));
+            let compares = types.compares.then(|| quote!(#[derive(::core::cmp::PartialEq)]));
             quote! {
                 /// One row of the statement's result.
-                #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq)]
+                #[derive(::core::fmt::Debug, ::core::clone::Clone)]
+                #compares
                 #serialize
                 pub struct Row { #(#fields,)* }
             }
@@ -839,7 +968,7 @@ fn column_into(ident: &Ident, column: &Column, ty: &TokenStream, needs_feature: 
 /// take to overlap: a field's type picks the one that holds for it, since no bytes and no text convert
 /// into a `Uuid` with `Into`. A SQLite column stores either form whatever its declared type, as sqlx
 /// writes a `Uuid`'s bytes into a `TEXT` column, so there the value is read as it is stored.
-fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dialect, db_row: &TokenStream, index: &proc_macro2::Literal, read: TokenStream) -> TokenStream {
+fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dialect, db_row: &TokenStream, place: &TokenStream, read: TokenStream) -> TokenStream {
     let refusal = column_refusal(column, ty, Some(""));
     let name = &column.name;
     let one = quote!(::reylo::__private::Uuid);
@@ -848,9 +977,9 @@ fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dia
         Dialect::Sqlite => {
             let stored = quote!(::reylo::__private::StoredUuid);
             let stored = if column.nullable { quote!(::core::option::Option<#stored>) } else { stored };
-            quote!(::reylo::sqlx::Row::try_get::<#stored, _>(row, #index))
+            quote!(::reylo::sqlx::Row::try_get::<#stored, _>(row, #place))
         }
-        _ => quote!(<Self as #ident<#one>>::__reylo_read(row)),
+        _ => quote!(<Self as #ident<#one>>::__reylo_read(row, places)),
     };
     let uuid = quote!(::reylo::__private::uuid(#held, #name, SQL));
     let impls = if column.nullable {
@@ -862,7 +991,7 @@ fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dia
         quote! {
             #[diagnostic::do_not_recommend]
             impl #ident<#one> for #field {
-                fn __reylo_from(row: &#db_row) -> ::reylo::sqlx::Result<Self> {
+                fn __reylo_from(row: &#db_row, places: &::reylo::__private::Places) -> ::reylo::sqlx::Result<Self> {
                     #uuid
                 }
             }
@@ -871,18 +1000,18 @@ fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dia
     quote! {
         #refusal
         trait #ident<__Via>: ::core::marker::Sized {
-            fn __reylo_read(row: &#db_row) -> ::reylo::sqlx::Result<#ty> {
+            fn __reylo_read(row: &#db_row, places: &::reylo::__private::Places) -> ::reylo::sqlx::Result<#ty> {
                 #read
             }
-            fn __reylo_from(row: &#db_row) -> ::reylo::sqlx::Result<Self>;
+            fn __reylo_from(row: &#db_row, places: &::reylo::__private::Places) -> ::reylo::sqlx::Result<Self>;
         }
         #[diagnostic::do_not_recommend]
         impl<__Field> #ident<()> for __Field
         where
             #ty: ::core::convert::Into<__Field>,
         {
-            fn __reylo_from(row: &#db_row) -> ::reylo::sqlx::Result<__Field> {
-                ::core::result::Result::Ok(::core::convert::Into::into(<Self as #ident<()>>::__reylo_read(row)?))
+            fn __reylo_from(row: &#db_row, places: &::reylo::__private::Places) -> ::reylo::sqlx::Result<__Field> {
+                ::core::result::Result::Ok(::core::convert::Into::into(<Self as #ident<()>>::__reylo_read(row, places)?))
             }
         }
         #(#impls)*
@@ -1436,13 +1565,13 @@ mod tests {
         // `select '019a…' as id`: one text the statement writes, whose Rust type is a text's.
         let literal = serde_json::json!({ "kind": "literal", "type": { "kind": "string" }, "value": "019a6b2c-3d4e-7f80-9a1b-2c3d4e5f6071" });
         let one = "::reylo::__private::Uuid";
-        let read_as = format!("<Selfas__ReyloColumn0<{one}>>::__reylo_read(row)");
+        let read_as = format!("<Selfas__ReyloColumn0<{one}>>::__reylo_read(row,places)");
         // SQLite stores bytes or text in a column of either, so its value is read as it is stored.
-        let stored = "::reylo::sqlx::Row::try_get::<::reylo::__private::StoredUuid,_>(row,0)";
+        let stored = "::reylo::sqlx::Row::try_get::<::reylo::__private::StoredUuid,_>(row,places.at(0))";
         for (dialect, ty, held) in [(super::Dialect::Mysql, &bytes, &*read_as), (super::Dialect::Postgres, &text, &read_as), (super::Dialect::Sqlite, &bytes, stored), (super::Dialect::Sqlite, &text, stored), (super::Dialect::Sqlite, &literal, stored)] {
             let module = read(dialect, true, ty.clone(), false);
             assert!(module.contains(&format!("impl__ReyloColumn0<{one}>for{one}{{")) && module.contains(&format!("impl__ReyloColumn0<{one}>for::core::option::Option<{one}>{{")), "{module}");
-            assert!(module.contains(&format!("::reylo::__private::uuid({held},\"id\",SQL)")) && module.contains("Row{id:__ReyloColumn0::__reylo_from(row)?,}"), "{module}");
+            assert!(module.contains(&format!("::reylo::__private::uuid({held},\"id\",SQL)")) && module.contains("Row{id:__ReyloColumn0::__reylo_from(row,&places)?,}"), "{module}");
             // sqlx 0.8 has a `Uuid` only with its own feature, which a crate that reads none leaves off.
             assert!(!module.contains("sqlx::types::Uuid"), "{module}");
             // A column that may be NULL needs an `Option`.

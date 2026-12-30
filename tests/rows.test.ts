@@ -10,6 +10,7 @@ import { prepareRows as prepare, rowsOf, variant, type Members, type RowsType } 
 import { ParameterError, writeJson } from "../src/values.ts";
 import { array, checked, field, lite, my, pg, record } from "./descriptors.ts";
 import { on } from "./run.ts";
+import { pgPool, rowType } from "./stand-ins.ts";
 
 const prepareRows = (name: string, type: RowsType, value: unknown, dialect: Dialect, inserted: boolean) => prepare(name, type, value, dialect, inserted, type.fields.map((f) => checkFor(f.type, dialect, f.schema)));
 
@@ -279,6 +280,21 @@ test("a pgvector vector member takes an array of finite numbers, written as the 
   for (const embedding of [[], [1, NaN], ["1"], "x".length]) assert.throws(() => prepareRows("items", items, [{ embedding }], "postgres", true), /embedding.* is vector\(3\), an array of finite numbers with one at least/);
 });
 
+test("a MySQL VECTOR member takes an array of finite numbers no longer than its column, and a SET member its labels alone", () => {
+  const float = { kind: "float", exponent_bits: 8, mantissa_bits: 23 };
+  const itemsOf = structured(false, [
+    ["emb", { kind: "array", label: "vector", element: { type: float } } as unknown as EngineType, "vector(3)", false, false],
+    ["tags", { ...my("set"), element: { type: { kind: "enum", type: { kind: "string" }, values: [{ value: "a" }, { value: "b" }] } } } as EngineType, "set('a','b')", true, true],
+  ]);
+  const items = itemsOf.rows;
+  assert.equal(renderParamType(itemsOf.type, "mysql", false, itemsOf.members), `readonly { emb: number[]; tags?: Set<"a" | "b"> | null }[]`);
+  assert.equal(prepareRows("items", items, [{ emb: [1, 2.5], tags: new Set(["b", "a"]) }, { emb: [1, 2, 3], tags: "" }], "mysql", false).value, `[{"emb":[1,2.5],"tags":"b,a"},{"emb":[1,2,3],"tags":""}]`);
+  // Past the column's length MySQL stores an empty vector under INSERT IGNORE, and it reads a SET's number as the labels its bits pick.
+  for (const [row, refusal] of [[{ emb: [1, 2, 3, 4] }, /"emb" is vector\(3\), at most 3 floats; got 4/], [{ emb: [1, null] }, /"emb" element 2 is vector\(3\), a finite number; got null/], [{ emb: [NaN] }, /a finite number; got NaN/], [{ emb: [1], tags: "3" }, /"tags" is set\('a','b'\), whose labels don't include "3"/], [{ emb: [1], tags: new Set(["A"]) }, /whose labels don't include "A"/], [{ emb: [1], tags: ["a"] }, /a Set of its labels; got an array/]] as const) {
+    assert.throws(() => prepareRows("items", items, [row], "mysql", false), refusal);
+  }
+});
+
 test("an array member tells its levels from its elements as a parameter does, so a vector, a segment or an int array goes in at any depth", () => {
   const gridsOf = structured(false, [
     ["history", array(pg("halfvec")), "halfvec[]", true, true],
@@ -369,10 +385,7 @@ test("ordinary query binding refuses values in never slots before the driver see
     db.close();
   }
   const seen: unknown[][] = [];
-  const stubPg = {
-    getTypeParser: () => () => {},
-    query: async (q: any) => (seen.push(q.values ?? []), { rows: [{ ok: 1 }] }),
-  };
+  const stubPg = pgPool(async (text, values) => rowType(text, "box", ["a", "b"]) ?? (seen.push(values), { rows: [{ ok: 1 }] }));
   const pgNeverArray = defineQuery<{ xs: never[] }, { ok: number }, "one", "postgres">({
     dialect: "postgres",
     sql: "select 1 as ok where $1::text[] = '{}'",

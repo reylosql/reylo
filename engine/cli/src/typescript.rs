@@ -12,7 +12,7 @@ use regex::Regex;
 use reylo_engine_core::config;
 use reylo_engine_core::dialect::Dialect;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 /// The column the types are laid out within.
@@ -410,7 +410,7 @@ fn sqlite_declared_kind(declared: &str) -> String {
 
 const GEOMETRIC: [&str; 7] = ["point", "line", "lseg", "box", "path", "polygon", "circle"];
 
-fn geometric(t: &Value) -> Option<&str> {
+pub(crate) fn geometric(t: &Value) -> Option<&str> {
     label(t).filter(|l| GEOMETRIC.contains(l))
 }
 
@@ -569,14 +569,10 @@ fn kind_type(kind: &str) -> String {
     dedupe(parts).join(" | ")
 }
 
-fn dedupe(parts: Vec<String>) -> Vec<String> {
-    let mut kept: Vec<String> = Vec::new();
-    for part in parts {
-        if !kept.contains(&part) {
-            kept.push(part);
-        }
-    }
-    kept
+fn dedupe(mut parts: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    parts.retain(|part| seen.insert(part.clone()));
+    parts
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -586,7 +582,7 @@ fn codec_type_of(codec: &str) -> &'static str {
     match codec {
         "decimal:number" => "number",
         "decimal:decimal.js" => r#"import("decimal.js").Decimal"#,
-        "decimal:bignumber.js" => r#"import("bignumber.js").BigNumber"#,
+        "decimal:bignumber.js" => r#"import("reylo/module").Instance<typeof import("bignumber.js")>"#,
         "decimal:big.js" => r#"import("big.js").Big"#,
         "bytes:string" => "string",
         "date" => "Temporal.PlainDate",
@@ -1072,7 +1068,7 @@ fn literal_of(part: &str, primitive: &str) -> bool {
 /// `"infinity"` Postgres writes beside a date's text), and `never` adds nothing.
 fn union(parts: Vec<String>) -> String {
     // Each member once, where a part is a union itself: a member an earlier part has is left out.
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut kept: Vec<String> = Vec::new();
     for part in &parts {
         let fresh: Vec<&str> = members_of(part).into_iter().filter(|member| !seen.contains(member)).collect();
@@ -1084,7 +1080,8 @@ fn union(parts: Vec<String>) -> String {
     if kept.iter().any(|p| p == JSON_TYPE) {
         return JSON_TYPE.into();
     }
-    let absorbed = |p: &str| ["string", "number", "boolean"].iter().any(|primitive| kept.iter().any(|k| k == primitive) && literal_of(p, primitive));
+    let primitives: Vec<&str> = ["string", "number", "boolean"].into_iter().filter(|primitive| kept.iter().any(|k| k == primitive)).collect();
+    let absorbed = |p: &str| primitives.iter().any(|primitive| literal_of(p, primitive));
     let real: Vec<String> = kept.iter().filter(|p| *p != "never" && !absorbed(p)).cloned().collect();
     if real.is_empty() {
         "never".into()
@@ -1274,7 +1271,8 @@ fn param_type(t: &Value, dialect: Dialect, in_row: bool, members: Option<&Value>
         }
         if kind.ends_with("[]") {
             let element = render_param_type(&t["element"]["type"], dialect, in_row, None, codecs);
-            let inner = if in_row && self::kind(&t["element"]["type"]) != "never" { or_null(&element) } else { element };
+            // A MySQL VECTOR's floats are never null.
+            let inner = if in_row && dialect != Dialect::Mysql && self::kind(&t["element"]["type"]) != "never" { or_null(&element) } else { element };
             let element = match element_key {
                 Some(key) => id_type(&inner, key),
                 None => inner,

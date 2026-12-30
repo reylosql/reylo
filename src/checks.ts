@@ -4,7 +4,7 @@
 // ones its members' types need and an app's bundle holds no other: the engine writes the choice
 // into the module (engine/cli/src/ts_pieces.rs), and `checkFor` and `castCheckFor` make it for a
 // query defined by hand. `checkAny` takes any type, the rare ones with it.
-import { asList, holdsWholeArrays, isMysqlBits, type EngineType, type JsonSchema } from "./engine-type.ts";
+import { asList, bareName, holdsWholeArrays, isMysqlBits, isMysqlSet, type EngineType, type JsonSchema } from "./engine-type.ts";
 import { formats } from "./json-formats.ts";
 import { validate, withDefaults, type Format } from "./json-schema.ts";
 import { bitsInteger, columnKind, delimiterOf, describe, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, wideInteger, writeJson, zoned } from "./values.ts";
@@ -51,6 +51,15 @@ export const checkLabel: Check = (type, written, v, _, fail) => {
   const { values, label } = type as EngineType & { kind: "enum" }, labels = values.map((l) => l.value);
   if (typeof v === "string" && labels.includes(v)) return v;
   return fail(`is the enum ${label ?? written}, one of ${labels.map((l) => JSON.stringify(l)).join(", ")}; got ${describe(v)}.`);
+};
+
+/** A SET, as `.run()` returns one, or its labels joined by commas, written as that text. Each is one of the SET's: MySQL leaves out any other, and only a strict insert says so. */
+export const checkSet: Check = (type, written, v, _, fail) => {
+  const element = (type as EngineType & { kind: "array" }).element.type;
+  const labels = element.kind === "enum" ? element.values.map((l) => l.value) : undefined;
+  const members: unknown[] = v instanceof Set ? [...v] : typeof v === "string" ? (v === "" ? [] : v.split(",")) : fail(`is ${written}, a Set of its labels; got ${describe(v)}.`);
+  for (const m of members) if (typeof m !== "string" || labels?.includes(m) === false) fail(`is ${written}, whose labels don't include ${describe(m)}.`);
+  return members.join(",");
 };
 
 // BigInt calls, not literals: a project that type-checks these sources for a target below ES2020
@@ -224,6 +233,7 @@ function own(type: EngineType, dialect: Dialect): Check | undefined {
     case "enum":
       return type.type.kind === "string" ? checkLabel : undefined;
     case "array": {
+      if (dialect === "mysql" && isMysqlSet(type)) return checkSet;
       const element = type.element.type;
       if (dialect !== "postgres" || !columnKind(type, dialect).endsWith("[]") || holdsWholeArrays(type) || element.kind === "json" || element.kind === "array") return undefined;
       const check = own(element, dialect);
@@ -231,8 +241,10 @@ function own(type: EngineType, dialect: Dialect): Check | undefined {
     }
     case "uuid":
       return checkUuid;
-    case "literal":
+    // A Postgres inet or cidr, an IPv4 or an IPv6 address, is its text.
     case "union":
+      return dialect === "postgres" && columnKind(type, dialect) === "text" ? checkPlain : undefined;
+    case "literal":
     case "struct":
     case "range":
     case "multirange":
@@ -257,7 +269,9 @@ function own(type: EngineType, dialect: Dialect): Check | undefined {
     case "timestamp":
     case "date":
       return checkDate;
+    // A MySQL geometry is its bytes.
     case "bytes":
+    case "geometry":
       return checkBytes;
     case "interval":
       return checkInterval;
@@ -387,6 +401,8 @@ export const checkAny: Check = (type, written, v, dialect, fail) => {
       if (dialect === "postgres" && ["lseg", "polygon"].includes(kind)) return postgresLiteral(type, v, (message) => fail(`is ${message}`));
       if (!kind.endsWith("[]")) break;
       if (!Array.isArray(v)) return fail(`is ${written}, an array; got ${describe(v)}.`);
+      // The statement refuses a longer one too (engine/core/src/structured.rs, `carried`), naming no member.
+      if (dialect === "mysql" && bareName(type) === "vector" && v.length > (lengthOf(written) ?? 2048)) return fail(`is ${written}, at most ${lengthOf(written) ?? 2048} floats; got ${v.length}.`);
       const element = elementOf(written), inner = type.element.type;
       // A level of a Postgres array is told from one element as a parameter tells it (src/values.ts).
       const each = columnKind(inner, dialect);
@@ -395,7 +411,8 @@ export const checkAny: Check = (type, written, v, dialect, fail) => {
       // array inside a member as one more dimension.
       const whole = dialect === "postgres" && holdsWholeArrays(type);
       return v.map((e, i) => {
-        if (e === null && inner.kind !== "never") return null;
+        // A MySQL VECTOR, its one array here, holds no null.
+        if (e === null && inner.kind !== "never" && dialect !== "mysql") return null;
         const at = (message: string) => fail(`element ${i + 1} ${message}`);
         if (inner.kind === "never") return checkAny(inner, element, e, dialect, at);
         if (whole) {

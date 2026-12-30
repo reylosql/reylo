@@ -2,8 +2,8 @@
 // the runtime hook — and one cache they share: `reylo/.cache/` in the project
 // file, one entry per statement and server. The cache is only for speed. An entry records the
 // current and previous schemas; while the database answers, an unseen schema is analyzed live,
-// and while it does not, or no URL names it, the entries are used as they are, so a build that
-// cannot reach the database runs on what an earlier type check or build wrote.
+// and while it does not, no URL names it, or `REYLO_OFFLINE` is on, the entries are used as they are,
+// so a build that cannot reach the database runs on what an earlier type check or build wrote.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join, relative } from "node:path";
@@ -107,6 +107,7 @@ export class Session {
   /** The engine of the project's database, or why there is none, which an analysis reports. */
   #engine!: Engine | MissingEngine;
   #engineFingerprint!: string;
+  #emitter!: string;
   readonly #idle: number;
   /** Where the project was resolved from, the directory of the file it was resolved for, and with what environment, for `#reread`. */
   readonly #dir: string;
@@ -117,6 +118,8 @@ export class Session {
   #io: Promise<Io> | undefined;
   /** The URL the connection opens: the project's, until a command in `direct_url` gives a fresh one. */
   #url: string | undefined;
+  /** Whether a refused login had `direct_url`'s command run again, whose output the project resolves with from then on. */
+  urlAsked = false;
   #busy = 0;
   #live: Promise<void> | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
@@ -145,6 +148,7 @@ export class Session {
     this.project = project;
     this.#url = project.url;
     this.#engineFingerprint = engine instanceof MissingEngine ? "unknown" : engine.cache;
+    this.#emitter = engine instanceof MissingEngine ? "unknown" : engine.program;
   }
 
   /**
@@ -217,6 +221,24 @@ export class Session {
   }
 
   /**
+   * The module `reylo/.cache/modules/` keeps of the file `input` names, where the same `reylo` wrote it
+   * from the same `input`, and what keeps another in its place. The input is all a module is written
+   * from, so a new analysis, statement or setting is another input, and nothing else outdates one.
+   */
+  keptModule(input: { source: string }): { module?: EmittedModule; keep(module: EmittedModule): void } {
+    const file = join(this.project.cache, "modules", `${sha256(input.source).slice(0, 32)}.json`);
+    const from = JSON.stringify([this.#emitter, input]);
+    // One checksum of the input and the module, so that a damaged file is no more a match than another input's.
+    const sum = ({ code, libraries }: EmittedModule) => sha256(JSON.stringify([from, code, libraries]));
+    const keep = (module: EmittedModule) => void writeCache(this.project.cache, file, JSON.stringify({ sum: sum(module), code: module.code, libraries: module.libraries }) + "\n");
+    try {
+      const kept = JSON.parse(readFileSync(file, "utf8")) as EmittedModule & { sum: string };
+      if (kept.sum === sum(kept)) return { module: kept, keep };
+    } catch {}
+    return { keep };
+  }
+
+  /**
    * Where this session's entry for a statement lives, whether or not it exists yet: named by the
    * statement, then by the server. Two databases keep an entry each, and one whose schema matches
    * reads the other's (`#sameSchema`), so a fresh database built by the same migrations analyzes
@@ -233,26 +255,24 @@ export class Session {
 
   /**
    * The statement's entry for a session that cannot reach its database, or has no URL: its own
-   * server's, else the newest from any other where `others` allows. A URL that names a server and
-   * fails reads that server's entry alone, since another's says nothing of the database the URL
-   * asks for, and a mistyped host would otherwise build from whichever database was analyzed
-   * last. A database that is a file has no server to mistake: its project built elsewhere, as in
-   * a container, names the same file at another path; but a file the caller named (`--url`) is the
-   * one it asked for, so a typo in it reads no other database's entry.
+   * server's, else the best of any other's where `others` allows (`byRank`). A URL that names a
+   * server and fails reads that server's entry alone, since another's says nothing of the database
+   * the URL asks for, and a mistyped host would otherwise build from whichever database was
+   * analyzed last. A database that is a file has no server to mistake: its project built elsewhere,
+   * as in a container, names the same file at another path; but a file the caller named (`--url`)
+   * is the one it asked for, so a typo in it reads no other database's entry.
    */
   #offlineEntry(sql: string, others = !this.project.url || (this.project.dialect === "sqlite" && this.#given === undefined)): { file: string; entry: Entry } | undefined {
     const own = this.entryFile(sql);
     const entry = readEntry(own);
     if (entry) return { file: own, entry };
     if (!others) return undefined;
-    // Newest by the time the entry records, since a copy (`cp -r`, `fs.cpSync`, a CI artifact) may
-    // reset the file's.
-    let newest: { file: string; entry: Entry } | undefined;
+    let best: { file: string; entry: Entry } | undefined;
     for (const file of this.#entries(this.#statementKey(sql))) {
       const other = readEntry(file);
-      if (other && (!newest || (other.at ?? -Infinity) > (newest.entry.at ?? -Infinity))) newest = { file, entry: other };
+      if (other && (!best || byRank(other, best.entry) > 0)) best = { file, entry: other };
     }
-    return newest;
+    return best;
   }
 
   /** The file names `reylo/.cache/queries` holds of a statement, by its key. */
@@ -294,12 +314,11 @@ export class Session {
     return best;
   }
 
-  /** A per-build database has a new URL each time. Keep the last few. */
+  /** A per-build database has a new URL each time. Keep the last few, and let go of errors first, so that databases without the tables never evict the analysis an offline build reads. */
   #prune(files: Set<string>, written: string): void {
     if (files.size <= ENTRIES_KEPT) return;
     const others = [...files].filter((f) => f !== written);
-    const at = (file: string) => readEntry(file)?.at ?? -Infinity;
-    const oldest = others.map((file) => [at(file), file] as const).sort((a, b) => a[0] - b[0]);
+    const oldest = others.map((file) => [readEntry(file), file] as const).sort((a, b) => byRank(a[0], b[0]));
     for (const [, file] of oldest.slice(0, others.length - ENTRIES_KEPT + 1)) {
       try {
         rmSync(file, { force: true });
@@ -412,10 +431,11 @@ export class Session {
     const project = options.project && !options.project.error ? options.project : this.project;
     if (this.project.error) return { ok: false, message: this.project.error, code: DIAGNOSTIC.project };
     const canRead = options.store !== false && !options.force;
-    // With no URL, `reylo/.cache/` answers as it does where the database cannot be reached (the dialect
+    // With no URL, or offline, `reylo/.cache/` answers as it does where the database cannot be reached (the dialect
     // is the one its entries record, src/project.ts), and a statement it lacks needs a URL.
     if (!this.project.url) {
       if (project.requireLive) return { ok: false, message: `REYLO_REQUIRE_LIVE=1: ${project.missingUrl}`, code: DIAGNOSTIC.noDatabase };
+      if (project.offline && this.#engine instanceof MissingEngine) return { ok: false, message: this.#engine.message, code: DIAGNOSTIC.project };
       const hit = canRead && !(this.#engine instanceof MissingEngine) ? this.#offlineEntry(sql) : undefined;
       return hit ? { ok: true, analysis: hit.entry.analysis, source: "cache", entry: hit.file, unverified: this.#unverified(hit.entry, undefined, project) } : { ok: false, message: project.missingUrl, code: DIAGNOSTIC.noDatabase };
     }
@@ -605,6 +625,7 @@ export class Session {
 
   /** Reads the schema's fingerprint again now, however recent the last read; whether it changed. */
   async recheck(): Promise<boolean> {
+    if (!this.project.url) return false;
     const before = this.#schema?.value;
     // A forced check must start after the analysis that requested it, not join an older read.
     if (this.#schemaPending) await this.#schemaPending;
@@ -617,7 +638,7 @@ export class Session {
    * (`Outcome.unverified`): why the database was not asked, and the day the entry was written.
    */
   #unverified(entry: Entry, why?: string, project = this.project): string {
-    const found = this.project.url ? this.cannotConnect(why, project) : "no database URL is set";
+    const found = this.project.url ? this.cannotConnect(why, project) : this.project.offline ? "offline (REYLO_OFFLINE in the environment)" : "no database URL is set";
     const at = entry.analyzedAt ?? entry.at;
     const date = new Date(at);
     const day = Number.isFinite(date.getTime()) ? `, analyzed ${date.toISOString().slice(0, 10)}` : "";
@@ -779,6 +800,7 @@ export class Session {
    */
   #freshUrl(e: unknown): string | undefined {
     if (!refusedLogin(e)) return undefined;
+    this.urlAsked = true;
     const fresh = this.project.refreshUrl?.();
     if (fresh === undefined || fresh === this.#url) return undefined;
     this.#url = fresh;
@@ -884,6 +906,18 @@ function listed(pair: string): string {
 /** Whether an analysis may stand in `reylo/.cache/`: none of its diagnostics carries an error no analysis is kept with (src/server-errors.ts). */
 function keptAnalysis(dialect: Dialect, analysis: Analysis): boolean {
   return analysis.diagnostics.every((d) => d.server_code === undefined || keptError(dialect, d.server_code, d.message));
+}
+
+/**
+ * Orders two entries by how well each answers with no database to hold it to, best last: one that
+ * types the statement over an error, which may be only a database without the project's tables, then
+ * the newest (`rank` in rust/reylo-build/src/cache.rs, which shares the cache). A Postgres session's
+ * DateStyle is no error to a Rust build. An entry's own time is read, since a copy (`cp -r`,
+ * `fs.cpSync`, a CI artifact) may reset the file's.
+ */
+function byRank(a: Entry | undefined, b: Entry | undefined): number {
+  const typed = (entry: Entry | undefined) => (entry === undefined ? -1 : Number(entry.analysis.diagnostics.every((d) => d.code === DIAGNOSTIC.dateStyle)));
+  return typed(a) - typed(b) || (a?.at ?? 0) - (b?.at ?? 0);
 }
 
 function valid(entry: Entry): boolean {

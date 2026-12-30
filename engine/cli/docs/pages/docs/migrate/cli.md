@@ -47,6 +47,11 @@ Flags:
   --url <url>              Use this database instead of direct_url
   --json                   Print the result as one JSON object
   -h, --help               Print this help
+
+Exit codes:
+  0  It worked, and nothing is out of step
+  1  A migration is pending, was refused, or failed
+  2  Can't reach the database, or can't read the command
 ```
 
 ### `init`
@@ -83,7 +88,8 @@ It leaves out its own history table, and those of other migration tools:
 
 | Tool | Table |
 | --- | --- |
-| Prisma Migrate | `_prisma_migrations` |
+| Prisma 8 | `config`, `contract`, `ledger`, and `signatures`, in its `prisma` schema on Postgres |
+| Prisma 7 | `_prisma_migrations` |
 | Drizzle Kit | `__drizzle_migrations`, in its `drizzle` schema on Postgres |
 | Knex | `knex_migrations`, `knex_migrations_lock` |
 | Kysely | `kysely_migration`, `kysely_migration_lock` |
@@ -681,6 +687,11 @@ Flags:
   --url <url>              Use this database instead of direct_url
   --json                   Print the result as one JSON object
   -h, --help               Print this help
+
+Exit codes:
+  0  It worked
+  1  The command was refused or failed
+  2  Can't reach the database, or can't read the command
 ```
 
 ### `push`
@@ -775,6 +786,8 @@ Resetting postgres://localhost:5432/app
 ✓ Rebuilt from 2 migrations
 ```
 
+Objects under [`migrate.exclude`](https://reylo.dev/docs/configuration#migrateexclude) stay too. A reset can't rerun a plain `create` for one of them. Take the object off the list first, or drop it yourself. Either way, you lose its rows.
+
 ### `wipe`
 
 Deletes every row, keeping the schema and the history.
@@ -815,6 +828,42 @@ To save it over `schema.sql`, write a temporary file first so a failed run can't
 ```terminal
 $ reylo db introspect > schema.new.sql && mv schema.new.sql reylo/schema.sql
 ```
+
+## Exit codes
+
+A script can tell a waiting migration from a database that's down:
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | It worked, and nothing is out of step |
+| `1` | A migration is pending, was refused, or failed |
+| `2` | Reylo couldn't reach the database, or the command has a mistake in it |
+
+Any of these is a `2`:
+
+- Nothing listens at the address, or the host doesn't resolve
+- The server doesn't answer in time, or refuses the login
+- The connection is lost before the command finishes
+- The SQLite file is missing
+
+After a `2`, a script can try again. This job waits for a database that's still starting:
+
+```sh
+for try in 1 2 3 4 5; do
+  reylo migrate deploy && exit 0
+  [ $? -eq 2 ] || exit 1 # refused or failed: a retry won't help
+  sleep 5
+done
+exit 2
+```
+
+If `deploy` loses its connection, some migrations may have run. The next deploy reads your database's history:
+
+- **On Postgres, SQLite, and SQL Server,** it runs the rest.
+- **On MySQL,** it runs the rest too, unless one was cut off partway. Then it exits `1` until you [settle it](https://reylo.dev/docs/migrate/mysql#interrupted-deploys-and-executable-comments).
+- **On Aurora DSQL and Turso Cloud,** it may exit `1` because the lost run still holds the database. Once no other deploy is running, free it with [`reylo migrate release`](https://reylo.dev/docs/migrate/cli#release).
+
+With `--json`, the code is also in `exit`. With `deploy --dry-run -- <command>`, the code is your command's once it runs.
 
 ## Configuration
 

@@ -145,7 +145,9 @@ const SCRIPT: &str = r#"
       } else if (r.op === "probe") {
         // Whether Turso's engine takes these statements on an empty database of its own, which every
         // feature is on for, so that only what it can't read refuses them.
-        const probe = await connect(":memory:", { experimental: [...new Set([...experimental, "views", "strict", "generated_columns", "without_rowid", "custom_types"])] });
+        // Custom types are none of 0.9's, which refuses to open with their flag.
+        const features = [...new Set([...experimental, "views", "strict", "generated_columns", "without_rowid"])];
+        const probe = await connect(":memory:", { experimental: [...features, "custom_types"] }).catch(() => connect(":memory:", { experimental: features }));
         try {
           for (const sql of r.sql) await probe.exec(sql);
           send({ id: r.id });
@@ -238,7 +240,7 @@ impl Host {
             Ok(ready) if ready.get("ready").is_some() => runtime.experimental = serde_json::from_value(ready["experimental"].clone()).unwrap_or_default(),
             Ok(_) => return Err(refused("the runtime answered nothing")),
             Err((e, true)) => return Err(missing(format!("the project has none ({e}): install @tursodatabase/database in the project"))),
-            Err((e, false)) => return Err(refused(&format!("it couldn't open the file: {e}"))),
+            Err((e, false)) => return Err(refused(&format!("it couldn't open the file: {e}")).lost(true)),
         }
         let experimental = runtime.experimental.clone();
         let runtime = Arc::new(tokio::sync::Mutex::new(runtime));

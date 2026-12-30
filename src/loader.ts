@@ -8,12 +8,13 @@
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { Session } from "./analyze.ts";
-import { libraryProblem, ownershipCandidates, refusalOf, sourceName } from "./project.ts";
+import { commandModule } from "./command-module.ts";
+import { insideCommand, libraryProblem, ownershipCandidates, refusalOf, sourceName } from "./project.ts";
 import { analysisWithBases } from "./engine-type.ts";
 import type { Codecs, Library } from "./codecs.ts";
 import type { Dialect } from "./definition.ts";
 import { DIAGNOSTIC, untypedBy, type Analysis, type Lexed } from "./engine-core.ts";
-import { accept, buildEnvironment, currentBatch, invalidateBuild, observeBatch, type BuildInputs } from "./build-inputs.ts";
+import { accept, buildEnvironment, current, currentBatch, invalidateBuild, observeBatch, type BuildInputs } from "./build-inputs.ts";
 
 /** The project files that choose a module's project and settings, which a bundler watches: those there now, and those that would change it once created. */
 type ModuleWatches = { watched: string[]; missing: string[] };
@@ -42,27 +43,68 @@ export async function sqlModule(path: string, sql: string, env?: NodeJS.ProcessE
   return result;
 }
 
+/**
+ * The text of the statement's module for a program that loads its `.sql` files as it runs (the
+ * preload, Bun's runtime plugin). Inside a command of the file's own project, a file that can't be
+ * typed loads all the same, and its query throws why when it is run (src/command-module.ts).
+ */
+export async function runtimeModule(path: string, sql: string, env: NodeJS.ProcessEnv = process.env): Promise<string> {
+  const result = await bundledModule(path, sql, undefined, env);
+  if (!("error" in result)) return result.code;
+  if (insideCommand(dirname(path), env)) return commandModule(sql, result.error.message);
+  throw result.error;
+}
+
+/** What a directory's `.sql` files resolved to: the session of their project, the files that decided it, each with its version, whether those changed as they were read, and the files a bundler watches. */
+type Resolved = { env: NodeJS.ProcessEnv; observed: BuildInputs; moved: boolean; session: Session; files: string[] };
+/** By the directory, and the working directory, from which a relative `REYLO_CONFIG` is read. */
+const resolved = new Map<string, Resolved>();
+const resolvedKey = (from: string) => `${from}\0${process.cwd()}`;
+
+/**
+ * What the directory last resolved to, while every file that decided it is as it was, those that
+ * weren't there included. Not where something else decides it too: `process.env` itself, which a
+ * program may change; with no URL, the entries of `reylo/.cache/`; a `direct_url` command run again
+ * since, which may have printed another URL; and where a build must read the database, the build,
+ * whose session is its own.
+ */
+function stillResolved(key: string, env: NodeJS.ProcessEnv): Resolved | undefined {
+  const known = resolved.get(key);
+  if (!known || known.env !== env || env === process.env) return undefined;
+  const { session, observed } = known;
+  const { url, requireLive } = session.project;
+  return url && !requireLive && !session.urlAsked && Session.opened().includes(session) && current(observed) ? known : undefined;
+}
+
+async function resolveFrom(from: string, env: NodeJS.ProcessEnv): Promise<Resolved> {
+  const observed: BuildInputs = new Map();
+  const candidates = [...new Set(ownershipCandidates(from, env, true))];
+  await observeBatch(observed, candidates);
+  // A boundary can disappear while concurrent loads wait to sample their
+  // shared candidates, exposing ancestors that were not in the first set.
+  const after = [...new Set(ownershipCandidates(from, env, true))];
+  const moved = candidates.length !== after.length || candidates.some((candidate, i) => candidate !== after[i]);
+  const session = await Session.for(from, env, undefined, observed);
+  return { env, observed, moved, session, files: watchedFiles(session, from, env) };
+}
+
 /** Even a failed build watches the files that chose the project, so correcting a bad URL or
  * removing a conflicting project file rebuilds the module without an edit to the SQL. */
 export async function bundledModule(path: string, sql: string, build?: object, env = buildEnvironment(build)): Promise<SqlModule | (ModuleWatches & { error: Error })> {
+  const from = dirname(path);
   for (let attempt = 0; ; attempt++) {
-    const observed: BuildInputs = new Map();
-    const candidates = [...new Set(ownershipCandidates(dirname(path), env, true))];
-    await observeBatch(observed, candidates);
-    // A boundary can disappear while concurrent loads wait to sample their
-    // shared candidates, exposing ancestors that were not in the first set.
-    const after = [...new Set(ownershipCandidates(dirname(path), env, true))];
-    const moved = candidates.length !== after.length || candidates.some((candidate, i) => candidate !== after[i]);
-    const session = await Session.for(dirname(path), env, undefined, observed);
+    const key = resolvedKey(from);
+    const found = stillResolved(key, env) ?? (await resolveFrom(from, env));
+    const { observed, session } = found;
     let result: { code: string; entry: string } | { error: Error };
     try {
-      const { input, entry } = await moduleInputOf(path, sql, session, env);
-      result = { code: await emit(path, session, input), entry };
+      result = await moduleOf(path, sql, session);
     } catch (error) {
       result = { error: error as Error };
     }
-    const inputs = watchInputs(session, dirname(path), env);
-    if (!moved && await currentBatch(observed)) {
+    const inputs = watchInputs(found.files);
+    if (!found.moved && await currentBatch(observed)) {
+      if (!("error" in result) && key === resolvedKey(from)) resolved.set(key, found);
       if (!accept(build, observed)) return { error: new Error(`${path}: project or package inputs changed during the build; try again.`), ...inputs };
       return { ...result, ...inputs };
     }
@@ -70,39 +112,60 @@ export async function bundledModule(path: string, sql: string, build?: object, e
       invalidateBuild(build);
       // The last attempt may have left a different project in charge. Watch that project's inputs
       // too, so fixing its configuration can recover the failed build.
-      const current = watchInputs(await Session.for(dirname(path), env), dirname(path), env);
-      const missing = new Set([...inputs.missing, ...current.missing]);
-      const watched = new Set([...inputs.watched, ...current.watched]);
+      const now = watchInputs(watchedFiles(await Session.for(from, env), from, env));
+      const missing = new Set([...inputs.missing, ...now.missing]);
+      const watched = new Set([...inputs.watched, ...now.watched]);
       for (const file of missing) watched.delete(file);
       return { error: new Error(`${path}: project config or package files changed repeatedly during the build; try again.`), watched: [...watched], missing: [...missing] };
     }
   }
 }
 
-async function emit(path: string, session: Session, input: ModuleInput): Promise<string> {
-  const emitted = await session.emit(input, true);
+/** The module of the statement `sql`: the one kept in `reylo/.cache/` where it was written from the same analysis, settings and `reylo`, else a new one, which is kept. */
+async function moduleOf(path: string, sql: string, session: Session): Promise<{ code: string; entry: string }> {
+  const { input, entry } = await moduleInputOf(path, sql, session);
+  const kept = session.keptModule(input);
+  const emitted = kept.module ?? (await session.emit({ ...input, params: await paramsOf(path, input, session) }, true));
+  if (!kept.module) kept.keep(emitted);
   // The libraries a codec builds values with are imported from the app's own install beside the
   // `.sql` file.
   for (const library of emitted.libraries as Library[]) {
     const missing = libraryProblem(library, dirname(path));
     if (missing) throw new Error(`${path}: ${missing}`);
   }
-  return emitted.code;
+  return { code: emitted.code, entry };
 }
 
-function watchInputs(session: Session, from: string, env: NodeJS.ProcessEnv): ModuleWatches {
+function watchedFiles(session: Session, from: string, env: NodeJS.ProcessEnv): string[] {
+  return [...new Set([...session.project.watched, ...ownershipCandidates(from, env)])];
+}
+
+function watchInputs(files: string[]): ModuleWatches {
   const watched: string[] = [];
   const missing: string[] = [];
-  for (const file of new Set([...session.project.watched, ...ownershipCandidates(from, env)])) (existsSync(file) ? watched : missing).push(file);
+  for (const file of files) (existsSync(file) ? watched : missing).push(file);
   return { watched, missing };
 }
 
+/** The statement's parameters by name, in the order it first writes them. */
+async function paramsOf(path: string, { analysis, raw, dialect }: Omit<ModuleInput, "params">, session: Session): Promise<string[]> {
+  // A MySQL session reads its strings by its sql_mode, which the analysis asked for: its
+  // placeholders are the ones the server finds.
+  if (dialect === "mysql") return analysis.params.map((p) => p.name);
+  try {
+    return (await session.lex(raw)).params;
+  } catch (e) {
+    throw new Error(`${path}: ${(e as Error).message}`);
+  }
+}
+
 /**
- * What the module of the statement `sql`, read from the file at `path`, is written from,
- * typed by the project's database, with the session that analyzed it and the `reylo/.cache/` entry
- * the analysis came from; or the error that fails the build, which starts with `path`.
+ * What the module of the statement `sql`, read from the file at `path`, is written from, typed by
+ * the project's database, but for its parameters' names, which the statement holds; and the
+ * `reylo/.cache/` entry the analysis came from. Or the error that fails the build, which starts with
+ * `path`.
  */
-export async function moduleInputOf(path: string, sql: string, session?: Session, env: NodeJS.ProcessEnv = process.env) {
+export async function moduleInputOf(path: string, sql: string, session?: Session): Promise<{ input: Omit<ModuleInput, "params">; entry: string }> {
   session ??= await Session.for(dirname(path));
   let outcome = await session.analyze(sql);
   // A statement nothing typed may have been analyzed against a schema read a few seconds
@@ -122,21 +185,9 @@ export async function moduleInputOf(path: string, sql: string, session?: Session
   // its module would run a statement with no columns and any number of rows.
   const untyped = untypedBy(analysis);
   if (untyped) throw new Error(`${path}:${place(sql, untyped.start)}: ${untyped.code === DIAGNOSTIC.refused ? refusalOf(session.project, outcome.unverified, untyped.message) : untyped.message}`);
-  let params: string[];
-  if (session.project.dialect === "mysql") {
-    // A MySQL session reads its strings by its sql_mode, which the analysis asked for: its
-    // placeholders are the ones the server finds.
-    params = analysis.params.map((p) => p.name);
-  } else {
-    try {
-      params = (await session.lex(sql)).params;
-    } catch (e) {
-      throw new Error(`${path}: ${(e as Error).message}`);
-    }
-  }
   const dialect = session.project.dialect;
-  const input: ModuleInput = { analysis, raw: sql, params, marks: undefined, source: sourceName(path, env), dialect, codecs: session.project.codecs, sqlcommenter: session.project.sqlcommenter, allowNestedArrays: session.project.allowNestedArrays };
-  return { input, session, entry: outcome.entry };
+  const input = { analysis, raw: sql, marks: undefined, source: sourceName(path, session.project.root), dialect, codecs: session.project.codecs, sqlcommenter: session.project.sqlcommenter, allowNestedArrays: session.project.allowNestedArrays };
+  return { input, entry: outcome.entry };
 }
 
 /**
@@ -158,7 +209,7 @@ export type ModuleInput = {
 };
 
 /** The compiled statement without the file's trailing blank lines: the module's `sql`. The comment naming the file is added where the statement is sent (src/statement.ts, `sent`). */
-export function compiledText(m: ModuleInput): string {
+export function compiledText(m: Pick<ModuleInput, "analysis">): string {
   return trimmedStatement(m.analysis.rewritten.sql);
 }
 

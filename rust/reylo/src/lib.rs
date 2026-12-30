@@ -193,6 +193,79 @@ pub mod __private {
         })
     }
 
+    /// Where a row holds each of its statement's columns: where the statement has them, or where each is.
+    pub struct Places(Option<Vec<usize>>);
+
+    impl Places {
+        pub fn at(&self, index: usize) -> usize {
+            self.0.as_ref().map_or(index, |places| places[index])
+        }
+    }
+
+    /// Finds each of `columns` in a row by its name. A `*` returns its table's columns in the table's own
+    /// order, which can be another on the database the app runs on, with others added since. A name the row
+    /// has twice, as once a table beside a `*` gains a column of the same name, says nothing of which.
+    pub fn places<R: sqlx::Row>(row: &R, columns: &[&str]) -> sqlx::Result<Places> {
+        find(row.columns().iter().map(sqlx::Column::name), columns).map(Places)
+    }
+
+    fn find<'r>(row: impl Iterator<Item = &'r str> + Clone, columns: &[&str]) -> sqlx::Result<Option<Vec<usize>>> {
+        // No two of a statement's columns share a name.
+        if row.clone().eq(columns.iter().copied()) {
+            return Ok(None);
+        }
+        let place = |column: &&str| {
+            let mut found = row.clone().enumerate().filter(|(_, name)| name == column).map(|(at, _)| at);
+            match (found.next(), found.next()) {
+                (Some(at), None) => Ok(at),
+                (None, _) => Err(sqlx::Error::ColumnNotFound(column.to_string())),
+                _ => Err(sqlx::Error::ColumnDecode { index: column.to_string(), source: "this database returns two columns of this name: list the columns in place of `*`, or give one another name with `as`".into() }),
+            }
+        };
+        columns.iter().map(place).collect::<sqlx::Result<_>>().map(Some)
+    }
+
+    /// A failed read of the column at a place in the row, under the column's name.
+    pub fn named<R: sqlx::Row>(row: &R, error: sqlx::Error) -> sqlx::Error {
+        under_name(row.columns().iter().map(sqlx::Column::name), error)
+    }
+
+    fn under_name<'r>(mut row: impl Iterator<Item = &'r str>, error: sqlx::Error) -> sqlx::Error {
+        match error {
+            sqlx::Error::ColumnDecode { index, source } => {
+                let name = index.parse::<usize>().ok().and_then(|at| row.nth(at));
+                sqlx::Error::ColumnDecode { index: name.map_or(index, String::from), source }
+            }
+            error => error,
+        }
+    }
+
+    /// The fields of a Postgres row value in the order its statement was typed with, each that is a row
+    /// value itself, or an array of one, with its own.
+    #[cfg(feature = "postgres")]
+    pub struct PgFields(pub &'static [(&'static str, Option<&'static PgFields>)]);
+
+    /// Refuses a row value whose fields are in another order on this database: Postgres sends them by
+    /// position alone, so two of one type would trade places. An anonymous record names no fields.
+    #[cfg(feature = "postgres")]
+    pub fn same_fields(ty: &sqlx::postgres::PgTypeInfo, expected: &PgFields) -> Result<(), sqlx::error::BoxDynError> {
+        use sqlx::postgres::PgTypeKind;
+        match ty.kind() {
+            PgTypeKind::Domain(base) => same_fields(base, expected),
+            PgTypeKind::Array(element) => same_fields(element, expected),
+            PgTypeKind::Composite(fields) => {
+                if !fields.iter().map(|(name, _)| name.as_str()).eq(expected.0.iter().map(|(name, _)| *name)) {
+                    let here = fields.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+                    let typed = expected.0.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", ");
+                    let name = sqlx::TypeInfo::name(ty);
+                    return Err(format!("{name} is ({here}) on this database, and ({typed}) on the one this query was typed with. Postgres sends a row's fields by position: select its columns, or to_jsonb(…), which names them").into());
+                }
+                fields.iter().zip(expected.0).filter_map(|((_, ty), (_, inner))| inner.map(|inner| (ty, inner))).try_for_each(|(ty, inner)| same_fields(ty, inner))
+            }
+            _ => Ok(()),
+        }
+    }
+
     #[cfg(feature = "uuid")]
     pub use ::uuid::Uuid;
 
@@ -317,7 +390,35 @@ pub mod __private {
 
     #[cfg(test)]
     mod tests {
-        use super::{casts_into, label_hash, same_text};
+        use super::{casts_into, find, label_hash, same_text, under_name};
+        use crate::sqlx;
+
+        #[test]
+        fn a_failed_read_names_its_column_and_keeps_its_cause() {
+            let failed = |index: &str| sqlx::Error::ColumnDecode { index: index.into(), source: Box::new(std::fmt::Error) };
+            let row = ["id", "2"];
+            let index = |error| match under_name(row.into_iter(), error) {
+                sqlx::Error::ColumnDecode { index, source } if source.is::<std::fmt::Error>() => index,
+                other => panic!("{other}"),
+            };
+            assert_eq!([index(failed("0")), index(failed("1")), index(failed("7")), index(failed("role"))], ["id", "2", "7", "role"]);
+            assert!(matches!(under_name(row.into_iter(), sqlx::Error::RowNotFound), sqlx::Error::RowNotFound));
+        }
+
+        #[test]
+        fn a_column_is_found_by_its_name_wherever_the_row_has_it() {
+            let columns = ["id", "given", "family"];
+            let at = |row: &[&str]| find(row.iter().copied(), &columns).map_err(|e| e.to_string());
+            assert_eq!(at(&["id", "given", "family"]), Ok(None));
+            assert_eq!(at(&["id", "given", "family", "added"]), Ok(Some(vec![0, 1, 2])));
+            assert_eq!(at(&["family", "added", "given", "id"]), Ok(Some(vec![3, 2, 0])));
+            // One the table no longer has, dropped or renamed, is never the column that took its place.
+            for row in [&["id", "family"][..], &["id", "nickname", "family"]] {
+                assert_eq!(at(row), Err("no column found for name: given".into()));
+            }
+            // `select c.*, o.family`, once the first table has a family too.
+            assert!(at(&["id", "given", "family", "family"]).unwrap_err().contains("column family: this database returns two columns of this name"));
+        }
 
         #[test]
         fn a_list_casts_into_any_enum_with_each_of_its_values_and_a_type_only_into_itself() {

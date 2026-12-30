@@ -361,12 +361,39 @@ Some codecs need extra setup:
 - **Decimals.** Install the library beside the `.sql` file, and use its package name. For big.js, also install `@types/big.js`. In decimal.js, arithmetic rounds to 20 significant digits unless you raise its `precision`.
 - **Temporal.** Needs a runtime with a global `Temporal`, and TypeScript's `esnext` lib.
 - **Vectors.** Typed as `Float32Array`, or `Float16Array` for a `halfvec`. A `halfvec` needs a runtime with a global `Float16Array`, and TypeScript's `es2025` lib.
-- **Geometries.** Install `@types/geojson`. The SRID is in `srid`. If a parameter has no `srid`, it takes the SRID of the table column it's written to or compared with.
+- **Geometries.** Install `@types/geojson`. The SRID is in `srid`. If a parameter has no `srid`, it takes the SRID of the table column it's written to or compared with. In `::rows(…)`, set it on each value.
 - **Network addresses.** Install ip-address. Typed as its `Address4` or `Address6`.
+- **Base64.** A [filter](/docs/typescript/dynamic-queries#filters) binds it as plain text. Decode it there: `decode(${hash}, 'base64')` on Postgres, `from_base64(${hash})` on MySQL.
 
 Typed arrays and addresses turn into objects in JSON. To send one, spread the array, or use the address's `.address`.
 
 64-bit integers are always `bigint`, the only type that holds them exactly. For a `number`, cast in the query, as in `count(*)::int`.
+
+<Rust>
+
+## `rust.codecs` [preview]
+
+The Rust library for each family of values, in results and parameters:
+
+```yaml title=".reylo.yaml"
+rust:
+  codecs:
+    dates: chrono  # or jiff, time
+    decimal: bigdecimal  # or rust_decimal
+    inet: ipnet  # or ipnetwork
+```
+
+Each family covers these types:
+
+| Family | Types |
+| --- | --- |
+| `dates` | dates, times, timestamps, and ranges of them, plus intervals with `jiff` |
+| `decimal` | `numeric` in Postgres, `DECIMAL` in MySQL |
+| `inet` | `inet` and `cidr` in Postgres |
+
+A library also needs its [feature](/docs/rust#install) in `Cargo.toml`. If the feature is off, a query that reads such a value fails to compile. Families you leave out use the library your crate turns on.
+
+</Rust>
 
 ## `generators` [preview]
 
@@ -379,7 +406,7 @@ generators:
 
 How `generators` behaves:
 
-- **Built-in generators.** You can also call `reylo generate:typescript`<Rust> or `reylo generate:rust-sqlx`</Rust>, as in `queries: [reylo, generate:typescript, src/queries, --out, src/queries.ts]`. It runs from your project root, with the same `reylo` binary. No names are reserved.
+- **Built-in generators.** You can also call [`reylo generate:typescript`](/docs/typescript/codegen)<Rust> or [`reylo generate:rust-sqlx`](/docs/rust#codegen)</Rust>, as in `queries: [reylo, generate:typescript, src/queries, --out, src/queries.ts]`. It runs from your project root, with the same `reylo` binary. No names are reserved.
 - **Command lists.** The list can't be empty. Arguments can use `${VAR}` and `${VAR:-fallback}`. An unset variable is an error only when that generator runs. Commands run from your project root, with the variables from your `.env` files.
 - **Execution order.** Generators run one at a time, in order of name. To run only some, name them with `-g`. Your schema and queries are analyzed once, when the first generator that isn't a built-in runs.
 - **Protocol.** Every other generator receives your database schema and analyzed queries over [JSON-RPC on stdio](/docs/codegen#custom-codegen). It writes its own files.
@@ -441,7 +468,7 @@ migrate:
     triggers: [public.orders.audit_*]
 ```
 
-On Postgres, include the schema in the names of tables, triggers, and routines. Schemas, publications, and event triggers are just the name. On MySQL and SQLite, everything is just the name. Partitions go with their partitioned table. A key your database doesn't have is an error:
+On Postgres, include the schema in the names of tables, triggers, and routines. A plain name without one is an error. Schemas, publications, and event triggers are just the name. On MySQL and SQLite, everything is just the name. Partitions go with their partitioned table. A key your database doesn't have is an error:
 
 | Key | Postgres | MySQL | SQLite |
 | --- | --- | --- | --- |

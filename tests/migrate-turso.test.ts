@@ -20,14 +20,14 @@ function reylo(root: string, args: string[]) {
   return { status: r.status, out: r.stdout + r.stderr };
 }
 
-function project(prefix: string, turso = true, javascript = true) {
+function project(prefix: string, turso = true, javascript = true, installed = join("@tursodatabase", "database")) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   mkdirSync(join(root, "tmp"));
   if (javascript) writeFileSync(join(root, "package.json"), `{ "type": "module" }`);
   writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./dev.db\n");
   if (turso) {
     mkdirSync(join(root, "node_modules", "@tursodatabase"), { recursive: true });
-    symlinkSync(join(DRIVERS, "@tursodatabase", "database"), join(root, "node_modules", "@tursodatabase", "database"));
+    symlinkSync(join(DRIVERS, installed), join(root, "node_modules", "@tursodatabase", "database"));
   }
   return root;
 }
@@ -120,6 +120,22 @@ test("reylo migrate adds a full-text index to a file on Turso's engine, and keep
   const found = (await (await db.prepare("select id from docs where fts_match(title, 'tropical') and fts_match(content, 'kiwi')")).all()) as { id: number }[];
   assert.deepEqual(found.map((r) => Number(r.id)), [1]);
   await db.close();
+});
+
+test("reylo migrate alters a table that has a full-text index on Turso 0.9 too", async () => {
+  const root = project("reylo-migrate-turso-next-", true, true, "turso-0.9");
+  const next = driver("turso-0.9");
+  const made = await next.connect(join(root, "dev.db"), { experimental: ["index_method"] });
+  await made.exec("create table docs (id integer primary key, body text not null); create index docs_fts on docs using fts (body); insert into docs (body) values ('kiwi venture')");
+  await made.close();
+  ok(reylo(root, ["migrate", "init"]));
+  // The index stays in place under the change, so it is held to the check that Turso reads it back.
+  writeFileSync(join(root, "reylo", "schema.sql"), "create table docs (id integer primary key, body text not null, tag text);\ncreate index docs_fts on docs using fts (body);\n");
+  ok(reylo(root, ["migrate", "new", "tag"]));
+  ok(reylo(root, ["migrate", "dev"]));
+  ok(reylo(root, ["migrate", "status"]));
+  assert.match(reylo(root, ["run", "select id, body, tag from docs where fts_match(body, 'kiwi')"]).out, /kiwi venture/);
+  rmSync(root, { recursive: true, force: true });
 });
 
 test("reylo migrate init reads a file that already holds a full-text index", async () => {

@@ -59,6 +59,10 @@ mod insert_users {}
 #[reylo::sql("select id, name, nickname, active, status, joined, born, span, balance, since, flags, avatar from users where id >= :min_id order by id")]
 mod users_from {}
 
+/// An upsert that stores the bytes of the row it is given over the ones there.
+#[reylo::sql("insert into users :users::rows(id bigint unsigned not null, name varchar(50) not null, avatar blob) as n on duplicate key update avatar = n.avatar")]
+mod set_avatars {}
+
 /// Single-row `::row(…)` in FROM position.
 #[reylo::sql("select u.id, u.name from :user::row(id bigint unsigned not null, name varchar(50) not null) as u")]
 mod read_user_row {}
@@ -114,6 +118,9 @@ mod swapped {
         pub id: Option<crate::Uuid>,
     }
 }
+
+#[reylo::sql("select * from contacts")]
+mod all_contacts {}
 
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
@@ -217,6 +224,9 @@ async fn main() -> Result<(), sqlx::Error> {
     .run(&mut *tx)
     .await?;
     let stored = users_from::Query { min_id: 10 }.run(&mut *tx).await?;
+    set_avatars::Query { users: vec![set_avatars::User { id: 10, name: "grace".into(), avatar: Some(vec![0xff, 0x00, 0x10]) }, set_avatars::User { id: 11, name: "linus".into(), avatar: Some(vec![0x00]) }] }.run(&mut *tx).await?;
+    let avatars: Vec<_> = users_from::Query { min_id: 10 }.run(&mut *tx).await?.into_iter().map(|u| u.avatar).collect();
+    assert_eq!(avatars, [Some(vec![0xff, 0x00, 0x10]), Some(vec![0x00])]);
     tx.rollback().await?;
     assert_eq!(count, 2);
     assert_eq!(stored.len(), 2);
@@ -252,5 +262,15 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(swapped::Query { id: &id.to_string() }.run(&mut *tx).await?.id, Some(id));
     tx.rollback().await?;
     println!("14. uuids       {error}");
+
+    // `select *` on a database that holds the table's columns in another order, with one more.
+    {
+        use sqlx::Connection;
+        let mut conn = sqlx::MySqlConnection::connect(&std::env::var("DATABASE_URL").expect("read above")).await?;
+        sqlx::raw_sql("create temporary table contacts (id int primary key, family varchar(50) not null, given varchar(50) not null, added varchar(50)); insert into contacts values (1, 'Lovelace', 'Ada', null)").execute(&mut conn).await?;
+        let contact = all_contacts::Query.run(&mut conn).await?.remove(0);
+        assert_eq!((contact.id, &*contact.given, &*contact.family), (1, "Ada", "Lovelace"));
+        println!("15. order       {contact:?}");
+    }
     Ok(())
 }

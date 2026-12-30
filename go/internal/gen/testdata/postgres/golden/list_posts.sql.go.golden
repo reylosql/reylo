@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"fmt"
 	"iter"
 
 	"github.com/jackc/pgx/v5"
@@ -64,6 +65,8 @@ func (q ListPostsQuery) Queue(b *pgx.Batch) *Queued[[]ListPostsRow] {
 }
 
 func scanListPostsRow(row pgx.CollectableRow) (r ListPostsRow, err error) {
-	err = row.Scan(&r.ID, &r.Title, &r.Status, &r.Tags, &r.Score, &r.Author)
+	if err = row.Scan(&r.ID, &r.Title, &r.Status, reyloFlat(&r.Tags), &r.Score, &r.Author); err != nil {
+		err = fmt.Errorf("list_posts.sql: %w", err)
+	}
 	return
 }

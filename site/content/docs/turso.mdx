@@ -251,7 +251,7 @@ About the engine:
 - From 0.7 on, run several queries in one request with [`.batch()`](/docs/typescript/api#batch). Drizzle over Turso works too.
 - The type check reads the same file, through `direct_url` as above.
 - With `@tursodatabase/database` in your `package.json`, the type check also runs each query on Turso's engine. It skips a schema with an FTS5 table or a vector index. The engine can't open one.
-- From 0.8 on, its errors have no code. With [`.try()`](/docs/typescript/api#try), `code` is `undefined`, and only `message` names the failure.
+- In 0.8, its errors have no code. With [`.try()`](/docs/typescript/api#try), `code` is `undefined`, and only `message` names the failure.
 - An integer past 2^53 comes back exact.
 
 Run your migrations on the app's own connection, before it serves requests:

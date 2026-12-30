@@ -5,6 +5,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"iter"
 )
 
@@ -37,6 +38,8 @@ func (q UserActivityQuery) All(ctx context.Context, db DBTX) iter.Seq2[UserActiv
 }
 
 func scanUserActivityRow(rows *sql.Rows) (r UserActivityRow, err error) {
-	err = rows.Scan(&r.ID, &r.Title)
+	if err = rows.Scan(&r.ID, reyloScanInto(&r.Title, reyloText)); err != nil {
+		err = fmt.Errorf("user_activity.sql: %w", err)
+	}
 	return
 }

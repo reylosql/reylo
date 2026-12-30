@@ -8,6 +8,6 @@ key_with.sql: at_most_one (id: int64) -> { id: INTEGER, name: TEXT(string(UTF-8,
 numbered_repeated.sql: many (1: int64) -> { id: INTEGER }
 pattern_twice.sql: many (q: string(UTF-8, ill-formed)) -> { id: INTEGER }
 pattern_with.sql: many (q: string(UTF-8, ill-formed)) -> { id: INTEGER, name: TEXT(string(UTF-8, ill-formed) | bytes) }
-type_differs.sql: many (q: unknown) -> {  } !! reylo3: The parameter :q is string(UTF-8, ill-formed) here and int64 at its first use: cast each use to one type, or select it once in a with and read it from there.
+type_differs.sql: many (q: unknown) -> {  } !! reylo3: The parameter :q is TEXT here and INTEGER at its first use: cast each use to one type, or select it once in a with and read it from there.
 written_and_cast_nullable.sql: none (email: string(UTF-8, ill-formed)?, id: int64) -> {  }
 written_and_compared.sql: none (email: string(UTF-8, ill-formed), id: int64) -> {  }

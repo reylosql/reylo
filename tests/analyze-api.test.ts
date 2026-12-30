@@ -994,6 +994,34 @@ test("analyze reads MySQL, its server's version and the server's own error codes
   }
 });
 
+/** Whether each array parameter's items may be null, as its descriptor says. */
+const nullItems = (d: StatementDescriptor) => Object.fromEntries(d.params.map((p) => [p.name, p.type.kind === "array" ? p.type.element.nullable === true : undefined]));
+
+test("a Postgres array parameter's items are never null in its descriptor, as in its type, and a result's may be", { skip: pgLive }, async () => {
+  const db = await postgresDatabase("reylo_analyze_api_items", "create domain ints as int[]; create table posts (id int primary key, tags text[])");
+  try {
+    const [read, written] = await same(db.url, ["select :names::text[] as names, :docs::jsonb[] as docs, :lists::ints[] as lists from posts where id = any(:ids)", "update posts set tags = :tags where id = 1 returning tags"]);
+    assert.deepEqual([nullItems(read!), nullItems(written!)], [{ names: false, docs: false, lists: false, ids: false }, { tags: false }]);
+    // A list's own items, inside the array of lists.
+    const lists = read!.params.find((p) => p.name === "lists")!.type;
+    assert.equal(lists.kind === "array" && lists.element.type.kind === "array" && lists.element.type.element.nullable, undefined);
+    const names = read!.result.columns[0]!.type;
+    assert.equal(names.kind === "array" && names.element.nullable, true);
+  } finally {
+    await db.forceDrop();
+  }
+});
+
+test("a ClickHouse array parameter's items may be null in its descriptor where its placeholder says so", { skip: clickhouseLive }, async () => {
+  const db = await clickhouseDatabase("reylo_analyze_api_items", "");
+  try {
+    const [found] = await same(db.url, ["select {emails:Array(Nullable(String))} as emails, {names:Array(String)} as names"]);
+    assert.deepEqual(nullItems(found!), { emails: true, names: false });
+  } finally {
+    await db.drop();
+  }
+});
+
 test("analyze says what a ClickHouse statement may do: the tables it reads through views, what it writes, and where it reaches past the database", { skip: clickhouseLive }, async () => {
   const db = await clickhouseDatabase("reylo_analyze_api_capabilities", `create table t (id UInt64, name String) engine = MergeTree order by id;
     create table fed (id UInt64) engine = MergeTree order by id;

@@ -4,8 +4,9 @@ import type { ShikiTransformer } from 'shiki';
 type HastNode = { type: string; tagName?: string; value?: string; properties?: Record<string, unknown>; children?: HastNode[] };
 
 /*
- * A table's declaration on hover, in every `sql` block of a page: each name of a table in the
- * page's schema, outside strings and comments and not after a dot, is drawn as a Twoslash hover
+ * A table's declaration on hover, in every `sql` block of a page and in the SQL a `rust` block's
+ * strings hold: each name of a table in the page's schema, outside the SQL's own strings and
+ * comments and not after a dot, is drawn as a Twoslash hover
  * whose popup holds that table's `create table`, as the homepage's examples show it
  * (components/home-landing.tsx). lib/remark-mapper.ts knows each block's dialect and the page's
  * `schema.sql` blocks, so it registers each block's tables here and names them in the block's meta,
@@ -67,6 +68,17 @@ export function tableNames(sql: string, tables: Record<string, string>): [number
   return out;
 }
 
+/** The statements a Rust block holds in its string literals, each with where it starts. */
+function rustStatements(code: string): [number, string][] {
+  const out: [number, string][] = [];
+  // A comment is matched so that a quote inside it opens no string.
+  for (const m of code.matchAll(/\/\/[^\n]*|r(#*)"([\s\S]*?)"\1|"((?:[^"\\]|\\[\s\S])*)"/g)) {
+    const text = m[2] ?? m[3];
+    if (text !== undefined && /^\s*(?:select|insert|update|delete|with)\b/i.test(text)) out.push([m.index + m[0].indexOf('"') + 1, text]);
+  }
+  return out;
+}
+
 const MARK = 'data-reylo-table';
 
 export const tableHovers: ShikiTransformer = {
@@ -75,8 +87,9 @@ export const tableHovers: ShikiTransformer = {
     const raw = (options.meta as { __raw?: string } | undefined)?.__raw ?? '';
     const key = /(?:^|\s)tables="([^"]+)"/.exec(raw)?.[1];
     const tables = key ? registry.get(key) : undefined;
-    if (!tables || options.lang !== 'sql') return;
-    const spans = tableNames(code, tables);
+    if (!tables) return;
+    const written: [number, string][] = options.lang === 'sql' ? [[0, code]] : options.lang === 'rust' ? rustStatements(code) : [];
+    const spans = written.flatMap(([at, sql]) => tableNames(sql, tables).map(([start, end, table]) => [at + start, at + end, table] as const));
     if (!spans.length) return;
     (this.meta as { reyloTables?: Record<string, string> }).reyloTables = tables;
     // Shiki's decorations split the tokens at each name and wrap it; `root` below turns each wrapper into a hover.

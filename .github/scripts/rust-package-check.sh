@@ -374,8 +374,8 @@ cat > "$project/schema.sql" <<'EOF'
 create table links (id binary(16) primary key, word_id char(36) collate utf8mb4_bin not null, note varchar(20) not null);
 create table words (id int primary key, word varchar(20) collate utf8mb4_bin not null);
 insert into words values (1, 'Hello');
-create table spots (id int primary key, pin point not null, seen datetime(6) not null);
-insert into spots values (1, ST_GeomFromText('POINT(1 2)'), '2000-01-01 00:00:00');
+create table spots (id int primary key, pin point not null, seen datetime(6) not null, lasts time not null, was time not null);
+insert into spots values (1, ST_GeomFromText('POINT(1 2)'), '2000-01-01 00:00:00', '01:00:00', '-30:15:00');
 EOF
 migrations "$project" 'varchar(20)'
 cat > "$project/src/main.rs" <<EOF
@@ -404,6 +404,9 @@ mod get_spot {}
 #[reylo::sql("update spots set pin = :pin, seen = :seen where id = 1")]
 mod set_spot {}
 
+#[reylo::sql("select lasts, was from spots where was = :was")]
+mod spot_times {}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
 $(migrate_main MySqlPool)
@@ -424,6 +427,10 @@ $(migrate_main MySqlPool)
     assert_eq!(set_spot::Query { pin: pin.clone(), seen }.run(&mut *tx).await?, 1);
     let spot = get_spot::Query.run(&mut *tx).await?.expect("spot");
     assert_eq!((spot.pin, spot.seen), (pin, seen));
+    // sqlx 0.8 answers a time's sign the wrong way round.
+    let was = jiff::SignedDuration::new(-(30 * 3600 + 15 * 60), 0);
+    let times = spot_times::Query { was }.run(&mut *tx).await?.remove(0);
+    assert_eq!((times.lasts, times.was), (jiff::SignedDuration::from_hours(1), was));
     tx.rollback().await?;
     assert_eq!((added, stored.as_str()), (1, "World"));
     println!("a project on sqlx 0.8 built Reylo from its packages, ran its MySQL queries and migrated a database");

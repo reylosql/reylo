@@ -140,7 +140,7 @@ In Rust, `#[reylo::sql]` writes these types:
 | `timestamptz` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
 | `time` | `jiff::civil::Time`, `chrono::NaiveTime`, or `time::Time` |
 | `timetz` | sqlx's `PgTimeTz<jiff::civil::Time, jiff::tz::Offset>` |
-| `interval` | sqlx's `PgInterval` |
+| `interval` | `jiff::Span`, or sqlx's `PgInterval` with `chrono` or `time` |
 | `json`, `jsonb` | `serde_json::Value` |
 | `json`, `jsonb` a JSON Schema `CHECK` holds | sqlx's `Json` of what the schema admits |
 | JSON the statement builds (`jsonb_build_object`, `jsonb_agg`, `jsonb_object_agg`) | sqlx's `Json` of what it builds (`BTreeMap<String, V>` for `jsonb_object_agg`) |
@@ -896,6 +896,8 @@ select o.id, u as buyer, point(1.5, -2) as pin
 from orders o
 join users u on u.id = o.user_id
 ```
+
+Fields are matched by name, so two databases can declare a type's fields in a different order. Restart your app after a migration that reorders them.
 
 Two fields of one row can't share a name, since JavaScript keeps only one of them. Rename one.
 

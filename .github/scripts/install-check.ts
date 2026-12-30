@@ -1,5 +1,5 @@
 // Installs reylo as a project does, from the packages a run built, on the platform it runs on, and
-// checks that the engine installed for that platform types and runs a query: the ten packages
+// checks that the engine installed for that platform types and runs a query: the nine packages
 // published to a registry of the check's own (Verdaccio, holding nothing else), `npm install reylo`
 // in a fresh project, which must bring this platform's engine package alone, `reylo analyze` on a
 // SQLite query through the `reylo` command npm installed, a program run under the reylo/register
@@ -76,9 +76,9 @@ try {
   const npmrc = join(root, ".npmrc");
   writeFileSync(npmrc, `registry=${registry}\n//127.0.0.1:${PORT}/:_authToken=${token}\n`);
 
-  step("The ten packages, published to it");
+  step("The nine packages, published to it");
   const tarballs = readdirSync(packs).filter((f) => f.endsWith(".tgz")).sort();
-  if (tarballs.length !== 10) throw new Error(`${packs} holds ${tarballs.length} packages, not reylo, its eight engines and @reylosql/better-auth: ${tarballs.join(", ")}`);
+  if (tarballs.length !== 9) throw new Error(`${packs} holds ${tarballs.length} packages, not reylo and its eight engines: ${tarballs.join(", ")}`);
   const version = tarballs.find((f) => f.startsWith("reylo-"))!.replace(/^reylo-/, "").replace(/\.tgz$/, "");
   // npm refuses a prerelease without a dist-tag, so one goes under its first identifier, as the release stages it (0.8.0-beta.1 under beta).
   const tag = version.includes("-") ? ["--tag", version.slice(version.indexOf("-") + 1).split(".")[0]!] : [];
@@ -123,6 +123,12 @@ try {
   const ran = run(process.execPath, ["--import", "reylo/register", "main.ts"], { cwd: project, env }).trim();
   console.log(ran);
   if (ran !== `{"id":1,"name":"ada"}`) throw new Error(`the preload's run printed ${ran}`);
+  // A CommonJS program, beside the kind of hook tsx registers: on Node 24.0.0 (with-node.sh) it loads only because src/register.ts keeps it with Node's CommonJS loader.
+  writeFileSync(join(project, "hooks.mjs"), `import { register } from "node:module";\nregister("data:text/javascript,export const load = (url, context, next) => next(url, context)");\n`);
+  writeFileSync(join(project, "main.cjs"), `const { inspect } = require("node:util");\nconsole.log(inspect(require.cache[__filename] === module), typeof require("./user.sql").default);\n`);
+  const commonjs = run(process.execPath, ["--import", "./hooks.mjs", "--import", "reylo/register", "main.cjs"], { cwd: project, env }).trim();
+  console.log(commonjs);
+  if (commonjs !== "true object") throw new Error(`the preload's CommonJS run printed ${commonjs}`);
   if (!existsSync(join(project, "reylo", ".cache"))) throw new Error("the preload's build step wrote no reylo/.cache/");
 
   step("Postgres statements nested to the engine's bound");

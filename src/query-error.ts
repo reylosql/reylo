@@ -187,7 +187,7 @@ type SqliteMember<C extends SqliteCode, F> = {
   /**
    * The result code's name: the extended code, as `"SQLITE_CONSTRAINT_UNIQUE"`, where the driver
    * gives it; the primary code, as `"SQLITE_CONSTRAINT"`, from sqlite3 and the sqlite package,
-   * which give only that; undefined where the driver gives none, as Turso's engine.
+   * which give only that; undefined where the driver gives none, as Turso's engine at 0.8.
    */
   readonly code: C;
 } & { readonly [K in keyof F]: F[K] | undefined } & ("columns" extends keyof F ? unknown : Pick<SqliteErrorFields, "columns">);
@@ -197,7 +197,7 @@ type SqliteOtherCode<N> = {
   /**
    * The result code's name: the extended code, as `"SQLITE_CONSTRAINT_UNIQUE"`, where the driver
    * gives it; the primary code, as `"SQLITE_CONSTRAINT"`, from sqlite3 and the sqlite package,
-   * which give only that; undefined where the driver gives none, as Turso's engine.
+   * which give only that; undefined where the driver gives none, as Turso's engine at 0.8.
    */
   readonly code: ([N] extends [SqliteNarrowing] ? Unlisted<SqliteCode, Extract<keyof N, SqliteCode>> : SqliteCode) | undefined;
   /** The columns a unique, not-null or type constraint fails on. */

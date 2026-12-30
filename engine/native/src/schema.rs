@@ -369,7 +369,7 @@ fn quote_bracket(name: &str) -> String {
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver"))]
 fn is_connection_failure(err: &crate::Failure) -> bool {
-    matches!(err, crate::Failure::Unreachable(_) | crate::Failure::Refused(_) | crate::Failure::NotMysql(_) | crate::Failure::Locked(_))
+    err.unreachable() || matches!(err, crate::Failure::Locked(_))
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver"))]
@@ -962,11 +962,11 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
              order by nspname",
         )
         .await?;
-    let schemas: Vec<String> = schema_rows.into_iter().filter_map(|r| text_nonempty(&r, 0)).collect();
+    let mut schemas: Vec<String> = schema_rows.into_iter().filter_map(|r| text_nonempty(&r, 0)).collect();
 
     // Tables, views, materialized views and foreign tables (excluding extension-owned objects).
     let table_rows = session
-        .query(
+        .query(&format!(
             "select c.oid::int8, n.nspname::text, c.relname::text, c.relkind::text, \
              pg_catalog.obj_description(c.oid, 'pg_class'), c.relrowsecurity, \
              (select pn.nspname::text from pg_catalog.pg_inherits inh \
@@ -982,8 +982,10 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
              and n.nspname not like 'pg!_%' escape '!' and n.nspname <> 'information_schema' \
              and n.nspname not in ('drizzle', 'atlas_schema_revisions') \
              and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_class'::regclass and d.objid = c.oid and d.deptype = 'e') \
+             and not {} \
              order by n.nspname, c.relname",
-        )
+            reylo_engine_core::history::pg_prisma_table("c")
+        ))
         .await?;
 
     struct PgTableMeta {
@@ -1412,6 +1414,11 @@ pub async fn read_postgres(session: &mut crate::postgres::Session) -> Result<Sch
     }
     tables.sort_by(|a, b| a.schema.cmp(&b.schema).then_with(|| a.name.cmp(&b.name)));
     types.sort_by(|a, b| a.schema.cmp(&b.schema).then_with(|| a.name.cmp(&b.name)));
+    // Prisma 8 makes `prisma`, which is the project's only where something of its is there.
+    let mut within = tables.iter().map(|t| &t.schema).chain(types.iter().map(|t| &t.schema)).chain(routines.iter().map(|r| &r.schema));
+    if !within.any(|schema| schema.as_deref() == Some("prisma")) {
+        schemas.retain(|schema| schema != "prisma");
+    }
 
     Ok(SchemaDescriptor {
         dialect: DialectVersion { name: "postgres".into(), version: session.version.clone() },

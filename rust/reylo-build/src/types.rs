@@ -19,6 +19,7 @@ use crate::names;
 use crate::{Dates, Decimals, Dialect, Features, Networks, Options};
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
+use reylo_engine_core::config::{RustCodecs, RustDates};
 use reylo_engine_core::types::{Kind, Type};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -347,17 +348,57 @@ enum Use {
     StructField,
 }
 
+/// Where a type stands: `path`, which an error names and the types written for it are named after
+/// (`posts_item`), and `name`, the same with each list's elements in the singular (`post`), which is
+/// their name where no other item has it.
+struct Place {
+    name: String,
+    path: String,
+    /// Whether `name` is singular already, as in a list of lists, whose name is made so once.
+    one: bool,
+}
+
+impl Place {
+    fn new(label: &str) -> Place {
+        Place { name: label.into(), path: label.into(), one: false }
+    }
+
+    /// One element of the list that stands here.
+    fn element(&self) -> Place {
+        Place { name: if self.one { self.name.clone() } else { names::singular(&self.name) }, path: self.path.clone(), one: true }
+    }
+
+    /// One element of the JSON list that stands here.
+    fn item(&self) -> Place {
+        Place { path: format!("{}_item", self.path), ..self.element() }
+    }
+
+    /// The value of `key` in the object that stands here.
+    fn inside(&self, key: &str) -> Place {
+        Place { name: format!("{}_{key}", self.name), path: format!("{}_{key}", self.path), one: false }
+    }
+}
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.path)
+    }
+}
+
 /// An item the module holds, waiting for its name: its stand-in, the name it takes where no other
-/// item wants it, and the one it takes where another does.
+/// item wants it, the one it takes where another does, and for one element of a list, the singular
+/// it takes instead where no other item has that name.
 struct Named {
     stand_in: Ident,
     base: String,
     fallback: String,
+    singular: Option<String>,
 }
 
 struct Composite {
     ident: Ident,
     serialize: bool,
+    compares: bool,
     /// Take the field declarations once, if a structured parameter needs a wire serializer.
     wire_fields: Option<Vec<(String, Ident, TokenStream2)>>,
 }
@@ -411,6 +452,10 @@ pub struct Types {
     dialect: Dialect,
     options: Options,
     jiff: bool,
+    /// Whether a duration is jiff's too ([`Features::sqlx_durations`]).
+    jiff_durations: bool,
+    /// The crates the project file asks for, for the error where one's feature is off.
+    codecs: RustCodecs,
     /// Each domain the statement's types are named by, with its base type's name.
     domains: BTreeMap<String, String>,
     span: Span,
@@ -427,6 +472,8 @@ pub struct Types {
     named: Vec<Named>,
     /// Whether every type written so far has a serde form, so the row can derive `Serialize`.
     pub serialize: bool,
+    /// Whether every type written so far has `==`, so the row can derive `PartialEq`.
+    pub compares: bool,
     vector_wire: bool,
     halfvec_wire: bool,
 }
@@ -437,13 +484,15 @@ impl Types {
     }
 
     pub(crate) fn with_features(dialect: Dialect, features: Features, domains: BTreeMap<String, String>, span: Span, shared: bool) -> Types {
-        let Features { options, jiff } = features;
-        Types { dialect, options, jiff, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), codec_wrappers: HashMap::new(), named: Vec::new(), serialize: true, vector_wire: false, halfvec_wire: false }
+        let Features { options, jiff, sqlx_durations, codecs } = features;
+        Types { dialect, options, jiff, jiff_durations: jiff && !sqlx_durations, codecs, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), codec_wrappers: HashMap::new(), named: Vec::new(), serialize: true, compares: true, vector_wire: false, halfvec_wire: false }
     }
 
     /// The items, each named: a name another item, `Row`, `Params`, `Query` or one of `taken` (the
     /// names the crate's own items in the module have) would also take is the item's fallback
-    /// (`PublicMood`, `KindValues`, `AuthorObject`), and two fallbacks that meet are an error.
+    /// (`PublicMood`, `KindValues`, `AuthorObject`), and two fallbacks that meet are an error. Then
+    /// one element of a list takes its singular (`Post` for `PostsItem`) where no item has that name
+    /// or wants it too, and it hides none of the prelude's, so a singular never renames another item.
     pub fn finish(self, taken: &BTreeSet<String>) -> syn::Result<Finished> {
         let mut reserved: BTreeSet<String> = taken.clone();
         reserved.extend(["Row", "Params", "Query"].map(String::from));
@@ -451,16 +500,25 @@ impl Types {
         for n in &self.named {
             *wanted.entry(n.base.as_str()).or_default() += 1;
         }
-        let mut names = HashMap::new();
-        let mut given: BTreeMap<String, &Named> = BTreeMap::new();
+        let mut given: BTreeMap<&str, &Named> = BTreeMap::new();
         for n in &self.named {
             let name = if wanted[n.base.as_str()] == 1 && !reserved.contains(&n.base) { &n.base } else { &n.fallback };
-            if reserved.contains(name) || given.contains_key(name) {
+            if reserved.contains(name) || given.contains_key(name.as_str()) {
                 return Err(syn::Error::new(self.span, format!("two of the types this statement needs would both be named {name}: give one of its columns or parameters another name with `as`")));
             }
-            given.insert(name.clone(), n);
-            names.insert(n.stand_in.to_string(), format_ident!("{}", name));
+            given.insert(name, n);
         }
+        let mut singulars: HashMap<&str, usize> = HashMap::new();
+        for s in self.named.iter().filter_map(|n| n.singular.as_deref()) {
+            *singulars.entry(s).or_default() += 1;
+        }
+        let names = given
+            .iter()
+            .map(|(&name, n)| {
+                let free = |s: &&str| singulars[s] == 1 && !reserved.contains(*s) && !given.contains_key(s) && !names::in_prelude(s);
+                (n.stand_in.to_string(), format_ident!("{}", n.singular.as_deref().filter(free).unwrap_or(name)))
+            })
+            .collect();
         let finished = Finished { items: Vec::new(), shared: Vec::new(), vector_wire: self.vector_wire, halfvec_wire: self.halfvec_wire, names };
         let items = self.items.into_iter().map(|t| finished.named(t)).collect();
         Ok(Finished { items, shared: self.shared_enums, ..finished })
@@ -468,20 +526,20 @@ impl Types {
 
     /// A column's Rust type, `Option` where it may be null.
     pub fn column(&mut self, t: &Type, nullable: bool, label: &str) -> syn::Result<Shape> {
-        let shape = self.value(t, label, Use::Column)?;
+        let shape = self.value(t, &Place::new(label), Use::Column)?;
         Ok(if nullable { Shape::Option(Box::new(shape)) } else { shape })
     }
 
     /// A parameter's Rust type, `Option` where it may be null; text is borrowed, a `&'a str`.
     pub fn param(&mut self, t: &Type, nullable: bool, label: &str) -> syn::Result<(Shape, bool)> {
         // Whether the row derives `Serialize` turns on its columns alone.
-        let serialize = self.serialize;
+        let (serialize, compares) = (self.serialize, self.compares);
         let (shape, borrowed) = if self.is_string(t) {
             (Shape::Leaf { ty: quote!(&'a str), leaf: Leaf::Plain, enumeration: None }, true)
         } else {
             (self.param_value(t, label)?, false)
         };
-        self.serialize = serialize;
+        (self.serialize, self.compares) = (serialize, compares);
         Ok((if nullable { Shape::Option(Box::new(shape)) } else { shape }, borrowed))
     }
 
@@ -505,7 +563,7 @@ impl Types {
                 _ => {}
             }
         }
-        self.value(t, label, Use::Param)
+        self.value(t, &Place::new(label), Use::Param)
     }
 
     /// Whether a parameter of `t` is text, or a plain array of it, whose field the crate declares may
@@ -537,12 +595,12 @@ impl Types {
         }
     }
 
-    fn value(&mut self, t: &Type, label: &str, at: Use) -> syn::Result<Shape> {
+    fn value(&mut self, t: &Type, label: &Place, at: Use) -> syn::Result<Shape> {
         let based = self.based(t);
         let t: &Type = &based;
         if at == Use::StructField && t.label.is_none() {
             if let Kind::Struct(s) = &t.kind {
-                let ident = self.row_struct(s, label)?;
+                let ident = self.row_struct(s, &label.path)?;
                 return Ok(Shape::Leaf { ty: quote!(#ident), leaf: Leaf::Plain, enumeration: None });
             }
         }
@@ -561,7 +619,7 @@ impl Types {
         }
         if let Kind::Array(a) = &t.kind {
             if self.plain_array(t) {
-                let element = self.value(&a.element.ty, label, at)?;
+                let element = self.value(&a.element.ty, &label.element(), at)?;
                 // A standalone array parameter's elements are never NULL, as TypeScript's are not:
                 // a NULL element in `<> all(…)` or `not in (…)` matches no row. Inside a
                 // `::row`/`::rows` struct (`Use::StructField`), the member models a column value
@@ -588,11 +646,11 @@ impl Types {
             match t.label.as_deref().map(bare) {
                 Some("vector") => {
                     self.serialize = false;
-                    return Ok(Shape::Leaf { ty: self.pgvector(Codec::Vector, label)?, leaf: Leaf::Via(Codec::Vector), enumeration: None });
+                    return Ok(Shape::Leaf { ty: self.pgvector(Codec::Vector, &label.path)?, leaf: Leaf::Via(Codec::Vector), enumeration: None });
                 }
                 Some("halfvec") => {
                     self.serialize = false;
-                    return Ok(Shape::Leaf { ty: self.pgvector(Codec::HalfVector, label)?, leaf: Leaf::Via(Codec::HalfVector), enumeration: None });
+                    return Ok(Shape::Leaf { ty: self.pgvector(Codec::HalfVector, &label.path)?, leaf: Leaf::Via(Codec::HalfVector), enumeration: None });
                 }
                 Some("sparsevec") => {
                     return Ok(Shape::Leaf {
@@ -651,7 +709,8 @@ impl Types {
     }
 
     /// A Postgres type's Rust type, and how it is decoded and bound.
-    fn postgres(&mut self, t: &Type, label: &str) -> syn::Result<(TokenStream2, Leaf)> {
+    fn postgres(&mut self, t: &Type, place: &Place) -> syn::Result<(TokenStream2, Leaf)> {
+        let label = place.path.as_str();
         let name = t.label.as_deref().map(bare).unwrap_or_default();
         let codec = |ty: TokenStream2, ctor: TokenStream2| Leaf::Codec { ty, ctor };
         let simple_codec = |path: TokenStream2| Leaf::Codec { ty: path.clone(), ctor: path };
@@ -698,7 +757,7 @@ impl Types {
             // 0.8's own decoder panics.
             Kind::Decimal(_) => (self.decimal(label)?, Leaf::Exact),
             // A list of values of another type than text: its base type's values.
-            Kind::Enum(e) | Kind::Literal(e) => self.postgres(&e.ty, label)?,
+            Kind::Enum(e) | Kind::Literal(e) => self.postgres(&e.ty, place)?,
             Kind::String(_) if t.label.as_deref() == Some("char") => (quote!(::std::string::String), simple_codec(quote!(::reylo::__private::PgChar))),
             Kind::String(_) if name == "citext" => {
                 let sql_name = t.label.as_deref().unwrap_or("citext");
@@ -708,7 +767,7 @@ impl Types {
             Kind::String(_) => (quote!(::std::string::String), Leaf::Plain),
             Kind::Bytes(_) if name.is_empty() || name == "bytea" => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
             Kind::Uuid(_) => (self.uuid(label)?, Leaf::Plain),
-            Kind::Json(j) => self.json_column(j, label)?,
+            Kind::Json(j) => self.json_column(j, place)?,
             Kind::Xml(_) => (quote!(::std::string::String), simple_codec(quote!(::reylo::__private::PgXml))),
             Kind::Date(_) => self.date_type(label, quote!(NaiveDate), quote!(Date), quote!(civil::Date), Leaf::Exact)?,
             Kind::Time(time) if !time.offset => self.date_type(label, quote!(NaiveTime), quote!(Time), quote!(civil::Time), Leaf::Exact)?,
@@ -724,6 +783,12 @@ impl Types {
             Kind::DateTime(_) => self.date_type(label, quote!(NaiveDateTime), quote!(PrimitiveDateTime), quote!(civil::DateTime), Leaf::Exact)?,
             Kind::Instant(_) => self.date_type(label, quote!(DateTime<::reylo::sqlx::types::chrono::Utc>), quote!(OffsetDateTime), quote!(Timestamp), Leaf::Exact)?,
             // Its months, days and microseconds, as the server sends them.
+            Kind::Duration(_) if self.jiff_is_off() => return Err(self.no_dates(label)),
+            Kind::Duration(_) if self.jiff_durations => {
+                // Two spans can be one length, written in other units, so jiff compares none with `==`.
+                self.compares = false;
+                via_jiff(quote!(::reylo::__private::jiff::Span))
+            }
             Kind::Duration(_) => {
                 self.serialize = false;
                 (quote!(::reylo::sqlx::postgres::types::PgInterval), Leaf::Plain)
@@ -841,7 +906,8 @@ impl Types {
     /// A SQLite type's Rust type. A column that is not STRICT holds what its declared type's
     /// affinity stores, a union the engine names by the declared type; the Rust type is the one
     /// that declaration means, and a value of another storage class is refused when read.
-    fn sqlite(&mut self, t: &Type, label: &str, at: Use) -> syn::Result<(TokenStream2, Leaf)> {
+    fn sqlite(&mut self, t: &Type, place: &Place, at: Use) -> syn::Result<(TokenStream2, Leaf)> {
+        let label = place.path.as_str();
         if let Some(uuid) = self.sqlite_uuid(t, at) {
             return Ok(uuid);
         }
@@ -851,10 +917,17 @@ impl Types {
             Kind::Integer(_) => (quote!(i64), Leaf::Plain),
             Kind::Float(_) => (quote!(f64), Leaf::Plain),
             // One declared a date, which a CHECK keeps to text, is a date still.
-            Kind::String(_) => t.label.as_deref().filter(|_| at == Use::Column).and_then(|declared| self.sqlite_date(label, declared)).unwrap_or((quote!(::std::string::String), Leaf::Plain)),
-            Kind::Enum(e) | Kind::Literal(e) => self.sqlite(&e.ty, label, at)?,
+            Kind::String(_) => match t.label.as_deref().filter(|declared| at == Use::Column && sqlite_date_types(declared).is_some()) {
+                Some(declared) => match self.sqlite_date(label, declared) {
+                    Some(date) => date,
+                    None if self.codecs.dates.is_some() => return Err(self.no_dates(label)),
+                    None => (quote!(::std::string::String), Leaf::Plain),
+                },
+                None => (quote!(::std::string::String), Leaf::Plain),
+            },
+            Kind::Enum(e) | Kind::Literal(e) => self.sqlite(&e.ty, place, at)?,
             Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
-            Kind::Json(j) => self.json_column(j, label)?,
+            Kind::Json(j) => self.json_column(j, place)?,
             Kind::Union(_) => match t.label.as_deref() {
                 Some(declared) if is_bool(declared) => (quote!(bool), Leaf::Plain),
                 Some(declared) => match affinity(declared) {
@@ -900,7 +973,8 @@ impl Types {
 
     /// A MySQL type's Rust type, as sqlx's MySQL driver decodes it on the session it opens, whose
     /// time zone is UTC, so a TIMESTAMP is an instant read exactly.
-    fn mysql(&mut self, t: &Type, label: &str) -> syn::Result<(TokenStream2, Leaf)> {
+    fn mysql(&mut self, t: &Type, place: &Place) -> syn::Result<(TokenStream2, Leaf)> {
+        let label = place.path.as_str();
         let name = t.label.as_deref().unwrap_or_default();
         Ok(match &t.kind {
             Kind::Boolean(_) => (quote!(bool), Leaf::Plain),
@@ -925,7 +999,7 @@ impl Types {
             // A SET is its elements joined by commas, as MySQL sends them. Text is read through
             // `reylo::Exact`, which reads it whatever its collation, as sqlx 0.8 does not.
             Kind::String(_) => (quote!(::std::string::String), Leaf::Exact),
-            Kind::Enum(e) | Kind::Literal(e) => self.mysql(&e.ty, label)?,
+            Kind::Enum(e) | Kind::Literal(e) => self.mysql(&e.ty, place)?,
             Kind::Array(_) if name == "set" => (quote!(::std::string::String), Leaf::Exact),
             Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
             // MySQL 9's VECTOR: packed little-endian f32 values. sqlx 0.8 rejects MySQL's 0xf2
@@ -948,11 +1022,13 @@ impl Types {
                 _ => (quote!(u64), Leaf::Plain),
             },
             Kind::Geometry(_) => (quote!(::std::vec::Vec<u8>), Leaf::Codec { ty: quote!(::reylo::__private::MySqlGeometry), ctor: quote!(::reylo::__private::MySqlGeometry) }),
-            Kind::Json(j) => self.json_column(j, label)?,
+            Kind::Json(j) => self.json_column(j, place)?,
             Kind::Date(_) => self.date_type(label, quote!(NaiveDate), quote!(Date), quote!(civil::Date), Leaf::Plain)?,
             Kind::DateTime(_) => self.date_type(label, quote!(NaiveDateTime), quote!(PrimitiveDateTime), quote!(civil::DateTime), Leaf::Plain)?,
             Kind::Instant(_) => self.date_type(label, quote!(DateTime<::reylo::sqlx::types::chrono::Utc>), quote!(OffsetDateTime), quote!(Timestamp), Leaf::Plain)?,
             // A TIME is a signed duration up to 838 hours.
+            Kind::Duration(_) if self.jiff_is_off() => return Err(self.no_dates(label)),
+            Kind::Duration(_) if self.jiff_durations => via_jiff(quote!(::reylo::__private::jiff::SignedDuration)),
             Kind::Duration(_) => {
                 self.serialize = false;
                 (quote!(::reylo::sqlx::mysql::types::MySqlTime), Leaf::Plain)
@@ -984,8 +1060,19 @@ impl Types {
 
     /// An item's stand-in name, until [`Types::finish`] names it.
     fn name(&mut self, base: String, fallback: String) -> Ident {
+        self.name_or_singular(base, fallback, None)
+    }
+
+    /// The stand-in of an item named after where it stands, `kind` ending its fallback.
+    fn name_at(&mut self, place: &Place, kind: &str) -> Ident {
+        let base = names::type_name(&place.path);
+        self.name_or_singular(base.clone(), format!("{base}{kind}"), Some(place))
+    }
+
+    fn name_or_singular(&mut self, base: String, fallback: String, place: Option<&Place>) -> Ident {
         let stand_in = format_ident!("__reylo_item_{}", self.named.len());
-        self.named.push(Named { stand_in: stand_in.clone(), base, fallback });
+        let singular = place.map(|p| names::type_name(&p.name)).filter(|s| *s != base);
+        self.named.push(Named { stand_in: stand_in.clone(), base, fallback, singular });
         stand_in
     }
 
@@ -1024,13 +1111,12 @@ impl Types {
 
     /// A list of values as a Rust enum named after the column or parameter it first types, read
     /// from text and bound as text. Two that list the same values in the same order are one enum.
-    fn list_enum(&mut self, values: &[String], label: &str) -> EnumRef {
+    fn list_enum(&mut self, values: &[String], label: &Place) -> EnumRef {
         let key = format!("list:{}", values.join("\u{0}"));
         if let Some(reference) = self.enums.get(&key) {
             return reference.clone();
         }
-        let base = names::type_name(label);
-        let ident = self.name(base.clone(), format!("{base}Values"));
+        let ident = self.name_at(label, "Values");
         self.items.push(enum_tokens(&ident, "", values, quote!()));
         let reference = EnumRef { ident, labels: values.to_vec() };
         self.enums.insert(key, reference.clone());
@@ -1043,29 +1129,31 @@ impl Types {
 
     /// A Postgres composite type, table row, or anonymous `ROW(…)` record as a generated Rust
     /// struct implementing sqlx's `Type`, `PgHasArrayType`, `Decode`, `Encode`, and `PgBinary`.
-    fn pg_composite(&mut self, t: &Type, s: &reylo_engine_core::types::StructType, label: &str) -> syn::Result<Ident> {
+    fn pg_composite(&mut self, t: &Type, s: &reylo_engine_core::types::StructType, label: &Place) -> syn::Result<Ident> {
         let key = Self::composite_key(t, s);
         if let Some(composite) = self.composites.get(&key) {
             self.serialize &= composite.serialize;
+            self.compares &= composite.compares;
             return Ok(composite.ident.clone());
         }
         if let Some(p) = s.patterns.first() {
             return Err(syn::Error::new(self.span, format!("{label} has a pattern field {:?}, which no Rust struct field names", p.pattern)));
         }
-        let parent_serialize = self.serialize;
-        self.serialize = true;
+        let (parent_serialize, parent_compares) = (self.serialize, self.compares);
+        (self.serialize, self.compares) = (true, true);
         let mut seen: HashMap<String, String> = HashMap::new();
         let mut decl_fields = Vec::with_capacity(s.fields.len());
         let mut bin_reads = Vec::with_capacity(s.fields.len());
         let mut text_reads = Vec::with_capacity(s.fields.len());
         let mut enc_writes = Vec::with_capacity(s.fields.len());
+        let mut order = Vec::with_capacity(s.fields.len());
         let mut init_fields = Vec::with_capacity(s.fields.len());
         for (idx, f) in s.fields.iter().enumerate() {
             let field = json_key_ident(&f.name).ok_or_else(|| syn::Error::new(self.span, format!("{label}'s field {:?} is no Rust field name: rename it", f.name)))?;
             if let Some(other) = seen.insert(field.to_string(), f.name.clone()) {
                 return Err(syn::Error::new(self.span, format!("{label}'s fields {:?} and {:?} are both the Rust field {field}: rename one", other, f.name)));
             }
-            let inner_shape = self.value(&f.ty, &f.name, Use::Column)?;
+            let inner_shape = self.value(&f.ty, &Place::new(&f.name), Use::Column)?;
             let shape = if f.nullable { Shape::Option(Box::new(inner_shape)) } else { inner_shape };
             let field_ty = shape.ty();
             let raw_key = &f.name;
@@ -1104,9 +1192,14 @@ impl Types {
             let enc_val = self.pg_composite_encode_field(&f.ty, &shape, quote!(&self.#field));
             enc_writes.push(quote!(enc.encode(#enc_val)?;));
             init_fields.push(quote!(#field: #local));
+            let key = &f.name;
+            order.push(match shape.innermost() {
+                (inner, Leaf::Composite) => quote!((#key, ::core::option::Option::Some(&<#inner>::__REYLO_FIELDS))),
+                _ => quote!((#key, ::core::option::Option::None)),
+            });
         }
-        let comp_serialize = self.serialize;
-        self.serialize = parent_serialize && comp_serialize;
+        let (comp_serialize, comp_compares) = (self.serialize, self.compares);
+        (self.serialize, self.compares) = (parent_serialize && comp_serialize, parent_compares && comp_compares);
 
         // A subquery whole-row is labeled `"record"` (anonymous, OID 2249); named composites and
         // table rows carry their schema-qualified SQL name.
@@ -1120,7 +1213,7 @@ impl Types {
                 (base, fb)
             }
             None => {
-                let base = names::type_name(label);
+                let base = names::type_name(&label.path);
                 (base.clone(), format!("{base}Record"))
             }
         };
@@ -1131,7 +1224,7 @@ impl Types {
             }
             fallback = format!("{fallback}{n}");
         }
-        let ident = self.name(base, fallback);
+        let ident = self.name_or_singular(base, fallback, named_sql.is_none().then_some(label));
         let field_count = s.fields.len();
         let fields_tokens: Vec<TokenStream2> = decl_fields
             .iter()
@@ -1143,6 +1236,7 @@ impl Types {
                 }
             })
             .collect();
+        let compares_derive = comp_compares.then(|| quote!(#[derive(::core::cmp::PartialEq)]));
         let serialize_derive = comp_serialize.then(|| quote!(#[derive(::reylo::serde::Serialize)] #[serde(crate = "::reylo::serde")]));
 
         let type_impls = match named_sql {
@@ -1198,9 +1292,13 @@ impl Types {
         };
 
         self.items.push(quote! {
-            #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq)]
+            #[derive(::core::fmt::Debug, ::core::clone::Clone)]
+            #compares_derive
             #serialize_derive
             pub struct #ident { #(#fields_tokens,)* }
+            impl #ident {
+                const __REYLO_FIELDS: ::reylo::__private::PgFields = ::reylo::__private::PgFields(&[#(#order),*]);
+            }
             #type_impls
             impl ::reylo::__private::PgBinary for #ident {
                 #[allow(unused_mut, unused_variables)]
@@ -1214,7 +1312,11 @@ impl Types {
                 #[allow(unused_mut, unused_variables)]
                 fn decode(value: ::reylo::sqlx::postgres::PgValueRef<'r>) -> ::core::result::Result<Self, ::reylo::sqlx::error::BoxDynError> {
                     match value.format() {
-                        ::reylo::sqlx::postgres::PgValueFormat::Binary => <Self as ::reylo::__private::PgBinary>::decode_pg_binary(value.as_bytes()?, 0),
+                        ::reylo::sqlx::postgres::PgValueFormat::Binary => {
+                            ::reylo::__private::same_fields(&::reylo::sqlx::ValueRef::type_info(&value), &Self::__REYLO_FIELDS)?;
+                            <Self as ::reylo::__private::PgBinary>::decode_pg_binary(value.as_bytes()?, 0)
+                        }
+                        // sqlx gives a value inside a text array or row no type to read the names of.
                         ::reylo::sqlx::postgres::PgValueFormat::Text => {
                             let mut dec = ::reylo::sqlx::postgres::types::PgRecordDecoder::new(value)?;
                             #(#text_reads)*
@@ -1233,7 +1335,7 @@ impl Types {
                 }
             }
         });
-        self.composites.insert(key, Composite { ident: ident.clone(), serialize: comp_serialize, wire_fields: Some(decl_fields) });
+        self.composites.insert(key, Composite { ident: ident.clone(), serialize: comp_serialize, compares: comp_compares, wire_fields: Some(decl_fields) });
         Ok(ident)
     }
 
@@ -1284,7 +1386,7 @@ impl Types {
 
     /// A Postgres range type (`int4range`, `daterange`, … or any user-defined `CREATE TYPE … AS RANGE`)
     /// as `sqlx::postgres::types::PgRange<T>`.
-    fn pg_range(&mut self, t: &Type, subtype: &Type, label: &str) -> syn::Result<Shape> {
+    fn pg_range(&mut self, t: &Type, subtype: &Type, label: &Place) -> syn::Result<Shape> {
         self.serialize = false;
         let sub = self.value(subtype, label, Use::Column)?;
         let sub_ty = sub.ty();
@@ -1318,7 +1420,7 @@ impl Types {
     /// multirange columns and parameters are refused at compile time with the SQL workarounds.
     /// Inside a `::row(…)` / `::rows(…)` structured parameter, the bound parameter is JSON text
     /// (OID 25), so a multirange member works directly as `Vec<PgRange<T>>`.
-    fn pg_multirange(&mut self, subtype: &Type, label: &str, at: Use) -> syn::Result<Shape> {
+    fn pg_multirange(&mut self, subtype: &Type, label: &Place, at: Use) -> syn::Result<Shape> {
         if at != Use::StructField {
             return Err(syn::Error::new(
                 self.span,
@@ -1502,6 +1604,7 @@ impl Types {
             return Err(syn::Error::new(self.span, format!("{label} has a pattern field {:?}, which no Rust struct field names", p.pattern)));
         }
         let mut seen: HashMap<String, String> = HashMap::new();
+        let parent_compares = std::mem::replace(&mut self.compares, true);
         let mut fields = Vec::with_capacity(s.fields.len());
         for f in &s.fields {
             let field = json_key_ident(&f.name).ok_or_else(|| syn::Error::new(self.span, format!("{label}'s member {:?} is no Rust field name: rename it", f.name)))?;
@@ -1516,7 +1619,7 @@ impl Types {
                 ));
             }
             let field_ty = &f.ty;
-            let shape = self.value(field_ty, &f.name, Use::StructField)?;
+            let shape = self.value(field_ty, &Place::new(&f.name), Use::StructField)?;
             let ty = if (f.nullable || f.optional) && !matches!(shape, Shape::Option(_)) {
                 let inner = shape.ty();
                 quote!(::core::option::Option<#inner>)
@@ -1528,8 +1631,11 @@ impl Types {
         }
         let base = names::type_name(label);
         let ident = self.name(base.clone(), format!("{base}Input"));
+        let compares = self.compares.then(|| quote!(#[derive(::core::cmp::PartialEq)]));
+        self.compares &= parent_compares;
         self.items.push(quote!(
-            #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq, ::reylo::serde::Serialize)]
+            #[derive(::core::fmt::Debug, ::core::clone::Clone, ::reylo::serde::Serialize)]
+            #compares
             #[serde(crate = "::reylo::serde")]
             pub struct #ident { #(#fields,)* }
         ));
@@ -1640,7 +1746,7 @@ impl Types {
                 let is_bit1 = matches!(&t.kind, Kind::Array(a) if name == "bit" && a.size.as_ref().and_then(|s| s.exact) == Some(1));
                 let needs = matches!(
                     &t.kind,
-                    Kind::Boolean(_) | Kind::Bytes(_) | Kind::Float(_) | Kind::Decimal(_) | Kind::Date(_) | Kind::DateTime(_) | Kind::Instant(_) | Kind::Duration(_)
+                    Kind::Boolean(_) | Kind::Bytes(_) | Kind::Geometry(_) | Kind::Float(_) | Kind::Decimal(_) | Kind::Date(_) | Kind::DateTime(_) | Kind::Instant(_) | Kind::Duration(_)
                 ) || (matches!(&t.kind, Kind::Integer(_)) && name == "tinyint(1)")
                     || is_bit1;
                 needs.then_some("::reylo::__private::mysql_wire")
@@ -1658,7 +1764,7 @@ impl Types {
 
     /// A JSON column: the values its JSON Schema admits, the JSON a statement built as its database
     /// writes it or what a CHECK holds it to, else any JSON.
-    fn json_column(&mut self, j: &reylo_engine_core::types::JsonType, label: &str) -> syn::Result<(TokenStream2, Leaf)> {
+    fn json_column(&mut self, j: &reylo_engine_core::types::JsonType, label: &Place) -> syn::Result<(TokenStream2, Leaf)> {
         let ty = match &j.schema {
             Some(schema) => self.schema_value(schema, label)?,
             None => None,
@@ -1673,12 +1779,12 @@ impl Types {
     /// `schema_type::type_schema` writes), as serde reads them, `Option` where one may be null:
     /// `None` where only `serde_json::Value` holds them all, as a union of several kinds or a
     /// tuple does.
-    fn schema_value(&mut self, schema: &serde_json::Value, label: &str) -> syn::Result<Option<TokenStream2>> {
+    fn schema_value(&mut self, schema: &serde_json::Value, label: &Place) -> syn::Result<Option<TokenStream2>> {
         Ok(self.schema_parts(schema, label)?.map(|(ty, null)| if null { quote!(::core::option::Option<#ty>) } else { ty }))
     }
 
     /// [`Types::schema_value`] as its type and whether the value may be null.
-    fn schema_parts(&mut self, schema: &serde_json::Value, label: &str) -> syn::Result<Option<(TokenStream2, bool)>> {
+    fn schema_parts(&mut self, schema: &serde_json::Value, label: &Place) -> syn::Result<Option<(TokenStream2, bool)>> {
         let mut members = Vec::new();
         let mut null = false;
         schema_members(schema, &mut members, &mut null);
@@ -1716,7 +1822,7 @@ impl Types {
             // A tuple has no one element type.
             [SchemaMember::Kind("array", m)] if !m.contains_key("prefixItems") => {
                 let element = match m.get("items") {
-                    Some(items) => self.schema_value(items, &format!("{label}_item"))?,
+                    Some(items) => self.schema_value(items, &label.item())?,
                     None => None,
                 };
                 let element = element.unwrap_or_else(|| quote!(::reylo::serde_json::Value));
@@ -1736,7 +1842,7 @@ impl Types {
 
     /// Refuses a value read whole, as one number or as any JSON, that may hold a decimal: serde_json
     /// reads a number with a fraction as an f64, which rounds it.
-    fn reads_exactly(&self, schema: &serde_json::Value, label: &str) -> syn::Result<()> {
+    fn reads_exactly(&self, schema: &serde_json::Value, label: &Place) -> syn::Result<()> {
         if holds_decimal(schema) {
             return Err(syn::Error::new(self.span, format!("{label} holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text`")));
         }
@@ -1747,7 +1853,7 @@ impl Types {
     /// leave out an `Option`; with the keys it doesn't name, where it admits others, kept in
     /// `additional_properties`, so that a value read and written back loses none. One that names
     /// no property is a map.
-    fn schema_object(&mut self, m: &serde_json::Map<String, serde_json::Value>, label: &str) -> syn::Result<Option<TokenStream2>> {
+    fn schema_object(&mut self, m: &serde_json::Map<String, serde_json::Value>, label: &Place) -> syn::Result<Option<TokenStream2>> {
         let empty = serde_json::Map::new();
         let properties = m.get("properties").and_then(|p| p.as_object()).unwrap_or(&empty);
         let required: BTreeSet<&str> = m.get("required").and_then(|r| r.as_array()).into_iter().flatten().filter_map(|k| k.as_str()).collect();
@@ -1756,7 +1862,7 @@ impl Types {
         if properties.is_empty() {
             let value = match additional {
                 serde_json::Value::Bool(_) => None,
-                schema => self.schema_value(schema, &format!("{label}_value"))?,
+                schema => self.schema_value(schema, &label.inside("value"))?,
             };
             let value = value.unwrap_or_else(|| quote!(::reylo::serde_json::Value));
             return Ok(Some(quote!(::std::collections::BTreeMap<::std::string::String, #value>)));
@@ -1769,7 +1875,7 @@ impl Types {
             if !idents.insert(field.to_string()) {
                 return Ok(None);
             }
-            let (inner, null) = self.schema_parts(property, &format!("{label}_{key}"))?.unwrap_or_else(|| (quote!(::reylo::serde_json::Value), false));
+            let (inner, null) = self.schema_parts(property, &label.inside(key))?.unwrap_or_else(|| (quote!(::reylo::serde_json::Value), false));
             fields.push(if required.contains(key.as_str()) {
                 let ty = if null { quote!(::core::option::Option<#inner>) } else { inner };
                 quote!(#[serde(rename = #key)] pub #field: #ty)
@@ -1779,7 +1885,7 @@ impl Types {
             });
         }
         if !closed {
-            self.reads_exactly(additional, &format!("{label}_value"))?;
+            self.reads_exactly(additional, &label.inside("value"))?;
             let mut rest = String::from("additional_properties");
             while idents.contains(&rest) {
                 rest.push('_');
@@ -1787,8 +1893,7 @@ impl Types {
             let rest = format_ident!("{}", rest);
             fields.push(quote!(#[serde(flatten)] pub #rest: ::reylo::serde_json::Map<::std::string::String, ::reylo::serde_json::Value>));
         }
-        let base = names::type_name(label);
-        let ident = self.name(base.clone(), format!("{base}Object"));
+        let ident = self.name_at(label, "Object");
         self.items.push(quote!(
             #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq, ::reylo::serde::Serialize, ::reylo::serde::Deserialize)]
             #[serde(crate = "::reylo::serde")]
@@ -1801,7 +1906,7 @@ impl Types {
         match self.options.decimals {
             Some(Decimals::RustDecimal) => Ok(quote!(::reylo::sqlx::types::Decimal)),
             Some(Decimals::BigDecimal) => Ok(quote!(::reylo::sqlx::types::BigDecimal)),
-            None => Err(syn::Error::new(self.span, format!("{label} is a decimal: enable reylo's rust_decimal or bigdecimal feature"))),
+            None => Err(self.off(label, "a decimal", "decimal", self.codecs.decimal.map(|c| c.name()), "rust_decimal or bigdecimal")),
         }
     }
 
@@ -1823,7 +1928,7 @@ impl Types {
                 Ok(quote!(::reylo::sqlx::types::ipnetwork::IpNetwork))
             }
             Some(Networks::IpNet) => Ok(quote!(::reylo::sqlx::types::ipnet::IpNet)),
-            None => Err(syn::Error::new(self.span, format!("{label} is a network address: enable reylo's ipnetwork or ipnet feature"))),
+            None => Err(self.off(label, "a network address", "inet", self.codecs.inet.map(|c| c.name()), "ipnetwork or ipnet")),
         }
     }
 
@@ -1865,8 +1970,23 @@ impl Types {
         }
     }
 
+    /// Whether the project file asks for jiff's types and its feature is off: jiff alone has a type for a
+    /// duration, which any other library leaves to sqlx.
+    fn jiff_is_off(&self) -> bool {
+        self.codecs.dates == Some(RustDates::Jiff) && !self.jiff
+    }
+
     fn no_dates(&self, label: &str) -> syn::Error {
-        syn::Error::new(self.span, format!("{label} is a date or time: enable reylo's jiff, time or chrono feature"))
+        self.off(label, "a date or time", "dates", self.codecs.dates.map(|c| c.name()), "jiff, time or chrono")
+    }
+
+    /// A value whose crate no feature turns on: which feature to enable, the one the project file's
+    /// `rust.codecs` names alone where it names one.
+    fn off(&self, label: &str, what: &str, family: &str, asked: Option<&str>, any: &str) -> syn::Error {
+        syn::Error::new(self.span, match asked {
+            Some(krate) => format!("{label} is {what}, which the project file reads as {krate}'s (rust.codecs.{family}): enable reylo's {krate} feature"),
+            None => format!("{label} is {what}: enable reylo's {any} feature"),
+        })
     }
 
     /// A value SQLite stores as any kind, whatever its column is declared, with the casts to what one
@@ -1900,7 +2020,7 @@ impl Types {
             // An insert takes a member of its column's affinity alone, which a select's need not have.
             Use::StructField => format!("; an insert selects such rows, as `insert into t ({written}) select {written} from :rows::rows({written} …)`"),
             // Reached for a date column only where no feature reads it ([`Types::sqlite_date`]).
-            Use::Column if sqlite_date_types(declared).is_some() => "; reylo's jiff, chrono or time feature reads its text with no cast".to_string(),
+            Use::Column if sqlite_date_types(declared).is_some() => format!("; reylo's {} feature reads its text with no cast", self.codecs.dates.map_or("jiff, chrono or time", |c| c.name())),
             Use::Column if name == "UUID" => "; reylo's uuid feature reads either with no cast".to_string(),
             Use::Param if name == "UUID" => "; a `check (typeof(…) = 'blob')` on the column types it with no cast".to_string(),
             _ => String::new(),
@@ -2544,7 +2664,7 @@ mod tests {
     #[test]
     fn dates_are_jiffs_types_behind_its_feature_read_and_bound_through_its_codec() {
         use reylo_engine_core::types::{RangeType, Slot, TimeType};
-        let jiff = Features { options: Options { dates: Some(Dates::Chrono), ..Options::default() }, jiff: true };
+        let jiff = Features { jiff: true, ..Options::default().into() };
         let normal = |t: TokenStream2| t.to_string().replace(' ', "");
         let date = Type::new(Kind::Date(Default::default())).named("date");
         let time = Type::new(Kind::Time(TimeType::default())).named("time");
@@ -2562,6 +2682,34 @@ mod tests {
         }
         let mysql_instant = Type::new(Kind::Instant(Default::default())).named("timestamp");
         assert_eq!(column_with(Dialect::Mysql, jiff, &mysql_instant), Ok(("::reylo::__private::jiff::Timestamp".into(), true)));
+
+        // An interval's months, days and time are a span's, and a MySQL TIME's hours a duration's. jiff
+        // gives a span no `==`, and a row that holds one goes without.
+        let interval = Type::new(Kind::Duration(reylo_engine_core::types::DurationType { max: None, tick: None, infinity: false }));
+        assert_eq!(column_with(Dialect::Postgres, jiff, &interval.clone().named("interval")), Ok(("::reylo::__private::jiff::Span".into(), true)));
+        assert_eq!(column_with(Dialect::Mysql, jiff, &interval.clone().named("time")), Ok(("::reylo::__private::jiff::SignedDuration".into(), true)));
+        assert_eq!(column_with(Dialect::Postgres, Options::default(), &interval.clone().named("interval")), Ok(("::reylo::sqlx::postgres::types::PgInterval".into(), false)));
+        // Where another crate in the build turned jiff on, the durations of one that asks for no date library
+        // stay what they are when it is built alone.
+        let siblings = Features { sqlx_durations: true, ..jiff };
+        assert_eq!(column_with(Dialect::Postgres, siblings, &interval.clone().named("interval")), Ok(("::reylo::sqlx::postgres::types::PgInterval".into(), false)));
+        assert_eq!(column_with(Dialect::Mysql, siblings, &interval.clone().named("time")), Ok(("::reylo::sqlx::mysql::types::MySqlTime".into(), false)));
+        assert_eq!(column_with(Dialect::Postgres, siblings, &instant), column_with(Dialect::Postgres, jiff, &instant));
+        // A library asked for whose feature is off is never swapped for sqlx's own type, or for text.
+        let asked = |dates| Features { codecs: RustCodecs { dates: Some(dates), ..Default::default() }, ..Options::default().into() };
+        let text = Type::string().named("DATE");
+        for (dialect, t) in [(Dialect::Postgres, interval.clone().named("interval")), (Dialect::Mysql, interval.clone().named("time")), (Dialect::Sqlite, text.clone())] {
+            assert!(column_with(dialect, asked(RustDates::Jiff), &t).unwrap_err().ends_with("enable reylo's jiff feature"), "{dialect:?}");
+        }
+        assert_eq!(column_with(Dialect::Postgres, asked(RustDates::Chrono), &interval.clone().named("interval")), Ok(("::reylo::sqlx::postgres::types::PgInterval".into(), false)));
+        assert_eq!(column_with(Dialect::Sqlite, Options::default(), &text).unwrap().0, "::std::string::String");
+        for (t, compares) in [(&instant, true), (&interval.named("interval"), false)] {
+            let mut types = Types::with_features(Dialect::Postgres, jiff, BTreeMap::new(), Span::call_site(), false);
+            types.param(t, false, "p").unwrap();
+            assert!(types.compares);
+            types.column(t, false, "c").unwrap();
+            assert_eq!(types.compares, compares);
+        }
 
         // A column decodes through the codec, and a parameter, an array's elements included, binds through it.
         let mut types = Types::with_features(Dialect::Postgres, jiff, BTreeMap::new(), Span::call_site(), false);
@@ -2699,6 +2847,58 @@ mod tests {
     }
 
     #[test]
+    fn one_element_of_a_list_is_named_in_the_singular() {
+        use reylo_engine_core::types::{Field, Slot};
+        let record = |fields: &[&str]| Type::structure(fields.iter().map(|f| Field::new(*f, Type::string().named("text"), false)).collect()).named("record");
+        let list = |of: Type| Type::array(Slot::non_null(of));
+        let post = || json!({ "type": "object", "properties": {
+            "id": { "type": "integer", "format": "int32" },
+            "comments": { "type": "array", "items": { "type": "object", "properties": { "body": { "type": "string" } }, "required": ["body"], "additionalProperties": false } },
+        }, "required": ["id", "comments"], "additionalProperties": false });
+        let document = |schema: serde_json::Value| Type { kind: Kind::Json(JsonType { content: None, schema: Some(schema) }), label: Some("jsonb".into()), comment: None, title: None, ext: None };
+        let documents = |schema: serde_json::Value| document(json!({ "type": "array", "items": schema }));
+        // Each column's type, then the items they need.
+        let named = |columns: &[(&str, Type)]| -> (Vec<String>, Vec<String>) {
+            let mut types = Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false);
+            let shapes: Vec<_> = columns.iter().map(|(name, t)| types.column(t, false, name).unwrap()).collect();
+            let finished = types.finish(&BTreeSet::new()).unwrap();
+            let shown = shapes.iter().map(|s| finished.named(s.ty()).to_string().replace(' ', "").replace("::std::vec::", "").replace("::reylo::sqlx::types::", "")).collect();
+            let items = finished.items.iter().filter_map(|t| t.to_string().split_once("pub struct ").or(t.to_string().split_once("pub enum ")).map(|(_, rest)| rest.split_whitespace().next().unwrap_or_default().to_string())).collect();
+            (shown, items)
+        };
+        let strings = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+
+        // A Postgres array of rows, whose struct another column of the same row shares.
+        assert_eq!(named(&[("posts", list(record(&["id"]))), ("latest_post", record(&["id"]))]).0, strings(&["Vec<Post>", "Post"]));
+        // A JSON list, and the lists inside it.
+        assert_eq!(named(&[("posts", documents(post()))]), (strings(&["Json<Vec<Post>>"]), strings(&["PostComment", "Post"])));
+        // A list of values.
+        let statuses = list(Type::string_of(vec!["draft".into(), "published".into()]));
+        assert_eq!(named(&[("statuses", statuses)]).0, strings(&["Vec<Status>"]));
+        // A list of lists, whose name is made singular once.
+        assert_eq!(named(&[("aliases", documents(json!({ "type": "array", "items": post() })))]).0, strings(&["Json<Vec<Vec<Alias>>>"]));
+        // A name that is its own plural.
+        assert_eq!(named(&[("data", documents(post()))]).0, strings(&["Json<Vec<Data>>"]));
+        // Where another item has the singular, the element keeps its longer name, and the other its own.
+        assert_eq!(
+            named(&[("post", document(post())), ("posts", documents(post()))]),
+            (strings(&["Json<Post>", "Json<Vec<PostsItem>>"]), strings(&["PostCommentsItem", "Post", "PostsItemCommentsItem", "PostsItem"]))
+        );
+        assert_eq!(named(&[("post", record(&["id"])), ("posts", list(record(&["id", "title"])))]).0, strings(&["Post", "Vec<Posts>"]));
+        let role = Type::string_of(vec!["admin".into(), "member".into()]).named("public.role");
+        assert_eq!(named(&[("role", role), ("roles", documents(post()))]).0, strings(&["Role", "Json<Vec<RolesItem>>"]));
+        // An item named as another's fallback, or as another's element, is no error.
+        let holds = |key: &str| json!({ "type": "object", "properties": { key: post() }, "required": [key], "additionalProperties": false });
+        assert_eq!(named(&[("event", document(holds("object"))), ("events", documents(post()))]).0, strings(&["Json<Event>", "Json<Vec<EventsItem>>"]));
+        assert_eq!(named(&[("post", document(post())), ("post_object", document(post())), ("posts", documents(post()))]).0, strings(&["Json<Post>", "Json<PostObject>", "Json<Vec<PostsItem>>"]));
+        assert_eq!(named(&[("post", record(&["a"])), ("post_record", record(&["b"])), ("posts", list(record(&["c"])))]).0, strings(&["Post", "PostRecord", "Vec<Posts>"]));
+        // A singular that would hide one of the prelude's names.
+        for (list, item) in [("options", "OptionsItem"), ("results", "ResultsItem"), ("strings", "StringsItem"), ("boxes", "BoxesItem"), ("futures", "FuturesItem"), ("rows", "RowsItem")] {
+            assert_eq!(named(&[(list, documents(post()))]).0, vec![format!("Json<Vec<{item}>>")]);
+        }
+    }
+
+    #[test]
     fn a_quoted_enum_type_is_named_and_found_unquoted() {
         let t = Type::string_of(vec!["MOVIE".into(), "BOOK".into()]).named("public.\"ResourceKind\"");
         let mut types = Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false);
@@ -2775,7 +2975,7 @@ mod tests {
     #[test]
     fn a_sqlite_column_declared_a_date_is_the_date_feature_s_type_and_a_parameter_is_not() {
         let declared = |name: &str| Type::union(vec![Type::integer(64), Type::double(), Type::string()]).named(name);
-        let types = |dates: Option<Dates>, jiff: bool| Types::with_features(Dialect::Sqlite, Features { options: Options { dates, ..Default::default() }, jiff }, BTreeMap::new(), Span::call_site(), false);
+        let types = |dates: Option<Dates>, jiff: bool| Types::with_features(Dialect::Sqlite, Features { options: Options { dates, ..Default::default() }, jiff, ..Default::default() }, BTreeMap::new(), Span::call_site(), false);
         for (names, chrono, time, jiff) in [
             (&["DATE", "date"][..], "NaiveDate", "Date", "civil::Date"),
             (&["TIME", "time(3)", "time without time zone"], "NaiveTime", "Time", "civil::Time"),
@@ -2975,6 +3175,8 @@ mod tests {
             Field { optional: true, ..Field::new("note", Type::string().named("varchar"), true) },
             Field::new("raw", Type::bytes().named("blob"), false),
             Field::new("at", Type::new(Kind::Instant(Default::default())).named("timestamp"), false),
+            Field::new("spot", Type::new(Kind::Geometry(Default::default())).named("point"), false),
+            Field::new("tags", Type::new(Kind::Array(reylo_engine_core::types::ArrayType { distinct: true, ..reylo_engine_core::types::ArrayType::of(Slot::non_null(Type::string_of(vec!["a".into()]))) })).named("set"), false),
         ]);
         let mut types = Types::new(Dialect::Mysql, on, BTreeMap::new(), Span::call_site(), false);
         let (shape, _) = types.param(&mysql_ok, false, "user").unwrap();
@@ -2984,6 +3186,9 @@ mod tests {
         assert!(all.contains("#[serde(rename=\"note\")]pubnote:::core::option::Option<::std::string::String>"), "{all}");
         assert!(all.contains("#[serde(rename=\"raw\",serialize_with=\"::reylo::__private::mysql_wire\")]pubraw:::std::vec::Vec<u8>"), "{all}");
         assert!(all.contains("#[serde(rename=\"at\",serialize_with=\"::reylo::__private::mysql_wire\")]pubat:::reylo::sqlx::types::chrono::DateTime<::reylo::sqlx::types::chrono::Utc>"), "{all}");
+        // A geometry is its bytes, in hexadecimal as binary data is, and a SET its labels as text.
+        assert!(all.contains("#[serde(rename=\"spot\",serialize_with=\"::reylo::__private::mysql_wire\")]pubspot:::std::vec::Vec<u8>"), "{all}");
+        assert!(all.contains("#[serde(rename=\"tags\")]pubtags:::std::string::String"), "{all}");
 
         let mysql_opt = Type::array(Slot::non_null(Type::structure(vec![
             Field { optional: true, ..Field::new("status", Type::string().named("varchar"), false) },

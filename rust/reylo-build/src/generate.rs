@@ -13,17 +13,18 @@
 //! each query's module names it as its own (`get_user::Mood`), so every query's value of it is one
 //! type.
 
-use crate::{analysis, files, Dates, Decimals, Features, Networks, Options, Overrides, SharedEnum};
+use crate::packages::{cargo_metadata, crate_options, package_dir, PackageOptions, TargetFeatures};
+use crate::{analysis, files, SharedEnum};
 use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::quote;
+use reylo_engine_core::config::RustCodecs;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-mod platform;
-
 // Internal to the CLI, like the generator itself.
-pub use crate::cache::{cacheable, forget_entry, matching, needs_recheck, newest_entry, read_entry, write_entry};
+pub use crate::packages::options_for;
+pub use crate::cache::{cacheable, forget_entry, matching, needs_recheck, newest_entry, rank, read_entry, write_entry};
 
 /// The first line of every file the generator writes, which it looks for before it writes over one.
 const MARK: &str = "// Written by `reylo generate:rust-sqlx`";
@@ -41,18 +42,33 @@ pub struct Generator {
 
 /// What stopped a generation: every message, one per line, each naming its file.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Error(String);
+pub struct Error {
+    message: String,
+    unreachable: bool,
+}
+
+impl Error {
+    fn new(message: String) -> Error {
+        Error { message, unreachable: false }
+    }
+
+    /// Whether a database gave no answer, and the cache held none, for a statement. Internal to the CLI.
+    #[doc(hidden)]
+    pub fn unreachable(&self) -> bool {
+        self.unreachable
+    }
+}
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
 /// The message itself, so that a build script's `.unwrap()` prints it as written.
 impl std::fmt::Debug for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -111,14 +127,14 @@ impl Generator {
 
     fn run_here(self) -> Result<Vec<Written>, Error> {
         let base = if self.build_script {
-            PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").map_err(|_| Error("CARGO_MANIFEST_DIR is not set: reylo_build runs in a build script".into()))?)
+            PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").map_err(|_| Error::new("CARGO_MANIFEST_DIR is not set: reylo_build runs in a build script".into()))?)
         } else {
-            std::env::current_dir().map_err(|e| Error(format!("cannot read the working directory: {e}")))?
+            std::env::current_dir().map_err(|e| Error::new(format!("cannot read the working directory: {e}")))?
         };
         let out = match (&self.out, self.build_script) {
             (Some(out), _) => out.clone(),
             (None, true) => "queries.rs".into(),
-            (None, false) => return Err(Error("name the file to write every module to, as --out src/queries.rs".into())),
+            (None, false) => return Err(Error::new("name the file to write every module to, as --out src/queries.rs".into())),
         };
         let inputs = if !self.inputs.is_empty() {
             self.inputs.clone()
@@ -127,7 +143,7 @@ impl Generator {
         } else {
             default_inputs(&base)?
         };
-        let found = files::gather(&inputs, &base).map_err(|errors| Error(errors.join("\n")))?;
+        let found = files::gather(&inputs, &base).map_err(|errors| Error::new(errors.join("\n")))?;
         let mut errors = Vec::new();
 
         // Every file's module is named first, so that two files of one name fail before any is analyzed.
@@ -146,25 +162,29 @@ impl Generator {
             }
         }
         if !errors.is_empty() {
-            return Err(Error(errors.join("\n")));
+            return Err(Error::new(errors.join("\n")));
         }
 
         let mut modules = Vec::new();
+        let mut unreachable = false;
         let mut options = BTreeMap::new();
         let out = if self.build_script { out } else { files::normal(&base.join(out)) };
         let destination = (!self.build_script).then_some(out.as_path());
         for (name, file) in &named {
             match module(file, &shown(&base, file), &base, &mut options, destination, self.url.as_deref()) {
                 Ok(generated) => modules.push(Module { file: (*file).clone(), name: name.clone(), tokens: generated.tokens, shared: generated.shared }),
-                Err(message) => errors.push(message),
+                Err(why) => {
+                    unreachable |= why.unreachable;
+                    errors.push(why.message);
+                }
             }
         }
         if !errors.is_empty() {
-            return Err(Error(errors.join("\n")));
+            return Err(Error { message: errors.join("\n"), unreachable });
         }
 
         if self.build_script {
-            let out_dir = PathBuf::from(std::env::var("OUT_DIR").map_err(|_| Error("OUT_DIR is not set: reylo_build runs in a build script".into()))?);
+            let out_dir = PathBuf::from(std::env::var("OUT_DIR").map_err(|_| Error::new("OUT_DIR is not set: reylo_build runs in a build script".into()))?);
             let out = out_dir.join(out);
             let written = write(&out, &one_file(&modules, &inputs, &base, &out, true)?)?;
             for input in &inputs {
@@ -207,14 +227,14 @@ struct Module {
 /// at a workspace's root, every member's.
 fn default_inputs(cwd: &Path) -> Result<Vec<String>, Error> {
     let Some(manifest) = cwd.ancestors().map(|d| d.join("Cargo.toml")).find(|m| m.is_file()) else {
-        return Err(Error("no Cargo.toml here or above: name the .sql files, the directories or a glob to read".into()));
+        return Err(Error::new("no Cargo.toml here or above: name the .sql files, the directories or a glob to read".into()));
     };
     let text = std::fs::read_to_string(&manifest).unwrap_or_default();
     let dir = manifest.parent().unwrap_or(cwd);
     if text.lines().any(|line| line.trim() == "[package]") {
         return Ok(vec![dir.join("src").to_string_lossy().into_owned()]);
     }
-    let metadata = cargo_metadata(&manifest).ok_or_else(|| Error(format!("cannot read the members of the workspace {}: name the .sql files, the directories or a glob to read", manifest.display())))?;
+    let metadata = cargo_metadata(&manifest).ok_or_else(|| Error::new(format!("cannot read the members of the workspace {}: name the .sql files, the directories or a glob to read", manifest.display())))?;
     let members: Vec<String> = metadata["packages"]
         .as_array()
         .into_iter()
@@ -225,7 +245,7 @@ fn default_inputs(cwd: &Path) -> Result<Vec<String>, Error> {
         .map(|src| src.to_string_lossy().into_owned())
         .collect();
     if members.is_empty() {
-        return Err(Error(format!("no member of the workspace {} has a src/ directory", manifest.display())));
+        return Err(Error::new(format!("no member of the workspace {} has a src/ directory", manifest.display())));
     }
     Ok(members)
 }
@@ -233,15 +253,16 @@ fn default_inputs(cwd: &Path) -> Result<Vec<String>, Error> {
 /// One statement's module, or the messages that say why it cannot be written, each naming the
 /// file, and the line and column where the engine places it. Its Postgres enum types are the file's
 /// schema modules'.
-fn module(file: &Path, shown: &str, base: &Path, options: &mut BTreeMap<PathBuf, PackageOptions>, destination: Option<&Path>, url: Option<&str>) -> Result<crate::Generated, String> {
+fn module(file: &Path, shown: &str, base: &Path, options: &mut BTreeMap<PathBuf, PackageOptions>, destination: Option<&Path>, url: Option<&str>) -> Result<crate::Generated, analysis::Unanalyzed> {
     let sql = std::fs::read_to_string(file).map_err(|e| format!("{shown}: cannot read it: {e}"))?;
-    let (dialect, analysis) = analysis::analyze_on(project_dir(file), base, &sql, url).map_err(|message| format!("{shown}: {message}"))?;
+    let project = analysis::project(project_dir(file), base).map_err(|message| format!("{shown}: {message}"))?;
+    let (dialect, analysis) = analysis::analyze_in(&project, &sql, url).map_err(|why| analysis::Unanalyzed { message: format!("{shown}: {why}"), ..why })?;
     let package = package_dir(file);
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
-        return Err(diagnostics.iter().map(|d| diagnostic(shown, &sql, d)).collect::<Vec<_>>().join("\n"));
+        return Err(diagnostics.iter().map(|d| diagnostic(shown, &sql, d)).collect::<Vec<_>>().join("\n").into());
     }
     let options = options.entry(package.clone()).or_insert_with(|| crate_options(&package));
-    options.for_target(&package, file, destination).module(dialect, &analysis, true).map_err(|e| format!("{shown}: {e}"))
+    options.for_target(&package, file, destination).module(dialect, &analysis, project.config.rust.codecs, true).map_err(|e| format!("{shown}: {e}").into())
 }
 
 /// A file's stem as a module's name: its words in snake_case, written raw where that is a keyword
@@ -301,225 +322,10 @@ fn project_dir(file: &Path) -> &Path {
     file.parent().unwrap_or(file)
 }
 
-/// The crate a file belongs to: the nearest directory above it with a `Cargo.toml`, whose features
-/// name the crates the modules may use.
-fn package_dir(file: &Path) -> PathBuf {
-    let parent = file.parent().unwrap_or(file);
-    parent.ancestors().find(|d| d.join("Cargo.toml").is_file()).unwrap_or(parent).to_path_buf()
-}
-
-/// Both the package and its workspace can set the dependency's features. A change to either
-/// must regenerate the modules even when the build script's own dependencies haven't changed.
-#[derive(Default)]
-pub struct PackageOptions {
-    features: (TargetFeatures, TargetFeatures),
-    manifests: Vec<PathBuf>,
-}
-
-// Cargo features add together, and each type has a fixed order of preference. When
-// the target is unknown, every selection lies between the unconditional declarations
-// and all declarations. Only a query whose module differs needs the actual target.
-#[derive(Clone, Copy, Default)]
-pub struct TargetFeatures {
-    known: Features,
-    possible: Option<Features>,
-}
-
-impl TargetFeatures {
-    fn resolved(known: Features) -> Self {
-        Self { known, possible: None }
-    }
-
-    fn module(self, dialect: crate::Dialect, analysis: &Value, shared: bool) -> Result<crate::Generated, String> {
-        let render = |features: Features| features.module(dialect, analysis, Span::call_site(), &Overrides::default(), shared).map_err(|e| e.to_string());
-        let result = render(self.known);
-        if let Some(possible) = self.possible {
-            let same = match (&result, render(possible)) {
-                (Ok(a), Ok(b)) => a.tokens.to_string() == b.tokens.to_string()
-                    && a.shared.len() == b.shared.len()
-                    && a.shared.iter().zip(&b.shared).all(|(a, b)| a.qualified == b.qualified && a.tokens.to_string() == b.tokens.to_string()),
-                (Err(a), Err(b)) => a == &b,
-                _ => false,
-            };
-            if !same {
-                return Err("cannot determine the build target for platform-specific reylo dependencies offline: set CARGO_BUILD_TARGET to the target triple, or fetch the project's dependencies first".into());
-            }
-        }
-        result
-    }
-}
-
-impl PackageOptions {
-    // A file generated under src/ is part of the application even if its SQL comes from
-    // tests/. For OUT_DIR (build scripts) and analysis, only the SQL has a source path.
-    fn for_target(&self, package: &Path, file: &Path, destination: Option<&Path>) -> TargetFeatures {
-        let (normal, development) = self.features;
-        let dev = |path: &Path| match path.strip_prefix(package).ok()?.iter().next()?.to_str()? {
-            "tests" | "benches" | "examples" => Some(true),
-            "src" => Some(false),
-            _ => None,
-        };
-        if destination.and_then(dev).or_else(|| dev(file)) == Some(true) { development } else { normal }
-    }
-}
-
-/// The crates the modules may name for dates and times, uuids, decimals, vectors, network and MAC
-/// addresses and bit strings: the features
-/// the crate turns on in its `reylo` dependency, as the macro reads them from its own. In the crate's
-/// own build script, so are those its features turned on for this build forward to `reylo`
-/// (`vector = ["reylo/pgvector"]`), as Cargo says through `CARGO_FEATURE_<NAME>`.
-fn crate_options(package: &Path) -> PackageOptions {
-    let manifest = package.join("Cargo.toml");
-    let mut options = PackageOptions::default();
-    if !manifest.is_file() {
-        return options;
-    }
-    options.manifests.push(manifest.clone());
-    let Some(metadata) = cargo_metadata(&manifest) else { return options };
-    if let Some(root) = metadata["workspace_root"].as_str() {
-        options.manifests.push(Path::new(root).join("Cargo.toml"));
-    }
-    let same = |a: &str| std::fs::canonicalize(a).ok() == std::fs::canonicalize(&manifest).ok();
-    let Some(own) = metadata["packages"].as_array().into_iter().flatten().find(|p| p["manifest_path"].as_str().is_some_and(same)) else { return options };
-    let building = std::env::var_os("TARGET").is_some() && std::env::var_os("CARGO_MANIFEST_DIR").is_some_and(|d| std::fs::canonicalize(d).ok() == std::fs::canonicalize(package).ok());
-    options.features = options_from_package(own, building);
-    options
-}
-
-fn options_from_package(own: &Value, building: bool) -> (TargetFeatures, TargetFeatures) {
-    let reylo: Vec<&Value> = own["dependencies"].as_array().into_iter().flatten().filter(|d| d["name"] == "reylo" && d["kind"] != "build").collect();
-    let mut platform = None;
-    if reylo.iter().any(|d| d["target"].is_string()) {
-        // Cargo itself knows the configured build target, including .cargo/config.toml.
-        // Never write a lockfile or fetch anything just to generate a module.
-        if !building {
-            if let Some(normal) = platform::resolved(own, "normal") {
-                let normal = TargetFeatures::resolved(normal);
-                if !reylo.iter().any(|d| d["kind"] == "dev") {
-                    return (normal, normal);
-                }
-                if let Some(dev) = platform::resolved(own, "normal,dev") {
-                    let dev = TargetFeatures::resolved(dev);
-                    return (if reylo.iter().all(|d| d["kind"] == "dev") { dev } else { normal }, dev);
-                }
-            }
-        }
-        platform = platform::Target::current(building);
-    }
-    declared_features(own, building, reylo, platform.as_ref())
-}
-
-fn declared_features(own: &Value, building: bool, mut reylo: Vec<&Value>, platform: Option<&platform::Target>) -> (TargetFeatures, TargetFeatures) {
-    let select = |deps: &[&Value]| {
-        if !deps.iter().any(|d| d["target"].is_string()) {
-            return TargetFeatures::resolved(dependency_features(own, building, deps));
-        }
-        let active: Vec<_> = deps.iter().copied().filter(|d| d["target"].as_str().is_none_or(|t| platform.is_some_and(|p| p.matches(t)))).collect();
-        let known = dependency_features(own, building, &active);
-        let possible = platform.is_none().then(|| dependency_features(own, building, deps)).filter(|&all| all != known);
-        TargetFeatures { known, possible }
-    };
-    let development = select(&reylo);
-    let all = reylo.len();
-    reylo.retain(|d| d["kind"].is_null());
-    // If reylo itself is dev-only there are no application queries.
-    let normal = if reylo.is_empty() || reylo.len() == all { development } else { select(&reylo) };
-    (normal, development)
-}
-
-fn dependency_features(own: &Value, building: bool, reylo: &[&Value]) -> Features {
-    let mut features: Vec<&str> = reylo.iter().flat_map(|d| d["features"].as_array().into_iter().flatten().filter_map(Value::as_str)).collect();
-    let names: Vec<&str> = reylo.iter().map(|d| d["rename"].as_str().unwrap_or("reylo")).collect();
-    if building {
-        for (feature, enables) in own["features"].as_object().into_iter().flatten() {
-            if std::env::var_os(format!("CARGO_FEATURE_{}", feature.to_uppercase().replace('-', "_"))).is_none() {
-                continue;
-            }
-            for enabled in enables.as_array().into_iter().flatten().filter_map(Value::as_str) {
-                let Some((dep, name)) = enabled.split_once('/') else { continue };
-                if names.contains(&dep.trim_end_matches('?')) {
-                    features.push(name);
-                }
-            }
-        }
-    } else if let Some(table) = own["features"].as_object() {
-        // Outside a build script (`reylo generate:rust-sqlx`), Cargo's active feature env vars
-        // are absent; follow the crate's `default` feature transitively so features forwarded from
-        // `default` (such as `reylo/sqlx_0_8` or `reylo/chrono`) are seen too.
-        let mut stack = vec!["default"];
-        let mut seen = std::collections::HashSet::new();
-        while let Some(feat) = stack.pop() {
-            if !seen.insert(feat) {
-                continue;
-            }
-            for enabled in table.get(feat).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-                if let Some((dep, name)) = enabled.split_once('/') {
-                    if names.contains(&dep.trim_end_matches('?')) {
-                        features.push(name);
-                    }
-                } else if table.contains_key(enabled) {
-                    stack.push(enabled);
-                }
-            }
-        }
-    }
-    selected_features(&features)
-}
-
-fn selected_features(features: &[&str]) -> Features {
-    let has = |name: &str| features.contains(&name);
-    let options = Options {
-        dates: if has("chrono") {
-            Some(Dates::Chrono)
-        } else if has("time") {
-            Some(Dates::Time)
-        } else {
-            None
-        },
-        uuid: has("uuid"),
-        pgvector: has("pgvector"),
-        // As sqlx's own macros prefer them, ipnetwork's type where both are on.
-        networks: if has("ipnetwork") {
-            Some(Networks::IpNetwork)
-        } else if has("ipnet") {
-            Some(Networks::IpNet)
-        } else {
-            None
-        },
-        mac_address: has("mac_address"),
-        bit_vec: has("bit-vec"),
-        sqlx_0_8: has("sqlx_0_8"),
-        decimals: if has("rust_decimal") {
-            Some(Decimals::RustDecimal)
-        } else if has("bigdecimal") {
-            Some(Decimals::BigDecimal)
-        } else {
-            None
-        },
-    };
-    Features { options, jiff: has("jiff") }
-}
-
-/// `cargo metadata` of the workspace `manifest` is in, without its dependencies' own: the cargo
-/// running a build script, else the one on the PATH.
-fn cargo_metadata(manifest: &Path) -> Option<Value> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let output = std::process::Command::new(cargo).args(["metadata", "--no-deps", "--format-version", "1", "--offline", "--manifest-path"]).arg(manifest).stderr(std::process::Stdio::null()).output().ok()?;
-    output.status.success().then(|| serde_json::from_slice(&output.stdout).ok()).flatten()
-}
-
-/// The crates a module may name, for a `.sql` file in `dir`: the features of the nearest crate's
-/// `reylo` dependency, or none where `dir` is in no crate or cargo cannot read it. Each crate's are
-/// read once, into `read`.
-pub fn options_for(dir: &Path, read: &mut BTreeMap<PathBuf, PackageOptions>) -> TargetFeatures {
-    let Some(package) = dir.ancestors().find(|d| d.join("Cargo.toml").is_file()) else { return TargetFeatures::default() };
-    read.entry(package.to_path_buf()).or_insert_with(|| crate_options(package)).for_target(package, dir, None)
-}
-
 /// One statement's module as `reylo analyze --format rust` prints it: the items its `.rs` file
 /// would hold, without the check that reads its `.sql` file, which a module printed has no path to.
-pub fn module_text(dialect: crate::Dialect, options: TargetFeatures, analysis: &Value) -> Result<String, String> {
-    let generated = options.module(dialect, analysis, false)?;
+pub fn module_text(dialect: crate::Dialect, options: TargetFeatures, codecs: RustCodecs, analysis: &Value) -> Result<String, String> {
+    let generated = options.module(dialect, analysis, codecs, false)?;
     let mut file: syn::File = syn::parse2(generated.tokens).map_err(|e| format!("the generated module does not parse: {e}"))?;
     crate::readable::readable(&mut file);
     Ok(prettyplease::unparse(&file))
@@ -534,9 +340,9 @@ fn one_file(modules: &[Module], inputs: &[String], base: &Path, out: &Path, buil
     for shared in modules.iter().flat_map(|m| &m.shared) {
         let schema = schemas.entry(shared.schema.clone()).or_default();
         match schema.get(&shared.name) {
-            Some(other) if other.qualified != shared.qualified => return Err(Error(format!("the enum types {} and {} would both be {ENUMS}::{}::{}: rename one in the database, or generate their queries into separate files", other.qualified, shared.qualified, shared.schema, shared.name))),
+            Some(other) if other.qualified != shared.qualified => return Err(Error::new(format!("the enum types {} and {} would both be {ENUMS}::{}::{}: rename one in the database, or generate their queries into separate files", other.qualified, shared.qualified, shared.schema, shared.name))),
             // Queries of different projects read different databases, which can define one type two ways.
-            Some(other) if other.tokens.to_string() != shared.tokens.to_string() => return Err(Error(format!("the enum type {} has different labels in the databases these queries read: generate each project's queries into its own file", shared.qualified))),
+            Some(other) if other.tokens.to_string() != shared.tokens.to_string() => return Err(Error::new(format!("the enum type {} has different labels in the databases these queries read: generate each project's queries into its own file", shared.qualified))),
             _ => {
                 schema.insert(shared.name.clone(), shared);
             }
@@ -544,18 +350,18 @@ fn one_file(modules: &[Module], inputs: &[String], base: &Path, out: &Path, buil
     }
     let mut items = Vec::new();
     for module in modules {
-        let ident = syn::parse_str::<syn::Ident>(&module.name).map_err(|e| Error(e.to_string()))?;
+        let ident = syn::parse_str::<syn::Ident>(&module.name).map_err(|e| Error::new(e.to_string()))?;
         let tokens = enums_from_query(module.tokens.clone());
         let check = if build_script { None } else { Some(check(&module.file, &relative(out.parent().unwrap_or(Path::new("")), &module.file))?) };
         items.push(quote!(pub mod #ident { #check #tokens }));
     }
     let mut tokens = quote!(#(#items)*);
     if !schemas.is_empty() {
-        let enums = syn::parse_str::<syn::Ident>(ENUMS).map_err(|e| Error(e.to_string()))?;
+        let enums = syn::parse_str::<syn::Ident>(ENUMS).map_err(|e| Error::new(e.to_string()))?;
         let schema_modules = schemas
             .iter()
             .map(|(schema, enums)| {
-                let ident = syn::parse_str::<syn::Ident>(schema).map_err(|e| Error(e.to_string()))?;
+                let ident = syn::parse_str::<syn::Ident>(schema).map_err(|e| Error::new(e.to_string()))?;
                 let definitions = enums.values().map(|e| &e.tokens);
                 Ok(quote!(#[doc = " The enum types of one database schema, which the queries' modules name."] pub mod #ident { #(#definitions)* }))
             })
@@ -607,7 +413,7 @@ fn enums_from_query(tokens: TokenStream) -> TokenStream {
 /// `include` (from the generated file) no longer reads as the text it was written from.
 fn check(file: &Path, include: &str) -> Result<TokenStream, Error> {
     // Lines end in LF, whichever way the checkout writes them: `same_text` reads CRLF as LF.
-    let sql = std::fs::read_to_string(file).map_err(|e| Error(format!("cannot read {}: {e}", file.display())))?.replace("\r\n", "\n");
+    let sql = std::fs::read_to_string(file).map_err(|e| Error::new(format!("cannot read {}: {e}", file.display())))?.replace("\r\n", "\n");
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let message = format!("{name} changed after its module was written: run `reylo generate:rust-sqlx` again");
     Ok(quote! {
@@ -616,7 +422,7 @@ fn check(file: &Path, include: &str) -> Result<TokenStream, Error> {
 }
 
 fn format_file(header: String, tokens: TokenStream) -> Result<String, Error> {
-    let mut file: syn::File = syn::parse2(tokens).map_err(|e| Error(format!("the generated module does not parse: {e}")))?;
+    let mut file: syn::File = syn::parse2(tokens).map_err(|e| Error::new(format!("the generated module does not parse: {e}")))?;
     crate::readable::readable(&mut file);
     Ok(header + &prettyplease::unparse(&file))
 }
@@ -626,13 +432,13 @@ fn format_file(header: String, tokens: TokenStream) -> Result<String, Error> {
 fn write(path: &Path, text: &str) -> Result<Written, Error> {
     match std::fs::read_to_string(path) {
         Ok(old) if old == text => return Ok(Written { path: path.to_path_buf(), changed: false }),
-        Ok(old) if !old.starts_with(MARK) && !OLD_MARKS.iter().any(|mark| old.starts_with(mark)) => return Err(Error(format!("{} exists and reylo generate did not write it: move it, or rename the .sql file", path.display()))),
+        Ok(old) if !old.starts_with(MARK) && !OLD_MARKS.iter().any(|mark| old.starts_with(mark)) => return Err(Error::new(format!("{} exists and reylo generate did not write it: move it, or rename the .sql file", path.display()))),
         _ => {}
     }
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| Error(format!("cannot make {}: {e}", dir.display())))?;
+        std::fs::create_dir_all(dir).map_err(|e| Error::new(format!("cannot make {}: {e}", dir.display())))?;
     }
-    std::fs::write(path, text).map_err(|e| Error(format!("cannot write {}: {e}", path.display())))?;
+    std::fs::write(path, text).map_err(|e| Error::new(format!("cannot write {}: {e}", path.display())))?;
     Ok(Written { path: path.to_path_buf(), changed: true })
 }
 
@@ -676,6 +482,13 @@ fn shown(base: &Path, path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::packages::{declared_features, options_from_package};
+    use crate::{Dates, Enabled, Features};
+    use reylo_engine_core::config::{RustDates, RustDecimal};
+
+    fn picked(target: TargetFeatures) -> Features {
+        target.known.features(target.known, RustCodecs::default())
+    }
 
     #[test]
     fn a_module_reads_the_enum_types_from_the_files_enums_module() {
@@ -742,7 +555,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("get_user.rs");
         std::fs::write(&path, "fn main() {}\n").unwrap();
-        assert!(write(&path, &format!("{MARK} from get_user.sql\n")).unwrap_err().0.contains("reylo generate did not write it"));
+        assert!(write(&path, &format!("{MARK} from get_user.sql\n")).unwrap_err().message.contains("reylo generate did not write it"));
         std::fs::remove_file(&path).unwrap();
         let text = format!("{MARK} from get_user.sql\n");
         assert_eq!(write(&path, &text).unwrap().changed, true);
@@ -769,9 +582,29 @@ mod tests {
         });
         for building in [false, true] {
             let (features, _) = options_from_package(&pkg, building);
-            let module = module_text(crate::Dialect::Postgres, features, &timestamp_query()).unwrap();
+            let module = module_text(crate::Dialect::Postgres, features, RustCodecs::default(), &timestamp_query()).unwrap();
             assert!(module.contains("jiff::Timestamp") && !module.contains("chrono::"), "{module}");
         }
+    }
+
+    #[test]
+    fn the_project_picks_among_the_crates_the_features_turn_on() {
+        let all = Enabled::named(&["time", "chrono", "jiff", "rust_decimal", "bigdecimal", "ipnetwork", "ipnet"]);
+        for dates in [RustDates::Jiff, RustDates::Chrono, RustDates::Time] {
+            let features = all.features(all, RustCodecs { dates: Some(dates), ..Default::default() });
+            assert_eq!((features.jiff, features.options.dates), match dates {
+                RustDates::Jiff => (true, None),
+                RustDates::Chrono => (false, Some(Dates::Chrono)),
+                RustDates::Time => (false, Some(Dates::Time)),
+            });
+            // The families it leaves out keep their order.
+            assert_eq!((features.options.decimals, features.options.networks), (Some(crate::Decimals::RustDecimal), Some(crate::Networks::IpNetwork)));
+        }
+        // A crate whose feature is off is never swapped for one that is on: the error names it.
+        let target = TargetFeatures::resolved(Enabled::named(&["jiff", "rust_decimal"]));
+        let chrono = RustCodecs { dates: Some(RustDates::Chrono), decimal: Some(RustDecimal::BigDecimal), ..Default::default() };
+        let e = module_text(crate::Dialect::Postgres, target, chrono, &timestamp_query()).unwrap_err();
+        assert_eq!(e, "at is a date or time, which the project file reads as chrono's (rust.codecs.dates): enable reylo's chrono feature");
     }
 
     #[test]
@@ -783,7 +616,7 @@ mod tests {
         let (normal, _) = declared_features(&Value::Null, false, vec![&app, &mysql], None);
         assert!(normal.possible.is_none());
         let (normal, tests) = declared_features(&Value::Null, false, vec![&app, &mysql, &uuid, &dev], None);
-        let render = |features| module_text(crate::Dialect::Postgres, features, &timestamp_query());
+        let render = |features| module_text(crate::Dialect::Postgres, features, RustCodecs::default(), &timestamp_query());
         assert!(render(normal).unwrap().contains("chrono::DateTime"));
         assert!(render(tests).unwrap_err().contains("CARGO_BUILD_TARGET"));
         let (normal, _) = declared_features(&Value::Null, false, vec![&app, &dev], None);
@@ -801,7 +634,7 @@ mod tests {
         });
         for building in [false, true] {
             let (features, development) = options_from_package(&pkg, building);
-            let (features, development) = (features.known, development.known);
+            let (features, development) = (picked(features), picked(development));
             assert_eq!(features.options.dates, Some(Dates::Chrono));
             assert!(!features.jiff && !features.options.uuid);
             assert!(development.jiff && !development.options.uuid);
@@ -809,7 +642,7 @@ mod tests {
         pkg["dependencies"].as_array_mut().unwrap().pop();
         for building in [false, true] {
             let (features, _) = options_from_package(&pkg, building);
-            assert!(features.known.jiff && !features.known.options.uuid);
+            assert!(picked(features).jiff && !picked(features).options.uuid);
         }
     }
 
@@ -824,7 +657,7 @@ mod tests {
         let root = Path::new("app");
         for building in [false, true] {
             let package = PackageOptions { features: options_from_package(&pkg, building), manifests: Vec::new() };
-            let dates = |file: &Path, out: Option<&Path>| package.for_target(root, file, out).known.options.dates;
+            let dates = |file: &Path, out: Option<&Path>| picked(package.for_target(root, file, out)).options.dates;
             assert_eq!(dates(Path::new("app/src/q.sql"), None), None);
             for folder in ["tests", "benches", "examples"] {
                 let file = root.join(folder).join("q.sql");
@@ -848,7 +681,7 @@ mod tests {
                 "extra": ["db_reylo/uuid"]
             }
         });
-        let opts = options_from_package(&pkg, false).0.known.options;
+        let opts = picked(options_from_package(&pkg, false).0).options;
         assert!(opts.sqlx_0_8);
         assert_eq!(opts.dates, Some(Dates::Chrono));
         assert!(!opts.uuid);

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -14,14 +15,47 @@ import (
 
 var update = flag.Bool("update", false, "rewrite the golden files from the generator's output")
 
+// readCodecs reads the go.codecs of a project file that holds nothing else, a family on each line.
+func readCodecs(t *testing.T, path string) (c Codecs) {
+	t.Helper()
+	text, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	families := map[string]string{}
+	for _, line := range strings.Split(string(text), "\n") {
+		if family, typ, ok := strings.Cut(strings.TrimSpace(line), ": "); ok {
+			families[family] = typ
+		}
+	}
+	b, err := json.Marshal(families)
+	if err == nil {
+		err = json.Unmarshal(b, &c)
+	}
+	if err != nil || c == (Codecs{}) {
+		t.Fatalf("%s: %v %v", path, c, err)
+	}
+	return c
+}
+
 // TestGolden writes each sample package from the descriptors the engine printed for its statements
-// (on its schema.sql), and compares every file with its golden copy.
+// (on its schema.sql), and compares every file with its golden copy. The invoice, order and customer statements
+// are written again with the Go types
+// codecs.yaml names, and Postgres's with those exact.yaml does.
 func TestGolden(t *testing.T) {
 	for _, c := range []struct {
 		dir    string
 		target target
-	}{{"postgres", pgx}, {"mysql", sqlLib}, {"sqlite", sqlLib}, {"sqlserver", sqlLib}} {
-		t.Run(c.dir, func(t *testing.T) {
+		coded  string // the project file whose types it takes, or none
+	}{
+		{"postgres", pgx, ""}, {"mysql", sqlLib, ""}, {"sqlite", sqlLib, ""}, {"sqlserver", sqlLib, ""},
+		{"postgres", pgx, "codecs"}, {"postgres", pgx, "exact"}, {"mysql", sqlLib, "codecs"}, {"sqlite", sqlLib, "codecs"}, {"sqlserver", sqlLib, "codecs"},
+	} {
+		name, codecs := c.dir, Codecs{}
+		if c.coded != "" {
+			name, codecs = c.dir+"-"+c.coded, readCodecs(t, filepath.Join("testdata", c.dir, c.coded+".yaml"))
+		}
+		t.Run(name, func(t *testing.T) {
 			dir := filepath.Join("testdata", c.dir)
 			out, err := os.ReadFile(filepath.Join(dir, "descriptors.jsonl"))
 			if err != nil {
@@ -39,14 +73,22 @@ func TestGolden(t *testing.T) {
 			}
 			sort.Strings(files)
 			var ds []Descriptor
+			if c.coded != "" {
+				files = slices.DeleteFunc(files, func(f string) bool {
+					return !strings.Contains(f, "invoice") && !strings.Contains(f, "order") && !strings.Contains(f, "customer")
+				})
+			}
 			for _, f := range files {
 				ds = append(ds, descs[f])
 			}
-			outs, err := Generate(c.target, "db", files, ds)
+			outs, err := Generate(c.target, codecs, "db", files, ds)
 			if err != nil {
 				t.Fatal(err)
 			}
 			golden := filepath.Join(dir, "golden")
+			if c.coded != "" {
+				golden += "-" + c.coded
+			}
 			if *update {
 				os.RemoveAll(golden)
 				if err := os.MkdirAll(golden, 0o755); err != nil {
@@ -77,6 +119,49 @@ func TestGolden(t *testing.T) {
 	}
 }
 
+func TestAnalysisPaths(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwd := filepath.Join(root, "app")
+	inside := filepath.Join(cwd, "db", "get.sql")
+	writeFile(t, inside, "select 1")
+	t.Chdir(cwd)
+	pwd := cwd
+	if runtime.GOOS != "windows" {
+		pwd = filepath.Join(root, "current")
+		if err := os.Symlink(cwd, pwd); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PWD", pwd)
+	}
+	// The same package named relatively, physically or through PWD reaches the engine once.
+	dirs, err := inputs([]string{"db", inside, filepath.Join(pwd, "db"), filepath.Join("..", filepath.Base(pwd), "db")})
+	if err != nil || len(dirs) != 1 {
+		t.Fatalf("one package named four ways: got %d, %v", len(dirs), err)
+	}
+	outside := filepath.Join("..", "db", "get.sql")
+	if runtime.GOOS == "windows" {
+		// Rooted on the current drive without naming it.
+		outside = strings.TrimPrefix(filepath.Join(root, "db", "get.sql"), filepath.VolumeName(root))
+	}
+	// The engine names files under the working directory relatively, and others absolutely.
+	files := []string{inside, outside}
+	out := fmt.Appendf(nil, "{\"file\":%q,\"sql\":\"select 2\"}\n{\"file\":%q,\"sql\":\"select 1\"}\n",
+		filepath.Join(root, "db", "get.sql"), filepath.Join("db", "get.sql"))
+	descs, err := parse(out, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if descs[inside].SQL != "select 1" || descs[outside].SQL != "select 2" {
+		t.Fatalf("wrong statement for %v: %v", files, descs)
+	}
+	if _, err := parse(out, append(files, "missing.sql")); err == nil || !strings.Contains(err.Error(), "missing.sql") {
+		t.Fatalf("missing statement: %v", err)
+	}
+}
+
 func TestJSONFields(t *testing.T) {
 	text := &Type{Kind: "string"}
 	for _, key := range []string{"", "last,first", "x,omitempty", "a\"b", "a'b", "a`b", "a\\b", "a\nb", "🍏", "X姓名"} {
@@ -92,7 +177,7 @@ func TestJSONFields(t *testing.T) {
 				"input":  {Params: []Slot{{Name: "profile", Type: &Type{Kind: "struct", Fields: fields}}}, Result: &Table{Cardinality: "none"}},
 			} {
 				d.Dialect.Name = dialect
-				_, err := Generate(target, "db", []string{"r.sql"}, []Descriptor{d})
+				_, err := Generate(target, Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
 				want := "encoding/json"
 				if key == "X姓名" {
 					want = "both the Go field X姓名"
@@ -105,13 +190,13 @@ func TestJSONFields(t *testing.T) {
 	}
 }
 
-// TestOptionalKeys leaves an absent key out where a row is written back as JSON, but for one that may
-// be there and null, which a nil pointer does not tell apart.
+// TestOptionalKeys leaves an absent key out where a row is written back as JSON, and tells one that may
+// be there and null apart from it.
 func TestOptionalKeys(t *testing.T) {
 	schema := json.RawMessage(`{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"raw":{},"nick":{"type":["string","null"]}}}`)
 	d := Descriptor{Result: &Table{Cardinality: "one", Columns: []Slot{{Name: "doc", Type: &Type{Kind: "json", Schema: schema}}}}}
 	d.Dialect.Name = "postgres"
-	files, err := Generate(pgx, "db", []string{"r.sql"}, []Descriptor{d})
+	files, err := Generate(pgx, Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,9 +204,79 @@ func TestOptionalKeys(t *testing.T) {
 	for _, f := range files {
 		all.Write(f)
 	}
-	for _, tag := range []string{`json:"id"`, `json:"name,omitzero"`, `json:"tags,omitzero"`, `json:"raw,omitzero"`, `json:"nick"`} {
+	for _, tag := range []string{`json:"id"`, `json:"name,omitzero"`, `json:"tags,omitzero"`, `json:"raw,omitzero"`, "Nick JSONOptional[string] `json:\"nick,omitzero\"`"} {
 		if !strings.Contains(all.String(), tag) {
 			t.Errorf("no %s", tag)
+		}
+	}
+}
+
+// TestOtherKeys keeps the keys an object admits and doesn't name in a map beside its fields, whose
+// name none of them takes.
+func TestOtherKeys(t *testing.T) {
+	schema := json.RawMessage(`{"type":"object","additionalProperties":{"type":"object","properties":{"at":{"type":"string"}},"required":["at"],"additionalProperties":false},"required":["id"],"properties":{"id":{"type":"string"},"additional_properties":{"type":"boolean"}}}`)
+	d := Descriptor{Result: &Table{Cardinality: "one", Columns: []Slot{{Name: "doc", Type: &Type{Kind: "json", Schema: schema}}}}}
+	d.Dialect.Name = "postgres"
+	files, err := Generate(pgx, Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := strings.Join(strings.Fields(string(files["r.sql.go"])), " ")
+	for _, want := range []string{
+		"AdditionalProperties *bool `json:\"additional_properties,omitzero\"`",
+		"AdditionalProperties_ map[string]RAdditionalProperty `json:\"-\"`",
+		`reyloReadObject(b, &o.AdditionalProperties_, map[string]any{ "id": &o.ID, "additional_properties": &o.AdditionalProperties, })`,
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("no %s in:\n%s", want, files["r.sql.go"])
+		}
+	}
+}
+
+// TestConstantNames gives an enum's constant and a nested type that would share a name one each,
+// whichever is declared first.
+func TestConstantNames(t *testing.T) {
+	status, failure := `"status":{"enum":["ok","error"]}`, `"status_error":{"type":"object","properties":{"code":{"type":"string"}},"additionalProperties":false}`
+	for properties, want := range map[string][]string{
+		status + "," + failure: {`RStatusError RStatus = "error"`, "type RStatusError2 struct"},
+		failure + "," + status: {"type RStatusError struct", `RStatusError_ RStatus = "error"`},
+	} {
+		d := Descriptor{Result: &Table{Cardinality: "one", Columns: []Slot{{Name: "doc", Type: &Type{Kind: "json", Schema: json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{` + properties + `}}`)}}}}}
+		d.Dialect.Name = "postgres"
+		files, err := Generate(pgx, Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := strings.Join(strings.Fields(string(files["r.sql.go"])), " ")
+		for _, w := range want {
+			if !strings.Contains(src, w) {
+				t.Errorf("no %s in:\n%s", w, files["r.sql.go"])
+			}
+		}
+	}
+}
+
+// TestEnumTypeNames keeps an enum type's name for it, whatever a statement read before it nests.
+func TestEnumTypeNames(t *testing.T) {
+	of := &Type{Kind: "string"}
+	doc := func(name, schema string) Slot {
+		return Slot{Name: name, Type: &Type{Kind: "json", Schema: json.RawMessage(schema)}}
+	}
+	columns := []Slot{
+		doc("status", `{"enum":["ok","error"]}`),
+		doc("kind", `{"type":"object","properties":{"id":{"type":"string"}},"additionalProperties":false}`),
+		{Name: "failure", Type: &Type{Kind: "enum", Label: "public.job_status_error", Of: of, Values: []EnumValue{{Value: "disk"}}}},
+		{Name: "sort", Type: &Type{Kind: "enum", Label: "public.job_kind", Of: of, Values: []EnumValue{{Value: "cron"}}}},
+	}
+	d := Descriptor{Dialect: Dialect{Name: "postgres"}, Result: &Table{Cardinality: "one", Columns: columns}}
+	files, err := Generate(pgx, Codecs{}, "db", []string{"job.sql"}, []Descriptor{d})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := strings.Join(strings.Fields(string(files["job.sql.go"])+string(files["reylo.go"])), " ")
+	for _, want := range []string{`JobStatusError_ JobStatus = "error"`, "type JobKind2 struct", "type JobStatusError string", "type JobKind string"} {
+		if !strings.Contains(src, want) {
+			t.Errorf("no %s in:\n%s", want, files["job.sql.go"])
 		}
 	}
 }
@@ -171,7 +326,7 @@ func TestMethodNames(t *testing.T) {
 		if c.card != "none" {
 			d.Result.Columns = []Slot{{Name: "x", Type: text}}
 		}
-		_, err := Generate(c.target, "db", []string{"r.sql"}, []Descriptor{d})
+		_, err := Generate(c.target, Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
 		if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
 			t.Errorf("%s :%s on %s: got %v, want %q", c.target, c.param, c.card, err, c.want)
 		}

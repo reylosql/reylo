@@ -1,11 +1,14 @@
 //! What `reylo::query!`, `#[reylo::sql]` and `#[reylo::reflect]` expand to: a statement's analysis,
 //! from the project's database or its cache, as the items of `reylo-build`.
 
-use reylo_build::{Dates, Decimals, Dialect, Networks, Options, Overrides, Partial, PartialField, RowOverride};
+use reylo_build::analysis::Found;
+use reylo_build::packages::Own;
+use reylo_build::{Dialect, Enabled, Features, Overrides, Partial, PartialField, RowOverride, RustCodecs};
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
+use std::sync::Arc;
 use syn::ext::IdentExt;
 use syn::{Item, ItemEnum, ItemMod, LitStr, UseTree};
 
@@ -17,8 +20,10 @@ pub(crate) fn inline(input: TokenStream) -> TokenStream {
             input.parse::<syn::Token![,]>()?;
         }
         let args = input.parse_terminated(syn::Expr::parse, syn::Token![,])?;
-        let (dialect, analysis) = analyze(&sql, &sql.value())?;
-        options().expression(dialect, &analysis, sql.span(), &args, query_inputs(sql.span()))
+        let project = project(sql.span())?;
+        let (dialect, analysis) = analyze(&project, &sql)?;
+        let duration = reylo_build::holds_duration(&analysis);
+        features(project.config.rust.codecs, duration, sql.span()).expression(dialect, &analysis, sql.span(), &args, query_inputs(Some(&project), duration))
     };
     parse.parse(input).unwrap_or_else(|e| {
         let error = e.to_compile_error();
@@ -46,12 +51,13 @@ fn expand(sql: &LitStr, module: ItemMod) -> TokenStream2 {
     };
     // Where the statement cannot be typed, its error stands at the statement, and empty stand-ins
     // for the two structs keep the crate's own items in the module from adding errors of their own.
-    let body = items(sql, &overrides).unwrap_or_else(|e| {
+    let project = project(sql.span());
+    let (body, duration) = project.clone().and_then(|project| items(&project, sql, &overrides)).unwrap_or_else(|e| {
         let error = e.to_compile_error();
         let stand_ins = reylo_build::stand_ins(&overrides);
-        quote!(#error #stand_ins)
+        (quote!(#error #stand_ins), false)
     });
-    let inputs = query_inputs(sql.span());
+    let inputs = query_inputs(project.as_ref().ok(), duration);
     quote! {
         #(#attrs)*
         #vis mod #ident {
@@ -64,21 +70,30 @@ fn expand(sql: &LitStr, module: ItemMod) -> TokenStream2 {
     }
 }
 
-/// Both forms of query have the same Cargo dependencies.
-fn query_inputs(span: proc_macro2::Span) -> TokenStream2 {
-    let tracked = tracked(span);
+/// The project of the code at `span`, which an expansion looks up once.
+fn project(span: proc_macro2::Span) -> syn::Result<Arc<Found>> {
+    let (krate, folder) = crate::folder(span)?;
+    reylo_build::analysis::code_project(&folder, &krate).map_err(|message| syn::Error::new(span, message))
+}
+
+/// What an expansion depends on, for Cargo: both forms of query and a reflected enum alike.
+fn query_inputs(project: Option<&Arc<Found>>, duration: bool) -> TokenStream2 {
+    let tracked = project.map(|project| tracked(project)).unwrap_or_default();
     let key = analysis_key();
+    let settings = project.and_then(|project| project.settings.clone());
+    let watched = crate::watched(own(duration).map(|own| own.manifests).unwrap_or_default().into_iter().chain(settings));
     quote! {
         #(const _: &str = ::core::include_str!(#tracked);)*
+        #watched
         #key
     }
 }
 
 /// Include only the schema and lock. A build script can watch paths alone, but `include_str!`
-/// puts their contents in the expansion, and both the project file and any of the env files it
-/// names can hold credentials.
-fn tracked(span: proc_macro2::Span) -> Vec<LitStr> {
-    let Ok((_, home)) = crate::project_dir(span).and_then(|(_, project)| reylo_build::analysis::home(&project).map_err(|e| syn::Error::new(span, e))) else { return Vec::new() };
+/// puts their contents in the expansion, and the env files the project file names can hold
+/// credentials.
+fn tracked(project: &Found) -> Vec<LitStr> {
+    let Ok(home) = project.home() else { return Vec::new() };
     [home.join("schema.sql"), home.join("reylo.lock")]
         .into_iter()
         .filter(|path| path.is_file())
@@ -172,21 +187,21 @@ fn item_name(item: &Item) -> Option<String> {
     Some(ident.unraw().to_string())
 }
 
-fn items(sql: &LitStr, overrides: &Overrides) -> syn::Result<TokenStream2> {
+/// The module's items, and whether its statement holds a duration.
+fn items(project: &Arc<Found>, sql: &LitStr, overrides: &Overrides) -> syn::Result<(TokenStream2, bool)> {
     let span = sql.span();
-    let (dialect, analysis) = analyze(sql, &sql.value())?;
-    Ok(options().module(dialect, &analysis, span, overrides, false)?.tokens)
+    let (dialect, analysis) = analyze(project, sql)?;
+    let duration = reylo_build::holds_duration(&analysis);
+    Ok((features(project.config.rust.codecs, duration, span).module(dialect, &analysis, span, overrides, false)?.tokens, duration))
 }
 
-/// The analysis of `text`, which the literal `at` holds: the engine's diagnostics as errors at the
-/// literal, each placed inside it.
-fn analyze(at: &LitStr, text: &str) -> syn::Result<(Dialect, serde_json::Value)> {
-    let span = at.span();
-    let (krate, project) = crate::project_dir(span)?;
-    let (dialect, analysis) = reylo_build::analysis::analyze_on(&project, &krate, text, None).map_err(|message| syn::Error::new(span, message))?;
+/// The analysis of the statement `sql`: the engine's diagnostics as errors at the literal, each placed
+/// inside it.
+fn analyze(project: &Arc<Found>, sql: &LitStr) -> syn::Result<(Dialect, serde_json::Value)> {
+    let (dialect, analysis) = reylo_build::analysis::analyze_in(project, &sql.value(), None).map_err(|message| syn::Error::new(sql.span(), message))?;
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
         let each = diagnostics.iter().map(|d| (d["message"].as_str().unwrap_or("the statement cannot be analyzed"), d["start"].as_u64().map_or(0, |s| s as usize)));
-        return Err(refused(at, each));
+        return Err(refused(sql, each));
     }
     Ok((dialect, analysis))
 }
@@ -214,38 +229,29 @@ fn refused<'a>(sql: &LitStr, diagnostics: impl Iterator<Item = (&'a str, usize)>
     error
 }
 
-/// The crates the expansion may name, as `reylo`'s features of the same names turn them on.
-fn options() -> reylo_build::Features {
-    let options = Options {
-        dates: if cfg!(feature = "chrono") {
-            Some(Dates::Chrono)
-        } else if cfg!(feature = "time") {
-            Some(Dates::Time)
-        } else {
-            None
-        },
-        uuid: cfg!(feature = "uuid"),
-        pgvector: cfg!(feature = "pgvector"),
-        // As sqlx's own macros prefer them, ipnetwork's type where both are on.
-        networks: if cfg!(feature = "ipnetwork") {
-            Some(Networks::IpNetwork)
-        } else if cfg!(feature = "ipnet") {
-            Some(Networks::IpNet)
-        } else {
-            None
-        },
-        mac_address: cfg!(feature = "mac_address"),
-        bit_vec: cfg!(feature = "bit-vec"),
-        sqlx_0_8: cfg!(feature = "sqlx_0_8"),
-        decimals: if cfg!(feature = "rust_decimal") {
-            Some(Decimals::RustDecimal)
-        } else if cfg!(feature = "bigdecimal") {
-            Some(Decimals::BigDecimal)
-        } else {
-            None
-        },
-    };
-    reylo_build::Features { options, jiff: cfg!(feature = "jiff") }
+/// The crates `reylo`'s features turn on, which are those of every crate in the build.
+fn enabled() -> Enabled {
+    macro_rules! on {
+        ($($name:literal),*) => { [$((cfg!(feature = $name), $name)),*] };
+    }
+    let all = on!["jiff", "chrono", "time", "uuid", "rust_decimal", "bigdecimal", "pgvector", "ipnetwork", "ipnet", "mac_address", "bit-vec", "sqlx_0_8"];
+    Enabled::named(&all.into_iter().filter(|(on, _)| *on).map(|(_, name)| name).collect::<Vec<_>>())
+}
+
+/// What this crate's own manifest turns on, where the build has two crates on for one kind of value.
+fn own(duration: bool) -> Option<Own> {
+    let krate = std::env::var_os("CARGO_MANIFEST_DIR")?;
+    enabled().needs_own(duration).then(|| reylo_build::packages::own(std::path::Path::new(&krate)))
+}
+
+/// The crates the expansion at `span` uses: those the project's `rust.codecs` names, else this crate's
+/// own, where the build has two for one kind of value, or jiff for a `duration`.
+fn features(codecs: RustCodecs, duration: bool, span: proc_macro2::Span) -> Features {
+    let on = enabled();
+    let Some(own) = own(duration) else { return on.features(on, codecs) };
+    let (krate, file) = (std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default(), span.unwrap().local_file());
+    let (krate, file) = (std::path::Path::new(&krate), file.as_deref());
+    Features { sqlx_durations: codecs.dates.is_none() && !own.dates(krate, file), ..on.features(own.features(krate, file, on), codecs) }
 }
 
 pub(crate) fn reflect(attr: TokenStream, item: TokenStream) -> TokenStream {
@@ -263,10 +269,11 @@ pub(crate) fn reflect(attr: TokenStream, item: TokenStream) -> TokenStream {
         let error = syn::Error::new_spanned(&item, "`#[reylo::reflect]` goes on an enum, whose variants are the database enum's values").to_compile_error();
         return quote!(#item #error).into();
     };
-    match expand_enum(&name, item.clone()) {
+    let project = project(name.span());
+    match project.clone().and_then(|project| expand_enum(&project, &name, item.clone())) {
         Ok(tokens) => {
-            let key = analysis_key();
-            quote!(#tokens #key).into()
+            let inputs = query_inputs(project.as_ref().ok(), false);
+            quote!(#tokens #inputs).into()
         }
         Err(e) => {
             let error = e.to_compile_error();
@@ -296,9 +303,8 @@ enum Lookup {
     Refused(Vec<String>),
 }
 
-fn lookup(at: &LitStr, sql: &str) -> syn::Result<Lookup> {
-    let (krate, project) = crate::project_dir(at.span())?;
-    let (dialect, analysis) = reylo_build::analysis::analyze_on(&project, &krate, sql, None).map_err(|message| syn::Error::new(at.span(), message))?;
+fn lookup(project: &Arc<Found>, at: &LitStr, sql: &str) -> syn::Result<Lookup> {
+    let (dialect, analysis) = reylo_build::analysis::analyze_in(project, sql, None).map_err(|message| syn::Error::new(at.span(), message))?;
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
         return Ok(Lookup::Refused(diagnostics.iter().map(|d| d["message"].as_str().unwrap_or("the statement cannot be analyzed").to_string()).collect()));
     }
@@ -309,14 +315,14 @@ fn lookup(at: &LitStr, sql: &str) -> syn::Result<Lookup> {
     Ok(Lookup::Other(ty["label"].as_str().or(ty["kind"].as_str()).unwrap_or_default().to_string()))
 }
 
-fn expand_enum(at: &LitStr, mut item: ItemEnum) -> syn::Result<TokenStream2> {
+fn expand_enum(project: &Arc<Found>, at: &LitStr, mut item: ItemEnum) -> syn::Result<TokenStream2> {
     if !item.generics.params.is_empty() {
         return Err(syn::Error::new_spanned(&item.generics, "a database enum's Rust enum takes no generics"));
     }
     // The name as a type, then as a column; a type wins where the name is both.
     let path = at.value();
-    let as_type = lookup(at, &format!("select cast(null as {path}) as value"));
-    let as_column = path.rsplit_once('.').map(|(table, column)| lookup(at, &format!("select {column} as value from {table}")));
+    let as_type = lookup(project, at, &format!("select cast(null as {path}) as value"));
+    let as_column = path.rsplit_once('.').map(|(table, column)| lookup(project, at, &format!("select {column} as value from {table}")));
     let (dialect, analysis) = match (as_type, as_column) {
         (Ok(Lookup::Found(dialect, analysis)), _) | (_, Some(Ok(Lookup::Found(dialect, analysis)))) => (dialect, analysis),
         (Err(e), _) | (_, Some(Err(e))) => return Err(e),

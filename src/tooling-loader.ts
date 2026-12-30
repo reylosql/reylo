@@ -22,6 +22,7 @@ export type Tooling = BuildTime & {
   bundledModule: typeof import("./loader.ts").bundledModule;
   finishBuild: typeof import("./build-inputs.ts").finishBuild;
   sqlModule: typeof import("./loader.ts").sqlModule;
+  runtimeModule: typeof import("./loader.ts").runtimeModule;
   /** What a build step puts in place of reylo's src/embedded-migrations.ts: the migrations of the project at `root`, for `migrate(ctx.storage)`, and what the build watches: the files it read, and the directories a file added to or removed from changes it. With `named`, `root` is the directory a plugin's `migrations` option names, and `error` is why the build fails. */
   embeddedModule(root: string, named?: boolean): Promise<{ code: string; watched: string[]; dirs: string[]; warning?: string; error?: string }>;
   /** Closes every build step's connection, for a build that has ended. */

@@ -554,7 +554,7 @@ mod binary_chrono {
     }
 }
 
-#[cfg(feature = "time")]
+#[cfg(feature = "_time")]
 mod binary_time {
     use super::*;
     use crate::sqlx::postgres::types::PgTimeTz;
