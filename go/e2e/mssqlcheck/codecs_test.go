@@ -71,8 +71,9 @@ func TestCodecs(t *testing.T) {
 	if r, err := (mssqlcodecs.GetInvoiceQuery{ID: one.ID}).Run(ctx, db); err != nil || r.Discount != nil || r.Paid != nil || r.OpenedAt != nil || r.Closes != nil || r.Doc.Discount != nil {
 		t.Fatalf("nulls %+v %v", r, err)
 	}
-	// A date no calendar holds is an error, not the one after it, and so is the zero date.
-	for _, due := range []civil.Date{{Year: 2026, Month: 2, Day: 30}, {}} {
+	// A date no calendar holds is an error, not the one after it, and so are the zero date and one past
+	// SQL Server's last.
+	for _, due := range []civil.Date{{Year: 2026, Month: 2, Day: 30}, {}, {Year: 10000, Month: 1, Day: 1}} {
 		bad := one
 		bad.ID, bad.Due = uuid.New(), due
 		if _, err := bad.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "is no civil.Date") {

@@ -276,6 +276,9 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	case "string":
 		return "string", nil
 	case "bytes":
+		if t.Label == "macaddr" || t.Label == "macaddr8" {
+			return m.file.named("net.HardwareAddr"), nil
+		}
 		return "[]byte", nil
 	case "enum":
 		if t.Of != nil && t.Of.Kind != "string" {
@@ -291,6 +294,9 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		if m.pkg.target == sqlLib && !at.inJSON && !isSet(t) && !(at.param && structured(t)) {
 			// database/sql reads no array but MySQL's SET, whose members it splits.
 			break
+		}
+		if m.wired(t) && !at.inJSON && nested(t) {
+			return "", fmt.Errorf("%s is an array of arrays, which has no Go type here: read it as JSON, with to_jsonb(...) in the statement", at.where)
 		}
 		el := *t.Element
 		if at.param {
@@ -412,7 +418,7 @@ func (m *mapper) inDocument(t *Type) (string, bool) {
 		case t.Kind == "uuid":
 			// A UUID's text, which each package's UUID reads.
 			return m.file.named(m.pkg.codec(t)), true
-		case t.Kind == "bytes" && postgres:
+		case t.Kind == "bytes" && postgres && t.Label != "macaddr" && t.Label != "macaddr8":
 			// Postgres writes a bytea as \x and its hex, and reads one back from that text.
 			m.pkg.uses["JSONBytes"] = true
 			return "JSONBytes", true

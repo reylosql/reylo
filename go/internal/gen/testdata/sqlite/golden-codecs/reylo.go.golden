@@ -122,16 +122,29 @@ func reyloSQLiteBool(src any) (bool, error) {
 	return false, fmt.Errorf("reylo: the driver gave %T where a BOOLEAN was expected", src)
 }
 
-// reyloSQLiteCivilDate reads a column declared a date.
+// reyloSQLiteCivilDate reads a column declared a date. A time at another offset than UTC's is a date where
+// it is midnight there: at any other hour the driver may have moved it, as under mattn/go-sqlite3's _loc.
 func reyloSQLiteCivilDate(src any) (civil.Date, error) {
 	t, err := reyloSQLiteTime(src)
-	return civil.DateOf(t), err
+	if _, offset := t.Zone(); err == nil && offset != 0 && civil.TimeOf(t) != (civil.Time{}) {
+		err = fmt.Errorf("reylo: %v is at an offset from UTC, which a civil.Date can't hold", t)
+	}
+	if err != nil {
+		return civil.Date{}, err
+	}
+	return civil.DateOf(t), nil
 }
 
-// reyloSQLiteCivilDateTime reads a column declared a date and a time with no zone, as its text writes it.
+// reyloSQLiteCivilDateTime reads a column declared a date and a time with no zone.
 func reyloSQLiteCivilDateTime(src any) (civil.DateTime, error) {
 	t, err := reyloSQLiteTime(src)
-	return civil.DateTimeOf(t), err
+	if _, offset := t.Zone(); err == nil && offset != 0 {
+		err = fmt.Errorf("reylo: %v is at an offset from UTC, which a civil.DateTime can't hold", t)
+	}
+	if err != nil {
+		return civil.DateTime{}, err
+	}
+	return civil.DateTimeOf(t), nil
 }
 
 // reyloSQLiteStored reads a column declared an integer or a real, which can hold text or bytes too.

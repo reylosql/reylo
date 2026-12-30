@@ -103,7 +103,7 @@ func TestInDocument(t *testing.T) {
 		{pgx, "postgres", &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}, false, "column \"c\" is bit"},
 		{pgx, "postgres", &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}, true, "string"},
 		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "enum", Label: "public.role"})}, false, "[]Role"},
-		{pgx, "postgres", &Type{Kind: "struct", Label: "public.point", Fields: []Slot{{Name: "x", Type: &Type{Kind: "integer", Bits: 32}}}}, false, "QC"},
+		{pgx, "postgres", &Type{Kind: "struct", Label: "public.point", Fields: []Slot{{Name: "x", Type: &Type{Kind: "integer", Bits: 32}, Nullable: true}}}, false, "Point"},
 		{pgx, "postgres", &Type{Kind: "struct", Label: "public.point", Fields: []Slot{{Name: "x", Type: &Type{Kind: "integer", Bits: 32}}}}, true, "QC"},
 		{sqlLib, "mysql", &Type{Kind: "array", Label: "set", Distinct: true, Element: element(&Type{Kind: "enum"})}, true, "string"},
 		{pgx, "postgres", &Type{Kind: "array", Distinct: true, Element: element(&Type{Kind: "enum", Of: &Type{Kind: "string"}, Values: []EnumValue{{Value: "a"}}})}, true, "[]QC"},
@@ -265,14 +265,18 @@ func TestSchemaType(t *testing.T) {
 		// (1.0, or past 64 bits), and text beside a number that is no float's NaN.
 		{pgx, `{"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": true}`, "QC"},
 		{pgx, `{"type": "object", "additionalProperties": true}`, "map[string]json.RawMessage"},
-		{pgx, `{"enum": [1, 2]}`, "json.Number"},
+		{pgx, `{"enum": [1, 2]}`, "JSONInt"},
 		{pgx, `{"enum": [1, 2.5]}`, "JSONFloat"},
 		// Keys Go has no field for: two that are one name, one no tag holds, and a method's name.
 		{pgx, `{"type": "object", "properties": {"type": {}, "@type": {}}, "additionalProperties": true}`, "json.RawMessage"},
 		{pgx, `{"type": "object", "properties": {"👍": {}}, "additionalProperties": true}`, "json.RawMessage"},
 		{pgx, `{"type": "object", "properties": {"marshal_json": {}}, "additionalProperties": true}`, "json.RawMessage"},
-		{sqlLib, `{"type": "integer"}`, "json.Number"},
-		{sqlLib, `{"type": "integer", "minimum": 1}`, "json.Number"},
+		{sqlLib, `{"type": "integer"}`, "JSONInt"},
+		{sqlLib, `{"type": "integer", "minimum": 1}`, "JSONInt"},
+		{sqlLib, `{"type": "integer", "minimum": 1, "maximum": 5}`, "JSONInt"},
+		{sqlLib, `{"type": "integer", "minimum": 0.5, "maximum": 9223372036854775807}`, "JSONInt"},
+		{sqlLib, `{"type": "integer", "minimum": 0, "maximum": 18446744073709551615}`, "uint64"},
+		{sqlLib, `{"type": "integer", "minimum": -1, "maximum": 1e30}`, "json.Number"},
 		{pgx, `{"anyOf": [{"type": "number", "format": "double"}, {"enum": ["auto"]}]}`, "json.RawMessage"},
 	} {
 		p := newPkg("db", c.target)
@@ -355,7 +359,7 @@ func TestCodecTypes(t *testing.T) {
 // own statement's name; another shape, or another name, is another type.
 func TestSharedTypes(t *testing.T) {
 	settings := func(themes string) *Type {
-		return &Type{Kind: "json", Schema: []byte(`{"type":"object","properties":{"theme":{"enum":[` + themes + `]},"n":{"type":"integer"}},"required":["theme"],"additionalProperties":false}`)}
+		return &Type{Kind: "json", Schema: []byte(`{"type":"object","properties":{"theme":{"enum":[` + themes + `]},"x":{}},"required":["theme"],"additionalProperties":false}`)}
 	}
 	statement := func(name string, param string, themes string) Descriptor {
 		return Descriptor{Dialect: Dialect{Name: "postgres"}, SQL: "select 1", Params: []Slot{{Name: param, Type: settings(themes)}}}
@@ -431,10 +435,10 @@ func TestDeclaredTypes(t *testing.T) {
 	}
 }
 
-// TestCompositeTypes declares a composite whose every field may be null once for the package, named after
-// it, and any other after its statement, shared where two statements know the same of it.
+// TestCompositeTypes declares a composite once for the package, named after it, and refuses a table's row,
+// whose columns another database may hold in another order, and what no reader here reads.
 func TestCompositeTypes(t *testing.T) {
-	text := &Type{Kind: "string"}
+	text := &Type{Kind: "string", Label: "text"}
 	row := func(label string, nullable bool, names ...string) *Type {
 		c := &Type{Kind: "struct", Label: label}
 		for _, n := range names {
@@ -442,24 +446,28 @@ func TestCompositeTypes(t *testing.T) {
 		}
 		return c
 	}
+	list := func(t *Type) *Type { return &Type{Kind: "array", Element: &Slot{Type: t, Nullable: true}} }
+	mood := &Type{Kind: "enum", Label: "public.mood", Of: &Type{Kind: "string"}, Values: []EnumValue{{Value: "sad"}}}
 	p := newPkg("db", pgx)
 	p.dialect = "postgres"
 	for _, c := range []struct {
-		query string
-		typ   *Type
-		want  string
+		typ  *Type
+		want string
 	}{
-		{"Q", row("public.address", true, "street", "zip"), "Address"},
-		{"R", row("public.address", true, "street", "zip"), "Address"},
-		{"Q", row("public.users", false, "id"), "QC"},
-		{"R", row("public.users", false, "id"), "RC"},
-		{"Q", row("crm.address", true, "street"), "CrmAddress"},
-		{"Q", row("public.crm_address", true, "street"), "the composites crm.address and public.crm_address are both the Go type CrmAddress"},
-		{"Q", row("public.pair", true, "a b", "a_b"), `column "c" has the fields "a b" and "a_b", which are both the Go field AB`},
-		{"Q", row("public.keys", true, "a,b"), `column "c": encoding/json cannot represent "a,b"`},
-		{"S", &Type{Kind: "array", Element: &Slot{Type: row("public.address", true, "street", "zip"), Nullable: true}}, "[]*Address"},
+		{row("public.address", true, "street", "zip"), "Address"},
+		{row("public.address", true, "street", "zip"), "Address"},
+		{list(row("public.address", true, "street", "zip")), "[]*Address"},
+		{row("crm.address", true, "street"), "CrmAddress"},
+		{row("public.crm_address", true, "street"), "the composites crm.address and public.crm_address are both the Go type CrmAddress"},
+		{row("public.users", false, "id"), `column "c" is a whole row of public.users, whose columns may stand in another order on another database: select its columns, or read it by its keys with to_jsonb(...)`},
+		{row("public.pair", true, "a b", "a_b"), `column "c" has the fields "a b" and "a_b", which are both the Go field AB`},
+		{row("public.keys", true, "a,b"), `column "c": encoding/json cannot represent "a,b"`},
+		{&Type{Kind: "struct", Label: "public.deep", Fields: []Slot{{Name: "tags", Type: list(list(text)), Nullable: true}}}, `column "c"'s field "tags" is an array of arrays`},
+		{list(list(mood)), `column "c" is an array of arrays`},
+		{list(list(text)), "[][]*string"},
+		{&Type{Kind: "bytes", Label: "macaddr"}, "net.HardwareAddr"},
 	} {
-		m := &mapper{pkg: p, file: newFile("q.sql"), query: c.query}
+		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
 		got, err := m.goType(c.typ, place{name: "c", where: `column "c"`})
 		if err != nil {
 			got = err.Error()
@@ -468,8 +476,19 @@ func TestCompositeTypes(t *testing.T) {
 			t.Errorf("%s: got %q, want %q", c.typ.Label, got, c.want)
 		}
 	}
-	if len(p.composites) != 2 || p.canonical("RC") != "QC" {
-		t.Errorf("declared %v, and RC is %s", p.composites, p.canonical("RC"))
+}
+
+// TestSelectsAll finds each statement that may return a table's columns in the table's order.
+func TestSelectsAll(t *testing.T) {
+	for sql, want := range map[string]bool{
+		"select * from users": true, "select u.*, 1 as one from users u": true, "SELECT DISTINCT *\nFROM users": true, "insert into users (id) values (1) returning *": true,
+		"select /* all */ * from users": true, "select * -- all\nfrom users": true, "with u as (select * from users) select id from u": true, "table users": true, "delete from users output deleted.* where id = 1": true,
+		"select * except (id) from users": true, "select x.*;": true,
+		"select count(*) as total from users": false, "select price * quantity as total from items": false, "select 2 * :n as twice": false, "/* a comment */ select id from users": false, "select count( * ) from users": false,
+	} {
+		if got := selectsAll.MatchString(sql); got != want {
+			t.Errorf("%s: %v", sql, got)
+		}
 	}
 }
 

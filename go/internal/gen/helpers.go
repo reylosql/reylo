@@ -21,6 +21,57 @@ type reyloScanFunc func(src any) error
 
 func (f reyloScanFunc) Scan(src any) error { return f(src) }
 `},
+	"reyloScanFields": {imports: []string{"github.com/jackc/pgx/v5"}, needs: []string{"reyloByName"}, src: `// reyloScanFields fills targets from the row's columns of those names.
+func reyloScanFields(row pgx.CollectableRow, names []string, targets ...any) error {
+	fields := row.FieldDescriptions()
+	columns := make([]string, len(fields))
+	for i, f := range fields {
+		columns[i] = f.Name
+	}
+	targets, err := reyloByName(columns, names, targets, nil)
+	if err != nil {
+		return err
+	}
+	return row.Scan(targets...)
+}
+`},
+	"reyloScanNamed": {imports: []string{"database/sql"}, needs: []string{"reyloByName", "reyloDiscard"}, src: `// reyloScanNamed fills targets from the row's columns of those names.
+func reyloScanNamed(rows *sql.Rows, names []string, targets ...any) error {
+	columns, err := rows.Columns()
+	if err != nil {
+		return err
+	}
+	if targets, err = reyloByName(columns, names, targets, reyloDiscard{}); err != nil {
+		return err
+	}
+	return rows.Scan(targets...)
+}
+`},
+	"reyloByName": {imports: []string{"fmt", "slices"}, src: `// reyloByName puts each name's target where its column is, and skip where a column is none of theirs. A
+// statement that selects * returns its table's columns in the table's order, which can be another on
+// another database, beside any added since this code was generated.
+func reyloByName(columns, names []string, targets []any, skip any) ([]any, error) {
+	placed, found := make([]any, len(columns)), make([]bool, len(names))
+	for i, column := range columns {
+		j := i
+		if j >= len(names) || names[j] != column {
+			j = slices.Index(names, column)
+		}
+		if j < 0 {
+			placed[i] = skip
+			continue
+		}
+		if found[j] {
+			return nil, fmt.Errorf("reylo: two columns are named %q: alias one", column)
+		}
+		placed[i], found[j] = targets[j], true
+	}
+	if j := slices.Index(found, false); j >= 0 {
+		return nil, fmt.Errorf("reylo: no column is named %q: run reylo generate again on this database's schema", names[j])
+	}
+	return placed, nil
+}
+`},
 	"reyloDiscard": {src: `// reyloDiscard is the destination of a column with nothing to read.
 type reyloDiscard struct{}
 
@@ -106,16 +157,29 @@ func reyloSQLiteTime(src any) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("reylo: a column declared a date holds %v, a %T: cast it in the statement to what it holds", src, src)
 }
 `},
-	"reyloSQLiteCivilDate": {imports: []string{civilPath}, needs: []string{"reyloSQLiteTime"}, src: `// reyloSQLiteCivilDate reads a column declared a date.
+	"reyloSQLiteCivilDate": {imports: []string{civilPath, "fmt"}, needs: []string{"reyloSQLiteTime"}, src: `// reyloSQLiteCivilDate reads a column declared a date. A time at another offset than UTC's is a date where
+// it is midnight there: at any other hour the driver may have moved it, as under mattn/go-sqlite3's _loc.
 func reyloSQLiteCivilDate(src any) (civil.Date, error) {
 	t, err := reyloSQLiteTime(src)
-	return civil.DateOf(t), err
+	if _, offset := t.Zone(); err == nil && offset != 0 && civil.TimeOf(t) != (civil.Time{}) {
+		err = fmt.Errorf("reylo: %v is at an offset from UTC, which a civil.Date can't hold", t)
+	}
+	if err != nil {
+		return civil.Date{}, err
+	}
+	return civil.DateOf(t), nil
 }
 `},
-	"reyloSQLiteCivilDateTime": {imports: []string{civilPath}, needs: []string{"reyloSQLiteTime"}, src: `// reyloSQLiteCivilDateTime reads a column declared a date and a time with no zone, as its text writes it.
+	"reyloSQLiteCivilDateTime": {imports: []string{civilPath, "fmt"}, needs: []string{"reyloSQLiteTime"}, src: `// reyloSQLiteCivilDateTime reads a column declared a date and a time with no zone.
 func reyloSQLiteCivilDateTime(src any) (civil.DateTime, error) {
 	t, err := reyloSQLiteTime(src)
-	return civil.DateTimeOf(t), err
+	if _, offset := t.Zone(); err == nil && offset != 0 {
+		err = fmt.Errorf("reylo: %v is at an offset from UTC, which a civil.DateTime can't hold", t)
+	}
+	if err != nil {
+		return civil.DateTime{}, err
+	}
+	return civil.DateTimeOf(t), nil
 }
 `},
 	"reyloSQLiteStored": {imports: []string{"fmt"}, src: `// reyloSQLiteStored reads a column declared an integer or a real, which can hold text or bytes too.
@@ -247,8 +311,8 @@ func reyloParseCivilDateTime(src any) (civil.DateTime, error) {
 }
 `},
 	"reyloCivilArg": {imports: []string{civilPath, "database/sql/driver", "fmt", "time"}, src: `// reyloCivilArg binds a date or a time with no zone as its wall clock in UTC, as go-mssqldb takes it, or
-// nil for a nil pointer. One that no calendar holds, as the zero date, is an error: In would move it to
-// another.
+// nil for a nil pointer. One that no calendar holds, as the zero date, or that SQL Server doesn't, past
+// 9999, is an error: In and the driver would move it to another.
 func reyloCivilArg[T civil.Date | civil.Time | civil.DateTime](v *T) any {
 	if v == nil {
 		return nil
@@ -262,7 +326,7 @@ func reyloCivilArg[T civil.Date | civil.Time | civil.DateTime](v *T) any {
 	case civil.DateTime:
 		at = v
 	}
-	if !at.IsValid() {
+	if !at.IsValid() || at.Date.Year < 1 || at.Date.Year > 9999 {
 		return reyloRefused{fmt.Errorf("reylo: %v is no %T", *v, *v)}
 	}
 	return at.In(time.UTC)
@@ -547,6 +611,12 @@ func reyloScanAs[T any](dst *T, read func(format int16, src []byte, dst *T) erro
 			return read(pgtype.TextFormatCode, []byte(v), dst)
 		case []byte:
 			return read(pgtype.BinaryFormatCode, v, dst)
+		case interface{ Slice() []float32 }:
+			// pgvector-go's own vector, where the program registered its types.
+			if dst, ok := any(dst).(*[]float32); ok {
+				*dst = v.Slice()
+				return nil
+			}
 		}
 		return fmt.Errorf("reylo: pgx gave %T where a value's own text or bytes were expected", src)
 	})
@@ -617,30 +687,16 @@ func reyloOrNull[T any](write func(T) (*string, error)) func(*T) (*string, error
 	}
 }
 `},
-	"reyloReadList": {imports: []string{"fmt", pgtypePath}, needs: []string{"reyloAs"}, src: `// reyloReadList reads an array, each element through read.
+	"reyloReadList": {imports: []string{"fmt", pgtypePath}, needs: []string{"reyloAs", "reyloFlat"}, src: `// reyloReadList reads an array, each element through read.
 func reyloReadList[T any](read func(int16, []byte, *T) error) func(int16, []byte, *[]T) error {
 	return func(format int16, src []byte, dst *[]T) error {
 		*dst = nil
 		if src == nil {
 			return nil
 		}
-		// Each element as Postgres sends it: its text, or its bytes.
-		var elements [][]byte
-		if format == pgtype.BinaryFormatCode {
-			if err := reyloAs[[][]byte]("_bytea")(format, src, &elements); err != nil {
-				return err
-			}
-		} else {
-			var texts []*string
-			if err := reyloAs[[]*string]("_text")(format, src, &texts); err != nil {
-				return err
-			}
-			elements = make([][]byte, len(texts))
-			for i, s := range texts {
-				if s != nil {
-					elements[i] = []byte(*s)
-				}
-			}
+		elements, err := reyloElements(format, src)
+		if err != nil {
+			return err
 		}
 		list := make([]T, len(elements))
 		for i, element := range elements {
@@ -652,6 +708,50 @@ func reyloReadList[T any](read func(int16, []byte, *T) error) func(int16, []byte
 		return nil
 	}
 }
+
+// reyloElements is an array's elements as Postgres sends each: its text, or its bytes.
+func reyloElements(format int16, src []byte) (elements [][]byte, err error) {
+	m := reyloMaps.Get().(*pgtype.Map)
+	defer reyloMaps.Put(m)
+	if format == pgtype.BinaryFormatCode {
+		return elements, m.Scan(pgtype.ByteaArrayOID, format, src, reyloFlat(&elements))
+	}
+	var texts []*string
+	if err := m.Scan(pgtype.TextArrayOID, format, src, reyloFlat(&texts)); err != nil {
+		return nil, err
+	}
+	elements = make([][]byte, len(texts))
+	for i, s := range texts {
+		if s != nil {
+			elements[i] = []byte(*s)
+		}
+	}
+	return elements, nil
+}
+`},
+	"reyloFlat": {imports: []string{"fmt", pgtypePath}, src: `// reyloFlat reads an array of one dimension into a slice. Postgres holds no column to the dimensions it
+// declares, and pgx runs the elements of a deeper array together.
+func reyloFlat[T any](dst *[]T) pgtype.ArraySetter { return reyloArray[T]{dst} }
+
+type reyloArray[T any] struct{ dst *[]T }
+
+func (a reyloArray[T]) SetDimensions(dims []pgtype.ArrayDimension) error {
+	switch {
+	case dims == nil:
+		*a.dst = nil
+	case len(dims) == 0:
+		*a.dst = []T{}
+	case len(dims) == 1:
+		*a.dst = make([]T, dims[0].Length)
+	default:
+		return fmt.Errorf("reylo: the array has %d dimensions, where its Go type has one: read it as JSON, with to_jsonb(...) in the statement", len(dims))
+	}
+	return nil
+}
+
+func (a reyloArray[T]) ScanIndex(i int) any { return &(*a.dst)[i] }
+
+func (a reyloArray[T]) ScanIndexType() any { return new(T) }
 `},
 	"reyloWriteList": {imports: []string{"fmt"}, needs: []string{"reyloTextOf"}, src: `// reyloWriteList writes an array, each element through write, or a null for a nil slice.
 func reyloWriteList[T any](write func(T) (*string, error)) func([]T) (*string, error) {
@@ -796,6 +896,39 @@ func reyloReadDuration(format int16, src []byte, dst *time.Duration) (err error)
 	return err
 }
 `},
+	"reyloWriteInterval": {imports: []string{"fmt", pgtypePath}, src: `// reyloWriteInterval writes an interval with a sign on each part. Under IntervalStyle sql_standard,
+// Postgres gives the parts of -1 mon 2 days the first one's sign.
+func reyloWriteInterval(v pgtype.Interval) (*string, error) {
+	if !v.Valid {
+		return nil, nil
+	}
+	s := fmt.Sprintf("%+d mon %+d day %+d us", v.Months, v.Days, v.Microseconds)
+	return &s, nil
+}
+`},
+	"reyloWriteCivil": {imports: []string{civilPath, "fmt"}, needs: []string{"reyloCivilMicros"}, src: `// reyloWriteCivil writes a time with no zone.
+func reyloWriteCivil[T civil.Time | civil.DateTime](v T) (*string, error) {
+	s := fmt.Sprint(reyloCivilMicros(&v))
+	return &s, nil
+}
+`},
+	"reyloCivilMicros": {imports: []string{civilPath}, src: `// reyloCivilMicros cuts a time to the microsecond, the finest Postgres and MySQL hold, as their drivers
+// cut a time.Time. The database rounds a finer one: 23:59:59.999999999 up to the next day.
+func reyloCivilMicros[T civil.Time | civil.DateTime](v *T) any {
+	if v == nil {
+		return nil
+	}
+	switch v := any(*v).(type) {
+	case civil.Time:
+		v.Nanosecond -= v.Nanosecond % 1000
+		return v
+	case civil.DateTime:
+		v.Time.Nanosecond -= v.Time.Nanosecond % 1000
+		return v
+	}
+	return nil
+}
+`},
 	"reyloReadVector": {imports: []string{"encoding/binary", "fmt", "math", "strconv", "strings", pgtypePath}, src: `// reyloReadVector reads pgvector's vector or halfvec, nil for a null.
 func reyloReadVector(format int16, src []byte, dst *[]float32) error {
 	*dst = nil
@@ -803,13 +936,32 @@ func reyloReadVector(format int16, src []byte, dst *[]float32) error {
 		return nil
 	}
 	if format == pgtype.BinaryFormatCode {
-		// Its number of floats and two bytes unused, then each float32 big-endian.
-		if len(src) < 4 || len(src) != 4+4*int(binary.BigEndian.Uint16(src)) {
-			return fmt.Errorf("reylo: can't read %d bytes as a vector", len(src))
+		// Its number of floats and two bytes unused, then each float big-endian: 4 bytes of a vector's, 2
+		// of a halfvec's.
+		n := 0
+		if len(src) >= 4 {
+			n = int(binary.BigEndian.Uint16(src))
 		}
-		v := make([]float32, binary.BigEndian.Uint16(src))
-		for i := range v {
-			v[i] = math.Float32frombits(binary.BigEndian.Uint32(src[4+4*i:]))
+		v := make([]float32, n)
+		switch {
+		case n > 0 && len(src) == 4+4*n:
+			for i := range v {
+				v[i] = math.Float32frombits(binary.BigEndian.Uint32(src[4+4*i:]))
+			}
+		case n > 0 && len(src) == 4+2*n:
+			for i := range v {
+				bits := binary.BigEndian.Uint16(src[4+2*i:])
+				fraction, exponent := int(bits&1023), int(bits>>10&31)
+				if exponent > 0 {
+					fraction, exponent = fraction+1024, exponent-1
+				}
+				v[i] = float32(math.Ldexp(float64(fraction), exponent-24))
+				if bits>>15 == 1 {
+					v[i] = -v[i]
+				}
+			}
+		default:
+			return fmt.Errorf("reylo: can't read %d bytes as a vector", len(src))
 		}
 		*dst = v
 		return nil
@@ -1079,6 +1231,40 @@ func reyloDateTime(typ string, v any) reyloParam {
 		typ = "datetime2"
 	}
 	return reyloParam{typ, t}
+}
+`},
+	"JSONInt": {imports: []string{"encoding/json", "fmt", "strconv", "strings"}, src: `// JSONInt is an integer inside a JSON document that a JSON Schema calls one, which may be written 1.0 or
+// 1e3. One past 64 bits is an error.
+type JSONInt int64
+
+func (n *JSONInt) UnmarshalJSON(b []byte) error {
+	if json.Unmarshal(b, (*int64)(n)) == nil {
+		return nil
+	}
+	// The digits, and how many zeros follow them.
+	number, exponent, _ := strings.Cut(strings.ToLower(string(b)), "e")
+	whole, fraction, _ := strings.Cut(number, ".")
+	zeros := -len(fraction)
+	if exponent != "" {
+		e, err := strconv.Atoi(exponent)
+		if err != nil {
+			return fmt.Errorf("reylo: %s is no 64-bit integer", b)
+		}
+		zeros += e
+	}
+	digits := strings.TrimRight(whole+fraction, "0")
+	zeros += len(whole+fraction) - len(digits)
+	switch {
+	case digits == "" || digits == "-":
+		*n = 0
+		return nil
+	case zeros >= 0 && zeros < 20:
+		if v, err := strconv.ParseInt(digits+strings.Repeat("0", zeros), 10, 64); err == nil {
+			*n = JSONInt(v)
+			return nil
+		}
+	}
+	return fmt.Errorf("reylo: %s is no 64-bit integer", b)
 }
 `},
 	"JSONFloat": {imports: []string{"encoding/json", "errors", "fmt", "math", "strconv"}, src: `// JSONFloat is a float inside a JSON document: a number, which may be past float64's range where

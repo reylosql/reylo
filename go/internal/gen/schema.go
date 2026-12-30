@@ -215,11 +215,13 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 		return "bool", nil
 	case "integer":
 		t := schemaInteger(mm.keywords)
-		if t == "json.Number" && at.written {
+		switch {
+		case at.written && (t == "JSONInt" || t == "json.Number"):
 			// A list of ids, or one number: any int64 is one. An object's field has the type a row's has.
-			t = "int64"
-		}
-		if t == "json.Number" {
+			return "int64", nil
+		case t == "JSONInt":
+			m.pkg.uses["JSONInt"] = true
+		case t == "json.Number":
 			m.file.imports["encoding/json"] = true
 		}
 		return t, nil
@@ -400,39 +402,32 @@ func orderedKeys(raw json.RawMessage) []string {
 	return keys
 }
 
-// schemaInteger is the Go integer of the values an integer's JSON Schema admits: the one its width's
-// format names, which the engine writes for an integer inside a document; else, where both its
-// bounds are written, an int64 or the uint64 they need; and a json.Number for one of no stated
-// range, as a CHECK's schema may write, which admits 1.0 and an integer past 64 bits.
+// schemaInteger is the Go integer of the values an integer's JSON Schema admits. The engine writes a
+// format or MEDIUMINT's bounds for an integer a database holds, which is written as one. A CHECK's schema
+// admits 1.0 too, so an integer it bounds to 64 bits, or doesn't bound, is a JSONInt, and one it bounds
+// past them a uint64 or a json.Number.
 func schemaInteger(n schemaNode) string {
 	switch f := n.str("format"); f {
 	case "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64":
 		return f
 	}
-	bound := func(key string) (int64, uint64, bool, bool) {
-		raw, ok := n[key]
-		if !ok {
-			return 0, 0, false, true
-		}
-		text := strings.TrimSpace(string(raw))
-		if i, err := strconv.ParseInt(text, 10, 64); err == nil {
-			return i, 0, true, true
-		}
-		if u, err := strconv.ParseUint(text, 10, 64); err == nil {
-			return math.MaxInt64, u, true, true
-		}
-		return 0, 0, true, false
+	min, max := string(n["minimum"]), string(n["maximum"])
+	if (min == "-8388608" && max == "8388607") || (min == "0" && max == "16777215") {
+		return "int64"
 	}
-	min, _, hasMin, minOK := bound("minimum")
-	_, maxU, hasMax, maxOK := bound("maximum")
-	switch {
-	case !hasMin || !hasMax || !minOK || !maxOK:
-		return "json.Number"
-	case maxU > math.MaxInt64:
-		if min >= 0 {
+	// past says whether a bound admits an integer no int64 holds.
+	past := func(bound string) bool {
+		_, err := strconv.ParseInt(bound, 10, 64)
+		f, _ := strconv.ParseFloat(bound, 64)
+		return bound != "" && err != nil && math.Abs(f) >= 1<<63
+	}
+	if past(min) || past(max) {
+		_, minErr := strconv.ParseUint(min, 10, 64)
+		_, maxErr := strconv.ParseUint(max, 10, 64)
+		if minErr == nil && maxErr == nil {
 			return "uint64"
 		}
 		return "json.Number"
 	}
-	return "int64"
+	return "JSONInt"
 }

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"time"
 
 	"cloud.google.com/go/civil"
@@ -99,6 +100,53 @@ func reyloEach[T any](ctx context.Context, db DBTX, query string, args []any, sc
 		}
 	}
 }
+
+// reyloByName puts each name's target where its column is, and skip where a column is none of theirs. A
+// statement that selects * returns its table's columns in the table's order, which can be another on
+// another database, beside any added since this code was generated.
+func reyloByName(columns, names []string, targets []any, skip any) ([]any, error) {
+	placed, found := make([]any, len(columns)), make([]bool, len(names))
+	for i, column := range columns {
+		j := i
+		if j >= len(names) || names[j] != column {
+			j = slices.Index(names, column)
+		}
+		if j < 0 {
+			placed[i] = skip
+			continue
+		}
+		if found[j] {
+			return nil, fmt.Errorf("reylo: two columns are named %q: alias one", column)
+		}
+		placed[i], found[j] = targets[j], true
+	}
+	if j := slices.Index(found, false); j >= 0 {
+		return nil, fmt.Errorf("reylo: no column is named %q: run reylo generate again on this database's schema", names[j])
+	}
+	return placed, nil
+}
+
+// reyloCivilMicros cuts a time to the microsecond, the finest Postgres and MySQL hold, as their drivers
+// cut a time.Time. The database rounds a finer one: 23:59:59.999999999 up to the next day.
+func reyloCivilMicros[T civil.Time | civil.DateTime](v *T) any {
+	if v == nil {
+		return nil
+	}
+	switch v := any(*v).(type) {
+	case civil.Time:
+		v.Nanosecond -= v.Nanosecond % 1000
+		return v
+	case civil.DateTime:
+		v.Time.Nanosecond -= v.Time.Nanosecond % 1000
+		return v
+	}
+	return nil
+}
+
+// reyloDiscard is the destination of a column with nothing to read.
+type reyloDiscard struct{}
+
+func (reyloDiscard) Scan(any) error { return nil }
 
 // reyloJSONArg binds a value as its JSON text, nil as JSON's null.
 func reyloJSONArg(v any) driver.Valuer { return reyloJSONValue{v} }
@@ -198,6 +246,18 @@ func reyloScanIntoNull[T any](dst **T, read func(any) (T, error)) sql.Scanner {
 		*dst = &v
 		return nil
 	})
+}
+
+// reyloScanNamed fills targets from the row's columns of those names.
+func reyloScanNamed(rows *sql.Rows, names []string, targets ...any) error {
+	columns, err := rows.Columns()
+	if err != nil {
+		return err
+	}
+	if targets, err = reyloByName(columns, names, targets, reyloDiscard{}); err != nil {
+		return err
+	}
+	return rows.Scan(targets...)
 }
 
 // reyloText is the text a driver gives a value as.

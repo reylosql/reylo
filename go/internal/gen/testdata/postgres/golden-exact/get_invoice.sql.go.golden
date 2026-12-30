@@ -69,7 +69,7 @@ func (q GetInvoiceQuery) Queue(b *pgx.Batch) *Queued[*GetInvoiceRow] {
 }
 
 func scanGetInvoiceRow(row pgx.CollectableRow) (r GetInvoiceRow, err error) {
-	if err = row.Scan(&r.ID, &r.Total, &r.Discount, &r.Parts, &r.Due, &r.Paid, &r.SentAt, &r.SeenAt, &r.Opens, &r.Term, &r.Grace, &r.IP, &r.Net, reyloScanInto(&r.Doc, reyloParseJSON[GetInvoiceDoc])); err != nil {
+	if err = reyloScanFields(row, []string{"id", "total", "discount", "parts", "due", "paid", "sent_at", "seen_at", "opens", "term", "grace", "ip", "net", "doc"}, &r.ID, &r.Total, &r.Discount, reyloFlat(&r.Parts), &r.Due, &r.Paid, &r.SentAt, &r.SeenAt, &r.Opens, &r.Term, &r.Grace, &r.IP, &r.Net, reyloScanInto(&r.Doc, reyloParseJSON[GetInvoiceDoc])); err != nil {
 		err = fmt.Errorf("get_invoice.sql: %w", err)
 	}
 	return

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -30,6 +31,8 @@ type GetCustomerRow struct {
 	Half      []float32          `json:"half"`
 	Docs      []json.RawMessage  `json:"docs"`
 	Stays     []*pgtype.Interval `json:"stays"`
+	Mac       *net.HardwareAddr  `json:"mac"`
+	Emails    []*string          `json:"emails"`
 }
 
 // Run runs the statement and returns its row, or nil when it finds none.
@@ -53,7 +56,7 @@ func (q GetCustomerQuery) Queue(b *pgx.Batch) *Queued[*GetCustomerRow] {
 }
 
 func scanGetCustomerRow(row pgx.CollectableRow) (r GetCustomerRow, err error) {
-	if err = row.Scan(&r.ID, reyloScanAs(&r.Home, reyloReadComposite[Address]), reyloScanAs(&r.Other, reyloOrNil(reyloReadComposite[Address])), reyloScanAs(&r.Past, reyloReadList(reyloOrNil(reyloReadComposite[Address]))), reyloScanAs(&r.Moods, reyloAs[[]*Mood]("_text")), reyloScanAs(&r.Wishes, reyloAs[[]*Mood]("_text")), reyloScanAs(&r.Embedding, reyloReadVector), reyloScanAs(&r.Half, reyloReadVector), reyloScanAs(&r.Docs, reyloReadList(reyloReadJSON[json.RawMessage])), &r.Stays); err != nil {
+	if err = reyloScanFields(row, []string{"id", "home", "other", "past", "moods", "wishes", "embedding", "half", "docs", "stays", "mac", "emails"}, &r.ID, reyloScanAs(&r.Home, reyloReadComposite[Address]), reyloScanAs(&r.Other, reyloOrNil(reyloReadComposite[Address])), reyloScanAs(&r.Past, reyloReadList(reyloOrNil(reyloReadComposite[Address]))), reyloScanAs(&r.Moods, reyloReadList(reyloAs[*Mood]("text"))), reyloScanAs(&r.Wishes, reyloReadList(reyloAs[*Mood]("text"))), reyloScanAs(&r.Embedding, reyloReadVector), reyloScanAs(&r.Half, reyloReadVector), reyloScanAs(&r.Docs, reyloReadList(reyloReadJSON[json.RawMessage])), reyloFlat(&r.Stays), &r.Mac, reyloScanAs(&r.Emails, reyloReadList(reyloAs[*string]("text")))); err != nil {
 		err = fmt.Errorf("get_customer.sql: %w", err)
 	}
 	return

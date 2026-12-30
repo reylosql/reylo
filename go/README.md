@@ -59,7 +59,7 @@ A package is written whole, so a path to one `.sql` file writes its whole direct
 
 ## Types
 
-A value that may be null is a pointer; a slice or raw JSON is nil for null, and a nil slice given for a parameter that takes no null binds as an empty one. A type with no Go mapping yet stops the run and says to cast it in the statement, as `during::text`. In `go-pgx` those are a bit string, a range, a geometric type, a full-text type, and `money`.
+A value that may be null is a pointer; a slice or raw JSON is nil for null, and a nil slice given for a parameter that takes no null binds as an empty one. A type with no Go mapping yet stops the run and says to cast it in the statement, as `during::text`. In `go-pgx` those are a bit string, a range, a geometric type, a full-text type, `money`, and a table's whole row, which `to_jsonb(u)` gives as a struct.
 
 | Database type | Go |
 | --- | --- |
@@ -78,16 +78,20 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 | `time` (Postgres) | `pgtype.Time` |
 | `time` (SQL Server) | its text as a `string` |
 | `inet`, `cidr` (Postgres) | `netip.Prefix` |
+| `macaddr`, `macaddr8` (Postgres) | `net.HardwareAddr` |
 | an enum, a `CHECK` that lists values | a `string` type with a constant per value: a Postgres enum type's is declared once per package, a column's or JSON field's beside its statement |
 | `set` (MySQL) | a slice of a `string` type with a constant per member |
 | an array (Postgres) | a slice, `[]UserRole` for an enum's; a column's elements are pointers where they may be null |
 | a composite type (Postgres) | a struct named after it, once per package, whose fields are nil where they're null |
-| a table's whole row, as in `select u from users u` (Postgres) | a struct named after the statement and the column |
 | `vector` (pgvector, MySQL), `halfvec` | `[]float32` |
 | JSON the statement builds, a JSON column with a JSON Schema `CHECK`, or a parameter for one | the Go type of its schema, read with `encoding/json`: a struct per object, with any keys its schema allows but doesn't name in an `AdditionalProperties` map |
 | JSON with no schema | `json.RawMessage` |
 
-An array of an enum type, a composite type and a vector need no `LoadTypes` or `RegisterType` from the program, and read the same where it does register them.
+An array of an enum type, a composite type and a vector need no `LoadTypes` or `RegisterType` from the program, and read the same where it does register them, pgvector-go's types included.
+
+- **`select *`** is read by each column's name, so a table with its columns in another order, or with one more, reads the same.
+- **A composite's fields** are read by position, the way Postgres sends them. One with another number of fields than the generated struct is an error.
+- **A Postgres array of two or more dimensions** is an error when the row is read. Use `to_jsonb(tags)` to read one as JSON.
 
 Outside a `STRICT` table, a SQLite column is read as the type it's declared:
 
@@ -132,7 +136,7 @@ go:
 | `duration` | `pgtype.Interval` | `time.Duration` |
 | `inet` | `net/netip.Prefix` | `net/netip.Addr` |
 
-A value the type can't hold is an error that names its column: a `NaN` in a `decimal.Decimal`, an interval of a month or a day in a `time.Duration`, an address with a network's prefix length in a `netip.Addr`. The `pgtype` types hold `infinity`, and only `go-pgx` takes them. An array's elements and a composite's fields take the type too. Inside JSON, only decimals and UUIDs do, where a `string` decimal is a `JSONDecimal`, a string type that reads Postgres's `"NaN"` as well as a number. On SQLite, a date column that isn't in a `STRICT` table and a `UUID` one take theirs.
+A value the type can't hold is an error that names its column: a `NaN` in a `decimal.Decimal`, an interval of a month or a day in a `time.Duration`, an address with a network's prefix length in a `netip.Addr`, a SQLite time at an offset in a `civil.DateTime`. The `pgtype` types hold `infinity`, and only `go-pgx` takes them. An array's elements and a composite's fields take the type too. Inside JSON, only decimals and UUIDs do, where a `string` decimal is a `JSONDecimal`, a string type that reads Postgres's `"NaN"` as well as a number. On SQLite, a date column that isn't in a `STRICT` table and a `UUID` one take theirs.
 
 ### Inside JSON
 
@@ -144,7 +148,7 @@ Inside a JSON document, a value uses the JSON representation its database writes
 - **Intervals and network addresses** stay `string`.
 - **Decimals on `database/sql`** and numbers that may be an integer or a float use `json.Number`. For example, a SQLite `BIGINT` column may hold a `REAL`.
 - **SQLite's `DATE`, `DATETIME`, `TIMESTAMP`, `BOOLEAN`, `UUID`, and `NUMERIC` columns** use `json.RawMessage`, since each may hold a number or text. Cast one in the statement to give it a type, as `cast(placed_on as text)` for a `string`.
-- **A JSON Schema's `number`** uses `float64`, which rounds one of more than about 16 digits.
+- **A JSON Schema's `integer`** uses `JSONInt`, an `int64` that also reads `1.0`, and its `number` uses `JSONFloat`, a `float64`, which rounds one of more than about 16 digits.
 - **Floats that may be NaN or infinite** use `JSONFloat`, which reads and writes Postgres's `"NaN"` and `"Infinity"`.
 - **Postgres `bytea`** uses `JSONBytes`, which reads and writes its `\x` hex.
 - **Binary members of `::row(…)` and `::rows(…)`** on MySQL and SQLite use `JSONBytes` too. A `[]byte` can be assigned to one directly.

@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"math"
 	"os"
 	"testing"
 	"time"
@@ -102,7 +103,7 @@ func mysqlRun(t *testing.T, dsn string) {
 		if err != nil || e == nil {
 			t.Fatalf("event %d: %v", id, err)
 		}
-		if o := e.Payload.AdditionalProperties; e.Payload.Kind != mysqldb.EventPayloadKindKey || e.Payload.X.String() != "7" || e.Payload.V.String() != "1.0" || len(o) != 2 || string(o["KIND"]) != `"other"` || e.Payload.Labels.Env != "prod" || len(e.Payload.Labels.AdditionalProperties) != 1 || e.Payload.Labels.AdditionalProperties["team"] != "a" {
+		if o := e.Payload.AdditionalProperties; e.Payload.Kind != mysqldb.EventPayloadKindKey || *e.Payload.X != 7 || *e.Payload.V != 1 || len(o) != 2 || string(o["KIND"]) != `"other"` || e.Payload.Labels.Env != "prod" || len(e.Payload.Labels.AdditionalProperties) != 1 || e.Payload.Labels.AdditionalProperties["team"] != "a" {
 			t.Fatalf("event %d read as %+v", id, e.Payload)
 		}
 		if doc, err = json.Marshal(e.Payload); err != nil {
@@ -157,4 +158,20 @@ func mysqlRun(t *testing.T, dsn string) {
 func TestMySQL(t *testing.T) { mysqlRun(t, dsn.MySQL(os.Getenv("MYSQL_URL"), "")) }
 func TestMySQLParseTime(t *testing.T) {
 	mysqlRun(t, dsn.MySQL(os.Getenv("MYSQL_URL"), "parseTime=true"))
+}
+
+// TestJSONInt reads each form a JSON document writes an integer in, and refuses a number that is none.
+func TestJSONInt(t *testing.T) {
+	for text, want := range map[string]int64{"0": 0, "-0": 0, "12": 12, "1.0": 1, "-30.000": -30, "1.5e1": 15, "1E+3": 1000, "120e-1": 12, "0.0": 0, "9223372036854775807.0": math.MaxInt64, "-9223372036854775808": math.MinInt64} {
+		var got struct{ N mysqldb.JSONInt }
+		if err := json.Unmarshal([]byte(`{"N": `+text+`}`), &got); err != nil || int64(got.N) != want {
+			t.Errorf("%s: read %d %v", text, got.N, err)
+		}
+	}
+	for _, text := range []string{"1.5", "1e-1", "9223372036854775808", "1e19", "1e400", "1e99999999999999999999", `"1"`, "true", "[1]"} {
+		var got struct{ N mysqldb.JSONInt }
+		if err := json.Unmarshal([]byte(`{"N": `+text+`}`), &got); err == nil {
+			t.Errorf("%s: read %d", text, got.N)
+		}
+	}
 }

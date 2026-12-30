@@ -50,8 +50,11 @@ create type address as (
   ref uuid,
   stay interval,
   ip inet,
-  visits int[]
+  visits int[],
+  mac macaddr,
+  checked timestamp
 );
+create domain email as text check (value like '%@%');
 create table customers (
   id bigint primary key,
   home address not null,
@@ -62,5 +65,7 @@ create table customers (
   embedding vector(3) not null,
   half halfvec(3),
   docs jsonb[] not null default '{}',
-  stays interval[] not null default '{}'
+  stays interval[] not null default '{}',
+  mac macaddr,
+  emails email[] not null default '{}'
 );

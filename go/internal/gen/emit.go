@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/format"
 	"maps"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -238,7 +239,7 @@ func pgxBody(m *mapper, q query, card, sqlConst string, args []string, cols []co
 				targets = append(targets, m.scan(c))
 			}
 		}
-		b.WriteString(m.scanRow(q, "row pgx.CollectableRow", targets))
+		b.WriteString(m.scanRow(q, "row pgx.CollectableRow", cols, targets))
 	}
 	return b.String(), nil
 }
@@ -296,18 +297,35 @@ func sqlBody(m *mapper, q query, card, sqlConst string, args []string, cols []co
 			}
 			targets = append(targets, m.scan(c))
 		}
-		b.WriteString(m.scanRow(q, "rows *sql.Rows", targets))
+		b.WriteString(m.scanRow(q, "rows *sql.Rows", cols, targets))
 	}
 	return b.String(), nil
 }
 
-// scanRow writes the function that reads a row, given as the parameter from, into targets. A value that
-// can't be read is an error that names the statement's file, beside the column the driver names.
-func (m *mapper) scanRow(q query, from string, targets []string) string {
+// scanRow writes the function that reads a row, given as the parameter from, into cols' targets. A value
+// that can't be read is an error that names the statement's file, beside the column the driver names.
+func (m *mapper) scanRow(q query, from string, cols []column, targets []string) string {
 	m.file.imports["fmt"] = true
 	rowName, rows := q.name+"Row", strings.Fields(from)[0]
-	return fmt.Sprintf("func scan%s(%s) (r %s, err error) {\n\tif err = %s.Scan(%s); err != nil {\n\t\terr = fmt.Errorf(%s, err)\n\t}\n\treturn\n}\n", rowName, from, rowName, rows, strings.Join(targets, ", "), strconv.Quote(strings.ReplaceAll(q.source, "%", "%%")+": %w"))
+	scan := rows + ".Scan("
+	if selectsAll.MatchString(q.desc.SQL) {
+		names := make([]string, len(cols))
+		for i, c := range cols {
+			names[i] = strconv.Quote(c.slot.Name)
+		}
+		helper := "reyloScanNamed"
+		if m.pkg.target == pgx {
+			helper = "reyloScanFields"
+		}
+		m.pkg.uses[helper] = true
+		scan = fmt.Sprintf("%s(%s, []string{%s}, ", helper, rows, strings.Join(names, ", "))
+	}
+	return fmt.Sprintf("func scan%s(%s) (r %s, err error) {\n\tif err = %s%s); err != nil {\n\t\terr = fmt.Errorf(%s, err)\n\t}\n\treturn\n}\n", rowName, from, rowName, scan, strings.Join(targets, ", "), strconv.Quote(strings.ReplaceAll(q.source, "%", "%%")+": %w"))
 }
+
+// selectsAll matches a statement that may return every column of a table, in the table's own order: one
+// with a * nothing is multiplied by after it, but count(*)'s, or with TABLE at a line's start.
+var selectsAll = regexp.MustCompile(`(?im)(?:[^(/\s]|\*/)\s*\*\s*(?:\z|[,;)]|--|/\*|(?:from|into|where|union|except|intersect|order|limit|offset|fetch|for|group|having|window|option)\b)|^\s*table\s`)
 
 // scan is what a row's Scan fills for a column: the row's field where the driver's value converts
 // to it, else the field through one of reylo.go's readers.
@@ -317,6 +335,10 @@ func (m *mapper) scan(c column) string {
 	if m.wired(c.slot.Type) {
 		m.pkg.uses["reyloScanAs"] = true
 		return fmt.Sprintf("reyloScanAs(%s, %s)", dst, m.readAs(c.slot.Type, c.typ))
+	}
+	if t := c.slot.Type; m.pkg.target == pgx && t != nil && t.Kind == "array" && !nested(t) {
+		m.pkg.uses["reyloFlat"] = true
+		return fmt.Sprintf("reyloFlat(%s)", dst)
 	}
 	reader := m.reader(c.slot.Type, base)
 	if reader == "" {
@@ -448,18 +470,25 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 	case structured(t):
 		return use("reyloJSONArg", field)
 	}
-	if m.pkg.target == pgx {
-		return field
-	}
-	if strings.HasPrefix(m.pkg.codec(t), civilPath+".") {
-		if m.pkg.dialect == "mysql" {
+	if c := m.pkg.codec(t); strings.HasPrefix(c, civilPath+".") {
+		if m.pkg.dialect != "sqlserver" && c == civilPath+".Date" {
 			// Its text, which the value gives itself.
 			return field
 		}
 		if !strings.HasPrefix(goType, "*") {
 			field = "&" + field
 		}
+		if m.pkg.dialect != "sqlserver" {
+			return use("reyloCivilMicros", field)
+		}
 		return use("reyloCivilArg", field)
+	}
+	if m.pkg.target == pgx {
+		if base := strings.TrimPrefix(goType, "*"); base == "time.Time" && (t.Kind == "date" || t.Kind == "datetime") {
+			// pgx's simple protocol writes a time.Time as the instant it is, in UTC.
+			return use("reyloWallClockArg", field)
+		}
+		return field
 	}
 	switch {
 	case (t.Kind == "date" || t.Kind == "datetime") && m.pkg.dialect == "mysql":

@@ -12,9 +12,11 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"net"
 	"net/netip"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,13 +119,15 @@ type Address struct {
 	Stay    *time.Duration      `json:"stay"`
 	IP      *netip.Addr         `json:"ip"`
 	Visits  []*int32            `json:"visits"`
+	Mac     *net.HardwareAddr   `json:"mac"`
+	Checked *civil.DateTime     `json:"checked"`
 }
 
 func (v *Address) reyloRead(format int16, src []byte) error {
 	return reyloReadRecord(format, src,
 		reyloField("street", &v.Street, reyloAs[*string]("text")),
 		reyloField("zip", &v.Zip, reyloAs[*string]("text")),
-		reyloField("moods", &v.Moods, reyloAs[[]*Mood]("_text")),
+		reyloField("moods", &v.Moods, reyloReadList(reyloAs[*Mood]("text"))),
 		reyloField("at", &v.At, reyloOrNil(reyloReadComposite[Geo])),
 		reyloField("seen", &v.Seen, reyloAs[*pgtype.Timestamptz]("timestamptz")),
 		reyloField("since", &v.Since, reyloAs[*civil.Date]("date")),
@@ -133,7 +137,9 @@ func (v *Address) reyloRead(format int16, src []byte) error {
 		reyloField("ref", &v.Ref, reyloAs[*uuid.UUID]("uuid")),
 		reyloField("stay", &v.Stay, reyloOrNil(reyloReadDuration)),
 		reyloField("ip", &v.IP, reyloAs[*netip.Addr]("inet")),
-		reyloField("visits", &v.Visits, reyloAs[[]*int32]("_int4")),
+		reyloField("visits", &v.Visits, reyloReadList(reyloAs[*int32]("int4"))),
+		reyloField("mac", &v.Mac, reyloAs[*net.HardwareAddr]("macaddr")),
+		reyloField("checked", &v.Checked, reyloAs[*civil.DateTime]("timestamp")),
 	)
 }
 
@@ -141,7 +147,7 @@ func (v Address) reyloWrite() (*string, error) {
 	return reyloWriteRecord(
 		reyloPart("street", v.Street, reyloTextOf[*string]("text")),
 		reyloPart("zip", v.Zip, reyloTextOf[*string]("text")),
-		reyloPart("moods", v.Moods, reyloTextOf[[]*Mood]("_text")),
+		reyloPart("moods", v.Moods, reyloWriteList(reyloTextOf[*Mood]("text"))),
 		reyloPart("at", v.At, reyloOrNull(reyloWriteComposite[Geo])),
 		reyloPart("seen", v.Seen, reyloTextOf[*pgtype.Timestamptz]("timestamptz")),
 		reyloPart("since", v.Since, reyloTextOf[*civil.Date]("date")),
@@ -151,7 +157,9 @@ func (v Address) reyloWrite() (*string, error) {
 		reyloPart("ref", v.Ref, reyloTextOf[*uuid.UUID]("uuid")),
 		reyloPart("stay", v.Stay, reyloTextOf[*time.Duration]("interval")),
 		reyloPart("ip", v.IP, reyloTextOf[*netip.Addr]("inet")),
-		reyloPart("visits", v.Visits, reyloTextOf[[]*int32]("_int4")),
+		reyloPart("visits", v.Visits, reyloWriteList(reyloTextOf[*int32]("int4"))),
+		reyloPart("mac", v.Mac, reyloTextOf[*net.HardwareAddr]("macaddr")),
+		reyloPart("checked", v.Checked, reyloOrNull(reyloWriteCivil[civil.DateTime])),
 	)
 }
 
@@ -254,6 +262,48 @@ func reyloAs[T any](name string) func(int16, []byte, *T) error {
 	}
 }
 
+// reyloByName puts each name's target where its column is, and skip where a column is none of theirs. A
+// statement that selects * returns its table's columns in the table's order, which can be another on
+// another database, beside any added since this code was generated.
+func reyloByName(columns, names []string, targets []any, skip any) ([]any, error) {
+	placed, found := make([]any, len(columns)), make([]bool, len(names))
+	for i, column := range columns {
+		j := i
+		if j >= len(names) || names[j] != column {
+			j = slices.Index(names, column)
+		}
+		if j < 0 {
+			placed[i] = skip
+			continue
+		}
+		if found[j] {
+			return nil, fmt.Errorf("reylo: two columns are named %q: alias one", column)
+		}
+		placed[i], found[j] = targets[j], true
+	}
+	if j := slices.Index(found, false); j >= 0 {
+		return nil, fmt.Errorf("reylo: no column is named %q: run reylo generate again on this database's schema", names[j])
+	}
+	return placed, nil
+}
+
+// reyloCivilMicros cuts a time to the microsecond, the finest Postgres and MySQL hold, as their drivers
+// cut a time.Time. The database rounds a finer one: 23:59:59.999999999 up to the next day.
+func reyloCivilMicros[T civil.Time | civil.DateTime](v *T) any {
+	if v == nil {
+		return nil
+	}
+	switch v := any(*v).(type) {
+	case civil.Time:
+		v.Nanosecond -= v.Nanosecond % 1000
+		return v
+	case civil.DateTime:
+		v.Time.Nanosecond -= v.Time.Nanosecond % 1000
+		return v
+	}
+	return nil
+}
+
 // reyloField reads a composite's field into dst.
 func reyloField[T any](name string, dst *T, read func(int16, []byte, *T) error) func(int16, []byte) error {
 	return func(format int16, src []byte) error {
@@ -263,6 +313,30 @@ func reyloField[T any](name string, dst *T, read func(int16, []byte, *T) error) 
 		return nil
 	}
 }
+
+// reyloFlat reads an array of one dimension into a slice. Postgres holds no column to the dimensions it
+// declares, and pgx runs the elements of a deeper array together.
+func reyloFlat[T any](dst *[]T) pgtype.ArraySetter { return reyloArray[T]{dst} }
+
+type reyloArray[T any] struct{ dst *[]T }
+
+func (a reyloArray[T]) SetDimensions(dims []pgtype.ArrayDimension) error {
+	switch {
+	case dims == nil:
+		*a.dst = nil
+	case len(dims) == 0:
+		*a.dst = []T{}
+	case len(dims) == 1:
+		*a.dst = make([]T, dims[0].Length)
+	default:
+		return fmt.Errorf("reylo: the array has %d dimensions, where its Go type has one: read it as JSON, with to_jsonb(...) in the statement", len(dims))
+	}
+	return nil
+}
+
+func (a reyloArray[T]) ScanIndex(i int) any { return &(*a.dst)[i] }
+
+func (a reyloArray[T]) ScanIndexType() any { return new(T) }
 
 // reyloJSONArg binds a value as its JSON text, nil as JSON's null.
 func reyloJSONArg(v any) driver.Valuer { return reyloJSONValue{v} }
@@ -389,23 +463,9 @@ func reyloReadList[T any](read func(int16, []byte, *T) error) func(int16, []byte
 		if src == nil {
 			return nil
 		}
-		// Each element as Postgres sends it: its text, or its bytes.
-		var elements [][]byte
-		if format == pgtype.BinaryFormatCode {
-			if err := reyloAs[[][]byte]("_bytea")(format, src, &elements); err != nil {
-				return err
-			}
-		} else {
-			var texts []*string
-			if err := reyloAs[[]*string]("_text")(format, src, &texts); err != nil {
-				return err
-			}
-			elements = make([][]byte, len(texts))
-			for i, s := range texts {
-				if s != nil {
-					elements[i] = []byte(*s)
-				}
-			}
+		elements, err := reyloElements(format, src)
+		if err != nil {
+			return err
 		}
 		list := make([]T, len(elements))
 		for i, element := range elements {
@@ -416,6 +476,26 @@ func reyloReadList[T any](read func(int16, []byte, *T) error) func(int16, []byte
 		*dst = list
 		return nil
 	}
+}
+
+// reyloElements is an array's elements as Postgres sends each: its text, or its bytes.
+func reyloElements(format int16, src []byte) (elements [][]byte, err error) {
+	m := reyloMaps.Get().(*pgtype.Map)
+	defer reyloMaps.Put(m)
+	if format == pgtype.BinaryFormatCode {
+		return elements, m.Scan(pgtype.ByteaArrayOID, format, src, reyloFlat(&elements))
+	}
+	var texts []*string
+	if err := m.Scan(pgtype.TextArrayOID, format, src, reyloFlat(&texts)); err != nil {
+		return nil, err
+	}
+	elements = make([][]byte, len(texts))
+	for i, s := range texts {
+		if s != nil {
+			elements[i] = []byte(*s)
+		}
+	}
+	return elements, nil
 }
 
 // reyloReadRecord reads a composite value, each field of it in turn.
@@ -457,13 +537,32 @@ func reyloReadVector(format int16, src []byte, dst *[]float32) error {
 		return nil
 	}
 	if format == pgtype.BinaryFormatCode {
-		// Its number of floats and two bytes unused, then each float32 big-endian.
-		if len(src) < 4 || len(src) != 4+4*int(binary.BigEndian.Uint16(src)) {
-			return fmt.Errorf("reylo: can't read %d bytes as a vector", len(src))
+		// Its number of floats and two bytes unused, then each float big-endian: 4 bytes of a vector's, 2
+		// of a halfvec's.
+		n := 0
+		if len(src) >= 4 {
+			n = int(binary.BigEndian.Uint16(src))
 		}
-		v := make([]float32, binary.BigEndian.Uint16(src))
-		for i := range v {
-			v[i] = math.Float32frombits(binary.BigEndian.Uint32(src[4+4*i:]))
+		v := make([]float32, n)
+		switch {
+		case n > 0 && len(src) == 4+4*n:
+			for i := range v {
+				v[i] = math.Float32frombits(binary.BigEndian.Uint32(src[4+4*i:]))
+			}
+		case n > 0 && len(src) == 4+2*n:
+			for i := range v {
+				bits := binary.BigEndian.Uint16(src[4+2*i:])
+				fraction, exponent := int(bits&1023), int(bits>>10&31)
+				if exponent > 0 {
+					fraction, exponent = fraction+1024, exponent-1
+				}
+				v[i] = float32(math.Ldexp(float64(fraction), exponent-24))
+				if bits>>15 == 1 {
+					v[i] = -v[i]
+				}
+			}
+		default:
+			return fmt.Errorf("reylo: can't read %d bytes as a vector", len(src))
 		}
 		*dst = v
 		return nil
@@ -492,9 +591,29 @@ func reyloScanAs[T any](dst *T, read func(format int16, src []byte, dst *T) erro
 			return read(pgtype.TextFormatCode, []byte(v), dst)
 		case []byte:
 			return read(pgtype.BinaryFormatCode, v, dst)
+		case interface{ Slice() []float32 }:
+			// pgvector-go's own vector, where the program registered its types.
+			if dst, ok := any(dst).(*[]float32); ok {
+				*dst = v.Slice()
+				return nil
+			}
 		}
 		return fmt.Errorf("reylo: pgx gave %T where a value's own text or bytes were expected", src)
 	})
+}
+
+// reyloScanFields fills targets from the row's columns of those names.
+func reyloScanFields(row pgx.CollectableRow, names []string, targets ...any) error {
+	fields := row.FieldDescriptions()
+	columns := make([]string, len(fields))
+	for i, f := range fields {
+		columns[i] = f.Name
+	}
+	targets, err := reyloByName(columns, names, targets, nil)
+	if err != nil {
+		return err
+	}
+	return row.Scan(targets...)
 }
 
 // reyloScanFunc is a column's destination in a row's Scan that reads the driver's value itself.
@@ -573,6 +692,12 @@ func reyloVectorText(v []float32) *string {
 	}
 	s := string(append(b, ']'))
 	return &s
+}
+
+// reyloWriteCivil writes a time with no zone.
+func reyloWriteCivil[T civil.Time | civil.DateTime](v T) (*string, error) {
+	s := fmt.Sprint(reyloCivilMicros(&v))
+	return &s, nil
 }
 
 // reyloWriteComposite writes a value of a generated composite type.

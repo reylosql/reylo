@@ -2,6 +2,7 @@ package pgcheck
 
 import (
 	"context"
+	"math/big"
 	"net/netip"
 	"os"
 	"reflect"
@@ -173,4 +174,66 @@ func TestExactComposite(t *testing.T) {
 			t.Fatalf("read %+v %v", r, err)
 		}
 	})
+}
+
+// TestSelectAll reads a select * on a table whose columns stand in another order than the one its code
+// was generated on, with one added, as migrations leave it.
+func TestSelectAll(t *testing.T) {
+	ctx, conn := t.Context(), connect(t)
+	insert := pgdb.InsertInvoiceQuery{ID: guuid.New(), Due: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), SentAt: time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC), Total: pgtype.Numeric{Int: big.NewInt(5), Valid: true}, Discount: &pgtype.Numeric{Int: big.NewInt(7), Valid: true}, Term: pgtype.Interval{Valid: true}, IP: netip.MustParsePrefix("10.1.2.3/8")}
+	if _, err := insert.Run(ctx, conn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, "create temp table invoices as select discount, 'new' as added, total, paid, due, sent_at, seen_at, parts, opens, term, grace, net, ip, id from public.invoices"); err != nil {
+		t.Fatal(err)
+	}
+	total := func(n pgtype.Numeric) any { v, _ := n.Value(); return v }
+	r, err := pgdb.GetInvoiceQuery{ID: insert.ID}.Run(ctx, conn)
+	if err != nil || r.ID != insert.ID || total(r.Total) != "5.00" || total(*r.Discount) != "7" || r.Paid != nil || !r.Due.Equal(insert.Due) || r.IP != insert.IP {
+		t.Fatalf("read %+v %v", r, err)
+	}
+	if _, err := conn.Exec(ctx, "alter table pg_temp.invoices rename grace to grace_period"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.DeallocateAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (pgdb.GetInvoiceQuery{ID: insert.ID}).Run(ctx, conn); err == nil || !strings.HasPrefix(err.Error(), "get_invoice.sql: ") || !strings.Contains(err.Error(), `no column is named "grace"`) {
+		t.Errorf("read %+v, error %v", r, err)
+	}
+}
+
+// TestWallClock writes a date and a time with no zone as their own wall clock in each of pgx's modes, and
+// a time finer than Postgres's as the last microsecond before it.
+func TestWallClock(t *testing.T) {
+	ctx, conn := t.Context(), connect(t)
+	far := time.FixedZone("", 5*3600)
+	last := civil.Time{Hour: 23, Minute: 59, Second: 59, Nanosecond: 999999999}
+	for _, mode := range []pgx.QueryExecMode{pgx.QueryExecModeCacheStatement, pgx.QueryExecModeSimpleProtocol} {
+		simple := conn.Config().Copy()
+		simple.DefaultQueryExecMode = mode
+		conn, err := pgx.ConnectConfig(ctx, simple)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close(ctx)
+		q := pgdb.InsertInvoiceQuery{ID: guuid.New(), Due: time.Date(2026, 12, 29, 0, 0, 0, 0, far), Paid: ptr(time.Date(2026, 12, 31, 0, 0, 0, 0, far)), SentAt: time.Date(2026, 12, 29, 1, 2, 3, 0, far), SeenAt: time.Date(2026, 12, 29, 1, 2, 3, 0, far), Total: pgtype.Numeric{Int: big.NewInt(5), Valid: true}, Term: pgtype.Interval{Valid: true}, IP: netip.MustParsePrefix("10.1.2.3/8")}
+		coded := pgcodecs.InsertInvoiceQuery{ID: uuid.New(), Due: civil.Date{Year: 2026, Month: 12, Day: 31}, SentAt: civil.DateTime{Date: civil.Date{Year: 2026, Month: 12, Day: 31}, Time: last}, Opens: &last, SeenAt: pgtype.Timestamptz{Time: q.SeenAt, Valid: true}, IP: netip.MustParseAddr("10.1.2.3")}
+		if mode == pgx.QueryExecModeCacheStatement {
+			if _, err := coded.Run(ctx, conn); err != nil {
+				t.Fatalf("%v: %v", mode, err)
+			}
+			var sent, opens string
+			if err := conn.QueryRow(ctx, "select sent_at::text, opens::text from invoices where id = $1", coded.ID).Scan(&sent, &opens); err != nil || sent != "2026-12-31 23:59:59.999999" || opens != "23:59:59.999999" {
+				t.Errorf("%v: stored %s and %s %v", mode, sent, opens, err)
+			}
+		}
+		if _, err := q.Run(ctx, conn); err != nil {
+			t.Fatalf("%v: %v", mode, err)
+		}
+		var due, paid, sent string
+		if err := conn.QueryRow(ctx, "select due::text, paid::text, sent_at::text from invoices where id = $1", q.ID).Scan(&due, &paid, &sent); err != nil || due != "2026-12-29" || paid != "2026-12-31" || sent != "2026-12-29 01:02:03" {
+			t.Errorf("%v: stored %s, %s and %s %v", mode, due, paid, sent, err)
+		}
+	}
 }

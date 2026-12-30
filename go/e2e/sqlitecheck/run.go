@@ -163,6 +163,7 @@ func Run(t *testing.T, driver string) {
 	if _, err := (sqlitedb.InsertUserQuery{Email: "a@x", Name: "dup", Role: "admin"}).Run(ctx, db); err == nil {
 		t.Fatal("a duplicate email inserted")
 	}
+	t.Run("select all", func(t *testing.T) { selectAll(t, ctx, db) })
 }
 
 // orders checks a table that isn't STRICT, whose columns are read as the types they are declared.
@@ -254,6 +255,29 @@ func checkedDates(t *testing.T, ctx context.Context, db *sql.DB) {
 	}
 }
 
+// selectAll reads a select * on a table whose columns stand in another order than the one its code was
+// generated on, with one added.
+func selectAll(t *testing.T, ctx context.Context, db *sql.DB) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var id int64
+	var email, name string
+	if err := conn.QueryRowContext(ctx, "select id, email, name from users limit 1").Scan(&id, &email, &name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, "create temp table users as select 1 as added, name, bio, role, score, active, avatar, created_at, prefs, email, id from main.users"); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.ExecContext(ctx, "drop table temp.users")
+	r, err := (sqlitedb.GetUserQuery{ID: id}).Run(ctx, conn)
+	if err != nil || r.ID != id || r.Email != email || r.Name != name {
+		t.Fatalf("read %+v %v, want %d %s %s", r, err, id, email, name)
+	}
+}
+
 // codedOrders reads the same table as the Go types codecs.yaml names.
 func codedOrders(t *testing.T, ctx context.Context, db *sql.DB) {
 	id, shipped := stduuid.New(), "2026-01-02 03:04:05.5"
@@ -268,6 +292,18 @@ func codedOrders(t *testing.T, ctx context.Context, db *sql.DB) {
 	}
 	if rows, err := (sqlitecodecs.PaidOrdersQuery{Code: "C", Since: date.String()}).Run(ctx, db); err != nil || len(rows) != 1 || rows[0].Latest != date {
 		t.Fatalf("paid orders %v %v", rows, err)
+	}
+	// Neither type holds an offset, which the driver may have moved the time to: midnight at one is its date.
+	for _, c := range []struct{ placed, shipped, wrong string }{
+		{"2026-01-02 00:00:00+05:00", "2026-01-02 03:04:05Z", ""}, {"2026-01-02 19:00:00-05:00", "2026-01-02 03:04:05", `"placed_on"`}, {"2026-01-02", "2026-01-02 03:04:05+05:00", `"shipped_at"`},
+	} {
+		if _, err := db.ExecContext(ctx, "update orders set placed_on = ?, shipped_at = ? where id = ?", c.placed, c.shipped, o.ID); err != nil {
+			t.Fatal(err)
+		}
+		r, err := (sqlitecodecs.GetOrderQuery{ID: o.ID}).Run(ctx, db)
+		if c.wrong == "" && (err != nil || r.PlacedOn != date || r.ShippedAt.Time != (civil.Time{Hour: 3, Minute: 4, Second: 5})) || c.wrong != "" && (err == nil || !strings.Contains(err.Error(), c.wrong) || !strings.Contains(err.Error(), "at an offset from UTC")) {
+			t.Errorf("%+v: %+v %v", c, r, err)
+		}
 	}
 	if _, err := db.ExecContext(ctx, "update orders set placed_on = 'someday' where id = ?", o.ID); err != nil {
 		t.Fatal(err)

@@ -52,7 +52,7 @@ func (q GetInvoiceQuery) Run(ctx context.Context, db DBTX) (*GetInvoiceRow, erro
 }
 
 func scanGetInvoiceRow(rows *sql.Rows) (r GetInvoiceRow, err error) {
-	if err = rows.Scan(&r.ID, &r.Total, &r.Discount, &r.Due, &r.Paid, reyloScanInto(&r.SentAt, reyloParseCivilDateTime), reyloScanIntoNull(&r.OpenedAt, reyloParseCivilDateTime), reyloScanInto(&r.SeenAt, reyloParseTime), reyloScanInto(&r.Doc, reyloParseJSON[GetInvoiceDoc])); err != nil {
+	if err = reyloScanNamed(rows, []string{"id", "total", "discount", "due", "paid", "sent_at", "opened_at", "seen_at", "doc"}, &r.ID, &r.Total, &r.Discount, &r.Due, &r.Paid, reyloScanInto(&r.SentAt, reyloParseCivilDateTime), reyloScanIntoNull(&r.OpenedAt, reyloParseCivilDateTime), reyloScanInto(&r.SeenAt, reyloParseTime), reyloScanInto(&r.Doc, reyloParseJSON[GetInvoiceDoc])); err != nil {
 		err = fmt.Errorf("get_invoice.sql: %w", err)
 	}
 	return

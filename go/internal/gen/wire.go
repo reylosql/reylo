@@ -2,12 +2,11 @@ package gen
 
 import (
 	"fmt"
-	"maps"
 	"strings"
 )
 
-// pgx doesn't know an array of an enum, a composite or pgvector's types until the program registers
-// them, and reads an array of JSON documents its own way. A value of one reaches its row as Postgres
+// pgx doesn't know a composite, pgvector's types or an array of a type the database defines until the
+// program registers them, and reads an array of JSON documents its own way. A value of one reaches its row as Postgres
 // sends it: its text, or its binary form where the program did register its type. The readers and the
 // writers here, which reylo.go declares, build on each other, so that one inside another, at any depth,
 // is read as it is outside.
@@ -24,7 +23,21 @@ func (m *mapper) wired(t *Type) bool {
 		return false
 	}
 	e := t.Element.Type
-	return e.Kind == "enum" && e.Label != "" || e.Kind == "json" || m.checkedDuration(e) || m.wired(e)
+	// An array of a type the database defines, whose label its schema qualifies, or of JSON.
+	return strings.Contains(e.Label, ".") || e.Kind == "json" || m.checkedDuration(e) || m.clock(e) || m.wired(e)
+}
+
+// clock says whether t is a time read as a civil.Time or a civil.DateTime, which are finer than the
+// database's.
+func (m *mapper) clock(t *Type) bool {
+	c := m.pkg.codec(t)
+	return strings.HasPrefix(c, civilPath+".") && c != civilPath+".Date"
+}
+
+// nested says whether t is an array of arrays, whose text or bytes the readers here take for one array's.
+func nested(t *Type) bool {
+	array := func(t *Type) bool { return t != nil && t.Kind == "array" && t.Element != nil && !isVector(t) }
+	return array(t) && array(t.Element.Type)
 }
 
 // isVector says whether t is a vector of floats: pgvector's vector or halfvec, or MySQL's VECTOR.
@@ -47,28 +60,44 @@ func (m *mapper) checkedDuration(t *Type) bool {
 
 // composite is a composite type declared once for the package, in reylo.go.
 type composite struct {
-	label, shape, decl string
+	label, decl string
 }
 
-// compositeType declares a struct for a composite value, with the methods that read and write it. One
-// whose every field may be null, as a type create type makes has them, is the package's own, named after
-// the database's type as an enum is. A table's row, whose fields a statement may know more of, is named
-// after the statement and what holds it, and shared where two statements know the same.
+// compositeType declares a struct for a composite type in reylo.go, named after it as an enum is, with
+// the methods that read and write it. Every field of one may be null.
 func (m *mapper) compositeType(t *Type, at place) (string, error) {
+	for _, f := range t.Fields {
+		if !f.Nullable {
+			// A table's row, by a column that takes no null. Postgres sends its fields by position alone, and
+			// a table made by migrations often has them in another order than one made by its schema's file.
+			return "", fmt.Errorf("%s is a whole row of %s, whose columns may stand in another order on another database: select its columns, or read it by its keys with to_jsonb(...)", at.where, t.Label)
+		}
+	}
+	goName := typeName(t)
+	if c, ok := m.pkg.composites[goName]; ok && c.label == t.Label {
+		return goName, nil
+	} else if ok {
+		return "", fmt.Errorf("the composites %s and %s are both the Go type %s", c.label, t.Label, goName)
+	}
+	if err := m.pkg.declare(goName, "the composite "+t.Label); err != nil {
+		return "", err
+	}
 	imports := m.file.imports
-	m.file.imports = map[string]bool{}
+	m.file.imports = m.pkg.imports
 	defer func() { m.file.imports = imports }()
 	// A field is the same type in a parameter as in a column, so that a value read goes back in.
 	at.param = false
-	var fields, shape, read, write strings.Builder
-	seen, own := map[string]string{}, true
+	var fields, read, write strings.Builder
+	seen := map[string]string{}
 	for _, f := range t.Fields {
 		field := exported(f.Name)
 		if other, ok := seen[field]; ok {
 			return "", fmt.Errorf("%s has the fields %q and %q, which are both the Go field %s", at.where, other, f.Name, field)
 		}
 		seen[field] = f.Name
-		own = own && f.Nullable
+		if nested(f.Type) {
+			return "", fmt.Errorf("%s's field %q is an array of arrays, which has no Go type here: cast it to text in the statement", at.where, f.Name)
+		}
 		ft, err := m.slotType(f, at.inside(f.Name, fmt.Sprintf("%s's field %q", at.where, f.Name)))
 		if err != nil {
 			return "", err
@@ -81,41 +110,13 @@ func (m *mapper) compositeType(t *Type, at place) (string, error) {
 			fields.WriteString(comment(f.Comment, "\t"))
 		}
 		fmt.Fprintf(&fields, "\t%s %s %s\n", field, ft, tag)
-		fmt.Fprintf(&shape, "%s %s %s\n", field, m.pkg.canonical(ft), tag)
 		fmt.Fprintf(&read, "\t\treyloField(%q, &v.%s, %s),\n", f.Name, field, m.readAs(f.Type, ft))
 		fmt.Fprintf(&write, "\t\treyloPart(%q, v.%s, %s),\n", f.Name, field, m.writeAs(f.Type, ft))
 	}
 	for _, h := range []string{"reyloReadRecord", "reyloWriteRecord", "reyloField", "reyloPart"} {
 		m.pkg.uses[h] = true
 	}
-	declare := func(goName string) string {
-		return fmt.Sprintf("// %s is the composite %s.\ntype %[1]s struct {\n%[3]s}\n\nfunc (v *%[1]s) reyloRead(format int16, src []byte) error {\n\treturn reyloReadRecord(format, src,\n%[4]s\t)\n}\n\nfunc (v %[1]s) reyloWrite() (*string, error) {\n\treturn reyloWriteRecord(\n%[5]s\t)\n}\n", goName, t.Label, &fields, &read, &write)
-	}
-	if goName := typeName(t); own {
-		c, declared := m.pkg.composites[goName]
-		if !declared {
-			if err := m.pkg.declare(goName, "the composite "+t.Label); err != nil {
-				return "", err
-			}
-			c = &composite{label: t.Label, shape: shape.String(), decl: declare(goName)}
-			m.pkg.composites[goName] = c
-			maps.Copy(m.pkg.imports, m.file.imports)
-		}
-		if c.label != t.Label {
-			return "", fmt.Errorf("the composites %s and %s are both the Go type %s", c.label, t.Label, goName)
-		}
-		if c.shape == shape.String() {
-			return goName, nil
-		}
-	}
-	goName := m.fresh(m.query + nameSuffix(at.name))
-	decl := declare(goName)
-	if first := m.pkg.share("composite "+t.Label, shape.String(), goName); first != "" {
-		decl = fmt.Sprintf("// %s is the composite %s, the same type as %s.\ntype %[1]s = %[3]s\n", goName, t.Label, first)
-	} else {
-		maps.Copy(imports, m.file.imports)
-	}
-	m.file.decls = append(m.file.decls, decl)
+	m.pkg.composites[goName] = &composite{label: t.Label, decl: fmt.Sprintf("// %s is the composite %s.\ntype %[1]s struct {\n%[3]s}\n\nfunc (v *%[1]s) reyloRead(format int16, src []byte) error {\n\treturn reyloReadRecord(format, src,\n%[4]s\t)\n}\n\nfunc (v %[1]s) reyloWrite() (*string, error) {\n\treturn reyloWriteRecord(\n%[5]s\t)\n}\n", goName, t.Label, &fields, &read, &write)}
 	return goName, nil
 }
 
@@ -129,7 +130,7 @@ func (m *mapper) readAs(t *Type, typ string) string {
 // writeAs is the writer of a value of t from typ as the text Postgres reads, nil for a null.
 func (m *mapper) writeAs(t *Type, typ string) string {
 	return m.wire(t, typ, "reyloTextOf", map[string]string{
-		"null": "reyloOrNull", "vector": "reyloWriteVector", "composite": "reyloWriteComposite", "json": "reyloWriteJSON", "list": "reyloWriteList",
+		"null": "reyloOrNull", "vector": "reyloWriteVector", "composite": "reyloWriteComposite", "json": "reyloWriteJSON", "interval": "reyloWriteInterval", "civil": "reyloWriteCivil", "list": "reyloWriteList",
 	})
 }
 
@@ -141,30 +142,48 @@ func (m *mapper) wire(t *Type, typ, known string, kinds map[string]string) strin
 		return kinds[kind]
 	}
 	t = valueKind(t)
-	custom := isVector(t) || isComposite(t) || m.checkedDuration(t) && kinds["duration"] != ""
-	if base, ok := strings.CutPrefix(typ, "*"); ok && custom {
-		return use("null") + "(" + m.wire(t, base, known, kinds) + ")"
-	}
+	kind, base := "", strings.TrimPrefix(typ, "*")
 	switch {
 	case isVector(t):
-		return use("vector")
+		kind = "vector"
 	case isComposite(t):
-		return use("composite") + "[" + typ + "]"
+		kind = "composite"
 	case t.Kind == "json":
+		kind = "json"
+	case t.Kind == "array":
+		kind = "list"
+	case t.Kind == "duration" && base == "time.Duration":
+		kind = "duration"
+	case t.Kind == "duration":
+		kind = "interval"
+	case m.clock(t):
+		kind = "civil"
+	}
+	if kinds[kind] == "" {
+		m.pkg.uses[known] = true
+		return fmt.Sprintf("%s[%s](%q)", known, typ, pgxName(t))
+	}
+	switch kind {
+	case "json":
+		// A nil document is a null.
 		return use("json") + "[" + typ + "]"
-	case custom:
-		return use("duration")
-	case t.Kind == "array" && m.wired(t) && t.Element.Type.Kind != "enum":
+	case "list":
 		return use("list") + "(" + m.wire(t.Element.Type, strings.TrimPrefix(typ, "[]"), known, kinds) + ")"
 	}
-	m.pkg.uses[known] = true
-	return fmt.Sprintf("%s[%s](%q)", known, typ, pgxName(t))
+	value := use(kind)
+	if kind == "composite" || kind == "civil" {
+		value += "[" + base + "]"
+	}
+	if base != typ {
+		return use("null") + "(" + value + ")"
+	}
+	return value
 }
 
 // pgxName is the name pgx knows a type by that reads and writes t's values as Postgres sends them.
 func pgxName(t *Type) string {
 	switch t.Label {
-	case "inet", "cidr", "oid":
+	case "inet", "cidr", "oid", "macaddr", "macaddr8":
 		return t.Label
 	}
 	switch t.Kind {
@@ -195,8 +214,6 @@ func pgxName(t *Type) string {
 		return "timestamptz"
 	case "duration":
 		return "interval"
-	case "array":
-		return "_" + pgxName(valueKind(t.Element.Type))
 	}
 	// Text, and an enum's, which Postgres sends as its label's text.
 	return "text"

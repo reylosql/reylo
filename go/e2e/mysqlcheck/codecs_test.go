@@ -51,6 +51,15 @@ func TestCodecs(t *testing.T) {
 		if err := db.QueryRowContext(ctx, "select total from invoices where id = 3").Scan(&total); err != nil || total != "123456789012345678.75" {
 			t.Fatalf("a row's decimal was written as %s %v", total, err)
 		}
+		// A time finer than MySQL's is the last microsecond before it, not the next day.
+		late := full
+		late.ID, late.SentAt.Time = 5, civil.Time{Hour: 23, Minute: 59, Second: 59, Nanosecond: 999999999}
+		if _, err := late.Run(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := (mysqlcodecs.GetInvoiceQuery{ID: 5}).Run(ctx, db); err != nil || r.SentAt.Date != date {
+			t.Errorf("read %+v %v", r, err)
+		}
 		bad := full
 		bad.ID, bad.Due = 4, civil.Date{Year: 2026, Month: 2, Day: 30}
 		if _, err := bad.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "2026-02-30") {
