@@ -455,7 +455,7 @@ pub mod insert_custom_users {
 #[reylo::sql("select clock, span, array(select unnest(spans)) as spans, dates, pos, fr, addr, vaddr, addrs, ch, doc, jp, mac8, lsn, i2v, oidv, tsv, tsq, ci, cis, path, lq, ltx, cb, loc, sv from extras where id = :id")]
 pub mod get_extras {}
 
-#[reylo::sql("update extras set clock = :clock, span = :span, dates = :dates, pos = :pos, fr = :fr, addr = :addr, vaddr = :vaddr, addrs = :addrs, ch = :ch, doc = :doc, jp = :jp, mac8 = :mac8, lsn = :lsn, i2v = :i2v, oidv = :oidv, tsv = :tsv, tsq = :tsq, ci = :ci, cis = :cis, path = :path, lq = :lq, ltx = :ltx, cb = :cb, loc = :loc, sv = :sv where id = :id")]
+#[reylo::sql("update extras set clock = :clock, span = :span, dates = :dates, pos = :pos, fr = :fr, addr = input.addr, vaddr = input.vaddr, addrs = input.addrs, ch = :ch, doc = :doc, jp = :jp, mac8 = :mac8, lsn = :lsn, i2v = :i2v, oidv = :oidv, tsv = :tsv, tsq = :tsq, ci = :ci, cis = :cis, path = :path, lq = :lq, ltx = :ltx, cb = :cb, loc = :loc, sv = :sv from :input::row(addr mailing_address not null, vaddr verified_address not null, addrs mailing_address[] not null) as input where id = :id")]
 pub mod set_extras {}
 
 /// System & transaction metadata types: tid, xid, cid, xid8, regclass, regtype, regnamespace,

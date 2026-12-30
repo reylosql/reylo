@@ -39,8 +39,6 @@ mod network;
 mod jiff_codec;
 pub use enums::{Covers, Enum, EnumId, HasLabel, HasLabels, Label, Labels, UnexpectedRow};
 pub use exact::Exact;
-#[cfg(feature = "postgres")]
-pub use row_order::PgSession;
 
 #[cfg(all(feature = "sqlx_0_9", feature = "sqlx_0_8"))]
 compile_error!("reylo's sqlx_0_9 and sqlx_0_8 features are both on: turn on the one of the sqlx the crate runs on, with `default-features = false` for sqlx_0_8");
@@ -86,14 +84,14 @@ pub mod __private {
     pub use crate::structured::pg_f16_vector;
     #[cfg(feature = "postgres")]
     pub use crate::pg_binary::{
-        decode_pg_range, encode_pg_len_prefixed, encode_pg_range, unwrap_domain, PgBinary, PgBinaryArray, PgBinaryEnum, PgBinaryJson, PgBinaryOptArray, PgBinaryRecord, PgDomainWrap, PgJsonRaw, PgNamedEncode, PgOidEncode, PgRangeCodec,
+        decode_pg_range, encode_pg_len_prefixed, encode_pg_range, unwrap_domain, PgBinary, PgBinaryArray, PgBinaryEnum, PgBinaryJson, PgBinaryOptArray, PgBinaryRecord, PgDomainWrap, PgRangeCodec,
     };
     #[cfg(feature = "postgres")]
     pub use crate::pg_codecs::{
         PgChar, PgCiText, PgGeography, PgGeometry, PgInt2Vector, PgJsonPath, PgLsn, PgLtxtQuery, PgMacAddr8, PgOidVector, PgRefCursor, PgRegDatabase, PgRegOid, PgSnapshot, PgSparseVec, PgTid, PgTsQuery, PgTsVector, PgU32, PgXid8, PgXml,
     };
     #[cfg(feature = "postgres")]
-    pub use crate::row_order::{read_row, row_order, row_value, PgFields};
+    pub use crate::row_order::{read_row, PgFields};
     #[cfg(feature = "mysql")]
     pub use crate::mysql_types::{MySqlGeometry, MySqlVector, MySqlVectorCodec, Sqlx09Only};
     #[cfg(all(feature = "postgres", feature = "pgvector"))]
@@ -348,11 +346,6 @@ pub mod __private {
     /// The statement's rows, each decoded as it arrives.
     pub fn rows<'e, R: Send + 'e, T: Send + 'e>(rows: BoxStream<'e, sqlx::Result<R>>, decode: fn(&R) -> sqlx::Result<T>) -> BoxStream<'e, sqlx::Result<T>> {
         Box::pin(rows.and_then(move |row| std::future::ready(decode(&row))))
-    }
-
-    /// [`rows`] of a statement that first asks something of the database.
-    pub fn rows_after<'e, T: Send + 'e>(rows: impl std::future::Future<Output = sqlx::Result<BoxStream<'e, sqlx::Result<T>>>> + Send + 'e) -> BoxStream<'e, sqlx::Result<T>> {
-        Box::pin(futures_util::TryFutureExt::try_flatten_stream(rows))
     }
 
     /// Whether two texts are the same, in a constant: a module `reylo generate:rust-sqlx` wrote
