@@ -272,7 +272,9 @@ const count = (result: Outcome["result"]) => outcomes.filter((o) => o.result ===
 const lines = new Map<string, string[]>();
 for (const o of outcomes) {
   if (o.result === "exact" || o.result === "unheld") continue;
-  const key = `${o.result} | ${cases[o.type]!.type} | ${o.value} | ${o.why}`;
+  // Without where in the parameter the value stands, which its place says.
+  const why = o.why.replace(/^(the parameter v: )(?:(?:element \d+|its key|its value|[xnyzq]|y z): )+/, "$1");
+  const key = `${o.result} | ${cases[o.type]!.type} | ${o.value} | ${why}`;
   lines.set(key, [...(lines.get(key) ?? []), o.place]);
 }
 const summary = `${name} on clickhouse 0.15: ${count("exact")} exact, ${count("refused")} refused, ${count("wrong")} wrong, ${count("unheld")} writes of a value whose read is refused`;
