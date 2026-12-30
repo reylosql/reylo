@@ -73,6 +73,17 @@ mod json_text_on_sqlx {
     }
 }
 
+/// Writes the JSON member `name`, declared `not null`, and refuses JSON's own null, which the database would
+/// read as SQL NULL.
+#[doc(hidden)]
+pub fn json_not_null<T: Serialize, S: Serializer>(name: &str, value: &T, serializer: S) -> Result<S::Ok, S::Error> {
+    let text = serde_json::to_string(value).map_err(serde::ser::Error::custom)?;
+    if text == "null" {
+        return Err(serde::ser::Error::custom(format!("the member {name} is not null, and holds JSON's null, which the database reads as NULL inside rows: drop `not null` from it, or bind the value as a parameter of its own")));
+    }
+    serialize_raw(&text, serializer)
+}
+
 /// How a field of a `::row(…)` or `::rows(…)` struct is written inside the JSON parameter for a
 /// dialect `M`. Composes automatically over `Option<T>` and `Vec<T>`.
 #[doc(hidden)]
@@ -680,6 +691,10 @@ mod pg_types {
 
                 impl Wire<PgWire> for PgInterval {
                     fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                        // What Postgres 17 and later hold `-infinity` as, whose parts it doesn't read back.
+                        if (self.months, self.days, self.microseconds) == (i32::MIN, i32::MIN, i64::MIN) {
+                            return serializer.serialize_str("-infinity");
+                        }
                         let abs = self.microseconds.unsigned_abs();
                         // Explicit signs on every component ensure Postgres parses each part with its own sign
                         // under every IntervalStyle (including `sql_standard`).
@@ -1277,6 +1292,8 @@ mod tests {
             #[serde(serialize_with = "pg_wire")]
             interval: PgInterval,
             #[serde(serialize_with = "pg_wire")]
+            before: PgInterval,
+            #[serde(serialize_with = "pg_wire")]
             money: PgMoney,
             #[serde(serialize_with = "pg_wire")]
             neg_money: PgMoney,
@@ -1303,6 +1320,7 @@ mod tests {
         let hstore = PgHstore([("a\"b".into(), Some("c\\d".into())), ("gone".into(), None)].into_iter().collect());
         let v = All {
             interval: PgInterval { months: 14, days: -2, microseconds: 500 },
+            before: PgInterval { months: i32::MIN, days: i32::MIN, microseconds: i64::MIN },
             money: PgMoney(12345),
             neg_money: PgMoney(-5),
             oid: Oid(42),
@@ -1317,6 +1335,7 @@ mod tests {
         };
         let got: serde_json::Value = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
         assert_eq!(got["interval"], "+14 mons -2 days +0:00:00.000500");
+        assert_eq!(got["before"], "-infinity");
         assert_eq!(got["money"], "123.45");
         assert_eq!(got["neg_money"], "-0.05");
         assert_eq!(got["oid"], 42);

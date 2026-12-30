@@ -1504,6 +1504,28 @@ mod tests {
         }
     }
 
+    /// The feature of serde_json's that Reylo turns on for it.
+    #[test]
+    fn a_float_inside_json_reads_exactly() {
+        for value in [f64::MAX, f64::MIN_POSITIVE, 1e-45, 0.1 + 0.2, 1.2345678901234567e19] {
+            assert_eq!(serde_json::from_str::<f64>(&value.to_string()).unwrap(), value);
+        }
+    }
+
+    #[cfg(feature = "bigdecimal")]
+    #[test]
+    fn a_big_decimal_keeps_the_zeros_postgres_shows() {
+        let numeric = |weight: i16, sign: u16, scale: u16, digits: &[u16]| {
+            let header = [digits.len() as u16, weight as u16, sign, scale];
+            let bytes: Vec<u8> = header.iter().chain(digits).flat_map(|field| field.to_be_bytes()).collect();
+            ::bigdecimal::BigDecimal::decode_pg_binary(&bytes, 0).map(|value| value.to_plain_string()).map_err(|e| e.to_string())
+        };
+        assert_eq!(numeric(0, 0, 2, &[1, 5000]).unwrap(), "1.50");
+        assert_eq!(numeric(-1, 0x4000, 2, &[1000]).unwrap(), "-0.10");
+        assert_eq!(numeric(1, 0, 0, &[12]).unwrap(), "120000");
+        assert!(numeric(0, 0xD000, 0, &[]).unwrap_err().starts_with("Infinity is no Rust decimal"));
+    }
+
     #[test]
     fn empty_range_is_refused_rather_than_becoming_unbounded() {
         assert!(PgRange::<i32>::decode_pg_binary(&[RANGE_EMPTY], 0).is_err());

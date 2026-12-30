@@ -1001,7 +1001,9 @@ impl Types {
                 _ => return Err(self.unsupported(label, t, "")),
             },
             Kind::Float(f) => (float(f.exponent_bits, f.mantissa_bits), Leaf::Plain),
-            Kind::Decimal(_) => (self.decimal(label)?, Leaf::Plain),
+            // Read through `reylo::Exact`: one of more digits than a Decimal holds is an error, where sqlx's own
+            // decoder rounds it.
+            Kind::Decimal(_) => (self.decimal(label)?, Leaf::Exact),
             // A SET is its elements joined by commas, as MySQL sends them. Text is read through
             // `reylo::Exact`, which reads it whatever its collation, as sqlx 0.8 does not.
             Kind::String(_) => (quote!(::std::string::String), Leaf::Exact),
@@ -1398,7 +1400,7 @@ impl Types {
 
     /// Encodes one attribute of a Postgres composite struct for `PgRecordEncoder`, preserving the
     /// exact attribute OID when it differs from the Rust type's default `Type::type_info()`
-    /// (`varchar`, `bpchar`, `name`, `cidr`, `varbit`, `json`, or a scalar domain).
+    /// (`varchar`, `bpchar`, `name`, `cidr`, `bit`, `varbit`, `json`, or a scalar domain).
     fn pg_composite_encode_field(&self, raw_ty: &Type, shape: &Shape, val: TokenStream2) -> TokenStream2 {
         let domain_name = raw_ty.label.as_deref().filter(|n| self.domains.contains_key(*n));
         let base_ty = self.based(raw_ty);
@@ -1419,6 +1421,10 @@ impl Types {
             Some("name") => shape.encode_leaves(val, &|leaf, ty, v| {
                 let inner = encode_leaf_default(leaf, ty, v);
                 quote!(::reylo::__private::PgOidEncode::<19, 1003, _>(#inner))
+            }),
+            Some("bit") => shape.encode_leaves(val, &|leaf, ty, v| {
+                let inner = encode_leaf_default(leaf, ty, v);
+                quote!(::reylo::__private::PgOidEncode::<1560, 1561, _>(#inner))
             }),
             Some("varbit") => shape.encode_leaves(val, &|leaf, ty, v| {
                 let inner = encode_leaf_default(leaf, ty, v);
@@ -1748,6 +1754,10 @@ impl Types {
                 shape.ty()
             };
             let key = &f.name;
+            if !f.nullable && !f.optional && matches!(self.based(field_ty).kind, Kind::Json(_)) {
+                fields.push(self.json_field(key, &field, &ty));
+                continue;
+            }
             fields.push(self.wire_field(field_ty, key, &field, &ty, omit));
         }
         let base = names::type_name(label);
@@ -1761,6 +1771,26 @@ impl Types {
             pub struct #ident { #(#fields,)* }
         ));
         Ok(ident)
+    }
+
+    /// A JSON member declared `not null`. Every database reads JSON's own null inside the rows as SQL NULL,
+    /// which such a member can't be: a write fails on it, and a join drops its row.
+    fn json_field(&mut self, key: &str, field: &Ident, ty: &TokenStream2) -> TokenStream2 {
+        let writer = match self.codec_wrappers.get(&format!("json:{key}")) {
+            Some(writer) => writer.clone(),
+            None => {
+                let writer = format_ident!("__reylo_json_{}", self.codec_wrappers.len());
+                self.items.push(quote! {
+                    fn #writer<T: ::reylo::serde::Serialize, S: ::reylo::serde::Serializer>(value: &T, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
+                        ::reylo::__private::json_not_null(#key, value, serializer)
+                    }
+                });
+                self.codec_wrappers.insert(format!("json:{key}"), writer.clone());
+                writer
+            }
+        };
+        let path = writer.to_string();
+        quote!(#[serde(rename = #key, serialize_with = #path)] pub #field: #ty)
     }
 
     fn wire_field(&mut self, t: &Type, key: &str, field: &Ident, ty: &TokenStream2, omit: bool) -> TokenStream2 {
