@@ -300,7 +300,7 @@ function test(database: "postgres" | "sqlite", setting: Setting, kind: Kind, dir
   // A value in a document the statement builds is of its column's type, and the value the column has: read
   // where it is read, and refused where it is refused. One JSON has a form of its own for is compared by the database.
   const inside = field("DocumentDoc", "v");
-  const alike = inside === type && !(pg && /^jsonb?$/.test(kind.name) && setting === "text");
+  const alike = inside === type && !(pg && /^(?:jsonb?|geometry|hstore)$/.test(kind.name));
   if (inside !== undefined && inside !== type) kind.others.push(`document gives ${inside}`);
   const again = inside === "str" ? "doc.doc.v" : "doc.doc.v.encode()";
   const compared = alike

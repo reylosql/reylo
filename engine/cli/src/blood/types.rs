@@ -90,7 +90,7 @@ impl Ty {
     }
 
     pub(super) fn name(&self, of: &Value) -> String {
-        if (of["nullable"] == true || self.null) && self.blood != "sql.Val" { format!("Option<{}>", self.blood) } else { self.blood.clone() }
+        if (of["nullable"] == true || self.null) && (self.blood != "sql.Val" || matches!(self.read, Read::Built(_))) { format!("Option<{}>", self.blood) } else { self.blood.clone() }
     }
 
     pub(super) fn read(&self, of: &Value, value: &str) -> String {
@@ -181,11 +181,15 @@ fn null_or(reader: &Reader) -> Reader {
     Reader::Over(reader.given_to("reylo_null", "v"))
 }
 
-/// A scalar in a document. Postgres writes one as the text an array of its type has, and SQLite as
-/// a value of the kind its column holds.
-fn leaf(dialect: Dialect, ty: &Ty) -> Result<(String, Reader), String> {
-    let (cell, read) = match dialect {
-        Dialect::Postgres => ("reylo_leaf", ty.element.as_ref()),
+/// A scalar in a document. Postgres writes one as the text an array of its type has, a number and a
+/// truth value as JSON's own and a timestamp in a style of JSON's, and SQLite as a value of the kind
+/// its column holds.
+fn leaf(dialect: Dialect, t: &Value, ty: &Ty) -> Result<(String, Reader), String> {
+    let (cell, read) = match (dialect, kind(physical(t))) {
+        (Dialect::Postgres, "boolean") => ("reylo_truth", ty.element.as_ref()),
+        (Dialect::Postgres, "integer" | "float" | "decimal") => ("reylo_digits", ty.element.as_ref()),
+        (Dialect::Postgres, "datetime" | "instant") if ty.blood == "str" => ("reylo_moment", ty.element.as_ref()),
+        (Dialect::Postgres, _) => ("reylo_leaf", ty.element.as_ref()),
         _ => ("reylo_cell", Some(&ty.read)),
     };
     let one = match read {
@@ -477,17 +481,20 @@ impl Module {
         let any = || if as_text { ("str".to_string(), Reader::Over(JSON_TEXT.into())) } else { (ANY_JSON.to_string(), Reader::Over(".Ok(v.clone())".into())) };
         let pg = dialect == Dialect::Postgres;
         Ok(match kind(t) {
-            "json" if t["schema"].is_object() => match self.json(own, &t["schema"])? {
-                name if name == ANY_JSON => any(),
-                name => (name.clone(), Reader::Over(format!("reylo_described<{name}>(v)"))),
-            },
+            "json" if t["schema"].is_object() => {
+                // The slot says whether it can be null.
+                let name = self.json(own, &nullable(&t["schema"]).unwrap_or_else(|| t["schema"].clone()))?;
+                self.floats = false;
+                if name == ANY_JSON { any() } else { (name.clone(), Reader::Over(format!("reylo_described<{name}>(v)"))) }
+            }
             "json" | "null" | "never" | "unknown" => any(),
             "struct" if t["extra"].is_object() => any(),
             "struct" if !pg || geometric(t).is_none() => self.built(dialect, t, own)?,
             // PostGIS and hstore write JSON of a form of their own, which is no text of theirs.
             "map" if t["label"].is_string() => any(),
             "geometry" if bare_name(t) == "geometry" => any(),
-            "opaque" if t["label"].is_null() || t["label"] == "record" => any(),
+            // Postgres writes its catalogs' two lists of numbers as lists.
+            "opaque" if t["label"].is_null() || matches!(bare_name(t).as_str(), "record" | "int2vector" | "oidvector") => any(),
             "map" => {
                 let (name, reader) = self.place(dialect, &t["value"], &format!("{own}Value"), column)?;
                 (format!("std.BTreeMap<str, {name}>"), Reader::Over(reader.given_to("reylo_entries", "v")))
@@ -512,18 +519,19 @@ impl Module {
             "tuple" => any(),
             "union" if t["label"].is_null() => {
                 let members = items(&t["members"]);
-                if members.iter().all(|m| self.written_as_text(dialect, m)) { leaf(dialect, &self::text())? } else { any() }
+                if members.iter().all(|m| self.written_as_text(dialect, m)) { leaf(dialect, t, &self::text())? } else { any() }
             }
             // One label a test of the statement left, or the only one there is: the type doesn't say.
-            "literal" if enum_type(t).is_some() => leaf(dialect, &self::text())?,
-            // Two objects of one document can each list values of their own under one key.
+            "literal" if enum_type(t).is_some() => leaf(dialect, t, &self::text())?,
+            // A list of values is named after its place, since one key can have others elsewhere: only a
+            // column's or a parameter's takes the short name, which an alias can change.
             "enum" if kind(&t["type"]) == "string" => {
-                let ty = self.enumeration(t, column).or_else(|why| if enum_type(t).is_some() { Err(why) } else { self.enumeration(t, own) })?;
-                leaf(dialect, &ty)?
+                let ty = self.enumeration(t, own)?;
+                leaf(dialect, t, &ty)?
             }
             _ => {
                 let ty = self.ty(dialect, t, own, column)?;
-                leaf(dialect, &ty)?
+                leaf(dialect, t, &ty)?
             }
         })
     }
@@ -943,18 +951,22 @@ mod tests {
             assert!(item.contains(&format!("    pub {field}\n")), "{field} in {item}");
         }
         assert!(item.contains("            two_words: reylo_key(v, \"two words\") { v => reylo_null(v) { v => reylo_leaf(v) { c => try { sql.FromVal.from_val(c)? } } } }?,\n"), "{item}");
-        // One key's values in two objects are two enums where they differ.
+        // One key's values in two objects are two enums.
         let state = |values: &[&str]| json!({"name": "state", "type": checked(values)});
         let nested = json!({"type": {"kind": "struct", "fields": [state(&["a", "b"]), {"name": "inner", "type": {"kind": "struct", "fields": [state(&["c", "d"])]}}, {"name": "same", "type": {"kind": "struct", "fields": [state(&["a", "b"])]}}]}});
         let mut module = Module::default();
         built(&mut module, Dialect::Postgres, nested);
-        assert!(module.defined["GetDoc"].contains("pub state: State,") && module.defined["GetDocSame"].contains("pub state: State,"));
-        assert!(module.defined["GetDocInner"].contains("pub state: GetDocInnerState,"), "{}", module.defined["GetDocInner"]);
+        assert!(module.defined["GetDoc"].contains("pub state: GetDocState,") && module.defined["GetDocInner"].contains("pub state: GetDocInnerState,"));
+        // A column's own list still takes the short name.
+        assert_eq!(module.ty(Dialect::Postgres, &checked(&["e", "f"]), "GetState", "state").unwrap().blood, "State");
+        // A schema's number is no float of a later parameter's.
+        built(&mut module, Dialect::Postgres, json!({"type": {"kind": "json", "schema": {"type": ["number", "null"]}}, "nullable": true}));
+        assert!(!module.floats);
         // SQL's NULL and JSON's null are one `.None`.
         let either = json!({"name": "doc", "nullable": true, "type": {"kind": "json_encoded", "value": {"nullable": true, "type": int}}});
         let ty = module.column(Dialect::Postgres, &either, "GetDoc").unwrap();
         assert_eq!(ty.name(&either), "Option<i32>");
-        assert_eq!(ty.read(&either, "v"), "if v is .Null { .None } else { reylo_built(v) { v => reylo_null(v) { v => reylo_leaf(v) { c => try { reylo_int(c)? } } } }? }");
+        assert_eq!(ty.read(&either, "v"), "if v is .Null { .None } else { reylo_built(v) { v => reylo_null(v) { v => reylo_digits(v) { c => try { reylo_int(c)? } } } }? }");
     }
 
     #[test]

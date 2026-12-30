@@ -94,6 +94,16 @@ test "a value in JSON the query builds is its column's, and one that can't be is
             assert [p.id for p in user.posts] == [p.id for p in posts]
             assert user.posts[0].published_at == .Some(std.time.parse_rfc3339("2026-02-03T04:05:06.123456Z")?)
             assert user.posts[1].published_at is .None
+            // An object of any keys, a list of a type for each place, a key left out, and bytes in either of Postgres's forms.
+            for form in ["hex", "escape"] {
+                sql.exec_script("set bytea_output = ${form}")?
+                let .Some(doc) = blog.queries.doc_shapes(email: "doc@example.com")? else { assert false; return }
+                assert doc.filled.bio is .None && doc.filled.name == "Doc"
+                assert doc.pair == (user.id, "doc@example.com")
+                assert doc.titles is .Some(titles) && titles.len() == 2 && titles.get("Two") is .Some(status) && status.label() == "draft"
+                assert doc.odd.raw == [0u8, 255u8, 92u8] && doc.odd.share.to_str().starts_with("1.25")
+            }
+            sql.exec_script("reset bytea_output")?
             sql.exec_script("update posts set published_at = 'infinity' where title = 'Two' and user_id in (select id from users where email = 'doc@example.com')")?
             let refused = try { let _ = blog.queries.user_with_posts(email: "doc@example.com")?; "read" } catch { blog.queries.Unreadable { query, column, why } => "${blog.queries.Unreadable { query, column, why }}", _ => "sql" }
             assert refused == "queries/user_with_posts.sql: posts[1].published_at can't hold infinity"

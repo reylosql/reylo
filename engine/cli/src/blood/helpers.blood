@@ -416,18 +416,45 @@ priv fn reylo_list(items: Vec<str>) -> str {
 /// A bytea as Postgres reads one from text.
 priv fn reylo_hex(bytes: Vec<u8>) -> str { "\\x${std.enc.hex_str(bytes.view_of())}" }
 
-/// A bytea inside an array, which arrives as its hexadecimal text.
+/// A bytea inside an array or a document, as its hexadecimal text, or, where the session's
+/// `bytea_output` is `escape`, as its bytes with a backslash doubled and what isn't ASCII in octal.
 priv fn reylo_bytes(v: sql.Val) -> Vec<u8> fails { sql.Error } {
     let s = reylo_text(v)?
     let b: [u8] = s
     let n = b.len()
-    if n < 2 || n % 2 == 1 || b[0] != '\\' || b[1] != 'x' { fail sql.Error.Decode }
+    if n < 2 || b[0] != '\\' || b[1] != 'x' { return reylo_escaped(b)? }
+    if n % 2 == 1 { fail sql.Error.Decode }
     let out: Vec<u8> = Vec.with_capacity<u8>(n / 2 - 1)
     let i: u64 = 2
     while i < n {
         let (.Some(high), .Some(low)) = (std.enc.hex_nibble(b[i]), std.enc.hex_nibble(b[i + 1])) else { fail sql.Error.Decode }
         out.push(high * 16 + low)
         i += 2
+    }
+    out
+}
+
+priv fn reylo_escaped(b: [u8]) -> Vec<u8> fails { sql.Error } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '\\' {
+            out.push(b[i])
+            i += 1
+        } else if i + 1 < b.len() && b[i + 1] == '\\' {
+            out.push(b[i])
+            i += 2
+        } else {
+            if i + 3 >= b.len() { fail sql.Error.Decode }
+            let code: u32 = 0
+            for k in i + 1..i + 4 {
+                if b[k] < '0' || b[k] > '7' { fail sql.Error.Decode }
+                code = code * 8 + (b[k] - '0').to_u32()
+            }
+            if code > 255 { fail sql.Error.Decode }
+            out.push(code.to_u8())
+            i += 4
+        }
     }
     out
 }
@@ -499,15 +526,45 @@ priv fn reylo_built<T>(cell: sql.Val, read: |std.json.Value| -> Result<T, ReyloM
     read(json)?
 }
 
-/// A value Postgres wrote into a document, as the text it has in an array of its type.
+/// A value Postgres wrote into a document as text, which it has in an array of its type.
 priv fn reylo_leaf<T>(v: std.json.Value, read: |sql.Val| -> Result<T, sql.Error>) -> Result<T, ReyloMisread> {
-    reylo_scalar(match v {
-        .Null => .Null,
-        .Bool { value } => .Text(if value { "t" } else { "f" }),
-        .Number { value } => .Text(value.text.clone()),
-        .Str { value } => .Text(value.clone()),
-        _ => return reylo_nested(),
-    }, read)
+    let .Str { value } = v else { return reylo_other(v) }
+    reylo_scalar(.Text(value.clone()), read)
+}
+
+/// A number, whose digits are its text. A NaN, an infinity and an `oid` are text in JSON.
+priv fn reylo_digits<T>(v: std.json.Value, read: |sql.Val| -> Result<T, sql.Error>) -> Result<T, ReyloMisread> {
+    let .Number { value } = v else { return reylo_leaf(v, read) }
+    reylo_scalar(.Text(value.text.clone()), read)
+}
+
+priv fn reylo_truth<T>(v: std.json.Value, read: |sql.Val| -> Result<T, sql.Error>) -> Result<T, ReyloMisread> {
+    let .Bool { value } = v else { return reylo_other(v) }
+    reylo_scalar(.Text(if value { "t" } else { "f" }), read)
+}
+
+/// A timestamp kept as text, spelled as its column is: `2026-01-02 03:04:05+00`, which JSON has as
+/// `2026-01-02T03:04:05+00:00`.
+priv fn reylo_moment<T>(v: std.json.Value, read: |sql.Val| -> Result<T, sql.Error>) -> Result<T, ReyloMisread> {
+    let .Str { value } = v else { return reylo_other(v) }
+    let split: Option<u64> = try { value.find("T")? }
+    let .Some(at) = split else { return reylo_scalar(.Text(value.clone()), read) }
+    let era = if value.ends_with(" BC") { " BC" } else { "" }
+    let clock = value[at + 1..value.len() - era.len()].clone()
+    let n = clock.len()
+    // An offset of whole hours, `+05:00`, and not the seconds of a time without one.
+    let b: [u8] = clock
+    if n > 6 && (b[n - 6] == '+' || b[n - 6] == '-') && clock.ends_with(":00") { clock = clock[0..n - 3].clone() }
+    reylo_scalar(.Text("${value[0..at]} $clock$era"), read)
+}
+
+/// What a value of another kind than its type's is refused with.
+priv fn reylo_other<T>(v: std.json.Value) -> Result<T, ReyloMisread> {
+    .Err(ReyloMisread { at: "", why: match v {
+        .Null => "can't be null",
+        .List { .. } | .Object { .. } => "can't hold a list or an object",
+        _ => "can't hold ${v.encode()}, which isn't JSON of its type",
+    } })
 }
 
 /// A value SQLite wrote into a document, as one of the kind its column holds.
@@ -517,7 +574,7 @@ priv fn reylo_cell<T>(v: std.json.Value, read: |sql.Val| -> Result<T, sql.Error>
         .Bool { value } => sql.bool(value),
         .Number { value } => reylo_number(value.text),
         .Str { value } => .Text(value.clone()),
-        _ => return reylo_nested(),
+        _ => return reylo_other(v),
     }, read)
 }
 
@@ -534,8 +591,6 @@ priv fn reylo_scalar<T>(cell: sql.Val, read: |sql.Val| -> Result<T, sql.Error>) 
         .Err(_) => .Err(ReyloMisread { at: "", why: reylo_why(cell) }),
     }
 }
-
-priv fn reylo_nested<T>() -> Result<T, ReyloMisread> { .Err(ReyloMisread { at: "", why: "can't hold a list or an object" }) }
 
 /// JSON a column's schema describes, by its type's own decoder.
 priv fn reylo_described<T: std.Json>(v: std.json.Value) -> Result<T, ReyloMisread> {
@@ -595,10 +650,15 @@ priv fn reylo_nth<T>(v: std.json.Value, i: u64, n: u64, read: |std.json.Value| -
 
 /// An object of any keys.
 priv fn reylo_entries<T>(v: std.json.Value, read: |std.json.Value| -> Result<T, ReyloMisread>) -> Result<std.BTreeMap<str, T>, ReyloMisread> {
-    let .Object { keys, .. } = v else { return .Err(ReyloMisread { at: "", why: "isn't an object" }) }
-    try {
-        let out: std.BTreeMap<str, T> = std.BTreeMap.new<str, T>()
-        for key in keys.view_of() { out.insert(key.clone(), reylo_key(v, key, read)?) }
-        out
+    let .Object { keys, values } = v else { return .Err(ReyloMisread { at: "", why: "isn't an object" }) }
+    let out: std.BTreeMap<str, T> = std.BTreeMap.new<str, T>()
+    let names = keys.view_of()
+    let held = values.view_of()
+    for i in 0..names.len() {
+        match read(held[i]) {
+            .Ok(x) => { let _ = out.insert(names[i].clone(), x) }
+            .Err(e) => return .Err(ReyloMisread { at: ".${names[i]}${e.at}", why: e.why.clone() }),
+        }
     }
+    .Ok(out)
 }
