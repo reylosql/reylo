@@ -575,20 +575,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         true => Views::asked(host, read.as_ref())?,
         false => Some(Views::default()),
     };
-    // A view's column that is a table's own, as the copy that reads each view through a derived table
-    // says, is of the table's type, as one a derived table hands on is.
-    let typed_as = MysqlDescribe {
-        columns: raw
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(position, c)| {
-                let own = |copy: &&crate::api::MysqlColumn| copy.r#type == c.r#type && table_column(copy, views.as_ref());
-                proven.columns.get(position).filter(|_| views.as_ref().is_some_and(|views| views.holds(c))).filter(own).unwrap_or(c).clone()
-            })
-            .collect(),
-        ..raw.clone()
-    };
+    let typed_as = MysqlDescribe { columns: raw.columns.iter().enumerate().map(|(position, c)| typed_as(c, proven.columns.get(position), views.as_ref()).clone()).collect(), ..raw.clone() };
     let settled = settle(sql, lexed, &rewritten, parsed.as_ref(), &typed_as, views.as_ref());
     // An IF or a CASE that returns a BIT's bytes under another type ([`bit_results`]).
     let bits = match &parsed {
@@ -974,8 +961,17 @@ struct Probed {
     texts: Vec<String>,
 }
 
-/// Prepare a plan's probes, and whether an answer is still to come.
-fn probe(plan: &crate::mysql_shape::Plan, host: &Host, dialect: &SessionDialect) -> (Probed, bool) {
+/// What the server says of a value that says its type: `c`, of the query as written, but for a view's column that
+/// is a table's own, as `copy`, of the one that reads each view through a derived table, says. That one is of the
+/// table's type, as one a derived table hands on is.
+fn typed_as<'c>(c: &'c crate::api::MysqlColumn, copy: Option<&'c crate::api::MysqlColumn>, views: Option<&Views>) -> &'c crate::api::MysqlColumn {
+    copy.filter(|copy| views.is_some_and(|views| views.holds(c)) && copy.r#type == c.r#type && table_column(copy, views)).unwrap_or(c)
+}
+
+/// Prepare a plan's probes, and whether an answer is still to come. A probe of the copy that materializes what the
+/// server would merge says which of its values may be NULL, and the same one with nothing materialized what each is,
+/// as a result column's prepare does: a derived table's own column of a BIT the query computes is an integer.
+fn probe(plan: &crate::mysql_shape::Plan, views: &Views, host: &Host, dialect: &SessionDialect) -> (Probed, bool) {
     let mut probed = Probed::default();
     let mut pending = false;
     for (at, probe) in plan.probes.iter().enumerate() {
@@ -996,6 +992,21 @@ fn probe(plan: &crate::mysql_shape::Plan, host: &Host, dialect: &SessionDialect)
         });
         pending |= documents.is_none();
         probed.documents.push(documents.unwrap_or_default());
+        let merged = described.replacen(&crate::mysql_derived::hint(), "", 1);
+        let outcome = match outcome {
+            Some(copy) if merged != *described => match host.describe(&merged) {
+                Some(Ok(d)) if d.columns.len() == copy.columns.len() => {
+                    let columns = d.columns.iter().zip(&copy.columns).map(|(c, copy)| crate::api::MysqlColumn { flags: typed_as(c, Some(copy), Some(views)).flags & !1 | copy.flags & 1, ..typed_as(c, Some(copy), Some(views)).clone() }).collect();
+                    Some(MysqlDescribe { columns, ..copy })
+                }
+                Some(_) => Some(copy),
+                None => {
+                    pending = true;
+                    Some(copy)
+                }
+            },
+            outcome => outcome,
+        };
         probed.outcomes.push(outcome);
         probed.texts.push(described.clone());
     }
@@ -1091,16 +1102,16 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
     if checked != Some(true) {
         plan.without_members();
     }
-    pending |= read_branches(&mut plan, &definitions, host, dialect).is_none();
-    let (mut probed, mut waits) = probe(&plan, host, dialect);
+    pending |= read_tests(&mut plan, &definitions, host, dialect).is_none();
+    let (mut probed, mut waits) = probe(&plan, views, host, dialect);
     // A probe the server refuses for one column's value is asked again for each column alone.
     if !waits && plan.shared.iter().any(|&i| probed.outcomes[i].is_none()) {
         plan = crate::mysql_shape::plan_apart(q, &columns);
         if checked != Some(true) {
             plan.without_members();
         }
-        pending |= read_branches(&mut plan, &definitions, host, dialect).is_none();
-        (probed, waits) = probe(&plan, host, dialect);
+        pending |= read_tests(&mut plan, &definitions, host, dialect).is_none();
+        (probed, waits) = probe(&plan, views, host, dialect);
     }
     pending |= waits;
     let Probed { outcomes, documents, texts } = probed;
@@ -1202,13 +1213,7 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
         Vec::new()
     } else {
         let keys = Keys { rebound: crate::mysql_derived::rebound(q), ..catalog(host, q)? };
-        let of = |at: usize, sql: &str| {
-            let Statement::Query(mut probe) = parse(dialect, sql).ok()?.pop()? else { return None };
-            if let (Some(Some(tested)), SetExpr::Select(select)) = (plan.tested.get(at), probe.body.as_mut()) {
-                select.selection = crate::mysql_branches::all(select.selection.take().into_iter().chain([tested.clone()]));
-            }
-            Some(crate::mysql_literals::columns(&probe, &keys, true)?.0)
-        };
+        let of = |at: usize, sql: &str| Some(crate::mysql_literals::columns(&read_under(&plan, at, sql, dialect)?, &keys, true)?.0);
         texts.iter().enumerate().map(|(at, sql)| of(at, sql).unwrap_or_default()).collect()
     };
     // Each projection item's shape, in the column the item is.
@@ -1236,21 +1241,35 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
     Some(Proven { flags: described.columns.iter().map(|c| c.flags & 1 != 0).collect(), columns: described.columns, not_null, shaped, members, rowless, rowless_flagged })
 }
 
-/// Reads each probe of the values in a branch of a CASE or an IF ([`crate::mysql_shape::Plan::plain`]) as
-/// the statement is read under its WHERE: which of its columns what holds there proves never NULL, and its
-/// FROM with the outer joins inner whose null-extended rows take no such branch.
-fn read_branches(plan: &mut crate::mysql_shape::Plan, definitions: &crate::mysql_nulls::Views, host: &Host, dialect: &SessionDialect) -> Lazy<()> {
+/// A probe's text as the engine reads it: under the WHERE of the query its values stand in too
+/// ([`crate::mysql_shape::Plan::tested`]), which the server is never asked with.
+fn read_under(plan: &crate::mysql_shape::Plan, at: usize, sql: &str, dialect: &SessionDialect) -> Option<Query> {
+    let Statement::Query(mut probe) = parse(dialect, sql).ok()?.pop()? else { return None };
+    if let (Some(Some(tested)), SetExpr::Select(select)) = (plan.tested.get(at), probe.body.as_mut()) {
+        select.selection = crate::mysql_branches::all(select.selection.take().into_iter().chain([tested.clone()]));
+    }
+    Some(*probe)
+}
+
+/// Reads each probe of values as the statement is read under its WHERE, the query's and, in a branch of a CASE or
+/// an IF ([`crate::mysql_shape::Plan::plain`]), what holds of a row that takes it: which of its columns that proves
+/// never NULL, and in a branch its FROM with the outer joins inner whose null-extended rows take no such branch.
+fn read_tests(plan: &mut crate::mysql_shape::Plan, definitions: &crate::mysql_nulls::Views, host: &Host, dialect: &SessionDialect) -> Lazy<()> {
     let mut pending = false;
-    for (at, _) in &plan.plain {
-        let (at, probe) = (*at, &mut plan.probes[*at]);
-        for (narrow, sql) in std::iter::once((true, &mut probe.sql)).chain(probe.wider.iter_mut().map(|sql| (false, sql))) {
-            let Some(Statement::Query(q)) = parse(dialect, sql).ok().and_then(|mut read| read.pop()) else { continue };
-            if narrow {
-                match crate::implied::columns(&q, host) {
-                    Some(checked) => plan.never_null.extend(crate::mysql_nulls::tested_by(&q, definitions, &checked).into_iter().map(|column| (at, column))),
-                    None => pending = true,
-                }
+    for at in 0..plan.tested.len() {
+        let branch = plan.plain.iter().any(|(given, _)| *given == at);
+        if !branch && plan.tested[at].is_none() {
+            continue;
+        }
+        if let Some(q) = read_under(plan, at, &plan.probes[at].sql, dialect) {
+            match crate::implied::columns(&q, host) {
+                Some(checked) => plan.never_null.extend(crate::mysql_nulls::tested_by(&q, definitions, &checked).into_iter().map(|column| (at, column))),
+                None => pending = true,
             }
+        }
+        let probe = &mut plan.probes[at];
+        for sql in std::iter::once(&mut probe.sql).chain(probe.wider.as_mut()).filter(|_| branch) {
+            let Some(Statement::Query(q)) = parse(dialect, sql).ok().and_then(|mut read| read.pop()) else { continue };
             if let Some(reduced) = crate::mysql_nulls::reduce(&q, definitions) {
                 *sql = reduced.to_string();
             }

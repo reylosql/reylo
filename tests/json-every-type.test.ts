@@ -253,7 +253,7 @@ const MYSQL: Cases = {
 };
 
 /** Values a statement computes, each by the row of the docs page it stands for. */
-const MYSQL_COMPUTED: Readonly<Record<string, string>> = { more: "num > 1", missing: "num is null", among: "num in (1, 42)", between_: "num between 1 and 50", liked: "vc like 'a%'", there: "exists (select 1 from every y where y.n = every.n)", never: "not (num = 1)", both_: "num > 1 and big > 1", yes: "true", either_: "if(num > 1, num = 42, false)", holds: "json_contains(doc_any, '1')", valid: "is_uuid(vc)", most: "max(num) over ()", kept: "coalesce(num, 0)",  ratio: "price / 3", doubled: "num * 2", year_: "year(day)", least_: "least(num, 5)", later: "greatest(at3, at0)", shown_: "coalesce(vc, 'none')", now_: "timestamp('2026-10-20 10:00:00.5')" };
+const MYSQL_COMPUTED: Readonly<Record<string, string>> = { more: "num > 1", missing: "num is null", among: "num in (1, 42)", between_: "num between 1 and 50", liked: "vc like 'a%'", there: "exists (select 1 from every y where y.n = every.n)", never: "not (num = 1)", both_: "num > 1 and big > 1", yes: "true", either_: "if(num > 1, num = 42, false)", holds: "json_contains(doc_any, '1')", valid: "is_uuid(vc)", most: "max(num) over ()", kept: "coalesce(num, 0)",  ratio: "price / 3", doubled: "num * 2", year_: "year(day)", least_: "least(num, 5)", later: "greatest(at3, at0)", month_: "month(day)", picked: "case when n > 0 then tags end", shown_: "coalesce(vc, 'none')", now_: "timestamp('2026-10-20 10:00:00.5')" };
 
 test("MySQL: every type on its docs page is inside JSON what it is as a column, its value and its inferred type, on mysql2 and mariadb", { skip: mysqlLive, timeout: 120_000 }, async () => {
   covers("mysql", MYSQL);
@@ -289,6 +289,9 @@ test("MySQL: every type on its docs page is inside JSON what it is as a column, 
         // Beside an aggregate MySQL reads a value from a temporary table, and writes a truth value as its integer.
         grouped: { sql: `select ${each}, json_object('doc', ${values}, 'rows', count(*)) as docs from every group by n order by n\n`, places: { grouped: { type: (row) => fieldsOf(fieldsOf(row.docs!).doc!), value: (row) => row.docs.doc } } },
       }, {}, clients);
+      // Through a derived table MySQL merges into the query, which a window function's it doesn't.
+      const merged = computed.filter(([, value]) => !value.includes("over ("));
+      await compare(root, merged.map(([name]) => name), { merged: { sql: `select ${merged.map(([name]) => `x.${name}`).join(", ")}, json_object(${merged.map(([name]) => `'${name}', x.${name}`).join(", ")}) as doc from (select n, ${merged.map(([name, value]) => `${value} as ${name}`).join(", ")} from every) x order by x.n\n`, places: { derived: field("doc") } } }, {}, clients);
     }
   } finally {
     await mariadb.end();

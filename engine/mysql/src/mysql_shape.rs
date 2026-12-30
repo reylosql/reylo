@@ -333,12 +333,6 @@ fn references(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
             out.push(parts.iter().map(|p| p.value.clone()).collect());
             true
         }
-        Expr::Value(_) => true,
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => references(inner, out),
-        Expr::BinaryOp { left, right, .. } => {
-            let left = references(left, out);
-            references(right, out) && left
-        }
         Expr::Function(f) if f.over.is_none() && f.filter.is_none() && f.within_group.is_empty() => match &f.args {
             FunctionArguments::None => true,
             FunctionArguments::List(list) => {
@@ -353,7 +347,8 @@ fn references(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
             }
             FunctionArguments::Subquery(_) => false,
         },
-        _ => false,
+        Expr::Function(_) | Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => false,
+        _ => crate::mysql::operands(e).is_some_and(|operands| operands.into_iter().fold(true, |whole, x| references(x, out) && whole)),
     }
 }
 
@@ -361,13 +356,8 @@ fn references(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
 fn contains_subquery(e: &Expr) -> bool {
     match e {
         Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => true,
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => contains_subquery(inner),
-        Expr::BinaryOp { left, right, .. } => contains_subquery(left) || contains_subquery(right),
         Expr::Function(f) => args(f).is_some_and(|a| a.iter().any(|x| contains_subquery(x))),
-        Expr::Case { operand, conditions, else_result, .. } => {
-            operand.as_deref().is_some_and(contains_subquery) || conditions.iter().any(|c| contains_subquery(&c.condition) || contains_subquery(&c.result)) || else_result.as_deref().is_some_and(contains_subquery)
-        }
-        _ => false,
+        _ => crate::mysql::operands(e).is_some_and(|operands| operands.into_iter().any(contains_subquery)),
     }
 }
 
@@ -1954,17 +1944,8 @@ pub(crate) fn aggregates_in(text: &str) -> (usize, bool) {
 fn subqueries<'e>(e: &'e Expr, out: &mut Vec<&'e Query>) {
     match e {
         Expr::Subquery(q) => out.push(q),
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => subqueries(inner, out),
-        Expr::BinaryOp { left, right, .. } => {
-            subqueries(left, out);
-            subqueries(right, out);
-        }
-        Expr::Function(f) => {
-            for arg in args(f).unwrap_or_default() {
-                subqueries(arg, out);
-            }
-        }
-        _ => {}
+        Expr::Function(f) => args(f).unwrap_or_default().into_iter().for_each(|arg| subqueries(arg, out)),
+        _ => crate::mysql::operands(e).unwrap_or_default().into_iter().for_each(|x| subqueries(x, out)),
     }
 }
 
@@ -1972,9 +1953,7 @@ fn subqueries<'e>(e: &'e Expr, out: &mut Vec<&'e Query>) {
 fn calls_window(e: &Expr) -> bool {
     match e {
         Expr::Function(f) => f.over.is_some() || args(f).is_some_and(|a| a.into_iter().any(calls_window)),
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => calls_window(inner),
-        Expr::BinaryOp { left, right, .. } => calls_window(left) || calls_window(right),
-        _ => false,
+        _ => crate::mysql::operands(e).is_some_and(|operands| operands.into_iter().any(calls_window)),
     }
 }
 
