@@ -155,7 +155,7 @@ fn query() -> String {
             user("c.oid")
         ),
         // A user's operators and casts, which the trust check reads.
-        format!("select {} from pg_catalog.pg_operator o where o.oid operator(pg_catalog.>=) {USER}", line("o", &[named("regoperator", "o.oid"), named("regprocedure", "o.oprcode::pg_catalog.oid")])),
+        format!("select {} from pg_catalog.pg_operator o where o.oid operator(pg_catalog.>=) {USER}", line("o", &[named("regoperator", "o.oid"), named("regprocedure", "o.oprcode::pg_catalog.oid"), named("regoperator", "o.oprnegate::pg_catalog.oid")])),
         // Enum labels, and a user's collations with whether each is deterministic: a key's equality
         // and a CHECK's narrowing read it.
         format!("select {} from pg_catalog.pg_enum e", line("e", &[ty("e.enumtypid"), out("float4", "e.enumsortorder"), txt("e.enumlabel")])),

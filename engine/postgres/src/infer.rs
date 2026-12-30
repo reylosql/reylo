@@ -801,7 +801,8 @@ pub struct Trusted {
     pub otherwise: Expr,
 }
 
-/// Whether a call of `name` over these operands resolves to the built-in ([`Trust::resolves`]).
+/// Whether a call of `name` over these operands resolves to the built-in ([`Trust::resolves`]), or to a
+/// comparison of an extension's that is NULL only for a NULL as well ([`crate::resolution::Overloads::is_total`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Check {
     kind: Kind,
@@ -842,7 +843,7 @@ impl Check {
                 Arg::Of(e) => typed(resolve(e, leaves).type_oid),
             })
             .collect();
-        overloads.0.resolve(self.kind, &self.name, &operands)
+        overloads.0.resolve(self.kind, &self.name, &operands).or_else(|| overloads.0.is_total(self.kind, &self.name, &operands).then_some(Some(oid::BOOL)))
     }
 
     fn reads_leaf(&self) -> bool {
@@ -4101,7 +4102,10 @@ impl Reader<'_> {
     /// where a comparison is and none decides it, so non-null where `x` and every item are.
     fn in_list(&mut self, a: &protobuf::AExpr) -> Expr {
         let (Some(op), Some(left), Some(NodeEnum::List(list))) = (builtin_name(&a.name), a.lexpr.as_deref(), a.rexpr.as_deref().and_then(|r| r.node.as_ref())) else { return Expr::Unknown };
-        if list.items.is_empty() || !matches!(op.as_str(), "=" | "<>") || self.trust.checked(&op) {
+        let row = |n: &Node| matches!(n.node, Some(NodeEnum::RowExpr(_)));
+        let rows = row(left) || list.items.iter().any(row);
+        let shadowed = self.trust.checked(&op);
+        if list.items.is_empty() || !matches!(op.as_str(), "=" | "<>") || (shadowed && (rows || self.dialect != Dialect::Postgres)) {
             return Expr::Unknown;
         }
         let mut operands = self.compared(left);
@@ -4111,20 +4115,41 @@ impl Reader<'_> {
         let read = Expr::Every(operands, Ty::Is(oid::BOOL));
         // Postgres converts the items to the common type of `x` and them, compared with `x` as it
         // is ([`Conversion`]); a row compares field by field.
-        let row = |n: &Node| matches!(n.node, Some(NodeEnum::RowExpr(_)));
-        if row(left) || list.items.iter().any(row) {
+        if rows {
             return read;
         }
         let nodes: Vec<&Node> = [left].into_iter().chain(&list.items).collect();
-        self.converted(read, &nodes, |at| if at == 0 { Role::Beside } else { Role::Converted })
+        let read = self.converted(read, &nodes, |at| if at == 0 { Role::Beside } else { Role::Converted });
+        if !shadowed {
+            return read;
+        }
+        // The common type is that of `x` or of one of the items, so `x` is compared with a value of it.
+        let compared: Vec<Expr> = nodes.iter().map(|item| self.shadowed_comparison(&op, left, item)).collect();
+        Expr::Every([read].into_iter().chain(compared).collect(), Ty::Is(oid::BOOL))
+    }
+
+    /// `l op r` of a comparison a user also defined.
+    fn shadowed_comparison(&mut self, op: &str, l: &Node, r: &Node) -> Expr {
+        let operands = vec![self.read(l), self.read(r)];
+        self.shadowed_call(Kind::Infix, op, &[l, r], operands, Claim::Every(None, Ty::Is(oid::BOOL)))
     }
 
     /// `x BETWEEN a AND b` is `x >= a AND x <= b`, its `NOT` form `x < a OR x > b`, and the
     /// `SYMMETRIC` forms the same both ways round: non-null where all three are.
     fn between(&mut self, a: &protobuf::AExpr) -> Expr {
         let (Some(left), Some(NodeEnum::List(list))) = (a.lexpr.as_deref(), a.rexpr.as_deref().and_then(|r| r.node.as_ref())) else { return Expr::Unknown };
-        if list.items.len() != 2 || ["<", ">", "<=", ">="].iter().any(|o| self.trust.checked(o)) {
+        if list.items.len() != 2 {
             return Expr::Unknown;
+        }
+        if ["<", ">", "<=", ">="].iter().any(|o| self.trust.checked(o)) {
+            let row = |n: &Node| matches!(n.node, Some(NodeEnum::RowExpr(_)));
+            if row(left) || list.items.iter().any(row) || self.dialect != Dialect::Postgres {
+                return Expr::Unknown;
+            }
+            let inside = [protobuf::AExprKind::AexprBetween as i32, protobuf::AExprKind::AexprBetweenSym as i32].contains(&a.kind);
+            let ops = if inside { [">=", "<="] } else { ["<", ">"] };
+            let compared = ops.iter().flat_map(|op| list.items.iter().map(move |bound| (op, bound))).map(|(op, bound)| self.shadowed_comparison(op, left, bound)).collect();
+            return Expr::Every(compared, Ty::Is(oid::BOOL));
         }
         let mut operands = self.compared(left);
         for item in &list.items {
