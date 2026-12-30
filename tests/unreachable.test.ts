@@ -167,9 +167,13 @@ test("what the database or the files answer stays a 1", async () => {
     const run = await reylo(root, args, env);
     assert.equal(run.status, 1, `${args.join(" ")}: ${run.out}`);
   }
-  // No database was tried: there's no URL, or it names no database Reylo migrates.
+  // No database was tried: there's no URL, it names no database Reylo migrates, or the build is offline by choice.
   for (const url of ["", "redis://127.0.0.1/0"]) {
     const run = await reylo(project(), ["migrate", "status"], { DATABASE_URL: url });
+    assert.equal(run.status, 1, run.out);
+  }
+  for (const generator of [["generate:typescript", "src", "--out", "src/queries.ts"], ["generate:rust-sqlx", "src", "--out", "src/queries.rs"]]) {
+    const run = await reylo(project(), generator, { ...env, REYLO_OFFLINE: "1" });
     assert.equal(run.status, 1, run.out);
   }
 });
