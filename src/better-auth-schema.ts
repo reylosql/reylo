@@ -3,6 +3,7 @@
 // and Reylo Migrate finds what changed.
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { BetterAuthOptions } from "better-auth";
 import type { DBAdapterSchemaCreation } from "better-auth/adapters";
@@ -14,8 +15,8 @@ const TYPES = { postgres: ["postgres", "Postgres"], mysql: ["mysql", "Mysql"], s
 
 export async function schemaFile(database: Database, auth: BetterAuthOptions, file = "reylo/auth.sql"): Promise<DBAdapterSchemaCreation> {
   const code = await schemaOf(database, auth);
-  // No code says that the file is up to date.
-  const same = (await readFile(file, "utf8").catch(() => "")) === code;
+  // No code says that the file is up to date. A relative path is under the command's own --cwd, which this is never told, so the file there can't be read.
+  const same = isAbsolute(file) && (await readFile(file, "utf8").catch(() => "")) === code;
   return { path: file, code: same ? "" : code, overwrite: true };
 }
 

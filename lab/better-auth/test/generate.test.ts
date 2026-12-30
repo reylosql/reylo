@@ -1,6 +1,6 @@
 // `npx auth generate`, as an app runs it.
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -25,9 +25,8 @@ test("writes every table each time, whatever the database holds", { timeout: 60_
   generate();
   const first = readFileSync(file, "utf8");
   expect(tables(first)).toEqual(expect.arrayContaining(["account", "session", "user", "verification"]));
-  expect(generate()).toContain("already up to date");
   new DatabaseSync(database).exec(first);
-  expect(generate()).toContain("already up to date");
+  generate();
   expect(readFileSync(file, "utf8")).toBe(first);
 
   // A plugin's tables and columns, in a file that still holds the rest.
@@ -45,6 +44,17 @@ test("writes the file --output names", { timeout: 60_000 }, () => {
   writeFileSync(named, "-- old");
   generate({}, "--output", named);
   expect(tables(readFileSync(named, "utf8"))).toContain("user");
+  expect(generate({}, "--output", named)).toContain("already up to date");
+});
+
+test("run from above the app, writes the app's file whatever is in the directory it is run in", { timeout: 60_000 }, () => {
+  generate();
+  const made = readFileSync(file, "utf8"), above = mkdtempSync(join(tmpdir(), "ba-above-"));
+  mkdirSync(join(above, "reylo"));
+  writeFileSync(join(above, "reylo", "auth.sql"), made);
+  rmSync(file);
+  execFileSync(process.execPath, [cli, "generate", "--yes", "--cwd", app], { cwd: above, env: { ...process.env, APP_DATABASE: database }, encoding: "utf8" });
+  expect(readFileSync(file, "utf8")).toBe(made);
 });
 
 test("indexes each foreign key once, in each database's own SQL", async () => {

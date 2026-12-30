@@ -18,7 +18,7 @@ import { readSqlFile } from "./sql-text.ts";
 import { dirname, join, relative, sep } from "node:path";
 import { anyEngine, MissingEngine, REYLO_VERSION, type Engine } from "./engine.ts";
 import { projectFileReader, type DeployFiles } from "./migrate-host.ts";
-import { projectMarkers, resolveProject } from "./project.ts";
+import { projectMarkers, resolveProject, urlParts } from "./project.ts";
 import type { Migration } from "./migrate.ts";
 import { canonical, normalized } from "./migration-text.ts";
 
@@ -170,16 +170,18 @@ async function projectEngine(): Promise<Pick<Engine, "call"> | MissingEngine> {
 }
 
 /**
- * The refusal of a `schema.sql` beside a `migrate.schema` that doesn't name it, as every migration
- * command refuses it (`declared` in engine/cli/src/lib.rs), since no migration would make its tables.
- * A bundle runs none of the key's commands, as a deploy runs none: it holds no schema to check, and
- * the lock's checksum of it is held by the commands of development and CI.
+ * The refusal of a `schema.sql` beside a `migrate.schema` that doesn't read it, as every migration
+ * command refuses it, since no migration would make its tables: the rule and the words of
+ * `unread_schema` in engine/native/src/project.rs. A bundle runs none of the key's commands, as a
+ * deploy runs none: it holds no schema to check, and the lock's checksum of it is held by the
+ * commands of development and CI.
  */
 function declaredBeside({ root, file, schemaDeclared }: { root: string; file: string | undefined; schemaDeclared: string | undefined }, schemaPath: string): string | undefined {
   if (schemaDeclared === undefined || !existsSync(schemaPath)) return undefined;
   const shown = (p: string) => relative(root, p).split(sep).join("/"), schema = shown(schemaPath), settings = file === undefined ? ".reylo.yaml" : shown(file);
-  // The rule and the words of `unread_schema` in engine/native/src/project.rs.
-  if (schemaDeclared.split(/[\s"'`()<>;|&]+/).some((word) => word.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "") === schema)) return undefined;
+  const parts = urlParts(schemaDeclared), end = "[\\s\"'`()<>;|&=]", reads = new RegExp(`(?:^|${end})(?:\\./)*${RegExp.escape(schema)}(?:$|${end})`);
+  // A command left open is refused as the setting is read.
+  if (!Array.isArray(parts) || parts.some((part) => "command" in part && reads.test(part.command.replaceAll("\\", "/")))) return undefined;
   return `${settings} sets migrate.schema, which doesn't name ${schema}: add that path to its command, delete the file, or take migrate.schema out of ${settings}`;
 }
 

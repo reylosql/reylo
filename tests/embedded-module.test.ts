@@ -319,6 +319,13 @@ test("a schema migrate.schema declares runs none of its commands in a bundle, an
   writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./dev.sqlite\nmigrate:\n  schema: $(cat reylo/auth.sql reylo/schema.sql)\n");
   assert.deepEqual(await names(root), ["init.sql"]);
   assert.ok(!(await embeddedModule(root)).code.includes('"schema"'), "no schema to check");
+  // As the engine's test of the same rule has them (engine/native/src/project.rs).
+  const refused = async (schema: string) => {
+    writeFileSync(join(root, ".reylo.yaml"), `direct_url: file:./dev.sqlite\nmigrate:\n  schema: ${schema}\n`);
+    return (await projectMigrations(root)).error;
+  };
+  for (const named of ["$(cat schema/a.sql reylo/schema.sql)", "$(cat ./reylo/schema.sql && cat schema/a.sql)", "$(cat 'reylo/schema.sql'; cat schema/a.sql)"]) assert.equal(await refused(named), undefined, named);
+  for (const other of ["$(cat schema/a.sql)", "$(cat old/reylo/schema.sql)", "$(cat ../reylo/schema.sql)", "$(cat reylo/schema.sql.bak)", '"-- moved from reylo/schema.sql\\n$(cat schema/a.sql)"']) assert.equal(await refused(other), error, other);
 });
 
 test("no module reads reylo's placeholder with `in`, on which webpack and Rspack fail a production build", () => {

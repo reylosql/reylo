@@ -484,7 +484,7 @@ function fileVariables(files: string[], read: (path: string) => Record<string, s
  * `direct_url` cut into its text and its `$(command)`s. A command ends at the `)` that balances
  * its `$(`, outside quotes, as in a shell. A `$(` left open is the offset it opens at.
  */
-function urlParts(written: string): UrlPart[] | { open: number } {
+export function urlParts(written: string): UrlPart[] | { open: number } {
   const parts: UrlPart[] = [];
   let text = "";
   for (let i = 0; i < written.length; ) {
