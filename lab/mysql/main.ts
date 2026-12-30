@@ -55,8 +55,8 @@ const l2: void = await db.run(insert, { name: "eve", email: null });
 // The server flags `u.id` nullable next to a correlated aggregate subquery; the engine prepares
 // the statement without the subqueries and takes NOT NULL from there. `count(*)` in an ungrouped
 // subquery is one row and never null; `max` is null over no rows, and an INT a temporary table may
-// widen to a BIGINT, a BigInt either way. Inside a document MySQL writes the TINYINT(1) as the number.
-type ExpectedNested = { id: number; posts: { id: number; title: string; tag: string | null }[]; meta: { email: string | null; flag: number }; n_posts: bigint; last_post: bigint | null };
+// widen to a BIGINT, a BigInt either way. Inside a document the TINYINT(1) is the boolean its column is.
+type ExpectedNested = { id: number; posts: { id: number; title: string; tag: string | null }[]; meta: { email: string | null; flag: boolean }; n_posts: bigint; last_post: bigint | null };
 const m: ExpectedNested = null! as NestedRow;
 const n: NestedRow = null! as ExpectedNested;
 const o: ExpectedNested | null = await db.run(nested, { id: 1 });
