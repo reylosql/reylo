@@ -46,6 +46,7 @@
     "mssqlWriteDocument",
     "mssqlWriteNumber",
     "mssqlWriteWhole",
+    "mssqlWrittenTimeReader",
     "mysqlBitWriter",
     "mysqlReadBigInteger",
     "mysqlReadBytes",

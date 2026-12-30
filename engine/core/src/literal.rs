@@ -127,13 +127,15 @@ pub fn canonical_number(text: &str) -> Option<String> {
 /// a fraction past its scale, a number past its bits), and for a kind no constant is written as. A
 /// float holds them only at 64 bits, where every client reads the value the server prints; a
 /// boolean holds them only where they are fewer than both. `true` and `false` in an integer are 1
-/// and 0, as MySQL and SQLite hold them.
+/// and 0, as MySQL and SQLite hold them. An integer of one width or another, which is the wider one
+/// too, is listed as that.
 pub fn narrow(ty: &Type, literals: &[Literal]) -> Option<Type> {
     if literals.is_empty() {
         return None;
     }
     let (base, known) = match &ty.kind {
         Kind::Enum(e) | Kind::Literal(e) => (&*e.ty, Some(&e.values)),
+        Kind::Union(u) if ty.label.is_none() => (widest(&u.members).unwrap_or(ty), None),
         _ => (ty, None),
     };
     let (mut values, mut seen) = (Vec::new(), HashSet::new());
@@ -179,6 +181,13 @@ pub fn narrow(ty: &Type, literals: &[Literal]) -> Option<Type> {
     Some(Type { kind: EnumType { ty: Box::new(base.clone()), values }.into_kind(), label, comment: ty.comment.clone().filter(|_| known.is_some()), title: ty.title.clone().filter(|_| known.is_some()), ext: ty.ext.clone().filter(|_| known.is_some()) })
 }
 
+/// The widest of integers that are all signed, or all not.
+fn widest(members: &[Type]) -> Option<&Type> {
+    let integer = |t: &Type| if let Kind::Integer(i) = &t.kind { Some((i.bits, i.unsigned)) } else { None };
+    let (_, unsigned) = integer(members.first()?)?;
+    members.iter().all(|t| integer(t).is_some_and(|(_, u)| u == unsigned)).then(|| members.iter().max_by_key(|t| integer(t)))?
+}
+
 /// The largest whole number a double holds beside every one below it, 2^53 - 1: a client that reads
 /// JSON's numbers as doubles refuses one past it.
 const EXACT: i128 = (1 << 53) - 1;
@@ -193,7 +202,7 @@ pub fn narrow_inside(ty: &Type, literals: &[Literal]) -> Option<Type> {
         return Some(Type::null());
     }
     let narrowed = narrow(ty, literals)?;
-    let kept = match &ty.base().kind {
+    let kept = match narrowed.base().kind {
         Kind::Decimal(_) => false,
         Kind::Integer(_) => narrowed.list()?.texts().all(|n| n.parse::<i128>().is_ok_and(|n| n.abs() <= EXACT)),
         _ => true,
@@ -315,6 +324,13 @@ mod tests {
         assert!(narrow(&int4, &[number("-2147483648")]).is_some());
         let uint8 = Type::new(Kind::Integer(IntegerType { bits: Some(8), unsigned: true, ..IntegerType::default() }));
         assert_eq!((narrow(&uint8, &[number("255")]).is_some(), narrow(&uint8, &[number("-1")])), (true, None));
+
+        // An integer of either of two widths holds them as one of the wider, which one of the narrower is too.
+        let int8 = Type::new(Kind::Integer(IntegerType { bits: Some(64), ..IntegerType::default() })).named("int8");
+        let either = Type::union(vec![int4.clone(), int8.clone()]);
+        assert_eq!(narrow(&either, &[number("1")]), narrow(&int8, &[number("1")]));
+        assert_eq!(narrow_inside(&either, &[number("9007199254740992")]), None);
+        assert_eq!(narrow(&Type::union(vec![int4.clone(), Type::string()]), &[number("1")]), None);
 
         let numeric = Type::decimal(DecimalType::default()).named("numeric");
         assert_eq!(serde_json::to_value(narrow(&numeric, &[number("1.50"), number("2")]).unwrap()).unwrap()["values"], serde_json::json!([{"value": "1.5"}, {"value": "2"}]));

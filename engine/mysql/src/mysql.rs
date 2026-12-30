@@ -3669,10 +3669,9 @@ fn resolve(shape: &Shape, leaves: &Leaves, inside: bool) -> (Type, bool) {
         // An object of any keys: a struct of no fields beside them, each value in one slot.
         Shape::Record { values, non_null, .. } => (crate::shape::record(child(values)), *non_null),
         Shape::Column { probe, index } => match outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index)) {
-            Some(c) if plan.booleans.contains(&(*probe, *index)) => (narrowed(Type::boolean(), *probe, *index), flagged(c)),
+            Some(c) if plan.truths.contains(&(*probe, *index)) => (narrowed(Type::boolean(), *probe, *index), flagged(c)),
             // A BIT's bytes or its digits, written as a BIT's bytes ([`computed_bit`]).
             Some(c) if computed_bit(c, Some(views)) && !plan.extremes.contains(&(*probe, *index)) => (Type::unknown(), flagged(c)),
-            // A truth value is an integer to the server, so no other type is in doubt.
             Some(c) => {
                 let at = |of: &[Vec<Option<Type>>]| of.get(*probe).and_then(|l| l.get(*index)).cloned().flatten();
                 let ty = at(labels).unwrap_or_else(|| unflagged(c, defined_type(c, Some(views), None), Some(views)));
@@ -3705,12 +3704,8 @@ fn resolve(shape: &Shape, leaves: &Leaves, inside: bool) -> (Type, bool) {
                 // column), which a document holds as a null, unless the JSON Schema a CHECK holds
                 // it to refuses null; at the top it is the column's value.
                 let non_null = (flagged(c) || found.is_some_and(|f| f.certain)) && !(inside && may_be_json_null(&ty));
-                if plan.either.contains(&(*probe, *index)) && crate::mysql_types::has_integer(&ty) {
-                    (Type::union(vec![Type::boolean(), ty]), non_null)
-                } else {
-                    // Last, over all the value may be: a `true` that may be written as 1 is no constant.
-                    (narrowed(ty, *probe, *index), non_null)
-                }
+                // Last, over all the value may be.
+                (narrowed(ty, *probe, *index), non_null)
             }
             None => (Type::unknown(), false),
         },
@@ -5838,10 +5833,10 @@ pub(crate) mod tests {
         assert_eq!(types("select :day + interval 1 day as c, addtime(:t, '1') as d", &[10, 11], &[10, 11]), "string | date | datetime | time unknown");
         assert_eq!(types("select created + interval :n day as c from users", &[10], &[8]), "date");
         assert_eq!(types("select adddate(created, :n) as c, addtime(:t, '1') as d from users", &[10, 11], &[8, 11]), "string | date | datetime | time unknown");
-        // A bit operation is a number or a string of bytes by what it is given, and a form the
-        // walk does not read may be anything.
+        // A bit operation is a number or a string of bytes by what it is given, and a test is a truth
+        // value whatever that is.
         assert_eq!(types("select ~:a as c, :b | 1 as d, bit_count(:c) as e, id | 1 as f from users", &[253, 8, 8, 8], &[253, 8, 253]), "unknown unknown unknown bigint");
-        assert_eq!(types("select :a member of ('[1]') as c, substring(name, 1, :n) as d, ceil(:x) as e from users", &[8, 253, 8], &[8, 8, 5]), "unknown varchar bigint | double | decimal");
+        assert_eq!(types("select :a member of ('[1]') as c, substring(name, 1, :n) as d, ceil(:x) as e from users", &[8, 253, 8], &[8, 8, 5]), "boolean varchar bigint | double | decimal");
         // A user variable holds a value of any type.
         assert_eq!(types("select @n := coalesce(@n, 0) + 1 as c, id, @@max_join_size as d, @`q` as e from users", &[8, 3, 8, 251], &[]), "unknown int bigint unknown");
         assert_eq!(types("select d.c, 'a@b' as e from (select @n as c) d", &[8, 253], &[]), "unknown varchar('a@b')");
@@ -5937,7 +5932,7 @@ pub(crate) mod tests {
         assert_eq!(types(sql, (0..18).map(|_| truth()).collect()), truths.join(" "));
         // A literal number is no truth value, whatever its width, nor is what computes with one.
         let sql = "select 1 as c, 5 as c, case when a then 1 else 0 end as c, if(a, 1, a = b) as c, (a = b) + 0 as c, max(a = b) as c from users";
-        assert_eq!(types(sql, vec![column(8, 2, "", ""), column(8, 2, "", ""), column(8, 2, "", ""), column(8, 2, "", ""), column(8, 3, "", ""), column(8, 1, "", "")]), ["bigint | int"; 6].join(" "));
+        assert_eq!(types(sql, vec![column(8, 2, "", ""), column(8, 2, "", ""), column(8, 2, "", ""), column(8, 2, "", ""), column(8, 3, "", ""), column(8, 1, "", "")]), "bigint(1) bigint(5) bigint(1 | 0) bigint | int bigint | int bigint | int");
         // Every arm of a union, a NULL among them; a wildcard leaves every position unknown.
         assert_eq!(types("select a = b as c from users union select null", vec![truth()]), "boolean");
         assert_eq!(types("select a = b as c from users union select 5", vec![column(8, 2, "", "")]), "bigint | int");

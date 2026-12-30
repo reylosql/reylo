@@ -491,11 +491,6 @@ pub(crate) fn widened(ty: &Type, string: bool) -> Option<Type> {
 
 pub(crate) use reylo_engine_core::shape::{content, document};
 
-/// Whether a type is a whole number, or a union one of whose members is.
-pub(crate) fn has_integer(ty: &Type) -> bool {
-    ty.members().iter().any(|m| matches!(m.kind, Kind::Integer(_)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
