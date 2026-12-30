@@ -4464,7 +4464,8 @@
               "name": "min",
               "type": {
                 "kind": "integer",
-                "bits": 32
+                "bits": 32,
+                "label": "int"
               }
             }
           ],
@@ -4719,7 +4720,8 @@
               "name": "limit",
               "type": {
                 "kind": "integer",
-                "bits": 32
+                "bits": 32,
+                "label": "int"
               }
             }
           ],
@@ -4790,7 +4792,8 @@
               "name": "id",
               "type": {
                 "kind": "integer",
-                "bits": 32
+                "bits": 32,
+                "label": "int"
               }
             }
           ],
@@ -4875,7 +4878,8 @@
               "name": "id",
               "type": {
                 "kind": "integer",
-                "bits": 32
+                "bits": 32,
+                "label": "int"
               }
             }
           ],
@@ -5069,7 +5073,8 @@
               "name": "user_id",
               "type": {
                 "kind": "integer",
-                "bits": 32
+                "bits": 32,
+                "label": "int"
               }
             }
           ],
@@ -5102,7 +5107,8 @@
               "name": "user_id",
               "type": {
                 "kind": "integer",
-                "bits": 32
+                "bits": 32,
+                "label": "int"
               },
               "nullable": true
             }
@@ -5160,7 +5166,8 @@
               "name": "id",
               "type": {
                 "kind": "integer",
-                "bits": 32
+                "bits": 32,
+                "label": "int"
               }
             }
           ],
@@ -5542,7 +5549,8 @@
               "name": "user_id",
               "type": {
                 "kind": "integer",
-                "bits": 32
+                "bits": 32,
+                "label": "int"
               }
             }
           ],
@@ -5826,14 +5834,17 @@
               "name": "after",
               "type": {
                 "kind": "integer",
-                "bits": 32
+                "bits": 32,
+                "label": "int"
               }
             },
             {
               "name": "n",
               "type": {
                 "kind": "integer",
-                "bits": 32
+                "bits": 64,
+                "unsigned": true,
+                "label": "bigint"
               }
             }
           ],
@@ -5855,7 +5866,7 @@
           }
         },
         "rust": {
-          "params": "Query { after: i32, n: i32 }",
+          "params": "Query { after: i32, n: u64 }",
           "returns": "Vec<{ name: String }>"
         }
       }
@@ -6095,7 +6106,8 @@
               "name": "user_id",
               "type": {
                 "kind": "integer",
-                "bits": 32
+                "bits": 32,
+                "label": "int"
               }
             }
           ],
@@ -6575,7 +6587,8 @@
               "name": "id",
               "type": {
                 "kind": "integer",
-                "bits": 32
+                "bits": 32,
+                "label": "int"
               }
             }
           ],

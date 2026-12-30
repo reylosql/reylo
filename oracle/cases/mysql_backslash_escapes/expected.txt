@@ -1,17 +1,17 @@
-backquoted_backslash.sql: at_most_one (id: int32) -> { a\: int, name: varchar(≤40) }
-block_comment_unnested.sql: at_most_one (x: int32) -> { id: int }
-dash_with_space.sql: at_most_one (a: int32) -> { id: int }
-dash_with_tab.sql: at_most_one (a: int32) -> { id: int }
-dash_without_space.sql: at_most_one (a: int32, b: int32) -> { id: int }
-double_quoted_doubled.sql: at_most_one (id: int32) -> { id: int }
-double_quoted_escape.sql: many (id: int32) -> { id: int }
-escaped_backslash.sql: at_most_one (x: int32) -> { id: int }
-escaped_backslash_twice.sql: many (x: int32) -> { id: int }
-escaped_in_comment_and_string.sql: at_most_one (id: int32) -> { id: int }
-escaped_json_key.sql: at_most_one (id: int32) -> { o: json { it's: int32, say "hi": string } }
-escaped_like.sql: at_most_one (id: int32) -> { id: int }
-escaped_newline.sql: at_most_one (id: int32) -> { s: varchar('a\nb'), n: bigint, t: varchar('\t\u{0}\u{1a}\\%\\_'), id: int }
-escaped_quote.sql: many (id: int32) -> { id: int }
+backquoted_backslash.sql: at_most_one (id: int) -> { a\: int, name: varchar(≤40) }
+block_comment_unnested.sql: at_most_one (x: int) -> { id: int }
+dash_with_space.sql: at_most_one (a: int) -> { id: int }
+dash_with_tab.sql: at_most_one (a: int) -> { id: int }
+dash_without_space.sql: at_most_one (a: bigint, b: bigint) -> { id: int }
+double_quoted_doubled.sql: at_most_one (id: int) -> { id: int }
+double_quoted_escape.sql: many (id: int) -> { id: int }
+escaped_backslash.sql: at_most_one (x: int) -> { id: int }
+escaped_backslash_twice.sql: many (x: int) -> { id: int }
+escaped_in_comment_and_string.sql: at_most_one (id: int) -> { id: int }
+escaped_json_key.sql: at_most_one (id: int) -> { o: json { it's: int32, say "hi": string } }
+escaped_like.sql: at_most_one (id: int) -> { id: int }
+escaped_newline.sql: at_most_one (id: int) -> { s: varchar('a\nb'), n: bigint, t: varchar('\t\u{0}\u{1a}\\%\\_'), id: int }
+escaped_quote.sql: many (id: int) -> { id: int }
 escaped_quote_key.sql: at_most_one () -> { id: int, name: varchar(≤40) }
-hash_comment.sql: at_most_one (id: int32) -> { id: int }
-hash_comment_lines.sql: at_most_one (id: int32) -> { id: int }
+hash_comment.sql: at_most_one (id: int) -> { id: int }
+hash_comment_lines.sql: at_most_one (id: int) -> { id: int }

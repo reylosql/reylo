@@ -1,4 +1,4 @@
-aggregates.sql: one (lim: int32) -> { ks: json ('open' | 'closed')[]?, m: json { *: 'open' | 'closed' }?, mx: text?, o: json { a: (('pro' | 'free')[])? } }
+aggregates.sql: one (lim: int) -> { ks: json ('open' | 'closed')[]?, m: json { *: 'open' | 'closed' }?, mx: text?, o: json { a: (('pro' | 'free')[])? } }
 alias_levels.sql: many () -> { o: json { k: any }? }
 alias_levels2.sql: many () -> { v: json { x: { k: any }? } }
 alias_levels3.sql: many () -> { v: json { x: ({ k: 'open' | 'closed' })? } }
@@ -22,7 +22,7 @@ json_null.sql: many () -> { j: json string?, u: text, o: json { j: string??, u: 
 json_table.sql: many () -> { o: json { k: any, j: string? }, k: text? }
 keyword_names.sql: many () -> { r: text('r'), e: text('e'), ty: text('t'), q: text('q'), i: text('i'), o: json { r: 'r', e: 'e' } }
 lateral.sql: many () -> { o: json { k: any, l: int32 }, k: text? }
-level0_read_in_level2.sql: many (m: int32) -> { o: json { y: ({ k: 'open' | 'closed' })?, n: int64 } }
+level0_read_in_level2.sql: many (m: bigint) -> { o: json { y: ({ k: 'open' | 'closed' })?, n: int64 } }
 natural_joins.sql: many () -> { k: text?, o: json { k: any } }
 natural_left.sql: many () -> { k: text('open' | 'closed'), o: json { k: 'open' | 'closed' } }
 nested_join.sql: many () -> { k: text?, o: json { k: any } }

@@ -55,9 +55,11 @@ export const writeValue: Write = (v, name) => (typeof v === "number" && !Number.
 /**
  * A whole number of an integer parameter, as a BigInt: mysql2 binds a number as a DOUBLE, which
  * MySQL refuses for a LIMIT, and once a statement has run with one in an integer's place reads
- * later digits through it, rounding a BIGINT past 2^53. A fraction stays the DOUBLE it is.
+ * later digits through it, rounding a BIGINT past 2^53. So is a string of digits, which an adapter that
+ * writes values into the statement would quote: a LIMIT refuses one, and arithmetic reads it as a
+ * DOUBLE. A fraction stays the DOUBLE it is.
  */
-export const writeInteger: Write = (v, name, bound) => (Number.isInteger(v) ? BigInt(v) : writeValue(v, name, bound));
+export const writeInteger: Write = (v, name, bound) => (/^-?\d+$/.test(v as string) ? BigInt(v as string) : writeValue(v, name, bound));
 
 /** A JSON value as its text. One the statement takes no NULL for is given null here, which is JSON's null. */
 export const writeDocument: Write = (v, name) => (v === undefined ? refuse(name, "is missing, and the statement takes no null for it.") : (writeJson(v, "mysql", (why) => refuse(name, why)) ?? null));

@@ -15,10 +15,10 @@ pairs_unknown_branch.sql: many () -> { val: varchar(≤10)? }
 perks_base.sql: many () -> { perk: varchar(≤10)? }
 perks_tier.sql: many () -> { perk: varchar(≤10) }
 select_join.sql: many () -> { name: varchar(≤20), org: varchar(≤20)? }
-select_or.sql: many (id: int32) -> { name: varchar(≤20)? }
+select_or.sql: many (id: int) -> { name: varchar(≤20)? }
 select_param.sql: many (kind: varchar) -> { name: varchar(≤20)?, secret: varchar(≤20)?, user_id: int? }
 select_refresh.sql: many () -> { user_id: int, name: varchar(≤20)? }
-select_service.sql: many (org_id: int32) -> { id: int, name: varchar(≤20), secret: varchar(≤20) }
+select_service.sql: many (org_id: int) -> { id: int, name: varchar(≤20), secret: varchar(≤20) }
 select_user.sql: many () -> { name: varchar(≤20)?, user_id: int }
 self_join.sql: many () -> { name: varchar(≤20)? }
 view.sql: many () -> { name: varchar? }
