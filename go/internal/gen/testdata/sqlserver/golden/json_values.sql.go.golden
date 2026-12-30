@@ -26,7 +26,7 @@ type JSONValuesRow struct {
 type JSONValuesDoc struct {
 	Balance json.Number  `json:"balance"`
 	Wallet  *json.Number `json:"wallet,omitzero"`
-	Score   *JSONFloat   `json:"score,omitzero"`
+	Score   *float64     `json:"score,omitzero"`
 	Avatar  *string      `json:"avatar,omitzero"`
 	SeenAt  *time.Time   `json:"seen_at,omitzero"`
 }

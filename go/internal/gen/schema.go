@@ -194,10 +194,10 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 			// A number that may be an integer or a float, as SQLite writes an INTEGER column's: as written.
 			m.file.imports["encoding/json"] = true
 			return "json.Number", nil
-		case number.kind == "number" && nonFinite(other):
-			// A float beside the text of its NaN and infinities, as Postgres writes one.
-			m.pkg.uses["JSONFloat"] = true
-			return "JSONFloat", nil
+		case number.kind == "number" && nonFinite(other) && m.pkg.dialect != "sqlite":
+			// A float beside the text of its NaN and infinities, as Postgres writes one. SQLite writes none, so
+			// there it is a schema's own number or text.
+			return m.jsonFloat(), nil
 		}
 	}
 	if len(members) != 1 {
@@ -232,9 +232,12 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 		case "double":
 			return "float64", nil
 		}
-		// A number of no stated range, which may be past float64's, as SQLite writes an infinity.
-		m.pkg.uses["JSONFloat"] = true
-		return "JSONFloat", nil
+		if m.pkg.dialect == "sqlite" {
+			// Which writes an infinity as a number past float64's range.
+			return m.jsonFloat(), nil
+		}
+		// JSON has no NaN and no infinity, and encoding/json writes neither from a float64.
+		return "float64", nil
 	case "string":
 		if plain {
 			return "string", nil
@@ -430,4 +433,15 @@ func schemaInteger(n schemaNode) string {
 		return "json.Number"
 	}
 	return "JSONInt"
+}
+
+// jsonFloat is the type of a float inside a document that may be more than a JSON number: Postgres writes a NaN
+// and an infinity there as text, and SQLite an infinity as a number past float64's range.
+func (m *mapper) jsonFloat() string {
+	if m.pkg.dialect == "sqlite" {
+		m.pkg.uses["sqliteFloat"] = true
+	} else {
+		m.pkg.uses["JSONFloat"] = true
+	}
+	return "JSONFloat"
 }
