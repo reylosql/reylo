@@ -3,6 +3,7 @@
 
 use crate::cardinality::RelationQuery;
 use crate::host::{as_bool, as_strings, as_u32};
+use reylo_engine_core::limits::tick;
 use reylo_engine_core::types::{
     ArrayType, Bounds, BytesType, Coordinates, DateTimeType, DateType, DecimalType, DurationType, Field, FloatType, GeometryModel, GeometrySubtype, GeometryType, InstantType, IntegerType, Kind, MapType, Slot, RangeType, Size, StringType, TimeType, Type, XmlType, MAX_CODE_POINT, MICROSECOND,
 };
@@ -734,9 +735,7 @@ pub fn with_typmod(t: &PgType, ty: Type, typmod: i32) -> Type {
             let scale = ((packed & 0x7ff) ^ 0x400) - 0x400;
             Type { kind: Kind::Decimal(DecimalType { precision: Some(precision), min_scale: Some(scale), max_scale: Some(scale), nan: true, ..DecimalType::default() }), ..ty }
         }
-        (true, "time" | "timetz", Kind::Time(time)) if typmod <= 6 => Type { kind: Kind::Time(TimeType { tick: Some(tick(typmod)), ..time }), ..ty },
-        (true, "timestamp", Kind::DateTime(dt)) if typmod <= 6 => Type { kind: Kind::DateTime(DateTimeType { tick: Some(tick(typmod)), bounds: to_tick(dt.bounds, typmod), ..dt }), ..ty },
-        (true, "timestamptz", Kind::Instant(instant)) if typmod <= 6 => Type { kind: Kind::Instant(InstantType { tick: Some(tick(typmod)), bounds: to_tick(instant.bounds, typmod), ..instant }), ..ty },
+        (true, "time" | "timetz" | "timestamp" | "timestamptz", kind) if typmod <= 6 => Type { kind, ..ty }.with_digits(typmod as u32),
         (true, "interval", Kind::Duration(duration)) => Type { kind: Kind::Duration(interval(duration, typmod)), ..ty },
         (true, "bit", Kind::Array(array)) => Type { kind: Kind::Array(ArrayType { size: Some(Size::exact(typmod as u64)), ..array }), ..ty },
         (true, "varbit", Kind::Array(array)) => Type { kind: Kind::Array(ArrayType { size: Some(Size { max: Some(typmod as u64), ..Size::default() }), ..array }), ..ty },
@@ -776,28 +775,6 @@ pub fn with_typmod(t: &PgType, ty: Type, typmod: i32) -> Type {
     }
 }
 
-/// The smallest step of a time of `digits` fractional digits, in lowest terms: `"1/1000"` for 3,
-/// `"1"` for none.
-fn tick(digits: i32) -> String {
-    match digits {
-        0 => "1".to_string(),
-        d => format!("1/{}", 10u64.pow(d as u32)),
-    }
-}
-
-/// A timestamp's bounds at `digits` fractional digits: the latest value's fraction cut to them.
-fn to_tick(bounds: Bounds, digits: i32) -> Bounds {
-    let cut = |v: String| match v.split_once('.') {
-        Some((whole, fraction)) => {
-            let zone = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
-            let kept = &fraction[..(digits as usize).min(fraction.len() - zone.len())];
-            if kept.is_empty() { format!("{whole}{zone}") } else { format!("{whole}.{kept}{zone}") }
-        }
-        None => v,
-    };
-    Bounds { max: bounds.max.map(cut), ..bounds }
-}
-
 /// An interval under its fields and precision: `year`, `month` and `year to month` keep months
 /// alone, `day` months and days, `hour` and `day to hour` whole hours, a range ending in `minute`
 /// whole minutes, and one ending in `second(p)`, or `interval(p)`, p fractional digits. Postgres
@@ -824,7 +801,7 @@ fn interval(duration: DurationType, typmod: i32) -> DurationType {
         }
         let fraction = "775808"[..precision as usize].trim_end_matches('0');
         let seconds = if fraction.is_empty() { "54".to_string() } else { format!("54.{fraction}") };
-        return narrowed(format!("{WHOLE_HOURS}{seconds}S"), Some(tick(precision)));
+        return narrowed(format!("{WHOLE_HOURS}{seconds}S"), Some(tick(precision as u32)));
     }
     if range & MINUTE != 0 {
         return narrowed(WHOLE_HOURS.into(), Some("60".into()));

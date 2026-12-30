@@ -72,6 +72,24 @@ test("SQLite: a cast is SQLite's own, a date's to TEXT, JSON's through json(), a
     assert.deepEqual({ ...(await on(db).run(short.query, { s: "abc", x: -Infinity })) }, { s: "abc", x: -Infinity });
     await assert.rejects(async () => on(db).run(short.query, { s: "abc", x: NaN }), /Parameter "x" is real, a number other than NaN; got NaN/);
     assert.deepEqual({ ...(await on(db).run(short.query, { s: "abc", x: 1.25 })) }, { s: "abc", x: 2.5 });
+    // A NUMERIC takes a number of either kind, and no text, of which SQLite's CAST reads the digits it begins with.
+    const number = await built(root, url, "number", "select :n::numeric as n, typeof(:n::numeric) as t");
+    for (const [n, t] of [[1.5, "real"], [7n, "integer"]] as const) assert.deepEqual({ ...(await on(db).run(number.query, { n })) }, { n: Number(n), t });
+    const price = await built(root, url, "price", "select r.price from :rows::rows(price decimal(10,2) not null) as r");
+    assert.deepEqual(plain(await on(db).run(price.query, { rows: [{ price: 1.5 }] })), [{ price: 1.5 }]);
+    for (const text of ["abc", "10:05:20", "12345678901234567890.123", "1.50"]) {
+      await assert.rejects(async () => on(db).run(number.query, { n: text }), /Parameter "n" is numeric; got "/);
+      await assert.rejects(async () => on(db).run(price.query, { rows: [{ price: text }] }), /"price" is decimal\(10,2\); got "/);
+    }
+    // Beside a column that holds any kind of value, the cast is the parameter's type.
+    db.exec("create table priced (id integer primary key, price numeric); insert into priced (price) values (1.5), (3)");
+    const least = await built(root, url, "least", "select id from priced where (:v::numeric is null or price >= :v) order by id");
+    assert.deepEqual(plain(await on(db).run(least.query, { v: 2 })), [{ id: 2 }]);
+    await assert.rejects(async () => on(db).run(least.query, { v: "2" }), /Parameter "v" is numeric; got "2"/);
+    // Written straight to its column, a member is bound as it is, and the column keeps what it can't convert.
+    const kept = await built(root, url, "kept", "insert into priced :rows::rows(id integer not null, price numeric)");
+    await on(db).run(kept.query, { rows: [{ id: 9, price: "abc" }] });
+    assert.deepEqual({ ...db.prepare("select price from priced where id = 9").get() }, { price: "abc" });
     await assert.rejects(built(root, url, "flag", "select :b::boolean as b"), /SQLite has no boolean type/);
   } finally {
     db.close();
@@ -128,6 +146,26 @@ test("MySQL: a cast is MySQL's own, LIMIT and a text cast take the bare placehol
     assert.deepEqual({ ...rounded }, { at: "2026-10-21 00:00:00.000" });
     const fine = await built(root, url.href, "fine", "select :at::datetime(3) as at, :micro::datetime as micro, :t::time as t");
     assert.deepEqual({ ...(await on(db).run(fine.query, { at: "2026-10-20 23:59:59.9996", micro: "2026-10-20T23:59:59.9999996", t: "23:59:59.9" })) }, { at: "2026-10-20T23:59:59.999", micro: "2026-10-20T23:59:59.999999", t: "23:59:59" });
+    // Text with no date is a time of day, where MySQL would read 10:05:20 as the date 2010-05-20.
+    const clock = await built(root, url.href, "clock", "select cast(:t::time as char) as t, cast(:u::time(1) as char) as u");
+    for (const [t, u, at, late] of [["10:05:20", "10:00:00.67", "10:05:20", "10:00:00.6"], ["01:01:01", "-838:59:59", "01:01:01", "-838:59:59.0"]]) assert.deepEqual({ ...(await on(db).run(clock.query, { t, u })) }, { t: at, u: late });
+    // The parameter is what its cast writes, where MySQL's prepare says a DATETIME of a TIME.
+    assert.match(fine.code, /"kind":"duration","max":"PT838H59M59S","tick":"1","label":"time"/);
+    // So is a structured parameter's member, which JSON_TABLE would round, with no digits written as a column of its type has none.
+    const member = await built(root, url.href, "member", "select r.at, r.whole, r.t from :rows::rows(at datetime(3) not null, whole datetime not null, t time(1) not null, n decimal(5,2) not null) as r");
+    const late = { at: "2026-10-20 23:59:59.9996", whole: "2026-10-20 23:59:59.6", t: "23:59:59.96", n: "1.50" };
+    assert.deepEqual(plain(await on(db).run(member.query, { rows: [late] })), [{ at: "2026-10-20T23:59:59.999", whole: "2026-10-20T23:59:59", t: "23:59:59.9" }]);
+    await assert.rejects(async () => on(db).run(member.query, { rows: [{ ...late, n: 1.005 }] }), /"n" is decimal\(5,2\), which keeps 2 digits after the point, so 1\.005 would be rounded/);
+    // A use with no cast holds every value of the cast's type, so the parameter is that type.
+    for (const [cast, column, v] of [["decimal(10,2)", "amount", "2.50"], ["datetime(3)", "at", "2026-10-02 10:00:00"], ["timestamp(0)", "at", "2026-10-02 10:00:00"]] as const) {
+      const twice = await built(root, url.href, `twice_${column}_${cast.length}`, `select id, ${column} > :v::${cast} as above from events where ${column} >= :v order by id`);
+      assert.deepEqual(plain(await on(db).run(twice.query, { v })), [{ id: 2n, above: false }, { id: 3n, above: true }], cast);
+    }
+    // One written to a column of fewer digits isn't: the cast would be held to the column's.
+    await assert.rejects(built(root, url.href, "narrower", "update events set amount = :v where amount <> :v::decimal(14,4)"), /The parameter :v is decimal\(14,4\) here and decimal\(10,2\) at its first use/);
+    // A bare decimal is a whole number, as MySQL reads one.
+    const digitless = await built(root, url.href, "digitless", "select :n::numeric as n");
+    await assert.rejects(async () => on(db).run(digitless.query, { n: 1.5 }), /"n" is numeric, which keeps 0 digits after the point/);
     // A fraction with no seconds before it is no time's, whatever the cast keeps.
     await assert.rejects(async () => on(db).run(fine.query, { at: "2026-10-20 23:59:59", micro: "2026-10-20.5", t: "23:59" }), /Parameter "micro" is datetime, as text like/);
     await assert.rejects(async () => on(db).run(fine.query, { at: "2026-10-20 23:59:59", micro: "2026-10-20", t: "23:59.5" }), /Parameter "t" is time, as text like "19:06:48"/);
@@ -193,6 +231,10 @@ test("MySQL: a window frame's bound, NTILE's argument and the offset of LAG and 
     const range = await built(root, url.href, "range", "select id, count(*) over (order by n range between :k::numeric preceding and current row) as c from t order by id");
     assert.equal(range.text, "select id, count(*) over (order by n range between ? preceding and current row) as c from t order by id");
     assert.deepEqual(plain(await on(db).run(range.query, { k: 10 })).map((r) => Object.values(r).map(String)), [["1", "1"], ["2", "2"], ["3", "2"]]);
+    // Held to the type written there too, where nothing casts it.
+    const near = await built(root, url.href, "near", "select id, count(*) over (order by n range between :k::decimal(4,2) preceding and current row) as c from t order by id");
+    assert.deepEqual(plain(await on(db).run(near.query, { k: 10 })).map((r) => Object.values(r).map(String)), [["1", "1"], ["2", "2"], ["3", "2"]]);
+    await assert.rejects(async () => on(db).run(near.query, { k: 1.005 }), /Parameter "k" is decimal\(4,2\), which keeps 2 digits after the point/);
     await assert.rejects(built(root, url.href, "tiles", "select ntile(:k::text) over (order by id) from t"), /NTILE's argument and the offset of LAG and LEAD take an integer/);
   } finally {
     await closeSessions();

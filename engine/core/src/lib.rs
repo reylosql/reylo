@@ -29,6 +29,7 @@ pub mod host;
 pub mod kept;
 pub mod lex;
 pub mod lexical;
+pub mod limits;
 pub mod literal;
 pub mod pattern;
 #[cfg(feature = "reading")]

@@ -6,6 +6,7 @@
 //! `smalldatetime` one of tick 60, `datetimeoffset` a zoned date and time of offsets alone, and
 //! `hierarchyid`, `sql_variant` and the spatial types opaque.
 
+use reylo_engine_core::limits::tick;
 use reylo_engine_core::types::{BytesType, Bounds, DateTimeType, DecimalType, Kind, Size, SizeUnit, StringType, TimeType, Type, XmlType, ZonedDateTimeType};
 
 /// What a describe says of a type: the name with its arguments as the server writes it
@@ -83,15 +84,6 @@ pub fn of(d: &Described) -> Type {
 /// The type's name without its arguments, lowercased: `decimal` of `decimal(10,2)`.
 pub fn base_name(name: &str) -> String {
     name.split('(').next().unwrap_or(name).trim().to_ascii_lowercase()
-}
-
-/// The smallest step of a time with `scale` digits after the second, in lowest terms.
-fn tick(scale: u32) -> String {
-    if scale == 0 {
-        "1".into()
-    } else {
-        format!("1/{}", 10u64.pow(scale.min(9)))
-    }
 }
 
 fn money(precision: u32, min: &str, max: &str) -> Type {
