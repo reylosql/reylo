@@ -1,242 +1,304 @@
-//! A query's items on tokio-postgres: which types it reads and binds (plain scalars, arrays, JSON and
-//! enums), and the functions `.run()` and `.stream()` are made of. The fields' types are the ones
-//! sqlx's queries have; only how a value is read and bound differs, which reylo's wrappers do
-//! (`reylo::__private::tokio`), so no enum or struct needs an impl of its own.
+//! A query's items on tokio-postgres. Reylo reads and writes every value itself there, by the codecs its
+//! row values go through on sqlx (`reylo::__private::PgBinary` and `PgWrite`), so what differs is the type
+//! each value is named by: a built-in one's id, which every database shares, declares a parameter, and any
+//! other is left to the server, which gives it the type the analysis read.
 
-use crate::types::{Leaf, Shape, Types};
+use crate::types::{bare, unquoted, Leaf, Shape, Types};
 use proc_macro2::{Ident, Literal, TokenStream as TokenStream2};
-use quote::{format_ident, quote};
+use quote::quote;
 use reylo_engine_core::types::{Kind, Type};
 
-/// The name of the type `t` in `tokio_postgres::types::Type`, for the types queries on tokio-postgres
-/// take, none for any other.
-fn constant(t: &Type) -> Option<&'static str> {
-    Some(match (t.label.as_deref(), &t.kind) {
-        (Some("bool"), _) | (None, Kind::Boolean(_)) => "BOOL",
-        (Some("int2"), _) => "INT2",
-        (Some("int4"), _) => "INT4",
-        (Some("int8"), _) => "INT8",
-        (None, Kind::Integer(i)) => match i.bits {
-            Some(16) => "INT2",
-            Some(32) => "INT4",
-            Some(64) => "INT8",
+/// A built-in type's id and its array's, by the name the analysis gives it, which names any other type with
+/// its schema.
+fn ids(name: &str) -> Option<(u32, u32)> {
+    Some(match name {
+        "bool" => (16, 1000),
+        "bytea" => (17, 1001),
+        "char" => (18, 1002),
+        "name" => (19, 1003),
+        "int8" => (20, 1016),
+        "int2" => (21, 1005),
+        "int2vector" => (22, 1006),
+        "int4" => (23, 1007),
+        "regproc" => (24, 1008),
+        "text" => (25, 1009),
+        "oid" => (26, 1028),
+        "tid" => (27, 1010),
+        "xid" => (28, 1011),
+        "cid" => (29, 1012),
+        "oidvector" => (30, 1013),
+        "json" => (114, 199),
+        "xml" => (142, 143),
+        "point" => (600, 1017),
+        "lseg" => (601, 1018),
+        "path" => (602, 1019),
+        "box" => (603, 1020),
+        "polygon" => (604, 1027),
+        "line" => (628, 629),
+        "cidr" => (650, 651),
+        "float4" => (700, 1021),
+        "float8" => (701, 1022),
+        "circle" => (718, 719),
+        "macaddr8" => (774, 775),
+        "money" => (790, 791),
+        "macaddr" => (829, 1040),
+        "inet" => (869, 1041),
+        "bpchar" => (1042, 1014),
+        "varchar" => (1043, 1015),
+        "date" => (1082, 1182),
+        "time" => (1083, 1183),
+        "timestamp" => (1114, 1115),
+        "timestamptz" => (1184, 1185),
+        "interval" => (1186, 1187),
+        "timetz" => (1266, 1270),
+        "bit" => (1560, 1561),
+        "varbit" => (1562, 1563),
+        "numeric" => (1700, 1231),
+        "refcursor" => (1790, 2201),
+        "regprocedure" => (2202, 2207),
+        "regoper" => (2203, 2208),
+        "regoperator" => (2204, 2209),
+        "regclass" => (2205, 2210),
+        "regtype" => (2206, 2211),
+        "record" => (2249, 2287),
+        "void" => (2278, 0),
+        "uuid" => (2950, 2951),
+        "txid_snapshot" => (2970, 2949),
+        "pg_lsn" => (3220, 3221),
+        "tsvector" => (3614, 3643),
+        "tsquery" => (3615, 3645),
+        "regconfig" => (3734, 3735),
+        "regdictionary" => (3769, 3770),
+        "jsonb" => (3802, 3807),
+        "int4range" => (3904, 3905),
+        "numrange" => (3906, 3907),
+        "tsrange" => (3908, 3909),
+        "tstzrange" => (3910, 3911),
+        "daterange" => (3912, 3913),
+        "int8range" => (3926, 3927),
+        "jsonpath" => (4072, 4073),
+        "regnamespace" => (4089, 4090),
+        "regrole" => (4096, 4097),
+        "regcollation" => (4191, 4192),
+        "int4multirange" => (4451, 6150),
+        "nummultirange" => (4532, 6151),
+        "tsmultirange" => (4533, 6152),
+        "tstzmultirange" => (4534, 6153),
+        "datemultirange" => (4535, 6155),
+        "int8multirange" => (4536, 6157),
+        "pg_snapshot" => (5038, 5039),
+        "xid8" => (5069, 271),
+        "regdatabase" => (8326, 8327),
+        _ => return None,
+    })
+}
+
+/// The name of a type the analysis gives none, a value the statement computes.
+fn unnamed(t: &Type) -> Option<&'static str> {
+    Some(match &t.kind {
+        Kind::Boolean(_) => "bool",
+        Kind::Integer(i) => match i.bits {
+            Some(16) => "int2",
+            Some(32) => "int4",
+            Some(64) => "int8",
             _ => return None,
         },
-        (Some("float4"), _) => "FLOAT4",
-        (Some("float8"), _) => "FLOAT8",
-        (Some("text"), _) | (None, Kind::String(_)) => "TEXT",
-        (Some("varchar"), _) => "VARCHAR",
-        (Some("bpchar"), _) => "BPCHAR",
-        (Some("name"), _) => "NAME",
-        (Some("bytea"), _) | (None, Kind::Bytes(_)) => "BYTEA",
-        (Some("uuid"), _) => "UUID",
-        (Some("json"), _) => "JSON",
-        (Some("jsonb"), _) | (None, Kind::Json(_)) => "JSONB",
+        Kind::String(_) => "text",
+        Kind::Bytes(_) => "bytea",
+        Kind::Json(_) => "jsonb",
+        // A row the statement builds, and a structured parameter, which is bound as its JSON text.
+        Kind::Struct(_) => "record",
         _ => return None,
     })
 }
 
 impl Types {
-    /// What a parameter of `t` is declared as on tokio-postgres: its own type, by an id every
-    /// database shares, or for an enum type, whose id no other database has, what leaves the type to
-    /// the server. None for a type no query on tokio-postgres reads or binds yet.
-    pub(crate) fn tokio_type(&self, t: &Type) -> Option<TokenStream2> {
-        let named = |name: &str| {
-            let name = format_ident!("{name}");
-            quote!(::reylo::__private::tokio::Type::#name)
-        };
-        let t = &*self.based(t);
-        if self.is_postgres_enum(t) {
-            return Some(named("UNKNOWN"));
-        }
+    /// A type's name in SQL, and whether it is an array of the type of that name.
+    fn sql_name(&self, t: &Type) -> Option<(String, bool)> {
         match &t.kind {
-            Kind::Array(a) if self.plain_array(t) => {
-                let element = &*self.based(&a.element.ty);
-                if self.is_postgres_enum(element) {
-                    return Some(quote!(::reylo::__private::tokio::unknown_array()));
-                }
-                let name = match &element.kind {
-                    Kind::Array(_) => None,
-                    Kind::Enum(e) | Kind::Literal(e) => constant(&e.ty),
-                    _ => constant(element),
-                };
-                name.map(|name| named(&format!("{name}_ARRAY")))
-            }
-            Kind::Array(_) => None,
-            // A list of values, as a CHECK's: its values' own type.
-            Kind::Enum(e) | Kind::Literal(e) => constant(&Type { label: e.ty.label.clone().or_else(|| t.label.clone()), ..(*e.ty).clone() }).map(named),
-            _ => constant(t).map(named),
+            Kind::Array(a) if self.plain_array(t) => self.sql_name(&a.element.ty).map(|(name, _)| (name, true)),
+            Kind::Enum(e) | Kind::Literal(e) if t.label.is_none() => self.sql_name(&e.ty),
+            _ => t.label.clone().or_else(|| unnamed(t).map(String::from)).map(|name| (name, false)),
         }
     }
 
-    /// The error for a type no query on tokio-postgres reads or binds yet.
-    pub(crate) fn no_tokio(&self, t: &Type, label: &str) -> syn::Error {
-        let what = t.label.clone().unwrap_or_else(|| t.short());
-        let name = label.strip_prefix(':').unwrap_or(label);
-        syn::Error::new(self.span(), format!("{label} is {what}, which Reylo doesn't run on tokio-postgres yet: cast it in the statement, as `{name}::text`, or run the query on sqlx"))
+    /// `reylo::__private::PgType` of `t`, which a parameter of it is declared and written as, and a row
+    /// value's field: a domain is a type of its own, which only its database knows.
+    pub(crate) fn pg_type(&self, t: &Type) -> syn::Result<TokenStream2> {
+        if t.label.is_none() && (matches!(&t.kind, Kind::Struct(_)) || matches!(&t.kind, Kind::Array(a) if matches!(a.element.ty.kind, Kind::Struct(_)) && a.element.ty.label.is_none())) {
+            return Ok(quote!(::reylo::__private::PgType::of(25)));
+        }
+        let (name, array) = self.sql_name(t).ok_or_else(|| self.unnamed(t))?;
+        Ok(pg_type(&name, array))
+    }
+
+    /// `reylo::__private::tokio::Column` of the column `name` of `t`: what the row is held to before it is
+    /// read. A column arrives as its domain's base type.
+    pub(crate) fn tokio_column(&self, name: &str, t: &Type) -> syn::Result<TokenStream2> {
+        let based = self.based(t);
+        let based = match &based.kind {
+            Kind::Array(a) if self.plain_array(&based) => {
+                let element = self.based(&a.element.ty).into_owned();
+                let mut array = a.clone();
+                array.element.ty = Box::new(element).into();
+                std::borrow::Cow::Owned(Type { kind: Kind::Array(array), ..(*based).clone() })
+            }
+            _ => based,
+        };
+        let (sql, array) = self.sql_name(&based).ok_or_else(|| self.unnamed(t))?;
+        let ty = pg_type(&sql, array);
+        let sql = unquoted(bare(&sql));
+        Ok(quote!(::reylo::__private::tokio::Column { name: #name, ty: #ty, sql: #sql, array: #array }))
+    }
+
+    fn unnamed(&self, t: &Type) -> syn::Error {
+        syn::Error::new(self.span(), format!("a value of {} has no type a query on tokio-postgres names: cast it in the statement to the one it holds", t.short()))
+    }
+
+    /// The writer of a JSON parameter or field of `t`, or of its elements: `jsonb`'s form has a version first.
+    pub(crate) fn json_writer(&self, t: &Type) -> TokenStream2 {
+        let based = self.based(t);
+        match &based.kind {
+            Kind::Array(a) if self.plain_array(&based) => self.json_writer(&a.element.ty),
+            _ if based.label.as_deref() == Some("json") => quote!(::reylo::__private::PgJson),
+            _ => quote!(::reylo::__private::PgJsonb),
+        }
+    }
+}
+
+fn pg_type(name: &str, array: bool) -> TokenStream2 {
+    let id = Literal::u32_unsuffixed;
+    match ids(name) {
+        Some((element, own)) if array => {
+            let (own, element) = (id(own), id(element));
+            quote!(::reylo::__private::PgType::array(#own, #element))
+        }
+        Some((own, _)) => {
+            let own = id(own);
+            quote!(::reylo::__private::PgType::of(#own))
+        }
+        None => quote!(::reylo::__private::PgType::OTHER),
     }
 }
 
 impl Shape {
-    /// The type the driver decodes a column of this shape into, and `v`, a value of it, as the
-    /// field's own.
-    pub(crate) fn tokio_read(&self, v: TokenStream2) -> (TokenStream2, TokenStream2) {
-        match self {
-            Shape::Leaf { ty, enumeration: Some(_), .. } => (quote!(::reylo::__private::tokio::Label<#ty>), quote!(#v.0)),
-            Shape::Leaf { ty, .. } => (ty.clone(), v),
-            Shape::Option(s) => {
-                let (ty, inner) = s.tokio_read(quote!(v));
-                let same = inner.to_string() == "v";
-                (quote!(::core::option::Option<#ty>), if same { v } else { quote!(#v.map(|v| #inner)) })
-            }
-            Shape::Vec(s) => {
-                let (ty, inner) = s.tokio_read(quote!(v));
-                let same = inner.to_string() == "v";
-                (quote!(::reylo::__private::tokio::Array<#ty>), if same { quote!(#v.0) } else { quote!(#v.0.into_iter().map(|v| #inner).collect::<::std::vec::Vec<_>>()) })
-            }
-        }
-    }
-
-    /// The value the driver binds for the field `v` refers to, or none where it is that field itself.
-    pub(crate) fn tokio_bound(&self, v: TokenStream2) -> Option<TokenStream2> {
-        let label = self.enumeration().is_some();
-        if !label && !matches!(self.innermost().1, Leaf::Json(Some(_))) {
-            return None;
-        }
-        Some(self.encode_leaves(v, &|_, _, v| if label { quote!(::reylo::__private::tokio::Label(*#v)) } else { quote!(::reylo::__private::tokio::JsonArg(&(#v).0)) }))
-    }
-}
-
-/// A parameter as a query on tokio-postgres binds it: the field itself or a value made from it, and
-/// the type it is declared as.
-pub(crate) struct Bound {
-    pub value: Option<TokenStream2>,
-    pub declared: TokenStream2,
-}
-
-/// One statement's items on tokio-postgres.
-pub(crate) struct Items {
-    /// `let` a value for each parameter that needs one, and `args`, the parameters in order.
-    args: TokenStream2,
-    /// The row's decoder, and the body of `.run()` over `db`.
-    pub decode: TokenStream2,
-    pub run: TokenStream2,
-    many: bool,
-}
-
-/// The items, from each column's `let` (`reads`), the row's fields (`values`), and each placeholder's
-/// field and how it is bound (`order`).
-pub(crate) fn items(cardinality: Option<&str>, reads: &[TokenStream2], values: &[TokenStream2], order: &[(Ident, Bound)]) -> Items {
-    let mut lets = Vec::new();
-    let mut args = Vec::new();
-    for (i, (field, bound)) in order.iter().enumerate() {
-        let declared = &bound.declared;
-        let value = match &bound.value {
-            None => quote!(&self.#field),
-            Some(value) => {
-                let local = format_ident!("__arg_{}", Literal::usize_unsuffixed(i).to_string());
-                lets.push(quote!(let #local = #value;));
-                quote!(&#local)
-            }
+    /// `let` the column at `index` as the value of its field.
+    pub(crate) fn tokio_read(&self, local: &Ident, index: &Literal) -> TokenStream2 {
+        let (inner, read) = match self {
+            Shape::Option(inner) => (&**inner, quote!(read_opt)),
+            inner => (inner, quote!(read)),
         };
-        args.push(quote!((#value as &(dyn ::reylo::tokio_postgres::types::ToSql + ::core::marker::Sync), #declared)));
-    }
-    let args = quote!(#(#lets)* let args: ::std::vec::Vec<::reylo::__private::tokio::Arg<'_>> = ::std::vec![#(#args),*];);
-    if reads.is_empty() {
-        return Items { run: quote!(#args ::reylo::__private::tokio::affected(db, SQL, args).await), args, decode: quote!(), many: false };
-    }
-    let decode = quote! {
-        #[allow(clippy::useless_conversion)]
-        fn __reylo_decode_tokio(row: &::reylo::__private::tokio::Row) -> ::core::result::Result<Row, ::reylo::Error> {
-            #(#reads)*
-            ::core::result::Result::Ok(Row { #(#values,)* })
+        let (ty, value) = inner.pg_binary(quote!(v));
+        // A row value's fields are read by the names the row's own type gives them.
+        let read = match inner.innermost() {
+            (row, Leaf::Composite) => {
+                let read = if matches!(self, Shape::Option(_)) { quote!(read_row_opt) } else { quote!(read_row) };
+                quote!(places.#read::<#ty>(row, #index, &<#row>::__REYLO_FIELDS)?)
+            }
+            _ => quote!(places.#read::<#ty>(row, #index)?),
+        };
+        let field = self.ty();
+        match (value.to_string() == "v", self) {
+            (true, _) => quote!(let #local: #field = #read;),
+            (false, Shape::Option(_)) => quote!(let #local: #field = #read.map(|v| #value);),
+            (false, _) => quote!(let #local: #field = { let v = #read; #value };),
         }
-    };
-    let (run, many) = match cardinality {
-        Some("one") => (quote!(__reylo_decode_tokio(&::reylo::__private::tokio::exactly_one(db, SQL, args).await?)), false),
-        Some("at_most_one") => (quote!(::reylo::__private::tokio::at_most_one(db, SQL, args).await?.as_ref().map(__reylo_decode_tokio).transpose()), false),
-        _ => (quote!(::reylo::__private::tokio::many(db, SQL, args, __reylo_decode_tokio).await), true),
-    };
-    Items { run: quote!(#args #run), args, decode, many }
+    }
+
+    /// The value written for the field `v` refers to: the field itself, or its values each in the codec it
+    /// is written by.
+    pub(crate) fn tokio_write(&self, v: TokenStream2, json: &TokenStream2) -> TokenStream2 {
+        if self.written_as_is() {
+            return v;
+        }
+        self.encode_leaves(v, &|leaf, _, v| match leaf {
+            Leaf::Via(codec) => {
+                let wrapper = codec.wrapper();
+                quote!(#wrapper((#v).to_vec()))
+            }
+            Leaf::Json(_) => quote!(#json(#v)),
+            Leaf::Codec { ctor, .. } => quote!(#ctor(::core::clone::Clone::clone(#v))),
+            Leaf::Structured { .. } => quote!(::reylo::__private::json_text(#v)),
+            _ if self.enumeration().is_some() => quote!(::reylo::__private::PgBinaryEnum(*#v)),
+            _ => v,
+        })
+    }
+
+    fn written_as_is(&self) -> bool {
+        self.enumeration().is_none() && matches!(self.innermost().1, Leaf::Plain | Leaf::Exact | Leaf::Composite | Leaf::Declared(_))
+    }
 }
 
-impl Items {
-    /// `.run()` and `.stream()`.
-    pub(crate) fn methods(&self, out: &TokenStream2, expression: bool, borrows: bool) -> TokenStream2 {
-        let (run, args) = (&self.run, &self.args);
-        let receiver = if expression { quote!(self) } else { quote!(&self) };
-        let stream = self.many.then(|| {
-            let receiver = if expression { quote!(self) } else { quote!(&'e self) };
-            let outlives = borrows.then(|| quote!('a: 'e,));
+/// What a statement's items on tokio-postgres are made of.
+pub(crate) struct Runs<'a> {
+    /// Each column's name and type.
+    pub columns: &'a [TokenStream2],
+    /// Each column's `let`, and each of the row's fields.
+    pub reads: &'a [TokenStream2],
+    pub values: &'a [TokenStream2],
+    /// A `let` for each value bound, and each argument, in the statement's order.
+    pub made: &'a [TokenStream2],
+    pub args: &'a [TokenStream2],
+    pub cardinality: Option<&'a str>,
+    pub expression: bool,
+    pub borrows: bool,
+}
+
+impl Runs<'_> {
+    /// The row's decoder, and `.run()` and `.stream()`.
+    pub(crate) fn tokens(&self) -> (Option<TokenStream2>, TokenStream2) {
+        let Runs { columns, reads, values, made, args, .. } = self;
+        let sent = quote! {
+            #(#made)*
+            let sent = ::reylo::__private::tokio::Sent { sql: SQL, columns: __REYLO_COLUMNS, args: ::std::vec![#(#args),*] };
+        };
+        let decode = (!columns.is_empty()).then(|| {
             quote! {
-                /// Runs the statement and hands its rows on one at a time, as they arrive.
-                #[allow(dead_code)]
-                pub fn stream<'e, C>(#receiver, db: &'e C) -> ::reylo::__private::tokio::BoxStream<'e, ::core::result::Result<Row, ::reylo::Error>>
-                where
-                    #outlives
-                    C: ::reylo::Connection,
-                {
-                    ::reylo::__private::tokio::stream(async move { #args ::reylo::Connection::rows(db, SQL, args).await }, __reylo_decode_tokio)
+                #[allow(clippy::useless_conversion, clippy::let_unit_value)]
+                fn __reylo_decode(row: &::reylo::__private::tokio::Row, places: &::reylo::__private::tokio::Places) -> ::reylo::__private::tokio::Result<Row> {
+                    #(#reads)*
+                    ::core::result::Result::Ok(Row { #(#values,)* })
                 }
             }
         });
-        quote! {
-            /// Runs the statement on a `tokio_postgres::Client` or `Transaction`, sent whole the first
-            /// time the future is polled.
-            pub async fn run<C>(#receiver, db: &C) -> ::core::result::Result<#out, ::reylo::Error>
+        let decode = quote! {
+            const __REYLO_COLUMNS: &[::reylo::__private::tokio::Column] = &[#(#columns),*];
+            #decode
+        };
+        let receiver = if self.expression { quote!(self) } else { quote!(&self) };
+        let (out, run) = match self.cardinality {
+            _ if columns.is_empty() => (quote!(u64), quote!(::reylo::__private::tokio::affected(db, sent).await)),
+            Some("one") => (quote!(Row), quote!(::reylo::__private::tokio::exactly_one(db, sent, __reylo_decode).await)),
+            Some("at_most_one") => (quote!(::core::option::Option<Row>), quote!(::reylo::__private::tokio::at_most_one(db, sent, __reylo_decode).await)),
+            _ => (quote!(::std::vec::Vec<Row>), quote!(::reylo::__private::tokio::many(db, sent, __reylo_decode).await)),
+        };
+        let many = !columns.is_empty() && !matches!(self.cardinality, Some("one" | "at_most_one"));
+        let stream = many.then(|| {
+            let receiver = if self.expression { quote!(self) } else { quote!(&'e self) };
+            let outlives = self.borrows.then(|| quote!('a: 'e,));
+            quote! {
+                /// Runs the statement and hands its rows on one at a time, as they arrive.
+                #[allow(dead_code)]
+                pub fn stream<'e, C>(#receiver, db: &'e C) -> ::reylo::__private::BoxStream<'e, ::reylo::__private::tokio::Result<Row>>
+                where
+                    #outlives
+                    C: ::reylo::tokio_postgres::Connection,
+                {
+                    ::reylo::__private::tokio::stream(async move { #sent ::reylo::tokio_postgres::Connection::rows(db, sent).await }, __REYLO_COLUMNS, __reylo_decode)
+                }
+            }
+        });
+        let methods = quote! {
+            /// Runs the statement on a `tokio_postgres::Client` or `Transaction`.
+            pub async fn run<C>(#receiver, db: &C) -> ::reylo::__private::tokio::Result<#out>
             where
-                C: ::reylo::Connection,
+                C: ::reylo::tokio_postgres::Connection,
             {
+                #sent
                 #run
             }
             #stream
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::{Dialect, Driver, Options};
-    use proc_macro2::Span;
-    use serde_json::{json, Value};
-
-    fn module(dialect: Dialect, column: Value, param: Value) -> syn::Result<String> {
-        let analysis = json!({ "columns": [{ "name": "c", "type": column, "nullable": true }], "cardinality": "at_most_one", "params": [{ "name": "p", "type": param }], "rewritten": { "sql": "select 1", "order": ["p"] } });
-        let options = Options { driver: Driver::TokioPostgres, uuid: true, ..Options::default() };
-        crate::items(dialect, options, &analysis, Span::call_site()).map(|t| t.to_string().replace(' ', ""))
-    }
-
-    fn text() -> Value {
-        json!({ "kind": "string", "label": "text" })
-    }
-
-    /// Each parameter is declared as its own type, and one whose id no other database has is left to
-    /// the server, so that nothing is looked up before the query is sent.
-    #[test]
-    fn a_parameter_is_declared_without_asking_the_database() {
-        let mood = json!({ "kind": "enum", "label": "public.mood", "type": text(), "values": [{ "value": "ok" }, { "value": "sad" }] });
-        let status = json!({ "kind": "enum", "type": text(), "values": [{ "value": "draft" }, { "value": "live" }] });
-        let array = |label: &str, element: &Value| json!({ "kind": "array", "label": label, "element": { "type": element } });
-        for (param, declared) in [
-            (json!({ "kind": "integer", "bits": 32, "label": "int4" }), "(&self.pas&(dyn::reylo::tokio_postgres::types::ToSql+::core::marker::Sync),::reylo::__private::tokio::Type::INT4)"),
-            (json!({ "kind": "string", "label": "varchar" }), "::reylo::__private::tokio::Type::VARCHAR)"),
-            (array("_text", &text()), "::reylo::__private::tokio::Type::TEXT_ARRAY)"),
-            (mood.clone(), "let__arg_0=::reylo::__private::tokio::Label(*&self.p);"),
-            (mood.clone(), "::reylo::__private::tokio::Type::UNKNOWN)"),
-            (array("public._mood", &mood), "::reylo::__private::tokio::unknown_array())"),
-            (status, "::reylo::__private::tokio::Type::TEXT)"),
-        ] {
-            let module = module(Dialect::Postgres, text(), param).unwrap();
-            assert!(module.contains(declared), "{declared} in {module}");
-            assert!(!module.contains("::reylo::sqlx"), "{module}");
-        }
-    }
-
-    #[test]
-    fn a_type_it_does_not_run_is_refused_by_name() {
-        let instant = json!({ "kind": "instant", "label": "timestamptz" });
-        assert!(module(Dialect::Postgres, instant.clone(), text()).unwrap_err().to_string().starts_with("c is timestamptz, which Reylo doesn't run on tokio-postgres yet"));
-        assert!(module(Dialect::Postgres, text(), instant).unwrap_err().to_string().starts_with(":p is timestamptz"));
-        assert!(module(Dialect::Mysql, text(), text()).unwrap_err().to_string().contains("run on sqlx"));
+        };
+        (Some(decode), methods)
     }
 }

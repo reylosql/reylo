@@ -45,8 +45,8 @@ impl TargetFeatures {
     }
 
     /// A statement's module, in the crates its project's `rust.codecs` picks among those enabled.
-    pub(crate) fn module(self, dialect: crate::Dialect, analysis: &Value, codecs: RustCodecs, shared: bool) -> Result<crate::Generated, String> {
-        let render = |enabled: Enabled| enabled.features(enabled, codecs).module(dialect, analysis, Span::call_site(), &Overrides::default(), shared).map_err(|e| e.to_string());
+    pub(crate) fn module(self, dialect: crate::Dialect, driver: crate::Driver, analysis: &Value, codecs: RustCodecs, shared: bool) -> Result<crate::Generated, String> {
+        let render = |enabled: Enabled| enabled.features(enabled, codecs).on(driver).module(dialect, analysis, Span::call_site(), &Overrides::default(), shared).map_err(|e| e.to_string());
         let result = render(self.known);
         if let Some(possible) = self.possible {
             let same = match (&result, render(possible)) {

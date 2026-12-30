@@ -23,36 +23,66 @@ pub mod migrate;
 pub use reylo_macros::migrate;
 
 mod enums;
-#[cfg(feature = "_sqlx")]
 mod exact;
-#[cfg(feature = "_sqlx")]
 mod structured;
-#[cfg(all(feature = "postgres", feature = "_sqlx"))]
+#[cfg(feature = "postgres")]
 mod pg_binary;
-#[cfg(all(feature = "postgres", feature = "_sqlx"))]
+#[cfg(feature = "postgres")]
 mod pg_codecs;
+#[cfg(feature = "postgres")]
+mod pg_types;
+#[cfg(feature = "postgres")]
+mod row_order;
 #[cfg(feature = "tokio_postgres_0_7")]
 mod tokio_pg;
 #[cfg(feature = "mysql")]
 mod mysql_types;
 #[cfg(all(feature = "postgres", feature = "pgvector"))]
 mod vector;
-#[cfg(all(feature = "postgres", any(feature = "ipnetwork", feature = "ipnet")))]
+#[cfg(all(feature = "postgres", feature = "_sqlx", any(feature = "ipnetwork", feature = "ipnet")))]
 mod network;
 #[cfg(feature = "jiff")]
 mod jiff_codec;
 pub use enums::{Covers, Enum, EnumId, HasLabel, HasLabels, Label, Labels, UnexpectedRow};
 #[cfg(feature = "_sqlx")]
 pub use exact::Exact;
-#[cfg(feature = "tokio_postgres_0_7")]
-pub use tokio_pg::{Connection, Error, Prepared};
-/// tokio-postgres, and the macros whose queries run on it: `reylo::tokio_postgres::query!` and
-/// `#[reylo::tokio_postgres::sql]`, as `reylo::query!` and `#[reylo::sql]` run on sqlx.
+#[cfg(all(feature = "postgres", feature = "_sqlx"))]
+pub use row_order::PgSession;
+
+/// A value's error, as both drivers take one.
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Queries on tokio-postgres 0.7: `reylo::tokio_postgres::query!` and `#[reylo::tokio_postgres::sql]`, as
+/// `reylo::sqlx`'s run on sqlx.
 #[cfg(feature = "tokio_postgres_0_7")]
 pub mod tokio_postgres {
+    pub use crate::tokio_pg::{Connection, Error, Prepared, Result};
     #[cfg(feature = "macros")]
     pub use reylo_macros::{query_tokio_postgres as query, sql_tokio_postgres as sql};
-    pub use ::tokio_postgres::*;
+
+    /// The types a query's fields have beside the standard library's: those only Postgres has, and the
+    /// crates reylo's features turn on.
+    pub mod types {
+        pub use crate::pg_types::{PgBox, PgCircle, PgCube, PgInterval, PgLSeg, PgLine, PgMoney, PgPath, PgPoint, PgPolygon, PgRange, PgTimeTz};
+        #[cfg(feature = "bigdecimal")]
+        pub use ::bigdecimal::BigDecimal;
+        #[cfg(feature = "bit-vec")]
+        pub use ::bit_vec::BitVec;
+        #[cfg(feature = "chrono")]
+        pub use ::chrono;
+        #[cfg(feature = "ipnet")]
+        pub use ::ipnet;
+        #[cfg(feature = "ipnetwork")]
+        pub use ::ipnetwork;
+        #[cfg(feature = "mac_address")]
+        pub use ::mac_address;
+        #[cfg(feature = "rust_decimal")]
+        pub use ::rust_decimal::Decimal;
+        #[cfg(feature = "_time")]
+        pub use ::time;
+        #[cfg(feature = "uuid")]
+        pub use ::uuid::Uuid;
+    }
 }
 
 #[cfg(all(feature = "sqlx_0_9", feature = "sqlx_0_8"))]
@@ -61,6 +91,10 @@ compile_error!("reylo's sqlx_0_9 and sqlx_0_8 features are both on: turn on the 
 compile_error!("reylo needs the feature of the driver the crate runs on: sqlx_0_9 (a default feature), sqlx_0_8 or tokio_postgres_0_7");
 #[cfg(all(feature = "migrate", not(feature = "_sqlx")))]
 compile_error!("reylo::migrate!() runs on sqlx: turn the migrate feature off, or a sqlx feature on");
+#[cfg(all(feature = "tokio_postgres_0_7", not(feature = "postgres")))]
+compile_error!("reylo's tokio_postgres_0_7 feature runs Postgres's queries: turn the postgres feature on");
+#[cfg(all(any(feature = "mysql", feature = "sqlite"), not(feature = "_sqlx")))]
+compile_error!("reylo's mysql and sqlite features run on sqlx: turn on sqlx_0_9 or sqlx_0_8");
 #[cfg(all(feature = "sqlx_0_8", feature = "sqlite"))]
 compile_error!("reylo's sqlite feature runs on sqlx 0.9 alone: sqlx 0.8's SQLite links libsqlite3-sys 0.30, and the macro's SQLite client a newer one, which Cargo cannot build beside it");
 
@@ -70,6 +104,7 @@ pub use serde_json;
 /// The sqlx the crate runs on, with the query macros that run on it: `reylo::sqlx::query!` and
 /// `#[reylo::sqlx::sql]`, which stand in for sqlx's own `query!` here. `reylo::query!` and
 /// `#[reylo::sql]` are the same two macros.
+#[cfg(feature = "_sqlx")]
 pub mod sqlx {
     #[cfg(feature = "macros")]
     pub use reylo_macros::{query, sql};
@@ -77,6 +112,57 @@ pub mod sqlx {
     pub use ::sqlx::*;
     #[cfg(all(feature = "sqlx_0_8", not(feature = "sqlx_0_9")))]
     pub use ::sqlx08::*;
+}
+
+/// Finds each of a statement's `columns` in a row by its name, or says they are where the statement has them:
+/// the name of one the row lacks, or has twice, with why.
+fn find<'r, 'c>(row: impl Iterator<Item = &'r str> + Clone, columns: impl Iterator<Item = &'c str> + Clone) -> Result<Option<Vec<usize>>, (String, Option<&'static str>)> {
+    // No two of a statement's columns share a name.
+    if row.clone().eq(columns.clone()) {
+        return Ok(None);
+    }
+    let place = |column: &'c str| {
+        let mut found = row.clone().enumerate().filter(|(_, name)| *name == column).map(|(at, _)| at);
+        match (found.next(), found.next()) {
+            (Some(at), None) => Ok(at),
+            (None, _) => Err((column.to_string(), None)),
+            _ => Err((column.to_string(), Some("this database returns two columns of this name: list the columns in place of `*`, or give one another name with `as`"))),
+        }
+    };
+    columns.map(place).collect::<Result<_, _>>().map(Some)
+}
+
+#[cfg(feature = "uuid")]
+mod uuids {
+    use crate::BoxError;
+    use ::uuid::Uuid;
+
+    /// What a column that holds a UUID is read as before it is one .
+    pub trait HoldsUuid {
+        type Uuid;
+        fn uuid(self) -> Result<Self::Uuid, BoxError>;
+    }
+
+    impl HoldsUuid for Vec<u8> {
+        type Uuid = Uuid;
+        fn uuid(self) -> Result<Uuid, BoxError> {
+            Uuid::from_slice(&self).map_err(|_| format!("the column holds {} bytes, and a UUID is 16", self.len()).into())
+        }
+    }
+
+    impl HoldsUuid for String {
+        type Uuid = Uuid;
+        fn uuid(self) -> Result<Uuid, BoxError> {
+            Uuid::try_parse(&self).map_err(|_| format!("the column holds {self:?}, which is no UUID").into())
+        }
+    }
+
+    impl<T: HoldsUuid> HoldsUuid for Option<T> {
+        type Uuid = Option<T::Uuid>;
+        fn uuid(self) -> Result<Option<T::Uuid>, BoxError> {
+            self.map(T::uuid).transpose()
+        }
+    }
 }
 
 /// sqlx's half of what the expansion names, which `__private` re-exports.
@@ -91,34 +177,6 @@ mod on_sqlx {
     pub type ArgumentBuffer<'q, DB> = <DB as sqlx::Database>::ArgumentBuffer;
     #[cfg(all(feature = "sqlx_0_8", not(feature = "sqlx_0_9")))]
     pub type ArgumentBuffer<'q, DB> = <DB as sqlx::Database>::ArgumentBuffer<'q>;
-
-    pub use futures_core::stream::BoxStream;
-    pub use crate::structured::{json_text, mysql_wire, pg_f32_vector, pg_json_array_wire, pg_wire, sqlite_wire, JsonText, MysqlWire, PgJsonArray, PgWire, SqliteWire, Wire};
-    #[cfg(feature = "postgres")]
-    pub use crate::structured::{
-        pg_hex_wire, pg_int2vector_wire, pg_multirange_wire, pg_oidvector_wire, PgHexWire, PgInt2VectorWire, PgMultirangeWire, PgOidVectorWire, PgRangeText,
-    };
-    #[cfg(feature = "pgvector")]
-    pub use crate::structured::pg_f16_vector;
-    #[cfg(feature = "postgres")]
-    pub use crate::pg_binary::{
-        decode_pg_range, encode_pg_len_prefixed, encode_pg_range, unwrap_domain, PgBinary, PgBinaryArray, PgBinaryEnum, PgBinaryJson, PgBinaryOptArray, PgBinaryRecord, PgDomainWrap, PgJsonRaw, PgNamedEncode, PgOidEncode, PgRangeCodec,
-    };
-    #[cfg(feature = "postgres")]
-    pub use crate::pg_codecs::{
-        PgChar, PgCiText, PgGeography, PgGeometry, PgInt2Vector, PgJsonPath, PgLsn, PgLtxtQuery, PgMacAddr8, PgOidVector, PgRefCursor, PgRegDatabase, PgRegOid, PgSnapshot, PgSparseVec, PgTid, PgTsQuery, PgTsVector, PgU32, PgXid8, PgXml,
-    };
-    #[cfg(feature = "mysql")]
-    pub use crate::mysql_types::{MySqlGeometry, MySqlVector, MySqlVectorCodec, Sqlx09Only};
-    #[cfg(all(feature = "postgres", feature = "pgvector"))]
-    pub use crate::vector::{PgHalfVector, PgHalfVectorText, PgVector, PgVectorText};
-    #[cfg(all(feature = "postgres", any(feature = "ipnetwork", feature = "ipnet")))]
-    pub use crate::network::PgCidr;
-    #[cfg(feature = "jiff")]
-    pub use crate::jiff_codec::{Jiff, ViaTime};
-    /// The crate the expansion names jiff's types by.
-    #[cfg(feature = "jiff")]
-    pub use ::jiff;
 
     /// A Postgres array column, checked by its element `E` as sqlx checks one value, the element's
     /// domains resolved to their base. sqlx checks an array by the array type's oid, and a domain's
@@ -167,23 +225,10 @@ mod on_sqlx {
     /// order, which can be another on the database the app runs on, with others added since. A name the row
     /// has twice, as once a table beside a `*` gains a column of the same name, says nothing of which.
     pub fn places<R: sqlx::Row>(row: &R, columns: &[&str]) -> sqlx::Result<Places> {
-        find(row.columns().iter().map(sqlx::Column::name), columns).map(Places)
-    }
-
-    fn find<'r>(row: impl Iterator<Item = &'r str> + Clone, columns: &[&str]) -> sqlx::Result<Option<Vec<usize>>> {
-        // No two of a statement's columns share a name.
-        if row.clone().eq(columns.iter().copied()) {
-            return Ok(None);
-        }
-        let place = |column: &&str| {
-            let mut found = row.clone().enumerate().filter(|(_, name)| name == column).map(|(at, _)| at);
-            match (found.next(), found.next()) {
-                (Some(at), None) => Ok(at),
-                (None, _) => Err(sqlx::Error::ColumnNotFound(column.to_string())),
-                _ => Err(sqlx::Error::ColumnDecode { index: column.to_string(), source: "this database returns two columns of this name: list the columns in place of `*`, or give one another name with `as`".into() }),
-            }
-        };
-        columns.iter().map(place).collect::<sqlx::Result<_>>().map(Some)
+        crate::find(row.columns().iter().map(sqlx::Column::name), columns.iter().copied()).map(Places).map_err(|(index, source)| match source {
+            None => sqlx::Error::ColumnNotFound(index),
+            Some(source) => sqlx::Error::ColumnDecode { index, source: source.into() },
+        })
     }
 
     /// A failed read of the column at a place in the row, under the column's name.
@@ -201,65 +246,11 @@ mod on_sqlx {
         }
     }
 
-    /// The fields of a Postgres row value in the order its statement was typed with, each that is a row
-    /// value itself, or an array of one, with its own.
-    #[cfg(feature = "postgres")]
-    pub struct PgFields(pub &'static [(&'static str, Option<&'static PgFields>)]);
-
-    /// Refuses a row value whose fields are in another order on this database: Postgres sends them by
-    /// position alone, so two of one type would trade places. An anonymous record names no fields.
-    #[cfg(feature = "postgres")]
-    pub fn same_fields(ty: &sqlx::postgres::PgTypeInfo, expected: &PgFields) -> Result<(), sqlx::error::BoxDynError> {
-        use sqlx::postgres::PgTypeKind;
-        match ty.kind() {
-            PgTypeKind::Domain(base) => same_fields(base, expected),
-            PgTypeKind::Array(element) => same_fields(element, expected),
-            PgTypeKind::Composite(fields) => {
-                if !fields.iter().map(|(name, _)| name.as_str()).eq(expected.0.iter().map(|(name, _)| *name)) {
-                    let here = fields.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
-                    let typed = expected.0.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", ");
-                    let name = sqlx::TypeInfo::name(ty);
-                    return Err(format!("{name} is ({here}) on this database, and ({typed}) on the one this query was typed with. Postgres sends a row's fields by position: select its columns, or to_jsonb(…), which names them").into());
-                }
-                fields.iter().zip(expected.0).filter_map(|((_, ty), (_, inner))| inner.map(|inner| (ty, inner))).try_for_each(|(ty, inner)| same_fields(ty, inner))
-            }
-            _ => Ok(()),
-        }
-    }
-
+    #[cfg(feature = "uuid")]
+    use crate::uuids::HoldsUuid;
     #[cfg(feature = "uuid")]
     use ::uuid::Uuid;
-
-    /// What a column that holds a UUID is read as before it is one ([`uuid`]).
-    #[cfg(feature = "uuid")]
-    pub trait HoldsUuid {
-        type Uuid;
-        fn uuid(self) -> Result<Self::Uuid, sqlx::error::BoxDynError>;
-    }
-
-    #[cfg(feature = "uuid")]
-    impl HoldsUuid for Vec<u8> {
-        type Uuid = Uuid;
-        fn uuid(self) -> Result<Uuid, sqlx::error::BoxDynError> {
-            Uuid::from_slice(&self).map_err(|_| format!("the column holds {} bytes, and a UUID is 16", self.len()).into())
-        }
-    }
-
-    #[cfg(feature = "uuid")]
-    impl HoldsUuid for String {
-        type Uuid = Uuid;
-        fn uuid(self) -> Result<Uuid, sqlx::error::BoxDynError> {
-            Uuid::try_parse(&self).map_err(|_| format!("the column holds {self:?}, which is no UUID").into())
-        }
-    }
-
-    #[cfg(feature = "uuid")]
-    impl<T: HoldsUuid> HoldsUuid for Option<T> {
-        type Uuid = Option<T::Uuid>;
-        fn uuid(self) -> Result<Option<T::Uuid>, sqlx::error::BoxDynError> {
-            self.map(T::uuid).transpose()
-        }
-    }
+    use futures_core::stream::BoxStream;
 
     /// A SQLite column's UUID, from its 16 bytes or its text, whichever the row stores. sqlx 0.8 reads
     /// a `Uuid` only with its own `uuid` feature, which this one does not need.
@@ -323,6 +314,24 @@ mod on_sqlx {
     pub fn rows<'e, R: Send + 'e, T: Send + 'e>(rows: BoxStream<'e, sqlx::Result<R>>, decode: fn(&R) -> sqlx::Result<T>) -> BoxStream<'e, sqlx::Result<T>> {
         Box::pin(rows.and_then(move |row| std::future::ready(decode(&row))))
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::under_name;
+        use crate::sqlx;
+
+        #[test]
+        fn a_failed_read_names_its_column_and_keeps_its_cause() {
+            let failed = |index: &str| sqlx::Error::ColumnDecode { index: index.into(), source: Box::new(std::fmt::Error) };
+            let row = ["id", "2"];
+            let index = |error| match under_name(row.into_iter(), error) {
+                sqlx::Error::ColumnDecode { index, source } if source.is::<std::fmt::Error>() => index,
+                other => panic!("{other}"),
+            };
+            assert_eq!([index(failed("0")), index(failed("1")), index(failed("7")), index(failed("role"))], ["id", "2", "7", "role"]);
+            assert!(matches!(under_name(row.into_iter(), sqlx::Error::RowNotFound), sqlx::Error::RowNotFound));
+        }
+    }
 }
 
 #[doc(hidden)]
@@ -332,11 +341,47 @@ pub mod __private {
     /// tokio-postgres's half of what the expansion names.
     #[cfg(feature = "tokio_postgres_0_7")]
     pub mod tokio {
-        pub use crate::tokio_pg::{affected, at_most_one, exactly_one, get, many, stream, unknown_array, Arg, Array, JsonArg, Label};
-        pub use ::tokio_postgres::types::{Json, Type};
-        pub use futures_core::stream::BoxStream;
+        #[cfg(feature = "uuid")]
+        pub use crate::tokio_pg::uuid;
+        pub use crate::tokio_pg::{affected, at_most_one, exactly_one, many, stream, Arg, Column, Places, Result, Sent};
         pub use ::tokio_postgres::Row;
     }
+    pub use crate::BoxError;
+    pub use futures_core::stream::BoxStream;
+    pub use crate::structured::{json_text, mysql_wire, pg_f32_vector, pg_json_array_wire, pg_wire, sqlite_wire, JsonText, MysqlWire, PgJsonArray, PgWire, SqliteWire, Wire};
+    #[cfg(feature = "postgres")]
+    pub use crate::structured::{
+        pg_hex_wire, pg_int2vector_wire, pg_multirange_wire, pg_oidvector_wire, PgHexWire, PgInt2VectorWire, PgMultirangeWire, PgOidVectorWire, PgRangeText,
+    };
+    #[cfg(feature = "pgvector")]
+    pub use crate::structured::pg_f16_vector;
+    #[cfg(feature = "postgres")]
+    pub use crate::pg_binary::{
+        PgBinary, PgBinaryArray, PgBinaryEnum, PgBinaryJson, PgBinaryOptArray, PgBinaryRecord, PgJson, PgJsonb, PgMultirange, PgRecordWriter, PgType, PgWrite,
+    };
+    #[cfg(all(feature = "postgres", feature = "_sqlx"))]
+    pub use crate::pg_binary::{encode_pg_len_prefixed, encode_pg_range, unwrap_domain, PgDomainWrap, PgJsonRaw, PgNamedEncode, PgOidEncode, PgRangeCodec};
+    #[cfg(feature = "postgres")]
+    pub use crate::pg_codecs::{
+        PgChar, PgCiText, PgGeography, PgGeometry, PgIdVector, PgInt2Vector, PgJsonPath, PgLsn, PgLtxtQuery, PgMacAddr8, PgRefCursor, PgSnapshot, PgSparseVec, PgTid, PgTsQuery, PgTsVector, PgU32, PgXid8, PgXml,
+    };
+    #[cfg(all(feature = "postgres", feature = "_sqlx"))]
+    pub use crate::pg_codecs::{PgOidVector, PgRegDatabase, PgRegOid};
+    #[cfg(feature = "postgres")]
+    pub use crate::row_order::PgFields;
+    #[cfg(all(feature = "postgres", feature = "_sqlx"))]
+    pub use crate::row_order::{read_row, row_order, row_value};
+    #[cfg(feature = "mysql")]
+    pub use crate::mysql_types::{MySqlGeometry, MySqlVector, MySqlVectorCodec, Sqlx09Only};
+    #[cfg(all(feature = "postgres", feature = "pgvector"))]
+    pub use crate::vector::{PgHalfVector, PgHalfVectorText, PgVector, PgVectorText};
+    #[cfg(all(feature = "postgres", feature = "_sqlx", any(feature = "ipnetwork", feature = "ipnet")))]
+    pub use crate::network::PgCidr;
+    #[cfg(feature = "jiff")]
+    pub use crate::jiff_codec::{Jiff, ViaTime};
+    /// The crate the expansion names jiff's types by.
+    #[cfg(feature = "jiff")]
+    pub use ::jiff;
     #[cfg(feature = "uuid")]
     pub use ::uuid::Uuid;
 
@@ -406,6 +451,11 @@ pub mod __private {
         true
     }
 
+    /// [`rows`] of a statement that first asks something of the database.
+    pub fn rows_after<'e, T: Send + 'e>(rows: impl std::future::Future<Output = sqlx::Result<BoxStream<'e, sqlx::Result<T>>>> + Send + 'e) -> BoxStream<'e, sqlx::Result<T>> {
+        Box::pin(futures_util::TryFutureExt::try_flatten_stream(rows))
+    }
+
     /// Whether two texts are the same, in a constant: a module `reylo generate:rust-sqlx` wrote
     /// holds this check of its `.sql` file against the text it was written from. A carriage return
     /// before a line feed is passed over, so a checkout that writes lines as CRLF, as git does on
@@ -433,34 +483,22 @@ pub mod __private {
 
     #[cfg(test)]
     mod tests {
-        use super::{casts_into, find, label_hash, same_text, under_name};
-        use crate::sqlx;
-
-        #[test]
-        fn a_failed_read_names_its_column_and_keeps_its_cause() {
-            let failed = |index: &str| sqlx::Error::ColumnDecode { index: index.into(), source: Box::new(std::fmt::Error) };
-            let row = ["id", "2"];
-            let index = |error| match under_name(row.into_iter(), error) {
-                sqlx::Error::ColumnDecode { index, source } if source.is::<std::fmt::Error>() => index,
-                other => panic!("{other}"),
-            };
-            assert_eq!([index(failed("0")), index(failed("1")), index(failed("7")), index(failed("role"))], ["id", "2", "7", "role"]);
-            assert!(matches!(under_name(row.into_iter(), sqlx::Error::RowNotFound), sqlx::Error::RowNotFound));
-        }
+        use super::{casts_into, label_hash, same_text};
+        use crate::find;
 
         #[test]
         fn a_column_is_found_by_its_name_wherever_the_row_has_it() {
             let columns = ["id", "given", "family"];
-            let at = |row: &[&str]| find(row.iter().copied(), &columns).map_err(|e| e.to_string());
+            let at = |row: &[&str]| find(row.iter().copied(), columns.into_iter());
             assert_eq!(at(&["id", "given", "family"]), Ok(None));
             assert_eq!(at(&["id", "given", "family", "added"]), Ok(Some(vec![0, 1, 2])));
             assert_eq!(at(&["family", "added", "given", "id"]), Ok(Some(vec![3, 2, 0])));
             // One the table no longer has, dropped or renamed, is never the column that took its place.
             for row in [&["id", "family"][..], &["id", "nickname", "family"]] {
-                assert_eq!(at(row), Err("no column found for name: given".into()));
+                assert_eq!(at(row), Err(("given".into(), None)));
             }
             // `select c.*, o.family`, once the first table has a family too.
-            assert!(at(&["id", "given", "family", "family"]).unwrap_err().contains("column family: this database returns two columns of this name"));
+            assert!(matches!(at(&["id", "given", "family", "family"]), Err((name, Some(_))) if name == "family"));
         }
 
         #[test]

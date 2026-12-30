@@ -42,7 +42,7 @@ mod typescript;
 mod yaml;
 
 use reylo_engine::project::{self, Project};
-use reylo_engine_core::config::BUILTIN_GENERATORS;
+use reylo_engine_core::config::builtin_commands;
 use reylo_migrate::terminal::Stream;
 use reylo_migrate::Options;
 use std::collections::HashMap;
@@ -71,6 +71,10 @@ Commands:
     --out <file>           The .ts file to write
     --url <url>            Use this database instead of the project's
   generate:rust-sqlx       Write queries into one Rust file for sqlx
+    --out <file>           The .rs file to write
+    --url <url>            Use this database instead of the project's
+  generate:rust-tokio-postgres
+                           Write queries into one Rust file for tokio-postgres
     --out <file>           The .rs file to write
     --url <url>            Use this database instead of the project's
   lsp                      Serve the language server for .sql files
@@ -109,7 +113,7 @@ With no -g flag, `reylo generate` runs every generator declared under
 `-- <command> [<args>...]` to run one command directly with no .reylo.yaml
 required (using DATABASE_URL or --url).
 
-A command `reylo generate:typescript ...` or `reylo generate:rust-sqlx ...` runs
+A command `reylo generate:<name> ...`, as `reylo generate:typescript ...`, runs
 that built-in generator in its turn, with this reylo, from the project's
 directory, reading the paths in its own arguments. Every other command receives
 a one-shot NDJSON JSON-RPC 2.0 `generate` request on stdin carrying `schema` and
@@ -127,6 +131,17 @@ sqlx, as #[reylo::sql] expands them, typed by the project's database, or the
 one --url names. Reads src/ when no paths are given. Exits with 1 when any
 statement fails, and with 2 when the database can't be reached and reylo/.cache/
 holds no analysis from before. Either writes nothing.";
+
+pub(crate) const RUST_TOKIO_POSTGRES_USAGE: &str = "Usage: reylo generate:rust-tokio-postgres
+                      [<file.sql | directory | 'glob'> ...]
+                      --out <file.rs> [--url <url>]
+
+Writes every .sql file's module into one Rust file: Query, Row and .run() on
+tokio-postgres, as #[reylo::tokio_postgres::sql] expands them, typed by the
+project's Postgres database, or the one --url names. Reads src/ when no paths
+are given. Exits with 1 when any statement fails, and with 2 when the database
+can't be reached and reylo/.cache/ holds no analysis from before. Either writes
+nothing.";
 
 const RUN_USAGE: &str = "Usage: reylo run \"<sql>\"… [--file <path>]… [--format <format>]
 
@@ -798,7 +813,7 @@ fn generate_command(args: &[String]) -> i32 {
             }
             url = Some(u.to_string());
         } else if arg == "--out" || arg == "-o" || arg.starts_with("--out=") {
-            eprintln!("reylo generate: --out is a flag of reylo generate:typescript and reylo generate:rust-sqlx; a configured generator's options go in its command in .reylo.yaml (reylo generate --help)");
+            eprintln!("reylo generate: --out is a flag of {}; a configured generator's options go in its command in .reylo.yaml (reylo generate --help)", builtin_commands("and"));
             return 2;
         } else if arg.starts_with('-') {
             eprintln!("reylo generate: unknown option {arg} (reylo generate --help)");
@@ -837,9 +852,9 @@ pub(crate) fn builtin_command(name: &str, args: &[String]) -> i32 {
     let usage = match name {
         "typescript" => ts_generate::USAGE,
         "rust-sqlx" => RUST_SQLX_USAGE,
+        "rust-tokio-postgres" => RUST_TOKIO_POSTGRES_USAGE,
         _ => {
-            let known: Vec<String> = BUILTIN_GENERATORS.iter().map(|b| format!("reylo generate:{b}")).collect();
-            eprintln!("reylo: unknown command {command}: the built-in generators are {}", known.join(" and "));
+            eprintln!("reylo: unknown command {command}: the built-in generators are {}", builtin_commands("and"));
             return 2;
         }
     };
@@ -884,7 +899,8 @@ pub(crate) fn builtin_command(name: &str, args: &[String]) -> i32 {
         eprintln!("{command}: name the file to write with --out, as --out src/queries.rs ({command} --help)");
         return 2;
     };
-    let mut builder = reylo_build::generate::rust_sqlx().out(out_file);
+    let generator = if name == "rust-tokio-postgres" { reylo_build::generate::rust_tokio_postgres() } else { reylo_build::generate::rust_sqlx() };
+    let mut builder = generator.out(out_file);
     if let Some(u) = url {
         match named_url(&u) {
             Ok(resolved) => builder = builder.url(resolved),

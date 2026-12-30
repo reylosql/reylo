@@ -4,6 +4,8 @@
 //!
 //! `DATABASE_URL=… cargo run -p demo-tokio-postgres --features live`
 
+mod values;
+
 use futures_util::{FutureExt, TryStreamExt, poll};
 use reylo::tokio_postgres::{query, sql};
 use std::pin::pin;
@@ -44,7 +46,7 @@ mod own_types {
     }
 }
 
-type Failure = Box<dyn std::error::Error>;
+pub type Failure = Box<dyn std::error::Error>;
 
 fn url() -> String {
     std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo's database")
@@ -66,7 +68,7 @@ async fn connect_app() -> Result<Client, Failure> {
 }
 
 /// Generic over what it is given, as a crate's own function is.
-async fn thing<C: tokio_postgres::GenericClient + Sync>(db: &C, id: i32) -> Result<Option<get_thing::Row>, reylo::Error> {
+async fn thing<C: tokio_postgres::GenericClient + Sync>(db: &C, id: i32) -> Result<Option<get_thing::Row>, reylo::tokio_postgres::Error> {
     get_thing::Query { id }.run(db).await
 }
 
@@ -79,7 +81,7 @@ async fn types(client: &mut Client) -> Result<(), Failure> {
     assert_eq!((row.tags, row.counts), (vec![Some("x".to_string()), None], vec![Some(1), Some(2)]));
     assert_eq!((&*row.contact, row.contacts), ("a@x", vec![Some("a@x".to_string()), Some("b@y".to_string())]));
     assert_eq!((row.doc, row.plain), (serde_json::json!({"n": 1}), serde_json::json!([1])));
-    assert_eq!(row.built.0.id, 1);
+    assert_eq!(row.built.id, 1);
 
     let found = find_things::Query {
         mood: find_things::Mood::Ok,
@@ -112,7 +114,7 @@ async fn types(client: &mut Client) -> Result<(), Failure> {
     assert_eq!(thing(client, 1).await?.and_then(|r| r.note), None);
     // The domain's check is the database's, and its error the driver's.
     let refused = set_note::Query { note: None, contact: "nobody", id: 1 }.run(client).await.unwrap_err();
-    assert!(matches!(&refused, reylo::Error::Postgres(e) if e.code() == Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION)), "{refused}");
+    assert!(matches!(&refused, reylo::tokio_postgres::Error::Postgres(e) if e.code() == Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION)), "{refused}");
     println!("types and row counts: ok");
     Ok(())
 }
@@ -128,7 +130,7 @@ async fn pool() -> Result<(), Failure> {
     tx.commit().await?;
     // The pool's own statement cache, for a query whose statement is worth keeping.
     let statement = client.prepare_cached(count_things::SQL).await?;
-    assert_eq!(count_things::Query.run(&reylo::Prepared::new(&**client, &statement)).await?.n, 2);
+    assert_eq!(count_things::Query.run(&reylo::tokio_postgres::Prepared::new(&**client, &statement)).await?.n, 2);
     println!("deadpool-postgres: ok");
     Ok(())
 }
@@ -158,7 +160,7 @@ async fn order() -> Result<(), Failure> {
             begun?;
             set?;
             done?;
-            Ok::<_, reylo::Error>(note?.map(|n| n.body))
+            Ok::<_, reylo::tokio_postgres::Error>(note?.map(|n| n.body))
         }
     };
     assert_eq!(read("7").await?.as_deref(), Some("seven's"));
@@ -236,7 +238,7 @@ async fn careless() -> Result<(), Failure> {
     let (begun, note, _) = tokio::join!(client.batch_execute("begin; select 1 / 0"), query.run(&client), client.batch_execute("commit"));
     assert!(begun.is_err());
     let refused = note.unwrap_err();
-    assert!(matches!(&refused, reylo::Error::Postgres(e) if e.code() == Some(&tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION)), "{refused}");
+    assert!(matches!(&refused, reylo::tokio_postgres::Error::Postgres(e) if e.code() == Some(&tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION)), "{refused}");
     println!("careless: a begin whose setup fails as it runs has the query refused");
 
     // A commit of a transaction a statement failed in rolls it back, and reports no error.
@@ -258,24 +260,57 @@ async fn careless() -> Result<(), Failure> {
     Ok(())
 }
 
-/// Many rows with an enum column, on a connection that has not looked the enum up: the driver waits
-/// for the lookup's answer behind rows it does not read (rust-postgres/rust-postgres#1420).
+/// Many rows with an enum column, on a connection that has not looked the enum up: the driver would wait
+/// for the lookup's answer behind rows it does not read (rust-postgres/rust-postgres#1420), so the statement
+/// is prepared first.
 async fn enum_rows() -> Result<(), Failure> {
-    for rows in [10i32, 100, 1_000, 10_000] {
+    for rows in [10i32, 10_000] {
         let client = connect(&url()).await?;
         let query = query!("select mood, repeat('x', 100) as pad from things, generate_series(1, $1::int) where things.id = 1", rows);
-        let read = tokio::time::timeout(Duration::from_secs(5), query.run(&client)).await;
-        println!("an enum column and {rows} rows of 100 bytes, first use on a connection: {}", match read { Ok(r) => format!("{} rows", r?.len()), Err(_) => "HANGS".into() });
-        let client = connect(&url()).await?;
-        count_moods(&client).await?;
-        let query = query!("select mood, repeat('x', 100) as pad from things, generate_series(1, $1::int) where things.id = 1", rows);
-        assert_eq!(tokio::time::timeout(Duration::from_secs(5), query.run(&client)).await??.len(), rows as usize);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(20), query.run(&client)).await??.len(), rows as usize);
     }
-    println!("the same once one small read has looked the enum up: every row, at each size");
+    println!("an enum column in 10,000 rows, first use on a connection: every row");
     Ok(())
 }
 
-async fn count_moods(client: &Client) -> Result<(), reylo::Error> {
+#[sql("select c as entry, array_agg(c) over () as entries from contacts c")]
+mod contact_rows {}
+
+#[sql("select to_jsonb(:contact::contacts) as doc, to_jsonb(:contacts::contacts[]) as docs, :contact::contacts as contact")]
+mod echo_contacts {}
+
+/// A database that has a table's columns, and so its row values' fields, in another order than the one
+/// these statements were typed with.
+async fn row_values() -> Result<(), Failure> {
+    let ada = || echo_contacts::Contacts { id: Some(1), given: Some("Ada".into()), family: Some("Lovelace".into()) };
+    let doc = serde_json::json!({ "id": 1, "given": "Ada", "family": "Lovelace" });
+    for setup in ["select 1", "drop table contacts; create table contacts (added text, family text not null, id int primary key, given text not null); alter table contacts drop column added; insert into contacts values ('Lovelace', 1, 'Ada')"] {
+        // The driver keeps a type it has looked up for as long as the connection is open.
+        let mut client = connect(&url()).await?;
+        let tx = client.transaction().await?;
+        tx.batch_execute(setup).await?;
+        let row = contact_rows::Query.run(&tx).await?.remove(0);
+        assert_eq!((row.entry.id, &*row.entry.given, &*row.entry.family), (1, "Ada", "Lovelace"));
+        assert_eq!(row.entries.len(), 1);
+        let row = echo_contacts::Query { contact: ada(), contacts: vec![ada()] }.run(&tx).await?;
+        assert_eq!((serde_json::to_value(&row.doc)?, serde_json::to_value(&row.docs)?), (doc.clone(), serde_json::json!([doc])));
+        assert_eq!(row.contact, ada());
+        // On a statement the caller prepared, the same.
+        let statement = tx.prepare(echo_contacts::SQL).await?;
+        let row = echo_contacts::Query { contact: ada(), contacts: vec![] }.run(&reylo::tokio_postgres::Prepared::new(&tx, &statement)).await?;
+        assert_eq!(row.contact, ada());
+    }
+    let mut client = connect(&url()).await?;
+    let tx = client.transaction().await?;
+    tx.batch_execute("alter table contacts rename column given to nickname").await?;
+    let refused = echo_contacts::Query { contact: ada(), contacts: vec![] }.run(&tx).await.unwrap_err();
+    let why = std::error::Error::source(&refused).and_then(|e| e.source()).map(|e| e.to_string()).unwrap_or_default();
+    assert!(why.contains("the fields of contacts were (id, given, family) when the query was typed, and are (id, nickname, family) on this database"), "{refused:?}");
+    println!("row values: read and written by their fields' names, and refused where one is gone");
+    Ok(())
+}
+
+async fn count_moods(client: &Client) -> Result<(), reylo::tokio_postgres::Error> {
     list_things::Query.run(client).await.map(drop)
 }
 
@@ -300,10 +335,12 @@ async fn both() -> Result<(), Failure> {
 async fn main() -> Result<(), Failure> {
     let mut client = connect(&url()).await?;
     types(&mut client).await?;
+    values::run(&client).await?;
     pool().await?;
     order().await?;
     careless().await?;
     #[cfg(feature = "both")]
     both().await?;
+    row_values().await?;
     enum_rows().await
 }

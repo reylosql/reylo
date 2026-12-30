@@ -1,44 +1,53 @@
-//! Queries on tokio-postgres 0.7, for Postgres: plain scalars, arrays, JSON and enums.
+//! Queries on tokio-postgres 0.7, for Postgres. The driver carries each value as bytes, which reylo's own
+//! codecs read and write ([`crate::pg_binary`]), so a query's values are the same whichever driver runs it.
 //!
-//! A query sends its statement, its parameters' types and their values in one message, the first time
-//! its future is polled, and never prepares anything: so queries polled together (`tokio::join!`)
-//! reach the server in the order they are first polled, in one round trip, and one placed between a
-//! `begin` and a `commit` runs between them. A query that prepared its statement first would send its
-//! values only once the server had answered, after the `commit`.
-//!
-//! Every parameter's type is known as the crate compiles. One whose id differs between databases, an
-//! enum type's, is left to the server, which gives it the type the analysis read (`Type::UNKNOWN`, or
-//! an array of it), so a parameter never needs a lookup. A column of such a type does: the driver
-//! looks it up once per connection, after the statement has run.
+//! A query sends its statement, its parameters' types and their values in one message, the first time its
+//! future is polled, and prepares nothing: so queries polled together (`tokio::join!`) reach the server in
+//! the order they are first polled, in one round trip. Two kinds are prepared first, a round trip more,
+//! since the driver must look a type up. One returns a column of a type only its database knows, as an enum:
+//! the driver looks it up once the rows are on their way, and never returns where they outgrow its buffers
+//! (rust-postgres/rust-postgres#1420). The other binds a row value, whose fields go in the order the type
+//! has them on that database.
 
-use crate::{Enum, UnexpectedRow};
-use futures_util::{Stream, TryFutureExt, TryStreamExt};
+use crate::pg_binary::{PgBinary, PgType, PgWrite};
+use crate::row_order::{Live, PgFields};
+use crate::{BoxError, UnexpectedRow};
+use futures_util::{StreamExt, TryFutureExt, TryStreamExt};
 use std::fmt;
 use std::future::Future;
 use tokio_postgres::types::private::BytesMut;
-use tokio_postgres::types::{to_sql_checked, Format, FromSql, IsNull, Kind, ToSql, Type};
+use tokio_postgres::types::{FromSql, IsNull, Kind, ToSql, Type};
 use tokio_postgres::{GenericClient, Row, RowStream, Statement};
-
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Why a query on tokio-postgres failed.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// The driver's own error: the server's, the connection's, or a value that could not be read.
+    /// The driver's own error: the server's, the connection's, or a parameter's that can't be written.
     Postgres(tokio_postgres::Error),
     /// The statement returned no row, where it returns one.
     RowNotFound,
     /// The statement returned a second row, where Reylo inferred at most one.
     UnexpectedRow(UnexpectedRow),
+    /// A column that can't be read: its value has no Rust value of the field's type, or this database's
+    /// column isn't the one the query was typed with.
+    #[non_exhaustive]
+    Column { name: String, source: BoxError },
 }
+
+pub type Result<T> = std::result::Result<T, Error>;
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Postgres(e) => e.fmt(f),
+            // The driver says `db error` alone, and what the server said in its source.
+            Error::Postgres(e) => match e.as_db_error() {
+                Some(db) => db.fmt(f),
+                None => e.fmt(f),
+            },
             Error::RowNotFound => f.write_str("the statement returned no row, where it returns one"),
             Error::UnexpectedRow(e) => e.fmt(f),
+            Error::Column { name, source } => write!(f, "column {name}: {source}"),
         }
     }
 }
@@ -49,6 +58,7 @@ impl std::error::Error for Error {
             Error::Postgres(e) => Some(e),
             Error::RowNotFound => None,
             Error::UnexpectedRow(e) => Some(e),
+            Error::Column { source, .. } => Some(&**source),
         }
     }
 }
@@ -59,29 +69,61 @@ impl From<tokio_postgres::Error> for Error {
     }
 }
 
-/// A parameter's value, and the type it is declared as.
-pub type Arg<'a> = (&'a (dyn ToSql + Sync), Type);
+fn column(name: &str, source: impl Into<BoxError>) -> Error {
+    Error::Column { name: name.into(), source: source.into() }
+}
 
-/// What a query runs on: a `tokio_postgres::Client` or `Transaction`, or one with a statement
-/// prepared on it ([`Prepared`]). Each sends the query the first time its future is polled.
+/// A statement as it is sent.
+#[doc(hidden)]
+pub struct Sent<'a> {
+    pub sql: &'static str,
+    pub columns: &'static [Column],
+    pub args: Vec<Arg<'a>>,
+}
+
+impl Sent<'_> {
+    /// Whether the driver has a type to look up before the values go.
+    fn looks_up(&self) -> bool {
+        self.args.iter().any(|arg| arg.row.is_some()) || self.columns.iter().any(|column| Type::from_oid(column.ty.id).is_none())
+    }
+
+    fn types(&self) -> Vec<Type> {
+        self.args.iter().map(Arg::declared).collect()
+    }
+}
+
+/// What a query runs on: a `tokio_postgres::Client` or `Transaction`, or one with the query's statement
+/// prepared on it ([`Prepared`]).
 #[diagnostic::on_unimplemented(
     message = "a query on tokio-postgres doesn't run on `{Self}`",
     note = "pass a `&tokio_postgres::Client` or a `&tokio_postgres::Transaction`; a pool's client is dereferenced to one, as `&**client` for deadpool-postgres"
 )]
 pub trait Connection: Sync {
     #[doc(hidden)]
-    fn rows(&self, sql: &'static str, args: Vec<Arg<'_>>) -> impl Future<Output = Result<RowStream, tokio_postgres::Error>> + Send;
+    fn rows(&self, sent: Sent<'_>) -> impl Future<Output = std::result::Result<RowStream, tokio_postgres::Error>> + Send;
     #[doc(hidden)]
-    fn execute(&self, sql: &'static str, args: Vec<Arg<'_>>) -> impl Future<Output = Result<u64, tokio_postgres::Error>> + Send;
+    fn execute(&self, sent: Sent<'_>) -> impl Future<Output = std::result::Result<u64, tokio_postgres::Error>> + Send;
 }
 
 impl<C: GenericClient + Sync> Connection for C {
-    fn rows(&self, sql: &'static str, args: Vec<Arg<'_>>) -> impl Future<Output = Result<RowStream, tokio_postgres::Error>> + Send {
-        self.client().query_typed_raw(sql, args)
+    async fn rows(&self, sent: Sent<'_>) -> std::result::Result<RowStream, tokio_postgres::Error> {
+        let client = self.client();
+        if sent.looks_up() {
+            let statement = client.prepare_typed(sent.sql, &sent.types()).await?;
+            return client.query_raw(&statement, sent.args).await;
+        }
+        client.query_typed_raw(sent.sql, sent.args.into_iter().map(|arg| { let ty = arg.declared(); (arg, ty) })).await
     }
 
-    async fn execute(&self, sql: &'static str, args: Vec<Arg<'_>>) -> Result<u64, tokio_postgres::Error> {
-        self.client().execute_typed(sql, &args).await
+    async fn execute(&self, sent: Sent<'_>) -> std::result::Result<u64, tokio_postgres::Error> {
+        let client = self.client();
+        if sent.looks_up() {
+            let statement = client.prepare_typed(sent.sql, &sent.types()).await?;
+            return client.execute_raw(&statement, sent.args).await;
+        }
+        let types = sent.types();
+        let args: Vec<(&(dyn ToSql + Sync), Type)> = sent.args.iter().map(|arg| arg as &(dyn ToSql + Sync)).zip(types).collect();
+        client.execute_typed(sent.sql, &args).await
     }
 }
 
@@ -99,132 +141,102 @@ impl<'a, C: GenericClient> Prepared<'a, C> {
     }
 }
 
-/// A value bound as the type Reylo declares for its parameter, on a statement that may name another:
-/// a domain's, whose values the driver's encoders don't take.
-#[derive(Debug)]
-struct Declared<'a>(Arg<'a>);
+impl<C: GenericClient + Sync> Connection for Prepared<'_, C> {
+    async fn rows(&self, sent: Sent<'_>) -> std::result::Result<RowStream, tokio_postgres::Error> {
+        self.client.client().query_raw(self.statement, sent.args).await
+    }
 
-impl ToSql for Declared<'_> {
-    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
-        self.0 .0.to_sql_checked(&self.0 .1, out)
+    async fn execute(&self, sent: Sent<'_>) -> std::result::Result<u64, tokio_postgres::Error> {
+        self.client.client().execute_raw(self.statement, sent.args).await
+    }
+}
+
+/// A parameter: its value, and the type it is written as.
+#[doc(hidden)]
+pub struct Arg<'a> {
+    name: &'static str,
+    ty: PgType,
+    value: &'a (dyn PgWrite + Sync),
+    row: Option<&'static PgFields>,
+}
+
+impl<'a> Arg<'a> {
+    pub fn new(name: &'static str, ty: PgType, value: &'a (dyn PgWrite + Sync)) -> Self {
+        Arg { name, ty, value, row: None }
+    }
+
+    /// One that holds a row value of these fields.
+    pub fn row_of(self, fields: &'static PgFields) -> Self {
+        Arg { row: Some(fields), ..self }
+    }
+
+    /// The type the statement declares it as: none for one only its database knows, which the server infers.
+    fn declared(&self) -> Type {
+        Type::from_oid(self.ty.id).unwrap_or_else(|| Type::new(String::new(), 0, Kind::Simple, String::new()))
+    }
+
+    fn write(&self, found: &Type) -> std::result::Result<Vec<u8>, BoxError> {
+        let mut bytes = Vec::new();
+        if let Some(typed) = self.row {
+            self.value.write_pg(self.ty, &mut bytes)?;
+            return crate::row_order::write_row(&Live::of_tokio(found), found.name(), typed, &bytes);
+        }
+        // A statement the caller prepared may be another's, or typed on another schema.
+        if self.ty.id != 0 && !same_form(base(found).oid(), self.ty.id) {
+            return Err(format!("the statement takes a {found}, and the query was typed with another type: prepare it from the query's own SQL").into());
+        }
+        self.value.write_pg(self.ty, &mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+impl fmt::Debug for Arg<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name)
+    }
+}
+
+impl ToSql for Arg<'_> {
+    fn to_sql(&self, found: &Type, out: &mut BytesMut) -> std::result::Result<IsNull, BoxError> {
+        if self.value.is_null() {
+            return Ok(IsNull::Yes);
+        }
+        out.extend_from_slice(&self.write(found).map_err(|e| format!("the parameter {}: {e}", self.name))?);
+        Ok(IsNull::No)
     }
 
     fn accepts(_: &Type) -> bool {
         true
     }
 
-    fn encode_format(&self, _: &Type) -> Format {
-        self.0 .0.encode_format(&self.0 .1)
-    }
-
-    to_sql_checked!();
-}
-
-impl<C: GenericClient + Sync> Connection for Prepared<'_, C> {
-    fn rows(&self, _: &'static str, args: Vec<Arg<'_>>) -> impl Future<Output = Result<RowStream, tokio_postgres::Error>> + Send {
-        self.client.client().query_raw(self.statement, args.into_iter().map(Declared).collect::<Vec<_>>())
-    }
-
-    fn execute(&self, _: &'static str, args: Vec<Arg<'_>>) -> impl Future<Output = Result<u64, tokio_postgres::Error>> + Send {
-        self.client.client().execute_raw(self.statement, args.into_iter().map(Declared).collect::<Vec<_>>())
+    fn to_sql_checked(&self, found: &Type, out: &mut BytesMut) -> std::result::Result<IsNull, BoxError> {
+        self.to_sql(found, out)
     }
 }
 
-/// The statement's one row.
-pub async fn exactly_one<C: Connection + ?Sized>(db: &C, sql: &'static str, args: Vec<Arg<'_>>) -> Result<Row, Error> {
-    at_most_one(db, sql, args).await?.ok_or(Error::RowNotFound)
+/// A column the statement returns, as it was typed.
+#[doc(hidden)]
+pub struct Column {
+    pub name: &'static str,
+    pub ty: PgType,
+    /// The type's name without its schema, an array's element's, which names one with no id of its own.
+    pub sql: &'static str,
+    pub array: bool,
 }
 
-/// The statement's row if it returned one.
-pub async fn at_most_one<C: Connection + ?Sized>(db: &C, sql: &'static str, args: Vec<Arg<'_>>) -> Result<Option<Row>, Error> {
-    let mut rows = std::pin::pin!(db.rows(sql, args).await?);
-    let Some(first) = rows.try_next().await? else { return Ok(None) };
-    if rows.try_next().await?.is_some() {
-        return Err(Error::UnexpectedRow(UnexpectedRow { sql }));
-    }
-    Ok(Some(first))
-}
-
-/// Every row the statement returned.
-pub async fn many<C: Connection + ?Sized, T>(db: &C, sql: &'static str, args: Vec<Arg<'_>>, decode: fn(&Row) -> Result<T, Error>) -> Result<Vec<T>, Error> {
-    let mut rows = std::pin::pin!(db.rows(sql, args).await?);
-    let mut out = Vec::new();
-    while let Some(row) = rows.try_next().await? {
-        out.push(decode(&row)?);
-    }
-    Ok(out)
-}
-
-/// How many rows a statement that returns none wrote.
-pub async fn affected<C: Connection + ?Sized>(db: &C, sql: &'static str, args: Vec<Arg<'_>>) -> Result<u64, Error> {
-    Ok(db.execute(sql, args).await?)
-}
-
-/// The statement's rows, each decoded as it arrives.
-pub fn stream<'e, T: Send + 'e>(rows: impl Future<Output = Result<RowStream, tokio_postgres::Error>> + Send + 'e, decode: fn(&Row) -> Result<T, Error>) -> futures_core::stream::BoxStream<'e, Result<T, Error>> {
-    let rows = rows.try_flatten_stream().map_err(Error::Postgres);
-    Box::pin(rows.and_then(move |row| std::future::ready(decode(&row)))) as std::pin::Pin<Box<dyn Stream<Item = _> + Send + 'e>>
-}
-
-/// A column's value, held to the type the server gave the column.
-pub fn get<'r, T: FromSql<'r>>(row: &'r Row, index: usize) -> Result<T, Error> {
-    Ok(row.try_get(index)?)
-}
-
-/// An array of a type whose id differs between databases, as a parameter's: the server takes the
-/// element's type from the statement.
-pub fn unknown_array() -> Type {
-    Type::new("unknown".into(), 0, Kind::Array(Type::UNKNOWN), "pg_catalog".into())
-}
-
-/// A database enum's value, read from its label and bound as it: a Postgres enum type's, or one of a
-/// list a `CHECK` or the statement names.
-pub struct Label<T>(pub T);
-
-impl<T: Enum> fmt::Debug for Label<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.0.label(), f)
+impl Column {
+    /// Whether a value of `found` is read as one of the type the column was typed with.
+    fn is(&self, found: &Type) -> bool {
+        let one = |found: &Type, id: u32| {
+            let found = base(found);
+            if id == 0 { found.name() == self.sql } else { same_form(found.oid(), id) }
+        };
+        match base(found).kind() {
+            Kind::Array(element) if self.array => one(element, self.ty.element),
+            _ => !self.array && one(found, self.ty.id),
+        }
     }
 }
-
-/// Whether values of `ty` are of the enum `T`: of its Postgres enum type, or text for a list.
-fn holds<T: Enum>(ty: &Type) -> bool {
-    if T::TYPE.is_empty() {
-        return <&str as ToSql>::accepts(ty);
-    }
-    // As sqlx compares them: by the type's own name, which `TYPE` writes after its schema, in quotes
-    // where Postgres needs them.
-    let name = T::TYPE.strip_suffix('"').map_or_else(|| T::TYPE.rsplit('.').next().unwrap_or_default(), |quoted| quoted.rsplit_once(".\"").map_or("", |(_, name)| name));
-    matches!(ty.kind(), Kind::Enum(_)) && (ty.name() == name || name.contains("\"\"") && ty.name() == name.replace("\"\"", "\""))
-}
-
-impl<'a, T: Enum> FromSql<'a> for Label<T> {
-    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, BoxError> {
-        let label = std::str::from_utf8(raw)?;
-        T::from_label(label).map(Label).ok_or_else(|| format!("{label:?} is no value of the enum Reylo inferred for the column ({})", T::LABELS.join(", ")).into())
-    }
-
-    fn accepts(ty: &Type) -> bool {
-        holds::<T>(ty)
-    }
-}
-
-impl<T: Enum> ToSql for Label<T> {
-    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
-        out.extend_from_slice(self.0.label().as_bytes());
-        Ok(IsNull::No)
-    }
-
-    fn accepts(ty: &Type) -> bool {
-        *ty == Type::UNKNOWN || holds::<T>(ty)
-    }
-
-    to_sql_checked!();
-}
-
-/// An array whose element may be a domain, which the server names by the domain's own type and the
-/// driver's decoders do not see through.
-pub struct Array<T>(pub Vec<T>);
 
 /// `ty`, or the type a domain is over.
 fn base(mut ty: &Type) -> &Type {
@@ -234,78 +246,176 @@ fn base(mut ty: &Type) -> &Type {
     ty
 }
 
-impl<'a, T: FromSql<'a>> FromSql<'a> for Array<T> {
-    fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, BoxError> {
-        match ty.kind() {
-            Kind::Array(element) if matches!(element.kind(), Kind::Domain(_)) => Vec::from_sql(&Type::new(ty.name().into(), ty.oid(), Kind::Array(base(element).clone()), ty.schema().into()), raw).map(Array),
-            _ => Vec::from_sql(ty, raw).map(Array),
-        }
+/// Whether two built-in types' values have one meaning and one binary form: texts, the two JSON types, whose
+/// readers tell them apart, addresses and bit strings.
+fn same_form(a: u32, b: u32) -> bool {
+    const FORMS: [&[u32]; 4] = [&[25, 1043, 1042, 19, 705], &[114, 3802], &[869, 650], &[1560, 1562]];
+    a == b || FORMS.iter().any(|form| form.contains(&a) && form.contains(&b))
+}
+
+/// Where a row holds each of its statement's columns.
+#[doc(hidden)]
+pub struct Places(Option<Vec<usize>>);
+
+/// A column's bytes, none for NULL.
+struct Raw<'a>(Option<&'a [u8]>);
+
+impl<'a> FromSql<'a> for Raw<'a> {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> std::result::Result<Self, BoxError> {
+        Ok(Raw(Some(raw)))
     }
 
-    fn accepts(ty: &Type) -> bool {
-        matches!(ty.kind(), Kind::Array(element) if T::accepts(base(element)))
+    fn from_sql_null(_: &Type) -> std::result::Result<Self, BoxError> {
+        Ok(Raw(None))
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
     }
 }
 
-/// A JSON value bound by reference, as whatever serde writes for it.
-pub struct JsonArg<'a, T>(pub &'a T);
+impl Places {
+    /// Finds each of the statement's columns in the first of its rows, by name, and holds it to its type.
+    fn find(row: &Row, columns: &[Column]) -> Result<Places> {
+        let found = row.columns();
+        let places = crate::find(found.iter().map(|column| column.name()), columns.iter().map(|column| column.name)).map_err(|(name, why)| column(name, why))?;
+        let places = Places(places);
+        for (i, typed) in columns.iter().enumerate() {
+            let ty = found[places.at(i)].type_();
+            if !typed.is(ty) {
+                let array = if typed.array { "[]" } else { "" };
+                return Err(column(typed.name, format!("it was {}{array} when the query was typed, and is {ty} on this database: build again on this database's schema", typed.sql)));
+            }
+        }
+        Ok(places)
+    }
 
-impl<T> fmt::Debug for JsonArg<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a JSON value")
+    fn at(&self, index: usize) -> usize {
+        self.0.as_ref().map_or(index, |places| places[index])
+    }
+
+    fn value<'r, T>(&self, row: &'r Row, index: usize, read: impl FnOnce(&Type, &'r [u8]) -> std::result::Result<T, BoxError>) -> Result<Option<T>> {
+        let at = self.at(index);
+        let found = &row.columns()[at];
+        let Raw(raw) = row.try_get(at)?;
+        raw.map(|raw| read(found.type_(), raw)).transpose().map_err(|e| column(found.name(), e))
+    }
+
+    fn not_null<T>(&self, row: &Row, index: usize, value: Option<T>) -> Result<T> {
+        value.ok_or_else(|| column(row.columns()[self.at(index)].name(), "it is NULL, where Reylo inferred it never is"))
+    }
+
+    pub fn read_opt<T: PgBinary>(&self, row: &Row, index: usize) -> Result<Option<T>> {
+        self.value(row, index, |ty, raw| T::decode_pg_binary(raw, ty.oid()))
+    }
+
+    pub fn read<T: PgBinary>(&self, row: &Row, index: usize) -> Result<T> {
+        self.read_opt(row, index).and_then(|value| self.not_null(row, index, value))
+    }
+
+    /// A row value, or an array of them, by its fields' names.
+    pub fn read_row_opt<T: PgBinary>(&self, row: &Row, index: usize, typed: &PgFields) -> Result<Option<T>> {
+        self.value(row, index, |ty, raw| crate::row_order::read_row_as(&Live::of_tokio(ty), ty.name(), typed, raw))
+    }
+
+    pub fn read_row<T: PgBinary>(&self, row: &Row, index: usize, typed: &PgFields) -> Result<T> {
+        self.read_row_opt(row, index, typed).and_then(|value| self.not_null(row, index, value))
     }
 }
 
-impl<T: serde::Serialize> ToSql for JsonArg<'_, T> {
-    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
-        if *ty == Type::JSONB {
-            // The version of jsonb's binary form.
-            out.extend_from_slice(&[1]);
-        }
-        out.extend_from_slice(&serde_json::to_vec(self.0)?);
-        Ok(IsNull::No)
-    }
+/// A row, as the query's own.
+type Decode<T> = fn(&Row, &Places) -> Result<T>;
 
-    fn accepts(ty: &Type) -> bool {
-        matches!(*ty, Type::JSON | Type::JSONB)
-    }
+/// The UUID a column holds, for a field of the crate's own row declared a `Uuid`.
+#[cfg(feature = "uuid")]
+#[doc(hidden)]
+pub fn uuid<T: crate::uuids::HoldsUuid>(held: Result<T>, name: &str, sql: &str) -> Result<T::Uuid> {
+    held?.uuid().map_err(|source| column(name, format!("{source}, in the query `{sql}`")))
+}
 
-    to_sql_checked!();
+/// The statement's one row.
+#[doc(hidden)]
+pub async fn exactly_one<C: Connection + ?Sized, T>(db: &C, sent: Sent<'_>, decode: Decode<T>) -> Result<T> {
+    at_most_one(db, sent, decode).await?.ok_or(Error::RowNotFound)
+}
+
+/// The statement's row if it returned one; a second is an [`UnexpectedRow`].
+#[doc(hidden)]
+pub async fn at_most_one<C: Connection + ?Sized, T>(db: &C, sent: Sent<'_>, decode: Decode<T>) -> Result<Option<T>> {
+    let (sql, columns) = (sent.sql, sent.columns);
+    let mut rows = std::pin::pin!(db.rows(sent).await?);
+    let Some(first) = rows.try_next().await? else { return Ok(None) };
+    if rows.try_next().await?.is_some() {
+        return Err(Error::UnexpectedRow(UnexpectedRow { sql }));
+    }
+    decode(&first, &Places::find(&first, columns)?).map(Some)
+}
+
+/// Every row the statement returned.
+#[doc(hidden)]
+pub async fn many<C: Connection + ?Sized, T>(db: &C, sent: Sent<'_>, decode: Decode<T>) -> Result<Vec<T>> {
+    let columns = sent.columns;
+    let mut rows = std::pin::pin!(db.rows(sent).await?);
+    let (mut out, mut places) = (Vec::new(), None);
+    while let Some(row) = rows.try_next().await? {
+        out.push(next(&row, columns, &mut places, decode)?);
+    }
+    Ok(out)
+}
+
+/// A row of many, whose columns the first one's places stand for.
+fn next<T>(row: &Row, columns: &[Column], places: &mut Option<Places>, decode: Decode<T>) -> Result<T> {
+    if places.is_none() {
+        *places = Some(Places::find(row, columns)?);
+    }
+    decode(row, places.as_ref().expect("found above"))
+}
+
+/// How many rows a statement that returns none wrote.
+#[doc(hidden)]
+pub async fn affected<C: Connection + ?Sized>(db: &C, sent: Sent<'_>) -> Result<u64> {
+    Ok(db.execute(sent).await?)
+}
+
+/// The statement's rows, each decoded as it arrives.
+#[doc(hidden)]
+pub fn stream<'e, T: Send + 'e>(rows: impl Future<Output = std::result::Result<RowStream, tokio_postgres::Error>> + Send + 'e, columns: &'static [Column], decode: Decode<T>) -> futures_core::stream::BoxStream<'e, Result<T>> {
+    let mut places = None;
+    Box::pin(rows.try_flatten_stream().map(move |row| next(&row?, columns, &mut places, decode)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[derive(Clone, Copy, PartialEq, Debug)]
-    struct Kinds;
-    impl Enum for Kinds {
-        type Id = crate::EnumId<0>;
-        const TYPE: &'static str = "public.\"ResourceKind\"";
-        const LABELS: &'static [&'static str] = &["BOOK"];
-        fn label(self) -> &'static str {
-            "BOOK"
-        }
-        fn from_label(label: &str) -> Option<Self> {
-            (label == "BOOK").then_some(Kinds)
-        }
+    fn custom(name: &str, id: u32, kind: Kind) -> Type {
+        Type::new(name.into(), id, kind, "public".into())
     }
 
     #[test]
-    fn an_enum_is_read_from_its_own_type_alone() {
-        let named = |name: &str, kind| Type::new(name.into(), 20000, kind, "public".into());
-        assert!(<Label<Kinds> as FromSql>::accepts(&named("ResourceKind", Kind::Enum(vec!["BOOK".into()]))));
-        assert!(!<Label<Kinds> as FromSql>::accepts(&named("Other", Kind::Enum(vec!["BOOK".into()]))));
-        assert!(!<Label<Kinds> as FromSql>::accepts(&Type::TEXT));
-        assert!(<Label<Kinds> as ToSql>::accepts(&Type::UNKNOWN));
-        assert!(<Vec<Label<Kinds>> as ToSql>::accepts(&unknown_array()));
+    fn a_column_is_held_to_the_type_it_was_typed_with() {
+        let text = Column { name: "c", ty: PgType::of(25), sql: "text", array: false };
+        assert!([Type::TEXT, Type::VARCHAR, Type::BPCHAR, Type::NAME].iter().all(|ty| text.is(ty)));
+        assert!(![Type::INT4, Type::TEXT_ARRAY, Type::BYTEA, Type::JSON].iter().any(|ty| text.is(ty)));
+        // A domain's array has an id of its own, and its elements are the domain's.
+        let email = custom("email", 20001, Kind::Domain(Type::TEXT));
+        let emails = Column { name: "c", ty: PgType::array(1009, 25), sql: "text", array: true };
+        assert!(emails.is(&custom("_email", 20002, Kind::Array(email.clone()))) && emails.is(&Type::TEXT_ARRAY) && !emails.is(&email));
+        let mood = Column { name: "c", ty: PgType::OTHER, sql: "mood", array: false };
+        let of = |name: &str| custom(name, 20003, Kind::Enum(vec!["ok".into()]));
+        assert!(mood.is(&of("mood")) && !mood.is(&of("feeling")) && !mood.is(&Type::TEXT));
+        let ids = Column { name: "c", ty: PgType::of(30), sql: "oidvector", array: false };
+        assert!(ids.is(&Type::OID_VECTOR));
     }
 
     #[test]
-    fn an_array_of_a_domain_is_read_as_its_base() {
-        let domain = Type::new("email".into(), 20001, Kind::Domain(Type::TEXT), "public".into());
-        let array = Type::new("_email".into(), 20002, Kind::Array(domain), "public".into());
-        assert!(<Array<String> as FromSql>::accepts(&array));
-        assert!(!<Array<i32> as FromSql>::accepts(&array));
+    fn a_parameter_only_the_database_knows_is_left_to_it() {
+        let arg = |ty| Arg::new("p", ty, &1i32);
+        assert_eq!((arg(PgType::of(23)).declared(), arg(PgType::OTHER).declared().oid()), (Type::INT4, 0));
+        assert_eq!(arg(PgType::of(23)).write(&Type::INT4).unwrap(), 1i32.to_be_bytes());
+        // Four bytes that a float4 would read as another number.
+        assert!(arg(PgType::of(23)).write(&Type::FLOAT4).is_err());
+        let id = custom("id", 20001, Kind::Domain(Type::INT4));
+        assert!(arg(PgType::of(23)).write(&id).is_ok());
     }
 }

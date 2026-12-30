@@ -84,6 +84,34 @@ mod contact_arrays {}
 #[reylo::sql("select d as card from cards d")]
 mod card_rows {}
 
+#[reylo::sql("select to_jsonb(:contact::contacts) as doc")]
+mod echo_contact {}
+
+#[reylo::sql("select to_jsonb(:contacts::contacts[]) as doc")]
+mod echo_contacts {}
+
+#[reylo::sql("select to_jsonb(:card::cards) as doc")]
+mod echo_card {}
+
+#[reylo::sql("select given, family from unnest(:contacts::contacts[]) where family <> :family")]
+mod other_contacts {}
+
+#[reylo::sql("select to_jsonb(r.contact) as doc from :rows::rows(contact contacts) as r")]
+mod echo_contact_rows {}
+
+/// Row values written on `db`, each read back as the database names its fields.
+async fn echo_row_values<'c>(db: impl reylo::PgSession<'c>, stream: bool) -> sqlx::Result<serde_json::Value> {
+    let ada = echo_contacts::Contacts { id: Some(1), given: Some("Ada".into()), family: Some("Lovelace".into()) };
+    if !stream {
+        return Ok(serde_json::to_value(echo_contacts::Query { contacts: vec![ada] }.run(db).await?.doc).expect("JSON"));
+    }
+    let mary = other_contacts::Contacts { id: None, given: Some("Mary".into()), family: Some("Somerville".into()) };
+    // The values are the stream's own, and the text the caller's.
+    let family = String::from("Lovelace");
+    let rows: Vec<_> = other_contacts::Query { contacts: vec![mary], family: &family }.stream(db).try_collect().await?;
+    Ok(serde_json::json!([rows[0].given, rows[0].family]))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database");
@@ -674,35 +702,58 @@ async fn main() -> Result<(), sqlx::Error> {
     tx.rollback().await?;
     println!("35. uuids       {link:?}, {error}");
 
-    // A table whose columns another database holds in another order. `select *` is read by the columns'
-    // names, and a row value, whose fields Postgres sends by position alone, is refused.
+    // A table whose columns another database holds in another order. Its rows and row values, which Postgres
+    // takes and gives by position, are read and written by their fields' names, at any depth.
     {
         use sqlx::Connection;
-        let mut conn = sqlx::PgConnection::connect(&url).await?;
-        let entry = contact_rows::Query.run(&mut conn).await?.remove(0).entry;
-        let card = card_rows::Query.run(&mut conn).await?.remove(0).card;
-        assert_eq!((&*entry.given, &*entry.family), ("Ada", "Lovelace"));
-        assert_eq!((card.holder.given.as_deref(), card.holder.family.as_deref()), (Some("Ada"), Some("Lovelace")));
-        conn.close().await?;
+        let ada = serde_json::json!({ "id": 1, "given": "Ada", "family": "Lovelace" });
+        let turned = "drop table cards; drop table contacts; create table contacts (added text, family text not null, id int primary key, given text not null); alter table contacts drop column added;
+            create table cards (holder contacts not null, id int primary key); insert into contacts values ('Lovelace', 1, 'Ada'); insert into cards values (('Lovelace', 1, 'Ada'), 1)";
+        assert_eq!(echo_row_values(&pool, false).await?, serde_json::json!([ada]));
+        for setup in ["select 1", turned] {
+            // sqlx keeps what it reads of a type for as long as the connection is open.
+            let mut conn = sqlx::PgConnection::connect(&url).await?;
+            let mut tx = conn.begin().await?;
+            sqlx::raw_sql(setup).execute(&mut *tx).await?;
+            let contact = all_contacts::Query.run(&mut *tx).await?.remove(0);
+            let entry = contact_rows::Query.run(&mut *tx).await?.remove(0).entry;
+            assert_eq!((contact.id, &*contact.given, &*contact.family), (1, "Ada", "Lovelace"));
+            assert_eq!((entry.id, &*entry.given, &*entry.family), (1, "Ada", "Lovelace"));
+            let entries = contact_arrays::Query.run(&mut *tx).await?.entries.expect("one");
+            assert_eq!((&*entries[0].given, &*entries[0].family), ("Ada", "Lovelace"));
+            let card = card_rows::Query.run(&mut *tx).await?.remove(0).card;
+            assert_eq!((card.id, card.holder.given.as_deref(), card.holder.family.as_deref()), (1, Some("Ada"), Some("Lovelace")));
 
-        let mut conn = sqlx::PgConnection::connect(&url).await?;
-        sqlx::raw_sql("create temp table contacts (id int primary key, family text not null, given text not null); insert into contacts values (1, 'Lovelace', 'Ada'); create temp table cards (id int primary key, holder contacts not null); insert into cards values (1, (1, 'Lovelace', 'Ada'))").execute(&mut conn).await?;
-        let contact = all_contacts::Query.run(&mut conn).await?.remove(0);
-        assert_eq!((contact.id, &*contact.given, &*contact.family), (1, "Ada", "Lovelace"));
-        for error in [
-            contact_rows::Query.run(&mut conn).await.unwrap_err().to_string(),
-            contact_arrays::Query.run(&mut conn).await.unwrap_err().to_string(),
-            card_rows::Query.run(&mut conn).await.unwrap_err().to_string(),
-        ] {
-            assert!(error.contains("contacts is (id, family, given) on this database, and (id, given, family) on the one this query was typed with"), "{error}");
+            for _ in 0..2 {
+                let contact = echo_contact::Contacts { id: Some(1), given: Some("Ada".into()), family: Some("Lovelace".into()) };
+                assert_eq!(serde_json::to_value(echo_contact::Query { contact }.run(&mut *tx).await?.doc).expect("JSON"), ada);
+                assert_eq!(echo_row_values(&mut *tx, false).await?, serde_json::json!([ada]));
+                assert_eq!(echo_row_values(&mut *tx, true).await?, serde_json::json!(["Mary", "Somerville"]));
+                let holder = echo_card::Contacts { id: Some(1), given: Some("Ada".into()), family: Some("Lovelace".into()) };
+                let card = echo_card::Cards { id: Some(7), holder: Some(holder) };
+                assert_eq!(serde_json::to_value(echo_card::Query { card }.run(&mut *tx).await?.doc).expect("JSON"), serde_json::json!({ "id": 7, "holder": ada }));
+                let contact = echo_contact_rows::Contacts { id: Some(1), given: Some("Ada".into()), family: Some("Lovelace".into()) };
+                let rows = echo_contact_rows::Query { rows: vec![echo_contact_rows::RowInput { contact: Some(contact) }] }.run(&mut *tx).await?;
+                assert_eq!(serde_json::to_value(&rows[0].doc).expect("JSON"), ada);
+            }
+            tx.rollback().await?;
         }
-        sqlx::raw_sql("alter table contacts add column added text").execute(&mut conn).await?;
-        let contact = reylo::query!("select * from contacts where id = 1").run(&mut conn).await?.expect("ada");
-        assert_eq!((&*contact.given, &*contact.family), ("Ada", "Lovelace"));
-        sqlx::raw_sql("alter table contacts rename column given to nickname").execute(&mut conn).await?;
-        let error = reylo::query!("select * from contacts limit 1").run(&mut conn).await.unwrap_err().to_string();
+
+        // A field the type no longer has is an error, whichever way the value goes, for as long as it is gone.
+        let mut conn = sqlx::PgConnection::connect(&url).await?;
+        let mut tx = conn.begin().await?;
+        sqlx::raw_sql("alter table contacts add column added text; alter table contacts rename column given to nickname").execute(&mut *tx).await?;
+        let gone = "the fields of public.contacts were (id, given, family) when the query was typed, and are (id, nickname, family, added) on this database: build again on this database's schema";
+        let unread = contact_rows::Query.run(&mut *tx).await.unwrap_err().to_string();
+        assert!(unread.contains(&gone.replace("public.", "")), "{unread}");
+        let refused = echo_row_values(&mut *tx, false).await.unwrap_err().to_string();
+        assert!(refused.contains(gone) && refused.contains("the parameter contacts can't be written"), "{refused}");
+        let error = reylo::query!("select * from contacts limit 1").run(&mut *tx).await.unwrap_err().to_string();
         assert_eq!(error, "no column found for name: given");
-        println!("36. order       {contact:?}, {error}");
+        sqlx::raw_sql("alter table contacts rename column nickname to given; alter table contacts drop column added").execute(&mut *tx).await?;
+        assert_eq!(echo_row_values(&mut *tx, false).await?, serde_json::json!([ada]));
+        tx.rollback().await?;
+        println!("36. order       {refused}, {error}");
     }
     Ok(())
 }

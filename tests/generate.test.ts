@@ -827,5 +827,5 @@ test("a generators: entry whose command is a built-in runs it beside the other g
   writeFileSync(join(root, ".reylo.yaml"), "generators:\n  ts: [reylo, generate:typescipt, q, --out, queries.ts]\n");
   const typo = reylo(root, ["generate"]);
   assert.equal(typo.status, 2);
-  assert.match(typo.err, /generator `ts` runs `reylo generate:typescipt`, which is no generator: a generator that runs reylo runs reylo generate:typescript or reylo generate:rust-sqlx/);
+  assert.match(typo.err, /generator `ts` runs `reylo generate:typescipt`, which is no generator: a generator that runs reylo runs reylo generate:typescript, reylo generate:rust-sqlx or reylo generate:rust-tokio-postgres/);
 });

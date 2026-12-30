@@ -19,7 +19,14 @@ use std::collections::{BTreeMap, HashMap};
 
 /// The built-in generators, each the command `reylo generate:<name>`, which a `generators:` entry runs
 /// when its command is `[reylo, generate:<name>, ...]`.
-pub const BUILTIN_GENERATORS: &[&str] = &["typescript", "rust-sqlx"];
+pub const BUILTIN_GENERATORS: &[&str] = &["typescript", "rust-sqlx", "rust-tokio-postgres"];
+
+/// Every built-in generator's command, in a sentence: `a, b and c`, with `and` the word before the last.
+pub fn builtin_commands(and: &str) -> String {
+    let commands: Vec<String> = BUILTIN_GENERATORS.iter().map(|name| format!("reylo generate:{name}")).collect();
+    let (last, rest) = commands.split_last().expect("there are generators");
+    format!("{} {and} {last}", rest.join(", "))
+}
 
 pub type Project = ProjectSettings<Migrate>;
 

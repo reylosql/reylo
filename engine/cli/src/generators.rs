@@ -10,7 +10,7 @@
 use crate::analyze::{check, failed_at, Session};
 use crate::problems;
 use reylo_engine::project::{self, Project};
-use reylo_engine_core::config::BUILTIN_GENERATORS;
+use reylo_engine_core::config::{builtin_commands, BUILTIN_GENERATORS};
 use reylo_engine::schema::{self, SchemaDescriptor};
 use reylo_engine::Failure;
 use reylo_engine_core::api::Analysis;
@@ -166,7 +166,7 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
                 .as_deref()
                 .map(|p| shown(&cwd, p))
                 .unwrap_or_else(|| ".reylo.yaml".to_string());
-            eprintln!("reylo generate: no generators configured under `generators:` in {file}; run reylo generate:typescript or reylo generate:rust-sqlx, or pass -- <command> (reylo generate --help)");
+            eprintln!("reylo generate: no generators configured under `generators:` in {file}; run {}, or pass -- <command> (reylo generate --help)", builtin_commands("or"));
             return 2;
         }
         project
@@ -228,12 +228,11 @@ fn available_generators(project: &Project) -> String {
 /// other than as `[reylo, generate:<name>, ...]`, as through `npx`: its output would be read as a
 /// JSON-RPC reply. `label` names it, as `generator \`queries\``.
 fn check_builtin(label: &str, command: &[String]) -> Result<(), String> {
-    let known: Vec<String> = BUILTIN_GENERATORS.iter().map(|b| format!("reylo generate:{b}")).collect();
     let is_builtin = |arg: &str| arg.strip_prefix("generate:").is_some_and(|b| BUILTIN_GENERATORS.contains(&b));
     match command {
         [reylo, rest @ ..] if reylo == "reylo" => match rest.first() {
             Some(sub) if is_builtin(sub) => Ok(()),
-            sub => Err(format!("{label} runs `reylo{}`, which is no generator: a generator that runs reylo runs {}", sub.map(|s| format!(" {s}")).unwrap_or_default(), known.join(" or "))),
+            sub => Err(format!("{label} runs `reylo{}`, which is no generator: a generator that runs reylo runs {}", sub.map(|s| format!(" {s}")).unwrap_or_default(), builtin_commands("or"))),
         },
         _ => {
             let is_reylo = |arg: &str| matches!(Path::new(arg).file_name().and_then(|n| n.to_str()), Some("reylo" | "reylo.exe"));

@@ -9,7 +9,7 @@
 //! }
 //! ```
 //!
-//! The public API is `rust_sqlx()` and the `RustSqlx` it returns. Every other item is hidden from
+//! The public API is `rust_sqlx()`, `rust_tokio_postgres()` and what each returns. Every other item is hidden from
 //! these docs: it belongs to Reylo's own crates and can change in any release.
 //!
 //! Each statement's module holds:
@@ -53,7 +53,7 @@ pub mod generate;
 #[cfg(feature = "generate")]
 mod builder;
 #[cfg(feature = "generate")]
-pub use builder::{rust_sqlx, RustSqlx};
+pub use builder::{rust_sqlx, rust_tokio_postgres, RustSqlx, RustTokioPostgres};
 
 /// Where a statement's byte stands in the string literal that holds it.
 #[doc(hidden)]
@@ -351,6 +351,11 @@ impl From<Options> for Features {
 }
 
 impl Features {
+    /// These, for queries on `driver`.
+    pub fn on(self, driver: Driver) -> Features {
+        Features { options: Options { driver, ..self.options }, ..self }
+    }
+
     pub fn module(self, dialect: Dialect, analysis: &Value, span: Span, overrides: &Overrides, shared: bool) -> syn::Result<Generated> {
         generate_items(dialect, self, analysis, span, overrides, if shared { Target::Shared } else { Target::Module })
     }
@@ -453,24 +458,27 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     if overrides.row.is_some() && columns.is_empty() {
         return Err(syn::Error::new(span, "the statement returns no rows, so its module has no `Row` for the crate's own to stand in for"));
     }
+    let on_tokio = options.driver == Driver::TokioPostgres;
+    if on_tokio && dialect != Dialect::Postgres {
+        return Err(syn::Error::new(span, "reylo::tokio_postgres runs Postgres's queries alone: use reylo::sqlx::query! or #[reylo::sqlx::sql]"));
+    }
     let (db, db_row) = match dialect {
+        _ if on_tokio => (quote!(), quote!(::reylo::__private::tokio::Row)),
         Dialect::Postgres => (quote!(::reylo::sqlx::Postgres), quote!(::reylo::sqlx::postgres::PgRow)),
         Dialect::Sqlite => (quote!(::reylo::sqlx::Sqlite), quote!(::reylo::sqlx::sqlite::SqliteRow)),
         Dialect::Mysql => (quote!(::reylo::sqlx::MySql), quote!(::reylo::sqlx::mysql::MySqlRow)),
     };
-    let on_tokio = options.driver == Driver::TokioPostgres;
-    if on_tokio && dialect != Dialect::Postgres {
-        return Err(syn::Error::new(span, "reylo::tokio_postgres runs Postgres's queries alone: use reylo::query! or #[reylo::sql], which run on sqlx"));
-    }
-    let mut tokio_reads = Vec::new();
+    let from = if on_tokio {
+        RowFrom { row: db_row.clone(), places: quote!(::reylo::__private::tokio::Places), result: quote!(::reylo::__private::tokio::Result), uuid: quote!(::reylo::__private::tokio::uuid) }
+    } else {
+        RowFrom { row: db_row.clone(), places: quote!(::reylo::__private::Places), result: quote!(::reylo::sqlx::Result), uuid: quote!(::reylo::__private::uuid) }
+    };
+    let mut column_types = Vec::new();
     let mut fields = Vec::new();
     let mut gets = Vec::new();
     let mut values = Vec::new();
     for (i, column) in columns.iter().enumerate() {
         let field = field_ident(&column.name, span)?;
-        if on_tokio && types.tokio_type(column.whole.as_ref().unwrap_or(&column.ty)).is_none() {
-            return Err(types.no_tokio(&column.ty, &column.name));
-        }
         // An enum is named after its column, so it lists what the column holds in every query, not what
         // this one's WHERE leaves of it.
         let shape = types.column(column.whole.as_ref().unwrap_or(&column.ty), column.nullable, &column.name)?;
@@ -484,7 +492,10 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             _ => quote!(::reylo::sqlx::Row::try_get::<#decode, _>(row, #place)?),
         };
         let mut read = quote!(let #local = #get;);
-        if !shape.decoded_as_is() {
+        if on_tokio {
+            read = shape.tokio_read(&local, &index);
+            column_types.push(types.tokio_column(&column.name, column.whole.as_ref().unwrap_or(&column.ty))?);
+        } else if !shape.decoded_as_is() {
             let decoded = shape.decode(quote!(#local), &column.name);
             // Typed, since a vector converts into the field's type with `From`, which the crate's
             // own row would take through `Into` again.
@@ -495,17 +506,12 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         let holds_uuid = shape.holds_uuid(&column.ty);
         // A field the crate declares may be the UUID such a column holds, which the field's type
         // says, so the trait reads the column itself.
-        let by_field = (whole_row || own.is_some()) && holds_uuid && options.uuid && !on_tokio;
-        if on_tokio {
-            let (read_ty, value) = shape.tokio_read(quote!(v));
-            let ty = shape.ty();
-            tokio_reads.push(quote!(let #local: #ty = { let v = ::reylo::__private::tokio::get::<#read_ty>(row, #index)?; #value };));
-        }
+        let by_field = (whole_row || own.is_some()) && holds_uuid && options.uuid;
         let mut convert = |at: Span| {
             let ident = format_ident!("__ReyloColumn{}", i, span = at);
             if by_field {
-                column_traits.push(column_or_uuid(&ident, column, &shape.ty(), dialect, &db_row, &place, quote!(#read ::core::result::Result::Ok(#local))));
-                let row = quote!(row, &places);
+                column_traits.push(column_or_uuid(&ident, column, &shape.ty(), dialect, &from, &place, quote!(#read ::core::result::Result::Ok(#local))));
+                let row = if on_tokio { quote!(row, places) } else { quote!(row, &places) };
                 quote_spanned!(at=> #ident::__reylo_from(#row)?)
             } else {
                 column_traits.push(column_into(&ident, column, &shape.ty(), holds_uuid));
@@ -555,7 +561,10 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     let mut declared = Vec::new();
     let mut declared_count = 0;
     let mut encodes = std::collections::HashMap::new();
-    let mut tokio_binds = std::collections::HashMap::new();
+    // Each parameter that holds a Postgres row value, with the statement's question of its fields' order.
+    let mut orders: std::collections::BTreeMap<String, (Ident, TokenStream)> = std::collections::BTreeMap::new();
+    let mut row_fields = std::collections::HashMap::new();
+    let mut param_types = std::collections::HashMap::new();
     let mut borrows = false;
     let order: Vec<String> = analysis["rewritten"]["order"].as_array().cloned().unwrap_or_default().iter().filter_map(|v| v.as_str().map(String::from)).collect();
     let mut uses = std::collections::HashMap::new();
@@ -576,17 +585,12 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                 syn::Error::new(span, format!("the parameter `{}` is not a Rust identifier: use a simple placeholder such as `:id` and {binding}", param.name))
             })?
         };
-        let declared_as = types.tokio_type(&param.ty);
-        if on_tokio && declared_as.is_none() {
-            return Err(types.no_tokio(&param.ty, &format!(":{}", param.name)));
-        }
         let (shape, borrowed) = types.param(&param.ty, param.nullable, &param.name)?;
         if expression && matches!(shape.innermost().1, types::Leaf::Structured { .. } | types::Leaf::Composite) {
             return Err(syn::Error::new(span, format!("use `#[reylo::sqlx::sql]` for the structured parameter `{}` so its input type has a name", param.name)));
         }
         let own = params_partial.and_then(|p| p.fields.iter().find(|f| f.name == param.name));
         let this = quote!(&self.#field);
-        let mut tokio_value = shape.tokio_bound(this.clone());
         let (ty, encode) = match own {
             Some(own) => {
                 let written = &own.ty;
@@ -602,9 +606,9 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                         let (ty, kind) = shape.innermost();
                         let convert = |v: TokenStream| match kind {
                             types::Leaf::Label => quote!(<#ty as ::reylo::Enum>::label(#from(#v))),
+                            _ if on_tokio => quote!(::reylo::__private::PgBinaryEnum(#from(#v))),
                             _ => quote!(#from(#v)),
                         };
-                        tokio_value = Some(bind_shape(index, &shape, this.clone(), 0, &|v| quote!(::reylo::__private::tokio::Label(#from(#v)))));
                         bind_shape(index, &shape, this, 0, &convert)
                     }
                     // Any other field the crate declares is bound as the parameter's own type, which
@@ -616,15 +620,13 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                         let index = declared_count;
                         declared_count += 1;
                         let text = types.takes_label(&param.ty);
-                        let (item, codec) = declared_param(index, param, &shape, borrowed, text, options.driver);
+                        let (item, codec) = declared_param(index, param, &shape, borrowed, text, on_tokio.then(|| types.json_writer(&param.ty)));
                         if let Some(codec) = codec {
                             vector_binds = true;
                             halfvec_binds |= codec == types::Codec::HalfVector;
                         }
                         declared.push(item);
-                        let bound = bind_declared(index, &param.name, &shape, this, 0, &mut declared, text);
-                        tokio_value = Some(bound.clone());
-                        bound
+                        bind_declared(index, &param.name, &shape, this, 0, &mut declared, text)
                     }
                 };
                 (quote!(#written), encode)
@@ -635,6 +637,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                 // Repeated placeholders bind once per occurrence. Only sqlx 0.9 can take
                 // a reference to the field without borrowing it for the life of a stream.
                 let encode = match shape.innermost().1 {
+                    _ if on_tokio => shape.tokio_write(this, &types.json_writer(&param.ty)),
                     types::Leaf::Plain | types::Leaf::Json(_) if expression => match uses.get(&param.name).copied() {
                         Some(2..) if options.sqlx_0_8 => shape.encode(this),
                         Some(2..) => this,
@@ -650,82 +653,125 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             None => (Vec::new(), syn::parse_quote!(pub)),
         };
         param_fields.push(quote!(#(#attrs)* #vis #field: #ty));
-        tokio_binds.insert(param.name.clone(), (field.clone(), tokio_value, declared_as));
+        if let (Dialect::Postgres, (row, types::Leaf::Composite), Some(sql)) = (dialect, shape.innermost(), types.row_type(&param.ty)) {
+            let (order, name, null) = (format_ident!("__reylo_order_{}", i), &param.name, format!("select null::{sql}"));
+            row_fields.insert(param.name.clone(), quote!(<#row>::__REYLO_FIELDS));
+            let ask = quote!(let #order = ::reylo::__private::row_order(&mut db, #null, #sql, &<#row>::__REYLO_FIELDS, #name).await?;);
+            orders.insert(param.name.clone(), (order, ask));
+        }
+        if on_tokio {
+            param_types.insert(param.name.clone(), types.pg_type(&param.ty)?);
+        }
         encodes.insert(param.name.clone(), encode);
     }
-    // Bound in the order the rewritten statement numbers them, a parameter written twice bound twice.
+    // Bound in the order the rewritten statement numbers them, a parameter written twice bound twice. A
+    // stream asks for a row value's order once it is read, so its values are made before.
     let mut binds = Vec::new();
+    let (mut made, mut binds_made) = (Vec::new(), Vec::new());
     for name in &order {
         let encode = encodes.get(name).cloned().unwrap_or_else(|| {
             let field = field_ident(name, span).map(|f| quote!(#f)).unwrap_or_default();
             quote!(::core::clone::Clone::clone(&self.#field))
         });
-        binds.push(quote!(.bind(#encode)));
+        if on_tokio {
+            let (value, ty, fields) = (format_ident!("__reylo_bind_{}", made.len()), &param_types[name], row_fields.get(name));
+            let fields = fields.map(|fields| quote!(.row_of(&#fields)));
+            made.push(quote!(let #value = #encode;));
+            binds.push(quote!(::reylo::__private::tokio::Arg::new(#name, #ty, &#value)#fields));
+            continue;
+        }
+        let bound = |value: TokenStream| match orders.get(name) {
+            Some((order, _)) => quote!(.bind(::reylo::__private::row_value(#value, &#order)?)),
+            None => quote!(.bind(#value)),
+        };
+        let value = format_ident!("__reylo_bind_{}", made.len());
+        binds_made.push(bound(quote!(#value)));
+        binds.push(bound(encode.clone()));
+        made.push(quote!(let #value = #encode;));
     }
 
     let text = analysis["rewritten"]["sql"].as_str().unwrap_or_default().to_string();
-    let query = quote!(::reylo::sqlx::query::<#db>(SQL) #(#binds)*);
     let cardinality = analysis["cardinality"].as_str();
-    // sqlx 0.8 binds a borrowed value for the life of the query, so a stream of rows lives no longer
-    // than the text it was given.
-    let outlives = (borrows && (!expression || options.sqlx_0_8)).then(|| quote!('a: 'e,));
-    let receiver = if expression { quote!(self) } else { quote!(&self) };
-    let (out, run, stream) = if columns.is_empty() {
-        (quote!(u64), quote!(::core::result::Result::Ok(#query.execute(db).await?.rows_affected())), quote!())
+    let (decode, methods) = if on_tokio {
+        tokio_postgres::Runs { columns: &column_types, reads: &gets, values: &values, made: &made, args: &binds, cardinality, expression, borrows }.tokens()
     } else {
-        match cardinality {
-            Some("one") => (quote!(Row), quote!(__reylo_decode(&::reylo::__private::exactly_one(#query.fetch(db), SQL).await?)), quote!()),
-            Some("at_most_one") => (
-                quote!(::core::option::Option<Row>),
-                quote!(match ::reylo::__private::at_most_one(#query.fetch(db), SQL).await? {
-                    ::core::option::Option::Some(row) => ::core::result::Result::Ok(::core::option::Option::Some(__reylo_decode(&row)?)),
-                    ::core::option::Option::None => ::core::result::Result::Ok(::core::option::Option::None),
-                }),
-                quote!(),
-            ),
-            _ => (
-                quote!(::std::vec::Vec<Row>),
-                quote!(#query.fetch_all(db).await?.iter().map(__reylo_decode).collect()),
-                quote! {
-                    /// Runs the statement and hands its rows on one at a time, as they arrive.
-                    #[allow(dead_code)]
-                    pub fn stream<'e, 'c: 'e, E>(#receiver, db: E) -> ::reylo::__private::BoxStream<'e, ::reylo::sqlx::Result<Row>>
-                    where
-                        #outlives
-                        E: 'e + ::reylo::sqlx::Executor<'c, Database = #db>,
-                    {
-                        ::reylo::__private::rows(#query.fetch(db), __reylo_decode)
-                    }
-                },
-            ),
-        }
-    };
-    let on_tokio = on_tokio.then(|| {
-        let order: Vec<_> = order
-            .iter()
-            .filter_map(|name| {
-                let (field, value, declared) = tokio_binds.get(name)?;
-                Some((field.clone(), tokio_postgres::Bound { value: value.clone(), declared: declared.clone()? }))
-            })
-            .collect();
-        tokio_postgres::items(cardinality, &tokio_reads, &values, &order)
-    });
-    let names = columns.iter().map(|c| &c.name);
-    let decode = if let Some(items) = &on_tokio {
-        Some(items.decode.clone())
-    } else {
-        // sqlx names a column it can't read by its place in the row.
-        (!columns.is_empty()).then(|| quote! {
-            #[allow(clippy::useless_conversion)]
-            fn __reylo_decode(row: &#db_row) -> ::core::result::Result<Row, ::reylo::sqlx::Error> {
-                let read = || -> ::core::result::Result<Row, ::reylo::sqlx::Error> {
-                    let places = ::reylo::__private::places(row, &[#(#names),*])?;
-                    #(#gets)*
-                    ::core::result::Result::Ok(Row { #(#values,)* })
-                };
-                read().map_err(|error| ::reylo::__private::named(row, error))
+        let query = quote!(::reylo::sqlx::query::<#db>(SQL) #(#binds)*);
+        // sqlx 0.8 binds a borrowed value for the life of the query, so a stream of rows lives no longer
+        // than the text it was given.
+        let outlives = (borrows && (!expression || options.sqlx_0_8)).then(|| quote!('a: 'e,));
+        let receiver = if expression { quote!(self) } else { quote!(&self) };
+        let asks: Vec<_> = orders.values().map(|(_, ask)| ask).collect();
+        let runs_on = |life: TokenStream| if asks.is_empty() { quote!(::reylo::sqlx::Executor<#life, Database = #db>) } else { quote!(::reylo::PgSession<#life>) };
+        let (out, run, stream) = if columns.is_empty() {
+            (quote!(u64), quote!(::core::result::Result::Ok(#query.execute(db).await?.rows_affected())), quote!())
+        } else {
+            match cardinality {
+                Some("one") => (quote!(Row), quote!(__reylo_decode(&::reylo::__private::exactly_one(#query.fetch(db), SQL).await?)), quote!()),
+                Some("at_most_one") => (
+                    quote!(::core::option::Option<Row>),
+                    quote!(match ::reylo::__private::at_most_one(#query.fetch(db), SQL).await? {
+                        ::core::option::Option::Some(row) => ::core::result::Result::Ok(::core::option::Option::Some(__reylo_decode(&row)?)),
+                        ::core::option::Option::None => ::core::result::Result::Ok(::core::option::Option::None),
+                    }),
+                    quote!(),
+                ),
+                _ => {
+                    let rows = if asks.is_empty() {
+                        quote!(::reylo::__private::rows(#query.fetch(db), __reylo_decode))
+                    } else {
+                        quote! {
+                            #(#made)*
+                            ::reylo::__private::rows_after(async move {
+                                let mut db = db;
+                                #(#asks)*
+                                ::core::result::Result::Ok(::reylo::__private::rows(::reylo::sqlx::query::<#db>(SQL) #(#binds_made)*.fetch(db), __reylo_decode))
+                            })
+                        }
+                    };
+                    let runs_on = runs_on(quote!('c));
+                    (quote!(::std::vec::Vec<Row>), quote!(#query.fetch_all(db).await?.iter().map(__reylo_decode).collect()), quote! {
+                        /// Runs the statement and hands its rows on one at a time, as they arrive.
+                        #[allow(dead_code)]
+                        pub fn stream<'e, 'c: 'e, E>(#receiver, db: E) -> ::reylo::__private::BoxStream<'e, ::reylo::sqlx::Result<Row>>
+                        where
+                            #outlives
+                            E: 'e + #runs_on,
+                        {
+                            #rows
+                        }
+                    })
+                }
             }
-        })
+        };
+        let asked = (!asks.is_empty()).then(|| quote!(let mut db = db; #(#asks)*));
+        let runs_on = runs_on(quote!('e));
+        let decode = (!columns.is_empty()).then(|| {
+            let names = columns.iter().map(|c| &c.name);
+            // sqlx names a column it can't read by its place in the row.
+            quote! {
+                #[allow(clippy::useless_conversion)]
+                fn __reylo_decode(row: &#db_row) -> ::core::result::Result<Row, ::reylo::sqlx::Error> {
+                    let read = || -> ::core::result::Result<Row, ::reylo::sqlx::Error> {
+                        let places = ::reylo::__private::places(row, &[#(#names),*])?;
+                        #(#gets)*
+                        ::core::result::Result::Ok(Row { #(#values,)* })
+                    };
+                    read().map_err(|error| ::reylo::__private::named(row, error))
+                }
+            }
+        });
+        let methods = quote! {
+            /// Runs the statement on a pool, a connection or a transaction.
+            pub async fn run<'e, E>(#receiver, db: E) -> ::reylo::sqlx::Result<#out>
+            where
+                E: #runs_on,
+            {
+                #asked
+                #run
+            }
+            #stream
+        };
+        (decode, methods)
     };
 
     let row = match (&overrides.row, columns.is_empty()) {
@@ -765,19 +811,6 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     let vector_binds = vector_binds.then(|| vector_bind_items(halfvec_binds));
     let vector_wire = finished.vector_wire.then(|| vector_wire_items(finished.halfvec_wire));
     let declared_items = (!declared.is_empty()).then(declared_items);
-    let methods = match &on_tokio {
-        Some(items) => items.methods(&out, expression, borrows),
-        None => quote! {
-            /// Runs the statement on a pool, a connection or a transaction.
-            pub async fn run<'e, E>(#receiver, db: E) -> ::reylo::sqlx::Result<#out>
-            where
-                E: ::reylo::sqlx::Executor<'e, Database = #db>,
-            {
-                #run
-            }
-            #stream
-        },
-    };
     let tokens = quote! {
         #(#nested)*
         #(#converts)*
@@ -1015,6 +1048,15 @@ fn column_into(ident: &Ident, column: &Column, ty: &TokenStream, needs_feature: 
     }
 }
 
+/// The driver's row a column is read from, where each column is in it, the driver's `Result`, and the
+/// function that makes a `Uuid` of a column's bytes or text.
+struct RowFrom {
+    row: TokenStream,
+    places: TokenStream,
+    result: TokenStream,
+    uuid: TokenStream,
+}
+
 /// [`column_into`] where the column's bytes or text may be a UUID, read by `read`: a field declared a
 /// `Uuid` is the one the column holds. Nothing in the schema says which column holds UUIDs, so the
 /// field does. No other fallible conversion is taken, so that an `i32` field over a `bigint` fails to
@@ -1022,7 +1064,8 @@ fn column_into(ident: &Ident, column: &Column, ty: &TokenStream, needs_feature: 
 /// take to overlap: a field's type picks the one that holds for it, since no bytes and no text convert
 /// into a `Uuid` with `Into`. A SQLite column stores either form whatever its declared type, as sqlx
 /// writes a `Uuid`'s bytes into a `TEXT` column, so there the value is read as it is stored.
-fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dialect, db_row: &TokenStream, place: &TokenStream, read: TokenStream) -> TokenStream {
+fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dialect, from: &RowFrom, place: &TokenStream, read: TokenStream) -> TokenStream {
+    let RowFrom { row: db_row, places, result, uuid } = from;
     let refusal = column_refusal(column, ty, Some(""));
     let name = &column.name;
     let one = quote!(::reylo::__private::Uuid);
@@ -1035,7 +1078,7 @@ fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dia
         }
         _ => quote!(<Self as #ident<#one>>::__reylo_read(row, places)),
     };
-    let uuid = quote!(::reylo::__private::uuid(#held, #name, SQL));
+    let uuid = quote!(#uuid(#held, #name, SQL));
     let impls = if column.nullable {
         vec![(&optional, uuid)]
     } else {
@@ -1045,7 +1088,7 @@ fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dia
         quote! {
             #[diagnostic::do_not_recommend]
             impl #ident<#one> for #field {
-                fn __reylo_from(row: &#db_row, places: &::reylo::__private::Places) -> ::reylo::sqlx::Result<Self> {
+                fn __reylo_from(row: &#db_row, places: &#places) -> #result<Self> {
                     #uuid
                 }
             }
@@ -1054,17 +1097,17 @@ fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dia
     quote! {
         #refusal
         trait #ident<__Via>: ::core::marker::Sized {
-            fn __reylo_read(row: &#db_row, places: &::reylo::__private::Places) -> ::reylo::sqlx::Result<#ty> {
+            fn __reylo_read(row: &#db_row, places: &#places) -> #result<#ty> {
                 #read
             }
-            fn __reylo_from(row: &#db_row, places: &::reylo::__private::Places) -> ::reylo::sqlx::Result<Self>;
+            fn __reylo_from(row: &#db_row, places: &#places) -> #result<Self>;
         }
         #[diagnostic::do_not_recommend]
         impl<__Field> #ident<()> for __Field
         where
             #ty: ::core::convert::Into<__Field>,
         {
-            fn __reylo_from(row: &#db_row, places: &::reylo::__private::Places) -> ::reylo::sqlx::Result<__Field> {
+            fn __reylo_from(row: &#db_row, places: &#places) -> #result<__Field> {
                 ::core::result::Result::Ok(::core::convert::Into::into(<Self as #ident<()>>::__reylo_read(row, places)?))
             }
         }
@@ -1075,7 +1118,7 @@ fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dia
 /// What the compiler says of a field `column`, of the Rust type `ty`, does not convert into. `uuid` is
 /// what a `Uuid` field needs, where the column may hold one.
 fn column_refusal(column: &Column, ty: &TokenStream, uuid: Option<&str>) -> TokenStream {
-    let shown = ty.to_string().replace(' ', "").replace("::reylo::sqlx::types::", "").replace("::std::string::", "").replace("::std::vec::", "").replace("::core::option::", "");
+    let shown = ty.to_string().replace(' ', "").replace("::reylo::sqlx::types::", "").replace("::reylo::tokio_postgres::types::", "").replace("::std::string::", "").replace("::std::vec::", "").replace("::core::option::", "");
     // A type the module itself declares (a built JSON object's struct) is named only once the
     // module's names are settled, after this message is written: say the column's own type instead.
     let reads = if shown.contains("__reylo") { format!("is {}", column.ty.label.as_deref().map_or_else(|| column.ty.short(), String::from)) } else { format!("reads as `{shown}`") };
@@ -1103,11 +1146,11 @@ fn column_refusal(column: &Column, ty: &TokenStream, uuid: Option<&str>) -> Toke
 /// JSON takes any value serde writes, as sqlx's `Json`; a cidr converts into its network type
 /// and is declared a cidr; a vector or a halfvec goes through reylo's codec. With the codec the
 /// parameter's kind takes, for `vector_bind_items`.
-fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: bool, text: bool, driver: Driver) -> (TokenStream, Option<types::Codec>) {
+fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: bool, text: bool, json: Option<TokenStream>) -> (TokenStream, Option<types::Codec>) {
     let ident = format_ident!("__ReyloParam{}", index);
     let (ty, leaf) = shape.innermost();
     let ty = if borrowed { quote!(::std::string::String) } else { ty.clone() };
-    let shown = ty.to_string().replace(' ', "").replace("::reylo::sqlx::types::", "").replace("::std::string::", "").replace("::std::vec::", "");
+    let shown = ty.to_string().replace(' ', "").replace("::reylo::sqlx::types::", "").replace("::reylo::tokio_postgres::types::", "").replace("::std::string::", "").replace("::std::vec::", "");
     // An array type by its element's name, as Postgres writes it: `_text` as `text[]`.
     let sql = match leaf {
         types::Leaf::Structured { many: true } => "a list of rows".to_string(),
@@ -1138,10 +1181,8 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             (accepts, Some(*codec), body)
         }
         types::Leaf::Json(_) => {
-            let json = match driver {
-                Driver::Sqlx => quote!(::reylo::sqlx::types::Json),
-                Driver::TokioPostgres => quote!(::reylo::tokio_postgres::types::Json),
-            };
+            // The wrapper of the value, sqlx's own or on tokio-postgres reylo's.
+            let json = json.unwrap_or_else(|| quote!(::reylo::sqlx::types::Json));
             let body = quote! {
                 impl<T: ::core::clone::Clone + ::reylo::serde::Serialize> #ident for T {
                     type Bound = #json<T>;
@@ -1475,7 +1516,7 @@ mod tests {
             }
             hidden = line == "#[doc(hidden)]" || hidden && (line.starts_with("#[") || line.starts_with("///"));
         }
-        assert_eq!(shown, ["pub use builder::{rust_sqlx, RustSqlx};"], "mark an item for Reylo's own crates #[doc(hidden)]");
+        assert_eq!(shown, ["pub use builder::{rust_sqlx, rust_tokio_postgres, RustSqlx, RustTokioPostgres};"], "mark an item for Reylo's own crates #[doc(hidden)]");
     }
 
     #[test]

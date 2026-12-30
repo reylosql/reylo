@@ -247,9 +247,7 @@ fn own(duration: bool) -> Option<Own> {
 /// The crates the expansion at `span` uses: those the project's `rust.codecs` names, else this crate's
 /// own, where the build has two for one kind of value, or jiff for a `duration`.
 fn features(driver: Driver, codecs: RustCodecs, duration: bool, span: proc_macro2::Span) -> Features {
-    let mut features = features_of(codecs, duration, span);
-    features.options.driver = driver;
-    features
+    features_of(codecs, duration, span).on(driver)
 }
 
 fn features_of(codecs: RustCodecs, duration: bool, span: proc_macro2::Span) -> Features {

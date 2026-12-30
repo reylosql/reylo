@@ -116,6 +116,13 @@ fi
 grep -q 'DateTime<Utc>' "$jiff_picks/error" || { cat "$jiff_picks/error"; exit 1; }
 rm -rf "$jiff_picks"
 echo '::endgroup::'
+echo '::group::demo-tokio-postgres, on Postgres'
+psql "$pg" -q -c 'drop database if exists rust_tokio' -c 'drop role if exists demo_app' -c 'create database rust_tokio'
+psql "$server/rust_tokio" -v ON_ERROR_STOP=1 -q -f rust/demo-tokio-postgres/schema.sql
+DATABASE_URL="$server/rust_tokio" cargo run -q -p demo-tokio-postgres --features live
+# With sqlx on too, whose queries the crate has beside these.
+DATABASE_URL="$server/rust_tokio" cargo run -q -p demo-tokio-postgres --features live,both
+echo '::endgroup::'
 echo '::group::demo-sqlite, on SQLite'
 DATABASE_URL=sqlite:demo.db cargo run -q -p demo-sqlite --features live --bin demo-sqlite
 # Two databases in one crate: a folder's own .reylo.yaml names the one its statements are typed from.

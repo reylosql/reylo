@@ -655,8 +655,10 @@ dependencies = [
 name = "demo-tokio-postgres"
 version = "0.0.0"
 dependencies = [
+ "chrono",
  "deadpool-postgres",
  "futures-util",
+ "pgvector",
  "reylo",
  "serde_json",
  "sqlx 0.9.1",
@@ -2254,7 +2256,6 @@ dependencies = [
  "postgres-protocol",
  "serde_core",
  "serde_json",
- "uuid",
 ]
 
 [[package]]
@@ -2532,11 +2533,13 @@ name = "reylo"
 version = "0.13.0"
 dependencies = [
  "bigdecimal",
+ "bit-vec 0.8.0",
  "chrono",
  "futures-core",
  "futures-util",
  "half",
  "ipnet",
+ "ipnetwork 0.21.1",
  "jiff",
  "mac_address",
  "reylo-macros",
