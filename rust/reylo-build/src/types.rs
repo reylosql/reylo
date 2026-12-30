@@ -405,9 +405,9 @@ pub(crate) struct JsonCheck {
 enum Checks {
     /// Against the parameter's own JSON Schema, by the item that holds it.
     Schema(Ident),
-    /// Each member by its `reylo::__private::Rule`, and its row's keys by `reylo::__private::Names`, of one row or
+    /// Each member by its `reylo::__private::Rule`, and the row by its `reylo::__private::Form`, of one row or
     /// `many`.
-    Members { many: bool, names: TokenStream2, rules: Vec<TokenStream2> },
+    Members { many: bool, form: TokenStream2, rules: Vec<TokenStream2> },
 }
 
 impl JsonCheck {
@@ -416,7 +416,7 @@ impl JsonCheck {
         let name = &self.name;
         match &self.of {
             Checks::Schema(schema) => quote!(::reylo::sqlx::types::Json(::reylo::__private::checked(#name, &#schema, #v))),
-            Checks::Members { many, names, rules } => quote!(::reylo::__private::held_rows(#name, #many, &#names, &[#(#rules),*], #v)),
+            Checks::Members { many, form, rules } => quote!(::reylo::__private::held_rows(#name, #many, &#form, &[#(#rules),*], #v)),
         }
     }
 }
@@ -780,8 +780,8 @@ impl Types {
         if let Kind::Array(a) = &t.kind {
             if self.plain_array(t) {
                 if at != Use::Column && self.of_whole_arrays(t) {
-                    let (schema, name) = qualified(t.label.as_deref().unwrap_or_default());
-                    let element = format!("{schema}{}{}", if schema.is_empty() { "" } else { "." }, unquoted(name).trim_start_matches('_'));
+                    // The domain's own name, in quotes where it needs them.
+                    let element = a.element.ty.label.as_deref().unwrap_or_default();
                     let instead = if at == Use::Param { format!("pass it as text, `:{label}::text::{element}[]`") } else { format!("declare it `text`, and cast it where the statement reads it, `{label}::{element}[]`") };
                     return Err(syn::Error::new(self.span, format!("{label} is an array of {element}, a domain over an array, which can't be sent as it is: {instead}")));
                 }
@@ -2048,12 +2048,9 @@ impl Types {
             if let Some(labels) = self.set_labels(&f.ty).filter(|_| own) {
                 rules.push(quote!((#key, ::reylo::__private::Rule::Set(&[#(#labels),*]))));
             }
-            let array = self.based(&f.ty);
-            if own && self.dialect == Dialect::Postgres && self.plain_array(&array) && matches!(&array.kind, Kind::Array(a) if !matches!(self.based(&a.element.ty).kind, Kind::Json(_) | Kind::JsonEncoded(_))) {
-                rules.push(quote!((#key, ::reylo::__private::Rule::Array)));
-            }
-            if own && self.dialect == Dialect::Mysql && matches!(array.kind, Kind::Float(_) | Kind::Decimal(_)) {
-                rules.push(quote!((#key, ::reylo::__private::Rule::Digits)));
+            if own && self.dialect == Dialect::Mysql && matches!(f.ty.kind, Kind::Float(_) | Kind::Decimal(_)) {
+                let narrows = matches!(&f.ty.kind, Kind::Float(float) if float.mantissa_bits <= 23);
+                rules.push(quote!((#key, ::reylo::__private::Rule::Digits { narrows: #narrows })));
             }
             if let Some(limit) = self.own_limit(&f.ty).filter(|_| own) {
                 rules.push(quote!((#key, ::reylo::__private::Rule::Fits(#limit))));
@@ -2062,21 +2059,31 @@ impl Types {
                 rules.push(quote!((#key, ::reylo::__private::Rule::Schema(&#schema))));
             }
         }
-        let names = if own { self.names(row) } else { quote!(::reylo::__private::Names::Any) };
-        (own || !rules.is_empty()).then_some(JsonCheck { name, of: Checks::Members { many, names, rules } })
+        let form = if own { self.fields_form(row) } else { quote!(::reylo::__private::Form::Any) };
+        (own || !rules.is_empty()).then_some(JsonCheck { name, of: Checks::Members { many, form, rules } })
     }
 
-    /// `reylo::__private::Names` of a row's members or a row value's fields.
-    fn names(&self, row: &StructType) -> TokenStream2 {
+    /// `reylo::__private::Form` of a row or a row value.
+    fn fields_form(&self, row: &StructType) -> TokenStream2 {
         let fields = row.fields.iter().map(|f| {
-            let (name, mut ty) = (&f.name, self.based(&f.ty));
-            while let Kind::Array(a) = &ty.clone().kind {
-                ty = Cow::Owned(self.based(&a.element.ty).into_owned());
-            }
-            let inside = if let Kind::Struct(s) = &ty.kind { self.names(s) } else { quote!(::reylo::__private::Names::Any) };
-            quote!((#name, #inside))
+            let (name, form) = (&f.name, self.form(&f.ty));
+            quote!((#name, #form))
         });
-        quote!(::reylo::__private::Names::Fields(&[#(#fields),*]))
+        quote!(::reylo::__private::Form::Fields(&[#(#fields),*]))
+    }
+
+    /// `reylo::__private::Form` of a value inside one.
+    fn form(&self, t: &Type) -> TokenStream2 {
+        let t = self.based(t);
+        match &t.kind {
+            Kind::Struct(s) => self.fields_form(s),
+            // One of JSON has one dimension, whose values may be lists of their own.
+            Kind::Array(a) if self.dialect == Dialect::Postgres && self.plain_array(&t) && !matches!(self.based(&a.element.ty).kind, Kind::Json(_) | Kind::JsonEncoded(_)) => {
+                let of = self.form(&a.element.ty);
+                quote!(::reylo::__private::Form::Array(&#of))
+            }
+            _ => quote!(::reylo::__private::Form::Any),
+        }
     }
 
     /// The item that holds `schema`, where the type a value of it is sent from doesn't hold it: one `own` to the
@@ -3089,11 +3096,14 @@ mod tests {
         assert_eq!(param(&ints()), "Vec<Nested<i32>>");
         // Arrays of a domain over an array are read, and neither bound as they are nor written in a row.
         for on in [on, Options::default().into()] {
-            let mut types = Types::with_features(Dialect::Postgres, on, BTreeMap::from([("public.ints".into(), "_int4".into())]), Span::call_site(), false);
+            let mut types = Types::with_features(Dialect::Postgres, on, BTreeMap::from([("public.ints".into(), "_int4".into()), (r#"public."SmallInts""#.into(), "_int4".into())]), Span::call_site(), false);
             let whole = list(ints().named("public.ints"), "public._ints");
             assert!(types.column(&whole, false, "c").is_ok());
             let refused = types.param(&whole, false, "p").err().expect("a refusal").to_string();
             assert!(refused.ends_with("pass it as text, `:p::text::public.ints[]`"), "{refused}");
+            let quoted = list(ints().named(r#"public."SmallInts""#), r#"public."_SmallInts""#);
+            let refused = types.param(&quoted, false, "p").err().expect("a refusal").to_string();
+            assert!(refused.ends_with(r#"pass it as text, `:p::text::public."SmallInts"[]`"#), "{refused}");
             let row = Type::structure(vec![reylo_engine_core::types::Field::new("cells", whole, false)]);
             let refused = types.param(&row, false, "r").err().expect("a refusal").to_string();
             assert!(refused.ends_with("declare it `text`, and cast it where the statement reads it, `cells::public.ints[]`"), "{refused}");
@@ -3142,10 +3152,16 @@ mod tests {
         };
         for (base, ty) in bases {
             let domain = BTreeMap::from([("public.d".to_string(), base.to_string())]);
-            let by_base = typed(BTreeMap::new(), ty.clone().named(base));
+            let mut by_base = typed(BTreeMap::new(), ty.clone().named(base));
             // An array of whole arrays is read, and not bound.
             assert!(by_base.0.is_ok() && by_base.1.is_ok() && by_base.2.is_ok() == (base != "_int4") && by_base.3.as_ref().is_ok_and(|(_, e)| e.is_some()), "{base}: {by_base:?}");
-            assert_eq!(typed(domain, ty.named("public.d")), by_base, "a domain over {base}");
+            let by_domain = typed(domain, ty.named("public.d"));
+            if by_base.2.is_err() {
+                // Whose error names the domain.
+                assert!(by_domain.2.as_ref().is_err_and(|e| e.contains("`:e::text::public.d[]`")), "{by_domain:?}");
+                by_base.2 = by_domain.2.clone();
+            }
+            assert_eq!(by_domain, by_base, "a domain over {base}");
         }
         // A cidr behind a domain is still bound declared a cidr.
         let cidr = typed(BTreeMap::from([("public.d".to_string(), "cidr".to_string())]), net().named("public.d"));

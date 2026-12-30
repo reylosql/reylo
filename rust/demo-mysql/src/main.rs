@@ -92,8 +92,18 @@ mod numbers {}
 #[reylo::sql("select r.x as x, r.y as y, r.n as n from :rows::rows(id int not null, x double not null, y float not null, n decimal(20, 18) not null) as r order by r.id")]
 mod own_numbers {
     pub struct Params {
-        pub rows: Vec<reylo::serde_json::Value>,
+        pub rows: Vec<crate::Numbers>,
     }
+}
+
+/// A row of the crate's own, whose numbers serde writes as numbers.
+#[derive(reylo::serde::Serialize)]
+#[serde(crate = "reylo::serde")]
+pub struct Numbers {
+    id: i32,
+    x: f64,
+    y: f32,
+    n: Decimal,
 }
 
 #[reylo::sql("select r.days as days from :rows::rows(days set('mon', 'tue', 'wed')) as r")]
@@ -259,7 +269,7 @@ async fn main() -> Result<(), sqlx::Error> {
     let read = numbers::Query { rows }.run(&pool).await?;
     assert_eq!(read.len(), sent.len());
     read.iter().enumerate().for_each(|(i, row)| same(i, row.x.unwrap(), row.y.unwrap(), row.n.unwrap()));
-    let rows = sent.iter().zip(0..).map(|((x, y, n), id)| reylo::serde_json::json!({ "id": id, "x": x, "y": y, "n": n })).collect();
+    let rows = sent.iter().zip(0..).map(|(&(x, y, n), id)| Numbers { id, x, y, n }).collect();
     own_numbers::Query { rows }.run(&pool).await?.iter().enumerate().for_each(|(i, row)| same(i, row.x.unwrap(), row.y.unwrap(), row.n.unwrap()));
 
     // Writes, in a transaction that is rolled back: each returns how many rows it wrote.
