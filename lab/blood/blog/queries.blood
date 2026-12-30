@@ -6,7 +6,8 @@ namespace blog.queries
 @derive(Eq)
 pub struct Unreadable {
     pub query: str,
-    /// The column, or nothing where the rows themselves are wrong.
+    /// The column, with the place in a document the query builds, as `posts[3].at`, or nothing where
+    /// the rows themselves are wrong.
     pub column: str,
     pub why: str,
 }
@@ -294,7 +295,7 @@ pub struct AddUserRow {
 
 impl ReyloRow for AddUserRow {
     fn columns() -> Vec<str> { ["id", "created_at"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         AddUserRow {
             id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
             created_at: reylo_timestamp(r.vals[reylo_at(map, 1, mut seen)])?,
@@ -326,11 +327,11 @@ pub struct AuthorKeyRow {
 
 impl ReyloRow for AuthorKeyRow {
     fn columns() -> Vec<str> { ["id", "author_id", "notes"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         AuthorKeyRow {
             id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
             author_id: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
-            notes: reylo_opt(r.vals[reylo_at(map, 2, mut seen)], reylo_json)?,
+            notes: if r.vals[reylo_at(map, 2, mut seen)] is .Null { .None } else { .Some(reylo_built(r.vals[reylo_at(map, 2, mut seen)]) { v => reylo_items(v) { v => reylo_null(v) { v => reylo_leaf(v) { c => try { sql.FromVal.from_val(c)? } } } } }?) },
         }
     }
 }
@@ -355,7 +356,7 @@ pub struct CodeTextRow {
 
 impl ReyloRow for CodeTextRow {
     fn columns() -> Vec<str> { ["kept"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         CodeTextRow {
             kept: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
         }
@@ -378,7 +379,7 @@ pub struct CountRoleRow {
 
 impl ReyloRow for CountRoleRow {
     fn columns() -> Vec<str> { ["total"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         CountRoleRow {
             total: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
         }
@@ -405,7 +406,7 @@ pub struct GetBlobRow {
 
 impl ReyloRow for GetBlobRow {
     fn columns() -> Vec<str> { ["raw", "tags", "price", "at", "meta"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         GetBlobRow {
             raw: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
             tags: [sql.FromVal.from_val(e)? for e in reylo_elements(r.vals[reylo_at(map, 1, mut seen)], ',')?],
@@ -451,7 +452,7 @@ pub struct GetSampleRow {
 
 impl ReyloRow for GetSampleRow {
     fn columns() -> Vec<str> { ["id", "small", "medium", "real4", "real8", "flag", "raw", "price", "day", "clock", "civil", "at", "roles", "counts", "span", "note", "settings", "test", "start"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         GetSampleRow {
             id: reylo_uuid(r.vals[reylo_at(map, 0, mut seen)])?,
             small: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
@@ -501,7 +502,7 @@ pub struct GetShapeRow {
 
 impl ReyloRow for GetShapeRow {
     fn columns() -> Vec<str> { ["centre", "boxes", "raws", "docs", "paid", "closes", "seen"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         GetShapeRow {
             centre: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
             boxes: [sql.FromVal.from_val(e)? for e in reylo_elements(r.vals[reylo_at(map, 1, mut seen)], ';')?],
@@ -535,7 +536,7 @@ pub struct GetUserRow {
 
 impl ReyloRow for GetUserRow {
     fn columns() -> Vec<str> { ["id", "email", "name", "bio", "role", "created_at"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         GetUserRow {
             id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
             email: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
@@ -612,7 +613,7 @@ pub struct InsertUsersRow {
 
 impl ReyloRow for InsertUsersRow {
     fn columns() -> Vec<str> { ["id", "role"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         InsertUsersRow {
             id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
             role: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
@@ -639,7 +640,7 @@ pub struct InvoiceRow {
 
 impl ReyloRow for InvoiceRow {
     fn columns() -> Vec<str> { ["id", "total", "tax", "day"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         InvoiceRow {
             id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
             total: reylo_decimal(r.vals[reylo_at(map, 1, mut seen)])?,
@@ -673,7 +674,7 @@ pub struct ListDraftsRow {
 
 impl ReyloRow for ListDraftsRow {
     fn columns() -> Vec<str> { ["id", "status", "role"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         ListDraftsRow {
             id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
             status: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
@@ -696,7 +697,7 @@ pub struct ListPeopleRow {
 
 impl ReyloRow for ListPeopleRow {
     fn columns() -> Vec<str> { ["id", "given", "family"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         ListPeopleRow {
             id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
             given: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
@@ -727,7 +728,7 @@ pub struct PostsByUserRow {
 
 impl ReyloRow for PostsByUserRow {
     fn columns() -> Vec<str> { ["id", "user_id", "title", "status", "tags", "author"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         PostsByUserRow {
             id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
             user_id: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
@@ -784,7 +785,7 @@ pub struct ShapeTextRow {
 
 impl ReyloRow for ShapeTextRow {
     fn columns() -> Vec<str> { ["centre", "boxes", "raws", "docs", "paid", "closes"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         ShapeTextRow {
             centre: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
             boxes: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
@@ -805,23 +806,36 @@ pub struct UserWithPostsParams {
     pub email: view str,
 }
 
-@derive(Copy, std.Json, Eq, Show)
-pub enum UserWithPostsProfileRole {
-    @std.Json(rename: "admin") Admin,
-    @std.Json(rename: "member") Member,
-}
-
-@derive(std.Json, Eq, Show)
+@derive(Eq, Show)
 pub struct UserWithPostsProfile {
     pub name: str,
-    pub role: UserWithPostsProfileRole,
+    pub role: UserRole,
 }
 
-@derive(std.Json, Eq, Show)
+priv fn UserWithPostsProfile.read(v: std.json.Value) -> Result<UserWithPostsProfile, ReyloMisread> {
+    try {
+        UserWithPostsProfile {
+            name: reylo_key(v, "name") { v => reylo_leaf(v) { c => try { sql.FromVal.from_val(c)? } } }?,
+            role: reylo_key(v, "role") { v => reylo_leaf(v) { c => try { sql.FromVal.from_val(c)? } } }?,
+        }
+    }
+}
+
+@derive(Eq, Show)
 pub struct UserWithPostsPostsItem {
     pub id: i64,
     pub title: str,
-    pub published_at: Option<str>,
+    pub published_at: Option<std.time.Timestamp>,
+}
+
+priv fn UserWithPostsPostsItem.read(v: std.json.Value) -> Result<UserWithPostsPostsItem, ReyloMisread> {
+    try {
+        UserWithPostsPostsItem {
+            id: reylo_key(v, "id") { v => reylo_leaf(v) { c => try { reylo_int(c)? } } }?,
+            title: reylo_key(v, "title") { v => reylo_leaf(v) { c => try { sql.FromVal.from_val(c)? } } }?,
+            published_at: reylo_key(v, "published_at") { v => reylo_null(v) { v => reylo_leaf(v) { c => try { reylo_timestamp(c)? } } } }?,
+        }
+    }
 }
 
 @derive(Eq, Show)
@@ -833,11 +847,11 @@ pub struct UserWithPostsRow {
 
 impl ReyloRow for UserWithPostsRow {
     fn columns() -> Vec<str> { ["id", "profile", "posts"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         UserWithPostsRow {
             id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
-            profile: reylo_json(r.vals[reylo_at(map, 1, mut seen)])?,
-            posts: reylo_json(r.vals[reylo_at(map, 2, mut seen)])?,
+            profile: reylo_built(r.vals[reylo_at(map, 1, mut seen)], UserWithPostsProfile.read)?,
+            posts: reylo_built(r.vals[reylo_at(map, 2, mut seen)]) { v => reylo_items(v, UserWithPostsPostsItem.read) }?,
         }
     }
 }
@@ -855,8 +869,11 @@ where u.email = $1"#, [sql.text(p.email.to_owned())])?)?
 /// A query's row: its columns' names, and its reader, which notes the column it is at in `seen`.
 priv trait ReyloRow {
     fn columns() -> Vec<str>
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error }
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread }
 }
+
+/// Where in a document a value can't be read, as `[3].at`, and why.
+priv struct ReyloMisread { at: str, why: str }
 
 /// The statement as Reylo analyzed it, prepared once a connection.
 priv fn reylo_rows(kind: sql.BatchKind, text: str, values: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
@@ -883,10 +900,10 @@ priv fn reylo_read<T: ReyloRow>(query: str, rows: sql.Rows) -> Vec<T> fails { Un
     }
     for row in rows.items {
         let seen: u64 = 0
-        match try { T.read(row, map.view_of(), mut seen)? } {
-            .Ok(one) => out.push(one),
-            .Err(_) => fail Unreadable { query: query.clone(), column: columns[seen].clone(), why: reylo_why(row.vals[map[seen].to_u64()]) },
-        }
+        out.push(try { T.read(row, map.view_of(), mut seen)? } catch {
+            ReyloMisread { at, why } => fail Unreadable { query: query.clone(), column: "${columns[seen]}$at", why },
+            _ => fail Unreadable { query: query.clone(), column: columns[seen].clone(), why: reylo_why(row.vals[map[seen].to_u64()]) },
+        })
     }
     out
 }
@@ -1214,4 +1231,70 @@ priv fn reylo_sent_json<T: std.Json + std.Eq>(v: T, query: str, column: str) -> 
     let back: Option<T> = try { std.json.decode<T>(json)? }
     if back is .Some(same) && same == v { return json }
     fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold NaN or an infinity, which JSON has no form for" }
+}
+
+/// A document the statement built.
+priv fn reylo_built<T>(cell: sql.Val, read: |std.json.Value| -> Result<T, ReyloMisread>) -> T fails { sql.Error, ReyloMisread } {
+    let s = reylo_text(cell)?
+    if s.contains("\\ud") || s.contains("\\uD") { reylo_surrogates(s)? }
+    let json = try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => fail sql.Error.Decode }
+    read(json)?
+}
+
+/// A value Postgres wrote into a document, as the text it has in an array of its type.
+priv fn reylo_leaf<T>(v: std.json.Value, read: |sql.Val| -> Result<T, sql.Error>) -> Result<T, ReyloMisread> {
+    reylo_scalar(match v {
+        .Null => .Null,
+        .Bool { value } => .Text(if value { "t" } else { "f" }),
+        .Number { value } => .Text(value.text.clone()),
+        .Str { value } => .Text(value.clone()),
+        _ => return reylo_nested(),
+    }, read)
+}
+
+priv fn reylo_scalar<T>(cell: sql.Val, read: |sql.Val| -> Result<T, sql.Error>) -> Result<T, ReyloMisread> {
+    match read(cell) {
+        .Ok(x) => .Ok(x),
+        .Err(_) => .Err(ReyloMisread { at: "", why: reylo_why(cell) }),
+    }
+}
+
+priv fn reylo_nested<T>() -> Result<T, ReyloMisread> { .Err(ReyloMisread { at: "", why: "can't hold a list or an object" }) }
+
+/// The value under a key: the last, where a `json` has it twice.
+priv fn reylo_key<T>(o: std.json.Value, key: str, read: |std.json.Value| -> Result<T, ReyloMisread>) -> T fails { ReyloMisread } {
+    let .Some(x) = reylo_maybe(o, key, read)? else { fail ReyloMisread { at: ".$key", why: "is missing" } }
+    x
+}
+
+priv fn reylo_maybe<T>(o: std.json.Value, key: str, read: |std.json.Value| -> Result<T, ReyloMisread>) -> Option<T> fails { ReyloMisread } {
+    if !o.is_object() { fail ReyloMisread { at: "", why: "isn't an object" } }
+    let .Some(v) = o.get_view(key) else { return .None }
+    match read(v) {
+        .Ok(x) => .Some(x),
+        .Err(e) => fail ReyloMisread { at: ".$key${e.at}", why: e.why.clone() },
+    }
+}
+
+priv fn reylo_null<T>(v: std.json.Value, read: |std.json.Value| -> Result<T, ReyloMisread>) -> Result<Option<T>, ReyloMisread> {
+    if v.is_null() { return .Ok(.None) }
+    match read(v) {
+        .Ok(x) => .Ok(.Some(x)),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn reylo_items<T>(v: std.json.Value, read: |std.json.Value| -> Result<T, ReyloMisread>) -> Result<Vec<T>, ReyloMisread> {
+    if !v.is_array() { return .Err(ReyloMisread { at: "", why: "isn't a list" }) }
+    try { [reylo_nth(v, i, v.len(), read)? for i in 0..v.len()] }
+}
+
+/// The value at a place of a list of `n`.
+priv fn reylo_nth<T>(v: std.json.Value, i: u64, n: u64, read: |std.json.Value| -> Result<T, ReyloMisread>) -> T fails { ReyloMisread } {
+    if !v.is_array() || v.len() != n { fail ReyloMisread { at: "", why: "isn't a list of $n" } }
+    let .Some(item) = v.at_view(i) else { fail ReyloMisread { at: "[$i]", why: "is missing" } }
+    match read(item) {
+        .Ok(x) => x,
+        .Err(e) => fail ReyloMisread { at: "[$i]${e.at}", why: e.why.clone() },
+    }
 }

@@ -6,7 +6,8 @@ namespace codecs.queries
 @derive(Eq)
 pub struct Unreadable {
     pub query: str,
-    /// The column, or nothing where the rows themselves are wrong.
+    /// The column, with the place in a document the query builds, as `posts[3].at`, or nothing where
+    /// the rows themselves are wrong.
     pub column: str,
     pub why: str,
 }
@@ -81,9 +82,17 @@ pub struct FindReadingParams {
     pub id: view str,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(Eq, Show)
 pub struct FindReadingDoc {
     pub total: decimal.Decimal,
+}
+
+priv fn FindReadingDoc.read(v: std.json.Value) -> Result<FindReadingDoc, ReyloMisread> {
+    try {
+        FindReadingDoc {
+            total: reylo_key(v, "total") { v => reylo_leaf(v) { c => try { reylo_decimal(c)? } } }?,
+        }
+    }
 }
 
 @derive(Eq, Show)
@@ -105,7 +114,7 @@ pub struct FindReadingRow {
 
 impl ReyloRow for FindReadingRow {
     fn columns() -> Vec<str> { ["id", "day", "clock", "civil", "at", "total", "price", "meta", "embedding", "span", "host", "net", "doc"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         FindReadingRow {
             id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
             day: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
@@ -119,7 +128,7 @@ impl ReyloRow for FindReadingRow {
             span: reylo_duration(r.vals[reylo_at(map, 9, mut seen)])?,
             host: reylo_ip(r.vals[reylo_at(map, 10, mut seen)])?,
             net: reylo_network(r.vals[reylo_at(map, 11, mut seen)])?,
-            doc: reylo_exact_json(r.vals[reylo_at(map, 12, mut seen)])?,
+            doc: reylo_built(r.vals[reylo_at(map, 12, mut seen)], FindReadingDoc.read)?,
         }
     }
 }
@@ -133,9 +142,17 @@ pub struct ReadingDocParams {
     pub id: view str,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(Eq, Show)
 pub struct ReadingDocDoc {
     pub total: decimal.Decimal,
+}
+
+priv fn ReadingDocDoc.read(v: std.json.Value) -> Result<ReadingDocDoc, ReyloMisread> {
+    try {
+        ReadingDocDoc {
+            total: reylo_key(v, "total") { v => reylo_leaf(v) { c => try { reylo_decimal(c)? } } }?,
+        }
+    }
 }
 
 @derive(Eq, Show)
@@ -145,9 +162,9 @@ pub struct ReadingDocRow {
 
 impl ReyloRow for ReadingDocRow {
     fn columns() -> Vec<str> { ["doc"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         ReadingDocRow {
-            doc: reylo_exact_json(r.vals[reylo_at(map, 0, mut seen)])?,
+            doc: reylo_built(r.vals[reylo_at(map, 0, mut seen)], ReadingDocDoc.read)?,
         }
     }
 }
@@ -160,8 +177,11 @@ pub fn reading_doc(p: ReadingDocParams) -> Option<ReadingDocRow> needs { sql.Db 
 /// A query's row: its columns' names, and its reader, which notes the column it is at in `seen`.
 priv trait ReyloRow {
     fn columns() -> Vec<str>
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error }
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread }
 }
+
+/// Where in a document a value can't be read, as `[3].at`, and why.
+priv struct ReyloMisread { at: str, why: str }
 
 /// The statement as Reylo analyzed it, prepared once a connection.
 priv fn reylo_rows(kind: sql.BatchKind, text: str, values: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
@@ -188,10 +208,10 @@ priv fn reylo_read<T: ReyloRow>(query: str, rows: sql.Rows) -> Vec<T> fails { Un
     }
     for row in rows.items {
         let seen: u64 = 0
-        match try { T.read(row, map.view_of(), mut seen)? } {
-            .Ok(one) => out.push(one),
-            .Err(_) => fail Unreadable { query: query.clone(), column: columns[seen].clone(), why: reylo_why(row.vals[map[seen].to_u64()]) },
-        }
+        out.push(try { T.read(row, map.view_of(), mut seen)? } catch {
+            ReyloMisread { at, why } => fail Unreadable { query: query.clone(), column: "${columns[seen]}$at", why },
+            _ => fail Unreadable { query: query.clone(), column: columns[seen].clone(), why: reylo_why(row.vals[map[seen].to_u64()]) },
+        })
     }
     out
 }
@@ -234,12 +254,6 @@ priv fn reylo_text(v: sql.Val) -> str fails { sql.Error } {
     s.to_owned()
 }
 
-priv fn reylo_json<T: std.Json>(v: sql.Val) -> T fails { sql.Error } {
-    let s = reylo_text(v)?
-    if s.contains("\\ud") || s.contains("\\uD") { reylo_surrogates(s)? }
-    try { std.json.decode<T>(s)? } catch { std.json.Bad { .. } => fail sql.Error.Decode }
-}
-
 /// Half a surrogate pair is a character to a `json` column alone, and none to Blood, whose reader
 /// would put another there.
 priv fn reylo_surrogates(s: str) fails { sql.Error } {
@@ -271,32 +285,6 @@ priv fn reylo_unit(b: [u8], i: u64) -> u32 {
     }
     code
 }
-
-/// A document that holds a `decimal.Decimal`, whose own reader rounds a number it can't hold: each
-/// long one is checked first.
-priv fn reylo_exact_json<T: std.Json>(v: sql.Val) -> T fails { sql.Error } {
-    let s = reylo_text(v)?
-    let b: [u8] = s
-    let n = b.len()
-    let i: u64 = 0
-    while i < n {
-        if b[i] == '"' {
-            i += 1
-            while i < n && b[i] != '"' { i += if b[i] == '\\' { 2 } else { 1 } }
-            i += 1
-        } else if reylo_numeric(b[i]) {
-            let start = i
-            while i < n && reylo_numeric(b[i]) { i += 1 }
-            if i - start > 28 { let _ = reylo_decimal(sql.text(s[start..i].clone()))? }
-        } else {
-            i += 1
-        }
-    }
-    reylo_json(v)?
-}
-
-/// Whether a byte is part of a JSON number. The `e` of `true` and `false` is one, and too short.
-priv fn reylo_numeric(b: u8) -> bool { (b >= '0' && b <= '9') || b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E' }
 
 priv fn reylo_decimal(v: sql.Val) -> decimal.Decimal fails { sql.Error } {
     let s = reylo_text(v)?
@@ -391,4 +379,47 @@ priv fn reylo_document(json: str, query: str, column: str) -> str fails { Unread
 priv fn reylo_json_text(s: str, query: str, column: str) -> str fails { Unreadable } {
     try { let _ = std.json.Value.parse(s)? } catch { _ => fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold text that is no JSON value" } }
     s.clone()
+}
+
+/// A document the statement built.
+priv fn reylo_built<T>(cell: sql.Val, read: |std.json.Value| -> Result<T, ReyloMisread>) -> T fails { sql.Error, ReyloMisread } {
+    let s = reylo_text(cell)?
+    if s.contains("\\ud") || s.contains("\\uD") { reylo_surrogates(s)? }
+    let json = try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => fail sql.Error.Decode }
+    read(json)?
+}
+
+/// A value Postgres wrote into a document, as the text it has in an array of its type.
+priv fn reylo_leaf<T>(v: std.json.Value, read: |sql.Val| -> Result<T, sql.Error>) -> Result<T, ReyloMisread> {
+    reylo_scalar(match v {
+        .Null => .Null,
+        .Bool { value } => .Text(if value { "t" } else { "f" }),
+        .Number { value } => .Text(value.text.clone()),
+        .Str { value } => .Text(value.clone()),
+        _ => return reylo_nested(),
+    }, read)
+}
+
+priv fn reylo_scalar<T>(cell: sql.Val, read: |sql.Val| -> Result<T, sql.Error>) -> Result<T, ReyloMisread> {
+    match read(cell) {
+        .Ok(x) => .Ok(x),
+        .Err(_) => .Err(ReyloMisread { at: "", why: reylo_why(cell) }),
+    }
+}
+
+priv fn reylo_nested<T>() -> Result<T, ReyloMisread> { .Err(ReyloMisread { at: "", why: "can't hold a list or an object" }) }
+
+/// The value under a key: the last, where a `json` has it twice.
+priv fn reylo_key<T>(o: std.json.Value, key: str, read: |std.json.Value| -> Result<T, ReyloMisread>) -> T fails { ReyloMisread } {
+    let .Some(x) = reylo_maybe(o, key, read)? else { fail ReyloMisread { at: ".$key", why: "is missing" } }
+    x
+}
+
+priv fn reylo_maybe<T>(o: std.json.Value, key: str, read: |std.json.Value| -> Result<T, ReyloMisread>) -> Option<T> fails { ReyloMisread } {
+    if !o.is_object() { fail ReyloMisread { at: "", why: "isn't an object" } }
+    let .Some(v) = o.get_view(key) else { return .None }
+    match read(v) {
+        .Ok(x) => .Some(x),
+        .Err(e) => fail ReyloMisread { at: ".$key${e.at}", why: e.why.clone() },
+    }
 }

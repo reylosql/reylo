@@ -6,7 +6,8 @@ namespace shop.queries
 @derive(Eq)
 pub struct Unreadable {
     pub query: str,
-    /// The column, or nothing where the rows themselves are wrong.
+    /// The column, with the place in a document the query builds, as `posts[3].at`, or nothing where
+    /// the rows themselves are wrong.
     pub column: str,
     pub why: str,
 }
@@ -163,7 +164,7 @@ pub struct AddOrderRow {
 
 impl ReyloRow for AddOrderRow {
     fn columns() -> Vec<str> { ["id", "placed_at"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         AddOrderRow {
             id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
             placed_at: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
@@ -238,7 +239,7 @@ pub struct GetCustomerRow {
 
 impl ReyloRow for GetCustomerRow {
     fn columns() -> Vec<str> { ["id", "email", "name", "tier", "avatar"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         GetCustomerRow {
             id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
             email: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
@@ -268,7 +269,7 @@ pub struct GetVisitRow {
 
 impl ReyloRow for GetVisitRow {
     fn columns() -> Vec<str> { ["at", "day", "seen", "checked"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         GetVisitRow {
             at: reylo_datetime(r.vals[reylo_at(map, 0, mut seen)])?,
             day: reylo_opt(r.vals[reylo_at(map, 1, mut seen)], reylo_date)?,
@@ -290,7 +291,7 @@ pub struct ListEventsRow {
 
 impl ReyloRow for ListEventsRow {
     fn columns() -> Vec<str> { ["payload"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         ListEventsRow {
             payload: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
         }
@@ -312,7 +313,7 @@ pub struct ListFilesRow {
 
 impl ReyloRow for ListFilesRow {
     fn columns() -> Vec<str> { ["raw", "price", "weight", "token"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         ListFilesRow {
             raw: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
             price: r.vals[reylo_at(map, 1, mut seen)].clone(),
@@ -336,7 +337,7 @@ pub struct ListPeopleRow {
 
 impl ReyloRow for ListPeopleRow {
     fn columns() -> Vec<str> { ["id", "given", "family"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         ListPeopleRow {
             id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
             given: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
@@ -368,7 +369,7 @@ pub struct OrderTotalsRow {
 
 impl ReyloRow for OrderTotalsRow {
     fn columns() -> Vec<str> { ["name", "orders", "total"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         OrderTotalsRow {
             name: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
             orders: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
@@ -389,17 +390,21 @@ pub struct OrderWithCustomerParams {
     pub id: i64,
 }
 
-@derive(Copy, std.Json, Eq, Show)
-pub enum OrderWithCustomerCustomerTier {
-    @std.Json(rename: "free") Free,
-    @std.Json(rename: "pro") Pro,
-}
-
-@derive(std.Json, Eq, Show)
+@derive(Eq, Show)
 pub struct OrderWithCustomerCustomer {
     pub id: i64,
     pub name: str,
-    pub tier: OrderWithCustomerCustomerTier,
+    pub tier: Tier,
+}
+
+priv fn OrderWithCustomerCustomer.read(v: std.json.Value) -> Result<OrderWithCustomerCustomer, ReyloMisread> {
+    try {
+        OrderWithCustomerCustomer {
+            id: reylo_key(v, "id") { v => reylo_cell(v) { c => try { sql.FromVal.from_val(c)? } } }?,
+            name: reylo_key(v, "name") { v => reylo_cell(v) { c => try { sql.FromVal.from_val(c)? } } }?,
+            tier: reylo_key(v, "tier") { v => reylo_cell(v) { c => try { sql.FromVal.from_val(c)? } } }?,
+        }
+    }
 }
 
 @derive(Eq, Show)
@@ -411,11 +416,11 @@ pub struct OrderWithCustomerRow {
 
 impl ReyloRow for OrderWithCustomerRow {
     fn columns() -> Vec<str> { ["id", "total", "customer"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         OrderWithCustomerRow {
             id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
             total: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
-            customer: reylo_json(r.vals[reylo_at(map, 2, mut seen)])?,
+            customer: reylo_built(r.vals[reylo_at(map, 2, mut seen)], OrderWithCustomerCustomer.read)?,
         }
     }
 }
@@ -439,7 +444,7 @@ pub struct SearchCustomersRow {
 
 impl ReyloRow for SearchCustomersRow {
     fn columns() -> Vec<str> { ["id", "name"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         SearchCustomersRow {
             id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
             name: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
@@ -473,7 +478,7 @@ pub struct VisitsOnRow {
 
 impl ReyloRow for VisitsOnRow {
     fn columns() -> Vec<str> { ["id"] }
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
         VisitsOnRow {
             id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
         }
@@ -488,8 +493,11 @@ pub fn visits_on(p: VisitsOnParams) -> Vec<VisitsOnRow> needs { sql.Db } fails {
 /// A query's row: its columns' names, and its reader, which notes the column it is at in `seen`.
 priv trait ReyloRow {
     fn columns() -> Vec<str>
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error }
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread }
 }
+
+/// Where in a document a value can't be read, as `[3].at`, and why.
+priv struct ReyloMisread { at: str, why: str }
 
 /// The statement as Reylo analyzed it, prepared once a connection.
 priv fn reylo_rows(kind: sql.BatchKind, text: str, values: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
@@ -516,10 +524,10 @@ priv fn reylo_read<T: ReyloRow>(query: str, rows: sql.Rows) -> Vec<T> fails { Un
     }
     for row in rows.items {
         let seen: u64 = 0
-        match try { T.read(row, map.view_of(), mut seen)? } {
-            .Ok(one) => out.push(one),
-            .Err(_) => fail Unreadable { query: query.clone(), column: columns[seen].clone(), why: reylo_why(row.vals[map[seen].to_u64()]) },
-        }
+        out.push(try { T.read(row, map.view_of(), mut seen)? } catch {
+            ReyloMisread { at, why } => fail Unreadable { query: query.clone(), column: "${columns[seen]}$at", why },
+            _ => fail Unreadable { query: query.clone(), column: columns[seen].clone(), why: reylo_why(row.vals[map[seen].to_u64()]) },
+        })
     }
     out
 }
@@ -565,12 +573,6 @@ priv fn reylo_opt<T>(v: sql.Val, read: sql.Val -> T fails E) -> Option<T> fails 
 priv fn reylo_text(v: sql.Val) -> str fails { sql.Error } {
     let .Some(s) = v.as_str() else { fail sql.Error.Decode }
     s.to_owned()
-}
-
-priv fn reylo_json<T: std.Json>(v: sql.Val) -> T fails { sql.Error } {
-    let s = reylo_text(v)?
-    if s.contains("\\ud") || s.contains("\\uD") { reylo_surrogates(s)? }
-    try { std.json.decode<T>(s)? } catch { std.json.Bad { .. } => fail sql.Error.Decode }
 }
 
 /// Half a surrogate pair is a character to a `json` column alone, and none to Blood, whose reader
@@ -755,4 +757,54 @@ priv fn reylo_sqlite_uuid(v: sql.Val) -> std.Uuid fails { sql.Error } {
     if b.len() != 16 { fail sql.Error.Decode }
     let hex = std.enc.hex_str(b.view_of())
     reylo_uuid(sql.text("${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"))?
+}
+
+/// A document the statement built.
+priv fn reylo_built<T>(cell: sql.Val, read: |std.json.Value| -> Result<T, ReyloMisread>) -> T fails { sql.Error, ReyloMisread } {
+    let s = reylo_text(cell)?
+    if s.contains("\\ud") || s.contains("\\uD") { reylo_surrogates(s)? }
+    let json = try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => fail sql.Error.Decode }
+    read(json)?
+}
+
+/// A value SQLite wrote into a document, as one of the kind its column holds.
+priv fn reylo_cell<T>(v: std.json.Value, read: |sql.Val| -> Result<T, sql.Error>) -> Result<T, ReyloMisread> {
+    reylo_scalar(match v {
+        .Null => .Null,
+        .Bool { value } => sql.bool(value),
+        .Number { value } => reylo_number(value.text),
+        .Str { value } => .Text(value.clone()),
+        _ => return reylo_nested(),
+    }, read)
+}
+
+/// A whole number is an integer to SQLite where 64 bits hold it.
+priv fn reylo_number(s: str) -> sql.Val {
+    let whole: Option<i64> = try { std.num.parse_i64(s)? }
+    let real: Option<f64> = try { std.num.parse_f64(s)? }
+    if whole is .Some(i) { sql.int(i) } else if real is .Some(x) { sql.real(x) } else { .Text(s.clone()) }
+}
+
+priv fn reylo_scalar<T>(cell: sql.Val, read: |sql.Val| -> Result<T, sql.Error>) -> Result<T, ReyloMisread> {
+    match read(cell) {
+        .Ok(x) => .Ok(x),
+        .Err(_) => .Err(ReyloMisread { at: "", why: reylo_why(cell) }),
+    }
+}
+
+priv fn reylo_nested<T>() -> Result<T, ReyloMisread> { .Err(ReyloMisread { at: "", why: "can't hold a list or an object" }) }
+
+/// The value under a key: the last, where a `json` has it twice.
+priv fn reylo_key<T>(o: std.json.Value, key: str, read: |std.json.Value| -> Result<T, ReyloMisread>) -> T fails { ReyloMisread } {
+    let .Some(x) = reylo_maybe(o, key, read)? else { fail ReyloMisread { at: ".$key", why: "is missing" } }
+    x
+}
+
+priv fn reylo_maybe<T>(o: std.json.Value, key: str, read: |std.json.Value| -> Result<T, ReyloMisread>) -> Option<T> fails { ReyloMisread } {
+    if !o.is_object() { fail ReyloMisread { at: "", why: "isn't an object" } }
+    let .Some(v) = o.get_view(key) else { return .None }
+    match read(v) {
+        .Ok(x) => .Some(x),
+        .Err(e) => fail ReyloMisread { at: ".$key${e.at}", why: e.why.clone() },
+    }
 }
