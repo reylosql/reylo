@@ -7,8 +7,8 @@
 // REYLO_ENGINE_PATH the reylo binary, else target/debug/reylo. MySQL's client is the one in MYSQL_CONTAINER,
 // else the one on the PATH. A value read is exact where it goes back through a parameter as the text the database
 // had, and one written where the database stores that text. Each value in each place is exact, refused with a
-// reason, or wrong, as one that didn't run is, which fails the run; JSON with no schema, whose numbers Rust reads
-// as an f64, is counted apart. results/ holds each run's counts and every value that isn't exact, and a run that
+// reason, or wrong, as one that didn't run is, which fails the run. Two are counted apart: JSON with no schema,
+// whose numbers Rust reads as an f64, and a write of a value whose read is refused, which Rust has none of. results/ holds each run's counts and every value that isn't exact, and a run that
 // differs from it fails; --bless writes it.
 //
 // The process, the session and the values are each in a time zone of their own, and the program runs twice: with
@@ -113,7 +113,7 @@ ${dialect === "postgres" ? 'pgvector = { version = "0.4", features = ["halfvec"]
 if (sqlx === "0.9") writeFileSync(path.join(app, "Cargo.lock"), readFileSync(path.join(root, "Cargo.lock")));
 
 // The modules, without the statements Reylo refuses, each kept with its reason.
-type Outcome = { type: string; value: string; place: string; result: "exact" | "refused" | "wrong" | "schemaless"; why: string; times: number };
+type Outcome = { type: string; value: string; place: string; result: "exact" | "refused" | "wrong" | "schemaless" | "unheld"; why: string; times: number };
 const outcomes: Outcome[] = [];
 const typeOf = (file: string) => Object.keys(cases).filter((k) => file.startsWith(`${k}_`)).sort((a, b) => b.length - a.length)[0]!;
 for (;;) {
@@ -148,7 +148,8 @@ for (const [k, c] of Object.entries(cases)) {
     ? { param: `same(&text, ${one("param", `v: ${param}`)}.map(|r| r.text.text()))`, member: `same(&text, ${input("member", `v: ${member}`)}.map(|r| r.map(|r| r.text.text()).text()))`, record_member: pair(member) }
     : { param: stored(one("param", `v: ${param}`)), member: stored(input("member", `v: ${member}`)) };
   const writes = Object.entries(writers).filter(([place]) => has(place));
-  const errors = (places: string[]) => `Err(e) => for place in [${places.map(literal).join(", ")}] { say(place, Err(e.to_string())); }`;
+  // A read that is refused leaves the places its value would be written to with none.
+  const errors = (read: string, to: string[] = []) => `Err(e) => { say(${literal(read)}, Err(e.to_string())); ${to.map((place) => `say(${literal(place)}, Err("unheld: ".into()));`).join(" ")} }`;
   const reads: string[] = [];
   const source = has("column") ? "column" : "through";
   if (!has(source) || !(writes.length || c.shown)) throw new Error(`nothing says whether a ${k} is read as it is`);
@@ -156,7 +157,7 @@ for (const [k, c] of Object.entries(cases)) {
   const read = c.shown
     ? `match [${c.shown.map(literal).join(", ")}][id as usize - 1] { shown if shown == v.to_string() => Ok(()), shown => Err(format!("wrong: {shown} was read as {v}")) }`
     : "written.iter().find(|(_, result)| result.is_ok()).unwrap_or(&written[0]).1.clone()";
-  reads.push(`match ${one(source, "id")} { Ok(row) => { let v = row.unwrap().v; let written: Vec<(&str, Result<(), String>)> = vec![${writes.map(([place, write]) => `(${literal(place)}, { let v = v.clone(); ${write} })`).join(", ")}]; say(${literal(source)}, ${read}); for (place, result) in written { say(place, result); } } ${errors([source, ...writes.map(([place]) => place)])} }`);
+  reads.push(`match ${one(source, "id")} { Ok(row) => { let v = row.unwrap().v; let written: Vec<(&str, Result<(), String>)> = vec![${writes.map(([place, write]) => `(${literal(place)}, { let v = v.clone(); ${write} })`).join(", ")}]; say(${literal(source)}, ${read}); for (place, result) in written { say(place, result); } } ${errors(source, writes.map(([place]) => place))} }`);
   // An array's and a row value's go back through a parameter of the same type.
   for (const [place, to, write] of [
     ["array", "array_param", `same(&row.text.text(), ${one("array_param", `v: vec![${element}]`)}.map(|r| r.text.text()))`],
@@ -165,7 +166,7 @@ for (const [k, c] of Object.entries(cases)) {
     if (has(place) && !has(to)) throw new Error(`nothing says whether a ${k} in ${place} is read as it is`);
     if (!has(place)) continue;
     const v = place === "array" ? `let [Some(v), None] = <[_; 2]>::try_from(row.v).ok().unwrap() else { panic!("its elements") };` : "assert_eq!(row.pair.n, Some(1)); let v = row.pair.v.unwrap();";
-    reads.push(`match ${one(place, "id")} { Ok(row) => { let row = row.unwrap(); ${v} let result = ${write}; ${place === "array" ? `say("array_param", result.clone()); ` : ""}say(${literal(place)}, result); } ${errors(place === "array" ? [place, to] : [place])} }`);
+    reads.push(`match ${one(place, "id")} { Ok(row) => { let row = row.unwrap(); ${v} let result = ${write}; ${place === "array" ? `say("array_param", result.clone()); ` : ""}say(${literal(place)}, result); } ${errors(place, place === "array" ? [to] : [])} }`);
   }
   if (has("json")) {
     const compared = dialect === "postgres" ? `let text = row.text.text(); let same = sqlx::query_scalar::<_, bool>("select $1::jsonb = $2::jsonb").bind(&back).bind(&text).fetch_one(db).await.unwrap();` : `let text: String = sqlx::query_scalar(${literal(`select cast(json_object('v', v) as char) from t_${k} where id = ?`)}).bind(id).fetch_one(db).await.unwrap(); let same = serde_json::from_str::<serde_json::Value>(&text).unwrap() == serde_json::from_str::<serde_json::Value>(&back).unwrap();`;
@@ -197,7 +198,7 @@ fn same(want: &str, got: Result<String, sqlx::Error>) -> Result<(), String> {
     if got == want { Ok(()) } else { Err(format!("wrong: {want} was stored as {got}")) }
 }
 fn say(case: &str, value: &str, place: &str, result: Result<(), String>) {
-    let (result, why) = match result { Ok(()) => ("exact", String::new()), Err(why) => (if why.starts_with("wrong: ") { "wrong" } else { "refused" }, why.trim_start_matches("wrong: ").to_string()) };
+    let (result, why) = match result { Ok(()) => ("exact", String::new()), Err(why) => match ["wrong", "unheld"].into_iter().find(|kind| why.starts_with(&format!("{kind}: "))) { Some(kind) => (kind, why[kind.len() + 2..].to_string()), None => ("refused", why) } };
     println!("{}", serde_json::json!({ "type": case, "value": value, "place": place, "result": result, "why": why }));
 }
 ${functions.join("\n")}
@@ -234,14 +235,15 @@ for (const file of statements.keys()) {
 // The results: a line for each value and reason, with the places that share it.
 const count = (result: string) => outcomes.filter((o) => o.result === result).reduce((sum, o) => sum + o.times, 0);
 const lines = new Map<string, string[]>();
-for (const o of outcomes.filter((o) => o.result !== "exact")) {
+for (const o of outcomes.filter((o) => o.result !== "exact" && o.result !== "unheld")) {
   const why = o.why.replace(/^error occurred while (?:de|en)coding (?:a value|column "?\w+"?): /, "").replace(/^Encoding argument \$\d+ failed: /, "").replace(/ \((?:from )?\w+\.sql\)$/, "")
     // The line of the server's own source that raised it, which another release moves.
     .replace(/^(error returned from database: .*) at line \d+$/, "$1");
   const key = `${o.result} | ${o.type} | ${o.value.length > 60 ? `${o.value.slice(0, 57)}...` : o.value.replaceAll("\n", "\\n")} | ${why.replaceAll("\n", " ")}`;
   lines.set(key, [...(lines.get(key) ?? []), o.place]);
 }
-const results = [`${count("exact")} exact, ${count("refused")} refused, ${count("wrong")} wrong${count("schemaless") ? `, ${count("schemaless")} of JSON with no schema` : ""}`, "", ...[...lines].map(([key, places]) => `${key} | ${places.join(", ")}`)].join("\n") + "\n";
+const apart = [["schemaless", "of JSON with no schema"], ["unheld", "writes of a value whose read is refused"]] as const;
+const results = [[`${count("exact")} exact, ${count("refused")} refused, ${count("wrong")} wrong`, ...apart.filter(([result]) => count(result)).map(([result, what]) => `${count(result)} ${what}`)].join(", "), "", ...[...lines].map(([key, places]) => `${key} | ${places.join(", ")}`)].join("\n") + "\n";
 const file = path.join(import.meta.dirname, "results", `${name}.txt`);
 if (bless) {
   mkdirSync(path.dirname(file), { recursive: true });

@@ -155,7 +155,7 @@ export const sqlite: Record<string, Case> = {
   real: { type: "real", values: ["0.1", "1.7976931348623157e308", "9e999", "-0.0"] },
   text: { type: "text", values: ["''", "'é😀'"], pass: text },
   blob: { type: "blob", values: ["x''", "x'00ff'"] },
-  boolean: { type: "boolean", values: ["1", "0", "5", "0.5", "'yes'"] },
+  boolean: { type: "boolean", values: ["1", "0", "5", "0.5", "'yes'", "9007199254740993", "1e25"] },
   date: { type: "date", values: ["'2026-12-29'", "'0001-01-01'", "20000", "'nope'"], without: ["param", "member"], shown: ["2026-12-29", "0001-01-01", "", ""] },
   time: { type: "time", values: ["'12:34'", "'23:59:59.999999'", "'24:00:00'"], without: ["param", "member"], shown: ["12:34:00", "23:59:59.999999", ""] },
   datetime: { type: "datetime", values: ["'2026-12-29 12:00:00'", "'2026-12-29T12:00:00.123456Z'", "1797843600"], without: ["param", "member"], shown: ["2026-12-29T12:00:00", "2026-12-29T12:00:00.123456", ""] },

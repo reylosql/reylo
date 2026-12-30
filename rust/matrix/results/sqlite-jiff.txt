@@ -1,8 +1,10 @@
-54 exact, 13 refused, 0 wrong
+54 exact, 9 refused, 0 wrong, 10 writes of a value whose read is refused
 
-refused | boolean | 5 | the column holds 5, which is neither 0 nor 1: read it as a number (`cast(x as integer)`) to keep it | column, param, member
-refused | boolean | 0.5 | the column holds 0.5, which is neither 0 nor 1: read it as a number (`cast(x as real)`) to keep it | column, param, member
-refused | boolean | 'yes' | mismatched types; Rust type `reylo::exact::Exact<bool>` (as SQL type `BOOLEAN`) is not compatible with SQL type `TEXT` | column, param, member
+refused | boolean | 5 | the column holds 5, which is neither 0 nor 1: read it as a number (`cast(x as integer)`) to keep it | column
+refused | boolean | 0.5 | the column holds 0.5, which is neither 0 nor 1: read it as a number (`cast(x as real)`) to keep it | column
+refused | boolean | 'yes' | mismatched types; Rust type `reylo::exact::Exact<bool>` (as SQL type `BOOLEAN`) is not compatible with SQL type `TEXT` | column
+refused | boolean | 9007199254740993 | the column holds 9007199254740993, which is neither 0 nor 1: read it as a number (`cast(x as integer)`) to keep it | column
+refused | boolean | 1e25 | the column holds 10000000000000000000000000, which is neither 0 nor 1: read it as a number (`cast(x as real)`) to keep it | column
 refused | date | 20000 | the column holds a number here, which may count seconds, milliseconds or days: where every row holds one, read it as `cast(x as integer)`, or `cast(x as real)` where it has a fraction, and else as `cast(x as text)` | column
 refused | date | 'nope' | the column holds "nope", which is no date, as `2026-10-20`: read it as text (`cast(x as text)`) to keep it | column
 refused | time | '24:00:00' | the column holds "24:00:00", which is no time of day, as `12:00:00`: read it as text (`cast(x as text)`) to keep it | column
