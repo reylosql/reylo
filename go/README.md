@@ -199,6 +199,7 @@ On MySQL, every row of a call leaves out the same `?` members, since one insert 
 - Leave mattn/go-sqlite3's `_loc` and modernc.org/sqlite's `_timezone` unset, so that a SQLite date with no offset is read in UTC.
 - mattn/go-sqlite3 reads any number above 0 in a `BOOLEAN` column as true, and any other as false. With the other two drivers, a number that isn't 1 or 0 is an error.
 - SQLite drivers can return `time.Time` even for `cast(day as text)`. The read fails rather than guessing the original text. To read the bytes, use `select cast(day as blob) as day from visits`.
+- On SQL Server, a `time.Time` whose year isn't from 1 to 9999 is an error. go-mssqldb would send the first or the last instant it has.
 - A `uniqueidentifier` is read in SQL Server's byte order, go-mssqldb's default: leave its `guid conversion` option off.
 - On SQL Server, a statement with parameters runs through `sp_executesql`, which declares each one as the type Reylo inferred. A lookup by a `varchar` key then uses its index. Text past ASCII still goes as `nvarchar`. A wrapper that logs queries sees the call, which names the `.sql` file, and finds the statement in its first argument.
 
