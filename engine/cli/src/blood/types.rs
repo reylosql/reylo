@@ -473,7 +473,8 @@ impl Module {
     /// too is read as that column is, from the same text. What JSON alone can hold, and what may be
     /// of several types, is JSON still.
     fn document(&mut self, dialect: Dialect, t: &Value, own: &str, column: &str) -> Result<(String, Reader), String> {
-        let any = || if self.codecs.json == Some(BloodJson::Text) { ("str".to_string(), Reader::Over(JSON_TEXT.into())) } else { (ANY_JSON.to_string(), Reader::Over(".Ok(v.clone())".into())) };
+        let as_text = self.codecs.json == Some(BloodJson::Text);
+        let any = || if as_text { ("str".to_string(), Reader::Over(JSON_TEXT.into())) } else { (ANY_JSON.to_string(), Reader::Over(".Ok(v.clone())".into())) };
         let pg = dialect == Dialect::Postgres;
         Ok(match kind(t) {
             "json" if t["schema"].is_object() => match self.json(own, &t["schema"])? {
