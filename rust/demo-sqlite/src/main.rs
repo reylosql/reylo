@@ -176,7 +176,7 @@ async fn main() -> Result<(), sqlx::Error> {
     let bob = reylo::serde_json::json!({ "id": 8, "name": "bob" });
     assert_eq!(own(bob.clone()).run(&pool).await?.expect("row").name, "bob");
     let refused = own(reylo::serde_json::json!([bob])).run(&pool).await.unwrap_err().to_string();
-    assert!(refused.contains("the parameter user: invalid type: sequence, expected a map"), "{refused}");
+    assert!(refused.contains("the parameter user: invalid type: sequence, expected an object"), "{refused}");
     // A JSON parameter is held to the schema in its cast before it is sent.
     let sized = |size| echo_size::Query { prefs: reylo::sqlx::types::Json(echo_size::Prefs { size, theme: None }) };
     assert_eq!(reylo::serde_json::json!(sized(9).run(&pool).await?.prefs), r#"{"size":9,"theme":"light"}"#);

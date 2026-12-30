@@ -117,7 +117,7 @@ fn rows_of(text: &str, many: bool) -> Result<Vec<BTreeMap<String, &RawValue>>, S
     let rows: Vec<&RawValue> = if many { serde_json::from_str(text) } else { serde_json::from_str(text).map(|row| vec![row]) }.map_err(|e| e.to_string())?;
     let mut read = Vec::with_capacity(rows.len());
     for (i, row) in rows.into_iter().enumerate() {
-        read.push(entries(row.get()).map_err(|why| format!("row {} {why}", i + 1))?.into_iter().collect());
+        read.push(entries(row.get()).map_err(|why| if many { format!("row {} {why}", i + 1) } else { why })?.into_iter().collect());
     }
     Ok(read)
 }

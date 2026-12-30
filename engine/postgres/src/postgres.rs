@@ -1590,7 +1590,8 @@ impl<'a> Engine<'a> {
             };
             let comment = comments.columns.get(position).cloned().flatten();
             let delimiter = registry.delimiter(col.type_oid);
-            columns.push(Column { name: col.name.clone(), ty, nullable, comment, delimiter, described: None, identity: None, whole });
+            let pg_type = raw.columns.get(position).map(|c| (c.oid, c.typmod));
+            columns.push(Column { name: col.name.clone(), ty, nullable, comment, delimiter, described: None, identity: None, whole, pg_type });
         }
         // Each parameter's columns by its number, gathered once: those it is written to, and those
         // it is written to whole and bare.

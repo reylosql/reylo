@@ -720,7 +720,7 @@ mod tests {
         assert_eq!(text.matches("0.10000000000000000000000001").count(), 2, "{text}");
         assert_eq!(sent(vec![None, Some(json!({ "n": 0 }))]), Err("the parameter rows: meta of row 2 at /n must be at least 1".into()));
         let twice = RawValue::from_string(r#"{"meta":{"n":0},"meta":{"n":1}}"#.into()).unwrap();
-        assert_eq!(held_rows("row", false, &[("meta", Rule::Schema(&META))], &twice).0, Err(r#"the parameter row: row 1 has the key "meta" twice in one object"#.into()));
+        assert_eq!(held_rows("row", false, &[("meta", Rule::Schema(&META))], &twice).0, Err(r#"the parameter row: has the key "meta" twice in one object"#.into()));
         assert_eq!(held_rows("row", false, &[("meta", Rule::Schema(&META))], &json!({ "meta": { "n": 0 } })).0, Err("the parameter row: meta at /n must be at least 1".into()));
     }
 
