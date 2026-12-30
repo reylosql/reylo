@@ -295,7 +295,7 @@ Each field has the type a parameter of its own would, so values read from one qu
 
 For a parameter that takes no null:
 
-- **A `nil` slice** is sent as an empty array.
+- **A `nil` slice** is sent as an empty array. JSON whose schema takes `null` is the exception: `nil` is that `null` there.
 - **Any other null**, such as an unset `pgtype.Numeric`, is an error that names the parameter.
 
 On MySQL, every row of a call must leave out the same `?` members, or `.Run()` returns an error.
