@@ -1,8 +1,8 @@
 # Better Auth
 
-> Use Reylo with Better Auth. Share one database connection, keep the auth tables in schema.sql, and write typed queries that join users to your own tables.
+> Run Better Auth on your Reylo connection. Migrate its tables with your own, and write typed queries that join users to your data.
 
-Reylo runs on the same database connection as [Better Auth](https://www.better-auth.com), with no adapter in between.
+Run [Better Auth](https://www.better-auth.com) on your Reylo connection.
 
 ```sql
 create table "user" (
@@ -52,7 +52,20 @@ create table projects (
 
 ## Setup
 
-Export your connection pool:
+Pass your Reylo connection to `reyloAdapter()`:
+
+`auth.ts`:
+
+```ts
+import { betterAuth } from "better-auth";
+import { reyloAdapter } from "reylo/better-auth";
+import { db } from "./db.ts";
+
+export const auth = betterAuth({
+  database: reyloAdapter(db),
+  emailAndPassword: { enabled: true },
+});
+```
 
 `db.ts`:
 
@@ -60,43 +73,48 @@ Export your connection pool:
 import pg from "pg";
 import { reylo } from "reylo/adapters/pg";
 
-export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL! });
-export const db = reylo(pool);
+export const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL! }));
 ```
 
-Pass the same pool to Better Auth:
+Any Reylo driver works on Postgres, MySQL, SQLite, and SQL Server.
 
-`auth.ts`:
+## Schema `auth.sql`
 
-```ts
-import { betterAuth } from "better-auth";
-import { pool } from "./db.ts";
-
-export const auth = betterAuth({
-  database: pool,
-  emailAndPassword: { enabled: true },
-});
-```
-
-A `mysql2` pool, `better-sqlite3`, and `node:sqlite` work the same way.
-
-## Schema `schema.sql`
-
-Better Auth writes the tables it needs as SQL. Add them to your [`schema.sql`](https://reylo.dev/docs/migrate):
+Write Better Auth's tables to `reylo/auth.sql`:
 
 ```sh
-npx auth@latest generate --output auth.sql
-cat auth.sql >> reylo/schema.sql && rm auth.sql
+npx auth@latest generate
 ```
 
-Then write the migration and run it:
+Tell Reylo to read them before your own [`schema.sql`](https://reylo.dev/docs/migrate):
+
+`.reylo.yaml`:
+
+```yaml
+migrate:
+  schema: $(cat reylo/auth.sql reylo/schema.sql)
+```
+
+Your tables can reference Better Auth's:
+
+`reylo/schema.sql`:
+
+```sql
+create table projects (
+  id uuid primary key default gen_random_uuid(),
+  "ownerId" text not null references "user" (id) on delete cascade,
+  name text not null
+);
+
+create index on projects ("ownerId");
+```
+
+Write the migration and run it:
 
 ```sh
 reylo migrate new add_auth
 reylo migrate dev
 ```
-
-Use `reylo migrate` in place of `npx auth migrate`, which changes the database without a migration file.
 
 ## Queries
 
@@ -145,20 +163,15 @@ In Postgres, quote `"user"`, which is a reserved word, and Better Auth's camel-c
 
 ## Plugins
 
-After you add a plugin to `auth.ts`, generate again. Better Auth writes only what your database lacks:
+After you add a plugin to `auth.ts`, generate and migrate again:
 
 ```sh
-npx auth@latest generate --output auth.sql
-cat auth.sql >> reylo/schema.sql && rm auth.sql
+npx auth@latest generate
+reylo migrate new add_organizations
+reylo migrate dev
 ```
 
-The organization plugin leaves one foreign key without an index, which `reylo migrate new` refuses. Add the index to `schema.sql`:
-
-`schema.sql`:
-
-```sql
-create index on invitation ("inviterId");
-```
+Each run writes the whole of `auth.sql`, so don't edit it by hand.
 
 Query the plugin's tables like any other:
 
@@ -186,3 +199,40 @@ join organization o on o.id = m."organizationId"
 where m."userId" = :userId
 order by o.name
 ```
+
+## Hooks
+
+To write to your own tables once a sign-up commits, use an `after` hook:
+
+`auth.ts`:
+
+```ts
+import createProject from "./create_project.sql";
+
+export const auth = betterAuth({
+  database: reyloAdapter(db),
+  databaseHooks: {
+    user: {
+      create: {
+        after: async (user) => {
+          await db.run(createProject, { ownerId: user.id, name: "My first project" });
+        },
+      },
+    },
+  },
+});
+```
+
+When `auth.ts` imports a query, generate with Reylo's preload:
+
+```sh
+NODE_OPTIONS="--import reylo/register" npx auth@latest generate
+```
+
+## Transactions
+
+Better Auth signs a user up in one transaction. These drivers can't hold one open, so a sign-up that fails part-way can leave its user behind:
+
+- Synchronous SQLite drivers, such as `better-sqlite3` and `node:sqlite`
+- Cloudflare D1 and Durable Objects
+- Neon's `neon()` function

@@ -749,10 +749,10 @@ Combine hand-written SQL with generated files:
 ```yaml title=".reylo.yaml"
 migrate:
   # a hand-written file plus one a generator writes
-  schema: $(cat schema/tables.sql schema/melange.generated.sql)
+  schema: $(cat reylo/schema.sql reylo/melange.generated.sql)
 ```
 
-The output is your whole schema, so anything missing from it is planned as a drop. Reylo reads it in memory and writes no file. It refuses a `schema.sql` beside this key. The lock holds a checksum of the output, as it does for `schema.sql`. Running `reylo migrate deploy` never runs the command, but `deploy --dry-run` does.
+The output is your whole schema, so anything missing from it is planned as a drop. Reylo reads it in memory and writes no file. It refuses a `reylo/schema.sql` that the command doesn't read. The lock holds a checksum of the output, as it does for `schema.sql`. Running `reylo migrate deploy` never runs the command, but `deploy --dry-run` does.
 
 ### Working without a schema file [#schemaless-mode]
 
