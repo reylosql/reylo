@@ -38,6 +38,18 @@ pub fn rust_tokio_postgres() -> RustTokioPostgres {
     RustTokioPostgres(crate::generate::rust_tokio_postgres().in_build_script())
 }
 
+/// The modules of tiberius queries, as `#[reylo::tiberius::sql]` writes them, for a build script:
+///
+/// ```no_run
+/// // build.rs
+/// fn main() {
+///     reylo_build::rust_tiberius().input("src/queries").out("queries.rs").run();
+/// }
+/// ```
+pub fn rust_tiberius() -> RustTiberius {
+    RustTiberius(crate::generate::rust_tiberius().in_build_script())
+}
+
 macro_rules! build_script {
     ($name:ident, $made_by:literal) => {
         /// The `.sql` files a build script reads and the file it writes. Made by
@@ -71,3 +83,4 @@ macro_rules! build_script {
 }
 build_script!(RustSqlx, "[`rust_sqlx`].");
 build_script!(RustTokioPostgres, "[`rust_tokio_postgres`].");
+build_script!(RustTiberius, "[`rust_tiberius`].");

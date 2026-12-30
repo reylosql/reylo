@@ -64,8 +64,8 @@ impl Types {
             return Ok(Shape::Leaf { ty: inside.ty(), leaf: Leaf::Json(None), enumeration: None });
         }
         let (ty, reader, db) = (inside.ty(), inside.reader(), self.database());
-        // sqlx's `Json` around the value, and on tokio-postgres the value itself.
-        let field = if self.on_tokio() { ty } else { quote!(::reylo::sqlx::types::Json<#ty>) };
+        // sqlx's `Json` around the value, and on any other driver the value itself.
+        let field = if self.on_sqlx() { quote!(::reylo::sqlx::types::Json<#ty>) } else { ty };
         Ok(Shape::Leaf { ty: field, leaf: Leaf::Document(quote!(::reylo::__private::document::Document<#db, #reader>)), enumeration: None })
     }
 
@@ -74,6 +74,7 @@ impl Types {
             Dialect::Postgres => quote!(::reylo::__private::document::Postgres),
             Dialect::Mysql => quote!(::reylo::__private::document::MySql),
             Dialect::Sqlite => quote!(::reylo::__private::document::Sqlite),
+            Dialect::Sqlserver => quote!(::reylo::__private::document::SqlServer),
         }
     }
 
@@ -134,7 +135,7 @@ impl Types {
         let document = quote!(::reylo::__private::document);
         let text = || Ok(read(quote!(::std::string::String), Reader::Text(quote!(::std::string::String))));
         match &t.kind {
-            Kind::Null | Kind::Never | Kind::Unknown | Kind::Table(_) | Kind::Intersection(_) | Kind::TaggedUnion(_) | Kind::Ref(_) | Kind::ZonedDateTime(_) => return self.any(t, place),
+            Kind::Null | Kind::Never | Kind::Unknown | Kind::Table(_) | Kind::Intersection(_) | Kind::TaggedUnion(_) | Kind::Ref(_) => return self.any(t, place),
             Kind::Opaque | Kind::Geometry(_) if !(self.dialect == Dialect::Postgres && postgres_text_in_json(t)) => return self.any(t, place),
             Kind::Opaque if t.label.as_deref().is_some_and(|name| name.starts_with("reg")) => return text(),
             Kind::String(_) if t.label.as_deref().and_then(sqlite_date_types).is_none() || self.dialect != Dialect::Sqlite => return text(),
@@ -155,7 +156,7 @@ impl Types {
             Leaf::Via(Codec::Vector) => quote!(#document::Vector<#ty>),
             Leaf::Via(Codec::HalfVector) => quote!(#document::HalfVector<#ty>),
             // The codecs whose value has another type's: jiff's, and a geography's bytes.
-            Leaf::Codec { ty: codec, .. } if matches!(t.kind, Kind::Date(_) | Kind::Time(_) | Kind::DateTime(_) | Kind::Instant(_) | Kind::Duration(_) | Kind::Geometry(_) | Kind::String(_) | Kind::Union(_)) => codec,
+            Leaf::Codec { ty: codec, .. } if matches!(t.kind, Kind::Date(_) | Kind::Time(_) | Kind::DateTime(_) | Kind::Instant(_) | Kind::ZonedDateTime(_) | Kind::Duration(_) | Kind::Geometry(_) | Kind::String(_) | Kind::Union(_)) => codec,
             _ => ty.clone(),
         };
         Ok(Shape::Leaf { ty, leaf: Leaf::Inside(Reader::Text(reader)), enumeration })

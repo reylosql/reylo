@@ -67,6 +67,20 @@ pub fn sql_tokio_postgres(attr: TokenStream, item: TokenStream) -> TokenStream {
     query::module(attr, item, reylo_build::Driver::TokioPostgres)
 }
 
+/// `reylo::query!`, run on tiberius: `reylo::tiberius::query!`.
+#[cfg(all(feature = "query", feature = "tiberius"))]
+#[proc_macro]
+pub fn query_tiberius(input: TokenStream) -> TokenStream {
+    query::inline(input, reylo_build::Driver::Tiberius)
+}
+
+/// `#[reylo::sql]`, run on tiberius: `#[reylo::tiberius::sql]`.
+#[cfg(all(feature = "query", feature = "tiberius"))]
+#[proc_macro_attribute]
+pub fn sql_tiberius(attr: TokenStream, item: TokenStream) -> TokenStream {
+    query::module(attr, item, reylo_build::Driver::Tiberius)
+}
+
 /// A statement, typed by the database at compile time: `#[reylo::sql("select …")] pub mod get_user {}`.
 #[cfg(feature = "query")]
 #[proc_macro_attribute]

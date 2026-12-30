@@ -144,6 +144,17 @@ are given. Exits with 1 when any statement fails, and with 2 when the database
 can't be reached and reylo/.cache/ holds no analysis from before. Either writes
 nothing.";
 
+pub(crate) const RUST_TIBERIUS_USAGE: &str = "Usage: reylo generate:rust-tiberius
+                      [<file.sql | directory | 'glob'> ...]
+                      --out <file.rs> [--url <url>]
+
+Writes every .sql file's module into one Rust file: Query, Row and .run() on
+tiberius, as #[reylo::tiberius::sql] expands them, typed by the project's SQL
+Server database, or the one --url names. Reads src/ when no paths are given.
+Exits with 1 when any statement fails, and with 2 when the database can't be
+reached and reylo/.cache/ holds no analysis from before. Either writes
+nothing.";
+
 const RUN_USAGE: &str = "Usage: reylo run \"<sql>\"… [--file <path>]… [--format <format>]
 
 Runs SQL as written, inline and from each --file (-f), in order, without
@@ -858,6 +869,7 @@ pub(crate) fn builtin_command(name: &str, args: &[String]) -> i32 {
         "typescript" => generate::USAGE,
         "rust-sqlx" => RUST_SQLX_USAGE,
         "rust-tokio-postgres" => RUST_TOKIO_POSTGRES_USAGE,
+        "rust-tiberius" => RUST_TIBERIUS_USAGE,
         "blood" => blood::USAGE,
         _ => {
             eprintln!("reylo: unknown command {command}: the built-in generators are {}", generators::builtins("and"));
@@ -920,7 +932,11 @@ pub(crate) fn builtin_command(name: &str, args: &[String]) -> i32 {
         eprintln!("{command}: name the file to write with --out, as --out src/queries.rs ({command} --help)");
         return 2;
     };
-    let generator = if name == "rust-tokio-postgres" { reylo_build::generate::rust_tokio_postgres() } else { reylo_build::generate::rust_sqlx() };
+    let generator = match name {
+        "rust-tokio-postgres" => reylo_build::generate::rust_tokio_postgres(),
+        "rust-tiberius" => reylo_build::generate::rust_tiberius(),
+        _ => reylo_build::generate::rust_sqlx(),
+    };
     let mut builder = generator.out(out_file);
     if let Some(u) = url {
         match named_url(&u) {

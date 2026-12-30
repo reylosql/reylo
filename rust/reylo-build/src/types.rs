@@ -842,6 +842,7 @@ impl Types {
             Dialect::Postgres => self.postgres(t, label)?,
             Dialect::Sqlite => self.sqlite(t, label, at)?,
             Dialect::Mysql => self.mysql(t, label)?,
+            Dialect::Sqlserver => self.sqlserver(t, label)?,
         };
         let leaf = match (at, leaf) {
             (Use::Param, Leaf::Plain) if self.dialect == Dialect::Postgres && !self.on_tokio() && t.label.as_deref() == Some("cidr") => Leaf::Declared(quote!(::reylo::__private::PgCidr)),
@@ -1226,6 +1227,40 @@ impl Types {
         })
     }
 
+    /// A SQL Server type's Rust type, as `reylo::__private::tds` reads and writes one on tiberius.
+    fn sqlserver(&mut self, t: &Type, place: &Place) -> syn::Result<(TokenStream2, Leaf)> {
+        let label = place.path.as_str();
+        Ok(match &t.kind {
+            Kind::Boolean(_) => (quote!(bool), Leaf::Plain),
+            Kind::Integer(i) => match (i.bits, i.unsigned) {
+                (Some(8), true) => (quote!(u8), Leaf::Plain),
+                (Some(16), false) => (quote!(i16), Leaf::Plain),
+                (Some(32), false) => (quote!(i32), Leaf::Plain),
+                (Some(64), false) => (quote!(i64), Leaf::Plain),
+                _ => return Err(self.unsupported(label, t, "")),
+            },
+            Kind::Float(f) => (float(f.exponent_bits, f.mantissa_bits), Leaf::Plain),
+            Kind::Decimal(_) => (self.decimal(label)?, Leaf::Plain),
+            Kind::String(_) | Kind::Xml(_) => (quote!(::std::string::String), Leaf::Plain),
+            Kind::Enum(e) | Kind::Literal(e) => self.sqlserver(&e.ty, place)?,
+            Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
+            Kind::Uuid(_) => (self.uuid(label)?, Leaf::Plain),
+            Kind::Json(j) => self.json_column(j, place)?,
+            Kind::Date(_) => self.date_type(label, quote!(NaiveDate), quote!(Date), quote!(civil::Date), Leaf::Plain)?,
+            Kind::Time(_) => self.date_type(label, quote!(NaiveTime), quote!(Time), quote!(civil::Time), Leaf::Plain)?,
+            Kind::DateTime(_) => self.date_type(label, quote!(NaiveDateTime), quote!(PrimitiveDateTime), quote!(civil::DateTime), Leaf::Plain)?,
+            Kind::ZonedDateTime(_) => {
+                let ty = self.zoned().ok_or_else(|| self.no_dates(label))?;
+                (ty.clone(), Leaf::Codec { ty: quote!(::reylo::__private::tds::Zoned<#ty>), ctor: quote!(::reylo::__private::tds::Zoned) })
+            }
+            _ if crate::tiberius::clr(t) => {
+                let name = t.label.as_deref().unwrap_or_default();
+                return Err(syn::Error::new(self.span, format!("{label} is a {name}, a CLR type: read it as text, `{label}.ToString()`, and write it from text, as `{name}::Parse(…)`")));
+            }
+            _ => return Err(self.unsupported(label, t, "cast it in the statement, as `cast(x as nvarchar(max))`")),
+        })
+    }
+
     /// A Postgres enum type, as against text whose values a CHECK or a constant lists: an enum
     /// type is named by its schema, where a domain is already named by its base ([`Types::based`]).
     pub(crate) fn is_postgres_enum(&self, t: &Type) -> bool {
@@ -1253,9 +1288,18 @@ impl Types {
         self.options.driver == Driver::TokioPostgres
     }
 
-    /// The module that names the crates' types: the driver's own, and on tokio-postgres reylo's for it.
+    /// Whether sqlx runs the query, which has types of its own that a field is.
+    pub(crate) fn on_sqlx(&self) -> bool {
+        self.options.driver == Driver::Sqlx
+    }
+
+    /// The module that names the crates' types: sqlx's own, and on another driver reylo's for it.
     fn crates(&self) -> TokenStream2 {
-        if self.on_tokio() { quote!(::reylo::tokio_postgres::types) } else { quote!(::reylo::sqlx::types) }
+        match self.options.driver {
+            Driver::Sqlx => quote!(::reylo::sqlx::types),
+            Driver::TokioPostgres => quote!(::reylo::tokio_postgres::types),
+            Driver::Tiberius => quote!(::reylo::tiberius::types),
+        }
     }
 
     /// The module of the types Postgres has and no crate does, as `PgInterval`.
@@ -2089,6 +2133,8 @@ impl Types {
                     || is_bit1;
                 needs.then_some("::reylo::__private::mysql_wire")
             }
+            // It takes no rows, whose members this writes.
+            Dialect::Sqlserver => None,
             Dialect::Sqlite => {
                 let needs = match &t.kind {
                     Kind::Bytes(_) | Kind::Float(_) => true,
@@ -2107,7 +2153,7 @@ impl Types {
             None => None,
         };
         Ok(match ty {
-            Some(ty) if self.on_tokio() => (ty.clone(), Leaf::Json(Some(ty))),
+            Some(ty) if !self.on_sqlx() => (ty.clone(), Leaf::Json(Some(ty))),
             Some(ty) => (quote!(::reylo::sqlx::types::Json<#ty>), Leaf::Json(Some(ty))),
             None => (quote!(::reylo::serde_json::Value), Leaf::Json(None)),
         })
@@ -2249,7 +2295,11 @@ impl Types {
     }
 
     fn rounded(&self, label: &Place) -> syn::Error {
-        let text = if self.dialect == Dialect::Mysql { "cast(x as char)" } else { "x::text" };
+        let text = match self.dialect {
+            Dialect::Mysql => "cast(x as char)",
+            Dialect::Sqlserver => "cast(x as varchar(40))",
+            Dialect::Postgres | Dialect::Sqlite => "x::text",
+        };
         syn::Error::new(self.span, format!("{label} holds a decimal inside JSON, where serde_json rounds one: cast it to text there, as `{text}`"))
     }
 
@@ -2394,6 +2444,17 @@ impl Types {
         }
     }
 
+    /// A date and time with the offset it was written in, SQL Server's `datetimeoffset`.
+    fn zoned(&self) -> Option<TokenStream2> {
+        let crates = self.crates();
+        match self.options.dates {
+            _ if self.jiff => Some(quote!(::reylo::__private::jiff::Zoned)),
+            Some(Dates::Chrono) => Some(quote!(#crates::chrono::DateTime<#crates::chrono::FixedOffset>)),
+            Some(Dates::Time) => Some(quote!(#crates::time::OffsetDateTime)),
+            None => None,
+        }
+    }
+
     /// Whether the project file asks for jiff's types and its feature is off: jiff alone has a type for a
     /// duration, which any other library leaves to sqlx.
     fn jiff_is_off(&self) -> bool {
@@ -2453,7 +2514,11 @@ impl Types {
     }
 
     fn any_value(&self, label: &str) -> syn::Error {
-        let (integer, text) = if self.dialect == Dialect::Mysql { ("signed", "char") } else { ("integer", "text") };
+        let (integer, text) = match self.dialect {
+            Dialect::Mysql => ("signed", "char"),
+            Dialect::Sqlserver => ("bigint", "nvarchar(max)"),
+            Dialect::Postgres | Dialect::Sqlite => ("integer", "text"),
+        };
         syn::Error::new(self.span, format!("{label} may hold a value of any type: cast it in the statement to the one it holds, as `cast({label} as {integer})`, or `cast({label} as {text})` for a date or other text"))
     }
 

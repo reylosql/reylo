@@ -100,7 +100,7 @@ mod on_sqlx {
 /// Refuses the decimal `text` where a type of `precision` digits, `scale` of them after the point, would
 /// round it or can't hold it, and text whose digits it can't count. `NaN` and the infinities are the database's
 /// to take.
-fn digits(text: &str, precision: u32, scale: i32) -> Result<(), String> {
+pub(crate) fn digits(text: &str, precision: u32, scale: i32) -> Result<(), String> {
     let unsigned = text.trim_start_matches(['+', '-']);
     let (number, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
     let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));

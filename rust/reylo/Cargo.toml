@@ -24,6 +24,8 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 sqlx08 = { package = "sqlx", version = "0.8", default-features = false, features = ["runtime-tokio"], optional = true }
 # tokio-postgres, which Postgres's queries run on in place of sqlx, or beside it.
 tokio-postgres = { version = "0.7.17", default-features = false, optional = true }
+# tiberius, which SQL Server's queries run on, over any stream: the app picks its TLS.
+tiberius = { version = "0.13", default-features = false, features = ["tds73"], optional = true }
 # The channel a migration run's statements reach a borrowed client through.
 tokio = { version = "1", default-features = false, features = ["sync"], optional = true }
 serde = { version = "1", features = ["derive"] }
@@ -34,7 +36,7 @@ regress = "0.12"
 # The rows a statement returns, read one at a time: `.run()` stops at a second row its
 # cardinality allows none of, and `.stream()` hands them on as they arrive.
 futures-core = { version = "0.3", default-features = false, features = ["alloc"] }
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "io"] }
 # The calendar arithmetic of `Exact`, at the versions sqlx's own support for them takes.
 chrono = { version = "0.4", optional = true, default-features = false, features = ["serde"] }
 time = { version = "0.3", optional = true, features = ["serde"] }
@@ -72,6 +74,9 @@ _sqlx = ["reylo-macros?/sqlx"]
 # tokio-postgres 0.7, for Postgres alone: in place of sqlx, or beside it, since its queries are written
 # with macros of its own, `reylo::tokio_postgres::query!` and `#[reylo::tokio_postgres::sql]`.
 tokio_postgres_0_7 = ["dep:tokio-postgres", "dep:tokio", "reylo-macros?/tokio_postgres"]
+# tiberius 0.13, for SQL Server alone, with macros of its own too: `reylo::tiberius::query!` and
+# `#[reylo::tiberius::sql]`.
+tiberius_0_13 = ["dep:tiberius", "reylo-macros?/tiberius"]
 # `reylo::query!`, `#[reylo::sql]` and `#[reylo::reflect]`, which type a statement as the crate
 # compiles: each database's feature builds its engine and client into them.
 macros = ["dep:reylo-macros", "reylo-macros/query"]
@@ -83,6 +88,7 @@ migrate = ["dep:reylo-migrate", "dep:reylo-macros"]
 postgres = ["sqlx?/postgres", "sqlx08?/postgres", "reylo-macros?/postgres"]
 sqlite = ["sqlx?/sqlite", "reylo-macros?/sqlite"]
 mysql = ["sqlx?/mysql", "sqlx08?/mysql", "reylo-macros?/mysql"]
+sqlserver = ["reylo-macros?/sqlserver"]
 # jiff takes precedence over chrono, and chrono over time, in generated code. Its values go through the
 # codecs of time's, `_time`, which it turns on without telling the macros that the crate asked for time.
 chrono = ["dep:chrono", "sqlx?/chrono", "reylo-macros?/chrono"]

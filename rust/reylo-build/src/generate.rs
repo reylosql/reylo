@@ -31,6 +31,7 @@ fn command(driver: Driver) -> &'static str {
     match driver {
         Driver::Sqlx => "reylo generate:rust-sqlx",
         Driver::TokioPostgres => "reylo generate:rust-tokio-postgres",
+        Driver::Tiberius => "reylo generate:rust-tiberius",
     }
 }
 
@@ -39,9 +40,9 @@ fn mark(driver: Driver) -> String {
     format!("// Written by `{}`", command(driver))
 }
 
-/// Whether the generator wrote `text`, for either driver, so that a crate can move from one to the other.
+/// Whether the generator wrote `text`, for any driver, so that a crate can move from one to another.
 fn ours(text: &str) -> bool {
-    [Driver::Sqlx, Driver::TokioPostgres].into_iter().any(|driver| text.starts_with(&mark(driver))) || OLD_MARKS.iter().any(|mark| text.starts_with(mark))
+    [Driver::Sqlx, Driver::TokioPostgres, Driver::Tiberius].into_iter().any(|driver| text.starts_with(&mark(driver))) || OLD_MARKS.iter().any(|mark| text.starts_with(mark))
 }
 
 /// The headers earlier versions wrote, still accepted when writing over a file.
@@ -107,6 +108,11 @@ pub fn rust_sqlx() -> Generator {
 /// The modules of tokio-postgres queries, as `#[reylo::tokio_postgres::sql]` writes them.
 pub fn rust_tokio_postgres() -> Generator {
     Generator { driver: Driver::TokioPostgres, ..Generator::default() }
+}
+
+/// The modules of tiberius queries, as `#[reylo::tiberius::sql]` writes them.
+pub fn rust_tiberius() -> Generator {
+    Generator { driver: Driver::Tiberius, ..Generator::default() }
 }
 
 impl Generator {

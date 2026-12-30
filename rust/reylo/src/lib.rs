@@ -44,6 +44,8 @@ mod pg_types;
 mod row_order;
 #[cfg(feature = "tokio_postgres_0_7")]
 mod tokio_pg;
+#[cfg(feature = "tiberius_0_13")]
+mod tds;
 mod finite;
 mod json;
 mod json_schema;
@@ -105,10 +107,38 @@ pub mod tokio_postgres {
     }
 }
 
+/// SQL Server's queries on tiberius 0.13: `reylo::tiberius::query!` and `#[reylo::tiberius::sql]`, each
+/// `.run(&mut client)` on a `tiberius::Client`.
+#[cfg(feature = "tiberius_0_13")]
+pub mod tiberius {
+    pub use crate::tds::{Connection, Error, Result};
+    #[cfg(feature = "macros")]
+    pub use reylo_macros::{query_tiberius as query, sql_tiberius as sql};
+
+    /// The types a query's fields have beside the standard library's: those of the crates reylo's features
+    /// turn on.
+    pub mod types {
+        #[cfg(feature = "bigdecimal")]
+        pub use ::bigdecimal::BigDecimal;
+        #[cfg(feature = "chrono")]
+        pub use ::chrono;
+        #[cfg(feature = "rust_decimal")]
+        pub use ::rust_decimal::Decimal;
+        #[cfg(feature = "_time")]
+        pub use ::time;
+        #[cfg(feature = "uuid")]
+        pub use ::uuid::Uuid;
+    }
+}
+
 #[cfg(all(feature = "sqlx_0_9", feature = "sqlx_0_8"))]
 compile_error!("reylo's sqlx_0_9 and sqlx_0_8 features are both on: turn on the one of the sqlx the crate runs on, with `default-features = false` for sqlx_0_8");
-#[cfg(not(any(feature = "sqlx_0_9", feature = "sqlx_0_8", feature = "tokio_postgres_0_7")))]
-compile_error!("reylo needs the feature of the driver the crate runs on: sqlx_0_9 (a default feature), sqlx_0_8 or tokio_postgres_0_7");
+#[cfg(not(any(feature = "sqlx_0_9", feature = "sqlx_0_8", feature = "tokio_postgres_0_7", feature = "tiberius_0_13")))]
+compile_error!("reylo needs the feature of the driver the crate runs on: sqlx_0_9 (a default feature), sqlx_0_8, tokio_postgres_0_7 or tiberius_0_13");
+#[cfg(all(feature = "tiberius_0_13", not(feature = "sqlserver")))]
+compile_error!("reylo's tiberius_0_13 feature runs SQL Server's queries: turn the sqlserver feature on");
+#[cfg(all(feature = "sqlserver", not(feature = "tiberius_0_13")))]
+compile_error!("reylo's sqlserver feature runs on tiberius: turn on tiberius_0_13");
 #[cfg(all(feature = "tokio_postgres_0_7", not(feature = "postgres")))]
 compile_error!("reylo's tokio_postgres_0_7 feature runs Postgres's queries: turn the postgres feature on");
 #[cfg(all(any(feature = "mysql", feature = "sqlite"), not(feature = "_sqlx")))]
@@ -151,6 +181,7 @@ fn find<'r, 'c>(row: impl Iterator<Item = &'r str> + Clone, columns: impl Iterat
 }
 
 #[cfg(feature = "uuid")]
+#[cfg_attr(not(any(feature = "_sqlx", feature = "tokio_postgres_0_7", feature = "tiberius_0_13")), allow(dead_code))]
 mod uuids {
     use crate::BoxError;
     use ::uuid::Uuid;
@@ -363,6 +394,14 @@ pub mod __private {
         pub use crate::tokio_pg::uuid;
         pub use crate::tokio_pg::{affected, at_most_one, exactly_one, many, stream, Arg, Column, Places, Result, Sent};
         pub use ::tokio_postgres::Row;
+    }
+    /// tiberius's half of what the expansion names.
+    #[cfg(feature = "tiberius_0_13")]
+    pub mod tds {
+        #[cfg(feature = "uuid")]
+        pub use crate::tds::uuid;
+        pub use crate::tds::{affected, at_most_one, exactly_one, many, stream, Arg, Declared, Places, Result, Sent, TdsJson, TdsLabel, Zoned};
+        pub use ::tiberius::Row;
     }
     pub use crate::BoxError;
     pub use futures_core::stream::BoxStream;

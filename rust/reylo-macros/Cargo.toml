@@ -27,6 +27,7 @@ query = ["dep:reylo-build"]
 postgres = ["reylo-build?/postgres"]
 mysql = ["reylo-build?/mysql"]
 sqlite = ["reylo-build?/sqlite"]
+sqlserver = ["reylo-build?/sqlserver"]
 chrono = []
 time = []
 jiff = []
@@ -39,9 +40,10 @@ ipnet = []
 mac_address = []
 bit-vec = []
 sqlx_0_8 = []
-# The drivers: `#[reylo::reflect]` writes sqlx's impls where it is on, and tokio-postgres has macros of its own.
+# The drivers: `#[reylo::reflect]` writes sqlx's impls where it is on, and each other has macros of its own.
 sqlx = []
 tokio_postgres = []
+tiberius = []
 
 [dependencies]
 # The statement's analysis, and the module's items from it.

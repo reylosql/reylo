@@ -24,10 +24,10 @@ pub(crate) fn number(text: &str, width: usize) -> Option<u32> {
     digits.then(|| text.parse().ok())?
 }
 
-/// A date's or a time's text as Postgres and MySQL write one: `2026-10-20`, `10:00:00.123456`, both with a
+/// A date's or a time's text as Postgres, MySQL and SQL Server write one: `2026-10-20`, `10:00:00.123456`, both with a
 /// space or a `T` between, a year of more digits, ` BC` after one before the year 1, and an offset of
 /// hours, minutes and seconds.
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlserver"))]
 pub(crate) fn iso(text: &str) -> Option<Parts> {
     let (text, bc) = text.strip_suffix(" BC").map_or((text, false), |text| (text, true));
     let (date, clock) = match text.split_once([' ', 'T']) {

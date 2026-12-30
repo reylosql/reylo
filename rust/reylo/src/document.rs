@@ -38,6 +38,7 @@ pub trait Writer {
 pub enum Postgres {}
 pub enum MySql {}
 pub enum Sqlite {}
+pub enum SqlServer {}
 
 impl Writer for Postgres {
     const AS_TEXT: &'static str = "x::text";
@@ -47,6 +48,9 @@ impl Writer for MySql {
 }
 impl Writer for Sqlite {
     const AS_TEXT: &'static str = "cast(x as text)";
+}
+impl Writer for SqlServer {
+    const AS_TEXT: &'static str = "cast(x as nvarchar(max))";
 }
 
 /// Where a value stands in its document, as `posts[3].at`.
@@ -467,8 +471,27 @@ fn hex(digits: &str) -> Option<Vec<u8>> {
     pairs.map(|pair| Some((digit(pair[0])? * 16 + digit(*pair.get(1)?)?) as u8)).collect()
 }
 
+/// Bytes from their digits in base 64, which MySQL breaks into lines.
+#[cfg(any(feature = "mysql", feature = "sqlserver"))]
+fn base64_bytes(text: &str) -> Option<Vec<u8>> {
+    let digits = text.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=').map(|b| match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    });
+    let digits = digits.collect::<Option<Vec<u8>>>()?;
+    let groups = digits.chunks(4).map(|group| {
+        let bits = group.iter().fold(0u32, |bits, digit| bits << 6 | u32::from(*digit)) << (6 * (4 - group.len()));
+        bits.to_be_bytes()[1..].iter().copied().take(group.len() - 1).collect::<Vec<u8>>()
+    });
+    Some(groups.flatten().collect())
+}
+
 /// The dates and times of each crate from their ISO text.
-#[cfg(all(any(feature = "postgres", feature = "mysql"), any(feature = "chrono", feature = "_time")))]
+#[cfg(all(any(feature = "postgres", feature = "mysql", feature = "sqlserver"), any(feature = "chrono", feature = "_time")))]
 macro_rules! moments {
     ($db:ty, |$parts:ident| $of:expr, $($ty:ty),* $(,)?) => {$(
         impl Text<$db> for $ty {
@@ -1002,7 +1025,7 @@ pub use postgres::HalfVector;
 
 #[cfg(feature = "mysql")]
 mod mysql {
-    use super::{Document, MySql, Read, Text};
+    use super::{base64_bytes, Document, MySql, Read, Text};
     use crate::sqlx::mysql::types::{MySqlTime, MySqlTimeSign};
     use crate::sqlx::mysql::{MySql as OnSqlx, MySqlTypeInfo, MySqlValueRef};
     use crate::sqlx::{Decode, Type, TypeInfo};
@@ -1034,23 +1057,6 @@ mod mysql {
                 _ => Some(text.as_bytes().to_vec()),
             }
         }
-    }
-
-    fn base64_bytes(text: &str) -> Option<Vec<u8>> {
-        let digits = text.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=').map(|b| match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        });
-        let digits = digits.collect::<Option<Vec<u8>>>()?;
-        let groups = digits.chunks(4).map(|group| {
-            let bits = group.iter().fold(0u32, |bits, digit| bits << 6 | u32::from(*digit)) << (6 * (4 - group.len()));
-            bits.to_be_bytes()[1..].iter().copied().take(group.len() - 1).collect::<Vec<u8>>()
-        });
-        Some(groups.flatten().collect())
     }
 
     /// A BIT's bits, which come as bytes, the first the highest.
@@ -1166,6 +1172,75 @@ mod sqlite {
                 "0" | "0.0" => Some(false),
                 _ => None,
             }
+        }
+    }
+}
+
+/// What `for json` writes.
+#[cfg(feature = "sqlserver")]
+mod sqlserver {
+    use super::{base64_bytes, SqlServer, Text};
+
+    impl Text<SqlServer> for bool {
+        type Value = Self;
+        fn read(text: &str) -> Option<Self> {
+            text.parse().ok()
+        }
+    }
+
+    impl Text<SqlServer> for Vec<u8> {
+        type Value = Self;
+        fn read(text: &str) -> Option<Self> {
+            base64_bytes(text)
+        }
+    }
+
+    #[cfg(feature = "rust_decimal")]
+    impl Text<SqlServer> for ::rust_decimal::Decimal {
+        type Value = Self;
+        fn read(text: &str) -> Option<Self> {
+            Self::from_str_exact(text).ok()
+        }
+    }
+
+    /// A `datetimeoffset`, whose offset of zero is written `Z`.
+    #[cfg(feature = "tiberius_0_13")]
+    impl<T> Text<SqlServer> for crate::tds::Zoned<T>
+    where
+        crate::tds::Zoned<T>: crate::moment::Moment,
+    {
+        type Value = T;
+        fn read(text: &str) -> Option<T> {
+            let parts = match text.strip_suffix('Z') {
+                Some(local) => crate::moment::Parts { east: Some(0), ..crate::moment::iso(local)? },
+                None => crate::moment::iso(text)?,
+            };
+            <Self as crate::moment::Moment>::of(parts).map(|zoned| zoned.0)
+        }
+    }
+
+    #[cfg(feature = "chrono")]
+    moments!(SqlServer, |parts| parts, ::chrono::NaiveDate, ::chrono::NaiveTime, ::chrono::NaiveDateTime);
+    #[cfg(feature = "_time")]
+    moments!(SqlServer, |parts| parts, ::time::Date, ::time::Time, ::time::PrimitiveDateTime);
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_value_is_read_from_what_for_json_writes() {
+            assert_eq!((<Vec<u8> as Text<SqlServer>>::read("AQI="), <Vec<u8> as Text<SqlServer>>::read("")), (Some(vec![1, 2]), Some(vec![])));
+            assert_eq!((<bool as Text<SqlServer>>::read("true"), <bool as Text<SqlServer>>::read("1")), (Some(true), None));
+            assert_eq!(<f64 as Text<SqlServer>>::read("1.500000000000000e+000"), Some(1.5));
+        }
+
+        #[cfg(all(feature = "jiff", feature = "tiberius_0_13"))]
+        #[test]
+        fn an_offset_of_zero_is_utc() {
+            let read = |text: &str| <crate::tds::Zoned<::jiff::Zoned> as Text<SqlServer>>::read(text).map(|at| at.to_string());
+            assert_eq!(read("2026-10-20T10:00:00.1234567-07:00").as_deref(), Some("2026-10-20T10:00:00.1234567-07:00[-07:00]"));
+            assert_eq!(read("2026-10-20T10:00:00Z").as_deref(), Some("2026-10-20T10:00:00+00:00[UTC]"));
         }
     }
 }
