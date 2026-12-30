@@ -462,10 +462,10 @@ Inside JSON, a value has the type its column does, with your [codecs](/docs/conf
 | A date or a time with no codec | Postgres's own text, such as `1 day 02:03:04` |
 | A `timestamptz` with no codec | the session's time zone, not UTC |
 | A date, a `bytea`, a range, or a `vector` that shares a key with other text, as in two branches of a `case` | the text Postgres writes |
-| A number that shares a key with a `bigint` | a `bigint` too: `5` is `5n` |
+| An integer that shares a key with a `bigint` | a `bigint` too: `5` is `5n` |
 | An integer past 2^53 in a column a JSON Schema `CHECK` holds, with no `format` | an error naming its column, since `JSON.parse` rounds it; read its digits with `payload ->> 'big'` |
 | A number past 2^53 where such an integer may stand too, as in two members of a `oneOf` | the same error, since it may be that integer rounded |
-| A 64-bit integer beside a float | an error naming its column for magnitudes from 2^53 through 2^63, either sign, since it may be that integer rounded; cast to text to read it exactly |
+| A `bigint` that shares a key with a float | a `number`, as the float is, or an error naming its column from 2^53 through 2^63, either sign, where it may be rounded; cast it to text to read it exactly |
 | A number that shares a key with a `numeric`, as `'value', 5` in one branch of a `case` and `'value', price` in another | its digits too: `5` is `"5"` |
 | A `numeric` that shares a key with untyped JSON, or under a `decimal` codec with another object's plain text | a number, or an error naming its column where that wouldn't keep its digits; cast it to text to read it exactly |
 | A number with more digits than JavaScript keeps, in untyped JSON, or where a JSON Schema says `"number"` | rounded by `JSON.parse`; cast it to text to read every digit |
