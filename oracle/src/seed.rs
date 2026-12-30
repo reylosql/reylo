@@ -1237,14 +1237,6 @@ impl Writer<'static> {
     }
 }
 
-impl Writer<'_> {
-    /// Whether the database writes an array with as many levels as its value has, which no type of
-    /// one holds it to: Postgres, of a Postgres array.
-    fn deeper_arrays(self) -> bool {
-        self.dialect == Dialect::Postgres
-    }
-}
-
 /// [`contradiction`], where a document in the value is one `writer` spelled.
 pub(crate) fn contradiction_written(ty: &Value, text: &str, nullable: bool, delimiter: char, writer: Writer) -> Option<String> {
     let whole: Type = serde_json::from_value(ty.clone()).ok()?;
@@ -1731,17 +1723,17 @@ fn unquoted(element: &str) -> String {
 pub(crate) fn json_contradiction(ty: &Type, json: &Value, path: &str, writer: Writer) -> Option<String> {
     match &ty.kind {
         Kind::JsonEncoded(built) => document_contradiction(&built.value, json, path, writer),
-        _ => schema_contradiction(&ty.schema().unwrap_or(Value::Bool(true)), json, path, writer.deeper_arrays()),
+        _ => schema_contradiction(&ty.schema().unwrap_or(Value::Bool(true)), json, path),
     }
 }
 
 /// Why a document contradicts `value`, what its type says was written into it, if it does: a value
-/// its database spells otherwise ([`reylo_engine_core::schema::written`]), or one a column of the
+/// its database spells otherwise ([`crate::written::written`]), or one a column of the
 /// type would not hold ([`leaf_contradiction`]).
 fn document_contradiction(value: &Slot, json: &Value, path: &str, writer: Writer) -> Option<String> {
     let base = |name: &str| writer.domains[name].as_str().map(str::to_string);
     let value = Slot { ty: value.ty.clone().renamed(&base), nullable: value.nullable };
-    schema_contradiction(&reylo_engine_core::schema::written(&value, writer.dialect), json, path, writer.deeper_arrays()).or_else(|| leaf_contradiction(&value.ty, json, path, writer))
+    schema_contradiction(&crate::written::written(&value, writer.dialect), json, path).or_else(|| leaf_contradiction(&value.ty, json, path, writer))
 }
 
 /// Why a value inside a document is one no column of its type holds, if it is, by the rules a column's
@@ -1756,8 +1748,7 @@ fn leaf_contradiction(ty: &Type, json: &Value, path: &str, writer: Writer) -> Op
             if json.is_null() || reasons.iter().any(Option::is_none) { None } else { reasons.into_iter().flatten().next() }
         }
         (Kind::Struct(object), Value::Object(fields)) => fields.iter().find_map(|(key, v)| {
-            // Of a key given twice, a reader holds the last.
-            let field = object.fields.iter().rev().find(|f| f.name == *key).map(|f| &f.ty);
+            let field = object.fields.iter().find(|f| f.name == *key).map(|f| &f.ty);
             inside(field.or(object.extra.as_deref().map(|extra| &extra.ty))?, v, format!(".{key}"))
         }),
         (Kind::Map(map), Value::Object(fields)) => fields.iter().find_map(|(key, v)| inside(&map.value.ty, v, format!(".{key}"))),
@@ -1799,10 +1790,8 @@ fn scalar_contradiction(ty: &Type, text: &str) -> Option<String> {
 
 /// Why a JSON value contradicts the schema that describes it, if it does: the first place, from
 /// `path`, that holds a value the schema admits none of, by the keywords that assert (its bounds,
-/// patterns and an integer's width format among them; any other format is a note). Where `deeper_arrays`, an array whose items hold
-/// no array may hold more levels, which `.run()` refuses (src/render.ts, `jsonNumbers`): Postgres
-/// writes a Postgres array with as many levels as its value has, which its type doesn't hold it to.
-pub(crate) fn schema_contradiction(schema: &Value, json: &Value, path: &str, deeper_arrays: bool) -> Option<String> {
+/// patterns and an integer's width format among them; any other format is a note).
+pub(crate) fn schema_contradiction(schema: &Value, json: &Value, path: &str) -> Option<String> {
     let at = if path.is_empty() { "the top" } else { path };
     let refused = || Some(format!("holds {json} at {at}, typed {}", reylo_engine_core::schema::short(schema)));
     let m = match schema {
@@ -1817,9 +1806,9 @@ pub(crate) fn schema_contradiction(schema: &Value, json: &Value, path: &str, dee
         // One member but null: its own reason, at its own place.
         let some: Vec<&Value> = members.iter().filter(|s| **s != serde_json::json!({"type": "null"})).collect();
         if let [only] = some.as_slice() {
-            return if json.is_null() { None } else { schema_contradiction(only, json, path, deeper_arrays) };
+            return if json.is_null() { None } else { schema_contradiction(only, json, path) };
         }
-        return members.iter().all(|s| schema_contradiction(s, json, path, deeper_arrays).is_some()).then(refused).flatten();
+        return members.iter().all(|s| schema_contradiction(s, json, path).is_some()).then(refused).flatten();
     }
     if m.contains_key("enum") || m.contains_key("not") {
         return (!reylo_engine_core::schema_type::admits(schema, json)).then(refused).flatten();
@@ -1857,14 +1846,11 @@ pub(crate) fn schema_contradiction(schema: &Value, json: &Value, path: &str, dee
             ("array", Value::Array(items)) => {
                 let prefix = m.get("prefixItems").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
                 let rest = m.get("items").unwrap_or(&Value::Bool(true));
-                if deeper_arrays && prefix.is_empty() && !is_false_schema(rest) && !admits_array(rest) && items.iter().any(Value::is_array) {
-                    return None;
-                }
                 let count = items.len() as u64;
                 if m.get("minItems").and_then(Value::as_u64).is_some_and(|min| count < min) || m.get("maxItems").and_then(Value::as_u64).is_some_and(|max| count > max) {
                     return Some(format!("holds {count} items at {at}, typed {}", reylo_engine_core::schema::short(schema)));
                 }
-                items.iter().enumerate().find_map(|(i, item)| schema_contradiction(prefix.get(i).unwrap_or(rest), item, &format!("{path}[{i}]"), deeper_arrays))
+                items.iter().enumerate().find_map(|(i, item)| schema_contradiction(prefix.get(i).unwrap_or(rest), item, &format!("{path}[{i}]")))
             }
             ("object", Value::Object(fields)) => {
                 let properties = m.get("properties").and_then(Value::as_object);
@@ -1873,9 +1859,9 @@ pub(crate) fn schema_contradiction(schema: &Value, json: &Value, path: &str, dee
                     return Some(format!("has no key {path}.{missing}"));
                 }
                 fields.iter().find_map(|(k, v)| match properties.and_then(|p| p.get(k)) {
-                    Some(s) => schema_contradiction(s, v, &format!("{path}.{k}"), deeper_arrays),
+                    Some(s) => schema_contradiction(s, v, &format!("{path}.{k}")),
                     None if *rest == Value::Bool(false) => Some(format!("has the key {k:?} at {at}, which its type lacks")),
-                    None => schema_contradiction(rest, v, &format!("{path}.{k}"), deeper_arrays),
+                    None => schema_contradiction(rest, v, &format!("{path}.{k}")),
                 })
             }
             _ => refused(),
@@ -1894,42 +1880,6 @@ fn below(a: &serde_json::Number, b: &serde_json::Number) -> bool {
     match (whole(a), whole(b)) {
         (Some(a), Some(b)) => a < b,
         _ => a.as_f64().unwrap_or(f64::NAN) < b.as_f64().unwrap_or(f64::NAN),
-    }
-}
-
-/// Whether a JSON Schema admits no value (`false`, `{"not": {}}`, `{"not": true}`, or an `anyOf` of them).
-fn is_false_schema(schema: &Value) -> bool {
-    match schema {
-        Value::Bool(false) => true,
-        Value::Object(m) => {
-            m.get("not").is_some_and(|n| *n == Value::Bool(true) || n.as_object().is_some_and(serde_json::Map::is_empty))
-                || m.get("anyOf").and_then(Value::as_array).is_some_and(|xs| xs.iter().all(is_false_schema))
-        }
-        _ => false,
-    }
-}
-
-/// Whether a JSON Schema admits an array at its top, which an array of its items may then hold.
-fn admits_array(schema: &Value) -> bool {
-    if is_false_schema(schema) {
-        return false;
-    }
-    match schema {
-        Value::Bool(b) => *b,
-        Value::Object(m) => {
-            if let Some(Value::Array(members)) = m.get("anyOf") {
-                return members.iter().any(admits_array);
-            }
-            if let Some(Value::Array(values)) = m.get("enum") {
-                return values.iter().any(Value::is_array);
-            }
-            match m.get("type") {
-                Some(Value::String(t)) => t == "array",
-                Some(Value::Array(ts)) => ts.iter().any(|t| t == "array"),
-                _ => true,
-            }
-        }
-        _ => true,
     }
 }
 
@@ -3235,12 +3185,5 @@ mod tests {
         assert_eq!(fact_contradiction(&float_half, "1.5"), None);
         assert!(fact_contradiction(&float_half, "1e-05").is_some());
         assert!(fact_contradiction(&Type::never(), "anything").is_some());
-        assert!(!admits_array(&serde_json::json!({"not": {}})));
-        // Nested-array mode never widens an empty array (`items: {"not": {}}` or `items: false`) to accept `[[]]`.
-        for items in [serde_json::json!({"not": {}}), serde_json::json!(false)] {
-            let schema = serde_json::json!({"type": "array", "items": items});
-            assert_eq!(schema_contradiction(&schema, &serde_json::json!([]), "$", true), None);
-            assert!(schema_contradiction(&schema, &serde_json::json!([[]]), "$", true).is_some());
-        }
     }
 }

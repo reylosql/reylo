@@ -29,7 +29,7 @@ const planned = (read: Read, plan: JsonNumbers, matches: Matches | undefined, re
       if (!needs(root, 0, doc, column)) return root[0];
       held = (exactly(text) ?? [read(v, column, exact)])[0];
     }
-    return numbersInJson(held, plan, column, readerOf && ((at, written, where) => readerOf(at)(written, column, where)), matches, text);
+    return numbersInJson(held, plan, column, readerOf, matches, text);
   };
 };
 /** A document read by `read`, with the integers and the decimals `plan` places in it, whose every digit JSON.parse would not keep. */

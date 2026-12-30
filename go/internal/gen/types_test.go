@@ -1,10 +1,6 @@
 package gen
 
 import (
-	"os"
-	"path/filepath"
-	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -16,32 +12,6 @@ func TestEnumSuffixes(t *testing.T) {
 		if !strings.Contains(decl, want) {
 			t.Errorf("missing %s in:\n%s", want, decl)
 		}
-	}
-}
-
-// TestPostgresTextInJSON holds postgresTextInJSON to engine/core/src/schema.rs's POSTGRES_TEXT_IN_JSON.
-func TestPostgresTextInJSON(t *testing.T) {
-	src, err := os.ReadFile(filepath.Join("..", "..", "..", "engine", "core", "src", "schema.rs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, list, ok := strings.Cut(string(src), "pub const POSTGRES_TEXT_IN_JSON: &[&str] = &[")
-	if !ok {
-		t.Fatal("schema.rs has no POSTGRES_TEXT_IN_JSON")
-	}
-	list, _, _ = strings.Cut(list, "];")
-	var want []string
-	for _, m := range regexp.MustCompile(`"([^"]+)"`).FindAllStringSubmatch(list, -1) {
-		want = append(want, m[1])
-	}
-	var got []string
-	for n := range postgresTextInJSON {
-		got = append(got, n)
-	}
-	sort.Strings(want)
-	sort.Strings(got)
-	if strings.Join(got, " ") != strings.Join(want, " ") {
-		t.Errorf("postgresTextInJSON is\n%v\nschema.rs's list is\n%v", got, want)
 	}
 }
 

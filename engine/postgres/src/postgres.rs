@@ -21,7 +21,7 @@ use crate::lex::{self, Lexed, Rewritten, Target};
 use crate::pgtypes::{not_null_rows, TypeRegistry, RELATION_TYPES_QUERY, TYPE_QUERY};
 use crate::returning::{self, Rows};
 use crate::types::{Cardinality, CheckFacts, DescribedColumn, DescribedStatement, Kind as TyKind, NonFinite, StatementKind, Type, GEOMETRIC};
-use reylo_engine_core::literal::{told, Held, Literal};
+use reylo_engine_core::literal::{Held, Literal};
 use syntax::postgres::protobuf::node::Node as NodeEnum;
 use reylo_engine_core::kept::kept;
 use serde_json::{json, Value};
@@ -2482,8 +2482,11 @@ impl<'a> Engine<'a> {
             if values.iter().any(Option::is_some) {
                 let left = read(true);
                 let registry = self.registry.borrow();
+                // An enum the database names keeps its whole list, since a client declares one type by the
+                // name, but for the one value a WHERE or a branch of a CASE leaves, by which its object is
+                // told from another branch's. Any other list is what the tests left.
                 let named = |c: &DescribedColumn| registry.get(registry.resolve_domain(c.type_oid)).is_some_and(|t| t.kind == crate::pgtypes::TypeKind::Enum);
-                values = values.into_iter().zip(left).zip(&d.columns).map(|((whole, left), c)| if named(c) { told(whole, left) } else { left.or(whole) }).collect();
+                values = values.into_iter().zip(left).zip(&d.columns).map(|((whole, left), c)| left.filter(|left| left.len() == 1 || !named(c)).or(whole)).collect();
             }
             outcomes.push(Some(jsonshape::Outcome { columns: d.columns, outer_join, present, built, values }));
         }

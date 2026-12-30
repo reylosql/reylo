@@ -910,15 +910,8 @@ fn writes_dates(ty: &reylo_engine_core::types::Type) -> bool {
     use reylo_engine_core::types::Kind;
     match &ty.kind {
         Kind::Date(_) | Kind::DateTime(_) | Kind::Instant(_) => true,
-        Kind::Enum(e) | Kind::Literal(e) => writes_dates(&e.ty),
-        Kind::Array(a) => writes_dates(&a.element.ty),
-        Kind::Range(r) | Kind::Multirange(r) => writes_dates(&r.subtype),
-        Kind::Struct(s) => s.fields.iter().any(|f| writes_dates(&f.ty)),
-        Kind::Union(u) | Kind::Intersection(u) => u.members.iter().any(writes_dates),
-        Kind::Map(m) => writes_dates(&m.key.ty) || writes_dates(&m.value.ty),
-        Kind::Table(t) => t.columns.iter().any(|c| writes_dates(&c.ty)),
         Kind::JsonEncoded(document) => writes_ranges_of_dates(&document.value.ty),
-        _ => false,
+        _ => ty.inner().into_iter().any(writes_dates),
     }
 }
 

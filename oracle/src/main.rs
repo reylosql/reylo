@@ -97,6 +97,7 @@ mod replay;
 mod seed;
 mod sqlserver;
 mod validity;
+mod written;
 
 use reylo_engine_core::types::Type;
 use reylo_engine::AnswerCache;

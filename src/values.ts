@@ -95,12 +95,12 @@ export type JsonText = "instant" | "zoned_datetime" | "datetime" | "date" | "tim
 /**
  * A value inside a JSON value that a column of its type gives as another value than the JSON, read as
  * that column's is: by the reader of the column's kind (src/pieces.ts, `columnNumbersReader`), and then the
- * codecs `js.codecs` gives the column (src/codecs.ts, `planOf`). It is text there, or `of` a number or a
- * truth value, as MySQL and SQLite write the one for the other, or an object, as a geometry's GeoJSON is.
+ * codecs `js.codecs` gives the column (src/codecs.ts, `planOf`). It is text there, or `of` a number, as MySQL
+ * and SQLite write a truth value, or an object, as a geometry's GeoJSON is.
  * `digits` are those of a second's fraction the column's type has, where the database writes others: MySQL
  * always writes six, and SQL Server none of a fraction that is zero.
  */
-export type JsonColumn = { readonly column: Kind; readonly codec?: Plan; readonly of?: "number" | "boolean" | "object"; readonly digits?: number };
+export type JsonColumn = { readonly column: Kind; readonly codec?: Plan; readonly of?: "number" | "object"; readonly digits?: number };
 
 /** The text Postgres writes inside a document for a decimal's NaN and infinities, which a decimal column's text is too. */
 export const NON_FINITE_TEXT: readonly string[] = ["NaN", "Infinity", "-Infinity"];
@@ -280,20 +280,18 @@ class Refused {
  */
 const WIDEST = { integer: 9223372036854775808, unsigned: 18446744073709551616, unbounded: Infinity };
 
-/** How a value's text inside a document, or the number, the truth value or the object it is, becomes the value its codec gives it (src/codecs.ts, `decodeCodec`) or its column's reader does, an error naming `where` in the document it stands. */
-export type JsonCodec = (at: JsonLeaf, written: any, where?: string) => unknown;
 /** A reading by a codec or by a column's reader. */
 export type JsonLeaf = JsonDecimal | JsonText | JsonColumn;
-/** `JsonCodec` of one reading, for any column. */
+/** How a value's text inside a document, or the number or the object it is, becomes the value its codec gives it (src/codecs.ts, `decodeCodec`) or its column's reader does, an error naming `column` and `where` in the document it stands. */
 export type LeafReader = (written: any, column: string, where?: string) => unknown;
 
 /**
- * What a walk of one value reads by, its column, its codecs and, where the plan holds
+ * What a walk of one value reads by, its column, the reader of each leaf and, where the plan holds
  * `nested`, whether a schema describes a value (src/json-schema.ts, `describes`), whether one of
  * them describes the document it is in, and whether it met an array of more dimensions than its
  * type has, which is refused once every number is read.
  */
-type Walk = { readonly column: string; readonly codec: JsonCodec | undefined; readonly matches: ((schema: JsonSchema, v: unknown) => boolean) | undefined; nests: boolean; deeper: boolean };
+type Walk = { readonly column: string; readonly readerOf: ((at: JsonLeaf) => LeafReader) | undefined; readonly matches: ((schema: JsonSchema, v: unknown) => boolean) | undefined; nests: boolean; deeper: boolean };
 
 /**
  * A parsed JSON value, held to its type at `at`: a Postgres array there is written with as many
@@ -302,14 +300,14 @@ type Walk = { readonly column: string; readonly codec: JsonCodec | undefined; re
  * BigInt, as a column of one is, from its digits in `source`, the text the value was read from, where
  * it is past 2^53 - 1, which JSON.parse may have rounded. A number of another type past it is refused
  * where it may be such an integer. A decimal is
- * its exact digits, as the database wrote them, which `exactJson` kept, or the value `codec` gives
- * them where `js.codecs.decimal` names one, and a date's or a time's text is the value `codec` gives
- * it. A number whose digits are needed and that was read with no text kept (by a driver that parsed the
+ * its exact digits, as the database wrote them, which `exactJson` kept, or the value `readerOf`'s
+ * reader gives them where `js.codecs.decimal` names one, and a date's or a time's text is the value its
+ * reader gives. A number whose digits are needed and that was read with no text kept (by a driver that parsed the
  * document itself) is refused rather than given rounded. Else the value is the JSON the database
  * wrote, which the run time leaves as it is.
  */
-export function numbersInJson(v: unknown, at: JsonNumbers, column = "", codec?: JsonCodec, matches?: Walk["matches"], source?: string): unknown {
-  const walk: Walk = { column, codec, matches, nests: false, deeper: false };
+export function numbersInJson(v: unknown, at: JsonNumbers, column = "", readerOf?: Walk["readerOf"], matches?: Walk["matches"], source?: string): unknown {
+  const walk: Walk = { column, readerOf, matches, nests: false, deeper: false };
   let value: unknown;
   try {
     // A document that is a number has a text of its own nowhere but in `source`.
@@ -325,7 +323,7 @@ export function numbersInJson(v: unknown, at: JsonNumbers, column = "", codec?: 
   } catch (e) {
     if (!(e instanceof Refused)) throw e;
     const where = e.path.length ? ` at /${e.path.reverse().join("/")}` : "";
-    if (isDecimal(e.at) ? typeof e.value === "string" : isText(e.at) || isColumn(e.at)) return codec!(e.at as JsonLeaf, e.value, where);
+    if (isDecimal(e.at) ? typeof e.value === "string" : isText(e.at) || isColumn(e.at)) return readerOf!(e.at as JsonLeaf)(e.value, column, where);
     if (typeof e.value === "string") throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the number ${e.value}, whose digits a JavaScript number wouldn't keep. A decimal may stand there beside a value of another type, so Reylo refuses it rather than return it rounded. Write the decimal into the document as text (a cast to text) to read it exactly.`);
     if (e.at === "bigint" && (!Number.isInteger(e.value) || Math.abs(e.value) > WIDEST.unsigned)) throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the number ${e.value}, and its type there is a 64-bit integer. Write it into the document as text (a cast to text) to read it as it is.`);
     if (e.at === "bigint" || isDecimal(e.at) || e.at === "unrounded") throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the ${e.at === "bigint" ? "integer" : "decimal"} ${e.at === "bigint" ? BigInt(e.value) : e.value}, whose digits were read as a JavaScript number before Reylo could read their text (by a driver that parses JSON itself, or a JavaScript runtime whose JSON.parse gives no source text), so it may have been another one. Write it into the document as text (a cast to text) to read it exactly.`);
@@ -587,9 +585,9 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
 
 /** A value's text, or the value as the database wrote it, as the codec or the column's reader at `at` gives it, refused with its place where that refuses it. */
 function coded(written: string | number | boolean | object, at: JsonLeaf, walk: Walk): unknown {
-  if (walk.codec === undefined) return written;
+  if (walk.readerOf === undefined) return written;
   try {
-    return walk.codec(at, written);
+    return walk.readerOf(at)(written, walk.column);
   } catch (e) {
     throw e instanceof DecodeError ? new Refused(written, at) : e;
   }

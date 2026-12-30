@@ -1528,18 +1528,6 @@ fn in_json(t: &Ty) -> Ty {
     }
 }
 
-/// Whether a value may be JSON's null inside the JSON a function builds: one that may be NULL,
-/// which SQLite writes there as null, and any value of plain JSON, which may be the document `null`
-/// itself however NOT NULL it is (`json(doc)` where `doc` holds `'null'`), as on Postgres and
-/// MySQL. A value of no known type is left as it is: `unknown` already admits null.
-fn nullable_in_json(f: &JsonFact) -> bool {
-    match f.ty {
-        Ty::Unknown => false,
-        Ty::Json { schema: None } => true,
-        _ => !f.non_null,
-    }
-}
-
 /// The FROM lists in scope, innermost last: a column reference names a cursor of one of them.
 type ScopeStack<'a> = Vec<&'a [From]>;
 
@@ -3324,7 +3312,7 @@ impl Analyzer<'_> {
         // What a JSON function reads an argument as, and whether it may be a null there.
         let value = |x: &Node| {
             let f = self.json_fact(x, scope);
-            let nullable = nullable_in_json(&f);
+            let nullable = !f.non_null;
             // A result column's values, which the WHERE of the select it stands in leaves out some of.
             let around = self.tested.replace(true);
             let values = self.values(x, scope);
@@ -9064,7 +9052,8 @@ mod tests {
     /// A type as src/render.ts writes a SQLite one, compactly: the value `.run()` returns at the
     /// top, and what JSON writes inside a document.
     fn ts(t: &Type, in_json: bool) -> String {
-        let null = |s: String, nullable: bool| if nullable && s != "null" { format!("{s} | null") } else { s };
+        // JSON of no shape is any value, null among them.
+        let null = |s: String, nullable: bool| if nullable && s != "null" && s != "unknown" { format!("{s} | null") } else { s };
         let list = |s: String| if s.contains('|') { format!("({s})[]") } else { format!("{s}[]") };
         match &t.kind {
             Kind::JsonEncoded(document) => ts(&document.value.ty, true),
@@ -9447,7 +9436,7 @@ mod tests {
         // An expression it tests is narrowed where it is stable: `->>` reads JSON's null as SQL's
         // NULL, where `->` keeps it a JSON null, which a test for SQL's NULL keeps.
         assert_eq!(typed("select json_group_array(lower(s ->> '$.k')) filter (where s ->> '$.k' is not null) as doc from bb"), "doc: string[]");
-        assert_eq!(typed("select json_group_array(s -> '$.k') filter (where s -> '$.k' is not null) as doc from bb"), "doc: (unknown | null)[]");
+        assert_eq!(typed("select json_group_array(s -> '$.k') filter (where s -> '$.k' is not null) as doc from bb"), "doc: unknown[]");
         assert_eq!(typed("select json_group_array(b.v) filter (where b.v is not null) as doc from bflip b"), "doc: (number | null)[]");
         assert_eq!(typed("select json_group_array(b.r + 1) filter (where b.r + 1 is not null) as doc from bmix b"), "doc: (number | null)[]");
     }
@@ -9607,15 +9596,15 @@ mod tests {
         // Any JSON a function returns, which may be the document `null` itself, however NOT NULL
         // the value it reads (`json(doc)` where `doc` holds `'null'`): a null there too.
         for expr in ["json(doc)", "json_extract(doc, '$.a')", "doc -> '$.a'", "json_set(doc, '$.a', 1)", "json_quote(name)"] {
-            assert_eq!(json_typed(&format!("select json_object('a', {expr}) as o from users")), "o: { a: unknown | null }", "{expr}");
+            assert_eq!(json_typed(&format!("select json_object('a', {expr}) as o from users")), "o: { a: unknown }", "{expr}");
         }
         let not_null = vec!["create table js (id integer primary key, doc text not null check (json_valid(doc)), b blob not null check (json_valid(b, 8)))".to_string()];
         for (expr, ty) in [
-            ("json_object('k', json(doc))", "{ k: unknown | null }"),
-            ("json_object('k', doc -> '$')", "{ k: unknown | null }"),
-            ("json_object('k', json_extract(doc, '$'))", "{ k: unknown | null }"),
-            ("json_object('k', json(b))", "{ k: unknown | null }"),
-            ("json_group_array(json(doc))", "(unknown | null)[]"),
+            ("json_object('k', json(doc))", "{ k: unknown }"),
+            ("json_object('k', doc -> '$')", "{ k: unknown }"),
+            ("json_object('k', json_extract(doc, '$'))", "{ k: unknown }"),
+            ("json_object('k', json(b))", "{ k: unknown }"),
+            ("json_group_array(json(doc))", "unknown[]"),
         ] {
             assert_eq!(shown(&analyze_ddl(&format!("select {expr} as o from js"), &not_null, &Extras::default()).analysis), format!("o: {ty}"), "{expr}");
         }
@@ -9712,7 +9701,7 @@ mod tests {
         // A recursive query's own document, which each row may nest once more, is any JSON through `json()`.
         assert_eq!(
             json_typed("with recursive r (n, doc) as (select 1, json_object('n', 1) union all select n + 1, iif(n % 2 = 1, json_array(n, json(doc)), json_object('n', n, 'one', json(iif(n > 2, json_array(n), json_object('m', n))))) from r where n < 6) select doc from r"),
-            "doc: [number, unknown | null] | { n: number } | { n: number; one: [number] | { m: number } }"
+            "doc: [number, unknown] | { n: number } | { n: number; one: [number] | { m: number } }"
         );
         // A parameter beside them is bound as the text they are.
         let a = marked("select coalesce(:p, case when id > 1 then json_object('a', 1) else json_array(2) end) as v from users", &json_ddl(), &[]);

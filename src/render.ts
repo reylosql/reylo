@@ -115,7 +115,7 @@ export function renderType(t: EngineType, dialect: Dialect = "postgres", codecs:
       break;
     // A document a statement built: each value in it as a column of its type is.
     case "json_encoded": {
-      const type = schemaType(described(t.value.type, readsOf(dialect, codecs)), false, false, jsonNumbers(t, dialect, codecs));
+      const reads = readsOf(dialect, codecs), doc = described(t.value.type, reads), type = schemaType(doc, false, false, schemaNumbers(doc, reads));
       return t.value.nullable ? orNull(type) : type;
     }
     // Any other JSON value: the JSON a CHECK's schema admits, or any.
@@ -152,16 +152,16 @@ export function renderType(t: EngineType, dialect: Dialect = "postgres", codecs:
 }
 
 /**
- * What the run time reads inside a JSON value (src/values.ts, `numbersInJson`), by its schema: on
- * every dialect but ClickHouse, a 64-bit integer, a BigInt (`"bigint"`); a number that may be an
- * integer past 2^53 - 1, which JSON.parse may
- * already have rounded and the run time refuses, `"integer"` for one of 64 bits, `"unsigned"` for one
- * never below zero, and `"unbounded"` for one of any size; a decimal, which the run time reads from
- * its text (`jsonDecimal`); a date's or a time's text, where a codec reads it (`textCodec`); on Postgres, each array whose items hold no array, which the run time
- * holds to that one level, `flat`, as Postgres holds no array to the dimensions its type has, or
- * reads at any depth where the project lets arrays nest, `deep`; `items`, `elements`, `keys` and
- * `others` for where those stand; undefined where it holds none. Outside a JSON value it walks a
- * Postgres array of them, and a row value's fields.
+ * What the run time reads inside a JSON value as another value than its JSON (src/values.ts,
+ * `numbersInJson`), on every dialect but ClickHouse. Of a document a statement builds, each value its column
+ * is read as (`described`). Of one a schema describes, a 64-bit integer, a BigInt (`"bigint"`); a number that
+ * may be an integer past 2^53 - 1, which JSON.parse may already have rounded and the run time refuses,
+ * `"integer"` for one of 64 bits, `"unsigned"` for one never below zero, and `"unbounded"` for one of any
+ * size; a decimal, from its text (`jsonDecimal`); and a date's or a time's text, where a codec reads it
+ * (`textCodec`). An array Postgres wrote from one of its own is held to its type's one level, `flat`, or read
+ * at any depth where the project lets arrays nest, `deep`. `items`, `elements`, `keys` and `others` say where
+ * those stand; undefined where it holds none. Outside a JSON value it walks a Postgres array of them, and a
+ * row value's fields.
  */
 export function jsonNumbers(t: EngineType, dialect: Dialect = "postgres", codecs: Codecs = {}): JsonNumbers | undefined {
   switch (t.kind) {
@@ -191,10 +191,10 @@ const LEVELS = Symbol("levels");
 /**
  * A value inside a document a statement built, of one JSON type, as a column of its type is: its
  * TypeScript type, and what makes the JSON that column's value: `reads`, none where it already is,
- * for a decimal or a 64-bit integer how a number there is read (`leafNumbers`). `fraction` where a
- * number may be no integer, and `wordless` where no text of its type spells a decimal's NaN.
+ * for a decimal or a 64-bit integer how a number there is read (`leafNumbers`). `wordless` where
+ * no text of its type spells a decimal's NaN.
  */
-type Leaf = { readonly ts: string; readonly reads?: JsonText | JsonColumn | "integer" | "unsigned"; readonly decimal?: true; readonly wide?: true; readonly fraction?: true; readonly wordless?: true };
+type Leaf = { readonly ts: string; readonly reads?: JsonText | JsonColumn | "integer" | "unsigned"; readonly decimal?: true; readonly wide?: true; readonly wordless?: true };
 
 /** A GeoJSON geometry, as PostGIS and MySQL write one inside a document. */
 const GEOJSON = { type: "object", properties: { type: { type: "string" }, coordinates: {}, geometries: {}, bbox: {}, crs: {} }, required: ["type"], additionalProperties: false };
@@ -228,7 +228,7 @@ function described(t: EngineType, reads: Reads): unknown {
       break;
     case "struct": {
       if (label !== undefined && geometric(t) !== undefined) break;
-      const fields = lastOfEachName(namedFields(t));
+      const fields = namedFields(t);
       return { type: "object", properties: Object.fromEntries(fields.map((f) => [f.name, slot(f)])), required: fields.filter((f) => !f.optional).map((f) => f.name), additionalProperties: t.extra ? slot(t.extra) : false };
     }
     case "map": {
@@ -263,16 +263,16 @@ function scalar(t: EngineType, reads: Reads): unknown {
       if (dialect === "postgres" && bareName(of) === "oid") return leaf("string", { reads: { column: kind } });
       return kind === "int8" ? leaf("integer", { wide: true, reads: of.unsigned ? "unsigned" : "integer" }, integers()) : leaf("integer", dialect === "sqlite" ? { reads: "integer" } : {}, integers());
     case "float":
-      return { anyOf: [leaf("number", { fraction: true }, listed(Number)), ...nonFinite(of, { reads: { column: "float" } })] };
+      return { anyOf: [leaf("number", {}, listed(Number)), ...nonFinite(of, { reads: { column: "float" } })] };
     case "decimal":
-      return reads.decimal === undefined ? leaf("number", { fraction: true }) : { anyOf: [leaf("number", { decimal: true }), ...nonFinite(of, { decimal: true })] };
+      return reads.decimal === undefined ? leaf("number") : { anyOf: [leaf("number", { decimal: true }), ...nonFinite(of, { decimal: true })] };
     // A SQLite column, by what a client reads its declared type as: a REAL it could not store as an INTEGER stays a number.
     case "union":
       if (dialect !== "sqlite") break;
       // A table that isn't STRICT stores the text 'true' in a BOOLEAN column as text.
       if (kind === "bool") return { anyOf: [truth(), leaf("string", { reads: { column: kind } })] };
       if (kind === "int8") return leaf("number", { wide: true, reads: "integer" });
-      if (kind === "float") return leaf("number", { fraction: true });
+      if (kind === "float") return leaf("number");
       if (kind === "int") return leaf("number", { reads: "integer" });
       if (kind !== "text") return { anyOf: [{ type: "number", [LEAF]: { ts: "number", reads: "integer" } satisfies Leaf }, { type: "string", [LEAF]: { ts: "string" } satisfies Leaf }] };
       break;

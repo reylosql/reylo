@@ -1056,7 +1056,8 @@ fn is_type_name(name: &str) -> bool {
 }
 
 impl StatementDescriptor {
-    /// Rule 7's checks over the whole descriptor: each parameter as the slot it is, the result as
+    /// Rule 7's checks over the whole descriptor: each parameter as the slot it is, and no document of
+    /// the statement's own, the result as
     /// the table it is, its capabilities, and its named types, each by a name a ref can write and
     /// never the `null` or `never` kind, every ref naming one of them, and none standing for itself
     /// through refs, unions and intersections alone, with no value between.
@@ -1067,6 +1068,9 @@ impl StatementDescriptor {
             }
             if matches!(p.ty.kind, Kind::Never) && p.nullable {
                 return Err(format!("parameter {}: the never kind stands only in a non-nullable slot; a slot that holds only null is the null kind", p.name));
+            }
+            if p.ty.builds_document() {
+                return Err(format!("parameter {}: only a result holds a document the statement builds", p.name));
             }
             p.ty.check().map_err(|why| format!("parameter {}: {why}", p.name))?;
         }
@@ -1566,6 +1570,11 @@ impl Type {
     /// Whether the type is JSON no schema describes, which any JSON value is.
     pub fn is_any_json(&self) -> bool {
         matches!(&self.kind, Kind::Json(json) if json.schema.is_none())
+    }
+
+    /// Whether the type holds a document a statement builds, at any depth.
+    fn builds_document(&self) -> bool {
+        matches!(self.kind, Kind::JsonEncoded(_)) || self.inner().into_iter().any(Type::builds_document)
     }
 
     /// What of the type a document spells otherwise, at any depth, where it is a value inside one

@@ -488,13 +488,11 @@ impl Module {
                 if name == ANY_JSON { any() } else { (name.clone(), Reader::Over(format!("reylo_described<{name}>(v)"))) }
             }
             "json" | "null" | "never" | "unknown" => any(),
-            "struct" if t["extra"].is_object() => any(),
             "struct" if !pg || geometric(t).is_none() => self.built(dialect, t, own)?,
             // PostGIS and hstore write JSON of a form of their own, which is no text of theirs.
             "map" if t["label"].is_string() => any(),
             "geometry" if bare_name(t) == "geometry" => any(),
-            // Postgres writes its catalogs' two lists of numbers as lists.
-            "opaque" if t["label"].is_null() || matches!(bare_name(t).as_str(), "record" | "int2vector" | "oidvector") => any(),
+            "opaque" if t["label"].is_null() => any(),
             "map" => {
                 let (name, reader) = self.place(dialect, &t["value"], &format!("{own}Value"), column)?;
                 (format!("std.BTreeMap<str, {name}>"), Reader::Over(reader.given_to("reylo_entries", "v")))

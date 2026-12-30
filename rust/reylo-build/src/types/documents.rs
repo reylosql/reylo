@@ -467,10 +467,10 @@ mod tests {
             (Type::new(Kind::Bytes(Default::default())).named("bytea"), "Vec<u8>", "Scalar<Vec<u8>>"),
             (point().named("point"), "PgPoint", "Scalar<PgPoint>"),
             (Type::opaque("xid8"), "u64", "Scalar<u64>"),
-            // An oid as a column, and its name in JSON; a type a column has no Rust type for; one with a cast to JSON.
+            // An oid as a column, and its name in JSON; a type a column has no Rust type for, an extension's or the user's.
             (Type::opaque("regclass"), "String", "Scalar<String>"),
             (Type::opaque("public.box2d"), "String", "Scalar<String>"),
-            (Type::opaque("public.thing"), "serde_json::Value", ""),
+            (Type::opaque("public.thing"), "String", "Scalar<String>"),
             (Type::array(Slot::nullable(instant())).named("_timestamptz"), "Vec<Option<chrono::DateTime<chrono::Utc>>>", "List<Maybe<Scalar<chrono::DateTime<chrono::Utc>>>>"),
             (Type::array(Slot::non_null(Type::never())), "Vec<serde_json::Value>", "List<Any>"),
             (Type::null(), "serde_json::Value", ""),

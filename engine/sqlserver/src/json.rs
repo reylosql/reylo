@@ -415,8 +415,9 @@ fn insert(keys: &mut Vec<Key>, path: &[String], value: Json, absent_on_null: boo
 
 /// Whether a value may be a document one of the expressions in it builds, which it passes on: as JSON
 /// or as its text, by the document's type and by what reads it. `columns` gains each column it passes on,
-/// which may be a document too. What `chosen` one of several (a CASE, `iif`, `coalesce`) is the text of an
-/// `nvarchar(max)` document, as every one is but `json_query`'s of shorter text.
+/// which may be a document too. The functions named give an argument back, and every other makes new text.
+/// What `chosen` one of several (a CASE, `iif`, `choose`, `coalesce`) is the text of an `nvarchar(max)`
+/// document, as every one is but `json_query`'s of shorter text.
 fn passed_on<'e>(e: &'e Expr, chosen: bool, columns: &mut Vec<&'e Expr>) -> bool {
     let mut any = |inner: &mut dyn Iterator<Item = &'e Expr>, chosen: bool| inner.fold(false, |found, e| passed_on(e, chosen, columns) || found);
     match e {
@@ -430,8 +431,9 @@ fn passed_on<'e>(e: &'e Expr, chosen: bool, columns: &mut Vec<&'e Expr>) -> bool
                 "json_query" => true,
                 "json_modify" | "json_object" | "json_array" | "json_objectagg" | "json_arrayagg" => !chosen,
                 "isnull" | "nullif" | "first_value" | "last_value" | "lag" | "lead" => any(&mut args.take(1), chosen),
+                "greatest" | "least" => any(&mut args, chosen),
                 "coalesce" => any(&mut args, true),
-                "iif" => any(&mut args.skip(1), true),
+                "iif" | "choose" => any(&mut args.skip(1), true),
                 _ => false,
             }
         }

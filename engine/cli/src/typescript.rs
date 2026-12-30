@@ -802,7 +802,8 @@ pub(crate) fn render_type(t: &Value, dialect: Dialect, codecs: &Value) -> String
         "json_encoded" => {
             let at = json_decimal(dialect, codecs);
             let reads = Reads { dialect, decimal: at.as_deref(), codecs };
-            let ty = schema_type(&described(&t["value"]["type"], reads), false, false, json_numbers(t, reads).as_ref());
+            let doc = described(&t["value"]["type"], reads);
+            let ty = schema_type(&doc, false, false, schema_numbers(&doc, reads).as_ref());
             return if is_true(&t["value"]["nullable"]) { or_null(&ty) } else { ty };
         }
         // Any other JSON value: the JSON a CHECK's schema admits, or any; a value inside it whose

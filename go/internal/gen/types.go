@@ -465,37 +465,28 @@ func oneLine(name string) string {
 	return strings.NewReplacer("\n", " ", "\r", " ").Replace(name)
 }
 
-// postgresText says whether Postgres writes a value of t inside a JSON document as its text, where
-// its kind would say a number, an array, an object or several: an oid, and each type
-// postgresTextInJSON names. A built-in's label is unqualified; a composite of the user's named
-// public.point is no built-in. The same rule as postgres_text_in_json in engine/core/src/schema.rs.
+// postgresText says whether Postgres writes a type's value inside JSON as its text, where its kind would say
+// a number, an array, an object or several: an oid, a type of no form the format has, and one the format
+// structures. A built-in's label is unqualified; a composite of the user's named public.point is no
+// built-in. A type with a cast of its own to JSON is any JSON already. The same rule as
+// postgres_text_in_json in engine/core/src/schema.rs.
 func postgresText(t *Type) bool {
 	bare := t.Label[strings.LastIndex(t.Label, ".")+1:]
 	switch t.Kind {
 	case "integer":
 		return bare == "oid"
 	case "array":
-		if bare == "vector" || bare == "halfvec" || bare == "sparsevec" {
-			return true
-		}
-		return postgresTextInJSON[t.Label]
+		return bare == "vector" || bare == "halfvec" || bare == "sparsevec" || postgresStructures[t.Label]
 	case "struct", "union":
-		return postgresTextInJSON[t.Label]
-	case "opaque", "geometry", "map", "zoned_datetime":
-		return postgresTextInJSON[bare]
+		return postgresStructures[t.Label]
+	case "geometry":
+		return bare != "geometry"
 	}
-	return false
+	return t.Kind == "opaque"
 }
 
-// postgresTextInJSON is engine/core/src/schema.rs's POSTGRES_TEXT_IN_JSON, which TestPostgresTextInJSON holds it to.
-var postgresTextInJSON = set(
-	"bit", "varbit", "vector", "halfvec", "sparsevec", "point", "line", "lseg", "box", "path", "polygon", "circle", "inet", "cidr", "money", "tsvector", "tsquery", "regclass", "regtype", "ltree", "lquery", "ltxtquery",
-	"oid", "pg_lsn", "jsonpath", "xid", "xid8", "oid8", "regdatabase", "regproc", "regprocedure", "regoper", "regoperator", "regnamespace", "regrole", "regcollation", "regconfig", "regdictionary",
-	"tid", "cid", "aclitem", "refcursor", "pg_snapshot", "txid_snapshot",
-	"geography", "box2d", "box3d", "spheroid", "raster", "cube", "seg", "ean13", "isbn", "isbn13", "ismn", "ismn13", "issn", "issn13", "upc", "query_int", "h3index", "hll", "hll_hashval",
-	"ip4", "ip4r", "ip6", "ip6r", "ipaddress", "iprange", "ulid", "prefix_range", "mol", "qmol", "xqmol", "reaction", "bfp", "sfp", "roaringbitmap", "s3vec",
-	"semver", "semverrange", "semvermultirange", "unit", "unitrange", "unitmultirange", "rabitq8", "rabitq4",
-)
+// postgresStructures are the built-in types the format structures and Postgres writes inside JSON as text.
+var postgresStructures = set("bit", "varbit", "point", "line", "lseg", "box", "path", "polygon", "circle", "inet", "cidr")
 
 func set(names ...string) map[string]bool {
 	m := make(map[string]bool, len(names))

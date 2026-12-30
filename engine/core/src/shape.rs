@@ -105,8 +105,13 @@ pub fn settled(ty: Type) -> Type {
 /// A slot inside a document ([`settled`]), which may be null where its type holds null itself.
 fn settled_inside(slot: Slot) -> Slot {
     let ty = spelled(slot.ty.map_slots(&settled_inside));
-    let null = matches!(ty.kind, Kind::Null) || ty.members().iter().any(Type::is_any_json) || ty.schema().is_some_and(|schema| crate::schema_type::admits(&schema, &serde_json::Value::Null));
-    Slot { nullable: slot.nullable || null, ty }
+    Slot { nullable: slot.nullable || matches!(ty.kind, Kind::Null) || ty.members().iter().any(may_be_json_null), ty }
+}
+
+/// Whether a value of the type may be JSON's null, which a document holds as a null whatever keeps SQL's
+/// out of the column it comes from: JSON the statement did not build, unless its schema refuses null.
+pub fn may_be_json_null(ty: &Type) -> bool {
+    matches!(ty.kind, Kind::Json(_)) && ty.schema().is_none_or(|schema| crate::schema_type::admits(&schema, &serde_json::Value::Null))
 }
 
 /// A type inside a document, those inside it spelled already: one of no known type is any JSON, which a

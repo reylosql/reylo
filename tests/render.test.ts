@@ -405,7 +405,7 @@ test("a date or a time inside JSON is the value a column of its type is, by its 
   // A key's own type doesn't fit a signature of `Json`.
   assert.equal(renderType(built({ ...row({ at }), extra: { type: pg("text") } } as EngineType), "postgres", codecs), "{ at: Temporal.Instant; [key: string]: unknown }");
   // Each is read by the codec, told the place only where it refuses the text.
-  const codec = (codec: unknown, text: string, where = "") => {
+  const codec = (codec: unknown) => (text: string, _column: string, where = "") => {
     if (text === "infinity") throw new DecodeError(`${codec}${where}`);
     return `${codec}(${text})`;
   };
@@ -473,7 +473,7 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
   assert.deepEqual(numbersInJson(exactJson(text), at, "doc"), { n: "1.23456789012345678901", d: "12.50", ds: ["1e3", "-0", "2.5"], f: 0.1 });
   assert.deepEqual(numbersInJson(exactJson(`{"n" : "NaN", "d" : null, "ds" : []}`), at, "doc"), { n: "NaN", d: null, ds: [] });
   // A codec takes the digits, NaN's text included.
-  const codec = (c: unknown, digits: string) => `${c}(${digits})`;
+  const codec = (c: unknown) => (digits: string) => `${c}(${digits})`;
   assert.deepEqual(numbersInJson(exactJson(`{"n" : "NaN", "d" : 1.50, "ds" : [2]}`), jsonNumbers(doc, "postgres", { decimal: "number" })!, "doc", codec), { n: "decimal:number(NaN)", d: "decimal:number(1.50)", ds: ["decimal:number(2)"] });
   // A document JSON.parse read, as a driver that parses JSON itself gives one, has lost its digits, so it is refused.
   assert.throws(() => numbersInJson(JSON.parse(text), at, "doc"), /Column "doc" holds, inside its JSON at \/n, the decimal 1\.2345678901234567, whose digits were read as a JavaScript number/);
@@ -504,7 +504,7 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
   // A 64-bit integer there is refused past 2^53 as anywhere, though the number's shortest text is its digits.
   const wide = object({ amount: int8 });
   for (const [type, codecs] of [[checked({ anyOf: [object({ amount: decimal }), wide, object({ amount: {} })] }), {}], [checked({ anyOf: [object({ amount: decimal }), wide] }), { decimal: "number" }]] as const)
-    assert.throws(() => numbersInJson(exactJson(`{"amount" : 1000000000000000100}`), jsonNumbers(type, "postgres", codecs)!, "doc", (_, text) => Number(text)), /at \/amount, the integer 1000000000000000128, which is past 2\^53 - 1/);
+    assert.throws(() => numbersInJson(exactJson(`{"amount" : 1000000000000000100}`), jsonNumbers(type, "postgres", codecs)!, "doc", () => (text) => Number(text)), /at \/amount, the integer 1000000000000000128, which is past 2\^53 - 1/);
   // An array of more dimensions than its type has is told from another alternative's by the whole document.
   const costs = built(oneOf(own(own(pg("numeric"))), places(places(own(my("double"))), literal("none"))));
   assert.throws(() => numbersInJson(exactJson("[[[1234567890123456.1234]], [8]]"), jsonNumbers(costs)!, "doc", undefined, describes), /a Postgres array of more than one dimension/);
@@ -555,14 +555,14 @@ test("a document needsReading passes over is one numbersInJson leaves as it is, 
     docs = [...docs, ...some.flatMap((doc, i) => [`[${doc}]`, `[${alone[i % alone.length]}, ${doc}]`, `{"${keys[i % keys.length]}": ${doc}}`, `{"${keys[(i + 3) % keys.length]}": ${alone[i % alone.length]}, "${keys[(i + 1) % keys.length]}": ${doc}}`])];
   }
   const plans = [...UNIONS.map((u) => u.plan), { keys: [["v", "integer"], ["a", { keys: [["b", "unbounded"]] }]], others: "unsigned" }, { items: { items: "integer" }, deep: true }, { items: "integer", elements: [null, { items: false, flat: true }] }, { keys: [["v", "bigint"], ["__proto__", "bigint"], ["a", { items: "bigint" }]], others: "bigint" }, { items: { items: "bigint" }, deep: true }, { items: { either: ["instant", "bigint"] }, elements: [null, "bigint"] }, { keys: [["id", "instant"]], others: "instant" }] as (JsonNumbers | null)[];
-  const codec = (codec: unknown, text: string) => {
+  const codec = (codec: unknown) => (text: string) => {
     if (text === "NaN") throw new DecodeError(String(codec));
     return `${codec}(${text})`;
   };
   let [passed, read] = [0, 0];
   for (const plan of plans) {
     if (plan === null) continue;
-    const needs = needsReading(plan, (at) => (text) => codec(at, text));
+    const needs = needsReading(plan, codec);
     for (const doc of docs) {
       const held = [JSON.parse(doc)];
       if (needs === undefined || needs(held, 0, held[0], "doc")) read++;

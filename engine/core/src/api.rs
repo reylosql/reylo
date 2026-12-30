@@ -471,8 +471,8 @@ fn holds_no_statement(sql: &str, dialect: Dialect) -> bool {
 
 impl Analysis {
     /// An error, before the statement runs, where a document it builds holds a value its database
-    /// writes no JSON for that a type states ([`crate::schema::refused`]): the first such column's
-    /// or parameter's, beside any other error, since one that leaves the statement typed (a
+    /// writes no JSON for that a type states ([`crate::schema::refused`]): the first such column's,
+    /// beside any other error, since one that leaves the statement typed (a
     /// parameter alone as a sort key) leaves this one true too, and once, where the database's own
     /// engine has not said it already.
     fn refuse_unwritten(&mut self, sql: &str, dialect: Dialect) {
@@ -481,10 +481,7 @@ impl Analysis {
         }
         let domains = &self.domains;
         let bases = |name: &str| domains.get(name).cloned();
-        let columns = self.columns.iter().map(|c| ("Column", &c.name, &c.ty));
-        let params = self.params.iter().map(|p| ("Parameter", &p.name, &p.ty));
-        let found = columns.chain(params).find_map(|(what, name, ty)| Some(format!("{what} \"{name}\": {}", crate::schema::refused(ty, dialect, &bases)?)));
-        if let Some(message) = found {
+        if let Some(message) = self.columns.iter().find_map(|c| Some(format!("Column \"{}\": {}", c.name, crate::schema::refused(&c.ty, dialect, &bases)?))) {
             self.diagnostics.push(Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: crate::schema::UNWRITTEN, server_code: None });
         }
     }
@@ -528,8 +525,8 @@ pub(crate) fn round<D: Database>(sql: &str, answers: &Answers<D::Describe>, held
 fn finish(analysis: &mut Analysis, sql: &str, dialect: Dialect) {
     analysis.comment = crate::comment::prose(sql, dialect);
     analysis.refuse_unwritten(sql, dialect);
-    for ty in analysis.columns.iter_mut().map(|c| &mut c.ty).chain(analysis.params.iter_mut().map(|p| &mut p.ty)) {
-        *ty = crate::shape::settled(std::mem::replace(ty, Type::unknown()));
+    for column in &mut analysis.columns {
+        column.ty = crate::shape::settled(std::mem::replace(&mut column.ty, Type::unknown()));
     }
     if let Some(outer) = analysis.outer.as_mut() {
         outer.end = crate::lex::body_end(&analysis.rewritten.sql, dialect, analysis.sql_mode);

@@ -632,17 +632,11 @@ impl TypeRegistry {
             if ty.label.as_ref().is_some_and(|l| cast.contains(l)) && !matches!(ty.kind, Kind::Geometry(_) | Kind::Map(_)) {
                 return Type::unknown();
             }
-            let slot = |s: Slot| Slot { ty: walk(s.ty, cast), ..s };
-            let kind = match ty.kind {
-                Kind::Array(a) => Kind::Array(crate::types::ArrayType { element: Box::new(slot(*a.element)), ..a }),
-                Kind::Tuple(t) => Kind::Tuple(crate::types::TupleType { elements: t.elements.into_iter().map(slot).collect(), ..t }),
-                Kind::Struct(s) => Kind::Struct(crate::types::StructType { fields: s.fields.into_iter().map(|f| Field { ty: walk(f.ty, cast), ..f }).collect(), patterns: s.patterns.into_iter().map(|p| crate::types::PatternField { ty: walk(p.ty, cast), ..p }).collect(), extra: s.extra.map(|e| Box::new(slot(*e))) }),
-                Kind::Map(m) => Kind::Map(crate::types::MapType { value: Box::new(slot(*m.value)), ..m }),
-                Kind::JsonEncoded(j) => Kind::JsonEncoded(crate::types::JsonEncodedType { value: Box::new(slot(*j.value)) }),
-                Kind::Union(u) => Kind::Union(crate::types::UnionType { members: u.members.into_iter().map(|m| walk(m, cast)).collect() }),
-                other => other,
-            };
-            Type { kind, ..ty }
+            // A list's type and a range's bounds are written as the value itself is.
+            if matches!(ty.kind, Kind::Enum(_) | Kind::Literal(_) | Kind::Range(_) | Kind::Multirange(_)) {
+                return ty;
+            }
+            ty.map_slots(&|s| Slot { ty: walk(s.ty, cast), ..s })
         }
         walk(ty, &cast)
     }

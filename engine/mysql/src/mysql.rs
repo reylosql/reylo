@@ -3618,7 +3618,7 @@ fn resolve(shape: &Shape, leaves: &Leaves, inside: bool) -> (Type, bool) {
         }
         Shape::Array { items, non_null, .. } => (Type::array(child(items)), *non_null),
         Shape::Tuple { items, non_null, skips_nulls: false } => (Type::new(TyKind::Tuple(TupleType { elements: items.iter().map(child).collect(), ..TupleType::default() })), *non_null),
-        // An object of any keys: a struct of no fields beside them, each value in one slot.
+        // An object of any keys: a map from them, each value in one slot.
         Shape::Record { values, non_null, .. } => (crate::shape::record(child(values)), *non_null),
         Shape::Column { probe, index } => match outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index)) {
             Some(c) if plan.truths.contains(&(*probe, *index)) => (narrowed(Type::boolean(), *probe, *index), flagged(c)),
@@ -3655,7 +3655,7 @@ fn resolve(shape: &Shape, leaves: &Leaves, inside: bool) -> (Type, bool) {
                 // JSON the statement did not build may be JSON's null (`'null'` in a NOT NULL JSON
                 // column), which a document holds as a null, unless the JSON Schema a CHECK holds
                 // it to refuses null; at the top it is the column's value.
-                let non_null = (flagged(c) || found.is_some_and(|f| f.certain)) && !(inside && may_be_json_null(&ty));
+                let non_null = flagged(c) || found.is_some_and(|f| f.certain);
                 // Last, over all the value may be.
                 (narrowed(ty, *probe, *index), non_null)
             }
@@ -3740,12 +3740,6 @@ fn member_type(ty: Type, found: &Found) -> Type {
         (TyKind::String(_), Some((listed, false))) => Type::one_of(ty, listed),
         _ => ty,
     }
-}
-
-/// Whether a value of the type may be JSON's null: JSON the statement did not build, unless the
-/// JSON Schema a CHECK holds it to refuses null.
-fn may_be_json_null(ty: &Type) -> bool {
-    matches!(&ty.kind, TyKind::Json(_)) && ty.schema().is_none_or(|schema| crate::schema_type::admits(&schema, &Value::Null))
 }
 
 // ---- the row count ------------------------------------------------------------------------------

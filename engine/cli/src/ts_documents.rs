@@ -2,13 +2,13 @@
 //! and the value a column of its type is (src/render.ts, `described`).
 
 use crate::ts_module::{plan_of, Reads};
-use crate::typescript::{as_list, bare_name, column_kind, geometric, is_true, items, kind, label, last_of_each_name, nests_any_deep, render_type, schema_of, NON_FINITE_TEXT};
+use crate::typescript::{as_list, bare_name, column_kind, geometric, is_true, items, kind, label, nests_any_deep, render_type, schema_of, NON_FINITE_TEXT};
 use reylo_engine_core::dialect::Dialect;
 use serde_json::{json, Map, Value};
 
 /// The key that holds, on the schema of a value inside a document, what the value is as a column
 /// (src/render.ts, `Leaf`): `ts`, its TypeScript type; `reads`, what makes the JSON that column's
-/// value; and `decimal`, `wide`, `fraction` and `wordless`. No descriptor and no plan holds it.
+/// value; and `decimal`, `wide` and `wordless`. No descriptor and no plan holds it.
 pub(crate) const LEAF: &str = "\u{0}leaf";
 /// The key that says, on an array Postgres wrote from an array of its own, whether it is held to its
 /// type's one level (`flat`) or may nest (`deep`) (src/render.ts, `LEVELS`).
@@ -46,7 +46,7 @@ pub(crate) fn described(t: &Value, reads: Reads<'_>) -> Value {
         ("array", None) => return json!({ "type": "array", "items": slot(&t["element"]) }),
         ("array", Some(_)) if postgres && bare_name(t).starts_with('_') => return json!({ "type": "array", "items": slot(&t["element"]), LEVELS: if nests_any_deep(t) { "deep" } else { "flat" } }),
         ("struct", _) if geometric(t).is_none() => {
-            let fields = last_of_each_name(items(&t["fields"]));
+            let fields = items(&t["fields"]);
             let name = |f: &Value| f["name"].as_str().unwrap_or_default().to_string();
             let properties: Map<String, Value> = fields.iter().map(|f| (name(f), slot(f))).collect();
             let required: Vec<String> = fields.iter().filter(|f| !is_true(&f["optional"])).map(|f| name(f)).collect();
@@ -114,15 +114,15 @@ fn scalar(t: &Value, reads: Reads<'_>) -> Value {
         "integer" if dialect == Dialect::Postgres && bare_name(of) == "oid" => return leaf("string", json!({ "reads": { "column": column } }), None),
         "integer" if column == "int8" => return leaf("integer", json!({ "wide": true, "reads": if is_true(&of["unsigned"]) { "unsigned" } else { "integer" } }), integers()),
         "integer" => return leaf("integer", if dialect == Dialect::Sqlite { json!({ "reads": "integer" }) } else { json!({}) }, integers()),
-        "float" => return either(leaf("number", json!({ "fraction": true }), listed(&number)), non_finite(json!({ "reads": { "column": "float" } }))),
-        "decimal" if reads.decimal.is_none() => return leaf("number", json!({ "fraction": true }), None),
+        "float" => return either(leaf("number", json!({}), listed(&number)), non_finite(json!({ "reads": { "column": "float" } }))),
+        "decimal" if reads.decimal.is_none() => return leaf("number", json!({}), None),
         "decimal" => return either(leaf("number", json!({ "decimal": true }), None), non_finite(json!({ "decimal": true }))),
         // A SQLite column, by what a client reads its declared type as: a REAL it could not store as an INTEGER stays a number.
         "union" if dialect == Dialect::Sqlite => match column.as_str() {
             // A table that isn't STRICT stores the text 'true' in a BOOLEAN column as text.
             "bool" => return either(truth(), Some(leaf("string", json!({ "reads": { "column": "bool" } }), None))),
             "int8" => return leaf("number", json!({ "wide": true, "reads": "integer" }), None),
-            "float" => return leaf("number", json!({ "fraction": true }), None),
+            "float" => return leaf("number", json!({}), None),
             "int" => return leaf("number", json!({ "reads": "integer" }), None),
             "text" => {}
             _ => return json!({ "anyOf": [leaf_of("number", Some("number"), json!({ "reads": "integer" }), None), leaf_of("string", Some("string"), json!({}), None)] }),

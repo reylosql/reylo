@@ -39,6 +39,7 @@ use syntax::postgres::protobuf::{self, node::Node as NodeEnum, AStar, ColumnRef,
 use reylo_engine_core::kept::{kept, kept_beside};
 use reylo_engine_core::literal::Literal;
 pub use reylo_engine_core::shape::{content, document};
+use reylo_engine_core::shape::may_be_json_null;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -274,16 +275,13 @@ pub(crate) fn refine(was: &mut Type, now: &Type) -> bool {
             }
             gained
         }
-        (Kind::Struct(was), Kind::Struct(now)) if was.fields.len() == now.fields.len() && was.patterns == now.patterns && was.extra.is_some() == now.extra.is_some() => {
+        (Kind::Struct(was), Kind::Struct(now)) if was.fields.len() == now.fields.len() => {
             if !was.fields.iter().zip(&now.fields).all(|(a, b)| a.name == b.name && a.optional == b.optional) {
                 return false;
             }
             let mut gained = false;
             for (a, b) in was.fields.iter_mut().zip(&now.fields) {
                 gained |= part(&mut a.ty, &mut a.nullable, &b.ty, b.nullable);
-            }
-            if let (Some(a), Some(b)) = (&mut was.extra, &now.extra) {
-                gained |= slot(a, b);
             }
             gained
         }
@@ -427,29 +425,7 @@ pub fn resolve(shape: &Shape, probes: &[Option<Outcome>], registry: &TypeRegistr
     let mut unresolved = Vec::new();
     let ctx = ResolveCtx { probes, registry, param_oids, document: true };
     let (ty, non_null) = ctx.node(shape, "", &mut unresolved);
-    Resolved { ty: document(as_json_holds(ty, registry)), non_null, unresolved }
-}
-
-/// A resolved type as JSON holds its values, at any depth: a type with a cast of its own to JSON
-/// as the JSON that cast writes, and a slot that may hold JSON's null nullable. A struct keeps every
-/// field, two of one name included, which the result's naming rules refuse
-/// ([`crate::analysis::repeated_field`]). Applied once a whole type is resolved, to a document
-/// and to each item of an array whose positions may shift.
-fn as_json_holds(ty: Type, registry: &TypeRegistry) -> Type {
-    let mut ty = registry.through_json_casts(ty);
-    json_null_slots(&mut ty);
-    ty
-}
-
-/// Make every slot inside a document's content, at any depth, that may hold JSON's null nullable:
-/// a field of a row or an element of an array the statement puts in it whose type is JSON it did
-/// not build ([`may_be_json_null`]), which a document holds as a null, whatever `NOT NULL` or
-/// `CHECK` keeps SQL's NULL out of the column the value comes from.
-fn json_null_slots(ty: &mut Type) {
-    each_slot(ty, &|nullable, ty| {
-        *nullable |= may_be_json_null(ty);
-        json_null_slots(ty);
-    });
+    Resolved { ty: document(registry.through_json_casts(ty)), non_null, unresolved }
 }
 
 /// An edit that leaves a repeated key says nothing of that object. Other objects in the
@@ -470,9 +446,6 @@ fn each_slot(ty: &mut Type, slot: &dyn Fn(&mut bool, &mut Type)) {
         Kind::Struct(record) => {
             for field in &mut record.fields {
                 slot(&mut field.nullable, &mut field.ty);
-            }
-            if let Some(extra) = record.extra.as_mut() {
-                slot(&mut extra.nullable, &mut extra.ty);
             }
         }
         Kind::Array(array) => slot(&mut array.element.nullable, &mut array.element.ty),
@@ -2590,12 +2563,6 @@ struct ResolveCtx<'a> {
     document: bool,
 }
 
-/// Whether a value of the type may be JSON's null: JSON the statement did not build, unless the
-/// JSON Schema a CHECK holds it to refuses null.
-fn may_be_json_null(ty: &Type) -> bool {
-    matches!(&ty.kind, Kind::Json(_)) && ty.schema().is_none_or(|schema| crate::schema_type::admits(&schema, &Value::Null))
-}
-
 impl ResolveCtx<'_> {
     /// The probe's column a `RowOrValue`'s value reads.
     fn whole_value(&self, value: &Shape) -> Option<&DescribedColumn> {
@@ -2660,7 +2627,7 @@ impl ResolveCtx<'_> {
     /// its own to JSON is read as what the cast writes first, which may be a null. Of an object that
     /// names a key twice, which value it holds turns on which are null, so it is any JSON.
     fn without_nulls(&self, ty: Type, leave: fn(&mut Type)) -> Type {
-        let mut ty = as_json_holds(ty, self.registry);
+        let mut ty = self.registry.through_json_casts(ty);
         leave(&mut ty);
         hide_repeated(&mut ty);
         ty
@@ -2689,7 +2656,7 @@ impl ResolveCtx<'_> {
                 (reylo_engine_core::shape::record(Slot::new(of, !values_non_null && !skips_nulls)), *non_null)
             }
             // An array that leaves a NULL item out holds none of SQL's, though an item may still be
-            // JSON's `null`, which a document holds as one ([`json_null_slots`]).
+            // JSON's `null`, which a document holds as one ([`may_be_json_null`]).
             Shape::Array { items, non_null, distinct, skips_nulls } => {
                 let (of, items_non_null) = self.node(items, &join(path, "[]"), unresolved);
                 if *skips_nulls && always_null(&of) {
@@ -2729,13 +2696,10 @@ impl ResolveCtx<'_> {
                     }));
                     (content(built.ty.clone()), built.non_null && !col.nullable)
                 }
-                // A json or jsonb value may be JSON's null (`'null'::jsonb`), which a document holds
-                // as a null, whatever the column's NOT NULL says; at the top it is the column's value.
                 Some((col, None, values)) if col.type_oid != oid::UNKNOWN => {
                     let ty = self.column(col, values);
-                    let json_null = self.document && !path.is_empty() && may_be_json_null(&ty);
                     // A NULL the statement tests is not one is NULL all the same, in no row.
-                    let non_null = !col.nullable && !json_null && !always_null(&ty);
+                    let non_null = !col.nullable && !always_null(&ty);
                     (ty, non_null)
                 }
                 _ => {
@@ -2764,11 +2728,8 @@ impl ResolveCtx<'_> {
                                 self.column(col, outcome.values.get(i).and_then(Option::as_deref))
                             };
                             // A field is as the read with the row there has it: the outer join that
-                            // nulls the object nulls none of a row that exists. In a document, a json
-                            // or jsonb column's JSON null is a null too.
-                            let present = outcome.present.as_ref().and_then(|p| p.get(i)).is_none_or(|nullable| *nullable);
-                            let json_null = self.document && may_be_json_null(&ty);
-                            Field::new(col.name.clone(), ty, (col.nullable && present) || json_null)
+                            // nulls the object nulls none of a row that exists.
+                            Field::new(col.name.clone(), ty, col.nullable && present)
                         })
                         .collect();
                     // An outer join can null the whole row, which is then every column NULL: a
@@ -2895,14 +2856,10 @@ fn leave_out(ty: &mut Type) {
     if names.len() == record.fields.len() {
         record.fields.retain(|field| !always_null(&field.ty));
     }
-    record.extra.take_if(|extra| always_null(&extra.ty));
     for field in &mut record.fields {
         let null = may_hold_null(&field.ty);
         field.optional |= field.nullable || null;
         field.nullable = null;
-    }
-    if let Some(extra) = &mut record.extra {
-        extra.nullable &= may_hold_null(&extra.ty);
     }
 }
 
@@ -2926,11 +2883,10 @@ fn strip(ty: &mut Type) {
     each_slot(ty, &|_, inner| strip(inner));
 }
 
-/// The fields of an object of exactly these keys: a struct with no pattern, no keys beyond them
-/// and none that may be absent.
+/// The fields of an object of exactly these keys: a struct with none that may be absent.
 fn keys(ty: Type) -> Option<Vec<Field>> {
     match ty.kind {
-        Kind::Struct(s) if s.patterns.is_empty() && s.extra.is_none() && s.fields.iter().all(|f| !f.optional) => Some(s.fields),
+        Kind::Struct(s) if s.fields.iter().all(|f| !f.optional) => Some(s.fields),
         _ => None,
     }
 }
@@ -4393,9 +4349,9 @@ mod tests {
 
     /// A value the database wrote into the JSON document is still the column's own type here; how
     /// it is spelled inside JSON (an `int8` or a `numeric` as a JSON number, a `bytea` as `\x…`
-    /// hex) is the renderer's rule, which `Type::json_schema` in `schema.rs` states and its tests pin.
+    /// hex) is its reader's to know.
     #[test]
-    fn a_leaf_inside_a_constructor_takes_the_databases_json_spelling() {
+    fn a_leaf_inside_a_constructor_has_its_columns_type() {
         let registry = TypeRegistry::with_builtins();
         let p = shapes("SELECT jsonb_build_object('n', c.n, 'amount', c.amount, 'blob', c.blob) AS x FROM c");
         let outcome = Outcome {
@@ -4528,7 +4484,7 @@ mod tests {
         let extra = |shape: &Shape| {
             let r = resolve(shape, &[Some(outcome.clone())], &registry, &[]);
             assert!(r.non_null);
-            let Kind::Map(map) = content(r.ty).kind else { panic!("no map") };
+            let Kind::Map(map) = content(reylo_engine_core::shape::settled(r.ty)).kind else { panic!("no map") };
             assert!(!map.key.nullable && matches!(map.key.ty.kind, Kind::String(_)));
             *map.value
         };
@@ -4547,7 +4503,7 @@ mod tests {
         let element = |shape: &Shape| {
             let r = resolve(shape, &[Some(outcome.clone())], &registry, &[]);
             assert!(r.non_null);
-            let Kind::Array(array) = content(r.ty).kind else { panic!("no array") };
+            let Kind::Array(array) = content(reylo_engine_core::shape::settled(r.ty)).kind else { panic!("no array") };
             *array.element
         };
         // A NULL name is left out.
@@ -4736,7 +4692,6 @@ mod tests {
 
     #[test]
     fn an_edited_object_holds_the_keys_its_operator_leaves() {
-        use crate::types::StructType;
         let registry = TypeRegistry::with_builtins();
         let outcome = |columns: Vec<DescribedColumn>, outer_join: bool| Some(Outcome { columns, outer_join, present: None, built: Vec::new(), values: Vec::new() });
         let row = |nullable: bool| outcome(vec![column("id", oid::INT8, "int8", nullable), column("name", oid::TEXT, "text", true), column("doc", oid::INT4, "int4", nullable)], nullable);
@@ -4763,10 +4718,9 @@ mod tests {
         assert!(jsonb(&left("name")) && left("name").non_null);
         assert_eq!(left("id").ty.short(), "json { name: text(¬NUL) }");
         let inside = Shape::Without { object: Box::new(Shape::Object { fields: vec![("s".into(), Shape::Row { probe: 0 })], non_null: true, skips_nulls: false }), key: "k".into() };
-        assert_eq!(resolve(&inside, &[joined()], &registry, &[]).ty.short(), "json { s: json? }");
+        assert_eq!(resolve(&inside, &[joined()], &registry, &[]).ty.short(), "json { s: json }");
         let field = |optional: bool| Field { optional, ..Field::new("a", Type::json(), false) };
-        let open = Type::new(Kind::Struct(StructType { fields: vec![field(false)], patterns: Vec::new(), extra: Some(Box::new(Slot::non_null(Type::json()))) }));
-        assert!(keys(open).is_none() && keys(Type::structure(vec![field(true)])).is_none() && keys(Type::structure(vec![field(false)])).is_some());
+        assert!(keys(Type::structure(vec![field(true)])).is_none() && keys(Type::structure(vec![field(false)])).is_some());
     }
 
     #[test]
@@ -4904,6 +4858,6 @@ mod tests {
         // Which of two values under one key is kept turns on which are null, so that object is any
         // JSON, and no error.
         assert_eq!(read("SELECT JSON_OBJECT('k': u.id, 'k': u.name ABSENT ON NULL) AS o FROM users u", names(2)), ("json".to_string(), true));
-        assert_eq!(read("SELECT jsonb_strip_nulls(jsonb_build_object('id', u.id, 'in', jsonb_build_object('k', u.name, 'k', u.id))) AS o FROM users u", names(3)).0, "json { id?: text(¬NUL), in: json? }");
+        assert_eq!(read("SELECT jsonb_strip_nulls(jsonb_build_object('id', u.id, 'in', jsonb_build_object('k', u.name, 'k', u.id))) AS o FROM users u", names(3)).0, "json { id?: text(¬NUL), in: json }");
     }
 }
