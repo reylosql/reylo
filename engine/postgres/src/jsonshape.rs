@@ -978,7 +978,7 @@ impl Builder<'_> {
                     // A placeholder is the whole's type under a default that cannot widen it, and it
                     // resolves nullable. Under any other one the whole is no probe's to read, since a
                     // probe binds nothing: `coalesce($1::int, 1.5)` is a numeric.
-                    (shape @ Shape::Param(_), defaults) if at == 0 && defaults.iter().all(keeps_param_type) => return shape,
+                    (shape @ Shape::Param(n), defaults) if at == 0 && defaults.iter().all(|d| keeps_param_type(d, self.trust.param(n))) => return shape,
                     // An `x` the build cannot explain leaves the whole unexplained too, and it
                     // costs no probe: one may aggregate in a way no probe without a GROUP BY takes.
                     (Shape::Unknown, _) if at == 0 => {
@@ -3174,10 +3174,16 @@ fn string_const(node: &Node) -> Option<String> {
 
 /// A default that leaves a `coalesce` over a placeholder the placeholder's type, as JSON writes it:
 /// a NULL or an untyped string, which take that type, and an integer or a boolean, which coalesce
-/// only with a type of their own kind (`int2` widens to `int4`, an integer all the same).
-fn keeps_param_type(node: &Node) -> bool {
+/// only with a type of their own kind. An integer widens an `int2` to `int4`, whose values are still
+/// the `int2`'s where the integer is one.
+fn keeps_param_type(node: &Node, param: Operand) -> bool {
     use protobuf::a_const::Val;
-    matches!(node.node.as_ref(), Some(NodeEnum::AConst(c)) if c.isnull || matches!(c.val, Some(Val::Sval(_) | Val::Ival(_) | Val::Boolval(_))))
+    let Some(NodeEnum::AConst(c)) = node.node.as_ref() else { return false };
+    c.isnull || match &c.val {
+        Some(Val::Ival(i)) => i16::try_from(i.ival).is_ok() || matches!(param, Operand::Param(Some(ty)) if ty != oid::INT2),
+        Some(Val::Sval(_) | Val::Boolval(_)) => true,
+        _ => false,
+    }
 }
 
 /// The expression a SQL/JSON value reads: none for one written `FORMAT JSON`, which parses it as
