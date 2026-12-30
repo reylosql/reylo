@@ -4,6 +4,7 @@
 use crate::fit::{Fit, Limit};
 use crate::structured::Wire;
 use serde::{Deserialize, Serialize, Serializer};
+use serde_json::value::RawValue;
 
 /// What a Postgres array of any number of dimensions holds: a list of them, one dimension down, or a value.
 ///
@@ -61,46 +62,83 @@ impl<T: Fit> Fit for Nested<T> {
     }
 }
 
-/// Why no Postgres array holds a list of empty ones, which it would keep as one array of no dimensions.
-#[doc(hidden)]
-pub const EMPTY: &str = "a Postgres array can't keep an empty list inside another";
-
 impl<M, T: Wire<M>> Wire<M> for Nested<T> {
     fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            Nested::List(list) if list.is_empty() => Err(serde::ser::Error::custom(EMPTY)),
             Nested::List(list) => list.serialize_wire(serializer),
             Nested::Item(value) => value.serialize_wire(serializer),
         }
     }
 }
 
-/// An array inside a row, which JSON writes as it is.
+/// An array of any number of dimensions, as it is about to be sent.
 #[doc(hidden)]
 pub trait Lists {
-    /// Whether it holds an empty list inside another.
-    fn keeps_empty(&self) -> bool;
+    /// How long each dimension is, which every list of one dimension shares; or why no Postgres array is as this
+    /// one. Inside a row Postgres would take a list beside a value for a text of its JSON, and an array of empty
+    /// lists, which it holds as one of no dimensions, would come back as another value.
+    fn dimensions(&self) -> Result<Vec<usize>, &'static str>;
+}
+
+impl<T> Lists for [Nested<T>] {
+    fn dimensions(&self) -> Result<Vec<usize>, &'static str> {
+        shared(self.iter().map(|value| match value {
+            Nested::List(list) => list.dimensions(),
+            Nested::Item(_) => Ok(Vec::new()),
+        }))
+    }
 }
 
 impl<T> Lists for Vec<Nested<T>> {
-    fn keeps_empty(&self) -> bool {
-        self.iter().any(|value| matches!(value, Nested::List(list) if list.is_empty() || list.keeps_empty()))
+    fn dimensions(&self) -> Result<Vec<usize>, &'static str> {
+        self.as_slice().dimensions()
     }
 }
 
 impl<T: Lists> Lists for Option<T> {
-    fn keeps_empty(&self) -> bool {
-        self.as_ref().is_some_and(T::keeps_empty)
+    fn dimensions(&self) -> Result<Vec<usize>, &'static str> {
+        self.as_ref().map_or(Ok(Vec::new()), T::dimensions)
     }
 }
 
-/// Writes an array of a row whose values JSON writes as Postgres reads them.
-#[doc(hidden)]
-pub fn pg_nested_wire<T: Lists + Serialize, S: Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
-    if value.keeps_empty() {
-        return Err(serde::ser::Error::custom(EMPTY));
+/// The dimensions of a list whose values have `inner`'s.
+fn shared(mut inner: impl Iterator<Item = Result<Vec<usize>, &'static str>>) -> Result<Vec<usize>, &'static str> {
+    let Some(first) = inner.next().transpose()? else { return Ok(vec![0]) };
+    if first.contains(&0) {
+        return Err("a Postgres array can't keep an empty list inside another");
     }
-    value.serialize(serializer)
+    let mut length = 1;
+    for other in inner {
+        if other? != first {
+            return Err("a Postgres array has lists of one length in each dimension, and this one's differ");
+        }
+        length += 1;
+    }
+    Ok([vec![length], first].concat())
+}
+
+/// Refuses the member `name` of a row where no Postgres array is as its lists are.
+#[doc(hidden)]
+pub fn even<T: Lists, E: serde::ser::Error>(name: &str, value: &T) -> Result<(), E> {
+    value.dimensions().map(|_| ()).map_err(|why| E::custom(format!("the member {name}: {why}")))
+}
+
+/// [`even`], of the JSON a crate's own type writes for an array.
+pub(crate) fn even_json(text: &RawValue) -> Result<Vec<usize>, &'static str> {
+    match serde_json::from_str::<Vec<&RawValue>>(text.get()) {
+        Ok(list) => shared(list.into_iter().map(even_json)),
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+/// Refuses a composite's field that is an array of whole arrays, as one of a domain over an array type is: inside a
+/// row Postgres would read each as another dimension.
+#[doc(hidden)]
+pub fn whole_arrays<T: Serialize, S: Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
+    match serde_json::to_string(value).map_err(serde::ser::Error::custom)?.as_str() {
+        "null" | "[]" => value.serialize(serializer),
+        _ => Err(serde::ser::Error::custom("an array of a domain over an array can't be written inside a row: take it as text, and cast it in the statement")),
+    }
 }
 
 #[cfg(feature = "postgres")]
@@ -108,7 +146,7 @@ pub use postgres::{BindNested, PgNested, PgOptNested};
 
 #[cfg(feature = "postgres")]
 mod postgres {
-    use super::Nested;
+    use super::{Lists, Nested};
     use crate::pg_binary::{decode_pg_array, encode_pg_len_prefixed, unwrap_domain, PgBinary};
     use crate::row_order::{read_row, PgFields};
     use crate::sqlx::encode::IsNull;
@@ -203,27 +241,6 @@ mod postgres {
         }
     }
 
-    /// How long each dimension of `list` is, which every list of one dimension shares. Postgres holds a list of
-    /// empty ones as an array of no dimensions, which would come back as another value.
-    fn dimensions<T>(list: &[Nested<T>]) -> Result<Vec<usize>, &'static str> {
-        let inside = |value: &Nested<T>| match value {
-            Nested::List(list) => dimensions(list),
-            Nested::Item(_) => Ok(Vec::new()),
-        };
-        let Some((first, rest)) = list.split_first() else { return Ok(vec![0]) };
-        let mut found = inside(first)?;
-        if found.contains(&0) {
-            return Err(super::EMPTY);
-        }
-        for value in rest {
-            if inside(value)? != found {
-                return Err("a Postgres array has lists of one length in each dimension, and this one's differ");
-            }
-        }
-        found.insert(0, list.len());
-        Ok(found)
-    }
-
     fn values<'a, T>(list: &'a [Nested<T>], each: &mut impl FnMut(&'a T) -> Result<(), BoxDynError>) -> Result<(), BoxDynError> {
         list.iter().try_for_each(|value| match value {
             Nested::List(list) => values(list, each),
@@ -233,7 +250,7 @@ mod postgres {
 
     impl<'q, T: Encode<'q, Postgres> + Type<Postgres>> Encode<'q, Postgres> for BindNested<T> {
         fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-            let dimensions = dimensions(&self.0)?;
+            let dimensions = self.0.dimensions()?;
             let start = buf.len();
             // An empty array as sqlx writes one, whose elements' type it may have yet to look up by name: how
             // many dimensions, whether an element is NULL, that type, and the one dimension's length and first index.
@@ -270,9 +287,19 @@ mod postgres {
                 assert_eq!(PgNested::<i32, i32>::decode_pg_binary(&sent(list.clone()).unwrap(), 0).unwrap().0, list);
             }
             assert!(sent(vec![List(vec![]), List(vec![])]).unwrap_err().contains("an empty list inside another"));
+            let json = |text: &str| super::super::even_json(&serde_json::value::RawValue::from_string(text.into()).unwrap());
+            assert_eq!((json(r#"[["a"],[null]]"#), json(r#"[1,2]"#), json("null"), json("[]")), (Ok(vec![2, 1]), Ok(vec![2]), Ok(vec![]), Ok(vec![0])));
+            assert!(json(r#"[null,["a"]]"#).is_err() && json("[[],[]]").is_err());
             for uneven in [vec![vec![1].into(), vec![2, 3].into()], vec![Item(1), vec![2].into()], vec![vec![2].into(), List(vec![])]] {
                 assert!(sent(uneven).unwrap_err().contains("lists of one length"));
             }
+        }
+
+        #[test]
+        fn a_row_holds_no_array_of_whole_arrays() {
+            let written = |list: Option<Vec<Option<Vec<i32>>>>| super::super::whole_arrays(&list, serde_json::value::Serializer).map(|v| v.to_string());
+            assert_eq!((written(None).unwrap(), written(Some(vec![])).unwrap()), ("null".into(), "[]".into()));
+            assert!(written(Some(vec![Some(vec![])])).unwrap_err().to_string().contains("take it as text"));
         }
 
         #[test]

@@ -411,11 +411,29 @@ fn arguments(args: &Arguments, params: &[Param], positional: bool, span: Span) -
     Ok(fields)
 }
 
+/// Whether a MySQL statement has a `||` outside its strings, names and comments, as the session that typed it reads
+/// them. sqlx sets `PIPES_AS_CONCAT` on each connection it opens, so the statement would run as another than the one
+/// the database typed.
+fn has_pipes(analysis: &Value) -> bool {
+    use reylo_engine_core::lex::{lex_mysql, MysqlText, Named};
+    let sql = analysis["rewritten"]["sql"].as_str().unwrap_or_default();
+    // Recorded where another session would read the statement otherwise.
+    let mode = &analysis["sqlMode"];
+    let session = MysqlText { backslash_escapes: mode["backslashEscapes"] != false, ansi_quotes: mode["ansiQuotes"] == true };
+    let Ok(lexed) = lex_mysql(sql, Named::Dialect, session) else { return sql.contains("||") };
+    let starts = std::iter::once(0).chain(lexed.opaque.iter().map(|&(_, end)| end));
+    let ends = lexed.opaque.iter().map(|&(start, _)| start).chain([sql.len()]);
+    starts.zip(ends).any(|(start, end)| sql[start..end].contains("||"))
+}
+
 fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: Span, overrides: &Overrides, target: Target<'_>) -> syn::Result<Generated> {
     let options = features.options;
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
         let messages: Vec<&str> = diagnostics.iter().filter_map(|d| d["message"].as_str()).collect();
         return Err(syn::Error::new(span, messages.join("\n")));
+    }
+    if dialect == Dialect::Mysql && has_pipes(analysis) {
+        return Err(syn::Error::new(span, "the statement has a `||`, which is OR to MySQL and joins strings on the connections sqlx opens: write `or`, or `concat(a, b)`"));
     }
     let positional = analysis["style"] == "positional";
     let expression = matches!(target, Target::Expression(..));
@@ -554,6 +572,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             return Err(syn::Error::new(span, format!("use `#[reylo::sqlx::sql]` for the structured parameter `{}` so its input type has a name", param.name)));
         }
         let own = params_partial.and_then(|p| p.fields.iter().find(|f| f.name == param.name));
+        let check = types.json_check(param, own.is_some());
         let this = quote!(&self.#field);
         // What a cast MySQL makes itself holds, past which it would round the value.
         let limit = param.cast.as_ref().filter(|_| dialect == Dialect::Mysql).and_then(|_| types.limit(&param.ty));
@@ -585,7 +604,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                         let index = declared_count;
                         declared_count += 1;
                         let text = types.takes_label(&param.ty);
-                        let (item, codec) = declared_param(index, param, &shape, borrowed, text, &types.rules(&param.ty));
+                        let (item, codec) = declared_param(index, param, &shape, borrowed, text, check.as_ref());
                         if let Some(codec) = codec {
                             vector_binds = true;
                             halfvec_binds |= codec == types::Codec::HalfVector;
@@ -602,6 +621,11 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                 // Repeated placeholders bind once per occurrence. Only sqlx 0.9 can take
                 // a reference to the field without borrowing it for the life of a stream.
                 let encode = match shape.innermost().1 {
+                    _ if check.is_some() => shape.encode_leaves(this, &|_, _, v| check.as_ref().map(|check| check.value(v)).unwrap_or_default()),
+                    types::Leaf::Json(Some(_)) => {
+                        let name = &param.name;
+                        shape.encode_leaves(this, &|_, _, v| quote!(::reylo::sqlx::types::Json(::reylo::__private::written(#name, #v))))
+                    }
                     types::Leaf::Plain | types::Leaf::Json(_) if expression && limit.is_none() && !shape.nests() => match uses.get(&param.name).copied() {
                         Some(2..) if options.sqlx_0_8 => shape.encode(this),
                         Some(2..) => this,
@@ -958,7 +982,6 @@ fn vector_wire_items(halfvec: bool, nested: bool) -> TokenStream {
             impl<T: __ReyloPgVectorWire> __ReyloPgVectorWire for ::reylo::Nested<T> {
                 fn serialize_wire<S: ::reylo::serde::Serializer>(&self, s: S) -> ::core::result::Result<S::Ok, S::Error> {
                     match self {
-                        ::reylo::Nested::List(v) if v.is_empty() => ::core::result::Result::Err(::reylo::serde::ser::Error::custom(::reylo::__private::EMPTY)),
                         ::reylo::Nested::List(v) => v.serialize_wire(s),
                         ::reylo::Nested::Item(v) => v.serialize_wire(s),
                     }
@@ -1130,7 +1153,7 @@ fn column_refusal(column: &Column, ty: &TokenStream, uuid: Option<&str>) -> Toke
 /// JSON takes any value serde writes, as sqlx's `Json`; a cidr converts into its network type
 /// and is declared a cidr; a vector or a halfvec goes through reylo's codec. With the codec the
 /// parameter's kind takes, for `vector_bind_items`.
-fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: bool, text: bool, rules: &[TokenStream]) -> (TokenStream, Option<types::Codec>) {
+fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: bool, text: bool, check: Option<&types::JsonCheck>) -> (TokenStream, Option<types::Codec>) {
     let ident = format_ident!("__ReyloParam{}", index);
     let (ty, leaf) = shape.innermost();
     let ty = if borrowed { quote!(::std::string::String) } else { ty.clone() };
@@ -1165,16 +1188,28 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             };
             (accepts, Some(*codec), body)
         }
-        types::Leaf::Json(_) => {
+        types::Leaf::Json(_) if check.is_some() => {
+            let value = check.map(|check| check.value(quote!(self)));
             let body = quote! {
-                impl<T: ::core::clone::Clone + ::reylo::serde::Serialize> #ident for T {
-                    type Bound = ::reylo::sqlx::types::Json<T>;
+                impl<T: ::reylo::serde::Serialize> #ident for T {
+                    type Bound = ::reylo::sqlx::types::Json<::reylo::__private::Checked>;
                     fn bound(&self) -> Self::Bound {
-                        ::reylo::sqlx::types::Json(::core::clone::Clone::clone(self))
+                        #value
                     }
                 }
             };
-            ("a `Clone` value serde writes".to_string(), None, body)
+            ("a value serde writes".to_string(), None, body)
+        }
+        types::Leaf::Json(_) => {
+            let body = quote! {
+                impl<T: ::reylo::serde::Serialize> #ident for T {
+                    type Bound = ::reylo::sqlx::types::Json<::reylo::__private::Checked>;
+                    fn bound(&self) -> Self::Bound {
+                        ::reylo::sqlx::types::Json(::reylo::__private::written(#name, self))
+                    }
+                }
+            };
+            ("a value serde writes".to_string(), None, body)
         }
         types::Leaf::Declared(wrapper) => {
             let body = quote! {
@@ -1199,22 +1234,24 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             (format!("a `Clone` type that converts into `{shown}`"), None, body)
         }
         types::Leaf::Structured { many: false } => {
+            let text = check.map_or_else(|| quote!(::reylo::__private::json_text(self)), |check| check.value(quote!(self)));
             let body = quote! {
                 impl<T: ::reylo::serde::Serialize> #ident for T {
                     type Bound = ::reylo::__private::JsonText;
                     fn bound(&self) -> Self::Bound {
-                        ::reylo::__private::own_rows(#name, false, &[#(#rules),*], self)
+                        #text
                     }
                 }
             };
             ("a value serde writes".to_string(), None, body)
         }
         types::Leaf::Structured { many: true } => {
+            let text = check.map_or_else(|| quote!(::reylo::__private::json_text(self)), |check| check.value(quote!(self)));
             let body = quote! {
                 impl<T: ::reylo::serde::Serialize> #ident for ::std::vec::Vec<T> {
                     type Bound = ::reylo::__private::JsonText;
                     fn bound(&self) -> Self::Bound {
-                        ::reylo::__private::own_rows(#name, true, &[#(#rules),*], self)
+                        #text
                     }
                 }
             };
@@ -1518,6 +1555,26 @@ mod tests {
     }
 
     #[test]
+    fn a_mysql_statement_with_pipes_is_refused() {
+        let has_pipes = |sql: &str, mode: serde_json::Value| super::has_pipes(&serde_json::json!({ "rewritten": { "sql": sql }, "sqlMode": mode }));
+        for sql in ["select a || b as c from t", "select id from t where a||?", "select '' || 'x'"] {
+            assert!(has_pipes(sql, serde_json::json!(null)), "{sql}");
+        }
+        for sql in ["select a or b as c from t", "select '||', `||` from t -- a || b", "select 1 | 2 /* || */"] {
+            assert!(!has_pipes(sql, serde_json::json!(null)), "{sql}");
+        }
+        // A backslash that ends a string escapes its quote, but in a session with NO_BACKSLASH_ESCAPES.
+        let path = r"update t set a = 1 || 0 where path = 'C:\' or path = ' || '";
+        assert!(has_pipes(path, serde_json::json!({ "backslashEscapes": false, "ansiQuotes": false })));
+        assert!(!has_pipes(r"select 'C:\' as path, '||' as c", serde_json::json!({ "backslashEscapes": false, "ansiQuotes": false })));
+        assert!(!has_pipes(r"select '\' || ' as c", serde_json::json!({ "backslashEscapes": true, "ansiQuotes": false })));
+        let analysis = serde_json::json!({ "style": "named", "columns": [], "params": [], "rewritten": { "sql": "update t set a = b || c", "order": [] } });
+        let module = |dialect| super::Features::from(super::Options::default()).module(dialect, &analysis, Span::call_site(), &super::Overrides::default(), false);
+        assert!(module(super::Dialect::Mysql).err().unwrap().to_string().contains("write `or`, or `concat(a, b)`"));
+        assert!(module(super::Dialect::Sqlite).is_ok());
+    }
+
+    #[test]
     fn a_keyword_column_is_an_error_not_a_panic() {
         for name in ["self", "Self", "super", "crate", "_", "", "1st", "a-b"] {
             assert!(field_ident(name, Span::call_site()).is_err(), "{name}");
@@ -1620,7 +1677,7 @@ mod tests {
         // Each into the Rust type the module writes, text into a `String`, and JSON as sqlx's `Json`.
         assert!(module.contains("trait__ReyloParam0{typeBound;fnbound(&self)->Self::Bound;}"), "{module}");
         assert!(module.contains("impl<T:::core::clone::Clone+::core::convert::Into<i32>>__ReyloParam0forT{typeBound=i32;"), "{module}");
-        assert!(module.contains("impl<T:::core::clone::Clone+::reylo::serde::Serialize>__ReyloParam2forT{typeBound=::reylo::sqlx::types::Json<T>;"), "{module}");
+        assert!(module.contains("impl<T:::reylo::serde::Serialize>__ReyloParam2forT{typeBound=::reylo::sqlx::types::Json<::reylo::__private::Checked>;"), "{module}");
         // An array is bound as one whatever the field's spelling, each element an `Option` or a value.
         assert!(module.contains(".bind(__ReyloArray1_0::items(&self.names).iter().map(|v|(&&__ReyloAt(v)).reylo_at().map(|v|(&&__ReyloText1(v)).reylo_text())).collect::<::std::vec::Vec<_>>())"), "{module}");
         assert!(module.contains(".bind((&&__ReyloText3(&self.title)).reylo_text())"), "{module}");

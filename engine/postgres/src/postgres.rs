@@ -675,7 +675,7 @@ fn analyze_here(sql: &str, host: &Host) -> Lazy<Analysis> {
     // Every analysis of this round reads the session from the same answers.
     let session = Session::default();
     let mut analysis = crate::uses::analyze(sql, Dialect::Postgres, host, typing, &|sql| {
-        crate::structured::analyze(sql, Dialect::Postgres, host, &|sql, marked, _| analyze_plain(sql, host, marked, &session), &|_| None, &|diagnostics| bare_of(sql, Dialect::Postgres, diagnostics))
+        crate::structured::analyze(sql, Dialect::Postgres, host, &|sql, marked, _| analyze_plain(sql, host, marked, &session), &|_, _| None, &|diagnostics| bare_of(sql, Dialect::Postgres, diagnostics))
     })?;
     let refused = row_value_diagnostics(sql, &analysis);
     analysis.diagnostics.extend(refused);

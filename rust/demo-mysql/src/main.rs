@@ -152,6 +152,9 @@ mod swapped {
 #[reylo::sql("select * from contacts")]
 mod all_contacts {}
 
+#[reylo::sql(r#"select cast(:prefs::json('{"type":"object","properties":{"size":{"type":"integer","minimum":9},"theme":{"type":"string","default":"light"}},"required":["size"],"additionalProperties":false}') as char) as prefs"#)]
+mod echo_size {}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     let pool = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database")).await?;
@@ -225,6 +228,12 @@ async fn main() -> Result<(), sqlx::Error> {
     let (theme, font_size, tabs): (&String, i64, &Option<Vec<String>>) = (&prefs.theme, prefs.font_size, &prefs.tabs);
     assert_eq!((theme.as_str(), font_size, tabs), ("light", 12, &None));
     println!("10. json schema {:?}", prefs.0);
+
+    // A JSON parameter is held to the schema in its cast before it is sent.
+    let sized = |size| echo_size::Query { prefs: reylo::sqlx::types::Json(echo_size::Prefs { size, theme: None }) };
+    assert_eq!(sized(9).run(&pool).await?.prefs.as_deref(), Some(r#"{"size": 9, "theme": "light"}"#));
+    let refused = sized(8).run(&pool).await.unwrap_err().to_string();
+    assert!(refused.ends_with("the parameter prefs at /size must be at least 9"), "{refused}");
 
     let titles: Vec<String> = author_posts::Query { author: 1 }.run(&pool).await?.into_iter().map(|r| r.title).collect();
     assert_eq!(titles, ["hello", "again"]);

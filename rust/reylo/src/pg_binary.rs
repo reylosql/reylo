@@ -669,7 +669,7 @@ pub(crate) fn decode_pg_array<T: PgBinary>(bytes: &[u8]) -> Result<(Vec<usize>, 
 fn decode_pg_array_elems<T: PgBinary>(bytes: &[u8]) -> Result<Vec<Option<T>>, BoxDynError> {
     let (dimensions, elements) = decode_pg_array(bytes)?;
     if dimensions.len() > 1 {
-        return Err(format!("this array has {} dimensions, and is typed with one: set `allow_nested_arrays: true` in .reylo.yaml to read it", dimensions.len()).into());
+        return Err(format!("this array has {} dimensions, and is typed with one: set `allow_nested_arrays: true` in .reylo.yaml to read it, unless it holds JSON", dimensions.len()).into());
     }
     Ok(elements)
 }

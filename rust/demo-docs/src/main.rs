@@ -107,6 +107,19 @@ pub mod get_contact {
 #[reylo::sqlx::sql("select json_build_object('id', u.id, 'name', u.name) as author from users u where u.id = :id::int")]
 pub mod author_json {}
 
+#[reylo::sqlx::sql(r#"
+    insert into clicks (point) values (:point::jsonb('{
+      "type": "object",
+      "properties": {
+        "x": { "type": "integer", "minimum": 0 },
+        "y": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["x", "y"],
+      "additionalProperties": false
+    }'))
+"#)]
+pub mod record_click {}
+
 // Dates and times.
 #[reylo::sqlx::sql("select title, published_at from posts order by id")]
 pub mod published {}
@@ -209,6 +222,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let author: author_json::Author = row.author.0;
     let (_, _): (i32, String) = (author.id, author.name.clone());
     println!("json        {author:?}");
+    let click = |x| record_click::Query { point: sqlx::types::Json(record_click::Point { x, y: 20 }) };
+    let refused = click(-1).run(&pool).await.unwrap_err().to_string();
+    assert!(refused.ends_with("the parameter point at /x must be at least 0"), "{refused}");
+    assert_eq!(click(0).run(&pool).await?, 1);
 
     let rows = published::Query.run(&pool).await?;
     let _: Option<jiff::Timestamp> = rows[0].published_at;
