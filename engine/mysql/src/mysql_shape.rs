@@ -1870,7 +1870,7 @@ fn tests(e: &Expr) -> bool {
     match e {
         Expr::Value(v) => matches!(v.value, Value::Boolean(_)),
         Expr::BinaryOp { op, .. } => matches!(op, B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Spaceship | B::And | B::Or | B::Xor),
-        Expr::UnaryOp { op, .. } => matches!(op, U::Not),
+        Expr::UnaryOp { op, .. } => matches!(op, U::Not | U::BangNot),
         Expr::IsNull(_) | Expr::IsNotNull(_) | Expr::IsTrue(_) | Expr::IsNotTrue(_) | Expr::IsFalse(_) | Expr::IsNotFalse(_) | Expr::IsUnknown(_) | Expr::IsNotUnknown(_) => true,
         Expr::InList { .. } | Expr::InSubquery { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::RLike { .. } | Expr::Exists { .. } | Expr::AnyOp { .. } | Expr::AllOp { .. } | Expr::MemberOf(_) => true,
         Expr::Function(f) => f.over.is_none() && TESTS.contains(&name(f).as_str()),
