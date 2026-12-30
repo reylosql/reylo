@@ -18,7 +18,7 @@ Generate the module, then call the query:
 let user = app.queries.get_user(id: 1)?   // Option<GetUserRow>
 ```
 
-The generated code runs on Blood's `sql` package, on Postgres, MySQL, SQLite, and SQL Server. The examples below use this Postgres schema:
+It works on Postgres, MySQL, SQLite, SQL Server, and ClickHouse. The examples below use this Postgres schema:
 
 <Details summary="View the schema behind the examples" id="schema">
 
@@ -68,9 +68,12 @@ create table bookings (
 To use Reylo in Blood, you need Blood 0.0.28 and a dev database:
 
 - **Postgres** 14 to 19
-- **MySQL** 8.0.38 or later, on Blood 0.0.26, the last its driver compiles on
+- **MySQL** 8.0.38 or later
 - **SQL Server** 2022
 - **SQLite**
+- **ClickHouse** 26.8 or later
+
+The drivers for MySQL and ClickHouse need Blood 0.0.26, the last they compile on.
 
 <div className="dk-steps">
 
@@ -134,6 +137,22 @@ Package {
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
     grants: [Grant { source: .Blood, via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Random, .Stdio] }]
+}
+```
+
+```blood tab="ClickHouse" title="package.blood"
+Package {
+    name: "app"
+    toolchain: "0.0.26"
+    caps: [.Clock, .Fs, .Net, .Random, .Env, .Stdio]
+    deps: [
+        Dep { name: "decimal", source: .Blood }
+        Dep { name: "slaughter", source: .Git { url: "https://github.com/oorestisime/slaughterhouse.git", rev: "b45bfa4e962ab19f18821f4f6a176d894967017b" }, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    grants: [
+        Grant { via: ["slaughter", "tls"], caps: [.Fs] }
+        Grant { via: ["slaughter", "tls.io"], caps: [.Fs, .Net] }
+    ]
 }
 ```
 
@@ -400,6 +419,7 @@ let _ = app.queries.set_perms(perms: [.Read, .Admin], id: 1)?
 
 - **Sessions.** Keep the driver's session in UTC, as `artery.mysql` does, so that a `TIMESTAMP` is the instant it holds.
 - **Strings.** Write them in single quotes, and join them with `concat(a, b)`. Reylo refuses `"…"` and `||`, which mean something else under the `sql_mode` some drivers set.
+- **Modes.** Your server's own `sql_mode` doesn't apply, since the driver sets one.
 - **Members with a `?`.** Give one in every row of a call, or in none. MySQL writes one insert for them all.
 
 ### SQL Server
@@ -417,8 +437,25 @@ provide { mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
 Keep your package in a checkout of its repository, since its manifests don't let another package depend on it yet.
 
 - **Parameters.** Each is declared as its column's type, so `varchar` is compared with `varchar` and uses its index.
+- **Code pages.** A `varchar` parameter takes the characters of your database's code page. For any other, cast it, as in `:name::nvarchar(100)`.
+- **Counts.** A batch of several statements returns the rows its last one changed.
 - **Offsets.** A `datetimeoffset` is a `str`, since Blood has no type that keeps an offset.
 - **Any type.** A `sql_variant` is a `sql.Val`, and a date or a decimal inside one is its text.
+
+### ClickHouse
+
+Blood has no ClickHouse driver of its own either. Reylo writes for [`slaughter`](https://github.com/oorestisime/slaughterhouse), whose connection each function takes first:
+
+```blood
+let c = slaughter.Conn.open(slaughter.Config { host: "127.0.0.1", database: "app" })?
+defer c.close()
+let visits = app.queries.visits_to(mut c, page: "/docs")?
+```
+
+- **Maps.** A `Map` is a `Vec` of pairs, since ClickHouse keeps a key given twice.
+- **Tuples.** A named `Tuple` is a struct.
+- **Wide integers.** Those past 64 bits are a `std.bigint.BigInt`.
+- **Nulls.** The driver can't send one, so a parameter that's `.None` is refused by name.
 
 ### Every type
 
@@ -426,7 +463,7 @@ A value its type can't hold is refused, never rounded or cut:
 
 | Database type | Blood type |
 | --- | --- |
-| Integers | `i16`, `i32`, `i64`, and MySQL's `i8`, `u8` to `u64` |
+| Integers | `i16`, `i32`, `i64`, and on MySQL and ClickHouse `i8` and `u8` to `u64` |
 | `oid` | `u32` |
 | `real`, `double precision` | `f32`, `f64` |
 | `numeric`, `money` | `decimal.Decimal`, up to 28 digits |
@@ -437,7 +474,7 @@ A value its type can't hold is refused, never rounded or cut:
 | `date` | `std.time.Date` |
 | `time` | `std.time.TimeOfDay`, or `std.time.Duration` on MySQL |
 | `timestamp`, `datetime` | `std.time.DateTime` |
-| `timestamptz`, MySQL's `timestamp` | `std.time.Timestamp` |
+| `timestamptz`, MySQL's `timestamp`, ClickHouse's `DateTime` | `std.time.Timestamp` |
 | Array | `Vec`, whose items are an `Option` in a column |
 | `vector`, `halfvec` | `Vec<f32>` |
 | MySQL's wider `bit` | `u64` |
@@ -445,9 +482,10 @@ A value its type can't hold is refused, never rounded or cut:
 | SQLite's `numeric`, `decimal`, or no type | `sql.Val` |
 | Any other Postgres type, such as `interval`, `inet`, or `geometry` | `str`, Postgres's own text |
 
-A time finer than its type is cut when it's sent to Postgres or MySQL.
+Times and floats have limits of their own:
 
-Postgres itself rounds floats where `extra_float_digits` is 0, as it is [on Supabase](/docs/supabase). Set it to 1 for the role you connect as.
+- **Times.** One finer than its type is cut when it's sent.
+- **Floats.** Postgres itself rounds them where `extra_float_digits` is 0, as it is [on Supabase](/docs/supabase). Set it to 1 for the role you connect as.
 
 To read arrays of arrays, set [`allow_nested_arrays`](/docs/configuration#allow_nested_arrays) to `true`. An array of integers is then this:
 
@@ -503,8 +541,8 @@ What Blood's packages can't do yet:
 
 | Not supported | Instead |
 | --- | --- |
-| ClickHouse | Not yet |
 | Reading a MySQL `bigint unsigned` past 9223372036854775807 | `cast(id as char)`, since `artery.mysql` refuses it |
+| Text past ASCII in a `varchar` parameter, where SQL Server's code page is Japanese, Chinese, or Korean | Cast it to `nvarchar` |
 | A composite column on its own | Select `to_json(column)` |
 | JSON's own `null` in a composite's `jsonb` field | It reads as `.None`, as an empty field does. Select the field on its own to tell them apart |
 | An `hstore` field in a composite | It reads as JSON, and is sent as Postgres's text |
