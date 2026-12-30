@@ -1,83 +1,419 @@
-//! Composable Postgres binary decoding and encoding for ranges, multiranges, and composite
-//! records (including domains, custom types, and anonymous `ROW(…)` values) on both sqlx 0.8
-//! and sqlx 0.9.
+//! Postgres's binary form of each value, read ([`PgBinary`]) and written ([`PgWrite`]) here for whichever
+//! driver carries it. sqlx reads and writes the plain ones itself, and gives reylo the rest: ranges,
+//! multiranges, and composite records (including domains, custom types, and anonymous `ROW(…)` values), on
+//! sqlx 0.8 and 0.9 ([`on_sqlx`]). tokio-postgres hands reylo each value's bytes.
 
-use crate::sqlx::encode::IsNull;
-use crate::sqlx::error::BoxDynError;
-use crate::sqlx::postgres::types::{Oid, PgBox, PgCircle, PgCube, PgHstore, PgInterval, PgLQuery, PgLSeg, PgLTree, PgLine, PgMoney, PgPath, PgPoint, PgPolygon, PgRange};
-use crate::sqlx::postgres::{PgArgumentBuffer, PgHasArrayType, PgTypeInfo, PgTypeKind, PgValueFormat, PgValueRef, Postgres};
-use crate::sqlx::{Decode, Encode, Type};
-use std::collections::BTreeMap;
+use crate::BoxError as BoxDynError;
 use std::ops::Bound;
-use std::str::FromStr;
 
-/// Unwraps any number of nested Postgres domains to the underlying base `PgTypeInfo`.
-#[doc(hidden)]
-pub fn unwrap_domain(mut ty: &PgTypeInfo) -> &PgTypeInfo {
-    while let PgTypeKind::Domain(base) = ty.kind() {
-        ty = base;
+#[cfg(feature = "_sqlx")]
+mod on_sqlx {
+    use super::*;
+    use crate::sqlx::encode::IsNull;
+    use crate::sqlx::postgres::types::{Oid, PgHstore, PgLQuery, PgLTree, PgRange};
+    use crate::sqlx::postgres::{PgArgumentBuffer, PgHasArrayType, PgTypeInfo, PgTypeKind, PgValueFormat, PgValueRef, Postgres};
+    use crate::sqlx::{Decode, Encode, Type};
+    use std::str::FromStr;
+
+    /// Unwraps any number of nested Postgres domains to the underlying base `PgTypeInfo`.
+    #[doc(hidden)]
+    pub fn unwrap_domain(mut ty: &PgTypeInfo) -> &PgTypeInfo {
+        while let PgTypeKind::Domain(base) = ty.kind() {
+            ty = base;
+        }
+        ty
     }
-    ty
+
+    /// Wrapper for sqlx Postgres extension types (`PgCube`, `PgLTree`, `PgLQuery`) whose default
+    /// `Type::compatible` does not unwrap domains (such as `earthdistance`'s `earth` domain over
+    /// `cube`).
+    #[doc(hidden)]
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct PgDomainWrap<T>(pub T);
+
+    impl<T: Type<Postgres>> Type<Postgres> for PgDomainWrap<T> {
+        fn type_info() -> PgTypeInfo {
+            T::type_info()
+        }
+
+        fn compatible(ty: &PgTypeInfo) -> bool {
+            T::compatible(unwrap_domain(ty))
+        }
+    }
+
+    impl<T: Type<Postgres> + PgHasArrayType> PgHasArrayType for PgDomainWrap<T> {
+        fn array_type_info() -> PgTypeInfo {
+            T::array_type_info()
+        }
+
+        fn array_compatible(ty: &PgTypeInfo) -> bool {
+            let ty = unwrap_domain(ty);
+            T::array_compatible(ty) || matches!(ty.kind(), PgTypeKind::Array(el) if Self::compatible(el))
+        }
+    }
+
+    impl<T: PgBinary> PgBinary for PgDomainWrap<T> {
+        fn decode_pg_binary(bytes: &[u8], oid: u32) -> Result<Self, BoxDynError> {
+            Ok(PgDomainWrap(T::decode_pg_binary(bytes, oid)?))
+        }
+    }
+
+    impl<'r, T: Decode<'r, Postgres>> Decode<'r, Postgres> for PgDomainWrap<T> {
+        fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
+            Ok(PgDomainWrap(T::decode(value)?))
+        }
+    }
+
+    impl<'q, T: Encode<'q, Postgres>> Encode<'q, Postgres> for PgDomainWrap<T> {
+        fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+            self.0.encode_by_ref(buf)
+        }
+
+        fn size_hint(&self) -> usize {
+            self.0.size_hint()
+        }
+    }
+
+    impl PgBinary for Oid {
+        fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+            Ok(Oid(u32::from_be_bytes(bytes.try_into()?)))
+        }
+    }
+
+    /// Encodes `T` under a specific Postgres OID inside a binary composite record (`PgRecordEncoder`),
+    /// where Postgres verifies each attribute's wire OID matches the composite's attribute type (such
+    /// as `varchar` 1043 vs `text` 25, `cidr` 650 vs `inet` 869, `varbit` 1562 vs `bit` 1560).
+    #[doc(hidden)]
+    pub struct PgOidEncode<const OID: u32, const ARR_OID: u32, T>(pub T);
+
+    impl<const OID: u32, const ARR_OID: u32, T> Type<Postgres> for PgOidEncode<OID, ARR_OID, T> {
+        fn type_info() -> PgTypeInfo {
+            PgTypeInfo::with_oid(Oid(OID))
+        }
+    }
+
+    impl<const OID: u32, const ARR_OID: u32, T> PgHasArrayType for PgOidEncode<OID, ARR_OID, T> {
+        fn array_type_info() -> PgTypeInfo {
+            PgTypeInfo::with_oid(Oid(ARR_OID))
+        }
+    }
+
+    impl<'q, const OID: u32, const ARR_OID: u32, T: Encode<'q, Postgres>> Encode<'q, Postgres> for PgOidEncode<OID, ARR_OID, T> {
+        fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+            self.0.encode_by_ref(buf)
+        }
+
+        fn size_hint(&self) -> usize {
+            self.0.size_hint()
+        }
+    }
+
+    /// Encodes any `serde::Serialize` value as Postgres `json` (OID 114, raw UTF-8 without `jsonb`'s
+    /// `0x01` version prefix) inside a binary composite record.
+    #[doc(hidden)]
+    pub struct PgJsonRaw<T>(pub T);
+
+    impl<T> Type<Postgres> for PgJsonRaw<T> {
+        fn type_info() -> PgTypeInfo {
+            PgTypeInfo::with_oid(Oid(114))
+        }
+    }
+
+    impl<T> PgHasArrayType for PgJsonRaw<T> {
+        fn array_type_info() -> PgTypeInfo {
+            PgTypeInfo::with_oid(Oid(199))
+        }
+    }
+
+    impl<T: serde::Serialize> Encode<'_, Postgres> for PgJsonRaw<T> {
+        fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+            serde_json::to_writer(&mut **buf, &self.0)?;
+            Ok(IsNull::No)
+        }
+    }
+
+    /// Encodes `value` declaring a named Postgres type (such as a domain) via `Encode::produces`,
+    /// used for domain attributes inside a binary composite record.
+    #[doc(hidden)]
+    pub struct PgNamedEncode<T> {
+        pub value: T,
+        pub name: &'static str,
+    }
+
+    impl<T: Type<Postgres>> Type<Postgres> for PgNamedEncode<T> {
+        fn type_info() -> PgTypeInfo {
+            T::type_info()
+        }
+    }
+
+    impl<'q, T: Encode<'q, Postgres> + Type<Postgres>> Encode<'q, Postgres> for PgNamedEncode<T> {
+        fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+            self.value.encode_by_ref(buf)
+        }
+
+        fn produces(&self) -> Option<PgTypeInfo> {
+            Some(PgTypeInfo::with_name(self.name))
+        }
+
+        fn size_hint(&self) -> usize {
+            self.value.size_hint()
+        }
+    }
+
+    impl PgBinary for PgHstore {
+        fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+            Ok(PgHstore(read_hstore(bytes)?))
+        }
+    }
+
+    impl PgBinary for PgLTree {
+        fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+            let (&ver, rest) = bytes.split_first().ok_or("empty binary ltree")?;
+            if ver != 1 {
+                return Err(format!("unsupported ltree binary version {ver}").into());
+            }
+            Ok(PgLTree::from_str(std::str::from_utf8(rest)?)?)
+        }
+    }
+
+    impl PgBinary for PgLQuery {
+        fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+            let (&ver, rest) = bytes.split_first().ok_or("empty binary lquery")?;
+            if ver != 1 {
+                return Err(format!("unsupported lquery binary version {ver}").into());
+            }
+            Ok(PgLQuery::from_str(std::str::from_utf8(rest)?)?)
+        }
+    }
+
+    /// Encodes a single `T` with its 4-byte big-endian length prefix (`-1` if `IsNull::Yes`).
+    #[doc(hidden)]
+    pub fn encode_pg_len_prefixed<'q, T: Encode<'q, Postgres>>(value: &T, buf: &mut PgArgumentBuffer) -> Result<(), BoxDynError> {
+        let start = buf.len();
+        buf.extend_from_slice(&0i32.to_be_bytes());
+        match value.encode_by_ref(buf)? {
+            IsNull::Yes => {
+                buf.truncate(start + 4);
+                buf[start..start + 4].copy_from_slice(&(-1i32).to_be_bytes());
+            }
+            IsNull::No => {
+                let len = i32::try_from(buf.len() - (start + 4)).map_err(|_| "encoded value exceeds Postgres 2 GiB limit")?;
+                buf[start..start + 4].copy_from_slice(&len.to_be_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    /// Encodes `PgRange<T>` into Postgres's binary range format (works for both built-in and custom
+    /// range types, and supports subtype codec wrappers).
+    #[doc(hidden)]
+    pub fn encode_pg_range<'q, T: Encode<'q, Postgres>>(range: &PgRange<T>, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+        buf.push(range_flags(&range.start, &range.end));
+        if let Bound::Included(v) | Bound::Excluded(v) = &range.start {
+            encode_pg_len_prefixed(v, buf)?;
+        }
+        if let Bound::Included(v) | Bound::Excluded(v) = &range.end {
+            encode_pg_len_prefixed(v, buf)?;
+        }
+        Ok(IsNull::No)
+    }
+
+    /// Built-in Postgres range wrapper (`int4range`, `int8range`, `numrange`, `daterange`, `tsrange`,
+    /// `tstzrange`): unwraps domains on compatibility checks, decodes bounds through `PgBinary`
+    /// (rejecting infinities/out-of-range dates & decimals), and refuses empty ranges.
+    #[doc(hidden)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PgRangeCodec<T>(pub PgRange<T>);
+
+    impl<T> Type<Postgres> for PgRangeCodec<T>
+    where
+        PgRange<T>: Type<Postgres>,
+    {
+        fn type_info() -> PgTypeInfo {
+            <PgRange<T> as Type<Postgres>>::type_info()
+        }
+
+        fn compatible(ty: &PgTypeInfo) -> bool {
+            <PgRange<T> as Type<Postgres>>::compatible(unwrap_domain(ty))
+        }
+    }
+
+    impl<T> PgHasArrayType for PgRangeCodec<T>
+    where
+        PgRange<T>: Type<Postgres> + PgHasArrayType,
+    {
+        fn array_type_info() -> PgTypeInfo {
+            <PgRange<T> as PgHasArrayType>::array_type_info()
+        }
+
+        fn array_compatible(ty: &PgTypeInfo) -> bool {
+            let ty = unwrap_domain(ty);
+            <PgRange<T> as PgHasArrayType>::array_compatible(ty) || matches!(ty.kind(), PgTypeKind::Array(el) if Self::compatible(el))
+        }
+    }
+
+    impl<T: PgBinary> PgBinary for PgRangeCodec<T> {
+        fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+            PgRange::decode_pg_binary(bytes, 0).map(PgRangeCodec)
+        }
+    }
+
+    impl<'r, T> Decode<'r, Postgres> for PgRangeCodec<T>
+    where
+        T: PgBinary + Type<Postgres> + for<'a> Decode<'a, Postgres>,
+    {
+        fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
+            match value.format() {
+                PgValueFormat::Binary => Self::decode_pg_binary(value.as_bytes()?, 0),
+                PgValueFormat::Text => {
+                    if value.as_str()?.trim().eq_ignore_ascii_case("empty") {
+                        return Err("an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it".into());
+                    }
+                    Ok(PgRangeCodec(<PgRange<T> as Decode<'r, Postgres>>::decode(value)?))
+                }
+            }
+        }
+    }
+
+    impl<'q, T: Encode<'q, Postgres>> Encode<'q, Postgres> for PgRangeCodec<T> {
+        fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+            encode_pg_range(&self.0, buf)
+        }
+    }
 }
+#[cfg(feature = "_sqlx")]
+pub use on_sqlx::{encode_pg_len_prefixed, encode_pg_range, unwrap_domain, PgDomainWrap, PgJsonRaw, PgNamedEncode, PgOidEncode, PgRangeCodec};
 
-/// Wrapper for sqlx Postgres extension types (`PgCube`, `PgLTree`, `PgLQuery`) whose default
-/// `Type::compatible` does not unwrap domains (such as `earthdistance`'s `earth` domain over
-/// `cube`).
-#[doc(hidden)]
-#[derive(Debug, Clone, PartialEq)]
-pub struct PgDomainWrap<T>(pub T);
-
-impl<T: Type<Postgres>> Type<Postgres> for PgDomainWrap<T> {
-    fn type_info() -> PgTypeInfo {
-        T::type_info()
-    }
-
-    fn compatible(ty: &PgTypeInfo) -> bool {
-        T::compatible(unwrap_domain(ty))
-    }
-}
-
-impl<T: Type<Postgres> + PgHasArrayType> PgHasArrayType for PgDomainWrap<T> {
-    fn array_type_info() -> PgTypeInfo {
-        T::array_type_info()
-    }
-
-    fn array_compatible(ty: &PgTypeInfo) -> bool {
-        let ty = unwrap_domain(ty);
-        T::array_compatible(ty) || matches!(ty.kind(), PgTypeKind::Array(el) if Self::compatible(el))
-    }
-}
-
-impl<T: PgBinary> PgBinary for PgDomainWrap<T> {
-    fn decode_pg_binary(bytes: &[u8], oid: u32) -> Result<Self, BoxDynError> {
-        Ok(PgDomainWrap(T::decode_pg_binary(bytes, oid)?))
-    }
-}
-
-impl<'r, T: Decode<'r, Postgres>> Decode<'r, Postgres> for PgDomainWrap<T> {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        Ok(PgDomainWrap(T::decode(value)?))
-    }
-}
-
-impl<'q, T: Encode<'q, Postgres>> Encode<'q, Postgres> for PgDomainWrap<T> {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-        self.0.encode_by_ref(buf)
-    }
-
-    fn size_hint(&self) -> usize {
-        self.0.size_hint()
-    }
-}
-
-/// Decodes a Postgres value directly from its binary wire payload (without needing sqlx to
-/// construct a `PgValueRef`), used inside composite records, ranges, multiranges and arrays.
+/// Decodes a Postgres value directly from its binary wire payload: a column on tokio-postgres, and on
+/// either driver what stands inside a composite record, a range, a multirange or an array.
 #[doc(hidden)]
 pub trait PgBinary: Sized {
     fn decode_pg_binary(bytes: &[u8], oid: u32) -> Result<Self, BoxDynError>;
 }
 
+/// Writes a value's binary form, which Postgres reads as the type the value is given for.
+#[doc(hidden)]
+pub trait PgWrite {
+    /// Appends the value to `out`. `ty` is its type, whose element's id an array writes.
+    fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError>;
+
+    /// Whether it is NULL, which has no binary form.
+    fn is_null(&self) -> bool {
+        false
+    }
+}
+
+/// A Postgres type by the ids a value of it is written with: its own, and its elements' for an array. Only
+/// a built-in type's id is the same in every database. Any other is 0, which leaves the type to the server:
+/// it infers a parameter's as the query's analysis did, and inside an array or a record holds a value to
+/// its type's id only where both are built in.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PgType {
+    pub id: u32,
+    pub element: u32,
+}
+
+impl PgType {
+    pub const OTHER: PgType = PgType { id: 0, element: 0 };
+
+    pub const fn of(id: u32) -> PgType {
+        PgType { id, element: 0 }
+    }
+
+    pub const fn array(id: u32, element: u32) -> PgType {
+        PgType { id, element }
+    }
+}
+
+/// `value` after its length, -1 for NULL.
+fn write_with_len<T: PgWrite + ?Sized>(value: &T, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+    let start = out.len();
+    out.extend_from_slice(&(-1i32).to_be_bytes());
+    if !value.is_null() {
+        value.write_pg(ty, out)?;
+        let len = i32::try_from(out.len() - start - 4).map_err(|_| "a value past Postgres's 2 GiB")?;
+        out[start..start + 4].copy_from_slice(&len.to_be_bytes());
+    }
+    Ok(())
+}
+
 // --- Primitive & std PgBinary impls --------------------------------------------------------------
+
+macro_rules! write_as_bytes {
+    ($($ty:ty),*) => {
+        $(impl PgWrite for $ty {
+            fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+                out.extend_from_slice(&self.to_be_bytes());
+                Ok(())
+            }
+        })*
+    };
+}
+write_as_bytes!(i8, i16, i32, i64, u32, u64, f32, f64);
+
+impl PgWrite for bool {
+    fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+        out.push(u8::from(*self));
+        Ok(())
+    }
+}
+
+impl PgWrite for str {
+    fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+        out.extend_from_slice(self.as_bytes());
+        Ok(())
+    }
+}
+
+impl PgWrite for String {
+    fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+        self.as_str().write_pg(ty, out)
+    }
+}
+
+impl PgWrite for Vec<u8> {
+    fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+        out.extend_from_slice(self);
+        Ok(())
+    }
+}
+
+impl<T: PgWrite + ?Sized> PgWrite for &T {
+    fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+        T::write_pg(self, ty, out)
+    }
+
+    fn is_null(&self) -> bool {
+        T::is_null(self)
+    }
+}
+
+impl<T: PgWrite> PgWrite for Option<T> {
+    fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+        self.as_ref().map_or(Ok(()), |value| value.write_pg(ty, out))
+    }
+
+    fn is_null(&self) -> bool {
+        self.as_ref().is_none_or(T::is_null)
+    }
+}
+
+/// An array of one dimension, whose first element is at 1.
+impl<T: PgWrite> PgWrite for Vec<T> {
+    fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+        let len = i32::try_from(self.len()).map_err(|_| "an array of more elements than Postgres holds")?;
+        for part in [i32::from(len > 0), i32::from(self.iter().any(T::is_null))] {
+            out.extend_from_slice(&part.to_be_bytes());
+        }
+        out.extend_from_slice(&ty.element.to_be_bytes());
+        if len > 0 {
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&1i32.to_be_bytes());
+        }
+        self.iter().try_for_each(|value| write_with_len(value, PgType::of(ty.element), out))
+    }
+}
 
 impl PgBinary for bool {
     fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
@@ -153,12 +489,6 @@ impl PgBinary for () {
     }
 }
 
-impl PgBinary for Oid {
-    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        Ok(Oid(u32::from_be_bytes(bytes.try_into()?)))
-    }
-}
-
 /// JSON/JSONB binary payload: `jsonb` prefixes UTF-8 JSON with version byte `0x01`, which can
 /// never start a valid JSON value (`json` sends raw UTF-8 with no prefix). Checking for `0x01`
 /// works for `json`, `jsonb`, and domains over either.
@@ -183,83 +513,24 @@ impl<T: serde::de::DeserializeOwned> PgBinary for PgBinaryJson<T> {
     }
 }
 
-/// Encodes `T` under a specific Postgres OID inside a binary composite record (`PgRecordEncoder`),
-/// where Postgres verifies each attribute's wire OID matches the composite's attribute type (such
-/// as `varchar` 1043 vs `text` 25, `cidr` 650 vs `inet` 869, `varbit` 1562 vs `bit` 1560).
+/// Any value serde writes, as `json`.
 #[doc(hidden)]
-pub struct PgOidEncode<const OID: u32, const ARR_OID: u32, T>(pub T);
+pub struct PgJson<'a, T>(pub &'a T);
 
-impl<const OID: u32, const ARR_OID: u32, T> Type<Postgres> for PgOidEncode<OID, ARR_OID, T> {
-    fn type_info() -> PgTypeInfo {
-        PgTypeInfo::with_oid(Oid(OID))
+impl<T: serde::Serialize> PgWrite for PgJson<'_, T> {
+    fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+        Ok(serde_json::to_writer(out, self.0)?)
     }
 }
 
-impl<const OID: u32, const ARR_OID: u32, T> PgHasArrayType for PgOidEncode<OID, ARR_OID, T> {
-    fn array_type_info() -> PgTypeInfo {
-        PgTypeInfo::with_oid(Oid(ARR_OID))
-    }
-}
-
-impl<'q, const OID: u32, const ARR_OID: u32, T: Encode<'q, Postgres>> Encode<'q, Postgres> for PgOidEncode<OID, ARR_OID, T> {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-        self.0.encode_by_ref(buf)
-    }
-
-    fn size_hint(&self) -> usize {
-        self.0.size_hint()
-    }
-}
-
-/// Encodes any `serde::Serialize` value as Postgres `json` (OID 114, raw UTF-8 without `jsonb`'s
-/// `0x01` version prefix) inside a binary composite record.
+/// Any value serde writes, as `jsonb`, whose binary form is a version before the text.
 #[doc(hidden)]
-pub struct PgJsonRaw<T>(pub T);
+pub struct PgJsonb<'a, T>(pub &'a T);
 
-impl<T> Type<Postgres> for PgJsonRaw<T> {
-    fn type_info() -> PgTypeInfo {
-        PgTypeInfo::with_oid(Oid(114))
-    }
-}
-
-impl<T> PgHasArrayType for PgJsonRaw<T> {
-    fn array_type_info() -> PgTypeInfo {
-        PgTypeInfo::with_oid(Oid(199))
-    }
-}
-
-impl<T: serde::Serialize> Encode<'_, Postgres> for PgJsonRaw<T> {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-        serde_json::to_writer(&mut **buf, &self.0)?;
-        Ok(IsNull::No)
-    }
-}
-
-/// Encodes `value` declaring a named Postgres type (such as a domain) via `Encode::produces`,
-/// used for domain attributes inside a binary composite record.
-#[doc(hidden)]
-pub struct PgNamedEncode<T> {
-    pub value: T,
-    pub name: &'static str,
-}
-
-impl<T: Type<Postgres>> Type<Postgres> for PgNamedEncode<T> {
-    fn type_info() -> PgTypeInfo {
-        T::type_info()
-    }
-}
-
-impl<'q, T: Encode<'q, Postgres> + Type<Postgres>> Encode<'q, Postgres> for PgNamedEncode<T> {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-        self.value.encode_by_ref(buf)
-    }
-
-    fn produces(&self) -> Option<PgTypeInfo> {
-        Some(PgTypeInfo::with_name(self.name))
-    }
-
-    fn size_hint(&self) -> usize {
-        self.value.size_hint()
+impl<T: serde::Serialize> PgWrite for PgJsonb<'_, T> {
+    fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+        out.push(1);
+        PgJson(self.0).write_pg(ty, out)
     }
 }
 
@@ -275,189 +546,302 @@ impl<T: crate::Enum> PgBinary for PgBinaryEnum<T> {
     }
 }
 
-// --- sqlx built-in Postgres types ----------------------------------------------------------------
+impl<T: crate::Enum> PgWrite for PgBinaryEnum<T> {
+    fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+        self.0.label().write_pg(ty, out)
+    }
+}
+
+// --- The types sqlx has of its own, and reylo for tokio-postgres ---------------------------------
 
 fn read_be_f64(bytes: &[u8], at: usize) -> Result<f64, BoxDynError> {
     Ok(f64::from_be_bytes(bytes.get(at..at + 8).ok_or("truncated float8")?.try_into()?))
 }
 
-impl PgBinary for PgInterval {
-    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        if bytes.len() != 16 {
-            return Err(format!("expected 16 bytes for interval, got {}", bytes.len()).into());
-        }
-        Ok(PgInterval {
-            microseconds: i64::from_be_bytes(bytes[0..8].try_into()?),
-            days: i32::from_be_bytes(bytes[8..12].try_into()?),
-            months: i32::from_be_bytes(bytes[12..16].try_into()?),
-        })
-    }
+/// The set bit of a cube's dimension count that says its two corners are one point, written once.
+const CUBE_IS_POINT: usize = 0x8000_0000;
+
+fn write_floats(values: &[f64], out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+    values.iter().for_each(|v| out.extend_from_slice(&v.to_be_bytes()));
+    Ok(())
 }
 
-impl PgBinary for PgMoney {
-    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        Ok(PgMoney(i64::from_be_bytes(bytes.try_into()?)))
-    }
-}
+/// Reads and writes the types of `$types`, which has the fields of [`crate::pg_types`]'s.
+macro_rules! pg_values {
+    ($driver:ident, $($types:tt)*) => {
+        mod $driver {
+            use super::*;
+            use $($types)*::{PgBox, PgCircle, PgCube, PgInterval, PgLSeg, PgLine, PgMoney, PgPath, PgPoint, PgPolygon, PgRange};
+            #[cfg(any(feature = "chrono", feature = "_time"))]
+            use $($types)*::PgTimeTz;
 
-impl PgBinary for PgPoint {
-    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        if bytes.len() != 16 {
-            return Err(format!("expected 16 bytes for point, got {}", bytes.len()).into());
-        }
-        Ok(PgPoint { x: read_be_f64(bytes, 0)?, y: read_be_f64(bytes, 8)? })
-    }
-}
+            impl PgBinary for PgInterval {
+                fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+                    if bytes.len() != 16 {
+                        return Err(format!("expected 16 bytes for interval, got {}", bytes.len()).into());
+                    }
+                    Ok(PgInterval {
+                        microseconds: i64::from_be_bytes(bytes[0..8].try_into()?),
+                        days: i32::from_be_bytes(bytes[8..12].try_into()?),
+                        months: i32::from_be_bytes(bytes[12..16].try_into()?),
+                    })
+                }
+            }
 
-impl PgBinary for PgLine {
-    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        if bytes.len() != 24 {
-            return Err(format!("expected 24 bytes for line, got {}", bytes.len()).into());
-        }
-        Ok(PgLine { a: read_be_f64(bytes, 0)?, b: read_be_f64(bytes, 8)?, c: read_be_f64(bytes, 16)? })
-    }
-}
+            impl PgBinary for PgMoney {
+                fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+                    Ok(PgMoney(i64::from_be_bytes(bytes.try_into()?)))
+                }
+            }
 
-impl PgBinary for PgLSeg {
-    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        if bytes.len() != 32 {
-            return Err(format!("expected 32 bytes for lseg, got {}", bytes.len()).into());
-        }
-        Ok(PgLSeg { start_x: read_be_f64(bytes, 0)?, start_y: read_be_f64(bytes, 8)?, end_x: read_be_f64(bytes, 16)?, end_y: read_be_f64(bytes, 24)? })
-    }
-}
+            impl PgBinary for PgPoint {
+                fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+                    if bytes.len() != 16 {
+                        return Err(format!("expected 16 bytes for point, got {}", bytes.len()).into());
+                    }
+                    Ok(PgPoint { x: read_be_f64(bytes, 0)?, y: read_be_f64(bytes, 8)? })
+                }
+            }
 
-impl PgBinary for PgBox {
-    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        if bytes.len() != 32 {
-            return Err(format!("expected 32 bytes for box, got {}", bytes.len()).into());
-        }
-        Ok(PgBox { upper_right_x: read_be_f64(bytes, 0)?, upper_right_y: read_be_f64(bytes, 8)?, lower_left_x: read_be_f64(bytes, 16)?, lower_left_y: read_be_f64(bytes, 24)? })
-    }
-}
+            impl PgBinary for PgLine {
+                fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+                    if bytes.len() != 24 {
+                        return Err(format!("expected 24 bytes for line, got {}", bytes.len()).into());
+                    }
+                    Ok(PgLine { a: read_be_f64(bytes, 0)?, b: read_be_f64(bytes, 8)?, c: read_be_f64(bytes, 16)? })
+                }
+            }
 
-impl PgBinary for PgPath {
-    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        if bytes.len() < 5 {
-            return Err("path binary shorter than header".into());
-        }
-        let closed = bytes[0] != 0;
-        let count = i32::from_be_bytes(bytes[1..5].try_into()?) as usize;
-        if bytes.len() != 5 + count * 16 {
-            return Err(format!("path binary length mismatch: expected {}, got {}", 5 + count * 16, bytes.len()).into());
-        }
-        let mut points = Vec::with_capacity(count);
-        for i in 0..count {
-            let at = 5 + i * 16;
-            points.push(PgPoint { x: read_be_f64(bytes, at)?, y: read_be_f64(bytes, at + 8)? });
-        }
-        Ok(PgPath { closed, points })
-    }
-}
+            impl PgBinary for PgLSeg {
+                fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+                    if bytes.len() != 32 {
+                        return Err(format!("expected 32 bytes for lseg, got {}", bytes.len()).into());
+                    }
+                    Ok(PgLSeg { start_x: read_be_f64(bytes, 0)?, start_y: read_be_f64(bytes, 8)?, end_x: read_be_f64(bytes, 16)?, end_y: read_be_f64(bytes, 24)? })
+                }
+            }
 
-impl PgBinary for PgPolygon {
-    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        if bytes.len() < 4 {
-            return Err("polygon binary shorter than header".into());
-        }
-        let count = i32::from_be_bytes(bytes[0..4].try_into()?) as usize;
-        if bytes.len() != 4 + count * 16 {
-            return Err(format!("polygon binary length mismatch: expected {}, got {}", 4 + count * 16, bytes.len()).into());
-        }
-        let mut points = Vec::with_capacity(count);
-        for i in 0..count {
-            let at = 4 + i * 16;
-            points.push(PgPoint { x: read_be_f64(bytes, at)?, y: read_be_f64(bytes, at + 8)? });
-        }
-        Ok(PgPolygon { points })
-    }
-}
+            impl PgBinary for PgBox {
+                fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+                    if bytes.len() != 32 {
+                        return Err(format!("expected 32 bytes for box, got {}", bytes.len()).into());
+                    }
+                    Ok(PgBox { upper_right_x: read_be_f64(bytes, 0)?, upper_right_y: read_be_f64(bytes, 8)?, lower_left_x: read_be_f64(bytes, 16)?, lower_left_y: read_be_f64(bytes, 24)? })
+                }
+            }
 
-impl PgBinary for PgCircle {
-    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        if bytes.len() != 24 {
-            return Err(format!("expected 24 bytes for circle, got {}", bytes.len()).into());
-        }
-        Ok(PgCircle { x: read_be_f64(bytes, 0)?, y: read_be_f64(bytes, 8)?, radius: read_be_f64(bytes, 16)? })
-    }
-}
+            impl PgBinary for PgPath {
+                fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+                    if bytes.len() < 5 {
+                        return Err("path binary shorter than header".into());
+                    }
+                    let closed = bytes[0] != 0;
+                    let count = i32::from_be_bytes(bytes[1..5].try_into()?) as usize;
+                    if bytes.len() != 5 + count * 16 {
+                        return Err(format!("path binary length mismatch: expected {}, got {}", 5 + count * 16, bytes.len()).into());
+                    }
+                    let mut points = Vec::with_capacity(count);
+                    for i in 0..count {
+                        let at = 5 + i * 16;
+                        points.push(PgPoint { x: read_be_f64(bytes, at)?, y: read_be_f64(bytes, at + 8)? });
+                    }
+                    Ok(PgPath { closed, points })
+                }
+            }
 
-impl PgBinary for PgHstore {
-    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        if bytes.len() < 4 {
-            return Err("hstore binary shorter than header".into());
-        }
-        let count = u32::from_be_bytes(bytes[0..4].try_into()?) as usize;
-        let mut pos = 4;
-        let mut map = BTreeMap::new();
-        for _ in 0..count {
-            let klen = usize::try_from(i32::from_be_bytes(bytes.get(pos..pos + 4).ok_or("truncated hstore key len")?.try_into()?))?;
-            pos += 4;
-            let key = std::str::from_utf8(bytes.get(pos..pos + klen).ok_or("truncated hstore key")?)?.to_owned();
-            pos += klen;
-            let vlen = i32::from_be_bytes(bytes.get(pos..pos + 4).ok_or("truncated hstore value len")?.try_into()?);
-            pos += 4;
-            let val = if vlen < 0 {
-                None
-            } else {
-                let vlen = vlen as usize;
-                let s = std::str::from_utf8(bytes.get(pos..pos + vlen).ok_or("truncated hstore value")?)?.to_owned();
-                pos += vlen;
-                Some(s)
-            };
-            map.insert(key, val);
-        }
-        Ok(PgHstore(map))
-    }
-}
+            impl PgBinary for PgPolygon {
+                fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+                    if bytes.len() < 4 {
+                        return Err("polygon binary shorter than header".into());
+                    }
+                    let count = i32::from_be_bytes(bytes[0..4].try_into()?) as usize;
+                    if bytes.len() != 4 + count * 16 {
+                        return Err(format!("polygon binary length mismatch: expected {}, got {}", 4 + count * 16, bytes.len()).into());
+                    }
+                    let mut points = Vec::with_capacity(count);
+                    for i in 0..count {
+                        let at = 4 + i * 16;
+                        points.push(PgPoint { x: read_be_f64(bytes, at)?, y: read_be_f64(bytes, at + 8)? });
+                    }
+                    Ok(PgPolygon { points })
+                }
+            }
 
-impl PgBinary for PgLTree {
-    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        let (&ver, rest) = bytes.split_first().ok_or("empty binary ltree")?;
-        if ver != 1 {
-            return Err(format!("unsupported ltree binary version {ver}").into());
-        }
-        Ok(PgLTree::from_str(std::str::from_utf8(rest)?)?)
-    }
-}
+            impl PgBinary for PgCircle {
+                fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+                    if bytes.len() != 24 {
+                        return Err(format!("expected 24 bytes for circle, got {}", bytes.len()).into());
+                    }
+                    Ok(PgCircle { x: read_be_f64(bytes, 0)?, y: read_be_f64(bytes, 8)?, radius: read_be_f64(bytes, 16)? })
+                }
+            }
 
-impl PgBinary for PgLQuery {
-    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        let (&ver, rest) = bytes.split_first().ok_or("empty binary lquery")?;
-        if ver != 1 {
-            return Err(format!("unsupported lquery binary version {ver}").into());
-        }
-        Ok(PgLQuery::from_str(std::str::from_utf8(rest)?)?)
-    }
-}
+            impl PgBinary for PgCube {
+                fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+                    if bytes.len() < 4 {
+                        return Err("cube binary shorter than header".into());
+                    }
+                    let packed = u32::from_be_bytes(bytes[0..4].try_into()?) as usize;
+                    let is_point = packed & CUBE_IS_POINT != 0;
+                    let dims = packed & !CUBE_IS_POINT;
+                    let rest = &bytes[4..];
+                    let expected = dims * 8 * if is_point { 1 } else { 2 };
+                    if rest.len() != expected {
+                        return Err(format!("cube binary length mismatch: expected {expected}, got {}", rest.len()).into());
+                    }
+                    let mut floats = rest.chunks_exact(8).map(|c| f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+                    match (is_point, dims) {
+                        (true, 1) => Ok(PgCube::Point(floats.next().unwrap())),
+                        (true, _) => Ok(PgCube::ZeroVolume(floats.collect())),
+                        (false, 1) => Ok(PgCube::OneDimensionInterval(floats.next().unwrap(), floats.next().unwrap())),
+                        (false, _) => {
+                            let first: Vec<f64> = floats.by_ref().take(dims).collect();
+                            let second: Vec<f64> = floats.collect();
+                            Ok(PgCube::MultiDimension(vec![first, second]))
+                        }
+                    }
+                }
+            }
 
-impl PgBinary for PgCube {
-    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        if bytes.len() < 4 {
-            return Err("cube binary shorter than header".into());
-        }
-        const IS_POINT: u32 = 0x8000_0000;
-        let packed = u32::from_be_bytes(bytes[0..4].try_into()?);
-        let is_point = packed & IS_POINT != 0;
-        let dims = (packed & !IS_POINT) as usize;
-        let rest = &bytes[4..];
-        let expected = dims * 8 * if is_point { 1 } else { 2 };
-        if rest.len() != expected {
-            return Err(format!("cube binary length mismatch: expected {expected}, got {}", rest.len()).into());
-        }
-        let mut floats = rest.chunks_exact(8).map(|c| f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
-        match (is_point, dims) {
-            (true, 1) => Ok(PgCube::Point(floats.next().unwrap())),
-            (true, _) => Ok(PgCube::ZeroVolume(floats.collect())),
-            (false, 1) => Ok(PgCube::OneDimensionInterval(floats.next().unwrap(), floats.next().unwrap())),
-            (false, _) => {
-                let first: Vec<f64> = floats.by_ref().take(dims).collect();
-                let second: Vec<f64> = floats.collect();
-                Ok(PgCube::MultiDimension(vec![first, second]))
+            impl PgWrite for PgInterval {
+                fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+                    out.extend_from_slice(&self.microseconds.to_be_bytes());
+                    out.extend_from_slice(&self.days.to_be_bytes());
+                    out.extend_from_slice(&self.months.to_be_bytes());
+                    Ok(())
+                }
+            }
+
+            impl PgWrite for PgMoney {
+                fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+                    out.extend_from_slice(&self.0.to_be_bytes());
+                    Ok(())
+                }
+            }
+
+            impl PgWrite for PgPoint {
+                fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+                    write_floats(&[self.x, self.y], out)
+                }
+            }
+
+            impl PgWrite for PgLine {
+                fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+                    write_floats(&[self.a, self.b, self.c], out)
+                }
+            }
+
+            impl PgWrite for PgLSeg {
+                fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+                    write_floats(&[self.start_x, self.start_y, self.end_x, self.end_y], out)
+                }
+            }
+
+            impl PgWrite for PgBox {
+                fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+                    write_floats(&[self.upper_right_x, self.upper_right_y, self.lower_left_x, self.lower_left_y], out)
+                }
+            }
+
+            impl PgWrite for PgCircle {
+                fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+                    write_floats(&[self.x, self.y, self.radius], out)
+                }
+            }
+
+            impl PgWrite for PgPath {
+                fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+                    out.push(u8::from(self.closed));
+                    write_points(&self.points, ty, out)
+                }
+            }
+
+            impl PgWrite for PgPolygon {
+                fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+                    write_points(&self.points, ty, out)
+                }
+            }
+
+            fn write_points(points: &[PgPoint], ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+                out.extend_from_slice(&i32::try_from(points.len())?.to_be_bytes());
+                points.iter().try_for_each(|point| point.write_pg(ty, out))
+            }
+
+            impl PgWrite for PgCube {
+                fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+                    let (dimensions, corners): (usize, &[&[f64]]) = match self {
+                        PgCube::Point(x) => (1 | CUBE_IS_POINT, &[&[*x]]),
+                        PgCube::ZeroVolume(point) => (point.len() | CUBE_IS_POINT, &[point]),
+                        PgCube::OneDimensionInterval(a, b) => (1, &[&[*a], &[*b]]),
+                        PgCube::MultiDimension(corners) => match corners.as_slice() {
+                            [first, second] if first.len() == second.len() => (first.len(), &[first, second]),
+                            _ => return Err("a cube has two corners, of as many dimensions each".into()),
+                        },
+                    };
+                    out.extend_from_slice(&u32::try_from(dimensions)?.to_be_bytes());
+                    corners.iter().try_for_each(|corner| write_floats(corner, out))
+                }
+            }
+
+            impl<T: PgBinary> PgBinary for PgRange<T> {
+                /// Refuses an empty range rather than give back one with no bounds.
+                fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+                    let (start, end) = read_range(bytes)?;
+                    Ok(PgRange { start, end })
+                }
+            }
+
+            impl<T: PgWrite> PgWrite for PgRange<T> {
+                fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+                    out.push(range_flags(&self.start, &self.end));
+                    for bound in [&self.start, &self.end] {
+                        if let Bound::Included(v) | Bound::Excluded(v) = bound {
+                            write_with_len(v, PgType::OTHER, out)?;
+                        }
+                    }
+                    Ok(())
+                }
+            }
+
+            #[cfg(feature = "chrono")]
+            impl PgBinary for PgTimeTz<::chrono::NaiveTime, ::chrono::FixedOffset> {
+                fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+                    let (time, offset) = crate::exact::chrono::decode_timetz(bytes)?;
+                    Ok(PgTimeTz { time, offset })
+                }
+            }
+
+            #[cfg(feature = "chrono")]
+            impl PgWrite for PgTimeTz<::chrono::NaiveTime, ::chrono::FixedOffset> {
+                fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+                    self.time.write_pg(ty, out)?;
+                    out.extend_from_slice(&self.offset.utc_minus_local().to_be_bytes());
+                    Ok(())
+                }
+            }
+
+            #[cfg(feature = "_time")]
+            impl PgBinary for PgTimeTz<::time::Time, ::time::UtcOffset> {
+                fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+                    let (time, offset) = crate::exact::time::decode_timetz(bytes)?;
+                    Ok(PgTimeTz { time, offset })
+                }
+            }
+
+            #[cfg(feature = "_time")]
+            impl PgWrite for PgTimeTz<::time::Time, ::time::UtcOffset> {
+                fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+                    self.time.write_pg(ty, out)?;
+                    out.extend_from_slice(&(-self.offset.whole_seconds()).to_be_bytes());
+                    Ok(())
+                }
             }
         }
-    }
+    };
 }
+#[cfg(feature = "_sqlx")]
+pg_values!(of_sqlx, crate::sqlx::postgres::types);
+pg_values!(of_reylo, crate::pg_types);
 
 // --- Feature-gated PgBinary impls ----------------------------------------------------------------
 
@@ -468,15 +852,65 @@ impl PgBinary for ::uuid::Uuid {
     }
 }
 
+#[cfg(feature = "uuid")]
+impl PgWrite for ::uuid::Uuid {
+    fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+        out.extend_from_slice(self.as_bytes());
+        Ok(())
+    }
+}
+
+/// The binary `numeric` of the decimal digits `digits`, the last `scale` of them after the point: the
+/// count of its base-10000 digits, the weight of the first, its sign and its scale, then the digits.
+#[cfg(any(feature = "rust_decimal", feature = "bigdecimal"))]
+fn write_numeric(negative: bool, digits: &str, scale: i64, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+    let too_long = || "a decimal of more digits than a Postgres numeric holds";
+    let digits = digits.trim_start_matches('0');
+    // The digits before the point, less than none where zeros follow it, filled out to a multiple of 4.
+    let whole = i64::try_from(digits.len())? - scale;
+    let lead = (-whole).rem_euclid(4);
+    let padded: Vec<u8> = std::iter::repeat_n(0, lead as usize).chain(digits.bytes().map(|b| b - b'0')).collect();
+    let mut groups: Vec<u16> = padded.chunks(4).map(|four| (0..4).fold(0, |n, i| n * 10 + u16::from(four.get(i).copied().unwrap_or(0)))).collect();
+    let mut weight = (whole + lead) / 4 - 1;
+    while groups.last() == Some(&0) {
+        groups.pop();
+    }
+    if groups.is_empty() {
+        weight = 0;
+    }
+    let sign: u16 = if negative && !groups.is_empty() { 0x4000 } else { 0 };
+    out.extend_from_slice(&u16::try_from(groups.len()).map_err(|_| too_long())?.to_be_bytes());
+    out.extend_from_slice(&i16::try_from(weight).map_err(|_| too_long())?.to_be_bytes());
+    out.extend_from_slice(&sign.to_be_bytes());
+    out.extend_from_slice(&u16::try_from(scale.max(0)).ok().filter(|scale| *scale < 0x4000).ok_or_else(too_long)?.to_be_bytes());
+    groups.iter().for_each(|group| out.extend_from_slice(&group.to_be_bytes()));
+    Ok(())
+}
+
 #[cfg(feature = "rust_decimal")]
-impl PgBinary for crate::sqlx::types::Decimal {
+impl PgWrite for ::rust_decimal::Decimal {
+    fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+        write_numeric(self.is_sign_negative(), &self.mantissa().unsigned_abs().to_string(), self.scale().into(), out)
+    }
+}
+
+#[cfg(feature = "bigdecimal")]
+impl PgWrite for ::bigdecimal::BigDecimal {
+    fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+        let (digits, scale) = self.as_bigint_and_exponent();
+        write_numeric(digits.sign() == ::bigdecimal::num_bigint::Sign::Minus, &digits.magnitude().to_string(), scale, out)
+    }
+}
+
+#[cfg(feature = "rust_decimal")]
+impl PgBinary for ::rust_decimal::Decimal {
     fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
         crate::exact::decimal::binary(bytes)
     }
 }
 
 #[cfg(feature = "bigdecimal")]
-impl PgBinary for crate::sqlx::types::BigDecimal {
+impl PgBinary for ::bigdecimal::BigDecimal {
     fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
         use bigdecimal::num_bigint::{BigInt, Sign};
         let field = |at: usize| -> Result<u16, BoxDynError> {
@@ -520,8 +954,8 @@ impl PgBinary for crate::sqlx::types::BigDecimal {
 #[cfg(feature = "chrono")]
 mod binary_chrono {
     use super::*;
-    use crate::sqlx::postgres::types::PgTimeTz;
-    use ::chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+    use crate::exact::chrono::epoch;
+    use ::chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 
     impl PgBinary for NaiveDate {
         fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
@@ -547,9 +981,28 @@ mod binary_chrono {
         }
     }
 
-    impl PgBinary for PgTimeTz<NaiveTime, FixedOffset> {
-        fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-            crate::exact::chrono::decode_timetz(bytes)
+    /// Each to the microsecond, what is past it cut off, as sqlx binds one.
+    impl PgWrite for NaiveDate {
+        fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+            i32::try_from((*self - epoch().date()).num_days())?.write_pg(ty, out)
+        }
+    }
+
+    impl PgWrite for NaiveTime {
+        fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+            (*self - NaiveTime::MIN).num_microseconds().ok_or("a time of day out of range")?.write_pg(ty, out)
+        }
+    }
+
+    impl PgWrite for NaiveDateTime {
+        fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+            (*self - epoch()).num_microseconds().ok_or("a timestamp past what Postgres holds")?.write_pg(ty, out)
+        }
+    }
+
+    impl PgWrite for DateTime<Utc> {
+        fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+            self.naive_utc().write_pg(ty, out)
         }
     }
 }
@@ -557,8 +1010,8 @@ mod binary_chrono {
 #[cfg(feature = "_time")]
 mod binary_time {
     use super::*;
-    use crate::sqlx::postgres::types::PgTimeTz;
-    use ::time::{Date, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
+    use crate::exact::time::epoch;
+    use ::time::{Date, OffsetDateTime, PrimitiveDateTime, Time};
 
     impl PgBinary for Date {
         fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
@@ -584,9 +1037,28 @@ mod binary_time {
         }
     }
 
-    impl PgBinary for PgTimeTz<Time, UtcOffset> {
-        fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-            crate::exact::time::decode_timetz(bytes)
+    /// Each to the microsecond, what is past it cut off, as sqlx binds one.
+    impl PgWrite for Date {
+        fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+            i32::try_from((*self - epoch().date()).whole_days())?.write_pg(ty, out)
+        }
+    }
+
+    impl PgWrite for Time {
+        fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+            i64::try_from((*self - Time::MIDNIGHT).whole_microseconds())?.write_pg(ty, out)
+        }
+    }
+
+    impl PgWrite for PrimitiveDateTime {
+        fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+            i64::try_from((*self - epoch()).whole_microseconds())?.write_pg(ty, out)
+        }
+    }
+
+    impl PgWrite for OffsetDateTime {
+        fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+            i64::try_from((*self - epoch().assume_utc()).whole_microseconds())?.write_pg(ty, out)
         }
     }
 }
@@ -611,45 +1083,104 @@ fn decode_pg_ip(bytes: &[u8]) -> Result<(std::net::IpAddr, u8), BoxDynError> {
     }
 }
 
+/// An address and its prefix's length. Postgres refuses a cidr with bits set past it.
+#[cfg(any(feature = "ipnetwork", feature = "ipnet"))]
+fn write_pg_ip(address: std::net::IpAddr, prefix: u8, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+    let (family, octets) = match address {
+        std::net::IpAddr::V4(v4) => (2, v4.octets().to_vec()),
+        std::net::IpAddr::V6(v6) => (3, v6.octets().to_vec()),
+    };
+    out.extend_from_slice(&[family, prefix, 0, octets.len() as u8]);
+    out.extend_from_slice(&octets);
+    Ok(())
+}
+
+/// ipnetwork's type, whose version is another on sqlx 0.8.
 #[cfg(feature = "ipnetwork")]
-impl PgBinary for crate::sqlx::types::ipnetwork::IpNetwork {
+macro_rules! ip_network {
+    ($ty:ty) => {
+        impl PgBinary for $ty {
+            fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+                let (address, prefix) = decode_pg_ip(bytes)?;
+                Ok(<$ty>::new(address, prefix)?)
+            }
+        }
+
+        impl PgWrite for $ty {
+            fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+                write_pg_ip(self.ip(), self.prefix(), out)
+            }
+        }
+    };
+}
+#[cfg(feature = "ipnetwork")]
+ip_network!(::ipnetwork::IpNetwork);
+#[cfg(all(feature = "ipnetwork", feature = "sqlx_0_8"))]
+ip_network!(crate::sqlx::types::ipnetwork::IpNetwork);
+
+#[cfg(feature = "ipnet")]
+impl PgBinary for ::ipnet::IpNet {
     fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        let (addr, prefix) = decode_pg_ip(bytes)?;
-        Ok(crate::sqlx::types::ipnetwork::IpNetwork::new(addr, prefix)?)
+        let (address, prefix) = decode_pg_ip(bytes)?;
+        Ok(::ipnet::IpNet::new(address, prefix)?)
     }
 }
 
 #[cfg(feature = "ipnet")]
-impl PgBinary for crate::sqlx::types::ipnet::IpNet {
-    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        let (addr, prefix) = decode_pg_ip(bytes)?;
-        Ok(crate::sqlx::types::ipnet::IpNet::new(addr, prefix)?)
+impl PgWrite for ::ipnet::IpNet {
+    fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+        write_pg_ip(self.addr(), self.prefix_len(), out)
     }
 }
 
 #[cfg(feature = "mac_address")]
-impl PgBinary for crate::sqlx::types::mac_address::MacAddress {
+impl PgBinary for ::mac_address::MacAddress {
     fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
         let octets: [u8; 6] = bytes.try_into().map_err(|_| format!("expected 6 bytes for macaddr, got {}", bytes.len()))?;
-        Ok(crate::sqlx::types::mac_address::MacAddress::new(octets))
+        Ok(::mac_address::MacAddress::new(octets))
     }
 }
 
-#[cfg(feature = "bit-vec")]
-impl PgBinary for crate::sqlx::types::BitVec {
-    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        if bytes.len() < 4 {
-            return Err("bit string binary shorter than header".into());
-        }
-        let bit_len = i32::from_be_bytes(bytes[0..4].try_into()?) as usize;
-        let mut bits = crate::sqlx::types::BitVec::from_bytes(&bytes[4..]);
-        if bits.len() < bit_len {
-            return Err(format!("bit string truncated: expected {bit_len} bits, got {}", bits.len()).into());
-        }
-        bits.truncate(bit_len);
-        Ok(bits)
+#[cfg(feature = "mac_address")]
+impl PgWrite for ::mac_address::MacAddress {
+    fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+        out.extend_from_slice(&self.bytes());
+        Ok(())
     }
 }
+
+/// bit-vec's type, whose version is another on sqlx 0.8.
+#[cfg(feature = "bit-vec")]
+macro_rules! bit_vec {
+    ($ty:ty) => {
+        impl PgBinary for $ty {
+            fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+                if bytes.len() < 4 {
+                    return Err("bit string binary shorter than header".into());
+                }
+                let bit_len = i32::from_be_bytes(bytes[0..4].try_into()?) as usize;
+                let mut bits = <$ty>::from_bytes(&bytes[4..]);
+                if bits.len() < bit_len {
+                    return Err(format!("bit string truncated: expected {bit_len} bits, got {}", bits.len()).into());
+                }
+                bits.truncate(bit_len);
+                Ok(bits)
+            }
+        }
+
+        impl PgWrite for $ty {
+            fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+                out.extend_from_slice(&i32::try_from(self.len())?.to_be_bytes());
+                out.extend_from_slice(&self.to_bytes());
+                Ok(())
+            }
+        }
+    };
+}
+#[cfg(feature = "bit-vec")]
+bit_vec!(::bit_vec::BitVec);
+#[cfg(all(feature = "bit-vec", feature = "sqlx_0_8"))]
+bit_vec!(crate::sqlx::types::BitVec);
 
 #[cfg(feature = "pgvector")]
 impl PgBinary for crate::vector::PgVector {
@@ -662,6 +1193,36 @@ impl PgBinary for crate::vector::PgVector {
 impl PgBinary for crate::vector::PgHalfVector {
     fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
         crate::vector::decode_halfvec_binary(bytes).map(crate::vector::PgHalfVector)
+    }
+}
+
+/// An `hstore`'s pairs: how many, then each key and its value after their lengths, -1 for a NULL.
+fn read_hstore<M: FromIterator<(String, Option<String>)>>(bytes: &[u8]) -> Result<M, BoxDynError> {
+    let (count, mut rest) = bytes.split_first_chunk().ok_or("hstore binary shorter than header")?;
+    let text = |bytes: &[u8]| Ok::<_, BoxDynError>(std::str::from_utf8(bytes)?.to_owned());
+    (0..u32::from_be_bytes(*count)).map(|_| {
+        let key = text(next_with_len(&mut rest)?)?;
+        if let Some(after) = rest.strip_prefix(&(-1i32).to_be_bytes()) {
+            rest = after;
+            return Ok((key, None));
+        }
+        Ok((key, Some(text(next_with_len(&mut rest)?)?)))
+    }).collect()
+}
+
+impl PgBinary for std::collections::HashMap<String, Option<String>> {
+    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+        read_hstore(bytes)
+    }
+}
+
+impl PgWrite for std::collections::HashMap<String, Option<String>> {
+    fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+        out.extend_from_slice(&u32::try_from(self.len())?.to_be_bytes());
+        self.iter().try_for_each(|(key, value)| {
+            write_with_len(key, PgType::OTHER, out)?;
+            write_with_len(value, PgType::OTHER, out)
+        })
     }
 }
 
@@ -738,146 +1299,54 @@ const RANGE_UB_INC: u8 = 0x04;
 const RANGE_LB_INF: u8 = 0x08;
 const RANGE_UB_INF: u8 = 0x10;
 
-/// Encodes a single `T` with its 4-byte big-endian length prefix (`-1` if `IsNull::Yes`).
-#[doc(hidden)]
-pub fn encode_pg_len_prefixed<'q, T: Encode<'q, Postgres>>(value: &T, buf: &mut PgArgumentBuffer) -> Result<(), BoxDynError> {
-    let start = buf.len();
-    buf.extend_from_slice(&0i32.to_be_bytes());
-    match value.encode_by_ref(buf)? {
-        IsNull::Yes => {
-            buf.truncate(start + 4);
-            buf[start..start + 4].copy_from_slice(&(-1i32).to_be_bytes());
-        }
-        IsNull::No => {
-            let len = i32::try_from(buf.len() - (start + 4)).map_err(|_| "encoded value exceeds Postgres 2 GiB limit")?;
-            buf[start..start + 4].copy_from_slice(&len.to_be_bytes());
-        }
-    }
-    Ok(())
+fn range_flags<T>(start: &Bound<T>, end: &Bound<T>) -> u8 {
+    let flag = |bound: &Bound<T>, included, unbounded| match bound {
+        Bound::Included(_) => included,
+        Bound::Unbounded => unbounded,
+        Bound::Excluded(_) => 0,
+    };
+    flag(start, RANGE_LB_INC, RANGE_LB_INF) | flag(end, RANGE_UB_INC, RANGE_UB_INF)
 }
 
-/// Decodes a Postgres binary range into `PgRange<T>`. Refuses an empty range rather than silently
-/// returning `Unbounded..Unbounded`.
-#[doc(hidden)]
-pub fn decode_pg_range<T: PgBinary>(bytes: &[u8]) -> Result<PgRange<T>, BoxDynError> {
-    let (&flags, rest) = bytes.split_first().ok_or("empty binary range")?;
+/// The next value of `rest`, after its length.
+fn next_with_len<'b>(rest: &mut &'b [u8]) -> Result<&'b [u8], BoxDynError> {
+    let (len, after) = rest.split_first_chunk().ok_or("a value shorter than its length")?;
+    let (value, after) = after.split_at_checked(usize::try_from(i32::from_be_bytes(*len))?).ok_or("a value shorter than it says")?;
+    *rest = after;
+    Ok(value)
+}
+
+/// A range's bounds.
+fn read_range<T: PgBinary>(bytes: &[u8]) -> Result<(Bound<T>, Bound<T>), BoxDynError> {
+    let (&flags, mut rest) = bytes.split_first().ok_or("empty binary range")?;
     if flags & RANGE_EMPTY != 0 {
-        return Err("an empty range has no representation in sqlx's PgRange: read the column as text (`x::text`) to keep it".into());
+        return Err("an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it".into());
     }
-    let mut pos = 0;
-    let start = if flags & RANGE_LB_INF != 0 {
-        Bound::Unbounded
-    } else {
-        let len = usize::try_from(i32::from_be_bytes(rest.get(pos..pos + 4).ok_or("truncated range lower bound length")?.try_into()?))?;
-        pos += 4;
-        let slice = rest.get(pos..pos + len).ok_or("truncated range lower bound")?;
-        pos += len;
-        let v = T::decode_pg_binary(slice, 0)?;
-        if flags & RANGE_LB_INC != 0 { Bound::Included(v) } else { Bound::Excluded(v) }
-    };
-    let end = if flags & RANGE_UB_INF != 0 {
-        Bound::Unbounded
-    } else {
-        let len = usize::try_from(i32::from_be_bytes(rest.get(pos..pos + 4).ok_or("truncated range upper bound length")?.try_into()?))?;
-        pos += 4;
-        let slice = rest.get(pos..pos + len).ok_or("truncated range upper bound")?;
-        let v = T::decode_pg_binary(slice, 0)?;
-        if flags & RANGE_UB_INC != 0 { Bound::Included(v) } else { Bound::Excluded(v) }
-    };
-    Ok(PgRange { start, end })
-}
-
-/// Encodes `PgRange<T>` into Postgres's binary range format (works for both built-in and custom
-/// range types, and supports subtype codec wrappers).
-#[doc(hidden)]
-pub fn encode_pg_range<'q, T: Encode<'q, Postgres>>(range: &PgRange<T>, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-    let mut flags = 0u8;
-    flags |= match range.start {
-        Bound::Included(_) => RANGE_LB_INC,
-        Bound::Unbounded => RANGE_LB_INF,
-        Bound::Excluded(_) => 0,
-    };
-    flags |= match range.end {
-        Bound::Included(_) => RANGE_UB_INC,
-        Bound::Unbounded => RANGE_UB_INF,
-        Bound::Excluded(_) => 0,
-    };
-    buf.push(flags);
-    if let Bound::Included(v) | Bound::Excluded(v) = &range.start {
-        encode_pg_len_prefixed(v, buf)?;
-    }
-    if let Bound::Included(v) | Bound::Excluded(v) = &range.end {
-        encode_pg_len_prefixed(v, buf)?;
-    }
-    Ok(IsNull::No)
-}
-
-impl<T: PgBinary> PgBinary for PgRange<T> {
-    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        decode_pg_range(bytes)
-    }
-}
-
-/// Built-in Postgres range wrapper (`int4range`, `int8range`, `numrange`, `daterange`, `tsrange`,
-/// `tstzrange`): unwraps domains on compatibility checks, decodes bounds through `PgBinary`
-/// (rejecting infinities/out-of-range dates & decimals), and refuses empty ranges.
-#[doc(hidden)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PgRangeCodec<T>(pub PgRange<T>);
-
-impl<T> Type<Postgres> for PgRangeCodec<T>
-where
-    PgRange<T>: Type<Postgres>,
-{
-    fn type_info() -> PgTypeInfo {
-        <PgRange<T> as Type<Postgres>>::type_info()
-    }
-
-    fn compatible(ty: &PgTypeInfo) -> bool {
-        <PgRange<T> as Type<Postgres>>::compatible(unwrap_domain(ty))
-    }
-}
-
-impl<T> PgHasArrayType for PgRangeCodec<T>
-where
-    PgRange<T>: Type<Postgres> + PgHasArrayType,
-{
-    fn array_type_info() -> PgTypeInfo {
-        <PgRange<T> as PgHasArrayType>::array_type_info()
-    }
-
-    fn array_compatible(ty: &PgTypeInfo) -> bool {
-        let ty = unwrap_domain(ty);
-        <PgRange<T> as PgHasArrayType>::array_compatible(ty) || matches!(ty.kind(), PgTypeKind::Array(el) if Self::compatible(el))
-    }
-}
-
-impl<T: PgBinary> PgBinary for PgRangeCodec<T> {
-    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        Ok(PgRangeCodec(decode_pg_range(bytes)?))
-    }
-}
-
-impl<'r, T> Decode<'r, Postgres> for PgRangeCodec<T>
-where
-    T: PgBinary + Type<Postgres> + for<'a> Decode<'a, Postgres>,
-{
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        match value.format() {
-            PgValueFormat::Binary => Ok(PgRangeCodec(decode_pg_range(value.as_bytes()?)?)),
-            PgValueFormat::Text => {
-                if value.as_str()?.trim().eq_ignore_ascii_case("empty") {
-                    return Err("an empty range has no representation in sqlx's PgRange: read the column as text (`x::text`) to keep it".into());
-                }
-                Ok(PgRangeCodec(<PgRange<T> as Decode<'r, Postgres>>::decode(value)?))
-            }
+    let mut bound = |included, unbounded| {
+        if flags & unbounded != 0 {
+            return Ok::<_, BoxDynError>(Bound::Unbounded);
         }
+        let value = T::decode_pg_binary(next_with_len(&mut rest)?, 0)?;
+        Ok(if flags & included != 0 { Bound::Included(value) } else { Bound::Excluded(value) })
+    };
+    Ok((bound(RANGE_LB_INC, RANGE_LB_INF)?, bound(RANGE_UB_INC, RANGE_UB_INF)?))
+}
+
+/// A multirange, a list of ranges.
+#[doc(hidden)]
+pub struct PgMultirange<R>(pub Vec<R>);
+
+impl<R: PgBinary> PgBinary for PgMultirange<R> {
+    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+        let (count, mut rest) = bytes.split_first_chunk().ok_or("a multirange shorter than its header")?;
+        (0..u32::from_be_bytes(*count)).map(|_| R::decode_pg_binary(next_with_len(&mut rest)?, 0)).collect::<Result<_, _>>().map(PgMultirange)
     }
 }
 
-impl<'q, T: Encode<'q, Postgres>> Encode<'q, Postgres> for PgRangeCodec<T> {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-        encode_pg_range(&self.0, buf)
+impl<R: PgWrite> PgWrite for PgMultirange<R> {
+    fn write_pg(&self, _: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+        out.extend_from_slice(&u32::try_from(self.0.len())?.to_be_bytes());
+        self.0.iter().try_for_each(|range| write_with_len(range, PgType::OTHER, out))
     }
 }
 
@@ -939,9 +1408,83 @@ impl<'a> PgBinaryRecord<'a> {
     }
 }
 
+/// Writes a row value: how many fields it has, then each after its type's id.
+#[doc(hidden)]
+pub struct PgRecordWriter<'a>(&'a mut Vec<u8>);
+
+impl<'a> PgRecordWriter<'a> {
+    pub fn new(fields: usize, out: &'a mut Vec<u8>) -> Self {
+        out.extend_from_slice(&(fields as u32).to_be_bytes());
+        PgRecordWriter(out)
+    }
+
+    pub fn field(&mut self, value: impl PgWrite, ty: PgType) -> Result<(), BoxDynError> {
+        self.0.extend_from_slice(&ty.id.to_be_bytes());
+        write_with_len(&value, ty, self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pg_types::{PgCube, PgInterval, PgPath, PgPoint, PgRange};
+
+    fn written(value: &impl PgWrite) -> Vec<u8> {
+        let mut out = Vec::new();
+        value.write_pg(PgType::array(1007, 23), &mut out).unwrap();
+        out
+    }
+
+    /// Each as Postgres 18 writes it (`int4send`, `cube_send`, …), read back as the same value.
+    #[test]
+    fn a_value_is_written_as_it_is_read() {
+        fn both<T: PgBinary + PgWrite + PartialEq + std::fmt::Debug>(value: T, hex: &str) {
+            assert_eq!(written(&value), from_hex(hex), "{value:?}");
+            assert_eq!(T::decode_pg_binary(&from_hex(hex), 0).unwrap(), value);
+        }
+        both(-2i32, "fffffffe");
+        both(PgInterval { months: 1, days: -2, microseconds: 3 }, "0000000000000003fffffffe00000001");
+        both(PgPath { closed: true, points: vec![PgPoint { x: 1.0, y: -0.0 }] }, "01000000013ff00000000000008000000000000000");
+        both(PgCube::Point(1.0), "800000013ff0000000000000");
+        both(PgCube::ZeroVolume(vec![1.0, 2.0]), "800000023ff00000000000004000000000000000");
+        both(PgCube::OneDimensionInterval(1.0, 2.0), "000000013ff00000000000004000000000000000");
+        both(PgCube::MultiDimension(vec![vec![1.0, 2.0], vec![2.0, 1.0]]), "000000023ff0000000000000400000000000000040000000000000003ff0000000000000");
+        // `'{10,null}'::int4[]`, and an empty one, whose header stops at its element's type.
+        assert_eq!(written(&vec![Some(10), None]), from_hex("00000001000000010000001700000002000000010000000400" .to_owned().as_str()).into_iter().chain(from_hex("00000affffffff")).collect::<Vec<_>>());
+        assert_eq!(written(&Vec::<i32>::new()), from_hex("000000000000000000000017"));
+        assert_eq!(written(&PgMultirange(vec![PgRange { start: Bound::Included(1), end: Bound::Excluded(5) }])), from_hex("00000001000000110200000004000000010000000400000005"));
+        assert!(PgCube::MultiDimension(vec![vec![1.0]]).write_pg(PgType::OTHER, &mut Vec::new()).is_err());
+    }
+
+    #[cfg(all(feature = "rust_decimal", feature = "bigdecimal"))]
+    #[test]
+    fn a_decimal_is_written_as_postgres_writes_it() {
+        use std::str::FromStr;
+        // `select numeric_send(x)`: the count of digits, the weight, the sign and the scale, then the digits.
+        for (text, hex) in [
+            ("0", "0000000000000000"),
+            ("0.00", "0000000000000002"),
+            ("1.50", "00020000000000020001 1388"),
+            ("-1.50", "00020000400000020001 1388"),
+            ("120000", "0001000100000000000c"),
+            ("0.0001", "0001ffff000000040001"),
+            ("0.00001", "0001fffe0000000503e8"),
+            ("12345678901234567890.123456789", "00080004000000090001 0929 1a85 0001 09291a8504d2162e2328"),
+        ] {
+            if text.len() < 12 {
+                let bytes = from_hex(&hex.replace(' ', ""));
+                assert_eq!(written(&::rust_decimal::Decimal::from_str(text).unwrap()), bytes, "{text}");
+                assert_eq!(written(&::bigdecimal::BigDecimal::from_str(text).unwrap()), bytes, "{text}");
+            }
+            let decimal = ::rust_decimal::Decimal::from_str(text).unwrap();
+            let read = ::rust_decimal::Decimal::decode_pg_binary(&written(&decimal), 0).unwrap();
+            assert_eq!((read, read.scale()), (decimal, decimal.scale()), "{text}");
+            let decimal = ::bigdecimal::BigDecimal::from_str(text).unwrap();
+            assert_eq!(::bigdecimal::BigDecimal::decode_pg_binary(&written(&decimal), 0).unwrap(), decimal, "{text}");
+        }
+        let large = ::bigdecimal::BigDecimal::from_str("1e400").unwrap();
+        assert_eq!(::bigdecimal::BigDecimal::decode_pg_binary(&written(&large), 0).unwrap(), large);
+    }
 
     fn from_hex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
@@ -950,17 +1493,21 @@ mod tests {
     #[test]
     fn range_matches_postgres_18_binary_and_round_trips() {
         let bytes = from_hex("0200000004000000010000000400000005");
-        let range = decode_pg_range::<i32>(&bytes).unwrap();
+        let range = PgRange::<i32>::decode_pg_binary(&bytes, 0).unwrap();
         assert_eq!(range, PgRange { start: Bound::Included(1), end: Bound::Excluded(5) });
-        let mut buf = PgArgumentBuffer::default();
-        let _ = encode_pg_range(&range, &mut buf).unwrap();
-        assert_eq!(&buf[..], &bytes[..]);
+        assert_eq!(written(&range), bytes);
+        #[cfg(feature = "_sqlx")]
+        {
+            let mut buf = crate::sqlx::postgres::PgArgumentBuffer::default();
+            let _ = encode_pg_range(&crate::sqlx::postgres::types::PgRange { start: range.start, end: range.end }, &mut buf).unwrap();
+            assert_eq!(&buf[..], &bytes[..]);
+        }
     }
 
     #[test]
     fn empty_range_is_refused_rather_than_becoming_unbounded() {
-        assert!(decode_pg_range::<i32>(&[RANGE_EMPTY]).is_err());
-        let unbounded = decode_pg_range::<i32>(&[RANGE_LB_INF | RANGE_UB_INF]).unwrap();
+        assert!(PgRange::<i32>::decode_pg_binary(&[RANGE_EMPTY], 0).is_err());
+        let unbounded = PgRange::<i32>::decode_pg_binary(&[RANGE_LB_INF | RANGE_UB_INF], 0).unwrap();
         assert_eq!(unbounded, PgRange { start: Bound::Unbounded, end: Bound::Unbounded });
     }
 

@@ -12,7 +12,7 @@
 
 #[cfg(feature = "macros")]
 pub use reylo_macros::reflect;
-#[cfg(all(feature = "macros", any(feature = "sqlx_0_9", feature = "sqlx_0_8")))]
+#[cfg(all(feature = "macros", feature = "_sqlx"))]
 pub use reylo_macros::{query, sql};
 
 #[cfg(feature = "migrate")]
@@ -23,13 +23,13 @@ pub mod migrate;
 pub use reylo_macros::migrate;
 
 mod enums;
-#[cfg(any(feature = "sqlx_0_9", feature = "sqlx_0_8"))]
+#[cfg(feature = "_sqlx")]
 mod exact;
-#[cfg(any(feature = "sqlx_0_9", feature = "sqlx_0_8"))]
+#[cfg(feature = "_sqlx")]
 mod structured;
-#[cfg(all(feature = "postgres", any(feature = "sqlx_0_9", feature = "sqlx_0_8")))]
+#[cfg(all(feature = "postgres", feature = "_sqlx"))]
 mod pg_binary;
-#[cfg(all(feature = "postgres", any(feature = "sqlx_0_9", feature = "sqlx_0_8")))]
+#[cfg(all(feature = "postgres", feature = "_sqlx"))]
 mod pg_codecs;
 #[cfg(feature = "tokio_postgres_0_7")]
 mod tokio_pg;
@@ -42,7 +42,7 @@ mod network;
 #[cfg(feature = "jiff")]
 mod jiff_codec;
 pub use enums::{Covers, Enum, EnumId, HasLabel, HasLabels, Label, Labels, UnexpectedRow};
-#[cfg(any(feature = "sqlx_0_9", feature = "sqlx_0_8"))]
+#[cfg(feature = "_sqlx")]
 pub use exact::Exact;
 #[cfg(feature = "tokio_postgres_0_7")]
 pub use tokio_pg::{Connection, Error, Prepared};
@@ -59,7 +59,7 @@ pub mod tokio_postgres {
 compile_error!("reylo's sqlx_0_9 and sqlx_0_8 features are both on: turn on the one of the sqlx the crate runs on, with `default-features = false` for sqlx_0_8");
 #[cfg(not(any(feature = "sqlx_0_9", feature = "sqlx_0_8", feature = "tokio_postgres_0_7")))]
 compile_error!("reylo needs the feature of the driver the crate runs on: sqlx_0_9 (a default feature), sqlx_0_8 or tokio_postgres_0_7");
-#[cfg(all(feature = "migrate", not(any(feature = "sqlx_0_9", feature = "sqlx_0_8"))))]
+#[cfg(all(feature = "migrate", not(feature = "_sqlx")))]
 compile_error!("reylo::migrate!() runs on sqlx: turn the migrate feature off, or a sqlx feature on");
 #[cfg(all(feature = "sqlx_0_8", feature = "sqlite"))]
 compile_error!("reylo's sqlite feature runs on sqlx 0.9 alone: sqlx 0.8's SQLite links libsqlite3-sys 0.30, and the macro's SQLite client a newer one, which Cargo cannot build beside it");
@@ -80,7 +80,7 @@ pub mod sqlx {
 }
 
 /// sqlx's half of what the expansion names, which `__private` re-exports.
-#[cfg(any(feature = "sqlx_0_9", feature = "sqlx_0_8"))]
+#[cfg(feature = "_sqlx")]
 mod on_sqlx {
     use crate::sqlx;
     use futures_util::TryStreamExt;
@@ -327,7 +327,7 @@ mod on_sqlx {
 
 #[doc(hidden)]
 pub mod __private {
-    #[cfg(any(feature = "sqlx_0_9", feature = "sqlx_0_8"))]
+    #[cfg(feature = "_sqlx")]
     pub use crate::on_sqlx::*;
     /// tokio-postgres's half of what the expansion names.
     #[cfg(feature = "tokio_postgres_0_7")]

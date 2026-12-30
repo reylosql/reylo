@@ -11,8 +11,6 @@
 //! expects (or whose Rust type has no `Serialize` impl) serialize through [`pg_wire`],
 //! [`mysql_wire`] or [`sqlite_wire`], which compose automatically over `Option<T>` and `Vec<T>`.
 
-use crate::sqlx;
-use crate::__private::ArgumentBuffer;
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
 use std::fmt::Write as _;
@@ -28,34 +26,49 @@ pub fn json_text<T: Serialize + ?Sized>(value: &T) -> JsonText {
     JsonText(serde_json::to_string(value).map_err(|e| e.to_string()))
 }
 
-impl<DB: sqlx::Database> sqlx::Type<DB> for JsonText
-where
-    str: sqlx::Type<DB>,
-{
-    fn type_info() -> DB::TypeInfo {
-        <str as sqlx::Type<DB>>::type_info()
-    }
-
-    fn compatible(ty: &DB::TypeInfo) -> bool {
-        <str as sqlx::Type<DB>>::compatible(ty)
+#[cfg(feature = "postgres")]
+impl crate::pg_binary::PgWrite for JsonText {
+    fn write_pg(&self, _: crate::pg_binary::PgType, out: &mut Vec<u8>) -> Result<(), crate::BoxError> {
+        out.extend_from_slice(self.0.as_ref().map_err(String::as_str)?.as_bytes());
+        Ok(())
     }
 }
 
-impl<'q, DB: sqlx::Database> sqlx::Encode<'q, DB> for JsonText
-where
-    String: sqlx::Encode<'q, DB>,
-{
-    fn encode(self, buf: &mut ArgumentBuffer<'q, DB>) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
-        match self.0 {
-            Ok(text) => text.encode(buf),
-            Err(err) => Err(err.into()),
+#[cfg(feature = "_sqlx")]
+mod json_text_on_sqlx {
+    use super::JsonText;
+    use crate::__private::ArgumentBuffer;
+    use crate::sqlx;
+
+    impl<DB: sqlx::Database> sqlx::Type<DB> for JsonText
+    where
+        str: sqlx::Type<DB>,
+    {
+        fn type_info() -> DB::TypeInfo {
+            <str as sqlx::Type<DB>>::type_info()
+        }
+
+        fn compatible(ty: &DB::TypeInfo) -> bool {
+            <str as sqlx::Type<DB>>::compatible(ty)
         }
     }
 
-    fn encode_by_ref(&self, buf: &mut ArgumentBuffer<'q, DB>) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
-        match &self.0 {
-            Ok(text) => text.encode_by_ref(buf),
-            Err(err) => Err(err.clone().into()),
+    impl<'q, DB: sqlx::Database> sqlx::Encode<'q, DB> for JsonText
+    where
+        String: sqlx::Encode<'q, DB>,
+    {
+        fn encode(self, buf: &mut ArgumentBuffer<'q, DB>) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
+            match self.0 {
+                Ok(text) => text.encode(buf),
+                Err(err) => Err(err.into()),
+            }
+        }
+
+        fn encode_by_ref(&self, buf: &mut ArgumentBuffer<'q, DB>) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
+            match &self.0 {
+                Ok(text) => text.encode_by_ref(buf),
+                Err(err) => Err(err.clone().into()),
+            }
         }
     }
 }
@@ -437,8 +450,7 @@ mod pg_time {
 #[cfg(feature = "postgres")]
 mod pg_types {
     use super::*;
-    use crate::sqlx::error::BoxDynError;
-    use crate::sqlx::postgres::types::{Oid, PgBox, PgCircle, PgCube, PgHstore, PgInterval, PgLQuery, PgLSeg, PgLTree, PgLine, PgMoney, PgPath, PgPoint, PgPolygon, PgRange};
+    use crate::BoxError as BoxDynError;
     use std::ops::Bound;
 
     fn push_pg_f64(out: &mut String, v: f64) {
@@ -472,201 +484,25 @@ mod pg_types {
         out.push('"');
     }
 
-    impl Wire<PgWire> for PgInterval {
-        fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let abs = self.microseconds.unsigned_abs();
-            // Explicit signs on every component ensure Postgres parses each part with its own sign
-            // under every IntervalStyle (including `sql_standard`).
-            let sign = if self.microseconds < 0 { "-" } else { "+" };
-            let secs = abs / 1_000_000;
-            let us = abs % 1_000_000;
-            let hours = secs / 3600;
-            let mins = (secs / 60) % 60;
-            let sec = secs % 60;
-            serializer.serialize_str(&format!("{:+} mons {:+} days {sign}{hours}:{mins:02}:{sec:02}.{us:06}", self.months, self.days))
-        }
-    }
-
-    // Postgres's cash_in parses this text using the session's lc_monetary (matches lc_monetary = 'C').
-    impl Wire<PgWire> for PgMoney {
-        fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let abs = self.0.unsigned_abs();
-            let sign = if self.0 < 0 { "-" } else { "" };
-            serializer.serialize_str(&format!("{sign}{}.{:02}", abs / 100, abs % 100))
-        }
-    }
-
-    impl Wire<PgWire> for Oid {
-        fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            serializer.serialize_u32(self.0)
-        }
-    }
-
-    impl Wire<PgWire> for PgHstore {
-        fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut out = String::new();
-            for (i, (k, v)) in self.0.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                push_hstore_quoted(&mut out, k);
-                out.push_str("=>");
-                match v {
-                    Some(v) => push_hstore_quoted(&mut out, v),
-                    None => out.push_str("NULL"),
-                }
-            }
-            serializer.serialize_str(&out)
-        }
-    }
-
-    impl Wire<PgWire> for PgPoint {
-        fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut out = String::new();
-            push_point(&mut out, self.x, self.y);
-            serializer.serialize_str(&out)
-        }
-    }
-
-    impl Wire<PgWire> for PgLine {
-        fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut out = String::from("{");
-            push_pg_f64(&mut out, self.a);
-            out.push(',');
-            push_pg_f64(&mut out, self.b);
-            out.push(',');
-            push_pg_f64(&mut out, self.c);
-            out.push('}');
-            serializer.serialize_str(&out)
-        }
-    }
-
-    impl Wire<PgWire> for PgLSeg {
-        fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut out = String::from("[");
-            push_point(&mut out, self.start_x, self.start_y);
-            out.push(',');
-            push_point(&mut out, self.end_x, self.end_y);
-            out.push(']');
-            serializer.serialize_str(&out)
-        }
-    }
-
-    impl Wire<PgWire> for PgBox {
-        fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut out = String::from("(");
-            push_point(&mut out, self.upper_right_x, self.upper_right_y);
-            out.push(',');
-            push_point(&mut out, self.lower_left_x, self.lower_left_y);
-            out.push(')');
-            serializer.serialize_str(&out)
-        }
-    }
-
-    impl Wire<PgWire> for PgPath {
-        fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut out = String::from(if self.closed { "(" } else { "[" });
-            for (i, p) in self.points.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                push_point(&mut out, p.x, p.y);
-            }
-            out.push(if self.closed { ')' } else { ']' });
-            serializer.serialize_str(&out)
-        }
-    }
-
-    impl Wire<PgWire> for PgPolygon {
-        fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut out = String::from("(");
-            for (i, p) in self.points.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                push_point(&mut out, p.x, p.y);
-            }
-            out.push(')');
-            serializer.serialize_str(&out)
-        }
-    }
-
-    impl Wire<PgWire> for PgCircle {
-        fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut out = String::from("<");
-            push_point(&mut out, self.x, self.y);
-            out.push(',');
-            push_pg_f64(&mut out, self.radius);
-            out.push('>');
-            serializer.serialize_str(&out)
-        }
-    }
-
     #[cfg(feature = "ipnetwork")]
-    impl Wire<PgWire> for crate::sqlx::types::ipnetwork::IpNetwork {
+    impl Wire<PgWire> for ::ipnetwork::IpNetwork {
         fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             serializer.serialize_str(&self.to_string())
         }
     }
 
     #[cfg(feature = "ipnet")]
-    impl Wire<PgWire> for crate::sqlx::types::ipnet::IpNet {
+    impl Wire<PgWire> for ::ipnet::IpNet {
         fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             serializer.serialize_str(&self.to_string())
         }
     }
 
     #[cfg(feature = "bit-vec")]
-    impl Wire<PgWire> for crate::sqlx::types::BitVec {
+    impl Wire<PgWire> for ::bit_vec::BitVec {
         fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             let bits: String = self.iter().map(|b| if b { '1' } else { '0' }).collect();
             serializer.serialize_str(&bits)
-        }
-    }
-
-    impl Wire<PgWire> for PgLTree {
-        fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            serializer.serialize_str(&self.to_string())
-        }
-    }
-
-    impl Wire<PgWire> for PgLQuery {
-        fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            serializer.serialize_str(&self.to_string())
-        }
-    }
-
-    impl Wire<PgWire> for PgCube {
-        fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut out = String::new();
-            let push_coords = |out: &mut String, xs: &[f64]| {
-                out.push('(');
-                for (i, &x) in xs.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    push_pg_f64(out, x);
-                }
-                out.push(')');
-            };
-            match self {
-                PgCube::Point(x) => push_coords(&mut out, &[*x]),
-                PgCube::ZeroVolume(xs) => push_coords(&mut out, xs),
-                PgCube::OneDimensionInterval(a, b) => {
-                    push_coords(&mut out, &[*a]);
-                    out.push(',');
-                    push_coords(&mut out, &[*b]);
-                }
-                PgCube::MultiDimension(pts) => {
-                    for (i, p) in pts.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        push_coords(&mut out, p);
-                    }
-                }
-            }
-            serializer.serialize_str(&out)
         }
     }
 
@@ -681,20 +517,6 @@ mod pg_types {
             let _ = write!(out, "{sign}{h:02}:{m:02}");
         } else {
             let _ = write!(out, "{sign}{h:02}:{m:02}:{s:02}");
-        }
-    }
-
-    #[cfg(feature = "chrono")]
-    impl Wire<PgWire> for crate::sqlx::postgres::types::PgTimeTz<::chrono::NaiveTime, ::chrono::FixedOffset> {
-        fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            serializer.serialize_str(&self.pg_range_text().map_err(serde::ser::Error::custom)?)
-        }
-    }
-
-    #[cfg(feature = "_time")]
-    impl Wire<PgWire> for crate::sqlx::postgres::types::PgTimeTz<::time::Time, ::time::UtcOffset> {
-        fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            serializer.serialize_str(&self.pg_range_text().map_err(serde::ser::Error::custom)?)
         }
     }
 
@@ -725,38 +547,14 @@ mod pg_types {
         }
     }
     impl PgRangeText for String { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.clone()) } }
-    impl PgRangeText for Oid { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.0.to_string()) } }
-    impl PgRangeText for PgMoney {
-        fn pg_range_text(&self) -> Result<String, BoxDynError> {
-            let abs = self.0.unsigned_abs();
-            let sign = if self.0 < 0 { "-" } else { "" };
-            Ok(format!("{sign}{}.{:02}", abs / 100, abs % 100))
-        }
-    }
     #[cfg(feature = "uuid")]
     impl PgRangeText for ::uuid::Uuid { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.to_string()) } }
     #[cfg(feature = "ipnetwork")]
-    impl PgRangeText for crate::sqlx::types::ipnetwork::IpNetwork { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.to_string()) } }
+    impl PgRangeText for ::ipnetwork::IpNetwork { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.to_string()) } }
     #[cfg(feature = "ipnet")]
-    impl PgRangeText for crate::sqlx::types::ipnet::IpNet { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.to_string()) } }
+    impl PgRangeText for ::ipnet::IpNet { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.to_string()) } }
     #[cfg(feature = "mac_address")]
-    impl PgRangeText for crate::sqlx::types::mac_address::MacAddress { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.to_string()) } }
-    #[cfg(feature = "chrono")]
-    impl PgRangeText for crate::sqlx::postgres::types::PgTimeTz<::chrono::NaiveTime, ::chrono::FixedOffset> {
-        fn pg_range_text(&self) -> Result<String, BoxDynError> {
-            let mut out = super::pg_chrono::pg_clock(self.time);
-            push_pg_offset(&mut out, self.offset.local_minus_utc());
-            Ok(out)
-        }
-    }
-    #[cfg(feature = "_time")]
-    impl PgRangeText for crate::sqlx::postgres::types::PgTimeTz<::time::Time, ::time::UtcOffset> {
-        fn pg_range_text(&self) -> Result<String, BoxDynError> {
-            let mut out = super::pg_time::pg_clock(self.time);
-            push_pg_offset(&mut out, self.offset.whole_seconds());
-            Ok(out)
-        }
-    }
+    impl PgRangeText for ::mac_address::MacAddress { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.to_string()) } }
     #[cfg(feature = "rust_decimal")]
     impl PgRangeText for rust_decimal::Decimal { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.to_string()) } }
     #[cfg(feature = "bigdecimal")]
@@ -832,9 +630,9 @@ mod pg_types {
         }
     }
 
-    pub(crate) fn format_pg_range<T: PgRangeText>(range: &PgRange<T>) -> Result<String, BoxDynError> {
+    pub(crate) fn format_pg_range<T: PgRangeText>(start: &Bound<T>, end: &Bound<T>) -> Result<String, BoxDynError> {
         let mut out = String::new();
-        match &range.start {
+        match start {
             Bound::Included(v) => {
                 out.push('[');
                 push_pg_range_bound(&mut out, &v.pg_range_text()?);
@@ -846,7 +644,7 @@ mod pg_types {
             Bound::Unbounded => out.push('('),
         }
         out.push(',');
-        match &range.end {
+        match end {
             Bound::Included(v) => {
                 push_pg_range_bound(&mut out, &v.pg_range_text()?);
                 out.push(']');
@@ -860,35 +658,299 @@ mod pg_types {
         Ok(out)
     }
 
-    impl<T: PgRangeText> Wire<PgWire> for PgRange<T> {
-        fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            serializer.serialize_str(&format_pg_range(self).map_err(serde::ser::Error::custom)?)
-        }
-    }
-
     /// Marker for Postgres multirange wire serialization (`{[1,3),[5,8)}`), separate from `PgWire`
     /// so `Vec<PgRange<T>>` as a multirange (`"{...}"`) does not collide with `int4range[]`
     /// (`["[1,3)","[5,8)"]`). Blanket `Wire<M>` impls compose this over `Option` and `Vec`.
     #[doc(hidden)]
     pub struct PgMultirangeWire;
 
-    impl<T: PgRangeText> Wire<PgMultirangeWire> for Vec<PgRange<T>> {
-        fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut out = String::from("{");
-            for (i, r) in self.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&format_pg_range(r).map_err(serde::ser::Error::custom)?);
-            }
-            out.push('}');
-            serializer.serialize_str(&out)
-        }
-    }
-
     #[doc(hidden)]
     pub fn pg_multirange_wire<T: Wire<PgMultirangeWire>, S: Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
         value.serialize_wire(serializer)
+    }
+
+    /// The types each driver's queries have of their own, of the same fields ([`crate::pg_types`]).
+    macro_rules! pg_values {
+        ($driver:ident, $($types:tt)*) => {
+            mod $driver {
+                use super::*;
+                use $($types)*::{PgBox, PgCircle, PgCube, PgInterval, PgLSeg, PgLine, PgMoney, PgPath, PgPoint, PgPolygon, PgRange};
+                #[cfg(any(feature = "chrono", feature = "_time"))]
+                use $($types)*::PgTimeTz;
+
+                impl Wire<PgWire> for PgInterval {
+                    fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                        let abs = self.microseconds.unsigned_abs();
+                        // Explicit signs on every component ensure Postgres parses each part with its own sign
+                        // under every IntervalStyle (including `sql_standard`).
+                        let sign = if self.microseconds < 0 { "-" } else { "+" };
+                        let secs = abs / 1_000_000;
+                        let us = abs % 1_000_000;
+                        let hours = secs / 3600;
+                        let mins = (secs / 60) % 60;
+                        let sec = secs % 60;
+                        serializer.serialize_str(&format!("{:+} mons {:+} days {sign}{hours}:{mins:02}:{sec:02}.{us:06}", self.months, self.days))
+                    }
+                }
+
+                // Postgres's cash_in parses this text using the session's lc_monetary (matches lc_monetary = 'C').
+                impl Wire<PgWire> for PgMoney {
+                    fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                        let abs = self.0.unsigned_abs();
+                        let sign = if self.0 < 0 { "-" } else { "" };
+                        serializer.serialize_str(&format!("{sign}{}.{:02}", abs / 100, abs % 100))
+                    }
+                }
+
+                impl Wire<PgWire> for PgPoint {
+                    fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                        let mut out = String::new();
+                        push_point(&mut out, self.x, self.y);
+                        serializer.serialize_str(&out)
+                    }
+                }
+
+                impl Wire<PgWire> for PgLine {
+                    fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                        let mut out = String::from("{");
+                        push_pg_f64(&mut out, self.a);
+                        out.push(',');
+                        push_pg_f64(&mut out, self.b);
+                        out.push(',');
+                        push_pg_f64(&mut out, self.c);
+                        out.push('}');
+                        serializer.serialize_str(&out)
+                    }
+                }
+
+                impl Wire<PgWire> for PgLSeg {
+                    fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                        let mut out = String::from("[");
+                        push_point(&mut out, self.start_x, self.start_y);
+                        out.push(',');
+                        push_point(&mut out, self.end_x, self.end_y);
+                        out.push(']');
+                        serializer.serialize_str(&out)
+                    }
+                }
+
+                impl Wire<PgWire> for PgBox {
+                    fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                        let mut out = String::from("(");
+                        push_point(&mut out, self.upper_right_x, self.upper_right_y);
+                        out.push(',');
+                        push_point(&mut out, self.lower_left_x, self.lower_left_y);
+                        out.push(')');
+                        serializer.serialize_str(&out)
+                    }
+                }
+
+                impl Wire<PgWire> for PgPath {
+                    fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                        let mut out = String::from(if self.closed { "(" } else { "[" });
+                        for (i, p) in self.points.iter().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            push_point(&mut out, p.x, p.y);
+                        }
+                        out.push(if self.closed { ')' } else { ']' });
+                        serializer.serialize_str(&out)
+                    }
+                }
+
+                impl Wire<PgWire> for PgPolygon {
+                    fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                        let mut out = String::from("(");
+                        for (i, p) in self.points.iter().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            push_point(&mut out, p.x, p.y);
+                        }
+                        out.push(')');
+                        serializer.serialize_str(&out)
+                    }
+                }
+
+                impl Wire<PgWire> for PgCircle {
+                    fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                        let mut out = String::from("<");
+                        push_point(&mut out, self.x, self.y);
+                        out.push(',');
+                        push_pg_f64(&mut out, self.radius);
+                        out.push('>');
+                        serializer.serialize_str(&out)
+                    }
+                }
+
+                impl Wire<PgWire> for PgCube {
+                    fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                        let mut out = String::new();
+                        let push_coords = |out: &mut String, xs: &[f64]| {
+                            out.push('(');
+                            for (i, &x) in xs.iter().enumerate() {
+                                if i > 0 {
+                                    out.push(',');
+                                }
+                                push_pg_f64(out, x);
+                            }
+                            out.push(')');
+                        };
+                        match self {
+                            PgCube::Point(x) => push_coords(&mut out, &[*x]),
+                            PgCube::ZeroVolume(xs) => push_coords(&mut out, xs),
+                            PgCube::OneDimensionInterval(a, b) => {
+                                push_coords(&mut out, &[*a]);
+                                out.push(',');
+                                push_coords(&mut out, &[*b]);
+                            }
+                            PgCube::MultiDimension(pts) => {
+                                for (i, p) in pts.iter().enumerate() {
+                                    if i > 0 {
+                                        out.push(',');
+                                    }
+                                    push_coords(&mut out, p);
+                                }
+                            }
+                        }
+                        serializer.serialize_str(&out)
+                    }
+                }
+
+                #[cfg(feature = "chrono")]
+                impl Wire<PgWire> for PgTimeTz<::chrono::NaiveTime, ::chrono::FixedOffset> {
+                    fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                        serializer.serialize_str(&self.pg_range_text().map_err(serde::ser::Error::custom)?)
+                    }
+                }
+
+                #[cfg(feature = "_time")]
+                impl Wire<PgWire> for PgTimeTz<::time::Time, ::time::UtcOffset> {
+                    fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                        serializer.serialize_str(&self.pg_range_text().map_err(serde::ser::Error::custom)?)
+                    }
+                }
+
+                impl PgRangeText for PgMoney {
+                    fn pg_range_text(&self) -> Result<String, BoxDynError> {
+                        let abs = self.0.unsigned_abs();
+                        let sign = if self.0 < 0 { "-" } else { "" };
+                        Ok(format!("{sign}{}.{:02}", abs / 100, abs % 100))
+                    }
+                }
+
+                #[cfg(feature = "chrono")]
+                impl PgRangeText for PgTimeTz<::chrono::NaiveTime, ::chrono::FixedOffset> {
+                    fn pg_range_text(&self) -> Result<String, BoxDynError> {
+                        let mut out = super::pg_chrono::pg_clock(self.time);
+                        push_pg_offset(&mut out, self.offset.local_minus_utc());
+                        Ok(out)
+                    }
+                }
+
+                #[cfg(feature = "_time")]
+                impl PgRangeText for PgTimeTz<::time::Time, ::time::UtcOffset> {
+                    fn pg_range_text(&self) -> Result<String, BoxDynError> {
+                        let mut out = super::pg_time::pg_clock(self.time);
+                        push_pg_offset(&mut out, self.offset.whole_seconds());
+                        Ok(out)
+                    }
+                }
+
+                impl<T: PgRangeText> Wire<PgWire> for PgRange<T> {
+                    fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                        serializer.serialize_str(&format_pg_range(&self.start, &self.end).map_err(serde::ser::Error::custom)?)
+                    }
+                }
+
+                impl<T: PgRangeText> Wire<PgMultirangeWire> for Vec<PgRange<T>> {
+                    fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                        let mut out = String::from("{");
+                        for (i, r) in self.iter().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            out.push_str(&format_pg_range(&r.start, &r.end).map_err(serde::ser::Error::custom)?);
+                        }
+                        out.push('}');
+                        serializer.serialize_str(&out)
+                    }
+                }
+            }
+        };
+    }
+    #[cfg(feature = "_sqlx")]
+    pg_values!(of_sqlx, crate::sqlx::postgres::types);
+    pg_values!(of_reylo, crate::pg_types);
+
+    /// An `hstore`, as tokio-postgres's queries take one.
+    impl Wire<PgWire> for std::collections::HashMap<String, Option<String>> {
+        fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_str(&hstore_text(self))
+        }
+    }
+
+    fn hstore_text<'a>(pairs: impl IntoIterator<Item = (&'a String, &'a Option<String>)>) -> String {
+        let mut out = String::new();
+        for (i, (k, v)) in pairs.into_iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            push_hstore_quoted(&mut out, k);
+            out.push_str("=>");
+            match v {
+                Some(v) => push_hstore_quoted(&mut out, v),
+                None => out.push_str("NULL"),
+            }
+        }
+        out
+    }
+
+    /// The rest of sqlx's own, for which tokio-postgres's queries take a plain id, map or text.
+    #[cfg(feature = "_sqlx")]
+    mod sqlx_only {
+        use super::*;
+        use crate::sqlx::postgres::types::{Oid, PgHstore, PgLQuery, PgLTree};
+
+        impl Wire<PgWire> for Oid {
+            fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_u32(self.0)
+            }
+        }
+
+        impl Wire<PgWire> for PgHstore {
+            fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(&hstore_text(&self.0))
+            }
+        }
+
+        impl Wire<PgWire> for PgLTree {
+            fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(&self.to_string())
+            }
+        }
+
+        impl Wire<PgWire> for PgLQuery {
+            fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(&self.to_string())
+            }
+        }
+
+        impl Wire<PgOidVectorWire> for Vec<Oid> {
+            fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut out = String::new();
+                for (i, v) in self.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    let _ = write!(out, "{}", v.0);
+                }
+                serializer.serialize_str(&out)
+            }
+        }
+
+        impl PgRangeText for Oid { fn pg_range_text(&self) -> Result<String, BoxDynError> { Ok(self.0.to_string()) } }
     }
 
     /// Marker for Postgres `int2vector` wire serialization (`"1 2 3"`).
@@ -917,16 +979,9 @@ mod pg_types {
     #[doc(hidden)]
     pub struct PgOidVectorWire;
 
-    impl Wire<PgOidVectorWire> for Vec<Oid> {
+    impl Wire<PgOidVectorWire> for Vec<u32> {
         fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut out = String::new();
-            for (i, v) in self.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                let _ = write!(out, "{}", v.0);
-            }
-            serializer.serialize_str(&out)
+            serializer.serialize_str(&self.iter().map(u32::to_string).collect::<Vec<_>>().join(" "))
         }
     }
 
@@ -1072,7 +1127,7 @@ mod mysql_time {
     }
 }
 
-#[cfg(feature = "mysql")]
+#[cfg(all(feature = "mysql", feature = "_sqlx"))]
 impl Wire<MysqlWire> for crate::sqlx::mysql::types::MySqlTime {
     fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.to_string())
@@ -1212,7 +1267,7 @@ mod tests {
         assert!(serde_json::to_string(&V(vec![f32::INFINITY])).is_err());
     }
 
-    #[cfg(feature = "postgres")]
+    #[cfg(all(feature = "postgres", feature = "_sqlx"))]
     #[test]
     fn postgres_special_types_serialize_as_postgres_text() {
         use crate::sqlx::postgres::types::{Oid, PgBox, PgCircle, PgHstore, PgInterval, PgLSeg, PgLine, PgMoney, PgPath, PgPoint, PgPolygon};
@@ -1275,7 +1330,7 @@ mod tests {
         assert_eq!(got["circle"], "<(1,2),3>");
     }
 
-    #[cfg(feature = "postgres")]
+    #[cfg(all(feature = "postgres", feature = "_sqlx"))]
     #[test]
     fn postgres_ranges_multiranges_extensions_and_vectors_wire_serialize() {
         use crate::sqlx::postgres::types::{Oid, PgCube, PgLQuery, PgLTree, PgRange};
@@ -1385,7 +1440,7 @@ mod tests {
     #[cfg(all(feature = "chrono", feature = "postgres"))]
     #[test]
     fn chrono_times_are_written_as_the_microsecond_sqlx_binds() {
-        use crate::sqlx::postgres::types::PgRange;
+        use crate::pg_types::PgRange;
         use ::chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
         use std::ops::Bound;
 
@@ -1422,7 +1477,7 @@ mod tests {
     #[cfg(all(feature = "_time", feature = "postgres"))]
     #[test]
     fn time_crate_times_are_written_as_the_microsecond_sqlx_binds() {
-        use crate::sqlx::postgres::types::PgRange;
+        use crate::pg_types::PgRange;
         use ::time::{Date, Month, PrimitiveDateTime, Time};
         use std::ops::Bound;
 
@@ -1450,7 +1505,7 @@ mod tests {
     #[cfg(all(feature = "_time", feature = "postgres"))]
     #[test]
     fn utc_overflow_is_a_serialization_error_in_standalone_and_range_fields() {
-        use crate::sqlx::postgres::types::PgRange;
+        use crate::pg_types::PgRange;
         use ::time::{PrimitiveDateTime, UtcOffset};
 
         for (local, hour) in [(PrimitiveDateTime::MAX, -1), (PrimitiveDateTime::MIN, 1)] {

@@ -3,82 +3,117 @@
 //! `xid8`, `reg*`, `pg_snapshot`/`txid_snapshot`, `int2vector`, `oidvector`, `tsvector`,
 //! `tsquery`, `ltxtquery`, PostGIS `geometry`/`geography`, and pgvector `sparsevec`.
 
-use crate::pg_binary::{unwrap_domain, PgBinary};
-use crate::sqlx::encode::IsNull;
-use crate::sqlx::error::BoxDynError;
-use crate::sqlx::postgres::types::Oid;
-use crate::sqlx::postgres::{PgArgumentBuffer, PgHasArrayType, PgTypeInfo, PgTypeKind, PgValueFormat, PgValueRef, Postgres};
-use crate::sqlx::{Decode, Encode, Type, TypeInfo};
+use crate::pg_binary::{PgBinary, PgType, PgWrite};
+use crate::BoxError as BoxDynError;
 use std::fmt::Write as _;
 
-fn oid_compatible(ty: &PgTypeInfo, oid: u32) -> bool {
-    unwrap_domain(ty).oid() == Some(Oid(oid))
-}
-
-fn oid_array_compatible<T: Type<Postgres>>(ty: &PgTypeInfo, arr_oid: u32) -> bool {
-    let ty = unwrap_domain(ty);
-    if arr_oid != 0 && ty.oid() == Some(Oid(arr_oid)) {
-        return true;
-    }
-    matches!(ty.kind(), PgTypeKind::Array(el) if T::compatible(el))
-}
-
-fn name_compatible(ty: &PgTypeInfo, name: &str) -> bool {
-    let ty = unwrap_domain(ty);
-    let found = ty.name();
-    found == name || found.rsplit('.').next().map(|s| s.trim_matches('"')) == Some(name)
-}
-
-fn name_array_compatible<T: Type<Postgres>>(ty: &PgTypeInfo, name: &str, arr_name: &str) -> bool {
-    let ty = unwrap_domain(ty);
-    let found = ty.name();
-    if found == arr_name || found.ends_with(&format!(".{arr_name}")) || found == format!("{name}[]") {
-        return true;
-    }
-    matches!(ty.kind(), PgTypeKind::Array(el) if T::compatible(el))
-}
-
-macro_rules! impl_pg_oid_type {
-    ($ty:ty, $oid:expr, $arr_oid:expr) => {
-        impl Type<Postgres> for $ty {
-            fn type_info() -> PgTypeInfo {
-                PgTypeInfo::with_oid(Oid($oid))
+/// sqlx's traits of a codec read and written here, for the queries that run on it: of the type of the id
+/// `$ty_is`, whose array has `$array`, or of the extension's type of that name. sqlx reads some results in
+/// their text form, which `$text` does; one with none is only bound.
+#[cfg(feature = "_sqlx")]
+macro_rules! on_sqlx {
+    ($([$($generic:tt)*])? $ty:ty, $ty_is:expr, $array:expr, |$text:ident| $read:expr) => {
+        $crate::pg_codecs::on_sqlx!($([$($generic)*])? $ty, $ty_is, $array);
+        const _: () = {
+            use crate::sqlx::postgres::{PgValueFormat, PgValueRef, Postgres};
+            impl<'r, $($($generic)*)?> crate::sqlx::Decode<'r, Postgres> for $ty {
+                fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
+                    match value.format() {
+                        PgValueFormat::Binary => Self::decode_pg_binary(value.as_bytes()?, 0),
+                        PgValueFormat::Text => {
+                            let $text = value.as_str()?;
+                            $read
+                        }
+                    }
+                }
             }
-            fn compatible(ty: &PgTypeInfo) -> bool {
-                oid_compatible(ty, $oid)
+        };
+    };
+    ($([$($generic:tt)*])? $ty:ty, $ty_is:expr, $array:expr) => {
+        const _: () = {
+            use crate::pg_binary::unwrap_domain;
+            use crate::pg_codecs::Named;
+            use crate::sqlx::postgres::{PgArgumentBuffer, PgHasArrayType, PgTypeInfo, PgTypeKind, Postgres};
+            use crate::sqlx::{encode::IsNull, Encode, Type};
+
+            impl$(<$($generic)*>)? Type<Postgres> for $ty {
+                fn type_info() -> PgTypeInfo {
+                    Named::one(&$ty_is)
+                }
+                fn compatible(ty: &PgTypeInfo) -> bool {
+                    Named::is(&$ty_is, unwrap_domain(ty))
+                }
             }
-        }
-        impl PgHasArrayType for $ty {
-            fn array_type_info() -> PgTypeInfo {
-                PgTypeInfo::with_oid(Oid($arr_oid))
+            impl$(<$($generic)*>)? PgHasArrayType for $ty {
+                fn array_type_info() -> PgTypeInfo {
+                    Named::array(&$ty_is, $array)
+                }
+                fn array_compatible(ty: &PgTypeInfo) -> bool {
+                    let ty = unwrap_domain(ty);
+                    Named::is_array(&$ty_is, $array, ty) || matches!(ty.kind(), PgTypeKind::Array(of) if Self::compatible(of))
+                }
             }
-            fn array_compatible(ty: &PgTypeInfo) -> bool {
-                oid_array_compatible::<Self>(ty, $arr_oid)
+            impl$(<$($generic)*>)? Encode<'_, Postgres> for $ty {
+                fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+                    self.write_pg(PgType::OTHER, buf).map(|()| IsNull::No)
+                }
             }
-        }
+        };
     };
 }
-
-macro_rules! impl_pg_named_type {
-    ($ty:ty, $name:literal, $arr_name:literal) => {
-        impl Type<Postgres> for $ty {
-            fn type_info() -> PgTypeInfo {
-                PgTypeInfo::with_name($name)
-            }
-            fn compatible(ty: &PgTypeInfo) -> bool {
-                name_compatible(ty, $name)
-            }
-        }
-        impl PgHasArrayType for $ty {
-            fn array_type_info() -> PgTypeInfo {
-                PgTypeInfo::array_of($name)
-            }
-            fn array_compatible(ty: &PgTypeInfo) -> bool {
-                name_array_compatible::<Self>(ty, $name, $arr_name)
-            }
-        }
-    };
+#[cfg(not(feature = "_sqlx"))]
+macro_rules! on_sqlx {
+    ($($codec:tt)*) => {};
 }
+pub(crate) use on_sqlx;
+
+/// How sqlx knows a type: a built-in one by its id, an extension's by its name.
+#[cfg(feature = "_sqlx")]
+mod named {
+    use crate::sqlx::postgres::{types::Oid, PgTypeInfo};
+    use crate::sqlx::TypeInfo;
+
+    pub trait Named: Copy {
+        fn one(&self) -> PgTypeInfo;
+        fn is(&self, ty: &PgTypeInfo) -> bool;
+        fn array(&self, array: Self) -> PgTypeInfo;
+        fn is_array(&self, array: Self, ty: &PgTypeInfo) -> bool;
+    }
+
+    impl Named for u32 {
+        fn one(&self) -> PgTypeInfo {
+            PgTypeInfo::with_oid(Oid(*self))
+        }
+        fn is(&self, ty: &PgTypeInfo) -> bool {
+            ty.oid() == Some(Oid(*self))
+        }
+        fn array(&self, array: u32) -> PgTypeInfo {
+            array.one()
+        }
+        fn is_array(&self, array: u32, ty: &PgTypeInfo) -> bool {
+            array.is(ty)
+        }
+    }
+
+    impl Named for &'static str {
+        fn one(&self) -> PgTypeInfo {
+            PgTypeInfo::with_name(self)
+        }
+        fn is(&self, ty: &PgTypeInfo) -> bool {
+            let found = ty.name();
+            found == *self || found.rsplit('.').next().map(|s| s.trim_matches('"')) == Some(*self)
+        }
+        fn array(&self, _: &'static str) -> PgTypeInfo {
+            PgTypeInfo::array_of(self)
+        }
+        fn is_array(&self, array: &'static str, ty: &PgTypeInfo) -> bool {
+            let found = ty.name();
+            found == array || found.ends_with(&format!(".{array}")) || found == format!("{self}[]")
+        }
+    }
+}
+#[cfg(feature = "_sqlx")]
+pub(crate) use named::Named;
 
 // --- citext (extension) --------------------------------------------------------------------------
 
@@ -88,24 +123,18 @@ macro_rules! impl_pg_named_type {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgCiText(pub String);
 
-impl_pg_named_type!(PgCiText, "citext", "_citext");
-
 impl PgBinary for PgCiText {
     fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
         Ok(PgCiText(std::str::from_utf8(bytes)?.to_owned()))
     }
 }
 
-impl<'r> Decode<'r, Postgres> for PgCiText {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        Ok(PgCiText(std::str::from_utf8(value.as_bytes()?)?.to_owned()))
-    }
-}
+on_sqlx!(PgCiText, "citext", "_citext", |text| Ok(PgCiText(text.to_owned())));
 
-impl Encode<'_, Postgres> for PgCiText {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+impl PgWrite for PgCiText {
+    fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
         buf.extend_from_slice(self.0.as_bytes());
-        Ok(IsNull::No)
+        Ok(())
     }
 }
 
@@ -115,8 +144,6 @@ impl Encode<'_, Postgres> for PgCiText {
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgChar(pub String);
-
-impl_pg_oid_type!(PgChar, 18, 1002);
 
 impl PgBinary for PgChar {
     fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
@@ -133,24 +160,17 @@ impl PgBinary for PgChar {
     }
 }
 
-impl<'r> Decode<'r, Postgres> for PgChar {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        match value.format() {
-            PgValueFormat::Binary => Self::decode_pg_binary(value.as_bytes()?, 18),
-            PgValueFormat::Text => Ok(PgChar(value.as_str()?.to_owned())),
-        }
-    }
-}
+on_sqlx!(PgChar, 18, 1002, |text| Ok(PgChar(text.to_owned())));
 
-impl Encode<'_, Postgres> for PgChar {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+impl PgWrite for PgChar {
+    fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
         let bytes = self.0.as_bytes();
         match bytes.len() {
             0 => buf.push(0),
             1 => buf.push(bytes[0]),
             n => return Err(format!("pg_catalog.\"char\" holds 1 byte, got {n} bytes ({:?})", self.0).into()),
         }
-        Ok(IsNull::No)
+        Ok(())
     }
 }
 
@@ -161,24 +181,18 @@ impl Encode<'_, Postgres> for PgChar {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgXml(pub String);
 
-impl_pg_oid_type!(PgXml, 142, 143);
-
 impl PgBinary for PgXml {
     fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
         Ok(PgXml(std::str::from_utf8(bytes)?.to_owned()))
     }
 }
 
-impl<'r> Decode<'r, Postgres> for PgXml {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        Ok(PgXml(std::str::from_utf8(value.as_bytes()?)?.to_owned()))
-    }
-}
+on_sqlx!(PgXml, 142, 143, |text| Ok(PgXml(text.to_owned())));
 
-impl Encode<'_, Postgres> for PgXml {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+impl PgWrite for PgXml {
+    fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
         buf.extend_from_slice(self.0.as_bytes());
-        Ok(IsNull::No)
+        Ok(())
     }
 }
 
@@ -187,24 +201,18 @@ impl Encode<'_, Postgres> for PgXml {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgRefCursor(pub String);
 
-impl_pg_oid_type!(PgRefCursor, 1790, 2201);
-
 impl PgBinary for PgRefCursor {
     fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
         Ok(PgRefCursor(std::str::from_utf8(bytes)?.to_owned()))
     }
 }
 
-impl<'r> Decode<'r, Postgres> for PgRefCursor {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        Ok(PgRefCursor(std::str::from_utf8(value.as_bytes()?)?.to_owned()))
-    }
-}
+on_sqlx!(PgRefCursor, 1790, 2201, |text| Ok(PgRefCursor(text.to_owned())));
 
-impl Encode<'_, Postgres> for PgRefCursor {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+impl PgWrite for PgRefCursor {
+    fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
         buf.extend_from_slice(self.0.as_bytes());
-        Ok(IsNull::No)
+        Ok(())
     }
 }
 
@@ -223,28 +231,19 @@ fn decode_versioned_utf8(bytes: &[u8], what: &str) -> Result<String, BoxDynError
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgJsonPath(pub String);
 
-impl_pg_oid_type!(PgJsonPath, 4072, 4073);
-
 impl PgBinary for PgJsonPath {
     fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
         Ok(PgJsonPath(decode_versioned_utf8(bytes, "jsonpath")?))
     }
 }
 
-impl<'r> Decode<'r, Postgres> for PgJsonPath {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        match value.format() {
-            PgValueFormat::Binary => Self::decode_pg_binary(value.as_bytes()?, 4072),
-            PgValueFormat::Text => Ok(PgJsonPath(value.as_str()?.to_owned())),
-        }
-    }
-}
+on_sqlx!(PgJsonPath, 4072, 4073, |text| Ok(PgJsonPath(text.to_owned())));
 
-impl Encode<'_, Postgres> for PgJsonPath {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+impl PgWrite for PgJsonPath {
+    fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
         buf.push(1);
         buf.extend_from_slice(self.0.as_bytes());
-        Ok(IsNull::No)
+        Ok(())
     }
 }
 
@@ -253,28 +252,19 @@ impl Encode<'_, Postgres> for PgJsonPath {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgLtxtQuery(pub String);
 
-impl_pg_named_type!(PgLtxtQuery, "ltxtquery", "_ltxtquery");
-
 impl PgBinary for PgLtxtQuery {
     fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
         Ok(PgLtxtQuery(decode_versioned_utf8(bytes, "ltxtquery")?))
     }
 }
 
-impl<'r> Decode<'r, Postgres> for PgLtxtQuery {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        match value.format() {
-            PgValueFormat::Binary => Self::decode_pg_binary(value.as_bytes()?, 0),
-            PgValueFormat::Text => Ok(PgLtxtQuery(value.as_str()?.to_owned())),
-        }
-    }
-}
+on_sqlx!(PgLtxtQuery, "ltxtquery", "_ltxtquery", |text| Ok(PgLtxtQuery(text.to_owned())));
 
-impl Encode<'_, Postgres> for PgLtxtQuery {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+impl PgWrite for PgLtxtQuery {
+    fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
         buf.push(1);
         buf.extend_from_slice(self.0.as_bytes());
-        Ok(IsNull::No)
+        Ok(())
     }
 }
 
@@ -284,8 +274,6 @@ impl Encode<'_, Postgres> for PgLtxtQuery {
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgMacAddr8(pub String);
-
-impl_pg_oid_type!(PgMacAddr8, 774, 775);
 
 fn format_macaddr8(bytes: &[u8]) -> Result<String, BoxDynError> {
     let b: [u8; 8] = bytes.try_into().map_err(|_| format!("expected 8 bytes for macaddr8, got {}", bytes.len()))?;
@@ -324,19 +312,12 @@ impl PgBinary for PgMacAddr8 {
     }
 }
 
-impl<'r> Decode<'r, Postgres> for PgMacAddr8 {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        match value.format() {
-            PgValueFormat::Binary => Self::decode_pg_binary(value.as_bytes()?, 774),
-            PgValueFormat::Text => Ok(PgMacAddr8(value.as_str()?.to_owned())),
-        }
-    }
-}
+on_sqlx!(PgMacAddr8, 774, 775, |text| Ok(PgMacAddr8(text.to_owned())));
 
-impl Encode<'_, Postgres> for PgMacAddr8 {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+impl PgWrite for PgMacAddr8 {
+    fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
         buf.extend_from_slice(&parse_macaddr8(&self.0)?);
-        Ok(IsNull::No)
+        Ok(())
     }
 }
 
@@ -346,8 +327,6 @@ impl Encode<'_, Postgres> for PgMacAddr8 {
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgLsn(pub String);
-
-impl_pg_oid_type!(PgLsn, 3220, 3221);
 
 fn format_lsn(bytes: &[u8]) -> Result<String, BoxDynError> {
     let raw = u64::from_be_bytes(bytes.try_into().map_err(|_| format!("expected 8 bytes for pg_lsn, got {}", bytes.len()))?);
@@ -367,19 +346,12 @@ impl PgBinary for PgLsn {
     }
 }
 
-impl<'r> Decode<'r, Postgres> for PgLsn {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        match value.format() {
-            PgValueFormat::Binary => Self::decode_pg_binary(value.as_bytes()?, 3220),
-            PgValueFormat::Text => Ok(PgLsn(value.as_str()?.to_owned())),
-        }
-    }
-}
+on_sqlx!(PgLsn, 3220, 3221, |text| Ok(PgLsn(text.to_owned())));
 
-impl Encode<'_, Postgres> for PgLsn {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+impl PgWrite for PgLsn {
+    fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
         buf.extend_from_slice(&parse_lsn(&self.0)?.to_be_bytes());
-        Ok(IsNull::No)
+        Ok(())
     }
 }
 
@@ -389,8 +361,6 @@ impl Encode<'_, Postgres> for PgLsn {
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgTid(pub String);
-
-impl_pg_oid_type!(PgTid, 27, 1010);
 
 fn format_tid(bytes: &[u8]) -> Result<String, BoxDynError> {
     if bytes.len() != 6 {
@@ -415,21 +385,14 @@ impl PgBinary for PgTid {
     }
 }
 
-impl<'r> Decode<'r, Postgres> for PgTid {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        match value.format() {
-            PgValueFormat::Binary => Self::decode_pg_binary(value.as_bytes()?, 27),
-            PgValueFormat::Text => Ok(PgTid(value.as_str()?.to_owned())),
-        }
-    }
-}
+on_sqlx!(PgTid, 27, 1010, |text| Ok(PgTid(text.to_owned())));
 
-impl Encode<'_, Postgres> for PgTid {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+impl PgWrite for PgTid {
+    fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
         let (block, offset) = parse_tid(&self.0)?;
         buf.extend_from_slice(&block.to_be_bytes());
         buf.extend_from_slice(&offset.to_be_bytes());
-        Ok(IsNull::No)
+        Ok(())
     }
 }
 
@@ -440,43 +403,18 @@ impl Encode<'_, Postgres> for PgTid {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PgU32<const OID: u32, const ARR_OID: u32>(pub u32);
 
-impl<const OID: u32, const ARR_OID: u32> Type<Postgres> for PgU32<OID, ARR_OID> {
-    fn type_info() -> PgTypeInfo {
-        PgTypeInfo::with_oid(Oid(OID))
-    }
-    fn compatible(ty: &PgTypeInfo) -> bool {
-        oid_compatible(ty, OID)
-    }
-}
-
-impl<const OID: u32, const ARR_OID: u32> PgHasArrayType for PgU32<OID, ARR_OID> {
-    fn array_type_info() -> PgTypeInfo {
-        PgTypeInfo::with_oid(Oid(ARR_OID))
-    }
-    fn array_compatible(ty: &PgTypeInfo) -> bool {
-        oid_array_compatible::<Self>(ty, ARR_OID)
-    }
-}
-
 impl<const OID: u32, const ARR_OID: u32> PgBinary for PgU32<OID, ARR_OID> {
     fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
         Ok(PgU32(u32::from_be_bytes(bytes.try_into()?)))
     }
 }
 
-impl<'r, const OID: u32, const ARR_OID: u32> Decode<'r, Postgres> for PgU32<OID, ARR_OID> {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        match value.format() {
-            PgValueFormat::Binary => Self::decode_pg_binary(value.as_bytes()?, OID),
-            PgValueFormat::Text => Ok(PgU32(value.as_str()?.parse()?)),
-        }
-    }
-}
+on_sqlx!([const OID: u32, const ARR_OID: u32] PgU32<OID, ARR_OID>, OID, ARR_OID, |text| Ok(PgU32(text.parse()?)));
 
-impl<const OID: u32, const ARR_OID: u32> Encode<'_, Postgres> for PgU32<OID, ARR_OID> {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+impl<const OID: u32, const ARR_OID: u32> PgWrite for PgU32<OID, ARR_OID> {
+    fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
         buf.extend_from_slice(&self.0.to_be_bytes());
-        Ok(IsNull::No)
+        Ok(())
     }
 }
 
@@ -485,101 +423,18 @@ impl<const OID: u32, const ARR_OID: u32> Encode<'_, Postgres> for PgU32<OID, ARR
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PgXid8(pub u64);
 
-impl_pg_oid_type!(PgXid8, 5069, 271);
-
 impl PgBinary for PgXid8 {
     fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
         Ok(PgXid8(u64::from_be_bytes(bytes.try_into()?)))
     }
 }
 
-impl<'r> Decode<'r, Postgres> for PgXid8 {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        match value.format() {
-            PgValueFormat::Binary => Self::decode_pg_binary(value.as_bytes()?, 5069),
-            PgValueFormat::Text => Ok(PgXid8(value.as_str()?.parse()?)),
-        }
-    }
-}
+on_sqlx!(PgXid8, 5069, 271, |text| Ok(PgXid8(text.parse()?)));
 
-impl Encode<'_, Postgres> for PgXid8 {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+impl PgWrite for PgXid8 {
+    fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
         buf.extend_from_slice(&self.0.to_be_bytes());
-        Ok(IsNull::No)
-    }
-}
-
-/// Any Postgres `reg*` OID alias (`regclass`, `regtype`, `regproc`, …) by its built-in OIDs.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PgRegOid<const OID: u32, const ARR_OID: u32>(pub Oid);
-
-impl<const OID: u32, const ARR_OID: u32> Type<Postgres> for PgRegOid<OID, ARR_OID> {
-    fn type_info() -> PgTypeInfo {
-        PgTypeInfo::with_oid(Oid(OID))
-    }
-    fn compatible(ty: &PgTypeInfo) -> bool {
-        oid_compatible(ty, OID)
-    }
-}
-
-impl<const OID: u32, const ARR_OID: u32> PgHasArrayType for PgRegOid<OID, ARR_OID> {
-    fn array_type_info() -> PgTypeInfo {
-        PgTypeInfo::with_oid(Oid(ARR_OID))
-    }
-    fn array_compatible(ty: &PgTypeInfo) -> bool {
-        oid_array_compatible::<Self>(ty, ARR_OID)
-    }
-}
-
-impl<const OID: u32, const ARR_OID: u32> PgBinary for PgRegOid<OID, ARR_OID> {
-    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        Ok(PgRegOid(Oid(u32::from_be_bytes(bytes.try_into()?))))
-    }
-}
-
-impl<'r, const OID: u32, const ARR_OID: u32> Decode<'r, Postgres> for PgRegOid<OID, ARR_OID> {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        match value.format() {
-            PgValueFormat::Binary => Self::decode_pg_binary(value.as_bytes()?, OID),
-            PgValueFormat::Text => Ok(PgRegOid(Oid(value.as_str()?.parse()?))),
-        }
-    }
-}
-
-impl<const OID: u32, const ARR_OID: u32> Encode<'_, Postgres> for PgRegOid<OID, ARR_OID> {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-        buf.extend_from_slice(&self.0 .0.to_be_bytes());
-        Ok(IsNull::No)
-    }
-}
-
-/// Postgres `regdatabase` (Postgres 18+), looked up by name.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PgRegDatabase(pub Oid);
-
-impl_pg_named_type!(PgRegDatabase, "regdatabase", "_regdatabase");
-
-impl PgBinary for PgRegDatabase {
-    fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        Ok(PgRegDatabase(Oid(u32::from_be_bytes(bytes.try_into()?))))
-    }
-}
-
-impl<'r> Decode<'r, Postgres> for PgRegDatabase {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        match value.format() {
-            PgValueFormat::Binary => Self::decode_pg_binary(value.as_bytes()?, 0),
-            PgValueFormat::Text => Ok(PgRegDatabase(Oid(value.as_str()?.parse()?))),
-        }
-    }
-}
-
-impl Encode<'_, Postgres> for PgRegDatabase {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-        buf.extend_from_slice(&self.0 .0.to_be_bytes());
-        Ok(IsNull::No)
+        Ok(())
     }
 }
 
@@ -589,24 +444,6 @@ impl Encode<'_, Postgres> for PgRegDatabase {
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgSnapshot<const OID: u32, const ARR_OID: u32>(pub String);
-
-impl<const OID: u32, const ARR_OID: u32> Type<Postgres> for PgSnapshot<OID, ARR_OID> {
-    fn type_info() -> PgTypeInfo {
-        PgTypeInfo::with_oid(Oid(OID))
-    }
-    fn compatible(ty: &PgTypeInfo) -> bool {
-        oid_compatible(ty, OID)
-    }
-}
-
-impl<const OID: u32, const ARR_OID: u32> PgHasArrayType for PgSnapshot<OID, ARR_OID> {
-    fn array_type_info() -> PgTypeInfo {
-        PgTypeInfo::with_oid(Oid(ARR_OID))
-    }
-    fn array_compatible(ty: &PgTypeInfo) -> bool {
-        oid_array_compatible::<Self>(ty, ARR_OID)
-    }
-}
 
 fn format_snapshot(bytes: &[u8]) -> Result<String, BoxDynError> {
     if bytes.len() < 20 {
@@ -648,17 +485,10 @@ impl<const OID: u32, const ARR_OID: u32> PgBinary for PgSnapshot<OID, ARR_OID> {
     }
 }
 
-impl<'r, const OID: u32, const ARR_OID: u32> Decode<'r, Postgres> for PgSnapshot<OID, ARR_OID> {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        match value.format() {
-            PgValueFormat::Binary => Self::decode_pg_binary(value.as_bytes()?, OID),
-            PgValueFormat::Text => Ok(PgSnapshot(value.as_str()?.to_owned())),
-        }
-    }
-}
+on_sqlx!([const OID: u32, const ARR_OID: u32] PgSnapshot<OID, ARR_OID>, OID, ARR_OID, |text| Ok(PgSnapshot(text.to_owned())));
 
-impl<const OID: u32, const ARR_OID: u32> Encode<'_, Postgres> for PgSnapshot<OID, ARR_OID> {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+impl<const OID: u32, const ARR_OID: u32> PgWrite for PgSnapshot<OID, ARR_OID> {
+    fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
         let (xmin, xmax, xips) = parse_snapshot(&self.0)?;
         let nxip = u32::try_from(xips.len()).map_err(|_| "too many snapshot xips")?;
         buf.extend_from_slice(&nxip.to_be_bytes());
@@ -667,7 +497,7 @@ impl<const OID: u32, const ARR_OID: u32> Encode<'_, Postgres> for PgSnapshot<OID
         for xip in xips {
             buf.extend_from_slice(&xip.to_be_bytes());
         }
-        Ok(IsNull::No)
+        Ok(())
     }
 }
 
@@ -700,7 +530,7 @@ fn decode_pg_1d_vector<T>(bytes: &[u8], width: usize, read: impl Fn(&[u8]) -> T)
     Ok(out)
 }
 
-fn encode_pg_1d_vector<T>(values: &[T], type_name: &str, elem_oid: u32, width: usize, buf: &mut PgArgumentBuffer, write: impl Fn(&T, &mut PgArgumentBuffer)) -> Result<IsNull, BoxDynError> {
+fn encode_pg_1d_vector<T>(values: &[T], type_name: &str, elem_oid: u32, width: usize, buf: &mut Vec<u8>, write: impl Fn(&T, &mut Vec<u8>)) -> Result<(), BoxDynError> {
     if values.is_empty() {
         // PostgreSQL's `int2vectorrecv` / `oidvectorrecv` call `array_recv`, which returns a
         // 0-D empty array whenever `nitems == 0`, and then reject `ARR_NDIM != 1`. No binary
@@ -718,7 +548,7 @@ fn encode_pg_1d_vector<T>(values: &[T], type_name: &str, elem_oid: u32, width: u
         buf.extend_from_slice(&(width as i32).to_be_bytes());
         write(v, buf);
     }
-    Ok(IsNull::No)
+    Ok(())
 }
 
 /// Postgres `int2vector` (OID 22 / `_int2vector` 1006).
@@ -726,56 +556,104 @@ fn encode_pg_1d_vector<T>(values: &[T], type_name: &str, elem_oid: u32, width: u
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgInt2Vector(pub Vec<i16>);
 
-impl_pg_oid_type!(PgInt2Vector, 22, 1006);
-
 impl PgBinary for PgInt2Vector {
     fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
         Ok(PgInt2Vector(decode_pg_1d_vector(bytes, 2, |b| i16::from_be_bytes([b[0], b[1]]))?))
     }
 }
 
-impl<'r> Decode<'r, Postgres> for PgInt2Vector {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        match value.format() {
-            PgValueFormat::Binary => Self::decode_pg_binary(value.as_bytes()?, 22),
-            PgValueFormat::Text => Ok(PgInt2Vector(value.as_str()?.split_whitespace().map(|s| s.parse::<i16>()).collect::<Result<Vec<_>, _>>()?)),
-        }
-    }
-}
+on_sqlx!(PgInt2Vector, 22, 1006, |text| Ok(PgInt2Vector(text.split_whitespace().map(|s| s.parse::<i16>()).collect::<Result<Vec<_>, _>>()?)));
 
-impl Encode<'_, Postgres> for PgInt2Vector {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+impl PgWrite for PgInt2Vector {
+    fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
         encode_pg_1d_vector(&self.0, "int2vector", 21, 2, buf, |v, b| b.extend_from_slice(&v.to_be_bytes()))
     }
 }
 
-/// Postgres `oidvector` (OID 30 / `_oidvector` 1013).
+/// Postgres `oidvector` (OID 30 / `_oidvector` 1013), as plain ids.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PgOidVector(pub Vec<Oid>);
+pub struct PgIdVector(pub Vec<u32>);
 
-impl_pg_oid_type!(PgOidVector, 30, 1013);
-
-impl PgBinary for PgOidVector {
+impl PgBinary for PgIdVector {
     fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-        Ok(PgOidVector(decode_pg_1d_vector(bytes, 4, |b| Oid(u32::from_be_bytes([b[0], b[1], b[2], b[3]])))?))
+        Ok(PgIdVector(decode_pg_1d_vector(bytes, 4, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))?))
     }
 }
 
-impl<'r> Decode<'r, Postgres> for PgOidVector {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        match value.format() {
-            PgValueFormat::Binary => Self::decode_pg_binary(value.as_bytes()?, 30),
-            PgValueFormat::Text => Ok(PgOidVector(value.as_str()?.split_whitespace().map(|s| s.parse::<u32>().map(Oid)).collect::<Result<Vec<_>, _>>()?)),
+impl PgWrite for PgIdVector {
+    fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
+        encode_pg_1d_vector(&self.0, "oidvector", 26, 4, buf, |v, b| b.extend_from_slice(&v.to_be_bytes()))
+    }
+}
+
+/// The types sqlx reads as an `Oid` of its own: any `reg*` alias, and an `oidvector`.
+#[cfg(feature = "_sqlx")]
+mod oids {
+    use super::*;
+    use crate::sqlx::postgres::types::Oid;
+
+    /// Any Postgres `reg*` OID alias (`regclass`, `regtype`, `regproc`, …) by its built-in OIDs.
+    #[doc(hidden)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PgRegOid<const OID: u32, const ARR_OID: u32>(pub Oid);
+
+    impl<const OID: u32, const ARR_OID: u32> PgBinary for PgRegOid<OID, ARR_OID> {
+        fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+            Ok(PgRegOid(Oid(u32::from_be_bytes(bytes.try_into()?))))
+        }
+    }
+
+    on_sqlx!([const OID: u32, const ARR_OID: u32] PgRegOid<OID, ARR_OID>, OID, ARR_OID, |text| Ok(PgRegOid(Oid(text.parse()?))));
+
+    impl<const OID: u32, const ARR_OID: u32> PgWrite for PgRegOid<OID, ARR_OID> {
+        fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
+            buf.extend_from_slice(&self.0 .0.to_be_bytes());
+            Ok(())
+        }
+    }
+
+    /// Postgres `regdatabase` (Postgres 18+), looked up by name.
+    #[doc(hidden)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PgRegDatabase(pub Oid);
+
+    impl PgBinary for PgRegDatabase {
+        fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+            Ok(PgRegDatabase(Oid(u32::from_be_bytes(bytes.try_into()?))))
+        }
+    }
+
+    on_sqlx!(PgRegDatabase, "regdatabase", "_regdatabase", |text| Ok(PgRegDatabase(Oid(text.parse()?))));
+
+    impl PgWrite for PgRegDatabase {
+        fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
+            buf.extend_from_slice(&self.0 .0.to_be_bytes());
+            Ok(())
+        }
+    }
+
+    /// Postgres `oidvector` (OID 30 / `_oidvector` 1013).
+    #[doc(hidden)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PgOidVector(pub Vec<Oid>);
+
+    impl PgBinary for PgOidVector {
+        fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+            Ok(PgOidVector(decode_pg_1d_vector(bytes, 4, |b| Oid(u32::from_be_bytes([b[0], b[1], b[2], b[3]])))?))
+        }
+    }
+
+    on_sqlx!(PgOidVector, 30, 1013, |text| Ok(PgOidVector(text.split_whitespace().map(|s| s.parse::<u32>().map(Oid)).collect::<Result<Vec<_>, _>>()?)));
+
+    impl PgWrite for PgOidVector {
+        fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
+            encode_pg_1d_vector(&self.0, "oidvector", 26, 4, buf, |v, b| b.extend_from_slice(&v.0.to_be_bytes()))
         }
     }
 }
-
-impl Encode<'_, Postgres> for PgOidVector {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-        encode_pg_1d_vector(&self.0, "oidvector", 26, 4, buf, |v, b| b.extend_from_slice(&v.0.to_be_bytes()))
-    }
-}
+#[cfg(feature = "_sqlx")]
+pub use oids::{PgOidVector, PgRegDatabase, PgRegOid};
 
 // --- tsvector (OID 3614 / 3643) ------------------------------------------------------------------
 
@@ -783,8 +661,6 @@ impl Encode<'_, Postgres> for PgOidVector {
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgTsVector(pub String);
-
-impl_pg_oid_type!(PgTsVector, 3614, 3643);
 
 fn push_ts_quoted(out: &mut String, lexeme: &str) {
     out.push('\'');
@@ -887,7 +763,7 @@ fn parse_ts_lexeme(s: &str, pos: &mut usize) -> Result<String, BoxDynError> {
     Ok(out)
 }
 
-fn encode_tsvector_binary(text: &str, buf: &mut PgArgumentBuffer) -> Result<(), BoxDynError> {
+fn encode_tsvector_binary(text: &str, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
     let mut entries: Vec<(String, Vec<u16>)> = Vec::new();
     let bytes = text.as_bytes();
     let mut pos = 0;
@@ -979,19 +855,12 @@ impl PgBinary for PgTsVector {
     }
 }
 
-impl<'r> Decode<'r, Postgres> for PgTsVector {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        match value.format() {
-            PgValueFormat::Binary => Self::decode_pg_binary(value.as_bytes()?, 3614),
-            PgValueFormat::Text => Ok(PgTsVector(value.as_str()?.to_owned())),
-        }
-    }
-}
+on_sqlx!(PgTsVector, 3614, 3643, |text| Ok(PgTsVector(text.to_owned())));
 
-impl Encode<'_, Postgres> for PgTsVector {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+impl PgWrite for PgTsVector {
+    fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
         encode_tsvector_binary(&self.0, buf)?;
-        Ok(IsNull::No)
+        Ok(())
     }
 }
 
@@ -1001,8 +870,6 @@ impl Encode<'_, Postgres> for PgTsVector {
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgTsQuery(pub String);
-
-impl_pg_oid_type!(PgTsQuery, 3615, 3645);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TsNode {
@@ -1090,7 +957,7 @@ impl TsNode {
     }
 
     /// Postgres `tsquerysend`/`tsqueryrecv` prefix order: operator, then RIGHT child, then LEFT child.
-    fn write_binary(&self, buf: &mut PgArgumentBuffer) -> Result<(), BoxDynError> {
+    fn write_binary(&self, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
         match self {
             TsNode::Val { text, weight, prefix } => {
                 if text.contains('\0') {
@@ -1332,7 +1199,7 @@ impl<'a> TsQueryParser<'a> {
     }
 }
 
-fn encode_tsquery_binary(text: &str, buf: &mut PgArgumentBuffer) -> Result<(), BoxDynError> {
+fn encode_tsquery_binary(text: &str, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
     if text.trim().is_empty() {
         buf.extend_from_slice(&0u32.to_be_bytes());
         return Ok(());
@@ -1352,19 +1219,12 @@ impl PgBinary for PgTsQuery {
     }
 }
 
-impl<'r> Decode<'r, Postgres> for PgTsQuery {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        match value.format() {
-            PgValueFormat::Binary => Self::decode_pg_binary(value.as_bytes()?, 3615),
-            PgValueFormat::Text => Ok(PgTsQuery(value.as_str()?.to_owned())),
-        }
-    }
-}
+on_sqlx!(PgTsQuery, 3615, 3645, |text| Ok(PgTsQuery(text.to_owned())));
 
-impl Encode<'_, Postgres> for PgTsQuery {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+impl PgWrite for PgTsQuery {
+    fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
         encode_tsquery_binary(&self.0, buf)?;
-        Ok(IsNull::No)
+        Ok(())
     }
 }
 
@@ -1387,27 +1247,18 @@ fn decode_hex_ewkb(text: &str) -> Result<Vec<u8>, BoxDynError> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgGeometry(pub Vec<u8>);
 
-impl_pg_named_type!(PgGeometry, "geometry", "_geometry");
-
 impl PgBinary for PgGeometry {
     fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
         Ok(PgGeometry(bytes.to_vec()))
     }
 }
 
-impl<'r> Decode<'r, Postgres> for PgGeometry {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        match value.format() {
-            PgValueFormat::Binary => Ok(PgGeometry(value.as_bytes()?.to_vec())),
-            PgValueFormat::Text => Ok(PgGeometry(decode_hex_ewkb(value.as_str()?)?)),
-        }
-    }
-}
+on_sqlx!(PgGeometry, "geometry", "_geometry", |text| Ok(PgGeometry(decode_hex_ewkb(text)?)));
 
-impl Encode<'_, Postgres> for PgGeometry {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+impl PgWrite for PgGeometry {
+    fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
         buf.extend_from_slice(&self.0);
-        Ok(IsNull::No)
+        Ok(())
     }
 }
 
@@ -1416,27 +1267,18 @@ impl Encode<'_, Postgres> for PgGeometry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgGeography(pub Vec<u8>);
 
-impl_pg_named_type!(PgGeography, "geography", "_geography");
-
 impl PgBinary for PgGeography {
     fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
         Ok(PgGeography(bytes.to_vec()))
     }
 }
 
-impl<'r> Decode<'r, Postgres> for PgGeography {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        match value.format() {
-            PgValueFormat::Binary => Ok(PgGeography(value.as_bytes()?.to_vec())),
-            PgValueFormat::Text => Ok(PgGeography(decode_hex_ewkb(value.as_str()?)?)),
-        }
-    }
-}
+on_sqlx!(PgGeography, "geography", "_geography", |text| Ok(PgGeography(decode_hex_ewkb(text)?)));
 
-impl Encode<'_, Postgres> for PgGeography {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+impl PgWrite for PgGeography {
+    fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
         buf.extend_from_slice(&self.0);
-        Ok(IsNull::No)
+        Ok(())
     }
 }
 
@@ -1446,8 +1288,6 @@ impl Encode<'_, Postgres> for PgGeography {
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgSparseVec(pub String);
-
-impl_pg_named_type!(PgSparseVec, "sparsevec", "_sparsevec");
 
 fn decode_sparsevec_binary(bytes: &[u8]) -> Result<String, BoxDynError> {
     if bytes.len() < 12 {
@@ -1475,7 +1315,7 @@ fn decode_sparsevec_binary(bytes: &[u8]) -> Result<String, BoxDynError> {
     Ok(out)
 }
 
-fn encode_sparsevec_binary(text: &str, buf: &mut PgArgumentBuffer) -> Result<(), BoxDynError> {
+fn encode_sparsevec_binary(text: &str, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
     let (body, dim_str) = text.trim().split_once('/').ok_or_else(|| format!("{text:?} is no sparsevec"))?;
     let dim = dim_str.trim().parse::<i32>().map_err(|_| format!("{text:?} is no sparsevec"))?;
     let inner = body.trim().strip_prefix('{').and_then(|s| s.strip_suffix('}')).ok_or_else(|| format!("{text:?} is no sparsevec"))?.trim();
@@ -1515,19 +1355,12 @@ impl PgBinary for PgSparseVec {
     }
 }
 
-impl<'r> Decode<'r, Postgres> for PgSparseVec {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        match value.format() {
-            PgValueFormat::Binary => Self::decode_pg_binary(value.as_bytes()?, 0),
-            PgValueFormat::Text => Ok(PgSparseVec(value.as_str()?.to_owned())),
-        }
-    }
-}
+on_sqlx!(PgSparseVec, "sparsevec", "_sparsevec", |text| Ok(PgSparseVec(text.to_owned())));
 
-impl Encode<'_, Postgres> for PgSparseVec {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+impl PgWrite for PgSparseVec {
+    fn write_pg(&self, _: PgType, buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
         encode_sparsevec_binary(&self.0, buf)?;
-        Ok(IsNull::No)
+        Ok(())
     }
 }
 
@@ -1544,12 +1377,12 @@ mod tests {
         let bytes = from_hex("000000036361740000010003666174000002c002800472617400000200010005");
         let text = decode_tsvector_binary(&bytes).unwrap();
         assert_eq!(text, "'cat':3 'fat':2A,4B 'rat':1,5");
-        let mut buf = PgArgumentBuffer::default();
+        let mut buf = Vec::new();
         encode_tsvector_binary(&text, &mut buf).unwrap();
         assert_eq!(&buf[..], &bytes[..]);
         assert_eq!(decode_tsvector_binary(&from_hex("00000000")).unwrap(), "");
         // Duplicate positions keep the highest weight (A > B > C > D), matching Postgres.
-        let mut dedup_buf = PgArgumentBuffer::default();
+        let mut dedup_buf = Vec::new();
         encode_tsvector_binary("word:1B,1A,2D,2C", &mut dedup_buf).unwrap();
         assert_eq!(&dedup_buf[..], &from_hex("00000001776f7264000002c0014002")[..]);
         assert_eq!(decode_tsvector_binary(&dedup_buf).unwrap(), "'word':1A,2C");
@@ -1567,7 +1400,7 @@ mod tests {
             let bytes = from_hex(hex);
             let text = decode_tsquery_binary(&bytes).unwrap();
             assert_eq!(text, expected, "decode {hex}");
-            let mut buf = PgArgumentBuffer::default();
+            let mut buf = Vec::new();
             encode_tsquery_binary(&text, &mut buf).unwrap();
             assert_eq!(&buf[..], &bytes[..], "round-trip {expected}");
         }
@@ -1585,17 +1418,17 @@ mod tests {
         assert_eq!(parse_tid("(12,34)").unwrap(), (12, 34));
         assert_eq!(PgSnapshot::<5038, 5039>::decode_pg_binary(&from_hex("00000003000000000000000a0000000000000014000000000000000a000000000000000e000000000000000f"), 5038).unwrap().0, "10:20:10,14,15");
         assert_eq!(PgInt2Vector::decode_pg_binary(&from_hex("0000000100000000000000150000000300000000000000020001000000020002000000020003"), 22).unwrap().0, vec![1, 2, 3]);
-        assert_eq!(PgOidVector::decode_pg_binary(&from_hex("00000001000000000000001a000000020000000000000004000000170000000400000019"), 30).unwrap().0, vec![Oid(23), Oid(25)]);
+        assert_eq!(PgIdVector::decode_pg_binary(&from_hex("00000001000000000000001a000000020000000000000004000000170000000400000019"), 30).unwrap().0, vec![23, 25]);
         assert_eq!(PgInt2Vector::decode_pg_binary(&from_hex("0000000100000000000000150000000000000000"), 22).unwrap().0, Vec::<i16>::new());
-        assert_eq!(PgOidVector::decode_pg_binary(&from_hex("00000001000000000000001a0000000000000000"), 30).unwrap().0, Vec::<Oid>::new());
-        let mut empty_vec_buf = PgArgumentBuffer::default();
-        assert!(PgInt2Vector(vec![]).encode_by_ref(&mut empty_vec_buf).is_err());
-        assert!(PgOidVector(vec![]).encode_by_ref(&mut empty_vec_buf).is_err());
+        assert_eq!(PgIdVector::decode_pg_binary(&from_hex("00000001000000000000001a0000000000000000"), 30).unwrap().0, Vec::<u32>::new());
+        let mut empty_vec_buf = Vec::new();
+        assert!(PgInt2Vector(vec![]).write_pg(PgType::OTHER, &mut empty_vec_buf).is_err());
+        assert!(PgIdVector(vec![]).write_pg(PgType::OTHER, &mut empty_vec_buf).is_err());
         assert_eq!(PgJsonPath::decode_pg_binary(&from_hex("01242e2261222e226222"), 4072).unwrap().0, r#"$."a"."b""#);
         assert_eq!(PgXml::decode_pg_binary(&from_hex("3c612f3e"), 142).unwrap().0, "<a/>");
         assert_eq!(PgChar::decode_pg_binary(&from_hex("72"), 18).unwrap().0, "r");
 
-        let mut buf = PgArgumentBuffer::default();
+        let mut buf = Vec::new();
         encode_sparsevec_binary("{1:1.5,3:-2.5}/5", &mut buf).unwrap();
         assert_eq!(decode_sparsevec_binary(&buf).unwrap(), "{1:1.5,3:-2.5}/5");
     }

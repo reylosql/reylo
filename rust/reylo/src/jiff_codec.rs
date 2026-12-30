@@ -1,15 +1,19 @@
-//! jiff's dates and times on the sqlx the queries run on. A query's field is jiff's own type
+//! jiff's dates and times on the driver the queries run on. A query's field is jiff's own type
 //! (`jiff::civil::Date`, `civil::Time`, `civil::DateTime`, `Timestamp`, and a Postgres `timetz` as
 //! `PgTimeTz<civil::Time, tz::Offset>`), read and bound through [`Jiff`], which converts it to the
 //! `time` crate's type of the same meaning and hands that to the decoder, encoder and wire form
 //! reylo already has for it. A conversion is exact or fails: jiff's Timestamp has a narrower
 //! range than its civil dates, so even a year the time crate can read may be out of range.
 
-use crate::sqlx::error::BoxDynError;
+use crate::BoxError as BoxDynError;
 use ::jiff::civil::{Date, DateTime, Time};
 use ::jiff::Timestamp;
 #[cfg(feature = "mysql")]
 use ::jiff::SignedDuration;
+#[cfg(feature = "postgres")]
+use crate::pg_binary::{PgBinary, PgType, PgWrite};
+#[cfg(feature = "postgres")]
+use crate::pg_types::PgInterval;
 #[cfg(feature = "postgres")]
 use ::jiff::Span;
 
@@ -96,7 +100,7 @@ impl ViaTime for Timestamp {
 /// a sign of its own there, and a span has one for all, so one that mixes them is refused.
 #[cfg(feature = "postgres")]
 impl ViaTime for Span {
-    type Time = crate::sqlx::postgres::types::PgInterval;
+    type Time = PgInterval;
 
     fn to_time(&self) -> Result<Self::Time, BoxDynError> {
         let nanos = self.get_nanoseconds();
@@ -114,11 +118,11 @@ impl ViaTime for Span {
             (self.get_microseconds(), 1),
             (nanos / 1000, 1),
         ].into_iter().try_fold(0i64, |sum, (n, unit)| sum.checked_add(n.checked_mul(unit)?)).ok_or_else(too_long)?;
-        Ok(crate::sqlx::postgres::types::PgInterval { months, days, microseconds })
+        Ok(PgInterval { months, days, microseconds })
     }
 
     fn from_time(interval: Self::Time) -> Result<Span, BoxDynError> {
-        let crate::sqlx::postgres::types::PgInterval { months, days, microseconds } = interval;
+        let PgInterval { months, days, microseconds } = interval;
         let signs = [i64::from(months), i64::from(days), microseconds].map(i64::signum);
         if signs.contains(&1) && signs.contains(&-1) {
             return Err("the interval's parts differ in sign, which no jiff Span holds: read the column as text (`x::text`) to keep it".into());
@@ -154,31 +158,57 @@ impl ViaTime for SignedDuration {
     }
 }
 
+/// A `timetz` of each driver's: a time of day and the offset it was written in, which jiff's `Offset` holds
+/// to the second as `time`'s `UtcOffset` does.
 #[cfg(feature = "postgres")]
+macro_rules! timetz {
+    ($($ty:tt)*) => {
+        impl ViaTime for $($ty)*<::jiff::civil::Time, ::jiff::tz::Offset> {
+            type Time = $($ty)*<::time::Time, ::time::UtcOffset>;
+
+            fn to_time(&self) -> Result<Self::Time, BoxDynError> {
+                Ok($($ty)* { time: self.time.to_time()?, offset: ::time::UtcOffset::from_whole_seconds(self.offset.seconds())? })
+            }
+
+            fn from_time(value: Self::Time) -> Result<Self, BoxDynError> {
+                let offset = ::jiff::tz::Offset::from_seconds(value.offset.whole_seconds()).map_err(|_| out_of_range())?;
+                Ok($($ty)* { time: ::jiff::civil::Time::from_time(value.time)?, offset })
+            }
+        }
+    };
+}
+#[cfg(feature = "postgres")]
+timetz!(crate::pg_types::PgTimeTz);
+#[cfg(all(feature = "postgres", feature = "_sqlx"))]
+timetz!(crate::sqlx::postgres::types::PgTimeTz);
+
+/// Read as `time` reads it, which refuses infinity, `24:00:00` and a year past 9999, then converted.
+#[cfg(feature = "postgres")]
+impl<T: ViaTime<Time: PgBinary>> PgBinary for Jiff<T> {
+    fn decode_pg_binary(bytes: &[u8], oid: u32) -> Result<Self, BoxDynError> {
+        T::from_time(<T::Time as PgBinary>::decode_pg_binary(bytes, oid).map_err(as_jiffs)?).map(Jiff)
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl<T: ViaTime<Time: PgWrite>> PgWrite for Jiff<T> {
+    fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+        self.0.to_time()?.write_pg(ty, out)
+    }
+}
+
+#[cfg(all(feature = "postgres", feature = "_sqlx"))]
 mod postgres {
-    use super::{as_jiffs, out_of_range, Jiff, ViaTime};
-    use crate::__private::PgBinary;
+    use super::{as_jiffs, Jiff, ViaTime};
+    use crate::pg_binary::{PgBinary, PgType, PgWrite};
+    use crate::pg_types::PgInterval;
     use crate::sqlx::encode::IsNull;
-    use crate::sqlx::error::BoxDynError;
-    use crate::sqlx::postgres::types::PgTimeTz;
     use crate::sqlx::postgres::{PgArgumentBuffer, PgHasArrayType, PgTypeInfo, PgValueRef, Postgres};
     use crate::sqlx::{Decode, Encode, Type};
+    use crate::BoxError as BoxDynError;
     use crate::Exact;
 
-    /// A `timetz`: a time of day and the offset it was written in, which jiff's `Offset` holds to
-    /// the second as `time`'s `UtcOffset` does.
-    impl ViaTime for PgTimeTz<::jiff::civil::Time, ::jiff::tz::Offset> {
-        type Time = PgTimeTz<::time::Time, ::time::UtcOffset>;
-
-        fn to_time(&self) -> Result<Self::Time, BoxDynError> {
-            Ok(PgTimeTz { time: self.time.to_time()?, offset: ::time::UtcOffset::from_whole_seconds(self.offset.seconds())? })
-        }
-
-        fn from_time(value: Self::Time) -> Result<Self, BoxDynError> {
-            let offset = ::jiff::tz::Offset::from_seconds(value.offset.whole_seconds()).map_err(|_| out_of_range())?;
-            Ok(PgTimeTz { time: ::jiff::civil::Time::from_time(value.time)?, offset })
-        }
-    }
+    crate::pg_codecs::on_sqlx!(PgInterval, 1186, 1187, |_text| Err("reylo reads an interval in its binary form alone".into()));
 
     impl<T: ViaTime> Type<Postgres> for Jiff<T>
     where
@@ -227,18 +257,9 @@ mod postgres {
     }
 
     /// Every interval `PgInterval` holds.
-    impl<'r> Decode<'r, Postgres> for Exact<crate::sqlx::postgres::types::PgInterval> {
+    impl<'r> Decode<'r, Postgres> for Exact<PgInterval> {
         fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-            <crate::sqlx::postgres::types::PgInterval as Decode<'r, Postgres>>::decode(value).map(Exact)
-        }
-    }
-
-    impl<T: ViaTime> PgBinary for Jiff<T>
-    where
-        T::Time: PgBinary,
-    {
-        fn decode_pg_binary(bytes: &[u8], oid: u32) -> Result<Self, BoxDynError> {
-            Ok(Jiff(T::from_time(<T::Time as PgBinary>::decode_pg_binary(bytes, oid).map_err(as_jiffs)?)?))
+            <PgInterval as Decode<'r, Postgres>>::decode(value).map(Exact)
         }
     }
 }
@@ -347,6 +368,8 @@ mod wire {
     #[cfg(feature = "mysql")]
     wire!(::jiff::SignedDuration => MysqlWire);
     #[cfg(feature = "postgres")]
+    wire!(crate::pg_types::PgTimeTz<::jiff::civil::Time, ::jiff::tz::Offset> => PgWire);
+    #[cfg(all(feature = "postgres", feature = "_sqlx"))]
     wire!(crate::sqlx::postgres::types::PgTimeTz<::jiff::civil::Time, ::jiff::tz::Offset> => PgWire);
 
     #[cfg(feature = "postgres")]
@@ -364,7 +387,9 @@ mod wire {
     }
 
     #[cfg(feature = "postgres")]
-    range_text!(::jiff::civil::Date, ::jiff::civil::Time, ::jiff::civil::DateTime, ::jiff::Timestamp, crate::sqlx::postgres::types::PgTimeTz<::jiff::civil::Time, ::jiff::tz::Offset>);
+    range_text!(::jiff::civil::Date, ::jiff::civil::Time, ::jiff::civil::DateTime, ::jiff::Timestamp, crate::pg_types::PgTimeTz<::jiff::civil::Time, ::jiff::tz::Offset>);
+    #[cfg(all(feature = "postgres", feature = "_sqlx"))]
+    range_text!(crate::sqlx::postgres::types::PgTimeTz<::jiff::civil::Time, ::jiff::tz::Offset>);
 }
 
 #[cfg(test)]
@@ -384,7 +409,6 @@ mod tests {
         }
         #[cfg(feature = "postgres")]
         {
-            use crate::sqlx::postgres::types::PgInterval;
             for (interval, iso) in [((14, 2, 11_045_000_006), "P14M2DT3H4M5.000006S"), ((0, 0, 0), "PT0S"), ((-1, -2, -3_600_000_000), "-P1M2DT1H")] {
                 let interval = PgInterval { months: interval.0, days: interval.1, microseconds: interval.2 };
                 let span = Span::from_time(interval.clone()).unwrap();
@@ -422,7 +446,7 @@ mod tests {
     #[test]
     #[cfg(feature = "postgres")]
     fn clock_range_bounds_use_the_same_microseconds_as_time_fields() {
-        use crate::sqlx::postgres::types::PgRange;
+        use crate::pg_types::PgRange;
         use crate::structured::pg_wire;
 
         #[derive(serde::Serialize)]
