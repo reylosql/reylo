@@ -682,12 +682,15 @@ test("mysql: mysql2 gets an integer parameter's number as a BigInt, which MySQL 
   await execute(pool, q, { n: -9007199254740993n, u: 18446744073709551615n, i: -1, f: 3, b: 1, y: 2026, l: 0 });
   // A number past 2^53 is the integer the double holds; one with a fraction stays the DOUBLE it is.
   await execute(pool, q, { n: "9007199254740993", u: 2 ** 60, i: 2.5, f: -0, b: false, y: 99, l: 1 });
-  assert.deepEqual(executed, [[5n, 0n, 7n, 2.5, true, 0, 10n], [-9007199254740993n, 18446744073709551615n, -1n, 3, 1, 2026, 0n], ["9007199254740993", 1152921504606846976n, 2.5, -0, false, 99, 1n]]);
+  assert.deepEqual(executed, [[5n, 0n, 7n, 2.5, true, 0, 10n], [-9007199254740993n, 18446744073709551615n, -1n, 3, 1, 2026, 0n], [9007199254740993n, 1152921504606846976n, 2.5, -0, false, 99, 1n]]);
   // Through reylo/adapters/mysql2-hyperdrive, the BigInt's digits go into the text.
   const sent: string[] = [];
   const refusing = hyperdrive((sql) => (sent.push(sql), []));
   await execute(refusing, q, { n: 9007199254740993n, u: 5, i: 7, f: 2.5, b: true, y: 0, l: 10 });
   assert.match(sent[0]!, /^select id from t where n = 9007199254740993 and u = 5 and i = 7 and f = 2\.5e0 and b = TRUE and y = 0 limit 10/);
+  // So does a string's, which would be a DOUBLE in arithmetic, and no LIMIT, inside quotes.
+  await execute(refusing, q, { n: "-9007199254740993", u: "5", i: 7, f: 2.5, b: true, y: 0, l: "10" });
+  assert.match(sent[1]!, /^select id from t where n = -9007199254740993 and u = 5 and i = 7 and f = 2\.5e0 and b = TRUE and y = 0 limit 10/);
   // mariadb gets the same values.
   const bound: unknown[][] = [];
   await execute(mariadbPool((_, values) => (bound.push(values), [])), q, { n: 5, u: 0, i: 7, f: 2.5, b: true, y: 0, l: 10 });

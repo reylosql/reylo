@@ -71,7 +71,7 @@ pub(crate) fn prefetch(statement: &Statement, names: &Names, host: &Host) {
 fn typed_tables(statement: &Statement, names: &Names) -> Vec<String> {
     let mut tables = written_tables(&typed_targets(statement, names));
     tables.extend(written_tables(&filled(statement, names, Fill::Bare)));
-    tables.extend(traced(statement).into_iter().flat_map(|traced| traced.from).map(|(_, table)| table.to_string()));
+    tables.extend(traced_source(statement).into_iter().flat_map(|traced| traced.from).map(|(_, table)| table.to_string()));
     tables.sort();
     tables.dedup();
     tables
@@ -119,6 +119,19 @@ impl Traced<'_> {
 /// column of that table, as it does for a view's column under a wildcard ([`Traced::origin`]); an
 /// expression has no origin.
 pub(crate) fn traced(statement: &Statement) -> Option<Traced<'_>> {
+    let Statement::Query(q) = statement else { return None };
+    traced_query(q)
+}
+
+/// [`traced`], or the same of the query that feeds an INSERT, whose tables are read alike.
+fn traced_source(statement: &Statement) -> Option<Traced<'_>> {
+    match statement {
+        Statement::Insert(insert) => insert.source.as_deref().and_then(traced_query),
+        _ => traced(statement),
+    }
+}
+
+fn traced_query(q: &Query) -> Option<Traced<'_>> {
     fn factors<'s>(factor: &'s TableFactor, out: &mut Vec<(&'s str, &'s str)>) -> Option<()> {
         match factor {
             TableFactor::Table { name, alias, args: None, .. } => {
@@ -135,7 +148,6 @@ pub(crate) fn traced(statement: &Statement) -> Option<Traced<'_>> {
         }
         Some(())
     }
-    let Statement::Query(q) = statement else { return None };
     if q.with.is_some() {
         return None;
     }
@@ -317,7 +329,7 @@ fn compared(statement: &Statement, names: &Names, mode: Compare) -> Vec<(String,
     }
     // A bare name over a join takes the columns of every table in it, which only a SELECT whose
     // columns are traced to its tables reads whatever its parameters ([`typed_tables`]).
-    if traced(statement).is_none() {
+    if traced_source(statement).is_none() {
         out.retain(|(_, _, target)| !matches!(target, Target::Among(..)));
     }
     out
@@ -849,7 +861,7 @@ fn filled(statement: &Statement, names: &Names, fill: Fill) -> Vec<(String, Stri
                 return out;
             }
             let target_at = |i: usize| if columns.is_empty() { Some(Target::Position(i)) } else { columns.get(i).map(|c| Target::Name(c.clone())) };
-            match insert.source.as_ref().filter(|q| q.with.is_none()).map(|q| q.body.as_ref()) {
+            match insert.source.as_ref().map(|q| q.body.as_ref()) {
                 Some(SetExpr::Values(values)) => {
                     for row in &values.rows {
                         for (i, value) in row.content.iter().enumerate() {
@@ -1541,6 +1553,9 @@ mod tests {
         // The query that feeds an INSERT is read as any other: its WHERE, its joins' ON clauses and its WITH queries.
         assert_eq!(param_types("insert into u (id, big) select id, big from t where big = :b and small in (:x, :y)", 8), [p("b", "bigint"), p("x", "tinyint"), p("y", "tinyint")]);
         assert_eq!(param_types("replace into u (id) with s as (select id from t where flag = :f) select t.id from t join s on s.id = t.id and t.id > :i", 8), [p("f", "tinyint(1)"), p("i", "int")]);
+        // A bare name over a join is the one table's that has it, and a parameter the SELECT writes is its column's, WITH or none.
+        assert_eq!(param_types("insert into u (id, big) select t.id, :w from t join u on u.id = t.id where flag = :f", 8), [p("w", "int"), p("f", "tinyint(1)")]);
+        assert_eq!(param_types("insert into t (id, small) with s as (select id from u) select id, :s from s", 8), [p("s", "tinyint")]);
         // An expression of the column is not the column: `big + 1` is the prepare's, a BIGINT.
         assert_eq!(param_types("select id from t where big + 1 = :b limit :n", 8), [p("b", "bigint"), p("n", "bigint")]);
         // A HAVING reads a bare name as the select list's alias first, and an alias of anything but

@@ -2104,9 +2104,9 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                     p.ty = Type::string();
                 }
                 // MySQL's CAST has a signed and an unsigned integer alone, each a BIGINT to its prepare,
-                // where the cast says how wide one it takes.
-                if dialect == Dialect::Mysql && matches!(p.ty.kind, Kind::Integer(_)) {
-                    p.ty = written_integer(&cast.written).unwrap_or_else(|| p.ty.clone());
+                // where the cast says how wide one it takes, whatever column it is compared with.
+                if let Some(integer) = written_integer(&cast.written).filter(|_| dialect == Dialect::Mysql) {
+                    p.ty = integer;
                 }
                 // SQLite's `json(?)` takes JSON text, and the parameter is a JSON value, written
                 // as its text as every MySQL and SQLite JSON parameter is.
