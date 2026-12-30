@@ -312,12 +312,114 @@ pub fn widenable(statements: &[Statement], rewritten: &crate::lex::Rewritten) ->
         }
     }
 
-    // Match each occurrence by position, not by name: a batch can also declare locals like
-    // @p_01. The parser counts characters from one; the rewrite records byte offsets.
     let mut fixed = Fixed::default();
     for statement in statements {
         let _ = statement.visit(&mut fixed);
     }
+    used_only_at(&fixed.locations, rewritten)
+}
+
+/// The parameters of a date and time that may be declared wider, as a `datetime` is as a `datetime2`:
+/// each use is a side of a comparison, a value a column or a variable takes, or a cast's operand. In a
+/// result's own expression the wider type would be the result's (`coalesce(at, @p)`), and in an
+/// arithmetic one, inside a predicate too, the server refuses it (`@p - 1`), so neither is one.
+pub fn standing_alone(statements: &[Statement], rewritten: &crate::lex::Rewritten) -> HashSet<String> {
+    use sqlparser::ast::BinaryOperator::{Eq, Gt, GtEq, Lt, LtEq, NotEq};
+
+    #[derive(Default)]
+    struct Alone {
+        locations: HashSet<Location>,
+        aliases: HashSet<Location>,
+    }
+    impl Alone {
+        fn mark(&mut self, mut e: &Expr) {
+            while let Expr::Nested(inner) = e {
+                e = inner;
+            }
+            if let Expr::Identifier(i) = e {
+                self.locations.insert(i.span.start);
+            }
+        }
+    }
+    impl Visitor for Alone {
+        type Break = ();
+
+        fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<()> {
+            match s {
+                Statement::Declare { stmts } => {
+                    for d in stmts {
+                        if let Some(DeclareAssignment::MsSqlAssignment(value)) = &d.assignment {
+                            self.mark(value);
+                        }
+                    }
+                }
+                Statement::Execute { name: Some(_), parameters, .. } => parameters.iter().for_each(|value| self.mark(value)),
+                Statement::Merge(m) => {
+                    for clause in &m.clauses {
+                        match &clause.action {
+                            MergeAction::Update(MergeUpdateExpr { kind: MergeUpdateKind::Set(assignments), .. }) => assignments.iter().for_each(|a| self.mark(&a.value)),
+                            MergeAction::Insert(MergeInsertExpr { kind: MergeInsertKind::Values(v), .. }) => v.rows.iter().flat_map(|r| &r.content).for_each(|value| self.mark(value)),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => writes(s, |_, value| self.mark(value)),
+            }
+            // The values an INSERT … SELECT writes.
+            if let Statement::Insert(i) = s {
+                if let Some(SetExpr::Select(select)) = i.source.as_deref().map(|q| q.body.as_ref()) {
+                    for item in &select.projection {
+                        if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } = item {
+                            self.mark(e);
+                        }
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+            // sqlparser reads SELECT 'name' = expr as equality, not an alias assignment.
+            for item in &select.projection {
+                if let SelectItem::UnnamedExpr(Expr::BinaryOp { op: Eq, left, .. }) = item {
+                    if let Expr::Value(v) = left.as_ref() {
+                        self.aliases.insert(v.span.start);
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            match e {
+                Expr::BinaryOp { op: Eq, left, .. } if matches!(left.as_ref(), Expr::Value(v) if self.aliases.contains(&v.span.start)) => {}
+                Expr::BinaryOp { op: Eq | NotEq | Gt | GtEq | Lt | LtEq, left, right } | Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
+                    self.mark(left);
+                    self.mark(right);
+                }
+                Expr::Between { expr, low, high, .. } => [expr, low, high].into_iter().for_each(|e| self.mark(e)),
+                Expr::InList { expr, list, .. } => {
+                    self.mark(expr);
+                    list.iter().for_each(|e| self.mark(e));
+                }
+                Expr::AnyOp { left: e, .. } | Expr::AllOp { left: e, .. } | Expr::InSubquery { expr: e, .. } | Expr::IsNull(e) | Expr::IsNotNull(e) | Expr::Cast { expr: e, .. } | Expr::Convert { expr: e, data_type: Some(_), .. } => self.mark(e),
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut alone = Alone::default();
+    for statement in statements {
+        let _ = statement.visit(&mut alone);
+    }
+    used_only_at(&alone.locations, rewritten)
+}
+
+/// The parameters every use of which is at one of `locations`. Each occurrence is matched by position,
+/// not by name: a batch can also declare locals like @p_01. The parser counts characters from one; the
+/// rewrite records byte offsets.
+fn used_only_at(locations: &HashSet<Location>, rewritten: &crate::lex::Rewritten) -> HashSet<String> {
     let mut safe: HashSet<_> = rewritten.order.iter().cloned().collect();
     let mut at = Location::new(1, 1);
     let mut last = 0;
@@ -331,7 +433,7 @@ pub fn widenable(statements: &[Statement], rewritten: &crate::lex::Rewritten) ->
                 at.column += 1;
             }
         }
-        if !fixed.locations.contains(&at) {
+        if !locations.contains(&at) {
             safe.remove(&token.name);
         }
         last = token.start;
@@ -389,6 +491,27 @@ mod tests {
         let rewritten = rewrite(sql, &lex(sql, crate::dialect::Dialect::Sqlserver).unwrap(), Target::AtNumbered);
         let statements = crate::batch::parse(&rewritten.sql).unwrap();
         assert_eq!(widenable(&statements, &rewritten), ["term".to_string(), "name".to_string(), "r".to_string()].into_iter().collect());
+    }
+
+    #[test]
+    fn a_time_stands_alone_where_no_result_or_arithmetic_takes_its_type() {
+        use crate::lex::{lex, rewrite, Target};
+        let alone = |sql: &str| {
+            let rewritten = rewrite(sql, &lex(sql, crate::dialect::Dialect::Sqlserver).unwrap(), Target::AtNumbered);
+            let mut names: Vec<String> = standing_alone(&crate::batch::parse(&rewritten.sql).unwrap(), &rewritten).into_iter().collect();
+            names.sort();
+            names.join(" ")
+        };
+        assert_eq!(alone("select id from t where at = :a and (:b is null or at >= (:b)) and at between :c and :d and at in (:e, :f) and at <> cast(:g as datetime)"), "a b c d e f g");
+        assert_eq!(alone("select case when at < :a then 1 else 0 end from t"), "a");
+        assert_eq!(alone("select coalesce(at, :a), case when id = 0 then :b else at end, at + :c, :d, 'x' = :e from t where at > :f - 1 and at > coalesce(:g, at)"), "");
+        // One use in a result holds the parameter to its type in every other.
+        assert_eq!(alone("select coalesce(at, :a) from t where at = :a and at < :b"), "b");
+        assert_eq!(alone("insert into t (at, n) values (:a, coalesce(:b, 1))"), "a");
+        assert_eq!(alone("insert into t (at) select :a where not exists (select 1 from t where at = :b)"), "a b");
+        assert_eq!(alone("update t set at = :a, n = :b + 1 output inserted.at where at < :c"), "a c");
+        assert_eq!(alone("select id from t where :a in (select at from u) and :b > all (select at from u)"), "a b");
+        assert_eq!(alone("merge t using u on t.id = u.id and t.at = :a when matched then update set at = :b, n = :c + 1 when not matched then insert (id, at) values (1, :d);"), "a b d");
     }
 
     #[test]

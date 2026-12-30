@@ -165,6 +165,10 @@ test("MySQL, SQLite and SQL Server: each type's reader and writer are the ones a
   await agree({ dialect: "sqlite", columns: columnsOf(["integer", "text"].map(lite)), params: [] });
   await agree({ dialect: "sqlite", columns: [], params: [], analysis: { cardinality: "none" } });
   await agree({ dialect: "sqlserver", columns: columnsOf(SQLSERVER), params: paramsOf(SQLSERVER).map((p) => ((p.type as { label?: string }).label === "nvarchar" ? { ...p, bindLength: 7 } : p)) });
+  // A time held to its type, as in a result's own expression.
+  const times = SQLSERVER.filter((t) => /time/.test((t as { label?: string }).label ?? ""));
+  assert.ok(times.length >= 3);
+  await agree({ dialect: "sqlserver", columns: columnsOf(times), params: paramsOf(times).map((p) => ({ ...p, bindLength: 3 })) });
 });
 
 test("a parameter used twice, before another of its own type, is declared and bound alike in both, on every database", async () => {
