@@ -9,7 +9,7 @@ import (
 	"iter"
 )
 
-const checkDocsSQL = `select r.id, r.doc from (SELECT * FROM (SELECT CAST("reylo.e".value ->> '$."id"' AS int) AS "id", nullif("reylo.e".value -> '$."doc"', 'null') AS "doc", nullif("reylo.e".value -> '$."note"', 'null') AS "note" FROM json_each(?) AS "reylo.e") AS "reylo.r" WHERE "reylo.r"."id" IS NOT NULL AND "reylo.r"."doc" IS NOT NULL) AS r order by r.id`
+const checkDocsSQL = `select r.id, r.doc from (SELECT * FROM (SELECT CAST("reylo.e".value ->> '$."id"' AS int) AS "id", nullif("reylo.e".value -> '$."doc"', 'null') AS "doc", nullif("reylo.e".value -> '$."note"', 'null') AS "note" FROM json_each(?) AS "reylo.e") AS "reylo.r" WHERE CASE WHEN "reylo.r"."id" IS NOT NULL AND "reylo.r"."doc" IS NOT NULL THEN 1 WHEN json('null for a not null member') THEN NULL END) AS r order by r.id`
 
 // CheckDocsQuery is the statement in check_docs.sql, with its parameters.
 type CheckDocsQuery struct {

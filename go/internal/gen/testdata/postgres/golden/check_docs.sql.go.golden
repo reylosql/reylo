@@ -11,7 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const checkDocsSQL = `select r.id, r.doc from (SELECT "reylo.r"."id", "reylo.r"."doc", "reylo.r"."note" FROM json_to_recordset($1::json) AS "reylo.r"("id" int, "doc" jsonb, "note" json) WHERE ROW("reylo.r"."id", "reylo.r"."doc") IS NOT NULL) AS r order by r.id`
+const checkDocsSQL = `select r.id, r.doc from (SELECT "reylo.r"."id", "reylo.r"."doc", "reylo.r"."note" FROM json_to_recordset($1::json) AS "reylo.r"("id" int, "doc" jsonb, "note" json) WHERE CASE WHEN ROW("reylo.r"."id") IS NOT NULL AND ROW("reylo.r"."doc") IS NOT NULL THEN TRUE WHEN pg_catalog.concat('null for a not null member of :docs')::boolean THEN NULL END) AS r order by r.id`
 
 // CheckDocsQuery is the statement in check_docs.sql, with its parameters.
 type CheckDocsQuery struct {

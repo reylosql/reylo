@@ -6,7 +6,7 @@ import (
 	"context"
 )
 
-const insertEventsSQL = "insert into events (`payload`) SELECT `events`.`payload` FROM (SELECT `reylo.j`.`reylo.n`, `reylo.j`.`payload` AS `payload` FROM JSON_TABLE(?, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `payload` json PATH '$.\"payload\"' ERROR ON ERROR)) AS `reylo.j`) AS `events` ORDER BY `events`.`reylo.n`"
+const insertEventsSQL = "insert into events (`payload`) SELECT `events`.`payload` FROM (SELECT `reylo.j`.`reylo.n`, `reylo.j`.`payload` AS `payload` FROM JSON_TABLE(?, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `payload` json PATH '$.\"payload\"' ERROR ON ERROR)) AS `reylo.j` WHERE CASE WHEN `reylo.j`.`payload` IS NOT NULL THEN 1 WHEN EXP(1000 + `reylo.j`.`reylo.n`) THEN NULL END) AS `events` ORDER BY `events`.`reylo.n`"
 
 // InsertEventsQuery is the statement in insert_events.sql, with its parameters.
 type InsertEventsQuery struct {

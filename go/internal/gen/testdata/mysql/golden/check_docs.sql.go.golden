@@ -10,7 +10,7 @@ import (
 	"iter"
 )
 
-const checkDocsSQL = "select r.id, r.doc from (SELECT `reylo.j`.`id` AS `id`, `reylo.j`.`doc` AS `doc`, `reylo.j`.`note` AS `note` FROM JSON_TABLE(?, '$[*]' COLUMNS (`id` int PATH '$.\"id\"' ERROR ON ERROR, `doc` json PATH '$.\"doc\"' ERROR ON ERROR, `note` json PATH '$.\"note\"' ERROR ON ERROR)) AS `reylo.j`) AS r order by r.id"
+const checkDocsSQL = "select r.id, r.doc from (SELECT `reylo.j`.`id` AS `id`, `reylo.j`.`doc` AS `doc`, `reylo.j`.`note` AS `note` FROM JSON_TABLE(?, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `id` int PATH '$.\"id\"' ERROR ON ERROR, `doc` json PATH '$.\"doc\"' ERROR ON ERROR, `note` json PATH '$.\"note\"' ERROR ON ERROR)) AS `reylo.j` WHERE CASE WHEN `reylo.j`.`id` IS NOT NULL AND `reylo.j`.`doc` IS NOT NULL THEN 1 WHEN EXP(1000 + `reylo.j`.`reylo.n`) THEN NULL END) AS r order by r.id"
 
 // CheckDocsQuery is the statement in check_docs.sql, with its parameters.
 type CheckDocsQuery struct {
